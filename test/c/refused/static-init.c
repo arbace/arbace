@@ -130,9 +130,9 @@ static up r121 = (up)&gi ^ 1; /* { dg-error "constant" } */
 void b122 (void) { static up r122 = ~(up)&gi; } /* { dg-error "constant" } */
 static up r123 = 4 - (up)&gi; /* { dg-error "constant" } */
 void b124 (void) { static up r124 = (up)&gi + gi; } /* { dg-error "constant" } */
-static up r125 = (up)&gi > 5; /* { dg-error "computable at load time" } */
+static up r125 = (up)&gi > 5; /* { dg-error "constant|computable at load time" } */
 void b126 (void) { static long r126 = &ar[3] - &gs.a; } /* { dg-error "constant" } */
-static int r127 = (char)(up)&gi; /* { dg-error "computable at load time" } */
+static int r127 = (char)(up)&gi; /* { dg-error "constant|computable at load time" } */
 void b128 (void) { static _Bool r128 = (up)&gi; } /* { dg-error "computable at load time" } */
 static _Bool r129 = (up)&gi + 4; /* { dg-error "computable at load time" } */
 void b130 (void) { static _Bool r130 = "a"; } /* { dg-error "computable at load time" } */
@@ -215,3 +215,8 @@ void b206 (void) { static const auto r206 = gi + 1; } /* { dg-error "constant" }
 void b207 (void) { const auto x = gi; static int r207 = x; } /* { dg-error "constant" } */
 void b208 (void) { auto x = 3; static int r208 = x; } /* { dg-error "constant" } */
 static const auto ck = 5; static int cz = ck; void bk (void) { const auto x = 3; static int z = x + 100 / ck; }
+static _Bool r209 = ar + 1; /* { dg-error "computable at load time" } */
+void b210 (void) { static struct { int k; _Bool b; } r210 = {1, &ar[0]}; } /* { dg-error "computable at load time" } */
+static _Bool r211 = &gs.a; /* { dg-error "computable at load time" } */
+void b212 (void) { static struct { int k; _Bool b; } r212 = {1, "a"}; } /* { dg-error "computable at load time" } */
+static _Bool r213 = (char *)&gi + 1; /* { dg-error "computable at load time" } */

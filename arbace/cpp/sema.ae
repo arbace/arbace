@@ -1860,7 +1860,13 @@
                    ;; (cpp-rt-own: the code generator's too, its template signatures' `_Tp _Class::*`: std::mem_fn(&stat_type::st_nlink),
                    ;; fs_ops.cc's hard_link_count, "mem_fn does not deduce"; mangled M <template-param>, abi's)
                    {:k :mptr :cls (if (= :tparam (:k c)) c (:id c)) :to u})
-      cpp/global (binding [] (resolve-type-form (loop [s scope] (if (:parent s) (recur (:parent s)) s)) (second f)))
+      ;; (cpp-shared-ptr-1223: the leading :: is the first name's alone ([basic.lookup.qual.general]/1): the arguments of `::n::bag<V>` are
+      ;; names of the scope it is written in. They had been looked up in the global one, V unknown, and the template dropped out)
+      cpp/global (let [root (loop [s scope] (if (:parent s) (recur (:parent s)) s))
+                       rooted (fn rooted [x]
+                                (cond (and (seq? x) (= '<> (first x)) (symbol? (second x))) (list* '<> {:name (second x) :root root} (nnext x))
+                                      (and (seq? x) (= 'cpp/scope (first x))) (when-let [y (rooted (second x))] (list* 'cpp/scope y (nnext x)))))]
+                   (if-let [x (rooted (second f))] (resolve-type-form scope x) (resolve-type-form root (second f))))
       (fail :type "type form " (pr-str f)))
     :else (fail :type "type form " (pr-str f))))
 
@@ -2517,6 +2523,14 @@
 
 (defn- gnu-packed? [n] (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"packed" "__packed__"} (:_gnu %))) (:inner n))))
 
+(defn- targ-type?
+  "Whether the type written `qt` is a template's argument there, or made of one, and no pointer: g++ sees a member's own packed at the
+  template's definition, where such a type has no alignment to lower, and ignores it (`T m __attribute__((packed))`; cpp-pack-1223)."
+  [scope qt]
+  (let [s (str/trim (str/replace (str qt) #"\b(const|volatile|mutable)\b" ""))]
+    (boolean (and (not (re-find #"[*&]$" s))
+                  (some (fn [x] (some :targ (try (lookup scope x) (catch arbace.lang.ExceptionInfo _ nil)))) (distinct (re-seq #"[A-Za-z_]\w*" s)))))))
+
 (def ^:dynamic *layout-doubt* "An atom a static_assert's check binds: the first type whose size or alignment it asks and whose layout is not surely known." nil)
 
 (defn- sure-layout?
@@ -2537,53 +2551,19 @@
                              (every? #(and (:cls %) (sure-layout? {:k :class :id (:cls %)})) (:bases c)))))
       false)))
 
-(def ^:dynamic *packs*
-  "The unit's #pragma pack directives, {FILE [[[OFFSET ALIGNMENT-or-nil] ...] ...]}, a list for each time the file was entered, in order
-  (pack-states'), the main file's under nil."
-  nil)
-
-(defn pack-states
-  "*packs* of the unit's events in the preprocessor's order, [:enter FROM OFFSET PATH] a file entered and [:pack FILE OFFSET TEXT] a
-  directive (the GCC manual's \"Structure-Layout Pragmas\": pack-step has their rules); one state for them
-  all: a header is laid out as its includer says, and what a header leaves holds after its #include."
-  [evs]
-  (let [note (fn [out f x] (update out f (fn [segs] (let [segs (or segs [[]])] (conj (pop segs) (conj (peek segs) x))))))
-        ;; the files entered and not left, [FILE OFFSET-of-its-open-#include], the innermost last
-        back (fn [in f] (let [i (last (keep-indexed (fn [i [g]] (when (= g f) i)) in))] (if i (subvec in 0 (inc (long i))) (conj in [f nil]))))]
-    (loop [[[k f off x] & more :as evs] (seq evs) in [[nil nil]] cur nil st () out {nil [[]]}]
-      (cond
-        (empty? evs) out
-        (= :enter k) (let [in (back in f)]
-                       (recur more (conj (assoc-in in [(dec (count in)) 1] off) [x nil]) cur st (update out x (fnil conj []) [[-1 cur]])))
-        :else
-        (let [n (pp/pack-step {:pack cur :stack st} x)]
-          (if (re-find #"^\s*#?\s*(?:pragma)?\s*pack\b" (str x))
-            (let [cur (:pack n) in (back in f)]
-              (recur more in cur (:stack n) (reduce (fn [out [g o]] (note out g [o cur])) (note out f [off cur]) (filter second (pop in)))))
-            (recur more in cur st out)))))))
-
-(defn- pack-at "The #pragma pack alignment in force at the end of class node `n`, or nil." [n]
-  (when (seq *packs*)
-    (let [e (get-in n [:range :end]) f (or (:file e) (get-in n [:range :begin :file])) off (:offset e)
-          segs (or (get *packs* f) (when-not (header-node? n) (get *packs* nil)))]
-      (when off
-        (let [vs (distinct (for [seg segs] (second (last (take-while #(< (long (first %)) (long off)) seg)))))]
-          (if (next vs)
-            (when-not (checking?) (fail :packed "a class of a file included under two #pragma pack states"))
-            (first vs)))))))
-
 (defn- member-align
   "Member `k`'s facts for abi's layout ({} when it has none): :align its own, :talign its typedef's, :packed, :pack #pragma pack's
   (`cp` and `pk` the class's); :strict in the code generator, whose loads and stores take a type's alignment, so that a member less
   aligned than its type is refused where the class's layout is asked."
   [scope k cp pk]
-  (let [al (attr-align scope k) ta (typedef-align scope (get-in k [:type :qualType])) pa (or cp (gnu-packed? k))]
+  (let [al (attr-align scope k) ta (typedef-align scope (get-in k [:type :qualType])) pa (and (gnu-packed? k) (or (:isBitfield k) (not (targ-type? scope (get-in k [:type :qualType])))))]
     (cond-> {}
       al (assoc :align al)
       ta (assoc :talign ta)
       pa (assoc :packed true)
+      cp (assoc :cpacked true) ; the class's attribute, which abi's packable? asks of the member's type
       pk (assoc :pack pk)
-      (and (or pa pk ta) (not (checking?))) (assoc :strict true))))
+      (and (or pa cp pk ta) (not (checking?))) (assoc :strict true))))
 
 (defn- init-kid
   "A variable declaration's initializer node: its first child that is not an attribute (__attribute__((init_priority(N)))
@@ -2750,8 +2730,10 @@
 
 (defn- find-redecl [scope f]
   (let [^java.util.HashMap m (:names scope)
+        ;; (cpp-shared-ptr-1223: nor is a specialization one of another template's, `<Big T> int h(T)` and `<class T> int h(T)` both with
+        ;; h<long>, nor of a function that is no template's, [temp.fct]/2: both defined outside their class, the one had the other's body)
         other-spec? (fn [g] (when-let [{:keys [tid args]} *instantiating*]
-                              (let [ti (:tinst g)] (and ti (= tid (:tid ti)) (not= args (:args ti))))))]
+                              (let [ti (:tinst g)] (or (nil? ti) (not= tid (:tid ti)) (not= args (:args ti))))))]
     (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e))))
                              ;; (cpp-decl2, the checker: a base's member a using-declaration names is no declaration the class's
                              ;; own member redeclares: it hides it or overloads it, [namespace.udecl]/14, cx-udecl-hide!)
@@ -3291,9 +3273,9 @@
   block scope over it with the parameters ([basic.scope.param]: a trailing return type's decltype names them, `->
   decltype(make_move_iterator(__it.base()))`, G4), each with its index (:fpi, a dependent decltype's fp_ in the mangling,
   CP391 (a))."
-  [rs n]
+  [rs n & [always?]]
   (let [qt (get-in n [:type :qualType])]
-    (if (and qt (or (str/includes? qt "decltype") (str/includes? qt "noexcept(")))
+    (if (and qt (or always? (str/includes? qt "decltype") (str/includes? qt "noexcept(")))
       (let [ps (new-scope :block rs :fn-type true)
             pns (vec (param-nodes n))
             packed (mapv #(boolean (re-find #"\.\.\.\s*$" (or (get-in % [:type :qualType]) ""))) pns)
@@ -3443,11 +3425,18 @@
   (let [rc (:trailingRequiresClause n)
         ;; (its parameters in scope: requires { __lhs.base() == __rhs.base(); }, G4)
         rps (when rc (let [ps (new-scope :block scope)]
-                       (doseq [pn (param-nodes n) :when (:name pn)]
-                         (when-let [t (try (resolve-type scope (get-in pn [:type :qualType])) (catch arbace.lang.ExceptionInfo _ nil))]
+                       (doseq [pn (param-nodes n) :when (:name pn)
+                               :let [qt (str (get-in pn [:type :qualType]))
+                                     ;; (cpp-shared-ptr-1223: a function parameter pack, `(T... x) requires (sizeof...(x) > 1)`, its name standing
+                                     ;; for the expanded parameters, as a requires-expression's: the clause had been "not satisfied", x unbound)
+                                     fty (when (re-find #"\.\.\.\s*$" qt) (try (resolve-type scope (str "void (" qt ")")) (catch arbace.lang.ExceptionInfo _ nil)))
+                                     pk (when (and (= :fn (:k fty)) (not-any? #(= :pack-exp (:k %)) (:ps fty))) (:ps fty))]]
+                         (if pk
+                           (enter! ps (:name pn) {:e :varpack :ids (mapv (fn [t] (let [id (next-id)] (swap! *vars* assoc id {:id id :name nil :ty t :storage :param}) id)) pk)})
+                         (when-let [t (try (resolve-type scope qt) (catch arbace.lang.ExceptionInfo _ nil))]
                            (let [id (next-id)]
                              (swap! *vars* assoc id {:id id :name (:name pn) :ty t :storage :param})
-                             (enter! ps (:name pn) {:e :var :id id}))))
+                             (enter! ps (:name pn) {:e :var :id id})))))
                        ps))
         ;; (cpp-s11: a member of a class template's specialization whose arguments name a class not finished yet, the
         ;; derived class of a CRTP base being instantiated for it -- view_interface<subrange<...>>'s `empty() requires
@@ -5016,7 +5005,9 @@
                 :when (> (count lens) 1)]
           (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding an alignment-specifier" {:codegen/refused :pack :cx/node n}) n)))
       (when-let [a (attr-align scope n)] (abi/update-cls! id assoc :align-attr a))
-      (let [cls-packed (gnu-packed? n) cls-pack (pack-at n)
+      (let [cls-packed (gnu-packed? n) cls-pack (:_pack n)
+            _ (when cls-pack (abi/update-cls! id assoc :pack cls-pack :strict (not (checking?))))
+            _ (when cls-packed (abi/update-cls! id assoc :packed-attr true :strict (not (checking?))))
             access (atom (if (= "class" (:tagUsed n)) :private :public))]
         ;; (cpp-s5: the unnamed class an anonymous member's type names is this body's last one: a class the members'
         ;; declarations instantiate meanwhile declares its own unnamed ones, which took its place; <format>'s
@@ -5228,9 +5219,10 @@
                                                                      true (merge (member-align cs k cls-packed cls-pack))
                                                                      ;; [[no_unique_address]] on a member of class type: potentially
                                                                      ;; overlapping ([intro.object]/8, Itanium §1.1; cpp-gatefix)
-                                                                     (and (not bits) (abi/class? (abi/unq ft))
+                                                                     (and (not bits)
                                                                           (some #(and (= "NativeAttr" (:kind %)) (= "no_unique_address" (:_std %))) (:inner k)))
-                                                                     (assoc :nua true)))
+                                                                     ;; (another type's takes no less, but its class is no POD for the layout, abi's pod-for-layout?)
+                                                                     (assoc (if (abi/class? (abi/unq ft)) :nua :nua-scalar) true)))
                           (if (:name k)
                             (enter! cs (:name k) {:e :field :cls id :i i :pos -1})
                             ;; an anonymous union or struct member: its members named in the class ([class.union.anon])
@@ -6007,7 +5999,9 @@
                                                              ;; access as a member of its class, [namespace.udecl]/19)
                                                              ;; (cpp-rt-own3, DECISION 510-1 (a): and the code generator's, for queue 510's
                                                              ;; implicit object parameter of a using-declared member)
-                                                             (and (:cls scope) (= :fn (:e e)) (:cls (fnd (:id e))))
+                                                             ;; (cpp-shared-ptr-1223: and a member function template's)
+                                                             (and (:cls scope) (or (and (= :fn (:e e)) (:cls (fnd (:id e))))
+                                                                                   (and (not (checking?)) (= :tmpl (:e e)) (= :fn (:tk e)))))
                                                              (assoc :ucls (:cls scope) :uaccess (or *member-access* :public))
                                                              ;; (queue 602: a namespace's or a block's synonym marked, declare-fn!'s rule)
                                                              (and (checking?) (not (:cls scope)) (or (#{:fn :var :type} (:e e)) (and (= :tmpl (:e e)) (= :fn (:tk e)))))
@@ -6543,6 +6537,13 @@
       (let [g (fnd x)] (when (and (:defaulted g) (not (:ool-defaulted g)) (or (copy-assign? g id) (move-assign? g id))) (upd-fn! x assoc :trivial (trivial-assign? id)))))
     (abi/update-cls! id assoc :user-ctor (boolean (seq (filter #(not (:implicit (fnd %))) (:ctors (abi/cls id)))))
                      :user-dtor (boolean (let [d (:dtor (abi/cls id))] (and d (not (:implicit (fnd d))))))
+                     ;; (what makes the class no POD for abi's layout: a constructor declared, a template's or a defaulted one too, and a
+                     ;; destructor or a copy assignment the user provides, neither defaulted nor deleted where it is declared: g++;
+                     ;; `struct { int i; char c; ~X() = default; }` had its tail reused; cpp-pack-1223)
+                     :layout-user (let [given? (fn [g] (not (or (:implicit g) (:deleted g) (and (:defaulted g) (not (:ool-defaulted g)) (not (:out-of-line-default g))))))]
+                                    (boolean (or (some #(not (:implicit (fnd %))) (:ctors (abi/cls id))) (seq (:ctor-tmpls (abi/cls id)))
+                                                 (when-let [d (:dtor (abi/cls id))] (given? (fnd d)))
+                                                 (some #(let [g (fnd %)] (and (copy-assign? g id) (given? g))) (:methods (abi/cls id))))))
                      :user-copy-assign (boolean (some #(let [g (fnd %)] (and (copy-assign? g id) (not (:implicit g)))) (:methods (abi/cls id)))))
     ;; the vtable: the primary base's slots, overridden, then the new virtual functions (a destructor two slots)
     (when (abi/dynamic? id)
@@ -11424,7 +11425,12 @@
                            ucls (when (and oc obj (:cls f) (not (:static f)) (not= :ctor (:kind f)))
                                   (when-let [oid (class-id (:ty obj))]
                                     (when (and (not= oid (:cls f)) (abi/derived-from? oid (:cls f)))
-                                      (some (fn [[_ e]] (when (and (= :fn (:e e)) (= cid (:id e))) (:ucls e))) (class-lookup oid (:name f))))))
+                                      ;; (cpp-shared-ptr-1223: a specialization by its template: an overload set of `[](auto)` and
+                                      ;; `[](double)`, `using F::operator()...`, had been ambiguous, the template taken for its base's)
+                                      (some (fn [[_ e]] (when (or (and (= :fn (:e e)) (= cid (:id e)))
+                                                                  (and (= :tmpl (:e e)) (:tinst f) (= (:id e) (:tid (:tinst f)))))
+                                                          (:ucls e)))
+                                            (class-lookup oid (:name f))))))
                            _ (when (and ucls (System/getenv "CPP_UCLS_TRACE")) (binding [*out* *err*] (println "ucls" (:name f) (:name (abi/cls ucls)) (:name (abi/cls (:cls f))))))
                            oc (let [oid (when (and oc obj (:cls f) (not (:static f)) (not= :ctor (:kind f))) (class-id (:ty obj)))
                                     mc (or ucls (:cls f))]
@@ -17686,6 +17692,23 @@
              :when (and (map? x) (#{"VarDecl" "ParmVarDecl" "BindingDecl" "DecompositionDecl"} (:kind x)) (:name x))]
          (:name x))))
 
+(defn- placeholder-concept
+  "cpp-shared-ptr-1223, [dcl.spec.auto]/1: the type-constraint written before a parameter's `auto`, with its template arguments, in
+  brackets that nest (`n::Pr<n::pair<int, int>> auto x`, whose call operator had dropped out), or nil."
+  [^String qt]
+  (when-let [[_ before] (re-find #"(?s)^(.*?)\s*\bauto\b" qt)]
+    (let [before (str/trimr before)
+          open (if (str/ends-with? before ">")
+                 (loop [i (dec (count before)) d 0]
+                   (when (>= i 0)
+                     (let [c (.charAt ^String before i)
+                           d (cond (#{\> \) \]} c) (inc d) (#{\< \( \[} c) (dec d) :else d)]
+                       (if (zero? d) i (recur (dec i) d)))))
+                 (count before))]
+      (when open
+        (when-let [nm (re-find #"(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*\s*$" (subs before 0 open))]
+          (str nm (subs before open)))))))
+
 (defn- generic-lambda-expr
   "CP290 (a): a generic lambda ([expr.prim.lambda.closure]/3-4: a parameter declared `auto` or a template-parameter-list):
   its closure's function call operator is a member function template, one invented type template parameter for each
@@ -17713,8 +17736,9 @@
                      (if (re-find #"\bauto\b" qt)
                        (let [nm (str "__lambda_auto_" (swap! inv inc))
                              ;; (cpp-tpl2: a constrained placeholder, `False auto t`: the type-constraint the invented
-                             ;; parameter's, [dcl.fct]/22, its spelling taken out of the parameter's type)
-                             [_ tc] (when (checking?) (re-find #"((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*(?:\s*<[^<>]*>)?)\s+auto\b" qt))
+                             ;; parameter's, [dcl.fct]/22, its spelling taken out of the parameter's type; cpp-shared-ptr-1223: the
+                             ;; code generator's too, `Small __lambda_auto_1` had named no type and the call operator dropped out)
+                             tc (placeholder-concept qt)
                              tc (when (and tc (not (#{"const" "volatile" "signed" "unsigned"} tc))) tc)
                              qt (if tc (str/replace-first qt (re-pattern (str (java.util.regex.Pattern/quote tc) "\\s+(?=auto\\b)")) "") qt)]
                          (assoc-in (cond-> (assoc p :_inv nm :_invpack (boolean (re-find #"\.\.\.\s*$" qt)))
@@ -17737,8 +17761,9 @@
         qt (str (or tr "auto") " (" (str/join ", " (map #(get-in % [:type :qualType]) pn)) ")" (when-not mutable " const"))
         pattern (cond-> {:kind "CXXMethodDecl" :name "operator()" :type {:qualType qt} :inline true
                          :inner (conj (vec (map #(dissoc % :_inv :_invpack :_invtc) pn)) body) :_b (:_b n)}
-                  ;; (cpp-tpl2, the checker: its trailing requires-clause, the parser's :_glam :trc)
-                  (and (checking?) (:trc glam)) (assoc :trailingRequiresClause (:trc glam))
+                  ;; (cpp-tpl2, the checker: its trailing requires-clause, the parser's :_glam :trc; cpp-shared-ptr-1223: the code
+                  ;; generator's too, which had dropped both clauses without a word)
+                  (:trc glam) (assoc :trailingRequiresClause (:trc glam))
                   tr-loc (assoc :_tr-loc tr-loc))
         encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
         inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
@@ -17756,7 +17781,7 @@
         _ (let [h (or (:declare @hooks) (fail :generic-lambda "a generic lambda without templates"))]
             (h cs (cond-> {:kind "FunctionTemplateDecl" :name "operator()" :inner (conj tps pattern) :_b (:_b n)}
                     ;; (cpp-tpl2, the checker: its template-head's requires-clause, the parser's :_glam :rc)
-                    (and (checking?) (:rc glam)) (assoc :requiresClause (:rc glam)))))
+                    (:rc glam) (assoc :requiresClause (:rc glam)))))
         tid (some #(when (= :tmpl (:e %)) (:id %)) (.get ^java.util.HashMap (:names cs) "operator()"))
         _ (when-not tid (fail :generic-lambda "the call operator template not declared"))
         ;; clang names a closure Ul<the parameters, the template's own>E_ in an inline function's body

@@ -3490,6 +3490,19 @@
       (res t-int :v (when x (cond (str/includes? b "isinf") (if (Double/isInfinite x) 1 0)
                                   (str/includes? b "isnan") (if (Double/isNaN x) 1 0)
                                   :else (if (or (Double/isInfinite x) (Double/isNaN x)) 0 1)))))
+    ;; llvm-direct-cures-1223 (ad027's reading): the type-generic isnan and issignaling of a constant, folded as gcc folds them
+    ;; (fold_builtin_classify, fold-const-call.cc), so a file-scope array's bound may use them: a signaling NaN of a nans builtin
+    ;; of a tag real_nan reads (its :snan-const; another tag's call is no constant to gcc, a80665d's F2) is a NaN and signaling,
+    ;; and cast to another real type a quiet one (:snan-conv, F3); a number by its value (the checker's NaN values are quiet
+    ;; ones: nan's, nan-payload's); an operand hiding a side effect, or of no value, is no constant (computed at run time,
+    ;; issignaling-node's)
+    ("__builtin_isnan" "__builtin_issignaling")
+    (let [r0 (first ras) v (:v r0) sig (= b "__builtin_issignaling")]
+      (res t-int :v (when (and (= 1 (count ras)) (not (:eff r0)))
+                      (cond (or (:snan-const r0) (= :same (:snan-conv r0))) 1
+                            (= :quiet (:snan-conv r0)) (if sig 0 1)
+                            (:ld r0) 0
+                            (number? v) (if (and (not sig) (Double/isNaN (double v))) 1 0)))))
     ;; item 359's round A (decision 86, gcc 15.2's answers data/885q n11 to n17, 111 to 117): the comparison macros' builtins over
     ;; two constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call is built (fold_build_call_array_loc):
     ;; each operand converted to the wider real type (an integer to the real one's), isunordered 1 when either is a NaN, else 0;
@@ -3591,6 +3604,10 @@
       (:struct :union) (boolean (.get ^HashMap (:rec t) :var-size))
       false)))
 
+(def ^:private ^:dynamic *chosen*
+  "A volatile given the association generic-select takes (const-class, where no results are kept); nil."
+  nil)
+
 (defn- generic-select [f]
   (let [[_ ctl & assocs] f
         type-op (:c/type (meta f))
@@ -3616,7 +3633,7 @@
                       r)))
         [r a] (or @chosen @default [(res t-invalid) nil])]
     ;; the chosen association, for ci's builder (CS95 (a))
-    (when a (record! a :chosen))
+    (when a (record! a :chosen) (some-> *chosen* (vreset! a)))
     r))
 
 (declare probe-type probe-let)
@@ -4573,7 +4590,9 @@
   [f]
   (let [nm (cond (symbol? f) (name f) (and (seq? f) (= 'c/id (first f))) (second f))
         ;; equal strings are one object to a constant's difference and comparison (gcc's operand_equal_p), as they are when they run
-        str-at (fn [] {:at {:base (if-let [[bs] (string-bytes f)] [:string bs] (if (seq? f) [:string (rest f)] [:string nm])) :al 1 :str true} :rd :any})
+        str-at (fn [] {:at {:base (if-let [[bs] (string-bytes f)] [:string bs] (if (seq? f) [:string (rest f)] [:string nm])) :al 1 :str (not nm)} :rd :any})
+        ;; an element's or a member's address, at offset 0 too: gcc knows an object's not to be null, not a part's
+        in (fn [l] (if (map? (:at l)) (assoc-in l [:at :part] true) l))
         through (fn [p] ; the object the pointer p points to
                   (let [p (if (and (seq? p) (= 'c/expr (first p))) (second p) p)]
                     (if (and (seq? p) (= 'addr (first p)))
@@ -4581,7 +4600,7 @@
                       (let [c (const-class p)] (case (:k c) :at {:at (:at c)} :num {:at {:num true}} nil)))))
         part (fn [l ^String mn t]
                  (let [rd (:rd l) ut (unq t)]
-                   (assoc l :rd (cond (= :any rd) :any
+                   (assoc (in l) :rd (cond (= :any rd) :any
                                       (:ini rd) (let [i (:ini rd)
                                                       els (when (seq? i) (case (first i) init (rest i) compound-lit (drop 2 i) nil))]
                                                   (if (nil? els)
@@ -4620,7 +4639,7 @@
             (when (= :num (:k i))
               (if (= :array (:k t))
                 (when-let [l (const-lval a)]
-                  (assoc l :rd (let [rd (:rd l)]
+                  (assoc (in l) :rd (let [rd (:rd l)]
                                  (cond (= :any rd) :any
                                        (:ini rd) (let [x (:ini rd) v (:v i)
                                                        els (when (and (seq? x) (#{'init 'compound-lit} (first x))) (drop (if (= 'init (first x)) 1 2) x))
@@ -4631,12 +4650,12 @@
                                                      (when (< -1 v (count els)) {:ini (nth els v) :t (:of t) :rs (:rs rd)})
                                                      :any))
                                        :else nil))))
-                (if (= :vector (:k t)) (dissoc (const-lval a) :rd) (dissoc (through a) :rd)))))
+                (if (= :vector (:k t)) (dissoc (in (const-lval a)) :rd) (dissoc (in (through a)) :rd)))))
           (= '-> h) (loop [l (through a) t (:to (decay (unq (:t (res-of a))))) ms (drop 2 f)]
                       (if (and l (seq ms))
                         (recur (part l (name (first ms)) t) (:t (member (unq t) (name (first ms)))) (next ms))
                         l))
-          (#{'real 'imag} h) (const-lval a)
+          (#{'real 'imag} h) (in (const-lval a))
           (str/starts-with? (name h) ".-") (when-let [l (const-lval a)] (part l (subs (name h) 2) (:t (res-of a))))
           :else nil)))))
 
@@ -4704,7 +4723,7 @@
                                                      (when x (first (conv-res x t)))))
                            :else num)))))
         off (fn [x c k] ; the address x moved by the number c, k bytes each
-              (assoc-in x [:at :al] (let [v (:v c)] (if (integer? v) (let [o (*' v k)] (if (zero? o) (:al (:at x)) (min (long (:al (:at x) 1)) (long (min 4096 (Long/lowestOneBit (long (mod o 4096)))))))) 1))))
+              (assoc-in (if (and (integer? (:v c)) (zero? (:v c))) x (assoc-in x [:at :part] true)) [:at :al] (let [v (:v c)] (if (integer? v) (let [o (*' v k)] (if (zero? o) (:al (:at x)) (min (long (:al (:at x) 1)) (long (min 4096 (Long/lowestOneBit (long (mod o 4096)))))))) 1))))
         step (fn [x] (let [p (decay (unq (:t (res-of x))))] (if (ptr-type? p) (or (size-of (unq (:to p))) 1) 1)))
         arith (fn [h x y a b] ; x h y, the classes a and b
                 (let [[ka kb] [(:k a) (:k b)] va (:v a) vb (:v b)
@@ -4749,7 +4768,7 @@
           (cond (= :void (:k t)) nil
                 (= :num (:k x)) (assoc num :v (if (some? (:v r)) (:v r) (when (number? (:v x)) (first (conv-res (assoc (res-of b) :v (:v x)) t)))))
                 (ptr-type? t) x
-                (= :bool (:k t)) (when (and (#{:ptr :array :fn} (:k from)) (not (:weak (:at x))) (not (:str (:at x)))) (assoc num :v 1))
+                (= :bool (:k t)) (when-not (:weak (:at x)) (assoc num :v 1))
                 (int-type? t) (when (= 64 (long (first (int-bits t)))) x)
                 :else nil)))
       (or (some? (:v r)) (:ld r) (:dec r)) (assoc num :v (:v r))
@@ -4767,9 +4786,10 @@
         c/expr (const-class a)
         addr (when-let [l (const-lval a)] (at (:at l)))
         label-addr {:k :at :at {:base :label :al 1}}
-        generic (if-let [^IdentityHashMap m (cx :results)]
-                  (when-let [x (first (filter #(= :chosen (.get m %)) (drop 2 f)))] (const-class (second x)))
-                  num)
+        generic (when-let [x (if-let [^IdentityHashMap m (cx :results)]
+                               (first (filter #(= :chosen (.get m %)) (drop 2 f)))
+                               (let [c (volatile! nil)] (binding [*chosen* c] (quietly #(ex f))) @c))] ; the read level (bin/ci dg) keeps none
+                  (const-class (second x)))
         (+ - bit-not)
         (if (= 1 (count (rest f)))
           (let [x (const-class a)]
@@ -4802,7 +4822,7 @@
             (sampled f))
         ? (let [x (const-class a) v (class-truth x) [p q] (if (= 3 (count (rest f))) [b c] [a b])]
             (cond (some? v) (const-class (if v p q))
-                  (= :num (:k x)) (let [p (const-class p) q (const-class q)] (if (= :num (:k p) (:k q)) num (or p q))) ; which is read is not known here
+                  (= :num (:k x)) (let [p (const-class p) q (const-class q)] (if (= :num (:k p) (:k q)) num (when-let [c (or p q)] (if (= :num (:k c)) num c)))) ; which is read is not known here
                   :else (or (when (and (= p q) (not= p a) (= :none (operand-effects a (res-of a)))) (const-class p)) (sampled f))))
         (arbace.core/deref aget ->) (read)
         (real imag) (when (= :num (:k (const-class a))) num)
@@ -4845,7 +4865,7 @@
               (cond
                 (and (seq? e) (= 'init (first e))) (doseq [x (rest e)] (leaf x nil false))
                 (or (keyword? e) (and (seq? e) (#{'at 'c/embed} (first e))) (number? e) (char? e)
-                    (and (string? e) (not (and dt (= :bool (:k (unq dt))))))) nil
+                    (and (string? e) (not= :bool (:k (unq (or dt (.get ^IdentityHashMap @walked e) t-int)))))) nil
                 ;; a compound literal's value is its list's (one of static storage was asked itself)
                 (and (seq? e) (= 'compound-lit (first e)) (or (not= :array (:k (unq (:t (res-of e))))) (and top (= :array (:k (unq t))))))
                 (when-not (or (file-scope?) (:static (meta e))) (binding [*fold-arg* true] (doseq [x (drop 2 e)] (leaf x nil false)))) ; gcc folds no const object there
@@ -4853,9 +4873,10 @@
                 (let [c (const-class e)]
                   (cond
                     (nil? c) (no! e "initializer element is not constant")
-                    ;; whether an address is null (gcc's -fsyntax-only takes an object's, `static _Bool b = &x;`, and its code generator refuses it)
+                    ;; whether an address is null: an object's or a function's own is not, a part's, a string's or a weak symbol's is not asked
                     (and (= :at (:k c)) (= :bool (:k (unq (or dt (.get ^IdentityHashMap @walked e) t-long)))))
-                    (no! e "initializer element is not computable at load time")
+                    (when (or (:part (:at c)) (:str (:at c)) (:weak (:at c)) (int-type? (unq (:t (res-of e)))))
+                      (no! e "initializer element is not computable at load time"))
                     ;; an address as an integer, to a narrower one
                     (and (= :at (:k c)) (int-type? (unq (:t (res-of e)))))
                     (let [dt (unq (or dt (.get ^IdentityHashMap @walked e) t-long))]
@@ -4972,7 +4993,7 @@
                      (dec-mix! (decay (unq (:t l))) (decay (unq (:t r))))
                      ;; (c-silent-4-1223: `i <<= 2.0` and `i %= 2.0` were taken)
                      (let [tl (unq (:t l)) tr (unq (:t r))]
-                       (when (and (re-find #"^(<<|>>|%|bit-)" (str (second args))) (arith-type? tl) (arith-type? tr) (not (and (int-type? tl) (int-type? tr))))
+                       (when (and (re-find #"^(<<|>>|%|bit-)" (str (second args))) (scalar-type? tl) (scalar-type? tr) (not (and (int-type? tl) (int-type? tr))))
                          (err! (str "invalid operands to binary " (second args)))))
                      (emit! (res (value-type l) :bits (:bits l)))))
             aset (let [[a i v] args
@@ -5023,6 +5044,11 @@
                                                   ;; 838: a pointer's value as an integer is no integer constant expression (6.6p8)
                                                   :nice (or (:nice r) (and (int-type? ut) (some? (pv-of r))))
                                                   :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))
+                                                  ;; llvm-direct-cures-1223 (a80665d's F3): a constant signaling NaN cast to a
+                                                  ;; real binary type, for the classifiers' fold alone: to its own type still
+                                                  ;; signaling (:same), to another quieted (:quiet, gcc's real_convert)
+                                                  :snan-conv (when (and (:snan-const r) (#{:float :double :ldouble} (:k ut)))
+                                                               (if (= (:k ut) (:snan r)) :same :quiet))
                                                   :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? ut)) (:ld r) (:v r)) t)))
                                              cv) r))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
