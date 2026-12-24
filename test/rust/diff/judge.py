@@ -89,7 +89,7 @@ def judge(w, roads):
         rows, whys = [], Counter()
         for n in names:
             d = f"{w}/{n}"
-            ref = refusals(read(f"{d}/build-run.log"), read(f"{d}/{n}.codegen-fallback.txt")) if road == "front" else {}
+            ref = refusals(read(f"{d}/build-run.log"), read(f"{d}/{n}.codegen-fallback.txt")) if road in ("front", "clang", "clang2") else {}
             for x in ref.pop("main", []):
                 whys["of no case: " + x[:150]] += 1
             why = read(f"{d}/{road}.why").strip()

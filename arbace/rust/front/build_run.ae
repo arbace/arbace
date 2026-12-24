@@ -507,6 +507,28 @@
                        [(* k stride) (* (inc k) stride) ety]))
         elem-ty (atom nil)
         local-ty (fn [l] (if (= l ::elem) @elem-ty (:ty (nth (:locals pb) l nil))))
+        ;; rust-run-takes-1224: a place of fields and indices within a local's value held as bytes (`O.y` of `P { x, ..P::O }`, `T[i].0`), by the
+        ;; layouts, as CTFE projects it; nil where a projection is another's or a layout is not known
+        by-layout (fn [o p]
+                    (when (and layout-of (not= *fault* "rf-ctfe-place"))
+                      (let [ly (fn [t] (try (layout-of t) (catch Throwable _ nil))) v0 (get @env (second p))]
+                        (loop [v v0 t (local-ty (second p)) ps (drop 2 p)]
+                          (cond
+                            (or (nil? t) (nil? (:bytes v))) nil
+                            (empty? ps) (assoc (select-keys v [:bytes :relocs :init]) :align (or (:align (ly t)) 1) :ty t)
+                            :else
+                            (let [l (ly t) k (first ps) st (nth t 2 nil)
+                                  [off t2] (cond (nil? l) nil
+                                                 (and (seq? k) (= 'field (first k)) (vector? (:fields l))) [(nth (:fields l) (second k) nil) (nth k 2 nil)]
+                                                 (and (seq? k) (= 'index (first k)) (seq? st) (= "array" (name (first st))) (:size (ly (second st))))
+                                                 [(* (long (bytes->int (:bytes (or (get @env (second k)) (no "an index not assigned" o))))) (long (:size (ly (second st))))) (second st)])
+                                  sz (when (and off t2) (:size (ly t2)))]
+                              (when sz
+                                (let [lo (long off) hi (+ lo (long sz))]
+                                  (when (> hi (count (:bytes v))) (no "a place out of the value" o))
+                                  (recur (cond-> {:bytes (subvec (vec (:bytes v)) lo hi) :relocs (vec (for [[ro n] (:relocs v) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))}
+                                           (:init v) (assoc :init (subvec (vec (:init v)) lo hi)))
+                                         t2 (rest ps))))))))))
         operand (fn [o]
                   (case (first o)
                     const (let [[_ text tyf v] o
@@ -640,8 +662,9 @@
                                           (when (and (zero? (long (second (nth p 2)))) (nil? (:parts v))
                                                      (let [t (:tc (meta (local-ty (second p))))] (and (vector? t) (= :tuple (first t)) (= 1 (count (second t))))))
                                             v)
+                                          (by-layout o p)
                                           (no "a field of a value without its fields" o)))
-                                  :else (or (get @env (loc-of p)) (no "a local not assigned" o))))
+                                  :else (or (when (and (seq? p) (< 3 (count p))) (by-layout o p)) (get @env (loc-of p)) (no "a local not assigned" o))))
                     ;; queue 600c: Operand::RuntimeChecks as the compile-time machine answers it (tcx.sess.ub_checks(),
                     ;; contract_checks()): false, std's units built without debug assertions (check_language_ub in
                     ;; repeat_u16's wrapping_shl, str::count's SKIP_BYTES); overflow checks left to the CTFE
@@ -1546,7 +1569,8 @@
                                           (throw (ex-info (str "no callee in the record for " (second f)) {}))))]
                         (list 'call f args dest target (unwind u) cal l 0))
                  assert (let [[_ c e m target u] t
-                              t (if-let [sp (get (:assert-spans ours) [c e m])] (vary-meta t assoc :assert-span sp) t)]
+                              ;; (rust-run-takes-1224: its own span first, which the passes keep; the key holds locals they renumber)
+                              t (if (and (:assert-span (meta t)) (not= *fault* "rf-assert-place")) t (vary-meta t assoc :assert-span (get (:assert-spans ours) [c e m])))]
                           (list 'assert c e m target (unwind u) (if-let [al (:assert-loc facts)] (al t) loc) 0))
                  ;; C6-4 (a): the drop's glue, drop_glue::<T> of the dropped local's type when it needs drop (facts' :drop-glue,
                  ;; mono's drop-glue-symbol); none (nil) codegen reads as no drop at all: a plain branch
@@ -4938,6 +4962,9 @@
         ;; program's statics mono's facts alone (G2), their values the program's own (static-bytes, else the CTFE of the static's
         ;; body), and core's bodies the exported vocabulary's (RF_CORE_NATIVE, G1) with no record's body to judge them by
         record-less? (and (empty? rec-bodies) (not-any? #(= 'mir/static (first %)) forms))
+        ;; (rust-run-takes-1224: a run whose record only stands beside it, rust-diff's, RF_OWN_CONSTS=1: the program's constants evaluated
+        ;; here too where that takes a type's layout, an inline const or a constant's expression; else those bodies are the record's)
+        own-consts? (or record-less? (= "1" (System/getenv "RF_OWN_CONSTS")))
         rec-langs (or (second (some #(when (= 'mir/langsyms (first %)) %) forms)) {})
         tally (atom {})
         refusals (atom {})
@@ -4994,7 +5021,7 @@
                     build/*static-bytes-defer-own* true
                     build/*refuse-unresolved* record-less?
                     tc/*refuse-calls* record-less?
-                    bc/*fn-inline-consts* record-less?]
+                    bc/*fn-inline-consts* own-consts?]
           (bc/build-program front-dir n
             (fn [bodies]
               (mem-mark (str n (if warm " front (probe state: no body built)" " bodies built")))
@@ -5268,6 +5295,27 @@
                                                 (vec (drop n0 out))))}))))
                     glue-more (:more glue-shims)
                     glue-shims (:out glue-shims)
+                    ;; (the program's bodies as the run's codegen takes them: after the passes, so that a call a
+                    ;; runtime pass made is among them, ElaborateDrops' `<Box<u64> as Drop>::drop` of a box whose
+                    ;; contents moved out, which the collector's walk of the built body did not see)
+                    prog-bodies-of (fn [insts?]
+                          (let [prog-named (vec (for [[nm b] bodies :when b]
+                                         [nm
+                                           (or (when-let [st (:stages b)]
+                                                 (let [lp (last (filter #(contains? st %) (map first @(requiring-resolve 'arbace.rust.front.passes/pipeline))))
+                                                       bk ((requiring-resolve 'arbace.rust.front.passes/body-key) b)
+                                                       r (get-in st [lp bk])
+                                                       pre (str bk "::promoted[")]
+                                                   (when (and r (not (:error r)))
+                                                     (assoc r :promoted-bodies (into {} (for [[kk pb] (get st lp) :when (and (str/starts-with? kk pre) (not (:error pb)))]
+                                                                                          [(:promoted pb) pb]))))))
+                                               b)]))]
+                            ;; (rust-diff-1223: with no record, the instances of the program's generic functions too: `f(x)` in
+                            ;; `once::<{closure}>`, F: FnOnce, calls the closure's ClosureOnceShim, which the body of F names not)
+                            (into (mapv second prog-named)
+                                          (when insts?
+                                            (let [named (into {} prog-named)]
+                                              (for [[_ [base args]] (:instances facts) :let [b (get named base) i (when b (try (mono/instantiate-runtime n b args) (catch Throwable _ nil)))] :when i] i))))))
                     ;; queue 600e (C2's drop glue, its cascade; C2's shims; the closure to its fixpoint): rounds after the first plan, as rustc's
                     ;; collector walks every item it collects, until a round adds nothing. A round's new bodies (the first's: the plan's
                     ;; instances and the drop shims; then the plan's, the call shims' and the drop shims' each round took) give
@@ -5290,33 +5338,14 @@
                              (with-bindings (assoc (closure-run-bindings facts closure-form)
                                                    #'mono/*fnptr-shims-of-pointers* true
                                                    ;; (queue 600e, the host's review batch B, 4: an inline(always) function taken by reference)
-                                                   #'mono/*refs-inline-always* true)
+                                                   #'mono/*refs-inline-always* true #'mono/*reify-shims* true)
                                (let [by-sym (into {} (for [r rec-bodies] [(:symbol r) r]))
                                      ;; (the first plan's roots, the collector's items and the record's, left out: tried once)
                                      root-seen (java.util.HashSet. ^java.util.Collection (vec (concat (keys (:taken core-plan))
                                                                                                       (keep :symbol (concat (:ext-items facts) (:rec-items facts))))))
-                                     ;; (the program's bodies as the run's codegen takes them: after the passes, so that a call a
-                                     ;; runtime pass made is among them, ElaborateDrops' `<Box<u64> as Drop>::drop` of a box whose
-                                     ;; contents moved out, which the collector's walk of the built body did not see)
-                                     prog-named (vec (for [[nm b] bodies :when b]
-                                                      [nm
-                                                        (or (when-let [st (:stages b)]
-                                                              (let [lp (last (filter #(contains? st %) (map first @(requiring-resolve 'arbace.rust.front.passes/pipeline))))
-                                                                    bk ((requiring-resolve 'arbace.rust.front.passes/body-key) b)
-                                                                    r (get-in st [lp bk])
-                                                                    pre (str bk "::promoted[")]
-                                                                (when (and r (not (:error r)))
-                                                                  (assoc r :promoted-bodies (into {} (for [[kk pb] (get st lp) :when (and (str/starts-with? kk pre) (not (:error pb)))]
-                                                                                                       [(:promoted pb) pb]))))))
-                                                            b)]))
-                                     ;; (rust-diff-1223: with no record, the instances of the program's generic functions too: `f(x)` in
-                                     ;; `once::<{closure}>`, F: FnOnce, calls the closure's ClosureOnceShim, which the body of F names not)
-                                     prog-bodies (into (mapv second prog-named)
-                                                       (when record-less?
-                                                         (let [named (into {} prog-named)]
-                                                           (for [[_ [base args]] (:instances facts) :let [b (get named base) i (when b (try (mono/instantiate-runtime n b args) (catch Throwable _ nil)))] :when i] i))))
+                                     prog-bodies (prog-bodies-of record-less?)
                                      shim-seen (java.util.HashSet. ^java.util.Collection (vec (keep :sym plan-shims)))
-                                     shim-kinds #{"fnptr-shim" "closure-once-shim" "vtable-shim" "clone-shim"}
+                                     shim-kinds #{"fnptr-shim" "closure-once-shim" "vtable-shim" "clone-shim" "reify-shim"}
                                      ;; (a library constant's exported body, each def once, under plan-run's bindings as lib-unit's in-lib
                                      ;; gives them: const-operand-bodies' lookup)
                                      const-memo (atom {})
@@ -5341,6 +5370,7 @@
                                                    (let [b (try (:body (case kind
                                                                          "fnptr-shim" (mono/fnptr-shim-instance n d args)
                                                                          "clone-shim" (mono/clone-shim-instance n args)
+                                                                         "reify-shim" (mono/reify-shim-instance n d args)
                                                                          (mono/closure-shim-instance n kind args)))
                                                                 (catch Throwable e (swap! lines conj (str "record-kept " (:name rec) " (the " kind ": " (why e) ")")) nil))
                                                          k (when (and b (not record-less?)) (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
@@ -5365,7 +5395,8 @@
                                          callees (when (seq fb) (try (mono/unit-callees n fb) (catch Throwable _ nil)))
                                          ;; (queue 600e, 600e-83: and the bodies of the constants they name, rustc's collect_const_value:
                                          ;; a thread_local!'s LocalKey, its closure's ClosureOnceShim, as lib-unit's L2 walks them)
-                                         refs (when (seq fb) (try (mono/unit-refs n (into (vec fb) (const-operand-bodies fb const-body))) (catch Throwable _ nil)))
+                                         refs (when (seq fb) (try (mono/unit-refs n (into (vec fb) (const-operand-bodies fb const-body)))
+                                                                    (catch Throwable e (swap! lines conj (str "refs-refused " (why e))) nil)))
                                          ;; (the items a call shim calls and, in the first round, the program's own calls: unit-callees
                                          ;; over those bodies alone, the instances' own calls the plan's)
                                          sb (concat (keep #(when (:kind %) (:body %)) front) (when (zero? k) prog-bodies))
@@ -5410,7 +5441,17 @@
                                        (recur insts glues shims plines front' (inc k))))))))
                     core-insts (or (:insts rounds) core-insts)
                     glue-shims (into (vec glue-shims) (:glues rounds))
-                    shim-items (into plan-shims (:shims rounds))
+                    ;; rust-run-takes-1224: a run over a record's bodies has no rounds: the ReifyShims of the program's own functions
+                    ;; (a #[track_caller] fn as a pointer or in a vtable), which are neither its bodies nor the library's
+                    own-shims (when (nil? rounds)
+                                (vec (for [[d args sym kind] (try (binding [mono/*reify-shims* true] (mono/unit-refs n (prog-bodies-of true)))
+                                                                  (catch Throwable e (swap! lines conj (str "refs-refused " (why e))) nil))
+                                           :when (and (= kind "reify-shim") (number? d))
+                                           :let [b (try (:body (mono/reify-shim-instance n d args)) (catch Throwable e (swap! lines conj (str "shim-refused " sym " (" (why e) ")")) nil))]
+                                           :when b]
+                                       (do (swap! lines conj (str "shim " kind " " sym " (built natively)"))
+                                           {:rec {:name (str kind " " d (pr-str args)) :symbol sym} :def d :args args :body b :kind kind :sym sym :plan true}))))
+                    shim-items (into plan-shims (concat (:shims rounds) own-shims))
                     core-f (when (or (seq core-insts) (seq glue-shims) (seq shim-items))
                              (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
                                        mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
@@ -5444,7 +5485,7 @@
                                                                                       ;; K2 (G5): and an inline const block (`offset_of!`'s
                                                                                       ;; `const { .. }`), the record-less run's own
                                                                                       (or (str/starts-with? (str (:kind (:def b))) "Const")
-                                                                                          (and record-less? (#{"Fn" "AssocFn"} (str (:kind (:def b))))
+                                                                                          (and own-consts? (#{"Fn" "AssocFn"} (str (:kind (:def b))))
                                                                                                (re-find #"::\{constant#\d+\}$" (str nm)))))))]
                                             [(str "const " nm) b]))
                     const-by-def (into {} (for [[_ b _] bodies :when (and b (= :const (:kind b)) (number? (:id (:def b))))] [(:id (:def b)) b]))
@@ -5511,7 +5552,12 @@
                                                          (swap! depth inc)
                                                          (try (let [as (vec (remove c/region? targs))]
                                                                 (binding [*arg-values* vals]
-                                                                  (eval-promoted (if (empty? as) fb (mono/instantiate-runtime n fb as)) nil nil unit-variant nil nil
+                                                                  ;; (rust-run-takes-1224: with the reader's allocations, `T.len()` of a constant array)
+                                                                  (eval-promoted (if (empty? as) fb (mono/instantiate-runtime n fb as))
+                                                                                 (when-let [da *data-alloc*]
+                                                                                   (fn [_ id] (let [bs (or (alloc-bytes fb id) (throw (ex-info (str "no bytes for allocation " id) {})))]
+                                                                                                [(da {:bytes bs :align 1 :relocs []}) (count bs)])))
+                                                                                 *data-alloc* unit-variant nil nil
                                                                                  (fn [tyf] (mono/type-layout-form n tyf)) local-const true)))
                                                               (catch Throwable x
                                                                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" id (.getMessage x))))
@@ -5527,7 +5573,7 @@
                                                                                                                           [(da {:bytes bs :align 1 :relocs []}) (count bs)])))
                                                                                                          *data-alloc* unit-variant
                                                                                                          (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
-                                                                                                         (when (or record-less? (not (contains? const-bodies text))) (fn [tyf] (mono/type-layout-form n tyf)))
+                                                                                                         (when (or own-consts? (not (contains? const-bodies text))) (fn [tyf] (mono/type-layout-form n tyf)))
                                                                                                          local-const true))]
                                                      (cond (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes))
                                                            (list 'scalar (bytes->int bytes) (count bytes))
@@ -5540,7 +5586,7 @@
                                             ;; (rust-takes-1224: an integer's by core's const methods, whose bodies the run may lack (`const C: u32 =
                                             ;; 3u32.pow(4);`), as a length's and a pattern's: collect's evaluation of its expression)
                                             v (or v (let [id (:id (:def b)) [_ bits] (when (:ret b) (scalar-kind (:ret b)))]
-                                                      (when (and record-less? (number? id) bits (= :const (:const-kind b :const)) (#{:int :uint} (first (:tc (meta (:ret b))))))
+                                                      (when (and own-consts? (number? id) bits (= :const (:const-kind b :const)) (#{:int :uint} (first (:tc (meta (:ret b))))))
                                                         (when-let [x (try (c/in-def id (c/const-int-value* (:expr (:node (c/def-of id))))) (catch Throwable _ nil))]
                                                           (list 'scalar (mod (bigint x) (reduce * 1N (repeat bits 2N))) (quot bits 8))))))]
                                         ;; (rust-diff-1223: nil outside a body's data is no answer inside it)
@@ -5583,7 +5629,8 @@
                                                 pre (str ((requiring-resolve 'arbace.rust.front.passes/body-key) b) "::promoted[")
                                                 pbs (into {} (for [[k pb] (get st last-pass) :when (and (str/starts-with? k pre) (not (:error pb)))] [(:promoted pb) pb]))
                                                 ;; the Assert terminators' spans (build's :assert-span metadata) by their condition, expected value
-                                                ;; and message, which the passes keep (they renumber blocks, not these locals) but not the metadata
+                                                ;; and message, for a terminator that comes without its own (rust-run-takes-1224: the passes keep
+                                                ;; the metadata; the key alone lost `a[0] += x`, whose message's operands a pass changes: 0:0)
                                                 aspans (into {} (for [blk (:blocks b) :let [t (:term blk)] :when (and (seq? t) (= 'assert (first t)) (:assert-span (meta t)))]
                                                                   [(vec (take 3 (rest t))) (:assert-span (meta t))]))]
                                             (if (or (nil? r) (:error r)) [nil (str "the passes: " (or (:error r) "no body"))] [(assoc r :name (:name b) :promoted-bodies pbs :assert-spans (merge aspans (:co-assert-spans r))) err]))
