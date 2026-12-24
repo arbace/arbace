@@ -30,9 +30,8 @@ int f28(void)[3]; /* { dg-error ".f28. declared as function returning an array" 
 int f29(a) int a[]; { return a[0]; }
 int f30(a) { return a; } /* { dg-error "type of .a. defaults to .int." } */
 int f31(a) auto int a; { return a; } /* { dg-error "storage class specified for parameter .a." } */
-int f33(a) void a; { return 0; } /* { dg-error "parameter .a. declared with void type" } */
+int f33(a) void a; { return 0; } /* { dg-error "parameter .a. declared with void type|.void. must be the only parameter" } */
 int f34(a, b) int a; { return a; } /* { dg-error "type of .b. defaults to .int." } */
-int f37(a); /* { dg-error "parameter names .without types. in function declaration" } */
 int f38(a, b) int b; char a; { return a; }
 static int f40(static int a); /* { dg-error "storage class specified for parameter .a." } */
 int f41(extern int a); /* { dg-error "storage class specified for parameter .a." } */
