@@ -524,6 +524,11 @@
 
 (defn- go-str [x] (pr-str (str x)))
 
+(defn- go-names "The attributes that name something, with their sets' names, as a signature's field." [m]
+  (if (seq m)
+    (str " :Names (lit (slice nameRule) " (str/join " " (for [[kk st] (sort-by key m)] (str "(lit _ :K " (go-str (name kk)) " :In " (go-str (name st)) ")"))) ")")
+    ""))
+
 (defn table-text
   "go/arbace/coreflat/table.ae, the table staged for the evaluator."
   ^String []
@@ -545,7 +550,25 @@
             (if (seq fixed)
               (str " :Fixed (lit (map string string) " (str/join " " (for [[kk v] (sort-by key fixed)] (str "[" (go-str (name kk)) " " (go-str v) "]"))) ")")
               "")
+            (go-names (c/kind-names kd))
             ")"))
+    (line "))")
+    (line "")
+    (line "(go/var ^{:doc \"shapes is the operations raised by hand: the attributes' keys each may have, the regions it takes and the names its\\nattributes may have (arbace.kernel.c/special-shapes).\\n\"} shapes (lit (map string shape)")
+    (doseq [[op {:keys [keys regions names]}] (sort-by (comp str first) c/special-shapes)]
+      (line "  [" (go-str op) " (lit _ :Keys (lit (slice string) " (str/join " " (for [ks keys] (go-str (str/join "," (sort (map name ks)))))) ")"
+            " :Regions (lit (slice int) " (str/join " " regions) ")"
+            (if (c/commands op) " :Command true" "")
+            (go-names names) ")]"))
+    (line "))")
+    (line "")
+    (line "(go/var ^{:doc \"nameSets is the names an attribute may have, by the set's name (arbace.kernel.c/name-sets): Lo to Hi the bits of its types\\nsN and uN, 0 when it has none.\\n\"} nameSets (lit (map string nameSet)")
+    (doseq [[st {:keys [names bits ints]}] (sort-by (comp name first) c/name-sets)]
+      (line "  [" (go-str (name st)) " (lit _"
+            (if names (str " :Names (lit (map string bool) " (str/join " " (for [n names] (str "[" (go-str n) " true]"))) ")") "")
+            (if bits (str " :Lo " (first bits) " :Hi " (second bits)) "")
+            (if ints (str " :Ints (lit (map int64 bool) " (str/join " " (for [n ints] (str "[" n " true]"))) ")") "")
+            ")]"))
     (line "))")
     (line "")
     (line "(go/func tableOp \"tableOp is the evaluation of an operation of the node kind kind: ci's I, F or W (its value) or E.\\n\" ^any [^string kind ^{:tag (* args)} a]")
@@ -580,6 +603,29 @@
        ["control body-of-no-kind" (boolean (some #(str/includes? % "the body of binx is no kind") ps)) (or (first ps) "passed")])
      (let [stale (str want " ")]
        ["control table-stale" (not= want stale) "a text one byte off is not the generator's"])]))
+
+(def names-file "test/core/kernel/flat-names.edn")
+
+(defn check-names
+  "What a flat unit may not say (names-file's rows, edits of c-sample.core): [[NAME OK DETAIL] ...], each refused by c/read-flat with the
+  row's words, the unit as it stands not. Into DIR (nil: none) each edited unit, ID.core, and names.tsv, ID MUTANT SAYS: the evaluator's."
+  [root dir]
+  (let [text (slurp (str root "/test/core/kernel/c-sample.core"))
+        rows (first (k/read-forms (slurp (str root "/" names-file))))
+        edit (fn [t [a b]] (let [i (.indexOf ^String t ^String a)] (if (neg? i) (throw (ex-info (str names-file ": no " a) {})) (str (subs t 0 i) b (subs t (+ i (count a)))))))
+        units (mapv #(reduce edit text (:edits %)) rows)
+        first-of (fn [t] (first (:problems (c/read-flat t))))]
+    (when dir
+      (.mkdirs (java.io.File. (str dir)))
+      (doseq [[r t] (map vector rows units)] (spit (str dir "/" (:id r) ".core") t))
+      (spit (str dir "/names.tsv") (str/join (for [r rows] (str (:id r) "\t" (:mutant r "-") "\t" (:says r) "\n")))))
+    (into [(let [p (first-of text)] ["names: c-sample.core as it stands" (nil? p) (or p "no problem")])
+           ;; a program of every kind of operation, with switches of no default (:default 0), right as it stands (engine-silent-1224)
+           (let [p (first-of (slurp (str root "/test/core/exe/ops.core")))] ["names: test/core/exe/ops.core as it stands" (nil? p) (or p "no problem")])]
+          (for [[r t] (map vector rows units) :let [p (first-of t)]]
+            (if (:loads r)
+              [(str "names " (:id r)) (nil? p) (or p "the tables know it: the loaders' to refuse")]
+              [(str "names " (:id r)) (boolean (and p (str/includes? p (:says r)))) (or p "taken")])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the programs' node programs and units
@@ -713,7 +759,8 @@
     "gen" (let [f (str (second args) "/" table-file)]
             (spit f (table-text))
             (println (str "core.kernel flat: wrote " table-file ", " (count c/kinds) " kinds")))
-    "check" (let [rs (check-table (second args))]
+    ;; check ROOT [DIR]: the table's rows, and the names' (each edited unit into DIR for the evaluator)
+    "check" (let [rs (concat (check-table (second args)) (check-names (second args) (nth args 2 nil)))]
               (doseq [[n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)))
               (when-not (every? second rs) (System/exit 1)))
     "units" (let [[_ root work list threads] args

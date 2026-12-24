@@ -332,7 +332,8 @@ through a chain of aliases (`fn-target`), wherever an id is taken: a call, an ad
 the constructors' arrays, `main`. The alias has no function of its own and the text no `fnalias` (before, it had its own id,
 so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
 `(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
-(`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
+(`alias IDX TARGET 0`), and a thread-local object's alias has its target's own index, no `alias` line (doc/core/SPEC.md §12.19;
+test/c/run/tls-alias.c). Rows in test/c/judge/884-run/ (`alias-*`).
 
 **One symbol, several files** (c-real-1223; gcc 15.2's and ld's answers at -O0 and -O2, test/c/judge/link-symbols.edn). The link
 takes one definition of a symbol, by one rule for objects, functions and aliases (`link-takes?`): a strong one over a common one,
@@ -1190,7 +1191,7 @@ unprototyped function get the default argument promotions, derived.
 |---|---|
 | `(T)e`, `(void)e` | `(conv T e)`, `(conv void e)` |
 | `sizeof e`, `sizeof(T)` | `(sizeof e)`, `(sizeof-type T)` |
-| `alignof(T)`, `_Alignof(T)`, GNU's `__alignof__(e)` | `(alignof-type T)`, `(alignof e)` |
+| `alignof(T)`, `_Alignof(T)`, GNU's `__alignof__(e)` | `(alignof-type T)`, `(alignof e)`; GNU's `__alignof__(T)` is `(alignof-type T)` with `:c/gnu` metadata: C's is at most 16 but where the program aligned T, GNU's the type's own (c-reads-1224) |
 | `_Generic(e, int: a, char *: b, default: c)` | `(generic e [int a] [(* char) b] [:default c])` |
 | `_Generic(int, ...)` (a type operand, C2y; gcc 15 accepts it with a pedantic diagnostic) | `(generic ^:c/type int ...)`: the operand is a type form |
 | `(T){1, 2}`, `(static T){...}` (C23 6.5.3.6) | `(compound-lit T 1 2)`, `^:static (compound-lit T ...)` (storage classes on the form) |
@@ -1839,8 +1840,9 @@ the builder builds the builtins that answer 1: `__builtin_extract_return_addr` a
 unchanged, x86-64), `__builtin_ia32_pause` (no effect), `__builtin_return` (the function returns the value its `__builtin_apply`
 block holds, its own return type's class), `__builtin_LINE` (the call's presumed line, as `__LINE__`'s: a main-file call's line under the read's `:line-map`, §10.3, item 415; gcc's and clang's "100 100" for data/c406's run/builtin-line.c),
 `__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its parts). One is not: `__builtin_has_attribute`
-(gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. A name has.tsv does not hold
-answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
+(gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. has.tsv
+holds every name gcc 15.2 answers other than 0, in each standard (c-front-silent-1224; before it, those the corpora spell, and
+17,929 answers of other names were 0), so a name it does not hold answers 0, gcc's answer (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
 Since queue 870 (after-tag 202) every library builtin has its prototype (`lib-builtin-fns`: gcc 15.2's builtin-types.def,
 checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so their result was an `int` (`__builtin_strnlen`,
 `fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
@@ -2108,6 +2110,23 @@ line (the value is 0 of type T); the printer writes the spelling back.
   gcc's folding without `-frounding-math`. This is x86-64's rule on every host; an arm64 C target, whose `long double` is
   binary128, would need the checker's `wide-formats` entry for it made binary128's (113 bits, as `_Float128`'s); none is
   made.
+- **A constant whose place lies beyond every binary floating type's range** (c-float-huge-1224) is written `1E+5100` or `1E-5100`
+  (the form's `1E+5100M`, in its type's `lit`): one of the literals that round to the constant's value at its type, as above, the
+  same infinity or zero gcc 15.2 gives with its -Woverflow warning ("floating constant exceeds range", "floating constant truncated
+  to zero") in each of them (`_Float128`'s largest place 2^16384, near 1.19e4932, its least denormal 2^-16494, near 6.5e-4966).
+  The place is the mantissa's first nonzero digit's plus the exponent, read whole: a decimal place above 5100 or below -5100, a
+  hexadecimal one above 2^16500 or below 2^-16600, so beyond the range with a margin (a place between the range's end and these
+  bounds is kept as written). A zero mantissa whose exponent has more than 6 characters is 0.0 (`0x0p99999999999L`). Until then
+  the reading built the power exactly or read the exponent into an int: `0x1p4294967297` and `0x0p99999999999L` threw
+  (toIntExact), `0x1p-1000000000L` ran out of memory, `1e3000000000` threw in BigDecimal's reading, `0x1p100000` was a form of
+  30,103 digits. The round trip: mode `:full` prints the constant as written, byte for byte; mode `:lines` prints `1E+5100L`,
+  whose reading is the same form (level 1). A decimal floating type's constant is clamped by its own bounds: one whose place lies
+  above 6200 or below -6250, beyond _Decimal128's range (its largest 9.99e6144, its least subnormal 1e-6176), is written `1E+6200`
+  or `1E-6250`, the type's infinity or zero (`1e3000000000DD` had thrown in BigDecimal's reading), and a zero one whose exponent
+  lies beyond those bounds `0E+6200` or `0E-6250` by the exponent's sign, a zero of the quantum's side; within them the constant
+  and its quantum are kept. A decimal floating suffix on a hexadecimal constant, which C has not (gcc's error), is refused by
+  name (it had thrown in BigDecimal's reading, or been clamped). The row: test/c/float-huge-read.bash, the forms and the reprint of
+  test/c/float-huge-read.c and the refusal of test/c/float-huge-refused.c.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
@@ -2179,6 +2198,14 @@ The reader preprocesses as the reference does for the file's `:std` and `:args`:
   stray token, `stray '\' in program` where it is read (gcc, g++ and clang; after-tag 247).
 - `#error` (active) makes the read fail with its message; `#warning` (C23) is a read warning, recorded in
   the read's report.
+- **What the text gets wrong is an error, in libcpp's words where it is one there** (c-front-silent-1224; the reading, a port of
+  cc's, had gone on with a default): an unknown or malformed directive, an operator's missing operand, a macro's wrong number of
+  arguments, a paste that makes no one token, an `#if` with anything after its expression, a call of what is no macro in it, a
+  constant that is no pp-number's value (`08`, `1''0`). A definition with an error defines nothing; a `#line` or linemarker with
+  a bad file name leaves the lines as they were; the error of a `_Pragma`'s text stands at the operator. What gcc only warns of is
+  taken with gcc's value: `4 >> -1` in an `#if` is a shift the other way, `#line 99999999999` its low 32 bits. An argument is
+  macro-expanded once a call, however many `__VA_OPT__` ask for it, in the order of their places (`__COUNTER__` tells).
+  test/c/run/pp-answers.c, variadic-blanks.c; test/c/refused/pp-macros.c, pp-directives.c, pp-numbers.c.
 
 ### 9.2 Directives as forms
 
@@ -2472,6 +2499,26 @@ checker's NaN values are quiet); an operand hiding a side effect none; test/c/ru
 recommended, not ruled by the user.
 
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
+
+What the checker meets and has no rule for is an error by name, never a default (c-front-silent-1224): the operands of each
+operator, the conversions as if by assignment, conditions, initializers, declarations, attributes and builtins' arguments that
+gcc 15.2 refuses are refused in its words. test/c/refused/operand-types.c, builtin-arguments.c and declarations.c hold a line of
+each rule, both compilers' words.
+
+The Constraints paragraphs of C23 (N3220 6.4 to 6.10) were asked one by one of both (c-constraints-1224; 1,161 programs of a line).
+Refused since, in gcc's words, test/c/refused's jumps.c, linkage.c, names.c, alignments.c, initial-values.c and places.c: a case, a
+default, a break or a continue outside its statement and a switch into a variably modified name's scope; linkages and storage classes
+that contradict each other, a function defined twice; members, parameters and tags declared twice or of another kind, incomplete
+parameters and results, a declaration without a type; alignment specifiers; designators outside their arrays; constexpr's pointers
+and ranges; the address of a register object, a member of what is no lvalue; a static assertion that reads or calls and that no fold
+makes a constant (`never-constant?`: gcc takes `x || 1`, `x * 0 == 0`, `uc < 256`; the forms it does not say, `x + 1 == 2`, are not
+judged). Under `:permissive`, gcc's permerrors among them (no
+type, parameter names alone, `_Atomic int *` from `int *`) are none. The reader's recovered errors (`arbace.repr.c.convert/*soft-errors*`:
+two storage classes, `constexpr` or `auto` without an initializer or with a second declarator, 18 of the programs) are the dg
+route's alone: `ci run` does not ask for them and takes such a program. Left without a word, for no program was found that breaks
+them: `[*]` in a definition, `const void` as a parameter list, a variable length type in `_Generic`, `_Atomic (const T)`, a difference of
+pointers to arrays of no size, `{"ab", "c"}` for a character array, an asm operand's `=`, the arguments of `section`, `visibility`,
+`format` and `alias`.
 
 gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
 (`arbace.c.dg`) and the annotations' (`arbace.repr.c.annot/port-dump`) pass the file's `-pedantic-errors`, with the lexical
@@ -2854,8 +2901,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   start. A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
   (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
-  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
-  grows a file's mapping (mremap-file-run; it gave a private copy, zeros past its end),
+  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
   `prlimit64`. The limits: a child process does not get the program's resource limits; `tcgetattr` is `ENOTTY`.
 - **Answers that were a default** (crt-silent-1224; silent-answers-run, setlkw-wait-run, kill-group-run, clone-flags-run): `unlinkat` with a flag but
@@ -2888,9 +2934,25 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   64 KiB between, so a reader of a pipe saw nothing before the program's end, and two programs that ask and answer waited for good. What musl's stdio holds back it holds
   back as under gcc. The standard output and error are copies of the runner's descriptors, since Go ends a process whose write of 1 or 2 is an `EPIPE`, whatever its `SIGPIPE`;
   the runner's own 0 and 1 are `/dev/null` from the start on, so a program's close of its is seen at the other end. The limits: the signals ignored or blocked at the start (`trap '' PIPE`) are not the program's, each has its default action and none is
-  blocked (Go has put its own handlers in and unblocked what it needs before crt runs, and a harness started by `nohup` would change a row's answers), nor does its child start with those it ignores
-  or blocks; a program that closes 2 does not end that pipe (the runner's fault line goes there); a 0, 1 or 2 closed at the start is `/dev/null`;
+  blocked (Go has put its own handlers in and unblocked what it needs before crt runs, and a harness started by `nohup` would change a row's answers), nor does another
+  program that it execs start with those it ignores or blocks (itself run again does: by a variable of the environment that the start takes away, wait-masks-run); a program that closes 2 does not end that pipe (the runner's fault line goes there); a 0, 1 or 2 closed at the start is `/dev/null`;
   an inherited `O_PATH` descriptor stays a child's though the program closed it; the REPL's C program has the standard three alone, as streams without places.
+- **What random programs found** (crt-diff-1224, doc/core/SPEC.md §50.1; each answered differently from gcc's program on Linux 7.3.9). `RLIMIT_NOFILE` starts as the
+  host process's (it was unlimited, and `dup2(fd, 1 << 30)` succeeded; first-limits-run); its soft limit is the hard one, since Go's runtime raised it: a named limit. A
+  `read` or `write` of 0 bytes at an address no program has is `EFAULT`. `preadv`, `pwritev`, `preadv2` and `pwritev2` are the host's, flags too (placed-io-run): musl's `pwrite` is
+  `pwritev2` with `RWF_NOAPPEND`, and without that call one to an `O_APPEND` file or a closed descriptor was `EOPNOTSUPP`; a pipe's with `RWF_NOWAIT` still is, by name.
+  A page of a file's mapping past the file's end is a `SIGBUS`, `BUS_ADRERR` with the byte's address, by the way a `SIGSEGV` takes, so on ci, the evaluator, the native emitter and in `--aot` alike
+  (map-past-end-run; it was Go's own fault and the run's end), after the protection's `SEGV_ACCERR`, `EFAULT` in a system call; the mapping sees the program's own `ftruncate`,
+  `truncate` and `O_TRUNC` at once and the file's growth, by whomever, at the next access. A file that another process makes shorter under a mapping still ends the run by Go's
+  fault, and an emulated machine's code gets a `SIGSEGV` there: named limits. A growing `mremap` of a file's mapping is the host's, the file's next pages, a private page's own bytes kept (mremap-file-run);
+  a shared anonymous one's pages past the object that it was made with are a `SIGBUS` (they were zeros), also after an `mremap` that made it shorter, where Linux has the old bytes: a named
+  limit, as is a hint of `madvise`'s for a part of a mapping, which makes two of it for Linux and so `EFAULT` of an `mremap` over both. `msync` is the host's. `waitid` is over `wait4`'s wait (waitid-kinds-run); `EOPNOTSUPP`, by name: a wait without `WEXITED` when there is a child, and `WNOWAIT` for a stop without `WNOHANG`.
+  `renameat2` has `RENAME_NOREPLACE` and `RENAME_EXCHANGE` (rename-flags-run), `RENAME_WHITEOUT` `EOPNOTSUPP`, by name. `O_TMPFILE` is the host's; a link made from such a file is `EOPNOTSUPP`, by name.
+  `sigsuspend`, `ppoll` and `pselect6` give the caller's mask back at the first handler's return, as Linux's saved mask is the frame's, so of three signals queued one is handled; they tell a ready descriptor
+  before a signal, and an interrupted `select` leaves its sets (wait-masks-run). `linkat`, `renameat2`, `flock` and `ftruncate` give the first of two errors that Linux gives.
+  A read of a pipe into a buffer that can be written only at its beginning takes the bytes that fit; Linux gives `EFAULT` and leaves the pipe's bytes when the first of the pipe's own buffers
+  does not fit, and crt does not see where those end: a named limit.
+  Not in crt, each `ENOSYS`, whatever its arguments: `epoll`, `eventfd`, `socketpair`, `fallocate`, `copy_file_range` and `close_range` (the generator's family `absent`): named limits.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
@@ -2946,9 +3008,9 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 | `(bit-int N)` | 1 for N ≤ 8, 2 ≤ 16, 4 ≤ 32, 8 ≤ 64, else 8·⌈N/64⌉ | as its size up to 8, else 8 | the psABI's: two's complement, the unused high bits of the last unit unspecified on store (gcc 15.2 measured: `_BitInt(129)` is 24 bytes, align 8; `BITINT_MAXWIDTH` 65535) |
 | `float`, `double` | 4, 8 | 4, 8 | IEEE 754 binary32, binary64 |
 | `long-double` | 16 | 16 | x87's 80-bit extended, as the reference's (§12.5) |
-| `_Float128` | 16 | 16 | IEEE binary128 (out of eval, §14) |
+| `_Float128` | 16 | 16 | IEEE binary128 (in software, §14) |
 | `(complex T)` | 2·T | T's | real then imaginary |
-| `_Decimal32/64/128` | 4, 8, 16 | 4, 8, 16 | BID encoding (out of eval, §14) |
+| `_Decimal32/64/128` | 4, 8, 16 | 4, 8, 16 | BID encoding (in software, §14) |
 | pointers | 8 | 8 | the address |
 | `wchar_t`, `char16_t`, `char32_t` | 4, 2, 4 | 4, 2, 4 | `int`, `unsigned short`, `unsigned` |
 | `size_t`, `ptrdiff_t`, `intptr_t` | 8 | 8 | `unsigned long`, `long`, `long` |
@@ -3058,7 +3120,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     `-fcf-protection`, `-march=` and `-mtune=`, and the x86 ISA options (a builtin ci lacks is refused by name when called).
     While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken; one gcc
     refuses (`-mtune=i686` on x86-64) is refused with gcc's words; one that changes `__BIGGEST_ALIGNMENT__` (`-mavx`'s 32,
-    `-mavx512f`'s 64) is refused as a layout, since a bare `aligned` is ci's 16. The file is main's run of
+    `-mavx512f`'s 64) is refused, since `_Alignof` of a wide vector follows it (a bare `aligned` is 16 whatever the option). The file is main's run of
     bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
     Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
     ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
@@ -3077,9 +3139,14 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
     are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
     character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
-    `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
+    `-include`, `-imacros`, `-undef`, `-x`, an input character set other than UTF-8); options handed
     to another tool (`-Wl,`, `-Xlinker`, ...); the build host's processor (`-march=native`); a standard gcc's C has not
     (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
+  A judge of a compile's diagnostics alone (the dg route's compile and preprocess tests) reads with `judge-config`: the refused
+  options only a run would notice are taken there, `-finstrument-functions*` and an ISA option that raises the largest alignment
+  (its macros and `:biggest-align` given to the read); every other reader refuses them still (c-reads-1224, built as recommended, not
+  ruled by the user). `-frounding-math` stays refused there too: gcc then takes no inexact constant. `-nostdinc` is modelled:
+  no standard directory, none of stdc-predef.h's macros.
   The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
   is neither), each spelling of an accumulating one counts (`-D`, `-Werror=`); a Separate option takes its next word (`-isystem
   DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s code generator
@@ -3510,7 +3577,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, two blocks' functions of one name each their own (c-left-3-1223: the last one's ran for both), a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
 | ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's; `__real__` of a real object is that object, a place too (c-left-3-1223; test/c/run/real-of-real.c) |
 | a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
-| inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
+| inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them); what they do not take is refused by name, "(not built)": a variadic function or one without a prototype, an unnamed parameter, a `_Float16`, aggregate, wide or long double argument or result |
 | ~~GNU vector types (`vector_size`, `__builtin_shufflevector`, `__builtin_convertvector`)~~ | in since 2026-11-17 (CS320 (a), the user; doc/C23-SURVEY.md, "As built: GNU vector types"): lanes in memory, element-wise operators, comparisons, subscripts, broadcast, the shuffles, `convertvector`, SSE2's `cmp*pd` and `movmskp[ds]`; the `_mm_*` functions of Arbace's headers still declared only |
 | `__int128` beyond `+ - * / % << >> & \| ^ ~`, comparisons and conversions | the survey's CS3 (a): `__int128` arithmetic is in, its library (`printf` has none) and atomics out |
 | ~~`_Decimal32/64/128` arithmetic and conversions~~ | in since queue 522 (CR3 (a), the user's decision of 2026-11-22): BID in software (crt's WType Dec), musl's `printf` still prints none |

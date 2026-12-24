@@ -7605,3 +7605,59 @@ probed (RJS3). The full step `repr-java` runs `bin/repr-java check` without a JV
 forms against their hashes, then the record `test/repr/java/suite-jvm.edn` required to name the current `baseline.sha256`;
 the oracle tier's `repr-java-suite-jvm` runs `check --suite` and writes that record on a pass.
 [REPR-JAVA-SUITE-SURVEY.md](REPR-JAVA-SUITE-SURVEY.md) §5.
+
+## Three values the reader wrote wrong without a word (java-reflect-1224, 2026-12-24)
+
+Each was a place where the reader did not know an answer, counted `:warn/...` or nothing, and went on. javac's own attribution (on javac's
+tool) gives the forms below for the fixtures.
+
+- **`==` and `!=` of constant strings.** javac folds them (ConstFold's `if_acmpeq`, `if_acmpne`); `decls/fold-binary` answered no constant. So
+  `int y() default "ab" == "a" + "b" ? 1 : 0` was read as `:default nil` (no default at run time), `case ("k" == "k" ? 5 : 6)` as the label nil,
+  which is `case null` (never taken), and a string joined of such a constant was not one constant operand.
+- **A constant the fold does not know** is no longer written as nil: an annotation's value is declined with its text (the file is read with
+  javac, or refused by name where there is none), a case label refused by name.
+- **An overload chosen by an upcast in an anonymous class.** `up((Object) "s")` of `up(Object)` and `up(String)` is pinned by its class's name; an
+  anonymous class has none, so the pin was dropped (`:warn/anonymous-qualifier`) and the call was of `up(String)`. The upcast is
+  written now, and a literal's own type where int and long would do (`convert/cast-args`), and refused by name where the casts do not choose the method either.
+
+Rows: `FxDiffFound`'s tAnonymousOverload, tConstantStringLabel and the annotation type SameText (`bin/j2g-check order`, `order-interp`); the forms of
+all three were wrong with the reader before. The other places that counted `:warn/...`: a type, a name or a local variable the converter does
+not know was written as Object or as its bare name (`odd-type`, `odd-ident`, `unknown-local`), and is refused by name now; the native reader
+takes all 370 files of java.util with the three refusals in place. `multiple-patterns` was tried (patterns of several types in one label,
+right); `no-this`, `local-class-out-of-scope`, `anonymous-class-named`, `anonymous-outer-this` and `static-via-anonymous` were read, no program
+was found that reaches them with a wrong answer.
+
+## An annotation that could not be made is refused by name (java-reflect-1224, 2026-12-24)
+
+Built as recommended by the coordinating session, not ruled by the user.
+
+**What was wrong.** An annotation whose type, or a class one of its values names, is not in the executable was left out, "as AnnotationParser
+skips an annotation of a type it cannot load". The JVM has those classes, so its answer holds the annotation: `getAnnotations` was short,
+`getDefaultValue` null, and nobody was told. The encoder (`arbace/classes/annot.ae`) caught every exception in thirteen places, whatever it was;
+one at the wrong place cost a class all its type annotations.
+
+**What is right now.**
+- `annot.ae` writes an annotation that names a class outside the world as a gap, `!NAME MISSING`, which an older jrt skips as before. Any other
+  exception goes through. (`jdk.internal.RequiresIdentity`'s `@Target` was not declared in `jdk/edge.edn`, which cost two classes their type
+  annotations; it is declared.) An annotation's value that is no constant is an error; it was written as `""`.
+- jrt (`go/arbace/jrt/annotation.ae`) keeps a gap for each record it cannot make, and refuses with an UnsupportedOperationException that names the
+  question, the place, the annotation and the missing class: `getAnnotations`, `getDeclaredAnnotations` and `getParameterAnnotations` of a place with
+  a gap (a superclass's too, which may be inherited; not `jdk.internal`'s types, none of which is `@Inherited`); `getAnnotation(X)` and
+  `isAnnotationPresent(X)` where the gap is of X itself (its class linked, a value's class not); `getAnnotationsByType(X)` where the gap is of X or
+  of X's container; `getDefaultValue`, and the element read, where the default is a gap (equals, hashCode and toString read them all).
+  A question about another type answers as before.
+- `Class.isHidden` is true of a lambda's class.
+
+**How often.** In the seed's 10,650 classes 54 class annotations are gaps, of three types: `jdk.internal.ValueBased` (37),
+`AOTSafeClassInitializer` (13), `Contended` (4). `Integer.class.getAnnotations()`, for one, is refused, where Java gives `@ValueBased`.
+The encoder itself meets no gap and no error in the 9,167 classes of the JDK's world, asked as j2g asks for them. Asked for their members too, as
+only a program's own classes are, 172 would stop at one of nine annotation types of `jdk.internal` whose retention `jdk/edge.edn` does not declare; a
+program cannot name those.
+
+**Rows**: `bin/j2g-unit`'s "annotation gaps" (two of four fail with the encoder before); jrt's `TestAnnotationGaps`, `TestAnnotationValues`, `TestIsHidden` (`bin/jrt test`).
+
+**Left.** All of it shows only in an executable built from this source: stage 0's jrt is the seed's. Type annotations (`AnnotatedType`) have no
+place for a gap, their records being a class file's bytes: one that names a missing class is still left out in silence. So is one of a class defined from bytes (`SetAnnotationSource`; by reading). A platform class's members'
+annotations are not recorded at all outside `--program` (`Thread.class.getMethod("stop").getAnnotations()` is empty). `Parameter.getAnnotation(X)`
+asks for all of the parameters' annotations and is refused with them. An enum lists the bridge `compareTo(Object)` as its own, since jrt's member
+tables lack the bridges of its hand-written `Comparable` classes.
