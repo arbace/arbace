@@ -5091,7 +5091,9 @@ digest (§6.5) and the others from their forms (or all from their forms when the
 and the forms' disagree), analyzed (its inlining costs from `CanInline` over its bodies, its tags by the
 analysis without the inliner: gc compiles the standard library with it, which changes a few tags, `fmt`'s
 `Errorf`'s `a` for one; the nested checks of every inlined package's would not fit the check's memory), and
-kept in a cache keyed by the package's forms (`.tmp/goi-check/escape-tags`); a package goi's checker does not
+kept in a cache keyed by every form under the import root, the package's own first, goi's configuration and the inliner's
+switches (`.tmp/goi-check/escape-tags`; `forms-key`, `GOI_ESCAPE_STD_KEY`; by the package's own forms alone until
+memo-sweep-1224: an import's tags changed, its importers' stayed), a fault met on the way not kept; a package goi's checker does not
 check gives no tags (gc's unknown callee: its arguments leak). The bodies of another package's functions
 the test's calls inline are loaded from its forms in the run.
 
