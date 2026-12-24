@@ -1169,6 +1169,11 @@ default arguments (`member-qualifiers.cpp`); members that differ by `&`, `&&`, c
 template deep, and an explicit specialization `template <> template <> int A<char>::M<char>::g()`. A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
 typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`). The call of an object takes the operators
 of its class only, and an operator's unqualified lookup ignores member functions (`operator-lookup.cpp`).
+A judgement kept for the next question -- a concept's satisfaction, a partial specialization's constraints, a conversion through a
+constructor or conversion template -- is final: one about a class not finished yet is given and asked again, and a template's own signature
+that does not analyze is no failure of whoever asks first (`asked-early.cpp`, `hdr-iterator-concepts.cpp` and its questions reversed).
+`CPP_NO_MEMO=1` keeps none, the control: the forms are the same with and without. `sizeof` and `alignof` of a class not defined yet are
+ill-formed, a substitution's failure.
 An array declared without a bound has the one its completing declaration, its definition outside the class template or its explicit
 specialization gives, a pack's elements and elided braces counted, and `sizeof` of one never completed is refused (`array-bounds.cpp`; the
 checker's r31-array-bounds.C). `template <class T> int M<T>::b[][2] = {1, 2, 3, 4}` has 16 bytes, clang++'s answer and the standard's; g++
@@ -1199,6 +1204,16 @@ table pointer. A primary base brings its own alignment, not a pointer's. A base 
 (clang++ steps by the lowered one). A class is no POD, its tail reused by a derived class, when it declares a constructor, gives a member an initializer, has a [[no_unique_address]]
 member, or provides a destructor or a copy assignment (one defaulted where it is declared does not count). A [[no_unique_address]] member with virtual bases takes their bytes too.
 An empty class of alignas(8) has 8 bytes. A member's own packed on a type made of a template's argument, no pointer, is ignored.
+
+**The generator's own constants are read under the analysis's state** (cpp-span-assign-1224; test/cpp/selftest/silent/const-again.cpp). A branch's or a switch's constant
+in the IR, and a static object's initializer, are folded while the code is written; a const variable is read there by its initializer analyzed again, in its own scope.
+That initializer may name a template's specialization, make a closure or call a builtin, `const bool b = X<T>::n == 4 && x > 2; if (b)`: the program's :state holds the
+templates and the counters for it. Without them such a unit was a crash, libstdc++'s floating_to_chars.cc among them.
+
+**Three picks of cpp-span-assign-1224.** `n > cap` whose operands have no operator of their own is the built-in operator, never `(n <=> cap) > 0`: where a built-in <=> applies
+so does the operator itself, which is no rewritten candidate ([over.match.best]/2.8). A member's object binds a reference ([over.match.funcs]/4): its const makes it worse than
+another reference without it, not than a parameter by value; where no function is best by the standard, the one g++ takes with its warning is taken (clang++ refuses). A constant
+variable that a conditional or a comma may name is no odr-use when the whole is read ([basic.def.odr]/4): `c ? k : S::m` needs no definition of S::m.
 
 **Refusals and limits of cpp-silent-1224.** A class of `ms_struct` layout with bit-fields is refused by name (before, laid out by the
 Itanium rules: ms-struct.cpp's 4 bytes, g++'s and clang's 12); without bit-fields it is taken, laid out by the Itanium rules.
