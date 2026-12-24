@@ -311,8 +311,21 @@ A host op's end wakes it (ioWake).
 
 (go/method futex "futex is futex(2) (op without FUTEX_PRIVATE_FLAG and FUTEX_CLOCK_REALTIME): with one thread a WAIT\nreturns at once (0, or -EAGAIN) or sleeps out its timeout, as before the first clone; with several the\nthreads wait and wake (futexWait, futexWake).\n" ^int64 [^{:tag (* Sys)} s ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6]
   (let [m (.-M s)
-        op (bit-and a2 127)
+        op (bit-and-not (conv uint32 a2) 0x180) ; FUTEX_CMD_MASK: a bit not known is no operation's
         q (.-Sched s)]
+    ;; do_futex's order (crt-silent-2-1224: none of these was looked at): FUTEX_CLOCK_REALTIME where no operation built here but WAIT_BITSET has it
+    ;; ENOSYS; no bit in a bitset, a word not aligned, a count below 0 of the requeues EINVAL; no address of a shared word EFAULT
+    (when (and (!= (bit-and a2 256) 0) (!= op 9) (or (<= op 5) (== op 10)))
+      (return (- eNOSYS)))
+    (when (or (<= op 1) (and (>= op 3) (<= op 5)) (== op 9) (== op 10))
+      (when (and (>= op 9) (== (conv uint32 a6) 0))
+        (return (- eINVAL)))
+      (when (and (or (== op 3) (== op 4)) (or (< (conv int32 a3) 0) (< (conv int32 a4) 0)))
+        (return (- eINVAL)))
+      (when (or (!= (% a1 4) 0) (and (>= op 3) (<= op 5) (!= (% a5 4) 0)))
+        (return (- eINVAL)))
+      (when (and (== (bit-and a2 128) 0) (< (.Readable m a1 4) 4))
+        (return (- eFAULT))))
     (switch op
       (case [0 9] ; WAIT (a relative timeout), WAIT_BITSET (an absolute one, CLOCK_REALTIME when flag 256)
         (let [timed (!= a4 0)
@@ -362,7 +375,7 @@ A host op's end wakes it (ioWake).
         (let [^uint32 mask 0xffffffff]
           (when (== op 10)
             (set! mask (conv uint32 a6)))
-          (let [(values w _) (.futexWake s a1 (conv int64 (conv int32 a3)) mask 0 0)]
+          (let [(values w _) (.futexWake s a1 (max 1 (conv int64 (conv int32 a3))) mask 0 0)] ; one at a count of 0 or below too, as futex_wake counts
             (return w))))
       (case [3 4] ; REQUEUE, CMP_REQUEUE (a4 the number to requeue, a5 the second word, a6 CMP's value)
         (when (and (== op 4) (!= (.Load32 m a1) (conv uint32 a6)))
@@ -387,7 +400,9 @@ A host op's end wakes it (ioWake).
             (case [4] (set! nv (bit-xor old oparg)))
             (default (return (- eNOSYS))))
           (.Store32 m a5 (conv uint32 nv))
-          (let [(values w _) (.futexWake s a1 (conv int64 (conv int32 a3)) 0xffffffff 0 0)
+          (when (> cmp 5) ; found after the word is changed, before any is woken (futex_atomic_op_inuser)
+            (return (- eNOSYS)))
+          (let [(values w _) (.futexWake s a1 (max 1 (conv int64 (conv int32 a3))) 0xffffffff 0 0) ; as FUTEX_WAKE's counts, both
                 ok false]
             (switch cmp
               (case [0] (set! ok (== old cmparg)))
@@ -397,7 +412,7 @@ A host op's end wakes it (ioWake).
               (case [4] (set! ok (> old cmparg)))
               (case [5] (set! ok (>= old cmparg))))
             (if ok
-              (let [(values w2 _) (.futexWake s a5 (conv int64 (conv int32 a4)) 0xffffffff 0 0)]
+              (let [(values w2 _) (.futexWake s a5 (max 1 (conv int64 (conv int32 a4))) 0xffffffff 0 0)]
                 (return (+ w w2)))
               (return w))))))
     (return (- eNOSYS))))
