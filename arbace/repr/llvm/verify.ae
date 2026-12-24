@@ -856,25 +856,82 @@
                                    i))
                        toks)))
 
+(def ^:private fp-formats
+  "llvm-verify-1224: the IEEE-like formats APFloat parses a decimal literal into, by type: [precision (the significand's bits,
+  the integer bit counted) emin emax] (llvm/lib/Support/APFloat.cpp's semantics: IEEEhalf, BFloat, x87DoubleExtended, IEEEquad)."
+  {'half [11 -14 15] 'bfloat [8 -126 127] 'x86_fp80 [64 -16382 16383] 'fp128 [113 -16382 16383]})
+
+(defn- decimal-range
+  "nil, :over or :under: a decimal literal `s` (digits, a point, an exponent) in the format [p emin emax] rounded to nearest,
+  ties to even (APFloat's convertFromString): :over when it rounds past the largest finite value (|x| >= (2 - 2^-p) 2^emax), :under
+  when nonzero and it rounds to zero (|x| <= 2^(emin-p), half the least subnormal, a tie going to zero). Exact, by integers: x =
+  U 10^E; an exponent past any int's range decided by its sign."
+  [^String s [p emin emax]]
+  (let [[_ ip fp ex] (re-matches #"[-+]?([0-9]+)\.([0-9]*)(?:[eE]([-+]?[0-9]+))?" s)
+        digits (str/replace (str ip fp) #"^0+" "")
+        e (.subtract (java.math.BigInteger. ^String (or ex "0")) (java.math.BigInteger/valueOf (count fp)))]
+    (cond
+      (empty? digits) nil
+      (> (.bitLength ^java.math.BigInteger e) 30) (if (pos? (.signum ^java.math.BigInteger e)) :over :under)
+      :else
+      (let [u (java.math.BigInteger. ^String digits) e (long e)
+            ten (fn [k] (.pow java.math.BigInteger/TEN (int k))) two (fn [k] (.shiftLeft java.math.BigInteger/ONE (int k)))
+            ;; x compared with c 2^k: sign of U 10^E 2^-k - c, kept in integers
+            cmp (fn [^java.math.BigInteger c k]
+                  (let [l (cond-> u (pos? e) (.multiply ^java.math.BigInteger (ten e)) (neg? k) (.multiply ^java.math.BigInteger (two (- k))))
+                        r (cond-> c (neg? e) (.multiply ^java.math.BigInteger (ten (- e))) (pos? k) (.multiply ^java.math.BigInteger (two k)))]
+                    (.compareTo ^java.math.BigInteger l ^java.math.BigInteger r)))
+            ;; (2 - 2^-p) 2^emax = (2^(p+1) - 1) 2^(emax-p)
+            big (.subtract ^java.math.BigInteger (two (inc p)) java.math.BigInteger/ONE)]
+        (cond (>= (long (cmp big (- emax p))) 0) :over
+              (<= (long (cmp java.math.BigInteger/ONE (- emin p))) 0) :under)))))
+
+(defn- double-fits?
+  "llvm-verify-1224: ConstantFP::isValueValidForType of a double's bits (a plain 0x literal, which the lexer reads as a double) for
+  half, bfloat or float: the conversion loses nothing (a NaN's payload bits past the format's, a finite value's bits past its
+  precision or range)."
+  [^String s t]
+  (let [[fb emin emax] ({'half [10 -14 15] 'bfloat [7 -126 127] 'float [23 -126 127]} t)
+        bits (.longValue (java.math.BigInteger. ^String (subs s 2) 16))
+        x (Double/longBitsToDouble bits) frac (bit-and bits 0xFFFFFFFFFFFFF)]
+    (cond
+      (nil? fb) true
+      (Double/isNaN x) (zero? (bit-and frac (dec (bit-shift-left 1 (- 52 (long fb))))))
+      (or (Double/isInfinite x) (zero? x)) true
+      :else (let [e (Math/getExponent x)
+                  m (if (= e -1023) frac (bit-or frac (bit-shift-left 1 52)))
+                  e (if (= e -1023) -1022 e)
+                  low (+ (- e 52) (Long/numberOfTrailingZeros m))]
+              (and (<= e (long emax)) (>= low (- (max e (long emin)) (long fb))))))))
+
 (defn- check-fp-literal
   "llvm-verify-1224: parseValID's floating-point literals against the type they are read with (LLParser.cpp:4213-4243): a
   float hex literal (0xK, 0xL, 0xM, 0xH, 0xR, f0x) of the type's width, a decimal or C99 hex literal neither overflowing nor
-  underflowing to zero (held for float and double: Java's parse rounds to nearest even as APFloat does; the other types'
-  literals are not judged here)."
+  underflowing to zero (float and double by Java's parse, which rounds to nearest even as APFloat does; half, bfloat, x86_fp80
+  and fp128's decimals exactly, decimal-range; ppc_fp128's not judged), a plain 0x literal (a double's bits) one the type holds
+  exactly (convertValIDToValue, LLParser.cpp:6871-6873)."
   [v t]
   (let [^String s (second v) w (fp-bits t)
+        at {:at [:val {:text s :fp true}]}
         hb (cond (re-matches #"0x[KLM][0-9A-Fa-f]+" s) (case (.charAt s 2) \K 80 128)
                  (re-matches #"0x[HR][0-9A-Fa-f]+" s) 16
                  (re-matches #"f0x[0-9A-Fa-f]+" s) (* 4 (- (count s) 3)))]
     (cond
       hb (when (and w (not= (long hb) (long w)))
-           (verr :parser/fp-hex-bits "float hex literal has incorrect number of bits" {:at [:val {:text s :fp true}]}))
+           (verr :parser/fp-hex-bits "float hex literal has incorrect number of bits" at))
+      (re-matches #"0x[0-9A-Fa-f]{1,16}" s)
+      (when-not (double-fits? s t) (verr :parser/fp-invalid "floating point constant invalid for type" at))
       (and (#{'float 'double} t)
            (or (re-matches #"[-+]?[0-9]+\.[0-9]*([eE][-+]?[0-9]+)?" s) (re-matches #"[-+]?0x[0-9A-Fa-f]+\.[0-9A-Fa-f]*[pP][-+]?[0-9]+" s)))
       (let [x (if (= t 'float) (double (Float/parseFloat s)) (Double/parseDouble s))
             nonzero (boolean (re-find #"[1-9A-Fa-f]" (first (str/split (str/replace s #"^[-+]?0x" "") #"[eEpP]"))))]
-        (cond (Double/isInfinite x) (verr :parser/fp-range "floating-point constant overflowed type" {:at [:val {:text s :fp true}]})
-              (and (zero? x) nonzero) (verr :parser/fp-range "floating-point constant underflowed type" {:at [:val {:text s :fp true}]}))))))
+        (cond (Double/isInfinite x) (verr :parser/fp-range "floating-point constant overflowed type" at)
+              (and (zero? x) nonzero) (verr :parser/fp-range "floating-point constant underflowed type" at)))
+      (and (fp-formats t) (re-matches #"[-+]?[0-9]+\.[0-9]*([eE][-+]?[0-9]+)?" s))
+      (case (decimal-range s (fp-formats t))
+        :over (verr :parser/fp-range "floating-point constant overflowed type" at)
+        :under (verr :parser/fp-range "floating-point constant underflowed type" at)
+        nil))))
 
 (defn- use-const [st v t]
   (cond
@@ -910,6 +967,13 @@
                          (verr :parser/blockaddress (str "type of blockaddress must be a pointer and not '" (tstr (norm-type t)) "'") at))
                        (.put *bafwd* fk (conj (vec (.get *bafwd* fk)) [(nth v 2) (addrspace rt)]))))))
                (cond
+                 ;; llvm-verify-1224: c"..." is a constant of type [N x i8], N its bytes (parseValID's t_Constant,
+                 ;; ConstantDataArray::getString without a terminator; convertValIDToValue's t_Constant, LLParser.cpp:6942-6946)
+                 (= h 'c-string)
+                 (let [n (count (second v))]
+                   (when-not (= (resolve-type t) (list 'array n 'i8))
+                     (verr :parser/cstring-type (str "constant expression type mismatch: got type '[" n " x i8]' but expected '" (tstr (norm-type t)) "'")
+                           {:at [:kind :cstr]})))
                  ;; D1120-3 (llvm-sections-1120): a splat (llvm-project 23.1.5 llvm/lib/AsmParser/LLParser.cpp:4725-4737: its constant parsed
                  ;; with its own type; convertValIDToValue 6949-6957: the expected type a vector, the constant's type its element type)
                  (and (= h 'splat) (vector? (second v)))
@@ -959,7 +1023,8 @@
                    (when (and a (not (ptr-type? (norm-type (first a))))) (verr :parser/ptrauth "constant ptrauth address discriminator must be a pointer" at))
                    (when (and ds (not (ptr-type? (norm-type (first ds))))) (verr :parser/ptrauth "constant ptrauth deactivation symbol must be a pointer" at)))
                  (= h 'getelementptr)
-                 (let [[st base & idxs] (strip-flags (rest v)) at {:at [:val {:text "getelementptr"}]}]
+                 (let [;; the source element type est, never st (the function's state, which use-value takes): a656 on 366fd17e6a, item 7
+                       [est base & idxs] (strip-flags (rest v)) at {:at [:val {:text "getelementptr"}]}]
                    (doseq [e (rest v)] (when (vector? e) (use-value st (second e) (norm-type (first e)))))
                    (when-not (ptr-ish? (norm-type (first base))) (verr :parser/gep "base of getelementptr must be a pointer" at))
                    (let [w (volatile! (when (vec-type? (norm-type (first base))) (nth (norm-type (first base)) 1)))]
@@ -968,9 +1033,9 @@
                        (when (vec-type? it)
                          (when (and @w (not= @w (nth it 1))) (verr :parser/gep "getelementptr vector index has a wrong number of elements" at))
                          (vreset! w (nth it 1)))))
-                   (when (and (seq idxs) (not (sized? (norm-type st)))) (verr :parser/gep "base element of getelementptr must be sized" at))
-                   (when (scalable? (norm-type st)) (verr :parser/gep "invalid base element for constant getelementptr" at))
-                   (when-not (gep-indexed-type (norm-type st) idxs) (verr :parser/gep "invalid getelementptr indices" at)))
+                   (when (and (seq idxs) (not (sized? (norm-type est)))) (verr :parser/gep "base element of getelementptr must be sized" at))
+                   (when (scalable? (norm-type est)) (verr :parser/gep "invalid base element for constant getelementptr" at))
+                   (when-not (gep-indexed-type (norm-type est) idxs) (verr :parser/gep "invalid getelementptr indices" at)))
                  ('#{extractelement insertelement shufflevector} h)
                  (doseq [e (rest v)] (when (vector? e) (use-value st (second e) (norm-type (first e)))))
                  :else nil))
@@ -1082,13 +1147,17 @@
                      nil)
       (= h 'indirectbr) (when-not (ptr-type? (resolve-type (norm-type (first ps)))) (verr :parser/indirectbr "indirectbr address must have pointer type" {:at [:ty]}))
       (= h 'load) (do (when-not (ptr-type? (norm-type (first (second ps)))) (verr :parser/load "load operand must be a pointer to a first class type" {:at [:op 1]}))
-                      (when (and (nil? (:align o)) (not (sized? (norm-type (first ps*))))) (verr :parser/load "loading unsized types is not allowed" {:at [:ty]}))
                       (when (and (:atomic o) (nil? (:align o))) (verr :parser/atomic-align "atomic load must have explicit non-zero alignment"))
+                      ;; llvm-verify-1224's census: LLParser's own ordering check (LLParser.cpp:8999-9001), before the Verifier's
+                      (when (and (:atomic o) (#{:release :acq_rel} (:atomic o))) (verr :parser/load-store-ordering "atomic load cannot use Release ordering" {:at [:op 1]}))
+                      (when (and (nil? (:align o)) (not (sized? (norm-type (first ps*))))) (verr :parser/load "loading unsized types is not allowed" {:at [:ty]}))
                       (check-align (:align o)))
       (= h 'store) (do (when-not (ptr-type? (norm-type (first (second ps)))) (verr :parser/store "store operand must be a pointer" {:at [:op 1]}))
                        (when-not (first-class? (norm-type (first (first ps)))) (verr :parser/store "store operand must be a first class value" {:at [:ty]}))
-                       (when (and (nil? (:align o)) (not (sized? (norm-type (first (first ps)))))) (verr :parser/store "storing unsized types is not allowed" {:at [:ty]}))
                        (when (and (:atomic o) (nil? (:align o))) (verr :parser/atomic-align "atomic store must have explicit non-zero alignment"))
+                       ;; llvm-verify-1224's census: LLParser.cpp:9049-9051
+                       (when (and (:atomic o) (#{:acquire :acq_rel} (:atomic o))) (verr :parser/load-store-ordering "atomic store cannot use Acquire ordering" {:at [:ty]}))
+                       (when (and (nil? (:align o)) (not (sized? (norm-type (first (first ps)))))) (verr :parser/store "storing unsized types is not allowed" {:at [:ty]}))
                        (check-align (:align o)))
       (= h 'getelementptr) (let [[st base & idxs] ps*]
                              (when-not (ptr-ish? (norm-type (first base))) (verr :parser/gep "base of getelementptr must be a pointer" {:at [:op 1]}))
@@ -1455,37 +1524,43 @@
 (defn- implicit-intrinsics
   "LLParser::validateEndOfModule's declarations of the intrinsics a module calls without declaring them: each use a
   callee, the name an intrinsic, the call's function type its signature (Intrinsic::isSignatureValid); the error at the
-  name's first reference."
+  name's first reference. The calls and the references of every llvm.* name gathered in one walk of the module (a656 on
+  366fd17e6a: a walk a name was quadratic, 988 functions' intrinsics in CodeGen/RISCV/rvv/vloxseg-rv32.ll)."
   [forms]
-  (doseq [k (sort (filter #(str/starts-with? % "llvm.") (keys *gfwd*)))]
-    (let [at {:at [:mod-find (pr/global-str (symbol "g" k))]}
-          calls (for [f forms :when (= (first f) 'llvm/define)
-                      blk (:body (apply hash-map (drop 4 f))) x (drop 2 blk)
-                      :let [b (body x) c (callee-of b)]
-                      :when (and c (global? c) (= (global-key c) k))]
-                  (let [[_ ps] (split-inst b)] [(call-fty (first ps) (nth ps 2)) (nth ps 2)]))
-          n-refs (let [n (volatile! 0)]
-                   (letfn [(walk [y] (cond (and (global? y) (= (global-key y) k)) (vswap! n inc)
-                                           (or (seq? y) (vector? y)) (doseq [z y] (walk z))
-                                           (map? y) (doseq [z (vals y)] (walk z))))]
-                     (doseq [f forms :when (not (#{'llvm/meta 'llvm/named-meta} (first f)))] (walk f)))
-                   @n)]
-      (when (> n-refs (count calls)) (verr :parser/intrinsic "intrinsic can only be used as callee" at))
-      ;; a target's name the table lacks may be one AutoUpgrade renames (UpgradeIntrinsicFunction): taken
-      (when-not (or (intr/recognized? k) (re-find #"^llvm\.(riscv|arm|aarch64|amdgcn|nvvm|ppc|wasm|hexagon|mips|s390)\." k))
-        (verr :parser/intrinsic (str "unknown intrinsic '" k "'") at))
-      (doseq [[fty args] (reverse calls)]
-        (if (old-form-decl? k fty)
-          ;; AutoUpgrade's masked intrinsics with their alignment argument (UpgradeIntrinsicCall): a fatal error for a bad one
-          (when-let [[_ op] (re-find #"^llvm\.masked\.(load|gather|store|scatter)" k)]
-            (let [a (peek (nth args (if (#{"load" "gather"} op) 1 2) nil))
-                  fatal #(verr :parser/fatal (str "LLVM ERROR: " %) {:fatal true})]
-              (cond (not (integer? a)) (fatal "Invalid alignment argument")
-                    (zero? (long a)) (when (#{"load" "store"} op) (fatal "Invalid zero alignment argument"))
-                    (not (pow2? a)) (fatal "Invalid alignment argument"))))
-        (try (check-intrinsic-signature k fty)
-             (catch arbace.lang.ExceptionInfo e
-               (if (:llvm/verify (ex-data e)) (verr :parser/intrinsic (.getMessage e) at) (throw e)))))))))
+  (let [ks (sort (filter #(str/starts-with? % "llvm.") (keys *gfwd*)))
+        want (set ks)
+        calls (java.util.HashMap.) refs (java.util.HashMap.)]
+    (when (seq ks)
+      (doseq [f forms :when (= (first f) 'llvm/define)
+              blk (:body (apply hash-map (drop 4 f))) x (drop 2 blk)
+              :let [b (body x) c (callee-of b)]
+              :when (and c (global? c) (contains? want (global-key c)))]
+        (let [[_ ps] (split-inst b) k (global-key c)]
+          (.put calls k (conj (or (.get calls k) []) [(call-fty (first ps) (nth ps 2)) (nth ps 2)]))))
+      (letfn [(walk [y] (cond (and (global? y) (contains? want (global-key y))) (.put refs (global-key y) (inc (long (or (.get refs (global-key y)) 0))))
+                              (or (seq? y) (vector? y)) (doseq [z y] (walk z))
+                              (map? y) (doseq [z (vals y)] (walk z))))]
+        (doseq [f forms :when (not (#{'llvm/meta 'llvm/named-meta} (first f)))] (walk f))))
+    (doseq [k ks]
+      (let [at {:at [:mod-find (pr/global-str (symbol "g" k))]}
+            calls (or (.get calls k) [])
+            n-refs (long (or (.get refs k) 0))]
+        (when (> n-refs (count calls)) (verr :parser/intrinsic "intrinsic can only be used as callee" at))
+        ;; a target's name the table lacks may be one AutoUpgrade renames (UpgradeIntrinsicFunction): taken
+        (when-not (or (intr/recognized? k) (re-find #"^llvm\.(riscv|arm|aarch64|amdgcn|nvvm|ppc|wasm|hexagon|mips|s390)\." k))
+          (verr :parser/intrinsic (str "unknown intrinsic '" k "'") at))
+        (doseq [[fty args] (reverse calls)]
+          (if (old-form-decl? k fty)
+            ;; AutoUpgrade's masked intrinsics with their alignment argument (UpgradeIntrinsicCall): a fatal error for a bad one
+            (when-let [[_ op] (re-find #"^llvm\.masked\.(load|gather|store|scatter)" k)]
+              (let [a (peek (nth args (if (#{"load" "gather"} op) 1 2) nil))
+                    fatal #(verr :parser/fatal (str "LLVM ERROR: " %) {:fatal true})]
+                (cond (not (integer? a)) (fatal "Invalid alignment argument")
+                      (zero? (long a)) (when (#{"load" "store"} op) (fatal "Invalid zero alignment argument"))
+                      (not (pow2? a)) (fatal "Invalid alignment argument"))))
+            (try (check-intrinsic-signature k fty)
+                 (catch arbace.lang.ExceptionInfo e
+                   (if (:llvm/verify (ex-data e)) (verr :parser/intrinsic (.getMessage e) at) (throw e))))))))))
 
 (defn- check-uselistorder
   "LLParser::parseUseListOrderIndexes and sortUseListOrder: the indexes a permutation of [0, size) that changes the order,
@@ -1587,7 +1662,17 @@
         (run! walk forms))
       (when-let [g (first (remove #(contains? defined (global-key %)) @refs))]
         (verr :parser/dso-local-equivalent (str "unknown function '" (if (numbered? (global-key g)) "" (global-key g)) "' referenced by dso_local_equivalent")
-              {:at [:mod-find (str "@" (global-key g))]}))))
+              {:at [:mod-find (str "@" (global-key g))]}))
+      ;; llvm-verify-1224's census: the global named must hold a function (its value type a function type: a function, an alias
+      ;; of a function type, an ifunc; LLParser.cpp:4512-4514, and 293-297 for a forward reference). Checked here for both:
+      ;; built as recommended, not ruled by the user (a reference before its global's definition is LLParser's 4512 check, at
+      ;; the token, earlier than the end of the module; the two differ only when another parser error lies between them)
+      (let [vt (into {} (keep #(case (first %) (llvm/global llvm/alias) [(global-key (second %)) (resolve-type (nth % 2))]
+                                 (llvm/define llvm/declare llvm/ifunc) [(global-key (second %)) 'fn]
+                                 nil) forms))]
+        (when-let [g (first (filter #(let [t (vt (global-key %))] (and t (not= 'fn t) (not (and (seq? t) (= 'fn (first t)))))) @refs))]
+          (verr :parser/dso-local-equivalent-fn "expected a function, alias to function, or ifunc in dso_local_equivalent"
+                {:at [:mod-find (str "@" (global-key g))]})))))
   (when-not *partial*
   (let [cdefs (set (keep #(when (= (first %) 'llvm/comdat) (second %)) forms))
         crefs (sort (distinct (for [f forms :when (#{'llvm/global 'llvm/define 'llvm/declare 'llvm/alias 'llvm/ifunc} (first f))
@@ -2215,6 +2300,22 @@
         (when (and (vec-type? dt) (not= (shape st) (shape dt))) (verr :verifier/intrinsic-call "return type and arguments must have the same number of elements" :inst)))
       "llvm.experimental.memset.pattern"
       (when-not (sized? (aty 1)) (verr :verifier/intrinsic-call "unsized types cannot be used as memset patterns" :inst))
+      ;; llvm-verify-1224's census: the element-wise atomic memory intrinsics, which both roads lower (Verifier.cpp:6246-6268):
+      ;; the element size a power of 2, each pointer's call-site alignment at least the element size
+      ("llvm.memcpy.element.unordered.atomic" "llvm.memmove.element.unordered.atomic" "llvm.memset.element.unordered.atomic")
+      (let [es (arg 3)
+            al (fn [i] (some->> (attr-of (group-items (param-attrs (nth args i nil))) "align") second str (re-find #"[0-9]+") Long/parseLong))
+            ok (fn [i] (let [a (al i)] (and a (integer? es) (<= (long es) (long a)))))]
+        (when-not (and (integer? es) (pos? (long es)) (zero? (bit-and (long es) (dec (long es)))))
+          (verr :verifier/elementwise-atomic "element size of the element-wise atomic memory intrinsic must be a power of 2" :inst))
+        (when-not (ok 0) (verr :verifier/elementwise-atomic "incorrect alignment of the destination argument" :inst))
+        (when (and (not= id "llvm.memset.element.unordered.atomic") (not (ok 1)))
+          (verr :verifier/elementwise-atomic "incorrect alignment of the source argument" :inst)))
+      ;; llvm-verify-1224's census: invariant.start's size, which the composed road lowers (Verifier.cpp:6652-6658)
+      "llvm.invariant.start"
+      (let [s (arg 0)]
+        (when-not (and (integer? s) (>= (long s) -1))
+          (verr :verifier/invariant-start "invariant_start parameter must be -1, 0 or a positive number" :inst)))
       "llvm.fptrunc.round"
       (let [m (arg 1)]
         (when (nil? m) (verr :verifier/intrinsic-call "missing rounding mode argument" :inst))
@@ -3827,40 +3928,63 @@
 (defn- check-swifterror-value
   "verifySwiftErrorValue (Verifier.cpp:4640-4658) of the local `v` (`culprit` the value as printed) in the function's blocks:
   its users, the last first as LLVM's use list keeps them, only loads, stores (the pointer operand) and calls passing it as a
-  swifterror argument (verifySwiftErrorCall)."
+  swifterror argument (verifySwiftErrorCall). A debug record is no user (a656 on 366fd17e6a, item 3), and a call's argument
+  has the attribute when the call site or the callee called directly has it (CallBase::paramHasAttr, Instructions.cpp:416-440:
+  getCalledFunction, a function of the call's own type; item 2)."
   [v culprit blocks]
-  (doseq [u (reverse (for [[_ _ & items] blocks x items :when (uses-value? (body x) v)] x))
+  (doseq [u (reverse (for [[_ _ & items] blocks x items :let [b (body x)] :when (and (not (dbg-record? b)) (uses-value? b v))] x))
           :let [ub (body u) [uh ps] (split-inst ub)]]
     (when-not ('#{load store call invoke} uh)
       (verr :verifier/swifterror-use "swifterror value can only be loaded and stored from, or as a swifterror argument!" culprit [:inst u]))
     (when (and (= uh 'store) (not= v (peek (second ps))))
       (verr :verifier/swifterror-store "swifterror value should be the second operand when used by stores" culprit [:inst u]))
     (when ('#{call invoke} uh)
-      (doseq [a (nth ps 2 nil) :when (and (vector? a) (= v (peek a)))]
-        (when-not (some #{:swifterror} a)
-          (verr :verifier/swifterror-call "swifterror value when used in a callsite should be marked with swifterror attribute" culprit [:inst u]))))))
+      (let [args (vec (nth ps 2 nil)) rt (norm-type (first ps)) c (second ps)
+            d (when (global? c) (.get *gdefs* (global-key c)))
+            cfty (if (and (seq? rt) (= 'fn (first rt))) rt (list 'fn rt (mapv #(norm-type (first %)) (filter vector? args))))
+            dps (when (and d (= :function (:kind d)) (= cfty (:fty d))) (vec (remove #{'&} (nth (:form d) 3))))]
+        (doseq [[i a] (map-indexed vector args) :when (and (vector? a) (= v (peek a)))]
+          (when-not (or (some #{:swifterror} a) (some #{:swifterror} (get dps i)))
+            (verr :verifier/swifterror-call "swifterror value when used in a callsite should be marked with swifterror attribute" culprit [:inst u])))))))
 
 (defn- blockaddress-refs
-  "llvm-verify-1224: every blockaddress of the module as [FUNCTION-KEY LABEL-KEY], once a module."
+  "llvm-verify-1224: every blockaddress of the module a constant uses as [FUNCTION-KEY LABEL-KEY], once a module: as
+  Constant::isConstantUsed counts them (Constants.cpp:667-677), metadata no user: the metadata nodes, the attachments, a
+  metadata operand and a debug record left out (a656 on 366fd17e6a, item 4)."
   []
   (once ::blockaddress-refs
         #(let [s (java.util.HashSet.)]
            (letfn [(walk [y] (cond (and (seq? y) (= 'blockaddress (first y)) (global? (second y)) (local? (nth y 2 nil)))
                                    (.add s [(global-key (second y)) (local-key (nth y 2))])
-                                   (or (seq? y) (vector? y)) (doseq [z y] (walk z))
+                                   (and (seq? y) ('#{llvm/meta llvm/named-meta} (first y))) nil
+                                   (and (seq? y) (dbg-record? y)) nil
+                                   (and (vector? y) (= 'metadata (first y))) nil
+                                   (or (seq? y) (vector? y)) (loop [s (seq y)]
+                                                               (cond (empty? s) nil
+                                                                     (= :md (first s)) (recur (nnext s))
+                                                                     :else (do (walk (first s)) (recur (next s)))))
                                    (map? y) (doseq [z (vals y)] (walk z))))]
              (walk *all-forms*))
            s)))
 
+(def ^:private assume-like-re
+  "IntrinsicInst::isAssumeLikeIntrinsic's intrinsics (IntrinsicInst.h:111-132), whose calls hasAddressTaken skips when asked to."
+  #"^llvm\.(assume|sideeffect|pseudoprobe|dbg\.(assign|declare|value|label)|invariant\.(start|end)|lifetime\.(start|end)|experimental\.noalias\.scope\.decl|objectsize|ptr\.annotation|var\.annotation)(\.|$)")
+
 (defn- intrinsic-address-users
   "llvm-verify-1224: the instructions that use an intrinsic (a global llvm.*) other than as their callee, by its key in the
-  module's order, once a module."
+  module's order, once a module. As the Verifier asks hasAddressTaken (Verifier.cpp:3280-3284, Function.cpp:940-995): the
+  calls of an assume-like intrinsic skipped (IgnoreAssumeLikeCalls) and a clang.arc.attachedcall bundle's operand
+  (IgnoreARCAttachedCall; a656 on 366fd17e6a, item 1)."
   []
   (once ::intrinsic-address-users
         #(let [m (java.util.HashMap.)]
-           (doseq [d *all-forms* :when (= 'llvm/define (first d)) blk (:body (apply hash-map (drop 4 d))) x (drop 2 blk)]
-             (let [b (body x) n (java.util.HashMap.) c (callee-of b)]
+           (doseq [d *all-forms* :when (= 'llvm/define (first d)) blk (:body (apply hash-map (drop 4 d))) x (drop 2 blk)
+                   :let [b (body x) c (callee-of b)]
+                   :when (not (and c (global? c) (re-find assume-like-re (global-key c))))]
+             (let [n (java.util.HashMap.)]
                (letfn [(walk [y] (cond (and (global? y) (str/starts-with? (global-key y) "llvm.")) (.put n (global-key y) (inc (long (or (.get n (global-key y)) 0))))
+                                       (and (vector? y) (= "clang.arc.attachedcall" (first y))) nil
                                        (or (seq? y) (vector? y)) (doseq [z y] (walk z))
                                        (map? y) (doseq [z (vals y)] (walk z))))]
                  (walk b))
@@ -3881,6 +4005,9 @@
         (when-not (let [r (resolve-type t)] (or (int-type? r) (ptr-type? r)))
           (verr :verifier/cmpxchg-type "cmpxchg operand must have integer or pointer type" (tstr t) :inst))))
     (when (and (= hd 'alloca) (some #{:swifterror} ps))
+      ;; llvm-verify-1224's census: the allocated type a pointer (Verifier.cpp:4681-4682), which both roads lower otherwise
+      (when-not (ptr-type? (resolve-type (norm-type (first (remove keyword? ps)))))
+        (verr :verifier/swifterror-alloca "swifterror alloca must have pointer type" :inst))
       (when-let [c (:count o)]
         (when-not (= 1 (second c)) (verr :verifier/swifterror-array "swifterror alloca must not be array allocation" :inst)))
       (when-let [r (result x)] (check-swifterror-value r [:inst x] blocks)))))
@@ -3908,7 +4035,7 @@
     (when (str/starts-with? k "llvm.")
       (when (= h 'llvm/define) (verr :verifier/intrinsic-defined "llvm intrinsics cannot be defined!"))
       ;; hasAddressTaken ignores the assume-like intrinsics' calls
-      (when-not (re-find #"^llvm\.(assume|sideeffect|pseudoprobe|dbg\.|invariant\.|lifetime\.|experimental\.noalias\.scope\.decl|objectsize|ptr\.annotation|var\.annotation)" k)
+      (when-not (re-find assume-like-re k)
         (doseq [[u ux] (get users k)]
           (when-not (or (= u (:fty (.get *gdefs* k))) (old-form-decl? k (:fty (.get *gdefs* k))))
             (verr :verifier/intrinsic-user "Invalid user of intrinsic instruction!" [:inst ux])))
@@ -4013,6 +4140,14 @@
                           (doseq [c (filter seq? ps) :when (= (quote catch) (first c))]
                             (when-not (ptr-type? (resolve-type (norm-type (second c)))) (verr :verifier/catch-pointer "Catch operand does not have pointer type!" :inst)))))
                       (check-funclet hd b x bi blocks items insts g defs (some? (:personality o)))
+                      ;; llvm-verify-1224's census: visitResumeInst's type, the landing pads' one type of the function
+                      ;; (Verifier.cpp:4905-4911), which the composed road lowered otherwise
+                      (when (= hd 'resume)
+                        (let [t (norm-type (second b))]
+                          (if @lp-type
+                            (when-not (= @lp-type t)
+                              (verr :verifier/resume-type "The resume instruction should have a consistent result type inside a function." :inst))
+                            (vreset! lp-type t))))
                       (when (= hd 'getelementptr) (check-gep b))
                       ;; llvm-compl2: the module flag require-logical-pointer (nonzero) takes plain getelementptr and alloca out
                       ;; (llvm.structured.gep and llvm.structured.alloca instead); AMDGPU's allocas are in the private address space 5
@@ -5096,17 +5231,39 @@
 
 (defn- note-error
   "llvm-verify-1224: the reader's first note (arbace.repr.llvm.read's :llvm/notes, LLParser's errors the forms cannot show)
-  as the parser's error, at its offset; nil when the reading noted none."
+  as the parser's error, at its offset; nil when the reading noted none. A constant expression's note that carries its types
+  holds only when they differ, or are not integers, resolved through the module's type definitions as LLParser compares its
+  Type* (a656 on 366fd17e6a, item 5); a use of an undefined type comes after every other note (LLParser reports them in
+  validateEndOfModule, LLParser.cpp:327; item 6)."
   [forms]
-  (when-let [[o msg rule] (first (:llvm/notes (meta forms)))]
-    (ex-info msg {:llvm/verify rule :ctx nil :culprits [] :opts {:at [:offset o]}})))
+  (let [tdefs (into {} (keep #(when (= 'llvm/type (first %)) [(second %) (nth % 2)]) forms))
+        deep (fn deep [t seen]
+               (cond (and (contains? tdefs t) (not (contains? seen t))) (deep (tdefs t) (conj seen t))
+                     (seq? t) (apply list (map #(deep % seen) t))
+                     (vector? t) (mapv #(deep % seen) t)
+                     :else t))
+        int-ish (fn [t] (let [t (deep t #{})]
+                          (or (and (symbol? t) (re-matches #"i[0-9]+" (name t)))
+                              (and (seq? t) (#{'vector 'vscale} (first t)) (symbol? (nth t 2)) (re-matches #"i[0-9]+" (name (nth t 2)))))))
+        holds? (fn [[_ _ rule & data]]
+                 (cond (empty? data) true
+                       (= rule :parser/constexpr-types) (not= (deep (first data) #{}) (deep (second data) #{}))
+                       (= rule :parser/constexpr-int) (not (int-ish (first data)))
+                       :else true))
+        notes (filter holds? (:llvm/notes (meta forms)))
+        [o msg rule] (or (first (remove #(= :parser/undefined-type (nth % 2)) notes)) (first notes))]
+    (when msg
+      (ex-info msg {:llvm/verify rule :ctx nil :culprits [] :opts {:at [:offset o]}}))))
 
 (defn- first-parser-error
-  "The parser's error that comes first in the text: the checks' `pe` or the reader's first note (with no text, the note)."
+  "The parser's error that comes first in the text: the checks' `pe` or the reader's first note (with no text, the note). A
+  use of an undefined type never wins over another parser error (validateEndOfModule's, LLParser.cpp:327: a656 on 366fd17e6a,
+  item 6)."
   [forms src spans pe]
   (let [ne (note-error forms)]
     (cond (nil? ne) pe
           (nil? pe) ne
+          (= :parser/undefined-type (:llvm/verify (ex-data ne))) pe
           (nil? src) ne
           :else (let [po (try (parse-offset src spans forms pe) (catch Throwable _ nil))
                       no (long (second (:at (:opts (ex-data ne)))))]
