@@ -4219,3 +4219,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **By reading:** OCaml, Clojure, Scheme and Haskell compile to Go forms, so none reaches the native back end (BACKEND-PILOT §26.1, corrected). A division by zero whose handler returns, undefined in C, goes on on arm64 and traps again on amd64 (SPEC §34.12).
 - **Run** on arm64 (the Mac, twice, the second time by the reader a51b) and on amd64 here, both rows with all their controls: as they must be. amd64 maps r15, rdi and xmm8 up in the same functions; its `;mapped` lines and floor line are in.
 - **Built as recommended, not ruled by the user.**
+
+## 2026-12-24 15:27 UTC: The native emitter refuses a value wider than its instruction's field (emit-imm-guard-1224)
+
+- **Why:** the encoders write an immediate as llvm-mc does, cut to its field's width without a word: `addl $4294967296, %eax` is 05 00000000 and `mov w0, #4294967296` is `movz w0, #0`. In an image the loader's check of the text would refuse such a word; a static executable has no loader.
+- **What:** each form the emitters encode is asked first (arbace.asm.amd64.fit, arbace.repr.asm.arm64.fit): an immediate, a shift's or bit test's count, a displacement past its field is refused, naming the form, the instruction and the value. The assembler itself is unchanged: it answers as LLVM's.
+- **Judged** by the edge tables (3,588 amd64 rows, 9,763 arm64 rows), which now hold the emitter's answer beside the encoder's: 91 and 6 rows refused by the guard, no right row refused, no wrong one encoded; with the guard off all 97 encode with a cut value. llvm-mc 23.1.5 on this host agrees with the 13 new arm64 lines (six lines refused by Arbace alone).
+- **Cost:** about a microsecond for each distinct form; the default samples' images are byte for byte the same.
+- **Built as the coordinator ruled, not ruled by the user.**
