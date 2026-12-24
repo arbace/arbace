@@ -72,6 +72,38 @@ static const char file[] = __FILE__;
 #error "a paste kept its left operand's kind"
 #endif
 
+/* (c-pp-dg-1224) a macro of the program's own named __COUNTER__ */
+#undef __COUNTER__
+#define __COUNTER__ 7
+enum { counter = __COUNTER__ + __COUNTER__ };
+#undef __COUNTER__
+
+/* empty arguments pasted are placemarkers, which the next ## pastes to: not to the token before them */
+#define E4(a, b) S((1 a##b##1) (a##1##b) () [2##a##b##2])
+#define J(x, ...) S(x##,##__VA_ARGS__)
+
+/* one name, in UTF-8 and with \\u; a poisoned macro is one no more */
+#define h\u0127 1
+#pragma push_macro("hħ")
+#undef hħ
+#define hħ 0
+#pragma pop_macro("h\u0127")
+enum { pushed = h\u0127 };
+#define poisoned 1
+#define uses poisoned
+#pragma GCC poison poisoned
+#if __has_feature(__tls__) && __has_extension(__c_alignas__) && !__has_feature(__tls)
+enum { features = 1 };
+#else
+enum { features = 0 };
+#endif
+static const char raw[] = R"/"'(a)/"'";
+/* a call's kept text over a line's end */
+#define ID(x) x
+static int width(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); int r = __builtin_va_arg(ap, unsigned
+  int) == 5u && ID(sizeof(unsigned // a comment
+  short)) == 2; __builtin_va_end(ap); return r; }
+
 int main(void) {
   TEXT("a , b,c", a , b,c);
   IS(strcmp(E(1,,), "1,,"), 0); IS(strcmp(E(1,), "1,"), 0); IS(strcmp(E(1), "1"), 0); IS(strcmp(E(1,,2), "1,,2"), 0);
@@ -81,6 +113,9 @@ int main(void) {
   IS(strcmp(file, "ours"), 0);
   IS(strcmp(named, "a\"b\\c"), 0); IS(line, 5);
   IS(once[1], 0); IS(next, 1); IS(two[0], 2); IS(two[1], 3); IS(two[2], 2); IS(last, 4);
+  IS(counter, 14); IS(pushed, 1); IS(features, 1); IS(strcmp(raw, "a"), 0); IS(width(1, 5u), 1);
+  IS(strcmp(E4(,), "(1 1) (1) () [22]"), 0); IS(strcmp(E4(,5), "(1 51) (15) () [252]"), 0); IS(strcmp(E4(6,), "(1 61) (61) () [262]"), 0);
+  IS(strcmp(J(1), "1"), 0); IS(strcmp(S(uses), "uses"), 0);
 #define T(x) #x
   IS(strcmp(T("a" \), "\"a\" "), 0);
   IS(1 P(<, <) 3, 8); IS(2 P(>, =) 1, 1); IS(1 P(!, =) 1, 0); IS(sizeof P(L, "ab"), 12);
