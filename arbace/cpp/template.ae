@@ -2724,6 +2724,8 @@
       (cond (nil? f) {:kind "CXXNullPtrLiteralExpr" :type {:qualType "std::nullptr_t"}}
             (boolean? f) {:kind "CXXBoolLiteralExpr" :value f :type {:qualType "bool"}}
             (integer? f) {:kind "IntegerLiteral" :value (str f) :type {:qualType (if (<= Integer/MIN_VALUE f Integer/MAX_VALUE) "int" "long")}}
+            ;; (cpp-narrow-targs-1224: `template struct P<2.5>;`, whose text alone the parser keeps)
+            (and (float? f) (sema/checking?)) {:kind "FloatingLiteral" :value (str f) :type {:qualType "double"}}
             (and (symbol? f) (nil? (namespace f)) (re-matches #"[A-Za-z_]\w*" (name f))) {:kind "DeclRefExpr" :referencedDecl {:name (name f)}}
             :else nil)))
 
@@ -3123,7 +3125,7 @@
   [scope p n]
   (cond
     (get-in n [:type :qualType]) (sema/resolve-type scope (get-in n [:type :qualType]))
-    (and (sema/checking?) (cx-cce-node! scope (or (first (kids n)) (:_x n)) "" (param-type scope p))) nil
+    (and (sema/checking?) (string? (:qt p)) (not (:isPack n)) (cx-cce-node! scope (or (first (kids n)) (:_x n)) "" (param-type scope p))) nil
     (contains? n :value) (value-arg (let [v (:value n)] (if (boolean? v) (if v 1 0) (long v))) (:name p) (param-type scope p))
     ;; (cpp-last-e: the parser's elements of a pack, :_elems, `template<> struct mv<int>` of `template<class... T>`, [temp.expl.spec]/1)
     (:isPack n) {:pack (mapv #(node-arg scope (dissoc p :pack) %) (or (:_elems n) (filter (fn [k] (= "TemplateArgument" (:kind k))) (kids n))))}
@@ -7418,15 +7420,31 @@
         try1 (fn [e]
                (let [t (tmpl (:id e))]
                  (try
-                   (let [ex (if-let [w (and (seq targs) (placeholder-params? t) (written-fn-args n))]
+                   ;; (cpp-narrow-targs-1224: a last pack `m` takes the arguments that are left, `pk`, the first of those deduced for it,
+                   ;; [temp.arg.explicit]/9: `template <> int f<3>()` of `template <int... N>` had been left out in silence, the primary
+                   ;; called, and `f<1, 2>` an index past the parameters)
+                   (let [m (dec (count (:params t)))
+                         pk (and (nat-int? m) (> (count targs) m) (:pack (nth (:params t) m)) (not (placeholder-params? t)) (not-any? :isPack targs))
+                         ex (if-let [w (and (seq targs) (placeholder-params? t) (written-fn-args n))]
                               (resolve-args scope t w false)
-                              (vec (map-indexed (fn [i a] (node-arg scope (nth (:params t) i) a)) targs)))
+                              (vec (map-indexed (fn [i a] (node-arg scope (nth (:params t) i) a)) (if pk (take m targs) targs))))
                          ty (dissoc (sema/resolve-type scope (get-in n [:type :qualType])) :cq)
-                         b (atom (into {} (map-indexed vector ex)))]
-                     (when (deduce-type b (:id t) (sym-sig t) ty)
-                       (when-let [args (finish-deduction t @b)]
+                         pk (when pk {:pack (mapv #(node-arg scope (dissoc (nth (:params t) m) :pack) %) (drop m targs))})
+                         deduced (fn [b0] (let [b (atom b0)] (when (deduce-type b (:id t) (sym-sig t) ty) @b)))
+                         b0 (into {} (map-indexed vector ex))
+                         b (if-not pk
+                             (deduced b0)
+                             (if-let [r (deduced b0)]
+                               (let [ys (:pack pk) xs (:pack (get r m))]
+                                 (cond (not (contains? r m)) (assoc r m pk)
+                                       (and (<= (count ys) (count xs)) (= (canonical ys) (canonical (vec (take (count ys) xs))))) r))
+                               (deduced (assoc b0 m pk))))]
+                     (when b
+                       (when-let [args (finish-deduction t b)]
                          (when-not (cx-spec-type-differs? t args ty) [t args]))))
-                   (catch arbace.lang.ExceptionInfo _ (reset! doubt true) nil))))
+                   ;; (cpp-narrow-targs-1224: an argument that surely doesn't convert to its parameter is no doubt: no template matches)
+                   (catch arbace.lang.ExceptionInfo x
+                     (when-not (and (:cx/sure-drop (ex-data x)) (str/includes? (str (ex-message x)) " in a converted constant expression")) (reset! doubt true)) nil))))
         ;; (cpp-read, 2026-11-24, the checker: [dcl.spec.auto.general]/13, a specialization of a function template whose declared
         ;; return type uses a placeholder where every template of the name declares none, or the reverse: no template matches it,
         ;; GCC's "template-id ... does not match any template declaration", cpp1y/auto-fn47.C's `template <> auto foo<0>()` of
@@ -7473,7 +7491,9 @@
             (let [g (sema/fnd prev)]
               (when (and g (:cx-espec g) (not (:deleted g)))
                 (sema/*on-refusal* (ex-info (str "codegen: deleted definition of '" (:name n) "' is not its first declaration") {:codegen/refused :redecl}) n))))
-        fid (#'sema/declare-fn! ps n)
+        ;; (cpp-narrow-targs-1224, the code generator: a static member template's is static, [class.static.mfct], its declaration outside the
+        ;; class without the word; its call had been refused, "lvalue")
+        fid (#'sema/declare-fn! ps (if (and cid (not (sema/checking?)) (= "static" (:storageClass (:pattern t)))) (assoc n :storageClass "static") n))
         _ (.remove ^java.util.HashMap (:names ps) (:name n))
         _ (when cid (upd-fn! fid assoc :inline (boolean (:inline n))))
         ;; (cpp-rt-own4, the code generator: internal as the template's other specializations are, when the template is static

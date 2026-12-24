@@ -141,3 +141,11 @@ namespace n257 { enum class A { h = CB{} }; }
 namespace n258 { enum A : bool { h = u1 }; }
 namespace n267 { enum A : bool { h = CI{}, i = h }; }
 namespace n272 { alignas(true) char al; }
+// (explicit specializations whose arguments aren't constants: an empty pack, types, a template)
+namespace n301 { template <class... T> struct M { }; template <> struct M<> { }; template <> struct M<int, char> { }; }
+namespace n302 { template <class> struct B { }; template <template <class> class T> struct M { }; template <> struct M<B> { }; }
+namespace n303 { template <int... N> struct M { }; template <> struct M<> { }; template <> struct M<1, 2> { }; }
+namespace n305 { template <int... N> int f305() { return 1; } template <> int f305<1, 2>() { return 2; } }
+namespace n306 { template <class T, int... N> int f306(T) { return 1; } template <> int f306<int, 1, 2>(int) { return 2; } }
+namespace n307 { template <class T, int N> struct M307 { }; template <class T> struct M307<T, 2> { }; template <> struct M307<int, 3> { }; }
+namespace n308 { template <int N> struct M308 { }; template class M308<2>; }

@@ -6080,7 +6080,10 @@
                ;; (queue 497: and an out-of-line member declaration no member of its class matches)
                (cond
                  ;; (cpp-tpl2: and one whose class template's template template argument surely does not match, [temp.arg.template]/3-4)
-                 (re-find #"^codegen: (template constraint failure for|placeholder constraints not satisfied|reference to '.*' is ambiguous|invalid use of incomplete type|no declaration matches '|a template template argument whose parameters do not match|pack expansion argument for non-pack parameter of alias template|'.*' names a class, which is not a class template|invalid constructor: |could not convert an expression of type int to a pointer in a converted constant expression|narrowing conversion of '-?\d+' to the template parameter's type|unknown type .*: no type named '.*' in the complete class)" (str (.getMessage e)))
+                 ;; (cpp-narrow-targs-1224: and one a converted constant expression's fault ends, a class template's explicit or partial
+                 ;; specialization or an explicit instantiation, `template <> struct M<2.5> {};`: dropped without a word before)
+                 (or (and (:cx/sure-drop (ex-data e)) (str/includes? (str (.getMessage e)) " in a converted constant expression"))
+                     (re-find #"^codegen: (template constraint failure for|placeholder constraints not satisfied|reference to '.*' is ambiguous|invalid use of incomplete type|no declaration matches '|a template template argument whose parameters do not match|pack expansion argument for non-pack parameter of alias template|'.*' names a class, which is not a class template|invalid constructor: |could not convert an expression of type int to a pointer in a converted constant expression|narrowing conversion of '-?\d+' to the template parameter's type|unknown type .*: no type named '.*' in the complete class)" (str (.getMessage e))))
                  (do ;; (cpp-sema-inst: a class template's specialization's member reported and dropped here, its name recorded,
                      ;; cx-no-type-named!'s cascade: cpp0x/variadic112.C's B<A>::type, no explanation of its own at get's
                      ;; return type)
@@ -6113,9 +6116,7 @@
                  ;; `c2.len`; cpp0x/vt-34753.C's `B<int> c;` after a constructor template GCC drops (now dropped as well,
                  ;; template.ae's cx-bad-member-template?))
                  (and (= :ns (:kind scope)) (not (:cls scope)) (not (header-node? n)) (cx-recoverable? e))
-                 (do (when (or (#{"VarDecl" "FunctionDecl" "TypedefDecl" "TypeAliasDecl"} (:kind n))
-                               (and (= "ExplicitInstantiationDecl" (:kind n)) (str/includes? (str (.getMessage e)) " in a converted constant expression"))) ; (cpp-narrow-targs-1224)
-                       (*on-refusal* e n))
+                 (do (when (#{"VarDecl" "FunctionDecl" "TypedefDecl" "TypeAliasDecl"} (:kind n)) (*on-refusal* e n))
                      (cx-dropped! scope n)
                      nil)
                  :else (throw e))))))
@@ -13003,12 +13004,13 @@
 
 (defn- cce-fault-of
   "cce-fault of the expression node `n` analyzed in `scope`, an error told at the node `at`: another place's node of the same text
-  (cx-text-node) tells none of its own."
+  (cx-text-node) tells none of its own. The place of the errors after it, *at*, stays: evaluating a constant moves it to the constant's
+  initializer (template/constant4.C)."
   [scope n at t what opts]
   (let [go #(when-let [a (try (binding [*cutoff* Long/MAX_VALUE *unevaluated* true] (analyze {:scope scope :statics (atom [])} n))
                               (catch arbace.lang.ExceptionInfo _ nil))]
               (cce-fault {:scope scope :statics (atom [])} a t what opts))]
-    (when-let [x (if (identical? n at) (go) (binding [*at* (atom at) *on-refusal* (fn [& _] nil)] (go)))]
+    (when-let [x (if (identical? n at) (binding [*at* (atom (some-> *at* deref))] (go)) (binding [*at* (atom at) *on-refusal* (fn [& _] nil)] (go)))]
       (ex-info (ex-message x) (if (get-in at [:range :begin :offset]) (assoc (ex-data x) :cx/node at) (dissoc (ex-data x) :cx/node))))))
 
 (defn cce-check!

@@ -1350,8 +1350,11 @@ substitution it is a failure of the deduction. What it cannot type, a dependent 
 Where the two compilers differ: an argument that names a template's parameter and narrows to `bool` is taken, as g++ 15.2 does (`template<int n> struct R { Z<n> z; }; R<2> r;`;
 clang++ 23.1.5 refuses it), and `noexcept(nullptr)` and `explicit(nullptr)`, g++'s too; an enumerator over `bool` of a pointer's value, and a scoped enumeration's value as
 a new-expression's bound, are refused, as clang++ does and the standard asks; a bit-field's width of class type is taken, clang++'s; and `new int[C{}]` of a class whose
-one conversion function gives a floating value. Rows: `test/cpp/selftest/narrow-targs/` (`t01-refused.C`, the 142 lines both compilers refuse, `t02-taken.C`, by
-`narrow-targs-diag.sh`) and `silent/class-constants.cpp`.
+one conversion function gives a floating value. An explicit specialization of a function template whose argument does not convert matches no template, as g++ says it; its
+last parameter pack takes the arguments that are left (`template <> int f<1, 2>()` of `template <int... N>`, which had stopped the checker). Limits: a non-dependent
+argument in a template never instantiated (`template <class T> struct A { Z<2.5> m; };`, both compilers refuse it at the definition) is taken; the code generator refuses by
+name a constant of class type as a template argument, an array's bound or a case label (`Z<C{}>`, "not a constant"). Rows: `test/cpp/selftest/narrow-targs/`
+(`t01-refused.C`, the 153 lines both compilers refuse, `t02-taken.C`, by `narrow-targs-diag.sh`) and `silent/class-constants.cpp`.
 
 ## 16. Coverage
 

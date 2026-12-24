@@ -169,3 +169,14 @@ namespace n266 { enum A { h = S::s1 }; } // { dg-error "" }
 namespace n268 { alignas(8.0) int al; } // { dg-error "" }
 namespace n270 { alignas(S::s1) char al; } // { dg-error "" }
 namespace n271 { alignas(nullptr) char al; } // { dg-error "" }
+namespace n311 { template <int... N> struct M311 { }; template <> struct M311<1, 2.5> { }; } // { dg-error "" }
+namespace n312 { template <int N> struct M312 { }; template <> struct M312<2.5> { }; } // { dg-error "" }
+namespace n313 { template <bool... N> struct M313 { }; template <> struct M313<1, 2> { }; } // { dg-error "" }
+namespace n314 { template <int... N> struct M314 { }; template struct M314<1, 2.5>; } // { dg-error "" }
+namespace n315 { template <class T, int... N> struct M315 { }; template <class T> struct M315<T, 1, 2.5> { }; } // { dg-error "" }
+namespace n316 { template <class T, int N> struct M316 { }; template <class T> struct M316<T, 2.5> { }; } // { dg-error "" }
+namespace n317 { template <int... N> void f317(); template <> void f317<1, 2.5>() { } } // { dg-error "" }
+namespace n318 { template <int N> void f318(); template <> void f318<2.5>() { } } // { dg-error "" }
+namespace n319 { template <int... N> int v319 = 1; template <> int v319<1, 2.5> = 2; } // { dg-error "" }
+namespace n320 { struct Q320 { template <int N> struct M320 { }; template <> struct M320<2.5> { }; }; } // { dg-error "" }
+namespace n321 { template <int N> struct M321 { }; struct Q321 : M321<2.5> { }; } // { dg-error "" }
