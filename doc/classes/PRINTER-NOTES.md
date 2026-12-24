@@ -531,3 +531,19 @@ small leftovers B". The printer's rules added, each making the printed Java read
 What is left of the 47 is by design or the converter's (the survey's classes `:print-shapes`, `:print-erasure`,
 `:print-forms`): the converter's shapes of one Java construct and its temporaries' names, Java's type arguments, and a
 constant's widening in a compound assignment or a box (RPS85).
+
+## What chooses an overload (java-layout-2-1224)
+
+Printed Java must choose the method the forms name, wherever its text has a choice. The rule: a long constant keeps its `L`
+in every argument whose text can choose (`args-text`), and so does what a call's shape hid from it before:
+
+- `this(...)`, `super(...)`, `o.super(...)`, `o.new C(...)`, an enum constant's and an anonymous class's arguments know their
+  candidates and their pin as a call does: `this(1L, 1)` of `A(long, int)` beside `A(int, int)`.
+- A candidate of variable arity takes the array the forms hold as well as its elements: `s(1L, new String[]{"a"})` of
+  `s(long, String...)` beside `s(int, String...)`.
+- A constant widened to a `float` or `double` parameter, printed by its own digits, is `16777217L` or `-1L` where another
+  type's parameter could take it (`widened-long-text`): the value is the same, and an `int` parameter no longer is.
+- A lambda for an overloaded call (`:overloaded`) returns its long constants with their `L`, `g(() -> 1L)` of
+  `g(LongSupplier)` beside `g(IntSupplier)`; and one that returns nothing keeps the block of an expression with a value,
+  `c(() -> { n++; })` of `c(Runnable)` beside `c(Callable)`, since `() -> n++` is a value's lambda too.
+- A pinned call's string, class or conditional of them has its cast, `m((Object) (c ? "a" : "b"))`.
