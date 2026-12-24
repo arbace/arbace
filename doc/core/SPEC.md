@@ -17969,6 +17969,19 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     ref's and bulk's operations run natively only in the random scripts of wasm-diff's flat route, no plant of the flat
     lowering on them. Adding bulk 38 and ref 44 to wasm-flat-diff.txt moves the fixture's floor line on both ISAs (amd64's only
     measurable there) and its controls' step: left to a branch of its own.
+    Since wasm-flat-faults-1224 flat's is held in wasm-flat's own control (`bin/core-kernel wasm-flat --controls`, no new step),
+    not by the random seeds: wasmflat plants a fault in each kind of ref's and bulk's operation it lowers, each a line of
+    wasm-flat-controls.txt that must fail exactly its rows of wasm-flat-more.wast, evaluated: `null-set` (ref.null a reference not
+    null), `is-null-not` (ref.is_null turned over), `func-null` (ref.func null), `get-null` (table.get null), `set-lost`
+    (table.set's store left out), `size-off` (table.size one past), `grow-none` (table.grow by 0), `tab-fill-lost` (table.fill
+    left out), `tab-copy-swap` (table.copy's destination and source swapped), `tab-init-zero` (table.init's offset in the segment
+    0), `elem-kept` (elem.drop left out), `mem-fill-zero` (memory.fill's value 0), `mem-copy-swap` (memory.copy's destination
+    and source swapped), `mem-init-zero` (memory.init's offset in the segment 0) and `data-kept` (data.drop left out). Before the
+    branch only five were caught, by more's earlier rows (null-set, is-null-not, func-null, size-off, grow-none); the other ten
+    passed every row, so more.wast gained the module $B, rows 60 to 75, a row a kind (with memory.init, data.drop and elem.drop,
+    none in the fixtures before), each failing on its mutant. Its floor line (§58) rose to 653 native, 72 entered, 335 steps, all
+    the new calls and returns of the harness, measured on arm64 and written alike for amd64 (its line equal to arm64's before).
+    The mutants are the evaluated side's only: no `native:` line. Built as recommended, not ruled by the user.
 - **core-wasm-flat's step**: wasm-flat-diff.wast (around 10: a global read below a call that writes it) is a fixture of
   `bin/core-kernel wasm-flat --controls`: evaluated and native, every function native, every row passing. wasmflat's
   `keep-reads` must fail its rows 3, 5 and 7 evaluated (with reenter's 11 to 13), and natively: `native:keep-reads`, a line
