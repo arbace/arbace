@@ -2887,3 +2887,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Limits, in the SPEC:** a reader opened with O_NONBLOCK beside a gone writer's bytes; a waiting writer unseen by another process's reader; after an exec the child's id is not the one it saw; a stop sent to the child is ENOSYS for SIGSTOP alone, SIGTSTP and its kin still end it.
 - **Still open here, cured on crt-wait-2-1224, not read yet:** a real fault inside a vfork child ends the whole program, where Linux ends the child; waitpid(-1) of another thread is not woken by a vfork child's end while a host child is outstanding.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 01:58 UTC: Machine programs say for themselves that their signal frames are the machine's (mach-lua-1224)
+
+- **What was wrong:** ci took any function named `mach$signal` for a lowered machine program's and gave its handlers the machine's rules. A C program may give a function any name by an asm label: its handler then ran once for three signals, and the signal stayed blocked.
+- **Now the lowering writes a command, `(framed N)`,** the core's operation mach.framed (dialect mach, version 7), where N counts the machine program's functions. ci refuses, by name, a unit that has the signal functions and no command (made before version 7: lower it again), and a program that has other functions beside the N; the link of units refuses the same. An executable of the core's own refuses such a unit by name.
+- **Read by a non-author on the Mac,** who found the two silent gaps: an old unit without the command, and machine code linked with C. Both are refusals now, with controls. The last commits after the reading are read by me: refusals alone.
+- **Run:** asm-label-framed.c, interpreted on amd64 and interpreted and compiled on arm64, as gcc; the signal rows and controls at the last head, amd64 25, arm64 16, riscv64 17 judged, 0 failed, against the recorded reference; before the two refusals, arm64's 26 rows on the processor itself. The units' sample, 24 judged; the compile check, 77 sources, 0 failed. **Not run:** the machine tables whole.
+- **To know:** a unit lowered before this must be lowered again; ci says so.
