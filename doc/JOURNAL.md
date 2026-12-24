@@ -3131,3 +3131,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Built as recommended, not ruled: a `clone` whose flags ci cannot honour ends the run by name, never goes on without them.
 - Named limits: a polled F_SETLKW (threads, a timer, a SIGCHLD handler) tells no EDEADLK and a deadlock there never ends; `kill` of a group reaches no grandchild; SEEK_END of a directory is EINVAL; the judge holds mach-riscv64-threads-nofiles by its status 139 alone, not its words; `reap`'s cure for a stop gone meanwhile is by reading, no row shows it.
 - Did not run: the machine rows on arm64 and amd64 (riscv64's alone), the whole of ci-run, gate checks, a build of Arbace's own, the TamaGo configurations of crt (sys_other, spawn_other: read only).
+
+## 2026-12-24 05:24 UTC: C's own run programs may have flags of their own, and the record is held to them (ci-cflags-1224)
+
+- **Why:** builtin-classify-native.c calls a builtin by its symbol, which gcc cannot link, so gcc's reference is the program with `-DDIRECT_ONLY`; until now a comment beside the row said so, and a plain `bin/ci record-ref` would have recorded "no build".
+- **Now:** test/c/corpora.edn's `:cflags {FILE {:both [...] :ref [...]}}`: `:both` for gcc and ci alike, `:ref` for gcc's reference alone. The record's line ends `:cflags "FLAGS"`, and `bin/ci check` refuses a line whose flags are not the manifest's: dropped on either side, or a file the corpus does not hold.
+- **Checked:** record-ref over ci-run gives the program's recorded output; the deftest cflags-record 10 of 10, a planted drop fails; the compile check of the changed namespaces, 0 failed. **Not run:** `bin/ci check` whole, c-judge-test whole. Read by the main session.
+- **Seen, not taken:** record-ref over ci-run adds lines for programs the record has none for (it held 36 of 230 then).
