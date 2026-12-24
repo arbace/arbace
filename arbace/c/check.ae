@@ -473,24 +473,34 @@
             {:k :bitint :n bits :u (not signed) :bitfield t}))))))
 
 (defn declared
-  "The type `t` with every bit-field's own type in it (field-type) as the type the field was declared with; records are left."
+  "The type `t` with a bit-field's own type in it (field-type) as the type the field was declared with, a pointer's target's and a function's
+  too. Records and arrays are left: the core's printers refuse one that holds such a type by name (c2r-bits-1224)."
   [t]
   (if-not (map? t)
     t
     (let [t (if-let [d (or (:bitfield t) (:bitfield (meta t)))] (cond-> d (:q t) (assoc :q (:q t)) (:talign t) (assoc :talign (:talign t))) t)
           sub (fn [t k] (if-let [x (get t k)] (let [y (declared x)] (if (identical? x y) t (assoc t k y))) t))
-          t (reduce sub t [:to :of :ret])]
+          t (reduce sub t [:to :ret])]
       (if-let [ps (seq (:params t))]
         (let [qs (mapv declared ps)] (if (every? true? (map identical? ps qs)) t (assoc t :params qs)))
         t))))
 
+(defn own-bits
+  "[N SIGNED] of a bit-field's own type t (field-type), nil of any other, a _BitInt field's among them (it is promoted to its declared type)."
+  [t]
+  (when-let [d (or (:bitfield t) (:bitfield (meta t)))]
+    (when-not (= :bitint (:k d)) (let [[n s] (int-bits t)] [(long n) (boolean s)]))))
+
+(defn own-type "The bit-field's own type that declared and own-bits made T and [N SIGNED] of." [t [n s]]
+  (let [q (:q t) f (field-type t n) f (if (= :bitint (:k f)) (assoc f :u (not s)) f)] (if q (with-meta (assoc f :q q) (meta f)) f)))
+
 (defn declared-results
-  "The results of a unit (an IdentityHashMap) with declared types alone: for a reader that has a bit-field's width by its own means
-  (arbace.kernel.cstruct)."
+  "The results of a unit (an IdentityHashMap) with declared types, and each type that is a bit-field's own beside them, :own [N SIGNED]
+  (own-bits): what the core's units hold (arbace.kernel.cstruct)."
   [^IdentityHashMap rs]
   (let [f (fn f [r] (if-not (map? r)
                       r
-                      (let [r (if-let [t (:t r)] (let [d (declared t)] (if (identical? d t) r (assoc r :t d))) r)]
+                      (let [r (if-let [t (:t r)] (let [d (declared t) o (own-bits t)] (cond-> (if (identical? d t) r (assoc r :t d)) o (assoc :own o))) r)]
                         (if-let [e (:entry r)] (let [d (f e)] (if (identical? d e) r (assoc r :entry d))) r))))
         out (IdentityHashMap. (.size rs))]
     (doseq [^java.util.Map$Entry e (.entrySet rs)] (.put out (.getKey e) (f (.getValue e))))
@@ -1235,7 +1245,8 @@
     (when (or (> (.get r :size) Long/MAX_VALUE) (some #(too-large? (:t %)) members))
       (err! (str "type '" (tstr {:k kind :rec r}) "' is too large"))
       (.put r :size (long (.get r :align))))
-    (.put r :members (vec out))
+    ;; (a member's line was duplicate-members!'s alone: a raiser writes metadata into its datum, and c2r reads members as maps)
+    (.put r :members (mapv #(with-meta % nil) out))
     ;; GNU's structures of variable size (CS106): a member of variable size makes the record's size the run time's;
     ;; the builder lays it out again at run time with the members' alignments (member-align: packed, #pragma pack)
     (.put r :var-size (boolean (some #(var-size? (:t %)) members)))
@@ -3480,7 +3491,7 @@
 ;; integer type and a pointer difference fold it into a value (:v). A member of variable offset (GNU's, CS106) or a
 ;; bit-field has none.
 
-(defn- value-type
+(defn value-type
   "The unqualified type of a result's value: a bit-field's own (field-type), no promotion."
   [r]
   (field-type (:t r) (:bits r)))

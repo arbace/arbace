@@ -40,6 +40,18 @@ libargs() {
   if [ "$img" != none ]; then "$hsi" image --out "$img" "${la[@]}" > "$TMPDIR/hsi-aot-image.$$" 2>&1 || { cat "$TMPDIR/hsi-aot-image.$$" >&2; die "hsi image"; }; rm -f "$TMPDIR/hsi-aot-image.$$"; la+=(--image "$img"); fi
 }
 
+# stg_key: the library packages' key where there is no image (HSI_IMAGE=none): the digest of the library directories' STG
+# (memo-sweep-2-1224: `noimage` whatever they held, so another HSI_LIBS was given the first one's code; the installer's check
+# of a closure's shape compares no literal)
+stg_key() {
+  local d o=
+  for d in "${la[@]}"; do   # (la: --lib DIR and --image DIR pairs)
+    [ "$o" != --lib ] || (cd "$d" && find . -name '*.stg.ae' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum)
+    o=$d
+  done |
+    sha256sum | cut -c1-16
+}
+
 # aot_build STGDIR CLOSURES OUT: OUT/hsi-aot. The program's modules generated into OUT/gen, a package each; the library
 # modules CLOSURES names (whole modules: a package's text depends only on the module's image and the generator, so Go's
 # build cache compiles it once for every program) generated once into .tmp/hsi/aot/lib/KEY/ID, KEY the runtime's and the
@@ -51,14 +63,14 @@ aot_build() {
   rm -rf "${gen:?}"; mkdir -p "$gen"
   "$hsi" aot "${la[@]}" --prog "$prog" --out "$gen" > "$out/aot.log" 2>&1 || { cat "$out/aot.log" >&2; die "hsi aot failed"; }
   # the library modules: those of CLOSURES's lines, their packages generated when not cached
-  local m id unit md imgf ik miss=$out/missing.txt
+  local m id unit md imgf ik sk= miss=$out/missing.txt
   : > "$miss"; : > "$out/libs.txt"
   if [ -n "$cl" ] && [ -s "$cl" ]; then
     while read -r m; do
       [ -n "$m" ] || continue
       unit=${m%%:*}; md=${m#*:}; id=$(printf '%s' "$m" | sed 's/[^a-zA-Z0-9]/_/g')
       imgf=$img/${unit//\//_}/$md.img
-      if [ -f "$imgf" ]; then ik=$(sha256sum < "$imgf" | cut -c1-16); else ik=noimage; fi
+      if [ -f "$imgf" ]; then ik=$(sha256sum < "$imgf" | cut -c1-16); else sk=${sk:-$(stg_key)}; ik=stg-$sk; fi
       echo "$id $lib/$rk-$ik/$id" >> "$out/libs.txt"
       [ -f "$lib/$rk-$ik/$id/aot.go" ] || echo "$m $rk-$ik $id" >> "$miss"
     done < <(cut -d' ' -f1 "$cl" | grep -v '^main:' | LC_ALL=C sort -u)

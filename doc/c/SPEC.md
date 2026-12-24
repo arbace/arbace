@@ -2921,7 +2921,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   gave, and at 0 the directory is read again; `SEEK_END` there is `EINVAL`, a named limit where the file system knows its end. `wait4` refuses an option Linux has not (`EINVAL`), knows
   `__WALL`, `__WCLONE` (no child: every one's exit signal is `SIGCHLD`) and `__WNOTHREAD`, matches pid 0 and below -1 by process group, and gives the
   child's `struct rusage` (zeros for a vfork child that ended before its `execve`). `getpgrp` and `getpgid` are the host's. `kill` of the program's group or of a child's reaches the program
-  and its children there; a child's own children, and other processes of the group, are not told, a named limit, and any other group is `ESRCH`. `F_SETLKW` is asked again
+  and its children there; a child's own children, and other processes of the group, are not told, a named limit, and any other group is `ESRCH`. A close of any descriptor of a file ends the process's record locks on it, a `dup`'s too, which here shares its host descriptor: once the program has asked for a lock, such a close makes one more of the host's and closes it (crt-lock-close-1224, `test/c/run/lock-close.c`); a child's closes are its own. A named limit: a locked file that a child's file actions
+  open anew loses the parent's lock when the child's descriptor is closed, the host's process being one. A wait in `F_SETLKW` whose descriptor another thread closes gets no lock, `EBADF`. `F_SETLKW` is asked again
   and again while other threads run, an interval timer is armed or a child's `SIGCHLD` has a handler (a signal from outside the process reaches no program, above), so it gives way to both; that wait tells no deadlock (`EDEADLK`) and one there never ends, a named limit, the host's own wait does.
   `clone` of a vfork child with a flag that would share or tell more (`CLONE_FILES`, `CLONE_FS`, `CLONE_PARENT_SETTID`, no `SIGCHLD`), and of a
   thread that would not share the descriptors, the directory and the actions, or with a flag not known, ends the program by name (it went on without: built as recommended, not ruled).
@@ -2962,7 +2963,13 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   before a signal, and an interrupted `select` leaves its sets (wait-masks-run). `linkat`, `renameat2`, `flock` and `ftruncate` give the first of two errors that Linux gives.
   A read of a pipe into a buffer that can be written only at its beginning takes the bytes that fit; Linux gives `EFAULT` and leaves the pipe's bytes when the first of the pipe's own buffers
   does not fit, and crt does not see where those end: a named limit.
-  Not in crt, each `ENOSYS`, whatever its arguments: `epoll`, `eventfd`, `socketpair`, `fallocate`, `copy_file_range` and `close_range` (the generator's family `absent`): named limits.
+  Not in crt, each `ENOSYS`, whatever its arguments: `epoll`, `eventfd` and `socketpair` (the generator's family `absent`): named limits.
+- **`fallocate`, `copy_file_range` and `close_range`** (crt-files-1224, file-ranges-run; `ENOSYS` before). The first two are the host's own calls on the descriptions' host files,
+  so the modes (`FALLOC_FL_PUNCH_HOLE`, `FALLOC_FL_ZERO_RANGE`, ...) are those of the file system the file is on, and Linux judges the mode, the range, the kind of file and the overlap, in its order; a shared mapping
+  sees a hole at once, and one past the end of a file that `FALLOC_FL_COLLAPSE_RANGE` made shorter is a `SIGBUS`, as after `ftruncate`. A place given to `copy_file_range` moves by the count and the description's
+  own does not; one that cannot be stored is `EFAULT` after the bytes are copied. A stream crt keeps in memory is a pipe to `fallocate` (`ESPIPE`) and no regular file to `copy_file_range` (`EINVAL`).
+  `close_range` closes or, with `CLOSE_RANGE_CLOEXEC`, marks the program's descriptors in their order; `CLOSE_RANGE_UNSHARE` changes nothing in a program of one thread or a vfork child, and is `ENOSYS` beside
+  other threads, since crt has one table of descriptors: a named limit. Under TamaGo's syscall, which has neither call, the first two are `ENOSYS`.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
