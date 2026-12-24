@@ -3261,3 +3261,37 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not run:** anything on an arm64 processor; asm-flat-amd64, the two meaning judges and wasm-flat --controls whole; the link corpora.
 - **Left for the final proofs:** the lifted amd64 and arm64 programs and the flat route's WebAssembly units lowered again; arm64's native-floor line of wasm-flat-atomics.wast, the old one until renewed there.
 - **The gate:** core-asm-sample's inputs lacked asm/arm64/table.edn, which it reads: added (a declaration alone). Read by the main session after the last cures; built as recommended, not ruled by the user.
+
+## 2026-12-24 06:40 UTC: C++: an empty virtual base past the data counts as its place and its own size (cpp-layout-left-a-1224)
+
+- **Silently wrong on main:** the size and the data size of a class whose virtual base is empty and stands past its data. The layout (arbace/cpp's abi.ae, `vfloor`) counted the base's place without its own size; g++'s rule is place plus size (0 or 1). clang++ 23 differs there and is named in SPEC §51; Arbace follows g++, the reference.
+- **Judged:** vbase-tail.cpp's classes by g++ 15.2's numbers, five lines of which fail before the cure. A non-author then compared 40 more classes in eight places each, 728 values of sizeof, alignof and offsetof (an empty virtual base reached twice, aligned empty bases, tails reused, packed ones): all as g++'s, where main had 118 wrong.
+- **Taken out of the branch:** the refusal of references bound to packed fields. It refused 16 right programs, since it walked the syntax and guessed types and scopes; it is being built where a reference binds instead (cpp-packed-ref-1224).
+- **Checked:** the compile check of abi.ae's namespace, 0 failed; the static-asserts selftest. **Not run:** the C++ record, the headers, the runtime: the final proofs'. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:42 UTC: The Rust front refuses or answers where it went on without knowing (rust-silent-1224)
+
+- Read: every place of arbace/rust/front/ and the lowering that met something unknown and went on with a default: 59, of them 15 silent wrong answers (the review found one more, the union's), 3 throws, 22 defaults to refuse, 14 harmless, 5 impossible.
+- Cured, each held to the pinned rustc 1.99.1 (its executable's output or its MIR) and to a planted fault: destructors not run (negative discriminants), a one-field constant read past its global, a private field taken through Deref, `repr` in hex or given twice, a packed struct's drops, captures and derives, a union's `repr(align)`, an own `size_of` in a length, bounds nested past 8, closures under a supertrait of Fn, C strings past U+FFFF, `b'7'` in a length.
+- Refused, or stopped with the reason named: a drop whose glue has no symbol (it was left out), a body with a type nobody could tell, two allocations of one 32-bit hash, a callee without a signature, a search given up (no program is known to reach the last two).
+- With them, what the reading of rust-refuse-2-1223 left: E0793 of a field, E0588 at any depth, E0370 of usize, E0053 of `unsafe`, E0004 of usize's ends and behind a reference (test/rust/front/dup/silent.rs).
+- Left: W15 and T3 are rust-front-diff-4-1224's; the review's list is in doc/rust/FRONTEND-SURVEY.md's last section.
+- Checked: the compile check of the 12 changed front namespaces, 0 failed; the K2 probes b140 to b149 with their planted faults, 21 of 21 as they must be; std-rows 366 of 366 bodies and 31 of 31 planted faults, dup-check 838 of 839 (the one failure is main's own, t15_macro_in_macro_arg.rs), both at 3fb9f16e8c: after it one change was made outside the tests, the reason given when an instance has no body. Not run: the Rust corpora, the front's essential run (the final proofs').
+- Read by a non-author. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:48 UTC: Builds replaced whole, and read only whole (flat-build-atomic-1224)
+
+- **The fault:** a build that writes its executable in place, or a tree that is removed and printed again, is seen half made by another step that reads it at that moment.
+- **bin/lib/atomic-build.bash:** a builder takes its lock, builds to a private name and moves it into place by one rename, its key removed before and written after; a reader takes the same lock shared for the length of its copy, and says by name when it can't have it in 30 minutes; the private files of dead builds are swept. flat-build, gocmp and the JavaScript shims' and web scenes' builds use it.
+- **Readers under the lock:** the six of `.tmp/ci/go` outside every build key (rsi, ci, cppi, repr-cpp's ppref, repr-mlir's runner, bin/llvmi) and the three of `.tmp/core-flat/go` (the seal's identity, flat-diff's shards and its pack). Each fails on a failed copy.
+- **GOTMPDIR**, when unset, is the checkout's `.tmp/tmp`: Go moves its link onto the output by a rename only from the same file system, and copies under the final name otherwise.
+- **Control:** test/gate/atomic-build-test.bash, 11 rows, with mutants that build in place, take no lock, sweep a live build's file or take any suffix for a process id: each caught.
+- **Left:** pyi-clib reads `.tmp/ci/go` without the lock: it hashes itself into every C library's key (after the goal).
+- **Cost:** bin/lib/tmpdir.bash is in the library base, so every step keyed by it runs again once; the evening's other landings move those keys anyway.
+- **Checked:** the control, root-guard-test (154 checks), one scoped run through each of the three readers. Read by a non-author, whose three findings are cured in the last commit. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:48 UTC: heavy-lock refuses an option it has not, and a plan does each lookup once (heavy-lock-dash-1224, gate-plan-2-1224)
+
+- **bin/heavy-lock:** `--help` and `--status` were each queued as a command of 24 GiB. A first argument that begins with `-`, but for `--queue`, is refused by name, status 2, before a ticket is written; `-h` and `--help` print the usage. Rows in test/gate/heavy-lock-test.bash (case 18), which show that no ticket, queue or lock file is made.
+- **test/gate/plan.ae:** most :inputs patterns are literal names, and each was a scan of the whole checkout; they are looked up in the paths' set now. A record's ids and a corpora file's subset, asked for half a dozen times in one plan, are kept as long as the file's time and length are the same. A digest's hex digits come from one number instead of 32 formats. A `--full` plan: 130 s to 87 s, byte for byte the same (after gate-tests-time-1224's 254 s to 144 s under more load).
+- **Checked:** heavy-lock-test, plan-logic, the plan's outputs compared. Read by the main session. Built as recommended, not ruled by the user.
