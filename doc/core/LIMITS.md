@@ -49,7 +49,8 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 |---|---|---|---|---|
 | an object, structure or union of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused in gcc's words | c/SPEC §13.1 | test/c/refused/sizes.c | built |
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
-| `<immintrin.h>`'s `_mm_*` with no body here | stops at the call: "undefined function _mm_set1_epi32" | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
+| `<immintrin.h>`'s `_mm_rcp_ps`, `_mm_rsqrt_ps`, `_mm256_rsqrt_ps` (a processor's own table) | declared only: a call is refused, or stops: "undefined function _mm_rsqrt_ps"; other names not in c/include are not declared | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
+| C23's `roundeven`, `roundevenf`, `roundevenl` of a value that is no constant | the link refuses it by name, as gcc's does here: musl 1.2.6 neither declares nor defines it (gcc has it in line only with `-msse4.1`); a constant is folded | c/SPEC §7.9 | the link | built (gcc's answer) |
 | `scalar_storage_order` big-endian, attribute or pragma | refused by name | c/SPEC §7.9, §14 | class `scalar-storage-order` | user 12-22 |
 | `ms_abi` and other calling conventions; address spaces; `weakref`, `ifunc`; `#pragma weak`, `redefine_extname`; options that change the layout | refused by name | c/SPEC §5.6, §14 | classes `by-design`, `abi`, `refused-option` | batch 12-22 |
 | `__bf16`, `_Float128x` arithmetic; integers of complex type past what gcc's tests use | refused by name | c/SPEC §14 | classes `by-design`, `complex-int` | batch 12-22 |
@@ -70,7 +71,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | ci, evaluator, image | recursion past 262,144 frames (ci alone 1<<20 until its own bound moves) | stops: "stack overflow", status 139 | pilot §33 | test/core/kernel/native-depth.c | user 12-22 |
 | evaluator | deep recursion with nested loops around the call | Go's fatal error, status 2, from about 126,000 to 247,000 frames | pilot §33 | none | built |
 | ci, evaluator, image | the system is crt's: some calls, flags and process relations of Linux it does not model | stops with an errno, or by name; each written down | c/SPEC §12.1 | test/c/run | batch 12-23, some built |
-| ci, evaluator, image | sockets, `epoll`, `eventfd`, `memfd_create`, `fallocate`, `copy_file_range`, `close_range` | the call answers -1 with ENOSYS | c/SPEC §12.1 | the generator's family `absent` (test/core/diff) | built |
+| ci, evaluator, image | sockets, `epoll`, `eventfd`, `memfd_create`; `close_range`'s `CLOSE_RANGE_UNSHARE` beside other threads | the call answers -1 with ENOSYS | c/SPEC §12.1 | the generator's family `absent` (test/core/diff) | built |
 | ci, evaluator, image | signals ignored or blocked by whoever starts the program | other: not taken over | c/SPEC §12.1 | none | built |
 | executable | `pthread_cancel`; an atomic object of a size libatomic serves; a thread-local aligned past a page, with threads | refused by name | pilot §29.2, §31 | test/core/exe/cancel.c | batch 12-22 |
 | executable | decimal floating point | refused: "a decimal type's (crt's)" | pilot §29.3 | none | batch 12-22 |
@@ -150,7 +151,6 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 |---|---|---|---|---|
 | `StackOverflowError` | other: Go's program ends, no catch runs | §24.29 | none (not compared) | batch 12-22 |
 | a serializable lambda that captures | refused `serializable-lambda` | §24 | bin/core-kernel java-diff | batch 12-22 |
-| a reference to a method of variable arity; `try` with resources in a shape with no catch around it | refused `method-ref`, `normal-finally` | none | none | built |
 | a method declared again without a body over an older default; two unrelated defaults of one name | **unchecked**: the default runs; the JVM throws | none | none | asked |
 | `1L >>> 3L` as a constant | other: folded, as the specification says and javac does not | §24.29 | bin/core-kernel java-diff | built (CR9b-68) |
 
@@ -245,6 +245,11 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
 | direct | `callbr`, x86_fp80 vectors and subnormals, some vector constants and integers over 64 bits | refused by class; take the composed road | §13.9, §59 | none | built |
+| LLVM, both | the checks of LLVM's Verifier that ours does not make: debug info, the summary index, metadata and attributes no road reads | **unchecked**: taken, as no road lowers them; the reachable ones cured (llvm-verify-main-1224) | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | `!llvm.loop`'s `llvm.loop.estimated_trip_count` of the wrong form (Verifier.cpp:1000-1004) | **unchecked**: taken, no road reads the loop's metadata | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | an `!alias.scope` or `!noalias` list of the wrong form (visitAliasScopeMetadata, visitAliasScopeListMetadata) | **unchecked**: taken, no road reads the scopes | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | an `!alloc_token` of the wrong form (visitAllocTokenMetadata) | **unchecked**: taken, no road reads it | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | a value, label or attribute group number of 2^32 or more; a plain `0x` literal past 64 bits, `0xK` past 20 digits, `0xL` or `0xM` past 32 | refused in the lexer's words, where opt sometimes takes them with a value of its own (a number wrapped, digits dropped): the eight probes verify-value-number-wrap, -label, -branch, -global, verify-attrgrp-number, verify-fp-hex-past-64, verify-fp80-hex-past-20 and verify-fp128-hex-past-32, each with its `; opt: valid` line (bin/repr-llvm probes-oracle) | llvm/SPEC §6.4 | test/llvm/probes/verify/ | built (main's ruling 12-24: ours stays a refusal) |
 
 ## 14. Machine code (amd64, arm64, riscv64)
 
@@ -309,7 +314,10 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
   "#embed in an initializer (CS75)", `__builtin_clear_padding` "of a type with over N bytes of padding", "offsetof of a variably modified type";
 - c2r: "the kernel profile has no heap" (only in K3-BRIEF.md), "a va_list stored in gcc's order", "a pointer to a variadic function";
 - executables: "read-only data beyond 64 MiB";
-- Java: "a variable arity method reference", "a closing with no catch around its body";
+- Java: "a variable arity method reference" and "a closing with no catch around its body": checks of the lowering's own shape, which no
+  source program reaches (java-refs-1224). The analyzer makes a lambda of every reference of variable arity, and its `try` with
+  resources always has a catch of Throwable around the body. Held by FxVarRef, FxWithRes and the control `variable-arity` of
+  `bin/j2g-check order-interp`;
 - MLIR: "a memref of memrefs", "an encoding of more than 16 levels" and about 40 more, each under a class the SPEC has;
 - OCaml's typer and Haskell's missing interfaces: the two rows marked asked in §9 stand in no SPEC.
 

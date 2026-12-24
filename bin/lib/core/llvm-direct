@@ -238,17 +238,18 @@ case $r in
   *) echo "   FAIL the fixture llvm-composed-link.ll: ${r:-no row}, not the composed link's refusal of __builtin_powi"; rc=1 ;;
 esac
 # llvm-direct-cures-1223 (ad027's note 2): a float constant a float cannot hold, refused by name on both roads, the direct one
-# (direct/float) and the composed path's lowering (float-format, fp-lit's), where fp-lit had cut it silently: llvm-fp-float-hex.ll
-# (a NaN's low 29 bits, which LLVM's lexer refuses), llvm-fp-float-spell.ll (a payload of 23 bits, which it cuts) and, a80665d's F1,
-# llvm-fp-float-over.ll and llvm-fp-float-under.ll (a decimal rounding to an infinity and to 0, which its parser refuses); x87-inf-1224:
-# llvm-fp-huge-over.ll, llvm-fp-huge-under.ll and llvm-fp80-huge.ll (an exponent no int holds, which threw "Exponent overflow." on both)
-# and llvm-fp-double-over.ll (a double's overflow, taken as an infinity), each refusal naming its overflow or underflow; a9a3's X1:
-# llvm-fp80-over.ll and llvm-fp80-under.ll (an x86_fp80 decimal of a finite one's power of ten, decided after rounding)
-for n in llvm-fp-float-hex llvm-fp-float-spell llvm-fp-float-over llvm-fp-float-under llvm-fp-huge-over llvm-fp-huge-under llvm-fp-double-over llvm-fp80-huge llvm-fp80-over llvm-fp80-under; do printf '%s\t%s\n' $n "$root/test/core/kernel/$n.ll"; done > "$fx/float-lower.tsv"
+# (direct/float) and the composed path's lowering (float-format, fp-lit's), where fp-lit had cut it silently: llvm-fp-float-spell.ll
+# (a payload of 23 bits, which LLVM's lexer cuts and takes)
+# llvm-verify-1224: the fixtures LLVM 23.1.5 refuses (llvm-as over test/core/kernel, the pack's second answer) are refused on both
+# roads before any lowering, by LLVM's checks in its words (arbace.llvm.run/read-module: `verify: MESSAGE` on the direct road,
+# the class verify on the composed path's): llvm-fp-float-hex.ll (a NaN's low 29 bits, which no float holds), a80665d's F1's
+# llvm-fp-float-over.ll and llvm-fp-float-under.ll (a decimal rounding to an infinity and to 0); x87-inf-1224's llvm-fp-huge-over.ll,
+# llvm-fp-huge-under.ll and llvm-fp80-huge.ll (an exponent no int holds) and llvm-fp-double-over.ll (a double's overflow); a9a3's X1:
+# llvm-fp80-over.ll and llvm-fp80-under.ll (an x86_fp80 decimal past its range, decided after rounding)
+fpv="llvm-fp-float-hex llvm-fp-float-over llvm-fp-float-under llvm-fp-huge-over llvm-fp-huge-under llvm-fp-double-over llvm-fp80-huge llvm-fp80-over llvm-fp80-under"
+for n in llvm-fp-float-spell $fpv; do printf '%s\t%s\n' $n "$root/test/core/kernel/$n.ll"; done > "$fx/float-lower.tsv"
 (cd "$root" && arbace_tool -m arbace.llvm.run lower-list "$fx/float-lower.tsv" "$fx/float-lower" 1) > "$fx/float-lower.log" 2>&1
-for f in llvm-fp-float-hex:0x7FF4000000000001 llvm-fp-float-spell:+nan\(0x400000\) llvm-fp-float-over:3.500000e+38:overflows llvm-fp-float-under:1.000000e-46:underflows \
-         llvm-fp-huge-over:1.0e2147483648:overflows llvm-fp-huge-under:1.0e-2147483649:underflows llvm-fp-double-over:1.0e400:overflows llvm-fp80-huge:1.0e-2147483649:underflows \
-         llvm-fp80-over:1.2e4932:overflows llvm-fp80-under:1.0e-4951:underflows; do
+for f in llvm-fp-float-spell:+nan\(0x400000\); do
   n=${f%%:*} k=${f#*:} w=
   case $k in *:*) w=${k#*:} k=${k%%:*} ;; esac
   r=$(awk -F'\t' -v i=$n '$1 == i { print $2 "\t" $3 }' "$fx/direct.tsv" 2>/dev/null)
@@ -261,6 +262,19 @@ for f in llvm-fp-float-hex:0x7FF4000000000001 llvm-fp-float-spell:+nan\(0x400000
     refused$'\t'float-format$'\t'*"$k"*"${w:+(it $w}"*) echo "   ok   the fixture $n.ll: the composed path's lowering refused float-format" ;;
     *) echo "   FAIL the fixture $n.ll: the composed path's lowering ${r:-no row ($(tail -1 "$fx/float-lower.log"))}, not refused float-format naming $k${w:+ (it $w)}"; rc=1 ;;
   esac
+done
+for f in "llvm-fp-float-hex:floating point constant invalid for type" "llvm-fp-float-over:floating-point constant overflowed type" \
+         "llvm-fp-float-under:floating-point constant underflowed type" "llvm-fp-huge-over:floating-point constant overflowed type" \
+         "llvm-fp-huge-under:floating-point constant underflowed type" "llvm-fp-double-over:floating-point constant overflowed type" \
+         "llvm-fp80-huge:floating-point constant underflowed type" "llvm-fp80-over:floating-point constant overflowed type" \
+         "llvm-fp80-under:floating-point constant underflowed type"; do
+  n=${f%%:*} m=${f#*:}
+  r=$(awk -F'\t' -v i=$n '$1 == i { print $2 "\t" $3 }' "$fx/direct.tsv" 2>/dev/null)
+  if [ "$r" = "refused"$'\t'"verify: $m" ]; then echo "   ok   the fixture $n.ll: refused, LLVM's words ($m)"
+  else echo "   FAIL the fixture $n.ll: ${r:-no row}, not refused \"verify: $m\""; rc=1; fi
+  r=$(awk -F'\t' -v i=$n '$1 == i { print $2 "\t" $3 "\t" $4 }' "$fx/float-lower/lower.tsv" 2>/dev/null)
+  if [ "$r" = "refused"$'\t'"verify"$'\t'"$m" ]; then echo "   ok   the fixture $n.ll: the composed path refused it, LLVM's words"
+  else echo "   FAIL the fixture $n.ll: the composed path ${r:-no row ($(tail -1 "$fx/float-lower.log"))}, not refused verify \"$m\""; rc=1; fi
 done
 # llvm-silent-1224 (W1-W4): the same four refused by the composed path's lowering too (class datalayout), which had run them
 # llvm-composed-layout-1224: and the address-space fixtures, which the composed path had taken (lower's space-differs now, both roads')

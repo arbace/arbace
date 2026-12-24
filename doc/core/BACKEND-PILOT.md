@@ -3304,13 +3304,25 @@ What the native path does with the languages' runtimes:
   **No machine unwinding** (unwind-arm64-1224): a throw is a flag and ordinary returns, so no native road emits DWARF CFI,
   compact unwind or tables of its own (arbace/kernel/native/arm64.ae, exe.ae and exe_arm64.ae name none), and no frame is
   searched for saved registers. Values cross a call in their slots; the allocator's registers are stored before a native call
-  and loaded after it (§30.3), and LLVM's units have no `scf.loop` for a loop's mapping. d8 to d15, callee-saved under
+  and loaded after it (§30.3, `with-mem!`), the flag tested after the loads. LLVM's and Wasm's loops are jumps, not `scf.loop`, so
+  regs/plan gives such a function one mapping for its whole body (`:body`), its landing pads' labels included. d8 to d15, callee-saved under
   AAPCS64, are never used: the float temporaries are d16 to d23 and the allocator's d24 to d31. A native call's record keeps
   the caller's x20, x21 and C stack pointer, and its return restores them whether the flag is set or not, so a caller's
   dynamic allocation and arrays past 4 and 32 KiB hold after a landing. The fixtures `llvm-eh-frames` (§13.10's ABI of its own)
   and `llvm-rt-cxx-frames` (Arbace's own C++ front end's IR, linked with C++'s lowered runtime; under `--runtime`) cover this:
   integers and doubles live across the throwing calls, a destructor run by the unwinding, three frames deep. On arm64 both
   agree with the evaluator, with `--regs` off and loop, and as static executables.
+  Neither of those had a register mapped (unwind-loops-1224). `llvm-eh-mapped` (llvm-native's sample) and `wasm-flat-mapped`
+  (wasm-flat's controls) do: an inner loop of no call works an integer and a double hard, the outer loop calls a function that
+  throws on odd turns, and the landing reads every held value. Each is emitted with `--regs loop` (its `;regs` line) and proves
+  its premise in the same row (its `;mapped` line, bin/lib/core/regs-premise): the function's native row in the image's table
+  must name the registers its mappings hold (`, mapped x3 x4 x15 d24 ...`), and the control `--regs-narrow`, the mapping's lists
+  cut to one register each, must fail that check. A processor with no `;mapped` line of its own fails the row (amd64's: to be
+  written from its run).
+  **The managed crops never reach this back end** (unwind-loops-1224, by reading): OCaml's, Clojure's, Scheme's and Haskell's
+  units are compiled to Go forms by managedc (arbace/kernel/managedc.ae, bin/lib/core/managed-compile) and built by Go, and Go's
+  crop runs on goi's machine (arbace/kernel/corego.ae), so no register of the allocator is ever held for them; their throws, traps
+  and handlers are Go's. The emitter's units are flat ones: C's, LLVM's (C, C++, Rust), MLIR's, Wasm's and asm's.
 - **C++'s lowered runtime and Rust's lowered std** are linked programs of their own, hours to build and not on this host. A
   module naming them is refused by that name (`unresolved: C++'s lowered runtime (9: _ZdaPv ...)`); its own functions are
   counted by the census all the same. Not established: any run linked with them.

@@ -43,7 +43,7 @@ shim_key() {
   { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/shim.ae go/arbace/jsi/shim go/arbace/wai.ae go/arbace/wai go/arbace/libm.ae go/arbace/libm \
        -type f -not -path "go/arbace/js/bun*" \
        -not -path "go/arbace/js/whatwg*" | LC_ALL=C sort | xargs sha256sum)
-    head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
+    (. "$root/bin/lib/repr-go-host.bash" && repr_go_printer_key); head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
 # shim_build: the driver built when its key changed ($JSI_SHIM_EXE: that executable instead); prints nothing
