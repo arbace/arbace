@@ -132,6 +132,19 @@
   (let [i (fresh-id)] (swap! *metas* assoc i {:level *level*}) [:mv i]))
 (defn- error! [& msg] (when *errors* (swap! *errors* conj (apply str msg))))
 
+(defn unmodelled-flag
+  "options-silent-1224: why this front end refuses a module compiled under the GHC flag `f` (the command line's or an OPTIONS_GHC
+  pragma's), nil for the others. Each was dropped in silence. -O, -O1 and -O2 are not here: this front end is -O0's (doc/haskell/
+  HASKELL-EVAL-SURVEY.md), and what they change of an answer, the asserts ignored, header.ae's asserts-checked? reads."
+  [^String f]
+  (some (fn [[m why]] (when (re-matches m f) (str "option " f ": not modelled (" why ")")))
+        [[#"-F|-pgmF.*" "the module's text another program's output"]
+         [#"-fplugin.*" "a compiler plugin"]
+         [#"-prof" "the cost centre stacks a program may read"]
+         [#"-fhpc" "the coverage's files, and Trace.Hpc's view of them"]
+         [#"-forig-thunk-info|-finfo-table-map.*" "GHC.InfoProv's answers"]
+         [#"-fcheck-prim-bounds" "a primitive array access checked"]]))
+
 ;; Queue 369 (346's item 7): -fdefer-type-errors, a type error raised where its evidence is used, in GHC's words
 ;; (GHC.Tc.Errors' mkErrorTerm: the message, then "(deferred type error)", the argument of Control.Exception.Base's
 ;; typeError). *defer-log* holds each failed unification with what GHC's message is made of: the two types that did not
@@ -3198,6 +3211,14 @@
 
 (declare check-poly-with infer-stmts)
 
+(defn- applicative-do!
+  "options-silent-1224: a do block of more than its last statement under ApplicativeDo is refused by name: GHC rearranges it into
+  fmap, <*> and join (GHC.Rename.Expr's rearrangeForApplicativeDo), and it was elaborated with >>= in silence, another answer when
+  the monad's <*> is not its >>='s. (An extension's last word wins; *exts* holds the names given, unordered: both given refuses.)"
+  [stmts]
+  (when (and (contains? *exts* "ApplicativeDo") (< 1 (count stmts)))
+    (error! "ApplicativeDo: a do block's statements rearranged into <*> and join: not modelled")))
+
 (defn- rebound-bind
   "hs-r5: RebindableSyntax's bind statement p <- e; stmts as GHC.Tc.Gen.Match's tcDoStmt with a rebound (>>=)
   (tcSyntaxOp: the operator's type taken first, e checked against its first argument, the continuation \\p -> stmts
@@ -3866,7 +3887,7 @@
               [t (wrap-lets binds c)])
       HsDo (let [fl (arg v 2)]
              (case (if (seq? fl) (first fl) fl)
-               DoExpr (infer-stmts env (lval (arg v 3)))
+               DoExpr (do (applicative-do! (lval (arg v 3))) (infer-stmts env (lval (arg v 3))))
                ;; HF10-P50 (a): mdo, its recursive segments recs
                MDoExpr (infer-stmts env (mdo-segments (lval (arg v 3))))
                ListComp (infer-listcomp env (lval (arg v 3)))
@@ -4160,7 +4181,7 @@
                  (unify (list-ty et) t)
                  (second (infer-listcomp env (lval (arg v 3)) et)))
                (if (= 'DoExpr (if (seq? fl) (first fl) fl))
-                 (let [[t1 c] (infer-stmts env (lval (arg v 3)) nil t)] (unify t1 t) c)
+                 (let [_ (applicative-do! (lval (arg v 3))) [t1 c] (infer-stmts env (lval (arg v 3)) nil t)] (unify t1 t) c)
                  (let [[t1 c] (infer env e)] (unify t1 t) c))))
       (let [[t1 c] (infer env e)] (unify-ea t1 t (when (= 'HsVar (con v)) e)) c)))))
 
@@ -7129,6 +7150,7 @@
                                          (when (and (= 'DefD (con v)) (= 'DefaultDecl (con (arg v 2))))
                                            (mapv #(hs-type {} %) (last (arg v 2))))))
                                decls)]
+      (doseq [f (distinct (:fflags (second tree)))] (when-let [w (unmodelled-flag f)] (error! w)))
       (phase :load-ifaces (load-ifaces!))
       (doseq [s sigs :let [sv (lval s)] :when (= 'FixSig (con sv))
               :let [fs (arg sv 2) fx (arg fs 3)] n (arg fs 2)]
