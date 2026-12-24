@@ -151,7 +151,6 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 |---|---|---|---|---|
 | `StackOverflowError` | other: Go's program ends, no catch runs | §24.29 | none (not compared) | batch 12-22 |
 | a serializable lambda that captures | refused `serializable-lambda` | §24 | bin/core-kernel java-diff | batch 12-22 |
-| a reference to a method of variable arity; `try` with resources in a shape with no catch around it | refused `method-ref`, `normal-finally` | none | none | built |
 | a method declared again without a body over an older default; two unrelated defaults of one name | **unchecked**: the default runs; the JVM throws | none | none | asked |
 | `1L >>> 3L` as a constant | other: folded, as the specification says and javac does not | §24.29 | bin/core-kernel java-diff | built (CR9b-68) |
 
@@ -246,6 +245,11 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
 | direct | `callbr`, x86_fp80 vectors and subnormals, some vector constants and integers over 64 bits | refused by class; take the composed road | §13.9, §59 | none | built |
+| LLVM, both | the checks of LLVM's Verifier that ours does not make: debug info, the summary index, metadata and attributes no road reads | **unchecked**: taken, as no road lowers them; the reachable ones cured (llvm-verify-main-1224) | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | `!llvm.loop`'s `llvm.loop.estimated_trip_count` of the wrong form (Verifier.cpp:1000-1004) | **unchecked**: taken, no road reads the loop's metadata | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | an `!alias.scope` or `!noalias` list of the wrong form (visitAliasScopeMetadata, visitAliasScopeListMetadata) | **unchecked**: taken, no road reads the scopes | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | an `!alloc_token` of the wrong form (visitAllocTokenMetadata) | **unchecked**: taken, no road reads it | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | a value, label or attribute group number of 2^32 or more; a plain `0x` literal past 64 bits, `0xK` past 20 digits, `0xL` or `0xM` past 32 | refused in the lexer's words, where opt sometimes takes them with a value of its own (a number wrapped, digits dropped): the eight probes verify-value-number-wrap, -label, -branch, -global, verify-attrgrp-number, verify-fp-hex-past-64, verify-fp80-hex-past-20 and verify-fp128-hex-past-32, each with its `; opt: valid` line (bin/repr-llvm probes-oracle) | llvm/SPEC §6.4 | test/llvm/probes/verify/ | built (main's ruling 12-24: ours stays a refusal) |
 
 ## 14. Machine code (amd64, arm64, riscv64)
 
@@ -310,7 +314,10 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
   "#embed in an initializer (CS75)", `__builtin_clear_padding` "of a type with over N bytes of padding", "offsetof of a variably modified type";
 - c2r: "the kernel profile has no heap" (only in K3-BRIEF.md), "a va_list stored in gcc's order", "a pointer to a variadic function";
 - executables: "read-only data beyond 64 MiB";
-- Java: "a variable arity method reference", "a closing with no catch around its body";
+- Java: "a variable arity method reference" and "a closing with no catch around its body": checks of the lowering's own shape, which no
+  source program reaches (java-refs-1224). The analyzer makes a lambda of every reference of variable arity, and its `try` with
+  resources always has a catch of Throwable around the body. Held by FxVarRef, FxWithRes and the control `variable-arity` of
+  `bin/j2g-check order-interp`;
 - MLIR: "a memref of memrefs", "an encoding of more than 16 levels" and about 40 more, each under a class the SPEC has;
 - OCaml's typer and Haskell's missing interfaces: the two rows marked asked in §9 stand in no SPEC.
 
