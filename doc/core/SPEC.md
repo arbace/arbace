@@ -20723,8 +20723,11 @@ different; cr9.sample and cr9.unchecked unchanged (5721, 1269). arbace.core is i
   new-interfaces, arbace.core.reducers'). Each is found by the probes (the test files' verdicts reported, not required:
   reducers' tests miss new-interfaces). `ARBACE_CORE_CONTROL` still sets either by hand.
 - **F4: a `set!` of a field not mutable** is refused by name, `set!-of-a-field-not-mutable`, as the JVM's compiler refuses it
-  ("Cannot assign to non-mutable"). The sample cr9.final holds it (deftype Fin) beside a mutable one; the check requires that
-  refusal and no other (`expected-refusals`, which replaces `must-lower`: cr9.classes requires none). The census over the 36
+  ("Cannot assign to non-mutable"). The sample cr9.final held it (deftype Fin) beside a mutable one; the check required that
+  refusal and no other (`expected-refusals`, which replaces `must-lower`: cr9.classes requires none). Since window-1224
+  the closure compiler refuses the form at its analysis too (clj-left-1222), so it is no longer in the file, which would not
+  load: the check evaluates it itself and requires the compiler's refusal, or, on a stage 0 of an older seed, the lowering's
+  (`field-set-refusal`); cr9.final is then 3 forms lowered, none refused. The census over the 36
   namespaces after the change: no form refused, so no namespace of Arbace relies on such a `set!`.
 - **F5: D12 extended to multimethods.** `capture!` keeps each multimethod effect's multimethod and dispatch value; the
   check adds to the runtime's multimethod the methods a run made for its classes (a namespace's own `print-method` of its
@@ -26685,7 +26688,7 @@ and seven mutants of what the emitter gives (`mutants`), each over a form of cr9
 exchanged, -0.0 written 0.0, an overloaded method's types not said, a record's hash kept in an Object, a long's conversion to double lost.
 
 With clj-class-1222's fixtures (2026-12-22, evening): cr9.classes 34 of 34, cr9.final 4 of 5 (a `set!` of a field not mutable refused by
-name). In cr9.classes' `M` c2j writes a long field's `(set! ...)` as an array's element, which Java boxes, and the core the box: N5's rule
+name; since window-1224 4 of 4, the form in the check). In cr9.classes' `M` c2j writes a long field's `(set! ...)` as an array's element, which Java boxes, and the core the box: N5's rule
 for a field's new value now knows the fields of the deftype being read. An eighth mutant, `set-in-another-box`, puts that long in a Double.
 
 With them the census: every form equal, once the emitter was cured of what they showed: **a record's `hasheq` and `hashCode` kept their
