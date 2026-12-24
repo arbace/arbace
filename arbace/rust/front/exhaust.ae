@@ -3,17 +3,20 @@
 
 (ns arbace.rust.front.exhaust
   "The patterns of a body that do not cover their value (doc/core/SPEC.md §15.5): E0004 a `match`, E0005 a `let` without `else`, a
-  parameter or a `for`. A value no arm takes went to MIR's unreachable block: the program ran on into whatever came next. What the
-  front does not know covers: a union's pattern, a kind of pattern not below, a library's
-  #[non_exhaustive] type, more than 100000 steps
+  parameter or a `for`. A value no arm takes went to MIR's unreachable block: the program ran on into whatever came next. What is not
+  decided, a kind of pattern not below or more than 100000 steps, is refused by name, but where an arm takes every value by its look
 
     (check THIR PARAMS NUM)   [{:code :words :span}]; PARAMS [{:pat :ty}], NUM a constant's number (build's const-num)"
-  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.string :as str]))
+  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.std-hidden :as std-hidden] [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
 (def ^:private ^:dynamic *num* nil)
 (def ^:private ^:dynamic *left* nil)
+
+;; (rust-silent-2-1224: a union's pattern, a float's range, a library's #[non_exhaustive] enum and what was not decided covered in silence;
+;; the planted fault rf-cover-unknown)
+(defn- silent? [] (= tc/*fault* "rf-cover-unknown"))
 
 (defn- unsure [] (throw (ex-info "exhaust: not decided" {::unsure true})))
 
@@ -82,9 +85,14 @@
         (concat (for [[i vid tys] live :when (named i)]
                   {:tys tys :take (fn [p] (when (= i (:variant p)) (spread (count tys) (:subpatterns p))))
                    :show (fn [ws] (str (nm vid) (when (seq ws) (str "(" (str/join ", " ws) ")"))))})
-                (when-let [[[_ vid tys]] (seq (remove (comp named first) live))] [(one (str (nm vid) (when (seq tys) "(..)")))])))
+                (if-let [[[_ vid tys]] (seq (remove (comp named first) live))]
+                  [(one (str (nm vid) (when (seq tys) "(..)")))]
+                  ;; (another variant may come: rustc's NonExhaustive constructor)
+                  (let [d (:adt (first hs))]
+                    (when (and (not (silent?)) (string? d) (std-hidden/open-enum? d)) [(one "_")])))))
       :leaf
-      (let [tys (case (first t) :tuple (vec (second t)) :adt (do (when (and (number? (second t)) (= "Union" (:kind (c/def-of (second t))))) (unsure)) (fields-of (second t) t)) (unsure))]
+      (let [tys (case (first t) :tuple (vec (second t)) :adt ;; (a union's as a struct's, UnionField: the fields a pattern does not name are wildcards)
+                                                                     (do (when (and (silent?) (number? (second t)) (= "Union" (:kind (c/def-of (second t))))) (unsure)) (fields-of (second t) t)) (unsure))]
         (when-not (some empty-ty? tys)
           [{:tys tys :take (fn [p] (when-not (= :leaf (:k p)) (unsure)) (spread (count tys) (:subpatterns p)))
             :show (fn [ws] (str (when (= :adt (first t)) (tc/variant-name (second t))) "(" (str/join ", " ws) ")"))}]))
@@ -107,7 +115,9 @@
               (concat (map (comp mk first val) (group-by (fn [i] (mapv #(hit? i %) is)) (remove (fn [i] (not-any? #(hit? i %) is)) parts))) (when none [(mk none)])))
             ;; a string's, a float's: each constant of its text, and another
             :else
-            (do (when (some #(= :range (:k %)) hs) (unsure))
+            ;; (with a float's range among them the other alone: the patterns that take it take every value)
+            (if (some #(= :range (:k %)) hs)
+              (if (silent?) (unsure) [(one "_")])
                 (concat (for [v (distinct (map #(rest (:value %)) hs))] {:tys [] :take (fn [p] (when (= v (rest (:value p))) [])) :show (constantly (str (first v)))})
                         [(one "_")])))
       (:array :slice)
@@ -153,7 +163,10 @@
   (when (and (vector? t) (every? map? pats))
     (binding [*left* (atom 100000)]
       (try (first (missed (mapv vector pats) [[t (or valid? (and (empty? pats) (empty-ty? t)))]]))
-           (catch arbace.lang.ExceptionInfo e (when-not (::unsure (ex-data e)) (throw e)))))))
+           (catch arbace.lang.ExceptionInfo e
+             (cond (not (::unsure (ex-data e))) (throw e)
+                   (or (silent?) (some #(= :wild (:k %)) (mapcat alternatives pats))) nil
+                   :else (throw (ex-info "exhaust: whether a match's patterns cover its value is not decided" {:what "a match's patterns"}))))))))
 
 (defn check
   [thir params num]
