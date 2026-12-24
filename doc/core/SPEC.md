@@ -36195,11 +36195,13 @@ so a reader sees how many candidates were cut. The numbers are the harness's, no
 wasm-diff modules puts every function its tables hold into one call_indirect's candidates, past the emitter's max-tcands
 (native.ae), and the call takes its named exit to the evaluator, no wrong answer. ref 0..299 cut six counts (134/198 to
 160/224, 141/205 among them) and bulk 0..299 six others (109/173 to 125/189), each script its own. A kept unit's line holds the
-kind's steps like any other kind's (more cut steps a rise); a random family's line holds the kind alone. wasm-flat writes the
+kind's steps like any other kind's (more cut steps a rise); a random family's line holds the kind alone (renewed --rise by
+name from bulk 0..299's observed line, ref's the same; ref and bulk 0..299 then held on the flat route). wasm-flat writes the
 family's line as its run would renew it (`W/native-floor.observed`, the record's kinds and the run's in name order: a kinds
 line never falls), and `bin/core-kernel native-floor renew --rise FILE "random wasm"` takes it, by name, a kind the record
 lacks being a rise (`renew` without `--rise` refuses it). nf_selftest's rows: a cut kind with other numbers held (a kept line
-and a family's), its steps risen a rise, flat.load beside it still a kind not recorded, the family's line refused but by
+and a family's), its steps risen a rise, a call whole in a kept line and cut now a rise (a kind not recorded, the steps as
+many: main's condition), flat.load beside it still a kind not recorded, the family's line refused but by
 `--rise` (the first three failing first with the numbers kept in the kind).
 The fixtures held are those of the list (W/fixture.txt), each by its report: a fixture no unit was made of is "no report", and
 the count held is checked against the record's `wasm-flat` lines ("9 fixtures held, the record's 9"; failing first, a fixture
