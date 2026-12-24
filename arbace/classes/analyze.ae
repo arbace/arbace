@@ -268,10 +268,12 @@
 ;; annotations (§4.4), kept as data for the emitter: [{:type desc :visible bool :values ...}]
 
 (def ^:dynamic *lenient*
-  "When true, an annotation whose type or values cannot be resolved (a type outside the world, an
-  undeclared fact of the edge) is left out of annotations-now instead of failing: the run-time
-  annotations' encoder (arbace.classes.annot, F14) records what resolves."
+  "When true, an annotation that names a class outside the world (unlinked) is a gap in annotations-now's answer,
+  {:type desc or nil :visible bool :gap {:name :missing}}, instead of an error: the run-time annotations' encoder
+  (arbace.classes.annot, F14) records it by name. Any other error is one here too."
   false)
+
+(defn- unlinked [what sym] (fail (str what ": " sym) {:arbace/unlinked (str sym)}))
 
 
 (defn- retention [n]
@@ -305,7 +307,7 @@
     ;; constant written as a conversion, (unchecked-byte 1) for javac's (byte) 1, is a constant (java-design-1123: annotation
     ;; UnitTest's byte, short and float elements and defaults, t04725, were "Unknown annotation: unchecked-byte")
     (and (seq? v) (symbol? (first v)) (not (t/prim? desc)))
-    (let [an (or (resolve-class-sym scope (first v)) (fail (str "Unknown annotation: " (first v))))]
+    (let [an (or (resolve-class-sym scope (first v)) (unlinked "Unknown annotation" (first v)))]
       {:annotation (assoc (let [m (second v)] {:type (t/internal->desc an)
                                                 :values (into {} (for [[k x] (if (map? m) m {:value m})]
                                                                    [(name k) (ann-value scope (element-type an (name k)) x)]))})
@@ -329,8 +331,12 @@
     {:enum desc :name (name v)}
 
     :else
-    (let [c (analyze-const-form scope v desc)]
-      {:const c})))
+    (do
+      ;; an enum constant's class outside the world is not known to be an enum
+      (when (and (symbol? v) (namespace v) (not (resolve-class-sym scope (symbol (namespace v)))))
+        (unlinked "Unknown class" (namespace v)))
+      {:const (or (analyze-const-form scope v desc)
+                  (fail (str "An annotation's value is no constant: " (pr-str v))))})))
 
 (declare annotations-now)
 
@@ -353,11 +359,16 @@
                      (when-let [t (.getAnnotation c java.lang.annotation.Target)]
                        (set (map str (.value ^java.lang.annotation.Target t))))))))
 
+(defn- targets-of
+  "annotation-targets of annotation a's type; nil (applicable) for a gap whose type is not known."
+  [a]
+  (when (:type a) (annotation-targets (t/desc->internal (:type a)))))
+
 (defn for-target
   "Annotations applicable to declaration context `target` (an ElementType name), as javac
   propagates record component annotations."
   [anns target]
-  (delay (vec (filter #(let [ts (annotation-targets (t/desc->internal (:type %)))]
+  (delay (vec (filter #(let [ts (targets-of %)]
                          (or (nil? ts) (ts target)))
                       (force anns)))))
 
@@ -367,9 +378,7 @@
   "Declaration annotations in metadata m for declaration context `context` (an ElementType
   name): those without @Target or whose @Target includes it."
   [scope m context]
-  (delay (vec (filter #(let [ts (if *lenient*
-                                  (try (annotation-targets (t/desc->internal (:type %))) (catch Exception _ nil))
-                                  (annotation-targets (t/desc->internal (:type %))))]
+  (delay (vec (filter #(let [ts (targets-of %)]
                          (or (nil? ts) (ts context)
                              ;; an annotation interface is a type too
                              (and (= context "ANNOTATION_TYPE") (ts "TYPE"))))
@@ -391,7 +400,7 @@
       (vec (concat
              (when (and m tn (not= "V" (:desc tn)))
                (for [a (annotations-now scope m)
-                     :let [ts (annotation-targets (t/desc->internal (:type a)))
+                     :let [ts (targets-of a)
                            path (t/element-path tn)]
                      :when (and ts (ts "TYPE_USE") (not (seen [(:type a) path])))]
                  (assoc a :ref ref :path path)))
@@ -426,7 +435,7 @@
                   tps)))))
 
 (defn- annotation-now [scope k v]
-  (let [n (or (resolve-class-sym scope k) (fail (str "Unknown annotation type: " k)))
+  (let [n (or (resolve-class-sym scope k) (unlinked "Unknown annotation type" k))
         r (retention n)]
     (when (not= r :source)
       {:type (t/internal->desc n)
@@ -437,12 +446,25 @@
                                      [(name ek) (ann-value scope (element-type n (name ek)) ev)]))
                  :else {"value" (ann-value scope (element-type n "value") v)})})))
 
+(defn- annotation-gap
+  "The gap an annotation of type symbol k leaves where class `missing` is outside the world."
+  [scope k missing]
+  (let [n (resolve-class-sym scope k)
+        r (if n (retention n) :runtime)]
+    (when (not= r :source)
+      {:type (when n (t/internal->desc n)) :visible (= r :runtime)
+       :gap {:name (str/replace (str (or n k)) "/" ".") :missing (str/replace (str missing) "/" ".")}})))
+
 (defn annotations-now
   [scope m]
   (vec (for [[k v] m
              :when (symbol? k)
              :let [a (if *lenient*
-                       (try (annotation-now scope k v) (catch Exception _ nil))
+                       (try (annotation-now scope k v)
+                            (catch Exception e
+                              (if-let [u (:arbace/unlinked (ex-data e))]
+                                (annotation-gap scope k u)
+                                (throw e))))
                        (annotation-now scope k v))]
              :when a]
          a)))
@@ -793,7 +815,7 @@
                  ;; (round 52, n-java-conv): at their paths, as a parameter's
                  (force (type-annotations scope ref (parse-type scope tg) rm))
                  (for [a (annotations-now scope rm)
-                       :let [ts (annotation-targets (t/desc->internal (:type a)))]
+                       :let [ts (targets-of a)]
                        :when (and ts (ts "TYPE_USE"))]
                    (assoc a :ref ref :path "")))))
            (apply concat
@@ -2018,7 +2040,7 @@
         tn (when-let [tg (:tag m)] (parse-type sc tg))]
     (vec (concat
            (for [a (annotations-now sc (into {} (filter (comp symbol? key) m)))
-                 :let [ts (annotation-targets (t/desc->internal (:type a)))]
+                 :let [ts (targets-of a)]
                  :when (and ts (ts "TYPE_USE"))]
              [(if tn (t/element-path tn) "") a])
            (when tn

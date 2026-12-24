@@ -5,14 +5,12 @@
   uses them, SPEC.md §10.4's stack discipline), and each value and effect kind is compiled from its body in the table
   (arbace.kernel.flat/bodies: the one text the evaluator is staged from too, FL1 (b)), its attributes constants; the operations
   of control (the regions', the calls, the returns, the labels and jumps, setjmp's) and the commands are this compiler's own,
-  cf2g's rules: its temporaries, its stability, its gotos. The first bar (FL4 (a)): its forms are cf2g's byte for byte.
+  cf2g's rules: its temporaries, its stability, its gotos (byte for byte its forms until cf2g compiled through here, §12.12).
 
   -main compile UNIT OUTDIR [PKG PATH]     the unit compiled into OUTDIR/prog.go (default package main, path ciprog)
-  -main sample ROOT                        test/core/kernel/c-sample.core compiled, against cf2g's forms of c-sample.nodes, byte
-                                           for byte (the forms and the Go text); the negative controls (a macro of the bodies
-                                           changed, a kind's body changed, the unit changed) each must give other forms
-  -main compare ROOT WORK LIST THREADS     each program ID of LIST (WORK/nodes/ID.nodes and ID.core, arbace.kernel.flat units'):
-                                           the unit compiled against cf2g's forms of the node program; WORK/compile.tsv"
+  -main sample ROOT                        test/core/kernel/c-sample.core and c-sample.nodes compiled into c-sample.prog.go, byte for
+                                           byte; the negative controls (a macro of the bodies changed, a kind's body changed,
+                                           the unit changed) each must give another text"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
             [arbace.kernel.flat :as flat]
@@ -111,7 +109,7 @@
 (def ^:dynamic *jumps* nil) ; the innermost {:brk kw :cont kw}
 (def ^:dynamic *lret* :Lret)
 (def ^:dynamic *in-sj* false)
-;; A library unit's functions (arbace.kernel.flataot/translate-unit; cf2g's translate-unit, RES34): a function or a static of
+;; A library unit's functions (arbace.c.cf2g/translate-unit, RES34): a function or a static of
 ;; its fragment is a placeholder ?fL or ?sL, resolved at run time through the unit package's relocation tables R and S.
 ;; {:direct {L GO-NAME}}: the unit's own static functions, called directly.
 (def ^:dynamic *reloc* nil)
@@ -758,183 +756,86 @@
                      '(set! _ t) '(set! _ base) '(set! _ vaa) '(set! _ ret)
                      body))))))
 
-(def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.flatstore): (f COMMAND N) the declarations of code command N, of initializer N
-
-(defn- text-of [cmds]
-  (binding [*print-length* nil *print-level* nil]
-    (let [sb (StringBuilder.)] (doseq [c cmds] (.append sb (pr-str c)) (.append sb "\n")) (str sb))))
-
 ;; The package's variables of wide types and constants the functions compiled so far name.
 (defn- wide-vars [st]
   (concat (for [[sym [n s f]] (:wtypes st)] (list 'go/var sym (if f (list 'lit 'crt/WType :N n :Signed s f true) (list 'lit 'crt/WType :N n :Signed s))))
           (for [[sym t text] (:wconsts st)] (list 'go/var sym (list 'ci/MustWide t text)))))
 
 (defn- raise-item
-  "A code or init command raised into the unit's operation (its ids from 1: no other operation refers to them)."
+  "A code or init command raised into the unit's operation (its ids from 1: no other operation refers to them); an operation as it is."
   [cmd]
-  (binding [c/*ids* (volatile! 1)]
-    (try (c/raise-command cmd nil)
-         (catch arbace.lang.ExceptionInfo e (if (:core/raise (ex-data e)) (refuse :raise (.getMessage e)) (throw e))))))
+  (if (= 'op (first cmd))
+    cmd
+    (binding [c/*ids* (volatile! 1)]
+      (try (c/raise-command cmd nil)
+           (catch arbace.lang.ExceptionInfo e (if (:core/raise (ex-data e)) (refuse :raise (.getMessage e)) (throw e)))))))
 
-(def ^:dynamic *made*
-  "Where a caller counts what this compiler made: an atom, set to {:fns N :inits N} by each compile-functions (a package's last
-  call is the package's). A route that wrote its Go another way leaves it as it was." nil)
+(def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.flatstore): (f OP N) the declarations of code operation N, of initializer N
 
 (defn compile-functions
-  "The Go forms of a node program's code and init commands `items`, [COMMAND GO-NAME] each (GO-NAME nil: cfID, inN), each raised into
-  the flat dialect and compiled in one package's state, without the package around them (arbace.kernel.flataot's, the C crop's
-  AOT, whose layout is cf2g's): {:decls [FORMS or nil, one an item] :vars FORMS}, the vars the wide types' and constants'.
+  "The Go forms of a node program's code and init commands `items`, [COMMAND GO-NAME] each (GO-NAME nil: cfID, inN; a unit's
+  operation in a COMMAND's place), each raised into the flat dialect and compiled in one package's state, without the package
+  around them (arbace.c.cf2g's, the C crop's AOT): {:decls [FORMS or nil, one an item] :vars FORMS}, the vars the wide types' and constants'.
   opts: :tls the thread-local statics, :compiled the functions called as cfID, :pre-fns {ID GO-NAME} those of another package,
   :watch whether the program's loops count against the preemption budget (cf2g's watch?),
+  :asks whether the program asks for the floating exceptions (its first command (fpflags)): the bodies' reading that raises each,
   :reloc a library unit's {:direct {L GO-NAME}}, and :refused (fn [INDEX EX]) called for an item refused (:flatc/refused CLASS, a
   node the raising does not take :raise), whose forms are then nil; none: the refusal thrown."
-  [items {:keys [tls compiled pre-fns reloc refused watch]}]
+  [items {:keys [tls compiled pre-fns reloc refused watch asks]}]
   (let [ninit (volatile! -1)]
     (binding [*resolved* (atom {})
               *reloc* reloc
               *watch* (boolean watch)
+              flat/*fp-flags* (boolean asks)
               *pkg* (atom {:wtypes (sorted-map) :wconsts [] :tls (set tls) :compiled (set compiled) :pre-fns pre-fns})]
       (let [decls (vec (map-indexed
                         (fn [i [cmd gname]]
                           (try (let [op (raise-item cmd)]
                                  (if (= 'core.code (k/op-name op))
-                                   (code-fn op gname)
-                                   [(init-fn (vswap! ninit inc) op gname)]))
+                                   (if *through* (*through* op (lng (:fn (:attrs (k/op-opts op))))) (code-fn op gname))
+                                   (let [n (vswap! ninit inc)] (if *through* (*through* op n) [(init-fn n op gname)]))))
                                (catch arbace.lang.ExceptionInfo e
                                  (if (and refused (:flatc/refused (ex-data e))) (do (refused i e) nil) (throw e)))))
                         items))]
-        (when *made*
-          (let [code? (fn [[cmd]] (if (= 'op (first cmd)) (= 'core.code (k/op-name cmd)) (= "code" (nm (first cmd)))))
-                n (frequencies (for [[x d] (map vector items decls) :when d] (if (code? x) :fns :inits)))]
-            (reset! *made* {:fns (:fns n 0) :inits (:inits n 0)})))
         {:decls decls :vars (vec (wide-vars @*pkg*))}))))
 
 (defn unit-watch? "Whether a unit's loops count against the preemption budget: cf2g's watch? of its functions' names." [ops]
   ((requiring-resolve 'arbace.c.cf2g/watch?) (map c/lower-command (filter #(= 'core.func (k/op-name %)) ops))))
 
 (defn compile-unit
-  "The Go forms of a unit's commands as the package pkg (path PATH; a main package when pkg is main): [forms {:functions n}].
-  Throws ex-info with :flatc/refused for what it cannot express."
+  "The Go forms of a unit's commands as the package pkg (path PATH; a main package when pkg is main): [forms {:functions n}], the
+  package cf2g's (arbace.c.cf2g/translate), its functions the unit's operations. Throws ex-info with :cf2g/refused for what it
+  cannot express."
   [{:keys [forms]} pkg path]
-  (let [cmds (vec forms)
-        opt (fn [op] (k/op-opts op))]
-    (binding [*resolved* (atom {})
-              flat/*fp-flags* (flat/asks-flags? cmds)
-              *watch* (unit-watch? cmds)
-              *pkg* (atom {:wtypes (sorted-map) :wconsts []
-                           :tls (set (for [op cmds :let [as (:attrs (opt op))]
-                                           :when (and (= 'flat.static (k/op-name op)) (= 2 (lng (:ro as))))]
-                                       (lng (:static as))))
-                           :compiled (set (for [op cmds :when (= 'core.code (k/op-name op))] (lng (:fn (:attrs (opt op))))))})]
-      (let [steps (reduce (fn [acc op]
-                            (case (k/op-name op)
-                              core.code (conj acc [:code op])
-                              unit.init (conj acc [:init op])
-                              (let [c (c/lower-command op)]
-                                (if (= :data (first (peek acc)))
-                                  (conj (pop acc) [:data (conj (second (peek acc)) c)])
-                                  (conj acc [:data [c]])))))
-                          [] cmds)
-            ninit (volatile! -1)
-            decls (vec (mapcat (fn [[kk x]]
-                                 (case kk
-                                   :code (if *through* (*through* x (lng (:fn (:attrs (opt x))))) (code-fn x))
-                                   :init (let [n (vswap! ninit inc)] (if *through* (*through* x n) [(init-fn n x)]))
-                                   :data []))
-                               steps))
-            ndata (volatile! -1) ninit2 (volatile! -1)
-            data-vars (vec (keep (fn [[kk x]] (when (= kk :data) (list 'go/var (symbol (str "D" (vswap! ndata inc))) (text-of x)))) steps))
-            _ (vreset! ndata -1)
-            setup (vec (mapcat (fn [[kk x]]
-                                 (case kk
-                                   :data [(list '.TopText 'l (symbol (str "D" (vswap! ndata inc))))]
-                                   :code (let [id (lng (:fn (:attrs (opt x))))] [(list '.SetCompiled 'l id (symbol (str "cf" id)))])
-                                   :init [(list 'set! '(.-Inits p) (list 'append '(.-Inits p) (list 'lit 'ci/Init :S (list 'conv 'ci/GoStmt (symbol (str "in" (vswap! ninit2 inc)))))))]))
-                               steps))
-            st @*pkg*
-            main? (= "main" (str pkg))
-            entry (when main? (list 'go/func 'main [] (list 'Main '(subslice os/Args 1))))
-            run (list 'go/func 'Main [(with-meta 'args {:tag '(slice string)})]
-                      (list 'ci/AotMain 'args
-                            (apply list 'fn [(with-meta 'p {:tag '(* ci/Prog)}) (with-meta 'l {:tag '(* ci/Loader)})]
-                                   '(set! P p) '(set! M (.-M p))
-                                   (concat setup ['(set! F (.-Funcs p)) '(set! G (.StaticsI p))]))))
-            ns-sym (symbol (str "go." (str/replace (str path) "/" ".")))
-            out (concat
-                 [(list 'ns ns-sym '(:require [arbace.go :as go]))
-                  (list 'go/package (symbol (str pkg)) :path (str path) :files ["prog.go"])
-                  (list 'in-ns (list 'quote ns-sym))
-                  (list 'go/file "prog.go"
-                        :doc "A C program compiled by cf2g (arbace.c.cf2g) from its node program.\n"
-                        :imports (vec (concat (when main? '[[os "os"]]) '[[math "math"] [ci "arbace/ci"] [crt "arbace/crt"]]
-                                              (when (some #(= 'mach.fetch (k/op-name %)) cmds) '[[_ "arbace/cix86"]]))))
-                  '(go/var _ math/Pi)
-                  '(go/var _ crt/Text)
-                  '(go/var ^{:tag (* ci/Prog)} P)
-                  '(go/var ^{:tag (* crt/Mem)} M)
-                  '(go/var ^{:tag (slice (* ci/Func))} F)
-                  '(go/var ^{:tag (slice int64)} G)]
-                 (wide-vars st) data-vars decls
-                 [run] (when entry [entry]))]
-        [(vec out) {:functions (count (:compiled st))}]))))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; the judge: against cf2g
-
-(defn- strip-loc
-  "Forms with the reader's places (:line :column :file) taken out of their metadata: what the forms say, not where a quoted
-  form of the translator's text stood."
-  [x]
-  (let [m (meta x)
-        m2 (when m (not-empty (strip-loc (dissoc m :line :column :file))))
-        y (cond (seq? x) (apply list (map strip-loc x))
-                (vector? x) (mapv strip-loc x)
-                (map? x) (into (empty x) (map (fn [[kk v]] [(strip-loc kk) (strip-loc v)]) x))
-                :else x)]
-    (if (instance? arbace.lang.IObj y) (with-meta y m2) y)))
-
-(defn forms-text "Forms printed with their metadata (the tags the Go forms carry), the reader's places left out." ^String [forms]
-  (binding [*print-meta* true *print-length* nil *print-level* nil] (pr-str (strip-loc forms))))
-
-(defn first-diff [^String a ^String b]
-  (let [n (min (count a) (count b))
-        i (loop [i 0] (if (and (< i n) (= (.charAt a i) (.charAt b i))) (recur (inc i)) i))]
-    (str "at character " i ": cf2g's " (pr-str (subs a (max 0 (- i 40)) (min (count a) (+ i 60))))
-         ", the compiler's " (pr-str (subs b (max 0 (- i 40)) (min (count b) (+ i 60)))))))
-
-(defn cf2g-forms
-  "cf2g's forms of a node program's text (the whole program, no prebuilt library units)."
-  [^String nodes-text pkg path]
-  (first ((requiring-resolve 'arbace.c.cf2g/translate) ((requiring-resolve 'arbace.c.cf2g/read-nodes) nodes-text) pkg path)))
+  ((requiring-resolve 'arbace.c.cf2g/translate)
+   (mapv (fn [op] (if (#{'core.code 'unit.init} (k/op-name op)) op (c/lower-command op))) forms) pkg path))
 
 (defn go-text ^String [forms] ((requiring-resolve 'arbace.c.cf2g/go-text) forms))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge: the sample's recorded text
+
+(defn- first-diff [^String a ^String b]
+  (let [n (min (count a) (count b))
+        i (loop [i 0] (if (and (< i n) (= (.charAt a i) (.charAt b i))) (recur (inc i)) i))]
+    (str "at character " i ": the record's " (pr-str (subs a (max 0 (- i 40)) (min (count a) (+ i 60))))
+         ", the compiler's " (pr-str (subs b (max 0 (- i 40)) (min (count b) (+ i 60)))))))
+
 (defn judge
-  "A unit's text compiled against cf2g's forms of its node program: [:pass DETAIL] or [:fail WHY]. text? also compares the Go
-  text (repr/go's printer)."
-  [^String nodes-text ^String unit-text text?]
-  (let [u (k/read-unit unit-text)]
+  "A unit's text compiled into the recorded Go text `want`: [:pass DETAIL] or [:fail WHY]."
+  [^String want ^String unit-text]
+  (let [u (c/read-flat unit-text)]
     (if (seq (:problems u))
       [:fail (str "unit: " (first (:problems u)))]
-      (let [want (cf2g-forms nodes-text 'main "ciprog")
-            have (try (first (compile-unit u 'main "ciprog"))
+      (let [have (try (go-text (first (compile-unit u 'main "ciprog")))
                       (catch arbace.lang.ExceptionInfo e
-                        (if-let [cls (:flatc/refused (ex-data e))] {:refused cls :message (.getMessage e)} (throw e))))]
-        (cond
-          (map? have) [:fail (str "refused (" (name (:refused have)) "): " (:message have))]
-          :else
-          (let [a (forms-text want) b (forms-text have)]
-            (if (not= a b)
-              [:fail (str "forms differ " (first-diff a b))]
-              (if text?
-                (let [ta (go-text want) tb (go-text have)]
-                  (if (= ta tb)
-                    [:pass (str (count b) " characters of forms, " (count tb) " bytes of Go, cf2g's byte for byte")]
-                    [:fail (str "Go text differs " (first-diff ta tb))]))
-                [:pass (str (count b) " characters of forms, cf2g's byte for byte")]))))))))
+                        (if-let [cls (:cf2g/refused (ex-data e))] {:refused cls :message (.getMessage e)} (throw e))))]
+        (cond (map? have) [:fail (str "refused (" (name (:refused have)) "): " (:message have))]
+              (= want have) [:pass (str (count have) " bytes of Go, the record's byte for byte")]
+              :else [:fail (str "the Go text differs " (first-diff want have))])))))
 
 (def controls
-  "The negative controls: [NAME DESCRIPTION BINDINGS UNIT-EDIT]. Each must make the compiler's forms differ from cf2g's."
+  "The negative controls: [NAME DESCRIPTION BINDINGS UNIT-EDIT]. Each must make the compiler's text differ from the record's."
   [[:macro-changed "the bodies' macro norm: i32 normalized as u32"
     {#'flat/*body-macros* (assoc flat/body-macros 'norm
                                  (fn [t e] (list 'static-case t ["i32"] (list 'conv 'int64 (list 'conv 'uint32 e))
@@ -950,64 +851,49 @@
 (defn- signalled "The sample's text (its nodes or its unit), make named signal: a program whose loops count (cf2g's watch?)." [^String t]
   (let [t2 (str/replace t "\"make\"" "\"signal\"")] (when (= t t2) (throw (ex-info "c-sample names no make" {}))) t2))
 
-(defn- edges [^String text] (count (re-seq #"ci/BackEdge" text)))
+(defn- edges [^String text] (count (re-seq #"ci\.BackEdge" text)))
 
 (defn check-sample
-  "c-sample.core compiled against cf2g's forms of c-sample.nodes, the same with a signal's name in it (its loops count their
-  turns), and the controls. [[NAME OK DETAIL] ...]."
+  "c-sample.core, and c-sample.nodes through the raising (cf2g's way), compiled into c-sample.prog.go (cf2g's text of the last commit
+  that translated C's expressions itself: SPEC.md §12.12), the same with a signal's name in them (its loops count their turns:
+  c-sample-signal.prog.go), and the controls. [[NAME OK DETAIL] ...]."
   [root]
   (let [dir (str root "/test/core/kernel/")
-        nodes (slurp (str dir "c-sample.nodes"))
+        want (slurp (str dir "c-sample.prog.go"))
         unit (slurp (str dir "c-sample.core"))
-        [v why] (judge nodes unit true)]
+        [v why] (judge want unit)
+        cmds ((requiring-resolve 'arbace.c.cf2g/read-nodes) (slurp (str dir "c-sample.nodes")))
+        nodes (go-text (first ((requiring-resolve 'arbace.c.cf2g/translate) cmds 'main "ciprog")))
+        want2 (slurp (str dir "c-sample-signal.prog.go"))
+        [v2 why2] (judge want2 (signalled unit))
+        unwatched (let [f compile-functions] (fn [items opts] (f items (dissoc opts :watch))))
+        [v3 why3] (with-redefs [compile-functions unwatched] (judge want2 (signalled unit)))]
     (vec (concat
-           [["c-sample.core" (= v :pass) why]
-            (let [[v why] (judge (signalled nodes) (signalled unit) true)
-                  n (fn [t] (edges (forms-text (first (compile-unit (k/read-unit t) 'main "ciprog")))))
-                  with (n (signalled unit)) without (n unit)]
-              ["loops that count" (and (= v :pass) (pos? with) (zero? without))
-               (str "make named signal: " with " back edges counted (" without " by its own name), " why)])
-            (let [[cv cwhy] (with-redefs [unit-watch? (constantly false)] (judge (signalled nodes) (signalled unit) false))]
-              ["control loops uncounted" (and (= cv :fail) (str/starts-with? cwhy "forms differ")) (str cv ", " cwhy)])]
+           ;; the list of the compiler's sources, which every key that holds cf2g reads (bin/lib/crops/cf2g-kernel.txt), is what
+           ;; this namespace loads of the kernel
+           [(let [listed (sort (str/split-lines (slurp (str root "/bin/lib/crops/cf2g-kernel.txt"))))
+                  loads (fn loads [seen n]
+                          (if (seen n) seen
+                              (reduce loads (conj seen n) (for [a (vals (ns-aliases (the-ns n))) :let [m (ns-name a)]
+                                                                :when (or (= m 'arbace.kernel) (str/starts-with? (str m) "arbace.kernel."))] m))))
+                  loaded (sort (for [n (loads #{} 'arbace.kernel.flatc)] (str (str/replace (str n) "." "/") ".ae")))]
+              ["cf2g-kernel.txt" (= listed loaded) (str "the kernel's namespaces the compiler loads: " (str/join " " loaded))])
+            ["c-sample.core" (= v :pass) why]
+            ["c-sample.nodes" (= want nodes) (if (= want nodes) "the record's text" (first-diff want nodes))]
+            ["loops that count" (and (= v2 :pass) (pos? (edges want2)) (zero? (edges want)))
+             (str "make named signal: " (edges want2) " back edges counted (" (edges want) " by its own name), " why2)]
+            ["control loops uncounted" (and (= v3 :fail) (str/starts-with? why3 "the Go text differs")) (str v3 ", " why3)]]
            (for [[kind desc bs edit] controls]
              (let [u2 (edit unit)
-                   [cv cwhy] (with-bindings bs (judge nodes u2 false))]
-               [(str "control " (name kind)) (and (= cv :fail) (str/starts-with? cwhy "forms differ") (or (not= u2 unit) (seq bs)))
-                (str desc ": " (if (= cv :fail) (str "rejected, " cwhy) "its forms are cf2g's"))]))))))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; the programs
-
-(defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
-
-(defn compare-list
-  "Each id of ids (WORK/nodes/ID.nodes and ID.core) judged: [[ID VERDICT MS DETAIL] ...]."
-  [work ids threads]
-  ;; cf2g loaded once, before the workers: the host interns a namespace's vars when its load starts and binds each as its
-  ;; definition runs, and requiring-resolve's resolve takes no lock, so a worker resolving while another loads it got an unbound
-  ;; var (the corpus run of 2026-12-16: torture-execute/20000113-1.c, the second job, "Attempting to call unbound fn:
-  ;; #'arbace.c.cf2g/read-nodes")
-  (require 'arbace.c.cf2g)
-  (let [q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector ids)))
-        out (java.util.concurrent.ConcurrentHashMap.)
-        workers (doall
-                  (for [_ (range threads)]
-                    (future
-                      (loop []
-                        (when-let [[i id] (.poll q)]
-                          (let [t0 (System/currentTimeMillis)
-                                [v why] (try (judge (slurp (str work "/nodes/" id ".nodes")) (slurp (str work "/nodes/" id ".core")) false)
-                                             (catch Throwable e [:error (str (.getName (class e)) ": " (.getMessage e))]))]
-                            (.put out i [id (name v) (- (System/currentTimeMillis) t0) why]))
-                          (recur))))))]
-    (doseq [w workers] @w)
-    (vec (map #(.get out %) (range (count ids))))))
+                   [cv cwhy] (with-bindings bs (judge want u2))]
+               [(str "control " (name kind)) (and (= cv :fail) (str/starts-with? cwhy "the Go text differs") (or (not= u2 unit) (seq bs)))
+                (str desc ": " (if (= cv :fail) (str "rejected, " cwhy) "its text is the record's"))]))))))
 
 (defn -main [& args]
   (case (first args)
     "compile" (let [[_ unit out pkg path] args
                     st (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.flatstore/driver))) ; SPEC §39.4
-                    u (let [u (k/read-unit (slurp unit))]
+                    u (let [u (c/read-flat (slurp unit))]
                         (when (seq (:problems u)) (binding [*out* *err*] (println "flatc:" (first (:problems u)))) (System/exit 1))
                         u)
                     [text info] (if st (st u (symbol (or pkg "main")) (or path "ciprog"))
@@ -1023,14 +909,5 @@
                (println (str "core.kernel flat-compile sample: " (count rs) " judged, " (count (remove second rs)) " failed"))
                (flush)
                (System/exit (if (every? second rs) 0 1)))
-    "compare" (let [[_ _root work list threads] args
-                    ids (vec (keep (fn [^String l] (when-not (str/blank? l) (first (str/split l #"\t")))) (str/split-lines (slurp list))))
-                    rs (compare-list work ids (Long/parseLong threads))]
-                (spit (str work "/compile.tsv") (apply str (for [[id v ms why] rs] (str id "\t" v "\t" ms "\t" (tsv-esc why) "\n"))))
-                (doseq [[id v _ why] rs :when (not= v "pass")] (println (str "   FAIL " id ": " v ": " (subs (str why) 0 (min 400 (count (str why)))))))
-                (println (str "core.kernel flat-compile: " (count rs) " programs, " (count (filter #(= "pass" (second %)) rs))
-                              " cf2g's byte for byte, " (count (remove #(= "pass" (second %)) rs)) " not"))
-                (flush)
-                (System/exit (if (every? #(= "pass" (second %)) rs) 0 1)))
-    (do (println "usage: arbace.kernel.flatc compile UNIT OUTDIR [PKG PATH] | sample ROOT | compare ROOT WORK LIST THREADS")
+    (do (println "usage: arbace.kernel.flatc compile UNIT OUTDIR [PKG PATH] | sample ROOT")
         (System/exit 2))))

@@ -38,4 +38,9 @@ echo '{"b.ml" {:class :diff :at [] :orig "x" :printed "y"}}' > "$d/known.edn"
 judge "rule 3: a file known as :diff and now not printed fails" "$([ "$(cmp_rc --orig "$d/orig" --cand "$d/r3/cand" --known "$d/known.edn")" = 1 ]; echo $?)"
 echo '{"b.ml" {:class :not-printed :message "no dump of the printed file (the printer failed)"}}' > "$d/known.edn"
 judge "control: the same file known as :not-printed passes" "$([ "$(cmp_rc --orig "$d/orig" --cand "$d/r3/cand" --known "$d/known.edn")" = 0 ]; echo $?)"
+# memo-sweep-1224: two programs typed in one process, each against its own directories' interfaces, with the old key's mutant
+ARBACE_PATH=$here/test:$apath "$exe" -m ocaml.units-test "$d/units" > "$d/out" 2>&1; rc=$?; grep '^FAIL' "$d/out"
+judge "the typer keeps no interface of another program's directories (ocaml.units-test)" "$rc"
+ARBACE_PATH=$here/test:$apath "$exe" -m ocaml.literals-test > "$d/out" 2>&1; rc=$?; grep '^FAIL' "$d/out"
+judge "the typer's integer literals as ocamlc reads them (ocaml.literals-test, bin/repr-ocaml literals)" "$rc"
 judges_end

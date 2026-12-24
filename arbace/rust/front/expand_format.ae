@@ -92,7 +92,10 @@
   [items]
   (if (empty? items)
     []
-    (let [ctx (assemble items) ^objects toks (:toks ctx)]
+    ;; (rust-takes-1224: laid in the virtual file, as every other macro's text: without a place of their own its paths had no
+    ;; resolution, and `println!("{}", match n { A => 1, _ => 0 })`, A a constant, was a binding: always 1; the faults rf-format-names
+    ;; and rf-format-forms leave this out with resolve's own-place and by-form?, which give such a path its place where nothing is laid there)
+    (let [ctx (cond-> (assemble items) (not (#{"rf-format-names" "rf-format-forms"} *fault*)) virtualize) ^objects toks (:toks ctx)]
       (parse-with ctx
                   (fn [^P p]
                     (loop [out []]
@@ -106,8 +109,8 @@
                                 (if (and (= :Ident (.-kind t)) (= :Eq (.-kind t2)))
                                   (do (#'ps/bump p) (#'ps/bump p)
                                       (let [e (ps/parse-expr p)]
-                                        (recur (conj out [(cout ctx (#'ps/id (.-sym t) (ps/sp (.-lo t) (.-hi t)))) (cout ctx e)]))))
-                                  (recur (conj out [nil (cout ctx (ps/parse-expr p))])))))))))))))
+                                        (recur (conj out [(cout ctx (#'ps/id (.-sym t) (ps/sp (.-lo t) (.-hi t)))) (strip-cfg (cout ctx e))]))))
+                                  (recur (conj out [nil (strip-cfg (cout ctx (ps/parse-expr p)))])))))))))))))
 
 (defn format-args
   "format_args! (format_args_nl! with nl): the FormatArgs expression"
@@ -149,6 +152,12 @@
                                             (if remarked? (apply list 'span "<expansion>" (conj v (:mark fmt-item))) v))))
         ospan (fn ([] (if source? (list 'Some (foreign-span m)) 'None))
                   ([[a b]] (if source? (list 'Some (inner a (- b a))) 'None)))
+        ;; (rust-takes-1224: a program's captured name is an identifier at its place in the literal, of the literal's own marks, laid in the
+        ;; virtual file as an argument is: `let t = 9; swap!(x, y); println!("{t}")` printed the macro's own `t` before)
+        captured (fn [off nm]
+                   (when (and source? *virtual* (not= *fault* "rf-captured-by-name"))
+                     (let [ctx (virtualize (assemble [(titem (lx/tok :Ident (+ q0 off) (+ q0 off (count nm)) nm false nil 0 :Alone) (or (:mark fmt-item) 0))]))]
+                       (parse-with ctx (fn [^P p] (cout ctx (ps/parse-expr p)))))))
         lookup (fn [ref kind sp]
                  (let [idx (case (first ref)
                              (:implicit :index :param :star) (second ref)
@@ -156,8 +165,9 @@
                                      (or (get @names nm)
                                          (let [i (count @arguments) sv (inner (nth ref 2) (count nm))]
                                            (swap! arguments conj (list 'FormatArgument :kind (list 'Captured (list 'id nm 0))
-                                                                       :expr (list 'Expr :kind (list 'Path 'None (list 'Path :span sv :segments [(list 'PathSegment :ident (list 'id nm 0) :args 'None)]))
-                                                                                   :span sv :attrs [])))
+                                                                       :expr (or (captured (nth ref 2) nm)
+                                                                                       (list 'Expr :kind (list 'Path 'None (list 'Path :span sv :segments [(list 'PathSegment :ident (list 'id nm 0) :args 'None)]))
+                                                                                   :span sv :attrs []))))
                                            (swap! names assoc nm i)
                                            i))))]
                    (list 'FormatArgPosition :index (list 'Ok idx) :kind kind :span (ospan sp))))

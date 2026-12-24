@@ -73,6 +73,83 @@
         (set! (.-Methods li) (append (.-Methods li) (lit MethodInfo :Name n :Return Object_class :Modifiers abs))))
       (set! (.-IsInstance li) (fn ^bool [^any x] (== (AnnotationTypeOf x) testAll_class))))))
 
+(go/func refusedAnn
+  "refusedAnn: f throws an UnsupportedOperationException of message want.\n"
+  [^{:tag (* testing/T)} t ^string want ^{:tag (func [])} f]
+  (let [^Throwable_I exc nil]
+    ((fn []
+       (defer (Catch (addr exc)))
+       (f)))
+    (when (== exc nil)
+      (.Errorf t "not refused, want %s" want)
+      (return))
+    (when [got (.String (.GetMessage__String exc))] (!= got want)
+      (.Errorf t "refused with\n%s\nwant\n%s" got want))))
+
+;; what the data records and the closed world cannot make (java-reflect-1224): annotations of a type it has not, of a type it
+;; has with a class it has not, a repeatable's container it has not, defaults it has not
+(go/var testGapAnn_class
+  (Define (addr (lit ClassInfo :Name "test.GapAnn" :Kind KindAnnotation
+                     :Modifiers (bit-or AccInterface AccAbstract AccAnnotation)
+                     :Interfaces (lit (slice (* Class)) Annotation_class) :Go "arbace/jrt.testGapAnn"
+                     :Annots (+ "T @Ljava.lang.annotation.Repeatable; 1 value cLnot.Container;\n"
+                                "D k cLnot.Default;\nD n I3")))))
+(go/var testGaps_class
+  (Define (addr (lit ClassInfo :Name "test.Gaps" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/jrt.testGaps"
+                     :Annots (+ "T @Ltest.GapAnn; 0\n"
+                                "F value @Ltest.Ann; 1 value cLnot.Value;\n"
+                                "F container @Lnot.Container; 1 value [Ltest.GapAnn; 2 @Ltest.GapAnn; 0 @Ltest.GapAnn; 0\n"
+                                "F encoder !Unknown Unknown\nF encoder @Ltest.Ann; 1 value I1\n"
+                                "F internal @Ltest.Ann; 1 value I1")))))
+(go/var testGapsSub_class
+  (Define (addr (lit ClassInfo :Name "test.GapsSub" :Kind KindClass :Modifiers AccPublic :Super testHost2_class
+                     :Go "arbace/jrt.testGapsSub"))))
+(go/var testInternal_class
+  (Define (addr (lit ClassInfo :Name "test.Internal" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/jrt.testInternal" :Annots "T @Ljdk.internal.ValueBased; 0"))))
+(go/var testInternalSub_class
+  (Define (addr (lit ClassInfo :Name "test.InternalSub" :Kind KindClass :Modifiers AccPublic :Super testInternal_class
+                     :Go "arbace/jrt.testInternalSub"))))
+
+(go/func TestAnnotationGaps [^{:tag (* testing/T)} t]
+  (let [ms (lit (slice MethodInfo)
+                (lit MethodInfo :Name "k" :Return Class_class :Modifiers (bit-or AccPublic AccAbstract))
+                (lit MethodInfo :Name "n" :Return Prim_int :Modifiers (bit-or AccPublic AccAbstract)))
+        field (fn ^{:tag (* Field)} [^string n]
+                (return (newField testGaps_class (addr (lit FieldInfo :Name n :Type Prim_int :Modifiers AccPublic)))))
+        elem (fn ^{:tag (* Method)} [^int i] (return (newMethod testGapAnn_class (addr (aget ms i)))))
+        a (.GetAnnotation_Class__Annotation testGaps_class testGapAnn_class)
+        at " is not in this executable"]
+    (when (== a nil) (.Fatal t "no @GapAnn on test.Gaps"))
+    ;; defaults: one the world has, one it has not
+    (when [n (.GetDefaultValue__O (elem 1))] (!= (.-F_value (assert (* Integer) n)) 3) (.Errorf t "n's default %v" n))
+    (refusedAnn t (+ "getDefaultValue of test.GapAnn, k: its element's default was not made, class not.Default" at)
+                (fn [] (.GetDefaultValue__O (elem 0))))
+    (let [o (annotationObjOf a)]
+      (when (!= (.-F_value (assert (* Integer) (.Element o "n"))) 3) (.Error t "n()"))
+      (refusedAnn t (+ "getDefaultValue of test.GapAnn, k: its element's default was not made, class not.Default" at)
+                  (fn [] (.Element o "k"))))
+    ;; an annotation of a type that is there, with a class that is not
+    (refusedAnn t (+ "getAnnotation of test.Gaps, value: its annotation @test.Ann was not made, class not.Value" at)
+                (fn [] (.GetAnnotation_Class__Annotation (field "value") testAnn_class)))
+    (when (!= (.GetAnnotation_Class__Annotation (field "value") testAll_class) nil) (.Error t "@All on value"))
+    ;; the container is not there: its elements may be
+    (refusedAnn t (+ "getAnnotationsByType of test.Gaps, container: its annotation @not.Container was not made, class not.Container" at)
+                (fn [] (.GetAnnotationsByType_Class__Annotation1 (field "container") testGapAnn_class)))
+    (when (!= (len (.-A (.GetAnnotationsByType_Class__Annotation1 (field "container") testAnn_class))) 0)
+      (.Error t "@Ann by type on container"))
+    ;; one the encoder did not find, beside one that is made
+    (refusedAnn t (+ "getDeclaredAnnotations of test.Gaps, encoder: its annotation @Unknown was not made, class Unknown" at)
+                (fn [] (.GetDeclaredAnnotations__Annotation1 (field "encoder"))))
+    (when (== (.GetAnnotation_Class__Annotation (field "encoder") testAnn_class) nil) (.Error t "no @Ann on encoder"))
+    (when (!= (len (.-A (.GetDeclaredAnnotations__Annotation1 (field "internal")))) 1) (.Error t "internal"))
+    ;; a superclass's may be inherited, jdk.internal's are not
+    (refusedAnn t (+ "getAnnotations of test.Host2: its annotation @not.InTheWorld was not made, class not.InTheWorld" at)
+                (fn [] (.GetAnnotations__Annotation1 testGapsSub_class)))
+    (when (!= (len (.-A (.GetDeclaredAnnotations__Annotation1 testGapsSub_class))) 0) (.Error t "test.GapsSub's own"))
+    (when (!= (len (.-A (.GetAnnotations__Annotation1 testInternalSub_class))) 0) (.Error t "test.InternalSub"))))
+
 (go/func TestAnnotationValues [^{:tag (* testing/T)} t]
   (let [a (.GetAnnotation_Class__Annotation testHost_class testAnn_class)]
     (when (== a nil) (.Fatal t "no @Ann on test.Host"))
@@ -92,6 +169,7 @@
     (when (!= (.GetAnnotation_Class__Annotation testHost_class testAll_class) nil) (.Error t "@All on test.Host"))
     (when (not (.IsAnnotationPresent_Class__Z testHost_class testAnn_class)) (.Error t "isAnnotationPresent"))
     (when (!= (len (.-A (.GetDeclaredAnnotations__Annotation1 testHost_class))) 1) (.Error t "getDeclaredAnnotations"))
+    (when (!= (len (.-A (.GetAnnotations__Annotation1 testHost_class))) 1) (.Error t "getAnnotations"))
     ;; a method's, equality and hash
     (let [m (newMethod testHost_class (addr (lit MethodInfo :Name "run" :Return Prim_void :Modifiers AccPublic)))
           b (.GetAnnotation_Class__Annotation m testAnn_class)]
@@ -100,16 +178,20 @@
         (when (!= s "@test.Ann(name=\"x\", tags={}, value=7)") (.Errorf t "run's toString %s" s)))
       (when (!= (.HashCode__I b) -2079733253) (.Errorf t "run's hashCode %d" (.HashCode__I b)))
       (when (.Equals_O__Z a b) (.Error t "@Ann(5) equals @Ann(7)"))
-      ;; the parameter's annotation names a class outside the world: skipped
-      (let [pa (.GetParameterAnnotations__Annotation2 m)]
-        (when (!= (len (.-A pa)) 0) (.Errorf t "run() has no parameters: %d" (len (.-A pa))))))
+      ;; the parameter's annotation names a class outside the world: refused
+      (refusedAnn t "getParameterAnnotations of test.Host, run ()V: its annotation @not.InTheWorld was not made, class not.InTheWorld is not in this executable"
+                  (fn [] (.GetParameterAnnotations__Annotation2 m))))
     ;; the same annotation decoded for another class: equal, the same hash; an inherited-less type
     (let [c (.GetDeclaredAnnotation_Class__Annotation testHost2_class testAnn_class)]
       (when (or (== c nil) (not (.Equals_O__Z a c)) (not (.Equals_O__Z c a)) (!= (.HashCode__I c) (.HashCode__I a)))
         (.Error t "test.Host2's @Ann differs"))
       (when (== c a) (.Error t "two classes share one object"))
-      (when (!= (len (.-A (.GetAnnotations__Annotation1 testHost2_class))) 1)
-        (.Error t "test.Host2: @Ann is not @Inherited, the second annotation's type is outside the world")))
+      ;; the second annotation's type is outside the world: a list is refused, @Ann is found, a type that is not there is not
+      (refusedAnn t "getAnnotations of test.Host2: its annotation @not.InTheWorld was not made, class not.InTheWorld is not in this executable"
+                  (fn [] (.GetAnnotations__Annotation1 testHost2_class)))
+      (refusedAnn t "getDeclaredAnnotations of test.Host2: its annotation @not.InTheWorld was not made, class not.InTheWorld is not in this executable"
+                  (fn [] (.GetDeclaredAnnotations__Annotation1 testHost2_class)))
+      (when (.IsAnnotationPresent_Class__Z testHost2_class testAll_class) (.Error t "test.Host2: @All")))
     ;; the object's class: made by jrt, its member table the elements
     (let [k (GetClass a)]
       (when (!= (.GoName k) "test.$Proxy1") (.Errorf t "class %s" (.GoName k)))
@@ -339,3 +421,10 @@ constructor calls through serialCall.\n"
     (let [r (res (fn ^string [] (annotationObjMust (Str "x")) "accepted"))]
       (when (not (strings/HasPrefix r "!java.lang.ClassCastException"))
         (.Errorf t "annotationObjMust of a String: %s, want a ClassCastException" r)))))
+
+;; Class.isHidden (java-reflect-1224): a lambda's class, not an array of it, not its host
+(go/func TestIsHidden [^{:tag (* testing/T)} t]
+  (let [l (Define (addr (lit ClassInfo :Name "test.Host$$Lambda/1" :Kind KindClass :Super Object_class :Go "arbace/jrt.testLambda")))]
+    (when (not (.IsHidden__Z l)) (.Error t "test.Host$$Lambda/1 is not hidden"))
+    (when (.IsHidden__Z (.ArrayClass l)) (.Error t "an array of test.Host$$Lambda/1 is hidden"))
+    (when (.IsHidden__Z testHost_class) (.Error t "test.Host is hidden"))))

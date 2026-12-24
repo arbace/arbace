@@ -674,7 +674,8 @@ from the printed text, lowered, and run by stage 0's ci (`arbace.c.repl run-node
 identical, the same exit status and stdout's SHA-256, which are gcc's recorded ones (`test/c/ref-gcc15.edn`).
 
 **The record** `test/core/kernel/c-results.edn` is written by the first whole run, `bin/core-kernel c --record`, at the merged
-head (the step `core-kernel-c`, the full tier, heavy); until then the run reports it MISSING and fails.
+head (the step `core-kernel-c`, the full tier, heavy); until then the run reports it MISSING and fails. **It has never been made**
+(2026-12-24): no whole run of the step stands behind this stage, only the sample and the eight programs above. It is owed in the final proofs.
 
 **Bounds** (doc/core/PLAN.md §1, rule 4), on the host beside other work:
 
@@ -1263,7 +1264,7 @@ program without the mark has its text, its keys and its speed as before. With it
   FENV_ACCESS on or off (`float f = 0.1;`): the link does it in the text of a program that asks (`quiet-consts`, arbace/c/build.ae).
   A value out of the integer's range stays an operation, as gcc leaves it; so do musl's, whose own build has -frounding-math.
 - a road whose arithmetic keeps no flag refuses the program by name: cgo's Go, and c2r's Rust, whose unit is refused where it names one
-  of the four functions. A program compiled ahead of time (`--aot`) by either route has crt's operations and its musl translated with it, not the
+  of the four functions. A program compiled ahead of time (`--aot`) has crt's operations and its musl translated with it, not the
   prebuilt library; a module of LLVM IR that names one is marked by the same link (`test/core/kernel/llvm-fp-flags.ll`).
 
 `bin/core-kernel fp-flags` judges it: every operation, conversion and comparison over an edge list's pairs and random operands
@@ -1329,13 +1330,10 @@ prebuilt library units (RES34's; FL9). Once the records hold, the bodies are fre
   the summary counts the classed and the unclassed, and only an unclassed difference fails. `--record` writes
   test/core/kernel/flat-results.edn, each differing program with its class (the corpus run of 2026-12-16: compcert/almabench.c,
   `:speed`).
-- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core` compiled
-  against cf2g's forms of `c-sample.nodes`, the forms and the Go text byte for byte; three controls, each must give other forms:
+- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core`, and
+  `c-sample.nodes` through the raising, compiled into the recorded `c-sample.prog.go` (§12.12), byte for byte; three controls, each must give another text:
   `macro-changed` (the bodies' macro `norm` takes `i32` as `u32`), `body-changed` (`adds`'s body a subtraction), `unit-changed`
   (the unit's text alone: `twice`'s constant 2 made 3).
-- **`bin/core-kernel flat-compile [--only LIST] [--corpus C,...]`**: C's run corpora's programs built and raised as `flat`'s
-  (`arbace.kernel.flat units`), each unit compiled against cf2g's forms of its node program
-  (`arbace.kernel.flatc compare`): `.tmp/core-kernel/flat-compile/compile.tsv`, a row a program; no program is built or run.
 
 ### 12.7 As built: results and bounds (2026-12-16, branch core-cr3-1216)
 
@@ -1436,6 +1434,8 @@ program whose forms differ is a fault of the compiler or of a body, fixed or cla
 (`flatc-unit`, `flatc-node`) the same.
 
 ### 12.10 The C crop's AOT from the unit: the flat route (2026-12-22, branch c-flat-aot-1222)
+
+Retired by §12.12: the switch, the counts, the comparing verbs and `arbace.kernel.flataot` are gone, and this section is their record.
 
 FL11 (a)'s second half: "then the C crop's AOT compiles from the unit". The route is built beside cf2g and switched; cf2g stays the
 default. The corpus record FL11 waits for was made once, on 2026-12-16, before atomics, `volatile` and the later `_Complex`: 2,279 of 2,280
@@ -1660,6 +1660,110 @@ against counts made by hand); `llvm-sample`'s llvm-volatile.ll; `c2r-sample`'s c
 plain printing refused by them, and a packed member's printed as an aligned one's (`volatile-aligned`); the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
 opt-level 1 reads it once and the wait never ends; by its bytes, a bit-field is torn at opt-level 2) and `atomic-object` (refused by name).
 A text with volatile accesses is judged there at both levels.
+
+### 12.12 cf2g's expression cases retired (2026-12-22, branch c-flat-aot-retire-1222; lands after §12.10's corpus record)
+
+What §12.10 says of the route, its switch, its counts and its comparing verbs is history from here: there is one way, cf2g's name on it.
+`arbace.c.cf2g` keeps what is about a package: the reader, `translate` (the data text, the loader's calls, `Main`, the libraries'
+`Bind`), `translate-unit`, `compile-list`, the judge. Its functions are `arbace.kernel.flatc/compile-functions`'. `flatc/compile-unit` gives
+its operations to the same `translate`, so the package around them is written once. Every caller of cf2g (`bin/ci`, `bin/cppi`, `bin/rsi`,
+`bin/llvmi`, `bin/pyi-clib`, `bin/jsi`, `arbace.kernel.cgo`) calls what it called.
+
+**The sample's oracle** is now two texts, cf2g's own of `c-sample.nodes` (`test/core/kernel/c-sample.prog.go`) and of the same with its
+function make named signal, whose loops count (`c-sample-signal.prog.go`), made at 641cb9230b by `bin/ci aot --route cf2g`, where cf2g
+compiled C's expressions itself. A sample made again needs its texts made again, by the compiler it then judges: read the difference first. The
+corpora's judge is `check --aot`'s: each program's run against gcc's.
+
+**The keys.** What cf2g makes is now made by four files of the kernel too: `bin/lib/crops/cf2g-kernel.txt` lists them once. The keys that
+hold cf2g's sources read it: a library's Go (`arbace.c.aotlib`), `bin/pyi-clib`'s `aot` and `exe`, `bin/pyi`'s compiled runtime and
+`ppref`; the gate's group `:cf2g-kernel` is the same list, in C's, Python's and the mlir-runner's inputs. `flat-compile-sample` holds the
+list to the kernel's namespaces the compiler loads, and `test/gate/cf2g-kernel-test.bash` the gate's group and the scripts to the list.
+Control, by hand: `adds` made a subtraction in `kernel/flat.ae` gives `bin/pyi-clib aot bzip2` another key and another program, and restored
+the first ones again; before the list the key stayed and the old program was kept. `cppi`, `rsi`, `llvmi`, `jsi`, `cgo` and `bound-build` keep
+no Go of cf2g's under a key of their own.
+
+**The two faults of cf2g's own expression cases** §12.10 names (a call in a statement expression taken for one every turn makes; a
+condition's label defined twice) went with them: ci-run's loop-call-stmt.c is their row.
+
+**Checked by hand on this branch**: `flat-compile-sample` 8 judged, 0 failed; before the merge with main, the Go of `test/core/exe/sig.nodes`, of compcert's aes and
+fft (but for the library's directory name) and of the 54 musl units prebuilt for those two, against cf2g's before the retirement: each byte
+for byte.
+
+Decisions, not ruled:
+
+- **FL15. How an executable's cf2g finds the kernel.** cf2g is embedded, the kernel is not (CR1). (a) Resolved when first used, from
+  the checkout (built; `arbace.c.repl` does so for the attach layer): the kernel is evaluated, so the AOT's own translation takes about three
+  times cf2g's (§12.10); (b) embed the kernel's three namespaces: compiled, and in every executable's key; (c) leave cf2g out of the
+  executables too: one rule for both, cf2g then evaluated as well. Recommended: (a) to land, then (b) if the compiled tier's time shows it.
+- **FL16. The oracle after the retirement.** (a) The sample's recorded text and `check --aot`'s runs (built); (b) a digest of each corpus
+  program's Go recorded before the retirement (stronger, and moved by every intended change of a body). Recommended: (a).
+
+### 12.19 What a flat unit may say: one check of names (engine-silent-1224, 2026-12-24), as built
+
+(12.12 to 12.18 are left to branches under way.)
+
+**The fault.** An engine that met a name it did not know went on with a default: a `flat.load` of `"f80"` was read as an f64, a type
+`"i17"` or `"I32"` as 64 bits, a comparison `"less"` as the last of its `case`, a storage 3 as an ordinary static, a key `:exact` or
+`:props` was dropped, a jump to a label the code has not ended the function. Each engine did it its own way, so a unit with one wrong
+name gave two answers and no word. No front of ours writes such a name; a unit written or edited by hand, or by a new pass or front, may.
+
+**The rule.** What a unit says that the dialect's tables do not know is refused by its name where the unit is read, once, before any engine
+sees an operation. The tables are `arbace.kernel.c`'s, beside `kinds`:
+
+- `name-sets`, the names an attribute may have (the integer and float types; the wide ones, sN and uN to 8,388,608 bits, LLVM's own bound; the
+  operators, the memory orders, a fence's own, the flags);
+- `kind-names`, by node kind which attribute takes which set;
+- `special-shapes`, of each operation raised by hand its attributes (each whole combination), its regions' number and its names;
+- `commands`, those of them that stand at the unit's top and there alone; `op-keys`, the keys any operation may have.
+
+`arbace.kernel.c/flat-problems` reads them: an unknown operation; classes and keys that no kind has; an attribute's name outside its set; a key
+of the operation; a region of more than one block; a wrong number of regions; an operation at the top or inside where it cannot stand; a
+jump to a label its code has not. `arbace.kernel.c/read-flat` is `k/read-unit` with those problems added, and is how flatc, the native
+compiler and its executables, and the passes read a unit. The evaluator's loader holds the same: `core-kernel flat-gen` stages the tables into
+`go/arbace/coreflat/table.ae`, as it does the signatures. **So an engine's `:else` need not say what it does not know**: it is
+reached only by names of the tables. A new operation, attribute, type or key is added to the tables first, and `flat-gen` run; until then each
+engine refuses it by name.
+
+The check is not part of `k/unit-problems`: other dialects (LLVM's, MLIR's, wasm's structured level) use the same operations' names with
+attributes of their own, and are lowered to this one before an engine reads them.
+
+**What it does not see.** (1) A value carries its class (i, f, w), not its type: a wide value defined as an s128 and converted `:from
+"q128"` is known by name on both sides and is not refused. (2) The numbers an attribute holds (a static's index, a slot, an offset) are the engines' own
+to check, as before. (3) What the reader aa3f found taken in edited units, that no front writes: `core.label-addr` of a
+label its code has not; a jump from outside into a value region, where the label stands (it ends the function;
+native refuses such a label); a call's `:sret [0]`; the declared classes of an operation raised by hand (`scf.switch` of an f64, `:params` that are
+not the block's arguments). (4) The census of a run (arbace/kernel/native/census.ae) reads its unit with `k/read-unit`: the evaluator, whose
+run it counts, has checked it. The LLVM native path and the wasm run read theirs with `c/read-flat`, and `emit-unit` refuses a unit with a problem.
+
+A jump is taken by a label of its code, or by what stands round it: 2, a break, by a loop or a switch, 3, a continue, by a loop (its
+body: its condition and its step stand outside it, as C has it). A label is 16 or above. Any other
+code with no label is refused by both sides, since it ended the function without a word; a switch's `:default 0` is no jump, it says that
+the switch has no default. A call's `:args` has one mark an operand, nil or `[:m SIZE]`, and `:pack` beside them. An alias stands after its
+target: the loader refuses one of a static with no address yet (it gave it address 0), as the executable's link does; an undefined
+object's address, 0, is given by the text (`flat.static-at`) and has its aliases.
+
+**An alias of a thread-local object.** `flat.static-alias` is an address fixed at the start, so of a static with `:ro 2` it was the main
+thread's object for every thread (the evaluator), or address 0 (a native executable: SIGSEGV). C's two links now give such an alias its target's own
+index and write no `flat.static-alias` (`arbace.c.build/link-tls-aliases!`), as gcc's symbol is; a unit that says one all the same is
+refused by name by ci's loader and by `arbace.kernel.native.exe`, which also refuses an alias of an alias that stands before its target.
+
+**Measured** (a loaded host, once): a program with musl of 3.0 MB of unit text and 1,707 forms is read in 3.6 s and checked in 1.8 s
+in Clojure, one of 3.9 MB and 2,511 forms in 4.6 s and 2.2 s, against about 40 s for its executable; in the evaluator the smaller one's
+load went from 0.03-0.05 s of user time to 0.05-0.07 s.
+
+**The checks.** `test/core/kernel/flat-names.edn`: 31 edits of c-sample.core, each refused by the name it says by both the Clojure check and
+the evaluator (`core-kernel flat-sample`); fifteen of them run again with the fault put back in the evaluator (`any-name`, `any-shape`, `any-label`),
+where the unit is taken; `param-mem.c`, a parameter of each scalar type in memory, on ci and on the evaluator, since a table that lacks a name
+refuses a right program (`"f16"` was not in it at first). `flat-sample` fails when the tables and their Go text part. `native-exe-sample` holds two refusals of
+the executable's; `test/c/run/tls-alias.c` two threads that write
+through both names, gcc 15.2's answers at -O0 and -O2; with the links' rule taken out the loader's refusal stops it.
+
+**Decisions** (built as recommended, not ruled by the user):
+
+- **FN1, where a name is checked.** (a) Once, where a flat unit is read, by one set of tables, as built; (b) in each engine's `:else`:
+  four places that must agree and nothing that holds them to it; (c) in `k/unit-problems` for every unit: it would have to know each crop's dialect.
+- **FN2, an alias of a thread-local object.** (a) Its target's index in the link, as built, no engine changed; (b) `flat.static-alias` of a
+  thread-local static given a meaning in each engine (per thread, at its start): three engines and both machines' start for the same answer.
 
 ## 13. LLVM IR, C++ and Rust on the core (CR5)
 
@@ -2186,6 +2290,10 @@ their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and
 - **820-eh-7. cpp.runtime.library's intrinsics.** (a) Refused by their class, the module left on the composed path. (b)
   `llvm.frexp` and `llvm.is.fpclass` emitted (the latter on x86_fp80 by q80's bits). Built: (a); (b) is the direct emission's
   next intrinsics, outside Q4 (a).
+
+**On the native path** (BACKEND-PILOT.md §26.1): the protocol needs no machine unwinding. No native road emits CFI or
+unwind tables, no frame's registers are searched, and d8 to d15 are never used. `test/core/kernel/llvm-eh-frames.ll` holds the
+values a landing reads: a loop's, a dynamic allocation's and arrays past 4 and 32 KiB, through a cleanup and three frames.
 
 **For the main host:**
 - `bin/core-kernel llvm` over all corpora;
@@ -4953,6 +5061,26 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   matched `K::R` as the other arm), and codegen stopped at an exhaustive `match` of two arms one of which is -1.
   The judge: `bin/rust-front dup-check`, test/rust/front/dup/refused-class.rs, each code's smallest program with rustc's code at its line, and
   accepted-class.rs, what is near and valid; probes b126 to b130 (c2r_mutability_controls).
+- **What rustc takes and the front did not** (rust-takes-1224): 294 smallest right programs, from the Rust reference section by section and core's and
+  alloc's common methods, each taken and run by the pinned rustc; the front's MIR of each body beside rustc's (`rust-front mir-diff`).
+  *Wrong answers cured*: a constant as a pattern in a format macro's argument was a binding, always taken (`println!("{}", match n { A => 1, _ => 0
+  })`); a name the format string captures was found by its text, so a macro's own `t` was printed for the program's; the second of two `impl Trait`
+  parameters of one bound was the first; a field after `..` had the type of the field at its place in the text; an `async fn` was a function of its written
+  type (now refused by name); a trait's more special impl was taken though its argument was still open and the other impl's
+  clauses do not hold there (`[v, w].join(&0)`, `<&[T; N]>::try_from`).
+  *Refused, now taken*: what diverges without a statement of type `!` (`{ return 1; 2 };`, `drop(return 1);`, FnCtxt::diverges); a `$b:block` where
+  the grammar wants a block, `$s:stmt`; `module_path!`, `option_env!`; std's prelude functions in a macro's argument in a module; `Reverse(1)` and
+  `Into::<T>::into(x)` there; an associated function without `self` in the way of a method behind a deref (`cell.borrow().map(f)`); an array's length by its
+  pattern; an operator's method written as one (`use std::ops::Add; a.add(b)` of two numbers, E0277 before); `core::primitive`; core's const integer methods and std's float constants in a constant, a length and a pattern.
+  *Taken, now refused*: a `let .. else` whose `else` goes on (E0308); a number's operator with an operand of type `!` (E0277).
+  **Left, by name**: *stopped*: `async`, `.await` and async blocks; `Box<dyn Error>::downcast` and its kin (alloc's impls of core's
+  `dyn Error`, which the interface lacks); a `#![feature(trait_alias)]` alias in scope opens every trait (E0034 where two have the name).
+  *Not rustc's MIR, the same meaning*: a temporary's number in an if-let guard and a storage mark in a let chain; no cast where a `*mut` is
+  compared with a `*const` of a number whose type is told later; a needless drop
+  of a std type whose private field's type the interface lacks (`Split<'_, F>`, hash_map's `Entry`); a lint's scope; the texts `kore::` of a renamed crate and
+  `<&A as PartialEq<&A>>`.
+  The judge: accepted-class.rs's accepted-takes, refused-class.rs, probes b150 and b151; dup-check's control of a format macro's argument where no
+  virtual file has a place for it (by its place, by its form, each left out).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
@@ -9630,6 +9758,21 @@ sample may print another.
 - `bin/core-kernel units programs` over C's corpora with musl (judge-program, a minute or more a program);
 - CR6-Q-D8 to CR6-Q-D14 for the user.
 
+### 16.16.1 M3, the program as a graph: what was measured (2026-12-24)
+
+PLAN.md §3's M3 asked for Arbace's own namespaces, or one jdk26u module's Java forms, imported as a graph, and four numbers. No run was made under
+that name. doc/DEFINITION-HASH-SURVEY.md (§2.4 to §2.6) took the namespaces and measured part of it:
+
+| M3 asked | measured | not measured |
+|---|---|---|
+| the import's time, the read's time | 246 sources, 15.8 MB, 15,899 top-level forms read in 25 s, 0.87 GB resident; 201,289 edges between them | the import and the edges timed apart |
+| the memory a node | | the graph is of top-level forms, not of nodes, and its memory was not taken |
+| the units one commit changes, by each key | over 50 commits, the median: 118 by content, 71 by name with lines in the key, **4** by name without them, of 15,899 | exact edges after macroexpansion (the survey's are syntactic); another history than ten days of j2g's work |
+| a jdk26u module | | nothing |
+
+What CRS21 needed from M3, which of the two keys to use, is the third row, and DHS1 to DHS14 are ruled on it. The memory a node matters to CRS21's
+later half, sharing in memory: whoever builds that measures it first.
+
 ### 16.17 c2j's units through the encoder (queue 806, branch cr6-c2j-units-806-1218 from d616e2668, this host: arm64, stage 0, `taskset -c 0-3`)
 
 The definition-hash survey (`doc/DEFINITION-HASH-SURVEY.md` on `definition-hash-survey-1218`, ruled by the user 2026-12-18:
@@ -10978,6 +11121,29 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     (`evaluated-read?`: attached only, to a compiled crop program) is not that row's and fails by name. The reader is not fixed
     here. "LIMIT PASSES NOW" now says the read "gives a value (forms or an error form)" (L3): a recorded limit whose module now
     gives GHC's rejection fails the same way.
+  - **Thirteen of the fourteen cured (hs-attach-14-1224, 2026-12-24).** Each cause a row of test/haskell/attach14_test.ae
+    (`bin/repr-haskell test`'s case 11), failing on the base, and each cure's mutant failing it:
+    - *The 12 `:full-literate` rows.* A literate module's dump adds the text unlit leaves out as comments (a bird track `>`,
+      a prose line: the helper's `literateTokens`, native's `literate-tokens`), also where GHC's lexer read one token across
+      those lines: a block comment opened on a code line and closed lines on (real/lift, veritas, bspt, circsim, ray), a string
+      gap over bird tracks (real/hpg, mkhprog). The two entries overlapped, and `space-of` took the white space between them
+      as a reversed range. `arbace.repr.haskell.full/uncovered` drops an entry that begins inside an earlier one's span (the
+      token's text holds it already); the dump stays the helper's. Rows: test/haskell/attach14/Comment.lhs and Gap.lhs, read
+      in mode `:full` and printed back byte for byte. The 12 modules print back byte for byte too.
+    - *T3389.hs.* Its `{-# OPTIONS_GHC -optP -C -optP -ffreestanding #-}`. Three causes: `-optP` is a hasArg flag, its option
+      attached or the next argument (`driver/opt-p-args`; the empty option was read as a define: "Range [0, 2)"); every
+      option -optP gave was read as a define (`driver/cpp-options`: -D and -U the defines, `-C` and `-ffreestanding` options,
+      another refused by name, `{:class :cpp-option}`); and the native CPP had no `-C` (`:comments`: a text line's comment kept
+      with its newlines, the output's line moved on by them) nor `-ffreestanding` (`:freestanding`: `__STDC_HOSTED__` 0, no
+      `stdc-predef.h` preinclude, as gcc includes it when hosted only). Without `-C` the comment holding `/usr/local/*` and
+      the `'b',` line under it were lost. GHC's own preprocessing of T3389.hs is asked of main (built as recommended, not
+      ruled by the user: gcc's `-traditional -C` taken to keep a comment byte for byte).
+    - The 13 rows are gone and the bounds lowered (test/core/attach-thrown.edn: nofib 15, the testsuite 618). The attachment
+      on the 14 (`list:` of their items, mode both, `--owed`): 13 the same both ways, parsing001.hs a known limit.
+    - *parsing001.hs stays.* Queue 847's nesting bound had already made its stack overflow a refusal by name ("haskell: the
+      PV values nest 1001 deep, past MAX-NEST (1000)"), compiled and evaluated alike, so the row's message was stale and a run
+      failed it as UNRECORDED. The row now carries that message, without `:evaluated-only`; its `:reader-bug` names what is
+      owed: the walks of one application of 84,092 arguments without the bound.
   - **Haskell's error forms (815's second review, M1).** A module the reader newly rejects is a value `{:error TEXT}`, judged by
     equality alone while `error-records` had no `:haskell` (the review's probe: a `[d|` quote added to nofib's bernouilli,
     "1 error ... 0 thrown", status 0, nothing named). Now `:haskell`'s record has every corpus `:unchecked` (GHC's own
@@ -16828,7 +16994,8 @@ under every NaN rule. The rule for a NaN that arithmetic gives is **one definiti
 **Imports.** A function, global, table or memory exported by a module of the same script, or by the layer's `spectest`, is that
 module's symbol, resolved by the lowering, a function's by its signature and a global's by its type too; any other import is refused
 (`import`). Limits and mutability are not compared (assert_unlinkable's subject, refused as `link`). Host functions through
-§20's boundary dialect are a later slice's (CR11-W31).
+§20's boundary dialect wait for a program that imports one (CR11-W31); the link of the flat Wasm program with the managed side is
+outside the core plan (the user; doc/JOURNAL.md, the entry of 2026-12-24 01:06 UTC).
 
 **Refused by name** (`(ex-info ... {:wasmflat/class CLASS})`, the module never lowered in part): `simd`, `gc` (struct, array,
 i31, casts, recursion groups, subtyping; a reference to a module's own function type is taken, but not in a signature that is
@@ -17829,6 +17996,19 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     ref's and bulk's operations run natively only in the random scripts of wasm-diff's flat route, no plant of the flat
     lowering on them. Adding bulk 38 and ref 44 to wasm-flat-diff.txt moves the fixture's floor line on both ISAs (amd64's only
     measurable there) and its controls' step: left to a branch of its own.
+    Since wasm-flat-faults-1224 flat's is held in wasm-flat's own control (`bin/core-kernel wasm-flat --controls`, no new step),
+    not by the random seeds: wasmflat plants a fault in each kind of ref's and bulk's operation it lowers, each a line of
+    wasm-flat-controls.txt that must fail exactly its rows of wasm-flat-more.wast, evaluated: `null-set` (ref.null a reference not
+    null), `is-null-not` (ref.is_null turned over), `func-null` (ref.func null), `get-null` (table.get null), `set-lost`
+    (table.set's store left out), `size-off` (table.size one past), `grow-none` (table.grow by 0), `tab-fill-lost` (table.fill
+    left out), `tab-copy-swap` (table.copy's destination and source swapped), `tab-init-zero` (table.init's offset in the segment
+    0), `elem-kept` (elem.drop left out), `mem-fill-zero` (memory.fill's value 0), `mem-copy-swap` (memory.copy's destination
+    and source swapped), `mem-init-zero` (memory.init's offset in the segment 0) and `data-kept` (data.drop left out). Before the
+    branch only five were caught, by more's earlier rows (null-set, is-null-not, func-null, size-off, grow-none); the other ten
+    passed every row, so more.wast gained the module $B, rows 60 to 75, a row a kind (with memory.init, data.drop and elem.drop,
+    none in the fixtures before), each failing on its mutant. Its floor line (§58) rose to 653 native, 72 entered, 335 steps, all
+    the new calls and returns of the harness, measured on arm64 and written alike for amd64 (its line equal to arm64's before).
+    The mutants are the evaluated side's only: no `native:` line. Built as recommended, not ruled by the user.
 - **core-wasm-flat's step**: wasm-flat-diff.wast (around 10: a global read below a call that writes it) is a fixture of
   `bin/core-kernel wasm-flat --controls`: evaluated and native, every function native, every row passing. wasmflat's
   `keep-reads` must fail its rows 3, 5 and 7 evaluated (with reenter's 11 to 13), and natively: `native:keep-reads`, a line
@@ -21092,9 +21272,10 @@ The last four are package jd1 of `test/core/kernel/java_emit`, the others steps 
 class `FxDiffFound` is refused; without the steps of the finally five steps differ; repr/java refuses its Java.
 
 **The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
-interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 16 steps and 24
+interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 18 steps and 24
 classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
-world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
+world has not). They are kept, not made again: the generator has changed since (§56.1), and their first lines name the seeds they
+were drawn from then. `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
 `ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.
 A ninth, `live-type`, gives the analyzer back the live branch's type (managed-silent-1224). `order-interp refused` (the same): a method, a field or a class that a step does not find at its first run was an exception
 that a `catch (RuntimeException e)` or a finally that returns took for the program's own; the evaluator in Clojure now says it as every
@@ -21112,6 +21293,7 @@ these. A whole j2g run was not made.
 | core | 201-500 | 299 | 297 | 2 whose recursion ended with the stack: the generator's fault, its programs dropped since |
 | core | 501-580 | 78 | 78 | |
 | interp, stage 0 | 1-200 | 199 | 177 | 13 differ and 9 threw: by their output the null checks and the static initialization that main has cured since stage 0, whose class nodes have no `permits` either; not established until a build of the checkout |
+| core, the programs with the sum (§56.1) | 1-100 | 100 | 99 | seed 91: *core recursion depth* (CR9b-44, §24.13, t04614's class). Constructors that make one another, 500 calls deep before the program's own limit, end in the evaluator's StackOverflowError, which the program catches; only the sum shows it. With the limit at 400 or 460 it is equal. The generator is left as it is, and the run counts the program as a fault |
 | class | 1-21 | 20 | 20 | 1 refused by name |
 | class | 22-51 | 28 | 28 | 2 refused by the same name |
 | j2g, `--small` | 1-60 | 59 | 59 | the build failed first: the import cycle |
@@ -27718,7 +27900,8 @@ empty list. For each route it prints a row with the operations, the milliseconds
   - What is compared: status, stdout, the fault line and stderr, each equal everywhere (a51b's R2). stderr is compared by its digest,
     taken after cutting each fault line's trace at its address.
   - `inline-untraced`'s rows are compared with the fault line cut after its address (` at 0x... in`, anchored there: a51b's N3), so
-    without the inlined functions' names in the trace (§34.9 L2).
+    without the inlined functions' names in the trace (§34.9 L2), and without stderr's size, which counts those names
+    (gen-seeds-1224: until then every text with a fault in an inlined leaf was a difference; fifteen of the first two new seeds').
 - **The judge** follows wasm-diff's rules. Each of these is a fault:
   - a refusal, a tool that crashes, or a route with no row;
   - a reference that isn't status 0 (unless `--traps`), or doesn't end as its WANT (LIST's fourth column: STATUS:OUTPUT, or
@@ -27847,7 +28030,8 @@ drew.
 fault of those kinds would have passed them too. `bin/core-kernel passes-shapes` draws the shapes those passes act on.
 
 - **The generator.** `bin/lib/core/passes-gen SEED N OUT.c` writes a C program from a seed, defined by construction:
-  - it draws from a 64-bit LCG in the generating shell, not `$RANDOM`, which bash reseeds in each subshell;
+  - it draws from a 64-bit LCG in the generating shell, not `$RANDOM`, which bash reseeds in each subshell; its first state is the
+    seed mixed since gen-seeds-1224, and the kept lines are of the drawing before (§56.1);
   - main calls N functions with `k = argc` (1, but known only at run time);
   - each function is one of seven shapes:
     - `phi`: constants through an if-else's two assignments, then narrowed;
@@ -28297,7 +28481,7 @@ reaches `kind`, which refuses it as `wide`, so a scalar, an arithmetic operation
 - a padded position holds the initial value, which cannot change a maximum, so it is skipped;
 - nan_mode IGNORE is refused (`tosa`).
 
-**The classes of the rest** (23 runs; `run-refusal` and the lowering):
+**The classes of the rest** (24 runs, 19 since §35.13; `run-refusal` and the lowering):
 - `async` (5: mlir-runner/async*.mlir): async's runtime (its tokens, values, groups and worker threads) is not on the core.
   It was a slice of its own, mlir-async-1223, and is lowered now (§35.13).
 - `amx` (7: Vector/CPU/X86/AMX): lli runs that use x86's AMX tiles. mliri does not run them either (its records fail them).
@@ -28389,7 +28573,8 @@ in error, and it must fail: async-error.mlir's CHECK lines reject it, and so do 
 ### 35.14 Three routes on random modules (mlir-diff-1223)
 
 `arbace.kernel.mlirdiff` writes random modules of MLIR's standard dialects. Each is typed by construction and seeded: a seed
-gives one module's text, byte for byte. `bin/core-kernel mlir-flat diff FAMILY SEED N [B]` runs them over three routes:
+gives one module's text, byte for byte (since gen-seeds-1224 a second drawing; the lists' seeds are of the first, §56.1).
+`bin/core-kernel mlir-flat diff FAMILY SEED N [B]` runs them over three routes:
 1. mliri runs each module, and its output becomes the module's CHECK lines;
 2. the evaluator runs the module, held to those lines;
 3. the native image runs it, held to the evaluator's output and status.
@@ -30778,7 +30963,7 @@ These are the runs owed once at a final head on the main host, as main lists the
 9. `haskell --run`: testsuite-core 20 min, one program at 9.7 GB (732). No record in the tree.
 10. `js --test262|--quickjs|--arbace-own|--bun|--all`: jsi's read corpora. Time not established.
 11. `scheme [--corpus ...]`: si's dumps judged. No record in the tree; check --compiled about 15 min (mc-scheme-1222).
-12. `flat-compile`: no record and no whole run yet.
+12. `flat-compile`: retired with the comparison it made (§12.12); the corpora's judge is `bin/ci check --aot`.
 13. `native [--cstruct] [--stack-move]`: no list in the tree. LIST8 takes 144 s (cr12-merge-1222); the whole run is not
     established (over 20 min of emission, cr12-entry-1222).
 14. `mlir-flat run LIST [ci|native]`: about 3 h by proportion (mlir-core-1222).
@@ -30908,7 +31093,7 @@ llvm-native's census, llvm-rust) and N9 (haskell, scheme).
   report, returning whether it failed. Controls: `named` and `named-judged` (named-unjudged's answers), `named-main` (the
   run -main makes, of `LDXRX+nosuchkind+STXRX`, must fail by that name on its last line: the names dropped from its verdict
   fail it).
-- **C's plan** (bin/core-kernel's c_list, which flat, flat-compile, flat-aot, cstruct, native, cgo, c2r and the corpus driver
+- **C's plan** (bin/core-kernel's c_list, which flat, cstruct, native, cgo, c2r and the corpus driver
   share): an id the --only list gives that is no program of the plan fails by name, one gcc did not build said so, and an
   empty plan judges nothing and fails (c_only_whole). The corpora's lists stay whole (`REPR_C_ONLY=`, review 188's L2). Rows:
   N1. The corpus driver (cgo's, c2r's) holds `--only` after its `--sample`: a named program the sample leaves out fails by
@@ -32114,8 +32299,8 @@ arbace.repr.asm.arm64.lenc's `assemble` fills), decoder and encoder: `arbace.ker
 record's operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its
 fixed bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, a
 logical immediate that is none, or a decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of
-each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and nine pinned words decoded to their record and
-operands and encoded back to the same word; every class with a word; twelve controls, each failing by name: a register changed, a
+each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and thirteen pinned words decoded to their record and
+operands and encoded back to the same word; every class with a word; thirteen controls, each failing by name: a register changed, a
 wrong width (sf flipped: ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word
 claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical immediate that is none, a logical immediate with
 the bits its element ignores, an immediate beyond its field, a W register in an X record, a class left out. Then a64i judges
@@ -32127,7 +32312,20 @@ record), a64i has not (a64i calls it undefined; never a pass), and the unallocat
 2026-12-22 the classes' 284 words: 61 equal, 1 not lowered (RPRFM: a64i takes it for a hint and has no `rprfm` form), 222 a64i
 has not, none different or unprinted; stage 0's 64,518 words: all decoded and encoded back to their bytes, all 64,518 equal to
 a64i's (FMOV's immediates among them, printed #%.8f as LLVM does). Its control sets each sampled word against the next one's
-form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB).
+form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB; 46 s with the narrowing rows and the sweep, mach-arm64-sat-1224).
+
+The narrowing shifts and the sweep (mach-arm64-sat-1224, 2026-12-24). The meaning table's saturating rows (§46.10) found that every vector
+narrowing shift by immediate (SHRN, RSHRN, SQSHRN, SQRSHRN, UQSHRN, UQRSHRN, SQSHRUN, SQRSHRUN and their "2" forms, 48 records,
+`vecshiftR16Narrow`, R32, R64) was read N/2 too great, and its count refused when encoded: immh's top bit is fixed 1 in the record and
+belongs to the value (LLVM's DecodeVecShiftR<N>ImmNarrow ORs it in), now in `operand-bits` with the other three such bits. Decoding and
+encoding were wrong alike, so no round trip showed it. The outside answer: test/asm/narrow-shifts-arm64.edn, 198 lines (the 48 records
+and the 18 scalar ones, b h s, at their least, middle and greatest count) whose words llvm-mc 23.1.5 and binutils as 2.45.1 give alike,
+each decoded to its record, operands and text and encoded to its word again; the decoder as it was fails its 144 vector lines (the
+control). Four pinned words hold one of each width (11, 19, 35 and 14 before), and a control drops vecshiftR32Narrow's entry. The sweep
+(`decode-check sweep`): every record with an immediate operand whose LLVM class has a DecoderMethod of its own (vecshiftR<N> and its
+Narrow, vecshiftL<N>, the fixed-point scales, the logical immediates) and every signed or scaled one beside them (simm*, uimm0*): 45 types, 837 records,
+at each value of its field (176,832), against the method as AArch64Disassembler.cpp writes it, and encoded back: none differs; its
+control, the narrowing classes by the decoder as it was, differs at all 896 of their values. The two take about 20 s of the step.
 
 ### 42.2 On the core
 
@@ -32827,7 +33025,7 @@ Each is refused by name, or traps by name, until it is built:
 ### 44.10 Signals (crs23-signals-1223)
 
 A program that installs a signal's handler runs it on Linux's own frame, at a system call's end, as a C handler reading `ucontext_t` sees it. No
-threads are involved: one thread's state, `clone` still not handed on (§44.9). `arbace.kernel.asm.run`'s `signal-code` and `frame`.
+threads are involved: one thread's state, the threads a program makes are §44.11's. `arbace.kernel.asm.run`'s `signal-code` and `frame`.
 
 - **Which program**: one in which a system call's number is known to be `rt_sigaction`'s (the hook's `:signals`, as mprotect's `:takes`); its program is
   made again with the hook's `:context` and `:pc`, and read as one that jumps through a register. Every other program's unit is what it was, byte for
@@ -33735,6 +33933,11 @@ coordinator's proposal, built as recommended, not ruled by the user): what count
   both). exit is one, though musl's src/thread/__unmapself.c calls it with none (passing what the register holds). Found where spin-lock.arm64's __clone
   child exits after `blr x1` with X1 undefined. Fixtures `mach-{arm64,amd64}-undef-exit.s` (runs), `-undef-write.s` (refused, "reads X2" / "reads RDX"); mutants
   `:arity-none` (all six, as before), `:arity-short` (write's count one too small).
+  What a call takes besides its arguments is not cut with them (mach-fs-clone-1224): amd64's FS and GS stand after the six in the hook's :reads, for `arch_prctl` may
+  set them and `clone`'s child reads them. Cut, they were live no more before musl's `__clone`, which gave the state a slot it had never loaded: the parent's thread
+  pointer became 0, and `spin-leaf.amd64` faulted in `__lockfile`, on the evaluator and natively. arm64 and riscv64 have none such: `TPIDR_EL0`, tp, and DF, MXCSR and
+  FPCR are in neither the hook's :reads nor its :writes, so they stay live across the call. `mach-amd64-threads-segs` asks the kernel for both bases after the call;
+  `:arity-cuts-all` (the cut as it was) ends with 7, the parent's FS another.
 - **exit and exit_group do not come back** (undef-any-1223): run.ae's `ends`, beside the arities, by x86-64's numbers (60, 231). Where the number is known in its block,
   nothing follows the call (flat's :noreturn: no successor, nothing wanted after it), and a trap by name stands after it in the lowered code, `a system call that does not
   come back (exit, exit_group) came back`, should the judge's call return: nothing falls into the next function. spin-lock.arm64's __clone child ends so; before, its exit
@@ -33867,14 +34070,48 @@ system registers, a refusal or a trap by name, an address or a store outside the
 - **FPCR's controls but its rounding mode**: a write of one is a trap by name where the processor goes on (crs23-fpcr-1223's choice, so
   that no lowered program holds a value the rows do not read).
 
-The words LLVM's decoder calls no instruction and this processor runs (the table above) are listed, not failed. QC (§47.12): of the 14
-saturating forms only UQSUB and UQXTN of 16-bit elements have rows; every other NEON record of them, scalar and vector (121 to 123 drawn
-in a batch), is "no row". A known gap of the table, for its next author: SQADD, UQADD, SQSUB, SQXTN, SQXTUN, SQDMULH, SQRDMULH,
-SQSHL, UQSHL, SQSHLU, SQRSHRN and UQRSHRN have no row at all, and UQSUB and UQXTN none but of 16-bit elements (UQSUB's v8i8,
-v16i8, v2i32, v4i32, v2i64 and scalar v1i8-v1i64; UQXTN's v8i8, v16i8, v2i32, v4i32 and scalar v1i8-v1i32). UQSUB's and
-UQXTN's QC was compared from both values: set where a lane saturates, never cleared (1 before, 1
-after in every case). `bin/core-kernel asm-words check` is the fixed seed, 400 lines, no rounds, and two controls on them, run side by
-side, which must be found: QC cleared where no lane saturates (`saturated`'s `or` dropped) and ADD's immediate made a subtraction; 16 s.
+The words LLVM's decoder calls no instruction and this processor runs (the table above) are listed, not failed.
+
+**QC (§47.12), main's 14 saturating forms** (mach-arm64-sat-1224, built as recommended, not ruled by the user): every one of their 168
+NEON records, scalar and vector, has a row. Before, only UQSUB and UQXTN of a 16-bit destination (UQXTN from 32-bit sources) had rows,
+four records; the harness drew 123 of the others as "no row" and left 45 out: its filter took a name with no underscore for NEON's, which
+dropped SVE's and SME's and with them NEON's own `_shift` and `_indexed` records (the immediate and by-element forms). It now takes the
+records whose predicates name NEON (`HasNEON`): 168, none of the 152 SVE and SME records of the same names. At 43745d0805 the new harness
+counts all 164 as "no row"; here each is compared, 0 differences.
+
+- **The rows** are one a family of arrangements, through :defs' `q-` helpers: each lane moved to the top of 64 bits, its bits below
+  it 0, so that a sum's overflow, carry and borrow, a shift's lost bits and a narrowing's bound are those of 64 bits, and a lane's
+  saturation is a top bit; no comparison but where the instruction's own count decides (the register shifts). QC as UQSUB's:
+  `(saturated x)`, set where a lane saturates, never cleared. UQSUB's and UQXTN's four rows of before stay as they were.
+- **LLVM's names against the Arm ARM's:** the arrangement (`v8i8` the 8B) and `v1iN` the scalar for the same-size forms; the narrowing
+  ones name the destination, and `v16i8`, `v8i16`, `v4i32` are the Arm ARM's `...2` (SQXTN2, UQXTN2, SQRSHRN2, ...: the upper half of
+  Rd, its lower half kept); `_indexed` is "(by element)"; SQSHL's and UQSHL's `vNiM` and `v1iM` are "(register)" (by the signed low
+  byte of Rm's lane, right when negative, not rounded), their `b h s d` the scalar "(immediate)" and `_shift` the vector one.
+- **The harness's fixed lines** (`asm-words check`, now 600 lines): every saturating record twice, from QC clear and from QC set (no
+  record with a row left compared from one state alone: it says so); SQDMULH and SQRDMULH by name, which saturate only where both lanes
+  are the least, Rn and Rm one register of least lanes (Q12, 16-bit lanes of 0x8000; Q15, lane 0 0x80000000), idx 0, which random
+  fields never meet; each register shift with Rm Q30, set by the line (fmov of its halves, X28 loaded again), to the counts past the
+  width either way, −128, −W, W and 127, in four rotations so that a scalar's lane meets each, and the 64-bit ones also to 33 and −40
+  (Rn Q30 too: lane 0 33 or 0x5a5a5a5a5a5a5ad8, its count −40), which no other line holds. Planted, each is found: the doubling's
+  saturation dropped (`q-dm` 0), the rounding bit dropped from SQRSHRN, and a count of 127 taken for a right shift (found by the Q30
+  lines alone), and a count of 32 to 63 taken as past the width, left (`lt c 64` as 32) and right (`lt (256 − c) 64` as 32), by the
+  33 and −40 lines alone.
+- **A fault of the decoder** that the rows found: a narrowing shift by immediate (SHRN, RSHRN, SQSHRN, SQRSHRN, SQSHRUN, SQRSHRUN, UQSHRN,
+  UQRSHRN, 48 records, `vecshiftR16Narrow` and its two) was read N/2 too great: immh's top bit, fixed 1 in the record, is the operand's
+  (LLVM's DecodeVecShiftR<N>ImmNarrow ORs it in), now `operand-bits`'; the outside answer (llvm-mc's and gas's words) and the sweep of
+  the operands LLVM decodes by a method of their own: §42.1.
+- **The meaning judge** (§47.3) judges the 168 too: its draw of a narrowing shift's count (1 to the result's width), and in a directed
+  state a saturating record's vector cells (whatever its operands name, B to Q) take lanes at their edges, one pattern a 64-bit half
+  repeats (0, all ones, the least and the greatest of 8-, 16-, 32- and 64-bit lanes, bytes of 1 and of 64), every read cell the same one
+  in the first 12 states (the doubling's two least lanes), then each shifted one more by 12 states. Random states left 77 corners in 50
+  records unmet; these leave 22, pinned: sqshl's and uqshl's by a register right by 0, which q-shl never asks (its right shift is taken
+  where the count byte is 193 to 255), as USHLv2i64's. On the 168: 0 differ, 0 unjudged. The same lanes meet CMEQv4i32's equal 32-bit
+  lanes, which random halves never gave: its corner was unmet at 43745d0805 too, the step failing there since its row (0fc226614f).
+- **No version raised:** `test/core/dialects.edn`'s `mach` takes its SHA-256 from test/core/mach.edn's operations alone, not from the
+  meaning tables; a record without a row was refused at lifting, so no unit made before holds one of these.
+
+`bin/core-kernel asm-words check` is the fixed seed, 600 lines, no rounds, and two controls on them, run side by
+side, which must be found: QC cleared where no lane saturates (`saturated`'s `or` dropped) and ADD's immediate made a subtraction; 36 s.
 The harness found one fault of ours: a load or store within its width of 2^63 threw Java's overflow (§44.3's runs now hold it).
 
 ## 47. What arm64's instructions do (CRS23 A8)
@@ -34152,6 +34389,48 @@ Numbered from B11, apart from A8's own (B1 to B6 and what A8's floats add).
 | CRS23-A8-B14 | musl's bytes as `.inst` words, the relocated instructions as instructions, linked by Arbace | the object files linked as they are | one source file, as amd64's; the words are checked against the members' but in the relocated fields |
 | CRS23-A8-B15 | the exclusive loop's retry is made by clrex between ldxr and stxr, which makes the processor's stxr fail | contention of two threads | one thread is what the flat dialect runs; a spurious failure on the processor (an interrupt) would add a try, never seen |
 | CRS23-A8-B16 | Q0..Q31 as whole cells of 128 bits, with no B, H, S, D views | the views now | no row reads or writes a part yet; the floats (A8's next) bring them |
+
+#### 47.5.2 The weekly round trip of musl's aarch64 libc.a (libc-arm64-roundtrip-1224)
+
+`bin/core-kernel asm-libc-arm64` (`bin/lib/core/asm-libc`, `arbace.kernel.asm.archive`), the gate's weekly step `core-asm-libc-arm64`,
+holds the library of §42 and of the archive above to a record of its own. The archive comes from Alpine's `musl-dev-1.2.6-r7.apk` for
+aarch64 by its pin (`tools/gcc/gcc-apks.sha256`, `c176c2af...`), taken by `apk-pin.bash` from the store and extracted into the main
+checkout's `.tmp/musl-dev-aarch64`, never fetched by the step. Its `usr/lib/libc.a` is the archive of §42 (SHA-256 `5fcac2cb0745...`).
+Each member goes through the same round trip as `asm judge`: read into its code sections, lowered to a unit of the machine dialect,
+printed, read again, lifted, encoded again and compared section by section. A code section that other sections' relocations name
+(its `:refs`, which `difference` leaves out) also has those compared with its round trip's: 172 sections, 570 refs. Each member is
+then held to its row of `test/core/kernel/asm-libc-arm64.tsv`: its SHA-256, code sections, instructions and relocations, in the
+archive's order, with a name the archive gives twice written `NAME#2`. The totals are held to the record's `# total` line.
+
+Of the 3,190 code sections, 1,337 are empty, and 32 members have no code byte at all. Each of those members still has a code
+section, so none fails as a member of no code section. Their rows count their sections and nothing else.
+
+These fail by name:
+- an archive of no member;
+- a member that is no ELF file, or no ELF64 little-endian one, or of an e_machine other than the crop's (183 for arm64);
+- a section past the file's end (arbace.asm.elf would read it padded with zeros);
+- a code section with SHF_COMPRESSED;
+- a member of no code section;
+- a member with no row in the record, and a row with no member in the archive;
+- members in another order than the record's;
+- a total that differs from the record's, and a record with no `# total` line or with two.
+
+The controls run in the same process, ten of them, each failing for its own reason. Nine are on `memcpy.lo`:
+- `unit-text`: its unit's printed text has the first instruction's first register changed. The round trip must find the fault ("lift:
+  .text's bytes ...") while the member's bytes, and so its SHA-256 and its row, are unchanged. With `judge-text` stubbed to answer "no
+  problem", this control fails.
+- `member-sha`: its byte at 64 is changed. The round trip passes those bytes, and the SHA-256 column alone finds the change.
+- `empty`, `not-elf`, `machine` (e_machine 62), `compressed`, `past-end` and `no-code`: each fault above, put in.
+- `two-totals`: a record with two `# total` lines.
+
+The tenth, `refs`, is on the first section with `:refs` (`aio.lo`'s `.text.io_thread_func`): its unit's first ref (`:at`) is moved by 4
+bytes in the printed text. Only the comparison of refs finds this.
+
+The controls' member is fixed in `bin/lib/core/asm-libc`; no variable outside the key chooses it.
+
+arm64's sections are judged by Arbace's own tools alone, so the step is stage 0's on either host (built as recommended, not ruled by
+the user). **Measured** 2026-12-24 on the VM (arm64), stage 0, under heavy-lock, GOMAXPROCS=4: 1,350 members, 3,190 code sections,
+84,192 instructions, 10,052 relocations, 0 bytes undecoded, 0 failing, 10 of 10 controls ok, 2 min 39 s (heavy-lock's wait for a slot included) and 1.1 GiB. These are §42's figures and the archive's of §47.5.
 
 ### 47.6 The floats
 
@@ -35035,7 +35314,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-box` | a boolean, char, byte or short handed to a reference as the stack's Integer (no box of its own) | boxes | `java.lang.Integer` |
 | `jvm-int-label` | typeSwitch's int label matched by an Integer equal alone | int-labels | `1,1,1,2,1,1,0,1,1,` |
 | `klass:pkg-private` | javaklass's selection: a package-private method overridden from any package | pkg-private | `B.pk,C.pk,B.pk,Q.pk,P.pk,B.pk,C.pk,B.pk,` |
-| `jvm-link` | the linkage checks of a call's and a field's instruction left out | linkage | `Ms.f,Mi.g,Mp.h` |
+| `jvm-link` | the linkage checks of a call's and a field's instruction left out | linkage | `core-refused: not-found: arbace.lang.ExceptionInfo: corejrt: no field Mf.nostatic` (since ef40019b06 a lookup the core does not find is a refusal; the program's results, `Ms.f,Mi.g,Mp.h`, before) |
 | `klass:conflict` | javaklass: conflicting defaults not noted (one of them called) | linkage | `MI1.m,MI1.m` |
 | `klass:forname` | javaklass: no initialization for Class.forName | forname | `\|C` |
 | `jvm-lambda-cast` | a lambda's SAM argument not cast to the instantiated type | lambda-cast | `body,body,bodyI,bodyI` |
@@ -35067,7 +35346,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|4\|2\|3,` |
 | `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
-| `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§52, class-diff's fault 1) | linkage-edges | `,arbace.lang.ExceptionInfo,` |
+| `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§52, class-diff's fault 1) | linkage-edges | `core-refused: not-found: arbace.lang.ExceptionInfo: Class not found: Le$Nope` (`,arbace.lang.ExceptionInfo,` before ef40019b06) |
 | `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version and of any flags (§52, the silent limits' C1, a51b's F2) | class-attrs | `false,false,false,false,false,true,true,true,true,true,` |
 | `jvm-condy-meaning` | ConstantBootstraps' nullConstant, primitiveClass and getStaticFinal by the bootstrap's own call, which stage 0's world lacks (§52.7, D1) | bootstrap-meanings | `NoClassDefFoundError` |
 | `jvm-concat-count` | makeConcatWithConstants' constants not counted at link (§52.7, D2) | bootstrap-meanings | `x5,x5,` |
@@ -35472,8 +35751,9 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   the objects, or refused the whole program ("a class extending Lsi is not in the Go build"). Rows finalSuper, finalOverride,
   ifaceSuper, classIface; control `jvm-load-link` (the program's refusal: the control masks the other three rows). finalOverride's
   row calls `Lob.m`, not HotSpot's run's `Loa.m` on an Lob, whose verification loaded Lob and failed the runner (the JVMS lets a
-  verifier load early; the lowering loads at the instruction): its line by reading until asked again. Not checked: a superclass
-  or interface the class may not access, a circularity.
+  verifier load early; the lowering loads at the instruction): its line, asked again, java 26's (queue 442f8ef0b6:
+  every line of silent-defaults the expected one). Not checked: a superclass or interface the class may
+  not access, a circularity.
 - **the judges' own two** (program `silent-runner`, sil-runner.ae: silent-defaults' rows cvBool to objectMethodsNames alone, on
   classes Rn and Ro). The JVM crop's runner read a boolean's ConstantValue 2 as true (arbace/lang/Bytecode.ae's `constantAs`)
   and indexed toString's names by its getters (arbace/lang/BytecodeCode.ae's `resolveIndy`, an ArrayIndexOutOfBoundsException);
@@ -35487,6 +35767,253 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   constant-kind checks, which its line of silent-defaults showed missing before the load-time rows (pkgMethod=Q.m and the like);
   since them both judges fail silent-defaults whole (the runner defines every class first, "class Lfb cannot inherit from final
   class Lfa"; b2j's compile "Cannot extend final class Lfa"), where HotSpot fails each at its instruction.
+- **a handler's catch type absent** (a80665d's J2 on jvm-silent-1224; program `silent-review`, sil-review.ae): the verifier
+  loads each catch type at the class's linking (JVMS 4.10.1.6, 4.10.1.9; HotSpot's check_code.c:1663), so a class whose
+  handler names a class no class path holds fails its linking with NoClassDefFoundError naming it, at each instruction
+  initializing the class, again at each (`catch-types`, `catch-error`, in `link-error` after the loading's checks; the class's
+  stub defined: below). The core leaked corejrt's "Class not found" (arbace.lang.ExceptionInfo) at the throw. Row catchNope
+  (HotSpot's line, queue fefe28a5d7); control `jvm-catch-absent`. Not ordered against the verifier's other checks.
+- **an absent array class's name** (a80665d's J1 on jvm-silent-1224): multianewarray of `[[LNope;`, anewarray, checkcast and ldc
+  of `[LNope;` named the element alone (`absent!`'s element name, `rt-class`'s recursion). HotSpot names the class the
+  constant names (systemDictionary.cpp's resolve_or_fail passes the name asked for): NoClassDefFoundError: `[[LNope;` and
+  `[LNope;` (`constant-name`; `rt-class` names an array descriptor's whole, its cause the element's ClassNotFoundException).
+  Rows multiNope, anewArrNope, arrCastNope, arrLdcNope (program `silent-review`, HotSpot's lines, queue fefe28a5d7); control
+  `jvm-array-name`.
+  b2j named the four arrays by their element alone (arbace/jvm/b2j/code.ae's `ncdfe-name`); it now names an array whose
+  element is the missing class whole, the loader's other class kept where the element's supertype is the one missing.
+  `silent-review` is judged on b2j's route (`:b2j`); control `b2j-array-name`. The JVM crop's runner's line, not cured: it
+  links Wc when it defines the program's classes, so the program fails whole ("error: NoClassDefFoundError: Nope"), where
+  HotSpot fails at each call.
+- **the format checks at the load** (program `silent-formats`, sil-formats.ae): `load-classes!` ran no format check, so a class
+  file a loader refuses was lowered as it came: flags 0x411 gave InstantiationError, a String ConstantValue on an int field
+  failed the whole program (javaklass's ClassCastException), a method declared twice ran its last. Each class file now passes
+  repr/jvm/checks at :link (`format-error`: JVMS 4.8 and 5.3.5's ClassFormatError, UnsupportedClassVersionError and
+  NoClassDefFoundError, the verifier's format checks' VerifyError, all in HotSpot's texts, arbace.repr.jvm.checks' table), and
+  a class that fails is never lowered, its error thrown at each instruction resolving it (`load-error`'s first step, before
+  the loading's linkage checks). Rows badFlags, cvType, dupMethod (HotSpot's lines, queue 516af5b137, the classes renamed);
+  control `jvm-format` (the program's whole failure).
+- **invokeinterface's count and fourth byte, invokedynamic's third and fourth** (verifier.cpp:2633-2655, at the type checking
+  of the instruction): `invoke-operand-error`, at the class's linking after its catch types (before them below version 50,
+  below), VerifyError with HotSpot's Exception Details (ErrorContext::details: the Location, the Reason, the Bytecode in
+  outputStream::print_data's hex dump, the Exception Handler Table); a method with a StackMapTable is refused by name, its
+  details printing the frames, which the lowering does not (`[:refuse WHY]`, an UnsupportedOperationException at each
+  instruction initializing the class). The type checking before the instruction is not made: a method failing one of its
+  checks first gets this error in its place. Rows iiCount, iiZero; control `jvm-invoke-operands`.
+- **what an instruction loads, links and decodes** (a80665d's second review, on jvm-silent-3-1224; program `silent-loads`,
+  sil-loads.ae, its probe Ry's rows HotSpot's lines, queue 893ffd077c, -Xint equal, the classes renamed Y to U):
+  - *loading against linking* (J4b). HotSpot's resolution of a class constant loads it (systemDictionary.cpp's
+    resolve_or_fail) and links it only where it initializes it (linkResolver.cpp's initialize: new, getstatic, putstatic,
+    invokestatic, reflection). So the format's, the superclass's and the interfaces' errors are loading errors, thrown at every
+    instruction resolving the class (`load-error`), and the catch types' and the instruction operands' checks are linking
+    errors, thrown only where the class is initialized, again at each (`link-error`, `init-op?`). The core threw both at every
+    instruction: anewarray, instanceof and checkcast of Uc (its handler's catch type Nope) gave NoClassDefFoundError where
+    HotSpot gives 2, 0 and the ClassCastException. A class whose linking alone fails is now defined as its stub (`link-stub`:
+    its methods' code throwing the error, never reached), so an instruction that only loads it finds it. Rows anewCatch,
+    instCatch, castCatch, callCatch; control `jvm-load-only`.
+  - *ldc* (J4) loads alone: of a class whose loading fails, its error (Uf extending the final Ufa: the
+    IncompatibleClassChangeError; Udf's flags 0x411: the ClassFormatError); of one whose linking fails, its mirror (Uc, Uv).
+    The core leaked corejrt's "Class not found" for both. Rows ldcCatch, ldcOperand, ldcFinalSuper, ldcFormat, anewFinalSuper,
+    anewFormat; control `jvm-ldc-load`.
+  - *the format before the decode* (J3). `load-classes!` decoded each class symbolically twice, for the enums and for the
+    hierarchy, before its format check, so a class file the checks refuse could throw there (arbace.lang.ExceptionInfo,
+    ArrayIndexOutOfBoundsException, StringIndexOutOfBoundsException) and fail the whole program: of arbace.repr.jvm.mutants'
+    1,342 mutants of test/bytecode's classes, the checks refuse 1,090, and 360 of those threw in that decode (a80665d's count,
+    its 24 kinds). Now the format comes first, a class that fails it has its error alone as its hierarchy entry, and one decode
+    serves the enums, the hierarchy and `invoke-operand-error` (which decoded again before: a80665d's timing on the frozen jar,
+    3.1 of its 3.3 ms a class). A VerifyError of the checks (the verifier's checks before its type checking) is a linking
+    error when the class decodes. Rows new* (one mutant of each of the 24 kinds, HotSpot's lines, queue 3613239bf8;
+    `jvm/bytes`, a fixture's class file as hex); control `jvm-decode-first`.
+  - *the old verifier* (J5): a class file before version 50 is verified by check_code.c, whose words carry no details
+    ("(class: U49, method: go signature: ()Ljava/lang/String;) Inconsistent args_size for invokeinterface", print_CCerror_info's
+    prefix; check_code.c:1368, 1372 and 1383) and which checks the instructions before the exception table, so Uo49's
+    operands fail before its catch type. At version 50 the new verifier's words, its details, and no failover on this error
+    (HotSpot's U50). Rows old49, old50, order49, order52; control `jvm-old-verifier`.
+  - *an absent superclass or superinterface* (J6, older than the range): Us extends Nope, Ui's superinterface is Nope; the
+    core failed the whole program ("Class not found: Nope"), HotSpot throws NoClassDefFoundError: Nope at each instruction
+    resolving them or an array of them (`load-error`; an array class's error its element's). Rows arrMidSuper, arrMidSuper1,
+    castArrIface, castArrIfaceNull; control `jvm-super-absent`.
+  - *the parser's order* (HotSpot's new* lines, queue 3613239bf8; classFileParser.cpp's parse_stream): the constant pool, the
+    flags, this_class and super_class's index (:5600-5634); then each interface's resolution (parse_interfaces, :823, its
+    index checked in the loop); then the fields, the methods and the attributes (:5644-5669); the superclass resolved only
+    after the whole stream (:5756). So an absent interface comes before a fault of a field, a method or an attribute, an absent
+    superclass after it: the mutants of Add (its interface Expr absent) give NoClassDefFoundError: Expr (the fixture's
+    interface renamed Nope: test/bytecode's Expr is program t2's, which the core's run loads beside), Usf (its superclass
+    Nope absent, a field's name index bad) the ClassFormatError. `format-error` gives each check its phase
+    (`pre-interface-checks`: :pre, else :post), and `load-error` puts the resolutions between them; a class whose format
+    fails has its superclass and interfaces read from its header (`header-names`). The exception table's range is the
+    parser's ClassFormatError (:1560's guarantee_property), not the checks' VerifyError (`parser-checks`). The core gave the
+    format's error first, and the range's VerifyError. Rows newFieldNameClass, newInnerClassUtf8, newBootstrapUtf8,
+    newHandlerPastEnd, newSuperField; control `jvm-format-order`.
+  - *the cost* (a80665d's count at 14e048ccd3 over test/jvm/corpora.edn's five corpora on the host: the frozen jar's 5,781
+    classes, java-jls' 230, javac-samples-java's 63, javac-samples-module's 3, bytecode-check's 24): 6,101 classes, none
+    refused by `format-error` or `invoke-operand-error`, the checks about 9 s a thousand classes (5.6 ms a class for the
+    format, 3.3 for the second decode and the operands' check, against the hierarchy step's own 12.9: about 35% more), of which
+    the shared decode saves the second decode's 3.1 ms.
+  - *the third review* (a80665d's K1 to K7 on 53912664de; HotSpot's lines, queues 2b8b591f2e and 649bd509c4, the probes'
+    names kept; rows superNew to newUlx):
+    - K1, *the class initialized*: get/putstatic initialize the field's declaring class (linkResolver.cpp:1075-1082,
+      sel_klass), invokestatic the method's holder (:1114-1120), not the class named (`init-error`, over `field-resolved` and
+      `method-decl`). Cinh extends the fine Sok, so "Sok.sm" and 7; the core gave the NoClassDefFoundError of Cinh's linking.
+      Rows inhStatic, inhField; control `jvm-init-holder`. A static field of a fine interface read through a failing class
+      takes the same road (the fourth look's ifaceField).
+    - K2 and K3, *reflection*: Class.forName lowered to `jvm-for-name`. A class whose loading failed throws that error,
+      with or without initialize; HotSpot's Yf3 gives the IncompatibleClassChangeError where the core gave
+      ClassNotFoundException. A class whose linking failed, asked to initialize, throws its linking's error each time; Yc2
+      gives NoClassDefFoundError: Nope where the core gave the class. The members' lists and lookups of java.lang.Class
+      (`reflect-linking`) link the class first (`jvm-class-link`; jvm.cpp:1679 and :1581); the core gave the stub's 2. Rows
+      forNameInit, forNameNoInit, forNameLoad, forNameLoadNoInit, declMethods; control `jvm-reflect-link`. The errors come
+      from `class-errors`, which load-classes! fills.
+    - K4, *a refusal's stub*: a linking error refused by name (`invoke-operand-error`'s, with a StackMapTable) made its stub
+      throw a class named by a keyword, which failed the whole program. The stub now refuses at run time (below), and the
+      ldc gives the class. Control `jvm-refuse-stub`.
+    - K5, *the locals*: :code-locals is the parser's ClassFormatError at the load (classFileParser.cpp:2273, "Arguments can't
+      fit into locals"), added to `parser-checks`. A parser check fails before the class's attributes and the bytes past the
+      end: `parser-first` checks the class again without them (below). The core gave the class at the
+      ldc, then the VerifyError, and "Extra bytes" for Ulx. Rows clLdc, clCall, newUlx.
+    - K6, *the handler*: handler_pc past the code is the parser's own check (classFileParser.cpp:1562, right after the
+      range's), with its own words, "Illegal exception table handler", at every major (`handler-words`). This refutes
+      a80665d's reading of it as the verifier's. Rows hpLdc, hpCall, hp49Call.
+    - K7, *the interfaces*: parse_interfaces (:800-856) checks and resolves each index in turn, and the duplicates after the
+      loop. So :interface-index is no longer :pre. A bad index is the error after the earlier interfaces' resolution
+      (`header-names`' :bad-index, its :interfaces the prefix), and before a duplicate. Rows newUk1 to newUk4; K5 to K7's
+      control is `jvm-format-order`.
+  - *the fourth look* (a80665d's on 71561f07f7, /root/arbace-mac/.tmp/rjs4-pack/; HotSpot's lines in jsil's .tmp/hotspot-g,
+    -Xint equal; the probes' names kept, the runners Yrd and Yre; rows ifaceField to lsLdc, programs silent-refuse and
+    silent-nofield):
+    - *a refusal at run time*: what the lowering refuses by name and a run meets used to throw an
+      UnsupportedOperationException that the program could catch. refU's catch of it printed caught-uoe where HotSpot throws
+      its VerifyError, a silent wrong answer, and the judge counted refuse52 and refuse50, the core's own refusal recorded,
+      as passes.
+      - Its five sites now lower to one run-time call, `jvm-refuse-at-run KIND MSG` (`refusal!`): a stub's
+        (`refusal-member`, which `link-stub` calls), an inaccessible class's, a refused method's (`refused-region`),
+        jvm-class-absent's, and indy-again's.
+      - The call throws `refuse-at-run`'s marker, kept by identity in `refusals`. Every lowered handler passes the marker on
+        before it tests its rows (wrap!'s `jvm-refusal-pass`). The test is by identity alone, so no method of the
+        program's exception is called (a80665d's M4 on 2b9d422658: Exc's getCause was counted once).
+      - *The slot*: a refusal is a fact of the run, not only of the throw (main's word on a80665d's M1 to M3).
+        - `refuse-at-run` puts the first refusal's line, "core.jvm-eval: core-refused: KIND: MSG", in `refusal-slot`. That
+          is one atomic reference for the run, whichever thread meets the refusal.
+        - `refused-run` clears the slot before each entry and reads it after the entry returns or throws. A set slot is the
+          run's result, whatever the program printed, returned or caught. run-fixture gives status 125 and the line,
+          as arbace.kernel.java's refuse-at-run! does; that one ends its process instead, since its programs run one a
+          process.
+        - The slot closes the paths where the marker never reaches the entry: a monitor's check that throws its own
+          IllegalMonitorStateException over it (pMon); a host's code that takes it (FutureTask's run, pFut;
+          CompletableFuture's thenApply, pCf; a dying thread, pThr); and a host's code that gives it to the program (pCfEx,
+          pSup, pUeh, which printed the marker's text).
+        - *Whose run* (a80665d's N1 on d9f76c876f: a thread pLeak left running refused in pAfter's run, which the slot
+          blamed). `begin-run!` sets a fresh token in `run-token`, an InheritableThreadLocal the entry's threads inherit,
+          and `run-current`.
+          - A refusal whose thread carries the run's token is the slot's. One with another run's token, or none, is late
+            (`late-refusals`), with the run under way when it was met, if any. The test of the token and the setting of
+            the slot, and `end-run!`'s retiring of the token and its reading of the slot, hold one lock (`run-lock`;
+            a80665d's race on 3decc5c5b5, read, not observed).
+          - `end-run!` clears the entry's thread's token, so a refusal it meets between runs is late and of no run's,
+            "(none)" (a80665d's note 2 on 937bb04793: the token was kept and the refusal blamed on the program before; a
+            probe's refusal after a4-bools's run, and its mutant, the token kept, "a4-bools").
+          - The run route prints each late refusal after its programs: "late-refusal PROGRAM during RUN: LINE", PROGRAM the
+            run whose token the thread carried (the run that started it), or "(none)", and RUN the run under way, the
+            " during RUN" left out when none was.
+          - The judge blames a late refusal on the program it happened in: RUN when there is one, else PROGRAM. That
+            program is not ok unless it records the kind (`:late`) and, with a RUN, the run that started the thread
+            (`:during PROGRAM`); otherwise the refusal fails by both names (a80665d's P1 on 3decc5c5b5: a worker one run
+            kept in a static, given its task by another run, refused in the other's work, which passed; unflagged, the
+            failure named the run that had started the worker). A recorded one is a non-pass of the refused class, stale
+            when it no longer comes. The run that started the thread is not blamed: its own work gave its result.
+          - `end-run!` first waits for the non-daemon threads the run started, as the JVM waits for them before it exits.
+            Those are the host's live threads, which stage 0 lists through its root group's enumerate, less those alive at
+            the run's start. A thread still alive past 10 s (`thread-wait-ms`) fails the run with its name.
+          - The run route waits, after its last program and before it reads `late-refusals`, for the threads its programs
+            started, daemons too, within 1 s (`route-wait`, `route-wait-ms`). a80665d's P2 on 3decc5c5b5: the route read
+            them at once, and a refusal after the last program was dropped.
+          - Each thread still alive past the wait is named with its run: "left-over thread PROGRAM: NAME".
+            PROGRAM is the run at whose end the thread was first seen alive (`thread-owners`, kept by `end-run!`), or
+            "(none)". Its later refusals go unread, so the judge fails it by that name, unless the program records one
+            (`:leaves`): a non-pass of the refused class, stale when no thread is left over. a80665d's G1 on d578b9eee3:
+            a thread that refused past the wait passed, the left-over thread a note alone. A thread one run's leftover
+            starts during a later run is that later run's (a80665d's note 1 on 937bb04793, a known edge: hidden under that
+            run's `:leaves` if it records one, else failed under its name, not the starter's; no row has it, silent-leaves the
+            only `:leaves` program and the last). Owning a thread by its starter's token would close it, but the host gives no
+            way to read another thread's InheritableThreadLocal, nor the child at `childValue`.
+          - Programs silent-leak, silent-after, silent-async and silent-after-2 run Yvz's pLeak, pAfter, pAsync and pAfter
+            in that order in one process. pLeak is refused under its own name (`:refused`) and pAfter gives "after" both
+            times.
+          - pAsync's refusal is a common-pool worker's, a daemon, 400 ms after its entry. On stage 0 the worker is a plain
+            thread that inherits the token of the run that started it, and the refusal comes during silent-after-2's run
+            (its 1500 ms), so it is "late-refusal silent-async during silent-after-2", and silent-after-2 records it (`:late
+            "class"`, `:during "silent-async"`). silent-async's result "async" is its own, a pass.
+          - Programs silent-worker-mk, silent-worker-use, silent-worker-use-2 and silent-worker-mk-2 run sil-worker.ae's
+            rv9 in both orders (Yxw's pMk then pUse; Yxv's pUse then pMk). pMk starts, once, a daemon worker kept in a
+            static over a LinkedBlockingQueue, "mk"; pUse gives it a task that refuses after 50 ms and sleeps 1000 ms,
+            "use".
+            - Worker first: the worker carries silent-worker-mk's token, so the refusal is "of silent-worker-mk during
+              silent-worker-use", which records it (`:late "class"`, `:during "silent-worker-mk"`). At 3decc5c5b5,
+              silent-worker-use passed and the refusal failed under silent-worker-mk's name.
+            - Task first: pUse starts the worker in its own run, so the refusal is its slot's (`:refused "class"`), and
+              pMk gives "mk". The same at 3decc5c5b5: this order is the in-run case kept beside the other.
+          - Program silent-late, the default list's last but silent-leaves, is Yxd's pLate: a daemon thread refuses 400 ms after the entry
+            returns, met in the route's wait, so silent-late records it (`:late "class"`). At 3decc5c5b5 it was dropped,
+            and silent-late failed as stale. A late refusal of a daemon a program leaves is met in whichever run is under
+            way, or in the route's wait after the last program: each such row's place in the list is part of its record.
+          - Program silent-leaves, after silent-late, is Yxe's pLeave: Yxt's shape, its daemon refusing 1500 ms after the
+            entry returns, alive past the route's wait, so "left-over thread silent-leaves", which records it (`:leaves
+            true`). At d578b9eee3 it passed whether it recorded it or not; unrecorded, it now fails by its name. Its line
+            "leaves" is by reading, with no HotSpot run.
+          - The five rows' expected lines are by reading, one JVM a program: "mk" and "use" are the two lines HotSpot printed
+            for rv9's pMk and pUse (a80665d's run), whose code Yxw's and Yxv's entries are, renamed; "late" is pLate's, new
+            here, with no HotSpot run (its daemon ends with the JVM before its 400 ms).
+          - The judge's own control `late refusal`: a late refusal of a program recording none fails by its name, one met
+            during its run by both names, a `:late` program's expected result without its late refusal fails as stale,
+            and so does a `:during` program's.
+          - The judge's own control `left over`: a thread left over by a program recording none fails by its name, and a
+            `:leaves` program's expected result without one fails as stale.
+      - The judge counts the line as a non-pass of its own class, "refused", never equal. It does so only for a program that
+        records the kind (`:refused`); any other refusal fails. A program recording a refusal that no longer refuses fails
+        as stale, even when its result is the expected one (M5); the judge's own control `refused stale` checks that.
+      - Program silent-refuse holds the rows. Its expected lines are HotSpot's: refuseLdc, refuse52 and refuse50 (queue
+        2b8b591f2e), refU (hotspot-g), and refFin (pack h: a finally that logs before it rethrows, the log never printed).
+        Programs silent-refuse-mon, -fut, -cf, -cfex, -sup, -thr and -ueh are each one of a80665d's M entries, refused,
+        with HotSpot's lines (pack i). silent-refuse-cause is pCause, "0", a pass.
+      - Control `jvm-refusal-caught`: the handlers take the marker and the slot stays empty, as before, so refU prints
+        caught-uoe.
+      - The stub's call is `refusal-member`, whose method name `<refuse>` no class file may hold (JVMS 4.2.2).
+      - What the core does not find at run time (corejrt's lookups at a step's first run, the world's `:refused` since main's
+        ef40019b06) is a refusal of kind not-found, the run's slot's: jvm-eval gives arbace.kernel.java's `load-units!` its own
+        `:refused`, since java's ends the process, which all of jvm-eval's programs share. jvm-eval's own checks come first, so
+        only the controls that leave one out meet it: `jvm-link`, `jvm-class-missing`, `jvm-class-absent`, `jvm-catch-absent`,
+        `jvm-ldc-load` and `jvm-load-only` now name the refusal.
+    - *K1's order*: the class named's loading error first. Then the member's resolution errors: no such member, the
+      staticness, the access, and new's InstantiationError (`abstract-class?`). Then the declaring class's linking, none when
+      the holder is the world's (`init-error`).
+      - Rows: worldStatic gives "t", where Cthr's currentThread is Thread's and the core gave Cthr's NoClassDefFoundError.
+        noMethod gives NoSuchMethodError, and newAbs InstantiationError: Yab.
+      - Program silent-nofield holds noField's NoSuchFieldError, host-seed, which the host reads as
+        IncompatibleClassChangeError; Ck is renamed Cnf there.
+      - ifaceField, ifaceFieldBad and worldField are HotSpot's lines, which the core already gave.
+      - Control `jvm-init-holder`, which also gives no InstantiationError.
+    - *K2's boot loader*: Class.forName with a null loader gives ClassNotFoundException for a program class
+      (`program-classes`; HotSpot's boot loader does not see the application's classes). Rows forNameNull,
+      forNameNullNoInit and forNameNullLoad. forNameArr, forNameArrLoad, forNameSub and declArr are HotSpot's lines, which
+      the core already gave.
+    - *K5's order*: a method's parser check (`parser-checks`) comes before a later method's :load fault and before the
+      duplicates. `parser-first` checks the class with its first k methods, for k from one up, and finds the first parser
+      check before a :load one, a duplicate method's aside. This is jvm-eval's order alone: checks.ae's classing is
+      untouched. Rows lmLdc, hmLdc, rmLdc and lsLdc; control `jvm-format-order`.
+    - `class-errors` is not cleared whole at each load. Each load replaces its own classes' entries, because a fixture's
+      classes are loaded once for all its programs (run-core), and one of them may run after another fixture's load.
+  - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode, which is loaded and
+    thrown as a loading error at the ldc (its stub cannot be made). Also a method's parser check against a fault in the
+    same method's flags, name or descriptor: the checks order those first, at :load, as HotSpot does, but no row checks
+    it. A worker that one run started and another run gives a task (a pool's, or one kept in a static) is silent-worker-use's
+    case while the giving run is under way. A task that refuses after the giving run's end, during a third run or in the
+    route's wait, is blamed on that third run, or on the run that started the worker; never on the giver, whose token the
+    worker does not carry (HotSpot's common-pool workers inherit no thread locals). No row checks that, nor the race
+    `run-lock` closes. (A refusal that host code takes without rethrowing, a bootstrap's for one, is the slot's.)
+- **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
+  pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
+  data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
+  of the method's stack (arbace.repr.jvm.infer's, with the program's hierarchy for its join) at each such instruction; not
+  small, left for its own slice. Also a lookupswitch's unsorted keys (the verifier's "Bad lookupswitch instruction").
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
@@ -35524,6 +36051,40 @@ Decisions, built as recommended, not ruled: **CD-1** the oracle is gcc at three 
 generator's; **CD-2** the kept set is text and not seeds, since a change of the generator changes a seed's program; **CD-3** the
 wide run is no step of any tier; **CD-4** an element's address by an index that is no constant below the length is printed by c2r as an
 offset from the first element's, for every such index: whether one can reach the length is not asked.
+
+### 50.1 Random C programs that use the system (crt-diff-1224)
+
+§50's programs make no system call, so crt, which answers for Linux, was asked nothing by them. Three rounds of reading it by hand had found some thirty silent faults.
+
+- **The generator** (`test/core/diff/gen_crt.py`; ours): a seed is 10 to 40 calls over a small state that it tracks (eight descriptors, a few names in the program's own directory,
+  four mappings, signal actions and masks, children, threads), wrong arguments on purpose, each call's result, errno's name and bytes printed, never an address, a time, an id or an
+  inode's number. Families: files, paths, fds, pipes, maps, signals, procs, threads, mix (seed S is family S modulo 9); `absent`, by its name alone, draws the calls that crt has not. `--check N`: no
+  two seeds share six steps in a row.
+- **What it never does**, since gcc's program runs as root on the host: a path with `..` or from `/`, a call that changes a mode or an owner, makes a device or mounts, a signal to another
+  process, a `close`, `dup2` or `fcntl` of 0 to 2, a size between 1 MiB and what no file can have, a wait that nothing ends. `test/core/diff/crt_lawful.py` holds the text to lists of what may stand in it, calls, names, paths and
+  descriptors, before it is compiled: what the generator learns is refused until it is written there. A program starts in a directory made for it, which it asks for, without the harness's descriptors, under limits and a timeout.
+- **The run, by hand** (`bin/core-kernel crt-diff --seeds LO-HI --roads ci,eval,native,aot`; `--again`: the same programs after a change of crt alone): gcc 15.2.0's static musl program is run twice,
+  one that differs from itself is dropped and counted, more than one in ten a failure. A run is judged by the first line that differs: a named limit (`test/core/diff/crt-known.tsv`, its name and where the
+  SPEC says it) or a difference. What follows a named limit's line and standard error are not compared. A timeout, a lost row and a
+  road that refuses more than one program in ten fail. `--controls` proves the judge (an answer changed, a program stopped, a road that refuses all or most) and the lists (some forty texts that must be refused).
+- **What it found**: doc/c/SPEC.md §12.1, "What random programs found"; 127 of the first 200 seeds differed, in some twenty ways, of which five answered in silence.
+- **On arm64** (crt-diff-arm64-1224): the programs are another host's (`CRTDIFF_C_FROM=DIR`, gen_crt.py's files as the driver names them, each
+  holding its id's seeds and its hash in DIR/lawful.sha256, which the driver writes for the files `crt_lawful.py` let through; there the list
+  alone holds them, its lines of `crt_lawful.py` and gen_crt.py the checkout's own, and no python3 is called even where one is installed:
+  `--controls` put a failing one first on PATH, never reached), gcc's the pinned aarch64 gcc 15.2.0's on the host's kernel. ci models x86-64's Linux on every host
+  (its sysroot is musl's x86_64, crt's numbers x86-64's: `go/arbace/crt/syscall.ae`, queue 309), so where the two machines' Linux differ by
+  design the driver names it once, never a seed at a time:
+  - F_GETFL's flags: O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE have other bits on aarch64; both sides' lines of F_GETFL are read by
+    name, each in its own machine's numbers (`abi_view`), so that a wrong access mode or a lost O_APPEND still differs (`--controls`: append).
+  - The user space's top: x86-64's ends at 2^47 and aarch64's at 2^48, so a mapping asked at or past 2^47 that aarch64 gives and ours refuses
+    is the class `user-space-top` (`test/core/diff/crt-known.tsv`, by its cause); an answer below 2^47 still differs (`--controls`: below).
+  - MAP_32BIT, x86-64's alone: gcc's aarch64 program is given x86-64's 0x40, a bit aarch64's kernel takes as none, and no line prints an address.
+  - PROT_BTI and PROT_MTE, aarch64's alone: the generator's wrong prot 0x10 is PROT_BTI there, which aarch64's kernel takes and x86-64's refuses,
+    so an mprotect of 0x10 or 0x20 that gcc's program is given and ours refuses is the class `prot-bti-mte`; an ordinary prot's answer still
+    differs (`--controls`: prot).
+  - What else the programs print is the same on both: struct stat's mode, size and links as numbers, errno's names, signals' numbers.
+  - Found there, the generator's: a spawned child that found its pipe empty printed "would wait", a line that raced its parent's report of the
+    spawn (seeds 15 and 150; gcc's own program put the child's first 24 times in 30, ours never). A child prints nothing now; its status says it.
 
 ## 51. Random C++ programs over the core's roads (cpp-diff-1223)
 
@@ -35576,10 +36137,21 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   An explicit specialization's literal is found as written, `K<5l>`, `K<0xAlu>`, `K<unsigned(3)>` (`nttp-literal-specializations.cpp`).
 - **A pack's name inside an expansion around it is one element** (`T` in `f(box<T>...)`), at any place of an argument list, and a
   fold-expression is evaluated in a template argument (`eif_t<(same<T, U> && ...), int>`; `pack-elements-and-folds.cpp`).
+- **A pointer to member keeps its class, its qualifiers and its null** (cpp-diff-5-1224): `R C::*`, `R (C::*)(X...) const` and `&` or `&&` are patterns of their
+  own, `decltype(&K::f)` too; `&D::b` of an inherited b is a `B::*`, [expr.unary.op]/3 (`member-pointer-classes.cpp`, `member-pointer-decltype.cpp`). `int K::*p = &K::n;`
+  is a static object's constant. A null pointer to data member is -1, so what is zero-initialized
+  is not all zero bits: `S s;` of static storage, `S s = {1};`, `new S()` and `DP a[3] = {0}` had compared unequal to null (`member-pointer-zero.cpp`,
+  `member-pointer-zero-classes.cpp`). Of a virtual base's member g++ 15.2 leaves 0 there; clang++ and we write -1.
+- **A constant expression reads constexpr arrays, objects and pointers** (cpp-diff-5-1224), a function's own too: `f<k[2]>()`, `int a[s.g()]`, `constexpr int n = sum(k, k + 3);`
+  (`constant-tables.cpp`). The objects are read alone: an evaluation that writes one, or reads a mutable member of it, is no constant (`constant-objects-kept.cpp`). The rule is asked where the language demands a constant, not where code that runs would be folded. An argument or a bound that calls a
+  function template is evaluated from its expression, `int a[sq(3)]`.
+- **A pack before other parameters** takes every explicit argument, the rest deduced: `cnt<Ts...>(x)` of `template <class... Ts, class T> int cnt(T &&)`, <variant>'s cast
+  (`pack-patterns.cpp`; two patterns that share a pack, `pack-common-parameters.cpp`).
+- **An array new's initializer** gives the bound left out, `new int[]{1, 2}`; `new int[3](1, 2)` and `new char[8]("abc")` had made zeros (`new-array-init.cpp`). With a
+  bound known when the program runs, `new char[n]("abc")`, g++ 15.2 makes zeros; clang++, the text ([dcl.init.string]) and we copy the string.
 
-Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
-constexpr object of a class read as a constant; a goto out of a scope with destructors; a template argument of class type that
-holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a goto out of a scope with destructors; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; a parameter pack of an outer pack's types, `template <T... V>` of a class template's T; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
@@ -35602,9 +36174,8 @@ that captures. False though valid: `?:` of an object that converts to a pointer 
 literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
 `decltype((f))` of a function f is a pointer's type, not a reference's.
 
-Silent in any program, for the next branch: `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a
-partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, which does not
-judge who asks: it says yes to any private member.
+Silent in any program, for the next branch: a partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a
+closure's or a local class's body, which does not judge who asks: it says yes to any private member.
 
 **Members that differ in their requires-clauses alone** (cpp-diff-4-1224) are functions of their own: a call takes the more constrained
 ([over.match.best.general]/2.6), its name the one clang 23 gives, and a definition outside the class is the member's whose clause it repeats; one whose
@@ -35668,12 +36239,11 @@ non-author's cases, g++'s and clang's answers alike). **Left for a follow-up:** 
 failure in a requirement but not yet in a signature's substitution: `decltype(p + 1, 1)` of `void (*)()` picks that overload,
 where g++ discards it (r22's line 24, kept as a comment).
 
-**Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
-and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
-thirteen calls that g++ and clang++ resolve alike, the checker still gets five wrong and the generator none: a member's pointer converted to the nearer
-of two derived classes, two references to pointers that differ in qualifiers (both of `f(int *&&)` beside `f(const int *&&)` and of `const int
-*const *const &` beside `int *const *const &`), refused as ambiguous; a pointer to a const array taken by `void *`; and a pointer to volatile
-taken by `int *`, then refused. One rule for both is a later branch's, with the checker's records renewed.
+**One rule ranks pointers' conversions** (cpp-arrays-picks-1224), the code generator's: by the types they reach (`:qt` in `better-ics?`: any
+level, references and pointers to members too), and no conversion takes a pointee's `volatile` or makes a `void *` of a pointer to function.
+The checker had kept a narrower rule, so that its records stayed as they were, and erred on ten of fifty calls that g++ and clang++ resolve
+alike; the fifty are test/cpp/selftest/concepts/r30-pointer-overloads.C. Not judged, said by name: a requirement that calls an object
+whose one `operator()` takes another pointer type.
 
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second
@@ -35701,6 +36271,28 @@ generator refuses `extern "C" int cz;` there, as both compilers do (extern-local
 case: after `int a[3];`, the block's `extern int a[];` takes the namespace's declaration with its bound, so the code generator
 accepts `sizeof(a)`. g++ and clang++ keep the block's own type `int[]` and refuse it. No value read through it differs. The
 checker refuses it, as they do.
+
+**An integer literal alone is a null pointer constant** (cpp-null-const-1224). Since C++11 ([conv.ptr]/1, CWG 903) a constant
+variable's zero, `constexpr int N = 0`, and a non-type template parameter's of any type are plain values, in the code generator
+as in the checker: `f(N)` and `f(M)` of `f(int *)` beside `f(...)` take `f(...)`, and `requires (T p) { p == N; }` is unsatisfied
+for `int *`, where the generated code had taken `f(int *)` for `t<0>()` and found the requirement satisfied, without a word.
+An integer template parameter's zero still converts to a pointer where nothing better is viable, as g++ 15.2 converts it: `int
+*q = M;`, `return M;`, `p = M;`, `g(M)` of a `g(int *)` alone, a mem-initializer, a default member initializer and a default
+argument `= M` of `u<0>`. It ranks behind the ellipsis, so `f(M)` beside `f(...)` still calls `f(...)`, as g++ does, and `p == M`
+is refused as g++ refuses it. clang++ 23 refuses every such conversion; ours is g++'s, the crop's judge, which the base had been
+before this branch (rows silent/null-const-tparam-only.cpp, concepts/r26-null-const-tparam.C). The same holds in a requirement
+and in a deduction's substitution: `requires { f(M); }`, `p = M`, `c ? p : M`, `T(M)`, a trailing `decltype(f(M))` and a partial
+specialization on `decltype(g<int *>(M))` are well-formed, as g++ has them (silent/null-const-tparam-subst.cpp). Two shapes stay
+louder than g++, refused where it takes them: `decltype(nullptr) q = M;`, and `f(M, 1)` of `f(int *, int)` beside `f(long, ...)`,
+ambiguous to us, where to g++ a function that needs this conversion is viable only when no other is. Of `template <auto A>` with 0,
+and of `int()`, `f(A)` and `f(int())` beside `f(...)` call `f(...)`, as the standard and clang++ have it; g++ 15.2 calls
+`f(int *)` for both. Before C++11 a null pointer constant is any integral constant expression of value zero ([conv.ptr]/1 of
+C++03): `int *p = 1 - 1;` is taken, and `f(zero)` of `static const int zero = 0` and `f(T::z)` call `f(int *)` beside
+`f(...)`, as g++ -std=c++98 does, where the checker had refused the first and both modes had taken `f(...)`
+(concepts/r28-null-const-cxx98.C). A namespace-scope or static member variable in a dependent decltype is mangled `L
+<mangled-name> E` (`-> decltype(p + N, 1)`: `L_ZL1NE`, g++'s and clang++'s names alike), refused before. A linkage
+specification at block scope is refused in both modes ([dcl.link]; GCC's "expected unqualified-id before string constant",
+concepts/r29-linkage-block.C), where the checker had taken it.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
@@ -35763,20 +36355,41 @@ now (`noexcept(h(new int))`, functions' and lambdas' alike). An operand that can
 lambda-noexcept-member (1 0 | 1 0), lambda-noexcept-body (1 1 | 1 1: a body analyzed while the operand is, a generic
 lambda's specialization made for `noexcept(g(1))` and called after, is no part of it, review N2d) and
 lambda-noexcept-concept (1 1 | 1: nor a concept's satisfaction cached then, N2e; the strictness is the operand's own
-nodes', `*nx-strict*`'s docstring names the caches it cannot reach). Open, a call through
-a pointer or a reference to a function (reviews N2b and N2c; built as recommended, not ruled by the user): the code
-generator's function types carry no noexcept, so plain noexcept(e) counts every such call non-throwing, as at this
-branch's parent (`noexcept(gp())` of `void (*gp)()` 1 where
-the standard gives 0), and a lambda-declarator's operand counts it potentially-throwing (`noexcept(noexcept(fp()))` of
-`void (*fp)() noexcept` 0 where the standard gives 1, the parent's answer); neither specializations (`t(fp)` then
-`t(gp)`), the library's traits (`is_nothrow_invocable_v`, `noexcept(declval<F>()())`, `add_pointer_t`), a conditional's
-composite pointer type ([expr.cond]/7) nor a noexcept-specifier with a non-literal operand (`noexcept(sizeof(int) ==
-4)`, `noexcept(B)` of an alias template's `FB<true>`) tell the two types apart, nor, in a lambda-declarator,
-`std::is_nothrow_invocable_v<NxF>` of `using NxF = void (*)() noexcept(noexcept(gp()))`: true where the standard gives
-false (the parent's false only its lambdas', none noexcept with an operand). A mark in the type's metadata (N2b) was
-tried and withdrawn: the code generator's noexcept and plain function types are equal maps, so the first made lent its
-mark to the other. The cure, noexcept in the function type's value with the function pointer conversion, the composite
-pointer type, the specializations' keys and `Do` in the mangling, is cpp-noexcept-type-1224's. Limits: an operand with
+nodes', `*nx-strict*`'s docstring names the caches it cannot reach). A call through a pointer or a reference to a
+function was left open there (reviews N2b and N2c): the code generator's function types carried no noexcept, and a mark
+in the type's metadata (N2b) was tried and withdrawn, the noexcept and plain function types being equal maps.
+
+**Noexcept is part of a function type's value in the code generator since C++17** (cpp-noexcept-type-1224; built as
+recommended, not ruled by the user; [except.spec]/1 with [dcl.fct]/1, P0012R1). resolve-type-form gives a function type
+`:nx` for `noexcept`, `noexcept(true)`, `throw()` and an operand that evaluates true (`noexcept(sizeof(int) == 4)`,
+`noexcept(B)` of an alias template's `FB<true>`, `noexcept(noexcept(gp()))`). An operand naming a non-type template
+parameter is kept as that parameter, `{:k :tparam-v}`; any other instantiation-dependent operand is kept as an expression,
+`{:k :texpr :o :noexcept}`. A call through a pointer or a reference to a function is potentially-throwing unless the
+function type it reaches is noexcept ([except.spec]/6), in plain noexcept(e) and in a lambda-declarator's operand alike:
+`noexcept(gp())` of `void (*gp)()` is 0 and `noexcept(fp())` of `void (*fp)() noexcept` is 1. N2e's strict rule is
+withdrawn. The function pointer conversion ([conv.fctptr]) is an Exact Match, ordered after the identity
+([over.ics.rank]/3.2.1). This holds for a function's name, for `&o` of an overload set and for a pointer variable. The
+composite pointer type of `==` drops noexcept ([expr.type]/4.4), and no implicit conversion adds it: g++'s "invalid
+conversion from 'void (*)()' to 'void (*)() noexcept'". A noexcept lambda converts to a pointer to noexcept function
+(`cvPDoFvvE`). The specializations of a template for the two types are two. A partial specialization over
+`R (C::*)(A...) noexcept(NX)` or `R (*)(A...) noexcept(NX)` deduces NX ([temp.deduct.type]/8). `decltype(&S::f)` of one
+member function is its pointer to member's type, which had been an overload set's, so that no such partial
+specialization matched. One function's name converts to a class by a converting constructor ([over.ics.user]): `hh(h)`
+of `H(int (*)(int))`. The mangling writes `Do` where the function type is a parameter, a template argument, a pointee, a
+typeid's or a return type. It never writes it in an entity's own encoding: `void f() noexcept` is `_Z1fv`, and thunks,
+vtables and local entities' prefixes follow the same rule. A template parameter's operand mangles `DO <expression> E`
+(`_Z1kILb0EEiPDOT_EFvvE`, as g++ 15.2 writes it); any other dependent operand is refused by name, never written `Do`. The
+type_info of a pointer to noexcept function has `__noexcept_mask` (64) and the pointee's type_info of the function type
+without noexcept, `_ZTIPDoFvvE` over `_ZTIFvvE`, one text with cpp-headers-3-1224's pointers to members. Two declarations of
+one namespace-scope function whose noexcept differs are refused with g++'s "declaration of 'void f() noexcept' has a
+different exception specifier", unless the first is a system header's (a pedwarn there). `throw()` and `noexcept` agree,
+and extern "C" changes nothing. The rows: noexcept-indirect-calls, noexcept-function-types (cpp-headers-3-1224's, about
+50 expressions) and noexcept-type-{specializations, operands, traits, conditional, alias-lambda, abi, no-reverse,
+own-names, deduce-bool, dependent, dependent-expr, redecl, ptr-overloads}. The checker's rules are unchanged, and so are
+its spellings (gcc-type-str writes noexcept for the code generator alone). Limits: the redeclaration rule applies to
+namespace-scope functions at C++17 and later, not to members; a dependent operand other than a template parameter is
+refused, no `DO <expression> E` written for it; a closure type's local name is clang's `$_0`, where g++ writes `UlvE_`, as
+before. Further limits: an operand with
 `->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument that
 calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a requires-clause,
 `[](auto x) -> int requires (...)`, refused "no operator()"; and a requires-expression or a concept-id in a
@@ -35892,7 +36505,10 @@ eleven, 14 in all, and the intervals' own control follows it (`undone`, §55.2).
 of A10's (test/core/kernel/class-diff-planted.edn) runs on its kept program alone, a process each (`ARBACE_CORE_CONTROL` is read
 as the namespaces load), and each row listed must be a fault and none a crash; every family of the kept file has one; and the
 check without a control must fail. Found by round 1's exploration, seeds 0 to 11 of each family under each control that touches
-it:
+it. A row may name a refusal in place of the rows: the program refused whole by that name (invoke and const, run-not-found:
+since main's ef40019b06 what the core does not find at run time is a refusal, and class-diff's core-value runs each program in
+jvm-eval's `refused-run`, the refusal the whole program's, `!!refused run-KIND`; before, rows 0 and 1 were faulty, the marker
+leaving the program as `!java.lang.UnsupportedOperationException`; jvm-silent-3-1224):
 
 | family | control | what it breaks |
 |---|---|---|
@@ -36148,7 +36764,7 @@ CR8's boundary (§20, §36) was held by hand-written programs (cross, duo, trio,
 `bin/core-kernel bound-diff` (bin/lib/core/bound-diff) adds random programs: the generator `arbace.kernel.bounddiff` draws them and
 is their reference, as wasm-diff's generator is for WebAssembly's modules. Scheme, OCaml, JavaScript and Python hand values to
 each other; C is the flat world beside them, as in quartet. Haskell's sides come as `.hs` files, dumped by the oracle tier's GHC
-(bin/lib/core/bound-hs-stg) before they can join (§53.7).
+(bin/lib/core/bound-hs-stg) before they can join (§53.7). The seeds below are of the first drawing (§56.1).
 
 ### 53.1 A program
 
@@ -36682,10 +37298,11 @@ never a missing row or a timeout: `native-loop+regs-share` on ctl-0 holds the lo
 It pins each seed's outcomes (`fd_pins`; a review's findings of 12-23): flatc's translation ran or was refused by its class (`outcome go
 ID ran`), each native image's functions emitted, its operations left to the evaluator as their steps and its functions refused whole
 (`native ROAD ID FNS STEPS REFUSED`: a native road sending its work to the evaluator prints ci's bytes, so the counts are what tells), and
-each plant's catching row (`caught ROAD+NAME ID STATUS SHA`). One such row is held by its length, `caught eval+add-sub int-10 0
-bytes:26214400` (native-windows-1223): with add as sub the program writes 100 times the 256 KiB from its buffer on, its own memory, and
-the digest moved when crt's start-up vector there grew (c-silent-3-1223), which says nothing of the evaluator. Such a line asks for status
-0, an output that is not ci's, and that length; the list's header says when a line may be so marked. A pinned line not made, or a made one not pinned, is a fault of its road;
+each plant's catching row (`caught ROAD+NAME ID STATUS SHA`). A row whose wrong output is the program's own memory may be held by its
+length, `caught ROAD+NAME ID 0 bytes:N` (native-windows-1223; the list's header says when): it asks for status 0, an output that is not
+ci's, and that length. None is today: eval+add-sub on int-10 was, until crt
+answered its writes of a count below 0 with EFAULT (crt-silent-1224) and its output became empty, which tells little; eval+if-swap stands in its
+place (200 bytes, other ones), and the four controls of such a line have none to run on. A pinned line not made, or a made one not pinned, is a fault of its road;
 the run writes the lines it made to its `pins.txt`, to pin again when flatc or the native emitter changes. Then the judge's thirteen
 controls (§54.3), each of which must give a fault, and four of a line held by its length: another length, another status and ci's own
 output, each a fault, and another output of that length, none. FD_TIMEOUT is 5 seconds a run there. At 19a57c1a62 it took 25 to 27 s on the VM at
@@ -36811,7 +37428,7 @@ maps statement I to the position of `stI` among the main class's statement metho
 so a refusal marks the row its statement holds. Nothing landed is changed by it: class-diff's kept programs have no refused row,
 and round 1 ran whole programs. Built as main recommended (2026-12-23), not ruled by the user, the control below failing first.
 
-Two verbs of the judge are new or wider:
+Three verbs of the judge are new or wider (`own-refusal` since jvm-lambda-1224):
 
 - `kept ROOT KEPT WANT DIR [KEPT WANT]...`: several kept files in one run, their references one, each program's outcome held to
   its own file's (a program given in two files is given twice), so that the judge's controls hold what every file brings (a
@@ -36826,6 +37443,18 @@ Two verbs of the judge are new or wider:
   failed first too: with `:no-intervals` keeping the tables under another class (a probe of jvm.ae, `:stack`), the check of
   the family alone passed and this one fails (Cdexc_1 `{:kept ["Cdexc_1 st0(Ljava/lang/StringBuilder;)V stack" ...]}`, each
   program so).
+- `own-refusal`, core-value's own control (jvm-lambda-1224). Since K4 (2b9d422658, a refusal at run time ends the program) a
+  refused statement's method no longer returns to its row's catch: its run
+  refusal ends the run, and core-value read it as the whole program's (`{:refused "run-method"}` since
+  68f7da02dc's refused-run, `{:refused "kept"}` before it), so `undone` was red from K4 on (jvm-lambda-1224's first finding,
+  the --kept run of jvm-silent-3-1224's tree). The cure: a refused method's run refusal names its method after the load's
+  why, ` (CLASS.NAME+DESC)` (jvmeval's refused-region), and core-value takes a run refusal of the kind `method` whose words are a
+  refused statement's of the main class, its method named, as that statement's own: each row its statement's refusal by name,
+  the others `!!refused run-method` (the run's value is gone); any other run refusal, of the same words or not, is the whole
+  program's `!!refused run-KIND`. `own-refusal` is its control, four cases on a stubbed load and run: the statement's own
+  refusal its rows (`!!refused kept|!!refused run-method|`); its words of another class's method, its words with no method
+  named and its words of another kind each the whole program's. Its mutants: the whole program's handling again fails
+  `undone` and the first case; the words alone, no method named, fail the first and the third.
 
 ### 55.3 The kept programs
 
@@ -36949,7 +37578,44 @@ memory of mixed types. LLVM 23.1.5's lli at its pin (`bin/repr-llvm llvm which`)
 Decisions, built as recommended, not ruled by the user: **LD-1** the reference is lli 23.1.5 on arm64; the rows that hold only on
 amd64 (x86_fp80 under x87's own rules) go to the queue a round at a time; **LD-2** the generator predicts and lli confirms, a
 disagreement the generator's; **LD-3** the kept outcomes are the default round's seeds, so a change of the generator, which changes
-the programs behind them, is recorded again with it (`--record`); **LD-4** the run is no step of any tier.
+the programs behind them, is recorded again with it (`--record`; the seeds' second drawing left it as it is, §56.1); **LD-4** the run is
+no step of any tier.
+
+### 56.1 The seeds of the random generators, and what their judges count (gen-seeds-1224)
+
+A round of N seeds says as much as N programs only if the seeds are apart. Clojure's generator (test/core/clojure/cdiff/gen.ae) was
+found with a first state of seed times splitmix64's step: seed S+1 drew seed S's numbers one place on. Every other generator was
+read, and its draws printed. Four were at fault in their seeds, and four more in what they print; all are cured:
+
+| generator | its first drawing | proof |
+|---|---|---|
+| llvm-diff (`arbace.kernel.llvmdiff`) | the seed times the step, then an xor with the family's hash | of the seeds 1 to 400, 264 of int, 61 of vector, 49 of fcmp and 29 of float share a run of draws with an earlier one |
+| bound-diff (`arbace.kernel.bounddiff`) | a 31-bit LCG without its low four bits | a draw of two repeats after 32, of four after 64; a seed's K-th draw is its neighbour's plus one number; every family draws one stream |
+| mlir-diff (`arbace.kernel.mlirdiff`) | the seed mixed, the family not in it | every family draws one stream |
+| passes-shapes (`bin/lib/core/passes-gen`) | a 64-bit LCG from a line of the seed | a seed's K-th draw is its neighbour's plus one number |
+| java-diff, c-diff, mach-diff and cpp-diff | right | their seeds are apart; but values were computed that nothing read (below) |
+
+- **Two drawings.** `arbace.kernel.draw` holds the draws of the first three: splitmix64, its first state the generator's name, the
+  family and the seed, mixed. Kept programs stay as they are: a seed's first drawing is what the generator drew until 2026-12-24, and
+  the kept checks, their records and Haskell's dumps are of it. `--first-drawing` asks for it (`bound-diff`, `llvm-diff`; `mlir-flat
+  diff` by MLIR_FLAT_DRAWING, `passes-gen` by PASSES_GEN_FIRST=1); every other run draws the second. A text of the second drawing says
+  so in its first line. A known fault of llvm-diff-known.tsv names a seed of the first as `first:SEED`.
+- **The check** (`arbace.kernel.draw/check`, each generator's verb `draws`): of 60 seeds of every family, no six draws in a row are
+  another seed's; at no place is a fourth of the draws the neighbour's plus one number; no draw of two, four or eight has a short
+  period. Its control is the first drawing, which must be found at fault, by the kinds named. It runs in `bound-diff --kept`,
+  `mlir-flat diff-check`, `passes-shapes --self-check` and at the start of each `llvm-diff`.
+- **Values nothing read.** A local of Java's programs in three was computed and never read (243 of 815, 20 programs), and in C's two
+  or three a program (1,106 in 400): a road that got it wrong passed. Proof on Java: one unread local's value made one more in each of
+  99 programs; 18 of them ran the line, and none printed a difference. With the sum 16 of 18 do (the two left are doubles). Now C's
+  are given to the checksum where they are named once, or at their block's end when their last mention is a write (287 of 8,596
+  scalars in 800 programs), and Java's are taken into a sum each test prints (`seen N`), with the lines and the trace that the caps
+  cut. C++'s numbers named once are told too (113 in 280 programs), but for `cexpr`'s, whose functions are constexpr.
+- **The floor on what is dropped.** A program its own reference refuses, or on which the references disagree, is judged on no road.
+  More than one in ten dropped fails the run (`bin/lib/core/drop-floor.bash`: c-diff, cpp-diff, java-diff, llvm-diff; rust-diff's
+  judge has the same); its controls are c-diff's and cpp-diff's `drop`, the rust judge's own and judge-audit-test's; a program of
+  go-diff's that Go refuses fails the run by itself. A refusal of a road stays counted by name, with one floor: a road that judged
+  none fails. The floor's first find: cpp-diff's family `inits` lost 7 of its first 20 programs, each one that made an aggregate with
+  bases: the generator gave it inherited constructors, with which it is none. Cured in the generator.
 
 ## 57. Real programs as LLVM IR over the core's roads (llvm-real-1223)
 
@@ -37098,11 +37764,11 @@ Every function is native. What the steps are, read from the census (`flatrun --n
   each), the call's exit by plain-call-op!'s rule; a callee with code is called natively (0 entries, its exits "nested"). In
   complex/add-f32, `fmt_fp`'s 338 call ci's builtin `__ci_fmt_fp`, but `printF32`'s 73 call `neg_nan32`, a function of the unit
   with native code, entered from Go each time: a direct call between two native functions taken as a step (the call's plan, f32's,
-  likely). A gap of the templates, named here and not cured.
+  likely). A gap of the templates, cured since (§60.2).
 - core.call-indirect: calls between two functions of the unit, both native, through a pointer that matched none of the call's
   candidates: `__libc_start_main` to `libc_start_main_stage2` and that one to `main`, `__fwritex` through `f->write`
-  (`__stdout_write`), and in the C++ program two virtual calls of `va2::run` and one of `mp1::run`. A second gap, named and not
-  cured: a call through a pointer between native functions can be a step.
+  (`__stdout_write`), and in the C++ program two virtual calls of `va2::run` and one of `mp1::run`. A second gap, since
+  explained and left (§60.3): a call through a pointer is a step at its target's first entry alone, and native after it.
 - core.return(ret): the returns of the frames Go entered.
 - complex/add-f32's `main`, the list's main of more than 4095 float slots: flat.load 224, flat.store 149 and num.float 73, its far
   float slots' accesses left to the evaluator (the review's F2), kinds of the template set as steps by design.
@@ -37612,5 +38278,5 @@ Loud, but by rustc or a panic: `T a[1];` at a structure's end indexed past its e
 (`trailing-one`); a static `_Bool b = &x;` is 1; an empty case range (`case -1 ... 5` of an unsigned value) is refused by name;
 a compound literal nothing uses is a value, evaluated for its effects (rustc's E0745). The checker refuses a _Bool or an enum as the result of the overflow builtins, as gcc does (test/c/refused/overflow-result.c).
 
-Left: the order of an assignment's place and value (`arr[ix] = fi () + 1`), the builder's (c-assign-order-1224). Built as
+The order of an assignment's place and value (`arr[ix] = fi () + 1`), left here, is c-assign-order-1224's (doc/c/SPEC.md §13.3). Built as
 recommended, not ruled: `__atomic_test_and_set` of a char holding neither 0 nor 1 answers 1, where gcc gives the byte.

@@ -1,0 +1,47 @@
+(ns ocaml.units-test
+  "Two programs typed in one process (memo-sweep-1224): each against the interfaces its own directories hold, as a process of its own
+  types it. A unit's interface was kept by its name alone: the second program's `A.v` had the type of the first one's a.mli. The
+  mutant (arbace.repr.ocaml.typer.env/*fault* \"units-by-name\") is the old key: every row must fail under it."
+  (:require [arbace.repr.ocaml.typer :as typer]
+            [arbace.repr.ocaml.typer.env :as env]
+            [arbace.string :as str])
+  (:import (java.io File)))
+
+(defn- write! [^String f ^String text] (.mkdirs (.getParentFile (File. f))) (spit f text))
+
+(defn- type-of
+  "The signature of DIR's p.ml, typed with -I DIR and the stdlib STD"
+  [std dir]
+  (binding [env/*stdlib-dir* std env/*include-dirs* [dir]]
+    (try (str/trim (:sig (typer/compile-file (str dir "/p.ml") "p.ml"))) (catch Throwable e (str "error: " (.getMessage e))))))
+
+(defn- rows
+  "[NAME WANT GOT]: the programs' signatures in the order they are typed, in directories of the row's own under D"
+  [d]
+  (let [std (str d "/std") std2 (str d "/std2") dir (fn [n] (str d "/" n))
+        prog (fn [n a p] (write! (str (dir n) "/a.mli") a) (write! (str (dir n) "/p.ml") p) (dir n))]
+    (write! (str std "/stdlib.mli") "val s : int\n")
+    (write! (str std2 "/stdlib.mli") "val s : string\n")
+    (let [i (prog "i" "val v : int\n" "let x = A.v\n") s (prog "s" "val v : string\n" "let x = A.v\n")
+          ;; b.mli the same text in both, its a.mli another
+          bi (prog "bi" "type t = int\n" "let x = B.v + 0\n") bs (prog "bs" "type t = string\n" "let x : string = B.v\n")
+          _ (doseq [b [bi bs]] (write! (str b "/b.mli") "val v : A.t\n"))
+          _ (write! (str bi "/p.ml") "let x : int = B.v\n")
+          st (prog "st" "" "let x = s\n")
+          w (prog "w" "val v : int\n" "let x = A.v\n")]
+      [["int, then string" ["val x : int" "val x : string"] [(type-of std i) (type-of std s)]]
+       ["string, then int" ["val x : string" "val x : int"] [(type-of std s) (type-of std i)]]
+       ["a unit's own unit" ["val x : int" "val x : string"] [(type-of std bi) (type-of std bs)]]
+       ["another stdlib" ["val x : int" "val x : string"] [(type-of std st) (type-of std2 st)]]
+       ["the interface rewritten" ["val x : int" "val x : string"]
+        [(type-of std w) (do (write! (str w "/a.mli") "val v : string\n") (type-of std w))]]])))
+
+(defn -main [& [dir]]
+  (let [run (fn [n] (vec (rows (str dir "/" n))))
+        bad (filterv (fn [[_ want got]] (not= want got)) (run "own"))
+        kept (binding [env/*fault* "units-by-name"] (filterv (fn [[_ want got]] (= want got)) (run "mutant")))]
+    (doseq [[n want got] bad] (println (str "FAIL  " n ": " (pr-str got) ", each alone: " (pr-str want))))
+    (doseq [[n] kept] (println (str "FAIL  " n ": the mutant passes")))
+    (println (str "ocaml.units-test: 5 rows, " (count bad) " failing; the mutant fails " (- 5 (count kept))))
+    (shutdown-agents)
+    (System/exit (if (or (seq bad) (seq kept)) 1 0))))

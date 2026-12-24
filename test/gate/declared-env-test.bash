@@ -44,8 +44,8 @@ if [ -z "$lost" ]; then ok "steps.edn: the $(printf '%s\n' "$want" | wc -l) decl
 else bad "steps.edn: declared in :env but dropped by the scrub (their keys hold \"unset\"): $lost"; fi
 got=$(scrubbed "$src/test/gate/steps.edn" FROZEN_JAR ARBACE_PATH REPR_GO_READER)
 [ -z "$got" ] && ok "steps.edn: undeclared FROZEN_JAR, ARBACE_PATH, REPR_GO_READER dropped" || bad "steps.edn: kept undeclared: $got"
-# the C crop's AOT route (doc/core/SPEC.md §12.10) and the other switches of ci and core-kernel that change what is compiled or judged
-got=$(scrubbed "$src/test/gate/steps.edn" CI_AOT_ROUTE CI_AOT_LIB_OFF CI_NO_MUSL CI_SUBSET J2G_CORE)
+# the switches of ci and core-kernel that change what is compiled or judged
+got=$(scrubbed "$src/test/gate/steps.edn" CI_AOT_LIB_OFF CI_NO_MUSL CI_SUBSET J2G_CORE)
 [ -z "$got" ] && ok "steps.edn: ci's and j2g's switches dropped (core-kernel's never reach the gate: 1b, switches-test)" || bad "steps.edn: kept a switch no key holds: $got"
 
 # 1b. what the gate's start leaves (gate_start_env) and which of it the tree reads (gate_env_read), in a made-up tree (the real one's

@@ -1151,11 +1151,11 @@ wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven 
 
 What only names a reference or a pointer to a class makes no object of it, and is judged so (`test/cpp/codegen/named-types.cpp`).
 
-Of the standard headers, `<memory>`, `<any>` and `<map>` are compared whole with g++ (`hdr-memory.cpp`, `hdr-any-map.cpp`). Open, refused
-by name: `std::variant<int, std::string> v = "abc"` ("no viable function among 0") and `std::visit` (an `if constexpr` condition not
+Of the standard headers, `<memory>`, `<any>` and `<map>` are compared whole with g++ (`hdr-memory.cpp`, `hdr-any-map.cpp`), `std::bind` and `std::function`
+of `<functional>` in `hdr-functional.cpp`. Open, refused by name: `std::variant<int, std::string> v = "abc"` ("no viable function among 0") and `std::visit` (an `if constexpr` condition not
 evaluated). A program of `<tuple>` and `<string>` with `std::make_tuple`, `tie`, `tuple_cat` and `apply` equals g++'s, run by hand; its
-pattern of two packs in one parameter list is `two-packs.cpp`. Not yet compared: `<optional>`, run only in one program with `<variant>`, and `<functional>` and `<chrono>`, whose programs
-had not been generated after 500 s on a loaded host.
+pattern of two packs in one parameter list is `two-packs.cpp`. Not yet compared: the rest of `<functional>`; `<optional>`, whose one program
+equals g++'s by hand; and `<chrono>`, whose program had not been generated after 400 s on a loaded host.
 
 A member template defined outside its class is the declaration with its template parameters, constraints and signature, and a definition
 that fits none or several is refused by name (`member-template-definitions.cpp`, `template-definitions.cpp`); of two conversion function
@@ -1167,7 +1167,12 @@ qualifier after preprocessing; one that names no specialization declared before 
 default arguments (`member-qualifiers.cpp`); members that differ by `&`, `&&`, const or volatile alone each have their own body (`ref-qualified-members.cpp`). A member of a member class template of a class template is defined outside both
 (`nested-template-members.cpp`); refused by name are one of a partial specialization of the member template, one more than one class
 template deep, and an explicit specialization `template <> template <> int A<char>::M<char>::g()`. A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
-typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`).
+typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`). The call of an object takes the operators
+of its class only, and an operator's unqualified lookup ignores member functions (`operator-lookup.cpp`).
+An array declared without a bound has the one its completing declaration, its definition outside the class template or its explicit
+specialization gives, a pack's elements and elided braces counted, and `sizeof` of one never completed is refused (`array-bounds.cpp`; the
+checker's r31-array-bounds.C). `template <class T> int M<T>::b[][2] = {1, 2, 3, 4}` has 16 bytes, clang++'s answer and the standard's; g++
+15.2 says 32, a brace-elided list in a template counted by its items. A variable template declared `extern` and defined later is one template.
 Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
@@ -1217,7 +1222,38 @@ Open, for a later branch (main's word, a32a3ed's reviews of 9679b7ae7f and 4ed9b
 only, as it is mostly used, its dead call still written, so that the link fails loudly with it undefined where both compilers link
 (the rows define it); and `switch ((unsigned)x) { case -1: case 4294967295u: ; }` is not seen as a duplicate case value, clang refusing
 the IR then, so the program fails loudly. A constructor inherited through a virtual base, `struct V2 : virtual B2 { using B2::B2; }`,
-is refused, a limit (on main too). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
+is taken since cpp-inherit-virtual-1224 ([class.inhctor.init]/1 as CWG 2504 words it): the complete object's inheriting constructor,
+CI1, constructs the virtual base by the inherited constructor with the arguments, and the base-object one, CI2, takes no argument
+but the VTT (clang's CodeGenTypes::inheritingCtorHasParams; the mangled name keeps the parameters, `_ZN2V2CI22B2Ei`), so that a class
+derived from V2 constructs B2 itself: by B2(args) again when it inherits V2's constructors (`struct D : V2 { using V2::V2; }`, D's
+CI1 calling V2's CI2), by B2's default constructor or its own mem-initializer when its constructor calls V2's inherited one as a
+base's (`E(int x) : V2(x)`: x dropped, passed beyond CI2's parameters as clang writes the call); test/cpp/selftest/silent/inherit-virtual
+(main's probe, g++ 15.2's and clang++ 23's output and clang's definitions) and test/cpp/codegen/inherit-virtual, -2. A variadic
+constructor so inherited, which clang's CodeGen does not compile, is refused by name ("a variadic constructor of B2 inherited
+through a virtual base", inherit-virtual-va). An inheriting constructor hands a parameter of class type by value on to the base
+constructor as the same object, no copy or move (clang's EmitDelegateCallArg; g++'s alike): `N n(K(7), 8)` of `struct N : B { using
+B::B; }`, no virtual base, had printed `K(7) Km(207) B(207,8) ~K(207) ~K(7)` where both print `K(7) B(7,8) ~K(7)`, a silent wrong
+output on main before (silent/inherit-virtual-byvalue: main's byvalue.cpp, the lines both compilers print alike). Where the two
+compilers differ, named and not judged: a base's mem-initializer calling an inherited constructor whose arguments are dropped,
+`E(int n) : V(K(n), n)` with `V : virtual B { using B::B; }`, has its arguments evaluated by clang++ (`B() K(5) ~K(5) E`) and not
+by g++ (`B() E`); ours evaluates and drops them, as clang does (F's alike, `K(7) B(7,2) ~K(7) K(6) ~K(6) F` against g++'s `K(7)
+B(7,2) ~K(7) F`). And an inheriting constructor whose parameters repeat a class, `B(K a, K b)` inherited by V, is mangled
+`_ZN1VCI11BE1KS1_` by g++ and by ours (the base's name B a substitution candidate, abi/unqualified-name) and `_ZN1VCI11BE1KS0_` by
+clang++, which does not count it: ours links with itself, not with clang's objects for that symbol. A virtual base's virtual base
+(a58e's reading of c02d77a581): `struct V : virtual B { using B::B; }; struct W : virtual V { using V::V; }; W w(7);` constructs B
+by B(7) and V by its CI2, the virtual base nearest the class whose constructor is inherited taken (`:inh-vb`), and every virtual
+base between by its CI2 (`:mid`) -- B() had run, or, B without a default constructor, nothing, w.v unset; through a class
+derived from W and in a double diamond alike (silent/inherit-virtual-vbvb, -vbvb-nodef, -two). Where B has no default constructor,
+`struct Y : W { using W::W; }; Y y(8);` is g++'s `B(8)`, ours too; clang++ refuses it ("constructor inherited by 'Y' from base
+class 'B' is implicitly deleted"). The base whose inheriting constructor is made, at each step down, is the one a
+using-declaration of the class names (a58e's second reading of 41f4b08e29): `struct R : Q, W { using W::W; }` with Q and W both over
+B had given Q the inheriting constructor and W its default one, Q() never run, where both compilers print `B(5) Q() r 5 3`; older
+than the branch, without `virtual` too, `r -1 5 3` for `r 5 -1 3` (silent/inherit-virtual-named, -named-2, -named-plain,
+-named-order, -named-paths: a58e's p1, p3, p5, p6 and m3, the lines both compilers print). Open, for cpp-diff-6 (a58e's reading, older than the branch and without `virtual` too): a
+base constructor inherited through a class whose own constructor of the same parameters hides it one class further down
+(`using B::B;` beside V(int), then `using V::V;`) is refused as ambiguous, the hiding ([namespace.udecl]/15) judged for the class
+constructed alone (loud); `noexcept(V(1L))` of an inherited constructor is always true (silent); and V(1) is taken where another
+base has no default constructor, which g++ and clang++ call deleted (silent). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
 (`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
 "duplicate case value" or, the first label in source order that meets an earlier one a GNU range, "duplicate (or overlapping) case
 value". `__builtin_add_overflow` and its
@@ -1225,6 +1261,17 @@ siblings over `__int128` operands or results, which g++ and clang take, are refu
 of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses and clang takes, is refused too, as is an enumeration's. The rows of
 `test/cpp/selftest/silent-defaults.sh` link `silent/rt-stub.c`, whose `__cxa_throw` aborts: a throw, and a cleanup run as one
 unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 4`, `caught 5`, `end`).
+
+**noreturn in cpp-dead-case-1224.** The code generator reads a standard `[[noreturn]]` as it reads GNU's noreturn: a direct call of
+such a function ends its block with `unreachable`, as clang's EmitCall writes it, and ends a constant switch's case. A virtual call
+does not, whichever the spelling, since its overrider may return: g++ 15.2 prints `40` and `43` for
+`struct B { [[noreturn]] virtual void f(); }; struct C : B { void f() override { p(40); } };` called through a `B &` (clang++
+23 does too for `[[noreturn]]`, and dies after 40 for GNU's attribute; `silent/dead-case-virtual-*`). The checker stays blind to the
+standard spelling (sema's noreturn-node? keeps the old pattern under the checker), and that gives g++'s verdict by accident: g++
+refuses a `[[noreturn]]` function as the argument of a parameter typed as a pointer to a non-returning function (a typedef declared
+with GNU's noreturn, template/pr34938-1.C's), and template.ae's noret-check! would take it once it saw the attribute
+(`test/cpp/selftest/noreturn/`). A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
+declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first declaration must say it) is not given.
 
 ## 16. Coverage
 

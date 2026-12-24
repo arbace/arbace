@@ -17,6 +17,7 @@ with bases. An exception comes of a fuse that a constructor's body burns (`bomb`
 Arithmetic is unsigned, or masked by w().
 """
 import random
+import re
 import sys
 
 FAMILIES = ["life", "eh", "virt", "mptr", "tmpl", "ovl", "conv", "cexpr", "lambda", "bind", "inits", "order", "ops", "statics", "mix"]
@@ -1313,7 +1314,8 @@ class Gen:
         self.p("%s() : s(1) { t(183, s); }" % L) if self.pc(70) else self.p("%s() = default;" % L)
         self.p("%s(std::initializer_list<%s> l) { for (auto &x : l) s = w(s + x.g(3)); t(184, (int)l.size()); }" % (L, c.name)) if not c.expl and self.pc(50) else None
         self.close("};")
-        self.p("struct %s : %s, %s { using %s::%s; int extra = t(185, 7); %s o2{extra}; };" % (M, L, A, L, L, c.name))
+        # no inherited constructors here: with them it is no aggregate, and every program that made one was dropped (until gen-seeds-1224)
+        self.p("struct %s : %s, %s { int extra = t(185, 7); %s o2{extra}; };" % (M, L, A, c.name))
         self.open("static void run() {")
         for _ in range(self.ri(4, 8)):
             self.vars = []
@@ -1585,12 +1587,27 @@ class Gen:
         self.point()
         self.close()
 
+    def seen(self):
+        """a number that nothing reads (its name, once in the program, in a declaration by itself) is told where it is declared
+        (gen-seeds-1224); an object's constructors and destructors tell it themselves. Not in cexpr: its functions are constexpr, t is not"""
+        if self.family == "cexpr":
+            return
+        text, out = "\n".join(self.out), []
+        for l in self.out:
+            out.append(l)
+            m = re.fullmatch(r"(\s*)(?:int (i\d+) = .*|volatile .*; [\w ]+ (x\d+) = x\d+v);", l)
+            n = m and (m[2] or m[3])
+            if n and len(re.findall(r"\b%s\b" % n, text)) == 1:
+                out.append("%st(199, %s);" % (m[1], n if m[2] else "ti(%s)" % n))
+        self.out = out
+
     def generate(self):
         f = self.family
         if f in ("life", "eh", "virt", "mptr", "mix"):
             self.fam_objects()
         else:
             getattr(self, "fam_" + f)()
+        self.seen()
         head = ["// seed %d, family %s" % (self.seed, f), "namespace p%d {" % self.seed]
         out = head + self.out + ["}"]
         if f == "bind":

@@ -55,6 +55,10 @@ characters, kept as such in the `.ae`), `->` and `@>` punctuators.
 
 A character no token starts with (a byte outside ASCII outside a comment or string, a `\` outside a macro's body) is a token
 `:other` that refuses the statement (unless the statement invokes a macro: its arguments are text).
+LLVM's AsmLexer is the reference here too: a byte above 127 is such a character in the GNU dialects, and LLVM's own
+`MC/AsmParser/non-english-characters.s` requires the refusal (`not llvm-mc` on a section name of the byte 0xF1: "invalid
+character in input"), though gas takes bytes above 127 as name characters (its `lex_type`, `read.c`), so `été:` assembles
+under gas (read-print-diff-1224, R5: the main session's ruling, 2026-12-24).
 
 ## 3. Expressions (`arbace.repr.asm.gnu`)
 
@@ -163,8 +167,8 @@ The canonical print writes each item on a line of its own, a label at the line's
 directive's arguments after a tab separated by `, ` (`,` before an empty one), an instruction's mnemonic then a tab then its operands
 separated by `, ` (llvm-mc's layout), integers in decimal, names and directives in lower case, strings with `\"`, `\\`, `\n`, `\t`
 and `\ooo` for the other bytes outside 32-126; the text ends with a newline. The layer `{:n COUNT :at {K ENTRY} :end TEXT}` keeps,
-for each item K that differs, the gap before it (a string: white space, comments, `;`, line markers) or `[GAP TEXT HASH]` (its own
-text when the spelling differs, GAP nil when canonical), HASH the canonical text's `String.hashCode`: an item whose form changed
+for each item K that differs, the gap before it (a string: white space, comments, `;`, line markers) or `[GAP TEXT MARK]` (its own
+text when the spelling differs, GAP nil when canonical), MARK the canonical text itself or a long one's SHA-256 (`arbace.repr.kept`; a 32-bit hash until memo-sweep-1224): an item whose form changed
 prints canonically. `:end` is the text after the last item when it is not the canonical newline. The layer is the `.ae`'s last line,
 `#_(asm/layer {...})`, which a reader skips.
 
