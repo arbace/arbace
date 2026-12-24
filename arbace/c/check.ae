@@ -997,7 +997,7 @@
         real? (and (float-type? u) (not= :complex k))
         sign (fn [ks] {:k (if (second (int-bits u)) (first ks) (second ks))})
         [_ n e] (re-matches #"V(\d+)([A-Z]+)" md1)
-        cx-of (get {"SC" "SF" "DC" "DF" "XC" "XF" "TC" "TF" "HC" "HF" "CQI" "QI" "CHI" "HI" "CSI" "SI" "CDI" "DI" "CTI" "TI"} md1)
+        cx-of (get {"SC" "SF" "DC" "DF" "XC" "XF" "TC" "TF" "HC" "HF" "BC" "BF" "CQI" "QI" "CHI" "HI" "CSI" "SI" "CDI" "DI" "CTI" "TI"} md1)
         r (cond
             (= :invalid k) u
             (iks md1) (when whole? (sign (iks md1)))
@@ -2975,6 +2975,11 @@
     (when-let [w (or (when (d? ta) (why tb)) (when (d? tb) (why ta)))]
       (err! (str "cannot mix operands of decimal floating and " w " types")))))
 
+(defn cmp-lane
+  "The lane type of a vector comparison's result, 0 or -1: the signed integer of the lane's size (gcc's c_common_type_for_size)."
+  [es]
+  (case (long es) 1 {:k :schar} 2 {:k :short} 4 t-int 8 t-long 16 {:k :int128}))
+
 (defn- opaque-vector
   "The type of a vector comparison: gcc's opaque vector, which any vector of its size takes (`UV4 r = u < v;`); the mark is on the type
   alone, so that the operators over it and typeof keep it."
@@ -3005,8 +3010,17 @@
   `1.0 * 2` are of type double), else by its type. bool, enumerations and _BitInt are not taken."
   [op r ts e]
   (let [ek (:k e) tk (:k ts) trunc (str "conversion of scalar '" (tstr ts) "' to vector involves truncation")
-        plain? (and (contains? int-info tk) (not= :bool tk))]
+        plain? (and (contains? int-info tk) (not= :bool tk))
+        dec? (contains? dec-kinds ek) sdec? (contains? dec-kinds tk)
+        ;; TYPE_PRECISION, the format's bits but for x87's 80: what gcc compares where a radix differs
+        width (fn [k] (cond (= :ldouble k) 80 (= :float64x k) 80 :else (case (long (or (mantissa-bits k) 0)) (8 11) 16 24 32 53 64 113 128 (case k :dec32 32 :dec64 64 128))))]
     (cond
+      (and sdec? (int-type? e)) "cannot mix operands of decimal floating and vector types"
+      (and dec? plain?) trunc ; (an integer constant too, `d - 1`)
+      (and (or dec? sdec?) (or dec? (mantissa-bits ek)) (or sdec? (mantissa-bits tk)))
+      (when-not (or (<= (long (width tk)) (long (width ek)))
+                    (and dec? sdec? (:written r) (:ld r) (some-> (dec-grid (:ld r) ek) (.compareTo ^java.math.BigDecimal (:ld r)) zero?)))
+        trunc)
       (and plain? (int-type? e))
       (let [v (:v r) [eb es] (int-bits e) [tb sg] (int-bits ts)]
         (when-not (or (<= (long (or (:bits r) tb)) (long eb))
@@ -3125,9 +3139,10 @@
       (do (err! (invalid-operands op)) (res t-int))
       (or (= :vector (:k ta)) (= :vector (:k tb)))
       (let [vt (if (= :vector (:k ta)) ta tb)]
-        ;; CS320 (a): a comparison's lanes are the signed integers of the lanes' size (0 or -1), gcc's opaque vector type
-        (if (and (cmp-ops op) (not (int-type? (unq (:of vt)))))
-          (res (opaque-vector (case (long (size-of (:of vt))) 1 {:k :schar} 2 {:k :short} 4 t-int t-long) (:n vt)))
+        ;; CS320 (a): a comparison's lanes are the signed integers of the lanes' size (0 or -1), gcc's opaque vector type; of
+        ;; unsigned lanes too, whose own type it kept until c-front-silent-1224 ((u < v)[0] as a long was 4294967295, gcc's -1)
+        (if (cmp-ops op)
+          (res (opaque-vector (cmp-lane (size-of (:of vt))) (:n vt)))
           (res vt)))
       (cmp-ops op)
       ;; item 359's round A (decision 86, gcc 15.2's answers data/885q n08 to n10, 108 to 110): a binary signaling NaN
@@ -4658,6 +4673,8 @@
   [^String ctx dt st rs]
   (let [kd (:k dt) ks (:k st)
         opaque? (fn [t] (:c/opaque (meta t)))
+        ;; an argument for a transparent union: a member's (GNU)
+        transparent? (delay (and (= :union kd) (or (:transparent dt) (some-> ^HashMap (:rec dt) (.get :transparent)))))
         no? (cond
               (or (:untyped rs) (#{:invalid :void :fn :array} kd) (#{:invalid nil} ks)) false
               ;; a vector takes its own type, and an opaque one (a comparison's) of its size
@@ -4666,15 +4683,16 @@
                     (and (= :vector kd) (= :vector ks))
                     (not (or (compatible? dt st) (and (or (opaque? dt) (opaque? st)) (= (size-of dt) (size-of st)))))
                     :else true)
+              (and (= :union kd) (= :vector ks)) (not @transparent?)
               (or (#{:invalid :vector :void :fn} kd) (#{:invalid :vector :nullptr nil} ks)) false
               (= :void ks) :void
               (or (record-type? dt) (record-type? st))
               (not (or (and (record-type? dt) (:builtin-call rs) (int-type? st)) ; a builtin whose type is not known here
                        (and (record-type? dt) (record-type? st) (compatible? dt st))
-                       ;; an argument for a transparent union: a member's (GNU)
-                       (and (= :union kd) (or (:transparent dt) (some-> ^HashMap (:rec dt) (.get :transparent))))))
+                       @transparent?))
               :else (or (and (ptr-type? dt) (or (float-type? st) (complex-type? st)))
-                        (and (ptr-type? st) (or (float-type? dt) (complex-type? dt)))))]
+                        ;; (an enumeration takes no pointer in any mode; an integer's is a permerror, ptr-conv!)
+                        (and (ptr-type? st) (or (float-type? dt) (complex-type? dt) (and (= :enum kd) (not (:builtin-call rs)))))))]
     (cond
       (= :void no?) "void value not ignored as it ought to be"
       (not no?) nil
@@ -6609,6 +6627,20 @@
         (when (and t (= :bitint (:k t)) (> (long (:n t)) 128) (not (re-find #"[mogVX0-9]" c))) ; "rm" may live in memory
           (err! "impossible constraint in 'asm'"))))))
 
+(defn- asm-place
+  "The form gcc's build_asm_expr takes for an asm's output x: STRIP_NOPS takes off a conversion that changes no precision (longlong.h's
+  `\"=r\" ((USItype) (w))`), and what folds to its operand goes, a unary +, `x + 0`, a comma after an operand without effect."
+  [x]
+  (let [prec (fn [r] (let [t (unq (:t r)) k (:k t)]
+                       (cond (ptr-type? t) 64 (int-type? t) (first (int-bits t)) (mantissa-bits k) [:real (mantissa-bits k)] :else nil)))]
+    (loop [x x]
+      (if-not (seq? x) x
+        (let [[h a b] x]
+          (cond (and (= 'conv h) (= 3 (count x)) (let [p (quietly #(prec (ex x)))] (and p (= p (quietly #(prec (ex b))))))) (recur b)
+                (and (= 'comma h) (not-any? seq? (butlast (rest x)))) (recur (last x))
+                (and (= '+ h) (or (= 2 (count x)) (and (= 3 (count x)) (= 0 b)))) (recur a)
+                :else x))))))
+
 (defn- asm-operand-exprs!
   "An asm's operands, outputs and inputs, each checked as any expression, its annotations not written: item 340, gcc's
   c_parser_asm_operands parses each as an expression, so a name no declaration in scope declares is \"'x' undeclared\" (main's
@@ -6622,10 +6654,17 @@
       (doseq [o (concat (:outputs kv) (:inputs kv))
               :let [[c x] (if (vector? (first o)) (rest o) o)]
               :when (and (string? c) (some? x))
-              :let [r (ex x) t (unq (:t r)) out? (boolean (some #(identical? o %) (:outputs kv)))]
+              :let [out? (boolean (some #(identical? o %) (:outputs kv)))
+                    r (ex x) p (when out? (asm-place x)) r (if (identical? p x) r (if out? (quietly #(ex p)) r)) t (unq (:t r))
+                    ;; a constraint of memory alone takes the place, whatever its type
+                    mem? (boolean (re-matches #"[=+&%*!?,#]*[moV<>][=+&%*!?,#moV<>]*" c))]
               :when (not (or (:untyped r) (= :invalid (:k t))))]
-        (cond (= :void (:k t)) (err! "invalid use of void expression")
-              (and (record-type? t) (incomplete-type? t)) (undefined-value! r)
+        (cond (and mem? (:bits r)) (err! "cannot take address of bit-field")
+              ;; (gcc's word when it compiles, not under -fsyntax-only: a value, or a void place, has no memory of its own)
+              (and mem? (not out?) (or (= :void (:k t)) (and (scalar-type? t) (not (or (:lv r) (:str r) (:lv (quietly #(ex (asm-place x)))))))))
+              (err! "memory input is not directly addressable")
+              (and (= :void (:k t)) (not (and mem? (:lv r)))) (err! "invalid use of void expression")
+              (and (record-type? t) (incomplete-type? t) (not mem?)) (undefined-value! r)
               (and out? (or (not (:lv r)) (= :fn (:k t)))) (err! "lvalue required in 'asm' statement")
               (and out? (contains? (quals (:t r)) :const)) (err! "read-only variable used as 'asm' output"))))))
 

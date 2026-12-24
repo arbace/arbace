@@ -1839,8 +1839,9 @@ the builder builds the builtins that answer 1: `__builtin_extract_return_addr` a
 unchanged, x86-64), `__builtin_ia32_pause` (no effect), `__builtin_return` (the function returns the value its `__builtin_apply`
 block holds, its own return type's class), `__builtin_LINE` (the call's presumed line, as `__LINE__`'s: a main-file call's line under the read's `:line-map`, §10.3, item 415; gcc's and clang's "100 100" for data/c406's run/builtin-line.c),
 `__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its parts). One is not: `__builtin_has_attribute`
-(gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. A name has.tsv does not hold
-answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
+(gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. has.tsv
+holds every name gcc 15.2 answers other than 0, in each standard (c-front-silent-1224; before it, those the corpora spell, and
+17,929 answers of other names were 0), so a name it does not hold answers 0, gcc's answer (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
 Since queue 870 (after-tag 202) every library builtin has its prototype (`lib-builtin-fns`: gcc 15.2's builtin-types.def,
 checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so their result was an `int` (`__builtin_strnlen`,
 `fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
@@ -2196,6 +2197,14 @@ The reader preprocesses as the reference does for the file's `:std` and `:args`:
   stray token, `stray '\' in program` where it is read (gcc, g++ and clang; after-tag 247).
 - `#error` (active) makes the read fail with its message; `#warning` (C23) is a read warning, recorded in
   the read's report.
+- **What the text gets wrong is an error, in libcpp's words where it is one there** (c-front-silent-1224; the reading, a port of
+  cc's, had gone on with a default): an unknown or malformed directive, an operator's missing operand, a macro's wrong number of
+  arguments, a paste that makes no one token, an `#if` with anything after its expression, a call of what is no macro in it, a
+  constant that is no pp-number's value (`08`, `1''0`). A definition with an error defines nothing; a `#line` or linemarker with
+  a bad file name leaves the lines as they were; the error of a `_Pragma`'s text stands at the operator. What gcc only warns of is
+  taken with gcc's value: `4 >> -1` in an `#if` is a shift the other way, `#line 99999999999` its low 32 bits. An argument is
+  macro-expanded once a call, however many `__VA_OPT__` ask for it, in the order of their places (`__COUNTER__` tells).
+  test/c/run/pp-answers.c, variadic-blanks.c; test/c/refused/pp-macros.c, pp-directives.c, pp-numbers.c.
 
 ### 9.2 Directives as forms
 
@@ -2489,6 +2498,11 @@ checker's NaN values are quiet); an operand hiding a side effect none; test/c/ru
 recommended, not ruled by the user.
 
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
+
+What the checker meets and has no rule for is an error by name, never a default (c-front-silent-1224): the operands of each
+operator, the conversions as if by assignment, conditions, initializers, declarations, attributes and builtins' arguments that
+gcc 15.2 refuses are refused in its words. test/c/refused/operand-types.c, builtin-arguments.c and declarations.c hold a line of
+each rule, both compilers' words.
 
 gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
 (`arbace.c.dg`) and the annotations' (`arbace.repr.c.annot/port-dump`) pass the file's `-pedantic-errors`, with the lexical

@@ -125,3 +125,18 @@ void f124(void) { V2 v2 = {}; int y = v2; } /* { dg-error "incompatible types wh
 void f125(void) { union U un = {}; if (un); } /* { dg-error "used union type value where scalar is required" } */
 void f126(void) { union U un = {}; (_Bool)un; } /* { dg-error "used union type value where scalar is required" } */
 void f127(void) { struct X *ip = 0; typeof(*ip) y; } /* { dg-error "storage size of .y. isn.t known" } */
+void f200(void) { enum E e = A; int *p = 0; e = p; } /* { dg-error "incompatible types when assigning to type .enum E. from type" } */
+void f201(void) { enum E e = (void *)0; } /* { dg-error "incompatible types when initializing type .enum E. using type" } */
+void f202(void) { union U un = {}; V4 v4 = {}; un = v4; } /* { dg-error "incompatible types when assigning to type .union U. from type" } */
+typedef union { V4 v; F4 f; } __attribute__((transparent_union)) TU; void ft(TU);
+void f203(void) { V4 v4 = {}; F4 f4 = {}; ft(v4); ft(f4); }
+typedef _Decimal32 D3 __attribute__((vector_size(16))); struct bf { int a : 3; };
+void f210(void) { D3 d = {}; _Decimal32 x = 1; _Decimal64 y = 1; d - x; d - 1.0dd; d - y; } /* { dg-error "conversion of scalar ._Decimal64. to vector.* involves truncation" } */
+void f211(void) { D3 d = {}; d - 1; } /* { dg-error "conversion of scalar .int. to vector.* involves truncation" } */
+void f212(void) { V4 v = {}; v - 1.0df; } /* { dg-error "cannot mix operands of decimal floating and vector types" } */
+void f213(int x) { __asm__("" : "=r"((long)x)); } /* { dg-error "lvalue required in .asm. statement" } */
+void f214(const int x) { __asm__("" : "=r"((int)x)); } /* { dg-error "read-only (parameter|variable)" } */
+void f215(struct bf *x) { __asm__("" : "=m"(x->a)); } /* { dg-error "cannot take address of bit-field" } */
+void f216(void *x) { __asm__("" : : "rm"(*x)); } /* { dg-error "invalid use of void expression" } */
+void f217(void *x) { __asm__("" : : "m"(*x)); } /* { dg-error "memory input .*is not directly addressable" } */
+void f218(int x) { __asm__("" : : "m"(x)); __asm__("" : : "m"((unsigned)x)); __asm__("" : : "m"(x + 1)); } /* { dg-error "memory input .*is not directly addressable" } */
