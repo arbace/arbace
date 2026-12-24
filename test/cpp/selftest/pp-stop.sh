@@ -5,6 +5,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_sysroot || exit 1 # a header is looked for in C++'s own tree, not the host's
 cd "$root"
 export GOMEMLIMIT=${GOMEMLIMIT:-1200MiB} GOMAXPROCS=${GOMAXPROCS:-2}
 arbace_tool "$root/test/cpp/selftest/pp-stop.ae" "$root/test/cpp/selftest/pp-stop" 2>&1 \
