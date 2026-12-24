@@ -1722,6 +1722,15 @@ both. So j2g writes, for a non-leaf class `C` and its subclasses:
 Forwarders are the price of keeping Java's dispatch on Go's interfaces; they are small and gc
 inlines most of them. §13.6 measures the code size.
 
+**A default method declared again** (clj-jvm-match-1224; JVMS 5.4.6). What an object answers to an interface's method that no class of its chain declares (a class's own
+declaration counts first, abstract or not) is chosen among its maximally specific superinterfaces that declare it, with a body or without: the one with a body;
+AbstractMethodError when none has one (`interface B extends A { void m(); }` over A's default; HotSpot's text `Method C.m()V is abstract`); IncompatibleClassChangeError when
+several have (`Conflicting default methods: A.m A2.m`, every declarer in HotSpot's order). `m/impl-of` answers `:abstract` or `:conflict` and the class gets a method that
+throws. An object of a class made at run time asks jrt's `SelectDefault` (go/arbace/jrt/dyn.ae) where the interfaces of the world contest the method, and only there (`dyn/selection`):
+the text of every other method is as it was. The records are the JVM's own (test/j2g/fixtures/FxSelect.ae; jrt's TestSelectDefault). Not
+covered: a class of the world inheriting an older default than its run-time subclass's interface gives, and an interface made at run time that declares a
+world default again.
+
 ### 5.5 Interfaces
 
 - A Java interface `J` is a Go interface listing `Is_J()` (its **marker**), its abstract and
