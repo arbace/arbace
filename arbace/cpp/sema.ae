@@ -2850,6 +2850,12 @@
   nil)
 
 (declare gcc-type-str)
+(declare lambda-nx?)
+(def ^:dynamic *nx-strict*
+  "Review N2a: true while a lambda-declarator's noexcept-specifier is judged (lambda-nx?): an operand noexcept-of cannot analyze is
+  refused, not false."
+  false)
+
 (defn- noexcept-of
   "Whether a function type's spelling says noexcept: `noexcept`, `noexcept(true)`, or noexcept(e) of a constant e
   true ([except.spec]/2; G4: the headers' noexcept(__and_<...>::value), evaluated in `scope`, not noexcept when it
@@ -2860,7 +2866,10 @@
         ;; (review N3: the function's own noexcept-specifier, at parenthesis depth 0 -- a parameter's `void (*)() noexcept`
         ;; is none: a generic lambda's pattern `auto (void (*)() noexcept, T) const` had made its specializations noexcept)
         depth0? (fn [p] (zero? (long (reduce (fn [d c] (case c \( (inc (long d)) \) (dec (long d)) d)) 0 (subs qt 0 p)))))
-        found (loop [] (if (.find m) (if (depth0? (.start m)) true (recur)) false))]
+        ;; (review: and before a trailing return type at depth 0, whose own noexcept is its type's, `auto () -> void (*)() noexcept`)
+        arrow (loop [i 0 d 0] (cond (>= i (dec (count qt))) nil (= \( (.charAt qt i)) (recur (inc i) (inc d)) (= \) (.charAt qt i)) (recur (inc i) (dec d))
+                                   (and (zero? d) (= \- (.charAt qt i)) (= \> (.charAt qt (inc i)))) i :else (recur (inc i) d)))
+        found (loop [] (if (.find m) (if (and (depth0? (.start m)) (or (nil? arrow) (< (.start m) (long arrow)))) true (recur)) false))]
     (if-not found
       ;; throw(): noexcept(true) since C++17 ([except.spec]/1, clang's EST_DynamicNone)
       (boolean (re-find #"\bthrow\s*\(\s*\)" qt))
@@ -2901,7 +2910,12 @@
                                            (tree-seq coll? (fn [c] (if (map? c) (vals c) (seq c))) a)))
                             (nx! (ex-info "codegen: use of parameter outside function body in a noexcept-specifier" {:codegen/refused :constexpr :cx/node x})))
                         v (try (ce-try (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} x))))
-                               (catch arbace.lang.ExceptionInfo _ nil))
+                               (catch arbace.lang.ExceptionInfo ex
+                                 ;; (review N2a: a lambda-declarator's operand not analyzed -- a name of its own parameters, out of the
+                                 ;; enclosing scope's sight -- refused by name in the code generator, never a guessed false)
+                                 (when (and *nx-strict* (not (checking?)))
+                                   (fail :noexcept "noexcept operand with an implicit call not resolved (" e "): " (ex-message ex)))
+                                 nil))
                         ;; (cpp-def3: the operand a const or constexpr static data member's or variable's value with no initializer,
                         ;; not usable in constant expressions, [expr.const]/4: noexcept36.C's `noexcept (T::qq)`)
                         _ (when (and a (nil? v) (= :load (:op a)) (= :var (:op (:e a))))
@@ -2942,17 +2956,11 @@
                                       (not= :bool (:n (abi/unq (:ty a)))) (map? x) (not (header-node? x)) *on-refusal*)]
                       (h (ex-info (str "codegen: narrowing conversion of '" (:v v) "' to 'bool' in a noexcept-specifier") {:codegen/refused :narrowing :cx/node x}) x))
                     (boolean (and v (= :int (:op v)) (not (zero? (long (:v v)))))))
-                  ;; (review N2: a noexcept operator the native parser kept no node of -- a lambda-declarator's
-                  ;; `noexcept(noexcept(tn()))` -- by the same rule, [expr.unary.noexcept]/2, for a call of a named function whose
-                  ;; arguments call nothing: true when every function of the name is non-throwing, false when none is; a name with
-                  ;; both, or another operand, stays false as before)
-                  (re-matches #"(?s)noexcept\s*\(\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*\(([^()]*)\)\s*\)" e)
-                  (let [[_ nm] (re-matches #"(?s)noexcept\s*\(\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*\(([^()]*)\)\s*\)" e)
-                        parts (mapv str/trim (str/split nm #"::"))
-                        es (try (if (= 1 (count parts)) (lookup scope (first parts)) (lookup-qualified scope parts))
-                                (catch arbace.lang.ExceptionInfo _ nil))
-                        fs (keep #(when (= :fn (:e %)) (fnd (:id %))) es)]
-                    (boolean (and (seq fs) (= (count fs) (count es)) (every? :noexcept fs))))
+                  ;; (review N2, N2a: a noexcept operator the native parser kept no node of -- since N2a a lambda-declarator's is
+                  ;; kept, analyzed above with its implicit calls -- is refused by name in the code generator, never a guessed
+                  ;; false; the checker's false as before)
+                  (and (re-find #"^noexcept\s*\(" e) (not (checking?)))
+                  (fail :noexcept "noexcept operand with an implicit call not resolved (noexcept(" e "))")
                   :else (let [v (try (when-let [h (:trait-text @hooks)] (binding [*cutoff* Long/MAX_VALUE] (h scope e)))
                                      (catch arbace.lang.ExceptionInfo _ nil))]
                           (and (number? v) (not (zero? (double v))))))))))))
@@ -3706,8 +3714,9 @@
            :virtual (boolean (:virtual n)) :pure (boolean (:pure n))
            :constexpr (boolean (or (:constexpr n) (:_consteval n)))
            :consteval (boolean (:_consteval n))
-           ;; (review CT2: a generic lambda's call operator, its pattern's lambda-declarator noexcept, lambda-nx?)
-           :lambda-nx (when (:_lambda-nx n) true)
+           ;; (review CT2: a generic lambda's call operator, its pattern's lambda-declarator noexcept, lambda-nx?; review N2a: judged
+           ;; with the specialization's parameters in scope, tscope)
+           :lambda-nx (when-let [h (:_lambda-head n)] (lambda-nx? (fn-type-scope rs n true) h))
            ;; GNU's always_inline (clang's AlwaysInlineAttr, `alwaysinline` in the IR: inlined at -O0 by LLVM's
            ;; AlwaysInliner, arbace.cpp.inline; P16 (a))
            ;; (CP362 (a), cpp-s5: a consteval constructor, for the code generator, inlined as always_inline (clang emits no
@@ -17630,6 +17639,10 @@
         k (if (and k (re-find #"^requires\b" (subs h k)))
             (loop [p (ws (+ k 8))]
               (let [q (cond (>= p n) p
+                            ;; (review: a requires-expression whole, its parameter list and its body: e4's `requires requires (T t) {...}`)
+                            (re-find #"^requires\b" (subs h p))
+                            (let [a (ws (+ p 8)) a (if (and (< a n) (= \( (.charAt h a))) (ws (or (some-> (close a \( \)) inc) n)) a)]
+                              (if (and (< a n) (= \{ (.charAt h a))) (or (some-> (close a \{ \}) inc) n) a))
                             (= \( (.charAt h p)) (or (some-> (close p \( \)) inc) n)
                             :else (let [t (loop [t p] (if (and (< t n) (let [c (.charAt h t)] (or (Character/isLetterOrDigit c) (#{\_ \:} c)))) (recur (inc t)) t))
                                         u (ws t)]
@@ -17642,7 +17655,7 @@
                 :else k)
         ;; (review N1: up to a trailing return type or a trailing requires-clause, both after the noexcept-specifier)
         rest (when e (let [r (subs h e) a (some-> (re-find #"(?s)^(.*?)(?:->|\brequires\b)" r) second)] (or a r)))]
-    (boolean (when (and rest (re-find #"\bnoexcept\b" rest)) (noexcept-of scope rest)))))
+    (boolean (when (and rest (re-find #"\bnoexcept\b" rest)) (binding [*nx-strict* true] (noexcept-of scope rest))))))
 
 (defn- lambda-expr [ctx n]
   (if (:_glam (first (kids n)))
@@ -17690,11 +17703,8 @@
                                           ul? (assoc :ul [ps k])))
         fid (next-id)
         base-f {:cls id :inline inline? :internal (not inline?) :path (conj path [:cls id]) :scope cs :def-scope cs :linkage :cpp :defaults [] :pos -1}
-        ;; (review CT2: the lambda-declarator's noexcept for the code generator's noexcept(e) too, :lambda-nx -- `noexcept(nl())`
-        ;; of `nl = []() noexcept {...}` had been false; the type's :nx stays the checker's; lambda-nx?, the declarator's own)
-        lnx (lambda-nx? (:scope ctx) head)
         ;; (cpp-sema-ovl, the checker: a noexcept call operator's type noexcept since C++17, [except.spec]/1; its conversion's too)
-        _ (swap! *fns* assoc fid (merge base-f {:id fid :name "operator()" :kind :method :op "()" :lambda-nx lnx
+        _ (swap! *fns* assoc fid (merge base-f {:id fid :name "operator()" :kind :method :op "()"
                                                 :ty (cond-> {:k :fn :ret ret :ps ps :va false}
                                                       ;; (the lambda-declarator's `noexcept` or `noexcept(true)`, its text before the body)
                                                       (and (checking?) (>= (long *cxx-year*) 17)
@@ -17733,6 +17743,8 @@
                                             (when nm (enter! fs nm {:e :var :id pid}))
                                             pid))
                                ps))
+        ;; (review N2a: the lambda-declarator's noexcept judged with its parameters in scope, noexcept(noexcept(sq(x))))
+        _ (upd-fn! fid assoc :lambda-nx (lambda-nx? fs head))
         lctx {:scope fs :fn-id fid :this-type (abi/ptr (cond-> t (not mutable) (assoc :c true))) :statics (atom []) :lambda lam}
         explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "=")) :when (not (cx-init-capture-item it))
                                 :let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]]
@@ -17909,7 +17921,7 @@
                   (:trc glam) (assoc :trailingRequiresClause (:trc glam))
                   tr-loc (assoc :_tr-loc tr-loc)
                   ;; (review CT2: the lambda-declarator's noexcept, each specialization's :lambda-nx)
-                  (lambda-nx? (:scope ctx) head) (assoc :_lambda-nx true))
+                  (re-find #"\bnoexcept\b" head) (assoc :_lambda-head head))
         encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
         inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
         ul? (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f))))))
@@ -18941,13 +18953,25 @@
                             thr (atom false)
                             walk (fn walk [x] (cond (map? x) (when-not (:kind x)
                                                                 (when (integer? (:fn x)) (swap! fns conj (:fn x)))
+                                                                ;; (review N2a, the code generator: a new-expression's allocation by the implicitly declared
+                                                                ;; operator new, a symbol and no function of the unit's, may throw, [basic.stc.dynamic.general]/2;
+                                                                ;; the nothrow form not: `noexcept(h(new int))` had been true)
+                                                                (when (and (= :new (:op x)) (not (checking?)) (map? (:alloc x)) (nil? (:fn (:alloc x)))
+                                                                           (not (str/includes? (str (:sym (:alloc x))) "nothrow_t")))
+                                                                  (reset! thr true))
+                                                                ;; (review N2a, the code generator: a call through a pointer to function whose type is not seen
+                                                                ;; non-throwing may throw, as a pointer to member function's below: `noexcept(gp())` of `void (*gp)()`)
+                                                                (when (and (= :icall (:op x)) (not (checking?)) (not (:nx (:fty x))))
+                                                                  (reset! thr true))
                                                                 (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
                                                                   (reset! thr true))
                                                                 (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
                                                     (sequential? x) (doseq [y x] (walk y))
                                                     :else nil))]
                         (walk x)
-                        {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:lambda-nx f) (:implicit f) (:defaulted f))) @fns)) 1 0) :ty abi/bool* :cat :pr})
+                        ;; (review N2a: an implicitly declared allocation function, operator new(size_t), is potentially-throwing,
+                        ;; [basic.stc.dynamic.general]/2 with [except.spec]/6: `noexcept(h(new int))` had been true)
+                        {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:lambda-nx f) (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f)))))) @fns)) 1 0) :ty abi/bool* :cat :pr})
     "CXXNullPtrLiteralExpr" {:op :null :ty abi/nullptr-t :cat :pr}
     ;; (cpp-sema-rest3, the checker: GCC's extensions typed for its rules, their values the code generator's refusal as before: `&&label`
     ;; a void* prvalue (the GCC manual's "Labels as Values"), an imaginary constant `2i` a _Complex double prvalue ("Complex Numbers");

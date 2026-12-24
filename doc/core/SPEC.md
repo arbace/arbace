@@ -35126,19 +35126,28 @@ user). The code generator takes a constexpr variable of a type that is not a lit
 substituted (`template <class T> auto ar(T) { char c[sizeof(T) - 4]; ... }`), crashes the code generator, "PersistentArrayMap
 cannot be cast to Number" at abi/size-align from sema's analyze-node, at this branch's parent as here; g++ gives 7.
 
-**A lambda's noexcept-specifier among its clauses** (cpp-concepts-table-1223, reviews N1-N3; built as recommended, not
-ruled by the user). `lambda-nx?` reads the specifier up to a trailing return type or a trailing requires-clause, which
+**A lambda's noexcept-specifier among its clauses** (cpp-concepts-table-1223, reviews N1-N3 and N2a; built as recommended,
+not ruled by the user). `lambda-nx?` reads the specifier up to a trailing return type or a trailing requires-clause, which
 both follow it (`[](auto x) requires (noexcept(true))` and `requires Yes<noexcept(true)>` are not noexcept), and skips a
-requires-clause between the template parameters and the parameter clause (`[]<class T> requires true (...)`). A function
-type's own noexcept-specifier is the one at parenthesis depth 0 (`noexcept-of`): a parameter's `void (*)() noexcept` had
-made a generic lambda's specializations noexcept, through its pattern's spelling. And `noexcept(noexcept(f(args)))`, an
-operand the native parser kept no node of, is judged by [expr.unary.noexcept]'s rule for a call of a named function whose
-arguments call nothing: true when every function of the name is non-throwing, false when none is. Row
-lambda-noexcept-clauses, g++'s 1 0 0 1 0 0 0 0 | 1 0 0. Limits, refused at this branch's parent alike: an operand with
-`->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument that
-calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a requires-clause,
-`[](auto x) -> int requires (...)`, refused "no operator()"; and a nested noexcept operator of another shape, or of a
-name with both kinds of overloads, is false as before.
+requires-clause between the template parameters and the parameter clause, a requires-expression whole (`[]<class T>
+requires true (...)`, `requires requires (T t) { ... } (T x)`). A function type's own noexcept-specifier is the one at
+parenthesis depth 0 and before a trailing return type (`noexcept-of`): a parameter's `void (*)() noexcept` had made a
+generic lambda's specializations noexcept, through its pattern's spelling, and `auto get4() -> void (*)() noexcept` had been
+noexcept itself. The operand of a lambda-declarator's `noexcept(e)` is kept by the native parser as a function's is and
+analyzed with the lambda's parameters in scope (the call operator's, or a generic lambda's specialization's), so
+`noexcept(noexcept(...))` is judged from the analyzed expression, its implicit calls counted (review N2a): an argument's
+copy constructor, a user operator+, a conversion function, each not noexcept, make it false, their noexcept kin true. Two
+calls the code generator had not counted are potentially-throwing now: the implicitly declared operator new of a
+new-expression (`noexcept(h(new int))`, functions' and lambdas' alike), and a call through a pointer to function whose
+type is not seen non-throwing (`void (*gp)()`). An operand that cannot be analyzed is refused by name ("noexcept operand
+with an implicit call not resolved"), never a guessed false. Rows lambda-noexcept-clauses (g++'s 1 0 0 1 0 0 0 0 | 1 0 0),
+noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1) and noexcept-spec-places (0 0 1 | 0 1 | 0). Limits: an operand
+with `->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument
+that calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a
+requires-clause, `[](auto x) -> int requires (...)`, refused "no operator()"; a call through a noexcept pointer to function
+counted potentially-throwing all the same, the code generator's pointer types carrying no noexcept (`noexcept(fp())` 0
+where the standard gives 1); and a requires-expression or a concept-id in a noexcept-specifier (`noexcept(requires { x +
+1; })`, `noexcept(Inc<decltype(x)>)`) false where the standard gives true. All of these at this branch's parent alike.
 
 **A requires-expression in a template argument is a limit** (cpp-concepts-table-1223; built as recommended, not ruled by
 the user). `typename enable_if<requires { requires NL<T>; }, int>::type = 0` leaves the template viable whatever `NL<T>`:
