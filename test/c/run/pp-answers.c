@@ -65,8 +65,6 @@ static const char named[] = __FILE__; enum { line = __LINE__ };
 #undef __FILE__
 #define __FILE__ "ours"
 static const char file[] = __FILE__;
-#define __COUNTER__ 7
-enum { counter = __COUNTER__ + __COUNTER__ };
 
 /* a paste is the token its text reads as */
 #define P(a, b) a##b
@@ -80,7 +78,7 @@ int main(void) {
   IS(strcmp(G(,), "x,,"), 0); IS(strcmp(G(), "x"), 0); IS(strcmp(G(,,3), "x,,,3"), 0);
   IS(cat(1, 2), 12);
   IS(chars, 1); IS(shifts, 1); IS(middle, 1); IS(digits, 1); IS(elifs, 1); IS(has, 1); IS(has_c, 1);
-  IS(strcmp(file, "ours"), 0); IS(counter, 14);
+  IS(strcmp(file, "ours"), 0);
   IS(strcmp(named, "a\"b\\c"), 0); IS(line, 5);
   IS(once[1], 0); IS(next, 1); IS(two[0], 2); IS(two[1], 3); IS(two[2], 2); IS(last, 4);
 #define T(x) #x

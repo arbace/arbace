@@ -87,42 +87,51 @@ shim_go_key() { { head -1 "$goroot/VERSION"; cat "$@"; } | sha256sum | cut -c1-2
 
 # shim_build_own NAME: test/wasm/js/NAME/main.go built in GOPATH mode; echoes the module's path
 shim_build_own() {
-  local d=$root/test/wasm/js/$1 key out
+  local d=$root/test/wasm/js/$1 key out new
   key=$(shim_go_key "$d/main.go")
   out=$shim_dir/go/own/$1-$key.wasm
   if [ ! -f "$out" ]; then
     mkdir -p "$shim_dir/go/own"
-    (cd "$d" && env $(shim_go_env) GO111MODULE=off "$goroot/bin/go" build -trimpath -o "$out.tmp" main.go) > "$shim_dir/go/own/$1.log" 2>&1 \
-      || { echo "build failed: $(head -1 "$shim_dir/go/own/$1.log" | cut -c1-200)"; return 1; }
-    mv -f "$out.tmp" "$out"
+    # built under a name of its own (two builds at once shared OUT.tmp), the files of builds since killed removed first
+    # (bin/lib/atomic-build.bash's ab_sweep)
+    . "$root/bin/lib/atomic-build.bash" && ab_sweep "$out" || return 1; new=$out.new.$BASHPID
+    (cd "$d" && env $(shim_go_env) GO111MODULE=off "$goroot/bin/go" build -trimpath -o "$new" main.go) > "$shim_dir/go/own/$1.log" 2>&1 \
+      || { rm -f "$new"; echo "build failed: $(head -1 "$shim_dir/go/own/$1.log" | cut -c1-200)"; return 1; }
+    mv -f "$new" "$out"
   fi
   echo "$out"
 }
 
 # shim_build_test: syscall/js's test binary
 shim_build_test() {
-  local key out
+  local key out new
   key=$(shim_go_key "$goroot"/src/syscall/js/*.go "$goroot"/src/syscall/js/*.s)
   out=$shim_dir/go/syscall_js-$key.wasm
   if [ ! -f "$out" ]; then
     mkdir -p "$shim_dir/go"
-    (cd "$goroot/src" && env $(shim_go_env) "$goroot/bin/go" test -c -trimpath -o "$out.tmp" syscall/js) > "$shim_dir/go/syscall_js.log" 2>&1 \
-      || { echo "build failed: $(head -1 "$shim_dir/go/syscall_js.log" | cut -c1-200)"; return 1; }
-    mv -f "$out.tmp" "$out"
+    # built under a name of its own (two builds at once shared OUT.tmp), the files of builds since killed removed first
+    # (bin/lib/atomic-build.bash's ab_sweep)
+    . "$root/bin/lib/atomic-build.bash" && ab_sweep "$out" || return 1; new=$out.new.$BASHPID
+    (cd "$goroot/src" && env $(shim_go_env) "$goroot/bin/go" test -c -trimpath -o "$new" syscall/js) > "$shim_dir/go/syscall_js.log" 2>&1 \
+      || { rm -f "$new"; echo "build failed: $(head -1 "$shim_dir/go/syscall_js.log" | cut -c1-200)"; return 1; }
+    mv -f "$new" "$out"
   fi
   echo "$out"
 }
 
 # shim_build_scene: the demo (wasm/demo's ./scene/) for js/wasm
 shim_build_scene() {
-  local key out
+  local key out new
   key=$( (cd "$root" && find wasm/demo -type f | LC_ALL=C sort | xargs sha256sum; head -1 "$goroot/VERSION") | sha256sum | cut -c1-24)
   out=$shim_dir/go/scene-$key.wasm
   if [ ! -f "$out" ]; then
     mkdir -p "$shim_dir/go"
-    (cd "$root/wasm/demo" && env $(shim_go_env) GO111MODULE=on GOWORK=off "$goroot/bin/go" build -trimpath -o "$out.tmp" ./scene/) \
-      > "$shim_dir/go/scene-build.log" 2>&1 || { echo "build failed: $(head -1 "$shim_dir/go/scene-build.log" | cut -c1-200)"; return 1; }
-    mv -f "$out.tmp" "$out"
+    # built under a name of its own (two builds at once shared OUT.tmp), the files of builds since killed removed first
+    # (bin/lib/atomic-build.bash's ab_sweep)
+    . "$root/bin/lib/atomic-build.bash" && ab_sweep "$out" || return 1; new=$out.new.$BASHPID
+    (cd "$root/wasm/demo" && env $(shim_go_env) GO111MODULE=on GOWORK=off "$goroot/bin/go" build -trimpath -o "$new" ./scene/) \
+      > "$shim_dir/go/scene-build.log" 2>&1 || { rm -f "$new"; echo "build failed: $(head -1 "$shim_dir/go/scene-build.log" | cut -c1-200)"; return 1; }
+    mv -f "$new" "$out"
   fi
   echo "$out"
 }

@@ -129,7 +129,7 @@ void f200(void) { enum E e = A; int *p = 0; e = p; } /* { dg-error "incompatible
 void f201(void) { enum E e = (void *)0; } /* { dg-error "incompatible types when initializing type .enum E. using type" } */
 void f202(void) { union U un = {}; V4 v4 = {}; un = v4; } /* { dg-error "incompatible types when assigning to type .union U. from type" } */
 typedef union { V4 v; F4 f; } __attribute__((transparent_union)) TU; void ft(TU);
-void f203(void) { V4 v4 = {}; F4 f4 = {}; ft(v4); ft(f4); }
+void f203(void) { V4 v4 = {}; F4 f4 = {}; ft(v4); ft(f4); } /* { dg-error "incompatible type for argument 1" } */
 typedef _Decimal32 D3 __attribute__((vector_size(16))); struct bf { int a : 3; };
 void f210(void) { D3 d = {}; _Decimal32 x = 1; _Decimal64 y = 1; d - x; d - 1.0dd; d - y; } /* { dg-error "conversion of scalar ._Decimal64. to vector.* involves truncation" } */
 void f211(void) { D3 d = {}; d - 1; } /* { dg-error "conversion of scalar .int. to vector.* involves truncation" } */
