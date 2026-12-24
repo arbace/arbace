@@ -873,6 +873,10 @@
   [^Cpp c ^String op ^String nm ^Tok at]
   (let [cfg (.-cfg c)
         k (if (and (= op "__has_extension") (= :errors (:pedantic cfg))) "__has_feature" op)
+        ;; (a feature's name between two underscores and two is the feature's, has_feature_p; `__tls__` was 0, c-pp-dg-1224)
+        nm (if (and (#{"__has_feature" "__has_extension"} op) (> (count nm) 4) (.startsWith nm "__") (.endsWith nm "__")
+                    (nil? (get (:has cfg) [k nm])))
+             (subs nm 2 (- (count nm) 2)) nm)
         v (get (:has cfg) [k nm])]
     (cond
       ;; (C's: a name some standards alone answer: c/target/dialect.edn's groups)
@@ -2400,7 +2404,7 @@
         pos-str (fn [^Tok t] (pos-str (if (= "_Pragma_" (some-> ^CFile (.-pf t) .-name)) (x 0) t)))
         verb (src (x 2))
         nm (fn [] (when (and (>= (count x) 6) (= (ch (x 3)) \() (= (ch (x 4)) :STRINGLITERAL) (= (ch (x 5)) \)))
-                    (let [s (src (x 4))] (subs s 1 (dec (count s))))))]
+                    (let [s (src (x 4))] (mkey (subs s 1 (dec (count s)))))))] ; (one name in UTF-8 or \\u, c-pp-dg-1224)
     (when (and (#{"push_macro" "pop_macro"} verb) (nil? (nm)))
       (eh c (str (pos-str (x 2)) ": invalid '#pragma " verb "' directive")))
     ;; (gcc's do_pragma_dependency; its warning, a file newer than this one, is the times' matter)
@@ -2444,6 +2448,7 @@
             (and (> (count x) 3) (= (src (x 3)) "poison"))
             (do (when-let [^Tok t (some #(when-not (or (blank? %) (#{:IDENTIFIER \newline} (ch %))) %) (subvec x 4))]
                   (eh c (str (pos-str t) ": invalid '#pragma GCC poison' directive")))
+                (doseq [^Tok t (subvec x 4) :when (= (.-ch t) :IDENTIFIER)] (.remove ^HashMap (.-macros c) (mkey (.-src t)))) ; (as libcpp)
                 (slot! c POISON (into (or (slot c POISON) #{}) (keep (fn [^Tok t] (when (= (.-ch t) :IDENTIFIER) (.-src t)))) (subvec x 4))))
             (and (> (count x) 3) (= (src (x 3)) "system_header"))
               (let [^Included cur (slot c INCLUDED)]
@@ -2625,7 +2630,8 @@
         (cond
           (:if x)
           (let [x (if (and (seq (:elifs x)) (no-elifdef (:std (.-cfg c)))) (strict-elifs x) x)
-                [line g] (:if x)]
+                [line g] (:if x)
+                _ (when-not (:cxx (.-cfg c)) (poison-check! c line))] ; (`#ifdef` of one was false with no word, c-pp-dg-1224)
             (if (if-group? c line)
               (do (record-directive! c line :taken true) (slot! c TOS g))
               (do (record-directive! c line :taken false)
