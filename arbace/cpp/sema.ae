@@ -2933,6 +2933,9 @@
                   :else nil)))))))
 
 (def ^:dynamic *constraint-depth* 0)
+;; cpp-iter-concepts-1223: when bound to an atom, the count of a constraint's atomic constraints evaluated, constraint-satisfied?'s
+;; :else (test/cpp/selftest/constraint-atoms-count: `&&` and `||` short-circuit, one atom of two evaluated); nil, nothing counted
+(def ^:dynamic *atoms-evaluated* nil)
 ;; (cpp-small: the function templates' specializations whose associated constraints are being checked, [tid args] outermost first,
 ;; arbace.cpp.template/instantiate-fn's)
 (def ^:dynamic *constraint-insts* [])
@@ -3053,13 +3056,45 @@
                (when (System/getenv "CPP_DEPTH_TRACE") (binding [*out* *err*] (println "constraint nodes" (pr-str (map (juxt :kind #(get-in % [:range :begin :offset])) *constraint-node*)))))
                (depth-fatal! "the constraints' satisfaction" (last (filter #(and (map? %) (:range %) (not (#{"ConceptSpecializationExpr" "DeclRefExpr"} (:kind %)))) *constraint-node*))))))
          (fail :template "a constraint's satisfaction depends on itself"))
-       (binding [*constraint-depth* (inc (long *constraint-depth*)) *constraint-node* (if (checking?) (conj (or *constraint-node* []) rc) *constraint-node*)
+       ;; (cpp-iter-concepts-1223: a constraint's satisfaction is its own answer, [temp.constr.atomic]/3 -- a substitution that
+       ;; fails in its atoms makes it not satisfied and fails nothing around it: a decltype failed there is no failure of the
+       ;; signature being substituted, whose *decltype-failed* it had set (39b0367028's sig-failed, any refusal since
+       ;; 70e27c9ba9): ranges::swap's noexcept asked is_nothrow_move_assignable of a class with an operator= from
+       ;; basic_string_view, whose range constructor's requires-clause failed at ranges::__access::__begin's decltype
+       ;; (range_value_t), and the operator() dropped -- swappable, movable, weakly_incrementable and output_iterator false for
+       ;; <format>'s _Sink_iter, std::format's __write no candidate)
+       (binding [*decltype-failed* nil
+                 *constraint-depth* (inc (long *constraint-depth*)) *constraint-node* (if (checking?) (conj (or *constraint-node* []) rc) *constraint-node*)
                  *constraint-stack* (when (System/getenv "CPP_CONCEPT_TRACE") (conj (or *constraint-stack* []) (let [t (str (node-text rc))] (subs t 0 (min 60 (count t))))))]
          ;; (the checker's position stays the call's: the constraint's nodes are the template's)
          (let [a *at* saved (some-> a deref)]
            (try (if (and (checking?) (= ::bad (atom-types-check scope rc)))
                   false
-                  (not= 0 (long (const-int scope rc))))
+                  ;; (cpp-iter-concepts-1223: the conjunction's and disjunction's operands in order, short-circuited,
+                  ;; [temp.constr.op]/3-4: the second not substituted when the first decides, `requires (sizeof(T) == 1) &&
+                  ;; (boom<T>())` of an int not satisfied, boom<int>'s static_assert never instantiated; `A || B` true by A alone)
+                  ;; (and each atom with a flag of its own, [temp.constr.atomic]/3: a decltype failed in its substitution
+                  ;; makes it not satisfied -- decltype-of with no flag gives a stand-in type, on which `!same<Foo<T>, long>`
+                  ;; had been true for a T without foo; and in the code generator a disjunction's first operand whose
+                  ;; substitution fails is not satisfied, the second then deciding, `(T::v > 0) || (sizeof(T) == 4)` of an
+                  ;; int satisfied; the checker's such failure still the whole constraint's, its explanation kept)
+                  ((fn sat [n]
+                     (let [k (:kind n)]
+                       (cond (#{"ParenExpr" "ExprWithCleanups"} k) (sat (first (kids n)))
+                             (and (= "BinaryOperator" k) (#{"&&" "||"} (:opcode n)))
+                             (let [[a b] (kids n)
+                                   va (if (and (= "||" (:opcode n)) (not (checking?)))
+                                        (try (sat a)
+                                             (catch arbace.lang.ExceptionInfo x
+                                               (if (or (= :depth (:codegen/refused (ex-data x)))
+                                                       (re-find #"depends on itself" (str (ex-message x))))
+                                                 (throw x)
+                                                 false)))
+                                        (sat a))]
+                               (if (= "&&" (:opcode n)) (and va (sat b)) (or va (sat b))))
+                             :else (let [_ (some-> *atoms-evaluated* (swap! inc)) f (atom false) v (binding [*decltype-failed* f] (const-int scope n))]
+                                     (and (not @f) (not= 0 (long v)))))))
+                   rc))
                 (finally (when a (reset! a saved))))))
        (catch arbace.lang.ExceptionInfo e
          (when (or (System/getenv "CPP_TMPL_TRACE") (System/getenv "CPP_CONCEPT_TRACE")) (binding [*out* *err*] (println "constraint not satisfied:" (.getMessage e))))
