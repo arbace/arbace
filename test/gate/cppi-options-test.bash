@@ -8,6 +8,7 @@
 #  - cppi_opts: -fpermissive, an -fabi-version= or -fabi-compat-version= other than g++ 15.2's default, and an -O level of a
 #    program that names __OPTIMIZE__ or __NO_INLINE__ reach ARGS, to be refused by name (rulings 4 and 5)
 #  - bin/lib/cppi/route.bash's cppi_run_refusal: the options the run route refuses by name, whatever CPPI_ROUTE (rulings 4-6)
+#    -ffreestanding and -fno-builtin kept and refused by name (c-options-1224, main's ruling 3)
 #  - arbace.cpp.check/run-judge: a refused program's row `option-refused OPTION: WHY`, in test/cpp/divergences.edn's classes
 #    permissive (-fpermissive) and option-refused (the rest)
 #  - the reader's CP1-CP3: selectors as target-supports-dg.exp reads them (c++NN at the flags so far, two or three elements an
@@ -248,6 +249,13 @@ for o in -fpack-struct -fshort-enums -ffast-math -Ofast -fexcess-precision=stand
 tv=$(echo '-DX -ftrapv' | cppi_opts "$t/plain.C" gnu++17); tr=$(cppi_run_refusal "-DX -ftrapv " "$t/plain.C" 2>&1)
 [ "$tv" = "-DX -ftrapv " ] && [ -z "$tr" ] && ok "-ftrapv taken: [$tv], no refusal" || no "-ftrapv taken: cppi_opts [$tv], want [-DX -ftrapv ]; refusal [$tr], want none"
 refusal "-DX=-ftrapv " "$t/plain.C" ''
+# c-options-1224 (main's ruling 3): -ffreestanding and -fno-builtin kept in ARGS and refused by name, where the lists dropped them;
+# -fno-builtin-abs still left out (g++ 15.2 calls a program's own abs with or without it)
+refusal "-ffreestanding " "$t/plain.C" '^-ffreestanding: a freestanding program'
+refusal "-fno-builtin " "$t/plain.C" "^-fno-builtin: gcc's builtins off"
+a=$(printf '%s' '-ffreestanding -fhosted -fno-builtin -fbuiltin -fno-builtin-abs' | cppi_opts)
+[ "$a" = "-ffreestanding -fno-builtin " ] && ok "cppi_opts: -ffreestanding and -fno-builtin kept, -fno-builtin-abs left out" \
+  || no "cppi_opts: -ffreestanding -fhosted -fno-builtin -fbuiltin -fno-builtin-abs gave [$a]"
 printf '// pthread and std::thread named in a comment alone\nconst char *s = "<thread>";\nint main () {}\n' > "$t/tsthr.C"
 refusal "-fno-threadsafe-statics " "$t/tsthr.C" ''
 printf '#include "pthread.h"\nint main () {}\n' > "$t/tsinc.C"
