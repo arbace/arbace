@@ -44,5 +44,6 @@ int main(void) {
   /* a constant's ~ and -, and a compound literal of the type: 40 bits too */
   printf("~1 %llx %llx %llx %d %.0f -1 %llx\n", (unsigned long long)~(u40)1, gn, (unsigned long long)(~(u40)1 >> 1), ~(u40)1 == 0xfffffffffe, (double)~(u40)1, (unsigned long long)-(u40)1);
   printf("literal %llx %llx %llx %lld %llx\n", (unsigned long long)(((u40){-1}) + 1), (unsigned long long)(((u40){-1}) - 1), (unsigned long long)(u40){s.b - 2}, (long long)(((i40){-1}) * 2), ((unsigned long long){-1}) + 1);
+  printf("_Bool %d %d %d %d\n", (_Bool){2} + 1, (_Bool){0.5}, (_Bool){(u40){256}}, (_Bool){0} - 1);
   u40 *q = &(u40){-1}; ++*q; printf("*q %llx\n", (unsigned long long)*q);
   return 0; }
