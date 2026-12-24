@@ -350,7 +350,9 @@ code. Three kinds of things live here:
   `rustc_ast_pretty/src/pprust/state.rs`'s `gather_comments`), `arbace/rust/front/lower.ae` (AST to HIR after
   `rustc_ast_lowering/src/{lib,item,expr,pat,block,format}.rs`) and `arbace/rust/front/hir_pretty.ae` (the HIR printer after
   `rustc_hir_pretty/src/lib.rs`, with `pprust/state.rs`'s PrintState, token streams and macro definitions, and
-  `rustc_ast/src/util/literal.rs`'s literal display) port rustc 1.99.1, the same revision and sources, by hand on 2026-11-05 (RF6,
+  `rustc_ast/src/util/literal.rs`'s literal display) and `arbace/rust/front/ast_pretty.ae` (2026-12-23: the texts of stringify!, dbg!
+  and assert! after `rustc_ast_pretty/src/pprust/state.rs`, `state/{expr,fixup,item}.rs` and `rustc_ast/src/util/{classify,parser}.rs`)
+  port rustc 1.99.1, the same revision and sources, by hand on 2026-11-05 (RF6,
   doc/rust/FRONTEND-SURVEY.md, "As built: RF6"; LICENSE.md names the files; MIT OR Apache-2.0); evaluated from the checkout, not
   embedded, out of `gate_key` (RFS13).
   `arbace/rust/front/collect.ae` (collection: the def collector after `rustc_resolve/src/def_collector.rs`, generics, types,

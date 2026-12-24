@@ -1,0 +1,714 @@
+;; Ported from rustc 1.99.1 (https://github.com/rust-lang/rust at 58cf8f9c3, the sources of Alpine's
+;; rust-src-1.99.1-r0, pinned by tools/rsdump/apks.sha256): compiler/rustc_ast_pretty/src/pprust/state.rs (print_tts,
+;; space_between, print_mac_common, paths, types, patterns, blocks, statements), state/expr.rs, state/fixup.rs, state/item.rs
+;; (print_fn), and of compiler/rustc_ast/src/util/{classify,parser}.rs and ast.rs the precedences; rustc is dual-licensed
+;; MIT OR Apache-2.0 (LICENSE.md, "Rust (rustc 1.99.1)").
+
+(ns arbace.rust.front.ast-pretty
+  "rust-front-diff-1223: the texts a program can print of its own source: `stringify!` and `dbg!` are the token stream's
+  (tts-text, over the dump's token trees), `assert!` the parsed condition's (expr-text, over the parser's Expr forms), each as
+  rustc's pretty printer writes it. What has no printer here (an item in a block, inline assembly) is refused by name. No comments:
+  rustc's State here has none"
+  (:require [arbace.rust.front.pp :as pp] [arbace.string :as str]))
+
+(def ^:dynamic *crate-of* "The crate `$crate` names at an expansion's mark, a function of the mark: \"crate\", or a crate's name" (constantly nil))
+(def ^:dynamic *fault* "A rule left out by name, for bin/rust-front std-rows' controls" nil)
+
+(defn- refuse [what] (throw (ex-info (str "expand: the text of " what) {:expand true})))
+(defn- fv [x k] (loop [s (next x)] (when s (if (= k (first s)) (second s) (recur (nnext s))))))
+(defn- some-val [x] (when (and (seq? x) (= 'Some (first x))) (second x)))
+(defn- head [x] (if (seq? x) (first x) x))
+(defn- mark-of [s] (cond (vector? s) (nth s 4 0) (seq? s) (last s) :else 0))
+
+;; ---------------------------------------------------------------------------------------------
+;; Tokens
+
+(def ^:private punct-text
+  '{Eq "=" Lt "<" Le "<=" EqEq "==" Ne "!=" Ge ">=" Gt ">" Bang "!" Tilde "~" OrOr "||" AndAnd "&&" Plus "+" Minus "-" Star "*" Slash "/"
+    Percent "%" Caret "^" And "&" Or "|" Shl "<<" Shr ">>" PlusEq "+=" MinusEq "-=" StarEq "*=" SlashEq "/=" PercentEq "%=" CaretEq "^="
+    AndEq "&=" OrEq "|=" ShlEq "<<=" ShrEq ">>=" At "@" Dot "." DotDot ".." DotDotDot "..." DotDotEq "..=" Comma "," Semi ";" Colon ":"
+    PathSep "::" RArrow "->" LArrow "<-" FatArrow "=>" Pound "#" Dollar "$" Question "?" SingleQuote "'"})
+
+(defn- lit-text "literal_to_string" [l]
+  (let [k (fv l :kind) s (fv l :symbol) hashes (when (seq? k) (apply str (repeat (second k) "#")))]
+    (str (case (head k)
+           Byte (str "b'" s "'") Char (str "'" s "'") Str (str "\"" s "\"") StrRaw (str "r" hashes "\"" s "\"" hashes)
+           ByteStr (str "b\"" s "\"") ByteStrRaw (str "br" hashes "\"" s "\"" hashes)
+           CStr (str "c\"" s "\"") CStrRaw (str "cr" hashes "\"" s "\"" hashes)
+           (str s))
+         (some-val (fv l :suffix)))))
+
+(defn- dollar-crate [mark]
+  (let [c (*crate-of* mark)]
+    (cond (nil? c) (refuse "$crate, whose crate is not known") (#{"crate" "self" "super" "Self"} c) c :else (str "::" c))))
+
+(defn- doc-text [kind style s]
+  (case [kind style] [Line Outer] (str "///" s) [Line Inner] (str "//!" s) [Block Outer] (str "/**" s "*/") [Block Inner] (str "/*!" s "*/")))
+
+(defn- token-text [t dollar?]
+  (let [k (fv t :kind)]
+    (case (head k)
+      (Ident NtIdent) (cond (and dollar? (= "$crate" (second k))) (dollar-crate (mark-of (fv t :span)))
+                            (= 'Yes (nth k 2)) (str "r#" (second k))
+                            :else (second k))
+      (Lifetime NtLifetime) (if (= 'Yes (nth k 2)) (str "'r#" (subs (second k) 1)) (second k))
+      Literal (lit-text (second k))
+      DocComment (doc-text (nth k 1) (nth k 2) (nth k 3))
+      (or (get punct-text k) (refuse (str "the token " (pr-str k)))))))
+
+(defn- tok-kind [tt] (when (= 'Token (first tt)) (fv (second tt) :kind)))
+(defn- punct? [tt] (contains? punct-text (tok-kind tt)))
+(defn- ident-tok? [tt] (contains? '#{Ident NtIdent} (head (tok-kind tt))))
+(defn- delim [tt] (when (= 'Delimited (first tt)) (head (nth tt 3))))
+
+;; Ident::is_reserved, at the edition of the token's span (*edition*)
+(def ^:private kw-always
+  #{"_" "as" "break" "const" "continue" "crate" "else" "enum" "extern" "false" "fn" "for" "if" "impl" "in" "let" "loop" "match" "mod" "move"
+    "mut" "pub" "ref" "return" "self" "Self" "static" "struct" "super" "trait" "true" "type" "unsafe" "use" "where" "while"
+    "abstract" "become" "box" "do" "final" "macro" "override" "priv" "typeof" "unsized" "virtual" "yield" "$crate" "{{root}}"})
+(def ^:dynamic *edition* 2024)
+(defn- reserved? [s]
+  (or (contains? kw-always s) (and (>= *edition* 2018) (contains? #{"async" "await" "dyn" "try"} s)) (and (>= *edition* 2024) (= "gen" s))))
+
+(defn- space-between? [a b]
+  (let [ka (tok-kind a) kb (tok-kind b)]
+    (cond
+      (= *fault* "rf-spaces-everywhere") true
+      (and (= 'DocComment (head ka)) (= 'Line (second ka))) false
+      (and (= 'Dot ka) (not (punct? b))) false
+      (and (= 'Dollar ka) (= 'Ident (head kb))) false
+      (and (contains? '#{Comma Semi Dot} kb) (not (punct? a))) false
+      (and (= 'Ident (head ka)) (= 'Bang kb) (or (not (reserved? (second ka))) (= 'Yes (nth ka 2)))) false
+      (and (= 'Ident (head ka)) (= 'Parenthesis (delim b))
+           (or (not (reserved? (second ka))) (contains? #{"fn" "Self" "pub"} (second ka)) (= 'Yes (nth ka 2)))) false
+      (and (= 'Pound ka) (= 'Bracket (delim b))) false
+      :else true)))
+
+(declare print-path print-tts)
+
+(defn- bclose [p no-space? cb?]
+  (when-not no-space?
+    ;; break_offset_if_not_bol(1, -INDENT_UNIT)
+    (if-not (pp/beginning-of-line? p)
+      (pp/break-offset p 1 -4)
+      (when (pp/hardbreak-tok? (pp/last-token p)) (pp/replace-last-token-still-buffered p [:break -4 pp/size-infinity nil]))))
+  (pp/word p "}")
+  (when cb? (pp/end p)))
+
+(defn- print-mac-common [p header bang? delim open-spacing tts dollar?]
+  (when (= 'Brace delim) (pp/cbox p 4))
+  (when header (print-path p header false 0))
+  (when bang? (pp/word p "!"))
+  (if (= 'Brace delim)
+    (let [open? (and (or (nil? open-spacing) (= 'Alone open-spacing)) (boolean (seq tts)))]
+      (when (or header bang?) (pp/nbsp p))
+      (pp/word p "{")
+      (when open? (pp/space p))
+      (pp/ibox p 0) (print-tts p tts dollar?) (pp/end p)
+      (bclose p (not open?) true))
+    (let [[o c] (case (head delim) Parenthesis ["(" ")"] Bracket ["[" "]"] Invisible ["" ""])]
+      (pp/word p o)
+      (pp/ibox p 0) (print-tts p tts dollar?) (pp/end p)
+      (pp/word p c))))
+
+(defn- print-tt "The tree printed; its spacing" [p tt dollar?]
+  (if (= 'Token (first tt))
+    (do (pp/word p (token-text (second tt) dollar?))
+        (when (= 'DocComment (head (tok-kind tt))) (pp/hardbreak p))
+        (nth tt 2))
+    (let [[_ _ sp d ts] tt]
+      (print-mac-common p nil false (if (= 'Invisible (head d)) d (head d)) (fv sp :open) (second ts) dollar?)
+      (fv sp :close))))
+
+(defn- print-tts [p tts dollar?]
+  (loop [xs (seq tts)]
+    (when xs
+      (let [tt (first xs) sp (print-tt p tt dollar?)]
+        (when-let [nx (first (next xs))]
+          (when (if (= 'Alone sp) (space-between? tt nx) (and (ident-tok? tt) (ident-tok? nx))) (pp/space p)))
+        (recur (next xs))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Names, paths, types, patterns
+
+(declare print-expr print-type print-bounds print-pat print-block print-item-stmt print-stmt print-generic-params)
+
+(defn- ident-text [i]
+  (cond (and (= 'id (head i)) (= "$crate" (second i))) (dollar-crate (nth i 2 0))
+        (= 'label (head i)) (ident-text (second i))
+        (= 'Label (head i)) (ident-text (fv i :ident))
+        :else (str (second i))))
+(defn- print-ident [p i] (pp/word p (ident-text i)))
+
+(defn- commasep [p breaks xs f]
+  (pp/rbox p 0 breaks)
+  (loop [xs (seq xs)]
+    (when xs
+      (f (first xs))
+      (when (next xs) (pp/word-space p ","))
+      (recur (next xs))))
+  (pp/end p))
+
+(defn- commasep-exprs [p xs]
+  (pp/rbox p 0 :inconsistent)
+  (loop [xs (seq xs)]
+    (when xs
+      (print-expr p (first xs) {})
+      (when (next xs) (pp/word p ",") (pp/space-if-not-bol p))
+      (recur (next xs))))
+  (pp/end p))
+
+(defn- print-mutability [p m const?] (cond (= 'Mut m) (pp/word-nbsp p "mut") const? (pp/word-nbsp p "const")))
+(defn- print-anon-const [p ac] (print-expr p (fv ac :value) {}))
+
+(defn- print-anon-const-kw "print_expr_anon_const" [p ac attrs]
+  (pp/ibox p 4) (pp/word p "const") (pp/nbsp p)
+  (let [e (fv ac :value) k (fv e :kind)]
+    (if (and (= 'Block (head k)) (= 'None (nth k 2)))
+      (do (pp/cbox p 0) (pp/ibox p 0) (print-block p (second k) attrs true))
+      (print-expr p e {})))
+  (pp/end p))
+
+(defn- print-ret-ty [p o]
+  (when (= 'Ty (head o))
+    (pp/space-if-not-bol p) (pp/ibox p 4) (pp/word-space p "->") (print-type p (second o)) (pp/end p)))
+
+(defn- print-attrs [p attrs style inline?]
+  (let [printed (volatile! false)]
+    (doseq [a attrs :when (= style (fv a :style))]
+      (when-not inline? (pp/hardbreak-if-not-bol p))
+      (let [k (fv a :kind)]
+        (if (= 'DocComment (head k))
+          (do (pp/word p (doc-text (nth k 1) style (nth k 2))) (pp/hardbreak p))
+          (let [it (fv (second k) :item) args (fv it :args) unsafe? (= 'Unsafe (head (fv it :unsafety)))]
+            (pp/word p (if (= style 'Inner) "#![" "#["))
+            (pp/ibox p 0)
+            (when unsafe? (pp/word p "unsafe") (pp/popen p))
+            (case (head args)
+              Delimited (print-mac-common p (fv it :path) false (fv (second args) :delim) nil (second (fv (second args) :tokens)) true)
+              Empty (print-path p (fv it :path) false 0)
+              Eq (do (print-path p (fv it :path) false 0) (pp/space p) (pp/word-space p "=")
+                     (let [q (pp/printer)] (print-expr q (fv args :expr) {}) (pp/word p (pp/eof q)))))
+            (when unsafe? (pp/pclose p))
+            (pp/end p)
+            (pp/word p "]"))))
+      (when inline? (pp/nbsp p))
+      (vreset! printed true))
+    (when (and @printed (not inline?)) (pp/hardbreak-if-not-bol p))
+    @printed))
+
+(defn- print-param [p x closure?]
+  (pp/ibox p 4)
+  (print-attrs p (fv x :attrs) 'Outer true)
+  (let [ty (fv x :ty) pat (fv x :pat)]
+    (if (and closure? (= 'Infer (fv ty :kind)))
+      (print-pat p pat)
+      (do (when-not (= 'Missing (fv pat :kind)) (print-pat p pat) (pp/word p ":") (pp/space p))
+          (print-type p ty))))
+  (pp/end p))
+
+(defn- print-params-and-ret [p decl closure?]
+  (pp/word p (if closure? "|" "("))
+  (commasep p :inconsistent (fv decl :inputs) #(print-param p % closure?))
+  (pp/word p (if closure? "|" ")"))
+  (print-ret-ty p (fv decl :output)))
+
+(defn- print-generic-arg [p a]
+  (case (head a)
+    Lifetime (print-ident p (second a))
+    Type (print-type p (second a))
+    Const (print-anon-const p (second a))))
+
+(defn- print-generic-args [p args colons?]
+  (when colons? (pp/word p "::"))
+  (case (head args)
+    AngleBracketed
+    (do (pp/word p "<")
+        (commasep p :inconsistent (fv (second args) :args)
+                  (fn [a]
+                    (if (= 'Arg (head a))
+                      (print-generic-arg p (second a))
+                      (let [c (second a) k (fv c :kind)]
+                        (print-ident p (fv c :ident))
+                        (when-let [ga (some-val (fv c :gen_args))] (print-generic-args p ga false))
+                        (pp/space p)
+                        (if (= 'Equality (head k))
+                          (let [t (fv k :term)]
+                            (pp/word-space p "=")
+                            (if (= 'Ty (head t)) (print-type p (second t)) (print-anon-const-kw p (second t) [])))
+                          (when (seq (fv k :bounds)) (pp/word-nbsp p ":") (print-bounds p (fv k :bounds))))))))
+        (pp/word p ">"))
+    Parenthesized
+    (let [d (second args)]
+      (pp/word p "(") (commasep p :inconsistent (fv d :inputs) #(if (= 'Param (head %)) (print-param p % false) (print-type p %))) (pp/word p ")")
+      (print-ret-ty p (fv d :output)))
+    ParenthesizedElided (pp/word p "(..)")))
+
+(defn- print-segment [p s colons?]
+  (when-not (= "{{root}}" (second (fv s :ident)))
+    (print-ident p (fv s :ident))
+    (when-let [a (some-val (fv s :args))] (print-generic-args p a colons?))))
+
+(defn- print-path [p path colons? depth]
+  (let [segs (fv path :segments)]
+    (dorun (map-indexed (fn [i s] (when (pos? i) (pp/word p "::")) (print-segment p s colons?)) (take (- (count segs) depth) segs)))))
+
+(defn- print-qpath [p path q colons?]
+  (let [segs (fv path :segments) n (fv q :position)]
+    (pp/word p "<") (print-type p (fv q :ty))
+    (when (pos? n) (pp/space p) (pp/word-space p "as") (print-path p path false (- (count segs) n)))
+    (pp/word p ">")
+    (doseq [s (drop n segs)] (pp/word p "::") (print-segment p s colons?))))
+
+(defn- print-any-path [p q path colons?] (if-let [q (some-val q)] (print-qpath p path q colons?) (print-path p path colons? 0)))
+
+(defn- print-mac [p m]
+  (let [a (fv m :args)] (print-mac-common p (fv m :path) true (fv a :delim) nil (second (fv a :tokens)) true)))
+
+(defn- print-formal-params [p gs] (when (seq gs) (pp/word p "for") (print-generic-params p gs) (pp/nbsp p)))
+
+(defn- print-poly-trait-ref [p t]
+  (let [paren? (= 'Yes (fv t :parens)) m (fv t :modifiers)]
+    (when paren? (pp/popen p))
+    (print-formal-params p (fv t :bound_generic_params))
+    (case (head (fv m :constness)) Always (pp/word-space p "const") Maybe (pp/word-space p "[const]") nil)
+    (when (= 'Async (head (fv m :asyncness))) (pp/word-space p "async"))
+    (case (head (fv m :polarity)) Negative (pp/word p "!") Maybe (pp/word p "?") nil)
+    (print-path p (fv (fv t :trait_ref) :path) false 0)
+    (when paren? (pp/pclose p))))
+
+(defn- print-bounds [p bs]
+  (dorun (map-indexed (fn [i b]
+                        (when (pos? i) (pp/nbsp p) (pp/word-space p "+"))
+                        (case (head b)
+                          Trait (print-poly-trait-ref p (second b))
+                          Outlives (print-ident p (second b))
+                          Use (refuse "a use<..> bound")))
+                      bs)))
+
+(defn- print-generic-params [p gs]
+  (when (seq gs)
+    (pp/word p "<")
+    (commasep p :inconsistent gs
+              (fn [g]
+                (print-attrs p (fv g :attrs) 'Outer true)
+                (let [k (fv g :kind) bs (fv g :bounds)]
+                  (case (head k)
+                    Lifetime (do (print-ident p (fv g :ident))
+                                 (when (seq bs) (pp/word-nbsp p ":") (dorun (map-indexed (fn [i b] (when (pos? i) (pp/word p " + ")) (print-ident p (second b))) bs))))
+                    Type (do (print-ident p (fv g :ident))
+                             (when (seq bs) (pp/word-nbsp p ":") (print-bounds p bs))
+                             (when-let [d (some-val (fv k :default))] (pp/space p) (pp/word-space p "=") (print-type p d)))
+                    Const (do (pp/word-space p "const") (print-ident p (fv g :ident)) (pp/space p) (pp/word-space p ":") (print-type p (fv k :ty))
+                              (when-let [d (some-val (fv k :default))] (pp/space p) (pp/word-space p "=") (print-anon-const p d)))))))
+    (pp/word p ">")))
+
+(defn- print-mt [p mt const?] (print-mutability p (fv mt :mutbl) const?) (print-type p (fv mt :ty)))
+
+(defn- print-type [p t]
+  (pp/ibox p 0)
+  (let [k (fv t :kind) lt (fn [l] (when-let [l (some-val l)] (print-ident p l) (pp/nbsp p)))]
+    (case (head k)
+      Slice (do (pp/word p "[") (print-type p (second k)) (pp/word p "]"))
+      Ptr (do (pp/word p "*") (print-mt p (second k) true))
+      Ref (do (pp/word p "&") (lt (nth k 1)) (print-mt p (nth k 2) false))
+      PinnedRef (do (pp/word p "&") (lt (nth k 1)) (pp/word p "pin ") (print-mt p (nth k 2) true))
+      Never (pp/word p "!")
+      Tup (do (pp/popen p) (commasep p :inconsistent (second k) #(print-type p %)) (when (= 1 (count (second k))) (pp/word p ",")) (pp/pclose p))
+      Paren (do (pp/popen p) (print-type p (second k)) (pp/pclose p))
+      FnPtr (let [f (second k) ext (fv f :ext)]
+              (pp/ibox p 4)
+              (print-formal-params p (fv f :generic_params))
+              (case (head (fv f :safety)) Unsafe (pp/word-nbsp p "unsafe") Safe (pp/word-nbsp p "safe") nil)
+              (case (head ext)
+                Implicit (pp/word-nbsp p "extern")
+                Explicit (do (pp/word-nbsp p "extern") (pp/word p (str "\"" (fv (second ext) :symbol) "\"")) (pp/nbsp p))
+                nil)
+              (pp/word p "fn")
+              (print-params-and-ret p (fv f :decl) false)
+              (pp/end p))
+      Path (print-any-path p (nth k 1) (nth k 2) false)
+      TraitObject (do (when (= 'Dyn (nth k 2 nil)) (pp/word-nbsp p "dyn")) (print-bounds p (second k)))
+      ImplTrait (do (pp/word-nbsp p "impl") (print-bounds p (second k)))
+      Array (do (pp/word p "[") (print-type p (second k)) (pp/word p "; ") (print-anon-const p (nth k 2)) (pp/word p "]"))
+      Infer (pp/word p "_")
+      ImplicitSelf (pp/word p "Self")
+      MacCall (print-mac p (second k))
+      CVarArgs (pp/word p "...")
+      (refuse (str "the type " (head k)))))
+  (pp/end p))
+
+(defn- pat-in-parens-if-or [p x]
+  (if (= 'Or (head (fv x :kind))) (do (pp/popen p) (print-pat p x) (pp/pclose p)) (print-pat p x)))
+
+(defn- print-pat [p x]
+  (let [k (fv x :kind) pats (fn [xs] (commasep p :inconsistent xs #(print-pat p %)))]
+    (case (head k)
+      Wild (pp/word p "_")
+      Never (pp/word p "!")
+      Rest (pp/word p "..")
+      Ident (let [[_ bm id sub] k [_ by-ref m] bm]
+              (when (= 'Mut m) (pp/word-nbsp p "mut"))
+              (when (= 'Yes (head by-ref))
+                (pp/word-nbsp p "ref")
+                (when (= 'Pinned (nth by-ref 1 nil)) (refuse "a pinned reference's pattern"))
+                (when (= 'Mut (last by-ref)) (pp/word-nbsp p "mut")))
+              (print-ident p id)
+              (when-let [s (some-val sub)] (pp/space p) (pp/word-space p "@") (pat-in-parens-if-or p s)))
+      TupleStruct (do (print-any-path p (nth k 1) (nth k 2) true) (pp/popen p) (pats (nth k 3)) (pp/pclose p))
+      Or (do (pp/rbox p 0 :inconsistent)
+             (dorun (map-indexed (fn [i s] (when (pos? i) (pp/space p) (pp/word-space p "|")) (print-pat p s)) (second k)))
+             (pp/end p))
+      Path (print-any-path p (nth k 1) (nth k 2) (not (some-val (nth k 1))))
+      Struct (let [[_ q path fields etc] k etc? (not= 'None (head etc)) empty (and (empty? fields) (not etc?))]
+               (print-any-path p q path true) (pp/nbsp p) (pp/word p "{")
+               (when-not empty (pp/space p))
+               (pp/rbox p 0 :consistent)
+               (loop [fs (seq fields)]
+                 (when fs
+                   (let [f (first fs)]
+                     (pp/cbox p 4)
+                     (when-not (fv f :is_shorthand) (print-ident p (fv f :ident)) (pp/word-nbsp p ":"))
+                     (print-pat p (fv f :pat))
+                     (pp/end p)
+                     (when (next fs) (pp/word p ",") (pp/space-if-not-bol p))
+                     (recur (next fs)))))
+               (pp/end p)
+               (when etc? (when (seq fields) (pp/word-space p ",")) (pp/word p ".."))
+               (when-not empty (pp/space p))
+               (pp/word p "}"))
+      Tuple (do (pp/popen p) (pats (second k)) (when (= 1 (count (second k))) (pp/word p ",")) (pp/pclose p))
+      Box (do (pp/word p "box ") (pat-in-parens-if-or p (second k)))
+      Deref (do (pp/word p "deref!") (pp/popen p) (print-pat p (second k)) (pp/pclose p))
+      Ref (let [[_ inner pin m] k ik (fv inner :kind)]
+            (when (= 'Pinned pin) (refuse "a pinned reference's pattern"))
+            (pp/word p "&") (when (= 'Mut m) (pp/word p "mut "))
+            (if (and (= 'Ident (head ik)) (= '(BindingMode No Mut) (second ik)))
+              (do (pp/popen p) (print-pat p inner) (pp/pclose p))
+              (pat-in-parens-if-or p inner)))
+      Expr (print-expr p (second k) {})
+      Range (let [[_ a b re] k n (fv re :node)]
+              (when-let [a (some-val a)] (print-expr p a {}))
+              (pp/word p (cond (= n '(Included DotDotDot)) "..." (= n '(Included DotDotEq)) "..=" :else ".."))
+              (when-let [b (some-val b)] (print-expr p b {})))
+      Guard (do (pp/popen p) (print-pat p (second k)) (pp/space p) (pp/word-space p "if") (print-expr p (fv (nth k 2) :cond) {}) (pp/pclose p))
+      Slice (do (pp/word p "[") (pats (second k)) (pp/word p "]"))
+      Paren (do (pp/popen p) (print-pat p (second k)) (pp/pclose p))
+      MacCall (print-mac p (second k))
+      (refuse (str "the pattern " (head k))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Expressions: precedence, the FixupContext (a map of its flags), printing
+
+(def ^:private prec-order [:jump :assign :range :lor :land :compare :bitor :bitxor :bitand :shift :sum :product :cast :prefix :unambiguous])
+(def ^:private prec-of (zipmap prec-order (range)))
+(def ^:private binops
+  '{Mul ["*" :product] Div ["/" :product] Rem ["%" :product] Add ["+" :sum] Sub ["-" :sum] Shl ["<<" :shift] Shr [">>" :shift]
+    BitAnd ["&" :bitand] BitXor ["^" :bitxor] BitOr ["|" :bitor] Lt ["<" :compare] Gt [">" :compare] Le ["<=" :compare] Ge [">=" :compare]
+    Eq ["==" :compare] Ne ["!=" :compare] And ["&&" :land] Or ["||" :lor]})
+(def ^:private assign-ops
+  '{AddAssign "+=" SubAssign "-=" MulAssign "*=" DivAssign "/=" RemAssign "%=" BitXorAssign "^=" BitAndAssign "&=" BitOrAssign "|=" ShlAssign "<<="
+    ShrAssign ">>="})
+
+(defn- ekind [e] (head (fv e :kind)))
+
+(defn- precedence "Expr::precedence" [e]
+  (let [k (fv e :kind) plain (if (some #(= 'Outer (fv % :style)) (fv e :attrs)) :prefix :unambiguous)]
+    (prec-of
+     (case (head k)
+       Closure (if (= 'Ty (head (fv (fv (second k) :fn_decl) :output))) plain :jump)
+       Break (if (some-val (nth k 2)) :jump plain)
+       (Ret Yeet) (if (some-val (nth k 1)) :jump plain)
+       Yield (if (= 'Prefix (head (second k))) (if (some-val (second (second k))) :jump plain) plain)
+       Become :jump
+       Range :range
+       Binary (second (binops (fv (nth k 1) :node)))
+       Cast :cast
+       (Assign AssignOp) :assign
+       (AddrOf Let Move Unary) :prefix
+       plain))))
+
+(defn- fix-precedence "FixupContext::precedence" [fx e]
+  (let [k (fv e :kind) h (head k) jump (or (contains? '#{Break Ret Yeet} h) (and (= 'Yield h) (= 'Prefix (head (second k)))))]
+    (cond (and (:begin fx) jump) (prec-of :jump)
+          (and (not (:continue fx)) (or jump (= 'Closure h) (and (= 'Range h) (= 'None (nth k 1))))) (prec-of :prefix)
+          :else (precedence e))))
+
+(defn- leftmost [fx]
+  (assoc fx :stmt false :left-stmt (or (:stmt fx) (:left-stmt fx)) :arm false :left-arm (or (:arm fx) (:left-arm fx)) :begin false :continue true))
+(defn- leftmost-dot [fx]
+  (assoc fx :stmt (or (:stmt fx) (:left-stmt fx)) :left-stmt false :arm (or (:arm fx) (:left-arm fx)) :left-arm false :begin false :continue true))
+(defn- leftmost-op [fx begin?] (assoc (leftmost fx) :begin begin?))
+(defn- rightmost [fx] (assoc fx :stmt false :left-stmt false :arm false :left-arm false))
+
+(defn- complete? "classify::expr_is_complete" [e] (contains? '#{If Match Block While Loop ForLoop TryBlock ConstBlock} (ekind e)))
+(defn- requires-semi? "classify::expr_requires_semi_to_be_stmt" [e]
+  (if (= 'MacCall (ekind e)) (not= 'Brace (fv (fv (second (fv e :kind)) :args) :delim)) (not (complete? e))))
+
+(defn- exterior-struct-lit? "parser::contains_exterior_struct_lit" [e]
+  (let [k (fv e :kind)]
+    (case (head k)
+      Struct true
+      Assign (or (exterior-struct-lit? (nth k 1)) (exterior-struct-lit? (nth k 2)))
+      (AssignOp Binary) (or (exterior-struct-lit? (nth k 2)) (exterior-struct-lit? (nth k 3)))
+      (Await Cast Type Field Index) (recur (nth k 1))
+      Unary (recur (nth k 2))
+      Match (and (= 'Postfix (nth k 3)) (exterior-struct-lit? (nth k 1)))
+      MethodCall (recur (fv (second k) :receiver))
+      false)))
+
+(defn- leading-labeled? "classify::leading_labeled_expr" [e]
+  (let [k (fv e :kind)]
+    (case (head k)
+      (Block Loop) (boolean (some-val (nth k 2)))
+      While (boolean (some-val (nth k 3)))
+      ForLoop (boolean (some-val (fv (second k) :label)))
+      (Assign Await Move Use Call Cast Field Index Try) (recur (nth k 1))
+      (AssignOp Binary) (recur (nth k 2))
+      Match (and (= 'Postfix (nth k 3)) (leading-labeled? (nth k 1)))
+      Range (if-let [a (some-val (nth k 1))] (recur a) false)
+      MethodCall (recur (fv (second k) :receiver))
+      false)))
+
+(defn- trailing-brace? "classify::expr_trailing_brace (a cast to a macro's type apart)" [e]
+  (let [k (fv e :kind)]
+    (case (head k)
+      AddrOf (recur (nth k 3))
+      Assign (recur (nth k 2))
+      (AssignOp Binary) (recur (nth k 3))
+      (Unary Let) (recur (nth k 2))
+      (Break Range) (if-let [v (some-val (nth k 2))] (recur v) false)
+      (Ret Yeet) (if-let [v (some-val (nth k 1))] (recur v) false)
+      (Move Become) (recur (nth k 1))
+      Closure (recur (fv (second k) :body))
+      (Gen Block ForLoop If Loop Match Struct TryBlock While ConstBlock) true
+      MacCall (= 'Brace (fv (fv (second k) :args) :delim))
+      false)))
+
+(defn- ends-with-dot? [e]
+  (let [k (fv e :kind)]
+    (and (= 'Lit (head k)) (= 'Float (fv (second k) :kind)) (= 'None (fv (second k) :suffix)) (str/ends-with? (str (fv (second k) :symbol)) "."))))
+
+(defn- cond-paren [p e paren? fx]
+  (let [paren? (and paren? (not= *fault* "rf-no-parens"))]
+    (when paren? (pp/popen p))
+    (print-expr p e (if paren? {} fx))
+    (when paren? (pp/pclose p))))
+
+(defn- print-as-cond [p e]
+  (cond-paren p e (or (contains? '#{Break Closure Ret Yeet} (ekind e)) (exterior-struct-lit? e)) {:no-struct true}))
+
+(defn- print-call-args [p args] (pp/popen p) (commasep-exprs p args) (pp/pclose p))
+
+(defn- print-label [p l] (when-let [l (some-val l)] (print-ident p l) (pp/word-space p ":")))
+
+(defn- open-boxes [p] (pp/cbox p 0) (pp/ibox p 0))
+
+(defn- print-else [p els]
+  (when els
+    (let [k (fv els :kind)]
+      (open-boxes p)
+      (case (head k)
+        If (do (pp/word p " else if ") (print-as-cond p (nth k 1)) (pp/space p) (print-block p (nth k 2) [] true) (print-else p (some-val (nth k 3))))
+        Block (do (pp/word p " else ") (print-block p (nth k 1) [] true))))))
+
+(defn- print-block
+  "print_block_maybe_unclosed: the head's inner box closed at `{`, its outer one at `}` when CLOSE?"
+  [p b attrs close?]
+  (let [stmts (vec (fv b :stmts))]
+    (when (= 'Unsafe (head (fv b :rules))) (pp/word-space p "unsafe"))
+    (pp/word p "{") (pp/end p)
+    (let [attrs? (print-attrs p attrs 'Inner false)]
+      (dorun (map-indexed (fn [i st]
+                            (let [k (fv st :kind)]
+                              (if (and (= 'Expr (head k)) (= i (dec (count stmts))))
+                                (do (pp/space-if-not-bol p) (print-expr p (second k) {:stmt true} false))
+                                (print-stmt p st))))
+                          stmts))
+      (bclose p (and (not attrs?) (empty? stmts)) close?))))
+
+(defn- print-stmt [p st]
+  (let [k (fv st :kind)]
+    (case (head k)
+      Let (let [l (second k) lk (fv l :kind) init (when (#{'Init 'InitElse} (head lk)) (nth lk 1)) els (when (= 'InitElse (head lk)) (nth lk 2))]
+            (print-attrs p (fv l :attrs) 'Outer false)
+            (pp/space-if-not-bol p) (pp/ibox p 4)
+            (when (some-val (fv l :super_)) (pp/word-nbsp p "super"))
+            (pp/word-nbsp p "let")
+            (pp/ibox p 4) (print-pat p (fv l :pat))
+            (when-let [t (some-val (fv l :ty))] (pp/word-space p ":") (print-type p t))
+            (pp/end p)
+            (when init
+              (pp/nbsp p) (pp/word-space p "=")
+              (cond-paren p init (and els (trailing-brace? init)) {})
+              (when els (pp/cbox p 4) (pp/ibox p 4) (pp/word p " else ") (print-block p els [] true)))
+            (pp/word p ";") (pp/end p))
+      Item (refuse "a block with an item")
+      Expr (do (pp/space-if-not-bol p) (print-expr p (second k) {:stmt true} false) (when (requires-semi? (second k)) (pp/word p ";")))
+      Semi (do (pp/space-if-not-bol p) (print-expr p (second k) {:stmt true} false) (pp/word p ";"))
+      Empty (do (pp/space-if-not-bol p) (pp/word p ";"))
+      MacCall (let [m (second k)]
+                (pp/space-if-not-bol p) (print-attrs p (fv m :attrs) 'Outer false) (print-mac p (fv m :mac))
+                (when (= 'Semicolon (head (fv m :style))) (pp/word p ";"))))))
+
+(defn- print-arm [p a]
+  (when (empty? (fv a :attrs)) (pp/space p))
+  (pp/cbox p 4) (pp/ibox p 0)
+  (print-attrs p (fv a :attrs) 'Outer false)
+  (print-pat p (fv a :pat)) (pp/space p)
+  (when-let [g (some-val (fv a :guard))] (pp/word-space p "if") (print-expr p (if (= 'Guard (head g)) (fv g :cond) g) {}) (pp/space p))
+  (if-let [body (some-val (fv a :body))]
+    (let [k (fv body :kind)]
+      (pp/word-space p "=>")
+      (if (= 'Block (head k))
+        (do (print-label p (nth k 2))
+            (print-block p (nth k 1) [] false)
+            (when (= 'Unsafe (head (fv (nth k 1) :rules))) (pp/word p ",")))
+        (do (pp/end p) (print-expr p body {:arm true}) (pp/word p ","))))
+    (do (pp/end p) (pp/word p ",")))
+  (pp/end p))
+
+(defn- print-struct [p s]
+  (let [fields (vec (fv s :fields)) rest (fv s :rest) rest? (contains? '#{Base Rest} (head rest))]
+    (print-any-path p (fv s :qself) (fv s :path) true) (pp/nbsp p) (pp/word p "{")
+    (when (or (seq fields) rest?)
+      (pp/cbox p 0)
+      (dorun (map-indexed (fn [i f]
+                            (print-attrs p (fv f :attrs) 'Outer false)
+                            (when (zero? i) (pp/space-if-not-bol p))
+                            (when-not (fv f :is_shorthand) (print-ident p (fv f :ident)) (pp/word-nbsp p ":"))
+                            (print-expr p (fv f :expr) {})
+                            (if (or (< i (dec (count fields))) rest?) (pp/word-space p ",") (pp/trailing-comma-or-space p)))
+                          fields))
+      (when rest?
+        (when (empty? fields) (pp/space p))
+        (pp/word p "..")
+        (when (= 'Base (head rest)) (print-expr p (second rest) {}))
+        (pp/space p))
+      (pp/offset p -4)
+      (pp/end p))
+    (pp/word p "}")))
+
+(defn- print-binary [p op a b fx]
+  (let [[text prec] (binops op) prec (prec-of prec) none? (= prec (prec-of :compare)) ak (ekind a)
+        lfx (leftmost-op fx (contains? '#{Sub Mul And Or BitAnd BitOr Shl Lt} op))
+        lp (fix-precedence lfx a) rp (fix-precedence fx b)]
+    (cond-paren p a (or (if none? (<= lp prec) (< lp prec)) (and (= 'Cast ak) (contains? '#{Lt Shl} op)) (and (= 'Let ak) (> prec (prec-of :land)))) lfx)
+    (pp/space p) (pp/word-space p text)
+    (cond-paren p b (<= rp prec) (rightmost fx))))
+
+(defn- print-kind [p e k fx]
+  (let [un (prec-of :unambiguous) expr1 (fn [x] (print-expr p x {}))
+        postfix (fn [x] (cond-paren p x (< (precedence x) un) (leftmost-dot fx)))
+        right (fn [x prec] (cond-paren p x (< (fix-precedence fx x) (prec-of prec)) (rightmost fx)))
+        block (fn [b] (print-block p b (fv e :attrs) true))]
+    (case (head k)
+      Array (do (pp/ibox p 4) (pp/word p "[") (commasep-exprs p (second k)) (pp/word p "]") (pp/end p))
+      ConstBlock (print-anon-const-kw p (second k) (fv e :attrs))
+      Repeat (do (pp/ibox p 4) (pp/word p "[") (expr1 (nth k 1)) (pp/word-space p ";") (print-anon-const p (nth k 2)) (pp/word p "]") (pp/end p))
+      Struct (print-struct p (second k))
+      Tup (do (pp/popen p) (commasep-exprs p (second k)) (when (= 1 (count (second k))) (pp/word p ",")) (pp/pclose p))
+      Call (let [f (nth k 1) ffx (leftmost-op fx true) fk (fv f :kind)]
+             (cond-paren p f (if (= 'Field (head fk))
+                               (not (re-matches #"[0-9]*" (str (second (nth fk 2)))))
+                               (or (< (fix-precedence ffx f) un) (complete? f))) ffx)
+             (print-call-args p (nth k 2)))
+      MethodCall (let [m (second k) r (fv m :receiver)]
+                   (postfix r)
+                   (when (ends-with-dot? r) (pp/word p " "))
+                   (pp/word p ".") (print-segment p (fv m :seg) true)
+                   (print-call-args p (fv m :args)))
+      Binary (print-binary p (fv (nth k 1) :node) (nth k 2) (nth k 3) fx)
+      Unary (do (pp/word p (case (nth k 1) Deref "*" Not "!" Neg "-")) (right (nth k 2) :prefix))
+      AddrOf (let [[_ bk m x] k]
+               (pp/word p "&")
+               (case (head bk) Ref (print-mutability p m false) Raw (do (pp/word-nbsp p "raw") (print-mutability p m true)) Pin (do (pp/word-nbsp p "pin") (print-mutability p m true)))
+               (right x :prefix))
+      Lit (pp/word p (lit-text (second k)))
+      Cast (do (cond-paren p (nth k 1) (< (precedence (nth k 1)) (prec-of :cast)) (leftmost fx)) (pp/space p) (pp/word-space p "as") (print-type p (nth k 2)))
+      Let (let [x (nth k 2)]
+            (pp/word p "let ") (print-pat p (nth k 1)) (pp/space p) (pp/word-space p "=")
+            (cond-paren p x (or (and (:no-struct fx) (exterior-struct-lit? x)) (<= (fix-precedence fx x) (prec-of :land))) {}))
+      If (do (open-boxes p) (pp/word-nbsp p "if") (print-as-cond p (nth k 1)) (pp/space p) (print-block p (nth k 2) [] true) (print-else p (some-val (nth k 3))))
+      While (do (print-label p (nth k 3)) (open-boxes p) (pp/word-nbsp p "while") (print-as-cond p (nth k 1)) (pp/space p) (block (nth k 2)))
+      ForLoop (let [f (second k)]
+                (print-label p (fv f :label)) (open-boxes p) (pp/word-nbsp p "for") (when (= 'ForAwait (fv f :kind)) (pp/word-nbsp p "await"))
+                (print-pat p (fv f :pat)) (pp/space p) (pp/word-space p "in") (print-as-cond p (fv f :iter)) (pp/space p) (block (fv f :body)))
+      Loop (do (open-boxes p) (print-label p (nth k 2)) (pp/word-nbsp p "loop") (block (nth k 1)))
+      Match (let [[_ x arms mk] k attrs (fv e :attrs)]
+              (open-boxes p)
+              (if (= 'Postfix mk) (do (postfix x) (pp/word-nbsp p ".match")) (do (pp/word-nbsp p "match") (print-as-cond p x) (pp/space p)))
+              (pp/word p "{") (pp/end p)
+              (print-attrs p attrs 'Inner false)
+              (doseq [a arms] (print-arm p a))
+              (bclose p (and (empty? attrs) (empty? arms)) true))
+      Closure (let [c (second k) b (fv c :binder)]
+                (when (= 'For (head b)) (print-formal-params p (fv b :generic_params)))
+                (when (= 'Yes (head (fv c :constness))) (pp/word-nbsp p "const"))
+                (when (= 'Static (head (fv c :movability))) (pp/word-space p "static"))
+                (when-let [ck (some-val (fv c :coroutine_kind))]
+                  (case (head ck) Async (pp/word-nbsp p "async") Gen (pp/word-nbsp p "gen") AsyncGen (do (pp/word-nbsp p "async") (pp/word-nbsp p "gen"))))
+                (case (head (fv c :capture_clause)) Value (pp/word-space p "move") Use (pp/word-space p "use") nil)
+                (print-params-and-ret p (fv c :fn_decl) true) (pp/space p)
+                (expr1 (fv c :body)))
+      Block (do (print-label p (nth k 2)) (open-boxes p) (block (nth k 1)))
+      Gen (let [[_ cc b gk] k]
+            (pp/word-nbsp p (case gk Async "async" Gen "gen" AsyncGen "async gen"))
+            (case (head cc) Value (pp/word-space p "move") Use (pp/word-space p "use") nil)
+            (open-boxes p) (block b))
+      Await (do (postfix (nth k 1)) (pp/word p ".await"))
+      Assign (do (cond-paren p (nth k 1) (<= (precedence (nth k 1)) (prec-of :range)) (leftmost fx)) (pp/space p) (pp/word-space p "=") (right (nth k 2) :assign))
+      AssignOp (do (cond-paren p (nth k 2) (<= (precedence (nth k 2)) (prec-of :range)) (leftmost fx)) (pp/space p)
+                   (pp/word-space p (assign-ops (fv (nth k 1) :node))) (right (nth k 3) :assign))
+      Field (let [x (nth k 1)] (postfix x) (when (ends-with-dot? x) (pp/word p " ")) (pp/word p ".") (print-ident p (nth k 2)))
+      Index (let [x (nth k 1) xfx (leftmost-op fx true)]
+              (cond-paren p x (or (< (fix-precedence xfx x) un) (complete? x)) xfx)
+              (pp/word p "[") (expr1 (nth k 2)) (pp/word p "]"))
+      Range (let [[_ a b lim] k sfx (leftmost-op fx true)]
+              (when-let [a (some-val a)]
+                (let [paren? (< (fix-precedence sfx a) (prec-of :lor))]
+                  (cond-paren p a paren? sfx)
+                  (when (and (not paren?) (ends-with-dot? a)) (pp/word p " "))))
+              (pp/word p (if (= 'Closed (head lim)) "..=" ".."))
+              (when-let [b (some-val b)] (right b :lor)))
+      Underscore (pp/word p "_")
+      Path (print-any-path p (nth k 1) (nth k 2) true)
+      Break (let [l (some-val (nth k 1)) x (some-val (nth k 2))]
+              (pp/word p "break")
+              (when l (pp/space p) (print-ident p l))
+              (when x (pp/space p) (cond-paren p x (and (nil? l) (leading-labeled? x)) (rightmost fx))))
+      Continue (do (pp/word p "continue") (when-let [l (some-val (nth k 1))] (pp/space p) (print-ident p l)))
+      (Ret Yeet) (do (pp/word p (if (= 'Ret (head k)) "return" "do yeet")) (when-let [x (some-val (nth k 1))] (pp/word p " ") (print-expr p x (rightmost fx))))
+      MacCall (print-mac p (second k))
+      Paren (do (pp/popen p) (expr1 (nth k 1)) (pp/pclose p))
+      Yield (let [y (second k)]
+              (if (= 'Prefix (head y))
+                (do (pp/word p "yield") (when-let [x (some-val (second y))] (pp/space p) (print-expr p x (rightmost fx))))
+                (do (postfix (second y)) (pp/word p ".yield"))))
+      Try (do (postfix (nth k 1)) (pp/word p "?"))
+      TryBlock (do (open-boxes p) (pp/word-nbsp p "try")
+                   (when-let [t (some-val (nth k 2 nil))] (pp/word-nbsp p "bikeshed") (print-type p t) (pp/space p))
+                   (block (nth k 1)))
+      (refuse (str "the expression " (head k))))))
+
+(defn- print-expr
+  "print_expr_outer_attr_style; INLINE? false at a statement"
+  ([p e fx] (print-expr p e fx true))
+  ([p e fx inline?]
+   (let [k (fv e :kind) attrs (fv e :attrs)]
+     (print-attrs p attrs 'Outer inline?)
+     (pp/ibox p 4)
+     (let [paren? (or (and (:left-stmt fx) (not (requires-semi? e)))
+                      (and (:left-arm fx) (complete? e))
+                      (and (seq attrs) (contains? '#{Binary Cast Assign AssignOp Range} (head k))))]
+       (when paren? (pp/popen p))
+       (print-kind p e k (if paren? {} fx))
+       (when paren? (pp/pclose p)))
+     (pp/end p))))
+
+;; ---------------------------------------------------------------------------------------------
+
+(defn expr-text "pprust::expr_to_string of an Expr form" [e] (let [p (pp/printer)] (print-expr p e {}) (pp/eof p)))
+
+(defn tts-text "pprust::tts_to_string of the dump's token trees: what stringify! gives ($crate as it is written)" [trees]
+  (let [p (pp/printer)] (print-tts p trees false) (pp/eof p)))
