@@ -1,0 +1,164 @@
+(ns arbace.kernel.asm.silent
+  "Where the lifting of machine code went on by a default, without a word, and what it says now (mach-silent-1224; doc/core/SPEC.md §47): bytes
+  that are no instruction and were taken for one, meanings that were wrong, objects and executables read as what they are not. One small case each,
+  with a neighbour that must still be taken; `arbace.kernel.asm`'s sample runs them (bin/core-kernel asm-sample). Each fails on the code before the cure."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.asm.link :as link]
+            [arbace.kernel.asm :as asm]
+            [arbace.kernel.asm.meaning :as m]
+            [arbace.kernel.asm.run :as run]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refusal "What F answers, or the class and words of its refusal." [f]
+  (try (f) (catch arbace.lang.ExceptionInfo e (let [d (ex-data e)] (if-let [c (or (:asm/class d) (:link/unsupported d))] (str (name c) " | " (.getMessage e)) (throw e))))))
+
+(defn- decoded [crop h] (let [bs (asm/unhex h) isa (asm/isa-of crop)] (refusal #(assoc ((:decode isa) {:arch (:arch isa) :bytes bs :off 0 :addr 0x1000}) :isa isa))))
+
+(defn- named "The record of the bytes, with its modifiers; :data when they are no instruction." [crop h]
+  (let [d (decoded crop h)] (if (string? d) d (if (:insn d) (into [(:insn d)] (:mods d)) :data))))
+
+(defn- ran "The cells WANT's names after the instruction H, run by its row from STATE." [tables crop h state want]
+  (refusal (fn [] (let [{:keys [insn ops mods size]} (decoded crop h) t @(tables crop)
+                        e (m/run (m/instance t insn ops mods {:pc 0x1000 :next (+ 0x1000 (long size))}) (merge {:bytes {}} state))]
+                    (or (:trap e) (into {} (for [c (keys want)] [c (get e c)])))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; bytes: [NAME WHAT CROP HEX WANT], WANT the record and its modifiers, or :data
+
+(def ^:private bytes-rows
+  '[["arm64-imm-shift" "add w0, w1, #1 shifted by 24: the shift 10 is reserved (llvm-mc 23.1.5: invalid instruction encoding)" :asm-arm64 "20048011" :data]
+    ["arm64-imm-shift-sub" "subs x0, x1 with the shift 11" :asm-arm64 "2004c0f1" :data]
+    ["arm64-imm-shift-tag" "with the bit set and sf 1 a word may be ADDG's (llvm-mc: addg)" :asm-arm64 "20048091" ["ADDG"]]
+    ["arm64-imm-shift-12" "the shift 01 stays an add's" :asm-arm64 "20044011" ["ADDWri"]]
+    ["amd64-66-movhlps" "66 beside REX.W before movhlps: #UD on an AMD EPYC 7763; LLVM's decoder takes it" :asm-amd64 "66480f12c1" ["MOVHLPSrr" :data16]]
+    ["amd64-66-movlhps" "movlhps" :asm-amd64 "66480f16c1" ["MOVLHPSrr" :data16]]
+    ["amd64-66-movnti" "movnti" :asm-amd64 "66480fc303" ["MOVNTI_64mr" :data16]]
+    ["amd64-66-ldmxcsr" "ldmxcsr" :asm-amd64 "66480fae13" ["LDMXCSR" :data16]]
+    ["amd64-66-stmxcsr" "stmxcsr" :asm-amd64 "66480fae1b" ["STMXCSR" :data16]]
+    ["amd64-66-sfence" "sfence" :asm-amd64 "66480faef8" ["SFENCE" :data16]]
+    ["amd64-66-lea" "where 66 has a form REX.W goes before it: the lea of the TLS sequences" :asm-amd64 "66488d3d00000000" ["LEA64r"]]
+    ["amd64-66-xadd" "xadd, which the processor runs" :asm-amd64 "66480fc1c0" ["XADD64rr"]]
+    ["amd64-rex-rex2" "a REX right before REX2: #UD by Intel's manual (this processor has no APX); LLVM's decoder reads past it" :asm-amd64 "42d50280ff02" :data]
+    ["amd64-rex2" "REX2 alone" :asm-amd64 "d50280ff02" ["CMP8ri"]]])
+
+;; [NAME WHAT CROP HEX STATE WANT]: the row run from STATE's cells, WANT the cells after it
+(def ^:private value-rows
+  '[["amd64-eiz" "lea -1(,%eiz,2) under 67: 0xffffffff on this processor, the sum cut though no register but EIZ says 32 bits" :asm-amd64 "67488d0465ffffffff" {} {RAX 0xffffffff}]
+    ["amd64-riz" "and without 67 not cut" :asm-amd64 "488d0465ffffffff" {} {RAX -1}]
+    ["amd64-bt-67" "bt %eax, (%ebx) past 4 GiB: the word at 0 (SIGSEGV there on this processor), not at 0x100000000" :asm-amd64 "670fa303"
+     {RBX 0xfffffffc RAX 32 :bytes {0 1 1 0 2 0 3 0 0x100000000 0 0x100000001 0 0x100000002 0 0x100000003 0}} {CF 1}]
+    ["amd64-bts-67" "bts the same, below 0: the word at 0xfffffffc" :asm-amd64 "670fab03"
+     {RBX 0 RAX 0xffffffe0 :bytes {0xfffffffc 1 0xfffffffd 0 0xfffffffe 0 0xffffffff 0 -4 0 -3 0 -2 0 -1 0}} {CF 1}]
+    ["amd64-bt-64" "bt with a base of 64 bits goes on past 4 GiB" :asm-amd64 "0fa303"
+     {RBX 0xfffffffc RAX 32 :bytes {0 0 1 0 2 0 3 0 0x100000000 1 0x100000001 0 0x100000002 0 0x100000003 0}} {CF 1}]
+    ["arm64-uqsub-qc" "uqsub v0.4h, v1.4h, v2.4h whose third lane saturates raises QC (the Arm ARM's UQSUB)" :asm-arm64 "202c622e" {Q1 0x0005000100070009 Q2 0x0001000200030004 QC 0} {QC 1 Q0 0x0004000000040005}]
+    ["arm64-uqsub-none" "none saturates: QC stays 0" :asm-arm64 "202c622e" {Q1 5 Q2 5 QC 0} {QC 0 Q0 0}]
+    ["arm64-uqsub-sticky" "and a QC raised before stays" :asm-arm64 "202c622e" {Q1 5 Q2 5 QC 1} {QC 1}]
+    ["arm64-uqsub8-qc" "uqsub of 8h, its highest lane" :asm-arm64 "202c626e" {Q1 0 Q2 0x00010000000000000000000000000000 QC 0} {QC 1 Q0 0}]
+    ["arm64-uqxtn-qc" "uqxtn v0.4h, v1.4s: a lane of 0x10000" :asm-arm64 "2048612e" {Q1 0x00010000000000000000000000000000 QC 0} {QC 1 Q0 0xffff000000000000}]
+    ["arm64-uqxtn2-qc" "uqxtn2 v1.8h, v1.4s, its own operand: asked before it is written" :asm-arm64 "2148616e" {Q1 0x00010000000000000000000000000000 QC 0} {QC 1}]
+    ["arm64-uqxtn-none" "0xffff does not saturate" :asm-arm64 "2048612e" {Q1 0x0000ffff000000000000ffff00000001 QC 0} {QC 0}]])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; relocations: [NAME WHAT CROP SOURCE WANT], WANT the first words of .text once the source is assembled and linked, or a part of the refusal
+
+(def ^:private defs "In an object of its own, or the assembler would have the numbers itself." "\t.globl\tbig\n\t.set\tbig, 0x12345678\n\t.globl\twide\n\t.set\twide, 0x123456789abcdef\n")
+(def ^:private tls "\t.section .tbss,\"awT\",@nobits\n\t.p2align 4\n\t.zero 0x5000\n\t.globl tv\ntv:\t.zero 16\n\t.globl t2\nt2:\t.zero 16\n\t.text\n")
+(def ^:private link-rows
+  [["arm64-uabs-g0" "movz #:abs_g0: of 0x12345678: out of range (ld.lld 23.1.5's words); it was 0x5678" :asm-arm64 "\t.globl\t_start\n_start:\tmovz\tx0, #:abs_g0:big\n"
+    "relocation R_AARCH64_MOVW_UABS_G0 out of range: 305419896 is not in [0, 65535]"]
+   ["arm64-uabs-g1" "g1 of more than 32 bits" :asm-arm64 "\t.globl\t_start\n_start:\tmovz\tx0, #:abs_g1:wide\n" "relocation R_AARCH64_MOVW_UABS_G1 out of range: 81985529216486895 is not in [0, 4294967295]"]
+   ["arm64-uabs-g2" "g2 of more than 48" :asm-arm64 "\t.globl\t_start\n_start:\tmovz\tx0, #:abs_g2:wide\n" "relocation R_AARCH64_MOVW_UABS_G2 out of range: 81985529216486895 is not in [0, 281474976710655]"]
+   ["arm64-uabs-nc" "an _nc group takes its 16 bits" :asm-arm64 "\t.globl\t_start\n_start:\tmovk\tx0, #:abs_g0_nc:big\n" [0xf28acf00]]
+   ["arm64-tprel" "ldr #:tprel_lo12: of an offset past 4095: AAELF64's check, our own words (ld.lld 23 has no such type); it was #0x10" :asm-arm64 (str tls "\t.globl\t_start\n_start:\tldr\tx0, [x1, #:tprel_lo12:tv]\n")
+    "out of range: 20496 is not in [0, 4095]"]
+   ["arm64-tprel-nc" "an _nc one takes its 12 bits" :asm-arm64 (str tls "\t.globl\t_start\n_start:\tldr\tx0, [x1, #:tprel_lo12_nc:tv]\n") [0xf9400820]]
+   ["arm64-weak" "a weak symbol nobody defines, relative to the place: bl and b to the next instruction, adr and adrp the place, as ld.lld links them; prel32 and prel64 0" :asm-arm64
+    "\t.weak\twk\n\t.globl\t_start\n_start:\tbl\twk\n\tb\twk\n\tcbz\tx0, wk\n\ttbz\tx0, #1, wk\n\tadr\tx1, wk\n\tadrp\tx1, wk\n\t.word\twk-.\n\t.xword\twk-.\n"
+    [0x94000001 0x14000001 0xb4000020 0x36080020 0x10000001 0x90000001 0 0 0]]
+   ["arm64-weak-addend" "with addends: bl wk+4, adrp of wk + 0x5010 the place's page and 5, adr wk+3; as ld.lld" :asm-arm64
+    "\t.weak\twk\n\t.globl\t_start\n_start:\tbl\twk+4\n\tadrp\tx1, wk+0x5010\n\tadr\tx1, wk+3\n" [0x94000002 0xb0000021 0x70000001]]
+   ["arm64-weak-prel-g" "movz #:prel_g0: and its fellows count from the next instruction, as ld.lld; g0 was out of range, the others' value wrong" :asm-arm64
+    "\t.weak\twk\n\t.globl\t_start\n_start:\tmovz\tx0, #:prel_g0:wk\n\tmovk\tx0, #:prel_g0_nc:wk+4\n\tmovk\tx0, #:prel_g1:wk\n" [0xd2800080 0xf2800100 0xf2a00000]]
+   ["arm64-weak-hidden" "a hidden one's adrp is address 0's page (then :lo12: makes it null), its adr the place; the first adrp back from the place's page" :asm-arm64
+    "\t.weak\twk\n\t.hidden\twk\n\t.globl\t_start\n_start:\tadr\tx1, wk\n\tadrp\tx1, wk\n" (fn [[a b :as ws]] (and (= 0x10000001 a) (not= 0x90000001 b)))]])
+
+(defn- assembled ^bytes [isa src]
+  (let [f (java.io.File/createTempFile "silent" ".s")]
+    (try (spit f (str "\t.text\n" src))
+         (let [r ((requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file")) (.getPath f) {})]
+           (or (:bytes r) (throw (ex-info (str "assemble: " (or (:error r) (:what r))) {}))))
+         (finally (.delete f)))))
+
+(defn- edited
+  "The bytes B with EDITS, [[PLACE BYTE] ...]; or :rel, the object's first SHT_RELA section said to be SHT_REL; or :profile, that, its section said
+  to be SHT_LLVM_CALL_GRAPH_PROFILE and its one relocation R_*_NONE."
+  ^bytes [^bytes b edits]
+  (let [b (aclone b) w (.order (java.nio.ByteBuffer/wrap b) java.nio.ByteOrder/LITTLE_ENDIAN) head (fn [i] (int (+ (.getLong w 40) (* 64 (long i)))))]
+    (if (keyword? edits)
+      (let [at (long (first (for [i (range (.getShort w 60)) :let [h (long (head i))] :when (= elf/SHT_RELA (.getInt w (int (+ h 4))))] h)))]
+        (.putInt w (int (+ at 4)) elf/SHT_REL)
+        (when (= edits :profile)
+          (.putInt w (int (+ (long (head (.getInt w (int (+ at 44))))) 4)) (unchecked-int elf/SHT_LLVM_CALL_GRAPH_PROFILE))
+          (.putLong w (int (+ at 32)) 16) (.putLong w (int (+ at 56)) 16)
+          (.putInt w (int (+ (.getLong w (int (+ at 24))) 8)) 0)))
+      (doseq [[at x] edits] (aset-byte b at (byte x))))
+    b))
+
+(defn- linked "{:bytes ...} or {:error ...} of the objects, the first one the row's." [isa & bs]
+  (binding [link/*arch* (@#'run/link-arch isa)] (link/link (vec (map-indexed (fn [i b] [(str "small" i ".o") b]) bs)))))
+
+(defn- words "The words of 32 bits of .text in the linked bytes." [b]
+  (let [t (first (filter #(= ".text" (:name %)) (:sections (elf/read-object b)))) w (.order (java.nio.ByteBuffer/wrap ^bytes (:data t)) java.nio.ByteOrder/LITTLE_ENDIAN)]
+    (vec (for [i (range (quot (count (:data t)) 4))] (bit-and 0xffffffff (long (.getInt w (int (* 4 (long i))))))))))
+
+(def ^:private object-rows
+  "An object that is not what its machine says, refused by the linker and by the lifting: [NAME WHAT CROP SOURCE EDITS PART]."
+  [["amd64-x32" "an ELF32 object with x86-64's e_machine (x32's)" :asm-amd64 "\t.globl\t_start\n_start:\tretq\n" nil "ELF32"]
+   ["arm64-ilp32" "with AArch64's (ILP32)" :asm-arm64 "\t.globl\t_start\n_start:\tret\n" nil "ELF32"]
+   ["riscv64-rv32" "with RISC-V's (rv32's c.jal is rv64's c.addiw)" :asm-riscv64 "\t.globl\t_start\n_start:\tret\n" nil "ELF32"]
+   ["amd64-rel" "SHT_REL, the addend in the bytes: it was 0" :asm-amd64 "\t.globl\t_start\n_start:\t.quad\t_start+16\n" :rel "SHT_REL"]
+   ["arm64-rel" "AArch64's" :asm-arm64 "\t.globl\t_start\n_start:\t.xword\t_start+16\n" :rel "SHT_REL"]
+   ["riscv64-rel" "RISC-V's" :asm-riscv64 "\t.globl\t_start\n_start:\t.dword\t_start+16\n" :rel "SHT_REL"]
+   ["amd64-profile" "but LLVM's .llvm.call-graph-profile, whose SHT_REL has no addend: clang's object with a profile is taken" :asm-amd64
+    "\t.globl\t_start\n_start:\tretq\n\t.section\t.llvm.call-graph-profile,\"e\",@progbits\n\t.quad\t_start\n" :profile nil]
+   ["arm64-profile" "and arm64's" :asm-arm64
+    "\t.globl\t_start\n_start:\tret\n\t.section\t.llvm.call-graph-profile,\"e\",@progbits\n\t.xword\t_start\n" :profile nil]])
+
+(defn- elf32 "An ELF32 object of the machine of B with no section but the null one." ^bytes [^bytes b]
+  (let [o (byte-array 96) w (.order (java.nio.ByteBuffer/wrap o) java.nio.ByteOrder/LITTLE_ENDIAN)]
+    (System/arraycopy b 0 o 0 20) (aset-byte o 4 (byte 1))
+    (.putInt w 32 (int 52)) (.putShort w 40 (short 52)) (.putShort w 46 (short 40)) (.putShort w 48 (short 1))
+    o))
+
+;; what `commands` loads: [NAME WHAT EDITS PART], of one small amd64 executable; the first program header is PT_PHDR
+(def ^:private exe-rows
+  [["exe-taken" "the executable itself" [] nil]
+   ["exe-static-pie" "ET_DYN: its relocations were not applied and its addresses are not its own" [[16 3]] "executable: ET_DYN"]
+   ["exe-interp" "PT_INTERP" [[64 3]] "executable: PT_INTERP"]
+   ["exe-object" "ET_REL" [[16 1]] "executable: an object"]
+   ["exe-phentsize" "program headers of another size" [[54 32]] "executable: program headers of 32 bytes"]
+   ["exe-machine" "another machine's" [[18 -13]] "executable: a file of machine 243"]])
+
+(defn rows
+  "[[NAME WHAT WHY-NOT] ...]."
+  [root]
+  (let [tables (into {} (for [c [:asm-amd64 :asm-arm64]] [c (delay (m/read-table (str root "/test/core/mach/" (:arch-dir (asm/isa-of c)) ".edn")))]))
+        same (fn [want got] (when (not= want got) (str (pr-str got) ", not " (pr-str want))))
+        part (fn [want got] (when-not (and (string? got) (str/includes? got want)) (str (if (string? got) got "taken") " (expected " want ")")))
+        said (fn [r] (or (:error r) (:what r)))
+        exe (delay (:bytes (linked (asm/isa-of :asm-amd64) (assembled (asm/isa-of :asm-amd64) "\t.globl\t_start\n_start:\tmovl\t$60, %eax\n\txorl\t%edi, %edi\n\tsyscall\n"))))
+        table (delay (read-string (slurp (str root "/test/core/mach/amd64.edn"))))]
+    (vec (concat
+           (for [[n what crop h want] bytes-rows] [n (str what ", " h) (same want (named crop h))])
+           (for [[n what crop h state want] value-rows] [n (str what ", " h) (same want (ran tables crop h state want))])
+           (for [[n what crop src want] link-rows :let [isa (asm/isa-of crop) r (linked isa (assembled isa src) (assembled isa defs))]]
+             [n what (if (string? want) (part want (said r)) (cond (nil? (:bytes r)) (str (said r)) (fn? want) (let [ws (words (:bytes r))] (when-not (want ws) (pr-str ws))) :else (same want (vec (take (count want) (words (:bytes r)))))))])
+           (for [[n what crop src edits want] object-rows
+                 :let [isa (asm/isa-of crop) b (assembled isa src) b (if edits (edited b edits) (elf32 b)) r (linked isa b)]
+                 [road got] [["linked" (said r)] ["lifted" (refusal #(do (asm/sections (elf/read-object b)) nil))]]]
+             [(str n "-" road) what (if want (part want got) got)])
+           (for [[n what edits want] exe-rows :let [got (refusal #(run/commands :asm-amd64 (edited @exe edits) @table))]]
+             [n what (if want (part want got) (when-not (map? got) (str got)))])))))
