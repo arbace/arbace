@@ -1374,17 +1374,9 @@
       false))
 
   ;; does superclass wc of the world (an interpreted class's nearest) have virtual method key (name and descriptor) for the
-  ;; host's superCall, a member jrt's reflection does not list (a protected one): the host's superCall by key on a plain
-  ;; Object, which is no object of wc's DynSub, so that nothing runs: the DynSub's implementation of the key rejects the
-  ;; receiver before it reads an argument (its type assertion: ClassCastException), where a key it lacks is the host's
-  ;; UnsupportedOperationException (dyncf's superCall; a host without DynSubs: every key's, so none). Any other throwable
-  ;; is taken as the key held, the call's own check (missing) still behind it
-  (method ^:private ^:static worldSuperHas ^boolean [^Class wc ^String key]
-    (try
-      (.superCall (Bytecode/host) (Object.) wc key (new Object/1 0))
-      true
-      (catch UnsupportedOperationException _ false)
-      (catch Throwable _ true)))
+  ;; host's superCall, a member jrt's reflection does not list (a protected one): the host's own lookup (dyncf's superHas; a
+  ;; host without DynSubs: no key)
+  (method ^:private ^:static worldSuperHas ^boolean [^Class wc ^String key] (.superHas (Bytecode/host) wc key))
 
   ;; does a world interface of interpreted class or interface c (its own, its interpreted superclasses' and superinterfaces',
   ;; transitively) declare or inherit the method name of parameter classes pcs and result ret (JVMS 5.4.3.3 step 3, 5.4.3.4
@@ -2207,7 +2199,9 @@
               :else (do (.append sb ch) (recur (unchecked-inc-int i) ai ci))))))
       (.toString sb)))
 
-  ;; ObjectMethods' toString, hashCode and equals of a record (java/lang/runtime/ObjectMethods.java's rules)
+  ;; ObjectMethods' toString, hashCode and equals of a record (java/lang/runtime/ObjectMethods.java's rules). equals: the same
+  ;; object true, calling nothing; another of the class by each component, the last first; a null reference equal to a null
+  ;; alone, another's equals called, the same object's too
   (method ^:private ^:static objectMethod [^BytecodeIndy d ^Object/1 vs]
     (let [o (aget vs 0)
           frs (.-fields d)
@@ -2233,19 +2227,21 @@
             (Integer/valueOf acc))
         (let [x (aget vs 1)]
           (Boolean/valueOf
-            (and (some? x) (identical? (.getClass x) (.getClass o))
-                 (loop [^int i 0]
-                   (if (< i (alength frs))
+            (or (identical? x o)
+             (and (some? x) (identical? (.getClass x) (.getClass o))
+                 (loop [^int i (unchecked-dec-int (alength frs))]
+                   (if (>= i 0)
                        (let [a (BytecodeCode/readField (aget frs i) o)
                              b (BytecodeCode/readField (aget frs i) x)
                              t (.-t (aget frs i))]
                          (if (cond
                                (== t \F) (== 0 (Float/compare (.floatValue (cast Float a)) (.floatValue (cast Float b))))
                                (== t \D) (== 0 (Double/compare (.doubleValue (cast Double a)) (.doubleValue (cast Double b))))
-                               :else (java.util.Objects/equals a b))
-                             (recur (unchecked-inc-int i))
+                               (nil? a) (nil? b)
+                               :else (.equals a b))
+                             (recur (unchecked-dec-int i))
                              false))
-                       true))))))))
+                       true)))))))))
 
   (method ^:private ^:static readField [^BytecodeFieldRef fr o]
     (switch (.-kind fr)
@@ -2752,10 +2748,10 @@
   (method ^:private ^:static unlistedCall [o ^BytecodeMethodRef mr ^Object/1 vs]
     (let [h (Bytecode/host)
           k (.klassOf h o)]
-      (when (and (some? k) (some? (.worldSuper k)))
-        (try
-          (return (.superCall h o (.worldSuper k) (.-key mr) vs))
-          (catch UnsupportedOperationException _ nil)))
+      ;; asked before the call: an UnsupportedOperationException of the method's own (AbstractList.removeRange's, of a list
+      ;; without remove) is the call's, not its absence (jvm-super-unsupported-1224)
+      (when (and (some? k) (some? (.worldSuper k)) (BytecodeCode/worldSuperHas (.worldSuper k) (.-key mr)))
+        (return (.superCall h o (.worldSuper k) (.-key mr) vs)))
       (when (some? (.-missing mr)) (throw (Bytecode/error 5 (.-missing mr))))
       (BytecodeCode/receiverCall o mr vs)))
 

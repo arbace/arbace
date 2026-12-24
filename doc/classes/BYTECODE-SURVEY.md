@@ -36,7 +36,9 @@ translated code), its fields are the object's slots and the Klass's statics, its
 `CF$Klass.init` (JLS 12.4.2), its frames show in stack traces (queue 416's shadow stack). A bytecode method calls an
 interpreted method (Java forms or bytecode) by its `Meth`, a method of the world by reflection (`java.lang.reflect`,
 jrt's member tables: public members) or by the host's super calls (`superCall`, `superCtor`, `superField`: protected
-members of a superclass of the world), as the Java forms' interpreter does (`CF$CallV`, `CF$CallR`, `CF$SuperCall`).
+members of a superclass of the world), as the Java forms' interpreter does (`CF$CallV`, `CF$CallR`, `CF$SuperCall`). Whether the
+superclass has such a method is `superHas`'s answer, asked before the call: an UnsupportedOperationException of the method's own
+(`AbstractQueuedSynchronizer.tryAcquire`'s) is the call's (the fixture `protected-world`, jvm-super-unsupported-1224).
 
 The loader, the interpreter and the verifier are **Java forms** in `arbace/lang/Bytecode.ae` (package `arbace.lang`,
 translated by j2g into the executable and into every program, as `Compiler.ae`'s interpreter is): the class model they

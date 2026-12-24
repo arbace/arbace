@@ -47,3 +47,15 @@ int d3 = F4(1); /* { dg-error "macro .F4. requires 3 arguments, but only 1 given
 #undef __FILE__
 #define __FILE__ "ours"
 char f1[] = __FILE__;
+#define J1(__VA_ARGS__, ...) 1 /* { dg-error "duplicate macro parameter .__VA_ARGS__." } */
+#define J3(x, ...) x##,##__VA_ARGS__
+int j3[] = { J3(1) };
+int j4[] = { J3(1, 2) }; /* { dg-error "pasting .1. and .,. does not give a valid preprocessing token|pasting .,. and .2. does not" } */
+char *j5 = "a" /* c-pp-dg-1224 from here */ "b";
+#define J6 "\x" '\u12'
+#if 0
+"\x" '\u12'
+#endif
+#if '\x' /* { dg-error "..x. used with no following hex digits" } */
+#endif
+int j7 = __has_include; /* { dg-error ".__has_include. used outside of preprocessing directive|missing|requires a header-name" } */

@@ -136,7 +136,8 @@
                      (vec (for [a (nth t 2)] (arg-form a))))
           :fndef (list 'fndef (binding [c/*in-value* true] (c/print-def-path (second t) (nth t 2)))
                        (vec (for [a (nth t 2)] (arg-form a))))
-          :fnptr '(fnptr)
+          ;; (rust-silent-4-1224: a C-variadic one with the number of its fixed inputs, which codegen's call type needs)
+          :fnptr (if (:c-variadic (second t)) (list 'fnptr (count (:inputs (second t)))) '(fnptr))
           :param (list 'param (nth t 2))
           ;; queue n-rust-dyn (448-4 (a) 2): a trait object as the helper writes it, `(dyn)` (its principal, projections and
           ;; auto traits in the text alone; the metadata keeps the type)
@@ -1038,7 +1039,12 @@
       ;; queue 827: ExprKind::InlineAsm (`asm!`, its operands not kept by the expansion): the unsafety check's operation; MIR
       ;; building refuses it (category)
       :inline-asm (mk e :inline-asm ty)
-      (unsupported "an expression" (or (:ast e) (:kind e))))))
+      ;; (rust-silent-3-1224: an `async`, `gen` or `async gen` block, all three the parser's Gen, by what it is)
+      (case (str (:ast e))
+        "Gen" (unsupported "an `async` or `gen` block, whose coroutine is not built")
+        "AsyncClosure" (unsupported "an async closure, whose coroutine is not built")
+        "Await" (unsupported "an `.await`, whose coroutine is not built")
+        (unsupported "an expression" (or (:ast e) (:kind e)))))))
 
 (defn- pointer-cast-kind [k]
   (let [s (str k) i (str/index-of s "(")] (if i (subs s (inc i) (str/last-index-of s ")")) "Unsize")))
@@ -1074,6 +1080,7 @@
              ;; std's catch_unwind reifies do_call into the intrinsic's `try_fn: unsafe fn(*mut u8)`, `ReifyFnPointer(Unsafe)`)
              :cast (cond (and (= :closure (first (:ty x))) (= :fnptr (first target))) (str "ClosureFnPointer(" (fnptr-safety target) ")")
                          (and (= :fndef (first (:ty x))) (= :fnptr (first target))) (str "ReifyFnPointer(" (fnptr-safety target) ")")
+                         (and (= :fnptr (first (:ty x))) (= :fnptr (first target))) "UnsafeFnPointer"   ; (rust-silent-3-1224: a safe one as an unsafe one)
                          ;; (queue 600c, board 600c-3: a mutable one made const; a const raw pointer to a trait object
                          ;; unsized to one, `*const dyn Any` to `*const dyn Any`, is Unsize)
                          ;; (queue 600k, the host's second review: and a mutable one to a trait object too, `*mut dyn Tr` to
@@ -1556,17 +1563,25 @@
               :downcast t))
           (if (:upvar p) (:base-ty (first (filter #(= (:upvar p) (:var %)) *captures*))) (local-ty (:local p))) (:proj p)))
 
+(defn- uncaptured?
+  "rust-silent-4-1224 (PlaceBuilder::try_to_place): whether place P is within a variable of the function around that this closure does not
+  capture, as its only patterns bind and read nothing of it (`|| { let _ = z; }`): it is neither mentioned nor read"
+  [p]
+  (and (some? (:upvar (resolve-upvar p))) (not= tc/*fault* "rf-upvar-mentioned")))
+
 (defn- place-form [p]
-  (when (:upvar p) (unsupported "an unresolved upvar place" (:upvar p)))
-  (apply list 'place (:local p)
-         (for [e (:proj p)]
-           (case (first e)
-             :deref '(deref)
-             :field (list 'field (second e) (ty-form (nth e 2)))
-             :index (list 'index (second e))
-             :cindex (list 'cindex (nth e 1) (nth e 2) (nth e 3))
-             :subslice (list 'subslice (nth e 1) (nth e 2) (nth e 3))
-             :downcast (list 'downcast (second e) (nth e 2))))))
+  ;; (a pattern's place within a variable captured in part, `|| { let (_, n) = z; n }`, is resolved here, where all of it is known)
+  (let [p (resolve-upvar p)]
+    (when (:upvar p) (unsupported "an unresolved upvar place" (:upvar p)))
+    (apply list 'place (:local p)
+           (for [e (:proj p)]
+             (case (first e)
+               :deref '(deref)
+               :field (list 'field (second e) (ty-form (nth e 2)))
+               :index (list 'index (second e))
+               :cindex (list 'cindex (nth e 1) (nth e 2) (nth e 3))
+               :subslice (list 'subslice (nth e 1) (nth e 2) (nth e 3))
+               :downcast (list 'downcast (second e) (nth e 2)))))))
 
 (defn- new-local! [ty & {:keys [mut scope user] :or {mut true scope 0}}]
   (let [n (count (:locals (st)))] (upd! update :locals conj (cond-> {:ty ty :mut mut :scope scope} user (assoc :user true))) n))
@@ -2531,7 +2546,7 @@
              [bb (list 'aggregate '(tuple) (mapv op-form os))])
     :closure (let [info (:info x)
                    ;; as_rvalue: the closure's fake reads pushed before its operands are made
-                   bb (reduce (fn [bb [px cause]] (let [[bb p] (as-place bb px)] (push! bb (list 'fake-read cause (place-form p))) bb))
+                   bb (reduce (fn [bb [px cause]] (let [[bb p] (as-place bb px)] (when-not (uncaptured? p) (push! bb (list 'fake-read cause (place-form p)))) bb))
                               bb (:fake-reads x))
                    [bb os] (reduce (fn [[bb os] u]
                                      (cond (= :place (category u)) (let [[bb p] (as-place bb u)] [bb (conj os (consume p))])
@@ -3307,7 +3322,7 @@
                   (swap! l assoc :otherwise no)))))
           (reset! next (:fe-start @l)))))
     (when exhaustive?
-      (push! otherwise (list 'fake-read "ForMatchedPlace(None)" (place-form pb)))
+      (when-not (uncaptured? pb) (push! otherwise (list 'fake-read "ForMatchedPlace(None)" (place-form pb))))
       (terminate! otherwise '(unreachable)))
     {:branches (mapv (fn [c] {:sub-branches (sub-branches c)}) cands) :otherwise otherwise :fake-borrows fbs}))
 
@@ -3370,7 +3385,7 @@
 
 (defn- push-ascription! [bb pb ascription]
   ;; ascribe_types: a let's annotation pushed again, ascribed to the matched place before the bindings
-  (when ascription
+  (when (and ascription (not (uncaptured? pb)))
     (let [i (count (:user-types (st)))]
       (upd! update :user-types conj (nth (:user-types (st)) ascription))
       (push! bb (list 'raw (str "AscribeUserType(" (mir/place (place-form pb)) ", +, UserTypeProjection { base: UserType(" i "), projs: [] })"))))))
@@ -3382,7 +3397,7 @@
 
 (defn- lower-scrutinee [bb x]
   (let [[bb p] (as-place bb x)]
-    (push! bb (list 'place-mention (place-form p)))
+    (when-not (uncaptured? p) (push! bb (list 'place-mention (place-form p))))
     [bb p]))
 
 
@@ -3678,7 +3693,7 @@
   (when (map? e)
     (euv-walk-adjustment e)
     (case (:kind e)
-      (:path :qpath :type-relative :lit :continue) nil
+      (:path :qpath :type-relative :lit :continue :const-block) nil   ; (an inline const takes nothing of the text around it)
       :type (euv-walk-expr (:expr e))
       :unary (if (= "*" (:op e)) (euv-walk-expr (:expr e)) (euv-consume (:expr e)))
       :field (euv-walk-expr (:expr e))
@@ -3971,6 +3986,10 @@
             body-expr (if fn? {:node :expr :kind :block :block (:body n) :span (:span (:body n)) :hir-id [(first (:hir-id n)) :body]} (:expr n))
             info (tc/with-solver root (fn [] (closure-analyze (when fn? (map :pat (:params n))) body-expr res edition)))
             v {:res res :closures info}]
+        ;; (rust-silent-3-1224: what typeck could not ask of its closures, their captures not known there)
+        (when-let [needs (when (and tc/*refuse-calls* (seq info)) (seq (:closure-needs (meta res))))]
+          (let [by (into {} (for [[_ ci] info :when (= :closure (first (:ty ci)))] [(second (:ty ci)) {:kind (:kind ci) :tys (mapv :ty (:captures ci))}]))]
+            (tc/with-solver root (fn [] (tc/closure-needs-met! needs (fn [t] (get by (second t))))))))
         (when cache (swap! cache assoc (:id root) v))
         v)))
 
@@ -4067,12 +4086,6 @@
                         (if text text
                         (let [t (ty-text ty)]
                           (str "user_ty: Canonical { value: Ty(" t "), max_universe: U0, var_kinds: [] }, span: " (span-text span) ", inferred_ty: " t)))))}))
-
-(defn uninhabited-adt?
-  "An ADT with no variant (the crate's enums, std's Infallible), the slice's uninhabited ADTs"
-  [t]
-  (let [d (second t)]
-    (and (tc/enum? d) (if (number? d) (empty? (tc/variants-of d)) (empty? (tc/variants-any d))))))
 
 (defn print-built
   "A built body's text as -Zdump-mir prints it after the header line: the user type annotations, then the body"
@@ -4346,7 +4359,9 @@
   (arbace.rust.front.exhaust: E0004, E0005)"
   [thir params const?]
   (when (and *refuse-unresolved* *unsafety-unit*)
-    (refuse-own! (body-check/check thir params const? *closure-kinds*))
+    ;; (rust-silent-3-1224: a repeated closure's Copy by its captures, `[f; 2]`)
+    (refuse-own! (binding [tc/*closure-caps* (fn [t] (when (contains? *closure-tys* (second t)) {:kind (get *closure-kinds* (second t)) :tys (get *closure-tys* (second t))}))]
+                   (body-check/check thir params const? *closure-kinds*)))
     (refuse-own! (exhaust/check thir params const-num))))
 
 (defn- check-mutability!
@@ -4362,7 +4377,7 @@
     (let [at (fn [e] (root-place (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e))))
           es (concat (mutability/check thir params)
                      (mutability/check-init thir {:overflow (boolean (:check-overflow (st)))
-                                                  :uninhabited-adt? uninhabited-adt? :needs-drop? needs-drop?}))
+                                                  :needs-drop? needs-drop?}))
           k (fn [e] (let [sp (at e)]
                       (cond (and (vector? sp) (= 4 (count sp))) (into [0 ""] sp)
                             (and (vector? sp) (= 5 (count sp))) (into [0 (str (first sp))] (subvec sp 1))
@@ -4452,15 +4467,15 @@
     (sort-by #(or (:index-path %) [(:index %)]) (fn [a b] (compare (vec a) (vec b))) @acc)))
 
 (defn build-inline-const
-  "RF13d: construct_const for an inline const (`const { MaybeUninit::uninit() }`) of the fn D: its block into the return
-  place, typed by the fn's typeck root (an InlineConst shares its parent's typeck results), its region tree the parent's
+  "RF13d: construct_const for an inline const (`const { MaybeUninit::uninit() }`) of the fn D (rust-numbering-1224: or of a closure): its
+  block into the return place, typed by the fn's typeck root (an InlineConst shares its parent's typeck results), its region tree the parent's
   (region_scope_tree of the typeck root: visit_body of a non-fn body, var_parent none, a destruction scope)"
   [d e opts]
-  (let [{:keys [res closures]} (root-analysis d (or (:edition opts) 2024) (:root-cache opts))
+  (let [{:keys [res closures]} (root-analysis (if (= tc/*fault* "rf-closure-consts") d (typeck-root d)) (or (:edition opts) 2024) (:root-cache opts))
         x (:expr e)
         t (tc/erase-ty (or (:ty (get res (:hir-id e))) (unsupported "an inline const without a type")))
         name (str (mir-name d) (inline-const-suffix e))]
-    (tc/with-solver d
+    (tc/with-solver (typeck-root d)
       (fn []
         (binding [*edition* (or (:edition opts) 2024) *res* res *self-var* nil *names* {}
                   *body-def* (:id d)   ; (RF13e: its own inline consts named under the fn's path)
@@ -4552,7 +4567,7 @@
                   ;; macro's argument in a closure: std's _print_fmt's `writeln!(.., "{idx:4}: ..")`, `omitted_count`)
                   *self-var* nil *names* (do (when (and closure? (System/getenv "BUILD_CAPTURES")) (binding [*out* *err*] (println "captures" name (pr-str (map (juxt :name :var) captures)) (pr-str (:upvars info)))))
                                              (into {} (for [c captures :when (and (:name c) (:var c))] [(:name c) (:var c)])))
-                  *body-def* (when-not closure? (:id d))
+                  *body-def* (:id d)   ; (rust-numbering-1224: a closure's own, its inline consts named under it)
                   ;; queue 542: a closure's own and its enclosing closures' block items in scope for res-def (typeck's
                   ;; *closure-hirs*: thread_local!'s `__RUST_STD_INTERNAL_VAL` in its closure)
                   c/*closure-hirs* (loop [x d acc []] (if (= "Closure" (:kind x)) (recur (c/def-of (:parent x)) (conj acc (:hir-id (:node x)))) (apply list acc)))

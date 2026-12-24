@@ -2219,7 +2219,10 @@ extendable classes and their superclasses, which jrt's member tables, public mem
 list): the analysis enters them into the classes' infos (`arbace.classes.go/protected-members`), the
 interpreter calls such a method through `Host.superCall` on the object's nearest superclass of the
 world (`CF$CallV`'s fallback) and reads and writes such a field through `Host.superField`
-(`CF$SuperField`).
+(`CF$SuperField`). Whether that superclass has the method is asked before the call, by the native
+`superHas` (`dynCfSupers_C`'s entry; jvm-super-unsupported-1224): `superCall`'s own
+UnsupportedOperationException for a key it lacks cannot be told from the method's
+(`AbstractList.removeRange` of a list without `remove`), so no caller may take it for an absence.
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
 
@@ -2883,15 +2886,17 @@ each check; j2g may generate them later.
   the analyzer; `toString`, `hashCode` and `equals`, which javac links to
   `ObjectMethods.bootstrap`, are generated as `java.lang.runtime.ObjectMethods` computes them in
   jdk26u (`Name[a=1, b=x]`; `31 * h + hash(c)` over the components in order; component-wise
-  equality, `==` for primitives as `Float.compare`/`Double.compare` and `Objects.equals` for
-  references). They are derived members written in Go (amendment C7, accepted 2026-10-09):
+  equality from the last component to the first, `==` for primitives as `Float.compare`/`Double.compare`
+  and `ObjectMethods.eq` for references). They are derived members written in Go (amendment C7, accepted 2026-10-09):
   `toString` is `Name[c1=v1, c2=v2]` (the simple name, each component through `StrOf*`),
   `hashCode` is `31 * h + hash(c)` from 0, a component's hash its wrapper's `hashCode` for a
   primitive (over `J2g_FloatBits` and `J2g_DoubleBits`, `floatToIntBits` and
   `doubleToLongBits`, for the floating ones) and `J2g_ObjHash` (`Objects.hashCode`) for a
   reference, and `equals` is identity, or the same class (`getClass`) and every component
-  equal: `==`, on those bits for the floating ones, and `J2g_ObjEquals` (`Objects.equals`) for
-  references. The helpers are j2g's, in jrt's `j2g_support.go` (§11).
+  equal, the last component first (`makeEquals`' guards nest from the first outward; the control
+  `FxComponentsFirst` of `bin/j2g-check order`): `==`, on those bits for the floating ones, and
+  `J2g_ObjEquals` (`ObjectMethods.eq`: a null equal to a null alone, another's `equals` called, on
+  itself too; not `Objects.equals`, java-records-1224) for references. The helpers are j2g's, in jrt's `j2g_support.go` (§11).
 - **`java-assert`**: each top-level class has `C_assertionsDisabled` (`true` unless jrt's
   configuration enables assertions for it, as `-ea` does); a failed assertion throws
   `AssertionError` with the analyzer's constructor overload.
