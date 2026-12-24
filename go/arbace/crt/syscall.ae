@@ -319,8 +319,9 @@ no descriptor has then closed.
     (delete (.-fds s) fd)
     (let [r (.drop (.-of e))]
       ;; the close of any descriptor of a file ends the process's record locks on it (fcntl(2)): of one that shares the host's
-      ;; with another of the program's, the host sees no close, so it is given one (crt-lock-close-1224)
-      (when (and (.-locked s) (> (.-refs (.-of e)) 0) (!= (.-f (.-of e)) nil))
+      ;; with another of the program's, the host sees no close, so it is given one (crt-lock-close-1224). A vfork child's closes, its
+      ;; file actions' and its table's at its end, are another process's: they end no lock of the parent's
+      (when (and (.-locked s) (not (.-inChild s)) (> (.-refs (.-of e)) 0) (!= (.-f (.-of e)) nil))
         (hostEndLocks (.-f (.-of e))))
       r)))
 
@@ -2383,8 +2384,9 @@ seekdir's); at 0 the directory is read again (rewinddir: a file made or removed 
 (go/method setLk "setLk is F_SETLK, F_SETLKW when wait, on the description's host file. A wait is the host's own, which knows a deadlock between
 processes (EDEADLK), while nothing of the program can run or be told meanwhile; else (opIO: other threads, an interval timer, a child's
 SIGCHLD) the lock is tried again as flock's is, the others running, a signal ending the wait, -ERESTARTSYS (crt-silent-1224: the host's
-wait held the baton, so no thread ran and no alarm came). Named limit: that wait tells no deadlock.
-" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk ^bool wait]
+wait held the baton, so no thread ran and no alarm came). Named limit: that wait tells no deadlock. fd is the call's descriptor: one that
+another thread closed or gave another file while the call waited gets no lock, EBADF (Linux's fcntl_setlk).
+" ^int64 [^{:tag (* Sys)} s ^int fd ^{:tag (* sysFile)} of ^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk ^bool wait]
   (set! (.-locked s) true)
   (when (or (not wait) (not (.opIO s)))
     (when [err (hostSetLk f lk wait)] (!= err nil)
@@ -2395,6 +2397,11 @@ wait held the baton, so no thread ran and no alarm came). Named limit: that wait
   (while true
     (let [err (hostSetLk f lk false)]
       (when (== err nil)
+        (when [e (aget (.-fds s) fd)] (and (or (== e nil) (!= (.-of e) of)) (!= (aget lk 0) 2)) ; F_UNLCK
+          (let [un (deref lk)]
+            (aset un 0 2)
+            (hostSetLk f (addr un) false))
+          (return (- eBADF)))
         (return 0))
       (when (and (!= (errnoOf err) eAGAIN) (!= (errnoOf err) 13)) ; EACCES
         (return (eno err)))
@@ -2469,7 +2476,7 @@ wait held the baton, so no thread ran and no alarm came). Named limit: that wait
               (aset lk 1 (conv int64 (conv int16 (.Load16 m (+ arg 2)))))
               (aset lk 2 (conv int64 (.Load64 m (+ arg 8))))
               (aset lk 3 (conv int64 (.Load64 m (+ arg 16))))
-              (return (.setLk s (.-of e) f (addr lk) (== cmd 7))))))
+              (return (.setLk s fd (.-of e) f (addr lk) (== cmd 7))))))
 
         (return 0)))
 
