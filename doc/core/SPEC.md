@@ -36455,6 +36455,13 @@ are built as recommended, not ruled by the user.
   `llvm-fp-float-dec.ll` (0.8, 0.1 by its hex form, and 1.000000059604644785390625, above a tie, 0x3f800001) runs on all three
   roads to llubi's output, `llvm-fp-float-over.ll` (3.5e+38) and `llvm-fp-float-under.ll` (1.0e-46) required refused by both.
   Built as recommended, not ruled by the user.
+- **A classification native given an x86_fp80** (x87-inf-1224): clang's call of a builtin it does not know, declared implicitly,
+  `call i32 (x86_fp80, ...) @__builtin_isinfl` (tx-O0.pr39228, which aborted on every road: ci's native read the double the
+  argument does not have, 0.0). The direct emission classifies the operand by is.fpclass's reading of its bits (`wide-native-call`:
+  isnan, isinf, isinf_sign, isfinite, isnormal, signbit, fpclassify and isunordered, and the float and long double spellings of
+  ci's table); the composed path's C builder by the value as passed (doc/c/SPEC.md, "The classifications of a wide operand").
+  `llvm-fp80-classify.ll` (nine values, eight classifiers) runs on all three roads; its control `wide-native-as-is` (the call left
+  to the native) fails it on ci and on the evaluator. Built as recommended, not ruled by the user.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.

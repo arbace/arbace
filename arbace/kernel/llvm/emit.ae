@@ -1215,7 +1215,8 @@
 ;; :layout-any (another data layout taken whatever the module observes); llvm-direct-real-1223's, on llvm-real.ll: :vlane-first (each
 ;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
 ;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll; llvm-direct-cures-1223's :fpclass-quiets (a float stored for
-;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll
+;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll; x87-inf-1224's
+;; :wide-native-as-is (a classification native given an x86_fp80 called as before, reading its double), on llvm-fp80-classify.ll
 (def ^:dynamic *eh-mutant* nil)
 
 (def ^:private nomatch -2147483647)
@@ -1503,10 +1504,52 @@
          (or (and (global-ref? callee) (contains? setjmp-names (gname callee)))
              (and (symbol? callee) (contains? (:sj-regs @*fn*) callee))))))
 
+(def ^:private wide-natives
+  ;; x87-inf-1224: the classification natives of ci's table (go/arbace/ci/builtins.ae), each reading its operands as doubles (an
+  ;; Arg's F), and the indices of the operands each classifies (C's builder's native-classifiers)
+  (merge (zipmap ["__builtin_isnan" "__builtin_isnanf" "__builtin_isnanl" "__builtin_isinf" "__builtin_isinff" "__builtin_isinfl"
+                  "__builtin_isinf_sign" "__builtin_isfinite" "__builtin_finite" "__builtin_finitef" "__builtin_finitel"
+                  "__builtin_isnormal" "__builtin_signbit" "__builtin_signbitf" "__builtin_signbitl"]
+                 (repeat [0]))
+         {"__builtin_fpclassify" [5] "__builtin_isunordered" [0 1]}))
+
+(defn- wide-native-call
+  "x87-inf-1224: a call of a declared classification native gn (wide-natives) an operand it classifies an x86_fp80 (clang's call
+  of a builtin it does not know, implicitly declared: pr39228's `call i32 (x86_fp80, ...) @__builtin_isinfl`): [PRE NODE], the
+  class read from the operands' own bits by is.fpclass's reading (fpclass), as the builtin called directly answers of the value;
+  else nil. The native read the double an x86_fp80 argument does not have: 0.0. The control :wide-native-as-is leaves it to the
+  native, as before."
+  [^String gn args rt]
+  (when-let [is (and (not= *eh-mutant* :wide-native-as-is) (get wide-natives gn))]
+    (when (and (= 'llvm/declare (first (:form (get *globals* gn))))
+               (= (count args) (case gn "__builtin_fpclassify" 6 "__builtin_isunordered" 2 1))
+               (some #(= 'x86_fp80 (first (nth args %))) is)
+               (every? #(contains? '#{float double x86_fp80} (first (nth args %))) is))
+      (let [k (fn [i ^long m] (rest (fpclass (first (nth args i)) (tval (nth args i)) m)))
+            x (first is)
+            pre (atom [])
+            c (fn [i m] (let [[p v] (k i m)] (swap! pre into p) v))
+            node (case gn
+                   ("__builtin_isnan" "__builtin_isnanf" "__builtin_isnanl") (c x 3)
+                   ("__builtin_isinf" "__builtin_isinff" "__builtin_isinfl") (c x 0x204)
+                   "__builtin_isinf_sign" (list 'if (c x 0x200) '(i 1) (list 'if (c x 4) '(i -1) '(i 0)))
+                   ("__builtin_isfinite" "__builtin_finite" "__builtin_finitef" "__builtin_finitel") (c x 0x1f8)
+                   "__builtin_isnormal" (c x 0x108)
+                   ("__builtin_signbit" "__builtin_signbitf" "__builtin_signbitl")
+                   (let [p (list 'fp (frame-alloc! 16 16))]
+                     (swap! pre conj (list 'x (list 'ew (list 'wst "q80" p (tval (nth args x))))))
+                     (list 'bin "shr" "u64" (list 'ld "u8" (list 'adds p '(i 9) 1)) '(i 7)))
+                   "__builtin_fpclassify" (let [a (fn [i] (tval (nth args i)))]
+                                            (list 'if (c x 3) (a 0) (list 'if (c x 0x204) (a 1)
+                                                                          (list 'if (c x 0x108) (a 2) (list 'if (c x 0x90) (a 3) (a 4))))))
+                   "__builtin_isunordered" (list 'or (c 0 3) (c 1 3)))]
+        [@pre (if-let [w (int-bits rt)] (norm w node) node)]))))
+
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
         rt (if (and (seq? ty) (= (first ty) 'fn)) (second ty) ty)
-        gn (when (global-ref? callee) (gname callee))]
+        gn (when (global-ref? callee) (gname callee))
+        wn (when (and gn (contains? wide-natives gn) (not= rt 'void)) (wide-native-call gn args rt))]
     (when (and (seq? callee) (= 'asm (first callee)))
       (if (and (= "" (second callee)) (= rt 'void)) nil (no :asm "inline assembly")))
     (cond
@@ -1524,6 +1567,8 @@
           :stmts r
           :pre-value (conj (vec r) (value-stmt res pv (cls rt)))
           :value [(value-stmt res r (if (= rt 'void) :i (cls rt)))]))
+      wn
+      (let [[pre v] wn] (conj (vec pre) (value-stmt res v :i)))
       :else
       (let [cn (cond gn (let [info (get *globals* gn)]
                           (when-not (= :fn (:kind info)) (no :call "a call of the object " gn))
