@@ -36353,14 +36353,17 @@ member it names, by being a template or not, by its parameter types, or for a te
 position ([temp.over.link]/7), resolved where each is declared, so that `Q` and `A::Q`, `size_t` and `std::size_t`, a typedef, `X` and `n::X`,
 `auto f(T) -> bool` and `bool f(T)`, `-> decltype(t.x)` and `-> decltype(u.x)` (the function's parameters by position too), and in a class
 template's specialization `V` and `int`, are one (the text where a type does not resolve), with the same template-head by
-position, [temp.over.link]/6 (cpp-friends-2-1224: `template<class T>` is not `template<int N, class U>` nor `template<class T, class U>`), and by
+position, [temp.over.link]/6 (cpp-friends-2-1224: `template<class T>` is not `template<int N, class U>` nor `template<class T, class U>`, nor
+`template<K T>` nor one with a requires-clause, their constraints compared as written with the parameters by position; a non-type
+parameter's type by its identity, `sz N` of a typedef and `unsigned long N` one), and by
 the specialization a template-id names (`friend bool z<>(A)`, whose `<>` the tree does not keep, read from the text). A friend constructor,
 destructor or conversion function is that member alone. A friend defined in the class is that definition's function, of a class template's
 specialization that specialization's ([temp.friend]/4). A friend class is the class its name names at the friend declaration: a class template's
 specialization, `friend struct D<int>`, and in B<int> `friend struct M<T>`, that one alone; `friend F;` of a template parameter, the argument's
 class; `friend GG;` of a typedef, its class; `friend F;` of a type that is no class, int or an enumeration, nothing ([class.friend]/3), no
 class called F. An unqualified elaborated name is looked up as declared so far in the classes from the befriending one out, each with its
-bases (`friend class F;` in O::C names O::F, or B::F of O's base B, declared before it, not ::F), then in the innermost enclosing namespace, with its
+bases (`friend class F;` in O::C names O::F, or B::F of O's base B, declared before it, not ::F; a member template's instance takes
+O's members declared before the friend declaration alone, not an O::F after the template), then in the innermost enclosing namespace, with its
 inline namespaces, never past it ([basic.lookup.elab]): `class F; namespace n { class C { friend class F; }; class F ... }` befriends n::F, not ::F;
 one that names no class there yet declares one of the innermost enclosing
 namespace ([namespace.memdef]/3), never a class's member declared later (O::F), never `m::S` and never an S declared later in an inline

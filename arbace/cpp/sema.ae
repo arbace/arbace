@@ -13025,15 +13025,20 @@
               in-ns (fn in-ns [s]
                       (or (some cls-of (.get ^java.util.HashMap (:names s) bare))
                           (some (fn [u] (when (cx-inline-ns? u) (in-ns u))) (:usings s))))
-              in-cls (fn in-cls [cid seen]
+              ;; (a806's reading, q2: an enclosing class's own members as declared before the friend declaration, by their places --
+              ;; a member template's instance is analyzed after its class is complete, `class F` of O after O::C<T> not seen at C's
+              ;; definition; a base's, complete before, all)
+              kpos (long (or (:_b k) 0))
+              before? (fn [e] (or (zero? kpos) (nil? (:pos e)) (zero? (long (:pos e))) (< (long (:pos e)) kpos)))
+              in-cls (fn in-cls [cid seen own?]
                        (when (and cid (not (contains? seen cid)))
                          (let [c (abi/cls cid)]
-                           (or (some-> (:scope c) :names (as-> ^java.util.HashMap m (.get m bare)) (as-> es (some cls-of es)))
-                               (some #(in-cls (:cls %) (conj seen cid)) (:bases c))))))]
+                           (or (some-> (:scope c) :names (as-> ^java.util.HashMap m (.get m bare)) (as-> es (some #(when (or (not own?) (before? %)) (cls-of %)) es)))
+                               (some #(in-cls (:cls %) (conj seen cid) false) (:bases c))))))]
           (loop [s cs]
             (cond (nil? s) nil
                   (= :ns (:kind s)) (in-ns s)
-                  (= :class (:kind s)) (or (in-cls (:cls s) #{})
+                  (= :class (:kind s)) (or (in-cls (:cls s) #{} true)
                                            (recur (:parent s)))
                   (= :tparams (:kind s)) (recur (:parent s))
                   :else nil)))
@@ -13186,7 +13191,7 @@
                   (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'friend-tmpl-type) (apply [cs fd])))]
         (abi/update-cls! id update-in [:friend-fn-ids nm] (fnil conj [])
                          (cond-> ent fty (assoc :ty fty)
-                           (and tmpl? (map? ent) (:sig ent)) (assoc :head (some-> (find-ns (quote arbace.cpp.template)) (ns-resolve (quote friend-tmpl-head)) (apply [fd])))))))))
+                           (and tmpl? (map? ent) (:sig ent)) (assoc :head (some-> (find-ns (quote arbace.cpp.template)) (ns-resolve (quote friend-tmpl-head)) (apply [cs fd k])))))))))
 
 (defn- cx-friend-member-access!
   "Queue 499 (the checker): a friend declaration `k` of the class `id` (its scope `cs`) whose function `fd` is a member

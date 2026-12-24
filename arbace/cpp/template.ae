@@ -3851,25 +3851,39 @@
        (catch arbace.lang.ExceptionInfo _ nil)))
 
 (defn- head-by-position
-  "cpp-friends-2-1224: a template-head's parameters by position, [temp.over.link]/6: each one's kind, whether a pack, a non-type
-  parameter's type as written with the earlier parameters' names by their positions, a template template parameter's own kinds."
-  [ps]
-  (let [names (mapv :name ps)]
-    (vec (map-indexed
-           (fn [i p]
-             [(:kind p) (boolean (:pack p))
-              (when (= :value (:kind p))
-                (reduce (fn [q j] (let [nm (nth names j)]
-                                    (if (and (string? nm) (seq nm)) (str/replace q (re-pattern (str "\\b" (java.util.regex.Pattern/quote nm) "\\b")) (str "\\$" j)) q)))
-                        (str/replace (str/trim (str (:qt p))) #"\s+" " ") (range i)))
-              (when (= :template (:kind p)) (or (:kinds p) (some->> (:ttparams p) (mapv (juxt :kind (comp boolean :pack))))))])
-           ps))))
+  "cpp-friends-2-1224: a template-head by position, [temp.over.link]/6: each parameter's kind, whether a pack, a non-type parameter's
+  type resolved in `s` (the head's own scope) as its identity elsewhere, sig-by-position's, so that `sz N` of `typedef unsigned long
+  sz` and `unsigned long N`, `const int N` and `int N`, are one (a806's q5: as written before; the text, its earlier parameters' names
+  by their positions, where it does not resolve), a template template parameter's own kinds, a type parameter's type-constraint as
+  written (a806's q4); then the requires-clauses `rqs`, as written with the parameters' names by their positions (q6)."
+  [ps s rqs]
+  (let [names (mapv :name ps)
+        by-pos (fn [q k] (reduce (fn [q j] (let [nm (nth names j)]
+                                             (if (and (string? nm) (seq nm)) (str/replace q (re-pattern (str "\\b" (java.util.regex.Pattern/quote nm) "\\b")) (str "\\$" j)) q)))
+                                 (str/replace (str/trim (str q)) #"\s+" "") (range k)))
+        ty-of (fn [q i] (or (try (let [t (sema/resolve-type s (str q))] (when (map? t) (sig-by-position (abi/unq t))))
+                                 (catch arbace.lang.ExceptionInfo _ nil))
+                            (by-pos q i)))]
+    (conj (vec (map-indexed
+                 (fn [i p]
+                   [(:kind p) (boolean (:pack p))
+                    (when (= :value (:kind p)) (ty-of (:qt p) i))
+                    (when (= :template (:kind p)) (or (:kinds p) (some->> (:ttparams p) (mapv (juxt :kind (comp boolean :pack))))))
+                    (when (and (= :type (:kind p)) (:tc p)) [(str/replace (str (:tc p)) #"\s+" "") (some-> (:tc-args p) pr-str)])])
+                 ps))
+          (mapv #(some-> % node-text (by-pos (count ps))) rqs))))
 
-(defn friend-tmpl-head "cpp-friends-2-1224: the head of a friend template declaration `fd` by position (head-by-position)." [fd]
-  (head-by-position (tparams fd)))
+(defn friend-tmpl-head
+  "cpp-friends-2-1224: the head of a friend template declaration `fd` (a FunctionTemplateDecl node) of the class whose scope is `cs`,
+  by position (head-by-position), its requires-clause -- on the FriendDecl `k` around it, where the parser keeps it -- and the
+  function's trailing one."
+  [cs fd k]
+  (let [ps (tparams fd)
+        ff (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner fd)))]
+    (head-by-position ps (bind-scope cs ps nil ::friend) [(or (:requiresClause fd) (:requiresClause k)) (:trailingRequiresClause ff)])))
 
 (defn tmpl-head-by-position "cpp-friends-2-1224: the head of the template `t` by position (head-by-position)." [t]
-  (head-by-position (:params t)))
+  (head-by-position (:params t) (sym-scope t) [(:constraint t) (:trailingRequiresClause (:pattern t))]))
 
 (defn tmpl-sig-by-position "cpp-friends-1224: sym-sig of the template `t` by position (sig-by-position), nil when it does not resolve." [t]
   (try (sig-by-position (sym-sig t)) (catch arbace.lang.ExceptionInfo _ nil)))
