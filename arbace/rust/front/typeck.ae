@@ -173,6 +173,14 @@
 (def ^:dynamic *user-self* nil)   ; RF10: atom, a type-relative path's written self type (instantiate_value_path's self_ty.raw)
 (def ^:dynamic *extra* nil)   ; RF10: atom hir-id -> {:ty :adj :callee :pat-adj ...} (unresolved), when the builder asks
 (def ^:dynamic *facts* nil)  ; atom [fact]
+(def ^:dynamic *fault*
+  "rust-diff-1223: a fault planted in the type checker for a control (RF_FAULTS, build-run's rf-fault), else nil: rf-written-args, a path's
+  written arguments left out where a constant is among them or the segment is an enum's or a library struct's; rf-array-order (the passes'),
+  the elements a move left in an array dropped first to last; rf-one-span, one macro's calls at one span; rf-alias-args, an alias's written
+  arguments left out; rf-no-defaults, a parameter not written left open; collect/*any-self*, rf-self-const; expand/*fault*, rf-virtual-line,
+  line!() the virtual file's, rf-no-fragments, a macro's output not told; collect's rf-written-impls-alone, a method probe without the builtin
+  Clone; lower's rf-crate-by-span, `$crate` by a span's mark alone; rf-locals-by-name, a local's type by its name alone;
+  rf-first-function, of two functions merged the first; ast-pretty's rf-no-parens, rf-spaces-everywhere" nil)
 (def ^:dynamic *env* nil)    ; the bindings in scope: [{name type}] innermost last
 (def ^:dynamic *ret* nil)    ; the body's return type
 (def ^:dynamic *ret-pushed* nil)   ; RF13e: atom, the expressions the body's return coercion (a CoerceMany) has taken
@@ -325,7 +333,25 @@
               (swap! *facts* into acc))))
         :else nil))))
 
+(defn binding-key
+  "A binding's identity: its identifier's span (a local path's resolution names it: resolve's binding-span), else its HIR id;
+  with a subpattern the identifier after the binding mode's keywords (queue 600 H4: `ref tail @ ..`, `ref mut x @ P`,
+  `mut x @ P`, written with one space as rustfmt writes them; vec-tail-matching.rs's `tail`)"
+  [p]
+  (let [sp (:span p) n (count (str (:name p)))
+        [l1 c1 l2 c2] (when (sequential? sp) sp)
+        kw (+ (case (:by-ref p) :not 4 :mut 8 0) (if (and (:mutbl p) (not (:by-ref p))) 4 0))]
+    (cond (not (sequential? sp)) (:hir-id p)
+          (:sub p) [l1 (+ c1 kw) l1 (+ c1 kw n)]
+          :else [l2 (- c2 n) l2 c2])))
+
 (defn- lookup-local [nm] (some #(get % nm) (rseq *env*)))
+
+(defn- local-type
+  "A resolved local's type by the binding its resolution (local SPAN) names: a macro's `let x` of its own does not hide the argument's
+  `x`; by its name alone where the spans do not part them (a dump's, a binding of no span)"
+  [r nm]
+  (or (when (not= *fault* "rf-locals-by-name") (lookup-local [:at (second r)])) (lookup-local nm)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Types of definitions, instantiated with fresh variables
@@ -2235,6 +2261,29 @@
       (and (tvar? t) (= :ty (second t)) (not (tvar? f))) (bind! t (generalize f))
       :else (unify from to))))
 
+(defn- fn-lub!
+  "try_find_coercion_lub of two function items or closures that are not one type: each the function pointer both reify to, EXPRS (of
+  type PREV) and E (of TY) adjusted; the pointer's type, nil for any other pair and where the signatures differ"
+  [exprs prev e ty]
+  (let [p (shallow prev) n (shallow ty) sig (fn [t] (if (= :fndef (first t)) (sig-of t) (closure-sig t)))]
+    (when (and (#{:fndef :closure} (first p)) (#{:fndef :closure} (first n)) (not= *fault* "rf-first-function")
+               (not (and (= (first p) (first n)) (= (second p) (second n)))))
+      (let [a (sig p) b (sig n) sn (snapshot)
+            flags (fn [t] (when (= :fndef (first t)) (select-keys (c/fndef-sig (second t)) [:safety :abi :variadic])))
+            [fp fn'] [(flags p) (flags n)]
+            t [:fnptr (merge (into {} (filter val fp)) {:inputs (:inputs a) :output (:output a)}
+                             (when (or (= :unsafe (:safety fp)) (= :unsafe (:safety fn'))) {:safety :unsafe}))]]
+        (if (and (= (count (:inputs a)) (count (:inputs b))) (= (or (:abi fp) nil) (or (:abi fn') nil))
+                 (unify-all (:inputs a) (:inputs b)) (unify (:output a) (:output b)))
+          (do (doseq [x exprs] (coerce! x p t)) (coerce! e n t) t)
+          (do (rollback! sn) nil))))))
+
+(defn- merge-types!
+  "A later expression E (of TY) of a CoerceMany whose earlier ones EXPRS have PREV: the merged type"
+  [exprs prev e ty]
+  (cond (= (deep prev) (deep ty)) prev
+        :else (or (fn-lub! exprs prev e ty) (do (binding [*use-lub* true] (coerce! e ty (deep prev))) prev))))
+
 (defn- ret-coerce!
   "RF13e: the return coercion (ret_coercion, a CoerceMany): the first expression (a `return`'s or the body's) coerced to
   the return type, a later one by try_find_coercion_lub, whose fast path leaves a type equal to the merged one alone"
@@ -2262,6 +2311,8 @@
             (coerce! e ty target)
             (let [prev (deep @cur)]
               (when-not (= prev (deep ty))
+                (if-let [t (fn-lub! (map first (take i arms)) prev e ty)]
+                  (reset! cur t)
                 (let [sn (snapshot) ex (some-> *extra* deref) fs (some-> *facts* deref)
                       undo! (fn [] (rollback! sn) (when ex (reset! *extra* ex)) (when fs (reset! *facts* fs)))]
                   (when-not (binding [*use-lub* true] (coerce! e ty prev))
@@ -2279,7 +2330,7 @@
                         (do (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "lub: previous arms not coerced" (pr-str (deep ty)) (nil? expected) (boolean *extra*))))
                             (rollback! sn2) (when ex2 (reset! *extra* ex2)) (when fs2 (reset! *facts* fs2))
                             ;; (as before: the new arm's coercion to the previous type, its failure ignored)
-                            (binding [*use-lub* true] (coerce! e ty prev)))))))))))
+                            (binding [*use-lub* true] (coerce! e ty prev))))))))))))
         @cur))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -2587,14 +2638,6 @@
   "rust-diff-1223: whether the builder evaluates the constants patterns name (build/*pattern-const*, a program's own run), so that none is
   read off its expression here" false)
 
-(def ^:dynamic *fault*
-  "rust-diff-1223: a fault planted in the type checker for a control (RF_FAULTS, build-run's rf-fault), else nil: rf-written-args, a path's
-  written arguments left out where a constant is among them or the segment is an enum's or a library struct's; rf-array-order (the passes'),
-  the elements a move left in an array dropped first to last; rf-one-span, one macro's calls at one span; rf-alias-args, an alias's written
-  arguments left out; rf-no-defaults, a parameter not written left open; collect/*any-self*, rf-self-const; expand/*fault*, rf-virtual-line,
-  line!() the virtual file's, rf-no-fragments, a macro's output not told; collect's rf-written-impls-alone, a method probe without the builtin
-  Clone; lower's rf-crate-by-span, `$crate` by a span's mark alone" nil)
-
 (defn- written-arg
   "A path's written generic argument A as its type or constant; a type path that names a constant is a const argument (the parser's
   ambiguity: queue 600c's `swap_nonoverlapping_chunks::<CHUNK_SIZE>`), evaluated in the type of its parameter P"
@@ -2681,7 +2724,7 @@
       (and (nil? r) (= 1 (count segs)) (lookup-local (:ident (first segs)))) (lookup-local (:ident (first segs)))
       :else
     (if (= 'local (head r))
-      (or (lookup-local (:ident (peek segs))) [:unknown])
+      (or (local-type r (:ident (peek segs))) [:unknown])
       (let [rd (c/res-def path)]
         (case (first rd)
           :local (let [[_ id k] rd]
@@ -2854,7 +2897,11 @@
 
 (defn- check-call [e expected]
   (let [callee (:func e)
-        ft (shallow (check-expr callee nil))]
+        ft (shallow (check-expr callee nil))
+        ;; try_overloaded_call_step: a function item, a pointer or a closure behind one reference is called itself
+        through (when (= :ref (first ft)) (let [t (shallow (nth ft 3))] (when (#{:fndef :fnptr :closure} (first t)) t)))
+        _ (when through (adjust! callee [["Deref" through]]))
+        ft (or through ft)]
     (case (first ft)
       :fndef (let [{:keys [inputs output]} (sig-of ft)
                    ;; expected_inputs_for_expected_output: the expectation unified with the output in a snapshot gives the
@@ -2914,14 +2961,19 @@
                                            ;; (F: FnMut) or `impl Fn for &F` (F: Fn): trace_fn's `cb(&cx)`, cb `&mut &mut dyn FnMut`,
                                            ;; calls `<&mut dyn FnMut as FnMut>::call_mut`, not the vtable
                                            (and (pos? i) (= :ref (first st)))
-                                           (let [mut? (nth st 2) inner (shallow (nth st 3))
+                                           (let [mut? (nth st 2)
+                                                 ;; (`&&f`: `impl Fn for &F` again, down to what is called)
+                                                 inner (loop [t (shallow (nth st 3))] (if (and (= :ref (first t)) (not (nth t 2))) (recur (shallow (nth t 3))) t))
                                                  [t targs out] (cond (= :dyn (first inner))
                                                                      (let [{:keys [principal projections]} (second inner)]
                                                                        (when (and principal (fn-traits (first principal)))
                                                                          [(first principal) (shallow (first (second principal)))
                                                                           (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
                                                                      (= :param (first inner))
-                                                                     (some (fn [[tr out]] [(first tr) (first (second tr)) out]) (param-fn-bound inner)))
+                                                                     (some (fn [[tr out]] [(first tr) (first (second tr)) out]) (param-fn-bound inner))
+                                                                     (#{:fndef :fnptr :closure} (first inner))
+                                                                     (let [{:keys [inputs output]} (case (first inner) :fndef (sig-of inner) :fnptr (erase (second inner)) (closure-sig inner))]
+                                                                       ["core::ops::function::Fn" [:tuple (vec inputs)] output]))
                                                  trn (cond (nil? t) nil
                                                            (not mut?) (when (= t "core::ops::function::Fn") t)
                                                            (#{"core::ops::function::Fn" "core::ops::function::FnMut"} t) "core::ops::function::FnMut")]
@@ -3186,10 +3238,10 @@
   (last (filter #(and (= (:span %) (:span e)) (= (:kind %) (get kind-names (:kind e))) (= *owner* (:owner %))) @*facts*)))
 
 (defn- pat-names
-  "The names a pattern binds (its `:binding` nodes', `x @ Some(y)`'s both)"
+  "The names a pattern binds (its `:binding` nodes', `x @ Some(y)`'s both), and each binding's own key (local-type's)"
   [pat]
   (let [acc (java.util.HashSet.)]
-    (letfn [(w [y] (cond (map? y) (do (when (and (= :binding (:kind y)) (:name y)) (.add acc (:name y)))
+    (letfn [(w [y] (cond (map? y) (do (when (and (= :binding (:kind y)) (:name y)) (.add acc (:name y)) (.add acc [:at (binding-key y)]))
                                       (doseq [v (vals y)] (w v)))
                          (sequential? y) (doseq [v y] (w v))
                          :else nil))]
@@ -3225,8 +3277,11 @@
                                         #{}))]
     (letfn [(use! [e mode sh]
               (case (:kind e)
-                :path (let [segs (:segs (:path e)) nm (:ident (first segs))]
-                        (when (and (= 1 (count segs)) (contains? upvars nm) (not (contains? sh nm))) (.add acc [nm mode])))
+                :path (let [segs (:segs (:path e)) nm (:ident (first segs)) r (first (:res (:path e)))
+                            ;; the binding the name resolves to, where the two are told apart (a macro's `x` and its argument's)
+                            at (when (and (= 'local (first r)) (not= *fault* "rf-locals-by-name")) [:at (second r)])
+                            k (cond (contains? upvars at) at (contains? sh at) nil :else nm)]
+                        (when (and (= 1 (count segs)) (contains? upvars k) (not (contains? sh k))) (.add acc [k mode])))
                 :field (walk (:expr e) (if (= mode :consume) :consume mode) sh)
                 :index (do (walk (:expr e) (if (= mode :mut) :mut :borrow) sh) (walk (:index e) :consume sh))
                 :unary (if (= "*" (:op e)) (walk (:expr e) (if (= mode :mut) :mut :borrow) sh) (walk (:expr e) :consume sh))
@@ -3787,12 +3842,11 @@
           ;; check_expr_array: the elements' CoerceMany to the expectation's element type (else a fresh variable)
           :array (let [ex (some-> expected shallow)
                        elt (if (#{:array :slice} (first ex)) (second ex) (fresh :ty))]
-                   (doseq [[i x] (map-indexed vector (:exprs e))]
-                     (let [t (check-expr x elt)]
-                       (if (zero? i)
-                         (coerce! x t elt)
-                         (let [prev (deep elt)] (when-not (= prev (deep t)) (binding [*use-lub* true] (coerce! x t prev)))))))
-                   [:array elt [:cval (str (count (:exprs e)))]])
+                   [:array (reduce (fn [prev [i x]]
+                                     (let [t (check-expr x elt)]
+                                       (if (zero? i) (do (coerce! x t elt) elt) (merge-types! (take i (:exprs e)) prev x t))))
+                                   elt (map-indexed vector (:exprs e)))
+                    [:cval (str (count (:exprs e)))]])
           :repeat (let [ex (some-> expected shallow)
                         elt (if (#{:array :slice} (first ex)) (second ex) (fresh :ty))]
                     (let [t (check-expr (:expr e) elt)] (coerce! (:expr e) t elt))
@@ -4013,7 +4067,7 @@
     (case (:kind p)
       :binding (let [by-ref (or (:by-ref p) (case dbm :ref :not :ref-mut :mut nil))
                      t (case by-ref :not [:ref [:re-erased] false ex] :mut [:ref [:re-erased] true ex] ex)]
-                 (swap! env assoc (:name p) t)
+                 (swap! env assoc (:name p) t [:at (binding-key p)] t)
                  (when (and (vector? (:span p)) (not (:synthesized p)))
                    (swap! *facts* conj {:owner *owner* :span (:span p) :ty t :pat true :mode (bm-text by-ref (:mutbl p))}))
                  (note! p :ty t) (note! p :mode [(or by-ref :no) (boolean (:mutbl p))])

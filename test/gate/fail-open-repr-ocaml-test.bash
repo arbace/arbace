@@ -3,6 +3,7 @@
 # must be able to fail). The round trip's --only-list dropped an id of a run corpus its list lacks (a file gone or renamed: the run
 # judged fewer and passed); ocamllex-check's and ocamlyacc-check's crossed controls "failed as they must" on a missing output or
 # record (an empty digest differs from any). The blocks of bin/repr-ocaml, as written, on planted lists, outputs and records.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

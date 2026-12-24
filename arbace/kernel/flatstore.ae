@@ -1,12 +1,13 @@
 (ns arbace.kernel.flatstore
   "arbace.kernel.flatc through a store (doc/core/SPEC.md §39.4): the stage `flatc`, a flat unit's code command or initializer to the Go text of
-  its declarations. What the compiler reads of a command (measured, §39.4): the command but its locations and ids; of each
+  its declarations. What the compiler reads of a command (measured, §39.4): the command but its locations and ids; whether the
+  program's loops count against the preemption budget (flatc/*watch*); of each
   static it names whether it is thread-local, of each function whether it has code in the program; the functions' and the
   statics' indices, which it writes and never looks into; and how many wide constants came before, which it writes too.
 
   So a command is compiled with a mark for each index (a number of its own, 731055KIIIIIII), and its text is kept with the marks: a
   program that numbers its statics otherwise (a string more in one function) takes the same entries. The key: the command with
-  its references numbered in the order of their indices, and the two facts of each. A text that filled is not the one the real indices give (a
+  its references numbered in the order of their indices, the two facts of each, and the program's one. A text that filled is not the one the real indices give (a
   function's address, computed), one gofmt pads, and a command holding the marks' digits are kept by the exact indices instead."
   (:require [arbace.kernel :as k]
             [arbace.kernel.flat :as flat]
@@ -24,7 +25,7 @@
 (def nss '[arbace.kernel.flatstore arbace.kernel.flatc arbace.kernel.flat])
 (def ^:private context "flatc's dynamic vars that a command's compilation binds or that the parts hold."
   (into '#{arbace.kernel.flat/*bodies* arbace.kernel.flat/*body-macros*}
-        (map #(symbol "arbace.kernel.flatc" (str %))) '[*vals* *pkg* *fn* *scope* *jumps* *lret* *in-sj* *resolved* *through* *made*]))
+        (map #(symbol "arbace.kernel.flatc" (str %))) '[*vals* *pkg* *fn* *scope* *jumps* *lret* *in-sj* *resolved* *through* *made* *watch*]))
 
 (defn open "The stage's store, or nil." [& [opts]]
   (when-let [st (store/open "flatc" (merge {:nss nss :known context} opts))]
@@ -99,7 +100,7 @@
         at (into {} (map-indexed (fn [i r] [r i]) refs))
         nm [prog (if code? :code :init) n]
         facts (mapv (fn [[kind v]] [kind (contains? (if (= kind :f) coded tls) v)]) refs)
-        parts [["unit" t] ["facts" (if (= *mutant* :facts) "" (store/text facts))]]
+        parts [["unit" t] ["facts" (if (= *mutant* :facts) "" (store/text [flatc/*watch* facts]))]]
         real (delay (let [r (compiled op n tls coded)]
                       (when (nil? (:go r)) (throw (ex-info (str "flatc's store: " (pr-str nm) ": a declaration printed with its file") {})))
                       r))
@@ -133,7 +134,7 @@
         ninit (volatile! -1)
         work (vec (keep (fn [o] (case (k/op-name o) core.code [o (long-of (:fn (as o)))] unit.init [o (vswap! ninit inc)] nil)) ops))
         by (IdentityHashMap.)
-        vs (binding [flatc/*resolved* (atom {})] (k/side-by-side (fn [[o n]] (of-command st prog tls coded o n)) work))]
+        vs (binding [flatc/*resolved* (atom {}) flatc/*watch* (flatc/unit-watch? ops)] (k/side-by-side (fn [[o n]] (of-command st prog tls coded o n)) work))]
     (doseq [[[o] v] (map vector work vs)] (.put by o v))
     (let [[forms info] (binding [flatc/*through* (fn [o n]
                                                 (let [v (.get by o) base (count (:wconsts @flatc/*pkg*))]

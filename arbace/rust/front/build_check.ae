@@ -116,7 +116,8 @@
   "rust-diff-1223: build-run's: the program expanded in the virtual file (expand/*virtual*, core-check's), each macro's output at spans of
   its own. Resolutions, definitions and closures are by span: one macro's two calls had one, and `helper()` in its body, `helper`
   another function at each call, was the last one's at both. False in the oracles' runs, whose spans are compared with rustc's;
-  bin/rust-front mir-diff's (BUILD_VIRTUAL=1) compare the bodies as build-run has them, but for the closures' spans"
+  bin/rust-front mir-diff's (BUILD_VIRTUAL=1) compare the bodies as build-run has them, but for the closures' spans and the
+  path a promoted constant is written with"
   (= "1" (System/getenv "BUILD_VIRTUAL")))
 
 (defn with-program
@@ -246,6 +247,8 @@
     (throw (ex-info e {:what e :refused (keyword (str/lower-case (subs e 0 5)))})))
   b)
 
+(def ^:dynamic *only* "A predicate of a body's name: the functions, closures and constants build-program builds alone; nil, all" nil)
+
 (defn build-program
   "The pipeline over one program, then each function body built: [[name body-or-nil error-or-nil] ...]; with THEN, (THEN
   bodies) called within the program's bindings (collect's, typeck's) and its value returned (RFP23 (c): arbace.rust.front.mono)"
@@ -267,15 +270,16 @@
               (vec (for [d (when-not *no-bodies* (collect/defs)) :when (or (and (#{"Fn" "AssocFn"} (:kind d)) (:body (:node d)))
                                                     (= "Closure" (:kind d))
                                                     (const? d)
-                                                    (and (= "Variant" (:kind d)) (:disr (:node d))))]
-                     (let [disr? (= "Variant" (:kind d))
-                           nm (if disr? (str (binding [collect/*in-value* true] (collect/print-def-path (:id d) [])) "::{constant#0}") (build/mir-name d))]
+                                                    (and (= "Variant" (:kind d)) (:disr (:node d))))
+                         :let [disr? (= "Variant" (:kind d))
+                               nm (if disr? (str (binding [collect/*in-value* true] (collect/print-def-path (:id d) [])) "::{constant#0}") (build/mir-name d))]
+                         :when (or (nil? *only*) (*only* nm))]
                        (try [nm (held! (cond disr? (build/build-discriminant d {:edition ed})
                                       (const? d) (build/build-const d {:overflow-checks oc :edition ed})
                                       :else (build/build-body d {:overflow-checks oc :edition ed :root-cache rc}))) nil]
                             (catch Throwable e
                               (when (System/getenv "BUILD_TRACE") (.printStackTrace e))
-                              [nm nil (str (or (:what (ex-data e)) e)) (pr-str (:x (ex-data e)))])))))
+                              [nm nil (str (or (:what (ex-data e)) e)) (pr-str (:x (ex-data e)))]))))
               ;; the anonymous constants, numbered per owner (DefCollector's disambiguators)
               anon (vec (for [d (when-not *no-bodies* (collect/defs)) :when (and (#{"Fn" "AssocFn" "Struct" "Union" "Enum"} (str (:kind d))) (map? (:node d)) (not (:derive (:node d))))
                               :let [groups (group-by first (anon-consts (if (= "Enum" (:kind d)) (:variants (:node d)) (:node d))))]
@@ -304,7 +308,7 @@
           (binding [build/*unsafety-unit* nil] (then (into (into (into bodies anon) anon-c) inl-c))))))))))
 
 (defn- judge-row [nm w0 g0 err detail]
-  (let [no-spans (fn [t] (if (and t *virtual-spans*) (str/replace t #"\{closure@[^{}]*\}" "{closure}") t)) w (no-spans w0) g (no-spans g0)]
+  (let [no-spans (fn [t] (if (and t *virtual-spans*) (-> t (str/replace #"\{closure@[^{}]*\}" "{closure}") (str/replace #"const [^\n]*::promoted\[(\d+)\]" "const promoted[$1]")) t)) w (no-spans w0) g (no-spans g0)]
   (cond err [:refused nm err detail]
         (nil? g) [:not-built nm]
         (= w g) [:equal nm]

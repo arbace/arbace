@@ -1474,14 +1474,18 @@
                              x))
         ;; RF17 (RFP50 (a)'s first part): a closure reified as a function pointer (ClosureFnPointer) carries its ClosureOnceShim's
         ;; symbol (mono's), whose body is the record's (a shim of core's FnOnce::call_once)
+        ;; rust-front-diff-2-1223: and a function item reified out of a local (`if b { f } else { g }`), its constant's symbol
         fix-closure-ptr (fn [x]
-                          (if (and (seq? x) (= 'cast (first x)) (str/starts-with? (str (second x)) "PointerCoercion(ClosureFnPointer")
+                          (if (and (seq? x) (= 'cast (first x)) (re-find #"^PointerCoercion\((ClosureFnPointer|ReifyFnPointer)" (str (second x)))
                                    (not (some #{:fn-symbol} x)) (:closure-fnptr facts))
                             (let [op (nth x 2)
                                   tyf (cond (and (seq? op) (= 'const (first op))) (nth op 2 nil)
                                             (and (seq? op) (#{'copy 'move} (first op)) (seq? (second op)) (= 2 (count (second op))))
                                             (:ty (nth (:locals ours) (second (second op)) nil)))
-                                  sy (when tyf ((:closure-fnptr facts) tyf))]
+                                  st (nth tyf 2 nil)
+                                  sy (cond (nil? tyf) nil
+                                           (str/includes? (str (second x)) "ClosureFnPointer") ((:closure-fnptr facts) tyf)
+                                           (and (seq? st) (= 'fndef (first st)) (not= 'const (first op))) (get (:fsym facts) (second st)))]
                               (if sy (concat x [:fn-symbol sy]) x))
                             x))
         fix-const (fn [x] (if (and (seq? x) (= 'const (first x)) (get (:fsym facts) (second x)) (not (some #{:fn-symbol} x)))
@@ -3286,6 +3290,17 @@
 (defn- region-args? [args]
   (every? #(and (vector? %) (#{:re-erased :re-static :re-early :re-bound} (first %))) args))
 
+(defn- pure-clone?
+  "Ty::is_trivially_pure_clone_copy of a type's form (ty TEXT FORM)"
+  [t]
+  (let [f (nth t 2 nil)]
+    (case (if (seq? f) (first f) f)
+      (bool char never int uint float ptr fndef) true
+      ref (not (nth f 2 false))
+      array (pure-clone? (second f))
+      tuple (and (<= (count (rest f)) 3) (every? pure-clone? (rest f)))
+      false)))
+
 (defn- primitive-clone-block
   "queue 600c: simplify_primitive_clone: a block whose call is Clone::clone of a trivially pure clone copy Self
   (Ty::is_trivially_pure_clone_copy: `<&T as Clone>::clone`, `<&str as Clone>::clone` in Formatted's derived clone; the
@@ -3298,7 +3313,12 @@
                                         cl (some #(when (and (seq? %) (= 'callee (first %))) (second %)) t)
                                         a (first cargs)]
                                     (when (and (integer? target) (map? cl)
-                                               (re-matches #"(std|core)::clone::impls::<impl (std|core)::clone::Clone for (&T|\*const T|\*mut T|[iu](8|16|32|64|128|size)|f(16|32|64|128)|bool|char|!)>::clone" (str (:def cl)))
+                                               (or (re-matches #"(std|core)::clone::impls::<impl (std|core)::clone::Clone for (&T|\*const T|\*mut T|[iu](8|16|32|64|128|size)|f(16|32|64|128)|bool|char|!)>::clone" (str (:def cl)))
+                                                   ;; rust-front-diff-2-1223: a tuple's, an array's, a function item's (ours called the
+                                                   ;; CloneShim, which no body of the program's crate defines)
+                                                   (let [ft (nth (second t) 2 nil) fd (when (seq? ft) (nth ft 2 nil))]
+                                                     (and (seq? fd) (= 'fndef (first fd)) (re-matches #"<.* as (std|core)::clone::Clone>::clone" (str (second fd)))
+                                                          (pure-clone? (first (nth fd 2))))))
                                                (= 1 (count cargs)) (seq? a) (#{'move 'copy} (first a)) (seq? (second a))
                                                (= 'place (first (second a))))
                                       [dest (second a) target])))]
