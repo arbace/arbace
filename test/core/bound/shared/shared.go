@@ -140,8 +140,9 @@ func envInt(name string, def int) int {
 	return k
 }
 
-// bound is how long a test runs batches: CORE_SHARED_BOUND_S seconds, default 60 (a batch of 5000 rounds takes BATCH_TIME on the
-// evaluator). A test whose sides met at once runs one batch.
+// bound is how long a test runs batches: CORE_SHARED_BOUND_S seconds, default 60. Measured on arm64 at four cores (shared-wait-1223,
+// three runs and ref): a batch of 5000 rounds on the evaluator took 0.1 to 3.4 s, up to 20 s on a loaded host; one of 200000 rounds
+// compiled 0.0 to 4.9 s. The bound allows some three of the slowest batches. A test whose sides met at once runs one batch.
 func bound() time.Duration { return time.Duration(envInt("CORE_SHARED_BOUND_S", 60)) * time.Second }
 
 // batches runs batch until the meetings it counts reach need, it gives a fault, or bound has passed; the meetings, the fault (empty:
