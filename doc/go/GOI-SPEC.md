@@ -5994,7 +5994,7 @@ interface. Its conversion to a `uintptr` panicked, and an interface that held it
 Words of a program's `go.mod` and files that goi took and did not follow:
 
 - **The language version.** repr/go keeps the module's `go` line in the package's `:config` (`:lang "go1.20"`), and the run's own configuration,
-  the toolchain's `go1.27`, went over it. The package's wins now (`arbace.go.check.load/package-config`); a file's own `:lang` still wins over
+  the toolchain's `go1.27`, went over it. A `go.mod` without a `go` line is go 1.16's, as go build has it. The package's wins now (`arbace.go.check.load/package-config`); a file's own `:lang` still wins over
   that, and `--errorcheck --lang` over both the package's and the run's. `go/run-compiled` gives gc the main package's version as `go.mod`'s line.
 - **A range loop below go1.22** has one variable for the whole loop. Captured or addressed, it is a cell, which nothing made: a nil
   dereference. The cell is made before the loop (`range-cells`).
