@@ -3759,9 +3759,10 @@ bit for bit. What stays apart:
   refused by name (arbace.kernel.c2r, each fixture of test/core/kernel pinned by its `c2r-expect:` lines):
   - aligned(N) over 16 on a function: no attribute of stable Rust aligns a function, so it is refused `c2r-symbol`
     (c2r-fn-aligned.c; translate-fn).
-  - `__builtin_object_size` of an object's address: c2r printed the unknown where ci folds, so it is not yet. c2r does not fold
-    it itself while ci's fold is still settling (c2r-object-size.c; builtin-value, os-object?, os-folded!). c2r-constant-p.c
-    now asks a pointer's object, which is the unknown on every road.
+  - `__builtin_object_size` of an operand whose object ci may know: c2r printed the unknown where ci folds, so it is not yet,
+    unless the operand, its pointer conversions and arithmetic set aside, is a pointer loaded from a place or a call's. c2r does
+    not fold it itself while ci's fold is still settling (c2r-object-size.c; builtin-value, os-folded!). c2r-constant-p.c now
+    asks pointers' objects, which are the unknown on every road.
   - An object nothing defines: c2r's link of the C was unbound, so `nowhere` sat at 0 on both sides, a hollow both-fault. The C
     is now linked under the program's id, and the link's refusal is a `c2r-symbol` row (c2r-link-nowhere.c; -main's sample).
   - `__start_SEC` and `__stop_SEC`: the judge's route lowers the crate's IR to C without its globals' sections

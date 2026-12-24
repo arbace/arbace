@@ -3358,29 +3358,19 @@
         f (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE w) BigInteger/ONE))]
     (nan-const t false (if (str/starts-with? b "__builtin_nans") (.clearBit f (dec w)) (.setBit f (dec w))))))
 
-(defn- os-object?
-  "c-words-roads-1224: whether the place P (a value of the structured dialect) is a declared object or a part of one (a member, an
-  element at any index), read from the operations producing it (*prod*): the places whose address arbace.c.build's object-size
-  folds (gcc -O0's addr_object_size of an ADDR_EXPR); a pointer's object is none."
-  [p]
-  (let [o (get *prod* p) a (when o (attrs o))]
-    (case (some-> o oname)
-      "place.ref" (let [e (un (get-in a [:c.res :entry]))] (and (map? e) (= :obj (un (:kind e)))))
-      "place.member" (recur (first (operands o)))
-      "place.index" (let [ao (get *prod* (first (operands o)))]
-                      (boolean (and ao (= "flat.decay" (oname ao)) (os-object? (first (operands ao))))))
-      false)))
-
 (defn- os-folded!
-  "c-words-roads-1224: refuses __builtin_object_size (or the dynamic one, B) of the operand V when V is the address of a declared
-  object or of a part of one (`&x`, `&x.m`, `&a[2]`, an array that decays: os-object?), which ci's builder folds as gcc -O0 does
-  (arbace.c.build's object-size, c-words-1224) and c2r's unknown would contradict. A pointer's object stays the unknown, ci's
-  and gcc's. C2R_FAULT objsize: the unknown printed."
+  "c-words-roads-1224: refuses __builtin_object_size (or the dynamic one, B) of the operand V unless its answer is surely the
+  unknown: ci's builder folds since c-words-1224 what gcc -O0 knows (arbace.c.build's object-size, os-pointer: an object's
+  address, `&x.m`, `&a[2]`, an array that decays, a string literal, a pointer conversion of one, one plus or minus a constant),
+  where c2r's unknown would contradict it. Its pointer conversions and pointer arithmetic set aside, V's value is surely of no
+  object ci knows when it is a pointer loaded from a place (a variable, a member, a parameter) or a call's; anything else is
+  refused. C2R_FAULT objsize: the unknown printed."
   [b v]
-  (let [o (get *prod* v)
-        o (if (and o (= "num.conv" (oname o))) (get *prod* (first (operands o))) o)]
-    (when (and o (#{"flat.addr" "flat.decay"} (oname o)) (os-object? (first (operands o))) (not (fault? "objsize")))
-      (machine! :builtin (str b " of an object's address, which ci folds as gcc -O0 does: not yet")))))
+  (let [base (loop [v v n 0]
+               (let [o (get *prod* v)]
+                 (if (and o (< n 64) (#{"num.conv" "num.arith" "flat.offset"} (oname o))) (recur (first (operands o)) (inc n)) o)))]
+    (when-not (or (and base (#{"flat.load" "core.call"} (oname base))) (fault? "objsize"))
+      (machine! :builtin (str b " of an operand whose object ci may know, which ci folds as gcc -O0 does: not yet")))))
 
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
@@ -3415,8 +3405,8 @@
       "__builtin_constant_p"
       (let [v (:value (attrs op))] (lit (if (and (number? v) (not (fault? "constant-p-zero"))) (long v) 0) 'i32))
       ;; ci's builder's answer (FORTIFY off: gcc's "unknown", KDS §4.7): (size_t)-1 for the maximum's types 0 and 1, 0 for
-      ;; the minimum's 2 and 3; the dynamic one -1; the pointer never evaluated. c-words-roads-1224: of an object's address,
-      ;; which ci's builder folds since c-words-1224, refused by name (os-folded!)
+      ;; the minimum's 2 and 3; the dynamic one -1; the pointer never evaluated. c-words-roads-1224: of an operand
+      ;; whose object ci's builder may know and fold (since c-words-1224), refused by name (os-folded!)
       ("__builtin_object_size" "__builtin_dynamic_object_size")
       (let [ty (:c (second args)) m (biginteger "18446744073709551615")]
         (os-folded! b (first (operands op)))
