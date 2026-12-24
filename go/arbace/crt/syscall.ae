@@ -351,14 +351,13 @@ its host descriptor's number to another file.
 " ^bool [^uint64 a ^uint64 n]
   (and (<= n (<< 1 47)) (>= (+ a n) a)))
 
-(go/method given "given is e, the errno of a bad range or length, for a read of the description, or its write: EBADF when it is not open for that, which
-Linux looks at first (ab60's reading of crt-silent-1224).\n" ^int64 [^{:tag (* sysFile)} of ^bool read ^int64 e]
+(go/method opened "opened is whether the description is open for a read, or for its write: looked at before the count, the length or the buffer, a count of 0
+too (Linux's FMODE_READ and FMODE_WRITE; ab60's reading of crt-silent-1224).\n" ^bool [^{:tag (* sysFile)} of ^bool read]
   (let [no syscall/O_RDONLY]
     (when read
       (set! no syscall/O_WRONLY))
-    (when (== (bit-and (.-flags of) syscall/O_ACCMODE) no)
-      (return (- eBADF)))
-    e))
+    (!= (bit-and (.-flags of) syscall/O_ACCMODE) no)))
+
 
 ^{:go/end 215} (go/func clampCount ^uint64 [^uint64 n]
   (when (> n 0x7ffff000)
@@ -464,20 +463,20 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
     (switch n
       (case [0] ; read
         (let [of (.getIO s (fdArg a1))]
-          (when (== of nil)
+          (when (or (== of nil) (not (.opened of true)))
             (return (- eBADF)))
 
           (when (not (userRange a2 a3))
-            (return (.given of true (- eFAULT))))
+            (return (- eFAULT)))
 
           (return (.readInto s of a2 (clampCount a3)))))
       (case [1] ; write
         (let [of (.getIO s (fdArg a1))]
-          (when (== of nil)
+          (when (or (== of nil) (not (.opened of false)))
             (return (- eBADF)))
 
           (when (not (userRange a2 a3))
-            (return (.given of false (- eFAULT))))
+            (return (- eFAULT)))
 
           (let [n (clampCount a3)
                 (values b ok) (.outOf s a2 n)]
@@ -619,18 +618,23 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               (return 0))))
         (return (- eNOTTY)))
       (case [17] ; pread64
+        (when (< (conv int64 a4) 0) ; a place below 0, before the descriptor
+          (return (- eINVAL)))
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
 
-          (when (or (== (.-f of) nil) (.-dir of))
-            (when (== (.-f of) nil)
-              (return (- eSPIPE)))
+          (when (or (== (.-f of) nil) (.mayBlock of)) ; no place in a pipe, whichever its end
+            (return (- eSPIPE)))
 
-            (return (- eISDIR)))
+          (when (not (.opened of true))
+            (return (- eBADF)))
 
           (when (not (userRange a2 a3))
-            (return (.given of true (- eFAULT))))
+            (return (- eFAULT)))
+
+          (when (.-dir of)
+            (return (- eISDIR)))
 
           (let [^int64 off (conv int64 a4)]
             (return (.fillTo s a2 (clampCount a3)
@@ -642,15 +646,20 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                           (return (conv int64 k))))
                       true)))))
       (case [18] ; pwrite64
+        (when (< (conv int64 a4) 0) ; a place below 0, before the descriptor
+          (return (- eINVAL)))
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
 
-          (when (== (.-f of) nil)
+          (when (or (== (.-f of) nil) (.mayBlock of))
             (return (- eSPIPE)))
 
+          (when (not (.opened of false))
+            (return (- eBADF)))
+
           (when (not (userRange a2 a3))
-            (return (.given of false (- eFAULT))))
+            (return (- eFAULT)))
 
           (let [(values b ok) (.outOf s a2 (clampCount a3))]
             (when (not ok)
@@ -1684,8 +1693,9 @@ row bounds a read's peak memory by its ru_maxrss.
     (.Put (.-M s) buf b)))
 
 ^{:go/end 703} (go/method vector "vector is readv (read) or writev over the struct iovec array at iov.\n" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt]
-  (let [of (.getIO s fd)]
-    (when (== of nil)
+  (let [of (.getIO s fd)
+        ^uint64 all 0]
+    (when (or (== of nil) (not (.opened of read)))
       (return (- eBADF)))
 
     (when (> cnt 1024)
@@ -1695,13 +1705,16 @@ row bounds a read's peak memory by its ru_maxrss.
     ;; (one iovec's length cut to MAX_RW_COUNT first: import_ubuf)
     (for [i (conv uint64 0)] (< i cnt) (inc! i)
       (when (< (conv int64 (.Load64 (.-M s) (+ iov (* 16 i) 8))) 0)
-        (return (.given of read (- eINVAL)))))
+        (return (- eINVAL))))
     (for [i (conv uint64 0)] (< i cnt) (inc! i)
       (let [n (.Load64 (.-M s) (+ iov (* 16 i) 8))]
         (when (== cnt 1)
           (set! n (clampCount n)))
+        (set! all bit-or n)
         (when (not (userRange (.Load64 (.-M s) (+ iov (* 16 i))) n))
-          (return (.given of read (- eFAULT))))))
+          (return (- eFAULT)))))
+    (when (== all 0) ; nothing asked: 0, a directory's too
+      (return 0))
 
     (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
       (return (.readOnce s of iov cnt)))
