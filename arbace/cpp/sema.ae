@@ -4741,7 +4741,9 @@
                                  ;; (cpp-s12: a constexpr static data member is implicitly inline since C++17, [dcl.constexpr]/1,
                                  ;; [depr.static.constexpr]: <charconv>'s __from_chars_alnum_to_val_table<false>::value, library.cpp's
                                  ;; "unknown global")
-                                 (and (= st :member-static) (empty? q) (or (:inline n) (and (:constexpr n) (>= (long *cxx-year*) 17))) (init-kid n))
+                                 (and (= st :member-static) (empty? q) (or (:inline n) (and (:constexpr n) (>= (long *cxx-year*) 17)))
+                                      ;; (cpp-loud-1224: and with no initializer, `static inline int n;`, which the link had missed)
+                                      (or (init-kid n) (not (checking?))))
                                  (assoc v :pending-def true :linkonce true :internal-l false)
                                  :else v))
         (when (and (:name n) (= (:name n) (System/getenv "CPP_LOOKUP_TRACE"))) (binding [*out* *err*] (println "declare" (:name n) (:path home) (System/identityHashCode (:names home)) (:pos v))))
@@ -16444,6 +16446,40 @@
 
 (declare operator-lookup)
 
+(defn- surrogate-call
+  "cpp-headers-4-1224, the code generator: `w(3)` of a class object with a conversion function, not explicit, to a pointer or reference to
+  function ([over.call.object]/2): the surrogate call function's call, the object converted; nil when none is viable or the class's own
+  operator() is as good for every argument (its object argument needs no user-defined conversion). A closure's never beats its call
+  operator, of the same parameters. Refused by name: two as good, and one better for an argument than the class's operator()."
+  [ctx callee args]
+  (let [cid (class-id (:ty callee)) c (abi/cls cid) nm (:name c)]
+    (when-not (or (:lambda c) (some #(#{:pack-exp :init-list} (:op %)) args))
+      (let [fty (fn [r] (let [u (abi/unq (abi/non-ref r))]
+                          (cond (and (abi/ref? r) (abi/fn? u)) u
+                                (and (abi/ptr? u) (abi/fn? (abi/unq (:to u)))) (abi/unq (:to u)))))
+            fits (fn [ps va dflt] (when (and (>= (count args) (- (count ps) (long dflt))) (or va (<= (count args) (count ps))))
+                                    (let [cs (vec (map-indexed (fn [i a] (if (< i (count ps)) (ics a (nth ps i)) {:rank 4})) args))]
+                                      (when (every? some? cs) cs))))
+            sur (for [f (distinct (conv-fns cid))
+                      :let [g (fnd f) F (fty (:ret (:ty g)))]
+                      :when (and F (not (:explicit g)) (or (:cq g) (not (:c (abi/non-ref (:ty callee))))))
+                      :let [cs (fits (:ps F) (:va F) 0)] :when cs]
+                  [g cs])]
+        (when (seq sur)
+          (let [no-worse? (fn [a b] (not-any? true? (map #(boolean (better-ics? %2 %1)) a b)))
+                best (filter (fn [[_ a :as x]] (every? (fn [[_ b :as y]] (or (identical? x y) (and (no-worse? a b) (not (no-worse? b a))))) sur)) sur)
+                ops (class-lookup cid "operator()")
+                own (for [[_ e] ops :when (= :fn (:e e))
+                          :let [g (fnd (:id e)) ps (:ps (:ty g)) cs (fits ps (:va (:ty g)) (count (filter some? (:defaults g))))]
+                          :when (and cs (or (:cq g) (not (:c (abi/non-ref (:ty callee))))))]
+                      cs)]
+            (cond
+              (some (fn [o] (every? (fn [[_ b]] (no-worse? o b)) sur)) own) nil
+              (seq ops) (fail :overload "an object of class '" nm "' called, a surrogate call function beside its operator()")
+              (not= 1 (count best)) (fail :overload "ambiguous call (" (count sur) " viable surrogate call functions of '" nm "')")
+              :else (do (when (gone? (ffirst best)) (fail :overload "call to a deleted function " (:name (ffirst best))))
+                        (analyze-call ctx (rv (method-call ctx (:id (ffirst best)) (if (= :pr (:cat callee)) (materialize callee) callee) [] true)) args)))))))))
+
 (defn- no-operator!
   "CX12 (the checker): an operator expression with a class operand that no overloaded operator was found for
   ([over.match.oper]/3: no member candidate, no non-member found by unqualified lookup -- at a template's definition,
@@ -18229,12 +18265,22 @@
         i (count (:fields (abi/cls lid)))]
     (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname nm)))
     (swap! (:inits lam) conj [i (if byref {:i :bind :e e} (init-for ft e encl mode))])
-    (enter! fs nm (cond-> {:e :capfield :i i} (not (checking?)) (assoc :lam lid :ty ft))))))
+    (if (= :pack nm) {:e :capfield :i i :lam lid :ty ft}
+      (enter! fs nm (cond-> {:e :capfield :i i} (not (checking?)) (assoc :lam lid :ty ft)))))))
+
+(defn- init-capture-pack!
+  "cpp-loud-1224, the code generator: an init-capture pack, `...u = t` or `&...u = t` ([expr.prim.lambda.capture]/17, [temp.variadic]/5): one
+  init-capture for each element of its initializer's expansion, its name the pack of their fields."
+  [lctx fs amp nm node]
+  (let [pe (if (= "PackExpansionExpr" (:kind node)) node {:kind "PackExpansionExpr" :inner [node] :range (:range node)})
+        ids (mapv #(init-capture! lctx fs amp :pack nil % :copy) (analyze-args (:encl (:lambda lctx)) [pe]))]
+    (enter! fs nm {:e :varpack :ids ids})))
 
 ;; (cpp-tmpl-a, the checker) The init-captures the `name = e` form does not cover ([expr.prim.lambda.capture]/1, /6): a
 ;; parenthesized initializer, `ts (args...)`, and an init-capture pack, `...args = e`; a braced one is left to the slice.
 (defn- cx-init-capture-item [it]
-  (when (checking?)
+  (if-not (checking?)
+    (when-let [[_ amp nm] (re-matches #"(?s)(&?)\s*\.\.\.\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)] {:amp amp :nm nm :pack true :form :eq})
     (or (when-let [[_ amp nm] (re-matches #"(?s)(&?)\s*\.\.\.\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)] {:amp amp :nm nm :pack true :form :eq})
         (when-let [[_ amp dots nm inner] (re-matches #"(?s)(&?)\s*(\.\.\.)?\s*([A-Za-z_][A-Za-z_0-9]*)\s*\((.*)\)\s*" it)]
           {:amp amp :nm nm :pack (some? dots) :form :paren :inner inner})
@@ -18250,7 +18296,8 @@
   [lctx fs ic node]
   (let [{:keys [amp nm pack form inner]} ic
         encl (:encl (:lambda lctx))]
-    (cond (or (= :brace form) (nil? node) (and (= :paren form) (str/blank? inner)))
+    (cond (not (checking?)) (init-capture-pack! lctx fs amp nm node)
+          (or (= :brace form) (nil? node) (and (= :paren form) (str/blank? inner)))
           (fail :lambda "capture of " nm)
           pack
           (let [pe (if (= "PackExpansionExpr" (:kind node)) node {:kind "PackExpansionExpr" :inner [node] :range (:range node)})
@@ -18465,7 +18512,10 @@
                 (if-let [ks (when-not (= "this" nm) (gen-capture-keys (:scope ctx) nm))]
                   (doseq [k ks] (capture-field lctx k))
                 (capture-field lctx (if (#{"this" "*this"} nm) :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm)))))))))))
-        body-s (binding [*cutoff* (if (checking?) (long (or (:cx-lam-cutoff (abi/cls id)) Long/MAX_VALUE)) Long/MAX_VALUE)] (stmt lctx body))
+        body-s (binding [*cutoff* (if (checking?) (long (or (:cx-lam-cutoff (abi/cls id)) Long/MAX_VALUE)) Long/MAX_VALUE)
+                         ;; (cpp-loud-1224, the code generator: the body is potentially evaluated in an unevaluated operand too, [expr.context]/1:
+                         ;; `sizeof([=] { return v; })` had captured nothing, 1 for 4)
+                         *unevaluated* (if (checking?) *unevaluated* false)] (stmt lctx body))
         ret (:ret (:ty (fnd fid)))
         ret (if (= :auto (:k ret)) abi/void ret)
         _ (upd-fn! fid #(-> % (assoc-in [:ty :ret] ret) (assoc :params pids :tbody body-s :nrvo (nrvo-var body-s) :statics @(:statics lctx))))
@@ -18512,12 +18562,17 @@
   order written ([{:name s} or :this])."
   [body]
   (let [out (java.util.ArrayList.) seen (java.util.HashSet.)]
-    (letfn [(walk [x]
+    (letfn [(uneval [x] (cond (and (map? x) (= "LambdaExpr" (:kind x))) (walk (node-children x))
+                              (map? x) (uneval (node-children x))
+                              (sequential? x) (doseq [k x] (uneval k))))
+            (walk [x]
               (cond
                 ;; CP304 (a): an unevaluated operand names no capture ([expr.prim.lambda.capture]/7-8: only a potentially
                 ;; evaluated expression odr-uses; [expr.context]/1: sizeof's, alignof's, noexcept's operands and a
                 ;; requires-expression are unevaluated; clang's tryCaptureVariable is not reached for them)
-                (and (map? x) (#{"UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "RequiresExpr" "SizeOfPackExpr"} (:kind x))) nil
+                (and (map? x) (#{"UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "RequiresExpr" "SizeOfPackExpr"} (:kind x)))
+                ;; (cpp-loud-1224, the code generator: but a lambda in it captures, and so do those around that one: `sizeof([=] { return v; })`)
+                (when-not (checking?) (when (not= "SizeOfPackExpr" (:kind x)) (uneval (node-children x))))
                 (map? x) (do (cond
                                (and (= "DeclRefExpr" (:kind x)) (not (:qualifier x)) (not (:globalQualifier x)))
                                (let [nm (get-in x [:referencedDecl :name])]
@@ -20349,7 +20404,8 @@
     (let [callee (binding [*cx-callee-node* cn *cx-call-callee* (when (checking?) cn)] (analyze ctx cn))
           args (analyze-args ctx an)]
       (if (and (abi/class? (abi/unq (:ty callee))) (not= :fnset (:op callee)))
-        (or (operator-call ctx "()" (into [callee] args))
+        (or (when-not (checking?) (surrogate-call ctx callee args))
+            (operator-call ctx "()" (into [callee] args))
             ;; (cpp-read-indep, the checker: [over.call.object]/1-2, a call of a class object whose class and bases declare no
             ;; operator() and no non-template conversion function (a conversion function template gives no surrogate call
             ;; function): GCC's "no match for call to '(A) ()'", template/crash93.C's `A()()` of `template<int> operator F();`)
