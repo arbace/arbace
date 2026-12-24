@@ -12,7 +12,8 @@ What C leaves open and gcc settles is the subject: the turn of a read, a call, a
 expression carries the objects it reads and writes outside a call, and two operands no sequence point parts are not joined when one
 writes what the other reads or writes; every integer carries the interval of its values. Left out are the limits doc/c/SPEC.md §13.3
 names: an operand gcc's fold regroups (a sum in a sum, a product in a product, a bitwise operation in its like, a sign or a
-complement in either, an operation with a constant in a comparison, `x % 1`, a comparison its operands' types decide, `x | x`), a comma or a
+complement in either, an operation with a constant in a comparison, `x % 1`, a comparison its operands' types decide, `x | x`), a variable widened
+beside an effect in an operation that is narrowed again (`int i = g + fl()`; seeds over 1000), a comma or a
 statement expression as the right operand of an operator whose left one is no variable or whose last part has an effect, or as the left
 one of a right one with an effect (to gcc a compound assignment of a value with an effect is a comma, and so are an assignment of a
 constant, converted, and any operation on a comma), a compound assignment through a pointer variable that its place changes (`gp[P()] += 1`: gcc reads the pointer twice, and so
@@ -327,6 +328,8 @@ class Gen:
             if o in "==<" and (x.hi < y.lo or y.hi < x.lo):  # (its types may decide it)
                 return None
             t = "d" if "d" in (x.t, y.t) else "l" if "l" in (x.t, y.t) else "u" if "u" in (x.t, y.t) else "i"
+            if self.deep and t == "l" and o in "+*&|^" and x.k == "var" and x.t != "l" and y.eff():  # (gcc computes it narrow where it is narrowed)
+                return None
             if t == "d" and o in "&|^":
                 return None
             if t == "u" and min(x.lo, y.lo) < 0:

@@ -3540,6 +3540,12 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   | `gl * 2 * fl ()` | 600 | 6 |
   | `-g + f ()` | -97 | 2 |
   | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
+  | `int i = g + fl ()` (g an int, fl a long; `*`, `&`, `\|`, `^` too) | 103 | 4 |
+  | `short s = sh + f ()` (sh a short, f an int) | 103 | 4 |
+
+  The last two (order-random-1224's seed 1189): an operation whose result is narrowed to the variable's own width is computed in
+  that width (convert.cc), so the variable is no longer converted and is read last. Without the narrowing, `long l = g + fl ()`,
+  both read g first; `g - fl ()` too, narrowed or not.
 
   The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
   pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
