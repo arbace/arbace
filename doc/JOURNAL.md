@@ -3492,3 +3492,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **provenance** (essential): the four Java provenance files name a reader that has moved. Cured by their writers, once, after the last branch that touches repr/java (row 1.0 of the final proofs' list).
 - C's list, the matrix and the scores move again with each C landing: recorded once more after the last one. The landings' light checks run check-makefile and the C family's inventory from now on.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 08:51 UTC: What the Java reader and Java's annotations left out in silence (java-reflect-1224)
+
+- N8 of the remaining list: eight small programs held to Java 26 found answers that were short or wrong without a word.
+- **repr/java's reader:** `==` and `!=` of constant strings are folded, as javac's ConstFold does. A constant it doesn't know is declined or refused, no longer written as nil (an annotation's value; a case label, where nil read as `case null`). An overload chosen by an upcast in an anonymous class keeps the cast, and a literal its type: before, another method was called. A type, a name or a local variable the converter doesn't know is refused by name. Rows: FxDiffFound's two new steps and SameText.
+- **Annotations:** one that can't be made because its class isn't in the executable is a gap now, and jrt's answers refuse by name where the gap would show; thirteen catches are gone. Alternatives: refuse the whole class (rejected: the class is sound, and 54 platform classes would go); go on in silence (what was).
+- **Class.isHidden** is true of a lambda's class.
+- Checks: jrt's own tests; `bin/j2g-unit`'s annotation gaps and its neighbours (two of the four gap checks fail with the encoder before); order-interp on the core 364 of 365 steps as Java 26, the one failure main's; java.util's 370 files read; the compile check on bcf31c7e77: 9 sources, 3,250 classes, 0 failed. Read by aa590845bb874d652 up to e018397523 (yes); its last commit, 7e072f5333, by the main session at the landing.
+- **Not shown yet:** the refusals and isHidden need a new build of jrt; stage 0's is the seed's. Owed to the final proofs: java-check, repr-java's round trip and native attribution, and j2g-edge, which judges the one `:targets` added to jdk/edge.edn by hand.
+- Listed, not cured: isSealed on stage 0 (the new seed); a new Throwable's first stack frame is the evaluator's; the executable's own classes list only what is linked; an enum lists the bridge compareTo(Object); `this$0` is listed where javac leaves an unused one out; type annotations' gaps and those of a class defined from bytes.
+- Open: link ValueBased, AOTSafeClassInitializer and Contended into executables, so that the 54 classes answer as Java does instead of refusing.
+- Built as recommended, not ruled by the user.
