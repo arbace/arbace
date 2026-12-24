@@ -1096,16 +1096,21 @@ and the typer's words where they differ; `run.bash` compares both. OCaml's 133 p
 
 Named limits:
 
-- **unsound, a wrong program typed that could crash compiled; to be cured next:**
+- **unsound, a wrong program typed without a word that could crash compiled; open:**
   - the inclusion of type declarations (Includecore.type_declarations) is not checked: `module M : sig type t = int val x : t end = struct type
-    t = string let x = "s" end`, and any difference of fields, constructors or parameters;
+    t = string let x = "s" end`, and any difference of fields, constructors or parameters; nor is a declaration that re-exports another held to it (`type d = { x : int }
+    type e = d = { x : string }`, then a `d` taken as an `e`; `type u = t = B | A` over `A | B`; typing-misc's records.ml, phrases 017, another
+    arity, 020, `mutable` added, 023, `[@@unboxed]` added);
   - a private row (`type t = private < x : int; .. >`, `private [> `A ]`) is unified through its manifest, where OCaml has an abstract row
     `t#row`: a method or a tag that the type does not have is taken (`M.v#z`), and `(x : t) = (y : u)` is accepted (abstract_rows.000);
   - variance: an annotation (`type +'a t = { mutable x : 'a }`, a class's, a signature's) is never checked, and a record or variant without a
     mutable field is taken covariant whatever its fields' types, so a weak variable is generalized (`type 'a r = { c : 'a list ref }`, `let x = g ()
     in x.c := [ 1 ]; x.c := [ "s" ]`);
-- wrong programs accepted that were not seen to crash: a private record built (`type u = private { u : int }
-  let v = { u = 3 }`); a polymorphic parameter taken as a monomorphic one, for its definition and its arguments alike (`let p : ('a. 'a -> 'a) -> int =
+- wrong programs accepted that were not seen to crash (the phrases of OCaml's typing-misc tests by number, counted from 001): a `'a.` annotation
+  whose variable the definition binds to a closed or a larger row (`let f : 'a. ([> `A ] as 'a) -> [ `A ] = fun x -> x`, error_messages.ml 006 to
+  009: `f `B` is then refused); a universal variable that leaves its scope in a declaration or a comparison (`type v = 'b -> < x : 'a. 'b as 'a >`,
+  002; `< a : 'a; b : 'a. 'a >` against `< a : 'a; b : 'a >`, 003); a function not yet known applied with `?x:` and then with `~x:` (labels.ml 006,
+  007; the Lambda not looked at); a private record or constructor built (`type u = private { u : int }  let v = { u = 3 }`, records.ml 003); a polymorphic parameter taken as a monomorphic one, for its definition and its arguments alike (`let p : ('a. 'a -> 'a) -> int =
   fun id -> id 3`, `p (fun x -> x + 1)`); a private abbreviation used as its manifest without a coercion (`private int` as an `int`,
   `type t = private < x : int >  let f (x : t) = x#x`); a method whose whole type is a variable against `'a. 'a` (`(object method m = x end : < m :
   'a. 'a >)`: the variable is bound to the polytype, and its uses are then refused); two equal polymorphic methods over an abbreviation with a constraint, which OCaml itself calls a known problem
