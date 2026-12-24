@@ -4820,10 +4820,10 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
   That file's names are std's impls by number, so it holds the digest of the std-iface.edn it was made with, and a program is refused by
   name under another (`check-pin!`; dup-check's control).
-  **Limits.** A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
+  **Limits.** A wrong program taken: a bound's argument of the wrong type (`X::put(&x, 5u32)` under
   `X: Put<u8>`, E0308), which is the types check's to refuse (t39), so taken where that is off, as every E0308; two bounds of one trait
-  apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`; a call whose arguments' count or
-  clauses are wrong once its function is found (`St::mf()`, E0061; `x.sort()` of a `Vec<St>`, `St` not Ord, E0277).
+  apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`. (An unstable item found alone, a wrong
+  count of arguments and a callee's clauses are rust-refuse-2-1223's, below.)
   Another code: a private associated const by a path is E0599, rustc's E0624.
   A program refused, or stopped by name: `*mut T` has not `*const T`'s methods (E0599); no autoderef through a parameter's
   `Deref<Target = [i32]>`; `A: Add<B>, A::Output: Add<B, Output = A::Output>` ends the stack; two bounds of one trait on a returned
@@ -4843,8 +4843,49 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   rust-diff-1223's). *A constant in a pattern* is found by what
   its path names (`path-const`; `S::MIN..=0` was i32::MIN whatever S's, and `m::MAX` u8::MAX, with no word), a reference's not peeled
   (pat.rs, `AdjustMode::Pass`), its value, where it is no scalar or literal, written as a pattern (`const-pattern`: literals, integer arithmetic, casts, constructors,
-  tuples, arrays, references, other constants; another refused by name: a const fn's call, a float's MIN). Left: rustc's E0658 of a
-  qualified path before a struct or tuple pattern's fields. The judge: b85 to b89b (c2r_mutability_controls).
+  tuples, arrays, references, other constants; a const fn's call by evaluation, rust-refuse-2-1223; a float's MIN refused by name).
+  The judge: b85 to b89b (c2r_mutability_controls).
+- **What rustc checks and the front did not, by error code** (rust-refuse-2-1223; rustc 1.99.1's sources, named in each file's
+  head). One smallest program was written for each code that a program without macros of its own can meet, each judged by the pinned
+  rustc; those the front ran in silence were cured or are named here. All of it only within a run with no record, as E0277's of a static.
+  *The items* (`arbace.rust.front.items`, beside the names given twice): an impl against its trait (E0046, E0049, E0050, E0053, E0185,
+  E0186, E0199, E0200, E0276, E0323 to E0326, a supertrait's and an associated type's bounds E0277); an impl's right to be (E0116, E0117, E0118, E0119,
+  E0120, E0184, E0204, E0206, E0207, E0210, E0366, E0367, E0390); a type's shape (E0072, E0081, E0084, E0128, E0262, E0370, E0392, E0587 to
+  E0589, E0690, E0692, E0732, E0740, E0770); a type as written (E0106, E0107, E0109, E0121, E0220, E0223, E0229, E0401, E0404, E0405, E0411, E0425,
+  E0573, E0576, E0782, a trait object's E0038, E0191, E0225); a private item by a path (E0603), `pub` where none may be (E0449), `const` in a trait
+  (E0379), a foreign function's parameters (E0044), an ABI (E0703), a supertrait of itself (E0391); a `break` or `continue` with no such target (E0267,
+  E0268, E0426, E0571, E0695, E0696, E0767); what a stable program may not name or write (E0658: an item or a method of a library under
+  `#[unstable]`, `!`, `auto trait`, `impl !Trait`, an associated type's default, `type A = impl T`, a qualified path before a pattern's or an
+  expression's fields; a crate with any `#![feature]` is let be where the feature is not known).
+  *A body's types* (`typeck/unmet-bounds!`): at the body's end the clauses of every function it uses, its impl's too, and of every value made a
+  trait object (E0277, E0271). *A body's expressions* (`body-check`, `exhaust`, build's patterns): the count of a call's arguments (E0057,
+  E0060, E0061), a turbofish's (E0107), a function not `const` where a constant is evaluated (E0015), `drop` called (E0040), what is assigned to
+  (E0067, E0070), a private field (E0451, E0616), a repeated value (E0277), a closure's kind and count (E0525, E0593), an operator (E0368, E0369, E0600), a value called (E0618), a
+  number's field (E0610), a pointer made wide (E0607), a pattern's and a struct expression's fields (E0023, E0025 to E0027, E0062, E0063,
+  E0532, E0784), a `match` or a `let` that does not cover (E0004, E0005: Maranget's usefulness, over the THIR patterns), an empty range (E0030, E0579),
+  a constant of a type that derives no PartialEq, or a NaN, in a pattern (rustc's errors without a code).
+  *The borrow checker without regions* (`arbace.rust.front.borrowck`, over the MIR as built): a move out of what cannot be moved from
+  (E0507, E0508, E0509), a use after a move (E0382), a second assignment (E0384), a write through a `&`, a `*const` or what is not
+  `mut`, a closure's captures too (E0594, E0596: `*x = 3` with `x: &i32` ran before), a reference to a packed field (E0793).
+  What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
+  **Left, each taken in silence unless it says otherwise**: *all that asks regions* (E0499, E0502, E0503, E0505, E0506, E0510, E0515, E0521, E0597,
+  E0621, E0716, E0373, E0310, E0195, E0261, E0582, E0637): a program that breaks only these has the meaning its text says, but may read
+  freed memory; *inference* (E0282, E0283, E0790: a type nothing tells; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
+  (E0492, E0493, E0764; E0010); E0080 is told where the constant is evaluated, not where it is unused; E0091, E0130, E0221, E0308 between two
+  closures or of a literal under a reference, E0446, E0565, E0569, E0697, E0720, E0735, E0795; E0658 of `default fn`, `#[lang]`,
+  `#[thread_local]`, `#[rustc_*]`; the lints that deny by default (`static_mut_refs`), an `extern` block not `unsafe`, a macro's fragment
+  not named. Some are refused by another code than rustc's: E0033 as E0507, E0401 as E0425 where the outer item is no function, E0423, E0424, E0433, E0434 as
+  E0425 or E0063, E0527 and E0528 as E0004, E0631 as E0277, E0689 as E0599, E0746 as E0277, E0277 of an operator as E0369.
+  *Taken now, though refused by name before*: a const fn's call and any constant of a value in a pattern (its evaluation read back as a pattern,
+  const_to_pat's valtree, `build-run/value-pattern`), `Self::C`, an alias's variant and discriminant (`Al::B as usize`, a length too), a trait method that
+  returns `impl N`, its default body too (`typeck/normalize-trait-opaque`). A library's const fn whose body the run has not (`3u32.pow(4)`
+  in a pattern) is still refused by name.
+  *Wrong answers met on the way*: a write through an index or a `*` over an overloaded deref (`x.v[0] = 2`, x: X with
+  `X: DerefMut<Target = S>`) called `deref`, not `deref_mut`; a returned `impl N + Copy` was moved, not copied; an enum's tag is
+  signed as soon as one discriminant is negative (`repr_discr`; `enum K { P = 5, R = -3 }`
+  matched `K::R` as the other arm), and codegen stopped at an exhaustive `match` of two arms one of which is -1.
+  The judge: `bin/rust-front dup-check`, test/rust/front/dup/refused-class.rs, each code's smallest program with rustc's code at its line, and
+  accepted-class.rs, what is near and valid; probes b126 to b130 (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
