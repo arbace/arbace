@@ -37275,6 +37275,17 @@ before such a variable is initialized; a call through a pointer or a virtual cal
 `if consteval`. (A constinit variable whose initializer is not folded was initialized at run time in its place in the order; since
 cpp-loud-1224 it is refused by name, §51.)
 
+**A variable nobody names is made when it does something** (cpp-loud-1224 and cpp-inline-vars-1224, one mechanism; `inline-vars-run.cpp`, `inline-vars-effects.cpp`,
+silent/header-vars, silent/two-units-vars). An inline variable, a static data member declared inline, and a variable a header defines were defined only
+when a function that is generated names them, so a registration, `static inline Reg r{"name"};`, did not run, without a word. Each is analyzed (template.ae
+`pending`), so what its initialization uses is used, and the module leaves out those written as constants that nothing names. A constexpr variable and a
+template's instance or a member of one stay out until used ([temp.inst]/3); an explicit specialization, of a variable template too, is a definition of its
+own. An initializer we refuse refuses the program, and so does a header's variable we cannot declare at all (silent/dropped-variable: `static auto [a, b] =
+f();`, a structured binding of namespace scope, is not built), whose initialization would be lost with it; built, not ruled. A thread-local variable runs with
+the first use of any of its unit whose initialization runs, inline ones too, each once a thread behind a thread-local guard; it is defined when the unit
+defines another. A static data member's place is its definition's, a header's too: `int S::d = f(4);` runs after S's inline members. The order is g++'s, the
+declarations'; clang runs the inline variables ahead of the ordered ones, which [basic.start.dynamic] allows.
+
 **Two more of the review's findings** (cpp-concepts-table-1223, review CT1 and CT2; built as recommended, not ruled by the
 user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code
 generator too, [temp.deduct.general]/11's "a size that is zero or negative" (`char (*)[sizeof(T) - 4]` of an int, row

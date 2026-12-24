@@ -4513,7 +4513,7 @@
                     early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
                   ;; (cpp-loud-1224: [dcl.constinit]/2, as the checker; had been filled at the program's start)
                   (when (:constinit v) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
-                  (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
+                  (when (and (:tls v) (:linkonce v) (or (:tinst v) (:of-cls v) (some-> (:cx-cls v) abi/cls :targs))) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
                   ;; (cpp-concepts-table-1223, built as recommended, not ruled by the user: a constexpr variable is constant-
                   ;; initialized, [basic.start.static]/2. One whose initializer is not folded here is refused by name when its
                   ;; dynamic initialization would be unordered or partially ordered, [basic.start.dynamic]/1 -- a template's
@@ -4603,7 +4603,18 @@
              (begin! l1)
              (emit! (list 'store ['i8 1] ['ptr (gsym "__tls_guard")] :align 1))
              (doseq [[id nm] tv]
-               (let [v (sema/var* id)] (static-init! nm (:ty v) (:ginit v) :internal true)))
+               ;; (cpp-inline-vars-1224: an inline one is every unit's that has it, each with its __tls_init: once a thread, behind its own
+               ;; thread-local guard, as clang)
+               (let [v (sema/var* id)
+                     done (when (:linkonce v)
+                            (let [g (str "_ZGV" (if (str/starts-with? nm "_Z") (subs nm 2) (str (count nm) nm))) l1 (new-label "init") l2 (new-label "init.done")]
+                              (add-top! (list 'llvm/global (gsym g) 'i64 0 :linkage :linkonce_odr :thread-local true :align 8))
+                              (condbr! (val! (list 'icmp :eq 'i8 (val! (list 'load 'i8 ['ptr (gsym g)] :align 8)) 0)) l1 l2)
+                              (begin! l1)
+                              (emit! (list 'store ['i8 1] ['ptr (gsym g)] :align 8))
+                              l2))]
+                 (static-init! nm (:ty v) (:ginit v) (if (:linkonce v) :linkonce_odr :internal) true)
+                 (when done (begin! done))))
              (begin! l2))
            (emit! '(ret void))
            (close-block!))
@@ -4618,7 +4629,8 @@
        ;; `static thread_local int x = f();` each keep their own, neither a duplicate _ZTHL1x nor one merged _ZTWL1x)
        (doseq [[id nm] tv]
          (add-top! (apply list 'llvm/alias (gsym (str "_ZTH" (subs (tls-wrapper-name nm) 4))) '(fn void []) ['ptr (gsym "__tls_init")]
-                          (when (tls-internal? (sema/var* id)) [:linkage :internal]))))
+                          (cond (tls-internal? (sema/var* id)) [:linkage :internal]
+                                (:linkonce (sema/var* id)) [:linkage :linkonce_odr]))))
        (declare! "llvm.threadlocal.address.p0" 'ptr '[ptr])
        (doseq [[id nm] tv]
          (let [w (tls-wrapper-name nm)]
