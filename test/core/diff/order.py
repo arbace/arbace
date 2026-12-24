@@ -3,6 +3,8 @@
 
 Usage: python3 -I order.py --out FILE [--family order] [--drop N[,N...]] [--lines S.N[,S.N...]] SEED...      (gen.py's, for c-diff)
 
+Seeds over 1000 take parts of nested structures and arrays too, and arms a constant condition or _Generic chooses (Gen.nest, arm, part).
+
 One C file: a program a seed of LINES assignments in test/c/run/assign-order.c's shape, each a function pSEED_lN of its own on objects set
 afresh, that prints "SEED.N", the letters of the calls in the order they ran and every object. --lines: the assignments left out.
 
@@ -34,6 +36,7 @@ static volatile int vg, va[3];
 static double d, da[3];
 static struct s S[3], T0, T1, *gs, *ps[3];
 static struct bf B[3], B0, B1, *bp;
+static struct nest { struct s in, q[2]; int w[2][2]; } N0, N1;
 static int id(int x) { strcat(tr, "i"); return x; }
 static int inc(int x) { strcat(tr, "+"); return x + 1; }
 static int (*fnp)(int);
@@ -45,12 +48,14 @@ static void z0(void) {
     S[k] = (struct s){60 + k, 70 + k}; ps[k] = S;
   }
   g = 1; h = 2; gp = b; gl = 3; u = 4; uc = 5; vg = 6; d = 1.5; T0 = (struct s){1, 2}; T1 = (struct s){3, 4}; gs = &T0; fnp = id;
+  N0 = (struct nest){{1, 2}, {{3, 4}, {5, 6}}, {{7, 8}, {9, 10}}}; N1 = (struct nest){{11, 12}, {{13, 14}, {15, 16}}, {{17, 18}, {19, 20}}};
   B0 = (struct bf){1, -2, 3, 1}; B1 = (struct bf){4, 5, 6, 0}; bp = &B0;
 }
 /* the effects: P changes every object a value reads, C a few, V, W, L and D none */
 static int P(void) {
   strcat(tr, "P"); g = 7; h = 8; b[0] = 9; b[1] = 11; b[2] = 13; bb[0] = 27; bb[1] = 28; bb[2] = 29; gp = bb; gl = 17; u = 18; uc = 19; vg = 21;
   d = 2.5; T0 = (struct s){31, 32}; T1 = (struct s){33, 34}; gs = &T1; fnp = inc; B0 = (struct bf){7, -8, 9, 0}; B1 = (struct bf){10, 11, 12, 1}; bp = &B1;
+  N0 = (struct nest){{41, 42}, {{43, 44}, {45, 46}}, {{47, 48}, {49, 50}}}; N1 = (struct nest){{51, 52}, {{53, 54}, {55, 56}}, {{57, 58}, {59, 60}}};
   return 1;
 }
 static int C(int k) { strcat(tr, "c"); g += 2; b[0] = 14; gs = &T1; T0.x = 35; d = 3.5; gl = 23; B0.f = 13; return k; }
@@ -89,7 +94,7 @@ class X:
     """an expression: its text (parenthesized where it is an operation), its type (i l u d int-like, s, p), the interval of its values,
     the classes read and written outside a call, k: var, call, op with its operator, comma, lit or other"""
     def __init__(self, x, t, lo=0, hi=0, r=NONE, w=NONE, k="other"):
-        self.x, self.t, self.lo, self.hi, self.r, self.w, self.k = x, t, lo, hi, frozenset(r), frozenset(w), k
+        self.x, self.t, self.lo, self.hi, self.r, self.w, self.k, self.c = x, t, lo, hi, frozenset(r), frozenset(w), k, None
 
     def eff(self):
         """an effect in it: a call, a volatile's read, an assignment"""
@@ -108,7 +113,13 @@ def moved(q):
 
 def bare(e):
     """e's text without its parentheses"""
-    return e.x.replace("(", "").replace(")", "")
+    return e.c or e.x.replace("(", "").replace(")", "")
+
+
+def same(e, c):
+    """e, bare's text of it c: what gcc's fold leaves of a constant condition"""
+    e.c = c
+    return e
 
 
 def clash(*es):
@@ -122,6 +133,7 @@ def rw(*es):
 class Gen:
     def __init__(self, seed):
         self.rnd = random.Random("core-order-1:%d" % seed)
+        self.deep = seed > 1000
 
     def p(self, x):
         return self.rnd.random() < x
@@ -207,6 +219,47 @@ class Gen:
                         X("uc", "i", 0, 255, k="uc"), X("b[0]", "i", *SMALL, k="b"), X("d", "d", *SMALL, k="d")])
 
     # -- values
+    def nest(self, n):
+        """a structure of structures and arrays, or what a comma, an assignment or a constant condition leaves of one (seeds over 1000)"""
+        c = self.rnd.randint(0, 7)
+        x = self.ch(["N0", "N0", "N1"])
+        if c < 2 or n <= 0:
+            return X(x, "n", r=["N"], k="svar")
+        if c < 5:
+            q, v = self.value(n - 1), self.nest(n - 1)
+            return X("(%s, %s)" % (q.x, v.x), "n", k="comma", **rw(q, v))
+        if c == 5:
+            return X("(N1 = N0)", "n", r=["N"], w=["N"], k="asg")
+        return self.arm(self.nest(n - 1), self.nest(n - 1))
+
+    def arm(self, v, z):
+        """v chosen by a constant, z the arm never evaluated"""
+        if bare(v) == bare(z):
+            return v
+        c = self.rnd.randint(0, 5)
+        if c == 5 and (v.k == "call" or v.t in "sn" and v.k != "svar"):  # (an object is no value in _Generic: its own order)
+            return X("_Generic(1, int: %s, long: %s)" % (v.x, z.x), v.t, v.lo, v.hi, r=v.r, w=v.w, k=v.k)
+        f = ["(1 ? %s : %s)", "(!0 ? %s : %s)", "((2 > 1) ? %s : %s)", "(sizeof(int) == 4 ? %s : %s)", "((3 && 2) ? %s : %s)"][c % 5]
+        if self.p(.4):
+            return same(X("(0 ? %s : %s)" % (z.x, v.x), v.t, v.lo, v.hi, r=v.r, w=v.w, k=v.k), bare(v))
+        return same(X(f % (v.x, z.x), v.t, v.lo, v.hi, r=v.r, w=v.w, k=v.k), bare(v))
+
+    def part(self, n, whole):
+        """a structure (whole) or an int of a nest"""
+        b = self.nest(n)
+        ix = [self.ch([X("0", "i"), X("1", "i"), X("V() - 4", "i", 1, 1), X("g & 1", "i", 0, 1, r=["g"])]) for _ in range(2)]
+        i, j = ix
+        if clash(b, i, j):
+            i = j = X("1", "i")
+        t = self.ch([".in", ".q[%s]" % i.x])
+        o = rw(b, i) if "[" in t else rw(b)
+        if whole:
+            return same(X("(%s)%s" % (b.x, t), "s", k="svar", **o), bare(b) + t)
+        if self.p(.4):
+            return same(X("(%s).w[%s][%s]" % (b.x, i.x, j.x), "i", *SMALL, k="member", **rw(b, i, j)), "%s.w %s %s" % (bare(b), i.x, j.x))
+        m = self.ch("xy")
+        return same(X("(%s)%s.%s" % (b.x, t, m), "i", *SMALL, k="member", **o), "%s%s.%s" % (bare(b), t, m))
+
     def var(self):
         x, t, lo, hi, r = self.ch([("g", "i", *SMALL, "g"), ("g", "i", *SMALL, "g"), ("h", "i", *SMALL, "h"), ("*gp", "i", *SMALL, "gp b"), ("gp[1]", "i", *SMALL, "gp b"),
                                    ("b[0]", "i", *SMALL, "b"), ("gs->x", "i", *SMALL, "gs T"), ("gs->y", "i", *SMALL, "gs T"), ("T0.x", "i", *SMALL, "T"),
@@ -238,7 +291,7 @@ class Gen:
         a = self.value(n)
         if self.p(.6):
             return a
-        return self.joined(lambda x, y: X("(%s %s %s)" % (x.x, self.ch(["==", "<", ">", "!="]), y.x), "i", 0, 1, k="op==", **rw(x, y)) if x.hi >= y.lo and y.hi >= x.lo else x,
+        return self.joined(lambda x, y: X("(%s %s %s)" % (x.x, self.ch(["==", "<", ">", "!="]), y.x), "i", 0, 1, k="op==", **rw(x, y)) if x.hi >= y.lo and y.hi >= x.lo and not (self.deep and bare(x) == bare(y)) else x,
                            lambda: self.plain(n - 1), lambda: self.plain(n - 1))
 
     def plain(self, n):
@@ -319,6 +372,8 @@ class Gen:
         return self.joined(lambda f, x: X("%s(%s)" % (f.x, x.x), "i", x.lo, x.hi + 1, k="call", **rw(f, x)), lambda: f, lambda: self.intv(n))
 
     def struct(self, n):
+        if self.deep and n > 0 and self.p(.4):
+            return self.part(n - 1, True) if self.p(.6) else self.arm(self.struct(n - 1), self.struct(n - 1))
         c = self.rnd.randint(0, 10 if n > 0 else 4)
         if c < 4:
             x, r = self.ch([("T0", ["T"]), ("*gs", ["T", "gs"]), ("Vs()", []), ("*Vsp()", ["T"]), ("T1", ["T"])])
@@ -389,6 +444,11 @@ class Gen:
     def value(self, n):
         if n <= 0:
             return self.leaf()
+        if self.deep and self.p(.3):
+            if self.p(.6):
+                return self.part(n - 1, False)
+            v, z = self.value(n - 1), self.value(n - 1)
+            return self.arm(v, z) if v.t == z.t else v
         c = self.rnd.randint(0, 23)
         if c < 4:
             return self.leaf()

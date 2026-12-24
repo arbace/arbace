@@ -1,0 +1,25 @@
+// system: the native emitter's arm64 forms at their edges (test/asm/encode-edges-arm64.ae); each line's text, the
+// architecture's verdict (ok, refuse, either) and Arbace's: its word (little-endian bytes as llvm-mc -show-encoding prints
+// them) or its refusal, judged by judge.sh (llvm-mc -triple=aarch64 -mattr=+fullfp16 -show-encoding, a line at a time;
+// README.md): the same word, or both refusing; Arbace refusing alone is a refusal by name, never a fault.
+svc	#0	// ok ours: [0x01,0x00,0x00,0xd4]
+svc	#1	// ok ours: [0x21,0x00,0x00,0xd4]
+svc	#65535	// ok ours: [0xe1,0xff,0x1f,0xd4]
+svc	#65536	// refuse ours: refused
+svc	#-1	// refuse ours: refused
+mrs	x7, nzcv	// ok ours: [0x07,0x42,0x3b,0xd5]
+msr	nzcv, x7	// ok ours: [0x07,0x42,0x1b,0xd5]
+msr	nzcv, xzr	// ok ours: [0x1f,0x42,0x1b,0xd5]
+mrs	x7, fpcr	// ok ours: [0x07,0x44,0x3b,0xd5]
+msr	fpcr, x7	// ok ours: [0x07,0x44,0x1b,0xd5]
+msr	fpcr, xzr	// ok ours: [0x1f,0x44,0x1b,0xd5]
+mrs	x7, fpsr	// ok ours: [0x27,0x44,0x3b,0xd5]
+msr	fpsr, x7	// ok ours: [0x27,0x44,0x1b,0xd5]
+msr	fpsr, xzr	// ok ours: [0x3f,0x44,0x1b,0xd5]
+mrs	x7, tpidr_el0	// ok ours: [0x47,0xd0,0x3b,0xd5]
+msr	tpidr_el0, x7	// ok ours: [0x47,0xd0,0x1b,0xd5]
+msr	tpidr_el0, xzr	// ok ours: [0x5f,0xd0,0x1b,0xd5]
+mrs	w7, fpcr	// refuse ours: refused
+nop	// ok ours: [0x1f,0x20,0x03,0xd5]
+isb	// ok ours: [0xdf,0x3f,0x03,0xd5]
+brk	#65535	// ok ours: [0xe0,0xff,0x3f,0xd4]
