@@ -1448,6 +1448,20 @@ cast of an omitted bound whose braces are elided, "an array's braced functional 
 a closure's own names (`$_N`) keep their template arguments' type-constraints and requires-clauses (`Tk5Small`, `Q...`), which
 clang++ leaves out: internal, no link depends on them. Built as recommended, not ruled by the user.
 
+**a58e's second reading of cpp-headers-7-1224.** Its silent fault, cured in the code generator, the checker unchanged: (i) an
+array prvalue keeps its elements' qualifiers ([expr.type]/2 adjusts a prvalue of a non-class, non-array type alone), so (h)'s
+temporary array of const elements, `CI3{1, 2, 3}` of `using CI3 = const int[3]` and `(const int[3]){1, 2, 3}`, is not
+reference-compatible with `int (&&)[3]` ([dcl.init.ref]/4): no conversion to such a parameter, `o(const int (&)[3])` called
+over `o(int (&&)[3])` (`hdr7-array-const-rvalue`, the third line of a58e's q1, both compilers' "3 3"; before, "4 4"), a sole
+`o(int (&&)[3])` no viable function (`hdr7-array-const-rvalue-sole`, refused by name), and `int (&&r)[3] = CI3{1, 2, 3};` no
+binding, "an array from an expression" (`hdr7-array-const-rvalue-bind`), those two the standard's reading, the compilers not
+yet run on them. Limits, by name, older than the branch: a fold over `sizeof(T)` in an alias template's argument, `K<(sizeof(T)
++ ...)>` in a parameter's type, is mangled `1KIXstDpT_EE` where both compilers write `1KIXfrplstT_EE` (two units naming it do
+not link); a member template's `requires (sizeof(A) == 4)` of its class's parameter A names A S2_, the compilers' T_; refused:
+`sizeof...(T) == 2` in an alias template's argument, "no viable function among 0", `H h{I3{1, 2, 3}, 4}` of a member `const I3
+&r`, "conversion from" the pointer "to" the array, and `[x = x * 2](auto t) -> decltype(x + t)`, "a dependent decltype's
+variable x". Built as recommended, not ruled by the user.
+
 **Enumerations over bool** (cpp-enum-bool-1224). A value cast to `enum E : bool` is first converted to bool ([expr.static.cast]/10, CWG 2338): `(E)2` and
 `(E)256` are true, as clang++ 23.1.5 has them. g++ 15.2 keeps the low bit, and the code generator had done so too, while its constant evaluation said 1. A floating
 value is truncated, as in both compilers: `(E)0.5` is false, and from 2 on no constant. The checker refuses for every enumeration what both compilers refuse and it
