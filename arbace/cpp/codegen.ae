@@ -1432,7 +1432,7 @@
     (push-temp-cleanup! (:id (abi/unq (:ty e))) t e)
     t))
 
-(declare folds-to short-circuit-branches! cond-branches2! ir-dead)
+(declare folds-to short-circuit-branches! cond-branches2! ir-dead switch-dead-items)
 
 (defn- short-circuit! [e]
   ;; a left operand that folds (ScalarExprEmitter::VisitBinLAnd, VisitBinLOr): the right one alone, or a constant
@@ -2693,7 +2693,8 @@
            (not (and (= :block (:s s)) (:flat s) (every? #(#{:decl :static-local :null} (:s %)) (:items s))))
            (not (contains-label? s)))
     nil
-    (emit-stmt* s)))
+    ;; (cpp-silent-1224: an item of a switch's body no execution reaches, switch-dead-items)
+    (if (::dead s) (binding [*dead-code* true] (emit-stmt* (dissoc s ::dead))) (emit-stmt* s))))
 
 (defn- emit-stmt* [s]
   (case (:s s)
@@ -2723,8 +2724,9 @@
              (begin! lb)
              (swap! *f* update :loops conj {:break le :continue lc :depth d})
              ;; (cpp-silent-1224: a while (false)'s body, written as clang writes it, holds code no execution reaches: a call there of a
-             ;; function with GNU's error attribute is taken, as g++ and clang take it)
-             (binding [*dead-code* (or *dead-code* (false? (:folds (:cond s))))] (emit-stmt (:body s)))
+             ;; function with GNU's error attribute is taken, as g++ and clang take it; a body holding a label, a goto's or a case's, live,
+             ;; contains-label?: g++ and clang++ refuse the call reached that way, a32a3ed's second look)
+             (binding [*dead-code* (or *dead-code* (and (false? (:folds (:cond s))) (not (contains-label? (:body s)))))] (emit-stmt (:body s)))
              (swap! *f* update :loops pop)
              (when-not (:term @*f*) (br! lc))
              (close-block!) (start! le))
@@ -2780,14 +2782,16 @@
                                                                  (range k (inc h))))]
                                                      [lt x l]))))
               (swap! *f* update :loops conj {:break le :depth d :labels (atom @cases)})
-              ;; (cpp-silent-1224: a condition that is a constant no case and no default takes, `switch (0) { case 1: ... }`: no
-              ;; execution enters the body, which clang's EmitSwitchStmt does not write, so that a call there of a function with
-              ;; GNU's error attribute is taken; the body written as before, under *dead-code*)
-              (binding [*dead-code* (or *dead-code*
-                                        (let [cv (sema/ir-folds (:e s))]
-                                          (boolean (and cv (not-any? (fn [[k _ h]] (or (= k :default) (if h (<= (bigint k) (bigint cv) (bigint h)) (= (bigint k) (bigint cv)))))
-                                                                     @cases)))))]
-                (emit-stmt (:body s)))
+              ;; (cpp-silent-1224: a condition that is a constant, `switch (0) { case 1: ... default: ... }`: clang's EmitSwitchStmt writes
+              ;; the statements of the label it takes, the case that matches or else the default, and those that fall in from them,
+              ;; so that a call of a function with GNU's error attribute anywhere else is taken: switch-dead-items, each item of the
+              ;; body no execution reaches under *dead-code*; the body written as before)
+              (let [cv (sema/ir-folds (:e s))
+                    deads (when cv (switch-dead-items (:body s) cv))]
+                (binding [*dead-code* (or *dead-code* (= deads :all))]
+                  (if (and (set? deads) (= :block (:s (:body s))))
+                    (emit-stmt (update (:body s) :items (fn [xs] (vec (map-indexed (fn [i x] (if (contains? deads i) (assoc x ::dead true) x)) xs)))))
+                    (emit-stmt (:body s)))))
               (swap! *f* update :loops pop)
               (begin! le))
     (:case :default) (let [sw (last (filter :labels (:loops @*f*)))
@@ -2850,6 +2854,35 @@
      (sequential? s) (boolean (some #(contains-label? % in-switch) s))
      :else false)))
 
+(defn- switch-dead-items
+  "cpp-silent-1224 (a32a3ed's second look): of a switch whose condition is the constant `cv` in the IR, its `body`'s parts no execution
+  reaches, as clang's EmitSwitchStmt leaves them unwritten: :all when no case matches, no default stands and the body holds no label
+  of its own; else, the body a block, the set of its items' indices that neither the label taken (the case that matches, else the
+  default) nor a fall-through from one reaches -- an item live from a label taken and after a live item that does not end in break,
+  return, goto or continue; an item holding a label beyond its leading case labels (a goto's or this switch's case or default nested,
+  contains-label?) live, as is all after it --; nil when nothing is dead."
+  [body cv]
+  (let [labels (atom [])
+        _ ((fn walk [x] (cond (map? x) (case (:s x)
+                                         (:case :default) (do (swap! labels conj x) (walk (:body x)))
+                                         :switch nil
+                                         (doseq [v (vals x)] (walk v)))
+                              (sequential? x) (doseq [v x] (walk v))))
+           body)
+        hit? (fn [x] (and (= :case (:s x)) (if (:hi x) (<= (bigint (:v x)) (bigint cv) (bigint (:hi x))) (= (bigint (:v x)) (bigint cv)))))
+        any-case (boolean (some hit? @labels))
+        taken? (fn [x] (if any-case (hit? x) (= :default (:s x))))]
+    (cond
+      (not (some taken? @labels)) (when-not (contains-label? body true) :all)
+      (not= :block (:s body)) nil
+      :else (loop [xs (:items body) i 0 live false out #{}]
+              (if-let [x (first xs)]
+                (let [[live inner] (loop [y x live live] (if (#{:case :default} (:s y)) (recur (:body y) (or live (taken? y))) [live y]))]
+                  (if (contains-label? inner)
+                    (recur (rest xs) (inc i) true out)
+                    (recur (rest xs) (inc i) (and live (not (#{:break :return :goto :continue} (:s inner)))) (if live out (conj out i)))))
+                (not-empty out))))))
+
 (defn- folds-to
   "The condition's folded value (arbace.cpp.sema/fold-mark's :folds): true, false or nil."
   [c]
@@ -2866,16 +2899,17 @@
 (defn- emit-if-branches! [s]
   (let [lt (new-label "if.then") le (new-label "if.else") lend (new-label "if.end")
         c (with-full (emit-rv (:cond s)))
-        ;; (cpp-silent-1224: a branch on a constant of the IR, ir-dead: its dead side's error-attribute calls taken)
+        ;; (cpp-silent-1224: a branch on a constant of the IR, ir-dead: its dead side's error-attribute calls taken, unless that side
+        ;; holds a label, a goto's or a case's, contains-label?, which execution may enter)
         dead (ir-dead (:cond s))]
     (condbr! c lt (if (:else s) le lend))
     (close-block!) (start! lt)
-    (binding [*dead-code* (or *dead-code* (= dead :then))] (emit-stmt (:then s)))
+    (binding [*dead-code* (or *dead-code* (and (= dead :then) (not (contains-label? (:then s)))))] (emit-stmt (:then s)))
     (if (:else s)
       (let [then-reaches (not (:term @*f*))]
         (when then-reaches (br! lend))
         (close-block!) (start! le)
-        (binding [*dead-code* (or *dead-code* (= dead :else))] (emit-stmt (:else s)))
+        (binding [*dead-code* (or *dead-code* (and (= dead :else) (not (contains-label? (:else s)))))] (emit-stmt (:else s)))
         ;; G5c: neither branch reaching the end, it has no predecessor and the code after the statement is unreachable
         ;; (clang's EmitBlock(ContBlock, IsFinished) erases the unused block: no insertion point)
         (when (or then-reaches (not (:term @*f*))) (begin! lend)))
