@@ -77,7 +77,11 @@
   "Faults put into the core's lowering, a kind of arbace.kernel.java's ARBACE_CORE_CONTROL each, and the classes loaded with it, one of
   whose steps at least must differ (a refusal of the class is none: a control that no answer catches says nothing)."
   '[["finally" FxRndFinallyValues] ["compare" FxRndOverflowLoops] ["catch" FxRndResources] ["set-value" FxRndAssignOrder]
-    ["switch" FxRndTernaries] ["arith" FxRndConstants] ["break" FxRndFinallyJumps] ["clinit" FxRndClassInit]])
+    ["switch" FxRndTernaries] ["arith" FxRndConstants] ["break" FxRndFinallyJumps] ["clinit" FxRndClassInit]
+    ;; a resource's closing after the body's normal end and its jumps: never, and after an exception too (java-refs-1224)
+    ["nfin" FxWithRes] ["nfin-always" FxWithRes]
+    ;; a reference's Integer as a long, and its generic result as a primitive by its Number (java-refs-1224)
+    ["ref-widen" FxVarRef] ["ref-number" FxVarRef]])
 
 (defn run-controls
   "Each of the controls on the core: the number no step caught."
@@ -103,7 +107,25 @@
         (if (= "ISSSI1" got)
           (println (str "ok   control live-type: " c " " step))
           (do (swap! missed inc) (println (str "FAIL control live-type: " c " " step " " (pr-str got)))))))
-    (println (str "order-interp: " (- (inc (count controls)) @missed) " of " (inc (count controls)) " controls caught"))
+    ;; the analyzer's: a reference to a method of variable arity taken for one of fixed arity (no lambda made that makes the array):
+    ;; the lowering, which no source program brings one to, refuses it by name (java-refs-1224)
+    (let [w (resolve 'arbace.classes.analyze/select-ref) w0 @w c 'FxVarRef]
+      (alter-var-root w (constantly (fn [& xs] (let [[m _ cast?] (apply w0 xs)] [m false cast?]))))
+      (let [got (try (binding [*ns* ns'] (load-file (str root "/test/j2g/fixtures/" c ".ae"))) (answer (ns-resolve ns' c) "tAll")
+                     (catch Throwable t (str/join " " (map #(.getMessage ^Throwable %) (take-while some? (iterate #(.getCause ^Throwable %) t)))))
+                     (finally (alter-var-root w (constantly w0))))]
+        (if (str/includes? got "a variable arity method reference")
+          (println (str "ok   control variable-arity: " c " refused by name"))
+          (do (swap! missed inc) (println (str "FAIL control variable-arity: " c " " (pr-str got)))))))
+    ;; the analyzer's: a variable arity's array of the parameter's erased element, not the one the reference names
+    (let [w (resolve 'arbace.classes.analyze/ref-args) w0 @w c 'FxVarRef step "tElements"]
+      (alter-var-root w (constantly (fn [_ _ _ args] args)))
+      (let [got (try (binding [*ns* ns'] (load-file (str root "/test/j2g/fixtures/" c ".ae"))) (answer (ns-resolve ns' c) step)
+                     (finally (alter-var-root w (constantly w0))))]
+        (if (str/includes? got "ClassCastException")
+          (println (str "ok   control varargs-element: " c " " step))
+          (do (swap! missed inc) (println (str "FAIL control varargs-element: " c " " step " " (pr-str got)))))))
+    (println (str "order-interp: " (- (+ 3 (count controls)) @missed) " of " (+ 3 (count controls)) " controls caught"))
     @missed))
 
 (def ^:private hides
