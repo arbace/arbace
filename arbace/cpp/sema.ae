@@ -220,6 +220,20 @@
 (declare class-lookup cx-name-independent-ambiguous!)
 (declare cx-constexpr-string!)
 
+(declare var*)
+
+(defn- completed-first
+  "cpp-arrays-picks-1224: the entities `es` of one name in one namespace; of a variable declared with an array type of unknown bound and
+  declared again with its bound, `extern int a[]; int a[] = {1, 2};`, the declaration that completes it first, [dcl.array]/7-8: the
+  name has the completed type after it (sizeof had been 0), so not in a static_assert ahead of it (*cx-sassert-at*)."
+  [es]
+  (let [t (fn [e] (when (= :var (:e e)) (:ty (var* (:id e))))) t0 (when (next es) (t (first es)))]
+    (if-let [c (when (and (map? t0) (= :arr (:k t0)) (nil? (:n t0)))
+                 (some #(let [u (t %)] (when (and (map? u) (= :arr (:k u)) (:n u) (or (nil? *cx-sassert-at*) (< (long (or (:pos %) 0)) (long *cx-sassert-at*)))) %))
+                       (next es)))]
+      (into [c] (remove #(identical? c %)) es)
+      es)))
+
 (defn- own-names
   "The entities `nm` names in `scope` and, transitively, in the namespaces its using-directives nominate, each namespace
   once ([namespace.udir]/2-3, [basic.lookup.unqual]/2: the nominated sets' union; a cycle of directives -- libsupc++'s
@@ -229,7 +243,8 @@
    (when-not (.containsKey seen (:names scope))
      (.put seen (:names scope) true)
      (let [es (.get ^java.util.HashMap (:names scope) (ucn-name nm))
-           es (if (= :ns (:kind scope)) (filterv #(< (long (or (:pos %) -1)) (long *cutoff*)) es) es)]
+           es (if (= :ns (:kind scope)) (filterv #(< (long (or (:pos %) -1)) (long *cutoff*)) es) es)
+           es (completed-first es)]
        (concat es (doall (mapcat #(own-names % nm seen) (:usings scope))))))))
 
 (defn- find-here
@@ -4294,6 +4309,15 @@
 
 (declare has-auto? global-init)
 
+(declare elide-sub)
+
+(defn- list-bound
+  "cpp-arrays-picks-1224: how many elements of type `el` the analyzed items `items` of a braced list initialize, elided braces
+  restored, [dcl.init.aggr]/16 with [dcl.array]/7."
+  [el items]
+  (loop [items (seq items) k 0]
+    (if items (recur (seq (second (elide-sub el items))) (inc k)) k)))
+
 (defn- complete-by-init
   "The type `ty` of the variable declared by `n` in `scope`, an array of unknown bound completed by its initializer, [dcl.array]/7."
   [ty n scope]
@@ -4302,6 +4326,18 @@
   ;; __width_edges[] = {...}` given to std::end(T (&)[N]), whose N had been nil)
   (let [i (init-kid n)]
        (cond
+         ;; (cpp-arrays-picks-1224: a pack expansion among the list's items, `int A<N...>::a[] = {N..., 0}`, is as many as it expands to;
+         ;; an element that is an array or an aggregate takes the items its elided braces enclose, `int M<T>::a[][2] = {1, 2, 3}`: the bound
+         ;; from the analyzed list; what the list's analysis refuses is refused where the variable is initialized)
+         (and (abi/arr? ty) (nil? (:n ty)) (= "InitListExpr" (:kind i)) (seq (kids i))
+              (let [el (abi/unq (:of ty)) ks (kids i)]
+                (and (not-any? #(= "DesignatedInitExpr" (:kind %)) ks)
+                     (or (some #(= "PackExpansionExpr" (:kind %)) ks)
+                         (abi/arr? el)
+                         (and (abi/class? el) (not-every? #(= "InitListExpr" (:kind %)) ks))))))
+         (if-let [k (try (list-bound (:of ty) (:items (analyze {:scope scope :statics (atom [])} i))) (catch arbace.lang.ExceptionInfo _ nil))]
+           (if (pos? (long k)) (assoc ty :n k) ty)
+           ty)
          (and (abi/arr? ty) (nil? (:n ty)) (abi/scalar? (abi/unq (:of ty))) (= "InitListExpr" (:kind i))
               ;; (cpp-sema-rest: not a braced string literal of characters, below: cpp2a/char8_t3.C's `const char a4[] = {
               ;; u8"text" };`, whose bound had been 1, a false "initializer-string ... is too long")
@@ -4372,6 +4408,13 @@
         ty (complete-by-init ty n scope)
         ^java.util.HashMap m (:names home)
         old (some #(when (= :var (:e %)) (:id %)) (.get m (:name n)))
+        ;; (cpp-arrays-picks-1224: a redeclaration without a bound has its earlier declaration's, [dcl.array]/8: `extern int a[4];
+        ;; extern int a[];`)
+        ty (or (when (and old (empty? q) (not (:cls home)) (map? ty) (abi/arr? ty) (nil? (:n ty)) (not (:vla ty)))
+                 (some #(let [t (when (= :var (:e %)) (:ty (var* (:id %))))]
+                          (when (and (map? t) (abi/arr? t) (:n t) (= (abi/unq (:of t)) (abi/unq (:of ty)))) (assoc ty :n (:n t))))
+                       (.get m (:name n))))
+               ty)
         init (init-kid n)
         st (if (:cls home) :member-static storage)
         ;; (round 54, the checker: [basic.def]/5, [dcl.init.general]/7: a variable's definition of a class type incomplete at that point,
@@ -20344,6 +20387,9 @@
               ;; [expr.alignof]/3): GCC's "invalid application of 'sizeof' to incomplete type 'int []'"; ext/flexary6.C)
               (when (and (= "sizeof" (:name n)) (map? t) (abi/arr? (abi/unq t)) (nil? (:n (abi/unq t))) (not (:vla (abi/unq t))) (not (header-node? n)))
                 (fail :incomplete "invalid application of sizeof to incomplete type (an array of unknown bound)")))
+          ;; (cpp-arrays-picks-1224, the code generator: refused too, where it had said 0)
+          _ (when (and (not (checking?)) (= "sizeof" (:name n)) (map? t) (abi/arr? (abi/unq t)) (nil? (:n (abi/unq t))) (not (:vla (abi/unq t))))
+              (fail :incomplete "invalid application of sizeof to incomplete type (an array of unknown bound)"))
           ;; (cpp-def, the checker: [expr.alignof]/1, alignof of void, an incomplete type, is GCC's "invalid application of
           ;; '__alignof__' to a void type" (GNU's __alignof and sizeof of void are its pedwarns, not errors); cpp0x/alignas20.C)
           _ (when (and (checking?) (= "alignof" (:name n)) at (= abi/void (abi/unq t)))

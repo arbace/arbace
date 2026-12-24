@@ -35478,12 +35478,11 @@ non-author's cases, g++'s and clang's answers alike). **Left for a follow-up:** 
 failure in a requirement but not yet in a signature's substitution: `decltype(p + 1, 1)` of `void (*)()` picks that overload,
 where g++ discards it (r22's line 24, kept as a comment).
 
-**Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
-and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
-thirteen calls that g++ and clang++ resolve alike, the checker still gets five wrong and the generator none: a member's pointer converted to the nearer
-of two derived classes, two references to pointers that differ in qualifiers (both of `f(int *&&)` beside `f(const int *&&)` and of `const int
-*const *const &` beside `int *const *const &`), refused as ambiguous; a pointer to a const array taken by `void *`; and a pointer to volatile
-taken by `int *`, then refused. One rule for both is a later branch's, with the checker's records renewed.
+**One rule ranks pointers' conversions** (cpp-arrays-picks-1224), the code generator's: by the types they reach (`:qt` in `better-ics?`: any
+level, references and pointers to members too), and no conversion takes a pointee's `volatile` or makes a `void *` of a pointer to function.
+The checker had kept a narrower rule, so that its records stayed as they were, and erred on ten of fifty calls that g++ and clang++ resolve
+alike; the fifty are test/cpp/selftest/concepts/r30-pointer-overloads.C. Not judged, said by name: a requirement that calls an object
+whose one `operator()` takes another pointer type.
 
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second

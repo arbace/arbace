@@ -1168,6 +1168,10 @@ default arguments (`member-qualifiers.cpp`). A member of a member class template
 (`nested-template-members.cpp`); refused by name are one of a partial specialization of the member template, one more than one class
 template deep, and an explicit specialization `template <> template <> int A<char>::M<char>::g()`. A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
 typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`).
+An array declared without a bound has the one its completing declaration, its definition outside the class template or its explicit
+specialization gives, a pack's elements and elided braces counted, and `sizeof` of one never completed is refused (`array-bounds.cpp`; the
+checker's r31-array-bounds.C). `template <class T> int M<T>::b[][2] = {1, 2, 3, 4}` has 16 bytes, clang++'s answer and the standard's; g++
+15.2 says 32, a brace-elided list in a template counted by its items. A variable template declared `extern` and defined later is one template.
 Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
