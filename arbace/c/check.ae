@@ -3703,6 +3703,9 @@
         real? (fn [t] (and (float-type? t) (not (complex-type? t))))
         whole? (fn [t] (int-type? t))
         said (fn [i what] (err! (str "argument " (inc (long i)) " in call to function '" b "' " what)))
+        ;; (a bit-field narrower than its enumerated type is an integer of its width, gcc's c_build_bitfield_integer_type)
+        enum? (fn [i] (let [t (nth ts i) w (:bits (nth ras i))]
+                        (and (= :enum (:k t)) (not (and w (< (long w) (* 8 (long (size-of t)))))))))
         vec? (fn [t] (= :vector (:k t)))]
     (when (and judged? (pos? n))
       (cond
@@ -3718,7 +3721,7 @@
             (when-let [t (get ts 2)]
               (if (str/ends-with? b "_p")
                 (cond (not (whole? t)) (said 2 "does not have integral type")
-                      (= :enum (:k t)) (said 2 "has enumerated type")
+                      (enum? 2) (said 2 "has enumerated type")
                       (= :bool (:k t)) (said 2 "has boolean type"))
                 (let [to (when (ptr-type? t) (unq (:to t)))]
                   (cond (not (and to (whole? to))) (said 2 "does not have pointer to integral type")
@@ -3729,7 +3732,7 @@
         (or (re-matches #"__builtin_(popcount|parity|clz|ctz|ffs|clrsb)g" b) (re-matches #"__builtin_stdc_.*" b))
         (let [t (first ts) signed? (#{"__builtin_ffsg" "__builtin_clrsbg"} b)]
           (cond (not (whole? t)) (said 0 "does not have integral type")
-                (= :enum (:k t)) (said 0 "has enumerated type")
+                (enum? 0) (said 0 "has enumerated type")
                 (= :bool (:k t)) (said 0 "has boolean type")
                 (and signed? (not (second (int-bits t)))) (said 0 "has unsigned type")
                 (and (not signed?) (second (int-bits t))) (said 0 "has signed type")))
@@ -3793,6 +3796,10 @@
     ("__builtin_ia32_movmskpd" "__builtin_ia32_movmskps") (res t-int)
     "__builtin_shufflevector" (let [a (unq (:t (first ras)))]
                                 (when (= :vector (:k a))
+                                  ;; (c-front-silent-1224: an index not constant was lane 0, one past the lanes its remainder)
+                                  (doseq [{v :v} (drop 2 ras)]
+                                    (when-not (and (integer? v) (<= -1 (long v)) (< (long v) (* 2 (quot (long (:n a)) (long (size-of (:of a)))))))
+                                      (err! (str "invalid element index" (if v (str " '" v "'") "") " to '__builtin_shufflevector'"))))
                                   (res {:k :vector :of (:of a) :n (* (size-of (:of a)) (- (count ras) 2))})))
     "__builtin_complex" (when (= 2 (count ras))
                           ;; item 333 (gcc 15.2's answer data/885c q03, 43): of two constants, a constant (its :cv, cfold's);
