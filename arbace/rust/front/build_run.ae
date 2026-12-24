@@ -1234,6 +1234,12 @@
   (when-let [ls (:lib-statics facts)]
     (or (get ls (str crate "::" nm)) (get ls nm))))
 
+(defn- cast-src
+  "rust-run-takes-1224: the text of the type of a cast's operand OP that is a plain local of LOCALS, else nil"
+  [locals op]
+  (let [pl (when (and (seq? op) (#{'copy 'move} (first op))) (second op))]
+    (when (and (seq? pl) (= 2 (count pl))) (second (:ty (nth locals (second pl) nil))))))
+
 (defn- runtime-body* [ours rec facts abort?]
   (let [static-data (atom [])
         vt-fn (atom (fn [_ _] nil))   ; RF16: a promoted constant's casts' vtables (set below)
@@ -1402,11 +1408,23 @@
         ;; a vtable from the record is a mono fact from the record, C3's; RF_FACT_TRACE names each, `fact-refused vtables`)
         ;; (queue 600e: a native library body's REC is its mono item header, no record body: its casts' vtables are native-run's,
         ;; mono's of the body's own casts)
+        ;; (rust-run-takes-1224: {TARGET [[SOURCE ID] ..]}, SOURCE the cast's plain local's type: taken in turn before, though only by the casts
+        ;; mono refused, so the second cast's was the first one's: `F::X { a: 1 }`'s u8 printed by the Debug of the other arm's enum)
         rec-vts (atom (reduce (fn [m [k v]] (update m k (fnil conj []) v)) {}
                               (for [blk (:blocks rec) st (:stmts blk) :when (and (seq? st) (= 'assign (first st)))
                                     :let [rv (nth st 2 nil)] :when (and (seq? rv) (= 'cast (first rv)))
                                     :let [i (.indexOf ^java.util.List rv :vtable)] :when (pos? i)]
-                                [(second (nth rv 3)) (nth rv (inc i))])))
+                                [(second (nth rv 3)) [(cast-src (:locals rec) (nth rv 2)) (nth rv (inc i))]])))
+        ;; the record's vtable for a cast to TGT from SRC: the one of its types, else the only one of its target; nil where it has none, a
+        ;; refusal by name where it has several and none is told
+        rec-vt (fn [tgt src]
+                 (when-let [q (seq (get @rec-vts tgt))]
+                   (let [ids (fn [q] (distinct (map second q)))
+                         of (ids (filter #(and src (= src (first %))) q)) all (ids q)]
+                     (cond (= *fault* "rf-record-vtable") (first all)
+                           (= 1 (count of)) (first of)
+                           (= 1 (count all)) (first all)
+                           :else (throw (ex-info (str "which of the record's " (count all) " vtables a cast to " tgt " from " src " takes") {}))))))
         rec-allocs (into {} (:alloc-data rec))
         rec-closure (fn [id] (loop [todo [(str id)] seen #{}]
                                (if-let [a (first todo)]
@@ -1454,7 +1472,7 @@
                             (not (some #{:vtable} x)) (seq? (nth x 3 nil)) (or (:vtables facts) (seq @rec-vts)))
                      (let [tgt (second (nth x 3))
                            op (nth x 2) pl (when (and (seq? op) (#{'copy 'move} (first op))) (second op))
-                           src (when (and (seq? pl) (= 2 (count pl))) (second (:ty (nth (:locals ours) (second pl) nil))))
+                           src (cast-src (:locals ours) op)
                            ;; (queue 600c: a cast from a pointer to a trait object takes no vtable of mono's queue, which
                            ;; holds none for it: PadAdapter::wrap's closure's `&mut (dyn Write + 'b)` to the field's `+ 'buf`
                            ;; took the closure's later `&mut PadAdapter` cast's; codegen keeps the metadata)
@@ -1480,8 +1498,7 @@
                          ;; (queue 600e: "from a trait object" is a source that is one, src-dyn?, not any type naming one:
                          ;; Result::<bool, Box<dyn Any + Send>>::unwrap's `&e`, a &Box<dyn ..> unsized to &dyn Debug, had none)
                          (and (= ::none nv) (seq (get @rec-vts tgt)) (not src-dyn?))
-                         (let [id (first (get @rec-vts tgt))]
-                           (swap! rec-vts update tgt (comp vec rest))
+                         (let [id (rec-vt tgt src)]
                            (when-let [f (:vtable! facts)] (f false #(str "the record's vtable " id " for a cast to " tgt " in " (:name ours))))
                            (doseq [a (rec-closure id)] (when-let [v (get rec-allocs a)] (swap! static-data conj [a v])))
                            (concat x [:vtable id]))
@@ -1489,9 +1506,8 @@
                          (and (map? nv) (not (mono/error? nv)))
                          (concat x [:vtable (symbol (vt-alloc! nv))])
                          :else
-                         (if-let [id (first (get @rec-vts tgt))]
-                           (do (swap! rec-vts update tgt (comp vec rest))
-                               (when-let [f (:vtable! facts)] (f false #(str "the record's vtable " id " for a cast to " tgt " in " (:name ours)
+                         (if-let [id (rec-vt tgt src)]
+                           (do (when-let [f (:vtable! facts)] (f false #(str "the record's vtable " id " for a cast to " tgt " in " (:name ours)
                                                                             " (mono's refused: " (second nv) ")")))
                                (doseq [a (rec-closure id)] (when-let [v (get rec-allocs a)] (swap! static-data conj [a v])))
                                (concat x [:vtable id]))

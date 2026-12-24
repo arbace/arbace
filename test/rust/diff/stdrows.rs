@@ -546,6 +546,7 @@ fn s1(s: &str) -> usize { let mut i = s.split_whitespace(); i.next(); let j = s.
 fn s2(s: &str) { let i = s.split(|c: char| c == ' '); let j = s.split(&[' ', 'a']); let k = s.split(' '); }
 fn s3(v: &[i32]) { let i = v.splitn(2, |x| *x == 0); let j = v.split(|x| *x == 0); }
 fn s4(v: Vec<u8>, w: Vec<String>) { let z = v.into_iter().zip(w); }
+fn s5(m: &mut std::collections::HashMap<i32, i32>) { use std::collections::hash_map::Entry; match m.entry(1) { Entry::Vacant(e) => { e.insert(2); } Entry::Occupied(_) => {} } }
 }
 fn main() {
     let v = vec![1, 2];

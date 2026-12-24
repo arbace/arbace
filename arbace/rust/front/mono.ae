@@ -2122,17 +2122,28 @@
       (swap! src-adt-cache assoc p r)
       r)))
 
+(def ^:private drop-impls-of
+  "rust-run-takes-1224: the names a crate's sources write `Drop for NAME` of, by its root file, `$` where a macro writes one: its Drop impls,
+  where std's interface lacks them (hashbrown's RawTable)"
+  (memoize (fn [root]
+             (set (for [^File f (file-seq (.getParentFile (File. ^String root))) :when (str/ends-with? (.getName f) ".rs")
+                        [_ nm] (re-seq #"\bDrop\s+for\s+(?:[\w:]+::)?(\$|\w+)" (slurp f))]
+                    nm)))))
+
 ;; (rust-run-takes-1224: a module's own type alone: one within a function or an impl's method, `drop::DropGuard`, has its Drop impl beside it,
-;; which the interface lacks, as it lacks another crate's, hashbrown's RawTable; a union drops nothing of itself, left as it was)
+;; which the interface lacks; a union drops nothing of itself, left as it was)
 (defn private-fields
-  "rust-run-takes-1224: the types of the fields of a std ADT the interface lacks, at ARGS, by the library's sources; nil where not known"
+  "rust-run-takes-1224: the types of the fields of a std ADT the interface lacks, at ARGS, by the library's sources; nil where not known, or
+  where it is another crate's and has a Drop impl there: by its fields alone a RawTable would need no drop, and no HashMap be freed"
   [adt args]
   ;; (the sources' place by the environment where a body is built outside mono's own run: build-check, std-rows)
   (binding [*lib-dir* (or *lib-dir* (System/getenv "RF_MONO_LIB"))]
     (try (let [[crate & segs] (str/split adt #"::")]
-           (when (and (#{"core" "alloc" "std"} crate) (not (str/includes? adt "{")))
+           (when-not (str/includes? adt "{")
              (when-let [root (lib-crate-root crate)]
-               (when (and (module-items root (butlast segs)) (not (:union (src-adt adt))))
+               (when (and (module-items root (butlast segs)) (not (:union (src-adt adt)))
+                          (or (#{"core" "alloc" "std"} crate) (= tc/*fault* "rf-crate-drops")
+                              (not-any? (drop-impls-of root) ["$" (last segs)])))
                  (vec (apply concat (variant-fields adt args)))))))
          (catch Throwable _ nil))))
 
@@ -4049,6 +4060,8 @@
                               (let [f (first forms) st (when (seq? f) (nth f 2 nil))]
                                 (when (and (seq? st) (= 'closure (first st)))
                                   (let [d (get closure-by-name (str (second st)))] (when (and d (local-instance? d [])) d))))))
+          ;; (a path of several, two blocks' functions of one name, names none)
+          fn-by-path (into {} (for [[p ds] (group-by #(try (print-path (:id %)) (catch Throwable _ nil)) fn-defs) :when (and p (= 1 (count ds)))] [p (:id (first ds))]))
           std-roots (distinct (for [[path forms] std-calls
                                     :let [r (try (let [[d args] (std-call path forms)] (resolve-instance d args)) (catch Throwable _ nil))
                                           k (if r
@@ -4058,9 +4071,14 @@
                                                       ;; thread_local!'s `__rust_std_internal_init_fn` passed to std's
                                                       ;; LazyStorage::get_or_init): the shim calls the function, so it is collected
                                                       (= shim "fnptr-shim")
-                                                      (let [self (first (filter type-arg? rargs))]
-                                                        (when (and (vector? self) (= :fndef (first self)) (number? (second self)))
-                                                          (local-key (second self) (vec (nth self 2 []))))) 
+                                                      (let [self (first (filter type-arg? rargs)) st (let [f (first forms)] (when (seq? f) (nth f 2 nil)))
+                                                            ;; (rust-run-takes-1224: the record's form gives the item's path, no def: a generic one's
+                                                            ;; instance, `it.map(seen)` of `fn seen<T>`, was called and defined nowhere)
+                                                            id (when (and (vector? self) (= :fndef (first self)))
+                                                                 (or (when (number? (second self)) (second self))
+                                                                     (when (and (seq? st) (= 'fndef (first st)) (not= tc/*fault* "rf-item-instance"))
+                                                                       (get fn-by-path (str/replace (str (second st)) #"::<.*$" "")))))]
+                                                        (when id (local-key id (vec (nth self 2 [])))))
                                                       :else nil))
                                               (fn-call-closure path forms))]
                                     :when k]
