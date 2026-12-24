@@ -11117,6 +11117,29 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     (`evaluated-read?`: attached only, to a compiled crop program) is not that row's and fails by name. The reader is not fixed
     here. "LIMIT PASSES NOW" now says the read "gives a value (forms or an error form)" (L3): a recorded limit whose module now
     gives GHC's rejection fails the same way.
+  - **Thirteen of the fourteen cured (hs-attach-14-1224, 2026-12-24).** Each cause a row of test/haskell/attach14_test.ae
+    (`bin/repr-haskell test`'s case 11), failing on the base, and each cure's mutant failing it:
+    - *The 12 `:full-literate` rows.* A literate module's dump adds the text unlit leaves out as comments (a bird track `>`,
+      a prose line: the helper's `literateTokens`, native's `literate-tokens`), also where GHC's lexer read one token across
+      those lines: a block comment opened on a code line and closed lines on (real/lift, veritas, bspt, circsim, ray), a string
+      gap over bird tracks (real/hpg, mkhprog). The two entries overlapped, and `space-of` took the white space between them
+      as a reversed range. `arbace.repr.haskell.full/uncovered` drops an entry that begins inside an earlier one's span (the
+      token's text holds it already); the dump stays the helper's. Rows: test/haskell/attach14/Comment.lhs and Gap.lhs, read
+      in mode `:full` and printed back byte for byte. The 12 modules print back byte for byte too.
+    - *T3389.hs.* Its `{-# OPTIONS_GHC -optP -C -optP -ffreestanding #-}`. Three causes: `-optP` is a hasArg flag, its option
+      attached or the next argument (`driver/opt-p-args`; the empty option was read as a define: "Range [0, 2)"); every
+      option -optP gave was read as a define (`driver/cpp-options`: -D and -U the defines, `-C` and `-ffreestanding` options,
+      another refused by name, `{:class :cpp-option}`); and the native CPP had no `-C` (`:comments`: a text line's comment kept
+      with its newlines, the output's line moved on by them) nor `-ffreestanding` (`:freestanding`: `__STDC_HOSTED__` 0, no
+      `stdc-predef.h` preinclude, as gcc includes it when hosted only). Without `-C` the comment holding `/usr/local/*` and
+      the `'b',` line under it were lost. GHC's own preprocessing of T3389.hs is asked of main (built as recommended, not
+      ruled by the user: gcc's `-traditional -C` taken to keep a comment byte for byte).
+    - The 13 rows are gone and the bounds lowered (test/core/attach-thrown.edn: nofib 15, the testsuite 618). The attachment
+      on the 14 (`list:` of their items, mode both, `--owed`): 13 the same both ways, parsing001.hs a known limit.
+    - *parsing001.hs stays.* Queue 847's nesting bound had already made its stack overflow a refusal by name ("haskell: the
+      PV values nest 1001 deep, past MAX-NEST (1000)"), compiled and evaluated alike, so the row's message was stale and a run
+      failed it as UNRECORDED. The row now carries that message, without `:evaluated-only`; its `:reader-bug` names what is
+      owed: the walks of one application of 84,092 arguments without the bound.
   - **Haskell's error forms (815's second review, M1).** A module the reader newly rejects is a value `{:error TEXT}`, judged by
     equality alone while `error-records` had no `:haskell` (the review's probe: a `[d|` quote added to nofib's bernouilli,
     "1 error ... 0 thrown", status 0, nothing named). Now `:haskell`'s record has every corpus `:unchecked` (GHC's own
