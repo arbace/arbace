@@ -164,6 +164,28 @@ fn b7(m: std::sync::MutexGuard<'_, fn(i32) -> i32>) -> i32 { m(1) }
 fn c1<F: FnMut(i32) -> i32, G: FnOnce(i32) -> i32>(mut f: Box<F>, g: Box<G>, mut h: Box<dyn FnMut(i32) -> i32>, i: Box<dyn FnOnce(i32) -> i32>) -> i32 { f(1) + g(2) + h(3) + i(4) }
 }
 
+// a program's own constant named MAX was the type's in a range pattern; constants of any shape as patterns
+mod pats {
+struct W; impl W { const MAX: u8 = 9; const MIN: i32 = 3; } trait L { const MAX: u16; } impl L for W2 { const MAX: u16 = 77; } struct W2;
+#[derive(PartialEq, Eq)] struct Dw(u16); #[derive(PartialEq, Eq)] struct P2 { a: u8, b: Option<(i8, char)> } #[derive(PartialEq, Eq)] enum En { A, B(u8), C { x: &'static str } }
+fn a1(x: u8) -> i32 { match x { 0..=W::MAX => 1, _ => 2 } }
+fn a2(x: i32) -> i32 { match x { W::MIN..=7 => 1, W::MIN => 3, _ => 2 } }
+fn a4(x: u8, y: i64) -> i32 { match (x, y) { (u8::MAX, _) => 1, (_, i64::MIN) => 2, (3, i64::MAX) => 3, _ => 4 } }
+fn a5(x: Option<i64>) -> i32 { const NO: Option<i64> = None; const S5: Option<i64> = Some(5); match x { NO => 1, S5 => 2, Some(i64::MIN..0) => 3, _ => 4 } }
+fn a6(x: P2) -> i32 { const Q: P2 = P2 { b: Some((-3, 'c')), a: 4 }; const R: P2 = P2 { a: 1, b: None }; match x { Q => 1, R => 2, _ => 3 } }
+fn a7(x: En) -> i32 { const E1: En = En::A; const E2: En = En::B(7); const E3: En = En::C { x: "hy" }; match x { E1 => 1, E2 => 2, E3 => 3, _ => 4 } }
+fn a8(x: (i32, bool)) -> i32 { const T: (i32, bool) = (4 * 5, true); match x { T => 1, _ => 2 } }
+fn a9(x: u32) -> i32 { match x { u32::BITS => 1, std::u32::MAX => 2, _ => 3 } }
+fn b1(x: Dw) -> i32 { const D: Dw = Dw(0x11); match x { D => 1, _ => 2 } }
+fn b2(x: [u8; 3]) -> i32 { const A: [u8; 3] = [1, 2, 3]; match x { A => 1, _ => 2 } }
+fn b3(x: &[u8]) -> i32 { const A: &[u8] = &[1, 2]; const B: &[u8] = b"xyz"; match x { A => 1, B => 2, _ => 3 } }
+fn b4(x: std::cmp::Ordering) -> i32 { const L: std::cmp::Ordering = std::cmp::Ordering::Less; match x { L => 1, _ => 2 } }
+fn b6(x: Option<&str>) -> i32 { const K: Option<&str> = Some("k"); match x { K => 1, _ => 2 } }
+fn b7(x: char) -> i32 { match x { char::MAX => 1, _ => 2 } }
+fn raw() -> i32 { let r#y = 1; let mut r#abc = 2; abc += y; y + abc }
+fn twice(g: &Box<dyn Fn(i32) -> i32>, x: &mut i32) -> i32 { let mut inc = || { *x += 1; }; inc(); (&&g)(4) + (&&*g)(5) }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 fn main() {
     let v = vec![1, 2];
