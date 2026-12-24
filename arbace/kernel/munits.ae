@@ -21,6 +21,7 @@
                                 new and the gone (FILE, Go's package file: relative, under A and B; under A, rebased under B)"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as kc]
+            [arbace.kernel.defs :as defs]
             [arbace.kernel.enc :as enc]
             [arbace.string :as str])
   (:import (java.util HashMap)
@@ -342,6 +343,25 @@
           names)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; definitions (CR6-P20 (b); arbace.kernel.defs)
+
+(defn- in-preorder
+  "op with ids from 1 as a lowering gives them (k/assign-ids): an operation, its regions' blocks, their operations, in the text's order."
+  [op]
+  (first (first (k/assign-ids (k/strip-ids [op]) 1))))
+
+(def ^:dynamic *whole* "Whether a program's definitions stay in one unit (CR6-P20 (a)): a control's." false)
+
+(defn definitions
+  "defs/cut's of op when what it gives puts op back as it stands (its values, its ids in the text's order), else nil: the unit stays whole."
+  [op]
+  (when-not *whole*
+    (when-let [d (defs/cut op)]
+      (let [o (try (defs/join (:shell d) (:shell-base d) (:defs d)) (catch arbace.lang.ExceptionInfo e (if (:core/munits (ex-data e)) nil (throw e))))
+            i0 (:id (k/op-opts op))]
+        (when (and o (= op (walk-op (in-preorder o) #(+ (long i0) (long %) -1)))) d)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; split and link
 
 (defn- alias-refs
@@ -398,7 +418,8 @@
   (a unit and its bases {:values V :lines L :path P}: its values' least %N, its least source line, each left out when 0 or
   none, a Python code object's path of constants' indices, path-out's), [NAME BASE
   [[RNAME RBASE] ...]] (a shell, the operation without its :regions, and its regions' units; an operation of region-ops
-  without :regions is a unit, [NAME BASE]) or [NAME BASE [[SNAME SBASE] ...] :slices]; and, when a unit of a crop of
+  without :regions is a unit, [NAME BASE]) or [NAME BASE [[SNAME SBASE] ...] :slices], or [NAME BASE [[DNAME DBASE] ...] :defs] (a program cut at its
+  definitions, arbace.kernel.defs: a BASE then has cut's :stamps, :labels, :uids and :consts too); and, when a unit of a crop of
   counter-crops holds a process counter, :counters counters-name, the unit (the units' last) of one (op [] unit.link []
   :attrs {:classes [[NAME [N ...]] ...] :gensyms [[NAME [N ...]] ...]} :id 1), each such unit's counters of each family (counters,
   CR6-P17, CR6-P25; review 806 M2)."
@@ -417,6 +438,13 @@
                 {:header {:next-id nid :source {:crop crop :unit nm}} :forms (conj (aliases-for defs op2) op2)}]))
         shell-of (fn [op] (apply list (concat (take 4 op) (mapcat identity (remove #(= :regions (first %)) (k/op-pairs op))))))
         made (mapv (fn [nm op]
+                     (if-let [d (definitions op)]
+                       (let [[sb su] (mk nm (:shell d))
+                             names (mapv #(into (conj nm :def) (:name %)) (:defs d))
+                             dus (mapv (fn [dn {:keys [op]}] (mk dn op)) names (:defs d))]
+                         {:entry [nm (merge sb (:shell-base d))
+                                  (mapv (fn [dn [db _] {:keys [base]}] [dn (merge (dissoc db :values) base)]) names dus (:defs d)) :defs]
+                          :units (into [su] (map second dus))})
                      (cond
                        (slices op)
                        (let [b (second (first (:regions (k/op-opts op))))
@@ -437,7 +465,7 @@
                              [sb su] (mk nm (shell-of op))
                              rnames (uniq (vec (map-indexed (fn [i r] (into (conj nm :region) (let [kk (region-key op i r)] (cond (vector? kk) kk kk [kk])))) rs)))
                              rus (mapv (fn [rn r] (mk rn (kc/mk-op [] 'unit.region [] :regions [r] :id 0))) rnames rs)]
-                         {:entry [nm sb (mapv (fn [rn [rb _]] [rn rb]) rnames rus)] :units (into [su] (map second rus))})))
+                         {:entry [nm sb (mapv (fn [rn [rb _]] [rn rb]) rnames rus)] :units (into [su] (map second rus))}))))
                    bases ops)
         oi (volatile! -1) di (volatile! -1)
         entries (mapv (fn [x] (if (k/op? x) (:entry (nth made (vswap! oi inc))) [:form (vswap! di inc)])) forms)
@@ -495,6 +523,14 @@
                       (cond
                         (= :form (first e)) (or (get lforms (second e)) (refuse "link: no form " (second e) " in the link unit"))
                         (= 2 (count e)) (place (get-u (first e)) (second e) 0)
+                        (= :defs (nth e 3 nil))
+                        (let [pre (count (first e))
+                              lined (fn [u b] (let [op (body-op u) lb (:lines b)] (if lb (map-lines crop op #(+ (long %) (long lb))) op)))
+                              [op nid] (renumber (in-preorder (defs/join (shift-values (lined (get-u (first e)) (second e)) (long (:values (second e) 0))) (second e)
+                                                                         (mapv (fn [[dn db]] {:name (subvec dn (inc pre)) :op (lined (get-u dn) db) :base db}) (nth e 2)))))
+                              base (long @cur)]
+                          (vswap! cur + (dec (long nid)))
+                          (walk-op op #(+ base (long %) -1)))
                         (= :slices (nth e 3 nil))
                         (let [shell (place (get-u (first e)) (second e) 0)
                               data (:data (attrs-of shell))
