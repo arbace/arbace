@@ -4,8 +4,15 @@
 #   check         shared.c and escape.c built again by ci's builder, the Go world's forms print shared.go; arbace.kernel.shared:
 #                 each access of both worlds as its place is declared, the classes' counts classes.edn's, the static controls refused
 #   run [N]       the pair as core programs: the flat unit on CR3's evaluator, the Go unit on corego (every function: none left to
-#                 goi), the litmus tests N times each (default 5000), stdout shared.expect's: only allowed outcomes, the sides met in
-#                 every test; then the adds with a read-modify-write made a load and a store: updates lost, in each
+#                 goi), the litmus tests in batches of N rounds each (default 5000), stdout shared.expect's: only allowed outcomes,
+#                 the sides met in every test; then the controls: the adds with a read-modify-write made a load and a store
+#                 (updates lost, in each), the wait test with no wait counted as late (the sides never met, at the bound), a
+#                 store of 8 from sb's second batch on and one in its second batch only (a forbidden outcome, failed by name)
+#                 The batches (shared.go's batches, shared-wait-1223): a test runs batches until its sides have met as often as it
+#                 needs, a batch gives a fault (which ends it), or CORE_SHARED_BOUND_S seconds pass (default 60). A batch of 5000
+#                 rounds took 0.1 to 3.4 s on the evaluator, up to 20 s loaded (arm64, four cores); the run's limit allows
+#                 six tests at their bound (1210 s at the defaults): past it the run ends with status 124, said as a side
+#                 waiting for ever or more than six tests at their bound, run.err's batches lines telling which
 #   ref [N]       the same shared.go compiled by TamaGo's go, over the same flat unit and runtime (default 200000), then the controls:
 #                 Go's y = 1 a plain store (store buffering's 0 0 seen on amd64), and the runtime's (CORE_SHARED_CONTROL): lost
 #                 updates, a store of 8, a wait whose value is read before its lock (a lost wake); one processor (no test's
@@ -84,15 +91,37 @@ run() {
       -m arbace.kernel.corego "$r" go.arbace.shared "$d/go.core" "$out/c.core" "$@" < /dev/null > "$out/run.out" 2> "$out/run.err"
   }
   rm -f "${out:?}/core.log"
-  core $((600 + n / 20)) "$n"; st=$?
-  quiet < "$out/run.err" | grep '^together\|met in\|between\|torn\|FORBIDDEN'
+  core $((600 + n / 20 + 6 * ${CORE_SHARED_BOUND_S:-60})) "$n"; st=$?
+  quiet < "$out/run.err" | grep '^together\|met in\|between\|torn\|FORBIDDEN\|batches of'
   if [ $st = 0 ] && cmp -s "$out/run.out" "$d/shared.expect"; then ok "run: $n rounds of each test on the two evaluators, only allowed outcomes, the sides met in each"
+  elif [ $st = 124 ]; then fail "run: status 124, the run's limit passed: a side waiting for ever, or more than six tests at their bound on a loaded host (run.err's batches lines say which)"
   else fail "run: status $st"; diff "$d/shared.expect" "$out/run.out"; quiet < "$out/run.err" | tail -3; fi
+  if grep -q FORBIDDEN "$out/run.err"; then fail "run: a forbidden outcome counted: $(grep FORBIDDEN "$out/run.err" | head -3 | paste -sd';')"; fi
   if [ -s "$out/core.log" ] && ! grep -q '^goi' "$out/core.log"; then ok "run: $(grep -c '^core' "$out/core.log") functions and declarations on the core's evaluator, none on goi's own"
   else fail "run: functions left to goi: $(grep '^goi' "$out/core.log" 2>&1 | head -3)"; fi
-  export CORE_SHARED_CONTROL=lost-update; core $((600 + n / 20)) "$n" add; st=$?; unset CORE_SHARED_CONTROL
+  export CORE_SHARED_CONTROL=lost-update; core $((600 + n / 20 + 3 * ${CORE_SHARED_BOUND_S:-60})) "$n" add; st=$?; unset CORE_SHARED_CONTROL
   if [ $st = 1 ] && [ "$(grep -c ': updates lost$' "$out/run.out")" = 3 ]; then ok "run: control lost-update: updates lost in the three adds, $n rounds"
   else fail "run: control lost-update: status $st: $(paste -sd';' "$out/run.out")"; fi
+  # shared-wait-1223: every test decides by its sides meeting, in batches of N rounds until they have or its bound passes. One
+  # control for the batches: a runtime whose waits never find the value changed (never-late) fails the wait test at its bound
+  export CORE_SHARED_CONTROL=never-late CORE_SHARED_BOUND_S=5; core 300 200 wait; st=$?; unset CORE_SHARED_CONTROL CORE_SHARED_BOUND_S
+  if [ $st = 1 ] && grep -q '^wait: the sides did not meet (met 0 times' "$out/run.out"; then ok "run: control never-late: the wait test fails, the sides never met ($(quiet < "$out/run.err" | grep -o '[0-9]* batches of [0-9]* rounds in [0-9.]* s'))"
+  else fail "run: control never-late: status $st: $(paste -sd';' "$out/run.out")"; fi
+  # and a fault in a later batch is the test's verdict, not a reason for another batch: C's stores of x write 8 once the first
+  # batch of sb rlx is done (one a round), its second batch held to run
+  export CORE_SHARED_CONTROL=store-8-late CORE_SHARED_CONTROL_AFTER=200 CORE_SHARED_BATCHES_MIN=2 CORE_SHARED_BOUND_S=5
+  core 300 200 sb; st=$?; unset CORE_SHARED_CONTROL CORE_SHARED_CONTROL_AFTER CORE_SHARED_BATCHES_MIN CORE_SHARED_BOUND_S
+  if [ $st = 1 ] && grep -q '^sb rlx: a forbidden outcome$' "$out/run.out" && grep -q '^sb rlx: met [0-9]* times of [0-9]* needed, 2 batches' "$out/run.err"
+  then ok "run: control store-8-late: a forbidden outcome in sb rlx's second batch, failed by name"
+  else fail "run: control store-8-late: status $st: $(paste -sd';' "$out/run.out"); $(grep -a '^sb rlx: met' "$out/run.err")"; fi
+  # and a fault followed by a clean batch is still the test's verdict: C's stores of x write 8 in sb rlx's second batch only, a
+  # third held to run (a batches that kept only its last batch's fault would pass it, found by reading shared-wait-1223; the
+  # first batch's stores are left whole, the evaluator's Go side seldom reading x after them while it finds the delay)
+  export CORE_SHARED_CONTROL=store-8-late CORE_SHARED_CONTROL_AFTER=200 CORE_SHARED_CONTROL_UNTIL=400 CORE_SHARED_BATCHES_MIN=3 CORE_SHARED_BOUND_S=5
+  core 300 200 sb; st=$?; unset CORE_SHARED_CONTROL CORE_SHARED_CONTROL_AFTER CORE_SHARED_CONTROL_UNTIL CORE_SHARED_BATCHES_MIN CORE_SHARED_BOUND_S
+  if [ $st = 1 ] && grep -q '^sb rlx: a forbidden outcome$' "$out/run.out" && grep -q '^sb rlx: met [0-9]* times of [0-9]* needed, 2 batches' "$out/run.err"
+  then ok "run: control store-8-late until 400: a forbidden outcome in sb rlx's second batch alone, the test ended there, failed by name"
+  else fail "run: control store-8-late until 400: status $st: $(paste -sd';' "$out/run.out"); $(grep -a '^sb rlx: met' "$out/run.err")"; fi
 }
 
 ref() {
@@ -104,9 +133,10 @@ ref() {
   if cmp -s "$d/shared.go" "$mod/plaingo/shared.go"; then fail "control plain-go: nothing to change"; fi
   build shared "$out/ref" && build plaingo "$out/plaingo" || { fail "the Go side does not build"; return; }
   timeout 900 "$out/ref" "$out/c.core" "$n" > "$out/ref.out" 2> "$out/ref.err"; st=$?
-  grep '^together\|met in\|between\|torn\|FORBIDDEN' "$out/ref.err"
+  grep '^together\|met in\|between\|torn\|FORBIDDEN\|batches of' "$out/ref.err"
   if [ $st = 0 ] && cmp -s "$out/ref.out" "$d/shared.expect"; then ok "ref: $n rounds of each test, compiled, only allowed outcomes, the sides met in each"
   else fail "ref: status $st"; diff "$d/shared.expect" "$out/ref.out"; tail -3 "$out/ref.err"; fi
+  if grep -q FORBIDDEN "$out/ref.err"; then fail "ref: a forbidden outcome counted: $(grep FORBIDDEN "$out/ref.err" | head -3 | paste -sd';')"; fi
   # a plain store on one side: the outcome sequential consistency forbids, seen
   timeout 600 "$out/plaingo" "$out/c.core" $((n * 10)) sb > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
   if [ $st = 1 ] && grep -q '^sb .*: 0 0 0 0: .* FORBIDDEN' "$out/ctl.err"; then ok "control plain-go: $(grep FORBIDDEN "$out/ctl.err" | paste -sd';')"
@@ -124,9 +154,9 @@ ref() {
   if [ $st = 2 ] && grep -q 'all goroutines are asleep' "$out/ctl.err"; then ok "control lost-wake: both sides wait for ever"
   else fail "control lost-wake: status $st"; fi
   # one processor: every test but its name's verdict fails, the sides never at work at the same time
-  GOMAXPROCS=1 timeout 300 "$out/ref" "$out/c.core" 100 > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
+  GOMAXPROCS=1 CORE_SHARED_BATCHES_MAX=1 timeout 300 "$out/ref" "$out/c.core" 100 > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
   if [ $st = 1 ] && [ "$(sed 's/:.*//' "$out/ctl.out")" = "$(sed 's/:.*//' "$d/shared.expect")" ] \
-     && ! grep -v ': the sides did not \(meet\|run at the same time\)$' "$out/ctl.out"; then ok "control one-processor: $(wc -l < "$out/ctl.out") tests, each failed by name, 100 rounds"
+     && ! grep -v ': the sides did not \(meet\|run at the same time\) (met ' "$out/ctl.out"; then ok "control one-processor: $(wc -l < "$out/ctl.out") tests, each failed by name, 100 rounds"
   else fail "control one-processor: status $st"; fi
 }
 

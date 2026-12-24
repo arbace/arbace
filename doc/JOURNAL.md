@@ -2819,3 +2819,33 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **A pass whose log is gone is no pass,** in the planner and in the store alike.
 - **Read by non-authors:** the store's change by this branch's author, who did not write it; the rest, with the split, by the main session.
 - **Run at ebc5f11a47:** audited-test (19 of 19), crops-test, costs-test, `bin/gate --plan`. At earlier heads of the branch: steps-test whole (106 checks), gate-tests-light, eleven tests of the planner and the store. **Not run:** the gate, gate-tests whole, the seven at the final head.
+
+## 2026-12-24 01:06 UTC: The user's answers of 2026-12-23, 22:1x UTC, on the core plan
+
+- **The way to the end of the plan:** whether there is a tag is decided after the third stage of the final proofs; the new seed is made after the second, and publishing it is asked again.
+- **C's old compile route (cf2g):** the two routes are compared over the corpora first; the old one is deleted before the proofs begin, and only if no difference matters.
+- **The core's optimizing passes** are not on by default yet: they serve native images that are kept and run often. The register allocator is on. This changes the answer of 2026-12-22, 21:28 UTC.
+- **Go's compiler faults:** the scan for them goes into `bin/seed`, over each seed; the pinned toolchain stays as it is.
+- **The gate:** the seven light core checks and one step of the judges' quick tests are essential, with one edit of CLAUDE.md's gate line; gate-steps-1223's seven new steps are weekly; the heavy lock keeps six places.
+- **Outside the core plan:** machine code as a native executable of the core's own, the x87 functions without a row, the link of the flat Wasm program with the managed side, monitors held at a method's end; the fifth, a digest of the gate's kept outputs, came with gate-steps-1223 meanwhile.
+- **c2r with two threads on one structure** stays a stated limit, as built.
+- **Confirmed as built:** the choices made between the morning of 2026-12-23 and that hour, those the entries above call "built as recommended, not ruled by the user".
+- **Outside git:** Alpine's musl-dev for aarch64 may be fetched, pinned (it was already); three packs were copied to the Mac's own repository, nothing to GitHub; stray files directly under / were deleted.
+
+## 2026-12-24 01:06 UTC: Scheme: a parameter's converter runs at every swap, and a repositioned port decodes anew, as Chez (scheme-ports-1223, its last two commits)
+
+- **By a sixth run of the pinned Chez** (ports-q5, its output the golden): one `parameterize` calls the converter on entry and on exit, a re-entry by a continuation twice more; si had called it once. SRFI 39's reference text of make-parameter is back.
+- **Chez's decoding buffer is 1024 characters,** as si's was guessed to be: an error at byte 2000 is raised at the read of index 1024. The entry of scheme-ports-1223's landing called the size unknown.
+- **`set-port-position!`** after a decoding error decodes anew, and one that is refused as out of range changes nothing.
+- **Found with it:** a parameterize clause of Chez's primvars.ms passes that had failed; that file alone was recorded again.
+- **Limit, in the SPEC (§14):** each `unget-char` moves the modelled buffer's window by one character.
+- **Read by a non-author** on the Mac: holds. **Run on arm64:** the rows ports-pq7, ports-q5 and ports-param, and primvars.ms. Not run: amd64, the other files of Chez's tests again.
+
+## 2026-12-24 01:08 UTC: The shared place's test no longer fails by chance on a loaded host (shared-wait-1223)
+
+- **What failed:** rows that need two sides to meet counted how often they met in a fixed number of rounds. On a loaded host they met too seldom, and the row was red with nothing wrong. One cause was in the test itself: the delay that brings the sides together grew by a sixty-fourth each round, until a round was milliseconds of spinning.
+- **Now** every such row runs in batches until enough meetings are seen, within a time bound (60 s a row, CORE_SHARED_BOUND_S), and says "load" when it gives up. The delay has a ceiling. A forbidden outcome in any batch ends the row at once.
+- **Controls:** a fault planted in one batch and followed by a clean one is caught, as are the mutants that keep only the first or only the last batch's fault; never-late, store-8-late, lost-update, plain-go, store-8, lost-wake and one-processor fail as they must. The one-processor control is held to one batch, or rare preemptions would let it pass.
+- **Read by a non-author** on the Mac: holds.
+- **Run on arm64:** the generated forms and the 28 checks; run1 177 s on a loaded host, run2 92 s, run3 81 s; the C reference 84 s. After the last commit one run of the C reference (no gate step) failed lost-update under load, 22 meetings of 102, and said so. Not run: amd64.
+- The needed count of late wake-ups is a fixed 27: built as recommended, not ruled by the user.
