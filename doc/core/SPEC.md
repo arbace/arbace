@@ -1746,6 +1746,13 @@ refusal's `the composed path: WORD...` (its lowering or its C: no fragment, no b
 for byte), each perhaps followed by `: ` and more; it matches a problem that is it or begins with it and `: `, and a CLASS of no
 such form refuses the list by its line. A tx corpus is whole only under LLVMI_TX_ALL: else `bin/llvmi modules` takes
 tx-sample.txt's modules alone, and a recorded tx module outside the sample would be called stale.
+A refused row has no count behind it, so its CLASS is the refusal's whole text (a80665d's note, built as recommended, not ruled
+by the user): the lowering's refusal names lower's class keyword (`the composed path: ptrtoaddr: lower: the result of ptrtoaddr`),
+C's its read or check status (`the composed path: C check-error: ...`), and a coarse row such as `the composed path's link:
+builtin` no longer accepts every builtin ci lacks. Where the text holds a name the lowering or the C build makes up, which an
+unrelated change moves, the judge compares it as N (`stable-text`): LLVM's unnamed values, blocks, globals and metadata (`%12`,
+`@3`, `!7`), a name LLVM made unique by a number (`%add12`, `@.str.3`) and a position in the lowered C (`ID.c:120:7`); the
+program's own names (`cx$main`, a builtin's) stay as they are.
 
 ### 13.7 The questions for the user (ruled as recommended, (a) each: the user, 2026-12-16)
 
