@@ -738,3 +738,19 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   over 1, bound to 3: 6 inside, 4 after; a converter `(* x 10)` over 1, bound to 2, `(e 7)` in a body entered twice: 20 then
   700 seen, 1000 after). SRFI 39's dynamic environment of cells is no longer used by `dynamic-bind`. `set-port-position!` that
   raises (`out of range`, a port with no position) changes nothing, its checks made before the port's state is reset.
+
+## 15. A symbol's parts and a port's lexical mode (scheme-reader-port-1224)
+
+Built as recommended, not ruled by the user; row `si/chez-reader-modes`, the golden Chez 10.3.0's run whole, interpreted and compiled.
+
+- A port keeps the mode its text names, `#!r6rs`, `#!r7rs` or `#!chezscheme`, for its later reads, as it keeps `#!fold-case`. It went back
+  to the program's at every `read`.
+- In R7RS's mode a symbol is read in parts: bars anywhere in it (`a|b c|d` is `ab cd`, and was `a|b` and `c|d`), each character between them
+  itself; `\x41;` and a backslash before any character outside the bars; a symbol with a bar, or a backslash that is no `\x`, is not folded. What
+  begins as a number does (`+a`, `1+`, `.b`; not `->` nor `..`) has bars of its own characters, up to a backslash. `'`, a backquote, `,`, `{` and `}`
+  end a token (`a'b` is `a` and `'b`).
+- `|...|` and `#&` under `#!r6rs` are refused with Chez's text, the port left after the character refused.
+
+Named limits: a `#` ends a token that begins as a number does (`1#` and `+a#b` are one datum in Chez); the escapes in a symbol that begins with a bar are R7RS's (`|a\x41;b|` is `aAb`, `|a\|b|` is `a|b`), where Chez has the backslash
+itself; Chez's own syntax beyond R7RS's (`#&` boxes, `#!eof`, `#36r`, `#\101`, gensyms, `{` as a symbol) stays refused by name on a port outside
+the mats' mode; a symbol refused under `#!r6rs` for a character inside it is named whole (`a|b symbol`), where Chez names the character.

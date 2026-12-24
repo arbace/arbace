@@ -59,6 +59,7 @@
   (hsiface/fixities [...]) of each module (tools/hsdump/HsRn.hs); a module of the program renamed
   earlier writes its own."
   (:require [arbace.string :as str]
+            [arbace.repr.haskell.header :as header]
             [arbace.set :as set])
   (:import [java.io File]))
 
@@ -220,7 +221,8 @@
                                     (when (.isFile af) (get (read-string (slurp af)) m))))
                           *ifdirs*))
             r (cond f (parse-iface (slurp f))
-                    alias (load-iface alias))]
+                    ;; (a module exposed under its own name without a recorded interface has none: it was a stack overflow)
+                    (and alias (not= alias m)) (load-iface alias))]
         (swap! iface-cache assoc k r)
         r))))
 
@@ -277,6 +279,8 @@
               (= occ "Unit") (ext-name "tc" "GHC.Internal.Tuple" "Unit")
               (re-matches #"Tuple[0-9]+" occ) (ext-name "tc" "GHC.Internal.Tuple" occ)))))
 
+(def ^:dynamic *unit-flags*
+  "options-silent-1224: flags the module's package is built with that its dump does not name, before the dump's own (libcheck.ae)" [])
 (def ^:dynamic *binder*
   "The names being renamed are what this module declares (a definition's, a signature's, a fixity's, a pragma's), looked up in the
   module itself, so that a name an import brings too is no ambiguity (GHC.Rename.Env's lookupTopBndrRn, lookupSigOccRn)"
@@ -600,6 +604,16 @@
           (do (use! n) (emit! (lsp nl) n) (note-name! r n) n)
           (occ-at! env (lsp nl) r :field? true))))))
 
+(def ^:dynamic *pat-occs*
+  "The variables the patterns that bind together (a match's, a statement's) have bound so far, an atom; nil outside them" nil)
+
+(defn- pat-binds!
+  "A pattern's variable occ: one bound twice is GHC's error (GHC-10498; silent-left-1224: the last one won)"
+  [occ]
+  (when *pat-occs*
+    (when (contains? @*pat-occs* occ) (error! "conflicting definitions for " occ))
+    (swap! *pat-occs* conj occ)))
+
 (declare rn-pat-shape*)
 
 (defn rn-pat-shape
@@ -618,13 +632,14 @@
                  :lookup (let [n (get (:l env) [:v occ])] (when n (emit-l! nl n)) [env (leaf sp)])
                  :top (let [n (lookup-binder "var" occ)] (when n (emit-l! nl n)) [env (leaf sp)])
                  (let [n (loc-name "var" occ nsp)]
+                   (pat-binds! occ)
                    (emit-l! nl n)
                    [(assoc-in env [:l [:v occ]] n) (leaf sp)])))
       AsPat (let [nl (arg v 2) nsp (lsp nl) occ (rdr-occ (lval nl))
                   [env1 n] (case (:patmode env)
                              :lookup [env (get (:l env) [:v occ])]
                              :top [env (lookup-binder "var" occ)]
-                             (let [n (loc-name "var" occ nsp)] [(assoc-in env [:l [:v occ]] n) n]))]
+                             (let [n (loc-name "var" occ nsp)] (pat-binds! occ) [(assoc-in env [:l [:v occ]] n) n]))]
               (when n (emit-l! nl n))
               [(rn-pat env1 (arg v 3)) (leaf sp)])
       (LazyPat BangPat ParPat) [(rn-pat env (arg v 2)) (leaf sp)]
@@ -632,7 +647,7 @@
       TuplePat [(rn-pats env (arg v 2)) (leaf sp)]
       OrPat [(rn-pats env (arg v 2)) (leaf sp)]
       SumPat [(rn-pat env (arg v 2)) (leaf sp)]
-      ViewPat (do (rn env (arg v 2)) [(rn-pat env (arg v 3)) (leaf sp)])
+      ViewPat (do (binding [*pat-occs* nil] (rn env (arg v 2))) [(rn-pat env (arg v 3)) (leaf sp)])
       SigPat (let [env1 (rn-pat env (arg v 2))
                    ps (arg v 3)  ; (HsPS ext type)
                    body (arg ps 2)
@@ -657,6 +672,7 @@
                [env (leaf sp)])
       ;; HF10-P50 (a): NPlusKPatterns' n+k (GHC.Rename.Pat's NPlusKPat): n bound, the literal's fromInteger, (>=) and (-)
       NPlusKPat (let [nl (arg v 2) nsp (lsp nl) occ (rdr-occ (lval nl))]
+                  (when-not (:patmode env) (pat-binds! occ))
                   (when-let [n (lit-name env (arg (lval (arg v 3)) 2))] (emit-on! v sp n))
                   (when-not (contains? *exts* "RebindableSyntax")
                     (emit-on! v nil (ext-name "var" "GHC.Internal.Classes" ">="))
@@ -685,6 +701,7 @@
                                  (if (true? (arg fb 4))
                                    (let [nl (arg (lval (arg fb 2)) 2) occ (rdr-occ (lval nl))
                                          b (loc-name "var" occ (lsp nl))]
+                                     (when-not (:patmode env) (pat-binds! occ))
                                      (emit-l! nl b)
                                      (assoc-in e [:l [:v occ]] b))
                                    (rn-pat e (arg fb 3)))))
@@ -700,6 +717,7 @@
                                            (not (some (fn [g] (= (:name g) fname)) (get @*genv* [(nskey "var") occ]))))
                                      e
                                      (let [b (loc-name "var" occ (lsp dd))]
+                                       (when-not (:patmode env) (pat-binds! occ))
                                        (emit-l! dd fname) (emit-l! dd b)
                                        (assoc-in e [:l [:v occ]] b)))))
                                env1 (con-fields n))
@@ -727,6 +745,11 @@
     (let [env0 (assoc env :patmode nil :l {})
           env1 (reduce (fn [e p] (rn-pat e p)) env0 pats)]
       (vec (for [[[k occ] n] (:l env1)] [occ n])))))
+
+(defn- one-binder!
+  "The statements of one rec or mdo bind a variable once (GHC-10498): `pats` their patterns"
+  [env pats]
+  (doseq [[occ n] (frequencies (mapcat #(map first (binders-of-pats env [%])) pats)) :when (> (long n) 1)] (error! "conflicting definitions for " occ)))
 
 ;;; ------------------------------------------------------------------------------------------
 ;;; Expressions
@@ -818,18 +841,23 @@
                        (sys "GHC.Internal.Control.Monad.Fail" "fail"))
                      (if mdo?
                        (recur env more k [fl])
-                       (do (rn env (arg v 3)) (recur (rn-pat env (arg v 2)) more k [fl]))))
+                       (do (rn env (arg v 3)) (recur (binding [*pat-occs* (atom #{})] (rn-pat env (arg v 2))) more k [fl]))))
         LetStmt (recur (rn-local-binds env (arg v 2)) more k [fl])
         ;; HF10-P50 (a): RecursiveDo's rec (GHC.Rename.Expr's rnRecStmtsAndThen): its binders scope over its statements,
         ;; as an mdo's, and over the statements after it
         RecStmt (let [stmts (let [x (arg v 2)] (if (L? x) (lval x) x))
                       pats (vec (keep (fn [s] (let [sv (lval s)] (when (= 'BindStmt (con sv)) (arg sv 2)))) stmts))
+                      _ (one-binder! env pats)
                       env1 (reduce (fn [e [occ n]] (assoc-in e [:l [:v occ]] n)) env (binders-of-pats env pats))]
                   (sys "GHC.Internal.Control.Monad.Fix" "mfix") (sys "GHC.Internal.Base" "return") (sys "GHC.Internal.Base" ">>=")
                   (rn-stmts (assoc env1 :mdo true) stmts (fn [_] nil) (list 'MDoExpr nil))
                   (recur env1 more k [fl]))
         ParStmt (let [blocks (arg v 2)
                       envs (mapv (fn [b] (rn-stmts env (arg (if (L? b) (lval b) b) 2) identity fl)) blocks)
+                      _ (doseq [[occ n] (frequencies (for [e2 envs [[k occ :as kk] n] (:l e2) :when (and (= :v k) (not= n (get (:l env) kk)))] occ)) :when (> (long n) 1)]
+                          (error! "conflicting definitions for " occ))
+                      ;; (and one branch's statements bind a variable once: no shadowing within it)
+                      _ (doseq [b blocks] (one-binder! env (for [s (arg (if (L? b) (lval b) b) 2) :let [sv (lval s)] :when (= 'BindStmt (con sv))] (arg sv 2))))
                       merged (reduce (fn [e e2] (update e :l merge (:l e2))) env envs)]
                   (sys "GHC.Internal.Base" "return")
                   (when (> (count blocks) 1) (sys "GHC.Internal.Control.Monad.Zip" "mzip"))
@@ -863,7 +891,7 @@
       (when (= 'FunRhs (con ctxt))
         (let [nl (arg ctxt 1)]
           (if fname (emit-l! nl fname) (rn env nl))))
-      (let [env1 (rn-pats (assoc env :patmode nil) (lval (arg mv 3)))]
+      (let [env1 (binding [*pat-occs* (atom #{})] (rn-pats (assoc env :patmode nil) (lval (arg mv 3))))]
         (rn-grhss env1 (arg mv 4))))))
 
 (defn rn-funbind [env fb & {:keys [fname scoped]}]
@@ -896,6 +924,7 @@
                                                           BindStmt [(arg sv 2)]
                                                           [])))
                                               stmts))]
+                        (one-binder! env pats)
                         (reduce (fn [e [occ n]] (assoc-in e [:l [:v occ]] n)) env (binders-of-pats env pats)))
                       env)]
            (when (and mdo? (not (contains? *exts* "RebindableSyntax")))
@@ -1149,6 +1178,10 @@
                     r (rn-sig (assoc env1 :sp (lsp sig)) (lsp sig) (lval sig))]
                 (doseq [nl (arg sv 3)] (swap! scoped assoc (rdr-occ (lval nl)) (:scoped r)))))
           (rn env2 s))))
+    ;; silent-left-1224: a method defined twice (GHC-10498), and one that is not the class's (GHC-54721)
+    (doseq [[occ n] (frequencies (for [b (arg v 3) :let [bv (lval b)] :when (= 'FunBind (con bv))] (rdr-occ (lval (arg bv 2)))))]
+      (when (> (long n) 1) (error! "conflicting definitions for " occ " in an instance"))
+      (when (and cls (seq kids) (not-any? #(= (name-occ %) occ) kids)) (error! occ " is not a method of class " (name-occ cls))))
     (doseq [b (arg v 3)]
       (let [bv (lval b) benv (assoc env1 :sp (lsp b))]
         (if (= 'FunBind (con bv))
@@ -1205,6 +1238,9 @@
                                                    (vec (for [[occ _] (binders-of-pats env [(arg bv 2)])] [occ (lookup-binder "var" occ)]))
                                                    (binders-of-pats env [(arg bv 2)]))}
                              {:b b :defs []}))))
+        ;; (the names of one let, where or instance; the module's own are collect-tops's)
+        _ (when-not (= mode :top)
+            (doseq [[occ n] (frequencies (map first (mapcat :defs bind-info))) :when (> (long n) 1)] (error! "conflicting definitions for " occ)))
         env1 (if (= mode :top)
                env
                (reduce (fn [e [occ n]] (assoc-in e [:l [:v occ]] n)) env (mapcat :defs bind-info)))
@@ -1280,10 +1316,12 @@
   [con-sym x]
   (filter #(and (seq? %) (= con-sym (first %))) (tree-seq coll? seq x)))
 
-(defn- field-names-of [x]
-  (vec (distinct (for [fo (find-nodes 'FieldOcc x)
-                       :let [nl (arg fo 2)] :when (and (L? nl) (rdr? (lval nl)))]
-                   (rdr-occ (lval nl))))))
+(defn- field-occs-of [x]
+  (vec (for [fo (find-nodes 'FieldOcc x)
+             :let [nl (arg fo 2)] :when (and (L? nl) (rdr? (lval nl)))]
+         (rdr-occ (lval nl)))))
+
+(defn- field-names-of [x] (vec (distinct (field-occs-of x))))
 
 (defn- collect-tops
   "The module's top-level binders: [{:name :parent}], with the constructors' fields noted"
@@ -1306,6 +1344,7 @@
                   (let [cv (lval c)
                         names (case (con cv) ConDeclH98 [(arg cv 2)] ConDeclGADT (arg cv 2) [])
                         fields (field-names-of cv)
+                        _ (doseq [[f n] (frequencies (field-occs-of cv)) :when (> (long n) 1)] (error! "duplicate field name " f " in record declaration"))
                         fnames (mapv #(ext-name "fld" m %) fields)]
                     (doseq [f fields] (add! "fld" f tn))
                     (doseq [cn names]
@@ -1318,7 +1357,7 @@
               (let [cn (add-tycon! (arg t 3))]
                 (doseq [s (arg t 7)]
                   (let [sv (lval s)]
-                    (when (= 'ClassOpSig (con sv))
+                    (when (and (= 'ClassOpSig (con sv)) (not (true? (arg sv 2)))) ; (not a `default m :: ..`: the method is declared beside it)
                       (doseq [nl (arg sv 3)] (add! "var" (rdr-occ (lval nl)) cn)))))
                 (doseq [a (arg t 9)]
                   (let [av (lval a)]
@@ -1358,7 +1397,7 @@
                           (swap! cons-fields assoc cname (mapv #(ext-name "fld" m %) fields))))))))))
           ForD
           (let [f (arg v 2)]
-            (when (and (node? f) (L? (arg f 2)) (rdr? (lval (arg f 2))))
+            (when (and (node? f) (= 'ForeignImport (con f)) (L? (arg f 2)) (rdr? (lval (arg f 2)))) ; (an export declares nothing)
               (add! "var" (rdr-occ (lval (arg f 2))) nil)))
           ;; an hs-boot file's value signatures declare its values (GHC.Rename.Module's rnSrcDecls for a boot file: the
           ;; signatures' names are its binders, hs_valds holds no binding)
@@ -1368,6 +1407,20 @@
                      (doseq [nl (arg sv 2)] (add! "var" (rdr-occ (lval nl)) nil)))))
           nil)))
     {:tops @out :cons-fields @cons-fields}))
+
+(defn- declared-once!
+  "GHC's error of a name the module declares twice (GHC-29916; silent-left-1224: the last one won): a type's or a class's, a
+  constructor's, a value's, a class method's or a field's. The constructors of one type share a field; fields of several types may have
+  one name under DuplicateRecordFields, and a field a value's under NoFieldSelectors."
+  [tops]
+  (doseq [[[k occ] ds] (group-by (fn [{:keys [name]}] [(case (name-ns name) ("tc" "data") (name-ns name) "var") (name-occ name)]) tops)
+          :let [field? (fn [d] (= "fld" (name-ns (:name d))))
+                fs (distinct (filter field? ds)) vs (remove field? ds)
+                clash? (or (> (count vs) 1)
+                           (and (> (count fs) 1) (not (contains? *exts* "DuplicateRecordFields")))
+                           (and (seq fs) (seq vs) (not (contains? *exts* "NoFieldSelectors"))))]
+          :when clash?]
+    (error! "multiple declarations of " occ)))
 
 (defn- ie-name
   "[sp rdr] of an IE wrapper (IEName ext (L sp rdr)) / IEType / IEPattern"
@@ -1396,8 +1449,9 @@
   (first (filter #(= (name-occ %) occ) (children-of parent))))
 
 (defn- rn-exports
-  "The export list renamed (occurrences emitted): the avails [[name kids]...]"
-  [items]
+  "The export list renamed (occurrences emitted): the avails [[name kids]...]; `imported`, the names `module M` may name beside the
+  module's own: each import's module, or its `as`"
+  [items imported]
   (let [env {:l {}}
         acc (atom [])]
     (doseq [it items]
@@ -1424,6 +1478,7 @@
                                                        (filter in-scope? (children-of n))))]))))
           IEModuleContents
           (let [mname (modname (lval (arg v 2)))
+                _ (when-not (or (= mname *mod*) (contains? imported mname)) (error! "the export item module " mname " is not imported"))
                 es (for [[_ es] @*genv* e es :when (and (:unq e) (contains? (:quals e) mname))] e)]
             (doseq [[n kids] (mk-avails (map (fn [e] [(:name e) (:parent e)]) es))]
               (swap! acc conj [n kids])))
@@ -1457,7 +1512,9 @@
                  (for [[n kids] all k kids :when (and (= "data" (name-ns k)) (= (name-occ k) occ))] {:name k :parent n :emit [nsp k]}))]
         (cond (and hit hiding?) (into [{:name (first hit) :parent nil :emit [nsp (first hit)]}] dcs)
               hit [{:name (first hit) :parent nil :emit [nsp (first hit)]}]
-              :else (vec (take 1 dcs))))
+              ;; (a constructor is no import item but as `pattern K` or `data K`: GHC-35373)
+              (or hiding? ('#{IEPattern IEData} (con (let [w (arg v 2)] (if (L? w) (lval w) w))))) (vec (take 1 dcs))
+              :else []))
       IEThingAll
       (if-let [[n kids] (find-top (fn [n] (and (= "tc" (name-ns n)) (= (name-occ n) occ))))]
         (into [{:name n :parent nil :emit [nsp n]}] (map (fn [k] {:name k :parent n}) kids))
@@ -1488,7 +1545,16 @@
         avails (:exports i)]
     (when-not i (error! "no interface for " m))
     (doseq [[n kids] avails] (note-children! n kids))
-    (let [sel (when (and lst (not hiding?)) (mapcat #(import-item-names avails % false) items))
+    (let [sel (when (and lst (not hiding?))
+                (mapcat (fn [it] (let [ns (import-item-names avails it false) iv (lval it)]
+                                   ;; GHC-61689 (silent-left-1224: the item was passed over); of a hiding list a warning
+                                   (when (and i (contains? '#{IEVar IEThingAbs IEThingAll IEThingWith} (con iv)))
+                                     (if (empty? ns)
+                                       (error! "module " m " does not export " (rdr-occ (second (ie-name (arg iv 2)))))
+                                       (when (= 'IEThingWith (con iv))
+                                         (doseq [w (arg iv 4) :let [o (rdr-occ (second (ie-name w)))] :when (not-any? #(= o (name-occ (:name %))) (rest ns))]
+                                           (error! "module " m " does not export " o " of " (rdr-occ (second (ie-name (arg iv 2)))))))))
+                                   ns)) items))
           hid (when hiding? (mapcat #(import-item-names avails % true) items))
           hidden (set (map :name hid))
           ;; hiding C also hides the data constructor C
@@ -1663,13 +1729,15 @@
                                      language (map str (nth p 2))
                                      options (keep #(when (and (string? %) (str/starts-with? % "-X")) (subs % 2)) (nth p 2))
                                      nil))
-                           prag))]
+                           prag))
+        given (concat *unit-flags* (:flags cfg) (mapcat (fn [p] (when (= 'options (first p)) (nth p 2))) prag))]
     (binding [*mod* m *exts* exts
               *genv* (atom {}) *fixities* (atom {}) *children* (atom {}) *fields* (atom {})
               *occs* (atom #{}) *ops* (atom #{}) *groups* (atom []) *errors* (atom [])
               *uses* nil *rnames* (java.util.IdentityHashMap.) *rnodes* (java.util.IdentityHashMap.)]
       (let [{:keys [tops cons-fields]} (phase :collect-tops (collect-tops m decls))
             _ (reset! *fields* cons-fields)
+            _ (when-not *boot* (declared-once! tops))
             _ (doseq [{:keys [name parent]} tops] (add-gre! name #{m} true parent))
             _ (doseq [{:keys [name parent]} tops] (when parent (note-children! parent [name])))
             parent-of (into {} (map (fn [{:keys [name parent]}] [name parent]) tops))
@@ -1712,7 +1780,7 @@
                 (swap! *groups* conj (str "(tycl " (names-text (map #(nth tnames %) c)) " 0)")))
             ;; exports
             avails (if export-l
-                     (rn-exports (lval export-l))
+                     (rn-exports (lval export-l) (set (map (fn [{:keys [module as]}] (or as module)) imp-infos)))
                      (if mname-l
                        (mk-avails (map (fn [{:keys [name parent]}] [name parent]) tops))
                        (let [mn (lookup-global "var" *main-fn* nil)] (when mn (emit! nil mn)) (if mn [[mn #{}]] []))))
@@ -1731,8 +1799,10 @@
                       :exts (vec (sort exts))
                       ;; queue 369: the -f flags of the command line and of the OPTIONS_GHC pragmas, in order (the elaborator's
                       ;; -fdefer-type-errors)
-                      :fflags (vec (filter #(and (string? %) (str/starts-with? % "-f"))
-                                           (concat (:flags cfg) (mapcat (fn [p] (when (= 'options (first p)) (nth p 2))) prag))))
+                      ;; (options-silent-1224: and the others the elaborator refuses by name, typecheck.ae's unmodelled-flag)
+                      :fflags (vec (filter #(and (string? %) (re-find #"^-(f|F$|pgm|prof$)" %)) given))
+                      ;; (and whether its `assert`s are checked, typecheck.ae's *asserts*)
+                      :asserts (header/asserts-checked? given)
                       ;; HF10-P41 (a): the language the module is compiled in (PolyKinds is GHC2021's)
                       :language (some-> (:language cfg) str)}
                        ;; hs-r5: under -fdefer-typed-holes (or -fdefer-type-errors) the imports' names, for the valid hole
