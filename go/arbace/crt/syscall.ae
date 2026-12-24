@@ -8,6 +8,7 @@
     ^{:line 8} [fs "io/fs"]
     ^{:line 9} [os "os"]
     ^{:line 10} [filepath "path/filepath"]
+    [sort "sort"]
     [strings "strings"]
     [sync "sync"]
     [atomic "sync/atomic"]
@@ -1211,6 +1212,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                   (return (- eINTR)))))
 
             (return 0))))
+      (case [285] ; fallocate (crt-files-1224)
+        (return (.fallocate s (fdArg a1) (conv int (conv int32 a2)) (conv int64 a3) (conv int64 a4))))
+      (case [326] ; copy_file_range (crt-files-1224)
+        (return (.copyRange s (fdArg a1) a2 (fdArg a3) a4 a5 (conv uint32 a6))))
+      (case [436] ; close_range (crt-files-1224)
+        (return (.closeRange s (conv uint32 a1) (conv uint32 a2) (conv uint32 a3))))
       (case [318] ; getrandom: GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE, the last two not together
         (when (or (!= (bit-and-not (conv uint32 a3) 7) 0) (== (bit-and a3 6) 6))
           (return (- eINVAL)))
@@ -1787,6 +1794,87 @@ row bounds a read's peak memory by its ru_maxrss.
     (when [(values fi err) (.Stat f)] (== err nil)
       (when [(values dev ino size ok) (hostIdent fi)] ok
         (.Shrunk (.-M s) dev ino size)))))
+
+(go/method placedFile "placedFile is the host file of a description for a call on its places: a standard stream's too, what the program wrote to it flushed
+first; nil for a stream in memory.
+" ^{:tag (* os/File)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of]
+  (when [(values f ok) (assert flusher (.-wr of))] ok
+    (.Flush f))
+  (.hostFile s of))
+
+(go/method fallocate "fallocate is fallocate(2) (crt-files-1224): the host's own on the description's host file, whose judgement of the mode, the range, the kind of
+file and the limits, in Linux's order, is the program's, and whose file system says which modes it has. A shared mapping of the file is the
+host's (hostMapFile) and sees a hole punched at once; one of the pages past the end of a file made shorter is told (shrunk). A stream in memory
+is a pipe to the program: Linux's checks in vfs_fallocate's order, then ESPIPE.
+" ^int64 [^{:tag (* Sys)} s ^int fd ^int mode ^int64 off ^int64 n]
+  (let [of (.getIO s fd)]
+    (when (== of nil)
+      (return (- eBADF)))
+    (let [f (.placedFile s of)]
+      (when (!= f nil)
+        (let [r (errOrZero (hostFallocate f mode off n))]
+          (.shrunk s f r)
+          (return r))))
+    (when (or (< off 0) (<= n 0))
+      (return (- eINVAL)))
+    (switch mode
+      (case [0 1 3 8 0x10 0x11 0x20 0x40 0x41 0x80]) ; FALLOC_FL_KEEP_SIZE beside PUNCH_HOLE, which needs it, ZERO_RANGE and UNSHARE_RANGE; COLLAPSE_RANGE, INSERT_RANGE, WRITE_ZEROES
+      (default
+        (return (- eOPNOTSUPP))))
+    (when (not (.opened of false))
+      (return (- eBADF)))
+    (- eSPIPE)))
+
+(go/method copyRange "copyRange is copy_file_range(2) (crt-files-1224), its flags none but 0: the host's own between the two host files, from the place at offIn (or
+offOut) when that is not null, which then moves by the count and the description's own place does not. A stream in memory is no regular
+file: EISDIR when the other is a directory, else EINVAL.
+" ^int64 [^{:tag (* Sys)} s ^int in ^uint64 offIn ^int out ^uint64 offOut ^uint64 n ^uint32 flags]
+  (let [from (.getIO s in)
+        to (.getIO s out)
+        ^{:tag (array 2 int64)} at (zero (array 2 int64))]
+    (when (or (== from nil) (== to nil))
+      (return (- eBADF)))
+    (when (!= offIn 0)
+      (aset at 0 (conv int64 (.Load64 (.-M s) offIn))))
+    (when (!= offOut 0)
+      (aset at 1 (conv int64 (.Load64 (.-M s) offOut))))
+    (when (!= flags 0)
+      (return (- eINVAL)))
+    (let [f (.placedFile s from)
+          g (.placedFile s to)]
+      (when (or (== f nil) (== g nil))
+        (when (or (.-dir from) (.-dir to))
+          (return (- eISDIR)))
+        (return (- eINVAL)))
+      (let [(values k err) (hostCopyRange f g (addr at) (!= offIn 0) (!= offOut 0) n)]
+        (when (!= err nil)
+          (return (eno err)))
+        ;; the places are stored after the copy: one that cannot be is EFAULT, the bytes copied and the other place stored (Linux's)
+        (when (> k 0)
+          (when (!= offOut 0)
+            (defer (.Store64 (.-M s) offOut (conv uint64 (+ (aget at 1) k)))))
+          (when (!= offIn 0)
+            (.Store64 (.-M s) offIn (conv uint64 (+ (aget at 0) k)))))
+        (return k)))))
+
+(go/method closeRange "closeRange is close_range(2) (crt-files-1224): each of the program's descriptors from first to last closed, a close's own error not told, or
+with CLOSE_RANGE_CLOEXEC marked close-on-exec. CLOSE_RANGE_UNSHARE changes nothing where one thread has the table; beside other threads it asks
+for a table of the thread's own, which crt has not: ENOSYS, by name. Under HostFds the host's other descriptors are not the program's, and stay.
+" ^int64 [^{:tag (* Sys)} s ^uint32 first ^uint32 last ^uint32 flags]
+  (when (or (!= (bit-and-not flags 6) 0) (> first last))
+    (return (- eINVAL)))
+  (when (and (!= (bit-and flags 2) 0) (not (.-inChild s)) (!= (.-Sched s) nil) (> (.-live (.-Sched s)) 1))
+    (return (- eNOSYS)))
+  (let [^{:tag (slice int)} fds nil]
+    (range [fd e (.-fds s)]
+      (when (and (!= e nil) (>= fd 0) (>= (conv uint64 fd) (conv uint64 first)) (<= (conv uint64 fd) (conv uint64 last)))
+        (set! fds (append fds fd))))
+    (sort/Ints fds) ; in their order: what a close shows (a pipe's end, a lock) comes as Linux's
+    (range [_ fd fds]
+      (if (!= (bit-and flags 4) 0)
+        (set! (.-cloexec (aget (.-fds s) fd)) true)
+        (.release s fd))))
+  0)
 
 (go/method iovecs "iovecs is import_iovec's look at the cnt struct iovecs at iov before any byte moves: 0, or -errno, and whether any asks for a byte. A length below 0
 EINVAL, a range no program has EFAULT (one iovec's length cut to MAX_RW_COUNT first: import_ubuf).\n" [^{:tag (* Sys)} s ^uint64 iov ^uint64 cnt] :results [^bool some ^int64 e]
