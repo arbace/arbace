@@ -225,6 +225,31 @@ exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant at
 if [ "$st" != timeout ] && [ "$st" -lt 42 ]; then row ok "mutant atom-clobber: caught, its sums wrong (status $st)"; else row bad "mutant atom-clobber: status $st"; fi
 fi
 
+# a_cas's failure (atomics-order-1224, BACKEND-PILOT §31): musl's x86-64 a_cas is lock cmpxchg, a full barrier whether or not it
+# stores, so arm64's natives end a failure with dmb ish as musl's own aarch64 a_cas does. The row reads the natives' items as
+# emitted (exe's natives verb): the instruction first reached from the b.ne of each must be dmb ish; the mutant cas-nobarrier's must not
+if [ -z "$six" ]; then
+# cas_barrier FILE NAME: NAME's first instruction at its b.ne's label, or "none" (no b.ne, no instruction there)
+cas_barrier() {
+  awk -F'\t' -v nm="$2" '$1 == nm { k++; t[k] = $2; a[k] = $3; f[k] = $4 }
+    END { for (i = 1; i <= k; i++) if (t[i] == "br" && f[i] ~ /^\(b\.ne /) l = a[i]
+          for (i = 1; i <= k; i++) if (t[i] == "label" && a[i] == l) { for (j = i + 1; j <= k; j++) if (t[j] == "ins") { print a[j]; exit } }
+          print "none" }' "$1"
+}
+for m in - cas-nobarrier; do
+  o=$w/cas-natives${m#-}.txt
+  # shellcheck disable=SC2046
+  exe_tool natives a_cas,a_cas_p - --isa arm64 $([ "$m" = - ] || echo --mutant "$m") > "$o"
+  for nm in a_cas a_cas_p; do
+    got=$(cas_barrier "$o" "$nm")
+    if [ "$m" = - ]; then
+      if [ "$got" = "(dmb ish)" ]; then row ok "arm64 $nm: a failure ends with dmb ish"; else row bad "arm64 $nm: a failure's first instruction ${got}, not (dmb ish)"; fi
+    elif [ "$got" != "(dmb ish)" ] && [ "$got" != none ]; then row ok "arm64 mutant $m: caught, $nm's failure at ${got}"
+    else row bad "arm64 mutant $m: $nm's failure at ${got}"; fi
+  done
+done
+fi
+
 # arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
 # one part, floats, whose NaNs are arm64's own. ARBACE_EXE_ARM64: another way to run them (on an arm64 host: env; qemu-aarch64),
 # which runs sig, thr, atom and stacks too: under a64i no timer interrupts a read, it has no fork with a memory of its own, and atom's
