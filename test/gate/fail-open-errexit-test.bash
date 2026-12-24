@@ -9,6 +9,7 @@
 #  - test/oracle-records/oracle.bash oracle_make, the packs' record writer (the manifest not written, the pin moved, "packed")
 #  - bin/repr-ocaml floor --record (the floor not written, "recorded"), bin/rv64i-torture unpack (.ok), bin/hsi build_hsi (the
 #    key beside the earlier executable), bin/pyi aot_module_rebuild (the runtime's key beside a print that failed)
+#  - (fail-open-4-1224) bin/repr-scheme check, repr-haskell tree_level, repr-rust mirror, javad source_module, bin/rust-front's verbs
 # No toolchain and no Arbace executable.
 # gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
@@ -158,6 +159,60 @@ $(fn bin/pyi aot_module_rebuild)
 aot_module_rebuild key1 || exit 3
 EOF
 held pyi "pyi aot_module_rebuild: a print that failed writes no runtime.key" "$t/py/aot/mod/runtime.key"
+
+# ---- fail-open-4-1224
+# repr-scheme check: a corpus whose fetch fails is not prepared or judged
+planted scheme <<EOF
+root=$t/scheme sel=()
+corpus_fetch() { return 1; }
+arbace_tool() { : > $t/scheme.judged; }
+unit_names() { :; }
+$(fn bin/repr-scheme check)
+check || exit 3
+EOF
+held scheme "repr-scheme check: a corpus not fetched is not judged" "$t/scheme.judged"
+# repr-haskell tree_level: a record of dumps that does not serve ends the level before the compare
+planted hsd <<EOF
+rh=$t/hsd root=$t/hsd jobs=1 live=
+dump_corpus() { return 1; }
+read_files() { :; }
+tree_jobs() { :; }
+corpus_file() { echo f; }
+arbace_tool() { case "\$*" in *' compare '*) : > $t/hsd.judged ;; esac; }
+$(fn bin/repr-haskell tree_level)
+tree_level c "" || exit 3
+EOF
+held hsd "repr-haskell tree level: dumps that are not there are not compared" "$t/hsd.judged"
+# repr-rust mirror: a copy that fails ends it (else a side holds the originals, and the level compares them with themselves)
+mkdir -p "$t/mi/src" "$t/mi/cand"; : > "$t/mi/files"
+planted mirror <<EOF
+cp() { case "\$*" in *remove-destination*) command cp "\$@" ;; *) return 1 ;; esac; }
+$(fn bin/repr-rust mirror)
+mirror $t/mi/src $t/mi/cand $t/mi/out $t/mi/files || exit 3
+: > $t/mi/used
+EOF
+held mirror "repr-rust mirror: a printed tree not laid over the originals fails" "$t/mi/used"
+# javad source: a module whose classes are not copied whole writes no list
+mkdir -p "$t/jv/v/modules/m/p" "$t/jv/w"; : > "$t/jv/v/modules/m.ok"; : > "$t/jv/v/modules/m/p/A.class"
+planted javad <<EOF
+root=$t/jv
+variant_dir() { echo $t/jv/v; }
+platform_root() { echo $t/jv/pl; }
+javac_exe() { echo true; }
+cp() { case "\$1" in -rl) command mkdir -p "\$3"; return 1 ;; esac; :; }
+decompile() { :; }
+timeof() { echo -; }
+peakof() { echo 0; }
+roots() { :; }
+build_options() { :; }
+javac_script() { :; }
+$(fn bin/javad source_module)
+source_module g g m $t/jv/w || exit 3
+EOF
+held javad "javad source: classes not copied whole give no list" "$t/jv/w/m.list"
+# bin/rust-front, no pipefail: no verb ends with the status of grep
+bad=$(grep -nE '\| *grep .*-v .*;; *(#.*)?$' "$here/bin/rust-front" | grep -v PIPESTATUS | cut -d: -f1 | paste -sd' ')
+[ -z "$bad" ] && ok "rust-front: no verb ends with grep's status" || no "rust-front: lines $bad end a verb with grep's status"
 
 echo "fail-open-errexit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
