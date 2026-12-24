@@ -366,6 +366,7 @@ fixture's `:b2j-differs` states it and b2j's run is judged against it when it mi
 the plain one passing with a request to drop the key: line-numbers, §11). The negative controls: each case's lifted run judged against the next case's loader run
 must fail. Every class is also lifted twice in the one process, the two texts equal: a name taken from the runtime's counter
 (an unknown invokedynamic's `mt` and `cs`, until det-order-1224) would move with whatever was lifted before.
+It runs first in the gate's step `jvmi-b2j` (`--full`).
 
 | case | covers |
 |---|---|
