@@ -456,7 +456,8 @@ case ${1:-} in
     REPR_LLVM_THREADS=${REPR_LLVM_THREADS:-4} arbace_tool -m arbace.repr.llvm verify-list "$work/print.list" "$work/verify-print.tsv" > "$work/verify-print.log"
     awk -F'\t' -v w="$work" 'FILENAME == ARGV[1] { o[$1] = $2; next } FILENAME == ARGV[2] { p[$1] = $2; next }
       NF { f = w "/print/" $1 ".ll"; acc = (getline l < f) >= 0; close(f)
-           if (!acc || p[$1] == "") v = "none"; else v = (o[$1] == p[$1]) ? "same" : "differs"
+           # llvm-verify-1224: a crash of the verifier on either side is its own, never the same verdict
+           if (!acc || p[$1] == "") v = "none"; else if (o[$1] == "crash" || p[$1] == "crash") v = "crash"; else v = (o[$1] == p[$1]) ? "same" : "differs"
            print $1 "\t" v "\t" o[$1] "\t" p[$1] }' "$work/verify-orig.tsv" "$work/verify-print.tsv" "$list" > "$work/verifier.tsv"
     llvm_as=${REPR_LLVM_AS:-/usr/lib/llvm23/bin/llvm-as}
     [ -x "$llvm_as" ] || llvm_as=
@@ -519,7 +520,7 @@ case ${1:-} in
     # a check: every form equal, no judge differing, every file judged same by one of them (review 007's finding 11): the own
     # verdict (the forms and the verifier) in mode own, an object or bitcode judge in record and live
     [ "$nf" -gt 0 ] && [ "$nok" = "$nf" ] && [ "$nf" = "$(grep -c . "$list")" ] && [ "$ctl" = 0 ] || exit 1
-    awk -F'\t' '$2 == "differs" || $2 == "unjudged" { d = 1 } END { exit d }' "$work/verifier.tsv" "$work/objects.tsv" "$work/bitcode.tsv" || exit 1
+    awk -F'\t' '$2 == "differs" || $2 == "unjudged" || $2 == "crash" { d = 1 } END { exit d }' "$work/verifier.tsv" "$work/objects.tsv" "$work/bitcode.tsv" || exit 1
     if [ "$mode" != own ]; then
       judged=$(cat "$work/objects.tsv" "$work/bitcode.tsv" | awk -F'\t' '$2 == "same" { print $1 }' | sort -u | wc -l)
       [ "$judged" = "$nf" ]
@@ -953,7 +954,9 @@ case ${1:-} in
     if [ -n "${REPR_LLVM_KNOWN:-}" ] && [ -f "$REPR_LLVM_KNOWN" ]; then
       nk=$(awk -F'\t' 'NR == FNR { k[$1] = 1; next } $2 == "differs" && ($1 in k)' "$REPR_LLVM_KNOWN" "$work/full.tsv" | wc -l)
     fi
-    echo "verify-check: $sv of $n verdicts as the reference's ($nown by their own verdict, $((n - nown)) opt's, $mode); $sm of $ninv rejections with the reference's message; $nf of $nfo whole stderr equal to opt's${REPR_LLVM_KNOWN:+ ($nk more differ in the known classes)}"
+    # llvm-verify-1224: the modules whose check crashed (verdict crash), the verifier's fault, counted apart
+    ncr=$(awk -F'\t' '$3 == "crash"' "$work/verify.tsv" | wc -l)
+    echo "verify-check: $sv of $n verdicts as the reference's ($nown by their own verdict, $((n - nown)) opt's, $mode); $sm of $ninv rejections with the reference's message; $nf of $nfo whole stderr equal to opt's${REPR_LLVM_KNOWN:+ ($nk more differ in the known classes)}; $ncr crashed (Arbace's verifier's, counted apart, never LLVM's refusal)"
     # the negative controls (GTS81 (a)): ID SUBJECT REFERENCE; the SUBJECT's verify output judged against the REFERENCE's reference
     # (its own verdict, or opt's) by the judge above: the verdict, the message, opt's whole stderr; each must differ somewhere
     ctl=0
