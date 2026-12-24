@@ -2575,6 +2575,18 @@ arbace.cpp.lower lowers it for ci (llvmi's `*ci*`), its node program the same co
   store size's bytes through a frame temporary (the lowering's `store-bytes`), a load wrapped to its width.
 - **A target extension type** is its layout type (the lowering's `target-types-out`), and another data layout is taken when
   the lowering's `layout-neutral?` holds (every aggregate, stride and pointer use laid out alike), else refused as before.
+  Since llvm-silent-1224 it is also refused when the layout is big-endian, has a specification not taken, or has an
+  address space other than 0 that is not 64 bits wide (symbolic ones resolved). Taking a neutral module is Arbace's
+  generosity: lli 23.1.5 refuses every such module ("Can't create a MachineFunction using a Module with a
+  Target-incompatible DataLayout"), and clang 23 replaces the layout with its target's ("overriding the module target
+  triple"); doc/llvm/LOWER.md has the detail.
+  Each such refusal names its reason (`layout-differs`: big-endian, a specification not read, a pointer of N bits in
+  address space N, a type laid out otherwise with its size and alignment beside x86-64's, ...). A module with no data layout
+  is the host's, x86-64's, as lli's JIT has it, though LangRef's default (i64:32) differs; only one whose triple is not
+  x86_64's is refused by name (`missing-layout`; llvm-tri-i686.ll, which lli's interpreter and opt run by i686's, 4).
+  The address spaces (`space-differs`: pointers not 64 bits wide, an index width not 64 under a getelementptr or ptrtoaddr,
+  a symbolic name the layout does not resolve) are asked on both roads whatever the layout, clang's own included
+  (llvm-composed-layout-1224: the composed path had taken them and computed at 64 bits, `gi 4294967301` where llubi gives 5).
 
 **The scan** (scan.ae: `emit-module` over the 562, the base's emitter overlaid, then the tip's): base 536 emitted, 26 refused; tip
 562 emitted. The 536 give the same printed fragment, byte for byte (md5 of each); exactly the 26 differ.
@@ -26699,8 +26711,9 @@ effects, polymorphic variants, 63-bit ints; Python's generators, big ints, `fina
 **The judge.** A program is equal when all its lines are the reference's and it ends. A refusal is only one the product makes by name (`refused: managedc: ...`, an evaluator's own line) and is counted; so is a function left to the crop's
 interpreter (`left`), whose program is judged all the same. Everything else fails the run: a difference, a tool that failed, a road that did not run, a status that is not 0, a line that belongs to no program, a program without a verdict on some road, a road that
 judged none, and a road on which none of the program's own functions ran: then the crop's interpreter is judged against itself, and all is equal. What ran is the evaluator's and the compiled program's own log; JavaScript's compiled program has none, and there it is
-the functions emitted less those jsi counts on its machine. Each road's count of judged programs is printed. `managed-diff judge-test` holds the judge to thirteen sets of outputs written by hand, three that must pass and ten that must fail. It was written after the judge had taken a compiler's failure for a refusal, and
+the functions emitted less those jsi counts on its machine. Each road's count of judged programs is printed. `managed-diff judge-test` holds the judge to sixteen sets of outputs written by hand, four that must pass and twelve that must fail. It was written after the judge had taken a compiler's failure for a refusal, and
 had never reported a difference in Scheme's `(N caught)` lines.
+A Haskell program is taken only when the front end's own line calls it ok (`front-errors`): the front end had written the STG of a module with errors, an unknown name the literal 0, and the judge ran it.
 
 **The committed set.** `test/core/diff/managed/L.EXT` (six or seven programs that between them have every construct of the generator, chosen from seeds 1 to 500, and after them, numbered from 9001, the reductions of the faults found), `L.out` the output, `mutants.txt` the compiler's mutants each set must find.
 `bin/core-kernel managed-diff check [L...]` runs them over every road, with the mutants when asked (`check --mutants`), and fails on a refusal or a function left to an interpreter; it needs no python3.
@@ -37049,7 +37062,7 @@ each by its own rise (emptied, 1,577,592 steps; without bin, 252,458, num.int 25
 | simd | 623 native, 36 entered; 162 steps (core.call 109, core.call-indirect 1, core.return(ret) 35, flat.load 6, flat.store 4, num.conv 2, num.float 5) |
 | exn | 603 native, 41 entered; 185 steps (core.call 132, core.call-indirect 1, core.return(ret) 40, flat.load 8, flat.store 3, flat.store-bits 1) |
 | types | 560 native, 25 entered; 109 steps (core.call 84, core.call-indirect 1, core.return(ret) 24) |
-| atomics | 558 native, 28 entered; 129 steps (core.call 101, core.call-indirect 1, core.return(ret) 27) |
+| atomics | 565 native, 35 entered; 163 steps (core.call 128, core.call-indirect 1, core.return(ret) 34) |
 | diff | 541 native, 9 entered; 51 steps (core.call 30, core.call-indirect 1, core.return(ret) 8, flat.load 8, flat.store 3, flat.store-bits 1) |
 
 Renewed by name at native-wasm-arm64-1224 (arm64, 2026-12-24, one run of `--controls` at 6fa49a6d60), on native-windows-1223's
@@ -37057,6 +37070,11 @@ windows and native-calls-1223's arena: reenter, exn and diff fall in flat.load a
 the accesses); more and deep fall in calls and returns too (deep 726,300 steps to 21, more 1,216 to 263, as amd64's did:
 native-calls' arena of 1<<24 words), and in more's loads and stores; simd rises by num.conv alone, 1 to 2 (162 steps), as amd64's
 line did, accepted by the coordinator. controls, types and atomics hold as recorded. Built as recommended, not ruled by the user.
+atomics renewed --rise by name at core-arm64-lines-1224 (arm64, 2026-12-24, one run of `--controls` at d044864f03): 558 native,
+28 entered, 129 steps to 565, 35 and 163, in calls and returns alone (core.call 101 to 128, core.return(ret) 27 to 34), the
+seven entries more of mach-silent-1224's rows of a wait with no end (§22.17), which renewed amd64's line to the same numbers and
+left arm64's for an arm64 host. The other eight lines held, and wrap-64 fails on arm64 the five rows its control names
+(more#23, 27, 33 to 35), as on amd64.
 
 Before native-calls-1223, wasm-flat-deep ran mostly on the evaluator, but not by gap 2: its deep recursion runs past the native arena of 1<<20 words, and
 each call beyond it goes through Go and back (native-calls-1223 raises the arena to 1<<24, the fixture then 88 steps; it renews

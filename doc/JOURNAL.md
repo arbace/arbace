@@ -3338,3 +3338,36 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **`bin/ci musl key`** in a checkout where musl isn't configured left out the two generated headers and printed a key that no store will ever hold; the Mac took it for a new key of main, and musl was nearly read again, which takes hours. It prepares first now, its words on stderr; case 7 of test/c/musl-lock-test.bash.
 - **`bin/repr-ocaml roundtrip --spec`** (oracle tier) went on with whatever a failed extract of the spec's examples had left. The extract is a function of its own now, which names its failure or a count under the floor; `spec-check` uses the same.
 - **Checked:** musl-lock-test. The two changes read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:17 UTC: Steps that said "not run" and still passed (skips-1224)
+
+- **Read:** all 454 steps of the gate, each command, summary and host, and the scripts they call. None passes in silence; 11 said that something wasn't run and counted as passed all the same; 8 are right by design.
+- **A step this processor can't run is absent, not passed:** core-asm-amd64-meaning, core-asm-arm64-meaning and core-asm-flat-arm64 name their processor in :hosts instead of a `uname` case that printed "not run" and ended 0. The gate's last line counts them, ", K absent here (not run)"; no status and no kept pass changes.
+- **Six programs judged nowhere:** native-exe-sample's arm64 programs that a64i can't run (signals, threads, atomics, stacks) were left out on every host of the gate. A weekly step of an arm64 host, core-native-exe-arm64, runs them. Three of the six and the mutant have passed there; the other three ran out of memory under a 4 GiB limit and are owed to that step (6 GiB).
+- **An empty selection fails by name:** js-run's units made at run time, repr-rust's behaviour, code and interface levels. haskell-run-sample fetches the pinned testsuite as `bin/hsi check` does, where it had left the testsuite's programs out.
+- **Counted, left as it is:** the words of an amd64 host's stage 0 in asm-arm64-decode, the audited run's three steps that say what they put off.
+- **Second pass:** 264 `|| true` and 56 guarded globs in the judges' scripts: the 15 that make a verdict all fail by name when it's missing; one glob took zero for a pass (js-run's, cured).
+- **Checked:** the plans of the three tiers, audited-test, crops-test, costs-test, arm64-host-test, each cure's control failing before it. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:17 UTC: arm64's native floor of the atomics' script (core-arm64-lines-1224)
+
+- mach-silent-1224 gave wasm-flat-atomics.wast seven more entries (a wait nobody can end) and renewed amd64's line; arm64's waited for an arm64 host. One run of `bin/core-kernel wasm-flat --controls` there: 276 verdicts each by the evaluator and natively, as recorded; the line goes from 558 native, 28 entered, 129 steps to 565, 35 and 163, amd64's numbers, by name with --rise. The other eight lines held, and every planted fault. wrap-64 fails its five named rows on arm64 as on amd64.
+- Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:23 UTC: LLVM modules read by x86-64's data layout whatever they said (llvm-silent-1224, llvm-composed-layout-1224)
+
+- **The data layout is read whole, on both roads** (the direct emission and the composed lowering): a specification lower didn't know was skipped, so a big-endian module, an aggregate's alignment, a symbolic address space and all but the first `target datalayout` ran by x86-64's layout and printed wrong values (1, 1, 1 and 8 where the pinned opt folds 0, 8, 0 and 4). Such a module is refused now, each refusal with its reason; a layout that changes nothing for the module is taken.
+- **A module without a data layout** runs by the host's, as lli's JIT does; one whose triple isn't x86_64's is refused by name.
+- **Address spaces on the composed road:** one whose pointers or indices aren't 64 bits wide was refused by the direct road alone; the composed one computed at 64 bits (4294967301 where llubi 23.1.5 gives 5). One function, space-differs, asks for both.
+- **Also silent before:** a variadic argument marked signext was zero-extended (`%d` of an i8 -1 printed 255); prefix and prologue data were dropped; an operand bundle that changes the call (kcfi, ptrauth, clang.arc.attachedcall, …) was ignored; a shuffle lane given in hex was taken as 0. The first is cured, hex integers are read, the others are refused by name.
+- **Read by non-authors on the Mac:** the first five commits by one, the last by another, who swept space-differs over the 123 in-tree modules with a data layout and 20 of rustc's: none of clang's own that names no such address space is refused, 10 are, as they should be, one of rustc's failed to read for another reason.
+- **Checked there:** `llvm-direct --only` with all its fixtures, 244 ok, none failing, at 61572c13c9; the last commit's fixtures, controls and words on both roads. The corpora whole are owed to the final proofs. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:26 UTC: A Haskell module with errors makes no program; OCaml has one empty array (managed-left-1224)
+
+- **Haskell, silent before:** `import Text.Read (readMaybe)` names a module the recorded interfaces lack. The renamer counted the missing interface and nobody printed it, tostg wrote the unknown name as the literal 0, and managed-diff ran the program. Every error of the renamer stops the module by name now (an ambiguous name took the first of two before), a module with a type error or with something tostg has no rule for gives no STG, and managed-diff takes only what the front end calls ok (doc/haskell/FRONTEND-SURVEY.md, the last section).
+- **The reader's finding:** the first version refused legal programs, since a definition's name was looked up as a use, so that `lookup x = x` was ambiguous with Prelude's. Declared names are looked up in the module itself now (definitions, signatures, fixities, pragmas, fields; an instance's in its class), and a typed hole is an expression's variable alone. 53 small modules were given to GHC 9.14.1 too: agreement but for five, each named in the survey (three illegal ones taken, two legal ones refused by name).
+- `bin/hsi check` wasn't exposed to the literal 0, only to the ambiguous name: it scans the imports and runs only programs whose line says ok. All 65 committed programs of the front end's samples are taken.
+- **Open:** 128 of base's 241 modules have no recorded interface, and only GHC can record them: a question for the user.
+- **OCaml:** `[||] == [||]` was false where ocamlc 5.5.0 says true. Every empty array is Atom(0) now, in oi (and so in the core) and in the crop's Java runtime, where three primitives were checked by hand and no program was run.
+- **Checked:** managed-diff's host rows and judge-test, `bin/oi test`, the compile check (972 classes, 0 failed). Owed to the final proofs: run-check with its new row OwnNames.hs (its answer GHC's), `bin/hsi check --front native`, OCaml's corpora on both levels. Built as recommended, not ruled by the user.
