@@ -202,4 +202,9 @@ mod kinds {
     fn r9<'a>() -> Box<dyn Fn(&'a u8)> { Box::new(ml) }
     fn s1<T>() -> Box<dyn Tk> { let f = |x: T| { mk::<T>() }; Box::new([f, f]) }
 }
+mod opaque_dropped {
+    fn pipe<'a>(v: &'a [String]) -> impl Iterator<Item = &'a str> + 'a { v.iter().map(String::as_str).skip_while(|s| s.is_empty()).take_while(|s| s.len() < 9) }
+    fn o1() -> usize { let v = vec![String::from("a")]; let mut p = pipe(&v).peekable(); let n = p.peek().map_or(0, |s| s.len()); n + p.count() }
+    fn o2(v: &[String]) -> Vec<&str> { let mut a = Some(Box::new(pipe(v))); let b = pipe(v).chain(a.take().unwrap()); b.fuse().collect() }
+}
 fn main() {}
