@@ -775,7 +775,9 @@
               (recur ts))
             (= (.-ch t) :PRAGMA-NOW) (do (if outer (macro-pragma! c t s) (.add w t)) (recur ts))
             (= (.-ch t) :PRAGMA-MARK) (do (when outer (push-operator! c [:control (pragma-line c t s) :operator])) (.add w t) (recur ts))
-            (= s "_Pragma") (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
+            ;; (in a directive an identifier as any other, gcc.dg/cpp/_Pragma1.c: its control line pushed over the #if's own entry had the
+            ;; #if evaluated for ever)
+            (and (= s "_Pragma") (not eval) (not (user-macro? c s))) (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
             (and hs (contains? hs s)) (when (= (ret) ::more) (recur ts))
             :else
             (let [m (macro c t s)]
@@ -1361,6 +1363,10 @@
 
 (defn- ushl ^long [^long x ^long y] (if (or (neg? y) (>= y 64)) 0 (bit-shift-left x y)))
 (defn- sshr ^long [^long x ^long y] (if (or (neg? y) (>= y 64)) (if (neg? x) -1 0) (bit-shift-right x y)))
+(defn- signed-count
+  "A shift by the signed count `y`: a negative one shifts the other way (libcpp's num_binary_op: `4 >> -1` is 8)."
+  ^long [there back ^long x ^long y]
+  (long (if (neg? y) (back x (unchecked-negate y)) (there x y))))
 (defn- ushr ^long [^long x ^long y] (if (or (neg? y) (>= y 64)) 0 (unsigned-bit-shift-right x y)))
 
 (declare expression conditional-expression)
@@ -1410,20 +1416,31 @@
                                (if (and (< i (count s)) (< i 4) (<= 48 (int (.charAt s i)) 55))
                                  (recur (inc i) (bit-or (bit-shift-left v 3) (- (int (.charAt s i)) 48)) (inc n))
                                  [(- v) n]))))))))
-        [r byte?] (cond
-                    (= (count s) 1) [(long (int (.charAt s 0))) byte?]
-                    (and (pos? (count s)) (= (.charAt s 0) \\))
-                    (let [[r n] (decode-esc s)
-                          r (long r)]
-                      (when (not= (long n) (count s)) (eh c (str (pos-str t) ": invalid character constant")))
-                      [(if (neg? r) (- r) r)
-                       (and byte? (not (and (> (count s) 1) (#{\u \U} (.charAt s 1)))))])
-                    :else
-                    (let [bs (.getBytes ^String s "ISO-8859-1")
-                          [r n] (lex/decode-rune bs 0 (alength bs))]
-                      (when (not= (long n) (count s)) (eh c (str (pos-str t) ": invalid character constant")))
-                      [(long r) false]))]
-    (if (and byte? (not u8?) (>= r 0x80) (<= r 0xff)) (long (unchecked-byte r)) r)))
+        ;; the characters' values (libcpp's narrow_str_to_charconst and wide_str_to_charconst): a narrow constant's bytes, a wide
+        ;; one's characters; several in a narrow one make an int, the last four counting (`'ab'` is 24930), in a wide one the last is it
+        ;; (a warning each; both were an error and 0)
+        bs (.getBytes ^String s "ISO-8859-1")
+        units (loop [i 0 out []]
+                (cond
+                  (>= i (count s)) out
+                  (= (.charAt s (int i)) \\)
+                  (let [[r n] (decode-esc (subs s i)) r (long r)]
+                    (recur (+ i (long n))
+                           (cond long? (conj out (if (neg? r) (- r) r))
+                                 (or (neg? r) (not (#{\u \U} (get s (inc i))))) (conj out (bit-and (if (neg? r) (- r) r) 0xff))
+                                 :else (into out (map #(bit-and (long %) 0xff)) (.getBytes (String. (Character/toChars (int r))) "UTF-8")))))
+                  long? (let [[r n] (lex/decode-rune bs i (alength bs))] (recur (+ i (max 1 (long n))) (conj out (long r))))
+                  :else (recur (inc i) (conj out (bit-and (long (aget bs i)) 0xff)))))
+        n (count units)
+        err (fn [m] (eh c (str (pos-str t) ": " m)))]
+    (cond
+      (zero? n) (do (err "empty character constant") 0)
+      long? (let [v (long (peek units))] (if (and (> v 0xffff) (.startsWith ^String (.-src t) "u")) (+ 0xdc00 (bit-and (- v 0x10000) 0x3ff)) v))
+      u8? (do (when (> n 1)
+                (err (if (some #(>= (long %) 0x80) units) "character not encodable in a single code unit" "multi-character literal cannot have an encoding prefix")))
+              (peek units))
+      (= n 1) (long (unchecked-byte (long (units 0))))
+      :else (long (unchecked-int (reduce (fn [a b] (bit-or (bit-shift-left (bit-and (long a) 0xffffffff) 8) (long b))) 0 units))))))
 
 (defn- int-const
   "cpp.intConst: a pp-number's value, Long or UVal; Arbace: C23's binary constants, digit
@@ -1438,25 +1455,28 @@
         (int-const c (Tok. (.-ch t) pre (.-sep t) (.-pf t) (.-po t) (.-m t) (.-hs t))))
   (let [s0 (src t)
         s1 (.replace s0 "'" "")                           ; Arbace: digit separators (C23 6.4.4.1)
-        s (str/replace s1 #"(?i)(u?wb|wbu)$" "")        ; Arbace: _BitInt's suffixes
-        wb (not= s s1)
-        s (str/replace s #"[uUlL]+$" "")
-        suffix (.toLowerCase ^String (subs s1 (count s)))
-        parse (fn [^String digits ^long radix]
-                (try (Long/parseUnsignedLong digits radix)
-                     (catch Exception _ (eh c (str (pos-str t) ": strconv.ParseUint: parsing \"" digits "\": invalid syntax")) nil)))
-        n (cond
-            (or (.startsWith s "0x") (.startsWith s "0X")) (parse (subs s 2) 16)
-            (or (.startsWith s "0b") (.startsWith s "0B")) (parse (subs s 2) 2) ; Arbace: C23 6.4.4.1
-            (or (.startsWith s "0o") (.startsWith s "0O")) (parse (subs s 2) 8) ; Arbace: C2y's 0o prefix
-            (.startsWith s "0") (parse s 8)
-            :else (parse s 10))]
+        [_ pre digits rest] (or (re-matches #"(0[xX])([0-9a-fA-F]+)(.*)" s1) (re-matches #"(0[bB])([01][0-9]*)(.*)" s1) ; C23's binary ones
+                                (re-matches #"(0[oO])([0-9]+)(.*)" s1) (re-matches #"(0?)([0-9]*)(.*)" s1))       ; C2y's 0o prefix
+        radix (case pre ("0x" "0X") 16 ("0b" "0B") 2 "" 10 8)
+        digits (if (= digits "") "0" digits)
+        bad (when (< radix 10) (let [d (reduce max 0 (map #(Character/digit ^char % 10) digits))] (when (>= (long d) radix) d))) ; (the greatest)
+        fail (fn [m] (eh c (str (pos-str t) ": " m)) 0)]
+    ;; libcpp's cpp_classify_number and cpp_interpret_integer: their errors in their words (they were Go's strconv's, and a constant
+    ;; beyond 64 bits an error: libcpp warns and keeps its low 64)
     (cond
-      (nil? n) 0
-      wb (if (.contains suffix "u") (UVal. n) n)
-      (#{"" "l" "ll"} suffix) (if (neg? (long n)) (UVal. n) n)
-      (#{"llu" "lu" "u" "ul" "ull"} suffix) (UVal. n)
-      :else (do (eh c (str (pos-str t) ": invalid integer suffix")) 0)))))
+      (and (not= radix 16) (re-find #"^[.eE]" rest))
+      (fail (cond (= radix 2) "invalid prefix '0b' for floating constant"
+                  (re-matches #"(?:\.[0-9]*)?[eE](?:[+-])?(?:[^0-9].*)?" rest) "exponent has no digits"
+                  :else "floating constant in preprocessor expression"))
+      (and (= radix 16) (re-find #"^[.pP]" rest))
+      (fail (if (re-find #"[pP]" rest) "floating constant in preprocessor expression" "hexadecimal floating constants require an exponent"))
+      bad (fail (str "invalid digit '" bad "' in " (if (= radix 2) "binary" "octal") " constant"))
+      (re-matches #"(?:[uU]?(?:[iIjJ])|[iIjJ][uU]?)" rest) (fail "imaginary number in preprocessor expression")
+      (not (re-matches #"|[uU]|[lL]|ll|LL|[uU](?:[lL]|ll|LL|wb|WB)|(?:[lL]|ll|LL|wb|WB)[uU]|wb|WB" rest))
+      (fail (str "invalid suffix '" rest "' on integer constant"))
+      :else
+      (let [n (.longValue (java.math.BigInteger. ^String (str digits) (int radix)))]
+        (if (or (neg? n) (re-find #"[uU]" rest)) (UVal. n) n))))))
 
 (defn- has-include?
   "cpp.hasInclude: whether #include (or #include_next, `next`) would find `raw`."
@@ -1648,16 +1668,16 @@
                       ;; an unsigned right operand had made a signed left one unsigned, `(-8 >> 1u) < 0` false)
                       (if (and eval (typed? lhs) (typed? rhs))
                         (cond
-                          (and (not (u? lhs)) (not (u? rhs))) (ushl (long lhs) (long rhs))
+                          (and (not (u? lhs)) (not (u? rhs))) (signed-count ushl sshr (long lhs) (long rhs))
                           (not (u? lhs)) (ushl (long lhs) (uv rhs))
-                          :else (UVal. (ushl (uv lhs) (uv rhs))))
+                          :else (UVal. (if (u? rhs) (ushl (uv lhs) (uv rhs)) (signed-count ushl ushr (uv lhs) (long rhs)))))
                         lhs))
                :RSH (fn [lhs rhs eval _]
                       (if (and eval (typed? lhs) (typed? rhs))
                         (cond
-                          (and (not (u? lhs)) (not (u? rhs))) (sshr (long lhs) (long rhs))
+                          (and (not (u? lhs)) (not (u? rhs))) (signed-count sshr ushl (long lhs) (long rhs))
                           (not (u? lhs)) (sshr (long lhs) (uv rhs))
-                          :else (UVal. (ushr (uv lhs) (uv rhs))))
+                          :else (UVal. (if (u? rhs) (ushr (uv lhs) (uv rhs)) (signed-count ushr ushl (uv lhs) (long rhs)))))
                         lhs))}))
 
 (defn- rel [fs fu] (fn [lhs rhs eval _] (relop eval lhs rhs fs fu)))
@@ -1707,7 +1727,7 @@
     (if (= (rune-of s) \?)
       (do (ts-shift s)
           (let [nz (is-non-zero? e)
-                e2 (conditional-expression c s (and eval nz))
+                ^Object e2 (expression c s (and eval nz)) ; (C 6.5.16: the middle operand is an expression, a comma's too)
                 t (token s)]
             (if-not (= (ch t) \:)
               (do (eh c (str (pos-str t) ": expected ':'")) e)
