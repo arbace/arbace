@@ -4246,8 +4246,39 @@
         [(str "__builtin_" f) (vec (butlast args)) [p (if (= f "memset") chk/t-int p) chk/t-ulong]]))))
 (declare call-node*)
 
+(declare int-value)
+
+;; volatile-turn, a planted fault (CI_FAULT ci's, CGO_FAULT and C2R_FAULT the core's roads'): volatile-late? false
+(def ^:private volatile-turn-fault? (boolean (some #(= "volatile-turn" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+
+(defn- volatile-read?
+  "Whether the argument x is a whole volatile aggregate a call reads: named, or what a comma, a constant condition or a statement
+  expression of one statement leaves (copied-aggregate?'s walk)."
+  [x]
+  (case (when (seq? x) (first x))
+    comma (recur (last x))
+    c/expr (recur (second x))
+    stmt-expr (and (= 2 (count x)) (recur (second x)))
+    ? (let [c (int-value (second x))] (and c (= 4 (count x)) (recur (nth x (if (zero? c) 3 2)))))
+    (and (names-volatile? x) (= :m (kind (unq (:t (ex-res x))))))))
+
+(defn- volatile-late?
+  "Whether a volatile structure stands to the right of an argument with an effect: gcc evaluates the arguments right to left and reads
+  a structure at the call, after them all. Fault volatile-turn: read in its own turn."
+  [args]
+  (and (not volatile-turn-fault?)
+       (loop [xs (seq args) fx false]
+         (cond (nil? xs) false
+               (and fx (volatile-read? (first xs))) true
+               :else (recur (next xs) (or fx (and (effects? (first xs)) (not (names-volatile? (first xs))))))))))
+
 (defn call-node [f h args r]
-  (let [split *split-call*] (binding [*split-call* nil] (call-node* f h args r split))))
+  (let [split *split-call*]
+    (binding [*split-call* nil]
+      (if (and (nil? split) (volatile-late? args))
+        ;; its callee and arguments held, as store-split holds them, the volatile ones their address alone
+        (let [k (volatile! nil) v (call-node* f h args r k)] (if (seq @k) (assoc v :n (list 'seq @k (:n v))) v))
+        (call-node* f h args r split)))))
 
 (defn- call-node* [f h args r split]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))

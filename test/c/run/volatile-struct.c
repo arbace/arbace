@@ -73,4 +73,28 @@ static void held(void) {
   R(a[1], f0(), a[PF()] = (V(), F).v[1] + 1);
   R(a[1], f0(), a[PF()] = (F2 = F).v[1]);
 }
-int main(void) { g(); held(); return 0; }
+/* a volatile structure to the right of an argument with an effect: read at the call, after it (c-volatile-struct-1224's reading) */
+static int W(void) { strcat(tr, "W"); VS.x += 1; T.x += 1; return VS.x; }
+static int r2(int i, struct s p) { strcat(tr, "r"); return i * 100 + p.x; }
+static int r3(struct s p, int i, struct s q) { return p.x * 100 + q.x + i; }
+static int r4(int i, struct s p, struct s q) { return p.x * 100 + q.x + i; }
+static struct s rs(int i, struct s p) { p.y = i; return p; }
+static int (*fr)(int, struct s) = r2;
+static void turn(void) {
+  VS.x = T.x = 1; V2.x = 5;
+  R(a[1], a[1] = r2(W(), VS));
+  R(a[1], a[1] = r2(W(), T));
+  R(a[1], a[1] = r2(W(), *vp));
+  R(a[1], a[1] = r2(VS.x++, VS));
+  R(a[1], a[1] = r3(VS, W(), VS));
+  R(a[1], a[1] = r4(W(), VS, VS));
+  R(a[1], a[1] = r4(W(), T, VS));
+  R(a[1], a[1] = r2(W(), (V(), VS)));
+  R(a[1], a[1] = r2(W(), 1 ? VS : T));
+  R(a[1], a[1] = fr(W(), VS));
+  R(a[1], a[1] = rs(W(), VS).x);
+  R(a[1], a[1] = r2(W(), V2) + r2(W(), VS));
+  R(a[1], a[1] = r2(W(), VS = T));
+  R(a[1], a[W() & 1] = r2(W(), VS); a[1] += a[0]);
+}
+int main(void) { g(); held(); turn(); return 0; }
