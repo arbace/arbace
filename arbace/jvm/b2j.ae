@@ -21,6 +21,7 @@
             [arbace.jvm.b2j.types :as t]
             [arbace.jvm.b2j.code :as code]
             [arbace.jvm.b2j.klass :as klass]
+            [arbace.jvm.b2j.link :as link]
             [arbace.jvm.b2j.attrs :as attrs]
             [arbace.jvm.b2j.rt]
             [arbace.jvm.run :as run])
@@ -219,6 +220,33 @@
      :why "a sealed class, which this executable's runtime cannot record (its Class.isSealed would answer false): owed at a build"}
     r))
 
+(defn- hide-gained!
+  "Reflection of class k as its class file has it (info, lift-class's): the methods b2j gave the class (:gained) for dispatch
+  alone, as an inherited default is (arbace.classes.interp/publish-members!), and a method under another name in the forms
+  (:renamed) listed under its own."
+  [^arbace.lang.Compiler$CF$Klass k {:keys [gained renamed]} ks]
+  (when (and (or (seq gained) (seq renamed)) (not (link/ctl? "b2j-gained")))
+    (let [copy (fn [^arbace.lang.Compiler$CF$Meth m nm bit]
+                 (let [^arbace.lang.Compiler$CF$Meth d (#'interp/dispatch-only m)
+                       r (arbace.lang.Compiler$CF$Meth. (.-k m) nm (.-desc m) (int (bit-or (.-flags m) bit)))]
+                   (set! (.-params r) (.-params d)) (set! (.-retClass r) (.-retClass d)) (set! (.-self r) (.-self d))
+                   (set! (.-ptypes r) (.-ptypes d)) (set! (.-pslots r) (.-pslots d)) (set! (.-ret r) (.-ret d))
+                   (set! (.-builder r) (.-builder d))
+                   r))
+          swap (fn [key ^arbace.lang.Compiler$CF$Meth m]
+                 (.put (.-methods k) key m)
+                 (when (contains? (.-vtable k) key) (.put (.-vtable k) key m)))]
+      (doseq [[nm desc] (concat gained (keys renamed))
+              :let [key (str nm desc) m (.get (.-methods k) key)]
+              :when m]
+        (swap key (copy m nm 0x40000000))
+        ;; under a key no call names
+        (when-let [own (get renamed [nm desc])] (.put (.-methods k) (str "b2j$own " own desc) (copy m own 0))))
+      (binding [env/*compile-set* (atom (:compile-set (.-info k)))
+                interp/*klasses* (merge (:klasses (.-info k)) ks)]
+        (.clearMembers (interp/host) k)
+        (interp/publish! k)))))
+
 (defn define-lifted
   "Defines lifted classes (lift-closure's, no refusal among them) in the Java forms' interpreter as one compilation:
   {internal-name Class}."
@@ -246,6 +274,8 @@
     (let [reg @interp/registry
           host (interp/host)
           classes (into {} (for [n (keys lifted) :let [k (get reg n)] :when k] [n (.-cls ^arbace.lang.Compiler$CF$Klass k)]))]
+      (doseq [[n {:keys [info]}] lifted :let [k (get reg n)] :when k]
+        (hide-gained! k info (select-keys reg (keys lifted))))
       ;; enum classes (javac's shape lifted as a class of Enum): Class.isEnum and Enum.valueOf's constants
       (doseq [[n {:keys [info]}] lifted
               :when (:enum? info)

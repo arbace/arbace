@@ -70,6 +70,7 @@
         static? (has? access 0x0008)
         varargs? (has? access 0x0080)
         meta (flag-meta access method-bits)
+        mname (code/method-name (:own ctx) name desc)
         {:keys [body params]}
         (cond
           code (try (code/lift-body m code ctx)
@@ -84,7 +85,7 @@
     (case name
       "<init>" (concat ['constructor] opts [(with-meta params meta)] (when body [body]))
       "<clinit>" (when body (list 'static-initializer body))
-      (concat ['method (with-meta (symbol (t/member-name name)) meta)] opts
+      (concat ['method (with-meta (symbol (t/member-name mname)) meta)] opts
               [(with-meta params {:tag (t/desc-sym rd)})]
               (when body [body])))))
 
@@ -95,10 +96,16 @@
   (let [[ps rd] (t/method-desc desc)
         as (vec (map-indexed (fn [i d] (with-meta (symbol (str "a" i)) {:tag (t/desc-sym d)})) ps))
         end (fn [x] (if (= rd "V") (list 'do x '(return)) (list 'return x)))
-        body (if (= :one (first what))
-               (let [h (second what)]
-                 (when-not (some #{h} interfaces)
-                   (refuse :defaults "method " name desc " is " h "'s, no direct superinterface's, where a superclass has none"))
+        body (case (first what)
+               :refused (refuse :selection "method " name desc " of an interface, where a superclass's package-private one has the name")
+               :forward (end (list* (with-meta (symbol (str "." (second what))) {:param-tags (mapv t/desc-sym ps)}) 'this as))
+               :one
+               ;; by the direct superinterface that is its holder or has it from there (K2 extends K: K2.super.m() is K's)
+               (let [h (or (some (fn [i] (when (or (= i (second what))
+                                                       (and (not (link/ctl? "b2j-default-through"))
+                                                            (= [:one (second what)] (link/default-method code/look i name desc)))) i))
+                                 interfaces)
+                           (refuse :defaults "method " name desc " is " (second what) "'s, of no direct superinterface, where a superclass has none"))]
                  (end (list* (with-meta (symbol (str "." (t/member-name name))) {:param-tags (mapv t/desc-sym ps)})
                              (symbol (str (t/class-sym h)) "super") as)))
                (list 'do (code/rt-link this what)
@@ -202,9 +209,13 @@
               (when-let [[k h] (some (fn [[_ h :as e]] (when (and (:copy h) (not (:form h))) e)) (sort-by (comp :name val) @helpers))]
                 (let [f (copy h)] (swap! helpers assoc-in [k :form] f))
                 (recur))))
-        members (concat members (map :form (sort-by :name (vals @helpers)))
-                        (when-not *decl-only* (mapv #(overpass this interfaces %) (link/overpasses code/look this))))]
-    {:info (assoc info :enum? enum?)
+        gained (vec (link/overpasses code/look this))
+        members (concat members (map :form (sort-by :name (vals @helpers))) (when-not *decl-only* (mapv #(overpass this interfaces %) gained)))]
+    {:info (assoc info :enum? enum?
+                  ;; what reflection does not see: the methods the class gained, and the names the forms gave its own
+                  :gained (into (set (for [[k h] @helpers] [(:name h) (peek k)])) (for [[nm d] gained] [(t/member-name nm) d]))
+                  :renamed (into {} (for [[_ {:keys [name desc]}] methods :let [n (code/method-name this name desc)] :when (not= n name)]
+                                      [[n desc] name])))
      :form (concat ['defclass (with-meta (t/class-sym this) meta)]
                    (when record? [comps])
                    opts

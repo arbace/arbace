@@ -14,6 +14,8 @@
 ;;   b2j's run is judged against when it misses the plain expectation (jv-loader-1220: line-numbers, a frame's line unavailable
 ;;   to the lifted forms; a run that meets the plain one passes, asking to drop the key);
 ;; - the negative controls: each case's lifted run judged against the next case's loader run (where the two differ) must fail;
+;; - the mutants: a fixture's run with a rule of b2j's switched off (ARBACE_CORE_CONTROL, arbace.jvm.b2j.link/ctl?) must fail
+;;   against its expectation and show the wrong answer the mutant names;
 ;; - every class lifted twice, in one process: the two texts equal (det-order-1224: an invokedynamic's two locals were named by the
 ;;   runtime's counter, so the text moved with what had been lifted before).
 ;;
@@ -63,9 +65,21 @@
 
 (defn- first-line [^String s] (let [l (first (str/split-lines s))] (when-not (str/blank? l) l)))
 
+(def mutants
+  "{CONTROL [FIXTURE TEXT]}: with CONTROL in ARBACE_CORE_CONTROL b2j lacks one rule of doc/jvm/B2J.md §7 (\"What does not link\"),
+  and FIXTURE's run shows TEXT (jvm-b2j-link-1224)."
+  {"b2j-class-access" ["link-site" "cast to hidden=ClassCastException: "]
+   "b2j-member-access" ["link-errors" "No accessible method pk in o.A"]
+   "b2j-metafactory" ["link-site" "ref static of a hidden superclass=Hs.hs"]
+   "b2j-overpass" ["link-site" "two defaults, by an interface=Ia.dm"]
+   "b2j-default-through" ["inherited-default" "of no direct superinterface"]
+   "b2j-gained" ["link-site" "declared by two defaults=[own, dm]"]
+   "b2j-lines" ["package-lines" "class b.B by A: B.pk 2 B.q"]})
+
 (defn run-one
-  "A run of main from class path cp: way :loader (arbace.jvm.run) or :b2j. {:status :stdout :stderr :seconds}."
-  [way cp main tag]
+  "A run of main from class path cp: way :loader (arbace.jvm.run) or :b2j, under control ctl when given. {:status :stdout :stderr
+  :seconds}."
+  [way cp main tag & [ctl]]
   (let [o (java.io.File. (str tag "." (name way) ".out"))
         e (java.io.File. (str tag "." (name way) ".err"))
         argv (case way
@@ -74,6 +88,7 @@
         pb (ProcessBuilder. ^java.util.List argv)
         env (.environment pb)
         t0 (System/nanoTime)]
+    (if ctl (.put env "ARBACE_CORE_CONTROL" ctl) (.remove env "ARBACE_CORE_CONTROL"))
     (when-not (.get env "ARBACE_PATH") (.put env "ARBACE_PATH" (System/getProperty "user.dir")))
     (.redirectOutput pb o)
     (.redirectError pb e)
@@ -177,12 +192,14 @@
         fixtures (when (.isDirectory (java.io.File. ^String fixture-dir)) (pick (names-in fixture-dir)))
         expected (when (seq fixtures) (read-string (slurp (str fixture-dir "/expected.edn"))))
         mains (into {} (for [nm cases] [nm (class-name (first (class-forms case-dir nm)))]))
+        muts (for [[ctl [nm text]] (sort mutants) :when (some #{nm} fixtures)] [ctl nm text])
         runs (parallel (concat (for [nm cases w [:loader :b2j]] [:case nm w])
-                               (for [nm fixtures] [:fixture nm :b2j]))
-                       (fn [[k nm w]]
+                               (for [nm fixtures] [:fixture nm :b2j])
+                               (for [[ctl nm] muts] [:fixture nm :b2j ctl]))
+                       (fn [[k nm w ctl]]
                          (let [cp (str dir "/" (if (= k :case) "cases" "fixtures") "/" nm)
                                main (if (= k :case) (mains nm) (get-in expected [(symbol nm) :main]))]
-                           (run-one w cp main (str dir "/" (name k) "-" nm)))))
+                           (run-one w cp main (str dir "/" (name k) "-" nm (when ctl (str "-" ctl))) ctl))))
         jvms (into {} (for [nm cases :let [f (java.io.File. (str case-dir "/" nm ".jvms.edn"))] :when (.exists f)]
                         [nm (merge {:status 0 :stdout "" :stderr ""} (read-string (slurp f)))]))
         rc (fn [nm w] (if (and (= w :loader) (jvms nm)) (jvms nm) (runs [:case nm w])))
@@ -193,6 +210,15 @@
                                    (select-keys (rc b :loader) [:status :stdout :stderr]))]
                    [a b (judge-both (rc b :loader) (rc a :b2j))])
         bad-controls (filter #(nil? (nth % 2)) controls)
+        ;; a mutant's run fails by the text it names, which the plain run does not show
+        shows? (fn [r text] (str/includes? (str (:stdout r) (:stderr r)) text))
+        bad-mutants (for [[ctl nm text] muts
+                          :let [r (runs [:fixture nm :b2j ctl])
+                                why (cond (not= :fail (first (judge-fixture (expected (symbol nm)) r))) "does not fail"
+                                          (not (shows? r text)) (str "fails without " (pr-str text) ": " (pr-str (first-line (:stderr r))))
+                                          (shows? (runs [:fixture nm :b2j]) text) (str "the plain run shows " (pr-str text) " too"))]
+                          :when why]
+                      [ctl nm why])
         case-fails (filter second case-vs)
         fix-fails (filter #(= :fail (first (second %))) fix-vs)
         refused (filter #(= :refused (first (second %))) fix-vs)
@@ -209,12 +235,14 @@
     (doseq [[nm [k why]] fix-vs]
       (println (case k :pass "pass" :refused "REFUSED" :pending "PENDING" :fail "FAIL") "fixture" nm (if why (str "- " why) "")))
     (doseq [[a b] bad-controls] (println "FAIL control:" a "lifted, judged against" b "'s loader run, passes"))
+    (doseq [[ctl nm why] bad-mutants] (println "FAIL mutant" ctl "on" nm "-" why))
     (println (if (seq moved) (str "FAIL lifted twice, two texts: " (str/join ", " moved)) "pass every class lifted twice: one text"))
     (println (str (- (count case-vs) (count case-fails)) " of " (count case-vs) " cases pass both ways; "
                   (- (count fix-vs) (count fix-fails) (count refused) (count pending)) " of " (count fix-vs) " fixtures pass, " (count pending) " pending, "
                   (count refused) " refused (classed), " (count fix-fails) " fail; "
-                  (- (count controls) (count bad-controls)) " of " (count controls) " controls fail as they must"))
-    (System/exit (if (or (seq case-fails) (seq fix-fails) (seq bad-controls) (seq moved) (and (seq cases) (empty? controls) (> (count cases) 1))) 1 0))))
+                  (- (count controls) (count bad-controls)) " of " (count controls) " controls and "
+                  (- (count muts) (count bad-mutants)) " of " (count muts) " mutants fail as they must"))
+    (System/exit (if (or (seq case-fails) (seq fix-fails) (seq bad-controls) (seq bad-mutants) (seq moved) (and (seq cases) (empty? controls) (> (count cases) 1))) 1 0))))
 
 (let [[verb dir & more] *command-line-args*]
   (case verb

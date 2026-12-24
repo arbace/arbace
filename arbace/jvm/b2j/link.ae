@@ -20,6 +20,11 @@
   (:require [arbace.string :as str]
             [arbace.jvm.b2j.types :as t]))
 
+(defn ctl?
+  "Whether negative control n runs (doc/core/SPEC.md §49's table; core.jvm-eval)."
+  [n]
+  (= n (System/getenv "ARBACE_CORE_CONTROL")))
+
 (defn- has? [flags bit] (pos? (bit-and (long (or flags 0)) (long bit))))
 
 (defn dotted ^String [^String n] (str/replace n "/" "."))
@@ -89,7 +94,7 @@
   "Whether class me may name class n (one not known: yes, its own failure comes first)."
   [look me n]
   (let [v (look n)]
-    (or (nil? v) (= n me) (has? (:access v) 1) (= (package me) (package n)))))
+    (or (nil? v) (= n me) (has? (:access v) 1) (= (package me) (package n)) (ctl? "b2j-class-access"))))
 
 (defn class-fault
   "The IllegalAccessError of class me naming class n (internal; an array's its element), or nil."
@@ -113,6 +118,7 @@
   (cond (or (= me holder) (has? fl 1)) true
         (has? fl 2) (= (host look me) (host look holder))
         (= (package me) (package holder)) true
+        (ctl? "b2j-member-access") true
         :else (and (has? fl 4) (not (:itf (look me))) (below? look me holder)
                    (or (has? fl 8) (= c holder) (below? look me c) (below? look c me)))))
 
@@ -225,14 +231,91 @@
         (let [[h f :as hit] ((:world v) :method name desc)] (when (and hit (not (has? f 0x000A)) (not (:itf (look h)))) hit))
         (let [f ((:method v) name desc)] (if (and f (not (has? f 0x000A))) [n f] (recur (:super v))))))))
 
+;; the method a call runs, chosen by the receiver's class (JVMS 5.4.5, 5.4.6), where the forms choose by name and descriptor
+;; alone: a package-private method is overridden in its package only, and an interface's method that a class has no public
+;; one of is out of reach through the interface (6.5 invokeinterface). Such a method has another name in the forms, the class's
+;; own by reflection (arbace.jvm.b2j's define-lifted)
+
+(defn- interface-gives?
+  "Whether an interface above class n, the world's too, has an instance method name desc."
+  [look n name desc]
+  (loop [todo [n] seen #{}]
+    (when-let [x (peek todo)]
+      (let [v (when-not (seen x) (look x))]
+        (cond (nil? v) (recur (pop todo) (conj seen x))
+              (and (:itf v) (if (world? v)
+                              (when-let [[h f] ((:world v) :method name desc)] (and (not= h "java/lang/Object") (not (has? f 0x000A))))
+                              (when-let [f ((:method v) name desc)] (not (has? f 0x000A)))))
+              true
+              :else (recur (into (pop todo) (remove nil? (cons (:super v) (:interfaces v)))) (conj seen x)))))))
+
+(defn- open? [f] (has? f 5))
+
+(defn method-names
+  "The names in the forms of lifted class h's own method name desc: name alone, or, for each line of overriding methods it is
+  of (JVMS 5.4.5), name or NAME$b2j$N, N the place of the line's first class among those above h that have the method, from the
+  top: a line not the topmost, or one that starts with a method not public that an interface of its class gives. The method has
+  the first name; the others are of lines it overrides too."
+  [look h name desc]
+  (let [own (when-let [m (:method (look h))] (m name desc))]
+    (if (or (nil? own) (ctl? "b2j-lines") (has? own 0x000A) (:itf (look h)) (= name "<init>") (= name "<clinit>"))
+      [name]
+      (let [ds (loop [n h out ()]
+                 (let [v (when n (look n))]
+                   (if (:method v)
+                     (let [f ((:method v) name desc)] (recur (:super v) (if (and f (not (has? f 0x000A))) (cons [n f] out) out)))
+                     (vec out))))]
+        (if (every? (fn [[_ f]] (has? f 1)) ds)
+          [name]
+          (let [;; the classes above ds i whose method its overrides: directly, or through one it overrides
+                over (reduce (fn [over i]
+                               (conj over (reduce (fn [o j]
+                                                    (let [[d f] (ds j)]
+                                                      (if (or (has? f 5) (= (package (first (ds i))) (package d)) (some #(contains? (over %) j) o))
+                                                        (conj o j)
+                                                        o)))
+                                                  #{} (range (dec i) -1 -1))))
+                             [] (range (count ds)))
+                lines (reduce (fn [ls i] (conj ls (if (empty? (over i)) #{i} (reduce into #{} (map ls (over i)))))) [] (range (count ds)))]
+            (vec (for [r (sort (peek lines)) :let [[c f] (ds r)]]
+                   (if (or (pos? r) (and (not (has? f 1)) (interface-gives? look c name desc))) (str name "$b2j$" r) name)))))))))
+
+(defn- narrowed
+  "The methods class n gains for its methods' other names (method-names), and for those of its interfaces that the forms have under
+  another name or that are not public: [NAME DESC FLAGS WHAT], WHAT [:forward NAME], the IllegalAccessError of a call through
+  the interface, or [:refused], the plain name being another line's."
+  [look n]
+  (let [ms (loop [c n out []]
+             (let [v (when c (look c))]
+               (if (:methods v)
+                 (recur (:super v) (into out (for [[nm d f] (:methods v) :when (not (or (has? f 0x000A) (= nm "<init>") (= nm "<clinit>")))] [nm d])))
+                 (distinct out))))]
+    (concat
+      (for [[nm d f] (:methods (look n))
+            :let [[to & more] (method-names look n nm d)]
+            other more]
+        [other d (bit-and (long f) 0x0085) [:forward to] nm])
+      (for [[nm d] ms
+            :let [[h f] (by-class look n nm d)
+                  [to :as names] (method-names look h nm d)]
+            :when (and (or (not (has? f 1)) (not (some #{nm} names))) (interface-gives? look n nm d))]
+        [nm d (bit-or 1 (bit-and (long f) 0x0080))
+         (cond (or (some #{nm} names) (has? f 0x0400)
+                   (some (fn [c] (let [v (look c) g (when (:method v) ((:method v) nm d))]
+                                   (and g (not (has? g 0x000A)) (some #{nm} (method-names look c nm d)))))
+                         (take-while some? (iterate #(:super (look %)) n))))
+               [:refused]
+               (has? f 1) [:forward to]
+               :else ["IllegalAccessError" (method-text n nm d)])]))))
+
 (defn overpasses
   "The methods class n gains because its interfaces' methods of a name and descriptor do not decide one (HotSpot's overpass
   methods), or decide another than the superclass's, and, of a class not abstract, those it leaves abstract, whose call names
   the receiver's class: [[NAME DESC FLAGS WHAT] ...], WHAT a fault, or [:one HOLDER], the default to run where a superclass has
-  an overpass."
+  an overpass, and narrowed's."
   [look n]
   (let [v (look n)]
-    (when (and v (not (world? v)) (not (:itf v)))
+    (when (and v (not (world? v)) (not (:itf v)) (not (ctl? "b2j-overpass")))
       (let [concrete? (not (has? (:access v) 0x0400))
             lacking (fn [h nm d]
                       ["AbstractMethodError"
@@ -263,6 +346,7 @@
                                   :else r))
                           (when (:super v) (weigh (:super v) nm d))))))]
         (concat
+          (when-not (ctl? "b2j-lines") (narrowed look n))
           (when concrete?
             (for [[nm d f] (distinct (mapcat (fn [c] (for [[nm d f] (:methods (look c)) :when (has? f 0x0400)] [nm d f]))
                                              (take-while #(and % (:methods (look %))) (iterate #(:super (look %)) (:super v)))))

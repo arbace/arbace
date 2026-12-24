@@ -290,15 +290,24 @@ the instruction runs:
 - **The methods a class's interfaces do not decide** (`link/overpasses`, `klass/overpass`; JVMS 5.4.6): a class whose interfaces have
   two defaults of a method, neither more specific, or make a default abstract again, gains the method HotSpot gives it, which
   throws `IncompatibleClassChangeError` or `AbstractMethodError`; where a superclass has such a method and the class's interfaces
-  decide one, the class gains a call of that default; and a class that leaves a method abstract without being so, one that throws
-  the `AbstractMethodError` naming it. The default is refused by name (`:defaults`) when its interface is not a direct
-  superinterface. The world's interfaces are not weighed. Reflection lists the method (the JVM's does not).
-- **Evidence**: the fixtures `link-errors` (45 rows) and `link-site` (33), java 26's output; of the 243 rows of
-  jvm-link-loader-1224's table 233 are java 26's (98 of 222 before; of the others 48 were the forms' compile errors, 15 refused by name, 61 answered or another error). The
-  forms of commons-codec, commons-io and junit (827 classes) are the same as before but for source positions. **Not java 26's**: a
-  package-private method called on an instance of another package's subclass that has one of the name (Q58: the subclass's is
-  called, no error) and an interface's method a class implements package-private (Q63: called, java 26 `IllegalAccessError`), both
-  chosen by the receiver at the call; Q68's `VerifyError`, of another text; a member the world has but reflection does not list (F27, Q53: missing, not out of reach);
+  decide one, the class gains a call of that default, by the direct superinterface that has it, its own or inherited; and a class that leaves a method abstract without being so, one that throws
+  the `AbstractMethodError` naming it. The world's interfaces are not weighed.
+- **The method a call runs** (`link/method-names`, `link/narrowed`; JVMS 5.4.5, 5.4.6). The forms choose by name and descriptor;
+  the JVM overrides a package-private method in its package alone, and lets `invokeinterface` run a public method alone. A method
+  whose line of overriding methods starts below another package's package-private one of the name, or with one not public that an
+  interface of the class gives, is `NAME$b2j$N` in the forms, and each call takes the name of the line it resolves to; a
+  method of two lines gains a method of the other's name that calls it, and a class whose interface gives the method one
+  under the plain name: that call again, or the `IllegalAccessError`. Refused by name (`:selection`): an interface's method where
+  another package's package-private one above has the plain name.
+- **Reflection** (`b2j.ae`'s `hide-gained!`): the methods a class gained (these, and invokespecial's helpers of §4) are for
+  dispatch alone, as an inherited default is in the interpreter, and a method of another name is listed and called under its
+  own. That is the interpreter's half: the forms `lift -o` writes hold them as methods, and a program j2g compiles from them
+  lists them (open: j2g's member table has no mark for a method that reflection leaves out).
+- **Evidence**: the fixtures `link-errors` (45 rows), `link-site` (36), `package-lines` and `inherited-default`,
+  java 26's output, and seven mutants (§10), each a rule switched off; of the 243 rows of
+  jvm-link-loader-1224's table 235 are java 26's (98 of 222 before; of the others 48 were the forms' compile errors, 15 refused by name, 61 answered or another error). The
+  forms of commons-codec, commons-io and junit (827 classes) are the same as before but for source positions. **Not java 26's**:
+  Q68's `VerifyError`, of another text; a member the world has but reflection does not list (F27, Q53: missing, not out of reach);
   handles of kind 7 whose message names another class (X8, Xb, C14); an array's method by a handle (A26, A27), refused.
 - **Classes** (`missing-class`): `new`, `checkcast`, `instanceof`, `anewarray`, `multianewarray`, `ldc` of a class and the
   owner of a field or method instruction naming a class neither the class path nor the world has: `NoClassDefFoundError`
@@ -342,7 +351,8 @@ A refusal is `{:refused KIND :class C :method M :why S}`; a class is lifted whol
 | `:verify` | b2j's own dataflow finds what the verifier rejects (the operand stack past max_stack, jsr in a class with frames); the lazy loader's `verify!` throws the JVM's `VerifyError` first |
 | `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one; `ConstantBootstraps.invoke` of a field's handle or with a handle among its arguments |
 | `:sealed` | a sealed class on an executable whose runtime cannot record it (stage 0 since before JBS54): its `Class.isSealed` would answer false. At the definition alone: `bin/b2j lift`'s forms are sealed on every host |
-| `:defaults` | the default a class's interfaces decide where its superclass's do not is no direct superinterface's (§7) |
+| `:defaults` | the default a class's interfaces decide where its superclass's do not is had by no direct superinterface (§7; none known) |
+| `:selection` | an interface's method where a package-private method of another package's superclass has its name (§7) |
 | `:invokespecial` | `invokespecial` of a method on another receiver than `this` that the class neither declares private nor inherits (§4) |
 | `:ctor` | a constructor's prologue the forms cannot hold (§3) |
 | `:uninit` | an uninitialized object used other than by its `<init>`, `putfield` before the call and copies |
@@ -405,7 +415,8 @@ the JVMS rejects passes when b2j's run throws the rejection or refuses `verify`;
 is REFUSED, classed, not a failure; where the lifted forms keep less than the class file and the spec allows their run, the
 fixture's `:b2j-differs` states it and b2j's run is judged against it when it misses the plain expectation, a run that meets
 the plain one passing with a request to drop the key: line-numbers, §11). The negative controls: each case's lifted run judged against the next case's loader run
-must fail. Every class is also lifted twice in the one process, the two texts equal: a name taken from the runtime's counter
+must fail. So must the mutants (`units.ae`'s `mutants`): a fixture's run with one of §7's rules switched off by
+`ARBACE_CORE_CONTROL`, judged against the fixture's expectation, which must also show the wrong answer the mutant names. Every class is also lifted twice in the one process, the two texts equal: a name taken from the runtime's counter
 (an unknown invokedynamic's `mt` and `cs`, until det-order-1224) would move with whatever was lifted before.
 It runs first in the gate's step `jvmi-b2j` (`--full`).
 

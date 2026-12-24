@@ -270,6 +270,8 @@
   on another receiver\")."
   nil)
 
+(declare method-name)
+
 (defn- super-helper!
   "The name of the class's private helper method whose body is the nonvirtual call super.name(args) (an interface's
   I.super.name(args) when iface?): the JVM's invokespecial selects from the current class's superclass (JVMS 6.5, ACC_SUPER), as
@@ -280,7 +282,7 @@
         (let [hn (str "b2j$super$" (count @*super-helpers*))
               [ps rd] (t/method-desc desc)
               as (vec (map-indexed (fn [i d] (with-meta (symbol (str "a" i)) {:tag (t/desc-sym d)})) ps))
-              call (list* (with-meta (symbol (str "." (t/member-name name))) {:param-tags (mapv t/desc-sym ps)})
+              call (list* (with-meta (symbol (str "." (t/member-name (method-name owner name desc)))) {:param-tags (mapv t/desc-sym ps)})
                           (if iface? (symbol (str (t/class-sym owner)) "super") (quote super)) as)
               form (list (quote method) (with-meta (symbol hn) {:private true})
                          (with-meta (into [(quote this)] as) {:tag (t/desc-sym rd)})
@@ -298,7 +300,7 @@
         [_ m] (some (fn [[_ m :as x]] (when (and (= name (:name m)) (= desc (:desc m))) x)) (sym-items c (quote methods)))
         k [:own name desc]]
     (cond
-      (and m (or (pos? (bit-and (long access) 0x0010)) (pos? (bit-and (long (:access m)) 0x0012)))) (t/member-name name)
+      (and m (or (pos? (bit-and (long access) 0x0010)) (pos? (bit-and (long (:access m)) 0x0012)))) (t/member-name (method-name (mget :class) name desc))
       (nil? *super-helpers*) (refuse :invokespecial "invokespecial of the class's own method " name desc ", which a subclass may override")
       (nil? m) (super-helper! super name desc false)
       :else (or (get-in @*super-helpers* [k :name])
@@ -462,6 +464,12 @@
         (when *views* (swap! *views* assoc n v))
         v))))
 
+(defn method-name
+  "The name in the forms of the method name desc resolved from owner (link/method-names of the lifted class that has it)."
+  [owner name desc]
+  (let [r (when-not (or (#{"<init>" "<clinit>"} name) (str/starts-with? owner "[")) (link/find-method look owner name desc))]
+    (if (vector? r) (first (link/method-names look (first r) name desc)) name)))
+
 (defn rt-link
   "The form that throws fault [KIND MSG] where it runs; a message with the lifted class's loader or module in it takes them then."
   [own [kind ^String msg]]
@@ -477,8 +485,6 @@
     (if (= ret "V")
       sim
       (let [k (t/desc-kind ret)] (push-val sim k (t/vzero (t/vkind k)))))))
-
-(defn- ctl? [n] (= n (System/getenv "ARBACE_CORE_CONTROL")))
 
 (def ^:private var-handle-modes
   "VarHandle's access mode methods (jdk26u's VarHandle.AccessMode): signature polymorphic (JVMS 2.9.3)."
@@ -543,7 +549,7 @@
         (if (str/starts-with? owner "[")
           (push-result sim (list* (symbol (str "." (t/member-name name))) (arr r owner) args) ret)
           (let [sig-poly (and (= op 'invokevirtual) (sig-poly? owner name))
-                head (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params)
+                head (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name (method-name owner name desc)))) params)
                 recv (if (and (= op (quote invokeinterface)) (not= (:e r) (quote this)) (some? (:e r)))
                        (list (quote cast) (t/class-sym owner) (list (quote arbace.jvm.b2j.Rt/iface) (:e r) (t/class-sym owner)))
                        (recv-ref r (t/internal->desc owner)))
@@ -603,7 +609,7 @@
           (push-result sim (list* (symbol (str "." (t/member-name name))) (symbol (str (t/class-sym owner)) "super") args) ret)
 
           :else
-          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret)))))))
+          (push-result sim (list* (with-tags (symbol (str "." (t/member-name (method-name owner name desc)))) params) (quote super) args) ret)))))))
 
 (defn- field-op [sim op [_ owner name desc]]
   (let [k (t/desc-kind desc)]
@@ -676,7 +682,7 @@
         owner (if (and (#{5 9} kind) (vector? r) (not (and (= name "clone") (str/starts-with? owner "["))) (link/foreign-protected? me r)) me owner)
         d (first (concat (first (t/method-desc desc)) (first (t/method-desc inst))))]
     (cond
-      (not (vector? r)) nil
+      (or (not (vector? r)) (and (< 4 kind) (link/ctl? "b2j-metafactory"))) nil
       (<= kind 4) (no "Unsupported MethodHandle kind: " (case kind 1 "getField" 2 "getStatic" 3 "putField" 4 "putStatic") " "
                       (link/dotted (first r)) "." name ":" (link/method-type (if (<= kind 2) (str "()" mdesc) (str "(" mdesc ")V"))))
       (= kind 6) (when-not (link/class-ok? look (mget :class) (first r))
@@ -696,10 +702,10 @@
         (when (= owner "java/lang/invoke/LambdaMetafactory")
           (let [[[_ sam] [_ _ [_ howner _ impl] :as h] [_ inst]] bargs]
             (or (absent (desc-classes sam))
-                (when (not (ctl? "b2j-site-order")) (or (absent [howner]) (handle-error h)))
+                (when (not (link/ctl? "b2j-site-order")) (or (absent [howner]) (handle-error h)))
                 (absent (desc-classes impl))
                 (absent (desc-classes inst))
-                (when-not (ctl? "b2j-metafactory") (metafactory-fault desc h inst))))))))
+                (metafactory-fault desc h inst)))))))
 
 (defn- missing-class [op args]
   (when *peers*
@@ -971,7 +977,7 @@
         cargs (map (fn [[s d] pd] (conv s d pd)) actuals mps)
         call (case (long kind)
                6 (list* (with-tags (member-sym owner mname) mps) cargs)
-               (5 9) (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps)
+               (5 9) (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name (method-name owner mname mdesc)))) mps)
                             (conv (first recv) (second recv) (t/internal->desc owner)) cargs)
                ;; an invokespecial handle's receiver is the caller's class: one naming a superclass's or an interface's method is
                ;; called by the metafactory with that class's type, WrongMethodTypeException at the call (Rt/special)
@@ -1229,7 +1235,7 @@
                 call (case kind
                        6 (list* (with-tags (member-sym owner mname) mps) cargs)
                        8 (list* (with-tags (symbol (str (t/class-sym owner) ".")) mps) cargs)
-                       (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps) cargs))
+                       (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name (method-name owner mname mdesc)))) mps) cargs))
                 v (if (= hr "V")
                     (list 'do call (when (prim-names desc) (list 'arbace.jvm.b2j.Rt/zero desc)))
                     (conv call hr object-desc))]
