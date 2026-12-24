@@ -15,6 +15,8 @@
 # inherit-virtual-va (refused by name), constructors inherited through a virtual base; inherit-virtual-2 (the branch's probe), -byvalue (a
 # class parameter by value handed on as the same object, N's without a virtual base too), -dropped (the arguments a base's call drops),
 # -vbvb, -vbvb-nodef and -two (a58e's reading: a virtual base's virtual base, a double diamond).
+# cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
+# bit, its header says so.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
