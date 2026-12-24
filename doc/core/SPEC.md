@@ -36372,6 +36372,28 @@ The checker had kept a narrower rule, so that its records stayed as they were, a
 alike; the fifty are test/cpp/selftest/concepts/r30-pointer-overloads.C. Not judged, said by name: a requirement that calls an object
 whose one `operator()` takes another pointer type.
 
+**One judgement makes the conditional operator's type and value category** (cpp-checker-cond-1224), cond-node's, the checker's and
+the code generator's alike: the arms the code generator alone had ([expr.cond]/4.1's glvalue of the operand the other binds, /4.3's class
+and its base, two unrelated classes, /5's value category, /7's unscoped enumeration and composite pointer type, a function lvalue) and the
+checker's alone (/6's built-in candidates, a null pointer constant beside a pointer to member, the composite pointer to member) are one
+set. The checker had refused right programs its code generator takes: `const M &w = y ? static_cast<const M &>(a.m) : a.m;` of a deleted
+copy constructor, `S &&x = b ? mv(s) : mv(t);`, `(t ? k : vk) = 0;`, `const A &r = n ? a : b;` of a base and a derived class, and a
+function lvalue (main's m4.cpp, m5.cpp and a32a's a04 to a07); with them a const&& member's rank beside a && one, [over.ics.rank]/3.2.6,
+is the checker's too. Two unrelated classes neither or each of which converts to the other are refused in the checker's words of a
+conversion (expr/cond11.C and cond13.C). So are the class operands of the comma, the unary operators and the subscript (a32a's A2 to
+A4): the comma's right operand is taken as it is ([expr.comma]/1, `(k, p).v = 9;` of a P with `operator int`), a class with a
+conversion function is a built-in unary operator's or subscript's operand by it ([over.match.oper]/7, [over.built]: `-p`, `c[1]`,
+`*c`), and an overloaded `operator,` or unary `operator&` is looked for ([over.match.oper]/3). The refusals of ill-formed operands stay
+each mode's own: the checker's distinct pointer types, the code generator's operands in a requirement. Two refusals the built-in
+operators had made in the checker's stead are its own now: before C++11 an enumeration names no scope (`&E::A` of an `operator&`, C++03
+3.4.3/1; cpp0x/enum43.C), and before C++17 a closure's conversion function is no constexpr one (`constexpr auto fp = +[]{};`, P0170R1;
+cpp0x/lambda/lambda-conv15.C). Rows: test/cpp/selftest/checker-right/a1- to a4- (checker-right.sh; the wrong ones' refusals the
+standard's, read by hand), silent/cond-glvalue and silent/operands-convert. Of the 139 right programs without headers (a32a's
+road), the checker refused 37 and refuses 33: codegen's conditional-operator, class-operands,
+comma-address and effects-order pass, core-kept and pointer-ranking keep other causes only; a7ac's 24 wrong programs are refused as
+before. Not judged: `n ? cb : a` of a const derived and a plain base lvalue, which the code generator refuses ("qualifiers lost") and
+the checker takes.
+
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second
 operand not substituted when the first decides ([temp.constr.op]/3-4). In `A || B` an operand whose substitution

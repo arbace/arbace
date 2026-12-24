@@ -2546,7 +2546,14 @@
                  s2 (cond (= :ns (:e e)) (:scope e)
                           (abi/class? (:ty e)) (do (cx-ondemand-complete! (:id (abi/unq (:ty e)))) ; (cpp-last-i: [temp.inst]/4)
                                                    (:scope (abi/cls-of (:ty e))))
-                          (abi/enum? (:ty e)) (:scope (abi/enm (:id (:ty e))))
+                          (abi/enum? (:ty e))
+                          ;; (cpp-checker-cond-1224, the checker: before C++11 an enumeration names no scope, [basic.lookup.qual]/1
+                          ;; (C++03 3.4.3/1, a class or namespace alone; C++11's N2347 added it): GCC's "'E' is not a class or
+                          ;; namespace", cpp0x/enum43.C's `&E::A` in C++98, whose error had been the built-in & of an rvalue
+                          ;; before the overloaded operator& was looked for)
+                          (do (when (and (checking?) (< (long *cxx-year*) 11) (not (:scoped (abi/enm (:id (:ty e))))))
+                                (fail :name "'" p "' is not a class, struct, or union type (an enumeration as a nested-name-specifier before C++11, GCC's \"is not a class or namespace\")"))
+                              (:scope (abi/enm (:id (:ty e)))))
                           :else nil)]
              (if s2
                (recur s2 more (conj done p))
@@ -9754,6 +9761,11 @@
   member, no template's specialization, no builtin."
   [f]
   (boolean (or
+            ;; (cpp-checker-cond-1224: before C++17 a closure's conversion function to a pointer to function is not constexpr --
+            ;; C++17's [expr.prim.lambda.closure]/7 (P0170R1) made it one: GCC's "call to non-'constexpr' function", cpp0x/lambda/
+            ;; lambda-conv15.C's `constexpr auto fp = +[]{};` at -std=c++14, whose error had been fp's type taken for the closure's
+            ;; before unary + converted its class operand)
+            (and (checking?) f (< (long *cxx-year*) 17) (= :conv (:kind f)) (:cx-callop f))
             ;; (cpp-sema-rest (2): in C++11 an implicitly-defined or defaulted copy or move assignment operator is not constexpr --
             ;; C++14's [class.copy]/26 (N3652) made it one: GCC's "call to non-'constexpr' function", cpp0x/constexpr-trivial2.C's
             ;; `constexpr T t = (T{} = T{});` at -std=c++11; a main-file class's)
@@ -12136,8 +12148,9 @@
                                       (and (checking?) (= "&" (:refq f)) (:vq f) (not= :lv (:cat obj))) nil
                                       ;; (cpp-rt-own4, the code generator: a const&& one for a non-const rvalue is worse than a && one,
                                       ;; [over.ics.rank]/3.2.6, the more cv-qualified reference, and better than a const& one, /3.2.3:
-                                      ;; `*opt` of a prvalue std::optional had been ambiguous among its operator*s)
-                                      (and (= "&&" (:refq f)) (:cq f) (not (:c (:ty obj))) (not (checking?))) {:rank 0 :sub 0}
+                                      ;; `*opt` of a prvalue std::optional had been ambiguous among its operator*s; cpp-checker-cond-1224: the checker's too, whose
+                                      ;; `(b ? mv(s) : mv(t)).l()` among l() &&, const && and const & had been ambiguous)
+                                      (and (= "&&" (:refq f)) (:cq f) (not (:c (:ty obj)))) {:rank 0 :sub 0}
                                       (and (= "&&" (:refq f))) {:rank 0 :sub -1}
                                       (and (:cq f) (not (:c (:ty obj)))) (cond-> {:rank 0 :sub (if (and (:vq f) (not (:v (:ty obj))) (not (checking?))) 2 1)} (and (checking?) (nil? (:refq f))) (assoc :noref true))
                                       ;; (cpp-diff-1223, the code generator: a volatile one for an object that is not, the more
@@ -18851,7 +18864,15 @@
          (or (:c (arr-cv to)) (not (:c (arr-cv te)))) (or (:v (arr-cv to)) (not (:v (arr-cv te)))))))
 
 (defn- cond-node
-  "The conditional operator's node of the analyzed condition `c` (contextually bool) and operands `a`, `b` ([expr.cond])."
+  "The conditional operator's node of the analyzed condition `c` (contextually bool) and operands `a`, `b` ([expr.cond]).
+  cpp-checker-cond-1224: its type and value category one judgement, the checker's and the code generator's: the arms each had
+  made for the code generator alone ([expr.cond]/4.1's glvalue of the operand the other binds, /4.3's class and its base, two
+  unrelated classes, /5's category, /7's enumeration and composite pointer types, fn-cond's function lvalue) are the checker's
+  too, and the checker's own (/6's built-in candidates, a null pointer constant beside a pointer to member, the composite
+  pointer to member) the code generator's: the checker had refused right programs the code generator takes, `const M &w = y ?
+  static_cast<const M &>(a.m) : a.m;` of a deleted copy constructor (a copy of a prvalue), `S &&x = b ? mv(s) : mv(t);`, `(t ? k
+  : vk) = 0;`, `const A &r = n ? a : b;` of a base and a derived class. Its refusals of ill-formed operands stay each mode's own
+  (the checker's distinct pointer types, the code generator's operands in a requirement)."
   [ctx c a b]
   ;; (cpp-diag-b, 2026-11-22: [expr.cond]/2, an operand of type void with the other neither void nor a throw-expression: GCC's
   ;; "second operand to the conditional operator is of type 'void', but the third operand is neither a throw-expression nor of type
@@ -18868,20 +18889,20 @@
     (and (some? (:ty a)) (some? (:ty b)) (not= (abi/void? (abi/unq (:ty a))) (abi/void? (abi/unq (:ty b))))
          (#{:throw :rethrow} (:op (if (abi/void? (abi/unq (:ty a))) a b))))
     (let [o (if (abi/void? (abi/unq (:ty a))) b a)] {:op :cond :c c :then a :else b :ty (:ty o) :cat (:cat o)})
-    (and (lv? a) (lv? b) (= (:ty a) (:ty b)) (or (checking?) (= (:cat a) (:cat b))))
+    (and (lv? a) (lv? b) (= (:ty a) (:ty b)) (= (:cat a) (:cat b)))
     ;; (cpp-diff-1223, the code generator: two xvalues an xvalue, an lvalue and an xvalue a prvalue, [expr.cond]/5-6: `b ? s : move(t)` had
     ;; been t's lvalue; a bit-field's loaded in its arm, rv)
-    {:op :cond :c c :then a :else b :ty (:ty a) :cat (if (checking?) :lv (:cat a))}
+    {:op :cond :c c :then a :else b :ty (:ty a) :cat (:cat a)}
     ;; (cpp-diff-1223, the code generator: [expr.cond]/4.1-4.2, two glvalues of one category, one of them bound directly by a reference
     ;; to the other's type -- more qualifiers, or a base class -- a glvalue of that type: `b ? k : ck` is a const int lvalue, it had
     ;; been an int prvalue, and `b ? a : d` of a base's and a derived object had been refused)
-    (and (not (checking?)) (map? (:ty a)) (map? (:ty b)) (#{:lv :xv} (:cat a)) (= (:cat a) (:cat b)) (not (cx-bitfield-lv? a)) (not (cx-bitfield-lv? b))
+    (and (map? (:ty a)) (map? (:ty b)) (#{:lv :xv} (:cat a)) (= (:cat a) (:cat b)) (not (cx-bitfield-lv? a)) (not (cx-bitfield-lv? b))
          (not= (boolean (cond-binds? a b)) (boolean (cond-binds? b a))))
     (let [_ (asked-bases! (:ty a) (:ty b))
           up (fn [e o] (assoc (if (and (class-id (:ty e)) (not= (class-id (:ty e)) (class-id (:ty o)))) (to-base-lv e (class-id (:ty o))) e) :ty (:ty o)))]
       (if (cond-binds? a b) {:op :cond :c c :then (up a b) :else b :ty (:ty b) :cat (:cat b)} {:op :cond :c c :then a :else (up b a) :ty (:ty a) :cat (:cat a)}))
     ;; (and /4.3 of a class and its base otherwise: the derived one copied as the base's, no qualifier lost; a prvalue)
-    (and (not (checking?)) (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
+    (and (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
          (or (abi/derived-from? (class-id (:ty a)) (class-id (:ty b))) (abi/derived-from? (class-id (:ty b)) (class-id (:ty a)))))
     (let [o (if (abi/derived-from? (class-id (:ty a)) (class-id (:ty b))) b a) d (if (identical? o b) a b) t (:ty o)
           _ (when (or (and (:c (:ty d)) (not (:c t))) (and (:v (:ty d)) (not (:v t)))) (fail :conversion "operands of ?: of a class and its base, qualifiers lost"))
@@ -18890,7 +18911,7 @@
     (and (abi/class? (abi/unq (:ty a))) (= (abi/unq (:ty a)) (abi/unq (:ty b))))
     {:op :cond :c c :then (if (= :pr (:cat a)) a {:op :temp-obj :init (init-for (abi/unq (:ty a)) a ctx :copy) :ty (abi/unq (:ty a)) :cat :pr})
      :else (if (= :pr (:cat b)) b {:op :temp-obj :init (init-for (abi/unq (:ty b)) b ctx :copy) :ty (abi/unq (:ty b)) :cat :pr}) :cat :pr
-     :ty (if (checking?) (abi/unq (:ty a)) (cond-> (abi/unq (:ty a)) (or (:c (:ty a)) (:c (:ty b))) (assoc :c true) (or (:v (:ty a)) (:v (:ty b))) (assoc :v true)))} ; (/4.3.1: a const T)
+     :ty (cond-> (abi/unq (:ty a)) (or (:c (:ty a)) (:c (:ty b))) (assoc :c true) (or (:v (:ty a)) (:v (:ty b))) (assoc :v true))} ; (/4.3.1: a const T)
     ;; [expr.cond]/4: one operand of class type, the other not (and not void): the class operand converted to the other's
     ;; type after lvalue-to-rvalue conversion, by its conversion function (g++.dg's ext/cond3.C: X() ? X() : false)
     (and (not= (boolean (abi/class? (abi/unq (:ty a)))) (boolean (abi/class? (abi/unq (:ty b)))))
@@ -18905,7 +18926,7 @@
           ;; of [over.built]/27: a null pointer constant or a pointer beside a class whose non-explicit conversion function
           ;; yields a pointer, both converted to it (conversion/op8.C's `0 ? 0 : a`, A's `explicit A(int)` and `operator void*`);
           ;; with no such candidate GCC's "operands to '?:' have different types")
-          pc (when (and (checking?) (not (conv-for (class-id kt) ot false (:c (:ty k)))) (not (ics o kt)))
+          pc (when (and (not (conv-for (class-id kt) ot false (:c (:ty k)))) (not (ics o kt)))
                (or (when (or (null-constant? (rv o)) (abi/ptr? ot))
                      (some #(let [f (fnd %) rt (abi/unq (abi/non-ref (:ret (:ty f))))]
                               (when (and (not (:explicit f)) (abi/ptr? rt) (or (not (:c (:ty k))) (:cq f) (:cq (:ty f)))
@@ -18934,7 +18955,7 @@
     ;; the other implicitly, each with one conversion function that is not explicit, to an arithmetic type: overload
     ;; resolution among [over.built]/27's candidates for promoted arithmetic types, both operands converted by their
     ;; conversion functions, the result the arithmetic one's: cpp0x/explicit3.C's `a ? c : d` of two `operator int()`)
-    (and (checking?) (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
+    (and (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
          (not (abi/derived-from? (class-id (:ty a)) (class-id (:ty b)))) (not (abi/derived-from? (class-id (:ty b)) (class-id (:ty a))))
          (not (ics a (abi/unq (:ty b)))) (not (ics b (abi/unq (:ty a))))
          (every? (fn [o] (let [cid (class-id (:ty o)) fs (remove #(:explicit (fnd %)) (distinct (conv-fns cid)))]
@@ -18944,7 +18965,7 @@
     (let [cv (fn [o] (let [cid (class-id (:ty o)) f (first (remove #(:explicit (fnd %)) (distinct (conv-fns cid))))]
                        (user-conv ctx o (abi/unq (abi/non-ref (:ret (:ty (fnd f))))) false)))]
       (cond-node ctx c (cv a) (cv b)))
-    (and (not (checking?)) (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
+    (and (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
          (not (abi/derived-from? (class-id (:ty a)) (class-id (:ty b)))) (not (abi/derived-from? (class-id (:ty b)) (class-id (:ty a)))))
     (let [target (fn [o] (cond-> (abi/unq (:ty o)) (:c (:ty o)) (assoc :c true) (:v (:ty o)) (assoc :v true)))
           ;; (the implicit conversion sequence first, ics: an explicit constructor is no candidate, basic_string's from a
@@ -18958,8 +18979,10 @@
                                 {:op :cond :c c :then ab :else b' :ty (target b) :cat :pr})
             (and ba (not ab)) (let [a' (if (= :pr (:cat a)) a {:op :temp-obj :init (init-for (abi/unq (:ty a)) a ctx :copy) :ty (target a) :cat :pr})]
                                 {:op :cond :c c :then a' :else ba :ty (target a) :cat :pr})
-            :else (fail :conversion "the conditional operator's operands of class types " (:name (abi/cls (class-id (:ty a)))) " and "
-                        (:name (abi/cls (class-id (:ty b)))) ": " (if ab "each converts to the other" "neither converts to the other"))))
+            ;; (cpp-checker-cond-1224: in the words of the checker's class of conversions, GCC's "operands to '?:' have different
+            ;; types" for expr/cond13.C's `false ? a : b`, cond11.C's C with operator A() beside A(C))
+            :else (fail :conversion "cannot convert '" (:name (abi/cls (class-id (:ty a)))) "' to '" (:name (abi/cls (class-id (:ty b))))
+                        "' implicitly (the conditional operator's operands of class types: " (if ab "each converts to the other" "neither converts to the other") ")")))
     :else (let [a (rv a) b (rv b)
                 ;; ([expr.cond]/7.1: operands of the same type, that type; bool ? bool stays bool)
                 ;; (cpp-rind: [expr.cond]/7.3 with [expr.type]/4, two pointers to classes one derived from the other: the composite
@@ -18968,8 +18991,6 @@
                 ;; between distinct pointer types 'Boolean*' and 'IsZero*' lacks a cast": expr/cond2.C)
                 ca (when (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b))) (class-id (:to (abi/unq (:ty a)))))
                 cb (when (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b))) (class-id (:to (abi/unq (:ty b)))))
-                cvp (fn [base other] (let [ft (:to (abi/unq other)) bt (:to (abi/unq base))]
-                                       (abi/ptr (cond-> bt (:c ft) (assoc :c true) (:v ft) (assoc :v true)))))
                 ;; (cpp-requires-ptr-1224, the checker: [expr.cond]/7.3 with [expr.type]/4, two pointers to scalars the checker
                 ;; judges with no composite pointer type, `b ? ip : lp` of int* and long*: g++ 15.2's and clang 23's error too)
                 _ (when (or (and (checking?) ca cb (not= ca cb) (not (abi/derived-from? ca cb)) (not (abi/derived-from? cb ca)))
@@ -18983,7 +19004,7 @@
                                  (let [x (abi/unq (:to (abi/unq (:ty a)))) y (abi/unq (:to (abi/unq (:ty b))))]
                                    (or (and (abi/void? x) (abi/fn? y)) (and (abi/fn? x) (abi/void? y))))))
                     (fail :conversion "cannot convert between distinct pointer types implicitly (conditional expression between distinct pointer types lacks a cast)"))
-                cp (when (and (not (checking?)) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (not= (abi/unq (:ty a)) (abi/unq (:ty b)))) (composite-ptr (:ty a) (:ty b)))
+                cp (when (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (not= (abi/unq (:ty a)) (abi/unq (:ty b)))) (composite-ptr (:ty a) (:ty b)))
                 _ (when (and *in-requirement* (not (checking?)) (not= (abi/unq (:ty a)) (abi/unq (:ty b))))
                     (let [nl? (fn [x] (or (= :nullptr (abi/bn (abi/unq (:ty x)))) (null-constant? x))) p? (fn [x] (or (abi/ptr? (abi/unq (:ty x))) (abi/mptr? (abi/unq (:ty x)))))]
                       (when (or (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (nil? cp))
@@ -18996,28 +19017,23 @@
                 t (cond (= (abi/unq (:ty a)) (abi/unq (:ty b))) (abi/unq (:ty a))
                          (and (abi/arith? (:ty a)) (abi/arith? (:ty b))) (arith-common (:ty (bf-operand a)) (:ty (bf-operand b)))
                          ;; (cpp-diff-1223, the code generator: an unscoped enumeration by the usual arithmetic conversions, [expr.cond]/7.2:
-                         ;; `b ? e : 300` had been of the enumeration's type, 300 cut to it)
-                         (and (not (checking?)) (every? (fn [x] (let [u (abi/unq (:ty x))] (or (abi/arith? u) (and (abi/enum? u) (not (:scoped (abi/enm (:id u)))))))) [a b]))
+                         ;; `b ? e : 300` had been of the enumeration's type, 300 cut to it; cpp-checker-cond-1224: the checker's too)
+                         (every? (fn [x] (let [u (abi/unq (:ty x))] (or (abi/arith? u) (and (abi/enum? u) (not (:scoped (abi/enm (:id u)))))))) [a b])
                          (arith-common (:ty (bf-operand a)) (:ty (bf-operand b)))
                          ;; (cpp-diff-1223, the code generator: the composite pointer type, [expr.type]/4: `c ? p : cp` is a const T *, it had been
-                         ;; the first operand's)
+                         ;; the first operand's; two pointers to classes one derived from the other the base's with both operands' cv-qualifiers,
+                         ;; and a pointer to noexcept function beside one to the function type without it the latter, composite-ptr's;
+                         ;; cpp-checker-cond-1224: the checker's too, whose own copies of those two rules (cpp-rind, cpp-sema-ovl) it replaces)
                          cp cp
-                         (and (not (checking?)) (abi/mptr? (abi/unq (:ty a))) (abi/mptr? (abi/unq (:ty b))) (composite-mptr (:ty a) (:ty b))) (composite-mptr (:ty a) (:ty b))
-                         (and (not (checking?)) (abi/mptr? (abi/unq (:ty b))) (or (null-constant? a) (= :nullptr (abi/bn (abi/unq (:ty a)))))) (abi/unq (:ty b))
-                        ;; (cpp-requires-ptr-1224, the checker: [expr.cond]/7.3 with [conv.mem]/1, a null pointer constant beside a
-                        ;; pointer to member, `b ? 0 : &B::k`, `b ? nullptr : &B::f`: the member pointer's type, as g++ and clang)
-                        (and (checking?) (abi/mptr? (abi/unq (:ty b))) (or (null-constant? a) (= :nullptr (abi/bn (abi/unq (:ty a)))))) (abi/unq (:ty b))
-                        (and (checking?) (abi/mptr? (abi/unq (:ty a))) (or (null-constant? b) (= :nullptr (abi/bn (abi/unq (:ty b)))))) (abi/unq (:ty a))
-                        ;; (cpp-requires-ptr-1224, the checker: [expr.cond]/7.3 with [expr.type]/4, two pointers to members of a class and
-                        ;; its base: the derived class's, `b ? &Base::k : &Derived::j` an int Derived::*, as g++ and clang take it)
-                        (and (checking?) (abi/mptr? (abi/unq (:ty a))) (abi/mptr? (abi/unq (:ty b))) (composite-mptr (:ty a) (:ty b))) (composite-mptr (:ty a) (:ty b))
-                        (and (checking?) ca cb (not= ca cb) (abi/derived-from? ca cb)) (cvp (:ty b) (:ty a))
-                        (and (checking?) ca cb (not= ca cb) (abi/derived-from? cb ca)) (cvp (:ty a) (:ty b))
-                        ;; (cpp-sema-ovl, the checker: [expr.type]/4.4, a pointer to noexcept function and one to the function
-                        ;; type without it: the latter, the composite pointer type)
-                        (and (checking?) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (abi/fn? (:to (abi/unq (:ty a)))) (abi/fn? (:to (abi/unq (:ty b))))
-                             (= (dissoc (:to (abi/unq (:ty a))) :nx) (dissoc (:to (abi/unq (:ty b))) :nx)))
-                        (abi/ptr (dissoc (:to (abi/unq (:ty a))) :nx))
+                        ;; (cpp-requires-ptr-1224, the checker, cpp-checker-cond-1224 the code generator's too: [expr.cond]/7.3 with
+                        ;; [conv.mem]/1, a null pointer constant beside a pointer to member, `b ? 0 : &B::k`, `b ? nullptr : &B::f`: the
+                        ;; member pointer's type, as g++ and clang)
+                        (and (abi/mptr? (abi/unq (:ty b))) (or (null-constant? a) (= :nullptr (abi/bn (abi/unq (:ty a)))))) (abi/unq (:ty b))
+                        (and (abi/mptr? (abi/unq (:ty a))) (or (null-constant? b) (= :nullptr (abi/bn (abi/unq (:ty b)))))) (abi/unq (:ty a))
+                        ;; (cpp-requires-ptr-1224, the checker, and the code generator's: [expr.cond]/7.3 with [expr.type]/4, two pointers to
+                        ;; members of a class and its base: the derived class's, `b ? &Base::k : &Derived::j` an int Derived::*, as g++ and
+                        ;; clang take it)
+                        (and (abi/mptr? (abi/unq (:ty a))) (abi/mptr? (abi/unq (:ty b))) (composite-mptr (:ty a) (:ty b))) (composite-mptr (:ty a) (:ty b))
                         (abi/ptr? (:ty a)) (:ty a) (abi/ptr? (:ty b)) (:ty b)
                         (abi/void? (:ty a)) abi/void
                         :else (abi/unq (:ty a)))]
@@ -19030,7 +19046,7 @@
   [ctx fa c a0 b0]
   (let [a (fa a0) b (fa b0)
         f? (fn [e0 e] (or (and (= :fnset (:op e0)) (= :fnaddr (:op e))) (and (lv? e0) (abi/fn? (abi/unq (:ty e0))))))
-        [p q] (when (and (not (checking?)) (f? a0 a) (f? b0 b)) [(rv a) (rv b)])]
+        [p q] (when (and (f? a0 a) (f? b0 b)) [(rv a) (rv b)])]
     (if (and p (= (:ty p) (:ty q)))
       {:op :deref :e (cond-node ctx c p q) :ty (:to (:ty p)) :cat :lv}
       (cond-node ctx c a b))))
@@ -19909,11 +19925,11 @@
                nil)))))
     (let [o (:opcode n) e (analyze ctx (first (kids n)))]
       (or ;; (cpp-diff-1223: an overloaded operator&, the built-in one when there is none, [over.match.oper]/9)
-          (when (and (class-operand? e) (= o "&") (not (checking?))) (operator-call ctx o [e]))
+          (when (and (class-operand? e) (= o "&")) (operator-call ctx o [e]))
           (when (and (class-operand? e) (not= o "&")) (operator-call ctx o (if (and (#{"++" "--"} o) (:isPostfix n)) [e {:op :int :v 0 :ty abi/int* :cat :pr}] [e])))
           (when (class-operand? e) (no-operator! ctx o [e]))
           ;; (cpp-diff-1223, the code generator: a class operand by its one conversion function, [over.built]: `+[](int x) { ... }`)
-          (when (and (not (checking?)) (#{"+" "-" "~" "*"} o) (abi/class? (abi/unq (:ty e))))
+          (when (and (#{"+" "-" "~" "*"} o) (abi/class? (abi/unq (:ty e))))
             (let [x (class->scalar ctx e)]
               (when-not (abi/class? (abi/unq (:ty x))) (analyze ctx {:kind "UnaryOperator" :opcode o :inner [(typed-node x)]}))))
           (case o
@@ -20051,12 +20067,12 @@
         :else
         (or (when (and (or (class-operand? l) (class-operand? r))
                        ;; (cpp-diff-1223: an overloaded comma, the built-in one when there is none)
-                       (or (not= o ",") (not (or (checking?) (abi/void? (abi/unq (:ty l))) (abi/void? (abi/unq (:ty r))))))) (operator-call ctx o [l r]))
+                       (or (not= o ",") (not (or (abi/void? (abi/unq (:ty l))) (abi/void? (abi/unq (:ty r))))))) (operator-call ctx o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (no-operator! ctx o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-amb! o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-tmpl-amb! o [l r]))
             ;; (cpp-diff-1223: the comma's operands as they are, [expr.comma]/1: `(f(), S())` had been converted by S's conversion function)
-            (if (and (= o ",") (not (checking?))) (builtin-binop o l r)
+            (if (= o ",") (builtin-binop o l r)
               (builtin-binop o (class->scalar ctx l) (class->scalar ctx r))))))
     "CompoundAssignOperator"
     (let [o (:opcode n) [ln rn] (kids n) l (analyze ctx ln) r (analyze ctx rn)]
@@ -20580,7 +20596,7 @@
           (when (and (checking?) (= :vec (:k (abi/unq (:ty a)))))
             {:op :vec-elem :e a :n (convert-scalar (rv (class->scalar ctx i)) abi/long* false) :ty (:of (abi/unq (:ty a)))
              :cat (if (= :pr (:cat a)) :xv :lv)})
-          (let [i (class->scalar ctx i) a (if (checking?) a (class->scalar ctx a))] ; (cpp-diff-1223: an object converting to a pointer too)
+          (let [i (class->scalar ctx i) a (class->scalar ctx a)] ; (cpp-diff-1223: an object converting to a pointer too)
           (let [[p ix] (if (abi/ptr? (:ty (rv a))) [(rv a) (rv i)] [(rv i) (rv a)])]
             (when *in-requirement*
               (when (and (not (checking?)) (abi/scalar? (abi/unq (:ty p))) (not (abi/ptr? (abi/unq (:ty p))))) (fail :subscript "a subscript of no pointer"))
