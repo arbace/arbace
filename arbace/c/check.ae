@@ -2819,7 +2819,7 @@
     (and (seq? s) (= 'byte-string (first s))) (byte-string-len (rest s))
     :else 1))
 
-(declare ex check-init call-builtin check-block-items binary-index-type vla?)
+(declare ex check-init call-builtin check-block-items binary-index-type vla? folded-builtin?)
 
 (defn- arith-result [op ta tb]
   (usual ta tb))
@@ -3939,6 +3939,28 @@
                        (or r1 (not (#{"stdc_rotate_left" "stdc_rotate_right"} short))))
               (bit-fold short (:v r0) bits (when (#{"clzg" "ctzg"} short) (:v r1)) (:v r1)))]
       (if (and rt bits) (res rt :v (when (some? v) (wrap v rt))) (res t-int)))
+    ;; the bit builtins that are not generic, and abs, of a constant (c-constraints-1224: the kernel's ilog2 of a constant had no value,
+    ;; `__builtin_constant_p (n) ? 63 - __builtin_clzll (n) : f (n)`); the operand converted to the parameter's type; clz and ctz of 0
+    ;; have none, nor has abs of the least value
+    ("__builtin_clz" "__builtin_clzl" "__builtin_clzll" "__builtin_clzimax" "__builtin_ctz" "__builtin_ctzl" "__builtin_ctzll" "__builtin_ctzimax"
+     "__builtin_ffs" "__builtin_ffsl" "__builtin_ffsll" "__builtin_ffsimax" "__builtin_popcount" "__builtin_popcountl" "__builtin_popcountll"
+     "__builtin_popcountimax" "__builtin_parity" "__builtin_parityl" "__builtin_parityll" "__builtin_parityimax" "__builtin_clrsb"
+     "__builtin_clrsbl" "__builtin_clrsbll" "__builtin_clrsbimax" "__builtin_bswap16" "__builtin_bswap32" "__builtin_bswap64" "__builtin_bswap128"
+     "__builtin_abs" "__builtin_labs" "__builtin_llabs" "__builtin_imaxabs")
+    (let [r0 (first ras) v (:v r0)]
+      (when (and (integer? v) (= 1 (count ras)) (not (:eff r0)))
+        (let [[_ op n] (re-matches #"__builtin_(clz|ctz|ffs|popcount|parity|clrsb|bswap|l?l?abs|imaxabs)(.*)" b)
+              bits (case n "" (if (= op "labs") (first (int-bits t-long)) (if (#{"llabs" "imaxabs"} op) 64 32)) "l" (first (int-bits t-long))
+                     ("ll" "imax") 64 (parse-long n))
+              x (.and (biginteger v) (.subtract (.shiftLeft BigInteger/ONE (int bits)) BigInteger/ONE))
+              t (cond (not= op "bswap") (if (str/ends-with? op "abs") (when ft (:ret ft)) t-int) ft (:ret ft))]
+          (when t
+            (cond (= op "bswap") (res t :v (reduce (fn [^BigInteger a i] (.or (.shiftLeft a 8) (.and (.shiftRight x (int (* 8 (long i)))) (biginteger 255))))
+                                                   BigInteger/ZERO (range (quot (long bits) 8))))
+                  (str/ends-with? op "abs") (let [a (.abs (if (.testBit x (int (dec (long bits)))) (.subtract x (.shiftLeft BigInteger/ONE (int bits))) x))]
+                                              (when (< (.bitLength a) (long bits)) (res t :v (wrap a t))))
+                  (and (#{"clz" "ctz"} op) (zero? (.signum x))) nil
+                  :else (res t :v (wrap (bit-fold (str op "g") v bits nil nil) t)))))))
     ;; queue 126: __builtin_OP_overflow_p (a, b, c): bool, folded when the three are constant (c's value ignored, but
     ;; a c with side effects is not folded)
     ("__builtin_add_overflow_p" "__builtin_sub_overflow_p" "__builtin_mul_overflow_p")
@@ -5077,6 +5099,82 @@
                         (nil? (namespace h)) (let [e (lookup (name h))] (boolean (and e (= :fn (:kind e)))))
                         :else false))))]
     (walk x)))
+
+(defn- never-constant?
+  "Whether an expression with no value here has none in gcc either, whatever fold removes (c-constraints-1224; gcc 15.2 folds the whole
+  expression first: `x || 1`, `x * 0 == 0`, `x - x == 0`, `uc < 256` of an unsigned char are constants). Only forms no fold empties are
+  said: a read (an object's name, a member, an element, a dereference of a name), an update, a call of a function of the program's; a
+  conversion, `-`, `!`, `~` of one; one compared with a constant inside the range of its types, or with another name; `+ - *` of one and a
+  constant not 0, or of two names; `?:`, `&&`, `||` where the constant does not decide. Else false: not judged."
+  [x]
+  (letfn [(nm [f] (cond (symbol? f) (when (nil? (namespace f)) (name f)) (and (seq? f) (= 'c/id (first f))) (second f)))
+          (ty [f] (unq (:t (quietly #(exi f)))))
+          (v [f] (:v (quietly #(exi f))))
+          (obj? [f] (when-let [n (nm f)] (let [e (lookup n)] (and e (= :obj (:kind e)) (not (:constexpr (:m e)))))))
+          (value? [f] (and (obj? f) (not (#{:array :fn} (:k (unq (:t (lookup (nm f)))))))))
+          (head [f] (when (and (seq? f) (symbol? (first f))) (first f)))
+          (place? [f] (or (obj? f) (let [h (head f)]
+                                     (and h (cond (= h '->) (obj? (second f))
+                                                  (str/starts-with? (name h) ".-") (place? (second f))
+                                                  (= h 'aget) (or (place? (second f)) (obj? (nth f 2 nil)))
+                                                  (= h 'arbace.core/deref) (obj? (second f)))))))
+          (update? [f] (contains? '#{set! inc! dec! pre-inc! pre-dec!} (head f)))
+          (call? [f] (when-let [n (when-let [h (head f)] (nm (if (= 'c/call h) (second f) h)))]
+                       (let [e (lookup n)]
+                         (and e (= :fn (:kind e)) (not (str/starts-with? n "__")) (or (= :i (:linkage e)) (not (folded-builtin? n)))))))
+          (conv? [f] (= 'conv (head f)))
+          (bare [f] (if (conv? f) (recur (nth f 2 nil)) f))
+          (read? [f] (let [b (bare f)] (or (value? b) (place? b))))
+          (acts? [f] (let [b (bare f)] (or (update? b) (call? b))))
+          ;; the values a read may have: of its own type and of each it is converted to
+          (span [f] (let [t (ty f) w (:bits (quietly #(exi f)))]
+                      (when (and t (int-type? t))
+                        (let [[n s] (int-bits t) n (long (if (= :bool (:k t)) 1 (or w n))) one BigInteger/ONE
+                              lo (if (and s (not= :bool (:k t))) (.negate (.shiftLeft one (int (dec n)))) BigInteger/ZERO)
+                              hi (.subtract (.shiftLeft one (int (if (and s (not= :bool (:k t))) (dec n) n))) one)]
+                          (if (conv? f)
+                            (when-let [[l h] (span (nth f 2 nil))] [(.max ^BigInteger l lo) (.min ^BigInteger h hi)])
+                            [lo hi])))))
+          (compared? [op a c]
+            (when-let [[lo hi] (and (read? a) (int-type? (ty c)) (span a))]
+              (let [k (biginteger (v c))
+                    t (usual (promote (ty a)) (promote (ty c)))
+                    lo (if (second (int-bits t)) lo (.max ^BigInteger lo BigInteger/ZERO))
+                    from (.compareTo k ^BigInteger lo) to (.compareTo k ^BigInteger hi)]
+                (and (>= from 0) (<= to 0)
+                     (case op (== !=) true (< >=) (pos? from) (> <=) (neg? to))))))
+          (two? [a b] (let [a (bare a) b (bare b)] (and (value? a) (value? b) (not= (nm a) (nm b)))))
+          (walk [f]
+            (let [h (head f) [a b c] (when (seq? f) (rest f)) n (when (seq? f) (count (rest f)))]
+              (cond
+                (or (read? f) (acts? f)) true
+                (nil? h) false
+                (= 'conv h) (walk b)
+                (and (= n 1) ('#{+ - not bit-not} h)) (walk a)
+                (= 'comma h) (or (read? a) (acts? a) (walk (last f)))
+                (and (= n 2) ('#{== != < <= > >=} h))
+                (let [va (v a) vb (v b)]
+                  (cond (or (acts? a) (acts? b)) (not= (bare a) (bare b))
+                        (integer? vb) (compared? h a b)
+                        (integer? va) (compared? ('{== ==, != !=, < >, <= >=, > <, >= <=} h) b a)
+                        :else (two? a b)))
+                (and (= n 2) ('#{+ - *} h))
+                (let [va (v a) vb (v b)]
+                  (cond (or (acts? a) (acts? b)) (not= (bare a) (bare b))
+                        (integer? vb) (and (read? a) (not (zero? vb)))
+                        (integer? va) (and (read? b) (not (zero? va)))
+                        :else (two? a b)))
+                (and (= n 2) ('#{and or} h))
+                (let [va (v a) vb (v b) stops? (fn [x] (= (= h 'or) (not (zero? x))))]
+                  (cond (acts? a) true
+                        (integer? va) (and (not (stops? va)) (walk b))
+                        (read? a) (if (integer? vb) (not (stops? vb)) (two? a b))))
+                (and (= n 3) (= '? h))
+                (let [va (v a) vb (v b) vc (v c)]
+                  (cond (integer? va) (walk (if (zero? va) c b))
+                        (or (read? a) (acts? a)) (and (integer? vb) (integer? vc) (not= vb vc))))
+                :else false)))]
+    (boolean (walk x))))
 
 (defn- eff-of
   "Items 381 and 386 (decision 86, gcc 15.2's answer data/885w v94, 22): the result r of a conversion, a unary `+` or `-`, an
@@ -7049,8 +7147,8 @@
                         ;; (fault-classes-1223: one whose value this reading does not compute had been taken as true without a word)
                         (when (and *unjudged* (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))))
                           (swap! *unjudged* conj (str (cx :file-name) ":" (if *unit* *line* (presumed *line*)) ": static assertion not judged: its condition has no value here")))
-                        ;; one that reads an object or calls a function is no constant (6.7.12p2; it was taken, c-constraints-1224)
-                        (when (and (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))) (int-type? (unq (:t r))) (case-label-reads? e)) (err! "expression in static assertion is not constant"))
+                        ;; one that no fold makes a constant (6.7.12p2; it was taken, c-constraints-1224)
+                        (when (and (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))) (int-type? (unq (:t r))) (never-constant? e)) (err! "expression in static assertion is not constant"))
                         (when (and (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))) (arith-type? (unq (:t r))) (not (int-type? (unq (:t r))))) (err! "expression in static assertion is not an integer"))
                         (when (and (some? (:v r)) (not (int-type? (unq (:t r)))) (not (#{:invalid :nullptr} (:k (unq (:t r)))))) (err! "expression in static assertion is not an integer"))
                         (if (and (integer? (:v r)) (zero? (:v r)) (not= :nullptr (:k (unq (:t r)))) (not (cx :exec-charset))) (err! "static assertion failed")))

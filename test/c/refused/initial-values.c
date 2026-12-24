@@ -25,3 +25,23 @@ int e1[0x7fffffffffffffff]; /* { dg-error "size of array .e1. exceeds maximum ob
 char e2[9223372036854775807];
 static_assert(gi); /* { dg-error "expression in static assertion is not constant" } */
 constexpr int f1 = 1; static_assert(f1); static_assert(__builtin_constant_p(gi) == 0); static_assert(((char *)&((struct T *)0)->b - (char *)0) == 8);
+int fh(int); int ga[4]; extern int fv __attribute__((aligned(8))); struct FS { int a; int b : 3; } fs;
+void f10(int x, int y, unsigned char uc) { static_assert(x == 1); } /* { dg-error "expression in static assertion is not constant" } */
+void f11(int x, int y, unsigned char uc) { static_assert(uc < 255); } /* { dg-error "expression in static assertion is not constant" } */
+void f12(int x, int y, unsigned char uc) { static_assert(x < 1u); } /* { dg-error "expression in static assertion is not constant" } */
+void f13(int x, int y, unsigned char uc) { static_assert(x && 1); } /* { dg-error "expression in static assertion is not constant" } */
+void f14(int x, int y, unsigned char uc) { static_assert(fh(1) || 1); } /* { dg-error "expression in static assertion is not constant" } */
+void f15(int x, int y, unsigned char uc) { static_assert((x, 1)); } /* { dg-error "expression in static assertion is not constant" } */
+void f16(int x, int y, unsigned char uc) { static_assert(x ? 1 : 0); } /* { dg-error "expression in static assertion is not constant" } */
+void f17(int x, int y, unsigned char uc) { static_assert(x + y); } /* { dg-error "expression in static assertion is not constant" } */
+void f18(int x, int y, unsigned char uc) { static_assert(ga[1] == 0); } /* { dg-error "expression in static assertion is not constant" } */
+void f30(int x, unsigned u, unsigned char uc, _Bool b) {
+  static_assert(x || 1); static_assert(x * 0 == 0); static_assert(!(x && 0)); static_assert(x - x == 0); static_assert(x == x); static_assert((x & 0) == 0);
+  static_assert(x ? 1 : 1); static_assert(u >= 0); static_assert(uc < 256); static_assert(uc <= 255); static_assert(b < 2); static_assert(fs.b < 4); static_assert(x <= 2147483647);
+  static_assert(x >= 0u); static_assert(x + 1 > x); static_assert(x == (int)x); static_assert((int)uc < 256); static_assert(0 || 1 || fh(1));
+  static_assert(__builtin_classify_type(x) == 1); static_assert(__builtin_has_attribute(x, aligned) == 0); static_assert(__builtin_has_attribute(fv, aligned(8))); static_assert(__builtin_classify_type(fs) == 12);
+  static_assert((__builtin_constant_p(8) ? (8 < 2 ? 0 : 63 - __builtin_clzll(8)) : fh(8)) == 3); }
+#define ILOG2(n) (__builtin_constant_p(n) ? 63 - __builtin_clzll(n) : fh(n))
+int f31[ILOG2(1024)]; static_assert(sizeof f31 == 40); static_assert(__builtin_ctzll(1ull << 40) == 40 && __builtin_ffsll(1ll << 40) == 41 && __builtin_ffs(0) == 0);
+static_assert(__builtin_popcount(0x1ffffffffull) == 32 && __builtin_popcountll(-1) == 64 && __builtin_parity(7) == 1 && __builtin_clrsb(-1) == 31 && __builtin_clrsbl(1) == 62);
+static_assert(__builtin_bswap16(0x1234) == 0x3412 && __builtin_bswap32(0x12345678u) == 0x78563412u && __builtin_bswap64(1) == 1ull << 56 && __builtin_abs(-3) == 3);

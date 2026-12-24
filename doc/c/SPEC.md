@@ -2509,7 +2509,9 @@ Refused since, in gcc's words, test/c/refused's jumps.c, linkage.c, names.c, ali
 default, a break or a continue outside its statement and a switch into a variably modified name's scope; linkages and storage classes
 that contradict each other, a function defined twice; members, parameters and tags declared twice or of another kind, incomplete
 parameters and results, a declaration without a type; alignment specifiers; designators outside their arrays; constexpr's pointers
-and ranges; the address of a register object, a member of what is no lvalue. Under `:permissive`, gcc's permerrors among them (no
+and ranges; the address of a register object, a member of what is no lvalue; a static assertion that reads or calls and that no fold
+makes a constant (`never-constant?`: gcc takes `x || 1`, `x * 0 == 0`, `uc < 256`; the forms it does not say, `x + 1 == 2`, are not
+judged). Under `:permissive`, gcc's permerrors among them (no
 type, parameter names alone, `_Atomic int *` from `int *`) are none. The reader's recovered errors (`arbace.repr.c.convert/*soft-errors*`:
 two storage classes, `constexpr` or `auto` without an initializer or with a second declarator, 18 of the programs) are the dg
 route's alone: `ci run` does not ask for them and takes such a program. Left without a word, for no program was found that breaks
