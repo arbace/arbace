@@ -2329,12 +2329,12 @@ repr/java's `print` (`arbace.repr.java.print`, `bin/repr-java print`, since 2026
 
 6. **Mode `:full`** (`bin/repr-java read --full`, since 2026-10-18; PRINTER-NOTES.md, "Mode :full
    as built"). The forms are mode `:lines`' with a record as metadata: `:java/at [start end
-   hash]` on each top-level form and each member of a top-level or member class (javac's
-   positions, UTF-16 offsets into the file's text; the hash of the form, of a class its skeleton,
-   its positioned members as their starts), and `:java/file {:text t :at [start ...]}` on the
+   mark]` on each top-level form and each member of a top-level or member class (javac's
+   positions, UTF-16 offsets into the file's text; the mark, the SHA-256 of a canonical text of the form, of a class
+   of its skeleton, its positioned members as their starts), and `:java/file {:text t :at [start ...]}` on the
    file's first form (the Java file's text, its top-level forms' starts). Without the record
    (the `:java/` keys) they are mode `:lines`' forms. `print`'s full layout, the default for them,
-   prints a declaration that is the one recorded (its hash the recorded one) as its text, a class
+   prints a declaration that is the one recorded (its mark the recorded one) as its text, a class
    through its own text with its members in their spans, and one that is not anew: an unedited
    file is the original byte for byte, and javac compiles it to the original's class files.
 
