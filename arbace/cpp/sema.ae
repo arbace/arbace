@@ -1226,12 +1226,12 @@
         ;; a const s had been const int)
         (member-decl-type n x) (member-decl-type n x)
         (#{"DeclRefExpr" "MemberExpr"} (:kind n)) (:ty x)
-        (and (checking?) (cx-decltype-closure-type scope n)) (cx-decltype-closure-type scope n)
+        (cx-decltype-closure-type scope n) (cx-decltype-closure-type scope n) ; (cpp-words-1224: the code generator's too)
         (= :lv (:cat x)) (abi/lref (:ty x))
         (= :xv (:cat x)) (abi/rref (:ty x))
         ;; (cpp-read-tail3, the checker: [expr.type]/2, a prvalue of cv T, T neither a class nor an array type, has type T:
-        ;; decltype(f4()) of `const int f4()` is int; cpp2a/concepts-decltype.C)
-        (and (checking?) (map? (:ty x)) (or (:c (:ty x)) (:v (:ty x))) (not (abi/class? (abi/unq (:ty x)))) (not (abi/arr? (:ty x)))
+        ;; decltype(f4()) of `const int f4()` is int; cpp2a/concepts-decltype.C; cpp-words-1224: the code generator's too)
+        (and (map? (:ty x)) (or (:c (:ty x)) (:v (:ty x))) (not (abi/class? (abi/unq (:ty x)))) (not (abi/arr? (:ty x)))
              (not (re-find #":k :(auto|dep|tparam|tdep|tspec)" (pr-str (:ty x)))))
         (abi/unq (:ty x))
         :else (:ty x)))))
@@ -10527,7 +10527,7 @@
     t))
 (defn- const-of
   "The type `t` const: of an array its elements, [basic.type.qualifier]/3 (the code generator: `ov(s.a[0])` of a const s had chosen ov(int &) before
-  ov(const int &), cpp-words-1224)."
+  ov(const int &), cpp-member-array-const-1224)."
   [t]
   (if (and (abi/arr? t) (not (checking?))) (assoc t :of (const-of (:of t))) (assoc t :c true)))
 (defn- cv-of "The unqualified class type `t` with the qualifiers of the type `o`." [t o] (vol-of (assoc t :c (:c o)) o))
@@ -15488,8 +15488,15 @@
                  (if (checking?) x (assoc x :binding-ty (if (abi/ref? (:mty e)) (:mty e) (abi/non-ref (:ty (:expr e)))))))
       ;; (cpp-loud-1224, the code generator: an init-capture of a lambda around this one, captured as a variable of it: `[x = 5] { int z = 9;
       ;; return [=] { return z * 10 + x; }(); }` had read the inner closure's field of the same place, z)
-      :capfield (if (and (:lam e) (:lambda ctx) (not= (:lam e) (:cls (:lambda ctx))))
-                 (if *unevaluated* {:op :opaque :id -1 :ty (abi/non-ref (:ty e)) :cat :lv} (capture-field ctx e))
+      :capfield (if (and (:lam e) (or (:lambda ctx) *unevaluated*) (not= (:lam e) (:cls (:lambda ctx))))
+                 ;; (cpp-words-1224: in a decltype's operand, which has no lambda of its own, `[z = 1] { decltype(z) q; }` had been refused as
+                 ;; dependent; const where the closure's operator() is, [expr.prim.id.unqual]/3)
+                 (if *unevaluated*
+                   (let [t (:ty e)
+                         c? (and (nil? (:lambda ctx)) (not (abi/ref? t))
+                                 (some #(and (= :fn (:e %)) (:cq (fnd (:id %)))) (.get ^java.util.HashMap (:names (:scope (abi/cls (:lam e)))) "operator()")))]
+                     {:op :opaque :id -1 :ty (if c? (const-of (abi/non-ref t)) (abi/non-ref t)) :cat :lv :binding-ty t})
+                   (capture-field ctx e))
                  (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
@@ -16230,7 +16237,7 @@
             obj (to-base-lv obj (:cls mt))]
         (if (abi/fn? (:to mt))
           {:op :mbound :obj obj :m m :fty (:to mt) :ty {:k :overload} :cat :pr}
-          {:op :mfield :obj obj :m m :ty (vol-of (cond-> (:to mt) (:c (:ty obj)) (assoc :c true)) (:ty obj)) :cat (if (= :lv (:cat obj)) :lv :xv)}))
+          {:op :mfield :obj obj :m m :ty (vol-of (if (:c (:ty obj)) (const-of (:to mt)) (:to mt)) (:ty obj)) :cat (if (= :lv (:cat obj)) :lv :xv)}))
       (fail :operator "binary " o))))
 
 (defn- cx-sure-throwing?
@@ -16973,7 +16980,7 @@
                             (when (judging?) (cx-static-access! ctx (:ucls e) nm (:uaccess e) (or qcid cid)))
                           (when (and (judging?) (:cx-access v)) (cx-static-access! ctx (:cx-cls v) nm (:cx-access v) (or qcid cid))))
                           {:op :comma :l (if (and (not (checking?)) (= :pr (:cat obj))) {:op :addr :e (materialize obj) :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr} obj)
-                           :r (var-node (:id e)) :ty (:ty v) :cat :lv})
+                           :r (var-node (:id e)) :ty (if (checking?) (:ty v) (abi/non-ref (:ty v))) :cat :lv}) ; (cpp-words-1224: of a static `int &r`, `s.r` is an int)
         (#{:fn :tmpl} (:e e))
         (let [tm (vec (keep (fn [[_ x]] (when (= :tmpl (:e x)) (:id x))) (class-lookup (or qcid cid) nm)))
               t (or (node-text n) "")
@@ -19541,7 +19548,7 @@
         default (some #(case % "=" :copy "&" :ref nil) items)
         ;; (cpp-sema-rest5, the checker: the capture-default, the simple captures and the mutability kept in the lambda's scope,
         ;; for decltype((x)) of an entity it would capture by copy, cx-decltype-closure-type)
-        fs (cond-> (new-scope :fn (:scope ctx)) (checking?) (assoc :cx-lam {:default default :mutable mutable :items items}))
+        fs (assoc (new-scope :fn (:scope ctx)) :cx-lam {:default default :mutable mutable :items items}) ; (cpp-words-1224: the code generator's too)
         lam {:cls id :caps (atom {}) :inits (atom []) :default default :encl ctx :explicit {}}
         pids (vec (map-indexed (fn [i pt] (let [pid (next-id) nm (:name (nth pn i))]
                                             (swap! *vars* assoc pid {:id pid :name nm :storage :param :fn fid
@@ -19845,7 +19852,10 @@
         _ (when ul? (abi/update-cls! id assoc :mname (str "Ul" (abi/mangle-params sps) "E" (if (zero? k) "" (dec k)) "_") :ul [sps k]))
         items (if (str/blank? intro) [] (split-captures intro))
         default (some #(case % "=" :copy "&" :ref nil) items)
-        fs (new-scope :fn (:scope ctx))
+        ;; (cpp-words-1224, the code generator: the same of a generic lambda, its specializations' scopes too, analyze-fn!*'s)
+        lam-info {:default default :mutable mutable :items items}
+        _ (when-not (checking?) (abi/update-cls! id assoc :lam-info lam-info))
+        fs (cond-> (new-scope :fn (:scope ctx)) (not (checking?)) (assoc :cx-lam lam-info))
         lam {:cls id :caps (atom {}) :inits (atom []) :default default :encl ctx :explicit {} :sealed (atom false)}
         lctx {:scope fs :fn-id nil :this-type (abi/ptr (cond-> t (not mutable) (assoc :c true))) :statics (atom []) :lambda lam}
         explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "=")) :when (not (cx-init-capture-item it))
@@ -22831,9 +22841,13 @@
   with `int &m`, and int of an `int k` whatever the object's const; the captured variable's of a capture, `[&x] { decltype(auto) r = x; }`, a structured
   binding's referenced type; or nil."
   [e x]
-  (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr"} (:kind e)))
-   (cond (:cap-of x) (decl-ty (:cap-of x))
+  (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr" "CXXDependentScopeMemberExpr"} (:kind e)))
+   (cond (and (= :comma (:op x)) (not= "DeclRefExpr" (:kind e))) (recur e (:r x)) ; (its object evaluated first)
+         (:cap-of x) (decl-ty (:cap-of x))
          (:binding-ty x) (:binding-ty x)
+         ;; (cpp-words-1224: and a static member's through an object, `decltype(s.sr)` of a `static int &sr`)
+         (= :var (:op x)) (decl-ty (:id x))
+         (and (= :deref (:op x)) (= :load (get-in x [:e :op])) (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw])) (decl-ty (get-in x [:e :e :id]))
          :else
     (let [r (when (and (= :deref (:op x)) (= :load (get-in x [:e :op]))) (get-in x [:e :e])) f (if (and (= :field (:op r)) (:raw r)) r x)]
       (when (= :field (:op f)) (:ty (nth (:fields (abi/cls (:cls f))) (:i f))))))))
@@ -24674,6 +24688,7 @@
         ;; a member's body sees the class's members: its scope is the class's for lookups
         fs (if (and cls (not (:keep-def-scope f))) (assoc fs :parent (:scope (abi/cls cls))) fs)
         fs (if (and cls (not (checking?)) (not (:static f)) (not (:lambda (abi/cls cls)))) (assoc fs :this-ty (this-type-of cls (:cq f) (:vq f))) fs)
+        fs (if-let [l (when (and cls (not (checking?))) (:lam-info (abi/cls cls)))] (assoc fs :cx-lam l) fs)
         pids (vec (map-indexed (fn [i t]
                                  (let [id (next-id) nm (nth (:param-names f) i nil)
                                        ;; (cpp-rt-own4, the code generator: the parameter's top-level const, declare-fn!'s

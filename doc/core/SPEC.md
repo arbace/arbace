@@ -36654,6 +36654,11 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   A constructor made the default one so is taken, as by g++; clang++ refuses it. A constinit variable whose initializer is not constant is refused too.
 - **`this` in an unevaluated operand** (cpp-words-1224), [expr.prim.this]/1 with /3: in a const or volatile member function `decltype((x))` and `decltype(this)` have its
   qualifiers, in the body, a trailing return type and a noexcept-specifier; they had been those of a function without any (`this-qualifiers.cpp`).
+- **`decltype`** of a member access is the member's declared type whatever the object's const, a static member's through an object too; `decltype((x))` of a variable that a
+  lambda captures by copy is the closure's member's, const where the call operator is; of a call that returns `const int`, int (`decltype-members.cpp`).
+- **An array member of a const or volatile object** (cpp-member-array-const-1224) has const or volatile elements, [basic.type.qualifier]/3 with [expr.ref]/7: `ov(s.a[0])` of a
+  const s chose ov(int &) before ov(const int &), the array alone being const; `T (&)[N]`, `for (auto &x : a)` in a const member function, `(s.*pa)[0]` and arrays of
+  arrays too. A mutable member's are not const. A member of a volatile object, by a base or a pointer to member too, is volatile to overload resolution (`member-array-const.cpp`).
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
   argument in parentheses in the texts that its readers evaluate. After `so.z`, `sp->z`, `ar[1]`, `'x'`, `true` too, and in `il<(int)a < 9>` (cpp-loud-1224,
   `less-than-operands.cpp`).
