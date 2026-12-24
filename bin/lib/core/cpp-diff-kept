@@ -2,9 +2,12 @@
 # The kept C++ programs on the core's own roads (doc/core/SPEC.md §51): test/core/kernel/cpp-diff-kept.ll, the module the crop's own
 # front end gives for test/cpp/codegen/core-kept.cpp, raised to its node program and its flat unit, run by ci's interpreter, the
 # unit's evaluator and the native emitter's image, each run's output cpp-diff-kept.gxx's.
-# Then a control a road, whose run must differ: the node program, the unit and the image with the checksum's multiplier changed.
-# The native road is equal only with its floor held to test/core/native-floor.edn (native-floor-1223, SPEC §58), and two controls
-# must raise it: the image of an emptied template set, and of one without bin.
+# Then a control a road, whose run must differ: the node program, the unit and the image with the checksum's multiplier changed
+# (on arm64, which makes the number in several words, an image with two values in one register, --regs-share, run with the
+# loader's rule of it left out, which faults). The native road is equal only with its floor held to test/core/native-floor.edn
+# (native-floor-1223, SPEC §58), and two controls must raise it: the image of an emptied template set, and of one without bin;
+# on arm64 a third, the --regs-share image with the rule in, which the loader refuses in part (corecheck's twoSlots,
+# native-check-share-1224).
 # The module is recorded and not made here, since the front end takes half a minute to load and `bin/cppi codegen-gen` judges it on
 # that sample: the module's first line is the digest of the forms it was printed from, which must be the sample's recorded one.
 # The tools' host and the two Go interpreters alone: no Python, no compiler of C++ and no C++ runtime (the wide runs,
@@ -54,11 +57,11 @@ for x in nodes core; do
 done
 # (an image's: the instruction's bytes with its form and text, since the loader gives a function whose bytes and form disagree to the
 # evaluator, and the last line again, `sha256 HEX` of the lines before it, which the loader asks; arm64 makes the number in several words, so there two values in one register, --regs-share)
-if [ $isa = amd64 ]; then cw=differs
+if [ $isa = amd64 ]; then
   sed '$d;/1099511628211/{s/b301000000010000/b501000000010000/;s/1099511628211/1099511628213/g}' "$k.img" > "$kw/m/kept.img"
   ! cmp -s <(sed '$d' "$k.img") "$kw/m/kept.img" || { echo "   FAIL cpp-diff kept: the checksum's multiplier is not in kept.img"; bad=1; }
   echo "sha256 $(sha256sum < "$kw/m/kept.img" | cut -d' ' -f1)" >> "$kw/m/kept.img"
-else cw=faults
+else
   arbace_tool -m arbace.kernel.native emit "$k.core" "$kw/m/kept.img" --isa $isa --regs loop --regs-share > "$kw/emit.log" 2>&1 < /dev/null ||
     { echo "   FAIL cpp-diff kept: no image: $(tail -1 "$kw/emit.log")"; bad=1; }
 fi
@@ -79,8 +82,8 @@ run() {
   if [ "$st" = 0 ]; then cmp -s "$kw/$n.out" "$want" && v=equal || v=differs; elif grep -q '^flatrun: fault: ' "$kw/$n.err"; then v=faults; fi
   case " $* " in *" --native-report $kw/$n.report "*)
     # each control its own rise (a80665d's N2): a kind not recorded, num.int's steps, the loader's refusals
-    case $n in control-native-empty) fw=rose:empty ;; control-native-without-bin) fw=rose:without:num.int ;; control-native-no-poll) fw=rose:refused-load ;; esac
-    case $n in control-native-*) [ "$fw" = held ] || { o=.controls; f="cpp-diff-kept native"; } ;; esac; [ -n "$f" ] || f="cpp-diff-kept $n"
+    case $n in control-native-empty) fw=rose:empty ;; control-native-without-bin) fw=rose:without:num.int ;; control-native-no-poll|control-native) fw=rose:refused-load ;; esac
+    case $n in control-native|control-native-*) [ "$fw" = held ] || { o=.controls; f="cpp-diff-kept native"; } ;; esac; [ -n "$f" ] || f="cpp-diff-kept $n"
     fv=$(nf_judge "$f" "$kw/$n.report" "$fw" "$kw/native-floor.observed$o") || v="$v, the floor not $fw" ;;
   esac
   if [ "$v" = "$w" ]; then echo "   ok   $n: $v${fv:+; $fv}"
@@ -91,8 +94,14 @@ run eval equal "$flat_exe" "$k.core"
 run native equal "$flat_exe" --native "$k.img" --native-report "$kw/native.report" "$k.core"
 run control-ci differs "$cirun" "$kw/m/kept.nodes"
 run control-eval differs "$flat_exe" "$kw/m/kept.core"
-run control-native $cw "$flat_exe" --native "$kw/m/kept.img" "$k.core"
+# (arm64's, two values in one register: the loader refuses each function the mutant changed, corecheck's twoSlots, so the evaluator
+# runs them and the floor rises; with the rule left out, flatrun --native-two-slots off, the native code runs them and faults: the
+# road's own judge, the mutant's values)
+if [ $isa = amd64 ]; then run control-native differs "$flat_exe" --native "$kw/m/kept.img" "$k.core"
+else run control-native equal "$flat_exe" --native "$kw/m/kept.img" --native-report "$kw/control-native.report" "$k.core"
+  run control-native-unchecked faults "$flat_exe" --native-two-slots off --native "$kw/m/kept.img" "$k.core"
+fi
 run control-native-empty equal "$flat_exe" --native "$kw/m/empty/kept.img" --native-report "$kw/control-native-empty.report" "$k.core"
 run control-native-without-bin equal "$flat_exe" --native "$kw/m/without-bin/kept.img" --native-report "$kw/control-native-without-bin.report" "$k.core"
-echo "core.kernel cpp-diff kept: $(wc -l < "$want") lines of g++'s on ci, eval and native, 5 controls: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
+echo "core.kernel cpp-diff kept: $(wc -l < "$want") lines of g++'s on ci, eval and native, $([ $isa = amd64 ] && echo 5 || echo 6) controls: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
 exit $bad
