@@ -36656,6 +36656,7 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   qualifiers, in the body, a trailing return type and a noexcept-specifier; they had been those of a function without any (`this-qualifiers.cpp`).
 - **`decltype`** of a member access is the member's declared type whatever the object's const, a static member's through an object too; `decltype((x))` of a variable that a
   lambda captures by copy is the closure's member's, const where the call operator is; of a call that returns `const int`, int (`decltype-members.cpp`).
+- **A string literal among elided braces** initializes one element of an array of classes, an array of characters whole (`string-elements.cpp`).
 - **An array member of a const or volatile object** (cpp-member-array-const-1224) has const or volatile elements, [basic.type.qualifier]/3 with [expr.ref]/7: `ov(s.a[0])` of a
   const s chose ov(int &) before ov(const int &), the array alone being const; `T (&)[N]`, `for (auto &x : a)` in a const member function, `(s.*pa)[0]` and arrays of
   arrays too. A mutable member's are not const. A member of a volatile object, by a base or a pointer to member too, is volatile to overload resolution (`member-array-const.cpp`).
