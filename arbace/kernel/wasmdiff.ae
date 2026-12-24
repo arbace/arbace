@@ -231,7 +231,7 @@
         hs (if ref? (conj ps :exn) ps)
         cout (push c []) ch (cond-> (push cout hs) ref? (update :labels #(conj (pop %) (assoc (peek %) :no-br true)))) ct (push ch [])
         ;; the family ref: catch_all_ref to the same handler, when it takes an exnref alone
-        extra (j (if (and (:ref (:feat c)) ref? (empty? ps) (pct? 50)) ["(catch_all_ref 0)"] [])
+        extra (j (if (and (:ref (:feat c)) ref? (empty? ps)) ["(catch_all_ref 0)"] [])
                  (if (pct? 50) ["(catch_all 1)"] [])
                  (vec (keep-indexed (fn [i ts] (when (and (empty? ts) (not= i k) (pct? 50)) (str "(catch $e" i " 1)"))) tags)))
         clauses (str "(" (if ref? "catch_ref" "catch") " $e" k " 0)" (when (seq extra) (str " " (str/join " " extra))))
@@ -252,12 +252,13 @@
 (defn- tsize [tb] [(str "table.size " tb)])
 
 (defn- tab-idx
-  "An index into table TB: a small constant (past its end too), its size less 0 to 2, any value masked to 0..7, or any value."
+  "An index into table TB: a small constant (one past the smallest table too), its size less 1 to 3 (less 0 now and then: its
+  end), any value masked to 0..3, or any value. Within bounds mostly, so that a run goes past its first table access."
   [c tb]
-  (case (weighted [[4 :small] [2 :end] [2 :mask] [1 :raw]])
-    :small [(str "i32.const " (rnd 7))]
-    :end (j (tsize tb) [(str "i32.const " (rnd 3)) "i32.sub"])
-    :mask (j (expr c :i32) ["i32.const 7" "i32.and"])
+  (case (weighted [[6 :small] [3 :end] [2 :mask] [1 :raw]])
+    :small [(str "i32.const " (rnd 3))]
+    :end (j (tsize tb) [(str "i32.const " (if (pct? 20) 0 (inc (rnd 3)))) "i32.sub"])
+    :mask (j (expr c :i32) ["i32.const 3" "i32.and"])
     :raw (expr c :i32)))
 
 (defn- gen-fref
@@ -675,7 +676,8 @@
         tags (when (:exn feat) (mapv (fn [_] (mapv (fn [_] (pick types)) (range (rnd 3)))) (range (inc (rnd 3)))))
         ntab (if (> nf 1) nf 0)
         ;; the family ref: $r's size and maximum, its active entries (a prefix), $p's entries, $x's size and maximum; the last $h
-        ;; (of two or more) in the declarative segment alone. The family bulk: the passive segments' bytes
+        ;; (of two or more) in the declarative segment alone, with any other in neither of the others. The family bulk: the
+        ;; passive segments' bytes
         nh (count hs) seen (if (> nh 1) (dec nh) nh)
         rlim (when (:ref feat) (let [n (inc (rnd 4))] [n (+ n (rnd 4))]))
         ract (when (:ref feat) (vec (for [_ (range (rnd (inc (long (first rlim)))))] (rnd seen))))
@@ -718,7 +720,7 @@
                    (j [(str "(table $r " (first rlim) " " (second rlim) " funcref)") (str "(table $x " (first xlim) " " (second xlim) " externref)")]
                       (if (seq ract) [(str "(elem (table $r) (i32.const 0) func " (str/join " " (map #(str "$h" %) ract)) ")")] [])
                       [(str "(elem $p func " (str/join " " (map #(str "$h" %) pas)) ")")]
-                      (if (> nh 1) [(str "(elem declare func $h" (dec nh) ")")] []))
+                      (let [rest (remove (set (concat ract pas)) (range nh))] (if (seq rest) [(str "(elem declare func " (str/join " " (map #(str "$h" %) rest)) ")")] [])))
                    [])
                  (if (:float feat)
                    ["(func $canon32 (param f32) (result f32) local.get 0 f32.const nan local.get 0 local.get 0 f32.eq select)"
