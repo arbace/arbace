@@ -122,6 +122,11 @@ one; F_SETLKW waits).
       (set! cmd syscall/F_SETLKW))
     (syscall/FcntlFlock (conv uintptr (hostFd f)) cmd (addr fl))))
 
+(go/func hostEndLocks "hostEndLocks ends the process's record locks on f's file, as the close of any descriptor of it does: one more of the host's, closed.
+" [^{:tag (* os/File)} f]
+  (when [(values fd err) (syscall/Dup (hostFd f))] (== err nil)
+    (syscall/Close fd)))
+
 (go/func hostGetLk "hostGetLk is fcntl's F_GETLK on f's host description (queue 550): lk struct flock's l_type, l_whence, l_start, l_len
 and l_pid in and out, as Linux answers it: F_UNLCK when no other process holds a conflicting lock (the program's own never conflict),
 else that lock's type, range and holder.
@@ -607,6 +612,34 @@ their own (MREMAP_DONTUNMAP), and that one made longer.
         (when (!= e 0)
           (return 0 e))
         (return (conv int r) nil)))
+    (return 0 nil)))
+
+(go/func hostFallocate "hostFallocate is the host's fallocate of f.\n" ^error [^{:tag (* os/File)} f ^int mode ^int64 off ^int64 n]
+  (while true
+    (let [err (syscall/Fallocate (hostFd f) (conv uint32 mode) off n)]
+      (when (!= err syscall/EINTR)
+        (return err))))
+  nil)
+
+(go/func hostCopyRange "hostCopyRange is the host's copy_file_range of n bytes from f to g, from at's places where own says so, else from the descriptions' own.\n"
+  [^{:tag (* os/File)} f ^{:tag (* os/File)} g ^{:tag (* (array 2 int64))} at ^bool ownIn ^bool ownOut ^uint64 n] :results [int64 error]
+  (let [^uintptr nr 285 ; asm-generic's numbers
+        pos (deref at)
+        ^unsafe/Pointer in nil
+        ^unsafe/Pointer out nil]
+    (when (== runtime/GOARCH "amd64")
+      (set! nr 326))
+    (when ownIn
+      (set! in (conv unsafe/Pointer (addr (aget pos 0)))))
+    (when ownOut
+      (set! out (conv unsafe/Pointer (addr (aget pos 1)))))
+    (while true
+      (let [(values r _ e) (syscall/Syscall6 nr (conv uintptr (hostFd f)) (conv uintptr in) (conv uintptr (hostFd g)) (conv uintptr out) (conv uintptr n) 0)]
+        (when (== e syscall/EINTR)
+          (continue))
+        (when (!= e 0)
+          (return 0 e))
+        (return (conv int64 r) nil)))
     (return 0 nil)))
 
 (go/func hostRename "hostRename is the host's renameat2 with flags.\n" ^error [^string from ^string to ^int flags]

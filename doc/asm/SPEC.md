@@ -41,10 +41,20 @@ GNU as's tokens as LLVM's AsmLexer makes them for an x86 ELF target (llvm-projec
   string (a cpp line marker `# 1 "f.c"` included), and `//` and `/* */` are comments too (`/* */` may span lines);
 - identifiers `[A-Za-z_.][A-Za-z0-9_.$?]*`; `.` alone is the location counter; a `.` and digits a float when no identifier
   character follows (`.5`, but `.2byte` an identifier);
-- integers: decimal, `0x` hex, `0b` binary, a leading `0` octal, a character `'a` or `'a'` (`'\n'`), the darwin suffixes
+- integers: decimal, `0x` hex, `0b` binary, a leading `0` octal, a character `'a'` (`'\n'`; an escape it knows no meaning of
+  its own character, `'\q'` q), the darwin suffixes
   `U`, `L`, `LL`, `UL`, `ULL` skipped; `1f` and `2b` (digits and `f` or `b` before a non-identifier character) a local
   label's reference; floats decimal (`1.5`, `1e10`, `2.`) and hex (`0x1.8p3`);
-- strings `"..."` with gas's escapes (`\b \f \n \r \t \" \\`, `\ooo` octal, `\xhh` hex, any other character itself);
+- strings `"..."` with llvm-mc's escapes (`\b \f \n \r \t \" \\`, `\ooo` octal, `\xh...` hex, its low byte); a new line inside
+  a string kept (a CR LF its CR), as llvm-mc keeps it with a warning;
+- what llvm-mc 23.1.5 refuses of a literal, the statement is refused with its words (repr-asm-escapes-1224; AsmParser.cpp's
+  parseEscapedString, AsmLexer.cpp's LexQuote and LexSingleQuote): an escape it does not know (`\q`, `\a`, `\'`, a backslash
+  before a new line) "invalid escape sequence (unrecognized character)", `\x` without a hex digit "invalid hexadecimal escape
+  sequence", an octal past 255 "invalid octal escape sequence (out of range)", a string not closed "unterminated string
+  constant", a character not closed after it (`'a`, `'ab'`, `'\x41'`) "single quote way too long". The lexer gives such a
+  literal as a token `:error` of those words and the statement that holds it is refused, so a macro's body, lexed only to find
+  its `.endm`, is refused where it is used, as llvm-mc parses it (`\a` a macro's argument there). Plan 9's strings and
+  characters keep the earlier rules: a string ends at its line's end, an unknown escape is its character, a closing `'` optional;
 - punctuators `, ( ) [ ] { } $ % * + - / : ~ ! = < > | & ^ @ \` and `<< >> <= >= <> == != && || ->`.
 
 The arm64 dialects (AR1, LLVM's `AArch64MCAsmInfo.cpp`): ELF's and COFF's comment string is `//` and `#` is a line comment only at

@@ -87,11 +87,19 @@
 ;; instantiation).
 (def cx-lazy-hook (atom nil))
 (def ^:dynamic *peek* false)
-(defn cls [id]
+(def ^:dynamic *unstable* nil) ; an atom set when a judgement looks at a class not finished yet (sema's remembered keeps no such answer)
+(defn- cls* [id]
   (let [c (get @*classes* id)]
     (if (and (:cx-lazy c) (not *peek*))
       (if-let [h @cx-lazy-hook] (do (h id) (get @*classes* id)) c)
       c)))
+(defn cls
+  "The class `id`. A look at one not finished yet, from anywhere, marks the judgement under way, *unstable*: its answer may change with
+  the class's definition (cpp-atom-memo-1224)."
+  [id]
+  (let [c (cls* id)]
+    (when (and c (not (:finished c))) (when-let [u *unstable*] (reset! u true)))
+    c))
 (defn cls-peek [id] (get @*classes* id))
 (defn cls-of [t] (cls (:id (unq t))))
 (defn update-cls! [id f & args] (apply swap! *classes* update id f args))
@@ -233,6 +241,24 @@
   "Whether class `id` is packed by its own attribute: one member it does not pack takes it from the class (g++'s cant_pack)."
   [id]
   (let [c (cls id)] (boolean (and (:packed-attr c) (every? #(packable? (:ty %)) (:fields c))))))
+
+(defn packed-field?
+  "cpp-packed-ref-1224: whether member `i` of class `id` is a packed field in g++'s sense, DECL_PACKED: packed by its own attribute,
+  or by its class's when the class packs its type (packable?), of a type whose alignment is more than a byte (check_field_decls,
+  handle_packed_attribute), no bit-field (whose own rule is sema's) and no reference. #pragma pack lowers the alignment and packs no field.
+  The type's alignment is its typedef's when one is written (:talign, GCC's TYPE_ALIGN of the variant): `typedef int al1
+  __attribute__((aligned(1)));` makes no packed field."
+  [id i]
+  (let [f (some-> (cls id) :fields (nth i nil))]
+    (boolean (and f (not (:bits f)) (not (ref? (unq (:ty f))))
+                  (or (:packed f) (and (:cpacked f) (packable? (:ty f))))
+                  (> (long (or (:talign f) (align-of (:ty f)))) 1)))))
+
+(defn packed-type?
+  "cpp-packed-ref-1224: whether the type `t` is itself packed (GCC's TYPE_PACKED), a class packed by its own attribute: a
+  reference to it binds a packed field directly."
+  [t]
+  (let [u (unq t)] (boolean (and (class? u) (packed-class? (:id u))))))
 
 (defn- nonvirtual-subobjects
   "[[class-id offset] ...] of the non-virtual subtree of class `x` at `off` (itself first)."
@@ -533,7 +559,7 @@
 (def op-codes
   {"new" "nw" "new[]" "na" "delete" "dl" "delete[]" "da" "+" "pl" "-" "mi" "*" "ml" "/" "dv" "%" "rm" "&" "an" "|" "or"
    "^" "eo" "=" "aS" "+=" "pL" "-=" "mI" "*=" "mL" "/=" "dV" "%=" "rM" "&=" "aN" "|=" "oR" "^=" "eO" "<<" "ls" ">>" "rs"
-   "<<=" "lS" ">>=" "rS" "==" "eq" "!=" "ne" "<" "lt" ">" "gt" "<=" "le" ">=" "ge" "<=>" "ss" "!" "nt" "&&" "aa" "||" "oo"
+   "<<=" "lS" ">>=" "rS" "==" "eq" "!=" "ne" "<" "lt" ">" "gt" "<=" "le" ">=" "ge" "<=>" "ss" "!" "nt" "co_await" "aw" "&&" "aa" "||" "oo"
    "++" "pp" "--" "mm" "," "cm" "->*" "pm" "->" "pt" "()" "cl" "[]" "ix" "~" "co"})
 (def unary-op-codes {"+" "ps" "-" "ng" "&" "ad" "*" "de"})
 
@@ -758,6 +784,8 @@
   {"neg" "ng" "!" "nt" "~" "co" "?" "qu" "+" "pl" "-" "mi" "*" "ml" "/" "dv" "%" "rm" "<<" "ls" ">>" "rs" "&" "an" "|" "or"
    "^" "eo" "<" "lt" ">" "gt" "<=" "le" ">=" "ge" "==" "eq" "!=" "ne" "&&" "aa" "||" "oo"})
 
+(declare decl-name)
+
 (defn- mangle-expr
   "<expression> of a dependent template argument (5.1.6): an int literal L i n E, a non-type parameter T_, an
   operator's code and operands, sizeof's st <type>, a member of a dependent class sr <type> <name> (a template-id's
@@ -825,6 +853,8 @@
               (if i
                 (str (if left? "fL" "fR") c (mangle-expr (if left? i p)) (mangle-expr (if left? p i)))
                 (str (if left? "fl" "fr") c (mangle-expr p))))
+      ;; (cpp-diff-6-1224: a call of a function with arguments of no dependent type, cl L <mangled-name> E <expression>* E)
+      :call (str "clL" (decl-name {:decl [:fn (:fn x)]}) "E" (apply str (map mangle-expr (:args x))) "E")
       "sizeof" (str "st" (mangle-type* (:type x)))
       ;; (cpp-s13: sizeof...(P) of a template parameter pack P, Itanium 5.1.6's sZ <template-param>; <bits/stl_iterator_base_funcs.h>'s
       ;; signatures under <format>)
@@ -1039,7 +1069,7 @@
                   :ptr (sub-or [:t sk] #(str "P" (mangle-type* (:to bare))))
                   :ref (sub-or [:t sk] #(str "R" (mangle-type* (:to bare))))
                   :rref (sub-or [:t sk] #(str "O" (mangle-type* (:to bare))))
-                  :arr (sub-or [:t sk] #(str "A" (let [n (:n bare)] (if (map? n) (template-param (:i n)) n)) "_" (mangle-type* (:of bare))))
+                  :arr (sub-or [:t sk] #(str "A" (let [n (:n bare)] (cond (= :texpr (:k n)) (mangle-expr n) (map? n) (template-param (:i n)) :else n)) "_" (mangle-type* (:of bare))))
                   :mptr (sub-or [:t sk] #(str "M" (mangle-type* (if (map? (:cls bare)) (:cls bare) {:k :class :id (:cls bare)}))
                                                 (if (= :fn (:k (:to bare))) (str (when (:vq (:to bare)) "V") (when (:cq (:to bare)) "K") (mangle-type* (dissoc (:to bare) :cq :vq))) (mangle-type* (:to bare)))))
                   ;; (cpp-rt-own4: a non-throwing function type's Do, <exception-spec> of Itanium 5.1.5.3: sema's mptr-fn-node of a
