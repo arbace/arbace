@@ -3632,7 +3632,12 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
 
   Only an operation (`+ - * & | ^ ~`, a sign, a comparison, `<<`) of integers whose new order can be SEEN is rewritten: another
   sequence of effects, or a read of what an effect may change on another side of one. Every other form stays as it was read, and
-  so does one with a volatile or an _Atomic operand (the rules above order it). Measured beside gcc 15.2 at -O0: LIMITS_ROWS
+  so does one with a volatile or an _Atomic operand (the rules above order it). Measured beside gcc 15.2, -O0 and -O2
+  alike, on rows of test/core/diff/order_rest.py: of 2,600 random expressions one to three operations deep 8 are read in another order
+  than gcc's, of 900 of the shapes the integer expressions with a call of our C corpora have, none.
+  **Named limits**, the 8, each silent: a conditional under a negation, a complement or a conversion (`-(f () ? 7 : gl) + ((fu (), a) ^ c)`,
+  `~(m ? f () : g) + (h (), c)`, and one whose value a comparison or an `|` takes); `-(g - f ()) ^ ~(a + b)` and `((h (), f ()) - (k () - 7)) ^ ~g`,
+  a complement beside a difference under one `^`; `(x & -g) - ((f () - 5) + -h ())`; `(unsigned short) g ^ (unsigned short) (fu () - 3)` in a wider type.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
