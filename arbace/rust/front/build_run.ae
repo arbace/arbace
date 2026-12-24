@@ -732,9 +732,14 @@
                  (let [[_ _ a tyf] rv va (operand a)
                        ;; (queue 566 (C6 L1): an array's pointer to a slice's, `&[u8; N] as &[u8]`: the pointer, then N, as CTFE's
                        ;; unsize_into writes the metadata: sys::path's `str::from_utf8(&[b'/'])`)
-                       n (let [st (:tc (meta (:ty va))) tt (:tc (meta tyf))]
-                           (when (and (vector? st) (#{:ref :ptr} (first st)) (vector? tt) (vector? (last tt)) (= :slice (first (last tt))))
-                             (let [pt (last st)] (when (and (vector? pt) (= :array (first pt)) (vector? (nth pt 2 nil)) (= :cval (first (nth pt 2))))
+                       n (let [st (:tc (meta (:ty va))) tt (:tc (meta tyf))
+                               ;; (rust-front-diff-4-1224: a struct's last field, `&W { a, t: [1, 2, 3] }` as `&W<[i32]>`; was no unsizing)
+                               [sp tp] (loop [a (when (vector? st) (last st)) b (when (vector? tt) (last tt)) i 0]
+                                         (if (and (vector? a) (vector? b) (= :adt (first a) (first b)) (= (second a) (second b)) (< i 16))
+                                           (recur (second (peek (vec (tc/variant-fields (second a) (nth a 2))))) (second (peek (vec (tc/variant-fields (second b) (nth b 2))))) (inc i))
+                                           [a b]))]
+                           (when (and (vector? st) (#{:ref :ptr} (first st)) (vector? tp) (= :slice (first tp)))
+                             (let [pt sp] (when (and (vector? pt) (= :array (first pt)) (vector? (nth pt 2 nil)) (= :cval (first (nth pt 2))))
                                                    (parse-long (str (second (nth pt 2))))))))
                        vt (when-not n (or (when vt-alloc (vt-alloc (second tyf) (second (:ty va)))) (no "an unsizing cast without its vtable" rv)))]
                    (when-not (= 8 (count (:bytes va))) (no "an unsizing cast of a fat pointer" rv))
@@ -4616,7 +4621,13 @@
                           reified (for [blk reach st (:stmts blk)
                                         :let [rv (when (and (seq? st) (= 'assign (first st))) (nth st 2 nil))]
                                         :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
-                                        :let [c (nth rv 2 nil) t (when (and (seq? c) (= 'const (first c))) (:tc (meta (nth c 2 nil))))]
+                                        ;; (one reified out of a local too, `let g = gn::<i32>; let f: fn(i32) -> i32 = g;`: a29f's M1)
+                                        :let [t (if (= "rf-reified-constants" tc/*fault*)
+                                                  (let [c (nth rv 2 nil)] (when (and (seq? c) (= 'const (first c))) (:tc (meta (nth c 2 nil)))))
+                                                  (let [o (nth rv 2 nil) p (when (and (seq? o) (#{'copy 'move} (first o))) (second o))]
+                                                    (if p
+                                                      (when (and (seq? p) (= 2 (count p)) (integer? (second p))) (:tc (meta (:ty (nth (:locals (:body inst)) (second p) nil)))))
+                                                      (:tc (meta (nth o 2 nil))))))]
                                         :when (and (vector? t) (= :fndef (first t)))]
                                     t)
                           ;; (queue 600g: and a closure unsized to a `dyn Fn*` (lang_start's `&move || ..` as `&dyn Fn() -> i32`):
