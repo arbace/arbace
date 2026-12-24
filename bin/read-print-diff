@@ -1,0 +1,92 @@
+#!/bin/bash
+# read-print-diff-1224's sample: the same programs asked of each crop's reader and printer. Each file of the table below, and
+# each of its variants (test/read-print-diff/lex.ae: CRLF, no last new-line, a byte order mark, trailing white space, blank
+# lines, tabs, comments, nested comments, line comments, comments at the lines' ends, non-ASCII in comments, commas, where the
+# language allows each), is read in mode :full and printed back (byte for byte, else a fault) and read in mode :lines (the
+# forms equal to the original's, else a fault); the control (lex.ae's: the first digit of a decimal number changed) must give
+# other forms, and a probe (a small text the corpus lacks, ad/LANG.ae's :probes) is printed back alone. A row a text:
+# LANG NAME VARIANT FULL FORMS, judged against test/read-print-diff/known.tsv (each row as recorded; the checkout's root as
+# ROOT). The property: `read` then `print` gives the text byte for byte; `read` of a text printed from the forms with other
+# white space, comments and line ends gives the same forms.
+#
+# Usage: bin/read-print-diff [--record] [LANG...]
+#   LANG     scheme clojure c cpp llvm asm mlir rust (in one process each: test/read-print-diff/driver.ae), python haskell
+#            (through their command lines: gen.ae writes the texts, cli/LANG.bash reads and prints them, cmp-forms.ae
+#            compares the forms); default all
+#   --record the rows written to test/read-print-diff/known.tsv (the languages run replace their own rows)
+# Work and rows under .tmp/read-print-diff/ (nothing tracked written but by --record). Stage 0 with 4 GiB of address space
+# at most a process. Exit 1 when a row differs from its known one.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+T=$root/test/read-print-diff
+O=$root/.tmp/read-print-diff
+record=0
+[ "${1:-}" = --record ] && { record=1; shift; }
+all="scheme clojure c cpp llvm asm mlir rust python haskell"
+langs=${*:-$all}
+# the sample: its files, a language's
+files() {
+  case $1 in
+    scheme) echo "test/core/diff/managed/scheme.sps" ;;
+    clojure) echo "test/core/clojure/cdiff/kept/src/cdiff/constants.ae" ;;
+    c) echo "test/core/kernel/c-sample.c" ;;
+    cpp) echo "test/cpp/codegen/lambda-pointers.cpp test/read-print-diff/rows/lambda-row.cpp test/read-print-diff/rows/module-row.cpp" ;;
+    llvm) echo "test/core/kernel/llvm-addronly.ll" ;;
+    asm) echo "test/core/kernel/mach-amd64-auxv.s" ;;
+    mlir) echo "test/mlir/synth/arith-int/minsi-i1.mlir" ;;
+    rust) echo "test/rust/synthetic/casts.rs" ;;
+    python) echo "test/core/diff/managed/python.py" ;;
+    haskell) echo "test/core/diff/managed/haskell.hs" ;;
+    *) echo "read-print-diff: no language $1" >&2; return 1 ;;
+  esac
+}
+mkdir -p "$O"
+in_process() { # LANG FILE...: the driver
+  local lang=$1; shift
+  ( ulimit -v 4194304
+    case $lang in c|cpp) . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot >&2 || exit 1 ;; esac
+    arbace_tool "$T/driver.ae" "$lang" "$T" "$@" )
+}
+cli() { # LANG FILE...: the command lines
+  local lang=$1; shift
+  local W=$O/w/$lang
+  rm -rf "$W"; mkdir -p "$W"
+  ( ulimit -v 4194304
+    arbace_tool "$T/gen.ae" "$lang" "$T" "$W" "$@" 2>"$W/gen.err" >"$W/gen.out" || { echo "gen failed" >&2; exit 1; }
+    . "$T/cli/$lang.bash"
+    full_read; lines_read
+    arbace_tool "$T/cmp-forms.ae" "$T" "$W/lines" 2>"$W/cmp.err" | awk -F'\t' '{print $1"__"$2"\t"$3"\t"$4"\t"$5}' | sort > "$W/forms.tsv"
+    for f in "$W"/in/*; do
+      b=${f##*/}; key=${b%.*}; p=$W/printed/$b
+      if [ ! -f "$p" ]; then full="ERR not printed"
+      elif cmp -s "$f" "$p"; then full=ok
+      else full="DIFF at $(cmp "$f" "$p" 2>&1 | sed 's/.*char \([0-9]*\).*/\1/' | head -1)"; fi
+      [ "${key##*__}" = control ] && full=-
+      fr=$(awk -F'\t' -v k="$key" '$1 == k {print $2}' "$W/forms.tsv")
+      case ${key##*__} in orig|probe) fr=-;; esac
+      printf '%s\t%s\t%s\t%s\t%s\n' "$lang" "${key%__*}" "${key##*__}" "$full" "${fr:-ERR no forms}"
+    done )
+}
+status=0
+for lang in $langs; do
+  spec=$(files "$lang") || exit 2
+  list=$spec
+  out=$O/$lang.tsv
+  case $lang in
+    python|haskell) cli "$lang" $list ;;
+    *) in_process "$lang" $list ;;
+  esac 2>"$O/$lang.err" | sed "s|$root|ROOT|g" | sort > "$out"
+  if [ "$record" = 1 ]; then
+    { [ -f "$T/known.tsv" ] && awk -F'\t' -v l="$lang" '$1 != l' "$T/known.tsv"; cat "$out"; } | sort > "$O/known.tsv"
+    cp "$O/known.tsv" "$T/known.tsv"
+    echo "$lang: $(wc -l < "$out") rows recorded"
+  else
+    awk -F'\t' -v l="$lang" '$1 == l' "$T/known.tsv" | sort > "$O/$lang.known"
+    if cmp -s "$O/$lang.known" "$out"; then echo "$lang: $(wc -l < "$out") rows as known"
+    else echo "$lang: rows differ from the known ones (< known, > now):"; diff "$O/$lang.known" "$out" | grep '^[<>]'; status=1; fi
+  fi
+done
+exit $status

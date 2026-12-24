@@ -1153,6 +1153,26 @@
           (and (= c \,) (zero? d)) (recur (inc i) d nil (inc i) (conj out (subs t start i)))
           :else (recur (inc i) d nil start out))))))
 
+(defn- decomment
+  "A text with its comments as white space of their length (offsets in it are the text's), outside
+  literals (an escaped character in a literal skipped): lambda-form's text, whose captures and the text between them and the
+  body it reads (read-print-diff-1224, L5: `[] /**/ (int k) /**/ { ... }` is a lambda, as without the comments)."
+  ^String [^String t]
+  (let [n (.length t) b (StringBuilder.)]
+    (loop [i 0 q nil]
+      (if (>= i n)
+        (str b)
+        (let [c (.charAt t i) c2 (when (< (inc i) n) (.charAt t (inc i)))]
+          (cond
+            q (do (.append b c)
+                  (cond (and (= c \\) c2) (do (.append b c2) (recur (+ i 2) q))
+                        (= c (char q)) (recur (inc i) nil)
+                        :else (recur (inc i) q)))
+            (or (= c \") (= c \')) (do (.append b c) (recur (inc i) c))
+            (and (= c \/) (= c2 \*)) (let [e (.indexOf t "*/" (int (+ i 2))) e (if (neg? e) n (+ e 2))] (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
+            (and (= c \/) (= c2 \/)) (let [e (.indexOf t "\n" (int i)) e (if (neg? e) n e)] (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
+            :else (do (.append b c) (recur (inc i) nil))))))))
+
 (defn- conv-instance
   "queue 771: an explicit instantiation's text read whole as a type that is a conversion function's name, (operator conv (fn PS
   R)) or that name under its class's qualifiers (cpp/scope C ... (operator conv (fn PS R))): [the function's name, (operator conv
@@ -1194,7 +1214,7 @@
         (when start [(str (subs body 0 start) "__ID__" (subs body e)) (subs body start e)])))))
 
 (defn- lambda-form [n]
-  (let [^String t (or (ntext n) (gap :lambda "a lambda in a macro"))
+  (let [^String t (decomment (or (ntext n) (gap :lambda "a lambda in a macro")))
         [b _] (rng n)
         close (loop [i 1 d 1] (cond (>= i (count t)) (gap :lambda "captures") (= \[ (.charAt t i)) (recur (inc i) (inc d))
                                     (= \] (.charAt t i)) (if (= d 1) i (recur (inc i) (dec d))) :else (recur (inc i) d)))
@@ -3489,7 +3509,7 @@
   between the items as the directives are. One the forms do not spell is a text form."
   [^String s]
   ;; a line whose ; a macro writes (`module :private SEMI`, pmp-6.C) is matched to its end and kept as a text form
-  (let [m (re-matcher #"(?m)^[ \t]*((export[ \t]+)?(module|import)\b[^;\n{}]*;|(export[ \t]+)?(?:module|import)[ \t]+[:A-Za-z_<\"][^;\n{}()=,/]*?(?=[ \t]*(?://[^\n]*)?$))" s)
+  (let [m (re-matcher #"(?m)^[ \t]*((export(?:[ \t]|/\*[^\n]*?\*/)+)?(module|import)\b[^;\n{}]*;|(export[ \t]+)?(?:module|import)[ \t]+[:A-Za-z_<\"][^;\n{}()=,/]*?(?=[ \t]*(?://[^\n]*)?$))" s)
         cmts (let [v (java.util.ArrayList.)]
                (loop [i 0]
                  (when (< i (.length s))
@@ -3515,7 +3535,9 @@
       (if (.find m)
         (let [b (.start m 1) e (.end m 1) t (.group m 1)
               ex (boolean (.group m 2))
-              body (str/trim (subs t (+ (if ex (.length (.group m 2)) 0) (count (.group m 3))) (dec (count t))))
+              ;; a block comment on the line is white space (read-print-diff-1224, L5: `export /* c */ module /* c */ a;`)
+              body (str/trim (str/replace (subs t (+ (if ex (.length (.group m 2)) 0) (count (.group m 3))) (dec (count t)))
+                                          #"\"[^\"]*\"|<[^>]*>|/\*.*?\*/" #(if (str/starts-with? % "/*") " " %)))
               id #"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*"
               f (if (= (.group m 3) "module")
                   (cond
