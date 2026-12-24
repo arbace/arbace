@@ -10077,17 +10077,20 @@
 (defn diagnose
   "The diagnostics of the C++ file at `path` (named `main`, as the oracle names it), read at the standard `std` with the
   options `args`: {:diags [...] :other n (errors outside the main file) :declines n :unjudged [{:line :col :msg} ...]} or
-  {:refused why :message m}; :unjudged, the static_asserts it does not judge, each with its reason (fault-classes-1223)."
-  [^String path ^String main ^String std args]
+  {:refused why :message m}; :unjudged, the static_asserts it does not judge, each with its reason (fault-classes-1223).
+  `parsed`, when given, is the file as arbace.repr.cpp.native/parse-file read it with the headers in full, not read again
+  (cpp-checker-road-1224: the code generator's own parse)."
+  ([path main std args] (diagnose path main std args nil))
+  ([^String path ^String main ^String std args parsed]
   (try
     (binding [*walk-cache* (atom nil) *unjudged* (atom [])]
     (let [sema? (not= "0" (System/getenv "REPR_CPP_DIAG_SEMA"))
-          u (assoc (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
+          u (assoc (or parsed (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
                              ;; (queue 577: the tokens' spellings, for atomic-builtin-args, in a file that calls an __atomic built-in)
                              native/*spellings* (str/includes? (latin1 path) "__atomic_")]
                      (let [t0 (System/nanoTime) r (native/parse-file path main std args)]
                        (when (System/getenv "CPP_DIAG_PROF") (binding [*out* *err*] (println "DPROF parse" (quot (- (System/nanoTime) t0) 1000000))))
-                       r))
+                       r)))
                    :dir (.getParent (.getAbsoluteFile (java.io.File. path))) :std std :args (vec args))
           _ (reset! *walk-cache* {:root (:nodes u)})
           src (latin1 path)
@@ -10215,7 +10218,31 @@
     ;; (843's review, M1: the parse's nesting bound refused by name, as read-cpp-native refuses it, where the Error went on
     ;; to the dg check's catch as a crash; the evaluator's own StackOverflowError stays one)
     (catch StackOverflowError e
-      (or (ps/nest-refusal e) (throw e)))))
+      (or (ps/nest-refusal e) (throw e))))))
+;; cpp-checker-road-1224: the diagnoses for which a C++ build refuses a program (arbace.cpp.codegen/gen-file, the roads `bin/cppi codegen` and
+;; Arbace's own IR route). The code generator does not make them, and built such a program without a word. The checker also refuses right
+;; programs (doc/cpp/SPEC.md §15.1, "The checker's part in a build"), so a diagnosis stands here only when it
+;; was measured and never wrong over the right programs; every other error of the checker is `repr-cpp check`'s alone. A new row comes with
+;; that measurement. A row: the diagnosis's :rule and its text.
+(def road-diagnoses
+  [[:sema #"^is a private member of \("]                                    ; [class.access]: private and protected members, destructors
+   [:sema #"^conversion to non-scalar type requested \("]                   ; [over.match.copy]: an explicit constructor in copy-initialization
+   [:sema #"^cannot derive from 'final' base \("]                           ; [class.pre]/5
+   [:sema #"^virt-specifier rule \("]                                       ; [class.virtual]/4-5: override, final
+   [:covariant #"^"]                                                        ; [class.virtual]/8: an overrider's return type
+   [:sema #"^uninitialized const or reference member in a constructor \("]  ; [class.base.init]/9.1
+   [:sema #"^ambiguating new declaration \("]                               ; [over.dcl]: functions that differ in their return type alone
+   [:default-arg #"^redefinition of default argument of "]                  ; [dcl.fct.default]/4
+   [:sema #"^static assertion failed \("]])                                 ; [dcl.pre]/10
+
+(defn road-error
+  "The first error of the C++ file at `path`, read as `parsed`, that road-diagnoses holds, as a line for the user, or nil. A
+  refusal of the checker's (a construct it does not judge) is no error."
+  [^String path ^String main ^String std args parsed]
+  (some (fn [{:keys [line col kind rule msg]}]
+          (when (and (= :error kind) (some (fn [[r re]] (and (= r rule) (re-find re (str msg)))) road-diagnoses))
+            (str main ":" line ":" col ": error: " msg)))
+        (:diags (diagnose path main std args parsed))))
 
 (defn format-diag ^String [^String main {:keys [line col kind msg rule]}]
   (str main ":" line ":" col ": " (name kind) ": " msg " [" (name rule) "]"))
