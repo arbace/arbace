@@ -263,9 +263,16 @@
     :enum (size-of (enum-under t))
     :array (when (and (:n t) (not (:vla t)))
              (when-let [s (size-of (:of t))]
-               (let [n (*' s (:n t))] (when (< n Long/MAX_VALUE) (long n)))))
+               (let [n (*' s (:n t))] (when (<= n Long/MAX_VALUE) (long n)))))
     (:struct :union) (let [^HashMap r (:rec t)] (when (.get r :complete) (.get r :size)))
     nil))
+
+(defn- too-large?
+  "Whether an array type's size is past the largest object's, 2^63 - 1 bytes, where size-of has none."
+  [t]
+  (and (= :array (:k t)) (:n t) (not (:vla t))
+       (or (too-large? (:of t))
+           (when-let [s (size-of (:of t))] (> (*' s (:n t)) Long/MAX_VALUE)))))
 
 (declare align-of*)
 
@@ -786,7 +793,7 @@
   [m]
   (keep (fn [[n args]] (when (= "cleanup" n) (ident (first args)))) (decl-attr-items m)))
 
-(declare ex const-int check-type parse-type)
+(declare ex exi const-int check-type parse-type)
 
 (def unsupported-key
   "The key of a check's :results that holds the first construct of the unit that gcc gives an effect ci doesn't implement and no node
@@ -1042,12 +1049,32 @@
           :else t))
       t)))
 
+(defn- user-align!
+  "The alignment `v` a program asks for, or nil after gcc's error (c-attribs.cc's check_user_alignment): a negative one, one that is no
+  power of 2 and one past 2^28, all of which stood as they were given (sizes-1224: _Alignas(4294967304) was an alignment)."
+  [v]
+  (let [no! (fn [msg] (let [^ArrayList es (cx :errors) n (.size es)]
+                        (err! msg)
+                        ;; one declaration's attribute is read more than once
+                        (when (and (< n (.size es)) (< (.indexOf es (.get es n)) n)) (.remove es (int n))))
+              nil)]
+    (cond
+      (zero? v) 0
+      (or (neg? v) (not= 1 (.bitCount (biginteger v)))) (no! (str "requested alignment '" v "' is not a positive power of 2"))
+      (> v 268435456) (no! (str "requested alignment '" v "' exceeds maximum 268435456"))
+      :else (long v))))
+
 (defn- aligned-value
   "The alignment an `aligned` attribute's arguments give (none: the target's largest, 16)."
   [args]
   (if (empty? args)
     16
-    (let [v (const-int (first args))] (if (and v (pos? v)) (long v) nil))))
+    (let [v (some-> (const-int (first args)) user-align!)] (when (and v (pos? v)) v))))
+
+(defn- alignas-value
+  "The alignment that _Alignas's constant expression `x` gives (0: none), or nil."
+  [x]
+  (let [v (:v (exi x))] (if (integer? v) (user-align! v) v)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Constants
@@ -1223,6 +1250,10 @@
               al (if-let [ra (.get r :min-align)] (max al (long ra)) al)]
           (.put r :size (align-up (quot (+' @off 7) 8) al))
           (.put r :align al))))
+    ;; sizes-1224: gcc's finish_struct; a size past 64 bits was cut to them, or an oversized member counted as none
+    (when (or (> (.get r :size) Long/MAX_VALUE) (some #(too-large? (:t %)) members))
+      (err! (str "type '" (tstr {:k kind :rec r}) "' is too large"))
+      (.put r :size (long (.get r :align))))
     (.put r :members (vec out))
     ;; GNU's structures of variable size (CS106): a member of variable size makes the record's size the run time's;
     ;; the builder lays it out again at run time with the members' alignments (member-align: packed, #pragma pack)
@@ -1520,7 +1551,7 @@
   "queue 873: the strictest of a declaration's alignment specifiers after its first (:c/alignas-more), nil when it has none."
   [m]
   (when-let [as (:c/alignas-more m)]
-    (reduce max 0 (map (fn [[k x]] (if (= k :type) (min-align-of (parse-type x)) (or (:v (exi x)) 0))) as))))
+    (reduce max 0 (map (fn [[k x]] (if (= k :type) (min-align-of (parse-type x)) (or (alignas-value x) 0))) as))))
 
 (defn- param-vectorize
   "queue 873: a parameter's type `t` with its own attributes that change it (mode, vector_size; vectorize), wherever the parameter
@@ -1698,6 +1729,13 @@
                           (and (integer? n) (neg? n))
                           (do (err! (if *decl-name* (str "size of array '" *decl-name* "' is negative") "size of unnamed array is negative"))
                               (arr el 1))
+                          ;; sizes-1224: a count past 2^63 - 1 stopped the read, an array of more bytes had no size
+                          (and (integer? n) (> n Long/MAX_VALUE))
+                          (do (err! (if *decl-name* (str "size of array '" *decl-name* "' is too large") "size of unnamed array is too large"))
+                              (arr el 1))
+                          (and (integer? n) (not (:vla-expr r)) (not (vla? el)) (when-let [s (size-of el)] (> (*' s n) Long/MAX_VALUE)))
+                          (do (err! (str "size of array" (when *decl-name* (str " '" *decl-name* "'")) " exceeds maximum object size '9223372036854775807'"))
+                              (arr el 1))
                           ;; an array of a variably modified element is itself a VLA (6.7.7.3)
                           (and (integer? n) (not (:vla-expr r)) (not (vla? el)))
                           (do ;; queue 838's fix round (H1): a size folded from an address constant (:nice, no integer constant
@@ -1835,7 +1873,7 @@
                    mpacked (some #(= "packed" (first %)) as)
                    ;; a member's: of several aligned the strictest (after-tag 258; gcc 15.2, main 2026-12-20)
                    al (let [xs (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as)] (when (seq xs) (reduce max xs)))
-                   al (if-let [x (:c/alignas mm)] (max (long (or al 1)) (long (or (:v (exi x)) 1))) al)
+                   al (if-let [x (:c/alignas mm)] (max (long (or al 1)) (long (or (alignas-value x) 1))) al)
                    al (if-let [x (:c/alignas-type mm)] (max (long (or al 1)) (min-align-of (parse-type x))) al)
                    al (if-let [x (more-alignas mm)] (max (long (or al 1)) (long x)) al)
                    ;; a bit-field's type aligned in its declarator's parentheses aligns the bit-field (gcc 15.2: main's bf3)
@@ -6455,7 +6493,7 @@
             t (static-vla-check! n t m)
             ;; the alignment specifiers' alignment (6.7.6; 0 none), kept in the entry's :m for the builder's layout (queue 173:
             ;; it laid every object out at its type's alignment)
-            alv (when (contains? m :c/alignas) (:v (exi (:c/alignas m))))
+            alv (when (contains? m :c/alignas) (alignas-value (:c/alignas m)))
             alt (when-let [at (:c/alignas-type m)] (min-align-of (parse-type at)))
             alt (if-let [x (more-alignas m)] (max (long (or alt 0)) (long x)) alt)
             m (if (or (integer? alv) alt) (assoc m :c/declared-align (max (long (if (integer? alv) alv 0)) (long (or alt 0)))) m)

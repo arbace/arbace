@@ -2677,7 +2677,8 @@
 (defn- attr-align
   "The alignment the attribute nodes of declaration `n` give: the strictest of its alignas ([dcl.align]: a type's or a constant's) and
   GNU's aligned (without an argument the target's largest alignment, 16 on x86-64, as GCC documents it and clang's TargetInfo's
-  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1)."
+  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1). One that is negative, no power of
+  2 or past 2^28 is GCC's error (check_user_alignment), and none's (sizes-1224: alignas(4294967304) stood as it was)."
   [scope n]
   (when-let [as (seq (mapcat (fn [a] (if-let [[_ pat] (re-find #"(?s)^(.*?)\.\.\.\s*$" a)]
                                        (if-let [ss (when-let [h (:pack-scopes @hooks)] (h scope (distinct (re-seq #"[A-Za-z_]\w*" pat))))]
@@ -2687,10 +2688,18 @@
                              (concat (keep :_arg (filter #(= "AlignedAttr" (:kind %)) (:inner n)))
                                      (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
                                        (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16"))))))]
-    (apply max (for [[scope a] as]
-                 (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
-                           (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
-                           ((:const-bound @hooks) scope (list 'cpp/text a))))))))
+    (let [v (apply max (for [[scope a] as]
+                         (let [v (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
+                                           (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
+                                           ((:const-bound @hooks) scope (list 'cpp/text a))))
+                               bad (cond (zero? v) nil
+                                         (or (neg? v) (not= 1 (Long/bitCount v))) "is not a positive power of 2"
+                                         (> v 268435456) "exceeds maximum 268435456")]
+                           (if-not bad
+                             v
+                             (let [e (ex-info (str "codegen: requested alignment '" v "' " bad) {:codegen/refused :align})]
+                               (if (checking?) (do (when-not (header-node? n) (*on-refusal* e n)) 0) (throw e)))))))]
+      (when (pos? (long v)) v))))
 
 (defn- typedef-align
   "The alignment a typedef's own aligned attribute gives the type written `qt` (GNU's: the type has none, the name does), or nil."
@@ -5715,7 +5724,15 @@
                           (let [o (if nm (long o) (let [i (.indexOf ^String (text-of (:file l)) "{" (int o))] (if (neg? i) (long o) i)))]
                             (assoc-in n [:range :begin] (assoc l :offset o)))
                           n))))
-      (finish-class! id)
+      ;; (sizes-1224, the checker: a class of more than 2^63 - 1 bytes is GCC's error, the layout's refusal having ended the unit without
+      ;; a word; one with bit-fields, which the layout refuses from 2^60 bytes on, is not judged)
+      (try (finish-class! id)
+           (catch arbace.lang.ExceptionInfo e
+             (let [c (abi/cls id)]
+               (when (and (checking?) *on-refusal* (not (header-node? n)) (not-any? :bits (:fields c))
+                          (= (ex-message e) (str "codegen: the class " (:name c) " is too large for its layout")))
+                 (*on-refusal* (ex-info (str "codegen: size of type '" (:name c) "' is too large") {:codegen/refused :size}) n)))
+             (throw e)))
       ;; (cpp-sema-rest, the checker: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, its
       ;; operand's names looked up once the class is complete -- the class's own members among them -- and, the class no
       ;; template, its sure error the program's then, used or not: cpp0x/noexcept54.C's `noexcept(noexcept(swap(get(), get())))`

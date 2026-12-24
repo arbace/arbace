@@ -1,0 +1,78 @@
+(ns asm.limits-check
+  "bin/repr-asm limits: the assemblers at the edges of their fields (sizes-1224): each row of test/asm/limits/{amd64,arm64,riscv64}.tsv,
+  an instruction with a value at a field's limit, one below, one past or far past, encodes to llvm-mc 23.1.5's bytes, or is refused where
+  llvm-mc refuses it (`-`): a value that does not fit is never cut. data.tsv's rows are the data directives' and the assembler's constant
+  expressions', each a small file, per architecture. The controls are rows with a byte, a refusal and an acceptance altered: each must be
+  caught."
+  (:require [arbace.string :as str]
+            [arbace.repr.asm :as asm]
+            [arbace.repr.asm.arm64.lenc :as a64]
+            [arbace.repr.asm.riscv64.enc :as rv]
+            [arbace.asm.amd64.asm :as x]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.amd64.obj :as xobj]
+            [arbace.asm.arm64.obj :as aobj]
+            [arbace.asm.riscv64.obj :as robj]))
+
+(defn- hex [bs] (str/join (map #(format "%02x" (bit-and (long %) 255)) bs)))
+(defn- word [w n] (hex (for [i (range n)] (bit-shift-right (long w) (* 8 i)))))
+
+(defn- form [line dialect]
+  (let [f (first (first (asm/read-items (str line "\n") dialect)))]
+    (when (= 'asm/unread (first f)) (throw (ex-info "unread" {:asm/refused :syntax})))
+    f))
+
+(def ^:private rv-state (delay (rv/initial-state true nil ["+m" "+a" "+f" "+d" "+c" "+zifencei"])))
+
+(def ^:private encoders
+  {"amd64" (fn [l] (let [r (x/assemble-one (form l {:arch :amd64 :syntax :att}) 64 {})]
+                     (cond (:error r) (throw (ex-info (:error r) {:asm/refused :error}))
+                           (:unsupported r) (throw (ex-info (str "unsupported " (:what r)) {}))
+                           :else (hex (:bytes r)))))
+   "arm64" (fn [l] (word (:word (a64/encode (form l {:arch :arm64 :syntax :gnu}))) 4))
+   "riscv64" (fn [l] (str/join (map #(word (:word %) (:size %)) (rv/assemble @rv-state (form l {:arch :riscv64 :syntax :gnu})))))})
+
+(def ^:private objects {"amd64" xobj/assemble-file "arm64" aobj/assemble-file "riscv64" #(robj/assemble-file % {:rv64 true})})
+
+(defn- data
+  "The first section with bytes of the file of the line's statements: SIZE:HEX of its first 24 bytes; a common symbol's size and
+  alignment when no section has any."
+  [arch line ^String path]
+  (spit path (str (str/replace line "; " "\n") "\n"))
+  (let [r ((objects arch) path)]
+    (when-not (:bytes r) (throw (ex-info (str (or (:error r) (:what r))) {:asm/refused (or (:unsupported r) :error)})))
+    (let [o (elf/read-object (:bytes r))
+          s (first (filter #(and (= elf/SHT_PROGBITS (:type %)) (pos? (long (:size %)))) (:sections o)))
+          c (first (filter #(= elf/SHN_COMMON (:shndx %)) (:symbols o)))]
+      (cond s (str (:size s) ":" (hex (take 24 (:data s))))
+            c (str "common " (:size c) " " (:value c))
+            :else "0:"))))
+
+(defn- refused? [^Throwable e] (let [d (ex-data e)] (or (:asm/refused d) (:asm/error d) (:obj/error d))))
+
+(defn- got [f] (try (f) (catch arbace.lang.ExceptionInfo e (if (refused? e) "-" (str "?" (.getMessage e)))) (catch Throwable e (str "!" e))))
+
+(defn- rows [^String path] (for [l (str/split-lines (slurp path)) :when (and (seq l) (not (str/starts-with? l "# ")))] (str/split l #"\t")))
+
+(defn- wrong [rs run] (doall (for [[l want] rs :let [g (got #(run l))] :when (not= want g)] [l want g])))
+
+(defn -main [root work]
+  (let [all (concat (for [[a f] encoders] [a (vec (rows (str root "/test/asm/limits/" a ".tsv"))) f])
+                    (let [ds (rows (str root "/test/asm/limits/data.tsv"))]
+                      (for [a (keys objects)] [(str a "'s data") (vec (for [[as l want] ds :when (or (= as "all") (= as a))] [l want]))
+                                               #(data a % (str work "/limit.s"))])))
+        bad (atom 0)]
+    (doseq [[a rs f] all]
+      (let [ws (wrong rs f)
+            ;; the controls: a byte altered, a refusal expected of an accepted value, a value's bytes of a refused one
+            ok (first (filter #(re-find #"[0-9a-f]$" (second %)) rs)) no (first (filter #(= "-" (second %)) rs))
+            altered [[(first ok) (str (subs (second ok) 0 (dec (count (second ok)))) (if (str/ends-with? (second ok) "0") "1" "0"))]
+                     [(first ok) "-"] [(first no) "00"]]
+            caught (count (wrong altered f))]
+        (doseq [[l want g] (take 20 ws)] (println (str "FAIL: limits " a ": " l ": " g ", not " want)))
+        (when-not (= 3 caught) (println (str "FAIL: control limits " a ": " caught " of 3 altered rows caught")))
+        (when (or (seq ws) (not= 3 caught) (< (count rs) 100)) (swap! bad inc))
+        (println (str "repr-asm limits: " a ": " (- (count rs) (count ws)) " of " (count rs) " (" (count (filter #(= "-" (second %)) rs))
+                      " refused); control: " caught " of 3 altered rows caught"))))
+    (shutdown-agents)
+    (System/exit (if (zero? (long @bad)) 0 1))))

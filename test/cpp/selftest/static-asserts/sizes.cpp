@@ -1,0 +1,26 @@
+// sizes-1224: the last sizes and alignments g++ 15.2 takes, and character literals past their unit's width (cut to it, a pedwarn). The first ones past: sizes-past.cpp.
+struct A { char a[4611686018427387904]; char b[4611686018427387903]; };
+struct B { char a[9223372036854775800]; int b; };
+struct C { char a[8589934592]; int b : 3; };
+template <int N> struct D { char a[4611686018427387904]; char b[N * 2305843009213693952]; };
+struct alignas(268435456) E {};
+alignas(268435456) char c0; alignas(0) char c1; __attribute__((aligned(268435456))) char c2;
+char c3[9223372036854775807]; int c4[2305843009213693951];
+static_assert(sizeof(A) == 9223372036854775807);
+static_assert(sizeof(B) == 9223372036854775804);
+static_assert(sizeof(C) == 8589934596);
+static_assert(sizeof(D<1>) == 6917529027641081856);
+static_assert(sizeof(E) == 268435456);
+static_assert(alignof(c0) == 268435456);
+static_assert(sizeof c3 == 9223372036854775807);
+static_assert(sizeof c4 == 9223372036854775804);
+static_assert(u'\xffff' == 65535);
+static_assert(u'\x12345' == 0x2345);
+static_assert(u8'\x1ff' == 255);
+static_assert('\x1ff' == -1);
+static_assert('\777' == -1);
+static_assert(L'\x1ffffffff' == -1);
+static_assert(U'\x1ffffffff' == 4294967295u);
+static_assert(u"\x12345"[0] == 0x2345);
+static_assert("\x1ff"[0] == -1);
+static_assert(L"\xffffffff"[0] == -1);
