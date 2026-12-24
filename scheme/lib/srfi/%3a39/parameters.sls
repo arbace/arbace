@@ -43,36 +43,47 @@
                    (lambda () body ...)))))
 
 ;; scheme-ports-1223: a parameter this library did not make (si's current-input-port, current-output-port and
-;; current-error-port, procedures of no argument and of one) is swapped in and out as Chez's parameterize does: every binding in
-;; its order on entry and in the reverse order on exit, a made one's cell put on the dynamic environment at its turn; a swap that
-;; raises leaves the bindings before it in place and undoes nothing (ports-q3.chez, PT1 and PT2)
+;; current-error-port, procedures of no argument and of one) is swapped in and out as Chez's parameterize does, on entry and on
+;; exit alike: every value read first, then every binding set in its order, then the values read kept for the next swap; a made
+;; parameter's converter runs at its turn on the first entry, its cell put on the dynamic environment at its turn on entry and
+;; taken off (with whatever was put on after it) at its turn on exit; a swap that raises leaves the bindings before it in place and
+;; undoes nothing (ports-q3.chez PT1 and PT2, ports-q4.chez A to D)
 (define made (make-eq-hashtable))
 
 (define dynamic-bind
   (lambda (parameters values body)
     (let* ((bs (map (lambda (parameter value)
-                      (if (hashtable-ref made parameter #f)
-                          (cons #t (cons parameter (parameter value #f)))
-                          (cons #f (cons parameter value))))
+                      ;; made?, the parameter, the value to set (a made one's cell once converted), converted?
+                      (vector (hashtable-ref made parameter #f) parameter value #f))
                     parameters
                     values))
            (old-local
-            (dynamic-env-local-get)))
+            (dynamic-env-local-get))
+           (swap
+            (lambda (entry?)
+              (let ((ts (map (lambda (b) (if (vector-ref b 0) #f ((vector-ref b 1)))) bs)))
+                (for-each
+                  (lambda (b)
+                    (cond ((not (vector-ref b 0))
+                           ((vector-ref b 1) (vector-ref b 2)))
+                          (entry?
+                           (unless (vector-ref b 3)
+                             (vector-set! b 2 (cons (vector-ref b 1) ((vector-ref b 1) (vector-ref b 2) #f)))
+                             (vector-set! b 3 #t))
+                           (dynamic-env-local-set! (cons (vector-ref b 2) (dynamic-env-local-get))))
+                          (else
+                           (let loop ((l (dynamic-env-local-get)))
+                             (cond ((null? l) #f)
+                                   ((eq? (car l) (vector-ref b 2)) (dynamic-env-local-set! (cdr l)))
+                                   (else (loop (cdr l))))))))
+                  bs)
+                (for-each (lambda (b t) (unless (vector-ref b 0) (vector-set! b 2 t))) bs ts)))))
       (dynamic-wind
         (lambda ()
           (dynamic-env-local-set! old-local)
-          (for-each (lambda (b)
-                      (if (car b)
-                          (dynamic-env-local-set! (cons (cdr b) (dynamic-env-local-get)))
-                          (let* ((s (cdr b)) (v ((car s)))) ((car s) (cdr s)) (set-cdr! s v))))
-                    bs))
+          (swap #t))
         body
-        (lambda ()
-          (dynamic-env-local-set! old-local)
-          (for-each (lambda (b)
-                      (when (not (car b))
-                        (let* ((s (cdr b)) (v ((car s)))) ((car s) (cdr s)) (set-cdr! s v))))
-                    (reverse bs)))))))
+        (lambda () (swap #f))))))
 
 (define dynamic-lookup
   (lambda (parameter global-cell)

@@ -663,10 +663,9 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   (`at char 3`) where Chez names a byte position (`before file-position 5 ...; the character position might differ`, `si/sfmt-cure`).
 - scheme-ports-1223, round 2, row `si/ports-look2` (ports-look2.chez): output through a transcoded port at each eol style,
   positions, transcoded file ports and decoding errors are Chez's; a utf-8 sequence the end of the bytes cuts short is one bad
-  character (one replacement), and `read-char`'s decoding error after a `get-char` names `get-char` (below). Named limits,
-  the row holding si's line: after a
-  decoding error, `port-position` gives the position before the bad bytes (Chez decodes again and raises the error), and
-  `get-string-all` raises again on them (Chez's goes on behind them, `"bc"`).
+  character (one replacement), and `read-char`'s decoding error after a `get-char` names `get-char` (below). Its two named
+  limits (D3, `port-position` after a decoding error; D5, `get-string-all` after one) are cured by row `si/ports-q4`'s buffer
+  (below), and the golden is Chez's run whole.
 - SFX1 (row `si/ports-formatter-handlers`, a user formatter, the golden si's): the formatter runs with no handlers, and a frame
   under its run gives the program's back, so a continuation captured in the formatter and entered after the report finds them
   (before, the rest of `display-condition`'s continuation ran with none).
@@ -685,3 +684,17 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   decodes its buffer at once: a first `read-char`, `peek-char` or `lookahead-char` names itself, `get-char` then `read-char`
   names `get-char`). `unget-char` of a character after an ungot end of file drops it and steps back (`"ab"` at its end: `#\b`,
   then the end); after an end reached past ignored bytes, `unget-char` is `cannot unget`.
+- Row `si/ports-q4` (ports-q4.chez, a80665d's PQ1 to PQ6 run on Chez at the pin, the golden Chez's run whole), correcting the
+  bullet above where they differ. `parameterize` swaps as Chez's does, on entry and on exit alike: every binding's value read
+  first, then every binding set in its order, then the values read kept for the next swap (`((current-output-port o4)
+  (current-output-port o5))` leaves the console; an exit whose second swap raises has restored the first). A parameter
+  `make-parameter` made has its converter run at its turn, after the swaps before it (`((current-output-port o2) (g 'bad))`
+  leaves `o2`), its binding put on at its turn on entry and taken off at its turn on exit. Under error mode `raise` a decoding
+  error is Chez's buffer's: the read that fills the buffer raises it, naming itself (`read` names `read-char`), the
+  characters decoded before it are dropped, and its bad bytes are consumed, so the next read goes on after them (`41 E2 82 42`:
+  the first `get-char` raises; `FF 41`: a raising `peek-char`, then `#\A`). si's buffer is 1024 characters committed from the
+  read that began it, scanned as far for an error; Chez's own size is unknown here (the probe shows only that it is under
+  20000; built as recommended, not ruled by the user). An end of file read or peeked on a decoded port leaves nothing to step
+  back over (`unget-char` then: `cannot unget`). A bad utf-8 sequence is Chez's: a lead byte `C2` to `F4` and the continuation
+  bytes that follow it up to its length, one replacement whether cut short or whole and refused (`E0 80`, `ED A0 80`, `F4 90 80
+  80` one; `C0 80` and `F5 80` two).
