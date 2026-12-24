@@ -3629,15 +3629,18 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   | a comma's left part put before the whole operation | `g + (h (), f ())` calls h, f, then reads g |
   | an operation cut to the type its value is converted to | `int i = gl - (fl () - hl ())` calls hl first, `long l = ` the same calls fl first |
   | the same in a _BitInt's own width | `vb + fb ()` |
+  | an operation with a constant, a sign or a complement put into a conditional's arms | `-(c ? 7 : gu) + ((fu (), a) ^ b)` |
+  | what the bits a value can have decide | `(f () == h ()) \| 3` is `f () == h (), 3` |
+  | `x & -b` made `b * x`, b a value of one bit, not of two effects | `f () & -(g == 1)` |
 
   Only an operation (`+ - * & | ^ ~`, a sign, a comparison, `<<`) of integers whose new order can be SEEN is rewritten: another
   sequence of effects, or a read of what an effect may change on another side of one. Every other form stays as it was read, and
   so does one with a volatile or an _Atomic operand (the rules above order it). Measured beside gcc 15.2, -O0 and -O2
-  alike, on rows of test/core/diff/order_rest.py: of 2,600 random expressions one to three operations deep 8 are read in another order
-  than gcc's, of 900 of the shapes the integer expressions with a call of our C corpora have, none.
-  **Named limits**, the 8, each silent: a conditional under a negation, a complement or a conversion (`-(f () ? 7 : gl) + ((fu (), a) ^ c)`,
-  `~(m ? f () : g) + (h (), c)`, and one whose value a comparison or an `|` takes); `-(g - f ()) ^ ~(a + b)` and `((h (), f ()) - (k () - 7)) ^ ~g`,
-  a complement beside a difference under one `^`; `(x & -g) - ((f () - 5) + -h ())`; `(unsigned short) g ^ (unsigned short) (fu () - 3)` in a wider type.
+  alike, on rows of test/core/diff/order_rest.py that no rule was made from: 1,004 random expressions one to three operations deep
+  (constants, signs, commas, casts, conditionals) with none in another order than gcc's, 1,007 with _BitInts among them with one, 600 of
+  the shapes the integer expressions with a call of our C corpora have with none.
+  **Named limits**: `f () ? x : x`, which gcc reads as `f (), x`; and an operation of floating, complex or pointer operands (`-d + f ()`
+  calls f first, `h () - (f (), d)` too), read in the source's order but for what the rules above say of one operation.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
