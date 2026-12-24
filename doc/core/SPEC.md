@@ -20740,7 +20740,9 @@ reference 7, record 8, top-level 31), none interp's.
 not compared (interp sets them with the body, stubbed here); the lowering's check covers them. Nor are annotations' element
 values, but as the text of the declaration, which jrt decodes. A sealed class's list (`isSealed`, `getPermittedSubclasses`) is
 compared on a host that has `permits`; stage 0's has not, and the judge's last line says so. Of the whole Java set only these
-packages were judged.
+packages were judged. The core's overpasses (§49.15: a conflict's or a re-abstraction's error in the vtable, bit 30) are
+not compared, for interp does no default methods' processing: each is a line "overpass KIND NAME: KEYS", and each slot must be
+interp's too (p5k.Dm's Cd, Cs and Ce, since aa590's reading of 20512795f8).
 
 **Since the review of 2026-12-22** the judge also compares what a serializable lambda's object writes in its place (the eight
 fields of its SerializedLambda), reads the oracle's back before the core has made the lambda's class and asks that the object be
@@ -35437,8 +35439,9 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-site-order` | a site's absent classes all asked before its handle's own linkage, as before (§49.15, H4) | silent-link | `SlX1=java.lang.NoClassDefFoundError: Nope` |
 | `jvm-field-handle` | a field's handle not resolved as a field before the metafactory, as before (§49.15, H5) | silent-link | `SlF1=java.lang.LinkageError` |
 | `klass:world-first` | javaklass: an interface's default in place of a world superclass's method, as before (§49.15) | silent-link | `SlL1=42` |
-| `klass:conflict-via` | javaklass: a conflict passed on from the superclass alone, not through an interface (§49.15) | silent-link | `SlQ16=Ia.dm` |
-| `klass:reabstract` | javaklass: an interface's abstract method that makes a default abstract again gives way to it (§49.15) | silent-link | `SlQ62=Iq.dq` |
+| `klass:conflict-via` | javaklass: the defaults' walk through the class's direct interfaces alone (§49.15) | silent-link | `SlQ16=Ia.dm` |
+| `klass:reabstract` | javaklass: no AbstractMethodError of an interface that makes a default abstract again (§49.15) | silent-link | `SlQ62=Iq.dq` |
+| `klass:abstract-super` | javaklass: a superclass's abstract method gives way to an interface's default (§49.15) | silent-link | `SlH5=Ia.dm` |
 | `jvm-get-method` | Class.getMethod of a program class the host's alone: of two unrelated defaults the last (§49.15) | silent-link | `SlR4=public default java.lang.String SlIb.dm()` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
@@ -36337,19 +36340,35 @@ name the rest. The resolution's parts, each asked by every instruction and handl
   abstract again): AbstractMethodError "Method C.KEY is abstract". invokespecial selects from the class it names, so it asks
   these at the call. Control `jvm-default-conflict`.
 - No overpass is written into the class file (aa590's reading of 29e0f60f8b: HotSpot leaves overpasses out of reflection,
-  jvm.cpp's getDeclaredMethods0, so getDeclaredMethods and getMethod answered the overpass). A call that selects by its receiver
-  asks javaklass instead, on both roads, the class files' and the Java forms':
-  - `conflicts!` is computed for interfaces too. A source's conflict (the superclass's, or an interface's) passes on to k
-    wherever k's table holds that source's own entry. So a conflict through an intermediate interface is k's too (I3 extends
-    I1 and I2, C implements I3, which the Java forms' analyzer takes and javac does not; it answered I1's). Control
-    `klass:conflict-via`. java-klass's units p5k.Dm holds the Java forms' road.
-  - An interface's abstract method that makes a default abstract again keeps its slot in vtable! and is noted as
-    AbstractMethodError "Method C.KEY is abstract". Control `klass:reabstract`.
-  - `klass:conflict` turns off the conflicts alone.
-- `jvm-get-method` (PublicMethods.MethodList.getMostSpecific): Class.getMethod on a program class is lowered to the first of its
-  public methods of that name and those parameters whose return type no later one's is more specific. Of two unrelated
+  jvm.cpp's getDeclaredMethods0, so getDeclaredMethods and getMethod answered the overpass). javaklass does the processing
+  instead, on both roads, the class files' and the Java forms' (`conflicts!`, its third form after aa590's reading of
+  20512795f8):
+  - It runs for each class once its table is made, its superclass's first, and for a lambda's class once its own method is
+    in the table. Before that, a lambda of an interface that makes a default abstract again answered AbstractMethodError
+    (java 26: the lambda's value).
+  - Its walk is HotSpot's: the class, its superclass, then its interfaces, depth first, every superinterface once. Before,
+    it read the direct interfaces' tables, which missed a re-abstraction where the default came first (C extends S
+    implements J, S implements I) and a conflict below a more specific default (I, L and N2.m, N2 extending I).
+  - For each key that a superinterface declares and no class of the superclass chain implements, the family's maximally
+    specific declarations decide. One default: the class's entry, where a superclass's overpass held it. Two or more:
+    IncompatibleClassChangeError "Conflicting default methods:", naming every declaring interface in the walk's order.
+    None: AbstractMethodError "Method C.KEY is abstract".
+  - Each error is an overpass in the class's table alone: a method with bit 30, which reflection's tables do not list.
+    So Method.invoke meets it too (java 26: InvocationTargetException caused by the error), and select asks the same
+    notes.
+  - A conflict through an intermediate interface (I3 extends I1 and I2, C implements I3) is reached on the Java forms'
+    road too: their analyzer takes it, javac does not. java-klass's units p5k.Dm holds that road, with a lambda of a
+    re-abstracting interface.
+  - Controls: `klass:conflict` (none), `klass:conflict-via` (the direct interfaces alone) and `klass:reabstract` (no
+    AbstractMethodError).
+- `vtable!`: an interface's abstract method gives way to an interface's default, but a superclass's abstract method does
+  not. JVMS 5.4.6 selects from the superclass chain first, so an abstract method there is AbstractMethodError (aa590's ABC:
+  AB's abstract m, compiled apart, beside I's default, answered I). Control `klass:abstract-super`.
+- `jvm-get-method` (PublicMethods.MethodList.getMostSpecific): Class.getMethod on a program class asks the host first, which
+  keeps its NoSuchMethodException and a null receiver's NullPointerException. Then it takes the first of the class's public
+  methods of that name and those parameters whose return type no later one's is more specific. Of two unrelated
   interfaces' defaults that is the first (SlR4: java 26 SlIa.dm, where the host's jrt kept the last, SlIb.dm: jrt's
-  GetMethod replaces on an equal return type too). Control `jvm-get-method`.
+  GetMethod replaces on an equal return type too; window-getmethod-1224 cures jrt). Control `jvm-get-method`.
 - javaklass's `vtable!` (JVMS 5.4.6, the superclass chain first): a world superclass's method that is not abstract keeps its
   slot from an interface's default, not only from an abstract method (aa590's find on jvm-link-loader-1224: `class L extends
   ArrayList implements I`, I's default size(), answered the default). Control `klass:world-first`.
@@ -36361,7 +36380,7 @@ name the rest. The resolution's parts, each asked by every instruction and handl
   (non-)static field: C.f/TYPE/KIND, from class D" (KIND the field's own) and "unexpected set of a final field". java's text
   ends in the caller's module and its hash ("(unnamed module @...)"), which no row can hold: the row SlF2 cuts it, as the
   condy's texts leave it out. Control `jvm-field-handle`. An ldc of a MethodHandle asks `handle-link` too.
-- Program silent-link (test/core/kernel/jvm_eval/sil-link.ae, class Zsl, 38 rows, the table's rows renamed Sl...): java 26's
+- Program silent-link (test/core/kernel/jvm_eval/sil-link.ae, class Zsl, 47 rows, the table's rows renamed Sl...): java 26's
   lines (main's run of the pack hotspot-link, -Xint equal; SlF1's NoSuchFieldError stage 0's IncompatibleClassChangeError, the
   host's reading; SlR1 to SlR4 the reflection of SlCq and SlCd, SlR3 and SlR4 the core's until java answers hotspot-link-3).
   Main's 243 rows on the cured core: 14 silent where there were 34.
