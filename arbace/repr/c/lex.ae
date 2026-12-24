@@ -27,14 +27,16 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Files and positions (modernc.org/token's File: the line table and the #line infos)
 
-(deftype CFile [^String name ^bytes buf ^long size ^java.util.ArrayList lines ^java.util.ArrayList infos])
+;; nonl: whether the file has no new-line at its end (new-file appends it), which no backslash splices
+(deftype CFile [^String name ^bytes buf ^long size ^java.util.ArrayList lines ^java.util.ArrayList infos nonl])
 
 (defn new-file
   "A source file of `bytes`, a new-line appended when it does not end in one (5.1.1.2, 2). Arbace (after-tag 247): after a
   backslash a space too, so that the new-line the file lacks is not spliced: the backslash stays, a stray token, as in gcc."
   ^CFile [^String name ^bytes bs]
   (let [n (alength bs)
-        bs (if (and (pos? n) (not= (aget bs (dec n)) (byte 10)))
+        nonl (and (pos? n) (not= (aget bs (dec n)) (byte 10)))
+        bs (if nonl
              (let [bsl? (= (aget bs (dec n)) (byte 92)) b (java.util.Arrays/copyOf bs (if bsl? (+ n 2) (inc n)))]
                (when bsl? (aset b n (byte 32)))
                (aset b (dec (alength b)) (byte 10))
@@ -42,7 +44,7 @@
              bs)
         lines (java.util.ArrayList.)]
     (.add lines (long 0))
-    (CFile. name bs (alength ^bytes bs) lines (java.util.ArrayList.))))
+    (CFile. name bs (alength ^bytes bs) lines (java.util.ArrayList.) nonl)))
 
 (defn add-line
   "modernc.org/token's AddLine: a line starts at `off`, ignored unless after the last and before the
@@ -235,6 +237,9 @@
 (def ^:const F-SYS 16384)     ; c-pp-dg-1224: a system header (or the reader's own text), `//` always a comment there (strict C89 and C94 ask)
 (def ^:const F-INCL 32768)    ; c-pp-dg-1224: an included file, a system header after its `#pragma GCC system_header`
 
+(def ^:const F-ASCIIID 65536)  ; c-names-1224: C89, C94 and gnu89: no character past ASCII and no universal character name in an identifier
+(def ^:const F-NODIGRAPH 131072) ; c-names-1224: strict C89: no digraphs
+
 (def ^:const EOF -1)
 ;; cppScan's states
 (def ^:const AT-LINE-START 0) (def ^:const HASH 1) (def ^:const OTHER 2) (def ^:const HEADER-NAME 3)
@@ -352,7 +357,7 @@
           (contains? #{32 9 12 11} (peek-byte s 1))
           (let [k (loop [k 2] (if (contains? #{32 9 12 11} (peek-byte s k)) (recur (inc k)) k))
                 k (long (if (and (= (peek-byte s k) 13) (= (peek-byte s (inc (long k))) 10)) (inc (long k)) k))]
-            (when (= (peek-byte s k) 10)
+            (when (and (= (peek-byte s k) 10) (not (and (.-nonl (.-f s)) (= (+ (st s OFF) k 1) (.-len s))))) ; (new-file's own new-line)
               (st! s JOINED 1) (st! s OFF (+ (st s OFF) k 1)) (add-line (.-f s) (st s OFF))))))
       ;; Arbace (CS50 (a)): ??/ is a backslash in phase 1, so ??/ before a new-line is a splice
       (when (and (= (st s TRIGRAPHS) 1) (= (peek-byte s 0) 63) (= (peek-byte s 1) 63) (= (peek-byte s 2) 47))
@@ -761,13 +766,18 @@
     (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90)) (= c 95) (= c 36) (and (not start) (>= c 48) (<= c 57)))
     (if start (xid-start? c) (xid-continue? c))))
 
+(defn- ident-char?
+  "c-ident-char? by the standard: ASCII alone in C89, C94 and gnu89 (libcpp's extended_identifiers)."
+  [^Scanner s ^long c start]
+  (and (or (< c 0x80) (not (cfeat? s F-ASCIIID))) (c-ident-char? c start)))
+
 (defn- ident-ucn
   "Arbace (CS50 (a); queue 496): the length of a universal character name at the offset that an identifier (or a pp-number)
   takes, `start` at its first character, 0 for none: in C one whose character C23 takes there (c-ident-char?), as its UTF-8;
   in C++ any."
   ^long [^Scanner s start]
   (let [n (ucn-length s)]
-    (if (and (pos? n) (not (cxx? s)) (not (c-ident-char? (ucn-value s n) start))) 0 n)))
+    (if (and (pos? n) (not (cxx? s)) (not (ident-char? s (ucn-value s n) start))) 0 n)))
 
 (defn- ident-ucn!
   "The error of a universal character name in a C identifier that spells a character of the basic set, `\\u0041` (6.4.3p2; libcpp's
@@ -803,7 +813,7 @@
           (and (< c 0x80) (or (digit? c) (letter? c) (= c 95) (= c 36)))
           ;; Arbace (queue 496): C23's identifier-continue (6.4.8), its UTF-8 as its universal character names; a `$` too, as
           ;; libcpp's lex_number asks forms_identifier_p (c-pp-dg-1224)
-          (c-ident-char? c false))
+          (ident-char? s c false))
         (do (shift s) (recur false))
         ;; cpp-read: an extended character, as libcpp's lex_number takes one (forms_identifier_p)
         (and (cxx? s) (>= c 0x80) (cpp-utf8 s)) (do (cpp-ext! s false) (recur false))
@@ -822,7 +832,7 @@
         (if (cxx? s)
           (and (< c 0x80) (or (letter? c) (= c 95) (digit? c) (= c 36)))
           ;; Arbace (CS143; queue 496): C23's identifier-continue, XID_Continue beyond ASCII (6.4.2.1)
-          (c-ident-char? c false))
+          (ident-char? s c false))
         (do (shift s) (recur))
         ;; cpp-read (2026-11-22): in C++ every extended character libcpp decodes, its errors where it is in no identifier's
         ;; set (cpp-ext!); before, clang's raw lexer's rule (a letter, a mark, a letter number, a connector), the others a
@@ -898,14 +908,14 @@
     (case (int c)
       (40 41 44 59 63 91 10 93 123 125 126) (do (shift s) (new-token s (char c)))
       ;; Arbace (CX2): C++'s :: and the digraph :>; queue 173: the digraph in C too (6.4.6p3, C95's; gcc reads the
-      ;; digraphs in every C standard but strict C90, where no valid program holds one outside a literal)
+      ;; digraphs in every C standard but strict C90, F-NODIGRAPH)
       58 (if (cxx? s)
            (case (int (shift s))
              58 (do (shift s) (new-token s :COLONCOLON))
              62 (do (shift s) (new-token s \]))
              (new-token s \:))
            (case (int (shift s))
-             62 (do (shift s) (new-token s \]))
+             62 (if (cfeat? s F-NODIGRAPH) (new-token s \:) (do (shift s) (new-token s \])))
              (new-token s \:)))
       42 (op1 s \* :MULASSIGN)
       61 (op1 s \= :EQ)
@@ -913,10 +923,10 @@
       ;; the digraphs %> } , %: # and %:%: ## (Arbace, CX2: C++'s; queue 173: C's too, 6.4.6p3)
       37 (case (int (shift s))
            61 (do (shift s) (new-token s :MODASSIGN))
-           62 (do (shift s) (new-token s \}))
-           58 (if (and (= (peek-byte s 1) 37) (= (peek-byte s 2) 58))
+           62 (if (cfeat? s F-NODIGRAPH) (new-token s \%) (do (shift s) (new-token s \})))
+           58 (if (cfeat? s F-NODIGRAPH) (new-token s \%) (if (and (= (peek-byte s 1) 37) (= (peek-byte s 2) 58))
                 (do (shift s) (shift s) (shift s) (new-token s :PPPASTE))
-                (do (shift s) (new-token s \#)))
+                (do (shift s) (new-token s \#))))
            (new-token s \%))
       47 (op1 s \/ :DIVASSIGN)
       33 (op1 s \! :NEQ)
@@ -945,11 +955,12 @@
                   (if (and (cfeat? s F-SPACESHIP) (= (rune s) 62)) (do (shift s) (new-token s :SPACESHIP)) (new-token s :LEQ)))
            ;; Arbace (CX2): the digraphs <: [ and <% {, but C++11's <:: is < and :: unless a : or > follows;
            ;; queue 173: C's too (6.4.6p3), where F-LTCOLON is off
-           58 (if (not (and (cfeat? s F-LTCOLON) (= (peek-byte s 1) 58)
-                            (not (contains? #{58 62} (peek-byte s 2)))))
+           58 (if (not (or (cfeat? s F-NODIGRAPH)
+                           (and (cfeat? s F-LTCOLON) (= (peek-byte s 1) 58)
+                                (not (contains? #{58 62} (peek-byte s 2))))))
                 (do (shift s) (new-token s \[))
                 (new-token s \<))
-           37 (do (shift s) (new-token s \{))
+           37 (if (cfeat? s F-NODIGRAPH) (new-token s \<) (do (shift s) (new-token s \{)))
            (new-token s \<))
       62 (case (int (shift s))
            62 (if (= (shift s) 61) (do (shift s) (new-token s :RSHASSIGN)) (new-token s :RSH))
@@ -987,13 +998,14 @@
           ;; and a constant; their kinds the wide ones (the prefix in the text tells them apart)
           (and (or (= c 117) (= c 85)) (= p1 39)) (do (shift s) (quoted s :LONGCHARCONST 39 "character constant"))
           (and (or (= c 117) (= c 85)) (= p1 34)) (do (shift s) (quoted s :LONGSTRINGLITERAL 34 "string literal"))
-          (if (cxx? s) (or (and (< c 0x80) (or (letter? c) (= c 95) (= c 36))) (and (>= c 0x80) (cpp-utf8 s))) (c-ident-char? c true)) (identifier s)
+          (if (cxx? s) (or (and (< c 0x80) (or (letter? c) (= c 95) (= c 36))) (and (>= c 0x80) (cpp-utf8 s))) (ident-char? s c true)) (identifier s)
           (pos? (ident-ucn s true)) (identifier s) ; Arbace: a UCN begins one too
           ;; Arbace (queue 496): in C a universal character name of a character no identifier begins with is one token
           (and (= c 92) (pos? (ucn-length s))) (stray-ucn s)
           (and (>= c 48) (<= c 57)) (ppnumber s)
-          ;; Arbace (after-tag 247): a file's last byte (new-file's space and new-line after it)
-          (and (= c 92) (= p1 32) (= p2 10) (= (+ (st s OFF) 3) (.-len s))) (do (shift s) (new-token s :OTHER))
+          ;; Arbace (after-tag 247): a file's last byte (new-file's space and new-line after it), or blanks alone after it
+          (and (= c 92) (.-nonl (.-f s))
+               (loop [k 1] (cond (= (+ (st s OFF) k 1) (.-len s)) true (contains? #{32 9 11 12} (peek-byte s k)) (recur (inc k)) :else false))) (do (shift s) (new-token s :OTHER))
           :else (do (shift s) (new-token s (ch-of c))))))))
 
 (defn- header-name
