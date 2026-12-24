@@ -3966,3 +3966,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Built as recommended, not ruled: the names within-loc and binding-loc, and the dump's place mode.
 - At the landing: the script moved to tools/m1/m1.bash, out of the inputs of two steps that hold test/core/ and do not run it.
 - **Red on main and cured on the way:** `prov sample` (the full step core-prov-sample), 3 rows of 86, since C keeps a volatile object in memory and since the program's start clears the floating exceptions: the expectations are read again against the source, 86 of 86. A second branch (proofs-ready-3's 87c6ba3037) had written the same record on its own and was left out.
+
+## 2026-12-24 12:39 UTC: arm64's executables: a float argument past 32,760 bytes of the callee's frame (llvm-far-args-1224)
+
+- **Loud before:** a call of a function with more than 4,095 integer slots and a double argument had no executable on arm64: the caller's store lay past a scaled str's reach and the encoder refused it. Past the reach x16 takes the slot's address, as the callee's own reads do. The pilot had always sent such a call through Go.
+- **The same reading over both processors** (every frame offset of the two back ends): integer and hidden arguments, the C frame's arguments, the callee's reads, va_arg's area, spills, the wide area and the C stack's pointer are closed; amd64's displacements are of 32 bits and refused by name past them.
+- Rows: a callee `double wide(i64, double)` with 4,200 values alive at once, in the pilot's fixtures and as an executable on both processors, and the control `--mutant farg-near`, which must get no executable. Read by the main session. Run on arm64's own kernel: 30 rows of native-exe-sample, 0 failed; amd64's side runs with the final proofs.
+- Found by unwind-arm64-1224's fixtures of large frames.
