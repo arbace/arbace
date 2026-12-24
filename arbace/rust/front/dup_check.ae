@@ -5,13 +5,16 @@
   with none must be accepted. A file with a line `// rf: bodies` has its bodies built and checked too, as a run with no record does
   (rust-refuse-2-1223): each body's first error, at its place, or at its function's line where it has none; `codeless` is rustc's error
   without a code. A file with `//= ` lines has every path's resolution in them, rustc's (tools/rsdump's --resolve): the
-  front's must be the same.
+  front's must be the same. A file with `//@ ` lines (rust-numbering-1224, doc/rust/FRONTEND-SURVEY.md) has every item's, closure's and inline
+  const's name in them, `L:C PATH` in the order rustc makes them (bin/lib/repr-rust/def-names.awk): the front's must be the same,
+  a place it does not keep (`-`) aside.
 
     STD-NAMES [--print OUT] FILE.rs...   a line a file (ok, or FAIL and the difference), then the count; exit 1 on a failure.
                                          --print: every error into OUT, `NAME L:C CODE WORDS`, for bin/rust-front dup-check --rustc"
   (:require [arbace.string :as str]
             [arbace.rust.front.build :as build]
             [arbace.rust.front.build-check :as build-check]
+            [arbace.rust.front.mono :as mono]
             [arbace.rust.front.typeck :as tc]
             [arbace.rust.front.collect :as collect]
             [arbace.rust.front.lower :as lower]
@@ -20,6 +23,25 @@
             [arbace.rust.front.std-hidden :as std-hidden]))
 
 (set! *warn-on-reflection* true)
+
+(defn- def-names
+  "The crate's items, closures and inline consts as rustc names them, `L:C PATH` in the order they are made; `-` for a place not known
+  or in a macro's output (the virtual file's); a type that mono does not find by that path, as a record names it, told so. A closure's place is its declaration's, after the parentheses around it"
+  [src]
+  (let [ls (vec (str/split-lines src))]
+    (vec (for [d (collect/by-fragment) :when (not (re-find #"^(Field|Variant|Ctor|OpaqueTy)" (str (:kind d))))
+               :let [[l c] (let [sp (:span (:node d))] (when (and (vector? sp) (= 4 (count sp)) (<= (long (first sp)) (count ls))) sp))
+                     c (when c (if (= "Closure" (:kind d)) (loop [c (long c)] (if (= \( (get (nth ls (dec (long l))) (dec c))) (recur (inc c)) c)) c))]]
+           (str (if c (str l ":" c) "-") " " (collect/raw-path d)
+                (when (and (#{"Struct" "Enum" "Union"} (:kind d)) (not= (:id d) (mono/local-adt-by-path (collect/raw-path d)))) " NOT FOUND BY IT"))))))
+
+(defn- names-diff
+  "SRC's `//@ ` lines against GOT, def-names': [LINE WANTED GOT] of each that differs"
+  [src got]
+  (let [want (vec (keep #(when (str/starts-with? % "//@ ") (subs % 4)) (str/split-lines src)))
+        same (fn [w g] (or (= w g) (and g w (str/starts-with? g "- ") (= (second (str/split w #" " 2)) (subs g 2)))))]
+    (when (seq want)
+      (for [i (range (max (count want) (count got))) :let [w (get want i) g (get got i)] :when (not (same w g))] [i w g]))))
 
 (defn dups
   "FILE's errors, in rustc's order, and its resolutions: [ERRORS RES]; with none of resolution's, its items' (E0592, E0277)"
@@ -33,6 +55,16 @@
            (let [res-map (into {} (for [[_ s rs] res] [s rs])) hir (lower/lower-crate crate res-map {:file file :mark-crates @mc :std-generics generics})]
              (collect/with-crate hir res-map std {:source src :edition ed :si si} (fn [] (build-check/item-errors @mc)))))
        res])))
+
+(defn named
+  "FILE's definitions' names (def-names), as a run with no record makes them, no body built: [ERRORS nil NAMES]"
+  [^String file ^String std-file]
+  (try
+    (binding [tc/*refuse-calls* true build/*refuse-unresolved* true build-check/*file-name* file build-check/*virtual-spans* true
+              collect/*distinct-paths* (atom nil) build-check/*no-bodies* true]
+      [nil nil (build-check/build-program (.getParent (java.io.File. std-file)) (str/replace (.getName (java.io.File. file)) #"\.rs$" "")
+                                          (fn [_] (def-names (slurp file))))])
+    (catch arbace.lang.ExceptionInfo e (if-let [ds (:dups (ex-data e))] [ds nil nil] (throw e)))))
 
 (defn body-errors
   "FILE's errors as dups', its items' or else its bodies', [ERRORS nil]; a body that stops with no error of rustc's throws"
@@ -107,23 +139,53 @@ fn main() { { fn h() -> i32 { 1 } mh!(); } { fn h() -> u8 { 2 } h(); }
            ok)
          (finally (.delete f)))))
 
+(def ^:private names-program
+  "macro_rules! items { ($n:ident) => { impl T for $n { } } }
+macro_rules! two { ($a:expr) => { (|| $a)() } }
+trait T {} struct A; struct B;
+items!(A);
+impl T for B {}
+impl A { fn m() { struct D; } }
+fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
+")
+
+(defn- names-told?
+  "The control of the definitions' numbers: the names rustc gives this program's, and each planted fault's own: a derive's item in its
+  text's place, a macro's items in the call's place, no macro's output told, a method's type looked for by its printed path alone"
+  [std-file]
+  (let [f (java.io.File. (str (System/getenv "RF_SRC_DIR") "/names-control.rs"))
+        said (fn [fault] (binding [tc/*fault* fault] (vec (remove #(re-find #" (T|A|B|main|main::C|.*::fmt)$" %) (nth (named (str f) std-file) 2)))))]
+    (try (spit f names-program)
+         (let [got (into {} (for [k [nil "rf-derive-order" "rf-macro-items" "rf-no-fragments" "rf-raw-path"]] [k (said k)]))
+               ok (and (= (get got nil) ["5:1 {impl#0}" "6:1 {impl#1}" "6:10 {impl#1}::m" "6:19 {impl#1}::m::D"
+                                         "7:40 main::{impl#0}" "7:66 main::{closure#0}" "- {impl#2}" "7:22 main::{impl#1}" "- main::{closure#1}"])
+                       (= 5 (count (set (vals got)))))]
+           (println (str "   " (if ok "ok  " "FAIL") " the definitions' numbers, and with each planted fault: " (pr-str got)))
+           ok)
+         (finally (.delete f)))))
+
 (defn -main [std-file & args]
+ (binding [build-check/*std-tables* (atom {})]
   (let [pin (pin-told? std-file)
         [out files] (if (= "--print" (first args)) [(second args) (nnext args)] [nil args])
         macros (expand/load-std-macros std-file) names (resolve/load-std-names std-file)
         iface {:std (collect/load-std std-file) :si (collect/load-std-iface (str (.getParent (java.io.File. ^String std-file)) "/std-iface.edn")) :generics (lower/load-std-generics std-file)}
         formats (formats-told? macros names (:generics iface))
+        numbers (names-told? std-file)
         base (fn [f] (.getName (java.io.File. ^String f)))
         rs (doall (for [f files]
-                    (let [r (try (if (re-find #"(?m)^// rf: bodies$" (slurp f)) (body-errors f std-file) (dups f macros names iface)) (catch Throwable e (str e)))
+                    (let [r (try (cond (re-find #"(?m)^// rf: bodies$" (slurp f)) (body-errors f std-file)
+                                       (re-find #"(?m)^//@ " (slurp f)) (named f std-file) :else (dups f macros names iface)) (catch Throwable e (str e)))
                           got (if (string? r) r (first r))
                           diff (when-not (string? r) (seq (res-diff (slurp f) (second r))))
+                          nms (when (and (not (string? got)) (empty? got)) (seq (names-diff (slurp f) (nth r 2 nil))))
                           want (wanted (slurp f))
                           have (when-not (string? got) (frequencies (map (fn [d] [(first (:at d)) (if (= "error" (:code d)) "codeless" (:code d))]) got)))
-                          ok (and (= want have) (nil? diff))]
+                          ok (and (= want have) (nil? diff) (nil? nms))]
                       (println (str "   " (if ok "ok  " "FAIL") " dup " (base f) ": "
                                     (cond (string? got) got
                                           ok (if (seq got) (str (count got) " refused") "accepted")
+                                          nms (str (count nms) " definitions named otherwise [LINE WANTED GOT]: " (pr-str (take 4 nms)))
                                           diff (str "resolved otherwise [SPAN WANTED GOT]: " (pr-str (take 4 diff)))
                                           :else (str "wanted and not found " (pr-str (sort (remove #(= (get have (key %)) (val %)) want)))
                                                      ", found and not wanted " (pr-str (sort (remove #(= (get want (key %)) (val %)) have)))
@@ -132,4 +194,4 @@ fn main() { { fn h() -> i32 { 1 } mh!(); } { fn h() -> u8 { 2 } h(); }
     (when out
       (spit out (str/join "" (for [[f _ got] rs d got] (str (base f) " " (str/join ":" (:at d)) " " (:code d) " " (:words d) "\n")))))
     (println (str "dup-check: " (count (filter second rs)) " of " (count rs) " files as annotated"))
-    (System/exit (if (and pin formats (every? second rs)) 0 1))))
+    (System/exit (if (and pin formats numbers (every? second rs)) 0 1)))))

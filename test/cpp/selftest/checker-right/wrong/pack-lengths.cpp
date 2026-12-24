@@ -1,0 +1,1 @@
+template <int... N> struct il { }; template <class... T> struct M { template <int... N> static int f(il<(N + sizeof(T))...>) { return 1; } }; int main() { return M<int, char>::f<1, 2, 3>({}); } // error: no matching function

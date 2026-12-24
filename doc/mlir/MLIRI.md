@@ -791,7 +791,9 @@ and `:yaml-mutate` ones by the AOT program with the driver's flags; the print an
   (test-wide-int-emulation-addi-i16.mlir), `arm_sve.masked.subi` running `arm_sve.masked.addi`'s (ArmSVE's sve.mlir);
 - `:m2g-mutate`, a program built with an op's generated case changed (m2g `--mutate OP FROM TO`): arith.mulf's product made a sum
   and scf.for's step doubled (transfer-read-3d.mlir), complex.div's operands exchanged (complex.mlir), vector.vscale doubled
-  (pack-scalable-inner-tile.mlir), sparse_tensor.convert's result type made its operand's (sparse_out_mult_elt.mlir), async.await
+  (pack-scalable-inner-tile.mlir), sparse_tensor.convert's result type made its operand's (sparse_conversion.mlir since
+  mlir-sparse-control-1224: its conversions between three level orders, printed; in sparse_out_mult_elt.mlir, its subject
+  before, the kernel gives the same values from dense inputs since 7f6a5a99cb, genInsertionStore's rule), async.await
   made a no-op (mlir-runner/async.mlir), and in kernel bodies, which only `spEval` runs (§9, 3.), arith.mulf's product made a
   sum (sparse_out_mult_elt.mlir's one mulf, in its linalg.generic) and arith.addf's sum a difference (sparse_binary.mlir);
 - `:m2g-flags`, the written control flow broken (m2g `--flip-branches`: each written cond_br jumps to its other successor;

@@ -4665,6 +4665,16 @@
                        (symbol (str (desc-tag e)) (str (t/array-dims d))))
         :else (symbol (t/desc->class-name d))))
 
+(defn- ref-args
+  "Variable arity reference msym's arguments args to method m, the lambda's parameters: where msym names its array's element
+  (^{:varargs String} C/arr, SPEC §5.12: the one inferred for a parameter T...), the array made here, else as they are (the call
+  makes one of the parameter's type)."
+  [actx msym m args]
+  (if-let [el (:varargs (meta msym))]
+    (let [n (dec (count (first (t/parse-method-desc (:desc m)))))]
+      (concat (take n args) [(list 'new (desc-tag (str "[" (actx-desc actx el))) (vec (drop n args)))]))
+    args))
+
 (defn- ref-as-lambda
   "javac makes a lambda method for references it cannot express as a method handle (variable
   arity adaptation): the equivalent lambda form."
@@ -4765,8 +4775,13 @@
       (or (= recv 'super) (and (symbol? recv) (namespace recv) (= "super" (name recv))))
       ;; javac makes a lambda method for super::m and I.super::m
       (let [args (vec (map #(with-meta (gensym "a$") {:tag (desc-tag %)}) ps))]
-        (analyze (assoc actx :ref-lambda true) (list 'lambda* fi (with-meta args {:tag (desc-tag ret)})
-                            (list* '. recv (symbol (subs mname (if (str/starts-with? mname ".") 1 0))) args))))
+        (analyze (assoc actx :ref-lambda true)
+                 (list 'lambda* fi (with-meta args {:tag (desc-tag ret)})
+                       (let [mn (subs mname (if (str/starts-with? mname ".") 1 0))]
+                         (list* '. recv (symbol mn)
+                                (if (:varargs (meta msym))
+                                  (ref-args actx msym (first (select-ref actx (remove static-flag? (env/member-methods cn mn)) (mapv arg-stub ps) (str "method " mn) param-tags)) args)
+                                  args))))))
 
       (= mname "new")
       (let [[m va cast?] (select-ref actx (filter #(env/accessible? (:class actx) %) (env/constructors cn))
@@ -4775,7 +4790,7 @@
         ;; instance or captured values
         (if (or va cast? (needs-outer-instance? cn) (= :local (:nesting (decl cn))))
           (ref-as-lambda actx fi ps ret (fn [args] (list* 'new (symbol (str/replace cn "/" "."))
-                                                          (if cast? (cast-args m args) args))))
+                                                          (cond cast? (cast-args m args) va (ref-args actx msym m args) :else args))))
           (assoc base :kind :new :owner cn :name "<init>" :desc (:desc m))))
 
       recv
@@ -4793,7 +4808,7 @@
                        rn
                        {:op :null-checked :expr rn :type (:type rn)})
                 lam (ref-as-lambda (with-local actx b) fi ps ret
-                                   (fn [args] (list* '. sym (with-meta (symbol mn) {:param-tags param-tags}) args)))]
+                                   (fn [args] (list* '. sym (with-meta (symbol mn) {:param-tags param-tags}) (if va (ref-args actx msym m args) args))))]
             {:op :let :bindings [[b init]] :body lam :type (:type lam)})
         ;; method handles name the declaring class (javac)
         (assoc base :kind :bound :owner (ref-owner cn m) :name mn :desc (:desc m)
@@ -4809,7 +4824,7 @@
         (when (empty? ps) (fail "An unbound method reference needs the receiver as first parameter"))
         (if (or va cast? (protected-elsewhere? actx m))
           (ref-as-lambda actx fi ps ret (fn [[r & args]] (list* '. r (with-meta (symbol mn) {:param-tags (:param-tags (meta msym))})
-                                                               (if cast? (cast-args m args) args))))
+                                                               (cond cast? (cast-args m args) va (ref-args actx msym m args) :else args))))
         (let [owner (ref-owner cn m)]
           (assoc base :kind :unbound :owner owner :name mn :desc (:desc m)
                  :itf (env/interface? owner)))))
@@ -4819,7 +4834,7 @@
             [m va cast?] (select-ref actx cands (mapv arg-stub ps) (str "static method " mname) param-tags)]
         (if (or va cast? (protected-elsewhere? actx m))
           (ref-as-lambda actx fi ps ret (fn [args] (list* '. (symbol (str/replace cn "/" ".")) (with-meta (symbol mname) {:param-tags param-tags})
-                                                          (if cast? (cast-args m args) args))))
+                                                          (cond cast? (cast-args m args) va (ref-args actx msym m args) :else args))))
         (assoc base :kind :static :owner (:owner m) :name mname :desc (:desc m) :itf (env/interface? (:owner m)))))))))
 
 ;; ---------------------------------------------------------------------------------------------
