@@ -3722,7 +3722,9 @@ bit for bit. What stays apart:
   section-blocks!). A section of functions is bounded by the lowest of their addresses and by 16 bytes past the highest. gcc refuses a section
   of read-only and writable objects, or of objects and functions, as a section type conflict, and so does ci. A thread-local object in a section
   is refused by name (`by-design`). The blocks are laid out as ld lays them: each unit's objects in its place in the link's order, as the unit
-  declares them. A definition the link does not take (a weak one another unit's overrides) keeps its bytes there under no name. An object alias
+  declares them. The order may differ from gcc -O0's where a static local stands between them (ci puts the unit's static locals after its
+  file-scope objects, as the link meets them: 1 3 5 4 2 where gcc has 1 2 3 4 5) or an `extern` declaration comes first (gcc's place is the
+  declaration's). A definition the link does not take (a weak one another unit's overrides) keeps its bytes there under no name. An object alias
   of a member is the member's place in the block. A section named on any of the unit's file-scope declarations is the definition's.
 - The limit: ci does not apply gcc's DATA_ALIGNMENT on x86-64. gcc aligns an aggregate of 16 bytes or more at 16 bytes, and one of 32 or
   more at 32 at least, unless the user gave its alignment. A section of such objects without `aligned` is packed closer than gcc packs it
@@ -3735,22 +3737,23 @@ bit for bit. What stays apart:
 - GNU's mode on an enumeration's definition is its precision: the integer type of the mode's bits, unsigned when no value is negative
   (enum-mode-type). Values the mode cannot hold get gcc's "specified mode too small for enumerated values".
 - aligned(N) on a function puts it at a multiple of N: the link gives it an id that is a multiple of N/16, the ids before it gaps. Past 4 MiB
-  is refused by name.
+  is refused by name. A declaration after the definition that raises it, a function's or an object's, counts too (check.ae's late-aligns!).
 - `__builtin_return_address (0)` is crt.LabelBase - 1, a place in the text that no function or label begins at. It is not 0, but it is not
   a return address: ci keeps none. A level above 0 is refused by name.
 - `__builtin_object_size` and `__builtin_dynamic_object_size` of an object's address (`&x`, `&x.m`, `&a[2]`, an array that decays) are folded
   as gcc folds an ADDR_EXPR at -O0. Types 0 and 2 give the bytes to the end of the declared object, types 1 and 3 the bytes to the end of
   the closest subobject. An object whose flexible array member its initializer gives bytes counts them (a file-scope object of another unit,
   or a static local, stays unknown). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
-  string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). A pointer's
+  string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). So are an address through an integer of its
+  size and a comma's last operand. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
   object stays unknown: ci follows -O0, where gcc -O2 may know it.
 - The checker refuses, in gcc's words, a mode on a pointer (other than its own), on a function or on an array; an asm operand's or goto
   label's name used twice; an input's matching constraint that is not an output's; an array in a block whose size is a comma's (no
   constant expression: a VLA, so an extern one has linkage); and aligned on a parameter.
-- The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c (each checking itself), ci-refused/words.c, and
+- The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c, object-size-back.c (each checking itself), ci-refused/words.c, and
   c.judge-test's words-link-run, words-refused-run, words-section-weak-run and words-fragment-unit (the fragment unit's key lists,
   arbace.kernel.llvm's). Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `sectorder`, `sectdecl`, `sectweak`, `mode`,
-  `retaddr`, `objsize`, `osflex`, `osrow`, `linksyms`, `linkid`, `refusals`, `llvmkeys`).
+  `retaddr`, `objsize`, `osflex`, `osrow`, `osback`, `alignlate`, `linksyms`, `linkid`, `refusals`, `llvmkeys`).
 - The other roads, run (c-words-roads-1224; built as main ruled, not ruled by the user). The core's evaluator and native code
   (`bin/core-kernel flat` and `native`) raise ci's node program, linked under the program's id, so they carry every word of the
   link and the builder: fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c and link-syms.c give gcc -O0's

@@ -7754,6 +7754,20 @@
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)
    :biggest-align (:biggest-align opts)})
 
+(defn- late-aligns!
+  "c-words-1224: an `aligned` that a file-scope name gets after an earlier declaration, its definition even (`int f (void) { ... } extern
+  __typeof (f) f __attribute__ ((aligned (128)));`), is the symbol's (gcc's duplicate_decls: DECL_ALIGN): each earlier declaration's
+  entry in the results takes the last one's :dalign. CI_WORDS_MUTANT=alignlate: left as declared."
+  []
+  (when-not (= "alignlate" (System/getenv "CI_WORDS_MUTANT"))
+    (let [^IdentityHashMap rs (cx :results) ^ArrayList sc (cx :scopes)
+          last-of (into {} (for [[n e] (:ord (.get sc 1)) :when (and (map? e) (:dalign e) (#{:fn :obj} (:kind e)) (:file-scope e))] [n (:dalign e)]))
+          low (when (seq last-of)
+                (vec (for [[f e] rs :when (and (map? e) (:file-scope e) (:id e) (#{:fn :obj} (:kind e)))
+                           :let [al (get last-of (:name e))] :when (and al (< (long (or (:dalign e) 0)) (long al)))]
+                       [f (assoc e :dalign al)])))]
+      (doseq [[f e] low] (.put rs f e)))))
+
 (defn check-unit
   "Checks a read (arbace.repr.c/read-c's {:forms :units}) at the standard `std` (a keyword), the
   builtins' forms `builtins` declared first: {:errors [...] :items [[line [annotation...]] ...]} (the
@@ -7810,6 +7824,7 @@
       ;; the lexical pedantic notes (arbace.repr.c.pedantic), errors under -pedantic-errors
       (doseq [[ln msg always] notes]
         (when (or always (not (contains? (or ext-lines #{}) ln))) (.add ^ArrayList (cx :errors) (str (presumed ln) ": " msg))))
+      (when results (late-aligns!))
       (when results
         (let [cs (filter (fn [[_ {:keys [def ctor dtor]}]] (and def (or ctor dtor))) (:fns @(cx :fn-attrs)))
               {lost true cs false} (group-by #(boolean (:lost (second %))) cs)]
