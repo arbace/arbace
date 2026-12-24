@@ -1150,6 +1150,14 @@
   false)
 
 (declare rv var*)
+(defn- lam-mode
+  "How the lambda of `l`, a scope's :cx-lam, captures the entity named `nm`: :copy, :ref or nil."
+  [l nm]
+  (let [its (map #(str/trim (if (checking?) % (str/replace % #"\s*\.\.\.\s*$" ""))) (:items l))] ; (a pack's, `x...`, `&x...`)
+    (cond (some #(= % nm) its) :copy
+          (some #(= (str/trim (str/replace % #"^&" "")) nm) its) :ref
+          :else (:default l))))
+
 (defn- cx-decltype-closure-type
   "cpp-sema-rest5 (the checker): C++11's [expr.prim.lambda]/18 (C++23 [expr.prim.id.unqual]/3): decltype((x)), x an
   id-expression naming a local entity of an enclosing scope that naming it outside an unevaluated operand would make an
@@ -1174,11 +1182,35 @@
                 (when (and v (#{:local :param} (:storage v)) (not (:static v)) (map? (:ty v)))
                   (abi/lref (cond-> (abi/non-ref (:ty v)) (not (:mutable copy)) (assoc :c true))))))
             (let [l (:cx-lam s)
-                  mode (when l (let [its (map str/trim (:items l))]
-                                 (cond (some #(= % nm) its) :copy
-                                       (some #(= (str/trim (str/replace % #"^&" "")) nm) its) :ref
-                                       :else (:default l))))]
+                  mode (when l (lam-mode l nm))]
               (recur (:parent s) (or copy (when (= :copy mode) l))))))))))
+
+(defn- captured-as
+  "cpp-words-1224 (the code generator): of the local entity, an init-capture or a pack's element that `nm` names in `scope`, when a lambda has it by
+  copy, [TYPE CONST?]: its type and whether an access of it there is const: the member of the innermost closure between the use and its declaration
+  (an init-capture's own closure last) that has a copy; one that captures by reference asks the next. The member is const where its lambda is not
+  mutable, and where the lambda copies through a capture by reference of a const one, `[a] { [&] { [a]() mutable { a; }(); }(); }` (as g++ and clang++)."
+  [scope nm]
+  (let [at (fn [s] (when-let [es (when-let [^java.util.HashMap m (:names s)] (.get m nm))] (if (map? es) [es] (seq es))))
+        ss (take-while some? (iterate :parent scope))
+        e (first (some at ss))
+        [in [home]] (split-with #(or (:elements %) (not (at %))) ss)
+        own (when (and (= :capfield (:e e)) (:cls e)) (:cx-lam home))
+        ty (cond own (:ty (nth (:fields (abi/cls (:cls e))) (:i e)))
+                 (= :var (:e e)) (let [v (var* (:id e))] (when (and (#{:local :param} (:storage v)) (not (:static v))) (:ty v))))
+        ls (cond-> (vec (for [s in :let [l (:cx-lam s) m (when l (lam-mode l nm))] :when m] [m (not (:mutable l))]))
+             own (conj [(if (abi/ref? ty) :own-ref :copy) (not (:mutable own))]))
+        c? (fn c? [[[m c] & r]] (case m :copy (boolean (or c (and (= :ref (ffirst r)) (c? r)))) :ref (c? r) false))]
+    (when (and (map? ty) (some #(= :copy (first %)) ls)) [ty (c? ls)])))
+
+(defn- decltype-captured
+  "cpp-words-1224 (the code generator): cx-decltype-closure-type's answer, captured-as's: decltype((x)) of an x captured by copy."
+  [scope n]
+  (let [d (loop [x n] (if (= "ParenExpr" (:kind x)) (recur (first (:inner x))) x))
+        nm (when (and (= "ParenExpr" (:kind n)) (= "DeclRefExpr" (:kind d)) (empty? (:qualifier d))) (get-in d [:referencedDecl :name]))]
+    (when (and (string? nm) (seq nm))
+      (when-let [[ty c] (captured-as scope nm)]
+        (abi/lref (cond-> (abi/non-ref ty) c (assoc :c true)))))))
 
 (declare mptr-fn-node)
 
@@ -1441,7 +1473,8 @@
         ;; a const s had been const int)
         (member-decl-type n x) (member-decl-type n x)
         (#{"DeclRefExpr" "MemberExpr"} (:kind n)) (:ty x)
-        (cx-decltype-closure-type scope n) (cx-decltype-closure-type scope n) ; (cpp-words-1224: the code generator's too)
+        (and (checking?) (cx-decltype-closure-type scope n)) (cx-decltype-closure-type scope n)
+        (and (not (checking?)) (decltype-captured scope n)) (decltype-captured scope n)
         (= :lv (:cat x)) (abi/lref (:ty x))
         (= :xv (:cat x)) (abi/rref (:ty x))
         ;; (cpp-read-tail3, the checker: [expr.type]/2, a prvalue of cv T, T neither a class nor an array type, has type T:
@@ -16415,6 +16448,17 @@
                    (*on-refusal* (ex-info (ex-message ex) (assoc (ex-data ex) :cx/node node)) node)
                    (throw ex)))))))))
 
+(defn- own-capture
+  "cpp-words-1224 (the code generator): the init-capture `e` named `nm` in an unevaluated operand in `ctx`: its closure's member, const unless that
+  lambda is mutable, or the copy a nested lambda has is not const (`decltype((x.m))`, `sizeof(f(x))`; `decltype((x))` is decltype-captured's:
+  a nested copy's own const is no part here, as g++ and clang++ agree)."
+  [ctx e nm]
+  (let [l (some #(when (and (:cx-lam %) (some (fn [x] (= (:cls e) (or (:cls x) (:cls (first (:ents x)))))) (.get ^java.util.HashMap (:names %) (str nm)))) (:cx-lam %))
+                (take-while some? (iterate :parent (:scope ctx))))
+        c? (if l (not (:mutable l)) (some #(and (= :fn (:e %)) (:cq (fnd (:id %)))) (.get ^java.util.HashMap (:names (:scope (abi/cls (:cls e)))) "operator()")))
+        c? (and c? (let [x (captured-as (:scope ctx) (str nm))] (or (nil? x) (second x))))]
+    (field-node (deref-node {:op :this :ty (abi/ptr (cond-> {:k :class :id (:cls e)} c? (assoc :c true))) :cat :pr}) (:cls e) (:i e))))
+
 (defn- entity-expr [ctx es n]
   (let [;; (cpp-rt-own: a class name and a function or variable of the same name found together -- a using-declaration names
         ;; both, ops-common.h's `using ::stat;` in std::filesystem::__gnu_posix -- in an expression the class is hidden,
@@ -16470,22 +16514,14 @@
                   (and (not (checking?)) (:cls e) (:lambda ctx) (not= (:cls e) (:cls (:lambda ctx))))
                   (if *unevaluated*
                     ;; (an unevaluated operand's no odr-use, no capture: the enclosing closure's member for its type alone)
-                    (field-node (deref-node {:op :this :ty (abi/ptr {:k :class :id (:cls e)}) :cat :pr}) (:cls e) (:i e))
+                    (own-capture ctx e (get-in n [:referencedDecl :name]))
                     (capture-field ctx e))
                   ;; (cpp-headers-7-1224: in an unevaluated operand a type alone resolves, decltype-of's, with no closure of its own: the
                   ;; member for its type, `static_cast<decltype(y)>(y)` of the init-capture y, `fw<decltype(u)>(u)...` of a pack's;
                   ;; before, "* of a non-pointer", its decltype dependent)
                   ;; (cpp-words-1224: in a member function too, whose `this` decltype's operand has now)
                   (and (not (checking?)) (:cls e) (nil? (:lambda ctx)) *unevaluated*)
-                  ;; (cpp-words-1224: const where the closure's call operator is, [expr.prim.id.unqual]/3: `decltype((y))` a const lvalue; a
-                  ;; generic lambda's, a template, by the scope that has the name)
-                  (let [c? (or (some #(and (= :fn (:e %)) (:cq (fnd (:id %)))) (.get ^java.util.HashMap (:names (:scope (abi/cls (:cls e)))) "operator()"))
-                               (when-let [l (some #(when (and (:cx-lam %) (some (fn [x] (and (= :capfield (:e x)) (= (:cls x) (:cls e)) (= (:i x) (:i e))))
-                                                                                (.get ^java.util.HashMap (:names %) (str (get-in n [:referencedDecl :name])))))
-                                                     (:cx-lam %))
-                                                  (take-while some? (iterate :parent (:scope ctx))))]
-                                 (not (:mutable l))))]
-                    (field-node (deref-node {:op :this :ty (abi/ptr (cond-> {:k :class :id (:cls e)} c? (assoc :c true))) :cat :pr}) (:cls e) (:i e)))
+                  (own-capture ctx e (get-in n [:referencedDecl :name]))
                   (and (:xobj-self ctx) (nil? (:this-type ctx)))
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
@@ -20325,7 +20361,11 @@
                     (fail :vla-type "array of runtime bound '" (:name v) "' cannot be captured by copy, only by reference"))
                 src (entity-expr encl [(if (map? k) k {:e :var :id k})] nil)
                 i (count (:fields (abi/cls lid)))
-                ft (if (= :ref mode) (abi/lref (:ty src)) (abi/non-ref (:ty v)))]
+                ;; (cpp-words-1224, the code generator: copied through the enclosing closure's reference to a const copy, const, as g++ and
+                ;; clang++ have it: `[a] { [&] { [a]() mutable { k(a); }(); }(); }` calls k(const int &))
+                thru? (and (not (checking?)) (= :copy mode) (:lambda encl) (:c (:ty src))
+                           (when-let [j (get @(:caps (:lambda encl)) k)] (abi/ref? (:ty (nth (:fields (abi/cls (:cls (:lambda encl)))) j)))))
+                ft (if (= :ref mode) (abi/lref (:ty src)) (cond-> (abi/non-ref (:ty v)) thru? (assoc :c true)))]
             (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname (:name v))))
             (swap! caps assoc k i)
             (swap! (:inits lam) conj [i (cond
