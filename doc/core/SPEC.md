@@ -1613,8 +1613,9 @@ reads both assemblies, five functions of one access and one, its control, that r
 riscv64 gcc's own code reads by bytes, as rustc's.
 A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
 (`int *q = &p.v; *q`, READ_ONCE(p.v)'s cast) is neither refused nor split, volatile or plain: its type says it is aligned. C leaves the
-pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). **A gap, older than this:** a pointer to a type GNU's `aligned`
-lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C, and c2r prints it as an aligned one's access, plain or volatile.
+pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). A pointer to a type GNU's `aligned`
+lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C: since c2r's `una?` it goes through the same
+`c2r_rt::Unaligned<T>` (test/core/kernel/c2r-lowered.c).
 
 **Go (cf2g, cgo).** A plain access: Go has no volatile. ci's programs run one goroutine at a time and take no asynchronous signal, so
 no run can tell; CR4b-Q16 (a) keeps a volatile Go variable's read where C names it alone. A program of two OS threads would need
@@ -21392,8 +21393,11 @@ different; cr9.sample and cr9.unchecked unchanged (5721, 1269). arbace.core is i
   new-interfaces, arbace.core.reducers'). Each is found by the probes (the test files' verdicts reported, not required:
   reducers' tests miss new-interfaces). `ARBACE_CORE_CONTROL` still sets either by hand.
 - **F4: a `set!` of a field not mutable** is refused by name, `set!-of-a-field-not-mutable`, as the JVM's compiler refuses it
-  ("Cannot assign to non-mutable"). The sample cr9.final holds it (deftype Fin) beside a mutable one; the check requires that
-  refusal and no other (`expected-refusals`, which replaces `must-lower`: cr9.classes requires none). The census over the 36
+  ("Cannot assign to non-mutable"). The sample cr9.final held it (deftype Fin) beside a mutable one; the check required that
+  refusal and no other (`expected-refusals`, which replaces `must-lower`: cr9.classes requires none). Since window-1224
+  the closure compiler refuses the form at its analysis too (clj-left-1222), so it is no longer in the file, which would not
+  load: the check evaluates it itself and requires the compiler's refusal, or, on a stage 0 of an older seed, the lowering's
+  (`field-set-refusal`); cr9.final is then 3 forms lowered, none refused. The census over the 36
   namespaces after the change: no form refused, so no namespace of Arbace relies on such a `set!`.
 - **F5: D12 extended to multimethods.** `capture!` keeps each multimethod effect's multimethod and dispatch value; the
   check adds to the runtime's multimethod the methods a run made for its classes (a namespace's own `print-method` of its
@@ -27246,7 +27250,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.proto [MEMBER DESC]` | a call the analysis found a protocol fn's: the interface's method. A var called before its protocol is defined has none |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
-| `:clojure.renamed`, `:clojure.boxed`, `:clojure.within`, `:clojure.prims` | names, boxes, places and types c2j reads that no value tells (CLJE-18) |
+| `:clojure.renamed`, `:clojure.boxed`, `:clojure.converted`, `:clojure.within`, `:clojure.prims` | names, boxes, places and types c2j reads that no value tells (CLJE-18) |
 
 With the facts two operations also exist, a region a method:
 
@@ -27393,7 +27397,7 @@ and seven mutants of what the emitter gives (`mutants`), each over a form of cr9
 exchanged, -0.0 written 0.0, an overloaded method's types not said, a record's hash kept in an Object, a long's conversion to double lost.
 
 With clj-class-1222's fixtures (2026-12-22, evening): cr9.classes 34 of 34, cr9.final 4 of 5 (a `set!` of a field not mutable refused by
-name). In cr9.classes' `M` c2j writes a long field's `(set! ...)` as an array's element, which Java boxes, and the core the box: N5's rule
+name; since window-1224 4 of 4, the form in the check). In cr9.classes' `M` c2j writes a long field's `(set! ...)` as an array's element, which Java boxes, and the core the box: N5's rule
 for a field's new value now knows the fields of the deftype being read. An eighth mutant, `set-in-another-box`, puts that long in a Double.
 
 With them the census: every form equal, once the emitter was cured of what they showed: **a record's `hasheq` and `hashCode` kept their
@@ -27515,12 +27519,14 @@ numbers and the logs its store reads. For a source `*unit-code*` takes, the code
   leave; the `ns` form that opens arbace/core.ae.
 
 The judge (§33.3) now runs both sides with sites and with the form's real line, and compares the var, the arguments, the guard and
-the conversion of each site, the kinds of a def's constants and the base of every constant and class. Four controls more:
+the conversion of each site, the kinds of a def's constants and the base of every constant and class. Six controls more (two of them window-1224's):
 
 | control | the unit made wrong | found as |
 |---|---|---|
 | `link-lost` | a called root read for more than the call | `new: call ...Var/getRawRoot \| cast arbace.lang.IFn` |
-| `argument-boxed` | a long for a primitive fn boxed where it is made | `link: nothing \| static ...RT/longCast` |
+| `argument-boxed` | a long for a primitive fn boxed where it is made | `new: link \| cast java.lang.Number` |
+| `argument-conversion-other` | a primitive fn's argument converted unchecked | `static ...RT/longCast: "longCast" \| "uncheckedLongCast"` |
+| `argument-conversion-unsaid` | a call's own conversion of its argument taken for the source's | `new: {1 [true]} \| nothing` |
 | `conversion-other` | a primitive fn's value converted unchecked | `link: :unbox \| :unbox-unchecked` |
 | `line-as-number` | the line of metadata made by code a plain number | `static ...RT/map: const \| const` |
 
@@ -27678,17 +27684,18 @@ emitter leaves to c2j is a refusal of the program, whose answer would be c2j's),
 load, is counted and no road is said to have judged it. A known difference (known.edn) has a name, is counted, and is no "equal". Its own mutants:
 one row made a crash, every row of a road made a refusal, one row missing, each line of a program with a known difference changed by a character, a fifth of the programs not loaded (§33.16); each must fail on each road.
 A known difference covers its own line and no other (`known-line?`): the road's line is one of those written down for the program, whole, or it is the
-reference's but for a part both of whose texts are given. `cdiff/rows.edn` has 25 rows made up for the general ones, each with another fault beside it. The first harness wrote every error of
+reference's but for a part both of whose texts are given. `cdiff/rows.edn` has 26 rows made up for the general ones, each with another fault beside it. The first harness wrote every error of
 c2j's run as a refusal, and hid the emitter's throw below.
 
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 60, by the JVM's 60 recorded rows (`--record`), 12 of them written by hand from what was found, 32 of the generator's small
-ones and 16 of the second's (§33.16), none of them refused on any road (there a refusal is a fault); then the judge's controls, eight on each road (a ninth on eval and on core, by k10 and k8), the rows made up and the seeding's, and twelve mutants of the roads
-(`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line, k8 one on the core's, k10 one on the evaluator's; the other 55 are equal. Two processes one after the other, 2 min 26 s on the
-loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
+**The kept programs**: 68, by the JVM's 68 recorded rows (`--record`), 20 of them written by hand from what was found, 32 of the generator's small
+ones and 16 of the second's (§33.16); a refusal is a fault there, but for x1 to x4, whose recur the JVM's compiler refuses and each road by that name. Then the
+judge's controls, five on each road and one more for each program with a known difference there, the rows made up and the seeding's, and sixteen mutants of the roads (`cdiff.mutants`), cured faults put back
+among them, each held to the difference it must make. The core's road is equal on 67 (k8 below, `line-a-long`), c2j's and emit's on 67 (p3 below), stage 0's
+evaluator on 57: ten of its eleven differences are known until a seed holds its cures, the eleventh is k10's (§33.16). Each known difference is held to its whole line. Two processes one after the
+other, 4 min 55 s on a host with a load of about 40. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
 
@@ -27702,31 +27709,52 @@ loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
    analysis's reify is in the unit's events and in no code, and c2j emitted it as a deftype, its `create` calling a constructor it has not: a compile
    error of the whole build. A reify's event is none of a deftype now.
 
-5. *A box inside a constant* (k8, clj-constants-1224; core): an Integer, Short, Byte, Float or BigInteger was what the reader makes of its text
+5. *A Character given for a number* (h2, h3, h4, p1; every road): RT's `longCast` takes one as its code point; the JVM casts to Number first
+   (HostExpr.emitUnboxArg) and throws ClassCastException. The cast is there now for a ^long or ^double parameter, a primitive field and a host member's
+   parameter; `(long \a)` is 97 as before. Ruled (doc/JOURNAL.md, 2026-12-22 19:50 UTC): to be matched in the three together after the goal and
+   before the next seed, since c2j's text moves.
+6. *A parameter under `*unchecked-math*`* (h2, p1; every road) was converted by the checked cast; it is truncated, as by the JVM.
+7. *A recur of another type into a primitive local* (x1 to x4; the evaluator), which the JVM's compiler refuses and the evaluator ran.
+8. *A box inside a constant* (k8, clj-constants-1224; core): an Integer, Short, Byte, Float or BigInteger was what the reader makes of its text
    (§21.4, CR9-21), also as a map's key or value, in a set, a record or metadata; a constant holding a BigInteger beyond a long was refused.
-6. *A Float constant that is an infinity* (k8; emit): the emitter read `:datum "-Infinity"` by `float`, which refuses it; by Float's own parse now.
+9. *A Float constant that is an infinity* (k8; emit): the emitter read `:datum "-Infinity"` by `float`, which refuses it; by Float's own parse now.
+10. *An empty constant collection's metadata* (k9, clj-empty-meta-1224; c2j and emit): `'^{:a 1} []` was the class's `EMPTY`, its metadata lost in a
+   build in silence (c2j's `lift`, which the emitter shares); a constant of the pool now, and so is a record
+   without fields, `#my.Rec{}`, which was an empty map there (quoted it is one on the JVM too). The evaluators had both right. c2j's text moves only where
+   such a constant is quoted by itself. arbace/'s sources have none: of 1,041 read, 8 have an empty collection with metadata within a larger quoted form,
+   which the pool wrote rightly before; and none of the 74 sources of a compile with a log at the place took it (arbace.core and c2j's own in them).
+   One that a macro makes in another namespace would not have been seen.
 
 The generator asks no `identical?` of numbers: a box is a value here (§33.3), and the core's evaluator gives one where the JVM makes two.
 
-c2j's emitted text of thirteen namespaces (arbace.math, string, set, walk, zip, instant, java.io, cr9.sample, records, unchecked, and the kept h2, h3
-and h4) is main's at 14da86f34d, byte for byte: 1,862,696 bytes.
+**DECISION CLJE-19 (not ruled by the user): the caller's unit decides how a call converts its arguments**, as on the JVM, the reference here. A call of a var
+whose arglist of that arity has a ^long or ^double parameter converts each such argument at the call, before the next one's code runs, by the caller's
+`*unchecked-math*` (the JVM's `.invokePrim`), linked or not (`arbace.c2j.emit/var-prims`; the lowering's `call-args`; the evaluator's
+`InvokeExpr.converted`). Where the caller is not known (`apply`, a higher-order fn, a fn in a local) the callee's entry converts by its own unit's. So a link
+needs no flag of the callee's, and its key and facts are as they were.
+
+What the call converts is `:clojure.converted` in the unit (window-1224): the box of a value the call itself unboxed, `(i32? (quot x 3))` with a ^long
+parameter. c2j decides by the argument as the source gives it whether the caller gets a worker (`invokeSpec`), and the emitter reads through this
+conversion to that argument; before, such a caller lost its worker and its code differed from c2j's, its answers not (`matint/seq-of`, and `prim-of-op`
+of cr9.sample). The conversion itself is the JVM's on both sides: the frozen compiler on HotSpot 26 writes `checkcast Number`, `RT.longCast(Object)`,
+`invokePrim` at the call, and gives a long expression as it is.
+
+**What proves the evaluator's side.** No stage 0 was built with it. Its source, arbace/lang/Compiler.ae with arbace/lang/go/'s halves, was run as a class of
+another name on the interpreter of the Java forms, its natives stage 0's, and gave the JVM's row for each of the 49 programs, the ten that stage 0's own
+evaluator differs on among them. Not run: the evaluator compiled to Go, the class files' natives (`CFGo`), its speed.
 
 **What differs still**, by name in known.edn:
 
-- `recur-accepted` (eval): a recur of a value that does not match a boolean, char, byte or short loop local is refused by the JVM's compiler and, by
-  name, by c2j, the core and the emitter; the evaluator runs it (`arbace.lang.Compiler`'s compileRecur has no check).
-- `char-as-number` (every road): a Character given for a ^long parameter, a number's field or a static method's number is its code point, for RT's
-  `longCast` takes one; the JVM casts to Number first (HostExpr.emitUnboxArg) and throws ClassCastException.
-- `parameter-checked` (every road): a ^long or ^double parameter under `*unchecked-math*` is converted by the checked cast; the JVM truncates.
+- `call-before-def` (c2j and emit; p3): a call written before its fn's `defn` (after a `declare`). The JVM's compiler knows no arglist there, so the call is the boxed one and
+  the callee converts, after all the arguments. c2j writes a unit when every one is loaded and knows the parameters: the caller's rule is
+  applied. It shows only when the two units' `*unchecked-math*` differ, or in what a later argument did before a throw. The evaluator and the core match.
+- `char-as-number`, `parameter-checked`, `recur-accepted` (eval): the evaluator of the seed, until one holds the cures 5 to 7.
 - `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
   test/c2j/prim_fns.ae's f5).
 - `line-a-long` (core; k8, and in a seed the line in a compile error's data): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
 - `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
-
-`char-as-number` and `parameter-checked` are cured in c2j, the core and the evaluator together on the branch clj-long-1223, after the goal and before the next seed, since c2j's text
-moves (doc/JOURNAL.md, 2026-12-22 19:50 UTC, the Character; the conversion under `*unchecked-math*` is of the same places). `recur-accepted` is there too.
-
-**DECISION CLJE-19: under which `*unchecked-math*` a linked call converts an argument** is clj-long-1223's, with the conversion.
+- In no kept program: a fn with a primitive parameter redefined (`with-redefs`) by one without. The JVM's `.invokePrim` throws ClassCastException; every road here
+  calls the new fn, now with the converted argument.
 
 **DECISION CLJE-20 (as recommended, 2026-12-23): the kept programs' place in the gate.** (a) **A step of its own**, `core-clojure-diff`, because the core road reads
 the core's tables (`:core-tables`), which core-clojure-emit does not declare. (b) At the end of core-clojure-emit, its inputs extended.
@@ -27779,7 +27807,7 @@ refused it by another error, a later form's: named by itself now.
 
 **What was found.**
 
-1. *The core's road and c2j's, in constants*: the boxes of §33.15's 5; an empty collection's metadata lost in a build (clj-empty-meta-1224).
+1. *The core's road and c2j's, in constants*: the boxes of §33.15's 8; an empty collection's metadata lost in a build (clj-empty-meta-1224).
 2. *The evaluator alone* (known.edn; each is cured with a new seed only): `record-create-converted`, `(map->R {:n 1.5})` of a ^long field converted, where the
    JVM and the other roads throw; `return-mismatch-taken`, a ^long fn whose body is a char or a byte, which the JVM's compiler, c2j and the core
    refuse; `symbol-metadata-live` (k10), a sorted map or a map entry in a quoted symbol's metadata kept as it is.

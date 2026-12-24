@@ -745,6 +745,18 @@
     (.isPrimitive c) (list (with-meta (box-of c) {:param-tags [(prim-names c)]}) f)
     :else f))
 
+(defn number-cast
+  "Boxed form f converted to the numeric primitive type p, by RT's cast of a Number (HostExpr.emitUnboxArg: checkCast NUMBER_TYPE
+  first, so a Character is no long there, though RT.longCast, (long x)'s, takes one), unchecked under *unchecked-math*."
+  [f ^Class p unchecked]
+  (let [m ({Integer/TYPE (if unchecked "uncheckedIntCast" "intCast")
+            Float/TYPE (if unchecked "uncheckedFloatCast" "floatCast")
+            Double/TYPE (if unchecked "uncheckedDoubleCast" "doubleCast")
+            Long/TYPE (if unchecked "uncheckedLongCast" "longCast")
+            Byte/TYPE (if unchecked "uncheckedByteCast" "byteCast")
+            Short/TYPE (if unchecked "uncheckedShortCast" "shortCast")} p)]
+    (list (with-meta (symbol "arbace.lang.RT" m) {:param-tags '[java.lang.Object]}) (list 'cast 'java.lang.Number f))))
+
 (defn- unbox-arg
   "Boxed form f converted to parameter type p (HostExpr.emitUnboxArg)."
   [ctx f ^Class p]
@@ -752,15 +764,7 @@
     (= p Object) f
     (= p Boolean/TYPE) (list '.booleanValue (list 'cast 'java.lang.Boolean f))
     (= p Character/TYPE) (list '.charValue (list 'cast 'java.lang.Character f))
-    (.isPrimitive p)
-    (let [unchecked (:unchecked-math ctx)
-          m ({Integer/TYPE (if unchecked "uncheckedIntCast" "intCast")
-              Float/TYPE (if unchecked "uncheckedFloatCast" "floatCast")
-              Double/TYPE (if unchecked "uncheckedDoubleCast" "doubleCast")
-              Long/TYPE (if unchecked "uncheckedLongCast" "longCast")
-              Byte/TYPE (if unchecked "uncheckedByteCast" "byteCast")
-              Short/TYPE (if unchecked "uncheckedShortCast" "shortCast")} p)]
-      (list (with-meta (symbol "arbace.lang.RT" m) {:param-tags '[java.lang.Object]}) f))
+    (.isPrimitive p) (number-cast f p (:unchecked-math ctx))
     (or (runtime-class? p ctx) (not (public? p))) f
     :else (list 'cast (type-sym p) f)))
 
@@ -1013,29 +1017,29 @@
   [v nargs]
   (nth (site-facts v nargs) 0))
 
+(defn var-prims
+  "The classes of the parameters of var v's arglist of nargs parameters, long, double or Object, or nil when none is primitive (or they
+  are more than four, which Clojure refuses): a call of v converts its arguments to them, as Clojure's .invokePrim does."
+  [^Var v nargs]
+  (when (<= nargs 4)
+    (when-let [al (first (filter #(= nargs (count %)) (:arglists (meta v))))]
+      (let [ps (mapv #(get {'long Long/TYPE 'double Double/TYPE "long" Long/TYPE "double" Double/TYPE} (:tag (meta %)) Object) al)]
+        (when (some #(not= Object %) ps) ps)))))
+
 (defn- prim-arg
   "Argument e of a call of an unboxed entry, for its parameter of class p: {:binds (the
   temporary of its value, evaluated once, in order), :gen (its boxed value, as the generic call
-  passes it), :pri (its value as the entry takes it: the boxed invoke's own conversion of the
-  boxed value, RT.longCast or doubleCast, unless the argument is of p already)}."
+  passes it), :pri (its value as the entry takes it)}. An argument not of p already is converted here, before the next one is evaluated
+  and by the caller's *unchecked-math*, as the JVM's call site converts it (CLJE-19), so that a link changes no answer."
   [ctx e ^Class p t]
   (let [n (node e)
         pc (:prim n)
-        conv (fn [f] (list (with-meta (if (= p Double/TYPE) 'arbace.lang.RT/doubleCast 'arbace.lang.RT/longCast)
-                                {:param-tags '[java.lang.Object]})
-                              f))
         m (:method n)]
     (cond
       (= p Object) {:binds [(tagged t Object) (deep (emit ctx e))] :gen t :pri t}
-      ;; a constant: the boxed constant as emit makes it for the generic call, the literal (or
-      ;; the constant converted) for the entry
-      (= "number" (:op n))
-      (let [v (:n n)
-            g (deep (emit ctx e))]
-        {:binds [] :gen g
-         :pri (cond (and (= p Long/TYPE) (instance? Long v)) (long v)
-                    (and (= p Double/TYPE) (instance? Double v)) (double-form v)
-                    :else (conv g))})
+      ;; a constant of p: the boxed constant as emit makes it for the generic call, the literal for the entry
+      (and (= "number" (:op n)) (instance? (if (= p Long/TYPE) Long Double) (:n n)))
+      {:binds [] :gen (deep (emit ctx e)) :pri (if (= p Long/TYPE) (long (:n n)) (double-form (:n n)))}
       ;; a primitive expression whose boxed code is its unboxed code boxed (a local; a resolved
       ;; public static call): its value unboxed, boxed for the generic call as emit boxes it
       (and (= pc p) (can-prim? n)
@@ -1044,7 +1048,7 @@
                     (not (runtime-class? (.getDeclaringClass ^java.lang.reflect.Method m) ctx))
                     (not (jrt-lacks? m)))))
       {:binds [(tagged t p) (deep (emit-unboxed ctx e))] :gen (box t p) :pri t}
-      :else {:binds [(tagged t Object) (deep (emit ctx e))] :gen t :pri (conv t)})))
+      :else {:binds [(tagged t p) (number-cast (deep (emit ctx e)) p (:unchecked-math ctx))] :gen (box t p) :pri t})))
 
 (defn- spec-arg
   "Argument e of a call of a worker (F6, spec-mask), for its parameter taken as a long when k:
@@ -1217,7 +1221,8 @@
 (defn- invoke-linked
   "The invoke node kind's refinements of the emitted code (its emit-first): a protocol fn's
   call, the target's own method when it implements the protocol's interface, else the protocol
-  fn (InvokeExpr.emitProto); a linked call (F5, F6); else nil, the generic call."
+  fn (InvokeExpr.emitProto); a linked call (F5, F6); a call of a fn whose arglist has primitive parameters, its arguments converted
+  (prim-arg); else nil, the generic call."
   [ctx n _]
   (let [args (:args n)
         fexpr (:fexpr n)
@@ -1241,7 +1246,12 @@
                          (.getReturnType m))
                     (list* '.invoke (list 'cast 'arbace.lang.IFn (emit ctx fexpr)) t
                            (map #(emit ctx %) rest-args)))))
-      key (emit-link-site ctx fnode args key))))
+      key (emit-link-site ctx fnode args key)
+      :else
+      (when-let [ps (and (= "var" (:op fnode)) (not (:isProtocol n)) (var-prims (:var fnode) (count args)))]
+        (list* '.invoke (list 'cast 'arbace.lang.IFn (emit ctx fexpr))
+               (map (fn [e p] (let [f (emit ctx e)] (if (or (= p Object) (= p (:prim (node e)))) f (box (number-cast f p (:unchecked-math ctx)) p))))
+                    args ps))))))
 
 (defn- descriptor [^Class c]
   (cond
@@ -1855,8 +1865,8 @@
 
 (defn- lift
   "A defnode's static value v, of class t (a symbol), as the emitted code's: a primitive's
-  literal; nil, a string, a boolean, an empty collection as Java forms write them; else a
-  constant of the class's pool."
+  literal; nil, a string, a boolean, an empty collection without metadata as Java forms write them;
+  else a constant of the class's pool."
   [ctx v t]
   (case t
     boolean (boolean v)
@@ -1866,7 +1876,9 @@
     (cond
       (or (nil? v) (string? v)) v
       (instance? Boolean v) (if v 'java.lang.Boolean/TRUE 'java.lang.Boolean/FALSE)
-      (and (instance? arbace.lang.IPersistentCollection v) (zero? (count v)))
+      ;; (a record without fields is itself, #my.Rec{}; quoted it is the empty map already: Compiler's analyze and ConstantExpr)
+      (and (instance? arbace.lang.IPersistentCollection v) (not (instance? IRecord v)) (not (instance? IType v))
+           (zero? (count v)) (zero? (count (meta v))))
       (cond (instance? IPersistentList v) 'arbace.lang.PersistentList/EMPTY
             (instance? IPersistentVector v) 'arbace.lang.PersistentVector/EMPTY
             (instance? IPersistentMap v) 'arbace.lang.PersistentArrayMap/EMPTY
@@ -2210,7 +2222,7 @@
                             (when-not (:reqParms mn) (:argLocals mn))))
         ctx' (assoc ctx :method-recur rec :method-locals locals :loop-locals locals)
         ;; ^long and ^double parameters of a fn that is not primitive: converted on entry, as
-        ;; the evaluator's invokeFn does (RT.longCast, doubleCast)
+        ;; the evaluator's invokeFn does (number-cast)
         fn-method? (= "fn-method" (:op mn))
         prims (when (and fn-method? (not entry))
                 (for [lb locals
@@ -2235,9 +2247,7 @@
                body)]
     (if (seq prims)
       (list 'let (vec (mapcat (fn [b] [(tagged (local-sym b) (:bindingPrim b))
-                                       (list (with-meta (if (= (:bindingPrim b) Double/TYPE) 'arbace.lang.RT/doubleCast 'arbace.lang.RT/longCast)
-                                               {:param-tags '[java.lang.Object]})
-                                             (symbol (str "p-" (local-sym b))))])
+                                       (number-cast (symbol (str "p-" (local-sym b))) (:bindingPrim b) (:unchecked-math ctx))])
                               prims))
             body)
       body)))
@@ -2486,7 +2496,7 @@
                            (list 'method (with-meta 'invokeSpec {:public true}) wps worker)])
                         sig
                         ;; a primitive fn's arity (F6): its unboxed entry, and the boxed invoke
-                        ;; converting its arguments (RT.longCast, doubleCast) and boxing the
+                        ;; converting its arguments (number-cast) and boxing the
                         ;; entry's value, as the boxed method converts and boxes
                         (let [eps (vec (concat ['this 'self]
                                                (map (fn [lb p] (tagged (local-sym (node lb)) p)) req (:params sig))))]
@@ -2497,9 +2507,7 @@
                                              (map (fn [lb p]
                                                     (if (= p Object)
                                                       (param-sym lb)
-                                                      (list (with-meta (if (= p Double/TYPE) 'arbace.lang.RT/doubleCast 'arbace.lang.RT/longCast)
-                                                              {:param-tags '[java.lang.Object]})
-                                                            (param-sym lb))))
+                                                      (number-cast (param-sym lb) p (:unchecked-math ctx))))
                                                   req (:params sig)))
                                       (:ret sig)))])
                         :else

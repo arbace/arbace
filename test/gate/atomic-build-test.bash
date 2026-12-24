@@ -24,8 +24,8 @@ bad() { echo "FAIL $1"; fail=1; }
 
 # the made-up checkout: flat-build and what it reads, the sources its key hashes, the stubs
 r=$t/root; mkdir -p "$r/bin/lib/core" "$r/tools/flatrun" "$r/arbace/repr/go" "$r/go/arbace" "$t/goroot/bin"; echo v > "$r/VERSION"
-cp "$here/bin/lib/core/flat-build" "$r/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$here/bin/lib/atomic-build.bash" "$r/bin/lib/"
-: > "$r/bin/lib/repr-go-host.bash"; echo 'package main' > "$r/tools/flatrun/main.go"; : > "$r/arbace/repr/go.ae"; : > "$r/arbace/repr/go/x.ae"
+cp "$here/bin/lib/core/flat-build" "$r/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$here/bin/lib/atomic-build.bash" "$here/bin/lib/repr-go-host.bash" "$r/bin/lib/" # (repr-go-host: build_key_held)
+echo 'package main' > "$r/tools/flatrun/main.go"; : > "$r/arbace/repr/go.ae"; : > "$r/arbace/repr/go/x.ae"
 for p in crt ci emu x86i cix86 a64i coreread coreflat corecheck; do mkdir -p "$r/go/arbace/$p"; : > "$r/go/arbace/$p.ae"; : > "$r/go/arbace/$p/x.ae"; done
 printf '#!/bin/bash\n# print ... SRC DIR: one file in DIR\nmkdir -p "${@: -1}"; echo "package p" > "${@: -1}/x.go"\n' > "$r/bin/repr-go"
 echo go1.27.1 > "$t/goroot/VERSION"

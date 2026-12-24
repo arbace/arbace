@@ -44,6 +44,7 @@ mkdir -p "$r/bin" "$r/seed" "$r/.tmp" "$r/.git" "$T/goroot/bin" # (.git: queue 6
 cp -r "$here/bin/lib" "$r/bin/lib"
 cp "$ago" "$r/bin/arbace-go"
 for f in j2g repr-go build-go jrt seed goi; do echo "# $f" > "$r/bin/$f"; chmod +x "$r/bin/$f"; done
+mkdir -p "$T/ovl/runtime" "$T/ovl/reflect"; echo "echo $T/ovl/overlay.json" >> "$r/bin/jrt" # (bin/jrt overlay's answer: build() lists what is beside it)
 echo pin > "$r/seed/arbace-seed-go.tar.xz.sha256"; echo pin > "$r/seed/goroot.sha256"
 # one file at each path the cases edit
 for f in arbace/walk.ae arbace/c2j/emit.ae arbace/j2g/main.ae arbace/j2g/dyn.ae arbace/classes/analyze.ae arbace/repr/go/print.ae \
@@ -281,7 +282,7 @@ else bad "no clean_cold_compare in $gate"; fi
 
 # ---- the gate: a first build's directory is no gate build's to replace
 mkdir -p "$T/gc/amd64"
-(cd "$r" && ARBACE_GATE_CACHE=$S "$r/bin/arbace-go" --gate-build > "$T/out" 2>&1; echo $? > "$T/status")
+(cd "$r" && env -u J2G_GO_EXE ARBACE_GATE_CACHE="$S" "$r/bin/arbace-go" --gate-build > "$T/out" 2>&1; echo $? > "$T/status")
 [ "$(cat "$T/status")" != 0 ] && grep -q "not removed" "$T/out" && [ -x "$S/$arch/arbace" ] \
   && ok "--gate-build refuses ARBACE_GATE_CACHE=first-KEY20 and keeps it" || bad "--gate-build with a first build's directory: status $(cat "$T/status")"
 

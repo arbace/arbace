@@ -210,8 +210,12 @@ stand-ins.
 **Class initialization.** `ClassInit.Run` follows JVMS 5.5 with the current thread's number:
 
 - An exception gives `ExceptionInInitializerError`; an `Error` passes through unwrapped.
-- Later uses throw `NoClassDefFoundError: Could not initialize class X`, with the first
-  exception as its cause.
+- Later uses throw `NoClassDefFoundError: Could not initialize class X`, its cause the error the
+  failure left, as HotSpot keeps it (jdk26u's `add_initialization_error`; jrt-init-cause-1223,
+  `initError`): an `ExceptionInInitializerError` "Exception C: M [in thread "T"]" (": M" only when
+  the failure's detail message is not null) carrying the failure's stack trace. A superclass's
+  failure (`C_clinit` runs its superclass's `C_Init` first) fails the class as much, its error
+  "Exception java.lang.ExceptionInInitializerError [in thread "T"]".
 - The class name comes from the Go name of `C_clinit` through the frame table (or the Go name
   itself), so `Run(clinit)` keeps §6.2's signature.
 - Concurrent first uses wait for the initializing thread (tested with 32 goroutines).

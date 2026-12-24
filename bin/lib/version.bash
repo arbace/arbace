@@ -230,6 +230,29 @@ arbace_core_key() {
    if [ -f "$k" ]; then echo "known $(sha256sum < "$k")"; else echo "known none"; fi)
 }
 
+# arbace_switched KEY WHAT: the key a build keeps what it makes under: KEY itself (so that no key moves) unless the caller set a
+# switch that changes what is made, then a hash of KEY and each switch with its value (J2G_CORE and J2G_SOURCES also with the
+# kernel's sources, which the keys leave out; ARBACE_PATH and HOST_COMPILE_PATH with the namespaces under their directories). WHAT is aot, the compiled
+# namespaces (c2j's switches), program, an executable (those, and j2g's and the build's), or javac, its tool (and arbace_core_key, which gate_key holds and arbace_javac_key not). The one who looks an executable up asks for the plain key and so
+# never takes one built under a switch: until gate-steps-1223 `J2G_CORE=all bin/arbace-go --gate-build` kept its executable at the key the
+# next gate takes. test/bin/switches-test.bash holds the two lists to what the build's code reads
+arbace_aot_switches="ARBACE_AOT_FILE_CHARS ARBACE_AOT_ONEPASS ARBACE_C2J_ABSOLUTE_LINES HOST_COMPILE_NSS HOST_COMPILE_PATH JAVA_TOOL_OPTIONS"
+arbace_program_switches="ARBACE_AOT ARBACE_BUILD_CHUNKS ARBACE_CORE_CONTROL ARBACE_GO_SYMBOLS ARBACE_NO_AOT ARBACE_PATH ARBACE_PATH_FIRST ARBACE_PROGRAM_JAVA_ARGS
+ J2G_CORE J2G_CORE_MARK J2G_CORE_RECORDS J2G_DEFAULT_SUID J2G_JAVA_ARGS J2G_MISSING J2G_SOURCES J2G_SPLIT J2G_SPLIT_BYTES J2G_SPLIT_PKG_BYTES J2G_SPLIT_SHARD_METHODS
+ JRT_CONV PREPARE_NSS REPR_GO_READER"
+arbace_switched() {
+  local v s= names=$arbace_aot_switches
+  [ "$2" = aot ] || names="$names $arbace_program_switches"
+  for v in $names; do [ -z "${!v:-}" ] || s="$s$v=${!v}"$'\n'; done
+  [ "$2" != javac ] || s="$s$(arbace_core_key "$root")"
+  [ -n "$s" ] || { printf '%s\n' "$1"; return 0; }
+  { printf '%s\n%s' "$1" "$s"
+    [ -z "${J2G_CORE:-}${J2G_SOURCES:-}" ] || (cd "$root" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum)
+    for v in ${ARBACE_PATH:-} ${HOST_COMPILE_PATH:-}; do
+      (IFS=:; for d in $v; do [ "$d" -ef "$root" ] || find -L "$d" -type f \( -name '*.ae' -o -name '*.clj' -o -name '*.cljc' \) -print0 2>&1 | LC_ALL=C sort -z | xargs -0 -r sha256sum 2>&1; done)
+    done; } | sha256sum | cut -c1-64
+}
+
 # arbace_reader_runtime_key ROOT: the part of the runtime the compilation of repr/java's reader depends on (bin/arbace-go's
 # reader_key, round 54, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built / proposed: the reader's key by its load closure"):
 # arbace_runtime_key's files less the Go natives that compilation never runs: C's (ci, cinterp, crt: CInterp's), goi's
