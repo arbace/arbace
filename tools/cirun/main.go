@@ -60,8 +60,7 @@ func main() {
 	m := crt.NewMem()
 	// the streams themselves, no buffer: what the program wrote is written (crt-spawn-1224: its bytes stayed here till its end, and one
 	// that wrote a pipe and waited for the answer waited for good)
-	stdout, stderr := crt.StdFile(os.Stdout), crt.StdFile(os.Stderr)
-	sys := crt.NewSys(m, os.Stdin, stdout, stderr)
+	sys := crt.NewSys(m, os.Stdin, os.Stdout, os.Stderr)
 	sys.Inherit()
 	p := ci.NewProg(sys)
 	if env {
@@ -85,7 +84,7 @@ func main() {
 		}
 		sys.Self = append(sys.Self, nodes)
 	}
-	sys.StdFiles = [3]*os.File{os.Stdin, stdout, stderr}
+	sys.StdFiles = [3]*os.File{os.Stdin, os.Stdout, os.Stderr}
 	l := ci.NewLoader(p)
 	for _, t := range tops {
 		l.Top(t)

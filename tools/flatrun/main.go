@@ -251,8 +251,7 @@ func main() {
 	}()
 	m := crt.NewMem()
 	// the streams themselves, no buffer, and the descriptors flatrun was started with, as tools/cirun (crt-spawn-1224)
-	stdout, stderr := crt.StdFile(os.Stdout), crt.StdFile(os.Stderr)
-	sys := crt.NewSys(m, os.Stdin, stdout, stderr)
+	sys := crt.NewSys(m, os.Stdin, os.Stdout, os.Stderr)
 	sys.Inherit()
 	p := ci.NewProg(sys)
 	if env {
@@ -281,7 +280,7 @@ func main() {
 		}
 		sys.Self = append(sys.Self, file)
 	}
-	sys.StdFiles = [3]*os.File{os.Stdin, stdout, stderr}
+	sys.StdFiles = [3]*os.File{os.Stdin, os.Stdout, os.Stderr}
 	var start, entry *ci.Func
 	if nodes {
 		tops, err := ci.Parse(string(text))
