@@ -35032,6 +35032,11 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
 - **a dynamic constant of type char or boolean among a string concatenation's constants** (`concat!`): the static argument is its
   box, so String.valueOf gives `A` and `true`, where the lowering appended the stack's Integer (`65|1`). Row concatCondy; control
   `jvm-concat-condy`.
+- **a boolean field's ConstantValue** (`field-decl`): its low bit, as HotSpot stores it (javaClasses.cpp's
+  initialize_static_primitive_field, `bool_field_put`'s `jboolean(value & 1)`: 2 is false), where any bit was true; a byte's,
+  char's and short's javaklass narrows already (44, 65535, 4464, their rows guards). Row cvBool; control `jvm-cv-bool`. The judges'
+  own lines differ there: the JVM crop's runner gives 1 too, and b2j's route cannot resolve `Zn/z` (a static field with a
+  ConstantValue and no `<clinit>`).
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
