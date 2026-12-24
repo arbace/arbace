@@ -9596,8 +9596,12 @@
       (and (= :var (:op e)) (:c t) (abi/integral? t) (:init (var* (:id e))) (not= :local (:storage (var* (:id e))))
            (not (and (checking?) (:v t))))
       ;; (cpp-s13: a 128-bit constant outside 64 bits too, its i128 constant: __numeric_traits_integer<__int128>::__max)
-      (let [c (try (binding [*ce-wide* (boolean (wide? t))] (var-const-int (:id e))) (catch arbace.lang.ExceptionInfo _ nil))]
-        (if c {:op :int :v (if (wide-value? c) (wide-literal c) c) :ty (abi/unq t) :cat :pr} {:op :load :e e :ty (abi/unq t) :cat :pr}))
+      ;; (cpp-requires-ptr-1224, the checker: the node of the analysis kept -- the variable's first evaluation, global-init's, had
+      ;; left *at* at its declaration, an error of the expression that reads it reported there)
+      (let [at0 (some-> *at* deref)
+            c (try (binding [*ce-wide* (boolean (wide? t))] (var-const-int (:id e))) (catch arbace.lang.ExceptionInfo _ nil))
+            _ (when *at* (reset! *at* at0))]
+        (if c {:op :int :v (if (wide-value? c) (wide-literal c) c) :ty (abi/unq t) :cat :pr :folded-var true} {:op :load :e e :ty (abi/unq t) :cat :pr}))
       ;; (cpp-diff-1223, the code generator: of two bit-fields, or one and an object: each loaded in its arm)
       (and (= :cond (:op e)) (not (checking?)) (#{:lv :xv} (:cat e)) (cx-bitfield-lv? e))
       (assoc e :then (rv (:then e)) :else (rv (:else e)) :ty (abi/unq t) :cat :pr)
@@ -9686,7 +9690,10 @@
            (not (and (>= (long *cxx-year*) 11) (= :bool (abi/bn (:ty e)))))
            ;; (queue 518: nor a character literal, `'\0'`, cpp0x/nullptr36.C's `void *p = '\0';`, GCC's "invalid conversion";
            ;; the code generator's too, cpp-diff-1223: f('\0') takes f(bool) beside f(int *))
-           (not (and (>= (long *cxx-year*) 11) (#{:char :wchar :char8 :char16 :char32} (abi/bn (:ty e))))))))
+           (not (and (>= (long *cxx-year*) 11) (#{:char :wchar :char8 :char16 :char32} (abi/bn (:ty e)))))
+           ;; (cpp-requires-ptr-1224, the checker: nor a constant variable's value read, `p == N` of `constexpr int N = 0`,
+           ;; rv's fold, :folded-var -- an integer literal alone since CWG 903)
+           (not (and (checking?) (>= (long *cxx-year*) 11) (:folded-var e))))))
 
 (defn- class-id [t] (when (abi/class? (abi/unq t)) (:id (abi/unq t))))
 
