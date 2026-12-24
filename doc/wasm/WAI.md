@@ -25,7 +25,7 @@ exactly, spectest's `shared_memory`), the atomic accesses (0xfe: loads, stores, 
 `atomicAt`, which traps "unaligned atomic" at an address not aligned to the access, their alignment immediate exactly natural),
 `memory.atomic.notify` (0 woken), `memory.atomic.wait32`/`wait64` ("expected shared memory" on another, else 1 not-equal or 2
 timed-out, once the timeout's nanoseconds have passed: wai runs one thread, so nothing can wake a wait; a negative timeout, none, traps
-"endless wait with no other thread": `bin/wai own`) and `atomic.fence`. With one thread an atomic access is a plain one; the
+"endless wait with no other thread": `bin/wai own`) (nothing interrupts a wait: a program that asks for an hour takes one) and `atomic.fence`. With one thread an atomic access is a plain one; the
 scripts have no `thread` command.
 
 Custom descriptors (queue 327; `proposals/custom-descriptors`), by part: exact references (`ValType.Exact`; 0x62 and a type index;
