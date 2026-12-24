@@ -253,7 +253,11 @@
                                         (for [j (concat (map first defaults) abstracts)] (m/class-sym *pkg* j "_class"))))]
                 (apply list 'do
                        (map-indexed (fn [i [j fsym]] (list 'when (list '== 'sel i) (ret j fsym))) defaults)))]
-         (for [[j fsym] (defaults-for ifaces k)]
+         ;; the declaring interfaces alone: one that inherits the default (SequencedMap Map's getOrDefault) says nothing of a more
+         ;; specific one beside it (ConcurrentMap's), which the class may implement too
+         (for [[j fsym] (defaults-for ifaces k)
+               :let [owner (:owner (m/impl-of j k))]
+               :when (or (= j owner) (not (some #{owner} ifaces)))]
            (list 'when (list '.DynImplements 't (m/class-sym *pkg* j "_class")) (ret j fsym)))))
      [(list 'panic (list 'dynAbstract 't (abstract-text (or *text-ifaces* ifaces) k)))])))
 
@@ -339,9 +343,25 @@
                        "hashCode" '(.HashCode__I (.Self_Object t))
                        "equals" (list '.Equals_O__Z '(.Self_Object t) (first pn))))])))
 
+(defn- subclass-says?
+  "May an interface that a subclass of n adds have the say on method k (JVMS 5.4.6: a default is of the most specific of all
+  the class's interfaces, n's and its own)? Where no class of n's chain declares k and an interface among ifaces that n lacks
+  does: ConcurrentMap's getOrDefault in a class made at run time that extends AbstractMap, which inherits Map's, and
+  implements ConcurrentMap. Then the class's interfaces are asked at the call (iface-fallback), as an interpreted class's or
+  a proxy's of Object are."
+  [n ifaces [name desc :as k]]
+  (let [supers (set (m/all-supertypes n))
+        declared (fn [j] (when-let [mm (m/find-vmethod j name desc)] (not (or (m/static? mm) (m/private? mm)))))]
+    (and (not-any? #(and (not (m/interface? %)) (m/find-vmethod % name desc)) (m/superclass-chain n))
+         ;; n's own must be among those asked
+         (some #(and (supers %) (declared %)) ifaces)
+         (every? (fn [j] (or (not (m/interface? j)) (not (declared j)) (some #{j} ifaces))) supers)
+         (boolean (some #(and (not (supers %)) (declared %)) (declarers ifaces k))))))
+
 (defn- class-fallback
   "The fallback of C's virtual method k in DynSub_C: C's implementation (the super call), else
-  AbstractMethodError."
+  AbstractMethodError. An interface's default that C inherits only where no interface of the subclass can override it
+  (subclass-says?)."
   [n [name desc :as k] pn r]
   (let [impl (m/impl-of n k)
         base (nm/method-base name desc)
@@ -489,7 +509,7 @@
                                                   ;; a support function's body (never void)
                                                   (if-let [f (sup k)]
                                                     [(list 'return (apply list (symbol "jrt" f) 't pn))]
-                                                    (class-fallback n k pn r)))
+                                                    (if (subclass-says? n ifaces k) (iface-fallback ifaces k pn r) (class-fallback n k pn r))))
                                                 (fn [pn r] (iface-fallback ifaces k pn r))))))
                     ks)
       [(ctor-infos n)])))
