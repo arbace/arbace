@@ -36196,6 +36196,9 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   what an earlier initializer read (`static-member-pointers.cpp`).
 - **An expansion over parameters before the pack**, `u<tp<pr<A, T>...>>` of `template <class A, class... T> struct tp`, matches; and `template <T... V>` of a class template's
   `T...` has one parameter for each element (`pack-over-parameters.cpp`; of a function template too, which g++ 15.2 refuses to call and clang++ takes).
+- **A static object is a constant when every part of it has a value** (cpp-diff-6-1224, cpp-loud-1224), [basic.start.static] with [expr.const]/2: `struct B { int x = 1; int c; };` leaves c
+  without one and is filled at the program's start, as g++ and clang++ do, where it had been a constant; one whose constructor sets nothing is zeros (`partly-set-objects.cpp`).
+  `~0ul` and `!0` in one are constants. A static data member is initialized in the place of its definition, not of its class (`static-member-order.cpp`).
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
   argument in parentheses in the texts that its readers evaluate.
 - **A lambda in an expansion** captures the pack's element, the whole pack that an expansion of its own names, or both (`lambda-whole-pack.cpp`; g++ 15.2 has an internal error on `[a...]` there).

@@ -4140,7 +4140,9 @@
                                                          (when-some [d (when (number? x) (sema/int->fp (:ty (:e e)) tu x))] (fp-const tu d))))
                                             :to-bool (when-let [x (cv (:e e))] (when (number? x) (if (zero? (long x)) 0 1)))
                                             nil)
-                                    :unop (when (= "-" (:o e)) (let [x (cv (:e e))] (when (number? x) (- (long x)))))
+                                    ;; (cpp-loud-1224: `~0ul`, `!x` by the evaluator, as the operators below)
+                                    :unop (if (= "-" (:o e)) (let [x (cv (:e e))] (when (number? x) (- (long x))))
+                                            (when-let [r (sema/ce-try e)] (when (= :int (:op r)) (:v r))))
                                     ;; (cpp-rt-own: another constant expression folded by the evaluator, as clang's ConstantEmitter
                                     ;; tries every initializer: libcpp's files.cc `static constexpr signed char base64_dec[] = {
                                     ;; base64_dec_fn (0), ... }`, initialized at run time before and base64_dec_fn written)
@@ -4217,14 +4219,20 @@
                              (and (:constexpr f) (= :block (:s body)) (empty? (:items body))))
                          (empty? (:ps (:ty f))) (empty? (:args init)) (not (vb-class? cid)) ti (not (:delegate ti)))
                 (let [l (abi/layout cid)
-                      bl (binding [*const-top* false] (mapv (fn [b] (const-leaves {:k :class :id (:base b)} (:init b) (+ off (long (nth (:bases l) (:idx b)))))) (:bases ti)))
+                      ;; (whether the constructor sets nothing: a static object of it is zeros)
+                      nothing? (and (every? (fn [fi] (= :none (:i (:init fi)))) (:fields ti)) (every? (fn [b] (= :none (:i (:init b)))) (:bases ti)))
+                      ;; (cpp-loud-1224: a member that has no value, `struct B { int x = 1; int c; };`, the object no constant, as the
+                      ;; bit-field below; an empty class's needs none)
+                      unset? (fn [fd] (not (or nothing? (:union (abi/cls cid)) (let [u (loop [t (abi/unq (:ty fd))] (if (abi/arr? t) (recur (abi/unq (:of t))) t))]
+                                                                                (and (abi/class? u) (abi/empty-class? (:id u)))))))
+                      bl (binding [*const-top* false] (mapv (fn [b] (when-not (and (= :none (:i (:init b))) (not nothing?) (not (abi/empty-class? (:base b)))) (const-leaves {:k :class :id (:base b)} (:init b) (+ off (long (nth (:bases l) (:idx b))))))) (:bases ti)))
                       fl (binding [*const-top* true] (mapv (fn [fi] (let [fd (nth (:fields (abi/cls cid)) (:field fi))]
-                                         (if (:bits fd) [] (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi))))))))
+                                         (if (:bits fd) [] (when-not (and (= :none (:i (:init fi))) (unset? fd)) (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi)))))))))
                               (:fields ti)))
                       ;; (a field without an initializer, zero-initialized in a static object, [basic.start.static]/2)
                       fl (into fl (for [[i fd] (map-indexed vector (:fields (abi/cls cid)))
                                         :when (not (or (:bits fd) (abi/ref? (:ty fd)) (:union (abi/cls cid)) (some #(= i (:field %)) (:fields ti))))]
-                                    (with-null-slots (:ty fd) [] (+ off (long (nth (:fields l) i))))))
+                                    (when-not (unset? fd) (with-null-slots (:ty fd) [] (+ off (long (nth (:fields l) i)))))))
                       vl (when (and *const-top* (abi/dynamic? cid))
                            (for [{c :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [c o])]))
                       ;; (cpp-diff-6-1224: its bit-fields' bytes, `struct B { int x = 1; int bf : 3 = 2; }; B gb;`
@@ -4235,8 +4243,10 @@
                                                [(:field fi) (when-let [ls (const-leaves (:ty fd) (:init fi) 0)] (if (seq ls) (nth (first ls) 2) 0))]))]
                              ;; (a named one left out has no value, the object no constant initializer, [expr.const]/2 (g++'s `B()` too, zeroed
                              ;; first), unless the constructor sets nothing)
-                             (when-not (:union (abi/cls cid))
-                               (bit-leaves l bfs #(get bv (:i %) (when (and (every? (fn [fi] (= :none (:i (:init fi)))) (:fields ti)) (empty? (:bases ti))) 0)) off))))]
+                             ;; (cpp-loud-1224: a union's, the member its initializer gives)
+                             (if (:union (abi/cls cid))
+                               (bit-leaves l (filter #(contains? bv (:i %)) bfs) #(get bv (:i %)) off)
+                               (bit-leaves l bfs #(get bv (:i %) (when nothing? 0)) off))))]
                   (when (and bs (every? some? bl) (every? some? fl))
                     (vec (concat (apply concat bl) (apply concat fl) bs vl)))))
               ;; (cpp-rt-own: else a constexpr constructor's object by the evaluator, its body's assignments too, when the object
