@@ -28,6 +28,7 @@ int d1 (char); /* { dg-error "conflicting types for 'd1'" } */
 int d2 (a) char a; { return a; }
 int d2 (int);
 int d3 (float); int d3 (a) float a; { return a; }
+int d7 (int, char, double); int d7 (a, b, c) char a, b; float c; { return a; }
 int d4 (int, ...); int d4 (a) int a; { return a; }
 int d5 (); int d5 (long, enum E *);
 int d6 (); int d6 (short); /* { dg-error "conflicting types for 'd6'" } */

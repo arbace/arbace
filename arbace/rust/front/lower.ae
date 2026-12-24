@@ -413,15 +413,17 @@
           Paren (dissoc (lower-ty (second k)) :hir-id)
           TraitObject {:kind :dyn :bounds (mapv lower-bound (second k)) :syntax (nth k 2 nil)}
           ImplTrait {:kind :impl :bounds (mapv lower-bound (second k))}
-          FnPtr (let [f (second k) d (fv f :decl)]
+          FnPtr (let [f (second k) d (fv f :decl) dots? (fn [i] (= 'CVarArgs (fv (fv i :ty) :kind)))]
                   {:kind :fnptr :safety (fv f :safety) :ext (fv f :ext)
                    :abi (let [x (fv f :ext)]
                           (cond (= 'Implicit (head x)) "C"
                                 (= 'Explicit (head x)) (fv (second x) :symbol_unescaped)
                                 (= 'Implicit x) "C"
                                 :else nil))
-                   :inputs (mapv #(lower-ty (fv % :ty)) (fv d :inputs))
-                   :arg-names (mapv #(let [p (fv % :pat)] (when (= 'Ident (head (fv p :kind))) (id-name (nth (fv p :kind) 2)))) (fv d :inputs))
+                   ;; (rust-silent-4-1224: a C-variadic pointer's `...` is none of its inputs; it was one of an unknown type)
+                   :inputs (mapv #(lower-ty (fv % :ty)) (remove dots? (fv d :inputs)))
+                   :arg-names (mapv #(let [p (fv % :pat)] (when (= 'Ident (head (fv p :kind))) (id-name (nth (fv p :kind) 2)))) (remove dots? (fv d :inputs)))
+                   :c-variadic (boolean (some dots? (fv d :inputs)))
                    :output (let [o (fv d :output)] (when (= 'Ty (head o)) (lower-ty (second o))))})
           {:kind :err}))))))
 
@@ -596,7 +598,9 @@
       Assign (let [lhs-ast (second k)
                    kind-of (fn [a] (let [ak (fv a :kind)] (if (seq? ak) (first ak) ak)))
                    path-callee? (fn [a] (= 'Path (kind-of (second (fv a :kind)))))
-                   tup? (fn [a] (or (#{'Tup 'Array 'Struct} (kind-of a)) (and (= 'Call (kind-of a)) (path-callee? a))))]
+                   ;; (rust-silent-4-1224: `_ = z`, and any of them within parentheses, is_ordinary)
+                   tup? (fn tup? [a] (or (#{'Tup 'Array 'Struct 'Underscore} (kind-of a)) (and (= 'Call (kind-of a)) (path-callee? a))
+                                         (and (= 'Paren (kind-of a)) (tup? (second (fv a :kind))))))]
                (if (tup? lhs-ast)
                  (let [asg (atom []) n (atom 0)]
                    (letfn [(pat-of* [a asp]
