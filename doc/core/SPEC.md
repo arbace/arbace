@@ -16953,7 +16953,7 @@ different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 ste
 | importer-types | an exported function's type read with the importer's numbers (F2) | more#49 to 52 |
 | self-type | a type's reference to itself followed (F3) | more#47, 49 to 56 |
 | any-ref | an imported table's or global's reference type not compared (F5) | more#53, 54 |
-| wrap-64 | a 64-bit address's bound by a sum | more#23, 27 |
+| wrap-64 | a 64-bit address's bound by a sum; its store at -8 lands in the memory's own object, below its storage (the page shift) | more#23, 27, 33 to 35 |
 | low-32 | a 64-bit address cut to 32 bits | more#24 |
 
 No row of the four scripts may be refused, and no function left to the evaluator. The native run of wasm-flat-more.wast may leave at
@@ -36495,21 +36495,27 @@ The controls: emptied, c-diff-kept 359,411 steps, cpp-diff-kept 85,179 (141,236 
 
 wasm-flat `--controls` (core-wasm-flat's step) holds each fixture's native run to its line (`wasm_floor`,
 bin/lib/core/wasm-flat-controls), and wasm-flat-diff.wast's images of an emptied template set and of one without bin raise it,
-each by its own rise (emptied, 1,577,356 steps; without bin, 252,463, num.int 252,398):
+each by its own rise (emptied, 1,577,592 steps; without bin, 252,458, num.int 252,403; native-wasm-arm64-1224):
 
 | fixture | the floor |
 |---|---|
 | controls | 564 native, 23 entered; 116 steps (core.call 74, core.call-indirect 1, core.return(ret) 22, flat.load 6, flat.store 4, num.float 9) |
-| reenter | 567 native, 18 entered; 99 steps (core.call 59, core.call-indirect 1, core.return(ret) 17, flat.load 15, flat.store 6, flat.store-bits 1) |
-| more | 622 native, 993 entered; 1216 steps (core.call 197, core.call-indirect 938, core.return(ret) 54, flat.load 16, flat.store 10, flat.store-bits 1) |
-| deep | 599 native, 368783 entered; 726300 steps (core.call 11193, core.call-indirect 357602, core.return(ret) 357505) |
-| simd | 623 native, 36 entered; 161 steps (core.call 109, core.call-indirect 1, core.return(ret) 35, flat.load 6, flat.store 4, num.conv 1, num.float 5) |
-| exn | 603 native, 41 entered; 223 steps (core.call 132, core.call-indirect 1, core.return(ret) 40, flat.load 13, flat.store 36, flat.store-bits 1) |
+| reenter | 567 native, 18 entered; 89 steps (core.call 59, core.call-indirect 1, core.return(ret) 17, flat.load 8, flat.store 3, flat.store-bits 1) |
+| more | 622 native, 55 entered; 263 steps (core.call 196, core.call-indirect 1, core.return(ret) 54, flat.load 8, flat.store 3, flat.store-bits 1) |
+| deep | 599 native, 5 entered; 21 steps (core.call 16, core.call-indirect 1, core.return(ret) 4) |
+| simd | 623 native, 36 entered; 162 steps (core.call 109, core.call-indirect 1, core.return(ret) 35, flat.load 6, flat.store 4, num.conv 2, num.float 5) |
+| exn | 603 native, 41 entered; 185 steps (core.call 132, core.call-indirect 1, core.return(ret) 40, flat.load 8, flat.store 3, flat.store-bits 1) |
 | types | 560 native, 25 entered; 109 steps (core.call 84, core.call-indirect 1, core.return(ret) 24) |
 | atomics | 558 native, 28 entered; 129 steps (core.call 101, core.call-indirect 1, core.return(ret) 27) |
-| diff | 541 native, 9 entered; 61 steps (core.call 30, core.call-indirect 1, core.return(ret) 8, flat.load 18, flat.store 3, flat.store-bits 1) |
+| diff | 541 native, 9 entered; 51 steps (core.call 30, core.call-indirect 1, core.return(ret) 8, flat.load 8, flat.store 3, flat.store-bits 1) |
 
-wasm-flat-deep runs mostly on the evaluator, but not by gap 2: its deep recursion runs past the native arena of 1<<20 words, and
+Renewed by name at native-wasm-arm64-1224 (arm64, 2026-12-24, one run of `--controls` at 6fa49a6d60), on native-windows-1223's
+windows and native-calls-1223's arena: reenter, exn and diff fall in flat.load and flat.store alone (the windows take more of
+the accesses); more and deep fall in calls and returns too (deep 726,300 steps to 21, more 1,216 to 263, as amd64's did:
+native-calls' arena of 1<<24 words), and in more's loads and stores; simd rises by num.conv alone, 1 to 2 (162 steps), as amd64's
+line did, accepted by the coordinator. controls, types and atomics hold as recorded. Built as recommended, not ruled by the user.
+
+Before native-calls-1223, wasm-flat-deep ran mostly on the evaluator, but not by gap 2: its deep recursion runs past the native arena of 1<<20 words, and
 each call beyond it goes through Go and back (native-calls-1223 raises the arena to 1<<24, the fixture then 88 steps; it renews
 the line by name after it lands): recorded exactly as it is now, the arena's measure; the flat.load and flat.store steps of the
 others are memory accesses the windows leave (a reading, not traced), num.float and num.conv float operations the templates leave.
@@ -36537,6 +36543,17 @@ each to raise it by its own rise. Not run here: the emission of the arm64 -Os zl
 ran out of memory under 8 GiB (6.2 GB in use at the failure); the first run, and its record, is main's, with its memory:
 `bin/core-kernel asm-flat-real EXE UNIT test/core/real/zlib-example.cases DATA --native IMAGE`, IMAGE from
 `arbace.kernel.native emit UNIT IMAGE --isa arm64`.
+arm64's first line (mach-real-floor-1223) is the smallest real pair's whose image builds under 8 GiB: main's atomic-spin-1223
+`spin-leaf.arm64` (pthread_create, a thread spinning on what another writes) lowered whole into `spin-leaf.arm64.core` (86
+functions, 72,980 lines, 5.9 MB, 9.4 s), its image 91 units native and none refused (764 operations steps, all `core.trap`;
+10.3 s), run on `test/core/real/spin.cases`: 7 and status 0 as on this processor, the floor
+`91 native, 83 entered; 365 steps (core.call 108, core.call-indirect 6, core.return(ret) 4, flat.atomic-load 4, flat.atomic-store 4, flat.copy 6, flat.load 124, flat.store 109)`,
+held as `"mach-real spin-leaf.arm64.core run"`. The emptied table raises it to 54,256 steps and kinds not recorded, the image
+without bin by num.int alone (5,182 steps); the reference with a line more differs. Built as recommended, not ruled by the user.
+Renewed at native-wasm-arm64-1224 (arm64, 2026-12-24), on native-windows-1223's windows: the same binary lowered again at that tree
+(72,999 lines, 9.1 s; arbace/kernel/asm/run.ae moved since, and some of the lowering's constants with it), its image 91 units native and none refused, the
+floor `91 native, 83 entered; 313 steps (core.call 108, core.call-indirect 6, core.return(ret) 4, flat.atomic-load 3, flat.atomic-store 3, flat.copy 5, flat.load 101, flat.store 83)`,
+held by two runs; the emptied table raises it to 54,310 steps, the image without bin by num.int alone (5,182; 5,495 steps).
 A case that is not equal has no floor line: its row says "no floor (the case not equal: a floor is held on an equal case alone)".
 The floor's controls run on the first case equal natively, its floor held; when none is, the run says "control skipped: no case
 equal natively (the floor's controls)" (a300's NF5; the run already fails by its rows). A first record is appended by renew
