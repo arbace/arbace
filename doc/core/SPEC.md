@@ -35223,8 +35223,8 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
     - K1, *the class initialized*: get/putstatic initialize the field's declaring class (linkResolver.cpp:1075-1082,
       sel_klass), invokestatic the method's holder (:1114-1120), not the class named (`init-error`, over `field-resolved` and
       `method-decl`). Cinh extends the fine Sok, so "Sok.sm" and 7; the core gave the NoClassDefFoundError of Cinh's linking.
-      Rows inhStatic, inhField; control `jvm-init-holder`. A static field of a fine interface read through a failing class is
-      the same road, but no row checks it.
+      Rows inhStatic, inhField; control `jvm-init-holder`. A static field of a fine interface read through a failing class
+      takes the same road (the fourth look's ifaceField).
     - K2 and K3, *reflection*: Class.forName lowered to `jvm-for-name`. A class whose loading failed throws that error,
       with or without initialize; HotSpot's Yf3 gives the IncompatibleClassChangeError where the core gave
       ClassNotFoundException. A class whose linking failed, asked to initialize, throws its linking's error each time; Yc2
@@ -35233,13 +35233,11 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
       forNameInit, forNameNoInit, forNameLoad, forNameLoadNoInit, declMethods; control `jvm-reflect-link`. The errors come
       from `class-errors`, which load-classes! fills.
     - K4, *a refusal's stub*: a linking error refused by name (`invoke-operand-error`'s, with a StackMapTable) made its stub
-      throw a class named by a keyword, which failed the whole program. The stub now throws UnsupportedOperationException
-      with the refusal's words, and the ldc gives the class. HotSpot's line is the VerifyError with its details and the
-      Stackmap Table (`same_frame(@4)`), still refused by name. Rows refuse52, refuseLdc, refuse50; control
-      `jvm-refuse-stub`.
+      throw a class named by a keyword, which failed the whole program. The stub now refuses at run time (below), and the
+      ldc gives the class. Control `jvm-refuse-stub`.
     - K5, *the locals*: :code-locals is the parser's ClassFormatError at the load (classFileParser.cpp:2273, "Arguments can't
       fit into locals"), added to `parser-checks`. A parser check fails before the class's attributes and the bytes past the
-      end (`after-methods-checks`): `parser-first` checks the class again without them. The core gave the class at the
+      end: `parser-first` checks the class again without them (below). The core gave the class at the
       ldc, then the VerifyError, and "Extra bytes" for Ulx. Rows clLdc, clCall, newUlx.
     - K6, *the handler*: handler_pc past the code is the parser's own check (classFileParser.cpp:1562, right after the
       range's), with its own words, "Illegal exception table handler", at every major (`handler-words`). This refutes
@@ -35248,10 +35246,51 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
       loop. So :interface-index is no longer :pre. A bad index is the error after the earlier interfaces' resolution
       (`header-names`' :bad-index, its :interfaces the prefix), and before a duplicate. Rows newUk1 to newUk4; K5 to K7's
       control is `jvm-format-order`.
+  - *the fourth look* (a80665d's on 71561f07f7, /root/arbace-mac/.tmp/rjs4-pack/; HotSpot's lines in jsil's .tmp/hotspot-g,
+    -Xint equal; the probes' names kept, the runners Yrd and Yre; rows ifaceField to lsLdc, programs silent-refuse and
+    silent-nofield):
+    - *a refusal at run time*: what the lowering refuses by name and a run meets used to throw an
+      UnsupportedOperationException that the program could catch. refU's catch of it printed caught-uoe where HotSpot throws
+      its VerifyError, a silent wrong answer, and the judge counted refuse52 and refuse50, the core's own refusal recorded,
+      as passes.
+      - Its five sites now lower to one run-time call, `jvm-refuse-at-run KIND MSG` (`refusal!`): a stub's
+        (`refusal-member`, which `link-stub` calls), an inaccessible class's, a refused method's (`refused-region`),
+        jvm-class-absent's, and indy-again's.
+      - The call throws `refuse-at-run`'s marker, kept by identity in `refusals`. Every lowered handler passes the marker on
+        before it tests its rows (wrap!'s `jvm-refusal-pass`, a host's wrapping in a cause included).
+      - The run route turns the marker into the line "core.jvm-eval: core-refused: KIND: MSG" (`refusal-of`). b2j's fixtures
+        get status 125 and that line, as arbace.kernel.java's refuse-at-run! does; it ends its process instead, since its
+        programs run one a process.
+      - The judge counts the line as a non-pass of its own class, "refused", never equal, and only for a program that
+        records the kind (`:refused`); any other refusal fails.
+      - Program silent-refuse holds the rows. Its expected lines are HotSpot's: refuseLdc, refuse52 and refuse50 (queue
+        2b8b591f2e), refU (hotspot-g). refFin's line is by reading: a finally that logs before it rethrows, the log never
+        printed.
+      - Control `jvm-refusal-caught`: the handlers take the marker, as before, and refU prints caught-uoe.
+    - *K1's order*: the class named's loading error first. Then the member's resolution errors: no such member, the
+      staticness, the access, and new's InstantiationError (`abstract-class?`). Then the declaring class's linking, none when
+      the holder is the world's (`init-error`).
+      - Rows: worldStatic gives "t", where Cthr's currentThread is Thread's and the core gave Cthr's NoClassDefFoundError.
+        noMethod gives NoSuchMethodError, and newAbs InstantiationError: Yab.
+      - Program silent-nofield holds noField's NoSuchFieldError, host-seed, which the host reads as
+        IncompatibleClassChangeError; Ck is renamed Cnf there.
+      - ifaceField, ifaceFieldBad and worldField are HotSpot's lines, which the core already gave.
+      - Control `jvm-init-holder`, which also gives no InstantiationError.
+    - *K2's boot loader*: Class.forName with a null loader gives ClassNotFoundException for a program class
+      (`program-classes`; HotSpot's boot loader does not see the application's classes). Rows forNameNull,
+      forNameNullNoInit and forNameNullLoad. forNameArr, forNameArrLoad, forNameSub and declArr are HotSpot's lines, which
+      the core already gave.
+    - *K5's order*: a method's parser check (`parser-checks`) comes before a later method's :load fault and before the
+      duplicates. `parser-first` checks the class with its first k methods, for k from one up, and finds the first parser
+      check before a :load one, a duplicate method's aside. This is jvm-eval's order alone: checks.ae's classing is
+      untouched. Rows lmLdc, hmLdc, rmLdc and lsLdc; control `jvm-format-order`.
+    - `class-errors` is not cleared whole at each load. Each load replaces its own classes' entries, because a fixture's
+      classes are loaded once for all its programs (run-core), and one of them may run after another fixture's load.
   - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode, which is loaded and
-    thrown as a loading error at the ldc (its stub cannot be made). Also the parser's checks of a method (`parser-checks`)
-    against those of :load that HotSpot makes later in parse_methods or among the fields: the checks make them at :link, and
-    `parser-first` orders them only before the class's attributes and the bytes past the end.
+    thrown as a loading error at the ldc (its stub cannot be made). Also a method's parser check against a fault in the
+    same method's flags, name or descriptor: the checks order those first, at :load, as HotSpot does, but no row checks
+    it. And a refusal that a host's code takes without rethrowing (the bootstrap's, for one): indy-again keeps a
+    BootstrapMethodError's class and message alone, so a refusal it caused is passed on at its first execution only.
 - **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference

@@ -24,7 +24,8 @@
     lambda class the unit declares (CRS23-A10-B6); a bootstrap of the program's own linked at the site's first execution and
     its target invoked (jvm-indy, CRS23-A10b-B1); another refused by name.
 
-  What has no lowering is refused by name: the method's body then throws UnsupportedOperationException naming it, and the
+  What has no lowering is refused by name: the method's body then refuses at run time naming it (refuse-at-run: the run's end,
+  no handler of the program's taking it), and the
   count line says how many of each family were lowered and refused.
 
   -main run ROOT DIR ROUTE PROGRAM...  each PROGRAM's result by ROUTE: core (this namespace), b2j (arbace.jvm.b2j, the lifted classes on
@@ -351,7 +352,7 @@
         (when (try (arbace.lang.RT/classForNameNonLoading e) (catch Throwable _ nil)) (swap! host-found conj e) true))))
 
 
-(declare rt-call link-error! ^:dynamic *hier*)
+(declare rt-call link-error! refuse-at-run ^:dynamic *hier*)
 
 (defn- element-name
   "Class name n (Class.getName's) without its array dimensions: a.b.C of [[La.b.C;, I of [I."
@@ -633,17 +634,27 @@
        (fn [] nil))
   (when-not (= ret "V") (if (#{"I" "Z" "B" "C" "S"} ret) (iconst 0) (case ret "J" (lconst 0) "F" (emit 'core.const [] :attrs {:type "java.lang.Float" :datum "0.0"}) "D" (emit 'core.const [] :attrs {:datum "0.0"}) (null)))))
 
+(def ^:private refusal-member
+  "The member a stub's code calls to refuse at run time (link-stub), lowered as refusal! (lower-op!); no class has it."
+  "arbace.kernel.JvmEvalRefusal/at")
+
+(defn- refusal!
+  "The lowered refusal by name of kind (a string) and words msg, met at run time: jvm-refuse-at-run's marker thrown, which every
+  lowered handler passes on (wrap!), so that the program never catches it (a80665d's K4 on 71561f07f7: refU's catch of
+  UnsupportedOperationException took the refusal and printed caught-uoe where HotSpot throws its VerifyError)."
+  [kind msg]
+  (term 'dc.abort [(emit 'obj.cast [(rt-call "jvm-refuse-at-run" [(sconst kind) (sconst msg)])] :attrs {:class "java.lang.Throwable"})]
+        :attrs {:tag "jvm"}))
+
 (defn- inaccessible!
   "Operation nm of a program class c the current class cannot resolve, [ec msg]: its loading's or linking's error (load-error,
   link-error) or its access's (class-access-error), thrown at the instruction (class-fail!); ec :refuse, the lowering's refusal
-  by name, msg its words (UnsupportedOperationException, as a refused method's)."
+  by name, msg its words (refusal!, as a refused method's)."
   [nm a xs put! ^String c [ec msg]]
   (if (= ec :refuse)
     (do (count! "refused class" :refused)
         (class-fail! nm a xs put! c
-                     (fn [] (term (quote dc.abort) [(emit (quote obj.new) [(sconst msg)] :attrs {:member "java.lang.UnsupportedOperationException/<init>"
-                                                                                       :desc "(Ljava/lang/String;)V"})]
-                                  :attrs {:tag "jvm"}))))
+                     (fn [] (refusal! "class" msg))))
     (do (count! (str "linkage " (last (str/split ec #"\."))) :lowered)
         (class-fail! nm a xs put! c
                      (fn [] (term (quote dc.abort) [(call [(iconst (error-kinds ec)) (sconst msg)] "arbace.lang.Bytecode/error"
@@ -980,22 +991,38 @@
   #{"getDeclaredMethods" "getDeclaredFields" "getDeclaredConstructors" "getMethods" "getFields" "getConstructors"
     "getDeclaredMethod" "getDeclaredField" "getDeclaredConstructor" "getMethod" "getField" "getConstructor"})
 
+(defn- abstract-class?
+  "Whether program class c (dotted) is abstract or an interface: new's InstantiationError (InterpreterRuntime::_new's
+  check_valid_for_instantiation, before the initialization)."
+  [c]
+  (when-let [{:keys [access]} (get *hier* c)] (pos? (bit-and (long (or access 0)) 0x0600))))
+
 (defn- init-error
-  "The error of initializing operation nm (attrs a) whose class's entry is h: the class's loading's (the resolution loads the
-  class the instruction names), then the linking's of the class it initializes (JVMS 5.5): new's class; a static field's or
-  method's declaring class (linkResolver.cpp:1075-1082, sel_klass; :1114-1120, resolved_method's method_holder: a80665d's K1
-  on 53912664de, Cinh's inherited Sok.sm and Sok.sf), the class named when the member is not the program's. The control
-  jvm-init-holder: the class named, as before."
+  "The error of initializing operation nm (attrs a) whose class's entry is h, in HotSpot's order: the class named's loading's
+  (the resolution loads it), then nil where the member's resolution fails, the lowering then throwing its error (the class's
+  access, no such field or method, the staticness, a member's access; new's InstantiationError), then the linking's of the
+  class it initializes (JVMS 5.5): new's class; a static field's or method's declaring class (linkResolver.cpp:1075-1082,
+  sel_klass; :1114-1120, resolved_method's method_holder: a80665d's K1 on 53912664de, Cinh's inherited Sok.sm and Sok.sf),
+  none when it is the world's (a80665d's K1 on 71561f07f7: Cthr's currentThread is Thread's; Ck's zz none, NoSuchFieldError
+  and NoSuchMethodError; Yab's new InstantiationError). The control jvm-init-holder: the class named's linking, as before."
   [nm a h]
   (or (:load-error h)
-      (let [owner (some-> (:member a) str owner-of)
-            dc (when-not (ctl? "jvm-init-holder")
-                 (case nm
-                   (obj.get obj.set) (let [r (field-resolved owner (name-of (:member a)) (:desc a))]
-                                       (when (vector? r) (first r)))
-                   obj.call (first (method-decl owner (str (name-of (:member a)) (:desc a))))
-                   nil))]
-        (:link-error (if dc (get *hier* dc) h)))))
+      (if (ctl? "jvm-init-holder")
+        (:link-error h)
+        (let [owner (some-> (:member a) str owner-of)
+              mn (some-> (:member a) str name-of)]
+          (when-not (some-> (op-class nm a) class-access-error)
+            (case nm
+              obj.new (when-not (abstract-class? (:class a)) (:link-error h))
+              (obj.get obj.set) (let [r (field-resolved owner mn (:desc a))]
+                                  (when (and (vector? r) (not (field-error a (= 'obj.set nm))))
+                                    (:link-error (get *hier* (first r)))))
+              obj.call (let [key (str mn (:desc a))]
+                         (when (and (resolves? owner key)
+                                    (not (and (not (ctl? "jvm-link"))
+                                              (method-link owner mn (:desc a) (:dispatch a) (get a :itf (= (:dispatch a) :interface))))))
+                           (when-let [[dc] (method-decl owner key)] (:link-error (get *hier* dc)))))
+              (:link-error h)))))))
 
 (defn- lower-op!
   "One operation of a block, not its terminator."
@@ -1003,6 +1030,9 @@
   (let [nm (k/op-name o) a (attrs-of o) xs (operands o) rs (results o) r (first rs)
         put! (fn [v] (when r (bind! r v)))]
     (count! nm :lowered)
+    ;; a stub's refusal (link-stub's call of refusal-member): refused at run time, its kind and words the call's operands
+    (if (and (= 'obj.call nm) (= refusal-member (str (:member a))))
+      (put! (emit 'obj.cast [(rt-call "jvm-refuse-at-run" (mapv v! xs))] :attrs {:class "java.lang.Throwable"}))
     (if-let [c (absent-class nm a)]
       (absent! nm a xs put! c)
     ;; the class's loading first (JVMS 5.4.3.1: its creation, then its access), its linking only where the instruction
@@ -1106,8 +1136,20 @@
                          v (call (if static as (into [(v! recv)] as)) member desc dispatch (when arr {:array true}))]
                      (put! (from-box v ret)))))
       obj.new (let [c (:class a)]
-                (if ((:crop *m*) c)
+                (cond
+                  ;; an abstract class or an interface: InstantiationError naming it (abstract-class?; the control
+                  ;; jvm-init-holder: none, as before)
+                  (and (abstract-class? c) (not (ctl? "jvm-init-holder")))
+                  (do (count! "resolution InstantiationError" :lowered)
+                      (if! (emit 'core.const [] :attrs {:datum "true"})
+                           (fn [] (term 'dc.abort [(emit 'obj.new [(sconst c)] :attrs {:member "java.lang.InstantiationError/<init>"
+                                                                                         :desc "(Ljava/lang/String;)V"})]
+                                        :attrs {:tag "jvm"}))
+                           (fn [] nil))
+                      (put! (emit 'obj.new [] :attrs {:class "java.lang.Object"})))
+                  ((:crop *m*) c)
                   (put! (emit 'obj.new [] :attrs {:class c}))
+                  :else
                   (put! {:uninit (or (:label a) (some-> (:loc (k/op-opts o)) second)) :class c})))
       obj.cast (put! (emit 'obj.cast [(v! (first xs))] :attrs {:class (:class a)}))
       obj.is (put! (norm-i (emit 'obj.is [(v! (first xs))] :attrs {:class (:class a)})))
@@ -1136,7 +1178,7 @@
                          (held-exit! o)
                          (emit 'place.set [p (emit 'num.int [(emit 'place.get [p]) (iconst 1)] :attrs {:op "sub" :ty "i32" :overflow "wrap"})])))
       jvm.call-site (put! (call-site! a (mapv v! xs)))
-      (refuse nm "the operation " nm)))))))
+      (refuse nm "the operation " nm))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the linkage at run time (CRS23-A10b-B1): what the JVM resolves at a call site's or a loadable constant's first execution,
@@ -1172,7 +1214,7 @@
   execution has no cause, main's run of call-site-shapes, 2026-12-23): a BootstrapMethodError (bme's, or the host's) as
   bme makes one; the linkage errors Bytecode/error makes by their kind; a plain LinkageError a LinkageError; another
   LinkageError by its own class's constructor of a message (a VerifyError), and where the host has none, refused by name
-  (UnsupportedOperationException) rather than an error of another class (the A10b last look's F6 (b))."
+  at run time (refuse-at-run) rather than an error of another class (the A10b last look's F6 (b))."
   ^Throwable [^Throwable e]
   (let [n (.getName (class e)) msg (.getMessage e)]
     (if-let [k (if (or (.containsKey ^java.util.Map bme-made e) (= n "java.lang.BootstrapMethodError"))
@@ -1186,8 +1228,8 @@
         (LinkageError. msg)
         (try (.newInstance (.getConstructor (class e) (into-array Class [String])) (object-array [msg]))
              (catch Throwable _
-               (UnsupportedOperationException.
-                 (str "core.jvm-eval refused indy: the kept error " n " made again, whose class has no constructor of a message "
+               (refuse-at-run "indy"
+                 (str "the kept error " n " made again, whose class has no constructor of a message "
                       "on this host"))))))))
 
 (defn- bme
@@ -1501,24 +1543,67 @@
       (once caller (pr-str c) f))))
 
 
+(defonce ^:private refusals
+  ;; the markers jvm-refuse-at-run made (by identity): a refusal met at run time
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defn- refusal-of
+  "The refusal t carries, itself or a cause (a host's wrapping of it: an initializer's, a reflective call's, a bootstrap's), as
+  its line \"core.jvm-eval: core-refused: KIND: MSG\", or nil."
+  [^Throwable t]
+  (loop [x t n 0]
+    (when (and x (< n 32))
+      (if (.containsKey ^java.util.Map refusals x) (.getMessage x) (recur (.getCause x) (inc n))))))
+
+(defn- refuse-at-run
+  "A refusal by name of kind and words msg met at run time: an UnsupportedOperationException, its message the core's refusal
+  line, kept as a marker (refusals) that every lowered handler passes on (jvm-refusal-pass) and the routes report as the run's
+  refusal (invoke, run-fixture: status 125), never the program's to catch (a80665d's K4 on 71561f07f7; main's
+  refuse-at-run!, arbace.kernel.java's, ends its process instead, since its programs run one a process)."
+  ^Throwable [^String kind ^String msg]
+  (count! (str "refused at run " kind) :refused)
+  (let [e (UnsupportedOperationException. (str "core.jvm-eval: core-refused: " kind ": " (str/replace-first msg #"^core\.jvm-eval refused [a-z]+: " "")))]
+    (.put ^java.util.Map refusals e true)
+    e))
+
+(defn jvm-refuse-at-run
+  "The lowered refusal (refusal!): refuse-at-run's marker thrown."
+  [^String kind ^String msg]
+  (throw (refuse-at-run kind msg)))
+
+(defn jvm-refusal-pass
+  "A lowered handler's first step (wrap!): what it caught thrown on when it carries a refusal (refusal-of), else nil, the
+  handler then testing its rows. The control jvm-refusal-caught: never thrown on, the program's handlers taking it."
+  [^Throwable e]
+  (when (and (refusal-of e) (not (ctl? "jvm-refusal-caught"))) (throw e))
+  nil)
+
 (defonce ^:private class-errors
   ;; the program classes' loading and linking errors, dotted name -> {:load-error :link-error} (load-classes!'s), asked by
-  ;; reflection at run time (jvm-for-name, jvm-class-link)
+  ;; reflection at run time (jvm-for-name, jvm-class-link); each load replaces its own classes' entries, the others kept: a
+  ;; fixture's classes are loaded once for every program of it (run-core), one of which may run after another's load
   (atom {}))
 
+(defonce ^:private program-classes
+  ;; the program classes loaded (dotted names), the application loader's alone: the boot loader finds none (jvm-for-name)
+  (atom #{}))
+
 (defn- throw-class-error [[ec msg]]
-  (throw (if (= :refuse ec) (UnsupportedOperationException. ^String msg) (arbace.lang.Bytecode/error (int (error-kinds ec)) msg))))
+  (throw (if (= :refuse ec) (refuse-at-run "class" msg) (arbace.lang.Bytecode/error (int (error-kinds ec)) msg))))
 
 (defn jvm-for-name
   "The lowered Class.forName of a program's call (caller, the calling class; the one-argument form initializes, by the caller's
   loader): a program class whose loading failed throws its loading's error (a80665d's K3 on 53912664de: the core threw
   ClassNotFoundException; HotSpot's Yf3: the IncompatibleClassChangeError, with or without initialize), one whose linking
   failed, asked to initialize, its linking's error, again at each (K2: HotSpot links before it initializes; the core gave the
-  class); else the host's Class.forName."
-  ([^Class caller ^String n] (jvm-for-name caller n true (.getClassLoader caller)))
-  ([^Class caller ^String n init ^ClassLoader ld]
+  class); a program class by the boot loader (ld null) ClassNotFoundException (K2 on 71561f07f7: the host's boot loader
+  found it); else the host's Class.forName."
+  ([^Class caller ^String n] (jvm-for-name caller n true (.getClassLoader caller) false))
+  ([^Class caller ^String n init ^ClassLoader ld] (jvm-for-name caller n init ld (nil? ld)))
+  ([^Class caller ^String n init ^ClassLoader ld boot?]
    (let [e (get @class-errors (element-name n))]
-     (cond (:load-error e) (throw-class-error (:load-error e))
+     (cond (and boot? (@program-classes (element-name n))) (throw (ClassNotFoundException. n))
+           (:load-error e) (throw-class-error (:load-error e))
            (and init (not (str/starts-with? n "[")) (:link-error e)) (throw-class-error (:link-error e))
            :else (Class/forName n (boolean init) ld)))))
 
@@ -1533,11 +1618,10 @@
 (defn jvm-class-absent
   "The lowered instruction of a class absent at the lowering (absent!): its resolution at run time by the caller's loader (JVMS
   5.4.3.1), absent NoClassDefFoundError naming it (rt-class's, its cause the ClassNotFoundException), as HotSpot's; a class
-  defined since the lowering is refused by name (the instruction was not lowered)."
+  defined since the lowering is refused by name at run time (refuse-at-run; the instruction was not lowered)."
   [^Class caller ^String internal-name]
   (rt-class (.getClassLoader caller) (if (str/starts-with? internal-name "[") internal-name (str "L" internal-name ";")))
-  (throw (UnsupportedOperationException.
-           (str "core.jvm-eval refused class: " internal-name " absent at the lowering, defined at the run"))))
+  (throw (refuse-at-run "class" (str internal-name " absent at the lowering, defined at the run"))))
 (defn jvm-const
   "The lowered ldc of a loadable constant: data the edn {:c CONSTANT :bsms {N [HANDLE ARGS]}} (read at the first resolution)."
   [^Class caller ^String data]
@@ -2199,6 +2283,8 @@
                                                     (goto! h [e])
                                                     (if! (emit 'obj.is [e] :attrs {:class c})
                                                          #(goto! h [e]) #(try-rows (rest rs)))))))]
+                                      ;; a refusal at run time passed on before the rows test its class (jvm-refusal-pass)
+                                      (rt-call "jvm-refusal-pass" [e])
                                       (try-rows (cond-> (map vector catch succ) (ctl? "jvm-catch-order") reverse)))))]))))
 
 (defn- flatten-blocks
@@ -2288,12 +2374,9 @@
                       (body)))))))))
 
 (defn- refused-region
-  "A refused method's region: it throws UnsupportedOperationException naming the refusal."
+  "A refused method's region: its call refuses at run time naming the refusal (refusal!, the kind method)."
   [nargs ^String why]
-  (region (vec (repeatedly nargs fresh))
-          (fn [] (term 'dc.abort [(emit 'obj.new [(sconst why)] :attrs {:member "java.lang.UnsupportedOperationException/<init>"
-                                                                            :desc "(Ljava/lang/String;)V"})]
-                       :attrs {:tag "jvm"}))))
+  (region (vec (repeatedly nargs fresh)) (fn [] (refusal! "method" why))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit
@@ -2688,7 +2771,10 @@
    ;; the class files a loader refuses (repr/jvm/checks at load-classes!, the invokeinterface operands)
    "silent-formats" {:fixture "sil-formats.ae" :entry ["Zv" "run" [] []]}
    ;; jvm-silent-3-1224: a80665d's second review's rows (J3, J4, J4b, J5, J6): what each instruction loads, links, decodes
-   "silent-loads" {:fixture "sil-loads.ae" :entry ["Zy" "run" [] []]}})
+   "silent-loads" {:fixture "sil-loads.ae" :entry ["Zy" "run" [] []]}
+   ;; K4's refusals (a refusal at run time ends the program: :refused, its kind) and noField (NoSuchFieldError, host-seed)
+   "silent-refuse" {:fixture "sil-refuse.ae" :entry ["Yrf" "run" [] []] :refused "class"}
+   "silent-nofield" {:fixture "sil-nofield.ae" :entry ["Ynf" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2728,7 +2814,7 @@
   (let [m (.getDeclaredMethod c mn (into-array Class ps))]
     (.setAccessible m true)
     (try (str (.invoke m nil (object-array args)))
-         (catch java.lang.reflect.InvocationTargetException e (str "error: " (.getCause e))))))
+         (catch java.lang.reflect.InvocationTargetException e (let [c (.getCause e)] (or (refusal-of c) (str "error: " c)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the format checks at the load (jvm-silent-2-1224)
@@ -2754,13 +2840,6 @@
   end_pc, end_pc at most code_length; HotSpot's UmHandlerPastEnd, queue 3613239bf8) and the arguments past max_locals
   (:2273, \"Arguments can't fit into locals\"; a80665d's K5 on 53912664de)."
   #{:exception-range :code-locals})
-
-(def ^:private after-methods-checks
-  "The checks of repr/jvm/checks at :load that HotSpot's parser makes after the methods (the class's attributes, the bytes past
-  the end, :5669-5680): a method's parser-checks come before them in HotSpot, after them in the checks (their :link)."
-  #{:extra-bytes :attr-overrun :bootstrap-method :enclosing-method :inner-class-index :inner-classes-multiple
-    :inner-classes-length :enclosing-method-length :nest-host-length :source-file-length :source-file-index :nest-host-index
-    :nest-member-index :permitted-index :signature-index :signature-length})
 
 (defn- header-names
   "Class file b's superclass and interfaces (dotted), read from its constant pool and header alone (a class file whose format
@@ -2800,14 +2879,25 @@
     (catch Throwable _ nil)))
 
 (defn- parser-first
-  "HotSpot's parser's check of a method (parser-checks) that fails before verdict v of after-methods-checks: class file b
-  checked again with no class attributes and no bytes past the end (its methods as they are), its verdict when one of
-  parser-checks, else v (a80665d's K5 on 53912664de: a bad range or locals with bytes past the end gave \"Extra bytes\")."
+  "HotSpot's parser's check of a method (parser-checks, made in parse_method as it reads the method's code) that fails before
+  verdict v, a check of :load the checks make first: class file b's methods taken in their order, the class checked with the
+  first k of them and no class attributes, nor bytes past the end, k from one up, the first of parser-checks met before a check
+  of :load, a duplicate method's aside (HotSpot's after the loop), else v (a80665d's K5 on 53912664de: a bad range or locals
+  with bytes past the end gave \"Extra bytes\"; on 71561f07f7: Ylm's, Yhm's and Yrm's method a before b's flags, Yls's a
+  before its duplicate). The checks' own classing untouched, jvm-eval's order alone."
   [^bytes b ^String n v]
-  (or (when (after-methods-checks (:check v))
+  (or (when-not (or (= "ok" (:verdict v)) (pre-interface-checks (:check v)) (parser-checks (:check v)))
         (when-let [f (try (full/decode b) (catch Throwable _ nil))]
-          (let [w (try (checks/check (full/encode (apply list (concat (take 6 f) ['(attrs)]))) :link n) (catch Throwable _ nil))]
-            (when (parser-checks (:check w)) w))))
+          (let [ms (rest (nth f 5))]
+            (loop [k 1]
+              (when (<= k (count ms))
+                (let [w (try (checks/check (full/encode (apply list (concat (take 5 f) [(apply list 'methods (take k ms))] ['(attrs)])))
+                                           :link n)
+                             (catch Throwable _ nil))]
+                  (cond (nil? w) nil
+                        (parser-checks (:check w)) w
+                        (or (= "ok" (:verdict w)) (= :method-dup (:check w)) (= :link (:level w))) (recur (inc k))
+                        :else nil)))))))
       v))
 
 (defn- format-error
@@ -2903,18 +2993,20 @@
   methods' code each throwing the error, never reached (no instruction initializes the class: lower-op!), the class itself
   loaded, so an instruction that only loads it finds it (ldc's mirror, anewarray's array, checkcast's and instanceof's test:
   a80665d's J4 and J4b on jvm-silent-3-1224, HotSpot's Yc and Yv). A refusal by name ([:refuse WHY], invoke-operand-error's
-  with a StackMapTable) throws UnsupportedOperationException with its words (a80665d's K4 on 53912664de: the stub's class
-  name taken from the keyword failed the whole program; the control jvm-refuse-stub: as then)."
+  with a StackMapTable) refuses at run time with its words (refusal-member; a80665d's K4 on 53912664de: the stub's class name
+  taken from the keyword failed the whole program; the control jvm-refuse-stub: as then)."
   ^bytes [x [ec msg]]
-  (let [e (if (and (= :refuse ec) (not (ctl? "jvm-refuse-stub")))
-            "java/lang/UnsupportedOperationException"
-            (.replace ^String ec "." "/"))
+  (let [refuse? (and (= :refuse ec) (not (ctl? "jvm-refuse-stub")))
+        e (when-not refuse? (.replace ^String ec "." "/"))
+        [ro rn] (str/split refusal-member #"/")
+        insns (if refuse?
+                [['ldc [:string "class"]] ['ldc [:string msg]]
+                 ['invokestatic [:method (.replace ^String ro "." "/") rn "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Throwable;"]]
+                 ['athrow]]
+                [[(symbol "new") e] ['dup] ['ldc [:string msg]] ['invokespecial [:method e "<init>" "(Ljava/lang/String;)V"]] ['athrow]])
         stub (fn [[h at & r :as code]]
                (if (and (seq? code) (= 'Code h))
-                 (list 'Code (assoc at :max-stack 3)
-                       (list* 'insns [[(symbol "new") e] ['dup] ['ldc [:string msg]]
-                                      ['invokespecial [:method e "<init>" "(Ljava/lang/String;)V"]] ['athrow]])
-                       '(handlers) '(attrs))
+                 (list 'Code (assoc at :max-stack 3) (list* 'insns insns) '(handlers) '(attrs))
                  code))]
     (jvm/assemble (map (fn [s] (if (and (seq? s) (= 'methods (first s)))
                                  (cons 'methods (map (fn [[mh ma & items]] (list* mh ma (map stub items))) (rest s)))
@@ -2973,7 +3065,11 @@
         ;; each class's loading's error (load-error), asked by each instruction naming the class, and its linking's (link-error),
         ;; asked by each instruction initializing it
         hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c) :link-error (link-error c))])) hier))
-        _ (swap! class-errors into (keep (fn [[c h]] (when (or (:load-error h) (:link-error h)) [c (select-keys h [:load-error :link-error])]))) hier)
+        _ (swap! class-errors (fn [m] (into (apply dissoc m crop)
+                                            (keep (fn [[c h]] (when (and (crop c) (or (:load-error h) (:link-error h)))
+                                                                [c (select-keys h [:load-error :link-error])])))
+                                            hier)))
+        _ (swap! program-classes into crop)
         ;; a class whose loading fails is never defined: its unit not lowered (no instruction reaches it: inaccessible!); one whose
         ;; linking alone fails defined as its stub (link-stub)
         us (binding [*enums* enums *hier* hier]
@@ -3038,7 +3134,8 @@
 
 (defn run-fixture
   "b2j's fixture name's main on the core: {:status :stdout :stderr-first-line}, System.out and System.err captured; an uncaught
-  exception status 1 and its line (Exception in thread \"main\" ...), as bin/jvmi run gives them; a class the load or the
+  exception status 1 and its line (Exception in thread \"main\" ...), as bin/jvmi run gives them, a refusal at run time status
+  125 and its line (refuse-at-run); a class the load or the
   lowering refuses status 126 and its reason."
   [root name]
   (let [want (get (first (k/read-forms (slurp (str root "/" b2j-fixtures-dir "/expected.edn")))) (symbol name))
@@ -3054,8 +3151,11 @@
       ;; the main class initialized by Class.forName (since the review's H4, as the JVM's launcher initializes it before main):
       ;; what its initialization throws is the program's uncaught exception, as main's (JLS 12.4.2: an Error as it is, another
       ;; in an ExceptionInInitializerError)
-      (let [uncaught (fn [x] (.println System/err (str "Exception in thread \"main\" " x))
-                       (when (System/getenv "A10_TRACE") (.printStackTrace ^Throwable x e)) 1)
+      ;; a refusal at run time (refusal-of) status 125 and its line, as arbace.kernel.java's refuse-at-run! ends its run
+      (let [uncaught (fn [x] (if-let [r (refusal-of x)]
+                               (do (.println System/err r) 125)
+                               (do (.println System/err (str "Exception in thread \"main\" " x))
+                                   (when (System/getenv "A10_TRACE") (.printStackTrace ^Throwable x e)) 1)))
             [c st] (try [(Class/forName (cname main)) nil] (catch Throwable x [nil (uncaught x)]))
             st (or st
                    (let [m (.getDeclaredMethod ^Class c "main" (into-array Class [(class (into-array String []))]))]
@@ -3322,7 +3422,7 @@
    "jvm-lookup" ["var-handles" ",java.lang.Object,"]
    ;; a lambda of a field's handle refused by name; a record's method getter read as the field of its name; an enum label
    ;; matched by its class alone
-   "jvm-lambda-field" ["call-site-shapes" ",java.lang.UnsupportedOperationException,"]
+   "jvm-lambda-field" ["call-site-shapes" "core-refused: method: a lambda's implementation of kind"]
    "jvm-record-getter" ["call-site-shapes" "Pt[x=1, y=a]|"]
    "jvm-enum-label" ["call-site-shapes" ",0|0|4|2|3,"]
    ;; an enum constant label matched in a class without values()
@@ -3386,7 +3486,9 @@
    "jvm-format-order" ["silent-loads" "newFieldNameClass=java.lang.ClassFormatError"]
    ;; a80665d's third review (K1 to K4 on 53912664de; K5 to K7 jvm-format-order's): a refusal's stub of the keyword's class, the
    ;; class named initialized, reflection's Class.forName and member lists the host's alone
-   "jvm-refuse-stub" ["silent-loads" "arbace.lang.Keyword cannot be cast"]
+   "jvm-refuse-stub" ["silent-refuse" "arbace.lang.Keyword cannot be cast"]
+   ;; a80665d's fourth look (K4 on 71561f07f7): a refusal at run time taken by the program's handlers, as before
+   "jvm-refusal-caught" ["silent-refuse" "refU=caught-uoe"]
    "jvm-init-holder" ["silent-loads" "inhStatic=java.lang.NoClassDefFoundError: Nope"]
    "jvm-reflect-link" ["silent-loads" "declMethods=2"]})
 
@@ -3408,6 +3510,11 @@
                         (and (some? v) (string? w) (= v (seen w)))
                         (do (vswap! seeds conj p)
                             (vswap! out conj (str "   seed   " p " " route ": " (pr-str v) ", host-seed: expected " (pr-str w))))
+                        ;; a refusal at run time (refuse-at-run) of the kind the program records (its :refused): a non-pass
+                        ;; of its own class, printed and counted, never equal (a80665d's K4 on 71561f07f7); any other a failure
+                        (and (string? v) (:refused (programs p))
+                             (str/starts-with? v (str "core.jvm-eval: core-refused: " (:refused (programs p)) ": ")))
+                        (vswap! out conj (str "   refused " p " " route ": " (pr-str v) ", recorded (:refused), never equal: expected " (pr-str w)))
                         :else (say false (str p " " route ": " (pr-str v) ", expected " (pr-str w)))))]
     (doseq [p (sort (distinct (map first (keys rs))))
             :let [w (get want p) c (get rs [p "core"])]]
@@ -3465,7 +3572,9 @@
                     (if (seq seeds)
                       (str ", " (count seeds) " programs host-seed (" (str/join ", " seeds) "), equal only when read as the host makes it ("
                            (str/join ", " (map first rd)) ")")
-                      (str ", no program host-seed (" (if (seq rd) (str/join ", " (map first rd)) (or (:note (meta rd)) "the host has no reading")) ")"))))]))
+                      (str ", no program host-seed (" (if (seq rd) (str/join ", " (map first rd)) (or (:note (meta rd)) "the host has no reading")) ")"))
+                    (let [rf (keep #(second (re-matches #"   refused (\S+) .*" %)) out)]
+                      (when (seq rf) (str ", " (count rf) " programs refused at run time (" (str/join ", " rf) "), recorded, never equal")))))]))
 
 (defn -main [& [cmd root & args]]
   (case cmd
@@ -3475,7 +3584,7 @@
                              "core" (run-core root dir p)
                              "b2j" (run-b2j root dir p)
                              "jvm" (run-jvm root dir p))
-                           (catch Throwable e (str "error: " e)))]
+                           (catch Throwable e (or (refusal-of e) (str "error: " e))))]
                 (println (str "result " p " " route ": " (pr-str r)))))
             (when (= route "core") (println (count-line)))
             (flush)
@@ -3494,7 +3603,7 @@
                   (flush))
     "control" (let [[dir c] args
                     [p _ route] (controls c)
-                    r (try (if (= :b2j route) (run-b2j root dir p) (run-core root dir p)) (catch Throwable e (str "error: " e)))]
+                    r (try (if (= :b2j route) (run-b2j root dir p) (run-core root dir p)) (catch Throwable e (or (refusal-of e) (str "error: " e))))]
                 (println (str "control " c ": " (pr-str r))) (flush) (System/exit 0))
     "judge" (let [[ok ls] (judge root (mapcat #(str/split-lines (slurp %)) args))]
               (doseq [l ls] (println l))
