@@ -35065,6 +35065,15 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   super rewrite): a Methodref of an interface or an InterfaceMethodref of a class of the program, IncompatibleClassChangeError
   ("Method '...' must be InterfaceMethodref constant", "... Methodref constant"). Rows staticMethodrefIface,
   staticImethodrefClass; control `jvm-ref-kind`.
+- **a class whose loading fails** (JVMS 5.3.5; classFileParser.cpp in its order: an interface that is a class, :831; a superclass
+  that is an interface, :5770, or final, :4075; a method overriding a final method of a superclass it may access, :4212; and a
+  superclass's or interface's own loading error, inherited): `load-error` at `load-classes!`; the class's unit is not lowered,
+  and each instruction resolving it throws the IncompatibleClassChangeError in HotSpot's words (`inaccessible!`). The core made
+  the objects, or refused the whole program ("a class extending Lsi is not in the Go build"). Rows finalSuper, finalOverride,
+  ifaceSuper, classIface; control `jvm-load-link` (the program's refusal: the control masks the other three rows). finalOverride's
+  row calls `Lob.m`, not HotSpot's run's `Loa.m` on an Lob, whose verification loaded Lob and failed the runner (the JVMS lets a
+  verifier load early; the lowering loads at the instruction): its line by reading until asked again. Not checked: a superclass
+  or interface the class may not access, a circularity.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
