@@ -25,3 +25,14 @@ void c5(int n) { switch (n) { case 1: ; int a[2]; a[0] = 1; case 2: ; } }
 void d1(void) { void *p = &&nope; } /* { dg-error "label .nope. used but not defined" } */
 void d2(int n) { static void *t[] = {&&a, &&b}; goto *t[n]; a: return; b: ; }
 void d3(int n) { void *t = &&a; goto *t; { int v[n]; a: ; } }
+void e1(void) { int i; for (i = 0; i < 3; ({ break; })) ; } /* { dg-error "break statement not within loop or switch" } */
+void e2(void) { int i; for (i = 0; i < 3; ({ continue; })) ; } /* { dg-error "continue statement not within a loop" } */
+void e3(int n) { while (({ continue; n; })) ; } /* { dg-error "continue statement not within a loop" } */
+void e4(int n) { do ; while (({ continue; n; })); } /* { dg-error "continue statement not within a loop" } */
+void e5(int n) { do ; while (({ break; n; })); } /* { dg-error "break statement not within loop or switch" } */
+void e6(int n) { switch (({ break; n; })) { case 1: ; } } /* { dg-error "break statement not within loop or switch" } */
+void e7(int n) { switch (({ continue; n; })) { case 1: ; } } /* { dg-error "continue statement not within a loop" } */
+void e8(int n) { switch (n) { case 1: while (({ continue; n; })) ; } } /* { dg-error "continue statement not within a loop" } */
+int e9(int n) { ({ break; }); return 1; } /* { dg-error "break statement not within loop or switch" } */
+void f1(int n) { while (n) switch (({ if (n > 1) continue; else break; n; })) { case 1: ; } }
+void f2(int n) { switch (n) { case 1: while (({ break; n; })) ; } while (n) { do ; while (({ break; n; })); for (;; ({ continue; })) ; } }
