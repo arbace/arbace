@@ -14260,9 +14260,11 @@ the same `shared.go` compiled. On amd64, no other outcome seen in either:
 **The controls.** The static ones are `arbace.kernel.shared/controls` and `escape.c`, whose functions each let an address out and
 are each refused. The runs' weaken one thing and must fail: C's read-modify-write a load and a store (updates lost in all three
 adds, in `run` and in `ref`), C's store of `x` one of 8, a wait's value read before its lock (both sides wait for ever), one
-processor (each test fails by its name), and two of the batches': no wait counted as late (the wait test fails at its bound), and C's
-store of `x` one of 8 from `sb`'s second batch (a forbidden outcome there, by name). An order lowered to plain is refused by the
-check on either side. Let through on **Go's** side in the compiled run, it shows store buffering's forbidden 0 0 on amd64. On
+processor (each test fails by its name, held to one batch: there preemption alone met the wait test's moment, 3 times in 16,700
+rounds, 167 batches of 100 in 0.4 s, and the wait passed), and three of the batches': no wait counted as late (the wait test fails
+at its bound), C's store of `x` one of 8 from `sb`'s second batch on, and one in its second batch only, a clean third batch held
+to run (each a forbidden outcome, by name: a fault is never forgotten by a later batch). An order lowered to plain is refused by
+the check on either side. Let through on **Go's** side in the compiled run, it shows store buffering's forbidden 0 0 on amd64. On
 **C's** side a run does not show it (3,000,000 rounds): the evaluator's steps between two accesses outlast the store buffer, so
 there the check alone holds it.
 

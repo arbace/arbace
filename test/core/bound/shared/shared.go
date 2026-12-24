@@ -150,7 +150,7 @@ func bound() time.Duration { return time.Duration(envInt("CORE_SHARED_BOUND_S", 
 // held for a later batch) and CORE_SHARED_BATCHES_MAX at most (one processor's: wait's moment comes by preemption too, 3 times in
 // 16700 rounds there, so that control holds each test to one batch, as the tests were before the batches).
 func batches(need int, batch func() (int, string)) (int, string, int, time.Duration) {
-	t0, met, k, least, most := time.Now(), 0, 0, envInt("CORE_SHARED_BATCHES_MIN", 1), envInt("CORE_SHARED_BATCHES_MAX", 1<<30)
+	t0, met, k, least, most := time.Now(), 0, 0, envInt("CORE_SHARED_BATCHES_MIN", 1), maxBatches()
 	for {
 		k++
 		m, fault := batch()
@@ -161,13 +161,18 @@ func batches(need int, batch func() (int, string)) (int, string, int, time.Durat
 	}
 }
 
-// verdict prints a batched test's verdict: its fault, else the sides' meetings against need (short: the bound passed, the host's
-// load the likely cause), else pass.
+// maxBatches is the most batches a test runs: CORE_SHARED_BATCHES_MAX, unbounded but by the bound when unset.
+func maxBatches() int { return envInt("CORE_SHARED_BATCHES_MAX", 1<<30) }
+
+// verdict prints a batched test's verdict: its fault, else the sides' meetings against need (short: the batches at their most,
+// or the bound passed, the host's load the likely cause), else pass.
 func verdict(name string, met, need int, fault string, k int, n int32, took time.Duration, unmet, pass string) {
 	fmt.Fprintf(os.Stderr, "%s: met %d times of %d needed, %d batches of %d rounds in %.1f s\n", name, met, need, k, n, took.Seconds())
 	switch {
 	case fault != "":
 		fail(name, fault)
+	case met < need && k >= maxBatches():
+		fail(name, fmt.Sprintf("%s (met %d times of %d needed in %d batches, %.0f s: the batches at their most, CORE_SHARED_BATCHES_MAX)", unmet, met, need, k, took.Seconds()))
 	case met < need:
 		fail(name, fmt.Sprintf("%s (met %d times of %d needed in %d batches, %.0f s: the bound passed, the host's load the likely cause)", unmet, met, need, k, took.Seconds()))
 	default:
