@@ -20990,16 +20990,20 @@ it answers in two ways (a recursion that ends with the stack) is dropped and nam
 | an operation of constants alone (emit): MIN_VALUE - 1, nil == nil, a store into the null constant | Go's build failed | folded as the analyzer folds; the null constant typed (`emit:const-op`) |
 | a try whose finally returns, null[i] of a null constant (the lowering, seen by emit) | the emitter threw and j2g's body took the place | the try yields nothing; the constant cast to its array's type |
 | a switch of the constant null (emit) | refused, `enum-switch :null` | the NullPointerException it is |
+| `true ? 1 : "s"` had the reference type of the branch taken (15.25.3; managed-silent-1224) | another overload chosen, silently: `f(true ? 1 : "s")` called `f(Integer)` for `f(Object)`; or an assignment refused | the branch taken, cast to the type of both; a dead branch that holds a lambda or a method reference is not looked at |
 | a local that holds a String[] and an Integer[] (emit) | declared `any`: a store into it did not compile | two arrays of references join to an array (`emit:array-join`) |
 
 The last four are package jd1 of `test/core/kernel/java_emit`, the others steps of FxDiffFound. Before the cures the
 class `FxDiffFound` is refused; without the steps of the finally five steps differ; repr/java refuses its Java.
 
 **The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
-interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 13 steps and 24
+interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 15 steps and 24
 classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
 world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
 `ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.
+A ninth, `live-type`, gives the analyzer back the live branch's type (managed-silent-1224). `order-interp refused` (the same): a method, a field or a class that a step does not find at its first run was an exception
+that a `catch (RuntimeException e)` or a finally that returns took for the program's own; the evaluator in Clojure now says it as every
+refusal at run time (`core-refused: not-found`, status 125). The twin (go/arbace/corejrt) is as it was.
 
 j2g's text does not change outside such programs: the classes of java.util, java.time and java.math as roots of a world of their own
 with java.lang, java.io and java.text (794 classes and 7,368 methods reached) print the same bytes by the base's sources and by
@@ -23520,7 +23524,8 @@ panic).
 **The committed program** (`bin/core-kernel go-run-sample`, no Python): `test/core/kernel/go_diff_sample`, the faults below each
 reduced to a function. It is run by goi and by the evaluator, whose outputs must be equal, and goi's must be Go's own, recorded
 beside it (`.out`). `bin/core-kernel go-diff sample` writes the forms and the answer again. Controls over its unit:
-test/core/kernel/go-diff-controls.txt. It alone catches the mutants of the cures, so no random program is committed (33 were
+test/core/kernel/go-diff-controls.txt; two of them (`builder-*`) change goi's builder instead, a fault goi and the evaluator share. It
+alone catches the mutants of the cures, so no random program is committed (33 were
 until the review; they took 2 to 4 minutes of the step). It adds a minute at load 60 to 90: its runs and controls 59 s, its lowering
 none measurable, one process lowering it with the refusals' sample.
 
@@ -23541,6 +23546,7 @@ none measurable, one process lowering it with the refusals' sample.
 
 | an interface literal's type named `interface {Q()}` in messages; two interfaces over `rand.Rand` of math/rand and of math/rand/v2 one type, a value of one satisfying the other | goi's builder | the text by `type-text`, as cmd/compile's types/fmt.go writes it; the key goi's runtime interns by is that text, with its LinkString after it when another type has the text |
 | an instance's name (`main.G[struct { x int }]`) without gc's `main.x`, `int = int`, `chan (<-chan int)` | goi's builder | the same function's other mode, LinkString |
+| `p.n = f()` with a nil `p`, `a[9] = f()`: the panic before `f` ran; `a[0] += f()`, `m[k] += f()`: the old value read before `f` changed it (managed-silent-1224) | goi's builder, both roads | the place's calls, the value, then the store with its checks (GOI-SPEC §4.5) |
 | `chan <-chan int`, a struct's tags left out, in messages | goi's runtime | `typeName`: gc's parentheses and tags |
 
 The first four classes are held by go_diff_sample or by repr/go's unit tests (test/repr/go/convert), the builder's and the
@@ -27166,16 +27172,18 @@ name made at run time (`cdiff.rt/canon`). 257 features are counted as they are m
 no program; *refused* is only what a road refuses by a name of its own (c2j's `aot: ` errors, the lowering's and the emitter's classes; a unit the
 emitter leaves to c2j is a refusal of the program, whose answer would be c2j's), counted by class; *unloaded*, a program the evaluator does not
 load, is counted and no road is said to have judged it. A known difference (known.edn) has a name, is counted, and is no "equal". Its own mutants:
-one row made a crash, every row of a road made a refusal, one row missing, a known difference changed by a character; each must fail on each road. The first harness wrote every error of
+one row made a crash, every row of a road made a refusal, one row missing, each line of a program with a known difference changed by a character, a fifth of the programs not loaded (§33.16); each must fail on each road.
+A known difference covers its own line and no other (`known-line?`): the road's line is one of those written down for the program, whole, or it is the
+reference's but for a part both of whose texts are given. `cdiff/rows.edn` has 25 rows made up for the general ones, each with another fault beside it. The first harness wrote every error of
 c2j's run as a refusal, and hid the emitter's throw below.
 
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 43, by the JVM's 43 recorded rows (`--record`), 11 of them written by hand from what was found, 32 of the generator's small
-ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and twelve mutants of the roads
+**The kept programs**: 60, by the JVM's 60 recorded rows (`--record`), 12 of them written by hand from what was found, 32 of the generator's small
+ones and 16 of the second's (§33.16), none of them refused on any road (there a refusal is a fault); then the judge's controls, eight on each road (a ninth on eval and on core, by k10 and k8), the rows made up and the seeding's, and twelve mutants of the roads
 (`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line, k8 one on the core's; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
+road, each held there to its whole line, k8 one on the core's, k10 one on the evaluator's; the other 55 are equal. Two processes one after the other, 2 min 26 s on the
 loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
@@ -27208,7 +27216,7 @@ and h4) is main's at 14da86f34d, byte for byte: 1,862,696 bytes.
 - `parameter-checked` (every road): a ^long or ^double parameter under `*unchecked-math*` is converted by the checked cast; the JVM truncates.
 - `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
   test/c2j/prim_fns.ae's f5).
-- `line-a-long` (core; k8 alone): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
+- `line-a-long` (core; k8, and in a seed the line in a compile error's data): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
 - `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
 
 `char-as-number` and `parameter-checked` are cured in c2j, the core and the evaluator together on the branch clj-long-1223, after the goal and before the next seed, since c2j's text
@@ -27218,6 +27226,62 @@ moves (doc/JOURNAL.md, 2026-12-22 19:50 UTC, the Character; the conversion under
 
 **DECISION CLJE-20 (as recommended, 2026-12-23): the kept programs' place in the gate.** (a) **A step of its own**, `core-clojure-diff`, because the core road reads
 the core's tables (`:core-tables`), which core-clojure-emit does not declare. (b) At the end of core-clojure-emit, its inputs extended.
+
+### 33.16 A second set of random programs, and what the first one's counts are worth (clj-diff-2-1224)
+
+**Round 1's seeds were one stream.** Its generator's first state was the seed times splitmix64's step, so seed S+1 drew seed S's numbers one place on:
+hundreds of seeds were largely one program moved along. The first state is mixed now (`cdiff.gen/seed!`), `seeds-apart?` holds the seeds of a run apart,
+and the old seeding is its control. **A seed number of §33.15 (666, 1 to 700) gives another program now**; the kept programs are files and are as they
+were. What round 1 found stands; how many programs it was equal on says little. §56.1 has the other generators, read for the same fault.
+
+**A program that does not load is not equal.** One that failed to load alike on the JVM and on a road was counted equal. It is *unloaded* now, by name in
+the count; more than one in ten unloaded fails the run, with a control: rows that fail by this bound and pass without it. A program that the
+reference loads and the evaluator does not is a fault of the road. Two of the new families had not loaded at all, and were 40 of 40 equal.
+
+**The second set** (`cdiff.gen2`; `--more LO HI`, `--family F`): sixteen families, each a list of templates filled by the first generator's
+expressions, a program two to four of them. protocols, records, deftypes (mutable fields), multimethods (hierarchies, prefers), transients, lazies (chunk
+borders, effects traced), transducers (early end, completion), sorted (own comparators), dynamics (bindings across a lazy realization), primloops (joins
+of a primitive local), letfns, tries (finally, recur outside), metadata, destructures, tower (bigint, ratio and double at the edges), constants (every
+class of box at any depth of a macro's data). The kept programs have one small program of each, by the JVM's rows.
+
+**What it draws only within limits.** No constant with a pattern is compared, and none hashed that may hold a class: both are by identity. A sorted map in a
+constant is drawn inside a fn: the JVM reference loads source, so in a top-level form's own code it keeps the macro's value itself, sorted, and a program
+compiled ahead has a plain map. A constant that is an empty collection with metadata is k9's (clj-empty-meta-1224), a constant that contains a fn is
+refused on the core's road by name, one that contains itself on the JVM too.
+
+**The counts** (2026-12-24, stage 0, the JVM by hand). On the four roads: the second set's seeds 0 to 199, 200 programs, and the first's 0 to 79, 80. On
+the evaluator alone: the second's 1000 to 1499, 500 programs, and the first's 1000 to 1499, 500.
+
+| set, seeds | road | equal | known | refused | unloaded | faults |
+|---|---|---|---|---|---|---|
+| second, 0 to 199 | eval | 189 | 10 | 0 | 1 | 0 |
+| | core, c2j and emit, each | 181 | 16 | 2 | 1 | 0 |
+| first, 0 to 79 | eval | 73 | 6 | 0 | 1 | 0 |
+| | core | 72 | 2 | 5 | 1 | 0 |
+| | c2j and emit, each | 73 | 1 | 5 | 1 | 0 |
+| second, 1000 to 1499 | eval | 477 | 23 | 0 | 0 | 0 |
+| first, 1000 to 1499 | eval | 441 | 43 | 0 | 14 | 2 |
+
+The last row's two are `Math/cbrt` (3 below), drawn no more. Before clj-constants-1224 and the harness's cure, 19 of the second set's first 80 were faults
+on the core's road, and none on the others. The seeds are not all of one tree: the cures came while they ran. The second set's 0 to 79 ran again on
+the roads with a fault; of the first set, its one fault alone (seed 26, now `line-a-long`).
+
+**A known difference of a seed is its own line** (the review's finding: four names covered more than their fault). What a Character's code point goes on to
+is the program's own, so `char-as-number`'s lines are written down whole, five programs' of these; the text of a program that only the evaluator loads
+is held by its hash (`return-mismatch-taken`: s9, s150, s1307). A new seed with either is a fault until its line is looked at and written down.
+`parameter-checked` asks for a value out of the range and the rest of the line the same, `record-create-converted` for the one line its template
+gives. Judged again so, the rows of these runs give the table's counts; one program (s1396) had passed as `recur-accepted` though the evaluator
+refused it by another error, a later form's: named by itself now.
+
+**What was found.**
+
+1. *The core's road and c2j's, in constants*: the boxes of §33.15's 5; an empty collection's metadata lost in a build (clj-empty-meta-1224).
+2. *The evaluator alone* (known.edn; each is cured with a new seed only): `record-create-converted`, `(map->R {:n 1.5})` of a ^long field converted, where the
+   JVM and the other roads throw; `return-mismatch-taken`, a ^long fn whose body is a char or a byte, which the JVM's compiler, c2j and the core
+   refuse; `symbol-metadata-live` (k10), a sorted map or a map entry in a quoted symbol's metadata kept as it is.
+3. *The harness*: the core's lowering names no evalN, so `fn--N` was cut from its names where the JVM's kept it; every unnamed fn before the first name is
+   cut on each road now (`cdiff.rt/clean`). An AbstractMethodError's and a module's wording are the host's. `Math/cbrt` and `Math/pow` are HotSpot's
+   intrinsics on amd64, whose last digit is not `StrictMath`'s, which jrt gives (doc/go/JRT-NOTES.md): the generator draws `StrictMath`'s.
 
 ## 34. The passes over the flat dialect
 
@@ -35392,6 +35456,18 @@ outside a requirement what g++ builds is built (the sample new-undeletable). g++
 `f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++
 15.2 takes the initializer_list. `q({1})` for `q(int)` beside a `std::initializer_list` of a class made from an int is the same question, and
 there ours is g++'s, the initializer_list, clang++'s q(int). The random programs' judge drops such a program, its compilers disagreeing.
+
+**The checker judges pointers' built-in operators in a requirement as g++ does** (cpp-requires-ptr-1224; g++ 15.2 answers alike in
+`-std=gnu++20` and `-std=c++20 -pedantic-errors`). A `T *const` parameter is not assigned or incremented; `+`, `-`, `++` and `[]` take a
+pointer to an object type only, never to void or a function (GNU's void* arithmetic is refused in a requirement by g++ too); `p - q`
+needs the same pointee up to cv; `<`, `==` and `?:` need a composite pointer type; an array is not assigned. The cases are
+test/cpp/selftest/concepts/r19-pointer-operators.C, 37 static_asserts, each one judged (`// judged: all`). Outside a requirement,
+`b ? ip : lp` of int* and long* and `ip - lp` are refused, as both compilers refuse them (r20-pointer-operators-outside.C).
+Member pointers of a class and its base meet in `?:` at the derived class's (`int Derived::*`), `++` of one is ill-formed, and
+`?:` of void* and a function pointer has no composite type (r21-pointer-weigh.C, r22-pointer-sfinae.C, r23-pointer-shapes.C, a
+non-author's cases, g++'s and clang's answers alike). **Left for a follow-up:** a pointer to function in arithmetic is a sure
+failure in a requirement but not yet in a signature's substitution: `decltype(p + 1, 1)` of `void (*)()` picks that overload,
+where g++ discards it (r22's line 24, kept as a comment).
 
 **Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
 and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of

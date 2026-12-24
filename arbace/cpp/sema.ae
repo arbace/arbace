@@ -3119,7 +3119,7 @@
     (boolean (and (or ;; (fault-classes-1223: asked-type!'s, and operands of void or of no object type)
                       (re-find #"^codegen: (not well-formed: |void value not ignored as it ought to be|no size for :void|cannot delete a function|invalid cast from type .*: casts away qualifiers|conversion from \{.*\} to \{:k :fn,)" m)
                       (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor)" m))
-                      (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|invalid operands of types '[^']*' and '[^']*' to binary 'operator|cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|too few arguments to function '__builtin_speculation_safe_value'|operand type '[^']*' is incompatible with argument 1 of '__builtin_speculation_safe_value')" m))
+                      (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|(assignment|increment|decrement) of read-only (location|variable|member|parameter)|invalid array assignment|wrong type argument to (in|de)crement \(a pointer to member\)|ISO C\+\+ forbids comparison between pointer and integer|cannot convert between distinct pointer types implicitly|pointer to a function used in arithmetic|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|invalid operands of types '[^']*' and '[^']*' to binary 'operator|cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|too few arguments to function '__builtin_speculation_safe_value'|operand type '[^']*' is incompatible with argument 1 of '__builtin_speculation_safe_value')" m))
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
 (defn sure-failure?
@@ -9885,8 +9885,12 @@
       (and (= :var (:op e)) (:c t) (abi/integral? t) (:init (var* (:id e))) (not= :local (:storage (var* (:id e))))
            (not (and (checking?) (:v t))))
       ;; (cpp-s13: a 128-bit constant outside 64 bits too, its i128 constant: __numeric_traits_integer<__int128>::__max)
-      (let [c (try (binding [*ce-wide* (boolean (wide? t))] (var-const-int (:id e))) (catch arbace.lang.ExceptionInfo _ nil))]
-        (if c {:op :int :v (if (wide-value? c) (wide-literal c) c) :ty (abi/unq t) :cat :pr} {:op :load :e e :ty (abi/unq t) :cat :pr}))
+      ;; (cpp-requires-ptr-1224, the checker: the node of the analysis kept -- the variable's first evaluation, global-init's, had
+      ;; left *at* at its declaration, an error of the expression that reads it reported there)
+      (let [at0 (some-> *at* deref)
+            c (try (binding [*ce-wide* (boolean (wide? t))] (var-const-int (:id e))) (catch arbace.lang.ExceptionInfo _ nil))
+            _ (when *at* (reset! *at* at0))]
+        (if c {:op :int :v (if (wide-value? c) (wide-literal c) c) :ty (abi/unq t) :cat :pr :folded-var true} {:op :load :e e :ty (abi/unq t) :cat :pr}))
       ;; (cpp-diff-1223, the code generator: of two bit-fields, or one and an object: each loaded in its arm)
       (and (= :cond (:op e)) (not (checking?)) (#{:lv :xv} (:cat e)) (cx-bitfield-lv? e))
       (assoc e :then (rv (:then e)) :else (rv (:else e)) :ty (abi/unq t) :cat :pr)
@@ -9975,7 +9979,10 @@
            (not (and (>= (long *cxx-year*) 11) (= :bool (abi/bn (:ty e)))))
            ;; (queue 518: nor a character literal, `'\0'`, cpp0x/nullptr36.C's `void *p = '\0';`, GCC's "invalid conversion";
            ;; the code generator's too, cpp-diff-1223: f('\0') takes f(bool) beside f(int *))
-           (not (and (>= (long *cxx-year*) 11) (#{:char :wchar :char8 :char16 :char32} (abi/bn (:ty e))))))))
+           (not (and (>= (long *cxx-year*) 11) (#{:char :wchar :char8 :char16 :char32} (abi/bn (:ty e)))))
+           ;; (cpp-requires-ptr-1224, the checker: nor a constant variable's value read, `p == N` of `constexpr int N = 0`,
+           ;; rv's fold, :folded-var -- an integer literal alone since CWG 903)
+           (not (and (checking?) (>= (long *cxx-year*) 11) (:folded-var e))))))
 
 (defn- class-id [t] (when (abi/class? (abi/unq t)) (:id (abi/unq t))))
 
@@ -14871,6 +14878,22 @@
 (defn- gen-operands!
   "The operands of types `lt` and `rt` a built-in binary operator takes ([expr.mul] to [expr.or]), or a refusal; `compound`: E1 op= E2's."
   [o l r compound]
+  ;; (cpp-requires-ptr-1224, the checker: a requirement's two pointers' pointees too, the clause below alone, [expr.add]/1-2,
+  ;; [expr.rel]/3-5, [expr.eq]/3-4 -- `p - q` of int* and long*, `++p` and `p[1]` of void* or a pointer to function, `p < q` of
+  ;; unrelated pointees: the substitution's error, the requirement false as g++ 15.2 answers in both -std=gnu++20 and -std=c++20)
+  (when (and (checking?) *in-requirement*)
+    (let [lt (abi/unq (:ty (rv l))) rt (abi/unq (:ty (rv r)))
+          ptr? (fn [t] (and (abi/ptr? t) (or (cx-sure-scalar? t) (abi/fn? (abi/unq (:to t))))))
+          obj? (fn [t] (let [p (abi/unq (:to t))] (not (or (abi/void? p) (abi/fn? p) (incomplete-type? p)))))
+          int? (fn [t] (or (abi/integral? t) (and (abi/enum? t) (not (:scoped (abi/enm (:id t)))))))
+          fnp? (fn [t] (and (abi/ptr? t) (abi/fn? (abi/unq (:to t)))))]
+      (when (and (not (dt-dependent? lt)) (not (dt-dependent? rt))
+                 (or (and (#{"+" "-"} o) (or (and (ptr? lt) (int? rt)) (and (= "+" o) (int? lt) (ptr? rt)) (and (= "-" o) (ptr? lt) (ptr? rt)))
+                          (or (not-every? obj? (filter abi/ptr? [lt rt]))
+                              (and (ptr? lt) (ptr? rt) (not= (arr-unq (:to lt)) (arr-unq (:to rt))))))
+                     (and (#{"<" ">" "<=" ">=" "==" "!="} o) (ptr? lt) (ptr? rt) (not (fnp? lt)) (not (fnp? rt))
+                          (not (null-constant? (rv l))) (not (null-constant? (rv r))) (nil? (composite-ptr lt rt)))))
+        (fail :nullptr-operands "invalid operands of types '" (cx-tyname lt) "' and '" (cx-tyname rt) "' to binary 'operator" o "' (a requirement's)"))))
   (when-not (checking?)
     (let [r (rv r) l0 l l (rv l) lt (abi/unq (:ty l)) rt (abi/unq (:ty r))
           kind (fn [t e] (cond (abi/enum? t) (if (:scoped (abi/enm (:id t))) :scoped :int) (abi/ptr? t) :ptr (abi/mptr? t) :mptr (= :nullptr (abi/bn t)) :null
@@ -14957,6 +14980,12 @@
         ;; function's: GCC's "pointer to a function used in arithmetic", "invalid use of pointer to function in subtraction")
         (and (checking?) (or (and (abi/ptr? lt) (abi/fn? (abi/unq (:to lt)))) (and (abi/ptr? rt) (abi/fn? (abi/unq (:to rt))))))
         (fail :fn-arith "pointer to a function used in arithmetic")
+        ;; (cpp-requires-ptr-1224, the checker: [expr.add]/2.2, two pointers subtracted point to the same type up to cv: `ip - lp`
+        ;; of int* and long*, `bp - dp` of Base* and Derived*, g++ 15.2's "invalid operands of types 'int*' and 'long*' to binary
+        ;; 'operator-'")
+        (and (checking?) (= o "-") (abi/ptr? lt) (abi/ptr? rt) (cx-sure-scalar? lt) (cx-sure-scalar? rt)
+             (not (dt-dependent? lt)) (not (dt-dependent? rt)) (not= (arr-unq (:to (abi/unq lt))) (arr-unq (:to (abi/unq rt)))))
+        (fail :nullptr-operands "invalid operands of types '" (cx-tyname lt) "' and '" (cx-tyname rt) "' to binary 'operator-'")
         (and (= o "-") (abi/ptr? lt) (abi/ptr? rt)) {:op :ptrdiff :l (rv l) :r (rv r) :ty abi/long* :cat :pr}
         :else (arith-binop o l r))
       ("*" "/" "%" "&" "|" "^") (arith-binop o l r)
@@ -18464,7 +18493,18 @@
                 cb (when (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b))) (class-id (:to (abi/unq (:ty b)))))
                 cvp (fn [base other] (let [ft (:to (abi/unq other)) bt (:to (abi/unq base))]
                                        (abi/ptr (cond-> bt (:c ft) (assoc :c true) (:v ft) (assoc :v true)))))
-                _ (when (and (checking?) ca cb (not= ca cb) (not (abi/derived-from? ca cb)) (not (abi/derived-from? cb ca)))
+                ;; (cpp-requires-ptr-1224, the checker: [expr.cond]/7.3 with [expr.type]/4, two pointers to scalars the checker
+                ;; judges with no composite pointer type, `b ? ip : lp` of int* and long*: g++ 15.2's and clang 23's error too)
+                _ (when (or (and (checking?) ca cb (not= ca cb) (not (abi/derived-from? ca cb)) (not (abi/derived-from? cb ca)))
+                            (and (checking?) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (not ca) (not cb)
+                                 (cx-sure-scalar? (:ty a)) (cx-sure-scalar? (:ty b))
+                                 (not (dt-dependent? (:ty a))) (not (dt-dependent? (:ty b)))
+                                 (nil? (composite-ptr (:ty a) (:ty b))))
+                            ;; (and void* beside a pointer to function, [expr.type]/4.3 an object pointer's alone: g++ 15.2 and clang 23
+                            ;; refuse it in both modes)
+                            (and (checking?) (abi/ptr? (:ty a)) (abi/ptr? (:ty b))
+                                 (let [x (abi/unq (:to (abi/unq (:ty a)))) y (abi/unq (:to (abi/unq (:ty b))))]
+                                   (or (and (abi/void? x) (abi/fn? y)) (and (abi/fn? x) (abi/void? y))))))
                     (fail :conversion "cannot convert between distinct pointer types implicitly (conditional expression between distinct pointer types lacks a cast)"))
                 cp (when (and (not (checking?)) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (not= (abi/unq (:ty a)) (abi/unq (:ty b)))) (composite-ptr (:ty a) (:ty b)))
                 _ (when (and *in-requirement* (not (checking?)) (not= (abi/unq (:ty a)) (abi/unq (:ty b))))
@@ -18487,6 +18527,13 @@
                          cp cp
                          (and (not (checking?)) (abi/mptr? (abi/unq (:ty a))) (abi/mptr? (abi/unq (:ty b))) (composite-mptr (:ty a) (:ty b))) (composite-mptr (:ty a) (:ty b))
                          (and (not (checking?)) (abi/mptr? (abi/unq (:ty b))) (or (null-constant? a) (= :nullptr (abi/bn (abi/unq (:ty a)))))) (abi/unq (:ty b))
+                        ;; (cpp-requires-ptr-1224, the checker: [expr.cond]/7.3 with [conv.mem]/1, a null pointer constant beside a
+                        ;; pointer to member, `b ? 0 : &B::k`, `b ? nullptr : &B::f`: the member pointer's type, as g++ and clang)
+                        (and (checking?) (abi/mptr? (abi/unq (:ty b))) (or (null-constant? a) (= :nullptr (abi/bn (abi/unq (:ty a)))))) (abi/unq (:ty b))
+                        (and (checking?) (abi/mptr? (abi/unq (:ty a))) (or (null-constant? b) (= :nullptr (abi/bn (abi/unq (:ty b)))))) (abi/unq (:ty a))
+                        ;; (cpp-requires-ptr-1224, the checker: [expr.cond]/7.3 with [expr.type]/4, two pointers to members of a class and
+                        ;; its base: the derived class's, `b ? &Base::k : &Derived::j` an int Derived::*, as g++ and clang take it)
+                        (and (checking?) (abi/mptr? (abi/unq (:ty a))) (abi/mptr? (abi/unq (:ty b))) (composite-mptr (:ty a) (:ty b))) (composite-mptr (:ty a) (:ty b))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? ca cb)) (cvp (:ty b) (:ty a))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? cb ca)) (cvp (:ty a) (:ty b))
                         ;; (cpp-sema-ovl, the checker: [expr.type]/4.4, a pointer to noexcept function and one to the function
@@ -19152,7 +19199,8 @@
                                (let [id (next-id)
                                      pt (resolve-type (:scope c) (get-in pn [:type :qualType]))
                                      ;; (cpp-diff-1223, the code generator: const as declared: `requires(const T y) { y = 1; }`)
-                                     pt (if (and (not (checking?)) (:_const pn)) (assoc pt :c true) pt)]
+                                     ;; (cpp-requires-ptr-1224: and the checker's, `requires (T* const p) { ++p; }` false, g++ 15.2's)
+                                     pt (if (:_const pn) (assoc pt :c true) pt)]
                                  (when (and (checking?) (abi/void? pt) (not (:c pt)) (not (:v pt)) (not (str/includes? (str (get-in pn [:type :qualType])) "...")))
                                    (reset! void-param true))
                                  (swap! *vars* assoc id {:id id :name (:name pn) :ty pt :storage :local :fn (:fn-id ctx)})
@@ -19443,6 +19491,10 @@
                             ;; forbidden")
                             (when (and (checking?) (= :bool (abi/bn (abi/unq (:ty e)))) (or (= o "--") (>= (long *cxx-year*) 17)))
                               (fail :bool-incdec "use of an operand of type 'bool' in 'operator" o "' is forbidden" (when (= o "++") " in C++17")))
+                            ;; (cpp-requires-ptr-1224, the checker: [expr.pre.incr]/1, the operand of arithmetic type or a pointer to a
+                            ;; completely-defined object type: a pointer to member none, GCC's "wrong type argument to increment")
+                            (when (and (checking?) (abi/mptr? (abi/unq (:ty e))))
+                              (fail :type "wrong type argument to " (if (= o "++") "increment" "decrement") " (a pointer to member)"))
                             (when-not (checking?)
                               (let [t (abi/unq (:ty e))]
                                 (when (or (abi/enum? t) (abi/class? t) (= :nullptr (abi/bn t)) (and (= :bool (abi/bn t)) (or (= o "--") (>= (long *cxx-year*) 17)))
