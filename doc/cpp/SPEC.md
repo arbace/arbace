@@ -1330,6 +1330,18 @@ names and operators the text's evaluator knows) and, where that fails, by the ex
 variable, a call of a function that is not constexpr, a floating literal) is refused, "requested alignment is not an integer constant"; the
 declaration had been dropped in silence.
 
+**The code generator's judgements in the checker (cpp-checker-share-1224, cpp-checker-shared-1224, cpp-checker-cond-1224;
+`test/cpp/selftest/checker-right/` and its `wrong/`).** Both analyses run on `arbace.cpp.sema`; many of its rules had stood behind
+`(not (checking?))`, so that `repr-cpp check` refused right programs. A rule is shared where it is the language's, one by one, each with a
+right program it had refused and a wrong neighbour that stays refused; never by answering `checking?` with no as a whole, which lets twelve of
+the wrong programs through. Shared so: qualification conversions below the first level and composite pointer types, the constraints' order
+between functions, members and conversion functions, deduction through a value's type and a function type's `noexcept(N)`, packs named inside
+another expansion, a lambda's capture of a structured binding or a pack, access through using-declarations and a friend's signature, member
+functions of volatile objects, traits and requirements over deleted members and abstract classes (the answer "no"), the conditional
+operator's operands and the built-in operators' choice of a conversion function. New in the checker: a template parameter's name declared
+again in its scope, [temp.local]/6. The explanations of a refused call are compared by their words and place, never hashed: a node of theirs
+may reach a scope that holds itself.
+
 **The checker's own checks and right programs (cpp-checker-own-1224; `test/cpp/selftest/checker-right/`, the rows b1- to b8-, and their
 wrong neighbours in its `wrong/`, against g++ 15.2 and clang++).** A member defined outside a partial specialization ([temp.spec.partial.member]/1) is
 that specialization's: the parser keeps each partial specialization by its arguments, their parameters by position, and its head's
