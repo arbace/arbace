@@ -3792,7 +3792,8 @@
                                                                       ;; declares it: locale_init.cc's locale::_S_twinned_facets, the
                                                                       ;; addresses of numpunct<char>::id and the other facets' ids, which
                                                                       ;; the lowering had refused as unknown globals)
-                                                                      (let [nm (abi/mangle-var v)] (declare-extern-var! v nm) (gsym nm)))))
+                                                                      (or (global-addr-const (:id (:e e)) 0)
+                                                                          (let [nm (abi/mangle-var v)] (declare-extern-var! v nm) (gsym nm))))))
                                     :fnaddr (want-fn! (:fn e))
                                     :cast (case (:ck e)
                                             (:int :noop) (when-let [x (cv (:e e))] (if (number? x)
@@ -3819,9 +3820,19 @@
                                     ;; (cpp-rt-own: another constant expression folded by the evaluator, as clang's ConstantEmitter
                                     ;; tries every initializer: libcpp's files.cc `static constexpr signed char base64_dec[] = {
                                     ;; base64_dec_fn (0), ... }`, initialized at run time before and base64_dec_fn written)
-                                    (when-let [r (sema/ce-try e)]
+                                    (when-let [r (or (sema/ce-try e)
+                                                     ;; (cpp-diff-3-1223: two addresses compared, `X == nullptr` of a template parameter)
+                                                     (when *const-top* (when-let [b (sema/static-truth e)] {:op :int :v b})))]
                                       (case (:op r) :int (:v r) :float (fp-const (:ty r) (:v r) nil) nil))))]
-                          (cv e))
+                          (or (cv e)
+                              ;; (cpp-diff-3-1223: an address in a static object, `&arr[1]`: its symbol, defined here and not written yet, as :addr's)
+                              (when (and *const-top* (abi/ptr? tu))
+                                (when-let [[k id o] (sema/static-address e)]
+                                  (when (= :var k)
+                                    (or (global-addr-const id o)
+                                        (let [v (sema/var* id) nm (abi/mangle-var v)]
+                                          (when-not (or (:internal v) (:tls v))
+                                            (if (zero? (long o)) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 o]))))))))))
                       v (if (and (= :bool (abi/bn tu)) (boolean? v)) (if v 1 0) v)]
                   (when (some? v) [[off lt v]]))))
       :list (if (abi/arr? tu)
