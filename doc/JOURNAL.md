@@ -2743,3 +2743,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by non-authors:** the branch up to 557268f1c0 (two readers on the Mac, one here for the native part); the last cure eb25a62aec, 14 lines, by the main session.
 - **Run:** judge-audit 130 of 130 at eb25a62aec; on arm64 flat-diff's kept seeds at 557268f1c0, all plants caught; on amd64 the same kept seeds at 557268f1c0, passed, regs-1's plant refused with `register`. Owed: native-sample whole on both processors (the stricter check must refuse no good image), llvm-native's four real controls at the last head.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:00 UTC: The Rust front's bodies beside rustc's, second round: fifteen more differences cured, eight of them silent (rust-front-diff-2-1223)
+
+- **How:** programs over std's families (closures, derives, macros, paths, function items) through `bin/rust-front`'s MIR against rustc 1.99.1's at the pin, body by body. The gate row std-rows holds 104 bodies and 9 planted faults.
+- **Silent before:** a builtin type's Clone through a reference; the order of closures' numbers; the derived Hash of an enumeration with one variant wrote a word too many; derived Debug printed `r#type`; the text of `stringify!`, `dbg!` and `assert!` (rustc's own printer ported: arbace/rust/front/ast_pretty.ae, its origin and licence noted there, in LICENSE.md and in doc/ARBACE.md); a macro's `let` hid its argument's type; of two functions in one place the first was always called; a `$p:path` arm took a call that begins with `<`.
+- **Loud before, taken now:** `$p:path` in calls, types, bounds, patterns and `use`; calls through `&&f`; types with raw names; the clone of `(u8, u8)`; a function made a pointer out of a local. The last three have no row yet.
+- **Read by a non-author** at the landing head 40461d6179: can land. It ran 17 programs of its own against rustc. **Silent faults it found, as wrong before this branch, open for the next round:** one generic function at two arguments typed as the first; an array of functions as an argument of a generic call; calling a `Box<F>` of a function pointer calls the box.
+- **Run at that head:** std-rows; eight programs on the running road, seven with rustc's output and one refused by name; mir-diff's seeds 16 to 43, 416 of 418 bodies equal (two differ in an unwind edge, cause not known); two compile checks. **Not run:** `bin/rust-front essential`; an audited run of the five hand-edited rows of test/gate/loads.edn.
+- Built as recommended, not ruled by the user.
