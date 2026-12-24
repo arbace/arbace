@@ -1017,6 +1017,8 @@ options stay below as they were put.
   place to the store as statements (`pend!`): a `:late` value's commas (`value-chain`) and what `:c.hold` needs, an aggregate argument's
   address among it. The commas are found below the members and elements of what they leave (`(V (), d).in.q[1].y`) and in the arm a constant
   condition or _Generic chooses, whose other arm leaves nothing; a volatile structure assigned is not read again, its value what was assigned.
+  In any call, held or not, a structure right of an argument with an effect is read at the call, after every argument (cgo's and c2r's
+  struct-late?; the fault struct-turn reads it in its own turn).
   Controls: C2R_FAULT `part-element`, `part-arm`, `arm-both`. An unmarked store beside a call in its place binds the place first
   where the value reads what the call may change (`late-read?`). Controls: `store-mark` (cgo_faults and c2r_faults,
   ci-run/assign-order.c), the store raised unmarked in the source's order. cstruct-order.c holds the marks of six stores
