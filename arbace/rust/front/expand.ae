@@ -108,7 +108,8 @@
 (defn- root-src ^Src [] (:src *root*))
 
 (declare split-commas fget)
-(declare eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text condition-text concat-text attr-name)
+(declare ^:dynamic *mod*)
+(declare mod-path-text eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text condition-text concat-text attr-name)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Tokens
@@ -301,6 +302,9 @@
           :else (.add out it)))
   out)
 
+(defn- stmt-expr? "Whether X is an expression's statement with no `;`" [x]
+  (and (seq? x) (= 'Stmt (first x)) (let [k (nth x 2 nil)] (and (seq? k) (= 'Expr (first k))))))
+
 (defn assemble
   "The items as one token array over the root's text: {:src :toks :mt :n0 :marks long[] (by appended position) :frags
   {name ast} :starts (flat index of each top-level item)}"
@@ -322,24 +326,59 @@
                   (dotimes [_ (inc n)] (.add marks (Long/valueOf (long mark))) (.add origs orig) (.add fspans fspan) (.add mvspans mv))
                   (aset pos 0 (+ lo n 1))
                   (lx/tok kind lo (+ lo n) sym x y z sp)))
+        need (atom nil)   ; the statement last laid, :let or :value, where its `;` is not seen yet
         add-item (fn add-item [it]
                    (cond
-                     (and *raw-block-frags* (= :block (:frag it)) (seq (:items it)))
+                     ;; (rust-takes-1224: and in a program where the grammar wants a block, which an identifier is not: `fn f() $b`,
+                     ;; `loop $b`, `'a: $b`, after any token an operand can't follow)
+                     ;; (and a `$s:stmt`, a statement of its own: a `let`'s, an item's or a macro call's tokens with the `;` after them; an
+                     ;; expression's keeps its name, the statement put back whole by cout, the `;` after it an empty one: `$s;`, $s `x + 1`, E0308; rustc wants no `;`
+                     ;; after a `$s`, parse_full_stmt: settle! lays the one that is missing)
+                     (and (= :stmt (:frag it)) (seq (:items it)) (not (stmt-expr? (:ast it))))
+                     (do (doseq [x (flat (:items it) (java.util.ArrayList.))] (add-item x))
+                         (reset! need (let [k (nth (:ast it) 2 nil)] (case (if (seq? k) (first k) k) Let :let MacCall :value nil))))
+                     (and (= :block (:frag it)) (seq (:items it))
+                          (or *raw-block-frags*
+                              (when-let [^Tok t (when (pos? (.size out)) (.get out (dec (.size out))))]
+                                (case (.-kind t)
+                                  :Ident (not (contains? #{"return" "break" "in" "match" "if" "while" "let" "become"} (str (.-sym t))))
+                                  (:CloseParen :CloseBracket :Gt :Literal :Colon :Lifetime) true
+                                  false))))
                      (doseq [x (flat (:items it) (java.util.ArrayList.))] (add-item x))
                      (:frag it) (let [nm (str "__rf_g" (count @*frags*))]
                                   (swap! *frags* assoc nm it)
-                                  (.add out (place nm :Ident nm false nil 0 :Alone (long (or (:mv-mark it) 0)) (:mv-orig it) (:mv-fspan it))))
+                                  (.add out (place nm :Ident nm false nil 0 :Alone (long (or (:mv-mark it) 0)) (:mv-orig it) (:mv-fspan it)))
+                                  (when (= :stmt (:frag it)) (reset! need :value)))
                      :else (let [^Tok t (:t it)]
                              ;; RF12: in the virtual file a root token too has a place of its own in each expansion (rustc's
                              ;; NodeIds: `$arg` used twice is two nodes), its origin kept
                              (if (and (>= (.-lo t) 0) (zero? (long (:mark it))) (not *virtual*))
                                (.add out t)
                                (.add out (place (tok-text t) (.-kind t) (.-sym t) (.-x t) (.-y t) (.-z t) (.-sp t) (:mark it)
-                                                 (if (>= (.-lo t) 0) t (:orig it)) (:fspan it) (:mv-span it)))))))]
+                                                 (if (>= (.-lo t) 0) t (:orig it)) (:fspan it) (:mv-span it)))))))
+        ;; whether the `}` that comes ends a macro call's arguments, `m!{$s}`
+        mac-brace? (fn [] (loop [i (dec (.size out)) d 0]
+                            (when (pos? i)
+                              (let [k (.-kind ^Tok (.get out (int i)))]
+                                (cond (= :CloseBrace k) (recur (dec i) (inc d))
+                                      (not= :OpenBrace k) (recur (dec i) d)
+                                      (pos? d) (recur (dec i) (dec d))
+                                      :else (= :Bang (.-kind ^Tok (.get out (int (dec i))))))))))
+        ;; NEXT the item that comes, nil at the end: an expression or a call that ends its block keeps its value, and what is handed to
+        ;; another macro stays as it is
+        settle! (fn [next]
+                  (when-let [n @need]
+                    (reset! need nil)
+                    (let [^Tok t (:t next) k (when t (.-kind t))]
+                      (when-not (or (#{:Semi :Comma :FatArrow :CloseParen :CloseBracket} k) (and (= :value n) (or (nil? next) (= :CloseBrace k)))
+                                    (and (= :CloseBrace k) (mac-brace?)))
+                        (add-item (titem (ftok :Semi nil nil nil 0 :Alone) 0))))))]
     (doseq [it items]
-      (.add starts (Long/valueOf (.size out)))
       (let [fl (flat [it] (java.util.ArrayList.))]
-        (doseq [x fl] (add-item x))))
+        (when (seq fl) (settle! (first fl)))
+        (.add starts (Long/valueOf (.size out)))
+        (doseq [x fl] (settle! x) (add-item x))))
+    (settle! nil)
     (.add starts (Long/valueOf (.size out)))
     (let [eof (lx/tok :Eof (aget pos 0) (aget pos 0) nil nil nil 0 nil)
           _ (.add out eof)
@@ -612,7 +651,9 @@
                                                                       (some-> (get frags (str (second f))) :ast offset-of-fields))
                                                                     [f]))
                                                         (last y)))])))
-                    (seq? x) (let [y (apply list (map o x)) y (path-frag x y frags)]
+                    (seq? x) (let [y (apply list (map o x)) y (path-frag x y frags)
+                                   s (when (= 'Stmt (first y)) (let [k (nth y 2 nil)] (when (and (seq? k) (#{'Semi 'Expr} (first k))) (second k))))
+                                   y (if (stmt-expr? s) s y)]
                                (if-let [nm (frag-name y)]
                                  (if-let [f (get frags nm)]
                                    ;; RF12: a type fragment keeps its placeholder's place (the metavariable's, for an impl's def_span)
@@ -629,7 +670,12 @@
                                          :else (:ast f))
                                    y)
                                  y))
-                    (vector? x) (mapv o x)
+                    (vector? x) (vec (mapcat (fn [x] (let [y (o x)]
+                                                       ;; (an expression's `$s;`: the statement, then the empty one, so it is no block's value)
+                                                       (if (and (stmt-expr? y) (let [k (nth x 2 nil)] (and (seq? k) (= 'Semi (first k)))))
+                                                         [y (list 'Stmt :kind 'Empty :span (fget y :span))]
+                                                         [y])))
+                                             x))
                     (instance? Sp x) (cspan ctx (.-lo ^Sp x) (.-hi ^Sp x))
                     (instance? Id x) (let [^Id i x ^Sp s (.-span i) m (mark-at ctx (.-lo s)) sv (cspan ctx (.-lo s) (.-hi s))]
                                        ;; a root identifier in a macro's output carries its span (the resolver's definitions)
@@ -1120,7 +1166,13 @@
       "column" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (second (topmost (:span call)))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
       ;; queue 600 H5: the root file's path as rustc was given it (*file-name*), else its canonical path
       "file" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (or (:given *root*) (.getCanonicalPath (File. ^String (:file *root*))))) :suffix 'None)) :span (foreign-span m) :attrs [])}
-      ;; round 54 (std's lib.rs: `include!("../../core/src/primitive_docs.rs");`): in an item's place the file's items
+      ;; rust-takes-1224: source_util.rs' expand_mod: the crate and the modules around the call; env.rs' option_env!: the environment the
+      ;; program is built in is no part of the program, so a variable it sets is refused by name
+      "module_path" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (mod-path-text *mod*)) :suffix 'None)) :span (foreign-span m) :attrs [])}
+      "option_env" (let [[lit] (str-lit-of (first input))]
+                     (when (or (nil? lit) (get build-env lit) (System/getenv lit)) (throw (ex-info (str "expand: option_env! of " (or lit "no literal") ", which the environment sets") {:expand true})))
+                     (when *mark-crates* (swap! *mark-crates* assoc m "core"))
+                     {:ast (parse-fragment (text->items "$crate::option::Option::None::<&'static str>" m {}) :expr)})
       "include" {:ast (if (= :items (:kind call)) (include-items input) (include-expr input))}
       ;; round 54: env! of the variables std's build script sets (library/std/build.rs: STD_ENV_ARCH, the target's arch)
       "env" (let [[lit] (str-lit-of (first input))
@@ -1272,7 +1324,8 @@
     (dump-tts->items (second (fget args :tokens)) nil)))
 
 (def ^:private std-builtins #{"cfg_select" "pattern_type" "include_str" "format_args" "format_args_nl" "const_format_args" "panic" "unreachable" "assert" "stringify"
-                              "line" "column" "file" "concat" "include" "cfg" "env" "cfg_if" "asm" "global_asm"})
+                              "line" "column" "file" "concat" "include" "cfg" "env" "cfg_if" "asm" "global_asm"
+                              "module_path" "option_env"})
 
 (declare expand-form expand-stmt)
 
@@ -1398,6 +1451,15 @@
         r))))
 
 (defn- normal "The module a scope is in" [n] (if (= :block (:kind n)) (recur (:parent n)) n))
+
+(defn- mod-path-text
+  "`crate::a::b`, the module the scope N is in as module_path!() says it: the crate's name is its root file's"
+  [n]
+  (let [o (or (normal n) (throw (ex-info "expand: module_path! outside a program's modules" {:expand true})))]
+    (if-let [p (:parent o)]
+      (let [nm (some (fn [[k d]] (when (and (delay? d) (realized? d) (identical? (:id @d) (:id o))) k)) (:mods @(:st p)))]
+        (str (mod-path-text p) "::" (or nm (throw (ex-info "expand: module_path! in a module without its name" {:expand true})))))
+      (str/replace (str/replace (.getName (File. ^String (:file *root*))) #"\.rs$" "") "-" "_"))))
 (defn- root-node [n] (if (:parent n) (recur (:parent n)) n))
 (defn- scopes "The scopes a name is looked up in from N: the blocks', then the module's" [n] (if (= :block (:kind n)) (cons n (scopes (:parent n))) [n]))
 (defn- within? [n m] (loop [n n] (cond (nil? n) false (identical? (:id n) (:id m)) true :else (recur (:parent n)))))

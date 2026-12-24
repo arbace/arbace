@@ -36,4 +36,7 @@ $r2" 1)" = 0 ]; echo $?)"
 judge "rule 3: a recorded :fail that is now :known fails" "$([ "$(held "$scratch/st" "$r1
 [\"b\" :fail \"forms differ\"]" "a b" "$r1
 [\"b\" :known \"crash: StackOverflowError\"]")" = 1 ]; echo $?)"
+# memo-sweep-1224: a form edited in mode :full prints as edited, also where the old print's 32-bit hash is the new one's (its mutant)
+ARBACE_PATH=$here/test:$apath "$exe" -m repr.llvm.kept-test > "$scratch/kept.out" 2>&1; rc=$?; grep '^FAIL' "$scratch/kept.out"
+judge "mode :full: an edited form is not printed as its kept text (repr.llvm.kept-test)" "$rc"
 judges_end

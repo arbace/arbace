@@ -20,4 +20,7 @@ jj "$d/whole.tsv" --record > /dev/null
 judge "rule 2: c/c.class recorded, the run has no line for it" "$([ "$(jj "$d/part.tsv")" != 0 ]; echo $?)"
 judge "rule 3: c/b.class recorded :print-differs, now :unreadable (classed alike)" "$([ "$(jj "$d/other.tsv")" != 0 ]; echo $?)"
 judge "control: the run as recorded passes" "$([ "$(jj "$d/whole.tsv")" = 0 ]; echo $?)"
+# memo-sweep-1224: a class b2j found absent and defined since is the world's
+judge "b2j: a class defined after b2j asked for it is no more absent" "$([ "$(ae -e "(require '[arbace.jvm.b2j.code :as code])
+(binding [code/*peers* (constantly nil)] (let [a (code/absent? \"zz/Late\")] (eval '(defclass zz.Late (method ^:static ^int f [] (return 7)))) (prn a (code/absent? \"zz/Late\") (code/absent? \"zz/Never\"))))" 2>/dev/null | tail -1)" = "true false true" ]; echo $?)"
 judges_end

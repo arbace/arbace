@@ -55,6 +55,7 @@ sed -n 's/^ \["\([^"]*\)" :.*/\1/p' "$root/test/goi/check-linux-amd64.edn" | whi
   k=$(awk 'NF==0{next} /^\/\/go:build/{next} /^\/\/ \+build/{next} {sub(/^\/\/ ?/, ""); print $1; exit}' "$GOROOT/test/$p" 2>/dev/null)
   case $k in run|rundir|buildrundir|runindir) echo "$p" ;; esac
 done > "$W/corpus.txt"
+[ -s "$W/corpus.txt" ] || { echo "FAIL: a64i goroot-check: no program of test/goi/check-linux-amd64.edn found under $GOROOT/test" >&2; exit 1; }
 if [ -n "$only" ]; then
   if [ -f "$only" ]; then grep -v '^#' "$only" | grep . > "$W/list.txt"; else tr ',' '\n' <<< "$only" > "$W/list.txt"; fi
 else
