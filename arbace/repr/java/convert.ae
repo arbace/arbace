@@ -11,6 +11,7 @@
             [arbace.repr.java.model :as m :refer [erasure prim? same? subtype? tag-name]]
             [arbace.repr.java.resolve :as res]
             [arbace.repr.java.decls :as d]
+            [arbace.repr.java.lex :as lex]
             [arbace.string :as str])
   (:import [arbace.repr.java.forms CRef]
            [java.lang.annotation RetentionPolicy]))
@@ -31,6 +32,20 @@
 ;;; Environment
 
 (def ^:dynamic *text* "")
+
+(def ^:dynamic *decoded*
+  "java-layout-1224: a delay of *text* as Java reads it, its \\uXXXX escapes decoded (JLS 3.3): [text offsets], offsets[i] where
+  its character i is written in *text*. What is read of the text itself is read here: a name or a number may be written in escapes."
+  (delay ["" (int-array 1)]))
+
+(defn- decode-text [^String text]
+  (let [[^chars cs offsets] (lex/decode text)] [(String. cs) offsets]))
+
+(defn- decoded-at
+  "Where the character written at `pos` of *text* is in *decoded*'s text."
+  ^long [pos]
+  (let [^ints offsets (second @*decoded*) i (java.util.Arrays/binarySearch offsets (int pos))]
+    (if (neg? i) (- (inc i)) i)))
 
 ;; Mode :full (repr/java read --full; full.ae, doc/classes/PRINTER-NOTES.md "Mode :full"): an atom
 ;; numbering the positioned forms of the unit being converted, else nil; and its end positions.
@@ -639,7 +654,8 @@
 (defn- number-token
   "The source text of the numeric literal at `pos`, with a folded sign."
   [pos]
-  (let [^String text *text*
+  (let [^String text (first @*decoded*)
+        pos (decoded-at pos)
         n (count text)
         neg? (= \- (.charAt text pos))
         i (if neg?
@@ -2548,8 +2564,8 @@
 ;; cond-form repeats a branch once per test that leads to it: the else of x instanceof T t && c twice,
 ;; as (if-instance [t x] (if c THEN ELSE) ELSE). Nested in each other's else branches the copies multiply
 ;; (alliin's AssignmentExprent.inferDefinitionGenerics: 2 KB of Java per branch became 372,665 lines of
-;; forms). An if statement whose else branch would add more than `once-bound` characters of Java text (its
-;; text, its own repetitions counted, times its copies less one) emits it once, after a label the then
+;; forms). An if statement whose else branch would add more than `once-bound` characters of Java tokens (the
+;; branch's, its own repetitions counted, times its copies less one) emits it once, after a label the then
 ;; branch leaves:
 ;;   (label :once-N TEST ELSE) FALL...
 ;; TEST is cond-form's tests with each of the else's places (do) (it falls through to ELSE; a nil would
@@ -2558,14 +2574,34 @@
 ;; the label's), neither in a value position; ctx's :fall after the label when the if can complete
 ;; normally; N the label's depth among once labels. The printer unfolds the label into cond-form's shape
 ;; (print.ae's unfold-once) and folds that into the source's && as before. Only the else (the && chains the
-;; printer folds); a repeated then (||) stays repeated. The measure is the source text's (positions are
-;; the same for javac's trees and the native parser's), so both fronts decide alike. The bound, 20,000, is
-;; nine times the largest such else in jdk26u's sources and tests and the repository's Java (2,208, Gen.java),
-;; so every committed corpus converts as before (2026-12-09, JV5); alliin's six largest are emitted once.
+;; printer folds); a repeated then (||) stays repeated. The measure is the source's tokens (their positions
+;; are the same for javac's trees and the native parser's, so both fronts decide alike), white space and
+;; comments not counted, so that a file's layout changes no form (java-layout-1224; until then its text, the bound
+;; 20,000: a comment in every gap made other labels). The bound, 12,000, is over five times the text of the largest
+;; such else in jdk26u's sources and tests and the repository's Java (2,208, Gen.java), so every committed
+;; corpus converts as before; alliin's six largest are emitted once.
+
+(def ^:dynamic *solid*
+  "java-layout-1224: a delay of solid-lengths of the unit's text."
+  (delay (int-array 1)))
+
+(defn- solid-lengths
+  "For each offset of `text`, and its end, how many characters of its tokens are before it: white space and comments not counted, an
+  escape \\uXXXX one character, so that a measure of the source is the same in every layout of it."
+  ^ints [^String text]
+  (let [[_ ^ints offsets] (lex/decode text) n (count text) out (int-array (inc n))]
+    (doseq [^objects tk (first (lex/tokens text)) :when (not= :EOF (aget tk 0))]
+      (let [e (long (aget tk 2))]
+        (loop [i (long (let [i (java.util.Arrays/binarySearch offsets (int (aget tk 1)))] (if (neg? i) (- (inc i)) i)))]
+          (when (< i (dec (alength offsets)))
+            (let [o (long (aget offsets i))]
+              (when (< o e) (aset out (int (inc o)) (int 1)) (recur (inc i))))))))
+    (dotimes [i n] (aset out (inc i) (int (+ (aget out i) (aget out (inc i))))))
+    out))
 
 (def ^:private once-bound
-  "The characters of Java text a repeated else branch may add before it is emitted once."
-  20000)
+  "The characters of Java tokens a repeated else branch may add before it is emitted once."
+  12000)
 
 (defn- pattern-copies
   "[then else]: how many times cond-form emits each branch of condition `c`."
@@ -2584,7 +2620,13 @@
         [(+ t1 (* e1 t2)) (* e1 e2)])
       :else [1 1])))
 
-(defn- text-len ^long [t] (if (some? t) (- (tr/end t) (tr/start t)) 0))
+(defn- text-len
+  "The characters of `t`'s tokens."
+  ^long [t]
+  (if (some? t)
+    (let [^ints a @*solid* n (dec (alength a)) at (fn [p] (aget a (int (max 0 (min n (long p))))))]
+      (- (long (at (tr/end t))) (long (at (tr/start t)))))
+    0))
 
 (declare dup-extra)
 
@@ -2656,7 +2698,7 @@
     :IF (let [i t]
           (note! :form/if)
           (if (has-patterns? (tr/f i :cond))
-            (if (:once (dup-info i))
+            (if (and (> (long (second (pattern-copies (tr/f i :cond)))) 1) (:once (dup-info i)))
               (once-if env ctx i)
             [(cond-form env (tr/f i :cond)
                         (fn [e] (stmt-body e ctx (tr/f i :thenpart)))
@@ -3480,8 +3522,8 @@
            (tr/is? (tr/f e :meth) :IDENT)
            (= "super" (str (tr/tree-name (tr/f e :meth))))
            (empty? (tr/f e :args))
-           (let [p (tr/start s)]
-             (or (neg? p) (>= p (count *text*)) (not= \s (.charAt ^String *text* p))))))))
+           (let [p (tr/start s) ^String text (first @*decoded*)]
+             (or (neg? p) (>= p (count *text*)) (not= \s (.charAt text (decoded-at p)))))))))
 
 (defn- param-forms
   "[params-vector env'] for method tree `md`. The parameters of a record's explicit canonical
@@ -3850,6 +3892,8 @@
         ju (when cu (hook/call-fixed! :convert/unit-info cu))]
     ;; without javac (cu nil, a read without javac, JFS111 (b)): the native tree, its text and source
     (binding [*text* (if cu (:text ju) (:text opts))
+              *decoded* (let [t (if cu (:text ju) (:text opts))] (delay (decode-text t)))
+              *solid* (let [t (if cu (:text ju) (:text opts))] (delay (solid-lengths t)))
               *full* (when (:full opts) (atom 0))
               *line-starts* (when @line-numbers (line-starts (if cu (:text ju) (:text opts))))
               tr/*end-positions* (when cu (:end-positions ju))

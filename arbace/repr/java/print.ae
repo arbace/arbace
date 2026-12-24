@@ -329,6 +329,8 @@
   (let [n (str s)]
     (cond
       (local-class-name n) (local-class-name n)
+      ;; a local class's own name with a $ in it (record D$E, java-layout-1224)
+      (and (str/includes? n "$") (= n (get (:members scope) n))) n
       (str/includes? n ".") (canonical n)
       (str/includes? n "$")
       (let [[first-seg & more] (str/split n #"\$")
@@ -1208,6 +1210,11 @@
 
 (def ^:private compound-ops
   (into {} (for [[k [op _]] binops] [k op])))
+
+(def ^:private string-literal-supers
+  "The types Java casts a string literal to directly: any other needs (T) (Object) \"s\"."
+  #{"java.lang.Object" "java.lang.CharSequence" "java.lang.Comparable" "java.io.Serializable" "java.lang.constant.Constable"
+    "java.lang.constant.ConstantDesc"})
 
 (defn- literal? [x] (or (number? x) (string? x) (char? x) (boolean? x) (nil? x)))
 
@@ -3047,8 +3054,10 @@
           (cmpops hn)
           (let [[a b] args
                 ;; a comparison's float promotion is the converter's (float-compare-operand), not a double's cast to float
-                un (fn [y] (if (and (is? y 'unchecked-float) (not= "double" (type-of env (second y)))) (second y) y))
-                [a b] (if (or (is? a 'unchecked-float) (is? b 'unchecked-float)) [(un a) (un b)] [a b])
+                ;; and only one side's: the other operand must be a float yet (l < (float) 16777217, java-layout-1224)
+                promoted? (fn [y] (and (is? y 'unchecked-float)
+                                       (or (integer? (second y)) (#{"int" "short" "byte" "char" "long"} (type-of env (second y))))))
+                [a b] (cond (promoted? a) [(second a) b] (promoted? b) [a (second b)] :else [a b])
                 p (if (#{"==" "=" "identical?"} hn) P-EQ P-REL)]
             (e p (str (ref-operand-text env hn a p) " " (cmpops hn) " " (ref-operand-text env hn b (inc p)))))
           (= hn "nil?") (e P-EQ (str (ex-text env (first args) P-EQ) " == null"))
@@ -3085,6 +3094,11 @@
           (let [a (first args)
                 t (conversions hn)]
             (cond
+              ;; a long constant's cast, or its widening past int's range: with its cast, its value alone being a long where
+              ;; nothing converts it ((int) (float) N, "" + (double) N, l / (double) N), and all its digits, for a float
+              ;; rounded through a double is rounded twice (java-layout-1224)
+              (and (= t hn) (#{"float" "double"} t) (integer? a) (<= Long/MIN_VALUE a Long/MAX_VALUE))
+              (e P-UNARY (str "(" t ") " (wrap (int-lit a true) P-UNARY)))
               ;; an int or long constant widened to float (float f = 16777217; = -1): the form holds the
               ;; integer's value, which a float literal would round (or, negative, read as a negation): the integer's own
               ;; literal, which the converter widens again as it did
@@ -3096,9 +3110,7 @@
                        (not= (double a) (Double/parseDouble (Float/toString (float (double a)))))))
               (let [n (long (double a))] (int-lit n (not (int-range? n))))
               (and (= t "float") (number? a) (= hn "float")) (e P-PRIMARY (float-literal a))
-              ;; an int or long constant widened to double ((double 1163089569715148800)): its own literal, which
-              ;; the converter widens again; (unchecked-double 77) is a cast (double) 77
-              (and (= t "double") (integer? a) (= hn "double")) (int-lit a (not (int-range? a)))
+              ;; (unchecked-double 77) is a cast (double) 77
               (and (= t "double") (integer? a)) (e P-UNARY (str "(double) " (wrap (int-lit a (not (int-range? a))) P-UNARY)))
               (and (= t "double") (number? a)) (e P-PRIMARY (double-literal a))
               ;; (long 1): only the converter's literal branches of an int ?: in a compound
@@ -3136,7 +3148,7 @@
           (let [[t v] args
                 ;; a cast javac would leave out (of a literal already of its type) goes through
                 ;; Object, as Java writes it to keep the cast's type annotations
-                v (if (and (string? v) (= "java.lang.String" (erase (:scope env) t))) (with-meta (list 'cast 'Object v) {}) v)
+                v (if (and (string? v) (not (string-literal-supers (erase (:scope env) t)))) (with-meta (list 'cast 'Object v) {}) v)
                 op (wrap (ex env v) P-UNARY)
                 op (if (and (not (prim-names (str t))) (or (str/starts-with? op "-") (str/starts-with? op "+")))
                      (str "(" op ")") op)]
@@ -3306,11 +3318,32 @@
                   (= hn "do")
                   (and (= hn "let") true))))))
 
+(defn- statement-expr?
+  "Is form `x` one Java writes as a statement: an assignment, a call, an object's creation?"
+  [env x]
+  (and (seq? x) (symbol? (head x))
+       (or (is? x 'set!) (is? x 'aset)
+           (let [hn (name (head x)) nsp (namespace (head x))]
+             (or (and nsp (not (str/starts-with? hn "-")))
+                 (and (nil? nsp) (re-matches #"\.[^-.].*|.*[^.]\." hn)))))))
+
+(defn- never-completes?
+  "Does statement form `x` always jump (a throw, a return, ... at the end of each path)?"
+  [x]
+  (and (seq? x)
+       (case (str (head x))
+         ("throw" "return" "break" "continue") true
+         ("do" "let" "locking") (never-completes? (last x))
+         ("if" "if-not") (and (= 4 (count x)) (never-completes? (nth x 2)) (never-completes? (nth x 3)))
+         false)))
+
 (defn- value-stmt
   "Expression form `x` in `ctx`."
   [env x ctx]
   (case ctx
-    :return [(str "return " (target-text env x (:ret-jt env) (:ret-tag env)) ";")]
+    :return (if (and (:value-unused env) (statement-expr? env x))
+              (value-stmt env x :stmt)
+              [(str "return " (target-text env x (:ret-jt env) (:ret-tag env)) ";")])
     :yield [(str "yield " (yield-text env x) ";")]
     (cond
       (or (literal? x) (and (symbol? x) (not (namespace x)))) []
@@ -4021,6 +4054,10 @@
   (let [[body clauses] (split-with #(not (or (is? % 'catch) (is? % 'finally))) forms)
         catches (filter #(is? % 'catch) clauses)
         fin (first (filter #(is? % 'finally) clauses))
+        env-fin env
+        ;; what the body or a catch says last is no value where the finally always throws or returns: n++;, not
+        ;; return n++; (whose type need not be the method's, java-layout-1224)
+        env (if (and (= ctx :return) fin (never-completes? (last fin))) (assoc env :value-unused true) env)
         ;; Java's try with resources and catch or finally clauses
         twr (when (and (= 1 (count body)) (is? (first body) 'with-resources)) (first body))
         [head-t body-l] (if twr
@@ -4043,7 +4080,7 @@
                                       (conj (indent hl) "}")))))
                       lines catches)]
     (if fin
-      (into (pop lines) (into ["} finally {"] (conj (indent (body-lines env (rest fin) :stmt)) "}")))
+      (into (pop lines) (into ["} finally {"] (conj (indent (body-lines env-fin (rest fin) :stmt)) "}")))
       lines)))
 
 (defn resources-text
@@ -4717,7 +4754,7 @@
             ;; :lambda, a lambda's parameter: its tag is the erasure of the type javac infers
             ;; (args-text's raw-lambda-arg-cast)
             env' (reduce (fn [env p] (add-local env p :lambda true)) (assoc (fn-env env) :ret-void void?
-                                                                :ret-jt (if-let [r (:tag pm)] (erase (:scope env) r) "java.lang.Object")
+                                                                :value-unused false :ret-jt (if-let [r (:tag pm)] (erase (:scope env) r) "java.lang.Object")
                                                                 :ret-tag (:tag pm))
                          ps)
             mods? (some #(or (:final (meta %)) (seq (annotation-items (meta %)))) ps)
@@ -4942,7 +4979,7 @@
         [ptext env'] (params-text env1 ps)
         rp (when recv (receiver-param-text env1 recv))
         ptext (if rp (str "(" rp (when (seq ps) ", ") (subs ptext 1)) ptext)
-        env' (assoc env' :recv (when recv (name recv)) :ret-jt (if rt (erase sc rt) "java.lang.Object") :ret-tag rt
+        env' (assoc env' :recv (when recv (name recv)) :value-unused false :ret-jt (if rt (erase sc rt) "java.lang.Object") :ret-tag rt
                     :throws (:throws opts))
         void? (= 'void rt)
         iface? (#{:interface :annotation} ckind)
