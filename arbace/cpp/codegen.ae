@@ -1051,10 +1051,13 @@
         ;; from the declared ones (clang's X86_64ABIInfo::computeInfo classifies the variadic arguments alike); the call's
         ;; type stays the declared prototype's
         xs (drop (count (:ps ft)) inits)
-        aplan (if (some :va-ty xs)
+        ;; (cpp-abi-2-1224, a32a's and a7ac's reviews: and a GNU complex value, classified as a fixed parameter of its type is,
+        ;; abi/classify-complex -- `f(1, c, 3, 4.0)` of a _Complex double c two doubles, as clang's; it had passed [16 x i8])
+        cx? (fn [x] (= :complex (some-> x :e :ty abi/unq :k)))
+        aplan (if (some #(or (:va-ty %) (cx? %)) xs)
                 (sig-plan (:ret ft) (concat (:ps ft) (map #(or (:va-ty %) (:ty (:e %))) xs)) (some? obj) (some? vtt))
                 plan)
-        aps (vec (concat (:ps ft) (map :va-ty xs)))
+        aps (vec (concat (:ps ft) (map #(or (:va-ty %) (when (cx? %) (:ty (:e %)))) xs)))
         vals (arg-values aps inits)
         plan* plan
         plan aplan
@@ -2200,11 +2203,12 @@
     :bitop (emit-bitop! e)
     :fmath (emit-fmath! e)
     ;; va_arg as clang's X86_64ABIInfo::EmitVAArg writes it for one INTEGER or SSE eightbyte: from the register save
-    ;; area while gp_offset <= 40 (fp_offset <= 160), else from the overflow area
+    ;; area while gp_offset <= 40 (fp_offset <= 160), else from the overflow area. (cpp-abi-2-1224, a7ac's review: a GNU complex
+    ;; refused by name, its parts in two eightbytes or one SSE one; `va_arg(ap, _Complex float)` had read the integer area)
     :va-arg (let [t (:ty e)
                   _ (when (abi/class? t) (fail :va "va_arg of a class as a scalar"))
                   sse (abi/floating? t)
-                  _ (when (or (abi/class? t) (= :ldouble (abi/bn t)) (> (long (abi/size-of t)) 8)) (fail :va "va_arg of " (pr-str t)))
+                  _ (when (or (abi/class? t) (= :ldouble (abi/bn t)) (= :complex (:k (abi/unq t))) (> (long (abi/size-of t)) 8)) (fail :va "va_arg of " (pr-str t)))
                   ap (emit-rv (:e e))
                   op (va-field! ap (if sse 1 0))
                   o (val! (list 'load 'i32 ['ptr op] :align 4))

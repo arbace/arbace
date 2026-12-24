@@ -1470,6 +1470,25 @@
 (defn- mark! [acc ^long e cls ^long end]
   (when (< e 2) (swap! acc #(-> % (update e merge-class cls) (update (+ 2 e) max end)))))
 
+(declare classify-into!)
+
+(defn- classify-sub!
+  "cpp-abi-2-1224 (a7ac's review of b91a39bce2): a member, base or element of type `t` at byte `off` merged into `acc` as clang's
+  X86_64ABIInfo::classify merges a field's classes: a class or an array classified alone first and post-merged there --
+  MEMORY in either eightbyte, or X87UP not after X87, the whole of it MEMORY; SSEUP not after SSE or SSEUP, SSE -- so that
+  `union { union { long double a; int b; } u; long p[2]; }` is MEMORY, where the outer merge had made it {i64, i64}."
+  [acc t ^long off]
+  (if (#{:arr :class} (:k (unq t)))
+    (let [sub (atom [:none :none 0 0])
+          _ (classify-into! sub t off)
+          [lo hi e0 e1] @sub]
+      (if (or (= lo :memory) (= hi :memory) (and (= hi :x87up) (not= lo :x87)))
+        (do (mark! acc 0 :memory 8) (mark! acc 1 :memory 8))
+        (let [hi (if (and (= hi :sseup) (not (#{:sse :sseup} lo))) :sse hi)]
+          (when (not= lo :none) (mark! acc 0 lo e0))
+          (when (not= hi :none) (mark! acc 1 hi e1)))))
+    (classify-into! acc t off)))
+
 (defn- classify-into!
   "Merges the classes of the object of type `t` at byte `off` into the eightbytes (`acc`, an atom of [lo hi lo-end
   hi-end])."
@@ -1477,16 +1496,16 @@
   (let [t (unq t)]
     (cond
       (= :arr (:k t))
-      (let [et (:of t) es (size-of et)] (dotimes [i (long (or (:n t) 0))] (classify-into! acc et (+ off (* i es)))))
+      (let [et (:of t) es (size-of et)] (dotimes [i (long (or (:n t) 0))] (classify-sub! acc et (+ off (* i es)))))
       (= :class (:k t))
       (let [id (:id t) c (cls id) l (layout id)]
         (when (:vptr l) (mark! acc (quot off 8) :integer (+ (rem off 8) 8)))
         (doseq [[i b] (map-indexed vector (:bases c))]
-          (classify-into! acc {:k :class :id (:cls b)} (+ off (long (nth (:bases l) i)))))
+          (classify-sub! acc {:k :class :id (:cls b)} (+ off (long (nth (:bases l) i)))))
         (doseq [[i f] (map-indexed vector (:fields c))]
           (let [bo (nth (:bitoffs l) i)]
             (cond
-              (nil? bo) (classify-into! acc (:ty f) (+ off (long (nth (:fields l) i))))
+              (nil? bo) (classify-sub! acc (:ty f) (+ off (long (nth (:fields l) i))))
               (pos? (long (:bits f)))
               (let [b0 (+ (* 8 off) (long bo)) b1 (+ b0 (long (:bits f)) -1)]
                 (doseq [e (range (quot b0 64) (inc (quot b1 64)))]
