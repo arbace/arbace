@@ -36199,6 +36199,10 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 - **A static object is a constant when every part of it has a value** (cpp-diff-6-1224, cpp-loud-1224), [basic.start.static] with [expr.const]/2: `struct B { int x = 1; int c; };` leaves c
   without one and is filled at the program's start, as g++ and clang++ do, where it had been a constant; one whose constructor sets nothing is zeros (`partly-set-objects.cpp`).
   `~0ul` and `!0` in one are constants. A static data member is initialized in the place of its definition, not of its class (`static-member-order.cpp`).
+- **A reference of static storage is constant-initialized** (cpp-loud-1224), [basic.start.static]/2 with [expr.const]/4, when it is bound to a static object, a part of one, a function, what a
+  constexpr pointer or another such reference names (`static-references.cpp`), or a temporary with a constant value, static too (`static-reference-temporaries.cpp`): `extern int &r; int e = r;
+  int &r = m;` had read through null. A temporary with a destructor, or converted to its base, and a function's static bound to another static of a function are filled where they stand, the latter
+  behind its guard. A template argument reads a constexpr object through such a reference, `il<sr.z>` (`reference-arguments.cpp`), a scalar not.
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
   argument in parentheses in the texts that its readers evaluate. After `so.z`, `sp->z`, `ar[1]`, `'x'`, `true` too, and in `il<(int)a < 9>` (cpp-loud-1224,
   `less-than-operands.cpp`).
@@ -36221,7 +36225,7 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   with a reference member has a deleted assignment operator, a reference to a function's too (`function-references.cpp`).
 
 Limits, each refused by name: a virtual call in a demanded constant; a member template of such a partial specialization defined outside; a template argument of class type that
-holds a union, a pointer to a function or to a member, or no constant; one that reads through a constexpr reference, `il<sr.z>` of `constexpr const S &sr = so;`; one of a 16-bit or 128-bit floating type; a partial specialization `U<T[N]>` of an array of unknown
+holds a union, a pointer to a function or to a member, or no constant; one that reads a scalar through a reference, `il<cr>` of `const int &cr = ci;`; one of a 16-bit or 128-bit floating type; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.

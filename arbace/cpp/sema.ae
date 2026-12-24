@@ -4771,8 +4771,9 @@
                :linkage (if (linkage-c? home) :c :cpp)
                ;; (queue 351: `extern` with an initializer is a definition, [basic.def]/2: hashtable-aux.cc's `extern const
                ;; unsigned long __prime_list[] = {...}`, external though const, [basic.link]/3)
-               :defined (not (or (= st :member-static) (and (= "extern" (:storageClass n)) (not init))))
-               :extern (and (= "extern" (:storageClass n)) (not init))
+               ;; (cpp-loud-1224, the code generator: `extern "C" int x;`, a declaration, [dcl.link]/7)
+               :defined (not (or (= st :member-static) (and (or (= "extern" (:storageClass n)) (and (:lnk-extern scope) (not (checking?)))) (not init))))
+               :extern (and (or (= "extern" (:storageClass n)) (and (:lnk-extern scope) (not (checking?)))) (not init))
                ;; (cpp-rt-own3: an inline const variable is not internal, [basic.link]/3.2: <ranges>' customization point objects,
                ;; `inline constexpr __access::_Data data{};`, linkonce_odr as clang writes them, print.cc's _ZNSt6ranges4_Cpo4dataE)
                :internal-l (boolean (and (= st :global) (not (:cls home)) (or (= "static" (:storageClass n)) (and cq (not (:extern n)) (not= "extern" (:storageClass n)) (not (:inline n)))) (not (:internal home))))
@@ -4868,7 +4869,7 @@
             (swap! *vars* update id assoc :linkage (:linkage pv) :internal false :internal-l false))
           ;; (cpp-diff-6-1224, the code generator: `extern const int c;` and then `const int c = 4;`, one variable, whose value a constant
           ;; expression reads: the first one's entry names the second, var-def)
-          (when (and (not (checking?)) init (:extern pv) (:c (:ty pv)) (not (:init pv))) (upd-var! old assoc :redef id)))
+          (when (and (not (checking?)) init (:extern pv) (or (:c (:ty pv)) (abi/ref? (:ty pv))) (not (:init pv))) (upd-var! old assoc :redef id)))
         ;; (fault-classes-1223: its alignment, or its earlier declaration's)
         (when-let [a (or (var-attr-align home n) (when old (:align (var* old))))] (swap! *vars* update id assoc :align a))
         (enter! home (:name n) {:e :var :id id :pos (:pos v)})
@@ -6162,7 +6163,7 @@
                         (.put ^java.util.HashMap (:names s) " inline" [])
                         (let [^java.util.ArrayList us (:usings scope)] (when-not (some #(identical? % s) us) (.add us s))))
                       (doseq [k (kids n)] (declare-node! s k)))
-    "LinkageSpecDecl" (let [s (assoc scope :extern-c (= "C" (:language n)))] (doseq [k (kids n)] (declare-node! s k)))
+    "LinkageSpecDecl" (let [s (assoc scope :extern-c (= "C" (:language n)) :lnk-extern (not (:hasBraces n)))] (doseq [k (kids n)] (declare-node! s k)))
     ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl") (let [r (declare-fn! scope n)] (cx-default-args! scope n) r)
     "VarDecl" (if-let [f (fn-road-node scope n (in-specialization? scope))]
                 ;; (cpp-decltype-function-1224: a function's declaration by its type alone, `decltype(pf) u1;`)
@@ -8109,7 +8110,7 @@
   (when (and (checking?) (not *ce-in-call*) (not *ce-fold*))
     (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/top (some-> *ce-pos* deref)}))))
 
-(declare ce-discard ce-loop-limit! ce-undefined? ce-lv ce-const-object ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
+(declare ce-ref-target ce-discard ce-loop-limit! ce-undefined? ce-lv ce-const-object ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
 
 (def ^:dynamic *ce-analyzing*
   "h-cpp-read: the functions whose bodies a constant evaluation is analyzing (their ids), so that a call of one from within
@@ -8458,6 +8459,10 @@
                  ;; left is evaluated: `return assert(v), v;`, cpp0x/constexpr-ice16.C; the code generator's folds unchanged)
                  (and (= :comma (:op x)) (or (checking?) *ce-manifest*)) ; (cpp-loud-1224: where a constant is demanded)
                  (ce-get (ce-lv x env))
+                 ;; (cpp-loud-1224, the code generator: a reference is usable in constant expressions by its constant initializer, [expr.const]/4: `il<sr.z>` of
+                 ;; `constexpr const S &sr = so;`)
+                 (and (= :var (:op x)) (:raw x) (abi/ref? (:ty x)) (not (checking?)) *ce-manifest* (not *ce-gaddr*) (nil? (get env (:id x))) (ce-ref-target (:id x)))
+                 (ce-ref-target (:id x))
                  ;; (cpp-rt-own3: since C++23 a reference variable outside the evaluation refers to an unknown object, P2280R4,
                  ;; *ce-unknown*'s: the code generator's alone)
                  (and (= :var (:op x)) (:raw x) (abi/ref? (:ty x)) (not (checking?)) (>= (long *cxx-year*) 23)
@@ -9431,6 +9436,16 @@
           (when *ce-const* (swap! *ce-const* conj c))
           c)))))
 
+(defn- ce-ref-target
+  "cpp-loud-1224 (the code generator): the location of the constexpr object that the reference variable `id` of static storage is bound to, or nil."
+  [id]
+  (let [v (var-def (var* id)) id (:id v)]
+    (when (and (#{:global :member-static :static-local} (:storage v)) (not (contains? *vci-active* id)))
+      (binding [*vci-active* (conj *vci-active* id)]
+        (let [i (or (:sinit v) (:ginit v) (when (and (or (:init v) (:init-node v)) (not= :static-local (:storage v))) (global-init id)))]
+          (when (and (= :bind (:i i)) (map? (:e i)))
+            (try (let [l (ce-lv (:e i) {})] (when (::shared (meta (::cell l))) l)) (catch arbace.lang.ExceptionInfo _ nil))))))))
+
 (defn- ce-lv
   "CP378 (a): the location of the glvalue `e` (a local, a member, a base subobject, an object through a pointer or a
   reference, a temporary)."
@@ -10074,6 +10089,23 @@
        (catch arbace.lang.ExceptionInfo x (when-not (or (:codegen/not-constant (ex-data x)) (:codegen/refused (ex-data x))) (throw x)) nil)
        (catch RuntimeException x (if @ga nil (throw x))))))
 
+(declare static-address)
+
+(defn- static-reference
+  "cpp-loud-1224: static-address of what the variable `r` of static storage holds, [expr.const]/4: the object that a reference is bound to, or
+  the value of a constexpr pointer; nil for any other."
+  [r]
+  (when (= :var (:op r))
+    (let [v (var-def (var* (:id r))) t (abi/unq (:ty v))]
+      (when (and (if (abi/ref? t) (:raw r) (and (abi/ptr? t) (or (:constexpr v) (:cg-constexpr v))))
+                 (#{:global :member-static :static-local} (:storage v)) (not (contains? *vci-active* (:id v))))
+        (binding [*vci-active* (conj *vci-active* (:id v))]
+          (let [i (or (:ginit v) (:sinit v))]
+            (case (:i i)
+              :bind (when (abi/ref? t) (static-address {:op :addr :e (:e i) :ty (abi/ptr (abi/unq (:to t))) :cat :pr}))
+              :expr (when (abi/ptr? t) (static-address (:e i)))
+              nil)))))))
+
 (defn static-address
   "cpp-diff-3-1223 (the code generator): the constant pointer value of the expression `x`: [:null], [:var id offset] or [:fn id], nil
   for none the evaluator gives."
@@ -10087,10 +10119,16 @@
                 (when (and (= :var k) (integer? n)) [k id ((if (= "-" (:o x)) - +) (long off) (* (long n) (abi/size-of (:to (abi/unq (:ty x))))))]))
       (let [ga (atom false)
             ;; (an element of a static array, the address its subscript computes)
-            el (when (= :addr (:op x)) (case (:op (:e x)) :deref (static-address (:e (:e x)))
+            el (if (= :load (:op x)) (static-reference (:e x))
+                 (when (= :addr (:op x)) (case (:op (:e x)) :deref (static-address (:e (:e x)))
+                                                          ;; (cpp-loud-1224: `(0, k)`, `true ? k : g`, `(int &)k`, a base part)
+                                                          :comma (when (ce-try (:l (:e x))) (static-address (assoc x :e (:r (:e x)))))
+                                                          :cond (when-let [c (:v (ce-try (:c (:e x))))] (static-address (assoc x :e (if (zero? (long c)) (:else (:e x)) (:then (:e x))))))
+                                                          :reinterpret-lv (static-address (assoc x :e (:e (:e x))))
+                                                          :str nil
                                                           :field (let [o (:obj (:e x)) a (when (= :deref (:op o)) (static-address (:e o)))]
                                                                    (when (= :var (first a)) (update a 2 + (long (abi/field-offset (:id (abi/unq (:ty o))) (:i (:e x)))))))
-                                                          nil))
+                                                          nil)))
             v (try (binding [*ce-steps* (atom 0) *ce-const* (atom #{}) *ce-pos* (atom nil) *ce-dead* (atom #{}) *ce-temps* (atom []) *ce-manifest* true
                              *ce-gaddr* ga *ce-unknown* (atom {})]
                      (ce-eval x {}))
