@@ -58,7 +58,6 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
 | `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
-| a 32-bit parameter of a function called through a pointer of another type | **unchecked**: keeps the caller's 64 bits | c/SPEC §13.2 | test/c/call-types/r4a.c, `r4.limit` | asked |
 | other undefined behaviour: uninitialized objects, bounds, races, `i++ + i++` | **unchecked**: ci's memory decides; the checked mode reports bad addresses | c/SPEC §13.2 | class `ub` | batch 12-22 |
 | arithmetic of two NaN constants | other: the default NaN, gcc gives the first operand's payload | §61 | none | built |
 
@@ -237,7 +236,6 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | inline and module assembly, scalable vectors, `ifunc`, an alias of a variable, operand bundles with a meaning, prefix data | refused by class | §13.9, §57 | test/core/kernel/llvm-bundle.ll and kin | batch 12-22, built |
 | LLVM, both | another target's `va_list`; pointers or indexes that are not 64 bits; a triple other than x86_64 with no data layout | refused `target`, `datalayout` | §57 | test/core/kernel/llvm-real-refused, `llvm-as270-gep.ll` | built |
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |
-| LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
 | direct | `callbr`, x86_fp80 vectors and subnormals, some vector constants and integers over 64 bits | refused by class; take the composed road | §13.9, §59 | none | built |
 
@@ -307,5 +305,5 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
 - §44.10 against §44.9 and §44.11, on threads: corrected, above.
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
-- The journal's batch confirmations against five rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
+- The journal's batch confirmations against four rows marked "asked" (`-ftrapv`, the packed volatile, the
   uncaught exception, x86's order): the batch covers them by its words, and no one put them to the user singly. Open.
