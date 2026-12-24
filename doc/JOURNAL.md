@@ -3230,3 +3230,186 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Cured:** the planner asks each digest once (254 s to 144 s on the same load), plan.tsv, plan/ and rotation/ byte for byte the same; the three fake traces run no suite (0.4 s together): the one without `-f` runs a directory of one test, the same verdict, and its comment says that it would be refused with `-f` too; audited-test-test's strace stops on its own calls alone (`--seccomp-bpf`: 2 min 20 s, 14 min before).
 - **Why now:** the tests grew from 59 to 111 and the steps from 315 to 454 this week.
 - **Checked:** plan-logic, plan-store, rotation (73 rows), rotation-controls, audited-test-test and the three fakes. **Not run whole:** gate-tests-test, whose run through a symlink is still one whole suite. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:35 UTC: The floating exceptions of a program that asks for them (fp-flags-1224)
+
+- Before, `1.0 / 3` left `fetestexcept(FE_INEXACT)` 0 on every road but the executable's, in silence. Now the link marks a program that names `fetestexcept`, `fegetexceptflag`, `fegetenv` or `feholdexcept` (`(fpflags)`), and its float and double operations raise what x86-64's raise on ci, the evaluator, the passes, the image, the executable, `--aot` by both routes and LLVM IR; musl's too.
+- An image takes the processor's flags, by one stub at its entry; the others compute them (go/arbace/crt/fpflags.ae).
+- A thread's flags are its own; a signal handler starts from none, and the interrupted code has its own back.
+- A constant's conversion or comparison raises nothing, as gcc 15.2 folds it, FENV_ACCESS on or off.
+- A program that never asks keeps its text and its image byte for byte on both processors, and its speed (arm64: 3e7 turns in 0.92 s against 0.91 s).
+- Refused by name: cgo's Go and c2r's Rust, whose own arithmetic keeps no flag.
+- arm64 finds tininess before rounding: an image or an executable raises FE_UNDERFLOW too where a result rounds up to the least normal number, three digests of 92 (d2f, d*, f*; test/core/fpflags/ops.arm64). Other limits: doc/core/SPEC.md §12.
+- Judge: `bin/core-kernel fp-flags`, a weekly step, against gcc's lines: 30 of 30 on amd64 (1508 s under load) and arm64 (529 s) at 045087575a; after the last merge its main rows on amd64. Both mach-flat tables, the native sample's yield group: 0 failed.
+- Alternatives left: flags kept by every program (a cost for those that never ask); a clear and a read at each exit of an image.
+- **Read by non-authors:** crt, ci and the evaluator on amd64 (found the flags leaking across handlers and threads; its patch is in), the images on arm64, the two last commits by the main session. **Not run:** the weekly step whole on the landed tree, cgo-sample, c2r-sample, native-exe-sample, flat-sample, the native sample's spin and known groups: the final proofs'. A library call of a constant, `sqrt(2.0)`, still raises where gcc folds it: named in the SPEC. Built as recommended, not ruled by the user.
+- The dialect `unit` is at version 21 (`unit.fp-flags`); the landing's check found it unraised.
+
+## 2026-12-24 06:35 UTC: The lifting of machine code read for silent defaults: 14 found, 14 cured (mach-silent-1224)
+
+- **Silently wrong on main, a wrong value:** on amd64 an address of EIZ alone, and BT, BTS, BTR, BTC of a register in memory under 67, were not cut to 32 bits; on arm64 UQSUB and UQXTN of 16-bit elements left QC as it was, which MRS FPSR reads; ADD and SUB of an immediate with a reserved shift were taken for a shift by 24 or 36.
+- **Taken for an instruction:** 66 beside REX.W on MOVHLPS, MOVLHPS, MOVNTI, LDMXCSR, STMXCSR and the three fences (this processor: SIGILL; llvm-mc takes them), and a REX before REX2.
+- **ELF and relocations:** x32, ILP32 and rv32 objects were read as 64-bit ones and SHT_REL's addends as 0: refused by name now, by the linker and the lifting. arm64's MOVW_UABS_G0 to G2 and TLSLE_LDST* were cut without a word; a weak symbol nobody defines was address 0 relative to the place, and is ld.lld's answer now.
+- **The kernel's boundary:** a system call's number is 32 bits on amd64 and arm64, rt_sigaction's signal an int; a static-pie, a file with PT_INTERP, an ELF32 or another machine's is refused by name.
+- **WebAssembly:** memory.atomic.wait with an equal value and a timeout below 0 answered 2, timed out; it traps, "endless wait with no other thread". wai's is managed-silent's.
+- **Also:** a meaning table's key that nothing reads was dropped; it is refused.
+- **Compared, no difference but those above:** 26,639 riscv64 words and 68,318 arm64 words beside llvm-mc 23.1.5; 13,488 random amd64 strings beside this processor (AMD EPYC 7763) in registers, flags, xmm, memory and PC.
+- **Read by a non-author:** 85 link forms beside ld.lld and 3,332 BT cases beside this processor. It found my SHT_REL refusal too wide (clang's objects with a profile) and ADRP of a hidden weak symbol wrong by my cure; both cured, with MOVW_PREL of a weak symbol, wrong on main too.
+- **New, by hand:** `bin/core-kernel asm-words`, random amd64 instructions beside this processor, a planted wrong meaning as its control (Python and the host's gcc).
+- **Rows:** 58 in asm-sample, 38 of the first 51 fail on main 14f023bbbb; two programs (mach-amd64-number-high, mach-arm64-number-high) with a mutant each for the number and the signal; six commands and the mutant wait-ends in wasm-flat-atomics.wast.
+- **Judged by a manual's text alone:** QC, REX before REX2, TLSLE_LDST*'s range (our own words: ld.lld 23 has no such type).
+- **Not run:** anything on an arm64 processor; asm-flat-amd64, the two meaning judges and wasm-flat --controls whole; the link corpora.
+- **Left for the final proofs:** the lifted amd64 and arm64 programs and the flat route's WebAssembly units lowered again; arm64's native-floor line of wasm-flat-atomics.wast, the old one until renewed there.
+- **The gate:** core-asm-sample's inputs lacked asm/arm64/table.edn, which it reads: added (a declaration alone). Read by the main session after the last cures; built as recommended, not ruled by the user.
+
+## 2026-12-24 06:40 UTC: C++: an empty virtual base past the data counts as its place and its own size (cpp-layout-left-a-1224)
+
+- **Silently wrong on main:** the size and the data size of a class whose virtual base is empty and stands past its data. The layout (arbace/cpp's abi.ae, `vfloor`) counted the base's place without its own size; g++'s rule is place plus size (0 or 1). clang++ 23 differs there and is named in SPEC §51; Arbace follows g++, the reference.
+- **Judged:** vbase-tail.cpp's classes by g++ 15.2's numbers, five lines of which fail before the cure. A non-author then compared 40 more classes in eight places each, 728 values of sizeof, alignof and offsetof (an empty virtual base reached twice, aligned empty bases, tails reused, packed ones): all as g++'s, where main had 118 wrong.
+- **Taken out of the branch:** the refusal of references bound to packed fields. It refused 16 right programs, since it walked the syntax and guessed types and scopes; it is being built where a reference binds instead (cpp-packed-ref-1224).
+- **Checked:** the compile check of abi.ae's namespace, 0 failed; the static-asserts selftest. **Not run:** the C++ record, the headers, the runtime: the final proofs'. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:42 UTC: The Rust front refuses or answers where it went on without knowing (rust-silent-1224)
+
+- Read: every place of arbace/rust/front/ and the lowering that met something unknown and went on with a default: 59, of them 15 silent wrong answers (the review found one more, the union's), 3 throws, 22 defaults to refuse, 14 harmless, 5 impossible.
+- Cured, each held to the pinned rustc 1.99.1 (its executable's output or its MIR) and to a planted fault: destructors not run (negative discriminants), a one-field constant read past its global, a private field taken through Deref, `repr` in hex or given twice, a packed struct's drops, captures and derives, a union's `repr(align)`, an own `size_of` in a length, bounds nested past 8, closures under a supertrait of Fn, C strings past U+FFFF, `b'7'` in a length.
+- Refused, or stopped with the reason named: a drop whose glue has no symbol (it was left out), a body with a type nobody could tell, two allocations of one 32-bit hash, a callee without a signature, a search given up (no program is known to reach the last two).
+- With them, what the reading of rust-refuse-2-1223 left: E0793 of a field, E0588 at any depth, E0370 of usize, E0053 of `unsafe`, E0004 of usize's ends and behind a reference (test/rust/front/dup/silent.rs).
+- Left: W15 and T3 are rust-front-diff-4-1224's; the review's list is in doc/rust/FRONTEND-SURVEY.md's last section.
+- Checked: the compile check of the 12 changed front namespaces, 0 failed; the K2 probes b140 to b149 with their planted faults, 21 of 21 as they must be; std-rows 366 of 366 bodies and 31 of 31 planted faults, dup-check 838 of 839 (the one failure is main's own, t15_macro_in_macro_arg.rs), both at 3fb9f16e8c: after it one change was made outside the tests, the reason given when an instance has no body. Not run: the Rust corpora, the front's essential run (the final proofs').
+- Read by a non-author. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:48 UTC: Builds replaced whole, and read only whole (flat-build-atomic-1224)
+
+- **The fault:** a build that writes its executable in place, or a tree that is removed and printed again, is seen half made by another step that reads it at that moment.
+- **bin/lib/atomic-build.bash:** a builder takes its lock, builds to a private name and moves it into place by one rename, its key removed before and written after; a reader takes the same lock shared for the length of its copy, and says by name when it can't have it in 30 minutes; the private files of dead builds are swept. flat-build, gocmp and the JavaScript shims' and web scenes' builds use it.
+- **Readers under the lock:** the six of `.tmp/ci/go` outside every build key (rsi, ci, cppi, repr-cpp's ppref, repr-mlir's runner, bin/llvmi) and the three of `.tmp/core-flat/go` (the seal's identity, flat-diff's shards and its pack). Each fails on a failed copy.
+- **GOTMPDIR**, when unset, is the checkout's `.tmp/tmp`: Go moves its link onto the output by a rename only from the same file system, and copies under the final name otherwise.
+- **Control:** test/gate/atomic-build-test.bash, 11 rows, with mutants that build in place, take no lock, sweep a live build's file or take any suffix for a process id: each caught.
+- **Left:** pyi-clib reads `.tmp/ci/go` without the lock: it hashes itself into every C library's key (after the goal).
+- **Cost:** bin/lib/tmpdir.bash is in the library base, so every step keyed by it runs again once; the evening's other landings move those keys anyway.
+- **Checked:** the control, root-guard-test (154 checks), one scoped run through each of the three readers. Read by a non-author, whose three findings are cured in the last commit. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:48 UTC: heavy-lock refuses an option it has not, and a plan does each lookup once (heavy-lock-dash-1224, gate-plan-2-1224)
+
+- **bin/heavy-lock:** `--help` and `--status` were each queued as a command of 24 GiB. A first argument that begins with `-`, but for `--queue`, is refused by name, status 2, before a ticket is written; `-h` and `--help` print the usage. Rows in test/gate/heavy-lock-test.bash (case 18), which show that no ticket, queue or lock file is made.
+- **test/gate/plan.ae:** most :inputs patterns are literal names, and each was a scan of the whole checkout; they are looked up in the paths' set now. A record's ids and a corpora file's subset, asked for half a dozen times in one plan, are kept as long as the file's time and length are the same. A digest's hex digits come from one number instead of 32 formats. A `--full` plan: 130 s to 87 s, byte for byte the same (after gate-tests-time-1224's 254 s to 144 s under more load).
+- **Checked:** heavy-lock-test, plan-logic, the plan's outputs compared. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:51 UTC: C++: members that differ in their requires-clauses alone, who asks for an access, an expansion inside another (cpp-diff-4-1224)
+
+- **Silently wrong on main, right now:** `int m() requires C<T>` beside `int m()` in a class template were one function; now two, the more constrained called, their names clang 23's.
+- A definition outside the class whose requires-clause is not satisfied gave its body to the unconstrained member: `Out<char>().m()` was 13, g++ 11; also when spelled otherwise, `requires n::C<T>`.
+- `il<(N + il<N...>::s)...>`: the inner `N...` was one element; now the whole pack. A pattern's packs are not those of the expansions and folds inside it.
+- Asked by a concept or a variable template, true for a private member of a class with a friend function, an enumerator, static member or member type through a private base, a private operator new or destructor, `delete` of a `void *`.
+- `new T` with T = X[2] called X's operator new, not operator new[], and gave a pointer to the array.
+- **g++ 15.2 and the text differ** in a requirement on five forms, each a line of SPEC §51; Arbace follows the text and clang++ there. Outside a requirement what g++ builds is built (the sample new-undeletable).
+- **Still wrong, silent, main the same:** `R C::*` and `R (C::*)(X...)` as a type parameter's pattern; `R(X...) noexcept`, taken for `int(int)` too; a requirement in a closure's or a local class's body, which says yes to any private member; one in a default argument, which says no to the class's own.
+- **Beside cpp-concepts-table-1223,** which cured the constrained member against the unconstrained one too: this branch's rule is kept, it orders two constrained ones as well.
+- **Left for cpp-diff-5:** those, then the refusals: `k(w<A, T>...)`, `std::variant<int, std::string> v("yy")`, `Q<int>::f<7l>`, folds in template arguments, `il<(N >> 1)...>`.
+- **Read by a non-author:** it found one right answer of main that the branch had lost, silently: a friend's body made for a variable's initializer was refused its class's members. Cured at 41ddee8c5f with a sample; two more of its finds, main's too, cured with it.
+- **Run at 41ddee8c5f:** the compile check of sema and template, 0 failed; the digests of 207 samples (205 unmoved, two refused by name as `refusals.edn` has them); concepts-diag, 27 cases, 0 not behaving. The eight new samples print what g++ prints.
+- **Not run:** ci, the evaluator and native on the new samples; the C++ corpora and dg lists; core-kept; arm64.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:55 UTC: arm64's meaning table held to the processor, word by word (mach-arm64-hw-1224)
+
+- **What it is:** `bin/core-kernel asm-words` on an arm64 host (test/core/diff/words-arm64.ae, with no compiler and no Python): random words of the table's rows, one or a pair at a time, run by the processor and by the meaning table from the same state; registers, flags, the saturation flag and memory compared.
+- **What it found:** two batches of 3,000 lines met each of the 762 records that have a row; 2,365 and 2,416 lines compared, no difference in a meaning. One fault of ours: an address within its width of 2^63 threw Java's overflow in the table's evaluator; it wraps now as the processor's does, four runs in mach-meaning-forms.edn.
+- **Known gap, named in SPEC §46.10:** twelve saturating forms (SQADD to UQRSHRN) have no row, UQSUB and UQXTN none but of 16-bit elements: a branch of its own (mach-arm64-sat-1224). FPCR's controls other than the rounding mode stay a trap by name.
+- **Step:** asm-words-arm64, full tier, on an arm64 host alone (absent on this one): the fixed seed, 400 lines and two controls, the saturation flag cleared and an ADD made a subtraction, each found; 16 s, 1.0 GiB.
+- **Checked:** the verb on the merge of main; audited-test, crops-test, costs-test. The table's change and the step read by the main session; the harness by its author alone. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:04 UTC: One run at a time in a work directory (workdir-lock-1224)
+
+- Two runs sharing a work directory broke each other silently: the second removed what the first was writing.
+- wasm-diff's lock is now a helper, `bin/lib/core/workdir-lock.bash` (`wl_hold`, flock beside the directory); seventeen verbs hold it, a second run fails by name with the holder's PID.
+- A child of the holder passes (`WL_HELD`); a holder killed by SIGKILL blocks only while a child that inherited its descriptor lives.
+- A judge, `bin/lib/core/workdir-lock-check`, fails a new unheld removal of a fixed work directory; 79 removals in 39 scripts are frozen, a list that only shrinks.
+- Controls: `test/gate/workdir-lock-test.bash` (13 lines, seconds), in gate-tests.
+- Read by a non-author. Run on amd64: the test, the judge on the tree merged with main, core-cures-test (242), and c-diff, cpp-diff, go-diff, asm-flat-diff, java-diff with one seed each, asm-flat-real to its refusal after the hold.
+- Not run: wasm-flat, wasm-run, llvm-composed, llvm-diff, llvm-native, llvm-rust, flat-diff, passes-diff, class-diff, wasm-diff, c-real with the hold; arm64 by this reader.
+- Closed after the reading: passes-diff holds before `--judge-check`; c-diff and cpp-diff hold their controls' directory before writing its log; wasm-diff's flat route holds `$work/wasm-flat` until it has copied the rows; the helper is among the :inputs of the eleven steps whose verbs source it; fp-flags and asm-words, new on main, hold theirs, asm-words on arm64 too (24 held).
+- No order makes a hold and a build's lock (flat-build-atomic) wait on each other: `wl_hold` never waits (flock -n, refused by name); only `ab_lock` and `ab_read` wait.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:04 UTC: Two small silent defaults: musl's key, the OCaml spec's examples (musl-key-1224, repr-ocaml-extract-1224)
+
+- **`bin/ci musl key`** in a checkout where musl isn't configured left out the two generated headers and printed a key that no store will ever hold; the Mac took it for a new key of main, and musl was nearly read again, which takes hours. It prepares first now, its words on stderr; case 7 of test/c/musl-lock-test.bash.
+- **`bin/repr-ocaml roundtrip --spec`** (oracle tier) went on with whatever a failed extract of the spec's examples had left. The extract is a function of its own now, which names its failure or a count under the floor; `spec-check` uses the same.
+- **Checked:** musl-lock-test. The two changes read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:17 UTC: Steps that said "not run" and still passed (skips-1224)
+
+- **Read:** all 454 steps of the gate, each command, summary and host, and the scripts they call. None passes in silence; 11 said that something wasn't run and counted as passed all the same; 8 are right by design.
+- **A step this processor can't run is absent, not passed:** core-asm-amd64-meaning, core-asm-arm64-meaning and core-asm-flat-arm64 name their processor in :hosts instead of a `uname` case that printed "not run" and ended 0. The gate's last line counts them, ", K absent here (not run)"; no status and no kept pass changes.
+- **Six programs judged nowhere:** native-exe-sample's arm64 programs that a64i can't run (signals, threads, atomics, stacks) were left out on every host of the gate. A weekly step of an arm64 host, core-native-exe-arm64, runs them. Three of the six and the mutant have passed there; the other three ran out of memory under a 4 GiB limit and are owed to that step (6 GiB).
+- **An empty selection fails by name:** js-run's units made at run time, repr-rust's behaviour, code and interface levels. haskell-run-sample fetches the pinned testsuite as `bin/hsi check` does, where it had left the testsuite's programs out.
+- **Counted, left as it is:** the words of an amd64 host's stage 0 in asm-arm64-decode, the audited run's three steps that say what they put off.
+- **Second pass:** 264 `|| true` and 56 guarded globs in the judges' scripts: the 15 that make a verdict all fail by name when it's missing; one glob took zero for a pass (js-run's, cured).
+- **Checked:** the plans of the three tiers, audited-test, crops-test, costs-test, arm64-host-test, each cure's control failing before it. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:17 UTC: arm64's native floor of the atomics' script (core-arm64-lines-1224)
+
+- mach-silent-1224 gave wasm-flat-atomics.wast seven more entries (a wait nobody can end) and renewed amd64's line; arm64's waited for an arm64 host. One run of `bin/core-kernel wasm-flat --controls` there: 276 verdicts each by the evaluator and natively, as recorded; the line goes from 558 native, 28 entered, 129 steps to 565, 35 and 163, amd64's numbers, by name with --rise. The other eight lines held, and every planted fault. wrap-64 fails its five named rows on arm64 as on amd64.
+- Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:23 UTC: LLVM modules read by x86-64's data layout whatever they said (llvm-silent-1224, llvm-composed-layout-1224)
+
+- **The data layout is read whole, on both roads** (the direct emission and the composed lowering): a specification lower didn't know was skipped, so a big-endian module, an aggregate's alignment, a symbolic address space and all but the first `target datalayout` ran by x86-64's layout and printed wrong values (1, 1, 1 and 8 where the pinned opt folds 0, 8, 0 and 4). Such a module is refused now, each refusal with its reason; a layout that changes nothing for the module is taken.
+- **A module without a data layout** runs by the host's, as lli's JIT does; one whose triple isn't x86_64's is refused by name.
+- **Address spaces on the composed road:** one whose pointers or indices aren't 64 bits wide was refused by the direct road alone; the composed one computed at 64 bits (4294967301 where llubi 23.1.5 gives 5). One function, space-differs, asks for both.
+- **Also silent before:** a variadic argument marked signext was zero-extended (`%d` of an i8 -1 printed 255); prefix and prologue data were dropped; an operand bundle that changes the call (kcfi, ptrauth, clang.arc.attachedcall, …) was ignored; a shuffle lane given in hex was taken as 0. The first is cured, hex integers are read, the others are refused by name.
+- **Read by non-authors on the Mac:** the first five commits by one, the last by another, who swept space-differs over the 123 in-tree modules with a data layout and 20 of rustc's: none of clang's own that names no such address space is refused, 10 are, as they should be, one of rustc's failed to read for another reason.
+- **Checked there:** `llvm-direct --only` with all its fixtures, 244 ok, none failing, at 61572c13c9; the last commit's fixtures, controls and words on both roads. The corpora whole are owed to the final proofs. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:26 UTC: A Haskell module with errors makes no program; OCaml has one empty array (managed-left-1224)
+
+- **Haskell, silent before:** `import Text.Read (readMaybe)` names a module the recorded interfaces lack. The renamer counted the missing interface and nobody printed it, tostg wrote the unknown name as the literal 0, and managed-diff ran the program. Every error of the renamer stops the module by name now (an ambiguous name took the first of two before), a module with a type error or with something tostg has no rule for gives no STG, and managed-diff takes only what the front end calls ok (doc/haskell/FRONTEND-SURVEY.md, the last section).
+- **The reader's finding:** the first version refused legal programs, since a definition's name was looked up as a use, so that `lookup x = x` was ambiguous with Prelude's. Declared names are looked up in the module itself now (definitions, signatures, fixities, pragmas, fields; an instance's in its class), and a typed hole is an expression's variable alone. 53 small modules were given to GHC 9.14.1 too: agreement but for five, each named in the survey (three illegal ones taken, two legal ones refused by name).
+- `bin/hsi check` wasn't exposed to the literal 0, only to the ambiguous name: it scans the imports and runs only programs whose line says ok. All 65 committed programs of the front end's samples are taken.
+- **Open:** 128 of base's 241 modules have no recorded interface, and only GHC can record them: a question for the user.
+- **OCaml:** `[||] == [||]` was false where ocamlc 5.5.0 says true. Every empty array is Atom(0) now, in oi (and so in the core) and in the crop's Java runtime, where three primitives were checked by hand and no program was run.
+- **Checked:** managed-diff's host rows and judge-test, `bin/oi test`, the compile check (972 classes, 0 failed). Owed to the final proofs: run-check with its new row OwnNames.hs (its answer GHC's), `bin/hsi check --front native`, OCaml's corpora on both levels. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:37 UTC: An assignment's place and value in gcc's order, on every road (c-assign-order-1224, c2r-assign-order-1224)
+
+- **Why:** C leaves open whether an assignment's place or its value comes first; the user's ruling is gcc's order. ci took the place first, cgo too, and Rust evaluates the right side first and a place's index after it, so `a[f ()] = g` and `a[f ()] += g` stored another value than gcc's program, silently.
+- **The rule, measured** on some 350 forms with gcc 15.2, -O0 and -O2 alike: all of the value first, then the place, but a call's own turn is after the place (its callee and arguments, right to left, before it), and so is a plain read's, an inner assignment's object is read again, a comma's last part counts, and a compound assignment of a value without an effect reads it after the place (doc/c/SPEC.md §13.3, with the named limits).
+- **One rule, asked by all:** ci's builder decides (arbace/c/build.ae); the raised unit carries it as `:c.order` and `:c.hold`; cgo and c2r follow the marks, and refuse by name what they can't hold.
+- **Found on the way:** a bit-field assigned to another place had its declared type, not its width's; cgo dropped the effects in an unused compound literal's nested list.
+- **Checked:** ci-run/assign-order.c, assign-order-types.c and place-order.c equal gcc's lines on ci, compiled, by cgo and (assign-order.c, place-order.c) by c2r; 18 mutants of the rule caught; 10 of musl's 1,329 sources change their unit. Read by the author of the other half; c2r's half by the main session. Whole ci-run, cgo's and c2r's samples whole and arm64 are owed to the final proofs. Built as recommended under the user's ruling.
+
+## 2026-12-24 07:37 UTC: The C printers' silent defaults (c2r-silent-1224)
+
+- **What was read:** cgo.ae, c2r.ae and their parts of cstruct.ae and cfacts.ae, for every default taken in silence; each suspicion a small C program on ci, cgo and c2r against gcc 15.2 (reports/c2r-silent-1224.md, outside git).
+- **Cured, wrong before without a word:** cgo dropped the effect of a value in a void `?:`; cgo and c2r wrote four bytes for `__atomic_clear` of an int; ci, the checker's fold and cgo ignored a bit-field's width in `__builtin_OP_overflow_p`; ci and cgo dropped `__builtin_assume_aligned`'s offset; `__builtin_classify_type` was wrong for a _Bool, vectors and the newer floating types on all three. c2r alone: a for's step and a do-while's test stood in the body's scope; a hoisted declaration hid an outer object; `__builtin_expect` kept its argument's type; a u8 string's elements were signed.
+- **Refused by name now:** an empty case range, a _Bool or an enum as an overflow builtin's result (as gcc).
+- **Decided, not ruled by the user:** `__atomic_test_and_set` of a byte neither 0 nor 1 answers 1, where gcc gives the byte: its manual defines set and clear alone.
+- **Rows:** ci-run builtin-operands, ci-refused overflow-result, c-void-cond, c2r-scopes, c2r-operand-types; four cgo faults and eight c2r faults as controls, each run alone on its fixture, not the whole control runs.
+
+## 2026-12-24 07:42 UTC: A block-scope extern declaration in C++ names its namespace's variable (cpp-extern-local-1224)
+
+- **Wrong before, silently:** `extern int z;` in a function was a fresh local of its own in the code generator, uninitialized, read and written in place of the namespace's (`extern const int k; return k;` gave the stack's bytes); an extern reference there was refused by both the checker and the generator as "a non-const reference to a temporary". Found on the Mac from one refused line of a pack on packed members, and here by a reading of cpp-arrays-picks-1224.
+- **Now** the block's name is the variable of the innermost enclosing namespace, the declaration its scope holds or one made there. A linkage specification at block scope stays refused, as g++ and clang++ refuse it. Taken more generously than g++, named in SPEC §51: `sizeof(a)` of a block's `extern int a[];` after `int a[3]`.
+- **Rows:** 15 codegen samples, 14 printing g++ 15.2's and clang++ 23's values, 13 of the 15 failing before; r27-extern-local.C for the checker. Read by the main session. Open: the checker takes a block-scope `extern "C" int cz;`. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:42 UTC: LLVM's parenthesized groups read as tokens (llvm-read-layout-1224), from random layouts through 13 crops
+
+- **read-print-diff-1224** (the Mac, in work) puts each crop's texts through 11 layouts (line ends, a byte-order mark, tabs, blanks, comments in every gap, no final newline): of some 5,000 prints with the text's own layout kept, each that succeeded gave the text back byte for byte. What it found is cured on its own branches, this one first.
+- **memory(...), captures(...), initializes(...), inrange(...), thread_local(...)** and the like kept the source text between the parens, so a tab or a comment gave another form for the same module. They are read as tokens and joined as LLVM prints them (none around `|`, `0,1` in allocsize and vscale_range). Over 53 files of LLVM's own attribute tests 51 have the forms they had, and 2 now have LLVM's printed text.
+- **Row:** test/repr/llvm/layout-test.bash, at the end of the gate's llvm-essential and as a part of llvmi-check. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:46 UTC: Random amd64 words beside the processor, without gcc or Python, in the gate's full tier (asm-words-amd64-1224)
+
+- mach-silent-1224's harness for amd64 was a C program and a Python script run by hand, since no check may use the host's compiler. It is one file now, test/core/diff/words-amd64.ae, as arm64's twin: it writes the processor's static executable itself (a few dozen forms encoded by hand, each checked once by our decoder), whose signal handler gives the state after the instruction, RIP included; a word that loops is stopped by a timer, run once more alone and then lost by name.
+- **Parity on this host:** the old harness's 3,000 strings through both gave the same lines and the same counts (433 compared, none that fails), both controls found; `ebfe` and `7afe` were lost to the timer by name. The C program, the script and the old table side are removed.
+- **The step asm-words-amd64** (full tier, amd64 alone): 1,000 lines of seed 1 and the two controls, 60 s at a load of 37, 2.0 GiB a process, two at once.
+- Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:51 UTC: A value nothing reads is printed in the managed languages' random programs (managed-unread-1224)
+
+- gen-seeds-1224's count of the C++ generator (names used once) asked of the managed ones: no program repeats (1,000 distinct ones of 1,000 seeds in each language), but about two lets in three were never read (7,495 of 11,599 in OCaml), so a road could compute them wrong unseen. Each of a type that prints (int, float, boolean, string, list, variant) is printed where it is bound now; arrays and closures aren't. The programs are otherwise the same: nothing is drawn anew.
+- The hosts' record stays of the programs as they were (`--first-drawing`): Scheme's host rows, 322 of 322; the other languages' were not run.
+- Seeds 1 to 25 of all five languages: the three roads agree. Left: Rust's generator, 24 of 256 names used once, mostly drop guards.
+- Read by the main session. Built as recommended, not ruled by the user.

@@ -205,9 +205,16 @@
         dirs (if pool (vec (cons pool ifaces)) ifaces)
         rr (try (binding [rn/*ifdirs* (vec (cons local dirs)) rn/*main-fn* (or main-fn "main")]
                   (dissoc (rn/rename-file dump (str w "/tree") local) :tree))
-                (catch Throwable e [:rename (msg e)]))]
-    (if (vector? rr)
-      rr
+                (catch Throwable e [:rename (msg e)]))
+        ;; the renamer's errors stop the module (managed-left-1224): a name not in scope, an ambiguous one (the renamer goes on with
+        ;; the first), an import without an interface, whose names are unknown (readMaybe of Text.Read had become the literal 0).
+        ;; Not a typed hole, _x: the elaborator reports it, or defers it (-fdefer-typed-holes)
+        errs (when (map? rr) (seq (remove #(str/starts-with? % "typed hole: ") (map str (:errors rr)))))]
+    (cond
+      (vector? rr) rr
+      ;; (a missing interface first: the names it would have brought follow from it)
+      errs [:rename (str/join " | " (take 3 (sort-by #(if (str/starts-with? % "no interface for ") 0 1) errs)))]
+      :else
       ;; (hs-r5: the renamed tree held once, and only while it is elaborated: rename-file's result keeps it as :tree, which
       ;; nothing after reads, and the tree read again from its file is let go before the STG is made; ManyUbxSums' generated
       ;; module of 2,662 bindings ran past the check's 600 s in the front end's 1.5 GiB heap, collecting)
@@ -215,10 +222,16 @@
             ;; (taken out of tv in a function of its own: a let's local is the interpreted frame's until it returns)
             r (try (binding [tc/*ifdirs* (vec (concat dirs [local])) tc/*srcfile* srcfile] (tc/typecheck-module ((fn [] (let [t @tv] (vreset! tv nil) t)))))
                    (catch Throwable e (when (System/getenv "REPR_HASKELL_FRONT_TRACE") (.printStackTrace e)) [:typecheck (msg e)]))]
-        (if (vector? r)
-          r
+        (cond
+          (vector? r) r
+          ;; a module with errors is no program: the elaborator put a hole for each, and tostg a 0 for the hole
+          (seq (:errors r))
+          [:typecheck-errors (str (when write-iface (str (:module r) ": ")) (count (:errors r)) ": "
+                                  (str/join " | " (map #(str/replace (pr-str %) #"\s+" " ") (take 3 (:errors r)))))]
+          :else
           (try
             (let [forms (binding [tostg/*main-name* (or (:main-deferred r) (:main-name rr))] (tostg/module-stg r units srcfile))]
+              (when-let [hs (seq @tostg/holes)] (throw (ex-info (str/join " | " (take 3 (distinct hs))) {})))
               (tostg/write-stg forms (str out "/stg/" base) (:module r))
               ;; queue 364: the module's foreign stubs, as GHC writes them for its C compiler (StubProbe --stubs):
               ;; OUT/stubs/NAME/FILE_stub.h and FILE_stub.c, FILE the source file's base name
@@ -230,16 +243,13 @@
               (when (System/getenv "REPR_HASKELL_SIMPL_OUT")
                 (spit (str out "/stg/" base "/" (:module r) ".simpl.edn")
                       (binding [*print-length* nil *print-level* nil *print-meta* false] (str/join "\n" (map pr-str @tostg/last-prog)))))
-              (if (seq (:errors r))
-                [:typecheck-errors (str (when write-iface (str (:module r) ": ")) (count (:errors r)) ": "
-                                        (str/join " | " (map #(str/replace (pr-str %) #"\s+" " ") (take 3 (:errors r)))))]
-                (do (when write-iface
-                      ;; HF10-P24 (a): no default method's simplified unfolding (lib-check's dm-unfoldings): a module
-                      ;; above calls the $dm binding the module's STG exports, as GHC's -O0 does when it does not inline
-                      (let [text (ownface/own-iface-text rr r "main")]
-                        (.mkdirs (File. ^String pool))
-                        (spit (str pool "/" (:module r) ".iface.edn") text)))
-                    {:r r :rr rr})))
+              (when write-iface
+                ;; HF10-P24 (a): no default method's simplified unfolding (lib-check's dm-unfoldings): a module
+                ;; above calls the $dm binding the module's STG exports, as GHC's -O0 does when it does not inline
+                (let [text (ownface/own-iface-text rr r "main")]
+                  (.mkdirs (File. ^String pool))
+                  (spit (str pool "/" (:module r) ".iface.edn") text)))
+              {:r r :rr rr})
             (catch Throwable e
               (when (System/getenv "REPR_HASKELL_FRONT_TRACE") (.printStackTrace e))
               [:stg (msg e)]))))))))
