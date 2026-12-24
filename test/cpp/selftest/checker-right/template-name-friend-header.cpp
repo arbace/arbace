@@ -1,0 +1,1 @@
+template <auto tag, int n> struct R { template <class> friend auto fl(R<tag, n>) noexcept; }; template <auto tag, int n> struct W { template <class> friend auto fl(R<tag, n>) noexcept { } }; int main() { return sizeof(W<1, 2>) - 1; }

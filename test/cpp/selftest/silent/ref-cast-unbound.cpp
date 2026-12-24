@@ -1,0 +1,1 @@
+extern "C" int printf(const char*,...);struct Q{int v;explicit Q(int k):v(k+1){}};struct M{int v;};struct R{M*m;operator M&()const{return *m;}};struct V{explicit operator M()const{return M{9};}};struct I{explicit operator int()const{return 7;}};int main(){int i=5;M m{1};R r{&m};V v;I o;printf("%d\n",static_cast<const Q&>(i).v);}

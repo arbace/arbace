@@ -1,0 +1,1 @@
+int nf(int); decltype(nf) u1, u2; int u1(int x) { return x + 1; } int u2(int x) { return u1(x); } struct C { friend decltype(nf) fr2; private: int p = 1; }; int fr2(int) { return C().p; } int main() { return u2(1) + fr2(0) - 3; }
