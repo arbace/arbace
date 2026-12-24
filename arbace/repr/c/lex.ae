@@ -860,8 +860,16 @@
               (do (loop [j q] (when (< j end) (when (= (aget buf j) 10) (add-line (.-f s) (inc j))) (recur (inc j))))
                   (st! s OFF end) (st! s CH EOF) (st! s JOINED 0) (st! s TRI 0)
                   (rune s)
-                  (let [^Tok t (new-token s (udl-suffix s kind 34)) text ^String (.-src t)]
-                    (if (.contains text "\r\n") (tok (.-ch t) (.replace text "\r\n" "\n") (.-sep t) (.-pf t) (.-po t)) t)))))
+                  ;; (read-print-diff-5b-1224, S2: a splice after the closing quote, or in the ud-suffix, is skipped by rune and
+                  ;; makes the token joined, and new-token takes the splices out of its whole text; the raw string's own are its
+                  ;; characters, [lex.pptoken]/3.1, so only the text after the quote loses them: `R\"(a\\` + `b)\"\\` + `;` is
+                  ;; a, backslash, new-line, b, as g++ 15.2 and clang 23 read it)
+                  (let [k (udl-suffix s kind 34)
+                        tail (when-not (and (zero? (st s JOINED)) (zero? (st s TRI)))
+                               (let [x (latin1 buf end (st s OFF))] (if (zero? (st s TRI)) (unsplice x) (unsplice (replace-trigraphs x)))))
+                        ^Tok t (new-token s k)
+                        text (if tail (str (latin1 buf start end) tail) ^String (.-src t))]
+                    (if (or tail (.contains text "\r\n")) (tok (.-ch t) (.replace text "\r\n" "\n") (.-sep t) (.-pf t) (.-po t)) t)))))
           (or (< b 0) (contains? #{32 41 92 34 10 9 11 12 13} b))
           (do (err s (str (pos-str s start) ": invalid character in raw string delimiter")) (fail s))
           :else (recur (inc i)))))))
