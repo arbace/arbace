@@ -17518,7 +17518,10 @@ Wasm runs them. A row that one route answers otherwise is a fault.
 - **NaNs.** A float whose bits become visible is canonicalized first: a store, a reinterpret, copysign's sign, `run`'s results,
   and in simd every f32x4 or f64x2 result, lane by lane. The NaN payloads Wasm leaves open are then no difference.
 - **Families** (`-main families`). A feature's weight is 0 outside its families, so adding a family changes no other family's
-  text (checked byte for byte when around was added).
+  text (checked byte for byte when around was added, and when ref and bulk were: round 1's eleven families, seeds 0..39 each, one
+  digest before and after: the sha256 of the eleven scripts `-main gen FAMILY 0 40 40 DIR` writes, DIR/wd-FAMILY-0.wast, the
+  probes with no assertion, concatenated in the families' name order (all, around, ctl, exn, flow, gc, grow, mem, mix, num,
+  simd): 5d7185a9447d59d56ca7f65b58c1edd8eaf48adaaeb8883f1e1a1ba9ca1e6fde, at 9ab6985c76 as before ref and bulk).
 
 | family | what it adds |
 |---|---|
@@ -17528,11 +17531,13 @@ Wasm runs them. A row that one route answers otherwise is a fault.
 | all | num with the memory and tail calls |
 | gc | ctl with structs (packed fields, mutable or not), arrays, i31, `ref.test`, `ref.cast`, `ref.eq`, `ref.is_null`, `br_on_null`, `array.fill`, `array.copy`; references in locals and in a global, never a parameter or a result |
 | exn | ctl with tags, `throw` (a block's end, or under an `if`), and a `try_table` whose handler folds what it caught into `$g0`; `catch_ref`'s exception thrown again (`throw_ref`) or not; `catch_all` |
-| mix | all of the above but flow, grow, simd and around |
+| mix | all of the above but flow, grow, simd, around, ref and bulk |
 | flow | mem with `block`, `if` and `loop` taking a parameter; a loop's branch back gives its parameter again; `br_table` reaches a loop's label with values |
 | grow | mem with `(memory 0..1 1..3)`; `memory.grow` by 0, 1, 2, 3, -1, 65536 or any value, as an expression and into `$g0`; addresses within 8 bytes of the end of each page the memory may have, so a store of 1 to 16 bytes crosses it, and `state` after the trap shows whether any byte was written |
 | simd | all's memory and floats with v128: constants (a `v128.const` one time in four, else splat and replace_lane), lanes, every v128 load and store (lanes, splat, zero, extend), the shapes' unary and binary operations, shifts, bitselect, shuffle, swizzle, select |
 | around | mem with a mutable global or the memory read, then a call to an earlier function (which may write it), the read's value what the expression gives |
+| ref | exn with the tables of references (wasm-diff-2-1224): `(table $r N M funcref)` with an active and a passive segment of leaf functions, `(table $x N M externref)`; `table.get`, `table.set` and `table.fill` (in bounds, at the end, past it, with length 0 at the end and past it), `table.size`, `table.grow` (by 0, 1, 2, past the maximum for -1, any), `table.copy` overlapping and between tables, `table.init` (after `elem.drop` too), `call_indirect` through `$r`, `ref.func` of a function declared only in an `elem declare` segment, `ref.is_null`, `ref.null` both ways; under exn's `try_table`, `catch_all_ref` (never in exn); `state` gives both sizes and the null mask of the first 32 entries of each |
+| bulk | mem with bulk memory (wasm-diff-2-1224): passive data segments, `memory.fill` and `memory.copy` in bounds, at the bound, with length 0 exactly at the end (no trap) and past it (a trap), `memory.copy` overlapping both ways at the active segment (where the bytes are not zeros), `memory.init` around the segment's length, `data.drop` and `memory.init` after it (a trap unless the length is 0 at 0) |
 
 **The routes** (`bin/core-kernel wasm-diff`, bin/lib/core/wasm-diff).
 1. Each module is first a probe: its commands assert nothing, and wai's light driver shows what each one gives (its values,
@@ -17601,15 +17606,64 @@ a fault's signature being its route and its reason with the numbers taken out.
   target's `:in-order?`, binds their operands first. Its rows, managed-wasm-order.wast in managed-wasm.txt, catch it in
   seconds, and two mutants hold the rule, so no seed is kept for it.
 
+**Round 2** (wasm-diff-2-1224, 2026-12-24; built as recommended, not ruled by the user): the families ref and bulk (the table
+above), nothing of round 1 run again; round 1's eleven families' text checked byte for byte (seeds 0..39 each, one digest before
+and after every change) and its kept seeds' (kept-check).
+- **The generator's own** (cured before any route ran): ref 0 was refused by wai, "undeclared function reference" (a leaf in
+  neither segment, taken by `ref.func`): every such leaf is now in an `elem declare` segment. bulk's planted fault (memory.copy
+  reversed) failed no row of bulk 0..49: its copies ran over zeros, where both directions give the same memory; they now copy at
+  the active segment. ref's and bulk's first draws trapped too often (ref 0..29: 40 of 73 commands traps at first, 27 of 148
+  once the indices were mostly in bounds); a last retune (smaller indices, a table of funcref of 2 to 5 entries its active
+  segment filling it mostly, an externref table of 1 entry at least, table and bulk statements rarer) took ref's run commands
+  with values from 33 to 41 in 100 and bulk's from 56 to 58.
+- **The seeds** (after a7ac's fault in clojure-diff, where `seed!` made seed n+1 seed n's stream shifted one draw): `-main draws
+  FAMILY FROM COUNT` prints each seed's first draws and how many of its first 4096 its neighbour's first 4096 share. Every
+  family's seeds 0..299 share none (2026-12-24): `seed-of` mixes the seed (splitmix64's finalizer over the family's salt and the
+  seed times the golden gamma), so neighbouring streams start at unrelated states. Its plant, the state set to the salt plus the
+  seed times gamma (a7ac's fault), shares 4095 of 4096 and fails. Round 1's seeds and kept text are unchanged.
+- **The alike results** (a7ac's judge counted "failed to load alike" as equal). A module wai does not take is the generator's
+  fault, never a row (the probe's rule above), so no row is a load error alike. Each run now says its commands apart
+  (`wd_alike`): `run` with values, with no result, trapped alike (`assert_trap`: the message judged, nothing after the trap
+  run), uncaught alike (`assert_exception`), the `state` commands (values always) and modules with no command; and each
+  route's refusals by class ("refused alike"). A run of 50 modules or more fails below 20 `run` commands in 100 with values
+  (`WD_VALUE_FLOOR`; the floor built as recommended, not ruled by the user, for the three reasons after the table): seeds 0..299
+  give, per family, run commands with values / trapped / uncaught:
+
+| family | with values | trapped | uncaught |
+|---|---|---|---|
+| ctl | 635 of 743 (85%) | 108 | 0 |
+| num | 621 of 744 (83%) | 123 | 0 |
+| flow | 529 of 745 (71%) | 216 | 0 |
+| all | 538 of 758 (70%) | 220 | 0 |
+| mem | 495 of 751 (65%) | 256 | 0 |
+| simd | 489 of 747 (65%) | 258 | 0 |
+| exn | 481 of 743 (64%) | 62 | 200 |
+| around | 470 of 746 (63%) | 276 | 0 |
+| bulk | 432 of 740 (58%) | 308 | 0 |
+| ref | 314 of 751 (41%) | 289 | 148 |
+| mix | 278 of 749 (37%) | 400 | 71 |
+| gc | 278 of 769 (36%) | 491 | 0 |
+| grow | 276 of 751 (36%) | 475 | 0 |
+
+  No `run` gives no result and no module lacks a command; every `state` gives values. The floor is below the lowest family
+  (36: grow's accesses across a page's end and gc's casts trap by design) and the lowest script of 50 seeds (25, mix 200..249),
+  so a family as drawn passes; below a fifth, four runs in five trapped or threw alike. A run of fewer modules is counted, not
+  judged. Its control: ctl 0..49 with `WD_VALUE_FLOOR=90` fails (80 in 100).
+- **The runs** (the retuned text, ref and bulk 0..299, 50 a script, every route; ended 2026-12-24 02:07 UTC): no fault, nothing
+  refused. ref: eval 24 s, managed 101 s (300 units compiled, 2391 rows, every one the evaluator's), flat 280 s (2091 verdicts
+  equal, evaluated and native; the floor held, its cut exits §58.3's). bulk: eval 15 s, managed 55 s (300 compiled, 2388
+  rows), flat 194 s (2088 equal). Before the retune both had run so as well (2207 and 2121 flat verdicts), the flat route failing
+  only the floor's cut kind until it was renewed (§58.3). The planted faults: §22.21's kept check below.
+
 **The kept check**, as mlir-diff's (§35.14): the fewest seeds that catch each fault found and one planted fault per route,
 each route's seed and plant in its own step's lists, so nothing runs twice. One fault the families found was a route's wrong
 answer on a module, fault 2 (managed's), and its rows reduced from the seeds hold it in managed-wasm's sample; fault 1 and the
 harness's race are held by managed-wasm's sample and by the judge's controls.
 - **core-wasm's step**, after `bin/core-kernel wasm`: `bin/core-kernel wasm-diff --kept`, at most 30 s (6 s on arm64, 2026-12-23).
   - test/core/kernel/wasm-diff-kept.wast and wasm-flat-diff.wast must be the generator's text of the seeds of
-    wasm-diff-kept.txt (mem 2) and wasm-flat-diff.txt (around 10) (kept-check: the pinned scripts, their assertions made
+    wasm-diff-kept.txt (mem 2, bulk 38, ref 44) and wasm-flat-diff.txt (around 10) (kept-check: the pinned scripts, their assertions made
     probes again, line by line). A pinned script that is not the generator's text fails.
-  - wasm-diff-kept.wast (mem 2: a trap and its message, results not zero), and wasm-diff-rows.wast after it (each fault
+  - wasm-diff-kept.wast (mem 2: a trap and its message, results not zero; bulk 38; ref 44), and wasm-diff-rows.wast after it (each fault
     reduced to a row; none of the generator's faults was wai's or the evaluator's, so there is none yet), must pass on wai
     and the evaluator.
   - The judge's own controls run over that run's rows, the managed and the flat route's rows wai's own. Each of five edits
@@ -17617,8 +17671,22 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     message's row taken out, and wai's run and every route cut after the script's second command (W3; cut after the tenth,
     mem 2's seven rows were never cut and the control passed). One edit must be no fault: a trap's command refused `gc` on
     flat, without its message's row.
-  - The evaluator's planted fault, its units with an `i32.add` made a `sub`, must fail rows (mem 2's memory checksum
-    steps its address by an add).
+  - One run at a time in `$work/wasm-diff`: each run holds `$work/wasm-diff.lock` (flock, beside the directory it removes), and a
+    second fails at once by name, "W is in use by PID P". Two runs sharing it had broken each other silently (2026-12-24 01:35,
+    the kept check beside a flat run: the flat run's scripts gone). Its control: a second run started from the kept check must
+    fail so (12 s with it; with the lock taken out the control fails, the second run going on). Built as recommended, not ruled
+    by the user.
+  - The evaluator's planted faults (`wd_plants`), one a kept family's, each over the same script and each failing rows of its
+    own family's seed (a plant whose rows are all another seed's says nothing of its family's code): mem 2's units with an
+    `i32.add` made a `sub` (mem 2's memory checksum steps its address by an add); bulk 38's `memory.copy` with its destination
+    and source swapped (its overlapping copy over bytes that are not zeros); ref 44's `table.set` into the table of externref
+    (state's null mask of the table of funcref). Since wasm-diff-2-1224 (18 s on arm64, ended 2026-12-24 02:07 UTC: 6 rows, 3 of them
+    mem's; 3, all bulk's; 3, all ref's; 9 s at 01:38 with bulk 32 and ref 25, before the retune below).
+  - The gaps of the other routes' plants (a073's reading, 2026-12-24): managed's is held since by `wasm-copy-swap` (below); flat's
+    is open. wasm-flat's fixtures have no memory.init, data.drop or elem.drop, and wasm-flat-diff.wast holds around 10 alone:
+    ref's and bulk's operations run natively only in the random scripts of wasm-diff's flat route, no plant of the flat
+    lowering on them. Adding bulk 38 and ref 44 to wasm-flat-diff.txt moves the fixture's floor line on both ISAs (amd64's only
+    measurable there) and its controls' step: left to a branch of its own.
 - **core-wasm-flat's step**: wasm-flat-diff.wast (around 10: a global read below a call that writes it) is a fixture of
   `bin/core-kernel wasm-flat --controls`: evaluated and native, every function native, every row passing. wasmflat's
   `keep-reads` must fail its rows 3, 5 and 7 evaluated (with reenter's 11 to 13), and natively: `native:keep-reads`, a line
@@ -17632,6 +17700,9 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
   (its three `state` rows, the checksum's step and bound moved: out of bounds). around 10 is not kept there: under `wasm-k32`
   (every i32 constant one more) it does not end, a counted loop whose counter starts at 2 counting 3, 1, -1, ... (stopped by
   hand past 135 s). Fault 2's rows, managed-wasm-order.wast, are in the same list, with their two mutants (§32.50).
+  Since wasm-diff-2-1224 the kept script holds bulk 38 and ref 44 too, both compiled; the sample's control `wasm-copy-swap`
+  (memory.copy's destination and source given to the evaluator's step swapped, managedc's lowering of a copy being that step)
+  over it must give other verdicts, bulk 38's alone having a copy (a073's reading: no managed plant held copy or table operations).
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
@@ -36587,7 +36658,54 @@ record allows.
 A kinds hold sees neither counts nor entries, by design (a random program's numbers are its own): a kind's steps a thousand times
 over hold. And a list's scripts are summed and judged as the one family `wasm`, whatever families drew them: the eleven families
 share one kinds line, and a kind any family leaves is allowed for all (a300's NF3). A family the templates cover wholly is
-written by hand, `["random FAMILY" :ISA ""]`: renew writes the kept lines alone.
+written by hand, `["random FAMILY" :ISA ""]`; a family's kinds line renew writes from wasm-flat's observed line (below).
+The call's cut exits are one kind (wasm-diff-2-1224, built as recommended, not ruled by the user): nf_kinds reads
+`core.call-indirect(cut:LEFT-OUT/ALL)` as `core.call-indirect(cut)`, its steps summed, while the line printed keeps the numbers,
+so a reader sees how many candidates were cut. The numbers are the harness's, not a family's: a flat script of fifty
+wasm-diff modules puts every function its tables hold into one call_indirect's candidates, past the emitter's max-tcands
+(native.ae), and the call takes its named exit to the evaluator, no wrong answer. ref 0..299 cut six counts (134/198 to
+160/224, 141/205 among them) and bulk 0..299 six others (109/173 to 125/189), each script its own, as first drawn (after the
+retune of §22.21's round 2, ref 198 to 222 candidates, bulk 172 to 190, the line held without another renewal). A kept unit's line holds the
+kind's steps like any other kind's (more cut steps a rise); a random family's line holds the kind alone (renewed --rise by
+name from bulk 0..299's observed line, ref's the same; ref and bulk 0..299 then held on the flat route). wasm-flat writes the
+family's line as its run would renew it (`W/native-floor.observed`, the record's kinds and the run's in name order: a kinds
+line never falls), and `bin/core-kernel native-floor renew --rise FILE "random wasm"` takes it, by name, a kind the record
+lacks being a rise (`renew` without `--rise` refuses it). nf_selftest's rows: a cut kind with other numbers held (a kept line
+and a family's), its steps risen a rise, a call whole in a kept line and cut now a rise (a kind not recorded, the steps as
+many: main's condition), flat.load beside it still a kind not recorded, the family's line refused but by
+`--rise` (the first three failing first with the numbers kept in the kind).
+**The cut held by its cause** (a073's F1 on wasm-diff-2-1224, built as recommended, not ruled by the user). Held by its name
+alone, the kind let any cut of any call hold on a random line: a073's mutant, the emitter's max-tcands 64 made 16, cut calls
+of 20 to 34 candidates that were whole (`cut:14/30`, `cut:18/34`, 155 more steps of the evaluator over ref 0..49), and the
+line held, status 0; a call of 9 candidates cut 1, or 204 of 205 left out, held too. Now the random line's kind is
+`core.call-indirect(cut past T)`, T the bound as the record states it (64, max-tcands), and nf_allow allows a run's
+`core.call-indirect(cut:N/M)` only when M > T and N = M − T; any other cut is "a kind not recorded: ... (not a cut past T)", and
+a moved bound fails because T is the record's, not the code's. max-site-code has no share on wasm for a call of at most two
+v128 parameters: a wasm function's plan takes no aggregate, and site-cost charges 48 a candidate and 4 a limb of a wide
+argument, 8 a v128, so with two v128 parameters 64 candidates come to 4096 at most, its bound (wasm-diff's generator writes
+i32, i64, f32 and f64 parameters alone, v128 only as locals: 3072). A cut max-site-code makes first (three v128 parameters: 72
+a candidate, 56 kept of 69, cut:13/69; a073's M1 on 310f780b17) leaves more than M − T out and fails, a false rise but a loud
+one; no generated call makes it, and nf_selftest holds it a rise. One line a key and one bound a line (a073's M2): a key's
+second line, or a line's second bound, is refused by name ("two lines for ...", "two bounds (16, 64) for ..."), never read by
+its first; the lines are counted by the awk that matches them, so the empty form ("", none: the templates cover the family) is
+one line (a656's F1 on fcf2a3b95f). nf_allow's observed line writes the run's cuts as
+`(cut past M − N)` when every cut gives one value, else each as it came (a line no record can hold, which renew refuses by name,
+"cuts of two causes (...): renew refused", the record left as it was; a656's F3 at 8b30195dd3); a run with no cut keeps the
+record's bound (a kinds line never falls; a656's F2: it was dropped). nf_selftest's rows: 141/205
+and 160/224 held; 1/9, 204/205, 14/30 and 5/70 not cuts past 64; a record with the bare kind `core.call-indirect(cut)` holds
+no cut (each failing first with the kind held by its name); B2 and B3 refused by name (each failing first, read by its first
+bound), S1 a rise, the empty form held for a run of no step and a step not recorded, a run with no cut keeping the bound
+(each of a656's failing first at fcf2a3b95f), and cuts of two causes (141/205 and 13/69) not renewed, the record unchanged
+(failing first at 8b30195dd3). The control of a run (`wasm_floor_cut`, in wasm-flat `--controls`,
+or alone `bin/core-kernel wasm-flat --floor-cut`): wasm-diff-kept.wast emitted with the emitter's own `icall-max8` (the bound
+8) and run natively, must fail by "not a cut past 64" (`cut:3/11`; its floor line alone is judged, not its verdicts). The record's arm64 line was renewed `--rise`
+by name from ref 0..49's flat route (25 a script: 99 and 106 candidates). At the cure (2026-12-24, by date -u 02:59 to 03:03): the
+control not held by its cut, nf_selftest ok, `--kept` passed in 11 s, ref 0..49 on the flat route held (cut:35/99, cut:42/106) in
+74 s, and managed-wasm over the kept script alone 25 rows the evaluator's, 3 not under `wasm-copy-swap`.
+amd64's line was renewed the same way (2026-12-24) from ref and bulk 0..49's flat routes, each failing first by the cut kind alone:
+ref cut:35/99 and cut:42/106 as on arm64, bulk cut:22/86 and cut:24/88. ref run again is held; bulk's reports are held by the line.
+A kept unit's line (nf_hold) still sums the kind's steps under `core.call-indirect(cut)`: a cut of another call with as many
+steps holds there (a073's P3). No kept line holds a cut today; one that comes should name its call's numbers.
 The fixtures held are those of the list (W/fixture.txt), each by its report: a fixture no unit was made of is "no report", and
 the count held is checked against the record's `wasm-flat` lines ("9 fixtures held, the record's 9"; failing first, a fixture
 dropped from the units: the old loop held 8 and passed, a300's NF6). The floor's controls run on wasm-flat-diff.wast alone.
