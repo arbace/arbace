@@ -7216,6 +7216,17 @@
 
 (def ^:private explicit-first "A declaration's text that starts with an explicit-specifier." #"(?s)^\s*(?:inline\s+|constexpr\s+)*explicit(?![A-Za-z0-9_$])")
 
+(defn- explicit-text
+  "cpp-shared-ptr-1223: the text of a member template's declaration `op`, whose explicit-specifier its definition outside the class
+  keeps, with the declaration's parameters `olds` named as the definition's `news`, in whose scope the condition is judged:
+  `explicit(!Int<T>) S(T)` defined as `S::S(Q)`."
+  [op olds news]
+  (let [m (into {} (for [[o n] (map vector olds news) :when (and (:name o) (:name n) (not= (:name o) (:name n)))] [(:name o) (:name n)]))
+        t (str (or (:cx-explicit-text op) (node-text op)))]
+    (if (empty? m)
+      t
+      (str/replace t (re-pattern (str "\\b(?:" (str/join "|" (map #(java.util.regex.Pattern/quote %) (keys m))) ")\\b")) #(get m %)))))
+
 (defn- member-decl-of
   "cpp-shared-ptr-1223: which of the member templates `cands` (of its name, with as many template parameters) the definition `n` outside
   their class declares ([temp.over.link]/6-7), or nil. Of those whose template parameters are of its kinds, the ones with its non-type
@@ -7342,7 +7353,7 @@
                                             ;; operator T() const` defined outside had converted without a cast)
                                             (and op (or (not (sema/checking?)) (and (not= "CXXConstructorDecl" (:kind pat)) (not (sema/header-node? pat))))
                                                  (re-find explicit-first (str (node-text op))))
-                                            (assoc :cx-explicit-text (node-text op))))
+                                            (assoc :cx-explicit-text (explicit-text op (:params (tmpl mid)) params))))
                ;; (cpp-tzdb: and the declaration's own pattern among its declarations, its default arguments the call's,
                ;; [dcl.fct.default]/4: path::string's `const _Allocator& __a = _Allocator()`, too-few-args? and instantiate-fn)
                :decls (let [op (:pattern (tmpl mid))] (cond-> (vec (:decls (tmpl mid))) (and op (not (identical? op pat))) (conj op)))
@@ -8193,7 +8204,9 @@
           ;; (cpp-shared-ptr-1223: a definition outside its class that is no template: of several member templates, the choice made for a
           ;; class template's, member-decl-of; `auto g(T t) -> decltype(t.t)` and `-> decltype(t + 0)` were one declaration)
           ool-cands (when (and (:cls scope) (seq (#'sema/qualifier-before pattern)))
-                      (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (tparams n)) (count (:params (tmpl (:id %)))))) (distinct named)))
+                      (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (tparams n)) (count (:params (tmpl (:id %))))))
+                              ;; (one entry a template: a conversion's of the same parameter name is found by its name and by its class)
+                              (vals (into (array-map) (map (juxt :id identity) named)))))
           chosen (if (:cls scope)
                    (when (next ool-cands) (:id (member-decl-of ool-cands n (fn [] scope) (:path scope) [] [])))
                    ;; (a namespace's, its parameters named otherwise, `g(T t) -> decltype(t.v)` defined as `g(Q q) -> decltype(q.v)`, two before)
@@ -8305,7 +8318,7 @@
           (upd-tmpl! old #(assoc % :pattern (cond-> pattern (and (= "static" (:storageClass (:pattern %))) (not (:storageClass pattern))) (assoc :storageClass "static")
                                                         ;; (cpp-shared-ptr-1223: and `explicit`, as attach-member-template!'s)
                                                         (and (not (sema/checking?)) (:cls scope) (re-find explicit-first (str (node-text (:pattern %)))))
-                                                        (assoc :cx-explicit-text (node-text (:pattern %))))
+                                                        (assoc :cx-explicit-text (explicit-text (:pattern %) (:params %) (tparams n))))
                                            ;; (cpp-tzdb: the earlier declaration's default arguments kept, [temp.param]/12:
                                            ;; filesystem::path's string<_CharT, _Traits = ..., _Allocator = ...>(), defined
                                            ;; outside its class without them, so `string<char>()` deduced nothing)

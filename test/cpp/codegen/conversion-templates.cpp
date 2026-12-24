@@ -26,4 +26,19 @@ struct B { int v; template <class T> operator T() { return T(v); } template <Big
 struct C { int v; template <class T> operator T() const { return T(v); } template <class T> operator W<T>() const { return W<T>{T(v + 1)}; } operator short() const { return 40; } template <class T> operator T *() { return (T *)0; } };
 void run() { A a{6}; B b{6}; C c{6}; char *p = a; char *q = (char *)a; int i = b; long l = b; W<int> w = c; short s = c; int j = c; char *r = c; printf("%d%d %d%ld %d %d %d %d\n", p == 0, q == 0, i, l, w.t, s, j, r == 0); }
 }
-int main() { a::run(); b::run(); c::run(); }
+namespace d { // (the definition's parameter named as the declaration's, in a class that is no template and in one)
+struct A { int v; template <class T> operator T() const; template <class T> operator T *() const; }; template <class T> A::operator T() const { return T(v); } template <class T> A::operator T *() const { return (T *)0; }
+struct B { int v; template <class T> operator T() const; template <class T> explicit B(T); }; template <class T> B::operator T() const { return T(v); } template <class T> B::B(T t) : v(t) {}
+template <class V> struct C { V v; template <class T> operator T() const; }; template <class V> template <class T> C<V>::operator T() const { return T(v); }
+void run() { A a{7}; B b(8L); C<int> c{9}; int i = a, j = b, k = c; char *p = a; printf("%d%d%d%d\n", i, j, k, p == 0); }
+}
+namespace e { // explicit(condition), judged in the names the definition gives the parameters
+template <class T> concept Int = __is_same(T, int) || __is_same(T, long);
+struct S { int v; template <class T> explicit(!Int<T>) S(T); template <class T, class U> explicit(sizeof(T) > sizeof(U)) S(T, U); template <class T> explicit(sizeof(T) > 4) operator T() const; };
+template <class Q> S::S(Q q) : v(int(q)) {} template <class U, class T> S::S(U u, T t) : v(int(u + t)) {} template <class Q> S::operator Q() const { return Q(v); }
+template <class V> struct D { V v; template <class T> explicit(!Int<T>) D(T); template <class T> explicit(sizeof(T) > sizeof(V)) operator T() const; }; template <class W> template <class Q> D<W>::D(Q q) : v(W(q)) {} template <class W> template <class Q> D<W>::operator Q() const { return Q(v); }
+int f(S s) { return s.v; } int f(...) { return 0; } int g(D<int> d) { return d.v; } int g(...) { return 0; }
+void run() { S s(1.5); D<int> d(2.5); int i = s, j = d; printf("%d%d %d%d %d%d%d\n", f(3L), f(4.0), g(5L), g(6.0), i, j, (int)(long)s);
+  printf("%d%d%d%d %d%d\n", (int)__is_convertible(S, int), (int)__is_convertible(S, long), (int)__is_convertible(D<int>, int), (int)__is_convertible(D<int>, long), f({1, 2L}), S(1L, 2).v); }
+}
+int main() { a::run(); b::run(); c::run(); d::run(); e::run(); }
