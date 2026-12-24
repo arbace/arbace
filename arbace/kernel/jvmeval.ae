@@ -992,6 +992,9 @@
                            "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;" :static)]
                (call [mh t] "java.lang.invoke.MethodHandle/asType" "(Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;" :virtual))
              mh)
+        ;; the arguments are the type's one for one by now: a varargs method's handle must not collect its Object[] again
+        ;; (test/jvm/fixtures/b2j/invoke-types.ae's cases 6 and 8)
+        mh (call [mh] "java.lang.invoke.MethodHandle/asFixedArity" "()Ljava/lang/invoke/MethodHandle;" :virtual)
         arr (emit 'obj.array-new (mapv (fn [x d] (to-box x d)) xs ps) :attrs {:class "java.lang.Object"})
         v (call [mh arr] "java.lang.invoke.MethodHandle/invokeWithArguments" "([Ljava/lang/Object;)Ljava/lang/Object;" :virtual)]
     (count! (str "MethodHandle." nm) :lowered)
@@ -2385,7 +2388,12 @@
                            as (mapv (fn [[v d] pd] (to-box (adapt v d pd) pd)) actuals mps)
                            m (str (cname owner) "/" mname)
                            res (case (long kind)
-                                 6 (call as m mdesc :static)
+                                 ;; MethodHandles::lookup, caller-sensitive as an invokestatic of it is: the Lookup of the class the
+                                 ;; lambda is made in (test/jvm/fixtures/b2j/lookup-lambda.ae)
+                                 6 (if (and (= m "java.lang.invoke.MethodHandles/lookup") (not (ctl? "jvm-lookup")))
+                                     (call [(emit 'core.const [] :attrs {:class host})] "jdk.internal.jrt.Invokers/lookup"
+                                           "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;" :static)
+                                     (call as m mdesc :static))
                                  (5 9) (call (into [(first recv)] as) m mdesc (if (= kind 9) :interface :virtual))
                                  ;; kind 7 (REF_invokeSpecial): the handle's receiver is narrowed to the caller's class, so
                                  ;; one named by another class (a superclass's method) is called by the metafactory's class

@@ -35615,6 +35615,9 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   full privilege on it, as the analyzer writes it and the JVM crop's runner takes it), where jrt's own answered the public
   lookup: b2j's `lookup` fixture passes and leaves the known list; the other caller-sensitive calls (StackWalker's caller,
   reflection's access checks) stay as §49.7 states them, in silence, stated here since their entry is gone.
+  MethodHandles::lookup as a lambda is the same call, of the class the lambda is made in, and a varargs method's handle takes
+  an Object[] the call site has as it is, `asFixedArity` before invokeWithArguments (jvm-lookup-1224; b2j's fixtures
+  `lookup-lambda` and `invoke-types`, java 26's answers).
   The host: stage 0's VarHandles predate JB4 (a handle of its own, not a java.lang.invoke.VarHandle): it neither checks the
   call site's type against the mode's (a getAndAdd of a long on an int field answers, where java 26 throws
   WrongMethodTypeException) nor a field's access (another class's private field is found); the program asks neither, and on a

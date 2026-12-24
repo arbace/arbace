@@ -136,6 +136,8 @@
   ;; kind 1 resolved to a method of the nearest superclass of the world that its reflection does not list (a protected
   ;; one): the NoSuchMethodError's message when the call finds no implementation of the key either
   (field ^:public ^String missing)
+  ;; kind 5: the call site's MethodType, its descriptor's (JVMS 5.4.3.5, resolved with the reference)
+  (field ^:public ^java.lang.invoke.MethodType site)
   (constructor ^:public [this]))
 
 ;; a resolved invokedynamic call site or dynamic constant: kind 0 a lambda (its class: k), 1 string concatenation
@@ -1046,12 +1048,15 @@
       (let [wc (if (some? k) (.worldSuper k) c)
             wc (if (nil? wc) Object wc)
             pcs (new Class/1 (alength ps))]
-        ;; MethodHandle's signature polymorphic invokeExact and invoke (JVMS 2.9.3): any descriptor, called with its
-        ;; arguments by invokeWithArguments (kind 5; JV4: java/lang/StackWalker/GetCallerClassTest)
+        ;; MethodHandle's signature polymorphic invokeExact and invoke (JVMS 2.9.3): any descriptor (kind 5; JV4:
+        ;; java/lang/StackWalker/GetCallerClassTest), its MethodType the call site's: invokeExact asks the handle's type to
+        ;; be it, invoke calls the handle asType it (Invokers, as the forms' analyzer writes both; jvm-lookup-1224: they
+        ;; were invokeWithArguments, which converts what invokeExact refuses and collects a trailing array again)
         (when (and (not init) (identical? wc java.lang.invoke.MethodHandle)
                    (or (.equals name "invokeExact") (.equals name "invoke")))
           (set! (.-kind mr) 5)
           (set! (.-c mr) wc)
+          (set! (.-site mr) (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.-loader bc)))
           (return mr))
         (loop [^int j 0]
           (when (< j (alength ps))
@@ -1250,7 +1255,11 @@
             (let [vs (BytecodeCode/boxArgs mr s r first)
                   res (switch (.-kind mr)
                         3 (BytecodeCode/superCall o (.-c mr) mr vs)
-                        5 (.invokeWithArguments (cast java.lang.invoke.MethodHandle o) vs)
+                        5 (let [mt (.-site mr)
+                                mh (cast java.lang.invoke.MethodHandle o)]
+                            (if (.equals (.-name mr) "invokeExact")
+                                (jdk.internal.jrt.Invokers/invokeExactL mh (.returnType mt) (.parameterArray mt) vs)
+                                (jdk.internal.jrt.Invokers/invokeL mh (.returnType mt) (.parameterArray mt) vs)))
                         (let [rm (.-rm mr)]
                           (when (nil? rm)
                             (return (BytecodeCode/pushObj a (.-ret mr) (BytecodeCode/unlistedCall o mr vs))))
@@ -1261,24 +1270,31 @@
                             (let [x (Compiler$CF$Rt/cloneOf o)]
                               (when (some? x) (return (BytecodeCode/pushObj a (.-ret mr) x)))))
                           (.setAccessible rm true)
-                          ;; Class.forName(name) is caller-sensitive (JLS 12.2, its Javadoc): the caller's defining loader,
-                          ;; a class defined from bytes its loader's (a processor's Class.forName of a class of its class path,
-                          ;; JCS51's TestElementsAnnotatedWith; queue 575)
-                          (when (and (== (.-kind mr) 2) (some? (.-loader bc)) (identical? (.getDeclaringClass rm) Class)
-                                     (.equals (.getName rm) "forName") (== (alength vs) 1))
-                            (return (BytecodeCode/pushObj a (.-ret mr) (Class/forName (cast String (aget vs 0)) true (.-loader bc)))))
-                          ;; MethodHandles.lookup() is caller-sensitive (its Javadoc: a Lookup on the caller's class with full
-                          ;; privilege): Invokers.lookup of this class, as the forms' analyzer writes it (analyze.ae's
-                          ;; invokers-lookup) and as bsmCall gives a bootstrap method its Lookup; jrt's own lookup() answers the
-                          ;; public lookup, on which a private member is inaccessible and LambdaMetafactory and StringConcatFactory
-                          ;; refuse the caller Object (eval's :caller-lookup, GG5's fourth clean run)
-                          (when (and (== (.-kind mr) 2) (identical? (.getDeclaringClass rm) java.lang.invoke.MethodHandles)
-                                     (.equals (.getName rm) "lookup") (== (alength vs) 0))
-                            (return (BytecodeCode/pushObj a (.-ret mr) (jdk.internal.jrt.Invokers/lookup (.-cls bc)))))
+                          (when (.callerSensitive this rm)
+                            (return (BytecodeCode/pushObj a (.-ret mr) (.callerCall this rm vs))))
                           (try
                             (if (== (.-kind mr) 2) (.invoke rm nil vs) (.invoke rm o vs))
                             (catch InvocationTargetException e (throw (.getCause e))))))]
               (BytecodeCode/pushObj a (.-ret mr) res))))))
+
+  ;; whether rm is a static method of the world whose answer is its caller's, which callerCall calls for this class: by an
+  ;; invokestatic, or as a lambda's implementation (Class::forName, MethodHandles::lookup)
+  (method ^:private callerSensitive ^boolean [this ^Method rm]
+    (or (and (identical? (.getDeclaringClass rm) Class) (some? (.-loader bc))
+             (.equals (.getName rm) "forName") (== (.getParameterCount rm) 1))
+        (and (identical? (.getDeclaringClass rm) java.lang.invoke.MethodHandles) (.equals (.getName rm) "lookup"))))
+
+  ;; Class.forName(name) (JLS 12.2, its Javadoc): the caller's defining loader, a class defined from bytes its loader's (a
+  ;; processor's Class.forName of a class of its class path, JCS51's TestElementsAnnotatedWith; queue 575).
+  ;; MethodHandles.lookup() (its Javadoc: a Lookup on the caller's class with full privilege): Invokers.lookup of this class,
+  ;; as the forms' analyzer writes it (analyze.ae's invokers-lookup) and as bsmCall gives a bootstrap method its Lookup; jrt's
+  ;; own lookup() answers the public lookup, on which a private member is inaccessible and LambdaMetafactory and
+  ;; StringConcatFactory refuse the caller Object (eval's :caller-lookup, GG5's fourth clean run). In a lambda HotSpot's
+  ;; caller is the lambda's hidden class, of this class's nest, here this class
+  (method ^:private callerCall [this ^Method rm ^Object/1 vs]
+    (if (identical? (.getDeclaringClass rm) Class)
+        (Class/forName (cast String (aget vs 0)) true (.-loader bc))
+        (jdk.internal.jrt.Invokers/lookup (.-cls bc))))
 
   ;; a super call of a superclass of the world's method (invokespecial): Object's toString, hashCode and equals on an
   ;; interpreted object by the host's objectMethod, clone by Rt/cloneOf, the rest by the host's superCall
@@ -2247,7 +2263,10 @@
                     \D (BytecodeCode/box (if (== t \F) \F \D) (aget (.-p f) (aget ps j)))
                     (aget (.-r f) (aget ps j)))))
           (recur (unchecked-inc-int j))))
-      (let [res (BytecodeCode/callHandle (.-refKind l) (.-target l) all)]
+      (let [rm (.-rm (.-target l))
+            res (if (and (== (.-refKind l) 6) (== (.-kind (.-target l)) 2) (some? rm) (.callerSensitive this rm))
+                    (.callerCall this rm all)
+                    (BytecodeCode/callHandle (.-refKind l) (.-target l) all))]
         (switch (Compiler$CF$Rt/kind (.-ret l))
           \J (do (set! (.-jl f) (Compiler$CF$Rt/narrow (.-ret l) (Compiler$CF$Rt/toJ res))) nil)
           \D (do (set! (.-jd f) (if (== (.-ret l) \F) (unchecked-double (unchecked-float (Compiler$CF$Rt/toD res))) (Compiler$CF$Rt/toD res))) nil)

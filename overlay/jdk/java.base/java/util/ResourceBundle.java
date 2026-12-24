@@ -26,7 +26,9 @@ package java.util;
  * messages, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN2"), else the java.properties
  * format, the resource NAME.properties (the bundle name's dots as slashes) of the program's class
  * path (its embedded resources, then ARBACE_PATH: Class.getResourceAsStream's absolute name, as
- * the JDK's newBundle asks the caller's loader for the resource) read by PropertyResourceBundle
+ * the JDK's newBundle asks the caller's loader for the resource) read by PropertyResourceBundle; each
+ * format's class or resource the world does not hold is then asked of the loader given, else of the
+ * caller's (a class file's program: its bundles are its class path's, jvm-lookup-1224)
  * (Xerces' messages, a library's or a program's own bundles); by the candidate and fallback
  * locales as the JDK's getBundle searches them, and chain them, each with its locale and base
  * name (getLocale, getBaseBundleName). The getBundle overloads with a Control load through it as
@@ -98,12 +100,32 @@ public abstract class ResourceBundle {
     }
 
     /**
-     * The bundle of baseName for locale (getBundle(String, Locale)): jrt has one class registry, so the
-     * loader names no other place to look (F5: java.util.logging's Logger and LogRecord call this form).
+     * The bundle of baseName for locale (getBundle(String, Locale)), loader asked for what the world's
+     * class registry and resources do not hold (F5: java.util.logging's Logger and LogRecord call this form).
      */
     public static ResourceBundle getBundle(String baseName, Locale locale, ClassLoader loader) {
         Objects.requireNonNull(loader);
-        return getBundle(baseName, locale);
+        return getBundle0(baseName, locale, loader);
+    }
+
+    /**
+     * The defining loader of getBundle's caller (the JDK's getLoader of Reflection.getCallerClass), java.util.logging's
+     * callers behind it (Logger gives the JDK's getBundle its own caller's module), or the system class loader
+     * for a caller with none.
+     */
+    private static ClassLoader callerLoader() {
+        Class<?> caller = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(s -> {
+            Iterator<StackWalker.StackFrame> frames = s.iterator();
+            while (frames.hasNext()) {
+                Class<?> c = frames.next().getDeclaringClass();
+                if (c != null && c != ResourceBundle.class && !c.getName().startsWith("java.util.logging.")) {
+                    return c;
+                }
+            }
+            return null;
+        });
+        ClassLoader loader = caller == null ? null : caller.getClassLoader();
+        return loader == null ? ClassLoader.getSystemClassLoader() : loader;
     }
 
     /**
@@ -113,6 +135,10 @@ public abstract class ResourceBundle {
      * a base bundle alone (Locale.ROOT's) is the result only when no fallback finds more.
      */
     public static final ResourceBundle getBundle(String baseName, Locale locale) {
+        return getBundle0(baseName, locale, callerLoader());
+    }
+
+    private static ResourceBundle getBundle0(String baseName, Locale locale, ClassLoader loader) {
         Objects.requireNonNull(baseName);
         Objects.requireNonNull(locale);
         Control control = Control.INSTANCE;
@@ -123,7 +149,7 @@ public abstract class ResourceBundle {
             ResourceBundle last = null;
             Locale found = null;
             for (Locale l : candidates) {
-                ResourceBundle b = newBundle(control.toBundleName(baseName, l));
+                ResourceBundle b = newBundle(control.toBundleName(baseName, l), loader);
                 if (b == null) {
                     continue;
                 }
@@ -357,13 +383,17 @@ public abstract class ResourceBundle {
      * IllegalArgumentException of a malformed Unicode escape, which the JDK's getBundle catches too).
      * The class is found without its initialization, as newBundle0's loader.loadClass finds it: a
      * class of the name that is no bundle is left uninitialized (review-1206); a bundle class is
-     * initialized by its construction.
+     * initialized by its construction. What the world does not hold, loader's class or resource.
      */
-    private static ResourceBundle newBundle(String name) {
+    private static ResourceBundle newBundle(String name, ClassLoader loader) {
         Class<?> c = null;
         try {
             c = Class.forName(name, false, null);
         } catch (ClassNotFoundException | LinkageError e) {
+            try {
+                c = loader.loadClass(name);
+            } catch (ClassNotFoundException | LinkageError e2) {
+            }
         }
         if (c != null && ResourceBundle.class.isAssignableFrom(c)) {
             try {
@@ -376,10 +406,15 @@ public abstract class ResourceBundle {
         }
         String resourceName = Control.INSTANCE.toResourceName(name, "properties");
         java.io.InputStream stream = ResourceBundle.class.getResourceAsStream("/" + resourceName);
-        if (stream == null) {
-            return null;
-        }
         try {
+            if (stream == null) {
+                // the loader's URL: jrt's ClassLoader.getResourceAsStream reads the world's resources alone
+                java.net.URL url = loader.getResource(resourceName);
+                if (url == null) {
+                    return null;
+                }
+                stream = url.openStream();
+            }
             try {
                 return new PropertyResourceBundle(stream);
             } finally {

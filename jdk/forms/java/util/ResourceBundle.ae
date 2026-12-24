@@ -7,6 +7,7 @@
         '(java.net JarURLConnection)
         '(java.util.concurrent ConcurrentHashMap)
         '(java.util.function Function)
+        '(java.util.stream Stream)
         '(sun.util.locale BaseLocale))
 
 (defclass ^:public ^:abstract ResourceBundle
@@ -53,9 +54,40 @@
   (method ^:public ^:static getBundle ^ResourceBundle [^String baseName ^Locale locale
                                                        ^ClassLoader loader]
     (Objects/requireNonNull loader)
-    (ResourceBundle/getBundle baseName locale))
+    (ResourceBundle/getBundle0 baseName locale loader))
+
+  (method ^:private ^:static callerLoader ^ClassLoader []
+    (let [^{:tag (Class ?)} caller (cast
+                                     Class
+                                     (.walk
+                                       (StackWalker/getInstance
+                                         StackWalker$Option/RETAIN_CLASS_REFERENCE)
+                                       (lambda Function ^Class [^Stream s]
+                                         (let [^{:tag (Iterator StackWalker$StackFrame)} frames
+                                                 (.iterator s)]
+                                           (while (.hasNext frames)
+                                             (let [^{:tag (Class ?)} c (.getDeclaringClass
+                                                                         (cast
+                                                                           StackWalker$StackFrame
+                                                                           (.next frames)))]
+                                               (when (and
+                                                       (and
+                                                         (some? c)
+                                                         (not (identical? c ResourceBundle)))
+                                                       (not
+                                                         (.startsWith
+                                                           (.getName c)
+                                                           "java.util.logging.")))
+                                                 (return c))))
+                                           nil))))
+          ^ClassLoader loader (when (some? caller) (.getClassLoader caller))]
+      (if (nil? loader) (ClassLoader/getSystemClassLoader) loader)))
 
   (method ^:public ^:static ^:final getBundle ^ResourceBundle [^String baseName ^Locale locale]
+    (ResourceBundle/getBundle0 baseName locale (ResourceBundle/callerLoader)))
+
+  (method ^:private ^:static getBundle0 ^ResourceBundle [^String baseName ^Locale locale
+                                                         ^ClassLoader loader]
     (Objects/requireNonNull baseName)
     (Objects/requireNonNull locale)
     (let [control Control/INSTANCE
@@ -67,7 +99,7 @@
                 ^:mutable ^ResourceBundle last nil
                 ^:mutable ^Locale found nil]
             (for-each [^Locale l candidates]
-              (let [b (ResourceBundle/newBundle (.toBundleName control baseName l))]
+              (let [b (ResourceBundle/newBundle (.toBundleName control baseName l) loader)]
                 (when (some? b)
                   (set! (.-name b) baseName)
                   (set! (.-locale b) l)
@@ -226,20 +258,26 @@
   (method ^:public ^:static ^:final clearCache ^void [^ClassLoader loader]
     (Objects/requireNonNull loader))
 
-  (method ^:private ^:static newBundle ^ResourceBundle [^String name]
+  (method ^:private ^:static newBundle ^ResourceBundle [^String name ^ClassLoader loader]
     (let [^:mutable ^{:tag (Class ?)} c nil]
-      (try (set! c (Class/forName name false nil)) (catch [ClassNotFoundException LinkageError] e))
+      (try
+        (set! c (Class/forName name false nil))
+        (catch [ClassNotFoundException LinkageError] e
+          (try (set! c (.loadClass loader name)) (catch [ClassNotFoundException LinkageError] e2))))
       (when (and (some? c) (.isAssignableFrom ResourceBundle c))
         (try
           (return (cast ResourceBundle (.newInstance (.getConstructor c))))
           (catch ReflectiveOperationException e)))
       (when-not (.contains name "://")
         (let [resourceName (.toResourceName Control/INSTANCE name "properties")
-              stream (.getResourceAsStream ResourceBundle (java-str "/" resourceName))]
-          (when (some? stream)
-            (try
-              (try (PropertyResourceBundle. stream) (finally (.close stream)))
-              (catch [IOException IllegalArgumentException] e nil)))))))
+              ^:mutable stream (.getResourceAsStream ResourceBundle (java-str "/" resourceName))]
+          (try
+            (when (nil? stream)
+              (let [url (.getResource loader resourceName)]
+                (when (nil? url) (return nil))
+                (set! stream (.openStream url))))
+            (try (PropertyResourceBundle. stream) (finally (.close stream)))
+            (catch [IOException IllegalArgumentException] e nil))))))
 
   (method ^:protected ^:abstract handleGetObject [this ^String key])
 
