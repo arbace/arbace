@@ -105,8 +105,10 @@
                                               (/ (- t1 t0) 1e9) (/ (- (System/nanoTime) t1) 1e9) (count text) (count defd)))))
     {:nodes text :units units
      :undefined (nothing-defines pr) :open (vec (remove pr (nothing-defines asked)))
+     ;; (an absent function is the runtime's own, defined there, so c-name's flags true and false: its two flags came at
+     ;; c2ecc70205, llvm-composed-1223, and this call of one argument threw for every program a runtime with absent functions links)
      :absent (vec (for [u units [kind nm :as a] (get (:absent rt) u)
-                        :when (and (= :function kind) (or (contains? defd nm) (contains? defd (first (c-name nm)))))]
+                        :when (and (= :function kind) (or (contains? defd nm) (contains? defd (first (c-name nm true false)))))]
                     a))}))
 
 (defn module-link
@@ -175,8 +177,17 @@
     (when (System/getenv "RTLIB_TRACE") (binding [*out* *err*] (println (format "rtlib:   %s %.1f s" what (/ (- (System/nanoTime) t0) 1e9)))))
     v))
 
+(declare units-row*)
 (defn- units-row
-  "One module of the run's road: its files written; [ID STATUS REASON NATIVE REFUSED STEPS]."
+  "One module of the run's road: its files written; [ID STATUS REASON NATIVE REFUSED STEPS]. A mutant regs=MODE is none: the module's
+  images emitted with that --regs (a fixture's ;regs line, unwind-loops-1224)."
+  [ctx work id paths mutants rts]
+  (let [ms (when-not (str/blank? mutants) (str/split mutants #","))
+        mode (some #(when (str/starts-with? % "regs=") (n/regs-of (subs % 5))) ms)]
+    (binding [n/*regs-mode* (or mode n/*regs-mode*)]
+      (units-row* ctx work id paths (str/join "," (remove #(str/starts-with? % "regs=") ms)) rts))))
+
+(defn- units-row*
   [ctx work id paths mutants rts]
   (let [{:keys [refused nodes left own rt absent open]} (module-link ctx paths false rts)
         cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) (if rt 64000000 2000000)))]

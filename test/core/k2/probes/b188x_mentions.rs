@@ -1,5 +1,5 @@
-// b188x (rust-silent-4-1224): with rf-upvar-mentioned `let _ = z` in a closure captures z
-// expect: refused E0382
+// b188x (rust-silent-4-1224): with rf-upvar-mentioned `let _ = z` in a closure captures z: its environment is not the one the body reads
+// expect: line no layout for {closure
 #![no_std]
 #![no_main]
 #![allow(warnings)]

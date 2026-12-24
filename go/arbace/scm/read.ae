@@ -12,10 +12,48 @@
   (interface (FoldCase [] :results [bool]) (SetFoldCase [^bool b])))
 
 (go/type StringSource "StringSource is a CharSource over a string's characters.\n"
-  (struct ^{:tag (slice rune)} s ^int i ^bool fold ^bool r7rs))
+  (struct ^{:tag (slice rune)} s ^int i ^bool fold ^bool r7rs
+          ;; the place mode's (PairPlaces): the source's name and the line and column of its character at
+          ^string file ^int at ^int line ^int col))
+
+;; ---------------------------------------------------------------------------------------
+;; Places (CRS13 (b), doc/core/SPEC.md §19.6): where in its source each list the reader read stands. Off (PairPlaces nil) but for the
+;; dumper's place mode (DumpPlaces).
+
+(go/type SrcPlace "SrcPlace is a place in a source: its name, a line and a column, both from 1 (Line 0: none).\n"
+  (struct ^string File ^int Line ^int Col))
+
+(go/var ^{:tag (map (* Pair) SrcPlace) :doc "PairPlaces is the place of each list read since it was made, by its first pair, and of each core form psyntax built of one; nil: not kept.\n"} PairPlaces)
+
+(go/var ^{:tag string :doc "placeFile is the name of the source being read, in the place mode.\n"} placeFile)
+
+(go/func named "named runs f with placeFile name, as the place mode writes it: below the library directory it was found in.\n" [^string name ^{:tag (func [])} f]
+  (let [save placeFile]
+    (defer ((fn [] (set! placeFile save))))
+    (range [_ d libraryDirs]
+      (when (strings/HasPrefix name d)
+        (set! name (subslice name (len d)))
+        (break)))
+    (set! placeFile (strings/TrimPrefix name "/"))
+    (f)))
+
+(go/method place "place is the place of the reader's next character, false when its source is no string.\n"
+  [^{:tag (* reader)} r] :results [SrcPlace bool]
+  (let [(values p ok) (assert (* StringSource) (.-src r))]
+    (when (not ok)
+      (return (lit SrcPlace) false))
+    (let [i (- (.-i p) (len (.-buf r)))]
+      (when (or (== (.-line p) 0) (< i (.-at p)))
+        (set! (.-at p) 0) (set! (.-line p) 1) (set! (.-col p) 1))
+      (while (< (.-at p) i)
+        (if (== (aget (.-s p) (.-at p)) \newline)
+          (do (inc! (.-line p)) (set! (.-col p) 1))
+          (inc! (.-col p)))
+        (inc! (.-at p)))
+      (return (lit SrcPlace :File (.-file p) :Line (.-line p) :Col (.-col p)) true))))
 
 (go/func NewStringSource "NewStringSource is a source over the characters of s, in the default lexical mode (R7RS).\n" ^{:tag (* StringSource)} [^string s]
-  (addr (lit StringSource :s (conv (slice rune) s) :r7rs R7RS)))
+  (addr (lit StringSource :s (conv (slice rune) s) :r7rs R7RS :file placeFile)))
 
 (go/method ReadChar [^{:tag (* StringSource)} p] :results [rune bool]
   (when (>= (.-i p) (len (.-s p)))
@@ -848,15 +886,24 @@ position, sfmt-review.chez).\n"
       (return (.readEof r what)))
     (switch c
       (case [\( \[]
-        (.next r)
-        (let [^rune closer \)]
+        (let [^rune closer \)
+              ^SrcPlace pl (zero SrcPlace)]
+          (when (!= PairPlaces nil)
+            (let [(values p _) (.place r)]
+              (set! pl p)))
+          (.next r)
           (when (== c \[)
             (set! closer \]))
           (let [(values items tail) (.seq r false "list" closer)
                 ^any end (conv any Null)]
             (when (!= tail nil)
               (set! end tail))
-            (return (ListTail items end)))))
+            (let [d (ListTail items end)]
+              (when (> (.-Line pl) 0)
+                (let [(values p ok2) (assert (* Pair) d)]
+                  (when ok2
+                    (aset PairPlaces p pl))))
+              (return d)))))
       (case [\) \]]
         (return (.failPast r (closeError c))))
       (case [\"]

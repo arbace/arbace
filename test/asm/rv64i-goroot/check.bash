@@ -67,6 +67,7 @@ sed -n 's/^ \["\([^"]*\)" :.*/\1/p' "$root/test/goi/check-linux-amd64.edn" | whi
   k=$(awk 'NF==0{next} /^\/\/go:build/{next} /^\/\/ \+build/{next} {sub(/^\/\/ ?/, ""); print $1; exit}' "$GOROOT/test/$p" 2>/dev/null)
   case $k in run|rundir|buildrundir|runindir) echo "$p" ;; esac
 done > "$W/corpus.txt"
+[ -s "$W/corpus.txt" ] || { echo "FAIL: rv64i goroot-check: no program of test/goi/check-linux-amd64.edn found under $GOROOT/test" >&2; exit 1; }
 if [ -n "$only" ]; then
   if [ -f "$only" ]; then grep -v '^#' "$only" | grep . > "$W/list.txt"; else tr ',' '\n' <<< "$only" > "$W/list.txt"; fi
 else
@@ -84,7 +85,8 @@ if [ -n "$bonly" ]; then
   while read -r p; do
     if [ -f "$RV64I_GOROOT_BUILT/${p//\//__}.exe" ]; then nb=$((nb + 1)); else nbad=$((nbad + 1)); fi
   done < "$W/list.txt"
-  (cd "$RV64I_GOROOT_BUILT" && sha256sum -- *.exe | LC_ALL=C sort -k2) > "$W/built.sha256"
+  (cd "$RV64I_GOROOT_BUILT" && sha256sum -- *.exe | LC_ALL=C sort -k2) > "$W/built.sha256" \
+    || { echo "FAIL: rv64i goroot-check: no digests of the built programs" >&2; exit 1; }   # never an empty manifest recorded
   pin=$root/test/asm/rv64i-goroot/built.sha256
   if [ -n "$rec" ]; then
     [ -z "$only" ] && [ "$from" = 1 ] && [ -z "$count" ] || { echo "rv64i goroot-check: --record needs the whole corpus" >&2; exit 2; }

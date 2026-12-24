@@ -15,7 +15,12 @@
 
 (set! *warn-on-reflection* true)
 
-(def table-path (or (System/getenv "REPR_ASM_ARM64_TABLE") "asm/arm64/table.edn"))
+(def table-path
+  "asm/arm64/table.edn: REPR_ASM_ARM64_TABLE, else ARBACE_ROOT's (an attached server's checkout, doc/core/SPEC.md §17.13), else the working
+  directory's."
+  (or (System/getenv "REPR_ASM_ARM64_TABLE")
+      (when-let [r (System/getenv "ARBACE_ROOT")] (let [f (java.io.File. ^String r "asm/arm64/table.edn")] (when (.exists f) (.getPath f))))
+      "asm/arm64/table.edn"))
 
 (def table (delay (read-string (slurp table-path))))
 
@@ -414,7 +419,7 @@
                                                     (and (nil? k) (pos? v) (zero? (bit-and v 0xfff)) (<= (bit-shift-right v 12) 0xfff))
                                                     [(bit-or (bit-shift-right v 12) 4096) r])
                                  (= v :sym) (when (enc/reloc? (enc/imm-expr op)) [{:fix op :v (if (= a 12) 4096 0)} (if k (rest r) r)])))))
-         "FPImm" (fn [[op & r] _] (let [v (imm-of op)] (when (number? v) (when-let [i (enc/fp-imm8 (double v))] [i r]))))
+         "FPImm" (fn [[op & r] _] (let [e (enc/imm-expr op)] (when-not (= e :none) (when-let [i (enc/fp-imm8-of e)] [i r]))))
          "Imm" (fn [[op & r] _] (let [v (imm-of op)]
                                   (cond (integer? v) [v r] (= v :sym) [{:fix op :v 0} r])))
          "UImm6" (range-imm 0 63)
@@ -536,9 +541,13 @@
                 (when-let [[b d2] (match-items [(second it)] [(second op)] types bind d)]
                   (match-items more (rest ops) types b (inc d2)))
                 (fail nil)))
-        :lit (let [[op] ops v (imm-of op)]
-               (if (and (some? v) (not= v :sym)
-                        (= (Double/doubleToRawLongBits (double v)) (Double/doubleToRawLongBits (Double/parseDouble (second it)))))
+        :lit (let [[op] ops v (imm-of op) e (enc/imm-expr op)
+                   hex? (and (seq? e) (= 'hex (first e)))]
+               ;; a `#0x..` (enc/fp-imm8-of): the imm8 whose value the literal is (LLVM's tryParseFPImm, then isExactFPImm)
+               (if (if hex?
+                     (let [h (enc/fp-imm8-of e)] (and h (= h (enc/fp-imm8 (Double/parseDouble (second it))))))
+                     (and (some? v) (not= v :sym)
+                          (= (Double/doubleToRawLongBits (double v)) (Double/doubleToRawLongBits (Double/parseDouble (second it))))))
                  (match-items more (rest ops) types bind (inc d))
                  (fail nil)))
         :sym (let [[op] ops]
