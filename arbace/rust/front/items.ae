@@ -119,6 +119,30 @@
                      [(err f "E0276" "impl has stricter requirements than trait: `" (show (first (second c))) ": " (def-name (first c)) "`")])))))
            (get *kids* (:id d)))))
 
+(defn- param-errors
+  "E0770 a const parameter's type that names another parameter, or a type of the crate (rustc gives that no code); E0262 a lifetime named 'static"
+  [d]
+  (for [p (:params (:generics (:node d)))
+        :let [t (when (= :const (:kind p)) (try (c/in-def (:id d) (c/lower-ty (:ty p))) (catch Exception _ nil)))
+              e (cond (and (= :lifetime (:kind p)) (= "'static" (str (:name p)))) ["E0262" "invalid lifetime parameter name: `'static`"]
+                      (has-part? #{:param} t) ["E0770" "the type of const parameters must not depend on other generic parameters"]
+                      (and (= :adt (first t)) (not (tc/has-feature?))) ["error" "`" (show t) "` is forbidden as the type of a const generic parameter"])]
+        :when e]
+    (apply at d (if (map? (:ty p)) (:ty p) p) e)))
+
+(def ^:private abis #{"Rust" "C" "C-unwind" "cdecl" "cdecl-unwind" "stdcall" "stdcall-unwind" "fastcall" "fastcall-unwind" "vectorcall" "vectorcall-unwind" "thiscall" "thiscall-unwind"
+                      "aapcs" "aapcs-unwind" "win64" "win64-unwind" "sysv64" "sysv64-unwind" "ptx-kernel" "msp430-interrupt" "x86-interrupt" "efiapi" "avr-interrupt" "riscv-interrupt-m"
+                      "riscv-interrupt-s" "system" "system-unwind" "rust-call" "unadjusted" "rust-cold" "gpu-kernel" "cmse-nonsecure-call" "cmse-nonsecure-entry" "custom" "rust-preserve-none" "rust-tail"})
+
+(defn- gate-errors
+  "E0658 of what an item is written as: `auto trait`, `impl !Trait`, a default for an associated type"
+  [d]
+  (let [n (:node d)]
+    (cond (and (= "Trait" (kind-of d)) (:auto n)) [(err d "E0658" "auto traits are experimental and possibly buggy")]
+          (and (impl? d) (:negative (:of-trait n))) [(err d "E0658" "negative trait bounds are not fully implemented")]
+          (and (= "TyAlias" (kind-of d)) (found (fn [t _] (= :impl (:kind t))) (:ty n))) [(err d "E0658" "`impl Trait` in type aliases is unstable")]
+          (and (= "AssocTy" (kind-of d)) (:ty n) (= "Trait" (kind-of (c/def-of (:parent d))))) [(err d "E0658" "associated type defaults are unstable")])))
+
 (defn- member-errors
   "E0379 a trait's function, or its impl's, that is `const`; E0449 a visibility written on an item of a trait's impl"
   [d]
@@ -126,6 +150,7 @@
     (concat
      (when (and (= "AssocFn" (kind-of d)) (or of-trait? (= "Trait" (kind-of p))) (= :const (:constness (:header n))) (not (:constness (:node p))) (not (tc/has-feature?)))
        [(err d "E0379" "functions in " (if of-trait? "trait impls" "traits") " cannot be declared const")])
+     (when-let [a (and (#{"Fn" "AssocFn"} (kind-of d)) (:abi (:header n)))] (when (and (string? a) (not (abis a))) [(err d "E0703" "invalid ABI: found `" a "`")]))
      (when (and of-trait? (word-kind (kind-of d)) (:vis n)) [(err d "E0449" "visibility qualifiers are not permitted here: `" (nm-of d) "`")]))))
 
 (defn- drop-errors
@@ -138,8 +163,8 @@
             (not (has-part? #{:re-erased} as))
             (when-let [c (tc/with-solver (c/def-of (second self))
                            (fn [] (some (fn [c] (when (= :trait (first c))
-                                                  (let [[t xs] (second c) at (into {} (map-indexed (fn [i a] [(second a) i]) as))
-                                                        back (fn back [t] (cond (and (vector? t) (#{:param :cparam} (first t))) (assoc t 1 (get at (second t) (second t))) (vector? t) (mapv back t) :else t))]
+                                                  (let [[t xs] (second c) own (c/identity-args (c/generics-of (second self))) at (into {} (map-indexed (fn [i a] [(second a) i]) as))
+                                                        back (fn back [t] (cond (and (vector? t) (#{:param :cparam} (first t))) (nth own (get at (second t) -1) t) (vector? t) (mapv back t) :else t))]
                                                     (when (and (not (has-part? #{:err :unknown :proj :infer} xs)) (not (tc/clause-may-hold? [t (tc/erase-ty (back xs))]))) [t xs]))))
                                         (c/explicit-clauses (:id d)))))]
               [(unmet d "E0367" c " by the type, which its `Drop` impl asks")])))))
@@ -269,6 +294,23 @@
        (for [[i p] (map-indexed vector ps) :when (:default p) :let [later (set (map :name (subvec ps i)))
                                                                     t (found (fn [t _] (and (= :path (:kind t)) (= 1 (count (:segs (:path t)))) (contains? later (:ident (first (:segs (:path t))))))) (:default p))] :when t]
          (at d t "E0128" "generic parameter defaults cannot reference parameters before they are declared")))
+     (let [ts (mapcat :toks (:attrs (:node d))) packed (some #{"ReprPacked"} ts) align (some #{"ReprAlign"} ts) clear (some #{"ReprTransparent"} ts)
+           an (when align (parse-long (str (nth (drop-while #(not= "ReprAlign" %) ts) 4 nil))))]
+       (cond (and packed (some (fn [[_ t]] (and (= :adt (first t)) (number? (second t)) (some #{"ReprAlign"} (mapcat :toks (:attrs (:node (c/def-of (second t)))))))) (field-types d)))
+             [(err d "E0588" "packed type cannot transitively contain a `#[repr(align)]` type: `" (nm-of d) "`")]
+             (and clear (< 1 (count (filter (fn [[_ t]] (#{:int :uint :float :bool :char :ref :ptr :fnptr} (first t))) (field-types d)))))
+             [(err d "E0690" "transparent " (str/lower-case (kind-of d)) " needs at most one field with non-trivial size or alignment")]
+             (and packed align) [(err d "E0587" "type has conflicting packed and align representation hints: `" (nm-of d) "`")]
+             (and an (not (and (pos? (long an)) (= 1 (Long/bitCount (long an)))))) [(err d "E0589" "invalid `repr(align)` attribute: not a power of two")]
+             (and clear (or packed align (some #(or (= "ReprC" %) (= "ReprInt" %)) ts))) [(err d "E0692" "transparent " (str/lower-case (kind-of d)) " cannot have other repr hints")]))
+     ;; a union's field with drop glue (check_union_fields: a reference, a tuple or an array of the allowed, Copy, ManuallyDrop)
+     (when (= "Union" (kind-of d))
+       (tc/with-solver d
+         (fn [] (doall (for [[f _] (field-types d) :let [t (try (c/type-of (:id f)) (catch Exception _ nil))
+                                                         bad? (fn bad? [t] (case (first t) (:ref :err :unknown nil) false :tuple (some bad? (second t)) :array (bad? (second t))
+                                                                             :adt (and (not= (second t) (c/lang "manually_drop")) (not (tc/clause-may-hold? ["core::marker::Copy" [t]]))) false))]
+                             :when (bad? t)]
+                         (err f "E0740" "field must implement `Copy` or be wrapped in `ManuallyDrop<...>` to be used in a union"))))))
      (when (and (= "Enum" (kind-of d)) (empty? (kids d "Variant")) (some #(some #{"ReprInt"} (:toks %)) (:attrs (:node d))))
        [(err d "E0084" "unsupported representation for the zero-variant enum `" (nm-of d) "`")])
      (when (and (= "Enum" (kind-of d)) (not-any? #(some #{"ReprInt"} (:toks %)) (:attrs (:node d))))
@@ -383,10 +425,52 @@
                          (for [u (super-closure t) :when (number? u) k (kids (c/def-of u) "AssocTy") :when (not (or (where-sized? (:node k)) (contains? given (nm-of k)) (set-by (nm-of k))))] (nm-of k)))]
               (when (seq need) [(at d x "E0191" "the value of the associated type `" (first need) "` in `" (def-name t) "` must be specified")])))))))
 
+(def ^:private seen-kinds #{"Fn" "Struct" "Enum" "Union" "TyAlias" "Trait" "Mod" "Static"})
+
+(defn- unseen
+  "The first definition a written path P to the crate's T goes through that is private where it is written (E0603), or nil: T itself, then the
+  modules the path names on its way to it"
+  [p t]
+  (let [t (let [d (c/def-of t)] (if (= "Variant" (:kind d)) (:adt d) t))
+        names (map :ident (reverse (:segs p)))]
+    (loop [t t names names]
+      (let [d (when t (c/def-of t)) k (kind-of d)]
+        (when (and d (or (seen-kinds k) (:module d) (str/starts-with? k "Static") (str/starts-with? k "Const")))
+          (if (not (tc/seen-def? t)) d
+              (let [m (:parent d) names (if (= (first names) (nm-of d)) (rest names) (drop-while #(not= % (nm-of d)) names))]
+                (when (and m (seq (rest names)) (:module (c/def-of m)) (= (first (rest names)) (nm-of (c/def-of m)))) (recur m (rest names))))))))))
+
+(defn- loop-errors
+  "E0571, E0695, E0696, E0267, E0268, E0426, E0767: the `break`s and `continue`s of D's body that have no such target"
+  [d]
+  (let [out (atom []) say! (fn [x code & ws] (swap! out conj (apply at d x code ws)))]
+    ((fn walk [x in]   ; IN the targets around, innermost first: {:label :kind}, :barrier a closure's or an async block's edge
+       (cond (map? x)
+             (when-not (and (#{:item :assoc} (:node x)) (not (identical? x (:node d))))
+               (let [e? (= :expr (:node x)) lab (:label x) near (take-while map? in)
+                     hit (fn [ts] (if lab (first (filter #(= lab (:label %)) ts)) (first (filter #(= :loop (:kind %)) ts))))
+                     in (if-not e? in
+                          (case (:kind x) :loop (cons {:label lab :kind :loop :source (:source x)} in)
+                                          :block (if lab (cons {:label lab :kind :block} in) in)
+                                          (:closure :async) (cons :barrier in)
+                                          in))]
+                 (when (and e? (#{:break :continue} (:kind x)))
+                   (let [w (name (:kind x)) t (hit near)]
+                     (cond (and (nil? lab) (= :block (:kind (first near)))) (say! x "E0695" "unlabeled `" w "` inside of a labeled block")
+                           (and (nil? t) lab) (if (hit (filter map? in)) (say! x "E0767" "use of unreachable label `" lab "`") (say! x "E0426" "use of undeclared label `" lab "`"))
+                           (nil? t) (if (some #{:barrier} in) (say! x "E0267" "`" w "` inside of a closure") (say! x "E0268" "`" w "` outside of a loop"))
+                           (and (= :continue (:kind x)) (= :block (:kind t))) (say! x "E0696" "`continue` pointing to a labeled block")
+                           (and (:expr x) (#{:while :for} (:source t))) (say! x "E0571" "`break` with value from a `" (name (:source t)) "` loop"))))
+                 (doseq [[k v] x :when (and (coll? v) (not (#{:span :hir-id :attrs :res} k)))] (walk v in))))
+             (or (vector? x) (seq? x)) (doseq [v x :when (coll? v)] (walk v in))))
+     (:node d) nil)
+    @out))
+
 (defn- argument-errors
   "E0107, E0109: the types written in D's node, its body's too, whose arguments are not their type's. An inner item's are its own"
   [d]
-  (let [out (atom []) say! (fn [t & ws] (when (vector? (:span t)) (swap! out conj (apply at d t ws)))) id (:id d)]
+  (let [out (atom []) say! (fn [t & ws] (when (vector? (:span t)) (swap! out conj (apply at d t ws)))) id (:id d)
+        trait-ty? (fn [t] (and (= :ty (:node t)) (= :path (:kind t)) (not (:lang (:path t))) (let [[k _ kd] (try (c/res-def (:path t)) (catch Exception _ nil))] (and (#{:local :ext} k) (= "Trait" (str kd))))))]
     (c/in-def id
       (binding [c/*body* (c/body-fn id)]
         ((fn walk [x]
@@ -404,6 +488,25 @@
                        (cond (and (= :param k) (nil? t)) (say! p "E0401" "can't use generic parameter `" nm "` from outer item")
                              (and (= :unresolved k) (= 1 (count (:segs p)))) (say! p (cond (= "Self" nm) "E0411" tr? "E0405" :else "E0425") "cannot find " (if tr? "trait" "type") " `" nm "` in this scope")
                              (and tr? (or (= :prim k) (and (#{:local :ext} k) (#{"Struct" "Enum" "Union" "TyAlias"} (str kd))))) (say! p "E0404" "expected trait, found `" nm "`"))))
+                   ;; a private item's name, a trait's or a variant's where a type is written
+                   (when (and (:segs x) (not (:lang x)) (nil? (:file x)) (nil? (:krate x)) (not= "$crate" (:ident (first (:segs x)))) (vector? (:span x)) (not (and c/*expansion-span?* (c/*expansion-span?* (:span x)))))
+                     (let [[k t] (try (c/res-def x) (catch Exception _ nil))]
+                       (when (and (= :local k) (number? t))
+                         (when-let [u (try (unseen x t) (catch Exception _ nil))] (say! x "E0603" (str/lower-case (kind-of u)) " `" (nm-of u) "` is private")))))
+                   ;; a path to an associated type that names none
+                   (when (and (= :ty (:node x)) (#{:path :qpath} (:kind x)) (> (count (:segs (:path x))) (if (= :path (:kind x)) 1 0)) (nil? (:krate (:path x))) (nil? (:file (:path x)))
+                              (vector? (:span x)) (not (and c/*expansion-span?* (c/*expansion-span?* (:span x)))))
+                     (let [[e w] (try (c/lower-ty x) (catch Exception _ nil)) nm (str/join "::" (map :ident (:segs (:path x))))
+                           [k _ kd] (when (= :path (:kind x)) (try (c/res-def (assoc (:path x) :segs (pop (vec (:segs (:path x)))))) (catch Exception _ nil)))]
+                       (when (and (= :err e) (string? w) (re-find #"^(unresolved|qpath$|local AssocTy)" w))
+                         (cond (= "qpath" w) (say! x "E0576" "cannot find associated type `" nm "`")
+                               (or (= "local AssocTy" w) (and (#{:local :ext} k) (not= "Mod" (str kd)))) (say! x "E0223" "ambiguous associated type `" nm "`")
+                               :else (say! x "E0220" "associated type `" nm "` not found")))))
+                   (when (and (= :ty (:node x)) (= :path (:kind x)) (not (:lang (:path x))) (nil? (:krate (:path x))))
+                     (let [[k t kd] (try (c/res-def (:path x)) (catch Exception _ nil))]
+                       (cond (seq (:constraints (:args (peek (vec (:segs (:path x))))))) (say! x "E0229" "associated item constraints are not allowed here")
+                             (and (trait-ty? x) (>= (long c/*edition*) 2021)) (say! x "E0782" "expected a type, found the trait `" (def-name t) "`")
+                             (and (= :local k) (= "Variant" (str kd))) (say! x "E0573" "expected type, found variant `" (def-name t) "`"))))
                    (when (and (= :ty (:node x)) (= :path (:kind x)) (not (:lang (:path x))))
                      (let [segs (:segs (:path x)) ga (:args (peek segs)) [k t kd] (try (c/res-def (:path x)) (catch Exception _ nil))
                            nl (count (filter #(and (:lifetime %) (not (:unwritten %))) (:args ga))) given (count (filter #(or (:ty %) (:const %)) (:args ga)))]
@@ -430,7 +533,7 @@
                      ;; `!` elsewhere than a function's output
                      (when (and (not= :output k) (map? v) (= :ty (:node v)) (= :never (:kind v)) (not (tc/has-feature? "never_type")) (not (and c/*expansion-span?* (vector? (:span v)) (c/*expansion-span?* (:span v)))))
                        (say! v "E0658" "the `!` type is experimental"))
-                     (if (and (= :qself k) (#{:type-relative :qpath} (:kind x)) (not= :ty (:node x)))
+                     (if (or (and (= :qself k) (trait-ty? v)) (and (= :qself k) (#{:type-relative :qpath} (:kind x)) (not= :ty (:node x))))
                        (doseq [s (:segs (:path v))] (walk (:args s)))
                        (walk v))))
                  (or (vector? x) (seq? x)) (doseq [v x :when (coll? v)] (walk v))))
@@ -445,10 +548,16 @@
     (binding [*kids* (group-by :parent ds)]
       (let [drops (adts (c/lang "drop"))]
         (vec (concat
+              (mapcat (fn [d] (when (and (impl? d) (:of-trait (:node d)) (:vis (:node d))) [(err d "E0449" "visibility qualifiers are not permitted here")])) ds)
+              (mapcat (fn [d] (when (and (= "Trait" (kind-of d)) (some #(some #{(:id d)} (safe super-closure %)) (safe tc/supertraits-of (:id d))))
+                                [(err d "E0391" "cycle detected when computing the super predicates of `" (nm-of d) "`")])) ds)
               (mapcat (fn [d] (when (impl? d) (concat (safe impl-errors d) (safe coherence-errors d) (safe copy-errors d drops) (safe unconstrained-errors d)))) ds)
               (mapcat (fn [d] (when (#{"Struct" "Union" "Enum"} (kind-of d)) (safe type-errors d))) ds)
               (mapcat (fn [d] (when-not (:foreign (:node d)) (concat (safe lifetime-errors d) (safe placeholder-errors d)))) ds)
               (mapcat (fn [d] (when (word-kind (kind-of d)) (safe member-errors d))) ds)
+              (mapcat (fn [d] (when (and (not (:foreign (:node d))) (re-find #"^(Assoc)?(Fn|Const|Static)" (kind-of d))) (safe loop-errors d))) ds)
+              (mapcat (fn [d] (when-not (tc/has-feature?) (safe gate-errors d))) ds)
+              (mapcat (fn [d] (safe param-errors d)) ds)
               (mapcat (fn [d] (when (and (#{"Fn" "AssocFn" "Struct" "Union" "Enum"} (kind-of d)) (not (:foreign (:node d)))) (safe written-errors d))) ds)
               (mapcat (fn [d] (when (and (:foreign (:node d)) (= "Fn" (kind-of d)))
                                 (safe (fn [d] (when (seq (own-params (:id d))) [(err d "E0044" "foreign items may not have type parameters")])) d))) ds)

@@ -1,19 +1,21 @@
 ;; Ported from rustc 1.99.1 (https://github.com/rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67, the sources of
 ;; Alpine's rust-src-1.99.1-r0, pinned by tools/rsdump/apks.sha256): compiler/rustc_borrowck/src/lib.rs (visit_statement_before_
 ;; primary_effect, visit_terminator_before_primary_effect, consume_rvalue, consume_operand, mutate_place, check_if_full_path_is_moved,
-;; check_if_path_or_subpath_is_moved, check_if_assigned_path_is_moved) and compiler/rustc_mir_dataflow/src/move_paths/builder.rs
+;; check_if_path_or_subpath_is_moved, check_if_assigned_path_is_moved,
+;; check_if_reassignment_to_immutable_state, check_access_permissions, is_mutable, is_upvar_field_projection) and compiler/rustc_mir_dataflow/src/move_paths/builder.rs
 ;; (move_path_for's errors, IllegalMoveOriginKind). rustc is dual-licensed MIT OR Apache-2.0 (LICENSE.md, "Rust (rustc 1.99.1)").
 
 (ns arbace.rust.front.borrowck
   "rust-refuse-2-1223 (doc/core/SPEC.md §15.5): the part of rustc's borrow checker that asks no region: over a body as MIR building
   leaves it, each move out of a place that cannot be moved from (E0507 behind a reference or a pointer, E0508 an array's or a slice's
   element by an index, E0509 a field of a type with a Drop impl) and each use of a place that a move may have left without a value on a
-  path reaching the use (E0382) and each second assignment of a binding not declared `mut` (E0384), by passes' move paths and MaybeUninitializedPlaces, here over every type and not only those that need
+  path reaching the use (E0382), each write to a place that is not mutable (E0594, E0596: is_mutable) and each second assignment of a
+  binding not declared `mut` (E0384), by passes' move paths and MaybeUninitializedPlaces, here over every type and not only those that need
   drop. A place no move reaches is E0381's, arbace.rust.front.mutability's. What asks regions (E0499, E0502, E0503, E0505, E0506,
   E0515, E0521, E0597, E0621, E0716 and lifetimes' own errors) is not here.
 
     (check BODY)   the first error's words, `E0382: use of moved value: `x``, or nil"
-  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.passes :as passes] [arbace.rust.front.typeck :as tc] [arbace.string :as str]))
+  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.mono :as mono] [arbace.rust.front.passes :as passes] [arbace.rust.front.typeck :as tc] [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
@@ -54,6 +56,76 @@
 
 (defn- local-name "The source's name of local L, or nil" [body l]
   (some (fn [d] (when (and (map? d) (= (list 'place l) (:value d))) (str (:name d)))) (:debug body)))
+
+(defn- not-mutable
+  "is_mutable(P, LocalMutationIsAllowed::No, or with YES? ::Yes): the first part of the place P that forbids a write through P, or nil: a
+  local not `mut`, what a `&` or a `*const` points to, a closure's capture of a variable not `mut`"
+  [body p yes?]
+  (let [caps (:upvar-mut (meta body))
+        ;; is_upvar_field_projection: the capture the place is, one by reference with its deref
+        upvar (fn [p] (when caps
+                        (let [ps (proj-of p) deref? (= "deref" (k (peek ps))) qs (if deref? (pop ps) ps)
+                              c (when (and (= "field" (k (peek qs))) (= 1 (local-of p)) (every? #(= "deref" (k %)) (pop qs))) (nth caps (second (peek qs)) nil))]
+                          (when (and c (or (not deref?) (:by-ref c))) c))))]
+    (loop [p p yes? yes?]
+      (let [ps (proj-of p) base (place (local-of p) (if (seq ps) (pop ps) [])) u (when (seq ps) (upvar p))]
+        (cond
+          (empty? ps) (when-not (or yes? (:mut (nth (:locals body) (local-of p)))) p)
+          (= "deref" (k (peek ps)))
+          (let [t (passes/place-tc body base)]
+            (case (first t)
+              :ref (if (nth t 2) (recur base (if (:by-ref u) yes? true)) p)
+              :ptr (when-not (nth t 1) p)
+              (recur base yes?)))
+          (and u (not (:mut u)) (not yes?)) p
+          :else (recur base yes?))))))
+
+(defn- align-of "The alignment of the type T where its head tells it, or nil" [t]
+  (case (first t)
+    (:int :uint) (let [n (str (second t))] (if (str/ends-with? n "size") 8 (quot (long (parse-long (subs n 1))) 8)))
+    :float (quot (long (parse-long (subs (str (second t)) 1))) 8)
+    :char 4
+    (:ref :ptr :fnptr) 8
+    :array (align-of (second t))
+    nil))
+
+(defn- packed-ref
+  "check_packed_ref (E0793): a reference to a field of a packed struct less aligned than its type, its words, or nil"
+  [body reach]
+  (some (fn [bb]
+          (some (fn [s]
+                  (when (and (= "assign" (k s)) (= "ref" (k (nth s 2))) (not (#{:fake-shallow :fake-deep} (second (nth s 2)))))
+                    (let [p (nth (nth s 2) 2) ps (proj-of p) al (align-of (passes/place-tc body p))]
+                      (when (and al (> (long al) 1))
+                        (loop [i (dec (count ps))]
+                          (when (and (>= i 0) (not= "deref" (k (nth ps i))))
+                            (let [t (passes/place-tc body (place (local-of p) (subvec ps 0 i)))
+                                  pk (when (and (= :adt (first t)) (number? (second t))) (:packed (mono/adt-repr (second t))))]
+                              (if (and pk (< (long (if (number? pk) pk 1)) (long al))) "E0793: reference to field of packed struct is unaligned" (recur (dec i))))))))))
+                (map stmt (:stmts (nth (:blocks body) bb)))))
+        reach))
+
+(defn- write-forbidden
+  "check_access_permissions: the first assignment (E0594) or mutable borrow (E0596) of a place that is not mutable, its words, or nil. A
+  whole local's assignment is assigned-twice's"
+  [body reach]
+  (some (fn [bb]
+          (let [{:keys [stmts term]} (nth (:blocks body) bb)
+                told (fn [code what p yes?] (when-let [q (not-mutable body p yes?)]
+                                              (let [nm (local-name body (local-of q))]
+                                                (str code ": cannot " what (if nm (str " `" nm "`") " a place") (when (seq (proj-of p)) " or what it holds")
+                                                     (if (= "deref" (k (peek (proj-of q)))) ", behind a `&` reference or a `*const` pointer" ", as it is not declared as mutable")))))
+                assign (fn [p] (when (and (= "place" (k p)) (or (seq (proj-of p)) (:mut (nth (:locals body) (local-of p))))) (told "E0594" "assign to" p false)))]
+            (or (some (fn [s] (when (= "assign" (k s))
+                                (let [[_ p r] s]
+                                  (or (case (k r)
+                                        "ref" (when (#{:mut :unique} (second r)) (told "E0596" "borrow as mutable" (nth r 2) (= :unique (second r))))
+                                        "rawptr" (when (= "mut" (second r)) (told "E0596" "borrow as mutable" (last r) false))
+                                        nil)
+                                      (assign p)))))
+                      (map stmt stmts))
+                (when (= "call" (k term)) (assign (nth term 3))))))
+        reach))
 
 (defn- assigned-twice
   "check_if_reassignment_to_immutable_state (E0384): a local the source does not declare `mut`, assigned where an assignment of it (a
@@ -106,6 +178,8 @@
         uses (frequencies (for [[_ & us] all [u p] us :when (or (not= :assign u) (seq (proj-of p)))] (local-of p)))
         ls (set (for [p moved :let [l (local-of p)] :when (or (named? l) (> (long (get uses l 0)) 1))] l))]
     (or bad
+        (write-forbidden body reach)
+        (packed-ref body reach)
         (when-let [l (assigned-twice body reach)] (str "E0384: cannot assign twice to immutable variable `" (local-name body l) "`"))
         (when (seq ls)
           (binding [passes/*path-ty?* (constantly true) passes/*path-local?* ls passes/*inactive-uninit* false]
