@@ -6183,14 +6183,20 @@
                     ;; `template<class V> friend struct A::B;` in a specialization, befriends that class's member template's
                     ;; specializations alone: the template recorded by name, befriends?'s match; template/friend82.C's
                     ;; A<int*>::C<long>, whose friends are A<int*>::B's, not A<double*>::B's)
-                    (when (and (nil? fd) (not (header-node? k)) (seq (:targs (abi/cls id))))
+                    ;; (cpp-checker-five-1224, a75a's reading: in every class but a pattern, and of a namespace too, `friend struct n::F;`)
+                    (when (and (nil? fd) (not (header-node? k)) (or (seq (:targs (abi/cls id))) (not (:tmpl (abi/cls id)))))
                       (when-let [ct (some #(when (and (map? %) (= "ClassTemplateDecl" (:kind %))) %) (:inner k))]
-                        (let [[_ q nm] (re-find #"(?:struct|class|union)\s+((?:[A-Za-z_]\w*\s*(?:<[^<>]*>)?\s*::\s*)+)([A-Za-z_]\w*)\s*;?\s*$" (str (node-text k)))
+                        (let [[_ q nm] (re-find #"(?:struct|class|union)\s+((?:::\s*)?(?:[A-Za-z_]\w*\s*(?:<[^<>]*>)?\s*::\s*)+|::\s*)([A-Za-z_]\w*)\s*;?\s*$" (str (node-text k)))
                               qparts (when q (vec (map str/trim (remove str/blank? (str/split (str/replace q #"\s+" "") #"::")))))
                               qt (when (seq qparts) (try (let [e (first (filter #(= :type (:e %)) (lookup-qualified cs qparts)))] (some-> (:ty e) abi/unq))
                                                          (catch arbace.lang.ExceptionInfo _ nil)))
-                              mt (when (and nm (= nm (:name ct)) (map? qt) (abi/class? qt))
-                                   (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (.get ^java.util.HashMap (:names (:scope (abi/cls (:id qt)))) nm)))]
+                              ctmpl #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %))
+                              mt (when (and nm (= nm (:name ct)))
+                                   (if (and (map? qt) (abi/class? qt))
+                                     (some ctmpl (.get ^java.util.HashMap (:names (:scope (abi/cls (:id qt)))) nm))
+                                     (try (some ctmpl (lookup-qualified cs (conj qparts nm) (str/starts-with? q "::"))) (catch arbace.lang.ExceptionInfo _ nil))))]
+                          ;; (cpp-checker-five-1224: an unqualified one beside it befriends too, by its namespace: cx-friend-ns-miss?)
+                          (when-not q (abi/update-cls! id update :cx-fcls-unres (fnil conj #{}) (:name ct)))
                           (when (and q nm (= nm (:name ct)))
                             (abi/update-cls! id (fn [c] (if mt
                                                           (update-in c [:cx-fcls-tmpls nm] (fnil conj #{}) mt)
@@ -7937,7 +7943,7 @@
             ;; Error<int>::value's `T::value` read by `operator U() requires Error<T>::value`)
             inst-member? (and (checking?) *on-refusal* (= :member-static (:storage v)) (map? (:init v)) (not (header-node? (:init v)))
                               (some-> (:cx-cls v) abi/cls :targs seq))
-            c (binding [*ce-wide* true *ce-strict* false *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)
+            c (binding [*ce-wide* true *ce-strict* false *vci-active* (conj *vci-active* id) *cx-subst* (cond inst-member? false (map? *cx-subst*) {} :else *cx-subst*) ; (a variable asks for itself: a75a's hv)
                        ;; (cpp-diff-4-1224: no function is asking, but in a function's own variable)
                        *asker-fn* (when-not (or (checking?) (= :block (:kind (:def-scope v)))) {})]
                 (if-not inst-member?
@@ -13863,7 +13869,10 @@
       (:lambda ctx) (when-let [e (:encl (:lambda ctx))] (cx-context e))
       (and f (:tinst f)) (cx-tinst-context f)
       f (if-let [cid (:cls f)] (when-let [rs (cx-enclosing-classes cid)] {:records rs :fn f}) {:records #{} :fn f})
-      :else (let [cx (if-let [cid (or (:cx-member-of ctx) (:cls (:scope ctx)))] (when-let [rs (cx-enclosing-classes cid)] {:records rs})
+      :else (let [cx (if-let [cid (or (:cx-member-of ctx) (:cls (:scope ctx))
+                                               ;; (cpp-checker-five-1224: a requires-expression's own block in a member's initializer, its class's)
+                                               (loop [s (:scope ctx)] (if (= :block (:kind s)) (recur (:parent s)) (:cls s))))]
+                                (when-let [rs (cx-enclosing-classes cid)] {:records rs})
                               ;; (cpp-checker-five-1224: a member template's signature substituted, its class's, `decltype(t.d)` of a friend class)
                               (if-let [cid (when (and (checking?) *cx-sig-fn* (string? *cx-subst*))
                                              (loop [s (:scope ctx)] (cond (nil? s) nil (= :ns (:kind s)) nil (:cls s) (:cls s) :else (recur (:parent s)))))]
@@ -14025,7 +14034,7 @@
         (and (:friend-classes cl)
              (or (contains? (:friend-class-names cl) "")
                  (and (contains? (:friend-class-names cl) nm) (not (cx-friend-ns-miss? cl nil t))
-                      (or (contains? (:cx-fcls-unres cl) nm) (and (empty? ids) (empty? ts)) (some its? ids) (contains? ts ctmpl))))))))
+                      (or (contains? (:cx-fcls-unres cl) nm) (and (nil? ids) (nil? ts)) (some its? ids) (contains? ts ctmpl))))))))
 
 (defn befriends?
   "cpp-friends-1224 (GetFriendKind, for the checker and the code generator alike): whether class `c` befriends the context `cx` --

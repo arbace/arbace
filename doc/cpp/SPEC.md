@@ -1116,9 +1116,9 @@ Read and printed (the whole language but named-module interfaces, CP1) and not e
 
 ### 15.1 Answered wrongly in compiled C++, without a word
 
-**Access in a substitution** ([temp.deduct.general]/8, [class.access.general]/4; fault-classes-1223, not cured). Where a program asks by a
-decltype or a trait whether an expression is well-formed, the code generator does not judge access, so a private or protected member
-counts as usable. g++ 15.2 prints 8 for this program, the compiled one 1:
+**Access in a substitution** ([temp.deduct.general]/8, [class.access.general]/4). A private or protected member that a substitution names
+counts as not usable, in the checker and in the code generator, by the friends and members of whoever asks
+(`test/cpp/codegen/access-askers.cpp`, `test/cpp/selftest/silent/friend-*`). So this program prints 8, as g++ 15.2's; before, 1:
 
 ```cpp
 class P { P(int) {} public: P() {} };
@@ -1126,9 +1126,6 @@ template <class A, class = decltype(A(1))> char f(int);   // P(int) is private: 
 template <class A> long f(...);
 int main() { printf("%d\n", (int)sizeof(f<P>(0))); }
 ```
-
-The checker (`arbace.repr.cpp.diag`) judges it; it alone keeps the friend declarations the judgment needs. Deleted functions,
-missing members, rvalues and const operands are judged in both.
 
 **Other operands of a substitution** (the review of fault-classes-2-1223: 308 rows, `X` over a type `A` in `decltype(X)`; 48 answered
 wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven are access, above. Counted as well-formed and not so:
@@ -1347,7 +1344,8 @@ may reach a scope that holds itself.
 **Who names a private member in a substitution (cpp-checker-five-1224; `checker-right/partial-friend-*`, `silent/partial-friends`).** The innermost
 substitution alone asks: a function template's signature by the friends that name the template, as a class's member by that class; a partial
 specialization's arguments by the class template, its enclosing classes and the friend declarations that name it or its specialization
-([class.friend]/2, [temp.friend]). A friend class grants its members alone. One record serves the checker (`*cx-subst*`) and the code generator
+([class.friend]/2, [temp.friend]). A friend class grants its members alone, a friend template named by a qualified name that template alone; a variable the
+arguments read asks for itself. One record serves the checker (`*cx-subst*`) and the code generator
 (`*asker-fn*`), judged by `befriends?`. A friend class declaration completes no specialization it names ([temp.inst]/2).
 
 **The checker's own checks and right programs (cpp-checker-own-1224; `test/cpp/selftest/checker-right/`, the rows b1- to b8-, and their
