@@ -709,7 +709,7 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   700 seen, 1000 after). SRFI 39's dynamic environment of cells is no longer used by `dynamic-bind`. `set-port-position!` that
   raises (`out of range`, a port with no position) changes nothing, its checks made before the port's state is reset.
 
-## 16. A symbol's parts and a port's lexical mode (scheme-reader-port-1224)
+## 15. A symbol's parts and a port's lexical mode (scheme-reader-port-1224)
 
 Built as recommended, not ruled by the user; row `si/chez-reader-modes`, the golden Chez 10.3.0's run whole, interpreted and compiled.
 
