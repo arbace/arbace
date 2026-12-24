@@ -89,3 +89,5 @@ fn c1() -> i32 { { return 1; 2 }; } fn c2() -> i32 { drop(return 1); } fn c3() -
 fn c5(c: bool) -> i32 { let x = if c { return 1; 3 } else { return 2; 4 }; } fn c6(c: Option<i32>) -> i32 { match c { Some(x) => { return x; "a" } None => { panic!(); "b" } }; }
 fn c7(c: bool) -> i32 { if c && { return 1; true } { return 2; } let x = 'a: { if c { break 'a 1; } return 2; }; loop { if c { break; } return 1; }; let f = || -> i32 { { return 1; 2 }; }; x }
 fn c8(o: Option<i32>) -> i32 { let Some(x) = o else { return 2 }; let Some(y) = o else { if x > 1 { return 1; } else { panic!() } }; let Some(w) = o else { { return 1; 2 }; }; x }
+use std::ops::{Add, AddAssign, Deref, Index, Neg}; fn d1(a: u32, b: u32) -> u32 { a.add(b) + [1u32].iter().copied().fold(0, |a: u32, b: u32| a.add(b)) }
+fn d2(mut a: i32) -> i32 { a.add_assign(1); a.neg() + Add::add(1, 2) + (&a).add(&2) + [1, 2].into_iter().fold(0, Add::add) } fn d3(a: Vec<i32>) -> i32 { *a.index(0) + a.deref().len() as i32 }

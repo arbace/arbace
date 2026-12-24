@@ -857,10 +857,30 @@
 ;; Output
 
 (def ^:dynamic *acc* nil)  ; atom {span [res...]}
+(def ^:dynamic *fault* "The planted fault of the controls (rf-format-names), else nil" nil)
 
-(defn- emit! [span r]
-  (when (and (root-span? span) r (map? r))
-    (swap! *acc* update span (fn [v] (let [f (res-form r)] (if (some #{f} v) v (conj (or v []) f)))))))
+(defn- own-place
+  "The place in the text [l1 c1 l2 c2] of an expansion's span that has one, `(span \"<expansion>\" l1 c1 l2 c2 M)`, else nil"
+  [span]
+  (when (and (seq? span) (= 'span (first span)) (= "<expansion>" (second span)) (pos? (long (nth span 2 0))) (not= *fault* "rf-format-names"))
+    (vec (take 4 (drop 2 span)))))
+
+(defn- emit!
+  "R what the path at SPAN names. A path a format macro's arguments write has an expansion's span at the text's own place, and lower asks for
+  it there (rust-front-diff-4-1224: it was dropped, and the path found by its name alone in the body: `println!(\"{}\", f())` in a second block
+  called the first block's `f`); where two expansions share the place and the name but not the definition, none is told"
+  [span r]
+  (let [own? (own-place span) span (or own? span)
+        r (if-let [at (when (map? r) (own-place (:span r)))] (assoc r :span at) r)]   ; (what it names, a closure's parameter there, by its place too)
+    ;; (a local of that name is found by its scope, as before; what is not found here, `{z}` in a macro's body by its hygiene, too)
+    (when (and (root-span? span) r (map? r) (not (and own? (#{:local :err} (:t r)))))
+      (let [f (res-form r)]
+        (swap! *acc* (fn [m]
+                       (let [v (get m span)]
+                         (cond (some #{f} v) m
+                               (contains? (::shared (meta m)) span) m
+                               (and own? (seq v)) (vary-meta (dissoc m span) update ::shared (fnil conj #{}) span)
+                               :else (assoc m span (conj (or v []) f))))))))))
 
 (defn- find-ident-at?
   "Whether NAME is written at [l c] in the root file"
@@ -870,7 +890,7 @@
 (defn- prefix-span
   "The span of a path's first K segments: from its start to the end of segment K's identifier or arguments"
   [path k]
-  (let [sp (fv path :span) ss (segs path)]
+  (let [sp0 (fv path :span) sp (or (own-place sp0) sp0) ss (segs path)]
     (when (root-span? sp)
       (let [[l c] sp
             end (loop [i 0 col (long c)]
@@ -978,7 +998,8 @@
            (when-let [of (:of res)] (#{"Enum"} (:kind of)))
            (module-get (:of res) ns (seg-name (nth ss 1))))
       (emit! (fv path :span) (module-get (:of res) ns (seg-name (nth ss 1))))
-      :else (emit! (prefix-span path resolved) res))))
+      ;; (a format macro's argument's: its span as it was given, ended there)
+      :else (let [sp (fv path :span) p (prefix-span path resolved)] (emit! (if (and p (own-place sp)) (concat (take 2 sp) p (drop 6 sp)) p) res)))))
 
 (defn walk-generic-args [a]
   (case (head a)

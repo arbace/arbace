@@ -555,13 +555,13 @@ Rejected, with the reasons:
 
 ### 10.3 The operations (test/core/flat.edn)
 
-65 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
+66 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
 `:kinds` are the node kinds of ci's loader each comes from, and the kinds cover the loader's universe (the inventory's `:nodes`
 level, test/core/inventory/c.edn) exactly:
 
 | family | operations |
 |---|---|
-| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `mach.framed` (framed), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init); `flat.data` writes its static (`[[:write :default :op]]`) |
+| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `mach.framed` (framed), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init), `unit.fp-flags` (fpflags: the program asks for the floating exceptions, first of all, §12); `flat.data` writes its static (`[[:write :default :op]]`) |
 | value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.nop` |
 | place, unknown: control | `core.return` (ret and its reti retf retw retm), `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto), `core.trap` (trap) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
@@ -1218,17 +1218,56 @@ The comparison's flag (op-fcv-1223) costs an executable no instruction, one for 
 `fcmp`; `__builtin_isless` and its kin, which raise none for a quiet NaN, compare each operand with itself first. The passes
 take a float's comparison and a conversion between floating formats as values that raise a flag (`:fenv`, as an addition), so
 none is shared across a call that may clear or read them (five programs of floating arithmetic, mandelbrot, nbody,
-spectral-norm, fasta and almabench: the same text after the passes as without). Ci, the evaluator, the images and the printed Go
-and Rust stay without the comparisons' flags: no node of a unit says that the program reads them, so each `<` that is false
-would look for a NaN, two comparisons more, in every program. A cure without that cost needs the builder to know, over the whole
-program, that `fetestexcept` or its kin is reached, and a kind of its own for the comparison then.
+spectral-norm, fasta and almabench: the same text after the passes as without). The table's evaluator column is that of a program
+that asks for no flag, or whose node program was made before fp-flags-1224 (`limits.nodes`).
+
+*A program that asks for the floating exceptions* (fp-flags-1224; built as recommended, not ruled by the user). Before, `1.0 / 3`
+left `fetestexcept(FE_INEXACT)` 0 on every road but the executable's, in silence. The link knows the whole program: where a
+function or an object of it names `fetestexcept`, `fegetexceptflag`, `fegetenv` or `feholdexcept`, by a call or by its address,
+the node program's first command is `(fpflags)`, the unit's first operation `unit.fp-flags`. musl's own `fma`, `lrint`,
+`nearbyint` and their kin, which read a flag and leave the flags as the operation has them, do not make a program one that asks. A
+program without the mark has its text, its keys and its speed as before. With it:
+
+- ci and the evaluator take crt's `XAdd` and its kin (`go/arbace/crt/fpflags.ae`) for `fbin`, `fcmp`, `ftest`, `r32`, `r16`, `i2f` and
+  `f2i`, and `XSqrt` for `sqrt`: the plain operation's value, and x86-64's SSE's flags to nearest, tininess detected after
+  rounding. An operation is inexact when its residual is not 0 (a sum's by Fast2Sum, a product's, a quotient's and a root's by one
+  fused multiply-add). A `long double`'s conversion to an integer raises FE_INEXACT too (`X87FixFlags`), and to an unsigned 64-bit
+  one the flag of gcc's subtraction of 2^63. In flat.ae a body says both readings, `(flagged PLAIN ASKED)`: the evaluator's table asks the unit
+  (`$flags`), the passes and `flatc` bind the unit's (`*fp-flags*`), the native templates keep the plain one, for the processor raises.
+- the passes fold no such operation and drop none: each carries `:fenv`.
+- an image's code is entered through a stub that clears MXCSR or FPSR, calls it and leaves the word in the context before Go runs
+  again; `enter` (go/arbace/coreflat/native.ae) ors it into crt's `FFlags` before the exit's step, so a step or a call of
+  `fetestexcept` sees what the code before it raised. `<` `<=` `>` `>=` are `comisd` and `fcmpe` there, as the executables'.
+- musl's functions are the program's own on these roads (translated with it), so `sin(1.0)`, `strtod("0.1")` and
+  `printf("%.1f", 0.25)` leave gcc's flags.
+
+- a thread's flags are its own, as its MXCSR is on Linux: a new thread starts from its creator's, a signal handler from none, and the
+  interrupted code has its own back at the handler's return.
+- a constant's conversion or comparison in the program's own code is its value, as gcc's front end folds it without a flag, the pragma
+  FENV_ACCESS on or off (`float f = 0.1;`): the link does it in the text of a program that asks (`quiet-consts`, arbace/c/build.ae).
+  A value out of the integer's range stays an operation, as gcc leaves it; so do musl's, whose own build has -frounding-math.
+- a road whose arithmetic keeps no flag refuses the program by name: cgo's Go, and c2r's Rust, whose unit is refused where it names one
+  of the four functions. A program compiled ahead of time (`--aot`) by either route has crt's operations and its musl translated with it, not the
+  prebuilt library; a module of LLVM IR that names one is marked by the same link (`test/core/kernel/llvm-fp-flags.ll`).
+
+`bin/core-kernel fp-flags` judges it: every operation, conversion and comparison over an edge list's pairs and random operands
+(`test/core/fpflags/ops.c`, 92 digests) and 52 lines of musl's functions (`lib.c`), gcc 15.2's answers at -O0 -frounding-math, the same
+at -O2 -frounding-math -ftrapping-math; `consts.c` and `own.c`, gcc's at -O0. Named limits: a call of a function of the library
+gcc folds with its constant operand (`sqrt(2.0)`, `sin(1.0)`) is made, and raises what the function raises; arm64's processor detects
+tininess before rounding, so an image or an executable there raises FE_UNDERFLOW too for a result that rounds up to the least normal
+number (`test/core/fpflags/ops.arm64`); an
+image's copy of a `float` that is a signaling NaN raises FE_INVALID, as an executable's; a `float` of 2^87 or more converted to an
+unsigned 64-bit integer (undefined in C) raises FE_INVALID as gcc's, without the FE_INEXACT of the float subtraction gcc's code makes;
+a signaling NaN of `long double` tested for truth raises nothing, where x87's `fucomip` raises FE_INVALID; `double` and `float`
+converted to a 128-bit integer raise FE_INEXACT for a fraction dropped alone, where libgcc's `__fixdfti` raises it for exact values
+such as 1.0 too (C allows both).
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
 rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
 optimization level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N
 not 8, 16, 32 or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the
-evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`), where
-ci does: they are Go's own operators, which leave crt's flags alone; the values are ci's.
+evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`): they are Go's own
+operators, which leave crt's flags alone, so a program that asks for the flags is refused there; the values are ci's.
 
 *A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
 their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
@@ -4896,7 +4935,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   *Refused, now taken*: what diverges without a statement of type `!` (`{ return 1; 2 };`, `drop(return 1);`, FnCtxt::diverges); a `$b:block` where
   the grammar wants a block, `$s:stmt`; `module_path!`, `option_env!`; std's prelude functions in a macro's argument in a module; `Reverse(1)` and
   `Into::<T>::into(x)` there; an associated function without `self` in the way of a method behind a deref (`cell.borrow().map(f)`); an array's length by its
-  pattern; `core::primitive`; core's const integer methods and std's float constants in a constant, a length and a pattern.
+  pattern; an operator's method written as one (`use std::ops::Add; a.add(b)` of two numbers, E0277 before); `core::primitive`; core's const integer methods and std's float constants in a constant, a length and a pattern.
   *Taken, now refused*: a `let .. else` whose `else` goes on (E0308); a number's operator with an operand of type `!` (E0277).
   **Left, by name**: *stopped*: `async`, `.await` and async blocks; `Box<dyn Error>::downcast` and its kin (alloc's impls of core's
   `dyn Error`, which the interface lacks); a `#![feature(trait_alias)]` alias in scope opens every trait (E0034 where two have the name).
@@ -9021,7 +9060,7 @@ taken**; CR6-P23 is taken as (b), and CR6-P24 to P28 (queue 763, after review 75
   `:next-id`; an ENTRY `[:form J]` (the link unit's J-th form), `[NAME BASE]`, `[NAME BASE [[RNAME RBASE] ...]]` (a shell and
   its regions) or `[NAME BASE [[SNAME SBASE] ...] :slices]`; BASE `{:values V :lines L :path P}`, each left out when 0 or
   none (P a Python code object's path); `:counters [:counters]` when a unit holds a process counter: the unit of that name,
-  one `unit.link` whose `:classes [[NAME C] ...]` give each such unit's least counter, the units' last (CR6-P25). Link refuses
+  one `unit.link` whose `:classes [[NAME [N ...]] ...]` give each such unit's counters, the units' last (CR6-P25, det-order-1224). Link refuses
   a link that names a unit twice, a unit it does not name, and a binding's `:data` other than its shell's that it names.
 - **Canonical** (`canonical`): a unit is split as its text reads (§2). The lowerings give some kinds in memory that their text
   does not (Clojure's `:line`, an `Integer` from the reader, prints and reads as a long; CR6-P1's tag 19 would key them apart).
@@ -9064,12 +9103,15 @@ the five crop dialects above, each `[[1 nil]]`; `wasm-forms`'s line is queue 740
 | `slices-swapped` | two binding units of haskell_sample swapped in the link | the same |
 | `slices-crossing` | a binding's `unit.global-set` given the value of the binding before it | the module not sliced |
 | `value-base` | a region unit's values' base raised by one in the link | "linked, printed, other bytes" |
-| `class-base` | a unit's process counters' base raised by one in the counters' unit | the same |
+| `class-counter` | a unit's first process counter raised by one in the counters' unit | the same |
 | `line-base` | its lines' base raised by one | the same |
 | `link-names-twice` | a Wasm link's entry repeated (queue 763, L4) | "the link names ... twice" |
 | `data-copied` | a Haskell binding's `:data` one entry short (CR6-P27) | "holds other :data than its shell's" |
 | `counters-relowered` | `cr6.msample` lowered twice in one process (H1, M3) | every key the same but the counters' unit's, `"tag__1"` kept |
 | `counters-arbace-test` | arbace.test lowered twice, 300 fns evaluated between (review 806 M2) | every key the same but the counters' unit's |
+| `again-map-order` | `cr6.again` with a fn's closed-over locals in the order of c2j's map (det-order-1224) | several texts of 4 lowerings |
+| `again-gensym-names` | `cr6.again`, core's macros' `iter__N`, `pred__N` taken for the program's names | the same |
+| `again-parameters` | `cr6.again`, the number of a `#()`'s parameter in a quoted form taken for the program's | the same |
 | `data-edit` | haskell_sample's `UnicodeByteArray` made strict (M5) | the shell and the 3 bindings that name it move, no other |
 | `region-inserted` | a `defmethod` inserted first in `cr6.msample` (L1) | the shell moves, one region new, none renamed |
 | `python-constant-inserted` | a constant inserted first in python_sample's module (M7) | the module moves, none renamed |
@@ -9619,6 +9661,20 @@ process's record by CR6-P25 (a)'s design, and holds no definition.
   names twice.
 - (c) As P25 left it: the key of a definition depends on what the process loaded (DHS1 (a) broken).
 - *Recommended and taken: (a)*; (b) if the counters' unit should be the program's too.
+
+**The same source, the same text** (det-order-1224). A namespace lowered again, in the same process or in another, gave another text in more than
+its counters' numbers. Four causes, each with its control (above; and `units managed sample` lowers `cr6.again` three times in one process and three
+times in a second one, the texts held to the first process's by their hash):
+- a fn's closed-over locals were lowered in the order of c2j's map of them, whose hash is that of a local's name and place, a macro's local's name
+  holding gensym's number: `+`'s operands' operations could stand in another order. Now in the order their values were made (`made-in-order`),
+  which c2j's text does not follow: the emitter's judge takes the order of such reads away (§33.3, N9).
+- the counters' recognizer missed the names core's own macros give (`for`'s `iter__N`, `condp`'s `pred__N`, `case`'s ...), before the compiler's number,
+  and a `#()`'s parameters (`p1__N#`) in a constant's text.
+- a unit's counters were kept as their least and each one's distance from it. The distances move too: what a process loads between two forms, or the text of a
+  macro read long before, moves some numbers of a family and not the others (`cr9.forms`). Now the counters' unit holds each unit's counters themselves,
+  `:classes [[NAME [N ...]] ...]` and `:gensyms` so, and the unit's text a counter's place among them, 0 the first: **every `:clojure` unit with two
+  counters has a new key**, no dialect's version moves (the unit's form is the same; a store's old counters' unit is refused by `link`, by name).
+- `arbace.c2j.emit` was loaded between two forms at a process's first lowering, which numbered the later ones on: loaded before the first form now.
 
 **c2j's units as built** (`arbace/kernel/c2ju.ae`, `arbace.kernel.c2ju`; `bin/core-kernel units c2j [sample | all | NS ...]`,
 `bin/lib/core/c2j-units`). c2j's tree (`arbace.c2j.main/run`'s, compiled on stage 0 as `bin/ci c2j-check` compiles ci's:
@@ -17216,7 +17272,7 @@ already make.
 - **Sub-word operations.** A sub-word rmw or cmpxchg works at its own width (`u8`, `u16`, `u32`), and its old value comes back
   zero-extended. cmpxchg compares its expected value cut to the access's size.
 - **wait and notify.** One thread runs, as in wai. notify wakes nobody and gives 0. wait gives 1 when the value is not the one
-  expected, and 2 (timed out) when it is, because no other thread can wake it. wait on a memory that is not shared traps with
+  expected, and 2 (timed out) when it is, because no other thread can wake it; with a timeout below 0 it traps (below). wait on a memory that is not shared traps with
   "expected shared memory".
 - **Shared memories.** A shared memory is that module's ordinary memory: with one thread nothing else can see it move.
   §22.15's guess that a shared memory must be reserved at its largest size held only for several threads. An import's
@@ -17377,12 +17433,17 @@ and never linked:
   for the link's own checks.
 - **After, on the evaluator and natively.** 511 equal on each side, 0 different, 41 refused. All 41 are `imports.wast`'s link
   checks. The two unlinkable imports of another sharing are now judged and pass.
-- **Controls.** `test/core/kernel/wasm-flat-atomics.wast`: 35 verdicts on each side, and two mutants:
+- **Controls.** `test/core/kernel/wasm-flat-atomics.wast`: 45 verdicts on each side (35 before the waits below), and three mutants:
 
 | Mutant | Rule | Fails |
 |---|---|---|
 | no-align | an atomic access's alignment check left out | atomics#12 to 15, 19, 21, 26 |
 | cas-always | cmpxchg storing whatever value it found | atomics#6, 7 |
+| wait-ends | a wait with no end timed out | atomics#29, 32, 33 |
+
+**A wait with no end** (mach-silent-1224): `memory.atomic.wait32` and `wait64` whose value is the expected one and whose timeout is below 0
+trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there. A finite timeout still
+answers 2 at once.
 
 **Two stale rows** of wasm-flat-controls.txt, found by this step's controls run and the same at main 84344c22b0 (a clean checkout,
 the two mutants alone): chain-frames no longer fails deep#1, whose line a program that then dies keeps since the harness flushes a
@@ -21009,16 +21070,20 @@ it answers in two ways (a recursion that ends with the stack) is dropped and nam
 | an operation of constants alone (emit): MIN_VALUE - 1, nil == nil, a store into the null constant | Go's build failed | folded as the analyzer folds; the null constant typed (`emit:const-op`) |
 | a try whose finally returns, null[i] of a null constant (the lowering, seen by emit) | the emitter threw and j2g's body took the place | the try yields nothing; the constant cast to its array's type |
 | a switch of the constant null (emit) | refused, `enum-switch :null` | the NullPointerException it is |
+| `true ? 1 : "s"` had the reference type of the branch taken (15.25.3; managed-silent-1224) | another overload chosen, silently: `f(true ? 1 : "s")` called `f(Integer)` for `f(Object)`; or an assignment refused | the branch taken, cast to the type of both; a dead branch that holds a lambda or a method reference is not looked at |
 | a local that holds a String[] and an Integer[] (emit) | declared `any`: a store into it did not compile | two arrays of references join to an array (`emit:array-join`) |
 
 The last four are package jd1 of `test/core/kernel/java_emit`, the others steps of FxDiffFound. Before the cures the
 class `FxDiffFound` is refused; without the steps of the finally five steps differ; repr/java refuses its Java.
 
 **The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
-interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 13 steps and 24
+interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 16 steps and 24
 classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
 world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
 `ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.
+A ninth, `live-type`, gives the analyzer back the live branch's type (managed-silent-1224). `order-interp refused` (the same): a method, a field or a class that a step does not find at its first run was an exception
+that a `catch (RuntimeException e)` or a finally that returns took for the program's own; the evaluator in Clojure now says it as every
+refusal at run time (`core-refused: not-found`, status 125). The twin (go/arbace/corejrt) is as it was.
 
 j2g's text does not change outside such programs: the classes of java.util, java.time and java.math as roots of a world of their own
 with java.lang, java.io and java.text (794 classes and 7,368 methods reached) print the same bytes by the base's sources and by
@@ -23539,7 +23604,8 @@ panic).
 **The committed program** (`bin/core-kernel go-run-sample`, no Python): `test/core/kernel/go_diff_sample`, the faults below each
 reduced to a function. It is run by goi and by the evaluator, whose outputs must be equal, and goi's must be Go's own, recorded
 beside it (`.out`). `bin/core-kernel go-diff sample` writes the forms and the answer again. Controls over its unit:
-test/core/kernel/go-diff-controls.txt. It alone catches the mutants of the cures, so no random program is committed (33 were
+test/core/kernel/go-diff-controls.txt; two of them (`builder-*`) change goi's builder instead, a fault goi and the evaluator share. It
+alone catches the mutants of the cures, so no random program is committed (33 were
 until the review; they took 2 to 4 minutes of the step). It adds a minute at load 60 to 90: its runs and controls 59 s, its lowering
 none measurable, one process lowering it with the refusals' sample.
 
@@ -23560,6 +23626,7 @@ none measurable, one process lowering it with the refusals' sample.
 
 | an interface literal's type named `interface {Q()}` in messages; two interfaces over `rand.Rand` of math/rand and of math/rand/v2 one type, a value of one satisfying the other | goi's builder | the text by `type-text`, as cmd/compile's types/fmt.go writes it; the key goi's runtime interns by is that text, with its LinkString after it when another type has the text |
 | an instance's name (`main.G[struct { x int }]`) without gc's `main.x`, `int = int`, `chan (<-chan int)` | goi's builder | the same function's other mode, LinkString |
+| `p.n = f()` with a nil `p`, `a[9] = f()`: the panic before `f` ran; `a[0] += f()`, `m[k] += f()`: the old value read before `f` changed it (managed-silent-1224) | goi's builder, both roads | the place's calls, the value, then the store with its checks (GOI-SPEC §4.5) |
 | `chan <-chan int`, a struct's tags left out, in messages | goi's runtime | `typeName`: gc's parentheses and tags |
 
 The first four classes are held by go_diff_sample or by repr/go's unit tests (test/repr/go/convert), the builder's and the
@@ -26780,7 +26847,7 @@ region is emitted, both among the classes a build of the loaded namespaces compi
 interfaces, a call of whose methods c2j guards: SA142); both codes, with every class they make, are brought to one normal form and
 compared. The normal form is what the code does in order: each step with an effect (a call, a var's or a mutable field's read, a cast, a throw, a branch, a loop, a new
 object), its operands terms over the steps before it. A fn's or reify's class is read where the object is made; a deftype's member
-by member. It takes away eight things and nothing else:
+by member. It takes away nine things and nothing else:
 
 - **N1 names**: of locals, temporaries, captured fields, and a captured field's place in the constructor: the constructor is read, each
   field the value it sets it to;
@@ -26790,7 +26857,11 @@ by member. It takes away eight things and nothing else:
 - **N5 one operation, two spellings**: a literal's box and the constant; an intrinsic's method and its `num` operation; a widening
   Java makes itself that changes no value, an int's to long, a float's to double; a cast that cannot fail; a boolean and its box;
 - **N6** a `try`'s catches inside its `finally`; **N7** a loop nothing turns is a `let`;
-- **N8** a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read.
+- **N8** a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read;
+- **N9** the order of reads that have no effect between them (det-order-1224): a captured value's read of its cell, and, in a deftype's method, a final
+  field's of `this`. c2j reads a new fn's captured values in its map's order, the lowering in the order they were made (§16.14). Such a read is
+  a term, not a step: a cell's carries its place among the steps, so one moved past the cell's clearing, or past any other step, still differs
+  (control `cell-read-late`); a final field has one value, and another's read for it differs (`field-of-another`).
 
 **Primitive types** (since the review of clj-run-1222). A value has the type of the local, parameter, field or conversion it was kept as.
 The int an `(long i)` widens is the same value, and the core writes that `long` where c2j leaves it to Java (138 forms of the census, the review counted), so
@@ -26805,7 +26876,7 @@ types says otherwise; one c2j tells the emitter must tell.
 A mutable local's read is a step, and so is a new array that more than one place uses, a loop or a closure. Code the normal form
 cannot read (a name bound nowhere) is a difference.
 
-What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N8 take away wrongly. The controls test
+What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N9 take away wrongly. The controls test
 the second in part. By name:
 
 - a `:line` or a `:column` in a constant: an Integer from the reader, a long in the unit's text (CLJE-16), and one to the judge. Every other
@@ -27185,16 +27256,18 @@ name made at run time (`cdiff.rt/canon`). 257 features are counted as they are m
 no program; *refused* is only what a road refuses by a name of its own (c2j's `aot: ` errors, the lowering's and the emitter's classes; a unit the
 emitter leaves to c2j is a refusal of the program, whose answer would be c2j's), counted by class; *unloaded*, a program the evaluator does not
 load, is counted and no road is said to have judged it. A known difference (known.edn) has a name, is counted, and is no "equal". Its own mutants:
-one row made a crash, every row of a road made a refusal, one row missing, a known difference changed by a character; each must fail on each road. The first harness wrote every error of
+one row made a crash, every row of a road made a refusal, one row missing, each line of a program with a known difference changed by a character, a fifth of the programs not loaded (§33.16); each must fail on each road.
+A known difference covers its own line and no other (`known-line?`): the road's line is one of those written down for the program, whole, or it is the
+reference's but for a part both of whose texts are given. `cdiff/rows.edn` has 25 rows made up for the general ones, each with another fault beside it. The first harness wrote every error of
 c2j's run as a refusal, and hid the emitter's throw below.
 
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 43, by the JVM's 43 recorded rows (`--record`), 11 of them written by hand from what was found, 32 of the generator's small
-ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and twelve mutants of the roads
+**The kept programs**: 60, by the JVM's 60 recorded rows (`--record`), 12 of them written by hand from what was found, 32 of the generator's small
+ones and 16 of the second's (§33.16), none of them refused on any road (there a refusal is a fault); then the judge's controls, eight on each road (a ninth on eval and on core, by k10 and k8), the rows made up and the seeding's, and twelve mutants of the roads
 (`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line, k8 one on the core's; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
+road, each held there to its whole line, k8 one on the core's, k10 one on the evaluator's; the other 55 are equal. Two processes one after the other, 2 min 26 s on the
 loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
@@ -27227,7 +27300,7 @@ and h4) is main's at 14da86f34d, byte for byte: 1,862,696 bytes.
 - `parameter-checked` (every road): a ^long or ^double parameter under `*unchecked-math*` is converted by the checked cast; the JVM truncates.
 - `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
   test/c2j/prim_fns.ae's f5).
-- `line-a-long` (core; k8 alone): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
+- `line-a-long` (core; k8, and in a seed the line in a compile error's data): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
 - `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
 
 `char-as-number` and `parameter-checked` are cured in c2j, the core and the evaluator together on the branch clj-long-1223, after the goal and before the next seed, since c2j's text
@@ -27237,6 +27310,62 @@ moves (doc/JOURNAL.md, 2026-12-22 19:50 UTC, the Character; the conversion under
 
 **DECISION CLJE-20 (as recommended, 2026-12-23): the kept programs' place in the gate.** (a) **A step of its own**, `core-clojure-diff`, because the core road reads
 the core's tables (`:core-tables`), which core-clojure-emit does not declare. (b) At the end of core-clojure-emit, its inputs extended.
+
+### 33.16 A second set of random programs, and what the first one's counts are worth (clj-diff-2-1224)
+
+**Round 1's seeds were one stream.** Its generator's first state was the seed times splitmix64's step, so seed S+1 drew seed S's numbers one place on:
+hundreds of seeds were largely one program moved along. The first state is mixed now (`cdiff.gen/seed!`), `seeds-apart?` holds the seeds of a run apart,
+and the old seeding is its control. **A seed number of §33.15 (666, 1 to 700) gives another program now**; the kept programs are files and are as they
+were. What round 1 found stands; how many programs it was equal on says little. §56.1 has the other generators, read for the same fault.
+
+**A program that does not load is not equal.** One that failed to load alike on the JVM and on a road was counted equal. It is *unloaded* now, by name in
+the count; more than one in ten unloaded fails the run, with a control: rows that fail by this bound and pass without it. A program that the
+reference loads and the evaluator does not is a fault of the road. Two of the new families had not loaded at all, and were 40 of 40 equal.
+
+**The second set** (`cdiff.gen2`; `--more LO HI`, `--family F`): sixteen families, each a list of templates filled by the first generator's
+expressions, a program two to four of them. protocols, records, deftypes (mutable fields), multimethods (hierarchies, prefers), transients, lazies (chunk
+borders, effects traced), transducers (early end, completion), sorted (own comparators), dynamics (bindings across a lazy realization), primloops (joins
+of a primitive local), letfns, tries (finally, recur outside), metadata, destructures, tower (bigint, ratio and double at the edges), constants (every
+class of box at any depth of a macro's data). The kept programs have one small program of each, by the JVM's rows.
+
+**What it draws only within limits.** No constant with a pattern is compared, and none hashed that may hold a class: both are by identity. A sorted map in a
+constant is drawn inside a fn: the JVM reference loads source, so in a top-level form's own code it keeps the macro's value itself, sorted, and a program
+compiled ahead has a plain map. A constant that is an empty collection with metadata is k9's (clj-empty-meta-1224), a constant that contains a fn is
+refused on the core's road by name, one that contains itself on the JVM too.
+
+**The counts** (2026-12-24, stage 0, the JVM by hand). On the four roads: the second set's seeds 0 to 199, 200 programs, and the first's 0 to 79, 80. On
+the evaluator alone: the second's 1000 to 1499, 500 programs, and the first's 1000 to 1499, 500.
+
+| set, seeds | road | equal | known | refused | unloaded | faults |
+|---|---|---|---|---|---|---|
+| second, 0 to 199 | eval | 189 | 10 | 0 | 1 | 0 |
+| | core, c2j and emit, each | 181 | 16 | 2 | 1 | 0 |
+| first, 0 to 79 | eval | 73 | 6 | 0 | 1 | 0 |
+| | core | 72 | 2 | 5 | 1 | 0 |
+| | c2j and emit, each | 73 | 1 | 5 | 1 | 0 |
+| second, 1000 to 1499 | eval | 477 | 23 | 0 | 0 | 0 |
+| first, 1000 to 1499 | eval | 441 | 43 | 0 | 14 | 2 |
+
+The last row's two are `Math/cbrt` (3 below), drawn no more. Before clj-constants-1224 and the harness's cure, 19 of the second set's first 80 were faults
+on the core's road, and none on the others. The seeds are not all of one tree: the cures came while they ran. The second set's 0 to 79 ran again on
+the roads with a fault; of the first set, its one fault alone (seed 26, now `line-a-long`).
+
+**A known difference of a seed is its own line** (the review's finding: four names covered more than their fault). What a Character's code point goes on to
+is the program's own, so `char-as-number`'s lines are written down whole, five programs' of these; the text of a program that only the evaluator loads
+is held by its hash (`return-mismatch-taken`: s9, s150, s1307). A new seed with either is a fault until its line is looked at and written down.
+`parameter-checked` asks for a value out of the range and the rest of the line the same, `record-create-converted` for the one line its template
+gives. Judged again so, the rows of these runs give the table's counts; one program (s1396) had passed as `recur-accepted` though the evaluator
+refused it by another error, a later form's: named by itself now.
+
+**What was found.**
+
+1. *The core's road and c2j's, in constants*: the boxes of §33.15's 5; an empty collection's metadata lost in a build (clj-empty-meta-1224).
+2. *The evaluator alone* (known.edn; each is cured with a new seed only): `record-create-converted`, `(map->R {:n 1.5})` of a ^long field converted, where the
+   JVM and the other roads throw; `return-mismatch-taken`, a ^long fn whose body is a char or a byte, which the JVM's compiler, c2j and the core
+   refuse; `symbol-metadata-live` (k10), a sorted map or a map entry in a quoted symbol's metadata kept as it is.
+3. *The harness*: the core's lowering names no evalN, so `fn--N` was cut from its names where the JVM's kept it; every unnamed fn before the first name is
+   cut on each road now (`cdiff.rt/clean`). An AbstractMethodError's and a module's wording are the host's. `Math/cbrt` and `Math/pow` are HotSpot's
+   intrinsics on amd64, whose last digit is not `StrictMath`'s, which jrt gives (doc/go/JRT-NOTES.md): the generator draws `StrictMath`'s.
 
 ## 34. The passes over the flat dialect
 
@@ -32291,6 +32420,7 @@ so the lowering to that dialect is a renaming and the evaluator, the compiler an
 | key | holds |
 |---|---|
 | `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `u128` a vector register's, `flag` a bit, 0 or 1 |
+| `:zeros` | `{NAME BITS}`: a view `:zero` that still has a width, which `(width r)` gives (x86-64's EIZ, §46; mach-silent-1224) |
 | `:arrays` | `{NAME [CELL ...]}`: cells taken by a number, `(nth NAME n)`, an expression and a place (§46.4) |
 | `:stack` | `{:of ARRAY :top CELL :full CELL}`: an array that is a stack: the number of the one on top, and a bit for each that holds something (§46.4) |
 | `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`). `[:number N]`: a register's name that is the number N to a row (x87's `ST3`) |
@@ -32331,7 +32461,7 @@ them is refused.
 | `(atomic-load T O p)` `(rmw OP T O p x)` `(cas T O p old new)` | `flat.atomic-*`, `O` C's order; the value found |
 | `(reserve-load T O p)` `(reserve-store T O p x)` | the store's value is 0 when it is done and 1 when it is not, no other number, whatever the instruction set leaves open. A pair (`ldxp`, `stxp`) is one access of `u128` |
 | `pc`, `next` | the instruction's address, and the one after it |
-| `(case n K e ...)`, `(bits T)`, `(width r)`, `(same r s)`, `(bitmask T n)` | known when the instruction is known. `n` is a number by then. `width` is a register operand's own, 0 for none; `same` is 1 when two operands are parts of one cell; `bitmask` is arm64's logical immediate N:immr:imms, its reserved encodings refused |
+| `(case n K e ...)`, `(bits T)`, `(width r)`, `(same r s)`, `(bitmask T n)` | known when the instruction is known. `n` is a number by then. `width` is a register operand's own, 0 for none, `:zeros`' number for a register that is always 0; `same` is 1 when two operands are parts of one cell; `bitmask` is arm64's logical immediate N:immr:imms, its reserved encodings refused |
 
 A word whose operands are all numbers is a number: an immediate costs nothing.
 
@@ -32853,6 +32983,7 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   evaluator end with 6, the last thread's status) with the control `:start-first` (`mach$thread` always at the first place: ended with 5), and
   `mach-arm64-threads-notls` (a clone without `CLONE_SETTLS` keeps the parent's `TPIDR_EL0`) with `:tls-always` (ended with 5);
   `mach-amd64-threads-einval` (F2 in x86-64's order: 9 before it; amd64's processor run is the landing's).
+  `mach-riscv64-threads-nofiles` (crt-silent-1224): a thread without `CLONE_FILES` is refused by name (the run ends as by SIGSEGV, 139), the evaluator's threads sharing the descriptors (it made one: 8 or 9).
 - **The floats' mode and flags** (§46.9) are cells of the state, so each thread's own and at its start its parent's, as Linux's `fpu_clone` copies them. `mach-amd64-threads-fp`: the parent rounds up in MXCSR and in
   x87's control word with the inexact flag raised, the child finds both, then rounds down in both; the parent's stay, its flag too; and a word that x87's environment left with no value,
   written by the child, is read by the parent. 0 on this processor (AMD) and on the evaluator. Controls: `:thread-mode-fresh` (the child starts with a program's first MXCSR: ended with 2), `:state-shared` (never ends: 124),
@@ -32971,7 +33102,7 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
 - **What it found**, two classes, both of the judge's harness and none of an instruction's meaning:
   - *a wrong value, silently*: the auxiliary vector was empty, so musl's page size was 0, `malloc` asked `mmap` for 0 bytes and returned NULL. mach-auxv-1223 found it at
     the same time from another program; its vector (§44.12) is the one here.
-  - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`), `mknodat` (`mach-riscv64-mknodat`, `mach-arm64-mknodat`: crt-wait-1224); and, for the program below, `mremap`, `fcntl` and
+  - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`), `mknodat` (`mach-riscv64-mknodat`, `mach-arm64-mknodat`: crt-wait-1224), and what crt answers of a flag or a count Linux refuses (`mach-riscv64-answers`: crt-silent-1224); and, for the program below, `mremap`, `fcntl` and
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's; `MREMAP_FIXED` and `MREMAP_DONTUNMAP`, which Linux does and crt refuses with EINVAL, trap by name,
     `mach-riscv64-remapfixed`, `mach-amd64-remapfixed` and `mach-arm64-remapfixed`, control `:remap-fixed`). `readv`'s buffers are each held off what
     the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls, and arm64 since mach-real-clang-1223 (`mach-arm64-files`: clang's -Os `example` opened its file). arm64's open flags are not x86-64's, which crt takes: O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE (musl's open adds it to every call) sit on other bits, so the machine's `:flags` pairs move `openat`'s flags and `fcntl`'s `F_SETFL` to crt's bits and `F_GETFL`'s result back; the row holds O_DIRECTORY on a file to ENOTDIR, `F_GETFL` to O_LARGEFILE, and `F_SETFL` of arm64's O_DIRECT to what `F_GETFL` gives back, and runs `clock_gettime` of CLOCK_REALTIME, its seconds above 10^9 and below 2^32, and a growing `mremap`; controls `:flags-as-is` (neither way), `:getfl-unmoved` and `:setfl-unmoved` (one way each), `:clock-unwritten` (`clock_gettime` answered with no write: its words are all ones, set before the call).
@@ -33663,6 +33794,39 @@ unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processo
 `fesetround`, which sets both units, then divides in `float`, `double` and `long double`, converts by `cvtsd2si`, `cvttsd2si` and `fistp`, prints with `%.0f`, `%.3g`, `%.0Lf` and `%.25Lf`, and
 saves, resets and raises by the rest of `fenv`: 575 bytes, the processor's.
 
+### 46.10 What was read and not said (mach-silent-1224)
+
+The lifting of the three machines was read for silent defaults: an answer given where the bytes, the object or the kernel say something
+else. Twelve were cured. `arbace.kernel.asm.silent`'s rows hold them, the `:file` rows of `bin/core-kernel asm-sample`; 38 of the first
+51 fail on the code before, and seven came from the review. The others are the
+neighbours that must stay as they are.
+
+| Where | It was | It is |
+|---|---|---|
+| arm64 ADD, SUB (immediate), bits 23:22 of 10 or 11 | a shift by 24 or 36 | no instruction (llvm-mc: invalid); the encoder refuses it too |
+| amd64, `67` with no base and EIZ | a sum not cut | cut to 32 bits (`:zeros`, §44.1) |
+| amd64, `67` on BT, BTS, BTR, BTC of a register in memory | the bit's place added after the cut | added before it; the segment's base after |
+| arm64 UQSUB, UQXTN of 16-bit elements | QC as it was | set when one saturates (§47.12) |
+| amd64, `66` beside REX.W on MOVHLPS, MOVLHPS, MOVNTI, LDMXCSR, STMXCSR, LFENCE, MFENCE, SFENCE | the prefix dropped | the modifier `:data16`, which no row has: refused by name. The processor: SIGILL |
+| amd64, REX before REX2 | the REX dropped | no instruction (Intel's APX: #UD; this processor has no APX, llvm-mc takes it) |
+| an ELF32 object of the same machine (x32, ILP32, rv32), and SHT_REL | read as 64-bit, and with addends of 0 | refused by the linker and by the lifting; not `.llvm.call-graph-profile`'s SHT_REL, whose `R_*_NONE`s have no addend (clang's object with a profile) |
+| arm64 `MOVW_UABS_G0`, `G1`, `G2` | cut | held to 16, 32 and 48 bits, in ld.lld 23.1.5's words |
+| arm64 `TLSLE_LDST*_TPREL_LO12` without `_NC` | cut to 12 bits | held to them (AAELF64); our own words, as ld.lld 23 has no such type |
+| arm64, a weak symbol nobody defines, relative to the place | address 0, or out of range | BL, B, CBZ, TBZ and MOVW_PREL count from the next instruction; ADR, LDR (literal), PREL and ADRP give the place, but ADRP of a hidden or internal one address 0's page: ld.lld's bytes |
+| the system call's number (amd64, arm64), rt_sigaction's signal | 64 bits looked at | 32, as Linux does; riscv64's a7 stays whole (`mach-{amd64,arm64}-number-high.s`) |
+| an executable that is ELF32, another machine's, not ET_EXEC, with PT_INTERP or program headers of another size | loaded | refused by name, `:executable` |
+
+A table's key that nothing reads is refused as well. The decoder of amd64 (arbace.asm.amd64.decode) is unchanged: it follows llvm-mc, which
+takes the two amd64 encodings above; the lifting's front (`arbace.kernel.asm.amd64`) is where the processor's answer stands.
+
+**Compared, no difference left but those above**: 26,639 riscv64 words and 68,318 arm64 words round every row's record beside llvm-mc 23.1.5;
+13,488 random amd64 strings run on this processor (AMD EPYC 7763) and by the rows, in registers, flags, xmm, memory and PC.
+
+`bin/core-kernel asm-words [COUNT [SEED]]` is that last comparison, by hand (Python and the host's gcc; no step of the gate): COUNT strings of a
+seed (3,000 of seed 1), each one instruction run by this processor between two signals and by its row from the same state, and a wrong meaning
+put in the table (AL's write clearing RAX), which it must find. What it sets aside it counts by name: no row, a trap by name, an address
+outside its pages, a jump into the string itself.
+
 ## 47. What arm64's instructions do (CRS23 A8)
 
 `test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, and the scalar floats of S and D
@@ -34321,8 +34485,9 @@ nothing.
   - frintx: IOC on a signalling NaN, IXC when the result is not its operand;
   - fcvtzs, fcvtzu, fcvtas, fcvtms, fcvtps and their unsigned forms (`cvt-exc`): IOC for a NaN or an integral part out of range, else IXC
     when inexact (FPToFixed). The fixed-point forms scale exactly, and their own multiply raises nothing.
-- **IDC** is never set: FPCR.FZ is 0, and an MSR that sets FZ traps by name (§47.13). **QC** is held as a cell. No saturating row on main sets it yet;
-  mach-real-arm64's uqsub and uqxtn will. **FPCR's trap enables** (IOE and the rest) stay refused: an MSR of FPCR that sets one traps by
+- **IDC** is never set: FPCR.FZ is 0, and an MSR that sets FZ traps by name (§47.13). **QC** is held as a cell. UQSUB and UQXTN of 16-bit elements
+  (`v4i16`, `v8i16`: zlib's) set it when an element saturates and leave it otherwise (mach-silent-1224: they left it as it was); the other
+  saturating records have no row. **FPCR's trap enables** (IOE and the rest) stay refused: an MSR of FPCR that sets one traps by
   name.
 - **MRS and MSR of FPSR** read and write the cells (`fpsr`, `fpsr!`). Any other bit reads 0, and a write of one is lost. The judge holds
   this to the processor: its `:fpsr-rest`, FPSR's bits that no cell holds, must read 0 after every state, MSR's random operands
@@ -35343,26 +35508,73 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   subobject, `m.A2::v` of a base held twice (`naming-class.cpp`); a lambda's pointer to function hands its by-value parameters on, no
   second copy (`lambda-pointers.cpp`); an expression of
   type `std::nullptr_t` is evaluated before it is a null pointer (`null-pointer-values.cpp`); an ill-formed operand of `decltype` takes a
-  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`).
+  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`);
+  a private or protected member, base or member type is ill-formed where the program asks, though not in the class, its friends and
+  derived classes (`access-requirements.cpp`, `access-friends.cpp`); an array's qualifiers are its elements', a const reference to a
+  bit-field binds a temporary (`array-qualifiers.cpp`); `Bs(k)...` initializes each base (`pack-mem-initializers.cpp`); a partial
+  specialization's members defined outside it are never the primary's (`partial-members.cpp`); `#__VA_ARGS__` keeps the spaces around
+  its commas (`variadic-strings.cpp`); a member that a using-declaration names is judged by the using-declaration's
+  access in its class (`access-using-declarations.cpp`); a non-static member is named with no object where nothing is evaluated, `decltype(S::m)`, and a member
+  typedef names the next specialization without making it (`unevaluated-members.cpp`).
+- **A non-type template argument has a type** (CPD-5): of a placeholder parameter (`auto`, `auto *`, `auto &`, `decltype(auto)`, `C auto`) the one
+  its expression gives, so `A<1>`, `A<1u>` and `A<true>` are three classes; deduced with the value and equal to the parameter's
+  ([temp.deduct.type]/13, /20); a constrained placeholder that it does not satisfy takes the candidate out (`nttp-auto-values.cpp`,
+  `nttp-auto-addresses.cpp`, `nttp-auto-deduction.cpp`, `nttp-auto-constrained.cpp`). A value is a number, a function, a member, or an address in a static object
+  with its offset; of a class type it is one const object a value, `_ZTAX...E` (`nttp-class-values.cpp`). A parameter's type is also a class deduced from the
+  argument, `template <std::array A>`, and an argument deduces the parts of its parameter's type, `template <class C, class T, T C::*M> struct
+  X<M>` (`nttp-deduced-types.cpp`). The names are clang 23's, `TnDa` among them.
+  An explicit specialization's literal is found as written, `K<5l>`, `K<0xAlu>`, `K<unsigned(3)>` (`nttp-literal-specializations.cpp`).
+- **A pack's name inside an expansion around it is one element** (`T` in `f(box<T>...)`), at any place of an argument list, and a
+  fold-expression is evaluated in a template argument (`eif_t<(same<T, U> && ...), int>`; `pack-elements-and-folds.cpp`).
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
-constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
-ones; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+constexpr object of a class read as a constant; a goto out of a scope with destructors; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
 
+Two questions on a placeholder that the compilers answer differently, and the text that decides. `template <int X> struct A<X>` of
+`template <auto X> struct A` does not take `A<'c'>`: the argument's type is the one its expression gives, char ([temp.arg.nontype]/1), and a deduction
+whose value has another type than its parameter fails ([temp.deduct.type]/20). `template <auto N> void f(int (&)[N])` gives N the type
+`std::size_t`, the type of an array's bound in a deduction ([temp.deduct.type]/18).
+
+A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
+template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
+
 **Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
 ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
 `int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: what a private base forbids
-(`A *a = p`, `p.x`, `std::is_convertible_v<P *, A *>`), and a private member named, `decltype(std::declval<Y &>().x)` or `&Y::x`; a member function's `&` or `&&` against the object's category; `&A::b` of a
+and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a private member asked for by a
+function template that shares its name with a friend function of the class; a member function's `&` or `&&` against the object's category; `&A::b` of a
 bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
 that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
 `int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
-literal for a `char *`, GNU's extension, which outside a requirement is refused by name; a pointer to an
-array converted to one of volatile elements (`f(volatile int (*)[3])` of `&a`: refused, and beside `f(...)` the wrong one is chosen); `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's.
+literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
+`decltype((f))` of a function f is a pointer's type, not a reference's. Said accessible though not: an enumerator through a private base, a private
+`operator new`, a private destructor in a delete-expression, and a private member of a class with a friend function, asked for by a concept or a variable template.
+
+Silent in any program, for the next branch: an expansion inside another of the same pack, `il<(N + il<N...>::s)...>`, whose inner `N...` is taken
+for the one element; `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a partial
+specialization for `R(X...) noexcept`, taken for `int(int)` too; and a constrained member function beside an unconstrained one declared after it, which
+is then called.
+
+**One rule where g++ and clang++ differ.** `f({b})` with b an object of an aggregate B that has `operator int`, for `f(B)` beside
+`f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++
+15.2 takes the initializer_list. `q({1})` for `q(int)` beside a `std::initializer_list` of a class made from an int is the same question, and
+there ours is g++'s, the initializer_list, clang++'s q(int). The random programs' judge drops such a program, its compilers disagreeing.
+
+**The checker judges pointers' built-in operators in a requirement as g++ does** (cpp-requires-ptr-1224; g++ 15.2 answers alike in
+`-std=gnu++20` and `-std=c++20 -pedantic-errors`). A `T *const` parameter is not assigned or incremented; `+`, `-`, `++` and `[]` take a
+pointer to an object type only, never to void or a function (GNU's void* arithmetic is refused in a requirement by g++ too); `p - q`
+needs the same pointee up to cv; `<`, `==` and `?:` need a composite pointer type; an array is not assigned. The cases are
+test/cpp/selftest/concepts/r19-pointer-operators.C, 37 static_asserts, each one judged (`// judged: all`). Outside a requirement,
+`b ? ip : lp` of int* and long* and `ip - lp` are refused, as both compilers refuse them (r20-pointer-operators-outside.C).
+Member pointers of a class and its base meet in `?:` at the derived class's (`int Derived::*`), `++` of one is ill-formed, and
+`?:` of void* and a function pointer has no composite type (r21-pointer-weigh.C, r22-pointer-sfinae.C, r23-pointer-shapes.C, a
+non-author's cases, g++'s and clang's answers alike). **Left for a follow-up:** a pointer to function in arithmetic is a sure
+failure in a requirement but not yet in a signature's substitution: `decltype(p + 1, 1)` of `void (*)()` picks that overload,
+where g++ discards it (r22's line 24, kept as a comment).
 
 **Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
 and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
@@ -35373,14 +35585,110 @@ taken by `int *`, then refused. One rule for both is a later branch's, with the 
 
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second
-operand not substituted when the first decides ([temp.constr.op]/3-4). One asymmetry stays: in the code generator a disjunction's first
-operand whose substitution fails is false and the second decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++
-has it; the checker still takes that failure for the whole constraint's, not satisfied, its explanation kept, until a branch renews its records.
+operand not substituted when the first decides ([temp.constr.op]/3-4). In `A || B` an operand whose substitution
+fails is false and the other decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++ has it; in the checker each operand is
+judged with its own explanation, told when both fail (cpp-diff-3-1223).
+
+**An empty virtual base ends a member's tail by its own size** (cpp-layout-left-1224). A [[no_unique_address]] member's class lends the
+next member its tail; where that class's empty virtual base could not stand at 0 and was placed past the data, g++ 15.2 counts it to its
+offset plus its own non-virtual size (GCC's `end_of_class`, `eoc_nv_or_dsize`): no byte for an empty class of no base, one for an empty
+class over an empty base. g4's C59, two bytes short, came down to one such base of C37 (C27 over E3). clang++ 23 differs for exactly this
+shape and counts no empty base there, so an object of such a class cannot cross between the two compilers' objects; ours is g++'s, the
+crop's judge (test/cpp/selftest/static-asserts/vbase-tail.cpp, the queue's 8bf20127de).
+
+**A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
+recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
+rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an
+integer converted to long double folds to the x87 constant itself, whose 64-bit significand holds every 64-bit integer
+(`constexpr long double ld = 9007199254740993LL`); a class with bit-fields folds byte by byte, each field's low bits at
+its bit offset (const-conv's `constexpr B b`). A constexpr variable whose initializer the code generator still does not
+fold, `constexpr long double x = 0.1L * 3`, is initialized at run time only when its dynamic initialization is ordered
+([basic.start.dynamic]/1), and then its store runs ahead of every other dynamic initialization of its unit, at priority
+100 below init_priority's lowest 101: its value depends on constants alone, so no reader sees zero, in its own unit
+(through a function an earlier initializer calls) or in another (row constexpr-ordered-early). Its destructor, when it
+has one, is registered at its declaration's place in the ordinary order, so the objects of its unit are destroyed in the
+reverse of their declarations, as g++ and clang destroy them (review CT4, row constexpr-early-dtor-order). It is refused by
+name (`:constexpr`) when its dynamic initialization would be unordered or partially ordered, a template's specialization
+or an inline variable, where a reader before its initialization had read zero (row constexpr-unfolded); and when its
+initializer reaches `__builtin_is_constant_evaluated()` or `if consteval`, in itself or in a function it calls, whose
+answer at run time is not the constant evaluation's (review CT3, row constexpr-consteval-refused). Limits: a unit's own
+`__attribute__((constructor(N)))` or init_priority at 100 or under, both reserved to the implementation, may still run
+before such a variable is initialized; a call through a pointer or a virtual call is not followed in looking for
+`if consteval`; and a constinit variable whose initializer is not folded is initialized at run time in its place in the
+order, not first.
+
+**Two more of the review's findings** (cpp-concepts-table-1223, review CT1 and CT2; built as recommended, not ruled by the
+user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code
+generator too, [temp.deduct.general]/11's "a size that is zero or negative" (`char (*)[sizeof(T) - 4]` of an int, row
+zero-bound-sfinae); elsewhere a zero bound stays GNU's zero-length array. `noexcept(e)` of a call of a lambda reads the
+lambda-declarator's own noexcept-specifier (`:lambda-nx`, `lambda-nx?`): after the parameter clause's balanced closing
+parenthesis and before a trailing return type, so a `noexcept` of a parameter's type (`void (*p)() noexcept`) counts not;
+`noexcept(e)` evaluated as a function's is (`noexcept(sizeof(int) == 4)`); a generic lambda's specializations carry it from
+their pattern (rows lambda-noexcept, g++'s 0 1 1 0 1 1, and lambda-noexcept-spec, g++'s 1 0 1 1 0 1 and 0 1 0). The call
+operator's type stays without `:nx` for the code generator, as before. And a trailing return type
+`decltype(sizeof(T) * 1.5)` is now refused at mangling ("a dependent decltype's a FloatingLiteral"), where the base had
+taken it as `size_t`, which was wrong: a limit, the dependent decltype's mangling of a floating literal not written yet.
+
+**Two limits the review found, older than this branch** (cpp-concepts-table-1223; built as recommended, not ruled by the
+user). The code generator takes a constexpr variable of a type that is not a literal type, its destructor not constexpr
+(`struct C { ...; ~C() { std::puts(n); } }; constexpr C c{...};`), which is ill-formed ([basic.types.general]/10,
+[dcl.constexpr]/6) and which g++ refuses; it is not refused yet. And a function template whose trailing return type
+`decltype(ar(t))` calls a function template with a deduced return type, its body instantiated while the signature is
+substituted (`template <class T> auto ar(T) { char c[sizeof(T) - 4]; ... }`), crashes the code generator, "PersistentArrayMap
+cannot be cast to Number" at abi/size-align from sema's analyze-node, at this branch's parent as here; g++ gives 7.
+
+**A lambda's noexcept-specifier among its clauses** (cpp-concepts-table-1223, reviews N1-N3 and N2a; built as recommended,
+not ruled by the user). `lambda-nx?` reads the specifier up to a trailing return type or a trailing requires-clause, which
+both follow it (`[](auto x) requires (noexcept(true))` and `requires Yes<noexcept(true)>` are not noexcept), and skips a
+requires-clause between the template parameters and the parameter clause, a requires-expression whole (`[]<class T>
+requires true (...)`, `requires requires (T t) { ... } (T x)`). A function type's own noexcept-specifier is the one at
+parenthesis depth 0 and before a trailing return type (`noexcept-of`): a parameter's `void (*)() noexcept` had made a
+generic lambda's specializations noexcept, through its pattern's spelling, and `auto get4() -> void (*)() noexcept` had been
+noexcept itself. The operand of a lambda-declarator's `noexcept(e)` is kept by the native parser as a function's is, by
+the source text the lambda's head spells (`f()`, not the implicit member access `this->f()`, review N2c), and analyzed
+with the lambda's parameters in scope (the call operator's, or a generic lambda's specialization's), so
+`noexcept(noexcept(...))` is judged from the analyzed expression, its implicit calls counted (review N2a): an argument's
+copy constructor, a user operator+, a conversion function, each not noexcept, make it false, their noexcept kin true; a
+member function of the enclosing class named unqualified, `[this]() noexcept(noexcept(f()))`, by its own specifier. The
+implicitly declared operator new of a new-expression, which the code generator had not counted, is potentially-throwing
+now (`noexcept(h(new int))`, functions' and lambdas' alike). An operand that cannot be analyzed is refused by name
+("noexcept operand with an implicit call not resolved"), never a guessed false. Rows lambda-noexcept-clauses (g++'s 1 0 0
+1 0 0 0 0 | 1 0 0), noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1), noexcept-spec-places (0 0 1 | 0 1 | 0),
+lambda-noexcept-member (1 0 | 1 0), lambda-noexcept-body (1 1 | 1 1: a body analyzed while the operand is, a generic
+lambda's specialization made for `noexcept(g(1))` and called after, is no part of it, review N2d) and
+lambda-noexcept-concept (1 1 | 1: nor a concept's satisfaction cached then, N2e; the strictness is the operand's own
+nodes', `*nx-strict*`'s docstring names the caches it cannot reach). Open, a call through
+a pointer or a reference to a function (reviews N2b and N2c; built as recommended, not ruled by the user): the code
+generator's function types carry no noexcept, so plain noexcept(e) counts every such call non-throwing, as at this
+branch's parent (`noexcept(gp())` of `void (*gp)()` 1 where
+the standard gives 0), and a lambda-declarator's operand counts it potentially-throwing (`noexcept(noexcept(fp()))` of
+`void (*fp)() noexcept` 0 where the standard gives 1, the parent's answer); neither specializations (`t(fp)` then
+`t(gp)`), the library's traits (`is_nothrow_invocable_v`, `noexcept(declval<F>()())`, `add_pointer_t`), a conditional's
+composite pointer type ([expr.cond]/7) nor a noexcept-specifier with a non-literal operand (`noexcept(sizeof(int) ==
+4)`, `noexcept(B)` of an alias template's `FB<true>`) tell the two types apart, nor, in a lambda-declarator,
+`std::is_nothrow_invocable_v<NxF>` of `using NxF = void (*)() noexcept(noexcept(gp()))`: true where the standard gives
+false (the parent's false only its lambdas', none noexcept with an operand). A mark in the type's metadata (N2b) was
+tried and withdrawn: the code generator's noexcept and plain function types are equal maps, so the first made lent its
+mark to the other. The cure, noexcept in the function type's value with the function pointer conversion, the composite
+pointer type, the specializations' keys and `Do` in the mangling, is cpp-noexcept-type-1224's. Limits: an operand with
+`->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument that
+calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a requires-clause,
+`[](auto x) -> int requires (...)`, refused "no operator()"; and a requires-expression or a concept-id in a
+noexcept-specifier (`noexcept(requires { x + 1; })`, `noexcept(Inc<decltype(x)>)`) false where the standard gives true,
+at this branch's parent alike.
+
+**A requires-expression in a template argument is a limit** (cpp-concepts-table-1223; built as recommended, not ruled by
+the user). `typename enable_if<requires { requires NL<T>; }, int>::type = 0` leaves the template viable whatever `NL<T>`:
+in the code generator template.ae's text evaluator of a non-type template argument gives "not a constant: requires", and
+were the argument handed to sema's evaluator, the nested `requires NL<T>` would still be "a dependent concept-id", its
+concept-id not evaluated after substitution. A requires-expression in a constraint, a requires-clause or a variable
+template's initializer is judged as the rows above show; this one is outside the table's rows and is left to a later branch.
 
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
-than the three roads to run; **CPD-4** the wide run is no step of any tier.
+than the three roads to run; **CPD-4** the wide run is no step of any tier; **CPD-5** a template argument's type is the code generator's
+alone (the checker keeps its values, its records unchanged), and where clang's and g++'s names of an argument differ ours are clang's.
 
 ## 52. Random class files against HotSpot (class-diff-1223)
 
@@ -36933,6 +37241,30 @@ are built as recommended, not ruled by the user.
   `llvm-fp-float-dec.ll` (0.8, 0.1 by its hex form, and 1.000000059604644785390625, above a tie, 0x3f800001) runs on all three
   roads to llubi's output, `llvm-fp-float-over.ll` (3.5e+38) and `llvm-fp-float-under.ll` (1.0e-46) required refused by both.
   Built as recommended, not ruled by the user.
+- **An exponent of any size** (x87-inf-1224): a decimal's power of ten is read from its text (arbace.cpp.lower's dec-scale, the
+  first digit that is not 0 and the exponent as a BigInteger) before any parse, as BigDecimal threw "Exponent overflow." on an
+  exponent outside an int (`float 1.0e-2147483649`: the direct road's emission threw, the composed path's lowering crashed). A
+  float's or a double's decimal past 10^400 either way overflows or underflows without a parse; one inside is rounded once at
+  its type and refused when it gives an infinity or 0 (decimal-value, both roads'); a significand of zeros is 0 whatever its
+  exponent, as LLVM's. A double's overflow and underflow are refused now too (LLVM 23 refuses `double 1.0e400`, which both roads
+  took as an infinity). An x86_fp80's decimal past its range (a power of ten above 4932 or below -4951) is refused the same way,
+  before BigDecimal; inside those powers (a9a3's X1: the powers alone passed 1.2e4932 and 1.0e-4951, which LLVM refuses, the
+  composed path ran them as an infinity and 0 and the direct road refused them as direct/wide) by the value after rounding
+  (arbace.cpp.lower/fp80-range, both roads'): at least the largest value plus half its unit, (2^65 - 1) * 2^16319, overflows
+  (1.18973149535723176506e4932 does, ...505e4932 rounds to the largest, as llvm-as 23.1.5 has them), at most half the least
+  subnormal, 2^-16446, underflows (1.8225e-4951 does, 1.8226e-4951 rounds to the least subnormal). A subnormal one is still refused by
+  the direct road as direct/wide, as before. Each refusal names its overflow or underflow, and the check reads the word:
+  `llvm-fp-huge-over.ll`, `llvm-fp-huge-under.ll`, `llvm-fp-double-over.ll`, `llvm-fp80-huge.ll`, `llvm-fp80-over.ll` (1.2e4932)
+  and `llvm-fp80-under.ll` (1.0e-4951), required refused by both (direct/float, float-format), like `llvm-fp-float-over.ll` and
+  `-under.ll`; `llvm-fp80-edge.ll` (...505e4932) runs on all three roads to llubi's output. Built as recommended, not ruled by
+  the user.
+- **A classification native given an x86_fp80** (x87-inf-1224): clang's call of a builtin it does not know, declared implicitly,
+  `call i32 (x86_fp80, ...) @__builtin_isinfl` (tx-O0.pr39228, which aborted on every road: ci's native read the double the
+  argument does not have, 0.0). The direct emission classifies the operand by is.fpclass's reading of its bits (`wide-native-call`:
+  isnan, isinf, isinf_sign, isfinite, isnormal, signbit, fpclassify and isunordered, and the float and long double spellings of
+  ci's table); the composed path's C builder by the value as passed (doc/c/SPEC.md, "The classifications of a wide operand").
+  `llvm-fp80-classify.ll` (nine values, eight classifiers) runs on all three roads; its control `wide-native-as-is` (the call left
+  to the native) fails it on ci and on the evaluator. Built as recommended, not ruled by the user.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.

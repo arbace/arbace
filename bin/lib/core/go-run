@@ -69,11 +69,11 @@ go_one() {
   if [ -n "${go_one_split:-}" ]; then o1=$out.stdout; o2=$out.stderr; else o1=$out; o2=$out; fi
   t0=$(date +%s.%N)
   if [ -n "$unit" ]; then
-    (cd "$g" && export $(go_run_env) && export ARBACE_PATH=$root GOMEMLIMIT=${GOI_GOMEMLIMIT:-1500MiB} &&
+    (cd "$g" && export $(go_run_env) && export ARBACE_PATH=${go_front:+$go_front:}$root GOMEMLIMIT=${GOI_GOMEMLIMIT:-1500MiB} &&
        if [ "$o1" = "$o2" ]; then limited "$tmo" env "${clean[@]}" CORE_GO_LOG="$out.log" ${go_core_wrap:+"$go_core_wrap"} "$exe" -m arbace.kernel.corego "$froot" "$ns" "$unit" "$@" < /dev/null > "$o1" 2>&1
        else limited "$tmo" env "${clean[@]}" CORE_GO_LOG="$out.log" ${go_core_wrap:+"$go_core_wrap"} "$exe" -m arbace.kernel.corego "$froot" "$ns" "$unit" "$@" < /dev/null > "$o1" 2> "$o2"; fi) || st=$?
   else
-    (cd "$g" && export $(go_run_env) && export ARBACE_PATH=$root GOMEMLIMIT=${GOI_GOMEMLIMIT:-1500MiB} &&
+    (cd "$g" && export $(go_run_env) && export ARBACE_PATH=${go_front:+$go_front:}$root GOMEMLIMIT=${GOI_GOMEMLIMIT:-1500MiB} &&
        if [ "$o1" = "$o2" ]; then limited "$tmo" env "${clean[@]}" "$exe" -m arbace.go.run "$froot" "$ns" "$@" < /dev/null > "$o1" 2>&1
        else limited "$tmo" env "${clean[@]}" "$exe" -m arbace.go.run "$froot" "$ns" "$@" < /dev/null > "$o1" 2> "$o2"; fi) || st=$?
   fi
@@ -341,6 +341,16 @@ go_controls() {
         if [ -e "$cw/$nm/leak.log" ]; then echo "   FAIL control $nm: goi's run wrote the exported log"; cfails=$((cfails + 1))
         elif ! cmp -s "$cw/$nm/goi.out" "$cg"; then echo "   FAIL control $nm: goi's run's output is not goi's"; cfails=$((cfails + 1))
         else echo "   ok   control $nm: goi's run took none of the exported variables (no log, its output goi's)"; fi
+        continue ;;
+      builder-*)
+        # goi's builder, not the unit: FIND in arbace/go/build.ae made REPLACE, that copy before the checkout's (managed-silent-1224)
+        mkdir -p "$cw/$nm/arbace/go"
+        FIND=$find REPL=$repl awk 'BEGIN { f = ENVIRON["FIND"]; r = ENVIRON["REPL"] } { i = index($0, f); if (i) { n++; $0 = substr($0, 1, i - 1) r substr($0, i + length(f)) } print } END { exit n != 1 }' \
+          "$root/arbace/go/build.ae" > "$cw/$nm/arbace/go/build.ae" || { echo "   FAIL control $nm: arbace/go/build.ae does not hold its text once"; cfails=$((cfails + 1)); continue; }
+        r=$(go_front=$cw/$nm go_one "$exe" "$cf" "$cns" "" "$cw/$nm/goi.out" 20)
+        if [ "${r%% *}" != 0 ]; then echo "   FAIL control $nm: goi's run ended with status ${r%% *}: $(tail -1 "$cw/$nm/goi.out" | cut -c1-120)"; cfails=$((cfails + 1))
+        elif cmp -s "$cw/$nm/goi.out" "$cg"; then echo "   FAIL control $nm: goi's run with the changed builder is the same"; cfails=$((cfails + 1))
+        else echo "   ok   control $nm: goi differs as it must, $(diff "$cg" "$cw/$nm/goi.out" | grep -c '^>') lines: $(diff "$cg" "$cw/$nm/goi.out" | grep '^>' | head -1 | cut -c1-90)"; fi
         continue ;;
       channel-swap)
         # the judge, not the unit: the evaluator's side run through a wrapper sending its stdout to stderr, the merged stream
