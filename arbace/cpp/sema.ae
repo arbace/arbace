@@ -2459,10 +2459,18 @@
 
 (defn- gnu-attr-arg
   "The argument of a GNU attribute `nm` among a declaration's attribute nodes (init_priority(200)): a number, or true
-  when written without one; nil when absent."
-  [n nm]
+  when written without one; nil when absent. (cpp-silent-1224: an argument that is no decimal literal -- `constructor(150 + 1)`,
+  an integral constant expression GCC folds -- evaluated in `scope` as an array bound is, by the hook; before, it was taken for no
+  argument, the default priority 65535 or none; one no constant refused by name in the code generator)"
+  [scope n nm]
   (some #(when (and (= "NativeAttr" (:kind %)) (#{nm (str "__" nm "__")} (:_gnu %)))
-           (or (some-> (:_arg %) str/trim parse-long) true))
+           (let [a (some-> (:_arg %) str/trim)]
+             (cond (str/blank? a) true
+                   (parse-long a) (parse-long a)
+                   :else (let [v (when-let [h (:const-bound @hooks)] (try (h scope (list 'cpp/text a)) (catch arbace.lang.ExceptionInfo _ nil)))]
+                           (cond (number? v) (long v)
+                                 (checking?) true
+                                 :else (fail :attr "the argument " a " of the attribute " nm))))))
         (:inner n)))
 
 (def ^:private mode-bits
@@ -3671,9 +3679,15 @@
            :noreturn (noreturn-node? n)
            ;; GNU's used (G5c: exception_ptr.h's _GLIBCXX_EH_PTR_USED members in eh_ptr.cc): emitted though inline and
            ;; unused, as clang's UsedAttr keeps a definition (CodeGenModule::addUsedGlobal, MustBeEmitted)
-           :used (boolean (gnu-attr-arg n "used"))
+           :used (boolean (gnu-attr-arg scope n "used"))
+           ;; (cpp-silent-1224: GNU's weak on a function's declaration, the code generator's: an undefined one extern_weak, its
+           ;; address null; a definition weak, as clang's GVA linkage; before, dropped and `f == nullptr` false, a call of it a fault)
+           :weak (and (not (checking?)) (weak-node? n))
            ;; __attribute__((constructor(N))): run before main, in llvm.global_ctors at its priority (65535 unwritten)
-           :ctor-attr (when-let [x (gnu-attr-arg n "constructor")] (if (number? x) x 65535))
+           :ctor-attr (when-let [x (gnu-attr-arg scope n "constructor")] (if (number? x) x 65535))
+           ;; (cpp-silent-1224: __attribute__((destructor(N))), run after main, in llvm.global_dtors at its priority (65535 unwritten);
+           ;; before, never read and the function never run)
+           :dtor-attr (when-let [x (gnu-attr-arg scope n "destructor")] (if (number? x) x 65535))
            ;; (the C library's functions that do not return, nothrow builtins for clang, G5c: musl's abort; not free, which
            ;; clang invokes in del_op.cc's noexcept operator delete)
            :noexcept (or nx-v (and (linkage-c? home) (not cid) (or (contains? #{"abort" "exit" "_Exit" "quick_exit"} nm)
@@ -3900,6 +3914,7 @@
                             (some some? (:defaults pinfo)) (assoc :defaults (:defaults pinfo))
                             (:always-inline f) (assoc :always-inline true)
                             (:used f) (assoc :used true)
+                            (:weak f) (assoc :weak true)
                             (:noreturn f) (assoc :noreturn true)
                             (:unavailable f) (assoc :unavailable true)
                             ;; an out-of-line `= default` definition (G5c: nested_exception::~nested_exception() noexcept = default
@@ -4337,7 +4352,7 @@
                                       (and (= st :global) cq (not= "extern" (:storageClass n)) (not (:inline n)))))
                :def-scope scope
                :ctad-init (:ctad-init cv) :ctad-error (:ctad-error cv)
-               :init-priority (let [x (gnu-attr-arg n "init_priority")] (when (number? x) x))
+               :init-priority (let [x (gnu-attr-arg scope n "init_priority")] (when (number? x) x))
                ;; thread_local, _Thread_local, __thread ([basic.stc.thread]; G5c: libsupc++'s eh_globals.cc)
                :tls (boolean (:tls n))
                ;; (cpp-s5b, pending review 1111 #4: the TLS kind, clang's VarDecl::getTLSKind: "dynamic" for C++'s
@@ -5031,6 +5046,11 @@
                 :when (> (count lens) 1)]
           (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding an alignment-specifier" {:codegen/refused :pack :cx/node n}) n)))
       (when-let [a (attr-align scope n)] (abi/update-cls! id assoc :align-attr a))
+      ;; (cpp-silent-1224: GNU's ms_struct, the Microsoft bit-field layout, which abi/layout does not model: marked, a class of it
+      ;; with bit-fields refused there by name; before, dropped and laid out as GCC's own, `struct {char a; int b : 4; char c;}` 4
+      ;; bytes, not 12)
+      (when (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"ms_struct" "__ms_struct__"} (:_gnu %))) (:inner n))
+        (abi/update-cls! id assoc :ms-struct true))
       (let [cls-packed (gnu-packed? n) cls-pack (pack-at n)
             access (atom (if (= "class" (:tagUsed n)) :private :public))]
         ;; (cpp-s5: the unnamed class an anonymous member's type names is this body's last one: a class the members'
@@ -7832,6 +7852,14 @@
        ;; (cpp-tzdb: `o.k` of a static member whose object is a variable's lvalue, rv's comma: the object needs no value, its
        ;; evaluation no read -- <bits/chrono_io.h>'s `if constexpr (__hms.fractional_width == 0)` of a local hh_mm_ss)
        :comma (do (when-not (and (= :var (:op (:l e))) (#{:lv :xv} (:cat (:l e)))) (ev (comma-left (:l e)))) (ev (:r e)))
+       ;; (cpp-silent-1224: an overflow builtin, a op b of infinite precision, stored wrapped in the result's type, 1 when it
+       ;; does not fit)
+       :overflow (let [a (bigint (ce-num (ev (:l e)))) b (bigint (ce-num (ev (:r e))))
+                       x (case (:o e) "+" (+ a b) "-" (- a b) "*" (* a b))
+                       t (abi/unq (:ty (:e e)))
+                       w (ce-wrap t x)]
+                   (ev {:op :assign :l (:e e) :r {:op :int :v w :ty t :cat :pr} :ty (:ty (:e e)) :cat :lv})
+                   (if (== (bigint w) x) 0 1))
        :param-obj (ev (:e e))
        ;; (cpp-ce3, the checker: GNU's statement expression, its statements a block of their own and its last expression's value the
        ;; value; a jump out of it no constant)
@@ -8516,8 +8544,9 @@
                   _ (when (some #(ce-has-label? (loop [x %] (if (#{:case :default} (:s x)) (recur (:body x)) x))) items)
                       (not-constant "a switch's label inside a nested statement"))
                   v (ce-num (ce-eval (:e s) env))
-                  labels (fn [x] (loop [x x ls []] (if (#{:case :default} (:s x)) (recur (:body x) (conj ls (if (= :case (:s x)) (:v x) :default))) ls)))
-                  hit (or (first (keep-indexed (fn [i x] (when (some #(and (number? %) (= (ce-num %) v)) (labels x)) i)) items))
+                  ;; (cpp-silent-1224: a case label's [LO HI], HI LO's but for a GNU case range)
+                  labels (fn [x] (loop [x x ls []] (if (#{:case :default} (:s x)) (recur (:body x) (conj ls (if (= :case (:s x)) [(:v x) (if (contains? x :hi) (:hi x) (:v x))] :default))) ls)))
+                  hit (or (first (keep-indexed (fn [i x] (when (some #(and (vector? %) (every? number? %) (<= (ce-num (first %)) v (ce-num (second %)))) (labels x)) i)) items))
                           (first (keep-indexed (fn [i x] (when (some #{:default} (labels x)) i)) items)))]
               (if (nil? hit) [:normal]
                   (loop [i (long hit)]
@@ -19339,13 +19368,22 @@
           {:op :coro-builtin :which b :p p :align al :from from :cat :pr
            :ty (case b :coro-done abi/bool* :coro-promise (abi/ptr abi/void) abi/void)})
         :coro-noop (fail :coroutine "__builtin_coro_noop (std::noop_coroutine)")
-        ;; __builtin_{add,sub,mul}_overflow(a, b, &r): r = a op b in r's type; the overflow flag false (a divergence
-        ;; when it overflows: no wider arithmetic yet; G4: <bits/stl_vector.h>'s size computations)
+        ;; __builtin_{add,sub,mul}_overflow(a, b, &r) (G4: <bits/stl_vector.h>'s size computations): the GCC 15.2 manual's
+        ;; "Built-in Functions to Perform Arithmetic with Overflow Checking", a op b of infinite precision stored in r's type wrapped,
+        ;; true when it does not fit (cpp-silent-1224: before, r = a op b in the usual arithmetic type and the flag always false,
+        ;; `__builtin_add_overflow(INT_MAX, 1, &r)` false). :overflow, its operands :l and :r, r's lvalue :e; the code generator's
+        ;; in i128 (exact for operands of 64 bits at most), the constant evaluation's in integers. A 128-bit operand or result, a
+        ;; bool or enumeration result refused by name (GCC rejects the last).
         (:add-overflow :sub-overflow :mul-overflow)
-        (let [[x y r] (mapv #(analyze ctx %) (rest (kids n)))
-              dst (deref-node (rv r))
-              o ({:add-overflow "+" :sub-overflow "-" :mul-overflow "*"} b)]
-          {:op :comma :l (assign-node ctx dst (convert-scalar (arith-binop o x y) (abi/unq (:ty dst)) false)) :r {:op :int :v 0 :ty abi/bool* :cat :pr}
+        (let [[x y r] (mapv #(rv (analyze ctx %)) (rest (kids n)))
+              dst (deref-node r)
+              o ({:add-overflow "+" :sub-overflow "-" :mul-overflow "*"} b)
+              rt (abi/unq (:ty dst))
+              int-ok? (fn [t] (let [u (abi/unq t)] (and (abi/integral? u) (<= (abi/size-of u) 8))))]
+          (when-not (or (checking?) (and (int-ok? (:ty x)) (int-ok? (:ty y)) (int-ok? rt) (not (abi/enum? rt)) (not= :bool (abi/bn rt))))
+            (fail :expr "an overflow builtin of " (pr-str (abi/unq (:ty x))) ", " (pr-str (abi/unq (:ty y))) " into " (pr-str rt)))
+          {:op :overflow :o o :l x :r y :e dst
+           :checked (some? (assign-node ctx dst {:op :int :v 0 :ty rt :cat :pr}))
            :ty abi/bool* :cat :pr})))
     (let [[cn & an] (kids n)
           ;; a pseudo-destructor call (p->~T() of a scalar T, [expr.prim.id.dtor]): its object evaluated, no effect (G4:
@@ -20283,6 +20321,23 @@
                                {:codegen/refused :constexpr :cx/node n})
                       n))))
 
+(defn- cleanup-attr-node
+  "cpp-silent-1224: the cleanup attribute node of declaration `n` (GNU's cleanup(f)), or nil."
+  [n]
+  (some #(when (and (map? %) (= "NativeAttr" (:kind %)) (#{"cleanup" "__cleanup__"} (:_gnu %))) %) (:inner n)))
+
+(defn- cleanup-fn-of
+  "cpp-silent-1224 (the code generator): the function GNU's cleanup(f) on the automatic variable `n` names, its id: one function of one
+  parameter of pointer type (the GCC 15.2 manual's \"Common Variable Attributes\"); another argument refused by name."
+  [ctx n]
+  (let [arg (str/trim (str (:_arg (cleanup-attr-node n))))
+        es (when (re-matches #"[A-Za-z_]\w*" arg) (try (lookup (:scope ctx) arg) (catch arbace.lang.ExceptionInfo _ nil)))
+        fs (distinct (keep #(when (= :fn (:e %)) (:id %)) es))
+        f (when (= 1 (count fs)) (fnd (first fs)))]
+    (when-not (and f (= 1 (count (:ps (:ty f)))) (abi/ptr? (abi/unq (first (:ps (:ty f))))) (not (some #(= :tmpl (:e %)) es)))
+      (fail :cleanup "a cleanup attribute's function " arg " (one function of one pointer parameter)"))
+    (first fs)))
+
 (defn- cx-cleanup-attr!
   "cpp-sema-rest3 (the checker): GNU's cleanup attribute on an automatic variable `n` of type `ty` (the GCC 15.2 manual's \"Common
   Variable Attributes\": `cleanup (cleanup_function)`, a function taking one parameter, a pointer to a type compatible with the
@@ -20393,6 +20448,9 @@
             ;; (queue 509: the innermost try-block it is declared in, for cx-movable-var)
             (and (checking?) (:cx-try ctx)) (assoc :cx-try (:cx-try ctx))
             (and (checking?) (:constexpr n)) (assoc :cx-constexpr true :cx-range (:range n) :cx-init-range (:range (init-kid n)))
+            ;; (cpp-silent-1224: GNU's cleanup(f) on an automatic variable, f called with its address when its scope is left -- the
+            ;; code generator's cleanup, as clang's CodeGenFunction::EmitAutoVarCleanups; before, the checker's alone and no call made)
+            (and (not (checking?)) (= :local storage) (cleanup-attr-node n)) (assoc :cleanup-fn (cleanup-fn-of ctx n))
             (and (checking?) (not (:constexpr n)) (or (:_constinit n) (some #(= "ConstInitAttr" (:kind %)) (:inner n)))) (assoc :cx-constinit true :cx-range (:range n)))
         ;; a constant local's initializer, for constant expressions (an array bound, a template argument)
         v (if (and (:c ty) (abi/integral? (abi/unq ty)) (init-kid n)) (assoc v :init (init-kid n) :def-scope (:scope ctx)) v)
@@ -21637,9 +21695,14 @@
                        pt (promote-type (:ty e))]
                    {:s :block :items (vec (concat (when init [init])
                                                   [{:s :switch :e (convert-scalar e pt false) :ty pt :body (stmt (block-ctx c) (second ks))}]))})
-    "CaseStmt" (let [[v body] (kids n)
-                     _ (cx-cce-type! (:scope ctx) v "a case label" false)]
-                 {:s :case :v (const-int (:scope ctx) v) :body (stmt ctx body)})
+    ;; (cpp-silent-1224: GNU's case range `case LO ... HI:`, the parser's [LO HI STMT], :hi its upper bound; before, HI was taken
+    ;; for the statement and the statement dropped -- the GCC 15.2 manual's "Case Ranges", every value from LO to HI)
+    "CaseStmt" (let [ks (kids n)
+                     [v hi body] (if (= 3 (count ks)) ks [(first ks) nil (second ks)])
+                     _ (cx-cce-type! (:scope ctx) v "a case label" false)
+                     _ (when hi (cx-cce-type! (:scope ctx) hi "a case label" false))]
+                 (cond-> {:s :case :v (const-int (:scope ctx) v) :body (stmt ctx body)}
+                   hi (assoc :hi (const-int (:scope ctx) hi))))
     "DefaultStmt" {:s :default :body (stmt ctx (first (kids n)))}
     "LabelStmt" {:s :label :name (:name n) :body (stmt ctx (first (kids n)))}
     "GotoStmt" (let [t (when-not (:label n) (node-text n)) [_ l] (re-find #"goto\s+([A-Za-z_][A-Za-z_0-9]*)" (or t ""))] {:s :goto :name (or (:label n) l)})

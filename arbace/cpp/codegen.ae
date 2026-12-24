@@ -139,10 +139,12 @@
     (when-not (contains? (:slots @*top*) skey)
       (swap! *top* (fn [t] (-> t (assoc-in [:slots skey] (count (:forms t))) (update :forms conj [::slot skey])))))))
 
-(defn- declare! [^String nm ret ps & {:keys [va nounwind pattrs]}]
+(defn- declare! [^String nm ret ps & {:keys [va nounwind pattrs weak]}]
   (when-not (contains? (:declared @*top*) nm)
     (swap! *top* update :declared conj nm)
-    (add-top! (apply list 'llvm/declare (gsym nm) ret (cond-> (mapv (fn [t i] (into [t] (nth pattrs i nil))) ps (range)) va (conj '&)) (when nounwind [:attrs [:nounwind]])))))
+    ;; (cpp-silent-1224: a weak function's declaration extern_weak, its address null when nothing defines it)
+    (add-top! (apply list 'llvm/declare (gsym nm) ret (cond-> (mapv (fn [t i] (into [t] (nth pattrs i nil))) ps (range)) va (conj '&))
+                     (concat (when weak [:linkage :extern_weak]) (when nounwind [:attrs [:nounwind]]))))))
 
 ;; (cpp-s12, CP382 (a): a wide or Unicode literal's global, its code units as an array of i16 or i32, clang's
 ;; GetAddrOfConstantStringFromLiteral: the same `.str` numbering, all zero as zeroinitializer, aligned to the unit)
@@ -496,7 +498,7 @@
                          (extern-inst? f) (not (:always-inline f)))))
         (do (when-not *eager-want* (reserve! nm))
             (swap! *top* update :queue conj [fid v]))
-        (let [[r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan)))))
+        (let [[r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan) :weak (:weak f)))))
     (gsym nm)))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -577,7 +579,7 @@
 
 (defn- nontrivial-dtor? [cid] (and cid (not (sema/trivial-dtor? cid))))
 
-(declare call-insn! push-cleanup!)
+(declare call-insn! push-cleanup! call!)
 
 (defn- run-cleanup! [c]
   (cond
@@ -586,6 +588,8 @@
     (:stackrestore c) (let [sp (val! (list 'load 'ptr ['ptr (:stackrestore c)] :align 8))]
                         (declare! "llvm.stackrestore.p0" 'void '[ptr])
                         (emit! (list 'call 'void (gsym "llvm.stackrestore.p0") [['ptr sp]])))
+    ;; (cpp-silent-1224: GNU's cleanup(f) on an automatic variable, f(&v) when its scope is left, normally or by an exception)
+    (:call-fn c) (call! (:call-fn c) nil [{:done ['ptr (:addr c)]}] nil false)
     (:end-catch c) (do (declare! "__cxa_end_catch" 'void []) (call-insn! 'void 'void (gsym "__cxa_end_catch") [] (not (:might-throw c))))
     :else
   (cond
@@ -1904,6 +1908,19 @@
     :cassign (load! (:ty e) (emit-lv e))
     :incdec (let [r (incdec! e)] (if (:post e) r (load! (:ty e) r)))
     :comma (do (emit-rv (:l e)) (emit-rv (:r e)))
+    ;; (cpp-silent-1224: an overflow builtin, sema's :overflow: the operands, then the result's address, as clang evaluates them; a
+    ;; op b in i128, exact for operands of 64 bits at most (a product of two below 2^127 in magnitude, or of two unsigned 64-bit
+    ;; ones, which wraps to a value no 64-bit type holds), stored truncated to the result's type, true when the stored value
+    ;; widened again is not the exact one)
+    :overflow (let [w {:k :b :n :i128}
+                    a (int-cast! (abi/unq (:ty (:l e))) w (emit-rv (:l e)))
+                    b (int-cast! (abi/unq (:ty (:r e))) w (emit-rv (:r e)))
+                    p (emit-lv (:e e))
+                    t (abi/unq (:ty (:e e)))
+                    x (val! (list ({"+" 'add "-" 'sub "*" 'mul} (:o e)) 'i128 a b))
+                    s (int-cast! w t x)]
+                (store! t s p)
+                (val! (list 'icmp :ne 'i128 (int-cast! t w s) x)))
     :bind-opaque (bind-opaque! e emit-rv)
     :co-await (co-await! e emit-rv)
     :coro-frame (:frame (or (:coro @*f*) (fail :coroutine "the frame outside a coroutine's resume function")))
@@ -2485,7 +2502,10 @@
         nrvo nil
         (abi/arr? (abi/unq t))
         (push-cleanup! {:array addr :n (quot (abi/size-of t) (abi/size-of bt)) :cls (:id bt)})
-        :else (push-cleanup! {:addr addr :cls (:id bt)}))))))
+        :else (push-cleanup! {:addr addr :cls (:id bt)})))
+    ;; (cpp-silent-1224: GNU's cleanup(f), pushed after the destructor's, so run before it, as clang's EmitAutoVarCleanups)
+    (when-let [cf (:cleanup-fn (sema/var* (:var s)))]
+      (push-cleanup! {:call-fn cf :addr addr})))))
 
 (defn- array-dtor!
   "The function that destroys the array of `n` objects of class `cid` at `addr`, clang's __cxx_global_array_dtor."
@@ -2682,7 +2702,7 @@
                   ;; the labels of the body's cases and default, found first
                   collect (fn walk [x] (when (map? x)
                                          (case (:s x)
-                                           :case (do (swap! cases conj [(:v x) (new-label "sw.bb")]) (walk (:body x)))
+                                           :case (do (swap! cases conj [(:v x) (new-label "sw.bb") (:hi x)]) (walk (:body x)))
                                            :default (do (swap! cases conj [:default (new-label "sw.default")]) (walk (:body x)))
                                            :switch nil
                                            (doseq [k [:items :then :else :body]] (let [y (get x k)] (if (vector? y) (doseq [z y] (walk z)) (walk y)))))))
@@ -2690,7 +2710,14 @@
                   dflt (or (some (fn [[k l]] (when (= k :default) l)) @cases) le)
                   lt (abi/llvm-type (:ty s) true)
                   d (cleanup-depth)]
-              (emit! (list 'switch lt v dflt (vec (for [[k l] @cases :when (not= k :default)] [lt k l]))))
+              ;; (cpp-silent-1224: a GNU case range's every value from :v to :hi, as clang's EmitCaseStmtRange writes a small one; an
+              ;; empty one none, GCC's "empty range specified"; a wider one refused by name, not written as clang's comparisons)
+              (emit! (list 'switch lt v dflt (vec (for [[k l h] @cases :when (not= k :default)
+                                                         x (if (nil? h) [k]
+                                                               (if (> (- (bigint h) (bigint k)) 4096)
+                                                                 (fail :codegen "a case range of more than 4097 values")
+                                                                 (range k (inc h))))]
+                                                     [lt x l]))))
               (swap! *f* update :loops conj {:break le :depth d :labels (atom @cases)})
               (emit-stmt (:body s))
               (swap! *f* update :loops pop)
@@ -3096,6 +3123,8 @@
 (defn- linkage-of [f]
   (cond
     (:internal f) [:linkage :internal]
+    ;; (cpp-silent-1224: GNU's weak definition, clang's weak linkage)
+    (:weak f) [:linkage :weak]
     ;; (queue 367: a member an explicit instantiation definition names, clang's GVA_StrongODR)
     (:explicit-inst f) [:linkage :weak_odr]
     (or (:inline f) (:implicit f) (and (:defaulted f) (not (:out-of-line-default f)))) [:linkage :linkonce_odr]
@@ -4016,7 +4045,15 @@
      (when (seq @entries)
        (add-top! (list 'llvm/global (gsym "llvm.global_ctors") (list 'array (count @entries) '(struct i32 ptr ptr))
                        (apply list 'array (for [[prio nm] @entries] ['(struct i32 ptr ptr) (list 'struct ['i32 prio] ['ptr (gsym nm)] ['ptr 'null])]))
-                       :linkage :appending))))))
+                       :linkage :appending)))
+     ;; (cpp-silent-1224: the functions __attribute__((destructor(N))) names, in llvm.global_dtors as clang's AddGlobalDtor writes
+     ;; them; before, none)
+     (let [ds (vec (for [[fid f] (sort-by key (:fns prog)) :when (:dtor-attr f) :when (:tbody (sema/fnd fid))]
+                     [(:dtor-attr f) (let [g (want-fn! fid)] (if (symbol? g) (name g) (second g)))]))]
+       (when (seq ds)
+         (add-top! (list 'llvm/global (gsym "llvm.global_dtors") (list 'array (count ds) '(struct i32 ptr ptr))
+                         (apply list 'array (for [[prio nm] ds] ['(struct i32 ptr ptr) (list 'struct ['i32 prio] ['ptr (gsym nm)] ['ptr 'null])]))
+                         :linkage :appending)))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The module
