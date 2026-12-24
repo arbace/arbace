@@ -21,7 +21,7 @@ jsi_key() {
        -not -path "go/arbace/js/page/wasm*" -not -path "go/arbace/jsi/shim*" \
        -not -path "go/arbace/js/bun*" -not -path "go/arbace/jsi/bun*" \
        -not -path "go/arbace/js/whatwg*" | LC_ALL=C sort | xargs sha256sum)
-    head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
+    (. "$root/bin/lib/repr-go-host.bash" && repr_go_printer_key); head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
 # one build at a time under .tmp/repr-js/jsi/jsi.lock, the key read again once the lock is ours (queue 723: two unlocked builds,

@@ -21,11 +21,12 @@ grep -q '^si_key() {' "$w/si_key.bash" || { echo "si-key-test: no si_key in bin/
 # the copy: every input the key could read, and the driver's packages
 r=$w/root
 for p in go/arbace/scm.ae go/arbace/scm go/arbace/libm.ae go/arbace/libm go/arbace/gomath.ae go/arbace/gomath test/scheme/si-driver \
-         scheme/psyntax/psyntax.pp.ae arbace/repr/go.ae arbace/repr/go arbace/repr/scheme.ae arbace/repr/scheme bin/lib/build-go \
-         bin/build-go bin/repr-scheme; do
+         scheme/psyntax/psyntax.pp.ae arbace/repr/go.ae arbace/repr/go arbace/repr/scheme.ae arbace/repr/scheme bin/lib/build-go arbace/build \
+         bin/build-go bin/repr-scheme bin/lib/repr-go-host.bash bin/lib/root-guard.bash; do
   [ -e "$src/$p" ] || continue
   mkdir -p "$r/$(dirname "$p")"; cp -a "$src/$p" "$r/$p"
 done
+echo v > "$r/VERSION" # a checkout, for the root guard
 mkdir -p "$w/goroot"; echo go1.27.1 > "$w/goroot/VERSION"
 key() { (root=$r ARBACE_GOROOT=$w/goroot; . "$w/si_key.bash"; si_key); }
 # edit FILE: FILE (under the copy) replaced by a new file with a line more
@@ -44,6 +45,8 @@ control() {
   k0=$k
 }
 control scm go/arbace/scm
+control "the printer" arbace/repr/go
+control "the build" arbace/build
 control libm go/arbace/libm
 control libm.ae go/arbace/libm.ae
 control gomath go/arbace/gomath.ae

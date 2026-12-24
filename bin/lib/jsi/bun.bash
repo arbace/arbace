@@ -70,7 +70,7 @@ bun_key() {
        -type f | LC_ALL=C sort | xargs sha256sum)
     (cd "$root" && find $bun_sqlite_links -type f | LC_ALL=C sort | xargs sha256sum)
     (cd "$root" && find $bun_tls_links -type f | LC_ALL=C sort | xargs sha256sum)
-    head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
+    (. "$root/bin/lib/repr-go-host.bash" && repr_go_printer_key); head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
 # bun_go_overlay: the -overlay option of the Bun driver's go builds (the driver, its AOT programs, a Bun program's): bin/lib/jsi
