@@ -36448,9 +36448,9 @@ whose value has another type than its parameter fails ([temp.deduct.type]/20). `
 A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
 template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
 
-**A local class's name** (cpp-list-elision-1224; `local-class-names.cpp`): one declared in a closure's body is local to its `operator()`, and the
+**A local class's name** (cpp-list-elision-1224; `local-class-names.cpp`, `local-class-numbers.cpp`): one declared in a closure's body is local to its `operator()`, and the
 second of a name in one function has Itanium's discriminator, `_ZZ1fvEN1Q1gE_0v`. Without them `struct Q` of two closures or two blocks was one name,
-and the linker kept one's functions.
+and the linker kept one's functions. An unnamed one that a typedef names is numbered by that name, as g++ does; clang 23 numbers it among the unnamed.
 
 **The point of evaluation** (cpp-late-init-1224; `point-of-evaluation.cpp`). Bodies and initializers are analyzed after the file's declarations, so
 they had seen every class of the file as complete: `struct B; int k = a((B *)0); struct B { int i; };` with an `a` that asks `sizeof(T)` in a

@@ -203,18 +203,17 @@
 
 (def ^:private ^:dynamic *local-tags* "Function's id and name -> the places of its local classes and enumerations of the name, in order." nil)
 
-(defn- local-tag-path
-  "cpp-list-elision-1224, the code generator: the path of the class or enumeration `nm` declared by the node `n` in `scope`: in a function that
-  has one of the name already, `[:local f d]` with the discriminator d of Itanium §5.1.6. `struct Q` of two blocks had been one name, and the
+(defn- local-tag-disc
+  "cpp-list-elision-1224, the code generator: how many classes and enumerations of the name `nm` the function whose block `scope` is has
+  before the one at `at`, nil for none: Itanium §5.1.6's discriminator, abi's :ldisc. `struct Q` of two blocks had been one name, and the
   linker had kept one's functions."
-  [scope nm n]
+  [scope nm at]
   (let [path (vec (:path scope)) [k g] (first path)]
-    (if-not (and *local-tags* nm (= 1 (count path)) (= :local k) (:id g) (:_b n))
-      path
-      (let [key [(:id g) nm] b (:_b n)
-            v (get (swap! *local-tags* update key (fn [v] (let [v (or v [])] (if (some #(= b %) v) v (conj v b))))) key)
-            d (.indexOf ^java.util.List v b)]
-        (if (pos? d) [[:local g d]] path)))))
+    (when (and *local-tags* nm (= 1 (count path)) (= :local k) (:id g))
+      (let [key [(:id g) nm]
+            v (get (swap! *local-tags* update key (fn [v] (let [v (or v [])] (if (some #(= at %) v) v (conj v at))))) key)
+            d (.indexOf ^java.util.List v at)]
+        (when (pos? d) d)))))
 
 (defn ucn-name
   "A name with its universal character names as their characters ([lex.charset]/2, [lex.name]: `\\u00C1`, `\\u00c1` and
@@ -4979,8 +4978,7 @@
         _ (when-let [a (when-not (checking?) (attr-align scope n))]
             (when (> (long a) (long (try (abi/align-of under) (catch arbace.lang.ExceptionInfo _ a))))
               (fail :align "an enumeration with an alignment of its own (" (or (:name n) "unnamed") ")")))
-        lpath (local-tag-path scope nm n)
-        es (or (when old-id (:scope (abi/enm old-id))) (new-scope :enum scope :path (conj lpath [:enum id])))
+        es (or (when old-id (:scope (abi/enm old-id))) (new-scope :enum scope :path (conj (:path scope) [:enum id])))
         t {:k :enum :id id}
         ;; (queue 492, the checker: a member enumeration's access, its own or an earlier declaration's in the class: an opaque
         ;; `enum D : int;` under private:, defined by `enum C::D : int { y };` at namespace scope)
@@ -4990,7 +4988,7 @@
     ;; (cpp-def2, the checker: an enumeration's definition seen, its enumerator list; an opaque-enum-declaration alone declares
     ;; none, [dcl.enum]/3, name-expr's qualified lookup below)
     (when (and (checking?) old-id (:_body n)) (swap! abi/*enums* assoc-in [old-id :body] true))
-    (when-not old-id (swap! abi/*enums* assoc id (cond-> {:id id :name nm :path lpath :under under :scope es :scoped scoped}
+    (when-not old-id (swap! abi/*enums* assoc id (cond-> {:id id :name nm :path (:path scope) :ldisc (local-tag-disc scope nm id) :under under :scope es :scoped scoped}
                                                   (and (checking?) (:_body n)) (assoc :body true)
                                                   ;; (cpp-rind: a fixed underlying type, [conv.prom]/4's and DR 1601's)
                                                   (get-in n [:fixedUnderlyingType :qualType]) (assoc :fixed true))))
@@ -5399,11 +5397,10 @@
                                             (let [lf (second (first (:path s)))] (and (map? lf) (not (or (:inline lf) (:tinst lf))))))
                                        true
                                        :else (recur (:parent s))))
-        lpath (local-tag-path scope nm n)
-        cs (or (when-not reused (:scope (abi/cls id))) (new-scope :class scope :cls id :path (conj lpath [:cls id]) :internal internal))
+        cs (or (when-not reused (:scope (abi/cls id))) (new-scope :class scope :cls id :path (conj (:path scope) [:cls id]) :internal internal))
         t {:k :class :id id}]
     (when-not old
-      (swap! abi/*classes* assoc id {:id id :name nm :path lpath :scope cs :fields [] :bases [] :outer scope
+      (swap! abi/*classes* assoc id {:id id :name nm :path (:path scope) :ldisc (local-tag-disc scope nm id) :scope cs :fields [] :bases [] :outer scope
                                      :union (= "union" (:tagUsed n)) :header (header-node? n)
                                      ;; (queue 497, the checker: GNU's unavailable attribute on the class)
                                      :unavailable (and (checking?) (unavailable-node? n))})
@@ -6278,7 +6275,7 @@
                              ;; (queue 367: and the name its mangling takes, as the enumeration's and the `own` case's below:
                              ;; musl's `typedef struct { ... } pthread_mutex_t`, __basic_file<char>'s __c_lock*, P15pthread_mutex_t,
                              ;; had been mangled as an empty name, P0)
-                             (do (when-not (checking?) (abi/update-cls! (:id la) assoc :name (:name n))) la)
+                             (do (when-not (checking?) (abi/update-cls! (:id la) assoc :name (:name n) :typedef-named true :ldisc (local-tag-disc scope (:name n) (:id la)))) la)
                              ;; `typedef enum { ... } E;` ([dcl.typedef]/9, the typedef name for linkage): the parser writes the
                              ;; type as `enum E`, the unnamed enumeration or class just declared (G5c: unwind.h's
                              ;; _Unwind_Reason_Code); it takes the name for its mangling
@@ -6294,8 +6291,8 @@
                                    own (when-let [[_ nm] (when-not t0 (re-matches #"(?:enum|struct|union|class) (\S+)" (str qt)))]
                                          (when (and (= nm (:name n)) la)
                                            (let [t la]
-                                             (cond (= :enum (:k t)) (when-not (:name (get @abi/*enums* (:id t))) (swap! abi/*enums* assoc-in [(:id t) :name] nm) t)
-                                                   (abi/class? t) (when-not (:name (abi/cls (:id t))) (abi/update-cls! (:id t) assoc :name nm) t)))))]
+                                             (cond (= :enum (:k t)) (when-not (:name (get @abi/*enums* (:id t))) (swap! abi/*enums* update (:id t) assoc :name nm :typedef-named true :ldisc (local-tag-disc scope nm (:id t))) t)
+                                                   (abi/class? t) (when-not (:name (abi/cls (:id t))) (abi/update-cls! (:id t) assoc :name nm :typedef-named true :ldisc (local-tag-disc scope nm (:id t))) t)))))]
                                (mode-type n (or t0 own
                                                 (try (resolve-type scope qt)
                                                      ;; (CP332 (a), the checker: __type_pack_element's index refused, the error

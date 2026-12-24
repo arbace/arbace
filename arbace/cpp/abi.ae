@@ -632,7 +632,8 @@
   purposes: ios_base's `enum { _S_local_word_size = 8 }` as a template argument, std::__exchange<int, ios_base::Ut_>;
   before, an empty source name, 0."
   ^String [path id]
-  (let [unnamed (fn [m] (for [[i x] m :when (and (nil? (:name x)) (nil? (:mname x)) (not (:lambda x)) (not (:dollar-key x))
+  (let [in-fn (= :local (ffirst path)) ; (cpp-list-elision-1224: in a function one with a typedef's name counts too, as g++ and clang++ do)
+        unnamed (fn [m] (for [[i x] m :when (and (or (nil? (:name x)) (and in-fn (:typedef-named x))) (nil? (:mname x)) (not (:lambda x)) (not (:dollar-key x))
                                                  (= (vec (:path x)) (vec path)) (< (long i) (long id)))] i))
         k (+ (count (unnamed @*classes*)) (count (unnamed @*enums*)))]
     (str "Ut" (if (zero? k) "" (dec k)) "_")))
@@ -770,6 +771,11 @@
   ^String [d]
   (let [d (long (or d 0))] (cond (zero? d) "" (< d 11) (str "_" (dec d)) :else (str "__" (dec d) "_"))))
 
+(defn- local-disc
+  "The discriminator's number, :ldisc, of the class or enumeration that the path `r` within a function begins with."
+  [r]
+  (let [[k id] (first r)] (case k :cls (:ldisc (cls-peek id)) :enum (:ldisc (enm id)) nil)))
+
 (defn- mangle-named
   "A class or enumeration type's name: a source name at the global scope, else N prefix E; a substitution candidate."
   ^String [t]
@@ -781,8 +787,8 @@
       ;; a local class: Z encoding E name ([local-name], §5.1.6)
       (= :local (ffirst parts)) (let [r (vec (rest parts))
                                       s (str "Z" (local-enc (second (first parts))) "E" (if (= 1 (count r)) (part-name (first r)) (str "N" (mangle-prefix r) "E"))
-                                             ;; (cpp-list-elision-1224: `[:local f d]`, the second of a name in a function: `Z1fvE1Q_0`)
-                                             (discriminator (nth (first parts) 2 nil)))]
+                                             ;; (cpp-list-elision-1224: the second of a name in a function: `Z1fvE1Q_0`)
+                                             (discriminator (local-disc r)))]
                                   (swap! *subs* conj k) s)
       ;; at the global scope or ::std (St, no N ... E): mangle-prefix writes a template specialization's arguments
       (= 1 (count parts)) (mangle-prefix parts)
@@ -1394,7 +1400,7 @@
   ^String [f variant]
   (cond
      ;; a member of a local class (a closure's operator()): Z encoding E, then the name as if at namespace scope
-     (= :local (ffirst (:path f))) (str "Z" (local-enc (second (first (:path f)))) "E" (encoding* (assoc f :path (vec (rest (:path f))) :ldisc (nth (first (:path f)) 2 nil)) variant))
+     (= :local (ffirst (:path f))) (str "Z" (local-enc (second (first (:path f)))) "E" (encoding* (assoc f :path (vec (rest (:path f))) :ldisc (local-disc (rest (:path f)))) variant))
      :else
        (let [path (vec (:path f))
              ;; (cpp-rt-own3: a member of a class defined by a qualified name over its declaration in an inline namespace, its
