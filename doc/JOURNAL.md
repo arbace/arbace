@@ -3387,3 +3387,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Refused by name now:** an empty case range, a _Bool or an enum as an overflow builtin's result (as gcc).
 - **Decided, not ruled by the user:** `__atomic_test_and_set` of a byte neither 0 nor 1 answers 1, where gcc gives the byte: its manual defines set and clear alone.
 - **Rows:** ci-run builtin-operands, ci-refused overflow-result, c-void-cond, c2r-scopes, c2r-operand-types; four cgo faults and eight c2r faults as controls, each run alone on its fixture, not the whole control runs.
+
+## 2026-12-24 07:42 UTC: A block-scope extern declaration in C++ names its namespace's variable (cpp-extern-local-1224)
+
+- **Wrong before, silently:** `extern int z;` in a function was a fresh local of its own in the code generator, uninitialized, read and written in place of the namespace's (`extern const int k; return k;` gave the stack's bytes); an extern reference there was refused by both the checker and the generator as "a non-const reference to a temporary". Found on the Mac from one refused line of a pack on packed members, and here by a reading of cpp-arrays-picks-1224.
+- **Now** the block's name is the variable of the innermost enclosing namespace, the declaration its scope holds or one made there. A linkage specification at block scope stays refused, as g++ and clang++ refuse it. Taken more generously than g++, named in SPEC §51: `sizeof(a)` of a block's `extern int a[];` after `int a[3]`.
+- **Rows:** 15 codegen samples, 14 printing g++ 15.2's and clang++ 23's values, 13 of the 15 failing before; r27-extern-local.C for the checker. Read by the main session. Open: the checker takes a block-scope `extern "C" int cz;`. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:42 UTC: LLVM's parenthesized groups read as tokens (llvm-read-layout-1224), from random layouts through 13 crops
+
+- **read-print-diff-1224** (the Mac, in work) puts each crop's texts through 11 layouts (line ends, a byte-order mark, tabs, blanks, comments in every gap, no final newline): of some 5,000 prints with the text's own layout kept, each that succeeded gave the text back byte for byte. What it found is cured on its own branches, this one first.
+- **memory(...), captures(...), initializes(...), inrange(...), thread_local(...)** and the like kept the source text between the parens, so a tab or a comment gave another form for the same module. They are read as tokens and joined as LLVM prints them (none around `|`, `0,1` in allocsize and vscale_range). Over 53 files of LLVM's own attribute tests 51 have the forms they had, and 2 now have LLVM's printed text.
+- **Row:** test/repr/llvm/layout-test.bash, at the end of the gate's llvm-essential and as a part of llvmi-check. Read by the main session. Built as recommended, not ruled by the user.
