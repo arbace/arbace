@@ -149,6 +149,9 @@ unnamed in a declare), `&` for `...`. Besides:
 - `module asm` (llvm-module-asm-1224; LLParser.cpp:642-686, AsmWriter.cpp:3132-3159): a line a string, as opt prints them (a new line
   inside a string ends a line), then the properties that have a value, in opt's order; a repeated one's last value counts. clang 23.1.5
   writes both properties for every file with file-scope asm. Two statements stay two forms, where opt joins those of equal properties.
+- A name of digits in quotes is a name, not a number: `@"7"` is `(g "7")` and `@7` `(g 7)`, `%"0"` is `(% "0")` and `%0` `%0`. A
+  metadata name that is no symbol is a string, `!named\5C` `"!named\\"`. An alias or ifunc written `@""` is `(g "")`: LLParser gives it no
+  number and counts from 0 again, and a later `@""` whose number would come twice is refused by name.
 - A global's properties (`, section "s"`, `, partition "p"`, `, comdat`, `, align N`, `, code_model "large"`, the
   sanitizer words `, no_sanitize_address` ... as `:no_sanitize_address true`) are options in the text's order, then
   `:attrs` (its groups and inline attributes, printed after its metadata as LLParser requires) and `:md` (its

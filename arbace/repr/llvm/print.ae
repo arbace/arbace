@@ -23,20 +23,28 @@
 (defn- qstr ^String [^String s] (str "\"" (esc s) "\""))
 
 (defn- name-text
-  "A name's text after its sigil: plain when LLVM's grammar takes it, else quoted."
+  "A name's text after its sigil: plain when LLVM's grammar takes it, else quoted. A list form's string of digits is a name, not a
+  number, and quoted (llvm-module-asm-1224, form-text)."
   ^String [^String s]
   (if (re-matches #"[-a-zA-Z$._][-a-zA-Z$._0-9]*|[0-9]+" s) s (qstr s)))
+
+(defn- form-text ^String [x] (if (and (string? x) (re-matches #"[0-9]+" x)) (qstr x) (name-text (str x))))
+
+(defn- md-ident
+  "A named metadata's name as printMetadataIdentifier writes it (AsmWriter.cpp:3818-3837)."
+  ^String [^String s]
+  (apply str (map-indexed (fn [i c] (if (re-matches (if (zero? (long i)) #"[-a-zA-Z$._]" #"[-a-zA-Z0-9$._]") (str c)) (str c) (format "\\%02X" (bit-and (int c) 0xff)))) s)))
 
 (defn local-str ^String [x]
   (cond
     (symbol? x) (let [s (name x)] (str "%" (name-text (subs s 1))))
-    (and (seq? x) (= (first x) '%)) (str "%" (name-text (second x)))
+    (and (seq? x) (= (first x) '%)) (str "%" (form-text (second x)))
     :else (fail "local name" x)))
 
 (defn global-str ^String [x]
   (cond
     (and (symbol? x) (= (namespace x) "g")) (str "@" (name-text (name x)))
-    (and (seq? x) (= (first x) 'g)) (str "@" (name-text (str (second x))))
+    (and (seq? x) (= (first x) 'g)) (str "@" (form-text (second x)))
     :else (fail "global name" x)))
 
 (defn- local? [x] (or (and (symbol? x) (str/starts-with? (name x) "%") (nil? (namespace x))) (and (seq? x) (= (first x) '%))))
@@ -296,8 +304,9 @@
   "A form's items before its first option keyword (flags at the head are keywords too, so the count is given)."
   [x ^long n] (take n (rest x)))
 
+(defn- md-key "An attachment's kind, a symbol or the string \"!NAME\" (read's md-name)." ^String [k] (if (string? k) (str "!" (md-ident (subs k 1))) (str k)))
 (defn- md-tail ^String [o]
-  (apply str (map (fn [[k v]] (str ", " k " " (md-str v))) (partition 2 (:md o)))))
+  (apply str (map (fn [[k v]] (str ", " (md-key k) " " (md-str v))) (partition 2 (:md o)))))
 
 (defn- align-tail ^String [o] (when-let [a (:align o)] (str ", align " a)))
 
@@ -466,7 +475,7 @@
   (let [[h nm rt ps & opts] x
         o (apply hash-map opts)
         define? (= h 'llvm/define)
-        md (apply str (map (fn [[k v]] (str " " k " " (md-str v))) (partition 2 (:md o))))]
+        md (apply str (map (fn [[k v]] (str " " (md-key k) " " (md-str v))) (partition 2 (:md o))))]
     (str (if define? "define " (str "declare" md " "))
          (prefix-str o [:linkage :preemption :visibility :dll])
          (when-let [c (:cconv o)] (str c " "))
@@ -531,7 +540,7 @@
     (llvm/declare llvm/define) (fn-str x)
     llvm/attributes (str "attributes #" (second x) " = { " (attrs-str (nth x 2)) " }")
     llvm/meta (let [o (apply hash-map (drop 3 x))] (str (second x) " = " (when (:distinct o) "distinct ") (md-str (nth x 2))))
-    llvm/named-meta (str (second x) " = !{" (str/join ", " (map md-str (nth x 2))) "}")
+    llvm/named-meta (str (if (string? (second x)) (str "!" (md-ident (subs (second x) 1))) (second x)) " = !{" (str/join ", " (map md-str (nth x 2))) "}")
     ;; llvm-module-asm-1224: as AssemblyWriter::printModule, a string a line (AsmWriter.cpp:3132-3159)
     llvm/module-asm (let [[strs [_ ps]] (split-with string? (rest x))]
                       (str "module asm" (when ps (str "(" (str/join ", " (map (fn [[k v]] (str k ": " (qstr v))) ps)) ")"))
