@@ -14,7 +14,8 @@ template <class T> concept Diff = requires(const T a, const T b) { { a - b } -> 
 template <class T> concept Dist = requires(T a) { { dist(a) } -> Same<long>; } && true;
 template <class T> concept Pick = requires(T a) { pick(a); };
 template <class T> concept Not = !requires(T a) { a - 1.5; };
-inline void run() { using I = It<char>; using J = It<int>; printf("%d%d %d%d %d%d %d%d %d%d\n", Diff<I>, Diff<J>, Dist<I>, Dist<J>, Pick<I>, Pick<J>, Pick<int>, Diff<int *>, Not<I>, Not<int>); }
+inline void run() { using I = It<char>; using J = It<int>; printf("%d%d %d%d %d%d %d%d %d%d ", Diff<I>, Diff<J>, Dist<I>, Dist<J>, Pick<I>, Pick<J>, Pick<int>, Diff<int *>, Not<I>, Not<int>);
+  printf("%d%d %d\n", Diff<I>, Dist<I>, Diff<const I>); }
 }
 namespace early {
 template <class T> T &&dv(); template <bool B, class T = int> struct en {}; template <class T> struct en<true, T> { using type = T; };
