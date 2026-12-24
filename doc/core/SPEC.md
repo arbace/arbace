@@ -36147,20 +36147,18 @@ whose value has another type than its parameter fails ([temp.deduct.type]/20). `
 A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
 template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
 
-**Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
-ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
-`int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a private member asked for by a
-function template that shares its name with a friend function of the class; a member function's `&` or `&&` against the object's category; `&A::b` of a
-bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
-that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
-`int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
-literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's.
+**One limit is silent**: the initializer of a variable at namespace scope, and of a static data member, is analyzed after the whole file, so
+that a class defined after the variable counts as complete in it. `struct B; constexpr int k = a((B *)0); struct B { int i; };` with an `a` that
+asks `sizeof(T)` in a default template argument gives the answer of a complete B (1 for g++'s 2); the member is refused by name. To analyze
+each at its declaration changes the order of instantiation in every module.
 
-Silent in any program, for the next branch: a
-partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, or in a default
-argument, which does not judge who asks (the first two say yes to any private member, the last no to the class's own).
+**Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
+function template of a friend function's name, or in a local class; too many initializers for `new T[n]{...}`, and its bound's conversion; a prvalue cast to
+an lvalue reference; `?:` of an object beside `0`; an explicit conversion function with a qualification conversion after it; `new auto(x)`; a string
+literal for a `char *`; `decltype((f))` of a function. A template-id's call takes no function that is no template. A member's `noexcept(e)` is judged
+when its class is finished, and a special member's or a destructor's own specification is derived ([except.spec]/7 to 11): before, a growing
+`std::vector` moved objects whose move may throw, where g++ copies. A built-in relational operator goes before a rewritten `<=>`
+([over.match.best.general]/2.8).
 
 **Members that differ in their requires-clauses alone** (cpp-diff-4-1224) are functions of their own: a call takes the more constrained
 ([over.match.best.general]/2.6), its name the one clang 23 gives, and a definition outside the class is the member's whose clause it repeats; one whose
