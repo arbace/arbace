@@ -36435,8 +36435,9 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   `~0ul` and `!0` in one are constants. A static data member is initialized in the place of its definition, not of its class (`static-member-order.cpp`).
 - **A reference of static storage is constant-initialized** (cpp-loud-1224), [basic.start.static]/2 with [expr.const]/4, when it is bound to a static object, a part of one, a function, what a
   constexpr pointer or another such reference names (`static-references.cpp`), or a temporary with a constant value, static too (`static-reference-temporaries.cpp`): `extern int &r; int e = r;
-  int &r = m;` had read through null. A temporary with a destructor, or converted to its base, and a function's static bound to another static of a function are filled where they stand, the latter
-  behind its guard. A template argument reads a constexpr object through such a reference, `il<sr.z>` (`reference-arguments.cpp`), a scalar not.
+  int &r = m;` had read through null. A base part of a temporary too (`static-reference-bases.cpp`), and one with a destructor, whose value
+  is there from the start and whose destructor is registered where the variable stands, as g++ does; clang++ 23 fills it at the start (`static-reference-destructors.cpp`). The base part of a
+  temporary with virtual bases is filled at the start, as in g++, and a function's static bound to another static of a function where it stands, behind its guard. A template argument reads a constexpr object through such a reference, `il<sr.z>` (`reference-arguments.cpp`), a scalar not.
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
   argument in parentheses in the texts that its readers evaluate. After `so.z`, `sp->z`, `ar[1]`, `'x'`, `true` too, and in `il<(int)a < 9>` (cpp-loud-1224,
   `less-than-operands.cpp`).

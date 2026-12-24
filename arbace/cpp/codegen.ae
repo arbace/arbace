@@ -2730,19 +2730,25 @@
   "cpp-loud-1224: the constant that the reference `nm` of static storage duration is initialized with, or nil: the address of a static object, a
   part of one or a function, or of a temporary with a constant value, static too ([basic.start.static]/2, [class.temporary]/6). `extern int &r;
   int e = r; int &r = m;` had read through a null r, filled at the program's start."
-  [nm init linkage tls]
+  [nm init linkage tls & [at-end!]]
   (case (:i init)
     :bind (let [e (:e init)]
             (nth (first (binding [*const-top* true] (const-leaves (abi/ptr abi/void) {:i :expr :e (if (= :fnaddr (:op e)) e {:op :addr :e e :ty (abi/ptr (abi/unq (:ty e))) :cat :pr})} 0))) 2 nil))
     :bind-temp (let [ty (:ty init) tu (abi/unq ty) [s a] (abi/size-align ty)]
-                 (when-not (or tls (:to init) (static-cleanup ty nil))
-                   (when-let [ls (binding [*const-top* true] (const-leaves ty (:init init) 0))]
+                 ;; (converted to its base, the base part's address; a virtual base's place is the program's to find)
+                 (when-not (or tls (and (:to init) (vb-class? (:id tu))) (and (nil? at-end!) (static-cleanup ty nil)))
+                   (when-let [ls (binding [*const-top* true]
+                                   ;; (a prvalue that initializes the temporary is the temporary, [dcl.init.general]/16.6.1)
+                                   (const-leaves ty (loop [i (:init init)] (if (and (= :expr (:i i)) (#{:temp :temp-obj} (:op (:e i))) (= tu (abi/unq (:ty (:e i))))) (recur (:init (:e i))) i)) 0))]
                      (let [g (str "_ZGR" (if (str/starts-with? (str nm) "_Z") (subs (str nm) 2) (str (count (str nm)) nm)) "_")
                            [lt lv] (cond (abi/scalar? tu) [(abi/llvm-type ty) (if (seq ls) (nth (first ls) 2) (zero-mem ty))]
                                          (empty? ls) [(list 'array s 'i8) 'zeroinitializer]
                                          :else (or (array-constant ty ls s) (leaves-constant ls s)))]
                        (add-top! (list 'llvm/global (gsym g) lt lv :linkage linkage :align a))
-                       (gsym g)))))
+                       ;; (its destructor at the program's end, registered where the variable stands, `at-end!`)
+                       (when-let [c (static-cleanup ty (gsym g))] (at-end! c))
+                       (let [o (if (:to init) (long (base-offset (:id tu) (:to init))) 0)]
+                         (if (zero? o) (gsym g) (list 'getelementptr :inbounds 'i8 ['ptr (gsym g)] ['i64 o])))))))
     nil))
 
 (defn- static-local! [vid]
@@ -4370,7 +4376,7 @@
                 nm (abi/mangle-var v)
                 init (:ginit v)
                 leaves (if (abi/ref? t)
-                         (when-let [c (ref-constant nm init (if (:linkonce v) :linkonce_odr :internal) (:tls v))] [[0 'ptr c]])
+                         (when-let [c (ref-constant nm init (if (:linkonce v) :linkonce_odr :internal) (:tls v) #(swap! dyn conj [:dtor-temp id nil %]))] [[0 'ptr c]])
                          (const-leaves t init 0))
                 link (cond (:internal v) [:linkage :internal] (:explicit-inst v) [:linkage :weak_odr] (:linkonce v) [:linkage :linkonce_odr] :else [])]
             ;; a use through an earlier `extern` declaration of the same object needs no declaration of its own
@@ -4388,7 +4394,10 @@
                       (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
-              (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
+              (let [cx (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))
+                    ;; (cpp-loud-1224: a constinit variable not folded here runs ahead too, [dcl.constinit]/2; one whose initializer is no constant the
+                    ;; checker refuses)
+                    early (or cx (and (:constinit v) (not (:linkonce v)) (not (:tls v))))]
                   (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
                   ;; (cpp-concepts-table-1223, built as recommended, not ruled by the user: a constexpr variable is constant-
                   ;; initialized, [basic.start.static]/2. One whose initializer is not folded here is refused by name when its
@@ -4400,7 +4409,7 @@
                   ;; reaches __builtin_is_constant_evaluated() or `if consteval` (reaches-consteval?), whose run-time answer is not
                   ;; the constant evaluation's. Review CT4: only its store runs early, :init-early; its destructor is registered at
                   ;; its declaration's place, [:dtor id], so it is destroyed in the reverse order of the unit's other objects)
-                  (when (and early (or (:linkonce v) (:explicit-inst v) (reaches-consteval? (:ginit v))))
+                  (when (and cx (or (:linkonce v) (:explicit-inst v) (reaches-consteval? (:ginit v))))
                     (fail :constexpr "a constexpr variable's initializer not folded (" (:name v) ")"))
                   (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (first (zero-constant t s))) (if (abi/ref? t) 'null (second (zero-constant t s))) (concat link [:align a])))
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
@@ -4428,12 +4437,12 @@
                          :fn {:name "init" :ty {:k :fn :ret abi/void :ps []}} :ret-label '%return})
             nm (if (= 65535 prio) (str "_GLOBAL__sub_I_" file) (format "_GLOBAL__I_%06d" prio))]
         (binding [*f* state]
-          (doseq [[k id] items]
+          (doseq [[k id _ temp] items]
            (binding [*mangle-pos* (let [v (sema/var* id)] (if (and (not (:linkonce v)) (not (:internal v))) (long (or (:pos v) Long/MAX_VALUE)) Long/MAX_VALUE))]
             (let [v (sema/var* id) t (:ty v) addr (gsym (abi/mangle-var v))
                   ;; a template's static member (linkonce_odr, defined in each unit that uses it): initialized once,
                   ;; behind its guard variable _ZGV..., as clang writes it (CODEGEN.md G3)
-                  guard (when (and (= k :init) (:linkonce v))
+                  guard (when (and (#{:init :dtor-temp} k) (:linkonce v))
                           ;; (cpp-concepts-table-1223: a namespace-scope variable of the global namespace, its name unmangled,
                           ;; `inline int g = f();`: _ZGV1g, clang's, where the guard's name had been cut out of `g` -- a crash)
                           (let [m (abi/mangle-var v) g (if (str/starts-with? m "_Z") (str "_ZGV" (subs m 2)) (str "_ZGV" (count m) m))]
@@ -4449,7 +4458,8 @@
                            l2))]
               (when (#{:init :init-early} k) (static-init! (abi/mangle-var v) t (:ginit v) (if (:linkonce v) :linkonce_odr :internal)))
               (when done (begin! done))
-              (when-not (= k :init-early) (some-> (static-cleanup t addr) at-exit!)))))
+              (if temp (at-exit! temp)
+                (when-not (= k :init-early) (some-> (static-cleanup t addr) at-exit!))))))
           (emit! '(ret void))
           (close-block!))
         (let [s @state blocks (:blocks s) entry (first blocks)
