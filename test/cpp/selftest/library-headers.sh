@@ -107,7 +107,9 @@ said="codegen: the preprocessor: $hole:1:2: \"arbace: the pinned header $hole (s
 gen() { # the generator's part: LIST's D/gen.refused, for the hole when the source is named hole.*
   local x a d f; while IFS=$'\t' read -r x a d f; do mkdir -p "$d"
     case $x in *hole*) printf 'pp\t%s\n' "$said" ;; *) printf 'call\tcodegen: a gap of ours\n' ;; esac > "$d/gen.refused"; done < "$1"; }
-( export ARBACE_C_SYSROOT=$b work=$t/route CPPI_GEN_JOBS=1 CPPI_ROUTE=auto; mkdir -p "$work/files"
+# ($a, which is on disk: $b was removed above, and a sysroot that is not there has cpp_sysroot source sysroot.bash anew and build the
+# cpp target tree in a checkout that keeps none, with the generator's stub for its tool)
+( export ARBACE_C_SYSROOT=$a work=$t/route CPPI_GEN_JOBS=1 CPPI_ROUTE=auto; mkdir -p "$work/files"
   arbace_tool() { gen "${@: -1}"; }
   ir1() { rm -rf "$work/files/$1"; mkdir -p "$work/files/$1"; echo "clang's" > "$work/files/$1/x.ll"; echo 0 > "$work/files/$1/ir.status"; }; export -f ir1
   . "$root/bin/lib/cppi/lists.bash"; . "$root/bin/lib/cppi/route.bash"
@@ -116,7 +118,7 @@ f=$t/route/files; [ "$(cat "$f/hole/ir.status" "$f/hole/route")" = "98
 ours" ] && [ ! -f "$f/hole/x.ll" ] && c_lib_refused "$f/hole/ir.log" && ok "auto: a program refused for the hole fails by its name" || bad "auto, the hole: $(cat "$f/hole/route") $(tail -2 "$t/route.log")"
 [ "$(cat "$f/gap/ir.status" "$f/gap/route")" = "0
 clang" ] && ok "control: auto: a gap of ours takes clang's IR" || bad "auto, a gap: $(cat "$f/gap/route")"
-( set +u; export ARBACE_C_SYSROOT=$b rt=$t/rt gcc_root=$t/gcc
+( set +u; export ARBACE_C_SYSROOT=$a rt=$t/rt gcc_root=$t/gcc
   mkdir -p "$rt" "$gcc_root/libstdc++-v3/libsupc++" "$gcc_root/libstdc++-v3/src/c++20" "$gcc_root/libiberty" "$gcc_root/include"
   : > "$gcc_root/libstdc++-v3/libsupc++/new_op.cc"; : > "$gcc_root/libstdc++-v3/src/c++20/tzdata.zi"; : > "$gcc_root/libiberty/cp-demangle.c"; : > "$rt/shims.txt"
   eval "$(sed -n '/^runtime_ours() {/,/^}/p; /^runtime_ours_c() {/,/^}/p' "$root/bin/cppi")"

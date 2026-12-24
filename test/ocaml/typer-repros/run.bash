@@ -41,4 +41,20 @@ for f in "$D"/refused/*.ml; do
   elif grep -q 'typer.env/type-error ' "$W/$n.err"; then echo "ok refused/$n"
   else echo "FAIL refused/$n: $(grep -v '^$' "$W/$n.err" | head -2 | tr '\n' ' ' | cut -c1-160)"; fail=1; fi
 done
+# classes.txt (2026-12-23, doc/ocaml/TYPER.md section 35): small programs, each after its line `(*** NAME ***)`, of the rules of classes and of
+# what they led to: typed in one process, the answer compared with classes.tsv's: NAME, ok|no (ocamlc 5.5.0's verdict), ocamlc's `-i` or its
+# error, and the typer's own signature or error where its words differ (= where not). A crash is an answer of its own, so never a recorded one
+C=$W/classes; mkdir -p "$C/p"
+awk -v d="$C/p" '/^\(\*\*\* .* \*\*\*\)$/ {n = $2; next} {print > (d "/" n ".ml")}' "$D/classes.txt"
+cut -f1 "$D/classes.tsv" | sed 's/$/.ml/' > "$C/list"
+[ "$(sort "$C/list")" = "$(ls "$C/p" | LC_ALL=C sort | sort)" ] || { echo "FAIL classes: the programs are not classes.tsv's"; fail=1; }
+(cd "$C" && ARBACE_PATH=$ROOT "$ARBACE_HOST_EXE" -m arbace.repr.ocaml.typer sigs --root p --list list --out out --stdlib "$L" > log 2>&1) || { echo "FAIL classes: $(tail -1 "$C/log" | cut -c1-160)"; fail=1; }
+flat() { cat "$1" 2>/dev/null | tr '\n' ' ' | sed "s/  */ /g; s/ *$//; s/'_weak[0-9]*/'_weak/g"; }
+n=0; bad=0
+while IFS=$'\t' read -r name verdict theirs ours; do
+  n=$((n+1)); [ "$ours" = = ] && ours=$theirs
+  if [ -s "$C/out/$name.ml.err" ]; then got="no $(flat "$C/out/$name.ml.err")"; else got="ok $(flat "$C/out/$name.ml.sig")"; fi
+  [ "$got" = "$verdict $ours" ] || { echo "FAIL classes/$name: want $verdict $ours"; echo "  got $got" | cut -c1-400; bad=$((bad+1)); fail=1; }
+done < "$D/classes.tsv"
+echo "classes: $((n-bad)) of $n"
 rm -rf "${W:?}"; [ $fail = 0 ] && echo PASS; exit $fail

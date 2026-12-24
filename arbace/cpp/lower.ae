@@ -375,8 +375,13 @@
                        ;; LLVM 23's NaN with a payload, `+nan(0x1)` (the payload less the quiet bit; rust-front's codegen
                        ;; writes it, fp-form): the builtin with the payload's text, as the hex spelling's below (K2's G4; ci's
                        ;; __builtin_nan drops the payload today, a NaN all the same)
+                       ;; A payload wider than the type's fraction less the quiet bit, or a signaling one of 0, is refused by name
+                       ;; (as LLVM's parser and the direct road's fp-bits do), never handed to the builtin to cut (ad027's note 2)
                        (and (re-matches #"s?nan\(0x[0-9A-Fa-f]+\)" k) (#{"float" "double"} tn))
-                       (let [[_ s p] (re-matches #"(s?)nan\((0x[0-9A-Fa-f]+)\)" k)]
+                       (let [[_ s p] (re-matches #"(s?)nan\((0x[0-9A-Fa-f]+)\)" k)
+                             pl (BigInteger. ^String (subs p 2) 16)]
+                         (when (or (> (.bitLength pl) (if (= tn "float") 22 51)) (and (= s "s") (zero? (.signum pl))))
+                           (refuse :float-format "the NaN " text " (a payload a " tn " cannot hold)"))
                          (list (symbol (str "__builtin_nan" s sfx)) p))
                        :else (refuse :float-format "the NaN " text))]
         (if neg (list '- body) body))
@@ -396,21 +401,42 @@
               :else (list 'lit 'long-double v)))
       (re-matches #"0x[KLMHR].*" text) (refuse :float-format "the constant " text)
       :else
-      (let [d (if (str/starts-with? text "0x") (Double/longBitsToDouble (.longValue (BigInteger. (subs text 2) 16))) (Double/parseDouble text))
-            neg (or (< d 0.0) (and (= d 0.0) (neg? (Math/copySign 1.0 d))))
-            ad (Math/abs d)
+      (let [hex? (str/starts-with? text "0x")
             ct ({"float" 'float "double" 'double "x86_fp80" 'long-double} tn)
             _ (when-not ct (refuse :float-type "the type " tn))
+            ;; a float's decimal is rounded once to the nearest float, as LLVM 23's parser converts it at the type ("permit
+            ;; inexact literals"; clang writes 0.8f as 8.000000e-01), never through a double; one that overflows to an infinity
+            ;; or underflows to 0 is refused by name, as LLVM refuses it (a80665d's F1)
+            d (cond hex? (Double/longBitsToDouble (.longValue (BigInteger. (subs text 2) 16)))
+                    (= ct 'float) (let [f (Float/parseFloat text)]
+                                    (cond (Float/isInfinite f) (refuse :float-format "the float constant " text " (it overflows a float)")
+                                          (and (zero? f) (not (zero? (.signum (java.math.BigDecimal. text)))))
+                                          (refuse :float-format "the float constant " text " (it underflows a float)")
+                                          :else (double f)))
+                    :else (Double/parseDouble text))
+            neg (or (< d 0.0) (and (= d 0.0) (neg? (Math/copySign 1.0 d))))
+            ad (Math/abs d)
+            ;; a float's constant by a double's 16 hex digits is a double a float holds exactly (LLVM's lexer refuses another,
+            ;; inexact): a NaN's low 29 bits 0, any other value the same after a float; refused by name, never cut to the float
+            ;; (ad027's note 2)
+            _ (when (and (= ct 'float) hex?
+                         (if (Double/isNaN d)
+                           (not (zero? (bit-and (Double/doubleToRawLongBits d) 0x1fffffff)))
+                           (not= d (double (.floatValue (Double/valueOf d))))))
+                (refuse :float-format "the float constant " text " (a double a float cannot hold)"))
             body (cond
-                   ;; a NaN by its payload (a constant expression, also in static initializers)
+                   ;; a NaN by its payload (a constant expression, also in static initializers); a float's by its own builtin,
+                   ;; its payload the float's (llvm-direct-cures-1223: a double's converted to float had quieted a signaling one)
                    (Double/isNaN d) (let [bits (Double/doubleToRawLongBits d)
-                                          payload (bit-and bits 0x7ffffffffffff)
+                                          f? (= ct 'float)
+                                          payload (if f? (bit-and (unsigned-bit-shift-right bits 29) 0x3fffff) (bit-and bits 0x7ffffffffffff))
                                           quiet (bit-test bits 51)]
-                                      (list (if quiet '__builtin_nan '__builtin_nans) (str "0x" (Long/toHexString payload))))
+                                      (list (symbol (str (if quiet "__builtin_nan" "__builtin_nans") (when f? "f")))
+                                            (str "0x" (Long/toHexString payload))))
                    (Double/isInfinite ad) '(__builtin_inf)
                    (= ct 'double) ad
                    :else (list 'lit ct ad))
-            body (if (and (Double/isNaN d) (not= ct 'double)) (list 'conv ct body) body)]
+            body (if (and (Double/isNaN d) (not= ct 'double) (not= ct 'float)) (list 'conv ct body) body)]
         (if (or (and neg (not (Double/isNaN d))) (and (Double/isNaN d) (neg? (Double/doubleToRawLongBits d)))) (list '- body) body)))))
 
 ;; ---------------------------------------------------------------------------------------------
