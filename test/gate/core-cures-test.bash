@@ -21,7 +21,8 @@
 #     budgets are fixed, on the 124s alone) on those stubs; the error output as the program wrote it; and every runner that
 #     read 124 for a timeout (the core's and llvmi, pyi, rsi, cppi --aot, ci's record-ref, rv64i-torture) through budget_run
 #     (and core-kernel's nat_live, native-exe's volsig runs, rv64i-torture's eval runs: a program's own 124 not a stop)
-#  K1 (sealed-read-1223) core-kernel flat-build: a source written during the build is refused, never kept under the key asked before it
+#  K1 (sealed-read-1223, build-keep-1223) the builds of printed Go (bin/lib/core/*-build, cirun-build): a source written during the build is
+#     refused, never kept under the key asked before it (bin/lib/repr-go-host.bash's build_key_held), each on a made-up root
 #  N  (judges-named-1223, SPEC.md §37.7) a run that names items fails for each name it did not judge, by that name: c_list --only
 #     (the plan), llvm --only, wasm_scripts (.., absolute, a script the testsuite lacks, one --step or --from leaves out), the round
 #     trip's --only (a script of none, one the judge's step leaves out), asm-flat-real --only, bound-diff of no seed, no family, a
@@ -283,22 +284,67 @@ for f in bin/core-kernel bin/lib/core/cgo bin/lib/core/c2r bin/lib/core/llvm-dir
   then ok "R33: $f: budget_run's answer, no 124 read for a timeout"; else no "R33: $f reads a status 124 (or timeout's line in the program's output) for a timeout"; fi
 done
 
-# ---- K1 (sealed-read-1223): core-kernel flat-build, a source written during the build. The key is asked before the sources are printed,
-# so the evaluator made of the new text stood under the old text's key: the edit taken back, --ensure kept a program of no source here.
-# A made-up root: repr-go and go are stubs, the first writing a source while it prints
-fb=$t/fb; mkdir -p "$fb/bin/lib/core" "$fb/go/arbace" "$fb/arbace/repr/go" "$fb/tools/flatrun" "$fb/goroot/bin" "$fb/.tmp/tmp"
-cp "$here/bin/lib/core/flat-build" "$fb/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$fb/bin/lib/"
-echo v > "$fb/VERSION"; : > "$fb/bin/lib/repr-go-host.bash"; : > "$fb/arbace/repr/go.ae"; echo m > "$fb/tools/flatrun/main.go"; echo v > "$fb/goroot/VERSION"
-for p in $(sed -n 's/^pkgs="\(.*\)"$/\1/p' "$here/bin/lib/core/flat-build"); do mkdir "$fb/go/arbace/$p"; echo "old $p" > "$fb/go/arbace/$p.ae"; done
-printf '#!/bin/bash\n%s\n' '[ ! -e "$FB/edit" ] || [ "${5##*/}" != ci.ae ] || echo "new ci" > "$FB/go/arbace/ci.ae"; cp "$5" "$6/p.go"' > "$fb/bin/repr-go"
-printf '#!/bin/bash\n%s\n' 'while [ $# != 0 ]; do [ "$1" != -o ] || o=$2; shift; done; { echo "#!/bin/sh"; cat ci/p.go; } > "$o"; chmod +x "$o"' > "$fb/goroot/bin/go"
-chmod +x "$fb/bin/repr-go" "$fb/goroot/bin/go"
-fbuild() { FB=$fb ARBACE_GOROOT=$fb/goroot TMPDIR=$fb/.tmp/tmp bash "$fb/bin/lib/core/flat-build" "$@" > "$t/o" 2>&1; }
-fbuild && fbuild --ensure && grep -q '^kept ' "$t/o" && ok "K1: flat-build builds, and keeps what it built" || no "K1: flat-build on the made-up root: $(tail -1 "$t/o")"
-: > "$fb/edit"; fbuild; st=$?; rm "$fb/edit"; said=$(tail -1 "$t/o"); echo "old ci" > "$fb/go/arbace/ci.ae"
-fbuild --ensure; [ $st != 0 ] && grep -q 'changed during the build' <<< "$said" && grep -q 'old ci' "$fb/.tmp/core-flat/flatrun" \
-  && ok "K1: a source written during the build: refused, nothing kept ($said)" \
-  || no "K1: a source written during the build: status $st, then --ensure: $(tail -1 "$t/o"), its program of '$(tail -1 "$fb/.tmp/core-flat/flatrun")'"
+# ---- K1 (sealed-read-1223, build-keep-1223): the builds of printed Go, a source written during the build. Each asks its key before it prints the
+# sources, so a program made of the new text stood under the old text's key: the edit taken back, --ensure kept a program of no source here. Every
+# build runs over one made-up root: repr-go writes a source while it prints it, go puts the module's Go files into the program, and what the
+# scripts read of the crops (their modules, keys and drivers) is a file or a function of a line
+kb=$t/kb; mkdir -p "$kb/bin/lib/repr-js" "$kb/bin/lib/jsi" "$kb/bin/lib/core" "$kb/bin/lib/ci" "$kb/goroot/bin" "$kb/.tmp/tmp" "$kb/arbace/repr/go" "$kb/seed" "$kb/test/gate"
+cp "$here"/bin/lib/core/*-build "$kb/bin/lib/core/"; cp "$here/bin/lib/ci/cirun-build" "$kb/bin/lib/ci/"
+cp "$here"/bin/lib/{tmpdir,root-guard,repr-go-host}.bash "$kb/bin/lib/"
+echo v > "$kb/VERSION"; echo v > "$kb/goroot/VERSION"; : > "$kb/arbace/repr/go.ae"; : > "$kb/seed/arbace-seed-go.tar.xz.sha256"
+for p in crt ci emu x86i cix86 a64i coreread coreflat corecheck corebound coreunits clib clib/bzip2 libm gomath gomath/cmplx scm coremanaged oi oicapi coreocaml coreworlds \
+         corejs corepy hs corehs corejrt corewasm py expat pyexpat pytls; do
+  mkdir -p "$kb/go/arbace/$p"; echo "old $p" > "$kb/go/arbace/$p.ae"
+done
+for p in flatrun cirun managedrun boundrun; do mkdir -p "$kb/tools/$p"; echo "package main" > "$kb/tools/$p/main.go"; done
+mkdir -p "$kb/test/haskell/hsi/cmd" "$kb/test/ocaml/oi/cmd"; echo "old hsi" > "$kb/test/haskell/hsi/cmd.ae"; echo "old oi" > "$kb/test/ocaml/oi/cmd.ae"
+printf '#!/bin/bash\n%s\n' 'src=${*: -2:1}; [ "$src" != "${KB_EDIT:-}" ] || echo "new text" > "$src"; cp "$src" "${*: -1}/p.go"' > "$kb/bin/repr-go"
+printf '#!/bin/bash\n%s\n' 'while [ $# != 0 ]; do [ "$1" != -o ] || o=$2; shift; done; mkdir -p "$(dirname "$o")"
+{ echo "#!/bin/sh"; echo "[ -z \"\$ARBACE_PREPARE\" ] || echo i > \"\$ARBACE_PREPARE\"; exit 0"; find -L . -name "*.go" | LC_ALL=C sort | xargs cat; } > "$o"; chmod +x "$o"' > "$kb/goroot/bin/go"
+printf '#!/bin/bash\n' > "$kb/bin/wai"; printf '#!/bin/bash\necho "%s"\n' "$kb/seed.tar.xz" > "$kb/bin/seed"; chmod +x "$kb/bin/repr-go" "$kb/bin/wai" "$kb/bin/seed" "$kb/goroot/bin/go"
+echo "arbace_host_exe() { echo $kb/goroot/VERSION; }" > "$kb/bin/lib/host.bash"; echo 'ns_closure_key() { echo printer; }' > "$kb/bin/lib/core/ns-closure"
+echo "jscorp_goroot() { echo $kb/goroot; }" > "$kb/bin/lib/repr-js/corpora.bash"
+for p in jsi:repr-js/build:jsi bun:jsi/bun:jsi/bun shim:jsi/shim:jsi/shim; do # jsi's print and its two drivers'
+  IFS=: read -r p f d <<< "$p"; echo "${p}_dir=$kb/js-$p; ${p}_key() { echo $p; }; ${p}_build() { :; }; ${p}_go_overlay() { echo -overlay=none; }" > "$kb/bin/lib/$f.bash"
+  mkdir -p "$kb/js-$p/print/mod/js/bun" "$kb/js-$p/print/mod/js/page/wasm" "$kb/js-$p/print/mod/$d"; printf 'package main\nfunc main() {\n}\n' > "$kb/js-$p/print/mod/$d/m.go"
+done
+mkdir -p "$kb/.tmp/oi/mod/oi/cmd/oi" "$kb/.tmp/wai/print/mod/waidriver"; echo k > "$kb/.tmp/wai/key"
+printf 'return nanMatch(rest, v.L, 32)\nreturn nanMatch(rest, v.L, 64)\n' > "$kb/.tmp/wai/print/mod/waidriver/main.go"
+mkdir -p "$kb/top/mod/cmd/arbace" "$kb/top/overlay"; printf '\t"arbace/lang"\njrt.RunMain(func() { lang.Main_Main_String1__V(args) })\n' > "$kb/top/mod/cmd/arbace/main.go"
+echo '{}' > "$kb/top/SEED.edn"; echo n > "$kb/top/namespaces.txt"; tar -C "$kb" -cJf "$kb/seed.tar.xz" top
+printf '%s\n' "seed_go_top=top; seed_go_goroot() { echo $kb/goroot; }; seed_go_want() { echo w; }; seed_go_field() { echo 1; }; seed_go_host_arch() { echo amd64; }; seed_go_env() { echo A=1; }" > "$kb/bin/lib/seed-go.bash"
+kbuild() { ARBACE_GOROOT=$kb/goroot TMPDIR=$kb/.tmp/tmp bash "$kb/bin/lib/$1" "${@:2}" > "$t/o" 2>&1; }
+# SCRIPT PROGRAM SOURCE: built and kept; built while SOURCE is written: refused, and with the edit taken back --ensure builds of the old text
+kb_row() {
+  local st said nm=${1#*/} old; old=$(cat "$kb/$3")
+  if ! { kbuild "$1" && kbuild "$1" --ensure && grep -q '^kept ' "$t/o"; }; then no "K1: $nm on the made-up root: $(tail -1 "$t/o")"; return; fi
+  rm -f "$kb/.tmp/${2%/*}/rt.key" # the runtime printed again
+  st=0; KB_EDIT=$kb/$3 kbuild "$1" || st=$?; said=$(tail -1 "$t/o"); echo "$old" > "$kb/$3"
+  kbuild "$1" --ensure; if [ $st != 0 ] && grep -q 'a source changed during the build: nothing kept' <<< "$said" && grep -q "^$old\$" "$kb/.tmp/$2" && ! grep -q '^new text$' "$kb/.tmp/$2"
+  then ok "K1: $nm: $3 written during the build: refused, nothing kept"
+  else no "K1: $nm: $3 written during the build: status $st ($said), then --ensure: $(tail -1 "$t/o"), the program $(grep -q '^new text$' "$kb/.tmp/$2" && echo "of the text taken back" || echo "without the source's text")"; fi
+}
+while read -r a b c; do kb_row "$a" "$b" "$c"; done <<'EOF'
+core/flat-build core-flat/flatrun go/arbace/ci.ae
+ci/cirun-build ci/cirun go/arbace/ci.ae
+core/managed-build core-managed/managedrun go/arbace/scm.ae
+core/haskell-build core-haskell/hscore go/arbace/corehs.ae
+core/haskell-build core-haskell/hscore go/arbace/hs.ae
+core/python-build core-python/pycore go/arbace/corepy.ae
+core/python-build core-python/pycore go/arbace/py.ae
+core/js-build core-js/jscore go/arbace/corejs.ae
+core/js-bun-build core-js/bun/bunjs go/arbace/corejs.ae
+core/js-shim-build core-js/shim/shimjs go/arbace/corejs.ae
+core/ocaml-build core-ocaml/oicore go/arbace/coreocaml.ae
+core/wasm-build core-wasm/waicore go/arbace/corewasm.ae
+core/corejrt-build core-corejrt/corejrtrun go/arbace/corejrt.ae
+core/bound-build core-bound/boundrun go/arbace/corebound.ae
+EOF
+# and no build writes a key it has not asked again (bound-build --compiled is held by this alone: its sides need the compilers)
+for f in "$here"/bin/lib/core/*-build "$here/bin/lib/ci/cirun-build"; do
+  r=$(awk '/printf .%s\\n. "\$r?k" > "\$[a-z]+\/(rt\.)?key"/ { n++; if (last !~ /build_key_held /) bad = bad " " NR } { last = $0 } END { print n + 0 (bad ? " bare:" bad : "") }' "$f")
+  case $r in 0|*bare*) no "K1: ${f##*/}: keys written: $r (its line before is no build_key_held)" ;; *) ok "K1: ${f##*/}: each key it writes ($r) asked again first" ;; esac
+done
 
 
 # ---- N (judges-named-1223, main's rule, doc/core/SPEC.md §37.7): a run that names items fails for every name it did not judge, by that
@@ -604,8 +650,8 @@ chmod +x "$t/sc/.tmp/si/si-light"
 sc() { # ONLY-LINES -- ARGS...: run_scheme ARGS --only over p1, p2 and bad (its expansion fails); output in $t/sc.out, $t/sc.judged when judged
   local a=(); while [ "$1" != -- ]; do a+=("$1"); shift; done; shift
   printf '%s\n' "${a[@]}" > "$t/sc.only"; rm -f "$t/sc.judged"
-  ( eval "$(fn run_scheme "$here/bin/lib/core/scheme")"; arbace_tool() { : > "$t/sc.judged"; return 1; }
-    scheme_list() { printf 'p1\t%s\tp1.ss\t\t\np2\t%s\tp2.ss\t\t\nbad\t%s\tbad.ss\t\t\n' "$t" "$t" "$t" > "$2/list.tsv"; }
+  ( eval "$(fn run_scheme "$here/bin/lib/core/scheme")"; eval "$(fn scheme_nodump_held "$here/bin/lib/core/scheme")"; arbace_tool() { : > "$t/sc.judged"; return 1; }
+    scheme_list() { printf 'p1\t%s\tp1.ss\t\t\np2\t%s\tp2.ss\t\t\nbad\t%s\tbad.ss\t\t\n' "$t" "$t" "$t" > "$2/list.tsv"; : > "$2/record"; }
     root=$t/sc work=$t/scw; run_scheme "$@" --only "$t/sc.only" ) > "$t/sc.out" 2>&1
 }
 sc p1 p2 -- ; [ -f "$t/sc.judged" ] && ! grep -q FAIL "$t/sc.out" && ok "N9: scheme --only of two programs judges both" || no "N9: scheme --only p1 p2: $(tail -2 "$t/sc.out")"
