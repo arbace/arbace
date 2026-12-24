@@ -4823,7 +4823,8 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 
 - `native-callback-throw` (doc/llvm/LOWER.md §8), the class of an exception thrown through a frame of the C library: a comparator of qsort's that throws (caught, after all its comparisons), `call_once`'s
   function, a program's own `pthread_key_create` destructor. g++'s programs end in `std::terminate`.
-- `uncaught-cleanups` (the same): with the pending flag there is no search phase, so an exception nothing catches runs the cleanups on its way, then ends. A Rust panic out of an `extern "C"`
+- `uncaught-cleanups` (the same): since eh-search-1224 a C++ exception nothing catches ends the program at the throw (§34.9, P127); a `noexcept` function's own objects are still destroyed first, as in
+  clang's program (g++'s destroys none of them). Rust's panics have no search: a panic out of an `extern "C"`
   function is one: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop; in rustc's program the search asks the
   caller's frame first, whose call is `nounwind` and so in no call-site table: `failed to initiate panic, error 3`, and nothing is dropped. Status 134 in both.
 - Rust's composed road (`arbace.rust.run`) keeps its own text of the constructors' order, called from musl's `_init`; std on musl has no constructor of its own.
@@ -4869,6 +4870,11 @@ cppi's own lists, llvmi's AOT, arm64.
 > **CR12-P127. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
 > `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
 > both runtimes made again. Not ruled.
+>
+> Since eh-search-1224 (2026-12-24, the user's decision to build it; how, built as recommended, not ruled): C++'s has the search, on both roads, by a scope for each function that catches and not for
+> each `invoke`, `arbace.cpp.lower/eh-scopes` (doc/llvm/LOWER.md §8). (a) A scope pushed and popped around each `invoke` with a taker: two stores of the thread-local a call, in every
+> loop with a `try`. (b) A scope a function, linked once, and the table of the call under way stored in it where it changes. (c) Tables of return addresses, as DWARF's: no frame of a lowered program
+> can be walked. Built: (b). A `nounwind` boundary needs none of its own, its landing pad being a `catch` of everything. Rust's layer and texts are as they were.
 
 ### 34.10 An absent function asked by its C name (arm64-random-1224)
 

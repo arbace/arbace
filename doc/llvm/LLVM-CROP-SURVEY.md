@@ -2505,6 +2505,7 @@ bin/llvmi check --record && bin/llvmi check --aot --record && bin/reap --record 
   does). (a) A search phase: each invoke whose landing pad has clauses registers them on a thread-local handler stack, and
   `_Unwind_RaiseException` asks it before raising (the lowering and the layer, the runtime rebuilt, about 1 day); (b) keep one phase, a class
   where a program shows it. **Recommended: (b).**
+  (Since 2026-12-24 the user's decision is to build the search: eh-search-1224, one scope a function, doc/llvm/LOWER.md §8.)
 - **LLS52 The memory of a C++ program's link on ci.** f8's, library.cpp's and iostream's links pass 2.5 GiB (the program's C read and
   checked with libstdc++'s units it pulls). (a) Run them in the night lanes as cpp-check does (`CPPI_CI_MEMLIMIT=2GiB`, `:mem-gib` 3-5); (b)
   cut the link's memory first (the pruned units' checked forms kept per unit on disk). **Recommended: (a) now, (b) when cpp-check's runtime

@@ -1263,7 +1263,8 @@
   "The statements of the lowering's dummy return (cx$z, a zero of the result's type) while the flag is set."
   []
   (let [rt (:rt @*fn*)]
-    (into (if-let [d (:dyn @*fn*)] [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))] [])
+    (into (into (if-let [d (:dyn @*fn*)] [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))] [])
+              (if-let [a (:above @*fn*)] [(list 'x (list 'ei (list 'st "p" (obj-node "cx$top" 0) (opnd a 'ptr))))] []))
     (if (= rt 'void)
       ['(ret)]
       (case (kind rt)
@@ -1494,41 +1495,11 @@
   [res e c]
   (if res (set-stmt res e) (list 'x (enode c e))))
 
-;; llvm-direct-real-1223: the functions ci's setjmp statement names (go/arbace/ci/natives.ae's setjmp names; C's builder's
-;; setjmp-names), called directly, through a load of a file-scope object initialized with one (C's builder's setjmp-aliases:
-;; `static int (*sj)(jmp_buf) = setjmp;`, the reader's SJ2), or by an invoke (SJ3)
-(def ^:private setjmp-names #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp"})
-
-(def ^:dynamic *sj-aliases* #{}) ; the module's globals initialized with a setjmp-names function, by name
-
-(declare global-parts)
-
-(defn- sj-aliases
-  "The names of FORMS' globals whose initializer is a function of setjmp-names (C's builder's setjmp-aliases)."
-  [forms]
-  (set (for [f forms :when (= (first f) 'llvm/global)
-             :let [[_ init] (global-parts f) init (if (vector? init) (peek init) init)]
-             :when (and (global-ref? init) (contains? setjmp-names (gname init)))]
-         (gname (second f)))))
-
-(defn- sj-regs
-  "The locals of BLOCKS loaded from a global of *sj-aliases*: a call through one is a setjmp's."
-  [blocks]
-  (if (empty? *sj-aliases*)
-    #{}
-    (set (for [b blocks x (nnext b)
-               :when (and (seq? x) (= (first x) '=))
-               :let [[_ r i] x]
-               :when (and (seq? i) (= 'load (first i)))
-               :let [a (first (filter vector? (rest i))) g (when a (peek a))]
-               :when (and (global-ref? g) (contains? *sj-aliases* (gname g)))]
-           r))))
+;; llvm-direct-real-1223: the module's globals initialized with a setjmp function (arbace.cpp.lower's setjmp-globals), by name
+(def ^:dynamic *sj-aliases* #{})
 
 (defn- setjmp-call? [inst]
-  (and (seq? inst) ('#{call invoke} (first inst))
-       (let [callee (nth inst 2 nil)]
-         (or (and (global-ref? callee) (contains? setjmp-names (gname callee)))
-             (and (symbol? callee) (contains? (:sj-regs @*fn*) callee))))))
+  (and (seq? inst) ('#{call invoke} (first inst)) (lower/setjmp-callee? (:sj-regs @*fn*) (nth inst 2 nil))))
 
 (declare inst-opts)
 
@@ -1906,9 +1877,9 @@
                                  (map dbg-free (:body o))))
         variadic (boolean (some #{'&} ps))
         params (vec (remove #{'&} ps))]
-    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :rt rt :name (gname (second f))
+    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :above (:cx/above o) :rt rt :name (gname (second f))
                           ;; the locals a call through which is a setjmp's (llvm-direct-real-1223, SJ2)
-                          :sj-regs (sj-regs blocks)
+                          :sj-regs (lower/setjmp-regs *sj-aliases* blocks)
                           ;; the locals passed to llvm.va_start or llvm.va_copy (queue 867)
                           :va-areas (set (for [b blocks x (nnext b)
                                                :let [x (if (= (first x) '=) (nth x 2) x)]
@@ -2144,6 +2115,9 @@
                 (try (mapv @#'lower/target-types-out forms)
                      (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :type (.getMessage e)) (throw e))))
                 forms)
+        ;; the search phase's scopes, the lowering's (eh-search-1224): instructions and tables as any other
+        forms (try (binding [lower/*fault* (if *eh-mutant* (name *eh-mutant*) lower/*fault*)] (lower/eh-scopes forms))
+                   (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :unwind (.getMessage e)) (throw e))))
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
         ;; the last `target datalayout`, as LLParser keeps it (llvm-silent-1224, W3)
         dl (last (keep #(when (= (first %) 'llvm/datalayout) (second %)) forms))
@@ -2202,7 +2176,7 @@
             ;; the protocol's entry points (arbace/cpp/rt/eh.c.ae's, queue 820)
             globals (into globals (for [s ["cx$exception" "cx$catches" "cx$spec_catches" "cx$resume"]] [s {:kind :fn :key s :name s}]))]
         (binding [*globals* globals
-                  *sj-aliases* (sj-aliases forms)
+                  *sj-aliases* (lower/setjmp-globals forms)
                   *eh* unw
                   *typeids* (atom {})
                   *groups* (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))]
