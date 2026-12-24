@@ -35068,6 +35068,74 @@ hashCode, IncompleteAnnotationException) are unchanged; what is new is the data 
   of `annotations`, its own line. Controls: `jvm-annotations` (no line carried), `jvm-retention` (every visible one kept), and on
   b2j's route (a control's third element `:b2j`, read by b2j's code) `b2j-retention` and `b2j-forname` (forName lifted as it is).
 
+### 49.10 The lowering's silent defaults (jvm-silent-1224)
+
+ad027's reading of arbace.kernel.jvmeval and arbace/repr/jvm for every place that meets what it does not know and goes on with a
+default (an `:else`, an `or`, a nil unsaid, an attribute read and dropped), each judged cannot happen, harmless, must refuse by name,
+or wrong; the wrong ones' smallest programs run by java 26 on the main host (-Xverify:all, queue 516af5b137), whose lines agree with
+jdk26u's reading in meaning. repr/jvm states its unknowns (`[:X WHY]`, `fail`, `(attr N hex)`, the round trip byte for byte); the
+silent places are the lowering's. The program `silent-defaults` (test/core/kernel/jvm_eval/sil.ae, its comment) holds a row of
+HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its control:
+
+- **a dynamic constant of type char or boolean among a string concatenation's constants** (`concat!`): the static argument is its
+  box, so String.valueOf gives `A` and `true`, where the lowering appended the stack's Integer (`65|1`). Row concatCondy; control
+  `jvm-concat-condy`.
+- **a boolean field's ConstantValue** (`field-decl`): its low bit, as HotSpot stores it (javaClasses.cpp's
+  initialize_static_primitive_field, `bool_field_put`'s `jboolean(value & 1)`: 2 is false), where any bit was true; a byte's,
+  char's and short's javaklass narrows already (44, 65535, 4464, their rows guards). Row cvBool; control `jvm-cv-bool`. The judges'
+  own lines differ there: the JVM crop's runner gives 1 too, and b2j's route cannot resolve `Zn/z` (a static field with a
+  ConstantValue and no `<clinit>`).
+- **ObjectMethods' toString whose names and getters do not pair up** (`object-method!`'s `(map vector (range) names fields)` took
+  the shorter list): jdk26u's ObjectMethods.java:546 throws IllegalArgumentException ("Name list and accessor list do not
+  match"), so a BootstrapMethodError at the site's first execution and the kept error at every later one
+  (`jvm-indy-arg-fail`). The core printed `Zo[a=0]`. On stage 0 the error is its LinkageError (host-seed, the reading the other
+  BootstrapMethodErrors have). Row objectMethodsNames; control `jvm-record-names`. Not cured, by reading: the `Bad method type`
+  checks of each name's descriptor, and equals, which tests getClass equality where ObjectMethods tests `isInstance`, after a
+  same-object shortcut that calls no getter.
+- **an instruction of a class absent at the lowering** (checkcast, instanceof, new, anewarray, a field's or a method's owner:
+  `absent-class`, the lowering's `class-literal-known?`, which an ldc of a class asks since class-diff-1223): NoClassDefFoundError
+  naming the class at the instruction, as HotSpot's resolution throws it, asked at run time (`jvm-class-absent`; a class defined
+  since the lowering refused by name), the instruction not lowered, so no operation names the class (corejrt's "Class not found",
+  arbace.lang.ExceptionInfo, leaked before, and "corejrt: no method Nope.m()"); checkcast and instanceof of null resolve nothing
+  (HotSpot's interpreter tests null first). A class the host has found is kept (`host-found`), an absent one asked again. Rows
+  missCheckcast, missNew, missGetstatic, missInvokestatic, missAnewarray, missInstanceof; control `jvm-class-absent`.
+- **the access checks** (JVMS 5.4.4; `method-link` and `field-link` checked a private member's alone): a package-private member
+  from another package, a protected one from neither its package nor a subclass (`member-access`), and a class neither public
+  nor of the current class's package at the instruction resolving it (`class-access-error`, `inaccessible!`): IllegalAccessError
+  in HotSpot's words (linkResolver.cpp's check_method_accessability and check_field_accessability, Reflection's
+  verify_class_access), the member's access before its staticness, as resolve_method and resolve_field order them. Rows
+  pkgMethod, pkgField, protMethod, classAccess; control `jvm-access`. Not cured: the verifier's protected check of the receiver's
+  class (JVMS 4.10.1.8), a class outside the program asked of the host.
+- **a final field's update** (linkResolver.cpp:1041-1071): putstatic or putfield of a final field from another class than its
+  declaring one, or, the declaring class's file of version 53 or more, from a method other than `<clinit>` (putstatic) or
+  `<init>` (putfield): IllegalAccessError. Rows finalPutOther, finalPutOwn; control `jvm-final-put`.
+- **the method constant's kind** (JVMS 5.4.3.3, 5.4.3.4; the unit's `:itf`, which the lowering read only for invokespecial's
+  super rewrite): a Methodref of an interface or an InterfaceMethodref of a class of the program, IncompatibleClassChangeError
+  ("Method '...' must be InterfaceMethodref constant", "... Methodref constant"). Rows staticMethodrefIface,
+  staticImethodrefClass; control `jvm-ref-kind`.
+- **a class whose loading fails** (JVMS 5.3.5; classFileParser.cpp in its order: an interface that is a class, :831; a superclass
+  that is an interface, :5770, or final, :4075; a method overriding a final method of a superclass it may access, :4212; and a
+  superclass's or interface's own loading error, inherited): `load-error` at `load-classes!`; the class's unit is not lowered,
+  and each instruction resolving it throws the IncompatibleClassChangeError in HotSpot's words (`inaccessible!`). The core made
+  the objects, or refused the whole program ("a class extending Lsi is not in the Go build"). Rows finalSuper, finalOverride,
+  ifaceSuper, classIface; control `jvm-load-link` (the program's refusal: the control masks the other three rows). finalOverride's
+  row calls `Lob.m`, not HotSpot's run's `Loa.m` on an Lob, whose verification loaded Lob and failed the runner (the JVMS lets a
+  verifier load early; the lowering loads at the instruction): its line by reading until asked again. Not checked: a superclass
+  or interface the class may not access, a circularity.
+- **the judges' own two** (program `silent-runner`, sil-runner.ae: silent-defaults' rows cvBool to objectMethodsNames alone, on
+  classes Rn and Ro). The JVM crop's runner read a boolean's ConstantValue 2 as true (arbace/lang/Bytecode.ae's `constantAs`)
+  and indexed toString's names by its getters (arbace/lang/BytecodeCode.ae's `resolveIndy`, an ArrayIndexOutOfBoundsException);
+  both now as HotSpot does. They are sources of the Go build, so the stage 0 that runs the jvm judge sees them only after the
+  re-seed: until then the jvm judge's line of `silent-runner` differs (the judge's own failure), and after it the line is equal.
+  b2j refused Rn (arbace/jvm/b2j/klass.ae's `const-value`: `(char -1)` out of range, and a byte's 300 and a short's 70000
+  too), so its route failed to compile the runner ("Unable to resolve symbol: Rn/z"); it read 2 as true; and its toString
+  printed the shorter list's components (arbace/jvm/b2j/code.ae's `object-method`). Now it narrows as HotSpot does and links
+  toString's mismatch to its BootstrapMethodError (`Rt/indy`). b2j's route is judged on `silent-runner` (`:b2j`); controls
+  `b2j-cv-narrow` and `b2j-record-names`. Not cured here (the core's alone were in scope): the runner's access, final-update and
+  constant-kind checks, which its line of silent-defaults showed missing before the load-time rows (pkgMethod=Q.m and the like);
+  since them both judges fail silent-defaults whole (the runner defines every class first, "class Lfb cannot inherit from final
+  class Lfa"; b2j's compile "Cannot extend final class Lfa"), where HotSpot fails each at its instruction.
+
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
 One C program has many roads through the core: ci's node program, the flat unit on its evaluator, the native emitter's image and
