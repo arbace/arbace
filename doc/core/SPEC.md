@@ -35821,6 +35821,9 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
             returns, met in the route's wait, so silent-late records it (`:late "class"`). At 3decc5c5b5 it was dropped,
             and silent-late failed as stale. A late refusal of a daemon a program leaves is met in whichever run is under
             way, or in the route's wait after the last program: each such row's place in the list is part of its record.
+          - The five rows' expected lines are by reading, one JVM a program: "mk" and "use" are the two lines HotSpot printed
+            for rv9's pMk and pUse (a80665d's run), whose code Yxw's and Yxv's entries are, renamed; "late" is pLate's, new
+            here, with no HotSpot run (its daemon ends with the JVM before its 400 ms).
           - The judge's own control `late refusal`: a late refusal of a program recording none fails by its name, one met
             during its run by both names, a `:late` program's expected result without its late refusal fails as stale,
             and so does a `:during` program's.
