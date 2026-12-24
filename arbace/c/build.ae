@@ -3067,6 +3067,14 @@
   (let [t (unq (:t r))]
     (if (= :fn (:k t)) t (let [to (unq (:to (chk/decay t)))] (when (= :fn (:k to)) to)))))
 
+(defn- va-over-aligned
+  "cpp-loud-1224: the alignment, 16 bytes or more, of a variadic argument of the type t, one of the C++ lowering's structs of an argument passed
+  on the stack (`struct bv$N$A`, arbace.cpp.lower's byval-ctype); else nil. The lowered va_arg finds it at the next multiple of A (x86-64 psABI
+  3.5.7) and ci lays variadic arguments every 8 bytes from a multiple of 16: a misplaced one is refused by name until ci pads them."
+  [t]
+  (let [t (some-> t unq) r (when (= :struct (:k t)) (:rec t)) g (when r (.get ^HashMap r :tag))]
+    (when-let [[_ a] (when g (re-matches #"bv\$\d+\$(\d+)" (str g)))] (when (>= (parse-long a) 16) (parse-long a)))))
+
 (defn- arg-node
   "An argument converted to the parameter type pt, or default-promoted (pt nil); early (a volatile), its evaluation left there, to be
   made before the call (store-split)."
@@ -4237,6 +4245,13 @@
                                (let [x (first a)]
                                  (= "__builtin_va_arg_pack" (cond (symbol? x) (name x) (and (seq? x) (= 'c/id (first x))) (second x))))))
             early (when split (mapv (fn [_] (volatile! nil)) args))
+            _ (when (:proto ft)
+                (reduce (fn [^long at a]
+                          (let [t (:t (res-of a)) al (va-over-aligned t)]
+                            (when (and al (or (> (long al) 16) (not (zero? (rem at 16)))))
+                              (refuse :va-align "a variadic argument aligned at " al " bytes (ci lays them every 8)"))
+                            (+ at (if (#{:m :w} (kind (chk/decay (unq t)))) (* 8 (quot (+ (long (size-of t)) 7) 8)) 8))))
+                        0 (remove pack? (drop np args))))
             argns (vec (map-indexed (fn [i a] (if (and (= i (dec (count args))) (pack? a))
                                                 '(apack)
                                                 (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)))))

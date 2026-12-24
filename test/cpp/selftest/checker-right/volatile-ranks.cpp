@@ -1,0 +1,1 @@
+struct S { int m() { return 1; } int m() volatile { return 2; } int m() const { return 3; } int m() const volatile { return 4; } }; int main() { S s; volatile S v; const S c{}; const volatile S cv{}; return s.m() == 1 && v.m() == 2 && c.m() == 3 && cv.m() == 4; }

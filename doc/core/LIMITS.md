@@ -36,7 +36,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
 | Two threads on one structure are not made safe | C to Rust | §2 |
 | A `char` is taken for a number, and a `^long` parameter converts what the JVM refuses | Clojure | §8 |
-| The class verifier does not run: a class HotSpot refuses is run | class files | §7 |
+| A class whose handler covers an `<init>` and initializes the object again is run; HotSpot refuses it, the JVMS does not | class files | §7 |
 | Recursion ends earlier: 262,144 frames of C, 10,000 nestings of a class file's methods, 10,000 calls in flight between languages | all | §2, §7, §16 |
 | An unresumed continuation, a wasm exception, an MLIR tensor and a cycle across languages are never freed | OCaml, Wasm, MLIR, mixed | §9, §12, §13, §16 |
 
@@ -112,27 +112,37 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | an exception nothing catches, or only handlers of another type | other: the cleanups run, then the program ends with 134; g++ runs none. Through a `noexcept` function both run those below it | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
 | `-ftrapv` | **unchecked**: our generator takes it and overflow wraps; `cppi check` leaves it out for both routes; `cppi run` gives it to clang, whose IR traps | doc/cpp/SPEC.md §15 | none | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
+| a virtual call in a demanded constant; a member template of a member template's partial specialization, defined outside; template arguments of a class that holds a union or a pointer to a function; a template argument that reads a scalar through a reference, `il<cr>` of `const int &cr = ci;` | refused by name | §51 | none | built |
+| `[=] { (void)k; }` of a constant k captures it: the closure's size is 4; g++ and the standard say 1, clang++ 4 | other | §51 | none | built |
+| the checker's: `int o(int); static int o(int);`, declared extern and later static | **unchecked**: taken | §51 | none | built |
+| the checker's: `void (*p)(int, char) = &f<int>;` of a function template with a parameter pack that the target extends | refused; g++ takes it, and the code generator does | §51 | none | built |
+| bit-fields in an `ms_struct` class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
+| a class template's static member template: its partial or explicit specialization outside the class (`template <> template <> int X<int>::d<int> = 3;`), its definition when it is a member class's (`int X<T>::Y::d = 1;`) | refused by name | §51 | none | cpp-loud-1224 |
+| a template's static member that a default argument alone names, `int d(int x = S<int>::v)` | initialized where the first call stands, g++ before the function; the order is not specified | §51 | none | cpp-loud-1224 |
+| `decltype(auto) r((x));`, a declaration as a `switch`'s condition | refused by name | §51 | none | cpp-loud-1224 |
+| `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
 | a const object made by a constexpr function that holds an object's address or a table pointer, read through `extern const` by an earlier initializer | **unchecked**: initialized at run time, the earlier reader sees 0 | §51 | none | built |
 | a static member's initializer in its class, in a class template's instance or in a generic closure's body, that names a member declared after it: `template <class U> struct P { static inline int x = a; static inline int a = 8; };` beside a global `a` | **unchecked**: the later member taken, g++ and clang++ take the global one; right in a plain class | §51 | none | built |
-| a thread-local variable with a destructor, once another of its unit is initialized at run time; an explicit specialization of a class's variable template, `template <> int S::v<int> = f();` | refused by name | §51 | none | built |
+| a thread-local variable with a destructor, once its unit defines another; an explicit specialization of a class's variable template, `template <> int S::v<int> = f();` | refused by name | §51 | none | built |
 | a structured binding of namespace scope; a header's variable the analysis cannot declare | refused by name, used or not; a header's variable the parser cannot read is **unchecked**: its initialization is lost when nothing names it | §51 | test/cpp/selftest/silent/dropped-variable | built |
 | a specialization declared after its first use | **unchecked**: taken at the earlier use too; an error in g++ and clang++ | §51 | none | built |
 | linked with g++'s objects: a closure in a variable template's initializer, in a constructor's default argument, in the default argument of a closure's own parameter, or with another in its init-captures | **unchecked**: an entity beside g++'s, whose name differs from clang's (`2vtIiEUl` for `2vtIiEMUl`, C4 for C1); a static in it is not shared | §51 | none | built |
 | the address of an object under construction, compared in a constant evaluation with the variable's own, `NR x(&x);` | **unchecked**: unequal, g++ and clang++ say equal | §51 | none | built |
 | a call in a template's body that depends on no parameter and asks about a class defined after the template: `struct B; template <class T> int g() { return a((B *)0); } struct B { int i; };`, `a` asking `sizeof(T)` | **unchecked**: judged at the instantiation, B complete (1 for g++'s 2) | §51 | none | built |
-| `if constexpr` with a new-expression; a goto out of a scope with destructors; init-capture packs (`[...u = t]`); an object called through its conversion to a pointer to function; template arguments of a class that holds a union or a pointer to a function | refused by name | §51 | none | built |
 | a header's declaration the code generator cannot read or analyze | dropped; what asks for it is refused with its reason, and so is a call that a dropped overload of the name, taking as many arguments, might have won, in a requirement or a substitution too; only the arguments are counted, so a right call is refused when the dropped overload's types would not have fitted | §51 | test/cpp/selftest/silent/dropped-overload | built |
 | a dropped declaration that is no overload of a function chosen by a call: a function template whose substitution our own refusal ends, an operator on an enumeration (the built-in one is taken), a virtual function's overrider, a conversion function, a name that hides an outer one (a variable, a typedef), a member a requirement asks for (`requires { t.zz(1); }` is false) | **unchecked**: the program goes on without it | §51 | none | built |
 | two partial specializations with the same arguments, told apart by their constraints, a member of either defined outside | refused by name in the program's own file; a header's is declined, and refused where it is wanted | §51 | none | built |
 | an explicit object parameter that is named, deduced or by value (`this auto &&self`), so `std::bind_front` | refused by name (a branch of its own follows) | §51 | none | built |
-| `[=] { return c; }` of a constant `c` read for its value alone | **unchecked**: captured, so the closure's `sizeof` is larger than g++'s, where it is no odr-use; the values are the same | §51 | none | built |
-| `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
-| bit-fields in an `ms_struct` class; `va_arg` of a class aligned over 16; a member of a partial specialization of a member template defined outside its class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | a private destructor in `new T(T::mk())`, asked by a requirement, or left of a comma in `decltype(e)` | **unchecked**: true, g++'s false | §51 | none | asked (to tell) |
 | the implicit move of a class with a member whose constructor template `template <class T> X(T &&)` is the better match for an xvalue than its defaulted `X(const X &)` | **other**: the member's bytes are copied, and the class counts as trivially copyable; g++ and clang++ call the template | §51 | none | built |
 | requirements on two pointers: `t ? 1 : 0` of a class of several conversions to pointers; `t == nullptr` of a const and a non-const one | **unchecked**: true for the first, false for the second, g++'s the reverse | §51 | none | asked (to tell) |
 | a static member function's pointer by a target type through an object expression, `int (*f)(int) = mk().s;` of an overloaded `s` | **unchecked**: `mk()` is not evaluated; of one `s` it is | §51 | none | asked (to tell) |
 | a defaulted `<=>` over an array member, or over a member with `<` and `==` alone | refused: "<=> of these operands" | §51 | none | asked (to tell) |
+| a cast to a reference by an explicit conversion function to a prvalue, `explicit operator int()` | g++'s: `static_cast<const int &>(o)` refused, `(const int &)o` reads o's own bytes; clang++ converts, which [over.match.ref] says | §51 | none | built |
+| a reference to `const V` from a class whose conversion function gives a class derived from V | refused: "no viable function" | §51 | none | asked (to tell) |
+| a requirement or SFINAE that asks for a cast within one class hierarchy or one type that is ill-formed (const lost, a private base, a prvalue to an lvalue reference, down from a virtual base) | **unchecked**: the answer is yes, g++'s no | §51 | none | asked (to tell) |
+| a fold over `sizeof(T)` in an alias template's argument in a function's signature, `K<(sizeof(T) + ...)>`; a member template's `requires (sizeof(A) == 4)` of its class's parameter | **unchecked**: mangled `1KIXstDpT_EE` for both compilers' `1KIXfrplstT_EE`, and A as `S2_` for their `T_`: the program runs, a unit of theirs naming it does not link | doc/cpp/SPEC.md §15.1 | none | built |
+| `sizeof...(T) == 2` in an alias template's argument; an aggregate's reference member bound to an array's braced cast, `H h{I3{1, 2, 3}, 4}`; an init-capture in a lambda's trailing `decltype`, `[x = x * 2](auto t) -> decltype(x + t)` | refused by name | doc/cpp/SPEC.md §15.1 | none | built |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
@@ -173,7 +183,11 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| no verifier | **unchecked**: a class HotSpot refuses with VerifyError is run | §52.7 | class-diff's masked count | built |
+| a VerifyError's message | other: the loader's text, not HotSpot's with its Exception Details | §49.16 | none | built |
+| a StackMapTable whose frame does not decode | other: VerifyError (the JVMS's), HotSpot's ClassFormatError | §49.16 | none | user (JVS13 (a)) |
+| a class the host cannot define (its superclass not in the Go build) | not verified, said on stderr and counted (`verifier`) | §49.16 | none | built |
+| a class whose verification asks a JDK class the host lacks (is a class an ErrorHandler?) | not verified, said on stderr and counted (`verifier`), but where it has an error whatever the answer | §49.16 | silent-verify-jdk; `jvm-verify-gap` | built |
+| a class file of version 50 whose StackMapTable is wrong and which inference takes | that method refused by name: "no frame at instruction ..." | §49.16 | none | built |
 | a depth of 10,000 nestings (767 Java frames on stage 0, where the core is itself interpreted) | stops: StackOverflowError, earlier than HotSpot's | §49.2 | test/core/kernel/jvm_eval/md.ae | user (§49.2) |
 | a method with `jsr` or an exception table no nesting holds, in a class of version 51 or later; a native method; some bootstrap methods | that method throws UnsupportedOperationException: "core.jvm-eval refused FAMILY: ..." | §49.2, §55 | test/core/kernel/class-kept.ae | batch 12-22, built |
 | a class absent at the lowering and defined later | stops: "absent at the lowering, defined at the run" | §49 | jvm-eval's controls | built |
@@ -257,6 +271,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | inline and module assembly, scalable vectors, `ifunc`, an alias of a variable, operand bundles with a meaning, prefix data | refused by class | §13.9, §57 | test/core/kernel/llvm-bundle.ll and kin | batch 12-22, built |
 | LLVM, both | another target's `va_list`; pointers or indexes that are not 64 bits; a triple other than x86_64 with no data layout | refused `target`, `datalayout` | §57 | test/core/kernel/llvm-real-refused, `llvm-as270-gep.ll` | built |
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |
+| LLVM, both, and C++ | a variadic argument aligned at 16 bytes or more (a long double, an `__int128`, an over-aligned class) at a place that is not a multiple of its alignment, to a callee of the module or through a pointer | refused `va-align`: ci lays them every 8 bytes, unpadded (c-va-align-1224 to cure) | §51 | test/core/kernel/llvm-va-align.ll | main, 12-24 |
 | LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
 | direct | `callbr`, x86_fp80 vectors and subnormals, some vector constants and integers over 64 bits | refused by class; take the composed road | §13.9, §59 | none | built |

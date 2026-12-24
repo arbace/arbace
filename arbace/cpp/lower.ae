@@ -989,11 +989,31 @@
 
 (defn- group-attrs [as] (mapcat #(if (integer? %) (get *attr-groups* %) [%]) as))
 
+(defn- byval-ctype
+  "The C type of an argument passed byval with the attributes `p`: its LLVM type's struct, or (cpp-loud-1224), when that would leave the stack
+  or its place there, a struct of its own: one aligned over 8 bytes, whose struct of bytes had none of its alignment, or one of 3 to 16 bytes,
+  which C passes in registers unless a member stands off its alignment (x86-64's psABI 3.2.3), and va_arg reads on the stack."
+  [p]
+  (let [bt (param-attr p :byval) n (long (first (size-align bt))) a (long (or (param-attr p :align) 1))]
+    (if (or (and (<= a 8) (or (> n 16) (< n 3))) (and (> a 8) (not (zero? (rem n a)))))
+      (ctype bt)
+      (let [tag (symbol (str "bv$" n "$" a)) al (fn [x] (if (> a 8) (vary-meta x assoc :c/alignas a) x))]
+        (when-not (get-in @*structs* [:unions tag])
+          (swap! *structs* assoc-in [:unions tag] true)
+          (swap! *structs* update :defs conj
+                 (if (> n 16)
+                   (list 'c/struct tag [(al (with-meta 'e {:tag (list 'array n 'unsigned-char)}))])
+                   (with-meta (list 'c/struct tag (cond-> [(al (with-meta 'f0 {:tag 'unsigned-char})) (with-meta 'f1 {:tag 'unsigned-short})]
+                                                    (> n 3) (conj (with-meta 'e {:tag (list 'array (- n 3) 'unsigned-char)}))))
+                     {:c/attrs [(list '__attribute__ 'packed)]}))
+                 (list 'c/static-assert (list '== (list 'sizeof-type (list 'struct tag)) n))))
+        (list 'struct tag)))))
+
 (defn- c-params
   "The C parameter types of an LLVM parameter list (byval as the struct)."
   [ps]
   (vec (for [p ps :when (not= p '&)]
-         (if-let [bt (param-attr p :byval)] (ctype bt) (ctype (first p))))))
+         (if (param-attr p :byval) (byval-ctype p) (ctype (first p))))))
 
 (defn- fn-sig
   "[ret-type param-types variadic byvals] of a declare/define."
@@ -1374,6 +1394,20 @@
   [bundles]
   (some (fn [b] (let [t (first b)] (when-not (harmless-bundles t) t))) bundles))
 
+(defn va-misplaced
+  "cpp-loud-1224: the alignment of the first of `args`, a call's arguments past its named parameters, that ci misplaces, else nil. The IR's va_arg
+  finds an argument aligned at 16 bytes or more at the next multiple of its alignment (x86-64 psABI 3.5.7); ci lays them one after another every 8
+  bytes, from a multiple of 16. None where `form`, the callee's definition or declaration (nil: through a pointer), is outside the module (musl's,
+  whose C reads ci's own layout) or of a function that is not variadic. `size-align`: this one's, or the direct emission's."
+  [size-align form args]
+  (loop [args (when-not (or (= 'llvm/declare (first form)) (and (= 'llvm/define (first form)) (not (nth (fn-sig form) 2)))) (seq args)) at 0]
+    (when args
+      (let [a (first args) bt (param-attr a :byval) [n al] (size-align (or bt (first a)))
+            al (max (long al) (long (if bt (or (param-attr a :align) 1) 1)))]
+        (if (and (>= al 16) (or (> al 16) (not (zero? (rem at 16)))))
+          al
+          (recur (next args) (+ at (* 8 (quot (+ (long n) 7) 8)))))))))
+
 (defn- call-stmts
   "A call's or an invoke's statements."
   [x res]
@@ -1397,7 +1431,7 @@
       (let [info (when gname (get *globals* gname))
             arg-exprs (vec (for [a args]
                              (let [bt (param-attr a :byval) v (typed-value [(first a) (peek a)])]
-                               (cond bt (list 'deref (list 'conv (list '* (ctype bt)) v))
+                               (cond bt (list 'deref (list 'conv (list '* (byval-ctype a)) v))
                                      ;; a va_list's storage passed (vsnprintf's ap): the va_list, which C's array type decays to
                                      ;; the same address, gcc's and ci's alike since after-tag 276 (CX8)
                                      (contains? (:va-lists @*fn*) v) (list 'deref (list 'conv '(* __builtin_va_list) v))
@@ -1433,6 +1467,9 @@
                                                         (if (and (>= i fixed) w (< (long w) 32) (some #{:signext} a)) (list 'conv 'int (sval e w)) e)))
                                             arg-exprs)))
                         arg-exprs)
+            _ (when (and *ci* variadic)
+                (when-let [al (va-misplaced size-align (:form info) (drop (count (remove #{'&} (nth ty 2))) args))]
+                  (refuse :va-align "a variadic argument aligned at " al " bytes (ci lays them every 8)")))
             fexpr (if direct
                     (:c info)
                     (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))
@@ -1810,7 +1847,7 @@
                             sym (if nm (local-sym nm) (symbol (str "l$arg" i)))
                             bt (param-attr p :byval)]
                         (if bt
-                          {:c (with-meta (symbol (str sym "$v")) {:tag (ctype bt)}) :local sym :byval bt :align (param-attr p :align)}
+                          {:c (with-meta (symbol (str sym "$v")) {:tag (byval-ctype p)}) :local sym :byval bt :align (param-attr p :align)}
                           {:c (with-meta sym {:tag (ctype t)})}))))
         dyn (and *ci* (boolean (some (fn [b] (some #(re-find #"llvm\.stackrestore" (pr-str %)) (drop 2 b))) blocks)))
         ;; small-tails (2026-11-21): for ci the places llvm.va_start and llvm.va_copy write, the locals passed to them; an alloca
