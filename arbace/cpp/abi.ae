@@ -287,7 +287,14 @@
             pbv (:virtual pb)
             ;; a non-virtual primary base at 0 holds the vptr; else the class's own vptr at 0 (shared with a virtual primary)
             start (if (and dyn (or (nil? pb) pbv)) 8 0)
-            init-align (if dyn 8 1)
+            ;; #pragma pack lowers a base's and the table pointer's alignment as a member's (g++'s build_base_field lays a base out as
+            ;; a field), an empty base's not; the code generator, whose loads take a type's alignment, refuses such a class (cpp-pack-1223)
+            pk (:pack c)
+            cap (fn [a what] (let [a (long a)]
+                               (if (and pk (< (long pk) a))
+                                 (if (:strict c) (fail :packed what " less aligned than its type, " (:name c) "'s (#pragma pack)") (long pk))
+                                 a)))
+            init-align (if dyn (cap 8 "a table pointer") 1)
             bases (vec (:bases c))
             pbi (when (and pb (not pbv)) (first (keep-indexed (fn [i b] (when (and (= (:cls b) (:cls pb)) (not (:virtual b))) i)) bases)))
             em (atom {}) ; the empty subobjects placed so far: {offset #{class-id}} (clang's EmptySubobjectMap)
@@ -301,7 +308,7 @@
                       (let [b (nth bases i)
                             bid (:cls b)
                             bl (layout bid)
-                            ba (long (:nvalign bl))
+                            ba (long (if (or (:virtual b) (empty-class? bid)) (:nvalign bl) (cap (:nvalign bl) "a base")))
                             bsz (long (if (:pod bl) (:size bl) (:nvsize bl)))]
                         (cond
                           (:virtual b) [off align m]
@@ -339,7 +346,8 @@
                             a (long (cond-> (cond (:packed f) 1 (:talign f) (long (:talign f)) :else na)
                                       (and (:packed f) (:talign f)) (max (long (:talign f)))
                                       (:align f) (max (long (:align f)))
-                                      (:pack f) (min (long (:pack f)))))
+                                      ;; (an empty [[no_unique_address]] member keeps its own, as an empty base)
+                                      (and (:pack f) (not (and (:nua f) (empty-member? f)))) (min (long (:pack f)))))
                             _ (when (and (:bits f) (or (:align f) (:talign f) (and (:pack f) (< (long (:pack f)) na))))
                                 (fail :layout "a bit-field with an alignment of its own or under #pragma pack (" (:name f) ")"))
                             _ (when (and (:strict f) (< a na))
@@ -397,7 +405,7 @@
                       (if (or (.containsKey vbo v) (.contains ^java.util.HashSet ip v))
                         [ds al]
                         (let [vl (layout v)
-                              va (long (:nvalign vl))
+                              va (long (if (empty-class? v) (:nvalign vl) (cap (:nvalign vl) "a virtual base")))
                               o (if (and (empty-class? v) (can-place? em (class-empties v 0 false)))
                                   0
                                   (loop [o (align-up ds va)] (if (can-place? em (class-empties v o false)) o (recur (+ o va)))))
@@ -406,7 +414,7 @@
                               _ (when (empty-class? v) (swap! floor max (+ (long o) (long (:size vl)))))]
                           (.put vbo v o)
                           (mark! v o)
-                          [(if (empty-class? v) ds (+ o (long (:nvsize vl)))) (max (long al) (long (:nvalign vl)))])))
+                          [(if (empty-class? v) ds (+ o (long (:nvsize vl)))) (max (long al) va)])))
                     [dsize0 nvalign]
                     (vbases id))
             size (max 1 (align-up (max (long dsize) nvsize (long @floor)) align))

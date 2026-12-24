@@ -250,22 +250,44 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Memory
 
-(declare val!)
+(declare val! offset!)
+
+(defn- bf-pair!
+  "The two bytes a packed bit-field of a char's type crosses (c-silent-3-1223: `char a:3; char b:7` packed lost b's bits past the first
+  byte; a wider type's is refused, a member less aligned than its type), as an i32, and the second's address."
+  [bf]
+  (let [hi (offset! bf 1) b (fn [p] (val! (list 'zext 'i8 (val! (list 'load 'i8 ['ptr p] :align 1)) 'i32)))
+        lo (b bf)]
+    [(val! (list 'or 'i32 lo (val! (list 'shl 'i32 (b hi) 8)))) hi]))
+
+(defn- crosses? "Whether the bit-field ends past its type's unit." [{:keys [shift w ty]}]
+  (when (> (+ (long shift) (long w)) (* 8 (long (abi/size-of ty))))
+    (when-not (= 1 (abi/size-of ty)) (fail :packed "a packed bit-field across its type's unit"))
+    true))
 
 (defn- bf-load!
   "A bit-field's value from its storage unit (a marker {:bf addr :shift :w :ty}): the unit loaded, the field's bits
   extracted, sign-extended for a signed type."
-  [{:keys [bf shift w ty]}]
+  [{:keys [bf shift w ty] :as f}]
   (let [lt (abi/llvm-type ty) n (* 8 (abi/size-of ty)) shift (long shift) w (long w)
-        v (val! (list 'load lt ['ptr bf] :align (abi/align-of ty)))
+        v (when-not (crosses? f) (val! (list 'load lt ['ptr bf] :align (abi/align-of ty))))
         ;; (cpp-s13: an enumeration of no negative enumerator and no fixed type: unsigned, as clang's integer type of it)
         sgn (and (abi/signed? ty) (not (let [u (abi/unq ty)] (and (abi/enum? u) (:nonneg (abi/enm (:id u)))))))
-        r (if sgn
+        r (if (crosses? f)
+            (let [v (val! (list 'shl 'i32 (first (bf-pair! bf)) (- 32 w shift)))]
+              (val! (list 'trunc 'i32 (val! (list (if sgn 'ashr 'lshr) 'i32 v (- 32 w))) 'i8)))
+          (if sgn
             (let [hi (- n w shift) v (if (pos? hi) (val! (list 'shl lt v hi)) v)] (if (< w n) (val! (list 'ashr lt v (- n w))) v))
-            (let [v (if (pos? shift) (val! (list 'lshr lt v shift)) v)] (if (< w n) (val! (list 'and lt v (unchecked-dec (bit-shift-left 1 w)))) v)))]
+            (let [v (if (pos? shift) (val! (list 'lshr lt v shift)) v)] (if (< w n) (val! (list 'and lt v (unchecked-dec (bit-shift-left 1 w)))) v))))]
     (if (= :bool (abi/bn (abi/underlying (abi/unq ty)))) (val! (list 'trunc lt r 'i1)) r)))
 
-(defn- bf-store! [{:keys [bf shift w ty]} v]
+(defn- bf-store! [{:keys [bf shift w ty] :as f} v]
+  (if (crosses? f)
+    (let [[old hi] (bf-pair! bf) m (dec (bit-shift-left 1 (long w))) shift (long shift)
+          x (val! (list 'shl 'i32 (val! (list 'and 'i32 (val! (list 'zext 'i8 v 'i32)) m)) shift))
+          x (val! (list 'or 'i32 (val! (list 'and 'i32 old (- 65535 (bit-shift-left m shift)))) x))]
+      (emit! (list 'store ['i8 (val! (list 'trunc 'i32 x 'i8))] ['ptr bf] :align 1))
+      (emit! (list 'store ['i8 (val! (list 'trunc 'i32 (val! (list 'lshr 'i32 x 8)) 'i8))] ['ptr hi] :align 1)))
   (let [lt (abi/llvm-type ty) n (* 8 (abi/size-of ty)) shift (long shift) w (long w)
         ;; (queue 756: unchecked, a 63-bit field's 1 << 63 less one overflowed; bf-load!'s too)
         m (if (>= w 64) -1 (unchecked-dec (bit-shift-left 1 w)))
@@ -276,7 +298,7 @@
         vm (val! (list 'and lt v (if (< n 64) (let [x m] (if (>= x (bit-shift-left 1 (dec n))) (- x (bit-shift-left 1 n)) x)) m)))
         vs (if (pos? shift) (val! (list 'shl lt vm shift)) vm)
         cl (val! (list 'and lt old keep))]
-    (emit! (list 'store [lt (val! (list 'or lt cl vs))] ['ptr bf] :align (abi/align-of ty)))))
+    (emit! (list 'store [lt (val! (list 'or lt cl vs))] ['ptr bf] :align (abi/align-of ty))))))
 
 (defn- load! [ty addr]
   (if (map? addr) (bf-load! addr)
@@ -4147,6 +4169,17 @@
                  (when (:va-tag @*top*) [(list 'llvm/type va-tag '(struct i32 i32 ptr ptr))])
                  (:forms @*top*))))))
 
+(defn- defines?
+  "Whether the declarations `ns` (a file's, or a namespace's or linkage specification's) define the function or variable of name `nm`."
+  [ns nm]
+  (boolean (some (fn [n]
+                   (case (:kind n)
+                     ("LinkageSpecDecl" "NamespaceDecl") (defines? (:inner n) nm)
+                     "FunctionDecl" (and (= nm (:name n)) (some #(= "CompoundStmt" (:kind %)) (:inner n)))
+                     "VarDecl" (and (= nm (:name n)) (or (:init n) (not= "extern" (:storageClass n))))
+                     false))
+                 ns)))
+
 (defn gen-file
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
@@ -4176,8 +4209,13 @@
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)
           _ (when-let [e (first (:pp-errors u))] (fail :pp "the preprocessor: " (str/replace (str (or (:message e) e)) #"\s+" " ")))
+          ;; (cpp-pack-1223: a pragma that gives a symbol another name, or one the program does not define a meaning at the link: the
+          ;; first called the old name in silence, the second was the linker's error)
+          _ (doseq [t (:link-pragmas u) :let [[_ verb nm more] (re-find #"^(\w+)\s*(\S*)\s*(.*)$" t)]]
+              (when-not (and (= verb "weak") (= more "") (defines? (:nodes u) nm))
+                (fail :pragma "#pragma " t)))
           src (llvm/latin1 path)
-          prog (binding [sema/*decltypes* (:decltypes u) sema/*packs* (some-> (:packs u) sema/pack-states)] (sema/analyze-program (:nodes u) (:root u) src))]
+          prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
       (gen-module prog (.getName (java.io.File. path)))))))
 
 (defn- write-drops

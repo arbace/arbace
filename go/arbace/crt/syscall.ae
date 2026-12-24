@@ -148,7 +148,9 @@ thread stopped): its bytes, the count done and the error, done closed at its end
     ^{:tag string :doc "Machine is uname's machine field (queue 311, review 306 F5: the emulated machine's, a64i's \"aarch64\"); empty, \"x86_64\".\n"} Machine
     ^{:tag bool :doc "SyncIO makes every host read and write synchronous again, holding the baton (an injected fault: rv64i's control of\nRV7's fix, review 612 F1).\n"} SyncIO
     ^{:tag (map any (chan bool)) :doc "ioTail is each host object's last ioOp's done (startIO): its ops run in the order the threads asked for them.\n"} ioTail
-    ^{:tag bool} inChild
+    ^{:tag bool :doc "inChild is whether the running thread is a vfork child, of the process proc's (enter).\n"} inChild
+    ^{:tag (* process) :doc "proc is the process in place, the running thread's, and prog the program's: nil before the first vfork child (spawn.go).\n"} proc
+    ^{:tag (* process)} prog
     ^{:tag (chan bool) :doc "Wake, when not nil (rv64i's and a64i's child processes, RV9+), ends a thread's wait early as Interrupt does: a host
 signal for the machine (emu's WatchSignals) sends on it, so a sleep, a timed futex wait or a host I/O wait returns interrupted and
 the machine delivers the signal at the call's end. ci never sets it.
@@ -974,6 +976,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (conv int64 (os/Getgid))))
       (case [108]
         (return (conv int64 (os/Getegid))))
+      (case [118] ; getresuid, getresgid: the saved ids are the effective ones (execve makes them so)
+        (return (.putIds s a1 a2 a3 (os/Getuid) (os/Geteuid))))
+      (case [120]
+        (return (.putIds s a1 a2 a3 (os/Getgid) (os/Getegid))))
       (case [110] ; getppid
         (return 1))
       (case [34] ; pause
@@ -2765,10 +2771,22 @@ calls (ITIMER_REAL, a child's end): ci then watches (Watch).
     (set! (.-ownWake s) true))
   (.-Wake s))
 
+(go/method putIds "putIds writes getresuid's (getresgid's) three ids: the real, the effective and the saved.\n" ^int64 [^{:tag (* Sys)} s ^uint64 r ^uint64 e ^uint64 sv ^int real ^int eff]
+  (.Store32 (.-M s) r (conv uint32 real))
+  (.Store32 (.-M s) e (conv uint32 eff))
+  (.Store32 (.-M s) sv (conv uint32 eff))
+  (return 0))
+
 (go/method look "look looks for what the host raised since the last look, with the baton: ITIMER_REAL's expiry (fireTimer) and the children's
-ends (childSignals); true when the running thread takes a signal of it. A vfork child looks for nothing: they are its parent's.
+ends (childSignals); true when the running thread takes a signal of it. A vfork child takes none: they are its parent's.
 " ^bool [^{:tag (* Sys)} s]
   (when (.-inChild s)
+    ;; with its parent's other threads there, they are looked for in their process (post: another thread's, never the child's)
+    (when (and (!= (.-Sched s) nil) (> (.-live (.-Sched s)) 1) (or (!= (.Load (.-nended s)) 0) (!= (.Load (.-itFired s)) 0)))
+      (let [c (.-proc s)]
+        (.enter s (.-prog s))
+        (.look s)
+        (.enter s c)))
     (return false))
   (let [took false]
     (when (!= (.-itGen s) 0)
@@ -2833,7 +2851,7 @@ takes it. A signal ignored and not blocked is dropped (ignoredFor).
     (when (.ignoredFor s (.curTask s) sig)
       (return false))
     (.enqueue s (addr (.-pending s)) (addr (.-sigcode s)) (addr (.-sigents s)) (lit sigEnt :sig sig :code code) false)
-    (when (== (bit-and (.-mask s) bit) 0)
+    (when (and (== (.waiting s (.curTask s)) nil) (== (bit-and (.-mask s) bit) 0))
       (when [t (.curTask s)] (!= t nil)
         (.Interrupt s t))
       (return true))
@@ -3139,16 +3157,21 @@ and Task.sigents, the main thread's Sys.ownpend, Sys.owncode and Sys.ownents bef
 
 (go/method ignoredFor "ignoredFor is whether sig is discarded when generated for t (nil: the running thread): its action SIG_IGN or a
 default one that ignores it, and t neither blocks it nor blocked it before a sigtimedwait it is in (Linux's sig_ignored, blocked and
-real_blocked: \"Blocked signals are never ignored, since the signal handler may change by the time it is unblocked\"; the reading of
+real_blocked, the actions of t's process, a vfork child's or its parent's: \"Blocked signals are never ignored, since the signal handler may change by the time it is unblocked\"; the reading of
 crt-signals-1223, F4 and waitset-unblocked.c: the set waited for does not count).
 " ^bool [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig]
   (let [h (aget (aget (.-actions s) sig) 0)
         bit (<< (conv uint64 1) (- sig 1))
-        blocked (bit-or (.-mask s) (.-realBlocked s))]
+        blocked (bit-or (.-mask s) (.-realBlocked s))
+        f (.waiting s t)]
+    (when (and (!= t nil) (== f nil) (!= (.procOf s t) (.-proc s)))
+      (set! h (aget (aget (.-actions (.procOf s t)) sig) 0)))
     (when (not (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig))))
       (return false))
     (when (!= t nil)
-      (set! blocked (bit-or (.maskOf s t) (.-realBlocked t))))
+      (set! blocked (bit-or (.maskOf s t) (.-realBlocked t)))
+      (when (!= f nil)
+        (set! blocked (.-mask f))))
     (return (== (bit-and blocked bit) 0))))
 
 
@@ -3220,9 +3243,15 @@ the sender and left the target's read waiting).
         (values own codes ents) (.ownQ s t)
         ^sigEnt ent (zero sigEnt)
         ^int64 e 0
+        kept false
         mask (.-mask s)]
     (when (.ignoredFor s t sig)
       (return 0)) ; discarded: ignored and not blocked in t
+
+    ;; the thread that waits for its vfork child: the signal is its own at the child's end (forkState), never the child's
+    (when [f (.waiting s t)] (and (!= f nil) (!= sig SIGKILL) (!= sig sigSTOP))
+      (set! (values own codes ents) (values (addr (.-own f)) (addr (.-codes f)) (addr (.-ownents f))))
+      (set! kept true))
 
     (when (and (< sig sigRTMin) (!= (bit-and @own bit) 0)) ; pending already: one is kept (legacy_queue)
       (return 0))
@@ -3230,6 +3259,10 @@ the sender and left the target's read waiting).
     (set! (values ent e) (.admit s sig code info))
     (when (!= e 0)
       (return e))
+
+    (when kept
+      (.enqueue s own codes ents ent (!= info nil))
+      (return 0))
 
     (when (!= t nil)
       (set! mask (.maskOf s t)))

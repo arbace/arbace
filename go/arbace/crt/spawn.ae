@@ -10,19 +10,35 @@
     [strings "strings"]
     [syscall "syscall"]])
 
-(go/type forkState
-  "forkState is the parent's state while a vfork child runs: its descriptors, signal actions, mask, pending signals, directory,\nresource limits and umask.\n"
+(go/type process
+  "process is the state a process has of its own (Linux's files, sighand's actions, the shared pending signals, fs, the limits): the
+program's, and a vfork child's while it runs, which its threads point to (Task.proc; c-silent-3-1223: it was one, exchanged for
+the child's whole run, so another thread of the parent that ran meanwhile made its files with the child's umask and descriptors, and its
+exit was the child's). The running thread's is the one in place in Sys, exchanged as the baton passes (enter); up is a child's parent, by what the thread that made it keeps.
+"
   (struct
     ^{:tag (map int (* sysFd))} fds
     ^{:tag (array 65 (array 4 uint64))} actions
-    ^uint64 mask
     ^uint64 pending
-    ^uint64 own
-    ^{:tag (slice sigEnt)} ents
-    ^{:tag (slice sigEnt)} ownents
+    ^{:tag (array 65 int32)} sigcode
+    ^{:tag (slice sigEnt)} sigents
     ^string cwd
     ^{:tag (array 16 (array 2 uint64))} rlims
-    ^uint32 umask))
+    ^uint32 umask
+    ^{:tag (* process)} up
+    ^{:tag (* forkState)} by))
+
+(go/type forkState
+  "forkState is what a vfork child's thread keeps of the thread that made it, which waits: its process, signal mask, own pending
+signals, their si_codes and entries, alternate stack, and the state of a child it is itself in (up).\n"
+  (struct
+    ^{:tag (* process)} of
+    ^uint64 mask
+    ^uint64 own
+    ^{:tag (array 65 int32)} codes
+    ^{:tag (slice sigEnt)} ownents
+    ^altStack alt
+    ^{:tag (* forkState)} up))
 
 (go/type SpawnExec "SpawnExec is the panic of a vfork child's successful execve: the host process's pid.\n" (struct ^int Pid))
 
@@ -90,40 +106,77 @@ already keeps its siginfo (enqueue). True when the running thread takes one.
           (set! took true))))
     took))
 
-(go/method ForkBegin "ForkBegin enters a vfork child: the parent's state saved, the child given copies (each description's
+(go/method enter "enter puts the process p in place, the one there kept: at the baton's pass to a thread of it, and at a vfork child's
+start and end. The host process's umask is the one in place's.
+" [^{:tag (* Sys)} s ^{:tag (* process)} p]
+  (let [o (.-proc s)]
+    (when (== o p)
+      (return))
+    (set! (.-sigents o) (.-sigents s))
+    (set! (values (.-fds o) (.-actions o) (.-pending o) (.-sigcode o)) (values (.-fds s) (.-actions s) (.-pending s) (.-sigcode s)))
+    (set! (values (.-cwd o) (.-rlims o) (.-umask o)) (values (.-cwd s) (.-rlims s) (.-umask s))))
+  (set! (values (.-fds s) (.-actions s) (.-pending s) (.-sigcode s)) (values (.-fds p) (.-actions p) (.-pending p) (.-sigcode p)))
+  (set! (values (.-cwd s) (.-rlims s) (.-sigents s)) (values (.-cwd p) (.-rlims p) (.-sigents p)))
+  (when (!= (.-umask s) (.-umask p))
+    (set! (.-umask s) (.-umask p))
+    (hostSetUmask (.-umask s)))
+  (set! (values (.-proc s) (.-inChild s)) (values p (!= (.-up p) nil))))
+
+(go/method procOf "procOf is t's process: the program's for a thread no vfork child made (nil before the first child).\n" ^{:tag (* process)} [^{:tag (* Sys)} s ^{:tag (* Task)} t]
+  (when (!= (.-proc t) nil)
+    (return (.-proc t)))
+  (.-prog s))
+
+(go/method waiting "waiting is the state of t's thread in the process in place while a vfork child runs on it (nil: t is a thread of that process,
+or of another): a signal for it is kept there until the child's end.
+" ^{:tag (* forkState)} [^{:tag (* Sys)} s ^{:tag (* Task)} t]
+  (when (or (== t nil) (== (.procOf s t) (.-proc s)))
+    (return nil))
+  (for [f (.-fork t)] (!= f nil) (set! f (.-up f))
+    (when (== (.-of f) (.-proc s))
+      (return f)))
+  nil)
+
+(go/method InChild "InChild is whether the running thread is a vfork child.\n" ^bool [^{:tag (* Sys)} s]
+  (.-inChild s))
+
+(go/method ForkBegin "ForkBegin enters a vfork child, on the calling thread: a process of its own, given copies (each description's
 reference counted once more) and no pending signal, as copy_process: an action the child sets discards none of the parent's
-(sigchld-run: posix_spawn's child sets a handled signal's to SIG_DFL).
+(sigchld-run: posix_spawn's child sets a handled signal's to SIG_DFL). The parent's other threads run on in theirs.
 " ^{:tag (* forkState)} [^{:tag (* Sys)} s]
-  (let [(values own _ oents) (.ownQ s nil)
-        st (addr (lit forkState :fds (.-fds s) :actions (.-actions s) :mask (.-mask s) :pending (.-pending s) :own @own :ents (.-sigents s) :ownents @oents :cwd (.-cwd s) :rlims (.-rlims s) :umask (.-umask s)))
+  (when (== (.-prog s) nil)
+    (set! (.-prog s) (addr (lit process)))
+    (set! (.-proc s) (.-prog s)))
+  (let [t (.curTask s)
+        (values own codes oents) (.ownQ s nil)
+        st (addr (lit forkState :of (.-proc s) :mask (.-mask s) :own @own :codes @codes :ownents @oents :alt @(.altOf s)))
         nf (make (map int (* sysFd)))]
     (range [fd e (.-fds s)]
       (inc! (.-refs (.-of e)))
       (aset nf fd (addr (lit sysFd :of (.-of e) :cloexec (.-cloexec e)))))
-    (set! (values (.-pending s) @own) (values 0 0))
-    (set! (values (.-sigents s) @oents) (values nil nil))
-    (set! (.-fds s) nf)
-    (set! (.-inChild s) true)
+    (set! (values @own @oents) (values 0 nil))
+    (let [c (addr (lit process :fds nf :actions (.-actions s) :cwd (.-cwd s) :rlims (.-rlims s) :umask (.-umask s) :up (.-proc s) :by st))]
+      (when (!= t nil)
+        (set! (.-up st) (.-fork t))
+        (set! (values (.-fork t) (.-proc t)) (values st c)))
+      (.enter s c))
     (return st)))
 
-(go/method ForkEnd "ForkEnd leaves a vfork child: its descriptors released, the parent's state back.\n" [^{:tag (* Sys)} s ^{:tag (* forkState)} st]
+(go/method ForkEnd "ForkEnd leaves a vfork child: its descriptors released, the parent's process in place again, as its other threads left it,
+and the calling thread's own state back.
+" [^{:tag (* Sys)} s ^{:tag (* forkState)} st]
   (let [^{:tag (slice int)} fds (zero (slice int))]
     (range [fd _ (.-fds s)]
       (set! fds (append fds fd)))
     (range [_ fd fds]
       (.release s fd)))
-  (set! (.-fds s) (.-fds st))
-  (set! (.-actions s) (.-actions st))
+  (.enter s (.-of st))
+  (when [t (.curTask s)] (!= t nil)
+    (set! (values (.-fork t) (.-proc t)) (values (.-up st) (.-of st))))
   (set! (.-mask s) (.-mask st))
-  (let [(values own _ oents) (.ownQ s nil)]
-    (set! (values (.-pending s) @own) (values (.-pending st) (.-own st)))
-    (set! (values (.-sigents s) @oents) (values (.-ents st) (.-ownents st))))
-  (set! (.-cwd s) (.-cwd st))
-  (set! (.-rlims s) (.-rlims st))
-  (when (!= (.-umask s) (.-umask st)) ; its fs_struct was a copy (no CLONE_FS)
-    (set! (.-umask s) (.-umask st))
-    (hostSetUmask (.-umask s)))
-  (set! (.-inChild s) false))
+  (set! @(.altOf s) (.-alt st))
+  (let [(values own codes oents) (.ownQ s nil)]
+    (set! (values @own @codes @oents) (values (.-own st) (.-codes st) (.-ownents st)))))
 
 (go/method ChildExited "ChildExited records a vfork child that exited before its exec: a pid wait4 answers with code.\n" ^int [^{:tag (* Sys)} s ^int code]
   (inc! (.-nextFake s))
