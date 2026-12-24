@@ -15,8 +15,8 @@
   "C's preprocessor, after cc's (modernc.org/cc/v4 cpp.go, go-whim's fork; doc/C23-SURVEY.md, \"As
   built: C2\"): translation phase 4 over arbace.repr.c.lex's tokens. Each file is parsed into its
   groups once (6.10: if-sections, control lines, text lines), then the groups are executed and the
-  text lines expanded by Prosser's algorithm with hide sets (cc's expand and subst, after
-  Spinellis' paper), giving the stream of tokens cc's Preprocess writes: each a Tok, the
+  text lines expanded (cc's expand and subst, after Spinellis' paper, but with libcpp's contexts
+  for cc's hide sets, c-pp-context-1224), giving the stream of tokens cc's Preprocess writes: each a Tok, the
   separators' `\\space` tokens and each line's `\\newline` among them. The configuration is the
   reference's, recorded (arbace.repr.c.host). `preprocess` gives the stream, its errors and
   warnings, and the layer recorded so far (the directives with their positions, the conditional
@@ -131,22 +131,18 @@
         j (loop [j n] (if (and (> j i) (= (ch (v (dec j))) \space)) (recur (dec j)) j))]
     (subvec v i j)))
 
-;; hide sets: nil or a set of names (cc's hideSet; nil the empty one)
-(defn- hs-add [hs s] (conj (or hs #{}) s))
-(defn- hs-cup [h s] (cond (nil? h) s (nil? s) h :else (into h s)))
-(defn- hs-cups
-  "hs-cup with the set s, made once for each set met (by identity: the tokens of a replacement share few; the union for every token was a
-  third of gcc's binary-constants-1.c, 1.2 million tokens)."
-  [s]
-  (let [made (java.util.IdentityHashMap.)]
-    (fn [h] (if (or (nil? h) (nil? s)) (hs-cup h s) (or (.get made h) (let [u (hs-cup h s)] (.put made h u) u))))))
-(defn- hs-cap [h s] (if (or (nil? h) (nil? s)) nil (into #{} (filter s) h)))
+;; Contexts (c-pp-context-1224), as gcc documents its preprocessor (the cppinternals manual, "Macro Expansion Algorithm"), where cc has
+;; Prosser's hide sets: a macro is off while the tokens of its expansion are read, its context open to the first read past them; a name
+;; met while its macro is off is marked (hs true) and never expanded again. An argument is expanded with the macros around it off. So
+;; `REPI () (1)`, whose parentheses come after an expansion has ended, expands (the FOR_EACH and DEFER idioms; 6.10.5.5 leaves it open).
+;; Cx: an open context in a Toks: its macro's name, the Toks' size below it, and the set of the macros off
+(deftype Cx [^String name ^long base ^HashSet off])
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Token sequences (cc's tokenSequence: cppTokens, dequeue, tokenizer)
 
-;; Toks: cppTokens, its tokens held in reverse (the head last)
-(deftype Toks [^ArrayList a])
+;; Toks: cppTokens, its tokens held in reverse (the head last), and the contexts open in it, the innermost last
+(deftype Toks [^ArrayList a ^ArrayList cx])
 ;; Dq: dequeue, a stack of Toks over the Tkz at its bottom
 (deftype Dq [^ArrayList q])
 ;; Tkz: the tokenizer, text lines read from the machine as needed
@@ -157,20 +153,38 @@
   ^Toks [coll]
   (let [a (ArrayList. ^java.util.Collection (vec coll))]
     (java.util.Collections/reverse a)
-    (Toks. a)))
+    (Toks. a (ArrayList. 0))))
+
+(defn- end-contexts!
+  "The contexts the next read of `e` is past the end of, ended: their macros on again."
+  [^Toks e]
+  (let [^ArrayList cx (.-cx e) n (.size ^ArrayList (.-a e))]
+    (loop [k (dec (.size cx))]
+      (when (>= k 0)
+        (let [^Cx x (.get cx (int k))]
+          (when (>= (.-base x) n)
+            (.remove ^HashSet (.-off x) (.-name x))
+            (.remove cx (int k))
+            (recur (dec k))))))))
 
 
-(declare next-line)
+(declare next-line slot slot! OFF LOOK)
 
 (defn- tkz-fill [^Tkz t]
-  (.addAll ^ArrayList (.-in t) ^java.util.Collection (tokens->cpp (next-line (.-cpp t)) false (macros-of (.-cpp t)))))
+  (let [c (.-cpp t) off (slot c OFF)]
+    ;; the directives before the line are read with every macro on: a look past an expansion's end for a `(` comes here before it ends
+    (slot! c OFF (HashSet.))
+    ;; (nil: a directive stood in the way of a look for a `(`, look-for-paren)
+    (when-let [line (try (next-line c) (finally (slot! c OFF off)))]
+      (.addAll ^ArrayList (.-in t) ^java.util.Collection (tokens->cpp line false (macros-of c)))
+      true)))
 
 (defn- tkz-peek ^Tok [^Tkz t ^long i]
   (let [^ArrayList in (.-in t) ^longs h (.-h t)]
     (loop []
       (if (< (+ (aget h 0) i) (.size in))
         (.get in (int (+ (aget h 0) i)))
-        (do (tkz-fill t) (recur))))))
+        (if (or (tkz-fill t) (not (slot (.-cpp t) LOOK))) (recur) lex/eof-tok)))))
 
 (defn- tkz-shift ^Tok [^Tkz t]
   (let [^ArrayList in (.-in t) ^longs h (.-h t)]
@@ -216,22 +230,21 @@
     (instance? Tkz ts)
     (loop [i 0] (let [t (tkz-peek ts i)] (if (blank? t) (recur (inc i)) [t i])))
     :else
-    (let [^ArrayList q (.-q ^Dq ts) n (.size q)
-          e (.get q (dec n))]
-      (if (instance? Tkz e)
-        (ts-peek-non-blank e)
-        (let [^ArrayList a (.-a ^Toks e) m (.size a)]
-          (or (loop [i 0]
-                (when (< i m)
-                  (let [^Tok v (.get a (int (- m 1 i)))]
-                    (if (blank? v) (recur (inc i)) [v i]))))
-              ;; cc looks one level down only, and returns that level's index
-              (ts-peek-non-blank (.get q (- n 2)))))))))
+    ;; every level's (cc looked one level down only, and gave that level's index)
+    (let [^ArrayList q (.-q ^Dq ts)]
+      (loop [k (dec (.size q)) at 0]
+        (if (neg? k)
+          [lex/eof-tok -1]
+          (let [e (.get q (int k)) r (ts-peek-non-blank e)]
+            (if (or (instance? Tkz e) (>= (long (r 1)) 0))
+              [(r 0) (+ at (long (r 1)))]
+              (recur (dec k) (+ at (.size ^ArrayList (.-a ^Toks e)))))))))))
 
 (defn- ts-shift ^Tok [ts]
   (cond
     (instance? Toks ts)
     (let [^ArrayList a (.-a ^Toks ts) n (.size a)]
+      (when (pos? (.size ^ArrayList (.-cx ^Toks ts))) (end-contexts! ts))
       (if (zero? n)
         lex/eof-tok
         (let [^Tok t (.get a (dec n))]
@@ -249,9 +262,11 @@
         (let [t (tkz-shift e)]
           (when (= (ch t) :eof) (.remove q (int (dec n))))
           t)
+        ;; an expansion read to its end: its contexts end with the read of what follows it
+        (zero? (.size ^ArrayList (.-a ^Toks e))) (do (end-contexts! e) (.remove q (int (dec n))) (recur ts))
         :else
         (let [t (ts-shift e)]
-          (when (or (= (ch t) :eof) (zero? (.size ^ArrayList (.-a ^Toks e))))
+          (when (or (= (ch t) :eof) (and (zero? (.size ^ArrayList (.-a ^Toks e))) (zero? (.size ^ArrayList (.-cx ^Toks e)))))
             (.remove q (int (dec n))))
           t)))))
 
@@ -265,6 +280,16 @@
                           (doseq [t (rseq (vec v))] (.add a t)))
     (instance? Dq ts) (when (seq v) (.add ^ArrayList (.-q ^Dq ts) (toks v)))
     :else (throw (ex-info "tokenizer.prepend" {}))))
+
+(defn- ts-enter
+  "The expansion `v` of the macro `nm` before the rest of `ts`, in a context of its own: the macro is off (in `off`) to its end."
+  [ts v ^String nm ^HashSet off]
+  (when (seq v)
+    (let [base (if (instance? Toks ts) (.size ^ArrayList (.-a ^Toks ts)) 0)]
+      (ts-prepend ts v)
+      (let [^Toks e (if (instance? Toks ts) ts (let [^ArrayList q (.-q ^Dq ts)] (.get q (int (dec (.size q))))))]
+        (.add off nm)
+        (.add ^ArrayList (.-cx e) (Cx. nm base off))))))
 
 (defn- skip-blank [ts] (loop [] (when (= (ch (ts-peek ts 0)) \space) (ts-shift ts) (recur))))
 (defn- token ^Tok [^Toks ts] (skip-blank ts) (ts-peek ts 0))
@@ -299,6 +324,10 @@
 (def ^:const MARKS 14)
 ;; the names #pragma GCC poison took, a set (C++'s front; cpp-pack-1223)
 (def ^:const POISON 15)
+;; the names of the macros off, a HashSet: those whose expansion is being read (ts-enter)
+(def ^:const OFF 16)
+;; true while a function-like macro's `(` is looked for in the lines to come (look-for-paren): no directive is passed
+(def ^:const LOOK 17)
 
 (def ^:private marked
   "The pragmas that change what a program means and are no preprocessor's: marked in the stream."
@@ -722,7 +751,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Expansion (cc's expand and subst; [1] Spinellis, pp. 1-3)
 
-(declare args-fault macro-pragma! push-operator! pragma-line parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
+(declare args-fault macro-pragma! look-for-paren push-operator! pragma-line parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
 
 (def ^:dynamic *paste-at*
   "Arbace: the invocation's macro name token while its replacement list is substituted: where gcc places a pasting error
@@ -742,7 +771,6 @@
       (if (= (.-ch t) :eof)
         (when outer (.add w t))
         (let [s (.-src t)
-              hs (.-hs t)
               ret (fn [] (.add w t) (if outer nil ::more))
               ;; Arbace (CS143): gcc: \"'defined' in '#embed' parameter\", __has_embed's too
               _ (when (and eval (= s "__has_embed"))
@@ -802,7 +830,8 @@
             ;; (in a directive an identifier as any other, gcc.dg/cpp/_Pragma1.c: its control line pushed over the #if's own entry had the
             ;; #if evaluated for ever)
             (and (= s "_Pragma") (not eval) (not (user-macro? c s))) (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
-            (and hs (contains? hs s)) (when (= (ret) ::more) (recur ts))
+            (.-hs t) (when (= (ret) ::more) (recur ts))
+            (.contains ^HashSet (slot c OFF) s) (do (.add w (lex/with-hs t true)) (when-not outer (recur ts)))
             :else
             (let [m (macro c t s)]
               (cond
@@ -813,11 +842,11 @@
                             (slot! c COUNTER (inc n))
                             (assoc m :rl [(Tok. :PPNUMBER (str n) (.-sep t) (.-pf t) (.-po t) nil nil)]))
                           m)
-                      sub (binding [*paste-at* t] (subst c eval m (:rl m) nil nil (hs-add hs s) []))]
-                  (ts-prepend ts (mapv #(lex/with-pos-m % t m) sub))
+                      sub (binding [*paste-at* t] (subst c eval m (:rl m) nil nil []))]
+                  (ts-enter ts (mapv #(lex/with-pos-m % t m) sub) s (slot c OFF))
                   (recur ts))
                 :else
-                (let [[^Tok t2 skip] (ts-peek-non-blank ts)]
+                (let [[^Tok t2 skip] (look-for-paren c ts)]
                   (if (= (.-ch t2) \()
                     (do (ts-skip ts (inc (long skip)))
                         (let [[args ^Tok rparen ok] (parse-macro-args c ts t) fault (when ok (args-fault m args))]
@@ -834,10 +863,17 @@
                                   _ (when (and (pos? (long (:var m))) (<= (count args) (long (:var m)))
                                                (cxx20-pedwarn? c rparen) (cxx20-pedwarn? c (:name m)))
                                       (eh c (str (pos-str rparen) ": ISO C++11 requires at least one argument for the \"...\" in a variadic macro")))
-                                  sub (binding [*paste-at* t] (subst c eval m (:rl m) (:params m) args (hs-add (hs-cap hs (.-hs rparen)) s) []))]
-                              (ts-prepend ts (mapv #(lex/with-pos % t) sub))
+                                  sub (binding [*paste-at* t] (subst c eval m (:rl m) (:params m) args []))]
+                              (ts-enter ts (mapv #(lex/with-pos % t) sub) s (slot c OFF))
                               (recur ts)))))
                     (when (= (ret) ::more) (recur ts))))))))))))
+
+(defn- look-for-paren
+  "ts-peek-non-blank for the `(` of a function-like macro's name: a directive between them, or an included file's end, ends the look, and
+  the name stays a name (gcc's; the directive is executed after it)."
+  [^Cpp c ts]
+  (slot! c LOOK true)
+  (let [r (ts-peek-non-blank ts)] (slot! c LOOK nil) r))
 
 (defn- one-zero ^Tok [^Tok t v]
   (Tok. :PPNUMBER (if v "1" "0") "" (.-pf t) (.-po t) nil (.-hs t)))
@@ -989,7 +1025,9 @@
                                                  :after (boolean (and (seq arg) (blank? (peek arg))))})))]
     (loop [arg [] level 0]
       (let [^Tok t (ts-shift ts)
-            k (.-ch t)]
+            k (.-ch t)
+            ;; a name whose macro is off here is marked, though the argument is expanded after the macro's end
+            t (if (and (= k :IDENTIFIER) (not (.-hs t)) (.contains ^HashSet (slot c OFF) (.-src t))) (lex/with-hs t true) t)]
         (cond
           (= k \,) (if (zero? level) (do (add! arg) (recur [] level)) (recur (conj arg t) level))
           (= k \() (recur (conj arg t) (inc level))
@@ -1093,7 +1131,7 @@
                          ": pasting \"" (.-src t) "\" and \"" (.-src r0)
                          "\" does not give a valid preprocessing token"))
               (-> ls (conj sp-tok) (into rs)))
-          (let [t2 (Tok. k text "" (.-pf t) (.-po t) (.-m t) (hs-cap (.-hs t) (.-hs r0)))]
+          (let [t2 (Tok. k text "" (.-pf t) (.-po t) (.-m t) (when-not lexed (.-hs t)))] ; a pasted name is a new one, not marked
             (-> (pop ls) (conj t2) (into (if (seq rs) (subvec rs 1) [])))))))))
 
 (defn- unescaped-end "The text without its last backslash when that one escapes nothing." [^String t]
@@ -1212,7 +1250,7 @@
             (let [k (count bodies)
                   nm (str "__VA_OPT__\u0000" k)
                   body (if (va-present? c eval m aps)
-                         (binding [*in-va-opt* true] (subst c eval (assoc (dissoc m :opt :opt-bodies :opt-base) :pm true) content fp aps nil []))
+                         (binding [*in-va-opt* true] (subst c eval (assoc (dissoc m :opt :opt-bodies :opt-base) :pm true) content fp aps []))
                          [])]
               (recur (long j) (conj out (Tok. :IDENTIFIER nm (.-sep t) (.-pf t) (.-po t) (.-m t) (.-hs t)))
                      (assoc opt nm (+ 1000000 (count aps) k)) (conj bodies (trim body))))
@@ -1220,8 +1258,8 @@
 
 (defn subst
   "cpp.subst: the replacement list `is` with the parameters `fp` replaced by the arguments `aps`
-  (expanded, stringized, pasted), the hide set `hs` added."
-  [^Cpp c eval m is fp aps hs os]
+  (expanded, stringized, pasted)."
+  [^Cpp c eval m is fp aps os]
   (let [aps (vec aps)
         m (if (:expanded m) m (assoc m :expanded (HashMap.)))
         [is m] (if (>= (long (:var m)) 0) (va-opt-split c eval m (vec is) fp aps) [(vec is) m])
@@ -1231,9 +1269,7 @@
     (doseq [[_ k] (:opt m)] (.put expanded k ((:opt-bodies m) (- (long k) (long (:opt-base m))))))
     (loop [i 0 os (vec os)]
       (if (>= i n)
-        (into [] (comp (remove #(and (not (:pm m)) (= (ch %) :PLACEMARKER)))
-                       (let [cup (hs-cups hs)] (map #(lex/with-hs % (cup (.-hs ^Tok %))))))
-              os)
+        (if (:pm m) os (into [] (remove #(= (ch %) :PLACEMARKER)) os))
         (let [^Tok t (is i)
               i (inc i)
               r (or
@@ -1288,7 +1324,8 @@
                                   [(+ i2 (long skip3) 1) (if (and (:pm m) (empty? sel))
                                                            (conj os (Tok. :PLACEMARKER "" "" (.-pf t) (.-po t) nil nil))
                                                            (into os sel))])
-                                [i2 os]))
+                                ;; (the blank after the ## is no blank of the text: `[p ## x]` is "[x]")
+                                [(+ i2 (max 0 (long skip3))) os]))
                             [i (into os (ap-select m t aps k))])
                           (and (or (seq fp) (>= (long (:var m)) 0)) (>= k 0))
                           (let [v (expanded-arg c eval m t aps k)]
@@ -2566,26 +2603,35 @@
 
         (instance? Included x) (do (slot! c INCLUDED x) (pop-tos! c) (recur))
 
+        ;; a directive (an operator's control line is none), a conditional's own end or an included file's while a `(` is looked for
+        (and (slot c LOOK)
+             (or (map? x)
+                 (and (vector? x)
+                      (case (nth x 0 nil) (:endif :nondir) true :control (< (count x) 3) :eof (pos? (.size ^ArrayList (.-stack c))) false))))
+        nil
+
+        (= x [:endif]) (do (pop-tos! c) (recur))
+
         (map? x)
         (cond
           (:if x)
           (let [x (if (and (seq (:elifs x)) (no-elifdef (:std (.-cfg c)))) (strict-elifs x) x)
                 [line g] (:if x)]
             (if (if-group? c line)
-              (do (record-directive! c line :taken true) (slot! c TOS g))
+              (do (record-directive! c line :taken true) (slot! c TOS [:endif]) (push! c g))
               (do (record-directive! c line :taken false)
                   (cond
                     (seq (:elifs x)) (slot! c TOS (assoc x :if nil))
-                    (:else x) (do (record-directive! c (first (:else x)) :taken true) (slot! c TOS (second (:else x))))
+                    (:else x) (do (record-directive! c (first (:else x)) :taken true) (slot! c TOS [:endif]) (push! c (second (:else x))))
                     :else (pop-tos! c))))
             (recur))
           (seq (:elifs x))
           (let [[line g] (first (:elifs x))]
             (if (if-group? c line)
-              (do (record-directive! c line :taken true) (slot! c TOS g))
+              (do (record-directive! c line :taken true) (slot! c TOS [:endif]) (push! c g))
               (do (record-directive! c line :taken false) (slot! c TOS (update x :elifs rest))))
             (recur))
-          (:else x) (do (record-directive! c (first (:else x)) :taken true) (slot! c TOS (second (:else x))) (recur))
+          (:else x) (do (record-directive! c (first (:else x)) :taken true) (slot! c TOS [:endif]) (push! c (second (:else x))) (recur))
           :else (do (pop-tos! c) (recur)))
 
         :else
@@ -2664,10 +2710,11 @@
 ;; The stream (cpp.rune, cpp.shift, tokenizer.token; cc's Preprocess)
 
 (defn- new-cpp ^Cpp [cfg sources ^String main]
-  (let [o (object-array 16)]
+  (let [o (object-array 18)]
     (aset o SOURCES sources)
     (aset o PRAGMAS (ArrayList.))
     (aset o MARKS (ArrayList.))
+    (aset o OFF (HashSet.))
     (aset o DEPTH (Long/valueOf 0))
     (aset o MAIN main)
     (aset o EOFLINE lex/eof-tok)
