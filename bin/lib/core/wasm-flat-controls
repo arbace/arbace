@@ -1,19 +1,25 @@
 # bin/core-kernel wasm-flat --controls (doc/core/SPEC.md §22.10, §22.13), sourced by bin/lib/core/wasm-flat: the scripts
-# test/core/kernel/wasm-flat-{controls,reenter,more,deep,simd,exn,types}.wast pass on the evaluator and natively, no row refused
+# test/core/kernel/wasm-flat-{controls,reenter,more,deep,simd,exn,types,atomics,diff}.wast pass on the evaluator and natively, no row refused
 # and every function native; more's native run leaves the evaluator no more accesses of memory, and no more steps, than its two
-# numbers; and each mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names of the scripts it names, on the evaluator.
+# numbers; each mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names of the scripts it names, on the evaluator
+# (native:MUTANT: natively; wasm-flat-diff.wast is wasm-diff's seed, doc/core/SPEC.md §22.21);
+# wasm-flat-gc{,-link}.wast's managed units (run_wasm_flat_gc); and a list's names the run does not judge, each failing by name
+# (run_wasm_flat_named, judges-named-1223).
+# Each fixture's native floor held to test/core/native-floor.edn (wasm_floor, native-floor-1223, SPEC §58), raised by wasm-flat-diff.wast's
+# images of an emptied template set and of one without bin.
 # flat_steps PATTERN CENSUS: the steps of the operations that match, of a census that is there
 flat_steps() { [ -s "$2" ] && awk -F'\t' -v p="$1" '$4 ~ p { s += $5 } END { print s + 0 }' "$2"; }
 run_wasm_flat_controls() {
-  local w=$1 t=$root/test/core/kernel isa=arm64 m want got rc=0 d n s
+  local w=$1 t=$root/test/core/kernel isa=arm64 m want got rc=0 d n s side i
   [ "$(uname -m)" = x86_64 ] && isa=amd64
-  printf 'test/core/kernel/wasm-flat-%s.wast\n' controls reenter more deep simd exn types > "$w/fixture.txt"
+  printf 'test/core/kernel/wasm-flat-%s.wast\n' controls reenter more deep simd exn types atomics diff > "$w/fixture.txt"
   flat_plans "$w/fixture.txt" "$w" || return 1
   flat_tool units "$root" "$w" "$w/plans.list" "$isa" > "$w/units.log" || { cat "$w/units.log"; return 1; }
   n=$(awk -F'\t' '{ s += $7 } END { print s + 0 }' "$w/units.tsv")
   if [ "$n" = 0 ]; then echo "   ok   every function native"; else echo "   FAIL $n functions not native"; rc=1; fi
   flat_side "$w" eval; flat_tool judge "$w" eval - || rc=1
   flat_side "$w" native; flat_tool judge "$w" native - || rc=1
+  wasm_floor "$w" "$isa" || rc=1
   while read -r m want; do
     case $m in ''|'#'*) continue ;; esac
     case $m in more-accesses|more-steps)
@@ -29,16 +35,129 @@ run_wasm_flat_controls() {
       if [ "$got" -gt "$want" ]; then echo "   ok   $m with $s: $got"; else echo "   FAIL $m with $s: $got, not past $want"; rc=1; fi
       continue ;;
     esac
-    d=$w/$m; mkdir -p "$d"
-    for s in controls reenter more deep simd exn types; do
+    side=eval i=-; case $m in native:*) side=native i=$isa ;; esac
+    d=$w/${m/:/-}; mkdir -p "$d"
+    for s in controls reenter more deep simd exn types atomics diff; do
       case " $want" in *" $s#"*) grep "wasm-flat-$s.wast" "$w/plans.list" ;; esac
     done > "$d/plans.list"
-    flat_tool units "$root" "$d" "$d/plans.list" - "$m" > "$d/units.log" || { cat "$d/units.log"; rc=1; continue; }
-    flat_side "$d" eval; flat_tool judge "$d" eval - > "$d/judge.log" || true
-    got=$(grep ' :fail ' "$d/eval/rows.edn" | sed 's/^\["\([^"]*\)".*/\1/; s/.*wasm-flat-\([a-z]*\).wast/\1/' | tr '\n' ' ' | sed 's/ $//')
+    flat_tool units "$root" "$d" "$d/plans.list" "$i" "${m#native:}" > "$d/units.log" || { cat "$d/units.log"; rc=1; continue; }
+    flat_side "$d" $side; flat_tool judge "$d" $side - > "$d/judge.log" || true
+    got=$(grep ' :fail ' "$d/$side/rows.edn" | sed 's/^\["\([^"]*\)".*/\1/; s/.*wasm-flat-\([a-z]*\).wast/\1/' | tr '\n' ' ' | sed 's/ $//')
     if [ -n "$got" ] && [ "$got" = "$want" ]; then echo "   ok   mutant $m fails $got"
     else echo "   FAIL mutant $m fails '$got', not '$want'"; rc=1; fi
   done < "$t/wasm-flat-controls.txt"
+  run_wasm_flat_failed "$w/failed" || rc=1
+  run_wasm_flat_gc "$w/gc" || rc=1
+  run_wasm_flat_named "$w/named" || rc=1
   [ $rc = 0 ] && echo "core.wasm flat controls: passed" || echo "core.wasm flat controls: FAILED"
+  return $rc
+}
+
+# run_wasm_flat_named W (judges-named-1223): a list's name the run does not judge fails by that name. wasm_scripts refuses a path
+# through .. and a script the testsuite lacks, each named (the first was dropped with a note, the second planned as a script that
+# does not read, and both runs passed on forward.wast); a script of the checkout's that does not read is judged a failure by its
+# name against wai's record (it was "ok ... (not in the record: by its own values): 1 refused")
+run_wasm_flat_named() {
+  local w=$1 rc=0
+  rm -rf "$w"; mkdir -p "$w"
+  printf 'forward.wast\n../forward.wast\nnosuchscript.wast\n' > "$w/ts.txt"
+  if wasm_scripts "$w/ts.txt" 1 "$w/ts.list" 2> "$w/ts.err"; then echo "   FAIL named: a list with ../forward.wast and nosuchscript.wast passed"; rc=1
+  elif grep -qx 'core-kernel wasm: \.\./forward\.wast: not under the testsuite' "$w/ts.err" \
+       && grep -q '^core-kernel wasm: nosuchscript\.wast: no script of the testsuite' "$w/ts.err"; then
+    echo "   ok   named: a path through .. and a script the testsuite lacks fail by name"
+  else echo "   FAIL named: not by name: $(tr '\n' ' ' < "$w/ts.err")"; rc=1; fi
+  echo test/core/kernel/wasm-flat-nosuchscript.wast > "$w/own.txt"
+  flat_plans "$w/own.txt" "$w" || return 1
+  flat_tool units "$root" "$w" "$w/plans.list" - > "$w/units.log" || { cat "$w/units.log"; return 1; }
+  flat_side "$w" eval > "$w/side.log"
+  if flat_tool judge "$w" eval "$root/test/wasm/eval-results.edn" > "$w/judge.log"; then
+    echo "   FAIL named: a script that does not read passed: $(tail -1 "$w/judge.log")"; rc=1
+  elif grep -q '^   FAIL wasm-flat-nosuchscript\.wast' "$w/judge.log"; then echo "   ok   named: a script that does not read fails by its name"
+  else echo "   FAIL named: a script that does not read, not by name: $(tr '\n' ' ' < "$w/judge.log" | cut -c1-300)"; rc=1; fi
+  return $rc
+}
+
+# run_wasm_flat_failed W: wasm-flat-failed.wast's module that does not instantiate (leftovers-1222 row 40). Its verdicts are
+# wasm-flat-failed.rows' (K VERDICT a line, wai's: pass, or fail), on the evaluator and natively, the failing rows that stand on it
+# named as not run; with the mutant run-failed (the harness before: every row run) they are others
+run_wasm_flat_failed() {
+  local w=$1 t=$root/test/core/kernel isa=arm64 rc=0 s d want=$root/test/core/kernel/wasm-flat-failed.rows
+  [ "$(uname -m)" = x86_64 ] && isa=amd64
+  mkdir -p "$w/mutant"
+  echo test/core/kernel/wasm-flat-failed.wast > "$w/failed.txt"
+  flat_plans "$w/failed.txt" "$w" || return 1
+  flat_tool units "$root" "$w" "$w/plans.list" "$isa" > "$w/units.log" || { cat "$w/units.log"; return 1; }
+  flat_tool units "$root" "$w/mutant" "$w/plans.list" - run-failed > "$w/mutant/units.log" || { cat "$w/mutant/units.log"; return 1; }
+  for s in eval native mutant; do
+    d=$w; [ $s = mutant ] && d=$w/mutant
+    flat_side "$d" "${s/mutant/eval}"; flat_tool judge "$d" "${s/mutant/eval}" - > "$d/judge-$s.log" || true
+    # K VERDICT, and for a row the harness did not run, the module's K
+    sed -nE 's/^\["testsuite\/[^#"]*#([0-9]+)" :([a-z]+) "(not run: the module of [^#"]*#([0-9]+) .*)?.*"\]$/\1 \2 \4/p' "$d/${s/mutant/eval}/rows.edn" | sed 's/ $//' > "$d/$s.rows"
+    if [ $s = mutant ]; then
+      if cmp -s <(grep -v '^#' "$want") "$d/$s.rows"; then echo "   FAIL failed: the mutant run-failed gives the same rows"; rc=1
+      else echo "   ok   failed: the mutant run-failed gives other rows ($(diff <(grep -v '^#' "$want") "$d/$s.rows" | grep -c '^>'))"; fi
+    elif [ -s "$d/$s.rows" ] && diff <(grep -v '^#' "$want") "$d/$s.rows" > "$d/$s.diff"; then echo "   ok   failed, $s: $(wc -l < "$d/$s.rows") rows as wai's, $(grep -c '^[0-9]* fail [0-9]' "$d/$s.rows") not run"
+    else echo "   FAIL failed, $s: the rows are not wasm-flat-failed.rows'"; head -20 "$d/$s.diff"; rc=1; fi
+  done
+  return $rc
+}
+
+# run_wasm_flat_gc W: wasm-flat-gc.wast and wasm-flat-gc-link.wast, scripts with managed units (doc/core/SPEC.md §22.19, CR11-W48,
+# CR11-W50): on the evaluator, the managed side's rows taken, each row's verdict (or refusal's class) wasm-flat-gc.rows' (SCRIPT#K
+# VERDICT a line); then each mutant of the harness, no-gc-link and gc-link-gc-only, fails exactly the rows it names there
+run_wasm_flat_gc() {
+  local w=$1 want=$root/test/core/kernel/wasm-flat-gc.rows rc=0 m d exp got
+  mkdir -p "$w"
+  printf 'test/core/kernel/wasm-flat-%s.wast\n' gc gc-link > "$w/gc.txt"
+  flat_plans "$w/gc.txt" "$w" || return 1
+  flat_gc_rows() {
+    [ "$1" = "$w" ] || cp "$w/scripts.list" "$1/"
+    flat_tool units "$root" "$1" "$w/plans.list" - ${2:+"$2"} > "$1/units.log" || { cat "$1/units.log"; return 1; }
+    flat_side "$1" eval; flat_managed "$1" > "$1/managed.log" || return 1
+    # against wai's record, which lacks the scripts (judged by their own values): a row refused stays refused
+    flat_tool judge "$1" eval "$root/test/wasm/eval-results.edn" "$1/managed/rows.core" > "$1/judge.log" || true
+    sed -nE 's/^\["testsuite\/[^#"]*wasm-flat-([a-z-]*)\.wast#([0-9]+)" :([a-z]+) "([a-z-]*)?.*$/\1#\2 \3 \4/p' "$1/eval/rows.edn" \
+      | sed -E 's/ (pass|fail) [a-z-]*$/ \1/; s/ refused ([a-z-]*)$/ refused-\1/' > "$1/got.rows"
+  }
+  flat_gc_rows "$w" || return 1
+  if diff <(grep -v '^#' "$want" | grep -v '^mutant ') "$w/got.rows" > "$w/got.diff"; then
+    echo "   ok   gc: $(wc -l < "$w/got.rows") rows as wasm-flat-gc.rows ($(grep -c ' refused-gc-link' "$w/got.rows") refused gc-link)"
+  else echo "   FAIL gc: the rows are not wasm-flat-gc.rows'"; head -20 "$w/got.diff"; rc=1; fi
+  while read -r _ m exp; do
+    d=$w/$m; mkdir -p "$d"
+    flat_gc_rows "$d" "$m" || { rc=1; continue; }
+    got=$(awk '$2 == "fail" { print $1 }' "$d/got.rows" | tr '\n' ' ' | sed 's/ $//')
+    if [ -n "$got" ] && [ "$got" = "$exp" ]; then echo "   ok   gc: the mutant $m fails $got"
+    else echo "   FAIL gc: the mutant $m fails '$got', not '$exp'"; rc=1; fi
+  done < <(grep '^mutant ' "$want")
+  return $rc
+}
+
+# wasm_floor W ISA (native-floor-1223, doc/core/SPEC.md §58): each fixture's native run's floor, what it left to the evaluator, held
+# to test/core/native-floor.edn's "wasm-flat SLUG"; then wasm-flat-diff.wast's unit emitted with an emptied template set and
+# without bin, run natively: each prints the native run's output, and must raise its floor
+wasm_floor() {
+  local w=$1 isa=$2 slug fl rc=0 x c n=0 r
+  . "$root/bin/lib/core/native-floor" || return 1
+  # each fixture of the list (W/fixture.txt), not of the units made: a fixture no unit was made of is no report, a fault; and the
+  # record holds as many fixtures as the list (a300's NF6)
+  while read -r slug; do slug=${slug##*/}; n=$((n + 1))
+    if fl=$(nf_judge "wasm-flat $slug" "$w/native/$slug.report" held "$w/native-floor.observed"); then echo "   ok   floor $slug: $fl"
+    else echo "   FAIL floor $slug: $fl"; rc=1; fi
+  done < "$w/fixture.txt"
+  r=$(grep -c "^\[\"wasm-flat [^\"]*\" :$isa \"" "$nf_record")
+  if [ "$n" = "$r" ]; then echo "   ok   floor: $n fixtures held, the record's $r"; else echo "   FAIL floor: $n fixtures held, the record's $r"; rc=1; fi
+  slug=$(awk -F'\t' '$1 ~ /wasm-flat-diff/ { print $1; exit }' "$w/units.tsv")
+  [ -n "$slug" ] || { echo "   FAIL floor controls: no unit of wasm-flat-diff.wast"; return 1; }
+  for x in "empty $(nf_all_kinds)" "without-bin bin"; do
+    c=${x%% *}
+    if arbace_tool -m arbace.kernel.native emit "$w/$slug.core" "$w/$slug.$c.img" --isa "$isa" --without "${x#* }" > "$w/$slug.$c.log" 2>&1 < /dev/null; then
+      timeout "${WASM_FLAT_TIMEOUT:-300}" "$root/.tmp/core-flat/flatrun" --native "$w/$slug.$c.img" --native-report "$w/$slug.$c.report" "$w/$slug.core" < /dev/null > "$w/$slug.$c.out" 2> "$w/$slug.$c.err"
+      fl=$(nf_judge "wasm-flat $slug" "$w/$slug.$c.report" "$([ $c = empty ] && echo rose:empty || echo rose:without:num.int)" "$w/native-floor.observed.controls") &&
+        cmp -s "$w/native/$slug.out" "$w/$slug.$c.out" && echo "   ok   floor control native-$c $slug: the native run's output, the floor risen: $fl" ||
+        { echo "   FAIL floor control native-$c $slug: $(cmp -s "$w/native/$slug.out" "$w/$slug.$c.out" && echo "the native run's output" || echo "another output"); $fl"; rc=1; }
+    else echo "   FAIL floor control native-$c $slug: no image: $(tail -1 "$w/$slug.$c.log")"; rc=1; fi
+    rm -f "$w/$slug.$c.img"
+  done
   return $rc
 }

@@ -26,15 +26,18 @@
   (case h
     :int (case d "Z" (not (zero? (long a))) "C" (char (long a)) "B" (list 'byte (long a)) "S" (list 'short (long a)) (long a))
     :long (long a)
-    :float (let [f (Float/intBitsToFloat (unchecked-int (Long/parseLong a 16)))]
-             (if (or (Float/isNaN f) (Float/isInfinite f)) nil (list 'float (double f))))
-    :double (let [x (Double/longBitsToDouble (.longValue (BigInteger. ^String a 16)))]
-              (if (or (Double/isNaN x) (Double/isInfinite x)) nil x))
+    ;; (fault-classes-1223: a NaN or an infinity had been no initializer, the field 0.0)
+    :float (code/float-lit a)
+    :double (code/double-lit a)
     :string a
-    nil))
+    (refuse :const "a ConstantValue " (pr-str [h a]))))
+
+;; the Synthetic attribute (JVMS 4.7.8) is the flag
+(defn- synthetic [access attrs] (if (attr attrs 'Synthetic) (bit-or (long access) 0x1000) access))
 
 (defn- lift-field [{:keys [access name desc]} attrs]
-  (let [cv (when (has? access 0x0008) (first (attr attrs 'ConstantValue)))
+  (let [access (synthetic access attrs)
+        cv (when (has? access 0x0008) (first (attr attrs 'ConstantValue)))
         init (when cv (const-value cv desc))
         sym (with-meta (symbol (t/member-name name)) (assoc (flag-meta access field-bits) :tag (t/desc-sym desc)))]
     (if (some? init) (list 'field sym init) (list 'field sym))))
@@ -102,13 +105,17 @@
   (let [iface? (has? access 0x0200)
         annotation? (has? access 0x2000)
         enum? (and (has? access 0x4000) (= super "java/lang/Enum"))
-        record (attr attrs 'Record)
+        record (when (>= (long major) 60) (attr attrs 'Record))
         record? (and record (= super "java/lang/Record"))
+        ;; read from version 61 on; the forms name the classes that are there and are direct subtypes, as getPermittedSubclasses
+        subtype? (fn [n] (if-let [[_ p] (code/peer n)] (if iface? (some #{this} (:interfaces p)) (= this (:super p))) true))
+        sealed? (and (some? (attr attrs 'PermittedSubclasses)) (>= (long major) 61))
+        permits (when sealed? (vec (filter subtype? (present (attr attrs 'PermittedSubclasses)))))
         ctx {:own this :super super :bsms (vec (attr attrs (quote BootstrapMethods))) :major major
              :iface? iface?}
-        info (class-info c)
+        info (assoc (class-info c) :sealed? sealed? :permits permits)
         ia (or (:inner-access info) access)
-        meta (cond-> (flag-meta access class-bits)
+        meta (cond-> (flag-meta (synthetic access attrs) class-bits)
                (:nested? info) (-> (dissoc :public) (merge (flag-meta ia [[0x0001 :public] [0x0002 :private] [0x0004 :protected]]))
                                    (assoc :static true))
                iface? (-> (dissoc :abstract) (assoc :interface true))
@@ -116,7 +123,7 @@
                record? (-> (assoc :record true) (dissoc :final))
                ;; a PermittedSubclasses attribute (JVMS 4.7.31) is what sealed is in a class file: the forms' ^:sealed, so that
                ;; the interpreter gives Class.isSealed and getPermittedSubclasses (arbace.classes.interp/permitted, :permits)
-               (seq (attr attrs 'PermittedSubclasses)) (assoc :sealed true))
+               sealed? (assoc :sealed true))
         ;; a record's components are its fields' (the Record attribute)
         comps (when record? (mapv (fn [[_ {:keys [name desc]}]] (with-meta (symbol (t/member-name name)) {:tag (t/desc-sym desc)}))
                                   record))
@@ -135,11 +142,21 @@
                        :else (concat (when-not (or record? (= super "java/lang/Object") (nil? super))
                                        [:extends (t/class-sym super)])
                                      (when (seq interfaces) [:implements (mapv t/class-sym interfaces)])))
-                     (when-let [ps (seq (present (attr attrs 'PermittedSubclasses)))] [:permits (mapv t/class-sym ps)]))
+                     (when-let [ps (when sealed? (seq permits))] [:permits (mapv t/class-sym ps)]))
         helpers (atom {})
         members (binding [code/*super-helpers* helpers]
                   (doall (concat (map (fn [[_ f & fattrs]] (lift-field f fattrs)) fields)
                                  (keep (fn [[_ m & items]] (lift-method m items ctx)) methods))))
+        ;; the private copies invokespecial of the class's own overridable methods calls (code/own-special), whose bodies may
+        ;; need more helpers
+        copy (fn [{hn :name [n d] :copy}]
+               (let [[_ m & items] (some (fn [[_ m :as x]] (when (and (= n (:name m)) (= d (:desc m))) x)) methods)]
+                 (lift-method (assoc m :name hn :access (bit-or 0x0002 (bit-and (long (:access m)) (bit-not 0x0015)))) items ctx)))
+        _ (binding [code/*super-helpers* helpers]
+            (loop []
+              (when-let [[k h] (some (fn [[_ h :as e]] (when (and (:copy h) (not (:form h))) e)) (sort-by (comp :name val) @helpers))]
+                (let [f (copy h)] (swap! helpers assoc-in [k :form] f))
+                (recur))))
         members (concat members (map :form (sort-by :name (vals @helpers))))]
     {:info (assoc info :enum? enum?)
      :form (concat ['defclass (with-meta (t/class-sym this) meta)]

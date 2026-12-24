@@ -7,7 +7,13 @@
 #   bin/repr-jvm read FILE.class [--symbolic|--bare] [-o OUT.ae]
 #                                                   the class file's :full forms as .ae text (doc/jvm/SPEC.md §5); --symbolic its
 #                                                   symbolic forms with the producer's choices (§7), --bare without them
-#   bin/repr-jvm print FILE.ae -o OUT.class         the forms printed back to a class file (symbolic forms assembled)
+#   bin/repr-jvm print FILE.ae [--frames [-cp CP]] -o OUT.class
+#                                                   the forms printed back to a class file (symbolic forms assembled); --frames
+#                                                   makes the StackMapTable of each method that needs one and states none (a class
+#                                                   file of version 51 or later; doc/jvm/SPEC.md §7.7), the superclasses it asks for
+#                                                   from CP's directories and jars and the platform's declarations (java.base, or
+#                                                   REPR_JAVA_PLATFORM's modules); a class not found, or code no path reaches, is
+#                                                   refused by name (status 3)
 #   bin/repr-jvm unit                               repr/jvm's own tests (test/jvm/unit.ae): forms by hand for what the corpora
 #                                                   may not hold, decoded again, read back, and the fallbacks to bytes; seconds
 #   bin/repr-jvm corpus list                        every corpus of test/jvm/corpora.edn: its kind, its count recorded and on this
@@ -86,6 +92,13 @@
 #                                                   test/jvm/classfile-results.edn, classes test/jvm/divergences-classfile.edn, its
 #                                                   controls (another file's model, an instruction changed) failing.
 #                                                   WORK .tmp/repr-jvm/classfile
+#   bin/repr-jvm frames [--record] [CORPUS...]      the frames print --frames makes held to the frames class files came with
+#                                                   (test/jvm/frames.ae; doc/jvm/SPEC.md §7.7): each method's StackMapTable taken
+#                                                   out and made again, compared frame by frame (equal, or a recorded class of
+#                                                   difference) against test/jvm/frames-results.edn, the made class verified by the
+#                                                   host executable's loader, the controls (a rule of the frames broken) failing.
+#                                                   Default: the essential's pack's corpora and the crop's fixtures
+#                                                   (test/jvm/fixtures/b2j, named fixtures); under a minute. WORK .tmp/repr-jvm/frames
 #   bin/repr-jvm check FILE.class [--link] [--name NAME]
 #                                                   the class file's format checks (doc/jvm/SPEC.md §8, arbace.repr.jvm.checks):
 #                                                   ok, or the first check that fails, its error and HotSpot's message; --link
@@ -556,6 +569,25 @@ checks_corpora() {
     $record "${run[@]}"
 }
 
+frames_check() {
+  local record= ids=() rows=() tsv id kind arg pin n d w=$work/frames
+  while [ $# -gt 0 ]; do case $1 in --record) record=--record; shift ;; *) ids+=("$1"); shift ;; esac; done
+  [ ${#ids[@]} -gt 0 ] || ids=(fixtures "${pack_corpora[@]}")
+  tsv=$(corpora_tsv)
+  for n in "${ids[@]}"; do
+    if [ "$n" = fixtures ]; then
+      rm -rf "$w/fixtures"; mkdir -p "$w/fixtures"
+      arbace_tool test/jvm/fixtures_b2j.ae make "$w/fixtures" > "$w/make.log" 2>&1 || { cat "$w/make.log" >&2; fail "frames: the fixtures were not assembled"; }
+      rows+=("fixtures=$w/fixtures"); continue
+    fi
+    read -r id kind arg pin _ < <(awk -v c="$n" '$1 == c' <<< "$tsv") || fail "frames: no corpus $n in test/jvm/corpora.edn"
+    [ "$kind" != jar ] || fail "frames: $n is a jar; its class files unpacked are a directory's (test/jvm/frames.ae check)"
+    d=$(where "$id" "$kind" "$arg") || fail "frames: $n: named but absent on this host; make it: $(made_by "$n")"
+    rows+=("$n=$d")
+  done
+  arbace_tool test/jvm/frames.ae check $record "$root/test/jvm/frames-results.edn" "${rows[@]}"
+}
+
 checks_oracle() {
   local w=$work/checks-oracle j=$jdk/build/linux-$(uname -m)-server-release/images/jdk/bin out=
   [ "${1:-}" = --record ] && out=$root/test/jvm/checks-oracle.edn
@@ -625,5 +657,6 @@ case ${1:-} in
   roundtrip) shift; run_level roundtrip "$@" ;;
   symbolic) shift; run_level symbolic "$@" ;;
   classfile-check) shift; run_level classfile "$@" ;;
+  frames) shift; frames_check "$@" ;;
   *) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
 esac

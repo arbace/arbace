@@ -962,3 +962,92 @@ and `x |> f` is followed (no occurrence of the operator).
 `uids/intf_uids_test`), 0 fail, 3 class (`index_objects`: classes and objects are outside the walk, which would need Typeclass's
 Uid.mk order; `no-alias-deps/aliases`, `tool-dumpobj/test`), the 13 controls failing. The rows stay in their classes until
 D434-1 decides how a pass of this check reaches the records.
+
+## 32. As built: abbreviations expanded at their own level, and Unify caught where Ctype's callers catch it (2026-12-23, branch `oi-unify-1223`)
+
+From OCaml 5.5.0's typing/ctype.ml, typetexp.ml, typedecl.ml, typecore.ml and typeclass.ml, read site by site for their catches of
+`Unify` and `Unify_trace`:
+
+- **`expand-decl` runs at the level of the type it expands** (`Ctype.subst ~level`). An abbreviation with a constrained parameter was
+  instantiated and unified at the current level. When a class is translated its instance variables' types name the class's own
+  parameter, a generic node of its declaration: the unification lowered that node to level 0 and bound it, and the next use of the
+  class at another type failed (typing-labels/mixin2; `typer-repros/c39_expand_level`). Never in pattern mode, as Ctype's `in_subst`.
+  An unconstrained one is substituted at that level too: at the current level its new nodes over a generic argument were shared by
+  `copy-with`, a class's parameter bound once for every object, and ill-typed programs accepted (`c41_class_abbreviation`,
+  `refused/class_abbreviation*`).
+- **Two head expansions, as Ctype has**: `expand-head` never fails (`try_expand_safe`: the attempt undone, the abbreviation kept) and
+  is what the rest of the typer and the translation call; `expand-head-unif`, private to `unify`, raises. `subtype` and
+  `build-subtype` expand under `safe_abbrev`; `unify-row` puts both rows' `more` back on a failure.
+- **A refusal is a type error of its own** where typetexp, typedecl, typecore and typeclass turn `Unify` into an `Error`: a tag given
+  twice at two types, a parameter against its constraint, an alias, a declaration's constraints, a pattern's `build_as_type`, a
+  class against its abbreviation (`env/unify-else!`). Until then these programs ended by an escaped `Unify`, which reads as a crash.
+  A type constructor's parameters are always unified with its arguments (`unify_param`), so a class used in its own body at a type
+  its constraint excludes is refused; a method named twice in an object type is one field, its types unified (it was two fields:
+  `< m : int; m : int >` was refused where used, `< m : int; m : string >` accepted).
+
+`test/ocaml/typer-repros/run.bash` holds them: c39 and c40 accepted, the twelve programs of `refused/` each refused by a type error; the weekly step `ocaml-typer-repros` runs them.
+
+Not ported, each a check the original makes after a unification of its own that this typer does not do, so an ill-typed program is
+accepted: `Constraint_failed` between mutually recursive declarations (typedecl.ml:992), `Scoping_pack` (typemod.ml:3231) and the
+levels' `Escape` but a locally abstract type's (`update_level`; section 33), `Non_collapsable_conjunction` (typeclass.ml:1728), the number of a constructor's arguments
+(typetexp.ml's `Type_arity_mismatch`).
+
+## 33. As built: a functor's classes, a definition's named variables, classes against their signature, `(type a)`'s scope (2026-12-23, branch `oi-typer-1223`)
+
+From OCaml 5.5.0's typing/typetexp.ml, ctype.ml, typecore.ml, typeclass.ml, includeclass.ml, subst.ml and out_type.ml; each cure has
+its rows in `test/ocaml/typer-repros/` (c42 to c47, and thirteen programs of `refused/`), judged by `ocamlc` 5.5.0:
+
+- **A functor's class at an instance** (`Subst.rename_bound_idents`; `Ctype.nondep_class_declaration`, `nondep_type_decl`'s parameters).
+  A class contributes type items of its own to OCaml's signatures; here its object type is a declaration registered apart, which a
+  substitution left as the functor's, in terms of the parameter's types. `env/subst-items` now gives each a fresh identifier and a
+  declaration with the substitution applied (`fresh-class-types`), and typemod's `nondep` erases an anonymous argument from classes
+  and from a declaration's constrained parameters.
+- **A definition's named type variables** (typetexp.ml's `TyVarEnv`): `'a` is one variable in all the annotations of a toplevel
+  definition, at the level of its `let` (`env/*tyvars*`, `globalize!`, `force!`), and of a class at the class's level, instead of one
+  for each annotation; `transl_simple_type_delayed` is `delayed-type`, `transl_simple_type` is `simple-type`. A structure's item inside
+  an expression has a scope of its own (`with_local_scope`), a value or an expression of it none of the names around it (`reset`).
+- **Classes against their specification** (`Includeclass`, `Ctype.match_class_declarations`): the shapes (`match_class_sig_shape`), then
+  parameters, methods and instance variables equal, then the arguments more general. `eqtype` is here "each as general as the other".
+  Only the names were compared before. A class serves a specified class type or type of its name. The variables of a method's type in a
+  class type that are not the class's are universal (`transl_simple_type_univars`).
+- **A value's rows against its specification** (`moregen_row`): a tag the specification has not, an undecided tag decided or an open row
+  closed is refused (`more-general?`).
+- **`(type a)` does not leave its scope** (`Typecore.type_newtype`, `update_level`'s `Escape`): the identifier carries its scope;
+  lowered below it, the type is expanded when an equation or an abbreviation allows, else the unification fails.
+- **A recursive alias in a declaration** (`type t = < m : 'a > as 'a`) was typed; the printing of its signature had no end.
+  `Out_type.mark_loops` is applied to a declaration's types too.
+
+Named limits, each a wrong program accepted that `ocamlc` refuses, found beside these and not ported:
+
+- an equation's type that leaves its case (`This instance of int is ambiguous`): `update_level`'s `get_scope` of a node;
+- `(module M) = m` where m's package type has variables (`The type of this packed module contains variables`, typemod.ml);
+- a class or class type with a variable it does not bind (`Some type variables are unbound`, typeclass.ml's `closed_class`), and a type
+  declaration with a row it does not bind (typedecl.ml's `Unbound_type_var`);
+- a class whose weak variables cannot be generalized (`Non_generalizable_class`, typeclass.ml), a type declaration's constraints against its
+  specification's (`Includecore.type_declarations`: only its name is compared), and an irregular recursive abbreviation (typedecl.ml's
+  `check_regularity`);
+- a method's body less general than its polymorphic annotation (typecore.ml's `check_univars`), and a universal row extended
+  (`make_fixed_univars`).
+
+## 34. As built: a class whose parameter is its own type; `'_a` in a program (2026-12-23, branch `oi-self-1223`)
+
+`class ['self] it = object (self : 'self) method go = 1 end  let x = new it`, the shape ppx visitors writes, has the type `'a it as 'a`:
+its argument is itself. The typer had no end on it (a stack overflow), before section 33 too. From ctype.ml, for such a type alone
+(`types/self-applied?`; every other expansion is as before):
+
+- `subst` memorizes an expansion's body before the parameters are unified with the arguments: the same abbreviation met inside is the
+  body (`*expanding*`); and `copy` makes the instance's own nodes of it links to the body (`own-nodes`);
+- the expansion is one node for the same arguments (`self-memo`), restored when an attempt is backtracked;
+- `unify3` links two types before their arguments: a pair met again inside its own is taken as equal (`unifying`); `update_level` sets
+  a node's level before its arguments' (these two for every type).
+
+A type variable whose name begins with `_`, a weak one's in the printed types, is refused where a program names it (`check_tyvar_name`):
+in a type, an alias, a parameter of a type, an extension, a class or a class type, and by `type _a.`, which makes the name a variable's.
+Quantified and not used (`'_a. int`), or a newtype's in `(type _a)`, it is accepted, as by `ocamlc`.
+
+Rows: `typer-repros/c48_self_parameter`, `c49_tyvar_names`, `refused/self_parameter`, `refused/tyvar_name*`.
+
+Named limits: a type is accepted but printed with one expansion more or less than `ocamlc -i` (`('a it as 'a) it` for `'a it as 'a`,
+`< k : 'a > as 'a` for `'a jt as 'a`); a recursive class type with a constrained parameter (`class type ['a] node = object constraint
+'a = < key : int; .. > method next : 'a node option ... end`) is still refused, or has no end, when an object is coerced to it, or a
+`['self]` class names it, as before.

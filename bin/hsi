@@ -68,7 +68,8 @@
 #   bin/hsi runtime print|read|check
 #                                  hsi's runtime as Go forms, mode :full (HES38): print, its Go into .tmp/hsi/runtime (hs,
 #                                  hs/cmd/hsi, libm) to edit; read, that Go read back by repr/go's native reader into the
-#                                  tree; check, the committed forms printed and read again equal to themselves
+#                                  tree; check, the committed forms printed and read again equal to themselves, byte for byte
+#                                  (a hand-written ;; comment the print drops fails it: its control plants one)
 #   bin/hsi run FILE.hs [ARG...]   FILE compiled to STG at -O0 by the helper and run on hsi (HE4a), the libraries
 #                                  from their images (HE4d: hsi image, made when stale into HSI_IMAGE, default
 #                                  .tmp/hsi/image; none: the forms read every run), under the memory cap
@@ -80,6 +81,9 @@
 #                                  --only @FILE: a list of ids (test/haskell/hsi/essential.txt, GT8); --record writes
 #                                  test/haskell/check-hsi.edn; --aot --opt O1 (HES74 (c)): the compiled level on -O1 dumps
 #                                  against GHC's -O1 runs (record-ref --opt O1: test/haskell/ref-ghc914-O1.edn)
+#   bin/hsi prim [--aot] [--control]   hs-prim-1223: the primops' six programs of test/haskell/prim/ (their STG at -O0 and -O1) on
+#                                  hsi against GHC's runs, each line equal or within what the primop leaves open (bin/lib/hsi/prim,
+#                                  doc/haskell/STG-SPEC.md section 13); --aot: the -O1 STG compiled; --control: controls.tsv's lines must fail
 #   bin/hsi check --front native [...]   HFS-I1 (a): the programs the native front end compiles run from its STG (over the pack
 #                                  haskell-ifaces-ghc-9.14.1), the others from haskell-stg-progs, each result naming its :stg; work
 #                                  .tmp/hsi/check-native, --record test/haskell/check-hsi-native.edn; --record-ifaces (GHC, by hand)
@@ -654,11 +658,11 @@ runtime_print() {
 }
 
 # runtime_read SRC OUT: the module SRC's runtime packages read by repr/go's native reader (mode :full) into OUT, laid
-# out as the tree holds them
+# out as the tree holds them, with their _test files (hs/span_test.go, mem-w-1223's control)
 runtime_read() {
   local src=$1 out=$2 h; h=$(arbace_exe)
   rm -rf "$out" "$out.raw"
-  (cd "$src" && ARBACE_HOST_EXE=$h GOMAXPROCS=4 REPR_GO_JOBS=4 "$root/bin/repr-go" read --full --goos linux --goarch amd64 \
+  (cd "$src" && ARBACE_HOST_EXE=$h GOMAXPROCS=4 REPR_GO_JOBS=4 "$root/bin/repr-go" read --full --tests --goos linux --goarch amd64 \
      --out "$out.raw" ./hs ./hs/cmd/hsi ./libm) > "$out.log" 2>&1 \
     || { cat "$out.log" >&2; die "runtime: the runtime's Go does not read (log $out.log)"; }
   mkdir -p "$out/go/arbace" "$out/test/haskell/hsi/cmd"
@@ -693,7 +697,14 @@ runtime_cmd() {
         diff -r "$root/$f" "$t/forms/$f" > "$t/$(basename "$f").diff" 2>&1 || { echo "hsi runtime: $f differs ($t/$(basename "$f").diff)"; bad=1; }
       done
       [ $bad = 0 ] || die "runtime check: the committed forms are not a read of their own print"
-      echo "hsi runtime: go/arbace/hs, go/arbace/libm and the driver printed and read again: the same forms" ;;
+      echo "hsi runtime: go/arbace/hs, go/arbace/libm and the driver printed and read again: the same forms"
+      # the control (mem-w-1223's follow-up): a hand-written ;; comment the print drops, planted in a copy of fdwait.ae (the
+      # file that had one), must be caught by the same comparison; a comment the print keeps is a Go comment of the text
+      mkdir -p "$t/control"; cp "$root/go/arbace/hs/fdwait.ae" "$t/control/fdwait.ae"
+      printf ';; planted: a comment no print keeps\n' >> "$t/control/fdwait.ae"
+      ! diff -q "$t/control/fdwait.ae" "$t/forms/go/arbace/hs/fdwait.ae" >/dev/null \
+        || die "runtime check: control: a planted ;; comment in fdwait.ae was not caught"
+      echo "hsi runtime: control: a planted ;; comment in fdwait.ae is caught" ;;
     *) die "usage: bin/hsi runtime print|read|check" ;;
   esac
 }
@@ -905,6 +916,7 @@ case $cmd in
     out=$1; shift; case $out in /*) ;; *) out=$here/$out ;; esac
     cd "$here" && ARBACE_PATH=$root "$(arbace_exe)" -m arbace.repr.haskell.cmm read "$out" "$root/test/haskell/eval/cmm" "$@" ;;
   check) exec "$root/bin/lib/hsi/check" "$@" ;;
+  prim) exec "$root/bin/lib/hsi/prim" "$@" ;;
   own-verdicts) exec "$root/bin/lib/hsi/own-verdicts" "$@" ;;
   boot) exec "$root/bin/lib/hsi/boot" "$@" ;;
   golden) ARBACE_PATH=$root exec "$(arbace_exe)" "$root/test/haskell/eval/review.ae" "$root" "$@" ;;

@@ -39,6 +39,33 @@
 //	                                    duo's and fallback-js
 //	boundrun trio-dump CORE SCMOUT JSOUT
 //	                                    its Scheme side dumped, as dump-side, and its JavaScript side's IR (jsi lower's print)
+//	boundrun quartet CORE MODE [--facts FILE] [--controls]
+//	                                    the program test/core/bound/quartet.core (doc/core/SPEC.md §36.16): trio's worlds and
+//	                                    Python's, on one interpreter of pyi's machine (quartet.go); MODE core (its lowered unit
+//	                                    on corepy's evaluator) or composed (pyi's loop); the controls trio's, fallback-py and
+//	                                    py-recursion
+//	boundrun quartet-dump CORE SCMOUT JSOUT
+//	                                    trio-dump's of quartet
+//	boundrun quintet CORE MODE --libs DIR --image DIR [--facts FILE] [--controls]
+//	                                    the program test/core/bound/quintet.core (doc/core/SPEC.md §36.25): quartet's worlds and
+//	                                    Haskell's, hsi's machine over the library's STG (--libs: the pack haskell-stg-libs, a
+//	                                    directory a package; --image: their images, bin/hsi's) (quintet.go); MODE core (its lowered
+//	                                    units on the evaluators, Haskell's on corehs's) or composed; compiled, in bound-build --compiled's
+//	                                    executable, its sides' packages (Haskell's modules managedc.haskell's, §36.34)
+//	boundrun quintet-dump CORE SCMOUT JSOUT
+//	                                    trio-dump's of quintet
+//	boundrun quintet-aot CORE --libs DIR OUT
+//	                                    hsi's generator (hs.GenAOT) over quintet's Haskell side's modules into OUT, a directory a
+//	                                    module: the shapes bound-build --compiled registers its compiled closures at (§36.34)
+//	boundrun bdiff NAME CORE MODE [--facts FILE] [--libs DIR]
+//	                                    a program of bin/core-kernel bound-diff's (doc/core/SPEC.md §53), quartet's worlds over the
+//	                                    unit NAME its batch's build registers (bdiff.go, its glue bdiff_units.go); MODE core,
+//	                                    composed, or compiled with the sides the batch compiled; a program with a Haskell world
+//	                                    (bound-diff --hs, §53.7) as quintet runs, over the library's STG DIR, core or composed
+//	boundrun bdiff-dump CORE SCMOUT JSOUT
+//	                                    quartet-dump's of a bound-diff program, its imports from Scheme stood in for by primitives
+//	boundrun read-control [--broken-reference] FILE...
+//	                                    each text read by the five worlds linked here, held to coreread's reading (readcontrol.go)
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -51,6 +78,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -59,10 +87,16 @@ import (
 	"arbace/clib/bzip2"
 	"arbace/corebound"
 	"arbace/coremanaged"
+	"arbace/coreunits"
 	"arbace/scm"
 )
 
 func main() {
+	// Go's stack limit raised to Go's own ceiling (the review of cr12-depth-1222, finding 1; doc/core/BACKEND-PILOT.md §33): the
+	// default, 1,000,000,000 bytes, lets a goroutine's stack reach only 512 MiB, since a stack doubles and 1 GiB is over it, and the
+	// calls that run on Go's stack (corebound's evaluator of a C side, as flatrun's) need up to about
+	// 1.8 KB a frame to coreflat.MaxDepth (1<<18). The runtime's ceiling is twice the default (maxstackceiling), so 1 GiB is usable.
+	debug.SetMaxStack(2000000000)
 	if len(os.Args) < 3 {
 		fmt.Fprintln(os.Stderr, "boundrun bzip2 CORE SAMPLES [VIA] | mixed CORE VIA [--controls]")
 		os.Exit(2)
@@ -96,7 +130,7 @@ func main() {
 				facts = os.Args[i]
 			}
 		}
-		os.Exit(runDuo(os.Args[2], os.Args[3], facts, controls))
+		os.Exit(runProgram("duo", os.Args[2], os.Args[3], facts, controls, runDuo))
 	case "trio":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun trio CORE MODE [--facts FILE] [--controls]")
@@ -112,13 +146,71 @@ func main() {
 				facts = os.Args[i]
 			}
 		}
-		os.Exit(runTrio(os.Args[2], os.Args[3], facts, controls))
+		os.Exit(runProgram("trio", os.Args[2], os.Args[3], facts, controls, runTrio))
 	case "trio-dump":
 		if len(os.Args) < 5 {
 			fmt.Fprintln(os.Stderr, "boundrun trio-dump CORE SCMOUT JSOUT")
 			os.Exit(2)
 		}
 		ok = dumpTrio(os.Args[2], os.Args[3], os.Args[4])
+	case "quartet":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun quartet CORE MODE [--facts FILE] [--controls]")
+			os.Exit(2)
+		}
+		facts, controls := "", false
+		for i := 4; i < len(os.Args); i++ {
+			switch {
+			case os.Args[i] == "--controls":
+				controls = true
+			case os.Args[i] == "--facts" && i+1 < len(os.Args):
+				i++
+				facts = os.Args[i]
+			}
+		}
+		os.Exit(runProgram("quartet", os.Args[2], os.Args[3], facts, controls, runQuartet))
+	case "quartet-dump":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "boundrun quartet-dump CORE SCMOUT JSOUT")
+			os.Exit(2)
+		}
+		ok = dumpQuartet(os.Args[2], os.Args[3], os.Args[4])
+	case "quintet":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun quintet CORE MODE --libs DIR --image DIR [--facts FILE] [--controls]")
+			os.Exit(2)
+		}
+		var o quintetRun
+		for i := 4; i < len(os.Args); i++ {
+			at := map[string]*string{"--libs": &o.libs, "--image": &o.image, "--facts": &o.facts}[os.Args[i]]
+			switch {
+			case os.Args[i] == "--controls":
+				o.controls = true
+			case at != nil && i+1 < len(os.Args):
+				i++
+				*at = os.Args[i]
+			default:
+				fmt.Fprintln(os.Stderr, "boundrun quintet: no option", os.Args[i])
+				os.Exit(2)
+			}
+		}
+		// the mode compiled (bound-build --compiled's executable) as the others': the sides' packages, Haskell's among them (§36.34)
+		os.Exit(runProgram("quintet", os.Args[2], os.Args[3], o.facts, o.controls, func(path, mode, facts string, controls bool) int {
+			o.facts, o.controls = facts, controls
+			return runQuintet(path, mode, o)
+		}))
+	case "quintet-aot":
+		if len(os.Args) < 6 || os.Args[3] != "--libs" {
+			fmt.Fprintln(os.Stderr, "boundrun quintet-aot CORE --libs DIR OUT")
+			os.Exit(2)
+		}
+		ok = aotQuintet(os.Args[2], os.Args[4], os.Args[5])
+	case "quintet-dump":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "boundrun quintet-dump CORE SCMOUT JSOUT")
+			os.Exit(2)
+		}
+		ok = dumpQuintet(os.Args[2], os.Args[3], os.Args[4])
 	case "duo-dump":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun duo-dump CORE OUT")
@@ -144,12 +236,38 @@ func main() {
 			}
 		}
 		os.Exit(runCross(os.Args[2], os.Args[3], facts, controls))
+	case "read-control":
+		os.Exit(readControl(os.Args[2:]))
 	case "expect":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun expect FILE DIR")
 			os.Exit(2)
 		}
 		ok = writeExpect(os.Args[2], os.Args[3])
+	case "bdiff":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "boundrun bdiff NAME CORE MODE [--facts FILE] [--libs DIR]")
+			os.Exit(2)
+		}
+		facts, libs := "", ""
+		for i := 5; i+1 < len(os.Args); i += 2 {
+			switch os.Args[i] {
+			case "--facts":
+				facts = os.Args[i+1]
+			case "--libs":
+				libs = os.Args[i+1]
+			default:
+				fmt.Fprintln(os.Stderr, "boundrun bdiff: no option", os.Args[i])
+				os.Exit(2)
+			}
+		}
+		os.Exit(runBdiff(os.Args[2], os.Args[3], os.Args[4], facts, libs))
+	case "bdiff-dump":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "boundrun bdiff-dump CORE SCMOUT JSOUT")
+			os.Exit(2)
+		}
+		ok = dumpBdiff(os.Args[2], os.Args[3], os.Args[4])
 	case "dump-side":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun dump-side CORE OUT")
@@ -636,7 +754,7 @@ func runMixed(path, via string, controls bool) bool {
 		fmt.Fprintln(os.Stderr, "boundrun: no world", via)
 		return false
 	}
-	mx := corebound.NewMixed(w)
+	mx := coreunits.NewMixed(w)
 	m := scm.NewM()
 	// the export: C's scm_apply1 answered by the Scheme procedure its borrow handle holds
 	mx.X_scm_apply1(func(args []any) any { return m.Call(args[0], args[1]) })
@@ -763,7 +881,7 @@ func rootOf(path string) string {
 // it runs on the machine that calls it), drop_acc, and each export answered by the Scheme procedure of its name. A boundary's
 // trap reaching Scheme is a condition raised where the import was called, the machine's run as it was there (CR8-M4).
 type glue struct {
-	x       *corebound.Cross
+	x       *coreunits.Cross
 	m       *scm.M
 	reentry bool // the re-entry refusal (CR8-M2) asked of the runtime (Entry.Reenter); off: CORE_BOUND_CONTROL=pass-reentry
 	crash   bool // CORE_BOUND_CONTROL=crash-escape: the managed world fails as an escape leaves an export's procedure
@@ -907,7 +1025,7 @@ func dumpSide(path, out string) bool {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return false
 	}
-	x := corebound.NewCross(w)
+	x := coreunits.NewCross(w)
 	g := &glue{x: x, reentry: true}
 	g.install(x.Imports(), x.Sig)
 	return writeDump(text, root, out)
@@ -955,7 +1073,7 @@ func runCross(path, mode, facts string, controls bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	x := corebound.NewCross(w)
+	x := coreunits.NewCross(w)
 	// a refusal turned off, for its negative control: the recognizers the generated constructor set, changed here
 	switch ctl {
 	case "pass-escape":
@@ -1018,6 +1136,38 @@ func runCross(path, mode, facts string, controls bool) int {
 // runSide runs the program's Scheme side: its lowered unit on CR7's evaluator (coreScheme), else its forms on si's evaluator,
 // each counted in siForms; the program's status (70: the driver's own failure, 72: CR7's trap).
 func runSide(text, root string, coreScheme bool, siForms *int) int {
+	leftElsewhere("scheme", coreScheme && schemeCompiled() != nil)
+	if run := schemeCompiled(); coreScheme && run != nil {
+		// its compiled package on si's machine, as the compiled program's main runs it (doc/core/SPEC.md §36.22)
+		scm.CommandLine = []string{"cross"}
+		scm.GCTune()
+		m := scm.NewM()
+		return func() (st int) {
+			defer func() {
+				if r := recover(); r != nil {
+					if t, isTrap := r.(*coremanaged.Trap); isTrap {
+						scm.FlushAll()
+						fmt.Fprintf(os.Stderr, "boundrun: trap: %s\n", t.Msg)
+						st = 72
+						return
+					}
+					panic(r)
+				}
+			}()
+			st = scm.Report(func() { run(m) })
+			if os.Getenv("CORE_BOUND_CONTROL") == "main-twice" {
+				// the review's F7: the side's package runs once; its Main called again, on another machine, is refused by name
+				func() {
+					defer func() { fmt.Fprintf(os.Stderr, "boundrun: main-twice: %v\n", recover()) }()
+					run(scm.NewM())
+				}()
+			}
+			if scm.AtExit != nil {
+				scm.AtExit()
+			}
+			return st
+		}()
+	}
 	if coreScheme {
 		su := unitOf(text, ":scheme")
 		if su == "" {
@@ -1059,7 +1209,7 @@ func runSide(text, root string, coreScheme bool, siForms *int) int {
 	})
 }
 
-func crossControls(x *corebound.Cross, b *corebound.Boundary) bool {
+func crossControls(x *coreunits.Cross, b *corebound.Boundary) bool {
 	ok := true
 	// a handle crossing the wrong way: a Scheme procedure's borrow, sent back by C as an acc's address
 	ok = control("wrong-way", "as a borrow of acc: no live own handle of acc holds it", func() {

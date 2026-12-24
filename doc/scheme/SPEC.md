@@ -273,9 +273,14 @@ message to fall in the same class as the reader's error; the data before the err
 and offsets of an error are informational (Chez reports positions its own way).
 
 One refusal is Arbace's own, with no class of Chez's (queue 829, after-tag 39; doc/VENDOR-NOTES.md, hand change 40): a datum
-nested deeper than `arbace.repr.scheme.read/max-nest` (10,000 data being read around it) is refused with the class
+nested deeper than `arbace.repr.scheme.read/max-nest` (2,000 data being read around it) is refused with the class
 `:nest-limit`, where the compiled reader recursed until Go's fatal stack overflow (a list about 92,000 deep on stage 0; Chez reads
-it). The deepest text of the corpora nests 49 deep; no record holds the class.
+it). The deepest text of the corpora nests 49 deep; no record holds the class. The bound was 10,000 until leftovers-1222 row 25:
+where stage 0 evaluates the reader's source (a source newer than the seed's), the evaluator's depth (`Evaluator/MAX_DEPTH`, 10,000
+calls, three a level) ended a list of 3,330 from `bin/repr-scheme read` with a StackOverflowError, not `:nest-limit`. **Decision
+(built as recommended, not ruled):** 2,000, a third of that depth left to the callers; the alternative, an explicit stack in
+`read-datum`, `read-datum*` and `read-seq`, keeps 10,000 at the cost of rewriting the reader's recursion. `repr-scheme check`'s
+nest-test reads a list `max-nest` deep and refuses one level more, on whichever reader runs it.
 
 ## 9. The oracle and the check
 
@@ -392,3 +397,255 @@ values on 2,008 sampled angles. A case where repr/scheme's reader reads otherwis
 (`:reader-class`). `bin/repr-scheme check` runs `choices-test` over them, and `report-check` compares the choices' cases
 among the probes and files with Chez's dumps (they agree: the probes' polar numbers are `1@2`'s, `#i0@2`'s and
 `1@1e500`'s, Racket's `base.sls` has `1.1@2.2`).
+
+## 13. (chezscheme)'s printer parameters
+
+si's printer (go/arbace/scm's `WriteValue`) reads none of Chez's printer limits. `print-radix`, `print-length`, `print-level` and
+`print-vector-length` take Chez's values (a radix 2 to 36; `#f` or a count; any value, kept as a boolean), and a print they would
+change is refused by name, an `&assertion` whose who is the limit and whose message is "si's printer does not carry this limit":
+a list, vector or bytevector longer than `print-length`; one nested deeper than `print-level` (the outermost at depth 1; an empty
+vector or bytevector there is printed, as Chez prints it); any vector or bytevector under `print-vector-length` (Chez writes
+`#2vu8(1)` for `(bytevector 1 1)`). These three are `write`'s alone: `display` (and `~a`) prints in full under them, as Chez's
+does (main's reading against the pinned Chez, F1, F2). Under `print-radix`, an exact
+number written (displayed: one whose digits differ), a bytevector with such a byte, and any inexact number. A box's content is
+checked one level down, and a sublist shared by two places is checked at each (crops-silent-1223 and its review's T3 and T4).
+The check is the runtime's: (rnrs)'s `write`, `display` and `put-datum`, and so `format`, `printf`,
+`fprintf` and `pretty-print`, call (chezscheme)'s `check-print` before they print once one of the four parameters has been given
+a value other than its default (`$print-check!`, a primitive of `(psyntax system $all)`); a program that never sets one prints at
+no cost (400,000 interpreted calls of `write` and `display`: 66 ms; once a limit has been set, each print looks the four up,
+about 2 µs a call), and (chezscheme) exports (rnrs)'s own printers, so the two libraries' printers import side by side (the
+review's T1 and T2).
+
+Named limits, not refused: `print-gensym` and `print-brackets` are parameters si's printer does not read (a gensym is written
+with its unique name, `pretty-print` writes parentheses); R7RS's printers ((scheme write)'s `write`, `display`, `write-shared`,
+`write-simple`) do not call the check; a box is printed as si's record of it, not Chez's `#&`; a record's fields are not
+walked. Rows: `si/print-limits` (each limit, Chez's answer beside each line) and `si/chez-rnrs-printers` (the T1 imports).
+
+## 14. Immutable objects, fxvectors and flvectors (crops-silent-3, scheme-display-1223)
+
+Chez's answers, the facts si follows. Their sources: Chez 10.3.0's mats (`5_1.ms`, `5_4.ms`, `5_5.ms`, `5_6.ms`, `6.ms`, `misc.ms`
+of the corpus `chez-mats`), and main's run of Chez 10.3.0 at its pin (`tools/schemedump/chez-apks.sha256`) on amd64, 2026-12-23,
+`--script` and `--program`:
+
+- Mutable: a string literal (`(string-set! "abc" 0 #\x)` gives `"xbc"`; `string-fill!` gives `"zzz"`), a vector literal
+  (`#(9 2)`), a bytevector literal (`#vu8(9 2)`), a quoted list (`set-car!` gives `(9 2)`), `number->string`'s result (`"x2"`),
+  `string-append`'s (`mutable-string?` is `#t` of `(string-append)` and `(string-append "" "")`). A literal is one object:
+  after `(define (lit) "abc")` and `(string-set! (lit) 0 #\z)`, the next `(lit)` is `"zbc"`.
+- Immutable: `symbol->string`'s result, one object from call to call (`eq?` is `#t`; `mutable-string?` is `#f`), and the results
+  of `string->immutable-string`, `string-append-immutable`, `vector->immutable-vector`, `immutable-vector` and its kin, and
+  `bytevector->immutable-bytevector`. Their mutation raises `Exception in string-set!: "abc" is not a mutable string`
+  (`string-fill!`, `string-truncate!` the same, each with its own name; `vector-set!`: `#(1 2) is not a mutable vector`).
+- fxvector is a type of its own: `(fxvector? (vector 1 2))` and `(vector? (fxvector 1 2))` are `#f`, and it is neither a
+  flvector nor a bytevector (`5_1.ms`); it is never immutable (`misc.ms`'s `fasl-immutable`); the empty one is one object
+  (`(eq? (fxvector) '#vfx())`, `5_6.ms`); it is written `#vfx(9 2)` (`6.ms`; with `print-vector-length` on, `#8vfx(...)` drops a
+  repeated tail), and a literal one may be set. In `--program` (R6RS) mode the reader refuses `#vfx(` with `#vfx(...) fxvector
+  syntax is not allowed in #!r6rs mode`.
+
+As built. The runtime marks an immutable string, vector or bytevector (`RO`; `$immutable!` and `$immutable?`, primitives of
+`(psyntax system $all)` that (chezscheme)'s makers and predicates use), and every mutator checks the mark with Chez's message and
+its own name: `string-set!`, `string-fill!`, `string-truncate!` (now in place, the runtime's), `substring-fill!`, `string-copy!`'s
+destination, `vector-set!`, `vector-fill!`, `vector-sort!`, the bytevector setters, `bytevector-copy!` and
+`bytevector-fill!` (`get-string-n!`, `get-bytevector-n!` and `vector-copy!` checked it too until immut-table, below). `symbol->string` makes the symbol's string once. Literals stay mutable, one object,
+interpreted and compiled. An fxvector is the runtime's `Fxvector` (fixnums): `fxvector?`, `fxvector`, `make-fxvector`,
+`fxvector-length`, `-ref`, `-set!`, `->list`, `list->fxvector`, `fxvector-copy` and `fxvector-fill!` are primitives, and
+`fxvector-copy!` and `$fxvector-ref-check?` (chezscheme)'s over them; `equal?` compares two element by element; the printer
+writes `#vfx(`; the reader reads `#vfx(` and `#Nvfx(` into one in Chez's lexical mode (`SI_CHEZ_LEXICAL`, the mats) and in
+`ReadAOT` (a compiled unit's constant), and refuses it elsewhere with Chez's `#!r6rs` message; psyntax takes one as
+self-evaluating (a patch of the expander, `scheme/psyntax/patches.edn`, psyntax rebooted). Rows: `si/chez-immutable` and
+`si/chez-fxvector` (interpreted and compiled), the reader's and printer's unit tests; the mats `5_1`, `5_4`, `5_5`, `5_6`, `6`,
+`misc` and `primvars` go from 130 passing mats of 262 to 144 (failing: 53 to 39), with 32 failing clauses gone and none new.
+
+Built as recommended, not ruled by the user: the fxvector procedures' errors take si's shapes (`fxvector-ref: #(1) is not an
+fxvector`, `fxvector: a is not a fixnum`), not probed on Chez; the refusal of `#vfx(` outside Chez's lexical mode covers
+R7RS's mode and string ports too, where Chez, reading a port in its own mode, takes it.
+
+Named limits: flvector was still a vector here (a type of its own since scheme-display-1223, below); the printer limits (section 13) did not
+walk an fxvector (since scheme-display-1223 they refuse one, below); a conversion of an immutable vector
+(`immutable-vector-copy`, `immutable-vector-append`) copies it where Chez returns it; an immutable string or bytevector
+compiled as a constant reads back mutable (`ReadAOT`); the class `:mats-chez-immutable-typed` holds what remains of the mats.
+
+The review of crops-silent-3 (S1 to S4), built as recommended, not ruled by the user, from 5_6.ms, bytevector.ms and 6.ms's
+mats: `vector->immutable-vector` of an empty mutable vector returns the empty immutable one and leaves its argument (and the
+empty literal `'#()`) mutable, where it marked the argument itself; `vector-copy!` refused an immutable destination (wrong:
+Chez writes into it, immut-table below); `vector-set-fixnum!`, `vector-cas!` and the 24- to 56-bit bytevector
+setters refuse an immutable object with Chez's `~s is not a mutable vector` (bytevector) under their own names (`vector-cas!`'s
+message was not a format string); the reader's `#vfx(`, `#vfl(`, `#Nvu8(` and `#N(` errors are Chez's words, `non-fixnum found
+in fxvector`, `non-flonum found in flvector`, `too many fxvector elements supplied` (flvector, bytevector, vector), each
+element's type checked before the count (6.ms:1916-1926, 1953). Rows: `si/chez-mutators` (interpreted and compiled) and
+TestReadChezLexical. The mats record (`bin/si mats` of `5_1`, `5_4`, `5_5`, `5_6`, `6`, `misc`, `primvars`, `bytevector`, `5_7`
+and `3`, one run) leaves out a gensym's counter (`#{x g8583}` is recorded `#{x g*}`: the counter moves with every change to how
+many gensyms are made before; `regress-test`'s row). Over the seven files the mats go from 130 passing of 262 to 146 (failing:
+53 to 37) across crops-silent-3 and its review; over the ten, from 208 of 370 to 226 (failing: 59 to 41). The class
+`:mats-chez-immutable-typed` holds 24 items, named in its why. The earlier sentence's 144 and 39 were the seven files before
+the review, with bytevector.ms and 5_7.ms (which crops-silent-3 moved, 34 clauses) left unrecorded.
+
+immut-table (built as recommended, not ruled by the user, 2026-12-23: si follows Chez, silent writes included). `si/immut-table`
+(`test/scheme/si/programs/immut-table.sps`) calls every mutator of Chez's strings, vectors and bytevectors on a fresh immutable
+object, with n = 0 and a wrong index too, and prints what each did and the object after; its golden is Chez 10.3.0's run of the
+same file at its pin (main, `--program`, queue 72fb4a4db7), never si's. Chez refuses under the mutator's own name everywhere
+but in five procedures, which write into the immutable object silently, as Chez's own behaviour: `vector-copy!` (n = 0 included;
+its range still checked first, `index 9 + count 1 is beyond the end of #(3 1 2)`), `get-string-n!`, `get-string-some!`,
+`get-bytevector-n!` and `get-bytevector-some!`. `vector-set-fixnum!` asks for the fixnum before the mutability (`a is not a
+fixnum`); `vector-sort!` refuses an immutable vector of one element and of none, and `vector-fill!` the empty immutable one.
+As built: `vector-copy!`'s copy is the runtime's `$vector-copy-into!` (which never asks for the mark), `get-string-n!` and
+`get-bytevector-n!` no longer check it, `get-string-some!` and `get-bytevector-some!` are new, (chezscheme)'s over the `-n!`
+ones (built as recommended, not ruled by the user: on si's string and bytevector ports they read the same), and
+`bytevector-truncate!` is new, in place, refusing an immutable bytevector, n = 0 returning the empty bytevector and leaving its
+argument (bytevector.ms's `bytevector-truncate!` 16, Chez's); `format-condition?` is new, true of a condition whose message
+holds a format directive (built as recommended, not ruled by the user). Chez's optimizer may make one object of
+`(vector->immutable-vector (vector 3 1 2))`, and a silent `vector-copy!` then changes every later use; si makes a fresh one each
+time (the table computes the vector's last element at run time, so that Chez's run has no such sharing either). The row's calls
+hold no quote: `display` abbreviates quote forms in Chez (`'a`), and si's did not yet (a separate finding; it does since scheme-display-1223). `si/chez-mutators`'s
+golden is now Chez's run of it (it had been si's, against the rule). The mats of `5_6`, `5_7`, `6`, `bytevector`, `io`, `misc`,
+`primvars` and `unix` recorded again: `bytevector.ms` 65 to 67 passing (`bytevector-truncate!` runs), `5_6.ms` 32 to 31 (its
+`vector-sort!` 16, the timing clause of `:mats-timing`, over its 20 s at the host's load of 10 to 12).
+
+scheme-display-1223, built as recommended, not ruled by the user; each golden Chez 10.3.0's run at its pin (main, `--program`):
+
+- `display-condition` (CSUG 12.1) writes a condition as Chez's REPL reports it, `Exception in WHO: MESSAGE` (the runtime's
+  `$condition-text`, the top level's report). A reader error's message is Chez's `~? at char ~a of ~s`; the runtime's format had
+  no `~?` then (a named limit), and has since scheme-format-1223 (`~?` and `~@?`, unit row TestFormatIndirect): `unexpected close
+  parenthesis at char 0 of #<input port string>` from a port since scheme-format-1223 (below). The mats' items hold the message
+  unformatted, as `condition-message` gives it.
+- `display` and `format`'s `~a` abbreviate a proper list of exactly two elements whose first is `quote`, `quasiquote`, `unquote`,
+  `unquote-splicing`, `syntax`, `quasisyntax`, `unsyntax` or `unsyntax-splicing` (`'a`, `` `a ``, `,a`, `,@a`, `#'a`, `` #`a ``,
+  `#,a`, `#,@a`), at every depth, in lists and vectors; `(quote)`, `(quote a b)` and `(quote . a)` stay long; `write` and `~s`
+  never abbreviate (no parameter rules it: `print-abbreviate-quote` is not bound in Chez). Row `si/display-probe`.
+- The copies' words, as Chez's: a start `invalid start value ~s`, a count `invalid count ~s`, a range `index ~s + count ~s is
+  beyond the end of ~s` (the source's first), a type `~s is not an vector` (Chez's own spelling), `an fxvector`, `an flvector`:
+  `vector-copy!`, `fxvector-copy!`, `flvector-copy!` and `string-copy!`'s (`bytevector-copy!`'s were Chez's already). Row
+  `si/range-words`, which writes each error with `display-condition`.
+- flvector is a type of its own, the runtime's `Flvector` (flonums, always mutable): `flvector?` is false of a vector and
+  `vector?` of an flvector; the empty one is one object (`flvector`, `make-flvector 0`, `flvector-copy`); `eqv?` is identity,
+  `equal?` element by element as `eqv?` (`+nan.0` equal to itself, `0.0` not to `-0.0`); written `#vfl(1.0 2.0)` by `write`,
+  `display` and `~a`; read from `#vfl(` and `#Nvfl(` in Chez's lexical mode (and `ReadAOT`), into an flvector; self-evaluating
+  (the expander's patch); every procedure's errors in Chez's words: `~s is not an flvector` (`flvector-fill!`: `a flvector`, Chez's),
+  `~s is not a flonum`, `~s is not a valid flvector length`, `~s is not a valid index for ~s`; the vector procedures refuse an
+  flvector (`#vfl(1.0) is not a vector`). `make-flvector` without a fill gives 0.0s, which Chez leaves unspecified (the row
+  asks only the type and length). Row `si/flvector-type` (Chez's `flvector-probe.sps` less seven lines, below).
+- Named limits. Chez's `read` takes its own lexical syntax on any port, even in an R6RS program; si takes it only in Chez's
+  lexical mode, and elsewhere refuses `#vfl(` by its name, `#vfl(...) flvector syntax is not allowed in #!r6rs mode`, as
+  `#vfx(` (TestReadChezLexical's row; a program row would need a golden from si, never Chez's). Under
+  `print-vector-length` Chez writes `#3vfl(1.0)`; si's printer refuses an fxvector or flvector by the limit's name, as a vector
+  and a bytevector (section 13's rule), and carrying the limit is later work.
+
+`utf8->string` (scheme-display-1223): a byte F5 to FF leads no sequence (Unicode 3.9, table 3-7), so it is one U+FFFD and each
+continuation byte after it one more: `61 F5 80 80 80 64` is `a`, four U+FFFD, `d`, as bytevector.ms's refimpl-tests expect of
+Chez; si took F5 to F7 as a four-byte sequence's lead (one U+FFFD). The mat ran once `display-condition` existed; run alone
+with a `syntax-error` of its own, its one failing test was this one (data_test's row `utf8 f5`).
+
+The review's edges (scheme-display-1223, edges.chez, Chez 10.3.0; row `si/edges-row`, edges.sps less its target-defined lines:
+a box's printing, a record's uid, `equal-hash`'s value), built as recommended, not ruled by the user:
+
+- `display-condition` formats a message only of a `&format` condition, Chez's own errors' (`errorf`, `assertion-violationf`):
+  si's primitives' conditions carry the runtime's `&format` part when their message holds a directive, and the library's own
+  errors are raised by `$assertion-violationf`; `format-condition?` asks for the part, and `simple-conditions` lists it since
+  scheme-format-1223 (below). Any other condition, `(error who msg
+  irritant ...)`'s, has its message written as it stands, then ` with irritant X` for one irritant and ` with irritants (X ...)`
+  for more, each written (never abbreviated): `(error 'f "bad ~a" ''x)` is `Exception in f: bad ~a with irritant (quote x)`.
+  Unit row TestConditionMessageFormat. si's missing library, `cannot locate library in library-path with irritant (x y)` since,
+  is still `:library-not-found` (arbace.scheme.check's error-kinds and its control).
+- The radix directives `~x`, `~o`, `~b` and `~r` abbreviate quote forms as `display` does (`'A`, `(10 '11)`), and
+  `pretty-print` writes them abbreviated (`'a`) on its one line (si's `pretty-print` breaks no lines; under `print-length` or
+  `print-level` it is `write`'s text, the limits' own).
+- `string-copy!`'s types in Chez's words: the source `~s is not a string`, the destination `~s is not a mutable string`;
+  `vector-copy`'s (start and count) `invalid start value ~s`, `invalid count ~s` (as the copies'; Chez's not probed) and `index ~s
+  + count ~s is beyond the end of ~s`.
+- `utf8->string`: one U+FFFD a whole ill-formed sequence (`E0 80 80` one, `F0 80 80 80` one, `FF 80` two, `F8` and four
+  continuation bytes five), as Chez's, not Unicode's maximal subparts (which bytevector.ms leaves to the implementation).
+
+scheme-format-1223, built as recommended, not ruled by the user; each golden Chez 10.3.0's run at its pin (main, `--program`):
+
+- The runtime's format (the text `display-condition` writes) takes `~a`, `~s`, `~d`, `~c`, `~%`, `~n`, `~~`, `~?` (a control
+  string and its list of arguments), `~@?` (a control string over the arguments that follow) and `~(` `~)`: the text between
+  lower-cased, `~:(` each word capitalized, `~@(` the first word, `~:@(` upper-cased (CSUG's format), so an i/o error reads `failed
+  for /x: no such file or directory`. Unit rows TestFormatIndirect, TestFormatCase.
+- `&format` sits after a condition's kind, as Chez's (`&assertion &format &who &message &irritants`), and `simple-conditions`
+  lists it: `(apply condition (simple-conditions e))` keeps it and displays formatted. larceny/exceptions' golden lists it too.
+  `errorf` and `warningf` raise `&format` conditions, the control string their message and the arguments their irritants
+  (`Exception in w: a 1`, `Warning in w: a 1`, the warning continuable); `assertion-violationf` and `make-format-condition` are
+  bound in `(chezscheme)`. A user's own message condition without the part stays written, `Exception: n ~s with irritant 7`.
+- `read` from a port raises `&i/o-port &lexical &i/o-read &format &who` with `read`, the port the message's last argument
+  (`#<input port string>`); an end-of-file error is at the position where the list, string, symbol or character began, an invalid
+  character name and `#!` directive at their `#`, and a `#` before a character that starts no syntax `invalid sharp-sign prefix
+  #<`. From text that is no port (a program's source), no `&who` and `#f`.
+- Rows `si/format-indirect` (format-indirect.chez) and `si/fmt-edges` (fmt-edges.chez). Named limits, the goldens holding si's
+  line: si has no `&continuation` (Chez lists it after `&irritants`); si's reader takes no `|...|` inside a symbol, Chez's
+  extension, so `abc|def` reads as one symbol where Chez's read ends in its escape (`unexpected end-of-file reading symbol`).
+
+The review's cases (sfmt-review.chez, Chez 10.3.0; row `si/sfmt-review`), built as recommended, not ruled by the user:
+
+- One formatter: `(chezscheme)` gives the runtime its `format` (`$condition-formatter!`), and a `&format` condition's text, for
+  `display-condition` and the top level's report alike, is that `format`'s, every directive of Chez's: `errorf`'s `~{~a~^, ~}`
+  is `1, 2, 3`, `~x` `FF`, `~8,'0d` `00000042`. When `format` refuses the control string or its arguments (too few, `~?` without
+  a string, `~c` of no character) the message is written as any other's, then its irritants: `Exception in w: ~c with irritant
+  65`. Without `(chezscheme)` (si's own errors in an `(rnrs)` program) the runtime's format above.
+- `errorf`, `warningf` and `assertion-violationf` check their arguments as Chez's `errorf`: `invalid message argument 5 (who = w,
+  irritants = ())` and `invalid who argument 5 (message = "x", irritants = ())`, an `&assertion` of the procedure itself under
+  its own name (the who checked first when both are wrong, sfmt-cure.chez; sfmt-print-limits.chez probes warningf's and
+  assertion-violationf's).
+- A condition's text cuts what it writes, never what it displays, as Chez's report (sfmt-print-limits.chez, row
+  `si/sfmt-print-limits`): `~s` and the irritants after `with irritant` are cut, `~a`, `~d` and `~{~a~}` whole. A list or vector
+  past six elements ends in ` ...`, `(0 1 2 3 4 5 ...)`, an improper tail after the sixth kept, `(1 2 3 4 5 6 . 7)`; one nested
+  deeper than three levels is its opener, `...` and its closer, `(1 (2 (3 (...))))`, `#(#(#(...)))` (the irritants' list the first
+  level of `with irritants`); strings are whole. si's own errors' texts too: `10 is not a valid index for
+  `#(0 0 0 0 0 0 ...)`. Unit rows TestConditionMessageCut, TestConditionMessageCutDisplay. `write` elsewhere is whole. Named
+  limit: a box is a record of si's, written `#[box-type 1]`, where Chez's `#&1`, cut `#&#&#&#&...`; the row holds si's line.
+- A read error in a program's own source (`ReadProgram`, before the program runs) is reported as an uncaught condition, status
+  255, never a Go panic (row `si/source-read-error`): no `&who` and `#f`, the position counted from the end of the datum before it
+  (Chez's `at line L, char C of FILE`, its load's form, a named limit).
+- `(scheme)`'s exports are `(chezscheme)`'s, in their order: `scheme/lib/scheme.sls` is `tools/scheme/gen-scheme-sls.sps`'s
+  output (run from the checkout, `.tmp/si/si-light --pp .tmp/si/psyntax.pp.ss --lib scheme/lib tools/scheme/gen-scheme-sls.sps >
+  scheme/lib/scheme.sls`), and the row `si/scheme-exports` checks the two lists agree; it gained `assertion-violationf`,
+  `make-format-condition`, `format-condition?`, `display-condition`, `get-string-some!`, `get-bytevector-some!` and
+  `bytevector-truncate!`.
+- A warning raised with no handler (`warningf` at top level) is reported on stderr, `Warning in w: top 1`, and the raise returns:
+  the program goes on, status 0. A warning raised non-continuably is reported the same, and its return then raises
+  `&non-continuable`, uncaught: `Exception occurred with condition components:` and `  0. &non-continuable`, status 255 (a
+  condition with no message is reported by its components, numbered).
+- `read`'s positions count from the port's start (each text port counts the characters read, `unget-char` one back,
+  `set-port-position!` sets it): the second read of `(a) (1 2` fails at char 4. A quote's or a `#;` comment's end of file is at
+  its own start (`reading quote`, `reading s-expression comment`); an invalid number at its `#`; `#q` and `#qq` are `invalid
+  sharp-sign prefix #q`; a `t` or `f` after `#` that spells no boolean is `invalid boolean #fo` up to its first wrong character, or
+  at the end of the text `reading boolean`; `get-datum`'s errors are its own (`Exception in get-datum`).
+- Named limits, the golden holding si's line: `#9q` and `#@x`, Chez's fasl texts (`outdated object file format`, `unsupported old
+  fasl format detected`), are si's `invalid syntax #9q` and `invalid sharp-sign prefix #@`; `#!eof` is the eof object in Chez's
+  lexical mode alone (scheme-display-1223's named limit of Chez's lexical syntax). Out of the row, as it writes no file: a file port's error is
+  Chez's `before file-position 6 of #<input port F>; the character position might differ`, si's `at char 4` (characters, not
+  bytes after the token), and `load`'s `at line 2, char 1 of F` (Chez's `$&src` part), si's the port's form `at char 13 of
+  #<input port F>`.
+
+The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as recommended, not ruled by the user:
+
+- The report binds its own limits, six and three, over the user's: under `print-length` 2 or 10 and `print-level` 1 or 5 alike
+  `(0 1 2 3 4 5 ...)`; the library's format runs with both unset, and only format's own refusals (who `format`) fall back to
+  the plain message, never another error (SFC1). A bytevector is cut as a list, `#vu8(7 7 7 7 7 7 ...)`; a circular list is cut,
+  `(1 2 1 2 1 2 ...)`, with no graph marks; a quote form written long, `(quote (a b c d e f ...))`.
+- `errorf`'s who is checked before its message: `(errorf 5 6)` is `invalid who argument 5 (message = 6, irritants = ())`.
+- A boolean after `#` folds case: `#Fo` is `invalid boolean #fo`, `#Tr` at the end of the text `reading boolean`, `#tru x`
+  `invalid boolean #tru ` (the delimiter); after a whole boolean, `#t1` and `#true1`, `invalid delimiter 1 for boolean`; `#abc`
+  `invalid sharp-sign prefix #a`. Positions after `unget-char`, `peek-char`, `set-port-position!`, `get-line`, `get-string-n`, a
+  `#;` comment and non-ASCII text are Chez's.
+- Named limits, the row holding si's line: `#&1` (Chez's box syntax; si's boxes are records), and `read` of a `transcoded-port`
+  over a bytevector port, which si refuses as `not permitted on closed port` (Chez reads it and names its file position; si's
+  `transcoded-port` closes the port it wraps and its reads find it closed, a fault of its own, left for later). With the earlier
+  ones: `&continuation`, Chez's `warning` procedure (si's `(chezscheme)` has none), the fasl texts, and a file's and `load`'s
+  positions.
+- The report's formatter under the user's `print-radix` and `print-vector-length` (SFF1, row `si/sfmt-report-limits`): it runs
+  with both unset as well as `print-length` and `print-level`, so `(parameterize ((print-radix 16)) (errorf 'w "~s and ~a" 255
+  255))` reports `Exception in w: 255 and 255`, and any raise out of the formatter falls back to the plain message with the
+  machine's state restored, so a report never ends in a Go panic (built as recommended, not ruled by the user). Named limits, the
+  row holding si's lines: the report does not honour the user's `print-radix` or `print-vector-length` (whether Chez's does is
+  not known); and a warning with no message raised continuably at top level (SFF2) prints `Exception occurred with condition
+  components:` and `  0. &warning` on stderr and the program goes on, as si's componentsText makes it, not checked against Chez.
+- A formatter that raises (SFR1, row `si/sfmt-formatter-wind`, a user formatter through `(psyntax system $all)`'s si-own
+  `$condition-formatter!`, so the golden is si's): formatCondition winds the machine back to its wind list before the plain message,
+  so the formatter's `dynamic-wind` after thunks run and its `parameterize` ends at once, not at a later continuation jump; the
+  library's formatter guards every raise, `(guard (e (#t #f)) ...)`; and the report of an uncaught raise flushes the output ports
+  after its text is made, so what a formatter wrote before it raised is written.
+- Rows `si/sfmt-wind-raise` and `si/sfmt-nested-report` (SFW1, SFW2; user formatters again, the goldens si's): an after thunk of
+  the formatter's that raises while the report winds back is passed over as the formatter's own raise is, the winding going on
+  from the next one, so the report still gives the plain message and never a Go panic; and a report made inside another (a
+  formatter's `display-condition`) saves and restores the outer one's cut, so both are cut. Named limit: a continuation captured
+  inside a formatter is one-shot as every nested run's is (re-entering it after the report has given its text loses that
+  report's text).

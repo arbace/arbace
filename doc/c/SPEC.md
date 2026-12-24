@@ -230,7 +230,7 @@ which is what CS23 (a) compares with cemit (on the files cemit prints).
 |---|---|
 | the first argument | the file's base name, as written to disk by the printer |
 | `:std` | `:c89` `:c99` `:c11` `:c17` `:c23`, or GNU's `:gnu89` ... `:gnu23` (CS3 (a)): the standard the file is read and checked at, from its corpus' action (§15.3) |
-| `:args` | the reference's options that change the read or the program (`-D`, `-U`, `-I`, `-include`, `-fpermissive`, `-funsigned-char`, `-fwrapv`...), verbatim, in order; absent when none |
+| `:args` | the reference's options that change the read or the program (`-D`, `-U`, `-I`, `-fpermissive`, `-funsigned-char`, `-fwrapv`..., the allow-list's modelled ones, §12.3), in order, the last of one variable alone; absent when none |
 | `:name` | the path the namespace came from, when it is not NAME's plain image (§4.1) |
 | `:host` | the digest of the host data the read used (§9.1: the reference's predefined macros, include paths and `__has_*` answers), so a read is reproducible from its record |
 | `:positions` | `:full` when the unit was read in mode `:full` (§10.2); absent for `:lines` |
@@ -333,6 +333,48 @@ the constructors' arrays, `main`. The alias has no function of its own and the t
 so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
 `(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
 (`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
+
+**One symbol, several files** (c-real-1223; gcc 15.2's and ld's answers at -O0 and -O2, test/c/judge/link-symbols.edn). The link
+takes one definition of a symbol, by one rule for objects, functions and aliases (`link-takes?`): a strong one over a common one,
+over a weak one, over an inline one gcc emits no body of (`inline-only`), whatever the order of the files; of several weak ones the
+first; of common ones the largest and the most aligned. Two strong definitions in two files are refused, class `link-multiple`,
+with their names (ld's `multiple definition of`), a tentative definition counted as the definition it is at its file's end (C23
+6.9.3; gcc's default is `-fno-common`); it is a common one under the attribute `common` or the option `-fcommon`. A thread-local
+definition beside a plain one is refused too. Any declaration of the file makes its definition weak, before it or after, a block's
+as well. The object taken gives the symbol its size, so another file's `extern long wk[]` reads all of it. A call of an
+`always_inline` function gcc emits no body of takes the file's own body, its address the symbol's function. An inline definition
+under a library builtin's name (`toupper`, not `random`) is emitted: gcc's own declaration of it is not inline.
+
+**The link's order** (c-static-order-1223; main's ruling, built as recommended, not ruled by the user). Both links (`link-text`,
+`build-program-direct`) keep the objects they take in a LinkedHashMap in the link's order, each symbol where its first candidate is
+(`link-objects`), so the objects' statics are numbered and their initializers run in that order: a HashMap's order numbered them,
+and a presized `putAll` (672cd99d6c) moved cross.c's `arena` from static 1 to 4. The aliases are resolved in the link's order too
+(`link-aliases!`, by each candidate's unit and place), so a file's own object the link keeps for an alias, where another file's
+definition takes the name, is numbered as the link meets its alias. The functions the link takes (`chosen`, new-prog's) stay a
+HashMap, emitted and numbered in its order, and so are the aliases' own symbols (an object alias's static): it is filled by `.put`
+alone and never presized, so its order is deterministic for one program (a HashMap's order hangs on its keys, the largest size it
+reached and the order of the keys a bucket holds), the same in both links and in every run. Core-bound's sources part guards them:
+cross.c, statics-order.c and statics-alias-b.c with -a.c built again by ci's builder against their node programs byte for byte
+(through `link-text`), and statics-order.c and the alias pair with musl by both links, their texts required equal
+(`CI_LINK_CHECK=1`, which holds `build-program-direct` to `link-text`). `chosen` becomes the link's order when those records are
+renewed for another reason.
+
+An alias is a symbol of its own file at its target's place there, as in ELF: where the link takes another file's definition for a
+weak target, the file's own body or object is kept for the alias (`alias-target!`), so `f` is the other file's and its alias this
+one's. Its references to the symbol, a call of itself too, are to the definition taken.
+
+musl is the static link's archive (the coordinator's ruling, 2026-12-23: what Arbace builds is static). A definition of the
+program's, a weak one too, satisfies a reference, and no unit of musl's comes for it; a unit that comes for another symbol
+(`pulled`, asked only where the program and musl share a name) counts as a file of the program: its strong definition is taken
+over a weak one and refused beside a strong one (`int optind;` with a call of getopt). A weak reference pulls no unit: the address
+is 0 unless a unit pulled for something else defines the name. Other layers' links of several units (C++'s, Rust's and LLVM's
+runtimes) take the same ranks without the refusal and without `pulled`: every unit they link counts.
+
+Before, an object's weakness was not read and the first initialized definition was taken (a reader of a longer one went past its
+end), two strong ones linked without a word, and an alias followed its target's symbol to another file. Known limits: a losing
+weak definition that refers to a name nothing defines is linked, where ld refuses the program (its section stays in the file); a
+binary constant converted to a decimal type when translated has the quantum of gcc's run-time conversion, not that of gcc's own
+folding (the values are equal).
 
 **An alias of nothing the unit defines** (item 281's follow-up and item 407; gcc 15.2's and clang 23's answers data/c282,
 alias-undefined-target.c and chk2's alias-undeclared-target.c and alias-external-target.c, 2026-12-22). A file-scope function
@@ -900,6 +942,53 @@ Before, the count walked apart, by a count of scalars (`per`), and counted a vec
 v4si v; int z; } a[] = { 0, 1, 2, 3, 4, 5, 6 }`: 3 elements where gcc gives 2) and a union as one (`union { struct { int a,
 b; } s; int c; } c[] = { [0].s.a = 1, 2, 3 }`: 3 where gcc gives 2); `test/c/run/init-count.c`.
 
+**What a later initializer overrides is not evaluated, and a range's value is evaluated once** (c-left-3-1223; built as recommended,
+CL3-4 and CL3-5). C lets both go either way (6.7.11p20: it is unspecified whether an overridden initializer's side effects occur; ranges are GNU's),
+and the user ruled on 2026-12-22 that ci follows gcc where C leaves the order open. gcc 15.2's answers, the same at -O0 and -O2, for
+locals and compound literals (test/c/run/init-override.c, init-range-once.c):
+- An event is dropped when a later one writes all its bytes (a bit-field's bits): `{[0] = f (), [0] = 2}`, `{.q = {f (), g ()}, .q.x = 3}`
+  (g is called), `{.q.x = f (), .q = {4, 5}}`, a union's other member (`{.l = f (), .b = 2}`).
+- **A value given whole that is no braced list goes whole when a later designator writes a part of it**, the rest of its subobject zero:
+  `{.q = g (), .q.x = 5}` calls no g and gives q.y 0; an object's value and a compound literal's alike. (`find_init_member` gives
+  `push_init_level` an earlier value only when it is a CONSTRUCTOR; a string's characters are made one, so `{.s = "hello", .s[1] = 'u'}`
+  is "hullo"; so is a compound literal in a static object's initializer, whose other members stay: `static struct h c = {.q =
+  (struct q){1, 2}, .q.x = 5}` gives q.y 2, an automatic one 0.) By C's text q.y would be g's; the alternative, keeping the value and its call, is Q826-D2 (a)'s for a braced list, and gcc's
+  there alone.
+- **A range's value is one value**, evaluated at the first element that still takes it and copied (`c_save_expr`); evaluated not at all
+  when none does. A braced list that is not constant is saved whole too, so a part of an element written later overrides the
+  element's whole list: `{[0 ... 2] = {f (), 2}, [1].y = 9}` gives [1].x 0, where `{[0 ... 2] = {5, 2}, [1].y = 9}` gives 5.
+- The events carry it: `init-walk` gives no overridden event, and a range's have the metadata `:range`, the range's token: those of one
+  token with the same value form are one evaluation. A reader that ignores the token evaluates once an element.
+- A constexpr object's value given whole goes the same way (test/c/judge/init-constexpr/). In a static object's initializer it is the
+  value whatever the object's storage: an automatic one's, whose frame is not there when the initializer runs, is built in a static of
+  its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
+  initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
+
+**An initializer that calls a library function or reads another object runs after what it reads** (c-static-init-1223). gcc folds `static
+double x = sqrt (2.0) / 2;` and copies a const object's value (`static const struct t u = {7, 8, 9}; static struct w v[2] = {{u, 1}};`); ci
+has no value there, and calls musl's function or copies the object when the program is loaded. musl's own constants (sqrt's and sin's tables,
+floor's `toint`) and u are initialized by the same commands, which ran in the link's map's order: x was 0.5, `floor (2.5)` 2.5, v 0, without
+a word. `init-schedule` puts the commands that call or read, and those that name their objects, after all others, and each after the ones
+it names or a function it reaches names; a program with no call and every read after its object keeps its order and its text. What the calls
+raised is cleared when the program reads the floating exceptions, gcc's constants raising none (`init-flags`). Every back end runs the
+commands in the node program's order, the prebuilt units' too (`*link-trace*`'s lines follow). A call's value is musl's, which may differ
+from gcc's correctly rounded one in the last bit.
+
+**A value in a list is converted to what it initializes as by assignment** (6.7.11p13 and p23; c-static-init-1223): `struct t v = {u};` of a
+struct t u is an error, v.x being given the whole u ("incompatible types when initializing type 'int' using type 'struct t'"), where a member
+or an element of u's own type takes it whole. `list-conv!` asks the walker which scalar each value gives and `ptr-conv!` whether it can,
+which refuses the same (`misfit`) in an assignment, a return and an argument. Not asked: a vector's conversions, and a list with a range
+past 65,536 elements.
+
+**The values left are evaluated in the order of their places** (cfacts-3-1223), a member's or an element's, a bit-field's by its bits, not
+in the list's: `{.t = f (1), .h = f (2)}` calls f (2) first, `{[2] = y++, [0] = y++}` gives [0] the smaller. C leaves it open (6.7.11p23);
+gcc 15.2 has this one rule at -O0 to -O3 and -Os for calls, reads, stores, struct values, elided braces, unions, ranges (at their first
+element) and compound literals alike (`output_pending_init_elements` keeps its CONSTRUCTOR sorted; test/c/run/init-order.c, which fails
+in the list's order). `init-walk` gives its events so. Rust's and Go's literals evaluate their values in the same order.
+
+gcc refuses a range of non-constant braced lists for an array's elements
+("array initialized from non-constant array expression"); ci takes it.
+
 The walks differ in one input, the type of a value that is not braced, which decides whether an expression writes an
 aggregate whole (6.7.9p13) or starts its brace elision: the builder takes it from the checked expression, the count, which
 the checker needs before it checks the initializer against the completed type, from the form (`probe-type`): names, calls,
@@ -1099,7 +1188,14 @@ thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the s
   "duplicate label 'L'" at the second, and so is a nested function's definition of a label a `__label__` around it declares
   (c-decl.cc's define_label); a label one `__label__` declares twice is "duplicate label declaration 'L'" (declare_label); a
   declared label some goto uses, the function's own or a nested function's, and the function never defines is "label 'L' used
-  but not defined" at the declaration (pop_scope).
+  but not defined" at the declaration (pop_scope). Since c-left-3-1223 the scope is the block for the run too (before, one name in
+  two blocks was "duplicate label"): two blocks, a block inside another, the function's own label beside, a statement
+  expression's, a nested function's goto to one. The checker gives each `__label__` whose name another block's or the
+  function's own label has a name of its own, `L__N`, in the forms it checks and builds (`scope-labels`, before anything reads
+  a label); a goto outside the block to a name only a block declares is "label 'L' used but not defined", every message in the
+  source's spelling, and the reader's forms and the print are untouched. test/c/run/local-labels.c. **Not covered, refused**: a
+  `__label__` inside a type, whose forms are metadata the renaming does not walk: two array sizes, or two `typeof`, that use one
+  macro with a `__label__` (`int v[SZ (n)]; int w[SZ (n + 1)];`) are "jump into statement expression"; gcc takes them.
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 - **A longjmp resumes at its setjmp's statement** (the node program's `sj`, entered again by its code), never at the
@@ -1390,7 +1486,11 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   Its family 7 (decision 86, gcc's and clang's answer data/885z x3: `double d = __builtin_nan ("1");`'s low byte 1; 884-run's
   row): a double's payload is kept, real_nan's number in the significand's low bits under the quiet bit (`nan-payload`:
   0x7ff8000000000001); a tag with a sign or a number from 2^51 up, and `__builtin_nanf`'s and `__builtin_nanl`'s payloads,
-  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
+  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). The checker's value is that double; the builder builds every NaN builtin's call,
+  and a negation, unary plus or cast of one (`nan-builtin-tree?`, the 12-22 sweep's row 14), from its own node with the
+  payload of every format (`nan-node`), never from the checker's constant, so `static long double s = -__builtin_nanl ("0x123")`
+  keeps 0x123 and `(double)__builtin_nanl ("0x12345678")` its top bits, 0x7ff800000002468a, as real.cc folds them (control:
+  test/c/run/nanl-payload.c). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
   before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. The comparison is a constant
   (`:v`) only when every part of both operands is a constant. Its family 7 (decision 86, gcc 15.2's answer data/885z f1d,
   `double d = 1.0; ... if (d + 1.0i == 2.0i)`, 5; clang keeps `nowhere`; 884-run's row): where a part is none (a part
@@ -1743,8 +1843,8 @@ emits no body of is no constructor. A priority that is no integer constant from 
 identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's
 declarations (`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a
 constructor counts as called for the unimplemented builtins above. A program linked without musl (no start code) is
-refused, class `no-libc`. arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of
-their own, before the array. test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
+refused, class `no-libc`. arbace.rust.run still runs its lowered `llvm.global_ctors` by a `_init` of its own, before the
+array (arbace.cpp.run did until llvm-composed-1223). test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
 `cdtor-arrays-over-units`. gcc's run of ctor-dtor-order.c on the main host (2026-12-20) gives the same trace, the
 order's two quirks with it.
 
@@ -1808,10 +1908,13 @@ cleanup-exit.c; judge_test's `cleanup-diagnostics`.
 `__bf16`, `_Float128x` and the `__sync_*` functions of an `__int128` were refused by name; an address space, the three pragmas
 above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
 an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
-redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
-row of §14 (found by the same probes, not ruled): a declaration's asm name. The `scalar_storage_order` attribute was another:
-**ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). Loud since: an
-undefined weak function's reference (the link names it; gcc gives a null address, as an object's) and `__start_SEC` and
+redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. A declaration's asm
+name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"). The `scalar_storage_order` attribute was another:
+**ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). An
+undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's, and one only called links too since
+c-static-init-1223, the call ending the run by its name (gcc's: SIGSEGV) (before, `if (f)` took it for one, and only a
+corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
+defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
 `__stop_SEC` (the link names them). Refused by name since
 main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
 `hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
@@ -1869,6 +1972,19 @@ the form's metadata, `^:volatile`, `^:inline`, `^:goto` (metadata cannot sit on 
 spellings, keywords in every mode: `__asm__ __volatile__ __inline__ goto ("template" : "=r" (x) : [y] "r" (y) : "memory" : L)`;
 `asm`, `__asm` and `__volatile` are `:full`'s. A file-scope asm statement is the same form. An asm label on a declaration
 (`int x asm("name")`) stays the declared name's `:c/asm-label`.
+
+**The label is the symbol** (c-left-3-1223; before, ci ignored it and a call died "undefined function"). In ci's link a function or
+an object with external linkage goes by its symbol: its asm label's when a declaration of the unit gives one (the first that does,
+for the uses before it too, as gcc -O0's), else its name. So two C names of one symbol are one thing, in one unit or two; a library's
+function is reached by its symbol under any name, and linked for it; a C name that is another's symbol is not that one; an `alias`
+attribute and a file-scope asm name symbols; a program's own function of a library's name under another symbol leaves the library's in
+place. A label reaches the unit's own `static` function or object as well, and a block's static object, which a declaration of the
+unit then reads by the symbol (it was a segmentation fault). A function gcc expands in place at every level is its builtin still, the
+label changing no call, only its address: `fabs`, `isnan`, `isinf`, `finite` and theirs of `float` and `long double`, `isdigit`, `isascii`,
+`toascii` and `abs`' (`in-place-builtins`: gcc 15.2's answers over 112 functions, each under a label, at -O0; the GNU ones in GNU modes
+alone, none under -fno-builtin). -O2 expands others (`floor`, `strlen`), which ci calls, as -O0. test/c/run/label-builtin.c. 
+Not modelled: a register variable's label is its register's
+(the asm forms'), and a label with a backslash in it is ignored. test/c/run/asm-label.c, test/c/judge/asm-label-units/.
 
 ## 8. Constants and literals
 
@@ -1939,9 +2055,8 @@ line (the value is 0 of type T); the printer writes the spelling back.
   double 0.1 rounded again. The converter writes, of the literals that round to the constant's value at
   its type, the shortest: a double when one does (always for `float` and `double`), else a BigDecimal
   with the digits needed, or a ratio for a hexadecimal constant whose decimal expansion is longer than
-  80 characters (Go forms' rule). For `long double` "its type" is the reference's (x87, a 64-bit
-  significand), so the `:lines` print gives gcc the constant it read; a consumer rounds the value once
-  to `double`, which is `long double` in Arbace (§12.5, CS35).
+  80 characters (Go forms' rule). For `long double` "its type" is x87's (a 64-bit significand), the
+  reference's and ci's (§12.5).
 - **A wide type's constant expressions fold in its own format** (decided, queue 814, review 805's P3; carried as
   recommended, a non-author's review to follow). `+`, `-`, `*` and `/` whose evaluation type is `long double` or
   `_Float64x` (x87's extended format on x86-64: a 64-bit significand, exponents to ±16383) or `_Float128` (binary128), on
@@ -1963,8 +2078,8 @@ line (the value is 0 of type T); the printer writes the spelling back.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
-- Decimal floating constants keep their quantum as the BigDecimal's scale; their arithmetic is out of
-  eval and AOT (§14).
+- Decimal floating constants keep their quantum as the BigDecimal's scale; their arithmetic is folded in
+  their own format (§14's "Constant expressions of the wide types").
 
 ### 8.4 String literals
 
@@ -2058,9 +2173,14 @@ of a call) is a form there:
   `visibility`; the others (`once`, `GCC diagnostic`, `GCC optimize`) are the layer's only.
 - The `_Pragma` operator (after-tag 227): one written in the main file, which the preprocessor executed, is placed by the offset
   of its `(` as a `#pragma` line is, between items or a body's statements, its text the destringized pragma's tokens with single
-  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One the forms hold no place for (a macro's
-  expansion, whose tokens stand at the invocation; one inside a declaration or an expression) leaves no form, as before, but a
-  `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One a macro's expansion made is placed at the
+  invocation the same way when no token of the tree came of it (c-left-3-1223: `#define P _Pragma("...")`, `P`; before, it left no
+  form); a line's several are executed, and stand, in their order (`_Pragma("pack(push, 1)") _Pragma("pack(2)")`, which cc's
+  preprocessor ran backwards). A `push_macro` or `pop_macro` is seen by the rest of its own line (c-left-3-1223; before, only by the
+  next, so `_Pragma("pop_macro(\"X\")") int x = X;` read the old X in silence): it is executed where the text or a replacement list has
+  it, and in a macro's argument after the argument is expanded, as gcc's (test/c/judge/pragma-operator/inline.c). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
+  printed twice). One the forms hold no place for (its macro gives a declaration's or a statement's tokens too, all of which stand
+  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
   `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
   on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
@@ -2385,10 +2505,13 @@ judge test of `bin/ci judge-test`, test/c/judge/):
   evaluated, `G * setg (z)` with G's old value, with one exception, gcc's own (fold-const.cc's tree_swap_operands_p, a variable
   last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and `!=` of two
   complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are read first.
+  The left operand's type alone is asked, so `z + gf ()` with z a double complex and gf a float complex reads z after the call,
+  gcc's 44 9 (review-c2r-481-1222's finding 6; c-order-1222).
   That is gcc's -O0 order for these forms, not for all: a unary operator before the variable (`-G + setg (5)`, `+G + setg (5)`,
   `-(-G) + setg (5)`, which gcc folds to an operation of G itself) and a local a nested function changes (`l - set (5)`, `l / set (5)`)
   gcc reads last, ours first; and `setg (5) / -G` has an imaginary part of +0 in gcc (its sign likely moved to the dividend: not
-  established), of -0 here. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
+  established), of -0 here. Scalars take the same rule since c-order-1222 (the user's ruling of
+  2026-12-22: C's plain scalar operands follow gcc's order): `g + f ()` reads g after the call, gcc's 103 (`swap-late?`, §13.3). A compound assignment's right
   operand is evaluated, and its value kept, before the left one is read: a complex and a wide one as the others.
 - **An integer beside `_Complex _Float16`** is converted to float, in which the operation is computed (complex-mixed-run: `h + 2049` is
   2050 as gcc's, not 2048).
@@ -2419,8 +2542,236 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   storage** holds what the stack's memory held (zero on a fresh stack): an uninitialized automatic
   object's value is that memory's (§13.2). **Allocated storage** is musl's `malloc` (16-byte aligned,
   musl's mallocng over `mmap`/`brk` natives), so reuse after `free` is musl's.
-- **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
-  `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
+- **Adjacent mappings** are one range of memory to every access: a load, a store (16-byte and `long double` ones too), an
+  aggregate's assignment or zeroing, `memcpy` or `memset` across the end of one mapping and the start of the next (`MAP_FIXED`
+  at its end) reads and writes both, as the machine does page by page, and so does a system call's buffer or path (the 12-22
+  sweep's row 21, mmap-straddle-run; the c-left-rows review's row 21, mmap-adjacent-run and struct-across-run: crt's memory
+  faulted at the access's first byte, a store through `W` wanting one slab). crt writes guest memory through one
+  pieces-aware way, `Mem.Put`; `W1` gives the bytes of one slab to write through, for a range proved one mapping (a static,
+  the TLS block, a mapping just made), and `W` is its old name, kept for the callers outside crt and ci.
+- **A fault**: a byte of the access no mapping holds, a `PROT_NONE` one, or a read-only one for a store, is a synchronous
+  SIGSEGV with `si_addr` that byte, the first one (not the access's start: mmap-adjacent-run). When the handler returns the
+  access is made again, as Linux reruns the instruction, each time it returns and as often (segv-rerun-run: a cure on the
+  handler's second call holds, "2 calls"; a handler that never cures runs until it leaves by `siglongjmp`), and each fault
+  reaches the handler once (one route, `Mem.segv`). A fault where the signal is blocked (inside its own handler:
+  segv-in-handler-run), its action `SIG_DFL` (after `SA_RESETHAND`'s one run: segv-resethand-run) or `SIG_IGN` ends the run with
+  status 139. A store across two pages writes nothing before its fault.
+- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part
+  first answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and
+  `pwrite` send the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output
+  (`uname`, `stat`, `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's
+  fault its SIGSEGV (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes
+  (`/dev/zero`'s, and a pipe's whose chunks the earlier iovecs hold whole); of a descriptor whose read may block it is one
+  read into all its iovecs, answering what the descriptor holds as Linux's pipe_read does, never a second read that would wait
+  (readv-pipe-once-run). A read fills the program's own bytes when one mapping holds the buffer, or takes at most 64 KiB from
+  the host at once (with several threads, and across adjacent mappings), so its memory does not grow with the count asked
+  (read-big-count-run, its peak bounded by `getrusage`'s `ru_maxrss`: crt's `getrusage` reports the host process's usage, its
+  own for `RUSAGE_SELF` and `RUSAGE_THREAD`, its children's for `RUSAGE_CHILDREN`); across adjacent mappings it reads through
+  a buffer of at most 64 KiB a turn, turn after turn while the descriptor's read cannot block (read-across-turns-run). With
+  several threads a read that may block waits first and looks at its buffer after, as Linux's pipe_read copies at the copy: a
+  buffer another thread unmapped meanwhile is EFAULT, a page mapped afresh there gets the bytes (read-wait-unmap-run,
+  read-wait-remap-run); its memory bounded too (read-big-count-thread-run). The limits: Linux's pipe moves all of a chunk or
+  none (a small write joins the last chunk: two writes of 4 are one of 8), its partial chunk `EFAULT` (one chunk across two
+  iovecs, the second not mapped, too: `-1`, `EFAULT` on Linux), where crt answers the short count; and a read from a
+  descriptor whose read may block (a pipe, a terminal, a socket, a device) across adjacent mappings, with several threads, or
+  by `readv` answers at most 64 KiB, crt's turn, where Linux may give more: a device, a socket, and a pipe past its default 64
+  KiB (`F_SETPIPE_SZ` raises it to 1 MiB). A `write` or `writev` whose host write may block (a pipe, a socket) and whose
+  buffer runs into an unmapped byte is the host's own write of the whole count, the readable bytes copied to end at a host
+  page mapped `PROT_NONE` in a mapping made for that write alone (faultWrite: faults are rare, and a write that blocks would
+  hold a mapping kept for all), so that Linux's pipe_write answers by its own rule: the iovecs one stream, a page copied whole
+  or counted not, and first, when the pipe holds bytes, the write's `total_len & 4095` bytes merged into its last page (10
+  bytes before the fault: `EFAULT`; 5000: 4096; 10 bytes held and 4500 readable, a write of 5000: 904; pipe-write-fault-run,
+  pipe-write-merge-run, the review of 52a10acebd). On a full pipe that write waits for room, as pipe_write does, unless the
+  description is `O_NONBLOCK` (`EAGAIN`): the host's descriptor is itself `O_NONBLOCK`, so its `EAGAIN` waits on Go's poller
+  (pipe-write-full-run, the review of ccdadab15a, H1). With several threads a write that waits (a pipe's, a socket's; its
+  buffer all readable or not) is interrupted by a signal for its thread as pipe_write's wait is: `EINTR` with nothing written,
+  or made again under `SA_RESTART`, its count when it moved bytes (crt cancels the host write by a write deadline of now:
+  waitWrite; pipe-write-intr-run, rv-crt-four-2's ctl-intr2 and fw-intr2, where it waited on past the handler); a host
+  descriptor Go does not poll (one `fcntl` made blocking) is waited on to the write's end, a limit. The limits: more than 1
+  MiB readable before the fault, and where TamaGo has no raw descriptor, crt sends the whole pages of the buffer (pipeFault).
+  A `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a write's total (no row: two GiB).
+- **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no
+  writable byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a
+  pipe's read answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's
+  pipe_read leaves a chunk it cannot copy, the next read taking as many as it asks (crt keeps a whole turn's, 64 KiB, whatever
+  the refused read asked: pipe-efault-keep-run; emu-protect-1223's reading, where the next read gave the 16 refused bytes
+  alone); a file's position is given back, a standard input redirected from a file's too (stdin-no-room-run, its input
+  `stdin-no-room.stdin`: bin/ci check runs a ci-run row with `test/c/run/NAME.stdin` when there, else an empty file).
+  `O_NONBLOCK` (by `open`, `pipe2`, `fcntl`'s `F_SETFL`, `ioctl`'s `FIONBIO`) is kept by `read`, `readv`, `write` and `writev`
+  of a description whose host I/O may block (a pipe, a terminal, a socket): `-1` `EAGAIN` where they would wait, a full pipe's
+  write after the bytes that fit (nonblock-pipe-run), through one host call that never waits on the host file's own
+  descriptor; `writev` of such a description is one write of its iovecs gathered, so that their sum decides `PIPE_BUF`'s all
+  or nothing and the count (writev-nonblock-run). The flag is the host description's too, as Linux keeps one flag on the
+  description a child process shares (the review of b0cac56b92, F4): crt sets it when the program's changes (`F_SETFL`,
+  `FIONBIO`) and when a child starts, and takes a host descriptor's number through Go's RawConn, never Go's `Fd`, which made
+  the description blocking for good (a child's start, `flock`, `fcntl`'s locks, `mmap`: the read then waited); a child sees
+  the parent's flag and the parent a child's pipe EAGAIN at once (nonblock-child-run), and Rust's `Command::output()` waits in
+  `poll` (read2-spawn-run). The flag is set and cleared on any host file crt holds, a standard stream's too, through RawConn
+  (Go's `Fd` changes nothing on a file Go never made non-blocking: the review of b291726ef9, F6, a standard input left
+  non-blocking; stdin-flag-run). The limits: rv64i's and a64i's children start by Go's `os.StartProcess`, which makes their
+  descriptions blocking (crt sets the flag again at its next read that keeps it), and that belt races a child that clears the
+  flag on the shared description itself (bash's sh_unset_nodelay_mode on its standard input): crt's flag still on, its next
+  read that keeps it sets the host's again behind the child, whose reads then answer EAGAIN, where Linux's parent would find
+  the flag off (crt reads the host's `F_GETFL` only to set it again: the review of b291726ef9); bytes left by an `EFAULT` are
+  crt's own, which a child process sharing the pipe does not see; a standard stream crt holds as a reader or a writer (not a
+  host file) still waits; and where TamaGo has no raw descriptor the flag is not kept.
+- **poll, ppoll, select and pselect** (poll-pipe-run) ask the host of each descriptor whose host I/O may block (its host
+  file's own descriptor, a poll that does not wait): `POLLIN`, `POLLOUT`, `POLLHUP` when the writer is gone, `POLLERR` on a
+  write end with no reader; a read's pending bytes (kept by an `EFAULT`, or a thread's read that has ended) are readable at
+  once, a read still under way owns the host's next bytes; any other descriptor (a file, `/dev/null`, a standard stream crt
+  holds, where TamaGo has no raw descriptor) is ready to read and to write, and an unknown one `POLLNVAL`. Nothing ready, they
+  wait up to the timeout (`poll`'s milliseconds, below 0 none; `ppoll`'s timespec, NULL none, a `tv_nsec` past 999999999
+  `EINVAL`; select's timeval written back as what remains of it), looking again between the other threads' turns and real
+  waits of 0.2 to 5 ms; with nothing that may become ready the wait is `nanosleep`'s (`poll(NULL, 0, ms)` sleeps). `ppoll`'s
+  and `pselect6`'s mask is the thread's for the wait, a pending signal it unblocks delivered (its handler run, `-1` `EINTR`),
+  the mask given back after. A signal during the wait answers `EINTR`, never restarted. The limit: `ppoll`'s timespec is not
+  written back, as musl's and glibc's copy it. An `O_PATH` descriptor is `POLLNVAL` to `poll` and ready in each of select's
+  three sets it is in (3 for one in all three; gcc 15.2 on Linux 7.3.9). A write end with no reader is writable, not
+  exceptional; its write raises SIGPIPE before `-1` `EPIPE` (`write`, `writev`), its default action the end of the run, status
+  141, as Linux's pipe_write sends it (pipe-epipe-run).
+- **A signal mask is each thread's** (the review of b0cac56b92, F5; crt held one for the program): the running thread's is
+  `Sys.mask`, the others' kept in their tasks, swapped where the scheduler passes the baton (`pass`); `pthread_create`'s
+  thread starts with its creator's, `sigprocmask` and `pthread_sigmask` change the caller's alone, `execve` and `posix_spawn`
+  hand the caller's to the child, and `ppoll`'s and `pselect6`'s mask is the polling thread's alone (thread-mask-ppoll-run). A
+  signal sent to a thread (`tkill`, `tgkill`, `pthread_kill`) that blocks it stays pending in that thread (`rt_sigpending`:
+  the process's and the thread's own), delivered when the thread unblocks it; a signal of the process (`kill`) the running
+  thread blocks stays in the process's queue, and a thread that does not block it, the main thread first, is woken to take it
+  at its next turn (Linux's complete_signal; crt filed it in that thread's own queue, where it merged with a `tkill` pending
+  there: twoq-threads-run); one every thread blocks stays pending in the process, delivered to the first thread that unblocks
+  it (thread-sigmask-run). A signal for another thread that does not block it (`tkill`, `tgkill`, `pthread_kill`, and a `kill`
+  routed there) is pending in that thread and interrupts its wait (crt's `Interrupt`, as Linux's signal_wake_up): its handler
+  runs on that thread, on its stack, and ci's system calls (`Sys.SyscallSig`) deliver a thread's pending signals at each
+  call's end, as Linux's exit_to_user_mode, a call a signal interrupted (`-ERESTARTSYS`: a read, a write, a futex wait with no
+  timeout) made again when every handler that ran has `SA_RESTART`, else `EINTR`; a call Linux never restarts after a handler
+  (`nanosleep`, a timed futex wait, `poll` and its kin) answers `EINTR` (thread-signal-target-run, futex-signal-restart-run;
+  leftovers-1223 row 3, where the handler ran on the sender's thread, on the main thread's stack, and the target's read went
+  on waiting). Each thread has its own `sigaltstack` (none at a new thread's start, as Linux's clone with `CLONE_VM` gives
+  it), a handler under `SA_ONSTACK` runs on it, and `sigaltstack` answers as Linux's do_sigaltstack (`EPERM` on it, `EINVAL`,
+  `ENOMEM` below `MINSIGSTKSZ`; sigaltstack-edges-run; it answered 0 and kept nothing). A handler runs as Linux's
+  handle_signal and rt_sigreturn make it run (the reading of crt-signals-1223, F1, O1, O3; crt blocked nothing around a
+  handler of an asynchronous signal): `sa_mask` and the signal itself (not under `SA_NODEFER`) blocked while it runs, the
+  handler `SIG_DFL` again under `SA_RESETHAND`, the flags kept, `SA_RESETHAND` among them, as get_signal sets only the handler
+  (resethand-flags-run, the reading of crs23-signals, S2; crt cleared the bit, for a fault too); the pending signals that mask
+  leaves deliverable are delivered before it runs, as the kernel sets up each frame on the last, so of signals pending
+  together the lowest is taken first and the highest's handler runs first; at the handler's return the mask before it again,
+  the pending signals it unblocks delivered; a handler left by `longjmp` leaves the mask as it was, as on Linux (an interval
+  timer's expiries during a long handler coalesce, never nested: handler-mask-run, resethand-async-run). A signal generated
+  while its action ignores it (`SIG_IGN`, or a default that ignores it: `SIGCHLD`, `SIGURG`, `SIGWINCH`) is discarded only
+  when its thread neither blocks it nor blocked it before a `sigtimedwait` it is in (Linux's sig_ignored, `blocked` and
+  `real_blocked`: a blocked signal is never ignored, and the set waited for does not count: waitset-unblocked-run), and
+  setting such an action discards the signal pending, the process's and every thread's, blocked or not (sigwait-ignored-run;
+  F4, O2). The limits (the reviews of 52a10acebd): a `kill` of the process by a thread that does not block it runs its handler
+  on the sender's thread, where Linux's complete_signal gives it to the main thread whenever the main thread does not block
+  it; a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks
+  the application's signals around `clone` and whose new thread sets its creator's mask itself before any signal can reach it
+  (thread-create-pending-run passes with the task's mask left empty: f5b); rv64i's and a64i's threads keep their own mask in
+  their CPU (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's
+  do_sigpending (no row tells: crt delivers an unblocked pending signal before the call).
+- **Interval timers and pause** (crt-signals-1223; leftovers-1223 row 4, where `alarm` never fired and `pause`, `getitimer`,
+  `setitimer`, `sigsuspend`, `sigwait` and `sigtimedwait` answered ENOSYS): `ITIMER_REAL` is kept on the host's clock:
+  `setitimer` and `getitimer` as Linux answers them (`EINVAL` for a timeval past its range or another `which`; `NULL` disarms;
+  the old value written, its time left at least 1 µs while armed, which no row checks: a timer within 1 µs of its expiry),
+  `alarm` its seconds left rounded as alarm_setitimer (musl's `alarm` calls `setitimer` and rounds the old value up: 1.5 s,
+  1.3 s and 0.2 s left give 2, 2 and 1; alarm-round-run), and at its expiry `SIGALRM` for the process, given to the running
+  thread when it does not block it, else to one that does not (complete_signal), the timer reloaded by its interval
+  (itimer-real-run). `sigwait`, `sigwaitinfo` and `sigtimedwait` (rt_sigtimedwait) take the lowest pending signal of their
+  set, the thread's own first (dequeue_signal), its siginfo's `si_code` `SI_USER` for `kill`, `SI_TKILL` for `tkill` and
+  `raise`, `SI_KERNEL` for `ITIMER_REAL`'s, `SI_USER` for a write's `SIGPIPE`; crt keeps Linux's two queues, the thread's own
+  (`raise`, `tkill`, a write's `SIGPIPE`) and the process's (`kill`, `ITIMER_REAL`), each keeping the first siginfo of a
+  standard signal pending twice (legacy_queue), every one of a real-time signal's with its value (sigqueue, `RLIMIT_SIGPENDING`'s `EAGAIN`:
+  sigqueue-rt-run, doc/core/SPEC.md §44.10), a signal pending in both taken or delivered twice, the thread's queue first
+  (sigcode-first-run, sigqueues-run, where a handler's `si_code` is its queue's; crt held one queue, and a handler's `si_code`
+  was 0), else wait with the set unblocked for them (a signal of the set from another thread comes to the waiter), `EAGAIN` at
+  the timeout, `EINVAL` for a bad timespec, `EINTR` for a handler's signal outside the set; `sigsuspend` waits under the mask
+  given, the signal delivered under it, then the old mask back (crt's handlers run within the call; Linux gives it back at the
+  handler's return), `EINTR` (sigwait-suspend-run). The signal interrupts a wait (`pause`: `EINTR` once a handler ran;
+  `nanosleep`, its `rem` written; a read or a write that waits, `EINTR` or made again under `SA_RESTART`: alarm-io-intr-run,
+  rv-crt-four-2's ctl-intr1 and fw-intr1), and reaches a thread that computes at the end of ci's preemption budget: once a
+  program has several threads or has armed a timer (crt's `Watch`), each call and each back edge of a loop counts against the
+  budget (20000), the timer looked for and the pending signals delivered at its end, the other threads run (a loop that spins
+  on a flag without a call: itimer-real-run, alarm-spin-exit-run, alarm-default-run, thread-spin-run). The interpreter's every
+  loop counts once `Watch` is set; cf2g's compiled loops count unless every turn surely passes a call through `ci.Enter` (a
+  call of a function of the program's code that cf2g compiles, in the loop's condition, its step, or its body outside any
+  branch, with no `continue`, `goto`, label or `switch` in the body: a native's or a builtin's call, a call through a pointer
+  or a library unit's, and one in a branch never spare a loop; the reading of crt-signals-1223, F2, loop-call-count-run), when
+  the program names a function that can bring a signal or a thread (cf2g's `watch-names`: `__libc_sigaction`, `alarm`,
+  `setitimer`, `__clone` and their kin, and `syscall`, through which a program reaches any of them without naming one:
+  syscall-timer-spin-run), every other program's Go as before. A loop counts its turns in a local and counts them against the
+  budget every 1024 (ci's `EdgeTurns`): a tight loop of 2e7 turns on the interpreter, 10 runs each on a host at load 11, took
+  43.6 ns a turn before and 45.7 after with no thread or timer, 44.4 and 46.7 with `Watch` set (+5% both; counting each turn
+  against the budget had cost +17%), accepted for the interpreter (the coordinator, 2026-12-23); compiled by cf2g with a
+  thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). The native code
+  of the core's emitter (flatrun --native) counts too: a back edge's poll that runs out yields to Go (CR12-P9), and that yield is
+  its `pollBudget` back edges (16384), each counted against the budget as the interpreter counts its own (`ci.BackEdges`), so a
+  native spin is preempted after as many back edges as an interpreted one (atomic-spin-1223: a C11 spin on `atomic_load` and an
+  `atomic_flag` lock held across a call ended on every route but the native one). `CI_BACKEDGES=off` counts none, the control:
+  test/core/kernel/spin-atomic.c's spins (`bin/core-kernel native-sample --only spin`, on the evaluator and natively) end under
+  the count; without it, `CI_BACKEDGES_FAULT=N` ends a run by a named fault once N times `EdgeTurns` back edges went uncounted
+  while a thread or a timer could run (SIGALRM's 142, "a spin past its budget: M back edges uncounted"), so each control says why
+  it ended rather than meeting a timeout; every case that waits on another thread or a signal is controlled on both routes (a
+  leaf's spin has its call, an uncontended CAS loop nothing to wait for). The limits:
+  `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux
+  keeps them); a signal reaches a
+  computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
+  (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
+  armed and no child; several, the scheduler's), and with a child it waits on. `wait4`
+  without `WNOHANG` waits for the host's wait on a goroutine of its own, as a pipe's read does: the other threads run, a
+  signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made again), the host's wait kept for the restarted
+  call, and `wait4(-1)` waits for whichever child ends first, as do_wait does, the eldest of those already ended, as do_wait
+  walks the children in the order they were made (wait-any-run, where crt waited for one child of its map alone;
+  wait-both-ended-run, where it took them in Go's map order; wait4-intr-run; F3: the host's wait held the thread to the
+  child's end). A child's end is a `SIGCHLD` for the process (crt-silent-1223; sigchld-run), as do_notify_parent sends it: found
+  by a `waitid` that leaves the child to be waited for, raised at the next look as `ITIMER_REAL`'s signal is, before any wait
+  gives the child; `si_code`, `si_pid`, `si_status` and the times the host's; two ends while one is pending one signal, the
+  first's siginfo; the wait that the child itself ends is answered with it and never `EINTR` (do_wait looks at the children
+  again before it looks for a signal); under `SIG_IGN` and `SA_NOCLDWAIT` the child is gone at its end and a wait for it lasts
+  to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept. The limits: a child's stop and its
+  going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
+  the program (a child's `kill` of its parent: `getppid` answers 1).
+- **Answers of the process and the host** (crt-silent-1223; each was given in silence, the call answering as if done):
+  `CLOCK_PROCESS_CPUTIME_ID`, and so musl's `clock()`, is the host process's processor time, as `getrusage` reports it (the
+  runner's own reading and compiling of the program counted), and `CLOCK_THREAD_CPUTIME_ID` the same, a thread's own time not
+  kept apart (clock-cpu-run; they gave the time since the start plus 1000 s, so a sleep counted). `madvise` checks as Linux
+  does, and `MADV_DONTNEED` makes private anonymous pages read as zeros, keeps a shared mapping's bytes and gives a file's
+  mapping the host's own answer (madvise-dontneed-run); the other advices change no byte. `setrlimit` and `prlimit64` keep a
+  limit that binds nothing a crt program does and `RLIMIT_NOFILE`, which binds the descriptors, and `getrlimit` shows them
+  (rlimit-set-run), a `vfork` child's its own (child-rlimit-run); a hard limit raised is `EPERM`, as for a program that is not root's.
+  `RLIMIT_STACK`'s soft limit from crt's own size up to the hard one is kept and shown, answer 0, since programs raise it before a
+  deep recursion (rlimit-stack-run), and binds nothing: a named limit, ci's own bound of calls stays what ends a run. A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
+  (handler-pid-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
+  (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
+  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept) or of a file's mapping `mremap` grew (a copy),
+  `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
+  `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
+  asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
+- **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
+  (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
+  mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
+- **Page protections** are kept (leftovers row 53, page-protect-run): `mmap`'s `prot` and `mprotect`'s, as x86 reads them (no
+  `PROT_READ`, `PROT_WRITE` or `PROT_EXEC`: no access; no `PROT_WRITE`: read-only; else read-write). A store into a read-only
+  page and any access to a `PROT_NONE` page is a SIGSEGV at the first byte refused, its `si_code` `SEGV_ACCERR` (an unmapped
+  byte's `SEGV_MAPERR`; a store into the static read-only storage `SEGV_ACCERR` too); a handler that cures it by `mprotect`
+  and returns has the access made again (the 12-22 sweep's run/a13.c, rvclr-a13.c: 5). `mprotect` splits a mapping it covers
+  in part and answers as Linux's do_mprotect_pkey, in its order (mprotect-edges-run, the review of ccdadab15a, L1 and M2):
+  `EINVAL` for both `PROT_GROWSDOWN` and `PROT_GROWSUP`, then for an address not page-aligned; 0 for a length of 0; the length
+  rounded up to whole pages (a length of 1 protects the page), `ENOMEM` for an end that wraps; `PROT_SEM` accepted, any other
+  bit past `PROT_READ`, `PROT_WRITE` and `PROT_EXEC` `EINVAL`, a single GROWS bit too (no mapping of crt's grows); `ENOMEM` at
+  the first unmapped page, the pages before it changed; a system call's buffer in a page it may not write (or read) is its
+  short count or `EFAULT` as above. A growing `mremap` moves the mapping's protection with its pages; a range of two
+  protections (two mappings to Linux) is `EFAULT` (mremap-protect-run, the review of ccdadab15a, M1). Its lengths' edges are
+  `EINVAL` with nothing unmapped, as Linux's raw `mremap` answers: a length that rounds to 0 (an old one of 0 is a shared
+  mapping's alone) or one past the user address space, 47 bits (mremap-huge-run, the review of 2dc6514e3e; musl's wrapper
+  answers `ENOMEM` itself for a new length past `PTRDIFF_MAX`). `PROT_EXEC` is kept beside them, a slab's X, for the machine
+  emulators alone (emu-protect-1223: crt the one keeper of the pages' protection, emu's fetch asks X): no access of crt's
+  reads it, so a C program's answers are the same with it and without, a mapping split where only `PROT_EXEC` changes included
+  (mprotect-exec-run).
+- **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
+  stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
+  thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to
+  the program's handler on its `sigaltstack`, as Linux's, and with no handler the program's end, 139 (stack-guard-handler-run,
+  stack-guard-default-run, the review of e2b2989a27, S1). Frames are allocated downward; comparing addresses of different
+  objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs
   holding pointers, unions that pun types, all see the bytes the reference lays out (§12.3), since
   layout, not the address values, is the observable part.
@@ -2440,18 +2791,24 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 | `__int128`, `unsigned-__int128` | 16 | 16 | |
 | `(bit-int N)` | 1 for N ≤ 8, 2 ≤ 16, 4 ≤ 32, 8 ≤ 64, else 8·⌈N/64⌉ | as its size up to 8, else 8 | the psABI's: two's complement, the unused high bits of the last unit unspecified on store (gcc 15.2 measured: `_BitInt(129)` is 24 bytes, align 8; `BITINT_MAXWIDTH` 65535) |
 | `float`, `double` | 4, 8 | 4, 8 | IEEE 754 binary32, binary64 |
-| `long-double` | 8 | 8 | IEEE 754 binary64, `double`'s (CS35, §12.5; the reference's is 16 bytes, align 16, x87 80-bit extended) |
+| `long-double` | 16 | 16 | x87's 80-bit extended, as the reference's (§12.5) |
 | `_Float128` | 16 | 16 | IEEE binary128 (out of eval, §14) |
 | `(complex T)` | 2·T | T's | real then imaginary |
 | `_Decimal32/64/128` | 4, 8, 16 | 4, 8, 16 | BID encoding (out of eval, §14) |
 | pointers | 8 | 8 | the address |
 | `wchar_t`, `char16_t`, `char32_t` | 4, 2, 4 | 4, 2, 4 | `int`, `unsigned short`, `unsigned` |
 | `size_t`, `ptrdiff_t`, `intptr_t` | 8 | 8 | `unsigned long`, `long`, `long` |
-| `max_align_t` | 16 | 8 | musl's `struct { long long __ll; long double __ld; }`: with `long double` as `double` (§12.5) its size is 16 and its alignment 8, the reference's 32 and 16; `malloc` still returns 16-byte aligned blocks (mallocng's unit) |
+| `max_align_t` | 32 | 16 | musl's `struct { long long __ll; long double __ld; }`, as the reference's; `malloc` returns 16-byte aligned blocks (mallocng's unit) |
 
 Floating-point: `FLT_EVAL_METHOD` 0 (each operation rounds to its type), round to nearest, IEEE 754
-arithmetic (Annex F) for `float`, `double` and `long double` (which is `double`, §12.5).
-The floating environment (`fesetround`, exception flags) is CS34's.
+arithmetic (Annex F) for `float` and `double`, x87's in software for `long double` (§12.5).
+The floating environment (`fesetround`, exception flags) is CS34's: round to nearest only (CS34 (a)). `fesetround` of another mode,
+and `fesetenv` of an environment with another rounding, answer -1 and change nothing, as C has a mode that cannot be set
+(7.6.4.2; c-left-3-1223: they answered 0, `fegetround` gave the new mode, and `float`, `double`, `rint`, `nearbyint` and `lrint`
+went on to nearest). `feupdateenv` is musl's, which does not look at `fesetenv`'s answer and gives 0. The software formats have all
+four modes in crt; a unit's own fixture turns them by musl's internal `__fesetround`, no program's name. A native executable's
+two units have the four modes, and its `fesetround` answers 0 for each (arbace.kernel.native.exe). test/c/run/fesetround-refused.c;
+gcc.dg/bitint-31.c, which does not read the answer and asks `_BitInt`'s conversions in each mode, is class `fenv`'s.
 
 ### 12.3 Layout
 
@@ -2500,8 +2857,145 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's
   alignment (1 when packed, capped by `#pragma pack`); an unnamed bit-field's type aligns the record; a zero-width bit-field ends
   the run it follows and aligns the record and the next member to its type, and is ignored after a non-bit-field. `gcc_struct`,
-  the default here, undoes it (of the two, the first written wins); `-mms-bitfields` itself is not read. Measured:
+  the default here, undoes it (of the two, the first written wins); `-mms-bitfields` itself is refused by name (below). Measured:
   `test/c/run/ms-struct.c`.
+- **gcc's options the read does not model are refused by name** (K1, crops-silent-2-1223, and its review's F2; the one table built as
+  recommended, not ruled by the user): one table,
+  arbace.repr.c.host's `unmodelled-options`, a row an option with the crops that refuse it and why. `-mms-bitfields`,
+  `-fpack-struct` (and `=N`), `-fshort-enums`, `-fshort-wchar`, `-mlong-double-64`, `-mlong-double-128`, `-m96bit-long-double`,
+  `-m32`, `-mx32`, `-m16`, `-mabi=ms`, `-fpcc-struct-return` (every aggregate returned in memory) and `-fsso-struct=big-endian`
+  (C only, as gcc's; its attribute's form the checker refuses) change a type's size, its layout or the calling convention, which
+  the forms do not carry; `-mpc32`, `-mpc64` and `-mfpmath=387` (or `both`, `sse+387`) x87's arithmetic, where ci computes in
+  SSE's precision. The read refuses a file given one (`read-refused option`, class `abi`) where it dropped the option and ci ran
+  the program in another meaning. Their defaults are taken. C++'s own route refuses the same rows but `-I-` and
+  `-fsso-struct` (arbace.cpp.codegen's `gen-file`; the auto route gives such a program to clang), and `-funsigned-bitfields`,
+  which it does not model.
+- **Every option is judged by an allow-list** (c-options-1223, D1-D7; built as recommended, not ruled by the user): no option
+  is dropped. arbace.repr.c.host's `option-verdict` reads gcc 15.2's own option records (test/c/gcc-options.edn, generated
+  from the pinned tarball's x86_64-linux `.opt` files by `bin/repr-c gcc-options`, checked by `--check`: a record's class,
+  Warning, Optimization, Param, its arity and whether it is one variable) and gives each spelling one of three verdicts, the
+  first row that matches deciding (`unmodelled-options` above, then file-config's own branches, then `option-rules`):
+  - *modelled*: kept in `:args`, so the reference is given it (bin/lib/ci/record-ref) and a read configured again from the run
+    list's line (`list-args`, `list-opts`: arbace.c.run's nodes-list, cf2g's compile-list) is the read's (D1): the standard,
+    `-D`, `-U`, `-I` and the directory flags, `--embed-dir`, `-O`'s levels (`__OPTIMIZE__`, `__OPTIMIZE_SIZE__` for `-Os` and
+    `-Oz`, `__NO_INLINE__` kept under `-fno-inline`), the char and bit-field signedness, `-trigraphs`, `-fpreprocessed`,
+    `-pedantic`, `-Wpedantic`, `-pedantic-errors`, `-fpermissive`, `-Wno-implicit-int`, the `-Wno-` of the C23 and C2y
+    compatibility pedwarns, `-fno-builtin` (and `-fbuiltin`), `-fwrapv`, `-fwrapv-pointer`, `-fno-strict-overflow` (ci's own
+    rule), `-ftrapv` (a named limit, §13.2: the reference is given it too), and `-fexec-charset=` (the read judges no character constant; a run refuses it);
+  - *modelled by gcc's macros* (D5): an option whose whole effect on what ci computes is a set of predefined macros, plus
+    effects ci already has (no builtins, inlining off), given its macros by gcc's own `-dM -E` difference
+    (test/c/gcc-macros.edn): `-ffreestanding`, `-fpic` and its kin, `-pthread`, `-fexceptions`, `-fstack-protector*`,
+    `-fcf-protection`, `-march=` and `-mtune=`, and the x86 ISA options (a builtin ci lacks is refused by name when called).
+    While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken; one gcc
+    refuses (`-mtune=i686` on x86-64) is refused with gcc's words; one that changes `__BIGGEST_ALIGNMENT__` (`-mavx`'s 32,
+    `-mavx512f`'s 64) is refused as a layout, since a bare `aligned` is ci's 16. The file is main's run of
+    bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
+    Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
+    ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
+  - *modelled for the builder*: `-fgnu89-inline` and `-fno-gnu89-inline` (built as recommended, not ruled by the user): their macros
+    (`__GNUC_GNU_INLINE__` or `__GNUC_STDC_INLINE__`) and the unit's `:gnu89-inline`, which arbace.c.build's `inline-only`
+    takes over the standard's default (an `extern inline` definition emits no body); `-fcommon` and `-fno-common`, the unit's
+    `:common` (crops-silent-2-1223);
+  - *taken*: changes nothing a UB-free program computes or the dg judge compares, so left out of `:args` and the reference's
+    arguments: gcc's Warning class (the dg judge compares error lines only), Optimization class (ci gives `-O0`'s answers),
+    Param class, dumps, reports and debug information, the defaults of x86-64 Linux restated (`-m64`, `-mlong-double-80`,
+    `-mfpmath=sse`, ...), code generation and the link (`-mno-stv`, `-flto`, `-Wno-psabi`, ...), and the preprocessor's output
+    form (`-P`, `-M`, `-fdirectives-only`);
+  - *refused by name*, the file a refusal of class `option` with the option and its kind: gcc's arithmetic past IEEE's
+    (`-ffast-math` and its parts, `-Ofast`, `-fexcess-precision=`); `-frounding-math` and `-fsignaling-nans`, since ci folds
+    what gcc then leaves to run time (an inexact `long double` operation's `FE_INEXACT`, a signaling NaN constant folded
+    quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
+    are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
+    character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
+    `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
+    to another tool (`-Wl,`, `-Xlinker`, ...); the build host's processor (`-march=native`); a standard gcc's C has not
+    (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
+  The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
+  is neither), each spelling of an accumulating one counts (`-D`, `-Werror=`); a Separate option takes its next word (`-isystem
+  DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s code generator
+  (arbace.cpp.codegen's `gen-file`, D6) refuses by the same table's `:cpp` column: g++'s standards, C++'s own options
+  (`-fno-rtti`, `-fstrict-enums`, ... the ones its run lists keep), g++'s `-dM` differences (test/cpp/gxx-macros.edn) where they
+  are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
+  (bin/lib/cppi/lists.bash's `cppi_opts`) keep their named options and drop the rest on both sides, but the ones the run route
+  refuses by name (below).
+- **C++'s run lists and run route** (c-options-cpp-1223, main's rulings, built as recommended, not ruled by the user): the
+  lists read every `dg-options` and `dg-additional-options` directive of a test in DejaGnu's order (bin/lib/cppi/dgopts.awk:
+  quoted, braced or one bare word; `dg-options` replaces the flags so far, `dg-additional-options` appends), a target-selected
+  one counted when its selector holds on the reference host, read as GCC's target-supports-dg.exp reads it (619-760; the
+  reader's CP1): `target WORD` an effective-target keyword, `target {E}` E's selector expression (`! A`, `A && B` or `A || B`,
+  two or three elements exactly; one braced word, `{ c++11 }`, that word again, a keyword or a triple: the reader's CP1R), any
+  other list (`target A B`, `{ A B }`, `{ A && B && C }`) target triples, matched against the host's triple and never a
+  keyword; `c++NN`, `c++NN_only` and `c++NN_down` at the flags so far
+  (check-flags: their `-std=` words, neither `-ansi` nor `--std=`, else the run's own standard); the other keywords from
+  test/cpp/dg-targets.edn, then test/c/dg-targets.edn (a selector neither decides fails the list by name when it would change
+  the program's STD or ARGS); `-ansi` is `c++98` in the STD column, `--std=` is `-std=` (g++'s driver), and the last of them
+  wins. The run route refuses by name, before either route
+  (bin/lib/cppi/route.bash's `cppi_run_refusal`, the row `option-refused OPTION: WHY`, test/cpp/divergences.edn's `permissive`
+  and `option-refused`): `-fpermissive` (errors made warnings, which our front end does not know), an `-fabi-version=` other
+  than g++ 15.2's default 20 (0 is the latest; a larger one is warned of and 20 used: c-family/c-opts.cc) and an
+  `-fabi-compat-version=` other than 13, `-fnew-ttp-matching` and `-fno-new-ttp-matching`, `-fno-implicit-templates`, an `-O`
+  level in a program whose code (its comments and literals aside, bin/lib/cppi/code.awk) names `__OPTIMIZE__` or
+  `__NO_INLINE__` (neither side is given an `-O` level, the judge's `-O0` is
+  C's rule), `-fno-threadsafe-statics` in a program whose code names threads, `-funsigned-bitfields` (a layout, as the table has
+  it), the sanitizers' `-f(no-)sanitize` spellings and the rest of the table's instrumentation row (`-fprofile-arcs`,
+  `-ftest-coverage`, `--coverage`, `-fprofile-generate`, ...: a run with no report or profile is not the test the option asks
+  for), and the last of `-frange-for-ext-temps` and `-fno-range-for-ext-temps`, or of `-fstrong-eval-order`,
+  `-fno-strong-eval-order` and `-fstrong-eval-order=`, when it is not the program's standard's default (range-for temporaries
+  extended from C++23, the evaluation order `all` from C++17 and `some` before: c-family/c-opts.cc); one that is the default is
+  taken, left out of ARGS as the default ABI's spellings are. `-Wabi=N` is taken (a warning's): besides its warnings it moves
+  only the default of the ABI compatibility aliases (c-family/c-opts.cc), symbols no program calls. The table's `:cpp` column agrees: those refused
+  (`:abi`, `:meaning`, `:link`), `-fstrict-enums`, `-fno-threadsafe-statics`, `-fdelete-null-pointer-checks` and the default ABI's
+  spellings taken, `-fconcepts-diagnostics-depth=` a diagnostics' option. An alias whose target takes an argument from it
+  (POSARG or NEGARG: `-faligned-new` is `-faligned-new=1`) goes back to the row that names its own spelling, when one does.
+  The two sides read one rule, each spelling matched whole (the reader's CP3): the lists keep `-faligned-new=N` with the
+  family's spellings (clang's route is given it, the table's family row models it), and the table's `:std-default` rows take
+  the range-for temporaries' and the evaluation order's spellings at the standard whose default they are and refuse them at
+  another (`:meaning`), at the program's standard on our route (arbace.cpp.codegen/gen-file) and at g++ 15.2's `gnu++17` when
+  none is given. A libstdc++ program runs here at `-O0`, where libstdc++.exp gives each test without an `-O` level `-g -O2`
+  (libstdc++-v3/testsuite/lib/libstdc++.exp 323-325): c++config defines `_GLIBCXX_ASSERTIONS` when neither `__OPTIMIZE__` nor
+  `_GLIBCXX_NO_ASSERTIONS` is defined (libstdc++-v3/include/bits/c++config 601-603), so each such program runs with the
+  library's assertions, which the testsuite's own run lacks. A named limit, no corpus row affected today: a g++.dg file that
+  mentions `-std=` anywhere runs in DejaGnu with no base standard (g++-dg.exp's g++-dg-runtest; cxx_default, c++17, where
+  its directives give none), while the lists decide `c++NN` selectors at the list's input STD (the dg-do selector's).
+- **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias
+  has its target's verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column, a target the one
+  record of its opt_enum name, mangled, that has an enum name, neither an Alias nor an Ignore, as opth-gen.awk gives them:
+  `--optimize` is `-O`, `--pedantic` is `-Wpedantic`, `-freg-struct-return` is `-fno-pcc-struct-return` by NegativeAlias), and
+  file-config reads it as its target. A row never takes or models a spelling gcc's records lack (`-fno-trivial-auto-var-init`,
+  an error of gcc 15). Under `-pedantic-errors` a pedwarn's `-Wno-` (`-Wno-pedantic`, `-Wno-vla`, `-Wno-long-long`, ... host's
+  `pedwarn-warnings`: the options of the pedwarns of gcc's C front end and libcpp that are on by default or by `-pedantic`,
+  and `-Wno-c90-c99-compat` and `-Wno-c99-c11-compat`, which suppress every pedwarn_c90 and pedwarn_c99 pedwarn) takes
+  an error away and is refused; alone it is a warning's; no corpus gives one, so the dg route and the run route refuse
+  it alike. For C++, g++'s errors by default turned off (`-Wno-narrowing`, `-Wno-changes-meaning`, `-Wno-template-body`,
+  `-Wno-delete-incomplete`) are refused, `-I-` is refused as for C, and an option modelled by gcc's macros is refused by
+  name until C++'s route applies the macros (c-options-cpp-1223). Two ISA options on one line (ix86_isa_flags' records,
+  `-march=`; one taken, as `-m64` or `-march=x86-64`, the host's defaults restated, is none, a taken `-mno-X` one only
+  where another's measured delta defines X's macro, `__X__` (`-mno-sse4`'s `__SSE4_1__`, `-mno-3dnowa`'s `__3dNOW_A__`,
+  else the whole delta of `-mX` where it lacks `__X__`), which it takes back, or where X or the other is unmeasured;
+  `-mno-xsave` always one, its UNSET mask every AMX feature's while only `-mamx-tile` implies XSAVE) are refused by name
+  unless gcc's `-dM` measured that pair (a key of gcc-macros.edn's :checked): the deltas measured alone do not add up
+  (`-mavx2 -mno-avx` keeps neither `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`: judged on the order given
+  before the families' last spellings (opts.cc 3357-3372: a later `-fwrapv` or `-fno-strict-overflow` clears `-ftrapv`,
+  whatever follows in their families, and a later `-ftrapv` clears `-fwrapv`). `-ffp-contract=` is taken: the judge is
+  `-O0`'s, which fuses nothing. The run route's read ends with the judge's own tail after ARGS, `-O0 -fno-stack-protector`
+  (arbace.repr.c.host's `judge-tail`, which bin/lib/ci/record-ref gives gcc too; arbace.c.run's `run-options`, nodes-list
+  and cf2g's compile-list), so a file whose options say `-O2` or `-fstack-protector-all` is read without `__OPTIMIZE__` or
+  `__SSP_ALL__` as gcc's judge compiles it; the dg route keeps the file's level. C++'s gen-file takes each family's last
+  spelling too. `bin/repr-c gcc-options --check` extracts the option files afresh from the pinned tarball each time, found
+  at its pin's place (test/c/corpora.edn's :fetched-into, the main checkout's too) and never fetched: a check never fetches,
+  and an absent tarball fails by the pin's name, naming `bin/repr-c gcc-tarball`, the verb that fetches, which checks the
+  download's digest before it takes the place and leaves no part; and is the oracle tier's step c-gcc-options.
+- **Two former false passes, now refusals** (c-options-1223's record rows): torture-execute/eeprof-1.c (`-finstrument-functions`:
+  the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
+  the reference, given the option now, ends 0, and the file stays refused by name, built as recommended, not ruled by the user) and
+  torture-execute/pr39501.c (`-ffast-math`, dropped on both sides).
+- **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
+  the user; `-fno-signed-bitfields` its other spelling, the last of it and
+  `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
+  says `signed`: a typedef of plain `int` gives an unsigned one, a typedef declared `signed` (through a chain of typedefs too) a signed
+  one, as gcc's grokdeclarator (`explicit_signed_p`, `INTEGER_TYPE`; `C_TYPEDEF_EXPLICITLY_SIGNED`, read back by declspecs_add_type);
+  `_BitInt`, `_Bool` and enumerations keep theirs (gcc.dg/bitint-34.c; test/c/judge/unsigned-bitfields-run.c). So are
+  `-fno-signed-char` and `-fno-unsigned-char`, `-funsigned-char`'s and `-fsigned-char`'s other spellings (CS133).
 - Padding bytes' values: zero in static storage; otherwise unspecified (6.2.6.1), and a struct
   assignment copies them (as gcc's `-O0` code does with `rep movs` or moves of the whole object).
 
@@ -2515,6 +3009,7 @@ of BLKmode, and `whole-mode` gives that mode on x86-64: a record or an array of 
 any other size is not. 90 of 91 shapes agree with gcc. The other is `*b;` of a volatile `_BitInt(200)`: ci reads it as it reads any scalar,
 gcc drops it by the same accident of its modes. DECISION CS-volatile-1 (not ruled): (a) **gcc's rule, as built**, by decision 86's "drop what gcc
 15.2 drops at -O0, and only that"; (b) every volatile aggregate read, as the standard's text reads. *Recommended: (a).*
+Every volatile access is marked in the node text, `(vol NODE)`, and a volatile local is memory, never a slot (doc/core/SPEC.md §12.11).
 
 **An object aligned above 16** (c-byval-1222, 2026-12-22; test/c/judge/byval-align-run.c, gcc 15.2's answers at eight offsets of the
 stack). A frame of ci is 16-aligned, so such an object takes its alignment less 16 bytes more and its address is rounded up at each
@@ -2535,40 +3030,16 @@ floating values as `Double` (`long double` included), a pointer as a
 NUL-terminated string out of the program's memory. From Arbace: numbers in range, strings copied into a
 fresh block. The C program's memory is its own: no Arbace object is ever in it.
 
-### 12.5 `long double` is `double` (CS35)
+### 12.5 `long double` is x87's extended
 
-The user's decision (2026-10-28, CS35): no software x87 arithmetic. In eval and AOT `long double` is a
-type of its own for the checker (`long-double`, distinct from `double` in `_Generic`, in compatibility
-and in conversions' ranks, 6.3.1.8) whose representation and arithmetic are `double`'s: 8 bytes,
-alignment 8, binary64, each operation rounded to 53 bits; `(complex long-double)` is 16 bytes, align 8.
-The reference's is the x87's (16 bytes, align 16, a 64-bit significand, exponents to ±16383), so these
-differ from gcc's runs:
+Since queue 522 (CR3 (a), the user's ruling of 2026-11-22, which reversed CS35's) `long double` is the reference's in eval and
+AOT: 16 bytes, alignment 16, x87's 80-bit extended in software (crt's `WType` Float, N 80: a 64-bit significand, exponents to
+±16383; `LDBL_MANT_DIG` 64), `(complex long-double)` 32 bytes, the layout of every struct that holds one gcc's, and musl, ci's
+libc (C5), read in the same configuration. The operations, the constants' folding and what stays outside are §14's.
 
-- `sizeof(long double)`, `alignof(long double)`, and the size, alignment and member offsets of every
-  struct, union or array that holds one (the layout rules of §12.3 applied to 8 and 8);
-  `max_align_t` among them (§12.2), and `_Alignof(max_align_t)`'s users;
-- values and output: the extra 11 bits of precision and the wider exponent range (`1.0L / 3`, `LDBL_MAX`,
-  `LDBL_MIN`, `LDBL_EPSILON`, `printf("%La")`, `%Lf` digits, `strtold`), and the integers a `long double`
-  holds exactly (up to 2^53, not 2^64);
-- the predefined macros and `<float.h>`'s `LDBL_*` of a corpus file: the reader preprocesses a corpus
-  file in the reference's configuration (`__SIZEOF_LONG_DOUBLE__` 16, `__LDBL_MANT_DIG__` 64, musl's
-  x86-64 `bits/float.h`: `LDBL_MANT_DIG` 64), so its `#if` groups and the `:lines` print's object code are
-  gcc's (§3.1's level 3 is unchanged); the constants it reads are x87 values (§8.3) that a consumer
-  rounds to `double` (`LDBL_MAX` to +∞, `LDBL_MIN` to 0, `LDBL_EPSILON` 2^-63 exactly), so a program that
-  tests them sees inconsistent limits, and is in the class;
-- musl itself, as ci's libc (C5), is read in a configuration of Arbace's where `long double` is
-  `double`: `__SIZEOF_LONG_DOUBLE__` 8, `__LDBL_*` as `__DBL_*`, and musl's own `bits/float.h` for a
-  target whose `long double` is `double` (its `arch/arm/bits/float.h`: `LDBL_MANT_DIG` 53), recorded in
-  the host data as a named configuration; musl's `LDBL_MANT_DIG == 53` paths (`frexpl`, `vfprintf`'s
-  `long double` formatting, `strtold`) then compute in `double`, as on such a target.
-
-A program whose status or output differs from the reference's because of it is in the class
-**`long-double`** (by design, citing CS35 and this section) in each level's divergences file (eval and
-AOT; read and print are unaffected, since the reader and the printer keep the reference's values and
-configuration). A run's difference is put in that class when the program declares or converts to a
-`long double` type (the checker records it per program), not by matching outputs; one that uses none and
-still differs is not this class's. The 56 c-torture/execute files that name `long double` are where the
-class is expected.
+Before it (CS35, 2026-10-28: no software x87 arithmetic) it was a type of its own for the checker with `double`'s 8 bytes and
+arithmetic, and a program whose run differed from the reference's because of it was in the class `long-double`. The class stays
+in `test/c/divergences.edn` as a guard: no program is in it.
 
 ## 13. Undefined, unspecified and implementation-defined behaviour
 
@@ -2615,6 +3086,11 @@ and `FistU64`), which cf2g's programs, the core's evaluator (the flat table's `w
 | `unsigned short` | 32, its low 16 bits | 32, its low 16 bits |
 | `signed char`, `unsigned char` | 32, its low 8 bits | 16, its low 8 bits |
 | `_Bool` | `x != 0` | `x != 0` |
+| `_BitInt(N)`, N at most 64 | its container's row (`char` to 8, `short` to 16, `int` to 32, `long` above), its low N bits | the same (a `_Float128`: 64 bits for every N, below) |
+
+`_BitInt(N)`'s row since op-corners-1223: the table answered 32 for each of them, and `(_BitInt(40))1e10`, a value it holds,
+was `INT_MIN` (test/c/run/bitint-of-float.c). Past N bits gcc leaves the container's bits (`(_BitInt(5))1000.0` is -24), ci wraps
+to N; C defines neither.
 
 So `(short)40000.0L` is -32768 where `(short)40000.0` is -25536, `(long long)-9223372036854775809.0L` and `(long long)1e4000L`
 are `LONG_MIN`, `(int)9223372036854774784.0L` is `INT_MIN`. Until then a long double's conversion was crt's `Uint64` (the
@@ -2622,10 +3098,25 @@ truncated value modulo 2^64, a NaN or an infinity 0), where float and double wer
 gcc's run recorded). The oracle tier's C records (test/c/ref-gcc15.edn: gcc's runs, their status, output digest and
 first line) hold no run of a program made to show a long double's conversion out of range, so the long double column is
 read from gcc's source, not its output; its run is owed to the oracle tier (test/c/run/ftoi-x86.c under gcc 15.2 -O0).
-`_Float128` and the decimal types keep crt's `Uint64` (gcc calls libgcc's `__fixtf*` and `__bid_fix*` for them, not
-modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
+A `_Float128` converts as gcc calls libgcc for it (the 12-22 sweep's row 4; before, crt's `Uint64`, the truncation's low
+bits: `(int)(1e10F128 * one)` was 1410065408): `expand_fix` has no TFmode instruction, so a target of 32 bits or fewer takes
+`__fixtfsi` or `__fixunstfsi` (a narrower one converted to SImode first, its signedness kept, then its low bits) and a 64-bit
+one `__fixtfdi` or `__fixunstfdi`. Those are soft-fp's `_FP_TO_INT`: truncation; out of range, an infinity or a NaN the end
+of the range on the operand's sign (an unsigned conversion's 0 for a negative operand) with FE_INVALID; else FE_INEXACT for
+a fraction dropped. Its place is ci's `WFix` over crt's `QFix`, which W2I, cf2g's programs, the flat table's `w2i` and cgo's
+Go call (the native pilot refuses the conversion, as before; c2r's own translation is its slice's). Control:
+test/c/run/q128-to-int.c (its own verdict, which gcc 15.2's run gives too). The decimal types keep crt's `Uint64` (gcc
+calls `__bid_fix*`, not modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
 emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 column, from the value's exponent and
-significand), amd64's wide class its step (CR12-A13). This is x86-64's rule on every host; an arm64 C target would need its
+significand), amd64's wide class its step (CR12-A13). Each conversion that gives its integer
+indefinite value (or the unsigned 64-bit sequence's 0 past 2^64) raises FE_INVALID, as `cvttsd2si` and `fistp` do: crt's
+FFlags, set by ci's `cvtt64` and `cvtt32` and crt's `Fist` and `FistU64` (the 12-22 sweep's row 5; before, no flag:
+`(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is not
+raised by these conversions (nor by ci's double arithmetic). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
+raise it on their indefinite paths (fcvtzs never runs there); amd64's `gen-f2i` when cvttsd2si's result is the indefinite
+value and the operand is a NaN, below the range, or past its upper end, and its `x87-to-int!` from the x87's own IE
+(cleared on the u64 path of 2^63 to 2^64); the control `--f2i-no-invalid` drops it. Control: test/c/run/ftoi-invalid.c
+(its own verdict, which gcc 15.2's run gives too). This is x86-64's rule on every host; an arm64 C target would need its
 own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
 
 **A constant's conversion** (decided, queue 814, review 814's H1; carried as recommended, a non-author's review to follow)
@@ -2684,12 +3175,115 @@ an object through a `const`-qualified lvalue that is not in read-only memory. Th
 `ub`; the checked mode (the REPL's default, CS9 (a)) reports the ones its block table sees: a load or
 store outside a live block, a `free` of what was not allocated, a null dereference.
 
+**A named limit: a 32-bit parameter called through a pointer of another type** (6.5.2.2p9, undefined): a function that takes an
+`int` called through a pointer to a function that takes a `long` keeps the caller's 64 bits in its parameter: given
+`0x1ffffffff`, gcc's code reads the low 32 bits (-1) and ci's 8589934591. ci narrows a prototyped parameter of 8 or 16 bits at
+the function's entry, as gcc's callee code does (crops-silent-1223, test/c/run/param-narrow.c), and a 32-bit one is not narrowed.
+Two units of this kind (`test/c/call-types/r4a.c` with `r4b.c`: an `unsigned (*)(int)` and an `int (*)(unsigned)` of functions
+defined with `int`) print `1 1` on ci, gcc `1 -1`: the result is held (below), the argument is not. Narrowing every 32-bit
+parameter at the entry of a function whose address is taken would cost the callbacks of every right program (ci-call-types-1223;
+built as recommended by main, 2026-12-23, not ruled by the user).
+
+**A call between two declarations of other integer widths** (ci-call-types-1223; built as recommended by main, 2026-12-23, not
+ruled by the user). Two units may declare one function with other integer types (6.5.2.2p9; an LLVM module's i32 is lowered as
+`unsigned`, musl's `int` is signed). The x86-64 ABI holds the width at each end: the caller reads a narrow result at its own type,
+the callee a narrow parameter at its own. ci did neither for a direct call, so `unsigned getc_unlocked(void *)` kept musl's -1 and
+never compared equal to 4294967295u (Lua's io.lines on llvmi looped). Now the width is decided where the call is resolved
+(arbace.c.build's `call-width`): link-text decides a fragment's `(cv ?yN ...)` by the chosen definition's `:sig` (fragments'
+format 4), and build-program-direct by the same chosen definition, both through one helper (`link-sig`), which follows an alias
+to its target as the call's own id does (fn-target), so both texts agree. An alias is no exception: musl's
+`weak_alias(getc_unlocked, fgetc_unlocked)` and its other int functions of that kind (`fputc_unlocked`, `fseeko`,
+`fileno_unlocked`, `_IO_getc`, ...), or a unit's `__attribute__((alias))`, take their target's widths.
+- **A result** the caller declares narrow, which the definition returns at another width: converted to the caller's type,
+  `(cv DECL (call ...))`.
+- **An argument** the definition takes narrow, which the caller passes at another width: converted to the definition's type,
+  `(ai (cv DEF ...))`. Without a prototype (an unprototyped or an implicit declaration) the caller's width is the argument's
+  promoted type's, held to the definition's parameter all the same.
+- **Equal widths keep their text:** no conversion is written, so a program whose declarations agree links to the text it had
+  (musl's whole text unchanged). A native's widths are not known at the link: its calls are left as they were.
+- **A call through a pointer** converts its narrow result already (LLS21 (a)); a callback's result reaches the library through
+  one (qsort's comparator, r3). Its argument is the limit above.
+- **From an LLVM module** (arbace.cpp.lower under llvmi): the module's own functions whose address it takes read their i32
+  parameters at entry (`addressed-fns`), so a pointer call of another declaration reaches them at their width; and a call
+  through a pointer hands an i32 argument as an `int`, sign-extended, since the library's int is signed and a C callee reads it as
+  ci holds it. The IR does not say which (x86-64's clang marks no i32 `signext`), so an `unsigned` C parameter given 2^31 or more
+  through a pointer reads it sign-extended: a named limit. Measured on musl's srand and htonl (`call-ptr2.ll`): both equal to
+  lli, since their unsigned arithmetic narrows first; a C callee that compares such a parameter before any arithmetic would
+  differ.
+- **Rows**, each failing first, in `test/c/call-types/` (`rows.tsv`, run by `bin/lib/ci/call-types`, each output held to
+  gcc's or lli's `NAME.out`, r4's to its `NAME.limit`): r1 (a result: `0 0` before, `1 1` now), r2 (an argument: `1 -1`, now
+  `-1 -1`), r3 (a callback: passing before and now), r4 (the limit), r5 (through aliases, musl's fgetc_unlocked and a unit's
+  attribute: `1 0` and `0 1` before, gcc's `1 1` and `1 -1` now), r6 (gnu89: an unprototyped and an implicit declaration, `1 1`
+  before, gcc's `-1 -1` now), r7 (gnu17, the unprototyped one, `1` before, `-1` now), `call-widths.ll` on llvmi (`0 0 1 0 -1` before,
+  `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
+  `call-ptr2.ll` (the limit's probe, equal to lli). Each `.out` is lli 23.1.5's on the module without its target lines.
+
+**A named limit: `-ftrapv`** (crops-silent-2-1223's review; a limit rather than a refusal as built as recommended, not ruled by the
+user): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's
+wraps, as without it (the overflow is undefined, 6.5p5). The read takes the option rather than refuse it, since a kept pass gives
+it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on the abort runs on.
+
 ### 13.3 Unspecified behaviour
 
-- **The order of evaluation** of operands and arguments (6.5.1). ci takes the order gcc 15.2's `-O0`
-  code takes on x86-64 where the corpora show it: **a call's arguments right to left**, the operands of
-  an operator left to right (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at
-  `-O0` and `-O2`, `f(1)` first under clang 23). The alternative is CS31's.
+- **The order of evaluation** of operands and arguments (6.5.1). **A call's arguments right to left**, the order gcc 15.2's
+  `-O0` code takes on x86-64 (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at `-O0` and `-O2`, `f(1)` first
+  under clang 23). **The operands of an operator in gcc's order**, which is left to right but for one case: gcc's `-O0` reads a
+  variable operand after the other one where fold-const.cc's tree_swap_operands_p puts the variable last (`G + f ()` reads G after
+  f's call). ci follows gcc there, for complex operands and for plain scalars (§11.2, "The operands' order"; arbace/c/build.ae's
+  `reads-late?` and `swap-late?`): the user's ruling of 2026-12-22 21:28 UTC, built by c-order-1222.
+  The alternative is CS31's. c-order-core-1222 states the rule once (build.ae's `reads-after?` and `reads-before?`), which the
+  core's raising asks too, so that cgo and c2r follow it (doc/core/SPEC.md, "Operand order (`:c.late`)"), and its review added
+  gcc 15.2's answers to its probes (-O0 and -O2 alike; the review's data/rv-c-order-core/ and the cure round's
+  data/c-order-core-cure/): a right operand that begins with an evaluation of its own, a comma expression's left part or a
+  variably modified type's size (a COMPOUND_EXPR: fold-const.cc's fold_binary_loc hoists its first part before the operation
+  for every binary operator, after STRIP_NOPS, and fold_unary through a conversion), is evaluated before a variable on the
+  left whatever the operator and the mode (`g + sizeof (int[f ()])`, g an int: 112, `g - sizeof (int[f ()])` 88, `g - (f (),
+  0)` 100, `g / (f (), 1)` 100; build.ae's `hoisted-form?`; size-order.c, operand-order.c); a real operand added to or
+  subtracted from a complex variable is evaluated last (`gd () + z` reads z first: 4, `gd () - z` 2; `gd () * z` and `gd () ==
+  z` keep the source's order; operand-order.c); an assignment takes
+  its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
+  updates arr[2]; place-order.c).
+- **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
+  expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
+  operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
+  call), and so do cgo and c2r. C leaves the order open and the user's ruling speaks of plain operands: not built. gcc 15.2's
+  answers against ci's (g, gu, gl set to 1 and the call setting them to 100 and returning 3; z to 1, g1 returning 3):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `g * 2 * f ()` | 600 | 6 |
+  | `2 * g * f ()` | 600 | 6 |
+  | `gu + 1u + fu ()` | 104 | 5 |
+  | `1u + gu + fu ()` | 104 | 5 |
+  | `gu * 2u * fu ()` | 600 | 6 |
+  | `gu - 1u + fu ()` | 102 | 3 |
+  | `(gu ^ 1u) ^ fu ()` | 102 | 3 |
+  | `(gu \| 4u) \| fu ()` | 103 | 7 |
+  | `gl * 2 * fl ()` | 600 | 6 |
+  | `-g + f ()` | -97 | 2 |
+  | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
+
+  The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
+  pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
+  `a OP (x, y)` is `x, a OP y` for every binary operator, whatever a is (a call, an operation, a pointer, a complex value) and
+  whatever y, applied from the inside out. Not built, a named limit: it needs the comma's left part between the right operand
+  and the left one, which the core's unit cannot order (an `scf.comma` is one operation: a mark of its own and a split in
+  cgo's and c2r's printers, c2r's comma being one Rust block, and in ci's builder). gcc 15.2's answers (the cure round's
+  order-ask2.gcc152.txt; f sets g to 100, p to a + 2 and z to 100 and returns 3, h sets g to 7 and returns 5):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `p + (f (), 1) - a` (p was a) | 3 | 1 |
+  | `h () + (f (), g)` | 12 | 105 |
+  | `g - (h (), f ())` | 4 | -2 |
+  | `g + 1 - (f (), 0)` | 101 | 2 |
+  | `g * 2 - (f (), 0)` | 200 | 2 |
+  | `__real__ (z - (f (), 1.0))` | 99 | 0 |
+
+  Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
+  `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
+  the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
+  `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3, `(gu & 6u) & fu ()` 0).
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their
@@ -2702,7 +3296,7 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 The reference's, all fixed by the target: `char` signed; `CHAR_BIT` 8; integers two's complement with
 no padding bits; conversion to a signed type modulo 2^N; `>>` arithmetic; plain `int` bit-fields
 signed; multi-character constants as §8.2; the source and execution character sets UTF-8; `wchar_t`
-`int`; `long double` the reference's x87 type at read and `double` in eval and AOT (§12.5);
+`int`; `long double` the reference's x87 type at read, in eval and in AOT (§12.5);
 `__STDC_IEC_559__` 1; the headers' answers are musl 1.2.6's with gcc's freestanding headers as
 CS32 settles (musl 1.2.6's `<stddef.h>` defines no `nullptr_t` and no `unreachable`, its `<stdarg.h>` no
 one-argument `va_start`, its `<limits.h>` no `BITINT_MAXWIDTH`, and there is no `<stdbit.h>`: measured
@@ -2715,8 +3309,8 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 
 | construct | why out |
 |---|---|
-| ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
-| ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's |
+| ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, two blocks' functions of one name each their own (c-left-3-1223: the last one's ran for both), a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
+| ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's; `__real__` of a real object is that object, a place too (c-left-3-1223; test/c/run/real-of-real.c) |
 | a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
 | inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
 | ~~GNU vector types (`vector_size`, `__builtin_shufflevector`, `__builtin_convertvector`)~~ | in since 2026-11-17 (CS320 (a), the user; doc/C23-SURVEY.md, "As built: GNU vector types"): lanes in memory, element-wise operators, comparisons, subscripts, broadcast, the shuffles, `convertvector`, SSE2's `cmp*pd` and `movmskp[ds]`; the `_mm_*` functions of Arbace's headers still declared only |
@@ -2731,7 +3325,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);
-`long double` was in as `double` (§12.5), not as x87 extended arithmetic, its differences the class
+`long double` was in as `double` (§12.5, CS35), not as x87 extended arithmetic, its differences the class
 `long-double` (until queue 522, below).
 Since queue 522 (CR3 (a), the user's ruling of 2026-11-22) `long double` (and `_Float64x`) is x87's extended in software
 (crt's WType Float, N 80: 16 bytes, 16-aligned, a 64-bit significand with its integer bit, LDBL_MANT_DIG 64), as c/target's
@@ -2739,6 +3333,9 @@ ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` temp
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
 signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+A conversion between two of these formats, or one of them and `_Float16`, is an operation too (Annex F): it quiets a signaling NaN
+and raises FE_INVALID (`r32` and `r16`; test/c/run/snan-convert.c), where a copy at one type keeps its bits (op-fcv-1223).
+A program reaches no other direction: `fesetround` and `fesetenv` refuse them (§12.2, c-left-3-1223).
 **A wide NaN keeps its sign and payload** (queue 854, after-tag 149 and 150). An operation of the software formats with a NaN
 operand gives that NaN, quieted (FE_INVALID when an operand is signaling): of two, long double takes x87's (Intel SDM vol. 1,
 Table 4-7: the larger significand, so a QNaN before an SNaN; equal ones the positive) and `_Float128` libgcc's soft-fp on x86
@@ -2775,6 +3372,14 @@ folds by its imaginary part, 10.0 (v11, 1), and `(1e308 + 0.0i) * 10.0`, `(1e308
 (`*cx-part*`), is undone. A product or quotient of two complex operands (`mpc-part`, `mpc-quot-part`: do_mpc_ckconv) folds both
 parts or none (v19); a conversion to a complex type converts each part as a real one (`complex-pcv`, `conv-res`: an overflow
 too), a declined part staying none (item 368's round, data/885s v25, 25). 884-run's v11, v13 to v20 and v24 to v27.
+
+**Decimal constant expressions too** (c-real-1223). They were folded through doubles, in silence: `0.1DD + 0.2DD == 0.3DD` was 0,
+`1E-383DD > 0` 0, `(_Decimal128) 0.1DD` a double's digits. A decimal constant's `:ld` is its exact value on its format's grid
+(`dec-grid`: rounded once, half to even, IEEE 754's preferred quantum, a subnormal's digits dropped), and it goes the way of the wide
+types' below. A binary value converted to a decimal format that holds it has the quantum nearest 1, as libgcc's at run time (gcc's
+own folding gives 100.0 as 10E1: equal, other bytes). A decimal operand beside a binary floating or a complex one is refused, the
+constraint of C23 6.5 (`dec-mix!`). A decimal NaN compares unordered in ci's evaluator too (`WCmp`). test/c/run/decimal-const.c,
+decimal-nan.c.
 
 **Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
 `long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a

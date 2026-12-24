@@ -14,6 +14,9 @@
 # test/core/kernel/haskell-results.edn; without it a run is judged against the record when it exists (no recorded pass may
 # fail). The judge: GOMEMLIMIT 2GiB unless set.
 
+. "$root/bin/lib/core/judged.bash"
+. "$root/bin/lib/core/named.bash" || return 1
+
 run_haskell() {
   local which=both step=1 from=0 own= only= record= libs progs pins d rc
   while [ $# -gt 0 ]; do
@@ -53,10 +56,13 @@ run_haskell() {
       awk -v s="$step" -v f="$from" '(NR - 1 - f) % s == 0 && NR - 1 >= f' >> "$d/all.tsv"
   fi
   if [ -n "$only" ]; then
-    awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' "$only" "$d/all.tsv" > "$d/list.tsv"
+    named_rows "$only" "$d/all.tsv" > "$d/list.tsv" # the list read as named_unjudged reads it (judges-named-1223's review, F11)
   else
     cp "$d/all.tsv" "$d/list.tsv"
   fi
+  # a named run fails each module it did not judge, by its name: one the packs lack, or a --step or --from left out (judges-named-1223,
+  # bin/lib/core/named.bash)
+  [ -z "$only" ] || named_unjudged "core.kernel haskell" "$only" <(cut -f1 "$d/list.tsv") || return 1
   echo "core.haskell: $(wc -l < "$d/list.tsv") modules ($(grep -c '^lib/' "$d/list.tsv") of the libraries, $(grep -c '^prog/' "$d/list.tsv") of the programs)"
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.haskell judge "$root" "$d/rows.tsv" "$d/list.tsv") 2> "$d/stderr.log"
   rc=$?
@@ -64,7 +70,8 @@ run_haskell() {
   grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$d/stderr.log" >&2
   [ -s "$d/rows.tsv" ] || return 1
   awk -F'\t' '{ split($1, a, "/"); n[a[1]]++; v[a[1] "\t" $2]++ } END { for (k in v) { split(k, b, "\t"); printf "   %s: %s %d of %d\n", b[1], b[2], v[k], n[b[1]] } }' "$d/rows.tsv" | sort
-  if [ -n "$record" ]; then
+  if [ -n "$record" ] && ! round_trip_whole haskell "$d/rows.tsv" "$d/list.tsv"; then echo "core.kernel haskell: nothing recorded: a fault is no record"; return 1
+  elif [ -n "$record" ]; then
     { echo ';; CR11'"'"'s Haskell round trip (doc/core/SPEC.md §27; bin/core-kernel haskell --record): every module of the packs'
       echo ';; haskell-stg-libs-O0-ghc-9.14.1 and haskell-stg-progs, its STG forms lowered into a unit, printed, read back, checked'
       echo ';; and lifted back to the module'"'"'s bytes; every refusal counted by its class. Generated: :pass the units equal, :refused'
@@ -77,5 +84,8 @@ run_haskell() {
   elif [ -f "$rec" ]; then
     awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$d/rows.tsv" || rc=1
   fi
+  # what the judge's status does not say: a unit with no row, a crash of the lowering in a refusal's place, none passed
+  local whole=; [ -z "$record" ] && [ -f "$rec" ] && [ "$which$step$from$own$only" = both10 ] && whole=1
+  round_trip_whole haskell "$d/rows.tsv" "$d/list.tsv" ${whole:+"$rec"} || rc=1
   return $rc
 }

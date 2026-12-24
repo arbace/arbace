@@ -17,7 +17,7 @@
     [crt "arbace/crt"]])
 
 (go/func Enter "Enter is a compiled function's prologue: its frame (Base, VA) below the thread's stack pointer,\nits memory parameters stored and its varargs written as Call does; it gives the frame and the\nstack pointer Leave restores.\n" [^{:tag (* Thread)} t ^{:tag (* Func)} f ^{:tag (* Code)} c ^{:tag (slice Arg)} args] :results [(* Frame) uint64]
-  (when (!= (.-Sched (.-Sys (.-P t))) nil)
+  (when (.-Watch (.-Sys (.-P t)))
     (preempt t))
   (inc! (.-Depth t))
   (when (> (.-Depth t) (.-MaxDepth (.-P t)))
@@ -85,7 +85,12 @@
     (return 1))
   0)
 
-(go/func SDiv "SDiv is a signed division at a width whose minimum is min: SIGFPE on zero and on min / -1.\n" ^int64 [^int64 x ^int64 y ^int64 min]
+(go/func signedAt "signedAt is v's bits at the signed width whose minimum is min, sign-extended (at 64 bits, v).\n" ^int64 [^int64 v ^int64 min]
+  (- (bit-xor (bit-and v (- (* -2 min) 1)) (- min)) (- min)))
+
+(go/func SDiv "SDiv is a signed division of the operands' bits at a width whose minimum is min: SIGFPE on zero and on min / -1 (an\ns8 divisor of 256 is 0, as UDiv's).\n" ^int64 [^int64 x ^int64 y ^int64 min]
+  (set! x (signedAt x min))
+  (set! y (signedAt y min))
   (when (== y 0)
     (fpe "integer division by zero"))
   (when (and (== y -1) (== x min))
@@ -93,21 +98,25 @@
   (/ x y))
 
 (go/func SRem "SRem is SDiv's remainder.\n" ^int64 [^int64 x ^int64 y ^int64 min]
+  (set! x (signedAt x min))
+  (set! y (signedAt y min))
   (when (== y 0)
     (fpe "integer division by zero"))
   (when (and (== y -1) (== x min))
     (fpe "integer overflow"))
   (% x y))
 
-(go/func UDiv "UDiv is an unsigned division of the operands' bits under mask (the width's).\n" ^int64 [^int64 x ^int64 y ^uint64 mask]
-  (when (== y 0)
-    (fpe "integer division by zero"))
-  (conv int64 (/ (bit-and (conv uint64 x) mask) (bit-and (conv uint64 y) mask))))
+(go/func UDiv "UDiv is an unsigned division of the operands' bits under mask (the width's): SIGFPE when the divisor's bits under\nmask are zero (a u8 divisor of 256 is 0: rv-crs23-a9's find, the whole word tested before was a Go panic).\n" ^int64 [^int64 x ^int64 y ^uint64 mask]
+  (let [d (bit-and (conv uint64 y) mask)]
+    (when (== d 0)
+      (fpe "integer division by zero"))
+    (conv int64 (/ (bit-and (conv uint64 x) mask) d))))
 
 (go/func URem "URem is UDiv's remainder.\n" ^int64 [^int64 x ^int64 y ^uint64 mask]
-  (when (== y 0)
-    (fpe "integer division by zero"))
-  (conv int64 (% (bit-and (conv uint64 x) mask) (bit-and (conv uint64 y) mask))))
+  (let [d (bit-and (conv uint64 y) mask)]
+    (when (== d 0)
+      (fpe "integer division by zero"))
+    (conv int64 (% (bit-and (conv uint64 x) mask) d))))
 
 (go/func F2IConv "F2IConv converts a floating value to the integer type t as F2I's node does.\n" ^int64 [^string t ^float64 x]
   (Norm t (f2i t x)))

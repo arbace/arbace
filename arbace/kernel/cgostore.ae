@@ -1,0 +1,266 @@
+(ns arbace.kernel.cgostore
+  "arbace.kernel.cgo and arbace.kernel.c2r through a store (doc/core/SPEC.md §39.6, §39.7): the stages `cgo` and `c2r`, a function of the
+  structured unit (§11) to what the plain tier raises it to, or to its Rust. Both read facts of other units (a callee's type, a
+  record's layout, a name taken, a static's index) through one map, *ctx* and *p*, given here behind arbace.kernel.asked: an entry holds what
+  was asked and is taken only when the present program answers the same.
+
+  cgo's function is raised in its own numbers: its values, its operations, its objects and its lines numbered from a base above a program's in the
+  order of the program's, since those of the unit are the program's (a local more in the first function moves every later one's)
+  and nothing the raiser gives should hold one. So the function kept is the function raised, whatever stands before it. A function with
+  nested ones, whose frames go by other names, is raised as it stands. A function made is raised a second time as without a store, on the program's
+  own facts and copies of its tables, no recorder between, and is kept only when what the program gets of the entry is that: what cgo or
+  c2r makes of a number, and what the recorder changes, is found by comparing, not by a list of what they read.
+
+  c2r's is translated so too, where no fact of the program names one of its operations or values by its number (a nested function's captures, a
+  block-scope static, an outlined asm statement, an asm immediate) and it is not refused (the refusal's text names an operation); the
+  tables its translation adds to (the structs' names, the strings, the statics in the order of their first read) are asked as
+  they stand before it and added to again (arbace.kernel.asked/replay!)."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.asked :as asked]
+            [arbace.kernel.c2r :as c2r]
+            [arbace.kernel.cfacts :as facts]
+            [arbace.kernel.cgo :as cgo]
+            [arbace.kernel.goprint :as goprint]
+            [arbace.kernel.store :as store]
+            [arbace.string :as str]
+            [arbace.walk :as walk])
+  (:import (java.util HashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *own-base* "Above any number of a program's, so that a function's own are never its program's by chance; the judge's own rows take others." 900000000)
+(def ^:dynamic *mutant*
+  "A control's: what a function gives in its own numbers kept whatever it is (:trust); an entry of a function as it stands kept by its text in
+  own numbers (:stands-by-own); what a function gives as it stands kept under its own numbers (:stands-as-own)." nil)
+
+(defn- own-number "x's number in the table m; while the numbers are gathered, x itself, put there." [^java.util.Map m x] (or (.get m x) (do (.put m x x) x)))
+(defn- rank! "The gathered table's numbers made own ones, in the order of the program's (store/ranked): whether they are (store/in-order?)." [^java.util.Map m]
+  (let [r (store/ranked *own-base* (vec (.keySet m)))]
+    (doseq [[x n] r] (.put m x n))
+    (store/in-order? r)))
+
+(defn- value-name? [x] (and (symbol? x) (nil? (namespace x)) (let [^String s (name x)] (and (> (.length s) 1) (= \% (.charAt s 0)) (Character/isDigit (.charAt s 1))))))
+
+(defn own-numbers
+  "Operation op in its own numbers: {:op OP :line F :ordered? B}, F giving a line of the program its rank among op's (nil for one op does not name). Each
+  kind (values, operations and blocks, objects, lines) is ranked in the order of the program's numbers, so that what sorts by them sorts alike."
+  [op]
+  (let [vals (java.util.LinkedHashMap.) ids (java.util.LinkedHashMap.) objs (java.util.LinkedHashMap.)
+        lines (java.util.TreeSet.)
+        ;; a C type's form has its line in its metadata; a place with a :column is the reader's, of a form quoted in the raiser's source: left out
+        meta-of (fn [x] (when-let [m (meta x)] (if (contains? m :column) (dissoc m :line :column) m)))
+        _ ((fn scan [x] (when-let [m (meta-of x)] (scan m))
+                        (cond (map? x) (reduce-kv (fn [_ a b] (if (and (identical? a :line) (integer? b)) (.add lines (long b)) (scan b)) nil) nil x)
+                              (or (sequential? x) (set? x)) (run! scan x)))
+           op)
+        rank (into {} (map-indexed (fn [i l] [l (+ (long *own-base*) (long i))])) lines)]
+    (letfn [(id [n] (own-number ids n))
+            (keep-meta [x y] (if (meta x) (with-meta y (when-let [m (not-empty (meta-of x))] (w m))) y))
+            (w [x]
+              (cond (symbol? x) (if (value-name? x) (keep-meta x (let [n (own-number vals x)] (if (symbol? n) n (symbol (str "%" n))))) (keep-meta x x))
+                    (seq? x) (keep-meta x (case (first x)
+                                            op (o x)
+                                            block (b x)
+                                            d/obj (if (integer? (second x)) (list 'd/obj (own-number objs (second x))) (apply list (map w x)))
+                                            (apply list (map w x))))
+                    (vector? x) (keep-meta x (mapv w x))
+                    (map? x) (keep-meta x (reduce-kv (fn [m a v] (assoc m (w a) (if (and (identical? a :line) (integer? v)) (rank (long v)) (w v)))) (empty x) x))
+                    (set? x) (keep-meta x (into (empty x) (map w) x))
+                    :else x))
+            (o [x] (let [head (mapv w (take 4 x))]
+                     (apply list (concat head (mapcat (fn [[a v]] (case a :id [a (id v)] :from [a (mapv id v)] :loc nil [a (w v)])) (k/op-pairs x))))))
+            (b [x] (let [os (k/block-ops x) head (mapv w (take 3 x)) ps (vec (mapcat (fn [[a v]] [a (case a :id (id v) :from (mapv id v) (w v))]) (k/block-pairs x)))]
+                     (apply list (concat head ps (map w os)))))]
+      (w op) ; the numbers gathered
+      (let [ordered? (every? true? (mapv rank! [vals ids objs]))]
+        {:op (w op) :line rank :ordered? ordered?}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; cgo
+
+(defn cgo-open "cgo's store, or nil." [& [opts]]
+  (store/open "cgo" (merge {:nss '[arbace.kernel.cgo arbace.kernel.cfacts arbace.kernel.cstruct arbace.kernel.cgostore arbace.kernel.asked
+                                   arbace.c.check arbace.c.build]
+                            :known '#{arbace.kernel.cfacts/*ctx* arbace.kernel.cgo/*f* arbace.kernel.cgo/*used* arbace.kernel.cgo/*through*}} opts)))
+
+(defn- op-nm [o] (nth o 2 nil))
+(defn- within "op and every operation within it." [op] (map second (k/all-ops [op])))
+
+(defn- object-order
+  "The place of one of a frame's objects, [NAME LINE]'s and LOC, in the order own numbers give them where its id is no number: its name, its line, then where
+  the builder put it (as cgo's builder-locs orders those of one name and line). Never by printing: a LOC may hold the builder's type, which holds itself."
+  [[nm l] loc]
+  (let [at (or (:off loc) (:k loc) (:slot loc) (when-let [d (re-find #"[0-9]+" (str (:idx loc)))] (parse-long d)))]
+    [(str nm) (if (vector? l) 1 0) (long (or (if (vector? l) (second l) l) -1)) (str (:loc loc)) (if (integer? at) (long at) -1)]))
+
+(defn- frame-of
+  "The builder's frame FR of a function (arbace.c.build/fn-frames') and the checker's entries of its objects ENTS, in own numbers: [FR' ENTS'], the objects in the
+  order of their numbers, one of none after them in object-order. What holds an object that is no data is given on, and never kept (store/text)."
+  [fr ents line]
+  (let [rows (for [[id loc] (:locals fr)] (let [e (get ents id) l (:line (:m e))] [id [(when e [(:name e) (if l (or (line l) [:other l]) nil)]) loc]]))
+        rows (mapv second (sort-by (fn [[id row]] (if (integer? id) [0 [id]] [1 (apply object-order row)])) rows))]
+    [(when fr (assoc fr :locals (into (sorted-map) (map-indexed (fn [i [_ loc]] [i loc])) rows)))
+     (into (sorted-map) (keep-indexed (fn [i [e]] (when e [i {:name (first e) :m {:line (second e)}}]))) rows)]))
+
+(defn- leaked? "Whether a value holds a value's name of the unit's." [v]
+  (boolean (some value-name? (tree-seq coll? #(if (map? %) (mapcat identity %) (concat % (when-let [m (meta %)] [m]))) v))))
+
+(defn- same-text? "Whether two values are written the same; false for one that is no data." [a b]
+  (or (identical? a b)
+      (try (= (store/text (store/bare a)) (store/text (store/bare b))) (catch arbace.lang.ExceptionInfo e (if (store/never? e) false (throw e))))))
+
+(defn- sha-for "The digest a function is keyed by on its side." [f side own]
+  (if (and (= *mutant* :stands-by-own) (= side :as-it-stands)) [:sha (store/sha (str "stands " (second (:sha @own))))] (:sha f)))
+
+(defn- own-or-not
+  "What a function gives in its own numbers, (own)'s [VALUE QUESTIONS], when (same? VALUE) and it names none of them; else {:as-it-stands true}, so
+  that a stage that makes something of a number is never kept by another's."
+  [own same? stands]
+  (let [[v qs] (try (own) (catch RuntimeException e [{:as-it-stands true} #(store/never "the run in its own numbers threw: " e)]))]
+    (cond (or (= *mutant* :trust) (and (not (leaked? v)) (same? v))) [v qs]
+          (= *mutant* :stands-as-own) [(first (stands)) qs]
+          :else [{:as-it-stands true} qs])))
+
+(defn- wide-merge!
+  "The wide constants a function made in its own table (CS, {[WTY TEXT] SYM}), in the order it made them, put in the program's (W, *ctx*'s :wide): {SYM ITS-SYM}."
+  [w cs]
+  (let [no (fn [sym] (Long/parseLong (subs (str sym) (inc (.lastIndexOf (str sym) "_")))))]
+    (into {} (for [[[wty text] sym] (sort-by (fn [[[wty] sym]] [wty (no sym)]) cs)]
+               [sym (or (get-in @w [:consts [wty text]])
+                        (let [y (symbol (str (subs (str sym) 0 (.lastIndexOf (str sym) "_")) "_" (count (filter #(= wty (first %)) (keys (:consts @w))))))]
+                          (swap! w assoc-in [:consts [wty text]] y)
+                          y))]))))
+
+(defn cgo-through
+  "raise-fn's hook (cgo/*through*) for one program, prog its name. What it makes of a function or of a fact is made once for the program, by the
+  object's identity (each is a value, and is held here, so an identity is never another's): translate-program raises a function
+  several times, to its fixpoint."
+  [st prog]
+  (let [memo (asked/memo) seed (atom nil) once (java.util.IdentityHashMap.)
+        by-op (fn [op f] (locking once (or (.get once op) (let [v (f)] (.put once op v) v))))
+        rename (fn [m x] (if (every? (fn [[a b]] (= a b)) m) x (walk/postwalk (fn [y] (if (symbol? y) (if-let [z (get m y)] (with-meta z (meta y)) y) y)) x)))]
+    (fn [raise d nt]
+      (let [ctx facts/*ctx* nm (:name d) op (:op d)
+            ;; the structs' table as it stands before any function: a struct is the same whoever asks first
+            [aggs0 aggs0-sha] (or @seed (reset! seed (let [a @(:aggs ctx)] [a [:sha (store/sha (store/text a))]])))
+            of-op (by-op op
+                    (fn []
+                      (let [ops (within op) asms (filterv #(= 'mach.asm (op-nm %)) ops)
+                            side (fn [own?]
+                                   (delay (let [{op2 :op line :line ordered? :ordered?} (if own? (own-numbers op) {:op op})]
+                                            {:op op2 :line line :ordered? ordered? :sha [:sha (store/sha (store/text [nm (:t d) op2]))]
+                                             :asms (if own? (filterv #(= 'mach.asm (op-nm %)) (within op2)) asms)})))]
+                        {:nested? (boolean (some #(= 'unit.defn (op-nm %)) (rest ops))) :asms asms :own (side true) :as-it-stands (side false)
+                         :leaks (atom false)})))
+            facts-of (fn [side]
+                       (if (= side :own)
+                         (let [[fr ents] (frame-of (get (:fn-frames ctx) nm) (:centries ctx) (:line @(:own of-op)))]
+                           (assoc ctx :fn-frames (if fr {nm fr} {}) :centries ents))
+                         ctx))
+            vol (mapv #(contains? (:asm-volatile ctx) %) (:asms of-op))
+            make (fn [side]
+                   (let [{op2 :op asms :asms} @(get of-op side) aggs (atom aggs0) wide (atom {:consts {}})
+                         [actx r] (asked/asking (facts-of side)
+                                                (cond-> {:asm-volatile (into #{} (keep-indexed (fn [i o] (when (vol i) o))) asms) :aggs aggs :wide wide}
+                                                  ;; functions, no data: the raiser's own, whose code is the key's; what they read of the facts is asked
+                                                  (identical? (:init ctx) @#'cgo/init-hooks) (assoc :init (:init ctx)))
+                                                memo)
+                         x (dissoc (binding [facts/*ctx* actx] (raise (assoc d :op op2) nt)) :state)]
+                     [{:r x :aggs (into {} (remove (fn [[a v]] (and (contains? aggs0 a) (= v (get aggs0 a))))) @aggs) :wide (:consts @wide)}
+                      #(asked/questions r)]))
+            ;; what the program gets of an entry, with its tables as they stand then: [R AGGS WIDE]; and what it gets without a store
+            got (fn [v] (let [w (atom @(:wide ctx)) r (rename (wide-merge! w (:wide v)) (:r v))] [r (merge (:aggs v) @(:aggs ctx)) @w]))
+            real (delay (let [c (assoc ctx :aggs (atom @(:aggs ctx)) :wide (atom @(:wide ctx)))
+                              r (dissoc (binding [facts/*ctx* c] (raise d nt)) :state)]
+                          [r @(:aggs c) @(:wide c)]))
+            same? (fn [v] (let [[r a w] (got v) [r0 a0 w0] @real] (and (= a a0) (= w w0) (same-text? r r0))))
+            run (fn [side]
+                  (store/through st [prog nm side]
+                                 [["function" (sha-for @(get of-op side) side (:own of-op))] ["needs t" (str nt)] ["asm operands" (str vol)] ["structs before" aggs0-sha]]
+                                 (fn [] @real (if (= side :own) (own-or-not #(make :own) same? #(make :as-it-stands)) (asked/or-storeless #(make :as-it-stands) same?)))
+                                 {:answers (asked/answers (facts-of side) memo)}))
+            v (if (or (:nested? of-op) @(:leaks of-op) (not (:ordered? @(:own of-op))))
+                (run :as-it-stands)
+                (let [v (run :own)] (if (:as-it-stands v) (do (reset! (:leaks of-op) true) (run :as-it-stands)) v)))]
+        (if (:storeless v)
+          (raise d nt)
+          (do (swap! (:aggs ctx) (fn [m] (merge (:aggs v) m)))
+              (rename (wide-merge! (:wide ctx) (:wide v)) (:r v))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; c2r
+
+(defn c2r-open "c2r's store, or nil." [& [opts]]
+  (store/open "c2r" (merge {:nss '[arbace.kernel.c2r arbace.kernel.cfacts arbace.kernel.cstruct arbace.kernel.cgostore arbace.kernel.asked arbace.c.check]
+                            :known (into '#{arbace.kernel.cfacts/*ctx*}
+                                         (map #(symbol "arbace.kernel.c2r" (str %))) '[*p* *f* *through* *wrap* *cur* *uses* *cons* *prod* *env* *cblock* *expr* *frames*])} opts)))
+
+(deftype Refused [what]
+  arbace.lang.IDeref
+  (deref [_] (throw (ex-info (str "a function in its own numbers read " what) {::as-it-stands true})))
+  arbace.lang.IAtom
+  (swap [this _] (deref this)) (swap [this _ _] (deref this)) (swap [this _ _ _] (deref this)) (swap [this _ _ _ _] (deref this))
+  (compareAndSet [this _ _] (deref this)) (reset [this _] (deref this)))
+
+(defn c2r-through
+  "translate-fn's hook (c2r/*through*) for one program, prog its name."
+  [st prog]
+  (let [memo (asked/memo) once (java.util.IdentityHashMap.)
+        by (fn [x f] (locking once (or (.get once x) (let [v (f)] (.put once x v) v))))]
+    (fn [translate f dispatch]
+      (let [p c2r/*p* {nm :name op :op} f
+            ;; the block-scope statics' names, whose keys are other functions' values: only the names are to be read
+            names (by (:bsnames p) (fn [] (into (sorted-map) (map-indexed (fn [i y] [i y])) (sort-by str (vals (:bsnames p))))))
+            of-op (by op
+                    (fn []
+                      (let [ops (within op) ids (map #(:id (k/op-opts %)) ops)
+                            side (fn [own?] (delay (let [{op2 :op ordered? :ordered?} (if own? (own-numbers op) {:op op})] {:op op2 :ordered? ordered? :sha [:sha (store/sha (store/text (assoc f :op op2)))]})))]
+                        {:numbered? (boolean (or (some #(= 'unit.defn (op-nm %)) (rest ops)) (contains? (:outline p) nm)
+                                                 (some #(or (contains? (:ftop p) %) (contains? (:fenames p) %) (contains? (:imm-refs p) %)) ids)
+                                                 (some #(contains? (:bsnames p) %) (mapcat second ops))))
+                         :leaks (atom false) :own (side true) :as-it-stands (side false)})))
+            facts-of (fn [side] (if (= side :own) (assoc p :ftop {} :fenames {} :imm-refs {} :bsnames names) p))
+            make (fn [side]
+                   (let [[ap r] (asked/asking (facts-of side) (if (= side :own) {:bstatics (Refused. "the block-scope statics")} {}) memo)
+                         x (try (binding [c2r/*p* ap facts/*ctx* (c2r/facts-of ap)] (translate (assoc f :op (:op @(get of-op side))) dispatch))
+                                (catch arbace.lang.ExceptionInfo e (if (::as-it-stands (ex-data e)) ::as-it-stands (throw e))))]
+                     [{:r x :changes (asked/changes r)} #(asked/questions r)]))
+            ;; the program's facts, its tables copies
+            copies (fn [] (reduce-kv (fn [m kk a] (if (instance? arbace.lang.IAtom a) (assoc m kk (atom @a)) m)) p p))
+            real (delay (let [c (copies)] [(binding [c2r/*p* c] (translate f dispatch)) c]))
+            same? (fn [v]
+                    (let [[r0 c0] @real c (copies)]
+                      (asked/replay! c (:changes v))
+                      (and (every? (fn [[kk a]] (or (not (instance? arbace.lang.IAtom a)) (let [x @a y @(get c0 kk)] (or (identical? x y) (= x y))))) c)
+                           (same-text? (:r v) r0))))
+            run (fn [side]
+                  (store/through st [prog nm side (boolean dispatch)]
+                                 [["function" (sha-for @(get of-op side) side (:own of-op))] ["dispatch" (str (boolean dispatch))] ["wrap" (str c2r/*wrap*)]]
+                                 (fn [] @real (if (= side :own) (own-or-not #(make :own) same? #(make :as-it-stands)) (asked/or-storeless #(make :as-it-stands) same?)))
+                                 {:answers (asked/answers (facts-of side) memo)}))
+            v (if (or (:numbered? of-op) @(:leaks of-op) (not (:ordered? @(:own of-op))))
+                (run :as-it-stands)
+                (let [v (run :own)] (if (:as-it-stands v) (do (reset! (:leaks of-op) true) (run :as-it-stands)) v)))]
+        (if (:storeless v)
+          (translate f dispatch)
+          (do (asked/replay! p (:changes v))
+              (:r v)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the drivers'
+
+(defn cgo-driver
+  "What cgo's sample asks of the store the environment names: {:run (fn [PROG THUNK]) (THUNK)'s value, its functions through the store, :text (fn [FORMS]) their
+  text, :report (fn [])}; nil without one."
+  []
+  (when (store/env-dir)
+    (let [st (cgo-open) ps (goprint/open)]
+      {:run (fn [prog thunk] (if st (binding [cgo/*through* (cgo-through st prog)] (thunk)) (thunk)))
+       :text (fn [forms] (goprint/go-text ps forms))
+       :report #(store/report! st ps)})))
+
+(defn c2r-driver "As cgo-driver, for c2r's: {:run :report}." []
+  (when (store/env-dir)
+    (let [st (c2r-open)]
+      {:run (fn [prog thunk] (if st (binding [c2r/*through* (c2r-through st prog)] (thunk)) (thunk)))
+       :report #(store/report! st)})))

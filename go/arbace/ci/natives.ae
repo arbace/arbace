@@ -44,7 +44,7 @@
 
 ^{:go/end 49} (go/method labels ^labelSet [^{:tag (* SjStmt)} s]
   (let [m (union (.-S s))]
-    (aset m (.-Code s) true)
+    (aset m (.-Code s) 0)
     ^{:line 48} m))
 
 
@@ -132,6 +132,25 @@
     (when (== v 0)
       (set! v 1))
 
+    ;; ci-setjmp-plain-1223: a jmp_buf set by a setjmp called outside a setjmp statement (through a pointer the builder does not
+    ;; name, an LLVM invoke: no SjStmt, code 0) has no statement to resume. Its frame's SjBody, when it has one for another
+    ;; setjmp, would run the body again from its entry and return into that setjmp: a wrong result, or, when nothing before the
+    ;; setjmp has an effect, the right one by chance. Such a setjmp still runs and returns 0; the longjmp to it, while its frame
+    ;; is live (on this thread's chain of callers: one that returned stays "a frame that returned", Run's), ends the program by
+    ;; name
+    (let [j (aget (.-jmps (.-P t)) tok)]
+      (when (and (!= j nil) (== (.-code j) 0))
+        (let [live false]
+          (for [fr (.-Top t)] (!= fr nil) (set! fr (.-Caller fr))
+            (when (== fr (.-fr j))
+              (set! live true)
+              (break)))
+          (when live
+            (let [nm "?"]
+              (when (!= (.-Fn (.-fr j)) nil)
+                (set! nm (.-Name (.-Fn (.-fr j)))))
+              (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg (+ "longjmp to a setjmp called outside a setjmp statement in " nm)))))))))
+
     (panic (addr (lit longjmpPanic :tok tok :val v)))))
 
 
@@ -157,7 +176,7 @@
           (for [i 0] (and (< i (len a)) (< i 7)) (inc! i)
             (aset x i (conv uint64 (.-I (aget a i)))))
 
-          (let [r (.Syscall (.-Sys (.-P t)) (conv int64 (aget x 0)) (aget x 1) (aget x 2) (aget x 3) (aget x 4) (aget x 5) (aget x 6))]
+          (let [r (.SyscallSig (.-Sys (.-P t)) (conv int64 (aget x 0)) (aget x 1) (aget x 2) (aget x 3) (aget x 4) (aget x 5) (aget x 6))]
             (when Strace
               (fmt/Fprintf os/Stderr "ci: syscall %d(%#x, %#x, %#x, %#x) = %d\n" (aget x 0) (aget x 1) (aget x 2) (aget x 3) (aget x 4) r))
 
@@ -194,6 +213,14 @@
     (aset Natives "__fesetround" (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a]
         (set! crt/RoundMode (conv int (bit-and (>> (.-I (aget a 0)) 10) 3)))
         (ai 0)))
+    ;; <fenv.h>'s fesetround (CS34 (a), c-left-3-1223): to nearest alone is taken, another mode refused, -1 with nothing changed:
+    ;; ci's float and double arithmetic is Go's, to nearest always, and an answer of 0 said otherwise. __fesetround above turns
+    ;; the software formats only (a unit's own fixtures)
+    (aset Natives "fesetround" (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a]
+        (when (!= (conv int32 (.-I (aget a 0))) 0)
+          (return (ai -1)))
+        (set! crt/RoundMode 0)
+        (ai 0)))
     ;; fenv_t: the control word's rounding bits (10-11) at 0, the status word's flags at 4
     (aset Natives "fegetenv" (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a]
         (let [p (conv uint64 (.-I (aget a 0)))]
@@ -204,7 +231,11 @@
         (let [p (conv uint64 (.-I (aget a 0)))]
           (if (== (.-I (aget a 0)) -1)
             (do (set! crt/RoundMode 0) (set! crt/FFlags 0))
-            (do (set! crt/RoundMode (conv int (bit-and (>> (.Load16 (.-M t) p) 10) 3)))
+            ;; as fesetround: an environment whose rounding is neither to nearest nor the one in force is refused
+            (let [r (conv int (bit-and (>> (.Load16 (.-M t) p) 10) 3))]
+                (when (and (!= r 0) (!= r crt/RoundMode))
+                  (return (ai -1)))
+                (set! crt/RoundMode r)
                 (set! crt/FFlags (conv int (bit-and (.Load16 (.-M t) (+ p 4)) 63)))))
           (ai 0))))
     ;; queue 522b: musl's fmt_fp for a double (arbace.c.run's patch of src/stdio/vfprintf.c): __ci_fmt_fp(buf, cap, y, w, p,
@@ -219,7 +250,7 @@
                                             (conv int (conv int32 (.-I (aget a 5)))) (conv int (conv int32 (.-I (aget a 6)))) lim)]
             (when (or (== o nil) (> (len o) lim))
               (return (ai -1)))
-            (copy (.W (.-M t) (conv uint64 (.-I (aget a 0))) (conv uint64 (len o))) o)
+            (.Put (.-M t) (conv uint64 (.-I (aget a 0))) o)
             (when inexact
               (set! crt/FFlags bit-or 32))
             (ai (conv int64 (len o)))))))
@@ -231,7 +262,7 @@
 ;; when the argument is not a long double, and fmtFp64 is fmt_fp's algorithm on the double itself, step for step: the slots of
 ;; 10^9, the precision cut of LDBL_MANT_DIG (64) and the %a rounding of x87's 64 bits, each long double operation of fmt_fp exact
 ;; on a double's value but the two rounding ones, decided here as x87 decides them to nearest (round + small != round; y + 2^(63-4p)),
-;; with the FE_INEXACT those two raise in crt (its conversions of a long double to an integer raise none). The bytes are musl x86_64's.
+;; with the FE_INEXACT those two raise in crt (its conversions of a long double to an integer raise no FE_INEXACT). The bytes are musl x86_64's.
 
 (go/func x87Double "x87Double is the double an x87 extended value (crt's Wide: the significand, then the sign and the exponent)\nholds, ok false when it holds none exactly (a long double's own value).\n" [^{:tag crt/Wide} w] :results [float64 bool]
   (when (< (len w) 2)

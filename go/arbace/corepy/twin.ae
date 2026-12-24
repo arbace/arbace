@@ -24,11 +24,14 @@
     [strconv "strconv"]
     [debug "runtime/debug"]
     [strings "strings"]
+    [atomic "sync/atomic"]
     [py "arbace/py"]])
 
 (go/var
   [^{:tag (* os/File)} logf]
   [^bool verbose]
+  ;; the code objects refused at their first call, left to pyi's loop
+  [^int64 refusedN]
   ;; CORE_PYTHON_P4=run: CR11-P13's refusal left out (its probe: the evaluator runs the code object and finds the stack short)
   [^bool p4Run]
   ;; CORE_PYTHON_OWN=off (queue 795): the evaluator's own steps left out, their instructions pyi's (AotExec) as before them: the
@@ -43,16 +46,15 @@
   (when verbose
     (fmt/Fprintf os/Stderr (+ "corepy: " format "\n") (spread a))))
 
-(go/type module "module is an IR text's unit, read at its first code object's first call: its text and the spans of its unit.python
-operations (each parsed at its own code object's first call); its IR text's hash, and whether a call of its code objects was
+(go/type module "module is an IR text's unit, read at its first code object's first call whole (coreread's refusal its err): its unit.python
+operations' forms in order (each parsed at its own code object's first call); its IR text's hash, and whether a call of its code objects was
 logged (\"mod\").\n" (struct
     ^string path
     ^string hash
     ^bool seen
     ^bool read
     ^string err
-    ^{:tag (slice byte)} text
-    ^{:tag (slice int)} spans))
+    ^{:tag (slice any)} ops))
 
 (go/type native "native is one code object's native function: its unit, the code object it was compiled for and its program.\n" (struct
     ^{:tag (* module)} m
@@ -60,18 +62,24 @@ logged (\"mod\").\n" (struct
     ^{:tag (* py/Code)} code
     ^{:tag (* prog)} p))
 
-(go/method load "load reads the module's unit: the spans of its unit.python operations, in preorder.\n" [^{:tag (* module)} m]
+(go/method load "load reads the module's unit: its unit.python operations' forms (span).\n" [^{:tag (* module)} m]
   (set! (.-read m) true)
   (let [(values b err) (os/ReadFile (.-path m))]
     (when (!= err nil)
       (set! (.-err m) (+ "read " (.Error err)))
       (return))
-    (set! (.-text m) b)
-    (let [fs (topForms b)
-          head (conv (slice byte) "(op [] unit.python ")]
-      (for [i 0] (< i (len fs)) (set! i + 2)
-        (when (and (<= (+ (aget fs i) (len head)) (len b)) (== (conv string (subslice b (aget fs i) (+ (aget fs i) (len head)))) (conv string head)))
-          (set! (.-spans m) (append (.-spans m) (aget fs i) (aget fs (+ i 1)))))))))
+    (.span m b)))
+
+(go/method span "span takes the unit's text b: its unit.python operations' forms, top-level, in order; a text that does not read is the
+module's err, coreread's words (the offset the unit's).\n" [^{:tag (* module)} m ^{:tag (slice byte)} b]
+  (let [(values fs err) (readForms b)]
+    (when (!= err nil)
+      (set! (.-err m) (.Error err))
+      (return))
+    (range [_ x fs]
+      (when [(values l ok) (assert lst x)] (and ok (>= (len l) 3) (== (aget l 0) (conv any (conv sym "op"))) (== (aget l 2) (conv any (conv sym "unit.python"))))
+        (when [(values r ok2) (assert vec (aget l 1))] (and ok2 (== (len r) 0))
+          (set! (.-ops m) (append (.-ops m) x)))))))
 
 (go/func logName "logName is c's qualified name as the log spells it, one word: a space made _ (queue 743: \"<generic parameters of
 f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
@@ -84,10 +92,10 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
     (when (!= (.-err m) "")
       (logLine "pyi %s read %s" (logName c) (.-err m))
       (return nil))
-    (when (>= (* 2 (.-i n)) (len (.-spans m)))
-      (logLine "pyi %s attach the unit has %d code objects" (logName c) (/ (len (.-spans m)) 2))
+    (when (>= (.-i n) (len (.-ops m)))
+      (logLine "pyi %s attach the unit has %d code objects" (logName c) (len (.-ops m)))
       (return nil))
-    (let [(values p rf) (compileSafe (subslice (.-text m) (aget (.-spans m) (* 2 (.-i n))) (aget (.-spans m) (+ (* 2 (.-i n)) 1))) c)]
+    (let [(values p rf) (compileSafe (aget (.-ops m) (.-i n)) c)]
       (when (!= rf nil)
         (logLine "pyi %s %s %s" (logName c) (.-class rf) (strings/ReplaceAll (.-why rf) "\n" " "))
         (return nil))
@@ -96,7 +104,7 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
         (logLine "exec %s %s %s" (logName c) (.-hash m) x))
       (return p))))
 
-(go/func compileSafe "compileSafe is the unit.python operation of text read and compiled, its refusal returned.\n" [^{:tag (slice byte)} text ^{:tag (* py/Code)} c] :results [^{:tag (* prog)} p ^{:tag (* refusal)} rf]
+(go/func compileSafe "compileSafe is the unit.python operation x compiled, its refusal returned.\n" [^any x ^{:tag (* py/Code)} c] :results [^{:tag (* prog)} p ^{:tag (* refusal)} rf]
   (defer ((fn []
            (when [r (recover)] (!= r nil)
              (if [(values x ok) (assert (* refusal) r)] ok
@@ -105,11 +113,8 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
                  (set! rf (addr (lit refusal :class "panic" :why (fmt/Sprint r))))
                  (when verbose
                    (set! (.-why rf) (+ (.-why rf) " " (conv string (debug/Stack)))))))))))
-  (let [(values fs err) (readForms text)]
-    (when (or (!= err nil) (!= (len fs) 1))
-      (return nil (addr (lit refusal :class "read" :why (fmt/Sprint err)))))
-    (set! p (Compile (parseOp (aget fs 0)) c))
-    (return)))
+  (set! p (Compile (parseOp x) c))
+  (return))
 
 (go/method call "call is the native function: the code object's program run on its frame.\n" [^{:tag (* native)} n ^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results [py/Object error]
   (when (not exitHooked)
@@ -122,6 +127,7 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
       (set! (.-code n) c)
       (set! (.-p n) (.compile n c))
       (when (== (.-p n) nil)
+        (atomic/AddInt64 (addr refusedN) 1)
         (set! (.-Native c) nil)))
     (when (== (.-p n) nil)
       (return nil py/AotToLoop))
@@ -143,12 +149,40 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
               (when (or (!= rerr nil) (!= nerr nil))
                 (fmt/Fprintf os/Stderr "corepy: index line %q: %v %v\n" l rerr nerr)
                 (os/Exit 125))
-              (let [m (addr (lit module :path (filepath/Join dir (+ (aget fs 0) ".core")) :hash (aget fs 0)))
-                    natives (make (slice py/NativeFunc) n)]
-                (for [i 0] (< i n) (inc! i)
-                  (let [nf (addr (lit native :m m :i i))]
-                    (aset natives i (.-call nf))))
-                (py/AotRegister "" (conv string ir) natives)))))))))
+              (.attach (addr (lit module :path (filepath/Join dir (+ (aget fs 0) ".core")) :hash (aget fs 0))) (conv string ir) n))))))))
+
+(go/method attach "attach registers the module's evaluator for the IR text ir of n code objects.\n" [^{:tag (* module)} m ^string ir ^int n]
+  (let [natives (make (slice py/NativeFunc) n)]
+    (for [i 0] (< i n) (inc! i)
+      (let [nf (addr (lit native :m m :i i))]
+        (aset natives i (.-call nf))))
+    (py/AotRegister "" ir natives)))
+
+(go/func Register "Register is CORE_PYTHON_UNITS's line for a host that runs pyi's machine itself (tools/boundrun's Python world, doc/core/SPEC.md
+§36.16, CR8-P17): the unit's text registered for the IR text ir, named name in the log; an error when the unit is not of ir's code
+objects. What it then leaves to pyi's loop is Left's.\n" ^error [^string ir ^{:tag (slice byte)} unit ^string name]
+  ;; the unit read first: a text that does not read is refused for that, by coreread's words, whatever the IR
+  (let [m (addr (lit module :hash name :read true))]
+    (.span m unit)
+    (when (!= (.-err m) "")
+      (return (fmt/Errorf "%s" (.-err m))))
+    (let [(values c err) (py/ReadIR ir)]
+      (when (!= err nil)
+        (return err))
+      (let [n (countCodes c)]
+        (when (!= (len (.-ops m)) n)
+          (return (fmt/Errorf "the unit %s has %d code objects, its IR %d" name (len (.-ops m)) n)))
+        (.attach m ir n)
+        (return nil)))))
+
+(go/func Left "Left is what the process's registered units left to pyi's loop: code objects refused, instructions run by py.AotExec, frames
+handed over by py.AotToLoop, entries into frames a tracing tool kept there.\n" ^int64 []
+  (let [n (+ (atomic/LoadInt64 (addr refusedN)) (atomic/LoadInt64 (addr toLoopN)) (conv int64 py/AotTracedFrames))]
+    (.Lock execMu)
+    (defer (.Unlock execMu))
+    (range [_ c execN]
+      (set! n (+ n (atomic/LoadInt64 c))))
+    (return n)))
 
 (go/func countCodes "countCodes is c's code objects as aotAttach counts them: c, then its code constants' code objects, in preorder.\n" ^int [^{:tag (* py/Code)} c]
   (let [n 1]

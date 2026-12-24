@@ -1074,6 +1074,8 @@
         (and listed? (= 1 (count cands))) (first ans)
         :else (no)))))
 
+(declare poly-kind yields standalone-type arm-const cond-lub)
+
 (defn- boolean-or-numeric?
   "Attr.isBooleanOrNumeric of conditional arm `t`."
   [p t]
@@ -1115,7 +1117,25 @@
         ;; arm's type is erroneous, not numeric, so the conditional is a poly expression
         (spec-erroneous? p t) false
         (inner-binding? p t) (d/decline! "a conditional's arm naming its binding")
+        ;; a switch expression attributed alone (unknownExprInfo: a standalone one, whatever target it has here) is of its yields'
+        ;; type; by etype its target would be asked, the formal of the very call whose choice asks this (java-diff-1223)
+        (and (= :SWITCH_EXPRESSION (:tag t)) (not-any? #(= :call (poly-kind p %)) (yields p t))) (boolean (some-> (standalone-type p t) pob))
         :else (pob (etype p t))))))
+
+(defn- standalone-type
+  "The type of `t` attributed without a target: Attr.condType of a conditional's arms and of a switch expression's yields; nil when
+  one is a lambda or a method reference, erroneous so."
+  [p t]
+  (let [of (fn [xs]
+             (let [ts (mapv #(standalone-type p %) xs)]
+               (when (every? some? ts)
+                 (or (ty/cond-type (reg p) ts (mapv #(arm-const p %) xs)) (cond-lub p ts)))))]
+    (case (:tag t)
+      :PARENS (standalone-type p (:expr t))
+      :CONDEXPR (of [(:truepart t) (:falsepart t)])
+      :SWITCH_EXPRESSION (of (yields p t))
+      (:LAMBDA :REFERENCE) nil
+      (etype p t))))
 
 (declare arg-target lambda-desc)
 

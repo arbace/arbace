@@ -4,6 +4,16 @@
 (go/file "prim_io.go"
   :imports [[os "os"] [strings "strings"]])
 
+;; crops-silent-1223 (its review's T1, T2): printCheck is the printer limits' check, (chezscheme)'s check-print, set by
+;; $print-check! when one of Chez's four printer parameters (print-radix, print-length, print-level, print-vector-length) is
+;; first given a value other than its default; write, display and put-datum call it before they print while it is set, so a
+;; program that never sets one prints as before at no cost, and (chezscheme)'s write is (rnrs)'s own binding.
+(go/var ^{:tag any :doc "printCheck is the printer limits' check (nil: none set), called with the datum and whether it is displayed.\n"} printCheck)
+
+(go/func checkPrint [^any x ^bool display]
+  (when (!= printCheck nil)
+    (CallProc printCheck x (conv any display))))
+
 (go/func charOrEof ^any [^rune r ^bool ok]
   (when ok
     (return (conv Char r)))
@@ -226,6 +236,7 @@
       (AssertionViolation "set-port-position!" "~s is not a valid position" pos))
     (checkOpen "set-port-position!" p)
     (set! (.-ug p) nil)
+    (set! (.-nch p) (conv int n))
     (switch (.-Kind p)
       (case [pString]
         (let [lim (conv int64 (len (.-runes p)))]
@@ -342,7 +353,7 @@
     (let [(values r ok) (nextRune (ArgTextIn "lookahead-char" x) "lookahead-char" false)] (charOrEof r ok))))
   (Def "read" 0 1 (fn ^any [^{:tag (slice any)} a]
     (ReadDatum (optIn "read" a 0))))
-  (Def1 "get-datum" (fn ^any [^any x] (ReadDatum (ArgTextIn "get-datum" x))))
+  (Def1 "get-datum" (fn ^any [^any x] (ReadDatumBy (ArgTextIn "get-datum" x) "get-datum")))
   (Def1 "get-line" (fn ^any [^any x]
     (let [(values rs ok) (readChars (ArgTextIn "get-line" x) "get-line" -1 true)]
       (when ok
@@ -357,7 +368,7 @@
       (conv any Eof))))
   (Def "get-string-n!" 4 4 (fn ^any [^{:tag (slice any)} a]
     (let [p (ArgTextIn "get-string-n!" (aget a 0))
-          s (ArgMutString "get-string-n!" (aget a 1))
+          s (ArgString "get-string-n!" (aget a 1)) ;; Chez writes into an immutable string too (crops-silent-3's immut-table)
           (values start count) (rangeArgs "get-string-n!" (subslice a 2) 0 (len (.-R s)) (aget a 1))]
       (let [(values rs _) (readChars p "get-string-n!" count false)]
         (copy (subslice (.-R s) start) rs)
@@ -386,10 +397,12 @@
     Unspec))
   (Def "display" 1 2 (fn ^any [^{:tag (slice any)} a]
     (let [p (optOut "display" a 1)]
+      (checkPrint (aget a 0) true)
       (.putGo p "display" (WriteValue (aget a 0) true))
       Unspec)))
   (Def "write" 1 2 (fn ^any [^{:tag (slice any)} a]
     (let [p (optOut "write" a 1)]
+      (checkPrint (aget a 0) false)
       (.putGo p "write" (WriteValue (aget a 0) false))
       Unspec)))
   ;; R7RS's printer, for (scheme write) (SC103 (b)): write, display, write-shared and write-simple
@@ -401,8 +414,10 @@
           (WriteR7RS (addr sb) (aget a 0) (== who "r7rs-display") (== who "r7rs-write-shared") (== who "r7rs-write-simple"))
           (.putGo p who (.String sb))
           Unspec)))))
+  (Def1 "$print-check!" (fn ^any [^any f] (set! printCheck f) Unspec))
   (Def2 "put-datum" (fn ^any [^any x ^any d]
     (let [p (ArgTextOut "put-datum" x)]
+      (checkPrint d false)
       (.putGo p "put-datum" (WriteValue d false))
       Unspec)))
   (Def "put-string" 2 4 (fn ^any [^{:tag (slice any)} a]
@@ -435,7 +450,7 @@
       (addr (lit Bytevector :B (append (make (slice byte) 0) (spread out)))))))
   (Def "get-bytevector-n!" 4 4 (fn ^any [^{:tag (slice any)} a]
     (let [p (ArgBinIn "get-bytevector-n!" (aget a 0))
-          bv (ArgBytevector "get-bytevector-n!" (aget a 1))
+          bv (ArgBytevector "get-bytevector-n!" (aget a 1)) ;; Chez writes into an immutable bytevector too (immut-table)
           (values start count) (rangeArgs "get-bytevector-n!" (subslice a 2) 0 (len (.-B bv)) (aget a 1))
           k 0]
       (while (< k count)
@@ -628,6 +643,7 @@
           (when (and (<= (.-pos p) 0) (<= (.-rpos p) 0) (not (.-rd p)))
             (AssertionViolation "unget-char" "cannot unget ~s on ~s" v p))))
       (set! (.-ug p) (append (.-ug p) b))
+      (when (>= b 0) (set! (.-nch p) (max 0 (- (.-nch p) 1))))
       Unspec)))
 
   (Def "fresh-line" 0 1 (fn ^any [^{:tag (slice any)} a]

@@ -31,7 +31,8 @@
             [arbace.kernel.c :as kc]
             [arbace.kernel.enc :as enc]
             [arbace.string :as str])
-  (:import (java.util ArrayList HashMap)))
+  (:import (java.nio.file CopyOption Files StandardCopyOption)
+           (java.util ArrayList HashMap)))
 
 (set! *warn-on-reflection* true)
 
@@ -499,26 +500,41 @@
                 (if tu (apply list (concat (butlast c2) [(str [tu (last c2)])])) c2)))]
     (kc/program-text (vec (map-indexed cmd cmds)))))
 
+(defn- text-sha ^String [^String t] (enc/hex (enc/sha256 (.getBytes t "UTF-8"))))
+
+(defn- keep-command!
+  "A command's entry: its text's SHA-256 on the first line, then the text; under the entry's name whole or not at all."
+  [^java.io.File f c]
+  (let [t (str (binding [*print-length* nil *print-level* nil] (pr-str c)) "\n")
+        n (java.io.File/createTempFile "new-" ".tmp" (.getParentFile f))]
+    (try (spit n (str (text-sha t) "\n" t))
+         (Files/move (.toPath n) (.toPath f) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
+         (finally (.delete n)))))
+
+(defn- kept-command "An entry's command, or nil: the file does not hold the text its first line names (a crash, a full disk)." [^java.io.File f]
+  (let [s (slurp f) i (.indexOf s "\n")]
+    (when (and (pos? i) (= (subs s 0 i) (text-sha (subs s (inc i))))) (first (k/read-forms (subs s (inc i)))))))
+
 (defn build
-  "The node program of units through the store: each unit's command from STORE/STAGE/CODE-KEY/UNIT-KEY when there, else
-  lowered and kept; then the link. {:text :rebuilt N :units N :ms-keys :ms-lower :ms-link}."
+  "The node program of units through the store: each unit's command from STORE/STAGE/CODE-KEY/UNIT-KEY when there and whole, else
+  lowered and kept; then the link. {:text :rebuilt N :broken N :units N :ms-keys :ms-lower :ms-link}, :broken the entries there that
+  were not whole, each lowered again."
   [reg ^String store ^String ckey units link-unit & [given-keys]]
   (let [dir (java.io.File. (str store "/" stage "/" ckey))
         _ (.mkdirs dir)
         t0 (System/nanoTime)
         keys (or given-keys (mapv #(unit-key reg %) units))
         t1 (System/nanoTime)
-        rebuilt (volatile! 0)
+        rebuilt (volatile! 0) broken (volatile! 0)
         cmds (mapv (fn [u kk]
-                     (let [f (java.io.File. dir (str kk ".edn"))]
-                       (if (.exists f)
-                         (first (k/read-forms (slurp f)))
-                         (let [c (lower-unit u)] (vswap! rebuilt inc) (spit f (str (binding [*print-length* nil *print-level* nil] (pr-str c)) "\n")) c))))
+                     (let [f (java.io.File. dir (str kk ".edn")) there (.exists f)]
+                       (or (when there (kept-command f))
+                           (let [c (lower-unit u)] (vswap! rebuilt inc) (when there (vswap! broken inc)) (keep-command! f c) c))))
                    units keys)
         t2 (System/nanoTime)
         text (link-commands units cmds link-unit)
         t3 (System/nanoTime)]
-    {:text text :rebuilt @rebuilt :units (count units)
+    {:text text :rebuilt @rebuilt :broken @broken :units (count units)
      :ms-keys (quot (- t1 t0) 1000000) :ms-lower (quot (- t2 t1) 1000000) :ms-link (quot (- t3 t2) 1000000)}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -557,6 +573,26 @@
 
 (defn- ok-row [kind nm ok d] [kind nm (boolean ok) d])
 
+(defn- store-torn
+  "The store's own control: entries as a crash or a full disk leaves them (one cut short, one empty) and one of a number changed, a command
+  that still reads: each made again and counted, the text the program's; a build after that takes all."
+  [reg units lu nodes]
+  (let [dir (doto (java.io.File/createTempFile "units-store" "") (.delete)) ck "k" go #(build reg (str dir) ck units lu)]
+    (try
+      (go)
+      (let [es (vec (sort (map str (filter #(.isFile ^java.io.File %) (file-seq dir)))))
+            numbered (last (filter #(re-find #" [0-9]+\)" (slurp %)) es))
+            [a b] (remove #{numbered} es)
+            t (slurp a)
+            _ (do (spit a (subs t 0 (quot (count t) 2))) (spit b "")
+                  (spit numbered (str/replace-first (slurp numbered) #" ([0-9]+)\)" (fn [[_ n]] (str " " n "1)")))))
+            r (try (go) (catch Throwable x {:text (str "threw " (.getMessage x))}))
+            again (try (go) (catch Throwable x {:text (str "threw " (.getMessage x))}))]
+        (ok-row :control "store-torn" (and (= nodes (:text r) (:text again)) (= 3 (:broken r) (:rebuilt r)) (= 0 (:broken again) (:rebuilt again)))
+                (str "an entry cut short, an empty one and one of a number changed: " (:broken r) " broken, " (:rebuilt r) " made again, "
+                     (cond (= nodes (:text r)) "the program's text" (str/starts-with? (:text r) "threw") (:text r) :else "ANOTHER text"))))
+      (finally (doseq [f (reverse (file-seq dir))] (.delete ^java.io.File f))))))
+
 (defn check-sample
   "c-sample.core split, its units' text the committed c-sample-units.core byte for byte, judged, and the controls."
   [root]
@@ -584,7 +620,7 @@
         {units3 :units lu3 :link} (split u3)
         keys3 (ukeys units3)
         renum-moved (count (remove (set keys0) keys3))
-        u4 (k/read-unit (str/replace-first (renum sample-text) ":size 4 :static 3}" ":size 8 :static 3}"))
+        u4 (k/read-unit (str/replace-first (renum sample-text) ":size 4 :static 2}" ":size 8 :static 2}"))
         {units4 :units} (split u4)
         changed-moved (count (remove (set keys0) (ukeys units4)))
         ;; c-statics (SPEC.md §16.16; review 783's L1): one name in several translation units (a.c to d.c), linked in two orders
@@ -650,6 +686,7 @@
                           (when-let [p (seq (k/unit-problems b))] (refuse (first p)))
                           (when (not= b u) (refuse "link: other forms")) b)
           "given twice")
+     (store-torn reg units lu nodes)
      (ctl "store-stale" #(let [cmds (assoc (mapv lower-unit units) 0 (lower-unit code-unit))]
                            (when (not= (link-commands units cmds lu) nodes) (refuse "lower per unit: other node text")))
           "other node text")]))))
@@ -708,6 +745,7 @@
                       by-name (count (filter true? (map #(not (java.util.Arrays/equals ^bytes (:key %1) ^bytes (:key %2))) e1 e2)))
                       by-content (count (filter true? (map #(not (java.util.Arrays/equals ^bytes (:content %1) ^bytes (:content %2))) e1 e2)))]
                   (println (str "core.units rebuild " core ": " (count units) " units"))
+                  (when (pos? (long (:broken cold))) (println (str "   " (:broken cold) " entries of the store were not whole (a crash, a full disk): made again")))
                   (println (str "   cold: " (:rebuilt cold) " lowered, " cms " ms (keys " (:ms-keys cold) ", lower " (:ms-lower cold) ", link " (:ms-link cold) "); the node text " (if (= (:text cold) want) "byte for byte" "DIFFERS")))
                   (println (str "   warm: " (:rebuilt warm) " lowered, " wms " ms (keys " (:ms-keys warm) ", lower " (:ms-lower warm) ", link " (:ms-link warm) "); " (if (= (:text warm) want) "byte for byte" "DIFFERS")))
                   (println (str "   one unit changed (" (k/pr-data (:unit (:source (:header (nth units i))))) ", a constant " v " made " (inc (Long/parseLong v)) "): "

@@ -5,7 +5,7 @@
   uses them, SPEC.md §10.4's stack discipline), and each value and effect kind is compiled from its body in the table
   (arbace.kernel.flat/bodies: the one text the evaluator is staged from too, FL1 (b)), its attributes constants; the operations
   of control (the regions', the calls, the returns, the labels and jumps, setjmp's) and the commands are this compiler's own,
-  cf2g's rules: its temporaries, its stability, its gotos (byte for byte its forms until cf2g compiled through here, §12.11).
+  cf2g's rules: its temporaries, its stability, its gotos (byte for byte its forms until cf2g compiled through here, §12.12).
 
   -main compile UNIT OUTDIR [PKG PATH]     the unit compiled into OUTDIR/prog.go (default package main, path ciprog)
   -main sample ROOT                        test/core/kernel/c-sample.core and c-sample.nodes compiled into c-sample.prog.go, byte for
@@ -50,7 +50,7 @@
   "The table's row of a table operation (its name, classes and attributes), nil for the others."
   [nm ocls rcls as]
   (let [cands (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed))
-                      (by-sig [nm ocls rcls (set (keys as))]))]
+                      (by-sig [nm ocls rcls (c/sig-keys nm as)]))]
     (when (= 1 (count cands)) (first cands))))
 
 (def ^:dynamic ^java.util.HashMap *vals* nil) ; value name -> its expression, defined and not yet used
@@ -113,6 +113,9 @@
 ;; its fragment is a placeholder ?fL or ?sL, resolved at run time through the unit package's relocation tables R and S.
 ;; {:direct {L GO-NAME}}: the unit's own static functions, called directly.
 (def ^:dynamic *reloc* nil)
+;; Whether the program names a function that can bring a signal or another thread (cf2g's watch?, compile-functions' :watch): its
+;; loops that do not surely make a call through ci.Enter each turn count their turns (loop-stmt; doc/c/SPEC.md, crt's signals).
+(def ^:dynamic *watch* false)
 
 (defn- placeholder
   "[f L] or [s L] (the kind a char) of a fragment's placeholder symbol ?fL or ?sL, else nil."
@@ -155,7 +158,7 @@
 (defn- slot? [e] (and (symbol? e) (re-matches #"[if][0-9]+" (name e))))
 
 (def ^:private pure-heads
-  '#{+ - * conv bit-and bit-or bit-xor bit-not << >> == != < <= > >= aget ci/B ci/Bool math/Float64frombits crt/F32ToF64 crt/F64ToF32})
+  '#{+ - * conv bit-and bit-or bit-xor bit-not << >> == != < <= > >= aget ci/B ci/Bool math/Float64frombits crt/F32ToF64 crt/F64ToF32 crt/FConv32})
 
 (defn- stable?
   "Whether e's value cannot change before it is used (no slot, no load, no call)."
@@ -467,6 +470,57 @@
         inner (binding [*jumps* (assoc *jumps* :brk brk)] (stmt (the-root e ((:regions e) 0))))]
     (-> s (into dispatch) (into inner) (conj (deflabel! brk)))))
 
+;; cf2g's loops count against the preemption budget (crt-signals-1223, the reading's F2), said of the operations: a loop is spared only
+;; when every turn surely passes a call through ci.Enter, a call of a function of the program's code compiled here, in the
+;; condition, the step, or the body outside any branch, with no way round it in the body. A native's or a builtin's call, a call
+;; through a pointer or a library unit's, and one in a branch never spare it.
+(declare stmt-calls?)
+
+(defn- entered-call? "Whether a direct call's callee is a function compiled here (its Go goes through ci.Enter)." [e]
+  (let [f (:fn (:attrs e))]
+    (and (= 'core.call (:name e)) (not (placeholder f))
+         (let [id (lng f)] (and (not (get (:pre-fns @*pkg*) id)) (contains? (:compiled @*pkg*) id))))))
+
+(defn- passes-call?
+  "Whether evaluating e surely makes a call through ci.Enter: of a conditional (and, or, ?:), only its first operand counts; of a
+  statement expression, its statement as a loop's body does (cf2g took a call in a branch of it, or in a loop of it, for a sure one)."
+  [e]
+  (or (entered-call? e)
+      (boolean (some passes-call? (:in e)))
+      (case (:name e)
+        scf.seq (let [{:keys [roots yield]} (region-tree ((:regions e) 0))]
+                  (or (boolean (some passes-call? (map second roots))) (passes-call? yield)))
+        scf.stmt-expr (let [{:keys [roots yield]} (region-tree ((:regions e) 0))]
+                        (or (stmt-calls? (first roots)) (passes-call? yield)))
+        false)))
+
+(defn- turn-jumps?
+  "Whether a region of a loop (its body, its condition's or its step's) holds a way round a call: a label, setjmp's, a computed goto,
+  a switch, a continue or a goto (a branch other than return's and break's)."
+  [r]
+  (boolean (some (fn [[_ o]] (case (k/op-name o)
+                               (cf.label dc.capture dc.prompt cf.indirect-br scf.switch) true
+                               cf.br (> (lng (:label (:attrs (k/op-opts o)))) 2)
+                               false))
+                 (k/all-ops (region-block r)))))
+
+(defn- stmt-calls?
+  "Whether a statement (a root) surely passes a call through ci.Enter (passes-call?): an if's condition or both its branches, a
+  scope's statement."
+  [[kind e]]
+  (if (= kind :val)
+    (passes-call? e)
+    (case (:name e)
+      scf.scope (boolean (some stmt-calls? (:roots (region-tree ((:regions e) 0)))))
+      scf.if (let [[ra rb] (:regions e)]
+               (or (passes-call? ((:in e) 0))
+                   (and rb (not (empty-region? rb)) (stmt-calls? (the-root e ra)) (stmt-calls? (the-root e rb)))))
+      (scf.loop cf.label cf.br cf.indirect-br core.return scf.switch dc.capture dc.prompt) false
+      (passes-call? e))))
+
+(defn- labels? "Whether a region defines a label (in a statement expression): its statements can stand in the Go once only." [r]
+  (boolean (some (fn [[_ o]] (contains? '#{cf.label dc.capture} (k/op-name o))) (k/all-ops (region-block r)))))
+
 (defn- loop-stmt [e]
   (let [[rc rs rb] (:regions e)
         c (when-not (empty-region? rc) (the-value e rc))
@@ -475,14 +529,25 @@
         top (label!) cont (label!) brk (label!)
         cond-stmts (fn [] (if (nil? c) []
                               (let [[s x] (cx c)] (conj (vec s) (list 'when (list 'not (cnd x)) (goto! brk))))))
-        first-check (if (or (not= 0 (lng do?)) (nil? c)) [] (cond-stmts))
+        ;; the condition stands twice, before the loop and at its end; one that defines a label once, the loop entered at it
+        chk (when (and c (= 0 (lng do?)) (labels? rc)) (label!))
+        first-check (cond (or (not= 0 (lng do?)) (nil? c)) [] chk [(goto! chk)] :else (cond-stmts))
         inner (binding [*jumps* {:brk brk :cont cont}] (stmt (the-root e rb)))
-        stepper (if (nil? step) [] (effect step))]
+        stepper (if (nil? step) [] (effect step))
+        ;; a local's count each turn, ci.BackEdge every 1024 (ci.EdgeTurns)
+        ;; (a goto in a statement expression of the condition or the step goes round a call there as one in the body does)
+        edge (if (and *watch* (not (and c (not (turn-jumps? rc)) (passes-call? c)))
+                      (not (and step (not (turn-jumps? rs)) (passes-call? (second step))))
+                      (not (and (not (turn-jumps? rb)) (stmt-calls? (the-root e rb)))))
+               (let [n (tmp! :i)] [(list 'set! n (list '+ n 1)) (list 'when (list '>= n 1024) (list 'set! n 0) '(ci/BackEdge t))])
+               [])]
     (-> (vec first-check)
         (conj (deflabel! top))
         (into inner)
         (conj (deflabel! cont))
+        (into edge)
         (into stepper)
+        (into (if chk [(deflabel! chk)] []))
         (into (cond-stmts))
         (conj (goto! top) (deflabel! brk)))))
 
@@ -705,28 +770,35 @@
       (try (c/raise-command cmd nil)
            (catch arbace.lang.ExceptionInfo e (if (:core/raise (ex-data e)) (refuse :raise (.getMessage e)) (throw e)))))))
 
+(def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.flatstore): (f OP N) the declarations of code operation N, of initializer N
+
 (defn compile-functions
   "The Go forms of a node program's code and init commands `items`, [COMMAND GO-NAME] each (GO-NAME nil: cfID, inN; a unit's
   operation in a COMMAND's place), each raised into the flat dialect and compiled in one package's state, without the package
   around them (arbace.c.cf2g's, the C crop's AOT): {:decls [FORMS or nil, one an item] :vars FORMS}, the vars the wide types' and constants'.
   opts: :tls the thread-local statics, :compiled the functions called as cfID, :pre-fns {ID GO-NAME} those of another package,
+  :watch whether the program's loops count against the preemption budget (cf2g's watch?),
   :reloc a library unit's {:direct {L GO-NAME}}, and :refused (fn [INDEX EX]) called for an item refused (:flatc/refused CLASS, a
   node the raising does not take :raise), whose forms are then nil; none: the refusal thrown."
-  [items {:keys [tls compiled pre-fns reloc refused]}]
+  [items {:keys [tls compiled pre-fns reloc refused watch]}]
   (let [ninit (volatile! -1)]
     (binding [*resolved* (atom {})
               *reloc* reloc
+              *watch* (boolean watch)
               *pkg* (atom {:wtypes (sorted-map) :wconsts [] :tls (set tls) :compiled (set compiled) :pre-fns pre-fns})]
       (let [decls (vec (map-indexed
                         (fn [i [cmd gname]]
                           (try (let [op (raise-item cmd)]
                                  (if (= 'core.code (k/op-name op))
-                                   (code-fn op gname)
-                                   [(init-fn (vswap! ninit inc) op gname)]))
+                                   (if *through* (*through* op (lng (:fn (:attrs (k/op-opts op))))) (code-fn op gname))
+                                   (let [n (vswap! ninit inc)] (if *through* (*through* op n) [(init-fn n op gname)]))))
                                (catch arbace.lang.ExceptionInfo e
                                  (if (and refused (:flatc/refused (ex-data e))) (do (refused i e) nil) (throw e)))))
                         items))]
         {:decls decls :vars (vec (wide-vars @*pkg*))}))))
+
+(defn unit-watch? "Whether a unit's loops count against the preemption budget: cf2g's watch? of its functions' names." [ops]
+  ((requiring-resolve 'arbace.c.cf2g/watch?) (map c/lower-command (filter #(= 'core.func (k/op-name %)) ops))))
 
 (defn compile-unit
   "The Go forms of a unit's commands as the package pkg (path PATH; a main package when pkg is main): [forms {:functions n}], the
@@ -774,16 +846,26 @@
     {}
     (fn [^String t] (str/replace-first t "core.const [] :attrs {:value 2}" "core.const [] :attrs {:value 3}"))]])
 
+(defn- signalled "The sample's text (its nodes or its unit), make named signal: a program whose loops count (cf2g's watch?)." [^String t]
+  (let [t2 (str/replace t "\"make\"" "\"signal\"")] (when (= t t2) (throw (ex-info "c-sample names no make" {}))) t2))
+
+(defn- edges [^String text] (count (re-seq #"ci\.BackEdge" text)))
+
 (defn check-sample
   "c-sample.core, and c-sample.nodes through the raising (cf2g's way), compiled into c-sample.prog.go (cf2g's text of the last commit
-  that translated C's expressions itself: SPEC.md §12.11), and the controls. [[NAME OK DETAIL] ...]."
+  that translated C's expressions itself: SPEC.md §12.12), the same with a signal's name in them (its loops count their turns:
+  c-sample-signal.prog.go), and the controls. [[NAME OK DETAIL] ...]."
   [root]
   (let [dir (str root "/test/core/kernel/")
         want (slurp (str dir "c-sample.prog.go"))
         unit (slurp (str dir "c-sample.core"))
         [v why] (judge want unit)
         cmds ((requiring-resolve 'arbace.c.cf2g/read-nodes) (slurp (str dir "c-sample.nodes")))
-        nodes (go-text (first ((requiring-resolve 'arbace.c.cf2g/translate) cmds 'main "ciprog")))]
+        nodes (go-text (first ((requiring-resolve 'arbace.c.cf2g/translate) cmds 'main "ciprog")))
+        want2 (slurp (str dir "c-sample-signal.prog.go"))
+        [v2 why2] (judge want2 (signalled unit))
+        unwatched (let [f compile-functions] (fn [items opts] (f items (dissoc opts :watch))))
+        [v3 why3] (with-redefs [compile-functions unwatched] (judge want2 (signalled unit)))]
     (vec (concat
            ;; the list of the compiler's sources, which every key that holds cf2g reads (bin/lib/crops/cf2g-kernel.txt), is what
            ;; this namespace loads of the kernel
@@ -795,7 +877,10 @@
                   loaded (sort (for [n (loads #{} 'arbace.kernel.flatc)] (str (str/replace (str n) "." "/") ".ae")))]
               ["cf2g-kernel.txt" (= listed loaded) (str "the kernel's namespaces the compiler loads: " (str/join " " loaded))])
             ["c-sample.core" (= v :pass) why]
-            ["c-sample.nodes" (= want nodes) (if (= want nodes) "the record's text" (first-diff want nodes))]]
+            ["c-sample.nodes" (= want nodes) (if (= want nodes) "the record's text" (first-diff want nodes))]
+            ["loops that count" (and (= v2 :pass) (pos? (edges want2)) (zero? (edges want)))
+             (str "make named signal: " (edges want2) " back edges counted (" (edges want) " by its own name), " why2)]
+            ["control loops uncounted" (and (= v3 :fail) (str/starts-with? why3 "the Go text differs")) (str v3 ", " why3)]]
            (for [[kind desc bs edit] controls]
              (let [u2 (edit unit)
                    [cv cwhy] (with-bindings bs (judge want u2))]
@@ -805,15 +890,18 @@
 (defn -main [& args]
   (case (first args)
     "compile" (let [[_ unit out pkg path] args
-                    [forms info] (compile-unit (let [u (k/read-unit (slurp unit))]
-                                                 (when (seq (:problems u)) (binding [*out* *err*] (println "flatc:" (first (:problems u)))) (System/exit 1))
-                                                 u)
-                                               (symbol (or pkg "main")) (or path "ciprog"))
-                    text (go-text forms)
+                    st (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.flatstore/driver))) ; SPEC §39.4
+                    u (let [u (k/read-unit (slurp unit))]
+                        (when (seq (:problems u)) (binding [*out* *err*] (println "flatc:" (first (:problems u)))) (System/exit 1))
+                        u)
+                    [text info] (if st (st u (symbol (or pkg "main")) (or path "ciprog"))
+                                  (let [[forms info] (compile-unit u (symbol (or pkg "main")) (or path "ciprog"))] [(go-text forms) info]))
                     d (java.io.File. ^String out)]
                 (.mkdirs d)
                 (spit (java.io.File. d "prog.go") text)
-                (println (str "core.kernel flat-compile: " (:functions info) " functions, " (count text) " bytes")))
+                (println (str "core.kernel flat-compile: " (:functions info) " functions, " (count text) " bytes"))
+                (flush)
+                (shutdown-agents)) ; the pool of its threads keeps the program for a minute otherwise
     "sample" (let [rs (check-sample (second args))]
                (doseq [[n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)))
                (println (str "core.kernel flat-compile sample: " (count rs) " judged, " (count (remove second rs)) " failed"))

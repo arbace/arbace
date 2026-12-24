@@ -23,6 +23,12 @@
 
 (defn- refuse [& msg] (throw (ex-info (apply str "corejrt: " msg) {:corejrt/refused true})))
 
+;; the controls of the unit's classes (CR9-9, SPEC §24.28), read when a unit loads: no-covariants a method set under its own
+;; return alone; fields-public a mutable or volatile field left public; volatile-public a volatile one; arity a method bound
+;; to the last region of its name, whatever its arity; metakeeps a reify's withMeta keeping the metadata it had. The check
+;; binds it for its controls (arbace.kernel.clojure-check), else ARBACE_CORE_CONTROL.
+(def ^:dynamic *control* (System/getenv "ARBACE_CORE_CONTROL"))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the runtime's exceptions, as compiled code raises them
 
@@ -47,8 +53,29 @@
 (def ^:private prims {\B Byte/TYPE \C Character/TYPE \D Double/TYPE \F Float/TYPE \I Integer/TYPE \J Long/TYPE \S Short/TYPE
                       \Z Boolean/TYPE \V Void/TYPE})
 
+;; the unit's own classes (CR9-9 (a), doc/core/SPEC.md §24.28), while a Clojure unit loads
+(def ^:private ^:dynamic *unit-classes*
+  "While a Clojure unit loads: an atom {CLASS-NAME INFO} of the classes it defines (unit.class, obj.object), made at its load
+  (CR9-9-D3 (a)): INFO {:class Class :reify BOOLEAN :fields {NAME [INDEX DESC KIND]} :op OP :bodies [VOLATILE ...]}. A name it
+  holds resolves to the unit's class, before the runtime's registry."
+  nil)
+
+(def ^:private ^:dynamic *unit-objects*
+  "While a Clojure unit loads: each unit.class and obj.object operation's INFO, by the operation (an IdentityHashMap): the
+  lowering copies a form it reaches from two places (a case's default, lower-case's dflt), so one reify's obj.object may be
+  in the unit twice: one class, as the code around it names it once, each copy's methods its own (an object holds its copy's bodies,
+  beside the frame they read; SPEC §33.15)."
+  nil)
+
+(defn- unit-class
+  "The unit's class of name n, or of the stub's name the analysis gives a deftype's own methods (compile__stub.NAME, the
+  compiler's compileStub: the class while its methods are analysed), else nil."
+  [^String n]
+  (when *unit-classes*
+    (get @*unit-classes* (if (.startsWith n "compile__stub.") (subs n (count "compile__stub.")) n))))
+
 (defn- class-named ^Class [^String n]
-  (or (try (arbace.lang.RT/classForName n) (catch Throwable _ nil)) (refuse "no class " n)))
+  (or (:class (unit-class n)) (try (arbace.lang.RT/classForName n) (catch Throwable _ nil)) (refuse "no class " n)))
 
 (defn- parse-desc
   "A descriptor's types from position i: [[CLASS ...] END]."
@@ -104,6 +131,25 @@
 (def ^:private YIELD ::yield)
 (def ^:private RETURN ::return)
 (def ^:private CONTINUE ::continue)
+
+;; A continue out of a dc.wind: the wind's after region reads the turn's own arguments, so the next ones wait in slots of their
+;; own until it has run (the outermost such wind of the loop moves them on; an exit of the after region's own drops them).
+;; A hold is {:sig the continue's signal, :to (fn [] the loop's slots), :from (atom the waiting slots, nil: no such continue)}.
+(defn- held-slots
+  "The slots hold h's continues write, n of them in fs."
+  [fs h n]
+  (or @(:from h) (reset! (:from h) (vec (repeatedly n #(def-slot! fs (Object.)))))))
+
+(defn- wind-holds
+  "[cx HOLDS] for a wind's body: cx with a hold for each loop around the wind that no wind inside it holds yet."
+  [cx]
+  (let [plain (when (and (:loop cx) (not (:loop-hold cx))) {:sig CONTINUE :to (let [ls (:loop cx)] (fn [] ls)) :from (atom nil)})
+        named (into {} (for [[k {:keys [cont args hold]}] (:labels cx) :when (and cont (not hold))]
+                         [k {:sig cont :to (fn [] @args) :from (atom nil)}]))]
+    [(cond-> cx
+       plain (assoc :loop-hold plain)
+       (seq named) (update :labels #(reduce-kv (fn [m k h] (assoc-in m [k :hold] h)) % named)))
+     (cond-> (vec (vals named)) plain (conj plain))]))
 
 (defn- run-block
   "A block's steps as one function of the frame: the first signal a step gives, or nil."
@@ -213,7 +259,26 @@
                                               (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))
                         nil))))
 
+(declare host-get-step)
+
+(defn- unit-field
+  "[CLASS INDEX] of field nm of class cn when cn is a deftype of the unit's (CR9-9-D7 (a): its fields by index, Dyn's), else nil."
+  [cn nm]
+  (let [uc (unit-class cn)]
+    (when-let [[i] (get (:fields uc) nm)] [(:class uc) (int i)])))
+
 (defn- get-step [attrs rd rs]
+  (let [[cn nm] (split-member (:member attrs))
+        uf (when-not (:static attrs) (unit-field cn nm))]
+    (if uf
+      (let [[c i] uf t (first rd) r (first rs)]
+        (fn [^objects fr] (let [tv (t fr)]
+                            (when (nil? tv) (throw (NullPointerException.)))
+                            (when-not (instance? c tv) (throw (class-cast tv c)))
+                            (aset fr (int r) (arbace.lang.Compiler$Dyn/getField tv (int i))) nil)))
+      (host-get-step attrs rd rs))))
+
+(defn- host-get-step [attrs rd rs]
   (let [[cn nm] (split-member (:member attrs))
         c (class-named cn)
         ^java.lang.reflect.Field f (or (try (.getField c nm) (catch Throwable _ nil)) (refuse "no field " (:member attrs)))
@@ -231,6 +296,13 @@
   field's type, then the target nil raises NullPointerException, the field written; :static true, of the class. No result."
   [attrs rd]
   (when-not (:member attrs) (refuse "obj.set of a managed object (no :member): not this evaluator's"))
+  (if-let [[c i] (when-not (:static attrs) (apply unit-field (split-member (:member attrs))))]
+    ;; a deftype's mutable field of the unit's, by index (CR9-9-D7 (a))
+    (let [t (first rd) x (second rd)]
+      (fn [fr] (let [tv (t fr) v (x fr)]
+                 (when-not (or (nil? tv) (instance? c tv)) (throw (class-cast tv c)))
+                 (when (nil? tv) (throw (NullPointerException.)))
+                 (arbace.lang.Compiler$Dyn/setField tv (int i) v) nil)))
   (let [[cn nm] (split-member (:member attrs))
         c (class-named cn)
         ^java.lang.reflect.Field f (or (try (.getField c nm) (catch Throwable _ nil)) (refuse "no field " (:member attrs)))
@@ -243,7 +315,7 @@
                      (when-not (or (nil? tv) (instance? c tv)) (throw (class-cast tv c)))
                      (check-arg ft v)
                      (when (nil? tv) (throw (NullPointerException.)))
-                     (.set f tv v) nil))))))
+                     (.set f tv v) nil)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; num (CR9-6): the operands the boxes of their types
@@ -323,6 +395,147 @@
   (when-not (and (seq? r) (= 'region (first r)) (= 2 (count r))) (refuse "a region of one block expected"))
   (second r))
 (defn- block-args [b] (mapv first (nth b 2)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the unit's classes (CR9-9 (a), doc/core/SPEC.md §24.28): a deftype's unit.class and a reify's obj.object made, when the unit
+;; loads, into classes of the runtime's Dyn (Compiler$Dyn: the closure compiler's Evaluator/defineType's way), under the
+;; source's names (CR9-9-D3 (a), D4 (a)); a method an IFn of the receiver and the arguments (D5 (a)), its region compiled once
+;; the classes are all there, so that a method's code may name any class of the unit
+
+(def ^:private dyn-hidden #{"mutable" "volatile"})
+
+(defn- field-class
+  "A field's class for Dyn's constructor: its primitive's, else Object (the closure compiler's defineCtors)."
+  ^Class [^String d]
+  (let [^Class t (ffirst (parse-desc d 0 (char 0)))] (if (.isPrimitive t) t Object)))
+
+(defn- set-method!
+  "Method nm of parameters ps and return ret of class c, impl Dyn's IFn; and under every method of its interfaces of that name
+  and those parameters whose return a ret stands for (CR9-9-D6 (a): the covariants, as the closure compiler's gatherMethods
+  finds them), so that a record's assoc answers Associative's as IPersistentMap's."
+  [^Class c ^String nm ps ^Class ret impl]
+  (let [pa (into-array Class ps) seen (java.util.HashSet.)]
+    (.add seen ret)
+    (arbace.lang.Compiler$Dyn/setMethod c nm pa ret impl)
+    (when-not (or (.isPrimitive ret) (= *control* "no-covariants"))
+      (doseq [^Class i (.getInterfaces c)
+              ^java.lang.reflect.Method m (.getMethods i)
+              :let [r (.getReturnType m)]
+              :when (and (= nm (.getName m)) (= (vec ps) (vec (.getParameterTypes m))) (not (.isPrimitive r))
+                         (.isAssignableFrom r ret) (.add seen r))]
+        (arbace.lang.Compiler$Dyn/setMethod c nm pa r impl)))))
+
+(def ^:private prim-boxes {Long/TYPE Long Double/TYPE Double Integer/TYPE Integer Float/TYPE Float Short/TYPE Short
+                            Byte/TYPE Byte Character/TYPE Character Boolean/TYPE Boolean})
+
+(defn- record-create
+  "A record's create(IPersistentMap), as the JVM's compiler makes it (NewInstanceExpr's statics; c2j's (.doubleValue (cast
+  Double v))): the basis fields taken from m, a primitive one's value cast to its box (ClassCastException: a Long is no
+  Double) and unboxed (NullPointerException for nil), the rest its extmap (nil when empty); its metadata nil, its hashes 0.
+  The closure compiler's Evaluator/create converts the value instead (the review's F2, its fault, not cured here)."
+  [^Class c basis ps ^arbace.lang.IPersistentMap m]
+  (let [nb (count basis) vs (object-array (count ps))]
+    (loop [i 0 ^arbace.lang.IPersistentMap rst m]
+      (if (< i nb)
+        (let [k (keyword (name (nth basis i))) ^Class p (nth ps i) v (.valAt m k)]
+          (when-let [^Class b (prim-boxes p)]
+            (when (nil? v) (throw (NullPointerException.)))
+            (when-not (instance? b v) (throw (class-cast v b))))
+          (aset vs i v)
+          (recur (inc i) (.without rst k)))
+        (do (aset vs nb nil)
+            (aset vs (inc nb) (arbace.lang.RT/seqOrElse rst))
+            (aset vs (+ nb 2) (Integer/valueOf 0))
+            (aset vs (+ nb 3) (Integer/valueOf 0))
+            (arbace.lang.Compiler$Dyn/newInstance c vs))))))
+
+(defn- deftype-statics!
+  "A deftype's constructors, getBasis and, for a record, create (the closure compiler's defineType, defineCtors); its mutable
+  fields hidden (CR9-9-D7 (a))."
+  [^Class c a]
+  (let [fs (:fields a) n (count fs)
+        ps (mapv (fn [[_ d]] (field-class d)) fs)
+        drops (long (or (:drops a) 0))
+        basis (binding [*read-eval* false] (read-string (:basis a)))]
+    (doseq [[i [_ _ kind]] (map-indexed vector fs) :when (and (dyn-hidden kind) (not= *control* "fields-public")
+                                                              (not (and (= kind "volatile") (= *control* "volatile-public"))))]
+      (arbace.lang.Compiler$Dyn/hideField c (int i)))
+    (arbace.lang.Compiler$Dyn/defineCtor c (into-array Class ps) (object-array 0))
+    (when (pos? drops)
+      (arbace.lang.Compiler$Dyn/defineCtor c (into-array Class (subvec ps 0 (- n drops)))
+                                          (object-array [nil nil (Integer/valueOf 0) (Integer/valueOf 0)]))
+      (arbace.lang.Compiler$Dyn/defineCtor c (into-array Class (subvec ps 0 (- n 2))) (object-array [(Integer/valueOf 0) (Integer/valueOf 0)])))
+    (arbace.lang.Compiler$Dyn/setStaticMethod c "getBasis" (make-array Class 0) arbace.lang.IPersistentVector (fn [] basis))
+    (when (> n (count basis))
+      (arbace.lang.Compiler$Dyn/setStaticMethod c "create" (into-array Class [arbace.lang.IPersistentMap]) c
+                                               (fn [m] (record-create c basis ps m))))))
+
+(defn- unit-object
+  "The INFO of unit.class or obj.object operation op (define-classes!'s)."
+  [op]
+  (or (some-> ^java.util.IdentityHashMap *unit-objects* (.get op)) (refuse (k/op-name op) ": no class made for " (:class (attrs-of op)))))
+
+(defn- define-classes!
+  "The classes of unit operation uop's unit.class and obj.object operations, into *unit-objects* (by the operation) and
+  *unit-classes* (by the name): each class made (its interfaces, its fields: a deftype's :fields, a reify's frame and, with
+  :meta, its metadata), then each one's constructors and statics, its methods set to bodies filled when their regions are
+  compiled (fill-bodies!). Two deftypes of one name are refused; two obj.object of one name (a reify the lowering copied) are
+  one class, its methods run by the bodies its object holds."
+  [uop]
+  (let [ops (for [[_ o] (k/all-ops [uop]) :when (#{'unit.class 'obj.object} (k/op-name o))] o)
+        ^java.util.IdentityHashMap objs *unit-objects*]
+    (doseq [o ops]
+      (let [a (attrs-of o) nm (:class a) reify (= 'obj.object (k/op-name o))
+            fs (if reify
+                 (cond-> [["__frame" "Ljava/lang/Object;" "final"] ["__bodies" "Ljava/lang/Object;" "final"]] (:meta a) (conj ["__meta" "Larbace/lang/IPersistentMap;" "final"]))
+                 (:fields a))
+            known (unit-class nm)]
+        (when (and known (not (and reify (:reify known)))) (refuse "two classes of the unit named " nm))
+        (let [c (if (and known (not= *control* "reify-copies")) (:class known) (arbace.lang.Compiler$Dyn/defineClass nm (into-array Class (map class-named (:interfaces a))) (into-array String (map first fs))))
+              info {:class c :reify reify :op o :fields (into {} (map-indexed (fn [i [f d kind]] [f [i d kind]]) fs))}]
+          (.put objs o (atom info))
+          (when-not known (swap! *unit-classes* assoc nm info)))))
+    (doseq [o ops]
+      (let [a (attrs-of o) nm (:class a) ia (.get objs o) {^Class c :class reify :reify} @ia ctl *control*]
+        (if reify
+          (do (arbace.lang.Compiler$Dyn/hideField c (int 0))
+              (arbace.lang.Compiler$Dyn/hideField c (int 1))
+              (when (:meta a)
+                (arbace.lang.Compiler$Dyn/hideField c (int 2))
+                (arbace.lang.Compiler$Dyn/setMethod c "meta" (make-array Class 0) arbace.lang.IPersistentMap
+                                                    (fn [this] (arbace.lang.Compiler$Dyn/getField this (int 2))))
+                (arbace.lang.Compiler$Dyn/setMethod c "withMeta" (into-array Class [arbace.lang.IPersistentMap]) arbace.lang.IObj
+                                                    (if (= ctl "metakeeps")
+                                                      (fn [this m] (arbace.lang.Compiler$Dyn/newInstance
+                                                                     c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0)) (arbace.lang.Compiler$Dyn/getField this (int 1))
+                                                                                      (or (arbace.lang.Compiler$Dyn/getField this (int 2)) m)])))
+                                                      (fn [this m] (arbace.lang.Compiler$Dyn/newInstance
+                                                                     c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0)) (arbace.lang.Compiler$Dyn/getField this (int 1)) m])))))))
+          (deftype-statics! c a))
+        (let [byname (java.util.HashMap.)
+              bodies (vec (for [[i [mn desc]] (map-indexed vector (:methods a))]
+                            (let [b (if (= ctl "arity")
+                                      (or (.get byname mn) (let [v (volatile! nil)] (.put byname mn v) v))
+                                      (volatile! nil))
+                                  [ps ret] (method-types desc)]
+                              (set-method! c mn ps ret (fn [this & args]
+                                                         (if-let [f @(if reify (nth (arbace.lang.Compiler$Dyn/getField this (int 1)) i) b)] (f this args) (refuse "a method of " nm " run before its region was compiled"))))
+                              b)))]
+          (swap! ia assoc :bodies bodies))))))
+
+(declare compile-fn)
+
+(defn- fill-bodies!
+  "Operation op's methods' regions compiled in cx, each body (mk compiled-clause) given to its method (define-classes!'s
+  volatiles)."
+  [cx op mk]
+  (let [a (attrs-of op) regs (regions-of op) bodies (:bodies @(unit-object op))]
+    (when-not (= (count regs) (count (:methods a)) (count bodies))
+      (refuse (k/op-name op) " " (:class a) ": " (count regs) " regions for " (count (:methods a)) " methods"))
+    (doseq [[[_ desc] rg b] (map vector (:methods a) regs bodies)]
+      (let [[ps _] (method-types desc)
+            cf (compile-fn cx (region-block rg) false (inc (count ps)) false)]
+        (vreset! b (mk cf))))))
 
 (defn- truth? [v] (and (some? v) (not (false? v))))
 
@@ -432,8 +645,9 @@
       "scf.continue"
       (let [ls (or (:loop cx) (refuse "scf.continue outside a loop")) n (count rd)]
         (when (not= n (count ls)) (refuse "scf.continue: " n " values for " (count ls) " loop arguments"))
-        (fn [^objects fr]
-          (let [vs (mapv #(% fr) rd)] (dotimes [i n] (aset fr (int (ls i)) (vs i))) CONTINUE)))
+        (let [ls (if-let [h (:loop-hold cx)] (held-slots (:fs cx) h n) ls)]
+          (fn [^objects fr]
+            (let [vs (mapv #(% fr) rd)] (dotimes [i n] (aset fr (int (ls i)) (vs i))) CONTINUE))))
 
       "scf.if"
       (let [_ (when-not (= 2 (count regs)) (refuse "scf.if: two regions"))
@@ -478,7 +692,9 @@
       ;; dc 5 (CR9b-7 (a)): the after region runs on every exit of the body (a yield, an abort, a return, a break or a
       ;; continue out of it); an exit of the after region's own (a return, break, continue) replaces the pending one,
       ;; the body's exception included (JLS 14.20.2), and an abort out of it replaces it as the throw does
-      (let [[bb bo ba] (map-indexed (fn [i rg] (compile-block (assoc cx :yield (when (= i 1) r)) (region-block rg) nil)) regs)
+      (let [[in holds] (wind-holds cx)
+            [bb bo ba] (map-indexed (fn [i rg] (compile-block (assoc (if (= i 1) in cx) :yield (when (= i 1) r)) (region-block rg) nil)) regs)
+            holds (vec (filter #(deref (:from %)) holds))
             exit? (fn [s] (and (some? s) (not (identical? s YIELD))))]
         (when-not (= 3 (count regs)) (refuse "dc.wind: three regions"))
         (fn [fr]
@@ -494,7 +710,24 @@
               (let [sa ((:run ba) fr)]
                 (cond (exit? sa) sa
                       (identical? s YIELD) nil
-                      :else s))))))
+                      :else (do (doseq [h holds :when (identical? s (:sig h))]
+                                  (dorun (map (fn [to from] (aset ^objects fr (int to) (aget ^objects fr (int from)))) ((:to h)) @(:from h))))
+                                s)))))))
+
+      ;; a deftype (CR9-9 (a)): its class and methods made at the unit's load (define-classes!, fill-bodies!); nil
+      "unit.class" (fn [^objects fr] (when r (aset fr (int r) nil)) nil)
+
+      ;; a reify (CR9-9 (a)): an object of its class (made at the unit's load) holding the frame it is made in, a copy inside
+      ;; a loop as a closure's (CR9-39 (b)), and its metadata nil; its methods' regions compiled here, over that frame
+      "obj.object"
+      (let [{^Class c :class bodies :bodies} @(unit-object op)
+            meta? (:meta a)]
+        (fill-bodies! cx op (fn [cf] (let [inv (:invoke cf)]
+                                       (fn [this args] (inv (arbace.lang.Compiler$Dyn/getField this (int 0)) nil (cons this args))))))
+        (let [mk (fn [fr] (arbace.lang.Compiler$Dyn/newInstance c (if meta? (object-array [fr bodies nil]) (object-array [fr bodies]))))]
+          (if (and (:loop cx) (not (:live-frame cx)))
+            (fn [^objects fr] (aset fr (int r) (mk (aclone fr))) nil)
+            (fn [^objects fr] (aset fr (int r) (mk fr)) nil))))
 
       "obj.closure"
       (let [cls (:clauses a)
@@ -565,7 +798,7 @@
   "Block b in cx: {:run (fn [frame] signal) :args [SLOT ...]}; its arguments' slots defined first."
   [cx b mode]
   (let [args (mapv #(def-slot! (:fs cx) %) (block-args b))
-        cx (if (= mode :loop) (assoc cx :loop args) cx)
+        cx (if (= mode :loop) (assoc cx :loop args :loop-hold nil) cx)
         ops (k/block-ops b)
         steps (mapv #(compile-op cx %) ops)
         steps (if (and (:java cx) (not (:keep-values cx))) (dead-values-cleared (:fs cx) ops steps) steps)]
@@ -575,7 +808,7 @@
   "Block b as a clause of a closure inside cx's function: {:invoke (fn [parent self args] value)}."
   [cx b self req rest?]
   (let [fs (new-fs (:fs cx))
-        cx' (assoc cx :fs fs :yield nil :loop nil)
+        cx' (assoc cx :fs fs :yield nil :loop nil :loop-hold nil)
         cb (compile-block cx' b nil)
         slots (:args cb)
         n (count slots)
@@ -610,8 +843,10 @@
 
 (defn load-unit
   "Unit text t (one unit.clojure) loaded: {:name NS :forms [RUN ...] :globals {NAME VAR}}; mode :private or :install, or
-  :live-frame, :private under the control live-frame (CR9-39; also ARBACE_CORE_CONTROL=live-frame, whatever the mode)."
+  :live-frame, :private under the control live-frame (CR9-39; also ARBACE_CORE_CONTROL=live-frame, whatever the mode). The
+  unit's classes (deftype, defrecord, reify: CR9-9 (a)) are made as it loads."
   [root ^String t mode]
+  (binding [*unit-classes* (atom {}) *unit-objects* (java.util.IdentityHashMap.)]
   (let [u (k/read-unit t)
         _ (when (seq (:problems u)) (refuse "the unit: " (first (:problems u))))
         uops (filter #(and (k/op? %) (= 'unit.clojure (k/op-name %))) (:forms u))
@@ -636,6 +871,11 @@
                                        (:private :live-frame) (if (or (contains? dynamic nm) (contains? declared nm) (contains? once nm)) (interned nm) (private-var nm))
                                        :install (interned nm))])))
         cx {:defs defs :globals globals :live-frame (or (= mode :live-frame) (= "live-frame" (System/getenv "ARBACE_CORE_CONTROL")))}
+        ;; the unit's classes first (CR9-9-D3 (a)), a deftype's methods compiled once they all are: a name the unit defines is its
+        ;; own class for every step, and a deftype's methods capture nothing (their fields read from the receiver)
+        _ (define-classes! uop)
+        _ (doseq [ia (vals *unit-objects*) :let [{:keys [op reify]} @ia] :when (not reify)]
+            (fill-bodies! (assoc cx :fs nil) op (fn [cf] (let [inv (:invoke cf)] (fn [this args] (inv nil nil (cons this args)))))))
         forms (mapv (fn [rg]
                       (let [fs (new-fs nil)
                             res (def-slot! fs ::result)
@@ -646,7 +886,7 @@
                                  (when-not (identical? s YIELD) (refuse "a form ended with no yield"))
                                  (aget fr (int res))))))
                     (regions-of uop))]
-    {:name (:name (attrs-of uop)) :forms forms :globals @globals}))
+    {:name (:name (attrs-of uop)) :forms forms :globals @globals})))
 
 (defn run-unit
   "The loaded unit's forms run in order: their values."
@@ -830,7 +1070,7 @@
   frame's slot 0 parent; its block's arguments the arguments; its value its core.return's, nil when it ends."
   [cx b]
   (let [fs (new-fs (:fs cx))
-        cx' (assoc cx :fs fs :yield nil :loop nil :labels nil)
+        cx' (assoc cx :fs fs :yield nil :loop nil :loop-hold nil :labels nil)
         cb (compile-block cx' b nil)
         slots (:args cb)
         n (count slots)
@@ -926,14 +1166,15 @@
 
       "scf.continue"
       (when (:label a)
-        (let [{:keys [cont args]} (or (get-in cx [:labels (:label a)]) (refuse "scf.continue to " (pr-str (:label a)) ", no such loop around"))
+        (let [{:keys [cont args hold]} (or (get-in cx [:labels (:label a)]) (refuse "scf.continue to " (pr-str (:label a)) ", no such loop around"))
               n (count rd)]
           (when-not cont (refuse "scf.continue to " (pr-str (:label a)) ": a block, no loop"))
-          (fn [^objects fr]
-            (let [vs (mapv #(% fr) rd) sl @args]
-              (when-not (= n (count sl)) (refuse "scf.continue: " n " values for " (count sl) " loop arguments"))
-              (dotimes [i n] (aset fr (int (sl i)) (vs i)))
-              cont))))
+          (let [held (when hold (held-slots (:fs cx) hold n))]
+            (fn [^objects fr]
+              (let [vs (mapv #(% fr) rd) sl (or held @args)]
+                (when-not (= n (count @args)) (refuse "scf.continue: " n " values for " (count @args) " loop arguments"))
+                (dotimes [i n] (aset fr (int (sl i)) (vs i)))
+                cont)))))
 
       "scf.switch"
       (let [cases (:cases a) n (count cases) d (:default a)

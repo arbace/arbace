@@ -3,7 +3,7 @@
 # read by repr/c, checked, linked with musl 1.2.6's forms and built into its node program as bin/ci check does, then
 # compiled by cf2g (arbace.c.cf2g, through the core's flat dialect) into Go forms over
 # go/arbace/ci and go/arbace/crt, printed by repr/go and built by TamaGo's go, in shards of programs (one package each, a shard one executable); each program run with an empty
-# standard input, no arguments, 10 s (more for the programs of test/c/check-budget.edn, CS216), its status and standard output's SHA-256 against gcc 15.2's -O0 run
+# standard input (a ci-run row's test/c/run/NAME.stdin when there: ci_stdin), no arguments, 10 s (more for the programs of test/c/check-budget.edn, CS216), its status and standard output's SHA-256 against gcc 15.2's -O0 run
 # (test/c/ref-gcc15.edn), every program that does not pass in a class of test/c/divergences-aot.edn or
 # test/c/divergences.edn (cf2g's judge); and against the interpreted check's runs (CI_INTERP: CORPUS/run.tsv, the
 # same status and stdout: diffcheck's kind). The light tier's: a shard's Arbace process (CI_THREADS threads),
@@ -76,6 +76,8 @@ go=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
 mod=$work/go
 cirun=${CIRUN:-$root/.tmp/ci/cirun}
 mkdir -p "$work"
+# the list read as every driver reads one (judges-named-1223): the plan compares whole lines, so a line with a note named nothing
+[ -z "$only" ] || { . "$root/bin/lib/core/named.bash" && only=$(named_copy "$only" "$work/only.names"); } || exit 2
 # GT8.3: the shards' cover flags (cover_go_flags' for the j2g programs, here over the module's packages)
 cover_x=1 cflags=()
 if [ -n "${ARBACE_COVER_DIR:-}" ]; then
@@ -204,7 +206,7 @@ if [ -z "$judge" ]; then
           local rd st sum
           rd=$(mktemp -d "$work/run.XXXXXX")
           (cd "$rd" && { [ -z "${ARBACE_COVER_DIR:-}" ] || export "$(cover_env ci-aot "$1")"; } \
-             && timeout "$(( $(ci_budget "$1") * cover_x ))" "$exe" "$2" < "$work/empty-stdin" > out 2> err); st=$?
+             && timeout "$(( $(ci_budget "$1") * cover_x ))" "$exe" "$2" < "$(ci_stdin "$1" "$work/empty-stdin")" > out 2> err); st=$?
           cover_settle ci-aot "$1"
           [ $st = 124 ] && st=timeout
           sum=$(sha256sum < "$rd/out" | cut -d' ' -f1)
@@ -213,7 +215,7 @@ if [ -z "$judge" ]; then
           # the interpreted run of the same node program (tools/cirun), diffcheck's other side
           if [ -n "${CI_AOT_NODES:-}" ] && [ -f "$mod/progs/$2/prog.nodes" ]; then
             rd=$(mktemp -d "$work/run.XXXXXX")
-            (cd "$rd" && timeout "$(ci_budget "$1")" "$cirun" "$mod/progs/$2/prog.nodes" < "$work/empty-stdin" > out 2> err); st=$?
+            (cd "$rd" && timeout "$(ci_budget "$1")" "$cirun" "$mod/progs/$2/prog.nodes" < "$(ci_stdin "$1" "$work/empty-stdin")" > out 2> err); st=$?
             [ $st = 124 ] && st=timeout
             printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" "$(grep -m1 '^\(cirun: \(fault\|internal\)\|fatal error: \|runtime: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')" >> "$ilog.$BASHPID"
             rm -rf "$rd"
@@ -221,7 +223,7 @@ if [ -z "$judge" ]; then
         }
         ilog=$work/interp/$id/run.tsv
         mkdir -p "$work/interp/$id"
-        export -f run1 ci_budget cover_env cover_settle; export work exe mod ilog cirun root cover_x
+        export -f run1 ci_budget ci_stdin cover_env cover_settle; export work exe mod ilog cirun root cover_x
         # ID PKG lines (an id may hold spaces): the package names the program, the id is looked up again
         [ -x "$exe" ] && cut -f2 "$s.built" | xargs -P "$jobs" -I{} bash -c 'run1 "$(awk -F"\t" -v p="$1" '"'"'$2 == p {print $1}'"'"' "$2")" "$1"' _ {} "$s.built" >> "$d/run.tsv"
         for f in "$ilog".[0-9]*; do [ -f "$f" ] && cat "$f" >> "$ilog" && rm -f "$f"; done
@@ -268,12 +270,17 @@ if [ -z "$judge" ]; then
     fi
   done
 fi
+# (fail-open-1222) an --only id that is no program of the run's plan fails by name, never dropped unsaid
+. "$root/bin/lib/ci/only-whole.bash"; ci_only_whole "$work" "${only:-}" "${ids[@]}" || exit 1
 # the judges' reference (the user, 2026-11-07): each case's own verdict where it has one, gcc's run for the rest
 . "$root/bin/lib/ci/selfref.bash"
 runref=$(c_run_ref) || exit 1
 if [ -n "${CI_AOT_NODES:-}" ] && [ "$interp" = "$work/interp" ]; then
   echo "== the interpreted runs (arbace.c.run's judge${record:+, test/c/check-linux-amd64.edn recorded})"
-  arbace_tool -m arbace.c.run test/c/host judge "$work/interp" "$runref" test/c/divergences.edn "${record:+--record}" "${ids[@]}"
+  # (fail-open-1222, main's review finding 4: the interpreted judge's status is the step's too, no longer dropped)
+  arbace_tool -m arbace.c.run test/c/host judge "$work/interp" "$runref" test/c/divergences.edn "${record:+--record}" "${ids[@]}" || ist=1
   echo "== the compiled runs"
 fi
-arbace_tool -m arbace.c.cf2g judge "$work" "$runref" test/c/divergences.edn test/c/divergences-aot.edn "$interp" "${record:+--record}" "${ids[@]}"
+arbace_tool -m arbace.c.cf2g judge "$work" "$runref" test/c/divergences.edn test/c/divergences-aot.edn "$interp" "${record:+--record}" "${ids[@]}"; ast=$?
+[ "${ist:-0}" = 0 ] || echo "ci check --aot: the interpreted runs' judge failed (above)"
+exit $(( ast != 0 || ${ist:-0} != 0 ))

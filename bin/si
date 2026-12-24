@@ -171,6 +171,21 @@ si_key() {
       find "$root/arbace/repr/go.ae" "$root/arbace/repr/go" "$root/arbace/repr/scheme.ae" "$root/arbace/repr/scheme" -name '*.ae' -type f
       find "$root/bin/lib/build-go" -type f; } | LC_ALL=C sort | xargs sha256sum; } | sha256sum | cut -c1-64
 }
+# si_runs_key: what the interpreted runs read (fail-open-1222): the light driver's key, test/scheme/si/programs.edn and scheme/lib's
+# files; si_runs_stamp DIR IDS...: written into DIR/runs.of after check_runs, the key and the ids run (ALL for the whole list)
+si_runs_key() {
+  { si_key; sha256sum < "$root/test/scheme/si/programs.edn"; find "$root/scheme/lib" -type f | LC_ALL=C sort | xargs -d '\n' sha256sum; } | sha256sum | cut -c1-64
+}
+si_runs_stamp() { local d=$1; shift; { si_runs_key; if [ $# = 0 ]; then echo ALL; else printf '%s\n' "$@"; fi; } > "$d/runs.of"; }
+# si_runs_of DIR IDS...: DIR's interpreted runs are of this key and hold IDS (every program when none: a run of ALL), 1 else; the
+# AOT check's comparison takes them only then (until fail-open-1222 it compared whatever .tmp/si/runs held, and passed without it)
+si_runs_of() {
+  local d=$1 id; shift
+  [ -f "$d/runs.of" ] && [ "$(head -1 "$d/runs.of")" = "$(si_runs_key)" ] || return 1
+  grep -qx ALL "$d/runs.of" && return 0
+  [ $# -gt 0 ] || return 1
+  for id; do grep -qxF -- "$id" "$d/runs.of" || return 1; done
+}
 si_current() { [ -x "$si_light" ] && [ -s "$light_dir/psyntax.pp.ss" ] && [ -d "$light_dir/print/mod" ] && [ "$(cat "$light_dir/si-light.key" 2>"$TMPDIR/si-key.err")" = "$1" ]; }
 # si_locked CMD...: CMD under the lock (never from under it: flock's lock is not reentrant)
 si_locked() { mkdir -p "$light_dir"; ( flock 9; "$@" ) 9> "$light_dir/si.lock"; }
@@ -305,6 +320,24 @@ split_program() {
 # check_runs IMPL DIR [IDS...]: each program of programs.edn run by IMPL (si or chez) in its file's directory,
 # its stdin the :input file, into DIR/ID.out, .err, .rc; a :libraries-first program split first (split_program), run in its
 # split's directory with the split's libraries first on the library path
+# si_only_whole IDS...: each id a program of test/scheme/si/programs.edn (program_list's), else named and 1
+si_only_whole() {
+  [ $# -gt 0 ] || return 0
+  local have miss="" i
+  have=$(program_list | cut -f1) || return 1
+  for i; do grep -qxF -- "$i" <<< "$have" || miss="$miss $i"; done
+  [ -z "$miss" ] || { echo "si check: --only lists programs test/scheme/si/programs.edn does not hold:$miss" >&2; return 1; }
+}
+# every N of bin/si srfi names a program (judges-named-1223): an N of none ran nothing and was judged on the rest
+si_srfi_whole() {
+  [ $# -gt 0 ] || return 0
+  . "$root/bin/lib/core/named.bash" || return 1
+  named_unjudged "si srfi" <(printf '%s\n' "$@") <(for f in "$root"/test/scheme/srfi/srfi-*.sps; do b=${f##*/srfi-}; b=${b%.sps}; echo "${b%%-*}"; done)
+}
+# si_list FILE WHO: FILE must name something: a list of none ran the whole corpus (judges-named-1223)
+si_list() {
+  [ -f "$1" ] && grep -qv -e '^#' -e '^[[:space:]]*$' "$1" || { echo "   FAIL $2: $1 is no list that names anything" >&2; return 1; }
+}
 check_runs() {
   local impl=$1 dir=$2; shift 2
   local corpora=${ARBACE_SCHEME_CORPORA:-$root/.tmp/scheme/corpora}
@@ -743,16 +776,24 @@ case $cmd in
   check)
     rec_ref=0 rec=() only=() aot=0
     while [ $# -gt 0 ]; do
-      case $1 in --ref-test) arbace_tool -m arbace.scheme.check ref-test; exit $? ;; --record-ref) rec_ref=1; shift ;; --record) rec=(--record); shift ;; --only) if [ -f "$2" ]; then mapfile -t -O "${#only[@]}" only < <(grep -v '^#' "$2" | grep .); else only+=("$2"); fi; shift 2 ;; --aot) aot=1; shift ;; *) echo "check: $1?" >&2; exit 2 ;; esac
+      case $1 in --ref-test) arbace_tool -m arbace.scheme.check ref-test; exit $? ;; --record-ref) rec_ref=1; shift ;; --record) rec=(--record); shift ;; --only) if [ -f "$2" ]; then si_list "$2" "si check" || exit 2; mapfile -t -O "${#only[@]}" only < <(grep -v '^#' "$2" | grep .); else only+=("$2"); fi; shift 2 ;; --aot) aot=1; shift ;; *) echo "check: $1?" >&2; exit 2 ;; esac
     done
+    # fail-open-1222 (main's review, finding 3): a listed id that is no program of programs.edn fails by name before any run
+    # (check_runs skipped it unsaid; the judges hold it too)
+    si_only_whole ${only[@]+"${only[@]}"} || exit 1
     if [ $aot = 1 ]; then
       mkdir -p "$light_dir"; "$root/bin/repr-scheme" corpus fetch racket-r6rs larceny-r6rs > "$light_dir/fetch.log"
       light; : > "$light_dir/empty.in"
       rm -rf "$aot_dir/runs"; check_runs_aot "$aot_dir/runs" ${only[@]+"${only[@]}"}
       oargs=(); for i in ${only[@]+"${only[@]}"}; do oargs+=(--only "$i"); done
       rc=0; arbace_tool -m arbace.scheme.check judge "$aot_dir/runs" --aot ${rec[@]+"${rec[@]}"} ${oargs[@]+"${oargs[@]}"} || rc=$?
-      if [ -d "$root/.tmp/si/runs" ]; then arbace_tool -m arbace.scheme.check compare "$root/.tmp/si/runs" "$aot_dir/runs" ${oargs[@]+"${oargs[@]}"} || rc=1
-      else echo "si aot: no interpreted runs to compare with (bin/si check first)"; fi
+      # (fail-open-1222) the interpreted runs compared with are this key's and hold the programs, else made here
+      sruns=$root/.tmp/si/runs
+      if ! si_runs_of "$sruns" ${only[@]+"${only[@]}"}; then
+        echo "si aot: .tmp/si/runs is not this key's run of these programs: the interpreted runs made here, $aot_dir/si-runs"
+        sruns=$aot_dir/si-runs; rm -rf "$sruns"; check_runs si "$sruns" ${only[@]+"${only[@]}"}; si_runs_stamp "$sruns" ${only[@]+"${only[@]}"}
+      fi
+      arbace_tool -m arbace.scheme.check compare "$sruns" "$aot_dir/runs" ${oargs[@]+"${oargs[@]}"} || rc=1
       exit $rc
     fi
     mkdir -p "$light_dir"; "$root/bin/repr-scheme" corpus fetch racket-r6rs larceny-r6rs > "$light_dir/fetch.log"
@@ -762,7 +803,7 @@ case $cmd in
       arbace_tool -m arbace.scheme.check record-ref "$root/.tmp/si/ref" || exit $?   # a refused record (Q5) stops the check
     fi
     light
-    rm -rf "$root/.tmp/si/runs"; check_runs si "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}
+    rm -rf "$root/.tmp/si/runs"; check_runs si "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}; si_runs_stamp "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}
     oargs=(); for i in ${only[@]+"${only[@]}"}; do oargs+=(--only "$i"); done
     arbace_tool -m arbace.scheme.check judge "$root/.tmp/si/runs" ${rec[@]+"${rec[@]}"} ${oargs[@]+"${oargs[@]}"} ;;
   bench)
@@ -798,6 +839,7 @@ case $cmd in
       aot_module; : > "$light_dir/empty.in"
       d=$aot_dir/srfi; mkdir -p "$d"; run_key_v=$(run_key si "$root/arbace/scheme/aot.ae")
       if [ ${#sel[@]} -eq 0 ]; then find "$d" -maxdepth 1 -type f -delete; fi
+      si_srfi_whole ${sel[@]+"${sel[@]}"} || exit 1
       for f in "$root"/test/scheme/srfi/srfi-*.sps; do
         b=$(basename "$f" .sps); n=${b#srfi-}; n=${n%%-*}
         if [ ${#sel[@]} -gt 0 ]; then case " ${sel[*]} " in *" $n "*) ;; *) continue ;; esac; fi
@@ -827,6 +869,7 @@ case $cmd in
     d=$light_dir/srfi; run_key_v=$(run_key si)
     mkdir -p "$d"
     if [ ${#sel[@]} -eq 0 ]; then find "$d" -maxdepth 1 -type f -delete; fi
+      si_srfi_whole ${sel[@]+"${sel[@]}"} || exit 1
     for f in "$root"/test/scheme/srfi/srfi-*.sps; do
       b=$(basename "$f" .sps); n=${b#srfi-}; n=${n%%-*}
       if [ ${#sel[@]} -gt 0 ]; then case " ${sel[*]} " in *" $n "*) ;; *) continue ;; esac; fi
@@ -923,14 +966,14 @@ case $cmd in
     # --judge: no run, the last run's outputs judged again (against a reference recorded since)
     mkdir -p "$light_dir"; : > "$light_dir/empty.in"; need_gnu_timeout
     count=1; rec=(); names=(); impl=si; judge=; fresh=
-    while [ $# -gt 0 ]; do case $1 in --count) count=$2; shift 2 ;; --record) rec=(--record); shift ;; --chez) impl=chez; shift ;; --chibi) impl=chibi; shift ;; --aot) impl=aot; shift ;; --judge) judge=1; shift ;; --only) fresh=1; mapfile -t -O "${#names[@]}" names < <(grep -v '^#' "$2" | grep . | sed 's|^ecraven/||'); shift 2 ;; *) names+=("$1"); shift ;; esac; done
+    while [ $# -gt 0 ]; do case $1 in --count) count=$2; shift 2 ;; --record) rec=(--record); shift ;; --chez) impl=chez; shift ;; --chibi) impl=chibi; shift ;; --aot) impl=aot; shift ;; --judge) judge=1; shift ;; --only) si_list "${2:-}" "si ecraven" || exit 2; fresh=1; mapfile -t -O "${#names[@]}" names < <(sed 's/[[:space:]]*#.*//; s/[[:space:]]*$//; /^$/d; s|^ecraven/||' "$2"); [ ${#names[@]} -gt 0 ] || { echo "   FAIL si ecraven: $2: a list that names nothing judges nothing"; exit 2; }; shift 2 ;; *) names+=("$1"); shift ;; esac; done
     "$root/bin/repr-scheme" corpus fetch ecraven-r7rs > "$light_dir/fetch.log"
     corpora=${ARBACE_SCHEME_CORPORA:-$root/.tmp/scheme/corpora}; ec=$corpora/ecraven-r7rs
     if [ $impl = chez ]; then d=$light_dir/ecraven-chez; chez_libdir; elif [ $impl = chibi ]; then d=$light_dir/ecraven-chibi
     elif [ $impl = aot ]; then [ -x "$si_light" ] || light; aot_module; d=$aot_dir/ecraven
     else [ -x "$si_light" ] || light; d=$light_dir/ecraven; fi
     mkdir -p "$d" "$ec/outputs"   # slatex writes outputs/z0.scm
-    if [ -n "$fresh" ]; then rm -rf "$d"; mkdir -p "$d"; fi   # --only (a rotation's list): judged on its own outputs alone
+    if [ -n "$fresh" ] && [ -z "$judge" ]; then rm -rf "$d"; mkdir -p "$d"; fi   # --only (a rotation's list): judged on its own outputs alone
     partial=; [ ${#names[@]} -eq 0 ] || partial=1
     if [ -n "$judge" ]; then names=(); elif [ ${#names[@]} -eq 0 ]; then rm -rf "$d"; mkdir -p "$d"; for f in "$ec"/inputs/*.input; do names+=("$(basename "$f" .input)"); done; fi
     for n in ${names[@]+"${names[@]}"}; do [ -f "$ec/src/$n.scm" ] || { echo "bin/si ecraven: no benchmark $n" >&2; exit 2; }; done
@@ -978,7 +1021,7 @@ case $cmd in
     # --record: test/scheme/check-mats-linux-amd64.edn; SI_MAT_VERBOSE=1 (not "" or 0) prints each failing clause (CLAUSEFAIL, with write's cycle labels)
     mkdir -p "$light_dir"; : > "$light_dir/empty.in"; need_gnu_timeout
     rec=(); files=()
-    while [ $# -gt 0 ]; do case $1 in --record) rec=(--record); shift ;; --only) mapfile -t -O "${#files[@]}" files < <(grep -v '^#' "$2" | grep . | sed 's|^mats/||'); shift 2 ;; *) files+=("$1"); shift ;; esac; done
+    while [ $# -gt 0 ]; do case $1 in --record) rec=(--record); shift ;; --only) si_list "${2:-}" "si mats" || exit 2; mapfile -t -O "${#files[@]}" files < <(grep -v '^#' "$2" | grep . | sed 's|^mats/||'); shift 2 ;; *) files+=("$1"); shift ;; esac; done
     "$root/bin/repr-scheme" corpus fetch chez-mats > "$light_dir/fetch.log"
     [ -x "$si_light" ] || light
     corpora=${ARBACE_SCHEME_CORPORA:-$root/.tmp/scheme/corpora}; mt=$corpora/chez-mats/mats

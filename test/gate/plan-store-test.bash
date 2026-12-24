@@ -5,6 +5,7 @@
 #  1. a store that does not exist: the plan says once that it is absent, naming it, before the steps; the steps say "never passed"
 #  2. an empty store directory: it says empty; a path that is a file: not a directory
 #  3. a store holding a pass of the check: no such line, the check skipped (control: the line is no noise)
+#     3b. the same without :log-sha256: no pass
 #  4. an unreadable store directory (not run as root: root reads it anyway): it says unreadable
 # Seconds. Usage: test/gate/plan-store-test.bash
 # needs: exe (the planner on stage 0)
@@ -43,10 +44,13 @@ grep -qF "the pass store $t/afile is not a directory:" "$t/p2b.out" && ok "2b. a
 # 3. a store with the check's pass at its key
 mkdir -p "$t/store/core1"; plan "$t/p3a" "$t/store"
 k=$(sha256sum < "$t/p3a/plan/core1.inputs" | cut -c1-64); cp "$t/p3a/plan/core1.inputs" "$t/store/core1/$k.inputs"
-printf '{:step "core1" :key "%s" :commit "c0ffee00" :worktree "t" :date "2026-12-20T00:00:00Z" :secs 10}\n' "$k" > "$t/store/core1/$k.edn"
+printf '{:step "core1" :key "%s" :commit "c0ffee00" :worktree "t" :date "2026-12-20T00:00:00Z" :secs 10 :log-sha256 "0000000000000000000000000000000000000000000000000000000000000000"}\n' "$k" > "$t/store/core1/$k.edn"
 plan "$t/p3" "$t/store"
 if [ "$(lines "$t/p3")" = 0 ] && grep -q ' skip  *core1 ' "$t/p3.out"; then ok "3. a store with a pass: no such line, the check skipped"
 else no "3. store present: $(head -4 "$t/p3.out")"; fi
+# 3b. the same record without its log's digest (2026-12-23, the seed audit's finding 5): no pass, the check runs
+sed -i 's/ :log-sha256 "[0-9a-f]*"//' "$t/store/core1/$k.edn"; plan "$t/p3b" "$t/store"
+grep -q ' run  *core1 ' "$t/p3b.out" && ok "3b. a record without its log's digest: no pass, the check runs" || no "3b. no digest: $(head -4 "$t/p3b.out")"
 # 4. unreadable
 if [ "$(id -u)" = 0 ]; then echo "skip 4. unreadable store: running as root, which reads it"
 else mkdir -p "$t/locked/x"; chmod 000 "$t/locked"; plan "$t/p4" "$t/locked"

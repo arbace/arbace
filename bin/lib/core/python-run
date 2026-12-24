@@ -29,6 +29,8 @@
 # CORE_PYTHON_LOG) are counted. Rows in $work/python-run/rows.tsv, the speed (the least of the R runs of each
 # side) in time.tsv.
 
+. "$root/bin/lib/core/named.bash" || return 1
+. "$root/bin/lib/budget-run.bash"   # budget_run: py_side's timeout (leftovers-1222 row 33)
 py_store=$root/.tmp/core-python
 
 # py_env: the driver built, the host's compiler script (bin/pyi's aot_compiler_sh, no ir-bin line), WORK and Lib
@@ -145,15 +147,14 @@ py_side() {
   local cwd=$d/$nm.cwd t0 t1 rc=0
   rm -rf "$cwd"; mkdir -p "$cwd"; rm -f "$d/$nm.log"
   t0=$(date +%s%N)
-  (cd "$cwd" && timeout "${CORE_PYTHON_TIMEOUT:-120}" env -i PATH=/usr/bin:/bin HOME="$PYW/home" TMPDIR="$PYW/tmp" PYTHONHASHSEED=0 \
+  budget_run rc --cd "$cwd" "${CORE_PYTHON_TIMEOUT:-120}" "$d/$nm.err" env -i PATH=/usr/bin:/bin HOME="$PYW/home" TMPDIR="$PYW/tmp" PYTHONHASHSEED=0 \
      LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 ARBACE_HOST_EXE="$PY_EXE" \
      PYI_AOT_COMPILER="$py_store/compiler.sh" CORE_PYTHON_PATH="$PY_LIB" GOMAXPROCS="${CORE_PYTHON_THREADS:-2}" \
      GOMEMLIMIT="${CORE_PYTHON_GOMEMLIMIT:-2GiB}" ${units:+CORE_PYTHON_UNITS="$units" CORE_PYTHON_LOG="$d/$nm.log"} \
      ${PY_DRIVER:+CORE_PYTHON_LOG="$d/$nm.log"} \
      ${CORE_PYTHON_P4:+CORE_PYTHON_P4="$CORE_PYTHON_P4"} ${CORE_PYTHON_OWN:+CORE_PYTHON_OWN="$CORE_PYTHON_OWN"} \
-     taskset -c "${CORE_PYTHON_CPUS:-0-3}" "${PY_DRIVER:-$py_store/pycore}" "$ir" "$@" < /dev/null > "$d/$nm.out" 2> "$d/$nm.err") || rc=$?
+     taskset -c "${CORE_PYTHON_CPUS:-0-3}" "${PY_DRIVER:-$py_store/pycore}" "$ir" "$@" < /dev/null > "$d/$nm.out"
   t1=$(date +%s%N)
-  [ $rc = 124 ] && rc=timeout
   printf '%s\n' "$rc" > "$d/$nm.rc"; printf '%s\n' $(( (t1 - t0) / 1000000 )) > "$d/$nm.time"
   rm -rf "$cwd"
 }
@@ -234,7 +235,7 @@ run_python_run() {
       --step) step=$2; shift 2 ;;
       --from) from=$2; shift 2 ;;
       --reps) reps=$2; shift 2 ;;
-      --only) only=$2; shift 2 ;;
+      --only) only=${2:-}; [ -n "$only" ] || { echo "core-kernel python --run: --only names no list" >&2; return 2; }; shift 2 ;;
       --record) record=1; shift ;;
       *) echo "core-kernel python --run [--essential | --aot | --stdlib | --lib-test] [--step N] [--from K] [--reps R] [--only LIST] [--record]" >&2; return 2 ;;
     esac
@@ -250,8 +251,11 @@ run_python_run() {
                     printf '%s\t%s\n' "$id" "$f"; done ;;
     lib-test) grep -o '^\["[^/"]*' "$root/test/python/check-lib-test-linux-amd64.edn" | sed 's/^\["//' | LC_ALL=C sort -u |
                 awk -v l="$PY_LIB" '{ print $0 "\t" l }' ;;
-  esac | if [ -n "$only" ]; then awk -F'\t' 'NR == FNR { if ($0 !~ /^#/) want[$1] = 1; next } $1 in want' "$only" -; else cat; fi |
+  esac | if [ -n "$only" ]; then named_rows "$only" -; else cat; fi |
     awk -v s="$step" -v k="$from" 'NR - 1 >= k && (NR - 1 - k) % s == 0' > "$w/programs.tsv"
+  # a named run fails each name it does not judge (judges-named-1223, bin/lib/core/named.bash): one of no program, or one the step
+  # or --from leaves out, before anything is lowered
+  [ -z "$only" ] || named_unjudged "core-kernel python --run" "$only" <(cut -f1 "$w/programs.tsv") || return 1
   if [ "$which" = lib-test ]; then
     printf 'libtest_run\t%s\n' "$root/test/python/libtest_run.py" | py_ir "$w" || return 1
   else
@@ -282,6 +286,7 @@ run_python_run() {
   rm -f "$py_store/closure-$$.txt"; PY_UNITS_KEY=
   echo "core.python run: $n programs ($which, step $step from $from, reps $reps)"
   local rc=0; py_report "$w" "$which" || rc=1
+  [ -z "$only" ] || named_unjudged "core-kernel python --run" "$only" <(cut -f1 "$w/runs.tsv") "named, and no IR text of it" || rc=1
   py_record "$w" "$which" "$record" || rc=1
   return $rc
 }

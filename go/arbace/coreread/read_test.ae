@@ -1,0 +1,171 @@
+;; coreread's test (unit-reader-1223, doc/core/SPEC.md §2.1): the grammar of a unit's text, each refusal with its words and offset,
+;; and the forms read, written back as their canonical text (keyText). Hand-written.
+(in-ns 'go.arbace.coreread)
+
+(go/file "read_test.go"
+  :imports [[strconv "strconv"] [strings "strings"] [testing "testing"] [time "time"]])
+
+(go/type readCase "readCase is a text, the options it is read with, and what comes of it: the forms' canonical text, one a line, or the
+refusal's words.\n" (struct
+    ^string name
+    ^Opts opts
+    ^string text
+    ^string want))
+
+(go/var ^{:doc "anyKeys is the grammar's default; p the Python and Haskell worlds' (keyword keys, numbers kept as tokens).\n"} anyKeys (lit Opts))
+(go/var p (lit Opts :KeywordKeys true :Tokens true :NoSets true))
+(go/var ^{:doc "js is corejs's: integers of 64 bits alone.\n"} js (lit Opts :Ints true))
+
+(go/var ^{:doc "loneName is a list of the name s and a lone surrogate's three bytes (WTF-8), which a Go literal of this file cannot hold as text.\n"}
+  loneName (+ "(a s" (conv string (lit (slice byte) 0xED 0xA0 0x80)) ")"))
+(go/var ^{:doc "lone is a lone surrogate's three bytes (WTF-8) alone, which no printer writes in a string or a name (it writes \\uD800).\n"}
+  lone (conv string (lit (slice byte) 0xED 0xA0 0x80)))
+(go/var ^{:tag (slice readCase)} cases (lit (slice readCase)
+  ;; the forms
+  (lit readCase :name "op" :opts anyKeys :text "(op [%0] core.const [] :attrs {:value -12} :id 3) ; a comment\n"
+                :want "(op [%0] core.const [] :attrs {:value -12} :id 3)")
+  (lit readCase :name "atoms" :opts anyKeys :text "nil true false :k s \"a\\n\\\"b\\\\\" #{1 2}, [] ()"
+                :want "nil\ntrue\nfalse\n:k\ns\n\"a\\n\\\"b\\\\\"\n#{1 2}\n[]\n()")
+  (lit readCase :name "a pair of surrogates, one scalar value" :opts anyKeys :text "\"\\uD83D\\uDE00\"" :want "\"😀\"")
+  (lit readCase :name "a lone surrogate, WTF-8" :opts anyKeys :text "\"a\\uD800b\"" :want "\"a\\xed\\xa0\\x80b\"")
+  (lit readCase :name "the printer's escape of a lone surrogate beside a string's own backslash, u, D, 8, 0, 0 (main, 12-23): told apart" :opts anyKeys
+                :text "\"a\\uD800b\\\\uD800\"" :want "\"a\\xed\\xa0\\x80b\\\\uD800\"")
+  (lit readCase :name "a ; inside a word ends it, as Clojure's reader reads it, for every world (main, 12-23; corejs's, corepy's and corehs's own readers took a;b as one symbol)" :opts p
+                :text "[a;b c\nd]" :want "[a d]")
+  (lit readCase :name "any keys, each once" :opts anyKeys :text "{:widths {2 [37] 3 [30]} :flags {[:data 0] 1 [:elem 0] 2 [:imports] 3}}"
+                :want "{:widths {2 [37] 3 [30]} :flags {[:data 0] 1 [:elem 0] 2 [:imports] 3}}")
+  (lit readCase :name "a number's token" :opts p :text "[18446744073709551616N 1.5 1/2]" :want "[18446744073709551616N 1.5 1/2]")
+  ;; truncated
+  (lit readCase :name "truncated list" :opts anyKeys :text "(op [%0] core.const" :want "w: offset 0: an unclosed list")
+  (lit readCase :name "truncated vector" :opts anyKeys :text "(op [%0" :want "w: offset 4: an unclosed vector")
+  (lit readCase :name "truncated map" :opts anyKeys :text "(op [] x [] :attrs {:a 1" :want "w: offset 19: an unclosed map")
+  (lit readCase :name "truncated map, a key" :opts anyKeys :text "{:a 1 :b" :want "w: offset 0: an unclosed map")
+  (lit readCase :name "truncated set" :opts anyKeys :text "#{1" :want "w: offset 0: an unclosed set")
+  (lit readCase :name "truncated string" :opts anyKeys :text "(a \"bc" :want "w: offset 3: an unclosed string")
+  (lit readCase :name "truncated escape" :opts anyKeys :text "\"\\u12" :want "w: offset 1: a short \\u escape")
+  ;; damaged
+  (lit readCase :name "a closer of nothing" :opts anyKeys :text "(a b))" :want "w: offset 5: an unexpected \")\"")
+  (lit readCase :name "a closer of another" :opts anyKeys :text "(a b]" :want "w: offset 4: an unexpected \"]\"")
+  (lit readCase :name "an odd map" :opts anyKeys :text "{:a 1 :b}" :want "w: offset 8: a map of an odd number of forms")
+  (lit readCase :name "a key twice" :opts anyKeys :text "{:a 1 :a 2}" :want "w: offset 6: a map's key :a twice")
+  (lit readCase :name "[:data 0] twice" :opts anyKeys :text "{:flags {[:data 0] 1 [:data 0] 2}}" :want "w: offset 21: a map's key [:data 0] twice")
+  (lit readCase :name "[:data 0] twice, by its text not its spaces" :opts anyKeys :text "{[:data 0] 1 [:data,  0] 2}"
+                :want "w: offset 13: a map's key [:data,  0] twice")
+  (lit readCase :name "a key no keyword where keywords alone" :opts p :text "{:widths {2 [37]}}" :want "w: offset 10: a map's key that is no keyword: 2")
+  (lit readCase :name "a vector key where keywords alone" :opts p :text "{[:imports] 1}" :want "w: offset 1: a map's key that is no keyword: [:imports]")
+  (lit readCase :name "a number beyond 64 bits by default" :opts anyKeys :text "[1 18446744073709551616N]"
+                :want "w: offset 3: a number that is no integer of 64 bits: 18446744073709551616N")
+  (lit readCase :name "a float by default" :opts anyKeys :text "1.5" :want "w: offset 0: a number that is no integer of 64 bits: 1.5")
+  (lit readCase :name "the flat worlds' integers by default: N dropped, 64 bits unsigned wrapped" :opts anyKeys
+                :text "[5N 18446744073709551615N 18446744073709551615 -9223372036854775808N +7]" :want "[5 -1 -1 -9223372036854775808 7]")
+  (lit readCase :name "corejs's integers: of 64 bits, a leading + a symbol" :opts js :text "[7 -7 +7 -9223372036854775808]" :want "[7 -7 +7 -9223372036854775808]")
+  (lit readCase :name "corejs's integers: an N refused" :opts js :text "[1 5N]" :want "w: offset 3: a number that is no integer of 64 bits: 5N")
+  (lit readCase :name "corejs's integers: 64 bits unsigned refused" :opts js :text "18446744073709551615" :want "w: offset 0: a number that is no integer of 64 bits: 18446744073709551615")
+  (lit readCase :name "corejs's integers: a float refused" :opts js :text "(x 1.5)" :want "w: offset 3: a number that is no integer of 64 bits: 1.5")
+  (lit readCase :name "with tokens, an integer with N its token" :opts p :text "[5N 7]" :want "[5N 7]")
+  (lit readCase :name "corepy's and corehs's: a set refused by name (main, 12-23)" :opts p :text "{:tags #{:a}}" :want "w: offset 7: a set, which this world reads none of")
+  (lit readCase :name "an escape no printer writes" :opts anyKeys :text "\"a\\'\"" :want "w: offset 2: an escape \\'")
+  ;; a name of no spelling in a unit's text (bound-diff-2-1223), which the kernel's printer and .aeb refuse: refused by name
+  (lit readCase :name "a name of a lone surrogate's bytes (WTF-8's ED A0 80), which no printer writes (bound-diff-2-1223)" :opts anyKeys
+                :text loneName :want "w: offset 3: a name of bytes that are no UTF-8: \"s\\xed\\xa0\\x80\"")
+  (lit readCase :name "a keyword holding U+FFFD, the mark of bytes that were no UTF-8 (bound-diff-2-1223)" :opts p
+                :text "{:k\ufffd 1}" :want "w: offset 1: a name holding U+FFFD: \":k\ufffd\"")
+  (lit readCase :name "a \\u of no hex" :opts anyKeys :text "\"\\uZZZZ\"" :want "w: offset 1: a \\u escape of no four hex digits: \"\\\\uZZZZ\"")
+  ;; a string's raw bytes (the reader's recommendations of 12-23, built as recommended, not ruled by the user): a lone surrogate's,
+  ;; which the kernel's reading of the file makes U+FFFD, and U+FFFD itself, the mark of bytes that were no UTF-8, refused by name;
+  ;; the escapes \uD800 and \uFFFD, as the printer writes them, read
+  (lit readCase :name "a string of a lone surrogate's bytes (WTF-8's ED A0 80), which no printer writes" :opts anyKeys
+                :text (+ "[1 \"a" lone "b\"]") :want "w: offset 3: a string of bytes that are no UTF-8: \"a\\xed\\xa0\\x80b\"")
+  (lit readCase :name "a string of a lone surrogate's bytes after an escape" :opts p
+                :text (+ "\"\\n" lone "\"") :want "w: offset 0: a string of bytes that are no UTF-8: \"\\\\n\\xed\\xa0\\x80\"")
+  (lit readCase :name "a string holding U+FFFD, the mark of bytes that were no UTF-8" :opts anyKeys
+                :text "\"a\ufffdb\"" :want "w: offset 0: a string holding U+FFFD: \"a\ufffdb\"")
+  (lit readCase :name "the printer's escape of U+FFFD" :opts anyKeys :text "\"a\\uFFFDb\"" :want "\"a\ufffdb\"")))
+
+(go/func TestRead "TestRead reads each case and compares what comes of it.\n" [^{:tag (* testing/T)} t]
+  (range [_ c cases]
+    (let [(values fs err) (ReadWith "w" (.-opts c) (.-text c))
+          ^string got ""]
+      (if (!= err nil)
+        (set! got (.Error err))
+        (let [ls (make (slice string) (len fs))]
+          (range [i f fs]
+            (aset ls i (keyText f)))
+          (set! got (strings/Join ls "\n"))))
+      (when (!= got (.-want c))
+        (.Errorf t "%s: %q gives %q, not %q" (.-name c) (.-text c) got (.-want c))))))
+
+(go/func TestWorld "TestWorld: a refusal names the world that read, and its words are the reader's for every world alike.\n" [^{:tag (* testing/T)} t]
+  (let [text "(op [] x [] :attrs {:a 1"]
+    (range [_ w (lit (slice string) "coreflat" "coremanaged" "corewasm" "corejrt" "corepy" "corehs" "corejs")]
+      (let [(values _ err) (Read w text)
+            want (+ w ": offset 19: an unclosed map")]
+        (when (or (== err nil) (!= (.Error err) want))
+          (.Errorf t "%s: %v, not %q" w err want))))))
+
+(go/func TestCursor "TestCursor: Open, Word and Value take what comes next, as coreflat's straight reader asks them.\n" [^{:tag (* testing/T)} t]
+  (let [c (NewCursor "w" " (op [%0] core.add {:a 1}) rest")]
+    (when (or (not (.Open (addr c) \()) (!= (.Word (addr c)) "op") (not (.Open (addr c) \[)) (!= (.Word (addr c)) "%0") (not (.Open (addr c) \])))
+      (.Fatalf t "the head not taken: at %d" (.-I c)))
+    (when (or (!= (.Word (addr c)) "core.add") (.Open (addr c) \())
+      (.Fatalf t "the name not taken: at %d" (.-I c)))
+    (let [(values v ok) (.Value (addr c))]
+      (when (or (not ok) (!= (keyText v) "{:a 1}"))
+        (.Fatalf t "the map not taken: %v %v" v ok)))
+    (when (or (not (.Open (addr c) \))) (!= (.Word (addr c)) "rest"))
+      (.Fatalf t "the end not taken: at %d" (.-I c))))
+  ;; Word follows Form's rule (the reader's recommendations of 12-23, built as recommended, not ruled by the user): a word that is
+  ;; no UTF-8 or holds U+FFFD is not taken ("", the cursor where it was), so that coreflat's straight reader leaves it to Form,
+  ;; which refuses it by name
+  (range [_ w (lit (slice string) (+ "%0" lone) "%0\ufffd")]
+    (let [c (NewCursor "w" (+ "[" w "]"))]
+      (when (or (not (.Open (addr c) \[)) (!= (.Word (addr c)) "") (!= (.-I c) 1))
+        (.Errorf t "the word %q taken: at %d" w (.-I c)))
+      (let [(values _ err) (.Form (addr c))]
+        (when (or (== err nil) (not (strings/Contains (.Error err) "a name")))
+          (.Errorf t "the word %q: Form gives %v" w err))))))
+
+(go/func TestShapes "TestShapes: an operation's head and a block's arguments, and what each refuses.\n" [^{:tag (* testing/T)} t]
+  (let [(values fs _) (Read "w" "(op [%0 %1] core.f [%2] :regions [] :attrs {:a 1}) (op [] x [] :odd) (op [] x [] 3 4) (op [1] x [])
+[[%a i64] [%b f64 (file-loc \"f\" 1 2)]] [[%a]] [[\"a\" i64]]")]
+    (let [(values h err) (ReadOp (aget fs 0))]
+      (when (or (!= err nil) (!= (strings/Join (.-Res h) ",") "%0,%1") (!= (.-Name h) "core.f") (!= (strings/Join (.-Args h) ",") "%2") (!= (len (.-KV h)) 4))
+        (.Errorf t "the head: %v %v" h err)))
+    (range [i want (lit (slice string) "x: a key :odd of no value" "x: a key that is no keyword: 3" "x: results: 1 is no value's name")]
+      (let [(values _ err) (ReadOp (aget fs (+ i 1)))]
+        (when (or (== err nil) (!= (.Error err) want))
+          (.Errorf t "%d: %v, not %q" (+ i 1) err want))))
+    (let [(values as err) (BlockArgs (aget fs 4))]
+      (when (or (!= err nil) (!= (strings/Join as ",") "%a,%b"))
+        (.Errorf t "the arguments: %v %v" as err)))
+    (range [i want (lit (slice string) "a block argument is no [NAME TYPE] or [NAME TYPE LOC]: [%a]" "a block argument's name is no symbol: [\"a\" i64]")]
+      (let [(values _ err) (BlockArgs (aget fs (+ i 5)))]
+        (when (or (== err nil) (!= (.Error err) want))
+          (.Errorf t "%d: %v, not %q" (+ i 5) err want))))))
+
+(go/func TestManyKeys "TestManyKeys: a map of 16,000 keys, integers or keywords, is read in a time linear in them (abfc's reading of
+d4c04d0a8e: the integer keys took 18.2 s when each key's text was made again for every later key), and a key twice at its end is
+still refused, at its offset.\n" [^{:tag (* testing/T)} t]
+  (range [_ kw (lit (slice bool) false true)]
+    (let [^{:tag strings/Builder} b (zero strings/Builder)
+          n 16000]
+      (.WriteString (addr b) "{")
+      (for [i 0] (< i n) (inc! i)
+        (when kw
+          (.WriteString (addr b) ":k"))
+        (.WriteString (addr b) (+ (strconv/Itoa i) " 1 ")))
+      (let [text (+ (.String (addr b)) "}")
+            start (time/Now)
+            (values fs err) (Read "w" text)
+            took (time/Since start)]
+        (when (or (!= err nil) (!= (len fs) 1) (!= (len (.-K (assert Map (aget fs 0)))) n))
+          (.Fatalf t "keywords %v: %v" kw err))
+        (when (> took (* 2 time/Second))
+          (.Errorf t "keywords %v: %d keys read in %v, not under 2 s" kw n took))
+        (let [^string k "3"]
+          (when kw
+            (set! k ":k3"))
+          (let [(values _ err2) (Read "w" (+ (.String (addr b)) k " 1}"))
+                want (+ "w: offset " (strconv/Itoa (len (.String (addr b)))) ": a map's key " k " twice")]
+            (when (or (== err2 nil) (!= (.Error err2) want))
+              (.Errorf t "keywords %v: %v, not %q" kw err2 want))))))))

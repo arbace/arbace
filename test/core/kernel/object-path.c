@@ -11,9 +11,9 @@
 /* c2r-mutant: asm-const */
 /* c2r-mutant: over-align */
 /* c2r-mutant: imm-wrapper */
-/* c2r-mutant: desig-order */
 /* c2r-mutant: own-part */
 /* c2r-mutant: weak-own */
+/* c2r-mutant: names-suffix */
 extern void trace(int);
 static int told(int v) { trace(v); return v; }
 
@@ -24,6 +24,9 @@ static inline held_t gate_in(struct gate *g) { g->held++; trace(10 + g->id); ret
 static inline void gate_out(held_t *g) { if (*g) { (*g)->held--; trace(20 + (*g)->id); } }
 #define HOLD(name, g) held_t name __attribute__((__cleanup__(gate_out))) = gate_in(g)
 static int seen(void) { return outer.held * 10 + inner.held; }
+
+/* a local named as c2r names a guard (_c2r_g2; §15.24): with the old map of names the guard hides it, and rustc refuses its reads */
+int guard_names(int k) { int _c2r_g2 = 5, _c2r_g1 = k; HOLD(a, &outer); { HOLD(b, &inner); _c2r_g2 += seen(); _c2r_g1 += _c2r_g2; } return _c2r_g2 * 100 + _c2r_g1; }
 
 int walk(int n) {
   HOLD(a, &outer);

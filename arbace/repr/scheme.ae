@@ -174,16 +174,31 @@
 ;; queue 829 (doc/scheme/SPEC.md 8, :nest-limit): the reader's nesting bound, read-datum's max-nest, held at 200 here (the
 ;; evaluated reader of a tools' host that loads it from the checkout stops near 3,000 levels): a list 200 deep reads, one 201 deep
 ;; and one 1,000,000 deep are refused by name, the process going on (a reader without the bound ends it, Go's fatal stack overflow)
+(defn- closers-test-code
+  "A list ends by the closer of its opener (R6RS 4.2.1): the texts Chez refuses at the wrong one, and one it reads."
+  []
+  (let [k (fn [s] (get-in (rd/read-all s {}) [:error :class]))
+        got (mapv k ["[1 2)" "(1 2]" "(a (b c] d)" "(1 . 2]" "#(1 2]" "#vu8(1]" "]" "(1 . ]" "[a (b) [c . d] #(1)]"])]
+    (if (= got (conj (vec (repeat 8 :unexpected-close)) nil))
+      (do (println "closers-test: ok (8 texts with the other closer refused, :unexpected-close; 1 read)") 0)
+      (do (println "FAILING closers-test:" (pr-str got)) 1))))
+
 (defn- nest-test-code []
   (let [b 200
         nest (fn [n] (str (apply str (repeat n "(")) (apply str (repeat n ")"))))
         refusal (fn [n] (with-redefs [rd/max-nest b] (get-in (rd/read-all (nest n) {}) [:error :class])))
-        got [(refusal b) (refusal (inc b)) (refusal 1000000)]]
-    (if (= got [nil :nest-limit :nest-limit])
-      (do (println (str "nest-test: ok (at a bound of " b " a list " b " deep read, " (inc b) " and 1,000,000 deep refused, :nest-limit; max-nest "
-                        rd/max-nest ")"))
+        ;; at the reader's own bound, on whatever runs it: stage 0 evaluating the reader's source as well as the compiled
+        ;; reader (leftovers-1222 row 25: at 10,000 stage 0's evaluated reader ran out of its depth near 3,330, a
+        ;; StackOverflowError, not :nest-limit)
+        m (long rd/max-nest)
+        real (fn [n] (try (get-in (rd/read-all (nest n) {}) [:error :class])
+                          (catch Throwable t (str t))))
+        got [(refusal b) (refusal (inc b)) (refusal 1000000) (real m) (real (inc m))]]
+    (if (= got [nil :nest-limit :nest-limit nil :nest-limit])
+      (do (println (str "nest-test: ok (at a bound of " b " a list " b " deep read, " (inc b) " and 1,000,000 deep refused, :nest-limit; at max-nest "
+                        m " a list " m " deep read, " (inc m) " deep refused)"))
           0)
-      (do (println "FAILING nest-test: expected [nil :nest-limit :nest-limit], got" (pr-str got)) 1))))
+      (do (println "FAILING nest-test: expected [nil :nest-limit :nest-limit nil :nest-limit], got" (pr-str got)) 1))))
 
 ;; SCS10 (b): si's stated choices (doc/scheme/SPEC.md 12) on cases of their own (test/scheme/choices.edn): the report with the choices
 ;; reads each as repr/scheme's reader does, and a case where Chez's or si's runtime's recorded reading differs names its class
@@ -457,7 +472,7 @@
                  (pr-str (into (sorted-map) (map (fn [[k d]] [k (select-keys d [:kind :chez :mine])]) diffs)))
                  "\n")))
     (max (if (or (and (not record) (or (seq unlisted) (seq gone))) (seq scan-bad) @rule-bad) 1 0) (ctl/run :read read-found)
-         (ctl/run :read-report report-found) (report-test-code) (choices-test-code) (nest-test-code))))
+         (ctl/run :read-report report-found) (report-test-code) (choices-test-code) (nest-test-code) (closers-test-code))))
 
 (defn- spec-blocks
   "The fenced blocks of a markdown file: [[lang text] ...]."

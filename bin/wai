@@ -167,6 +167,8 @@ check() {
   lst=$work/scripts.list
   if [ -n "$only" ]; then
     grep -v '^#' "$only" | sed '/^$/d' | while read -r f; do printf 'testsuite/%s\t%s\n' "$f" "$ts/$f"; done > "$lst"
+    # a named run of no name judged nothing (judges-named-1223): its plan and its rows were empty, and it passed
+    [ -s "$lst" ] || { echo "   FAIL $label: --only names no script" >&2; return 1; }
   else
     # the root scripts (Wasm 3.0's), then proposals/, legacy/ and custom/ (classed by proposal, WAS4 (a), WAS5 (a)), as bin/repr-wasm wast
     { (cd "$ts" && ls *.wast); (cd "$ts" && find proposals legacy custom -name '*.wast' | LC_ALL=C sort); } |
@@ -201,7 +203,12 @@ check() {
     [ -z "${aot:-}" ] || cexe=$(awk -F'\t' -v p="$work/plans/$slug.plan" '$1 == p { print $2; exit }' "$work/aot/exe.tsv")
     if [ -n "${other:-}" ]; then
       op=${other%#*} ok=${other##*#}; oslug=$(printf '%s' "$op" | sed 's|/|__|g')
-      [ -f "$work/plans/$oslug.plan" ] || { echo "control $cid: left (its other script not in this run)"; continue; }
+      if [ ! -f "$work/plans/$oslug.plan" ]; then
+        # (fail-open-1222) left only when the list does not hold the other script; listed and not planned, the control fails
+        if grep -q "^testsuite/$op	" "$lst"; then echo "FAIL: control $cid: its other script $op was not planned"; fails=$((fails + 1))
+        else echo "control $cid: left (its other script not in this run)"; fi
+        continue
+      fi
       v=$(GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} "$cexe" control "$work/plans/$slug.plan" "$work/mods/$slug" "$sk" "$mode" "$work/plans/$oslug.plan" "$ok")
     else
       v=$(GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} "$cexe" control "$work/plans/$slug.plan" "$work/mods/$slug" "$sk" "$mode")
@@ -212,9 +219,10 @@ check() {
     esac
   done < "$ctl"
   if [ -n "$only" ]; then
-    # a partial run: judged on its scripts' rows alone
-    arbace_tool -e "(let [run (set (map #(first (arbace.string/split (first %) #\"#\")) (read-string (str \"[\" (slurp \"$work/rows.edn\") \"]\")))) old (if (.exists (java.io.File. \"$res\")) (read-string (slurp \"$res\")) [])] (spit \"$work/old.edn\" (pr-str (vec (filter #(run (first (arbace.string/split (first %) #\"#\"))) old)))))"
-    judge "$work/old.edn" "$work/rows.edn" "$cls" "" "" "$kind" || fails=$((fails + 1))
+    # a partial run: judged on its list's scripts (fail-open-1222, the house way of queue 871's REPR_WASM_ONLY_SCRIPTS: the list
+    # is the plan, so a listed script that wrote no row is "no line", a recorded row of it not run is "recorded, not run"; until
+    # then the record was cut to the scripts the run's own rows named, and an empty rows.edn passed)
+    REPR_WASM_ONLY_SCRIPTS=$only judge "$res" "$work/rows.edn" "$cls" "" "$ids" "$kind" || fails=$((fails + 1))
   else
     judge "$res" "$work/rows.edn" "$cls" "$record" "$ids" "$kind" || fails=$((fails + 1))
   fi

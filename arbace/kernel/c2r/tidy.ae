@@ -1,0 +1,134 @@
+(ns arbace.kernel.c2r.tidy
+  "The last pass over a function c2r prints (doc/core/SPEC.md §15.6.7; rust-tools-1222): the spellings rustfmt and clippy change that
+  no meaning hangs on, on the Rust forms (doc/rust/SPEC.md) of its body (C2R_FAULT tidy: left out). Four rules:
+    - a `return` in the body's tail position (its last statement, through blocks, unsafe blocks, an `if`'s branches
+      and a match's arms) is its value, the tail: `return e` is `e`, `return` nothing (clippy's needless_return);
+    - a `return`, `break` or `continue` that ends any other block ends in `;` (rustfmt's trailing semicolon). An arm
+      that is no block keeps it bare, as Rust has it;
+    - an unsafe block of an expression no part of which is unsafe is the expression (rustc's unused_unsafe): `&raw` of a name, a
+      static mut's too, and c2r_rt's safe vla and vla_size, under casts and wrapping arithmetic; or the store of one into a local's
+      member, a union's too (safe?, stores?; any other form keeps its block, needed or not: the census arbace.kernel.c2r.idiom
+      counts those left);
+    - `*&raw mut S`, the place of a static mut S, is S (clippy's deref_addrof): the same place, as unsafe to use; not under `&` or `&mut`.
+  A `return e` in the tail is e: its type is the function's, the type of the body's other tails already.")
+
+(defn- like "The form y with x's metadata." [x y] (if-let [m (meta x)] (with-meta y m) y))
+
+(defn- jump? [x] (and (seq? x) (contains? '#{return break continue} (first x))))
+(defn- label? [x] (and (seq? x) (= 'quote (first x))))
+(defn- else? [x] (and (seq? x) (= 'else (first x))))
+
+(defn- body-from
+  "The index in form x of the first of the statements of its block, or nil when x opens none: do, unsafe, loop and while (a label
+  before), if (its else aside) and else (`else if`'s after its condition)."
+  [x]
+  (case (first x)
+    (do unsafe loop) (if (label? (second x)) 2 1)
+    while (if (label? (second x)) 3 2)
+    if 2
+    else (if (= 'if (second x)) 3 1)
+    nil))
+
+(defn- on-last
+  "Form x with f of the last statement of its block in that statement's place (f gives the statements that replace it)."
+  [x f]
+  (let [i (body-from x) v (vec x) e (peek v)
+        els (when (and (contains? '#{if else} (first x)) (else? e)) e)
+        v (if els (pop v) v)]
+    (if (and i (> (count v) (long i)))
+      (like x (apply list (concat (pop v) (f (peek v)) (when els [els]))))
+      x)))
+
+(defn jumps
+  "x with a `;` after each jump that ends a block in it (c2r_rt's functions too, whose own tails are values)."
+  [x]
+  (cond (seq? x) (let [y (like x (apply list (map jumps x)))]
+                   (if (and (symbol? (first y)) (body-from y))
+                     (on-last y (fn [l] [(if (jump? l) (list :semi l) l)]))
+                     y))
+        (vector? x) (like x (mapv jumps x))
+        :else x))
+
+(defn- tail
+  "The statements that replace x, the tail statement of a function's body: its returns their values. void?: the function gives none,
+  so an `if` with no else is a tail too (elsewhere control goes on after it, and it is none)."
+  [x void?]
+  (let [t #(tail % void?)
+        branches (fn [x]
+                   (let [e (last x)]
+                     (cond (else? e) [(like x (apply list (concat (on-last (butlast x) t) (t e))))]
+                           void? [(on-last x t)]
+                           :else [x])))]
+    (if-not (seq? x)
+      [x]
+      (case (first x)
+        return (if (= 2 (count x)) (t (second x)) [])
+        (do unsafe) (if (label? (second x)) [x] [(on-last x t)])
+        if (branches x)
+        else (if (= 'if (second x)) (branches x) [(on-last x t)])
+        match [(like x (apply list (map (fn [a]
+                                          (if (and (seq? a) (= '=> (first a)) (> (count a) 2) (not= '(return) (last a)))
+                                            (like a (apply list (concat (butlast a) (t (last a)))))
+                                            a))
+                                        x)))]
+        [x]))))
+
+(defn- safe?
+  "Whether expression x holds nothing but names, literals, casts, wrapping arithmetic, `&raw` of a name and calls of vla and
+  vla_size. A static mut read is none of them (`(&raw const S).read()`, a member, an element or `*&raw mut S`), nor is `&raw` of an
+  over-aligned object, whose name is its wrapper's field, `S.0`: rustc has `&raw` of a static mut safe, of a part of one not (E0133)."
+  [x]
+  (if-not (seq? x)
+    (or (symbol? x) (number? x))
+    (case (first x)
+      :lit true
+      as (safe? (second x))
+      &raw (and (= 3 (count x)) (symbol? (nth x 2)) (not (.contains (name (nth x 2)) ".")))
+      (.wrapping_add .wrapping_sub .wrapping_mul c2r_rt/vla c2r_rt/vla_size) (every? safe? (rest x))
+      false)))
+
+(defn- stores?
+  "Whether x is `v.f.g = e`, v a name and e safe: a write to a union's member is safe by its fields alone. v is a local: a static mut
+  is still `*&raw mut S` here (place comes last)."
+  [x]
+  (and (= '= (first x)) (= 3 (count x)) (safe? (nth x 2))
+       (loop [p (second x) n 0]
+         (if (and (seq? p) (= '. (first p)) (= 3 (count p)) (symbol? (nth p 2))) (recur (second p) (inc n)) (and (symbol? p) (pos? n))))))
+
+(defn- unblock
+  "x with each unsafe block that needs none (safe?, stores?) its expression."
+  [x]
+  (cond (and (seq? x) (= 'unsafe (first x)) (= 2 (count x)) (seq? (second x)) (or (safe? (second x)) (stores? (second x)))) (second x)
+        (seq? x) (like x (apply list (map unblock x)))
+        (vector? x) (like x (mapv unblock x))
+        :else x))
+
+(def ^:private lent-too? "C2R_FAULT tidy-lent." (= "tidy-lent" (System/getenv "C2R_FAULT")))
+(declare place)
+(defn- static-place "S of the form `*&raw mut S`, S a name, or nil." [x]
+  (when (and (seq? x) (= '* (first x)) (= 2 (count x)) (seq? (second x)))
+    (let [[a m s & more] (second x)] (when (and (= '&raw a) (= 'mut m) (symbol? s) (nil? more)) s))))
+
+(defn- lent
+  "The place x under a `&` or `&mut`, its own `*&raw mut S` kept through members and elements: a reference to a static mut itself
+  is refused (rustc's static_mut_refs), one through its address is the program's word."
+  [x]
+  (cond (static-place x) x
+        (and (seq? x) (contains? '#{. :index :paren} (first x))) (like x (apply list (first x) (lent (second x)) (map place (drop 2 x))))
+        :else (place x)))
+
+(defn- place
+  "x with each `*&raw mut S`, S a name, written S, but where it is lent (C2R_FAULT tidy-lent: there too)."
+  [x]
+  (cond (static-place x) (static-place x)
+        (and (seq? x) (contains? '#{& &mut} (first x)) (= 2 (count x)) (not lent-too?)) (like x (list (first x) (lent (second x))))
+        (seq? x) (like x (apply list (map place x)))
+        (vector? x) (like x (mapv place x))
+        :else x))
+
+(defn body
+  "The statements STMTS of a function's body, tidied; void?: it returns nothing."
+  [stmts void?]
+  (let [s (vec stmts)
+        s (if (empty? s) s (into (pop s) (tail (peek s) void?)))]
+    (mapv #(place (unblock (jumps %))) s)))

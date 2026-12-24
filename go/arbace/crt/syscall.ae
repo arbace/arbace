@@ -8,6 +8,8 @@
     ^{:line 8} [fs "io/fs"]
     ^{:line 9} [os "os"]
     ^{:line 10} [filepath "path/filepath"]
+    [sync "sync"]
+    [atomic "sync/atomic"]
     ^{:line 11} [syscall "syscall"]
     ^{:line 12} [time "time"]])
 
@@ -26,6 +28,7 @@
   ^{:line 26} [^{:val 20} eNOTDIR 20]
   ^{:line 27} [^{:val 21} eISDIR 21]
   ^{:line 28} [^{:val 22} eINVAL 22]
+  [^{:val 24} eMFILE 24]
   ^{:line 29} [^{:val 25} eNOTTY 25]
   ^{:line 30} [^{:val 29} eSPIPE 29]
   ^{:line 31} [^{:val 32} ePIPE 32]
@@ -90,7 +93,10 @@ thread stopped): its bytes, the count done and the error, done closed at its end
     ^int n
     ^int off
     ^error err
-    ^{:tag (chan bool)} done))
+    ^{:tag (chan bool)} done
+    ^{:tag int :doc "total, when not 0, makes the op a write of buf whose next byte is not mapped, total bytes asked (faultWrite).\n"} total
+    ^{:tag atomic/Int32 :doc "state is the op's course: 0 waiting for the op before it (ioTail), 1 at the host, 2 cancelled before it began
+(waitWrite: a signal interrupted its wait).\n"} state))
 
 
 (go/type sysDirent (struct
@@ -142,8 +148,47 @@ thread stopped): its bytes, the count done and the error, done closed at its end
 signal for the machine (emu's WatchSignals) sends on it, so a sleep, a timed futex wait or a host I/O wait returns interrupted and
 the machine delivers the signal at the call's end. ci never sets it.
 "} Wake
+    ^{:tag sigCall :doc "call is the system call the running thread is in when no scheduler is (sigCall; a thread's is its Task.call).\n"} call
+    ^{:tag altStack :doc "alt is the running thread's alternate signal stack when no scheduler is (a thread's is its Task.alt).\n"} alt
+    ^{:tag bool :doc "Watch is whether a signal can come between two system calls (several threads, or ITIMER_REAL armed once): ci then
+counts its calls, and the back edges of its loops without a call, against its preemption budget, and Tick looks for a fired timer
+and the pending signals at the budget's end (crt-signals-1223).
+"} Watch
+    ^{:tag time/Time :doc "itEnd is ITIMER_REAL's expiry (alarm, setitimer), the zero time when disarmed; itInterval its reload, itTimer
+the host timer, itGen the count of its arms and itFired the arm whose timer fired (its AfterFunc's store, 0 none).
+"} itEnd
+    ^{:tag time/Duration} itInterval
+    ^{:tag (* time/Timer)} itTimer
+    ^{:tag int64} itGen
+    ^{:tag atomic/Int64} itFired
+    ^{:tag uint64 :doc "realBlocked is the main thread's real_blocked before the first clone (Task.realBlocked).\n"} realBlocked
+    ^{:tag (array 65 int32) :doc "sigcode is the si_code of each signal pending in the process's queue (pending), for sigtimedwait's siginfo and
+the handler's: SI_USER (0, kill), SI_KERNEL (0x80, ITIMER_REAL's), the first made pending (enqueue); a thread's own queue has its own
+(Task.sigcode: tkill's SI_TKILL), and a signal may be pending in both, delivered twice, the thread's first (Linux's two queues).
+"} sigcode
+    ^{:tag uint64 :doc "ownpend is the main thread's own queue before the first clone (Task.sigpend; Threads moves it).\n"} ownpend
+    ^{:tag (array 65 int32) :doc "owncode is ownpend's si_codes (Task.sigcode).\n"} owncode
+    ^{:tag (slice sigEnt) :doc "sigents and ownents are the entries of the two queues (sigqueue.go).\n"} sigents
+    ^{:tag (slice sigEnt)} ownents
+    ^{:tag bool :doc "Framed is whether Handler only notes the signal, for a machine program that sets up the frame itself (the runner says so:
+ci, of a program that has arbace.kernel.asm.run's mach$signal): deliver then leaves the mask as the kernel's setup_rt_frame does, FrameMask the one the frame's context holds, and the
+program's rt_sigreturn (its rt_sigprocmask) sets it back.
+"} Framed
+    ^uint64 FrameMask
+    ^{:tag int32 :doc "SigCode is the si_code of the signal whose handler Handler is about to run (deliver), for its siginfo.\n"} SigCode
+    ^{:tag (array 4 uint64) :doc "SigInfo is that signal's siginfo from byte 16 on (sender): si_pid and si_uid, and SIGCHLD's si_status, si_utime, si_stime.\n"} SigInfo
+    ^{:tag sync/Mutex :doc "endMu guards ended, the children whose end no look has seen (childEnded, childSignals), nended their count;
+chldInfo is the pending SIGCHLD's SigInfo.
+"} endMu
+    ^{:tag (slice (* childProc))} ended
+    ^{:tag atomic/Int32} nended
+    ^{:tag (array 4 uint64)} chldInfo
+    ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL and the children's ends (hostWake: ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag (map int (* childProc))} procs
+    ^{:tag (slice int) :doc "kids is procs's pids in the order they were made (child), as Linux's children list (wait-both-ended-run).\n"} kids
+    ^{:tag (chan bool) :doc "reaped is closed when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (under endMu).\n"} reaped
     ^{:tag int} nextFake
+    ^{:tag (array 16 (array 2 uint64)) :doc "rlims is the resource limits, each its soft and its hard one (prlimit).\n"} rlims
     ^{:line 99 :tag time/Time} start))
 
 
@@ -168,6 +213,9 @@ the machine delivers the signal at the call's end. ci never sets it.
       (aset (.-fds s) 0 (addr (lit sysFd :of (addr (lit sysFile :rd stdin :chr true :refs 1 :flags syscall/O_RDONLY)))))
       (aset (.-fds s) 1 (addr (lit sysFd :of (addr (lit sysFile :wr stdout :chr true :refs 1 :flags syscall/O_WRONLY)))))
       (aset (.-fds s) 2 (addr (lit sysFd :of (addr (lit sysFile :wr stderr :chr true :refs 1 :flags syscall/O_WRONLY)))))
+      (range [i (.-rlims s)]
+        (aset (.-rlims s) i (lit (array 2 uint64) (bit-not (conv uint64 0)) (bit-not (conv uint64 0)))))
+      (aset (aget (.-rlims s) rlimitStack) 0 StackSize)
       ^{:line 123} s)))
 
 
@@ -221,10 +269,17 @@ the machine delivers the signal at the call's end. ci never sets it.
   (.-Machine s))
 
 
-^{:go/end 169} (go/method alloc ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^int min ^bool cloexec]
+^{:go/end 169} (go/method alloc "alloc gives the description the lowest free descriptor from min on; EMFILE when RLIMIT_NOFILE leaves none, a description
+no descriptor has then closed.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^int min ^bool cloexec]
   (let [fd min]
     (while (!= (aget (.-fds s) fd) nil)
       (inc! fd))
+
+    (when (not (.fdRoom s fd))
+      (when (and (== (.-refs of) 0) (!= (.-f of) nil))
+        (.Close (.-f of)))
+      (return (- eMFILE)))
 
     (inc! (.-refs of))
     (aset (.-fds s) fd (addr (lit sysFd :of of :cloexec cloexec)))
@@ -305,7 +360,11 @@ the machine delivers the signal at the call's end. ci never sets it.
 
 
 
-^{:go/end 259} (go/method Syscall "Syscall performs system call n with the six argument registers and returns the kernel's result:\na value >= 0, or -errno. A bad pointer argument gives -EFAULT. A call that ends the program\n(exit, exit_group, a fatal signal) panics with *Exit.\n" [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [^int64 ret]
+^{:go/end 259} (go/method Syscall "Syscall performs system call n with the six argument registers and returns the kernel's result:\na value >= 0, or -errno. A bad pointer argument gives -EFAULT, never a SIGSEGV (Mem.Kernel: the thread is in the kernel). A call that ends the program\n(exit, exit_group, a fatal signal) panics with *Exit.\n" [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [^int64 ret]
+  (let [m (.-M s)
+        k (.-Kernel m)]
+    (set! (.-Kernel m) true)
+    (defer ((fn [] (set! (.-Kernel m) k)))))
   (defer (^{:go/end 257} (fn []
         (when [r (recover)] (!= r nil)
           ;; the program's end raised by the main thread when another thread ended it (sched.go)
@@ -373,13 +432,19 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== of nil)
             (return (- eBADF)))
 
-          (return (.doRead s of (.W m a2 (clampCount a3))))))
+          (return (.readInto s of a2 (clampCount a3)))))
       (case [1] ; write
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
 
-          (return (.doWrite s of (.R m a2 (clampCount a3))))))
+          (let [n (clampCount a3)
+                (values b ok) (.outOf s a2 n)]
+            (when (not ok)
+              (return (- eFAULT)))
+            (when (and (< (conv uint64 (len b)) n) (.mayBlock of)) ; a pipe's write across a fault: the host's answer (faultWrite)
+              (return (.sigpipe s (.faultWrite s of b (conv int n)))))
+            (return (.sigpipe s (.doWrite s of b))))))
       (case [2] ; open
         (return (.open s sysAtFDCWD (.CString m a1) (conv int a2) (conv uint32 a3))))
       (case [257] ; openat
@@ -403,10 +468,36 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (return (.statPath s (fdArg a1) p a3 (== (bit-and a4 0x100) 0)))))
       (case [332] ; statx: musl falls back to fstatat
         (return (- eNOSYS)))
-      (case [7] ; poll
-        (return (.poll s a1 a2)))
-      (case [271] ; ppoll
-        (return (.poll s a1 a2)))
+      (case [7] ; poll: the timeout in milliseconds, below 0 none
+        (let [ms (conv int32 a3)
+            ^time/Duration d -1]
+          (when (>= ms 0)
+            (set! d (* (conv time/Duration ms) time/Millisecond)))
+
+          (return (.poll s a1 a2 d))))
+      (case [271] ; ppoll: the timeout a timespec (null: none; not written back, as Linux 7.3's ppoll), the mask a4 for the wait
+        (let [^time/Duration d -1]
+          (when (!= a3 0)
+            (let [sec (conv int64 (.Load64 m a3))
+                nsec (conv int64 (.Load64 m (+ a3 8)))]
+              (when (or (< sec 0) (< nsec 0) (>= nsec 1000000000))
+                (return (- eINVAL)))
+
+              (when (> sec (<< 1 32))
+                (set! sec (<< 1 32)))
+
+              (set! d (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec)))))
+
+          (when (!= a4 0)
+            (when (!= a5 8)
+              (return (- eINVAL)))
+
+            (let [(values old sig) (.waitMask s (.Load64 m a4))]
+              (defer (.restoreMask s old))
+              (when sig
+                (return (- eINTR)))))
+
+          (return (.poll s a1 a2 d))))
       (case [270] ; pselect6
         (return (.pselect s a1 a2 a3 a4 a5 a6 false)))
       (case [23] ; select (queue 314: musl x86_64's)
@@ -415,7 +506,27 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.lseek s (fdArg a1) (conv int64 a2) (conv int (conv int32 a3)))))
       (case [9]
         (return (.mmap s a1 a2 a3 a4 (fdArg a5) a6)))
-      (case [10] ; mprotect
+      (case [10] ; mprotect: the pages' protection kept (Mem.Protect, leftovers row 53), its checks in do_mprotect_pkey's order
+        (when (== (bit-and a3 0x3000000) 0x3000000) ; PROT_GROWSDOWN and PROT_GROWSUP
+          (return (- eINVAL)))
+
+        (when (!= (% a1 PageSize) 0)
+          (return (- eINVAL)))
+
+        (when (== a2 0)
+          (return 0))
+
+        (let [n (pageUp a2)]
+          (when (<= (+ a1 n) a1) ; the end wraps
+            (return (- eNOMEM)))
+
+          ;; PROT_SEM (8) accepted; any other bit EINVAL, GROWS* too (no mapping of crt's grows; the review of ccdadab15a, L1)
+          (when (!= (bit-and a3 (bit-not (conv uint64 0xf))) 0)
+            (return (- eINVAL)))
+
+          (when (< (.Protect m a1 n (bit-and a3 7)) n)
+            (return (- eNOMEM))))
+
         (return 0))
       (case [11] ; munmap
         (when (or (!= (% a1 PageSize) 0) (== a2 0))
@@ -426,26 +537,41 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [12] ; brk
         (return (conv int64 (.Brk m a1))))
       (case [13]
+        (when (!= a4 8)
+          (return (- eINVAL)))
         (return (.sigaction s (conv int a1) a2 a3)))
       (case [14]
+        (when (!= a4 8)
+          (return (- eINVAL)))
         (return (.sigprocmask s (conv int (conv int32 a1)) a2 a3)))
-      (case [16] ; ioctl: nothing is a terminal; FIONBIO, FIOCLEX and FIONCLEX as fcntl's (RE6: std's read2 sets its pipes
-        ;; non-blocking so; a read still waits for data, poll answering ready)
+      (case [127] ; rt_sigpending: the process's pending signals and the thread's own that it blocks (Linux's do_sigpending)
+        (when (!= a2 8)
+          (return (- eINVAL)))
+
+        (.Store64 (.-M s) a1 (bit-and (.pendingHere s) (.-mask s)))
+        (return 0))
+      (case [16] ; ioctl: FIONREAD and TIOCGWINSZ the host's answer for the descriptor (askHost); FIONBIO, FIOCLEX and FIONCLEX as
+        ;; fcntl's (RE6: std's read2 sets its pipes non-blocking so: its reads and writes answer EAGAIN where they would wait, poll
+        ;; waiting for them: pollReady); any other ENOTTY
         (let [e (aget (.-fds s) (fdArg a1))]
-          (when (and (!= e nil) (.-opath (.-of e))) ; queue 309: O_PATH's
+          (when (== e nil)
+            (when (.hostFd s (fdArg a1)) ; the host's own (HostFds): no ioctl of it is built
+              (return (- eNOTTY)))
+            (return (- eBADF)))
+
+          (when (.-opath (.-of e)) ; queue 309: O_PATH's
             (return (- eBADF)))
 
           (switch a2
+            (case [0x541b 0x5413] ; FIONREAD, TIOCGWINSZ
+              (return (.askHost s (.-of e) a2 a3)))
             (case [0x5421] ; FIONBIO
-              (when (== e nil)
-                (return (- eBADF)))
               (if (!= (.Load32 m a3) 0)
                 (set! (.-flags (.-of e)) (bit-or (.-flags (.-of e)) oNonblock))
                 (set! (.-flags (.-of e)) (bit-and-not (.-flags (.-of e)) oNonblock)))
+              (.syncHost (.-of e))
               (return 0))
             (case [0x5451 0x5450] ; FIOCLEX, FIONCLEX
-              (when (== e nil)
-                (return (- eBADF)))
               (set! (.-cloexec e) (== a2 0x5451))
               (return 0))))
         (return (- eNOTTY)))
@@ -460,11 +586,15 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
             (return (- eISDIR)))
 
-          (let [(values k err) (.ReadAt (.-f of) (.W m a2 (clampCount a3)) (conv int64 a4))]
-            (when (and (!= err nil) (!= err io/EOF))
-              (return (eno err)))
-
-            (return (conv int64 k)))))
+          (let [^int64 off (conv int64 a4)]
+            (return (.fillTo s a2 (clampCount a3)
+                      (fn ^int64 [^{:tag (slice byte)} b]
+                        (let [(values k err) (.ReadAt (.-f of) b off)]
+                          (when (and (!= err nil) (!= err io/EOF))
+                            (return (eno err)))
+                          (set! off + (conv int64 k))
+                          (return (conv int64 k))))
+                      true)))))
       (case [18] ; pwrite64
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
@@ -473,13 +603,16 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== (.-f of) nil)
             (return (- eSPIPE)))
 
-          (let [(values k err) (.WriteAt (.-f of) (.R m a2 (clampCount a3)) (conv int64 a4))]
-            (when (and (!= err nil) (== k 0))
-              (return (eno err)))
+          (let [(values b ok) (.outOf s a2 (clampCount a3))]
+            (when (not ok)
+              (return (- eFAULT)))
+            (let [(values k err) (.WriteAt (.-f of) b (conv int64 a4))]
+              (when (and (!= err nil) (== k 0))
+                (return (eno err)))
 
-            (return (conv int64 k)))))
+              (return (conv int64 k))))))
       (case [19 20] ; readv, writev
-        (return (.vector s (== n 19) (fdArg a1) a2 a3)))
+        (return (.sigpipe s (.vector s (== n 19) (fdArg a1) a2 a3))))
       (case [21] ; access
         (let [(values p e) (.resolve s sysAtFDCWD (.CString m a1))]
           (when (!= e 0)
@@ -501,8 +634,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return 0))
       (case [25]
         (return (.mremap s a1 a2 a3 (conv int a4))))
-      (case [28] ; madvise
-        (return 0))
+      (case [28]
+        (return (.madvise s a1 a2 (conv int (conv int32 a3)))))
       (case [32] ; dup
         (let [of (.get s (fdArg a1))]
           (when (== of nil)
@@ -524,6 +657,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
               (return (conv int64 nfd)))
 
+            (when (not (.fdRoom s nfd))
+              (return (- eBADF)))
+
             (when (!= (aget (.-fds s) nfd) nil)
               (.release s nfd))
 
@@ -542,9 +678,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                 (.Store64 m a2 (conv uint64 (/ left time/Second)))
                 (.Store64 m (+ a2 8) (conv uint64 (% left time/Second))))
               (return (- eINTR))))
-          (when (!= a2 0)
-            (.Fill m a2 0 16))
-
+          ;; a full sleep leaves rem as it was (Linux's hrtimer_nanosleep writes it only when interrupted: the c-left-rows
+          ;; re-check's LOW 1)
           (return 0)))
       (case [39] ; getpid
         (return sysPid))
@@ -574,20 +709,46 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (when (not (.IsThread s (conv int (conv int32 a1))))
           (return (- eSRCH)))
 
-        (return (.raise s (conv int (conv int32 a2)))))
+        (return (.raiseTask s (.taskOf s (conv int (conv int32 a1))) (conv int (conv int32 a2)))))
       (case [234] ; tgkill
         (when (or (!= (conv int32 a1) sysPid) (not (.IsThread s (conv int (conv int32 a2)))))
           (return (- eSRCH)))
 
-        (return (.raise s (conv int (conv int32 a3)))))
-      (case [63] ; uname
-        (let [b (.W m a1 390)]
-          (range [i b]
-            (aset b i 0))
+        (return (.raiseTask s (.taskOf s (conv int (conv int32 a2))) (conv int (conv int32 a3)))))
+      (case [297] ; rt_tgsigqueueinfo: the thread's signal with the siginfo given (its si_code kept: a machine program's deferred signal
+        ;; raised again at its own thread, §44.10 and §44.11). Linux's order: EINVAL for an id not positive, the siginfo read (EFAULT),
+        ;; EPERM for a kernel's or kill's and tkill's si_code (>= 0, SI_TKILL) sent to another thread than the caller, then ESRCH
+        (when (or (<= (conv int32 a1) 0) (<= (conv int32 a2) 0))
+          (return (- eINVAL)))
 
+        (let [code (conv int32 (.Load32 m (+ a4 8)))]
+          (when (and (or (>= code 0) (== code -6)) (!= (conv int64 (conv int32 a2)) (.Tid s)))
+            (return (- ePERM)))
+
+          (when (or (!= (conv int32 a1) sysPid) (not (.IsThread s (conv int (conv int32 a2)))))
+            (return (- eSRCH)))
+
+          (let [(values _ info) (.sigInfoAt s a4)]
+            (return (.signalTask s (.taskOf s (conv int (conv int32 a2))) (conv int (conv int32 a3)) code (addr info))))))
+      (case [129] ; rt_sigqueueinfo (sigqueue): the process's, with the siginfo given. A child's is not built: ENOSYS
+        (let [(values code info) (.sigInfoAt s a3)
+              pid (conv int (conv int32 a1))]
+          (when (and (or (>= code 0) (== code -6)) (!= pid sysPid))
+            (return (- ePERM)))
+
+          (when [(values _ kid) (aget (.-procs s) pid)] kid
+            (return (- eNOSYS)))
+
+          (when (!= pid sysPid)
+            (return (- eSRCH)))
+
+          (return (.raiseInfo s (conv int (conv int32 a2)) code (addr info)))))
+      (case [63] ; uname
+        (let [b (make (slice byte) 390)]
           (range [i f (lit (slice string) "Linux" "arbace" "6.18.0" "#1" (.machine s) "(none)")]
             (copy (subslice b (* i 65) (+ (* i 65) 64)) f))
 
+          (.Put m a1 b)
           (return 0)))
       (case [72]
         (return (.fcntl s (fdArg a1) (conv int (conv int32 a2)) a3)))
@@ -601,7 +762,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return (- eINVAL)))
 
           (let [how (conv int (conv int32 a2))
-                fd (conv int (.Fd (.-f of)))]
+                fd (hostFd (.-f of))]
             (while true
               (let [err (syscall/Flock fd (bit-or how syscall/LOCK_NB))]
                 (when (== err nil)
@@ -692,14 +853,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (when (!= err nil)
               (return (eno err)))
 
-            (copy (.W m a2 120) b)
+            (.Put m a2 (subslice b _ 120))
             (return 0))))
       (case [79] ; getcwd
         (let [b (append (conv (slice byte) (.-cwd s)) 0)]
           (when (> (conv uint64 (len b)) a2)
             (return (- eRANGE)))
 
-          (copy (.W m a1 (conv uint64 (len b))) b)
+          (.Put m a1 b)
           (return (conv int64 (len b)))))
       (case [80] ; chdir
         (let [(values p e) (.resolve s sysAtFDCWD (.CString m a1))]
@@ -794,18 +955,29 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
           (return 0)))
       (case [97] ; getrlimit
-        (return (.rlimit s a1 a2)))
+        (return (.prlimit s 0 a1 0 a2)))
+      (case [160] ; setrlimit
+        (return (.prlimit s 0 a1 a2 0)))
       (case [302] ; prlimit64
-        (when (== a4 0)
-          (return 0))
-
-        (return (.rlimit s a2 a4)))
+        (return (.prlimit s (conv int (conv int32 a1)) (conv uint64 (conv uint32 a2)) a3 a4)))
       (case [102 104 107 108] ; getuid, getgid, geteuid, getegid
         (return 0))
       (case [110] ; getppid
         (return 1))
+      (case [34] ; pause
+        (return (.pause s)))
+      (case [36] ; getitimer
+        (return (.getitimer s (conv int32 a1) a2)))
+      (case [37] ; alarm
+        (return (.alarm s (conv uint32 a1))))
+      (case [38] ; setitimer
+        (return (.setitimer s (conv int32 a1) a2 a3)))
+      (case [128] ; rt_sigtimedwait: sigwait, sigwaitinfo, sigtimedwait
+        (return (.sigtimedwait s a1 a2 a3 a4)))
+      (case [130] ; rt_sigsuspend
+        (return (.sigsuspend s a1 a2)))
       (case [131] ; sigaltstack
-        (return 0))
+        (return (.sigaltstack s a1 a2)))
       (case [158] ; arch_prctl
         (switch a1
           (case [0x1002]
@@ -831,6 +1003,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.Tid s)))
       (case [217] ; getdents64
         (return (.getdents s (fdArg a1) a2 a3)))
+      (case [98] ; getrusage
+        (return (.getrusage s (conv int32 a1) a2)))
       (case [228] ; clock_gettime
         (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
           (when (not ok)
@@ -854,8 +1028,11 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return e))
 
           (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
-            (when (not ok)
+            (when (or (not ok) (== (fdArg a1) clockThreadCPU)) ; the thread's own time never passes while it sleeps
               (return (- eINVAL)))
+
+            (when (== (fdArg a1) clockProcessCPU) ; a sleep until the process has computed so long: not built
+              (return (- eOPNOTSUPP)))
 
             (when (!= (bit-and a2 1) 0) ; TIMER_ABSTIME
               (set! d - (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec))))
@@ -871,11 +1048,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
             (return 0))))
       (case [318] ; getrandom
-        (let [b (.W m a1 (clampCount a2))]
-          (when [(values _ err) (rand/Read b)] (!= err nil)
-            (return (eno err)))
-
-          (return (conv int64 (len b))))))
+        (return (.fillTo s a1 (clampCount a2)
+                  (fn ^int64 [^{:tag (slice byte)} b]
+                    (when [(values _ err) (rand/Read b)] (!= err nil)
+                      (return (eno err)))
+                    (return (conv int64 (len b))))
+                  true))))
 
     (- eNOSYS)))
 
@@ -905,7 +1083,10 @@ wall clocks), false for a clock crt does not know.
     (return (+ (* sec 1000000000) nsec) ok)))
 
 
-^{:go/end 652} (go/method clockNow [^{:tag (* Sys)} s ^int id] :results [^int64 sec ^int64 nsec ^bool ok]
+^{:go/end 652} (go/method clockNow "clockNow is clock id's time: REALTIME the wall clock's, the processor time clocks the host process's
+(hostCPUClock: as getrusage, the program is the process, a thread's own time not kept apart; crt-silent-1223: they gave the time
+since the start, so clock() counted a sleep), every other one the time since the start plus 1000 s.
+" [^{:tag (* Sys)} s ^int id] :results [^int64 sec ^int64 nsec ^bool ok]
   (when (or (< id 0) (> id 11))
     (return 0 0 false))
 
@@ -913,8 +1094,16 @@ wall clocks), false for a clock crt does not know.
     (let [t (time/Now)]
       (return (.Unix t) (conv int64 (.Nanosecond t)) true)))
 
+  (when (or (== id clockProcessCPU) (== id clockThreadCPU))
+    (let [(values cs cn err) (hostCPUClock)]
+      (return cs cn (== err nil))))
+
   (let [d (+ (conv int64 (time/Since (.-start s))) (* 1000 1.0E9))]
     (return (/ d 1.0E9) (% d 1.0E9) true)))
+
+(go/const "The clocks of processor time (linux/time.h): the process's, which musl's clock() reads, and the thread's.\n"
+  [^{:val 2} clockProcessCPU 2]
+  [^{:val 3} clockThreadCPU 3])
 
 
 ^{:go/end 663} (go/method doRead "doRead reads b from the description: with several threads and a description whose host read may block, on a
@@ -923,7 +1112,7 @@ goroutine of its own (startIO) while the thread waits (takeRead); else the host'
   (when (!= (.-pend of) nil)
     (return (.takeRead s of b)))
 
-  (when (and (.threaded s) (.mayBlock of))
+  (when (and (.opIO s) (.mayBlock of))
     (set! (.-pend of) (.startIO s of true (make (slice byte) (len b))))
     (return (.takeRead s of b)))
 
@@ -938,18 +1127,22 @@ goroutine of its own (startIO) while the thread waits (takeRead); else the host'
 
 
 ^{:go/end 671} (go/method doWrite "doWrite writes b to the description: with several threads and a description whose host write may block, b copied and
-written on a goroutine of its own while the thread waits (not interrupted: a signal waits for its end, a choice); else the host's
-write, as before.
+written on a goroutine of its own while the thread waits, a signal interrupting the wait (waitWrite); else the host's write, as
+before.
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b]
-  (when (and (.threaded s) (.mayBlock of))
+  (when (and (.nonblock of) (!= (len b) 0)) ; O_NONBLOCK: one host write that never waits, its count or EAGAIN (a full pipe)
+    (let [(values k err) (.tryIO s of false b)]
+      (when (== err syscall/EAGAIN)
+        (.Yield s)
+        (return (- eAGAIN)))
+      (when (and (!= err nil) (== k 0))
+        (return (eno err)))
+      (return (conv int64 k))))
+
+  (when (and (.opIO s) (.mayBlock of))
     (let [c (make (slice byte) (len b))]
       (copy c b)
-      (let [op (.startIO s of false c)]
-        (.awaitIO s op false)
-        (when (and (!= (.-err op) nil) (== (.-n op) 0))
-          (return (eno (.-err op))))
-
-        (return (conv int64 (.-n op))))))
+      (return (.waitWrite s of (.startIO s of false c)))))
 
   (let [(values k err) (.write of b)]
     (when (and (!= err nil) (== k 0))
@@ -960,6 +1153,14 @@ write, as before.
 
 (go/method threaded "threaded is whether the program runs several threads (crt's scheduler with more than one live).\n" ^bool [^{:tag (* Sys)} s]
   (and (!= (.-Sched s) nil) (> (.-live (.-Sched s)) 1) (not (.-SyncIO s))))
+
+
+(go/method opIO "opIO is whether a host read or write that may block goes on a goroutine of its own (an ioOp) while the thread waits
+interruptibly: with several threads, with a child alive and a handler of SIGCHLD, or with ITIMER_REAL armed (its signal then
+interrupts the wait: rv-crt-four-2's ctl-intr1 and
+fw-intr1, a write into a full pipe that alarm's handler interrupts).
+" ^bool [^{:tag (* Sys)} s]
+  (or (.threaded s) (not (.IsZero (.-itEnd s))) (and (> (len (.-procs s)) 0) (> (aget (aget (.-actions s) SIGCHLD) 0) 1))))
 
 
 (go/method mayBlock "mayBlock is whether a host read or write of the description may block (RV7, review 612 F1): its host file (a standard
@@ -983,7 +1184,12 @@ stream's when it is one) neither regular nor a directory: a pipe, a terminal, a 
 (go/method startIO "startIO starts a host read (into buf) or write (of buf) of the description on a goroutine of its own, after the last op
 on the same host object (ioTail), so the host sees them in the order the threads asked.
 " ^{:tag (* ioOp)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^bool read ^{:tag (slice byte)} buf]
-  (let [op (addr (lit ioOp :buf buf :done (make (chan bool))))
+  (.startOp s of read buf 0))
+
+
+(go/method startOp "startOp is startIO's op, a write of total bytes with its fault in place when total is not 0 (faultWrite).
+" ^{:tag (* ioOp)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^bool read ^{:tag (slice byte)} buf ^int total]
+  (let [op (addr (lit ioOp :buf buf :done (make (chan bool)) :total total))
         ^any key (.-wr of)]
     (cond
       (!= (.-f of) nil)
@@ -1000,12 +1206,45 @@ on the same host object (ioTail), so the host sees them in the order the threads
              (when (!= prev nil)
                (<! prev))
 
-             (if read
+             (when (not (.CompareAndSwap (.-state op) 0 1)) ; cancelled while it waited (waitWrite)
+               (close (.-done op))
+               (return))
+
+             (cond
+               read
                (set! (values (.-n op) (.-err op)) (.read of (.-buf op)))
+               (> (.-total op) 0)
+               (set! (values (.-n op) (.-err op)) (hostWriteGuard (.hostFile of) (.-buf op) (.-total op) (not (.nonblock of))))
+               :else
                (set! (values (.-n op) (.-err op)) (.write of (.-buf op))))
 
              (close (.-done op)))))
       op)))
+
+
+(go/method waitWrite "waitWrite waits for a write's op (doWrite, faultWrite) as Linux's pipe_write waits for room, interruptibly
+(crt-signals-1223; rv-crt-four-2's ctl-intr2 and fw-intr2: the write waited on, past the handler): a signal for the thread ends
+the wait (Interrupt), the op cancelled before it began, or at the host by a write deadline of now on its host file (Go's poller
+ends the host write; the deadline cleared after). Its count when it moved bytes, as pipe_write's partial count, -ERESTARTSYS
+when it moved none (SyscallSig: made again under SA_RESTART, else EINTR), else its count or -errno. A host file without a
+deadline (not pollable: made blocking by fcntl's F_SETFL, a terminal Go does not poll) is waited on to the write's end, as
+before: a named limit.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (* ioOp)} op]
+  (when (not (.awaitIO s op true))
+    (when (.CompareAndSwap (.-state op) 0 2)
+      (return (- ERestartSys)))
+    (let [f (.hostFile of)]
+      (if (and (!= f nil) (== (.SetWriteDeadline f (time/Now)) nil))
+        (do
+          (<! (.-done op))
+          (let [^time/Time never (zero time/Time)]
+            (.SetWriteDeadline f never)))
+        (.awaitIO s op false))))
+  (when (and (== (.-n op) 0) (errors/Is (.-err op) os/ErrDeadlineExceeded))
+    (return (- ERestartSys)))
+  (when (and (!= (.-err op) nil) (== (.-n op) 0))
+    (return (eno (.-err op))))
+  (conv int64 (.-n op)))
 
 
 (go/const ^{:tag time/Duration :val 200000 :doc "ioSlice is a waiting host op's real wait between two looks, when no other thread is runnable.\n"} ioSlice (* 200 time/Microsecond))
@@ -1021,11 +1260,15 @@ on the same host object (ioTail), so the host sees them in the order the threads
 
   (let [tm (time/NewTimer d)]
     (defer (.Stop tm))
-    (select
-      (case (<! (.-C tm))
-        (return false))
-      (case (<! (.-Wake s))
-        (return true)))))
+    (while true
+      (select
+        (case (<! (.-C tm))
+          (return false))
+        (case (<! (.-Wake s))
+          ;; crt's own Wake (ITIMER_REAL's, a child's end): the wait ends when the signal is the running thread's (look)
+          (when (or (not (.-ownWake s)) (.look s))
+            (return true))))))
+  false)
 
 
 (go/method woke "woke is whether Wake has fired since the last look (RV9+), consumed.\n" ^bool [^{:tag (* Sys)} s]
@@ -1034,7 +1277,7 @@ on the same host object (ioTail), so the host sees them in the order the threads
 
   (select
     (case (<! (.-Wake s))
-      (return true))
+      (return (or (not (.-ownWake s)) (.look s))))
     (default
       (return false))))
 
@@ -1086,6 +1329,221 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
 
 
 
+(go/method fillTo "fillTo is a system call's filling of the n bytes at a (read, pread, readv, getrandom) by fill, which fills the
+slice it is given and answers its count or -errno, of those bytes writable slabs hold without a gap: a buffer whose end runs
+into an unmapped page answers that short count, as Linux's read of a file does (filemap_read), and EFAULT when not one byte is
+writable (the c-left-rows review's row 21, point 4; a pipe's all-or-nothing chunk is SPEC §12's named limit). When one slab
+holds the run, fill fills the slab's own bytes, no copy (the re-check's MEDIUM 1: a 64 MiB count on a pipe holding a byte
+cost a 64 MiB buffer); across adjacent slabs, through a buffer of at most readTurn bytes put after each turn (Mem.Put), turn
+after turn while fill fills whole turns and again (a description whose read never blocks: a pipe's second turn would wait).
+" ^int64 [^{:tag (* Sys)} s ^uint64 a ^uint64 n ^{:tag (func [(slice byte)] [int64])} fill ^bool again]
+  (let [m (.-M s)
+        k (.Writable m a n)]
+    (when (== k 0)
+      (when (!= n 0)
+        (return (- eFAULT)))
+      (return (fill (make (slice byte) 0))))
+
+    (when [d (.w m a k)] (!= d nil) ; one slab: its own bytes
+      (return (fill d)))
+
+    (let [buf (make (slice byte) (min k readTurn))
+          ^uint64 done 0]
+      (while (< done k)
+        (let [t (min (- k done) readTurn)
+              r (fill (subslice buf _ t))]
+          (when (<= r 0)
+            (when (> done 0)
+              (return (conv int64 done)))
+            (return r))
+
+          (.Put m (+ a done) (subslice buf _ r))
+          (set! done + (conv uint64 r))
+          (when (or (< (conv uint64 r) t) (not again))
+            (break))))
+
+      (conv int64 done))))
+
+(go/const "readTurn is fillTo's turn across adjacent slabs: the most bytes it reads through a buffer of its own at once.\n"
+  [^{:val 65536} readTurn 65536])
+
+(go/method outOf "outOf is the n bytes at a for a system call to write out, those slabs hold without a gap (across adjacent mappings: R's
+copy): the short count of a write whose buffer runs into an unmapped page, EFAULT (ok false) when not one byte is mapped.
+" [^{:tag (* Sys)} s ^uint64 a ^uint64 n] :results [(slice byte) bool]
+  (let [k (.Readable (.-M s) a n)]
+    (when (and (== k 0) (!= n 0))
+      (return nil false))
+    (return (.R (.-M s) a k) true)))
+
+(go/method readInto "readInto is read(2) of n bytes at a from the description (fillTo: straight into one slab's bytes, or in turns across
+adjacent ones while the description's read never blocks), after readyRead (O_NONBLOCK's EAGAIN; with several threads the wait first,
+so that the buffer is looked at after it, as Linux's pipe_read copies at the copy: the re-check of round 3); a buffer with no
+writable byte is readNoRoom's (0 at end of file).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
+  (when [e (.readyRead s of n)] (!= e 0)
+    (return e))
+  (when (and (!= n 0) (== (.Writable (.-M s) a n) 0))
+    (return (.readNoRoom s of n)))
+  (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
+
+(go/method syncHost "syncHost makes the host description's O_NONBLOCK the program's (hostNonblock), for any host file crt holds (a
+standard stream's too; Linux keeps the flag on a regular file's description as well), when the program's flag changes: a child process sharing it sees it, as on Linux, and crt's own read that
+keeps O_NONBLOCK never waits (the review of b0cac56b92, F4).
+" [^{:tag (* sysFile)} of]
+  (when [f (.hostFile of)] (and (!= f nil) (not (.-dir of)))
+    (hostNonblock f (!= (bit-and (.-flags of) oNonblock) 0))))
+
+
+(go/method nonblock "nonblock is whether the description's reads and writes never wait (O_NONBLOCK, by open, fcntl's F_SETFL or ioctl's FIONBIO):
+a description whose host I/O may block (mayBlock).
+" ^bool [^{:tag (* sysFile)} of]
+  (and (!= (bit-and (.-flags of) oNonblock) 0) (.mayBlock of)))
+
+(go/method readyRead "readyRead readies a read of n bytes from a description whose read may block, before its buffer is looked at, and answers 0
+or the read's -errno. O_NONBLOCK (nonblock): the bytes a pending op holds, else one host read that never waits (tryIO), its bytes
+kept as a done op (pend) for the read to take; -EAGAIN when there are none yet, after the other threads have had their turn (as
+a program's loop of read and poll would give them; poll waits: pollReady). Several threads: the read waits first (startIO,
+awaitIO), as Linux's pipe_read waits before it copies, at most readTurn bytes a host read (the re-check of round 3).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 n]
+  (when (or (== n 0) (not (.mayBlock of)))
+    (return 0))
+
+  (when (.nonblock of)
+    (when [op (.-pend of)] (!= op nil)
+      (select
+        (case (<! (.-done op))
+          (return 0))
+        (default
+          (.Yield s)
+          (return (- eAGAIN)))))
+    (let [b (make (slice byte) (min n readTurn))
+          (values k err) (.tryIO s of true b)]
+      (when (== err syscall/EAGAIN)
+        (.Yield s)
+        (return (- eAGAIN)))
+      (set! (.-pend of) (doneOp b k err))
+      (return 0)))
+
+  (when (.opIO s)
+    (when (== (.-pend of) nil) ; at most readTurn bytes a read, the rest kept for the next (the re-check's bigthread: the count's)
+      (set! (.-pend of) (.startIO s of true (make (slice byte) (min n readTurn)))))
+    (when (not (.awaitIO s (.-pend of) true))
+      (return (- ERestartSys))))
+  0)
+
+(go/func doneOp "doneOp is an ioOp already done: a read's k bytes of b and its error, for the next read to take (takeRead).\n" ^{:tag (* ioOp)} [^{:tag (slice byte)} b ^int k ^error err]
+  (let [c (make (chan bool))]
+    (close c)
+    (addr (lit ioOp :buf b :n k :err err :done c))))
+
+(go/method tryIO "tryIO is one host read (read) or write of b on the description that never waits (O_NONBLOCK's): hostTryIO on its host file;
+a standard stream's reader or writer as it is (its wait not avoided).
+" [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^bool read ^{:tag (slice byte)} b] :results [int error]
+  (when (and (!= (.-f of) nil) (not (.-dir of)))
+    (return (hostTryIO (.-f of) read b)))
+  (if read
+    (return (.read of b))
+    (return (.write of b))))
+
+(go/method readNoRoom "readNoRoom is a read of n bytes whose buffer has no writable byte, as Linux answers it before it touches the buffer: 0 at end
+of file (a pipe with no writer, /dev/null, a file read to its end), the host's error, else EFAULT with the bytes left for the next
+read (a pipe's in a done op, pend; a file's position given back). A read that may block waits for its bytes first, as Linux's does.
+The bytes kept are a whole turn's (readTurn), not the n refused: Linux's pipe_read leaves the pipe's data where it was, and the next
+read takes as many as it asks (emu-protect-1223's reading: the next read gave the 16 refused bytes alone).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 n]
+  (when (.mayBlock of)
+    (when (== (.-pend of) nil)
+      (let [b (make (slice byte) readTurn)
+            (values k err) (.read of b)]
+        (set! (.-pend of) (doneOp b k err))))
+    (let [op (.-pend of)]
+      (when (< (.-off op) (.-n op))
+        (return (- eFAULT)))
+      (set! (.-pend of) nil)
+      (when (and (!= (.-err op) nil) (!= (.-err op) io/EOF))
+        (return (eno (.-err op))))
+      (return 0)))
+
+  ;; one byte read and given back (its position moved back) through the host file, a standard stream's too (the review of b0cac56b92,
+  ;; F1: standard input redirected from a file lost it); a stream that cannot move back is not read: EFAULT
+  (let [^io/Seeker sk nil]
+    (when [f (.hostFile of)] (!= f nil)
+      (set! sk f))
+
+    (when (== sk nil)
+      (when [(values x ok) (assert io/Seeker (.-rd of))] ok
+        (set! sk x)))
+
+    (when (== sk nil)
+      (return (- eFAULT)))
+
+    (let [b (make (slice byte) 1)
+          (values k err) (.read of b)]
+      (when (> k 0)
+        (.Seek sk (conv int64 (- k)) io/SeekCurrent)
+        (return (- eFAULT)))
+      (when (and (!= err nil) (!= err io/EOF))
+        (return (eno err)))
+      0)))
+
+(go/method askHost "askHost is ioctl's FIONREAD (the bytes a read would find: a pipe's, a file's after its offset) and TIOCGWINSZ (a terminal's
+struct winsize) as the host answers them for the description's file, the bytes of a read a signal interrupted (pend) counted with
+the pipe's; ENOTTY for a directory and for a stream in memory (crt-silent-1223: ENOTTY for every one).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 req ^uint64 a]
+  (let [f (.hostFile s of)]
+    (when (== f nil) ; a standard stream the runner gave no host file for (mayBlock)
+      (when [(values x ok) (assert (* os/File) (.-rd of))] ok
+        (set! f x))
+      (when [(values x ok) (assert (* os/File) (.-wr of))] ok
+        (set! f x)))
+    (when (or (== f nil) (.-dir of))
+      (return (- eNOTTY)))
+
+    (let [b (make (slice byte) 8)]
+      (when [err (hostIoctl f (conv uintptr req) b)] (!= err nil)
+        (return (eno err)))
+
+      (when (== req 0x541b)
+        (let [n (.Uint32 binary/LittleEndian b)]
+          (when [op (.-pend of)] (!= op nil)
+            (select
+              (case (<! (.-done op))
+                (set! n + (conv uint32 (- (.-n op) (.-off op)))))
+              (default)))
+          (.Store32 (.-M s) a n)
+          (return 0)))
+
+      (.Put (.-M s) a b)
+      0)))
+
+(go/method getrusage "getrusage is getrusage(2): who RUSAGE_SELF (0) or RUSAGE_THREAD (1) the host process's usage, as the program is
+the process (a thread's own usage not kept apart), RUSAGE_CHILDREN (-1) the host's children's (the processes execve ran), else
+EINVAL; struct rusage's 144 bytes put at a (its times, ru_maxrss in KiB, the counts). It was ENOSYS; the c-left-rows re-check's
+row bounds a read's peak memory by its ru_maxrss.
+" ^int64 [^{:tag (* Sys)} s ^int32 who ^uint64 a]
+  (when (and (!= who 0) (!= who 1) (!= who -1))
+    (return (- eINVAL)))
+
+  (let [^int hw (conv int who)]
+    (when (== who 1)
+      (set! hw 0))
+
+    (let [(values vs err) (hostRusage hw)
+          b (make (slice byte) 144)]
+      (when (!= err nil)
+        (return (eno err)))
+
+      (range [i v vs]
+        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) (conv uint64 v)))
+
+      (.Put (.-M s) a b)
+      (return 0))))
+
+(go/method putStat "putStat fills a struct stat of its own and puts it at buf (sysPutStat; across adjacent mappings too).\n" [^{:tag (* Sys)} s ^uint64 buf ^os/FileInfo fi]
+  (let [b (make (slice byte) 144)]
+    (sysPutStat b fi)
+    (.Put (.-M s) buf b)))
+
 ^{:go/end 703} (go/method vector "vector is readv (read) or writev over the struct iovec array at iov.\n" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt]
   (let [of (.getIO s fd)]
     (when (== of nil)
@@ -1094,14 +1552,23 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
     (when (> cnt 1024)
       (return (- eINVAL)))
 
+    (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
+      (return (.readOnce s of iov cnt)))
+
+    (when (and (not read) (.mayBlock of)) ; one write of all the iovecs (writeOnce)
+      (return (.writeOnce s of iov cnt)))
+
     (let [^int64 total (zero int64)]
       (for [i (conv uint64 0)] (< i cnt) (inc! i)
         (let [(values base n) (values (.Load64 (.-M s) (+ iov (* 16 i))) (clampCount (.Load64 (.-M s) (+ iov (* 16 i) 8))))
             ^{:line 685 :tag int64} r (zero int64)]
           (if read
-            (set! r (.doRead s of (.W (.-M s) base n)))
+            (set! r (.readInto s of base n))
 
-            (set! r (.doWrite s of (.R (.-M s) base n))))
+            (let [(values b ok) (.outOf s base n)]
+              (if ok
+                (set! r (.doWrite s of b))
+                (set! r (- eFAULT)))))
 
           (when (< r 0)
             (when (> total 0)
@@ -1115,6 +1582,140 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
 
 
       ^{:line 702} total)))
+
+
+(go/func pipeFault "pipeFault is the bytes of a write to a description whose write may block (a pipe) that a fault cut short, as Linux's
+pipe_write takes them: page by page, a page it cannot copy whole counting nothing, so only the whole pages before the fault are
+written (none: EFAULT). gcc 15.2 on Linux 7.3.9 (the review of e85f48d4bc, q6): 10 bytes before the fault, -1 EFAULT; 5000, 4096.
+faultWrite's rule where the host has no raw descriptor (TamaGo) or more than guardMax bytes are readable: not kept there, the
+write's head that Linux merges into a pipe's last page first (the review of 52a10acebd's pfault.c: 904).
+" ^{:tag (slice byte)} [^{:tag (slice byte)} b]
+  (subslice b _ (- (len b) (% (len b) 4096))))
+
+
+(go/const ^{:tag int :val 1048576 :doc "guardMax is the most readable bytes faultWrite gives the host with the fault in place (pipe-max-size's
+default: a pipe holds no more); a longer write across a fault counts whole pages of the buffer (pipeFault).
+"} guardMax 1048576)
+
+
+(go/method faultWrite "faultWrite is a write of total bytes to a description whose write may block (a pipe, a socket) whose buffer runs into
+an unmapped byte after b: the host's own write with the fault in place (hostWriteGuard), so that Linux's pipe_write answers, its
+merge into the pipe's last page first (the review of 52a10acebd's pfault.c: 904), whole pages after, EFAULT when it moved
+nothing; one write that never waits with O_NONBLOCK, else one that waits for room on a full pipe (hostWriteGuard's wait), on a
+goroutine of its own while other threads run (doWrite's). Where
+the host has no raw descriptor (TamaGo), or b is longer than guardMax, the whole pages of b (pipeFault), as before.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b ^int total]
+  (let [f (.hostFile of)]
+    (when (or (== f nil) (not (hostGuardOK f)) (> (len b) guardMax))
+      (set! b (pipeFault b))
+      (when (== (len b) 0)
+        (return (- eFAULT)))
+      (return (.doWrite s of b)))
+
+    (when (and (.opIO s) (not (.nonblock of)))
+      (let [c (make (slice byte) (len b))]
+        (copy c b)
+        (return (.waitWrite s of (.startOp s of false c total)))))
+
+    (let [(values k err) (hostWriteGuard f b total (not (.nonblock of)))]
+      (when (== err syscall/EAGAIN)
+        (.Yield s)
+        (return (- eAGAIN)))
+      (when (!= err nil)
+        (return (eno err)))
+      (conv int64 k))))
+
+
+(go/method sigpipe "sigpipe is a write's result r, SIGPIPE raised first when r is -EPIPE (a pipe or a socket with no reader), as Linux's
+pipe_write sends it: its default action ends the program (status 141), a handler runs, SIG_IGN leaves EPIPE (the review of
+e85f48d4bc: crt never raised it).
+" ^int64 [^{:tag (* Sys)} s ^int64 r]
+  (when (== r (- ePIPE))
+    (.signalTask s (.curTask s) SIGPIPE 0 nil))
+
+  r)
+
+
+(go/method writeOnce "writeOnce is writev of a description whose write may block (a pipe, a terminal, a socket): the iovecs' bytes gathered
+and written by one host write (doWrite), as Linux's pipe_write takes the whole iterator: their sum decides PIPE_BUF's all or nothing
+and an O_NONBLOCK pipe's count (the review of b0cac56b92, F2: a write an iovec answered 2 where Linux answers EAGAIN, and 64096 where
+it answers 65536). The gathering stops at the first byte not readable, the host then writing the whole count with its fault in place
+(faultWrite: EFAULT when nothing is readable), at MAX_RW_COUNT and, with O_NONBLOCK, at 1 MiB (pipe-max-size's default: no pipe holds more).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 iov ^uint64 cnt]
+  (let [m (.-M s)
+        ^{:tag (slice byte)} buf nil
+        ^uint64 most 0x7ffff000 ; MAX_RW_COUNT, Linux's cap of a write's total (rw_verify_area)
+        ^uint64 total 0
+        fault false]
+    (for [i (conv uint64 0)] (< i cnt) (inc! i) ; the iterator's count, pipe_write's total_len
+      (set! total (min (+ total (clampCount (.Load64 m (+ iov (* 16 i) 8)))) most)))
+
+    (when (.nonblock of)
+      (set! most (<< 1 20)))
+
+    (for [i (conv uint64 0)] (and (< i cnt) (< (conv uint64 (len buf)) most)) (inc! i)
+      (let [base (.Load64 m (+ iov (* 16 i)))
+            n (min (clampCount (.Load64 m (+ iov (* 16 i) 8))) (- most (conv uint64 (len buf))))
+            (values b ok) (.outOf s base n)]
+        (when (not ok)
+          (set! fault true)
+          (break))
+
+        (set! buf (append buf (spread b)))
+        (when (< (conv uint64 (len b)) n) ; an iovec that runs into an unmapped page
+          (set! fault true)
+          (break))))
+
+    (when fault ; the host's answer to the whole write, its fault in place (faultWrite)
+      (when (== (len buf) 0)
+        (return (- eFAULT)))
+      (return (.faultWrite s of buf (conv int total))))
+
+    (when (== (len buf) 0)
+      (return 0))
+
+    (.doWrite s of buf)))
+
+
+(go/method readOnce "readOnce is readv of a description whose read may block (a pipe, a terminal, a socket, a device): one read into all
+the iovecs, as Linux's pipe_read fills the iterator from what the pipe holds and returns, never a second read that would wait for
+more (the re-check of round 3: a pipe whose bytes filled the first iovec exactly waited forever in the second's read). The read
+takes at most readTurn bytes, no more than the iovecs' writable bytes up to the first iovec that is short (Mem.Writable, looked at
+after the wait with several threads, as readInto), put across them in order (Mem.Put); EFAULT when the first holds none.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 iov ^uint64 cnt]
+  (let [m (.-M s)
+        ^uint64 want 0]
+    (for [i (conv uint64 0)] (< i cnt) (inc! i)
+      (set! want + (clampCount (.Load64 m (+ iov (* 16 i) 8)))))
+    (when (== want 0)
+      (return 0))
+
+    (when [e (.readyRead s of want)] (!= e 0) ; O_NONBLOCK's EAGAIN, the threaded wait first (readInto's)
+      (return e))
+
+    (let [^uint64 room 0]
+      (for [i (conv uint64 0)] (< i cnt) (inc! i)
+        (let [n (clampCount (.Load64 m (+ iov (* 16 i) 8)))
+              k (.Writable m (.Load64 m (+ iov (* 16 i))) n)]
+          (set! room + k)
+          (when (or (< k n) (>= room readTurn))
+            (break))))
+
+      (when (== room 0) ; 0 at end of file, else EFAULT (readInto's)
+        (return (.readNoRoom s of want)))
+
+      (let [buf (make (slice byte) (min room readTurn))
+            r (.doRead s of buf)
+            ^uint64 done 0]
+        (when (<= r 0)
+          (return r))
+
+        (for [i (conv uint64 0)] (and (< i cnt) (< done (conv uint64 r))) (inc! i)
+          (let [t (min (clampCount (.Load64 m (+ iov (* 16 i) 8))) (- (conv uint64 r) done))]
+            (.Put m (.Load64 m (+ iov (* 16 i))) (subslice buf done (+ done t)))
+            (set! done + t)))
+
+        r))))
 
 
 ^{:go/end 748} (go/method open "open is openat with x86-64's flags as Linux 7.3 takes them (queue 309): O_PATH keeps O_DIRECTORY, O_NOFOLLOW and\nO_CLOEXEC alone and opens no host file; O_CREAT with O_DIRECTORY EINVAL; O_NOFOLLOW on a symlink ELOOP (O_DIRECTORY's ENOTDIR\nfirst, O_CREAT|O_EXCL's EEXIST, with O_PATH the link itself); O_DIRECTORY on what is not a directory ENOTDIR before the open; the\ndescription's flags without O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC and O_CLOEXEC, with O_LARGEFILE (F_GETFL's).\n" ^int64 [^{:tag (* Sys)} s ^int dirfd ^string p ^int flags ^uint32 mode]
@@ -1165,6 +1766,9 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
         (default
           (return (- eINVAL))))
 
+      (when (not (.room s)) ; before O_CREAT makes the file, as do_sys_open takes the descriptor first
+        (return (- eMFILE)))
+
       (when (!= (bit-and flags oCreat) 0)
         (set! gf bit-or os/O_CREATE))
 
@@ -1212,17 +1816,25 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
       ^{:line 765} pos)))
 
 
-^{:go/end 780} (go/method pipe ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^int flags]
+^{:go/end 780} (go/method pipe "pipe is pipe(2) and pipe2(2): the two descriptors stored at ptr; a buffer whose 8 bytes are not all writable answers\nEFAULT before anything is made, as Linux's do_pipe2 frees both descriptors and the pipe when its copy faults (row\npipe2-efault-fds).\n" ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^int flags]
+  (when (< (.Writable (.-M s) ptr 8) 8)
+    (return (- eFAULT)))
+
   (let [(values r w err) (os/Pipe)]
     (when (!= err nil)
       (return (eno err)))
 
     ^{:go/breaks [4]} (let [cx (!= (bit-and flags oCloexec) 0)
-        ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags syscall/O_RDONLY)) 0 cx)
-        ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags syscall/O_WRONLY)) 0 cx)
-        ^{:line 776} b (.W (.-M s) ptr 8)]
+        ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags (bit-or syscall/O_RDONLY (bit-and flags oNonblock)))) 0 cx)
+        ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags (bit-or syscall/O_WRONLY (bit-and flags oNonblock)))) 0 cx)
+        ^{:line 776} b (make (slice byte) 8)]
+      (when (< wfd 0) ; RLIMIT_NOFILE leaves no room for both
+        (when (>= rfd 0)
+          (.release s (conv int rfd)))
+        (return wfd))
       (.PutUint32 binary/LittleEndian b (conv uint32 rfd))
       (.PutUint32 binary/LittleEndian (subslice b 4) (conv uint32 wfd))
+      (.Put (.-M s) ptr b)
       0)))
 
 
@@ -1233,7 +1845,7 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
 
     (switch cmd
       (case [0 1030] ; F_DUPFD, F_DUPFD_CLOEXEC
-        (when (< (conv int32 arg) 0)
+        (when (or (< (conv int32 arg) 0) (not (.fdRoom s (conv int (conv int32 arg)))))
           (return (- eINVAL)))
 
         (return (.alloc s (.-of e) (conv int (conv int32 arg)) (== cmd 1030))))
@@ -1253,6 +1865,7 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
 
         (let [^:const ^{:val 27648} settable (bit-or oAppend oNonblock 020000 040000)]
           (set! (.-flags (.-of e)) (bit-or (bit-and-not (.-flags (.-of e)) settable) (bit-and (conv int arg) settable)))
+          (.syncHost (.-of e))
           (return 0)))
       (case [5 6 7] ; record locks: the host's (queue 595), the program's own never conflicting
         (when (.-opath (.-of e)) ; queue 309: O_PATH's
@@ -1294,31 +1907,124 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
     (- eINVAL)))
 
 
-^{:go/end 835} (go/method poll ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^uint64 n]
-  (when (> n (<< 1 16))
+(go/func ioDone "ioDone is whether op has ended, not waiting.\n" ^bool [^{:tag (* ioOp)} op]
+  (select
+    (case (<! (.-done op))
+      (return true))
+    (default
+      (return false))))
+
+
+(go/method hostFile "hostFile is the description's host file, a standard stream's when it is one; nil for a stream in memory.\n" ^{:tag (* os/File)} [^{:tag (* sysFile)} of]
+  (when (!= (.-f of) nil)
+    (return (.-f of)))
+
+  (when [(values x ok) (assert (* os/File) (.-rd of))] ok
+    (return x))
+
+  (when [(values x ok) (assert (* os/File) (.-wr of))] ok
+    (return x))
+
+  nil)
+
+
+(go/method pollReady "pollReady is fd's events of ev ready now (poll's revents), and whether they may change while poll waits (waitable): POLLNVAL
+for no description (an O_PATH descriptor's too, queue 309); a description whose host I/O may block (mayBlock: a pipe, a terminal, a
+socket) asks its host file (hostPoll), which adds POLLHUP and POLLERR as Linux's do, a read's pending op (pend) owning the host's next
+bytes: when it is done its bytes, kept by a read (readNoRoom, takeRead), or its end of file are readable at once, else not yet; any
+other description (a file, a stream in memory, a host with no answer) has POLLIN and POLLOUT as asked, always ready.
+" [^{:tag (* Sys)} s ^int fd ^uint16 ev] :results [^uint16 rev ^bool waitable]
+  (let [of (.getIO s fd)]
+    (when (== of nil)
+      (return 0x20 false))
+
+    (when (.mayBlock of)
+      (when [f (.hostFile of)] (!= f nil)
+        (when [(values r ok) (hostPoll f (conv int16 ev))] ok
+          (let [rev (conv uint16 r)]
+            (when [op (.-pend of)] (!= op nil)
+              (if (ioDone op)
+                (set! rev (bit-or rev (bit-and ev 1)))
+                (set! rev (bit-and-not rev 0x51)))) ; POLLIN, POLLRDNORM and POLLHUP: the op takes them
+
+            (return rev true)))))
+
+    (return (bit-and ev 5) false)))
+
+
+(go/method pollWait "pollWait is poll's and select's wait, as awaitIO's: ready looked at (its count of descriptors ready, and whether any may
+become ready), then the other runnable threads run (Yield) and a real wait (nap) of ioSlice, doubled up to 5 ms, until a descriptor is
+ready, the timeout d passes (below 0: none) or a signal interrupts it (true: Interrupt's mark, or Wake); a nap ends when a waiting
+thread's deadline comes (untilDue), so that a sleeping thread runs on time and the wait never spins. With nothing that may become
+ready, a timeout's wait is nanosleep's (sleep).
+" [^{:tag (* Sys)} s ^time/Duration d ^{:tag (func [] [int64 bool])} ready] :results [int64 bool]
+  (let [end (.Add (time/Now) d)
+      slice ioSlice]
+    (while true
+      (let [(values cnt waitable) (ready)]
+        (when (or (!= cnt 0) (== d 0))
+          (return cnt false))
+
+        (when (and (not waitable) (> d 0))
+          (let [(values _ intr) (.sleep s (time/Until end))]
+            (return 0 intr))))
+
+      (when (and (> d 0) (<= (time/Until end) 0))
+        (return 0 false))
+
+      (when (or (.interrupted s) (.woke s))
+        (return 0 true))
+
+      (.Yield s)
+      (let [w slice]
+        (when (> d 0)
+          (set! w (min w (time/Until end))))
+
+        (when [(values u ok) (.untilDue s)] (and ok (< u w)) ; a thread's sleep ends first: it runs then (Yield's due)
+          (set! w (max u 0)))
+
+        (when (.nap s w)
+          (return 0 true)))
+
+      (when (< slice (* 5 time/Millisecond))
+        (set! slice (* slice 2))))
+
+    (return 0 false)))
+
+
+(go/method poll "poll is poll(2) and ppoll(2) of n struct pollfd at ptr: each descriptor's events ready (pollReady), waited for up to d
+(pollWait; below 0: no timeout); -EINTR when a signal interrupts the wait (Linux never restarts poll after a handler, SA_RESTART or
+not). n past RLIMIT_NOFILE's 65536 is EINVAL.
+" ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^uint64 n ^time/Duration d]
+  (when (or (> n (<< 1 16)) (> n (aget (aget (.-rlims s) rlimitNofile) 0)))
     (return (- eINVAL)))
 
-  (let [^int64 cnt (zero int64)]
-    (for [i (conv uint64 0)] (< i n) (inc! i)
-      (let [p (+ ptr (* 8 i))
-          (values fd ev) (values (conv int32 (.Load32 (.-M s) p)) (.Load16 (.-M s) (+ p 4)))
-          ^{:line 821 :tag uint16} rev (zero uint16)]
-        (when (>= fd 0)
-          (if (== (.getIO s (conv int fd)) nil)
-            (set! rev 0x20) ; POLLNVAL (queue 309: an O_PATH descriptor's too)
+  (let [m (.-M s)
+      (values cnt intr) (.pollWait s d (fn [] :results [int64 bool]
+                                          (let [^int64 cnt 0
+                                              ^bool waitable false]
+                                            (for [i (conv uint64 0)] (< i n) (inc! i)
+                                              (let [p (+ ptr (* 8 i))
+                                                  (values fd ev) (values (conv int32 (.Load32 m p)) (.Load16 m (+ p 4)))
+                                                  ^uint16 rev 0]
+                                                (when (>= fd 0)
+                                                  (let [(values r w) (.pollReady s (conv int fd) ev)]
+                                                    (set! rev r)
+                                                    (when w
+                                                      (set! waitable true))))
 
-            (set! rev (bit-and ev 5)))) ; POLLIN|POLLOUT: always ready
+                                                (.Store16 m (+ p 6) rev)
+                                                (when (!= rev 0)
+                                                  (inc! cnt))))
+
+                                            (return cnt waitable))))]
+    (when intr
+      (return (- eINTR)))
+
+    cnt))
 
 
-        (.Store16 (.-M s) (+ p 6) rev)
-        (when (!= rev 0)
-          (inc! cnt))))
-
-
-    ^{:line 834} cnt))
-
-
-(go/method pselect "pselect is pselect6, or x86-64's select with tv (queue 314), as Linux 7.3: nfds below 0 EINVAL; the timeout read first (a\nnegative one or a tv_nsec past 999999999 EINVAL; select's tv_usec carried into seconds), then pselect6's signal mask argument (a set\nwhose size is not 8 EINVAL); nfds cut at the descriptor table's size (fdsMax); a bit set below it of no open descriptor EBADF; every\nopen descriptor ready to read and to write (crt's poll's model: a file always is, an O_PATH descriptor too: Linux's empty_fops'\nDEFAULT_POLLMASK, queue 309), none exceptional; the sets given written back (nfds' longs), the result the bits set; nothing ready,\nthe timeout slept; a timeout not zero written back as what remains of it.\n" ^int64 [^{:tag (* Sys)} s ^uint64 nfds ^uint64 rd ^uint64 wr ^uint64 ex ^uint64 tp ^uint64 smask ^bool tv]
+(go/method pselect "pselect is pselect6, or x86-64's select with tv (queue 314), as Linux 7.3: nfds below 0 EINVAL; the timeout read first (a\nnegative one or a tv_nsec past 999999999 EINVAL; select's tv_usec carried into seconds), then pselect6's signal mask argument (a set\nwhose size is not 8 EINVAL); nfds cut at the descriptor table's size (fdsMax); a bit set below it of no open descriptor EBADF; each\ndescriptor ready to read and to write as poll's (pollReady: a pipe's, a terminal's, a socket's by its host file; a file always is, an\nO_PATH descriptor in each of the three sets it is in, exceptional too: gcc 15.2 on Linux 7.3.9), none other exceptional, waited for as poll's (pollWait), pselect6's\nmask installed for the wait (waitMask); the sets written back (nfds' longs), the result the bits set; a timeout not zero written\nback as what remains of it.\n" ^int64 [^{:tag (* Sys)} s ^uint64 nfds ^uint64 rd ^uint64 wr ^uint64 ex ^uint64 tp ^uint64 smask ^bool tv]
   (when (< (conv int32 nfds) 0)
     (return (- eINVAL)))
 
@@ -1361,35 +2067,72 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
       (for [i 0] (< i n) (inc! i)
         (let [bit (<< (conv uint64 1) (% i 64))]
           (when (and (!= (bit-and (bit-or (aget (aget in 0) (/ i 64)) (aget (aget in 1) (/ i 64)) (aget (aget in 2) (/ i 64))) bit) 0) (== (.get s i) nil))
-            (return (- eBADF)))
+            (return (- eBADF)))))
 
-          (range [k _ sets]
-            (when (and (< k 2) (!= (bit-and (aget (aget in k) (/ i 64)) bit) 0))
-              (inc! cnt)))))
+      ;; pselect6's mask for the wait (ppoll's way: waitMask)
+      (when (and (!= smask 0) (!= (.Load64 m smask) 0))
+        (let [(values old sig) (.waitMask s (.Load64 m (.Load64 m smask)))]
+          (defer (.restoreMask s old))
+          (when sig
+            (return (- eINTR)))))
 
-      (range [k p sets]
-        (when (!= p 0)
-          (for [w 0] (< w words) (inc! w)
-            (let [^uint64 v 0]
-              (when (< k 2)
-                (set! v (aget (aget in k) w)))
+      ;; each descriptor of the three sets as poll sees it (pollReady): Linux's POLLIN_SET (POLLIN, POLLRDNORM, POLLRDBAND, POLLHUP,
+      ;; POLLERR) readable, POLLOUT_SET (POLLOUT, POLLWRNORM, POLLWRBAND, POLLERR) writable, none exceptional; an O_PATH
+      ;; descriptor in every set it is in (gcc 15.2 on Linux 7.3.9: 3 for one in all three)
+      (let [^{:tag (array 3 (slice uint64))} out (zero (array 3 (slice uint64)))
+          (values c intr) (.pollWait s d (fn [] :results [int64 bool]
+                                            (let [^int64 c 0
+                                                ^bool waitable false]
+                                              (for [k 0] (< k 3) (inc! k)
+                                                (aset out k (make (slice uint64) words)))
 
-              (.Store64 m (+ p (conv uint64 (* 8 w))) v)))))
+                                              (for [i 0] (< i n) (inc! i)
+                                                (let [w (/ i 64)
+                                                    bit (<< (conv uint64 1) (% i 64))
+                                                    r (!= (bit-and (aget (aget in 0) w) bit) 0)
+                                                    wr (!= (bit-and (aget (aget in 1) w) bit) 0)]
+                                                  (if (and (== (.getIO s i) nil) (!= (.get s i) nil)) ; O_PATH
+                                                    (for [k 0] (< k 3) (inc! k)
+                                                      (when (!= (bit-and (aget (aget in k) w) bit) 0)
+                                                        (aset (aget out k) w (bit-or (aget (aget out k) w) bit))
+                                                        (inc! c)))
 
-      (let [intr false]
-        (when (and (== cnt 0) (> d 0))
-          (let [(values _ i) (.sleep s d)]
-            (set! intr i)))
+                                                    (when (or r wr)
+                                                      (let [^uint16 ev 0]
+                                                        (when r
+                                                          (set! ev 1))
 
-      (when (> d 0)
-        (let [left (- d (time/Since start))]
-          (when (< left 0)
-            (set! left 0))
+                                                        (when wr
+                                                          (set! ev (bit-or ev 4)))
 
-          (.Store64 m tp (conv uint64 (/ left time/Second)))
-          (if tv
-            (.Store64 m (+ tp 8) (conv uint64 (/ (% left time/Second) time/Microsecond)))
-            (.Store64 m (+ tp 8) (conv uint64 (% left time/Second))))))
+                                                        (let [(values rev may) (.pollReady s i ev)]
+                                                          (when may
+                                                            (set! waitable true))
+
+                                                          (when (and r (!= (bit-and rev 0xd9) 0))
+                                                            (aset (aget out 0) w (bit-or (aget (aget out 0) w) bit))
+                                                            (inc! c))
+
+                                                          (when (and wr (!= (bit-and rev 0x30c) 0))
+                                                            (aset (aget out 1) w (bit-or (aget (aget out 1) w) bit))
+                                                            (inc! c))))))))
+
+                                              (return c waitable))))]
+        (set! cnt c)
+        (range [k p sets]
+          (when (!= p 0)
+            (for [w 0] (< w words) (inc! w)
+              (.Store64 m (+ p (conv uint64 (* 8 w))) (aget (aget out k) w)))))
+
+        (when (> d 0)
+          (let [left (- d (time/Since start))]
+            (when (< left 0)
+              (set! left 0))
+
+            (.Store64 m tp (conv uint64 (/ left time/Second)))
+            (if tv
+              (.Store64 m (+ tp 8) (conv uint64 (/ (% left time/Second) time/Microsecond)))
+              (.Store64 m (+ tp 8) (conv uint64 (% left time/Second))))))
 
         ;; RV7 (review 612 F2): a signal that interrupted the wait: EINTR (ERESTARTNOHAND: no restart after a handler)
         (when intr
@@ -1428,10 +2171,18 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
         (return (- eINVAL)))
 
       (.Unmap (.-M s) addr size)
-      (.Map (.-M s) addr size false "mmap")
+      (set! (.-shared (.Map (.-M s) addr size false "mmap")) (== (bit-and flags 1) 1))
+      (.protect s addr size prot)
       (return (conv int64 addr)))
 
-    (conv int64 (.Mmap (.-M s) addr size))))
+    (let [a (.Mmap (.-M s) addr size)]
+      (set! (.-shared (.find (.-M s) a 1)) (== (bit-and flags 1) 1)) ; MAP_SHARED, MAP_SHARED_VALIDATE (madvise)
+      (.protect s a size prot)
+      (conv int64 a))))
+
+(go/method protect "protect gives a mapping just made its protection prot when that is not read-write alone (Mem.Protect: leftovers row 53; PROT_EXEC\nkept as X for the emulators, emu-protect-1223).\n" [^{:tag (* Sys)} s ^uint64 a ^uint64 size ^uint64 prot]
+  (when (!= (bit-and prot 7) 3)
+    (.Protect (.-M s) a size prot)))
 
 
 (go/method mmapFile "mmapFile is mmap of the file open as fd (queue 550: SQLite's WAL index, its -shm file mapped MAP_SHARED), as Linux
@@ -1467,21 +2218,54 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
               (.Unmap (.-M s) a size)
               (set! a (.Place (.-M s) addr size)))
             (.MapFile (.-M s) a b (not write) "mmap")
+            (when (== (bit-and prot 7) 0) ; PROT_NONE: no access
+              (.Protect (.-M s) a size prot))
             (return (conv int64 a))))
 
         (when (!= err syscall/ENOSYS)
           (return (eno err))))
 
       ;; no host mapping: a copy of the file's bytes
-      (let [a (.mmap s addr length prot (bit-or (bit-and flags 0x10) 0x22) -1 0)]
+      (let [a (.mmap s addr length 3 (bit-or (bit-and flags 0x10) 0x22) -1 0)]
         (when (< a 0)
           (return a))
 
-        (when [(values _ err) (.ReadAt (.-f of) (.W (.-M s) (conv uint64 a) length) (conv int64 off))] (and (!= err nil) (!= err io/EOF))
+        ;; one slab: the mapping Mmap just made (W1)
+        (when [(values _ err) (.ReadAt (.-f of) (.W1 (.-M s) (conv uint64 a) length) (conv int64 off))] (and (!= err nil) (!= err io/EOF))
           (.Unmap (.-M s) (conv uint64 a) size)
           (return (eno err)))
 
+        (set! (.-Name (.find (.-M s) (conv uint64 a) 1)) "copy") ; no anonymous mapping for madvise (advise)
+        (.protect s (conv uint64 a) size prot)
         a))))
+
+
+(go/var ^{:tag uint64 :doc "hostPage is the size of the host's pages.\n"} hostPage (conv uint64 (os/Getpagesize)))
+
+(go/method madvise "madvise is madvise(2) with Linux's checks (EINVAL for an advice it does not know, an address inside a page, a length that
+wraps; ENOMEM for a range with a hole, once the rest is done). MADV_DONTNEED: private anonymous pages (mmap's, the heap's, the
+stack's) read as zeros afterwards, a shared anonymous mapping keeps its bytes, a file's mapping is the host's to answer (the file's
+bytes again for a private one). EOPNOTSUPP, which Linux never answers here, for what crt cannot do: the program's static data (its
+first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices. The others are hints, which change no byte
+(crt-silent-1223: every call answered 0 and kept the bytes).
+" ^int64 [^{:tag (* Sys)} s ^uint64 a ^uint64 length ^int advice]
+  (let [drop false]
+    (switch advice
+      (case [0 1 2 3 8 10 11 12 13 14 15 16 17 18 19 20 21 22 23 25])
+      (case [4 24] ; MADV_DONTNEED, MADV_DONTNEED_LOCKED
+        (set! drop true))
+      (case [9 100 101 102 103] ; MADV_REMOVE, MADV_HWPOISON, MADV_SOFT_OFFLINE, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE
+        (return (- eOPNOTSUPP)))
+      (default
+        (return (- eINVAL))))
+
+    (when (or (!= (% a PageSize) 0) (> length (- (bit-not (conv uint64 0)) PageSize)) (< (+ a (pageUp length)) a))
+      (return (- eINVAL)))
+
+    (.advise (.-M s) a (+ a (pageUp length)) drop)))
+
+
+(go/const ^{:tag uint64 :val 140737488355328 :doc "userTop is the end of x86-64's user address space (47 bits, Linux's TASK_SIZE rounded up).\n"} userTop 0x800000000000)
 
 
 ^{:go/end 897} (go/method mremap ^int64 [^{:tag (* Sys)} s ^uint64 old ^uint64 oldsz ^uint64 newsz ^int flags]
@@ -1489,6 +2273,12 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
     (return (- eINVAL)))
 
   (set! (values oldsz newsz) (values (pageUp oldsz) (pageUp newsz)))
+  ;; the lengths' edges, as Linux's raw mremap answers them (main's mremap-raw.c, Linux 7.3.9): a length that rounds to 0 (an old
+  ;; one of 0: only a shared mapping's, which crt has not) or past the user address space (x86-64's 47 bits), EINVAL, nothing
+  ;; unmapped (the review of 2dc6514e3e: old + oldsz wrapped)
+  (when (or (== newsz 0) (== oldsz 0) (> newsz userTop) (> oldsz userTop) (> (+ old oldsz) userTop))
+    (return (- eINVAL)))
+
   (when (<= newsz oldsz)
     (when (< newsz oldsz)
       (.Unmap (.-M s) (+ old newsz) (- oldsz newsz)))
@@ -1498,24 +2288,100 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
   (when (== (bit-and flags 1) 0) ; no MREMAP_MAYMOVE: growing in place is not offered
     (return (- eNOMEM)))
 
-  (.R (.-M s) old oldsz) ; faults (EFAULT) if the old range is not mapped
-  (let [a (.Mmap (.-M s) 0 newsz)]
-    (.Move (.-M s) a old oldsz)
-    (.Unmap (.-M s) old oldsz)
-    (conv int64 a)))
+  ;; the old range one protection (Linux: one mapping, else EFAULT); its bytes, its protection moved with them (the review of
+  ;; ccdadab15a, M1: crt grew a PROT_READ mapping read-write and failed a PROT_NONE one with EFAULT)
+  (let [m (.-M s)
+        f (.Slab m old)
+        e (+ old oldsz)
+        ^uint64 p old]
+    (when (== f nil)
+      (return (- eFAULT)))
+
+    (while (< p e)
+      (let [b (.Slab m p)]
+        (when (or (== b nil) (!= (.-RO b) (.-RO f)) (!= (.-NA b) (.-NA f)))
+          (return (- eFAULT)))
+
+        (set! p (.End b))))
+
+    (let [a (.Mmap m 0 newsz)
+          ^uint64 prot 3
+          g (.find m (conv uint64 a) 1)]
+      (set! (.-shared g) (.-shared f)) ; madvise's MADV_DONTNEED answers for the bytes as for the old ones (advise)
+      (when [h (.-host f)] (and (!= h nil) (.-file h))
+        (set! (.-Name g) "copy"))
+      (set! p old)
+      (while (< p e)
+        (let [b (.Slab m p)
+              q (min (.End b) e)]
+          (.Put m (+ a (- p old)) (subslice (.-B b) (- p (.-Base b)) (- q (.-Base b))))
+          (set! p q)))
+
+      (.Unmap m old oldsz)
+      (cond
+        (.-NA f) (set! prot 0)
+        (.-RO f) (set! prot 1))
+      (when (and (.-X f) (not (.-NA f)))
+        (set! prot bit-or 4))
+      (when (!= prot 3)
+        (.Protect m a newsz prot))
+
+      (conv int64 a))))
 
 
-^{:go/end 910} (go/method rlimit ^int64 [^{:tag (* Sys)} s ^uint64 res ^uint64 ptr]
-  (when (>= res 16)
-    (return (- eINVAL)))
+(go/method prlimit "prlimit is prlimit64(2), and getrlimit and setrlimit with it: the limit at new (0: none) set, the one before it stored at old
+(0: nowhere), in Linux's order (EFAULT, ESRCH, EINVAL for a resource past the last and for a soft limit above the hard one, EPERM
+for a hard limit above the one it has, as for one without CAP_SYS_RESOURCE). crt
+keeps what it can and shows it again: RLIMIT_NOFILE, which binds the descriptors (alloc), and the limits that bind nothing a crt
+program does (a core file's size, the locked memory's, which root passes; the stack's from crt's own size up, which a program
+raises before a deep recursion: crt's bound of calls stays what ends it). A soft limit crt would not enforce (the processor time,
+a file's size, the data's, a stack below crt's, the address space's) is EOPNOTSUPP unless it is the one it has, and so are a child's
+limits; a child does not get the program's (crt-silent-1223: every call answered 0, the new limit dropped).
+" ^int64 [^{:tag (* Sys)} s ^int pid ^uint64 res ^uint64 new ^uint64 old]
+  (let [m (.-M s)
+        ^uint64 cur 0
+        ^uint64 most 0]
+    (when (!= new 0)
+      (set! (values cur most) (values (.Load64 m new) (.Load64 m (+ new 8)))))
 
-  ^{:go/breaks [5]} (let [cur (bit-not (conv uint64 0))]
-    (when (== res 3) ; RLIMIT_STACK
-      (set! cur StackSize))
+    (when (and (!= pid 0) (!= pid sysPid) (not (.IsThread s pid)))
+      (when (!= (aget (.-procs s) pid) nil)
+        (return (- eOPNOTSUPP)))
+      (return (- eSRCH)))
 
-    (.Store64 (.-M s) ptr cur)
-    (.Store64 (.-M s) (+ ptr 8) (bit-not (conv uint64 0)))
-    0))
+    (when (or (>= res 16) (> cur most))
+      (return (- eINVAL)))
+
+    (let [l (addr (aget (.-rlims s) res))
+          was (deref l)]
+      (when (!= new 0)
+        (when (> most (aget was 1))
+          (return (- ePERM)))
+
+        (when (and (!= cur (aget was 0)) (not (and (== res rlimitStack) (>= cur StackSize))))
+          (switch res
+            (case [0 1 2 rlimitStack 9] ; RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_AS
+              (return (- eOPNOTSUPP)))))
+        (aset @l 0 cur)
+        (aset @l 1 most))
+
+      (when (!= old 0)
+        (.Store64 m old (aget was 0))
+        (.Store64 m (+ old 8) (aget was 1)))
+      0)))
+
+(go/const "The resources crt gives a meaning (asm-generic/resource.h).\n"
+  [^{:val 3} rlimitStack 3]
+  [^{:val 7} rlimitNofile 7])
+
+(go/method room "room is whether RLIMIT_NOFILE leaves a descriptor free.\n" ^bool [^{:tag (* Sys)} s]
+  (let [fd 0]
+    (while (!= (aget (.-fds s) fd) nil)
+      (inc! fd))
+    (.fdRoom s fd)))
+
+(go/method fdRoom "fdRoom is whether the descriptor fd is below RLIMIT_NOFILE's soft limit.\n" ^bool [^{:tag (* Sys)} s ^int fd]
+  (< (conv uint64 fd) (aget (aget (.-rlims s) rlimitNofile) 0)))
 
 
 ^{:go/end 922} (go/method rename ^int64 [^{:tag (* Sys)} s ^int od ^uint64 op ^int nd ^uint64 np]
@@ -1716,11 +2582,414 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
       (when (!= err nil)
         (return (eno err)))
 
-      (copy (.W (.-M s) buf (conv uint64 k)) (subslice tmp _ k))
+      (.Put (.-M s) buf (subslice tmp _ k))
       (conv int64 k))))
 
 
 ;; Signals.
+
+(go/type sigCall "sigCall is a system call in progress for signals' sake (SyscallSig): whether the thread is in one, whether a handler
+ran during it and whether one that ran lacks SA_RESTART.
+" (struct ^bool in ^bool ran ^bool norestart))
+
+(go/const "SA_RESTART (asm-generic/signal-defs.h): a call a handler interrupted is made again.\n"
+  [^{:val 268435456} saRestart 0x10000000])
+
+(go/method SyscallSig "SyscallSig is Syscall for a machine whose handlers crt runs (ci): the signals pending for the thread that it does not
+block are delivered at the call's end, as Linux's exit_to_user_mode delivers them, and a call that answers -ERESTARTSYS (a wait a
+signal interrupted: Interrupt) is then made again when no handler ran or every one that ran has SA_RESTART, else answers -EINTR,
+as handle_signal does with ERESTARTSYS (leftovers-1223 row 3). A thread's interrupt mark is dropped at a call's start when no
+signal it does not block is pending for it: one delivered already interrupts nothing.
+" ^int64 [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6]
+  (while true
+    (let [(values r c) (.syscallIn s n a1 a2 a3 a4 a5 a6)]
+      (when (== r (- eRestartNoHand)) ; pause: EINTR once a handler ran, else made again
+        (if (.-ran c)
+          (return (- eINTR))
+          (continue)))
+      (when (!= r (- ERestartSys))
+        (return r))
+      (when (and (.-ran c) (.-norestart c))
+        (return (- eINTR)))))
+  0)
+
+
+(go/method syscallIn "syscallIn is one try of SyscallSig's: the call made with the thread's call state in (its old one back, a panic's
+too: exit, a longjmp out of a handler), the pending signals delivered at its end, and that state.
+" [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [int64 sigCall]
+  (let [t (.curTask s)
+        at (addr (.-call s))]
+    (when (!= t nil)
+      (set! at (addr (.-call t)))
+      (when (== (bit-and-not (bit-or (.-pending s) (.-sigpend t)) (.-mask s)) 0)
+        (set! (.-Intr t) false)))
+    (let [old @at]
+      (set! @at (lit sigCall :in true))
+      (defer ((fn [] (set! @at old))))
+      (let [r (.Syscall s n a1 a2 a3 a4 a5 a6)]
+        (.look s)
+        (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+          (.deliverPending s))
+        (when (!= t nil)
+          (set! (.-Intr t) false))
+        (return r @at)))))
+
+
+(go/method handled "handled notes that the handler of sig ran during the running thread's system call (SyscallSig), and whether its
+action has SA_RESTART.
+" [^{:tag (* Sys)} s ^int sig]
+  (let [c (addr (.-call s))]
+    (when [t (.curTask s)] (!= t nil)
+      (set! c (addr (.-call t))))
+    (when (.-in c)
+      (set! (.-ran c) true)
+      (when (== (bit-and (aget (aget (.-actions s) sig) 1) saRestart) 0)
+        (set! (.-norestart c) true)))))
+
+
+(go/type altStack "altStack is a thread's alternate signal stack (sigaltstack): its base and size (0: none, SS_DISABLE's, a new thread's as
+Linux's clone with CLONE_VM gives it), and the handlers running on it.
+" (struct ^uint64 sp ^uint64 size ^int depth))
+
+(go/const "SA_ONSTACK (asm-generic/signal-defs.h): the handler runs on the thread's alternate signal stack.\n"
+  [^{:val 134217728} saOnstack 0x08000000])
+
+(go/method altOf "altOf is the running thread's alternate signal stack.\n" ^{:tag (* altStack)} [^{:tag (* Sys)} s]
+  (when [t (.curTask s)] (!= t nil)
+    (return (addr (.-alt t))))
+  (addr (.-alt s)))
+
+(go/method sigaltstack "sigaltstack is sigaltstack(2) as Linux's do_sigaltstack answers it: the old stack_t (ss_sp, ss_flags SS_DISABLE or
+SS_ONSTACK, ss_size) written when the call succeeds; EPERM while a handler runs on the stack, EINVAL for a mode other than 0,
+SS_ONSTACK or SS_DISABLE (SS_AUTODISARM aside), ENOMEM below MINSIGSTKSZ (2048). Before crt-signals-1223 it answered 0 and kept
+nothing, ci's handlers all on the main thread's stack.
+" ^int64 [^{:tag (* Sys)} s ^uint64 ss ^uint64 old]
+  (let [a (.altOf s)
+        m (.-M s)
+        osp (.-sp a)
+        osize (.-size a)
+        ^uint32 ofl 0]
+    (cond
+      (> (.-depth a) 0) (set! ofl 1)
+      (== (.-size a) 0) (set! ofl 2))
+    (when (!= ss 0)
+      (let [sp (.Load64 m ss)
+            fl (bit-and-not (.Load32 m (+ ss 8)) 0x80000000)
+            size (.Load64 m (+ ss 16))]
+        (when (> (.-depth a) 0)
+          (return (- ePERM)))
+        (when (and (!= fl 0) (!= fl 1) (!= fl 2))
+          (return (- eINVAL)))
+        (if (== fl 2)
+          (do
+            (set! (.-sp a) 0)
+            (set! (.-size a) 0))
+          (do
+            (when (< size 2048)
+              (return (- eNOMEM)))
+            (set! (.-sp a) sp)
+            (set! (.-size a) size)))))
+    (when (!= old 0)
+      (.Store64 m old osp)
+      (.Store64 m (+ old 8) (conv uint64 ofl))
+      (.Store64 m (+ old 16) osize))
+    (return 0)))
+
+(go/method AltEnter "AltEnter is the alternate signal stack a handler of sig runs on (ci's Handler): its base and size when the action has
+SA_ONSTACK and the running thread has a stack it is not on already, counted as in use until AltLeave; else 0, 0.
+" [^{:tag (* Sys)} s ^int sig] :results [uint64 uint64]
+  (let [a (.altOf s)]
+    (when (or (< sig 1) (> sig 64) (== (bit-and (aget (aget (.-actions s) sig) 1) saOnstack) 0) (== (.-size a) 0) (> (.-depth a) 0))
+      (return 0 0))
+    (inc! (.-depth a))
+    (return (.-sp a) (.-size a))))
+
+(go/method AltLeave "AltLeave ends a handler's use of the alternate signal stack AltEnter gave.\n" [^{:tag (* Sys)} s]
+  (let [a (.altOf s)]
+    (when (> (.-depth a) 0)
+      (dec! (.-depth a)))))
+
+
+(go/const "ERESTARTNOHAND (include/linux/errno.h): pause's interrupted wait, EINTR once a handler ran, else made again.\n"
+  [^{:val 514} eRestartNoHand 514])
+
+(go/method hostWake "hostWake is Wake, crt's own when no machine gave one, for something of the host's that raises a signal between two system
+calls (ITIMER_REAL, a child's end): ci then watches (Watch).
+" ^{:tag (chan bool)} [^{:tag (* Sys)} s]
+  (set! (.-Watch s) true)
+  (when (== (.-Wake s) nil)
+    (set! (.-Wake s) (make (chan bool) 1))
+    (set! (.-ownWake s) true))
+  (.-Wake s))
+
+(go/method look "look looks for what the host raised since the last look, with the baton: ITIMER_REAL's expiry (fireTimer) and the children's
+ends (childSignals); true when the running thread takes a signal of it. A vfork child looks for nothing: they are its parent's.
+" ^bool [^{:tag (* Sys)} s]
+  (when (.-inChild s)
+    (return false))
+  (let [took false]
+    (when (!= (.-itGen s) 0)
+      (set! took (.fireTimer s)))
+    (when (and (!= (.Load (.-nended s)) 0) (.childSignals s))
+      (set! took true))
+    took))
+
+(go/method armReal "armReal arms ITIMER_REAL to expire after d (0 or less: disarmed), reloaded by interval: a host timer whose AfterFunc
+stores the arm's count in itFired and pokes Wake (crt's own when no machine gave one); the next look (fireTimer) raises SIGALRM.
+" [^{:tag (* Sys)} s ^time/Duration d ^time/Duration interval]
+  (when (!= (.-itTimer s) nil)
+    (.Stop (.-itTimer s))
+    (set! (.-itTimer s) nil))
+  (inc! (.-itGen s))
+  (when (<= d 0)
+    (let [^time/Time never (zero time/Time)]
+      (set! (.-itEnd s) never))
+    (set! (.-itInterval s) 0)
+    (return))
+  (let [w (.hostWake s)
+        g (.-itGen s)
+        f (addr (.-itFired s))]
+    (set! (.-itEnd s) (.Add (time/Now) d))
+    (set! (.-itInterval s) interval)
+    (set! (.-itTimer s) (time/AfterFunc d (fn []
+                                            (.Store f g)
+                                            (select
+                                              (case (>! w true))
+                                              (default)))))))
+
+(go/method fireTimer "fireTimer looks for ITIMER_REAL's expiry (with the baton, at each look: a system call's end, Tick, the scheduler's
+due, a wait's Wake): when its timer fired, the timer reloaded by its interval past now (hrtimer_forward) or disarmed, and SIGALRM
+posted to the process (post); true when the running thread takes it.
+" ^bool [^{:tag (* Sys)} s]
+  (let [g (.-itGen s)]
+    (when (or (== g 0) (!= (.Load (.-itFired s)) g))
+      (return false))
+    (.CompareAndSwap (.-itFired s) g 0)
+    (when (.-ownWake s)
+      (select
+        (case (<! (.-Wake s)))
+        (default)))
+    (if (> (.-itInterval s) 0)
+      (let [now (time/Now)
+            iv (.-itInterval s)
+            next (.Add (.-itEnd s) iv)]
+        (when (not (.After next now))
+          (set! next (.Add next (* (+ (/ (.Sub now next) iv) 1) iv))))
+        (.armReal s (.Sub next now) iv))
+      (let [^time/Time never (zero time/Time)]
+        (set! (.-itEnd s) never)
+        (set! (.-itTimer s) nil)))
+    (return (.post s SIGALRM 0x80))))
+
+(go/method post "post makes sig pending in the process (ITIMER_REAL's SIGALRM, a child's SIGCHLD; code its si_code) as
+Linux's complete_signal chooses its thread: the running
+one when it does not block sig, else another that does not, whose wait is interrupted (Interrupt); true when the running thread
+takes it. A signal ignored and not blocked is dropped (ignoredFor).
+" ^bool [^{:tag (* Sys)} s ^int sig ^int32 code]
+  (let [bit (<< (conv uint64 1) (- sig 1))]
+    (when (.ignoredFor s (.curTask s) sig)
+      (return false))
+    (.enqueue s (addr (.-pending s)) (addr (.-sigcode s)) (addr (.-sigents s)) (lit sigEnt :sig sig :code code) false)
+    (when (== (bit-and (.-mask s) bit) 0)
+      (when [t (.curTask s)] (!= t nil)
+        (.Interrupt s t))
+      (return true))
+    (when [t (.takerOf s bit)] (!= t nil)
+      (.Interrupt s t))
+    (return false)))
+
+(go/method Tick "Tick is ci's look at the end of a preemption budget (calls, and back edges of loops without a call, while Watch): a fired
+ITIMER_REAL raised, the pending signals the thread does not block delivered (outside a system call), then the other threads run.
+A handler's panic (exit, longjmp) goes on unwinding as itself (deliver's passthru unwrapped, as Syscall does).
+" [^{:tag (* Sys)} s]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (when [(values v ok) (assert passthru r)] ok
+                (panic (.-v v)))
+              (panic r)))))
+  (.look s)
+  (when (and (not (.InCall s)) (!= (bit-and-not (.pendingHere s) (.-mask s)) 0))
+    (.deliverPending s)
+    (when [t (.curTask s)] (!= t nil)
+      (set! (.-Intr t) false)))
+  (.Yield s))
+
+(go/method realLeft "realLeft is ITIMER_REAL's time left (0 disarmed; 1 µs at least while armed, as Linux's itimer_get_remtime).\n" ^time/Duration [^{:tag (* Sys)} s]
+  (when (.IsZero (.-itEnd s))
+    (return 0))
+  (let [r (time/Until (.-itEnd s))]
+    (when (< r time/Microsecond)
+      (set! r time/Microsecond))
+    (return r)))
+
+(go/method putTimeval "putTimeval writes d as a timeval (seconds, microseconds) at a.\n" [^{:tag (* Sys)} s ^uint64 a ^time/Duration d]
+  (.Store64 (.-M s) a (conv uint64 (/ d time/Second)))
+  (.Store64 (.-M s) (+ a 8) (conv uint64 (/ (% d time/Second) time/Microsecond))))
+
+(go/method alarm "alarm is alarm(2) (musl calls setitimer; a program's own syscall reaches it): ITIMER_REAL armed for secs (0 disarms),
+the seconds the old one had left, rounded as Linux's alarm_setitimer (up from a half second, and 1 for less than one).
+" ^int64 [^{:tag (* Sys)} s ^uint32 secs]
+  (let [rem (.realLeft s)
+        sec (/ rem time/Second)
+        usec (/ (% rem time/Second) time/Microsecond)]
+    (.armReal s (* (conv time/Duration secs) time/Second) 0)
+    (when (or (and (== sec 0) (> usec 0)) (>= usec 500000))
+      (inc! sec))
+    (return (conv int64 sec))))
+
+(go/method itimerWhich "itimerWhich is a setitimer's or getitimer's which: 0 for ITIMER_REAL, -ENOSYS for ITIMER_VIRTUAL and ITIMER_PROF
+(crt counts no process time: a named limit), else -EINVAL.
+" ^int64 [^{:tag (* Sys)} s ^int32 which]
+  (when (== which 0)
+    (return 0))
+  (when (or (== which 1) (== which 2))
+    (return (- eNOSYS)))
+  (return (- eINVAL)))
+
+(go/method setitimer "setitimer is setitimer(2) for ITIMER_REAL: the new itimerval (interval, then value; NULL disarms, as Linux's) checked
+as timeval_valid (EINVAL), armed, and the old one written (its value the time left) when the call succeeds.
+" ^int64 [^{:tag (* Sys)} s ^int32 which ^uint64 nv ^uint64 ov]
+  (when [e (.itimerWhich s which)] (!= e 0)
+    (return e))
+  (let [m (.-M s)
+        ^time/Duration iv 0
+        ^time/Duration v 0]
+    (when (!= nv 0)
+      (let [isec (conv int64 (.Load64 m nv))
+            iusec (conv int64 (.Load64 m (+ nv 8)))
+            vsec (conv int64 (.Load64 m (+ nv 16)))
+            vusec (conv int64 (.Load64 m (+ nv 24)))]
+        (when (or (< isec 0) (< iusec 0) (>= iusec 1000000) (< vsec 0) (< vusec 0) (>= vusec 1000000))
+          (return (- eINVAL)))
+        (set! iv (+ (* (conv time/Duration isec) time/Second) (* (conv time/Duration iusec) time/Microsecond)))
+        (set! v (+ (* (conv time/Duration vsec) time/Second) (* (conv time/Duration vusec) time/Microsecond)))))
+    (let [oldv (.realLeft s)
+          oldi (.-itInterval s)]
+      (.armReal s v iv)
+      (when (!= ov 0)
+        (.putTimeval s ov oldi)
+        (.putTimeval s (+ ov 16) oldv))
+      (return 0))))
+
+(go/method getitimer "getitimer is getitimer(2) for ITIMER_REAL: its interval and the time left.\n" ^int64 [^{:tag (* Sys)} s ^int32 which ^uint64 cur]
+  (when [e (.itimerWhich s which)] (!= e 0)
+    (return e))
+  (.putTimeval s cur (.-itInterval s))
+  (.putTimeval s (+ cur 16) (.realLeft s))
+  (return 0))
+
+(go/method waitRound "waitRound is one turn of a wait for a signal (pause, sigsuspend, sigtimedwait; to deadline when timed): with several threads
+the thread blocks until Interrupt or its deadline; with one, a real wait to the deadline or ITIMER_REAL's expiry (a child alive:
+10 ms at most). A wait nothing can end is the deadlock fault (SIGABRT, 134): one thread, no deadline, no timer armed, no child;
+several, the scheduler's.
+" [^{:tag (* Sys)} s ^bool timed ^time/Time deadline]
+  (if (.threaded s)
+    (let [cur (.-Cur (.-Sched s))]
+      (.interrupted s)
+      (set! (.-timed cur) timed)
+      (set! (.-deadline cur) deadline)
+      (set! (.-woken cur) false)
+      (.block s)
+      (set! (.-timed cur) false)
+      (.interrupted s))
+    (let [armed (not (.IsZero (.-itEnd s)))
+          ^time/Duration d (* 10 time/Millisecond)]
+      (when (and (not timed) (not armed) (== (len (.-procs s)) 0))
+        (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)"))))
+      (when timed
+        (set! d (time/Until deadline)))
+      (when (and armed (or (not timed) (.Before (.-itEnd s) deadline)))
+        (set! d (time/Until (.-itEnd s))))
+      (when (< d (* 20 time/Microsecond))
+        (set! d (* 20 time/Microsecond)))
+      (.nap s d))))
+
+(go/method pause "pause is pause(2): the thread waits for a signal it does not block (-ERESTARTNOHAND: EINTR once its handler ran, SyscallSig).
+A child's end ends it (SIGCHLD, look); a child's kill of its parent, which crt never sees, does not (a named limit; waitRound).
+" ^int64 [^{:tag (* Sys)} s]
+  (let [^time/Time never (zero time/Time)]
+    (while true
+      (.look s)
+      (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+        (return (- eRestartNoHand)))
+      (.waitRound s false never)))
+  0)
+
+(go/method sigsuspend "sigsuspend is rt_sigsuspend(2): the thread's mask the one given (SIGKILL and SIGSTOP never blocked) until a signal it
+does not block comes, delivered under it, then the old mask back (Linux restores it at the handler's return; crt, whose handlers
+run within the call, once they ran): -ERESTARTNOHAND, EINTR (SyscallSig). EINVAL for a size other than 8.
+" ^int64 [^{:tag (* Sys)} s ^uint64 setp ^uint64 size]
+  (when (!= size 8)
+    (return (- eINVAL)))
+  (let [old (.-mask s)
+        ^time/Time never (zero time/Time)]
+    (set! (.-mask s) (bit-and-not (.Load64 (.-M s) setp) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
+    (while true
+      (.look s)
+      (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+        (.deliverPending s)
+        (set! (.-mask s) old)
+        (return (- eRestartNoHand)))
+      (.waitRound s false never)))
+  0)
+
+(go/method dequeue "dequeue takes the signal of set pending for the running thread that Linux's dequeue_signal does (takeNext), its siginfo written at info when not 0 (128 bytes: si_signo, si_code, and for kill's and tkill's si_pid and
+si_uid); 0 when none is.
+" ^int [^{:tag (* Sys)} s ^uint64 set ^uint64 info]
+  (let [(values sig code vs) (.takeNext s set)]
+    (when (and (> sig 0) (!= info 0))
+      (let [m (.-M s)]
+        (.Put m info (make (slice byte) 128))
+        (.Store32 m info (conv uint32 sig))
+        (.Store32 m (+ info 8) (conv uint32 code))
+        (range [i v vs]
+          (.Store64 m (+ info 16 (conv uint64 (* 8 i))) v))))
+    (return sig)))
+
+(go/method sigtimedwait "sigtimedwait is rt_sigtimedwait(2) (sigwait, sigwaitinfo, sigtimedwait): the lowest signal of the set pending taken
+(dequeue), else a wait with the set unblocked for it (the mask counts as mask &^ set, so a signal of the set comes to this thread),
+to the timeout (EAGAIN; a timeout of 0 looks once); a signal outside the set that the thread does not block ends it, EINTR, its
+handler run at the call's end. EINVAL for a size other than 8 or a bad timespec. SIGKILL and SIGSTOP are never taken.
+" ^int64 [^{:tag (* Sys)} s ^uint64 setp ^uint64 info ^uint64 tsp ^uint64 size]
+  (when (!= size 8)
+    (return (- eINVAL)))
+  (let [m (.-M s)
+        set (bit-and-not (.Load64 m setp) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1))))
+        timed (!= tsp 0)
+        ^time/Time deadline (zero time/Time)
+        old (.-mask s)
+        ws (addr (.-realBlocked s))]
+    (when [t (.curTask s)] (!= t nil)
+      (set! ws (addr (.-realBlocked t))))
+    (set! @ws old)
+    (defer ((fn [] (set! @ws 0))))
+    (when timed
+      (let [(values d e) (readTimespec m tsp)]
+        (when (!= e 0)
+          (return e))
+        (set! deadline (.Add (time/Now) d))))
+    (while true
+      (.look s)
+      (when [sig (.dequeue s set info)] (> sig 0)
+        (set! (.-mask s) old)
+        (return (conv int64 sig)))
+      (when (!= (bit-and-not (.pendingHere s) (bit-or old set)) 0)
+        (set! (.-mask s) old)
+        (return (- eINTR)))
+      (when (and timed (not (.Before (time/Now) deadline)))
+        (set! (.-mask s) old)
+        (return (- eAGAIN)))
+      (set! (.-mask s) (bit-and-not old set))
+      (.waitRound s timed deadline)
+      (set! (.-mask s) old)))
+  0)
+
+
+(go/method InCall "InCall is whether the running thread is in a system call SyscallSig made (its signals wait for the call's end).\n" ^bool [^{:tag (* Sys)} s]
+  (when [t (.curTask s)] (!= t nil)
+    (return (.-in (.-call t))))
+  (.-in (.-call s)))
+
 
 ^{:go/breaks [[7 962]] :go/end 963} (go/method sigaction ^int64 [^{:tag (* Sys)} s ^int sig ^uint64 act ^uint64 old]
   (when (or (< sig 1) (> sig 64))
@@ -1730,18 +2999,72 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
     (return (- eINVAL)))
 
   (when (!= old 0)
-    (let [b (.W (.-M s) old 32)]
+    (let [b (make (slice byte) 32)]
       (range [i v (aget (.-actions s) sig)]
-        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) v))))
+        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) v))
+      (.Put (.-M s) old b)))
 
 
   (when (!= act 0)
     (let [b (.R (.-M s) act 32)]
       (range [i (aget (.-actions s) sig)]
-        (aset (aget (.-actions s) sig) i (.Uint64 binary/LittleEndian (subslice b (* 8 i)))))))
+        (aset (aget (.-actions s) sig) i (.Uint64 binary/LittleEndian (subslice b (* 8 i))))))
+    ;; an action that ignores it discards the signal pending, the process's and every thread's (Linux's do_sigaction, the reading's O2)
+    (let [h (aget (aget (.-actions s) sig) 0)]
+      (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
+        (.discard s (<< (conv uint64 1) (- sig 1))))))
 
 
   0)
+
+
+(go/method waitMask "waitMask installs v as the signal mask for a wait (ppoll's and pselect6's sigmask, as sigprocmask's SIG_SETMASK, a pending
+signal it unblocks delivered): the mask it replaced, and whether a signal was delivered (the wait then -EINTR at once).
+" [^{:tag (* Sys)} s ^uint64 v] :results [uint64 bool]
+  (let [old (.-mask s)
+      pend (.pendingHere s)]
+    (.restoreMask s v)
+    (return old (!= (.pendingHere s) pend))))
+
+
+(go/method curTask "curTask is the running thread's task, nil before the first clone.
+" ^{:tag (* Task)} [^{:tag (* Sys)} s]
+  (when (== (.-Sched s) nil)
+    (return nil))
+  (.-Cur (.-Sched s)))
+
+
+(go/method pendingHere "pendingHere is the signals pending for the running thread: the process's and its own (rt_sigpending).
+" ^uint64 [^{:tag (* Sys)} s]
+  (when [t (.curTask s)] (!= t nil)
+    (return (bit-or (.-pending s) (.-sigpend t))))
+
+  (bit-or (.-pending s) (.-ownpend s)))
+
+
+(go/method deliverPending "deliverPending delivers the pending signals the running thread does not block, in the order Linux's get_signal
+takes them (takeNext), the mask read again for each: a frame set up blocks its action's.
+" [^{:tag (* Sys)} s]
+  (while true
+    (let [(values sig code info) (.takeNext s (bit-not (.-mask s)))]
+      (when (== sig 0)
+        (return))
+      (.deliver s sig code info))))
+
+
+(go/method ownQ "ownQ is t's own queue (nil: the running thread's), its pending set, their si_codes and its entries: Task.sigpend, Task.sigcode
+and Task.sigents, the main thread's Sys.ownpend, Sys.owncode and Sys.ownents before the first clone.
+" [^{:tag (* Sys)} s ^{:tag (* Task)} t] :results [(* uint64) (* (array 65 int32)) (* (slice sigEnt))]
+  (when (== t nil)
+    (set! t (.curTask s)))
+  (when (!= t nil)
+    (return (addr (.-sigpend t)) (addr (.-sigcode t)) (addr (.-sigents t))))
+  (return (addr (.-ownpend s)) (addr (.-owncode s)) (addr (.-ownents s))))
+
+
+(go/method restoreMask "restoreMask makes v the signal mask (SIGKILL and SIGSTOP never blocked), the pending signals it unblocks delivered.\n" [^{:tag (* Sys)} s ^uint64 v]
+  (set! (.-mask s) (bit-and-not v (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
+  (.deliverPending s))
 
 
 ^{:go/end 993} (go/method sigprocmask ^int64 [^{:tag (* Sys)} s ^int how ^uint64 set ^uint64 old]
@@ -1764,66 +3087,202 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
 
     (set! (.-mask s) bit-and-not (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1))))
     ;; signals that were pending and are no longer blocked are delivered now
-    (for [sig 1] (<= sig 64) (inc! sig)
-      (let [bit (<< (conv uint64 1) (- sig 1))]
-        (when (and (!= (bit-and (.-pending s) bit) 0) (== (bit-and (.-mask s) bit) 0))
-          (set! (.-pending s) bit-and-not bit)
-          (.deliver s sig))))
+    (.deliverPending s)
 
 
     0))
 
 
 
-^{:go/end 1014} (go/method raise "raise generates sig for the program itself (kill, tkill, tgkill).\n" ^int64 [^{:tag (* Sys)} s ^int sig]
+(go/method ignoredFor "ignoredFor is whether sig is discarded when generated for t (nil: the running thread): its action SIG_IGN or a
+default one that ignores it, and t neither blocks it nor blocked it before a sigtimedwait it is in (Linux's sig_ignored, blocked and
+real_blocked: \"Blocked signals are never ignored, since the signal handler may change by the time it is unblocked\"; the reading of
+crt-signals-1223, F4 and waitset-unblocked.c: the set waited for does not count).
+" ^bool [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig]
+  (let [h (aget (aget (.-actions s) sig) 0)
+        bit (<< (conv uint64 1) (- sig 1))
+        blocked (bit-or (.-mask s) (.-realBlocked s))]
+    (when (not (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig))))
+      (return false))
+    (when (!= t nil)
+      (set! blocked (bit-or (.maskOf s t) (.-realBlocked t))))
+    (return (== (bit-and blocked bit) 0))))
+
+
+(go/method raise "raise generates sig for the program itself (kill).\n" ^int64 [^{:tag (* Sys)} s ^int sig]
+  (return (.raiseInfo s sig 0 nil)))
+
+
+^{:go/end 1014} (go/method raiseInfo "raiseInfo generates sig for the program itself with the si_code code and the siginfo info from byte 16 on (rt_sigqueueinfo's;
+nil: sender's).
+" ^int64 [^{:tag (* Sys)} s ^int sig ^int32 code ^{:tag (* (array 4 uint64))} info]
   (when (or (< sig 0) (> sig 64))
     (return (- eINVAL)))
 
   (when (== sig 0)
     (return 0))
 
-  ^{:go/breaks [5]} (let [bit (<< (conv uint64 1) (- sig 1))
-      ^{:line 1004} h (aget (aget (.-actions s) sig) 0)]
-    (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
-      (return 0)) ; discarded, blocked or not
+  (let [bit (<< (conv uint64 1) (- sig 1))
+        ^sigEnt ent (zero sigEnt)
+        ^int64 e 0]
+    (when (.ignoredFor s (.curTask s) sig)
+      (return 0)) ; discarded: ignored and not blocked
 
-    (when (and (!= (bit-and (.-mask s) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
-      (set! (.-pending s) bit-or bit)
+    (when (and (< sig sigRTMin) (!= (bit-and (.-pending s) bit) 0)) ; pending already: one is kept (legacy_queue)
       (return 0))
 
-    (.deliver s sig)
+    (set! (values ent e) (.admit s sig code info))
+    (when (!= e 0)
+      (return e))
+
+    (when (and (!= (bit-and (.-mask s) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
+      ;; pending in the process's queue whoever takes it: another thread that does not block it at its next turn (F5), its wait
+      ;; interrupted (Linux's complete_signal wakes it and leaves the signal in shared_pending, so a tkill pending in the thread's
+      ;; own queue stays a second signal, and a thread that unblocks it, or a sigtimedwait, may take it instead: twoq-threads-run)
+      (.enqueue s (addr (.-pending s)) (addr (.-sigcode s)) (addr (.-sigents s)) ent (!= info nil))
+      (let [t (.takerOf s bit)]
+        (when (and (!= t nil) (!= (.-Handler s) nil))
+          (.Interrupt s t)))
+      (return 0))
+
+    (.deliver s sig (.-code ent) (.-info ent))
     0))
 
 
-(go/method SyncSignal "SyncSignal delivers the synchronous signal sig (a fault the machine raised) to the handler the\nprogram installed, as the kernel's force_sig does: not when the action is SIG_DFL or SIG_IGN\n(the fault then ends the run), nor when sig is blocked or its handler is already running (the\nkernel kills the process); a handler's panic (exit, longjmp) goes on unwinding from the fault.\n" [^{:tag (* Sys)} s ^int sig]
+(go/method raiseTask "raiseTask generates sig for the thread t (tkill, tgkill; nil: the running thread, SIGPIPE's): pending in t when t
+blocks it; else delivered now when t is the running thread, and for another thread, where crt runs the handlers (ci's Handler),
+pending in t and its wait interrupted (Interrupt): t runs the handler at its next turn, on its own stack, and a wait it is in
+answers -ERESTARTSYS (SyscallSig: restarted or -EINTR), as Linux's signal_wake_up (leftovers-1223 row 3: ci ran the handler on
+the sender and left the target's read waiting).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig]
+  (return (.signalTask s t sig -6 nil)))
+
+
+(go/method signalTask "signalTask is raiseTask with the siginfo's si_code: SI_TKILL (-6) for tkill's and tgkill's, SI_USER (0) for SIGPIPE's
+(pipe_write's send_sig), and its bytes from 16 on, info (rt_tgsigqueueinfo's; nil: sender's).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig ^int32 code ^{:tag (* (array 4 uint64))} info]
+  (when (or (< sig 0) (> sig 64))
+    (return (- eINVAL)))
+
+  (when (== sig 0)
+    (return 0))
+
+  (when (and (!= t nil) (.-exited t))
+    (return (.raiseInfo s sig code info)))
+
+  (when (== t nil) ; the running thread's (SIGPIPE's; tkill's before the first clone)
+    (set! t (.curTask s)))
+
+  (let [bit (<< (conv uint64 1) (- sig 1))
+        (values own codes ents) (.ownQ s t)
+        ^sigEnt ent (zero sigEnt)
+        ^int64 e 0
+        mask (.-mask s)]
+    (when (.ignoredFor s t sig)
+      (return 0)) ; discarded: ignored and not blocked in t
+
+    (when (and (< sig sigRTMin) (!= (bit-and @own bit) 0)) ; pending already: one is kept (legacy_queue)
+      (return 0))
+
+    (set! (values ent e) (.admit s sig code info))
+    (when (!= e 0)
+      (return e))
+
+    (when (!= t nil)
+      (set! mask (.maskOf s t)))
+    (when (and (!= (bit-and mask bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
+      (.enqueue s own codes ents ent (!= info nil))
+      (return 0))
+
+    ;; any action but SIGKILL's and SIGSTOP's: a default one ends the program from the target too, and a signal the target waits
+    ;; for in sigwait is taken there (Linux's complete_signal spares one in real_blocked)
+    (when (and (!= t (.curTask s)) (!= (.-Handler s) nil) (!= sig SIGKILL) (!= sig sigSTOP))
+      (.enqueue s own codes ents ent (!= info nil))
+      (.Interrupt s t)
+      (return 0))
+
+    (.deliver s sig (.-code ent) (.-info ent))
+    0))
+
+
+(go/method SyncSignal "SyncSignal delivers the synchronous signal sig (a fault the machine raised) to the handler the\nprogram installed, as the kernel's force_sig does, and is whether the handler ran and returned: not when the action is SIG_DFL\nor SIG_IGN (the fault then ends the run), nor when sig is blocked or its handler is already running (the kernel kills the\nprocess); a handler's panic (exit, longjmp) goes on unwinding from the fault. SA_RESETHAND's action is SIG_DFL again before\nthe handler runs (the c-left-rows review's row 23: the rerun of the access then ends the run).\n" ^bool [^{:tag (* Sys)} s ^int sig]
   (when (or (< sig 1) (> sig 64) (== (.-Handler s) nil))
-    (return))
+    (return false))
   (let [h (aget (aget (.-actions s) sig) 0)
         bit (<< (conv uint64 1) (- sig 1))]
     (when (or (== h 0) (== h 1) (!= (bit-and (.-mask s) bit) 0))
-      (return))
+      (return false))
+    (when (!= (bit-and (aget (aget (.-actions s) sig) 1) saResetHand) 0)
+      (aset (aget (.-actions s) sig) 0 0)) ; the handler alone, its flags kept, as get_signal (resethand-flags-run)
     (set! (.-mask s) bit-or bit)
     (defer ((fn [] (set! (.-mask s) bit-and-not bit))))
-    ((.-Handler s) sig h)))
+    ((.-Handler s) sig h)
+    true))
+
+(go/const "SA_RESETHAND (asm-generic/signal-defs.h): the action's handler is SIG_DFL again once a signal is delivered to it, its flags\nkept (SA_RESETHAND among them).\n"
+  [^{:val 2147483648} saResetHand 0x80000000])
+
+(go/const "SA_NODEFER (asm-generic/signal-defs.h): the signal is not blocked while its handler runs.\n"
+  [^{:val 1073741824} saNoDefer 0x40000000])
 
 ^{:go/end 1016} (go/func ignoredByDefault ^bool [^int sig] (or (== sig SIGCHLD) (== sig sigURG) (== sig sigWINCH)))
 
-^{:go/end 1042} (go/method deliver [^{:tag (* Sys)} s ^int sig]
+(go/method sender "sender is the siginfo of sig with the si_code code from byte 16 on: the program's own pid for SI_USER and SI_TKILL (only
+it sends one; si_uid 0, getuid's), a child's end's for SIGCHLD, else zeros.
+" ^{:tag (array 4 uint64)} [^{:tag (* Sys)} s ^int sig ^int32 code]
+  (let [^{:tag (array 4 uint64)} info (zero (array 4 uint64))]
+    (cond
+      (or (== code 0) (== code -6))
+      (aset info 0 sysPid)
+      (and (== sig SIGCHLD) (> code 0))
+      (set! info (.-chldInfo s)))
+    info))
+
+^{:go/end 1042} (go/method deliver "deliver gives sig its action; a handler's as Linux's handle_signal and sigreturn (crt-signals-1223, the reading's
+F1, O1, O3): sa_mask and sig itself (not under SA_NODEFER) blocked while it runs, its action SIG_DFL again under SA_RESETHAND; the
+pending signals that mask leaves deliverable delivered first, before the handler runs (the kernel sets up each frame on top of the
+last: the highest runs first); at the handler's return the mask before it again (rt_sigreturn's), the pending signals it unblocks
+delivered. A handler left by a panic (longjmp, exit) leaves the mask as it was, as longjmp does on Linux. code and info are the siginfo's
+si_code and its bytes from 16 on (SigCode, SigInfo). A machine program's handler (Framed) has not run when Handler returns: the mask
+stays its frame's, and the caller's loop goes on with what that leaves deliverable, as get_signal does.
+" [^{:tag (* Sys)} s ^int sig ^int32 code ^{:tag (array 4 uint64)} info]
   (let [h (aget (aget (.-actions s) sig) 0)]
     (switch
       (case [(== h 1)]
         (return))
       (case [(and (!= h 0) (!= sig SIGKILL) (!= sig sigSTOP))]
         (when (!= (.-Handler s) nil)
-          (let [ran false]
+          (let [ran false
+                old (.-mask s)
+                flags (aget (aget (.-actions s) sig) 1)
+                add (aget (aget (.-actions s) sig) 3)]
+            (when (== (bit-and flags saNoDefer) 0)
+              (set! add bit-or (<< (conv uint64 1) (- sig 1))))
+            (when (!= (bit-and flags saResetHand) 0) ; the handler alone, its flags kept, as get_signal (resethand-flags-run)
+              (aset (aget (.-actions s) sig) 0 0))
+            (set! (.-mask s) (bit-and-not (bit-or old add) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
+            (when (.-Framed s)
+              (set! (values (.-SigCode s) (.-SigInfo s) (.-FrameMask s)) (values code info old))
+              (when ((.-Handler s) sig h)
+                (.handled s sig)
+                (return)))
+            (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+              (.deliverPending s))
             (^{:go/end 1033} (fn []
                 (defer (^{:go/end 1031} (fn []
                       (when [r (recover)] (!= r nil)
                         (panic (lit passthru r))))))
 
 
+                (set! (.-SigCode s) code)
+                (set! (.-SigInfo s) info)
                 (set! ran ((.-Handler s) sig h))))
 
+            (set! (.-mask s) old)
+            (when ran
+              (.handled s sig))
+            (when (!= (bit-and-not (.pendingHere s) old) 0)
+              (.deliverPending s))
             (when ran
               (return)))))
 
@@ -1844,9 +3303,9 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
     (when (== of nil)
       (return (- eBADF)))
 
-    (let [b (.W (.-M s) buf 144)]
+    (do
       (when (.-chr of)
-        (sysPutStat b nil)
+        (.putStat s buf nil)
         (return 0))
 
       ;; queue 309: an O_PATH descriptor's file by its path (a symlink's own, O_NOFOLLOW's)
@@ -1859,15 +3318,15 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
           (when (!= err nil)
             (return (eno err)))
 
-          (sysPutStat b fi)
+          (.putStat s buf fi)
           (return 0)))
 
       ^{:go/breaks [4]} (let [(values fi err) (.Stat (.-f of))]
         (when (!= err nil)
           (return (eno err)))
 
-        (sysPutStat b fi)
-        0))))
+        (.putStat s buf fi)
+        (return 0)))))
 
 
 ^{:go/end 1081} (go/method statPath ^int64 [^{:tag (* Sys)} s ^int dirfd ^string p ^uint64 buf ^bool follow]
@@ -1885,7 +3344,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
       (when (!= err nil)
         (return (eno err)))
 
-      (sysPutStat (.W (.-M s) buf 144) fi)
+      (.putStat s buf fi)
       0)))
 
 
@@ -1994,7 +3453,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
 
         (set! (.-loaded of) true)))
 
-    (let [b (.W (.-M s) buf count)
+    (let [b (make (slice byte) (min count (<< 1 20))) ; a buffer of its own, put (getdents never fills more than its entries)
         ^{:line 1189} off 0]
       (while (< (.-pos of) (len (.-ents of)))
         (let [e (aget (.-ents of) (.-pos of))
@@ -2017,6 +3476,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
       (when (and (== off 0) (< (.-pos of) (len (.-ents of))))
         (return (- eINVAL)))
 
+      (.Put (.-M s) buf (subslice b _ off))
       (conv int64 off))))
 
 

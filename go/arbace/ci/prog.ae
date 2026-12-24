@@ -14,6 +14,13 @@
 
 
 (go/var ^{:doc "CallTrace, set by CI_CALLTRACE, traces the interpreted calls on the standard error.\n"} CallTrace (!= (os/Getenv "CI_CALLTRACE") ""))
+(go/var ^{:doc "EdgesOff, set by CI_BACKEDGES=off, makes BackEdge nothing: the control of the spins without a call (atomic-spin-1223), which hang\nunder it.\n"} EdgesOff (== (os/Getenv "CI_BACKEDGES") "off"))
+(go/var ^{:doc "EdgesFault, set by CI_BACKEDGES_FAULT=N with CI_BACKEDGES=off, ends a run by a named fault (SIGALRM's, its line \"a spin past\nits budget\") once BackEdge has been reached N times uncounted while another thread or a timer could run: the controls of the spins\nsay why they ended rather than meet a judge's timeout. 0: never.\n"} EdgesFault (edgesFaultOf (os/Getenv "CI_BACKEDGES_FAULT")))
+
+(go/func edgesFaultOf "edgesFaultOf is CI_BACKEDGES_FAULT's N, 0 when it is none.\n" ^int [^string s]
+  (let [n 0]
+    (fmt/Sscan s (addr n))
+    (return n)))
 
 
 
@@ -128,6 +135,16 @@
 
 
 
+(go/method running "running is the thread whose goroutine holds the baton: the main thread's until the first clone.\n" ^{:tag (* Thread)} [^{:tag (* Prog)} p]
+  (let [q (.-Sched (.-Sys p))]
+    (when (or (== q nil) (== (.-Cur q) (.-Main q)))
+      (return (.-Main p)))
+    (when [t (aget (.-threads p) (.-Cur q))] (!= t nil)
+      (return t))
+    (return (.-Main p))))
+
+
+
 (go/type Init "Init is a static initializer: its statement and its frame's slots.\n" (struct
     ^{:line 125 :tag int} NI ^int NF
     ^{:line 126 :tag Stmt} S))
@@ -142,6 +159,7 @@
     ^{:line 135 :tag (slice uint64)} Statics ; the static objects' addresses, by the builder's index
     ^{:line 136 :tag (slice Init)} Inits ; the static initializers, run before the entry
     ^{:line 137 :tag (* Thread)} Main
+    ^{:tag (map (* crt/Task) (* Thread)) :doc "threads is each clone's Thread by its task (running: a handler runs on the thread a signal is for).\n"} threads
     ^{:line 138 :tag int} MaxDepth
     ^{:line 139 :tag (map uint64 (* jmpTarget))} jmps
     ^{:line 140 :tag uint64} nextJmp
@@ -159,37 +177,64 @@
   (let [p (addr (lit Prog :M (.-M sys) :Sys sys :ByName (lit (map string (* Func))) :MaxDepth (<< 1 20) :jmps (lit (map uint64 (* jmpTarget)))))]
     (set! (.-Main p) (addr (lit Thread :P p :M (.-M p) :SP crt/StackTop :Lo (- crt/StackTop crt/StackSize))))
     ;; queue 600g (45g, decision 600-11): the handler gets the signal's siginfo_t as an SA_SIGINFO handler takes it (its
-    ;; second argument; the third, the ucontext, null): si_signo, si_code (a fault's SEGV_MAPERR or FPE_INTDIV, 1; a kill's
-    ;; SI_USER, 0) and a fault's si_addr at offset 16, 128 bytes below the main thread's stack pointer. A handler of one
+    ;; second argument; the third, the ucontext, null, a machine program's the mask its frame holds, Sys.Framed): si_signo, si_code (a fault's SEGV_MAPERR or FPE_INTDIV, 1; a kill's
+    ;; SI_USER, 0) and a fault's si_addr at offset 16, 128 bytes below the running thread's stack pointer (the main thread's
+    ;; before crt-signals-1223: another thread's signal ran its handler on the main thread's stack, leftovers-1223 row 3). A handler of one
     ;; parameter ignores the rest. Before, it got no siginfo, and std's stack_overflow handler read si_addr through a null
     ;; pointer (a fault at 0x10) whatever the program's real fault was.
     (let [^{:tag uint64} faultAddr (zero uint64)
+          ^{:tag int} faultCode (zero int)
           ^{:tag bool} faulting false]
       (set! (.-Handler sys) ^{:go/breaks [3] :go/end 150} (fn ^bool [^int sig ^uint64 h]
-          (let [t (.-Main p)
+          ;; the running thread's stack (crt-signals-1223), or its alternate signal stack under SA_ONSTACK (sigaltstack), its
+          ;; lowest address the thread's while the handler runs there (Enter's overflow check)
+          (let [t (.running p)
                 m (.-M p)
                 sp (.-SP t)
-                info (bit-and-not (- sp 128) 15)
+                lo (.-Lo t)
+                (values abase asize) (.AltEnter sys sig)
+                top sp]
+            (when (!= asize 0)
+              (set! top (+ abase asize))
+              (set! (.-Lo t) abase)
+              (defer ((fn []
+                  (set! (.-Lo t) lo)
+                  (.AltLeave sys)))))
+            (let [info (bit-and-not (- top 128) 15)
                 ^{:tag uint32} code (zero uint32)]
             (for [i 0] (< i 16) (inc! i)
               (.Store64 m (+ info (conv uint64 (* 8 i))) 0))
             (.Store32 m info (conv uint32 sig))
+            ;; an asynchronous signal's si_code, its queue's (Sys.SigCode: SI_USER, SI_TKILL, SI_KERNEL; the reading of
+            ;; crt-signals-1223, sigqueues.c)
+            (set! code (conv uint32 (.-SigCode sys)))
+            (range [i v (.-SigInfo sys)] ; si_pid on (crt-silent-1223)
+              (.Store64 m (+ info 16 (conv uint64 (* 8 i))) v))
             (when faulting
               (set! code 1)
+              (when (!= faultCode 0) ; SEGV_ACCERR, a page's protection (leftovers row 53)
+                (set! code (conv uint32 faultCode)))
               (.Store64 m (+ info 16) faultAddr))
             (.Store32 m (+ info 8) code)
             (set! faulting false)
             (set! (.-SP t) info)
-            (.CallAddr p t h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig)) (lit _ :K \i :I (conv int64 info)) (lit _ :K \i :I 0)))
-            (set! (.-SP t) sp))
+            ;; the handler is the program's code, never the kernel's: its faults are its own SIGSEGV (Mem.Kernel; a signal
+            ;; delivered while the thread is in a system call), the call's state back when it returns
+            (let [k (.-Kernel m)]
+              (set! (.-Kernel m) false)
+              (.CallAddr p t h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig)) (lit _ :K \i :I (conv int64 info)) (lit _ :K \i :I (conv int64 (.-FrameMask sys)))))
+              (set! (.-Kernel m) k))
+            (set! (.-SP t) sp)))
           true))
       ;; a synchronous fault delivered to the program's handler where it is raised (review 006's signals), its address kept
       ;; for the handler's siginfo
-      (set! crt/SyncHook (fn [^{:tag (* crt/Fault)} f]
+      (set! crt/SyncHook (fn ^bool [^{:tag (* crt/Fault)} f]
           (set! faultAddr (.-Addr f))
+          (set! faultCode (.-Code f))
           (set! faulting true)
-          (.SyncSignal sys (.-Sig f))
-          (set! faulting false))))
+          (let [ran (.SyncSignal sys (.-Sig f))]
+            (set! faulting false)
+            ran))))
 
     ^{:line 151} p))
 
@@ -204,7 +249,10 @@
       (set! f (addr (lit Func :ID id :Name name)))
       (aset (.-Funcs p) id f)
       (when (!= name "")
-        (aset (.-ByName p) name f)))
+        (aset (.-ByName p) name f))
+      ;; a machine program's: its handlers only note the signal (crt's Sys.Framed; mach-signals-1223)
+      (when (== name "mach$signal")
+        (set! (.-Framed (.-Sys p)) true)))
 
 
     ^{:line 167} f))
@@ -297,7 +345,7 @@
 
       (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg (+ "undefined function " (.-Name f))))))
 
-    (when (!= (.-Sched (.-Sys p)) nil)
+    (when (.-Watch (.-Sys p))
       (preempt t))
     (inc! (.-Depth t))
     (when CallTrace
@@ -459,12 +507,12 @@
     (range [_ a argv]
       (let [b (append (conv (slice byte) a) 0)
           ^{:line 354} at (.Static m (conv uint64 (len b)) 1)]
-        (copy (.W m at (conv uint64 (len b))) b)
+        (.Put m at b)
         (set! ptrs (append ptrs at))))
     (range [_ a (.-Env p)]
       (let [b (append (conv (slice byte) a) 0)
             at (.Static m (conv uint64 (len b)) 1)]
-        (copy (.W m at (conv uint64 (len b))) b)
+        (.Put m at b)
         (set! envs (append envs at))))
 
     (let [rnd (.Static m 16 16)

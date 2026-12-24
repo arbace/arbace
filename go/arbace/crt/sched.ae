@@ -34,6 +34,7 @@ review 612 F2). Only a machine that calls Interrupt ever sees it.
     ^{:tag uint64} ClearTid
     ^{:tag (slice byte)} TLS
     ^{:tag (chan bool)} baton
+    ^{:tag bool :doc "kernel is the thread's Mem.Kernel while it does not run: whether it waits in a system call (the c-left-rows\nreview's row 21: a fault is a system call's EFAULT on that thread alone).\n"} kernel
     ^{:tag bool} futex
     ^{:tag uint64} addr
     ^{:tag uint32} mask
@@ -44,7 +45,22 @@ review 612 F2). Only a machine that calls Interrupt ever sees it.
 returns (-EINTR, -ERESTARTSYS), which consumes it; the machine clears it when it delivers the task's signals.
 "} Intr
     ^{:tag bool} exited
-    ^{:tag int} code))
+    ^{:tag int} code
+    ^{:tag uint64 :doc "sigmask is the thread's signal mask while it does not run (Sys.mask is the running thread's: pass swaps them; F5, the
+review of b0cac56b92); a new thread's is its creator's (NewTask).
+"} sigmask
+    ^{:tag sigCall :doc "call is the system call the thread is in, for signals' sake (SyscallSig).\n"} call
+    ^{:tag altStack :doc "alt is the thread's alternate signal stack (sigaltstack).\n"} alt
+    ^{:tag uint64 :doc "realBlocked is the thread's mask before the sigtimedwait it is in (Linux's real_blocked): a signal it blocked then is
+never ignored (ignoredFor), one of the set it did not block is (the reading of crt-signals-1223: waitset-unblocked.c).
+"} realBlocked
+    ^{:tag uint64 :doc "sigpend is the signals pending in the thread alone (tkill and tgkill of a signal it blocks; a kill that another
+thread than the sender takes), delivered when it no longer blocks them: at its sigprocmask, or at its next turn (wait).
+"} sigpend
+    ^{:tag (array 65 int32) :doc "sigcode is the si_code of each signal pending in the thread's own queue (sigpend), the first made pending
+(Linux's legacy_queue keeps one siginfo a queue; the process's are Sys.sigcode: the reading of crt-signals-1223, sigqueues.c).
+"} sigcode
+    ^{:tag (slice sigEnt) :doc "sigents is the entries of the thread's own queue (sigqueue.go).\n"} sigents))
 
 (go/type ThreadExit
   "ThreadExit is the panic that ends a thread other than the main one (exit(2), musl's __unmapself):\nci's thread start recovers it and calls Sys.ExitTask.\n"
@@ -64,13 +80,17 @@ returns (-EINTR, -ERESTARTSYS), which consumes it; the machine clears it when it
 
 (go/method Threads "Threads is the scheduler, made with the main thread as its first task at the first clone.\n" ^{:tag (* Sched)} [^{:tag (* Sys)} s]
   (when (== (.-Sched s) nil)
-    (let [m (addr (lit Task :Tid sysPid :ClearTid (.-tidAddr s) :baton (make (chan bool) 1)))]
-      (set! (.-Sched s) (addr (lit Sched :Cur m :Main m :live 1 :nextTid (+ sysPid 1))))))
+    (let [m (addr (lit Task :Tid sysPid :ClearTid (.-tidAddr s) :baton (make (chan bool) 1) :alt (.-alt s) :call (.-call s)
+                       :sigpend (.-ownpend s) :sigcode (.-owncode s) :sigents (.-ownents s)))]
+      (set! (.-ownpend s) 0)
+      (set! (.-ownents s) nil)
+      (set! (.-Sched s) (addr (lit Sched :Cur m :Main m :live 1 :nextTid (+ sysPid 1))))
+      (set! (.-Watch s) true)))
   (.-Sched s))
 
-(go/method NewTask "NewTask is a new thread's task (its id the next), not yet runnable.\n" ^{:tag (* Task)} [^{:tag (* Sys)} s]
+(go/method NewTask "NewTask is a new thread's task (its id the next), not yet runnable, its signal mask the creator's (pthread_create).\n" ^{:tag (* Task)} [^{:tag (* Sys)} s]
   (let [q (.Threads s)
-        t (addr (lit Task :Tid (.-nextTid q) :baton (make (chan bool) 1)))]
+        t (addr (lit Task :Tid (.-nextTid q) :baton (make (chan bool) 1) :sigmask (.-mask s)))]
     (inc! (.-nextTid q))
     (inc! (.-live q))
     (return t)))
@@ -118,24 +138,34 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
 (go/method Start "Start is a new thread's first wait for its turn (on its goroutine, before it runs).\n" [^{:tag (* Sys)} s ^{:tag (* Task)} t]
   (.wait s t))
 
-(go/method wait "wait blocks t's goroutine until the baton is passed to it; the main thread raises the program's\nend when another thread ended it.\n" [^{:tag (* Sys)} s ^{:tag (* Task)} t]
+(go/method wait "wait blocks t's goroutine until the baton is passed to it; the main thread raises the program's\nend when another thread ended it; the signals pending in t that it does not block are delivered.\n" [^{:tag (* Sys)} s ^{:tag (* Task)} t]
   (<! (.-baton t))
   (let [q (.-Sched s)]
     (when (and (== t (.-Main q)) (!= (.-Over q) nil))
-      (panic (.-Over q)))))
+      (panic (.-Over q)))
 
-(go/method pass "pass gives the baton to next (from the running thread): its thread pointer and, through OnSwitch,\nits thread-local storage in place.\n" [^{:tag (* Sys)} s ^{:tag (* Task)} next]
+    ;; a signal another thread routed here (raise, raiseTask), unless t is in a system call SyscallSig made: its end delivers it
+    (when (and (!= (bit-and-not (bit-or (.-sigpend t) (.-pending s)) (.-mask s)) 0) (not (.-in (.-call t))))
+      (.deliverPending s)
+      (set! (.-Intr t) false))))
+
+(go/method pass "pass gives the baton to next (from the running thread): its thread pointer, its signal mask (Sys.mask) and,\nthrough OnSwitch, its thread-local storage in place.\n" [^{:tag (* Sys)} s ^{:tag (* Task)} next]
   (let [q (.-Sched s)
         from (.-Cur q)]
     (when (!= from next)
       (set! (.-FS from) (.-FS s))
+      (set! (.-sigmask from) (.-mask s))
+      (set! (.-kernel from) (.-Kernel (.-M s)))
       (when (!= (.-OnSwitch q) nil)
         ((.-OnSwitch q) from next))
       (set! (.-FS s) (.-FS next))
+      (set! (.-mask s) (.-sigmask next))
+      (set! (.-Kernel (.-M s)) (.-kernel next))
       (set! (.-Cur q) next))
     (>! (.-baton next) true)))
 
-(go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout).\n" [^{:tag (* Sys)} s]
+(go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout), ITIMER_REAL's expiry and the children's ends first (look).\n" [^{:tag (* Sys)} s]
+  (.look s)
   (let [q (.-Sched s)]
     (when (> (len (.-blocked q)) 0)
       (let [now (time/Now)
@@ -148,26 +178,60 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
             (set! keep (append keep t))))
         (set! (.-blocked q) keep)))))
 
-(go/method pick "pick is the next thread to run: the first runnable one, else the waiting one whose deadline\ncomes first, slept for (its wait timed out); nil when every thread waits with no deadline.\n" ^{:tag (* Task)} [^{:tag (* Sys)} s]
+(go/method pick "pick is the next thread to run: the first runnable one, else the waiting one whose deadline comes first, slept for (its
+wait timed out), or ITIMER_REAL's expiry when it comes first (its signal's thread then runnable: post); nil when every thread waits
+with no deadline, no timer armed and no child alive (a child may still raise a signal: the wait goes on, 10 ms a look).
+" ^{:tag (* Task)} [^{:tag (* Sys)} s]
   (let [q (.-Sched s)]
-    (.due s)
-    (when (> (len (.-run q)) 0)
-      (let [t (aget (.-run q) 0)]
-        (set! (.-run q) (subslice (.-run q) 1))
-        (return t)))
-    (let [best -1]
-      (range [i t (.-blocked q)]
-        (when (and (.-timed t) (or (< best 0) (.Before (.-deadline t) (.-deadline (aget (.-blocked q) best)))))
-          (set! best i)))
-      (when (< best 0)
-        (return nil))
-      (let [t (aget (.-blocked q) best)]
-        ;; RV9+: Wake (a host signal for the machine) ends the sleep early, the task's wait then interrupted
-        (when (.nap s (time/Until (.-deadline t)))
-          (set! (.-Intr t) true))
-        (set! (.-blocked q) (append (subslice (.-blocked q) _ best) (spread (subslice (.-blocked q) (+ best 1)))))
-        (set! (.-woken t) false)
-        (return t)))))
+    (while true
+      (.due s)
+      (when (> (len (.-run q)) 0)
+        (let [t (aget (.-run q) 0)]
+          (set! (.-run q) (subslice (.-run q) 1))
+          (return t)))
+      (let [best -1
+            armed (not (.IsZero (.-itEnd s)))]
+        (range [i t (.-blocked q)]
+          (when (and (.-timed t) (or (< best 0) (.Before (.-deadline t) (.-deadline (aget (.-blocked q) best)))))
+            (set! best i)))
+        ;; no deadline and no timer: a child alive can still raise a signal (its SIGCHLD, its kill of its parent; crs23-clone's merge,
+        ;; item 2), looked for every 10 ms as waitRound looks; else nil, a deadlock
+        (when (and (< best 0) (not armed) (> (len (.-procs s)) 0))
+          (.nap s (* 10 time/Millisecond))
+          (continue))
+        (when (and (< best 0) (not armed))
+          (return nil))
+        (let [end (.-itEnd s)]
+          (when (and (>= best 0) (or (not armed) (.Before (.-deadline (aget (.-blocked q) best)) end)))
+            (set! end (.-deadline (aget (.-blocked q) best))))
+          (let [d (time/Until end)]
+            (when (and (< best 0) (< d (* 20 time/Microsecond)))
+              (set! d (* 20 time/Microsecond)))
+            ;; RV9+: a machine's Wake (a host signal) ends the sleep early, the task's wait then interrupted
+            (when (and (.nap s d) (not (.-ownWake s)) (>= best 0))
+              (let [t (aget (.-blocked q) best)]
+                (set! (.-Intr t) true)
+                (set! (.-blocked q) (append (subslice (.-blocked q) _ best) (spread (subslice (.-blocked q) (+ best 1)))))
+                (set! (.-woken t) false)
+                (return t))))))))
+  nil)
+
+(go/method untilDue "untilDue is the time until the first deadline of a waiting thread (a sleep, a timed futex wait), and whether there
+is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its sleep ends.
+" [^{:tag (* Sys)} s] :results [time/Duration bool]
+  (let [q (.-Sched s)
+      ^time/Duration best 0
+      found false]
+    (when (== q nil)
+      (return 0 false))
+
+    (range [_ t (.-blocked q)]
+      (when (.-timed t)
+        (let [u (time/Until (.-deadline t))]
+          (when (or (not found) (< u best))
+            (set! (values best found) (values u true))))))
+
+    (return best found)))
 
 (go/method Yield "Yield lets the other runnable threads run first (sched_yield, ci's preemption): the running one\ngoes last in the order.\n" [^{:tag (* Sys)} s]
   (let [q (.-Sched s)]
@@ -189,7 +253,8 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
     (set! (.-blocked q) (append (.-blocked q) cur))
     (let [next (.pick s)]
       (when (== next nil)
-        (panic (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s))))))
+        ;; the program's end by name, never the waiting call's EFAULT (Syscall's recovery; the review of crs23-clone's F3)
+        (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s)))))))
       (when (!= next cur)
         (.pass s next)
         (.wait s cur)))))
@@ -274,13 +339,27 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
                         now (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec))]
                     (set! deadline (.Add (time/Now) (- d now))))))))
           (when (or (== q nil) (== (.-live q) 1))
-            ;; one thread: no other can wake it (a timed wait sleeps it out)
+            ;; one thread: no other can wake it (a timed wait sleeps it out); the last of several that waits with no deadline is a
+            ;; deadlock, by name (crs23-clone's F3), where a program that never made a thread is answered 0 as before
             (when (!= (.Load32 m a1) (conv uint32 a3))
               (return (- eAGAIN)))
             (when timed
               (when (.nap s (time/Until deadline))
                 (return (- eINTR)))
               (return (- eTIMEDOUT)))
+            (when (!= q nil)
+              ;; the last thread waits with no deadline: a deadlock only when nothing can still raise a signal that ends the wait (crs23-clone's
+              ;; merge, item 2): ITIMER_REAL armed or a child alive (its SIGCHLD, or its kill of its parent) make it wait as pause waits
+              ;; (waitRound), interrupted once a signal it does not block is pending; another process's kill crt cannot see (a named limit, §44.11)
+              (let [^time/Time never (zero time/Time)]
+                (while (or (not (.IsZero (.-itEnd s))) (> (len (.-procs s)) 0))
+                  (.look s)
+                  (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+                    (return (intrResult false)))
+                  (.waitRound s false never)))
+              (when (!= (.Load32 m a1) (conv uint32 a3))
+                (return (- eAGAIN)))
+              (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s)))))))
             (return 0))
           (return (.futexWait s a1 (conv uint32 a3) timed deadline mask))))
       (case [1 10] ; WAKE, WAKE_BITSET
@@ -391,7 +470,7 @@ the time that remains and true.
       (dec! (.-live q))
       (let [next (.pick s)]
         (when (== next nil)
-          (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: every thread waits"))))
+          (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg "deadlock: every thread waits")))))
         (.pass s next)
         (.wait s m)
         (panic (addr (lit Exit :Code (bit-and code 0xff))))))))
@@ -416,3 +495,67 @@ the time that remains and true.
   (when (== (.-Sched s) nil)
     (return sysPid))
   (return (conv int64 (.-Tid (.-Cur (.-Sched s))))))
+
+
+(go/method taskOf "taskOf is the task of the thread tid that has not exited, the main thread's for the process's id; nil for none.
+" ^{:tag (* Task)} [^{:tag (* Sys)} s ^int tid]
+  (let [q (.-Sched s)]
+    (when (== q nil)
+      (return nil))
+    (when (== tid sysPid)
+      (return (.-Main q)))
+    (when (== (.-Tid (.-Cur q)) tid)
+      (return (.-Cur q)))
+    (range [_ t (.-run q)]
+      (when (and (== (.-Tid t) tid) (not (.-exited t)))
+        (return t)))
+    (range [_ t (.-blocked q)]
+      (when (and (== (.-Tid t) tid) (not (.-exited t)))
+        (return t)))
+    (return nil)))
+
+
+(go/method maskOf "maskOf is t's signal mask: the running thread's is Sys.mask.
+" ^uint64 [^{:tag (* Sys)} s ^{:tag (* Task)} t]
+  (when (== t (.-Cur (.-Sched s)))
+    (return (.-mask s)))
+  (.-sigmask t))
+
+
+(go/method discard "discard takes bit out of the pending signals, however often queued: the process's and every thread's.
+" [^{:tag (* Sys)} s ^uint64 bit]
+  (set! (.-pending s) bit-and-not bit)
+  (set! (.-ownpend s) bit-and-not bit)
+  (set! (.-sigents s) (dropSig (.-sigents s) bit))
+  (set! (.-ownents s) (dropSig (.-ownents s) bit))
+  (let [q (.-Sched s)]
+    (when (== q nil)
+      (return))
+    (let [drop (fn [^{:tag (* Task)} t]
+                 (set! (.-sigpend t) bit-and-not bit)
+                 (set! (.-sigents t) (dropSig (.-sigents t) bit)))]
+      (drop (.-Main q))
+      (drop (.-Cur q))
+      (range [_ t (.-run q)]
+        (drop t))
+      (range [_ t (.-blocked q)]
+        (drop t)))))
+
+
+(go/method takerOf "takerOf is a thread other than the running one that does not block bit and has not exited, the main thread first
+(Linux's complete_signal: the group leader, then the others): the one that takes a signal of the process the running thread blocks;
+nil for none.
+" ^{:tag (* Task)} [^{:tag (* Sys)} s ^uint64 bit]
+  (let [q (.-Sched s)]
+    (when (== q nil)
+      (return nil))
+    (let [m (.-Main q)]
+      (when (and (!= m (.-Cur q)) (not (.-exited m)) (== (bit-and (.-sigmask m) bit) 0))
+        (return m)))
+    (range [_ t (.-run q)]
+      (when (and (!= t (.-Main q)) (not (.-exited t)) (== (bit-and (.-sigmask t) bit) 0))
+        (return t)))
+    (range [_ t (.-blocked q)]
+      (when (and (!= t (.-Main q)) (not (.-exited t)) (== (bit-and (.-sigmask t) bit) 0))
+        (return t)))
+    (return nil)))

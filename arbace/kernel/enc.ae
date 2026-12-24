@@ -67,15 +67,24 @@
     (loop [i 0 v 0]
       (if (= i n) v (recur (inc i) (bit-or v (bit-shift-left (bit-and 0xff (long (aget b (+ p i)))) (* 8 i))))))))
 
+(defn- shortest!
+  "v, read in n bytes; refused when fewer hold it: emit-varint! writes a value one way."
+  ^long [^long v ^long n ^long at]
+  (when (zero? (unsigned-bit-shift-right v (* 7 (dec n)))) (fail! (str "a varint of " n " bytes for " v) at))
+  v)
+
 (defn read-varint!
-  "parseVarInt."
+  "parseVarInt. The value is a word of 64 bits without a sign: one of 2^63 and more is negative here, and a count or a length must ask (past?)."
   ^long [^bytes b ^longs pos ^long end]
-  (let [f (byte! b pos end)]
+  (let [at (aget pos 0) f (byte! b pos end)]
     (cond (odd? f) (bit-shift-right f 1)
-          (zero? f) (le! b pos end 8)
+          (zero? f) (shortest! (le! b pos end 8) 9 at)
           :else (let [n (Long/numberOfTrailingZeros f)
                       rest (le! b pos end n)]
-                  (unsigned-bit-shift-right (bit-or f (bit-shift-left rest 8)) (inc n))))))
+                  (shortest! (unsigned-bit-shift-right (bit-or f (bit-shift-left rest 8)) (inc n)) (inc n) at)))))
+
+(defn- past? "Whether n, a count or a length read, is more than room, the bytes left." [^long n ^long room] (or (neg? n) (> n room)))
+(defn- unsigned ^String [^long n] (Long/toUnsignedString n))
 
 (defn read-signed! ^long [b pos end]
   (let [u (read-varint! b pos end)] (bit-xor (unsigned-bit-shift-right u 1) (- (bit-and u 1)))))
@@ -170,13 +179,13 @@
   "The table's texts, a String array; refused when a length runs past the data."
   ^objects [^bytes b ^longs pos ^long end]
   (let [n (read-varint! b pos end)
-        _ (when (> n (- end (aget pos 0))) (fail! (str "a table of " n " texts in fewer bytes") (aget pos 0)))
+        _ (when (past? n (- end (aget pos 0))) (fail! (str "a table of " (unsigned n) " texts in fewer bytes") (aget pos 0)))
         lens (long-array n)]
     (dotimes [i n] (aset lens i (read-varint! b pos end)))
     (let [out (object-array n)]
       (dotimes [i n]
         (let [p (aget pos 0) l (aget lens i)]
-          (when (> (+ p l) end) (fail! (str "text " i " of " l " bytes runs past the data") p))
+          (when (past? l (- end p)) (fail! (str "text " i " of " (unsigned l) " bytes runs past the data") p))
           (aset out i (text-of b p l))
           (aset pos 0 (+ p l))))
       out)))
@@ -196,7 +205,11 @@
     (map (fn [[_ k v]] [k v]) (sort-by first (map (fn [[k v]] [(k/pr-data k) k v]) x)))
     (map second (sort-by first (map (fn [m] [(k/pr-data m) m]) x)))))
 
+;; A name with no spelling in a unit's text (k/name-problem: one of a lone surrogate, or of U+FFFD) is refused both ways, by the
+;; printer's words, so that .aeb carries no name the text cannot (bound-diff-2-1223: .aeb carried s and a lone surrogate, which
+;; the printer refuses, and gave it back).
 (defn- emit-name! [e t ^long tag x]
+  (when-let [why (k/name-problem x)] (throw (ex-info (str "enc: " why ": " (pr-str x)) {:name x})))
   (emit-byte! e tag)
   (emit-varint! e (if-let [n (namespace x)] (inc (text-index! t n)) 0))
   (emit-varint! e (text-index! t (name x))))
@@ -239,7 +252,7 @@
 (defn- count! ^long [b ^longs pos ^long end]
   (let [at (aget pos 0) n (read-varint! b pos end)]
     ;; every member takes a byte at least: a count above the bytes left is refused before anything is allocated
-    (when (> n (- end (aget pos 0))) (fail! (str "a count of " n " past the data") at))
+    (when (past? n (- end (aget pos 0))) (fail! (str "a count of " (unsigned n) " past the data") at))
     n))
 
 (defn read-value!
@@ -258,8 +271,8 @@
           (aset pos 0 (+ p n))
           (bigint (java.math.BigInteger. (java.util.Arrays/copyOfRange b (int p) (int (+ p n))))))
       5 (text-at texts (read-varint! b pos end) at)
-      6 (let [[n s] (nm)] (symbol n s))
-      7 (let [[n s] (nm)] (keyword n s))
+      6 (let [[n s] (nm) x (symbol n s)] (when-let [why (k/name-problem x)] (fail! (str why ": " (pr-str x)) at)) x)
+      7 (let [[n s] (nm) x (keyword n s)] (when-let [why (k/name-problem x)] (fail! (str why ": " (pr-str x)) at)) x)
       8 (let [n (count! b pos end) v (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts)))))]
           (if (zero? n) () (apply list v)))
       9 (let [n (count! b pos end)] (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts))))))
@@ -395,7 +408,7 @@
 (defn- emit-text! "A text inline: its length, its WTF-8 bytes." [e ^String s] (let [b (text-bytes s)] (emit-varint! e (alength b)) (put-bytes! e b)))
 (defn- read-text! ^String [^bytes b ^longs pos ^long end]
   (let [at (aget pos 0) l (read-varint! b pos end) p (aget pos 0)]
-    (when (> l (- end p)) (fail! (str "a text of " l " bytes runs past the data") at))
+    (when (past? l (- end p)) (fail! (str "a text of " (unsigned l) " bytes runs past the data") at))
     (aset pos 0 (+ p l))
     (text-of b p l)))
 
@@ -407,7 +420,7 @@
 (def def-tables-own
   "Tables a dialect's definitions take in only when it has operations there (CR8's boundary dialect, SPEC.md §20), so that a table
   added later moves no other dialect's SHA-256; CR11's operations, SPEC.md §22)."
-  ["test/core/bound.edn" "test/core/cr11.edn"])
+  ["test/core/bound.edn" "test/core/cr11.edn" "test/core/mach.edn"])
 
 (defn read-edn [^String path] (first (k/read-forms (slurp path))))
 
@@ -536,7 +549,7 @@
   (immstring, int32, block: Lambda's), Haskell's literals (int, word: STG's), Python's code objects' fields (pyi's IR),
   Scheme's constants (si's dump), Clojure's and Java's names and descriptors. wasm-forms is one dialect with CR10's attached
   reader's (queue 740): both are repr/wasm's items (queue 763, review 757 M2)."
-  {:scheme "scheme-dump" :clojure "clojure" :java "java-forms" :wasm "wasm-forms" :ocaml "ocaml-lambda" :go "go-forms"
+  {:jvm "jvm-forms" :scheme "scheme-dump" :clojure "clojure" :java "java-forms" :wasm "wasm-forms" :ocaml "ocaml-lambda" :go "go-forms"
    :python "python-ir" :haskell "haskell-stg"})
 
 (defn unit-dialects
@@ -1152,7 +1165,7 @@
                      (let [at (aget pos 0) id (byte! b pos end) len (read-varint! b pos end) p (aget pos 0)]
                        (when (> id 2) (fail! (str "unknown section " id) at))
                        (when (<= id last) (fail! (str "section " id " out of order") at))
-                       (when (> len (- end p)) (fail! (str "section " id " of " len " bytes runs past the data (" (- end p) " left)") at))
+                       (when (past? len (- end p)) (fail! (str "section " id " of " (unsigned len) " bytes runs past the data (" (- end p) " left)") at))
                        (aset pos 0 (+ p len))
                        (recur (assoc out id [p (+ p len) at]) id))))
           _ (doseq [id [0 1 2]] (when-not (secs id) (fail! (str "section " id " missing") end)))
@@ -1182,7 +1195,7 @@
           (when-not (= (+ us off) ue) (fail! "the units section holds bytes no unit owns" (+ us off)))
           (let [{:keys [offset length]} (first es)]
             (when-not (= offset off) (fail! (str "unit " (k/pr-data (:name (first es))) " not where the one before it ends") us))
-            (when (> (+ us offset length) ue) (fail! (str "unit " (k/pr-data (:name (first es))) " runs past the units section") us))
+            (when (past? length (- (long ue) (long us) (long offset))) (fail! (str "unit " (k/pr-data (:name (first es))) " runs past the units section") us))
             (recur (rest es) (+ (long off) (long length))))))
       {:dialects dvs :entries entries :units [us ue] :digest-at dig-at})))
 
@@ -1250,6 +1263,9 @@
   units are its (core/unit H) headers each with the forms after it; a crop's forms file's each top-level form."
   [reg ^String path ^String text]
   (let [core? (str/ends-with? path ".core")
+        ;; a unit's file holding U+FFFD refused by name, as the kernel's reading refuses it (k/fffd-problem; the reader's
+        ;; recommendations of 12-23, built as recommended, not ruled by the user)
+        _ (when-let [p (and core? (k/fffd-problem text))] (throw (ex-info (str "enc: " path ": " p) {})))
         forms (if core? (k/read-forms text) (read-text path text))
         lx (lex text)
         spans (form-spans lx)
@@ -1364,6 +1380,8 @@
   (let [e (baos)] (emit-varint! e 0) (emit-varint! e 0) (emit-varint! e npos) (dotimes [_ npos] (emit-signed! e 0) (emit-varint! e 1))
     (doseq [x xs] (emit-byte! e x)) (.toByteArray e)))
 
+(def ^:private minus-1 "The varint of 64 ones." (into [0] (repeat 8 0xff)))
+
 (defn check
   "The samples' round trips (text -> bytes -> text byte for byte, bytes -> forms -> bytes), the dialects against their
   definitions, the edges, back-references and positions, and the negative controls: [[KIND NAME OK DETAIL] ...]."
@@ -1395,6 +1413,47 @@
                 (str (alength ^bytes bytes) " bytes, decoded to the same texts")])
           ;; back-references: a subtree met thrice is written once, and decoded as one object
           shared (list 'op [] 'flat.load ['%0] :attrs {:ty "i32"} :type (list 'fn ['i64] ['i64]))
+          ;; unit-reader-1223 (main's rows of 12-23): a unit's text as the kernel's printer writes a string of a lone surrogate (the
+          ;; escape \uD800) beside a pair and a string's own backslash, u, D, 8, 0, 0: through .aeb and back the same text, no layer,
+          ;; the string carried by its WTF-8 bytes (the lone surrogate's ED A0 80), decoded to the same string
+          lone (let [v (str "a" (char 0xD800) "b" (char 0xD83D) (char 0xDE00) "\\uD800")
+                     t (k/print-unit {:header {:next-id 2} :forms [(list 'op ['%0] 'core.const [] :attrs {:value v} :id 1)]})
+                     r (file-roundtrip reg "lone.core" t)
+                     {:keys [^bytes bytes units]} (encode-text reg "lone.core" t)
+                     wb (text-bytes v)
+                     got (some #(when (and (string? %) (str/includes? % (str (char 0xD83D)))) %)
+                               (tree-seq coll? seq (:forms (first (:units (decode-file bytes reg))))))
+                     why (cond (not (str/includes? t "\"a\\uD800b")) "the printed text holds no escape \\uD800"
+                               (not (:ok r)) (:note r)
+                               (some :layer units) "a layer: the text is not its forms' printed text"
+                               (neg? (index-of wb (byte-array (map unchecked-byte [0xED 0xA0 0x80])))) "the string's bytes are no WTF-8"
+                               (neg? (index-of bytes wb)) "the .aeb holds not the string's WTF-8 bytes"
+                               (not= got v) (str "decoded to another string: " (pr-str got)))]
+                 [:texts "a lone surrogate's escape through .aeb" (nil? why)
+                  (or why (str (alength bytes) " bytes, the string by its WTF-8 bytes, no layer, the text again byte for byte"))])
+          ;; bound-diff-2-1223: a name of a lone surrogate, which the printer refuses (k/name-problem), refused by .aeb both ways: the
+          ;; encoder given the symbol, the decoder given a unit of the name s€ whose three bytes (E2 82 AC) are made the lone
+          ;; surrogate's (ED A0 80), which the table's WTF-8 takes; before, the one was encoded and the other decoded to the name
+          lone-name (let [nm-why "a name whose text does not read back to it"
+                          enc-why (try (encode-unit {:header nil :forms [[(symbol (str "s" (char 0xD800)))]] :dialects []}) nil
+                                       (catch Exception e (.getMessage e)))
+                          ^bytes b (:bytes (encode-unit {:header nil :forms [[(symbol "s€")]] :dialects []}))
+                          i (index-of b (byte-array (map unchecked-byte [0xE2 0x82 0xAC])))
+                          _ (when-not (neg? i)
+                              (aset-byte b i (unchecked-byte 0xED)) (aset-byte b (inc i) (unchecked-byte 0xA0)) (aset-byte b (+ i 2) (unchecked-byte 0x80)))
+                          dec-why (try (decode-unit b 0 (alength b) 0 reg) nil (catch Exception e (.getMessage e)))
+                          why (cond (neg? i) "the name's bytes not in the unit"
+                                    (not (and enc-why (str/includes? enc-why nm-why))) (str "encoded, not refused: " (pr-str enc-why))
+                                    (not (and dec-why (str/includes? dec-why nm-why))) (str "decoded, not refused: " (pr-str dec-why)))]
+                      [:texts "a name of a lone surrogate through .aeb" (nil? why) (or why (str "refused both ways: " enc-why "; " dec-why))])
+          ;; the reader's recommendations of 12-23 (built as recommended, not ruled by the user): a unit's file whose string holds a
+          ;; lone surrogate's bytes (ED A0 80, which no printer writes), read as a file is (UTF-8: U+FFFD), refused by name as the
+          ;; kernel's reading refuses it (k/fffd-problem); before, encoded, the string a, U+FFFD and b
+          lone-string (let [t (String. (byte-array (concat (.getBytes "(core/unit {:next-id 2})\n(op [%0] core.const [] :attrs {:value \"a" "UTF-8")
+                                                           (map unchecked-byte [0xED 0xA0 0x80]) (.getBytes "b\"} :id 1)\n" "UTF-8"))) "UTF-8")
+                            why (try (encode-text reg "lone-string.core" t) nil (catch Exception e (.getMessage e)))]
+                        [:texts "a string of a lone surrogate's bytes in a unit's file through .aeb" (boolean (and why (str/includes? why "a text holding U+FFFD")))
+                         (if why (str "refused: " why) "encoded, not refused")])
           br (let [plain (:bytes (encode-unit {:header nil :forms [shared] :dialects []}))
                    {:keys [bytes]} (encode-unit {:header nil :forms [shared [shared shared]] :dialects []})
                    [a [b c]] (:forms (decode-unit bytes 0 (alength ^bytes bytes) 0 reg))]
@@ -1434,6 +1493,13 @@
               (control "surrogate-halves" #(dcd (one (byte-array (map unchecked-byte [0x03 0x0d 0xed 0xa0 0x80 0xed 0xb0 0x80 0x01 0x01 0x01 0x01 0x00]))))
                        "a surrogate pair written as two halves" nil)
               (control "count-past-data" #(dcd (one (raw-section 0 8 0xc9))) "a count of 100 past the data" nil)
+              ;; a count or a length of 64 ones, -1 as a signed word, is no "none"; a varint in more bytes than its value takes is not the encoder's
+              (control "count-negative" #(dcd (one (byte-array (map unchecked-byte (concat [0x01] minus-1 [0x01 0x00 0x01 0x00]))))) "a count of 18446744073709551615 past the data" nil)
+              (control "layer-negative" #(dcd (one (byte-array (map unchecked-byte (concat [0x01 0x01 0x01 0x00 0x01 0x01] minus-1 minus-1))))) "a count of 18446744073709551615 past the data" nil)
+              (control "table-negative" #(dcd (one (byte-array (map unchecked-byte (concat minus-1 [0x01 0x01 0x00 0x01 0x00]))))) "a table of 18446744073709551615 texts" nil)
+              (control "text-negative" #(dcd (one (byte-array (map unchecked-byte (concat [0x03] minus-1 [0x01 0x01 0x00 0x01 0x00]))))) "text 0 of 18446744073709551615 bytes" nil)
+              (control "varint-long" #(dcd (one (byte-array (map unchecked-byte [0x01 0x01 0x01 0x00 0x02 0x00 0x00])))) "a varint of 2 bytes for 0" nil)
+              (control "varint-long-9" #(dcd (one (byte-array (map unchecked-byte [0x01 0x01 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00])))) "a varint of 9 bytes for 0" nil)
               (control "backref-range" #(dcd (one (raw-section 0 17 (bit-or (bit-shift-left 5 1) 1)))) "back-reference 5 past the unit's 0 subtrees" nil)
               (control "positions-left" #(dcd (one (raw-section 1 0 1 0))) "1 positions left unused" nil)
               (control "trailing" #(dcd (one (raw-section 0 0 1 0 0))) "trailing bytes in a unit's section" nil)
@@ -1447,7 +1513,7 @@
                         "test/core/control.edn: dc.prompt has the key python" :table-keys)
                (control "table-unknown-key" (tjudge "test/core/managed.edn" #(str/replace-first % "{:name obj.new " "{:name obj.new :docs true "))
                         "test/core/managed.edn: obj.new has the key :docs" :table-keys)]]
-      (vec (concat rts dps tps [dctl dtrail tr br pp] (varint-edges) cs tcs)))))
+      (vec (concat rts dps tps [dctl dtrail tr lone lone-name lone-string br pp] (varint-edges) cs tcs)))))
 
 (defn- args-files [xs] (vec (mapcat #(if (str/starts-with? % "@") (remove str/blank? (str/split-lines (slurp (subs % 1)))) [%]) xs)))
 

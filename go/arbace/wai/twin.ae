@@ -50,3 +50,130 @@
     (trap "null function reference"))
 
   (aget (.-Funcs (.-St m)) (.-L v)))
+
+
+
+^{:go/end 58} (go/method AddFunc "AddFunc adds a host's function to the machine's store, so that a reference to it (an element segment's, ref.func's, a\ntable's) names it and no other: a function outside the store has no reference.\n" ^{:tag (* Func)} [^{:tag (* Machine)} m ^{:tag (* Func)} f]
+  (.addFunc (.-St m) f))
+
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Wasm's gc as the managed side's own steps (doc/core/SPEC.md §22.19, CR11-W49): one body an instruction, the core's
+;; evaluator's step and the compiled code's call alike; t a struct's or array's canonical type id, as wai's compiler leaves it
+
+(go/method StructNew "StructNew is struct.new of canonical type t over its fields' values vs, each packed to its field.\n" ^V [^{:tag (* Machine)} m ^int t ^{:tag (slice V)} vs]
+  (let [ft (.-Fields (aget ctypes t))
+      fs (make (slice V) (len ft))]
+    (range [k x vs]
+      (aset fs k (pack (.-K (.-T (aget ft k))) x)))
+
+    (lit V :L (.addObj (.-St m) (addr (lit Struct :Type t :Fields fs))) :H rStruct)))
+
+
+(go/method StructNewDefault "StructNewDefault is struct.new_default of canonical type t.\n" ^V [^{:tag (* Machine)} m ^int t]
+  (lit V :L (.addObj (.-St m) (addr (lit Struct :Type t :Fields (make (slice V) (len (.-Fields (aget ctypes t))))))) :H rStruct))
+
+
+(go/method StructGet "StructGet is struct.get of field i of v, of canonical type t; signed: struct.get_s's sign extension of a packed field.\n" ^V [^{:tag (* Machine)} m ^V v ^int t ^int i ^bool signed]
+  (let [x (aget (.-Fields (.structOf m v)) i)]
+    (when signed
+      (return (unpackS (.-K (.-T (aget (.-Fields (aget ctypes t)) i))) x)))
+
+    x))
+
+
+(go/method StructSet "StructSet is struct.set of field i of v, of canonical type t, to x packed.\n" [^{:tag (* Machine)} m ^V v ^int t ^int i ^V x]
+  (aset (.-Fields (.structOf m v)) i (pack (.-K (.-T (aget (.-Fields (aget ctypes t)) i))) x)))
+
+
+(go/method ArrayNew "ArrayNew is array.new of canonical type t: n elements, each x packed.\n" ^V [^{:tag (* Machine)} m ^int t ^uint64 n ^V x]
+  (let [a (.newArray m t n)
+      v (pack (.-K (.-T (aget (.-Fields (aget ctypes t)) 0))) x)]
+    (range [k (.-Elems a)]
+      (aset (.-Elems a) k v))
+
+    (lit V :L (.addObj (.-St m) a) :H rArray)))
+
+
+(go/method ArrayNewDefault "ArrayNewDefault is array.new_default of canonical type t: n elements.\n" ^V [^{:tag (* Machine)} m ^int t ^uint64 n]
+  (lit V :L (.addObj (.-St m) (.newArray m t n)) :H rArray))
+
+
+(go/method ArrayNewFixed "ArrayNewFixed is array.new_fixed of canonical type t over the values vs, each packed.\n" ^V [^{:tag (* Machine)} m ^int t ^{:tag (slice V)} vs]
+  (let [a (.newArray m t (conv uint64 (len vs)))
+      k (.-K (.-T (aget (.-Fields (aget ctypes t)) 0)))]
+    (range [j x vs]
+      (aset (.-Elems a) j (pack k x)))
+
+    (lit V :L (.addObj (.-St m) a) :H rArray)))
+
+
+(go/method ArrayGet "ArrayGet is array.get of element i of v, of canonical type t; signed: array.get_s's sign extension.\n" ^V [^{:tag (* Machine)} m ^V v ^int t ^uint64 i ^bool signed]
+  (let [a (.arrayOf m v)]
+    (when (>= i (conv uint64 (len (.-Elems a))))
+      (trap "out of bounds array access"))
+
+    (when signed
+      (return (unpackS (.-K (.-T (aget (.-Fields (aget ctypes t)) 0))) (aget (.-Elems a) i))))
+
+    (aget (.-Elems a) i)))
+
+
+(go/method ArraySet "ArraySet is array.set of element i of v, of canonical type t, to x packed.\n" [^{:tag (* Machine)} m ^V v ^int t ^uint64 i ^V x]
+  (let [a (.arrayOf m v)]
+    (when (>= i (conv uint64 (len (.-Elems a))))
+      (trap "out of bounds array access"))
+
+    (aset (.-Elems a) i (pack (.-K (.-T (aget (.-Fields (aget ctypes t)) 0))) x))))
+
+
+(go/method ArrayLen "ArrayLen is array.len of v.\n" ^V [^{:tag (* Machine)} m ^V v]
+  (vi32 (conv uint32 (len (.-Elems (.arrayOf m v))))))
+
+
+(go/func RefI31 "RefI31 is ref.i31 of x: its low 31 bits.\n" ^V [^V x]
+  (lit V :L (bit-and (.-L x) 2147483647) :H rI31))
+
+
+(go/func I31Get "I31Get is i31.get_s (signed) or i31.get_u of v.\n" ^V [^V v ^bool signed]
+  (when (== (.-H v) 0)
+    (trap "null i31 reference"))
+
+  (when signed
+    (return (vi32 (conv uint32 (>> (conv int32 (<< (conv uint32 (.-L v)) 1)) 1)))))
+
+  (vi32 (conv uint32 (.-L v))))
+
+
+(go/method RefTest "RefTest is ref.test: v of heap type h (a canonical id or an abstract code, exact with HExactBit), or null when null.\n" ^bool [^{:tag (* Machine)} m ^V v ^bool null ^int32 h]
+  (.refTest m v null h))
+
+
+(go/method RefCast "RefCast is ref.cast: v when RefTest holds, else the trap \"cast failure\".\n" ^V [^{:tag (* Machine)} m ^V v ^bool null ^int32 h]
+  (when (not (.refTest m v null h))
+    (trap "cast failure"))
+
+  v)
+
+
+(go/method Direct "Direct runs g, a compiled unit's function whose wai.NativeFn is n, in the frame at fp: a call one compiled function makes of\nanother of its instance without run (doc/core/SPEC.md §32.50, CR11-W56). It is counted in the call depth as run counts a call,\nand a tail call g leaves runs as run's trampoline runs it, in the same frame.\n" ^{:tag (* Exn)} [^{:tag (* Machine)} m ^{:tag (* Func)} g ^int fp ^NativeFn n]
+  (inc! (.-depth m))
+  (when (> (.-depth m) MaxDepth)
+    (panic (lit Exhaustion)))
+
+  (let [e (n m g fp)]
+    (dec! (.-depth m))
+    (when (or (!= e nil) (== (.-tail m) nil))
+      (return e))
+
+    (let [t (.-tail m)]
+      (set! (.-tail m) nil)
+      (when (!= (.-Host t) nil)
+        (let [np (len (.-Params (aget ctypes (.-Type t))))
+            args (make (slice V) np)]
+          (copy args (subslice (.-stack m) fp (+ fp np)))
+          (copy (subslice (.-stack m) fp) (.HostCall m t args (+ fp np)))
+          (return nil)))
+
+      (.run m t fp))))

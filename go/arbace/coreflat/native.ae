@@ -1,15 +1,17 @@
 ;; coreflat: CR12's pilot (doc/core/BACKEND-PILOT.md): a native image (arbace.kernel.native's: each accepted code command's
 ;; machine code, arm64's words with their forms or amd64's instructions with their forms and MCInst texts, and its exit table)
-;; checked at a function's first entry by the ISA's check (check_a64.go: a64i's decoder against the forms' own lowering;
+;; checked at a function's first entry by the ISA's check (arbace/corecheck's, registered here: check_a64.go: a64i's decoder against the forms' own lowering;
 ;; check_x86.go: x86i's decoder against the matcher's texts, the boundary set, the polls), mapped in process (native_linux.go),
 ;; and run as the command's body over CR3's frame: every exit of the code (a call, a trap's test, a memory access outside the
 ;; windows, a return of a value) runs the evaluator's own step of the operation, then the code resumes. A command the image
 ;; refuses, or the loader cannot take, keeps the evaluator's body. This file is the ISA-neutral half (CR12-A11 (a)).
 (in-ns 'go.arbace.coreflat) (go/file "native.go" :doc "coreflat: CR12's pilot (doc/core/BACKEND-PILOT.md): a native image checked by its ISA's decoder, mapped in process,\nits functions run as code commands' bodies over CR3's frame, each exit the evaluator's own step of the operation.\n" :imports [
+    [sha256 "crypto/sha256"]
     [binary "encoding/binary"]
     [hex "encoding/hex"]
     [fmt "fmt"]
     [runtime "runtime"]
+    [sort "sort"]
     [strconv "strconv"]
     [strings "strings"]
     [unsafe "unsafe"]
@@ -30,6 +32,7 @@
     ^{:tag bool :doc "Sj: setjmp's capture entry (queue 805, CR12-P32): never an exit the code takes; Resume is where Go enters the code\nagain when a longjmp returns to the capture (its operation Op, a dc.capture).\n"} Sj
     ^{:tag (slice int) :doc "WIn are the wide registers the step reads, made from the native area before it (BACKEND-PILOT.md §16).\n"} WIn
     ^{:tag int :doc "WOut is the wide register the step writes, copied into the native area after it; -1 for none.\n"} WOut
+    ^{:tag bool :doc "HasW: the exit's line lists wide registers, none or some (writeText).\n"} HasW
     ^{:tag string :doc "Cut is, for a call through a pointer some of whose candidates the image leaves out (arbace.kernel.native's\nmax-site-code and max-tcands), \"LEFT-OUT/ALL\"; \"\" for none.\n"} Cut
     ^{:tag (slice int) :doc "Addrs are, for a step that reads or writes memory by addresses in the frame's integer slots, those slots (attach; the\nwindows' choice, CR12-P53).\n"} Addrs))
 
@@ -67,7 +70,48 @@
     ^{:tag bool :doc "ahead: its direct callees checked and their entries filled, or none left to check (CR12-P44 (c)).\n"} ahead
     ^{:tag int :doc "by is the caller at whose first entry the function was checked, -1 when at its own from Go.\n"} by
     ^{:tag string :doc "why is its check's refusal, \"\" when it passed.\n"} why
+    ^{:tag int :doc "n is its instructions' number when they are not here (a sealed binary image's, native_bin.ae), else 0.\n"} n
+    ^{:tag (* lazyBody) :doc "lazy is its code command, when its body is not built yet (an image sealed with its unit, native_bin.ae).\n"} lazy
+    ^{:tag (slice int) :doc "place is its code command's place in the unit a seal was made with: the text's start, its length, where its attributes start,\nits integer and its float slots; nil for none.\n"} place
     ^{:tag int64 :doc "Firsts counts its armed native entries (0 or 1): a first entry by a native call that came to Go for its callees.\n"} Firsts))
+
+(go/method size "size is the number of the function's instructions.\n" ^int [^{:tag (* nativeFn)} f]
+  (return (max (.-n f) (+ (len (.-Words f)) (len (.-Insts f))))))
+
+(go/type x86Ins "x86Ins is an amd64 image's instruction: its offset, length, form and the matcher's MCInst text (CR12-A8 (a)).\n" (struct
+    ^{:tag int} Off
+    ^{:tag int} Len
+    ^{:tag string} Form
+    ^{:tag string} Text))
+
+(go/type x86Stats "x86Stats counts what checkX86 checked in a function.\n" (struct
+    ^{:tag int} Insts
+    ^{:tag int} Bytes
+    ^{:tag int} Branches
+    ^{:tag int} Polls
+    ^{:tag int} EntryPolls
+    ^{:tag int} Leas
+    ^{:tag int} Resumes
+    ^{:tag int} Jumps))
+
+(go/type ^:alias NativeFn "NativeFn is nativeFn, and X86Stats x86Stats, for the checks outside the package (arbace/corecheck).\n" nativeFn)
+(go/type ^:alias X86Stats x86Stats)
+
+(go/var ^{:tag (func [(* nativeFn)] [string]) :doc "CheckA64 is the check of an arm64 image's function, its refusal or \"\", arbace/corecheck's (its init sets it): nil in a program that\ndoes not link it, whose images are then refused, never run unchecked.\n"} CheckA64)
+
+(go/var ^{:tag (func [(* nativeFn)] [string x86Stats]) :doc "CheckX86 is amd64's, with what it counted.\n"} CheckX86)
+
+(go/const unlinked "check: no check of native images is linked (arbace/corecheck)")
+
+(go/func checkX86 "checkX86 is CheckX86, a refusal when none is linked.\n" [^{:tag (* nativeFn)} f] :results [string x86Stats]
+  (when (== CheckX86 nil)
+    (return unlinked (lit x86Stats)))
+  (return (CheckX86 f)))
+
+(go/type imageItem "imageItem is an item of an image's text: a function and its fn line's number of fields, or another line (a refused function's).\n" (struct
+    ^{:tag (* nativeFn)} fn
+    ^{:tag int} fields
+    ^{:tag string} line))
 
 (go/type NativeImage "NativeImage is a native image: its functions by index, and the report's lines (a function's verdict a line).\n" (struct
     ^{:tag (map int (* nativeFn))} Fns
@@ -77,12 +121,33 @@
     ^{:tag (map int int) :doc "aliasOf is the function each alias names (unit.fn-alias; CR12-P52): a native call by the alias carries the alias's index\nin its frame, as ci's Call by it does, and finds the function's entry in the alias's own place of fntab.\n"} aliasOf
     ^{:tag (map int (slice int)) :doc "aliases are each function's aliases.\n"} aliases
     ^{:tag (slice (* nativeFn)) :doc "checks are the functions checked, in order (ChecksText).\n"} checks
+    ^{:tag (slice imageItem) :doc "order is the text's items in its order (writeText), when their instructions are here.\n"} order
+    ^{:tag (slice byte) :doc "region is the code as it is mapped, offs each function's place in it: a binary image's (native_bin.ae), nil for a text\none's (layout makes it).\n"} region
+    ^{:tag (map int int)} offs
+    ^{:tag (slice byte) :doc "unit is the SHA-256 of the unit's text the image was sealed with, nil for none.\n"} unit
+    ^{:tag bool :doc "sealed: the seal is of this program's check: no function is checked again.\n"} sealed
+    ^{:tag string :doc "TextSum is a binary image's text's SHA-256, Emitter its emitter's key (none: not known), of its header.\n"} TextSum
+    ^{:tag string} Emitter
     ^{:tag string :doc "ISA is the image's ISA, its header's: arm64 (arbace-native 3; 1 before queue 819) or amd64 (arbace-native 4; 2 before queue 819, CR12-A11 (a)).\n"} ISA
     ^{:tag int :doc "callees is the image's callees line: one more than the largest function index a native call names (queue 692's review),\n-1 when the image has none (then no native call: the table's bound unknown).\n"} callees))
 
-(go/const ^{:doc "arenaWords is the native frames' stack's size in words (§15): the calls' records and the natively called frames' slots,\n8 MiB.\n"} arenaWords (<< 1 20))
+(go/const ^{:doc "arenaWords is the native frames' stack's size in words (§15): the calls' records and the natively called frames' slots,\n128 MiB (native-calls-1223: 8 MiB before, about 19,000 frames of 55 words, and a deeper recursion's every further call\nwas its step; now MaxDepth's frames of up to 64 words). Mapped once outside Go's heap (mapArena; NC1: a slice of it held the collector's goal past it), at the first activation that\nmay call natively; its pages the kernel's when they are first written.\n"} arenaWords (<< 1 24))
 
 (go/var ^{:tag (slice uint64) :doc "arena is the native frames' stack (§15; the main thread's only: no native call once a second thread exists), made at\nthe first entry.\n"} arena)
+
+(go/const ^{:doc "arenaSmall is the arena's words when the kernel refuses arenaWords' mapping (mapArena): 8 MiB of Go's heap, the size before\nnative-calls-1223.\n"} arenaSmall (<< 1 20))
+
+(go/var ^{:tag string :doc "NativeArena: tools/flatrun --native-arena sets it (native-calls-1223, NC1): \"\" the arena mapped outside Go's heap; \"heap\" a\nslice of Go's heap of arenaWords, as before the cure, the collector's goal doubled past it (the control); \"refused\" taken as a\nmapping the kernel refused, arenaSmall of Go's heap (the fallback's own run: flatrun's start asks for far more address space\nthan the mapping, so that no ulimit -v it starts under refuses it).\n"} NativeArena "")
+
+(go/func arenaLen "arenaLen makes the arena at the first activation that may call natively and answers its words: arenaWords mapped outside\nGo's heap (mapArena), or, when the kernel refuses the mapping, arenaSmall of Go's heap (NativeArena: heap and refused).\n" ^int []
+  (when (== arena nil)
+    (when (== NativeArena "heap")
+      (set! arena (make (slice uint64) arenaWords)))
+    (when (== NativeArena "")
+      (set! arena (mapArena arenaWords)))
+    (when (== arena nil)
+      (set! arena (make (slice uint64) arenaSmall))))
+  (len arena))
 
 (go/var ^{:tag int :doc "arenaTop is the arena's first free word at Go's level: an activation (a native function entered from Go) starts there.\n"} arenaTop)
 
@@ -106,13 +171,45 @@
 
 (go/var ^{:tag bool :doc "NativeWindowsStale: tools/flatrun --native-windows stale sets it (a control): a window kept when its slab was unmapped.\n"} NativeWindowsStale false)
 
+(go/var ^{:tag string :doc "NativeYieldDrop: tools/flatrun --native-yield-state sets it (controls, native-yield-1223): what a poll's yield and a step\nthat is no call leave out. gen: the windows not set again when the memory changed (Mem.Gen); sp, top, depth, arena: the C\nstack's pointer, the innermost frame, the depth of calls, the arena's top not published before other code may run.\n"} NativeYieldDrop "")
+
+(go/method again "again sets the windows again when the memory's slabs changed since they were set (crt's Mem.Gen: any mapping, unmapping,\nprotection or growth moves it), and ends native calls when a thread was started (the arena is the main thread's): asked at\nevery way back into the native code, after a call, a yield, or a load or store whose fault ran a handler\n(native-yield-1223).\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base ^bool call]
+  (when (and (!= (.-gen w) (.-Gen m)) (or call (!= NativeYieldDrop "gen")))
+    (.set w env m t base))
+  (when (!= (.-Sched (.-Sys (.-P t))) nil)
+    (aset env 21 0)))
+
+(go/func publish "publish leaves the thread as the evaluator's code run now must find it: the innermost frame, sfr, on top (its callers through a\nnative call chain, nativeFrames), the C stack's pointer, and the arena's first free word (a0 its address, 0: none).\n" [^{:tag (* ci/Thread)} t ^{:tag (slice uint64)} env ^{:tag (* ci/Frame)} sfr ^uint64 a0 ^bool call]
+  (when (or call (!= NativeYieldDrop "top"))
+    (set! (.-Top t) sfr))
+  (when (or call (!= NativeYieldDrop "sp"))
+    (set! (.-SP t) (aget env 22)))
+  (when (and (!= a0 0) (or call (!= NativeYieldDrop "arena")))
+    (set! arenaTop (conv int (/ (- (aget env 20) a0) 8)))))
+
+(go/func chainDepth "chainDepth is t's depth with the native frames of the chain counted: the budget at the entry less the context's word 35.\n" ^int [^{:tag (* ci/Thread)} t ^{:tag (slice uint64)} env]
+  (let [d (.-Depth t)]
+    (return (+ d (- (max 0 (- (.-MaxDepth (.-P t)) d)) (conv int (aget env 35)))))))
+
 (go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
 
 (go/const ^{:doc "pollBudget is the back edges a native function runs between two yields to Go (CR12-P9 (a), BACKEND-PILOT.md §14),\nchosen by measurement: at native-sample's kernel (about 9 ns a back edge) a yield every 140 µs (about 35 µs at 2 ns a back\nedge), a runtime.GC() beside it 1.7 ms on average against the poll's 4.4 ms at 65536, the loop 4 % slower than without\nthe poll (2 % the poll's instructions, 2 % the yields).\n"} pollBudget 16384)
 
 (go/var ^{:tag uint64 :doc "PollBudget is the countdown each entry starts from: pollBudget (tools/flatrun --native-poll-budget sets another, the\nprobe's control).\n"} PollBudget pollBudget)
 
+(go/func yieldEdges "yieldEdges is the back edges a poll's yield stands for, PollBudget, at most 2^30 (the probe's control sets 2^64-1).\n" ^int []
+  (when (> PollBudget (<< 1 30))
+    (return (<< 1 30)))
+  (return (conv int PollBudget)))
+
 (go/var ^{:tag bool :doc "YieldGosched: a yield calls runtime.Gosched (tools/flatrun --native-yield return clears it, the probe's\ncomparison).\n"} YieldGosched true)
+
+(go/func textHeld "textHeld is an image's text without its last line, `sha256 HEX`, which must be the SHA-256 of the lines before it (the emitter writes it).\nA text cut short, or changed anywhere, is refused before a line of it is read.\n" [^string text] :results [string error]
+  (let [at (+ (strings/LastIndex (strings/TrimSuffix text "\n") "\n") 1)
+        sum (sha256/Sum256 (conv (slice byte) (subslice text 0 at)))]
+    (when (!= (subslice text at) (+ "sha256 " (hex/EncodeToString (subslice sum 0)) "\n"))
+      (return "" (fmt/Errorf "native: a text image whose last line is not the SHA-256 of the lines before it: changed, cut short, or an earlier emitter's")))
+    (return (subslice text 0 at) nil)))
 
 (go/func ParseNative "ParseNative reads a native image's text.\n" [^string text] :results [(* NativeImage) error]
   (let [im (addr (lit NativeImage :Fns (lit (map int (* nativeFn))) :callees -1))
@@ -125,6 +222,10 @@
       (and (> (len ls) 0) (or (== (aget ls 0) "arbace-native 1 arm64") (== (aget ls 0) "arbace-native 2 amd64")))
       (return nil (fmt/Errorf "native: %q: an image of an earlier format (a native call's record of 6 words, before queue 819's 7); this loader reads arbace-native 3 (arm64) or 4 (amd64)" (aget ls 0)))
       :else (return nil (fmt/Errorf "native: not an image of arm64 (arbace-native 3) or amd64 (arbace-native 4)")))
+    (let [(values held err) (textHeld text)]
+      (when (!= err nil)
+        (return nil err))
+      (set! ls (strings/Split held "\n")))
     (range [i l (subslice ls 1)]
       (let [fs (strings/Fields l)]
         (when (== (len fs) 0)
@@ -137,6 +238,7 @@
                   (values ni _) (strconv/Atoi (aget fs 2))
                   (values body _) (strconv/Atoi (aget fs 4))]
               (set! cur (addr (lit nativeFn :Fn fid :NI ni :Body body :Name (aget fs 6) :NEntry -1 :NF -1 :WStride 3)))
+              (set! (.-order im) (append (.-order im) (lit imageItem :fn cur :fields (len fs))))
               (when (>= (len fs) 8)
                 (let [(values ne _) (strconv/Atoi (aget fs 7))]
                   (set! (.-NEntry cur) ne)))
@@ -180,6 +282,7 @@
               (let [x (lit nativeExit :Code code :Ret (== (aget fs 2) "ret") :Op op :Resume (conv uint64 res) :Name (aget fs 5) :Call (strings/HasPrefix (aget fs 5) "core.call") :Yield (== (aget fs 2) "yield") :WCopy (== (aget fs 2) "wcopy") :Sj (== (aget fs 2) "sj") :WOut -1)]
                 ;; the wide registers' lists (§16): w IN,IN.../OUT
                 (when (and (>= (len fs) 7) (strings/HasPrefix (aget fs 6) "w"))
+                  (set! (.-HasW x) true)
                   (let [io (strings/SplitN (subslice (aget fs 6) 1) "/" 2)]
                     (when (!= (len io) 2)
                       (return nil (fmt/Errorf "native: line %d: an exit's wide registers" (+ i 2))))
@@ -207,32 +310,38 @@
                 (return nil (fmt/Errorf "native: line %d: callees" (+ i 2))))
               (set! (.-callees im) n)))
           (case ["refused"]
-            (set! (.-Report im) (append (.-Report im) (+ (aget fs 1) "\t" (aget fs 2) "\trefused\t" (strings/Join (subslice fs 3) " ")))))
+            (.refusedLine im l)
+            (set! (.-order im) (append (.-order im) (lit imageItem :line l))))
           (default
             (return nil (fmt/Errorf "native: line %d: %q" (+ i 2) l))))))
     (return im nil)))
 
-(go/method check "check is the ISA's check of the function (check_a64.go, check_x86.go): its refusal, \"\" when it passed.\n" ^string [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
+(go/method refusedLine "refusedLine is the report's line of a function the emitter refused, its line of the text l.\n" [^{:tag (* NativeImage)} im ^string l]
+  (let [fs (strings/Fields l)]
+    (set! (.-Report im) (append (.-Report im) (+ (aget fs 1) "\t" (aget fs 2) "\trefused\t" (strings/Join (subslice fs 3) " "))))))
+
+(go/method ids "ids are the indices of the image's functions, in order.\n" ^{:tag (slice int)} [^{:tag (* NativeImage)} im]
+  (let [ids (make (slice int) 0 (len (.-Fns im)))]
+    (range [id _ (.-Fns im)]
+      (set! ids (append ids id)))
+    (sort/Ints ids)
+    (return ids)))
+
+(go/method check "check is the ISA's check of the function (arbace/corecheck's check_a64.go, check_x86.go): its refusal, \"\" when it passed.\n" ^string [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
   (when (== (.-ISA im) "amd64")
     (let [(values why _) (checkX86 f)]
       (return why)))
-  (let [why (checkWords f)]
-    (when (== why "")
-      (set! why (checkPolls f)))
-    (when (== why "")
-      (set! why (checkResumes f)))
-    (return why)))
+  (when (== CheckA64 nil)
+    (return unlinked))
+  (return (CheckA64 f)))
 
 (go/method CheckAll "CheckAll checks every function of the image by its ISA's check without mapping or running it (tools/flatrun\n--native-check: amd64's images checked on any host, CR12-A8): one line a refused function, then the counts.\n" ^string [^{:tag (* NativeImage)} im]
-  (let [ids (make (slice int) 0 (len (.-Fns im)))
+  (let [ids (.ids im)
         ^{:tag strings/Builder} b (zero strings/Builder)
         ^x86Stats tot (zero x86Stats)
         ok 0
         bad 0
         units 0]
-    (range [id _ (.-Fns im)]
-      (set! ids (append ids id)))
-    (sortInts ids)
     (range [_ id ids]
       (let [f (aget (.-Fns im) id)
             why ""]
@@ -262,6 +371,7 @@
     (return (.String b))))
 
 (go/method refuse "refuse takes the function out of the image, its reason in the report.\n" [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f ^string why]
+  (set! (.-why f) why)
   (delete (.-Fns im) (.-Fn f))
   (set! (.-Report im) (append (.-Report im) (fmt/Sprintf "%d\t%s\trefused-load\t%s" (.-Fn f) (.-Name f) why))))
 
@@ -283,7 +393,10 @@
     (set! (.-aliasOf im) (make (map int int)))
     (set! (.-aliases im) (make (map int (slice int)))))
   (aset (.-aliasOf im) a to)
-  (aset (.-aliases im) to (append (aget (.-aliases im) to) a)))
+  (aset (.-aliases im) to (append (aget (.-aliases im) to) a))
+  ;; a function whose entry is filled already (a sealed image's, at its attach): the alias's too
+  (when [f (aget (.-Fns im) to)] (and (!= f nil) (.-checked f) (or (!= (.-body f) nil) (!= (.-lazy f) nil)))
+    (.fill im f)))
 
 (go/method fnAt "fnAt is the image's function of the index id, an alias's its function; nil for none.\n" ^{:tag (* nativeFn)} [^{:tag (* NativeImage)} im ^int id]
   (when [(values t ok) (aget (.-aliasOf im) id)] ok
@@ -348,14 +461,30 @@
         (cond
           (> (.-Firsts f) 0) (set! first "armed")
           (and (> (.-Entries f) 0) (< (.-by f) 0)) (set! first "go"))
-        (.WriteString b (fmt/Sprintf "%d\t%s\t%d\t%d\t%s\t%s\n" (.-Fn f) (.-Name f) (+ (len (.-Words f)) (len (.-Insts f))) (.-by f) first (.-why f)))))
+        (.WriteString b (fmt/Sprintf "%d\t%s\t%d\t%d\t%s\t%s\n" (.-Fn f) (.-Name f) (.size f) (.-by f) first (.-why f)))))
     (return (.String b))))
 
+(go/method layout "layout is the code of the functions ids as it is mapped, and each one's place: the self-test first, arm64's add x0, x0, #1; ret,\namd64's inc rax; ret (CR12-A1 (a)); amd64's functions each at a 16-byte boundary, the gaps int3 (CR12-A10 (a)). A binary\nimage holds it (native_bin.ae): another layout is another format.\n" [^{:tag (* NativeImage)} im ^{:tag (slice int)} ids] :results [(slice byte) (map int int)]
+  (let [code (lit (slice byte) 0x00 0x04 0x00 0x91 0xc0 0x03 0x5f 0xd6)
+        offs (make (map int int))]
+    (when (== (.-ISA im) "amd64")
+      ;; at 16, mov eax, 1; xor ecx, ecx; cpuid; mov eax, ecx; ret (CR12-P48)
+      (set! code (lit (slice byte) 0x48 0xff 0xc0 0xc3 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc
+                      0xb8 0x01 0x00 0x00 0x00 0x31 0xc9 0x0f 0xa2 0x89 0xc8 0xc3)))
+    (range [_ id ids]
+      (let [f (aget (.-Fns im) id)]
+        (when (== (.-ISA im) "amd64")
+          (for [k (bit-and (len code) 15)] (and (!= k 0) (< k 16)) (inc! k)
+            (set! code (append code 0xcc))))
+        (aset offs id (len code))
+        (if (== (.-ISA im) "amd64")
+          (set! code (append code (spread (.-Code f))))
+          (range [_ w (.-Words f)]
+            (set! code (.AppendUint32 binary/LittleEndian code w))))))
+    (return code offs)))
+
 (go/method Prepare "Prepare maps every function's words in one region and checks the convention by a self-test (a function that fails\nis refused, the report says why); each function's words are checked by the decoder before it is first entered (verify).\n" [^{:tag (* NativeImage)} im]
-  (let [ids (make (slice int) 0 (len (.-Fns im)))]
-    (range [id _ (.-Fns im)]
-      (set! ids (append ids id)))
-    (sortInts ids)
+  (let [ids (.ids im)]
     ;; the native entries' table (§15): every function a native call names has its entry (queue 692's review: a callee refused
     ;; whole has no fn line, its entry 0, its calls the slow path); with no callees line, none (no native call: Run checks the
     ;; table's length)
@@ -366,26 +495,13 @@
       (range [_ id ids]
         (.refuse im (aget (.-Fns im) id) (fmt/Sprintf "an image of %s on %s" (.-ISA im) runtime/GOARCH)))
       (return))
-    ;; the self-test first: arm64's add x0, x0, #1; ret, amd64's inc rax; ret (CR12-A1 (a)); amd64's functions each at a
-    ;; 16-byte boundary, the gaps and the region's rest int3 (CR12-A10 (a))
-    (let [code (lit (slice byte) 0x00 0x04 0x00 0x91 0xc0 0x03 0x5f 0xd6)
-          fill (conv byte 0)
-          offs (make (map int int))]
+    ;; the code as it is mapped: the binary image's own (native_bin.ae), or laid out here; the region's rest int3 on amd64
+    (let [(values code offs) (values (.-region im) (.-offs im))
+          fill (conv byte 0)]
+      (when (== code nil)
+        (set! (values code offs) (.layout im ids)))
       (when (== (.-ISA im) "amd64")
-        ;; at 16, mov eax, 1; xor ecx, ecx; cpuid; mov eax, ecx; ret (CR12-P48)
-        (set! code (lit (slice byte) 0x48 0xff 0xc0 0xc3 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc
-                        0xb8 0x01 0x00 0x00 0x00 0x31 0xc9 0x0f 0xa2 0x89 0xc8 0xc3))
         (set! fill 0xcc))
-      (range [_ id ids]
-        (let [f (aget (.-Fns im) id)]
-          (when (== (.-ISA im) "amd64")
-            (for [k (bit-and (len code) 15)] (and (!= k 0) (< k 16)) (inc! k)
-              (set! code (append code fill))))
-          (aset offs id (len code))
-          (if (== (.-ISA im) "amd64")
-            (set! code (append code (spread (.-Code f))))
-            (range [_ w (.-Words f)]
-              (set! code (.AppendUint32 binary/LittleEndian code w))))))
       (let [(values base err) (mapCode code fill)]
         (when (!= err nil)
           (range [_ id ids]
@@ -408,16 +524,17 @@
             (set! (.-addr f) (+ base (conv uintptr (aget offs id))))
             (set! (.-entry f) (entryAt (.-addr f)))))))))
 
-(go/func sortInts [^{:tag (slice int)} a]
-  (for [i 1] (< i (len a)) (inc! i)
-    (for [j i] (and (> j 0) (< (aget a j) (aget a (- j 1)))) (dec! j)
-      (set! (values (aget a j) (aget a (- j 1))) (values (aget a (- j 1)) (aget a j))))))
-
 (go/method ReportText "ReportText is the report: a line a function (its index, name, verdict and detail), the native ones with their runs.\n" ^string [^{:tag (* NativeImage)} im]
   (let [b (addr (lit strings/Builder))]
     (range [_ l (.-Report im)]
       (.WriteString b (+ l "\n")))
-    (range [_ f (.-used im)]
+    ;; the functions of an image sealed with its unit whose steps no exit has asked for (native_bin.ae) after the others
+    (let [fs (append (lit (slice (* nativeFn))) (spread (.-used im)))]
+     (range [_ id (.ids im)]
+       (when [f (aget (.-Fns im) id)] (!= (.-lazy f) nil)
+         (set! (.-counts f) (make (slice int64) (len (.-Exits f))))
+         (set! fs (append fs f))))
+     (range [_ f fs]
       (when (.-bad f)
         (continue))
       (let [by (make (map string int64))
@@ -443,7 +560,7 @@
                   (set! cuts (append cuts (.-Cut x)))))
               (when (> (len cuts) 0)
                 (set! sj (+ sj (fmt/Sprintf "; %d calls cut, the candidates left out: %s" (len cuts) (strings/Join cuts ", "))))))
-            (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields; %d nested%s\n" (.-Fn f) (.-Name f) (+ (len (.-Words f)) (len (.-Insts f))) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f) (.-Nested f) sj))))))
+            (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields; %d nested%s\n" (.-Fn f) (.-Name f) (.size f) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f) (.-Nested f) sj)))))))
     (return (.String b))))
 
 (go/method CensusText "CensusText is the census (queue 862): a line an exit that ran a step: the function's index and name, the operation's\npre-order index (-1 a wide yield's copy), its name and the count (arbace.kernel.native.census reads it with the unit).\n" ^string [^{:tag (* NativeImage)} im]
@@ -538,7 +655,7 @@
     (let [seen (make (map int bool))]
       (range [_ o pre]
         (when (and (== (.-Name o) "core.call") (has o "fn"))
-          (when [(values v ok) (assert int64 (aget (.-Attrs o) "fn"))] (and ok (not (aget seen (conv int v))))
+          (when [(values v ok) (assert int64 (.val o "fn"))] (and ok (not (aget seen (conv int v))))
             (aset seen (conv int v) true)
             (set! (.-callees f) (append (.-callees f) (conv int v)))))))
     (set! (.-used im) (append (.-used im) f))
@@ -549,6 +666,9 @@
     (set! (.-body f) b0)
     (when [(values wb ok) (assert (* wbody) s)] ok
       (set! (.-wb (.-body f)) wb))
+    ;; checked when its image was made (native_bin.ae): native calls may enter it from the first
+    (when (.-checked f)
+      (.fill im f))
     (return (.-body f))))
 
 (go/type nativeBody "nativeBody is a code command's body run natively: its function, the evaluator's steps its exits run, the evaluator's\nbody (a label's entry, never met: no jump enters a function from outside).\n" (struct
@@ -574,7 +694,7 @@
   (let [k (+ 3 (* 3 i))]
     (when (>= i 4) ; the spare windows, after the context's first 29 words (§32)
       (set! k (+ 29 (* 3 (- i 4)))))
-    (when (or (== s nil) (< (len (.-B s)) 8) (and write (.-RO s)))
+    (when (or (== s nil) (< (len (.-B s)) 8) (.-NA s) (and write (.-RO s)))
       (aset env k 0)
       (aset env (+ k 1) 0)
       (aset env (+ k 2) 0)
@@ -713,6 +833,12 @@
     ;; crt's FFlags and RoundMode (queue 737): the software formats' routines read the rounding direction and raise FE_INEXACT
     (aset env 27 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/FFlags)))))
     (aset env 28 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/RoundMode)))))
+    ;; the depth's budget (cr12-depth-1222, the context's word 35): the calls the native code may make before ci's MaxDepth, which
+    ;; t.Depth counts to this frame; each native call counts it down, each native return up. A step from a natively called frame
+    ;; counts the native frames above this one, budget less the word, in t.Depth while it runs, so that the step's calls fault at
+    ;; the evaluator's depth
+    (let [budget (max 0 (- (.-MaxDepth p) (.-Depth t)))]
+      (aset env 35 (conv uint64 budget)))
     (let [base arenaTop
           ^{:tag uint64} a0 0
           ;; a natively called frame's wide step's frame while it runs, its entry in wfr (queue 819)
@@ -727,12 +853,10 @@
                   (.Unlock wmu))
                 (when (!= a0 0)
                   (set! arenaTop base)))))
-      (when (and NativeCalls (== (.-Sched (.-Sys p)) nil) (> (len (.-fntab im)) 0) (< base (- arenaWords 4096)))
-        (when (== arena nil)
-          (set! arena (make (slice uint64) arenaWords)))
+      (when (and NativeCalls (== (.-Sched (.-Sys p)) nil) (> (len (.-fntab im)) 0) (< base (- (arenaLen) 4096)))
         (set! a0 (addrOf (addr (aget arena 0))))
         (aset env 20 (+ a0 (conv uint64 (* 8 base))))
-        (aset env 21 (+ a0 (conv uint64 (* 8 arenaWords))))
+        (aset env 21 (+ a0 (conv uint64 (* 8 (len arena)))))
         (aset env 24 (addrOf (addr (aget (.-fntab im) 0)))))
       (let [cur f]
         (while true
@@ -745,6 +869,8 @@
             (set! cur f)
             (when (or nested (!= (aget env 19) (conv uint64 (.-Fn f))))
               (set! cur (.fnAt im (conv int (aget env 19))))
+              (when (and (!= cur nil) (!= (.-lazy cur) nil))
+                (.build (.-lazy cur)))
               (when (or (== cur nil) (== (.-body cur) nil))
                 (panic (fmt/Sprintf "coreflat: native: an exit of function %d, not in the image" (aget env 19)))))
             (when (or (== code 0) (== code 1))
@@ -768,6 +894,24 @@
                       (moveStack)))
                   (do
                     (inc! (.-Yields cur))
+                    ;; with threads or a timer, a yield is its PollBudget back edges, each counted as the interpreter counts
+                    ;; them (ci's BackEdges; crt-signals-1223, atomic-spin-1223): a native loop with no call, spinning on a flag
+                    ;; another thread or a handler sets, lets it run. What runs there finds the thread as a step's evaluator does:
+                    ;; the innermost frame, the C stack's pointer, the depth and the arena's top (a handler's own native calls
+                    ;; start above this chain's); and it may have mapped, unmapped or protected memory, moved the heap or
+                    ;; started a thread: the windows again, as after a call's step (native-yield-1223)
+                    (when (.-Watch (.-Sys p))
+                      (let [sfr fr
+                            depth (.-Depth t)]
+                        (when nested
+                          (set! sfr (nativeFrames (subslice env 0) fr))
+                          (when (!= NativeYieldDrop "depth")
+                            (set! (.-Depth t) (chainDepth t (subslice env 0)))))
+                        (publish t (subslice env 0) sfr a0 false)
+                        (ci/BackEdges t (yieldEdges))
+                        (set! (.-Depth t) depth)
+                        (set! (.-Top t) fr)
+                        (.again win (subslice env 0) m t (.-Base fr) false)))
                     (when YieldGosched
                       (runtime/Gosched))
                     (when NativeStackMove
@@ -806,10 +950,7 @@
                 (inc! (aget (.-counts cur) (- (conv int code) 2)))
                 ;; the evaluator's view of the innermost frame: its frame on top, the C stack's pointer, the arena's top for an
                 ;; activation the step makes
-                (set! (.-Top t) sfr)
-                (set! (.-SP t) (aget env 22))
-                (when (!= a0 0)
-                  (set! arenaTop (conv int (/ (- (aget env 20) a0) 8))))
+                (publish t (subslice env 0) sfr a0 (.-Call x))
                 ;; the step's wide operands from the native area (§16): the frame Go entered's, or a natively called frame's own
                 ;; (queue 819, CR12-P36 (b)), its Go registers the step's frame's while it runs
                 (when wide
@@ -830,9 +971,13 @@
                   (when (!= a0 0)
                     (set! arenaTop base))
                   (return (.Run (.-S st) fr)))
-                (if (!= (.-E st) nil)
-                  ((.-E st) sfr)
-                  (.Run (.-S st) sfr))
+                (let [depth (.-Depth t)]
+                  (when nested
+                    (set! (.-Depth t) (chainDepth t (subslice env 0))))
+                  (if (!= (.-E st) nil)
+                    ((.-E st) sfr)
+                    (.Run (.-S st) sfr))
+                  (set! (.-Depth t) depth))
                 (when NativeStackMove
                   (moveStack))
                 (when (>= (.-WOut x) 0)
@@ -844,16 +989,12 @@
                   (set! wpend nil))
                 (aset env 22 (.-SP t))
                 (set! (.-Top t) fr)
+                ;; a call, or the handler of a load's or store's fault, may have mapped memory or moved the heap: the windows again
+                (.again win (subslice env 0) m t (.-Base fr) (.-Call x))
                 ;; the slabs a step's addresses lie in: a window each, when none covers them
                 (when (and NativeWindows (> (len (.-Addrs x)) 0))
                   (range [_ k (.-Addrs x)]
                     (.cover win (subslice env 0) m (conv uint64 (aget (.-I sfr) k)))))
-                ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing); a
-                ;; second thread ends native calls (the arena is the main thread's)
-                (when (.-Call x)
-                  (.set win (subslice env 0) m t (.-Base fr))
-                  (when (!= (.-Sched (.-Sys p)) nil)
-                    (aset env 21 0)))
                 (aset env 15 (.-Resume x))))))))
     (return ci/CNext)))
 
@@ -879,9 +1020,12 @@
 (go/type memWindows "memWindows are the slabs the context's four windows cover (CR12-P53): the first the stack's, the second and third any\nwritable slab's (the data's and the heap's to begin with), the fourth a read-only one's, for loads; turn counts the slabs\ncover put in the second and third. The last two are spare (§32): the writable slabs that lost the second or the third\nwindow last, which only the allocator's code asks, out of line.\n" (struct
     ^{:tag (array 6 (* crt/Slab))} s
     ^{:tag int} turn
-    ^{:tag int} spare))
+    ^{:tag int} spare
+    ^{:tag uint64 :doc "gen is the memory's Gen when the windows were last set\n"} gen))
 
-(go/const ^{:doc "ctxWords is the words of the context (native.ae's env-words, then the spare windows' six); both image checks refuse code\nthat reaches past them.\n"} ctxWords 35)
+(go/const ^{:doc "ctxWords is the words of the context (native.ae's env-words, then the spare windows' six, then the depth's budget:\ncr12-depth-1222); both image checks refuse code that reaches past them.\n"} ctxWords 36)
+
+(go/const ^{:doc "CtxWords is ctxWords, for the checks outside the package (arbace/corecheck).\n"} CtxWords ctxWords)
 
 (go/func firstSlab "firstSlab is the slab the window i covers to begin with: the thread's stack, the data, the heap, the read-only data. A second\nthread's stack is its own slab (base an address of its frame's), a mapping of the program.\n" ^{:tag (* crt/Slab)} [^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base ^int i]
   (switch i
@@ -896,6 +1040,7 @@
   (return nil))
 
 (go/method set "set writes the context's windows, at an entry from Go (each its first slab) and after a call's step, which may have unmapped,\nremapped or grown any slab: one that the memory no longer has (its window would reach bytes the program gave back) gives its\nwindow to the first slab again.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base]
+  (set! (.-gen w) (.-Gen m))
   (range [i s (.-s w)]
     (when (or (== s nil) (and (!= s (.Slab m (.-Base s))) (not NativeWindowsStale)))
       (set! s (firstSlab m t base i))
@@ -904,7 +1049,7 @@
 
 (go/method cover "cover gives a window to the slab that holds a, an address a load's, a store's, a copy's or a fill's step was given because no\nwindow held it (CR12-P53): a mapping of the program's (musl's malloc maps its groups), which every later access would step for.\nA writable slab takes the second and the third window in turn, the slab it takes it from the spare window it was in or, of the\ntwo in turn, another (§32); a read-only one the fourth. Which slabs the windows cover\nchanges only which accesses step, never what one gives.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^uint64 a]
   (let [s (.Slab m a)]
-    (when (or (== s nil) (< (len (.-B s)) 8))
+    (when (or (== s nil) (< (len (.-B s)) 8) (.-NA s))
       (return))
     (range [_ o (subslice (.-s w) 0 4)]
       ;; held: the step had another reason (the slab's last bytes, a NaN)

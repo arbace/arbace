@@ -42,6 +42,9 @@ check() { # NAME WANT-RUNS [LOG ERE]: WANT-RUNS 0 (none ran) or 1 (some ran); wi
 genv() { # [oracle]: in a subshell's caller
   oracle=${1:-}; root=$R
   . "$R/bin/lib/tmpdir.bash"
+  # a test never reaches for the network: bin/repr-python's pins fetch nothing that is not on the host (REPR_PYTHON_OFFLINE, its
+  # refusal naming the file; a host without pyperformance's tarball fails the row rather than downloading it)
+  export REPR_PYTHON_OFFLINE=1
   eval "$(sed -n '/^\. "\$root\/bin\/lib\/repr-python\/python-pin.bash"/,/^\. "\$root\/bin\/lib\/repr-llvm\/llvm-pin.bash"/p' "$R/bin/gate")"
 }
 names() { echo "llvm=$REPR_LLVM_BIN clang++=$ARBACE_CLANGXX ocamlc=$ARBACE_OCAMLC chez=$CHEZ chibi=$CHIBI python=$ARBACE_PYTHON" | sed "s|$w/||g"; }
@@ -137,13 +140,14 @@ check "the pins step's :cpp with --oracle" 1
 export ARBACE_LLVM_HOME=$w/none ARBACE_OCAML_HOME=$w/none ARBACE_CHEZ_HOME=$w/none ARBACE_CHIBI_HOME=$w/none ARBACE_PYTHON_HOME=$w/none
 standin "$w/standin-llvm" llvm-as opt lli FileCheck clang
 standin "$w/standin-rust" rustc rustdoc
-sed -n '/^if \[ -z "\${GATE_CLEAN_INNER:-}" \] && \[ -z "\$pins" \]/,/^\. "\$root\/bin\/lib\/repr-haskell\/ghc-pin.bash"/p' "$R/bin/gate" > "$w/startup.bash"
-[ -s "$w/startup.bash" ] || { echo "FAIL bin/gate's startup lines not found in $R/bin/gate"; fail=1; }
+# (with the names it drops, steps_env_ok and gate_heavy_ok, which stand above those lines since gate-steps-1223)
+{ sed -n '/^gate_pin_vars="/,/"$/p; /^steps_env_ok() {/,/^}/p; /^gate_heavy_ok() {/,/^}/p' "$R/bin/gate"; sed -n '/^if \[ -z "\${GATE_CLEAN_INNER:-}" \] && \[ -z "\$pins" \]/,/^\. "\$root\/bin\/lib\/repr-haskell\/ghc-pin.bash"/p' "$R/bin/gate"; } > "$w/startup.bash"
+grep -q gate_scrub_env "$w/startup.bash" || { echo "FAIL bin/gate's startup lines not found in $R/bin/gate"; fail=1; }
 v762=; grep -q 'ghc_pin_env ${oracle:+--oracle}' "$R/bin/gate" && v762=1
 for crop in scheme llvm $([ -n "$v762" ] && echo rust); do
   cmd=$(awk -F'\t' -v c="$crop" '$1 == c { print $3 }' "$w/crop-pins.tsv")
   ( export CHEZ=$w/standin/chez CHIBI=$w/standin/chibi-scheme REPR_LLVM_BIN=$w/standin-llvm ARBACE_RUSTC=$w/standin-rust/rustc
-    oracle= pins=1 clean= plan_only= root=$R; . "$R/bin/lib/tmpdir.bash"; cd "$R" && . "$w/startup.bash" 2>"$w/startup-$crop.err"
+    oracle= pins=1 clean= plan_only= steps= root=$R; . "$R/bin/lib/tmpdir.bash"; cd "$R" && . "$w/startup.bash" 2>"$w/startup-$crop.err"
     GATE_ORACLE= bash -c "$cmd" ) > "$w/caller-$crop.log" 2>&1
   case $crop in scheme) m='PIN chez' ;; llvm) m='PIN no LLVM at the pin' ;; rust) m='rustc at the pin absent' ;; esac
   check "a caller's CHEZ, CHIBI, REPR_LLVM_BIN, ARBACE_RUSTC (stand-ins), bin/gate --pins's startup, then :$crop" 0 "$w/caller-$crop.log" "$m"

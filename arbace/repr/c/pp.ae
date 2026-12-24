@@ -348,6 +348,13 @@
   (let [es (remove #(= "" %) elems)]
     (if (empty? es) "" (clean (str/join "/" es)))))
 
+(defn- real-file
+  "The name of the file token t was read from, as it was opened: a quoted #include, __has_include, #embed and __has_embed search its
+  directory, never the presumed name a #line gave (gcc; leftovers-1222 row 22: `#line 500 \"tw2.h\"` then `#include \"tw2.h\"` in
+  another directory; the review of cpp-left-1222: #embed's and __has_embed's)."
+  ^String [^Tok t]
+  (if-let [^CFile f (.-pf t)] (.-name f) ""))
+
 (defn- dir-of
   "filepath.Split's directory, cleaned."
   ^String [^String p]
@@ -550,9 +557,11 @@
               deferred (volatile! false)
               g (binding [*deferred* deferred] (p-group p false))
               r [g (vec errs)]]
-          ;; item 414: a file whose executed directives number its lines is parsed anew for each unit (its own CFile)
-          (when-not @deferred (.put ^java.util.concurrent.ConcurrentHashMap file-cache key r))
-          r))))
+          ;; item 414: a file whose executed directives number its lines is parsed anew for each unit (its own CFile); leftovers-1222
+          ;; row 6: and for each entry (group: its third element true)
+          (if @deferred
+            (conj r true)
+            (do (.put ^java.util.concurrent.ConcurrentHashMap file-cache key r) r))))))
 
 (def ^:dynamic *reentry*
   "Arbace (CS275 (b)): when true (ci's read, arbace.c.run), the main file entered again (#include __FILE__) is read as a file
@@ -579,7 +588,10 @@
                     (parse-file name f (:trigraphs (.-cfg c))))))]
         (when r
           (doseq [e (r 1)] (eh c e))
-          (.put ^HashMap (.-groups c) name (r 0))
+          ;; leftovers-1222 row 6: a file whose executed #line numbers its lines (parse-file's third element) is parsed anew for each
+          ;; entry, its own CFile: a #line one entry executes (inside a conditional group) numbers none of another entry's lines
+          ;; (gcc: data/leftovers/run/y/c4.c's `2 2 501 7`; one CFile for both gave `2 2 501 501`)
+          (when-not (get r 2) (.put ^HashMap (.-groups c) name (r 0)))
           (r 0))))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -675,7 +687,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Expansion (cc's expand and subst; [1] Spinellis, pp. 1-3)
 
-(declare parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
+(declare macro-pragma! parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
 
 (def ^:dynamic *paste-at*
   "Arbace: the invocation's macro name token while its replacement list is substituted: where gcc places a pasting error
@@ -750,7 +762,8 @@
                   v (expression c (toks w) true)]
               (ts-prepend ts [(num-tok t (str (uv (or v 0))))])
               (recur ts))
-            (= s "_Pragma") (do (parse-pragma c ts) (recur ts))
+            (= (.-ch t) :PRAGMA-NOW) (do (if outer (macro-pragma! c t s) (.add w t)) (recur ts))
+            (= s "_Pragma") (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
             (and hs (contains? hs s)) (when (= (ret) ::more) (recur ts))
             :else
             (let [m (macro c t s)]
@@ -1178,10 +1191,46 @@
 
 (defn- record! [^Cpp c entry] (.add ^ArrayList (.-layer c) entry))
 
+(defn- push-operator!
+  "A `_Pragma`'s control line, below the ones waiting: a line's operators (a macro's two, `_Pragma(\"pack(push, 1)\")
+  _Pragma(\"pack(2)\")`) are executed in the order they are read, as gcc's (c-left-3-1223; cc's pushes run the last one first)."
+  [^Cpp c v]
+  (let [waiting? (fn [x] (and (vector? x) (<= 3 (count x)) (= :control (x 0)) (= :operator (x 2))))
+        ^ArrayList s (.-stack c)]
+    (if-not (waiting? (slot c TOS))
+      (push! c v)
+      (let [i (int (loop [i (.size s)] (if (and (pos? i) (waiting? (.get s (int (dec i))))) (recur (dec i)) i)))]
+        (.add s i v)))))
+
+(declare pragma!)
+
+(defn- pragma-line
+  "The control line `#pragma TEXT`, its tokens at the token t."
+  [^Cpp c ^Tok t ^String text]
+  (let [f (lex/new-file "_Pragma_" (.getBytes text "ISO-8859-1"))
+        sc (lex/scanner f (fn [m] (eh c m)))]
+    (loop [acc [(Tok. \# "#" "" (.-pf t) (.-po t) nil nil)
+                (Tok. :IDENTIFIER "pragma" "" (.-pf t) (.-po t) nil nil)]]
+      (let [x (lex/scan0 sc)]
+        ;; Arbace: the end of the text ends the line (cc's loops forever on _Pragma(""))
+        (cond
+          (= (ch x) \newline) (conj acc x)
+          (= (ch x) :eof) (conj acc (Tok. \newline "\n" "" nil 0 nil nil))
+          :else (recur (conj acc x)))))))
+
+(defn- macro-pragma!
+  "A push_macro or pop_macro operator executed where the text has it, so that the next token of its line sees it; its control line then
+  gives the form alone."
+  [^Cpp c t text]
+  (let [line (pragma-line c t text)]
+    (pragma! c line)
+    (push-operator! c [:control line :operator :done])))
+
 (defn- parse-pragma
-  "cpp.parsePragma: _Pragma ( string-literal ) destringized (6.10.11) into a #pragma control line,
-  executed next."
-  [^Cpp c ts]
+  "cpp.parsePragma: _Pragma ( string-literal ) destringized (6.10.11) into a #pragma control line, executed next (push-operator!). A
+  push_macro or pop_macro is executed at once (macro-pragma!) in the text itself or a replacement list (`outer`); in a macro's argument
+  it is the token given back, executed when the argument's expansion comes to the text, as gcc's CPP_PRAGMA (review-c-left-3-1223's prag1.c)."
+  [^Cpp c ts outer eval]
   (let [[^Tok t skip] (ts-peek-non-blank ts)]
     (ts-skip ts (inc (long skip)))
     (if-not (= (.-ch t) \()
@@ -1198,18 +1247,12 @@
             (ts-skip ts (inc (long skip)))
             (when-not (= (.-ch t3) \)) (eh c (str (pos-str t3) ": expected '('")))
             (let [s (-> (subs s 1 (dec (count s))) (.replace "\\\"" "\"") (.replace "\\\\" "\\"))
-                  _ (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
-                  f (lex/new-file "_Pragma_" (.getBytes ^String s "ISO-8859-1"))
-                  sc (lex/scanner f (fn [m] (eh c m)))
-                  line (loop [acc [(Tok. \# "#" "" (.-pf t) (.-po t) nil nil)
-                                   (Tok. :IDENTIFIER "pragma" "" (.-pf t) (.-po t) nil nil)]]
-                         (let [x (lex/scan0 sc)]
-                           ;; Arbace: the end of the text ends the line (cc's loops forever on _Pragma(""))
-                           (cond
-                             (= (ch x) \newline) (conj acc x)
-                             (= (ch x) :eof) (conj acc (Tok. \newline "\n" "" nil 0 nil nil))
-                             :else (recur (conj acc x)))))]
-              (push! c [:control line :operator]))))))))
+                  now? (re-find #"^\s*(?:push|pop)_macro\b" s)]
+              (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
+              (cond
+                (and now? outer) (macro-pragma! c t s)
+                (and now? (not eval)) (Tok. :PRAGMA-NOW s "" (.-pf t) (.-po t) nil nil)
+                :else (push-operator! c [:control (pragma-line c t s) :operator])))))))))
 
 (defn- line-text
   "A directive's tokens as text, single spaces where the source has separators."
@@ -1256,12 +1299,19 @@
 
 (declare expression conditional-expression)
 
+(defn- u8-unsigned?
+  "Whether the character constant's text `s` is a u8 one of an unsigned type: C23's char8_t, and C++'s where char8_t is a keyword (from
+  C++20, or -fchar8_t: __cpp_char8_t is defined); C++17's is a char."
+  [^Cpp c ^String s]
+  (and (.startsWith s "u8") (or (not (:cxx (.-cfg c))) (some? (.get ^HashMap (.-macros c) (mkey "__cpp_char8_t"))))))
+
 (defn- char-const-value
   "charConstValue: a character constant's value (char signed, as on linux/amd64)."
   ^long [^Cpp c ^Tok t]
   (let [s (.-src t)
         long? (= (.-ch t) :LONGCHARCONST)
-        u8? (.startsWith ^String s "u8") ; Arbace (CS143): a u8 character constant is unsigned (char8_t, C23 6.4.4.5)
+        ;; Arbace (CS143): a u8 character constant is unsigned (char8_t, C23 6.4.4.5; C++ from C++20 on, a char before)
+        u8? (u8-unsigned? c s)
         s (cond long? (subs s 1) (.startsWith ^String s "u8") (subs s 2) :else s)
         s (subs s 1 (dec (count s)))
         byte? (not long?)
@@ -1351,7 +1401,7 @@
     (cond
       (nil? nm) (do (eh c (str (pos-str t) ": invalid argument")) false)
       next (boolean (some #(has-file? c (join % nm)) (include-next-paths c)))
-      quoted (boolean (some (fn [v] (has-file? c (join (if (= v "") (let [f ^String (nth (lex/tok-position t) 0)
+      quoted (boolean (some (fn [v] (has-file? c (join (if (= v "") (let [f (real-file t)
                                                                          i (.lastIndexOf f "/")]
                                                                      (if (neg? i) "" (subs f 0 (inc i))))
                                                              v)
@@ -1374,7 +1424,7 @@
                                         ;; Arbace (CS143): a u8 character constant is unsigned in #if (C23 6.4.4.5), and a u or U one
                                         ;; (queue 874); an L one is the target's wchar_t, an int: from 0x80000000 negative (libcpp's
                                         ;; wide_str_to_charconst)
-                                        (cond (= (ch t) :CHARCONST) (if (.startsWith ^String (src t) "u8") (UVal. v) v)
+                                        (cond (= (ch t) :CHARCONST) (if (u8-unsigned? c (src t)) (UVal. v) v)
                                               (.startsWith ^String (src t) "L") (if (>= (long v) 0x80000000) (- (long v) 0x100000000) v)
                                               :else (UVal. v))))
       :IDENTIFIER
@@ -1466,13 +1516,13 @@
       \+ (do (ts-shift s) (if (no-right-operand? c s t) 0 (unary-expression c s eval)))
       \- (do (ts-shift s) (if (no-right-operand? c s t) 0
                             (let [e (unary-expression c s eval)]
-                              (if (and eval (typed? e)) (if (u? e) (UVal. (- (uv e))) (unchecked-negate (long e))) e))))
+                              (if (and eval (typed? e)) (if (u? e) (UVal. (unchecked-negate (uv e))) (unchecked-negate (long e))) e))))
       \~ (do (ts-shift s) (if (no-right-operand? c s t) 0
                             (let [e (unary-expression c s eval)]
                               (if (and eval (typed? e)) (if (u? e) (UVal. (bit-not (uv e))) (bit-not (long e))) e))))
       \! (do (ts-shift s) (if (no-right-operand? c s t) 0
                             (let [e (unary-expression c s eval)]
-                              (if eval (if (and (typed? e) (zero? (uv e))) 1 0) e))))
+                              (if (and eval (typed? e) (zero? (uv e))) 1 0)))) ; an int, evaluated or not
       (primary-expression c s eval))))
 
 (defn- left-assoc
@@ -1488,6 +1538,12 @@
                 (recur (f lhs rhs eval t)))))
         lhs))))
 
+(defn- unevaluated
+  "An operation of an operand not evaluated: its value unused, its type the operands' (the conditional's other operand is converted to it,
+  C 6.5.16/5; fault-classes-1223)."
+  [lhs rhs]
+  (if (and (typed? lhs) (u? rhs)) (UVal. (uv lhs)) lhs))
+
 (defn- arith2
   "A binary arithmetic operation: the signed result a Long, the unsigned an UVal."
   [fs fu]
@@ -1496,7 +1552,7 @@
       (if (and (not (u? lhs)) (not (u? rhs)))
         (fs (long lhs) (long rhs))
         (UVal. (long (fu (uv lhs) (uv rhs)))))
-      lhs)))
+      (unevaluated lhs rhs))))
 
 (defn- divop [^Cpp c fs fu]
   (fn [lhs rhs eval ^Tok t]
@@ -1506,7 +1562,7 @@
         (if (and (not (u? lhs)) (not (u? rhs)))
           (fs (long lhs) (long rhs))
           (UVal. (long (fu (uv lhs) (uv rhs))))))
-      lhs)))
+      (unevaluated lhs rhs))))
 
 (defn- multiplicative-expression [^Cpp c s eval]
   (left-assoc c s eval unary-expression
@@ -1522,18 +1578,19 @@
 (defn- shift-expression [^Cpp c s eval]
   (left-assoc c s eval additive-expression
               {:LSH (fn [lhs rhs eval _]
-                      ;; cc: x << uint(y), the result the left operand's type unless the right is unsigned and the left signed
+                      ;; cc: x << uint(y); the result the left operand's type (C 6.5.8/3, libcpp's num_lshift and num_rshift; fault-classes-1223:
+                      ;; an unsigned right operand had made a signed left one unsigned, `(-8 >> 1u) < 0` false)
                       (if (and eval (typed? lhs) (typed? rhs))
                         (cond
                           (and (not (u? lhs)) (not (u? rhs))) (ushl (long lhs) (long rhs))
-                          (not (u? lhs)) (UVal. (ushl (long lhs) (uv rhs)))
+                          (not (u? lhs)) (ushl (long lhs) (uv rhs))
                           :else (UVal. (ushl (uv lhs) (uv rhs))))
                         lhs))
                :RSH (fn [lhs rhs eval _]
                       (if (and eval (typed? lhs) (typed? rhs))
                         (cond
                           (and (not (u? lhs)) (not (u? rhs))) (sshr (long lhs) (long rhs))
-                          (not (u? lhs)) (UVal. (ushr (long lhs) (uv rhs)))
+                          (not (u? lhs)) (sshr (long lhs) (uv rhs))
                           :else (UVal. (ushr (uv lhs) (uv rhs))))
                         lhs))}))
 
@@ -1565,7 +1622,8 @@
       (do (ts-shift s)
           (let [eval (if (is-zero? c lhs) false eval)
                 rhs (inclusive-or-expression c s eval)]
-            (recur (if (or (is-zero? c lhs) (is-zero? c rhs)) 0 lhs) eval)))
+            ;; (1, an int, C 6.5.14/3: cc's gives the left operand, `(2 && 3) == 1` false)
+            (recur (if (or (is-zero? c lhs) (is-zero? c rhs)) 0 1) eval)))
       lhs)))
 
 (defn- logical-or-expression [^Cpp c ^Toks s eval]
@@ -1574,7 +1632,8 @@
       (do (ts-shift s)
           (let [eval (if (is-non-zero? lhs) false eval)
                 rhs (logical-and-expression c s eval)]
-            (recur (if (or (is-non-zero? lhs) (is-non-zero? rhs)) 1 lhs) eval)))
+            ;; (0, an int, C 6.5.15/3: `(0u || 0) - 1 < 0`)
+            (recur (if (or (is-non-zero? lhs) (is-non-zero? rhs)) 1 0) eval)))
       lhs)))
 
 (defn- conditional-expression [^Cpp c ^Toks s eval]
@@ -1582,12 +1641,12 @@
     (if (= (rune-of s) \?)
       (do (ts-shift s)
           (let [nz (is-non-zero? e)
-                e2 (conditional-expression c s nz)
+                e2 (conditional-expression c s (and eval nz))
                 t (token s)]
             (if-not (= (ch t) \:)
               (do (eh c (str (pos-str t) ": expected ':'")) e)
               (do (ts-shift s)
-                  (let [e3 (conditional-expression c s (not nz))
+                  (let [e3 (conditional-expression c s (and eval (not nz)))
                         [e2 e3] (cond
                                   (and (instance? Long e2) (u? e3)) [(UVal. (long e2)) e3]
                                   (and (u? e2) (instance? Long e3)) [e2 (UVal. (long e3))]
@@ -1722,7 +1781,7 @@
                     paths (cond
                             next (map (fn [v] [(clean v) (clean v) (sys? v)]) (include-next-paths c))
                             quoted (map (fn [v] (let [d (if (or (= v "") (= v "@"))
-                                                          (dir-of (nth (lex/tok-position (line 2)) 0))
+                                                          (dir-of (real-file (line 2)))
                                                           v)]
                                                   [d d (sys? v)]))
                                         (:include-paths (.-cfg c)))
@@ -1827,8 +1886,9 @@
             (if has? (if (zero? (alength ^bytes bs)) 2 1) bs)
             (do (eh c (str (pos-str t) ": 'gnu::base64' argument not valid base64 encoded string"))
                 (if has? 0 :error))))
-        (let [cur (nth (or (lex/tok-position t) ["" 0 0]) 0)
-              ;; gcc's search: a quoted name the current file's directory first, then the --embed-dirs; an
+        (let [cur (real-file t)
+              ;; gcc's search: a quoted name the current file's directory first (the file as opened, never the presumed name a
+              ;; #line gave, as #include's: libcpp's search_path_head; the review of cpp-left-1222), then the --embed-dirs; an
               ;; absolute name itself
               dirs (if (.startsWith nm "/")
                      [""]
@@ -2289,13 +2349,13 @@
                         ;; item 414: a #line numbers the lines after it as it is executed, its numbering recorded too
                         ;; (arbace.repr.c/line-map, the checker's lines: one source)
                         [at n] (when (= verb "line") (line-executed! c line))]
-                    (when-not (= (count x) 3) (if n (record-directive! c line :next at :presumed n) (record-directive! c line)))
+                    (when-not (>= (count x) 3) (if n (record-directive! c line :next at :presumed n) (record-directive! c line)))
                     (case verb
                       "define" (define! c line)
                       "undef" (undef! c line)
                       "include" (include! c line false)
                       "include_next" (include! c line true)
-                      "pragma" (do (when (= (count x) 3)
+                      "pragma" (do (when (>= (count x) 3)
                                      (record! c {:directive "_Pragma" :pos (lex/tok-position (line 0)) :off (.-po ^Tok (line 0)) :file (some-> ^CFile (.-pf ^Tok (line 0)) .-name) :text (line-text line)}))
                                    ;; CS290 (a): a pragma of the re-entered copy, its place the stream's: the next token's; CS299 (a)
                                    ;; (the Mac VM's report 261): any file's but the main one's (whose pragmas the converter places by
@@ -2305,7 +2365,7 @@
                                                                 (#(and (not= % (slot c MAIN)) (not (.startsWith ^String % "<"))))))
                                      (.add ^ArrayList (slot c PRAGMAS)
                                            [(line-text (drop 2 line)) (when-let [^Included i (slot c INCLUDED)] (.-entry i))]))
-                                   (pragma! c line))
+                                   (when-not (= :done (nth x 3 nil)) (pragma! c line)))
                       ;; (cpp-read-tail: C++'s #line, [cpp.line]/3-5: a #line whose first token is neither a digit-sequence's
                       ;; pp-number nor a name a macro may replace matches no form of the directive; GCC's "\"\"_x\" after #line
                       ;; is not a positive integer", cpp0x/udlit-error1.C's `#line ""_x`; C's pp unchanged)

@@ -22,6 +22,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/named.bash" || exit 1
 cd "$root" || exit 1
 corpora=samples,synthetic only= linked= rtlib=
 while [ $# -gt 0 ]; do
@@ -55,7 +56,8 @@ for c in "${cs[@]}"; do
     id=test/rust/$dir/$(basename "$f"); k=$(printf '%s' "$id" | tr '/#' '%%')
     grep -qxF "$id" "$w/no-build.txt" && continue
     # (the list captured first: grep -v | grep -q under pipefail skipped a listed program once the list outgrew a pipe, 746)
-    [ -n "$only" ] && ! grep -qxF "$id" <<< "$(grep -v '^#' "$only")" && continue
+    # (read as named_unjudged reads it, a note after # no part of a name: judges-named-1223's review, F11)
+    [ -n "$only" ] && ! grep -qxF -- "$id" <<< "$(named_list "$only")" && continue
     mkdir -p "$w/files/$k"
     if [ -d "$w/packs/$c/$k" ] && [ "$(cat "$w/packs/$c/$k/ir.status")" = 0 ]; then
       cp -p "$w/packs/$c/$k"/x.ll "$w/packs/$c/$k"/shim.ll "$w/files/$k/" 2>"$TMPDIR/llvm-rust-cp.err"
@@ -75,6 +77,9 @@ for c in "${cs[@]}"; do
   rm -rf "${w:?}/packs/$c"
 done
 echo "core.kernel llvm-rust: $(wc -l < "$w/list.tsv") programs of $corpora$([ -n "$linked" ] && echo ", linked with $rtlib")"
+# a named run fails each program it did not judge, by its name: one the corpora lack, or rustc did not build (judges-named-1223,
+# bin/lib/core/named.bash)
+[ -z "$only" ] || named_unjudged "core.kernel llvm-rust" "$only" <(cut -f1 "$w/list.tsv") || exit 1
 # CORE_KERNEL_BATCH programs a process (default 1; --linked: 0, all in one), CORE_KERNEL_JOBS processes at a time. A judged
 # program's heap is not given back (two programs in one process outgrew 6 GiB on the VM), so one a process by default; a linked
 # run's process loads std's lowered runtime and musl's library once (arbace.kernel.rust -main's libs), shared by every program's
@@ -85,9 +90,11 @@ judge1() { # N: the list's Nth batch in WORK/p/N
   local d=$w/p/$1; . "$root/bin/lib/tools.bash"; mkdir -p "$d"
   sed -n "$(( ($1 - 1) * batch + 1 )),$(( $1 * batch ))p" "$w/list.tsv" > "$d/list.tsv"
   arbace_tool -p "$root/test" -m arbace.kernel.rust judge "$root" "$d" "$d/list.tsv" 1 ${linked:+--linked "$rtlib"} > "$d/out" 2> "$d/err"
-  [ -s "$d/rust.tsv" ] || cut -f1 "$d/list.tsv" | while IFS= read -r id; do
+  # (a process that died part-way leaves the rows it had written: the others' are made here)
+  touch "$d/rust.tsv"; awk -F'\t' 'FILENAME == ARGV[1] { got[$1] = 1; next } !($1 in got) { print $1 }' "$d/rust.tsv" "$d/list.tsv" | while IFS= read -r id; do
     printf '%s\tdied\t-\t%s\t-\t\t-\t\t0\t0\n' "$id" \
-      "$(grep -m1 -E '^fatal error|^runtime: |^panic|Exception|^Syntax error' "$d/err" | cut -c1-200 | tr '\t' ' ')"; done > "$d/rust.tsv"
+      "$(grep -m1 -E '^fatal error|^runtime: |^panic|Exception|^Syntax error' "$d/err" | cut -c1-200 | tr '\t' ' ')"; done > "$d/died.tsv"
+  cat "$d/died.tsv" >> "$d/rust.tsv"
 }
 export -f judge1; export w root linked rtlib batch
 seq 1 $(( (n + batch - 1) / batch )) | xargs -P "${CORE_KERNEL_JOBS:-1}" -I{} bash -c 'judge1 "$1"' _ {}
@@ -103,4 +110,5 @@ awk -F'\t' -v secs=$(( $(date +%s) - t0 )) -v linked="$linked" '
   END { printf "core.kernel llvm-rust: %d programs; lowered %s; cstruct %s; fragments %s%s; %d operations; %d s judging, %d s in all\n",
                n, counts(lo), counts(cs), counts(fr), (linked ? "; linked " counts(li) : ""), ops, ms / 1000, secs }' "$w/rust.tsv"
 echo "core.kernel llvm-rust: $w/rust.tsv"
-awk -F'\t' '$3 != "pass" || $5 != "pass" || (linked && $7 != "pass" && $7 != "equal") { bad = 1 } END { exit bad }' linked="$linked" "$w/rust.tsv"
+awk -F'\t' '$3 != "pass" || $5 != "pass" || (linked && $7 != "pass" && $7 != "equal") { bad = 1 }
+            END { if (NR == 0 || NR != want) { print "   FAIL core.kernel llvm-rust: " NR " rows of " want " programs"; bad = 1 } exit bad }' linked="$linked" want="$n" "$w/rust.tsv"

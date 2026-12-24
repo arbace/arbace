@@ -28,12 +28,15 @@
 
 
 
-(go/type Slab "Slab is one mapped region: the bytes [Base, Base+len(B)), read-only when RO.\n" (struct
+(go/type Slab "Slab is one mapped region: the bytes [Base, Base+len(B)), read-only when RO, neither read nor written when NA.\n" (struct
     ^{:line 31 :tag uint64} Base
     ^{:line 32 :tag (slice byte)} B
     ^{:line 33 :tag bool} RO
+    ^{:tag bool :doc "NA is PROT_NONE's: no access, RO set with it (Protect, leftovers row 53)\n"} NA
+    ^{:tag bool :doc "X is PROT_EXEC's, kept for the machine emulators' fetch (emu, emu-protect-1223): crt's own accesses never ask it, and a C\nprogram sees its permissions as x86 reads them, PROT_EXEC no part of them\n"} X
     ^{:line 34 :tag string} Name
-    ^{:tag (* hostMem) :doc "host, when set, is the host's mapping the bytes lie in (Reserve, queue 311)\n"} host))
+    ^{:tag (* hostMem) :doc "host, when set, is the host's mapping the bytes lie in (Reserve, queue 311)\n"} host
+    ^{:tag bool :doc "shared is a MAP_SHARED anonymous mapping's: madvise's MADV_DONTNEED keeps its bytes (advise)\n"} shared))
 
 
 (go/type hostMem "hostMem is a host's mapping that backs a reservation's slabs (Reserve, queue 311): its bytes B from the guest's address Base,\nlive the bytes of it still mapped in the guest; the host's mapping is returned when none is.\n" (struct
@@ -54,7 +57,8 @@
 (go/type Fault "Fault is a signal the machine raises: a load or store at an address with no object (SIGSEGV),\nan integer division by zero (SIGFPE). It is a Go panic value; the run reports 128 + Sig.\n" (struct
     ^{:line 43 :tag int} Sig
     ^{:line 44 :tag uint64} Addr
-    ^{:line 45 :tag string} Msg))
+    ^{:line 45 :tag string} Msg
+    ^{:tag int :doc "Code is the fault's si_code when not the signal's first (0: SEGV_MAPERR, FPE_INTDIV): SEGV_ACCERR, a page's\nprotection refusing the access (leftovers row 53)\n"} Code))
 
 
 ^{:go/end 48} (go/method Error ^string [^{:tag (* Fault)} f] (.-Msg f))
@@ -100,7 +104,9 @@
     ^{:line 88 :tag (* Slab)} heap
     ^{:line 89 :tag uint64} mapNext
     ^{:line 90 :tag (* Slab)} RO ; read-only static data (string literals, const objects)
-    ^{:line 91 :tag uint64} roNext))
+    ^{:line 91 :tag uint64} roNext
+    ^{:tag uint64 :doc "Gen counts the changes of the slabs' extent and protection (Map, Reserve, MapFile, Unmap, Protect, Brk, Rodata, Seal, Unseal: every place that changes one): an emulator's cache of\nthe permissions (emu's TLB) is emptied when it moves (emu-protect-1223).\n"} Gen
+    ^{:tag bool :doc "Kernel is the running thread's: true while it is in a system call (Syscall), so that a fault on a system call's\nargument is the call's EFAULT and never a SIGSEGV of the program's handler; each thread has its own, swapped at the\nbaton's pass as its FS is (sched.go: Task.kernel; the c-left-rows review's row 21, main's condition 1).\n"} Kernel))
 
 
 
@@ -110,10 +116,8 @@
     ^{:line 98} m))
 
 
-^{:go/end 103} (go/func fault [^uint64 a]
-  (Raise (addr (lit Fault :Sig SIGSEGV :Addr a :Msg "segmentation fault"))))
 
-(go/var ^{:tag (func [(* Fault)]) :doc "SyncHook, when set (ci's NewProg), is called with a synchronous fault (SIGSEGV, SIGFPE) where the\nmachine raises it: it delivers the signal to a handler the program installed, on the faulting\nthread, before the fault unwinds anything (a handler that longjmps or exits ends there).\n"} SyncHook)
+(go/var ^{:tag (func [(* Fault)] [bool]) :doc "SyncHook, when set (ci's NewProg), is called with a synchronous fault (SIGSEGV, SIGFPE) where the\nmachine raises it: it delivers the signal to a handler the program installed, on the faulting\nthread, before the fault unwinds anything (a handler that longjmps or exits ends there), and is\nwhether the handler ran and returned (false: none ran, SIG_DFL, SIG_IGN, the signal blocked).\n"} SyncHook)
 
 (go/func Raise "Raise raises the synchronous fault f: its handler first (SyncHook), then, when the handler\nreturns (the machine would raise the fault again, forever) or there is none, the fault ends\nthe run.\n" [^{:tag (* Fault)} f]
   (when (!= SyncHook nil)
@@ -145,29 +149,129 @@
 ^{:go/end 126} (go/method Slab "Slab is the slab holding the address a, or nil.\n" ^{:tag (* Slab)} [^{:tag (* Mem)} m ^uint64 a] (.find m a 1))
 
 
-^{:go/end 139} (go/method R "R is the bytes [a, a+n) for reading: a slice of the slab's memory.\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
-  (let [s (.find m a n)]
+(go/method StackLo "StackLo is the lowest address of a stack whose top byte is at a: the base of the run of adjacent slabs down from the\none holding a (a thread's stack of several mappings: Linux runs its frames on into the lower ones, row thread-stack-two-maps),\n0 when no slab holds a. A read-only or PROT_NONE slab does not end it: musl's guard page is one, and a frame's access into it\nfaults there, SEGV_ACCERR to the program's handler (on its sigaltstack), as Linux's (the review of e2b2989a27, S1: ci's\n\"stack overflow\" ended the program, the handler never run); with no handler the fault ends the program all the same (139).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 a]
+  (let [s (.Slab m a)]
     (when (== s nil)
+      (return 0))
+    (let [lo (.-Base s)]
+      (while (> lo 0)
+        (let [b (.Slab m (- lo 1))]
+          (when (== b nil)
+            (break))
+          (set! lo (.-Base b))))
+      lo)))
+
+
+^{:go/end 139} (go/method R "R is the bytes [a, a+n) for reading, never written through: a slice of the slab's memory, or a copy of them when\nadjacent slabs hold them (span: an access across two mappings, the 12-22 sweep's row 21), where a write would be lost; Put\nwrites (the c-left-rows review's row 21, point 2: no caller writes through R's bytes).\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (let [s (.find m a n)]
+    (when (or (== s nil) (.-NA s))
       (when (== n 0)
         (return nil))
 
-      (fault a))
+      (let [ps (.span m a n false)]
+        (when (== (len ps) 1) ; one slab's after a handler mapped it (span's retry)
+          (return (aget ps 0)))
+
+        (let [b (make (slice byte) n)
+              ^int o 0]
+          (range [_ q ps]
+            (copy (subslice b o) q)
+            (set! o (+ o (len q))))
+          (return b))))
 
     (let [o (- a (.-Base s))]
       (subslice (.-B s) o (+ o n) (+ o n)))))
 
 
 
-^{:go/end 152} (go/method W "W is the bytes [a, a+n) for writing.\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+^{:go/end 152} (go/method W1 "W1 is the bytes [a, a+n) for writing in ONE writable slab, a fault at the first byte not writable when no one slab\nholds them all (across two mappings too): for a caller whose bytes are one slab's by how they were mapped (a static, the TLS\nblock, a stack frame, a slab it made); every other writer puts its bytes (Put: the c-left-rows review's row 21).\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (let [d (.w m a n)]
+    (when (and (== d nil) (!= n 0))
+      (let [ps (.span m a n true)]
+        (when (== (len ps) 1) ; one slab's after a handler mapped it (span's rerun)
+          (return (aget ps 0)))
+        ;; two writable slabs: a caller that was to prove one, crt's own limit, ends the run at the seam
+        (panic (addr (lit Fault :Sig SIGSEGV :Addr (+ a (conv uint64 (len (aget ps 0)))) :Msg "segmentation fault")))))
+
+    d))
+
+(go/method W "W is W1, its old name, kept for the packages of other crops that write the program's memory (hs, pyctypes, oicapi,\ncorebound, clib): each to be shown one slab's or moved to Put (the c-left-rows review's row 21, a leftovers row).\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (.W1 m a n))
+
+(go/method w "w is the bytes [a, a+n) for writing, nil when no writable slab holds them all.\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
   (let [s (.find m a n)]
     (when (or (== s nil) (.-RO s))
-      (when (== n 0)
-        (return nil))
-
-      (fault a))
+      (return nil))
 
     (let [o (- a (.-Base s))]
       (subslice (.-B s) o (+ o n) (+ o n)))))
+
+(go/method span "span is the pieces of [a, a+n) the adjacent slabs that hold them hold, in order (an access across two mappings, which\nthe machine makes byte by byte through its pages: the 12-22 sweep's row 21). At the first byte no slab holds (no writable one when\nw) the fault is raised there (segv) and, when the program's handler returns, the access is made again, as Linux reruns the\ninstruction as often as the handler returns (the c-left-rows review's row 23: a handler that maps the page cures it, one that\nnever does spins as on Linux; what ends it is the handler, a longjmp, an exit, SA_RESETHAND's default, a fault inside it).\n" ^{:tag (slice (slice byte))} [^{:tag (* Mem)} m ^uint64 a ^uint64 n ^bool w]
+  (when (< (+ a n) a)
+    (.segv m a))
+
+  (while true
+    (let [^{:tag (slice (slice byte))} out (zero (slice (slice byte)))
+          e (+ a n)
+          ^uint64 p a
+          ^uint64 bad e
+          ^int code 0]
+      (while (< p e)
+        (let [s (.find m p 1)]
+          (when (or (== s nil) (.-NA s) (and w (.-RO s)))
+            (set! bad p)
+            (set! code (faultCode s))
+            (break))
+
+          (let [nx (min e (.End s))]
+            (set! out (append out (subslice (.-B s) (- p (.-Base s)) (- nx (.-Base s)))))
+            (set! p nx))))
+
+      (when (== bad e)
+        (return out))
+
+      (.segvCode m bad code)))
+
+  nil)
+
+(go/method segv "segv raises SIGSEGV at a, the first byte of an access no slab holds (no writable one for a store): its si_addr\n(the c-left-rows review's row 21, point 3). In a system call (Kernel) it is the call's EFAULT: the fault unwinds to Syscall and no\nhandler runs. Else it goes to the program's handler once (SyncHook) and segv returns when the handler does: the caller makes\nthe access again (span). A handler not run (SIG_DFL, SIG_IGN, the signal blocked: a fault inside the handler) ends the run.\n" [^{:tag (* Mem)} m ^uint64 a]
+  (.segvCode m a 0))
+
+(go/const ^{:val 2 :doc "segvAccerr is SEGV_ACCERR, si_code of a fault a page's protection makes (leftovers row 53).\n"} segvAccerr 2)
+
+(go/func faultCode "faultCode is the si_code of a fault at a byte the slab s holds, nil when none does: SEGV_ACCERR for a slab's protection,\n0 (SEGV_MAPERR) for no slab.\n" ^int [^{:tag (* Slab)} s]
+  (when (== s nil)
+    (return 0))
+  segvAccerr)
+
+(go/method segvCode "segvCode is segv with the fault's si_code code (Fault.Code).\n" [^{:tag (* Mem)} m ^uint64 a ^int code]
+  (let [f (addr (lit Fault :Sig SIGSEGV :Addr a :Msg "segmentation fault" :Code code))]
+    (when (or (.-Kernel m) (== SyncHook nil) (not (SyncHook f)))
+      (panic f))))
+
+(go/method Writable "Writable is how many bytes from a on, of the n asked, writable slabs hold without a gap (no fault: a system call's\nshort count, the c-left-rows review's row 21, point 4).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (.held m a n true))
+
+(go/method Readable "Readable is how many bytes from a on, of the n asked, slabs hold without a gap (no fault).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (.held m a n false))
+
+(go/method held ^uint64 [^{:tag (* Mem)} m ^uint64 a ^uint64 n ^bool w]
+  (let [^uint64 e (+ a n)
+        ^uint64 p a]
+    (when (< e a)
+      (set! e math/MaxUint64))
+    (while (< p e)
+      (let [s (.find m p 1)]
+        (when (or (== s nil) (.-NA s) (and w (.-RO s)))
+          (break))
+        (set! p (min e (.End s)))))
+    (- p a)))
+
+(go/method Put "Put stores the bytes b at a, in its slab or across adjacent ones (span): the one way to write the program's memory that\nknows pieces, every writer's but one that proves its bytes one slab's (W1; the c-left-rows review's row 21). A byte no writable\nslab holds faults there, nothing written (a machine's store of several bytes is one access).\n" [^{:tag (* Mem)} m ^uint64 a ^{:tag (slice byte)} b]
+  (let [^int o 0]
+    (range [_ q (.span m a (conv uint64 (len b)) true)]
+      (copy q (subslice b o))
+      (set! o (+ o (len q))))))
 
 
 ^{:go/end 154} (go/method Load8 ^uint8 [^{:tag (* Mem)} m ^uint64 a] (aget (.R m a 1) 0))
@@ -180,15 +284,37 @@
 ^{:go/end 163} (go/method LoadF64 ^float64 [^{:tag (* Mem)} m ^uint64 a]
   (math/Float64frombits (.Uint64 binary/LittleEndian (.R m a 8))))
 
-^{:go/end 164} (go/method Store8 [^{:tag (* Mem)} m ^uint64 a ^uint8 v] (aset (.W m a 1) 0 v))
-^{:go/end 165} (go/method Store16 [^{:tag (* Mem)} m ^uint64 a ^uint16 v] (.PutUint16 binary/LittleEndian (.W m a 2) v))
-^{:go/end 166} (go/method Store32 [^{:tag (* Mem)} m ^uint64 a ^uint32 v] (.PutUint32 binary/LittleEndian (.W m a 4) v))
-^{:go/end 167} (go/method Store64 [^{:tag (* Mem)} m ^uint64 a ^uint64 v] (.PutUint64 binary/LittleEndian (.W m a 8) v))
-^{:go/end 170} (go/method StoreF32 [^{:tag (* Mem)} m ^uint64 a ^float32 v]
-  (.PutUint32 binary/LittleEndian (.W m a 4) (math/Float32bits v)))
+^{:go/end 164} (go/method Store8 [^{:tag (* Mem)} m ^uint64 a ^uint8 v] (aset (.W1 m a 1) 0 v)) ; one byte: one slab
+^{:go/end 165} (go/method Store16 [^{:tag (* Mem)} m ^uint64 a ^uint16 v]
+  (when [d (.w m a 2)] (!= d nil)
+    (.PutUint16 binary/LittleEndian d v)
+    (return))
 
-^{:go/end 173} (go/method StoreF64 [^{:tag (* Mem)} m ^uint64 a ^float64 v]
-  (.PutUint64 binary/LittleEndian (.W m a 8) (math/Float64bits v)))
+  (let [b (make (slice byte) 2)]
+    (.PutUint16 binary/LittleEndian b v)
+    (.Put m a b)))
+
+^{:go/end 166} (go/method Store32 [^{:tag (* Mem)} m ^uint64 a ^uint32 v]
+  (when [d (.w m a 4)] (!= d nil)
+    (.PutUint32 binary/LittleEndian d v)
+    (return))
+
+  (let [b (make (slice byte) 4)]
+    (.PutUint32 binary/LittleEndian b v)
+    (.Put m a b)))
+
+^{:go/end 167} (go/method Store64 [^{:tag (* Mem)} m ^uint64 a ^uint64 v]
+  (when [d (.w m a 8)] (!= d nil)
+    (.PutUint64 binary/LittleEndian d v)
+    (return))
+
+  (let [b (make (slice byte) 8)]
+    (.PutUint64 binary/LittleEndian b v)
+    (.Put m a b)))
+
+^{:go/end 170} (go/method StoreF32 [^{:tag (* Mem)} m ^uint64 a ^float32 v] (.Store32 m a (math/Float32bits v)))
+
+^{:go/end 173} (go/method StoreF64 [^{:tag (* Mem)} m ^uint64 a ^float64 v] (.Store64 m a (math/Float64bits v)))
 
 
 
@@ -197,7 +323,13 @@
     (return))
 
   (let [s (.R m src n)
-      ^{:line 181} d (.W m dst n)]
+      ^{:line 181} d (.w m dst n)]
+    (when (== d nil) ; across adjacent mappings (span): through a copy, the ranges possibly overlapping
+      (let [c (make (slice byte) n)]
+        (copy c s)
+        (.Put m dst c)
+        (return)))
+
     (copy d s)))
 
 
@@ -206,26 +338,40 @@
   (when (== n 0)
     (return))
 
-  (let [d (.W m dst n)]
+  (let [^{:tag (slice byte)} d (.w m dst n)
+        across (== d nil)] ; across adjacent mappings (span)
+    (when across
+      (set! d (make (slice byte) n)))
+
     (range [i d]
-      (aset d i c))))
+      (aset d i c))
+
+    (when across
+      (.Put m dst d))))
 
 
 
 
-^{:go/end 210} (go/method CString "CString is the NUL-terminated string at a.\n" ^string [^{:tag (* Mem)} m ^uint64 a]
-  (let [s (.find m a 1)]
-    (when (== s nil)
-      (fault a))
+^{:go/end 210} (go/method CString "CString is the NUL-terminated string at a, across adjacent mappings as any read (the c-left-rows review's row 21); a\nbyte no slab holds faults there (segv).\n" ^string [^{:tag (* Mem)} m ^uint64 a]
+  (let [^string out ""
+        ^uint64 p a]
+    (while true
+      (let [s (.find m p 1)]
+        (when (or (== s nil) (.-NA s))
+          (.segvCode m p (faultCode s))
+          (continue))
 
-    ^{:go/breaks [4]} (let [o (- a (.-Base s))]
-      (for [i o] (< i (conv uint64 (len (.-B s)))) (inc! i)
-        (when (== (aget (.-B s) i) 0)
-          (return (conv string (subslice (.-B s) o i)))))
+        (let [o (- p (.-Base s))]
+          (for [i o] (< i (conv uint64 (len (.-B s)))) (inc! i)
+            (when (== (aget (.-B s) i) 0)
+              (when (== p a) ; in one slab: its bytes, no copy
+                (return (conv string (subslice (.-B s) o i))))
+              (return (+ out (conv string (subslice (.-B s) o i))))))
+          ;; no NUL in this slab: its bytes kept, the string goes on in the next one
+          (set! out (+ out (conv string (subslice (.-B s) o))))
+          (set! p (.End s)))))
 
-
-      (fault (.End s))
-      "")))
+    ""))
 
 
 ^{:go/end 217} (go/method insert [^{:tag (* Mem)} m ^{:tag (* Slab)} s]
@@ -249,6 +395,7 @@
   (let [s (addr (lit Slab :Base base :B (make (slice byte) size) :RO ro :Name name))]
     (.insert m s)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     ^{:line 233} s))
 
 
@@ -265,6 +412,7 @@
     (let [s (addr (lit Slab :Base base :B b :RO ro :Name name :host (addr (lit hostMem :Base base :B b :live size))))]
       (.insert m s)
       (set! (values (.-last m) (.-prev m)) (values nil nil))
+      (inc! (.-Gen m))
       s)))
 
 
@@ -272,6 +420,7 @@
   (let [s (addr (lit Slab :Base base :B b :RO ro :Name name :host (addr (lit hostMem :Base base :B b :live (conv uint64 (len b)) :file true))))]
     (.insert m s)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     s))
 
 
@@ -327,6 +476,43 @@
       (clear (subslice b e)))))
 
 
+(go/method advise "advise is madvise's walk of the mapped pages of [a, end), their bytes dropped when drop (MADV_DONTNEED) as each mapping has
+it: a private anonymous one's (mmap's, the heap's, the stack's) read as zeros (Zero), a shared one's are kept, a file's are the host's
+own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range has bytes crt cannot give back as they first were
+(static data, a file's mapping mremap copied, a file's page that is no whole page of the host's); -ENOMEM when it has a hole.
+" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool drop]
+  (let [^uint64 mapped 0]
+    (for [pass 0] (< pass 2) (inc! pass) ; what cannot be dropped is found before anything is
+      (range [_ s (.-slabs m)]
+        (let [lo (max a (.-Base s))
+              hi (min end (.End s))
+              h (.-host s)
+              file (and (!= h nil) (.-file h))]
+          (when (>= lo hi)
+            (continue))
+
+          (when (== pass 0)
+            (set! mapped + (- hi lo)))
+
+          (when (or (not drop) (.-shared s))
+            (continue))
+
+          (cond
+            (and (== pass 1) file)
+            (hostZero (.-B h) (- lo (.-Base h)) (- hi (.-Base h)))
+            (== pass 1)
+            (.Zero m lo (- hi lo))
+            file
+            (when (!= (% (bit-or (- lo (.-Base h)) (- hi (.-Base h))) hostPage) 0)
+              (return (- eOPNOTSUPP)))
+            (and (!= (.-Name s) "mmap") (!= (.-Name s) "heap") (!= (.-Name s) "stack"))
+            (return (- eOPNOTSUPP))))))
+
+    (when (< mapped (- end a))
+      (return (- eNOMEM)))
+    0))
+
+
 ^{:go/end 261} (go/method Unmap "Unmap removes the pages [base, base+size) from every slab, splitting one that holds them\npartly; it reports whether anything was mapped there.\n" ^bool [^{:tag (* Mem)} m ^uint64 base ^uint64 size]
   (let [end (+ base size)
       ^{:line 240 :tag (slice (* Slab))} out (zero (slice (* Slab)))
@@ -338,10 +524,10 @@
 
       (set! hit true)
       (when (< (.-Base s) base)
-        (set! out (append out (addr (lit Slab :Base (.-Base s) :B (subslice (.-B s) _ (- base (.-Base s)) (- base (.-Base s))) :RO (.-RO s) :Name (.-Name s) :host (.-host s))))))
+        (set! out (append out (addr (lit Slab :Base (.-Base s) :B (subslice (.-B s) _ (- base (.-Base s)) (- base (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s) :shared (.-shared s))))))
 
       (when (> (.End s) end)
-        (set! out (append out (addr (lit Slab :Base end :B (subslice (.-B s) (- end (.-Base s))) :RO (.-RO s) :Name (.-Name s) :host (.-host s))))))
+        (set! out (append out (addr (lit Slab :Base end :B (subslice (.-B s) (- end (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s) :shared (.-shared s))))))
 
       (.release s (max base (.-Base s)) (min end (.End s)))
 
@@ -351,7 +537,55 @@
 
     (set! (.-slabs m) out)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     ^{:line 260} hit))
+
+(go/method piece "piece is the bytes [lo, hi) of s as a slab of their own with the protection ro, na and x (Protect): a last piece keeps the\nslab's capacity, as Unmap's does (Brk grows a heap's slab into it).\n" ^{:tag (* Slab)} [^{:tag (* Slab)} s ^uint64 lo ^uint64 hi ^bool ro ^bool na ^bool x]
+  (let [b (subslice (.-B s) (- lo (.-Base s)))]
+    (when (< hi (.End s))
+      (set! b (subslice (.-B s) (- lo (.-Base s)) (- hi (.-Base s)) (- hi (.-Base s)))))
+    (addr (lit Slab :Base lo :B b :RO ro :NA na :X x :Name (.-Name s) :host (.-host s) :shared (.-shared s)))))
+
+(go/method Protect "Protect gives the pages [base, base+size) the protection prot (mmap's and mprotect's PROT_READ 1, PROT_WRITE 2, PROT_EXEC 4,\nas x86 keeps them: none of the three no access, no PROT_WRITE read-only, else readable and writable; leftovers row 53; PROT_EXEC\nkept beside them as X, which the emulators' fetch asks and no access of crt's does, emu-protect-1223) from base\nup to the first byte no slab holds, and answers how many bytes that is (mprotect's ENOMEM when short of size: Linux too changes\nthe pages before the hole). A slab it covers in part is split; a slab whose protection changes is a new one, so that a window\nkept on the old one is dropped (coreflat's native windows), and the stack, the heap, the data and the read-only data follow\ntheir pieces (the stack's, the heap's and the data's last, the read-only data's first).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 base ^uint64 size ^uint64 prot]
+  (let [na (== (bit-and prot 7) 0)
+        ro (or na (== (bit-and prot 2) 0))
+        x (!= (bit-and prot 4) 0)
+        ^uint64 e (+ base size)
+        ^uint64 p base]
+    (when (< e base)
+      (set! e math/MaxUint64))
+    (while (< p e)
+      (let [s (.find m p 1)]
+        (when (== s nil)
+          (break))
+        (set! p (min e (.End s)))))
+    (let [end p
+          ^{:tag (slice (* Slab))} out (zero (slice (* Slab)))]
+      (range [_ s (.-slabs m)]
+        (when (or (<= end (.-Base s)) (>= base (.End s)) (and (== (.-RO s) ro) (== (.-NA s) na) (== (.-X s) x)))
+          (set! out (append out s))
+          (continue))
+        (let [lo (max base (.-Base s))
+              hi (min end (.End s))
+              ^{:tag (slice (* Slab))} ps (zero (slice (* Slab)))]
+          (when (< (.-Base s) lo)
+            (set! ps (append ps (.piece s (.-Base s) lo (.-RO s) (.-NA s) (.-X s)))))
+          (set! ps (append ps (.piece s lo hi ro na x)))
+          (when (< hi (.End s))
+            (set! ps (append ps (.piece s hi (.End s) (.-RO s) (.-NA s) (.-X s)))))
+          (set! out (append out (spread ps)))
+          (when (== s (.-Stack m))
+            (set! (.-Stack m) (aget ps (- (len ps) 1))))
+          (when (== s (.-heap m))
+            (set! (.-heap m) (aget ps (- (len ps) 1))))
+          (when (== s (.-data m))
+            (set! (.-data m) (aget ps (- (len ps) 1))))
+          (when (== s (.-RO m))
+            (set! (.-RO m) (aget ps 0)))))
+      (set! (.-slabs m) out)
+      (set! (values (.-last m) (.-prev m)) (values nil nil))
+      (inc! (.-Gen m))
+      (- end base))))
 
 
 ^{:go/end 263} (go/func pageUp ^uint64 [^uint64 n] (bit-and-not (- (+ n PageSize) 1) (- PageSize 1)))
@@ -404,6 +638,7 @@
           (set! (.-heap m) last))))
 
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     (set! (.-brk m) a)
     ^{:line 314} a))
 
@@ -467,12 +702,14 @@
 
     (set! (.-roNext m) end)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     ^{:line 362} a))
 
 
 
 ^{:go/end 370} (go/method Seal "Seal makes the read-only data read-only (after the program's static initialization).\n" [^{:tag (* Mem)} m]
   (when (!= (.-RO m) nil)
+    (inc! (.-Gen m))
     (set! (.-RO (.-RO m)) true)))
 
 
@@ -480,6 +717,7 @@
 
 ^{:go/end 377} (go/method Unseal "Unseal makes it writable again (the REPL loading more units).\n" [^{:tag (* Mem)} m]
   (when (!= (.-RO m) nil)
+    (inc! (.-Gen m))
     (set! (.-RO (.-RO m)) false)))
 
 

@@ -1,0 +1,643 @@
+(ns core.unit-stores
+  "The units' store judged (doc/core/SPEC.md §39.8), for bin/core-kernel unit-stores: check ROOT WORK [STAGE ...], or sample ROOT WORK, the gate's: the
+  interface's rows, one program a stage and one edit, a torn entry and a part cut.
+
+  The interface itself (rows `asked`, `store`) by a stage of its own over a few facts: each kind of question, asked and answered otherwise.
+
+  Each stage (flatc, native, cgo, c2r) over three programs of different kinds, each through one store of its own:
+    cold = warm = the store off, byte for byte, and the second time every unit kept;
+    each edit of the program: the text a run without a store gives of the edited program, and the units made again exactly those
+      named here (one function's body; a callee's type; a record's member; a static's type).
+  The controls: a part of the key left out (a cut) and each guard's mutant give a text that is not the storeless one, which this judge sees, or
+  are refused by the check that makes each kept unit again; a torn entry is made again. What only a new program can show (a namespace
+  changed, a source written after the program started, a variable of the environment) is bin/lib/core/unit-stores', by flatc's own driver."
+  (:require [arbace.c.cf2g :as cf2g]
+            [arbace.c.runtime :as rt]
+            [arbace.java.io :as io]
+            [arbace.kernel.asked :as asked]
+            [arbace.kernel :as k]
+            [arbace.kernel.c2r :as c2r]
+            [arbace.kernel.cfacts :as facts]
+            [arbace.kernel.cgo :as cgo]
+            [arbace.kernel.cgostore :as cgostore]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.kernel.flatc :as flatc]
+            [arbace.kernel.flatstore :as flatstore]
+            [arbace.kernel.goprint :as goprint]
+            [arbace.kernel.native :as native]
+            [arbace.kernel.native.store :as nstore]
+            [arbace.kernel.store :as store]
+            [arbace.kernel.units :as units]
+            [arbace.repr.c.host :as host]
+            [arbace.string :as str]
+            [arbace.walk :as walk]))
+
+(def rows (atom []))
+(defn- say! [ok n d] (swap! rows conj ok) (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)) (flush))
+
+(defn- made "The units the store made, by name, but those it never keeps." [st nm]
+  (into (sorted-set) (keep (fn [[n why]] (when-not (some #(str/starts-with? % "never kept") why) (nm n)))) @(:made st)))
+(defn- never "The units it never keeps." [st nm]
+  (into (sorted-set) (keep (fn [[n why]] (when (some #(str/starts-with? % "never kept") why) (nm n)))) @(:made st)))
+
+(defn- timed [f] (let [t (System/nanoTime) r (f)] [r (quot (- (System/nanoTime) t) 1000000)]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the stages: {:input (fn [TEXT]) what is read once of a program's text, :off (fn [INPUT]) its text without a store, :on (fn [INPUT DIR OPTS]) [TEXT ST NAME-OF]}
+
+(def ^:private env (delay (let [h (host/load-host "./test/c/host")] {:h h :lib (rt/library h ".")})))
+
+(defn- c-tu [work text]
+  (let [d (io/file work "c")]
+    (.mkdirs d) (spit (io/file d "p.c") text)
+    (let [tu (cs/read-tu (:h @env) ["-std=gnu23"] (str d) "p.c")]
+      (when-not (= :ok (:status tu)) (throw (ex-info (str "the program is not read: " (:message tu)) {})))
+      tu)))
+
+(def ^:private why {:why true})
+
+(defn- flat-unit [text] (let [u (k/read-unit text)] (when (seq (:problems u)) (throw (ex-info (str (first (:problems u))) {}))) u))
+
+(defn- stages [work]
+  {"flatc" {:input flat-unit
+            :off (fn [u] (flatc/go-text (first (flatc/compile-unit u 'main "ciprog"))))
+            :on (fn [u dir opts]
+                  (let [st (flatstore/open (merge why {:dir dir} opts)) ps (goprint/open (merge why {:dir dir} (select-keys opts [:check])))]
+                    [(first (flatstore/compile-text st ps u 'main "ciprog")) st #(vec (rest %))]))}
+   "native" (let [emit (fn [u] (binding [native/*isa* (@#'native/isa-table "amd64")] (first (native/emit-unit u))))]
+              {:input flat-unit
+               :off emit
+               :on (fn [u dir opts]
+                     (let [st (atom nil) open store/open]
+                       (with-redefs [store/env-dir (constantly dir)
+                                     store/open (fn [stage o] (reset! st (open stage (merge o why opts))))]
+                         (let [t (emit u)] [t @st second]))))})
+   "cgo" (let [go (fn [tu] (:forms (cgo/translate-program tu (:lib @env) "main" "arbace/progs/p0")))]
+           {:input #(c-tu work %)
+            :off (fn [tu] (cf2g/go-text (go tu)))
+            :on (fn [tu dir opts]
+                  (let [st (cgostore/cgo-open (merge why {:dir dir} opts)) ps (goprint/open (merge why {:dir dir} (select-keys opts [:check])))]
+                    [(goprint/go-text ps (binding [cgo/*through* (cgostore/cgo-through st "p")] (go tu))) st second]))})
+   "c2r" (let [go (fn [tu] (let [r (c2r/translate-program (cs/raise [tu] "prog") "p0" false false nil {:path "p.c"})]
+                             (str (pr-str (:rungs r) (:why r) (:vset r)) "\n" (if (:ok r) (@#'c2r/rust-text (:forms r)) "not printed"))))]
+           {:input #(c-tu work %)
+            :off go
+            :on (fn [tu dir opts]
+                  (let [st (cgostore/c2r-open (merge why {:dir dir} opts))]
+                    [(binding [c2r/*through* (cgostore/c2r-through st "p")] (go tu)) st second]))})})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the programs and their edits: [NAME FILE [[EDIT FROM TO {STAGE MADE}] ...]], MADE the units made again
+
+(defn- edited [^String text from to]
+  (let [i (.indexOf text ^String from)]
+    (when (or (neg? i) (not= i (.lastIndexOf text ^String from))) (throw (ex-info (str "an edit's text is not in the program once: " from) {})))
+    (str (subs text 0 i) to (subs text (+ i (count from))))))
+
+;; c2r's `kept` and `entered` hold a block-scope static, whose program-wide table is by its value's number: they are translated as they stand
+;; and a local more before them moves their numbers; `first` is the first translated, which reads every object to name the module's statics. A record's change makes every function of c2r again: nbit-check! reads every record.
+(def c-programs
+  [["unit-stores" "unit-stores.c"
+    [["a local more" "/* LOCAL */" "int c = b; b = c;" {"cgo" #{"first"} "c2r" #{"first" "kept"}}]
+     ["a callee's type" "int step(int x) { return x + 3; /* CALLEE */ }" "long step(long x) { return x + 3; }" {"cgo" #{"step" "use"} "c2r" #{"step" "use" "kept"}}]
+     ["a record's member" "/* MEMBER */" "int d;" {"cgo" #{"main"} "c2r" :every}]
+     ["a static's type" "static int count; /* STATIC */" "static long count;" {"cgo" #{"tick"} "c2r" #{"tick" "kept" "first"}}]]]
+   ["c-sample" "c-sample.c"
+    [["a local more" "static int twice(int v) { return v * 2; }" "static int twice(int v) { int w = v; return w * 2; }" {"cgo" #{"twice"} "c2r" #{"twice"}}]]]
+   ["pass-sample" "pass-sample.c"
+    [["a constant" "static void nothing(int x) { x += 1; }" "static void nothing(int x) { int y = 2; x += y; }" {"cgo" #{"nothing"} "c2r" #{"nothing" "entered"}}]]]])
+
+(def flat-programs
+  "The flat programs' edits, of the unit's text: one constant of one function; a fact of a static or a function others read."
+  [["c-sample" "c-sample.core" [["a constant" "%1] core.const [] :attrs {:value 2} :type (fn [] [i64]) :id 12)" "%1] core.const [] :attrs {:value 5} :type (fn [] [i64]) :id 12)" {"flatc" #{[:code 0]} "native" #{"twice"}}]]]
+   ["native-entry" "native-entry.core" [["a callee's frame" "] :attrs {:fn 1 :frame 0 " "] :attrs {:fn 1 :frame 64 " {}]]]
+   ["native-sample" "native-sample.core" []]
+   ;; a function's address computed from its index, a function that the same command calls
+   ["frame-sample" "frame-sample.core" []]])
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn- all-kept? "Whether a warm run took every unit from the store, and there were some." [st]
+  (let [{:keys [kept made never]} (some-> st :n deref)] (boolean (and kept (pos? (long kept)) (zero? (long made)) (empty? never)))))
+(defn- said "The store's report, or that there was none: a stage whose store is refused gives the storeless text, and must not pass by it." [st]
+  (if st (store/report st) "NO STORE"))
+
+(defn- judge-program
+  "Program P of stage SN: cold, warm and each edit against the storeless text."
+  [work sn {:keys [input off on]} [pn file edits]]
+  (let [text (slurp (io/file "test/core/kernel" file)) dir (str work "/store/" sn "-" pn)
+        u (input text)
+        [t0 ms0] (timed #(off u))
+        [[t1 st1 nm] ms1] (timed #(on u dir {}))
+        [[t2 st2] ms2] (timed #(on u dir {}))
+        again (when st2 (made st2 nm))]
+    (say! (and (= t0 t1) (= t0 t2) (all-kept? st2)) (str sn " " pn)
+          (str (if (= t0 t1) "cold" "cold DIFFERS") " " (said st1) ", " (if (= t0 t2) "warm" "warm DIFFERS") " " (said st2)
+               (when (seq again) (str " (made again: " (str/join " " again) ")")) (when-let [n (seq (when st1 (never st1 nm)))] (str " (of never kept: " (str/join " " (take 5 n)) ")"))
+               "; storeless " ms0 " ms, cold " ms1 ", warm " ms2))
+    (doseq [[en from to want] (when st1 edits)]
+      (let [u (input (edited text from to))
+            [t0' ms0] (timed #(off u))
+            [[t st] ms] (timed #(on u dir {}))
+            m (made st nm) w (get want sn) w (if (= w :every) (made st1 nm) w)]
+        (say! (and (= t t0') (not= t0 t0') (or (nil? w) (= m w))) (str sn " " pn ", " en)
+              (str (cond (not= t t0') "NOT the storeless text" (= t0 t0') "the edit changes nothing" :else "the storeless text") ", made again: " (str/join " " m)
+                   (when (and w (not= m w)) (str " (to be: " (str/join " " (sort-by str w)) ")")) "; storeless " ms0 " ms, through the store " ms))))))
+
+;; the numbers a key takes away: one unit under numberings whose texts sort otherwise (9 before 10, 99 before 100, as numbers not as texts)
+
+(defn- made-by-base
+  "What stage sn (cgo, c2r) gives of every function in its own numbers, those from base b: [TEXT ...] in the order made. wrap: (RAISE) the stage's
+  function to put in its place."
+  [work ss sn u b wrap]
+  (let [got (atom []) through store/through hook ({"cgo" #'cgostore/cgo-through "c2r" #'cgostore/c2r-through} sn) hook0 @hook]
+    (with-redefs-fn {#'store/through (fn [st nm parts emit & more] (let [v (apply through st nm parts emit more)] (when (= :own (nth nm 2 nil)) (swap! got conj (store/text [(nth nm 1) v]))) v))
+                     hook (fn [st prog] (let [h (hook0 st prog)] (fn [f a b] (h (wrap f) a b))))}
+      #(binding [cgostore/*own-base* b] ((:on (ss sn)) u (str work "/base/" sn "-" b "-" (System/nanoTime)) {})))
+    @got))
+
+(defn- number-of [v] (Long/parseLong (subs (str v) 1)))
+(defn- values-of "The values op names, by first naming." [op] (vec (distinct (filter #(and (symbol? %) (re-matches #"%[0-9]+" (str %))) (tree-seq coll? seq op)))))
+(defn- least "Which of the values op names has the least (by v)." [by op] (let [vs (values-of op)] (.indexOf ^java.util.List vs (first (sort-by by vs)))))
+(defn- text-least "As least, by the names' texts: a stage's fault." [op] (least str op))
+
+(defn- flat-numbers
+  "Each command of the flat programs: its marked text filled for programs of other indices, against the compiler's on those indices: [N EXACT BAD], EXACT
+  the commands the stage keeps by their own (their text is another by the program's own indices already). wrap: what to put in the compiler's place."
+  [wrap]
+  (let [compiled (wrap @#'flatstore/compiled) filled @#'flatstore/filled with-refs @#'flatstore/with-refs mark @#'flatstore/mark
+        kinds @#'flatstore/kinds n (atom 0) exact (atom 0) bad (atom [])
+        coded (fn [refs] (into #{} (keep (fn [[kd v]] (when (= kd :f) v))) refs))]
+    (binding [flatc/*resolved* (atom {})]
+      (doseq [[pn file] flat-programs [i op] (map-indexed vector (:forms (flat-unit (slurp (io/file "test/core/kernel" file))))) :when (#{'core.code 'unit.init} (k/op-name op))]
+        (let [refs (second (@#'flatstore/numbered op)) at (into {} (map-indexed (fn [i r] [r i]) refs))
+              by (fn [number] (mapv (fn [i [kd]] [kd (number kd i)]) (range) refs))
+              given (fn [number] (compiled (with-refs op (fn [kd v] (number kd (at [kd v])))) 7 #{} (coded (by number))))
+              m (compiled (with-refs op (fn [kd v] (mark (kinds kd) (at [kd v])))) (mark 3 0) #{} (coded (by (fn [kd i] (mark (kinds kd) i)))))
+              same? (fn [refs r] (= (update m :go filled refs 7) r))]
+          (if (or (nil? (:go m)) (@#'flatstore/padded? (:go m)) (not (same? refs (compiled op 7 #{} (coded refs)))))
+            (swap! exact inc)
+            (doseq [[how number] [["from 5" (fn [_ i] (+ 5 (long i)))] ["from 95" (fn [_ i] (+ 95 (long i)))] ["from 995" (fn [_ i] (+ 995 (long i)))]] :when (< (count refs) 100)]
+              (swap! n inc)
+              (when-not (same? (by number) (given number)) (swap! bad conj [pn i how])))))))
+    [@n @exact @bad]))
+
+(defn- number-rows [work ss only]
+  (doseq [sn ["cgo" "c2r"] :when (or (empty? only) (some #{sn} only))]
+    (let [u ((:input (ss sn)) (slurp "test/core/kernel/unit-stores.c"))
+          differ (fn [wrap] (let [[a & more] (map #(made-by-base work ss sn u % wrap) [900000000 5 95 995])]
+                                [(count a) (mapv (fn [b] (count (filter false? (map = a b)))) more) (every? #(= (count a) (count %)) more)]))
+          [n by same] (differ identity)
+          [_ by2] (differ (fn [f] (fn [d more] (assoc (f d more) :least (text-least (:op d))))))]
+      (say! (and (pos? n) same (every? zero? by) (every? pos? by2)) (str sn " numbers")
+            (str n " functions made in numbers from 900000000, from 5 (over 9 to 10), from 95 (over 99 to 100) and from 995 (over 999 to 1000): "
+                 (if (every? zero? by) "one value each" (str (str/join ", " by) " DIFFER"))
+                 "; mutant, a stage that sorts values by their text: " (if (every? pos? by2) (str (str/join ", " by2) " differ") "NOT seen")))))
+  (when (or (empty? only) (some #{"flatc"} only))
+    (let [[n exact bad] (flat-numbers identity)
+          ;; a compiler that names first the reference whose index is least as a text
+          [_ _ bad2] (flat-numbers (fn [compiled] (fn [op n tls coded]
+                                                    (let [is (vec (distinct (mapcat (fn [r] (map str (vals (select-keys (:attrs (k/op-opts r)) (keys (get units/ref-attrs (k/op-name r)))))))
+                                                                                    (map second (k/all-ops [op])))))]
+                                                      (assoc (compiled op n tls coded) :least (.indexOf ^java.util.List is (first (sort is))))))))]
+      (say! (and (pos? (long n)) (empty? bad) (seq bad2)) "flatc numbers"
+            (str n " makings of commands by other indices (from 5, from 95, from 995: over 9 to 10, 99 to 100, 999 to 1000): the marked text filled is the compiler's" (when (seq bad) (str " but of " (pr-str (vec (take 5 bad)))))
+                 "; besides, commands kept by their exact indices: " exact "; mutant, a compiler that sorts indices by their text: " (if (seq bad2) (str (count bad2) " differ") "NOT seen"))))))
+
+(defn- on! "Stage S's text of U through the store DIR, or its refusal's message." [s u dir opts]
+  (try (let [[t st] ((:on s) u dir opts)]
+         ;; (a control that leaves out a part the stage's own list has not controls nothing)
+         (when (and (:cut opts) (not (some-> st :left-out deref))) (throw (ex-info (str "no part " (pr-str (:cut opts)) " was left out") {})))
+         t)
+       (catch arbace.lang.ExceptionInfo e (if (store/wrong? e) :refused (throw e)))
+       ;; (a unit made beside others: the refusal wrapped)
+       (catch Throwable e (if (str/includes? (str e " " (.getMessage e) " " (some-> (.getCause e) .getMessage)) "is not what the stage gives") :refused (throw e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; what a stage could make of a number, a fact or a part of its key: cgo's and c2r's raiser wrapped, its value with a note of what it read
+
+(def ^:private hooks
+  {"cgo" {:at #'cgo/*through* :hook (fn [dir opts] (cgostore/cgo-through (cgostore/cgo-open (merge why {:dir dir} opts)) "p"))}
+   "c2r" {:at #'c2r/*through* :hook (fn [dir opts] (cgostore/c2r-through (cgostore/c2r-open (merge why {:dir dir} opts)) "p"))}})
+
+(defn- hooked "Stage sn's storeless text of the program u, f called in raise-fn's or translate-fn's place." [ss sn u f] (with-bindings {(:at (hooks sn)) f} ((:off (ss sn)) u)))
+(defn- noting "The raiser with (note D X) in its value." [raise note] (fn [d x] (assoc (raise d x) :noted (note d x))))
+
+(defn- at-functions "Of jobs [NAME F], each (F RAISE D X) at the first raising of its function of u, in one run of the stage." [ss sn u jobs]
+  (let [got (atom {}) begun (atom #{})]
+    (hooked ss sn u (fn [raise d x]
+                      (let [nm (str (:name d))]
+                        (when (and (some #(= nm (first %)) jobs) (not (contains? (first (swap-vals! begun conj nm)) nm)))
+                          (doseq [[i [n f]] (map-indexed vector jobs) :when (= n nm)] (let [r (f raise d x)] (swap! got assoc i r))))
+                        (raise d x))))
+    (mapv @got (range (count jobs)))))
+
+(defn- renamed "x with each value's name what f gives, its metadata kept." [f x]
+  (let [y (cond (symbol? x) (if (re-matches #"%[0-9]+" (str x)) (f x) x)
+                (seq? x) (apply list (map #(renamed f %) x))
+                (vector? x) (mapv #(renamed f %) x)
+                (map? x) (into (empty x) (map (fn [[a b]] [(renamed f a) (renamed f b)])) x)
+                (set? x) (into (empty x) (map #(renamed f %)) x)
+                :else x)]
+    (if (and (coll? x) (meta x)) (with-meta y (meta x)) y)))
+
+(def ^:private moving
+  "Functions beside unit-stores.c's: two c2r refuses, a refusal naming an operation; one cgo refuses; one with a nested function, which both take as
+  it stands; an asm statement."
+  "_BitInt(200) bits(_BitInt(200) x) { return x + 1; }
+int wider(int x) { return (int)bits(x); }
+int nest(int x) { int in(int y) { return x + y; } return in(2); }
+void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
+")
+(defn- moved "unit-stores.c with those, after a function of n statements, which moves every later number." [n]
+  (-> (slurp "test/core/kernel/unit-stores.c")
+      (str/replace "struct box {" (str (when (pos? n) (str "int before(int x) {" (apply str (repeat n " x = x + 1;\n")) " return x; }\n")) moving "struct box {"))
+      (str/replace "  tick();\n" (str "  tick(); " (when (pos? n) "before(1); ") "wider(1); nest(1); hold(&b.w);\n"))))
+
+(defn- moved-rows
+  "Functions kept as they stand, or refused, when their numbers move: over a digit more and by more than 1000, through one store, against the
+  storeless. Each function twice: as the stage gives it, and by a raiser that notes its number. (cgo keeps few as they stand: a frame, which it asks
+  for, holds objects that are no data, so such a function is never kept; a refused one is.)"
+  [work ss sn]
+  (let [note (fn [d _] [(:id (k/op-opts (:op d))) (first (values-of (:op d)))])
+        us (mapv #((:input (ss sn)) (moved %)) [1 21 181]) offs (mapv (:off (ss sn)) us)
+        ;; (the C library's own, and the one that only moves the others, as they are: time)
+        mine (into #{} (keep second) (re-seq #"(\w+)\((?:[^(){}]|\([^()]*\))*\) \{" (moved 0)))
+        run (fn [m is]
+              (let [dir (str work "/moved/" sn "-" (some-> m name)) ids (atom {}) bad (atom #{})
+                    ts (with-bindings {#'cgostore/*mutant* m}
+                         (mapv (fn [i]
+                                 (let [h ((:hook (hooks sn)) (str dir "/a") {}) h2 ((:hook (hooks sn)) (str dir "/b") {})]
+                                   (hooked ss sn (us i) (fn [raise d x]
+                                                          (if-not (mine (str (:name d))) (raise d x)
+                                                          (let [v (h raise d x) v2 (h2 (noting raise note) d x)]
+                                                            (swap! ids assoc-in [i (str (:name d))] (:id (k/op-opts (:op d))))
+                                                            (when (or (not= (:noted v2) (note d x)) (and (:machine v) (not= [(:machine v) (:why v)] ((juxt :machine :why) (raise d x))))) (swap! bad conj (str (:name d))))
+                                                            v))))))
+                               is))]
+                [ts @bad @ids]))
+        [ts bad ids] (run nil [0 1 2])
+        by (fn [i] (for [[f n] (ids 0)] [n (get-in ids [i f])]))
+        moved? (and (every? (fn [[a b]] (>= (- (long b) (long a)) 1000)) (by 2)) (some (fn [[a b]] (not= (count (str a)) (count (str b)))) (by 1)))
+        mutants (for [m [:stands-by-own :stands-as-own]] (let [[ts bad] (run m [0 1])] [m (seq bad) (not= ts (subvec offs 0 2))]))]
+    (say! (and moved? (= ts offs) (empty? bad) (every? second mutants) (or (= sn "cgo") (and (str/includes? (offs 0) "type bitint (num.conv ") (every? last mutants)))) (str sn " moved")
+          (str (count (ids 0)) " functions, their numbers over a digit more, then by 1000 and more: " (if (= ts offs) "the storeless text" "NOT the storeless text")
+               (if (seq bad) (str ", a number of another program in " (str/join " " bad)) ", each noted number the program's")
+               (when-not moved? " (the numbers did NOT move so)")
+               "; mutants " (str/join ", " (for [[m b t] mutants] (str m (if b (str ": another program's number in " (count b)) " NOT seen") (when t ", and in the text"))))))))
+
+(defn- part-rows
+  "Each part of the stage's own list that no edit moves alone: the hook asked again with it moved, a raiser noting what it read of it; and with the part left
+  out, stale. And two functions one text by first naming, their values in another order: a raiser that names the least by number."
+  [work ss sn]
+  (let [u ((:input (ss sn)) (moved 0))
+        asms (fn [d] (filter #(= 'mach.asm (k/op-name %)) (map second (k/all-ops [(:op d)]))))
+        fresh (fn [c] (reduce (fn [c a] (assoc c a (atom @(a c)))) c [:aggs :wide]))
+        cases (if (= sn "cgo")
+                [["needs t" "alone" (fn [_ x] (boolean x)) (fn [d x f] (f d (not x)))]
+                 ["asm operands" "hold" (fn [d _] (count (filter #(contains? (:asm-volatile facts/*ctx*) %) (asms d))))
+                  (fn [d x f] (binding [facts/*ctx* (update facts/*ctx* :asm-volatile #(if (some % (asms d)) #{} (set (asms d))))] (f d x)))]
+                 ["structs before" "alone" (fn [_ _] (contains? @(:aggs facts/*ctx*) "another"))
+                  (fn [d x f] (binding [facts/*ctx* (update facts/*ctx* :aggs #(atom (assoc @% "another" 1)))] (f d x)))]]
+                [["dispatch" "alone" (fn [_ x] (boolean x)) (fn [d x f] (f d (not x)))]
+                 ;; plain char's sign read through cfacts, whose facts are the program's own (a record's change makes every function again
+                 ;; as it is: nbit-check! reads them all)
+                 ["answers" "alone" (fn [_ _] (boolean (:unsigned-char facts/*ctx*)))
+                  (fn [d x f] (binding [c2r/*p* (update c2r/*p* :uchar not) facts/*ctx* (update facts/*ctx* :unsigned-char not)] (f d x)))]])
+        in-ctx (fn [f] (if (= sn "cgo") (binding [facts/*ctx* (fresh facts/*ctx*)] (f)) (f)))
+        ;; [the first's note, the second's through the store, the second's own]
+        ask (fn [nm note vary cut m]
+              [nm (fn [raise d x]
+                    (binding [store/*mutant* m]
+                      (let [dir (str work "/part/" sn "-" nm "-" (System/nanoTime))
+                            go (fn [d x] (:noted (((:hook (hooks sn)) dir (if cut {:cut cut} {})) (noting raise note) d x)))
+                            a (in-ctx #(go d x))]
+                        [a (in-ctx #(vary d x go)) (in-ctx #(vary d x note))])))])
+        back (fn [d x f] (let [vs (sort-by number-of (values-of (:op d))) m (zipmap vs (reverse vs))] (f (update d :op #(renamed m %)) x)))
+        by-number (fn [d _] (least number-of (:op d)))
+        got (at-functions ss sn u (concat (mapcat (fn [[part nm note vary]] [(ask nm note vary nil nil) (ask nm note vary part nil)]) cases)
+                                          (for [m [nil :appearance :appearance-unguarded]] (ask "alone" by-number back nil m))))]
+    (doseq [[[part] [[a b want] [a2 b2]]] (map vector cases (partition 2 got))]
+        (say! (and (= b want) (not= a b) (= a a2 b2)) (str sn " part " part)
+              (str "moved alone: " (if (= b want) "made again" "STALE") (when (= a want) " (it does NOT move what is read)") "; left out: " (if (= a2 b2) "stale" "NOT seen"))))
+    ;; the records too are the recorder's, not the program's own (no row can move one alone: nbit-check! reads them all)
+    (when (= sn "c2r")
+      (let [seen (atom #{}) note (fn [_ _] (swap! seen conj [(class (:recs c2r/*p*)) (class (:recs facts/*ctx*))]) nil)]
+        (at-functions ss sn u [["alone" (fn [raise d x] (((:hook (hooks sn)) (str work "/part/recs-" (System/nanoTime)) {}) (noting raise note) d x))]])
+        (say! (and (every? (fn [[a b]] (= a b)) @seen) (some (fn [[a _]] (= a arbace.kernel.asked.AskedMap)) @seen))
+              "c2r facts" (str "the records cfacts reads are *p*'s own in each run: " (str/join ", " (map (fn [[a b]] (str (.getSimpleName ^Class a) (if (= a b) "" (str " but " (.getSimpleName ^Class b))))) @seen))))))
+    (let [[[a b want] [_ b1] [a2 b2]] (take-last 3 got)]
+      (say! (and (not= a want) (= b want) (= b1 want) (= a2 a b2)) (str sn " order")
+            (str "one text by first naming, the values' order turned: " (if (= b want) "each its own" "STALE") "; mutant, own numbers by first naming: "
+                 (if (= b1 want) "taken as it stands by the guard" "NOT guarded") ", without the guard " (if (= b2 want) "NOT seen" "stale"))))))
+
+(defn- unit-by "The flat unit u with each function's and static's index moved by n." [u n]
+  (update u :forms (fn [fs] (mapv (fn [o] (@#'flatstore/with-refs o (fn [_ v] (+ (long v) (long n))))) fs))))
+
+(defn- moved-flat-rows
+  "flatc's commands kept by their exact indices, native's functions and one refused: the unit's indices moved by 95 and by 1000, through one store."
+  [work ss only]
+  (doseq [[sn file bind cut mutant] [["flatc" "frame-sample.core" {} nil {#'flatstore/*mutant* :indices}] ["native" "c-sample.core" {#'native/*refuse-fns* #{"twice"}} "context" {}]]
+          :when (or (empty? only) (some #{sn} only))]
+    (with-bindings bind
+      (let [{:keys [input off on] :as s} (ss sn) u (input (slurp (io/file "test/core/kernel" file))) us (mapv #(unit-by u %) [0 95 1000]) offs (mapv off us)
+            [t st] (on (us 0) (str work "/moved/" sn) {}) ts (into [t] (map #(first (on % (str work "/moved/" sn) {}))) (rest us))
+            exact (count (filter #(some #{:exact} (first %)) (some-> st :made deref)))
+            unit-text store/unit-text
+            ;; native's key holds a function's own index in both its parts: the form's hidden, the context left out
+            stale (with-redefs [store/unit-text (if (= sn "native") (fn ([o] (unit-text (@#'flatstore/with-refs o (constantly 0)))) ([o ref] (unit-text o ref))) unit-text)]
+                    (with-bindings mutant (mapv #(on! s % (str work "/moved/" sn "-cut") (if cut {:cut cut} {})) us)))]
+        (say! (and st (= ts offs) (= 3 (count (distinct offs))) (= (first offs) (first stale)) (not= offs stale) (or (= sn "native") (pos? exact)) (or (= sn "flatc") (str/includes? (first offs) "refused ")))
+              (str sn " moved")
+              (str "the indices moved by 95 and by 1000, " (if (= sn "flatc") (str exact " commands kept by their exact indices") "a function refused") ": "
+                   (if (= ts offs) "the storeless text" "NOT the storeless text") "; mutant, the indices in no key: " (if (= offs stale) "NOT seen" "stale"))))))
+  (when (or (empty? only) (some #{"flatc"} only))
+    ;; a command whose statics' order is turned: a compiler that names the least
+    (let [statics (fn [op] (let [a (atom [])] (@#'flatstore/with-refs op (fn [kd v] (when (= kd :s) (swap! a conj v)) v)) (vec (distinct @a))))
+          first-least (fn [op] (let [ss (statics op)] (.indexOf ^java.util.List ss (apply min ss))))
+          op (first (filter #(and (= 'core.code (k/op-name %)) (> (count (statics %)) 1) (= 0 (first-least %))) (mapcat (fn [[_ f]] (:forms (flat-unit (slurp (io/file "test/core/kernel" f))))) flat-programs)))
+          turn (let [vs (sort (statics op))] (zipmap vs (reverse vs))) op2 (@#'flatstore/with-refs op (fn [kd v] (if (= kd :s) (turn v) v)))
+          compiled @#'flatstore/compiled
+          go (fn [m] (let [st (flatstore/open {:dir (str work "/order/flatc-" (some-> m name))})]
+                       (binding [store/*mutant* m flatc/*resolved* (atom {})]
+                         (with-redefs-fn {#'flatstore/compiled (fn [op n tls coded] (assoc (compiled op n tls coded) :least (first-least op)))}
+                           (fn [] (mapv #(:least (@#'flatstore/of-command st "p" #{} #{} % 0)) [op op2]))))))
+          want [0 (first-least op2)]]
+      (say! (and (not= 0 (second want)) (= want (go nil) (go :appearance)) (= [0 0] (go :appearance-unguarded))) "flatc order"
+            (str "a command's statics in the order turned, one text by first naming: " (if (= want (go nil)) "each its own" "STALE") "; mutant, indices by first naming: "
+                 (if (= want (go :appearance)) "kept by the exact indices by the guard" "NOT guarded") ", without the guard " (if (= want (go :appearance-unguarded)) "NOT seen" "stale"))))))
+
+(def ^:private vla-program "A function whose frame holds the builder's own type, which holds itself (the non-author review's v5.c)."
+  "struct cell { char tag; int x; };
+int f(int n) { struct cell c[n]; struct cell *p = c; p[0].x = n; return c[0].x; }
+int one(int x) { return x + 1; }
+int main(void) { return f(3) + one(1) - 5; }
+")
+
+(defn- frame-rows "cgo's functions whose frames are no data: never kept, said, the program's others kept, cold and warm the storeless text." [work ss texts]
+  (doseq [[nm text] texts]
+    (let [{:keys [input off on]} (ss "cgo") u (input text) t (off u) dir (str work "/frame/" nm) [t1 st1] (on u dir {}) [t2 st2] (on u dir {})
+          {:keys [kept never]} (some-> st2 :n deref) data? #(str/starts-with? % "an answer that is no data: [:fn-frames")]
+      (say! (and (= t t1 t2) kept (pos? (long kept)) (seq never) (every? data? (keys never))) (str "cgo frame " nm)
+            (str "cold " (if (= t t1) "" "NOT ") "the storeless text, " (said st1) "; warm " (if (= t t2) "" "NOT ") "the storeless text, " (said st2))))))
+
+(defn- code-rows
+  "Each stage's store opened, and what its key's code holds: every source the program loaded and every file the stage reads, by its bytes. A
+  store refused for the stage's own reasons fails here: the run would give the storeless text."
+  [work ss only]
+  (let [in-no-key (fn [st data]
+                    (let [ls (set (str/split-lines (slurp (io/file (:dir st) (:stage st) "code" (:salt st)))))
+                          sha-of #(store/sha-bytes (java.nio.file.Files/readAllBytes (.toPath (io/file %))))]
+                      (vec (concat (for [n (all-ns) :let [p (@#'store/ns-path (ns-name n))] :when (and (.isFile (io/file p)) (not (ls (str "source " p "\t" (sha-of p)))))] p)
+                                   (for [d data :when (not (ls (str "data " d "\t" (sha-of d))))] d)))))
+        code-lines store/code-lines table ((:data (@#'native/isa-table "amd64")))
+        opens {"flatc" #(flatstore/open %) "cgo" #(cgostore/cgo-open %) "c2r" #(cgostore/c2r-open %)
+               "native" (fn [o] (second ((:on (ss "native")) (flat-unit (slurp "test/core/kernel/c-sample.core")) (:dir o) o)))}]
+    (doseq [sn ["flatc" "native" "cgo" "c2r"] :when (or (empty? only) (some #{sn} only))]
+      (let [o {:dir (str work "/code/" sn)} data (if (= sn "native") table []) st ((opens sn) o) gone (when st (in-no-key st data))
+            less (with-redefs [store/code-lines (fn [] (update (code-lines) :lines (fn [ls] (vec (remove #(str/starts-with? % "source arbace/kernel/flat.ae") ls)))))] ((opens sn) o))
+            seen (when less (in-no-key less data))
+            no-data (when (= sn "native") (in-no-key ((opens sn) (assoc o :data [])) data))
+            w (java.io.StringWriter.) refused (binding [*err* w] ((opens sn) (assoc o :known '#{arbace.kernel.flat/moved-away})))]
+        (say! (and st (empty? gone) (= seen ["arbace/kernel/flat.ae"]) (or (not= sn "native") (= no-data table)) (nil? refused) (str/includes? (str w) "moved-away")) (str sn " store")
+              (str (cond (nil? st) "NOT opened" (seq gone) (str "in no key: " (str/join " " gone)) :else "opened, every source loaded and file read in its key")
+                   "; controls: a source left out " (if (seq seen) "seen" "NOT seen") (when (= sn "native") (str ", the ISA's table " (if (seq no-data) "seen" "NOT seen")))
+                   ", a name of its parts' that is no var " (if refused "NOT refused" "refused, no store")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the interface by a stage of its own: F of a program's facts (a function that gives them, its atoms new each time)
+
+(defn- toy "[VALUE STORE] of stage f over the facts through dir, VALUE :refused by the check." [dir f facts & [opts]]
+  (let [st (store/open "toy" (merge {:dir (str dir) :nss '[arbace.kernel.asked] :known '#{} :why true} opts))
+        fs (facts) memo (asked/memo)
+        real (f (facts))
+        v (try (store/through st ["toy"] [["function" "one"]]
+                              (fn [] (asked/or-storeless #(let [[a r] (asked/asking fs (select-keys fs [:given]) memo) v (f a)] [v (fn [] (asked/questions r))]) #(= real %)))
+                              {:answers (asked/answers fs memo)})
+               (catch arbace.lang.ExceptionInfo e (if (store/wrong? e) :refused (throw e))))]
+    [(if (= v {:storeless true}) (f fs) v) st]))
+
+(def ^:private toy-facts {:m '{a 1 b 1} :s '#{a b} :t '{a 1} :n 1})
+(defn- facts-of "The facts x as a program's: its :t an atom." [x] (fn [] (cond-> x (:t x) (update :t atom))))
+
+(def ^:private toys
+  "Each kind of question: [NAME OP STAGE ANSWERED-OTHERWISE ANOTHER-FACT-CHANGED], OP the mutant that leaves it unasked."
+  [["a map's value" :get #(get (:m %) 'a) '{:m {a 2 b 1}} '{:m {a 1 b 2}}]
+   ["a map's value, by the map" :get #((:m %) 'a) '{:m {a 2 b 1}} '{:m {a 1 b 2}}]
+   ["a map's key" :has #(contains? (:m %) 'a) '{:m {b 1}} '{:m {a 5 b 2}}]
+   ["a set's member" :has #(contains? (:s %) 'a) '{:s #{b}} '{:s #{a c}}]
+   ["a map's count" :all #(count (:m %)) '{:m {a 1}} '{:n 2}]
+   ["a map equal to one" :all #(= '{a 1 b 1} (:m %)) '{:m {a 1 b 1 c 1}} '{:n 2}]
+   ["a set equal to one" :all #(= '#{a b} (:s %)) '{:s #{a c}} '{:n 2}]
+   ;; (the fact on the left: its own equiv is asked, not the literal's)
+   ["a map, the fact's own equality" :all #(= (:m %) '{a 1 b 1}) '{:m {a 1 b 1 c 1}} '{:n 2}]
+   ["a set, the fact's own equality" :all #(= (:s %) '#{a b}) '{:s #{a c}} '{:n 2}]
+   ["a map's hash" :all #(= (hash '{a 1 b 1}) (hash (:m %))) '{:m {a 1 b 2}} '{:n 2}]
+   ["a map's metadata" :all #(:note (meta (:m %))) {:m (with-meta '{a 1 b 1} {:note 1})} '{:n 2}]
+   ["a map's emptied" :all #(:note (meta (empty (:m %)))) {:m (with-meta '{a 1 b 1} {:note 1})} '{:n 2}]
+   ["a scalar" :all #(+ 1 (:n %)) '{:n 2} '{:m {}}]
+   ["an absent fact's default" :absent #(get % :extra :none) '{:extra 5} '{:n 2}]
+   ["a table's value, after a change" :get #(do (swap! (:t %) assoc 'c 1) (get @(:t %) 'a)) '{:t {a 2}} '{:t {a 1 d 1}}]])
+
+(defn- interface-rows [work]
+  (doseq [[i [nm op f other else]] (map-indexed vector toys)]
+    (let [of #(facts-of (merge toy-facts %)) dir (str work "/toy/" i)
+          [v0] (toy dir f (of {})) [v1 s1] (toy dir f (of {})) [v2 s2] (toy dir f (of other)) [v3 s3] (toy dir f (of else))
+          k #(:kept @(:n %))
+          stale (binding [asked/*mutant* op] (toy (str dir "-m") f (of {})) (first (toy (str dir "-m") f (of other))))
+          want (f ((of other)))]
+      (say! (and (= v0 v1 (f ((of {})))) (= 1 (k s1)) (= v2 want) (zero? (k s2)) (= v3 (f ((of else)))) (= 1 (k s3)) (not= stale want)) (str "asked: " nm)
+            (str (if (= v2 want) "answered otherwise made again" (str "STALE: " v2 " for " want)) (when-not (zero? (k s2)) " (kept)") ", " (if (= 1 (k s1)) "" "NOT ") "kept, "
+                 (if (= 1 (k s3)) "" "NOT ") "kept when another fact moved; mutant " op (if (= stale want) " NOT seen" ": stale")))))
+  ;; what the recorder itself changes: a map whose size is told wrong is equal to none
+  (let [f #(= '{a 1 b 1} (:m %)) facts (facts-of toy-facts) dir (str work "/toy/size")
+        _ (toy dir f facts {:cut "switches"})
+        [v st] (binding [asked/*mutant* :size] (toy (str dir "-m") f facts)) [c] (binding [asked/*mutant* :size] (toy dir f facts {:cut "switches" :check true}))]
+    (say! (and (true? v) (= c :refused) (seq (:never @(:n st)))) "mutant asked :size"
+          (str "a recorder that answers otherwise than the facts: " (store/report st) ", the value " (if (true? v) "the storeless one" "WRONG") "; by the check " (if (= c :refused) "refused" "NOT refused"))))
+  ;; a fact that is no data
+  (let [f #((:call (:hooks %)) 1) facts (facts-of (assoc toy-facts :hooks {:call inc})) dir (str work "/toy/fn")
+        _ (toy dir f facts) [v st] (toy dir f facts) r (store/report st)]
+    (say! (and (= v 2) (not (all-kept? st)) (str/includes? r "1 never kept (1 an answer that is no data: [:hooks :get])")) "control never kept" (str "a function among the facts, the second time: " r)))
+  ;; the lines that say so: the drivers' report, each unit with why, and native's
+  (let [f #((:call (:hooks %)) 1) [_ st] (toy (str work "/toy/fn") f (facts-of (assoc toy-facts :hooks {:call inc}))) w (java.io.StringWriter.) _ (binding [*err* w] (store/report! st))
+        want "1 never kept (1 an answer that is no data: [:hooks :get])" ls (str/split-lines (str w))]
+    (say! (and (str/includes? (first ls) want) (some #(str/includes? % "made toy [\"toy\"]: ") ls) (some #(str/includes? % "never kept: an answer that is no data: [:hooks :get]") (rest ls))
+               (str/includes? (nstore/report st) want))
+          "control never kept, said" (str/join " | " (map str/trim ls))))
+  ;; a wrong entry the check finds, its exception swallowed by the stage's caller: the report stops the run, by the unit and the first difference
+  (let [dir (str work "/toy/wrong") go (fn [st v] (store/through st ["toy" "unit"] [["part" "one"]] (fn [] v)))
+        _ (go (store/open "toy" {:dir dir}) "the same, then this") st (store/open "toy" {:dir dir :check true}) r (try (go st "the same, then that") (catch Throwable _ :swallowed))
+        again (go st "the same, then that") w (java.io.StringWriter.)
+        e (try (binding [*err* w] (store/report! st)) nil (catch arbace.lang.ExceptionInfo e e)) m (str (some-> e .getMessage))]
+    (say! (and (= r :swallowed) (= again "the same, then that") e (store/wrong? e) (str/includes? m "[\"toy\" \"unit\"]") (str/includes? m "first difference at character ") (str/includes? m "is") (str/includes? m "at"))
+          "control wrong swallowed" (if e (str "the run stops: " (subs m 0 (min 210 (count m)))) "the run goes on")))
+  ;; five answers of one key, the first taken again before the fifth
+  (let [f #(get (:m %) 'a) dir (str work "/toy/five") go (fn [i] (Thread/sleep 5) (:kept @(:n (second (toy dir f (facts-of (assoc toy-facts :m {'a i})))))))
+        ks (mapv go [1 2 3 4 1 5 1 3 2])]
+    (say! (= ks [0 0 0 0 1 0 1 1 0]) "store: the oldest answer replaced" (str "kept by turns " (pr-str ks))))
+  ;; a lone surrogate: UTF-8 writes it as `?`
+  (let [lone (str (char 0xd800)) dir (str work "/toy/lone")
+        go (fn [part value] (let [st (store/open "toy" {:dir dir}) v (store/through st ["lone" part] [["part" (store/text part)]] (fn [] value))] [v (:kept @(:n st)) (store/report st)]))
+        _ (go lone (str "x" lone "\\y")) [v1 k1] (go lone "other") [v2 k2] (go "?" "asked") _ (go "s" (symbol (str "a" lone))) [_ k3 r3] (go "s" (symbol (str "a" lone)))]
+    (say! (and (not= (store/sha (store/text lone)) (store/sha (store/text "?"))) (not= (store/sha lone) (store/sha (str (char 0xd801)))) (= v1 (str "x" lone "\\y")) (= 1 k1) (= v2 "asked") (zero? k2)
+               (zero? k3) (str/includes? r3 "a lone surrogate outside a string"))
+          "store: a lone surrogate" (str "in a key another text than ?, in a string given back, in a symbol " r3)))
+  ;; an object that holds itself, whose printing never ends: refused by its class, in a value, in its metadata and in a part
+  (let [self (atom nil) _ (reset! self [self]) dir (str work "/toy/self")
+        go (fn [nm v] (let [st (store/open "toy" {:dir dir}) r (store/through st ["self" nm] [["part" nm]] (fn [] v))] [(identical? self (or (:at (meta r)) (first r))) (store/report st)]))
+        [a ra] (go "value" [self]) [b rb] (go "metadata" (with-meta [1] {:at self}))
+        part (try (store/text self) (catch arbace.lang.ExceptionInfo e (if (store/never? e) :refused (throw e))))]
+    (say! (and a b (= part :refused) (every? #(str/includes? % "1 never kept (1 a arbace.lang.Atom)") [ra rb])) "store: an object that holds itself"
+          (str "in a value " ra "; in metadata " rb "; in a part refused")))
+  ;; the bound (CR6-S4, leftovers' row 43): over it, the least recently used removed to three quarters; a unit removed is made again,
+  ;; one taken since kept. Its mutant removes the most recently used first. Then open's own trim, at most once an hour
+  (let [dir (str work "/toy/bound") big (apply str (repeat 200000 "x"))
+        entries (fn [d] (set (for [^java.io.File f (file-seq (io/file d "toy")) :when (and (.isFile f) (re-matches #"[0-9a-f]{64}" (.getName f)) (= 2 (count (.getName (.getParentFile f)))) (= "toy" (.getName (.getParentFile (.getParentFile f)))))] f)))
+        go (fn [st i] (store/through st ["bound" i] [["part" (str i)]] (fn [] (str big i))))
+        fill (fn [d]
+               (let [st (store/open "toy" {:dir d :max Long/MAX_VALUE})]
+                 ;; unit i written at t0 + i s, then 0 taken again: the order of use 1 2 ... 7 0
+                 (vec (for [i (range 8)] (let [before (entries d) _ (go st i) [^java.io.File f] (seq (remove before (entries d)))]
+                                           (.setLastModified f (+ 1000000000000 (* i 1000))) f)))))
+        run (fn [mutant]
+              (binding [store/*mutant* mutant]
+                (let [_ (run! #(.delete ^java.io.File %) (reverse (file-seq (io/file dir)))) fs (fill dir) st (store/open "toy" {:dir dir :max Long/MAX_VALUE})
+                      _ (go st 0) total (reduce + (map #(.length ^java.io.File %) (filter #(.isFile ^java.io.File %) (file-seq (io/file dir)))))
+                      ;; a bound four entries under what the files hold: three quarters of it leaves two (the one taken, the newest)
+                      cap (- total (* 4 (.length ^java.io.File (first fs)))) r (store/trim! dir cap)
+                      left (mapv #(.exists ^java.io.File %) fs)
+                      st2 (store/open "toy" {:dir dir :max Long/MAX_VALUE}) vs (mapv #(go st2 %) (range 8))]
+                  [left r @(:n st2) (= vs (mapv #(str big %) (range 8)))])))
+        [left r n same] (run nil) [mleft] (run :trim-newest)
+        ;; open's own: a fresh directory over its bound trimmed at the first open, not at the next within the hour
+        d2 (str work "/toy/bound-open") _ (run! #(.delete ^java.io.File %) (reverse (file-seq (io/file d2)))) _ (fill d2) _ (.delete (io/file d2 ".trimmed")) w (java.io.StringWriter.)
+        _ (binding [*err* w] (store/open "toy" {:dir d2 :max 1048576})) w2 (java.io.StringWriter.)
+        _ (binding [*err* w2] (store/open "toy" {:dir d2 :max 1}))]
+    (say! (and (= (first left) true) (= (peek left) true) (some false? left) (= left (vec (concat [true] (sort (rest left))))) (pos? (long (:removed r)))
+               (= (:made n) (count (filter false? left))) (= (:kept n) (count (filter true? left))) same
+               (= false (peek mleft)) (str/includes? (str w) "the least recently used") (empty? (str w2))
+               (< (reduce + (map #(.length ^java.io.File %) (filter #(.isFile ^java.io.File %) (file-seq (io/file d2))))) 1048576))
+          "store: the bound" (str "kept " (pr-str (mapv #(if % 1 0) left)) " (the unit taken again first), " (:removed r) " files removed; then "
+                                  (:made n) " made again, " (:kept n) " kept, " (if same "the same values" "NOT the same values")
+                                  "; mutant :trim-newest " (if (= false (peek mleft)) "seen" "NOT seen") "; open: " (str/trim (str w)) (when (seq (str w2)) (str " AND AGAIN: " (str/trim (str w2)))))))
+  ;; the bound touches the store's own files alone (main's reading of row 43, HIGH): beside a store, an old foreign file, a foreign
+  ;; directory with a file of an entry's name, a link to a directory outside in an entry directory's place, a linked file of an entry's
+  ;; name among entries and a link to the outside directory at the top; trimmed to nothing, all stay, and the outside's files. Its
+  ;; mutant, every file under the directory with links followed, removes them. (All under work: the links point at work/toy only.)
+  (let [d (str work "/toy/bound-foreign") out (str work "/toy/bound-outside") old 978307200000
+        link? (fn [^java.io.File f] (java.nio.file.Files/isSymbolicLink (.toPath f)))
+        wipe (fn wipe [^java.io.File f] (when (and (not (link? f)) (.isDirectory f)) (run! wipe (.listFiles f))) (.delete f))
+        hex (fn [kk] (str kk (apply str (repeat 62 "0"))))
+        put (fn [& ps] (let [f (apply io/file ps)] (.mkdirs (.getParentFile f)) (spit f (apply str (repeat 1000 "y"))) (.setLastModified f old) f))
+        ln (fn [l t] (java.nio.file.Files/createSymbolicLink (.toPath (io/file l)) (.toPath (io/file t)) (make-array java.nio.file.attribute.FileAttribute 0)) (io/file l))
+        run (fn [mutant]
+              (wipe (io/file d)) (wipe (io/file out))
+              (let [st (store/open "toy" {:dir d :max Long/MAX_VALUE})
+                    _ (doseq [i (range 4)] (store/through st ["foreign" i] [["part" (str i)]] (fn [] (str "value " i))))
+                    ours (vec (store/store-files d))
+                    kk (.getName (.getParentFile ^java.io.File (first (filter #(re-matches #"[0-9a-f]{2}" (.getName (.getParentFile ^java.io.File %))) ours))))
+                    theirs [(put d "foreign-old.txt") (put d "other" "aa" (hex "aa")) (put out "cd" (hex "cd")) (put out "file-x")]
+                    links [(ln (str d "/toy/cd") (str out "/cd")) (ln (str d "/toy/" kk "/" (hex kk) ".1") (str out "/file-x")) (ln (str d "/link") out)]
+                    r (binding [store/*mutant* mutant] (store/trim! d 1))]
+                [(every? #(.exists ^java.io.File %) theirs) (every? link? links) (not-any? #(.exists ^java.io.File %) ours) (count ours) r]))
+        [theirs links gone n r] (run nil) [mtheirs mlinks] (run :trim-walk)]
+    (wipe (io/file d)) (wipe (io/file out))
+    (say! (and theirs links gone (pos? (long n)) (= n (:files r)) (not (and mtheirs mlinks))) "control the bound's own files"
+          (str (:files r) " of the store's files counted, " (if gone "all removed" "NOT all removed") "; the foreign files and the outside's "
+               (if theirs "stay" "REMOVED") ", the links " (if links "stay" "REMOVED") "; mutant :trim-walk " (if (and mtheirs mlinks) "NOT seen" "removes them"))))
+  ;; a name a stage gives as its parts' own that is no var of its namespaces (the var moved)
+  (let [w (java.io.StringWriter.) st (binding [*err* w] (store/open "toy" {:dir (str work "/toy/known") :nss '[arbace.kernel.cgo] :known '#{arbace.kernel.cgo/*ctx*}}))]
+    (say! (and (nil? st) (str/includes? (str w) "arbace.kernel.cgo/*ctx*")) "control a var moved" (str/trim (str w))))
+  ;; the environment as the key reads it: each variable a namespace loaded here names is of the prefixes, or named here with why it is no input
+  (let [no-input #{"CSTRUCT_ONLY" "CSTRUCT_PROGRESS" "ENC_VERBOSE" "GATE_FAIL_LINES" "TMPDIR"} ; which programs a judge runs over, what it says, where files pass
+        pre (vec @#'store/env-prefixes)
+        names (into (sorted-set) (for [n (all-ns) :let [f (io/file (@#'store/ns-path (ns-name n)))] :when (.isFile f) [_ v] (re-seq #"System/getenv \"([^\"]+)\"" (slurp f))] v))
+        odd (remove (fn [^String v] (or (no-input v) (some #(.startsWith v ^String %) pre))) names)]
+    (say! (and (seq names) (empty? odd)) "the environment's names" (str (count names) " read by the namespaces loaded" (if (seq odd) (str ", in no key: " (str/join " " odd)) ", each in the key or no input"))))
+  ;; two environments, one key: a value that holds a newline and another variable's line
+  (let [lines @#'store/env-lines a (try (vec (lines {"ARBACE_X" "1\nenv ARBACE_Y\t2"})) (catch Throwable x [(str x)])) b (try (vec (lines {"ARBACE_X" "1" "ARBACE_Y" "2"})) (catch Throwable x [(str x) 2]))]
+    (say! (and (= 1 (count a)) (= 2 (count b)) (not= (str/join "\n" a) (str/join "\n" b))) "control a newline in a variable"
+          (if (= (str/join "\n" a) (str/join "\n" b)) "two environments with ONE key" (str "one line a variable: " (pr-str a))))))
+
+(defn- controls
+  "A key short of a part, then the program edited: the stale text must differ from the storeless one, and the check must refuse it. A torn
+  entry: made again."
+  [work ss only]
+  (doseq [[sn file cut from to] [["cgo" "unit-stores.c" "answers" "int step(int x) { return x + 3; /* CALLEE */ }" "long step(long x) { return x + 3; }"]
+                                 ["c2r" "unit-stores.c" "answers" "/* STATIC */" "int s;"] ; alone's local s renamed
+                                 ["cgo" "c-sample.c" "function" "return v * 2;" "return v * 3;"]
+                                 ["c2r" "unit-stores.c" "function" "return b * 2;" "return b * 3;"]
+                                 ["flatc" "c-sample.core" "unit" "%1] core.const [] :attrs {:value 2} :type (fn [] [i64]) :id 12)" "%1] core.const [] :attrs {:value 5} :type (fn [] [i64]) :id 12)"]
+                                 ["flatc" "c-sample.core" "facts" ":ro 0 :size 4 :static 2}" ":ro 2 :size 4 :static 2}"]
+                                 ["flatc" "c-sample.core" "facts" ":sym_name \"make\"}" ":sym_name \"signal\"}"]] ; the loops then count
+          :when (or (empty? only) (some #{sn} only))]
+    (let [{:keys [input off] :as s} (ss sn) text (slurp (io/file "test/core/kernel" file)) dir (str work "/cut/" sn "-" cut)
+          u (input text) _ (on! s u dir {:cut cut}) u2 (input (edited text from to)) t (off u2)
+          whole (str work "/cut/" sn "-" cut "-whole") _ (on! s u whole {}) t3 (on! s u2 whole {})
+          r (on! s u2 dir {:cut cut :check true})]
+      (say! (and (= r :refused) (= t t3)) (str "control " sn " cut " cut)
+            (str (if (= r :refused) "the stale unit refused by the check" (str "the check takes it" (when (= r t) ", its text the storeless one")))
+                 "; with the part, " (if (= t t3) "the storeless text" "NOT the storeless text")))))
+  (doseq [[sn file] [["flatc" "c-sample.core"] ["cgo" "unit-stores.c"] ["c2r" "unit-stores.c"]] :when (or (empty? only) (some #{sn} only))]
+    (let [{:keys [input off on]} (ss sn) u (input (slurp (io/file "test/core/kernel" file))) t (off u) dir (str work "/torn/" sn)
+          _ (on u dir {})
+          es (vec (sort (for [^java.io.File f (file-seq (io/file dir sn)) :when (and (.isFile f) (re-matches #"[0-9a-f]{64}(\.\d)?" (.getName f)) (= 2 (count (.getName (.getParentFile f)))))] (str f))))
+          [a b c] es
+          _ (do (spit a (subs (slurp a) 0 (quot (count (slurp a)) 2))) (spit b "") (spit c (str/replace-first (slurp c) #"(?s)(.)\z" "~")))
+          [t2 st] (on u dir {}) {:keys [broken]} @(:n st) [t3 st3] (on u dir {})]
+      (say! (and (= t t2 t3) (= 3 broken) (zero? (:broken @(:n st3)))) (str "control " sn " torn")
+            (str "an entry cut short, an empty one and one of a last byte changed: " (store/report st) ", then " (store/report st3) "; "
+                 (if (= t t2 t3) "the storeless text" "NOT the storeless text")))))
+  ;; the mutants of the rule that what is kept in marks or in own numbers is what the program's give
+  (doseq [[sn file v m] [["flatc" "frame-sample.core" #'flatstore/*mutant* :guards] ["c2r" "cgo-inits.c" #'cgostore/*mutant* :trust]] :when (or (empty? only) (some #{sn} only))]
+    (let [{:keys [input off on]} (ss sn) u (input (slurp (io/file "test/core/kernel" file))) t (off u)
+          [t1] (on u (str work "/mutant/" sn) {})
+          ;; (a value trusted that is no function's may stop the raiser: seen too, and said)
+          [t2] (try (with-bindings {v m} (on u (str work "/mutant/" sn "-" (name m)) {})) (catch NullPointerException _ [::stopped]))]
+      (say! (and (= t t1) (not= t t2)) (str "mutant " sn " " (name m))
+            (str (cond (= t t2) "NOT seen" (= t2 ::stopped) "the raiser stops on what it trusts" :else "its text is not the storeless one") "; without it " (if (= t t1) "the storeless text" "NOT the storeless text")))))
+  ;; a recorder's fault in the stages themselves: contains? always false. The text is the storeless one, by the comparison
+  (doseq [sn ["cgo" "c2r"] :when (or (empty? only) (some #{sn} only))]
+    (let [{:keys [input off on]} (ss sn) u (input (slurp "test/core/kernel/unit-stores.c")) t (off u)
+          [t1 st] (binding [asked/*mutant* :blind] (on u (str work "/mutant/" sn "-blind") {})) {:keys [never]} @(:n st)]
+      (say! (and (= t t1) (seq never)) (str "mutant " sn " asked :blind") (str (if (= t t1) "the storeless text" "NOT the storeless text") ", " (store/report st)))))
+  (when (or (empty? only) (some #{"c2r"} only))
+    (let [{:keys [input on]} (ss "c2r") u (input (slurp "test/core/kernel/unit-stores.c")) dir (str work "/wrap")
+          go #(on u dir {}) _ (go) [t st] (binding [c2r/*wrap* :widen] (go)) t0 (binding [c2r/*wrap* :widen] ((:off (ss "c2r")) u))]
+      (say! (and (= t t0) (zero? (:kept @(:n st)))) "control c2r wrap" (str "a switch bound by the program, not the environment: " (store/report st))))))
+
+(defn- sample "The gate's: a program a stage with an edit of it, and flatc's controls." [work]
+  (let [ss (stages work) flat (first flat-programs)]
+    (doseq [sn ["flatc" "native"]] (judge-program work sn (ss sn) flat))
+    (doseq [sn ["cgo" "c2r"]] (judge-program work sn (ss sn) (update (first c-programs) 2 subvec 1 2)))
+    (code-rows work ss nil)
+    (number-rows work ss ["c2r" "flatc"])
+    (moved-flat-rows work ss nil)
+    (moved-rows work ss "c2r")
+    (frame-rows work ss [["vla" vla-program]])
+    (doseq [sn ["cgo" "c2r"]] (part-rows work ss sn))
+    (controls work ss ["flatc"])))
+
+(defn -main [& [cmd root work & only]]
+  (when-not (#{"check" "sample"} cmd) (println "core.unit-stores: check ROOT WORK [STAGE ...] | sample ROOT WORK") (System/exit 2))
+  (interface-rows work)
+  (if (= cmd "sample")
+    (sample work)
+    (let [ss (stages work)]
+      (doseq [sn (or (seq only) ["flatc" "native" "cgo" "c2r"])
+              p (if (#{"cgo" "c2r"} sn) c-programs flat-programs)
+              :when (not (and (= sn "native") (= "frame-sample" (first p))))]
+        (judge-program work sn (ss sn) p))
+      (code-rows work ss only)
+      (number-rows work ss only)
+      (moved-flat-rows work ss only)
+      (doseq [sn ["cgo" "c2r"] :when (or (empty? only) (some #{sn} only))] (moved-rows work ss sn) (part-rows work ss sn))
+      (when (or (empty? only) (some #{"cgo"} only)) (frame-rows work ss [["vla" vla-program] ["cgo-frame-room" (slurp "test/core/kernel/cgo-frame-room.c")]]))
+      (controls work ss only)))
+  (println (str "core.kernel unit stores: " (count @rows) " judged, " (count (remove identity @rows)) " failed"))
+  (flush)
+  (shutdown-agents)
+  (System/exit (if (every? identity @rows) 0 1)))

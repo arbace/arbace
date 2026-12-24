@@ -267,13 +267,14 @@
         (let [rem (== op "rem")]
           (when u
             (return (wrap ^{:go/end 257} (fn ^int64 [^int64 x ^int64 y]
-                  (when (== y 0)
-                    (fpe "integer division by zero"))
-
                   (let [(values ux uy) (values (conv uint64 x) (conv uint64 y))]
                     (when (< w 64)
                       (set! ux bit-and (- ^uint64 (<< 1 w) 1))
                       (set! uy bit-and (- ^uint64 (<< 1 w) 1)))
+
+                    ;; the divisor's bits at the width tested, after the mask (a u8 divisor of 256 is 0: rv-crs23-a9's find)
+                    (when (== uy 0)
+                      (fpe "integer division by zero"))
 
                     (when rem
                       (return (conv int64 (% ux uy))))
@@ -286,6 +287,12 @@
               (set! min ^int64 (<< -1 (- w 1))))
 
             (return (wrap ^{:go/end 274} (fn ^int64 [^int64 x ^int64 y]
+                  ;; the operands' bits at the width, as the unsigned division's (an s8 divisor of 256 is 0)
+                  (when (< w 64)
+                    (let [k (conv uint (- 64 w))]
+                      (set! x (>> (<< x k) k))
+                      (set! y (>> (<< y k) k))))
+
                   (when (== y 0)
                     (fpe "integer division by zero"))
 
@@ -534,7 +541,8 @@
 ^{:go/end 496} (go/func FLocal ^F [^int k] ^{:go/end 496} (fn ^float64 [^{:tag (* Frame)} fr] (aget (.-F fr) k)))
 ^{:go/end 497} (go/func FSet ^F [^int k ^F e] ^{:go/end 497} (fn ^float64 [^{:tag (* Frame)} fr] (let [v (e fr)] (aset (.-F fr) k v) v)))
 ^{:go/end 498} (go/func FRound32 ^F [^F e] ^{:go/end 498} (fn ^float64 [^{:tag (* Frame)} fr] (crt/F32ToF64 (crt/F64ToF32 (e fr)))))
-(go/func FRound16 "FRound16 is e rounded to _Float16 (c-rows).\n" ^F [^F e] (fn ^float64 [^{:tag (* Frame)} fr] (crt/F16ToF64 (crt/F64ToF16 (e fr)))))
+(go/func FConv32 "FConv32 is e converted to float (crt's FConv32: a signaling NaN quieted, where FRound32 rounds a result).\n" ^F [^F e] (fn ^float64 [^{:tag (* Frame)} fr] (crt/FConv32 (e fr))))
+(go/func FRound16 "FRound16 is e converted to _Float16 (c-rows; crt's FConv16).\n" ^F [^F e] (fn ^float64 [^{:tag (* Frame)} fr] (crt/FConv16 (e fr))))
 ^{:go/end 499} (go/func FNeg ^F [^F e] ^{:go/end 499} (fn ^float64 [^{:tag (* Frame)} fr] (- (e fr))))
 ^{:go/end 505} (go/func FLoad ^F [^string t ^I a]
   ;; c-rows: _Float16, its binary16 bits as the float64 they are (crt/F16ToF64)
@@ -648,21 +656,28 @@
   ^{:go/end 600} (fn ^int64 [^{:tag (* Frame)} fr] (Norm t (f2i t (e fr)))))
 
 
-^{:go/end 608} (go/func cvtt64 ^int64 [^float64 x]
+^{:go/end 608} (go/func cvtt64 "cvtt64 is cvttsd2si to 64 bits: its integer indefinite value with FE_INVALID (crt's FFlags; the 12-22 sweep's\nrow 5) for a NaN or a value out of range.\n" ^int64 [^float64 x]
   (when (or (!= x x) (>= x 9223372036854775808.0M) (< x -9223372036854775808.0M))
+    (set! crt/FFlags bit-or 1)
     (return math/MinInt64))
 
   (conv int64 x))
 
 
-^{:go/end 615} (go/func cvtt32 ^int64 [^float64 x]
+^{:go/end 615} (go/func cvtt32 "cvtt32 is cvttsd2si to 32 bits, as cvtt64.\n" ^int64 [^float64 x]
   (when (or (!= x x) (>= x 2.147483648E9) (<= x -2.147483649E9))
+    (set! crt/FFlags bit-or 1)
     (return math/MinInt32))
 
   (conv int64 (conv int32 x)))
 
 
 (go/func fixWidth "fixWidth is x86-64's table of a floating value's conversion to the integer type t as gcc 15.2's -O0 code makes it\n(gcc/optabs.cc's expand_fix over i386.md's patterns; doc/c/SPEC.md §13.1, queue 814): the width of the signed conversion\nwhose low bits are t's value, the narrowest the source's unit has at least t's width (an unsigned t's wider than t's), or 0\nfor the unsigned 64-bit sequence (x >= 2^63 ? the conversion of x - 2^63 xor 2^63 : the conversion of x; an unordered\ncompare takes the second). SSE (float, double; x87 false) converts to 32 or 64 bits (cvttss2si, cvttsd2si), x87 (long\ndouble) to 16, 32 or 64 (fistp). Out of the conversion's range, or a NaN, its integer indefinite value -2^(w-1).\n  t       SSE  x87\n  i64     64   64\n  u64 p   0    0\n  i32     32   32\n  u32     64   64\n  i16     32   16\n  u16     32   32\n  i8 u8   32   16\n(b is a comparison with 0, never a conversion; a narrow _BitInt's sN or uN, outside gcc's table, as i32.)\n" ^int [^string t ^bool x87]
+  ;; a _BitInt(N): its container's conversion (gcc converts to the type's machine mode), so that _BitInt(40) holds 1e10
+  (when [(values n s) (bitWidth t)] (> n 0)
+    (set! t (container n))
+    (when s
+      (set! t (+ "i" (subslice t 1)))))
   (switch t
     (case ["u64" "p"]
       (return 0))
@@ -812,7 +827,7 @@
 ^{:go/end 721} (go/func WNot ^W [^crt/WType t ^W a] ^{:go/end 721} (fn ^crt/Wide [^{:tag (* Frame)} fr] (.Not t (a fr))))
 
 ^{:go/end 747} (go/func WCmp ^I [^string op ^crt/WType t ^W a ^W b]
-  (when (.-Float t)
+  (when (or (.-Float t) (.-Dec t)) ; a NaN unordered, a decimal one too (c-real-1223)
     (return (fn ^int64 [^{:tag (* Frame)} fr]
         (let [x (a fr)]
           (when (.CmpOp t op x (b fr))
@@ -861,11 +876,25 @@
 
 
 
-(go/func W2I "W2I converts a wide value to the integer type t: a long double by X87Fix (x86-64's rule), any other its low bits (an\ninteger's; a _Float128's or a decimal's truncated toward zero first, crt's Uint64).\n" ^I [^string t ^crt/WType from ^W e]
+(go/func W2I "W2I converts a wide value to the integer type t: a long double by X87Fix (x86-64's rule), any other by WFix.\n" ^I [^string t ^crt/WType from ^W e]
   (when (.X87 from)
     (return (fn ^int64 [^{:tag (* Frame)} fr] (X87Fix t from (e fr)))))
 
-  (fn ^int64 [^{:tag (* Frame)} fr] (Norm t (conv int64 (.Uint64 from (e fr))))))
+  (fn ^int64 [^{:tag (* Frame)} fr] (WFix t from (e fr))))
+
+
+(go/func WFix "WFix converts the wide value w (of from, not x87's) to the integer type t: a _Float128 as gcc 15.2's x86-64 code does\n(gcc/optabs.cc's expand_fix: libgcc's soft-fp conversion to 32 bits for a type of 32 bits or fewer, else to 64, signed by t's,\ncrt's QFix, then t's Norm; to _Bool its test against 0), any other its low bits (an integer's; a decimal's truncated toward zero\nfirst, crt's Uint64). The 12-22 sweep's row 4.\n" ^int64 [^string t ^crt/WType from ^crt/Wide w]
+  (when (.-Float from)
+    (when (== t "b")
+      (when (.IsZero from w)
+        (return 0))
+      (return 1))
+    (let [bits 64]
+      (switch t
+        (case ["i8" "i16" "i32" "u8" "u16" "u32"]
+          (set! bits 32)))
+      (return (Norm t (conv int64 (crt/QFix from w bits (or (== (aget t 0) \i) (== (aget t 0) \s))))))))
+  (Norm t (conv int64 (.Uint64 from w))))
 
 
 ^{:go/end 773} (go/func W2W ^W [^crt/WType t ^crt/WType from ^W e]

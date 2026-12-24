@@ -130,6 +130,9 @@
 (defn align-of
   "(cpp-small: an array's its element's, its size not computed: `new char[2][__SIZE_MAX__]`'s element type, init/new44.C)"
   ^long [t] (if (= :arr (:k t)) (recur (:of t)) (long (second (size-align t)))))
+(defn var-align
+  "The alignment of variable `v`'s storage: its type's, or the stricter one its declaration gives ([dcl.align]/1; fault-classes-1223)."
+  ^long [v] (max (if (ref? (unq (:ty v))) 8 (align-of (:ty v))) (long (or (:align v) 1))))
 (defn align-up ^long [^long n ^long a] (* a (quot (+ n (dec a)) a)))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -326,14 +329,29 @@
                       (let [;; (queue 570-1 (a): a member of GNU's VLA type the checker kept after its error, :cx-vla, laid
                             ;; out with no bytes, so that the class and its uses go on)
                             [s a] (if (:cx-vla f) [0 (align-of (:ty f))] (size-align (:ty f)))
-                            s (long s) a (long a) offb (long offb)
+                            s (long s) offb (long offb)
+                            ;; (fault-classes-1223: the member's own alignment, [dcl.align]/1 and /5, GNU's aligned and packed and
+                            ;; #pragma pack, member-align's facts, dropped before: `struct { char c; alignas(16) char d; }` had 2
+                            ;; bytes. As GCC's layout_decl: packed is alignment 1, an alignment written raises it, #pragma pack(N)
+                            ;; lowers the result to N)
+                            na (long a)
+                            ;; (a typedef's aligned is its type's alignment, a lower one too: GCC's TYPE_ALIGN of the variant)
+                            a (long (cond-> (cond (:packed f) 1 (:talign f) (long (:talign f)) :else na)
+                                      (and (:packed f) (:talign f)) (max (long (:talign f)))
+                                      (:align f) (max (long (:align f)))
+                                      (:pack f) (min (long (:pack f)))))
+                            _ (when (and (:bits f) (or (:align f) (:talign f) (and (:pack f) (< (long (:pack f)) na))))
+                                (fail :layout "a bit-field with an alignment of its own or under #pragma pack (" (:name f) ")"))
+                            _ (when (and (:strict f) (< a na))
+                                (fail :packed "a member less aligned than its type, " (:name c) "'s " (:name f) " (packed, #pragma pack)"))
                             start (if uni 0 offb)]
                         (if-let [w (:bits f)]
-                          (let [w (long w) ua (* 8 a)
-                                b (cond (zero? w) (align-up start ua)
+                          (let [w (long w) ua (* 8 na)
+                                b (cond (and (:packed f) (pos? w)) start
+                                        (zero? w) (align-up start ua)
                                         (not= (quot start ua) (quot (+ start w -1) ua)) (align-up start ua)
                                         :else start)]
-                            [(if uni (max offb (+ b w)) (+ b w)) (if (:name f) (max (long align) a) align) (conj foffs (* a (quot b ua))) (conj bitoffs b)])
+                            [(if uni (max offb (+ b w)) (+ b w)) (if (:name f) (max (long align) a) align) (conj foffs (* na (quot b ua))) (conj bitoffs b)])
                           (let [;; a potentially-overlapping member ([[no_unique_address]], cpp-gatefix) as clang's
                                 ;; RecordLayoutBuilder::LayoutField lays it out: an empty one tried at 0 first, and it takes no
                                 ;; data size; a non-empty one takes its class's data size (dsize: nvsize, or sizeof for a POD),
@@ -868,7 +886,7 @@
                   :rref (sub-or [:t sk] #(str "O" (mangle-type* (:to bare))))
                   :arr (sub-or [:t sk] #(str "A" (let [n (:n bare)] (if (map? n) (template-param (:i n)) n)) "_" (mangle-type* (:of bare))))
                   :mptr (sub-or [:t sk] #(str "M" (mangle-type* (if (map? (:cls bare)) (:cls bare) {:k :class :id (:cls bare)}))
-                                                (if (= :fn (:k (:to bare))) (str (when (:cq (:to bare)) "K") (mangle-type* (dissoc (:to bare) :cq))) (mangle-type* (:to bare)))))
+                                                (if (= :fn (:k (:to bare))) (str (when (:vq (:to bare)) "V") (when (:cq (:to bare)) "K") (mangle-type* (dissoc (:to bare) :cq :vq))) (mangle-type* (:to bare)))))
                   ;; (cpp-rt-own4: a non-throwing function type's Do, <exception-spec> of Itanium 5.1.5.3: sema's mptr-fn-node of a
                   ;; noexcept member function since C++17, tzdb.cc's &ZoneInfo::until as ranges' projection, MS1_KDoFSD_vE)
                   :fn (sub-or [:t sk] #(str (when (:nx bare) "Do") "F" (mangle-type* (:ret bare))
@@ -1204,9 +1222,9 @@
                        (str out (unqualified-name f variant))))
              enc (cond
                    (empty? path) (str (when (:internal-l f) "L") (uname ""))
-                   (and (= [[:ns "std"]] path) (not (:cq f))) (uname "St")
+                   (and (= [[:ns "std"]] path) (not (:cq f)) (not (:vq f))) (uname "St")
                    :else (let [pre (mangle-prefix path)]
-                           (str "N" (if (:xobj f) "H" (str (when (:cq f) "K") (case (:refq f) "&" "R" "&&" "O" nil))) (uname pre) "E")))
+                           (str "N" (if (:xobj f) "H" (str (when (:vq f) "V") (when (:cq f) "K") (case (:refq f) "&" "R" "&&" "O" nil))) (uname pre) "E")))
              sig (if ti (:tsig ti) (:ty f))]
          (str enc
               (when (and ti (not (#{:ctor :dtor :conv} (:kind f)))) (mangle-type* (:ret sig)))

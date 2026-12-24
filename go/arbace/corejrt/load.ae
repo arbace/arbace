@@ -10,7 +10,7 @@
 (in-ns 'go.arbace.corejrt)
 
 (go/file "load.go"
-  :imports [[fmt "fmt"] [strconv "strconv"] [strings "strings"] [jrt "arbace/jrt"] [lang "arbace/lang"]])
+  :imports [[fmt "fmt"] [strconv "strconv"] [strings "strings"] [coreread "arbace/coreread"] [jrt "arbace/jrt"] [lang "arbace/lang"]])
 
 (go/type form "form is an operation's text: results, name, operands, regions, attributes.\n"
   (struct ^{:tag (slice string)} res ^string name ^{:tag (slice string)} args ^{:tag (slice any)} regions ^Map attrs))
@@ -20,39 +20,26 @@
 (go/func fail "fail refuses the unit." [^string format & ^{:tag (slice any)} a]
   (panic (addr (lit refusal :msg (fmt/Sprintf format (spread a))))))
 
-(go/func names ^{:tag (slice string)} [^any x ^string what]
-  (let [(values v ok) (assert Vec x)
-        ^{:tag (slice string)} out nil]
-    (when (not ok)
-      (fail "%s: not a vector" what))
-    (range [_ e v]
-      (let [(values s ok2) (assert Sym e)]
-        (when (not ok2)
-          (fail "%s: %v is no value's name" what e))
-        (set! out (append out (conv string s)))))
-    out))
-
-(go/func parseOp ^form [^any x]
-  (let [(values l ok) (assert List x)]
-    (when (or (not ok) (< (len l) 4) (!= (aget l 0) (conv any (conv Sym "op"))))
-      (fail "not an operation: %v" x))
-    (let [(values nm ok2) (assert Sym (aget l 2))]
-      (when (not ok2)
-        (fail "an operation's name is no symbol: %v" (aget l 2)))
-      (let [f (lit form :res (names (aget l 1) "results") :name (conv string nm) :args (names (aget l 3) "operands"))]
-        (for [i 4] (< (+ i 1) (len l)) (set! i + 2)
-          (switch (aget l i)
-            (case [(conv any (conv Kw "regions"))]
-              (let [(values rs ok3) (assert Vec (aget l (+ i 1)))]
-                (when (not ok3)
-                  (fail "%s: :regions is no vector" (.-name f)))
-                (set! (.-regions f) rs)))
-            (case [(conv any (conv Kw "attrs"))]
-              (let [(values m ok3) (assert Map (aget l (+ i 1)))]
-                (when (not ok3)
-                  (fail "%s: :attrs is no map" (.-name f)))
-                (set! (.-attrs f) m)))))
-        f))))
+(go/func parseOp "parseOp is operation x's text (coreread's head: an odd key or one that is no keyword refused), its regions and
+attributes.\n" ^form [^any x]
+  (let [(values h err) (coreread/ReadOp x)]
+    (when (!= err nil)
+      (fail "%v" err))
+    (let [f (lit form :res (.-Res h) :name (.-Name h) :args (.-Args h))
+          kv (.-KV h)]
+      (for [i 0] (< i (len kv)) (set! i + 2)
+        (switch (aget kv i)
+          (case [(conv any (conv Kw "regions"))]
+            (let [(values rs ok3) (assert Vec (aget kv (+ i 1)))]
+              (when (not ok3)
+                (fail "%s: :regions is no vector" (.-name f)))
+              (set! (.-regions f) rs)))
+          (case [(conv any (conv Kw "attrs"))]
+            (let [(values m ok3) (assert Map (aget kv (+ i 1)))]
+              (when (not ok3)
+                (fail "%s: :attrs is no map" (.-name f)))
+              (set! (.-attrs f) m)))))
+      f)))
 
 (go/func attr "attr is the attribute k of m, nil when absent.\n" ^any [^Map m ^string k]
   (range [i x (.-K m)]
@@ -113,8 +100,41 @@ last signal given to a label (nsig).\n"
           ^bool java ^any world ^bool keep ^int nsig))
 
 (go/type cx "cx is where an operation loads: its function's scope, the slot its region's yield writes (-1: none), its loop's
-arguments' slots (nil: outside a loop), the labels around it (java.ae; corejrt.ae's cx :labels).\n"
-  (struct ^{:tag (* scope)} fs ^int yield ^{:tag (slice int)} loop ^{:tag (* label)} labels))
+arguments' slots (nil: outside a loop), the labels around it (java.ae; corejrt.ae's cx :labels), the holds of the winds around it
+(corejrt.ae's :hold of a label), the unlabelled continue's hold (:loop-hold).\n"
+  (struct ^{:tag (* scope)} fs ^int yield ^{:tag (slice int)} loop ^{:tag (* label)} labels ^{:tag (* hold)} holds ^{:tag (* hold)} loopHold))
+
+(go/type hold "hold is where the values of a continue out of a dc.wind wait until its after region, which reads the turn's own, has run
+(corejrt.ae's wind-holds): the continue's signal, its loop (its label, or nil and the slots to), the waiting slots (nil: no such
+continue), the holds around it.\n"
+  (struct ^int sig ^{:tag (* label)} lb ^{:tag (slice int)} to ^{:tag (slice int)} from ^{:tag (* hold)} up))
+
+(go/func findHold "findHold is the hold for label lb among h's, nil for none.\n" ^{:tag (* hold)} [^{:tag (* hold)} h ^{:tag (* label)} lb]
+  (while (and (!= h nil) (!= (.-lb h) lb))
+    (set! h (.-up h)))
+  h)
+
+(go/method slots "slots is where h's continues write their n values, new slots of fs at the first.\n"
+  ^{:tag (slice int)} [^{:tag (* hold)} h ^{:tag (* scope)} fs ^int n]
+  (when (== (.-from h) nil)
+    (for [i 0] (< i n) (inc! i)
+      (set! (.-from h) (append (.-from h) (.-n fs)))
+      (inc! (.-n fs))))
+  (.-from h))
+
+(go/func windHolds "windHolds is c for a wind's body, with a hold for each loop around the wind that no wind inside it holds yet, and
+those holds.\n" [^cx c] :results [cx (slice (* hold))]
+  (let [^{:tag (slice (* hold))} hs nil]
+    (when (and (!= (.-loop c) nil) (== (.-loopHold c) nil))
+      (let [h (addr (lit hold :sig sContinue :to (.-loop c)))]
+        (set! (.-loopHold c) h)
+        (set! hs (append hs h))))
+    (for [lb (.-labels c)] (!= lb nil) (set! lb (.-up lb))
+      (when (and (>= (.-cont lb) 0) (== (findHold (.-holds c) lb) nil))
+        (let [h (addr (lit hold :sig (.-cont lb) :lb lb :up (.-holds c)))]
+          (set! (.-holds c) h)
+          (set! hs (append hs h)))))
+    (return c hs)))
 
 (go/method ref "ref is value nm's expression where scope s uses it: the innermost scope's that defines it (corejrt.ae's where), its
 constant's value or its slot d frames up.\n"
@@ -263,19 +283,10 @@ value as it is, every value already the box of its type.\n"
         (fail "a block expected: %v" (aget rl 1)))
       bl)))
 
-(go/func blockArgs "blockArgs is block bl's arguments' names.\n" ^{:tag (slice string)} [^List bl]
-  (let [(values as ok) (assert Vec (aget bl 2))
-        ^{:tag (slice string)} out nil]
-    (when (not ok)
-      (fail "a block's arguments are no vector"))
-    (range [_ x as]
-      (let [(values av ok2) (assert Vec x)]
-        (when (or (not ok2) (== (len av) 0))
-          (fail "a block argument is [NAME TYPE]: %v" x))
-        (let [(values nm ok3) (assert Sym (aget av 0))]
-          (when (not ok3)
-            (fail "a block argument's name is no symbol: %v" x))
-          (set! out (append out (conv string nm))))))
+(go/func blockArgs "blockArgs is block bl's arguments' names (coreread's: [NAME TYPE], each NAME a symbol).\n" ^{:tag (slice string)} [^List bl]
+  (let [(values out err) (coreread/BlockArgs (aget bl 2))]
+    (when (!= err nil)
+      (fail "%v" err))
     out))
 
 (go/method block "block loads block bl in c: its arguments' slots (defined first), its steps; loop: a loop's block, its
@@ -285,7 +296,8 @@ arguments the loop's.\n"
     (range [_ nm (blockArgs bl)]
       (set! (.-args b) (append (.-args b) (.def (.-fs c) nm))))
     (when loop
-      (set! (.-loop c) (.-args b)))
+      (set! (.-loop c) (append (make (slice int) 0) (spread (.-args b)))) ; never nil, a loop of no arguments' too
+      (set! (.-loopHold c) nil))
     (let [^{:tag (slice form)} ops nil
           ^{:tag (slice step)} sts nil]
       (for [j 3] (< j (len bl)) (inc! j)
@@ -442,7 +454,10 @@ or a :var.\n"
           (fail "scf.continue outside a loop"))
         (when (!= (len rd) (len (.-loop c)))
           (fail "scf.continue: %d values for %d loop arguments" (len rd) (len (.-loop c))))
-        (return (addr (lit stContinue :ls (.-loop c) :as rd))))
+        (let [ls (.-loop c)]
+          (when (!= (.-loopHold c) nil)
+            (set! ls (.slots (.-loopHold c) (.-fs c) (len rd))))
+          (return (addr (lit stContinue :ls ls :as rd)))))
       (case ["scf.if"]
         (when (!= (len regs) 2)
           (fail "scf.if: two regions"))
@@ -475,10 +490,15 @@ or a :var.\n"
       (case ["dc.wind"]
         (when (!= (len regs) 3)
           (fail "dc.wind: three regions"))
-        (return (addr (lit stWind
+        (let [(values in hs) (windHolds c)
+              w (addr (lit stWind
                            :bb (.block l (.at c -1) (regionBlock (aget regs 0)) false)
-                           :bo (.block l (.at c r) (regionBlock (aget regs 1)) false)
-                           :ba (.block l (.at c -1) (regionBlock (aget regs 2)) false)))))
+                           :bo (.block l (.at in r) (regionBlock (aget regs 1)) false)
+                           :ba (.block l (.at c -1) (regionBlock (aget regs 2)) false)))]
+          (range [_ h hs]
+            (when (!= (.-from h) nil)
+              (set! (.-hs w) (append (.-hs w) h))))
+          (return w)))
       ;; its captures the values at its making (CR9-39 (b)): inside a loop of its function a copy of the frame, elsewhere
       ;; the live frame (corejrt.ae's); the control live-frame the live frame always
       (case ["obj.closure"]

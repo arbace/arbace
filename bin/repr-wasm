@@ -182,6 +182,10 @@ case ${1:-} in
       awk -F'\t' -v c="$id" '{ print c "/" $0 }' "$work/ops.tsv" >> "$root/.tmp/repr-wasm/rt/ops.tsv"
     done
     fails=0
+    # fail-open-3-1222: a control whose subject's .ae or reference's file was missing was left, "not in this run", also when both
+    # corpora ran and the run held both files (a file gone, a print not written); now that fails, a file the run did not hold
+    # (its corpus not run, not in --only-list) leaves it
+    wasm_held() { case " ${ids[*]} " in *" ${1%%/*} "*) ;; *) return 1 ;; esac; [ -z "$only" ] || grep -qxF "$1" "$only"; }
     # the negative controls: a subject's :full .ae printed back must differ from the reference's bytes (flip: the subject's
     # own bytes with one byte flipped); the positive check (_check/...): a subject's own bytes, which it must equal
     while read -r cid subj ref flip; do
@@ -189,7 +193,11 @@ case ${1:-} in
       sc=${subj%%/*} sn=${subj#*/} rc=${ref%%/*} rn=${ref#*/}
       sa=$root/.tmp/repr-wasm/rt/$sc/ae/$sn.ae
       rp=$(awk -F'\t' -v n="$rn" '$1 == n { print $2 }' "$lists/$rc.list" 2>"$TMPDIR/wasm-ctl.err" || true)
-      if [ ! -f "$sa" ] || [ -z "$rp" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      if [ ! -f "$sa" ] || [ -z "$rp" ]; then
+        if wasm_held "$subj" && wasm_held "$ref"; then echo "FAIL: control $cid: left, its files in this run ($subj's .ae or $ref missing)"; fails=$((fails + 1))
+        else echo "control $cid: left (not in this run)"; fi
+        continue
+      fi
       v=$(arbace_tool -m arbace.repr.wasm control "$sa" "$rp" ${flip:+"$flip"} | tail -1)
       case $cid in
         _check/*) if [ "$v" = same ]; then echo "check $cid: the same, as it must"; else echo "FAIL: check $cid: $v"; fails=$((fails + 1)); fi ;;
@@ -208,6 +216,8 @@ case ${1:-} in
     mkdir -p "$lists"; work=$root/.tmp/repr-wasm/wast; rm -rf "$work"; mkdir -p "$work"
     if [ -n "$only" ]; then
       grep -v '^#' "$only" | sed '/^$/d' | while read -r f; do printf 'testsuite/%s\t%s\n' "$f" "$ts/$f"; done > "$lists/testsuite.list"
+      # a named run of no name judged nothing (judges-named-1223)
+      [ -s "$lists/testsuite.list" ] || { echo "   FAIL repr-wasm wast: --only names no script" >&2; exit 1; }
     else
       # the root scripts, then proposals/, legacy/ and custom/ (classed by proposal, WAS5 (a))
       { (cd "$ts" && ls *.wast); (cd "$ts" && find proposals legacy custom -name '*.wast' | LC_ALL=C sort); } |

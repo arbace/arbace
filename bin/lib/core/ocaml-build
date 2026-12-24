@@ -6,8 +6,8 @@
 # driver, whose units listed in CORE_OCAML_UNITS are evaluated from their units of the core (go/arbace/coreocaml/twin.ae), the
 # others by oi's compiler; with CORE_OCAML_UNITS unset it is oi's driver alone. Keyed: .tmp/core-ocaml/key holds the digest of
 # what the build is made from; --ensure keeps the build when the key is the checkout's.
-# The packages are printed afresh here (oi's, the driver's and the packages bin/oi build prints beside them), so the build needs no
-# bin/oi build and keeps its GOMAXPROCS; its module's other directories are .tmp/oi/mod's (bin/oi build's).
+# The packages are printed afresh here (oi's, the driver's and the packages bin/oi build prints beside them), so a stale
+# bin/oi build does no harm and the build keeps its GOMAXPROCS; its module's other directories are .tmp/oi/mod's (bin/oi build's).
 # Usage: bin/lib/core/ocaml-build [--ensure]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -16,7 +16,9 @@ out=$root/.tmp/core-ocaml
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 go=$goroot/bin/go
 mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
-[ -d "$root/.tmp/oi/mod" ] || { echo "ocaml-build: $root/.tmp/oi/mod missing (bin/oi build)" >&2; exit 1; }
+# oi's module made here when the checkout has none (as managed-ocaml's mo_oi, core-steps-1222's F5: in a fresh worktree
+# core-ocaml-run-sample failed until another step had run bin/oi build)
+[ -d "$root/.tmp/oi/mod" ] || "$root/bin/oi" build > "$out/oi-build.log" 2>&1 || { cat "$out/oi-build.log" >&2; echo "ocaml-build: bin/oi build failed" >&2; exit 1; }
 key() {
   (cd "$root" && {
      find go/arbace/coreocaml.ae go/arbace/coreocaml go/arbace/oi.ae go/arbace/oi go/arbace/oicapi.ae go/arbace/oicapi go/arbace/ci.ae \
@@ -47,7 +49,8 @@ for p in oi oicapi ci crt libm cmd; do
 done
 "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/coreocaml.ae" "$out/mod/coreocaml" >> "$out/print.log" 2>&1 \
   || { cat "$out/print.log" >&2; exit 1; }
-printf 'package main\n\nimport _ "arbace/coreocaml"\n' > "$out/mod/oi/cmd/oi/zz_coreocaml.go"
+# the driver evaluates through CORE_OCAML_UNITS alone: the switch with no list is refused (coreocaml.TwinDriver, leftovers-1222 row 15)
+printf 'package main\n\nimport "arbace/coreocaml"\n\nfunc init() { coreocaml.TwinDriver() }\n' > "$out/mod/oi/cmd/oi/zz_coreocaml.go"
 (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 GOENV=off \
    GOCACHE="${OI_GOCACHE:-$root/.tmp/oi/gocache}" GOMAXPROCS=${GOMAXPROCS:-2} &&
    "$go" build -p 2 -trimpath -o "$out/oicore" ./oi/cmd/oi)

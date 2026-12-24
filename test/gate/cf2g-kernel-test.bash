@@ -1,5 +1,5 @@
 #!/bin/bash
-# The core's compiler in the keys of what cf2g makes (doc/core/SPEC.md §12.11; the review of 2026-12-22, R1: bin/pyi-clib kept a
+# The core's compiler in the keys of what cf2g makes (doc/core/SPEC.md §12.12; the review of 2026-12-22, R1: bin/pyi-clib kept a
 # program made before a change of the kernel). cf2g loads the kernel's files from the checkout; bin/lib/crops/cf2g-kernel.txt lists
 # them once (`bin/core-kernel flat-compile-sample` holds the list to what the compiler loads). Here: the gate's group :cf2g-kernel is
 # that list, the groups whose steps compile by cf2g have it, and the scripts whose keys name cf2g's sources read it. No executable.

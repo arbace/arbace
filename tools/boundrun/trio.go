@@ -10,6 +10,7 @@ import (
 
 	"arbace/corebound"
 	"arbace/corejs"
+	"arbace/coreunits"
 	"arbace/coreworlds"
 	"arbace/js"
 	"arbace/js/ir"
@@ -23,7 +24,7 @@ import (
 // managed world, JavaScript's, on one agent of jsi's machine; C the flat world.
 type trio struct {
 	*duo
-	t      *corebound.Trio
+	t      *coreunits.Trio
 	js     *coreworlds.JS
 	ag     *rt.Agent
 	coreJS bool
@@ -53,14 +54,9 @@ func openTrio(path string, coreC bool) (*trio, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &trio{duo: d, t: corebound.NewTrio(w)}
+	t := &trio{duo: d, t: coreunits.NewTrio(w)}
 	d.s, d.o = coreworlds.NewScheme("scheme"), coreworlds.NewOCaml("ocaml")
-	t.ag = rt.NewAgent()
-	t.ag.M.DepthLimit = 40000
-	t.ag.M.StepLimit = 1 << 40
-	r := rt.NewRealm(t.ag)
-	t.ag.Realm = r
-	t.js = coreworlds.NewJS("js", t.ag, r)
+	t.newJS()
 	var j corebound.Managed = t.js
 	if os.Getenv("CORE_BOUND_CONTROL") == "swap-args" {
 		j = swappedJS{t.js}
@@ -69,8 +65,19 @@ func openTrio(path string, coreC bool) (*trio, error) {
 	return t, nil
 }
 
+// newJS is the JavaScript world on an agent of its own.
+func (t *trio) newJS() {
+	t.ag = rt.NewAgent()
+	t.ag.M.DepthLimit = 40000
+	t.ag.M.StepLimit = 1 << 40
+	r := rt.NewRealm(t.ag)
+	t.ag.Realm = r
+	t.js = coreworlds.NewJS("js", t.ag, r)
+}
+
 // initJS runs the JavaScript side's script, which defines functions only: its lowered unit (trio.core's) attached to jsi's
-// machine by corejs (core) or jsi's IR on the machine alone (composed). Its status: 0, or the run's failure.
+// machine by corejs (core), or its compiled package (the mode compiled), or jsi's IR on the machine alone (composed). Its status:
+// 0, or the run's failure.
 func (t *trio) initJS(core bool) int {
 	side := t.root + "/" + attrOf(t.text, "js", ":side")
 	src, err := os.ReadFile(side)
@@ -78,7 +85,12 @@ func (t *trio) initJS(core bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	if core {
+	attach := jsCompiled()
+	if core && attach != nil {
+		// the program run compiled (doc/core/SPEC.md §36.22, CR8-J16): managedc.js's package registered for jsi's unit in the place
+		// of corejs's evaluator, its functions attached by NewUnitCode below
+		attach()
+	} else if core {
 		cu, err := os.CreateTemp("", "trio-js-*.core")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "boundrun:", err)
@@ -107,6 +119,7 @@ func (t *trio) initJS(core bool) int {
 	}
 	t.jsUnit = rt.NewUnitCode(u, string(src))
 	t.coreJS = core && t.jsUnit.AOTAttached()
+	leftElsewhere("js", core && attach != nil && t.coreJS)
 	// the script's evaluation an entry into JavaScript (JS.Script): no call it makes drains the job queue
 	var o rt.Outcome
 	t.js.Script(func() { o = rt.ScriptEvaluation(t.ag, t.jsUnit) })
@@ -118,6 +131,28 @@ func (t *trio) initJS(core bool) int {
 	if o.Threw {
 		fmt.Fprintln(os.Stderr, "boundrun: js threw at its script")
 		return 2
+	}
+	// the machine's own controls (CORE_BOUND_CONTROL=js-static, js-dynamic; the review of mc-bound-js, M1): a second script, its one
+	// function called, which no package compiled, run on jsi's machine: marked known at build (AOTKnown: interp-static) or made at
+	// run time (interp-dynamic). The mode compiled counts the functions it ran there elsewhere (jsMachine), two, which the record
+	// finds on js's count alone.
+	if c := os.Getenv("CORE_BOUND_CONTROL"); core && (c == "js-static" || c == "js-dynamic") {
+		text := "(function () { return 1; })();\n"
+		u2, err := jsLower(text)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "boundrun:", err)
+			return 70
+		}
+		uc := rt.NewUnitCode(u2, text)
+		if c == "js-static" {
+			uc.AOTKnown()
+		}
+		var o2 rt.Outcome
+		t.js.Script(func() { o2 = rt.ScriptEvaluation(t.ag, uc) })
+		if o2.Abort != nil || o2.Threw {
+			fmt.Fprintln(os.Stderr, "boundrun: the control's script failed:", c)
+			return 70
+		}
 	}
 	return 0
 }
@@ -189,6 +224,7 @@ func runTrio(path, mode, facts string, controls bool) int {
 		// what the core run left to a reference machine: duo's, and JavaScript's functions entered on jsi's machine (its unit
 		// not attached, or a function of it run by the machine: AOTCounts)
 		ac := t.ag.AOTCountsOf()
+		jsMachine(ac.Static, ac.Dynamic)
 		fb := 0
 		if core {
 			fb = scm.Compiles - compiles0 + ac.Static + ac.Dynamic
@@ -206,12 +242,12 @@ func runTrio(path, mode, facts string, controls bool) int {
 		if refused == "" {
 			refused = "none"
 		}
-		os.WriteFile(facts, []byte(fmt.Sprintf("mode %s\nc %s\nscheme %s\nocaml %s\njs %s\nfallbacks %d\nsi-forms %d\nsi-compiles %d\njs-machine %d\nrefused %s\nhandles-live %d\nlocks-held %v\n",
+		os.WriteFile(facts, []byte(fmt.Sprintf("mode %s\nc %s\nscheme %s\nocaml %s\njs %s\nfallbacks %d\nsi-forms %d\nsi-compiles %d\njs-machine %d\nrefused %s\nhandles-live %d\nin-flight %d\nlocks-held %v\n",
 			mode, of(d.coreC, "the flat unit on CR3's evaluator", "ci's node program"),
 			of(coreScheme, "the lowered unit on CR7's evaluator", "si's evaluator"),
 			of(d.coreOCaml, "the lowered unit on CR11's evaluator", "oi's compiler"),
 			of(t.coreJS, "the lowered unit on corejs's evaluator", "jsi's machine"),
-			fb, d.siForms, scm.Compiles-compiles0, ac.Static+ac.Dynamic, refused, d.b.Live(""), d.b.Held())), 0o644)
+			fb, d.siForms, scm.Compiles-compiles0, ac.Static+ac.Dynamic, refused, d.b.Live(""), d.b.InFlight(), d.b.Held())), 0o644)
 	}
 	if controls && !t.controls() {
 		return 1
@@ -226,6 +262,11 @@ func dumpTrio(path, scmOut, jsOut string) bool {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return false
 	}
+	return t.dump(scmOut, jsOut)
+}
+
+// dump writes the program's Scheme side's dump and its JavaScript side's IR.
+func (t *trio) dump(scmOut, jsOut string) bool {
 	if !writeDump(t.text, t.root, scmOut) {
 		return false
 	}
@@ -358,5 +399,41 @@ func (t *trio) controls() bool {
 			fmt.Sprintf("Scheme's (exit 7) under js_apply's frames: the exit's code %d; js_square 3 after it: %v; the agent's depth %d, then %d; its realm the same: %v; js_depth %v, then %v",
 				code, sq, depth0, t.ag.Depth, t.ag.Realm == realm0, reach0, reach1))
 	}
+	// a handle inside another type (§36.19), the third element's trap: no handle left live, none left lent. OCaml's own handles a
+	// result made, then JavaScript's lower failing at the third (ml_cells_big), or the third no object of OCaml's (ml_cells_bad):
+	// freed; Scheme's objects lent in a list, JavaScript's lower failing at the third (js_tallies_check): released; a list of
+	// OCaml's handles lent back whose third was dropped (ml_cells_sum): the first two not lent after it, so they drop
+	text := func(v any) string {
+		if s, isStr := v.(*scm.String); isStr {
+			return string(s.R)
+		}
+		return fmt.Sprint(v)
+	}
+	cell0 := d.b.Live("cell")
+	_, big := t.jsCall(t.ag, t.global("ml_cells_big"), float64(3))
+	cell1 := d.b.Live("cell")
+	bad := text(d.scheme("scm_cells_bad"))
+	cell2 := d.b.Live("cell")
+	row("inner-own-unmade", strings.Contains(big, "no Number") && strings.Contains(bad, "its own object of cell") && cell1 == cell0 && cell2 == cell0,
+		fmt.Sprintf("own handles made for a result, then the trap at the third (%s; %s): cells live %d, then %d and %d", big, bad, cell0, cell1, cell2))
+	tally0 := d.b.Live("tally")
+	chk := text(d.scheme("scm_check_tallies"))
+	tally1 := d.b.Live("tally")
+	row("inner-lend-released", strings.Contains(chk, "no Number") && tally1 == tally0,
+		fmt.Sprintf("Scheme's objects lent in a list, the trap at the third (%s): tallies live %d, then %d", chk, tally0, tally1))
+	cs, _ := t.jsCall(t.ag, t.global("ml_cells"), float64(3))
+	arr, isArr := cs.(*rt.Array)
+	if !isArr {
+		row("inner-get-unlent", false, fmt.Sprintf("ml_cells gave %T", cs))
+		return ok
+	}
+	c := func(i uint32) rt.Value { return rt.Get(t.ag, arr, rt.IndexKey(i)) }
+	_, d2 := t.jsCall(t.ag, t.global("drop_cell"), c(2))
+	_, sum := t.jsCall(t.ag, t.global("ml_cells_sum"), arr)
+	_, d0 := t.jsCall(t.ag, t.global("drop_cell"), c(0))
+	_, d1 := t.jsCall(t.ag, t.global("drop_cell"), c(1))
+	cell3 := d.b.Live("cell")
+	row("inner-get-unlent", d2 == "" && strings.Contains(sum, "used after it was freed") && d0 == "" && d1 == "" && cell3 == cell0,
+		fmt.Sprintf("three cells lent back in a list, the third dropped first (%s): the first two drop after it (%q, %q); cells live %d, then %d", sum, d0, d1, cell0, cell3))
 	return ok
 }

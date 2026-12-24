@@ -137,11 +137,17 @@
 #   bin/rust-front type-id-check   524-1 (a): mono's type_id_hash (TypeId::of's constants, rustc's ported) against every TypeId::of
 #                          constant of the pack rust-front-rsi, a program-local ADT's refused, the crossed control differing
 #                          (test/rust/front/type_id_check.ae), light
+#   bin/rust-front const-eval    float constants' values, rounded once and by IEEE's rules (test/rust/front/const_eval_test.ae);
+#                          seconds, run by essential
 #   bin/rust-front json-bounds   queue 847: cargo-meta's read-json nesting bound (test/rust/front/json_bounds_test.ae: 50 deep
 #                          read and 51 refused under a bound of 50 per kind, 600 siblings, 1,000,000 refused by name,
 #                          REPR_RUST_JSON_MAX_NEST validated, the bound lifted the control); seconds, run by essential
 #   bin/rust-front rind-test   RIND5: collect's `[..].len()` constant and simd_swizzle!'s block (test/rust/front/swizzle1.rs, main
 #                          built), test/rust/front/rind_test.ae
+#   bin/rust-front std-rows    a std program's own bodies against rustc's MIR of them (test/rust/diff/stdrows.{rs,mir}, std_rows.ae), and
+#                          the planted faults; run by essential; --record writes the .mir with rustc
+#   bin/rust-front mir-diff [--families F,...] LO-HI | --files F.rs...
+#                          random std programs (test/rust/diff/gen.py), each body's MIR against rustc's; by hand, with rustc
 #   bin/rust-front auto-test   queue 600k: typeck's auto traits (holds?: Send, Sync, Unpin, UnwindSafe) of test/rust/front/auto1.rs's
 #                          parameter types against rustc 1.99.1's answers (test/rust/front/auto_test.ae; the host's review of 600e-76)
 #   bin/rust-front resolve-check [--ours] [NAME...]
@@ -153,6 +159,18 @@
 #                          RF6: arbace.rust.front.lower (AST to HIR) over the helper's expanded crates and resolutions, printed by
 #                          arbace.rust.front.hir-pretty, against rustc's -Zunpretty=hir text (front-oracles' NAME.hir.txt) byte for
 #                          byte (HIR_VERBOSE=1: each program's first differing line; HIR_DUMP=DIR: our texts); --ours: the pipeline
+#   bin/rust-front dup-check [--rustc] [FILE.rs...]
+#                          rust-dup-1222 (doc/core/SPEC.md §15.5): the names rustc refuses given twice (E0428, E0252, E0254, E0255, E0259,
+#                          E0260, E0403, E0415, E0416, E0124, E0201, E0592), a binding over a static or a constructor (E0530), and
+#                          rust-refuse-1223's: an ambiguous name (E0659), a static not Sync (E0277), a binding an alternative lacks
+#                          (E0408), a lifetime that shadows one (E0496), an impl's item its trait lacks (E0407, E0437, E0438); a file's
+#                          expansion, resolution and, if these refuse nothing, collection, against its `//~ CODE` annotations (default test/rust/front/dup/*.rs; a file
+#                          with none must be accepted), seconds; --rustc (the oracle tier, by hand): rustc 1.99.1's errors of these codes
+#                          too, their lines, columns and words equal to the front's
+#   bin/rust-front rust-diff [--bare | --shrink FILE.rs] [--seeds LO-HI] [--families F,...] [--per N] [--roads R,...]
+#                          rust-diff-1223: random Rust programs of one right answer against the pinned rustc (by hand; bin/lib/repr-rust/rust-diff):
+#                          the roads front and lower with std's record; --bare: programs without std through the front with no record
+#                          and ci (test/core/k2/probes/run.bash); --shrink: a faulty program made smaller
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path # the user's ruling of 2026-12-10: gcc and g++ 15.2.0 at their pin (the tree bin/repr-c gcc take extracts, else the host's when at the pin)
@@ -341,6 +359,44 @@ front_files() {
   if [ $# -gt 0 ]; then echo "$@"; else ls "$root"/test/rust/synthetic/*.rs "$root"/test/rust/sample/*.rs "$root"/test/rust/eval/*.rs "$root"/test/rust/front/*.rs; fi
 }
 case ${1:-} in
+  dup-check)
+    # rust-dup-1222: the names given twice, against the files' annotations; --rustc: against rustc's own errors too
+    shift
+    orc=0; [ "${1:-}" = --rustc ] && { orc=1; shift; }
+    [ $# -gt 0 ] || set -- "$root"/test/rust/front/dup/*.rs
+    std=$(rfr_stage std) || exit 1
+    d=$work/dup; rm -rf "$d/split"; mkdir -p "$d/split"; fs=()
+    # a file of several programs, each from its line `//# NAME` on, is judged a program at a time
+    for f in "$@"; do
+      if grep -q '^//# ' "$f"; then
+        while read -r n; do fs+=("$d/split/$n.rs"); done < <(sed -n 's|^//# ||p' "$f")
+        awk -v d="$d/split" '/^\/\/# / { f = d "/" $2 ".rs"; next } f { print > f }' "$f"
+      else fs+=("$(realpath "$f")"); fi
+    done
+    (cd "$root" && arbace_tool -m arbace.rust.front.dup-check "$std/std-names.edn" --print "$d/ours.txt" "${fs[@]}") > "$d/check.raw" 2>&1; st=$?
+    grep -v -E '^Reflection warning|recur arg|^Auto-boxing' "$d/check.raw"
+    [ "$st" = 0 ] || exit 1
+    if [ "$orc" = 1 ]; then
+      [ "$ARBACE_RUSTC" != "$rustc_pin_absent" ] || { echo "rust-front dup-check: no rustc at its pin" >&2; exit 1; }
+      codes='E0428|E0252|E0254|E0255|E0259|E0260|E0403|E0415|E0416|E0124|E0201|E0592|E0530|E0659|E0277|E0408|E0496|E0407|E0437|E0438|E0432'
+      : > "$d/rustc.raw"
+      for f in "${fs[@]}"; do
+        n=$(basename "$f"); ed=$(sed -n 's|^// rf: edition ||p' "$f")
+        pf=""; grep -q '^#!\[no_std\]' "$f" && pf="-C panic=abort"
+        (ulimit -v 8000000; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
+        if [ -s "$d/$n.rustc.json" ] && ! grep -q "//~" "$f"; then echo "   FAIL dup $n: rustc refuses it: $(head -c 300 "$d/$n.rustc.json")"; exit 1; fi
+        # rustc's resolutions of the `//= ` lines, when the helper is built (bin/repr-rust)
+        if grep -q '^//= ' "$f" && [ -x "$helper" ]; then
+          (ulimit -v 8000000; "$helper" rustc --resolve "$d/$n.res" -- --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf -o "$d/$n.rmeta" "$f") > "$d/$n.rsdump.log" 2>&1
+          diff <(sed -n 's|^//= ||p' "$f") "$d/$n.res" > "$d/diff.txt" || { echo "   FAIL dup $n: rustc resolves otherwise: $(head -3 "$d/diff.txt")"; exit 1; }
+        fi
+        sed -n -E 's/.*"rendered":"error\[('"$codes"')\]: (([^\\]|\\[^n])*)\\n +--> [^ ]*:([0-9]+:[0-9]+)\\n.*/'"$n"' \4 \1 \2/p' "$d/$n.rustc.json" >> "$d/rustc.raw"
+      done
+      # (E0277: rustc names the part that is not Sync, or not Send, an error each: the place alone, once)
+      norm() { sed -E 's/^([^ ]+ [0-9:]+ E0277) .*/\1/' "$1" | awk '!(/ E0277$/ && seen[$0]++)' | sort; }
+      if diff <(norm "$d/ours.txt") <(norm "$d/rustc.raw") > "$d/diff.txt"; then echo "dup-check: rustc's $(wc -l < "$d/rustc.raw") errors of these codes, each at its place and in its words"
+      else echo "   FAIL dup: ours (<) against rustc's (>)"; cat "$d/diff.txt"; exit 1; fi
+    fi ;;
   resolve-check)
     # RF5: arbace.rust.front.resolve over the helper's expanded crates against its HIR paths (front-oracles first)
     shift
@@ -750,18 +806,7 @@ case ${1:-} in
           # kept; CORE_PASS_CACHE=none: not kept. (queue 600g, board item 18: the interface passes over every module file but
           # stdarch's AVX-512 and AMX ones, so the key names no run's files: a key in a module file no earlier run read adds
           # that file's facts to the cache, which stays warm; before, the run's files were in the key and such an `--add` was
-          # cold, 45 to 51 minutes)
-          core_pass_cache() {
-            local fd cd=${CORE_CACHE_DIR:-$work/core} k
-            fd=$(records_front) || return 1
-            k=$( { (cd "$root" && find arbace/rust arbace/repr/rust arbace/repr/rust.ae -name '*.ae' | LC_ALL=C sort | xargs sha256sum)
-                   cut -d' ' -f2 "$m" | xargs cat | sha256sum; sha256sum < "$m"
-                   for f in "$fd/std-iface.edn" "$fd/std-names.edn" "$cd/index.edn" "$root/${CORE_IFACE_EXTRA:-}" "$root/test/rust/front/core-iface-extra.txt"; do
-                     [ -f "$f" ] && sha256sum < "$f"; done
-                   echo "pass cache 2: the interface over every module file but stdarch's AVX-512 and AMX ones"
-                   env | grep -E '^CORE_(IFACE|IFACE_FILES|IFACE_EXTRA|DEBUG_ASSERTIONS)=' | LC_ALL=C sort; } | sha256sum | cut -c1-24)
-            echo "$cd/pass-$k.edn"
-          }
+          # cold, 45 to 51 minutes; core_pass_cache, bin/lib/repr-rust/core-build.bash)
           pass_prune() { ls -t "${CORE_CACHE_DIR:-$work/core}"/pass-*.edn 2>/dev/null | tail -n +4 | while read -r o; do rm -f "$o"; done; }
           # C6-4: `export core --add`: only the keys the export lacks (the callees a later build wanted), over their own module
           # files, their bodies appended to the export (a module run over fewer files: the interface pass of those files and the
@@ -780,7 +825,7 @@ case ${1:-} in
             [ -n "$files" ] || { echo "lib-unit export core --add: no module file owns the keys" >&2; exit 1; }
             echo "lib-unit export core --add: $(wc -l < "$lu/core-export-add.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
             rm -f "$lu/native-core-items-add.edn"
-            if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache) || exit 1; export CORE_PASS_CACHE
+            if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache "$m") || exit 1; export CORE_PASS_CACHE
               echo "lib-unit export core --add: the pass cache $( [ -s "$CORE_PASS_CACHE" ] && echo kept || echo "made by this run"), $CORE_PASS_CACHE"
             else unset CORE_PASS_CACHE; fi
             # shellcheck disable=SC2086
@@ -800,7 +845,7 @@ case ${1:-} in
           [ -n "$files" ] || { echo "lib-unit export core: no module file owns the keys" >&2; exit 1; }
           echo "lib-unit export core: $(wc -l < "$lu/core-export-keys.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
           rm -f "$lu/native-core-items.edn"
-          if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache) || exit 1; export CORE_PASS_CACHE
+          if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache "$m") || exit 1; export CORE_PASS_CACHE
           else unset CORE_PASS_CACHE; fi
           # shellcheck disable=SC2086
           CORE_EXPORT_KEYS=$lu/core-export-keys.txt CORE_EXPORT=$lu/native-core-items.edn core_check --records $files | grep -E '^core-check: (the |export|total)|refused' | tail -20
@@ -952,6 +997,10 @@ case ${1:-} in
     # C6-4 (doc/rust/FRONTEND-SURVEY.md, "C6-4's next slice: LLVM's AlwaysInliner over our forms"): arbace.rust.back.inline's pure
     # cases (test/rust/front/inline_test.ae), light
     cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-500MiB} arbace_tool -p "$root/test" -m rust.front.inline-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  const-eval)
+    # fault-classes-1223: float-const's and eval-promoted's floats, test/rust/front/const_eval_test.ae; no pack, no toolchain
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.const-eval-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   type-id-check)
     # 524-1 (a) (rust-c3x): TypeId::of's constants by mono/type-id-hash held to the pack rust-front-rsi's, light (only the TypeId
     # forms of each record read)
@@ -983,6 +1032,38 @@ case ${1:-} in
     done
     [ $st = 0 ] && echo "json-bounds: the environment's 3 cases, 0 failing" || echo "json-bounds: FAIL"
     exit $st ;;
+  std-rows)
+    # rust-front-diff-1223: a std program's own bodies (test/rust/diff/stdrows.rs) against rustc's MIR of them, committed beside it, and
+    # the planted faults (test/rust/front/std_rows.ae); --record writes the .mir, by hand, with rustc (the helper)
+    shift
+    fd=$(records_front) || exit 1
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    rf_libsrc_take || { echo "std-rows: no $libsrc (bin/repr-rust src-take)"; exit 1; }
+    built=()
+    if [ "${1:-}" = --record ]; then build_oracles "$root/test/rust/diff/stdrows.rs" || exit 1; built=("$work/built"); fi
+    cd "$root" && BUILD_PASS=SimplifyCfg-pre-optimizations RF_SRC_DIR=$root/test/rust/diff RF_MONO_LIB=$libsrc GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.std-rows "$fd" "$root/test/rust/diff/stdrows.mir" "${built[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$' ;;
+  mir-diff)
+    # rust-front-diff-1223: random std programs (test/rust/diff/gen.py), each body of ours, built as build-run builds it, against rustc's MIR
+    # of it after SimplifyCfg-pre-optimizations: nothing is run, so a program of 40 cases takes two minutes, not ten, and a difference
+    # names its body: bin/rust-front mir-diff [--files F.rs... | [--families F,...] LO-HI]; the texts in .tmp/mir-diff/
+    shift; md=$root/.tmp/mir-diff; mkdir -p "$md"; rm -f "$md"/*.txt
+    fams=(); [ "${1:-}" = --families ] && { fams=(--families "$2"); shift 2; }
+    if [ "${1:-}" = --files ]; then shift; fs=("$@")
+    else python3 -I -B "$root/test/rust/diff/gen.py" "${fams[@]}" --out "$md/s$1.rs" "$1" || exit 1; fs=("$md/s$1.rs"); fi
+    [ ${#fs[@]} -gt 0 ] || { echo "mir-diff: no program" >&2; exit 2; }
+    fd=$(records_front) || exit 1
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    rf_libsrc_take || { echo "mir-diff: no $libsrc (bin/repr-rust src-take)"; exit 1; }
+    ns=()
+    for f in "${fs[@]}"; do
+      n=$(basename "$f" .rs); ns+=("$n")
+      { grep -q '^// rf: overflow-checks' "$f" || echo '// rf: overflow-checks'; cat "$f"; } > "$md/$n.tmp" && mv "$md/$n.tmp" "$md/$n.rs"
+      rm -rf "${work:?}/built/${n:?}"; build_oracles "$md/$n.rs" || exit 1
+    done
+    (cd "$root" && RF_SRC_DIR=$md BUILD_VIRTUAL=1 BUILD_VERBOSE=1 BUILD_PASS=SimplifyCfg-pre-optimizations RF_MONO_LIB=$libsrc GOMEMLIMIT=${GOMEMLIMIT:-2GiB} \
+       arbace_tool -m arbace.rust.front.build-check "$fd" "$work/built" "${ns[@]}") > "$md/out.txt" 2>&1; st=$?
+    grep -E '^   [^ ]+ .* (differ|refused|not-built) |ERROR|^build-check: .*pre-optimizations|^refusals' "$md/out.txt" | sed "s|$md/||g"
+    [ $st = 0 ] && grep -q '^build-check: [1-9]' "$md/out.txt" || { echo "mir-diff: FAILED (exit $st, $md/out.txt)"; exit 1; } ;;
   rind-test)
     # RIND5 (doc/rust/FRONTEND-SURVEY.md, "As built: RIND5's swizzle"): test/rust/front/rind_test.ae over the pack rust-front-std's
     # names and interface: lower-const-arg's `[..].len()` and its negative case, then test/rust/front/swizzle1.rs's main built
@@ -1036,8 +1117,17 @@ case ${1:-} in
     else echo "rust-front essential: FAIL: mono-check's control did not differ ($ess/mono-control.log)"; st=1; fi
     [ "$calls" = 0 ] || { echo "rust-front essential: FAIL: $calls calls of a stubbed toolchain ($stubs/stubs.log)"; st=1; }
     # queue 847: cargo-meta's read-json bound (its own line, outside the summary held to essential-known.txt)
+    if "$0" const-eval > "$ess/const-eval.log" 2>&1; then echo "rust-front essential: $(grep '^const-eval: ' "$ess/const-eval.log")"
+    else echo "rust-front essential: FAIL: const-eval ($ess/const-eval.log): $(grep '^FAIL\|^const-eval: ' "$ess/const-eval.log" | head -3 | tr '\n' ' ')"; st=1; fi
     if "$0" json-bounds > "$ess/json-bounds.log" 2>&1; then echo "rust-front essential: $(grep '^json-bounds: ' "$ess/json-bounds.log" | tr '\n' ' ')"
     else echo "rust-front essential: FAIL: json-bounds ($ess/json-bounds.log): $(grep '^FAIL\|^json-bounds: ' "$ess/json-bounds.log" | head -3 | tr '\n' ' ')"; st=1; fi
+    # rust-dup-1222: the names given twice (its own line, likewise)
+    if "$0" dup-check > "$ess/dup.log" 2>&1; then echo "rust-front essential: $(grep '^dup-check: ' "$ess/dup.log")"
+    else echo "rust-front essential: FAIL: dup-check ($ess/dup.log): $(grep '^   FAIL\|^dup-check: ' "$ess/dup.log" | head -3 | tr '\n' ' ')"; st=1; fi
+    # rust-front-diff-1223: a std program's own bodies (likewise)
+    "$0" std-rows > "$ess/std-rows.log" 2>&1
+    if grep -q '^std-rows: passed' "$ess/std-rows.log"; then echo "rust-front essential: $(grep '^std-rows: ' "$ess/std-rows.log")"
+    else echo "rust-front essential: FAIL: std-rows ($ess/std-rows.log): $(grep '^FAIL\|^std-rows: ' "$ess/std-rows.log" | head -3 | tr '\n' ' ')"; st=1; fi
     known=$root/test/rust/front/essential-known.txt
     if [ $rec = 1 ]; then
       [ $st = 0 ] || { echo "rust-front essential: not recorded: the run failed"; exit 1; }
@@ -1239,6 +1329,8 @@ case ${1:-} in
         "$0" std-crates --native > "$rw/std-crates-native.log" 2>&1 || { cat "$rw/std-crates-native.log"; exit 1; }
         crates=$work/std-crates-native.edn
         rm -f "$nfd/std-iface.edn"; ln -s "$work/std-iface-native.edn" "$nfd/std-iface.edn"
+        # the helper's interface it stands for (std-iface-native compares the two), which std_hidden.ae is held to
+        cut -c1-64 "$root/test/rust/front/std-iface.sha256" > "$nfd/std-iface.edn.of"
         words+=("std's interface from the crates' native passes" "the StableCrateIds by Cargo's metadata hash ported")
       fi
       if [ -n "${RF_NATIVE_NAMES:-}" ]; then
@@ -1481,6 +1573,12 @@ case ${1:-} in
       else echo "rsi-native: $n: rustc's recorded status $want_st, ours $st$([ "$got_out" = "$want_out" ] || echo ", stdout differs")$([ "$got_err" = "$want_err" ] || echo ", stderr differs") ($d)"; fi
     done < "$rw/front.tsv"
     echo "rsi-native: $ok of $ran own programs give rustc's recorded run (the native leg, by hand)" ;;
+  rust-diff)
+    # random Rust programs of one right answer over the roads front and lower, against the pinned rustc (bin/lib/repr-rust/rust-diff)
+    shift
+    case " $* " in *" --bare "*|*" --shrink "*) exec "$root/bin/lib/repr-rust/rust-diff" "$@" ;; esac
+    sys=$(rf11_rsi_sysroot) && fd=$(records_front) || exit 1
+    RUST_DIFF_SYSROOT=$sys RUST_DIFF_FRONT=$fd exec "$root/bin/lib/repr-rust/rust-diff" "$@" ;;
   run-native)
     # RF3: a program whose own unit is the front's IR, linked with the host's native std as rsi's native-std leg links the
     # oracle's (bin/lib/rsi/link, RSI_FRONT_IR): the unit lowered by rsi's lowering, gcc -O0; status and stdout against the

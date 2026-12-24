@@ -117,9 +117,10 @@
 (def special-kinds
   "The node kinds raised by hand (regions, calls, returns, the commands), by the operation each becomes; with them the wrappers
   ci's loader takes that become no operation of their own: an effect of a class (ei, ef, ew: its operation's result unused),
-  a statement of an effect (x), a call's arguments by class (ai, af, aw, am, apack: its operands and
+  a volatile access (vol: its operation's :volatile), a statement of an effect (x), a call's arguments by class (ai, af, aw, am, apack: its operands and
   :args), a parameter by class (pi, pf, pm, pw: the entry block's arguments and :params)."
-  '{scf.and [and] scf.or [or] scf.elvis [elvis] scf.if [if fif wif when] scf.seq [seq fseq wseq ei ef ew]
+  '{flat.load [vol] flat.store [vol] flat.load-bits [vol] flat.store-bits [vol] flat.copy [vol] flat.zero [vol]
+    scf.and [and] scf.or [or] scf.elvis [elvis] scf.if [if fif wif when] scf.seq [seq fseq wseq ei ef ew]
     scf.stmt-expr [sx fsx] core.call [call fcall wcall ecall ai af aw am apack]
     core.call-indirect [call fcall wcall ecall ai af aw am apack] scf.scope [do x] scf.loop [loop]
     core.return [ret reti retf retw retm] scf.switch [sw] dc.capture [sj] dc.prompt [sjbody] scf.yield []
@@ -127,6 +128,17 @@
     flat.static-at [at] unit.fn-alias [fnalias] flat.data [data] unit.init [init] unit.entry [entry start]})
 
 (def ^:private by-kind (into {} (for [[kd :as e] kinds] [kd e])))
+
+(def volatile-ops
+  "The operations an access to a volatile object is: ci's node of one is (vol NODE), the operation's attribute :volatile 1 (SPEC.md
+  §12.11). The mark is no part of a row's signature: what the operation does is its unmarked row's."
+  '#{flat.load flat.store flat.load-bits flat.store-bits flat.copy flat.zero})
+
+(defn sig-keys
+  "The keys of an operation's attributes that its row of the table has: all but a volatile access's mark."
+  [nm as]
+  (let [ks (set (keys as))]
+    (if (and (volatile-ops nm) (= 1 (:volatile as))) (disj ks :volatile) ks)))
 
 (defn- attr-keys [fields fixed] (into (set (keys fixed)) (for [f fields :when (vector? f)] (second f))))
 
@@ -143,6 +155,12 @@
 (def ^:dynamic ^HashMap *types* nil)     ; value name -> type, for the operations' :type
 (def ^:dynamic *n* nil)                  ; the next value name's number, a volatile
 (def ^:dynamic *ids* nil)                ; the unit's next operation id, a volatile
+
+;; core-prov-1222 (SPEC.md §38.2): nil, or a HashMap the raising fills: an operation's id -> the [KIND ORIGIN] of the node it is of,
+;; when the node has one (arbace.c.build/attach-origins puts them in the commands' metadata); *at* the node's being raised
+(def ^:dynamic ^HashMap *from* nil)
+(def ^:dynamic *at* nil)
+(defn- from-of [x] (or (:arbace.c.build/from (meta x)) *at*))
 
 (defn- next-id! [] (let [i (long @*ids*)] (vreset! *ids* (inc i)) i))
 
@@ -166,6 +184,7 @@
   operation before its regions' blocks, a block before its operations (SPEC.md §6, as k/assign-ids gives them)."
   [nm operands attrs rt & [regions-fn]]
   (let [id (next-id!)
+        _ (when (and *from* *at*) (.put *from* id (if (= 'scf.yield nm) [:yield] *at*)))
         regions (when regions-fn (regions-fn))
         r (when rt (fresh))
         ts (mapv #(.get *types* %) operands)
@@ -193,7 +212,14 @@
 
 (def ^:private empty-region (list 'region))
 
-(declare raise-v raise-e raise-s)
+(declare raise-v* raise-e* raise-s*)
+
+(defn raise-v
+  "A node of class cls (:i :f :w) raised: its operations emitted, its value's name returned."
+  [cls x]
+  (if *from* (binding [*at* (from-of x)] (raise-v* cls x)) (raise-v* cls x)))
+(defn raise-e "An effect node (ci's E) raised." [x] (if *from* (binding [*at* (from-of x)] (raise-e* x)) (raise-e* x)))
+(defn raise-s "A statement node (ci's S) raised." [x] (if *from* (binding [*at* (from-of x)] (raise-s* x)) (raise-s* x)))
 
 (defn- shape! [x n]
   (when-not (and (seq? x) (= n (count x))) (refuse "a node of no shape this raising knows: " (k/pr-data x))))
@@ -237,13 +263,15 @@
 
 (defn- head [x] (when (seq? x) (first x)))
 
-(defn raise-v
-  "A node of class cls (:i :f :w) raised: its operations emitted, its value's name returned."
-  [cls x]
+(defn- raise-v* [cls x]
   (let [h (head x)]
     (if-let [[_ kc :as e] (by-kind h)]
       (if (= kc cls) (raise-table e x) (refuse "a node of class " (name kc) " where ci's loader takes " (name cls) ": " (k/pr-data x)))
       (case h
+        vol (let [y (do (shape! x 2) (nth x 1)) [kd kc op fields fixed :as e] (by-kind (head y))]
+              (when-not (volatile-ops op) (refuse "a volatile access of no memory: " (k/pr-data x)))
+              (when-not (= kc cls) (refuse "a node of class " (name kc) " where ci's loader takes " (name cls) ": " (k/pr-data x)))
+              (raise-table [kd kc op fields (assoc fixed :volatile 1)] y))
         (and or) (do (when-not (= cls :i) (refuse "a node of class i where ci's loader takes " (name cls)))
                      (shape! x 3)
                      (let [a (raise-v :i (nth x 1))]
@@ -269,9 +297,7 @@
                                (raise-call cls x))
         (refuse "a node of no kind ci's loader takes as " (name cls) ": " (k/pr-data x))))))
 
-(defn raise-e
-  "An effect node (ci's E) raised."
-  [x]
+(defn- raise-e* [x]
   (let [h (head x)]
     (case h
       ei (do (shape! x 2) (raise-v :i (nth x 1)))
@@ -284,9 +310,7 @@
       (refuse "an effect of no kind the raising keeps (a bare node as an effect?): " (k/pr-data x))))
   nil)
 
-(defn raise-s
-  "A statement node (ci's S) raised."
-  [x]
+(defn- raise-s* [x]
   (let [h (head x)]
     (case h
       x (do (shape! x 2) (raise-e (nth x 1)))
@@ -387,6 +411,27 @@
   (binding [*ids* (volatile! 1)]
     (let [forms (vec (map-indexed (fn [i c] (raise-command c (list 'file-loc file (inc (long i)) 1))) cmds))]
       {:header (cond-> {:next-id @*ids*} source (assoc :source source)) :forms forms})))
+
+(defn raise-text
+  "raise's unit as its canonical text (k/print-unit's, byte for byte), a command raised, printed and let go before the next: a whole
+  program's operations are never held (a program with C++'s or Rust's runtime has millions)."
+  ^String [cmds ^String file source]
+  (binding [*ids* (volatile! 1)]
+    (let [sb (StringBuilder.) emit-op @#'k/emit-op]
+      (reduce (fn [i c] (emit-op sb (raise-command c (list 'file-loc file i 1)) 0) (inc (long i))) 1 cmds)
+      (.insert sb 0 (k/print-unit {:header (cond-> {:next-id @*ids*} source (assoc :source source)) :forms []}))
+      (.toString sb))))
+
+(defn raise-into
+  "raise-text's unit with its operations written to W as they are raised, each command raised, printed, written and let go (CRS23
+  mach-real-arm64: a whole real program's code is never held, its forms nor its text); the header's text returned, which comes first in
+  the unit's text: the caller puts it before what W holds. CMDS-FN, a function of no arguments whose sequence is the commands, made as they
+  are taken (none of them held here)."
+  ^String [cmds-fn ^String file source ^java.io.Writer w]
+  (binding [*ids* (volatile! 1)]
+    (let [emit-op @#'k/emit-op]
+      (reduce (fn [i c] (let [sb (StringBuilder.)] (emit-op sb (raise-command c (list 'file-loc file i 1)) 0) (.write w (.toString sb))) (inc (long i))) 1 (cmds-fn))
+      (k/print-unit {:header (cond-> {:next-id @*ids*} source (assoc :source source)) :forms []}))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; lowering
@@ -560,7 +605,7 @@
 
 (defn- lower-table [op ts rt]
   (let [as (or (:attrs (opts op)) {})
-        key [(k/op-name op) (mapv type-class ts) (type-class rt) (set (keys as))]
+        key [(k/op-name op) (mapv type-class ts) (type-class rt) (sig-keys (k/op-name op) as)]
         cands (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed)) (by-sig key))]
     (when (some nil? (second key)) (bad (k/op-name op) " (id " (:id as) "): an operand of no class"))
     (when (and rt (nil? (type-class rt))) (bad (k/op-name op) ": a result of no class " (k/pr-data rt)))
@@ -574,7 +619,7 @@
                    (if-let [f (first fs)]
                      (if (vector? f) (recur (rest fs) vs (conj out (get as (second f)))) (recur (rest fs) (rest vs) (conj out (first vs))))
                      (apply list out)))]
-        [(case cls :s :stmt :e :effect :value) node]))))
+        [(case cls :s :stmt :e :effect :value) (if (:volatile as) (list 'vol node) node)]))))
 
 (defn- lower-call [op ts rt]
   (let [direct? (= 'core.call (k/op-name op))

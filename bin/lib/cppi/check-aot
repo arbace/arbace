@@ -18,6 +18,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"   # budget_run: run1's timeout (leftovers-1222 row 33)
 . "$root/bin/lib/cppi/ci-fresh.bash"
 . "$root/bin/lib/cppi/lists.bash"
 . "$root/test/oracle-records/oracle.bash"
@@ -46,6 +47,8 @@ jobs=${CPPI_JOBS:-4}; threads=${CPPI_THREADS:-3}; gop=${CPPI_GO_P:-2}; shard=${C
 go=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
 mod=$work/go
 mkdir -p "$work"
+# the list read as every driver reads one (judges-named-1223): the plan compares whole lines, so a line with a note named nothing
+[ -z "$only" ] || { . "$root/bin/lib/core/named.bash" && only=$(named_copy "$only" "$work/only.names"); } || exit 2
 IFS=, read -r -a ids <<< "$corpora"
 if [ -n "$judge" ]; then
   for id in "${ids[@]}"; do
@@ -160,15 +163,16 @@ if [ -z "$judge" ]; then
         run1() { # ID PKG
           local rd st t0 t1
           rd=$(mktemp -d "$work/run.XXXXXX"); t0=$(date +%s.%N)
-          (cd "$rd" && ulimit -f 1024 && timeout "$(budget "$1")" "$exe" "$2" < "$work/empty-stdin" > out 2> err); st=$?
+          # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+          # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+          st=$(s=125; ulimit -f 1024 && budget_run s --cd "$rd" "$(budget "$1")" "$rd/err" "$exe" "$2" < "$work/empty-stdin" > "$rd/out"; echo "$s")
           t1=$(date +%s.%N)
-          [ $st = 124 ] && st=timeout
           printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
             "$(grep -m1 '^\(ciaot: \(fault\|internal\)\|fatal error: \|runtime: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')" \
             "$(sha256sum < "$rd/err" | cut -d' ' -f1)" "$(echo "$t1 $t0" | awk '{printf "%.1f", $1 - $2}')"
           rm -rf "$rd"
         }
-        export -f run1 budget; export exe root
+        export -f run1 budget budget_run; export exe root
         [ -x "$exe" ] && while IFS=$'\t' read -r i p; do printf '%s\037%s\0' "$i" "$p"; done < "$s.built" \
           | xargs -0 -P "$jobs" -I{} bash -c 'IFS=$'"'"'\037'"'"' read -r i p <<< "$1"; run1 "$i" "$p"' _ {} >> "$d/run.tsv"
         rm -f "$exe"
@@ -191,6 +195,8 @@ if [ -z "$judge" ]; then
     [ -n "${CPPI_KEEP:-}" ] || find "$work/files/$id" \( -name x.ll -o -name lowered.c \) -delete
   done
 fi
+# (fail-open-1222) an --only id that is no program of the run's plan fails by name (lists.bash's cppi_only_whole)
+cppi_only_whole "$work" "$only" "${ids[@]}" || exit 1
 smp=(); [ -z "$only" ] && [ "$sample" != 1 ] && smp=(--sample "$sample")
 # the judges' reference (the user, 2026-11-07): each program's own verdict where it has one, g++'s run for the rest
 . "$root/bin/lib/cppi/selfref.bash"

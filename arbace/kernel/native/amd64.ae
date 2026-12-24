@@ -28,7 +28,7 @@
                                                 hole-attr load-widths store-widths dbits max-inline chunks wtype wint? wconst-all wide-heads
                                                 fexpr? fbin-heads record-words env-resume env-poll env-cur-slots
                                                 env-cur-base env-cur-fn env-arena env-arena-lim env-sp env-lo env-fntab env-tls env-fslots
-                                                env-wslots *items* *exits* *poll* *label-codes* *fid* *entry-poll* *callable*
+                                                env-wslots env-depth *items* *exits* *poll* *label-codes* *fid* *entry-poll* *callable*
                                                 *pendable* *pending* *wregs* *wtys* *f32-nan* *ret-f32* *va-store* *bits-sign* *vla-sp*
                                                 *igoto-cmp* *frame* *slow* *fregs* *labels* *tls* *controls* *warea* wslot-off
                                                 wcount-off *wstride* *abi-mutants* env-fflags env-round
@@ -179,6 +179,11 @@
                             (frelease! d))
           vslot (slot-ld! 'rax vslot)
           :else (ins! (list 'movl (R32 'rax) (imm 0))))
+        ;; the depth's budget back (cr12-depth-1222)
+        (when (and (not *exe*) (not (:depth-uncounted *abi-mutants*)))
+          (ins! (list 'movq (R 'rdx) (ctx env-depth)))
+          (ins! (list 'addq (R 'rdx) (imm 1)))
+          (ins! (list 'movq (ctx env-depth) (R 'rdx))))
         (ins! (list 'leaq (R 'r12) (M 'rsi (- (* 8 record-words)))))
         (ins! (list 'movq (R 'rcx) (M 'r12 0)))
         (ins! (list 'movq (R 'rsi) (M 'r12 8)))
@@ -236,7 +241,7 @@
                      (and (= 'movl (first form)) (= (second form) (R32 r)))
                      (and (= 'imulq (first form)) (= 4 (count form)))))
         (let [d (second form) d2 (cond (= d (R r)) (R q) (= d (R32 r)) (R32 q))]
-          (when d2 (swap! *items* (fn [is] (conj (pop is) [:ins (list* (first form) d2 (drop 2 form))]))) true))))))
+          (when d2 (n/reins! (list* (first form) d2 (drop 2 form))) true))))))
 
 (defn- done! [v] (when (and (:r v) (:own v)) (release! (:r v))))
 (defn- done-r! [[r o]] (when o (release! r)))
@@ -324,14 +329,31 @@
       (ins! (list 'movzbl (R32 d) (R8 d)))
       {:r d :t :bool :own true})))
 
+(defn- signed-at
+  "The constant v's bits at the signed width whose minimum is m, sign-extended (ci's signedAt)."
+  ^long [^long v ^long m]
+  (let [k (- 63 (Long/numberOfTrailingZeros m))] (bit-shift-right (bit-shift-left v k) k)))
+
+(defn- signed-at!
+  "The register r's, in place."
+  [r ^long m]
+  (let [k (- 63 (Long/numberOfTrailingZeros m))]
+    (case k
+      0 nil
+      32 (canon! :i32 r)
+      48 (canon! :i16 r)
+      56 (canon! :i8 r)
+      (do (ins! (list 'shlq (R r) (imm k))) (ins! (list 'sarq (R r) (imm k)))))))
+
 (defn- gen-div-by
   "gen-div by the constant c, neither 0 nor -1, with the allocator: no trap to test for; by 2^K shifts (a signed quotient rounded to
   zero: 2^K-1 added to a negative dividend first), else idiv or div by RCX."
   [h a c z]
   (let [signed (#{'ci/SDiv 'ci/SRem} h) rem? (#{'ci/SRem 'ci/URem} h)
-        c (if signed (long c) (bit-and (long c) (long (:c z))))
+        c (if signed (signed-at c (:c z)) (bit-and (long c) (long (:c z))))
         k (pow2 {:c c})
         x (own! (reg! a))]
+    (when signed (signed-at! x (:c z)))
     (when (and (not signed) (not= -1 (:c z)))
       (mov-imm! 'rax (:c z)) (ins! (list 'andq (R x) (R 'rax))))
     (cond
@@ -361,7 +383,7 @@
   survival too: idiv runs only for a divisor neither 0 nor -1 (by -1 the quotient is the dividend negated, wrapping as A64's
   sdiv, and the remainder 0), div only for a divisor not 0, RDX zero."
   [h a b z]
-  (if (and (regs?) (:c b) (:r a) (not (#{0 -1} (if (#{'ci/SDiv 'ci/SRem} h) (:c b) (bit-and (long (:c b)) (long (:c z)))))))
+  (if (and (regs?) (:c b) (:r a) (not (#{0 -1} (if (#{'ci/SDiv 'ci/SRem} h) (signed-at (:c b) (:c z)) (bit-and (long (:c b)) (long (:c z)))))))
     (gen-div-by h a (:c b) z)
   (let [signed (#{'ci/SDiv 'ci/SRem} h)
         rem? (#{'ci/SRem 'ci/URem} h)
@@ -371,6 +393,8 @@
     (when *exe* (swap! *isa-state* assoc :trap :de))
     (if signed
       (let [ok (label!) done (label!)]
+        (signed-at! x (:c z))
+        (signed-at! y (:c z))
         (cbz! y slow)
         (ins! (list 'cmpq (R y) (imm -1)))
         (jcc! "ne" ok)
@@ -474,6 +498,27 @@
      (cond
        *exe*
        (acc!) ; the machine's address (§27.2)
+       n/*known*
+       ;; native-known-window-1223 (BACKEND-PILOT.md §5.1): the place known inside this activation's frame or a plain static
+       ;; (n/known-accesses), its window's test alone, the run-time window's: a miss (the window narrowed or moved: mprotect,
+       ;; munmap, a slab covered by the other writable window) is the step, never another window
+       (let [ro (= :ro n/*known*)
+             through! (fn [delta] (ins! (list 'movq (R 'rax) (ctx delta))) (acc!))]
+         (if (:known-size-only *abi-mutants*)
+           ;; a control: the compile-time place alone, no run-time window asked (a store into a page mprotect made read-only lands)
+           (through! (if ro 14 (nth (windows (if (= :stack n/*known*) 0 1)) 2)))
+           (case n/*known*
+             :stack (let [[g lim delta] (windows 0)] (test! g lim slow) (through! delta))
+             :data (let [[g lim delta] (windows 1) [g2 lim2 delta2] (windows 2) nxt (label!)]
+                     (test! g lim nxt) (through! (if (:known-delta-skew1 *abi-mutants*) delta2 delta)) (b! done)
+                     ;; emit --known-one-data, --known-delta-skew and --known-delta-skew1 (controls), as arm64's
+                     (deflabel! nxt)
+                     (cond (:known-one-data *abi-mutants*) (b! slow)
+                           (:known-delta-skew *abi-mutants*) (do (test! g2 lim2 slow) (through! delta))
+                           :else (do (test! g2 lim2 slow) (through! delta2))))
+             ;; a store only by emit --known-ro-store (a control): known-accesses never makes one known
+             :ro (do (ro-test! a width slow) (through! 14))))
+         (deflabel! done))
        n/*cold*
        (let [[[g lim delta] & others] (windows-first windows) other (label!)]
          (test! g lim other)
@@ -538,6 +583,75 @@
           :else (do (ro-test! a n slow) (ins! (list 'movq (R h) (R a))) (ins! (list 'addq (R h) (ctx 14)))))
     (deflabel! ok)
     h)))
+
+;; Wasm's and C's atomic accesses in the loader's images (CR11-W44 (b), doc/core/SPEC.md §22.17): ci's AtomicLoad,
+;; AtomicStore, AtomicRMW and AtomicCAS as one access each of the host's memory, through the window host-range! finds (the writable ones, the read-only data's
+;; too for a load), as an executable's own (exe.ae's atomic!): mov for a load (TSO's), xchg for a store, lock xadd for add and
+;; sub, xchg for xchg, lock cmpxchg for a cas and for the other operations, the old value loaded before it. An address not a
+;; multiple of the access's size is the step, as arm64's (whose ldar and exclusives fault there): one answer on both ISAs. A
+;; cmpxchg of an operation that fails (another writer's alone: one thread runs) branches forward to the slow exit, the operation
+;; then the evaluator's step: nothing was written and the operands are where they were. No back edge, so no poll.
+(def ^:private atomic-widths "An atomic type's [BYTES TYPE]."
+  {"i8" [1 :i8] "u8" [1 :u8] "i16" [2 :i16] "u16" [2 :u16] "i32" [4 :i32] "u32" [4 :u32] "i64" [8 :i64] "u64" [8 :u64] "p" [8 :u64]})
+;; by bytes, one table an instruction, so that the templates' enumeration has each site's own
+(def ^:private xchg-mn '{1 xchgb 2 xchgw 4 xchgl 8 xchgq})
+(def ^:private xadd-mn '{1 xaddb 2 xaddw 4 xaddl 8 xaddq})
+(def ^:private cmpxchg-mn '{1 cmpxchgb 2 cmpxchgw 4 cmpxchgl 8 cmpxchgq})
+(def ^:private logic-mn "An operation's instruction of the new value, by cmpxchg." '{"and" andq "or" orq "xor" xorq "nand" andq})
+(defn- locked "The form f with the lock prefix." [f] (let [[mn & as] f] (list* mn {:prefix ["lock"]} as)))
+
+(defn- atomic!
+  "ci's atomic access h (its operation op for AtomicRMW) of the type ty at the guest address value a, its operands' values vs: its
+  result as the evaluator's (the old value, or the value stored, as the type has it)."
+  [h op ty a vs]
+  (let [[w t] (or (atomic-widths ty) (refuse "native" nil h " of the type " ty))
+        signed (#{:i8 :i16 :i32 :i64} t)
+        [ar aown] (address! a)
+        slow (slow-label!)
+        _ (when (> w 1) (ins! (list 'testl (R32 ar) (imm (dec w)))) (jcc! "ne" slow))
+        hp (host-range! ar w (not= h 'ci/AtomicLoad))
+        _ (when aown (release! ar))
+        m (M hp 0)
+        regs (mapv reg! vs)
+        d (alloc!)
+        copy! (fn [r v] (ins! (list 'movq (R r) (R v))))]
+    (case h
+      ci/AtomicLoad (ins! (list (ld-mn w) (ld-dst w d) m))
+      ;; RCX the value xchg takes (a scratch register of the convention), as the new value of an operation by cmpxchg
+      ci/AtomicStore (let [[[v]] regs x 'rcx]
+                       (copy! x v) (ins! (list (xchg-mn w) m (wreg w x)))
+                       (copy! d v))
+      ci/AtomicRMW (let [[[v]] regs]
+                     (case op
+                       ("add" "sub") (do (copy! d v) (when (= op "sub") (ins! (list 'negq (R d)))) (ins! (locked (list (xadd-mn w) m (wreg w d)))))
+                       "xchg" (do (copy! d v) (ins! (list (xchg-mn w) m (wreg w d))))
+                       ("and" "or" "xor" "nand" "max" "min")
+                       (let [nv 'rcx]
+                         (ins! (list (ld-mn w) (ld-dst w 'rax) m))
+                         (copy! nv 'rax)
+                         (case op
+                           ("max" "min") (let [keep (label!)]
+                                           ;; the old value and the operand (RDX) as the type has them: a compare of whole registers
+                                           (canon! t 'rax) (copy! 'rdx v) (canon! t 'rdx)
+                                           (ins! (list 'cmpq (R 'rax) (R 'rdx)))
+                                           (jcc! (if (= op "max") (if signed "ge" "ae") (if signed "le" "be")) keep)
+                                           (copy! nv 'rdx)
+                                           (deflabel! keep))
+                           (do (ins! (list (logic-mn op) (R nv) (R v)))
+                               (when (= op "nand") (ins! (list 'notq (R nv))))))
+                         (ins! (locked (list (cmpxchg-mn w) m (wreg w nv))))
+                         (jcc! "ne" slow)
+                         (copy! d 'rax))
+                       (refuse "native" nil "no atomic operation " op)))
+      ;; cmpxchg compares the access's bytes of RAX alone: the expected value cut to its size
+      ci/AtomicCAS (let [[[ev] [nv]] regs]
+                     (copy! 'rax ev)
+                     (ins! (locked (list (cmpxchg-mn w) m (wreg w nv))))
+                     (copy! d 'rax)))
+    (doseq [[r own] regs] (when own (release! r)))
+    (release! hp)
+    (canon! t d)
+    {:r d :t t :own true}))
 
 (def ^:private rt-inline "The largest copy or fill an executable makes inline: past it the runtime's rep movsb or rep stosb." 128)
 
@@ -719,13 +833,41 @@
     (ins! (list 'movq (XM d) (R 'rax)))
     (deflabel! done)))
 
+(declare raise-rax!)
+
+(defn- f2i-invalid!
+  "FE_INVALID or'd into crt's FFlags after cvttsd2si gave d from r (the 12-22 sweep's row 5, ci's cvtt64 and cvtt32): when d is
+  the integer indefinite value (w64: 64 bits, else 32, zero-extended) and r is no value of the range: not above lo (the
+  greatest double whose truncation is below the width's range; a NaN unordered) or not negative (past the upper end), the
+  instruction's own flag being MXCSR's, which crt's word is not.
+  RAX, RDX and a float temporary the scratch."
+  [d r w64 lo]
+  (when-not (:f2i-no-invalid *abi-mutants*)
+    (let [skip (label!) inv (label!) k (falloc!)]
+      (mov-imm! 'rax (if w64 Long/MIN_VALUE 0x80000000))
+      (ins! (list 'cmpq (R d) (R 'rax)))
+      (jcc! "ne" skip)
+      ;; not negative: past the range's upper end (a NaN, unordered, goes on)
+      (ins! (list 'ucomisd (XM r) (XM 'xmm15)))
+      (jcc! "ae" inv)
+      (mov-imm! 'rax (dbits lo))
+      (ins! (list 'movq (XM k) (R 'rax)))
+      (ins! (list 'ucomisd (XM r) (XM k)))
+      (jcc! "a" skip)
+      (deflabel! inv)
+      (mov-imm! 'rax 1)
+      (raise-rax!)
+      (deflabel! skip)
+      (frelease! k))))
+
 (defn- gen-f2i
   "ci's F2IConv (x86's cvttsd2si semantics, then Norm): the instruction itself, the integer indefinite value where ci's cvtt64
-  and cvtt32 give MinInt64 and MinInt32 (a NaN, out of range); u64 and p gcc's two-step sequence (an unordered compare takes
-  the plain conversion, as ci's); _Bool the value not 0 (a NaN 1, through PF)."
+  and cvtt32 give MinInt64 and MinInt32 (a NaN, out of range), with their FE_INVALID (f2i-invalid!); u64 and p gcc's two-step
+  sequence (an unordered compare takes the plain conversion, as ci's); _Bool the value not 0 (a NaN 1, through PF)."
   [t v]
   (let [[r own] (freg! v)
-        d (alloc!)]
+        d (alloc!)
+        lo64 -9.223372036854777856E18 lo32 -2147483649.0]
     (case t
       "b" (do (ins! (list 'ucomisd (XM r) (XM 'xmm15)))
               (ins! (list 'setne (R8 'rax)))
@@ -734,6 +876,7 @@
               (ins! (list 'movzbl (R32 d) (R8 'rax))))
       ("i64" "u32")
       (do (ins! (list 'cvttsd2si (R d) (XM r)))
+          (f2i-invalid! d r true lo64)
           (when (= t "u32") (canon! :u32 d)))
       ("u64" "p")
       (let [k (falloc!) k2 (falloc!) big (label!) done (label!)]
@@ -742,17 +885,21 @@
         (ins! (list 'ucomisd (XM r) (XM k)))
         (jcc! "ae" big)
         (ins! (list 'cvttsd2si (R d) (XM r)))
+        (f2i-invalid! d r true lo64)
         (b! done)
         (deflabel! big)
         (ins! (list 'movapd (XM k2) (XM r)))
         (ins! (list 'subsd (XM k2) (XM k)))
         (ins! (list 'cvttsd2si (R d) (XM k2)))
+        ;; x - 2^63 is not negative here: the indefinite value is always out of range
+        (f2i-invalid! d k2 true Double/POSITIVE_INFINITY)
         (mov-imm! 'rax Long/MIN_VALUE)
         (ins! (list 'xorq (R d) (R 'rax)))
         (deflabel! done)
         (frelease! k2) (frelease! k))
       ("i32" "i16" "i8" "u16" "u8")
       (do (ins! (list 'cvttsd2si (R32 d) (XM r)))
+          (f2i-invalid! d r false lo32)
           (canon! ({"i32" :i32 "i16" :i16 "i8" :i8 "u16" :u16 "u8" :u8} t) d))
       (refuse "native" nil "a conversion to " t))
     (when own (frelease! r))
@@ -761,6 +908,11 @@
 (def ^:private fcmp-set
   "A float comparison (ordered, false when unordered as the evaluator's) as ucomisd's flags: [SWAPPED SETCC ...]."
   '{== [false "e" "np" andb] != [false "ne" "p" orb] < [true "a"] <= [true "ae"] > [false "a"] >= [false "ae"]})
+(defn- fcmp-mn
+  "The instruction of a comparison h: an executable's < <= > >= is comisd, invalid for a quiet NaN too, as gcc's (C's Annex F);
+  == and != ucomisd, and an image's every one, whose flags are the evaluator's, which raises none there."
+  [h]
+  (if (and *exe* (not (#{'== '!=} h)) (not (:fcmp-quiet *abi-mutants*))) 'comisd 'ucomisd))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the wide class w (cr12-x87-1222, BACKEND-PILOT.md §24): crt's Wide values of any number of limbs, memory to memory. A wide
@@ -1304,11 +1456,14 @@
   "ci's X87Fix of the x87 value ka to the integer type ty (x86-64's rule: fistp's widths, u64 and p gcc's two steps) by fisttp,
   the truncating store whatever the control word says (SSE3's, which the loader asks CPUID for, CR12-P48); the integer
   indefinite value out of range, for a NaN and for an operand the x87 does not support, as crt's Fist and gcc's code. Only there
-  is the operand looked at, for u64 and p: a value of 2^63 or more its significand (below 2^64) or 0. No flag: crt's Fist raises none, and none is read."
+  is the operand looked at, for u64 and p: a value of 2^63 or more its significand (below 2^64) or 0. FE_INVALID as crt's Fist
+  and FistU64 raise it (the 12-22 sweep's row 5): the x87's own IE (cleared before, read after, or'd into crt's word), cleared
+  on u64's path of 2^63 to 2^64, whose fisttp gcc's code does not run; no FE_INEXACT, as crt's."
   [ty t ka]
   (when-not (x87? t) (refuse "native" nil "an x87 conversion of " (:name t)))
   (let [w (case ty ("i64" "u32" "u64" "p") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 (refuse "native" nil "a long double's conversion to " ty))
         b (area!) oa (wslot-off ka) d (alloc!) done (label!)]
+    (ins! '(fnclex))
     (ins! (list 'fldt (M b oa)))
     (case (long w)
       64 (do (ins! (list 'fisttpll (M 'rbx x87-data))) (ins! (list 'movq (R d) (M 'rbx x87-data)))
@@ -1331,6 +1486,7 @@
         (ins! (list 'cmpq (R 'rax) (imm (+ 16383 63))))
         (jcc! "a" zero)
         (ins! (list 'movq (R d) (M b oa)))
+        (ins! '(fnclex))
         (b! done)
         (deflabel! zero)
         (let [z (label!)]
@@ -1342,6 +1498,10 @@
           (deflabel! z)
           (ins! (list 'xorl (R32 d) (R32 d))))))
     (deflabel! done)
+    (when-not (:f2i-no-invalid *abi-mutants*)
+      (ins! '(fnstsw (reg ax)))
+      (ins! (list 'andl (R32 'rax) (imm 1)))
+      (raise-rax!))
     (release! b)
     (when-let [k ({"u32" :u32 "i32" :i32 "u16" :u16 "i16" :i16 "i8" :i8 "u8" :u8} ty)] (canon! k d))
     {:r d :t :i64 :own true}))
@@ -1611,6 +1771,16 @@
         (= h 'math/Float64frombits) (let [v (gen (first as) e env)]
                                       (when-not (:c v) (refuse "native" nil "math/Float64frombits of a value"))
                                       {:fc (.longValue ^Number (:c v)) :t :f64})
+        ;; a conversion of the program (r32): the instructions quiet a signaling NaN and raise invalid, as crt's FConv32; an
+        ;; image's NaN is the step, the evaluator's flag
+        (= h 'crt/FConv32)
+        (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
+          (nan-check! r :f64)
+          (if (:fcv-move *abi-mutants*)
+            (fmov-rr! d r)
+            (do (ins! (list 'cvtsd2ss (XM d) (XM r)))
+                (ins! (list 'cvtss2sd (XM d) (XM d)))))
+          {:d d :t :f64 :own true})
         (#{'crt/F32ToF64 'crt/F64ToF32} h)
         (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
           (f32-conv! (= h 'crt/F32ToF64) d r)
@@ -1683,8 +1853,8 @@
               [swap s1 s2 comb] (fcmp-set h)
               d (alloc!)]
           (if swap
-            (ins! (list 'ucomisd (XM xb) (XM (first ra))))
-            (ins! (list 'ucomisd (XM (first ra)) (XM xb))))
+            (ins! (list (fcmp-mn h) (XM xb) (XM (first ra))))
+            (ins! (list (fcmp-mn h) (XM (first ra)) (XM xb))))
           (ins! (list (symbol (str "set" s1)) (R8 'rax)))
           (when s2
             (ins! (list (symbol (str "set" s2)) (R8 'rcx)))
@@ -1783,6 +1953,16 @@
           (when *va-store* (ins! (list 'movq (M hp 0) (R 'rax))))
           (release! hp)
           {:r d :t :i64 :own true})
+        (#{'ci/AtomicLoad 'ci/AtomicStore 'ci/AtomicRMW 'ci/AtomicCAS} h)
+        (let [[m & more] as
+              _ (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+              s (fn [x] (if (and (seq? x) (= '$s (first x))) (hole-attr (:as e) x) x)) ; the type and the operation, attributes
+              ;; libatomic's order: an access the machine makes by no one instruction (gcc's lock), the evaluator's step as an executable's
+              _ (when (= "libatomic" (some-> (get (:as e) :order) nm)) (refuse "native" nil h " of an object no one instruction reads or writes (libatomic)"))
+              [op more] (if (= h 'ci/AtomicRMW) [(s (first more)) (rest more)] [nil more])
+              [ty ax & vx] more
+              a (gen ax e env)]
+          (atomic! h op (s ty) a (mapv #(gen % e env) vx)))
         (load-widths h)
         (let [[w t] (load-widths h)
               _ (when-not (= '($M) (first as)) (refuse "native" nil h " of another memory"))
@@ -1847,6 +2027,8 @@
         (gen-move! (gen a e env) (gen b e env) (gen n e env))
         (gen-fill! (gen a e env) (gen b e env) (gen n e env))))
     (and (seq? x) (= 'effect (first x))) (doseq [s (rest x)] (gen-stmt! s e env))
+    ;; ci's AtomicFence (CR11-W44 (b)): a full barrier, as an executable's own fence (exe.ae)
+    (= x '(ci/AtomicFence)) (ins! '(mfence))
     :else (let [v (gen x e env)] (done! v) (fdone! v))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1909,8 +2091,8 @@
               rb (when-not zero (freg! vb))
               xb (if zero 'xmm15 (first rb))]
           (if (first (fcmp-set h))
-            (ins! (list 'ucomisd (XM xb) (XM (first ra))))
-            (ins! (list 'ucomisd (XM (first ra)) (XM xb))))
+            (ins! (list (fcmp-mn h) (XM xb) (XM (first ra))))
+            (ins! (list (fcmp-mn h) (XM (first ra)) (XM xb))))
           (when (and rb (second rb)) (frelease! (first rb)))
           (when (second ra) (frelease! (first ra)))
           [('{< "hi" > "hi" <= "hs" >= "hs"} h)])
@@ -1933,7 +2115,7 @@
       (and (regs?) (*pendable* res) (room? :f own))
       (swap! *pending* assoc res {:d (fown! [d own])})
       :else (fslot! :st d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register"))))
-      (when (and own (not (= d (:d (get @*pending* res))))) (frelease! d)))
+      (when (and own (not (= d (:d (get (some-> *pending* deref) res))))) (frelease! d)))
     (and res (= :w rcls))
     (wide-body! (or (get *wregs* res) (refuse "native" nil "the value " res " has no wide register"))
                 (wtype (or (:ty as) (refuse "native" nil "a wide result without its type"))) body e)
@@ -2048,8 +2230,9 @@
       (gen-move! {:r 'rdx :own false} {:r s :own true} {:c size}))))
 
 (defn- scalar-arg!
-  "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off, as arm64's: a NaN as a float the slow
-  path's; emit --scalar-half and --smem-fcvt controls."
+  "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off, as arm64's: a double rounded to a float
+  by f32-conv! (a NaN by crt's F64ToF32's bits; before native-calls-1223 an image's NaN was the slow path); emit --scalar-half
+  and --smem-fcvt (cvtsd2ss for a NaN too) controls."
   [a off {:keys [w f]} t3]
   (let [w2 (if (and (:scalar-half *abi-mutants*) (> w 1)) (quot w 2) w)]
     (ins! (list 'leaq (R 'rdx) (M t3 off)))
@@ -2058,11 +2241,10 @@
         (let [d (falloc!)]
           (fslot! :ld d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
           (if (= 4 w)
-            (if *exe* (do (f32-conv! false d d) (ins! (list 'movss (M hp 0) (XM d))))
-            (do (ins! (list 'ucomisd (XM d) (XM d)))
-                (when-not (:smem-fcvt *abi-mutants*) (jcc! "p" (slow-label!)))
-                (ins! (list 'cvtsd2ss (XM d) (XM d)))
-                (ins! (list 'movss (M hp 0) (XM d)))))
+            (do (if (and (not *exe*) (:smem-fcvt *abi-mutants*))
+                  (ins! (list 'cvtsd2ss (XM d) (XM d)))
+                  (f32-conv! false d d))
+                (ins! (list 'movss (M hp 0) (XM d))))
             (ins! (list 'movsd (M hp 0) (XM d))))
           (frelease! d))
         (do (slot-ld! 'rax (slot-of a))
@@ -2117,6 +2299,10 @@
     (ins! (list 'leaq (R t1) (M 'r12 size)))
     (ins! (list 'cmpq (R t1) (ctx env-arena-lim)))
     (jcc! "a" slow)
+    ;; the depth's budget (cr12-depth-1222): none left, the call's evaluator step, which counts the native frames above it
+    (when (and (not *exe*) (not (:depth-uncounted *abi-mutants*)))
+      (ins! (list 'movq (R t2) (ctx env-depth)))
+      (cbz! t2 slow))
     ;; the C stack (ci's Call): t3 = (sp - frame - va - 16) &^ 15 (va: a variadic callee's further arguments' area, queue
     ;; 832), at least the stack's lowest address, below sp
     (ins! (list 'movq (R t2) (csp)))
@@ -2183,6 +2369,11 @@
       (ins! (list 'movq (R 'rcx) (ctx env-fntab)))
       (ins! (list 'movq (R 'rcx) (M 'rcx (* 8 fid))))
       (cbz! 'rcx slow))
+    ;; the call made: one call fewer in the depth's budget
+    (when (and (not *exe*) (not (:depth-uncounted *abi-mutants*)))
+      (ins! (list 'movq (R 'rax) (ctx env-depth)))
+      (ins! (list 'subq (R 'rax) (imm 1)))
+      (ins! (list 'movq (ctx env-depth) (R 'rax))))
     ;; the callee's frame
     (ins! (list 'leaq (R 'rsi) (M 'r12 (* 8 record-words))))
     (ins! (list 'movq (R 'r12) (R t1)))
@@ -2407,13 +2598,15 @@
                           (second (filter (fn [[i _]] (> i fn-start)) idx)))
                   k (modrm-index (:bytes p))]
               [(assoc (vec ls) j (unparse-i (update-in p [:bytes k] bit-xor 0x08))) j])
-      ;; the first register add of a body (the prologue's, the resume offset's, excepted: its jump is a fixed template)
+      ;; the first register add of a body (the prologue's, the resume offset's, excepted: its jump is a fixed template) made a
+      ;; sub; a function without one (its adds are leas): its first register xor made an or
       :semantic (let [[j p] (or (first (filter (fn [[_ p]] (and (.startsWith ^String (:text p) "ADD64rr ")
                                                                 (not= (:text p) "ADD64rr RCX RCX RDX")))
                                                idx))
-                                (refuse "native" nil "no ADD64rr"))
+                                (first (filter (fn [[_ p]] (.startsWith ^String (:text p) "XOR64rr ")) idx))
+                                (refuse "native" nil "no ADD64rr and no XOR64rr"))
                       form (read-string (:form p))
-                      f2 (apply list 'subq (rest form))
+                      f2 (apply list ('{addq subq xorq orq} (first form)) (rest form))
                       e (encode f2)]
                   (when-not (= (count (:bytes e)) (count (:bytes p))) (refuse "native" nil "a semantic change of another length"))
                   [(assoc (vec ls) j (unparse-i (assoc p :bytes (:bytes e) :form (pr-str f2) :text (mi-text (:inst e) (:mi e))))) j])
@@ -2447,7 +2640,8 @@
 (defn- tpl-ev
   "amd64's heads of a form (arbace.kernel.native.templates's :ev): x's possible values, nil for a head not amd64's."
   [x asg env ev]
-  (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp} (first x)))
+  (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
+                            xchg-mn xadd-mn cmpxchg-mn logic-mn fcmp-mn locked} (first x)))
     (let [ev #(ev % asg env)
           reg (fn [f v reps] (cond (= :? v) (vec (keep #(try (f %) (catch Exception _ nil)) reps))
                                    (symbol? v) (if-let [r (try (f v) (catch Exception _ nil))] (if (nil? (second r)) [] [r]) [])
@@ -2469,9 +2663,13 @@
         (wreg ld-dst) (vec (for [w (ev (first as)) w (if (= :? w) tpl-widths [w]) :when (number? w)
                                  r (ev (second as)) o (reg #((if (= 'wreg h) wreg ld-dst) w %) r tpl-regs)]
                              o))
-        (st-mn ld-mn) (let [m ({'st-mn st-mn 'ld-mn ld-mn} h)]
+        (st-mn ld-mn xchg-mn xadd-mn cmpxchg-mn)
+        (let [m ({'st-mn st-mn 'ld-mn ld-mn 'xchg-mn xchg-mn 'xadd-mn xadd-mn 'cmpxchg-mn cmpxchg-mn} h)]
                         (vec (distinct (mapcat #(if (= :? %) (vals m) (when-let [v (m %)] [v])) (ev (first as))))))
-        (bin-mn fbin-mn x87-ops) (vec (vals ({'bin-mn bin-mn 'fbin-mn fbin-mn 'x87-ops x87-ops} h)))
+        locked (vec (keep #(when (seq? %) (locked %)) (ev (first as))))
+        (bin-mn fbin-mn x87-ops logic-mn) (vec (distinct (vals ({'bin-mn bin-mn 'fbin-mn fbin-mn 'x87-ops x87-ops 'logic-mn logic-mn} h))))
+        ;; a float comparison's: the one that raises for a quiet NaN an executable's alone (fcmp-mn, op-fcv-1223)
+        fcmp-mn (if tpl/*as-exe* '[ucomisd comisd] '[ucomisd])
         symbol (let [[_ p y] (first as)]
                  (vec (for [v (ev y) s (if (string? v) [v] tpl-ccs)] (symbol (str p s)))))
         jmp-form [(jmp-form (first (ev (first as))))]
@@ -2506,9 +2704,10 @@
 
 (def ^:private tpl-spec
   "amd64's half of the enumeration (arbace.kernel.native.templates/*spec*)."
-  {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp}
+  {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
+            xchg-mn xadd-mn cmpxchg-mn logic-mn fcmp-mn locked}
    :sym {'x87-cw [x87-cw] 'x87-data [x87-data]}
-   :width-heads '#{st-mn ld-mn wreg ld-dst} :widths tpl-widths :ctl-syms '#{*controls*} :ev tpl-ev :imm-ok? tpl-imm-ok?})
+   :width-heads '#{st-mn ld-mn wreg ld-dst xchg-mn xadd-mn cmpxchg-mn} :widths tpl-widths :ctl-syms '#{*controls*} :ev tpl-ev :imm-ok? tpl-imm-ok?})
 
 (defn templates
   "The templates' image (queue 745): [IMAGE-TEXT {:sites :forms :unencodable :functions :unresolved [LINE ...]}], each form of
@@ -2533,7 +2732,7 @@
             (.append sb (str "fn " fid " 0 " (reduce + (map (comp count :bytes) code)) " 0 0 " nm "\n"))
             (code-lines sb code)
             (.append sb "end\n")))))
-    [(.toString sb) @st]))
+    [(n/digested (.toString sb)) @st]))
 
 (def isa
   "amd64's table for arbace.kernel.native."

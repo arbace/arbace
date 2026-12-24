@@ -2,6 +2,8 @@
 # The step gate-tests reads only what it declares (audit 041, reports 055 and 059): bin/gate-tests --nested under
 # strace, reduced by the audit's own reducer (test/gate/audit.awk), and every file of the checkout it opens for
 # reading or executes must lie in the step's :inputs of test/gate/steps.edn (the group :lib-tools expanded here).
+# The planner keys the step's arbace/ files by its load closure (test/gate/loads.edn, gate.plan/with-loads), so a file
+# of arbace/ it reads must lie in that too: declared alone it would be in no key.
 # Guards against passing without having looked: the trace must be there and not empty, it must hold an execve of
 # bin/gate-tests and of every other test, and a canary read of an undeclared file (LICENSE.md, read by the
 # traced shell) must be reported, or the trace is blind (no -f, a symlinked path, a syscall not traced).
@@ -67,15 +69,39 @@ inputs=$(echo "$inputs" | grep -vx "LICENSE.md")
 undeclared=$(awk -F'\t' '$1 == "R" || $1 == "X" || $1 == "H" { print $2 }' "$trace.paths" | grep "^$src/" | sed "s|^$src/||" \
   | grep -v '^\.tmp/\|^\.git\|^target/' | LC_ALL=C sort -u | while read -r f; do
     ok=
-    for i in $inputs; do
-      case $i in */) case $f in "$i"*) ok=1 ;; esac ;; *) [ "$f" = "$i" ] && ok=1 ;; esac
+    set -f; for i in $inputs; do   # (a rule may be a glob: test/**-test.bash)
+      case $i in */) case $f in "$i"*) ok=1 ;; esac ;; *) case $f in $i) ok=1 ;; esac ;; esac
+      [ "$f/" = "$i" ] && ok=1 # a declared directory's own listing
     done
     [ -n "$ok" ] || echo "$f"
   done)
 # the canary must be among the undeclared, or the trace saw nothing
 grep -qx "LICENSE.md" <<< "$undeclared" || { echo "FAIL: the canary read of LICENSE.md is not in the trace: the trace is blind"; exit 1; }
 undeclared=$(echo "$undeclared" | grep -vx "LICENSE.md")
-rm -f "$trace" "$trace.ok" "$trace.paths" "$TMPDIR/gate-reads.$$.out"
-if [ -z "$undeclared" ]; then echo "gate-reads-test: passed (canary seen; every other file read or executed is declared)"; exit 0; fi
-echo "FAIL: files the step reads outside its :inputs: $(echo "$undeclared" | wc -l), e.g. $(echo "$undeclared" | head -5 | tr '\n' ' ')"
+# arbace/'s files outside the step's load closure, which the planner leaves out of the key though :inputs names them; a made-up
+# path among them is the control: it must be named, or the closure was not looked at
+cat > "$trace.ae" <<'F'
+(require '[gate.plan :as p] '[arbace.string :as str])
+(let [[root tracked reads] *command-line-args*
+      lines (fn [f] (remove str/blank? (str/split-lines (slurp f))))
+      step (first (filter #(= "gate-tests" (str (:name %))) (:steps (read-string (slurp (str root "/test/gate/steps.edn"))))))
+      step (p/with-loads root (into {} (map (fn [f] [f ""]) (lines tracked))) (atom {}) (p/read-loads root) step)]
+  (doseq [f (lines reads) :when (not (p/in-closure? step f))] (println f)))
+F
+control=arbace/gate_reads_control.ae
+{ awk -F'\t' '$1 == "R" || $1 == "X" || $1 == "H" { print $2 }' "$trace.paths" | grep "^$src/arbace/" | sed "s|^$src/||" \
+    | LC_ALL=C sort -u | while read -r f; do [ -f "$src/$f" ] && echo "$f"; done
+  echo "$control"; } > "$trace.arbace"
+git -C "$src" ls-files > "$trace.tracked" || { echo "FAIL: git ls-files"; exit 1; }
+root=$src; . "$src/bin/lib/tools.bash"
+unkeyed=$(unset GATE_STEPS GATE_LOADS; arbace_tool -p "$src/test" "$trace.ae" "$src" "$trace.tracked" "$trace.arbace" 2>&1) \
+  || { echo "FAIL: the load closure not read: $(tail -1 <<< "$unkeyed")"; exit 1; }
+grep -qx "$control" <<< "$unkeyed" || { echo "FAIL: the control $control is not named outside the load closure: $(head -3 <<< "$unkeyed")"; exit 1; }
+unkeyed=$(grep -vx "$control" <<< "$unkeyed")
+rm -f "$trace" "$trace.ok" "$trace.paths" "$trace.ae" "$trace.arbace" "$trace.tracked" "$TMPDIR/gate-reads.$$.out"
+# (what was found, whole)
+[ -z "$undeclared$unkeyed" ] || { sed 's/^/undeclared /' <<< "$undeclared"; sed 's/^/unkeyed /' <<< "$unkeyed"; } | grep ' .' > "$trace.found"
+[ -z "$unkeyed" ] || echo "FAIL: files of arbace/ the step reads outside its load closure (test/gate/loads.edn's gate-tests), so in no key: $(wc -l <<< "$unkeyed"), e.g. $(head -5 <<< "$unkeyed" | tr '\n' ' ')(all: $trace.found)"
+if [ -z "$undeclared$unkeyed" ]; then echo "gate-reads-test: passed (canary seen; every other file read or executed is declared)"; exit 0; fi
+[ -z "$undeclared" ] || echo "FAIL: files the step reads outside its :inputs: $(echo "$undeclared" | wc -l), e.g. $(echo "$undeclared" | head -5 | tr '\n' ' ')(all: $trace.found)"
 exit 1

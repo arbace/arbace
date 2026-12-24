@@ -8,7 +8,9 @@
 # (test/llvm/ref-lli23.edn), so the check runs without lli. All on the tools' host, light (each process under 2 GiB).
 #
 #   bin/llvmi lower FILE.ll [-o OUT.c]   FILE lowered into one C unit (default FILE.c); exit 3 when refused
-#   bin/llvmi run FILE.ll [-- ARG...]    FILE lowered and run by ci; the program's status is the command's
+#   bin/llvmi run FILE.ll[,FILE.ll...] [-- ARG...]
+#                                        FILE, or a program of several modules in link order, lowered and run by ci; the program's
+#                                        status is the command's
 #   bin/llvmi modules [--corpus C,...] [WORK]
 #                                        the corpora's modules into WORK/modules.tsv (ID PATH IR-SHA256): ee (llvm/test/ExecutionEngine's
 #                                        modules lli runs plainly, read in place from $LLVM_SRC), c-O0 and c-O2 (test/c/synth's and
@@ -49,6 +51,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (the tree bin/repr-llvm llvm take extracts, else the host's when at the pin)
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"   # budget_run: run1's timeout (leftovers-1222 row 33)
 . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path # the pinned rustc's tree first on PATH (RIND11 (a))
 # C's target (c/README.md; doc/C23-SURVEY.md, "As built: C's own target"): ci reads Arbace's description c/target and its sysroot
 # by default, gcc's recorded test/c/host under ARBACE_C_TARGET=gcc (the oracle tier's); LLS27 (a), batch 2
@@ -363,6 +366,17 @@ only_filter() { # WORK LIST: keep the ids of LIST in WORK/modules.tsv
   awk -F'\t' 'FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF) w[$1] = 1; next } ($1 in w)' "$2" "$1/modules.tsv" > "$1/modules.tsv.new"
   mv "$1/modules.tsv.new" "$1/modules.tsv"
 }
+# only_whole WORK LIST (fail-open-1222): every id LIST names is in WORK/modules.tsv (a listed module the corpora no longer hold
+# was dropped by only_filter unsaid, and a list that matched nothing judged 0 modules and passed), and the run has a module; 1 and
+# the ids by name else
+only_whole() {
+  local miss
+  if [ -n "$2" ]; then
+    miss=$(awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } $0 !~ /^#/ && NF && !($1 in w) { printf " %s", $1 }' "$1/modules.tsv" "$2")
+    [ -z "$miss" ] || { echo "llvmi: listed in ${2#"$root"/}, in no corpus of the run:$miss" >&2; return 1; }
+  fi
+  [ -s "$1/modules.tsv" ] || { echo "llvmi: no module to judge" >&2; return 1; }
+}
 
 # run_budget ID: the CPU seconds of a C++ program bin/cppi check budgets (test/cpp/check-budget.edn's entry for the same program:
 # cpp.runtime.N is runtime/N.cpp, cpp.samples.N samples/N.cpp; its :cpu, else its seconds; a program it does not list bin/cppi
@@ -392,9 +406,10 @@ run1() {
     . "$root/bin/lib/cppi/runprog.bash"
     (cd "$rd" && cppi_run_prog "$b" 0 "$rd/st" "${pre[@]}" "$@" < in > out 2> err); st=$(cat "$rd/st")
   else
-    { (cd "$rd" && timeout 10 "${pre[@]}" "$@" < in > out 2> err); } 2> "$rd/sh"; st=$?
+    # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+    # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+    budget_run st --cd "$rd" 10 "$rd/err" "${pre[@]}" "$@" < "$rd/in" > "$rd/out" 2> "$rd/sh"
   fi
-  [ $st = 124 ] && st=timeout
   [ -n "${LLVMI_RUN_OUT:-}" ] && head -c 65536 "$rd/out" > "$LLVMI_RUN_OUT/$id.out"  # the own verdicts' CHECK lines read it
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(sha256sum < "$rd/err" | cut -d' ' -f1)" "$(wc -c < "$rd/err")" "$(head -1 "$rd/err" | cut -c1-200 | tr '\t' ' ')"
@@ -409,7 +424,7 @@ run_args() { [ -n "${LLVMI_ARGS:-}" ] && [ -f "$LLVMI_ARGS" ] && awk -F'\t' -v i
 # run1 makes llvmi_env alone: fixed, the host's variables never reach the program (small-tails, 2026-11-21)
 run_env() { [ -n "${LLVMI_ARGS:-}" ] && [ -f "$LLVMI_ARGS" ] && awk -F'\t' -v i="$1" '$1 == i { if ($3 == "env") print "--env"; exit }' "$LLVMI_ARGS"; return 0; }
 llvmi_env="PATH=/usr/bin:/bin HOME=/ LANG=C GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB}"
-export -f run1 run_budget run_args run_env; export root llvmi_env
+export -f run1 run_budget budget_run run_args run_env; export root llvmi_env
 
 # musl_prepare: ci's libc (bin/ci musl prepare) without a compiler. ci's prepare configures musl with the host's gcc
 # (CC=gcc ./configure) when its tree is absent; llvmi makes configure's products first as musl's Makefile makes them
@@ -457,11 +472,12 @@ eh_cirun() {
   { [ -n "${CIRUN:-}" ] && [ -x "$c" ]; } || "$root/bin/ci" cirun-build --ensure > "$TMPDIR/llvmi-cirun.$$.log" 2>&1 || { cat "$TMPDIR/llvmi-cirun.$$.log" >&2; return 1; }
   rm -f "$TMPDIR/llvmi-cirun.$$.log"; echo "$c"
 }
-eh_link() { # eh_link C NODES: the lowered C of a module that unwinds linked with the runtime into a node program
-  local rt; rt=$(eh_rtlib) || return 1
+eh_link() { # eh_link NODES C...: the lowered C of a program that unwinds, a file a module, linked with the runtime into a node program
+  local rt out=$1; shift
+  rt=$(eh_rtlib) || return 1
   . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >&2 || return 1
-  (cd "$root" && GOMEMLIMIT=${LLVMI_EH_MEMLIMIT:-2GiB} tool -m arbace.cpp.run nodes "$rt" "" "$2" "$1") >&2
-  [ -f "$2" ]
+  (cd "$root" && GOMEMLIMIT=${LLVMI_EH_MEMLIMIT:-2GiB} tool -m arbace.cpp.run nodes "$rt" "" "$out" "$@") >&2
+  [ -f "$out" ]
 }
 
 # c_refresh (ir-make c --stale): the pack c with the modules whose checkout source's digest is not the manifest's compiled again (the
@@ -503,18 +519,18 @@ case $cmd in
     [ "${2:-}" = -o ] || o=${1%.ll}.c
     tool -m arbace.llvm.run lower "$(cd "$(dirname "$f")" && pwd)/$(basename "$f")" "$(cd "$(dirname "$o")" && pwd)/$(basename "$o")" ;;
   run)
-    f=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
+    d=$(mktemp -d "$TMPDIR/llvmi-run.XXXXXX") ps=() cs=(); IFS=, read -ra fs <<< "$1"; shift
     [ "${1:-}" = -- ] && shift
-    c=$TMPDIR/llvmi-$$-$(basename "$f" .ll).c
-    tool -m arbace.llvm.run lower "$f" "$c" || exit $?
-    if [ -f "$c.eh" ]; then
-      # llvm-eh: a module that unwinds, linked with C++'s lowered runtime (eh_link), its exceptions the pending flag's on ci
-      eh_link "$c" "$c.nodes" || { rm -f "$c" "$c.eh"; exit 1; }
-      "$(eh_cirun)" "$c.nodes" "$@"; st=$?
-      rm -f "$c" "$c.eh" "$c.nodes"; exit $st
-    fi
-    "$root/bin/ci" run "$c" -- "$@"; st=$?
-    rm -f "$c"; exit $st ;;
+    for f in "${fs[@]}"; do
+      c=$d/${#cs[@]}-$(basename "$f" .ll).c; cs+=("$c"); ps+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")" "$c")
+    done
+    tool -m arbace.llvm.run lower "${ps[@]}" || { st=$?; rm -rf "$d"; exit $st; }
+    if [ -f "${cs[0]}.eh" ]; then
+      # llvm-eh: a program that unwinds, linked with C++'s lowered runtime (eh_link), its exceptions the pending flag's on ci
+      eh_link "$d/nodes" "${cs[@]}" && x=$(eh_cirun) || { rm -rf "$d"; exit 1; }
+      "$x" "$d/nodes" "$@"; st=$?
+    else "$root/bin/ci" run "${cs[@]}" -- "$@"; st=$?; fi
+    rm -rf "$d"; exit $st ;;
   modules)
     corpora=$all_corpora
     [ "${1:-}" = --corpus ] && { corpora=$2; shift 2; }
@@ -579,7 +595,7 @@ case $cmd in
       case $1 in --corpus) corpora=$2; shift 2 ;; --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;; *) echo "llvmi record-ref: $1?" >&2; exit 2 ;; esac
     done
     work=$root/.tmp/llvmi/ref
-    rm -rf "$work"; only_ids=$only modules "$work" "$corpora"; only_filter "$work" "$only"
+    rm -rf "$work"; only_ids=$only modules "$work" "$corpora"; only_filter "$work" "$only"; only_whole "$work" "$only" || exit 1
     cut -f1,2 "$work/modules.tsv" | tr '\t' '\n' | xargs -d '\n' -n 2 -P "$jobs" bash -c 'run1 "$1" '"$lli"' "$2"' _ > "$work/lli.tsv"
     "$lli" --version | grep -m1 -i 'version' > "$work/lli.version"
     # the second opinion (LLS8 (a)'s reference): the same module built by clang 23 -O0 and run; recorded as whether it agrees with lli
@@ -604,7 +620,7 @@ case $cmd in
     work=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir LLVMI_WORK "${LLVMI_WORK:-$root/.tmp/llvmi/$level}") || exit 2
     if [ -z "$judge" ]; then
       rm -rf "$work"; mkdir -p "$work"
-      only_ids=$only modules "$work" "$corpora"; only_filter "$work" "$only"
+      only_ids=$only modules "$work" "$corpora" || exit 1; only_filter "$work" "$only"; only_whole "$work" "$only" || exit 1
       if [ -n "$only" ] || [ "$corpora" != "$all_corpora" ]; then echo "${only:-all} $corpora" > "$work/subset"; fi
       tool -m arbace.llvm.check run-args "$work/modules.tsv" > "$work/args.tsv" || exit 1
       export LLVMI_ARGS=$work/args.tsv

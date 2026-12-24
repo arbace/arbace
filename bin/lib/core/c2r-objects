@@ -40,9 +40,9 @@ c2r_shim_used() {
   nm -u "$1" | awk 'FILENAME == "-" { used[$2] = 1; next } /^\/\* c2r-entry / { skip = !($3 in used) } /^\/\* c2r-aliases / { skip = 0 } !skip' - "$2"
 }
 
-# c2r_weak_bodies: a list of globals without the symbol a weak function NAME's body has, __c2r_weak_NAME (SPEC §15.3), where NAME is
+# c2r_weak_bodies: a list of globals without the symbol a weak function NAME's body has, NAME.c2r_weak (SPEC §15.3), where NAME is
 # there and weak
-c2r_weak_bodies() { awk '{ l[NR] = $0; if ($1 == "W") w["__c2r_weak_" $2] = 1 } END { for (i = 1; i <= NR; i++) { split(l[i], f, " "); if (!(f[2] in w)) print l[i] } }'; }
+c2r_weak_bodies() { awk '{ l[NR] = $0; if ($1 == "W") w[$2 ".c2r_weak"] = 1 } END { for (i = 1; i <= NR; i++) { split(l[i], f, " "); if (!(f[2] in w)) print l[i] } }'; }
 
 # c2r_refused ID: the WORDS of a fixture's line `/* c2r-refused: WORDS */`: c2r refuses the unit by a reason holding them; each of its
 # mutants then prints it and is refused for what it does
@@ -50,7 +50,7 @@ c2r_refused() { sed -n 's|^ */\* c2r-refused: \(.*\) \*/$|\1|p' "$root/test/core
 
 # c2r_object_judge D ID: D/ID.rs judged against the C's object: one line, status 0 when it passes
 c2r_object_judge() {
-  local d=$1 id=$2 c=$root/test/core/kernel/object-$2 o=$1/$2.d w ok= links=() st
+  local d=$1 id=$2 c=$root/test/core/kernel/object-$2 o=$1/$2.d w ok= links=() st opt
   w=$(c2r_refused "$id")
   if [ "${d##*/}" = base ] && [ -n "$w" ]; then
     [ ! -f "$d/$id.rs" ] || { echo "printed, not refused by \`$w\`"; return 1; }
@@ -64,14 +64,18 @@ c2r_object_judge() {
   while IFS= read -r w; do grep -qF -- "$w" "$d/$id.rs" || { echo "the text holds no \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-text: \(.*\) \*/$|\1|p' "$c.c")
   while IFS= read -r w; do ! grep -qF -- "$w" "$d/$id.rs" || { echo "the text holds \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-no-text: \(.*\) \*/$|\1|p' "$c.c")
   "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -c "$c.c" -o "$o/c.o" && "$ARBACE_GCC" -std=gnu11 -w -c "$c.main.c" -o "$o/main.o" || { echo "gcc refuses the fixture"; return 1; }
-  (ulimit -v $((16 << 20)); timeout 300 "$ARBACE_RUSTC" --edition 2024 --crate-name "$id" --crate-type lib --emit "obj=$o/rs.o" --target x86_64-alpine-linux-musl -C panic=abort \
-    -C codegen-units=1 -C opt-level=1 -D unsafe_op_in_unsafe_fn "$d/$id.rs") > "$o/rustc.err" 2>&1 || { echo "rustc refuses it: $(grep -m1 '^error' "$o/rustc.err" | cut -c1-160)"; return 1; }
+  # (c-volatile-1222: a text with volatile accesses is built and run at opt-level 2 too, where rustc splits an access by bytes)
+  for opt in 1 $(grep -q '_volatile(' "$d/$id.rs" && echo 2); do
+  # (in $o: rustc writes the whole name of a long type beside its message, NAME.long-type-N.txt, where it stands)
+  (cd "$o" || exit; ulimit -v $((16 << 20)); timeout 300 "$ARBACE_RUSTC" --edition 2024 --crate-name "${id//-/_}" --crate-type lib --emit "obj=$o/rs.o" --target x86_64-alpine-linux-musl -C panic=abort \
+    -C codegen-units=1 -C opt-level=$opt -D unsafe_op_in_unsafe_fn "$d/$id.rs") > "$o/rustc.err" 2>&1 || { echo "rustc refuses it: $(grep -m1 '^error' "$o/rustc.err" | cut -c1-160)"; return 1; }
   links=("$o/rs.o")
   if [ -f "$d/$id.shim.c" ]; then
     c2r_shim_used "$o/rs.o" "$d/$id.shim.c" > "$o/shim.c"
     "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -c "$o/shim.c" -o "$o/shim.o" 2> "$o/shim.err" || { echo "gcc refuses the shim: $(grep -m1 error "$o/shim.err" | cut -c1-160)"; return 1; }
     links+=("$o/shim.o"); fi
   ld -r -o "$o/unit.o" "${links[@]}" 2> "$o/ld.err" || { echo "ld -r: $(head -1 "$o/ld.err" | cut -c1-160)"; return 1; }
+  [ -n "$(c2r_object_globals "$o/c.o")" ] || { echo "nm names no global of the C's object: nothing compared"; return 1; }
   w=$(diff <(c2r_object_globals "$o/c.o") <(c2r_object_globals "$o/unit.o" | c2r_weak_bodies) | grep '^[<>]' | paste -sd' ' -)
   [ -z "$w" ] || { echo "the symbols differ (< the C's, > the Rust's): $w"; return 1; }
   while read -r w; do ! nm -u "$o/unit.o" | grep -qw -- "$w" || { echo "the Rust's object leaves $w undefined"; return 1; }; done < <(sed -n 's|^ */\* c2r-no-undef: \(.*\) \*/$|\1|p' "$c.c")
@@ -80,8 +84,9 @@ c2r_object_judge() {
   timeout 20 "$o/c.exe" > "$o/c.out" 2>&1; st=$?; echo "status $st" >> "$o/c.out"
   grep -qx 'status 0' "$o/c.out" || { echo "the C itself fails: $(tail -1 "$o/c.out")"; return 1; }
   timeout 20 "$o/rs.exe" > "$o/rs.out" 2>&1; st=$?; echo "status $st" >> "$o/rs.out"
-  cmp -s "$o/c.out" "$o/rs.out" || { echo "the runs differ: $(diff "$o/c.out" "$o/rs.out" | grep '^[<>]' | head -2 | cut -c1-80 | paste -sd' ' -)"; return 1; }
-  echo "equal: $(c2r_object_globals "$o/c.o" | wc -l) global symbols, $(wc -c < "$o/c.out") bytes of output"
+  cmp -s "$o/c.out" "$o/rs.out" || { echo "the runs differ at opt-level $opt: $(diff "$o/c.out" "$o/rs.out" | grep '^[<>]' | head -2 | cut -c1-80 | paste -sd' ' -)"; return 1; }
+  done
+  echo "equal$([ "$opt" = 1 ] || echo " at opt-level 1 and $opt"): $(c2r_object_globals "$o/c.o" | wc -l) global symbols, $(wc -c < "$o/c.out") bytes of output"
 }
 
 run_c2r_objects_judge() {

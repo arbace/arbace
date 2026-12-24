@@ -1,0 +1,150 @@
+(ns arbace.kernel.flatstore
+  "arbace.kernel.flatc through a store (doc/core/SPEC.md §39.4): the stage `flatc`, a flat unit's code command or initializer to the Go text of
+  its declarations. What the compiler reads of a command (measured, §39.4): the command but its locations and ids; whether the
+  program's loops count against the preemption budget (flatc/*watch*); of each
+  static it names whether it is thread-local, of each function whether it has code in the program; the functions' and the
+  statics' indices, which it writes and never looks into; and how many wide constants came before, which it writes too.
+
+  So a command is compiled with a mark for each index (a number of its own, 731055KIIIIIII), and its text is kept with the marks: a
+  program that numbers its statics otherwise (a string more in one function) takes the same entries. The key: the command with
+  its references numbered in the order of their indices, the two facts of each, and the program's one. A text that filled is not the one the real indices give (a
+  function's address, computed), one gofmt pads, and a command holding the marks' digits are kept by the exact indices instead."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.flat :as flat]
+            [arbace.kernel.flatc :as flatc]
+            [arbace.kernel.goprint :as goprint]
+            [arbace.kernel.store :as store]
+            [arbace.kernel.units :as units]
+            [arbace.c.cf2g]
+            [arbace.string :as str]
+            [arbace.walk :as walk])
+  (:import (java.util IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def nss '[arbace.kernel.flatstore arbace.kernel.flatc arbace.kernel.flat])
+(def ^:private context "flatc's dynamic vars that a command's compilation binds or that the parts hold."
+  (into '#{arbace.kernel.flat/*bodies* arbace.kernel.flat/*body-macros*}
+        (map #(symbol "arbace.kernel.flatc" (str %))) '[*vals* *pkg* *fn* *scope* *jumps* *lret* *in-sj* *resolved* *through* *watch*]))
+
+(defn open "The stage's store, or nil." [& [opts]]
+  (when-let [st (store/open "flatc" (merge {:nss nss :known context} opts))]
+    (when-not (and (identical? flat/*bodies* flat/bodies) (identical? flat/*body-macros* flat/body-macros))
+      (throw (ex-info "flatc's store: the bodies are a control's, not the table's: no store" {})))
+    st))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; marks: K 0 a function's index, 1 a static's, 2 a wide constant's, 3 the initializer's own
+
+(def ^:private digits "731055")
+(defn- mark ^long [^long kind ^long i] (+ 73105500000000 (* 10000000 kind) i))
+(def ^:private mark-re #"(?<![0-9])731055([0-3])([0-9]{7})(?![0-9])")
+(def ^:private kinds {:f 0 :s 1})
+
+(defn- numbered
+  "The command op's text for the key, each reference (units/ref-attrs) its kind and its rank among the op's in the order of the indices: [TEXT
+  REFS ORDERED?], REFS [[KIND INDEX] ...], ORDERED? whether the ranks are in that order (store/in-order?)."
+  [op]
+  (let [refs (for [[_ o] (k/all-ops [op]) [kk kind] (get units/ref-attrs (k/op-name o)) :let [v (get (:attrs (k/op-opts o)) kk)] :when (integer? v)] [kind (long v)])
+        by-kind (mapv (fn [kd] [kd (store/ranked 0 (keep (fn [[k v]] (when (= k kd) v)) refs))]) [:f :s])
+        refs (vec (mapcat (fn [[kd m]] (map (fn [[v]] [kd v]) (sort-by val m))) by-kind))
+        rank (into {} (map-indexed (fn [i r] [r i])) refs)
+        t (store/unit-text op (fn [nm as]
+                                (reduce (fn [a [kk kind]] (let [v (get a kk)] (if-let [i (when (integer? v) (rank [kind (long v)]))] (assoc a kk (list 'ref kind i)) a)))
+                                        as (get units/ref-attrs nm))))]
+    [t refs (every? store/in-order? (map second by-kind))]))
+
+(defn- with-refs
+  "op with each reference's index what (f KIND INDEX) gives."
+  [op f]
+  (letfn [(o [x] (apply list (concat (take 4 x)
+                                     (mapcat (fn [[kk v]]
+                                               [kk (case kk
+                                                     :attrs (reduce (fn [a [ak kind]] (let [v (get a ak)] (if (integer? v) (assoc a ak (f kind (long v))) a)))
+                                                                    v (get units/ref-attrs (k/op-name x)))
+                                                     :regions (mapv (fn [r] (apply list (first r) (map b (rest r)))) v)
+                                                     v)])
+                                             (k/op-pairs x)))))
+          (b [x] (let [os (k/block-ops x)] (apply list (concat (take (- (count x) (count os)) x) (map o os)))))]
+    (o op)))
+
+(defn- marked "op with each reference its mark: at {[KIND INDEX] PLACE}." [op at] (with-refs op (fn [kind v] (mark (kinds kind) (at [kind v])))))
+
+(def ^:dynamic *mutant* "A control's: a fact left out of the key (:facts), the exact indices (:indices), the marked text kept whatever it is (:guards)." nil)
+
+(defn- compiled
+  "A command compiled in a package's state of its own, tls and coded the indices (or marks) thread-local and with code: {:go TEXT :w wtypes :wc
+  wconsts}, its wide constants named by their marks."
+  [op n tls coded]
+  (binding [flatc/*pkg* (atom {:wtypes (sorted-map) :wconsts [] :tls tls :compiled coded})]
+    (let [ds (if (= 'core.code (k/op-name op)) (#'flatc/code-fn op) [(#'flatc/init-fn n op)])
+          {:keys [wtypes wconsts]} @flatc/*pkg*
+          own (into {} (map-indexed (fn [i [sym]] [sym (symbol (str "WC" (mark 2 i)))]) wconsts))
+          ds (if (seq own) (walk/postwalk (fn [x] (if (symbol? x) (get own x x) x)) ds) ds)
+          ts (mapv goprint/alone ds)]
+      {:go (when (every? some? ts) (str/join "\n" ts)) :w (vec wtypes) :wc (mapv (fn [[_ t text]] [t text]) wconsts)})))
+
+(defn- padded? "Whether a text has two spaces together outside a line's head: gofmt's padding, as wide as what it stands beside." [t]
+  (boolean (re-find #"[^ \n] {2,}" t)))
+
+(defn- filled "A text's marks but the wide constants' the indices of refs, and n the initializer's." [go refs n]
+  (str/replace go mark-re (fn [[m kd i]] (case kd ("0" "1") (str (second (nth refs (Long/parseLong i)))) "3" (str n) m))))
+
+(defn- of-command
+  "Command op (code command n, or initializer n) as {:go TEXT :w :wc}, its text with holes filled for this program but the wide constants'. A
+  command made is compiled by its own indices too: its marked text is kept only when, filled, it is that text, so that what flatc makes of
+  an index (a function's address is computed from it) is never taken for the index."
+  [st prog tls coded op n]
+  (let [code? (= 'core.code (k/op-name op))
+        [t refs ordered?] (numbered op)
+        at (into {} (map-indexed (fn [i r] [r i]) refs))
+        nm [prog (if code? :code :init) n]
+        facts (mapv (fn [[kind v]] [kind (contains? (if (= kind :f) coded tls) v)]) refs)
+        parts [["unit" t] ["facts" (if (= *mutant* :facts) "" (store/text [flatc/*watch* facts]))]]
+        real (delay (let [r (compiled op n tls coded)]
+                      (when (nil? (:go r)) (throw (ex-info (str "flatc's store: " (pr-str nm) ": a declaration printed with its file") {})))
+                      r))
+        v (if (or (str/includes? t digits) (not ordered?))
+            {:exact "the command holds the marks' digits, or its ranks are out of order"}
+            (store/through st nm parts
+              (fn []
+                @real ; what the compiler refuses is refused by the program's own indices
+                (let [on (fn [kind s] (into #{} (keep-indexed (fn [i [kd v]] (when (and (= kd kind) (contains? s v)) (mark (kinds kd) i)))) refs))
+                      x (compiled (marked op at) (mark 3 0) (on :s tls) (on :f coded))
+                      why (when-not (= *mutant* :guards)
+                            (cond (nil? (:go x)) "a declaration printed with its file"
+                                  (padded? (:go x)) "a text gofmt pads"
+                                  (not= (update x :go filled refs n) @real) "an index looked into"))]
+                  (if why {:exact why} x)))))
+        v (if (contains? v :exact)
+            (store/through st (conj nm :exact) (conj parts ["indices" (if (= *mutant* :indices) "" (store/text [n refs]))]) (fn [] @real))
+            v)]
+    (assoc v :fill (fn [^long base]
+                     (str/replace (filled (:go v) refs n) mark-re (fn [[_ _ i]] (str (+ base (Long/parseLong i)))))))))
+
+(defn compile-text
+  "The Go text of (flatc/compile-unit u pkg path), its commands through the store st, the other declarations through ps (goprint's): [TEXT INFO]."
+  [st ps u pkg path]
+  (let [ops (:forms u)
+        prog (str (:nodes (:source (:header u))) "/" path)
+        long-of (fn [x] (if (instance? Long x) x (.longValue (biginteger x))))
+        as #(:attrs (k/op-opts %))
+        tls (into #{} (comp (filter #(= 'flat.static (k/op-name %))) (filter #(= 2 (long-of (:ro (as %))))) (map #(long-of (:static (as %))))) ops)
+        coded (into #{} (comp (filter #(= 'core.code (k/op-name %))) (map #(long-of (:fn (as %))))) ops)
+        ninit (volatile! -1)
+        work (vec (keep (fn [o] (case (k/op-name o) core.code [o (long-of (:fn (as o)))] unit.init [o (vswap! ninit inc)] nil)) ops))
+        by (IdentityHashMap.)
+        vs (binding [flatc/*resolved* (atom {}) flatc/*watch* (flatc/unit-watch? ops)] (k/side-by-side (fn [[o n]] (of-command st prog tls coded o n)) work))]
+    (doseq [[[o] v] (map vector work vs)] (.put by o v))
+    (let [[forms info] (binding [flatc/*through* (fn [o n]
+                                                (let [v (.get by o) base (count (:wconsts @flatc/*pkg*))]
+                                                  (doseq [[i [t text]] (map-indexed vector (:wc v))] (#'flatc/wconst! t text))
+                                                  (swap! flatc/*pkg* update :wtypes into (:w v))
+                                                  [(goprint/made n ((:fill v) base))]))]
+                         (flatc/compile-unit u pkg path))]
+      [(goprint/go-text ps forms) info])))
+
+(defn driver "flatc's compile through the store the environment names: (fn [U PKG PATH]) compile-text's value, its report on stderr; nil without one." []
+  (when (store/env-dir)
+    (let [st (open) ps (goprint/open)]
+      (fn [u pkg path] (let [r (compile-text st ps u pkg path)] (store/report! st ps) r)))))

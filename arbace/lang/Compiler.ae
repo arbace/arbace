@@ -592,12 +592,17 @@
             (when-not (instance? AssignableExpr target)
               (throw (IllegalArgumentException. "Invalid assignment target")))
             ;; set! of a local of the method (not a mutable deftype field, not a captured local):
-            ;; a mutable local of the Java forms (doc/classes/SPEC.md §5.3)
+            ;; a mutable local of the Java forms (doc/classes/SPEC.md §5.3). A captured local, a
+            ;; deftype's field among them, that is not mutable is refused here, at the analysis, as
+            ;; the JVM's compiler refuses it (ObjExpr.emitAssignLocal: "Cannot assign to non-mutable"):
+            ;; a field's set! was stored before (leftovers-1222 row 13; review-clj-class-1222's F4)
             (when (and (instance? LocalBindingExpr target) (some? (.deref METHOD)))
               (let [lb (.-b (cast LocalBindingExpr target))
                     objx (.-objx (cast ObjMethod (.deref METHOD)))]
-                (when-not (or (.isMutable objx lb) (RT/booleanCast (RT/contains (.-closes objx) lb)))
-                  (throw (ClassFormsExpr$Signal. "set! of a local")))))
+                (when-not (.isMutable objx lb)
+                  (if (RT/booleanCast (RT/contains (.-closes objx) lb))
+                    (throw (IllegalArgumentException. (java-str "Cannot assign to non-mutable: " (.-name lb))))
+                    (throw (ClassFormsExpr$Signal. "set! of a local"))))))
             (AssignExpr. (cast AssignableExpr target)
                          (arbace.lang.Compiler/analyze C/EXPRESSION (RT/third form)))))))
 
@@ -6698,6 +6703,17 @@
                   (if (== (.-jump f) 0) (recur (unchecked-inc-int i) (.-next c)) nil))
                 vs))))
 
+      ;; a call on nil: its arguments (the cells') evaluated for what they do, then the null receiver found (JLS 15.12.4.4: the
+      ;; receiver, the arguments, then the null check); returns only when an argument jumped (f's jump set). at: the call's node
+      (method ^:public ^:static nullCall ^void [^Cell c0 ^Frame f ^Node at]
+        (loop [^Cell c c0]
+          (when (some? c)
+            (.exec (.-n c) f)
+            (when (not (== (.-jump f) 0)) (return))
+            (recur (.-next c))))
+        (.at at f)
+        (throw (NullPointerException.)))
+
       ;; queue 613: a typed argument (Host.call1-3) boxed as Rt/boxed boxes it
       (method ^:public ^:static arg [^char t ^long j ^double d a]
         (switch (Rt/kind t)
@@ -8325,6 +8341,8 @@
       (field ^:public ^int clinitP)
       (field ^:volatile ^int state)
       (field ^Thread initThread)
+      ;; what a failed initialization left for every later use (failureError, couldNot)
+      (field ^Throwable initError)
       ;; a Clojure fn's class (arbace.lang.AFunction, RestFn): its objects are FnObj
       (field ^:public ^boolean fnClass)
       ;; a record class (Class.isRecord; JCS167)
@@ -8410,10 +8428,10 @@
           (cond
             (== state 2) (return)
             (and (== state 1) (identical? initThread (Thread/currentThread))) (return)
-            (== state 3) (throw (NoClassDefFoundError. (java-str "Could not initialize class " name))))
+            (== state 3) (throw (.couldNot this)))
           (while (== state 1) (.wait this))
           (when (== state 2) (return))
-          (when (== state 3) (throw (NoClassDefFoundError. (java-str "Could not initialize class " name))))
+          (when (== state 3) (throw (.couldNot this)))
           (set! state 1)
           (set! initThread (Thread/currentThread)))
         (try
@@ -8424,12 +8442,32 @@
             (set! state 2)
             (.notifyAll this))
           (catch Throwable e
-            (locking this
-              (set! state 3)
-              (.notifyAll this))
+            (let [r (Klass/failureError e)]
+              (locking this
+                (set! initError r)
+                (set! state 3)
+                (.notifyAll this)))
             (if (instance? Error e)
                 (throw e)
                 (throw (ExceptionInInitializerError. e))))))
+
+      ;; the error a failed initialization leaves for every later use, as HotSpot keeps it (jdk26u baf63fbe4's
+      ;; InstanceKlass::add_initialization_error and java_lang_Throwable::create_initialization_error, read for the behavior,
+      ;; no code copied; class-diff-1223's fault 2, doc/core/SPEC.md §52): an ExceptionInInitializerError of the message
+      ;; Exception C: M [in thread "T"] (C the failure's class, ": M" when it has a message M, T the thread), the failure's stack
+      ;; trace its own; the superclass's failure leaves one in the class as much
+      (method ^:private ^:static failureError ^Throwable [^Throwable e]
+        (let [m (.getMessage e)
+              r (ExceptionInInitializerError. (java-str "Exception " (.getName (.getClass e)) (if (some? m) (java-str ": " m) "")
+                                                        " [in thread \"" (.getName (Thread/currentThread)) "\"]"))]
+          (try (.setStackTrace r (.getStackTrace e)) (catch Throwable _ nil))
+          r))
+
+      ;; a later use of a class whose initialization failed: NoClassDefFoundError, the error the failure left its cause
+      (method ^:private couldNot ^Throwable [this]
+        (let [e (NoClassDefFoundError. (java-str "Could not initialize class " name))]
+          (when (some? initError) (.initCause e initError))
+          e))
 
       ;; the static initializer's run, a frame entered from outside the interpreter (jrt finds
       ;; it by this method's Go frame: queue 416)
@@ -8710,11 +8748,16 @@
         (let [o (if (some? target) (.eval target f) nil)]
           (when (not (== (.-jump f) 0)) (return nil))
           (.at this f)
-          (when (and (some? target) (nil? o)) (throw (NullPointerException.)))
-          (when (.-isStatic m) (.init (.-k m)))
+          (when (and (some? target) (nil? o)) (Rt/nullCall argc f this) (return nil))
           (let [g (.frame m f)]
             (when (>= (.-self m) 0) (aset (.-r g) (.-self m) o))
-            (if (Rt/argsC m argc f g) (do (.at this f) g) nil))))
+            (if (Rt/argsC m argc f g)
+                (do
+                  (.at this f)
+                  ;; a static method's class is initialized after the arguments (JLS 12.4.1, invokestatic)
+                  (when (.-isStatic m) (.init (.-k m)))
+                  g)
+                nil))))
       (method ^:public eval [this ^Frame f]
         (let [g (.call this f)] (if (some? g) (.run m g) nil)))
       (method ^:public evalJ ^long [this ^Frame f]
@@ -8895,7 +8938,7 @@
         (let [o (if (>= tslot 0) (aget (.-r f) tslot) (.eval target f))]
           (when (not (== (.-jump f) 0)) (return nil))
           (.at this f)
-          (when (nil? o) (throw (NullPointerException.)))
+          (when (nil? o) (Rt/nullCall argc f this) (return nil))
           (when world
             (let [v (Rt/callWorld host rm o ax f this)]
               (return (if (== (.-jump f) 0) (.rawL host v) nil))))
@@ -8912,7 +8955,7 @@
         (let [o (if (>= tslot 0) (aget (.-r f) tslot) (.eval target f))]
           (when (not (== (.-jump f) 0)) (return 0))
           (.at this f)
-          (when (nil? o) (throw (NullPointerException.)))
+          (when (nil? o) (Rt/nullCall argc f this) (return 0))
           (if (== (.-fk ax) \J)
               (Rt/planJ rm o ax f this)
               (Rt/callWorldJ host rm o ax f this))))
@@ -8920,7 +8963,7 @@
         (let [o (if (>= tslot 0) (aget (.-r f) tslot) (.eval target f))]
           (when (not (== (.-jump f) 0)) (return 0))
           (.at this f)
-          (when (nil? o) (throw (NullPointerException.)))
+          (when (nil? o) (Rt/nullCall argc f this) (return 0))
           (let [m (.lookup this o)]
             (if (and (some? m) (== (Rt/kind (.-ret m)) \J))
                 (let [g (.enter this m o f)]
@@ -8940,7 +8983,7 @@
         (let [o (if (>= tslot 0) (aget (.-r f) tslot) (.eval target f))]
           (when (not (== (.-jump f) 0)) (return 0.0))
           (.at this f)
-          (when (nil? o) (throw (NullPointerException.)))
+          (when (nil? o) (Rt/nullCall argc f this) (return 0.0))
           (if (== (.-fk ax) \D)
               (Rt/planD rm o ax f this)
               (Rt/callWorldD host rm o ax f this))))
@@ -8948,7 +8991,7 @@
         (let [o (if (>= tslot 0) (aget (.-r f) tslot) (.eval target f))]
           (when (not (== (.-jump f) 0)) (return 0.0))
           (.at this f)
-          (when (nil? o) (throw (NullPointerException.)))
+          (when (nil? o) (Rt/nullCall argc f this) (return 0.0))
           (let [m (.lookup this o)]
             (if (and (some? m) (== (Rt/kind (.-ret m)) \D))
                 (let [g (.enter this m o f)]
@@ -8991,7 +9034,7 @@
         (let [o (if (some? target) (.eval target f) nil)]
           (when (not (== (.-jump f) 0)) (return nil))
           (.at this f)
-          (when (and (some? target) (nil? o)) (throw (NullPointerException.)))
+          (when (and (some? target) (nil? o)) (Rt/nullCall (.-c0 ax) f this))
           o))
       ;; the call's result in the host's convention (Rt/callWorld, queue 613), nil when it jumped
       (method ^:public world [this ^Frame f]
@@ -9238,12 +9281,12 @@
         (set! (.-i this) i)
         (set! (.-v this) v))
       (method ^:public eval [this ^Frame f]
-        (.init k)
         (let [x (switch (Rt/kind (.-t this))
                   \J (Rt/box (.-t this) (.evalJ v f))
                   \D (Rt/boxD (.-t this) (.evalD v f))
                   (.eval v f))]
-          (when (== (.-jump f) 0) (aset (.-statics k) i x))
+          ;; the class is initialized after the value (JLS 12.4.1, putstatic)
+          (when (== (.-jump f) 0) (.init k) (aset (.-statics k) i x))
           x)))
 
     ;; fields of other classes, by reflection (target nil: static)
@@ -9260,15 +9303,19 @@
       (method ^:public eval [this ^Frame f]
         (let [o (if (some? target) (.eval target f) nil)]
           (when (not (== (.-jump f) 0)) (return nil))
-          (when (and (some? target) (nil? o)) (throw (NullPointerException.)))
           (if (some? v)
               (let [x (switch (Rt/kind (.-t this))
                         \J (Rt/box (.-t this) (.evalJ v f))
                         \D (Rt/boxD (.-t this) (.evalD v f))
                         (.eval v f))]
-                (when (== (.-jump f) 0) (.set fd o x))
+                (when (== (.-jump f) 0)
+                  ;; a null object is found after the value (JLS 15.26.1)
+                  (when (and (some? target) (nil? o)) (throw (NullPointerException.)))
+                  (.set fd o x))
                 x)
-              (.get fd o)))))
+              (do
+                (when (and (some? target) (nil? o)) (throw (NullPointerException.)))
+                (.get fd o))))))
 
     ;; a volatile field of an interpreted class (JCS127): an object's (target, index i) or a
     ;; static one (k, i; target nil), read, or written with v when v is set, through Rt's
@@ -9289,8 +9336,8 @@
       (method ^:public eval [this ^Frame f]
         (let [o (if (some? target) (.eval target f) nil)]
           (when (not (== (.-jump f) 0)) (return nil))
-          ;; a static field's class initialized first, as GetStatic and SetStatic do
-          (when (nil? target) (.init k))
+          ;; a static field's class initialized as GetStatic and SetStatic do: before a read, after a written value
+          (when (and (nil? target) (nil? v)) (.init k))
           (if (some? v)
               (let [x (switch (Rt/kind (.-t this))
                         \J (Rt/box (.-t this) (.evalJ v f))
@@ -9300,7 +9347,7 @@
                 (when (and (some? target) (nil? o)) (throw (NullPointerException.)))
                 (if (some? target)
                     (Rt/vsetField o i x)
-                    (Rt/vsetStatic (.-statics k) i x))
+                    (do (.init k) (Rt/vsetStatic (.-statics k) i x)))
                 x)
               (do
                 (when (and (some? target) (nil? o)) (throw (NullPointerException.)))
@@ -9373,7 +9420,10 @@
         (set! (.-i this) i))
       (method ^:public array [this ^Frame f]
         (let [x (.eval a f)]
-          (when (and (nil? x) (== (.-jump f) 0)) (throw (NullPointerException.)))
+          ;; a null array is found after the index is evaluated (JLS 15.10.4)
+          (when (and (nil? x) (== (.-jump f) 0))
+            (.exec i f)
+            (when (== (.-jump f) 0) (throw (NullPointerException.))))
           x))
       (method ^:public evalJ ^long [this ^Frame f]
         (let [x (.array this f)]
@@ -9897,9 +9947,9 @@
                                                (RecordOp/hash (aget types i) (.field Rt/HOST o (aget fields i)))))
                     (recur (unchecked-inc-int i))))
                 (Integer/valueOf h))
-            (let [sb (StringBuilder.)
-                  nm (.-name k)]
-              (.append sb (.substring nm (unchecked-inc-int (Math/max (.lastIndexOf nm ".") (.lastIndexOf nm "$")))))
+            (let [sb (StringBuilder.)]
+              ;; the names' last: the class's simple name (interp.ae's record-op-node)
+              (.append sb (aget names (alength fields)))
               (.append sb "[")
               (loop [^int i 0]
                 (when (< i (alength fields))

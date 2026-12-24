@@ -1,0 +1,150 @@
+#!/bin/bash
+# Places two worlds share under Go's memory model (doc/core/SPEC.md §20.7.1; D4's CRS11 (a)): the program test/core/bound/shared
+# (shared.core the declarations, shared.c the flat world, shared.go the Go world; escape.c what the check refuses), C's one thread and Go's goroutine at once.
+#   check         shared.c and escape.c built again by ci's builder, the Go world's forms print shared.go; arbace.kernel.shared:
+#                 each access of both worlds as its place is declared, the classes' counts classes.edn's, the static controls refused
+#   run [N]       the pair as core programs: the flat unit on CR3's evaluator, the Go unit on corego (every function: none left to
+#                 goi), the litmus tests N times each (default 5000), stdout shared.expect's: only allowed outcomes, the sides met in
+#                 every test; then the adds with a read-modify-write made a load and a store: updates lost, in each
+#   ref [N]       the same shared.go compiled by TamaGo's go, over the same flat unit and runtime (default 200000), then the controls:
+#                 Go's y = 1 a plain store (store buffering's 0 0 seen on amd64), and the runtime's (CORE_SHARED_CONTROL): lost
+#                 updates, a store of 8, a wait whose value is read before its lock (a lost wake); one processor (no test's
+#                 sides meet)
+#   gen           shared.nodes, the Go world's forms (bin/repr-go read) and go.core written again
+# Its files are under .tmp/core-bound/shared (the row .tmp/core-bound of test/gate/caches.edn).
+# Usage: bin/core-kernel shared [check | run [N] | ref [N] | gen]   (default check)
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+d=$root/test/core/bound/shared; out=$root/.tmp/core-bound/shared; mod=$out/go
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+mkdir -p "$out"; exec 9>"$out/lock"; flock 9
+unset CORE_SHARED_CONTROL
+quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing'; return 0; }
+fails=0
+ok() { echo "   ok   $1"; }
+fail() { echo "   FAIL $1"; fails=$((fails + 1)); }
+
+nodes() { (cd "$d" && CI_NO_MUSL=1 "$root/bin/ci" nodes "$1.c" -o "$2") > "$out/nodes.log" 2>&1 || { cat "$out/nodes.log" >&2; return 1; }; }
+lowered() { arbace_tool -m arbace.kernel.shared lower "$root" "$out/c.core" > "$out/lower.log" 2>&1 || { quiet < "$out/lower.log" >&2; return 1; }; }
+
+# the module the Go side builds in: the runtime's packages printed, each kept while its forms are the same
+module() {
+  local p k
+  mkdir -p "$mod"
+  printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+  for p in crt ci emu x86i cix86 a64i coreread coreflat coreshared; do
+    k=$(cd "$root" && find "go/arbace/$p.ae" "go/arbace/$p" bin/repr-go arbace/repr/go.ae arbace/repr/go -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum)
+    [ -f "$out/print-$p.key" ] && [ "$(cat "$out/print-$p.key")" = "$k" ] && continue
+    rm -rf "${mod:?}/${p:?}"; rm -f "${out:?}/print-${p:?}.key"; mkdir -p "$mod/$p"
+    "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/$p.ae" "$mod/$p" > "$out/print-$p.log" 2>&1 \
+      || { cat "$out/print-$p.log" >&2; return 1; }
+    printf '%s\n' "$k" > "$out/print-$p.key"
+  done
+}
+build() { # build DIR OUT
+  (cd "$mod" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 "$goroot/bin/go" build -p 2 -trimpath -o "$2" "./$1")
+}
+
+check() {
+  local st n
+  for n in shared escape; do
+    if nodes $n "$out/$n.nodes"; then
+      if cmp -s "$out/$n.nodes" "$d/$n.nodes"; then ok "$n.nodes: $n.c by ci's builder"; else fail "$n.nodes is not $n.c's (bin/core-kernel shared gen)"; fi
+    else fail "$n.c does not build"; fi
+  done
+  rm -rf "${out:?}/back"
+  if "$root/bin/repr-go" print "$d/forms/go/arbace/shared.ae" "$out/back" > "$out/back.log" 2>&1 && cmp -s "$out/back/shared.go" "$d/shared.go"; then
+    ok "forms: shared.go's text, byte for byte"
+  else fail "forms do not print shared.go (bin/core-kernel shared gen)"; fi
+  arbace_tool -m arbace.kernel.shared check "$root" > "$out/check.log" 2>&1; st=$?
+  quiet < "$out/check.log"
+  [ $st = 0 ] || fails=$((fails + 1))
+}
+
+# the pair on the two evaluators: a forms root with the program's package and the runtime's; goi takes a hand-written package without
+# the converter's annotations only when its package form does not claim them (:positions, :init-order), so the copies do not
+run() {
+  local n=${1:-5000} r=$out/root p st
+  lowered || { fail "the flat unit does not lower"; return; }
+  rm -rf "${out:?}/root"; mkdir -p "$r/go/arbace"
+  ln -s "$d/forms/go/arbace/shared.ae" "$d/forms/go/arbace/shared" "$r/go/arbace/"
+  for p in emu x86i a64i coreread coreflat coreshared; do
+    ln -s "$root/go/arbace/$p" "$r/go/arbace/$p"
+    awk '/^ *:init-order \[/ { skip = 1 }
+         skip { deep += gsub(/\[/, "[") - gsub(/\]/, "]"); if (deep > 0) next; skip = 0; sub(/^.*\]/, "") }
+         { sub(/ *:positions :lines/, ""); if ($0 != "") print }' "$root/go/arbace/$p.ae" > "$r/go/arbace/$p.ae"
+  done
+  core() { # core LIMIT ARGS...: the pair, its output run.out and run.err; ci and crt from the checkout, interpreted: stage 0's
+    # compiled ones may lack what coreshared calls. The limit ends a run whose sides wait for each other
+    local limit=$1; shift
+    ARBACE_PATH=$root ARBACE_GOI_FROM_SOURCE=arbace/ci,arbace/crt CORE_GO_LOG=$out/core.log root=$root \
+      timeout -k 5 "$limit" bash -c '. "$root/bin/lib/tools.bash"; arbace_tool "$@"' shared \
+      -m arbace.kernel.corego "$r" go.arbace.shared "$d/go.core" "$out/c.core" "$@" < /dev/null > "$out/run.out" 2> "$out/run.err"
+  }
+  rm -f "${out:?}/core.log"
+  core $((600 + n / 20)) "$n"; st=$?
+  quiet < "$out/run.err" | grep '^together\|met in\|between\|torn\|FORBIDDEN'
+  if [ $st = 0 ] && cmp -s "$out/run.out" "$d/shared.expect"; then ok "run: $n rounds of each test on the two evaluators, only allowed outcomes, the sides met in each"
+  else fail "run: status $st"; diff "$d/shared.expect" "$out/run.out"; quiet < "$out/run.err" | tail -3; fi
+  if [ -s "$out/core.log" ] && ! grep -q '^goi' "$out/core.log"; then ok "run: $(grep -c '^core' "$out/core.log") functions and declarations on the core's evaluator, none on goi's own"
+  else fail "run: functions left to goi: $(grep '^goi' "$out/core.log" 2>&1 | head -3)"; fi
+  export CORE_SHARED_CONTROL=lost-update; core $((600 + n / 20)) "$n" add; st=$?; unset CORE_SHARED_CONTROL
+  if [ $st = 1 ] && [ "$(grep -c ': updates lost$' "$out/run.out")" = 3 ]; then ok "run: control lost-update: updates lost in the three adds, $n rounds"
+  else fail "run: control lost-update: status $st: $(paste -sd';' "$out/run.out")"; fi
+}
+
+ref() {
+  local n=${1:-200000} st
+  lowered || { fail "the flat unit does not lower"; return; }
+  module || { fail "the runtime does not print"; return; }
+  rm -rf "${mod:?}/shared" "${mod:?}/plaingo"; mkdir -p "$mod/shared" "$mod/plaingo"; cp "$d/shared.go" "$mod/shared/"
+  sed 's/^\(\t*\)atomic\.StoreInt32(y, 1)$/\1*y = 1/' "$d/shared.go" > "$mod/plaingo/shared.go"
+  if cmp -s "$d/shared.go" "$mod/plaingo/shared.go"; then fail "control plain-go: nothing to change"; fi
+  build shared "$out/ref" && build plaingo "$out/plaingo" || { fail "the Go side does not build"; return; }
+  timeout 900 "$out/ref" "$out/c.core" "$n" > "$out/ref.out" 2> "$out/ref.err"; st=$?
+  grep '^together\|met in\|between\|torn\|FORBIDDEN' "$out/ref.err"
+  if [ $st = 0 ] && cmp -s "$out/ref.out" "$d/shared.expect"; then ok "ref: $n rounds of each test, compiled, only allowed outcomes, the sides met in each"
+  else fail "ref: status $st"; diff "$d/shared.expect" "$out/ref.out"; tail -3 "$out/ref.err"; fi
+  # a plain store on one side: the outcome sequential consistency forbids, seen
+  timeout 600 "$out/plaingo" "$out/c.core" $((n * 10)) sb > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
+  if [ $st = 1 ] && grep -q '^sb .*: 0 0 0 0: .* FORBIDDEN' "$out/ctl.err"; then ok "control plain-go: $(grep FORBIDDEN "$out/ctl.err" | paste -sd';')"
+  else fail "control plain-go: status $st, no forbidden outcome in $((n * 10)) rounds"; fi
+  ctl() { # ctl CONTROL ROUNDS TEST: a run of ref with the runtime weakened
+    CORE_SHARED_CONTROL=$1 timeout 120 "$out/ref" "$out/c.core" "$2" "$3" > "$out/ctl.out" 2> "$out/ctl.err"
+  }
+  ctl lost-update 5000 add; st=$?
+  if [ $st = 1 ] && [ "$(grep -c ': updates lost$' "$out/ctl.out")" = 3 ]; then ok "control lost-update: updates lost in the three adds, 5000 rounds"
+  else fail "control lost-update: status $st: $(paste -sd';' "$out/ctl.out")"; fi
+  ctl store-8 5000 sb; st=$?
+  if [ $st = 1 ] && [ "$(grep -c ': a forbidden outcome$' "$out/ctl.out")" = 3 ]; then ok "control store-8: a value no write wrote, forbidden in each order"
+  else fail "control store-8: status $st: $(paste -sd';' "$out/ctl.out")"; fi
+  ctl lost-wake 5000 wait; st=$?
+  if [ $st = 2 ] && grep -q 'all goroutines are asleep' "$out/ctl.err"; then ok "control lost-wake: both sides wait for ever"
+  else fail "control lost-wake: status $st"; fi
+  # one processor: every test but its name's verdict fails, the sides never at work at the same time
+  GOMAXPROCS=1 timeout 300 "$out/ref" "$out/c.core" 100 > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
+  if [ $st = 1 ] && [ "$(sed 's/:.*//' "$out/ctl.out")" = "$(sed 's/:.*//' "$d/shared.expect")" ] \
+     && ! grep -v ': the sides did not \(meet\|run at the same time\)$' "$out/ctl.out"; then ok "control one-processor: $(wc -l < "$out/ctl.out") tests, each failed by name, 100 rounds"
+  else fail "control one-processor: status $st"; fi
+}
+
+gen() {
+  nodes shared "$d/shared.nodes" && nodes escape "$d/escape.nodes" && module || return 1
+  rm -rf "${mod:?}/shared" "${out:?}/forms"; mkdir -p "$mod/shared"; cp "$d/shared.go" "$mod/shared/"
+  (cd "$mod" && "$root/bin/repr-go" read --full --goos linux --goarch amd64 --out "$out/forms" ./shared) > "$out/read.log" 2>&1 || { quiet < "$out/read.log" >&2; return 1; }
+  mkdir -p "$d/forms/go/arbace/shared"
+  cp "$out/forms/go/arbace/shared.ae" "$d/forms/go/arbace/shared.ae" && cp "$out/forms/go/arbace/shared/shared.ae" "$d/forms/go/arbace/shared/shared.ae" || return 1
+  arbace_tool -m arbace.kernel.shared go-lower "$root" "$d/go.core" > "$out/golower.log" 2>&1 || { quiet < "$out/golower.log" >&2; return 1; }
+  echo "shared: wrote shared.nodes, forms/ and go.core"
+}
+
+case "${1:-check}" in
+  check) check ;;
+  run) run "${2:-}" ;;
+  ref) ref "${2:-}" ;;
+  gen) gen || fail "gen" ;;
+  *) echo "usage: bin/core-kernel shared [check | run [N] | ref [N] | gen]" >&2; exit 2 ;;
+esac
+[ $fails = 0 ]

@@ -18,477 +18,19 @@
                                    attribute value that changes a translation's meaning (variant-universe), how often it
                                    stands inside a function the raiser made plain (CGO-TSV: bin/core-kernel cgo-sample's
                                    cgo.tsv; LIST its list.tsv), and what never does; CGO_OPS_TABLE=FILE writes the counts
+  -main ptrs ROOT LIST [THREADS]   the pointer parameters of the list's programs (arbace.kernel.cfacts/pointer-params, §15.7.1), one
+                                   that defines main read as the whole program: by shape, by first cause, the borrows forbidden;
+                                   CGO_CENSUS_FNS=FILE a row a parameter: PROGRAM FUNCTION PARAMETER SHAPE-OR-CAUSE BORROW
   CGO_CENSUS_FNS=FILE writes a row per function: PROGRAM FUNCTION RUNG OPERATIONS CAUSES; CGO_CENSUS_EDN=FILE the census as
   a record (record-text; CGO_CENSUS_LISTS the lists it names), bin/core-kernel cgo-census's."
   (:require [arbace.kernel :as k]
             [arbace.kernel.cstruct :as cs]
-            [arbace.c.build :as build]
+            [arbace.kernel.cfacts :as facts :refer [attrs regions results operands oname un producers rec-of callee]]
             [arbace.string :as str]
             [arbace.repr.c.host :as host])
-  (:import (java.util HashMap ArrayList)))
+  (:import (java.util HashMap)))
 
 (set! *warn-on-reflection* true)
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; the unit's shape
-
-(defn- attrs [op] (:attrs (k/op-opts op)))
-(defn- regions [op] (:regions (k/op-opts op)))
-(defn- results [op] (nth op 1))
-(defn- operands [op] (nth op 3))
-(defn- oname ^String [op] (str (k/op-name op)))
-(defn- un "A datum without its (d/meta X M) wrapping." [x] (if (and (seq? x) (= 'd/meta (first x))) (recur (second x)) x))
-(defn- result-type [op] (let [t (:type (k/op-opts op))] (when (seq? t) (first (nth t 2 nil)))))
-(defn- ptr-result? [op] (= cs/ptr-type (result-type op)))
-
-(defn- walk
-  "Every operation under op's regions: [[OP PARENTS BLOCKS] ...] in the text's order, PARENTS the enclosing operations
-  (nearest last, op first), BLOCKS the enclosing blocks' ids (nearest last)."
-  [op]
-  (let [out (ArrayList.)]
-    (letfn [(step [o parents blocks]
-              (doseq [r (regions o) b (rest r) :when (seq? b)
-                      :let [ps (conj parents o) bs (conj blocks (:id (k/block-opts b)))]
-                      x (k/block-ops b) :when (k/op? x)]
-                (.add out [x ps bs])
-                (step x ps bs)))]
-      (step op [] []))
-    (vec out)))
-
-(defn- uses
-  "value -> [[OP OPERAND-INDEX] ...] over the operations ops."
-  ^HashMap [ops]
-  (let [m (HashMap.)]
-    (doseq [[o] ops [i v] (map-indexed vector (operands o))]
-      (.put m v (conj (or (.get m v) []) [o i])))
-    m))
-
-(defn- producers ^HashMap [ops] (let [m (HashMap.)] (doseq [[o] ops r (results o)] (.put m r o)) m))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; types (the checker's maps, SPEC.md §11.8)
-
-(def ^:private wide-kinds #{:int128 :uint128 :ldouble :float64x :float128 :float128x :dec32 :dec64 :dec128 :dec64x})
-(def ^:private int-kinds #{:int :uint :long :ulong :llong :ullong :short :ushort :char :schar :uchar})
-(defn- wide? [t] (let [t (un t)] (boolean (or (wide-kinds (:k t)) (and (#{:bitint :ubitint} (:k t)) (> (long (or (:n t) 0)) 64))))))
-(defn- rec-of [recs t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) (get recs (second r)))))
-(defn- has-union? [recs t]
-  (let [t (un t)]
-    (case (:k t)
-      :union true
-      :struct (boolean (some #(has-union? recs (:t %)) (:members (rec-of recs t))))
-      :array (recur recs (:of t))
-      false)))
-(defn- aggregate? [t] (boolean (#{:struct :union :array} (:k (un t)))))
-
-(defn- volatile-in?
-  "Whether type t, or a type it holds (an element, a member, a pointer's target), is volatile-qualified. Each record is read
-  once: a kernel unit's records point at one another, and the paths through them grow exponentially."
-  [recs t]
-  (loop [todo (list t) seen #{}]
-    (if (empty? todo) false
-        (let [t (un (first todo)) todo (rest todo)]
-          (cond (not (map? t)) (recur todo seen)
-                (contains? (:q t) :volatile) true
-                :else (case (:k t)
-                        :array (recur (cons (:of t) todo) seen)
-                        :ptr (recur (cons (:to t) todo) seen)
-                        (:struct :union) (let [r (:rec t)]
-                                           (if (seen r) (recur todo seen)
-                                               (recur (into todo (map :t (:members (rec-of recs t)))) (conj seen r))))
-                        (recur todo seen)))))))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; where an object's place goes (§14.4's escape rule): :ok when every use reads, writes or selects a member or an element of
-;; it; else the first use that lets its address out
-
-(defn- decay-to-index? [^HashMap us o]
-  (every? (fn [[o2 i2]] (and (= "place.index" (oname o2)) (= 0 i2))) (.get us (first (results o)))))
-
-(defn- place-fate
-  "A place value v's fate under the uses us: :ok, or [:escape CONSUMER] (its address taken, decayed into anything but an
-  index, given to va_start or va_arg, yielded by a region, passed as a place)."
-  [^HashMap us v]
-  (loop [todo [v]]
-    (if (empty? todo)
-      :ok
-      (let [x (peek todo) todo (pop todo)
-            cs (.get us x)
-            bad (first (remove (fn [[o]]
-                                 (case (oname o)
-                                   ("flat.load" "flat.store" "flat.update" "place.init" "place.member" "num.part" "place.ref") true
-                                   "flat.decay" (decay-to-index? us o)
-                                   false))
-                               cs))]
-        (if bad
-          [:escape (let [o (first bad) n (oname o)]
-                     (if (= n "flat.decay")
-                       (str "flat.decay->" (str/join "," (distinct (map (comp oname first) (.get us (first (results o)))))))
-                       n))]
-          (recur (into todo (mapcat (fn [[o]]
-                                      (case (oname o)
-                                        ("place.member" "num.part" "place.ref") (results o)
-                                        "flat.decay" (mapcat (fn [[o2]] (results o2)) (.get us (first (results o))))
-                                        []))
-                                    cs))))))))
-
-(defn- fate-cause [fate]
-  (when (vector? fate)
-    (let [^String c (second fate)]
-      (cond (= c "flat.addr") :address-taken
-            (.startsWith c "flat.decay") :array-decayed
-            (#{"core.va-arg" "core.builtin"} c) :va-list
-            :else :escapes-other))))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; callees and builtins
-
-(defn- callee [op]
-  (let [a (attrs op)]
-    (or (get-in a [:c.sub [0] :entry :name])
-        (get-in a [:c.sub [0] :builtin])
-        (let [h (un (:c.head a))] (when (symbol? h) (name h))))))
-
-(def ^:private setjmp-names #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp" "__builtin_setjmp" "savectx" "getcontext" "vfork"})
-(def ^:private frame-builtins #{"__builtin_apply" "__builtin_apply_args" "__builtin_return"
-                                "__builtin_va_arg_pack" "__builtin_va_arg_pack_len" "__builtin_setjmp" "__builtin_longjmp"})
-;; the frame's builtins a plain function takes (queue 822): alloca as ci's AllocaT below the function's frame (CR4b-Q19 (a)),
-;; a frame's address its base (CR4b-Q18 (a)), both P1 (the C stack, through t); a return address ci's constant 0 (Q18 (a))
-(def ^:private alloca-builtins #{"__builtin_alloca" "alloca" "__builtin_alloca_with_align"})
-(defn- pure-builtin?
-  "A builtin whose meaning is a value's (Go's math/bits, math, a constant): no memory, no frame."
-  [b]
-  (and b (not (frame-builtins b))
-       (not (re-find #"va_|mem|str|alloca|object_size|prefetch|sync|atomic|clear_cache|printf|puts|abort|exit|trap" (str b)))))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; a function's admission
-
-(defn- local-objects
-  "A function's own objects: [[OP KIND TYPE] ...], KIND :param, :local or :static (a block-scope static)."
-  [ops]
-  (vec (for [[o] ops :let [n (oname o) a (attrs o)] :when (#{"place.local" "place.param"} n)]
-         [o (cond (= n "place.param") :param (:static (:m (:c.res a))) :static :else :local) (:c.type a)])))
-
-(defn- ptr-param-shape
-  "A pointer parameter's shape, from the uses of its loaded value: :slice (indexed, or dereferenced and indexed), :out (only
-  dereferenced: written or read through), :struct-ref (only ->), :other (assigned, offset, stored, passed on, converted,
-  compared), :unused."
-  [^HashMap us p]
-  (let [refs (map first (.get us (first (results p))))
-        assigned (some (fn [r] (some (fn [[o i]] (and (#{"flat.store" "flat.update"} (oname o)) (= 0 i))) (.get us (first (results r))))) refs)
-        vals (for [r refs [o _] (.get us (first (results r))) :when (= "flat.load" (oname o))] (first (results o)))
-        cons (for [v vals [o i] (.get us v)] [(oname o) i])]
-    (cond
-      assigned :other
-      (empty? cons) :unused
-      (every? (fn [[n]] (= n "place.arrow")) cons) :struct-ref
-      (every? (fn [[n]] (= n "flat.deref")) cons) :out
-      (every? (fn [[n i]] (or (= n "flat.deref") (and (= n "place.index") (= 0 i)))) cons) :slice
-      :else :other)))
-
-(defn- c-blocks
-  "The C blocks enclosing an operation, from its walk's PARENTS and BLOCKS: a let scope's block (cstruct's scf.scope of :c.head
-  let, a declaration after statements) continues the block it stands in, so it is no C block of its own."
-  [ps bs]
-  (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))] b)))
-
-(defn- openable?
-  "Whether the raiser's flatten-into-blocks opens block operation p for a label in it: an if, a scope, a loop (CR4b-Q21 (a))
-  unless its init declares (a Go for's own variable)."
-  [p]
-  (or (#{"scf.if" "scf.scope"} (oname p))
-      (and (= "scf.for" (oname p))
-           (not (some (fn [b] (and (seq? b) (some #(and (k/op? %) (= "place.local" (oname %))) (k/block-ops b))))
-                      (rest (first (regions p))))))))
-
-(defn- nested-cases
-  "The case labels of a function's walk not directly in their switch, each the blocks' operations between."
-  [ops]
-  (for [[o ps] ops :when (and (#{"scf.case" "scf.default"} (oname o)) (not= "scf.switch" (oname (peek ps))))]
-    (take-while #(not= "scf.switch" (oname %)) (rseq ps))))
-
-(defn- goto-into-block?
-  "A cf.br whose label stands in a C block not enclosing the jump that the raiser cannot open (Go's goto cannot enter a block;
-  the raiser hoists every declaration and splices let scopes, so only a real C block counts: §14.4). Since queue 822
-  (CR4b-Q20 (a)) an if's branch or a plain block is opened into the list enclosing both (cgo's flatten-into-blocks), and a
-  loop whose init declares nothing (CR4b-Q21 (a)): only a switch's block, a statement expression's, such a loop's or another
-  region on the way is the cause."
-  [ops]
-  (let [labels (into {} (for [[o ps bs] ops :when (= "cf.label" (oname o))]
-                          [(second (un (:c.form (attrs o))))
-                           (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))]
-                                  [p b]))]))]
-    (boolean (some (fn [[o ps bs]]
-                     (some (fn [l]
-                             (let [lbs (get labels l)
-                                   jb (set (c-blocks ps bs))]
-                               (or (nil? lbs)
-                                   (some (fn [[p b]] (and (not (jb b)) (not (openable? p)) (not= "unit.defn" (oname p)))) lbs))))
-                           (case (oname o)
-                             "cf.br" [(second (un (:c.form (attrs o))))]
-                             ;; goto * (CR4b-Q22 (a)): a goto to each label whose address is taken
-                             "cf.indirect-br" (for [[a] ops :when (= "core.label-addr" (oname a))] (second (un (:c.form (attrs a)))))
-                             nil)))
-                   ops))))
-
-(defn form-head "The head of an operation's C form, nil for an atom's." [op]
-  (let [f (un (cs/undatum (:c.form (attrs op))))] (when (seq? f) (first f))))
-
-(defn- local-labels? "A walk's entry of a __label__ declaration, held as its C form." [[o]]
-  (and (= "core.form" (oname o)) (= 'c/local-labels (form-head o))))
-
-(defn- in-function "The innermost function operation of a walk's entry (a nested one, or the walk's own)." [[o ps]]
-  (last (filter #(= "unit.defn" (oname %)) ps)))
-
-(defn- outer-label-address?
-  "Whether a function of these operations (a function's walk) takes the address of a label not its own."
-  [ops]
-  (let [lbl (fn [o] (second (un (:c.form (attrs o)))))
-        own (set (for [[o :as x] ops :when (= "cf.label" (oname o))] [(:id (k/op-opts (in-function x))) (lbl o)]))]
-    (boolean (some (fn [[o :as x]] (and (= "core.label-addr" (oname o)) (not (own [(:id (k/op-opts (in-function x))) (lbl o)])))) ops))))
-
-(defn- local-label-twice?
-  "Whether two blocks of one function of these operations (a function's walk) label one name (Go's labels are the function's). A
-  nested function's goto to a label of the function around it is no cause (CR4b-Q36)."
-  [ops]
-  (let [own (for [[o :as x] ops :when (= "cf.label" (oname o))] [(:id (k/op-opts (in-function x))) (second (un (:c.form (attrs o))))])]
-    (boolean (and (seq own) (not (apply distinct? own))))))
-
-(defn- jump-out-of-stmt-expr? [ops]
-  (boolean
-    (some (fn [[o ps]]
-            (let [n (oname o)
-                  i (last (keep-indexed (fn [j p] (when (= "scf.stmt-expr" (oname p)) j)) ps))]
-              (and i (or (#{"core.return" "cf.br"} n)
-                         (and (#{"scf.break" "scf.continue"} n)
-                              (not (some #(#{"scf.for" "scf.switch"} (oname %)) (subvec ps (inc i)))))))))
-          ops)))
-
-(defn- function-facts
-  "One function's facts: {:name :ops N :machine #{CAUSE} :p2 #{CAUSE} :p3 #{CAUSE} :asm-barrier BOOL :callees #{NAME} :statics #{KEY}
-  :static-fates [[KEY FATE] ...] :params {SHAPE N} :helpers {HELPER N} :local-objects {[KIND CLASS] N}}."
-  [defn-op recs tu skey vasm]
-  (let [a (attrs defn-op)
-        fname (get-in a [:c.sub [1] :name])
-        ftype (un (get-in a [:c.sub [1] :t]))
-        ops (walk defn-op)
-        us (uses ops)
-        prod (producers ops)
-        names (frequencies (map (comp oname first) ops))
-        has (fn [n] (pos? (long (get names n 0))))
-        calls (vec (for [[o] ops :when (#{"core.call" "core.builtin"} (oname o))] [(oname o) (callee o)]))
-        machine (cond-> #{}
-                  ;; a form cstruct keeps as C's; a __label__ declaration is no cause (queue 863, CR4b-Q28 (a): it emits
-                  ;; nothing) but when two of its blocks label one name: :local-label
-                  (some (fn [[o]] (and (= "core.form" (oname o)) (not= 'c/local-labels (form-head o)))) ops) (conj :unraised)
-                  (and (some local-labels? ops) (local-label-twice? ops)) (conj :local-label)
-                  ;; an asm statement but an empty template's (queue 803: the builder emits nothing for one, build/empty-asm?)
-                  ;; or an empty one reading a volatile object in an input operand, which the builder does not evaluate
-                  ;; (queue 822, CR4b-Q17 (a): left machine, ci's own deviation from gcc)
-                  (some (fn [[o]] (and (= "mach.asm" (oname o))
-                                       (or (not (build/empty-asm? (cs/undatum (:c.form (attrs o))))) (contains? vasm o))))
-                        ops)
-                  (conj :asm)
-                  ;; labels as values (queue 822, CR4b-Q22 (a)): the raiser takes them (ci's addresses, goto * a switch) but
-                  ;; for a label not the function's own
-                  (outer-label-address? ops)
-                  (conj :computed-goto)
-                  (some (fn [[_ c]] (setjmp-names c)) calls) (conj :setjmp)
-                  (some (fn [[n c]] (and (= n "core.builtin") (frame-builtins c))) calls) (conj :frame-builtin)
-                  ;; a case label inside a block: jumps, its blocks opened as a goto's are (CR4b-Q31), but in a block that
-                  ;; does not open
-                  (some #(not-every? openable? %) (nested-cases ops))
-                  (conj :case-in-nested-block)
-                  (goto-into-block? ops) (conj :goto-into-block)
-                  (jump-out-of-stmt-expr? ops) (conj :jump-out-of-stmt-expr))
-        objs (local-objects ops)
-        obj-fates (vec (for [[o kind t] objs] [o kind t (place-fate us (first (results o)))]))
-        own (remove (fn [[_ kind]] (= kind :static)) obj-fates)
-        p2 (cond-> (set (keep (fn [[_ _ _ f]] (fate-cause f)) own))
-             ;; a varargs definition's frame holds its arguments past its parameters (ci's VA area): P1 (queue 803; machine
-             ;; before)
-             (:variadic ftype) (conj :variadic-definition)
-             ;; alloca declared is a core.call of it: the builder's builtin all the same (build.ae's call-node)
-             (some (fn [[n c]] (or (and (= n "core.builtin") (alloca-builtins c)) (and (= n "core.call") (= c "alloca")))) calls)
-             (conj :alloca)
-             (some (fn [[n c]] (and (= n "core.builtin") (= "__builtin_frame_address" c))) calls) (conj :frame-address)
-             (some (fn [[_ _ t]] (has-union? recs t)) own) (conj :union-object)
-             (some (fn [[o]] (and (not (#{"place.local" "place.param"} (oname o)))
-                                  (= :union (:k (un (:c.type (attrs o)))))
-                                  (not= cs/place-type (result-type o))))
-                   ops) (conj :union-value))
-        srefs (vec (for [[o] ops :let [e (get-in (attrs o) [:c.res :entry])]
-                         :when (and (= "place.ref" (oname o)) (empty? (operands o)) (:file-scope e) (= :obj (:kind e)))]
-                     [(skey tu e) (place-fate us (first (results o)))]))
-        p3 (cond-> #{}
-             (some (fn [[o]] (and (ptr-result? o) (not (and (= "flat.decay" (oname o)) (decay-to-index? us o))))) ops) (conj :pointer)
-             (some (fn [[o]] (#{"flat.deref" "place.arrow"} (oname o))) ops) (conj :pointer)
-             (some (fn [[_ kind _ f]] (and (= kind :static) (vector? f))) obj-fates) (conj :crt-static)
-             (has "flat.string") (conj :string-literal)
-             (has "core.call-indirect") (conj :indirect-call)
-             (some (fn [[n c]] (and (= n "core.builtin") (not (pure-builtin? c)))) calls) (conj :memory-builtin))
-        params (frequencies (for [[o kind t] objs :when (and (= kind :param) (= :ptr (:k (un t))))] (ptr-param-shape us o)))
-        ctype (fn [o] (un (:c.type (attrs o))))
-        helpers (frequencies
-                  (concat
-                    (for [[o] ops :let [h (un (:c.head (attrs o)))]
-                          :when (and (#{"num.arith" "flat.update"} (oname o)) (#{'/ '%} h) (int-kinds (:k (ctype o))))
-                          :let [d (.get prod (second (operands o)))]
-                          :when (not (and d (= "core.lit" (oname d))))]
-                      :int-division)
-                    (for [[o] ops :let [h (un (:c.head (attrs o)))]
-                          :when (and (= "num.arith" (oname o)) (#{'<< '>>} h))
-                          :let [d (.get prod (second (operands o)))]
-                          :when (not (and d (or (= "core.lit" (oname d))
-                                                (and (= "num.conv" (oname d)) (= "core.lit" (oname (or (.get prod (first (operands d))) d)))))))]
-                      :shift-by-variable)
-                    (for [[o] ops :when (and (= "num.conv" (oname o)) (int-kinds (:k (ctype o))))
-                          :let [p (.get prod (first (operands o)))]
-                          :when (and p (#{:float :double :ldouble} (:k (ctype p))))]
-                      :float-to-int)
-                    (for [[o] ops :when (and (= "num.arith" (oname o)) (= :float (:k (ctype o))))] :float32-arith)
-                    (for [[o] ops :when (and (#{"num.arith" "flat.update"} (oname o)) (#{:float :double} (:k (ctype o)))
-                                             (#{'* '+ '-} (un (:c.head (attrs o)))))]
-                      :float-fusable)
-                    (for [[o] ops :when (and (not= cs/place-type (result-type o)) (wide? (:c.type (attrs o))))] :wide-value)
-                    (for [[o] ops :when (and (= "place.member" (oname o)) (get-in (attrs o) [:c.res :bits]))] :bit-field)
-                    (for [[o] ops :when (#{"scf.comma" "scf.stmt-expr"} (oname o))] :expression-sequence)
-                    (for [[o] ops :when (and (#{"flat.store" "flat.update"} (oname o))
-                                             (seq (results o)) (seq (.get us (first (results o)))))]
-                      :assignment-as-value)))]
-    {:name fname :ops (inc (count ops)) :machine machine :p2 p2 :p3 p3
-     ;; an asm statement of an empty template (no cause since queue 803; c2r refuses one still, K2's c2r-asm)
-     :asm-barrier (boolean (some (fn [[o]] (and (= "mach.asm" (oname o)) (build/empty-asm? (cs/undatum (:c.form (attrs o)))))) ops))
-     ;; a frame builtin cgo takes (alloca, a frame's or a return address: no cause since queue 822, CR4b-Q18 and Q19; c2r refuses
-     ;; one still, K2's c2r-frame)
-     :frame-taken (boolean (some (fn [[n c]] (and (= n "core.builtin")
-                                                  (or (alloca-builtins c) (#{"__builtin_frame_address" "__builtin_return_address"} c))))
-                                 calls))
-     ;; labels as values cgo takes (no cause since queue 822, CR4b-Q22): c2r's dispatch tier (§15.2's D) is its own still
-     :labels-taken (boolean (or (has "cf.indirect-br") (has "core.label-addr")))
-     ;; a case label inside a block that cgo lowers to jumps (no cause since CR4b-Q31): c2r's dispatch tier is its own still
-     :cases-nested (boolean (seq (nested-cases ops)))
-     ;; a __label__ declaration (no cause by itself since queue 863, CR4b-Q28): c2r refuses cstruct's core.form still
-     :local-labels (boolean (some local-labels? ops))
-     :callees (set (keep (fn [[n c]] (when (= n "core.call") c)) calls))
-     :statics (set (map first srefs)) :static-fates srefs
-     :params params :helpers helpers
-     :local-objects (frequencies (for [[_ kind t f] obj-fates] [kind (if (= f :ok) (if (aggregate? t) :aggregate :scalar) :crt)]))
-     ;; the function's own volatile objects held as Go values (no address leaves them; CR4b-Q16 (a), queue 822)
-     :volatile-objects (frequencies (for [[_ kind t f] obj-fates :when (volatile-in? recs t)] [kind (if (= f :ok) :go-value :crt)]))}))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; a program
-
-(defn- static-key [tu e] (if (= :i (:linkage e)) [tu (:name e)] (:name e)))
-
-(defn- asm-input-names
-  "The names an asm statement's input operands mention (its C form's :inputs, every symbol of no namespace)."
-  [form]
-  (let [f (cs/undatum form)
-        ins (when (seq? f) (second (drop-while #(not= :inputs %) f)))]
-    (set (for [x (tree-seq coll? seq ins) :when (and (symbol? x) (nil? (namespace x)))] (name x)))))
-
-(defn- asm-input-volatile?
-  "Whether an asm statement's input operands spell a volatile qualifier themselves (a cast, *(volatile int *)&g: queue 822's
-  review L2 (a))."
-  [form]
-  (let [f (cs/undatum form)
-        ins (when (seq? f) (second (drop-while #(not= :inputs %) f)))]
-    (boolean (some #(or (= 'volatile %) (= :volatile %)) (tree-seq coll? seq ins)))))
-
-(defn asm-volatile-ops
-  "The unit's empty-template asm statements (build/empty-asm?'s barriers) whose input operands name an object of a volatile
-  type, or holding one (an element, a member, a pointer's target), or spell a volatile qualifier (a cast): the builder
-  evaluates no such operand, gcc reads the volatile object (queue 822, review 803's L2, CR4b-Q17 (a)). A name resolves to
-  the function's own objects of that name visible at the asm (a parameter, or a local whose C block encloses the asm: a
-  local of a block beside it does not hide a file-scope object, queue 822's review L2 (b)), else to the unit's file-scope
-  ones; two visible own objects of a name (an inner block's and an outer's) err toward machine: either volatile counts. A
-  local declared after the asm in its own block counts as visible (toward machine). A set of the operations, as the unit
-  holds them."
-  [u]
-  (let [forms (:forms u)
-        recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
-        tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
-        tops (vec (for [t tus [o] (walk t) :when (#{"unit.defn" "unit.var"} (oname o))] o))
-        file-types (reduce (fn [m o] (let [e (get-in (attrs o) [:c.sub [1]])] (update m (:name e) conj (:t e))))
-                           {} (filter #(= "unit.var" (oname %)) tops))
-        vol? (fn [types nm] (some #(volatile-in? recs %) (get types nm)))]
-    (set (for [d tops :when (= "unit.defn" (oname d))
-               :let [ops (walk d)
-                     ;; [NAME TYPE BLOCK]: BLOCK the local's innermost C block, nil for a parameter (seen everywhere)
-                     objs (for [[o ps bs] ops :when (#{"place.local" "place.param"} (oname o))
-                                :let [a (attrs o)
-                                      par (= "place.param" (oname o))
-                                      nm (if par (some-> (:c.name a) str) (:name (:c.res a)))]
-                                :when nm]
-                            [nm (:c.type a) (when-not par (peek (c-blocks ps bs)))])]
-               [o ps bs] ops
-               :when (and (= "mach.asm" (oname o))
-                          (build/empty-asm? (cs/undatum (:c.form (attrs o))))
-                          (or (asm-input-volatile? (:c.form (attrs o)))
-                              (let [jb (set (c-blocks ps bs))
-                                    own (reduce (fn [m [nm t b]] (if (or (nil? b) (jb b)) (update m nm conj t) m)) {} objs)]
-                                (some #(vol? (merge file-types own) %) (asm-input-names (:c.form (attrs o)))))))]
-           o))))
-
-(defn census
-  "A raised unit u's census: {:functions [FACTS with :rung ...] :statics {CLASS N} :block-statics {CLASS N}
-  :undefined-callees {NAME N} :unit-ops N}."
-  [u]
-  (let [forms (:forms u)
-        recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
-        tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
-        defs (vec (for [t tus :let [tu (:c.tu (attrs t))] [o] (walk t) :when (#{"unit.defn" "unit.var"} (oname o))] [tu o]))
-        vasm (asm-volatile-ops u)
-        facts (vec (for [[tu o] defs :when (= "unit.defn" (oname o))] (function-facts o recs tu static-key vasm)))
-        vars (vec (for [[tu o] defs :when (= "unit.var" (oname o))
-                        :let [e (get-in (attrs o) [:c.sub [1]])]]
-                    {:key (static-key tu e) :t (:t e) :tu tu
-                     :init (walk o)
-                     :address-init (boolean (some (fn [[x]] (or (ptr-result? x) (= "flat.addr" (oname x)))) (walk o)))}))
-        ;; the statics an initializer names (an address constant: &x, an array's decay)
-        init-fates (for [v vars :let [us (uses (:init v))] [x] (:init v)
-                         :let [e (get-in (attrs x) [:c.res :entry])]
-                         :when (and (= "place.ref" (oname x)) (empty? (operands x)) (:file-scope e) (= :obj (:kind e)))]
-                     [(static-key (:tu v) e) (place-fate us (first (results x)))])
-        defined (set (map :name facts))
-        ;; a static is a Go variable when no reference lets its address out, its initializer holds no address, no machine
-        ;; function names it, and its type has no union; one the unit does not define is libc's data
-        machine-fns (set (map :name (filter #(seq (:machine %)) facts)))
-        sfates (group-by first (concat init-fates (mapcat :static-fates facts)))
-        snamers (group-by first (for [f facts kk (:statics f)] [kk (:name f)]))
-        sclass (into {} (for [v vars :let [kk (:key v)]]
-                          [kk (cond (some #(vector? (second %)) (get sfates kk)) :address-taken
-                                    (:address-init v) :address-in-initializer
-                                    (has-union? recs (:t v)) :union
-                                    (some #(machine-fns (second %)) (get snamers kk)) :named-by-machine
-                                    (empty? (get snamers kk)) :unreferenced
-                                    :else :go-variable)]))
-        facts (mapv (fn [f] (cond-> f
-                              (some #(not= :go-variable (get sclass % :libc-data)) (:statics f)) (update :p3 conj :crt-static)))
-                    facts)
-        ;; the rungs: machine, then P1; P2 when no own object escapes; P3 by fixpoint over the direct calls
-        rung0 (mapv #(assoc % :rung (cond (seq (:machine %)) :M (seq (:p2 %)) :P1 (seq (:p3 %)) :P2 :else :P3)) facts)
-        rungs (loop [fs rung0]
-                (let [r (into {} (map (juxt :name :rung) fs))
-                      fs2 (mapv (fn [f]
-                                  (if (and (= :P3 (:rung f)) (some #(not= :P3 (get r % :libc)) (:callees f)))
-                                    (assoc f :rung :P2
-                                           :p3 (into (:p3 f) (for [c (:callees f) :when (not= :P3 (get r c :libc))]
-                                                               (case (get r c :libc) :libc :calls-libc :M :calls-machine :calls-plain))))
-                                    f))
-                                fs)]
-                  (if (= fs fs2) fs (recur fs2))))
-        statics (concat (vals sclass)
-                        (for [kk (set (mapcat :statics facts)) :when (not (contains? sclass kk))] :libc-data))]
-    {:functions rungs
-     :statics (frequencies statics)
-     :block-statics (reduce (fn [m [[kind cls] n]] (if (= kind :static) (update m (if (= cls :crt) :crt :go-variable) (fnil + 0) n) m))
-                            {} (mapcat :local-objects rungs))
-     :undefined-callees (frequencies (for [f rungs c (:callees f) :when (not (defined c))] c))
-     :unit-ops (count (k/all-ops forms))}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the counts
@@ -572,11 +114,11 @@
                             (pr-str [id (vec (for [f (:functions c)] (into [(:name f) (:rung f)] (causes f))))])))
          "]}\n")))
 
-(defn- run-one [h opts ^String base ^String path ^String id]
+(defn- run-one [h opts ^String base ^String path ^String id facts]
   (try
     (let [t (cs/read-tu h opts base path)]
       (if (= :ok (:status t))
-        [id :ok (census (cs/raise [t] id))]
+        [id :ok (facts (cs/raise [t] id))]
         [id (str (name (:status t)) ": " (:message t)) nil]))
     (catch Throwable e [id (str "throw: " (.getName (class e)) ": " (.getMessage e)) nil])))
 
@@ -707,13 +249,13 @@
   [u plain?]
   (let [forms (:forms u)
         recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
-        defs (for [t forms :when (and (k/op? t) (= "unit.tu" (oname t))) [o] (walk t) :when (= "unit.defn" (oname o))
+        defs (for [t forms :when (and (k/op? t) (= "unit.tu" (oname t))) [o] (facts/walk t) :when (= "unit.defn" (oname o))
                    :when (plain? (get-in (attrs o) [:c.sub [1] :name]))]
                o)]
     (reduce (fn [acc d]
-              (let [ops (cons d (map first (walk d)))
+              (let [ops (cons d (map first (facts/walk d)))
                     prod (producers (map vector ops))
-                    us (uses (map vector ops))]
+                    us (facts/uses (map vector ops))]
                 (-> acc
                     (update :fns inc)
                     (update :ops add-all (map (fn [o] [(oname o) 1]) ops))
@@ -771,6 +313,29 @@
     (when-let [f (System/getenv "CGO_OPS_TABLE")]
       (spit f (apply str (for [[[o v] n] (sort-by (comp vec first) (:variants tot))] (str o "\t" v "\t" n "\n")))))))
 
+(defn- pointers
+  "A program's pointer parameters: whole when it defines main."
+  [u]
+  (let [ps (facts/pointer-params u {:whole? (boolean (some #(= "main" (:name %)) (map facts/defn-info (facts/defns-of u))))})]
+    (mapv #(select-keys % [:fn :name :shape :cause :borrow :null :length]) ps)))
+
+(defn- report-pointers! [rows]
+  (let [ps (mapcat #(nth % 2) rows) shaped (filter :shape ps) n (count ps)
+        top (fn [m] (str/join ", " (for [[kk c] (sort-by (fn [[kk c]] [(- (long c)) (str kk)]) m)] (str (name kk) " " c))))]
+    (doseq [[id st c] rows :when (nil? c)] (println (str "   " id ": " st)))
+    (println (str "pointer parameters: " (count rows) " programs (" (count (remove #(nth % 2) rows)) " not raised), " n " parameters, "
+                  (count shaped) " with a shape (" (pct (count shaped) n) "), " (count (remove :borrow shaped)) " of them Rust's to borrow ("
+                  (pct (count (remove :borrow shaped)) n) "); null " (count (filter :null shaped)) ", a length parameter " (count (filter :length shaped))))
+    (println (str "   shapes: " (top (frequencies (map :shape shaped)))))
+    (println (str "   causes: " (top (frequencies (map (comp first :cause) (filter :cause ps))))))
+    (println (str "   the analysis failed on " (count (filter #(= :analysis-failed (first (:cause %))) ps)) " (0 expected)"))
+    (println (str "   borrow forbidden: " (top (frequencies (map (comp first :borrow) (filter :borrow shaped))))))
+    (println (str "   sources: " (top (frequencies (for [p ps :let [[kk why] (:cause p)] :when (= :source kk)] why)))))
+    (when-let [f (System/getenv "CGO_CENSUS_FNS")]
+      (spit f (apply str (for [[id _ c] rows p c]
+                           (str id "\t" (:fn p) "\t" (:name p) "\t" (if (:shape p) (name (:shape p)) (str "- " (str/join " " (map #(if (keyword? %) (name %) (str %)) (:cause p)))))
+                                "\t" (str/join " " (map #(if (keyword? %) (name %) (str %)) (:borrow p))) "\n")))))))
+
 (defn -main [& args]
   (when (= "ops" (first args))
     (let [[_ root list cgo-tsv threads] args]
@@ -779,19 +344,20 @@
   (let [[verb root & more] args
         h (host/load-host (str root "/test/c/host"))
         rows (case verb
-               "files" (mapv #(run-one h [] root % %) more)
-               "list" (let [[list threads] more
+               "files" (mapv #(run-one h [] root % % facts/census) more)
+               ("list" "ptrs") (let [[list threads] more
                             lines (vec (remove str/blank? (str/split-lines (slurp list))))
                             jobs (vec (for [l lines :let [[id base std argstr rdn] (str/split l #"\t" -1)
                                                           opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]]
-                                        #(run-one h opts base rdn id)))
+                                        #(run-one h opts base rdn id (if (= verb "ptrs") pointers facts/census))))
                             q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector jobs)))
                             out (java.util.concurrent.ConcurrentHashMap.)
                             ws (doall (for [_ (range (Long/parseLong (or threads "1")))]
                                         (future (loop [] (when-let [[i j] (.poll q)] (.put out i (j)) (recur))))))]
                         (doseq [w ws] @w)
                         (mapv #(.get out %) (range (count jobs))))
-               (do (println "census: files ROOT FILE... | list ROOT LIST [THREADS]") (System/exit 2)))]
+               (do (println "census: files ROOT FILE... | list|ptrs|ops ROOT LIST ...") (System/exit 2)))]
+    (when (= verb "ptrs") (report-pointers! rows) (System/exit 0))
     (when-let [f (System/getenv "CGO_CENSUS_FNS")] (fn-rows! f rows))
     (when-let [f (System/getenv "CGO_CENSUS_EDN")] (spit f (record-text rows (or (System/getenv "CGO_CENSUS_LISTS") "-"))))
     (report! rows)

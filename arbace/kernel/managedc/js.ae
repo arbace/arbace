@@ -1,0 +1,713 @@
+(ns arbace.kernel.managedc.js
+  "JavaScript's target of the graph walk (doc/core/SPEC.md §32.40): each function of a unit (§29) a Go function over jsi's frame
+  (rt.Region). The unit is structured, so its regions are flattened into blocks here; an operation without control is jsi's own case, called
+  by value, its statics made from the unit's operation. The unit is read back by §29.2's table and held to jsi's dialect
+  (test/js/dialect.edn): an operation or an attribute neither has is refused.
+
+  -main emit ROOT SRC LIST     LIST's units (SOURCE TAB GOAL TAB UNIT.core) as packages arbace/jsmc/mKEY under SRC: a line
+                               PACKAGE TAB FUNCTIONS each, or refused TAB SOURCE TAB GOAL TAB OPERATION TAB WHY
+  -main main SRC LEFT PACKAGE...  the driver that links them, arbace/jsmc/prog; LEFT the refused units (KEY TAB OPERATION TAB SOURCE)
+  -main bound ROOT CORE SRC PATH SOURCE  a boundary program's JavaScript side (doc/core/SPEC.md §36.22): the unit CORE, jsi's of SOURCE, as the
+                               package PATH under SRC, its functions counted (Entered), registered by its Attach; a line `left ...` a
+                               function left to jsi's machine, the last line what it compiled
+  -main census ROOT LIST       each unit of LIST: ok, or the reason it is refused
+  -main refused ROOT FILE      FILE's units of JavaScript (managed-refused.edn), each refused with its message"
+  (:require [arbace.js.dialect :as jd]
+            [arbace.kernel :as k]
+            [arbace.kernel.js :as kj]
+            [arbace.kernel.managedc :as mc]
+            [arbace.kernel.managedc.emit :as em :refer [refuse mutant? tagged]]
+            [arbace.kernel.managedc.graph :as gr]
+            [arbace.kernel.managedstore :as ms]
+            [arbace.kernel.munits :as mu]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *table* "jsi's dialect: an operation's operands, results, attributes and traits." nil)
+(def ^:dynamic ^:private *p* "The package: {:ops [TEXT ...] :index {N I} :fields [[NAME TAG STATEMENTS] ...] :consts {TEXT NAME} :funcs [FORM ...]}." nil)
+(def ^:dynamic ^:private *f* "The function being compiled: {:nm :kind :waits? :local #{SLOT} :pieces N}." nil)
+(def ^:dynamic ^:private *s* "The piece's flattening: {:blocks :cur :st :uses :n :pc}, :cur the block being filled, or nil after an end." nil)
+
+(defn- short-name [o] (subs (str (:name o)) 3))
+(defn- key-of [o] (str/replace (short-name o) "-" "_"))
+(defn- spec [o] (or (get *table* (:name o)) (refuse "no rule for " (:name o))))
+(defn- throws? [o] (contains? (:trait-set (spec o)) :throws))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the package: positions, statics, constants
+
+;; a wind's one region is asked for by the lowering; a suspension's operands are in its abort
+(defn- op-text
+  "The core operation a js op came from, without its regions, a suspension with the js op's operands: what corejs's reader makes a case's
+  statics of."
+  [{:keys [args loc] :as o}]
+  (let [[c] (binding [kj/*n* (volatile! 0)] (kj/lower-op (assoc o :regions (when (kj/winds (short-name o)) [{:args [] :ops []}]))))
+        a (:attrs (k/op-opts c))]
+    (kj/escape-lone (k/pr-data (concat ['op (nth c 1) (k/op-name c) (mapv #(symbol (str "%" %)) args)] (when (seq a) [:attrs a]) (when loc [:loc (into [:js] loc)]))))))
+
+(defn- at "The place of operation O in the package's table of operations: its position, and what its statics are made from." [o]
+  (or (get-in @*p* [:index (:n o)])
+      (let [i (count (:ops @*p*))]
+        (swap! *p* #(-> % (update :ops conj (op-text o)) (assoc-in [:index (:n o)] i)))
+        i)))
+
+(defn- field! [prefix tag stmts-of]
+  (let [nm (symbol (str prefix (count (:fields @*p*)))) at (list (symbol (str ".-" nm)) 'u)]
+    (swap! *p* update :fields conj [nm tag (stmts-of at)])
+    at))
+
+(defn- static "The address of O's statics." [o]
+  (let [ky [:static (:n o)] ks (key-of o)]
+    (or (get-in @*p* [:index ky])
+        (let [i (at o) e (list 'addr (field! "x" (symbol "rt" (str "AOTStaticT_" ks)) (fn [x] [(list 'set! x (list (symbol "rt" (str "AOTStatic_" ks)) (list 'aget 'list i)))])))]
+          (swap! *p* assoc-in [:index ky] e)
+          e))))
+
+(defn- constant "The value of a js.const, made once a package." [o]
+  (let [v (:value (:attrs o)) ky [:const (if (double? v) (str "d" (Double/doubleToRawLongBits v)) (pr-str v))]]
+    (cond (= :undefined v) '(lit rt/Undefined)
+          (= :null v) '(lit rt/Null)
+          (boolean? v) v
+          :else (or (get-in @*p* [:consts ky])
+                    (let [s (static o) e (field! "k" 'rt/Value (fn [x] [(list 'set! x (list 'rt/AOTCase_const nil nil s))]))]
+                      (swap! *p* assoc-in [:consts ky] e)
+                      e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the flattening: a block is {:name :params :base [] :prompt :steps}; a target {:name :lay}, LAY the values that wait at its start
+
+(defn- live? [] (some? (:cur @*s*)))
+(defn- fresh "A name for a value the unit has none for: it waits until its layout is left." [what]
+  (let [v [what (:n (swap! *s* update :n inc))]] (swap! *s* assoc-in [:uses v] 1000000) v))
+(defn- st [] (:st @*s*))
+(defn- target [lay] {:name (str (:n (swap! *s* update :n inc))) :lay (vec lay)})
+(defn- step! [s] (when (live?) (swap! *s* update-in [:cur :steps] conj s)) nil)
+(defn- shut! [s] (when (live?) (step! s) (swap! *s* #(-> % (update :blocks conj (:cur %)) (assoc :cur nil :st nil)))) nil)
+(defn- open! [{:keys [name lay]} ctx]
+  (when (live?) (refuse "internal: a block opened inside another"))
+  (swap! *s* assoc :cur {:name name :params lay :base [] :prompt (:prompt ctx) :steps []} :st lay) nil)
+
+(defn- to "The edge to target T, SUB the values that stand for some of its names." ([t] (to t nil)) ([t sub] [(:name t) (mapv #(get sub % %) (:lay t))]))
+(defn- jump! ([t] (jump! t nil)) ([t sub] (shut! {:kind :br :to (to t sub)})))
+
+(defn- used! [vs] (doseq [v vs] (swap! *s* update-in [:uses v] #(dec (long (or % 0))))) nil)
+(defn- dead "How many of the topmost values no later operation reads, none of those of the region around." ^long [ctx]
+  (let [{:keys [st uses]} @*s* floor (long (:floor ctx))]
+    (loop [n (count st)] (if (and (> n floor) (<= (long (get uses (nth st (dec n)) 0)) 0)) (recur (dec n)) (- (count st) n)))))
+(defn- trimmed "The layout without the dead values." [ctx] (let [s (st)] (subvec s 0 (- (count s) (dead ctx)))))
+
+(defn- op! "A step that reads IN, takes the dead values and leaves OUT." [ctx {:keys [in out] :as s}]
+  (when (live?)
+    (used! in)
+    (let [pop (dead ctx) s (merge {:kind :op :out []} s {:pop pop})]
+      (if (:ends? s)
+        (shut! s)
+        (do (step! s) (swap! *s* update :st #(into (subvec % 0 (- (count %) pop)) out)))))
+    nil))
+
+(defn- cond! "The end of a block: to T when TEST of the operands IN holds, else to E; the values they need still wait." [in test t e]
+  (shut! {:kind :cond :in in :pop 0 :out [] :quiet? true :code (fn [xs _] [(list 'set! 'b (test xs))]) :cond 'b :to [t e]}))
+
+(defn- wait! "An operation that may suspend the function: START its call, (values tmp ctl)." [ctx o in out start]
+  (let [pc (:pc (swap! *s* update :pc inc))]
+    (op! ctx {:kind :wait :at (when o (at o)) :pc pc :in in :out out :code (fn [xs _] [(list 'set! '(values tmp ctl) (start xs))])
+              :again '[(set! (values tmp ctl) (rt/AOTResumed ag f))]})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; leaving: a context is {:prompt :floor :frame}, a frame what stands between a region and the one around it ({:outer CONTEXT}):
+;; :jump, the target of a break or a continue; :cleanup, what is done on the way out; :finally, whose block goes on with it by the
+;; pending completion's number: 0 none, 1 a throw, then each way out in the order met
+
+(defn- give! [ctx nm e] (op! ctx {:in [] :out [nm] :quiet? true :code (fn [_ [r]] [(list 'set! r e)])}))
+
+(defn- enter! "On to a block of CTX's when its handler is not this block's." [ctx]
+  (when (and (live?) (not= (:prompt ctx) (get-in @*s* [:cur :prompt]))) (let [t (target (st))] (jump! t) (open! t ctx))))
+
+(defn- leave!
+  "Out of CTX by KIND (:break or :continue with a target's ID, :return with the value V)."
+  [ctx kind id v]
+  (when (live?)
+    (if-let [{:keys [outer] :as fr} (:frame ctx)]
+      (case (:type fr)
+        :jump (if-let [t (and (= id (:id fr)) (not= :return kind) (get fr kind))] (jump! t) (recur outer kind id v))
+        :cleanup (do (enter! outer) ((:on-exit fr) outer) (recur outer kind id v))
+        :finally (let [ky [kind id] ns (:ways fr) _ (when-not (contains? @ns ky) (swap! ns assoc ky (+ 2 (count @ns))))
+                       n (fresh :way) nv (or v (fresh :none))]
+                   (when-not v (give! (assoc ctx :floor (count (st))) nv nil))
+                   (give! (assoc ctx :floor (count (st))) n (@ns ky))
+                   (jump! (:to fr) {(:value fr) nv (:way fr) n})))
+      (if (= :return kind)
+        (shut! {:kind :return :in [v] :pop 0 :value (fn [[x]] (list 'do (list 'set! '(.-Ret f) x) '(return nil rt/CtlReturn)))})
+        (refuse "a " (name kind) " to the target " id ", which is not around it")))))
+
+(defn- tail-frames "Whether a tail call may leave from CTX: nothing is done on the way out but a record left." [ctx]
+  (loop [fr (:frame ctx)] (or (nil? fr) (and (or (= :jump (:type fr)) (:record? fr)) (recur (:frame (:outer fr)))))))
+
+(defn- with-cleanup!
+  "BODY (a function of the context) with a cleanup: ON-EXIT of the context for each way out but the end, ON-THROW of the context and the
+  exception, which throws again. What follows is the end's, in CTX."
+  [ctx on-exit on-throw body]
+  (when (live?)
+    (let [lay (st) e (fresh :exc) h (target (conj lay e)) b (target lay) n (target lay)]
+      (jump! b)
+      (let [in {:prompt {:to (:name h) :depth (count lay)} :floor (count lay) :frame {:type :cleanup :outer ctx :on-exit on-exit :record? (:record? (meta on-exit))}}]
+        (open! b in) (body in) (jump! n))
+      (let [c (assoc ctx :floor (count (:lay h)))] (open! h c) (on-throw c e))
+      (when (live?) (refuse "internal: a cleanup that goes on after a throw"))
+      (open! n ctx))))
+
+(defn- throw-again! "The exception E thrown again, then AFTER's statements over the operands IN." [ctx e in after]
+  (op! ctx {:in (into [e] in) :ends? true :code (fn [[x & xs] _] (into [(list '.ThrowValue 'ag x)] (after xs)))}))
+(defn- end-wait! "A wait that always throws, at the end of a cleanup." [ctx o e in start]
+  (op! ctx {:in [e] :quiet? true :code (fn [[x] _] [(list '.ThrowValue 'ag x)])})
+  (wait! ctx o in [] start)
+  (op! ctx {:in [] :quiet? true :ends? true :code (fn [_ _] nil)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the operations
+
+(declare ops! piece!)
+
+(defn- lvar [slot] (symbol (str "l" slot)))
+(defn- local? [slot] (contains? (:local *f*) slot))
+
+(defn- leaf-call "Jsi's case of O over the operands' expressions." [o xs]
+  (let [n (long (:operands (spec o)))]
+    (concat (list (symbol "rt" (str "AOTCase_" (key-of o))) 'ag 'f) (when (seq (:attr-spec (spec o))) [(static o)]) (take n xs)
+            (when (:variadic (spec o)) [(if (> (count xs) n) (list* 'lit '(slice rt/Value) (drop n xs)) nil)]))))
+
+(defn- wanted "O's results' names; one no operation reads is no value." [o] (let [u (:uses @*s*)] (if (= 1 (count (:res o))) (filterv #(pos? (long (get u % 0))) (:res o)) (:res o))))
+
+(defn- leaf! [ctx o]
+  (let [out (wanted o) n (count (:res o))]
+    (op! ctx {:at (at o) :in (:args o) :out out :raises? (throws? o) :quiet? (not (throws? o))
+              :code (fn [xs rs] (let [c (apply list (leaf-call o xs))]
+                                  (case n 0 [c] 1 [(list 'set! (or (first rs) '_) c)] [(list 'set! (list* 'values rs) c)])))})
+    ;; the control's fault: ToPrimitive again
+    (when (and (mutant? "twice") (= 'js.binary (:name o)) (seq out))
+      (swap! *s* update-in [:cur :steps] (fn [ss] (let [s (peek ss)] (conj (pop ss) (assoc s :code (fn [xs rs] (into (vec ((:code s) xs [nil])) ((:code s) xs rs)))))))))))
+
+(defn- call! "A call: jsi's case and its control, a tail call's the frame's end." [ctx o]
+  (let [tail? (:tail (:attrs o)) out (wanted o)]
+    (when (and tail? (not (tail-frames ctx))) (refuse (:name o) " in tail position inside what is left by more than its end"))
+    (op! ctx {:at (at o) :in (:args o) :out out :raises? true
+              :code (fn [xs [r]] (let [c (apply list (leaf-call o xs))]
+                                   (if tail? [(list 'set! (list 'values (or r '_) 'ctl) c) '(when (== ctl rt/CtlTail) (return nil ctl))]
+                                       [(list 'set! (list 'values (or r '_) '_) c)])))})))
+
+(defn- slot-op! [ctx o]
+  (let [{:keys [slot tdz]} (:attrs o) l (lvar slot) tdz (and tdz (not (mutant? "no-tdz"))) dead ['(rt/AOTDeadZone ag f)]]
+    (case (short-name o)
+      "get-local" (let [out (wanted o)]
+                    (when (or tdz (seq out))
+                      (op! ctx {:at (at o) :in [] :out out :quiet? true :code (fn [_ [r]] (when r [(list 'set! r l)]))
+                                :fails (when tdz (fn [_] (cons (list '== l nil) dead)))})))
+      (do (when tdz (op! ctx {:at (at o) :in [] :quiet? true :code (fn [_ _] nil) :fails (fn [_] (cons (list '== l nil) dead))}))
+          (op! ctx {:in (:args o) :quiet? true :code (fn [[x] _] [(list 'set! l x)])})))))
+
+(defn- region! "Region R's operations in the block being filled (its argument waits already); its value's name or nil." [ctx r] (ops! ctx (:ops r)))
+
+(defn- arg-name [r what] (or (first (:args r)) (fresh what)))
+
+(defn- choice! "if and cond: THEN and ELSE regions, the result's name R or nil." [ctx c then els r]
+  (used! [c])
+  (let [lay (trimmed ctx) m (target (if r (conj lay r) lay)) t (target lay) e (target lay) in (assoc ctx :floor (count lay))
+        side (fn [b x] (open! b in) (let [v (region! in x)] (when (live?) (jump! m (when r {r v})))))]
+    (cond! [c] (fn [[x]] (list 'rt/ToBoolean x)) (to t) (to e))
+    (side t then) (side e els)
+    (open! m ctx)))
+
+(defn- short! "and, or, coalesce, default: the operand V itself when TEST holds, else the region's value." [ctx o test]
+  (let [[v] (:args o) [r] (:res o) _ (used! [v]) lay (trimmed ctx) m (target (conj lay r)) e (target lay) in (assoc ctx :floor (count lay))]
+    (cond! [v] test (to m {r v}) (to e))
+    (open! e in)
+    (let [x (region! in (first (:regions o)))] (when (live?) (jump! m {r x})))
+    (open! m ctx)))
+
+(defn- turn! [ctx] (op! ctx {:in [] :quiet? true :code (fn [_ _] ['(rt/AOTStep ag)])}))
+
+(defn- loop! [ctx o]
+  (let [{:keys [id kind per-iteration copy-record]} (:attrs o) [test body update] (:regions o) lay (st)
+        head (target lay) b (target lay) nxt (target lay) exit (target lay) c (assoc ctx :floor (count lay))
+        in (assoc c :frame {:type :jump :outer c :id id :break exit :continue nxt})
+        copy! #(when (and (or (seq per-iteration) copy-record) (not (mutant? "one-cell")))
+                 (op! c {:in [] :quiet? true :code (fn [_ _] [(list 'rt/AOTPerIteration 'f (static o))])}))]
+    (copy!)
+    (jump! (if (= :do-while kind) b head))
+    (open! head c)
+    (if (seq (:ops test))
+      (let [v (region! c test)] (when (live?) (cond! [v] (fn [[x]] (list 'rt/ToBoolean x)) (to b) (to exit))))
+      (jump! b))
+    (open! b c) (turn! c) (region! in body) (jump! nxt)
+    (open! nxt c) (copy!) (region! c update) (jump! head)
+    (open! exit ctx)))
+
+(defn- for-in! [ctx o]
+  (let [{:keys [id]} (:attrs o) [body] (:regions o) e (fresh :keys) x (arg-name body :key)]
+    (op! ctx {:at (at o) :in (:args o) :out [e] :raises? true :code (fn [[v] [r]] [(list 'set! r (list 'rt/AOTForIn 'ag v))])})
+    (let [lay (st) head (target lay) b (target (conj lay x)) exit (target (pop lay)) c (assoc ctx :floor (count lay))
+          in (assoc c :frame {:type :jump :outer ctx :id id :break exit :continue head})]
+      (cond! [e] (fn [[v]] (list '== v nil)) (to exit) (to head))
+      (open! head c)
+      (op! c {:at (at o) :in [e] :out [x] :raises? true :code (fn [[v] [r]] [(list 'set! r (list 'rt/AOTForInNext 'ag v))])})
+      (cond! [x] (fn [[v]] (list '== v nil)) (to exit) (to b))
+      (open! b c) (region! in body) (jump! head)
+      (open! exit ctx))))
+
+(defn- for-of!
+  "The iterator closed on every way out of the body but its end and this loop's continue; what its next throws closes nothing."
+  [ctx o]
+  (let [{:keys [id async]} (:attrs o) [body] (:regions o) r (fresh :iterator) x (arg-name body :item) i (at o)
+        close! (fn [c] (if async
+                         (wait! c o [r] [] (fn [[v]] (list 'rt/AOTAsyncClose 'ag 'f v 'rt/CtlBreak)))
+                         (op! c {:at i :in [r] :raises? true :code (fn [[v] _] [(list 'rt/AOTForOfClose 'ag 'f v 'rt/CtlBreak)])})))]
+    (op! ctx {:at i :in (:args o) :out [r] :raises? true :code (fn [[v] [d]] [(list 'set! d (list 'rt/AOTForOf 'ag v (boolean async)))])})
+    (let [lay (st) head (target lay) b (target (conj lay x)) exit (target (pop lay)) c (assoc ctx :floor (count lay))]
+      (jump! head)
+      (open! head c)
+      (if async
+        (wait! c o [r] [x] (fn [[v]] (list 'rt/AOTAsyncNext 'ag 'f v)))
+        (op! c {:at i :in [r] :out [x] :raises? true :code (fn [[v] [d]] [(list 'set! d (list 'rt/AOTForOfNext 'ag v))])}))
+      (cond! [x] (fn [[v]] (list '== v nil)) (to exit) (to b))
+      (open! b c)
+      (when async (turn! c))
+      ;; the item waits in the cleanup's layout; its handler and its ways out take what is below it
+      (with-cleanup! (assoc c :frame {:type :jump :outer ctx :id id :break exit})
+        close!
+        (fn [c e] (if (and async (not (mutant? "skip-async-close")))
+                    (end-wait! c o e [r] (fn [[v]] (list 'rt/AOTAsyncClose 'ag 'f v 'rt/CtlThrow)))
+                    (throw-again! c e [r] (fn [[v]] (when-not async [(list 'rt/AOTForOfClose 'ag 'f v 'rt/CtlThrow)])))))
+        (fn [in] (region! (assoc in :frame {:type :jump :outer in :id id :continue head}) body)))
+      (jump! head)
+      (open! exit ctx))))
+
+(defn- switch! [ctx o]
+  (let [{:keys [id default]} (:attrs o) [v] (:args o) rs (:regions o) n (quot (count rs) 2) all (st) _ (used! [v]) lay (trimmed ctx)
+        bodies (mapv (fn [_] (target lay)) (range n)) exit (target lay) c (assoc ctx :floor (count all))
+        in (assoc ctx :floor (count lay) :frame {:type :jump :outer ctx :id id :break exit})]
+    (doseq [i (range n) :when (not= i default)]
+      (let [x (region! c (nth rs (* 2 i)))]
+        (when (live?)
+          (let [nxt (target all)]
+            (cond! [v x] (fn [[a b]] (list 'rt/IsStrictlyEqual a b)) (to (bodies i)) (to nxt))
+            (open! nxt c)))))
+    (jump! (if (and default (<= 0 (long default))) (bodies default) exit))
+    (doseq [i (range n)]
+      (open! (bodies i) in) (region! in (nth rs (inc (* 2 (long i))))) (jump! (get bodies (inc (long i)) exit)))
+    (open! exit ctx)))
+
+(defn- catch! [ctx body handler]
+  (let [lay (st) e (arg-name handler :exc) h (target (conj lay e)) b (target lay) m (target lay) c (assoc ctx :floor (count lay))]
+    (jump! b)
+    (let [in (assoc c :prompt {:to (:name h) :depth (count lay)})] (open! b in) (region! in body))
+    (jump! m)
+    (open! h c) (region! c handler) (jump! m)
+    (open! m ctx)))
+
+(defn- try! [ctx o]
+  (let [{:keys [catch finally keep-completion]} (:attrs o) [body handler fin] (:regions o)]
+    (if-not finally
+      (catch! ctx body handler)
+      (let [lay (st) v (fresh :pending) w (fresh :way) e (fresh :exc) f (target (conj lay v w)) t (target (conj lay e)) b (target lay) n (target lay)
+            c (assoc ctx :floor (count lay)) ways (atom {}) in (assoc c :prompt {:to (:name t) :depth (count lay)} :frame {:type :finally :outer c :to f :value v :way w :ways ways})
+            normal? (volatile! false)]
+        (jump! b)
+        (open! b in)
+        (if catch (catch! in body handler) (region! in body))
+        (when (live?)
+          (vreset! normal? true)
+          (let [nv (fresh :none) nw (fresh :way)] (give! c nv nil) (give! c nw 0) (jump! f {v nv w nw})))
+        (open! t c)
+        (let [nw (fresh :way)] (give! c nw 1) (jump! f {v e w nw}))
+        (open! f c)
+        (let [kept (fresh :completion)]
+          (when keep-completion
+            (op! c {:in [] :out [kept] :quiet? true :code (fn [_ [r]] [(list 'set! r '(.-Completion f)) '(set! (.-Completion f) (lit rt/Undefined))])}))
+          (when-not (mutant? "skip-finally") (region! (assoc c :floor (count (st))) fin))
+          (when (live?)
+            (when keep-completion (op! c {:in [kept] :quiet? true :code (fn [[x] _] [(list 'set! '(.-Completion f) x)])}))
+            (let [here (:lay f) way? (fn [k] (fn [[x]] (list '== (list 'assert 'int x) k)))]
+              (when @normal? (let [nx (target here)] (cond! [w] (way? 0) (to n) (to nx)) (open! nx c)))
+              (doseq [[[kind id] k] (sort-by val @ways)]
+                (let [x (target here) nx (target here)]
+                  (cond! [w] (way? k) (to x) (to nx))
+                  (open! x c) (leave! c kind id (when (= :return kind) v))
+                  (open! nx c)))
+              (throw-again! c v [] (fn [_] nil)))))
+        (open! n ctx)))))
+
+(defn- record! "scope-record and with: the record entered by ENTER, the one around it put back on every way out." [ctx o]
+  (let [w (fresh :record) with? (= 'js.with (:name o))]
+    (op! ctx {:at (at o) :in (:args o) :out [w] :raises? with?
+              :code (fn [[v] [r]] [(list 'set! r (if with? (list 'rt/AOTWith 'ag 'f v) (list 'rt/AOTScope 'ag 'f (static o))))])})
+    (let [c (assoc ctx :floor (count (st))) back! (fn [c] (op! c {:in [w] :quiet? true :code (fn [[r] _] [(list 'rt/AOTLeave 'f r)])}))]
+      (with-cleanup! c (with-meta (fn [c] (back! c)) {:record? true})
+        (fn [c e] (when-not (mutant? "keep-record") (back! c)) (throw-again! c e [] (fn [_] nil)))
+        (fn [in] (region! in (first (:regions o)))))
+      (back! c)
+      (when (live?) (let [t (target (pop (st)))] (jump! t) (open! t ctx))))))
+
+(defn- guard! [ctx o]
+  (let [x (static o) i (at o) end (fn [how] (list 'rt/AOTGuardExit 'ag 'f x how))]
+    (with-cleanup! ctx
+      (fn [c] (when-not (mutant? "skip-close") (op! c {:at i :in [] :raises? true :code (fn [_ _] [(end 'rt/CtlBreak)])})))
+      (fn [c e] (throw-again! c e [] (fn [_] [(end 'rt/CtlThrow)])))
+      (fn [in] (region! in (first (:regions o)))))))
+
+(defn- dispose! [ctx o]
+  (let [x (static o) i (at o) waits? (:waits? *f*)
+        end! (fn [c how] (let [call (list 'rt/AOTDispose 'ag 'f x how)]
+                           (if waits? (wait! c o [] [] (fn [_] call)) (op! c {:at i :in [] :raises? true :code (fn [_ _] [call])}))))]
+    (op! ctx {:in [] :quiet? true :code (fn [_ _] [(list 'rt/AOTDisposeEnter 'f x)])})
+    (with-cleanup! ctx
+      (fn [c] (end! c 'rt/CtlBreak))
+      (fn [c e] (let [call (list 'rt/AOTDispose 'ag 'f x 'rt/CtlThrow)]
+                  (if waits? (end-wait! c o e [] (fn [_] call)) (throw-again! c e [] (fn [_] [call])))))
+      (fn [in] (region! in (first (:regions o)))))
+    (end! ctx 'rt/CtlNormal)))
+
+(defn- block! [ctx o]
+  (let [{:keys [holes fresh]} (:attrs o) ls (filter local? holes)]
+    (when (or (seq fresh) (not= (count ls) (count holes)))
+      (op! ctx {:in [] :quiet? true :code (fn [_ _] [(list 'rt/AOTBlock 'ag 'f (static o))])}))
+    (when (seq ls) (op! ctx {:in [] :quiet? true :code (fn [_ _] (map (fn [s] (list 'set! (lvar s) nil)) ls))}))
+    (region! ctx (first (:regions o)))))
+
+(defn- yield! [ctx o]
+  (let [r (or (first (wanted o)) (fresh :sent))]
+    (wait! ctx o (:args o) [r] (fn [[x]] (list 'rt/AOTYield 'ag 'f (static o) x)))
+    (when (live?)
+      (let [ret (target (st)) go (target (st)) c (assoc ctx :floor (count (st)))]
+        (cond! [] (fn [_] '(== ctl rt/CtlReturn)) (to ret) (to go))
+        (open! ret c) (leave! c :return nil r)
+        (open! go ctx)))))
+
+(defn- one! [ctx o]
+  (let [[a] (:args o) at* (:attrs o)]
+    (case (short-name o)
+      "const" (when-let [[r] (seq (wanted o))] (let [e (constant o)] (give! ctx r e)))
+      ("get-local" "set-local" "init-local") (cond (local? (:slot at*)) (slot-op! ctx o)
+                                                (and (:const at*) (= "set-local" (short-name o)) (mutant? "lax-const")) nil
+                                                :else (leaf! ctx o))
+      ("call" "eval") (call! ctx o)
+      ("if" "cond") (choice! ctx a (first (:regions o)) (second (:regions o)) (first (:res o)))
+      "and" (short! ctx o (fn [[x]] (list 'not (list 'rt/ToBoolean x))))
+      "or" (short! ctx o (fn [[x]] (list 'rt/ToBoolean x)))
+      "coalesce" (short! ctx o (fn [[x]] (list 'not (list 'rt/IsNullish x))))
+      "default" (short! ctx o (fn [[x]] (list '!= x '(conv rt/Value (lit rt/Undefined)))))
+      "optional" (let [[r] (:res o) _ (used! [a]) lay (trimmed ctx) m (target (conj lay r)) none (target lay) e (target lay) in (assoc ctx :floor (count lay)) u (fresh :none)]
+                   (cond! [a] (fn [[x]] (list 'rt/IsNullish x)) (to none) (to e))
+                   (open! none in) (give! in u (if (and (:delete at*) (not (mutant? "lax-delete"))) true '(lit rt/Undefined))) (jump! m {r u})
+                   (open! e in) (let [v (region! in (first (:regions o)))] (when (live?) (jump! m {r v})))
+                   (open! m ctx))
+      "loop" (loop! ctx o)
+      "for-in" (for-in! ctx o)
+      "for-of" (for-of! ctx o)
+      "switch" (switch! ctx o)
+      "label" (let [exit (target (st)) c (assoc ctx :floor (count (st)))]
+                (region! (assoc c :frame {:type :jump :outer c :id (:id at*) :break exit}) (first (:regions o)))
+                (jump! exit) (open! exit ctx))
+      ("break" "continue") (leave! ctx (keyword (short-name o)) (:target at*) nil)
+      "block" (block! ctx o)
+      "try" (try! ctx o)
+      ("scope-record" "with") (record! ctx o)
+      "iterator-guard" (guard! ctx o)
+      "dispose-scope" (dispose! ctx o)
+      "throw" (op! ctx {:at (at o) :in [a] :ends? true :code (fn [[x] _] [(list '.ThrowValue 'ag x)])})
+      "throw-error" (op! ctx {:at (at o) :in [] :ends? true :code (fn [_ _] [(apply list (leaf-call o nil))])})
+      "return" (leave! ctx :return nil a)
+      "derived-return" (let [nm (piece! (first (:regions o)) :value)]
+                         (step! {:kind :op :at (at o) :in [a] :pop 0 :out [] :quiet? true :code (fn [[x] _] [(list 'rt/AOTCase_derived_return 'ag 'f x nm)])})
+                         (leave! ctx :return nil a))
+      "module-body" (let [nm (piece! (first (:regions o)) :body)]
+                      (op! ctx {:in [] :quiet? true :code (fn [_ _] [(list 'rt/AOTCase_module_body 'ag 'f (static o) nm)])}))
+      "generator-start" (wait! ctx o [] [] (fn [_] '(rt/AOTStart ag f)))
+      "yield" (yield! ctx o)
+      "await" (wait! ctx o [a] (wanted o) (fn [[x]] (list 'rt/AOTAwait 'ag 'f x)))
+      "func" (refuse "a js.func inside a function")
+      (leaf! ctx o))))
+
+(defn- ops! "OPS in order; the name of the value the region gives (js.result), or nil." [ctx ops]
+  (loop [os (seq ops)]
+    (when-let [[o & more] os]
+      (cond (not (live?)) nil
+            (= 'js.result (:name o)) (first (:args o))
+            :else (do (one! ctx o) (recur more))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a function: its pieces (its body; a derived constructor's this and a module's body, which jsi enters later), each a Go function
+
+(defn- all-ops "Every op of region R, PIECE the piece it is in: [PIECE OP]." [r piece n]
+  (mapcat (fn [o] (cons [piece o] (mapcat #(all-ops % (if ('#{js.derived-return js.module-body} (:name o)) (swap! n inc) piece) n) (:regions o)))) (:ops r)))
+
+(defn- slot-names
+  "The slots op O names, [ATTRIBUTE SLOT], by its attributes' kinds in jsi's table; js.arguments' :cells are slots, which the table calls numbers."
+  [o]
+  (for [[ky {:keys [kind]}] (:attr-spec (spec o)) :let [v (get (:attrs o) ky)]
+        s (case kind :slot (when (some? v) [v]) :slots v :captures (keep (fn [[w s]] (when (= :cell w) s)) v) (when (= ['js.arguments :cells] [(:name o) ky]) v))]
+    [ky s]))
+
+(defn- variable? "Whether op O takes the slot its attribute KY names as a variable: any other needs it in the frame." [o ky]
+  (case (short-name o)
+    ("get-local" "set-local" "init-local") (and (or (not (:const (:attrs o))) (mutant? "const-slot")) (not (:bind-this (:attrs o))))
+    "block" (= ky :holes)
+    false))
+
+(defn- locals
+  "The slots a function may keep in Go variables: named by nothing but js.get-local, js.set-local (not a constant's, not this), js.init-local and
+  a block's :holes, all in one piece."
+  [r]
+  (let [seen (volatile! {}) not! (fn [s] (vswap! seen assoc s (if (mutant? "lose-cell") 0 :frame)))
+        note! (fn [piece s] (vswap! seen update s #(cond (nil? %) piece (or (= % piece) (mutant? "one-piece")) % :else :frame)))]
+    (doseq [[piece o] (all-ops r 0 (atom 0)) [ky s] (slot-names o)] (if (variable? o ky) (note! piece s) (not! s)))
+    (set (keep (fn [[s p]] (when-not (= :frame p) s)) @seen))))
+
+(defn- function-target [kept]
+  {:name "js" :tag "js" :blocks (fn [r] r) :own-handlers? true :drops? true
+   :line (fn [n] (list '.AOTAt 'f (list 'aget 'ops (max 0 (long n))))) :go-on (fn [n] (list 'set! '(.-PC f) n)) :pc '(.-PC f)
+   :write (fn [es] (list* 'rt/AOTKeep 'f es)) :read (fn [i] (list 'rt/AOTKept 'f i)) :taken '(rt/AOTTaken f)
+   :failed '(.Abrupt ag) :raised identity :kept kept :waits? '(== ctl rt/CtlSuspend) :suspend '(return nil rt/CtlSuspend)
+   :handle '(.Catch ag) :fail '(return nil rt/CtlThrow) :bad '(panic (addr (lit rt/Abort :Reason "internal: a compiled body entered at a place it does not have")))
+   :value 'rt/Value :none nil
+   :vars (into '[tmp rt/Value ctl rt/Ctl b bool] (mapcat (fn [s] [(lvar s) 'rt/Value]) (sort (:local *f*)))) :lets '[ag (.Agent f) ops (addr (.-ops u))]})
+
+(def ^:private sig '[^{:tag (* unit)} u ^{:tag (* rt/Frame)} f])
+(defn- region-of "A piece as a rt.Region." [nm] (list 'fn '[^{:tag (* rt/Frame)} f ^rt/Value _] :results '[rt/Value rt/Ctl] (list 'return (list nm 'u 'f))))
+
+(declare check-kept check-slots)
+
+(def ^:private max-blocks
+  "The most blocks a function is compiled of (MC-51): the walk and Go's compiler take more than their share past it (2,551 blocks 70 s, 5,101 more
+  than 150 s and 5.7 GB). A larger one stays on jsi's machine, by name and counted, the rest of its unit compiled."
+  3000)
+
+(defn- piece!
+  "Region R as a Go function of its own; HOW :value (its value is given) or :body. Its rt.Region."
+  [r how]
+  (let [i (dec (long (:pieces (swap! (:state *f*) update :pieces inc)))) nm (symbol (if (zero? i) (:nm *f*) (str (:nm *f*) "_" i)))
+        uses (frequencies (mapcat (comp :args second) (all-ops r 0 (atom 0))))
+        defined (set (concat (:args r) (mapcat (fn [[_ o]] (concat (:res o) (mapcat :args (:regions o)))) (all-ops r 0 (atom 0)))))
+        _ (when-let [v (first (remove defined (keys uses)))] (refuse "a region entered later reads %" v ", a value of the function around it"))
+        s (atom {:blocks [] :cur nil :st nil :uses uses :n 0 :pc 0})
+        blocks (binding [*s* s]
+                 (let [ctx {:prompt nil :floor 0 :frame nil}]
+                   (open! {:name "start" :lay []} ctx)
+                   (let [v (ops! ctx (:ops r))]
+                     (when (live?)
+                       (when (and (= :value how) (nil? v)) (refuse "a value region without a value"))
+                       (shut! {:kind :return :in (if v [v] []) :pop 0 :value (fn [[x]] (list 'return (or x nil) 'rt/CtlNormal))}))))
+                 (:blocks @s))
+        _ (when (> (count blocks) (long max-blocks)) (throw (ex-info (str (count blocks) " blocks, more than " max-blocks) {:js/large true})))
+        waits? (pos? (long (:pc @s)))
+        kept (if (and waits? (not (or (mutant? "lose-local") (mutant? "lose-local-run")))) (mapv lvar (sort (:local *f*))) [])
+        t (function-target kept)
+        body (gr/function t blocks)]
+    (when (and waits? (not (:waits? *f*))) (refuse "a wait in a function of kind " (:kind *f*)))
+    (when-not (mutant? "lose-local-run") (check-kept nm body))
+    (swap! (:state *f*) update :keep max (gr/kept t body))
+    ;; a boundary's side (em/*count*, doc/core/SPEC.md §36.22): the function's first piece marks its entry in the package's Entered
+    (swap! *p* update :funcs conj (list* 'go/func nm (str nm " is " (:doc *f*) (when (pos? i) ", a region entered later") ".\n") sig :results '[rt/Value rt/Ctl]
+                                         (if (and em/*count* (zero? i)) (cons (list 'aset 'Entered (:i *f*) true) body) body)))
+    (region-of nm)))
+
+(def ^:private suspending "The kinds of function jsi runs on a coroutine; a module's body may wait too." #{:generator :generator-method :async :async-arrow :async-method :async-generator :async-generator-method :module})
+
+(defn- function! "Js.func F, the package's I-th, compiled: the form of its rt.AOTBody, one without a :Body when it is left to jsi's machine." [i f]
+  (let [before @*p* {:keys [kind regs sym] :as a} (:attrs f) r (first (:regions f)) state (atom {:pieces 0 :keep 0}) local (locals r)]
+    (binding [*f* {:nm (str "code" i) :i i :kind kind :waits? (contains? suspending kind) :local local :state state
+                   :doc (str sym (when (seq (:name a)) (str ", " (str/replace (kj/escape-lone (pr-str (:name a))) #"[\n\r]" " "))))}]
+      (try
+        (check-slots f local)
+        (let [b (piece! r :body)]
+          (list 'lit 'rt/AOTBody :Body b :Regs regs :Keep (:keep @state) :Split (contains? suspending kind)))
+        (catch arbace.lang.ExceptionInfo e
+          (when (:js/large (ex-data e)) (reset! *p* (update before :left conj [sym (name (or kind :normal)) (.getMessage e)])))
+          (cond
+            (:js/large (ex-data e)) (list 'lit 'rt/AOTBody :Regs regs)
+            (:core/managedc (ex-data e)) (refuse sym " (" (name (or kind :normal)) "): " (str/replace-first (.getMessage e) "managedc: " ""))
+            :else (throw e)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the check of what a wait keeps, on the finished forms (§32.41, MC-49)
+
+(defn- kept-var? [x] (and (symbol? x) (nil? (namespace x)) (re-matches #"[sl][0-9]+" (name x))))
+
+(defn- reads "The variables form X reads." [x]
+  (cond (symbol? x) (if (kept-var? x) #{x} #{})
+        (and (seq? x) (= 'quote (first x))) #{}
+        (coll? x) (into #{} (mapcat reads) x)
+        :else #{}))
+
+(defn- check-kept
+  "The function NM's finished body, or a refusal: whatever the code entered at a wait's number reads before it is assigned has been written in
+  the frame at that wait and is read back from the same place; at the start no value waits. Read from the forms alone, nothing the lowering
+  knows is asked."
+  [nm body]
+  (let [stmts (nnext (first body)) sw (first (filter #(and (seq? %) (contains? '#{switch goto} (first %))) stmts))
+        code (rest (drop-while #(not (identical? sw %)) stmts))
+        entries (if (= 'goto (first sw)) {0 (second sw)} (into {} (map (fn [[_ [pc] g]] [pc (second g)]) (nnext sw))))
+        live (atom {}) text (atom {})
+        run (fn run [ss after]
+              (reduce (fn [out s]
+                        (if-not (seq? s) (into out (reads s))
+                          (case (first s)
+                            goto (get @live (second s) #{})
+                            return (reads (rest s))
+                            panic (reads (rest s))
+                            label (let [[_ l x] s v (run [x] out)] (swap! live assoc l v) (swap! text assoc l x) v)
+                            do (run (rest s) out)
+                            when (let [[_ c & b] s [bind c b] (if (vector? c) [c (first b) (rest b)] [nil c b])]
+                                   (into (into out (run b out)) (concat (reads c) (reads bind))))
+                            set! (let [[_ t e] s ts (if (and (seq? t) (= 'values (first t))) (rest t) [t])]
+                                   (into (reduce disj out (filter symbol? ts)) (concat (reads e) (mapcat reads (remove symbol? ts)))))
+                            (into out (reads s)))))
+                      after (reverse ss)))]
+    (loop [n 0] (let [before @live] (run code #{}) (when (not= before @live) (when (> n 10000) (refuse "internal: the values of " nm " do not settle")) (recur (inc n)))))
+    (when-let [v (first (filter #(= \s (first (name %))) (get @live (entries 0) #{})))] (refuse nm " reads " v " before it has a value"))
+    ;; what each wait writes, by the number it stores behind it
+    (let [wrote (volatile! {}) order (vec (mapcat (fn f [s] (if (and (seq? s) (= 'label (first s))) (cons s (f (nth s 2))) [s])) code))]
+      ((fn w [x] (when (and (seq? x) (= 'when (first x)))
+                   (let [k (first (filter #(and (seq? %) (= 'rt/AOTKeep (first %))) x)) p (first (filter #(and (seq? %) (= 'set! (first %)) (= '(.-PC f) (second %))) x))]
+                     (when p (vswap! wrote assoc (nth p 2) (vec (nnext k))))))
+         (when (and (coll? x) (not (symbol? x))) (run! w x))) code)
+      (doseq [[pc l] entries :when (not= 0 pc)]
+        (when-let [v (first (sort-by str (get @live l #{})))]
+          (refuse "the frame is not told of " v ", which the code of " nm " entered at " pc " reads"))
+        (let [stub (->> (drop-while #(not (and (seq? %) (= 'label (first %)) (= l (second %)))) order) rest (take-while #(not (and (seq? %) (= 'goto (first %))))))
+              from-frame (fn [ss] (keep (fn [s] (when (and (seq? s) (= 'set! (first s)) (seq? (nth s 2)) (= 'rt/AOTKept (first (nth s 2)))) [(last (nth s 2)) (second s)])) ss))
+              back (from-frame stub) given (get @wrote pc)]
+          (when-let [[_ v] (first (from-frame (drop-while #(not= '(rt/AOTTaken f) %) stub)))]
+            (refuse nm " entered at " pc " takes " v " from the frame after it was emptied"))
+          (when (nil? given) (refuse "internal: " nm " is entered at " pc ", where nothing leaves it"))
+          (when-let [[i v] (first (filter (fn [[i v]] (not= v (get given i))) back))]
+            (refuse nm " entered at " pc " takes " v " from the place of " (or (get given i) "nothing"))))))))
+
+(defn- check-slots
+  "Function F's slots LOCAL, kept in Go variables, or a refusal: an operation that looks for one of them in the frame, or for a closure, would
+  not find it, nor would one in another piece, a Go function of its own. Asked of every operation again, whatever chose the slots."
+  [f local]
+  (reduce (fn [pieces [piece o ky s]]
+            (when-not (case (:name o) (js.get-local js.set-local js.init-local) (not (or (:const (:attrs o)) (:bind-this (:attrs o)))) js.block (= ky :holes) false)
+              (refuse (:name o) " looks for the slot " s " in the frame, and it is kept in a variable"))
+            (when-not (= piece (get pieces s piece)) (refuse (:name o) " looks for the slot " s " in a region entered later, and it is a variable of the function around it"))
+            (assoc pieces s piece))
+          {} (for [[piece o] (all-ops (first (:regions f)) 0 (atom 0)) [ky s] (slot-names o) :when (contains? local s)] [piece o ky s])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a unit
+
+(defn- numbered "F with every op's number, :n, the unit's own." [f n]
+  (letfn [(go [o] (let [i (swap! n inc)] (cond-> (assoc o :n i) (:regions o) (update :regions (fn [rs] (mapv (fn [r] (update r :ops #(mapv go %))) rs))))))] (go f)))
+
+(defn- value-first
+  "The control's fault: in a[k] = v the operations of v before those of k."
+  [ops]
+  (if-let [i (first (keep-indexed (fn [i o] (when (= 'js.set (:name o)) i)) ops))]
+    (let [[_ ky v] (:args (nth ops i)) at (fn [x] (first (keep-indexed (fn [j o] (when (some #{x} (:res o)) j)) ops)))
+          a (at (first (:args (nth ops i)))) kk (at ky) vv (at v)]
+      (if (and a kk vv (< (long a) (long kk) (long vv)))
+        (vec (concat (subvec ops 0 (inc (long a))) (subvec ops (inc (long kk)) (inc (long vv))) (subvec ops (inc (long a)) (inc (long kk))) (subvec ops (inc (long vv)))))
+        ops))
+    ops))
+
+(defn- faulty [f] (letfn [(go [o] (cond-> o (:regions o) (update :regions (fn [rs] (mapv (fn [r] (update r :ops #(value-first (mapv go %)))) rs)))))] (if (mutant? "value-first") (go f) f)))
+
+(defn- lifted "Unit U's functions in jsi's dialect, held to its table." [u]
+  (let [[h ops] (try (kj/lift-unit u) (catch arbace.lang.ExceptionInfo e (if (:core/js (ex-data e)) (refuse (.getMessage e)) (throw e))))
+        back (try (jd/verify-unit *table* (read-string (str "[" (jd/print-unit *table* h ops) "\n]")))
+                  (catch arbace.lang.ExceptionInfo e (if (::jd/bad (ex-data e)) (refuse (.getMessage e)) (throw e))))]
+    back))
+
+(defn- package-of "The declarations of unit U's package, KEY jsi's key of it and NAME its source's name: [DECLS FUNCTIONS LEFT], LEFT the
+  functions left to jsi's machine, [SYMBOL KIND WHY] each." [u ky nm]
+  (binding [*p* (atom {:ops [] :index {} :fields [] :consts {} :funcs [] :left []})]
+    (let [n (atom 0) fs (mapv #(faulty (numbered % n)) (lifted u)) bodies (vec (map-indexed function! fs))
+          {:keys [ops fields funcs left]} @*p*]
+      [(concat
+         [(list 'go/type 'unit "unit is what the unit's functions share: its operations, their statics and the constants.\n"
+                (list* 'struct (tagged 'ops (list 'array (count ops) '(* ir/Op))) (map (fn [[f tag]] (tagged f tag)) fields)))]
+         funcs
+         [(list 'go/func 'bodies "bodies makes them for one attaching of the unit.\n" '[^{:tag (slice (* ir/Op))} list] :results '[(slice rt/AOTBody)]
+                (list* 'let '[u (addr (lit unit))]
+                       (concat ['(copy (subslice (.-ops u) _) list)] (mapcat #(nth % 2) fields) [(list 'return (list* 'lit '(slice rt/AOTBody) bodies))])))
+          (if em/*count*
+            ;; a boundary's side: registered when its host attaches it (Attach), so that a run on the evaluator or jsi's machine
+            ;; alone never finds it; its functions' entries counted
+            (list 'go/func 'Attach "Attach registers the unit, its functions compiled, for jsi's next attaching of it.\n" [] (list 'corejs/Compiled ky nm (str/join "\n" ops) 'bodies))
+            (list 'go/func 'init [] (list 'corejs/Compiled ky nm (str/join "\n" ops) 'bodies)))]
+         (when em/*count* [(list 'go/var ['Entered (list 'make '(slice bool) (count fs))])]))
+       (- (count fs) (count left)) left])))
+
+(defn- funcs-of "For a refusal's control: U, the forms of a script, compiled." [u]
+  (package-of (assoc u :header {:source {:crop :js :goal :script :strictness :sloppy :key ""}}) "" ""))
+
+(defn- unit-of [core]
+  (let [u (k/read-unit (slurp core))] (when-let [p (first (:problems u))] (refuse "the unit: " p)) u))
+
+(defn- lines [f] (map #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp f)))))
+(defn- why "nil, or the reason F is refused." [f]
+  (try (f) nil (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) (str/replace-first (.getMessage e) "managedc: " "") (throw e)))))
+
+(def ^:private files ["arbace/kernel/managedc/graph.ae" "arbace/kernel/managedc/js.ae" "arbace/kernel/js.ae" "test/js/dialect.edn"])
+
+(defn- dialect-part "The dialect's table (test/js/dialect.edn, *table*'s file) as the part of each file's key." [root]
+  (ms/file-part "dialect" (str root "/test/js/dialect.edn")))
+
+(defn- stored-package
+  "The script or module CORE's package through the units' store (§39.12): the file's bytes, its source's name, the dialect (DIALECT, its
+  part) and the mutant its parts; U given the unit read (the judge's controls run this one)."
+  [dialect source core u]
+  (ms/through ["js" source core] [(ms/file-part "unit" core) ["source" source] dialect (ms/mutant-part)]
+              (fn [] (vreset! u (unit-of core)) (package-of @u (get-in @u [:header :source :key] "") source))))
+
+(defn- emit
+  "The script or module CORE's package written, or its refusal's line. What is made of it through the units' store (§39.12): the file's
+  bytes, its source's name, the dialect (DIALECT, its part) and the mutant its parts."
+  [dig dialect src [source goal core]]
+  (let [out (volatile! nil) u (volatile! nil)
+        w (why (fn [] (vreset! out (stored-package dialect source core u))))]
+    (if w
+      (println (str "refused\t" source "\t" goal "\t" (or (get-in @u [:header :source :key]) "-") "\t" (or (re-find #"js\.[a-z-]+" w) "-") "\t" (str/replace w #"[\t\n]" " ")))
+      (let [[decls n left] @out nm (str "m" (subs (mu/forms-key {:forms [(slurp core) source dig (or em/*mutant* "")]}) 0 16)) path (str "arbace/jsmc/" nm)]
+        (em/write-package! src path nm '[[corejs "arbace/corejs"] [ir "arbace/js/ir"] [rt "arbace/js/rt"]]
+                           (str "generated by arbace.kernel.managedc.js from " (subs core (inc (.lastIndexOf ^String core "/"))) "; do not edit") decls)
+        (doseq [[sym kind text] left] (println (str "left\t" source "\t" goal "\t" sym " (" kind "): " text)))
+        (println (str path "\t" n))))))
+
+(defn -main [& [cmd & args]]
+  (let [table #(jd/read-table (str % "/test/js/dialect.edn"))
+        rc (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT")) em/*u* (em/new-unit)]
+             (try
+               (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
+               (case cmd
+                 "emit" (ms/with-store "js"
+                          (let [[root src lst] args dig (mc/digest root files) dialect (dialect-part root)]
+                            (binding [*table* (table root)] (doseq [r (lines lst)] (emit dig dialect src r))) 0))
+                 "main" (let [[src left & ps] args]
+                          (em/write-package! src "arbace/jsmc/prog" "main" (into '[[aotjsi "arbace/aotjsi"] [corejs "arbace/corejs"]] (map (fn [p] ['_ p]) ps))
+                                             "generated by arbace.kernel.managedc.js; do not edit"
+                                             [(list* 'go/func 'main [] (concat (for [[ky op source] (lines left)] (list 'corejs/Left ky op source)) ['(corejs/Run aotjsi/Main)]))])
+                          0)
+                 "bound" (let [[root core src path source] args dig (mc/digest root files) u (unit-of core)
+                               ky (get-in u [:header :source :key])]
+                           ;; a boundary program's JavaScript side (doc/core/SPEC.md §36.22, CR8-J16): its functions counted, the unit
+                           ;; registered under jsi's key of SOURCE when its host calls Attach
+                           (when-not (and (string? ky) (seq ky)) (refuse "a boundary's JavaScript side whose unit has no :key"))
+                           (when (mutant? "refuse-side") (refuse "the control refuse-side: the side refused as a unit the compiler cannot take is (doc/core/SPEC.md §36.31)"))
+                           (let [[decls n left] (binding [*table* (table root) em/*count* true] (package-of u ky source))]
+                             (em/write-package! src path (last (str/split path #"/")) '[[corejs "arbace/corejs"] [ir "arbace/js/ir"] [rt "arbace/js/rt"]]
+                                                (str "generated by arbace.kernel.managedc.js from unit " (subs (mu/forms-key {:forms [(slurp core) source dig (or em/*mutant* "") "count"]}) 0 16)
+                                                     " (" source "); do not edit")
+                                                decls)
+                             (doseq [[sym kind text] left] (println (str "left\t" source "\tscript\t" sym " (" kind "): " text)))
+                             (println (str "managedc: the boundary's JavaScript side " path " of " source ": " n " of " (+ (long n) (count left)) " functions compiled"))
+                             0))
+                 "census" (binding [*table* (table (first args))]
+                            (reduce (fn [rc [source goal core]] (let [w (why #(package-of (unit-of core) "" ""))] (println (str source "\t" goal "\t" (or w "ok"))) (if w 1 rc))) 0 (lines (second args))))
+                 "refused" (binding [*table* (table (first args))] (mc/refusals (second args) (keyword (nth args 2)) funcs-of))
+                 (do (println "usage: arbace.kernel.managedc.js emit ROOT SRC LIST | main SRC LEFT PACKAGE... | bound ROOT CORE SRC PATH SOURCE | census ROOT LIST | refused ROOT FILE CROP") 2))
+               (catch arbace.lang.ExceptionInfo e
+                 (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
+    (shutdown-agents)
+    (System/exit rc)))

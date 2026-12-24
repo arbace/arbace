@@ -5,7 +5,7 @@
   of the program with code is a Go function of package-level name fID, the Native of its Func (ci.Enter's
   frame in the C stack, its slots Go locals), raised into the core's flat dialect and compiled there
   (arbace.kernel.flatc, doc/core/SPEC.md §12.5: its expressions from the dialect's bodies, its control, its
-  temporaries and its gotos the compiler's; FL11 (a), §12.11). What is here is the package around the
+  temporaries and its gotos the compiler's; FL11 (a), §12.12). What is here is the package around the
   functions, a library unit's package, and the lists. The program's data (fn, native, static, data, at,
   alias, fnalias, start) stays node program text, loaded by ci's Loader as on the interpreted path, so both
   lay out memory alike. A node or a jump the compiler cannot express is refused, with its reason (class aot-*).
@@ -54,6 +54,21 @@
     (case (nth c 2) core.code [:code (lng (:fn (:attrs (apply hash-map (drop 4 c)))))] unit.init [:init])
     (case (head c) "code" [:code (second c)] "init" [:init] nil)))
 
+(defn- nm "A word of a node: a string or a bare word." ^String [x] (if (string? x) x (name x)))
+
+(def ^:private watch-names
+  "The functions whose presence in a program's link lets a signal come between two system calls, or another thread run: a
+  handler installed (musl's sigaction, signal and their kin all call __libc_sigaction), an interval timer (alarm, ualarm,
+  setitimer, timer_settime) or a thread (__clone, pthread_create's), and syscall, through which a program reaches any of them
+  without naming one (the reading of crt-signals-1223's notes)."
+  #{"__libc_sigaction" "sigaction" "signal" "bsd_signal" "sigset" "alarm" "ualarm" "setitimer" "timer_settime" "__clone"
+    "clone" "pthread_create" "thrd_create" "syscall"})
+
+(defn- watch?
+  "Whether the node program cmds names one of watch-names (a fn or native command)."
+  [cmds]
+  (boolean (some (fn [c] (and (#{"fn" "native"} (head c)) (> (count c) 2) (contains? watch-names (nm (nth c 2))))) cmds)))
+
 (defn- text-of [cmds]
   (binding [*print-length* nil *print-level* nil]
     (let [sb (StringBuilder.)] (doseq [c cmds] (.append sb (pr-str c)) (.append sb "\n")) (str sb))))
@@ -74,7 +89,8 @@
         {:keys [decls vars]}
         (@flatc-functions
          (mapv (fn [[_ _ c]] [c nil]) own)
-         {:tls (for [[k c] kinds :when (and (= k :data) (= "static" (head c)) (> (count c) 4) (= 2 (lng (nth c 4))))] (lng (second c)))
+         {:watch (watch? cmds)
+          :tls (for [[k c] kinds :when (and (= k :data) (= "static" (head c)) (> (count c) 4) (= 2 (lng (nth c 4))))] (lng (second c)))
           :compiled (for [[k id] own :when (= k :code)] id)
           :pre-fns (into {} (for [[k pk id sym] kinds :when (and (= k :pre) (= pk :code))] [id sym]))
           :refused (fn [_ e] (let [[cls m] (refusal e)] (throw (ex-info m {:cf2g/refused cls} e))))})
@@ -240,7 +256,8 @@
                      (loop []
                        (when-let [^String l (.poll q)]
                          (let [[id base std argstr rdn pkg] (str/split l #"\t" -1)
-                               opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
+                               ;; a300's F5: the judge's -O0 last (arbace.c.run/run-options)
+                               opts ((resolve 'arbace.c.run/run-options) ((resolve 'arbace.repr.c.host/list-opts) std argstr))
                                r (try
                                    (let [u (read-unit h opts base rdn)]
                                      (if (not= :ok (:status u))
@@ -363,7 +380,9 @@
                                           (map (fn [[id why]] [id :fail (str "differs from a passing interpreted run: " why)]) differ-bad)
                                           ((resolve 'arbace.c.run/report-record) cmp (boolean record))
                                           ;; GTS81 (a): the negative controls (test/c/controls.edn, :run), result's rule on the compiled runs
-                                          ((resolve 'arbace.c.run/controls-failing) "ci aot judge" work refs corpora))))]
+                                          ((resolve 'arbace.c.run/controls-failing) "ci aot judge" work refs corpora)))
+                          ;; fail-open-1222 (main's review, finding 2): a judgment of no row judged nothing, no pass
+                          (when (empty? rows) [["-" :fail "no program judged (the run's lists are empty)"]]))]
       ((resolve 'arbace.c.run/report-failing) failing)
       (System/exit (if (seq failing) 1 0)))))
 

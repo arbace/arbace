@@ -1073,9 +1073,19 @@
                                                           (empty? rs) (into out (runs pos n))
                                                           :else (let [[off tid] (first rs)]
                                                                   (recur (+ off 8) (rest rs)
-                                                                         (cond-> out (> off pos) (into (runs pos off)) true (conj [:ptr tid]))))))
+                                                                         (cond-> out (> off pos) (into (runs pos off)) true (conj [:ptr tid off]))))))
                                                  tys (mapv (fn [x] (if (= :ptr (first x)) 'ptr (first x))) segs)
-                                                 vals (mapv (fn [x] (if (= :ptr (first x)) ['ptr (alloc-sym! (second x))] [(first x) (second x)])) segs)]
+                                                 ;; (static-literal's SL-D4: a pointer into its allocation, the offset its bytes hold, CTFE's Pointer
+                                                 ;; offset, `getelementptr inbounds (i8, ptr @a, i64 OFF)` as const_alloc_to_llvm's scalar_to_backend
+                                                 ;; adds it; it was dropped, the pointer its allocation's start. Fault rf-ptr-offset: dropped)
+                                                 addend (fn [off] (reduce (fn [acc i] (+ (* acc 256) (Integer/parseInt (subs bs (* 2 (+ off (- 7 i))) (+ 2 (* 2 (+ off (- 7 i))))) 16)))
+                                                                          0N (range 8)))
+                                                 vals (mapv (fn [x] (if (= :ptr (first x))
+                                                                      (let [p (alloc-sym! (second x)) d (addend (nth x 2))]
+                                                                        ['ptr (if (or (zero? d) (static-fault? "rf-ptr-offset")) p
+                                                                                (list 'getelementptr :inbounds 'i8 ['ptr p] ['i64 (as-num (sext-const 64 (biginteger d)))]))])
+                                                                      [(first x) (second x)]))
+                                                            segs)]
                                              (vswap! gl assoc-in [:statics sy]
                                                      ;; (queue 566: one pointer alone is that value, const_alloc_to_llvm's single chunk:
                                                      ;; `_rust_extern_with_linkage_getrandom = internal global ptr @getrandom`)
@@ -2843,14 +2853,33 @@
                                        (emit! bb (list 'call 'void nm [['ptr (list :align (:align el)) (:v d)] ['ptr (list :align (:align el)) (:v s)] ['i64 bytes] ['i1 'false]]))
                                        (when target (br-or-merge bb t target)))
                                      ;; rustc_codegen_llvm's intrinsic.rs: volatile_store a `store volatile` of the immediate, its
-                                     ;; alignment the pointee's (1 unaligned); volatile_load a `load volatile` (scalars, as the corpus has)
+                                     ;; alignment the pointee's (1 unaligned); volatile_load a `load volatile`. A value of another layout (c-volatile-1222:
+                                     ;; a volatile struct's of C, read whole) as rustc 1.99.1 prints it: a memory one's store a memcpy with the
+                                     ;; volatile flag, a pair's one volatile store a half, and the load one `load volatile iN` of its N bits, stored
+                                     ;; into the destination (a pair's read back from a scratch alloca)
                                      ("volatile_store" "unaligned_volatile_store")
                                      (let [d (operand! bb (first args)) v (operand! bb (second args))
                                            el (layout lt (second (ty-struct (ty-of (first args)))))
-                                           sc (:scalar el)]
-                                       (when-not (and sc (string? (:ty v)) (not (:bool sc))) (unsupported (str "intrinsic " intrinsic " of a non-integer scalar")))
-                                       (emit! bb (list 'store [(symbol (:ty v)) (:v v)] ['ptr (:v d)] :volatile true
-                                                       :align (if (= intrinsic "unaligned_volatile_store") 1 (:align el))))
+                                           sc (:scalar el) align (if (= intrinsic "unaligned_volatile_store") 1 (:align el))
+                                           half! (fn [sc x ptr align]
+                                                   (when-not (string? (:ty x)) (unsupported (str "intrinsic " intrinsic " of a value of no scalar")))
+                                                   (let [[ty v] (cond (not (:bool sc)) [(symbol (:ty x)) (:v x)]
+                                                                      (boolean? (:v x)) ['i8 (if (:v x) 1 0)]
+                                                                      (= "i8" (:ty x)) ['i8 (:v x)]
+                                                                      :else (let [z (fresh!)] (emit! bb (list '= z (list 'zext (symbol (:ty x)) (:v x) 'i8))) ['i8 z]))]
+                                                     (emit! bb (list 'store [ty v] ['ptr ptr] :volatile true :align align))))]
+                                       (case (:kind el)
+                                         :zst nil
+                                         :scalar (half! sc v (:v d) align)
+                                         :pair (let [[sa sb off] (:pair el) [a b] (:pair v)]
+                                                 (half! sa a (:v d) align)
+                                                 (half! sb b (gep! bb (:v d) off) (restrict-align align off)))
+                                         :memory (let [s (or (:ref v) (unsupported (str "intrinsic " intrinsic " of a value not in memory")))
+                                                       nm (symbol "g" "llvm.memcpy.p0.p0.i64")]
+                                                   (declare! gl nm 'void [['ptr] ['ptr] ['i64] ['i1]])
+                                                   (emit! bb (list 'call 'void nm [['ptr (list :align align) (:v d)] ['ptr (list :align (:align s)) (:ptr s)]
+                                                                                   ['i64 (:size el)] ['i1 'true]])))
+                                         (unsupported (str "intrinsic " intrinsic " of this layout")))
                                        (when target (br-or-merge bb t target)))
                                      ;; typed_swap_nonoverlapping at -O0 (mir/intrinsic.rs: not optimizing, the fallback body is not used):
                                      ;; builder.rs' typed_place_swap: the left value loaded (a memory value copied to an alloca first),
@@ -2901,11 +2930,21 @@
                                      ("volatile_load" "unaligned_volatile_load")
                                      (let [s (operand! bb (first args))
                                            el (layout lt (second (ty-struct (ty-of (first args)))))
-                                           sc (:scalar el) r (fresh!)]
-                                       (when-not (and sc (not (:bool sc))) (unsupported (str "intrinsic " intrinsic " of a non-integer scalar")))
-                                       (emit! bb (list '= r (list 'load (symbol (:mem sc)) ['ptr (:v s)] :volatile true
-                                                                  :align (if (= intrinsic "unaligned_volatile_load") 1 (:align el)))))
-                                       (assign! bb dest {:ty (:imm sc) :v r})
+                                           sc (:scalar el) align (if (= intrinsic "unaligned_volatile_load") 1 (:align el))
+                                           load! (fn [ty] (let [r (fresh!)] (emit! bb (list '= r (list 'load ty ['ptr (:v s)] :volatile true :align align))) r))
+                                           whole! (fn [pl] (let [ty (symbol (str "i" (* 8 (long (:size el)))))]
+                                                             (emit! bb (list 'store [ty (load! ty)] ['ptr (:ptr pl)] :align (:align pl)))))]
+                                       (case (:kind el)
+                                         :zst nil
+                                         :scalar (if (:bool sc)
+                                                   (let [a (load! 'i8) b (fresh!)]
+                                                     (emit! bb (list '= b (list 'trunc :nuw 'i8 a 'i1)))
+                                                     (assign! bb dest {:ty "i1" :v b}))
+                                                   (assign! bb dest {:ty (:imm sc) :v (load! (symbol (:mem sc)))}))
+                                         :pair (let [pl {:ptr (scratch! (:size el) (:align el)) :align (:align el) :ly el}]
+                                                 (whole! pl) (assign! bb dest (load-place! bb pl)))
+                                         :memory (whole! (place-of! bb dest))
+                                         (unsupported (str "intrinsic " intrinsic " of this layout")))
                                        (when target (br-or-merge bb t target)))
                                      "write_bytes"
                                      (let [d (operand! bb (first args)) v (operand! bb (second args)) c (operand! bb (nth args 2))

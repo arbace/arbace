@@ -4,7 +4,7 @@
 # Needs a complete forms cache to copy (CI_MUSL_TEST_SEED, default the checkout's, else the main checkout's): the test works on a
 # copy in .tmp/musl-lock-test through CI_MUSL_FORMS, writing its key as the checkout's (the forms are what a complete read made;
 # the index is what is under test).
-# By hand or `make musl-lock-test`: wired to no gate step.
+# The weekly step c-musl-lock, or by hand: `make ci-musl-lock-test`.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"

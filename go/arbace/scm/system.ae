@@ -7,36 +7,110 @@
 (in-ns 'go.arbace.scm)
 
 (go/file "system.go"
-  :imports [[fmt "fmt"] [os "os"] [filepath "path/filepath"] [strconv "strconv"] [strings "strings"]])
+  :imports [[fmt "fmt"] [os "os"] [filepath "path/filepath"] [strconv "strconv"] [strings "strings"] [unicode "unicode"]])
 
 (go/func ArgSymbolLoc ^{:tag (* Symbol)} [^string who ^any x] (ArgSymbol who x))
 
 ;; ---------------------------------------------------------------------------------------
-;; format (Chez's directives ~a ~s ~d ~% ~n ~~, as psyntax and programs use them)
+;; format (Chez's directives ~a ~s ~d ~% ~n ~~ ~? ~@? ~( ~), as psyntax, programs and the conditions' messages use them)
 
 (go/func Format "Format is Chez's format of control string f with args.\n" ^string [^string f ^{:tag (slice any)} args]
-  (let [^strings/Builder b (zero strings/Builder)
-        rs (conv (slice rune) f)
+  (let [^strings/Builder b (zero strings/Builder)]
+    (formatInto (addr b) f args)
+    (.String b)))
+
+(go/func formatInto
+  "formatInto writes Chez's format of f with args into b: ~a ~s ~d ~c ~% ~n ~~, ~? (a control string and its list of arguments),
+~@? (a control string over the arguments that follow) and ~( ~) (the text between lower-cased; ~:( each word capitalized, ~@(
+the first word, ~:@( upper-cased); the number of args used.\n"
+  ^int [^{:tag (* strings/Builder)} b ^string f ^{:tag (slice any)} args]
+  (let [rs (conv (slice rune) f)
         k 0]
     (for [i 0] (< i (len rs)) (inc! i)
       (let [c (aget rs i)]
         (if (and (== c \~) (< (+ i 1) (len rs)))
           (do
             (inc! i)
-            (switch (aget rs i)
-              (case [\a \A \d \D]
-                (when (< k (len args))
-                  (WriteTo (addr b) (aget args k) true)
-                  (inc! k)))
-              (case [\s \S]
-                (when (< k (len args))
-                  (WriteTo (addr b) (aget args k) false)
-                  (inc! k)))
-              (case [\% \n] (.WriteByte (addr b) \newline))
-              (case [\~] (.WriteByte (addr b) \~))
-              (default (.WriteRune (addr b) \~) (.WriteRune (addr b) (aget rs i)))))
-          (.WriteRune (addr b) c))))
-    (.String b)))
+            (let [at false
+                  colon false]
+              ;; the flags, : and @ in either order, before a directive
+              (while (and (< (+ i 1) (len rs)) (or (== (aget rs i) \@) (== (aget rs i) \:)))
+                (if (== (aget rs i) \@) (set! at true) (set! colon true))
+                (inc! i))
+              (switch (aget rs i)
+                (case [\a \A \d \D \c \C]
+                  (when (< k (len args))
+                    (WriteTo b (aget args k) true)
+                    (inc! k)))
+                (case [\s \S]
+                  (when (< k (len args))
+                    (WriteTo b (aget args k) false)
+                    (inc! k)))
+                ;; scheme-display-1223's named limit, cured (scheme-format-1223): the reader's "~? at char ~a of ~s"
+                (case [\?]
+                  (when (< k (len args))
+                    (let [v (aget args k)
+                          (values s ok) (assert (* String) v)]
+                      (inc! k)
+                      (if (not ok)
+                        (WriteTo b v false)
+                        (if at
+                          (set! k (+ k (formatInto b (string (.-R s)) (subslice args k))))
+                          (when (< k (len args))
+                            (let [(values xs _) (ListSlice (aget args k))]
+                              (inc! k)
+                              (formatInto b (string (.-R s)) xs))))))))
+                ;; scheme-format-1223 (a80665d's SD1): the i/o errors' "failed for ~a: ~(~a~)"
+                (case [\(]
+                  (let [j (formatCaseEnd rs (+ i 1))
+                        ^strings/Builder sub (zero strings/Builder)]
+                    (set! k (+ k (formatInto (addr sub) (string (subslice rs (+ i 1) j)) (subslice args k))))
+                    (.WriteString b (formatCase (.String sub) colon at))
+                    ;; past the closing ~) (its own flags too)
+                    (set! i (+ j 1))
+                    (while (and (< i (len rs)) (or (== (aget rs i) \@) (== (aget rs i) \:)))
+                      (inc! i))))
+                (case [\% \n] (.WriteByte b \newline))
+                (case [\~] (.WriteByte b \~))
+                (default (.WriteRune b \~) (.WriteRune b (aget rs i))))))
+          (.WriteRune b c))))
+    k))
+
+(go/func formatCaseEnd
+  "formatCaseEnd is the index of the ~ of the ~) closing the ~( whose text starts at from (nested ~( ~) counted); len(rs) when none.\n"
+  ^int [^{:tag (slice rune)} rs ^int from]
+  (let [depth 0]
+    (for [i from] (< i (len rs)) (inc! i)
+      (when (and (== (aget rs i) \~) (< (+ i 1) (len rs)))
+        (let [j (+ i 1)]
+          (while (and (< j (len rs)) (or (== (aget rs j) \@) (== (aget rs j) \:)))
+            (inc! j))
+          (when (< j (len rs))
+            (cond
+              (== (aget rs j) \() (inc! depth)
+              (== (aget rs j) \)) (do (when (== depth 0) (return i)) (dec! depth))))
+          (set! i j))))
+    (len rs)))
+
+(go/func formatCase
+  "formatCase is s as ~( ~) gives it: lower-cased; with colon each word capitalized; with at the first word alone; with both
+upper-cased.\n"
+  ^string [^string s ^bool colon ^bool at]
+  (when (and colon at)
+    (return (strings/ToUpper s)))
+  (when (not (or colon at))
+    (return (strings/ToLower s)))
+  (let [rs (conv (slice rune) (strings/ToLower s))
+        inWord false
+        words 0]
+    (range [i r rs]
+      (let [alnum (or (unicode/IsLetter r) (unicode/IsDigit r))]
+        (when (and alnum (not inWord))
+          (when (or colon (== words 0))
+            (aset rs i (unicode/ToUpper r)))
+          (inc! words))
+        (set! inWord alnum)))
+    (string rs)))
 
 (go/func hasDirectives ^bool [^string s]
   (strings/Contains s "~"))
@@ -44,11 +118,63 @@
 ;; ---------------------------------------------------------------------------------------
 ;; Chez's report of an uncaught raise
 
+(go/var ^{:tag any :doc "condFormatter, when set ($condition-formatter!, (chezscheme)'s format), makes a &format condition's text:
+a procedure of the control string and the irritants giving a string, or #f when its format refuses them (scheme-format-1223, SF1).\n"}
+  condFormatter)
+
+(go/func formatCondition
+  "formatCondition is a &format condition's message ms formatted with its irritants xs: by condFormatter, the library's format
+(every directive of Chez's), when set, and ok false when it refuses them (the message is then written as any other's, Chez's
+`~c with irritant 65`, sfmt-review.chez); without it by the runtime's Format. SFF1: a raise out of the formatter, by no handler of
+the program's (none is current while it runs), is ok false too, the machine's state restored, its wind list wound back: a report
+never ends in a panic.\n"
+  [^string ms ^{:tag (slice any)} xs] :results [^string res ^bool ok]
+  (when (!= condFormatter nil)
+    (let [m Cur
+          sk (.-k m) sn (.-n m) se (.-e m) sh (.-H m) sw (.-W m)]
+      (defer ((fn []
+               (let [r (recover)]
+                 (when (!= r nil)
+                   (let [(values _ u) (assert (* Uncaught) r)
+                         (values _ ra) (assert (* Raise) r)]
+                     (when (not (or u ra))
+                       (panic r))
+                     (set! (.-k m) sk)
+                     (set! (.-n m) sn)
+                     (set! (.-e m) se)
+                     (set! (.-H m) sh)
+                     ;; SFR1: the formatter's dynamic-wind and parameterize unwound, their after thunks run now
+                     (.WindBack m sw)
+                     (set! res "")
+                     (set! ok false)))
+                 (set! (.-H m) sh)))))
+      (set! (.-H m) nil)
+      (let [(values s sok) (assert (* String) (CallProc condFormatter (Str ms) (ListTail xs Null)))]
+        (if sok
+          (return (string (.-R s)) true)
+          (return "" false)))))
+  (return (Format ms xs) true))
+
+(go/func componentsText
+  "componentsText is Chez's report of a condition with no message (sfmt-cure.chez: a warning's non-continuable raise): its simple
+conditions by number and type name.\n"
+  ^string [^any obj]
+  (let [s "Exception occurred with condition components:"]
+    (range [i r (SimpleConditions obj)]
+      (set! s (+ s "\n  " (strconv/Itoa i) ". " (.-Name (.-Name (.-RTD r))))))
+    s))
+
 (go/func ConditionMessage
   "ConditionMessage is how Chez reports raised object obj at top level: \"Exception in WHO: MESSAGE\",
-the message formatted with the irritants when it has directives, else followed by \"with irritants
+the message of a &format condition formatted with the irritants, else followed by \"with irritant X\" or \"with irritants
 (...)\"; a non-condition \"Exception occurred with non-condition value V\"; a warning \"Warning in ...\".\n"
   ^string [^any obj]
+  ;; long data cut as Chez's report cuts them (write.ae's condText)
+  (let [st condText sd condDepth]
+    ;; SFW2: a report made inside another (a formatter's display-condition) leaves the outer one's cut as it was
+    (defer ((fn [] (set! condText st) (set! condDepth sd)))))
+  (set! condText true)
+  (set! condDepth 0)
   (when (not (IsCondition obj))
     (return (+ "Exception occurred with non-condition value " (WriteValue obj false))))
   (let [head "Exception"
@@ -64,19 +190,33 @@ the message formatted with the irritants when it has directives, else followed b
       (when (not hasIrr)
         (set! xs nil))
       (if hasMsg
-        (let [ms (WriteValue msg true)]
-          (if (hasDirectives ms)
-            (set! text (Format ms xs))
-            (do (set! text ms)
-                (when (> (len xs) 0)
-                  (set! text (+ text " with irritants " (WriteValue irr false)))))))
-        (set! text (+ "unknown condition " (WriteValue obj false))))
+        (let [ms (WriteValue msg true)
+              formatted false]
+          ;; Chez's display-condition: a &format condition's message formatted with its irritants; any other's, or one whose format
+          ;; refuses them, written as is, then " with irritant X" for one irritant, " with irritants (X ...)" for more
+          ;; (scheme-display-1223, edges.chez; scheme-format-1223, sfmt-review.chez)
+          (when (and (!= (CondPart obj CondFormat) nil) (hasDirectives ms))
+            (let [(values s ok) (formatCondition ms xs)]
+              (when ok
+                (set! text s)
+                (set! formatted true))))
+          (when (not formatted)
+            (set! text ms)
+            (cond
+              (== (len xs) 1) (set! text (+ text " with irritant " (WriteValue (aget xs 0) false)))
+              (> (len xs) 1) (set! text (+ text " with irritants " (WriteValue irr false))))))
+        (return (componentsText obj)))
       (+ head ": " text))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; psyntax's host
 
 (go/func init []
+  ;; scheme-display-1223: the text display-condition writes, Chez's report of a raised object (ConditionMessage)
+  (Def1 "$condition-text" (fn ^any [^any c] (NewString (ConditionMessage c))))
+  ;; scheme-format-1223 (SF1): (chezscheme) gives its format, so that errorf's, warningf's and assertion-violationf's control
+  ;; strings are formatted by every directive Chez's format has
+  (Def1 "$condition-formatter!" (fn ^any [^any p] (set! condFormatter (ArgProc "$condition-formatter!" p)) Unspec))
   (DefCtl "symbol-value" 1 1 (fn [^{:tag (* M)} m ^{:tag (slice any)} a] :results [any bool]
     (let [l (.LocOf m (ArgSymbol "symbol-value" (aget a 0)))]
       (when (== (.-V l) (conv any Unbound))
@@ -290,6 +430,18 @@ tools/psyntax/run.ss records Chez's.\n"
 
 (go/var ^{:tag bool :doc "ReportData makes Report print an uncaught raise as ConditionData (the driver's case mode).\n"} ReportData)
 
+(go/func reportRaise
+  "reportRaise writes an uncaught raise's report on stderr: the output ports flushed before its text is made and again after (what
+a formatter wrote, SFR1), then the text.\n"
+  [^any obj]
+  (FlushAll)
+  (let [^string s ""]
+    (if ReportData
+      (set! s (+ "SI-RAISE " (ConditionData obj)))
+      (set! s (ConditionMessage obj)))
+    (FlushAll)
+    (fmt/Fprintln os/Stderr s)))
+
 (go/func Report
   "Report runs f, the body of a program run: an uncaught raise is reported on stderr as Chez reports it
 (status 255), an exit ends with its status; output is flushed. It gives the exit status.\n"
@@ -299,10 +451,12 @@ tools/psyntax/run.ss records Chez's.\n"
               (when (!= r nil)
                 (type-switch [x r]
                   (case [(* Uncaught)]
-                    (FlushAll)
-                    (if ReportData
-                      (fmt/Fprintln os/Stderr (+ "SI-RAISE " (ConditionData (.-Obj x))))
-                      (fmt/Fprintln os/Stderr (ConditionMessage (.-Obj x))))
+                    (reportRaise (.-Obj x))
+                    (set! status 255))
+                  ;; scheme-format-1223 (A1): a raise from Go before the machine runs (a read error in the program's own
+                  ;; source, ReadProgram) is reported as an uncaught one
+                  (case [(* Raise)]
+                    (reportRaise (.-Obj x))
                     (set! status 255))
                   (case [(* ExitPanic)]
                     (FlushAll)

@@ -1,0 +1,255 @@
+#!/bin/bash
+# JavaScript programs compiled ahead of time through the core (doc/core/SPEC.md §32.40; arbace.kernel.managedc.js over
+# arbace.kernel.managedc.graph): each unit (a source at a goal, §29) lowered by jsi and onto the core (bin/lib/core/js's judge), its functions a
+# Go package, printed by repr/go into the module of jsi's runtime and the evaluator (bin/lib/core/js-build) and linked with them into one
+# driver, .tmp/core-js/mc/NAME: jsi's command, every verb, with these units compiled. A unit made while the program runs is the evaluator's.
+#   managed-js [-o NAME] FILE.js...    the driver of these files and the modules they import; MANAGEDC_MUTANT=NAME a control's fault. A unit
+#                                      refused, or a function too large (MC-51), is named and runs on jsi's machine, the others compiled, and the
+#                                      status is 1
+#   managed-js run FILE.js [ARGS...]   built, then run (its executable its own, removed with its directory; MANAGED_JS_KEEP=1 keeps both)
+#   managed-js own                     jsi's run cases and QuickJS's four tests (bin/jsi aot-own's list), nothing on jsi's machine
+#   managed-js essential [--only ID,...] [--list FILE]   test/js/essential-aot.txt's runs (or FILE's IDs; --only: those of them), each held to jsi's and
+#                                      to what its test expects
+#   managed-js sample [MUTANT...]      managed_js.js against jsi's machine, the refusals, what is left is named (large), the mutants of §32.42 (or these) each
+#                                      found
+#   managed-js speed [R]               managed_js_speed.js: compiled, on the evaluator, on jsi's machine, by jsi's own AOT
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd); work=$root/.tmp/core-js/mc
+. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"; . "$root/bin/lib/host.bash"; . "$root/bin/lib/core/named.bash"
+. "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/core/js"; . "$root/bin/lib/core/js-run"
+mod=$root/.tmp/core-js/mod jobs=${MANAGED_JS_JOBS:-2}
+mj_die() { echo "managed-js: $1" >&2; [ -z "${2:-}" ] || tail -20 "$2" >&2; exit 1; }
+mj_tool() { arbace_tool -m arbace.kernel.managedc.js "$@" 2>&1 | { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' || true; }; }
+mj_t262() { jscorp_root test262 2>/dev/null || true; }
+
+# mj_units W: W/all-runs.tsv's units (run-batch's lines) lowered and judged: W/index.tsv (SOURCE GOAL CORE)
+mj_units() {
+  local w=$1; mkdir -p "$w/s"
+  js_run_units "$w" "$(mj_t262)" "$w/all-runs.tsv"
+  js_shards "$w" "$jobs" "$w/core" > "$w/shards.log" 2>&1 || mj_die "the lowering" "$w/shards.log"
+  js_run_index "$w"
+  ! awk -F'\t' '$3 == "-"' "$w/index.tsv" | grep . >&2 || mj_die "a unit without its core"
+}
+
+# mj_missing W: what has no unit, named: an import that names no file (an error of the program as it runs, which jsi gives), a source that does
+# not parse at its goal, which is no program: W/unparsed
+mj_missing() {
+  awk -F'\t' '{ print "managed-js: no file " $1 ", which " $2 " imports: an error of the program as it runs" }' "$1/imports.missing" >&2
+  awk -F'\t' 'NR == FNR { at[$1] = $3 " (" $2 ")"; next } $2 == "error" { print "managed-js: not compiled: " at[$1] ": " $5 }' "$1/units.tsv" "$1"/s/*.lower > "$1/unparsed"
+  cat "$1/unparsed" >&2; [ -s "$1/index.tsv" ] || mj_die "nothing to compile"
+}
+
+# mj_link W NAME: W/index.tsv compiled and linked: $work/NAME; W/refused the units refused, W/large the functions too large
+mj_link() {
+  local w=${1:?} name=${2:?} i st=0; local -a pids=()
+  rm -rf "${w:?}/src" "${w:?}/print"
+  rm -f "${w:?}"/emit.*.list "${w:?}"/emit.*.log "${work:?}/${name:?}"
+  awk -v j="$jobs" -v w="$w" '{ print > (w "/emit." (NR % j) ".list") }' "$w/index.tsv"
+  for ((i = 0; i < jobs; i++)); do [ -s "$w/emit.$i.list" ] || continue; mj_tool emit "$root" "$w/src" "$w/emit.$i.list" > "$w/emit.$i.log" & pids+=($!); done
+  for i in "${pids[@]}"; do wait "$i" || st=1; done
+  cat "$w"/emit.*.log > "$w/emitted"
+  [ $st = 0 ] && [ "$(grep -c '^refused\|^arbace/jsmc/m' "$w/emitted")" = "$(wc -l < "$w/index.tsv")" ] || mj_die "not compiled" "$w/emitted"
+  grep '^refused' "$w/emitted" > "$w/refused" || true
+  grep '^left' "$w/emitted" > "$w/large" || true
+  awk -F'\t' '{ print "managed-js: not compiled: " $2 " (" $3 "): " ($1 == "left" ? $4 : $6) }' "$w/refused" "$w/large" >&2
+  awk -F'\t' -v OFS='\t' '{ print $4, $5, $2 }' "$w/refused" > "$w/left"
+  grep '^arbace/jsmc/m' "$w/emitted" | cut -f1 | LC_ALL=C sort -u > "$w/packages" || { [ -s "$w/refused" ] && return 3; mj_die "nothing compiled"; }
+  mj_tool main "$w/src" "$w/left" $(cat "$w/packages") > "$w/main.log" || mj_die "no main" "$w/main.log"
+  "$root/bin/build-go" --print-only --module arbace --layout lines --work "$w/print" "$w/src" > "$w/print.log" 2>&1 || mj_die "the Go forms do not print" "$w/print.log"
+  # the module is js-build's, one for all: its lock held while this program's packages are in it, so that another build at once, or js-build,
+  # waits; jsmc is this build's alone, whatever a build cut short left there
+  ( flock 9; rm -rf "${mod:?}/jsmc"; mkdir -p "$mod/jsmc"; cp -r "$w/print/mod/jsmc/." "$mod/jsmc/"
+    mj_go "$name" ./jsmc/prog "$w/build.log"; rm -rf "${mod:?}/jsmc" ) 9> "$root/.tmp/core-js/build.lock"
+}
+
+# mj_go NAME PACKAGE LOG: $work/NAME built from the evaluator's module
+mj_go() {
+  (cd "$mod" && env GOROOT="$(jscorp_goroot)" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 GOENV=off \
+     GOCACHE="${CORE_JS_GOCACHE:-$jsi_dir/gocache}" GOMAXPROCS="${GOMAXPROCS:-4}" "$(jscorp_goroot)/bin/go" build -p 2 -trimpath -buildvcs=false -o "$work/$1" "$2") > "$3" 2>&1 \
+    || mj_die "go build" "$3"
+}
+
+# mj_files W FILE...: W/all-runs.tsv of files, a line each
+mj_files() {
+  local w=$1 f g; shift; mkdir -p "$w"
+  for f in "$@"; do g=raw; [ "$(js_goal "$f")" != module ] || g=quickjs-module; printf 'file:%s\t%s\t%s\t-\n' "$(basename "$f")" "$g" "$(realpath "$f")"; done > "$w/all-runs.tsv"
+}
+
+# mj_run EXE OUT FILE [ARGS...]: FILE on EXE: OUT.out, .err, .rc; mj_static OUT: the functions of known units jsi's machine ran
+mj_run() {
+  local exe=$1 out=${2:?} f=$3 st=0; shift 3
+  rm -f "${out:?}.log"
+  ( cd "$root"; ulimit -v 8388608; js_run_clean; export CORE_JS_LOG=$out.log; [ -z "${MJ_UNITS:-}" ] || export CORE_JS_UNITS=$MJ_UNITS
+    exec timeout "${MANAGED_JS_TIMEOUT:-60}" "$exe" run --zone utc ${MJ_FLAGS:-} "$f" "$@" ) > "$out.out" 2> "$out.err" || st=$?
+  echo $st > "$out.rc"
+}
+mj_static() { local n; n=$(sed -n 's/^jsi aot: interp-static \([0-9]*\) .*/\1/p' "$1.err" | tail -1); echo "${n:-none}"; }
+mj_same() { cmp -s "$1.out" "$2.out" && cmp -s "$1.rc" "$2.rc" && cmp -s <(grep -v '^jsi aot:' "$1.err") <(grep -v '^jsi aot:' "$2.err"); }
+
+case ${1:-} in
+  run|own|essential|sample|speed) verb=$1; shift ;;
+  *) verb=build ;;
+esac
+mkdir -p "$work"
+[ -n "${MANAGED_JS_NOBUILD:-}" ] || "$root/bin/lib/core/js-build" --ensure > "$work/js-build.log" 2>&1 || mj_die "the evaluator's build" "$work/js-build.log"
+exe=$(jsi_exe)
+case $verb in
+  build|run)
+    name=prog; [ "${1:-}" != -o ] || { name=$2; shift 2; }
+    [ $# -ge 1 ] || { sed -n 's/^#   //p' "$0" >&2; exit 2; }
+    # a directory of this run's own, the executable in it, and gone with it (MANAGED_JS_KEEP=1 keeps it): two runs, or two builds of one
+    # name, at once shared NAME.d and NAME, so that one removed the other's units, or ran the other's program (leftovers-1222 row 41)
+    w=$(mktemp -d "$work/$name.d.XXXXXX"); [ -n "${MANAGED_JS_KEEP:-}" ] || trap 'rm -rf "${w:?}"' EXIT
+    if [ $verb = build ]; then mj_files "$w" "$@"; else mj_files "$w" "$1"; fi
+    mj_units "$w"
+    mj_missing "$w"; mj_link "$w" "${w##*/}/$name"
+    if [ $verb = build ]; then
+      mv -f "$w/$name" "$work/$name"
+      echo "built $work/$name ($(wc -l < "$w/index.tsv") units, $(wc -l < "$w/refused") refused, $(wc -l < "$w/large") functions too large)"
+      [ ! -s "$w/refused" ] && [ ! -s "$w/large" ] && [ ! -s "$w/unparsed" ] || exit 1
+      exit 0
+    fi
+    mj_run "$w/$name" "$w/run" "$@"; cat "$w/run.out"; cat "$w/run.err" >&2; exit "$(cat "$w/run.rc")" ;;
+  own|essential)
+    only= list=$root/test/js/essential-aot.txt listed=
+    # the options in any order, each once with its value; any other argument a usage error, status 2, before any work
+    # (judges-named-1223's review, F10: only the first was read, and --list L --only ID planned all of L and never named ID)
+    mj_usage() { echo "managed-js $verb: $1 (essential [--only ID,...] [--list FILE]; own takes none)" >&2; exit 2; }
+    while [ $# -gt 0 ]; do
+      [ $verb = essential ] || { echo "managed-js own: no --only or --list (its list is jsi's run cases and QuickJS's four tests)" >&2; exit 2; }
+      case $1 in
+        --only) [ -z "$only" ] || mj_usage "--only given twice"; [ -n "${2:-}" ] || mj_usage "--only names no ID"; only=$2; shift 2 ;;
+        --list) [ -z "$listed" ] || mj_usage "--list given twice"; [ -f "${2:-}" ] || mj_usage "--list ${2:-}: no such file"
+                list=$(realpath "$2") listed=1; shift 2 ;;
+        *) mj_usage "no option $1" ;;
+      esac
+    done
+    w=${work:?}/${verb:?}.d; rm -rf "${work:?}/${verb:?}.d"; mkdir -p "$w/s" "$w/plan" "$w/runs"; t262=$(jscorp_root test262)
+    if [ $verb = own ]; then
+      { for f in "$root"/test/js/jsi/run/*.js; do echo "own:$(basename "$f" .js)"; done; printf 'quickjs:tests/%s.js\n' test_closure test_language test_loop test_bigint; } > "$w/ids"
+    else grep -v '^#' "$list" | awk 'NF { print $1 }' | LC_ALL=C sort -u > "$w/ids"
+      # --only ID,...: whole IDs of the list, never a pattern; one the list lacks fails by its name (judges-named-1223's review, F7:
+      # a regex matched a substring and named nothing unsaid; bin/lib/core/named.bash)
+      if [ -n "$only" ]; then
+        tr ', ' '\n\n' <<< "$only" | awk NF > "$w/named"
+        named_unjudged "managed-js $verb" "$w/named" "$w/ids" "no run of $list" || exit 1
+        LC_ALL=C sort -u "$w/named" > "$w/ids"
+      fi
+    fi
+    ( work=$w/plan; . "$root/bin/lib/jsi/check.bash"; jsi_check_plan "$t262" ) > "$w/plan.tsv"
+    awk -F'\t' -v R="$t262" 'NR == FNR { want[$1] = 1; next } ($1 in want) && $2 == "run" { print $1 "\t" $4 "\t" ($3 ~ /^\// ? $3 : R "/" $3) "\t" $5 }' "$w/ids" "$w/plan.tsv" > "$w/runs.tsv"
+    awk -F'\t' -v OFS='\t' 'NR == FNR { want[$1] = 1; next } ($1 in want) && $2 == "run" && $6 != "" { print $1, $6, $7 }' "$w/ids" "$w/plan.tsv" > "$w/expect.tsv"
+    { grep '^own:' "$w/ids" || true; } | while read -r i; do printf '%s\traw\t%s\t-\n' "$i" "$root/test/js/jsi/run/${i#own:}.js"; done > "$w/own-runs.tsv"
+    cat "$w/runs.tsv" "$w/own-runs.tsv" > "$w/all-runs.tsv"; n=$(wc -l < "$w/all-runs.tsv")
+    [ "$n" = "$(wc -l < "$w/ids")" ] || mj_die "the plan: $n runs for $(wc -l < "$w/ids") IDs"
+    [ -z "$only" ] || named_unjudged "managed-js $verb" "$w/named" <(cut -f1 "$w/all-runs.tsv") "the plan has no run of it" || exit 1
+    mj_units "$w"; t0=$(date -u +%s); mj_link "$w" "$verb"
+    echo "managed-js $verb: $(wc -l < "$w/index.tsv") units, $(awk -F'\t' '/^arbace/ { s += $2 } END { print s + 0 }' "$w/emitted") functions compiled, $(wc -l < "$w/refused") units refused, $(wc -l < "$w/large") functions too large; compiled, printed and built in $(($(date -u +%s) - t0)) s"
+    bad=0
+    # a program that must be whole is refused when a unit is left to jsi's machine
+    if [ $verb = own ] && [ -s "$w/refused" -o -s "$w/large" ]; then echo "   FAIL $(wc -l < "$w/refused") units and $(wc -l < "$w/large") functions left to jsi's machine"; bad=1; fi
+    : > "$w/s/j.out"; : > "$w/s/c.out"
+    if [ -s "$w/runs.tsv" ]; then
+      js_run_batch "$exe" "$w/runs.tsv" "$w/s/j.out" "$t262"
+      ( export CORE_JS_LOG=$w/runs.log; ulimit -v 4194304; "$work/$verb" run-batch --harness "$t262/harness" "$w/runs.tsv" ) > "$w/s/c.out" 2> "$w/s/c.err" || true
+      # a run whose shard died, alone
+      awk -F'\t' 'NR == FNR { d[$1] = 1; next } !($1 in d)' "$w/s/c.out" "$w/runs.tsv" | while IFS= read -r l; do
+        printf '%s\n' "$l" > "$w/one"
+        ( ulimit -v 4194304; ulimit -t 60; timeout -s KILL 240 "$work/$verb" run-batch --harness "$t262/harness" "$w/one" ) > "$w/one.out" 2> "$w/one.err" || true
+        if [ -s "$w/one.out" ]; then cat "$w/one.out"; else printf '%s\taborted\t-\t0\t0\t-\t0\t0\t-\n' "${l%%$'\t'*}"; fi; done > "$w/s/retried"
+      cat "$w/s/retried" >> "$w/s/c.out"
+    fi
+    while IFS=$'\t' read -r id _ f _; do
+      o=$w/runs/${id#own:}; mj_run "$work/$verb" "$o" "test/js/jsi/run/${id#own:}.js"
+      if cmp -s "$o.out" "${f%.js}.out"; then r=completed; else r="another output than ${id#own:}.out"; fi
+      printf '%s\tcompleted\t-\t0\t0\n' "$id" >> "$w/s/j.out"; printf '%s\t%s\t-\t0\t0\t\t%s\t0\t%s\n' "$id" "$r" "$(mj_static "$o")" "$(tail -1 "$o.err")" >> "$w/s/c.out"
+    done < "$w/own-runs.tsv"
+    LC_ALL=C sort "$w/s/j.out" > "$w/jsi.out"; LC_ALL=C sort "$w/s/c.out" > "$w/core.out"
+    awk -F'\t' '{ print "jsi " $2 " " $3 " refused " $5 " " $6 }' "$w/refused" > "$w/units.log"; : > "$w/eval-units.txt"
+    js_run_judge "$w"
+    # (no-unit: a source jsi's front end rejects with the very error its test expects, so nothing to compile; js_run_judge)
+    awk -F'\t' '$2 != "equal" && $3 != "no-unit" { print "   " $1 ": " $2 " " $3 " " $5 ": jsi " $9 ", compiled " $10 }' "$w/rows.tsv" | cut -c1-300 | head -60
+    rt=$(cat "$w/runs.log" "$w"/runs/*.log 2>/dev/null | grep -c '^run-time ' || true)
+    awk -F'\t' -v v="$verb" -v rt="$rt" '{ n++; if ($3 == "no-unit") no++; else c[$2]++; if ($2 == "refused" && $3 != "no-unit") k[$3]++; if ($4 > 0) l++; if ($6 == "=") se++ }
+      END { s = ""; for (x in k) s = s " " x " " k[x]
+            printf "managed-js %s: %d runs: %d equal, %d with nothing to compile (the parse error their test expects), %d different, %d refused (%s); %d with a function on jsi'"'"'s machine; jsi'"'"'s steps in %d; %d units made at run time, the evaluator'"'"'s\n", v, n, c["equal"], no, c["different"], c["refused"], substr(s, 2), l, se, rt
+            exit c["equal"] + no != n }' "$w/rows.tsv" || bad=1
+    exit $bad ;;
+  sample)
+    # the fixture against jsi's machine, no function left to it; the refusals; then a fault in the compiler, each to be found in the fixture
+    d=$root/test/core/kernel bad=0 w=$work/sample.d; f=test/core/kernel/managed_js.js; rm -rf "${work:?}/sample.d"; mkdir -p "$w/runs"
+    mj_tool refused "$root" "$d/managed-refused.edn" js || bad=1
+    if [ $# = 0 ] || [[ " $* " = *" one-piece "* ]]; then ( export MANAGEDC_MUTANT=one-piece; mj_tool refused "$root" "$d/managed-refused.edn" js-one-piece ) || bad=1; fi
+    mj_files "$w" "$root/$f"; mj_units "$w"; mj_link "$w" sample; [ ! -s "$w/refused" ] && [ ! -s "$w/large" ] || bad=1
+    mj_run "$exe" "$w/runs/jsi" "$f"; mj_run "$work/sample" "$w/runs/core" "$f"
+    if mj_same "$w/runs/jsi" "$w/runs/core" && [ "$(mj_static "$w/runs/core")" = 0 ] && grep -qx 'done: ' "$w/runs/jsi.out"; then
+      echo "   ok   managed_js.js compiled ($(awk -F'\t' '/^arbace/ { s += $2 } END { print s }' "$w/emitted") functions): jsi's output, none on its machine"
+    else echo "   FAIL managed_js.js: $(diff "$w/runs/jsi.out" "$w/runs/core.out" | head -3 | tr '\n' ' ' | cut -c1-300) (on jsi's machine: $(mj_static "$w/runs/core"))"; bad=1; fi
+    # a function past MC-51's bound beside a small one, and an import that names no file: each named, jsi's output, the one function counted
+    if [ $# = 0 ] || [[ " $* " = *" large "* ]]; then
+      l=$work/large.d; rm -rf "${work:?}/large.d"; mkdir -p "$l/runs"
+      { echo 'const e = await import("./none.js").catch((e) => e.name); const g = (x) => x & 7; function f(a) { let r = 0;'
+        awk 'BEGIN { for (i = 0; i < 1100; i++) print "  { const v = g(a + " i "); if (v > 3) r += v; }" }'; echo '  return r; } print(`${e} ${f(1)} ${g(9)}`);'; echo 'export {};'; } > "$l/large.js"
+      st=0; ( mj_files "$l" "$l/large.js"; mj_units "$l"; mj_missing "$l"; mj_link "$l" large ) 2> "$l/log" || st=$?
+      MJ_FLAGS=--module; mj_run "$exe" "$l/runs/jsi" "$l/large.js"; [ $st != 0 ] || mj_run "$work/large" "$l/runs/core" "$l/large.js"; MJ_FLAGS=
+      if [ $st = 0 ] && mj_same "$l/runs/jsi" "$l/runs/core" && grep -qE '^[A-Za-z]*Error [0-9]+ 1$' "$l/runs/jsi.out" && [ "$(mj_static "$l/runs/core")" = 1 ] && grep -q '^managed-js: no file .*/none.js, which .*/large.js imports' "$l/log" &&
+         grep -q '^managed-js: not compiled: .*large.js (module): f[0-9]* (normal): [0-9]* blocks, more than 3000$' "$l/log"; then echo "   ok   $(grep -c . "$l/log") named: $(sed 's/^managed-js: //; s#[^ ]*/##g' "$l/log" | paste -sd';' - | cut -c1-230)"
+      else echo "   FAIL large.js: status $st, on jsi's machine $(mj_static "$l/runs/core"): $(tail -2 "$l/log" | tr '\n' ' ' | cut -c1-300)"; bad=1; fi
+    fi
+    # (with names, only those: a mutant's, or large, or one-piece, the refusal above)
+    # MUTANT LINE: the first line of the output that differs, or "refused": the compiler's own check of the finished forms finds it
+    while read -r m want; do
+      [ $# = 0 ] || [[ " $* " = *" $m "* ]] || continue
+      rm -rf "${work:?}/mutant.d"; mkdir -p "$work/mutant.d/s"; cp "$w/index.tsv" "$work/mutant.d/"
+      st=0; (MANAGEDC_MUTANT=$m mj_link "$work/mutant.d" mutant) > "$work/mutant.d/log" 2>&1 || st=$?
+      if [ -s "$work/mutant.d/refused" ]; then got=refused why=$(cut -f6 "$work/mutant.d/refused" | head -1)
+      elif [ $st != 0 ]; then got=unbuilt why=$(tail -1 "$work/mutant.d/log")
+      else MANAGED_JS_TIMEOUT=20 mj_run "$work/mutant" "$work/mutant.d/run" "$f"
+        if mj_same "$w/runs/jsi" "$work/mutant.d/run"; then got=missed why="the same output"
+        elif [ "$(cat "$work/mutant.d/run.rc")" = 124 ]; then got=endless why="no end in 20 s"
+        else why=$(diff "$w/runs/jsi.out" "$work/mutant.d/run.out" | grep '^[<>]' | head -1 | cut -c3- || true); got=${why%%:*}; got=${got// /-}; [ -n "$why" ] || got=status; fi; fi
+      # (wrong: a loop without its counter ends by the time or by the memory, whichever is first)
+      case $want:$got in wrong:missed|wrong:refused|wrong:unbuilt) ;; wrong:*) why="$got: $why" got=wrong ;; esac
+      if [ "$got" = "$want" ]; then echo "   ok   mutant $m found ($got: $(cut -c1-160 <<< "$why"))"
+      else echo "   FAIL mutant $m: $got, must be $want ($(cut -c1-200 <<< "$why"))"; bad=1; fi
+    done <<'M'
+drop-edge bigmix
+skip-handler bigmix
+skip-finally finally-return
+lose-local refused
+lose-local-run wrong
+lose-cell refused
+value-first order
+no-tdz tdz
+one-cell cells
+twice prim
+lose-value refused
+taken-first refused
+const-slot refused
+lax-const const
+skip-close pattern-return
+keep-record with-throw
+lax-delete delete-optional
+skip-async-close for-await-throw
+M
+    exit $bad ;;
+  speed)
+    # the least of R runs a side, interleaved, each program's own milliseconds; the outputs without them equal
+    f=test/core/kernel/managed_js_speed.js w=$work/speed.d r=${1:-5}; rm -rf "${work:?}/speed.d"; mkdir -p "$w/runs"
+    mj_files "$w" "$root/$f"; mj_units "$w"; mj_link "$w" speed; [ ! -s "$w/refused" ] && [ ! -s "$w/large" ] || exit 1
+    ( . "$root/bin/lib/jsi/aot.bash"; jsi_aot_module && printf 'speed\traw\t%s\t-\n' "$root/$f" > "$w/aot.tsv" && jsi_aot_program mcspeed "$w/aot.tsv" "$work/speedaot" ) > "$w/aot.log" 2>&1 || mj_die "jsi's AOT" "$w/aot.log"
+    : > "$w/times"; bad=0
+    for _ in $(seq "$r"); do for s in compiled evaluator jsi aot; do
+      o=$w/runs/$s
+      case $s in compiled) mj_run "$work/speed" "$o" "$f" ;; jsi) mj_run "$exe" "$o" "$f" ;; aot) mj_run "$work/speedaot" "$o" "$f" ;;
+        evaluator) MJ_UNITS=$w/index.tsv mj_run "$root/.tmp/core-js/jscore" "$o" "$f" ;; esac
+      grep -v '^time ' "$o.out" > "$o.result" || true
+      cmp -s "$o.result" "$w/runs/compiled.result" && grep -qx completed "$o.out" || { echo "   FAIL on the $s: another output"; bad=1; }
+      awk -v s=$s '$1 == "time" { print $2 "\t" s "\t" $3 }' "$o.out" >> "$w/times"
+    done; done
+    for s in compiled aot; do [ "$(mj_static "$w/runs/$s")" = 0 ] || { echo "   FAIL $s: functions on jsi's machine: $(mj_static "$w/runs/$s")"; bad=1; }; done
+    grep -q '^stats\|^ran\|^process' "$w/runs/evaluator.log" || { echo "   FAIL the evaluator's run has no log"; bad=1; }
+    awk -F'\t' '{ k = $1 FS $2; if (!(k in m) || $3 < m[k]) m[k] = $3; if (!($1 in P)) { P[$1] = 1; o[++n] = $1 } }
+      END { for (i = 1; i <= n; i++) printf "   %s: compiled %d ms, the evaluator %d, jsi'"'"'s machine %d, jsi'"'"'s AOT %d\n", o[i], m[o[i] FS "compiled"], m[o[i] FS "evaluator"], m[o[i] FS "jsi"], m[o[i] FS "aot"] }' "$w/times"
+    echo "managed-js speed: the least of $r, load $(cut -d' ' -f1-3 /proc/loadavg)"; exit $bad ;;
+esac

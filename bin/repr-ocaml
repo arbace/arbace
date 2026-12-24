@@ -20,6 +20,8 @@
 #   bin/repr-ocaml corpus count   the files and lines of every corpus, as test/ocaml/corpora.edn records them
 #   bin/repr-ocaml corpus check [--host]   the counts equal the recorded ones; the pins hold (tarball, go-whim's commit
 #                                 and tree; --host: the host's ocamlopt and compiler-libs too, the oracle tier's)
+#   bin/repr-ocaml literals       fault-classes-1223: the typer's integer literals against ocamlc's recorded answers,
+#                                 test/ocaml/literals_test.ae; no ocamlc, no corpus
 #   bin/repr-ocaml samples        test/ocaml/samples/: every file read by ocdump, no error, its forms read by
 #                                 Arbace's reader; the typed ones also typed and lowered to Lambda
 #   bin/repr-ocaml spec-check     doc/ocaml/SPEC.md: every forms block reads with Arbace's reader; every entry
@@ -829,7 +831,7 @@ cmd_roundtrip() {
       --cmi) TEXT=1; CMI=1 ;;
       --types) TYPES=1 ;;
       --cmi-only) TEXT=1; CMI=1; CMI_ONLY=1 ;;
-      --only-list) shift; ONLY_LIST=$1 ;;
+      --only-list) shift; ONLY_LIST=${1:-}; [ -n "$ONLY_LIST" ] || { echo "repr-ocaml: --only-list names nothing" >&2; return 2; } ;;
       --cmi-lines) TEXT=1; CMI=1; CMI_LINES=1 ;;
       *) ids+=("$1") ;;
     esac
@@ -851,6 +853,11 @@ cmd_roundtrip() {
     esac
   done
   ids=("${ex[@]}")
+  # (judges-named-1223) every listed id is of a corpus of the run: one of another was dropped unsaid, and a list of none ran nothing
+  if [ -n "${ONLY_LIST:-}" ]; then
+    . "$root/bin/lib/core/named.bash" || return 2
+    named_held "repr-ocaml roundtrip --only-list (no corpus of this run)" <(named_lines "$ONLY_LIST" | sed 's|/.*||') <(printf '%s\n' "${ids[@]}") || return 1
+  fi
   # the helper reads only with --reader helper; the .cmi levels run ocamlc (the oracle tier: by hand, at a tag)
   [ "$READER" = native ] || need_ocdump
   for id in "${ids[@]}"; do
@@ -859,6 +866,12 @@ cmd_roundtrip() {
     # GT9 --only-list FILE: the ids CORPUS/FILE (as test/ocaml/read-results.edn names them) the run is limited to; a corpus with none
     # of them is not run; the judges leave out what the run did not run (compare and full judge the dumps present, floors are not checked)
     if [ -n "${ONLY_LIST:-}" ]; then
+      # fail-open-3-1222: an id of this corpus the corpus's list lacks (a file gone, renamed, a typo) was dropped unsaid
+      local stray; stray=$(grep "^$id/" "$ONLY_LIST" | grep -vxFf <(sed "s|^|$id/|" "$list") || true)
+      if [ -n "$stray" ]; then
+        echo "FAIL --only-list: $(printf '%s\n' "$stray" | wc -l) ids of $id not in its list: $(printf '%s\n' "$stray" | head -5 | tr '\n' ' ')"
+        printf '%s\n' "$stray" | sed 's/^/FAILED /'; bad=1
+      fi
       sed "s|^|$id/|" "$list" | grep -Fxf "$ONLY_LIST" | sed "s|^$id/||" > "$list.only" || true
       mv "$list.only" "$list"
       [ -s "$list" ] || { echo "== $id: no file of $ONLY_LIST"; continue; }
@@ -1109,7 +1122,10 @@ cmd_ocamllex_check() {
     if [ "$got" = "$sm" ] && [ "$(sha256sum < "$W/nat/$m.out" | cut -d' ' -f1)" = "$so" ]; then ok=$((ok+1)); else echo "DIFF $f (against the record)"; diff=$((diff+1)); fi
   done < "$W/list.txt"
   rf=$(grep -F "[\"$second\" " "$rec" | awk '{print $2}' | tr -d '"')
-  if [ "$(sha256sum < "$W/nat/${first%.mll}.ml" | cut -d' ' -f1)" = "$rf" ]; then echo "ocamllex-check: the control ($first against $second's record) passes: it must not"; diff=$((diff+1));
+  # fail-open-3-1222: a control with no subject output, no second file or no recorded digest differed by an empty digest
+  if [ -z "$second" ] || [ -z "$rf" ] || [ ! -f "$W/nat/${first%.mll}.ml" ]; then
+    echo "ocamllex-check: control not judged: ${first:-no first file}'s output or ${second:-no second file}'s recorded digest missing"; diff=$((diff+1))
+  elif [ "$(sha256sum < "$W/nat/${first%.mll}.ml" | cut -d' ' -f1)" = "$rf" ]; then echo "ocamllex-check: the control ($first against $second's record) passes: it must not"; diff=$((diff+1));
   else echo "ocamllex-check: control $first against $second's record fails as it must"; fi
   echo "ocamllex-check: $ok of $(wc -l < "$W/list.txt") files equal to the record (test/ocaml/ocamllex-expected.edn), $diff differ, $missing unrecorded ($(tail -1 "$W/nat.log"))"
   [ $diff = 0 ] && [ $missing = 0 ] && [ $bad = 0 ]
@@ -1191,8 +1207,10 @@ cmd_ocamlyacc_check() {
   done < "$W/list.txt"
   local rf got
   rf=$(grep -F "[\"$key2\" " "$rec" | grep -o '"[^" ]*\.ml [0-9a-f]*"' | head -1 | awk '{print $2}' | tr -d '"')
-  got=$(sha256sum < "$W/nat/$k1/${key1%.mly}.ml" | cut -d' ' -f1)
-  if [ "$got" = "$rf" ]; then echo "ocamlyacc-check: the control ($key1's .ml against $key2's record) passes: it must not"; diff=$((diff+1));
+  # fail-open-3-1222: a control with no subject output, no third run or no recorded digest differed by an empty digest
+  if [ -z "$key2" ] || [ -z "$rf" ] || [ ! -f "$W/nat/$k1/${key1%.mly}.ml" ]; then
+    echo "ocamlyacc-check: control not judged: ${key1:-no first run}'s .ml or ${key2:-no third run}'s recorded digest missing"; diff=$((diff+1))
+  elif [ "$(sha256sum < "$W/nat/$k1/${key1%.mly}.ml" | cut -d' ' -f1)" = "$rf" ]; then echo "ocamlyacc-check: the control ($key1's .ml against $key2's record) passes: it must not"; diff=$((diff+1));
   else echo "ocamlyacc-check: control $key1's .ml against $key2's record fails as it must"; fi
   echo "ocamlyacc-check: $ok of $n runs equal to the record (test/ocaml/ocamlyacc-expected.edn), $diff differ ($(tail -1 "$W/nat.log"))"
   [ $diff = 0 ] && [ $bad = 0 ]
@@ -1217,6 +1235,7 @@ reader_opt() {
 }
 
 case "${1:-}" in
+  literals) exe=$(arbace_exe); ARBACE_PATH="$root/test:$root" GOMEMLIMIT=${REPR_OCAML_GOMEMLIMIT:-1500MiB} "$exe" -m ocaml.literals-test ;;
   read) shift
     full=""
     while [ $# -gt 0 ]; do

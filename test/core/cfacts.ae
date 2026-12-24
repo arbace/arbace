@@ -1,0 +1,284 @@
+(ns core.cfacts
+  "The check of arbace.kernel.cfacts' pointer parameters (doc/core/SPEC.md §15.7.1), for bin/core-kernel cfacts.
+
+  -main ROOT    test/core/kernel/cfacts-ptr-params.c raised and read as a whole program: each //: answer beside a function against
+                pointer-params', every pointer parameter answered once, and cfacts-ptr-rungs.c (rungs-by-hand's shapes) the
+                same, and cfacts-ptr-twice.c, raised as two units; the first read as one unit of several, every external
+                function's parameter - external; then a mutant a cause of ptr-causes and a rule of rule-rows, turned off: each must change
+                every row that names it, and no other but one resting on it; then settle's: a chain longer than cgo's
+                old caps, and a step that never settles, refused by name. And an initializer list filled (fills): what its
+                designators reach."
+  (:require [arbace.string :as str]
+            [arbace.kernel :as k]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.kernel.cfacts :as facts]
+            [arbace.repr.c.host :as host])
+  (:import (java.io File)))
+
+(def ^:private fixture "test/core/kernel/cfacts-ptr-params.c")
+(def ^:private rungs "test/core/kernel/cfacts-ptr-rungs.c")
+(def ^:private twice "test/core/kernel/cfacts-ptr-twice.c")
+(def ^:private pair ["test/core/kernel/cfacts-ptr-pair.c" "test/core/kernel/cfacts-ptr-pair.other.c"])
+
+(defn- answer "A parameter's answer as the fixture writes it." [{:keys [shape cause length borrow obstacles] nul :null}]
+  (if cause
+    (str "- " (name (first cause)) (when (and (#{:passed-out :passed-to :pass-builtin :source} (first cause)) (second cause))
+                                     (str " " (let [d (second cause)] (if (keyword? d) (name d) d)))))
+    (str (name shape) (when nul " null") (when length (str " len " (:name length) (when (:inclusive length) "="))) (when borrow (str " borrow " (name (first borrow))
+                                                                                                                      (let [more (sort (map name (disj obstacles (first borrow))))]
+                                                                                                                        (when-not (#{:from-parameter :passed-to} (first borrow))
+                                                                                                                          (when (seq more) (str " also " (str/join " " more))))))))))
+
+(defn- answers-of [ps] (into (sorted-map) (for [p ps] [(str (:fn p) "." (:name p)) (answer p)])))
+(defn- answers [u opts] (answers-of (facts/pointer-params u opts)))
+
+(defn- expected [text]
+  (into (sorted-map) (for [l (str/split-lines text) :let [[_ a] (re-find #"//: (.*)$" l)] :when a x (str/split a #", ")
+                           :let [[_ k v] (re-find #"^(\S+) (.*\S)\s*$" x)]] [k v])))
+
+(def ^:private host-of (memoize (fn [root] (host/load-host (str root "/test/c/host")))))
+(def ^:private raised-units
+  "The units of paths raised as one program; once a run, since every part of the check reads the same ones."
+  (memoize (fn [root paths]
+             (cs/raise (vec (for [path paths] (let [t (cs/read-tu (host-of root) ["-std=gnu23"] root path)]
+                                                (when-not (= :ok (:status t)) (throw (ex-info (str path ": " (:message t)) {})))
+                                                t)))
+                       (first paths)))))
+(defn- raised [root path n] (raised-units root (vec (repeat n path))))
+
+(defn- side-by-side "(mapv f xs) on three threads, a thrown fault thrown here; bindings conveyed." [f xs]
+  (let [xs (vec xs) n 3 parts (vec (for [k (range n)] (future (mapv (fn [i] [i (f (nth xs i))]) (range k (count xs) n)))))]
+    (mapv second (sort-by first (mapcat deref parts)))))
+
+(def ^:private review
+  "The programs of the non-author's review of 2026-12-22 as they came (a to e, part) and those added with its cures (f): each true to
+  what its main says under a C compiler; review-answers, what each parameter's answer is."
+  "test/core/kernel/cfacts-review")
+(def ^:private review-answers "test/core/cfacts-review.edn")
+(def ^:private mutants "test/core/cfacts-mutants.edn")
+
+(defn- review-files [root] (vec (sort (filter #(.endsWith ^String % ".c") (map #(.getName ^File %) (.listFiles (File. (str root "/" review))))))))
+(defn- whole-of "part programs are one unit of several." [f] {:whole? (not (.startsWith ^String f "part"))})
+
+(defn- differences [want got] (vec (for [k (sort (set (concat (keys want) (keys got)))) :when (not= (want k) (got k))] [k (want k) (got k)])))
+
+(def ^:private rule-rows
+  "The rules that are no cause, and the rows each holds: turned off, these and no other change."
+  {:out ["give_late.p" "give_maybe.p"], :leaf ["asks.p" "asks_cast.p" "sized.p" "undo.p"], :words ["by_symbol.p" "in_asm.p"]
+   :declared ["renamed.p" "soft_after.p" "soft_before.p" "soft_block.p" "soft_type.p"]})
+
+(def ^:private no-row
+  "The causes no row of one unit read as a whole program can show, each judged by its own reading: :declined, :analysis-failed,
+  :external, :defined-twice (two units' weak definitions of a name)."
+  #{:declined :analysis-failed :external :defined-twice})
+
+(defn- cause-of [a] (when a (some-> (or (re-find #"^- (\S+)" a) (re-find #" borrow (\S+)" a)) second keyword)))
+
+(def ^:private fills
+  "Initializer lists: name -> [TYPE ATTRIBUTES VALUES NODE], the list's operation's data and values, and the node they fill (values
+  by their place in the order left out) or the words of the refusal. a map is a value with an effect."
+  (let [int {:k :int} mem (fn [n t] {:name n :t t})
+        size (fn size [t] (case (:k t) :int 4 :char 1 :array (* (or (:n t) 0) (size (:of t))) (:size (second (:rec t)))))
+        ;; (its key the record itself: filled's :recs; every member an int's or made of them, so none is padded)
+        rec (fn [k & ms]
+              (let [ns (map #(size (:t %)) ms) offs (if (= k :union) (repeat 0) (reductions + 0 ns))]
+                {:k k :rec (list 'd/rec {:complete true :size (apply (if (= k :union) max +) ns) :members (mapv #(assoc %1 :off %2) ms offs)})}))
+        pair (rec :struct (mem "b" int) (mem "c" int))
+        outer (rec :struct (mem "h" int) (mem nil pair) (mem "t" int)) marked (rec :struct (mem "h" int) (assoc (mem "__anon_1" pair) :anon true) (mem "t" int))
+        either (rec :union (mem nil pair) (mem "l" int))
+        arr (fn [t n] {:k :array :of t :n n}) at (fn [& p] (cons 'at p))
+        sub {:init-list true :els [1 2]} k {:effect true} whole {:whole true} fx {:init-list true :els [k 2]}]
+    {"an index the checker folds" [(arr int 4) {:c.data {1 (at '(<< 1 1))} :c.sub {[1 1] {:v 2}}} [5] {2 5}]
+     "a range's bounds folded" [(arr int 4) {:c.data {1 (at '[ONE (+ 1 1)])} :c.sub {[1 1 0] {:v 1} [1 1 1] {:v 2}}} [5] {1 5 2 5}]
+     "an index of no constant" [(arr int 4) {:c.data {1 (at 'n)}} [5] "a designator of no constant"]
+     "an index literal of a type" [(arr int 4) {:c.data {1 (at '(lit ulong 2))}} [5] {2 5}]
+     "a range given a list" [(arr pair 3) {:c.data {1 (at [0 1])}} [sub] {0 {0 1 1 2} 1 {0 1 1 2}}]
+     "a range given a list with an effect" [(arr pair 3) {:c.data {1 (at [0 1])}} [fx] {0 {0 {:effect true} 1 2} 1 {0 {:effect true} 1 2}}]
+     "a range given an effect" [(arr int 3) {:c.data {1 (at [0 1])}} [k] {0 {:effect true} 1 {:effect true}}]
+     "a member without a name in parts" [outer {:c.data {1 :b 3 :h 5 :c 7 :t}} [1 2 3 9] {0 2 1 {0 1 1 3} 2 9}]
+     "elements after a member of one without a name" [outer {:c.data {1 :c}} [4 5] {1 {1 4} 2 5}]
+     "the same of a member a raiser named" [marked {:c.data {1 :c}} [4 5] {1 {1 4} 2 5}]
+     "a union's member without a name in parts" [either {:c.data {1 :b 3 :c}} [1 2] {0 {0 1 1 2}}]
+     "a union's other member drops them" [either {:c.data {1 :b 3 :l}} [1 2] {1 2}]
+     ;; the review's of a1ec3bad71 (its programs a01, a02, r05, a07, r01, d01, d06, k03, b04, r20): gcc's answers
+     "on inside an element designated in two steps" [(arr (arr int 3) 2) {:c.data {1 (at 0 1)}} [5 6 7 8] {0 {1 5 2 6} 1 {0 7 1 8}}]
+     "on inside a member designated in two steps" [(arr pair 3) {:c.data {1 (at 1 :b)}} [1 2 3] {1 {0 1 1 2} 2 {0 3}}]
+     "on inside the last of a range" [(arr pair 3) {:c.data {1 (at [0 1] :b)}} [1 2 3] {0 {0 1} 1 {0 1 1 2} 2 {0 3}}]
+     "an array of a member without a name, on inside it" [(rec :struct (mem nil (rec :struct (mem "a" (arr int 3)) (mem "z" int))) (mem "t" int))
+                                                          {:c.data {1 :z 3 :t 5 (at :a 0)}} [1 2 5 6 7] {0 {0 {0 5 1 6 2 7} 1 1} 1 2}]
+     "back over a struct, its braces left out" [(rec :struct (mem "h" int) (mem "q" pair) (mem "t" int)) {:c.data {1 :q 3 :h}} [sub 9 7] {0 9 1 {0 7 1 2}}]
+     "back over a struct in braces" [(rec :struct (mem "q" pair) (mem "t" int)) {:c.data {1 :q 3 :q}} [sub {:init-list true :els [3]}] {0 {0 3}}]
+     "braces left out, a member after" [(rec :struct (mem "a" (arr int 2)) (mem "t" int)) {} [1 2 3] {0 {0 1 1 2} 1 3}]
+     "a designator ends what the braces left out" [(rec :struct (mem "a" (arr int 2)) (mem "t" int)) {:c.data {2 :t}} [1 3] {0 {0 1} 1 3}]
+     "on after an element designated" [(arr int 4) {:c.data {1 (at 2) 4 (at 0)}} [5 6 7] {0 7 2 5 3 6}]
+     "a value written over" [(arr int 2) {:c.data {3 (at 0)}} [1 2 k] {0 {:effect true} 1 2}]
+     "a scalar's empty braces" [int {} [] nil]
+     "a flexible array's string, then a member before it" [(rec :struct (mem "n" int) (mem "s" (arr {:k :char} nil))) {:c.data {1 :s 3 :n}} [{:str [[97] 1]} 3] {0 3 1 [[97] 1]}]
+     "a string in braces of its own" [(arr {:k :char} 3) {} [{:str [[120 121 122] 1]}] [[120 121 122] 1]]
+     "a string for a member, in braces and without" [(rec :struct (mem "s" (arr int 2)) (mem "u" (arr int 2)) (mem "t" int)) {}
+                                                      [{:str [[97] 4]} {:init-list true :els [{:str [[98] 4]}]} 5] {0 [[97] 4] 1 [[98] 4] 2 5}]
+     "a value gone into" [(rec :struct (mem "q" pair) (mem "t" int)) {:c.data {1 :q 3 (at :q :b)}} [whole 5] {0 {0 5}}]
+     "a range's unions, another member then" [(arr either 3) {:c.data {1 (at [0 2] :b) 3 (at [0 2] :l)}} [1 2] {0 {1 2} 1 {1 2} 2 {1 2}}]
+     "a value whole, a member after" [(rec :struct (mem "q" pair) (mem "t" int)) {} [whole 5] {0 {:whole true} 1 5}]
+     "braces over a member written in part" [(rec :struct (mem "q" pair) (mem "t" int)) {:c.data {1 (at :q :b) 3 :q}} [1 {:init-list true :els [{:desig ["c"]} 3]}] {0 {1 3}}]
+     "a union's member of two, then the other" [(arr either 2) {:c.data {1 (at 0 :b) 3 (at 0 :l)}} [1 2] {0 {1 2}}]
+     "an effect dropped with them, as gcc's" [either {:c.data {1 :l 3 :b}} [k 2] {0 {0 2}}]}))
+
+(defn- filled [[t a vs]]
+  (let [node (fn node [x] (if (:tree x) (into (sorted-map) (for [[i y] (:tree x)] [i (node y)])) (:str x (:v x))))
+        ords (fn ords [x] (if (:tree x) (mapcat ords (vals (into (sorted-map) (:tree x)))) [(:ord x -1)]))]
+    (binding [facts/*ctx* {:recs (into {} (for [x (tree-seq coll? seq t) :when (and (seq? x) (= 'd/rec (first x)))] [(second x) (second x)])) :init {:whole? (fn [_ x] (:whole x)) :effects? :effect :const? number? :lanes (constantly nil)}}]
+      (try (let [x (facts/init-node {:init-list true :els (facts/init-els (assoc a :c.n (+ 1 (count (:c.data a)) (count vs))) vs 1)} t)]
+             (if (or (nil? x) (apply < -2 (ords x))) (node x) ["values out of their places' order" (node x)]))
+           (catch arbace.lang.ExceptionInfo e (.getMessage e))))))
+
+(defn- text-mutants!
+  "Each mutant of the text loaded in the namespace's place: an answer of a fixture must change. The first that does ends it. One
+  named \"fill: ..\" is of the initializer lists' part, \"walk: ..\" of the C crop's walk they are filled by (arbace.c.check's init-walk), both
+  judged by the fills alone."
+  [root only]
+  (let [src (slurp (str root "/arbace/kernel/cfacts.ae"))
+        ;; the analysis alone is loaded again, in its namespace: from its first definition on
+        at (.indexOf ^String src "(def ptr-shapes") head "(in-ns 'arbace.kernel.cfacts)\n"
+        body (subs src at)
+        fill-src (subs src (.indexOf ^String src "(defn anonymous?") at)
+        walk-src (let [^String c (slurp (str root "/arbace/c/check.ae"))] (subs c (.indexOf c "(def ^:dynamic *iw* nil)") (.indexOf c "(defn- init-count")))
+        fill? (fn [^String nm] (or (.startsWith nm "fill: ") (.startsWith nm "walk: ")))
+        ;; [NAME raised options], raised when asked for: a mutant that names what catches it (:by of its metadata) reads that one alone
+        units (concat (for [f (review-files root)] [f (delay (raised root (str review "/" f) 1)) (whole-of f)])
+                      [["twice" (delay (raised root twice 2)) {:whole? true}] ["pair" (delay (raised-units root (vec pair))) {:whole? true}]
+                       ["rungs" (delay (raised root rungs 1)) {:whole? true}] ["params" (delay (raised root fixture 1)) {:whole? true}]])
+        now (fn [[_ u opts]] (try (answers @u opts) (catch Throwable e {:throws (str e)})))
+        load! (fn [text & [head2]] (binding [*ns* *ns*] (load-string (str (or head2 head) text))))
+        ms (filter #(or (nil? only) (.contains ^String (first %) ^String only)) (read-string (slurp (str root "/" mutants))))
+        ;; the units a mutant is read against: the one it names (^{:by NAME}), else all, the first whose answer moves said
+        by-of (fn [m] (let [by (:by (meta m))] (if by (filter #(= by (first %)) units) units)))
+        base (into {} (side-by-side (fn [x] [(first x) (now x)]) (vals (into {} (map (juxt first identity)) (mapcat by-of (remove #(fill? (first %)) ms)))))) ; before the first mutant
+        times-in (fn [s a] (dec (count (.split ^String s (java.util.regex.Pattern/quote a) -1))))
+        judged (vec (for [[nm & pairs :as m] ms :let [found (atom nil) pairs (partition 2 pairs) walk? (.startsWith ^String nm "walk: ") text (cond walk? walk-src (fill? nm) fill-src :else body)
+                                            head (if walk? "(in-ns 'arbace.c.check)\n" head)
+                                            n (or (first (remove #(= 1 %) (map #(times-in text (first %)) pairs))) 1)
+                                            t (System/nanoTime)
+                                            why (cond (not= 1 n) (str "its text stands " n " times")
+                                                      (fill? nm) (do (load! (reduce (fn [t [a b]] (str/replace t a b)) text pairs) head)
+                                                                     (let [same? (every? (fn [[_ r]] (= (peek r) (filled r))) fills)] (load! text head) (when same? "not caught")))
+                                                      (nil? (do (load! (reduce (fn [t [a b]] (str/replace t a b)) body pairs))
+                                                                (reset! found (some (fn [x] (when (not= (base (first x)) (now x)) (first x))) (by-of m)))))
+                                                      (str "not caught" (when-let [by (:by (meta m))] (str " by " by))))]]
+                      (do (println (str "   " (if why "FAIL " "ok   ") "mutant: " nm (when why (str ": " why)) (when @found (str " by " @found)) " (" (quot (- (System/nanoTime) t) 1000000) " ms)"))
+                          (flush)
+                          why)))]
+    (load! body)
+    (println (str "cfacts: " (count ms) " mutants, " (count (remove nil? judged)) " not caught"))
+    (not (or (empty? ms) (some some? judged)))))
+
+(defn- check! [root]
+  (let [u (raised root fixture 1) want (expected (slurp (str root "/" fixture)))
+        ru (raised root rungs 1) rwant (expected (slurp (str root "/" rungs)))
+        tu (raised root twice 2) twant (expected (slurp (str root "/" twice)))
+        pu (raised-units root (vec pair)) pwant (expected (apply str (for [f pair] (slurp (str root "/" f)))))
+        ;; the review's programs, each [NAME raised pointer-params], raised and analysed once for every part below
+        programs (delay (side-by-side (fn [f] (let [fu (raised root (str review "/" f) 1)] [f fu (facts/pointer-params fu (whole-of f))])) (review-files root)))
+        fail (atom 0)
+        say (fn [ok? msg] (when-not ok? (swap! fail inc)) (println (str "   " (if ok? "ok   " "FAIL ") msg)))
+        judge (fn [f u want] (let [d (differences want (answers u {:whole? true}))]
+                               (doseq [[k w g] d] (println (str "        " k ": want " (or w "nothing") ", got " (or g "nothing"))))
+                               (say (empty? d) (str f ": " (count want) " parameters"))))]
+    ;; ptr-dialect names each operation cstruct's text makes inside a unit, no other, and SPEC §15.7.1's table each of them
+    (let [made (set (map second (re-seq #"'((?:unit|type|place|flat|num|core|mach|scf|cf)[.][a-z-]+)" (slurp (str root "/arbace/kernel/cstruct.ae")))))
+          made (disj made "unit.tu" "type.layout") table (set (keys facts/ptr-dialect))
+          spec (slurp (str root "/doc/core/SPEC.md")) at (.indexOf ^String spec "#### 15.7.1") spec (subs spec at (.indexOf ^String spec "\n### " at))
+          odd (concat (map #(str % " not in ptr-dialect") (remove table made)) (map #(str % " not made by cstruct") (remove made table))
+                      (map #(str % " not in SPEC 15.7.1's table") (remove #(.contains ^String spec (str "`" % "`")) made)))]
+      (doseq [x odd] (println (str "        " x)))
+      (say (empty? odd) (str "ptr-dialect: the " (count made) " operations of cstruct, each in SPEC's table")))
+    (let [bad (for [[nm r] (sort-by key fills) :let [g (filled r)] :when (not= g (peek r))] (str nm ": want " (pr-str (peek r)) ", got " (pr-str g)))]
+      (doseq [x bad] (println (str "        " x)))
+      (say (empty? bad) (str (count fills) " initializer lists filled, or refused by name")))
+    (judge fixture u want)
+    (judge rungs ru rwant)
+    (judge twice tu twant)
+    (judge (str/join ", " pair) pu pwant)
+    (let [recorded (read-string (slurp (str root "/" review-answers))) files (review-files root)
+          units @programs
+          bad (vec (for [[f _ ps] units d (differences (into (sorted-map) (recorded f)) (answers-of ps))] (into [f] d)))
+          base (concat (for [[_ _ ps] units] (answers-of ps)) (for [[x opts] [[u {:whole? true}] [ru {:whole? true}] [tu {:whole? true}] [pu {:whole? true}] [u {}]]] (answers x opts)))]
+      (doseq [[f k w g] bad] (println (str "        " f " " k ": want " (or w "nothing") ", got " (or g "nothing"))))
+      (say (and (empty? bad) (= (set files) (set (keys recorded)))) (str review ": " (count files) " programs, " (reduce + (map (comp count val) recorded)) " parameters"))
+      ;; an array member on a chain of arrows is a step of its own in :from, as p->r[0].in's is
+      (let [ps (nth (first (filter #(= "s01_chains.c" (first %)) units)) 2)
+            path (:path (:from (first (:calls (first (filter #(= ["own" "d"] [(:fn %) (:name %)]) ps))))))
+            steps (mapv #(vec (take 2 %)) (take-nth 2 (rest path)))]
+        (say (= [[:m "r"] [:arr] [:m "in"] [:m "b"]] steps) (str "p->r->in.b by its steps: " (pr-str steps))))
+      ;; nbit-uses! (cgo's and c2r's guard): an arrow's bit-field of gcc's N-bit type as a dot's
+      (let [n (raised root "test/core/kernel/cgo-nbit-arrow.c" 1)
+            refused (vec (for [tu (:forms n) :when (= 'unit.tu (facts/op-nm tu)) [o] (facts/walk tu) :when (= 'unit.defn (facts/op-nm o))
+                               :when (try (facts/nbit-uses! (facts/walk o)) false (catch arbace.lang.ExceptionInfo _ true))]
+                           (str (get-in (facts/attrs o) [:c.sub [1] :name]))))]
+        (say (= ["dot" "star" "arrow" "chain" "divided"] refused) (str "a 40-bit field's arithmetic at its own width refused: " (str/join " " refused))))
+      (say (not-any? #(str/starts-with? % "- analysis-failed") (mapcat vals base)) "the analysis fails on no function of them")
+      ;; a fault inside one function: that function's cause, the others' answers kept but those resting on it
+      (let [flow @#'facts/flow want (answers u {:whole? true})
+            got (with-redefs-fn {#'facts/flow (fn [f ps pls] (if (= "bump" (:name f)) (throw (ex-info "made to fail" {})) (flow f ps pls)))}
+                  #(answers u {:whole? true}))]
+        (say (and (= "- analysis-failed" (got "bump.p")) (= (keys want) (keys got))
+                  (every? (fn [[k _ g]] (or (= k "bump.p") (re-find #"address-kept|passed-to|from-parameter" (str g)))) (differences want got)))
+             "a fault inside one function is its cause, by name")))
+    (let [g (answers u {})]
+      (say (and (= "- external" (g "called.p")) (= "slice" (g "third.p"))) "one unit of several: an external function's parameter - external"))
+    ;; :calls names each call by its operation, and where its argument points
+    (let [ops (into {} (for [o (facts/ops-of (:forms u))] [(:id (k/op-opts o)) o]))
+          ps (facts/pointer-params u {:whole? true})
+          bump (first (filter #(= "bump" (:fn %)) ps)) ahead (first (filter #(= "ahead" (:fn %)) ps))]
+      (say (and (every? (fn [p] (every? #(let [o (ops (:op %))] (and o (= 'core.call (facts/op-nm o)) (= (:fn p) (facts/callee o)))) (:calls p))) ps)
+                (= ["main" :auto [] {:c 0} 1] ((juxt :caller (comp first :root :from) (comp :path :from) (comp :pos :from) (comp :n :from)) (first (:calls bump))))
+                (= [{:c 2} 4] ((juxt (comp :pos :from) (comp :n :from)) (first (:calls ahead)))))
+           (str (reduce + (map (comp count :calls) ps)) " calls, each by its operation; an object's address, an element's")))
+    (let [g (answers ru {:whole? true :decline #(when (= ["pairs" "base"] [(:fn %) (:name %)]) "no slice yet")})
+          h (answers u {:whole? true :decline #(when (= ["sturm" "c"] [(:fn %) (:name %)]) "no slice yet")})]
+      (say (and (= "- declined" (g "pairs.base")) (= "- from-parameter" (g "swap.a"))) "a parameter declined: what it gives falls with it")
+      (say (= ["- declined" "- passed-to sturm" "- passed-to bisect" "slice len n"] (map h ["sturm.c" "bisect.c" "halve.c" "bisect.b"]))
+           "a parameter declined: what is passed to it falls with it, around the cycle"))
+    ;; :obstacles: all that a :borrow rests on, through the passes too; two names alone where the borrow is free without that rule
+    (let [obs (fn [ps] (into (sorted-map) (for [p ps] [(str (:fn p) "." (:name p)) [(boolean (:borrow p)) (:obstacles p)]])))
+          o (obs (facts/pointer-params u {:whole? true}))
+          units (concat @programs (for [[f x] [["params" u] ["rungs" ru]]] [f x (facts/pointer-params x {:whole? true})]))
+          free-of (binding [facts/*ptr-rule-off* :two-names]
+                    (side-by-side (fn [[f fu _]] (obs (facts/pointer-params fu (if (#{"params" "rungs"} f) {:whole? true} (whole-of f))))) units))
+          bad (for [[[f _ ps] free] (map vector units free-of) :let [all (obs ps)]
+                    [k [b ks]] all :when (not (and (= b (boolean (seq ks))) (= (and b (not (first (free k)))) (= #{:two-names} ks))))] [f k ks])]
+      (say (= [#{:two-names} #{:two-names} #{:address-kept :two-names} #{:address-kept :two-names} nil]
+              (map #(second (o %)) ["copy.d" "across.d" "twin.d" "over.d" "both.a"])) "the obstacles: copy.d across.d twin.d over.d both.a")
+      (say (empty? bad) (str "two names alone where the borrow is free without them" (when (seq bad) (str ": not " (pr-str (take 5 bad)))))))
+    (let [base (answers u {:whole? true})
+          off (fn [r] (mapv first (differences base (binding [facts/*ptr-rule-off* r] (answers u {:whole? true})))))
+          line (fn [r rows c]
+                 ;; a row that changes though it names another cause rests on one of the mutant's (passed to it, given from it, the address it
+                 ;; kept)
+                 (let [more (remove (set rows) c) rests #{:passed-to :from-parameter :address-kept}
+                       ok (and (seq rows) (empty? (remove (set c) rows)) (every? #(rests (cause-of (want %))) more))]
+                   (say ok (str "without " (name r) ": " (if ok (str/join " " (sort c)) (str "want " (pr-str (sort rows)) ", changed " (pr-str (sort c))))))))]
+      ;; the mutant's branch still stands, its cause gone
+      (say (= [["both.p" "- defined-twice" "ref"]]
+              (differences (answers tu {:whole? true}) (binding [facts/*ptr-rule-off* :defined-twice] (answers tu {:whole? true}))))
+           "without defined-twice: both.p")
+      (let [cases (concat (sort rule-rows) (for [r facts/ptr-causes :when (not (no-row r))] [r (vec (for [[k a] want :when (= r (cause-of a))] k))]))]
+        (doseq [[[r rows] c] (map vector cases (side-by-side (comp off first) cases))] (line r rows c))))
+    ;; f0 calls f1 calls ... f20, the last machine: a turn takes the last one left; cgo's old caps stopped after 9
+    (let [chain (set (range 21)) step (fn [s] (if (seq s) (disj s (reduce max s)) s))
+          refused (fn [bound step] (try (facts/settle "the chain" bound step chain) nil (catch arbace.lang.ExceptionInfo e (.getMessage e))))]
+      (say (= [#{} 22] (facts/settle "the chain" 22 step chain)) "settle: a chain of 21 takes 22 turns, none left")
+      (say (and (= "internal error: the chain not settled in 21 turns" (refused 21 step)) (refused 50 #(conj % (count %))))
+           "settle: a bound one short, and a step that adds, each refused by name"))
+    (println (str "cfacts: " (if (zero? (long @fail)) "ok" (str @fail " FAIL"))))
+    (zero? (long @fail))))
+
+(defn -main [root & [what only]]
+  (if (= what "answers")
+    ;; the review's programs' answers as they are now, to be read against each program before they are recorded
+    (do (println "{")
+        (doseq [f (review-files root)] (println (str " " (pr-str f) "\n " (pr-str (into (sorted-map) (answers (raised root (str review "/" f) 1) (whole-of f)))))))
+        (println "}"))
+    ;; the check, then the text's mutants over the units it raised; --mutants, those alone
+    (let [_ (host-of root) ok (or (= what "mutants") (check! root)) caught (text-mutants! root only)]
+      (when-not (and ok caught) (System/exit 1)))))

@@ -584,10 +584,14 @@
         (if (#{"true" "false"} t)
           ;; queue 600i: a bool argument (RawIterRange::next_impl::<false>): bool's tag, its value (v0's print_const: `Kb0_`)
           (do (push! m "b") (push! m (if (= "true" t) "1_" "0_")))
-          (let [v (bigint (or (parse-long (str/replace t #"_usize$|_" ""))
-                              (throw (ex-info (str "v0-mangle: a constant argument neither usize nor bool: " t) {}))))]
-            ;; an array's length: usize's tag, the value in hex
-            (push! m "j") (push! m (str (str/lower-case (.toString (biginteger v) 16)) "_"))))
+          (if-let [c (c/const-arg-char t)]
+            (do (push! m "c") (push! m (str (Long/toString (long c) 16) "_")))   ; rust-diff-1223: a char's, its code point
+            (let [s (str/replace t #"_usize$|_" "")
+                  v (if (re-matches #"-?[0-9]+" s) (bigint s)
+                        (throw (ex-info (str "v0-mangle: a constant argument neither an integer, a bool nor a char: " t) {})))]
+              ;; an array's length: usize's tag, the value in hex, `n` before a negative one's
+              ;; (rust-diff-1223: the tag usize's for another integer type too, where rustc writes that type's: a type tells it nowhere here)
+              (push! m "j") (when (neg? v) (push! m "n")) (push! m (str (str/lower-case (.toString (.abs (biginteger v)) 16)) "_")))))
         (swap! (:consts m) assoc ct start)))))
 
 (defn mangle-internal "mangle_internal_symbol" [^String nm]
@@ -1095,6 +1099,14 @@
               (let [a (first common)] (if (and (scalar-align a) (not= (scalar-align a) align)) [:memory true] a)))]
     {:size (align-to size align) :align align :abi abi :fields [:union (count fields)] :variants [:single 0] :niche nil :uninhabited false}))
 
+(defn- array-len
+  "An array type's length as a number: a value's text alone (`4`, `4_usize`); a length not evaluated is refused (rust-diff-1223: the first
+  digits of any text were taken, `<i16 as T>::N` for 16)"
+  [c]
+  (if-let [[_ n] (re-matches #"(\d+)(?:_?usize)?" (str (second c)))]
+    (parse-long n)
+    (throw (ex-info (str "mono: an array's length " (pr-str c)) {:fact :layout}))))
+
 ;; RFP58 (a): a repr(simd) struct (rustc_ty_utils' layout_of_uncached, `def.repr().simd()`, and rustc_abi's
 ;; LayoutCalculator::simd_type, 1.99.1): its element and count from its one array field `[T; N]` (else its fields, all T),
 ;; the element a scalar; the size N times the element's, aligned as LLVM aligns a vector of that size (x86_64's data layout
@@ -1102,7 +1114,7 @@
 ;; element's niche
 (defn- simd-layout [ftys fls]
   (let [[el n] (if (and (= 1 (count ftys)) (= :array (first (first ftys))))
-                 [(layout-of (second (first ftys))) (parse-long (re-find #"\d+" (str (second (nth (first ftys) 2)))))]
+                 [(layout-of (second (first ftys))) (array-len (nth (first ftys) 2))]
                  [(first fls) (count fls)])]
     (when-not (and el (pos? n) (= :scalar (first (:abi el))))
       (throw (ex-info "mono: a repr(simd) type of a non-scalar element" {:fact :layout})))
@@ -1217,7 +1229,7 @@
                                         (:str :slice) (init [:int 64 false])
                                         :dyn {:prim [:ptr] :range [1N (pmax 64)]}
                                         (throw (ex-info (str "mono: the metadata of " (pr-str pointee)) {:fact :layout}))))))
-      :array (let [el (layout-of (second t)) n (parse-long (re-find #"\d+" (str (second (nth t 2)))))]
+      :array (let [el (layout-of (second t)) n (array-len (nth t 2))]
                {:size (* n (long (:size el))) :align (:align el) :abi [:memory true] :fields [:array (:size el) n] :variants [:single 0]
                 :niche (when (pos? n) (:niche el)) :uninhabited (and (:uninhabited el) (pos? n))})
       :slice (let [el (layout-of (second t))]
@@ -2543,12 +2555,12 @@
 
 (defn- derive-item? [d]
   (when (and (= 0 (:parent d)) (#{"Struct" "Enum" "Union"} (:kind d)) (vector? (:span (:node d))))
-    (let [lines (vec (str/split-lines (root-source)))
+    (let [lines (or (c/source-lines) (vec (str/split-lines (root-source))))
           l (dec (long (first (:span (:node d)))))]
       (loop [i l]
         (when (>= i 0)
           (let [t (str/trim (nth lines i ""))]
-            (cond (and (= i l) (re-find #"#\[derive\(" (nth lines i))) true
+            (cond (and (= i l) (re-find #"#\[derive\(" (nth lines i ""))) true
                   (= i l) (recur (dec i))
                   (str/starts-with? t "#[") (if (str/includes? t "derive(") true (recur (dec i)))
                   :else false)))))))
@@ -2899,6 +2911,12 @@
       (cond (:builtin r) (throw (ex-info (str "mono: a builtin candidate (" (if (string? tr) tr "a local trait") " for " (first (or self [:none])) ")") {:fact :callee}))
             :else [(:def r) (erase-regions (:args r))]))))))
 
+(defn ctor-def?
+  "rust-tools-1222: whether D is a tuple constructor's definition: a library's by its path, the program's by its
+  kind (rustc makes its body, build_ctor's: it has no attribute, nor a source to show one)"
+  [d]
+  (if (number? d) (str/starts-with? (str (:kind (c/def-of d))) "Ctor") (str/ends-with? (str d) "::{constructor#0}")))
+
 (defn- call-fsym
   "A call's function constant's symbol (the helper's :fn-symbol): its resolved instance's, a #[track_caller] one's ReifyShim;
   RF14: an item whose attributes core's sources do not show refused, as its callee fact is"
@@ -2911,7 +2929,7 @@
     ;; Instance::resolve_for_fn_ptr's ReifyShim of the virtual instance (`<dyn Shape as Shape>::name::{shim:reify#0}`)
     (reify-mangle cd (erase-regions args))
   (let [[cd args] (resolve-instance cd (erase-regions args))]
-    (when (and *unknown-refused* (string? cd) (str/starts-with? cd "core::") (not (intrinsic? cd)) (not (:known (attrs-of cd))))
+    (when (and *unknown-refused* (string? cd) (str/starts-with? cd "core::") (not (intrinsic? cd)) (not (:known (attrs-of cd))) (not (ctor-def? cd)))
       (throw (ex-info (str "mono: " cd "'s attributes are not in core's sources (a macro-made item)") {:fact :callee})))
     (if ((:names (attrs-of cd)) "track_caller") (reify-mangle cd args) (instance-symbol {:def cd :args args :shim (when (= cd "core::ptr::drop_glue") :drop-glue)})))))
 
@@ -2943,7 +2961,7 @@
   [[_ d0 args0]]
   (or (virtual-fact d0 (erase-regions args0))
       (let [[d args shim] (resolve-instance d0 (erase-regions args0))]
-  (when (and *unknown-refused* (string? d) (str/starts-with? d "core::") (not (intrinsic? d)) (not (:known (attrs-of d))))
+  (when (and *unknown-refused* (string? d) (str/starts-with? d "core::") (not (intrinsic? d)) (not (:known (attrs-of d))) (not (ctor-def? d)))
     (throw (ex-info (str "mono: " d "'s attributes are not in core's sources (a macro-made item)") {:fact :callee})))
   (let [args (erase-regions args)
         {:keys [names]} (attrs-of d)]
@@ -3245,13 +3263,13 @@
 
 (defn layout-table
   "{TEXT layout-form-or-error} over the type forms FORMS (their types: the builder's when it left them, else form->ty) and
-  their components"
+  their components. Two types may share a text, a generic body's parameter `B` and the program's struct B: an error does not
+  stand for the text while another type of it is to come (rust-diff-1223: \"no layout for B\")"
   [forms]
-  (let [acc (atom {}) seen (atom #{})]
+  (let [acc (atom {}) seen (atom #{}) failed (atom #{})]
     (letfn [(add [txt t]
-              (when-not (contains? @seen txt)
-                (swap! seen conj txt)
-                (try (let [t (if (fn? t) (t) t)]
+              (when-not (or (contains? @seen txt) (contains? @failed [txt (if (fn? t) nil t)]))
+                (try (let [t0 (if (fn? t) nil t) t (if (fn? t) (t) t)]
                        (try (swap! acc assoc txt (cond-> (layout-form (layout-of t))
                                                    *llty* (as-> lf (if-let [ty (try (llvm-type-of t) (catch Throwable _ nil))] (assoc lf :llty ty) lf))
                                                    ;; C6-4: an ADT's pointer components' pointee alignments where safe (fn_abi's
@@ -3269,12 +3287,13 @@
                                                                 :pair (assoc lf :pointee-aligns [(when (= :ptr (first (:prim (nth ab 1)))) (pa 0))
                                                                                                  (when (= :ptr (first (:prim (nth ab 2)))) (pa (nth ab 3)))])
                                                                 lf)))))
-                            (catch Throwable e (swap! acc assoc txt [:error (.getMessage e)])))
+                            (swap! seen conj txt)
+                            (catch Throwable e (swap! failed conj [txt t0]) (swap! acc assoc txt [:error (.getMessage e)])))
                        ;; (a type holding a placeholder trait object: its components' texts unprintable, left to their own forms)
                        (doseq [x (when-not (some #(and (map? %) (:placeholder %)) (tree-seq coll? seq t))
                                    (try (components (erase-regions t)) (catch Throwable _ nil)))]
                          (let [x (erase-regions x)] (when-let [tx (try (text-of x) (catch Throwable _ nil))] (add tx x)))))
-                     (catch Throwable e (swap! acc assoc txt [:error (.getMessage e)])))))]
+                     (catch Throwable e (swap! failed conj [txt (if (fn? t) nil t)]) (swap! acc assoc txt [:error (.getMessage e)])))))]
       (doseq [f forms] (add (second f) (or (:tc (meta f)) (fn [] (binding [*dyn-placeholder* true] (form->ty f))))))
       @acc)))
 
@@ -3317,6 +3336,12 @@
 
 (defn- solver-def [] (or (some #(when (= "Fn" (:kind %)) %) (c/defs)) (c/def-of 0)))
 
+(def ^:dynamic *fn-item-calls?*
+  "rust-tools-1222: true in a run without a record (build-run's record-less, K2's route), whose collector must find by itself what
+  the record's library bodies tell the other runs (std-roots): the local functions that a call's function items name
+  (`map(double)`), and the FnPtrShims the program's own bodies call (`f(x)` of an `F: FnOnce(i32) -> i32` at a function item)"
+  false)
+
 (defn- drop-tys
   "The types a body's drop terminators drop (a local's whole value)"
   [b]
@@ -3342,8 +3367,18 @@
                       (let [vss (try (variant-fields (second t) (nth t 2)) (catch Throwable e (if (= :layout (:fact (ex-data e))) [] (throw e))))]
                         (for [vs vss f vs :when (build/needs-drop? f) g (drop-glues (erase-regions f))] g))))))
 
-(defn- drop-fns "The local Drop::drop functions drop glue of T calls" [t]
-  (keep (fn [g] (when (= :adt (first g)) (local-drop-impl g))) (drop-glues t)))
+(declare resolve-instance)
+
+(defn- drop-fns
+  "The local Drop::drop functions drop glue of T calls; a generic impl's (rust-front-left-1223: `impl<F: FnMut()> Drop for Cleanup<F>`,
+  c2r's) its instance at the type's arguments, by LOCAL-KEY"
+  [local-key t]
+  (keep (fn [g] (when (= :adt (first g))
+                  (or (local-drop-impl g)
+                      (when (and (number? (second g)) (seq (filter type-arg? (nth g 2 nil))))
+                        (let [[d args shim :as r] (try (resolve-instance "core::ops::drop::Drop::drop" [g]) (catch Throwable _ nil))]
+                          (when (and r (nil? shim)) (local-key d args)))))))
+        (drop-glues t)))
 
 (defn- pointee [t]
   (case (first t)
@@ -3626,13 +3661,15 @@
   [y m args]
   (let [[_ i nm] (nth y 3) a (nth args i nil) tyf (nth y 2) st (nth tyf 2 nil)
         t (when (and (vector? a) (= :cval (first a))) (str (second a)))
-        v (some-> t (str/replace #"_?[iu](8|16|32|64|128|size)$" "") parse-long bigint)
+        v (some->> (some-> t (str/replace #"_?[iu](8|16|32|64|128|size)$" "")) (re-matches #"-?[0-9]+") bigint)
         sz (when (and (seq? st) (#{'int 'uint} (first st))) (let [k (second st)] (if (str/ends-with? k "size") 8 (quot (parse-long (subs k 1)) 8))))]
     (cond
       (and v sz)
       (with-meta (list 'const (str "const " v "_" (second st)) tyf (list 'scalar (mod v (reduce * 1N (repeat (* 8 sz) 2N))) sz)) m)
       (and (= 'bool st) (#{"true" "false"} t))
       (with-meta (list 'const (str "const " t) tyf (list 'scalar (if (= "true" t) 1 0) 1)) m)
+      (and (= 'char st) t (c/const-arg-char t))   ; rust-diff-1223: a char's
+      (with-meta (list 'const (str "const " t) tyf (list 'scalar (c/const-arg-char t) 4)) m)
       :else (if m (with-meta y m) y))))
 
 (defn- instantiate*
@@ -3776,8 +3813,10 @@
    (tc/with-solver (solver-def) (fn []
     (let [ours (into {} (for [[nm b] bodies :when b] [nm b]))
           ;; RF14: each closure's kind by its built body's self (`&C` Fn, `&mut C` FnMut, `C` FnOnce)
+          ;; (rust-diff-1223: a closure's own body alone: another's first local is a closure too, `let c = |x| ..`, which made
+          ;; c FnOnce where the map gave that body last)
           _ (reset! *closure-kinds*
-                    (into {} (for [[_ b] ours :let [t (some-> (nth (:locals b) 1 nil) :ty meta :tc erase-regions)] :when (vector? t)
+                    (into {} (for [[nm b] ours :when (re-find #"\{closure#[0-9]+\}$" (str nm)) :let [t (some-> (nth (:locals b) 1 nil) :ty meta :tc erase-regions)] :when (vector? t)
                                    :let [[k cl] (cond (and (= :ref (first t)) (vector? (nth t 3)) (= :closure (first (nth t 3)))) [(if (nth t 2) :fn-mut :fn) (nth t 3)]
                                                       (= :closure (first t)) [:fn-once t])]
                                    :when cl]
@@ -3889,7 +3928,41 @@
                                                      :when (and r (nil? (nth r 2 nil)))
                                                      :let [k (local-key rd rargs)] :when k]
                                                  k)
-                                               (for [t (drop-tys b) x (drop-fns t)] x)
+                                               (for [t (drop-tys b) x (drop-fns local-key t)] x)
+                                               ;; (rust-tools-1222: the local functions its calls' function items name, `map(double)`:
+                                               ;; the shim the library's body calls them through calls them)
+                                               (when *fn-item-calls?*
+                                                 (for [[_ cd args] calls x (tree-seq coll? seq (vec (erase-regions args)))
+                                                       :when (and (vector? x) (= :fndef (first x)) (= 3 (count x)))
+                                                       :let [[_ fd fargs] x
+                                                             r (if (trait-method? fd) (try (resolve-instance fd (vec fargs)) (catch Throwable _ nil)) [fd (vec fargs)])
+                                                             k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
+                                                       :when k]
+                                                   k))
+                                               ;; (rust-diff-1223: a Fn trait's call on a closure or a reference to one, resolved to a shim
+                                               ;; or to core's impl for `&F`: either calls the closure's own body)
+                                               (when *fn-item-calls?*
+                                                 (for [[_ cd args] calls :when (get fn-trait-kind (when (trait-method? cd) (if (number? cd) (:parent (c/def-of cd)) (c/path-parent cd))))
+                                                       :let [[self tup] (filter type-arg? (erase-regions args))
+                                                             cty (loop [t self] (if (and (vector? t) (= :ref (first t))) (recur (nth t 3)) t))
+                                                             r (when (and tup (vector? cty) (= :closure (first cty)) (not (c/lib-closure? cty)))
+                                                                 (some (fn [m] (let [r (try (resolve-instance m [cty tup]) (catch Throwable _ nil))] (when (and r (nil? (nth r 2 nil))) r)))
+                                                                       ["core::ops::function::FnMut::call_mut" "core::ops::function::FnOnce::call_once"]))
+                                                             k (when r (local-key (first r) (second r)))]
+                                                       :when k]
+                                                   k))
+                                               ;; (rust-diff-1223: the closures it reifies to function pointers: the ClosureOnceShim the
+                                               ;; pointer names calls the closure, whose own body no call of the program's reaches)
+                                               (when *fn-item-calls?*
+                                                 (for [cty (when b (closure-fnptr-casts b))
+                                                       :let [sig (nth cty 2 nil)
+                                                             in (if (and (vector? sig) (= :fnsig (first sig))) (second sig) (:inputs sig))
+                                                             r (when (vector? in)
+                                                                 (try (resolve-instance "core::ops::function::FnMut::call_mut" [cty [:tuple (erase-regions in)]])
+                                                                      (catch Throwable _ nil)))
+                                                             k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
+                                                       :when k]
+                                                   k))
                                                ;; RF13: the local functions it reifies to function pointers
                                                (for [blk (:blocks b) st (:stmts blk)
                                                      :when (and (seq? st) (= 'assign (first st)))
@@ -3974,9 +4047,25 @@
           vtables (into {} (for [d items :let [b (item-body d)] :when b :let [cs (dyn-casts b) us (try (dyn-upcasts b) (catch Throwable _ nil))] :when (or (seq cs) (seq us))]
                              [(by-def d) (vec (concat (for [[st tt c tr targs] cs] [tt (try-fact #(vtable-alloc c tr targs)) st])
                                                       (for [[st tt tr targs gt gargs] us] [tt (try {:upcast (supertrait-vtable-slot tr targs gt gargs)} (catch Throwable e {:upcast :error :why (or (.getMessage e) (str e))})) st])))]))
-          glue (distinct (concat (for [d items :let [b (item-body d)] :when b t (drop-tys b) g (drop-glues t)] g)
+          ;; rust-diff-1223: the runs of an array's elements a move by a pattern left, dropped by ElaborateDrops' ladder alone
+          ;; (open_drop_for_array's subslices), so in no built body: from that pass's, at an instance's arguments
+          run-tys (fn [k]
+                    (let [[d args] (if (vector? k) k [k nil]) b (get ours (get by-def* d))
+                          eb (when b (get-in b [:stages "ElaborateDrops" (passes/body-key b)]))]
+                      (for [f (when (and eb (not (:error eb))) (passes/run-ty-forms eb)) :let [t (:tc (meta f))] :when t
+                            :let [t (if (seq args) (c/subst t args) t)] :when (build/needs-drop? t)]
+                        (erase-regions t))))
+          glue (distinct (concat (for [d items :let [b (item-body d)] :when b t (concat (drop-tys b) (run-tys d)) g (drop-glues t)] g)
                                  (for [[_ vs] vtables [_ v] vs :when (and (map? v) (not (error? v)) (:glue v)) g (drop-glues (:glue v))] g)))
           ext-items (concat ext-items (for [t glue] {:def (c/lang "drop_glue") :args [t] :shim :drop-glue}))
+          ;; (rust-tools-1222: and the FnPtrShims the program's own bodies call)
+          ext-items (if-not *fn-item-calls?* ext-items
+                      (concat ext-items
+                              (distinct (for [d items :let [b (item-body d)] :when b t (map :term (:blocks b)) :let [ft (call-fndef-in b t)]
+                                              :when (and ft (trait-method? (second ft)))
+                                              :let [[cd args shim] (try (resolve-instance (second ft) (erase-regions (nth ft 2))) (catch Throwable _ nil))]
+                                              :when (= shim "fnptr-shim")]
+                                          {:def cd :args (erase-regions args) :shim shim}))))
           item-fact (fn [k] (let [[d args] (if (vector? k) k [k []]) nm (:names (attrs-of d))]
                               (try-fact (fn [] (cond-> {:def (print-path d) :def-id (def-id-text d) :instance (str "Item(" (def-id-text d) ")")
                                                   :symbol (instance-symbol {:def d :args args}) :name (by-def k) :kind :fn}
@@ -4018,9 +4107,11 @@
           ;; (828's fix round, M3: reachable.rs' has_custom_linkage makes it reachable, so never internalized; 831's `used`)
           static-defs (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")
                                      :let [e (try (let [dt (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")]
-                                                    ;; (the path as build-run reads it from :def, the crate's segment dropped)
-                                                    [(second (re-find #" ~ [^:]+::(.*)\)$" dt))
-                                                     (cond-> {:symbol (instance-symbol {:def (:id d) :args []}) :def dt}
+                                                    ;; (the path as a body's :alloc-statics names it, printed; rust-diff-1223: :def's, its
+                                                    ;; crate's segment dropped, was one for two blocks' statics of one name, and an
+                                                    ;; impl's method's (`{impl#0}::f::S`) no body's `<u8 as T>::f::S`)
+                                                    [(binding [c/*in-value* true] (c/print-def-path (:id d) []))
+                                                     (cond-> {:symbol (instance-symbol {:def (:id d) :args []}) :def dt :body-name (name-of d)}
                                                        ;; (queue 831, K3-S5: its #[link_section], codegen's global's section)
                                                        (some #(str/starts-with? % "link_section=") (:names (attrs-of (:id d))))
                                                        (assoc :section (some #(when (str/starts-with? % "link_section=") (subs % 13)) (:names (attrs-of (:id d)))))
@@ -4172,6 +4263,19 @@
             (throw (ex-info "mono: a FnPtrShim's types" {:what (str "fnptr shim of " (pr-str f))})))
           {:body (passes/fnptr-shim kind f tup out)})))))
 
+(defn fnptr-shim-of
+  "rust-tools-1222: within build-program's bindings, the FnPtrShim the call of D at ARGS resolves to (a Fn trait's method on a
+  function item or a function pointer), as fnptr-shim-instance builds it, with its symbol: {:def D :args ARGS :body BODY :kind
+  \"fnptr-shim\" :sym SYMBOL}; nil when the call resolves to anything else"
+  [n d args]
+  (let [sym (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+              (tc/with-solver (solver-def)
+                (fn [] (when (and (string? d) (get fn-trait-kind (c/path-parent d)))
+                         (when (= "fnptr-shim" (nth (try (resolve-instance d (erase-regions args)) (catch Throwable _ nil)) 2 nil))
+                           (instance-symbol {:def d :args (erase-regions args) :shim "fnptr-shim"}))))))]
+    (when sym
+      (assoc (fnptr-shim-instance n d args) :def d :args (vec (erase-regions args)) :kind "fnptr-shim" :sym sym))))
+
 (defn closure-shim-instance
   "queue 600 (C6 L2): within build-program's bindings, a closure's call shim at FnOnce::call_once's ARGS ([C ARGS-TUPLE], C a
   closure's type): KIND \"vtable-shim\" its VTableShim (a Box<dyn FnOnce> vtable's entry), \"closure-once-shim\" the ClosureOnceShim
@@ -4222,6 +4326,7 @@
                 "field" (:tc (meta (nth e 2)))
                 "downcast" t
                 ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
+                "subslice" (when (#{:array :slice} (first t)) (passes/subslice-tc t e))
                 nil)))
           (:tc (meta (:ty (nth (:locals b) (second p) nil))))
           (drop 2 p)))
@@ -4331,6 +4436,16 @@
                   (let [[d' a' shim] (resolve-instance d args)] (when (and (not shim) (not= d' d)) [d' a']))))))
        (catch Throwable _ nil)))
 
+(defn const-instance
+  "rust-diff-1223: the program's associated constant D at concrete ARGS as [DEF ARGS] whose body CTFE evaluates: a trait's, the impl's
+  or the trait's own default value, by resolve_associated_item; an inherent impl's (`W::<i32, 4>::M`), itself at the impl's arguments.
+  Nil where the resolution fails: then nothing says which body it is"
+  [n d args]
+  (try (binding [*local* (local-crate n)]
+        (tc/with-solver (solver-def)
+         (fn [] (if (trait-method? d) (let [[d' a' shim] (resolve-instance d args)] (when-not shim [d' a'])) [d args]))))
+       (catch Throwable _ nil)))
+
 (defn resolve-assoc-const
   "queue 600c: a library trait's associated constant D at concrete ARGS (`<f64 as Float>::BITS` in a native body) as
   resolve_associated_item resolves it for CTFE: [DEF ARGS], the impl's constant at the impl's arguments, or [D ARGS] itself when
@@ -4415,8 +4530,11 @@
     (tc/with-solver (solver-def)
       (fn []
         (let [vid (str/replace (str d) #"::\{constructor#0\}$" "")
-              [adt vid] (if (get (:adts c/*si*) vid)
-                          [vid vid]
+              [adt vid] (cond
+                          ;; (rust-tools-1222: the program's own, by its definition)
+                          (number? d) (let [{:keys [adt variant]} (c/def-of d)] [adt (or variant adt)])
+                          (get (:adts c/*si*) vid) [vid vid]
+                          :else
                           (let [ad (c/path-parent vid)]
                             (when (and (string? ad) (tc/enum? ad))
                               [ad (some #(let [p (if (map? %) (:path %) %)] (when (= (c/path-name vid) (c/path-name p)) p)) (tc/variants-any ad))])))

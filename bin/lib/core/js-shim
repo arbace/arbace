@@ -2,7 +2,7 @@
 # sourced by bin/core-kernel after bin/lib/core/js, bin/lib/core/js-run and bin/lib/core/js-hosts for
 # `bin/core-kernel js-run-shim [--record]`.
 #
-# The rows of `bin/jsi shim --check` (test/wasm/js-run.txt's runs, the 45 IDs of test/js/shim-results.edn: syscall/js's test
+# The rows of `bin/jsi shim --check` (test/wasm/js-run.txt's runs, the IDs of test/js/shim-results.edn: syscall/js's test
 # binary and its 37 tests, Go's own programs test/wasm/js/NAME, the scene) each run twice by the shim's driver: on jsi's
 # (bin/lib/jsi/shim.bash's build, the oracle) and on its twin (bin/lib/core/js-shim-build's shimjs, §29.17), the units of the
 # twin Go's glue (wasm_exec_node.js and the wasm_exec.js it requires, sloppy scripts) and the scene's (wasm/web/arbace.js, its
@@ -46,6 +46,7 @@ js_shim_side() { # SIDE TAG NAME [EXTRA...]: one run of the corpus' NAME on SIDE
     case $n in
       syscall_js) shim_test "$@" ;;
       scene) shim_scene input.txt 0 "$root/wasm/web/arbace.js" "$@" ;;
+      wasm-api) shim_api "$@" ;;
       *) shim_own "$n" "$n" "$@" ;;
     esac ) > "$sw/rows.tsv"
   o=$(find "$sw/runs" -mindepth 1 -maxdepth 1 -type d -not -name '*.rt' | head -1)
@@ -70,8 +71,9 @@ js_shim_row() { # ID JDIR CDIR JV CV RV: a row's RESULT CLASS DETAIL: jsi's own 
   local v u miss=
   v=$(js_hosts_verdict "$j" "$c" "$files")
   [ "${v%%$'\t'*}" = equal ] || { printf '%s\n' "$v"; return; }
-  # equal only when the row's glue ran on the evaluator (its `ran` lines in the twin's log: Go's two scripts, the scene's arbace.js)
-  case $id in js/scene) u="arbace.js" ;; *) u="wasm_exec_node.js wasm_exec.js" ;; esac
+  # equal only when the row's glue ran on the evaluator (its `ran` lines in the twin's log: Go's two scripts, the scene's arbace.js,
+  # node-api's, node-rejection's, node-uncaught's and node-uncaught-exit's own scripts, wasm-api's own module)
+  case $id in js/scene) u="arbace.js" ;; js/wasm-api) u="api.js" ;; js/node-api | js/node-rejection | js/node-uncaught | js/node-uncaught-exit) u="main.js" ;; *) u="wasm_exec_node.js wasm_exec.js" ;; esac
   for f in $u; do grep -q "^ran .*/$f " "$c/units.log" 2>/dev/null || miss="$miss $f"; done
   [ -z "$miss" ] || { printf 'refused\tunran\tthe glue not run on the evaluator:%s\n' "$miss"; return; }
   printf 'equal\t-\t%s ran on the evaluator, %s units made at run time\n' "${u// /, }" "$(grep -c '^run-time ' "$c/units.log")"
@@ -168,14 +170,17 @@ run_js_run_shim() {
   if [ -n "${CORE_JS_SHIM_EXE:-}" ]; then shimjs=$CORE_JS_SHIM_EXE
   else "$root/bin/lib/core/js-shim-build" --ensure || return 1; shimjs=$root/.tmp/core-js/shim/shimjs; fi
   w=$work/js-run-shim; rm -rf "${w:?}"; mkdir -p "$w/s" "$w/jsi" "$w/core"
-  # the record's rows (ID VERDICT): the shim's 45, each run here
+  # the record's rows (ID VERDICT): the shim's, each run here
   sed -n 's/^\["\([^"]*\)" :\([a-z]*\) .*/\1\t\2/p' "$root/test/js/shim-results.edn" > "$w/record-rows.tsv"
-  # the units: Go's glue (wasm_exec_node.js, the wasm_exec.js it requires: sloppy scripts) and the scene's (arbace.js, a module)
-  printf 'g1\tsloppy\t%s\ng2\tsloppy\t%s\ng3\tmodule\t%s\n' "$goroot/lib/wasm/wasm_exec_node.js" "$goroot/lib/wasm/wasm_exec.js" \
-    "$root/wasm/web/arbace.js" > "$w/units.tsv"
+  # the units: Go's glue (wasm_exec_node.js, the wasm_exec.js it requires: sloppy scripts) and the scene's (arbace.js, a module);
+  # the scripts of node-api, node-rejection, node-uncaught and node-uncaught-exit (crops-silent-1223) and the module of wasm-api (js-shim-cure-1222)
+  printf 'g1\tsloppy\t%s\ng2\tsloppy\t%s\ng3\tmodule\t%s\ng4\tsloppy\t%s\ng5\tmodule\t%s\ng6\tsloppy\t%s\ng7\tsloppy\t%s\ng8\tsloppy\t%s\n' "$goroot/lib/wasm/wasm_exec_node.js" \
+    "$goroot/lib/wasm/wasm_exec.js" "$root/wasm/web/arbace.js" "$root/test/wasm/js/node-api/main.js" "$root/test/js/web/wasm-api/api.js" \
+    "$root/test/wasm/js/node-rejection/main.js" "$root/test/wasm/js/node-uncaught/main.js" \
+    "$root/test/wasm/js/node-uncaught-exit/main.js" > "$w/units.tsv"
   js_shards "$w" 1 "$w/core" || return 1
   js_run_index "$w"; idx=$w/index.tsv
-  echo "core.js shim: $(wc -l < "$w/units.tsv") units (Go's glue, the scene's): $(grep -c $'\t-\t' "$idx" || true) left to jsi's machine by the lowering"
+  echo "core.js shim: $(wc -l < "$w/units.tsv") units (Go's glue, the scene's, node-api's, node-rejection's, node-uncaught's, node-uncaught-exit's, wasm-api's): $(grep -c $'\t-\t' "$idx" || true) left to jsi's machine by the lowering"
   : > "$w/dirs.tsv"
   while read -r -u 3 n _; do
     case $n in ''|'#'*) continue ;; esac
@@ -202,7 +207,7 @@ run_js_run_shim() {
   if [ -n "$record" ]; then
     [ $rc = 0 ] || { echo "core.kernel js-run-shim: not recorded: the run failed"; return 1; }
     { printf '%s\n' ";; CR11's JavaScript evaluator on the core with the shim's whole corpus (doc/core/SPEC.md §29.18; bin/core-kernel" \
-        ";; js-run-shim --record): bin/jsi shim --check's 45 rows, each run by the shim's driver on jsi and on its twin, judged by" \
+        ";; js-run-shim --record): bin/jsi shim --check's rows, each run by the shim's driver on jsi and on its twin, judged by" \
         ";; its own statement on both sides and by jsi's run; generated: each row's result, and a refused row's class."
       echo "$got"; } > "$rec"
     echo "core.kernel js-run-shim: recorded test/core/kernel/js-run-shim-results.edn"

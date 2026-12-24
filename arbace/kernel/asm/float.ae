@@ -1,0 +1,314 @@
+(ns arbace.kernel.asm.float
+  "IEEE 754's binary32 and binary64 operations, and those on the 80 bits of x87's registers (f80, SPEC.md §46.4), exact, in the rounding mode *mode* (by default to nearest, ties to even), for the meaning table's
+  interpreter (CRS23 A6; doc/core/SPEC.md §45): a value is its bits, a binary32's in the low 32 of a number, an f80's a number not negative; each operation gives its
+  bits and the exceptions it raises, a mask NV 16, DZ 8, OF 4, UF 2, NX 1, underflow detected after rounding (before it with *tiny-before*). Which NaN an operation
+  gives is not said by it (§44.4): here the first NaN operand made quiet, or the negative default NaN, which no instruction set's row
+  may count on; the rows say theirs. Nothing here knows an instruction set."
+  (:refer-clojure :exclude [format]))
+
+(set! *warn-on-reflection* true)
+
+(def formats
+  "p: the significand's bits, its integer bit among them; e: the exponent's; :explicit, that the integer bit is written. An f80 whose integer bit is 0
+  though its exponent is not (an unnormal, a pseudo-infinity, a pseudo-NaN) is no number, :unsup, invalid to every word."
+  '{f32 {:p 24 :e 8} f64 {:p 53 :e 11} f80 {:p 64 :e 15 :explicit true}})
+(def NV 16) (def DZ 8) (def OF 4) (def UF 2) (def NX 1)
+
+(def ^:dynamic *mode* "How a result is rounded: 0 to nearest, ties to even, 1 towards zero, 2 down, 3 up, 4 to nearest, ties away from zero." 0)
+(def ^:dynamic *tiny-before*
+  "Whether a result is tiny when its exact value is below the least normal number (arm64: the Arm ARM's FPRound, its table's :float
+  :tininess :before; CRS23 crs23-fpsr), not when it is so rounded to the format's precision with an exponent unbounded (x86's, RISC-V's)."
+  false)
+(def ^:dynamic *precision* "How many bits of an f80's significand a result keeps, its exponent an f80's (x87's precision control); nil: all." nil)
+(defn- up?
+  "Whether the magnitude of a number of sign S is rounded up: its last bit kept is ODD, what is left out is not 0 when INEXACT and stands to a half as C to 0."
+  [s inexact c odd]
+  (let [c (long c)]
+    (and inexact (case (long *mode*) 0 (or (pos? c) (and (zero? c) odd)) 1 false 2 (= 1 s) 3 (= 0 s) 4 (>= c 0)
+                   (throw (ex-info (str "float: " *mode* " is no rounding mode") {:asm/class :word}))))))
+(defn- no-sum "The sign of a sum of two numbers that is zero, and theirs differ." [] (if (= 2 *mode*) 1 0))
+
+(defn- big ^BigInteger [x] (if (instance? BigInteger x) x (BigInteger/valueOf (long x))))
+(def ^:private ^BigInteger one BigInteger/ONE)
+(defn- pow2 ^BigInteger [n] (.shiftLeft ^BigInteger one (int n)))
+
+(defn- format [f] (or (get formats f) (throw (ex-info (str "float: " f " is no float type") {:asm/class :word}))))
+(defn- width ^long [f] (let [{:keys [p e explicit]} (format f)] (+ (long p) (long e) (if explicit 1 0))))
+(defn- bias ^long [f] (dec (bit-shift-left 1 (dec (long (:e (format f)))))))
+
+(defn bits-of
+  "A number's low bits as format F's, a non-negative BigInteger."
+  ^BigInteger [f v]
+  (.mod (big v) (pow2 (width f))))
+
+(defn- out
+  "F's bits as the interpreter's number: binary32's not negative, binary64's as a register's 64 bits, an f80's a BigInteger, as 128 bits are."
+  [f ^BigInteger b]
+  (if (< 64 (width f)) b (.longValue b)))
+
+(defn unpack
+  "F's bits V: {:cls :nan :inf :zero :fin :unsup, :s 0 or 1, :m the significand, :q its exponent (value m * 2^q), :quiet, :frac}."
+  [f v]
+  (let [{:keys [p e explicit]} (format f) p (long p) e (long e) b (bits-of f v)
+        s (if (.testBit b (int (dec (width f)))) 1 0) whole (and explicit (.testBit b (int (dec p))))
+        ex (.longValue (.and (.shiftRight b (int (if explicit p (dec p)))) (big (dec (bit-shift-left 1 e)))))
+        frac (.and b (.subtract (pow2 (dec p)) one))
+        emin (- 1 (bias f))]
+    (cond (and explicit (not (zero? ex)) (not whole)) {:cls :unsup :s s}
+          ;; the integer bit set at the exponent 0: the number it says
+          (and whole (zero? ex)) {:cls :fin :s s :m (.or frac (pow2 (dec p))) :q (- emin (dec p))}
+          (= ex (dec (bit-shift-left 1 e))) (if (zero? (.signum frac)) {:cls :inf :s s} {:cls :nan :s s :frac frac :quiet (.testBit frac (int (- p 2)))})
+          (zero? ex) (if (zero? (.signum frac)) {:cls :zero :s s} {:cls :fin :s s :m frac :q (- emin (dec p))})
+          :else {:cls :fin :s s :m (.or frac (pow2 (dec p))) :q (- ex (bias f) (dec p))})))
+
+(defn- pack "FRAC is without the integer bit, which an exponent other than 0 has." [f s ^long ex ^BigInteger frac]
+  (let [{:keys [p explicit]} (format f) p (long p) ^BigInteger low (if (and explicit (not (zero? ex))) (.or frac (pow2 (dec p))) frac)]
+    (out f (-> (big s) (.shiftLeft (int (dec (width f)))) (.or (.shiftLeft (big ex) (int (if explicit p (dec p))))) (.or low)))))
+
+(defn- inf [f s] (pack f s (dec (bit-shift-left 1 (long (:e (format f))))) BigInteger/ZERO))
+(defn- zero [f s] (pack f s 0 BigInteger/ZERO))
+(defn- default-nan "No instruction set's: x86's indefinite, which a row that leaves the NaN to the word shows at once." [f]
+  (pack f 1 (dec (bit-shift-left 1 (long (:e (format f))))) (pow2 (- (long (:p (format f))) 2))))
+(defn- quieted "A NaN of format F with the payload of NaN U (of format G), made quiet." [f g u]
+  (let [p (long (:p (format f))) pg (long (:p (format g))) fr ^BigInteger (:frac u)
+        fr (if (>= p pg) (.shiftLeft fr (int (- p pg))) (.shiftRight fr (int (- pg p))))]
+    (pack f (:s u) (dec (bit-shift-left 1 (long (:e (format f))))) (.or (.and fr (.subtract (pow2 (dec p)) one)) (pow2 (- p 2))))))
+
+(defn- nans "Operands' NaN result: [BITS FLAGS] when one is a NaN, or no number at all, else nil." [f g us]
+  (if (some #(= :unsup (:cls %)) us)
+    [(default-nan f) NV]
+    (when-let [n (first (filter #(= :nan (:cls %)) us))]
+      [(quieted f g n) (if (some #(and (= :nan (:cls %)) (not (:quiet %))) us) NV 0)])))
+
+(defn round
+  "The value (-1)^S * NUM / DEN * 2^AT (NUM, DEN positive) rounded to format F: [BITS FLAGS]."
+  [f s ^BigInteger num ^BigInteger den ^long at]
+  (let [{full :p explicit :explicit} (format f) full (long full)
+        ;; P the bits kept, LEFT those below them, which are 0
+        p (long (if (and explicit *precision*) (min full (long *precision*)) full)) left (- full p) emin (- 1 (bias f)) emax (bias f)
+        e0 (- (.bitLength num) (.bitLength den))
+        below? (fn [^long e] (neg? (if (>= e 0) (.compareTo num (.shiftLeft den (int e))) (.compareTo (.shiftLeft num (int (- e))) den))))
+        e (+ at (if (below? e0) (dec e0) e0))
+        rnd (fn [^long q]
+              (let [q (- q at) n (if (<= q 0) (.shiftLeft num (int (- q))) num) d (if (<= q 0) den (.shiftLeft den (int q)))
+                    qr (.divideAndRemainder n d) m ^BigInteger (aget qr 0) r ^BigInteger (aget qr 1)
+                    c (.compareTo (.shiftLeft r 1) d)
+                    up (up? s (not (zero? (.signum r))) c (.testBit m 0))]
+                [(if up (.add m one) m) (not (zero? (.signum r)))]))
+        [mu _] (rnd (- e (dec p)))
+        tiny (if *tiny-before* (< e emin) (< (+ e (if (> (.bitLength ^BigInteger mu) p) 1 0)) emin))
+        q0 (- (max e emin) (dec p))
+        [m inexact] (rnd q0)
+        [^BigInteger m q] (if (> (.bitLength ^BigInteger m) p) [(.shiftRight ^BigInteger m 1) (inc q0)] [m q0])
+        fl (bit-or (if inexact NX 0) (if (and tiny inexact) UF 0))]
+    (if (< (.bitLength m) p)
+      [(pack f s 0 (.shiftLeft m (int left))) fl]
+      (let [ex (+ (long q) (dec p) (bias f))]
+        (if (> (- ex (bias f)) emax)
+          ;; the greatest number where the mode does not go away from zero
+          [(if (up? s true 1 true) (inf f s) (pack f s (- (bit-shift-left 1 (long (:e (format f)))) 2) (.shiftLeft (.subtract (pow2 (dec p)) one) (int left)))) (bit-or fl OF NX)]
+          [(pack f s ex (.shiftLeft (.subtract m (pow2 (dec p))) (int left))) fl])))))
+
+(defn- exact "The value M * 2^Q, its sign S, rounded to F." [f s ^BigInteger m ^long q]
+  (if (zero? (.signum m))
+    [(zero f s) 0]
+    (round f s m one q)))
+
+(defn- itself "The number V of format F, unpacked as U, as a result: an f80's rounded to the precision asked for, written as one is." [f u v]
+  (if (and (:explicit (format f)) (= :fin (:cls u))) (exact f (:s u) (:m u) (:q u)) [(out f (bits-of f v)) 0]))
+
+(defn- signed ^BigInteger [u] (let [m ^BigInteger (:m u)] (if (= 1 (:s u)) (.negate m) m)))
+
+(defn- add [f a b]
+  (let [x (unpack f a) y (unpack f b)]
+    (or (nans f f [x y])
+        (cond (and (= :inf (:cls x)) (= :inf (:cls y))) (if (= (:s x) (:s y)) [(inf f (:s x)) 0] [(default-nan f) NV])
+              (= :inf (:cls x)) [(inf f (:s x)) 0]
+              (= :inf (:cls y)) [(inf f (:s y)) 0]
+              (and (= :zero (:cls x)) (= :zero (:cls y))) [(zero f (if (= (:s x) (:s y)) (:s x) (no-sum))) 0]
+              (= :zero (:cls x)) (itself f y b)
+              (= :zero (:cls y)) (itself f x a)
+              :else (let [q (min (long (:q x)) (long (:q y)))
+                          sum (.add (.shiftLeft (signed x) (int (- (long (:q x)) q))) (.shiftLeft (signed y) (int (- (long (:q y)) q))))]
+                      (if (zero? (.signum sum)) [(zero f (no-sum)) 0] (exact f (if (neg? (.signum sum)) 1 0) (.abs sum) q)))))))
+
+(defn- neg-bits [f v] (.xor (bits-of f v) (pow2 (dec (width f)))))
+
+(defn- mul [f a b]
+  (let [x (unpack f a) y (unpack f b) s (bit-xor (long (:s x)) (long (:s y))) cls (hash-set (:cls x) (:cls y))]
+    (or (nans f f [x y])
+        (cond (and (cls :inf) (cls :zero)) [(default-nan f) NV]
+              (cls :inf) [(inf f s) 0]
+              (cls :zero) [(zero f s) 0]
+              :else (exact f s (.multiply ^BigInteger (:m x) ^BigInteger (:m y)) (+ (long (:q x)) (long (:q y))))))))
+
+(defn- div [f a b]
+  (let [x (unpack f a) y (unpack f b) s (bit-xor (long (:s x)) (long (:s y)))]
+    (or (nans f f [x y])
+        (cond (and (= :inf (:cls x)) (= :inf (:cls y))) [(default-nan f) NV]
+              (and (= :zero (:cls x)) (= :zero (:cls y))) [(default-nan f) NV]
+              (= :inf (:cls x)) [(inf f s) 0]
+              (= :inf (:cls y)) [(zero f s) 0]
+              (= :zero (:cls y)) [(inf f s) DZ]
+              (= :zero (:cls x)) [(zero f s) 0]
+              :else (round f s (:m x) (:m y) (- (long (:q x)) (long (:q y))))))))
+
+(defn- isqrt "The integer square root of N." ^BigInteger [^BigInteger n]
+  (if (zero? (.signum n))
+    n
+    (loop [x (.shiftLeft ^BigInteger one (int (inc (quot (.bitLength n) 2))))]
+      (let [x ^BigInteger x y (.shiftRight (.add x (.divide n x)) 1)] (if (>= (.compareTo y x) 0) x (recur y))))))
+
+(defn- sqrt [f a]
+  (let [x (unpack f a) p (long (:p (format f)))]
+    (or (nans f f [x])
+        (cond (= :zero (:cls x)) [(zero f (:s x)) 0]
+              (= 1 (:s x)) [(default-nan f) NV]
+              (= :inf (:cls x)) [(inf f 0) 0]
+              :else (let [[^BigInteger m q] (if (odd? (long (:q x))) [(.shiftLeft ^BigInteger (:m x) 1) (dec (long (:q x)))] [(:m x) (:q x)])
+                          k (max 0 (quot (- (* 2 (+ p 3)) (.bitLength m)) 2))
+                          k (+ k 1)
+                          n (.shiftLeft m (int (* 2 k))) r (isqrt n) exact? (zero? (.signum (.subtract n (.multiply r r))))
+                          h (- (quot (long q) 2) k)]
+                      ;; r has at least p + 2 bits, so a remainder is a sticky bit below them
+                      (if exact? (exact f 0 r h) (exact f 0 (.or (.shiftLeft r 1) one) (dec h))))))))
+
+(defn- fma [f a b c]
+  (let [x (unpack f a) y (unpack f b) z (unpack f c) ps (bit-xor (long (:s x)) (long (:s y))) cls (hash-set (:cls x) (:cls y))
+        invalid (and (cls :inf) (cls :zero))]
+    (if-let [[v fl] (nans f f [x y z])]
+      [v (bit-or (long fl) (if invalid NV 0))]
+      (cond invalid [(default-nan f) NV]
+            (cls :inf) (if (and (= :inf (:cls z)) (not= ps (:s z))) [(default-nan f) NV] [(inf f ps) 0])
+            (= :inf (:cls z)) [(inf f (:s z)) 0]
+            (cls :zero) (if (= :zero (:cls z)) [(zero f (if (= ps (:s z)) ps (no-sum))) 0] [(out f (bits-of f c)) 0])
+            :else (let [pm (.multiply ^BigInteger (:m x) ^BigInteger (:m y)) pq (+ (long (:q x)) (long (:q y)))
+                        pv (if (= 1 ps) (.negate pm) pm)]
+                    (if (= :zero (:cls z))
+                      (exact f ps pm pq)
+                      (let [q (min pq (long (:q z)))
+                            sum (.add (.shiftLeft pv (int (- pq q))) (.shiftLeft (signed z) (int (- (long (:q z)) q))))]
+                        (if (zero? (.signum sum)) [(zero f (no-sum)) 0] (exact f (if (neg? (.signum sum)) 1 0) (.abs sum) q)))))))))
+
+(defn- key-of "A non-NaN's order as an integer, both zeros 0." ^BigInteger [f v]
+  (let [b (bits-of f v) mag (.clearBit b (int (dec (width f))))
+        ;; an f80's integer bit at the exponent 0 is the exponent 1's
+        mag (if (and (:explicit (format f)) (= 64 (.bitLength mag))) (.setBit mag 64) mag)]
+    (if (.testBit b (int (dec (width f)))) (.negate mag) mag)))
+
+(defn- compare-op [w f a b]
+  (let [x (unpack f a) y (unpack f b) us [x y]
+        nan (some #(#{:nan :unsup} (:cls %)) us) snan (some #(or (= :unsup (:cls %)) (and (= :nan (:cls %)) (not (:quiet %)))) us)
+        fl (if (or snan (and nan (not= w 'feq))) NV 0)]
+    (if nan
+      [0 fl]
+      (let [c (.compareTo (key-of f a) (key-of f b))]
+        [(if (case w feq (zero? c) flt (neg? c) fle (not (pos? c))) 1 0) fl]))))
+
+(defn- int-range "An integer type's least and greatest number." [t]
+  (let [[w s] (get '{i8 [8 true] u8 [8 false] i16 [16 true] u16 [16 false] i32 [32 true] u32 [32 false] i64 [64 true] u64 [64 false]} t)
+        w (long w)]
+    (when-not w (throw (ex-info (str "float: " t " is no integer type") {:asm/class :word})))
+    (if s [(.negate (pow2 (dec w))) (.subtract (pow2 (dec w)) one)] [BigInteger/ZERO (.subtract (pow2 w) one)])))
+
+(defn- to-int
+  "Format F's A as the integer type T, rounded towards zero: [NUMBER FLAGS]. A NaN or a number out of T's range raises NV, and its
+  number is T's least, which no row may count on (defined in range only); NX when a fraction is dropped."
+  [t f a]
+  (let [x (unpack f a) [lo hi] (int-range t) bad [(.longValue ^BigInteger lo) NV]]
+    (case (:cls x)
+      (:nan :inf :unsup) bad
+      :zero [0 0]
+      (let [m ^BigInteger (:m x) q (long (:q x))
+            [n inexact] (if (>= q 0)
+                          [(.shiftLeft m (int q)) false]
+                          [(.shiftRight m (int (- q))) (not (zero? (.signum (.and m (.subtract (pow2 (- q)) one)))))])
+            n (if (= 1 (:s x)) (.negate ^BigInteger n) n)]
+        (if (or (neg? (.compareTo ^BigInteger n ^BigInteger lo)) (pos? (.compareTo ^BigInteger n ^BigInteger hi)))
+          bad
+          [(.longValue ^BigInteger n) (if inexact NX 0)])))))
+
+(defn- rint
+  "Format F's A rounded to an integral value: [BITS FLAGS], NX when it changes (IEEE's roundToIntegralExact), NV for a
+  signalling NaN; a zero keeps its sign."
+  [f a]
+  (let [x (unpack f a)]
+    (or (nans f f [x])
+        (if (not= :fin (:cls x))
+          [(out f (bits-of f a)) 0]
+          (let [m ^BigInteger (:m x) q (long (:q x))]
+            (if (>= q 0)
+              (itself f x a)
+              (let [d (pow2 (- q)) qr (.divideAndRemainder m d) n ^BigInteger (aget qr 0) r ^BigInteger (aget qr 1)
+                    c (.compareTo (.shiftLeft r 1) d)
+                    n (if (up? (:s x) (not (zero? (.signum r))) c (.testBit n 0)) (.add n one) n)]
+                [(first (exact f (:s x) n 0)) (if (zero? (.signum r)) 0 NX)])))))))
+
+(defn- from-int "The integer V of type T rounded to format F." [f t v]
+  (let [[lo hi] (int-range t) w (.bitLength ^BigInteger (.subtract ^BigInteger hi ^BigInteger lo))
+        n (.mod (big v) (pow2 w))
+        n (if (and (neg? (.signum ^BigInteger lo)) (.testBit n (int (dec w)))) (.subtract n (pow2 w)) n)]
+    (if (zero? (.signum n)) [(zero f 0) 0] (round f (if (neg? (.signum n)) 1 0) (.abs n) one 0))))
+
+(defn- convert "Format G's A as format F." [f g a]
+  (let [x (unpack g a)]
+    (or (nans f g [x])
+        (case (:cls x)
+          :inf [(inf f (:s x)) 0]
+          :zero [(zero f (:s x)) 0]
+          (exact f (:s x) (:m x) (:q x))))))
+
+(defn- scalb "A * 2^trunc(B), rounded once, as C's scalb: by an infinite B an infinity or a zero, and no number for 0 * 2^inf and inf * 2^-inf." [f a b]
+  (let [x (unpack f a) y (unpack f b)]
+    (or (nans f f [x y])
+        (case (:cls y)
+          :inf (if (= 0 (:s y)) (mul f a b) (div f a (neg-bits f b)))
+          (if (= :fin (:cls x))
+            ;; past 2^17 either way every number is out of range
+            (let [q (long (:q y 0)) n (cond (= :zero (:cls y)) 0 (> (+ q (.bitLength ^BigInteger (:m y))) 17) 131072
+                                          (>= q 0) (.longValue (.shiftLeft ^BigInteger (:m y) (int q))) :else (.longValue (.shiftRight ^BigInteger (:m y) (int (- q)))))]
+              (exact f (:s x) (:m x) (+ (long (:q x)) (if (= 1 (:s y)) (- (long n)) (long n)))))
+            [(out f (bits-of f a)) 0])))))
+
+(defn- divided "The finite X by the finite Y, their signs aside: [QUOTIENT REMAINDER], whole numbers, and the remainder's exponent." [x y]
+  (let [q (min (long (:q x)) (long (:q y))) at (fn [u] (.shiftLeft ^BigInteger (:m u) (int (- (long (:q u)) q))))
+        qr (.divideAndRemainder ^BigInteger (at x) ^BigInteger (at y))]
+    [(aget qr 0) (aget qr 1) q]))
+(defn- remainder "A - B * trunc(A / B), exact, of A's sign." [f a b]
+  (let [x (unpack f a) y (unpack f b)]
+    (or (nans f f [x y])
+        (cond (or (= :inf (:cls x)) (= :zero (:cls y))) [(default-nan f) NV]
+              (or (= :zero (:cls x)) (= :inf (:cls y))) (itself f x a)
+              :else (let [[_ r q] (divided x y)] (exact f (:s x) r q))))))
+(defn- quotient "The low 64 bits of trunc(|A / B|), 0 where the remainder is no number or A itself." [f a b]
+  (let [x (unpack f a) y (unpack f b)]
+    [(if (= :fin (:cls x) (:cls y)) (.longValue ^BigInteger (first (divided x y))) 0) 0]))
+
+(def ^:dynamic *nan* "{TYPE BITS}: the NaN every word gives in place of its own, and 0 for an integer out of range: what shows a row that
+  leaves either to the word though the instruction set's happens to be the word's (amd64's judge). nil: the words as they are." nil)
+
+(defn op
+  "The word W (fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint scalb frem fquo) on its types and numbers: [NUMBER FLAGS]."
+  [w types args]
+  (let [[f g] types [a b c] args
+        other (fn [[v fl :as r]]
+                (cond (nil? *nan*) r
+                      (= w 'ftoi) (if (= fl NV) [0 fl] r)
+                      (and (not ('#{feq flt fle fquo} w)) (= :nan (:cls (unpack f v)))) [(get *nan* f) fl]
+                      :else r))]
+    (other (case w
+             fadd (add f a b)
+             fsub (add f a (neg-bits f b))
+             fmul (mul f a b)
+             fdiv (div f a b)
+             fsqrt (sqrt f a)
+             fma (fma f a b c)
+             (feq flt fle) (compare-op w f a b)
+             ftoi (to-int f g a)
+             itof (from-int f g a)
+             rint (rint f a)
+             fcv (convert f g a)
+             scalb (scalb f a b)
+             frem (remainder f a b)
+             fquo (quotient f a b)
+             (throw (ex-info (str "float: no word " w) {:asm/class :word}))))))

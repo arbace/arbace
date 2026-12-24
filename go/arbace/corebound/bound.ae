@@ -203,6 +203,15 @@ the handle is lent to a call in flight is the trap (Droppable).\n"
       (when (!= d nil)
         (d a o)))))
 
+(go/method Unmade "Unmade frees the own handle h, which a call made and never handed out (§36.19): its cell freed, no drop run (the
+object stays its home's).\n"
+  [^{:tag (* Boundary)} b ^Handle h]
+  (let [c (addr (aget (.-cells b) (.Index h)))]
+    (when (and (.-live c) (== (.-gen c) (genOf h)))
+      (set! (.-live c) false)
+      (set! (.-obj c) nil)
+      (set! (.-free b) (append (.-free b) (.Index h))))))
+
 (go/method Enter "Enter opens a call: the borrows it lends and the undos it registers are released when it returns (Leave).\n"
   [^{:tag (* Boundary)} b]
   (set! (.-frames b) (append (.-frames b) (addr (lit frame)))))
@@ -270,6 +279,8 @@ is the trap (the deadlock rule).\n"
 (go/method MustHold "MustHold is the trap when the lock name, which op's :held declares, is not held.\n" [^{:tag (* Boundary)} b ^string op ^string name]
   (when (not (.-held (.lock b op name)))
     (trap op "called without lock %s held" name)))
+
+(go/method InFlight "InFlight is the number of calls in flight, none once every call has returned.\n" ^int [^{:tag (* Boundary)} b] (len (.-entries b)))
 
 (go/method Held "Held is the names of the locks held, in declaration order.\n" ^{:tag (slice string)} [^{:tag (* Boundary)} b]
   (let [^{:tag (slice string)} out nil]
@@ -467,7 +478,7 @@ environment and the auxiliary vector (AT_PAGESZ, AT_RANDOM); envp and the name's
   (let [m (.-M w)
         name (append (conv (slice byte) "bound") 0)]
     (set! pn (.Static m (conv uint64 (len name)) 1))
-    (copy (.W m pn (conv uint64 (len name))) name)
+    (.Put m pn name)
     (let [rnd (.Static m 16 16)
           vec (lit (slice uint64) 0 6 crt/PageSize 25 rnd 0 0)]
       (set! envp (.Static m (conv uint64 (* 8 (len vec))) 16))
@@ -529,8 +540,9 @@ longjmp leaving it is refused (§20.12).\n"
 
 (go/type Entry "Entry is a managed world's procedure called from another world, in flight: an export's call (Export) or a call between
 managed worlds (Join.Enter, §36): its operation, the calling world's name, whether that world is managed, and whether it has
-returned.\n"
-  (struct ^string op ^string from ^bool managed ^bool live ^{:tag (* Boundary)} b))
+returned; between managed worlds the own handles its result made inside another type (news) and whether they were handed out
+(kept, §36.19).\n"
+  (struct ^string op ^string from ^bool managed ^bool live ^{:tag (* Boundary)} b ^{:tag (slice Handle)} news ^bool kept))
 
 (go/method frames "frames is the calling world's frames, as the refusals name them.\n" ^string [^{:tag (* Entry)} e]
   (when (.-managed e)
@@ -605,9 +617,9 @@ of a string or bytes).\n"
       (inc! n))
     (let [p (.Malloc w op (max n 1))]
       (when (> (len b) 0)
-        (copy (.W (.-M w) p (conv uint64 (len b))) b))
+        (.Put (.-M w) p b))
       (when nul
-        (aset (.W (.-M w) (+ p (conv uint64 (len b))) 1) 0 0))
+        (.Store8 (.-M w) (+ p (conv uint64 (len b))) 0))
       (.Undo (.-B w) op (fn [] (.Free w op p)))
       p)))
 
@@ -714,7 +726,7 @@ one whose size bytes the flat world's memory does not map.\n"
 
 (go/method Write "Write copies b to off.\n" [^View v ^uint64 off ^{:tag (slice byte)} b]
   (when (> (len b) 0)
-    (copy (.W (.-M (.-w v)) (.at v off (conv uint64 (len b))) (conv uint64 (len b))) b)))
+    (.Put (.-M (.-w v)) (.at v off (conv uint64 (len b))) b)))
 
 (go/method StoreAddr "StoreAddr stores at off the address of the resource res that handle h holds, plus delta (within its size): a pointer
 between resources, never a number the managed world made.\n"

@@ -23,6 +23,9 @@
     :wind (fn [attrs [b t a]] ...)  :thunk (fn [attrs f]) :force (fn [attrs e])
     :prompt, :capture-k, :abort, :abort-resume, :resume   the general control operations (§32.5)
     :own (fn [op exprs])            an operation (its :attrs, its :operand-attrs) of the crop's own representation: [FORM CLASS], or nil (the table's then)
+    :in-order? (fn [op])            whether the target's form of an operation (own's, or its :op's when it gives take-args the operation)
+                                    evaluates its operands in their order with nothing of its own ahead of them; nil: every one does
+                                    (take-args, §32.50)
     :void                           a statement's value (a loop's)
 
   and, for a crop whose values have representations (§32.32), under :frames:
@@ -73,8 +76,28 @@
 (defn uses-of [v] (or (.get (hm :uses) v) []))
 (defn one-use? [v] (= 1 (count (uses-of v))))
 
-(defn- inlined "The call that applies closure V where it is made, its one use (its result), or nil: a let." [v]
-  (when (one-use? v) (.get (hm :inline) v)))
+(declare inlined)
+
+(defn- in-place?
+  "Whether region context C runs in the code of D, a region around it: every region between them does. A closure's own does when the
+  closure is applied where it is made; under :frames a region run later (a thunk's, a wind's) is a procedure of its own, but for one
+  whose whole body is a call without arguments, which is the procedure itself (thunk-of)."
+  [c d]
+  (loop [c c]
+    (cond
+      (identical? c d) true
+      (nil? c) false
+      (and (= 'obj.closure (:op c)) (not (inlined (:res c)))) false
+      (and (contains? '#{lazy.thunk dc.wind} (:op c)) (not (:call-only c))) false
+      :else (recur (:in (:of c))))))
+
+(defn- inlined
+  "The call that applies closure V where it is made, its one use (its result), or nil: a let. Under :frames a call in the code of
+  another closure is not where V is made: V is a closure as any other there."
+  [v]
+  (when (one-use? v)
+    (when-let [r (.get (hm :inline) v)]
+      (when (or (= :direct (:strategy *t*)) (in-place? (:in (first (uses-of v))) (:in (def-of v)))) r))))
 
 (declare parse-op)
 
@@ -82,7 +105,12 @@
   (let [b (second r)
         ps (mapv first (nth b 2))]
     (doseq [[j p] (map-indexed vector ps)] (.put (hm :defs) p {:param p :of owner :region i :j j}))
-    (let [ops (mapv #(parse-op % {:op (:op owner) :res (first (:res owner)) :ress (:res owner) :of owner :i i :n n}) (k/block-ops b))]
+    (let [raws (k/block-ops b)
+          ;; the region's one call, without arguments, and its yield: what thunk-of takes for the procedure itself
+          call-only (and (= 2 (count raws)) (= 'core.call-indirect (k/op-name (first raws))) (= 1 (count (nth (first raws) 3)))
+                         (= (vec (nth (first raws) 1)) (vec (nth (second raws) 3))))
+          ctx {:op (:op owner) :res (first (:res owner)) :ress (:res owner) :of owner :i i :n n :call-only call-only}
+          ops (mapv #(parse-op % ctx) raws)]
       {:params ps :ops ops
        :free (reduce (fn [s o] (reduce disj (into s (:refs o)) (:res o))) #{} (reverse ops))})))
 
@@ -90,7 +118,7 @@
   "Operation RAW in the region CTX: {:op :res :args :attrs :id :regs :refs (the values it and its regions use from outside)}."
   [raw ctx]
   (let [opts (k/op-opts raw)
-        o {:op (k/op-name raw) :res (vec (nth raw 1)) :args (vec (nth raw 3)) :attrs (or (:attrs opts) {}) :id (:id opts) :raw raw}
+        o {:op (k/op-name raw) :res (vec (nth raw 1)) :args (vec (nth raw 3)) :attrs (or (:attrs opts) {}) :id (:id opts) :raw raw :in ctx}
         [ev info] (when (vector? (:loc opts)) (:loc opts))
         o (assoc o :nm (str (:op o) (when (:id o) (str " (id " (:id o) ")"))) :info (when (= :event ev) info))]
     (when-let [a (when-not (or (mutant? "any-attr") (when-let [f (:takes *t*)] (f o))) (tb/untaken (:attrs *t*) (:op o) (:attrs o)))]
@@ -252,10 +280,15 @@
   "The expressions of operands VS: [STATEMENTS EXPRS CLASS ENV]. A pending operand is written in place when that keeps the unit's
   order: the ordered pending values taken are the last ones, in the operands' order, no read of what may change before a call in
   one Go expression (Go leaves that order open). MODE :value, the expressions go in a value; :now, a statement of its own; :cross,
-  O is a control point, its operands' calls bound before it (its frame is pushed first) when BIND-CALLS?."
+  O is a control point, its operands' calls bound before it (its frame is pushed first) when BIND-CALLS?. Go orders the calls of
+  one expression by their place in its text, and nothing else beside them, so a form that writes an operand or a check of its own
+  ahead of an earlier operand (operation O, which the target's :in-order? says is not in order: a callee looked up before the
+  arguments, a condition tested first) has its operands' calls and reads bound first, in their order, whenever one is a call
+  (§32.50; wasm-diff-1223's fault 2)."
   ([env vs mode] (take-args env vs mode nil false))
   ([env vs mode o bind-calls?]
-   (let [cls #(:cls (val-of env %))
+   (let [bind-calls? (or bind-calls? (boolean (when-let [in-order? (and o (:in-order? *t*))] (not (in-order? o)))))
+         cls #(:cls (val-of env %))
          ordered? #(contains? #{:read :call} (cls %))
          pend (set (:pend env))
          mine (set (filter pend vs))
@@ -410,6 +443,23 @@
 (defn- located "Operation O with what a target's event of it needs: its result's use, whether it is a tail call." [o k]
   (assoc o :user (first (uses-of (first (:res o)))) :tail (called-back? k) :debug (.get (hm :ctl) :debug)))
 
+(defn- counted
+  "BODY, the statements of a function the compiler made, marking its entry in the package's Entered when the unit is compiled for a
+  boundary (em/*count*, doc/core/SPEC.md §36.22, CR8-C5): one flag a function, its index the function's number in the package."
+  [body]
+  (if em/*count*
+    (let [i (dec (long (:fns (swap! em/*u* update :fns (fnil inc 0)))))]
+      (into [(list 'aset 'Entered i true)] body))
+    body))
+
+(defn- kept
+  "Closure value E, kept by the package as well under the mutant keep-closures (§36.22's control): a root no compiled closure may have."
+  [e]
+  (if (mutant? "keep-closures")
+    (do (when-not (get-in @em/*u* [:memo ::kept]) (swap! em/*u* assoc-in [:memo ::kept] 'Kept) (em/decl! (list 'go/var (em/tagged 'Kept '(slice any)))))
+        (list (list 'fn [] :results '[any] (list 'let ['kv e] '(set! Kept (append Kept kv)) '(return kv)))))
+    e))
+
 (defn- go-closure
   "Region R of a closure O of one clause as Go's own closure (:direct): the values it uses are Go's variables, its parameters its own
   each turn, so what the body makes holds its own. A closure called with its own number of arguments is a Go function in a
@@ -433,17 +483,28 @@
         body (em/block (if (and known? (not own?)) body (into (mapv (fn [[_ s] f] [:bind s f]) ps formal) body)))
         l (keyword (str "l" (fresh "")))
         turn (fn [[_ & as]] (list 'do (list 'set! (list* 'values formal) (list* 'values as)) (:poll *t*) (list 'continue l)))
-        body (if loop? [(list 'label l (list* 'while true (mapv #(em/replace-heads 'mc/turn turn %) body)))] body)]
+        body (counted (if loop? [(list 'label l (list* 'while true (mapv #(em/replace-heads 'mc/turn turn %) body)))] body))]
     (if known?
       (let [c (or cell (fresh "c")) f ((:go-fn *t*) formal body)]
-        [(conj ss (if cell (list 'set! c f) [:bind c f])) {:e ((:go-box *t*) n c) :cls :alloc :fn {:sym c :n n}} env])
-      [ss {:e ((:go-closure *t*) n body) :cls :alloc} env])))
+        [(conj ss (if cell (list 'set! c f) [:bind c f])) {:e (kept ((:go-box *t*) n c)) :cls :alloc :fn {:sym c :n n}} env])
+      [ss {:e (kept ((:go-closure *t*) n body)) :cls :alloc} env])))
+
+(defn value-order
+  "Value V's place in the order of a closure's free values: %N (with what follows its digits) by N as a number, then by what follows; a
+  value named otherwise (%a) after every numbered one, by its text; the whole text last (%07 and %7). The order of two values never moves with how many digits a number has
+  (by text %10 came before %9): a unit renumbered with as many digits each (the units' store's own numbers, §39.12.3) orders as it stands."
+  [v]
+  (let [s (str v)]
+    (if-let [[_ n r] (re-matches #"%0*(\d+)(.*)" s)] [0 (count n) n r s] [1 0 s "" s])))
+
+(defn- free-order "value-order, or under the mutant free-by-text the values' text (the order before managed-units' cure)." [v]
+  (if (mutant? "free-by-text") (str v) (value-order v)))
 
 (defn- frame-closure
   "Regions RS (a closure's clauses CS, or the regions a wind or a thunk runs later) closed over the values they use from outside:
   [STATEMENTS V ENV]."
   [env o rs cs]
-  (let [free (sort-by str (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs)))
+  (let [free (sort-by free-order (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs)))
         [ss env] (if (some (set free) (:pend env))
                    (let [lst (last (keep-indexed (fn [i v] (when (some #{v} free) i)) (:pend env)))
                          upto (set (take (inc (long lst)) (:pend env)))]
@@ -467,11 +528,11 @@
                               self {:closure o :lambda lam :env ev :n n :rest rest? :clauses (count rs) :loops (atom 0)}
                               env2 {:vals (into vals (map-indexed (fn [i p] [p {:at [l i]}]) (:params r))) :pend [] :chain (conj chain {:sym ev})}
                               body (binding [*fn* self] (em/block (walk (:ops r) env2 :tail)))]
-                          ((:clause *t*) b ev (if (pos? (long @(:loops self))) (finish-loops self body) body))
+                          ((:clause *t*) b ev (counted (if (pos? (long @(:loops self))) (finish-loops self body) body)))
                           {:req req :rest rest? :body b}))
                       rs cs)]
     ((:lambda *t*) lam clauses)
-    [ss {:e ((:closure *t*) lam e) :cls :alloc} env]))
+    [ss {:e (kept ((:closure *t*) lam e)) :cls :alloc} env]))
 
 (defn- convert "The closure of clauses CS over regions RS by the strategy: [STATEMENTS V ENV]." [env o rs cs]
   (cond (:function *t*) (lifted-closure env o)
@@ -497,7 +558,7 @@
   (let [d (def-of v)] (boolean (and (not (:param d)) ((:constant? *t*) d)))))
 
 (defn captured "The values region operations RS use from outside that a function of them is given." [rs]
-  (vec (sort-by str (remove constant? (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs))))))
+  (vec (sort-by free-order (remove constant? (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs))))))
 
 (defn function-of "Closure or thunk V: {:name :free [VALUE ...] :params [VALUE ...] :n}, V's operation its :op." [v]
   (or (.get (hm :ctl) [:function v])
@@ -814,14 +875,17 @@
            (:set r) {:e (tb/fill f (:body r)) :cls :pure :const true}
            :else {:e (tb/fill f (:body r)) :raw (:raw o) :type (when (= 'cell (:type r)) :cell)
                   :const (symbol? (tb/fill f (:body r)))
-                  :cls (worst [c (cond d :pure (:go r) (:go r) (:type r) :alloc (= 'lit (first (second (:body r)))) :alloc :else :call)])})
+                  :cls (worst [c (cond d :pure (:go r) (:go r) (:type r) :alloc
+                                       ;; a row whose body is no call (a value, a hole) is the tables' only for a pure operation
+                                       (not (seq? (:body r))) (refuse (:nm o) " is not pure by the core's tables, and its row's body " (pr-str (:body r)) " is no call")
+                                       (let [a (second (:body r))] (and (seq? a) (= 'lit (first a)))) :alloc :else :call)])})
      env]))
 
 (defn- own-op "Operation O by the target's own rule: [STATEMENTS FORM CLASS ENV], or nil." [env o]
   (when-let [own (:own *t*)]
     (let [o (assoc o :operand-attrs (mapv #(:attrs (def-of %)) (:args o)))]
       (when (own o (vec (repeat (count (:args o)) 'nil)))
-        (let [[ss es c env] (take-args env (:args o) :value) [e cls] (own o es)]
+        (let [[ss es c env] (take-args env (:args o) :value o false) [e cls] (own o es)]
           [ss e (worst [cls c]) env])))))
 
 (defn- letrec-cells
@@ -1034,6 +1098,8 @@
                             ((:clause t) b ev body)
                             b)))]
           (doseq [c (:conts @em/*u*)] ((:cont t) c (get-in @em/*u* [:cont-uses (:name c)])))
+          (when em/*count*
+            (em/decl! (list 'go/var ['Entered (list 'make '(slice bool) (long (or (:fns @em/*u*) 0)))])))
           (assoc @em/*u* :tops tops :attrs (:attrs o)))))))
 
 (defn digest "The compiler's namespaces, a target's FILES and the tables they read, as a digest." [root files]
@@ -1045,7 +1111,7 @@
   target T, the compiler's digest DIG."
   [t dig o]
   (let [f (k/strip-ids [o])]
-    (mu/forms-key {:forms [(mu/shift-values f (- (mu/value-base f))) (:name t) dig (or em/*mutant* "")]})))
+    (mu/forms-key {:forms (cond-> [(mu/shift-values f (- (mu/value-base f))) (:name t) dig (or em/*mutant* "")] em/*count* (conj "count"))})))
 
 (defn refusals
   "FILE's units of CROP (test/core/kernel/managed-refused.edn's rows, [CROP MESSAGE FORM...]) through COMPILE, each to be refused with MESSAGE

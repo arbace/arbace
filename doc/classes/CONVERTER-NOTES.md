@@ -157,7 +157,10 @@ file; Java's comments are not carried over.
 5. **Loops.** A `for` whose variables are declared in it and changed only by its update becomes
    `loop`/`recur` (`int` and `float` bindings always tagged, since `loop` widens untagged ones);
    other `for` loops become `let` with `^:mutable` locals and `while` (a `continue` repeats the
-   update), `do`-`while` becomes `(loop [] body (when c (recur)))`, enhanced `for` `for-each`.
+   update; one that leaves a `try` whose `finally`, or whose `catch`, would see the update, or a `synchronized` that would
+   hold its monitor in it, is `(break :for-body)` of the labelled body, the update after it: `update-after-try?`; what the
+   `catch` catches is not looked at, since a call can throw a checked exception it does not declare), `do`-`while` becomes `(loop [] body (when c (recur)))`,
+   enhanced `for` `for-each`.
 6. **Locals.** Each declaration is a `let` over the rest of its block. `^:mutable` marks locals
    and parameters assigned anywhere; a local declared without initializer and assigned in every
    branch of the next `if` gets the `if` as its initializer; others get Java's default value.

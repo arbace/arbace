@@ -13,7 +13,8 @@
 #               (-fcontracts, which clang does not have), no
 #               dg-additional-sources, -flto or xfail, no target selector naming only another architecture or OS; the
 #               standard from the selector (target c++20 -> gnu++20, c++14_down -> gnu++14 ...; default gnu++17, g++'s; coroutines/
-#               gnu++20, as coroutines.exp runs them) or dg-options' -std
+#               gnu++20, as coroutines.exp runs them), then the last -std= or -ansi (c++98) of its directives (cppi_dg_rows: every
+#               dg-options and dg-additional-options, DejaGnu's order and selectors)
 # Needs root (the checkout) and the extracted trees (cppi_extract).
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cppi_gcc=$root/.tmp/cppi/gcc/gcc-15.2.0
@@ -45,13 +46,102 @@ cppi_extract() {
   tar -xJf "$t" -C "$root/.tmp/cppi/gcc" gcc-15.2.0/libstdc++-v3/testsuite gcc-15.2.0/gcc/testsuite/g++.dg
 }
 
-# the options a test's dg-options give both compilers (the modelled ones)
-cppi_opts() {
-  tr ' ' '\n' | grep -E '^-(D|U|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates))' | tr '\n' ' ' || true
+# the options a test's directives give both compilers (the modelled ones, each spelling matched whole: the reader's CP3; and
+# -faligned-new=N), in their order, each followed by one space (the IR
+# records' keys hold ARGS as written). c-options-cpp-1223 (main's rulings, built as recommended, not ruled by the user): and the
+# ones the run route refuses by name (bin/lib/cppi/route.bash's cppi_run_refusal), so that the refusal names them:
+# -fpermissive; an -fabi-version= other than g++ 15.2's default (c-family/c-opts.cc: latest_abi_version and default_abi_version
+# 20, 0 the latest, a larger one warned of and 20 used) and an -fabi-compat-version= other than its default 13
+# (abi_compat_default); the last -O level other than -O0 of a program PATH whose code (comments and literals aside) names __OPTIMIZE__ or __NO_INLINE__
+# (neither side is given an -O level: the judge's -O0 is C's rule, so such a program's own text is not the one its test meant);
+# -funsigned-bitfields and -fno-signed-bitfields (C's table refuses them for C++, :layout); C's :instr row (cppi_instr) and every -f(no-)sanitize spelling (C's
+# table, :instr: a run with no report is not the test the option asks for); the last of -frange-for-ext-temps and
+# -fno-range-for-ext-temps when it is not STD's default (on from C++23, c-opts.cc), and the last of -fstrong-eval-order,
+# -fno-strong-eval-order (none) and -fstrong-eval-order=all|some|none when it is not STD's default (all from C++17, some
+# before: c-opts.cc). What equals the default is taken, left out (a300's D4: what changes nothing ci computes is not given).
+# c-options-cpp-1223 (main's third rulings, built as recommended, not ruled by the user): C's table's instrumentation row besides the
+# sanitizers (arbace.repr.c.host/option-rules, :instr: calls the program does not make, files it does not write), refused by name
+cppi_instr='^(-finstrument-functions.*|-fprofile-arcs|-ftest-coverage|--coverage|-coverage|-fprofile-generate.*|-fcondition-coverage|-fpath-coverage|-pg|-p|-mfentry.*|-mrecord-mcount|-mnop-mcount|-minstrument-return=.*|-mrecord-return)$'
+# the reader's CP2: whether the program PATH's own text, its comments and literals left out (bin/lib/cppi/code.awk), matches ERE
+cppi_code_names() { # cppi_code_names PATH ERE
+  [ "$(awk -f "$root/bin/lib/cppi/code.awk" "$1" | grep -c -E "$2")" != 0 ]
+}
+cppi_std_year() { # cppi_std_year STD: its year, C++17's when it names none
+  case $1 in
+    *98|*03) echo 1998 ;; *11|*0x) echo 2011 ;; *14|*1y) echo 2014 ;; *17|*1z) echo 2017 ;; *20|*2a) echo 2020 ;;
+    *23|*2b) echo 2023 ;; *26|*2c) echo 2026 ;; *) echo 2017 ;;
+  esac
+}
+cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
+  local p=${1:-} y o out="" lasto="" i=0 at=-1 n rfe=-1 seo=-1 v
+  y=$(cppi_std_year "${2:-}")
+  local -a toks
+  read -r -d '' -a toks || true
+  for o in ${toks[@]+"${toks[@]}"}; do
+    case $o in
+      -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) lasto=$o; at=$i ;;
+      -frange-for-ext-temps|-fno-range-for-ext-temps) rfe=$i ;;
+      -fstrong-eval-order|-fno-strong-eval-order|-fstrong-eval-order=*) seo=$i ;;
+    esac
+    i=$((i + 1))
+  done
+  if [ "$lasto" = -O0 ] || [ -z "$p" ] || [ $at -lt 0 ] || ! cppi_code_names "$p" '__OPTIMIZE|__NO_INLINE__'; then at=-1; fi
+  if [ $rfe -ge 0 ]; then
+    if [ "${toks[rfe]}" = -frange-for-ext-temps ]; then v=1; else v=0; fi
+    [ $v = $((y >= 2023 ? 1 : 0)) ] && rfe=-1
+  fi
+  if [ $seo -ge 0 ]; then
+    case ${toks[seo]} in -fstrong-eval-order) v=all ;; -fno-strong-eval-order) v=none ;; *) v=${toks[seo]#-fstrong-eval-order=} ;; esac
+    if [ $y -ge 2017 ]; then [ "$v" = all ] && seo=-1; else [ "$v" = some ] && seo=-1; fi
+  fi
+  i=0
+  for o in ${toks[@]+"${toks[@]}"}; do
+    if [[ $o =~ ^-(D.*|U.*|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)|faligned-new=[0-9]+)$ ]] \
+       || [[ $o =~ ^-f(no-)?sanitize ]] || [[ $o =~ $cppi_instr ]] || [ "$o" = -fpermissive ] || [ "$o" = -funsigned-bitfields ] || [ "$o" = -fno-signed-bitfields ] \
+       || [ $i = $at ] || [ $i = $rfe ] || [ $i = $seo ]; then out+="$o "
+    elif [[ $o =~ ^-fabi-version=([0-9]+)$ ]]; then n=$((10#${BASH_REMATCH[1]})); [ $n = 0 ] || [ $n -ge 20 ] || out+="$o "
+    elif [[ $o =~ ^-fabi-compat-version=([0-9]+)$ ]]; then [ $((10#${BASH_REMATCH[1]})) = 13 ] || out+="$o "
+    fi
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+
+# c-options-cpp-1223 (main's rulings 1 and 2, built as recommended, not ruled by the user): the run lists' rows from
+# ID<TAB>STD<TAB>PATH lines (STD the corpus's default or the dg-do selector's), PREFIX before each ARGS: every dg-options and
+# dg-additional-options directive of PATH read as DejaGnu does (bin/lib/cppi/dgopts.awk), a target-selected one counted when its
+# selector holds on the reference host, as target-supports-dg.exp reads it (test/cpp/dg-targets.edn's effective targets, then
+# test/c/dg-targets.edn's, its triple; c++NN at the flags so far: the reader's CP1);
+# STD the last -std=, --std= or -ansi (c++98) of them. A directive whose selector names what neither table decides fails the list, the
+# program and the names named, when it would change the program's STD or ARGS (counted or not); one that changes neither is left.
+cppi_dg_atoms() {
+  local f
+  for f in "$root/test/cpp/dg-targets.edn" "$root/test/c/dg-targets.edn"; do
+    awk '/:effective \{/ { on = 1 } on { sub(/;.*/, ""); print; if (/\}/) exit }' "$f" \
+      | grep -o '"[^"]*" \(true\|false\)' | sed 's/"\([^"]*\)" true/\1=1/; s/"\([^"]*\)" false/\1=0/'
+  done | tr '\n' ' '
+}
+cppi_dg_rows() { # cppi_dg_rows PREFIX < ID STD PATH lines
+  local prefix=$1 triple atoms id s0 f0 s1 f1 words p a0 a1 st=0
+  triple=$(sed -n 's/.*:triple "\([^"]*\)".*/\1/p' "$root/test/c/dg-targets.edn" | head -1)
+  atoms=$(cppi_dg_atoms)
+  while IFS=$'\037' read -r id s0 f0 s1 f1 words p; do
+    if [ "$id" = ERROR ]; then echo "cppi: $s0: $f0" >&2; st=1; continue; fi
+    a0=$(printf '%s' "$f0" | cppi_opts "$p" "$s0")
+    if [ -n "$words" ]; then
+      a1=$(printf '%s' "$f1" | cppi_opts "$p" "$s1")
+      if [ "$a0|$s0" != "$a1|$s1" ]; then
+        echo "cppi: $id: a dg-options or dg-additional-options directive whose selector names $words, which test/cpp/dg-targets.edn and test/c/dg-targets.edn do not decide, changes its options ([$s0 $a0] or [$s1 $a1])" >&2
+        st=1; continue
+      fi
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$id" "$s0" "$prefix$a0" "$p"
+  done < <(awk -v triple="$triple" -v atoms="$atoms" -f "$root/bin/lib/cppi/dgopts.awk" | tr '\t' '\037')
+  return $st
 }
 
 run_list_libstdcxx() {
-  local f std opts s
+  local f std
   cppi_scratch
   ( cd "$cppi_ts" && find . -name '*.cc' -path './[0-9][0-9]_*' | LC_ALL=C sort ) | sed 's|^\./||' > "$cppi_tmp/cppi-all.list"
   ( cd "$cppi_ts" && xargs grep -L -E "dg-do (compile|link|preprocess)|dg-error|dg-additional-sources|dg-require-(thread|effective-target pthread)|-pthread|dg-require-sharedlib|dg-require-namedlocale|dg-require-fileio|dg-require-gthreads|dg-require-debug-mode|xfail" < "$cppi_tmp/cppi-all.list" ) \
@@ -61,15 +151,12 @@ run_list_libstdcxx() {
     if grep -q -E 'target c\+\+26' "$cppi_ts/$f"; then std=gnu++26
     elif grep -q -E 'target c\+\+23' "$cppi_ts/$f"; then std=gnu++23
     elif grep -q -E 'target c\+\+2[0a]' "$cppi_ts/$f"; then std=gnu++20; fi
-    opts=$(grep -o 'dg-options "[^"]*"' "$cppi_ts/$f" | head -1 | sed 's/dg-options "//; s/"$//' || true)
-    s=$(printf '%s' "$opts" | grep -o -- '-std=[a-z+0-9]*' | tail -1 | sed 's/-std=//' || true)
-    [ -n "$s" ] && std=$s
-    printf 'libstdcxx/%s\t%s\t%s\t%s\n' "$f" "$std" "-I$cppi_ts/util $(printf '%s' "$opts" | cppi_opts)" "$cppi_ts/$f"
-  done < "$cppi_tmp/cppi-run.list"
+    printf 'libstdcxx/%s\t%s\t%s\n' "$f" "$std" "$cppi_ts/$f"
+  done < "$cppi_tmp/cppi-run.list" | cppi_dg_rows "-I$cppi_ts/util "
 }
 
 run_list_gxxdg() {
-  local f sel std opts s
+  local f sel std
   cppi_scratch
   ( cd "$cppi_gxxdg" && grep -rl --include='*.C' --include='*.cc' -E 'dg-do run' . | LC_ALL=C sort ) | sed 's|^\./||' \
     | grep -v -E '^(modules|contracts)/' > "$cppi_tmp/cppi-gxx.list" || true
@@ -90,11 +177,8 @@ run_list_gxxdg() {
     esac
     # coroutines.exp runs its tests at C++20 (and -fcoroutines, which C++20 implies)
     case $f in coroutines/*) [ "$std" = gnu++17 ] && std=gnu++20 ;; esac
-    opts=$(grep -o 'dg-options "[^"]*"' "$cppi_gxxdg/$f" | head -1 | sed 's/dg-options "//; s/"$//' || true)
-    s=$(printf '%s' "$opts" | grep -o -- '-std=[a-z+0-9]*' | tail -1 | sed 's/-std=//' || true)
-    [ -n "$s" ] && std=$s
-    printf 'gxx-dg-run/%s\t%s\t%s\t%s\n' "$f" "$std" "$(printf '%s' "$opts" | cppi_opts)" "$cppi_gxxdg/$f"
-  done < "$cppi_tmp/cppi-gxx.list"
+    printf 'gxx-dg-run/%s\t%s\t%s\n' "$f" "$std" "$cppi_gxxdg/$f"
+  done < "$cppi_tmp/cppi-gxx.list" | cppi_dg_rows ""
 }
 
 run_list() { # run_list CORPUS
@@ -124,4 +208,31 @@ cppi_native_libs() { # CORPUS DIR
       echo "$2/libtestc++.a -lstdc++exp -lstdc++ -lm -latomic" ;;
     *) echo "-lstdc++ -lm -latomic" ;;
   esac
+}
+
+# cppi_only_whole WORK ONLY CORPUS... (fail-open-1222): every id the --only list ONLY names (# comments dropped) is a program of
+# WORK/CORPUS/list.tsv, the run's plan; one the plan lacks (a corpus not run, g++'s :no-build, a program --sample skips, an id
+# the corpus no longer holds) fails by name, 1. bin/lib/cppi/check and check-aot's plan took the listed ids it found and dropped
+# the rest unsaid.
+cppi_only_whole() {
+  local work=$1 only=$2 c miss; shift 2
+  [ -n "$only" ] || return 0
+  # (main's review, finding 2: the plan read by getline, never as awk's first file, which an empty plan would make the --only list;
+  # an empty plan refused by name)
+  local plan="$work/only-plan.txt"
+  for c; do [ -f "$work/$c/list.tsv" ] && cut -f1 "$work/$c/list.tsv"; done > "$plan"
+  [ -s "$plan" ] || { echo "cppi check: --only $only: the run's plan is empty (no program of $* in WORK/CORPUS/list.tsv)" >&2; return 1; }
+  miss=$(awk -v plan="$plan" 'BEGIN { while ((getline l < plan) > 0) have[l] = 1 } { sub(/[ \t]*#.*/, "") } $0 != "" && !($0 in have)' "$only" | tr '\n' ' ')
+  [ -z "$miss" ] || { echo "cppi check: --only lists programs no corpus of the run plans: ${miss% }" >&2; return 1; }
+}
+
+# cppi_update_whole UNITS IR: runtime-build --update writes IR (test/cpp/runtime/ir.sha256's lines) only when it holds every unit
+# of UNITS (units.tsv). rt_ir returns 0 whatever clang or the records answered, and a unit of our route with no oracle IR has
+# no line: --update wrote the shorter record over the committed one (small-cures-1222).
+cppi_update_whole() {
+  local miss
+  [ -s "$1" ] || { echo "runtime-build --update: refused: no units ($1): the record is left as it was" >&2; return 1; }
+  miss=$(awk -v ir="$2" 'BEGIN { while ((getline l < ir) > 0) { sub(/^[0-9a-f]+  /, "", l); have[l] = 1 } }
+    { split($0, f, "\t"); if (!(f[1] in have)) print f[1] }' "$1")
+  [ -z "$miss" ] || { echo "runtime-build --update: refused: no oracle IR for $(wc -l <<< "$miss") unit(s), the record is left as it was: $(tr '\n' ' ' <<< "$miss")" >&2; return 1; }
 }

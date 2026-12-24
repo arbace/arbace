@@ -1,0 +1,163 @@
+#!/bin/bash
+# Random Rust programs over Arbace's roads for Rust (doc/rust/FRONTEND-SURVEY.md, "As built: random Rust programs over the roads"):
+# cases of one right answer from fixed seeds (test/rust/diff/gen.py), each road's output against the pinned rustc's, case by case.
+# By hand (the oracle tier's way: rustc and its helper bin/repr-rust helper, gcc), never a gate's step. The roads:
+#   front    the program's bodies from Arbace's MIR (arbace.rust.front, build-run's batch; std's bodies rustc's record), Arbace's codegen,
+#            rsi's lowering to C (bin/lib/rsi/link), gcc -O0, the host's std
+#   lower    rustc's own IR through the same lowering, gcc and link: a fault of front's that lower has not is the front's or codegen's
+#   k2       (--bare, the only road there: the generator's bare families, no std, integers printed) the front with no record, codegen, rsi's
+#            lowering, ci's evaluator (test/core/k2/probes/run.bash, K2_STD=1): minutes for a dozen programs where front takes an hour
+# --shrink FILE.rs: a bare program of one case (or several) that a road gets wrong, made smaller line by line while rustc takes it and the
+#            verdict stays a fault; twelve candidates a round, written to WORK/shrunk.rs. RUST_DIFF_FAULT=NAME plants a fault of the front (RF_FAULTS)
+# Usage: bin/rust-front rust-diff [--bare | --shrink FILE.rs] [--seeds LO-HI] [--families F,...] [--per N] [--files FILE.rs ...] [--roads R,...] [--again]
+#          default seeds 1-56, every family in turn, 14 cases a program (--per); --files: programs of the generator's shape already
+#          written (a kept fault, a shrunk one); --again: the last run's programs and answers, these roads anew
+# The own check first: rustc at -O0 and at -O (overflow checks on in both) give the same output, else the case is dropped and counted; a case
+# rustc refuses is the generator's fault, dropped and counted. Writes $RUST_DIFF_WORK (default .tmp/rust-diff): NAME.rs, NAME/,
+# rows.tsv (ROAD NAME CASE FAMILY VERDICT DETAIL). Exit 1 on a fault, or where a road judged nothing. RUST_DIFF_GOMEMLIMIT (default 5GiB; --bare 2GiB).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+ulimit -c 0
+g=$root/test/rust/diff w=${RUST_DIFF_WORK:-$root/.tmp/rust-diff}
+seeds=1-56 fams= per=14 files=() roads=front,lower again= bare= shrink=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --seeds) seeds=$2; shift 2 ;;
+    --families) fams=$2; shift 2 ;;
+    --per) per=$2; shift 2 ;;
+    --roads) roads=$2; shift 2 ;;
+    --again) again=1; shift ;;
+    --bare) bare=1 roads=k2; shift ;;
+    --shrink) bare=1 roads=k2 shrink=$(realpath "$2"); shift 2 ;;
+    --files) shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do files+=("$(realpath "$1")"); shift; done ;;
+    *) echo "rust-diff: [--bare | --shrink FILE.rs] [--seeds LO-HI] [--families F,...] [--per N] [--files FILE.rs ...] [--roads front,lower] [--again]" >&2; exit 2 ;;
+  esac
+done
+[[ $seeds =~ ^[0-9]+-[0-9]+$ && $per =~ ^[1-9][0-9]*$ ]] || { echo "rust-diff: --seeds LO-HI and --per N are numbers" >&2; exit 2; }
+for r in ${roads//,/ }; do case $r in front|lower) [ -z "$bare" ] || { echo "rust-diff: --bare has the road k2 alone" >&2; exit 2; } ;; k2) [ -n "$bare" ] || { echo "rust-diff: the road k2 is --bare's" >&2; exit 2; } ;; *) echo "rust-diff: no road $r (front, lower)" >&2; exit 2 ;; esac; done
+case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
+[ -n "$w" ] || { echo "rust-diff: RUST_DIFF_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+t0=$(date +%s)
+say() { echo "rust-diff: $* ($(( $(date +%s) - t0 )) s)"; }
+quiet() { grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^Boxed math' || true; }
+. "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path || exit 1
+. "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path || exit 1
+. "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path || exit 1
+export RUSTC_BOOTSTRAP=1
+# bare_rustc: WORK's programs by rustc at -O0 and -O, the generator's refused cases dropped; a program refused outside a case fails (under
+# --shrink it is a candidate too small: left out). The object: a no_std program of panic=abort at -O0 still names the personality
+bare_rustc() {
+  local n d k x
+  printf 'void rust_eh_personality(void) {}\n' > "$w/pers.c"; gcc -c "$w/pers.c" -o "$w/pers.o" || return 1
+  : > "$w/dropped.tsv"
+  for n in $(names); do d=$w/$n; mkdir -p "$d"
+    for k in 1 2 3 4 5 6 7 8; do
+      rustc --edition 2024 -C panic=abort -l c -C "link-arg=$w/pers.o" -Cdebuginfo=0 --error-format=short "$w/$n.rs" -o "$d/D.exe" 2> "$d/rustc.log" && break
+      if [ -n "$shrink" ]; then rm -rf "${w:?}/${n:?}" "${w:?}/${n:?}.rs"; continue 2; fi
+      python3 -I -B "$g/judge.py" --prune "$w/$n.rs" "$d/rustc.log" >> "$w/dropped.tsv" || { echo "rust-diff: $n: rustc refuses it outside a case ($d/rustc.log)" >&2; return 1; }
+    done
+    rustc --edition 2024 -C panic=abort -l c -C "link-arg=$w/pers.o" -Cdebuginfo=0 -Coverflow-checks=on -Copt-level=3 -A warnings "$w/$n.rs" -o "$d/O.exe" 2> "$d/rustcO.log" || return 1
+    for x in O D; do python3 -I -B "$g/judge.py" --run1 "$d/$x.exe" "$d/$x.out" || return 1; done
+  done
+}
+# bare_k2: WORK's programs by the road k2, each one's output or why it has none
+bare_k2() {
+  local n l fs=() ff=
+  for n in $(names); do fs+=("$w/$n.rs"); ff+=${RUST_DIFF_FAULT:+$n=$RUST_DIFF_FAULT,}; rm -f "$w/$n/k2.out" "$w/$n/k2.why"; done
+  [ ${#fs[@]} -gt 0 ] || return 0
+  RF_FAULTS=${ff%,} K2_STD=1 K2_DIR=$w/k2 GOMEMLIMIT=${RUST_DIFF_GOMEMLIMIT:-2GiB} GOMAXPROCS=${GOMAXPROCS:-4} "$root/test/core/k2/probes/run.bash" "${fs[@]}" > "$w/k2.log" 2>&1
+  for n in $(names); do l=$(awk -F'\t' -v n="$n" '$1 == n { print $2; exit }' "$w/k2.log")
+    if [[ $l =~ ^ran:\ status\ ([0-9]+) ]]; then { cat "$w/k2/$n/ours.out"; [ "${BASH_REMATCH[1]}" = 0 ] || printf '\nENDED %s\n' "${BASH_REMATCH[1]}"; } > "$w/$n/k2.out"
+    else l=${l#front: }; echo "${l:-the road said nothing: $(tail -1 "$w/k2.log" | cut -c1-200)}" > "$w/$n/k2.why"; fi
+  done
+}
+names() { local f; for f in "$w"/rd*.rs; do [ -f "$f" ] && basename "$f" .rs; done; }
+if [ -n "$shrink" ]; then
+  t=$(mktemp "$TMPDIR/shrink.XXXXXX") && cp "$shrink" "$t" || exit 1
+  rm -rf "${w:?}"; mkdir -p "$w"; mv "$t" "$w/best"
+  for ((round = 1; round <= ${RUST_DIFF_ROUNDS:-30}; round++)); do
+    rm -rf "${w:?}"/rd*; [ -f "$w/at" ] || echo 0 > "$w/at"
+    python3 -I -B "$g/judge.py" --smaller "$w/best" "$w" "$w/at" || break
+    bare_rustc && bare_k2 || exit 1
+    python3 -I -B "$g/judge.py" --smallest "$w" "$w/best" "$w/at" "${RUST_DIFF_WHAT:-}" || exit 1
+    say "round $round: $(wc -l < "$w/best") lines"
+  done
+  cp "$w/best" "$w/shrunk.rs"; say "$w/shrunk.rs, $(wc -l < "$w/shrunk.rs") lines"; exit 0
+fi
+if [ -n "$bare" ]; then
+  if [ -z "$again" ]; then
+    rm -rf "${w:?}"; mkdir -p "$w"
+    if [ ${#files[@]} -gt 0 ]; then i=0; for f in "${files[@]}"; do i=$((i+1)); cp "$f" "$w/rd$i.rs"; done
+    else for ((a = ${seeds%-*}; a <= ${seeds#*-}; a += per)); do b=$((a + per - 1)); [ $b -gt "${seeds#*-}" ] && b=${seeds#*-}
+        python3 -I -B "$g/gen.py" --bare --out "$w/rd$a.rs" ${fams:+--families "$fams"} "$a-$b" || exit 1; done; fi
+    bare_rustc || exit 1
+    say "$(names | wc -l) programs, $(cat "$w"/rd*.rs | grep -c '^mod c') cases; rustc refused $(grep -c . "$w/dropped.tsv") of the generator's"
+  fi
+  bare_k2; say "the road run"
+  python3 -I -B "$g/judge.py" --controls || exit 1
+  python3 -I -B "$g/judge.py" "$w" "$roads"; exit
+fi
+helper=$root/.tmp/repr-rust/rsdump
+[ -x "$helper" ] || { echo "rust-diff: no helper ($helper): bin/repr-rust helper" >&2; exit 1; }
+libsrc=$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library
+[ -d "$libsrc" ] || { echo "rust-diff: no $libsrc (bin/repr-rust src-take)" >&2; exit 1; }
+sys=${RUST_DIFF_SYSROOT:?} fd=${RUST_DIFF_FRONT:?} # bin/rust-front gives them: rsi's std build's sysroot, the pack rust-front-std
+
+if [ -z "$again" ]; then
+  rm -rf "${w:?}"; mkdir -p "$w"
+  if [ ${#files[@]} -gt 0 ]; then i=0; for f in "${files[@]}"; do i=$((i+1)); cp "$f" "$w/rd$i.rs"; done
+  else
+    lo=${seeds%-*} hi=${seeds#*-}
+    for ((a = lo; a <= hi; a += per)); do b=$((a + per - 1)); [ $b -gt "$hi" ] && b=$hi
+      python3 -I -B "$g/gen.py" --out "$w/rd$a.rs" ${fams:+--families "$fams"} "$a-$b" || exit 1; done
+  fi
+  : > "$w/dropped.tsv"
+  for n in $(names); do d=$w/$n; mkdir -p "$d"
+    for k in 1 2 3 4 5 6 7 8; do # rustc's stages refuse one after another
+      rustc --edition 2024 -Cdebuginfo=0 -Coverflow-checks=on -Copt-level=3 --error-format=short "$w/$n.rs" -o "$d/O.exe" 2> "$d/rustc.log" && break
+      python3 -I -B "$g/judge.py" --prune "$w/$n.rs" "$d/rustc.log" >> "$w/dropped.tsv" || { echo "rust-diff: $n: rustc refuses it outside a case ($d/rustc.log)" >&2; exit 1; }
+    done
+    (ulimit -v 4000000; "$helper" rustc --mono-mir "$d/$n.record.edn" -- --edition 2024 --crate-type bin -A warnings -Cdebuginfo=0 -Zshare-generics=no -C codegen-units=1 \
+       --sysroot "$sys" --remap-path-prefix "$root=/src" -o "$d/D.exe" "${w#"$root"/}/$n.rs" > "$d/helper.log" 2>&1) || { echo "rust-diff: $n: the helper failed ($d/helper.log)" >&2; exit 1; }
+    for x in O D; do python3 -I -B "$g/judge.py" --run "$d/$x.exe" "$d/$x.out" || exit 1; done
+  done
+  say "$(names | wc -l) programs, $(cat "$w"/rd*.rs | grep -c '^mod c') cases; rustc refused $(grep -c . "$w/dropped.tsv") of the generator's"
+fi
+rt=$root/.tmp/rust-diff-rt
+if [ ! -f "$rt/try.o" ]; then mkdir -p "$rt"
+  arbace_tool -m arbace.cpp.lower lower-rt "$root/arbace/rust/rt/native.c.ae" "$rt/native.c" 2>&1 | quiet >&2
+  gcc -std=gnu23 -O0 -w -fno-builtin -fno-strict-aliasing -ffp-contract=off -c "$rt/native.c" -o "$rt/native.o" &&
+    rustc --sysroot "$sys" --edition 2024 --crate-type=lib --emit=obj -Copt-level=0 -Cdebuginfo=0 "$root/test/rust/runtime/native/try.rs" -o "$rt/try.o" || exit 1
+fi
+if [[ ,$roads, = *,front,* ]]; then
+  specs=(); for n in $(names); do specs+=("$n=${w#"$root"/}/$n.rs"); rm -f "${w:?}/${n:?}/${n:?}.ours.ll" "${w:?}/${n:?}/build-run.log"; done
+  attrs=$root/.tmp/rust-front/core/core-attrs.edn # the macro-made core functions' attributes, as rsi-build's (RF_CORE_ATTRS)
+  [ "${RUST_DIFF_ATTRS:-}" = none ] && attrs=
+  [ -z "$attrs" ] || [ -s "$attrs" ] || { echo "rust-diff: no $attrs: HEAVY_MEM_GIB=4 bin/heavy-lock bin/rust-front core-attrs (about half an hour), or RUST_DIFF_ATTRS=none" >&2; exit 1; }
+  # (the names rdN are no program's of test/rust/front, which the front finds first by its name; RF_OWN_FALLBACK: check.ae's emit-mono)
+  [ -z "$attrs" ] || export RF_CORE_ATTRS=$attrs
+  RF_OWN_FALLBACK=1 RF_MEM_TRACE=1 BUILD_PASS=SimplifyCfg-pre-optimizations RF_EDITION=2024 RF_OVERFLOW_CHECKS=1 RF_MONO_LIB=$libsrc RF_SRC_ROOT=$root GOMEMLIMIT=${RUST_DIFF_GOMEMLIMIT:-5GiB} GOGC=200 GOMAXPROCS=${RUST_DIFF_PROCS:-4} \
+    arbace_tool -m arbace.rust.front.build-run batch test/rust/front/std-crates-rsi.edn "$fd" "$w" --std "${specs[@]}" 2> >(quiet > "$w/batch.err") | quiet > "$w/batch.log"
+  say "the front's batch"
+fi
+# link NAME ROAD IR: IR (none: rustc's own) through the lowering and gcc, linked with the host's std, run
+link() {
+  local n=$1 r=$2 ll=$3 d=$w/$1/$2; rm -rf "${w:?}/${n:?}/${r:?}"; mkdir -p "$d/low"
+  RSI_LOW=$d/low RSI_RT=$rt RSI_FRONT_IR=$ll RSI_KEEP=1 rustc --sysroot "$sys" --edition 2024 -A warnings -Cdebuginfo=0 -Zshare-generics=no -C codegen-units=1 -C save-temps --emit=llvm-ir,link \
+    -C linker="$root/bin/lib/rsi/link" -C linker-flavor=gcc --remap-path-prefix "$root=/src" "${w#"$root"/}/$n.rs" -o "$d/prog" > "$d/link.log" 2>&1
+  [ -x "$d/prog" ] || { echo "the lowering, gcc or the link: $(cat "$d"/low/*/lower.refused "$d/low/x.refused" 2>/dev/null | head -1 | cut -c1-200)" > "$w/$n/$r.why"; return; }
+  python3 -I -B "$g/judge.py" --run "$d/prog" "$w/$n/$r.out"
+}
+for n in $(names); do for r in ${roads//,/ }; do
+  rm -f "${w:?}/${n:?}/${r:?}.out" "${w:?}/${n:?}/${r:?}.why"
+  if [ "$r" = front ]; then
+    [ -f "$w/$n/$n.ours.ll" ] || { grep -m1 "^run-built: $n: " "$w/batch.log" > "$w/$n/front.why" || echo "the pipeline said nothing" > "$w/$n/front.why"; continue; }
+    link "$n" front "$w/$n/$n.ours.ll"
+  else link "$n" lower ""; fi
+done; done
+say "the roads run"
+python3 -I -B "$g/judge.py" --controls || exit 1
+python3 -I -B "$g/judge.py" "$w" "$roads"

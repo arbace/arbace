@@ -255,9 +255,11 @@ echo "rv64i go-check: $n_ok of ${#names[@]} Go programs${tools:+ (the tools)}"
 # the negative controls (test/asm/controls-rv64i-go-tools.txt, and rv7-emu's controls-rv64i-go.txt: ID SUBJECT REFERENCE [INJECT]):
 # SUBJECT's run judged by REFERENCE's want must fail; one whose subject did not run here is not judged; with INJECT (linux:nodeliver,
 # RV64I_LINUX_INJECT: rv64i's injected fault) SUBJECT is run again under it on rv64i and that run is the one judged
+# a control's stated outcome (fail-open-2-1222, the sweep's item 4): STATUS taken by OUTCOME's `timeout` (124) or `exit:N`, joined by `|`
+control_outcome() { local o; for o in ${2//|/ }; do case $o in timeout) [ "$1" = 124 ] && return 0 ;; exit:[0-9]*) [ "$1" = "${o#exit:}" ] && return 0 ;; esac; done; return 1; }
 for cf in "$root/test/asm/controls-rv64i-go-tools.txt" "$root/test/asm/controls-rv64i-go.txt"; do
   [ -f "$cf" ] || continue
-  while read -r id subj ref inj; do
+  while read -r id subj ref inj out; do
     case $id in ''|'#'*) continue ;; esac
     case $ran in *" ${subj%%/*} "*) ;; *) continue ;; esac
     case $subj in
@@ -273,12 +275,15 @@ for cf in "$root/test/asm/controls-rv64i-go-tools.txt" "$root/test/asm/controls-
     so=$gw/$subj/$csi.out
     if [ -n "${inj:-}" ]; then
       [ -n "$nonly" ] && continue
-      so=$gw/$subj/rv64i.inject.out
-      (cd "$gw/$subj" && RV64I_LINUX_INJECT=${inj#linux:} timeout "${RV64I_CONTROL_TIMEOUT:-60}" "$rv64i_exe" run "./$subj.rv64i" > rv64i.inject.out 2> rv64i.inject.err) || true
+      so=$gw/$subj/rv64i.inject.out ist=0
+      (cd "$gw/$subj" && RV64I_LINUX_INJECT=${inj#linux:} timeout "${RV64I_CONTROL_TIMEOUT:-60}" "$rv64i_exe" run "./$subj.rv64i" > rv64i.inject.out 2> rv64i.inject.err) || ist=$?
+      if ! control_outcome "$ist" "${out:-}"; then
+        echo "FAIL: control $id: $subj's run under $inj ended with status $ist, not its stated outcome ${out:-(none stated)}"; bad=1; continue
+      fi
     fi
     [ -f "$so" ] && [ -f "$td/$ref/want.txt" ] || continue
     if cmp -s "$so" "$td/$ref/want.txt"; then echo "FAIL: control $id: $subj's $csi run${inj:+ under $inj} passes as $ref"; bad=1
-    else echo "control $id: fails as it must ($subj's $csi run${inj:+ under $inj} judged by $ref's output)"; fi
+    else echo "control $id: fails as it must ($subj's $csi run${inj:+ under $inj} judged by $ref's output${inj:+, status $ist as stated: $out})"; fi
   done < "$cf"
 done
 # RV9+'s safety rule (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, processes and speed"): a guest never runs a host binary. procs's

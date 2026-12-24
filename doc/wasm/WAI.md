@@ -390,6 +390,60 @@ by the longest mount (`--dir GUEST=HOST[:ro]`); nothing exists outside a mount; 
 Node's (`code` the errno's name, which `fs_js.go` maps back). Descriptors 0-2 the world's standard streams. `process`: `cwd`,
 `chdir`, the ids -1 and `pid`, `ppid` -1, `getgroups` and `umask` ENOSYS (wasm_exec.js's own); `path.resolve`.
 
+**The shim's members, each one's state** (js-shim-cure-1222, 2026-12-22, two rounds). What the browser's glue finds on jsi's page
+world since JS7.3 (`go/arbace/js/page/node.ae`, `text.ae`, `wasm/wasm.ae`). A member is *real*, a *documented stub* (an answer that
+says it is one), *refused by name* (an error the program sees), or *absent* (`undefined`, so a call of it throws); none succeeds
+without doing what it says. *Not here* is the refusal ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: a form that Node has and this world has
+not; Node's own validation codes (ERR_INVALID_ARG_TYPE, ERR_INVALID_ARG_VALUE, ERR_OUT_OF_RANGE) are for what Node refuses too. Its
+judge is a row of `bin/jsi shim --check`: `js/fs` (one Go program, its output that of the same source built for linux/amd64 by the
+pinned Go), `js/node-api` and `js/node-rejection` (scripts, stated by hand from Node v24's documentation; no Node ran them),
+`js/wasm-api` (a page, its lines the pinned Chromium's).
+
+| member | state | judge |
+|---|---|---|
+| `fs.open`, `close`, `read`, `write`, `stat`, `lstat`, `fstat`, `readdir`, `mkdir`, `rmdir`, `unlink`, `rename`, `link`, `symlink`, `readlink`, `truncate`, `ftruncate`, `fsync`, `utimes`, `chmod`, `fchmod` | real, on the host's system calls: the mode's setuid, setgid and sticky bits kept, `..` and symbolic links walked by component in the guest's names, times with their fractions (`utimes`: seconds, a numeric string or a Date; a negative number, now). A length under 0 is 0, Node's rule, where Linux refuses it | js/fs, js/node-api |
+| a path | real: a string, a Uint8Array of its bytes, a `file:` URL | js/node-api |
+| `fs.open`'s flags | real: Node's names, `rs`, `rs+`, `as` and `as+` with O_SYNC (that the write reaches the disk is not judged); a number of `fs.constants`' bits, any other bit not here. `fs.constants` has the eight Go's glue reads and O_SYNC | js/fs, js/node-api |
+| `fs.chown`, `lchown`, `fchown` | real (silent successes before this slice) | js/fs |
+| `fs.write`, `fs.writeSync` | real: a buffer (offset, length, position, or an object of them) or a string (position, encoding); an encoding but UTF-8 not here | js/node-api |
+| `fs.readFileSync` | real for a path, its bytes; an encoding, options or a descriptor not here | js/node-api |
+| `fs.read` without a buffer or with an options object, a position that is a BigInt | not here | js/node-api |
+| `fs`'s other members (`promises`, `readFile`, `existsSync`, ...) | absent | none |
+| any other `options` object or extra argument | not here, thrown by the call | js/node-api |
+| a standard stream's `fstat` | documented stub: neither file, directory nor link, size 0; its other descriptor operations EINVAL | js/node-api |
+| a write under a read-only mount | EROFS, a descriptor opened there included | js/node-api |
+| `process.cwd`, `chdir`, `argv`, `env`, `exit`, `exitCode`, `on("exit")` | real | js/fs, js/node-api |
+| `process.on` of a signal | documented stub: the listener is taken and never called. No signal comes to this world (one that kills the host's process kills the run) | js/node-api |
+| `process.on` of `uncaughtException`, `unhandledRejection`; `process.removeListener`, `process.off` | as Node's documentation states it (crops-silent-1223): an exception that left a task or a job (a `queueMicrotask` callback's among them) goes to the `uncaughtException` listeners with its origin `"uncaughtException"` and the run goes on; once the job queue is empty, each promise rejected and still unhandled goes in its order to the `unhandledRejection` listeners with its reason and itself, else to the `uncaughtException` listeners as an error of origin `"unhandledRejection"` (a reason that is no Error as an Error whose `code` is `ERR_UNHANDLED_REJECTION`, its message Arbace's own); a listener's `this` is `process`, its own exception an uncaught one (status 7 from an `uncaughtException` listener), its `process.exit` the run's end with that code; `removeListener` and `off` take away the most recently added instance of an `exit`, `uncaughtException` or `unhandledRejection` listener. With no listener both end the run, status 1, as before. Not here: `once`, `addListener`, `removeAllListeners`, `prependListener`, `listenerCount`, `listeners`, `emit` (a TypeError); the `exit` listeners are not called when an uncaught exception or rejection ends the run with 1 | js/node-uncaught, js/node-uncaught-exit |
+| `process.on` of SIGKILL or SIGSTOP | refused: EINVAL, Node's own | none |
+| `process.on` of any other event | not here (swallowed before) | js/node-api |
+| a rejection nobody handles | the run ends with status 1 and its error, Node's default (status 0 and silence before) | js/node-rejection |
+| `process.stdout`, `process.stderr` | `write` (a string or a view, an encoding, a callback after the running script) and `fd`; the rest of a stream absent | js/node-api |
+| `process.platform` | real: `linux` | js/node-api |
+| `process`'s other members (`stdin`, `nextTick`, `hrtime`, `once`, `off`, `emit`, `version`, `versions`, `arch`, ...) | absent | none |
+| `process.getuid`, `geteuid`, `getgid`, `getegid`, `pid`, `ppid` | documented stub: -1, wasm_exec.js's own | js/node-api |
+| `process.getgroups`, `process.umask` | refused: ENOSYS, wasm_exec.js's own | js/node-api |
+| `path.resolve`, `os.tmpdir` | real (`tmpdir` reads TMPDIR, TMP, TEMP, else /tmp); `path`'s and `os`'s other members absent | js/fs, js/node-api |
+| `require` of `fs`, `path`, `os`, `process`, also under `node:`, and of a script beside the main one | real, the objects of this table | js/node-api |
+| `require("util")` | `TextEncoder` and `TextDecoder` alone; the rest absent | js/fs |
+| `require("crypto")` | the page's `crypto` (`getRandomValues`), which Go's glue asks for where the global is missing; `node:crypto`'s other members absent | none |
+| `require("performance")` | the page's `performance`; Node has no such module (Go's glue asks for it where the global is missing) | none |
+| `require` of another module of Node's (`net`, `node:http`, ...) | not here | js/node-api |
+| `require` of a module Node has not | refused, Node's own: MODULE_NOT_FOUND, under `node:` ERR_UNKNOWN_BUILTIN_MODULE | js/node-api |
+| `WebAssembly.validate`, `compile`, `instantiate`, both `Streaming`, `Module` (`exports`, `imports`), `Instance`, `Memory`, `Table`, `Global`, the three errors | real; `Table`, and `Global` on the page world, are new (an exported table was `undefined`, an exported global a bare number) | js/wasm-api |
+| an exported tag | opaque: it links again, and has no constructor | js/wasm-api |
+| shared and 64-bit memories, the compile options `builtins` and `importedStringConstants` | refused | none |
+| a module using a feature wai lacks | `validate` answers false, as an engine without the feature does (a program asks it for the engine's features); `compile` and `instantiate` CompileError | js/node-api (an opcode wai does not know) |
+| a v128 or exnref crossing to JavaScript | TypeError, the specification's | js/wasm-api (v128) |
+| `Module.customSections`, `Tag`, `Exception`, `JSTag` | absent: `undefined`, which a program sees | none |
+| `TextEncoder`, `TextDecoder` (UTF-8; `fatal`, `ignoreBOM`, `stream`) | real (the options were ignored, a malformed run gave one U+FFFD) | js/wasm-api |
+| `crypto.getRandomValues` | real; a float array TypeMismatchError, over 65,536 bytes QuotaExceededError | js/wasm-api |
+| `performance.now` | real | js/wasm-api |
+
+Three lines of the older statements are Arbace's own world, not Node's: hello's `typeof window object document object` (Node's part
+stands on the page world, which has both), and files' `outside the mounts: true` and `cwd /tmp` (the run's directories are its
+`--dir` mounts and its working directory `--cwd`; Node has no mounts).
+
 ### 10.5 The page's part (`gojspage.go`)
 
 doc/wasm/WEB.md §4: `window` (the global), `document` with one canvas (id `screen`, 800 × 600, `devicePixelRatio` 1), `navigator.gpu`,

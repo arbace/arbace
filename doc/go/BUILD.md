@@ -61,11 +61,15 @@ DIR/
   rule applies. The program has no dependencies outside the module and the standard library
   (`GOPROXY=off`; no `go.sum`). (Amendment B1, accepted 2026-10-08, folded into SPEC §4.1
   and §4.2.)
+- **One package file a package.** The one at `go/PATH.ae`; another that gives the same path (`go/arbace/hscompiled.ae`, a file of
+  `arbace/hs` that one script prints into its own copy) is left out and named on stderr, and two of which neither stands there are an
+  error. `test/gate/go-packages-test.bash` holds the list of such files, and every embedded file to its place and digest.
 - **Other and embedded files** (`:other-files`, `:embed-files`, SPEC §9.5-9.6): with no
   original package directory, they live in the package's forms directory, the package file's
   path without `.ae` (`go/example_com/multi/greet/banner.txt`); embedded files are checked
   against the SHA-256 the forms record. (Amendment B2, accepted 2026-10-08, folded into SPEC
-  §9.5, §9.6 and §12.4.)
+  §9.5, §9.6 and §12.4.) An embedded file kept elsewhere in the checkout has its path there as the
+  entry's third element (`js/bun/test.ts`), read when none is beside the forms.
 - **Data directories** (amendment M5 of J2G-SPEC §16, accepted 2026-10-09). A directory under
   `DIR/go` holding a file `.build-go-data` holds data, not forms: its `.ae` files (and those of its
   subdirectories) are not read as Go forms. `bin/j2g --program` marks so the main package's
@@ -179,6 +183,240 @@ Checked (2026-10-08) with the experiment's overlay of `.tmp/j2g-exp/gls/` (J2G-S
 program of Go forms pulling `runtime.arbace_getLocal` with `//go:linkname` fails to link
 without the overlay (`relocation target runtime.arbace_getLocal not defined`) and builds and
 runs with it, for amd64 and for arm64 under `qemu-aarch64`.
+
+## The first build by its key (DH4, 2026-12-20; off by default until its owed proofs)
+
+The definition-hash survey's DH4 (doc/DEFINITION-HASH-SURVEY.md on the branch `definition-hash-survey-1218`, commit 03575be29, §2.1, §2.7, §8; DHS11 (a), the user 2026-12-18). When the
+host's runtime is not the checkout's (stage 0 after any runtime change since the seed: every gate build), the namespaces are
+compiled by a **first build**, a program of the checkout's runtime with no compiled namespaces, and j2g then runs again with
+c2j's tree (SA144). That first build took 2,018 of the 5,125 s of GG5's fourth clean run's `go-build` (j2g 1,134 s, the print
+and `go build` 884 s), and it was made again on every change of `gate_key`, a namespace's included, though what it does there
+depends on the runtime and not on the namespaces.
+
+- **Its key**, `bin/arbace-go --first-key` (`first_key`; goi's table is made first): everything the first build is made from
+  but the namespaces it compiles, by their bytes. The hosts that run its tools (j2g's and goi's; repr/go's printer,
+  `REPR_GO_EXE` or the tools' host, when its bytes differ: one host keys once whichever variable names it), the runtime key
+  (`arbace_runtime_key`), `gate_rest_key` less its `ARBACE_HOST_EXE` line (the build's scripts, `bin/lib`, `overlay/go`,
+  `x509roots`, the pins, Go's version), `first_data` (the Java API `arbace/java/api`, which j2g translates with `arbace/lang`;
+  all of `go/` and `jdk/` less javac's forms, `jdk/provenance.edn` and the crops' paths, `jdk/edge.edn` and the embedded crops'
+  Go forms among them; the generated resources; `tamago/goroot`, `tools/godump`), goi's table as the build reads it
+  (`target/arbace-go/gotable`, by its content), the architecture, and **the translators' load closure** (`first_closure`):
+  the namespaces `arbace.j2g.main`, `arbace.build.go` and `arbace.repr.go.print` load on each host (RT.load's
+  `ARBACE_LOADED_LOG`, about 7 s on stage 0; today 59 files: j2g, the Java forms' analyzer, repr/go's printer, the build's
+  printer, and the host's own namespaces they require, `arbace/core.ae` and `arbace/walk.ae` among them, an
+  over-approximation: the host runs its own copies of those), each file hashed, as `reader_key` keys repr/java's reader. A
+  first build that loads a namespace beyond that closure (a require at run time) is not kept. Until review dh4-1220 (H1, D1
+  (b)) the translators and `jdk/edge.edn` were left out under SA147 (a)'s trust that a translation never changes how c2j
+  compiles; nothing checked that trust where a reused first build depended on it.
+- **Its store**: `ARBACE_GATE_EXES/first-KEY20/` (the main checkout's `.tmp/gate-exe`, shared by the worktrees): `key`,
+  `closure`, `runtime`, `ARCH/arbace` and `ARCH/arbace.sha256`, verified on every read (a damaged entry is built again, never
+  used), one build of a key at a time (`.first-KEY20.lock`), the newest 3 kept by `bin/gate --prune` as a kind of their own;
+  the executable moved into the entry, none left in `target/arbace-go`. Not kept, used once from
+  `target/arbace-go/first-host`: a first build whose key moved while it ran, one that loaded beyond its closure, one made with
+  a variable of `first_env_vars` set (`JRT_CONV`, `J2G_SOURCES`, `J2G_MISSING`, `J2G_DEFAULT_SUID`, `J2G_SPLIT*`, `ARBACE_PATH`,
+  `ARBACE_PATH_FIRST`, `ARBACE_NO_AOT`: the store is then neither read nor written), and one whose store cannot be written (a
+  warning; the build goes on).
+- **Its use**: the namespaces are compiled on it as on a host of the checkout's runtime (`host_compile`: the checkout's sources,
+  `ARBACE_PATH_FIRST`, no compiled loader, no image), then one j2g run on the host. Before DH4 the first program compiled them by
+  its own `prepare` from the sources embedded in it; SA144 (a) holds the two ways to the same tree. The shipped build alone:
+  `--build-tests` and `--build-java` keep their own first builds (their j2g inputs are not the runtime's alone), and so does a
+  host without id spaces. A kept first build embeds the sources of its own time, so nothing of the compile may read those:
+  RT.load reads the checkout's under `ARBACE_PATH_FIRST`; the Java forms' lazy import (`arbace.classes.analyze`'s
+  `source-resource`: `source-stream`, `package-files`, `enter-from-source!`) now does too (review M2: through
+  `RT/resourceAsStream` it read the executable's copy first, shown on stage 0 with a marked copy of `arbace/walk.ae`); and
+  `host_compile` fails when it loaded a namespace no source directory has (`host_compile_unsourced`: a namespace the checkout
+  removed, which a build from scratch cannot load, would otherwise come from the kept build's copy).
+- `ARBACE_FIRST_BUILD`: `off` (the default until the owed proofs below pass: the build before DH4), `cache` (reused by its key),
+  `fresh` (built again and kept); `bin/gate` passes it through (`gate_keep_env`). **The cold comparison**: the clean run's clone starts with an empty store, so its gate build's
+  namespaces are compiled on a first build made from scratch; where the shared store already holds a gate build at the same
+  key, `clean_cold_compare` compares the two `amd64/aot` trees (c2j's output: no path or time in it) and a difference fails
+  the clean run. The fixpoint compares nothing of the kind (it fails on G2 != G3 alone, and G2 is compiled by G1 under
+  `ARBACE_PATH_FIRST`).
+
+Owed before the default is `cache` (a build each; not while a clean run holds the host), each in fresh `ARBACE_GATE_EXES` directories: `off`
+against `fresh` at the tip (SA144 for this way); `off` at the tip against main before
+the hash line, `852c55ea39` (aot/ equal but for the numbers of temporaries and where a source is cut into parts, DH2's epoch below; no longer
+byte for byte, as it was before DH2); a namespace-only commit (a namespace outside the closure, e.g. `arbace/zip.ae`) reuses the first build and its executable equals
+a cold build's (`cmp`, aot/ and j2g/ `diff -r`); warm against cold after an edit of `jdk/edge.edn`, of a j2g namespace and of a
+Java forms namespace (`arbace/gvec.ae`): the first two must miss, the third reuse and equal the cold build; a damaged entry
+built again; the fixpoint; the audit of the new path's reads (`test/gate/gate-reads-test.bash`).
+
+Measured without a build (2026-12-20): the key takes about 9 s on stage 0 (the closure's run about 7 s, the host's 849 MB
+read once); on `main`'s 104 non-merge commits after the trim, 7 moved `gate_key`, 4 of them `first_key` too (the pyi Go forms
+the program carries, two j2g commits and an edge re-record) and 3 would have reused the first build (C++ and llvmi namespaces).
+On arbace-2026's sample (124 commits from 2026-12-06 to its final tag that moved `gate_key`) the first key definition kept 34;
+by their subjects 30 of those are j2g, Java forms or edge commits that the closure now misses, and 4 kernel-demo K1 commits
+(repr/c) would still reuse: about 3%, from subjects alone, since the local arbace-2026 store is shallow now. DH4's gain is
+therefore small until the closure is narrowed to what the host reads from the checkout (the host's own namespaces out) or
+DH2's per-definition keys replace it.
+
+## c2j's units' lines relative to their base line (DH1, DHS5, 2026-12-20; in every run, no switch)
+
+The definition-hash survey's DHS5 (a) (doc/DEFINITION-HASH-SURVEY.md §4.4, §8, which is on the branch `definition-hash-survey-1218`, commit 03575be29, not in this tree; the user 2026-12-18): what c2j emits for a unit
+(a top-level form: its loader method `unitK`, the classes it makes, the constants it adds to a pool) carries its source lines
+less the unit's first line, its base line, so that a unit moved in its source (lines added or removed above it) emits the same
+output; the assembly adds the base back, and the tree is the one absolute lines made, byte for byte.
+
+- The output (arbace/c2j/emit.ae): `unit-method` relativises its method by `shift-lines` and keeps the base as `:c2j/base`; its
+  `Compiler$AOT/at` line is a marker `(c2j/line N)`; a class record (`unit-record`) keeps relative `:line`, relative members and
+  `:base`; a pool entry (`const-field`) is `[sym type value alias base kind]`, the value's positions relative (`entry-lines`).
+- What is a position (the fix round after the review, 2026-12-20): a line is an Integer or a Long (`int-line?`); a Double, a
+  Ratio, a BigInt `:line` is the program's value and never moves (H1: `'{:line 2.5 :column 1}` was truncated to `{:line 2 ...}`). The assembly's `clean-meta` shifts the same only (M2: `^{:line 2.5}` on a form stays), and a line near the Long minimum wraps and wraps back (`line+`, `unchecked-add`: M1).
+  In a constant, a position is a map holding a line `:line` and a number `:column` that is metadata (a form's reader metadata, at
+  any depth: of the value, of an element, of a map's key or value, of a set's element) or a def's metadata map (`kind :def`,
+  emit-def's `:meta-const`); the def's `:line` when code makes its metadata (`:inline`'s fn) is the one constant of its value's
+  node (`kind :line`, emit-def's `:line-expr`, which `emit` turns into `:line-const` for that node alone). A map among the
+  constant's data, `{:line 5 :column 3}`, is a value, left as it is (L1). An array map, a hash map and a hash set are rebuilt in
+  their order when a key's or an element's position moves (L2: a key's hash does not see its metadata); a sorted collection, a
+  struct map, a record and a type are left as they are, both ways.
+- A unit's base (`unit-base`): its form's first line; for a top-level vector, map or set (`coll-unit?`) the reader's line before
+  it (its first line, or that of a comment above it), its own line being another form's (`Compiler$Image/evalUnit` takes the
+  line in effect: the requiring form's, the host compile's driver's). Its method keeps its line as base (`unit-line-base`), its
+  code then holds its own `:c2j/base` (L3). A method or class of absolute lines holds `:c2j/base 0`, so that none takes an
+  enclosing form's base (L4).
+- The assembly: `pool-fields` adds each entry's base back before encoding; `class-forms` orders member classes by the absolute
+  line; arbace/c2j/main.ae's `forms->lists` adds the base in effect (the nearest `:c2j/base`) to `:c2j/line` and makes the marker
+  `(unchecked-int N+base)`.
+- `ARBACE_C2J_ABSOLUTE_LINES` keeps absolute lines (the control: the same tree); `ARBACE_C2J_UNIT_DUMP=FILE` describes each
+  unit's output: base (`B/MB` when the method's differs), SHA-256 as stored and as assembled, and the foreign lines (`_TEXT` the
+  text too): the measurement.
+- Scope (M1): a pure line shift leaves a unit's output as stored unchanged when the unit holds only its own lines. A unit holding
+  lines from elsewhere (a macro returning a form quoted in its own file, or any form read elsewhere that a macro hands on, with
+  its reader metadata) is relative to the wrong base: its output as stored changes when either place shifts (the tree stays
+  exact). The dump lists such a unit's lines outside its span (from the reader's line before its form to the next form's) as
+  its foreign lines; a foreign line inside the span, or a macro of the same source above the unit, cannot be told from its own.
+  "No foreign line listed" does not prove a unit safe to reuse: DH2's key for a unit must hold, beside its position-free text,
+  everything a stored output can read that is not the unit's own text. Measured by the review of the fix round (b99a0d6b1), five
+  inputs, each of which changes a unit's output as stored under a pure line shift or a reordering ((a)'s units list a foreign
+  line, of a source that no macro of the unit names; (b)'s, (d)'s and (e)'s list none):
+  (a) the definition line of a called function: a call to a `^long` or `^double` function takes the var's metadata merged under
+  the form's, and a call a macro writes has no line of its own, so it takes the callee's `defn` line (Compiler.ae at 3257 and
+  3269), a source the unit's macros do not name (16 units of `arbace/repr/python/lex.ae` hold `make-token*`'s line);
+  (b) a line that is data: a macro's own unit whose syntax quote holds a tagged list (the reader's `:line` becomes a number in
+  the macro's code), `(:line (meta &form))` used as a value: the unit's own position is an input, so the key must hold the
+  analysed unit and the values of its constants, not a position-free text alone;
+  (c) the link sites' ids, numbered over the whole run (`:id (count @*link*)`), so an added call moves the units of every later
+  source, and the order the namespaces are given in changes them;
+  (d) a def whose metadata holds a function object, emitted as code with its own line absolute;
+  (e) an `:inline` def whose line equals its column: the two cached Integers are one pool entry, so a one-line shift renumbers
+  that unit's constants and every later unit's.
+  A recorder of a unit's macro expansions (an event of `Compiler$Image`'s recorder, a change of the runtime: proposed, not built)
+  would not cover them. Until DH2's key covers them, the positioned text of a unit's namespace's closure in the key covers (a),
+  (b), (d) and (e), and not (c): a link id counts the sites of every source compiled before, in the closure or not, so the key
+  needs the run's sources in their order too, or the ids numbered per unit first. DH2's oracle test must include these shapes.
+  This section builds nothing of DH2; the next one's key covers the five.
+- Known limits (listed, not fixed): a top-level quoted, deref, fn-literal or syntax-quoted form (`'(a b)`, `@(...)`, `#(...)`,
+  `` `(...) ``) has no reader line of its own and keeps another form's as its base, as a vector, map or set did before L3
+  (`coll-unit?` excludes sequences: it changes as stored under a shift; none found at column 1 in `arbace/`); a line added inside
+  a comment above a top-level vector, map or set moves the form but not its base (the base is the reader's line before it, the
+  comment's first); the dump's foreign lines are wrong at the edges: a one-line unit with a trailing comment lists its own line
+  (the next form's "line before" is the comment's), a line of 0 or less is never listed, and a same-source macro above the unit
+  cannot be told from its own.
+- Proof: `test/c2j/line-shift-test.bash` (by hand, about five minutes on stage 0, in a directory of its own, `mktemp`): arbace.walk's
+  closure and the fixture `test/c2j/line-shift/` (H1, L1, L2, L3, M1's shapes) compiled three times, the sources as they are,
+  shifted (walk, core, the fixture's two files) and with absolute lines (the control, its dump showing no base and its outputs as
+  stored the assembled ones). 2,859 units, 553 moved: the units whose output as stored changes are exactly the fixture's two holding a
+  macro's lines from the other file (`qf`, `fnf`, named by their base lines); the tree is the absolute lines' byte for byte (142
+  files); a Long `:line` at the minimum (M1) and a Double `:line` on a form (M2: 9 places, the base commit's count) are seen in the tree.
+  The test fails on the mutants of H1, L1 (two more units change), L2, L3, L4 (the fixture's more than 100 units with `^{:line 0}`
+  forms), M1 (the compile fails), M2 and the unmarked def metadata; not on L5's (`:line-const` for the whole metadata: a constant
+  identical to the line shares its pool entry with the line's, and two shapes tried gave the tip's output, so it is not caught). On b1648d88f
+  (before the fix round) it fails: H1's constants (`{:line 2.5 ...}` pooled as `l2`, `7/2` as `l3`, `5N` as `l5`), and 14
+  units holding no foreign line changed as stored (L1, L2, L3's).
+- Cost: the relative lines' extra walks (the method, each class's members, each constant) measured +9% to +12% of emission by the
+  review (two pairs run side by side, 60 sources: 95.9 s vs 87.7 s, 90.4 s vs 80.8 s); the dump doubles emission. After the fix
+  round (a constant that cannot hold metadata skipped at once, elements compared without allocating), two pairs side by side
+  on arbace.walk's closure and the fixture: 50.9 s vs 46.7 s and 49.1 s vs 44.6 s, +9% and +10%: the method's walk dominates.
+  The build's share is owed.
+- Constants numbered per pool and ids per source stay (DHS6): the assembled tree still moves in the later units of a source whose
+  edit adds a constant or a fn; what DH2 stores does not (the next section). j2g's output stays per package, laid out on absolute
+  lines (DH3).
+
+## c2j's units kept by their keys (DH2, 2026-12-22; off by default until its owed proofs)
+
+What c2j emits for a unit is kept in a store by a key, and a unit whose key did not move is not emitted again: the tree of kept
+and new units is a cold run's, byte for byte (doc/DEFINITION-HASH-SURVEY.md §4 to §6.1, §8; DHS3, DHS4, DHS5, DHS9, DHS10 (a),
+DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; `bin/lib/c2j-units.bash` for the builds.
+
+- **Use.** `ARBACE_C2J_UNITS` unset, empty or 0: no store (the default until the whole tree's proof). 1: the main checkout's
+  `.tmp/c2j-units`, shared by its worktrees (a clean run's clone is a checkout of its own: cold). A path: that directory.
+  `ARBACE_C2J_UNITS_CHECK` restores every kept unit in a copy of the run's state, emits it too, compares the two (the method and
+  the classes' members as the assembly reads them, the constants by identity, the names, the link sites), names every unit that
+  differs and in what, and fails; `ARBACE_C2J_UNITS_REPORT=FILE` says of each unit (source, index, name) kept, emitted, never and why
+  or refused, and its key. The run's log says the counts and the times (`aot: units:`).
+- **The key** is the SHA-256 of
+  - the code key: the format, the host's runtime (`:runtime`), the architecture, the sources of the back end's closure
+    (arbace.c2j.main's and arbace.core's, as `compiled-back-end` finds them) and jrt's files (what `jrt-lacks?` reads);
+    without `ARBACE_PATH_FIRST` the program's embedded copy too where it is not `ARBACE_PATH`'s, as the runtime's namespaces then run from it;
+  - the unit's text (`unit-text`): the analysed tree in one walk of the fields the emission reads, which `keyed-fields` lists by
+    node kind (`ARBACE_C2J_KEYED_FIELDS` leaves the emission no other field: the same tree, or the list lacks one); lines less the
+    unit's base; each constant by its value without its positions and by its identity (an object met before is its number); each
+    class and member with what the emission asks of it (whether the classes being compiled hold it, its access, a run-time class's
+    supertypes); a constant that code makes (it holds a fn), a def's metadata among them, twice: as any constant, with the fn's
+    tree, then with its positions in full;
+  - each call that may be linked: whether it may, and its link interface, the callee's primitive signature or its worker's mask;
+  - what the units before left it: the names its classes find taken, the fns of its tree whose classes are made. Nothing for nearly
+    every unit, so the keys are made and their entries read in parallel before the emission starts.
+- **Units made from the core** (`ARBACE_C2J_CORE`, off by default; doc/core/SPEC.md §33.9, §33.10): such a unit's text also names the
+  digest of the emitter's sources, so none is taken for c2j's own nor kept once the emitter changes; one the core refuses is c2j's,
+  never kept, and fails the build unless `test/core/c2j-core.edn` lists it.
+- **Macros** are in the key by their expansion, which the analysed tree is (DHS3 (a)): the users of a macro whose edit leaves their
+  expansion alone are kept, and no model of the expansion's environment is needed. The five inputs the review of DH1 found: (a) and
+  (b), a callee's `defn` line and a line that is data, are lines and numbers of the tree; (c) the link sites' ids are not kept;
+  (d) and (e) are the last two rules of the text.
+- **What the key leaves out is a hole of the entry**, filled from the unit as it is now: a constant's field (the constants are
+  the live tree's objects, pooled again in the order the emission asked for them, so a pool is numbered as a full run numbers it),
+  an id of the runtime's in a name (`fn__1869000009`, by its order of appearance), the base lines, the unit's index, the link
+  sites' ids. So a definition inserted above others, with constants and fns of its own, is the one unit emitted.
+- **Never kept**, each counted by its reason in the log: a method as a value (its thunk is analysed at its emission and draws ids
+  there), a deftype of a name defined before, a unit whose output holds a constant, a class, an id or a line its text does not name. An entry that names a class of which this
+  run has none, or two of the name (a `definterface` evaluated twice), is a miss.
+- **The store**: a file an entry, `KK/KEY`, its first two lines the format with the key and the payload's SHA-256; written beside
+  and renamed into place, read whole, so two builds at once need no lock; an entry that does not match its digest is said, and its
+  unit emitted and written again. At most 2 GiB by last use (an entry's time, refreshed by a use to the hour): `c2j_units_trim`
+  after each build that uses it, and the row of test/gate/caches.edn.
+- **An epoch, once**: the emission's temporaries (`root-3`, `fncls__7`) are numbered per unit, no longer across a holder class, so
+  that a unit's text does not depend on those before it; c2j's tree changes in those numbers alone, with the store or without.
+- **Proof**: `test/c2j/units-test.bash` (by hand, four to five minutes on stage 0; not a gate step): small namespaces and the fixtures
+  `test/c2j/units/`, 298 units. Cold (two builds at once into one store) and warm trees equal to the storeless one; of a definition's body, two link interfaces, a macro
+  used through another, an inserted definition, fns held in constant collections, an interface defined again and shifted lines edited
+  together, exactly the 25 units the text names (test/c2j/units/oracle.ae)
+  are emitted, the tree a storeless run's; both edges cut from the key and the review's two faults put back (a mutant), the users stay stale and the tree
+  differs in those namespaces' files alone (and in aot.edn's count of call sites), and the check refuses exactly those units; a changed byte refused by the digest.
+  It found one real loss while this was built: the keys, moved before the emission, were read outside the binding `site-key`
+  asks, so no call's mask was in them (`calls-speculated` stale); prepare now refuses to run there.
+  Its review found two more, both fixed with their fixtures: a fn held in a constant collection had its tree cut from the text
+  (the collection's second text replaced the first, which alone held it), so an edit of its body alone kept the unit; and an entry's
+  class constant was restored as the store's own marker when two classes had the name, which the check, comparing entries, did not see.
+- **Known costs in precision** (kept sound): a unit whose code holds a line of elsewhere (a macro's fn from its own file; a
+  top-level vector, map or set, whose own line is another form's; a form given a line of 0 or less, whose lines stay absolute) is emitted again when the two move apart.
+- **Numbers** (arbace.walk's and c2j's own closure by `--host-compile-check`, stage 0, one run each, one after another, 2026-12-22;
+  34 sources, 2,797 units, 3,882 classes; the three trees equal, 144 files): the units 29.3 s without a store, 28.7 s cold (the keys 2.6 s,
+  the entries written 2.3 s, within them), **6.0 s warm** (the keys 2.9 s, the entries read 1.4 s); c2j's whole run (`the emission` of the log) 53.4, 50.1
+  and 29.2 s. What stays whole, now the most of a warm run: the classes and the links 6 s, the files' text 15 to 17 s. The store: 14 MB on disk.
+- **The code key names the code that runs** (the review of DH3b, 2026-12-22, H1: the sources were read when the store opened, after
+  the load, so an edit in between filed the old code's entries under the new code's key). The launchers take a stamp before the
+  program starts, `bin/lib/code-stamp.bash`: the ctime and inode of each source of ARBACE_PATH and of jrt's files, which `jrt-lacks?`
+  reads. `arbace.build.running` gives the sources for the key only when none has moved since, and `finish` asks again before the
+  first entry is written: a source or a file of jrt that moved, or no stamp, and the store is not used, or nothing is written, said
+  in one line. j2g's store takes the same two files (DEFINITION-HASH-SURVEY, branch `dh3b-1222`). Not seen: a ctime set by hand.
+- **Of the same review**: symbols, keywords, vars and namespaces are written between marks in the key's text (a macro may make a symbol
+  whose name writes two); an entry `ARBACE_C2J_UNITS_CHECK` refuses is removed and named, the run failing as before; a store
+  that cannot be written is a miss, counted, never an error.
+- Not yet: the whole tree's cold and warm runs and the build's share saved (owed, by night), after which the default may turn on.
+- **With nothing set**, against main without the hash line (2026-12-22, c2j's own run over 88 sources not c2j's): 22 the same bytes, 66 equal
+  but the numbers of temporaries (above, "An epoch, once"), which move where a source is cut into parts (arbace.core 19, not 20).
+- **Decisions** (ruled as built, the user, 2026-12-22 09:09 UTC: DEFINITION-HASH-SURVEY §13):
+  - **DH2-D1 Ids and constants' numbers.** (a) holes, renamed at the assembly: no change of the runtime's id allocation or of the
+    pools, the tree stays a full run's; (b) DHS6 (a) as written, ids and pools per unit in the output too: an epoch, which j2g's
+    per-class keys (DH3) want in some form. *Built and recommended: (a)* now; DH3's design says what remains of (b).
+  - **DH2-D2 The macros' edge.** (a) the expansion alone; (b) the content closures of the macros beside it, as the plan's row says:
+    re-emits every user of an edited macro, whose output is the tree's function either way. *Built and recommended: (a).*
+  - **DH2-D3 The code key.** (a) the back end's whole closure, arbace.core included (evaluated or compiled, it runs in every
+    emission); an edit of arbace.core, arbace.string, arbace.set or c2j misses everything; (b) arbace.core by the definitions c2j reaches (DH5's
+    traces). *Built and recommended: (a).*
+  - **DH2-D4 The bound.** (a) 2 GiB by last use, trimmed by the builds that use it and by the gate's prune; (b) an age.
+    *Built and recommended: (a)*: an unused week costs nothing while the disk holds it.
 
 ## The build in bounded steps (2026-11-20, write-ahead)
 

@@ -170,7 +170,7 @@
                                ",\"out\":" (json-str (:out e)) "}\n"))))
         (spit (str d "/gcc.list")
               (str/join (for [e entries]
-                          (str (:name e) "\t" (:std (:fc e)) "\t" (str/join " " (:args (:fc e))) "\t" (:read e) "\n"))))
+                          (str (:name e) "\t" (:std (:fc e)) "\t" (host/list-args (:fc e)) "\t" (:read e) "\n"))))
         (println (str id ": " (count files) " files" (when want (str ", " (count entries) " of them listed (--only)"))
                       (when (and (:count corpus) (not= (:count corpus) (count files)))
                         (str " (the manifest counts " (:count corpus) ")"))))
@@ -447,6 +447,10 @@
                 ["ref" dg nil]
                 (and k (ref-judge?) (not= :differs (:ref k)))
                 ["differ" dg (str "the reference's stream is not the port's (" (pr-str (ref-digest d nm base)) ")")]
+                ;; fail-open-3-1222: :ref :differs states that the reference's stream is not the port's; with no reference run
+                ;; (no stream, no status) nothing shows it, and the class alone passed any stream
+                (and k (ref-judge?) (nil? (ref-digest d nm base)))
+                ["differ" dg "the reference did not run: its :ref :differs not shown"]
                 (and k (= (:gcc k) dg)) ["gcc" dg nil]
                 ;; the test's own verdict (the user, 2026-11-07): where cc and the port differ, the known file's reviewed class
                 ;; decides; its :gcc digest (gcc -E's stream, over gcc's headers) is the oracle tier's (ARBACE_C_JUDGE=gcc)
@@ -554,9 +558,9 @@
                                 :differs (str who ": control " id " (" pair "): differs, as a control must (GTS81 (a))")
                                 :passes (str who ": control passed: " id " (" pair "): the judge passes what differs")
                                 :not-judged (str who ": control not judged: " id ": " reference " has no " ref " in the run")
-                                :left (str who ": control " id ": left (" subject " or " reference " not in the run, or "
-                                           subject " not read: its own row says so)")))]
-             :when (#{:passes :not-judged} v)]
+                                :unjudged (str who ": control not judged: " id ": " subject " is in the run, its " what " missing (fail-open-3-1222)")
+                                :left (str who ": control " id ": left (" subject " or " reference " not in the run)")))]
+             :when (#{:passes :not-judged :unjudged} v)]
          [id :fail (str "control " (name v) " (test/c/controls.edn)")])))
 
 (defn report-controls
@@ -569,14 +573,14 @@
   "A :lex, :pp or :gcc-digest control judged after the run (WORK's dumps, kept by the run): the subject's port dump against
   the reference's cc dump by same-dump?, or the subject's digest (files.tsv) against the reference's recorded digest
   (gcc-db, load-gcc's) by gcc-digest-agrees?. :left when a corpus was not checked (ids), the level not run (levels) or the
-  subject's dump or row is missing; :not-judged when the reference has no cc dump or no recorded digest."
+  subject not in a partial run; :unjudged when the run holds the subject and its dump or row is missing; :not-judged when the reference has no cc dump or no recorded digest."
   [^String work ids levels gcc-db {:keys [level subject reference]}]
   (let [[sc sn] (control-split subject) [rc rn] (control-split reference)
         se (control-entry work sc sn) re (control-entry work rc rn)
         lvl (if (= level :lex) "lex" "pp")]
     (cond
       (not (and (some #{sc} ids) (some #{rc} ids) (contains? levels lvl))) :left
-      (nil? se) :left
+      (nil? se) (if (results/held? work sc sn) :unjudged :left)
       ;; GT8: a partial run (--only) that does not hold the reference leaves the control (not :gcc-digest's: its reference
       ;; is the recorded digest, run or not; review 188, L5)
       (and (nil? re) (not (#{:gcc-digest :ref-digest} level)) (results/partial-names work rc)) :left
@@ -587,7 +591,7 @@
             rf (ref-digest (str work "/" rc) rn (str/trim (slurp (str work "/" rc "/base.txt"))))
             mine (read-or-nil (str work "/" sc "/port-pp/" (:out se)))]
         (cond
-          (or (nil? dg) (= dg "-") (nil? mine)) :left
+          (or (nil? dg) (= dg "-") (nil? mine)) (if (results/held? work sc sn) :unjudged :left)
           (nil? rf) :not-judged
           (or (= rf dg) (and (= rf :rejected) (re-find #"(?m)^#error\t" mine))) :passes
           :else :differs))
@@ -597,7 +601,7 @@
             g (get gcc-db (str rc "/" rn))
             mine (read-or-nil (str work "/" sc "/port-pp/" (:out se)))]
         (cond
-          (or (nil? dg) (= dg "-") (nil? mine)) :left
+          (or (nil? dg) (= dg "-") (nil? mine)) (if (results/held? work sc sn) :unjudged :left)
           (nil? g) :not-judged
           ;; the subject's errors as its dump gives them (pp/dump's #error lines)
           (gcc-digest-agrees? g dg (boolean (re-find #"(?m)^#error\t" mine))) :passes
@@ -607,7 +611,7 @@
             mine (when (.exists mf) (slurp mf)) ; written by write-utf8: read back as written
             cc (when re (read-or-nil (str work "/" rc "/cc-" lvl "/" (:out re))))]
         (cond
-          (nil? mine) :left
+          (nil? mine) (if (results/held? work sc sn) :unjudged :left)
           (nil? cc) :not-judged
           (same-dump? cc mine) :passes
           :else :differs)))))

@@ -11,6 +11,7 @@
 #                    first when the apks are in the store); else PATH unchanged (std-build's version check then refuses)
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
+. "${BASH_SOURCE[0]%/*}/../tmpdir.bash" || return 1 # its errors go to $TMPDIR: unset, the checkout's .tmp/tmp, never / (as root-guard for $root)
 . "$root/bin/lib/crops/apk-pin.bash"
 rs_clang_pin_file=$root/tools/rsdump/clang-apks.sha256
 

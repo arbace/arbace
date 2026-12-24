@@ -13,7 +13,8 @@
   bodies, initializers and default arguments skipped, as -skip-function-bodies does), and a main-file construct the
   parser cannot read is a node of kind \"NativeDecline\" over its text, which the converter writes as a text form
   and counts."
-  (:require [arbace.repr.cpp.lit :as lit]
+  (:require [arbace.repr.c.lex] ; (named in full below; first, so that this namespace loads alone)
+            [arbace.repr.cpp.lit :as lit]
             [arbace.repr.cpp.scope :as sc]
             [arbace.repr.cpp.sema :as sema]
             [arbace.repr.cpp.skim :as skim]
@@ -4050,7 +4051,11 @@
                                              (nil? nsname) (contains? std-attrs (ts (tok-at p b)))
                                              (#{"gnu" "__gnu__"} nsname) (known-gnu-attr? (ts (tok-at p (+ b 2))))
                                              :else (known-attr-ns? nsname))
-                                     (conj out (node p "NativeAttr" b (last-ix p) (cond-> (cond (#{"gnu" "__gnu__"} nsname) {:_gnu (ts (tok-at p (+ b 2)))}
+                                     (conj out (node p "NativeAttr" b (last-ix p) (cond-> (cond (#{"gnu" "__gnu__"} nsname) (cond-> {:_gnu (ts (tok-at p (+ b 2)))}
+                                                                                                                              ;; (its argument, as __attribute__'s below: aligned(8) had been read
+                                                                                                                              ;; as aligned, 16; fault-classes-1223)
+                                                                                                                              (t= (tok-at p (+ b 3)) "(") (assoc :_arg (let [e (last-ix p)] ; (an attribute's pack expansion, its ... after the argument's `)`)
+                                                                                                                                                                       (if (t= (tok-at p e) "...") (str (tok-text p (+ b 4) (- e 2)) " ...") (tok-text p (+ b 4) (- e 1))))))
                                                                                                 nua {:_std "no_unique_address"}
                                                                                                 :else {})
                                                                                    @assume-expr (assoc :_assume @assume-expr))))
@@ -9766,6 +9771,12 @@
 
 (declare parse-condition-var)
 
+(defn- align-attrs
+  "The alignments (alignas, GNU's aligned) of the decl-specifiers `ds` and the declarator `d`, a condition's or a for-range-declaration's
+  variable's (fault-classes-1223: dropped before, `if (alignas(32) int k = f())`)."
+  [ds d]
+  (filterv #(or (= "AlignedAttr" (:kind %)) (#{"aligned" "__aligned__"} (:_gnu %))) (concat (:attrs ds) (:attrs d))))
+
 (defn parse-condition-decl
   "A condition's declaration (if (T x = e), if (auto [a, b] = e)): a DeclStmt holding its VarDecl or its
   DecompositionDecl, the names declared."
@@ -9805,7 +9816,7 @@
                        :else (perr p "a condition's initializer"))
         e (last-ix p)]
     (when nm (declare! p {:k :var :name nm}))
-    {:kind "DeclStmt" :inner [(node p "VarDecl" (:b ds) e {:name nm :loc (loc p (long (:i (peek (:parts qn))))) :type {:qualType (qt ty)} :init init :inner [x]})]}))
+    {:kind "DeclStmt" :inner [(node p "VarDecl" (:b ds) e {:name nm :loc (loc p (long (:i (peek (:parts qn))))) :type {:qualType (qt ty)} :init init :inner (into [x] (align-attrs ds d))})]}))
 
 (defn parse-for-range-decl
   "A for-range-declaration: its VarDecl (or a structured binding's DecompositionDecl), the name declared."
@@ -9824,7 +9835,8 @@
             nm (name-plain qn)
             ty (build-type base d)]
         (when nm (declare! p {:k :var :name nm}))
-        (node p "VarDecl" (:b ds) (last-ix p) {:name nm :loc (loc p (long (:i (peek (:parts qn))))) :type {:qualType (qt ty)}})))))
+        (node p "VarDecl" (:b ds) (last-ix p) (cond-> {:name nm :loc (loc p (long (:i (peek (:parts qn))))) :type {:qualType (qt ty)}}
+                                                (seq (align-attrs ds d)) (assoc :inner (align-attrs ds d))))))))
 
 (defn parse-catch-param
   "A handler's exception-declaration: [type name name-token first-token], the name declared."
@@ -10042,7 +10054,7 @@
           (text-node p "RequiresExpr" b)))))
 
 (defn parse-lambda [^P p]
-  (let [b (ix p)]
+  (let [b (ix p) hend (atom nil)]
     (expect! p "[")
     (with-scope p :block nil
       (let [inits (loop [inits []]
@@ -10257,7 +10269,7 @@
                    ;; `this` to capture, [expr.prim.this]/3: *this-ok* :top-lambda, GCC's "invalid use of 'this' at top level";
                    ;; cpp0x/lambda/lambda-this20.C)
                    (try (binding [*this-ok* (if (and (nil? *this-ok*) (nil? *fn-start*) (empty? (stv p CLS))) :top-lambda *this-ok*)]
-                          (with-scope p :fparams nil (declare-params! p (:names pl) (:types pl)) (binding [*in-if* false] (parse-compound-stmt p))))
+                          (with-scope p :fparams nil (declare-params! p (:names pl) (:types pl)) (binding [*in-if* false] (reset! hend (last-ix p)) (parse-compound-stmt p))))
                         (finally (st! p RET old))))
             op-type {:t :f :ps (:types pl) :va (:va pl) :r (or ret {:t :auto}) :tr (boolean ret)}
             rec (cond-> {:kind "CXXRecordDecl" :isImplicit true
@@ -10272,7 +10284,10 @@
                                            ;; (cpp-tpl2: a non-generic lambda's trailing requires-clause, its place)
                                            (and trq-at (not generic)) (assoc :_trq (loc p trq-at))
                                            ;; (cpp-sema-misc: and the clause itself, the checker's constraint in an instance)
-                                           (and trc (not generic) (not trc-bad)) (assoc :_trc trc)))))))
+                                           (and trc (not generic) (not trc-bad)) (assoc :_trc trc)
+                                           ;; (cpp-diff-1223: written in a macro, its place in the source is the expansion's, not its
+                                           ;; text: the tokens before its body, which Sema reads the captures and `mutable` from)
+                                           (and @hend (some #(.-mac ^T (tok-at p %)) (range b (inc (long (last-ix p)))))) (assoc :_head (tok-text p b @hend))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Declaration sequences, recovery, skim mode, the unit

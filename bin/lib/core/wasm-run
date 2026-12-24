@@ -13,16 +13,28 @@
 # wasm_scripts ONLY STEP OUT [FROM]: the testsuite's scripts as bin/wai check lists them (the root's, then proposals/, legacy/
 # and custom/; ONLY a file of paths under the testsuite), every STEPth from the FROMth (from 0), NAME<tab>PATH a line
 wasm_scripts() {
-  local only=$1 step=$2 out=$3 from=${4:-0} top ts
+  local only=$1 step=$2 out=$3 from=${4:-0} top ts l bad=
   top=$(arbace_tool -e "(println (:top (:testsuite (:pins (read-string (slurp \"$root/test/wasm/corpora.edn\"))))))") || return 1
   ts=${REPR_WASM_TREE:-$main/.tmp/wasm/tree}/$top
   [ -d "$ts" ] || { echo "core-kernel wasm: $ts missing (bin/repr-wasm corpus fetch)" >&2; return 1; }
+  # a line is a path under the testsuite: none absolute, none through .. (queue 730), and a script the testsuite holds. Any other
+  # fails by name, and the run with it (judges-named-1223: such a line was dropped with a note, or planned as a script that does
+  # not read and judged by its own values, and the run passed on the others)
   if [ -n "$only" ]; then
-    # a line is a path under the testsuite: none absolute, none through .. (queue 730)
-    grep -v '^#' "$only" | sed '/^$/d' | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print "core-kernel wasm: " $0 ": not under the testsuite" > "/dev/stderr"; next } 1'
+    while IFS= read -r l; do
+      if [[ $l == /* || $l =~ (^|/)\.\.(/|$) ]]; then echo "core-kernel wasm: $l: not under the testsuite" >&2; bad=1
+      elif [ ! -f "$ts/$l" ]; then echo "core-kernel wasm: $l: no script of the testsuite ($ts)" >&2; bad=1; fi
+    done < <(named_list "$only") # read as named_unjudged reads it (judges-named-1223's review, F11)
+    [ -z "$bad" ] || return 1
+  fi
+  if [ -n "$only" ]; then
+    named_list "$only"
   else
     { (cd "$ts" && ls *.wast); (cd "$ts" && find proposals legacy custom -name '*.wast' | LC_ALL=C sort); }
   fi | awk -v s="$step" -v f="$from" -v ts="$ts" 'NR - 1 >= f && (NR - 1 - f) % s == 0 { printf "testsuite/%s\t%s/%s\n", $0, ts, $0 }' > "$out"
+  # after STEP and FROM, as after any filter: a named script they left out fails by its name (judges-named-1223's review, F3;
+  # bin/lib/core/named.bash)
+  [ -z "$only" ] || named_unjudged "core-kernel wasm" "$only" <(cut -f1 "$out" | sed 's|^testsuite/||') || return 1
 }
 
 # wasm_prepare W: W/scripts.list planned into W (plans.list, plans/, mods/), every module lowered: W/units.list (WASM CORE a
@@ -55,13 +67,16 @@ wasm_twin() {
     slug=$(basename "$mdir")
     printf '%s\t%s\t%s\n' "$name" "$plan" "$mdir" > "$w/one/plan.list"
     grep -F "/mods/$slug/" "$w/units.list" > "$w/one/units.list" || true
+    # (the last script's files taken away: a driver that dies before it writes left them read as this script's)
+    rm -f "$w/one/rows.core" "$w/one/rows.wai" "$w/one/core.log"
     t0=$(date +%s.%N); st=0
     (cd "$w/one" && CORE_WASM_UNITS=$w/one/units.list CORE_WASM_LOG=$w/one/core.log GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} \
       timeout "${WAI_TIMEOUT:-1800}" "$exe" wast "$w/one/plan.list" "$w/one/rows.core") 2> "$w/one/core.err" || st=$?
     t1=$(date +%s.%N)
     [ $st = 0 ] || printf '["testsuite/%s#0" :fail "core: the evaluator'"'"'s driver exits %s: %s"]\n' "${name#testsuite/}" "$st" \
       "$(head -c 200 "$w/one/core.err" | tr '\n"\\' '   ')" >> "$w/one/rows.core"
-    (cd "$w/one" && GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-1800}" "$wai" wast "$w/one/plan.list" "$w/one/rows.wai") 2>/dev/null || true
+    (cd "$w/one" && GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-1800}" "$wai" wast "$w/one/plan.list" "$w/one/rows.wai") 2>/dev/null \
+      || printf '["testsuite/%s#0" :fail "wai: the driver exits %s"]\n' "${name#testsuite/}" "$?" >> "$w/one/rows.wai"
     t2=$(date +%s.%N)
     cat "$w/one/rows.core" >> "$w/rows.core"; cat "$w/one/rows.wai" >> "$w/rows.wai"; cat "$w/one/core.log" >> "$w/core.log" 2>/dev/null || true
     printf '%s\t%s\t%s\n' "${name#testsuite/}" "$(echo "$t0 $t1" | awk '{printf "%.3f", $2-$1}')" "$(echo "$t1 $t2" | awk '{printf "%.3f", $2-$1}')" >> "$w/time.tsv"
@@ -117,9 +132,11 @@ run_wasm_run_sample() {
     echo "   FAIL sample: a row of the evaluator's run does not pass"; grep -v '^\["valid/' "$w/rows.core" | grep -v ' :pass ""\]$' | head -5
     fails=$((fails + 1))
   else echo "   ok   sample: $(grep -vc '^\["valid/' "$w/rows.core") rows, each passing on the evaluator and on wai"; fi
-  # the evaluator's own steps (doc/core/SPEC.md §22.8, CR11-W18 (a)): no float, bulk-memory or table instruction is a leaf
-  # (wai's one-instruction code). Each loaded module's log line carries its leaves' census, INSTRUCTION:N,... (- for none)
+  # the evaluator's own steps (doc/core/SPEC.md §22.8, CR11-W18 (a); §22.19, CR11-W49): no float, bulk-memory, table or gc
+  # instruction is a leaf (wai's one-instruction code); gc's: structs, arrays but from a segment and their copies, i31,
+  # ref.test and ref.cast. Each loaded module's log line carries its leaves' census, INSTRUCTION:N,... (- for none)
   local own='^(f32|f64)\.|_f(32|64)(_[su])?$|^i(32|64)\.extend(8|16|32)_s$|^(memory|table)\.(fill|copy|init)$|^table\.(get|set|size)$'
+  own=$own'|^struct\.(new|new_default|get|get_[su]|set)$|^array\.(new|new_default|new_fixed|get|get_[su]|set|len)$|^ref\.(i31|test|cast)$|^i31\.get_[su]$'
   local nok nocensus bad leaves
   nok=$(awk -F'\t' '$2 == "ok" { n++ } END { print n + 0 }' "$w/core.log")
   nocensus=$(awk -F'\t' '$2 == "ok" && NF < 4 { n++ } END { print n + 0 }' "$w/core.log")
@@ -129,7 +146,7 @@ run_wasm_run_sample() {
     echo "   FAIL own steps: $nocensus of $nok loaded modules without the census of their leaves"; fails=$((fails + 1))
   elif [ -n "$bad" ]; then
     echo "   FAIL own steps: the evaluator's own instructions run as leaves: $bad"; fails=$((fails + 1))
-  else echo "   ok   own steps: $nok modules loaded, no float, bulk-memory or table instruction a leaf (the leaves: $(printf '%s' "$leaves" | tr '\n' ' '))"; fi
+  else echo "   ok   own steps: $nok modules loaded, no float, bulk-memory, table or gc instruction a leaf (the leaves: $(printf '%s' "$leaves" | tr '\n' ' '))"; fi
   # the record's control (doc/core/SPEC.md §22.8): `wasm --run --record` never records an own refusal (an operation the
   # evaluator owns and does not take is to be fixed): a judged run of one row refused own must fail and write nothing, the
   # same row refused by another class (load) must be recorded

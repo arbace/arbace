@@ -7,12 +7,15 @@
     psyntax ROOT CORE SRC                   psyntax's own unit (--aot-boot's, lowered) as the package arbace/scmaot/mpsyntax, what a
                                             program that names eval links
     gen ROOT | check ROOT                   the evaluator's half of the table written, or compared
-    census ROOT CORE...                     each unit compiled and not written: its count of packages, or what refuses it"
+    census ROOT CORE...                     each unit compiled and not written: its count of packages, or what refuses it
+    bound ROOT CORE SRC PATH                a boundary program's Scheme side (its one unit.scheme) as the package PATH: Main(m) runs it,
+                                            its primitives looked up when it runs, its functions counted (Entered; SPEC §36.22)"
   (:require [arbace.kernel :as k]
             [arbace.kernel.control :as ctl]
             [arbace.kernel.managedc :as mc]
             [arbace.kernel.managedc.emit :as em :refer [decl! fresh init! memo! mutant? refuse setup! tagged]]
             [arbace.kernel.managedc.table :as tb]
+            [arbace.kernel.managedstore :as ms]
             [arbace.scheme.aot :as aot]
             [arbace.string :as str]))
 
@@ -26,8 +29,12 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; names of the unit's package
 
-(defn- prim-sym [nm] (memo! [:prim nm] "p" '(* scm/Prim) (list 'scm/PrimProc nm)))
-(defn- pval-sym [nm] (memo! [:pval nm] "v" 'any (list 'scm/PrimValue nm)))
+(def ^:private ^:dynamic *late*
+  "Whether the unit's primitives are looked up when it runs (its setup), not when its package is initialised: a unit compiled for a
+  boundary, whose imports are primitives the boundary defines before the unit runs (doc/core/SPEC.md §36.22, CR8-C2)."
+  false)
+(defn- prim-sym [nm] (memo! [:prim nm] "p" '(* scm/Prim) (list 'scm/PrimProc nm) *late*))
+(defn- pval-sym [nm] (memo! [:pval nm] "v" 'any (list 'scm/PrimValue nm) *late*))
 (defn- shared-loc [nm] (memo! [:shared nm] "s" '(* scm/Loc) (list '.LocOf 'm (list 'scm/Intern nm)) true))
 
 (defn- loc [{nm :name uid :uid}]
@@ -210,6 +217,11 @@
          (list 'go/func 'Install "Install installs the library in psyntax (SCS30), after Run.\n" [m-param]
                (list 'scm/InstallAOTLibrary 'm (list 'aget 'K info) (if (pos? (long (or visit 0))) 'Visit nil)))]))))
 
+(defn- stored-decls
+  "unit-decls through the units' store (§39.12): the unit in its own numbers, EVAL? and the tables its parts; NM its name."
+  [root defs nm o eval?]
+  (ms/through-own nm o [["eval" (str (boolean eval?))] (ms/tables-part root) (ms/mutant-part)] #(unit-decls defs % eval?)))
+
 (defn- digest [root] (mc/digest root ["arbace/kernel/managedc/scheme.ae" "arbace/scheme/aot.ae"]))
 (defn- unit-key [dig o] (mc/unit-key target dig o))
 
@@ -252,8 +264,8 @@
         names (reduce (fn [out o] (let [b (mangle (:name (attrs-of o)))] (conj out (if (some #{b} out) (str b "_" (count out)) b)))) [] (butlast ops))
         path-of #(str "arbace/scmaot/" pkg "/lib/" %)
         libs (vec (for [[o nm] (map vector (butlast ops) names)]
-                    (let [ds (unit-decls defs o psyntax?)] [(path-of nm) nm (imports-of ds) (head-of dig o) ds])))
-        ds (unit-decls defs (last ops) false)]
+                    (let [ds (stored-decls root defs [pkg nm] o psyntax?)] [(path-of nm) nm (imports-of ds) (head-of dig o) ds])))
+        ds (stored-decls root defs [pkg "prog"] (last ops) false)]
     {:psyntax psyntax?
      :packages (conj libs [(str "arbace/scmaot/" pkg "/prog") "main"
                            (-> '[[os "os"] [pprof "runtime/pprof"]] (into '[^:alias [cm "arbace/coremanaged"] [scm "arbace/scm"]])
@@ -273,20 +285,39 @@
              (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT"))]
                (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
                (case cmd
-                 "program" (let [[core src pkg file & libpath] args
-                                 defs (ctl/defs root)
-                                 {:keys [packages psyntax]} (program-packages root defs (checked-file defs core) pkg file libpath)]
-                             (doseq [[path nm imports head decls] packages] (em/write-package! src path nm imports head decls))
-                             (println "managedc:" (count packages) "packages;" (if psyntax "psyntax linked" "no psyntax"))
-                             0)
-                 "psyntax" (let [[core src] args defs (ctl/defs root) [o & more] (unit-ops (checked-file defs core))
-                                 _ (when (or (nil? o) more) (refuse "psyntax is one unit"))
-                                 ds (concat (unit-decls defs o false)
-                                            [(list 'go/func 'Boot "Boot boots psyntax on machine m: its forms compiled.\n" [m-param]
-                                                   '(scm/BootBegin) '(Run m) '(scm/BootEnd))])]
-                             (em/write-package! src "arbace/scmaot/mpsyntax" "mpsyntax" (imports-of ds) (head-of (digest root) o) ds)
-                             (println "managedc: psyntax's package")
-                             0)
+                 "program" (ms/with-store "scheme"
+                             (let [[core src pkg file & libpath] args
+                                   defs (ctl/defs root)
+                                   {:keys [packages psyntax]} (program-packages root defs (checked-file defs core) pkg file libpath)]
+                               (doseq [[path nm imports head decls] packages] (em/write-package! src path nm imports head decls))
+                               (println "managedc:" (count packages) "packages;" (if psyntax "psyntax linked" "no psyntax"))
+                               0))
+                 "psyntax" (ms/with-store "scheme"
+                             (let [[core src] args defs (ctl/defs root) [o & more] (unit-ops (checked-file defs core))
+                                   _ (when (or (nil? o) more) (refuse "psyntax is one unit"))
+                                   ds (concat (stored-decls root defs ["psyntax"] o false)
+                                              [(list 'go/func 'Boot "Boot boots psyntax on machine m: its forms compiled.\n" [m-param]
+                                                     '(scm/BootBegin) '(Run m) '(scm/BootEnd))])]
+                               (em/write-package! src "arbace/scmaot/mpsyntax" "mpsyntax" (imports-of ds) (head-of (digest root) o) ds)
+                               (println "managedc: psyntax's package")
+                               0))
+                 "bound" (let [[core src path] args defs (ctl/defs root)
+                               u (checked-file defs core) {:keys [r7rs exp-sign]} (attrs-of (first (filter #(= 'unit.scheme-dump (k/op-name %)) (:forms u))))
+                               [o & more] (unit-ops u)
+                               _ (when (or (nil? o) more) (refuse "a boundary's Scheme side is one unit.scheme, not " (count (unit-ops u))))
+                               ds (binding [*late* true em/*count* true] (doall (unit-decls defs o false)))
+                               _ (when (some #(contains? (ref-kinds %) "pl") [o]) (refuse "a boundary's Scheme side that names eval (psyntax)"))
+                               _ (when (mutant? "refuse-side") (refuse "the control refuse-side: the side refused as one that names eval is (doc/core/SPEC.md §36.24)"))
+                               ;; Main runs once (the review's F7): setup binds the machine's imports and locations in package variables
+                               ds (concat ds [(list 'go/var (tagged 'mainRan 'bool))
+                                              (list 'go/func 'Main "Main runs the side on machine m, the dump's reader flags set first; once: its setup binds machine m's\nprimitives and locations in package variables, so a second Main is refused by name.\n" [m-param]
+                                                    '(when mainRan (panic "managedc: a boundary's Scheme side runs once: Main called again (its setup holds the first machine's primitives)"))
+                                                    '(set! mainRan true)
+                                                    (list 'set! 'scm/R7RS (boolean r7rs)) (list 'set! 'scm/R7RSExpSign (boolean exp-sign)) '(Run m))])]
+                           (em/write-package! src path (last (str/split path #"/")) (imports-of ds)
+                                              (binding [em/*count* true] (head-of (digest root) o)) ds)
+                           (println "managedc: the boundary's Scheme side" path)
+                           0)
                  "gen" (do (spit (str root "/" tb/table-file) (tb/table-text (:rt target))) (println "wrote" tb/table-file) 0)
                  "refused" (let [defs (ctl/defs root)] (mc/refusals (first args) :scheme #(program-packages root defs (checked defs %) "p" "u" nil)))
                  "check" (let [rs (conj (tb/check root (:rt target))
@@ -302,7 +333,7 @@
                                               (println (str f "\t" r)) r)))]
                             (println (str "managedc census: " (count rs) " programs, " (count (filter #(str/starts-with? % "refused") rs)) " refused"))
                             0)
-                 (do (println "usage: arbace.kernel.managedc.scheme program ROOT CORE SRC PKG FILE LIB... | gen ROOT | check ROOT | census ROOT CORE... | refused ROOT FILE") 2)))
+                 (do (println "usage: arbace.kernel.managedc.scheme program ROOT CORE SRC PKG FILE LIB... | bound ROOT CORE SRC PATH | gen ROOT | check ROOT | census ROOT CORE... | refused ROOT FILE") 2)))
              (catch arbace.lang.ExceptionInfo e
                (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e))))]
     (shutdown-agents)

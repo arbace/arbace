@@ -19,6 +19,7 @@
 # turn different).
 
 . "$root/bin/lib/limit.bash"
+. "$root/bin/lib/core/named.bash" || return 1
 
 # go_importcfg: the importcfg of std's export files Go's test driver gives a program (bin/goi check's, $root/.tmp/goi-check/importcfg,
 # or GO_RUN_IMPORTCFG), when it exists; made by `go list -export std`, a build of std this script does not run
@@ -163,12 +164,18 @@ go_verdict() {
   else [ -s "$out" ] && echo "fail output without a golden .out" || echo pass; fi
 }
 
+# go_names ONLY: --only's IDs, a line each, split on blanks and never expanded as a pattern (judges-named-1223's review, F12: an
+# unquoted $only made a name with a glob's character the files it matched)
+go_names() {
+  local a; read -r -a a <<< "$1"; printf '%s\n' "${a[@]}"
+}
+
 # go_run_list W STEP FROM ONLY: W/list.tsv (ID DIR PF UNIT NS TMO ARGS) of the programs run, W/skip.tsv (ID CLASS REASON)
 go_run_list() {
   local w=$1 step=$2 from=$3 only=$4 forms id p f ns tmo args why
   forms=${GO_CORE_FORMS:-$root/.tmp/repr-go/forms/linux-test-full}
   [ -s "$forms.tsv" ] || { echo "core-kernel go --run: $forms.tsv missing (bin/repr-go read --full --corpus linux-test)" >&2; return 1; }
-  if [ -n "$only" ]; then printf '%s\n' $only
+  if [ -n "$only" ]; then go_names "$only"
   else awk -F'\t' '$1 == "ok" { sub(/\.go$/, "", $2); print $2 }' "$forms.tsv" | awk -v s="$step" -v f="$from" '(NR - 1) % s == f'; fi > "$w/ids"
   : > "$w/list.tsv"; : > "$w/skip.tsv"
   while read -r id; do
@@ -194,7 +201,8 @@ run_go_run() {
       --from) from=$2; shift 2 ;;
       --reps) reps=$2; shift 2 ;;
       --record) record=1; shift ;;
-      --only) shift; only="$*"; break ;;
+      # a list of no name (none, or blanks alone) is a usage error, never the whole corpus (judges-named-1223's review, F14)
+      --only) shift; only="$*"; [ -n "${only//[[:space:]]/}" ] || { echo "core-kernel go --run: --only names no program" >&2; return 2; }; break ;;
       *) echo "core-kernel go --run: [--step N] [--from K] [--reps R] [--record] [--only ID...]" >&2; return 2 ;;
     esac
   done
@@ -202,6 +210,9 @@ run_go_run() {
   w=$work/go-run; rm -rf "${w:?}"; mkdir -p "$w/run"
   . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
   go_run_list "$w" "$step" "$from" "$only" || return 1
+  # a named run fails each program it does not run, by its name: no forms, an action not run, a command (judges-named-1223,
+  # bin/lib/core/named.bash): the skipped rows are a whole run's classes, not a named one's verdicts
+  [ -z "$only" ] || named_unjudged "core-kernel go --run" <(go_names "$only") <(cut -f1 "$w/list.tsv") || { sed 's/^/   skipped /' "$w/skip.tsv"; return 1; }
   cut -f1-4 "$w/list.tsv" > "$w/lower.in"
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.go lower-list "$w/lower.in" "$w/units.raw") 2> "$w/lower.err" \
     || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$w/lower.err" >&2; return 1; }
@@ -290,11 +301,29 @@ go_sample_run() {
   echo "   ok   $nm: $(grep '^core ' "$w/core.out.log" | grep -vc '^core var ') functions on the evaluator$([ -n "$rf" ] && echo " and $(echo "$want" | wc -l) refused by name as $(basename "$rf") says")$(grep -q '^core var ' "$w/core.out.log" && echo " and $(grep -c '^core var ' "$w/core.out.log") package variables' initializers")$(grep -q ' var-init ' "$w/core.out.log" && echo " ($(grep -c ' var-init ' "$w/core.out.log") package variables' initializers goi's)"), the output equal to goi's (status 0): $(head -1 "$w/core.out" | cut -c1-60)"
 }
 
-# go_lower_one W NAME FORMS: NAME's unit lowered (arbace.kernel.go lower-list) into W/NAME.core
+# go_recorded W NAME RECORD: goi's output of the sample run (go_sample_run holds the evaluator's to it) is the answer Go's own
+# toolchain gave, kept beside the sample (bin/core-kernel go-diff sample writes it; doc/core/SPEC.md §28.13); every line of it, none more
+go_recorded() {
+  if [ ! -s "$3" ]; then echo "   FAIL $2: no recorded answer $3"; return 1
+  elif ! cmp -s "$1/$2/goi.out" "$3"; then
+    echo "   FAIL $2: goi's output is not Go's own, $(basename "$3")"; diff "$3" "$1/$2/goi.out" | head -5; return 1
+  fi
+  echo "   ok   $2: goi's output is Go's own, $(wc -l < "$3") lines"
+}
+
+# go_lower_one W NAME FORMS [NAME FORMS]...: each NAME's unit lowered into W/NAME.core, all by one arbace.kernel.go lower-list (whose
+# loading is most of a small unit's time)
 go_lower_one() {
-  printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$3/go/test/$2.ae" "$1/$2.core" > "$1/$2.lower.in"
-  (cd "$root" && arbace_tool -m arbace.kernel.go lower-list "$1/$2.lower.in" "$1/$2.raw") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) > /dev/null
-  [ -s "$1/$2.core" ] || { echo "   FAIL $2: not lowered: $(cut -f3- "$1/$2.raw" | head -c 200)"; return 1; }
+  local w=$1 l=$2 rc=0 names=(); shift; : > "$w/$l.lower.in"
+  while [ $# -gt 0 ]; do
+    names+=("$1"); rm -f "$w/$1.core"
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$2/go/test/$1.ae" "$w/$1.core" >> "$w/$l.lower.in"; shift 2
+  done
+  (cd "$root" && arbace_tool -m arbace.kernel.go lower-list "$w/$l.lower.in" "$w/$l.raw") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) > /dev/null
+  for l in "${names[@]}"; do
+    [ -s "$w/$l.core" ] || { echo "   FAIL $l: not lowered: $(awk -F'\t' -v n="$l" '$1 == n' "$w/${names[0]}.raw" | cut -f3- | head -c 200)"; rc=1; }
+  done
+  return $rc
 }
 
 # go_controls CW CONTROLS FORMS NS UNIT GOI_OUT: each control of CONTROLS over a sample's UNIT (its forms FORMS, namespace NS,
@@ -332,8 +361,9 @@ go_controls() {
         printf "%s%s%s", substr($0, 1, i - 1), r, substr($0, i + length(f)) }' "$cu" > "$cw/$nm/unit.core" \
         || { echo "   FAIL control $nm: its text is not in the unit: $find"; cfails=$((cfails + 1)); continue; }
     fi
-    # the limit 1 (limited's: 5 s of CPU, 20 s of wall time): a control that blocks forever ends there
-    r=$(go_one "$exe" "$cf" "$cns" "$cw/$nm/unit.core" "$cw/$nm/core.out" 1); cs=${r%% *}
+    # the limit 4 (limited's: 20 s of CPU, 80 s of wall time): a control that blocks forever ends there. Not 1: a control's run
+    # takes 9.3 s of CPU on the amd64 host at load 20 (llvm-red-1222), and one killed before its log fails as not on the evaluator
+    r=$(go_one "$exe" "$cf" "$cns" "$cw/$nm/unit.core" "$cw/$nm/core.out" 4); cs=${r%% *}
     if [ "$find" = - ]; then
       if grep -q '^core ' "$cw/$nm/core.out.log" 2>/dev/null; then echo "   FAIL control $nm: a function counted on the evaluator"; cfails=$((cfails + 1))
       else echo "   ok   control $nm: not on the evaluator, counted: $(grep '^goi ' "$cw/$nm/core.out.log" | head -1)"; fi
@@ -347,7 +377,7 @@ go_controls() {
     elif ! grep -q "^core $fn " "$cw/$nm/core.out.log" 2>/dev/null; then
       echo "   FAIL control $nm: the changed function $fn not on the evaluator: $(grep " $fn " "$cw/$nm/core.out.log" | head -1)"; cfails=$((cfails + 1))
     elif [ "$cs" = 0 ] && cmp -s "$cw/$nm/core.out" "$cg" \
-         && [ "$(go_channels "$exe" "$cf" "$cns" "$cw/$nm/unit.core" "$cw/$nm" 1)" = same ]; then
+         && [ "$(go_channels "$exe" "$cf" "$cns" "$cw/$nm/unit.core" "$cw/$nm" 4)" = same ]; then
       echo "   FAIL control $nm: the evaluator's run equals goi's, merged and on each channel"; cfails=$((cfails + 1))
     else echo "   ok   control $nm: differs as it must (status $cs): $( { diff "$cg" "$cw/$nm/core.out" | grep '^>' | head -1; } | cut -c1-90)"; fi
   done < "$cl"
@@ -388,8 +418,12 @@ run_go_run_sample() {
   go_sample_run "$w" go_more_sample "$mf" "$mns" "$w/go_more_sample.core" || fails=$((fails + 1))
   go_controls "$w/control-more" "$kd/go-more-controls.txt" "$mf" "$mns" "$w/go_more_sample.core" "$w/go_more_sample/goi.out" || fails=$((fails + $?))
   # the refusals' sample (SPEC §28.11): programs the evaluator must refuse by name, the run goi's for those functions
-  go_lower_one "$w" go_refuse_sample "$ff" || return 1
+  go_lower_one "$w" go_refuse_sample "$ff" go_diff_sample "$kd/go_diff_sample/forms" || return 1
   go_sample_run "$w" go_refuse_sample "$ff" "$fns" "$w/go_refuse_sample.core" "$kd/go_refuse_sample/refused.txt" || fails=$((fails + 1))
+  # random Go programs' faults, reduced (SPEC §28.13): the evaluator held to goi and goi to Go's own answer
+  go_sample_run "$w" go_diff_sample "$kd/go_diff_sample/forms" go.test.go_diff_sample "$w/go_diff_sample.core" || fails=$((fails + 1))
+  go_recorded "$w" go_diff_sample "$kd/go_diff_sample/go_diff_sample.out" || fails=$((fails + 1))
+  go_controls "$w/control-diff" "$kd/go-diff-controls.txt" "$kd/go_diff_sample/forms" go.test.go_diff_sample "$w/go_diff_sample.core" "$w/go_diff_sample/goi.out" || fails=$((fails + $?))
   # the speed (CR11-16 (a)): the speed program's unit lowered, then interleaved: the evaluator, goi, five times; the least of each
   go_lower_one "$w/speed" go_run_speed "$sp" || return 1
   load=$(cut -d' ' -f1-3 /proc/loadavg)
@@ -407,7 +441,7 @@ run_go_run_sample() {
     printf '   ok   speed: evaluator %.3f s, goi %.3f s (least of 5, interleaved), ratio %.2f; load %s\n' "$cbest" "$obest" "$(echo "$cbest / $obest" | bc -l)" "$load"
     [ "$(echo "$cbest > 3 * $obest" | bc)" = 1 ] && { echo "   FAIL speed: beyond CR11-16's factor 3"; fails=$((fails + 1)); }
   fi
-  echo "core.go run-sample: 6 programs, $(cat "$kd/go-run-controls.txt" "$kd/go-generic-controls.txt" "$kd/go-box-controls.txt" "$kd/go-more-controls.txt" | grep -vc '^;\|^$') controls; $fails failed"
+  echo "core.go run-sample: 7 programs, $(cat "$kd/go-run-controls.txt" "$kd/go-generic-controls.txt" "$kd/go-box-controls.txt" "$kd/go-more-controls.txt" "$kd/go-diff-controls.txt" | grep -vc '^;\|^$') controls; $fails failed"
   [ $fails = 0 ]
 }
 

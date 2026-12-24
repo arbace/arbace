@@ -2294,7 +2294,8 @@ protocol:
   initializer, a superclass and superinterfaces with trivial initialization) has no state and no
   function: the class is always initialized. Most classes are trivial (`Murmur3`, `Reduced`).
 - **Where `C_Init()` is called**: at the start of every static method of `C` and of every
-  allocation function `C_New_*` (the callee checks, so call sites need nothing); before a static
+  allocation function `C_New_*` (the callee checks, so call sites need nothing, but a `new` whose operands could tell that
+  `C` is initialized after them: §7.2); before a static
   field read or write of `C` from code outside `C` and its subclasses; in reflection's `Init`.
   Not in `C`'s own static methods' calls to each other, not in instance code of `C` or its
   subclasses for `C`'s statics (an instance exists, so initialization has begun; deviation V6),
@@ -2426,6 +2427,61 @@ The same rule orders a class initialization (§6.2) triggered by a static field 
 middle of an expression after the operands to its left, and an assignment's target before its
 right side (JLS 15.26: the array reference and index of `a[i] = f()` are evaluated before
 `f()`).
+
+**As corrected (branch j2g-order-1222, 2026-12-22).** The two rules above decided from the nodes alone, and four orders of
+Java's were lost, in silence. The fixtures `test/j2g/fixtures/java/FxOrder*.java` hold the family (243 steps, each a string in
+which every operand says its name, the answers java 26's); `bin/j2g-check order --controls` runs them, with each rule below
+taken back in a copy.
+
+- **The third rule: a simple node may write statements.** An operand that is one Go expression itself (§7.2, "simple") still
+  writes statements when *its* operands go to temporaries: in `f() + (a[0] + g())` the right operand reads `a[0]` into a
+  temporary, and that statement stood before the whole expression, so before `f()`; `a[i()] = a[0] + f()` is the same fault
+  (JLS 15.7.1, 15.26.1). `arbace.j2g.code/operands` now keeps each operand's statements apart, and an operand not yet in a
+  temporary, which has an effect or reads state (`hoist-late?`), goes to one as soon as a later operand wrote any statement; the
+  statements are then joined in the operands' order. The text of an expression without such an operand does not change.
+- **`new C(args)` initializes `C` first** (JLS 12.4.1, 15.9.4; javac's `new` comes before the arguments, and before an outer
+  instance): `C_Init()` is a statement before the operands where something could tell (`init-before-operands?`): `C`'s
+  initialization is neither trivial nor benign (§6.2) nor begun already, and an operand has an effect, may throw or reads
+  what an initializer could change (`silent?` says which do not). `C_New_` keeps its own guard, for every other caller. A static
+  call evaluates its arguments first and a static store its value (JLS 15.12.4, 15.26.1): these were right.
+- **The check for null is the last thing before the call** (JLS 15.12.4.4; §5.6 says so): where the Go call would check the
+  receiver first (`NN` of a pointer, the `Self_` of a private method's class interface), the check is made in the last
+  argument, `(.m r a ((inst jrt/NNAfter T) b r))`, which Go evaluates after the others, when the receiver is a pointer read twice the
+  same (`checked-last?`: an immutable local); an argument before it that throws where it stands goes to a temporary, since gc makes
+  the calls first (`ahead-of-check?`). NNAfter is one call among the arguments': gc makes them left to right, so an argument that is
+  a call stays before it, and NNAfter changes nothing that another reads; what an argument reads (a field, an element, a static) is in
+  a temporary when a later argument could change it, by the second rule as ever (`reads-state?`, `effects?`), whether the receiver is
+  null or not. The type of the last argument is written out, for a constant or `nil` has none of its own; arguments that are all
+  constants or locals leave the check on the receiver (`tells?`). Else the arguments that could tell go to temporaries. A temporary costs its function's frame a
+  place of its own (gc's stackalloc shares the places of values without a name only): with one for each argument of its twenty arities
+  `Compiler$CodeNodes.compile` had a frame of 7,360 bytes for 2,072, and a form at the reader's nesting bound overflowed Go's stack in
+  `eval` (go-smoke, `test/clojure/reader-nest.ae`). Not when the receiver is known not to be null (`never-null?`: `this`, a new object, a literal, a local that only
+  such a value is bound to, a builder's `append`), nor for arguments that can do nothing but throw a
+  `NullPointerException` themselves. The same for a field's store through a class interface: the value is evaluated before
+  `Self_` (JLS 15.26.1), and an assignment used as a value has its target evaluated before its value. The outer instance of a
+  `new` or of a superclass's constructor call was checked before the arguments already (JLS 15.9.4, 8.8.7.1): the analyzer
+  writes that check itself.
+- **An object's string** in a concatenation is made when its operand is evaluated (§7.5): when an operand after it goes to a
+  temporary, what is kept is the string, not the object.
+- **What a `finally` sees** when a `continue` leaves its `try`: §7.9.4.
+
+- **A null array's index** that can throw where it stands (an element, a division: `throws-in-place?`; gc makes the calls
+  first in any case) goes to a temporary, since the array's load would fail before it (JLS 15.10.4: `index-first?`).
+- **A temporary is not copied** into another (`own-temporary?`): what `hoist` made for an operand is the operand's temporary.
+- A class's initialization is benign (§6.2) only when that of the superinterfaces initialized with it, those that declare a default
+  method, is too (`m/superinterfaces-benign?`): neither a `new` nor a static method leaves out the guard else.
+
+*Known, left so* (`test/j2g/order-known.edn`): **an interface's receiver that is null**, when an argument throws without a call,
+`q.m(a[9])`. gc evaluates the argument first, unless it sees that `q` holds null or one class only and calls the method directly: it then
+checks `q` first, and the `NullPointerException` wins. Which receivers gc sees through depends on its inliner, so the cure would be a
+temporary for each such argument of every interface call, for the choice between two exceptions.
+
+*Not j2g's*, found by the same fixtures and cured in `arbace.repr.java.convert` (branch java-for-finally-1222, 2026-12-22), so at every
+level alike: the Java forms put the update of a `for` loop inside the `try` that a `continue` leaves, so before its `finally` (JLS
+14.14.1.3); now it stands after the body, `(label :for-body ...)`, whose break the `continue` is (doc/classes/SPEC.md, "Converter
+style"). They evaluated a compound assignment's array after an index that reassigns it (JLS 15.26.2); now a name the index can assign
+is read into a temporary first. Forms may still hold `(continue ARG ...)` inside a `try`: `FxOrderContinue.ae`, written as forms, keeps
+j2g's rule for them (§7.9.4).
 
 ### 7.3 Locals
 
@@ -2671,6 +2727,12 @@ The body and its handlers run in a function literal whose own `jrt.Catch` takes 
 escapes them; the `finally` code runs once, on every path, in the enclosing function; then the
 pending exception is rethrown or the pending transfer performed. A `return`, `break` or `throw`
 inside the `finally` code takes effect before and so discards the pending one, as in Java.
+
+A `recur` (a `continue` of a `for` loop) out of the `try` brings the loop's variables' next values. They are part of the pending
+transfer: when the `finally` code of a `try` it leaves reads one of the variables (`finally-reads?`), the values wait in temporaries
+declared beside the loop's variables and are assigned where the transfer is performed, after every `finally` (JLS 14.20.2; until
+2026-12-22 they were assigned at the jump, and `for (int i = 0; i < 3; i++) try { continue; } finally { print(i); }` printed
+the next iteration's `i`). Without such a read they are assigned at the jump: nothing can tell.
 `with-resources` arrives from the analyzer already desugared into `try`, `catch Throwable`,
 `addSuppressed` and `close` (javac's pattern), and `:normal-finally` (code run only on normal
 completion) is translated in the same position as `finally`, without the rethrow path.

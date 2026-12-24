@@ -8,7 +8,7 @@
 (in-ns 'go.arbace.goi)
 
 (go/file "method.go"
-  :imports [[fmt "fmt"] [reflect "reflect"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [unsafe "unsafe"]])
+  :imports [[fmt "fmt"] [reflect "reflect"] [strconv "strconv"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [unsafe "unsafe"]])
 
 ;; ---------------------------------------------------------------------------------------
 ;; Method sets
@@ -318,9 +318,19 @@ else error's Error and fmt.Stringer's String.\n"
 (go/type cdispatch "cdispatch is a call site's compiled method calls by dynamic type.\n"
   (struct ^R x ^string name ^{:tag (slice any)} args ^{:tag (slice int32)} rs ^{:tag sync/Map} nodes))
 
+;; a method of a nil interface: the call panics, its arguments evaluated (Go's spec, Calls: a call out of a nil function is after them)
+(go/func evalArgs "evalArgs evaluates argument nodes for what they do.\n" [^{:tag (* Frame)} fr ^{:tag (slice any)} args]
+  (range [_ a args]
+    (type-switch [n a]
+      (case [I] (n fr))
+      (case [F] (n fr))
+      (case [S] (n fr))
+      (case [R] (n fr)))))
+
 (go/method node "node is the call node for content v's dynamic type (made on first use).\n"
-  ^any [^{:tag (* cdispatch)} d ^any v]
+  ^any [^{:tag (* cdispatch)} d ^{:tag (* Frame)} fr ^any v]
   (when (== v nil)
+    (evalArgs fr (.-args d))
     (nilDeref))
   (let [rt (reflect/TypeOf v)
         (values n ok) (.Load (.-nodes d) rt)]
@@ -335,23 +345,23 @@ else error's Error and fmt.Stringer's String.\n"
 interpreted interface's: the table's method of its dynamic type), of one I result.\n"
   ^I [^R x ^string name ^{:tag (slice any)} args]
   (let [d (addr (lit cdispatch :x x :name name :args args))]
-    (fn ^int64 [^{:tag (* Frame)} fr] ((assert I (.node d (x fr))) fr))))
+    (fn ^int64 [^{:tag (* Frame)} fr] ((assert I (.node d fr (x fr))) fr))))
 
 (go/func CompiledDispatchF ^F [^R x ^string name ^{:tag (slice any)} args]
   (let [d (addr (lit cdispatch :x x :name name :args args))]
-    (fn ^float64 [^{:tag (* Frame)} fr] ((assert F (.node d (x fr))) fr))))
+    (fn ^float64 [^{:tag (* Frame)} fr] ((assert F (.node d fr (x fr))) fr))))
 
 (go/func CompiledDispatchS ^S [^R x ^string name ^{:tag (slice any)} args]
   (let [d (addr (lit cdispatch :x x :name name :args args))]
-    (fn ^string [^{:tag (* Frame)} fr] ((assert S (.node d (x fr))) fr))))
+    (fn ^string [^{:tag (* Frame)} fr] ((assert S (.node d fr (x fr))) fr))))
 
 (go/func CompiledDispatchR ^R [^R x ^string name ^{:tag (slice any)} args]
   (let [d (addr (lit cdispatch :x x :name name :args args))]
-    (fn ^any [^{:tag (* Frame)} fr] ((assert R (.node d (x fr))) fr))))
+    (fn ^any [^{:tag (* Frame)} fr] ((assert R (.node d fr (x fr))) fr))))
 
 (go/func CompiledDispatchT ^T [^R x ^string name ^{:tag (slice any)} args ^{:tag (slice int32)} rs]
   (let [d (addr (lit cdispatch :x x :name name :args args :rs rs))]
-    (fn [^{:tag (* Frame)} fr] ((assert T (.node d (x fr))) fr))))
+    (fn [^{:tag (* Frame)} fr] ((assert T (.node d fr (x fr))) fr))))
 
 (go/func ErrorCall "ErrorCall is x.Error() of a compiled value of type error.\n" ^S [^R x]
   (fn ^string [^{:tag (* Frame)} fr]
@@ -733,6 +743,8 @@ clauses tested in source order, brk its break code.\n"
       (switch (.-ChanDir t)
         (case [1] (return (+ "<-chan " (typeName (.-Elem t)))))
         (case [2] (return (+ "chan<- " (typeName (.-Elem t))))))
+      (when (and (== (.-GK (.-Elem t)) reflect/Chan) (== (.-Name (.-Elem t)) "") (== (.-ChanDir (.-Elem t)) 1))
+        (return (+ "chan (" (typeName (.-Elem t)) ")")))
       (return (+ "chan " (typeName (.-Elem t)))))
     (case [reflect/Func]
       (let [b (lit strings/Builder)]
@@ -761,7 +773,11 @@ clauses tested in source order, brk its break code.\n"
           (when (> i 0) (.WriteString (addr b) "; "))
           (if (.-Embedded f)
             (.WriteString (addr b) (typeName (.-T f)))
-            (.WriteString (addr b) (+ (.-Name f) " " (typeName (.-T f))))))
+            (.WriteString (addr b) (+ (.-Name f) " " (typeName (.-T f)))))
+          (when (!= (.-RT t) nil)
+            (let [tag (.-Tag (.Field (.-RT t) i))]
+              (when (!= tag "")
+                (.WriteString (addr b) (+ " " (strconv/Quote (conv string tag))))))))
         (.WriteString (addr b) " }")
         (return (.String (addr b))))))
   (when (.-Iface t)

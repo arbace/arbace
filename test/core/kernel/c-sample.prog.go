@@ -29,8 +29,8 @@ var WTs128 = crt.WType{N: 128, Signed: true}
 var WC0 = ci.MustWide(WTq80, "0x3ffe8000000000000000")
 
 var D0 = `(static 1 5 1 1 "[0 \"greeting\"]")
-(static 2 16 16 0 "[0 \"half\"]")
-(static 3 4 4 0 "[0 \"counter\"]")
+(static 2 4 4 0 "[0 \"counter\"]")
+(static 3 16 16 0 "[0 \"half\"]")
 (static 4 6 1 1)
 (data 4 0 "636f726500")
 (fn 0 "twice")
@@ -122,7 +122,7 @@ func cf1(t *ci.Thread, args []ci.Arg) ci.Arg {
 	M.Move(uint64(base+0), uint64(t4), 16)
 	w5 = WTs128.Norm(WTs128.Shl(crt.WFromInt64(WTs128, int64(int32(M.Load32(uint64(base+0+ci.K(1)*0))))), uint64(ci.K(70))))
 	M.StoreWide(uint64(base+32), WTs128, w5)
-	w6 = WTq80.Norm(WTq80.Mul(M.LoadWide(uint64(G[2]), WTq80), crt.WFromFloat64(WTq80, M.LoadF64(uint64(base+0+ci.K(1)*8)))))
+	w6 = WTq80.Norm(WTq80.Mul(M.LoadWide(uint64(G[3]), WTq80), crt.WFromFloat64(WTq80, M.LoadF64(uint64(base+0+ci.K(1)*8)))))
 	M.StoreWide(uint64(base+48), WTq80, w6)
 	i1 = 3
 	i4 = i1
@@ -166,13 +166,13 @@ G11:
 L16:
 	;
 	i12 = 1
-	i13 = G[3]
+	i13 = G[2]
 	t17 = int64(int32(int64(int32(int64(int32(M.Load32(uint64(i13)))) + i12))))
 	M.Store32(uint64(i13), uint32(t17))
 L17:
 	;
 	i14 = 2
-	i15 = G[3]
+	i15 = G[2]
 	t18 = int64(int32(int64(int32(int64(int32(M.Load32(uint64(i15)))) + i14))))
 	M.Store32(uint64(i15), uint32(t18))
 	goto G16
@@ -190,12 +190,12 @@ G16:
 	}
 	i16 = t20
 	i18 = i16
-	i19 = G[3]
+	i19 = G[2]
 	t21 = int64(int32(int64(int32(int64(int32(M.Load32(uint64(i19)))) + i18))))
 	M.Store32(uint64(i19), uint32(t21))
 L19:
 	;
-	t23 = int64(int32(int64(int32(int64(int32(int64(int32(int64(WTs128.Uint64(WTs128.Shr(M.LoadWide(uint64(base+32), WTs128), uint64(ci.K(70)))))))+ci.X87Fix("i32", WTq80, M.LoadWide(uint64(base+48), WTq80))))+int64(int32(M.Load32(uint64(G[3])))))) + ci.B(int64(int32(int64(int8(M.Load8(uint64(G[1]+ci.K(1)*1)))))) == 111)))
+	t23 = int64(int32(int64(int32(int64(int32(int64(int32(int64(WTs128.Uint64(WTs128.Shr(M.LoadWide(uint64(base+32), WTs128), uint64(ci.K(70)))))))+ci.X87Fix("i32", WTq80, M.LoadWide(uint64(base+48), WTq80))))+int64(int32(M.Load32(uint64(G[2])))))) + ci.B(int64(int32(int64(int8(M.Load8(uint64(G[1]+ci.K(1)*1)))))) == 111)))
 	t22 = int64(int32(ci.BitLoad(M, "u32", uint64(base+0+ci.K(1)*4), 0, 3, false)))
 	if t22 == 0 {
 		t22 = 1
@@ -251,7 +251,7 @@ Lret:
 	return ret
 }
 
-var CC3 = &ci.Code{FrameSize: 8, Variadic: true, Params: []ci.Param{ci.Param{K: 'i', Slot: 0}}}
+var CC3 = &ci.Code{FrameSize: 24, Variadic: true, Params: []ci.Param{ci.Param{K: 'i', Slot: 0}}}
 
 func cf3(t *ci.Thread, args []ci.Arg) ci.Arg {
 	fr, sp := ci.Enter(t, F[3], CC3, args)
@@ -265,31 +265,33 @@ func cf3(t *ci.Thread, args []ci.Arg) ci.Arg {
 	var i2 int64
 	var i3 int64
 	var i4 int64
-	var t4 int64
+	var t1 int64
+	var t5 int64
 	if len(args) > 0 {
 		i0 = args[0].I
 	}
-	M.Store64(uint64(base+0), uint64(vaa))
+	t1 = 755914244144
+	M.Store64(uint64(base+0), uint64(t1))
+	M.Store64(uint64(base+0+ci.K(8)*1), uint64(vaa))
 	i1 = 0
 	i2 = 0
 	if !(i2 < i0) {
-		goto G3
+		goto G4
 	}
-G1:
+G2:
 	;
-	t4 = ci.VaArgAt(M, base+0, 8)
-	i4 = int64(int32(M.Load32(uint64(t4))))
+	t5 = ci.VaArgAt(M, base+0+ci.K(8)*1, 8)
+	i4 = int64(int32(M.Load32(uint64(t5))))
 	i1 = int64(int32(i1 + i4))
 	i3 = i2
 	i2 = int64(int32(i3 + 1))
 	_ = i3
 	if !(i2 < i0) {
-		goto G3
+		goto G4
 	}
-	goto G1
-G3:
+	goto G2
+G4:
 	;
-	_ = int64(M.Load64(uint64(base + 0)))
 	ret = ci.Arg{K: 'i', I: i1}
 	goto Lret
 Lret:
@@ -320,9 +322,9 @@ func in1(fr *ci.Frame) ci.Ctl {
 	_ = base
 	_ = vaa
 	_ = ret
-	var w1 crt.Wide
-	w1 = WTq80.Norm(WC0)
-	M.StoreWide(uint64(G[2]), WTq80, w1)
+	var t1 int64
+	t1 = int64(int32(ci.K(7)))
+	M.Store32(uint64(G[2]), uint32(t1))
 	return ci.CNext
 }
 
@@ -335,9 +337,9 @@ func in2(fr *ci.Frame) ci.Ctl {
 	_ = base
 	_ = vaa
 	_ = ret
-	var t1 int64
-	t1 = int64(int32(ci.K(7)))
-	M.Store32(uint64(G[3]), uint32(t1))
+	var w1 crt.Wide
+	w1 = WTq80.Norm(WC0)
+	M.StoreWide(uint64(G[3]), WTq80, w1)
 	return ci.CNext
 }
 

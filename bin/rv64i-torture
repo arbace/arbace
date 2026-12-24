@@ -53,6 +53,7 @@ case ${1:-} in make) torture_oracle=--oracle ;; *) torture_oracle= ;; esac
 . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path $torture_oracle # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (the tree bin/repr-llvm llvm take extracts, else the host's when at the pin)
 . "$root/bin/lib/rv64i-torture/riscv-gcc-pin.bash"; riscv_pin_path $torture_oracle # the user, 2026-12-10: riscv-none-elf-gcc 16.2.0 at its pin (the tree bin/rv64i-torture gcc take extracts, else the host's when at the pin)
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"
 . "$root/bin/lib/rv64i-torture/test-flags"
 packs=${RV64I_TORTURE_PACKS:-$root/test/asm/rv64i/packs}
 recdir=$root/test/asm/rv64i
@@ -427,6 +428,16 @@ cmd_check() {
 }
 
 # the negative controls (test/asm/rv64i/controls-torture.txt): each must fail as it must, else this fails
+# rv_found NAME RC OUT PATTERN (fail-open-1222): a judge's control found only by its own verdict: status 1 and the judge's line
+# PATTERN in OUT; a throw of the host (stage 0's "Execution error", "Syntax error", "Full report at:") or another status is no
+# find (until then any non-zero status was "failed as it must", a throw included)
+rv_found() {
+  local name=$1 rc=$2 out=$3 pat=$4
+  if [ "$rc" = 0 ]; then echo "control $name: NOT failing" >&2; return 1; fi
+  if grep -qE 'Execution error|Syntax error|Full report at:' "$out"; then echo "control $name: the judge threw, no verdict: $(grep -m1 -E 'Execution error|Syntax error' "$out")" >&2; return 1; fi
+  if [ "$rc" != 1 ] || ! grep -qF -- "$pat" "$out"; then echo "control $name: status $rc without the judge's line \"$pat\": $(tail -2 "$out" | tr '\n' ' ')" >&2; return 1; fi
+  echo "control $name: failed as it must ($pat)"
+}
 cmd_controls() {
   local t=$work/controls bad=0 n rc name
   export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$main/target/seed/amd64/arbace}
@@ -454,20 +465,25 @@ cmd_controls() {
   if grep -q '^\["nolibc" :fail :undefined' "$t/link.rows"; then echo "control no-libc: failed as it must"; else echo "control no-libc: NOT failing: $(cat "$t/link.rows")" >&2; bad=1; fi
   # judge: a failure out of every class, and a record naming another program's ELF
   echo '["clang23-torture-O2/y" :fail :bogus "m"]' > "$t/j1.rows"
-  if arbace_tool -m arbace.asm.riscv64.torture judge "$t/j1.rows" "$recdir/torture-divergences.edn" /nonexistent part >/dev/null 2>&1; then echo "control unclassed: NOT failing" >&2; bad=1; else echo "control unclassed: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture judge "$t/j1.rows" "$recdir/torture-divergences.edn" /nonexistent part > "$t/j1.out" 2>&1
+  rv_found unclassed $? "$t/j1.out" 'unclassed failure: clang23-torture-O2/y :bogus' || bad=1
   echo '["clang23-torture-O2/x" :linked 100 "aaaa" 3]' > "$t/j2.rows"
   echo '{:programs [["clang23-torture-O2/x" :pass 100 "bbbb" 3]] :units {}}' > "$t/j2.rec"
-  if arbace_tool -m arbace.asm.riscv64.torture judge "$t/j2.rows" "$recdir/torture-divergences.edn" "$t/j2.rec" part >/dev/null 2>&1; then echo "control foreign-record: NOT failing" >&2; bad=1; else echo "control foreign-record: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture judge "$t/j2.rows" "$recdir/torture-divergences.edn" "$t/j2.rec" part > "$t/j2.out" 2>&1
+  rv_found foreign-record $? "$t/j2.out" 'differs from the record: clang23-torture-O2/x' || bad=1
   # the run level's judge: a program that passed in the record failing now, and a failure out of every class
   echo '["clang23-torture-O2/x" :fail :abort "exit 134"]' > "$t/r1.rows"
   echo '["clang23-torture-O2/x" :pass]' > "$t/r1.rec"
-  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r1.rows" "$recdir/torture-run-divergences.edn" "$t/r1.rec" "$root/test/c/ref-gcc15.edn" part >/dev/null 2>&1; then echo "control run-regression: NOT failing" >&2; bad=1; else echo "control run-regression: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r1.rows" "$recdir/torture-run-divergences.edn" "$t/r1.rec" "$root/test/c/ref-gcc15.edn" part > "$t/r1.out" 2>&1
+  rv_found run-regression $? "$t/r1.out" 'differs from the record: clang23-torture-O2/x' || bad=1
   echo '["clang23-torture-O2/x" :fail :bogus "exit 3"]' > "$t/r2.rows"
-  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r2.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none >/dev/null 2>&1; then echo "control run-unclassed: NOT failing" >&2; bad=1; else echo "control run-unclassed: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r2.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none > "$t/r2.out" 2>&1
+  rv_found run-unclassed $? "$t/r2.out" 'unclassed failure: clang23-torture-O2/x :bogus' || bad=1
   # the triage (RV7's torture triage): a triage row naming a class out of the classes file leaves its failure unclassed
   echo '["clang23-torture-O2/x" :fail :abort "exit 134"]' > "$t/r3.rows"
   echo '["clang23-torture-O2/x" 134 :bogus "a class no file names"]' > "$t/r3.triage"
-  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r3.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none "$t/r3.triage" >/dev/null 2>&1; then echo "control triage-unclassed: NOT failing" >&2; bad=1; else echo "control triage-unclassed: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r3.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none "$t/r3.triage" > "$t/r3.out" 2>&1
+  rv_found triage-unclassed $? "$t/r3.out" 'unclassed failure: clang23-torture-O2/x :bogus' || bad=1
   [ $bad = 0 ] || return 1
   # every control the file names is one of these
   for name in $(grep -v '^#' "$recdir/controls-torture.txt" | awk 'NF {print $1}'); do
@@ -505,11 +521,12 @@ cmd_run() {
   grep -v '^\[' "$rd/todo.tsv" > "$rd/jobs.tsv" || true
   # each program's /tmp a directory of the run's own (RV64I_TMPDIR, emu.MapTmp): tmpnam's and tmpfile's files never in the host's /tmp
   rm -rf "$rd/tmp"; mkdir -p "$rd/tmp"
-  export exe tmo rd
+  # budget_run (bin/lib/budget-run.bash): a timeout by timeout's own line, never a program's 124 (leftovers-1222 row 33)
+  export -f budget_run; export exe tmo rd
   xargs -P "$jobs" -d '\n' -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r id f <<< "{}"; t="$rd/tmp/$id"; mkdir -p "$t"; \
-      out=$(RV64I_TMPDIR="$t" timeout "$tmo" "$exe" run "$f" 2>&1 < /dev/null); rc=$?; \
+      budget_run rc "$tmo" - env RV64I_TMPDIR="$t" "$exe" run "$f" < /dev/null > "$t.out"; out=$(cat "$t.out"); rm -f "$t.out"; \
       if [ $rc = 0 ]; then printf "[\"%s\" :pass]\n" "$id"; else \
-        c=exit-nonzero; case $rc in 134) c=abort ;; 139) c=segv ;; 124) c=timeout ;; esac; \
+        c=exit-nonzero; case $rc in 134) c=abort ;; 139) c=segv ;; timeout) c=timeout; rc=124 ;; esac; \
         printf "%s" "$out" | grep -qiE "unimplemented|unsupported|illegal|not implemented" && c=emulator-refused; \
         m=$(printf "%s" "$out" | tail -1 | cut -c1-120 | sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g"); \
         printf "[\"%s\" :fail :%s \"exit %s%s\"]\n" "$id" "$c" "$rc" "${m:+: $m}"; fi' < "$rd/jobs.tsv" >> "$rows"
@@ -605,8 +622,9 @@ cmd_eval() {
           fc=$(tail -1 "$e.fc")
           gp=$(grep -cE '^DIFF [0-9a-f]+ [0-9a-f]+ \((auipc \(reg x 3\) \(pct pcrel_hi|addi \(reg x 3\) \(reg x 3\) \(pct pcrel_lo)' "$e.fc" || true)
           all=$(grep -c '^DIFF' "$e.fc" || true)
-          sa=$(timeout "$tmo" "$exe" run "$a" > "$e.aot.out" 2>&1 < /dev/null; echo $?)
-          se=$(timeout "$tmo" "$exe" run --forms "$e.forms" "$e.eval" > "$e.eval.out" 2>&1 < /dev/null; echo $?)
+          # (budget_run: a timeout is "timeout", never a status 124, which a program may end with; leftovers-1222 row 33's round)
+          budget_run sa "$tmo" - "$exe" run "$a" < /dev/null > "$e.aot.out"
+          budget_run se "$tmo" - "$exe" run --forms "$e.forms" "$e.eval" < /dev/null > "$e.eval.out"
           printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pn/$id" "$mode" "$fc" "$gp" "$((all - gp))" "$sa" "$se" "$(cmp -s "$e.aot.out" "$e.eval.out" && echo same || echo differ)" >> "$rows"
         done
       done < "$ew/$pn.programs"

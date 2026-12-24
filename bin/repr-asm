@@ -294,6 +294,14 @@
 #                                                    test/asm/decode-results-riscv64.edn, classes test/asm/divergences-decode-riscv64.edn,
 #                                                    the negative controls test/asm/controls-decode-riscv64.txt (WORK
 #                                                    .tmp/repr-asm/decode-riscv64, its unmet cases in WORK/{dis,enc}-fails.txt)
+#   bin/repr-asm --arch arm64 decode-check [--record]
+#                                                    CRS23 A3 (doc/core/SPEC.md §42): arbace.asm.arm64.decode, asm/arm64/table.edn's
+#                                                    encodings inverted, judged on its own table: a word of each encoding class
+#                                                    (test/asm/decode-classes-arm64.edn) decoded to its record and operands and
+#                                                    encoded back to the same word, every class with a word, and the negative
+#                                                    controls (a register, a width, an immediate, a fixed bit, a tie, a class
+#                                                    left out) each failing by name; --record writes the fixture again
+#   bin/repr-asm --arch arm64 decode HEX...          each 32-bit word (hexadecimal) decoded to its record and operands
 #   bin/repr-asm --arch riscv64 print-check [--record]
 #                                                    RVS107 (a) (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the print level"):
 #                                                    decode-check enc's cases (MC/RISCV's stated encodings with the text the run
@@ -768,6 +776,23 @@ members_present() {
 }
 
 # check_pins: every pinned tarball on this host with its pin's SHA-256 (AX10: the crops' pins, bin/gate --pins); no extraction
+# (judge-audit-1223) print_oracle_judged FILES SAME LINES: print-oracle compared something: files, printed lines, one file equal
+print_oracle_judged() { [ "$1" -gt 0 ] && [ "$2" -gt 0 ] && [ "$3" -gt 0 ] || { echo "FAIL repr-asm print-oracle: $1 files, $3 lines printed, $2 files equal: nothing compared, or no llvm-mc"; return 1; }; }
+# (fail-open-1222) relax_differs OUT: the relax judge's own line, N stated targets (N > 0) of which fewer are equal
+relax_differs() { awk '/ stated targets, [0-9]+ equal/ { for (i = 1; i <= NF; i++) if ($i == "stated" && $(i + 1) == "targets,") { n = $(i - 1); e = $(i + 2); break } } END { exit !(n > 0 && e < n) }' "$1"; }
+# objv_only_whole ONLY SELECTED: every name ONLY lists (# comments dropped) is a row of SELECTED (the corpus's names it took), and
+# SELECTED is not empty; objv_rows_whole SELECTED RESULTS: every selected name has its row mc-riscv-obj/NAME in the run's RESULTS
+objv_only_whole() {
+  local miss
+  miss=$(awk -F'\t' 'NR == FNR { k[$1] = 1; next } { sub(/[ \t]*#.*/, "") } $1 != "" && !($1 in k) { printf " %s", $1 }' "$2" "$1")
+  [ -z "$miss" ] || { echo "FAIL: repr-asm object-verdict: --only lists names the corpus does not hold:$miss" >&2; return 1; }
+  [ -s "$2" ] || { echo "FAIL: repr-asm object-verdict: --only $1 selects no file of the corpus" >&2; return 1; }
+}
+objv_rows_whole() {
+  local miss
+  miss=$(cut -f1 "$1" | while read -r n; do grep -qF "[\"${3:-mc-riscv-obj}/$n\" " "$2" 2>/dev/null || printf ' %s' "$n"; done)
+  [ -z "$miss" ] || { echo "FAIL: repr-asm object-verdict: selected, with no row in this run:$miss"; return 1; }
+}
 check_pins() {
   local id tar sum top want n=0
   edn '(doseq [[k p] (:pins c) :when (:sha256 p)] (println (name k) (:fetched-into p) (:sha256 p) (:top p)))' > "$asm_tmp/asm-pins.txt"
@@ -984,7 +1009,7 @@ rows() {
 
 case ${1:-} in
   decode|decode-check)
-    [ "$arch" = amd64 ] || [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is amd64's and riscv64's" >&2; exit 2; } ;;
+    [ "$arch" = amd64 ] || [ "$arch" = riscv64 ] || [ "$arch" = arm64 ] || { echo "repr-asm: $1 is amd64's, arm64's and riscv64's" >&2; exit 2; } ;;
   decode-cross)
     [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is riscv64's (--arch riscv64)" >&2; exit 2; } ;;
   print-oracle|link-oracle|decode-object|x86i|x86i-check|x86i-decode-check)
@@ -996,6 +1021,8 @@ case ${1:-} in
 esac
 # riscv64's decode-check is its own verb below (RV4)
 if [ "$arch" = riscv64 ] && [ "${1:-}" = decode-check ]; then shift; set -- decode-check-riscv64 "$@"; fi
+# arm64's decode-check and decode (CRS23 A3)
+if [ "$arch" = arm64 ] && [ "${1:-}" = decode-check ]; then shift; set -- decode-check-arm64 "$@"; fi
 case ${1:-} in
   read|print) v=$1; shift; arbace_tool -m arbace.repr.asm "$v" --arch "$arch" "$@" ;;
   rvgo)
@@ -1018,14 +1045,17 @@ rv32-relaxation rv32 +c INSTR
 rv64-relaxation rv64 +c INSTR
 RUNS
     # the negative control: the compressed run's stated targets against the layout without C (each must differ)
-    if arbace_tool -m arbace.repr.asm.riscv64.relax "$t/long-conditional-jump.s" rv64 "" CHECK-INST-C > "$asm_tmp/relax-control.txt"; then
+    # (fail-open-1222: by the judge's own line, N stated, fewer equal; a throw of the tool is no verdict)
+    if arbace_tool -m arbace.repr.asm.riscv64.relax "$t/long-conditional-jump.s" rv64 "" CHECK-INST-C > "$asm_tmp/relax-control.txt" 2>&1; then
       echo "FAIL: control _control/relax-no-c: same"; fails=$((fails + 1))
-    else echo "control _control/relax-no-c: fails as it must"; fi
+    elif relax_differs "$asm_tmp/relax-control.txt"; then echo "control _control/relax-no-c: fails as it must"
+    else echo "FAIL: control _control/relax-no-c: no verdict of the judge ($(tail -1 "$asm_tmp/relax-control.txt"))"; fails=$((fails + 1)); fi
     # the judges census's planted fault (doc/JUDGES-CENSUS.md): a file of no stated target must fail, not pass judging nothing
     : > "$asm_tmp/relax-empty.s"
-    if arbace_tool -m arbace.repr.asm.riscv64.relax "$asm_tmp/relax-empty.s" rv64 "" CHECK-INST > "$asm_tmp/relax-empty.txt"; then
+    if arbace_tool -m arbace.repr.asm.riscv64.relax "$asm_tmp/relax-empty.s" rv64 "" CHECK-INST > "$asm_tmp/relax-empty.txt" 2>&1; then
       echo "FAIL: control _control/relax-empty: passes"; fails=$((fails + 1))
-    else echo "control _control/relax-empty: fails as it must"; fi
+    elif grep -q ': 0 stated targets, 0 equal' "$asm_tmp/relax-empty.txt"; then echo "control _control/relax-empty: fails as it must"
+    else echo "FAIL: control _control/relax-empty: no verdict of the judge ($(tail -1 "$asm_tmp/relax-empty.txt"))"; fails=$((fails + 1)); fi
     [ $fails = 0 ] && echo "repr-asm relax-check: ok" ;;
   go-encode-check)
     shift; record=
@@ -1314,12 +1344,22 @@ WRAP
       works+=("$work")
     done
     fails=0
+    # fail-open-3-1222: a control a file of which its list lacks was left, said "not in this run", also when the file's corpus ran
+    # whole (a file gone or renamed: the control judged nothing, for good); now that fails, a corpus not run or a partial run
+    # (--only) leaves it
+    ran_whole() { [ -z "$only" ] || return 1; case " ${ids[*]} " in *" $1 "*) return 0 ;; esac; return 1; }
+    ctl_missing() { # CID SUBJ SP REF RP: status 1 (said) when a missing file's corpus ran whole, else the control left
+      if { [ -z "$3" ] && ran_whole "${2%%/*}"; } || { [ -z "$5" ] && ran_whole "${4%%/*}"; }; then
+        echo "FAIL: control $1: left, a file of a corpus run whole not in its list ($2 or $4)"; return 1
+      fi
+      echo "control $1: left (not in this run)"
+    }
     # the negative controls: a subject's statements judged against a reference's CHECK lines must not meet them all
     while read -r cid subj ref; do
       case $cid in ''|'#'*) continue ;; esac
       sp=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$lists/${subj%%/*}.list" 2>"$asm_tmp/asm-ctl.err" || true)
       rp=$(awk -F'\t' -v n="${ref#*/}" '$1 == n { print $2 }' "$lists/${ref%%/*}.list" 2>"$asm_tmp/asm-ctl.err" || true)
-      if [ -z "$sp" ] || [ -z "$rp" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      if [ -z "$sp" ] || [ -z "$rp" ]; then ctl_missing "$cid" "$subj" "$sp" "$ref" "$rp" || fails=$((fails + 1)); continue; fi
       v=$(arbace_tool -m arbace.asm.amd64.check control "$sp" "$rp" | tail -1)
       if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
     done < "$root/test/asm/controls-encode.txt"
@@ -1328,7 +1368,7 @@ WRAP
       case $cid in ''|'#'*) continue ;; esac
       sp=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$lists/${subj%%/*}.list" 2>"$asm_tmp/asm-ctl.err" || true)
       rp=$(awk -F'\t' -v n="${ref#*/}" '$1 == n { print $2 }' "$lists/${ref%%/*}.list" 2>"$asm_tmp/asm-ctl.err" || true)
-      if [ -z "$sp" ] || [ -z "$rp" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      if [ -z "$sp" ] || [ -z "$rp" ]; then ctl_missing "$cid" "$subj" "$sp" "$ref" "$rp" || fails=$((fails + 1)); continue; fi
       v=$(arbace_tool -m arbace.asm.amd64.check control-print "$sp" "$rp" ${hex:+"$hex"} | tail -1)
       if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
     done < "$root/test/asm/controls-print.txt"
@@ -1337,7 +1377,7 @@ WRAP
       case $cid in ''|'#'*) continue ;; esac
       sp=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$lists/${subj%%/*}.list" 2>"$asm_tmp/asm-ctl.err" || true)
       rp=$(awk -F'\t' -v n="${ref#*/}" '$1 == n { print $2 }' "$lists/${ref%%/*}.list" 2>"$asm_tmp/asm-ctl.err" || true)
-      if [ -z "$sp" ] || [ -z "$rp" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      if [ -z "$sp" ] || [ -z "$rp" ]; then ctl_missing "$cid" "$subj" "$sp" "$ref" "$rp" || fails=$((fails + 1)); continue; fi
       v=$(arbace_tool -m arbace.asm.amd64.check control-cross "$sp" "$rp" | tail -1)
       if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
     done < "$root/test/asm/controls-cross.txt"
@@ -1368,7 +1408,9 @@ WRAP
         [ "$k" -gt 0 ] && echo "repr-asm print-oracle: ${n##*/}: $k printed lines not llvm-mc's"
       fi
     done
-    echo "repr-asm print-oracle: $files files, $same with llvm-mc's very lines; $lines lines printed, $extra of them not llvm-mc's (diff $o/NAME.llvm $o/NAME.ours)" ;;
+    echo "repr-asm print-oracle: $files files, $same with llvm-mc's very lines; $lines lines printed, $extra of them not llvm-mc's (diff $o/NAME.llvm $o/NAME.ours)"
+    # (a missing llvm-mc, a printer that wrote nothing: no line of theirs compared)
+    print_oracle_judged "$files" "$same" "$lines" ;;
   object) shift; [ "$arch" = riscv64 ] || export REPR_ASM_TABLE=$root/asm/amd64/table.edn; arbace_tool -m $objns object "$@" ;;
   object-dump) shift; arbace_tool -m $objns dump "$@" ;;
   link)
@@ -1584,17 +1626,24 @@ WRAP
       # viewer's text Arbace's; rows test/asm/objverdict-results-riscv64.edn, classes divergences-objverdict-riscv64.edn,
       # controls controls-objverdict-riscv64.txt (a test's object held to another's lines); --only FILE: the listed names alone
       shift; record= only=
-      while [ $# -gt 0 ]; do case $1 in --record) record=1; shift ;; --only) only=$2; shift 2 ;; *) shift ;; esac; done
+      while [ $# -gt 0 ]; do case $1 in --record) record=1; shift ;; --only) only=${2:-}; [ -n "$only" ] || { echo "repr-asm object-verdict: --only names nothing" >&2; exit 2; }; shift 2 ;; *) shift ;; esac; done
       ensure
       d=$src/llvm-project-23.1.5.src/llvm/test/MC/RISCV vl=$lists/mc-riscv-obj.list
       mkdir -p "$lists"
       grep -rl -e 'filetype[= ]obj' -e 'filetype obj' --include='*.s' "$d" | LC_ALL=C sort \
         | awk -v d="$d/" '{ n = substr($0, length(d) + 1); sub(/\.s$/, "", n); gsub(/\//, "__", n); print n "\t" $0 }' > "$vl"
       echo "repr-asm: mc-riscv-obj: $(wc -l < "$vl") files"
-      if [ -n "$only" ]; then awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' "$only" "$vl" > "$asm_tmp/only.list"; vl=$asm_tmp/only.list; fi
+      if [ -n "$only" ]; then
+        . "$root/bin/lib/core/named.bash" || exit 2
+        awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' <(named_lines "$only") "$vl" > "$asm_tmp/only.list"; vl=$asm_tmp/only.list
+        # (fail-open-1222) a listed name the corpus lacks fails by name, and so does a selection of none (the filter dropped both unsaid)
+        objv_only_whole "$only" "$vl" || exit 1
+      fi
       work=$root/.tmp/repr-asm/objverdict-riscv64; rm -rf "$work"; mkdir -p "$work"
       GOMEMLIMIT=${REPR_ASM_OBJ_MEM:-1800MiB} arbace_tool -m arbace.asm.riscv64.objcheck check "$vl" mc-riscv-obj "$work"
       fails=0
+      # (fail-open-1222) under --only the judge is partial, judged on what it ran: every selected file must have its row
+      if [ -n "$only" ]; then objv_rows_whole "$vl" "$work/objverdict.edn" || fails=$((fails + 1)); fi
       while read -r cid subj ref; do
         case $cid in ''|'#'*) continue ;; esac
         sp=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$lists/mc-riscv-obj.list")
@@ -1625,11 +1674,15 @@ WRAP
       # rows test/asm/objverdict-results-amd64.edn (OBJVERDICT_RESULTS: another record, a scratch one), classes
       # test/asm/divergences-object.edn, controls test/asm/controls-objverdict.txt; --only FILE: the listed names alone
       shift; record= only=
-      while [ $# -gt 0 ]; do case $1 in --record) record=1; shift ;; --only) only=$2; shift 2 ;; *) shift ;; esac; done
+      while [ $# -gt 0 ]; do case $1 in --record) record=1; shift ;; --only) only=${2:-}; [ -n "$only" ] || { echo "repr-asm object-verdict: --only names nothing" >&2; exit 2; }; shift 2 ;; *) shift ;; esac; done
       export REPR_ASM_TABLE=$root/asm/amd64/table.edn
       obj_list mc-x86-objverdict
       vl=$lists/mc-x86-objverdict.list
-      if [ -n "$only" ]; then awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' "$only" "$vl" > "$asm_tmp/only.list"; vl=$asm_tmp/only.list; fi
+      if [ -n "$only" ]; then
+        . "$root/bin/lib/core/named.bash" || exit 2
+        awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' <(named_lines "$only") "$vl" > "$asm_tmp/only.list"; vl=$asm_tmp/only.list
+        objv_only_whole "$only" "$vl" || exit 1   # (judges-named-1223) as riscv64's: a listed name of no file fails by name
+      fi
       work=$root/.tmp/repr-asm/objverdict-amd64; rm -rf "$work"; mkdir -p "$work"
       arbace_tool -m arbace.asm.amd64.objcheck check "$vl" mc-x86-objverdict "$work"
       fails=0
@@ -1645,9 +1698,9 @@ WRAP
       done < "$root/test/asm/controls-objverdict.txt"
       if [ -n "$record" ] && [ $fails != 0 ]; then echo "repr-asm object-verdict: not recorded: $fails controls did not fail"; record=; fi
       [ -n "$only" ] && [ -n "$record" ] && { echo "repr-asm object-verdict: --only does not record"; record=; }
-      if [ -z "$only" ]; then
-        arbace_tool -m arbace.asm.amd64.objcheck judge "${OBJVERDICT_RESULTS:-$root/test/asm/objverdict-results-amd64.edn}" "$work" "$root/test/asm/divergences-object.edn" "${record:-}" || fails=$((fails + 1))
-      fi
+      # (judges-named-1223: --only was not judged at all, so a failing row passed) judged on what it ran, every selected file a row
+      if [ -n "$only" ]; then objv_rows_whole "$vl" "$work/objverdict.edn" mc-x86-objverdict || fails=$((fails + 1)); record=--partial; fi
+      arbace_tool -m arbace.asm.amd64.objcheck judge "${OBJVERDICT_RESULTS:-$root/test/asm/objverdict-results-amd64.edn}" "$work" "$root/test/asm/divergences-object.edn" "${record:-}" || fails=$((fails + 1))
       [ $fails = 0 ]; exit
     fi
     # AR4: MC/AArch64's object tests by their own CHECK lines (arbace.asm.arm64.objcheck; no LLVM tool): each object run's
@@ -1725,6 +1778,7 @@ WRAP
       arbace_tool -m arbace.asm.link compare "$work/$n" "$o/$n.ref"
     done < "$o/objects.tsv" ;;
   decode) shift
+    if [ "$arch" = arm64 ]; then arbace_tool -m arbace.asm.arm64.decode-check decode "$@"; exit; fi
     if [ "$arch" = riscv64 ]; then
       export REPR_ASM_TABLE=$root/asm/riscv64/table.edn; arbace_tool -m arbace.asm.riscv64.decode-check decode "$@"; exit
     fi
@@ -1747,7 +1801,7 @@ WRAP
     # assembler's (bin/repr-asm --arch riscv64 lld-objects DIR makes it with the host's llvm-mc, the oracle tier's)
     [ "$arch" = riscv64 ] || { echo "repr-asm: lld-check is riscv64's (--arch riscv64)" >&2; exit 2; }
     shift; record=; only=
-    while [ $# -gt 0 ]; do case $1 in --record) record=--record; shift ;; --only) only=$2; shift 2 ;; *) echo "repr-asm --arch riscv64 lld-check [--record] [--only NAME,...]" >&2; exit 2 ;; esac; done
+    while [ $# -gt 0 ]; do case $1 in --record) record=--record; shift ;; --only) only=${2:-}; [ -n "$only" ] || { echo "repr-asm lld-check: --only names nothing" >&2; exit 2; }; shift 2 ;; *) echo "repr-asm --arch riscv64 lld-check [--record] [--only NAME,...]" >&2; exit 2 ;; esac; done
     export REPR_ASM_TABLE=$root/asm/riscv64/table.edn
     lldd=$src/llvm-project-23.1.5.src/lld/test/ELF
     [ -f "$lldd/riscv-call.s" ] && [ -f "$lldd/Inputs/abs256.s" ] || ensure
@@ -1755,6 +1809,11 @@ WRAP
     lst=$lists/lld-riscv64.list; : > "$lst"
     for f in "$lldd"/riscv*; do printf '%s\t%s\tlld-riscv\n' "$(basename "$f")" "$f" >> "$lst"; done
     for f in "$root"/test/asm/lld-riscv64/*.s; do printf '%s\t%s\town\n' "$(basename "$f")" "$f" >> "$lst"; done
+    if [ -n "$only" ]; then
+      # (judges-named-1223) each NAME or CORPUS/NAME is a test of the list: one of none was dropped unsaid
+      . "$root/bin/lib/core/named.bash" || exit 2
+      named_held "repr-asm lld-check --only" <(printf '%s\n' "$only" | tr ',' '\n') <(awk -F'\t' '{ print $1; print $3 "/" $1 }' "$lst") || exit 1
+    fi
     if [ -n "$only" ]; then awk -F'\t' -v o=",$only," 'index(o, "," $1 ",") || index(o, "," $3 "/" $1 ",")' "$lst" > "$lst.only"; mv "$lst.only" "$lst"; fi
     dev=${REPR_ASM_LLD_OBJS:-}
     fails=0
@@ -1780,6 +1839,36 @@ WRAP
     lldd=$src/llvm-project-23.1.5.src/lld/test/ELF
     PATH=${REPR_ASM_LLVM_BIN:-${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}}:$PATH python3 -I "$root/test/asm/lld_objects.py" "$lldd" "$2"
     PATH=${REPR_ASM_LLVM_BIN:-${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}}:$PATH python3 -I "$root/test/asm/lld_objects.py" "$root/test/asm/lld-riscv64" "$2-own" ;;
+  decode-check-arm64)
+    # CRS23 A3 (doc/core/SPEC.md §42): the table's classes (arbace.asm.arm64.decode-check check), their words and a sample of
+    # the tools' host's own code (stage 0's: every STEP-th word, ARM64_DECODE_STEP, default 997) judged by a64i (words-check:
+    # Arbace's record printed and lowered by a64i against a64i's own decode of the word); WORK .tmp/repr-asm/decode-arm64
+    shift; fx=$root/test/asm/decode-classes-arm64.edn
+    case ${1:-} in
+      --record) arbace_tool -m arbace.asm.arm64.decode-check record "$fx"; exit ;;
+      '') ;;
+      *) echo "repr-asm --arch arm64 decode-check [--record]" >&2; exit 2 ;;
+    esac
+    work=$root/.tmp/repr-asm/decode-arm64; rm -rf "$work"; mkdir -p "$work"
+    . "$root/bin/lib/host.bash"
+    host=$(arbace_host_exe) || exit 1
+    st=0
+    arbace_tool -m arbace.asm.arm64.decode-check check "$fx" || st=1
+    a64i_ensure || { echo "repr-asm: a64i's light build failed" >&2; exit 1; }
+    arbace_tool -m arbace.asm.arm64.decode-check words "$fx" "$work/classes.tsv" || st=1
+    "$a64i_exe" words-check "$work/classes.tsv" > "$work/classes.out" || st=1
+    awk '!/^(NOFORM|words-check)/ && n++ < 20' "$work/classes.out"; tail -1 "$work/classes.out"
+    arbace_tool -m arbace.asm.arm64.decode-check corpus "$host" "$work/stage0.tsv" "${ARM64_DECODE_STEP:-997}" || st=1
+    "$a64i_exe" words-check "$work/stage0.tsv" > "$work/stage0.out" || st=1
+    awk '!/^(NOFORM|words-check)/ && n++ < 20' "$work/stage0.out"; tail -1 "$work/stage0.out"
+    # the judge's control: the sample's words, each one's form set against the next word's, must differ
+    awk -F'\t' 'NR>1 && p != "" && $3 !~ /^[~!?]/ && p !~ /^[~!?]/ && $3 != p && n++ < 200 {print $1 "\t" $2 "\t" p} {p=$3}' "$work/stage0.tsv" > "$work/control.tsv"
+    if "$a64i_exe" words-check "$work/control.tsv" > "$work/control.out"; then
+      echo "FAIL control a64i-shifted: each word against the next one's form, all equal: $(tail -1 "$work/control.out")"; st=1
+    else
+      echo "   ok   control a64i-shifted: each word against the next one's form: $(tail -1 "$work/control.out")"
+    fi
+    exit $st ;;
   decode-check-riscv64)
     # RV4 (doc/asm/RISCV64-SURVEY.md, "As built: RV4"): dis, MC/Disassembler/RISCV by its CHECK lines; enc, MC/RISCV's stated
     # encodings against the texts their runs state
@@ -1806,7 +1895,8 @@ WRAP
       [ -n "$lst" ] || continue
       a=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$lst"); b=$(awk -F'\t' -v n="${ref#*/}" '$1 == n { print $2 }' "$lst")
       [ "$kind" = mut ] && b=$ref
-      if [ -z "$a" ] || [ -z "$b" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      # fail-open-3-1222: the level ran (its list made whole: no --only here), so a file its list lacks fails the control
+      if [ -z "$a" ] || [ -z "$b" ]; then echo "FAIL: control $cid: left, a file not in the level's list ($subj or $ref)"; fails=$((fails + 1)); continue; fi
       v=$(arbace_tool -m arbace.asm.riscv64.decode-check control "$kind" "$a" "$b" | tail -1)
       if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
     done < "$root/test/asm/controls-decode-riscv64.txt"
@@ -1872,7 +1962,8 @@ WRAP
              a=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$ol"); b=$(awk -F'\t' -v n="${ref#*/}" '$1 == n { print $2 }' "$ol") ;;
         *) continue ;;
       esac
-      if [ -z "$a" ] || [ -z "$b" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      # fail-open-3-1222: the level ran (its list made whole: no --only here), so a file its list lacks fails the control
+      if [ -z "$a" ] || [ -z "$b" ]; then echo "FAIL: control $cid: left, a file not in the level's list ($subj or $ref)"; fails=$((fails + 1)); continue; fi
       v=$(arbace_tool -m arbace.asm.amd64.decode-check control "$kind" "$a" "$b" | tail -1)
       if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
     done < "$root/test/asm/controls-decode.txt"
@@ -1884,7 +1975,7 @@ WRAP
     case ${2:-} in
       light) [ -n "${A64I_EXE:-}" ] || light_force a64i "$a64i_dir" "$a64i_exe" a64i_light "${a64i_srcs[@]}" ;;
       table-check) a64i_table_check ;;
-      run|decode-text|forms-check|trace|claimed) v=$2; shift 2; a64i_ensure; rm -rf "$asm_tmp"; exec "$a64i_exe" "$v" "$@" ;;
+      run|decode-text|forms-check|words-check|trace|claimed) v=$2; shift 2; a64i_ensure; rm -rf "$asm_tmp"; exec "$a64i_exe" "$v" "$@" ;;
       synth) shift 2; [ $# -ge 1 ] || { echo "repr-asm --arch arm64 a64i synth DIR [--record]" >&2; exit 2; }
         # AR6, ARS42 (b): a64i's synthetic programs (test/asm/a64i/gen.ae, seeded, self-checking against its model), written into
         # DIR, their digests held to test/asm/a64i/synth-digests.edn; --record first assembles and links them (arbace.asm.link) and
@@ -1956,7 +2047,9 @@ WRAP
         # the negative controls (test/asm/controls-a64i-go.txt: ID SUBJECT REFERENCE [INJECT]; queue 291, ARS86 (a)): SUBJECT's run judged by
         # REFERENCE's want.txt must fail; one whose subject did not run here is not judged; with INJECT (queue 309) SUBJECT run again under
         # A64I_INJECT=INJECT (a64i's injected fault, cpu.go's Inject) is the run judged
-        while read -r id subj ref inj; do
+        # a control's stated outcome (fail-open-2-1222, the sweep's item 4): STATUS taken by OUTCOME's `timeout` (124) or `exit:N`, joined by `|`
+        control_outcome() { local o; for o in ${2//|/ }; do case $o in timeout) [ "$1" = 124 ] && return 0 ;; exit:[0-9]*) [ "$1" = "${o#exit:}" ] && return 0 ;; esac; done; return 1; }
+        while read -r id subj ref inj out; do
           case $id in ''|'#'*) continue ;; esac
           case $ran in *" ${subj%%/*} "*) ;; *) continue ;; esac # a subject this run did not run is not judged
           case $subj in
@@ -1973,11 +2066,14 @@ WRAP
           [ -f "$gw/$subj/a64i.out" ] && [ -f "$root/test/asm/a64i-go/$ref/want.txt" ] || continue
           so=$gw/$subj/a64i.out
           if [ -n "$inj" ]; then
-            so=$gw/$subj/a64i.inject.out
-            (cd "$gw/$subj" && A64I_INJECT=$inj timeout 120 "$a64i_exe" run "./$subj" > a64i.inject.out 2> a64i.inject.err) || true
+            so=$gw/$subj/a64i.inject.out ist=0
+            (cd "$gw/$subj" && A64I_INJECT=$inj timeout 120 "$a64i_exe" run "./$subj" > a64i.inject.out 2> a64i.inject.err) || ist=$?
+            if ! control_outcome "$ist" "${out:-}"; then
+              echo "FAIL: control $id: $subj's run under $inj ended with status $ist, not its stated outcome ${out:-(none stated)}"; bad=1; continue
+            fi
           fi
           if cmp -s "$so" "$root/test/asm/a64i-go/$ref/want.txt"; then echo "FAIL: control $id: $subj's run${inj:+ under $inj} passes as $ref"; bad=1
-          else echo "control $id: fails as it must ($subj's run${inj:+ under $inj} judged by $ref's output)"; fi
+          else echo "control $id: fails as it must ($subj's run${inj:+ under $inj} judged by $ref's output${inj:+, status $ist as stated: $out})"; fi
         done < "$root/test/asm/controls-a64i-go.txt"
         # RV9+'s safety rule (test/asm/rv64i-go/check.bash's, for arm64): procs's guard mode executes a path; an x86-64 executable of
         # this host, a #! script and a file of no format must each be ENOEXEC, never run (the script's marker stays absent); its
@@ -2074,7 +2170,7 @@ WRAP
         sed -n 's/^#[[:space:]]*lockstep:[[:space:]]*\([a-z-]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/a64i.list")" | sed -n 1p > "$work/$n.lockstep"
         (cd "$work" && A64I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$a64i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
       fi
-      while read -r cid kind subj ref; do
+      while read -r cid kind subj ref _; do
         case $cid in ''|'#'*) continue ;; esac
         [ "$subj" = "$n" ] || continue
         tag=${ref/:/-}
@@ -2201,7 +2297,7 @@ WRAP
         lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" | sed -n 1p)
         (cd "$work" && X86I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$x86i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
       fi
-      while read -r cid kind subj ref; do
+      while read -r cid kind subj ref _; do
         case $cid in ''|'#'*) continue ;; esac
         [ "$subj" = "$n" ] || continue
         case $kind in

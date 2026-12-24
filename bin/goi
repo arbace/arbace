@@ -30,6 +30,8 @@
 #        bin/goi table-configs
 #                      the generator's --config arguments as table gives them, one a line (bin/oi
 #                      table-check's, doc/ocaml/OCAML-SURVEY.md, OC170)
+#   bin/goi init-order              go/arbace's :init-order lists hold the names of the packages' initialized
+#                                 variables, by the forms alone, with a control (goi-check runs it)
 #   bin/goi annotations [--record] [--jobs N] [CORPUS...]
 #                                 the annotation check (§11.4): every package of the corpora
 #                                 type-checked by goi's checker, without running anything: zero
@@ -50,6 +52,8 @@
 #                                 read --reader native --forms --out DIR); --reference DIR: the
 #                                 counts compared with another run's reports in DIR (the same
 #                                 corpora's conversions by the helper)
+#                                 corpus arbace, by hand only and unrecorded (amd64 less clib, js, py and pyctypes peaked 7.5 GB): go/arbace's own packages
+#                                 in linux/amd64 and linux/arm64
 #   bin/goi test [--gc] [--regen]
 #                                 the checker's tests (test/goi/check_test.ae): the invalid forms of
 #                                 test/goi/errors/ (each ; ERROR comment the checker's message at its
@@ -265,6 +269,26 @@ linux_forms() {
     touch "$dir/.done"
   fi
   echo "$dir"
+}
+
+# annotations_forms CORPUS: .tmp/repr-go/forms/CORPUS, bin/repr-go read --corpus's, for goi annotations. fail-open-3-1222: they
+# were reused whenever the directory existed: forms of another reader or Go, or a failed read's part (its directory made
+# first), judged goi's annotations, and a std read's failure was dropped. Now reused only under their key (the corpus, Go's
+# VERSION, repr/go's reader and its script: FORMS.goi-key, written after a read that passed) and when no write since
+# (the directory not newer than the key); else read again, a failure fatal
+annotations_forms_key() {
+  { echo "$1"; cat "$goroot/VERSION"
+    (cd "$root" && find arbace/repr/go.ae arbace/repr/go bin/repr-go bin/lib/repr-go tools/godump -type f | LC_ALL=C sort | xargs sha256sum); } \
+    | sha256sum | cut -c1-16
+}
+annotations_forms() {
+  local c=$1 f=$root/.tmp/repr-go/forms/$1 k
+  k=$(annotations_forms_key "$c")
+  if [ -d "$f" ] && [ -f "$f.goi-key" ] && [ "$(cat "$f.goi-key")" = "$k" ] && ! [ "$f" -nt "$f.goi-key" ]; then return 0; fi
+  rm -f "$f.goi-key"
+  "${GOI_REPR_GO:-$root/bin/repr-go}" read --corpus "$c" > "$root/.tmp/goi-$c-read.log" 2>&1 ||
+    { echo "bin/goi: bin/repr-go read --corpus $c failed (.tmp/goi-$c-read.log)" >&2; return 1; }
+  echo "$k" > "$f.goi-key"
 }
 
 # table_go_forms: the forms of the list's packages that are go/'s (arbace and arbace/*): each package's file
@@ -1433,6 +1457,16 @@ missing_rows() {
                   { print "   missing: " $2 " (recorded " $3 "): not in this run'"'"'s list (no forms?)" }'
 }
 
+# essential_held LIST RESULTS REF-PASS (fail-open-2-1222): each program of LIST (the essential run's) recorded :pass (a line of
+# REF-PASS) and passing in RESULTS (PROGRAM, RESULT, REASON); the others as regression lines, `   regression: ID: WHY`
+essential_held() {
+  awk -F'\t' -v rp="$3" -v res="$2" '
+    BEGIN { while ((getline l < rp) > 0) p[l] = 1
+            while ((getline l < res) > 0) { split(l, f, "\t"); r[f[1]] = f[2] " " f[3] } }
+    $1 == "" { next }
+    !($1 in p) { print "   regression: " $1 ": essential, not recorded :pass (its result " (($1 in r) ? r[$1] : "none") ")"; next }' "$1"
+}
+
 # apply_known KNOWN RESULTS: RESULTS (PROGRAM, RESULT, REASON) with the known differences KNOWN
 # (PROGRAM, REASON) applied: a listed program that does not pass is known, with the listed reason;
 # but a reason that names a kind of result takes only that kind (report 002, finding 4: any result was
@@ -1477,7 +1511,7 @@ run_program_list() {
 # the reference test/goi/check-linux-amd64.edn (a program passing there and not now fails the
 # check; --record writes it) and the known differences test/goi/check-known.edn
 check() {
-  local record="" jobs=16 only="" essential="" listf="" ref=$root/test/goi/check-linux-amd64.edn known=$root/test/goi/check-known.edn
+  local record="" jobs=16 only="" essential="" listf="" unknown="" ref=$root/test/goi/check-linux-amd64.edn known=$root/test/goi/check-known.edn
   aot=""
   while [ $# -gt 0 ]; do
     case $1 in
@@ -1560,6 +1594,10 @@ check() {
   # GT8.7: --list FILE, the ids (blank and # lines ignored), whole lines, as a selection like --only
   if [ -n "$listf" ]; then
     grep -v '^[[:space:]]*\(#\|$\)' "$listf" > "$cwork/list-ids.txt" || true
+    # fail-open-3-1222: an id in neither this run's programs nor the reference (a program gone or renamed, a typo) was dropped
+    # unsaid (missing_rows names only the reference's); each is an `unknown:` line, failing as a missing one
+    unknown=$(grep -vxF -f "$list" "$cwork/list-ids.txt" | while IFS= read -r x; do
+                [ -f "$ref" ] && grep -qF " [\"$x\" :" "$ref" || echo "   unknown: $x (in neither this run's programs nor $(basename "$ref"))"; done)
     grep -Fx -f "$cwork/list-ids.txt" "$list" > "$list.only" || true; mv "$list.only" "$list"
     listf=$cwork/list-ids.txt
   fi
@@ -1701,6 +1739,7 @@ check() {
   # (its forms gone: the list takes the programs repr/go converted); neither recorded over
   local missing
   missing=$(missing_rows "$list" "$cwork/results.tsv" "$( [ -n "$record$essential" ] || [ ! -f "$ref" ] || echo "$ref")" "$only" "$listf")
+  [ -z "${unknown:-}" ] || missing=$(printf '%s\n%s' "$missing" "$unknown" | sed '/^$/d')
   [ -z "$missing" ] || echo "$missing"
   if [ -n "$record" ] && [ -n "$missing" ]; then echo "   not recorded: programs without a result" >&2; return 1; fi
   if [ -n "$record" ]; then
@@ -1727,11 +1766,18 @@ check() {
   sed -n 's/^ *\["\([^"]*\)" :pass.*/\1/p' "$ref" > "$cwork/ref-pass.txt"
   regress=$(awk -F'\t' 'NR==FNR { p[$1] = 1; next }
                         ($1 in p) && $2 != "pass" { print "   regression: " $1 ": " $2 " " $3 }' "$cwork/ref-pass.txt" "$cwork/results.tsv")
+  # fail-open-2-1222 (the sweep's item 1): the essential subset (--essential, goi's) holds each listed program to :pass, recorded
+  # and run; until now one the reference records known, skip or fail passed the essential gate with any result (only the whole
+  # check's divergences, ess-np, held it; the AOT level's goi.divergences --aot holds essential-aot.txt)
+  if [ -n "$essential" ] && [ -z "$aot" ]; then
+    local ess; ess=$(essential_held "$list" "$cwork/results.tsv" "$cwork/ref-pass.txt")
+    [ -z "$ess" ] || regress=$(printf '%s\n%s' "$regress" "$ess" | sed '/^$/d')
+  fi
   # GT8.7: one line `   failing: ID` for each program the regression and missing lines name (a list run's
   # caller reads them: sed -nE 's/^   failing: (.+)$/\1/p'; the divergences' --partial adds its own)
   failing() {
     { printf '%s\n' "$regress" | sed -nE 's/^   regression: ([^ :]+): .*/\1/p'
-      printf '%s\n' "$missing" | sed -nE 's/^   (no result|missing): ([^ :]+) \(.*/\2/p'; } | sed '/^$/d;s/^/   failing: /'
+      printf '%s\n' "$missing" | sed -nE 's/^   (no result|missing|unknown): ([^ :]+) \(.*/\2/p'; } | sed '/^$/d;s/^/   failing: /'
   }
   if [ -n "$regress" ] || [ -n "$missing" ]; then
     [ -z "$regress" ] || echo "$regress"
@@ -1874,6 +1920,11 @@ check_nethttp() {
   local list=$nwork/programs.txt
   if [ -n "$only" ]; then echo "$names" | grep -E "$only" > "$list" || true; else echo "$names" > "$list"; fi
   [ -s "$list" ] || { echo "bin/goi check --corpus nethttp: no program matches $only" >&2; return 1; }
+  # --list's names are names: each of none fails (judges-named-1223)
+  if [ -n "$listf" ]; then
+    . "$root/bin/lib/core/named.bash" || return 2
+    named_unjudged "goi check --corpus nethttp" "$listf" "$list" || return 1
+  fi
   # the gc level: the whole module built once, each program run alone
   echo "== goi check --corpus nethttp: gc builds $(echo "$names" | wc -l) programs" >&2
   rm -rf "$nwork/gcbin"; mkdir -p "$nwork/gcbin"
@@ -2078,6 +2129,7 @@ case $cmd in
         tamago/*) printf -- '--config\n%s\n' "$c=$root/tamago/goroot,$root/tamago/goroot/arch/${c#tamago/}" ;;
       esac
     done ;;
+  init-order) arbace_tool -m arbace.go.check init-order ;;
   annotations)
     corpora=() forms="" skip=""
     for a in "$@"; do
@@ -2085,17 +2137,27 @@ case $cmd in
       case $a in --forms) forms=1; skip=1 ;; --work|--reference|--jobs) skip=1 ;; --*|[0-9]*) ;; *) corpora+=("$a") ;; esac
     done
     [ ${#corpora[@]} -gt 0 ] || corpora=(tamago-amd64 tamago-arm64 linux-amd64 linux-test linux-dirtest)
+    # the corpus arbace (go/arbace's own packages, their imports from the checkout): std converted for linux/amd64 and
+    # linux/arm64, goi table's cache (linux_forms)
+    std=()
+    case " ${corpora[*]} " in
+      *" arbace "*)
+        exe=$(host_exe) || exit 1
+        for a in amd64 arm64; do
+          d=$(linux_forms "$a" "$exe") || exit 1
+          std+=(--std "$a=$d")
+        done ;;
+    esac
     [ -n "$forms" ] || for c in "${corpora[@]}"; do
       case $c in
         linux-*)
-          [ -d "$root/.tmp/repr-go/forms/$c" ] || "$root/bin/repr-go" read --corpus "$c" > "$root/.tmp/goi-$c-read.log" 2>&1 ||
-            { echo "bin/goi: bin/repr-go read --corpus $c failed (.tmp/goi-$c-read.log)" >&2; exit 1; }
+          annotations_forms "$c" || exit 1
           # the directory tests and the programs import std: its forms too
-          [ "$c" = linux-amd64 ] || [ -d "$root/.tmp/repr-go/forms/linux-amd64" ] ||
-            "$root/bin/repr-go" read --corpus linux-amd64 > "$root/.tmp/goi-linux-amd64-read.log" 2>&1 ;;
+          [ "$c" = linux-amd64 ] || annotations_forms linux-amd64 || exit 1 ;;
       esac
     done
-    arbace_tool -m arbace.go.check annotations "$@" ;;
+    # without a corpus named, arbace.go.check's own list is the same as this one's
+    arbace_tool -m arbace.go.check annotations "$@" ${std[@]+"${std[@]}"} ;;
   test)
     gc="" regen=""
     for a in "$@"; do

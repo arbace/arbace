@@ -1,0 +1,321 @@
+;; coreflat: the unit's operations read straight from its text (doc/core/BACKEND-PILOT.md §35.9): an operation as the kernel prints it,
+;; (op [%A] NAME [%B ...] :regions [...] :attrs {...} :type (fn [...] [...]) :id N), made an Op as its words are met, without the lists,
+;; vectors and maps the reader (read.ae) would make of it first. A form written in any other way is the reader's and ToOp's, and so is
+;; every error: op takes nothing they refuse, and gives what they give.
+(in-ns 'go.arbace.coreflat) (go/file "ops.go" :doc "coreflat: the unit's operations read straight from its text (doc/core/BACKEND-PILOT.md §35.9).\n" :imports [
+    [fmt "fmt"]
+    [reflect "reflect"]
+    [slices "slices"]
+    [strings "strings"]
+    [coreread "arbace/coreread"]])
+
+(go/type Attr "Attr is an attribute: its key and its value.\n" (struct
+    ^{:tag string} K
+    ^{:tag any} V))
+
+(go/method attr "attr is the attribute k, and whether the operation has it.\n" [^{:tag (* Op)} o ^string k] :results [any bool]
+  (range [i _ (.-Attrs o)]
+    (when (== (.-K (aget (.-Attrs o) i)) k)
+      (return (.-V (aget (.-Attrs o) i)) true)))
+  (return nil false))
+
+(go/method val "val is the attribute k, nil when the operation has none.\n" ^any [^{:tag (* Op)} o ^string k]
+  (let [(values v _) (.attr o k)]
+    (return v)))
+
+(go/method set "set gives the attribute k the value v, the last one given.\n" [^{:tag (* Op)} o ^string k ^any v]
+  (range [i _ (.-Attrs o)]
+    (when (== (.-K (aget (.-Attrs o) i)) k)
+      (set! (.-V (aget (.-Attrs o) i)) v)
+      (return)))
+  (set! (.-Attrs o) (append (.-Attrs o) (lit Attr :K k :V v))))
+
+(go/type opType "opType is a type's classes: its operands' in order, its result's.\n" (struct
+    ^{:tag string} ops
+    ^{:tag string} cls))
+
+(go/type opReader "opReader reads a text's operations: the types it has met by their text, and the room the next ones are cut from.\n" (struct
+    ^{:tag coreread/Cursor} r
+    ^{:tag (map string opType)} types
+    ^{:tag (slice Op)} ops
+    ^{:tag (slice string)} names
+    ^{:tag (slice Attr)} attrs
+    ^{:tag (slice (* Op))} stack))
+
+(go/func newOpReader ^{:tag (* opReader)} [^string s]
+  (return (addr (lit opReader :r (coreread/NewCursor "coreflat" s) :types (lit (map string opType))))))
+
+(go/method next "next is the next form as an operation: op's, else the reader's and ToOp's. end: there is none.\n" [^{:tag (* opReader)} q] :results [^{:tag (* Op)} o ^bool end ^error err]
+  (let [r (addr (.-r q))]
+    (.Skip r)
+    (when (>= (.-I r) (len (.-S r)))
+      (return nil true nil))
+    (let [at (.-I r)]
+      (when [(values o ok) (.op q)] ok
+        (return o false nil))
+      ;; the operations an unfinished one had taken
+      (set! (.-stack q) nil)
+      (set! (.-I r) at)
+      (let [(values x err) (.Form r)]
+        (when (!= err nil)
+          (return nil false err))
+        (return (ToOp x) false nil)))))
+
+(go/method values "values takes a vector of values' names.\n" [^{:tag (* opReader)} q] :results [(slice string) bool]
+  (when (not (.Open (addr (.-r q)) \[))
+    (return nil false))
+  (when (< (- (cap (.-names q)) (len (.-names q))) 16)
+    (set! (.-names q) (make (slice string) 0 1024)))
+  (let [at (len (.-names q))]
+    (while (not (.Open (addr (.-r q)) \]))
+      (let [w (.Word (addr (.-r q)))]
+        (when (or (< (len w) 2) (!= (aget w 0) \%))
+          (return nil false))
+        (set! (.-names q) (append (.-names q) w))))
+    (return (subslice (.-names q) at (len (.-names q)) (len (.-names q))) true)))
+
+(go/method op "op takes the next form when it is an operation as the kernel prints one.\n" [^{:tag (* opReader)} q] :results [(* Op) bool]
+  (let [r (addr (.-r q))]
+    (when (or (not (.Open r \()) (!= (.Word r) "op"))
+      (return nil false))
+    (when (== (len (.-ops q)) (cap (.-ops q)))
+      (set! (.-ops q) (make (slice Op) 0 64)))
+    (set! (.-ops q) (append (.-ops q) (lit Op)))
+    (let [o (addr (aget (.-ops q) (- (len (.-ops q)) 1)))
+          ^bool ok false]
+      (set! (values (.-Res o) ok) (.values q))
+      (when (not ok)
+        (return nil false))
+      (set! (.-Name o) (.Word r))
+      ;; a symbol: no number, no keyword, not nil, true or false
+      (when (or (< (strings/IndexByte (.-Name o) \.) 1) (< (aget (.-Name o) 0) \a) (> (aget (.-Name o) 0) \z))
+        (return nil false))
+      (set! (values (.-Args o) ok) (.values q))
+      (return o (and ok (.keys q o))))))
+
+(go/method keys "keys takes an operation's keys and their values, to its end.\n" ^bool [^{:tag (* opReader)} q ^{:tag (* Op)} o]
+  (let [r (addr (.-r q))
+        ok true]
+    (while (and ok (not (.Open r \))))
+      (let [k (.Word r)]
+        (switch k
+          (case [":regions"]
+            (set! ok (.regions q o)))
+          (case [":attrs"]
+            (set! ok (.attrsOf q o)))
+          (case [":type"]
+            (set! ok (.typeOf q o)))
+          (case [":id"]
+            (let [n (.Word r)]
+              (set! ok (and (> (len n) 0) (< (len n) 19)))
+              (for [i 0] (< i (len n)) (inc! i)
+                (when (or (< (aget n i) \0) (> (aget n i) \9))
+                  (set! ok false)))))
+          (default
+            (when (or (< (len k) 2) (!= (aget k 0) \:))
+              (return false))
+            (set! (values _ ok) (.Value r))))))
+    (return ok)))
+
+(go/method attrsOf ^bool [^{:tag (* opReader)} q ^{:tag (* Op)} o]
+  (let [r (addr (.-r q))]
+    (when (or (not (.Open r \{)) (!= (len (.-Attrs o)) 0))
+      (return false))
+    (when (< (- (cap (.-attrs q)) (len (.-attrs q))) 16)
+      (set! (.-attrs q) (make (slice Attr) 0 512)))
+    (let [at (len (.-attrs q))]
+      (while (not (.Open r \}))
+        (let [w (.Word r)]
+          (when (or (< (len w) 2) (!= (aget w 0) \:))
+            (return false))
+          (let [(values v ok) (.Value r)]
+            (when (not ok)
+              (return false))
+            ;; a key given twice is ToOp's
+            (range [i _ (subslice (.-attrs q) at)]
+              (when (and (== (.-K (aget (.-attrs q) (+ at i))) (subslice w 1)) (!= Mutate "read-twice"))
+                (return false)))
+            (set! (.-attrs q) (append (.-attrs q) (lit Attr :K (subslice w 1) :V v))))))
+      (set! (.-Attrs o) (subslice (.-attrs q) at (len (.-attrs q)) (len (.-attrs q))))
+      (return true))))
+
+(go/method regions ^bool [^{:tag (* opReader)} q ^{:tag (* Op)} o]
+  (let [r (addr (.-r q))]
+    (when (not (.Open r \[))
+      (return false))
+    (while (not (.Open r \]))
+      (when (or (not (.Open r \()) (!= (.Word r) "region"))
+        (return false))
+      (let [^Region g (zero Region)]
+        (while (not (.Open r \)))
+          (let [(values b ok) (.block q)]
+            (when (not ok)
+              (return false))
+            (set! g (append g b))))
+        (set! (.-Regions o) (append (.-Regions o) g))))
+    (return true)))
+
+(go/method block "block takes a region's block: its operations.\n" [^{:tag (* opReader)} q] :results [(slice (* Op)) bool]
+  (let [r (addr (.-r q))
+        at (len (.-stack q))]
+    (when (or (not (.Open r \()) (!= (.Word r) "block"))
+      (return nil false))
+    ;; its name and its arguments, then its keys (:id, :from)
+    (for [i 0] (< i 2) (inc! i)
+      (when [(values _ ok) (.Value r)] (not ok)
+        (return nil false)))
+    (while true
+      (.Skip r)
+      (when (>= (.-I r) (len (.-S r)))
+        (return nil false))
+      (when (or (== (aget (.-S r) (.-I r)) \() (== (aget (.-S r) (.-I r)) \)))
+        (break))
+      (for [i 0] (< i 2) (inc! i)
+        (when [(values _ ok) (.Value r)] (not ok)
+          (return nil false))))
+    (while (not (.Open r \)))
+      (let [(values o ok) (.op q)]
+        (when (not ok)
+          (return nil false))
+        (set! (.-stack q) (append (.-stack q) o))))
+    (let [out (make (slice (* Op)) (- (len (.-stack q)) at))]
+      (copy out (subslice (.-stack q) at))
+      (clear (subslice (.-stack q) at))
+      (set! (.-stack q) (subslice (.-stack q) 0 at))
+      (return out true))))
+
+(go/method typeOf "typeOf takes a type: its classes, asked once of each text of a type.\n" ^bool [^{:tag (* opReader)} q ^{:tag (* Op)} o]
+  (let [r (addr (.-r q))]
+    (.Skip r)
+    (when (or (!= (.-Ops o) "") (!= (.-Cls o) ""))
+      (return false))
+    (let [at (.-I r)
+          end (formEnd (.-S r) at)]
+      (when (< end 0)
+        (return false))
+      (let [w (subslice (.-S r) at end)]
+        (when (== Mutate "read-type")
+          (set! w (subslice w 0 4)))
+        (let [(values t ok) (aget (.-types q) w)]
+          (when (not ok)
+            (let [(values x read) (.Value r)]
+              (when (or (not read) (!= (.-I r) end))
+                (return false))
+              (set! (values (.-ops t) (.-cls t)) (classes x))
+              (aset (.-types q) w t)))
+          (set! (.-I r) end)
+          (set! (values (.-Ops o) (.-Cls o)) (values (.-ops t) (.-cls t)))
+          (return true))))))
+
+(go/func formEnd "formEnd is the end of the list at i, -1 when it is none, is not closed or holds a comment.\n" ^int [^string s ^int i]
+  (when (or (>= i (len s)) (!= (aget s i) \())
+    (return -1))
+  (let [depth 0]
+    (while (< i (len s))
+      (switch (aget s i)
+        (case [\( \[ \{]
+          (inc! depth))
+        (case [\) \] \}]
+          (dec! depth)
+          (when (== depth 0)
+            (return (+ i 1))))
+        (case [\;]
+          (return -1))
+        (case [\"]
+          (inc! i)
+          (while (and (< i (len s)) (!= (aget s i) \"))
+            (when (== (aget s i) \\)
+              (inc! i))
+            (inc! i))))
+      (inc! i)))
+  (return -1))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the check (tools/flatrun --read-check): an operation read straight is the one the reader and ToOp give
+
+(go/func ReadCheck "ReadCheck reads each form of text both ways, and edits copies of it, each changed one way at a place its number gives: an operation op\ntakes is the reader's and ToOp's, ended where theirs ends. It gives how many forms there are, how many op took as they stand and how\nmany of the edited ones, or the first that differs.\n" [^string text ^int edits] :results [^int n ^int own ^int edited ^error err]
+  (let [cur (coreread/NewCursor "coreflat" text)
+        r (addr cur)
+        seed (conv uint64 88172645463325252)
+        rnd (fn ^int [^int n]
+              (set! seed (bit-xor seed (<< seed 13)))
+              (set! seed (bit-xor seed (>> seed 7)))
+              (set! seed (bit-xor seed (<< seed 17)))
+              (return (conv int (% seed (conv uint64 n)))))]
+    (while true
+      (.Skip r)
+      (when (>= (.-I r) (len text))
+        (return))
+      (let [at (.-I r)]
+        (when [(values _ e) (.Form r)] (!= e nil)
+          (return n own edited e))
+        (let [form (subslice text at (.-I r))
+              (values took e) (ReadBoth form)]
+          (when (!= e nil)
+            (return n own edited e))
+          (inc! n)
+          (when took
+            (inc! own))
+          (for [k 0] (< k edits) (inc! k)
+            (let [a (rnd (len form))
+                  b (min (len form) (+ a (rnd 40)))
+                  c (rnd (len form))
+                  x form]
+              (switch (rnd 3)
+                ;; a byte another, a piece of it gone, a piece of it once more
+                (case [0]
+                  (let [set " ()[]{}\";:,.%-0aN"
+                        j (rnd (len set))]
+                    (set! x (+ (subslice form 0 a) (subslice set j (+ j 1)) (subslice form (+ a 1))))))
+                (case [1]
+                  (set! x (+ (subslice form 0 a) (subslice form b))))
+                (default
+                  (set! x (+ (subslice form 0 c) (subslice form a b) (subslice form c)))))
+              (let [(values took e) (ReadBoth x)]
+                (when (!= e nil)
+                  (return n own edited e))
+                (when took
+                  (inc! edited))))))))
+    (return)))
+
+(go/func ReadBoth "ReadBoth asks that op, when it takes the form at the start of text, gives what the reader and ToOp give, and when it refuses it, that they\ndo, ToOp for the same reason; took: it took it.\n" [^string text] :results [^bool took ^error err]
+  (let [q (newOpReader text)
+        cur (coreread/NewCursor "coreflat" text)
+        r (addr cur)
+        ^{:tag (* Op)} o nil
+        ^{:tag (* Op)} w nil
+        refused (fn ^string [^{:tag (func [])} f]
+                  (let [why ""]
+                    ((fn []
+                       (defer ((fn []
+                                 (when [p (recover)] (!= p nil)
+                                   (set! why (fmt/Sprint p))))))
+                       (f)))
+                    (return why)))
+        no (refused (fn [] (set! (values o took) (.op q))))]
+    (when (and (not took) (== no ""))
+      (return false nil))
+    (.Skip r)
+    (let [(values x e) (.Form r)]
+      (when (!= e nil)
+        (when took
+          (set! err (fmt/Errorf "a form the reader refuses was taken (%v): %q" e text)))
+        (return took err))
+      (when [why (refused (fn [] (set! w (ToOp x))))] (!= why no)
+        (return took (fmt/Errorf "ToOp refuses it %q, op %q: %q" why no text)))
+      (when (and took (or (!= (.-I r) (.-I (.-r q))) (not (sameOp o w))))
+        (return true (fmt/Errorf "not the operation the reader gives: %q" text)))
+      (return took nil))))
+
+(go/func sameOp ^bool [^{:tag (* Op)} a ^{:tag (* Op)} b]
+  (when (or (!= (.-Name a) (.-Name b)) (!= (.-Ops a) (.-Ops b)) (!= (.-Cls a) (.-Cls b)) (not (slices/Equal (.-Res a) (.-Res b)))
+            (not (slices/Equal (.-Args a) (.-Args b))) (!= (len (.-Attrs a)) (len (.-Attrs b))) (!= (len (.-Regions a)) (len (.-Regions b))))
+    (return false))
+  (range [i _ (.-Attrs a)]
+    (when (not (reflect/DeepEqual (aget (.-Attrs a) i) (aget (.-Attrs b) i)))
+      (return false)))
+  (range [i _ (.-Regions a)]
+    (when (not (slices/EqualFunc (aget (.-Regions a) i) (aget (.-Regions b) i)
+                                 (fn ^bool [^{:tag (slice (* Op))} x ^{:tag (slice (* Op))} y] (return (slices/EqualFunc x y sameOp)))))
+      (return false)))
+  (return true))

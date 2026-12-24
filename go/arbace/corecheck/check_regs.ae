@@ -1,0 +1,174 @@
+;; corecheck: the native image's check of registers across Go and across native calls, both ISAs (doc/core/BACKEND-PILOT.md §32.9).
+;; Where Go enters the code (the body, a step's or a yield's resume) and where a native call comes back, no register but the context's
+;; holds a value of the function: one that some way on from there reads before it is written is a fault (a slot's register not loaded
+;; again). It reads each instruction's registers from the decoder's text (amd64) or the checked form (arm64). A register stored too
+;; late, or never, is not seen: only the runs show that.
+;; The leaf register (r12, x27) is the arena's top wherever Go or a call leaves it, and a variable in a loop without calls: what it holds
+;; is followed forward from those places (lostLeaf).
+(in-ns 'go.arbace.corecheck) (go/file "check_regs.go" :imports [
+    [fmt "fmt"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [x86i "arbace/x86i"]])
+
+(go/type regSets "regSets are an instruction's registers, a bit each: the general ones 0 to 31, the float ones 32 to 63.\n" (struct
+    ^{:tag uint64} use
+    ^{:tag uint64} def
+    ^{:tag int :doc "leaf is what the instruction does with the leaf register, leafValue to leafArena.\n"} leaf))
+
+(go/const leafValue 1)
+(go/const leafBase 2)
+(go/const leafWrite 4)
+(go/const leafArena 8)
+
+(go/func lostLeaf "lostLeaf looks for a read of the leaf register (r12, x27) that takes the arena's top for a variable: the instruction, -1 when there is\nnone. Forward from every place Go or a native call enters (at, starts), it holds the arena's top (1) until a write makes it a\nvariable's (2), and again once the top is loaded. A read as a value where it may be the top is a fault, and so is any read where it may\nbe either; a read as an address (leafBase) alone does not say which it means, since the arena's records are written through it.\n" ^int [^{:tag (slice regSets)} rs ^{:tag (slice int)} next ^{:tag (slice int)} to ^{:tag (map int uint64)} at ^{:tag (slice int)} starts]
+  (let [holds (make (slice int) (len rs))
+        again true]
+    (range [i _ at]
+      (when (and (>= i 0) (< i (len rs)))
+        (aset holds i 1)))
+    (range [_ i starts]
+      (when (and (>= i 0) (< i (len rs)))
+        (aset holds i 1)))
+    (while again
+      (set! again false)
+      (range [i r rs]
+        (let [out (aget holds i)]
+          (when (== out 0)
+            (continue))
+          (when (!= (bit-and (.-leaf r) leafWrite) 0)
+            (set! out 2))
+          (when (!= (bit-and (.-leaf r) leafArena) 0)
+            (set! out 1))
+          (range [_ j (lit (array 2 int) (aget next i) (aget to i))]
+            (when (and (>= j 0) (< j (len rs)) (!= (bit-or (aget holds j) out) (aget holds j)))
+              (aset holds j (bit-or (aget holds j) out))
+              (set! again true))))))
+    (range [i r rs]
+      (when (or (and (!= (bit-and (.-leaf r) leafValue) 0) (!= (bit-and (aget holds i) 1) 0))
+                (and (!= (bit-and (.-leaf r) leafBase) 0) (== (aget holds i) 3)))
+        (return i)))
+    (return -1)))
+
+(go/func lostReg "lostReg looks for a register read, on some way from one of the places at, before it is written: the place and the register's bit,\n-1 when there is none. next and to are each instruction's ways on, the next one and\na branch's target (-1 none; a native call's return address is none: it is a place of its own); results are the registers a place may\nhave set (a native call's).\n" [^{:tag (slice regSets)} rs ^{:tag (slice int)} next ^{:tag (slice int)} to ^{:tag (map int uint64)} at] :results [int int]
+  (let [live (make (slice uint64) (len rs))
+        again true]
+    (while again
+      (set! again false)
+      (for [i (- (len rs) 1)] (>= i 0) (dec! i)
+        (let [^uint64 out 0]
+          (range [_ j (lit (array 2 int) (aget next i) (aget to i))]
+            (when (>= j 0)
+              (set! out (bit-or out (aget live j)))))
+          (let [in (bit-or (.-use (aget rs i)) (bit-and out (bit-xor (.-def (aget rs i)) (conv uint64 0xffffffffffffffff))))]
+            (when (!= in (aget live i))
+              (aset live i in)
+              (set! again true))))))
+    (for [i 0] (< i (len rs)) (inc! i)
+      (let [(values results ok) (aget at i)]
+        (when ok
+          (let [lost (bit-and (aget live i) (bit-xor results (conv uint64 0xffffffffffffffff)))]
+            (when (!= lost 0)
+              (for [b 0] (< b 64) (inc! b)
+                (when (!= (bit-and lost (<< (conv uint64 1) (conv uint b))) 0)
+                  (return i b))))))))
+    (return -1 -1)))
+
+(go/func regName ^string [^int b ^string x ^string d]
+  (when (>= b 32)
+    (return (fmt/Sprintf "%s%d" d (- b 32))))
+  (return (fmt/Sprintf "%s%d" x b)))
+
+(go/func regX86 "regX86 is the bit of a register of the decoder's text that the allocator or the templates may hold a value in: r8 to r11, r15, rdi (as\n7) and the xmm ones but xmm15 (Go's zero at every entry, which no template writes); 0 for any other operand (rax, rcx and rdx are written by instructions that do not name them, rbx, rsi,\nr12 and r13 are the prologue's).\n" ^uint64 [^string o]
+  (when (strings/HasPrefix o "XMM")
+    (let [(values n err) (strconv/Atoi (subslice o 3))]
+      (when (and (== err nil) (< n 15))
+        (return (<< (conv uint64 1) (conv uint (+ 32 n)))))
+      (return 0)))
+  (switch o
+    (case ["RDI" "EDI" "DI" "DIL"] (return (<< (conv uint64 1) 7))))
+  (when (strings/HasPrefix o "R")
+    (let [(values n err) (strconv/Atoi (strings/TrimRight (subslice o 1) "DWB"))]
+      (when (and (== err nil) (or (and (>= n 8) (<= n 11)) (== n 15)))
+        (return (<< (conv uint64 1) (conv uint n))))))
+  (return 0))
+
+(go/func regsX86 "regsX86 is an instruction's registers. The text names the result first and again among the operands when it is read too.\n" ^regSets [^{:tag (* x86i/Inst)} d]
+  (let [^regSets s (zero regSets)
+        mi (.-MI d)
+        n (.-Name d)
+        result true]
+    (when (== (len mi) 0)
+      (return s))
+    (switch n
+      (case ["DIV64r" "IDIV64r" "MUL64r" "JMP64r"] (set! result false)))
+    (when (or (strings/HasPrefix n "CMP") (strings/HasPrefix n "TEST") (strings/HasPrefix n "UCOMIS") (strings/HasPrefix n "BT64"))
+      (set! result false))
+    ;; memory first: a store
+    (when (and (>= (len mi) 5) (!= (aget mi 1) "") (<= (aget mi 1) "8") (>= (aget mi 1) "1") (== (len (aget mi 1)) 1))
+      (set! result false))
+    (range [i o mi]
+      ;; the leaf register: a memory operand's base alone (its scale, no index) is an address
+      (when (strings/HasPrefix o "R12")
+        (cond
+          (and result (== i 0)) (set! (.-leaf s) (bit-or (.-leaf s) leafWrite))
+          (and (< (+ i 4) (len mi)) (== (aget mi (+ i 1)) "1") (== (aget mi (+ i 2)) "")) (set! (.-leaf s) (bit-or (.-leaf s) leafBase))
+          :else (set! (.-leaf s) (bit-or (.-leaf s) leafValue))))
+      (let [b (regX86 o)]
+        (cond
+          (== b 0) (continue)
+          (and result (== i 0)) (set! (.-def s) b)
+          ;; the old upper half of an xmm register, which no template reads
+          (and (== i 1) (strings/HasPrefix n "CVT") (strings/HasSuffix n "_Int")) (continue)
+          :else (set! (.-use s) (bit-or (.-use s) b)))))
+    ;; a register cleared by itself reads nothing
+    (when (and (strings/HasPrefix n "XOR") (== (len mi) 3) (== (aget mi 1) (aget mi 2)))
+      (set! (.-use s) 0)
+      (set! (.-leaf s) (bit-and (.-leaf s) leafWrite)))
+    (when (== (.Text d) "MOV64rm R12 RBX 1 - 160 -") ; the context's word 20
+      (set! (.-leaf s) leafArena))
+    (return s)))
+
+(go/func a64Writes "a64Writes is how many of a form's first register operands h's instruction writes, the others read, and whether it reads\nthem too (movk and bfi keep the bits they do not write): regsA64's and a64Defs's one rule.\n" [^string h] :results [int bool]
+  (switch h
+    (case ["cmp" "cmn" "tst" "fcmp" "str" "strb" "strh" "stp" "stlr" "stlrb" "stlrh" "cbz" "cbnz" "tbz" "tbnz" "br" "ret"] (return 0 false))
+    (case ["ldp"] (return 2 false))
+    (case ["movk" "bfi"] (return 1 true)))
+  (return 1 false))
+
+(go/func regsA64 "regsA64 is a form's registers but x0 (an exit's code), x5 to x7, x12 to x14 and x19 up (the prologue's) and x16, x17.\n" ^regSets [^string form]
+  (let [^regSets s (zero regSets)
+        f (strings/Fields form)
+        h (strings/Trim (aget f 0) "()")
+        (values results both) (a64Writes h)]
+    (let [k 0]
+      (for [i 1] (< i (len f)) (inc! i)
+        (when (!= (aget f (- i 1)) "(reg")
+          (continue))
+        (inc! k)
+        (let [o (strings/TrimRight (aget f i) ")")
+              (values n err) (strconv/Atoi (subslice o 1))
+              ^uint64 b 0]
+          (when (!= err nil)
+            (continue))
+          ;; the leaf register: an address's base, or what an add adds to (a record's address)
+          (when (and (== n 27) (or (== (aget o 0) \x) (== (aget o 0) \w)))
+            (when (<= k results)
+              (set! (.-leaf s) (bit-or (.-leaf s) leafWrite)))
+            (when (or (> k results) both)
+              (if (or (and (>= i 2) (== (aget f (- i 2)) "(mem") (< (+ i 1) (len f)) (== (aget f (+ i 1)) "(imm")) (and (== h "add") (== k 2)))
+                (set! (.-leaf s) (bit-or (.-leaf s) leafBase))
+                (set! (.-leaf s) (bit-or (.-leaf s) leafValue)))))
+          (switch (aget o 0)
+            (case [\x \w]
+              (when (or (and (>= n 1) (<= n 4)) (and (>= n 8) (<= n 11)) (== n 15))
+                (set! b (<< (conv uint64 1) (conv uint n)))))
+            (case [\d \s \q \v \h \b]
+              (set! b (<< (conv uint64 1) (conv uint (+ 32 n))))))
+          (when (<= k results)
+            (set! (.-def s) (bit-or (.-def s) b)))
+          (when (or (> k results) both)
+            (set! (.-use s) (bit-or (.-use s) b))))))
+    (when (== form "(ldr (reg x27) (mem (reg x19) (imm 160)))") ; the context's word 20
+      (set! (.-leaf s) leafArena))
+    (return s)))

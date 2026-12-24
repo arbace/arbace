@@ -10,6 +10,8 @@
 #   managed-compile ocaml ...                 OCaml's programs: bin/lib/core/managed-ocaml
 #   managed-compile haskell ...               Haskell's programs: bin/lib/core/managed-haskell
 #   managed-compile python ...                Python's: bin/lib/core/managed-python
+#   managed-compile js ...                    JavaScript's: bin/lib/core/managed-js
+#   managed-compile wasm ...                  Wasm's units (gc's managed side): bin/lib/core/managed-wasm
 #   managed-compile gen | check | census UNIT.core...                     the evaluator's table; what is refused, not built
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -27,16 +29,20 @@ mc_aot_module() {
   mkdir -p "$light_dir"; exec 8> "$light_dir/si.lock"; flock 8
 }
 
-# mc_module: arbace/coremanaged's Go in the module, by the digest of its forms; the module itself is bin/si aot-module's
+# mc_module: arbace/coremanaged's Go in the module, with the core's reader it imports (arbace/coreread), each by the digest of its
+# forms; the module itself is bin/si aot-module's
 mc_module() {
   [ -f "$aot_mod/go.mod" ] && [ -d "$aot_mod/scmaot/psyntax" ] \
     || { echo "managed-compile: no module $aot_mod: bin/si aot-module made none" >&2; exit 2; }
-  local k; k=$(cd "$root" && find go/arbace/coremanaged.ae go/arbace/coremanaged -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-64)
-  [ "$(cat "$aot_mod/coremanaged/key" 2>&1)" = "$k" ] && return 0
-  rm -rf "$aot_mod/coremanaged"; mkdir -p "$aot_mod/coremanaged" "$mcw/log"
-  "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/coremanaged.ae" "$aot_mod/coremanaged" > "$mcw/log/print-coremanaged" 2>&1 \
-    || { tail -5 "$mcw/log/print-coremanaged" >&2; exit 1; }
-  printf '%s\n' "$k" > "$aot_mod/coremanaged/key"
+  local k p
+  for p in coreread coremanaged; do
+    k=$(cd "$root" && find "go/arbace/$p.ae" "go/arbace/$p" -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-64)
+    [ "$(cat "$aot_mod/$p/key" 2>&1)" = "$k" ] && continue
+    rm -rf "${aot_mod:?}/$p"; mkdir -p "$aot_mod/$p" "$mcw/log"
+    "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/$p.ae" "$aot_mod/$p" > "$mcw/log/print-$p" 2>&1 \
+      || { tail -5 "$mcw/log/print-$p" >&2; exit 1; }
+    printf '%s\n' "$k" > "$aot_mod/$p/key"
+  done
 }
 
 # mc_psyntax: psyntax's own unit through the compiler, as the module's arbace/scmaot/mpsyntax: what a program that names eval
@@ -61,7 +67,7 @@ mc_sample() {
   mkdir -p "$mcw/log" "$mcw/run"
   mc_tool check "$root" || bad=1
   mc_tool refused "$root" "$d/managed-refused.edn" || bad=1
-  for x in managed-sample.sps scheme-sample.sps managed-oneshot.core managed-global.core managed-compile.sps; do
+  for x in managed-sample.sps scheme-sample.sps managed-oneshot.core managed-global.core managed-nested.core managed-compile.sps; do
     n=${x%.*} st=0
     "$0" --lib "$d/scheme-lib" -o "$mcw/bin/s_$n" "$d/$x" > "$mcw/run/$n.log" 2>&1 || { bad=1; echo "   FAIL $n: not built: $(tail -1 "$mcw/run/$n.log")"; continue; }
     st=$(mc_run "$mcw/bin/s_$n" "$mcw/run/$n.out")
@@ -113,14 +119,14 @@ mc_sample() {
   else bad=1; echo "   FAIL lazy.force :non-thunk :trap of a value: status $st"; fi
   rm -f "$mcw/bin/s_mutant"
   [ "$bad" = 0 ] || { echo "managed-compile sample: failed"; return 1; }
-  echo "managed-compile sample: the table, 5 fixtures, 13 mutants, the refusals, an attribute refused by both"
+  echo "managed-compile sample: the table, 6 fixtures, 13 mutants, the refusals, an attribute refused by both"
 }
 
 case ${1:-} in
   gen|check) mc_tool "$1" "$root"; exit ;;
   # (F5) the module made fresh for the sample's builds, whatever ran before
   sample) shift; "$root/bin/si" aot-module >&2 || exit 1; mc_sample; exit ;;
-  ocaml|python|haskell) x=$1; shift; exec "$root/bin/lib/core/managed-$x" "$@" ;;
+  ocaml|python|haskell|js|wasm) x=$1; shift; exec "$root/bin/lib/core/managed-$x" "$@" ;;
   census) shift; mc_tool census "$root" "$@"; exit ;;
 esac
 keep="" out="" name="" libs=()

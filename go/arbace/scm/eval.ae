@@ -12,7 +12,7 @@
 (in-ns 'go.arbace.scm)
 
 (go/file "eval.go"
-  :imports [[os "os"] [debug "runtime/debug"] [strconv "strconv"]])
+  :imports [[fmt "fmt"] [os "os"] [debug "runtime/debug"] [strconv "strconv"]])
 
 (go/type Env "Env is a lexical frame: the values of a lambda's parameters or of a letrec's variables.\n"
   (struct ^{:tag (slice any)} V ^{:tag (* Env)} Up))
@@ -35,8 +35,9 @@ tail transfer), having pushed the frames that wait for it.\n"
 (go/type Closure "Closure is a Scheme procedure: its code and the environment it closes over.\n"
   (struct ^{:tag (* Lambda)} L ^{:tag (* Env)} E))
 
-(go/type Wind "Wind is an entry of the wind list (dynamic-wind's before and after thunks).\n"
-  (struct ^any Before ^any After ^{:tag (* Wind)} Up ^int Depth))
+(go/type Wind "Wind is an entry of the wind list: dynamic-wind's before and after thunks and the handler stack of its call,
+under which both run (R7RS 6.10: in the dynamic environment of the call to dynamic-wind).\n"
+  (struct ^any Before ^any After ^{:tag (* Wind)} Up ^int Depth ^{:tag (* Hs)} H))
 
 (go/type Hs "Hs is an entry of the handler stack (with-exception-handler).\n"
   (struct ^any H ^{:tag (* Hs)} Up))
@@ -253,6 +254,34 @@ owns, is pending (not done). start begins the run.\n"
       (set! (.-e m) se)
       r)))
 
+(go/method WindBack "WindBack winds the machine back to wind list w by nested runs (WindTo): a Go caller's recovery from a raise
+(formatCondition, SFR1). An after thunk that raises where no handler takes it (its wind's handlers, the formatter's: none) is
+passed over as the formatter's own raise was, and the winding goes on from the next one (SFW1): a report never ends in a panic.\n"
+  [^{:tag (* M)} m ^{:tag (* Wind)} w]
+  (let [sn (.-n m) se (.-e m) sh (.-H m)]
+    (while (!= (.-W m) w)
+      (watchdogTick)
+      (.windBackOnce m w sh))
+    (set! (.-n m) sn)
+    (set! (.-e m) se)
+    (set! (.-H m) sh)))
+
+(go/method windBackOnce "windBackOnce is one nested run of WindBack's: a raise out of it recovered, the machine's k and H restored.\n"
+  [^{:tag (* M)} m ^{:tag (* Wind)} w ^{:tag (* Hs)} h]
+  (let [sk (.-k m)
+        b (addr (lit K :Next sk :Kind kBarrier))]
+    (defer ((fn []
+             (let [r (recover)]
+               (when (!= r nil)
+                 (let [(values _ u) (assert (* Uncaught) r)
+                       (values _ ra) (assert (* Raise) r)]
+                   (when (not (or u ra))
+                     (panic r))
+                   (set! (.-k m) sk)
+                   (set! (.-H m) h)))))))
+    (set! (.-k m) b)
+    (.drive m b (fn [] :results [any bool] (return (.WindTo m w))))))
+
 (go/method Eval "Eval compiles core form x and runs it.\n" ^any [^{:tag (* M)} m ^any x]
   (.Exec m (.Compile m x) nil))
 
@@ -371,26 +400,31 @@ the machine's loop. Either way the value goes to the same frames.\n"
 
 (go/method windTo
   "windTo runs the after thunks from the current wind list up to the common one, then the before thunks
-down to target, then then.\n"
+down to target, each under its wind's handlers, then then under the machine's.\n"
   [^{:tag (* M)} m ^{:tag (* Wind)} target ^{:tag (func [(* M)] [any bool])} then] :results [any bool]
   (let [c (commonWind (.-W m) target)
+        h (.-H m)
         ^{:tag (slice (* Wind))} outs nil
         ^{:tag (slice (* Wind))} ins nil]
     (for [w (.-W m)] (!= w c) (set! w (.-Up w))
       (set! outs (append outs w)))
     (for [w target] (!= w c) (set! w (.-Up w))
       (set! ins (append ins w)))
-    (return (.windSteps m outs ins then))))
+    (return (.windSteps m outs ins (fn [^{:tag (* M)} m2] :results [any bool]
+                                     (set! (.-H m2) h)
+                                     (return (then m2)))))))
 
 (go/method windSteps [^{:tag (* M)} m ^{:tag (slice (* Wind))} outs ^{:tag (slice (* Wind))} ins ^{:tag (func [(* M)] [any bool])} then] :results [any bool]
   (when (> (len outs) 0)
     (let [w (aget outs 0)]
       (set! (.-W m) (.-Up w))
+      (set! (.-H m) (.-H w))
       (.PushGo m (fn [^{:tag (* M)} m2 ^any _] :results [any bool] (return (.windSteps m2 (subslice outs 1) ins then))))
       (return (.Apply m (.-After w) nil))))
   (when (> (len ins) 0)
     (let [w (aget ins (- (len ins) 1))]
       (set! (.-W m) (.-Up w))
+      (set! (.-H m) (.-H w))
       (.PushGo m (fn [^{:tag (* M)} m2 ^any _] :results [any bool]
                    (set! (.-W m2) w)
                    (return (.windSteps m2 nil (subslice ins 0 (- (len ins) 1)) then))))
@@ -406,7 +440,7 @@ for a negative control (bin/core-kernel managed-sample's grid: a resumed copy's 
                (let [d 1]
                  (when (!= (.-W m2) nil)
                    (set! d (+ (.-Depth (.-W m2)) 1)))
-                 (let [w (addr (lit Wind :Before before :After after :Up (.-W m2) :Depth d))]
+                 (let [w (addr (lit Wind :Before before :After after :Up (.-W m2) :Depth d :H (.-H m2)))]
                    (set! (.-W m2) w)
                    ;; the thunk returned normally: the list's top entry left, w itself or, in a continuation's frames
                    ;; resumed with its winds put on another list (coremanaged's composable resume), w's copy there,
@@ -434,6 +468,16 @@ minus itself; for a non-continuable raise, its return raises a &non-continuable 
 continuable one, its value is the raise's.\n"
   [^{:tag (* M)} m ^any obj ^bool continuable] :results [any bool]
   (let [h (.-H m)]
+    ;; scheme-format-1223 (A2, sfmt-review.chez, sfmt-cure.chez): a warning raised with no handler is Chez's default handler's: its
+    ;; report on stderr, and the raise returns; a non-continuable one's return then raises &non-continuable, uncaught
+    (when (and (== h nil) (IsCondition obj) (!= (CondPart obj CondWarning) nil) (== (CondPart obj CondSerious) nil))
+      (FlushAll)
+      (let [s (ConditionMessage obj)]
+        (FlushAll) ; SFR1: what a formatter wrote, before the report
+        (fmt/Fprintln os/Stderr s))
+      (when (not continuable)
+        (panic (addr (lit Uncaught :Obj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondNonContinuable))))))))
+      (return Unspec true))
     (when (== h nil)
       (panic (addr (lit Uncaught :Obj obj))))
     (if continuable
@@ -459,7 +503,7 @@ continuable one, its value is the raise's.\n"
   (set! (.-primLocCache m) (make (map (* Symbol) any))))
 
 (go/func Undefined "Undefined raises Chez's error for a reference to unbound variable s.\n" [^any s]
-  (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondUndefined) (MakeSimple CondWho s)
+  (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondUndefined) (MakeSimple CondFormat) (MakeSimple CondWho s)
                                         (MakeSimple CondMessage (Str "variable ~s is not bound")) (MakeSimple CondIrritants (List s)))))))
 
 ;; ---------------------------------------------------------------------------------------
@@ -492,7 +536,7 @@ continuable one, its value is the raise's.\n"
 (go/method Ev ^any [^{:tag (* RefChk)} n ^{:tag (* Env)} e]
   (let [v (aget (.-V (up e (.-D n))) (.-I n))]
     (when (== v (conv any Unbound))
-      (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondAssertion)
+      (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondAssertion) (MakeSimple CondFormat)
                                             (MakeSimple CondMessage (Str "attempt to reference undefined variable ~s"))
                                             (MakeSimple CondIrritants (List (.-Name n))))))))
     v))

@@ -22,7 +22,8 @@
 # counted by code. A front-refused program's line: ID front=VERDICT CODE rustc=refused CODES (...) (ok when CODE is among CODES),
 # rustc=builds (or link: its checks passed) or rustc=refused CODES (...), not CODE; then counted apart.
 # Controls: c2r-controls.c raised with C2R_FAULT=unsafe-bare (an unsafe read outside its block) refused with E0133, and
-# c2r-tu-panic.c with C2R_FAULT=handler-const (a `*const` passed for `*mut`) with E0308: each by its own code and no other.
+# c2r-tu-panic.c with C2R_FAULT=handler-const (a `*const` passed for `*mut`) with E0308, c2r-volatile.c with volatile-infer (a volatile
+# pointer's type not named, SPEC §12.11) with E0308: each by its own code and no other.
 # Exit 1 when a program is refused, does not link or differs, a front-refused program is built by rustc or refused with another
 # code, or a control is not refused with its code; 2 with no rustc or gcc at its pin. ARBACE_RUSTC and ARBACE_GCC name the two
 # (test/core/kernel/c2r-rustc-test.bash's stubs).
@@ -47,32 +48,47 @@ c2r_rustc_refusal() {
   else echo "refused $c ($(grep -m1 '^error' "$1" | cut -c1-120)$(sed -n '/^error/,$p' "$1" | grep -m1 -o ' --> .*' | sed 's|--> .*/||'))"; fi
 }
 
-# c2r_rustc_bin RS EXE ERR ARGS...: RS built as a program by rustc
+# c2r_rustc_bin RS EXE ERR ARGS...: RS built as a program by rustc, a name of c2r's own that meets one of C's (a label never
+# reached, two arms of one state: warnings to rustc) an error: `-D unused_labels -D unreachable_patterns`, and by its words a label
+# shadowed, which no lint names
 c2r_rustc_bin() {
   local rs=$1 exe=$2 err=$3; shift 3
   (ulimit -c 0; timeout 300 "$ARBACE_RUSTC" --edition 2024 --crate-name "$(basename "$rs" .rs)" --crate-type bin --target "$c2r_rustc_target" \
-     -C panic=abort -C overflow-checks=on -D unsafe_op_in_unsafe_fn -C "linker=$ARBACE_GCC" "$@" "$rs" -o "$exe") < /dev/null > "$err" 2>&1
+     -C panic=abort -C overflow-checks=on -D unsafe_op_in_unsafe_fn -D unused_labels -D unreachable_patterns \
+     -C "linker=$ARBACE_GCC" "$@" "$rs" -o "$exe") < /dev/null > "$err" 2>&1 || return
+  ! grep -q 'shadows a label name that is already in scope' "$err" || { sed -i 's/^warning: \(label name .* shadows\)/error: \1/' "$err"; return 1; }
 }
 
 # c2r_rustc_one CW OUT N: program N of CW judged in OUT/N, its row in OUT/N/row
 c2r_rustc_one() {
-  local cw=$1 o=$2/$3 n=$3 id want verdict st opt lab r d links=("-C" "link-arg=$2/eh.o") f res=() tu=-
+  local cw=$1 o=$2/$3 n=$3 id want verdict st opt lab r d links=("-C" "link-arg=$2/eh.o") f res=() tu=- dsum= by=ci
   mkdir -p "$o"; id=$(awk -F'\t' -v n="$n" '$2 == n {print $1}' "$cw/c2r.tsv")
   verdict=$(c2r_verdict "$cw" "$n" 2); want=$(c2r_verdict "$cw" "$n" 8 | cut -d' ' -f1)
+  # a program that ends otherwise linked dynamically (its head's `c2r-rustc: dynamic`: musl's loader skips a program's destructors
+  # when one of its constructors has not returned; C's target here is static): rustc links dynamically at this pin, so the judge
+  # is gcc's own program linked so, not ci's run
+  if [ -f "$root/$id" ] && grep -q '^ *c2r-rustc: dynamic' "$root/$id"; then
+    if ! "$ARBACE_GCC" -std=gnu23 -w "$root/$id" -o "$o/c.exe" > "$o/c.err" 2>&1; then
+      printf '%s\tgcc (%s)\tgcc\t-\n' "$id" "$(grep -m1 error "$o/c.err" | cut -c1-120)" > "$o/row"; return 0; fi
+    want=0; (ulimit -c 0; cd "$o" && exec timeout "${C2R_RUSTC_SECONDS:-60}" ./c.exe < /dev/null > c.out 2> c.stderr) 2> /dev/null || want=$?
+    rm -f "${o:?}/c.exe"; dsum=$(sha256sum < "$o/c.out" | cut -d' ' -f1); by="gcc's, linked dynamically,"
+  fi
   for f in shim.c shim.tu.c; do
     [ -f "$cw/$n/$f" ] || continue
     if ! "$ARBACE_GCC" -std=gnu23 -w -c "$cw/$n/$f" -o "$o/$f.o" > "$o/$f.err" 2>&1; then
       printf '%s\tshim (%s)\tshim\t-\n' "$id" "$(grep -m1 error "$o/$f.err" | cut -c1-120)" > "$o/row"; return 0; fi
     links+=("-C" "link-arg=$o/$f.o")
   done
+  # a program one of whose definitions musl's own members call (c2r's libc-takes, SPEC §15.25): musl's archive, as ci links it
+  [ -f "$cw/$n/crt-static" ] && links+=(-C target-feature=+crt-static -C link-arg=-Wl,-Bstatic)
   for lab in debug opt; do
     opt=(); [ $lab = opt ] && opt=(-O)
     if ! c2r_rustc_bin "$cw/rs/$n.rs" "$o/$lab.exe" "$o/$lab.err" "${links[@]}" "${opt[@]}"; then res+=("$(c2r_rustc_refusal "$o/$lab.err")"); continue; fi
     d=$o/$lab.d; mkdir -p "$d"
     (ulimit -c 0; cd "$d" && exec timeout "${C2R_RUSTC_SECONDS:-60}" "$o/$lab.exe" < /dev/null > "$o/$lab.out" 2> "$o/$lab.stderr") 2> /dev/null; st=$?
     rm -f "${o:?}/${lab:?}.exe"
-    if [ "$st" != "$want" ]; then r="differs (status $st, ci $want)"
-    elif [ "$(sha256sum < "$o/$lab.out" | cut -d' ' -f1)" = "$(c2r_rustc_ci_sum "$cw" "$n" "$verdict")" ]; then r=equal
+    if [ "$st" != "$want" ]; then r="differs (status $st, $by $want)"
+    elif [ "$(sha256sum < "$o/$lab.out" | cut -d' ' -f1)" = "${dsum:-$(c2r_rustc_ci_sum "$cw" "$n" "$verdict")}" ]; then r=equal
     elif [ "$verdict" = address ] && [ "$(c2r_unaddr < "$o/$lab.out" | sha256sum | cut -d' ' -f1)" = "$(cat "$cw/judge/$n/ci.out.unaddr")" ]; then r=address
     else r="differs (status $st, the standard output: $(wc -c < "$o/$lab.out") bytes, ci $(wc -c < "$cw/judge/$n/ci.out"))"; fi
     res+=("$r")
@@ -171,7 +187,8 @@ run_c2r_rustc() {
   . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
   c2r_rustc_control "$out" unsafe-bare test/core/kernel/c2r-controls.c E0133 | tee "$out/controls.txt"
   c2r_rustc_control "$out" handler-const test/core/kernel/c2r-tu-panic.c E0308 | tee -a "$out/controls.txt"
-  [ "$(grep -c '^   ok   control ' "$out/controls.txt")" = 2 ] || rc=1
+  c2r_rustc_control "$out" volatile-infer test/core/kernel/c2r-volatile.c E0308 | tee -a "$out/controls.txt"
+  [ "$(grep -c '^   ok   control ' "$out/controls.txt")" = 3 ] || rc=1
   awk -F'\t' -v secs=$(( $(date +%s) - t0 )) -v v="$("$ARBACE_RUSTC" --version | cut -d' ' -f1,2)" -v fr="$fr" '
     { n++; for (i = 2; i <= 3; i++) { if ($i == "equal") eq++; else if ($i == "address") ad++; else if ($i ~ /^refused/) rf++; else ne++ }
       if ($4 == "ok") tu++; else if ($4 != "-") tb++ }

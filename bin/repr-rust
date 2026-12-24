@@ -14,6 +14,11 @@
 #                                 LLVM it was built with) fetched from Alpine's mirrors into the main checkout's .tmp/rust-1.99.1
 #                                 (fetch; the main checkout only), extracted into its root/ (take), never installed; which: the
 #                                 rustc the tools run (bin/lib/repr-rust/rustc-pin.bash: the tree's first on PATH when at the pin)
+#   bin/repr-rust rust-tools fetch|take|which
+#                                 (K2-Q10 (a)) rustfmt and clippy-driver of the pinned rustc's build, the oracle tier's alone: their
+#                                 apks (tools/rsdump/rust-tools-apks.sha256) fetched (the main checkout only), extracted into the main
+#                                 checkout's .tmp/rust-tools-1.99.1, never installed; which: the two the judge runs, or absent
+#                                 (bin/lib/repr-rust/rust-tools-pin.bash)
 #   bin/repr-rust helper          build the helper into .tmp/repr-rust/rsdump (the host's rustc,
 #                                 with a sysroot of links to its std and rustc-dev's crates; rebuilt
 #                                 when its source, its pins or rustc --version change)
@@ -293,8 +298,9 @@ build() {
     rm -rf "$sysroot"; mkdir -p "$lib"
     for f in "$host_sysroot/lib/rustlib/$target/lib/"*; do ln -s "$f" "$lib/"; done
     for f in "$apks/rustc-dev/usr/lib/rustlib/$target/lib/"*; do ln -sf "$f" "$lib/"; done
-    # the driver library found where rustc's is (the pinned tree's lib/, RIND11 (a)), not the host's apk's
-    RUSTC_BOOTSTRAP=1 rustc --edition 2024 -O --sysroot "$sysroot" -C link-arg=-Wl,-rpath,"$host_sysroot/lib" "$root/tools/rsdump/rsdump.rs" \
+    # the driver library found where rustc's is (the pinned tree's lib/, RIND11 (a)), not the host's apk's; libLLVM-23.so, which it
+    # needs at the link, there too (-L: a host without LLVM's own development files has none of it)
+    RUSTC_BOOTSTRAP=1 rustc --edition 2024 -O --sysroot "$sysroot" -L native="$host_sysroot/lib" -C link-arg=-Wl,-rpath,"$host_sysroot/lib" "$root/tools/rsdump/rsdump.rs" \
       -o "$helper.new.$$" > "$work/build.log" 2>&1 ||
       { cat "$work/build.log" >&2; rm -f "$helper.new.$$"; exit 1; }
     mv -f "$helper.new.$$" "$helper"
@@ -673,6 +679,12 @@ pins_check() {
     if [ -z "$found" ]; then absent+=("$f"); continue; fi
     n=$((n + 1)); [ "$(sha256sum < "$found" | cut -c1-64)" = "$sha" ] || { echo "  PIN $found: SHA-256 is not $sha (tools/rsdump/apks.sha256)"; bad=1; }
   done < "$root/tools/rsdump/apks.sha256"
+  . "$root/bin/lib/repr-rust/rust-tools-pin.bash"
+  while read -r sha f; do
+    found=$(apk_pin_store)/$(apk_pin_arch)/${f##*/}
+    if [ ! -f "$found" ]; then absent+=("${f##*/}"); continue; fi
+    n=$((n + 1)); [ "$(sha256sum < "$found" | cut -c1-64)" = "$sha" ] || { echo "  PIN $found: SHA-256 is not $sha (tools/rsdump/rust-tools-apks.sha256)"; bad=1; }
+  done < <(apk_pin_lines "$rust_tools_pin_file")
   while read -r sha f; do
     [ -n "$f" ] || continue
     found=""
@@ -739,6 +751,12 @@ roundtrip() {
     for c in rustc-1.99.1 rustc-1.99.1-library; do
       case " ${cs[*]} " in *" $c "*) ;; *) cs=("$c" "${cs[@]}") ;; esac
     done
+  fi
+  # fail-open-1222 (main's ruling on the review's finding 2): an --only (or --only-list) selection is held to the run's corpora,
+  # each alternative of its regex matching a file, or the run fails naming it before any level
+  if [ -n "$only" ]; then
+    (cd "$root" && arbace_tool -m arbace.repr.rust only-check --only "$only" \
+      --corpora "$(for c in "${cs[@]}"; do corpus_file "$c" || exit 1; done | paste -sd, -)") || return 1
   fi
   for c in "${cs[@]}"; do
     roundtrip_one "$c" || st=1
@@ -1424,6 +1442,9 @@ case $cmd in
   test) exec "$root/bin/lib/repr-rust/test" "$@" ;;
   rustc) case ${1:-} in fetch) rustc_pin_fetch ;; take) rustc_pin_take ;; which) rustc_pin_path; echo "$ARBACE_RUSTC" ;;
            *) echo "usage: bin/repr-rust rustc fetch|take|which" >&2; exit 2 ;; esac ;;
+  rust-tools) . "$root/bin/lib/repr-rust/rust-tools-pin.bash"
+    case ${1:-} in fetch) rust_tools_fetch ;; take) rust_tools_take ;; which) rust_tools_path; echo "$ARBACE_RUSTFMT $ARBACE_CLIPPY" ;;
+           *) echo "usage: bin/repr-rust rust-tools fetch|take|which" >&2; exit 2 ;; esac ;;
   pins) case ${1:-} in check|--check) pins_check ;; *) echo "usage: bin/repr-rust pins check" >&2; exit 2 ;; esac ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

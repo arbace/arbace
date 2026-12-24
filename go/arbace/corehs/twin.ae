@@ -16,6 +16,7 @@
     [debug "runtime/debug"]
     [sort "sort"]
     [strings "strings"]
+    [coreread "arbace/coreread"]
     [hs "arbace/hs"]])
 
 (go/var
@@ -82,9 +83,11 @@ queue 810), each closure's bytes read alone when it is compiled, the index read 
         (values _ err) (.ReadAt f b off)]
     (return b err)))
 
-(go/func oneOp "oneOp is the one operation the bytes b hold (\"\" its refusal's why).\n" [^{:tag (slice byte)} b] :results [(* uop) string]
+(go/func oneOp "oneOp is the one operation the bytes b hold, read at the offset base of their unit (\"\" its refusal's why: coreread's\nwords, the offset the unit's).\n" [^{:tag (slice byte)} b ^int64 base] :results [(* uop) string]
   (let [(values fs err) (readForms b)]
     (when (!= err nil)
+      (when [(values te ok) (assert (* coreread/TextError) err)] ok
+        (set! (.-Off te) + (conv int base)))
       (return nil (.Error err)))
     (when (!= (len fs) 1)
       (return nil (fmt/Sprintf "%d forms where one operation" (len fs))))
@@ -108,8 +111,8 @@ queue 810), each closure's bytes read alone when it is compiled, the index read 
             (values sb serr) (readAt f (.-soff sp) (.-sn sp))]
         (when (or (!= oerr nil) (!= serr nil))
           (return nil (fmt/Sprintf "the index's span at %d is not in the unit" (.-off sp))))
-        (let [(values o ow) (oneOp ob)
-              (values g gw) (oneOp sb)]
+        (let [(values o ow) (oneOp ob (.-off sp))
+              (values g gw) (oneOp sb (.-soff sp))]
           (when (!= ow "")
             (return nil (fmt/Sprintf "the index's span at %d: %s" (.-off sp) ow)))
           (when (!= gw "")
@@ -124,11 +127,16 @@ queue 810), each closure's bytes read alone when it is compiled, the index read 
 
 (go/method load "load reads the module's unit: its top-level closures' operations by name.\n" [^{:tag (* module)} md]
   (set! (.-read md) true)
-  (set! (.-tops md) (lit (map string (* uop))))
   (let [(values b err) (os/ReadFile (.-path md))]
     (when (!= err nil)
       (set! (.-err md) (.Error err))
       (return))
+    (.take md b)))
+
+(go/method take "take reads the module's unit from its text b.\n" [^{:tag (* module)} md ^{:tag (slice byte)} b]
+  (set! (.-read md) true)
+  (set! (.-tops md) (lit (map string (* uop))))
+  (do
     (let [(values fs rerr) (readForms b)]
       (when (!= rerr nil)
         (set! (.-err md) (.Error rerr))
@@ -165,8 +173,10 @@ queue 810), each closure's bytes read alone when it is compiled, the index read 
       ;; the construct is the closure's, never empty (an empty word would shift the log's fields)
       (when (== (.-at rf) "")
         (set! (.-at rf) "closure"))
+      (set! refused (append refused (+ (+ (+ (+ (.-key cl) " ") (.-class rf)) ": ") (.-why rf))))
       (logLine "hsi %s %s %s %s" (.-key cl) (.-class rf) (.-at rf) (strings/ReplaceAll (.-why rf) "\n" " "))
       (return (aget nd 0)))
+    (inc! installed)
     (logLine "core %s" (.-key cl))
     (return e)))
 
@@ -361,3 +371,25 @@ scanIndex's with CORE_HASKELL_REGISTER=sscanf.\n" [^string dir ^string prog]
   (when [dir (os/Getenv "CORE_HASKELL_UNITS")] (!= dir "")
     (when [p (progArg)] (!= p "")
       (register dir p))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; units given by a program that links this package (tools/boundrun; doc/core/SPEC.md §36.25), without CORE_HASKELL_UNITS
+
+(go/var
+  [^{:tag int :doc "installed counts the closures the evaluator took.\n"} installed]
+  [^{:tag (slice string) :doc "refused are the closures left to hsi's interpreter, each with its refusal.\n"} refused])
+
+(go/func Register "Register registers every top-level closure of the module key (\"UNIT:MODULE\"), its lowered unit's text given: before the\nmachine compiles any of them. Its error: a text that is no unit.\n" ^error [^string key ^{:tag (slice byte)} unit]
+  (let [md (addr (lit module))]
+    (.take md unit)
+    (when (!= (.-err md) "")
+      (return (fmt/Errorf "%s: %s" key (.-err md))))
+    (when (== (len (.-tops md)) 0)
+      (return (fmt/Errorf "%s: a unit of no closure" key)))
+    (range [nm _ (.-tops md)]
+      (let [cl (addr (lit closure :md md :key (+ (+ key " ") nm) :name nm))]
+        (hs/AOTRegisterTree (.-key cl) (.-install cl))))
+    nil))
+
+(go/func Taken "Taken is how many closures the evaluator took, and those it left to hsi's interpreter with their refusals.\n" [] :results [int (slice string)]
+  (return installed refused))
