@@ -1,0 +1,159 @@
+;; Arbace's own (rust-refuse-2-1223), no port: the usefulness question of rustc_pattern_analysis (usefulness.rs, whose head says the
+;; algorithm: Maranget, "Warnings for pattern matching") asked once a match, over THIR's patterns, for a yes or no and a witness.
+
+(ns arbace.rust.front.exhaust
+  "The patterns of a body that do not cover their value (doc/core/SPEC.md §15.5): E0004 a `match`, E0005 a `let` without `else`, a
+  parameter or a `for`. A value no arm takes went to MIR's unreachable block: the program ran on into whatever came next. What the
+  front does not know covers: a union's pattern, a kind of pattern not below, a type with no value behind a reference, a library's
+  #[non_exhaustive] type, more than 100000 steps
+
+    (check THIR PARAMS NUM)   [{:code :words :span}]; PARAMS [{:pat :ty}], NUM a constant's number (build's const-num)"
+  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private ^:dynamic *num* nil)
+(def ^:private ^:dynamic *left* nil)
+
+(defn- unsure [] (throw (ex-info "exhaust: not decided" {::unsure true})))
+
+(defn- fields-of "The types of the fields of the variant or struct VID at the ADT type T's arguments" [vid t]
+  (mapv second (tc/variant-fields vid (nth t 2 []))))
+
+(defn- vid-of [v] (if (map? v) (or (:path v) (:id v)) v))
+
+(defn- empty-ty?
+  "Whether T surely has no value"
+  ([t] (empty-ty? t 0))
+  ([t n]
+   (let [e? #(empty-ty? % (inc (long n)))]
+     (case (when (and (vector? t) (< (long n) 8)) (first t))
+       :never true
+       :tuple (boolean (some e? (second t)))
+       :adt (let [vs (map vid-of (tc/variants-any (second t)))]
+              (if (tc/enum? (second t)) (every? #(some e? (fields-of % t)) vs) (boolean (some e? (fields-of (first vs) t)))))
+       false))))
+
+(def ^:private wild {:k :wild})
+
+(defn- strip "P without its bindings" [p]
+  (case (:k p) :binding (if (:sub p) (recur (:sub p)) wild) :wild wild p))
+
+(defn- alternatives [p] (let [p (strip p)] (if (= :or (:k p)) (mapcat alternatives (:pats p)) [p])))
+
+(defn- domain "An integer type's or char's values, as intervals" [t]
+  (case (first t)
+    :char [[0 0xD7FF] [0xE000 0x10FFFF]]
+    (:int :uint) (let [nm (str (second t)) b (if (str/ends-with? nm "size") 64 (parse-long (subs nm 1))) p (reduce *' (repeat b 2N))]
+                   (if (= :int (first t)) [[(- (quot p 2)) (dec (quot p 2))]] [[0 (dec p)]]))
+    nil))
+
+(defn- interval "The values of the constant or range P of the type T" [p t]
+  (if (= :constant (:k p))
+    (let [v (*num* (:value p))] [v v])
+    (let [{:keys [lo hi end]} (:range p) d (domain t)]
+      [(if (= :neg-inf lo) (ffirst d) (*num* lo)) (if (= :pos-inf hi) (second (peek d)) (if (= :incl end) (*num* hi) (dec (*num* hi))))])))
+
+(defn- empty-range
+  "E0030, E0579: a range pattern of X, an integer's or a character's, that has no value, or nil"
+  [x]
+  (cond (and (map? x) (= :range (:k x)) (map? (:range x)) (domain (:ty x)))
+        (let [[a b] (interval x (:ty x))]
+          (when (> a b) (if (= :incl (:end (:range x))) ["E0030" "lower range bound must be less than or equal to upper"] ["E0579" "lower bound for range pattern must be less than upper"])))
+        (map? x) (some (fn [[k v]] (when (and (coll? v) (not (#{:ty :user-ty :value :span} k))) (empty-range v))) x)
+        (or (vector? x) (seq? x)) (some #(when (coll? %) (empty-range %)) x)))
+
+(defn- ctors
+  "The constructors to ask for of the type T, whose column has the patterns HS, none a wildcard: {:tys the fields' types, :take (F P)
+  the fields' patterns of P where P takes it, else nil, :show (F WITNESSES)}; those no pattern of the column names as one"
+  [t hs]
+  (let [k (:k (first hs)) one (fn [show] {:tys [] :take (constantly nil) :show (constantly show)})
+        spread (fn [n subs] (let [m (into {} subs)] (mapv #(get m % wild) (range n))))]
+    (case k
+      nil (when-not (empty-ty? t) [(one "_")])
+      :variant
+      (let [named (set (map :variant hs)) vs (map-indexed vector (map vid-of (tc/variants-any (:adt (first hs)))))
+            of (for [[i vid] vs] [i vid (fields-of vid t)]) live (remove (fn [[_ _ tys]] (some empty-ty? tys)) of)
+            nm (fn [vid] (tc/variant-name vid))]
+        (concat (for [[i vid tys] live :when (named i)]
+                  {:tys tys :take (fn [p] (when (= i (:variant p)) (spread (count tys) (:subpatterns p))))
+                   :show (fn [ws] (str (nm vid) (when (seq ws) (str "(" (str/join ", " ws) ")"))))})
+                (when-let [[[_ vid tys]] (seq (remove (comp named first) live))] [(one (str (nm vid) (when (seq tys) "(..)")))])))
+      :leaf
+      (let [tys (case (first t) :tuple (vec (second t)) :adt (do (when (and (number? (second t)) (= "Union" (:kind (c/def-of (second t))))) (unsure)) (fields-of (second t) t)) (unsure))]
+        (when-not (some empty-ty? tys)
+          [{:tys tys :take (fn [p] (when-not (= :leaf (:k p)) (unsure)) (spread (count tys) (:subpatterns p)))
+            :show (fn [ws] (str (when (= :adt (first t)) (tc/variant-name (second t))) "(" (str/join ", " ws) ")"))}]))
+      :deref [{:tys [(or (some #(:ty (strip (:sub %))) hs) (when (= :ref (first t)) (nth t 3)) (when (= :adt (first t)) (first (nth t 2))))]
+               :take (fn [p] (when-not (= :deref (:k p)) (unsure)) [(:sub p)]) :show (fn [ws] (str "&" (first ws)))}]
+      (:constant :range)
+      (cond (= [:bool] t)
+            (for [b [1 0]] {:tys [] :take (fn [p] (when (= b (let [v (*num* (:value p))] (case v true 1 false 0 (long v)))) [])) :show (constantly (if (= 1 b) "true" "false"))})
+            (domain t)
+            (let [is (map #(interval % t) hs)
+                  cuts (sort (distinct (mapcat (fn [[a b]] [a (inc' b)]) (concat is (domain t)))))
+                  parts (for [[a b] (partition 2 1 cuts) :when (some (fn [[x y]] (<= x a y)) (domain t))] [a (dec' b)])
+                  hit? (fn [[a _] [x y]] (<= x a y)) sh (fn [v] (if (= :char (first t)) (format "'\\u{%x}'" (long v)) (str v)))
+                  mk (fn [[a b :as i]] {:tys [] :take (fn [p] (when (hit? i (interval p t)) [])) :show (constantly (if (= a b) (sh a) (str (sh a) "..=" (sh b))))})
+                  none (first (remove (fn [i] (some #(hit? i %) is)) parts))]
+              ;; (no pattern takes the part NONE: it alone is asked after the others, each alike where the same patterns take it)
+              (concat (map (comp mk first val) (group-by (fn [i] (mapv #(hit? i %) is)) (remove (fn [i] (not-any? #(hit? i %) is)) parts))) (when none [(mk none)])))
+            ;; a string's, a float's: each constant of its text, and another
+            :else
+            (do (when (some #(= :range (:k %)) hs) (unsure))
+                (concat (for [v (distinct (map #(rest (:value %)) hs))] {:tys [] :take (fn [p] (when (= v (rest (:value p))) [])) :show (constantly (str (first v)))})
+                        [(one "_")])))
+      (:array :slice)
+      (let [et (second t)
+            size (fn [p] (+ (count (:prefix p)) (count (:suffix p))))
+            top (if (= :array k) (long (:len (first hs)))
+                    (apply max (concat (map #(if (:slice %) (size %) (inc (long (size %)))) hs) [(+ (long (apply max (map #(count (:prefix %)) hs))) (long (apply max (map #(count (:suffix %)) hs))))])))]
+        (for [n (if (= :array k) [top] (range (inc (long top)))) :when (or (zero? (long n)) (not (empty-ty? et)))]
+          {:tys (vec (repeat n et))
+           :take (fn [p]
+                   (when-not (#{:array :slice} (:k p)) (unsure))
+                   (let [s (long (size p))]
+                     (when (if (:slice p) (<= s (long n)) (= s (long n)))
+                       (vec (concat (:prefix p) (repeat (- (long n) s) wild) (:suffix p))))))
+           :show (fn [ws] (str "[" (str/join ", " ws) "]"))}))
+      (unsure))))
+
+(defn- missed
+  "A value of the types TYS, as text each, that no row of patterns takes; nil where every one is taken"
+  [rows tys]
+  (when (neg? (long (swap! *left* dec))) (unsure))
+  (if (empty? tys)
+    (when (empty? rows) [])
+    (let [rows (vec (mapcat (fn [r] (map #(into [%] (rest r)) (alternatives (first r)))) rows))
+          t (first tys) more (rest tys) hs (vec (remove #(= :wild (:k %)) (map first rows)))]
+      (some (fn [{:keys [tys take show]}]
+              (let [n (count tys)
+                    sub (keep (fn [r] (let [p (first r)] (when-let [ps (if (= :wild (:k p)) (repeat n wild) (take p))] (into (vec ps) (rest r))))) rows)]
+                (when-let [w (missed (vec sub) (into (vec tys) more))] (into [(show (subvec w 0 n))] (subvec w n)))))
+            (ctors t hs)))))
+
+(defn- uncovered [pats t]
+  (when (and (vector? t) (every? map? pats))
+    (binding [*left* (atom 100000)]
+      (try (first (missed (mapv vector pats) [t]))
+           (catch arbace.lang.ExceptionInfo e (when-not (::unsure (ex-data e)) (throw e)))))))
+
+(defn check
+  [thir params num]
+  (let [found (atom []) say! (fn [code sp w t] (swap! found conj {:code code :span sp :words (str (if (= "E0004" code) "non-exhaustive patterns" "refutable pattern") ": `" w "` not covered of `" (try (c/print-ty t) (catch Throwable _ "_")) "`")}))]
+    (binding [*num* num]
+      (doseq [{:keys [pat ty]} params :when pat] (when-let [w (uncovered [pat] ty)] (say! "E0005" (:span pat) w ty)))
+      ((fn walk [x near]
+         (cond (map? x)
+               (let [sp (if (vector? (:span x)) (:span x) near)]
+                 (when (or (= :match (:k x)) (:pattern x) (:pat x))
+                   (when-let [[code w] (empty-range [(:pattern x) (:pat x) (map :pat (:arms x))])] (swap! found conj {:code code :span sp :words w})))
+                 (cond (and (= :match (:k x)) (contains? x :scrutinee))
+                       (let [t (:ty (:scrutinee x))]
+                         (when-let [w (uncovered (map :pat (remove :guard (:arms x))) t)] (say! (if (= :for (:source x)) "E0005" "E0004") sp w t)))
+                       (and (= :let (:k x)) (:pattern x) (not (:else x)))
+                       (let [t (or (:ty (:init x)) (:ty (:pattern x)))] (when-let [w (uncovered [(:pattern x)] t)] (say! "E0005" sp w t))))
+                 (doseq [[k v] x :when (and (coll? v) (not (#{:ty :user-ty :span :scope :hir-id :pat :pattern :region :init-scope :remainder} k)))] (walk v sp)))
+               (or (vector? x) (seq? x)) (doseq [v x :when (coll? v)] (walk v near))))
+       thir nil))
+    @found))
