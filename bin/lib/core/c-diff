@@ -88,6 +88,8 @@ generate() {
   [ "$f" != order ] || l=$(cat "${o%.c}.lines" 2> /dev/null | sort -u | paste -sd, -)
   python3 -I "$(gen_of "$f")" --family "$f" $trace --out "$o" ${l:+--lines "$l"} "$@"
 }
+# of_order ID: whether the file is order.py's, made now or kept (--files)
+of_order() { grep -q '^/\* seed [0-9]*, family order' "$cw/c/$1.c"; }
 # order_oracle ID: gcc's answer of an order file, the assignments its -O0 and -O2 print differently left out (order-lines.tsv)
 order_oracle() {
   local id=$1 d=$cw/log/$1.d c=$cw/c/$1 n o l
@@ -98,6 +100,7 @@ order_oracle() {
         { printf 'order\t%s\tthe generator: gcc -O%s: %s\n' "$id" "$o" "$(grep -m1 error "$d/err" || tail -1 "$d/o$o" | cut -c1-40)" >> "$cw/dropped.tsv"; mv "$c.c" "$cw/log/$id.bad.c"; return; }
     done
     if cmp -s "$d/o0" "$d/o2"; then cp "$d/o0" "$cw/want/$id.out"; rm -rf "${d:?}"; return 0; fi
+    [ -z "$files" ] || { printf "order\t%s\tgcc's -O0 and -O2 differ\n" "$id" >> "$cw/dropped.tsv"; break; }
     l=$(diff "$d/o0" "$d/o2" | sed -n 's/^[<>] \([0-9]*\.[0-9]*\) .*/\1/p' | sort -u)
     echo "$l" >> "$c.lines"; sed "s/$/\tgcc's -O0 and -O2 differ/" <<< "$l" >> "$cw/order-lines.tsv"
     generate order "$c.c" "$(tr _ - <<< "${id##*.}")"
@@ -108,7 +111,7 @@ seeds_of() { seq "${1%_*}" "${1#*_}" | grep -vxF "$(tr ',' '\n' <<< "$2" | grep 
 # oracle ID: gcc's answer of c/ID.c in want/ID.out, or no such file: the programs dropped until the compilers agree (dropped.tsv)
 oracle() {
   local id=$1 d=$cw/log/$1.d fam=${1%.*} spec=${1##*.} drop= bad n st l
-  [ "$fam" != order ] || [ -n "$files" ] || { order_oracle "$id"; return; }
+  ! of_order "$id" || { order_oracle "$id"; return; }
   mkdir -p "$d"
   for n in 1 2 3 4 5 6 7 8; do
     bad=
@@ -136,7 +139,7 @@ oracle() {
 }
 
 # the programs, ID FAMILY.LO_HI
-export gen cw trace files ARBACE_GCC TMPDIR root; export -f gen_of generate order_oracle
+export gen cw trace files ARBACE_GCC TMPDIR root; export -f gen_of generate of_order order_oracle
 if [ -n "$files" ]; then
   while read -r f; do cp "$f" "$cw/c/$(basename "$f" .c).c"; basename "$f" .c; done < "$files" > "$cw/ids"
 else
@@ -372,9 +375,9 @@ grep $'\trefused\t' "$cw/rows.tsv" | sort > "$cw/refused.tsv"
 sed 's/^/   DIFFERS /' "$cw/differs.tsv"
 # an order file's every line that differs: the road, the assignment, gcc's line and the road's
 while IFS=$'\t' read -r r i _; do
-  case $i in order.*) [ -f "$cw/out/$r/$i.out" ] || continue
+  if of_order "$i"; then [ -f "$cw/out/$r/$i.out" ] || continue
     n=$(diff "$cw/want/$i.out" "$cw/out/$r/$i.out" | sed -n 's/^> \([0-9]*\.[0-9]*\) .*/\1/p' | while read -r l; do grep -q "^$l " "$cw/want/$i.out" && [ "$(grep -m1 "^$l " "$cw/want/$i.out")" != "$(grep -m1 "^$l " "$cw/out/$r/$i.out")" ] && echo "$l"; done)
-    for l in $n; do printf '   LINE %s %s\t%s\n      gcc %s\n      %s %s\n' "$r" "$l" "$(sed -n "s/.*p${l/./_l}(void) { z0(); \(.*\); out(.*/\1/p" "$cw/c/$i.c")" "$(grep -m1 "^$l " "$cw/want/$i.out")" "$r" "$(grep -m1 "^$l " "$cw/out/$r/$i.out")"; done ;; esac
+    for l in $n; do printf '   LINE %s %s\t%s\n      gcc %s\n      %s %s\n' "$r" "$l" "$(sed -n "s/.*p${l/./_l}(void) { z0(); \(.*\); out(.*/\1/p" "$cw/c/$i.c")" "$(grep -m1 "^$l " "$cw/want/$i.out")" "$r" "$(grep -m1 "^$l " "$cw/out/$r/$i.out")"; done; fi
 done < "$cw/differs.tsv" > "$cw/lines.txt"
 [ ! -s "$cw/lines.txt" ] || { head -120 "$cw/lines.txt"; echo "   $(grep -c '^   LINE' "$cw/lines.txt") assignment(s) differ: $cw/lines.txt"; }
 [ ! -s "$cw/order-lines.tsv" ] || cut -f2 "$cw/order-lines.tsv" | sort | uniq -c | sed 's/^ */   left out: /'
