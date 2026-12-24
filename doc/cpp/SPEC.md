@@ -1270,9 +1270,10 @@ does not, whichever the spelling, since its overrider may return: g++ 15.2 print
 pattern, blind to the standard spelling, and it no longer matters there: g++ 15.2 refuses every function as the argument of a
 parameter typed as a pointer to a non-returning function (a typedef declared with GNU's noreturn, template/pr34938-1.C's): a
 specialization, GNU's noreturn, the standard one and a plain function alike, as `S<g>` of `template <fptr> struct S` and
-through `bar<g>` and `&bar<g>`. template.ae's noret-check! refuses always (main's review of fd51800e90; it had taken GNU's
-spelling; clang++ 23 takes that one and refuses the others; `test/cpp/selftest/noreturn/`). A limit, for a later branch: g++'s
-error for `[[noreturn]] void S::m() {}` whose in-class declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first
+through `bar<g>` and `&bar<g>`. template.ae's noret-check! refuses always where the argument is a function's name, plain or
+with & (main's review of fd51800e90; it had taken GNU's spelling; clang++ 23 takes that one and refuses the others;
+`test/cpp/selftest/noreturn/`). Still taken where g++ refuses: `S<(g)>`, a cast of the function, `S<0>`, a constexpr pointer to it
+and a default argument that is one. A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first
 declaration must say it) is not given.
 
 **Function types by another road (cpp-decltype-function-1224).** A declarator whose type is a function type by another road than a
