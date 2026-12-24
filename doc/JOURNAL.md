@@ -3721,3 +3721,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Proofs:** 94 lines in six new files of test/c/refused, each as gcc has it, the first 84 all taken before; 26 mutants caught; no right program refused in musl's 1,329 sources, 183 lowered C++ and Rust units and 5,242 files of the C corpora, but one that main refuses too (20060109-1.c, a definition without a type after `static void`). The new head's 1,161 programs: 1,095 alike.
 - Built as recommended, not ruled by the user. arbace/repr/c is untouched: musl's forms key does not move.
 - Read by a7ac: its one finding (a static assertion's constant) is cured with four neighbours as rows; on the merged head the six fixtures' 105 error lines are as gcc has them.
+
+## 2026-12-24 10:19 UTC: The list of known limits read against the code and by programs (limits-census-1224)
+
+- **What:** doc/core/LIMITS.md, written the same day, read again after some thirty landings: 32 refusal texts searched in the code (all stand), the rows of C and C++ tried by programs beside gcc, g++ and clang++; the other languages' rows by the text alone or not at all.
+- **Gone from it:** `noexcept` not part of a function's type, the `R C::*` patterns, a requirement in a closure or a default argument, `if constexpr` on a static constexpr object, arm64's saturating family.
+- **New in it:** crt has no sockets, epoll, eventfd or memfd (the call answers ENOSYS); ten kinds of C++ requirement that answer yes or no wrongly in silence, each named; an `_mm_*` without a body stops at the call, not at the link.
+- **For the order of work:** the ten refusals to lift next by use per cost, counted over 20 C projects, java.base, the Haskell packages and Bun's bindings, in the report. What needs the user's word (sockets, inline assembly with a template, Haskell's interfaces) is on the user's list; the others were given out as branches.
+- One document only. Read by the main session.
