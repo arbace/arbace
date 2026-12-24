@@ -1418,16 +1418,16 @@
                            (and (= k :id) (not (template-name? scope t)) (some #(= :type (:e %)) (sema/lookup scope t)))))
                   (let [_ (next!) v (if (= "}" (peek)) 0 (expr 0)) _ (next!)]
                     (if (contains? cast-types t) (cast-to t v) (cast-named t v)))
+                  ;; (cpp-diff-3-1223, cpp-checker-share-1224 the checker too, before the comma's: a fold-expression ([expr.prim.fold]), `(same<T, U> && ...)`)
+                  (and (= t "(") (fold-parts ts @pos))
+                  (let [{:keys [op l r end]} (fold-parts ts @pos)
+                        v (fold-text scope op l r)]
+                    (reset! pos end) (reset! ty (when (#{"&&" "||"} op) abi/int*)) v)
                   ;; (cpp-read-tail5, the checker: [expr.comma]/1, `(E1, E2)`: E1 a discarded-value expression evaluated first (a
                   ;; constant evaluation's, [expr.const]/5: its own failure the whole's), the value E2's; cpp1y/lambda-generic-ice5.C's
                   ;; `Void<(decltype(of_type_X)::foo(f), 0)>`)
                   (and (= t "(") (sema/checking?))
                   (let [v (loop [v (expr 0)] (if (= "," (peek)) (do (next!) (recur (expr 0))) v))] (next!) v)
-                  ;; (cpp-diff-3-1223, the code generator: a fold-expression ([expr.prim.fold]), `(same<T, U> && ...)`)
-                  (and (= t "(") (fold-parts ts @pos))
-                  (let [{:keys [op l r end]} (fold-parts ts @pos)
-                        v (fold-text scope op l r)]
-                    (reset! pos end) (reset! ty (when (#{"&&" "||"} op) abi/int*)) v)
                   (= t "(") (let [v (expr 0)] (next!) v)
                   ;; (cpp-read-tail5, the checker: [dcl.type.decltype]/1 with [basic.lookup.qual.general]/1, `decltype(e)::m` names
                   ;; the member m of the class decltype(e) denotes: a constant member's value, or a call of its static member
@@ -3279,11 +3279,11 @@
   "The names of the pattern `f`, a form, that the ... after it may expand: not those of the expansions inside it ([temp.variadic]/5)."
   [f]
   (distinct (map #(if (namespace %) (first (str/split (namespace %) #"/")) (name %))
-                 (form-symbols (if (sema/checking?) f
-                                 ((fn w [f] (cond (and (sequential? f) (= 'pack-expand (first f))) nil
-                                                  (sequential? f) (doall (map w f))
-                                                  (string? f) (sema/outer-pattern f)
-                                                  :else f)) f))))))
+                 ;; (cpp-checker-share-1224: the checker's too, `il<(N + (... + sizeof(T)))...>`, "mismatched argument pack lengths" before)
+                 (form-symbols ((fn w [f] (cond (and (sequential? f) (= 'pack-expand (first f))) nil
+                                                (sequential? f) (doall (map w f))
+                                                (string? f) (sema/outer-pattern f)
+                                                :else f)) f)))))
 
 (defn- packs-named
   "The packs among the entities the names `nms` denote in `scope`: [[name entity] ...]. Inside an expansion a pack's name is bound to
@@ -3389,7 +3389,7 @@
                             ;; a non-type parameter's type may name the parameters before it (template <class T, T v>)
                             ;; (cpp-diff-3-1223, the code generator: a pack's name without `...`, the T of `bx<T>...`, is one
                             ;; element of an expansion around it, not the expansion: marked, pack-pattern?)
-                            [((fn [a] (if (and (map? a) (:pack a) (:k a) (not (sema/checking?))) (vary-meta a assoc ::abi/element true) a))
+                            [((fn [a] (if (and (map? a) (:pack a) (:k a)) (vary-meta a assoc ::abi/element true) a))
                               (try (resolve-arg scope p f (let [i (min (count out) (dec np))]
                                                            (try (bind-scope (:scope t) (subvec ps 0 i) (subvec out 0 i) nil)
                                                                 (catch arbace.lang.ExceptionInfo _ nil))))
@@ -4022,7 +4022,8 @@
           ;; (cpp-diff-5-1224, the code generator: a parameter pack before other parameters, `template <class... Ts, class T> f(T &&)` of
           ;; `f<Us...>(x)`, takes every argument from its own on, [temp.arg.explicit]/4 and /9, the others deduced: <variant>'s
           ;; `__variant_cast<_Types...>(*this)`, "no viable function" before)
-          k (when-not (sema/checking?) (first (keep-indexed (fn [i p] (when (:pack p) i)) (:params t))))]
+          ;; (cpp-checker-share-1224: the checker's too)
+          k (first (keep-indexed (fn [i p] (when (:pack p) i)) (:params t)))]
       (resolve-args scope (if (and k (= :fn (:tk t))) (update t :params #(vec (take (inc (long k)) %))) t) forms false))))
 
 ;; (cpp-tmpl-a, the checker) Whether the template arguments written after a function template's name, `forward<S>`, name
@@ -4405,8 +4406,9 @@
                                   (when many? (sure!))
                                   (when-let [[P A tdf] (when-not many? (adjust-for-deduction (:of pk) e tid))]
                                     ;; (queue 492: no sure kind mismatch for a pack's pattern, whose parameter types the slice
-                                    ;; may leave unadjusted: `T... ptr[1]`, cpp26/pack-indexing11.C)
-                                    (when (binding [*sure* nil] (deduce-by-type-match b2 tid P A tdf :none)) (keep-deduced! b @b2 packs)))))]
+                                    ;; may leave unadjusted: `T... ptr[1]`, cpp26/pack-indexing11.C; cpp-checker-share-1224: a template-id's is
+                                    ;; sure, `ic<N>...` given another template's class)
+                                    (when (binding [*sure* (when (simple-template-id? (abi/non-ref (:of pk))) *sure*)] (deduce-by-type-match b2 tid P A tdf :none)) (keep-deduced! b @b2 packs)))))]
                     (when (every? some? elems)
                       (if explicit-k
                         (when (seq elems) (doseq [i packs] (swap! b update-in [i :pack] (fn [ys] (into (vec ys) (map #(get % i) elems))))))
