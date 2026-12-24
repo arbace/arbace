@@ -35142,10 +35142,12 @@ member function of the enclosing class named unqualified, `[this]() noexcept(noe
 implicitly declared operator new of a new-expression, which the code generator had not counted, is potentially-throwing
 now (`noexcept(h(new int))`, functions' and lambdas' alike). An operand that cannot be analyzed is refused by name
 ("noexcept operand with an implicit call not resolved"), never a guessed false. Rows lambda-noexcept-clauses (g++'s 1 0 0
-1 0 0 0 0 | 1 0 0), noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1), noexcept-spec-places (0 0 1 | 0 1 | 0)
-and lambda-noexcept-member (1 0 | 1 0). Open, a call through a pointer or a reference to a function (reviews N2b and N2c;
-built as recommended, not ruled by the user): the code generator's function types carry no noexcept, so plain
-noexcept(e) counts every such call non-throwing, as at this branch's parent (`noexcept(gp())` of `void (*gp)()` 1 where
+1 0 0 0 0 | 1 0 0), noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1), noexcept-spec-places (0 0 1 | 0 1 | 0),
+lambda-noexcept-member (1 0 | 1 0) and lambda-noexcept-body (1 1 | 1 1: a body analyzed while the operand is, a generic
+lambda's specialization made for `noexcept(g(1))` and called after, is no part of it, review N2d). Open, a call through
+a pointer or a reference to a function (reviews N2b and N2c; built as recommended, not ruled by the user): the code
+generator's function types carry no noexcept, so plain noexcept(e) counts every such call non-throwing, as at this
+branch's parent (`noexcept(gp())` of `void (*gp)()` 1 where
 the standard gives 0), and a lambda-declarator's operand counts it potentially-throwing (`noexcept(noexcept(fp()))` of
 `void (*fp)() noexcept` 0 where the standard gives 1, the parent's answer); neither specializations (`t(fp)` then
 `t(gp)`), the library's traits (`is_nothrow_invocable_v`, `noexcept(declval<F>()())`, `add_pointer_t`), a conditional's
