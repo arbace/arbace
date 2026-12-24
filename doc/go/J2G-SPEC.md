@@ -4472,7 +4472,7 @@ These tables check the spec against the Java forms spec and the analyzer's outpu
 |---|---|
 | `defclass` (class, `^:interface`, `^:enum`, `^:record`, `^:annotation`) | §4.5, §5.2-§5.5, §7.13 |
 | record components | fields, accessors, canonical constructor from the analyzer; §7.13 |
-| `:extends`, `:implements`, `:permits`, `:type-params`, `:package` | struct embedding and class interface; markers; nothing (sealing is checked by the analyzer); erased; the Go package by §4.2 |
+| `:extends`, `:implements`, `:permits`, `:type-params`, `:package` | struct embedding and class interface; markers; nothing (sealing is checked by the analyzer; a class a permits clause does not name refused as the JVM refuses it, `checks/sealed-violations`, doc/classes/SPEC.md §4.13); erased; the Go package by §4.2 |
 | modifiers `public` `protected` `private` (package access) | checked by the analyzer; `Modifiers` in the member tables; private methods non-virtual (§5.4); package-private pairs across packages (§4.4) |
 | `static` | package members (§4.4, §6.1) |
 | `final` | classes: leaves (§5.3); fields: nothing beyond §8.3; methods: dispatch as others; locals, parameters: nothing |

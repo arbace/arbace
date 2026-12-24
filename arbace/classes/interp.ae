@@ -1876,6 +1876,28 @@
     (when (or (:sealed (:meta d)) bodies)
       (vec (or (seq (:permits d)) bodies (filter direct? order))))))
 
+(defn check-sealed!
+  "js-java-words-1224: refuses a class of the compilation (order) whose direct superclass or superinterface is sealed and
+  does not permit it, as the JVM refuses to derive such a class at load (JVMS 5.3.5: IncompatibleClassChangeError, HotSpot's
+  words): javac rejects the source, so such forms come from a read that assumes compiling code (nread, JFS127 (a)) or from
+  classes read apart. The sealed class's permitted subclasses: permitted's when it is of the compilation, its permits clause
+  when it is a sibling declaration, or those recorded when the interpreter defined it (env/defined's :permitted); a sealed
+  class the interpreter did not define (jrt's, a translated one) is not looked at."
+  [order]
+  (let [own (set order)]
+    (doseq [n order
+            :let [d (a/decl n)]
+            [s iface?] (cons [(:super d) false] (map vector (:interfaces d) (repeat true)))
+            :when s
+            :let [sd (a/decl s)
+                  ps (cond (own s) (permitted s order)
+                           sd (seq (:permits sd))
+                           :else (:permitted (get @env/defined s)))]
+            :when (and ps (not (some #{n} ps)))]
+      (throw (IncompatibleClassChangeError.
+               (str "class " (str/replace n "/" ".") " cannot " (if iface? "implement sealed interface " "inherit from sealed class ")
+                    (str/replace s "/" ".")))))))
+
 (defn define!
   "Compiles Java forms (each the rest of a defclass form) in namespace ns as one compilation,
   the sibling Java forms entered as declarations, into interpreted classes. Returns [[dotted-name
@@ -1890,6 +1912,7 @@
       (let [names (analyze-forms ns forms siblings)
             order (vec (remove #(or (:declared-only (a/decl %)) (:switch-holder (a/decl %))) @(:order a/*unit*)))
             sorted (#'a/supertypes-first order)
+            _ (check-sealed! order)
             ks (into {} (for [n order] [n (make-klass n)]))]
         (binding [*klasses* ks]
           (doseq [n sorted] (layout! (ks n) n))
@@ -1949,7 +1972,7 @@
           (doseq [n order
                   :let [^arbace.lang.Compiler$CF$Klass k (ks n)]]
             (when (.-cls k)
-              (swap! env/defined assoc n (assoc (a/decl n) :class (.-cls k) :loader nil))))
+              (swap! env/defined assoc n (assoc (a/decl n) :class (.-cls k) :loader nil :permitted (permitted n order)))))
           (swap! registry merge ks)
           ;; the classes of earlier forms of the do whose members' types name these (SA90 (b))
           (doseq [n order] (republish! n ks))

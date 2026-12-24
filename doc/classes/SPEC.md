@@ -624,6 +624,15 @@ attribute, written like an element value (§4.4).
 permitted subclasses are those declared in the same top-level Java form or source file.
 `^:non-sealed` is accepted and has no trace in the class file.
 
+A class whose direct superclass or superinterface is sealed and does not permit it is refused when it is defined, as the
+JVM refuses to derive it at load (JVMS 5.3.5): `java.lang.IncompatibleClassChangeError` with HotSpot's words, "class C
+cannot inherit from sealed class S" ("cannot implement sealed interface S"), on the interpreter and on the core
+(`arbace.classes.interp/check-sealed!`, js-java-words-1224); j2g refuses it as an error of its run
+(`arbace.j2g.checks/sealed-violations`). javac refuses such a source, so the forms come only from a read that assumes
+compiling code (`read --no-javac`, JFS127 (a)) or from classes read apart. The permitted classes are the permits
+clause's, else those inferred in the sealed class's own compilation; j2g looks at a permits clause alone (its world does
+not record a compilation unit), and neither looks at a sealed class of jrt's.
+
 ### 4.14 Modules and packages
 
 ```clojure
