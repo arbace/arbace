@@ -1002,6 +1002,8 @@ or another leaves unread is not asked (`0 && f (1)`, `1 ? 2 : f (1)`), a comma n
 judge was gcc 15.2's `-fsyntax-only` on 1,222 declarations: test/c/run/static-init-const.c has what it takes, test/c/refused/static-init.c what it refuses. Taken still, though
 gcc refuses them: a builtin's domain error (`sqrt (-1.0)`, `log (0.0)`) and `gi ? 0 : 0` for a pointer. The initializers that remain ci's to
 run are the calls and copies above.
+Equal string literals are one object to a constant, as they are when the program runs (`"ab" - "ab"`). An array takes a list or a string literal, one of static storage an array
+compound literal too; `char a[4] = str;` is refused (it was given str's address; test/c/refused/array-init.c).
 
 **A value in a list is converted to what it initializes as by assignment** (6.7.11p13 and p23; c-static-init-1223): `struct t v = {u};` of a
 struct t u is an error, v.x being given the whole u ("incompatible types when initializing type 'int' using type 'struct t'"), where a member

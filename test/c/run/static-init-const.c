@@ -39,6 +39,7 @@ static const char *const want[] = {
   "364: 0x1.8p+1 -0x1p+2", "365: 0x1p+1 0x1p+0", "366: 0x1p+0 0x1p+1", "367: 3", "368: 3", "369: 3", "370: 0", "371: 2", "372: 0", "373: 1", "374: 3",
   "375: 3", "376: 1 2 3 4 0", "377: 1 0 0 0 1", "378: 1 2 0 0 1", "379: 1 2 0 0 1", "380: 1 2 0 0 1", "381: 2 0 0 0 1", "382: 1 0 0 0 1", "383: 1",
   "384: 5", "385: 1 1", "386: 1 2", "387: 48", "388: 16", "389: 16", "390: 16", "391: 2 97 98", "392: 4 97 98",
+  "393: 1 3 1 1 1 1 0 0 2",
 };
 static int line, bad;
 static void out(const char *f, ...) { char b[300]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
@@ -640,4 +641,6 @@ int main(void) {
  out("390: %d", (int)sizeof x390);
  { static char x391[] = {"abc"[0], str[1]}; out("391: %d %d %d", (int)sizeof x391, x391[0], x391[1]); }
  out("392: %d %d %d", (int)sizeof x392, x392[0], x392[1]);
+ { static int a = &"Foobar"[1] - &"Foobar"[0], b = "Foobar" + 3 - "Foobar", c = &L"ab"[1] - &L"ab"[0], d = "ab" == "ab", e = "ab" != "cd", f = "ab" < "ab" + 1,
+   g = u8"ab" - (const unsigned char *)"ab", h = "ab" "c" - "abc", i = __func__ + 2 - __func__; out("393: %d %d %d %d %d %d %d %d %d", a, b, c, d, e, f, g, h, i); }
  return bad ? 1 : 0; }
