@@ -9337,7 +9337,7 @@
                      (when (or (some #(= "TemplateArgument" (:kind %)) (:inner p))
                                (and (= "NonTypeTemplateParmDecl" (:kind p)) (seq (remove #(#{"ConceptSpecializationExpr" "NativeAttr"} (:kind %)) (:inner p)))))
                        (at! p "template parameter pack cannot have a default argument"))))]
-    (letfn [(scope! [nodes cls? enclosing]
+    (letfn [(scope! [nodes cls? enclosing nsm]
               (let [seen (java.util.HashMap.)]
                 (doseq [n nodes :when (map? n)]
                   (case (:kind n)
@@ -9357,10 +9357,14 @@
                     "CXXRecordDecl" (do (when (and (:name n) (:completeDefinition n) (not (:isImplicit n)))
                                           (when (#{:concept :vartmpl} (.get seen (:name n))) (at! n (str "'" (:name n) "' redeclared as different kind of entity")))
                                           (when-not (.containsKey seen (:name n)) (.put seen (:name n) :class)))
-                                        (scope! (:inner n) true enclosing))
-                    ("NamespaceDecl" "LinkageSpecDecl") (scope! (:inner n) false enclosing)
+                                        (scope! (:inner n) true enclosing nsm))
+                    "NamespaceDecl" (scope! (:inner n) false enclosing (java.util.HashMap.))
+                    "LinkageSpecDecl" (scope! (:inner n) false enclosing nsm)
                     "ClassTemplateDecl" (do (tparams! n)
-                                            (scope! (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)) cls? (into enclosing (tparam-names n))))
+                                            (when (and nsm (not cls?) (string? (:name n)) (mine? n))
+                                              (when (= :friend-fn (.get nsm (:name n))) (at! n (str "'" (:name n) "' redeclared as different kind of entity")))
+                                              (.put nsm (:name n) :class-template))
+                                            (scope! (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)) cls? (into enclosing (tparam-names n)) nil))
                     ("FunctionTemplateDecl" "TypeAliasTemplateDecl") (tparams! n)
                     ;; (cpp-sema-tmpl: [basic.scope.scope]/4 (C++23 /4.2), a variable template and a class of one name in one
                     ;; scope, GCC's "redeclared as different kind of entity", at the later; cpp1y/var-templ66.C)
@@ -9376,15 +9380,29 @@
                                    (case (:kind f)
                                      ;; (cpp-last-d: [dcl.fct.def.general]/1, `= default;` and `= delete;` are function-bodies, the
                                      ;; declaration a definition; cpp2a/spaceship-synth9.C's defaulted friend operator<=>)
-                                     "FunctionDecl" (when (and (:trailingRequiresClause f) (not (fn-def? f)))
-                                                      (at! f (str "non-template friend '" (:name f) "' with a requires-clause must be a definition")))
+                                     "FunctionDecl" (do (when (and (:trailingRequiresClause f) (not (fn-def? f)))
+                                                          (at! f (str "non-template friend '" (:name f) "' with a requires-clause must be a definition")))
+                                                        ;; (cpp-checker-right-2-1224: [basic.scope.scope]/4 with [namespace.memdef]/3, an
+                                                        ;; unqualified friend function of a class that is no template's, its name no
+                                                        ;; template-id, declares a function of the innermost enclosing namespace, which a
+                                                        ;; class template of that name there conflicts with: GCC's "redeclared as different
+                                                        ;; kind of entity", at the later; `friend int has(int);` beside `template <class T,
+                                                        ;; class> struct has`, main's g++ and clang++ of the eighth pack)
+                                                        (when (and nsm (string? (:name f)) (re-matches #"[A-Za-z_]\w*" (:name f)) (mine? f))
+                                                          (let [b (get-in f [:range :begin :offset]) o (get-in f [:loc :offset])]
+                                                            (when (and b o (< (long b) (long o) n-src)
+                                                                       (not (re-find #"::\s*$" (subs src (long b) (long o))))
+                                                                       (not (re-find #"^\s*<" (subs src (min n-src (+ (long o) (count (:name f)))) (min n-src (+ (long o) (count (:name f)) 40))))))
+                                                              (if (= :class-template (.get nsm (:name f)))
+                                                                (at! f (str "'" (:name f) "' redeclared as different kind of entity"))
+                                                                (when-not (.containsKey nsm (:name f)) (.put nsm (:name f) :friend-fn)))))))
                                      "FunctionTemplateDecl" (when-let [fd (some #(when (= "FunctionDecl" (:kind %)) %) (:inner f))]
                                                               (when (and (:trailingRequiresClause fd) (not (fn-def? fd))
                                                                          (some (set enclosing) (names-in (:trailingRequiresClause fd))))
                                                                 (at! fd (str "friend '" (:name fd) "' with a requires-clause that depends on an enclosing template parameter must be a definition"))))
                                      nil))
                     nil))))]
-      (scope! (:nodes u) false #{}))
+      (scope! (:nodes u) false #{} (java.util.HashMap.)))
     (walk-kinds #{"RequiresExpr"} (fn [n _]
                   (when (= "RequiresExpr" (:kind n))
                     (let [seen (java.util.HashSet.)]
