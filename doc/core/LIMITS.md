@@ -47,8 +47,10 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
+| an object, structure or union of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused in gcc's words | c/SPEC §13.1 | test/c/refused/sizes.c | built |
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
-| `<immintrin.h>`'s `_mm_*` with no body here | stops at the call: "undefined function _mm_set1_epi32" | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
+| `<immintrin.h>`'s `_mm_rcp_ps`, `_mm_rsqrt_ps`, `_mm256_rsqrt_ps` (a processor's own table) | declared only: a call is refused, or stops: "undefined function _mm_rsqrt_ps"; other names not in c/include are not declared | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
+| C23's `roundeven`, `roundevenf`, `roundevenl` of a value that is no constant | the link refuses it by name, as gcc's does here: musl 1.2.6 neither declares nor defines it (gcc has it in line only with `-msse4.1`); a constant is folded | c/SPEC §7.9 | the link | built (gcc's answer) |
 | `scalar_storage_order` big-endian, attribute or pragma | refused by name | c/SPEC §7.9, §14 | class `scalar-storage-order` | user 12-22 |
 | `ms_abi` and other calling conventions; address spaces; `weakref`, `ifunc`; `#pragma weak`, `redefine_extname`; options that change the layout | refused by name | c/SPEC §5.6, §14 | classes `by-design`, `abi`, `refused-option` | batch 12-22 |
 | `__bf16`, `_Float128x` arithmetic; integers of complex type past what gcc's tests use | refused by name | c/SPEC §14 | classes `by-design`, `complex-int` | batch 12-22 |
@@ -69,7 +71,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | ci, evaluator, image | recursion past 262,144 frames (ci alone 1<<20 until its own bound moves) | stops: "stack overflow", status 139 | pilot §33 | test/core/kernel/native-depth.c | user 12-22 |
 | evaluator | deep recursion with nested loops around the call | Go's fatal error, status 2, from about 126,000 to 247,000 frames | pilot §33 | none | built |
 | ci, evaluator, image | the system is crt's: some calls, flags and process relations of Linux it does not model | stops with an errno, or by name; each written down | c/SPEC §12.1 | test/c/run | batch 12-23, some built |
-| ci, evaluator, image | sockets, `epoll`, `eventfd`, `memfd_create`, `fallocate`, `copy_file_range`, `close_range` | the call answers -1 with ENOSYS | c/SPEC §12.1 | the generator's family `absent` (test/core/diff) | built |
+| ci, evaluator, image | sockets, `epoll`, `eventfd`, `memfd_create`; `close_range`'s `CLOSE_RANGE_UNSHARE` beside other threads | the call answers -1 with ENOSYS | c/SPEC §12.1 | the generator's family `absent` (test/core/diff) | built |
 | ci, evaluator, image | signals ignored or blocked by whoever starts the program | other: not taken over | c/SPEC §12.1 | none | built |
 | executable | `pthread_cancel`; an atomic object of a size libatomic serves; a thread-local aligned past a page, with threads | refused by name | pilot §29.2, §31 | test/core/exe/cancel.c | batch 12-22 |
 | executable | decimal floating point | refused: "a decimal type's (crt's)" | pilot §29.3 | none | batch 12-22 |
@@ -105,6 +107,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
+| a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class template's specialization's alignment where the class is needed complete | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
+| the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
+| an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
 | an exception nothing catches | other: the cleanups run, then the program ends with 134; g++ runs none | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
 | requirements that answer yes though ill-formed: a private member that a function template of a friend function's name asks for, `new T[2]{1, 2, 3}`, `(D &)1` with an ambiguous base | **unchecked** inside a requirement; refused outside | §51 | none | built |
@@ -165,6 +170,7 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 | a monitor released by a frame that did not take it, or still held at a method's end | other: IllegalMonitorStateException as the method ends, not at the instruction, so its own handlers miss it | §49.2 | b2j-known.edn, in test/core/kernel/jvm_eval | user 12-23 (outside) |
 | a `byte`, `char` or `short` argument out of its range (300 as a byte) | other: narrowed to 44 | §49.2 | none | batch 12-22 |
 | a NaN's payload in 4 rows; StackWalker and stack traces see the core's frames | other | §52.7 | test/core/kernel/class-diff-2-known.edn | built |
+| writing a class: a method's code of 65,536 bytes or more, a conditional branch of more than 32 KiB (`goto` and `jsr` are lengthened), a table or a constant's text past its 16-bit count | refused by name, never cut | doc/jvm/SPEC.md | by reading (arbace/repr/jvm/full.ae, assemble.ae) | built |
 
 ## 8. Clojure
 
@@ -260,6 +266,12 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 | a store to read-only memory | stops, but with 132 where Linux gives 139 | §44.9 | none | built |
 | 16-byte atomics but for arm64's pairs; an object not linked; an executable that is ELF32, position-independent or has PT_INTERP | refused by name | §44.9, §46.10 | none | built |
 | a jump through a table the lifting cannot read | stops, by name | §47.10 | test/core/kernel/mach-arm64-switch-unknown-cross.s and kin | built |
+| a function or a loop of more than 1 MiB of arm64 code (`b.cond`, `cbz`: 262,143 instructions; `tbz`: 8,191) | refused by name: no branch is lengthened; an image leaves the function to the evaluator, an executable is not built | §44 | none | built |
+| an object of 65,280 sections or more (ELF, COFF), of 255 or more (Mach-O, as llvm-mc) | refused by name | §44 | bin/repr-asm limits | built |
+| an assembler's literal past 64 bits, a data directive's value past its width, `.p2align` past 31, an octal escape past 255 | refused, as llvm-mc | §44 | bin/repr-asm limits | built |
+| COFF's `.comm` aligned to more than 32 bytes, or of 2^32 bytes or more | refused by name (llvm-mc stops at the first and cuts the second) | §44 | bin/repr-asm limits | built |
+| Mach-O's `.comm` of a negative alignment; `.build_version` numbers past 65535, 255 and 255 | refused by name (llvm-mc takes the first) | §44 | bin/repr-asm limits | built |
+| DWARF: a `.loc` column past 65,535, a line past 2^32 | written whole, where llvm-mc cuts it | §44 | none | built |
 
 ## 15. The passes
 

@@ -45,3 +45,31 @@ the seam, where crt's W faulted at the seam (mem-w-1223's control: each fails at
     (.Fill m at 0 16)
     (when [why (across m at b (fn [] (.Write l at b)))] (!= why "")
       (.Errorf t "clib's Lib.Write across the seam: %s" why))))
+
+(go/func TestLastGeneration "TestLastGeneration: a cell one generation below its last is used once more, at its last left, and a handle of an
+early generation is a stale one's trap throughout (sizes-1224: the generation came again after 2^31 uses, and the stale handle was the new
+cell's).\n"
+  [^{:tag (* testing/T)} t]
+  (let [b (NewBoundary)
+        use (fn ^string [^Handle h]
+              (let [^string why ""]
+                ((fn []
+                   (defer ((fn [] (when [r (recover)] (!= r nil) (set! why "trap")))))
+                   (.get b "test" h "r")))
+                why))
+        early (.New b "r" nil 0 0)
+        i (.Index early)]
+    (.Unmade b early)
+    (set! (.-gen (addr (aget (.-cells b) i))) (- lastGen 2))
+    (let [h1 (.New b "r" nil 0 0)]
+      (.Unmade b h1)
+      (let [h2 (.New b "r" nil 0 0)]
+        (when (or (!= (.Index h1) i) (!= (.Index h2) i) (!= (genOf h2) lastGen) (!= (use h2) ""))
+          (.Errorf t "the cell's last two generations: handles %#x %#x, %q" (conv uint64 h1) (conv uint64 h2) (use h2)))
+        (.Unmade b h2)
+        (let [h3 (.New b "r" nil 0 0)
+              h4 (.New b "r" nil 0 0)]
+          (when (or (== (.Index h3) i) (== (.Index h4) i))
+            (.Errorf t "a cell past its last generation used again: %#x %#x" (conv uint64 h3) (conv uint64 h4)))
+          (when (or (!= (use early) "trap") (!= (use h2) "trap") (!= (use h3) ""))
+            (.Errorf t "a stale handle taken: early %q, last %q, new %q" (use early) (use h2) (use h3))))))))
