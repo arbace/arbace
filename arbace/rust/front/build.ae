@@ -1038,7 +1038,12 @@
       ;; queue 827: ExprKind::InlineAsm (`asm!`, its operands not kept by the expansion): the unsafety check's operation; MIR
       ;; building refuses it (category)
       :inline-asm (mk e :inline-asm ty)
-      (unsupported "an expression" (or (:ast e) (:kind e))))))
+      ;; (rust-silent-3-1224: an `async`, `gen` or `async gen` block, all three the parser's Gen, by what it is)
+      (case (str (:ast e))
+        "Gen" (unsupported "an `async` or `gen` block, whose coroutine is not built")
+        "AsyncClosure" (unsupported "an async closure, whose coroutine is not built")
+        "Await" (unsupported "an `.await`, whose coroutine is not built")
+        (unsupported "an expression" (or (:ast e) (:kind e)))))))
 
 (defn- pointer-cast-kind [k]
   (let [s (str k) i (str/index-of s "(")] (if i (subs s (inc i) (str/last-index-of s ")")) "Unsize")))
@@ -1074,6 +1079,7 @@
              ;; std's catch_unwind reifies do_call into the intrinsic's `try_fn: unsafe fn(*mut u8)`, `ReifyFnPointer(Unsafe)`)
              :cast (cond (and (= :closure (first (:ty x))) (= :fnptr (first target))) (str "ClosureFnPointer(" (fnptr-safety target) ")")
                          (and (= :fndef (first (:ty x))) (= :fnptr (first target))) (str "ReifyFnPointer(" (fnptr-safety target) ")")
+                         (and (= :fnptr (first (:ty x))) (= :fnptr (first target))) "UnsafeFnPointer"   ; (rust-silent-3-1224: a safe one as an unsafe one)
                          ;; (queue 600c, board 600c-3: a mutable one made const; a const raw pointer to a trait object
                          ;; unsized to one, `*const dyn Any` to `*const dyn Any`, is Unsize)
                          ;; (queue 600k, the host's second review: and a mutable one to a trait object too, `*mut dyn Tr` to
@@ -3971,6 +3977,10 @@
             body-expr (if fn? {:node :expr :kind :block :block (:body n) :span (:span (:body n)) :hir-id [(first (:hir-id n)) :body]} (:expr n))
             info (tc/with-solver root (fn [] (closure-analyze (when fn? (map :pat (:params n))) body-expr res edition)))
             v {:res res :closures info}]
+        ;; (rust-silent-3-1224: what typeck could not ask of its closures, their captures not known there)
+        (when-let [needs (when (and tc/*refuse-calls* (seq info)) (seq (:closure-needs (meta res))))]
+          (let [by (into {} (for [[_ ci] info :when (= :closure (first (:ty ci)))] [(second (:ty ci)) {:kind (:kind ci) :tys (mapv :ty (:captures ci))}]))]
+            (tc/with-solver root (fn [] (tc/closure-needs-met! needs (fn [t] (get by (second t))))))))
         (when cache (swap! cache assoc (:id root) v))
         v)))
 
@@ -4346,7 +4356,9 @@
   (arbace.rust.front.exhaust: E0004, E0005)"
   [thir params const?]
   (when (and *refuse-unresolved* *unsafety-unit*)
-    (refuse-own! (body-check/check thir params const? *closure-kinds*))
+    ;; (rust-silent-3-1224: a repeated closure's Copy by its captures, `[f; 2]`)
+    (refuse-own! (binding [tc/*closure-caps* (fn [t] (when (contains? *closure-tys* (second t)) {:kind (get *closure-kinds* (second t)) :tys (get *closure-tys* (second t))}))]
+                   (body-check/check thir params const? *closure-kinds*)))
     (refuse-own! (exhaust/check thir params const-num))))
 
 (defn- check-mutability!

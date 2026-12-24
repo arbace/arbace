@@ -1,0 +1,62 @@
+(ns python.libpatch-cache-test
+  "pyi's patches of Lib (arbace.python.libpatch) and the IR cache (arbace.python.run, keyed by the mode and the text, no name):
+  Lib's module is compiled patched and a copy of it under another name as it stands, whichever is asked first, and again from
+  the cache (memo-sweep-1224). A program compiled ahead that imports both registers one code under the text's key, Lib's patched one
+  (memo-sweep-2-1224). The mutant (libpatch/*fault* \"any-name\") keeps what was asked first for both,
+  the mutant \"ahead\" registers both. The patches are
+  planted ones, a small module's: no tarball is read. PYI_WORK is a directory of the test's own."
+  (:require [arbace.python]
+            [arbace.python.aot :as aot]
+            [arbace.python.libpatch :as libpatch]
+            [arbace.python.run :as run]
+            [arbace.string :as str]))
+
+(defn- answers
+  "What the names compile to, asked in their order, then once more: [[NAME :patched|:plain] ...]. N makes the text this row's own."
+  [n names]
+  (let [source (str "row = " n "\n") sha (#'libpatch/sha256 source)]
+    (with-redefs-fn {#'libpatch/patches {"/pkg/mod.py" {sha [[] "patched_here = 1\n"]}}}
+      #(vec (for [f (concat names names)]
+              [f (let [r (run/compile-source "exec" f source)]
+                   (cond (not (str/starts-with? r "{")) r (str/includes? r "patched_here") :patched :else :plain))])))))
+
+(def ^:private lib "/lib/pkg/mod.py")
+(def ^:private copy "/home/mine.py")
+
+(defn- failing [base]
+  (vec (for [[i names] (map-indexed vector [[lib copy] [copy lib]])
+             [f got] (answers (+ (long base) (long i)) names)
+             :let [want (if (= f lib) :patched :plain)]
+             :when (not= got want)]
+         (str f " asked " (if (= f (first names)) "first" "second") ": " got ", not " want))))
+
+(defn- ahead
+  "What a program importing Lib's pkg.mod and a copy of it registers under their text's key when it is compiled ahead: [:patched
+  :plain ...], a module of the generated Go each; N makes the text this row's own"
+  [n]
+  (let [d (str (System/getenv "PYI_WORK") "/ahead-" n) source (str "row = " n "\n") sha (#'libpatch/sha256 source)
+        put (fn [p text] (let [f (java.io.File. (str d "/" p))] (.mkdirs (.getParentFile f)) (spit f text)))]
+    (put "main.py" "import pkg.mod\nimport mine\n")
+    (put "mine.py" source)
+    (put "lib/pkg/__init__.py" "")
+    (put "lib/pkg/mod.py" source)
+    (with-redefs-fn {#'libpatch/patches {"/pkg/mod.py" {sha [[] "patched_here = 1\n"]}}}
+      #(with-out-str (#'aot/cmd-program [(str d "/main.py") (str d "/src") "row" (str d "/lib")])))
+    (vec (for [^java.io.File f (sort-by str (file-seq (java.io.File. (str d "/src"))))
+               :when (.isFile f)
+               :let [text (slurp f)]
+               :when (str/includes? text (aot/aot-key "exec" source))]
+           (if (str/includes? text "patched_here") :patched :plain)))))
+
+(defn -main [& _]
+  (let [own (failing 1)
+        got (ahead 21)
+        own (cond-> own (not= [:patched] got) (conj (str "compiled ahead, the text's key registers " got ", not [:patched]")))
+        mutant (binding [libpatch/*fault* "any-name"] (failing 11))
+        both (binding [libpatch/*fault* "ahead"] (ahead 31))
+        bad (cond-> own (empty? mutant) (conj "the mutant any-name passes")
+                    (not= #{:patched :plain} (set both)) (conj (str "the mutant ahead registers " both ", not both")))]
+    (doseq [b bad] (println "FAIL " b))
+    (println (str "libpatch-cache-test: 8 answers and a program, " (count own) " failing; the mutant fails " (count mutant)))
+    (shutdown-agents)
+    (System/exit (if (seq bad) 1 0))))
