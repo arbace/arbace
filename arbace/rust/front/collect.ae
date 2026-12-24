@@ -229,7 +229,7 @@
                :else [:re-bound n]))
     ;; (queue 600e, slice 42e: an unsafe or non-Rust-ABI fn pointer's `{:safety :unsafe :abi "C"}` after its signature, core_check's)
     fnptr [:fnptr (cond-> {:inputs (mapv sty->ty (nth s 1)) :output (sty->ty (nth s 2))}
-                    (map? (nth s 3 nil)) (merge (select-keys (nth s 3) [:safety :abi])))]
+                    (map? (nth s 3 nil)) (merge (select-keys (nth s 3) [:safety :abi :c-variadic])))]
     dyn (let [[_ pr projs autos r] s]
           [:dyn {:principal (when (seq? pr) [(nth pr 1) (mapv sty->ty (nth pr 2))])
                  :projections (vec (for [p projs] [(nth p 1) (mapv sty->ty (nth p 2)) (sty->ty (nth p 3))]))
@@ -2111,6 +2111,7 @@
                    (if p [:param (:index p) nm] [:err nm]))
     ;; a fn pointer's elided lifetimes are its own binder's variables
     :fnptr [:fnptr {:inputs (binding [*elided* :fn-binder *binder-counter* (atom 0)] (mapv lower-ty (:inputs t)))
+                    :c-variadic (true? (:c-variadic t))
                     :output (binding [*elided* :erased] (if (:output t) (lower-ty (:output t)) unit))
                     :safety (when (and (seq? (:safety t)) (= 'Unsafe (first (:safety t)))) :unsafe)
                     :abi (let [x (:ext t)] (cond (= 'Implicit (head x)) "C"
@@ -2176,12 +2177,14 @@
     (some #(when (and (= nm (:name %)) (= "AssocTy" (:kind %))) (:path %)) (:children (get (:mods *std*) d)))))
 
 (defn- supertraits
-  "A trait ref's direct supertraits [[DEF ARGS] ...] (explicit_super_clauses_of: positive trait bounds on Self)"
+  "A trait ref's direct supertraits [[DEF ARGS] ...] (explicit_super_clauses_of: positive trait bounds on Self, those of a
+  `where Self: Send` too: rust-silent-4-1224)"
   [[d args]]
   (if (number? d)
     (let [t (:node (def-of d))]
       (binding [*scope* [(generics-of d)] *self-ty* nil]
-        (vec (for [b (:bounds t) :when (:trait b) :when (not= 'Maybe (head (:polarity b)))
+        (vec (for [b (concat (:bounds t) (mapcat :bounds (filter #(and (= :path (:kind (:ty %))) (= ["Self"] (map :ident (:segs (:path (:ty %)))))) (:where (:generics t)))))
+                   :when (:trait b) :when (not= 'Maybe (head (:polarity b)))
                    :let [tr (lower-trait-ref (:trait b) [:param 0 "Self"])] :when tr]
                [(first tr) (subst (second tr) args)]))))
     (vec (for [s (:supertraits (get (:traits *std*) d))]
@@ -2472,11 +2475,11 @@
           :else (let [pre (print-def-path parent parent-args) s (data-sym (def-of def))]
                   (str pre (when (seq pre) "::") s)))))))
 
-(defn- print-fn-sig-tail [inputs output]
-  (str "(" (str/join ", " (map print-ty inputs)) ")" (when-not (= output unit) (str " -> " (print-ty output)))))
+(defn- print-fn-sig-tail [inputs output & [variadic?]]
+  (str "(" (str/join ", " (cond-> (mapv print-ty inputs) variadic? (conj "..."))) ")" (when-not (= output unit) (str " -> " (print-ty output)))))
 
-(defn print-sig [{:keys [inputs output safety abi]}]
-  (str (when (= :unsafe safety) "unsafe ") (when (and abi (not= "Rust" abi)) (str "extern \"" abi "\" ")) "fn" (print-fn-sig-tail inputs output)))
+(defn print-sig [{:keys [inputs output safety abi c-variadic]}]
+  (str (when (= :unsafe safety) "unsafe ") (when (and abi (not= "Rust" abi)) (str "extern \"" abi "\" ")) "fn" (print-fn-sig-tail inputs output c-variadic)))
 
 (defn- fn-trait? [d] (contains? #{(lang "fn") (lang "fn_mut") (lang "fn_once")} d))
 
