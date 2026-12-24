@@ -14667,11 +14667,15 @@
                      (checking?) (fail :decl "a structured binding captured by a lambda")
                      (or *unevaluated* (not (#{:local :param} (:sto e)))) (:expr e)
                      :else (capture-field ctx e))
-      :capfield (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
+      ;; (cpp-loud-1224, the code generator: an init-capture of a lambda around this one, captured as a variable of it: `[x = 5] { int z = 9;
+      ;; return [=] { return z * 10 + x; }(); }` had read the inner closure's field of the same place, z)
+      :capfield (if (and (:lam e) (:lambda ctx) (not= (:lam e) (:cls (:lambda ctx))))
+                 (if *unevaluated* {:op :opaque :id -1 :ty (abi/non-ref (:ty e)) :cat :lv} (capture-field ctx e))
+                 (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
                   (field-node (var-node sid) (:cls (:lambda ctx)) (:i e))
-                  (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e)))
+                  (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e))))
       :field (let [tc (some-> (:fn-id ctx) fnd :cls)]
                ;; (cpp-rind, the checker: [expr.prim.id.general]/3 (C++23 /4), a non-static data member named outside an
                ;; unevaluated operand only in a member function of its class or of a class derived from it (its implicit this):
@@ -18107,7 +18111,7 @@
                 (fail :lambda "a capture of a generic lambda its definition did not name: " (if (= :this k) "this" (:name (var* k)))))
             mode (or (get (:explicit lam) k) (:default lam))
             ;; (cpp-diff-1223, the code generator: a structured binding, its entity the key, captured as the object it names)
-            v (cond (= :this k) nil (map? k) {:name nil :ty (:ty (:expr k))} :else (var* k))]
+            v (cond (= :this k) nil (map? k) {:name nil :ty (if (= :capfield (:e k)) (:ty k) (:ty (:expr k)))} :else (var* k))]
         ;; (cpp-indep3, the checker: a variable that is not captured is reported where it is named, at the node analyzed, and
         ;; the analysis goes on as if it were captured by reference, so the lambda's type stays what GCC deduces -- its
         ;; return type the variable's, cpp0x/lambda/lambda-err2.C's `[]() { return a(); }` still returning bool)
@@ -18225,7 +18229,7 @@
         i (count (:fields (abi/cls lid)))]
     (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname nm)))
     (swap! (:inits lam) conj [i (if byref {:i :bind :e e} (init-for ft e encl mode))])
-    (enter! fs nm {:e :capfield :i i}))))
+    (enter! fs nm (cond-> {:e :capfield :i i} (not (checking?)) (assoc :lam lid :ty ft))))))
 
 ;; (cpp-tmpl-a, the checker) The init-captures the `name = e` form does not cover ([expr.prim.lambda.capture]/1, /6): a
 ;; parenthesized initializer, `ts (args...)`, and an init-capture pack, `...args = e`; a braced one is left to the slice.
@@ -18287,7 +18291,7 @@
     (if-let [[_ x] (re-matches #"(?s)([A-Za-z_][A-Za-z_0-9]*)\s*\.\.\." nm)]
       (when-let [e (or (first (filter #(= :varpack (:e %)) (lookup scope x))) (pack-in-elements scope x))] (vec (:ids e)))
       (when (re-matches #"[A-Za-z_][A-Za-z_0-9]*" nm)
-        (let [e (first (lookup scope nm))] (when (= :binding (:e e)) [e]))))))
+        (let [e (first (lookup scope nm))] (when (or (= :binding (:e e)) (and (= :capfield (:e e)) (:lam e))) [e]))))))
 
 (defn- gen-explicit
   "The explicit captures `explicit` {key mode} with gen-capture-keys' of the lambda-introducer's `items`."
@@ -18704,6 +18708,7 @@
                                    (when-not (and w (not (contains? outside x))) (first (lookup (:scope ctx) x))))]
                       (when (and (not (checking?)) (= :varpack (:e e))) (doseq [k (:ids e)] (capture-field lctx k)))
                       (when (and (not (checking?)) (= :binding (:e e)) (#{:local :param} (:sto e))) (capture-field lctx e))
+                      (when (and (= :capfield (:e e)) (:lam e)) (capture-field lctx e))
                       (when (= :var (:e e))
                         (let [v (var* (:id e))]
                           (when (and (#{:local :param} (:storage v)) (:fn v))
