@@ -36906,6 +36906,10 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   structured binding's the referenced type, [dcl.struct.bind]/5 and /7 (`reference-address-compare.cpp`): `auto [k, v] = pair<int, int>(1, 2); decltype(k)` had been int &. In a
   closure that captures one by reference g++ 15.2 has int & for a tuple-like int, and int for a member int &; the text and clang++ not, nor we. A reference binds an object of a similar type directly, `const int *const &c = pi;`
   (`reference-similar-types.cpp`).
+- **A constant scalar initialized by an object of a class** (cpp-variant-visit-1224): `constexpr size_t j = i;` of an `integral_constant<size_t, 0>` i is read by the class's conversion
+  function, [dcl.init.general]/16.7, in the evaluator, as a template argument (`__get<j>(*this)`) and in a closure that names it without a capture. It had been refused, and inside a
+  `decltype` the refusal had dropped the function: every move of a `std::variant` with a non-trivial alternative was "no viable function among 0" in `<variant>`'s visitors. Rows:
+  `class-initialized-constant.cpp`, `class-initialized-argument.cpp`, `hdr-variant-move.cpp`.
 - **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
   where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
   read 0. Names in a closure written there, in a default member initializer and in a block's static's initializer count; those in a specialization's body do not, its statics then follow, as in

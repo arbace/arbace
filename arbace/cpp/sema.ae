@@ -8181,6 +8181,15 @@
 ;; (fault-classes-1223: and, in the code generator, the floating operands of an integral constant, const-int's)
 (def ^:dynamic *ce-fold* false)
 
+(defn- converted-init
+  "cpp-variant-visit-1224, the code generator: the analyzed initializer `e` of a scalar variable of type `vt`; one of class type by its
+  conversion function, [dcl.init.general]/16.7: `constexpr size_t j = i;` of an integral_constant i, <variant>'s visitors', had been \"not a
+  constant: the expression :var\", and an enumeration's or a double's the evaluator's crash."
+  [scope vt e]
+  (if (and (not (checking?)) (:ty e) (abi/class? (abi/unq (abi/non-ref (:ty e)))) (abi/scalar? (abi/unq vt)))
+    (let [i (init-for (abi/unq vt) e {:scope scope :statics (atom [])} :copy)] (if (= :expr (:i i)) (rv (:e i)) e))
+    e))
+
 (defn const-int
   "The value of the integral constant expression `n`; with a variable's type `vt`, its initializer's converted to it ([dcl.init]:
   fault-classes-1223, `const unsigned char c = 300;` had been read as 300, `const unsigned u = -1;` as -1)."
@@ -8192,7 +8201,8 @@
         ;; (queue 518: a variable's braced initializer of one element, the scalar it initializes, [dcl.init.list]/3.9:
         ;; integral_constant's `static constexpr T value {Value};` read by var-const-int in a constraint, cpp2a/concepts-pr67148.C's,
         ;; had been "not a constant: the expression :init-list")
-        e (if (and (= :init-list (:op e)) (= 1 (count (:items e)))) (rv (first (:items e))) e)]
+        e (if (and (= :init-list (:op e)) (= 1 (count (:items e)))) (rv (first (:items e))) e)
+        e (if vt (converted-init scope vt e) e)]
     ;; (fault-classes-1223: an operation on floating operands is the constant evaluator's, ce-eval; the cases below compute on integers)
     (letfn [(fp-op? [e] (and (#{:unop :binop :cmp :cond :land :lor :not} (:op e))
                              (some #(when-let [t (:ty (get e %))] (abi/floating? (abi/unq t))) [:e :l :r :c :then :else])))
@@ -9249,7 +9259,8 @@
                                                ;; (cpp-diff-5-1224, the code generator: a constexpr pointer or floating variable of namespace or class scope)
                                                (and (:cg-constexpr v) *ce-manifest* (not *ce-gaddr*) (not (checking?)))))
                      ;; (its initializer manifestly constant-evaluated: the variable is usable in constant expressions, CP378 (a))
-                     (ce-wrap (:ty v) (let [ix (rv (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))] (analyze {:scope (or (:def-scope v) *root*)} init)))]
+                     (ce-wrap (:ty v) (let [ix (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))]
+                                              (let [sc (or (:def-scope v) *root*)] (converted-init sc (:ty v) (rv (analyze {:scope sc} init)))))]
                                         ;; (cpp-small, H: a const variable, not constexpr, whose initializer is surely not constant:
                                         ;; the value not usable, at the read, [expr.const]/4 and /5.9, as g++ places it, not at the
                                         ;; initializer's operation: cpp23/constexpr-nonlit4.C's `return v;`)
@@ -20305,7 +20316,7 @@
           (nil? mode)
           (let [t (:ty v)
                 at0 (when (checking?) (some-> *at* deref))]
-            (if-let [c (when (and (:c t) (abi/integral? t) (:init-node v)) (try (const-int (:scope encl) (:init-node v)) (catch arbace.lang.ExceptionInfo _ nil)))]
+            (if-let [c (when (and (:c t) (abi/integral? t) (:init-node v)) (try (const-int (:scope encl) (:init-node v) (when-not (checking?) t)) (catch arbace.lang.ExceptionInfo _ nil)))]
               ;; (cpp-sema-rest3, the checker: marked with the variable, init-for's odr-use by a reference bound to it)
               (cond-> {:op :int :v c :ty (abi/unq t) :cat :pr}
                 (and (checking?) (string? (:name v)) (seq (:name v))) (assoc :cx-odr {:name (:name v) :node at0}))
