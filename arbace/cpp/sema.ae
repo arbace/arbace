@@ -14800,7 +14800,10 @@
         ;; (cpp-diff-1223, the checker too since cpp-checker-shared-1224: an aggregate from a list of one object of a class derived from it copies that object,
         ;; [dcl.init.list]/3.2, the parser's restored braces around it dropped)
         (and (abi/class? tu) (aggregate? tu) (derived-item tu src))
-        (init-for t (derived-item tu src) ctx :copy)
+        (let [x (derived-item tu src) d (class-id (:ty x))]
+          (when (> (count (base-subobjects d (:id tu))) 1)
+            (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls d)) "' to base class '" (:name (abi/cls (:id tu))) "'"))
+          (init-for t x ctx :copy))
         (and (abi/class? tu) (aggregate? tu))
         (let [c (abi/cls (:id tu))
               items (:items (brace-elide tu src))
@@ -15669,7 +15672,8 @@
     (cond
       ;; (cpp-diff-1223, the code generator: two operands of one enumeration by its underlying type, /5; a bool with a bool alone, /3; no
       ;; enumeration with a floating value, no arrays, no pointers to functions, and pointers by their composite type, /6)
-      (and gen? (enum? lt) (= (abi/unq lt) (abi/unq rt)))
+      ;; (the one enumeration in the checker too since cpp-checker-shared-1224: a defaulted <=> declared to return bool over one is deleted)
+      (and (enum? lt) (= (abi/unq lt) (abi/unq rt)))
       (let [ct (under lt)] {:op :cmp3 :l (convert-scalar a ct true) :r (convert-scalar b ct true) :ct ct :ty (ordering-type "strong_ordering") :cat :pr})
       (and gen? (or (not= (bool? lt) (bool? rt)) (and (enum? lt) (abi/floating? (abi/unq rt))) (and (enum? rt) (abi/floating? (abi/unq lt))) (and (enum? lt) (enum? rt))
                     (and (abi/arr? (abi/unq (:ty l))) (abi/arr? (abi/unq (:ty r))))))
@@ -15757,6 +15761,11 @@
     ;; compared for equality only with a pointer, a pointer to member, another std::nullptr_t or a null pointer constant: GCC's
     ;; "invalid operands of types 'int' and 'std::nullptr_t' to binary 'operator=='", cpp0x/nullptr07.C, nullptr10.C)
     (when (checking?)
+      ;; (cpp-checker-shared-1224: a scoped enumeration converts to nothing implicitly, [conv.prom]/3-4, so its comparison wants
+      ;; the same type on both sides, [expr.rel]/1, [expr.eq]/1, [expr.spaceship]/2: GCC's "no match for 'operator<'")
+      (let [a (abi/unq lt) b (abi/unq rt) scoped? (fn [t] (and (abi/enum? t) (:scoped (abi/enm (:id t))))) one? (fn [t] (or (abi/enum? t) (abi/arith? t) (abi/ptr? t)))]
+        (when (and (#{"==" "!=" "<" ">" "<=" ">=" "<=>"} o) (or (scoped? a) (scoped? b)) (one? a) (one? b) (not (and (abi/enum? a) (abi/enum? b) (= (:id a) (:id b)))))
+          (fail :nomatch "no match for 'operator" o "' (operand types are '" (cx-tyname lt) "' and '" (cx-tyname rt) "')")))
       (let [ln (= :nullptr (abi/bn (abi/unq lt))) rn (= :nullptr (abi/bn (abi/unq rt)))
             other (if ln rt lt) oe (if ln r l)]
         (when (and (or ln rn)
