@@ -19,6 +19,13 @@
 # (options-silent-1224: std-alloc-*, the allocation functions a standard has).
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
+# cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
+# cpp-ref-cast-1224: ref-cast-ambiguous, a C-style cast to a reference that two conversion functions bind, refused by name.
+# cpp-ref-cast-2-1224: ref-cast-unbound, a static_cast to a reference that only an explicit constructor could make a temporary for, refused.
+# cpp-headers-7-1224: hdr7-fold-* (folds in a dependent decltype of a function template's signature) with NAME.names, the mangled names
+# of the program's definitions but main's, sorted, as g++ 15.2 and clang++ 23 name them (alike, main's runs): a name no other unit
+# could link to is silent here, the program's own calls naming it alike.
+# cpp-loud-1224: NAME.ci-refused, a program generated whose lowered C, right through gcc, ci's build refuses naming that text (abi-int128-va).
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
@@ -58,8 +65,19 @@ for n in $names; do
     then ok "$n: clang's calls of the inheriting constructors"
     else bad "$n: the inheriting constructors' calls differ from clang's: $(diff <(calls_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.calls" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
+  names_of() { grep '^define' "$1" | sed -E 's/^[^@]*@(_Z[A-Za-z0-9_]*)\(.*/\1/; t; d' | sort -u; }
+  if [ -f "$d/$n.names" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(names_of "$w/gen/gen.ll") "$d/$n.names"
+    then ok "$n: the compilers' mangled names"
+    else bad "$n: the mangled names differ from the compilers': $([ -f "$w/gen/gen.ll" ] && diff <(names_of "$w/gen/gen.ll") "$d/$n.names" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+  fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
   "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
+  if [ -f "$d/$n.ci-refused" ]; then
+    if [ "$st" != 0 ] && [ ! -s "$w/out" ] && grep -qF "$(cat "$d/$n.ci-refused")" "$w/err"; then ok "$n: generated, and refused by name by ci ($(cat "$d/$n.ci-refused"))"
+    else bad "$n: ci does not refuse it as $(cat "$d/$n.ci-refused") (status $st)"; fi
+    continue
+  fi
   if [ "$st" = 0 ] && cmp -s "$w/out" "$d/$n.out"; then ok "$n: status 0, the references' output"
   else bad "$n: status $st, $(diff "$w/out" "$d/$n.out" | grep '^[<>]' | head -4 | tr '\n' ' ') $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/err" | tail -1)"; fi
 done

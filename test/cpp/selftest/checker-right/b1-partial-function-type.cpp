@@ -1,0 +1,1 @@
+template <class T> struct Fn; template <class R, class... A> struct Fn<R(A...)> { int n(); }; template <class R, class... A> int Fn<R(A...)>::n() { return sizeof...(A); } int main() { Fn<int(int, char)> f; return f.n() - 2; }

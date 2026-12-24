@@ -1,0 +1,11 @@
+// cpp-loud-1224: members of a partial specialization of a member template defined outside its class ([temp.spec.partial.member])
+extern "C" int printf(const char *, ...);
+#define P(...) printf("%d %d %d %d\n", __VA_ARGS__)
+namespace pm1 {
+template <class A> struct O { template <class B> struct I { int f(); }; template <class B> struct I<B *> { int f(); static int s; }; }; template <class A> template <class B> int O<A>::I<B>::f() { return 1; } template <class A> template <class B> int O<A>::I<B *>::f() { return 2 + sizeof(B); } template <class A> template <class B> int O<A>::I<B *>::s = 7; void run() { P(O<int>::I<int>().f(), O<int>::I<char *>().f(), O<int>::I<char *>::s, 0); }
+}
+namespace pm2 {
+template <class X, class Y> struct pr {}; template <class A> struct O { template <class B, int N = 1> struct I { int f(); }; template <class B> struct I<B *, 2> { int f(); static int s; I(int); ~I(); int m; struct In { int g(); }; }; template <class X, class Y> struct I<pr<X, Y>, 3> { int f(); }; template <class... T> struct V { int f(); }; template <class T, class... U> struct V<T, U...> { int f(); }; }; 
+template <class Q> template <class B, int N> int O<Q>::I<B, N>::f() { return 1; } template <class Q> template <class Z> int O<Q>::I<Z *, 2>::f() { return 20 + sizeof(Z) + sizeof(Q) + m; } template <class Q> template <class Z> int O<Q>::I<Z *, 2>::s = sizeof(Q) * 100; template <class Q> template <class Z> O<Q>::I<Z *, 2>::I(int k) : m(k) {} template <class Q> template <class Z> O<Q>::I<Z *, 2>::~I() { printf("~%d ", m); } template <class Q> template <class Z> int O<Q>::I<Z *, 2>::In::g() { return 77; } template <class Q> template <class U, class V> int O<Q>::I<pr<U, V>, 3>::f() { return sizeof(U) * 10 + sizeof(V); } template <class Q> template <class... T> int O<Q>::V<T...>::f() { return 5; } template <class Q> template <class T, class... U> int O<Q>::V<T, U...>::f() { return 6 + sizeof...(U); } void run() { { O<int>::I<char *, 2> i(3); int r = i.f(); P(r, O<char>::I<int *, 2>::s, O<int>::I<int>().f(), O<int>::I<int *, 2>::In().g()); } P(O<int>::I<pr<char, short>, 3>().f(), O<int>::V<>().f(), O<int>::V<int, int, int>().f(), 0); }
+}
+int main() { pm1::run(); pm2::run(); }
