@@ -33606,8 +33606,9 @@ saves, resets and raises by the rest of `fenv`: 575 bytes, the processor's.
 ### 46.10 What was read and not said (mach-silent-1224)
 
 The lifting of the three machines was read for silent defaults: an answer given where the bytes, the object or the kernel say something
-else. Twelve were cured. `arbace.kernel.asm.silent`'s rows hold them, the `:file` rows of `bin/core-kernel asm-sample`; 38 of the 51 fail
-on the code before. The others are the neighbours that must stay as they are.
+else. Twelve were cured. `arbace.kernel.asm.silent`'s rows hold them, the `:file` rows of `bin/core-kernel asm-sample`; 38 of the first
+51 fail on the code before, and seven came from the review. The others are the
+neighbours that must stay as they are.
 
 | Where | It was | It is |
 |---|---|---|
@@ -33617,10 +33618,10 @@ on the code before. The others are the neighbours that must stay as they are.
 | arm64 UQSUB, UQXTN of 16-bit elements | QC as it was | set when one saturates (§47.12) |
 | amd64, `66` beside REX.W on MOVHLPS, MOVLHPS, MOVNTI, LDMXCSR, STMXCSR, LFENCE, MFENCE, SFENCE | the prefix dropped | the modifier `:data16`, which no row has: refused by name. The processor: SIGILL |
 | amd64, REX before REX2 | the REX dropped | no instruction (Intel's APX: #UD; this processor has no APX, llvm-mc takes it) |
-| an ELF32 object of the same machine (x32, ILP32, rv32), and SHT_REL | read as 64-bit, and with addends of 0 | refused by the linker and by the lifting |
+| an ELF32 object of the same machine (x32, ILP32, rv32), and SHT_REL | read as 64-bit, and with addends of 0 | refused by the linker and by the lifting; not `.llvm.call-graph-profile`'s SHT_REL, whose `R_*_NONE`s have no addend (clang's object with a profile) |
 | arm64 `MOVW_UABS_G0`, `G1`, `G2` | cut | held to 16, 32 and 48 bits, in ld.lld 23.1.5's words |
 | arm64 `TLSLE_LDST*_TPREL_LO12` without `_NC` | cut to 12 bits | held to them (AAELF64); our own words, as ld.lld 23 has no such type |
-| arm64, a weak symbol nobody defines, relative to the place | address 0, or out of range | BL, B, CBZ and TBZ go to the next instruction; ADR, ADRP, PREL give the place: ld.lld's bytes |
+| arm64, a weak symbol nobody defines, relative to the place | address 0, or out of range | BL, B, CBZ, TBZ and MOVW_PREL count from the next instruction; ADR, LDR (literal), PREL and ADRP give the place, but ADRP of a hidden or internal one address 0's page: ld.lld's bytes |
 | the system call's number (amd64, arm64), rt_sigaction's signal | 64 bits looked at | 32, as Linux does; riscv64's a7 stays whole (`mach-{amd64,arm64}-number-high.s`) |
 | an executable that is ELF32, another machine's, not ET_EXEC, with PT_INTERP or program headers of another size | loaded | refused by name, `:executable` |
 

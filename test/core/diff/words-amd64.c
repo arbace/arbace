@@ -21,7 +21,7 @@ static unsigned long long in[16]={0x10000200,3,0x5,0x10000210,0x10000240,0x11000
 // ucontext's order: r8..r15 rdi rsi rbp rbx rdx rax rcx rsp rip efl
 static const int at[16]={13,14,12,11,15,10,9,8,0,1,2,3,4,5,6,7};
 static void on(int s,siginfo_t*i,void*u_){ucontext_t*u=u_;
- if(state==0){ state=1; back=*u; for(int k=0;k<16;k++)u->uc_mcontext.gregs[at[k]]=in[k]; u->uc_mcontext.gregs[16]=out[17]; u->uc_mcontext.gregs[17]=fl; for(int k=0;k<32;k++){unsigned long long v=(k*0x0123456789abcdefull)^(k%3?0x3ff0000000000000ull:0x40490fdb3f800000ull); memcpy((char*)u->uc_mcontext.fpregs->_xmm+8*k,&v,8);} u->uc_mcontext.fpregs->mxcsr=0x1f80; }
+ if(state==0){ state=1; back=*u; for(int k=0;k<16;k++)u->uc_mcontext.gregs[at[k]]=in[k]; u->uc_mcontext.gregs[16]=out[17]; u->uc_mcontext.gregs[17]=fl; for(int k=0;k<32;k++){unsigned long long v=(k*0x0123456789abcdefull)^(k%3?0x3ff0000000000000ull:0x40490fdb3f800000ull); memcpy((char*)u->uc_mcontext.fpregs->_xmm+8*k,&v,8);} u->uc_mcontext.fpregs->mxcsr=0x1f80; memset(u->uc_mcontext.fpregs->_st,0,128); }
  else { state=2; sig=s; for(int k=0;k<16;k++)out[k]=u->uc_mcontext.gregs[at[k]]; out[16]=u->uc_mcontext.gregs[17]; out[17]=u->uc_mcontext.gregs[16]-(s==SIGTRAP);
   memcpy(xo,u->uc_mcontext.fpregs->_xmm,256); mxo=u->uc_mcontext.fpregs->mxcsr; long long f=u->uc_mcontext.gregs[17]; (void)f; u->uc_mcontext.gregs[17]=back.uc_mcontext.gregs[17]; for(int k=0;k<17;k++)u->uc_mcontext.gregs[k]=back.uc_mcontext.gregs[k]; }}
 int main(){ static char alt[65536]; stack_t st={.ss_sp=alt,.ss_size=sizeof alt}; sigaltstack(&st,0);
