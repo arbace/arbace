@@ -541,6 +541,14 @@
   [t]
   (let [t (repr t) d (desc t)]
     (if (= :Tpoly (d 0)) (instance-univars (d 2) (vec (repeatedly (count (d 2)) #(newvar))) (d 1)) t)))
+(defn poly-scheme
+  "A polytype's body with its universal variables generic, a value's scheme: itself when t is none"
+  [t]
+  (let [t (repr t) d (desc t) saved @current-level]
+    (if (not= :Tpoly (d 0)) t
+      (try (reset! current-level generic-level)
+           (instance-univars (d 2) (mapv (fn [u] (newvar ((desc u) 1))) (d 2)) (d 1))
+           (finally (reset! current-level saved))))))
 (defn instance-list [ts] (let [m (atom {})] (mapv #(copy-with % m) ts)))
 
 (defn subst
@@ -566,6 +574,7 @@
 
 (def ^:dynamic *find-type* (fn [p] nil))
 
+(def ^:dynamic *reify* "Ctype.reify for a GADT pattern's unification: (fn [t]), or nil" nil)
 (def ^:dynamic *gadt-equation*
   "In a GADT pattern: (fn [t1 t2] added?) adds a local equation for a locally abstract type (Ctype's pattern mode)"
   nil)
@@ -999,12 +1008,23 @@
           ;; Ctype.unify2: the heads expanded, so an abbreviation's parameters its expansion drops stay apart
           (unify (expand-head-unif t1) (expand-head-unif t2))
           (and (= :Tconstr (d1 0) (d2 0)) (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1)))))
+          (if (and *reify* *gadt-equation* (= :Pdot ((d1 1) 0)) (seq (d1 2))
+                   (or (not (identical? t1 (repr (expand-head-unif t1))))
+                       (let [decl (*find-type* (d1 1))] (or (nil? decl) (= :abstract ((:kind decl) 0))))))
+            ;; Ctype.unify3 in pattern mode: an abstract type of a module's keeps a parameter apart unless it is injective; the variables
+            ;; in it are reified all the same (#13579: `type 'a t = unit` behind a functor's parameter)
+            (let [e1 (expand-head-unif t1) e2 (expand-head-unif t2)]
+              (if-not (and (identical? (repr e1) t1) (identical? (repr e2) t2))
+                (unify e1 e2)
+                (let [decl (*find-type* (d1 1)) n (count (d1 2))]
+                  (doseq [[i a b] (map vector (if decl (map #(vmem? v-inj %) (decl-variance decl n)) (repeat n false)) (d1 2) (d2 2))]
+                    (if i (unify a b) (do (*reify* a) (*reify* b)))))))
           ;; Ctype.unify3 links the first to the second before their arguments, so that two recursive ones (`'a it as 'a`) end: here
           ;; a pair met again inside its own arguments' unification is taken as equal
           (when-not (some (fn [[a b]] (and (identical? a t1) (identical? b t2))) @unifying)
             (let [saved @unifying]
               (reset! unifying (cons [t1 t2] saved))
-              (try (unify-list (d1 2) (d2 2)) (finally (reset! unifying saved)))))
+              (try (unify-list (d1 2) (d2 2)) (finally (reset! unifying saved))))))
           ;; Ctype.unify3: an object linked to the abbreviation it is unified with (not to its expansion)
           (and (= :Tconstr (d1 0)) (identical? (repr (expand-head-unif t1)) t2)) nil
           (and (= :Tconstr (d2 0)) (identical? (repr (expand-head-unif t2)) t1)) nil
@@ -1671,6 +1691,45 @@
                                   (row-fields row)))))
       false)))
 
+;; Typedecl_immediacy as the attributes promise it, 2 an integer everywhere (Always), 1 on 64 bits (Always_on_64bits), 0 unknown;
+;; apart from :immediate, which says how a value lies here: a record marked [@@unboxed] is boxed by us
+(declare immediacy-of unboxed-representation)
+(def ^:dynamic *immediacy-of* "The types whose immediacy is being asked" #{})
+(defn declared-immediacy
+  "Typedecl_immediacy.compute_decl"
+  [{:keys [kind manifest immediate immediate-attr unboxed]}]
+  (case (kind 0)
+    :variant (let [c (first (kind 1))]
+               (cond (or unboxed (:unboxed c)) (or (some-> (unboxed-representation (if (:inlined c) (:type (first (:inlined c))) (first (:args c)))) immediacy-of) 0)
+                     (every? #(empty? (:args %)) (kind 1)) 2
+                     :else 0))
+    :record (if unboxed (or (some-> (unboxed-representation (:type (first (kind 1)))) immediacy-of) 0) 0)
+    :abstract (cond manifest (immediacy-of manifest) (= :immediate64 immediate-attr) 1 (or immediate-attr immediate) 2 :else 0)
+    0))
+
+(defn immediacy-of
+  "Ctype.immediacy: its declaration's, whatever the arguments"
+  [t]
+  (let [t (expand-head-opt t) d (desc t)]
+    (cond (not= :Tconstr (d 0)) (if (immediate? t) 2 0)
+          (contains? *immediacy-of* (d 1)) 0
+          :else (binding [*immediacy-of* (conj *immediacy-of* (d 1))] (or (some-> (*find-type* (d 1)) declared-immediacy) 0)))))
+
+(defn- unboxed-representation
+  "Typedecl_unboxed.get_unboxed_type_representation: a type marked [@@unboxed] is its argument, at the parameters' instances; nil after 100 steps"
+  [t]
+  (loop [t t fuel 100]
+    (let [t (expand-head-opt t) d (desc t) decl (when (= :Tconstr (d 0)) (*find-type* (d 1))) c (when (:unboxed decl) (first ((:kind decl) 1)))]
+      (cond (nil? c) t
+            (zero? fuel) nil
+            :else (recur (let [m (atom {}) ps (mapv #(instance-with m %) (:params decl))
+                               a (instance-with m (cond (:inlined c) (:type (first (:inlined c))) (= :record ((:kind decl) 0)) (:type c) :else (first (:args c))))]
+                           (when (= (count ps) (count (d 2))) (dorun (map (fn [p i] (when (= :Tvar ((desc p) 0)) (try-unify (unify p i)))) ps (d 2))))
+                           a)
+                         (dec fuel))))))
+
+(defn attr-immediacy [attr] (case attr nil 0 false 0 :immediate64 1 2))
+
 (declare value-kind*)
 
 (defn value-kind
@@ -1864,8 +1923,9 @@
                     arg (if (is-optional l)
                           (let [a (expand-head (d 2)) ad (desc a)]
                             (if (and (= :Tconstr (ad 0)) (= (ad 1) path-option)) (first (ad 2)) (d 2)))
-                          (d 2))]
-                (paren 0 (str lab (type-text names arg 1) " -> " (type-text names (d 3) 0))))
+                          (d 2))
+                    poly? (= :Tpoly ((desc arg) 0))]
+                (paren 0 (str lab (when poly? "(") (type-text names arg 1) (when poly? ")") " -> " (type-text names (d 3) 0))))
       :Ttuple (paren 1 (str/join " * " (map (fn [[l x]] (str (when l (str l ":")) (type-text names x 2))) (d 1))))
       :Tconstr (let [args (d 2) n (*path-name* (d 1))]
                  (case (count args)
