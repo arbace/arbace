@@ -6070,6 +6070,148 @@
                    [:forall names [] (replace-metas (zipmap ms (map (fn [x] [:tv x]) names)) k)])
                  (default-kind k)))))))
 
+;;; ------------------------------------------------------------------------------------------
+;;; The written types' kinds (haskell-wrong-2-1224: nine programs of ill-kinded types were taken)
+
+;; A check of its own beside the inference: the kinds are :star, :con, [:-> a b] and [:? n] (not known), a mismatch refused
+;; only between two known ones, so that a kind this checker cannot see (polymorphic, a representation's, a family's) passes
+
+(defn- k-walk [s k]
+  (if (and (vector? k) (= :? (first k)) (contains? @s (second k))) (recur s (@s (second k))) k))
+
+(defn- k-occurs? [s n k]
+  (let [k (k-walk s k)]
+    (cond (not (vector? k)) false
+          (= :? (first k)) (= n (second k))
+          :else (or (k-occurs? s n (nth k 1)) (k-occurs? s n (nth k 2))))))
+
+(defn- k-unify
+  "false when the two kinds surely differ"
+  [s a b]
+  (let [a (k-walk s a) b (k-walk s b)]
+    (cond
+      (= a b) true
+      (and (vector? a) (= :? (first a))) (do (when-not (k-occurs? s (second a) b) (swap! s assoc (second a) b)) true)
+      (and (vector? b) (= :? (first b))) (recur s b a)
+      (and (vector? a) (vector? b)) (and (k-unify s (nth a 1) (nth b 1)) (k-unify s (nth a 2) (nth b 2)))
+      :else false)))
+
+(def ^:private k-count (atom 0))
+(defn- k-var [] [:? (swap! k-count inc)])
+
+(defn- k-of-form
+  "A kind as this checker's: Type and Constraint and their arrows, anything else not known"
+  [k]
+  (let [k (deep-expand (zonk k))]
+    (cond
+      (= k (deep-expand star-kind)) :star
+      (= :forall (first k)) (k-var)
+      (= :tc (first k)) (cond (= k constraint-kind) :con
+                              (and (= fun-tc (second k)) (= 2 (count (nth k 2)))) [:-> (k-of-form (first (nth k 2))) (k-of-form (second (nth k 2)))]
+                              :else (k-var))
+      :else (k-var))))
+
+(declare k-type k-pred)
+
+(defn- k-apply
+  "The kind of a thing of kind k applied to types, or nil on a mismatch"
+  [s env k ts]
+  (reduce (fn [k t]
+            (when k
+              (let [a (k-type s env t) r (k-var)]
+                (when (and a (k-unify s k [:-> a r])) r))))
+          k ts))
+
+(defn- k-class
+  "A class's parameters' kinds: the module's inferred ones, an imported class's from its methods' types; else not known"
+  [s c]
+  (let [ci (get @*classes* c)
+        own (:kind ci)
+        tvs (:tvs ci)]
+    (cond
+      own (loop [k (k-of-form (if (= :forall (first own)) (nth own 3) own)) out []]
+            (if (and (vector? k) (= :-> (first k))) (recur (nth k 2) (conj out (nth k 1))) out))
+      (seq tvs) (let [ps (vec (repeatedly (count tvs) k-var))]
+                  (doseq [mn (:methods ci) :let [t (get @*genv* mn)] :when (and (vector? t) (= :forall (first t)))]
+                    (let [env (atom (zipmap tvs ps))
+                          try-s (atom @s)]
+                      ;; a method that does not fit teaches nothing
+                      (when (k-type try-s env (nth t 3)) (reset! s @try-s))))
+                  ps)
+      :else nil)))
+
+(defn- k-type
+  "The kind of a type, or nil on a mismatch"
+  [s env t]
+  (let [t (expand t)
+        vk (fn [v] (or (get @env v) (let [k (k-var)] (swap! env assoc v k) k)))]
+    (case (first t)
+      :tv (vk (second t))
+      :app (k-apply s env (k-type s env (nth t 1)) [(nth t 2)])
+      :forall (let [env (atom (apply dissoc @env (nth t 1)))]
+                (when (every? (fn [p] (k-pred s env p)) (nth t 2)) (k-type s env (nth t 3))))
+      :tc (let [n (second t) as (nth t 2)]
+            (cond
+              (and (= fun-tc n) (= 2 (count as)))
+              (when (every? (fn [a] (when-let [k (k-type s env a)] (k-unify s k :star))) as) :star)
+              (or (some-> *families* deref (get n))
+                  (and (vector? n) (#{"GHC.Internal.Tuple" "GHC.Internal.Types" "GHC.Internal.Prim"} (nmod n))
+                       (re-find #"^(Tuple|Sum|Unit|Solo|FUN|~|Coercible)" (str (occ n)))))
+              (do (doseq [a as] (k-type s env a)) (k-var))
+              (= list-tc n) (k-apply s env [:-> :star :star] as)
+              (some-> *classes* deref (get n))
+              (let [ps (k-class s n)]
+                (if (and ps (<= (count as) (count ps)))
+                  (when (every? true? (map (fn [p a] (boolean (when-let [k (k-type s env a)] (k-unify s p k)))) ps as))
+                    (reduce (fn [acc p] [:-> p acc]) :con (reverse (drop (count as) ps))))
+                  (k-var)))
+              :else (let [k (when-let [[_ k] (tycon-kind n)] (k-of-form k))]
+                      (k-apply s env (or k (k-var)) as))))
+      (k-var))))
+
+(defn- k-pred [s env [c ts]]
+  (case c
+    (:cvar :qc) true
+    (let [k (k-type s env [:tc c ts])] (boolean (and k (k-unify s k :con))))))
+
+(defn- k-closed
+  "Is a quantified type well-kinded: its context's constraints and its body of kind `as`"
+  [t as]
+  (let [s (atom {}) env (atom {})
+        [preds body] (if (= :forall (first t)) [(nth t 2) (nth t 3)] [[] t])]
+    (and (every? (fn [p] (k-pred s env p)) preds)
+         (boolean (when-let [k (k-type s env body)] (k-unify s k as))))))
+
+(defn- check-kinds!
+  "The module's signatures, instance heads and constructor fields"
+  [tycl decls sigs]
+  (let [bad (fn [what] (error! "kind mismatch in " what))
+        sig (fn [hs] (binding [*errors* nil] (try (sig-type hs) (catch Throwable _ nil))))]
+    (doseq [s sigs :let [v (lval s)] :when (= 'TypeSig (con v))
+            :let [hs (arg (arg v 3) 2)] :when (not (wildcard-context? hs))]
+      (when-let [t (sig hs)]
+        (when-not (k-closed t :star) (bad (str "the type signature of ‘" (str/join ", " (map (comp occ nm) (arg v 2))) "’")))))
+    (doseq [d decls :let [v (lval d)] :when (and (= 'InstD (con v)) (= 'ClsInstD (con (arg v 2))))]
+      (when-let [t (sig (arg (arg (arg v 2) 2) 2))]
+        (when-not (k-closed t :con) (bad "an instance head"))))
+    (doseq [t tycl :when (= 'DataDecl (con t))
+            :let [tn (nm (arg t 2))
+                  s (atom {}) shared (atom {})]]
+      (doseq [c (:cons (get @*tycons* tn))
+              :let [ct (get @*genv* c)]
+              :when (and (= :forall (first ct)) (not (get-in @*cons* [c :gadt])))]
+        (let [[_ names ctx body] ct
+              [args res] (loop [b body as []]
+                           (if (and (= :tc (first b)) (= fun-tc (second b)))
+                             (recur (second (nth b 2)) (conj as (first (nth b 2))))
+                             [as b]))
+              params (set (keep (fn [r] (when (= :tv (first r)) (second r))) (nth res 2 nil)))
+              env (atom (select-keys @shared params))]
+          (when-not (and (every? (fn [p] (k-pred s env p)) ctx)
+                         (every? (fn [a] (when-let [k (k-type s env a)] (k-unify s k :star))) args))
+            (bad (str "the constructor ‘" (occ c) "’")))
+          (swap! shared merge (select-keys @env params)))))))
+
 (defn- data-decl!
   "A data or newtype declaration (DataDecl ext name tyvars fixity defn); with opts a data family instance's: :tn its
   representation tycon (GHC's R:FamTys), :tvn its variables, :res-of its head (the family applied to its patterns)
@@ -7568,6 +7710,7 @@
             ;; HF10-P5 (a): desugared as GHC's dsFImport does (ds-fimport); one it does not take stays the placeholder tostg drops
             ;; (queue 364: desugared as dsForeigns' does, the imports last to first (tcg_fords' order), each with its stub:
             ;; a capi import's wrapper number is the module's next; the bindings in source order)
+            _ (when-not (seq @*errors*) (check-kinds! tycl decls sigs))
             fis (vec (for [d decls :let [v (lval d)] :when (and (= 'ForD (con v)) (= 'ForeignImport (con (arg v 2))))
                            :let [fi (arg v 2) n (nm (arg fi 2))]]
                        [n (sig-type (arg fi 3)) (arg fi 4)]))
