@@ -1164,7 +1164,7 @@ in templates and lambdas (`lambda-constraint.cpp`). A declaration's default argu
 parameters' names, whatever the definition calls them (`declaration-names.cpp`). A member outside a partial specialization is found by its
 qualifier after preprocessing; one that names no specialization declared before is refused, never the primary template's
 (`partial-outside.cpp`). Of two specializations that differ by a constraint alone the template-head tells which, and a qualifier may leave out
-default arguments (`member-qualifiers.cpp`). A member of a member class template of a class template is defined outside both
+default arguments (`member-qualifiers.cpp`); members that differ by `&`, `&&`, const or volatile alone each have their own body (`ref-qualified-members.cpp`). A member of a member class template of a class template is defined outside both
 (`nested-template-members.cpp`); refused by name are one of a partial specialization of the member template, one more than one class
 template deep, and an explicit specialization `template <> template <> int A<char>::M<char>::g()`. A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
 typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`).
