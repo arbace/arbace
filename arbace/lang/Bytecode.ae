@@ -638,9 +638,33 @@
         (== n 1) one
         (== n 0) (if (.-iface k)
                      first
-                     (Bytecode/throwing k first 9 (java-str "Method " (.replace (.-iname k) \/ \.) "." (.-name first) (.-desc first)
+                     (Bytecode/throwing k first 9 (java-str "Method " (.-iname k) "." (.-name first) (.-desc first)
                                                             " is abstract")))
         :else (Bytecode/throwing k first 3 (.toString sb)))))
+
+  ;; whether an interface of the program's above x declares a default: HotSpot then processes x's defaults
+  (method ^:private ^:static aDefault ^boolean [^Compiler$CF$Klass x]
+    (when (nil? x) (return false))
+    (when (.-iface x)
+      (let [it (.iterator (.values (.-methods x)))]
+        (while (.hasNext it)
+          (when (== 0 (bit-and-int (.-flags (cast Compiler$CF$Meth (.next it))) 0x040A)) (return true)))))
+    (when (some? (.-ifaces x))
+      (loop [^int i 0]
+        (when (< i (alength (.-ifaces x)))
+          (when (Bytecode/aDefault (aget (.-ifaces x) i)) (return true))
+          (recur (unchecked-inc-int i)))))
+    (Bytecode/aDefault (.-sup x)))
+
+  ;; HotSpot's message of the method of key that it gives class k, no class of k's declaring it, when the defaults above k leave
+  ;; it abstract (defaultMethods.cpp's create_defaults_and_exceptions): k's name, an abstract class's too; nil when there is none
+  (method ^:static reabstracted ^String [^Compiler$CF$Klass k ^String key]
+    (when (or (nil? k) (.-iface k) (not (Bytecode/aDefault k))) (return nil))
+    (loop [^Compiler$CF$Klass x k]
+      (when (some? x)
+        (when (some? (.declared x key)) (return nil))
+        (recur (.-sup x))))
+    (java-str "Method " (.-iname k) "." key " is abstract"))
 
   ;; a method of k like m (its name, descriptor and parameters) that throws the error of kind and message msg
   (method ^:private ^:static throwing ^Compiler$CF$Meth [^Compiler$CF$Klass k ^Compiler$CF$Meth m ^int kind ^String msg]
@@ -890,6 +914,14 @@
           (when (some? sk)
             (let [sbc (Bytecode/ofKlass sk)]
               (when (some? sbc) (Bytecode/link sbc)))))
+        ;; (its own direct ones, HotSpot's InstanceKlass::link_class_impl; not linked before core-verify-1224)
+        (let [is (.-ifaces (.-k bc))]
+          (when (some? is)
+            (loop [^int i 0]
+              (when (< i (alength is))
+                (let [ibc (Bytecode/ofKlass (aget is i))]
+                  (when (some? ibc) (Bytecode/link ibc)))
+                (recur (unchecked-inc-int i))))))
         (BytecodeVerifier/verifyClass bc)
         (set! (.-linked bc) true)
         (catch Throwable e
@@ -918,7 +950,7 @@
 ;; the RuntimeVisible annotations of a class defined from bytes as jrt asks for them (Compiler$CFGo/setAnnotationSource:
 ;; jrt's annotation.ae), parsed by jdk26u's sun.reflect.annotation.AnnotationParser over the class file's own constant
 ;; pool when reflection first asks (JVM_GetClassAnnotations and its kin): the key "T" the class's, "M NAME DESC" a
-;; method's, "C DESC" a constructor's, "F NAME" a field's (an Annotation[] in order), "P NAME DESC" a method's
+;; method's, "C DESC" a constructor's, "F NAME" a field's, "A NAME" a record component's (an Annotation[] in order), "P NAME DESC" a method's
 ;; parameters' (Annotation[][]), "D NAME DESC" an annotation type's element default (Method.getDefaultValue's); and
 ;; since jls-jb5-1211 its members' types as reflection asks for them at the call, as HotSpot resolves them (jrt's
 ;; classdata.ae, "the member types of a class defined from bytes"): "Y M NAME", "Y C" and "Y F NAME" the descriptors
@@ -1043,6 +1075,13 @@
         "M" (let [m (.member this (aget sp 1) (aget sp 2) true)] (if (nil? m) nil (.anns this (.-annotations m))))
         "C" (let [m (.member this "<init>" (aget sp 1) true)] (if (nil? m) nil (.anns this (.-annotations m))))
         "F" (let [m (.member this (aget sp 1) nil false)] (if (nil? m) nil (.anns this (.-annotations m))))
+        "A" (let [cf (.-cf bc) ns (.-recordNames cf)]
+              (when (some? ns)
+                (loop [^int i 0]
+                  (when (< i (alength ns))
+                    (when (.equals (aget ns i) (aget sp 1)) (return (.anns this (aget (.-recordAnnotations cf) i))))
+                    (recur (unchecked-inc-int i)))))
+              nil)
         "P" (let [m (.member this (aget sp 1) (aget sp 2) true)]
               (if (or (nil? m) (nil? (.-paramAnnotations m)))
                   nil

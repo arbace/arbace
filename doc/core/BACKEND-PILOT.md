@@ -4833,9 +4833,27 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 
 - `native-callback-throw` (doc/llvm/LOWER.md §8), the class of an exception thrown through a frame of the C library: a comparator of qsort's that throws (caught, after all its comparisons), `call_once`'s
   function, a program's own `pthread_key_create` destructor. g++'s programs end in `std::terminate`.
-- `uncaught-cleanups` (the same): with the pending flag there is no search phase, so an exception nothing catches runs the cleanups on its way, then ends. A Rust panic out of an `extern "C"`
-  function is one: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop; in rustc's program the search asks the
-  caller's frame first, whose call is `nounwind` and so in no call-site table: `failed to initiate panic, error 3`, and nothing is dropped. Status 134 in both.
+- `uncaught-cleanups` (the same): with the pending flag there is no search phase, so an exception nothing catches runs the cleanups on its way, then ends; g++'s runs none.
+  Run for limits-five-1224, clang's IR of four C++ programs with the fixtures' small ABI, alike on the evaluator and natively:
+
+  | program | g++ 15.2.0 | ours |
+  |---|---|---|
+  | no handler; objects in `f` and in `main` | nothing, 134 | both destructors, 134 |
+  | the same under a handler of another type | nothing, 134 | both destructors, 134 |
+  | the throw below a `noexcept` function | the destructor below it, 134 | the same |
+  | a handler of its type (the control) | both, 0 | the same |
+
+  A Rust panic out of an `extern "C"` function: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop. What
+  rustc 1.99.1's own program does depends on its caller's table: a `nounwind` call that no entry of the call-site table covers ends the search
+  (`failed to initiate panic, error 3`), and nothing is dropped. Status 134 always:
+
+  | program (the review's `r2.rs` with `NW` set, and four more) | opt-level 0 | opt-level 3 |
+  |---|---|---|
+  | `r2.rs`: the call, then code that may unwind, in a `main` with drops | nothing dropped | dropped |
+  | `fn main() { let _e = D("main's"); f(); g(n); }` | nothing dropped | dropped |
+  | the same with `g(n); f();` | dropped | dropped |
+  | `let _e = D("main's"); f();` | dropped | dropped |
+  | `f();` alone | dropped | dropped |
 - Rust's composed road (`arbace.rust.run`) keeps its own text of the constructors' order, called from musl's `_init`; std on musl has no constructor of its own.
 - A program's own `extern_weak` function that nothing defines is refused by its name, where a runtime's is null.
 - The names a program may reach that nothing defines, or that were not emitted, are in `units.tsv` alone; the driver prints none.
@@ -4878,7 +4896,7 @@ cppi's own lists, llvmi's AOT, arm64.
 >
 > **CR12-P127. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
 > `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
-> both runtimes made again. Not ruled.
+> both runtimes made again. Not ruled. (Before the user since 2026-12-24, limits-five-1224; for C++ alone: in the five Rust programs above ours answers as rustc's at opt-level 3.)
 
 ### 34.10 An absent function asked by its C name (arm64-random-1224)
 

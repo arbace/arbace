@@ -38,7 +38,8 @@ interpreted method (Java forms or bytecode) by its `Meth`, a method of the world
 jrt's member tables: public members) or by the host's super calls (`superCall`, `superCtor`, `superField`: protected
 members of a superclass of the world), as the Java forms' interpreter does (`CF$CallV`, `CF$CallR`, `CF$SuperCall`). Whether the
 superclass has such a method is `superHas`'s answer, asked before the call: an UnsupportedOperationException of the method's own
-(`AbstractQueuedSynchronizer.tryAcquire`'s) is the call's (the fixture `protected-world`, jvm-super-unsupported-1224).
+(`AbstractQueuedSynchronizer.tryAcquire`'s) is the call's (the fixture `protected-world`, jvm-super-unsupported-1224). A protected method the superclass leaves abstract
+(`RecursiveAction.compute`) resolves by `superAbstract`, the class that declares it (`abstract-world`, interp-super-default-1224).
 
 The loader, the interpreter and the verifier are **Java forms** in `arbace/lang/Bytecode.ae` (package `arbace.lang`,
 translated by j2g into the executable and into every program, as `Compiler.ae`'s interpreter is): the class model they
@@ -64,7 +65,8 @@ max_locals cannot hold this and the parameters is not a format error (JVMS 4.7.3
 verifier refuses it (§5; JVS13 (a), where HotSpot's parser throws a ClassFormatError, "Arguments can't fit into locals"). The attributes
 read: Code (max_stack, max_locals, code, exception table, StackMapTable, LineNumberTable), Exceptions, ConstantValue,
 InnerClasses, EnclosingMethod, Signature, SourceFile, BootstrapMethods, MethodParameters, RuntimeVisibleAnnotations,
-RuntimeVisibleParameterAnnotations, AnnotationDefault, Record, NestHost, NestMembers, PermittedSubclasses; the rest
+RuntimeVisibleParameterAnnotations, AnnotationDefault, Record (of a component its Signature and
+RuntimeVisibleAnnotations), NestHost, NestMembers, PermittedSubclasses; the rest
 are skipped as JVMS 4.7.1 allows.
 
 Defining (JVMS 5.3.5): the name must match (`NoClassDefFoundError` "... (wrong name: ...)"), a class of the loader's
@@ -171,6 +173,18 @@ mutants of `test/jvm/bytecode-jvms-verdicts.edn`'s `:hotspot-differs`; branch `j
 - every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to inference on each of them
   (4.10.1: "in all cases where verification by type checking fails"; queue 660's C3);
 - the switches' padding bytes are not checked (6.5 gives them no value; HotSpot refuses nonzero ones before version 51).
+But two such checks are HotSpot's (the user's decision of 2026-12-24, about 16:05 UTC, relayed by the coordinator: refused as java 26
+does; JVS13 (a) keeps the points above and the 39 mutants):
+- a handler of a range that holds an `<init>` is held to the frame after it as well as to the one before it, this still
+  uninitialized in the one after a constructor's own (verifier.cpp:1818 and 2478, check_code.c's merge_into_successors; 4.10.1.4 and
+  4.10.1.9 have the one before alone);
+- a constructor's putfield before super() is of a field the class declares (verifier.cpp:2377, check_code.c:2173; 4.9.2's prose, where
+  4.10.1.9 asks that the reference name the class).
+The Go build's JDK is not whole. Where its copy of a class has cut the superclass, the verifier's table has java 26's (`CUTS`,
+`tools/jdkcuts`); a question that a lacking class of the JDK's packages leaves open is taken for a yes, and verifyMethod gives the
+first such (the core says and counts it; the loader goes on without a word: the class's code meets the lacking class when it runs).
+An array: Object's clone may be called on it, and by type checking it goes for Cloneable and Serializable alone among interfaces
+(by inference for each, as check_code.c). The rows: doc/core/SPEC.md §49.16, `silent-verify-init` and `silent-verify-jdk`.
 
 ## 6. Stages
 
