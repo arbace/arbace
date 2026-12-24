@@ -36569,7 +36569,10 @@ X &()` had assigned a copy, a silent wrong value); two classes each with a conve
 overloaded function's name and a braced-init-list as an operand are refused ([expr.cond]/7, [over.over]/1, [expr.cond]/1). Rows:
 checker-right/a1- and a3- (the review's programs) and silent/cond-conversions. The checker's result names what it drops: :unmatched,
 beside :unjudged, the main file's refusals no rule of sema-rules words (arbace.repr.cpp.diag/*unmatched*), so a program whose error
-moved to such words shows it.
+moved to such words shows it. Among several conversion functions g++ 15.2's choice is the crop's: the integral operators' operand (~, %, <<, >>,
+&, |, ^) and a switch's condition take the integral or unscoped enumeration one alone (`~c` of operator int beside operator double, which
+clang++ 23 refuses as ambiguous), a conversion to a class is no built-in operator's operand, and `+c` stays ambiguous (rows checker-right/a3-
+and silent/integral-conversions).
 
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second

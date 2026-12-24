@@ -15624,10 +15624,16 @@
 
 (declare operator-call analyze-call analyze-args rewritten-relational)
 
+(def ^:private ^:dynamic *scalar-integral*
+  "cpp-checker-cond-1224 (review): true for an operand of a built-in operator that takes integral or unscoped enumeration operands
+  alone (~, %, <<, >>, &, |, ^): class->scalar's conversion functions narrowed to those yielding such a type, as g++ 15.2 takes
+  `~c` of operator int beside operator double (clang++ 23 refuses it as ambiguous; g++ is this crop's reference)."
+  false)
 (defn- class->scalar
   "A class operand of a built-in operator by its conversion function (the one non-explicit, [over.built]'s candidates
   narrowed to it); another operand unchanged."
   [ctx e]
+  (let [ig *scalar-integral*] (binding [*scalar-integral* false] ; (read once: the conversion's own analysis not under it)
   (if (abi/class? (abi/unq (:ty e)))
     ;; (cpp-checker-cond-1224, review: a const object's candidates its const member conversion functions alone, [over.match.funcs]/4: `-c`
     ;; of a const C whose operator int is not const has none, GCC's "no match for 'operator-'")
@@ -15639,7 +15645,16 @@
           fs (if (and (not (:c (:ty e))) (some cq? fs) (some (complement cq?) fs)
                       (< 1 (count (distinct (map #(abi/unq (abi/non-ref (:ret (:ty (fnd %))))) fs)))))
                (remove cq? fs)
-               fs)]
+               fs)
+          ;; (an integral operator's operand: the conversion functions to integral or unscoped enumeration types alone, when
+          ;; there are such, *scalar-integral*)
+          int? #(let [t (abi/unq (abi/non-ref (:ret (:ty (fnd %)))))]
+                  (and (map? t) (or (abi/integral? t) (and (abi/enum? t) (not (:scoped (abi/enm (:id t))))))))
+          fs (if (and ig (< 1 (count fs)) (some int? fs)) (filter int? fs) fs)
+          ;; (and of any built-in operator the conversion functions to class types are no candidate's operands, [over.built]: `-c` of
+          ;; operator int beside operator S, g++'s and clang++'s int)
+          cls? #(abi/class? (abi/unq (abi/non-ref (:ret (:ty (fnd %))))))
+          fs (if (and (< 1 (count fs)) (some cls? fs) (not-every? cls? fs)) (remove cls? fs) fs)]
       (case (count fs)
         1 (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false)
         0 e ; contextually converted later (&&, ||) or refused there
@@ -15660,7 +15675,7 @@
             ;; user-defined conversion, none better, [over.match.oper]/7 with [over.ics.rank]/3.3: `-c` of operator int and operator
             ;; long, `c[1]` of operator int * and operator long *, GCC's "ambiguous overload"; the words had been no diagnostic's)
             (fail :overload "ambiguous call (a class operand of a built-in operator with " (count fs) " conversion functions)")))))
-    e))
+    e))))
 
 (defn- class-operand? [e] (or (abi/class? (abi/unq (:ty e))) (abi/enum? (abi/unq (:ty e)))))
 
@@ -20426,7 +20441,7 @@
           (when (class-operand? e) (no-operator! ctx o [e]))
           ;; (cpp-diff-1223, the code generator: a class operand by its one conversion function, [over.built]: `+[](int x) { ... }`)
           (when (and (#{"+" "-" "~" "*"} o) (abi/class? (abi/unq (:ty e))))
-            (let [x (class->scalar ctx e)]
+            (let [x (binding [*scalar-integral* (= o "~")] (class->scalar ctx e))]
               ;; (cpp-checker-cond-1224, review: no conversion function makes it a built-in candidate's operand, [over.match.oper]/3.3
               ;; and /7: GCC's "no match for 'operator-'", as the checker's words for a class operand of no built-in operator;
               ;; before, the checker had gone on to the built-in operator, where a class operand was no judgement's)
@@ -20576,7 +20591,8 @@
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-tmpl-amb! o [l r]))
             ;; (cpp-diff-1223: the comma's operands as they are, [expr.comma]/1: `(f(), S())` had been converted by S's conversion function)
             (if (= o ",") (builtin-binop o l r)
-              (builtin-binop o (class->scalar ctx l) (class->scalar ctx r))))))
+              (let [ig (contains? #{"%" "<<" ">>" "&" "|" "^"} o)]
+                (builtin-binop o (binding [*scalar-integral* ig] (class->scalar ctx l)) (binding [*scalar-integral* ig] (class->scalar ctx r))))))))
     "CompoundAssignOperator"
     (let [o (:opcode n) [ln rn] (kids n) l (analyze ctx ln) r (analyze ctx rn)]
       (when (and (checking?) (not (class-operand? l)) (abi/void? (abi/unq (:ty r))))
@@ -23331,7 +23347,7 @@
                        ;; (fault-classes-1223: before the condition, which names what it declares ([stmt.switch]/7): analyzed after
                        ;; it, `switch (int s = 2; s)` read and wrote an outer s without a word)
                        init (when init (stmt c init))
-                       e (rv (class->scalar c (analyze c (first ks))))
+                       e (rv (let [x (analyze c (first ks))] (binding [*scalar-integral* true] (class->scalar c x)))) ; (cpp-checker-cond-1224: [stmt.switch]/2, an integral or enumeration type's conversion)
                        ;; (queue 602, the checker: [stmt.switch]/2, a condition of class type is contextually implicitly converted
                        ;; to an integral or enumeration type: no explicit conversion function takes part, cpp0x/explicit3.C's
                        ;; `switch (a);` of `explicit operator bool()`, GCC's "switch quantity not an integer")
