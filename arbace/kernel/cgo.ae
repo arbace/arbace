@@ -1447,6 +1447,24 @@
 
 (declare scratch! read-place agg-align ci-agg-arg frame-addr solid literal-value)
 
+(defn- union-args
+  "The arguments vs of a call of a function of type ft, each scalar one for a union parameter made that union, the member's bytes and
+  the word's others zero: GNU's transparent_union (the checker takes no other scalar there; test/c/run/front-answers.c)."
+  [ft vs]
+  (let [ps (when (:proto ft) (vec (:params ft)))]
+    (vec (map-indexed (fn [i v]
+                        (let [pt (nth ps i nil) g (:g v)]
+                          (if-not (and pt (= :union (:k (chk/unq pt))) (:e v) (or (int-g? g) (float-g? g)) (not (wide-g? g)))
+                            v
+                            (let [info (or (agg-info pt) (machine! "an argument of a transparent union of no Go value"))
+                                  w (word-of (quot (long (widths (get '{float64 uint64 float32 uint32} g g))) 8)) e (:e v)]
+                              (assoc (dissoc v :c)
+                                     :g (:name info)
+                                     :e (list 'conv (:name info) (case g
+                                                                   float64 (list 'math/Float64bits e) float32 (list 'math/Float32bits e)
+                                                                   (if (integer? e) (wrap-int e w) (list 'conv w e)))))))))
+                      vs))))
+
 (defn- nested-t?
   "Whether the function's nested functions take the thread: when its outermost function does (a thread of another function may
   call one through its address)."
@@ -1982,7 +2000,8 @@
             ;; without a payload a constant, folded as one
             (and (not= 'crt/Wide g) (zero? (long (or (ffirst (:str (first vs))) 0)))) (lit-val Double/NaN g)
             :else (nan-value ct (first vs)))
-      (= nm "__builtin_constant_p") (lit-val 0 'int32)
+      ;; the checker's answer (`1 + 1`, a string: gcc's fold), as c2r reads it; none is 0. Fault constant-p: 0 (test/c/run/front-answers.c)
+      (= nm "__builtin_constant_p") (let [v (:value a)] (lit-val (if (and (number? v) (not (fault? "constant-p"))) (long v) 0) 'int32))
       (= nm "__builtin_prefetch") (prefetch-value vs)
       (= nm "__builtin_classify_type") (classify-value (first vs))
       (contains? quiet-compares nm) (quiet-compare (quiet-compares nm) vs)
@@ -2554,7 +2573,7 @@
                                ft (:to (ctype (:ct c)))
                                ret (:ret ft)]
                            (when (some #(:init-list %) as) (machine! "an aggregate argument"))
-                           (call-value nil (mapv #(if (= :bool (:g %)) (conv % 'int32) %) as)
+                           (call-value nil (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) as))
                                        (when-not (= :void (:k (chk/unq ret))) (value-g ret)) c))
       core.call (let [bn (get-in a [:c.sub [0] :builtin])
                       nm (if bn
@@ -2575,7 +2594,7 @@
                     ;; a varargs one takes its arguments as ci.Args: through its address
                     (and nf (:variadic (:t nf))) (call-value nil (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs) rg (fn-addr {:nested nf}))
                     nf (do (when (not= (count vs) (count (:params (:t nf)))) (machine! "a call of " nm " with another number of arguments"))
-                           (call-value nm (as-params nm (:t nf) (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs)) rg nil nf))
+                           (call-value nm (as-params nm (:t nf) (union-args (:t nf) (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs))) rg nil nf))
                     ;; alloca declared (alloca.h, a prototype): the builder's builtin all the same (build.ae's call-node)
                     (= nm "alloca") (alloca-value vs)
                     (and (not (:no-builtin *ctx*)) (= 1 (count vs))
@@ -2589,7 +2608,7 @@
                     (do
                   (when (and (contains? (:plain *ctx*) nm) (not (:variadic ft)) (not= (count vs) (count (:params ft))))
                     (machine! "a call of " nm " with another number of arguments"))
-                  (call-value nm (let [vs (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs)
+                  (call-value nm (let [vs (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs))
                                        vs (if (:refs *ctx*) (ref-args nm vs) vs)]
                                    (if (contains? (:plain *ctx*) nm) (as-params nm ft vs) vs)) rg))))
       flat.store (let [[p v] vs]
@@ -3512,6 +3531,7 @@
       ;; the statements lower-asm made of its operands stand beside it in the unit; one whose input reads a volatile object
       ;; stays machine (queue 822, CR4b-Q17 (a): the builder evaluates no input, gcc reads the object)
       mach.asm (cond (not (build/empty-asm? (cs/undatum (:c.form a)))) (machine! "an asm statement of a template")
+                     (build/asm-effect-inputs? (cs/undatum (:c.form a))) (machine! "an empty asm template whose input has an effect")
                      (contains? (:asm-volatile *ctx*) op)
                      (machine! "an empty asm template reading a volatile object (CR4b-Q17)")
                      :else [])
@@ -4535,6 +4555,19 @@
 ;; file-scope statics as Go variables (§14.4's static rule): defined here, every reference keeps its address in, the
 ;; initializer constants, the type a scalar or a fixed array of scalars, not thread-local
 
+(defn- alias-names
+  "The names of a checked unit's objects that are one object under two names: an alias's own and its target's (`extern int y
+  __attribute__ ((alias (\"x\")))`, `#pragma weak y = x`). Such an object stays in crt's memory, where ci's link gives every name the
+  one address; as a Go variable x would be another object than y (cgo-alias-1224: `y++` was lost). Fault alias-var: none
+  (test/c/run/alias-objects.c)."
+  [u]
+  (if (fault? "alias-var")
+    #{}
+    (set (mapcat (fn [r] (let [e (when (map? r) (:entry r))]
+                           (when (and (map? e) (= :obj (:kind e)) (:name e))
+                             (for [[n [a]] (chk/decl-attr-items (cs/undatum (:m e))) :when (and (= "alias" n) (string? a)) x [(:name e) a]] x))))
+                 (.values ^java.util.Map (:results u))))))
+
 (defn- gvar-candidates
   "{name {:sym :t :decl}} of the unit's file-scope statics that may be Go variables."
   [unit own]
@@ -4549,7 +4582,7 @@
         vars (group-by #(get-in (attrs %) [:c.sub [1] :name]) (filter #(= 'unit.var (op-nm %)) all))]
     (into {}
           (for [[nm vs] vars
-                :when (and (own nm) (not (escapes nm)) (not (externs nm))
+                :when (and (own nm) (not (escapes nm)) (not (externs nm)) (not (contains? (:alias-names *ctx*) nm))
                            (not (some (fn [x] (some (fn [[o]] (#{'flat.addr 'flat.decay 'flat.string} (op-nm o))) (facts/walk x))) vs)))
                 :let [withi (filter #(seq (regions %)) vs)
                       v (or (first withi) (first vs))
@@ -4676,7 +4709,7 @@
                                nm))
              :compiled compiled :tls tls :gname gname :ftypes ftypes
              :fn-frames fn-frames :cdtor-tops (cdtor-tops u) :centries (checker-entries u)
-             :asm-labels (asm-labels u)
+             :asm-labels (asm-labels u) :alias-names (alias-names u)
              :aggs (atom {}) :init init-hooks :asm-volatile (facts/asm-volatile-ops unit)
              :label-codes (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)) (> (count c) 8))]
                                      [(long (second c)) (lab-codes (nth c 8))]))

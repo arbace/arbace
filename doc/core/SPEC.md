@@ -3161,7 +3161,11 @@ Raised by queue 803 (the machine-only functions, §14.11), taken as recommended 
     operands of no effect. **Fixed (review 803's M1 and M2, 2026-12-18):** the rule is any call expression, whatever its
     callee's spelling (`asm-callee?`: an identifier, a `]` or a `)` before the `(`, a cast to a type of keywords aside), and
     operands `asm-operands` cannot parse (a statement expression printed over lines) count as an effect. It was fixed once on
-    the K2 line (k2-round13-799-1218, 685ef3627, with ci's judge test `asm-effects`) and taken here word for word.
+    the K2 line (k2-round13-799-1218, 685ef3627, with ci's judge test `asm-effects`) and taken here word for word. **Since cgo-alias-1224**: the
+    ruling of 2026-12-21 ("inputs as gcc") had made such a statement a barrier for `empty-asm?` while the raised unit held no
+    evaluation of its inputs, so cgo dropped the call without a word. ci's lowering makes the inputs C statements now
+    (`build/lower-inputs`), plain Go; one it leaves (`build/asm-effect-inputs?`) is M (`:asm`) and machine by name. The
+    control `asm-effect` and its fixture went; the fault `asm-inputs` (none lowered) must part `asm-inputs.c`'s run from ci's.
 
 Raised by queue 822 (review 803's L1 and L2, and the census of the torture lists, §14.12), taken as recommended until the user
 rules:
@@ -7712,8 +7716,12 @@ of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing
   - `c2r-asm-outline-by-value.c` runs `by_value`'s outlined statement: a struct parameter's members in an expression
     operand.
   - `c2r-asm-input-effect.c`: an empty template whose input has an effect. ci's builder evaluates such an input since the
-    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
-    statement from the barriers, since a barrier prints nothing, so the shim holds the function.
+    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` kept such a
+    statement from the barriers, and the shim held the function; since cgo-alias-1224 the input is a statement beside the asm
+    (ci's `lower-inputs`), plain Rust, and `barrier-asm?`'s rule is for what that lowering leaves.
+    A volatile read a cast spells (`"r" (*(volatile int *) p)`) is such a statement too, a `read_volatile`. Named limit: the read of an
+    object declared volatile, named as the operand (`"r" (g)`), is not made by c2r, where gcc and ci make it (the lowering stands before
+    the checker and knows no types); cgo leaves such a function to ci's machine (CR4b-Q17).
 
 ### 15.20 K3-S7: the files the boot runs through (k3-path-1222)
 
