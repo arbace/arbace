@@ -689,11 +689,13 @@
       Closure (let [c (second k) d (fv c :fn_decl)
                     co (when (some #(= "Coroutine" (:parsed %)) attrs)
                          {:kind :coroutine :movability (if (= 'Static (let [m (fv c :movability)] (if (seq? m) (first m) m))) :static :movable)})]
-                (ex (cond-> {:kind :closure :capture (if (= 'Ref (fv c :capture_clause)) nil :move)
+                (ex (if (and (some-val (fv c :coroutine_kind)) (not= *fault* "rf-async-plain"))
+                      {:kind :err :ast 'AsyncClosure}
+                     (cond-> {:kind :closure :capture (if (= 'Ref (fv c :capture_clause)) nil :move)
                              :params (binding [*sig* true] (lower-fn-decl-params d))
                              :output (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o)))))
                              :body (binding [*coroutine-kind* co] (lower-expr (fv c :body)))}
-                      co (assoc :coroutine co))))
+                      co (assoc :coroutine co)))))
       ;; queue 600 coroutines: lower_expr_yield, `yield` without a value yields `()` (expr_unit at the yield's span)
       Yield (let [y (second k)
                   v (if (= 'Prefix (head y)) (some-val (second y)) (second y))]
@@ -1041,7 +1043,9 @@
         g (update g :params into (for [b synth] {:synthetic b :kind :type :bounds b}))]
     {:ident (id-name (fv f :ident))
      :generics g
-     :header {:constness (if (= 'No (fv h :constness)) nil :const)
+     ;; (rust-silent-2-1224: `async`, `gen` and `async gen` were dropped, and a call ran the body at once; typeck refuses both by :async)
+     :header {:async (when-let [ck (some-val (fv h :coroutine_kind))] (case (head ck) Gen "gen" AsyncGen "async gen" "async"))
+              :constness (if (= 'No (fv h :constness)) nil :const)
               :safety (let [s (fv h :safety)] (when (and (seq? s) (= 'Unsafe (first s))) :unsafe))
               :abi (let [x (fv h :ext)]
                      (cond (= 'Implicit (head x)) "C"

@@ -9532,7 +9532,7 @@ own gap's (`an expression without a type`), not rustc's code.
 ### As built: where the front went on without knowing, the rest (rust-silent-2-1224)
 
 What rust-silent-1224's review left, then the same question asked of what the front got since. The programs are in
-test/rust/front/dup/silent.rs (`silent2-*`), test/rust/diff/stdrows.rs (module `supers`) and test/core/k2/probes (b152 to b155).
+test/rust/front/dup/silent.rs (`silent2-*`), test/rust/diff/stdrows.rs (module `supers`) and test/core/k2/probes (b152 to b158).
 
 - **A Fn trait by a supertrait.** `trait Cm: FnMut(i32) -> i32`: a closure's kind and signature, and the call of a value of `&dyn Cm`,
   `Box<dyn Cm>` or `impl Cm`, come from the bounds elaborated through their supertraits. Calls of such objects were refused before. The
@@ -9544,8 +9544,17 @@ test/rust/front/dup/silent.rs (`silent2-*`), test/rust/diff/stdrows.rs (module `
   know and more than 200000 steps have no value, and the length or argument is refused by name as before. Fault rf-no-const-run.
 - **Items.** E0634, two `packed` of different N; E0589, every `packed` and `align` that is no power of two or past 2^29; E0053, a method's
   own ABI, a fn pointer's safety and ABI and an object's trait in its signature.
-- **A trait object was any type** to the types check (`types/same?`): `fn f(v: Vec<Box<i32>>) -> Vec<Box<dyn Tr>> { v }` was accepted. Fault
-  rf-object-any (no control runs it yet).
+- **Types that were any type** to the types check (`types/same?`): a trait object, a closure, a function item, and two types of which one is
+  another crate's, as two paths may be one re-exported: `fn f(s: String) -> Vec<u8> { s }` was accepted. Two paths std's interface has are
+  two types now. With it: constant arguments that differ, the literals within a pattern (`Some("a")` of an Option<i32>), a variant's
+  pattern of another type, a tuple pattern's count, a library struct's fields, casts of an enum with fields and of a reference to an
+  integer. Of forty small programs rustc refuses, one kind of error each, the front accepted 22; now one, and it refuses
+  four in other words than rustc's (below). Fault rf-types-any.
+- **An `impl Trait` function's value was not asked for the trait**: `fn f() -> impl Display { P(1) }`. The bounds are judged at the body's end,
+  with a call's. Fault rf-opaque-any.
+- **`async` was dropped**: an `async fn`'s call and an async closure's ran the body at once, so `let _f = count(&mut n);` counted, where
+  rustc's program does not: a right program's wrong answer. The body and each use are refused by name; futures are not built. Fault
+  rf-async-plain.
 - **A match not decided counted as covered** (arbace.rust.front.exhaust): a union's pattern, a float's range, a std enum that is
   #[non_exhaustive] with every variant named (std_hidden.ae had the list, nothing asked it) and a question longer than 100000 steps. A
   value no arm takes then ran into MIR's unreachable. The first three are decided now, as rustc does; the rest is refused by name where no
@@ -9553,6 +9562,11 @@ test/rust/front/dup/silent.rs (`silent2-*`), test/rust/diff/stdrows.rs (module `
 
 `size_of_val` of an array, static or local, stays refused ("a local instance not collected"): its body is core's, outside c2r's exported
 vocabulary (doc/core/SPEC.md, G1), as s14 and b66 have it; nothing in it is the static's.
+
+Left: a parameter where its own associated type is wanted (`fn f<A: T>(a: A) -> A::O { a }`) is accepted. Refused, but in other words than
+rustc's: an index of a wrong type (E0277, ours "an overloaded index without its autoref"), an array pattern of another length (E0527, ours
+E0005), a closure of another argument for an `impl Fn` (E0631, ours E0277). Refused though right: a function item cast to an integer
+(`f as usize`), not built. A binding after `..` in a tuple's pattern has the type of an earlier field; rust-takes-1224 has the cure.
 
 DECISION (not ruled): the evaluator of const fns works over HIR, apart from the MIR interpreter, and has no value where it is not sure.
 Alternatives: build the function's MIR and interpret it (rustc's way; the lengths are asked for before any body is built), or go on refusing.

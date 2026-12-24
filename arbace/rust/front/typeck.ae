@@ -1810,6 +1810,13 @@
     (concat (when (and n (>= (count args) n)) [[tr (vec (take n args))]])
             (for [cl (fn-clauses d) :when (#{:trait :proj} (first cl)) :let [cl (erase (c/subst cl (vec args)))]] (if (= :trait (first cl)) (second cl) cl)))))
 
+(defn- refuse-async!
+  "rust-silent-2-1224: WHAT the function D, an `async`, `gen` or `async gen` one of the program, is not built: its call makes a future, and
+  ran the body at once instead, `let _f = c1(&mut n);` counting, in silence (the planted fault rf-async-plain)"
+  [d what]
+  (when-let [k (and *refuse-calls* (number? d) (not= *fault* "rf-async-plain") (get-in (c/def-of d) [:node :header :async]))]
+    (let [w (str what " the " k " function `" (binding [c/*in-value* true] (c/print-def-path d [])) "` is not built")] (throw (ex-info w {:what w})))))
+
 (defn- unmet-bounds!
   "rust-refuse-2-1223, select_all_obligations_or_error's: E0277, E0271, the first function used, or value made a trait object, whose clauses
   surely fail at the body's end; in the order of the body's expressions; and an unstable library's function used, E0658"
@@ -1831,8 +1838,9 @@
           (when-let [f (when (string? d) (std-hidden/hidden (c/path-parent d) (c/path-name d)))]
             (when (and (string? f) (not (feature-on? f)) (contains? written id))
               (refuse-call! (str "E0658: use of unstable library feature `" f "` (`" d "`)"))))
+          (refuse-async! d "a use of")
           (no! (callee-clauses d args) (str "required by `" (if (number? d) (binding [c/*in-value* true] (c/print-def-path d [])) d) "`")))
-        (doseq [c @*needs*] (no! [c] "required for a trait object"))))))
+        (doseq [c @*needs*] (no! [c] (or (:who (meta c)) "required for a trait object")))))))
 
 (defn- object-clauses
   "A trait object's principal and its supertraits with their arguments, [TRAIT ARGS] each, Self the object U"
@@ -4548,6 +4556,7 @@
   (let [n (:node d) k (:kind d)
         owner (binding [c/*in-value* true] (c/print-def-path (:id d) []))
         facts (atom [])]
+    (refuse-async! (:id d) "the body of")
     (binding [*vars* (atom {}) *next-var* (atom 0) *facts* facts *obligations* (atom []) *needs* (atom []) *anon-consts* (atom 0) *budget* (atom (or (some-> (System/getenv "TYPECK_BUDGET") parse-long) 200000)) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {}) *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *owner* owner *env* [{}] *loops* nil
               *scope-traits* (let [b (block-scope-traits d)] (if (and (seq b) *scope-traits*) (into *scope-traits* b) *scope-traits*))]
       (c/in-def (:id d)
@@ -4574,6 +4583,13 @@
                                (or (get @hs (nth t 2 nil))
                                    (let [h (fresh :ty)]
                                      (swap! hs assoc (nth t 2 nil) h)
+                                     ;; (rust-silent-2-1224: and judged at the body's end: `fn f() -> impl Display { P(1) }` was accepted)
+                                     (when (and *needs* (not= *fault* "rf-opaque-any"))
+                                       (doseq [cl (second t)]
+                                         (case (first cl)
+                                           :trait (swap! *needs* conj (with-meta (assoc-in (second cl) [1 0] h) {:who "required by the function's `impl Trait`"}))
+                                           :proj (swap! *needs* conj (with-meta (assoc-in cl [2 0] h) {:who "required by the function's `impl Trait`"}))
+                                           nil)))
                                      (when *obligations*
                                        (doseq [cl (or (get raw-bounds (nth t 2 nil)) (second t))]
                                          ;; (each bound's self type, the opaque type, the hidden type's variable)

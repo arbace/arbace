@@ -141,3 +141,63 @@ fn g3(o: Ordering) -> i32 { match o { Ordering::Relaxed => 1, Ordering::SeqCst =
 fn g5(x: f64) -> i32 { match x { 0.0..=1.0 => 1, 2.0 => 2, _ => 3 } } fn g6(p: P) -> i32 { match p { Z => 1, P(a, _) => a as i32 } }
 fn g7(u: (U, bool)) -> i32 { unsafe { match u { (U { a: 1 }, true) => 1, (_, false) => 2, (U { b }, true) => b as i32 } } } fn g8(o: Option<ErrorKind>) -> i32 { match o { Some(ErrorKind::NotFound) => 1, Some(_) => 2, None => 3 } } fn g9(v: &[f64]) -> i32 { match v { [0.0..=1.0, ..] => 1, [] => 2, [_, ..] => 3 } }
 fn main() {}
+//# silent2-types
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::collections::*; use std::rc::Rc; use std::sync::Arc; struct P(i32); struct Q { a: i32, b: String } enum E { A(i32), B { x: u8 }, C } trait T { type O; fn m(&self) -> Self::O; } impl T for i32 { type O = u8; fn m(&self) -> u8 { 1 } }
+fn a01(s: String) -> Vec<u8> { s } //~ E0308
+fn a02(p: P) -> String { p } //~ E0308
+fn a03(s: String) -> P { s } //~ E0308
+fn a04() -> i32 { || 1 } //~ E0308
+fn a05() -> i32 { a04 } //~ E0308
+fn a06(x: Option<i32>) -> Result<i32, i32> { x } //~ E0308
+fn a07(r: Rc<i32>) -> Arc<i32> { r } //~ E0308
+fn a08(x: i32) -> u16 { x.m() } //~ E0308
+fn a09() -> std::ops::Range<i32> { std::ops::Range { start: 1, end: "a" } } //~ E0308
+fn a10(e: E) -> i32 { match e { E::A(x, y) => 1, _ => 2 } } //~ E0023
+fn a11(e: E) -> i32 { match e { E::B { y } => 1, _ => 2 } } //~ E0026
+fn a12(e: E) -> i32 { match e { Some(x) => 1, _ => 2 } } //~ E0308
+fn a13(o: Option<i32>) -> i32 { match o { Some(x, y) => 1, _ => 2 } } //~ E0023
+fn a14(o: Option<i32>) -> i32 { match o { Ok(x) => 1, _ => 2 } } //~ E0308
+fn a15(t: (i32, i32)) -> i32 { let (a, b, c) = t; a } //~ E0308
+fn a17(p: P) -> i32 { p as i32 } //~ E0605
+fn a18(o: Option<i32>) -> i32 { o as i32 } //~ E0605
+fn a19(e: E) -> i32 { e as i32 } //~ E0605
+fn a20(r: &i32) -> i32 { r as i32 } //~ E0606
+fn a24() -> impl std::fmt::Display { P(1) } //~ E0277
+fn a25(b: &dyn std::fmt::Debug) -> &dyn std::fmt::Display { b } //~ E0308
+fn a26(x: &mut i32) -> &mut u8 { x } //~ E0308
+fn a27(s: &String) -> &Vec<u8> { s } //~ E0308
+fn a28(o: Option<P>) -> Option<Q> { o } //~ E0308
+fn a29(f: fn(i32)) -> fn(u8) { f } //~ E0308
+fn a30() -> Q { Q { a: 1, b: "x" } } //~ E0308
+fn a31(c: bool) -> i32 { if c { 1 } else { "a".len() } } //~ E0308
+fn a32(v: Vec<i32>) -> i32 { for (a, b) in v { } 1 } //~ E0308
+fn a33(x: i32) -> i32 { match x { "a" => 1, _ => 2 } } //~ E0308
+fn a34(o: Option<i32>) -> i32 { if let Some("a") = o { 1 } else { 2 } } //~ E0308
+fn a35(s: String) -> i32 { match s { "a" => 1, _ => 2 } } //~ E0308
+fn a36() -> String { let x: String = Default::default(); let y: Vec<i32> = x; String::new() } //~ E0308
+fn a37(a: BTreeMap<i32, i32>) -> HashMap<i32, i32> { a } //~ E0308
+fn a38<A, B>(a: A) -> B { a } //~ E0308
+fn a40(x: i32) -> bool { !x == 1u8 } //~ E0308
+struct N<const K: usize, U: ?Sized>([u8; K], U); fn a41(b: Box<N<2, i32>>) -> Box<N<3, i32>> { b } //~ E0308
+fn main() {}
+//# silent2-types-right
+// rf: bodies
+#![allow(warnings)]
+use std::collections::*; use std::rc::Rc; use std::sync::Arc; use std::fmt::{Debug, Display}; use std::cmp::Ordering; use std::borrow::Cow; use std::io; use std::path::{Path, PathBuf};
+struct P(i32); enum E { A(i32), B { x: u8 }, C } #[derive(Clone, Copy)] enum K { X, Y = 5 } trait T { type O; fn m(&self) -> Self::O; } impl T for i32 { type O = u8; fn m(&self) -> u8 { 1 } }
+fn b01(s: String) -> Vec<u8> { s.into_bytes() } fn b02(p: P) -> String { p.0.to_string() } fn b03() -> fn(i32) -> i32 { |x| x + 1 } fn b04() -> fn() -> fn(i32) -> i32 { b03 } fn b05(x: Option<i32>) -> Result<i32, ()> { x.ok_or(()) }
+fn b06(k: K) -> i32 { k as i32 } fn b07(o: Ordering) -> i32 { o as i32 } fn b09(r: &i32) -> *const i32 { r as *const i32 } fn b10(r: &i32) -> usize { r as *const i32 as usize } fn b11(k: K) -> u8 { K::Y as u8 }
+fn b12() -> std::ops::Range<i64> { std::ops::Range { start: 1, end: 2 } } fn b13(t: (i32, u8, bool)) -> i32 { let (a, ..) = t; let (.., z) = t; let (x, _, c) = t; if c { a } else { x } } fn b14(t: &(i32, String)) -> &str { let (a, s) = t; s }
+fn b15(o: Option<&str>) -> i32 { match o { Some("a") => 1, Some(x) => 2, None => 3 } } fn b16(o: &Option<(i32, char)>) -> i32 { match o { Some((1, 'a')) => 1, Some((2..=3, _)) => 2, _ => 3 } } fn b17(v: &[u8]) -> i32 { match v { b"ab" => 1, [b'x', ..] => 2, _ => 3 } }
+fn b18(c: Cow<'static, str>) -> Cow<'static, str> { match c { Cow::Borrowed("a") => "b".into(), Cow::Borrowed(x) => Cow::Owned(x.to_owned()), c => c } } fn b19(e: Result<u8, io::Error>) -> io::Result<u8> { match e { Ok(0) => Err(io::ErrorKind::Other.into()), x => x } }
+fn b20() -> impl Fn(i32) -> i32 { |x| x + 1 } fn b21(k: i32) -> impl FnMut(&str) -> usize + 'static { let mut n = 0; move |s| { n += 1; s.len() + n } } fn b22(v: &[i32]) -> impl Iterator<Item = i32> + '_ { v.iter().map(|x| x * 2).filter(|x| *x > 1) } fn b23() -> impl Display + Debug + Clone { "a" } fn b24() -> Option<impl Debug> { Some(P(1).0) }
+fn b25<A: Clone + Debug>(a: &A) -> impl Debug + use<A> { a.clone() } fn b26<A: T<O = u8>>(a: A) -> A::O { a.m() } fn b27<A: T>(a: A) -> A::O { a.m() } fn b28(p: &Path) -> impl AsRef<Path> + Send { p.join("x") } fn b29() -> impl IntoIterator<Item = (String, i32)> { HashMap::from([("a".to_string(), 1)]) }
+fn b30(c: bool) -> Box<dyn Fn() -> i32> { if c { Box::new(|| 1) } else { let k = 2; Box::new(move || k) } } fn b31(e: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error> { e } fn b32() -> Result<(), Box<dyn std::error::Error>> { "1".parse::<i32>()?; Err("x")? }
+trait Up: Debug {} impl Up for i32 {} fn b33(u: &dyn Up) -> &dyn Debug { u } fn b34(u: Box<dyn Up + Send>) -> Box<dyn Up> { u } fn b35(m: &BTreeMap<String, Vec<i32>>) -> Vec<(&String, usize)> { m.iter().map(|(k, v)| (k, v.len())).collect() }
+fn b36(r: Rc<str>) -> Rc<[u8]> { r.into() } fn b37(x: u8) -> i32 { const N: u8 = 3; match x { N => 1, u8::MAX => 2, _ => 3 } } fn b38(e: &E) -> i32 { match *e { E::A(1) => 1, E::A(ref x) => *x, E::B { x: 2 } => 2, E::B { .. } => 3, E::C => 4 } } fn b39(s: &String) -> i32 { match s.as_str() { "a" | "b" => 1, _ => 2 } }
+fn b40() -> [Box<dyn Fn(i32) -> i32>; 2] { [Box::new(|x| x), Box::new(|x| x + 1)] } fn b41(v: Vec<(i32, String)>) -> i32 { let mut n = 0; for (i, (a, s)) in v.iter().enumerate() { n += *a + i as i32; } n } fn b44() -> impl T<O = u8> { 5 }
+type Cb = Box<dyn FnMut(&P) -> bool>; fn b45() -> Cb { Box::new(|p| p.0 > 0) } fn b46(a: [i32; 3]) -> i32 { let [x, .., y] = a; let [p, q @ ..] = a; x + q[0] } fn b47(o: Option<Option<i32>>) -> i32 { if let Some(Some(n @ 1..=5)) = o { n } else { 0 } } fn b48(a: Arc<i32>) -> Arc<dyn Debug> { a }
+fn main() {}
