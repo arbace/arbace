@@ -3067,7 +3067,8 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   one in an array's element (process_init_element's in_array_p); a string for one in a union's member is taken (check.ae's
   `flex-init`, the walker's `*iw-levels*`). gcc's runs agree on each of data/880/for-gcc/271-nested (queue 884); an automatic
   object's member in a nested context has both errors, the nested context's first (n6.c).
-- **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
+- **Enumerated types**: with a fixed underlying type, that type (over `bool` a value enters as a `_Bool`'s does, `!= 0`, a pointer's too: `chk/bool-type?`, enum-bool-1224,
+  `test/c/run/enum-bool.c`, `test/c/refused/enum-bool.c`); else gcc's choice from the values (values needing 65 to 128
   bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
   c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =
   0x8000000000000000 }`, `long` in ci before, is `__int128`; an implicit value past a 64-bit predecessor's type is computed

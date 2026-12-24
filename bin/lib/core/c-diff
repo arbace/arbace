@@ -85,6 +85,10 @@ if [ "$fams" = controls ]; then
       else echo "   FAIL control spill $c: status $st, $(tail -1 "$cc.log")"; bad=1; fi
     done
   fi
+  # a function that cgo's raiser threw on, its program's answer right by cf2g's tier
+  CDIFF_JUDGE_FAULT=threw CORE_KERNEL_WORK=$cc "$0" --roads cgo --seeds 1-1 --bundle 1 > "$cc.log" 2>&1; st=$?
+  if [ $st = 1 ] && grep -q '^   DIFFERS cgo.*fault: threw: .*the raiser failed: planted' "$cc.log" && grep -q '^   tiers cgo: 1 the raiser failed: planted' "$cc.log"; then echo "   ok   control judge threw: status $st"
+  else echo "   FAIL control judge threw: status $st, $(tail -1 "$cc.log")"; bad=1; fi
   exit $bad
 fi
 [[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel c-diff: --seeds LO-HI and --bundle N are numbers" >&2; exit 2; }
@@ -324,8 +328,11 @@ do_go() {
     mkdir -p "$g/$k"; : > "$g/next.tsv"
     CGO_GOI=0 tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$g/$k" "$g/list.tsv" "$threads" > "$cw/log/cgo" < /dev/null
     [ -f "$g/$k/cgo.tsv" ] || { echo "   FAIL cgo: the raiser wrote no rows: $(tail -1 "$cw/log/cgo")"; return 1; }
+    [ "${CDIFF_JUDGE_FAULT:-}" != threw ] || sed -i '1s/machine: {/machine: {"planted" "the raiser failed: planted"/' "$g/$k/cgo.tsv"
     while IFS=$'\t' read -r id n st rest; do
       [ "$st" = ok ] || { refused_all "$id" "$st $rest" cgo aot; without "$id" "$rest"; continue; }
+      # a raiser that threw on a function left it to cf2g's tier, whose answer is right: a fault all the same (c-member-line-1224)
+      case $rest in *"the raiser failed: "*) want_road cgo && refused cgo "$id" "threw: ${rest##*machine: }" ;; esac
       want_road cgo && { mkdir -p "$g/mod/progs/$n.$k"; cp "$g/$k/$n/prog.go" "$g/mod/progs/$n.$k/"; echo "cgo $id $n.$k"; }
       want_road aot && { mkdir -p "$g/mod/progs/$n.$k.aot"; cp "$g/$k/$n/cf2g/prog.go" "$g/mod/progs/$n.$k.aot/"; echo "aot $id $n.$k.aot"; }
     done < "$g/$k/cgo.tsv" >> "$g/runs"
@@ -400,8 +407,26 @@ do_llvm() {
     for r in llvm$o llvm$o-native; do want_road $r || continue
       if [ "$st" = ok ]; then echo "$r $i $l/nodes/$i.O$o"; else refused $r "$i" "$st $why"; fi; done
   done < "$l/units.tsv" > "$l/runs"
-  xargs -r -P "$jobs" -L1 bash -c 'case $1 in *-native) run "$1" "$2" "$flat_exe" --native "$3.img" "$3.core" ;; *) run "$1" "$2" "$flat_exe" "$3.core" ;; esac' _ < "$l/runs"
+  xargs -r -P "$jobs" -L1 bash -c 'case $1 in *-native) run "$1" "$2" "$flat_exe" --native "$3.img" --native-report "$cw/log/$2.$1.report" "$3.core" ;; *) run "$1" "$2" "$flat_exe" "$3.core" ;; esac' _ < "$l/runs"
   [ -n "$keep" ] || rm -rf "${l:?}"
+}
+
+# tiers: what the roads that fall back to a slower tier left to it, a line a road, by name: a pass says nothing of a function that another
+# tier ran. cgo leaves a function to cf2g's code, the native images one to the evaluator (native-floor's count of flatrun's reports);
+# the other roads take a program whole or refuse it
+tiers() {
+  local r l
+  want_road cgo && [ -s "$cw/log/cgo.tsv" ] && awk -F'\t' '
+    $3 == "ok" { p += $4; t += $5; w = $0; if (sub(/.*machine: \{/, "", w) && w !~ /^\}/) { sub(/\}[^}]*$/, "", w); n = split(w, a, /", "/)
+      for (i = 1; i <= n; i++) { y = a[i]; sub(/^"?[^"]*" "/, "", y); sub(/"$/, "", y); y = substr(y, 1, 80); if (!(y in by)) o[++m] = y; by[y]++ } } }
+    END { printf "   tiers cgo: %d of %d functions in Go, %d left to cf2g\n", p, t, t - p
+      for (i = 1; i <= m; i++) printf "   tiers cgo: %d %s\n", by[o[i]], o[i] }' "$cw/log/cgo.tsv"
+  . "$root/bin/lib/core/native-floor"
+  for r in native native-loop llvm0-native llvm2-native; do
+    want_road $r || continue
+    l=$(find "$cw/log" -name "*.$r.report" -size +0 -exec cat {} + > "$cw/log/$r.reports"; nf_count "$cw/log/$r.reports")
+    echo "   tiers $r: $l"
+  done
 }
 
 # one road's raiser at a time (CDIFF_PARALLEL=1: all at once)
@@ -412,6 +437,7 @@ any_road aot cgo && part do_go
 any_road llvm0 llvm0-native llvm2 llvm2-native && part do_llvm
 any_road c2r c2r-opt && part do_c2r
 wait
+tiers
 
 # gospill's evidence into its rows
 [ ! -s "$cw/spills.tsv" ] || { awk -F'\t' -v OFS='\t' 'NR == FNR { v[$1, $2] = $3; h[$1, $2] = $4; next } $3 == "differs" && ($1, $2) in h { $4 = h[$1, $2] "; " $4; $3 = v[$1, $2] } { print }' "$cw/spills.tsv" "$cw/rows.tsv" > "$cw/rows.new" && mv "$cw/rows.new" "$cw/rows.tsv"; }
