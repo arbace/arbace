@@ -6,6 +6,8 @@
 #    program of the run's plan (CORPUS/list.tsv) fails by name (the plan's awk dropped it unsaid)
 #  - arbace.cpp.check/run-judge's controls: a :run control whose subject is in the run's list and was not built or not run is
 #    :dead, a failure (it was left)
+#  - arbace.cpp.check/inputs-lost (cpp-inputs-held-1224): a program or a runtime unit the inputs record has as our generator's own IR and the
+#    run made of the pack's fails by name (it passed on the pack's IR unsaid)
 # Planted work directories and references, no program run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 # gate-tests: light (the essential step gate-tests-light, not gate-tests)
@@ -49,6 +51,30 @@ rj; grep -q 'control _control/run/bitfields-vs-io (.*): NOT RUN' "$t/j.out" && g
 rj; grep -q 'control _control/run/bitfields-vs-io (.*): left (not in the run)' "$t/j.out" \
   && ok "run-judge: a control subject outside the list is left" || no "run-judge: outside: $(grep -i control "$t/j.out" | head -3; tail -3 "$t/j.out")"
 grep -q 'no program judged' "$t/j.out" && ok "run-judge: a run of no row fails (main's review, finding 2)" || no "run-judge: 0 rows: $(tail -3 "$t/j.out")"
+
+# ---- whose IR a program ran on, held to the inputs record (cpp-inputs-held-1224)
+p=samples/planted.cpp q=samples/other.cpp; d=$t/j/files/$p; mkdir -p "$d" "$t/j/files/$q"
+printf '[["%s" {:ir :own, :ci-target :own}] ["%s" {:ir "pack: x", :ci-target :own}]]\n' "$p" "$q" > "$t/inputs.edn"
+printf '%s\tc++23\t\tx\n%s\tc++23\t\tx\n' "$p" "$q" > "$t/j/samples/list.tsv"
+echo clang > "$t/j/files/$q/route"; echo 0 > "$t/j/files/$q/ir.status"; echo 0 > "$d/ir.status"
+rl() { (cd "$here" && CI_SUBSET=1 CPPI_INPUTS_REF=$t/inputs.edn CPPI_ROUTE=${1:-} CPPI_RUN_REF=$t/ref.edn arbace_tool -m arbace.cpp.check run-judge "$t/j" eval samples) > "$t/j.out" 2>&1; }
+echo clang > "$d/route"; printf 'call\tcodegen: no operator()\n' > "$d/gen.refused"
+rl auto; grep -q "^FAIL $p inputs: recorded as our generator's own IR, now pack: .*our route refused it (call)" "$t/j.out" \
+  && ok "run-judge: the pack's IR where the record says ours fails, our refusal's class named" || no "run-judge: inputs: $(tail -3 "$t/j.out")"
+grep -q "$q inputs:" "$t/j.out" && no "run-judge: a program recorded on the pack's IR held as ours" || ok "run-judge: a program recorded on the pack's IR is not held"
+rl clang; grep -q 'inputs: recorded' "$t/j.out" && no "run-judge: held under CPPI_ROUTE=clang" \
+  || { grep -q 'not held to the record: the route asked for is clang' "$t/j.out" && ok "run-judge: under CPPI_ROUTE=clang nothing is held, and it says so" || no "run-judge: clang: $(tail -3 "$t/j.out")"; }
+echo ours > "$d/route"; rm "$d/gen.refused"
+rl auto; grep -q 'inputs: recorded' "$t/j.out" && no "run-judge: our own IR told as lost" || ok "run-judge: our own IR where the record says so is no loss"
+# the same of the runtime's units, by runtime-judge
+mkdir -p "$t/r/units/u/a.cc"; printf 'u/a.cc\ta.cc\tc++20\t\n' > "$t/r/units.tsv"; u=$t/r/units/u/a.cc
+echo 0 > "$u/ir.status"; echo ok > "$u/rt.status"; echo same > "$u/object"; echo 0 > "$u/gcc.status"; echo '[["u/a.cc" {:ir :own}]]' > "$t/inputs.edn"
+ru() { (cd "$here" && CPPI_INPUTS_REF=$t/inputs.edn arbace_tool -m arbace.cpp.check runtime-judge "$t/r") > "$t/r.out" 2>&1; }
+echo ours > "$u/route"; ru && ok "runtime-judge: a unit of our own IR passes" || no "runtime-judge: ours: $(tail -3 "$t/r.out")"
+echo clang > "$u/route"; mkdir "$u/ours"; printf 'pp\tno header\n' > "$u/ours/gen.refused"
+ru && no "runtime-judge: a unit of the pack's IR recorded as ours passed" \
+  || { grep -q "failing: u/a.cc inputs: recorded as our generator's own IR, now the pack's; our route refused it: pp" "$t/r.out" && ok "runtime-judge: a unit of the pack's IR recorded as ours fails by name" \
+         || no "runtime-judge: $(tail -3 "$t/r.out")"; }
 
 # ---- runtime-build --update (small-cures-1222): a unit with no oracle IR leaves the committed record
 printf 'u/a.cc\ta.cc\tc++20\t\nu/b.cc\tb.cc\tc++20\t\n' > "$t/units.tsv"
