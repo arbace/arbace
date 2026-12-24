@@ -46,6 +46,8 @@ returns (-EINTR, -ERESTARTSYS), which consumes it; the machine clears it when it
 "} Intr
     ^{:tag bool} exited
     ^{:tag int} code
+    ^{:tag (* process) :doc "proc is the thread's process (spawn.go; nil: the program's), fork the state of the thread a vfork child runs on.\n"} proc
+    ^{:tag (* forkState)} fork
     ^{:tag uint64 :doc "sigmask is the thread's signal mask while it does not run (Sys.mask is the running thread's: pass swaps them; F5, the
 review of b0cac56b92); a new thread's is its creator's (NewTask).
 "} sigmask
@@ -81,7 +83,7 @@ thread than the sender takes), delivered when it no longer blocks them: at its s
 (go/method Threads "Threads is the scheduler, made with the main thread as its first task at the first clone.\n" ^{:tag (* Sched)} [^{:tag (* Sys)} s]
   (when (== (.-Sched s) nil)
     (let [m (addr (lit Task :Tid sysPid :ClearTid (.-tidAddr s) :baton (make (chan bool) 1) :alt (.-alt s) :call (.-call s)
-                       :sigpend (.-ownpend s) :sigcode (.-owncode s) :sigents (.-ownents s)))]
+                       :sigpend (.-ownpend s) :sigcode (.-owncode s) :sigents (.-ownents s) :proc (.-proc s)))]
       (set! (.-ownpend s) 0)
       (set! (.-ownents s) nil)
       (set! (.-Sched s) (addr (lit Sched :Cur m :Main m :live 1 :nextTid (+ sysPid 1))))
@@ -90,7 +92,7 @@ thread than the sender takes), delivered when it no longer blocks them: at its s
 
 (go/method NewTask "NewTask is a new thread's task (its id the next), not yet runnable, its signal mask the creator's (pthread_create).\n" ^{:tag (* Task)} [^{:tag (* Sys)} s]
   (let [q (.Threads s)
-        t (addr (lit Task :Tid (.-nextTid q) :baton (make (chan bool) 1) :sigmask (.-mask s)))]
+        t (addr (lit Task :Tid (.-nextTid q) :baton (make (chan bool) 1) :sigmask (.-mask s) :proc (.-proc s)))]
     (inc! (.-nextTid q))
     (inc! (.-live q))
     (return t)))
@@ -161,7 +163,9 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
       (set! (.-FS s) (.-FS next))
       (set! (.-mask s) (.-sigmask next))
       (set! (.-Kernel (.-M s)) (.-kernel next))
-      (set! (.-Cur q) next))
+      (set! (.-Cur q) next)
+      (when (!= (.-prog s) nil)
+        (.enter s (.procOf s next))))
     (>! (.-baton next) true)))
 
 (go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout), ITIMER_REAL's expiry and the children's ends first (look).\n" [^{:tag (* Sys)} s]
@@ -522,40 +526,48 @@ the time that remains and true.
   (.-sigmask t))
 
 
-(go/method discard "discard takes bit out of the pending signals, however often queued: the process's and every thread's.
+(go/method discard "discard takes bit out of the pending signals, however often queued, of the process in place: its own and those of its threads, a thread's that waits
+for a vfork child where they are kept (forkState); another process's threads keep theirs (c-silent-3-1223).
 " [^{:tag (* Sys)} s ^uint64 bit]
   (set! (.-pending s) bit-and-not bit)
-  (set! (.-ownpend s) bit-and-not bit)
   (set! (.-sigents s) (dropSig (.-sigents s) bit))
-  (set! (.-ownents s) (dropSig (.-ownents s) bit))
   (let [q (.-Sched s)]
     (when (== q nil)
+      (set! (.-ownpend s) bit-and-not bit)
+      (set! (.-ownents s) (dropSig (.-ownents s) bit))
       (return))
-    (let [drop (fn [^{:tag (* Task)} t]
-                 (set! (.-sigpend t) bit-and-not bit)
-                 (set! (.-sigents t) (dropSig (.-sigents t) bit)))]
-      (drop (.-Main q))
-      (drop (.-Cur q))
-      (range [_ t (.-run q)]
-        (drop t))
-      (range [_ t (.-blocked q)]
-        (drop t)))))
+    (.discardIn s (.-Main q) bit)
+    (.discardIn s (.-Cur q) bit)
+    (range [_ t (.-run q)]
+      (.discardIn s t bit))
+    (range [_ t (.-blocked q)]
+      (.discardIn s t bit))))
+
+
+(go/method discardIn "discardIn takes bit out of what the thread t of the process in place holds pending.\n" [^{:tag (* Sys)} s ^{:tag (* Task)} t ^uint64 bit]
+  (when (== (.procOf s t) (.-proc s))
+    (set! (.-sigpend t) bit-and-not bit)
+    (set! (.-sigents t) (dropSig (.-sigents t) bit))
+    (return))
+  (when [f (.waiting s t)] (!= f nil)
+    (set! (.-own f) bit-and-not bit)
+    (set! (.-ownents f) (dropSig (.-ownents f) bit))))
 
 
 (go/method takerOf "takerOf is a thread other than the running one that does not block bit and has not exited, the main thread first
 (Linux's complete_signal: the group leader, then the others): the one that takes a signal of the process the running thread blocks;
-nil for none.
+of the process in place (a vfork child's thread is none of its parent's); nil for none.
 " ^{:tag (* Task)} [^{:tag (* Sys)} s ^uint64 bit]
   (let [q (.-Sched s)]
     (when (== q nil)
       (return nil))
     (let [m (.-Main q)]
-      (when (and (!= m (.-Cur q)) (not (.-exited m)) (== (bit-and (.-sigmask m) bit) 0))
+      (when (and (!= m (.-Cur q)) (not (.-exited m)) (== (.procOf s m) (.-proc s)) (== (bit-and (.-sigmask m) bit) 0))
         (return m)))
     (range [_ t (.-run q)]
-      (when (and (!= t (.-Main q)) (not (.-exited t)) (== (bit-and (.-sigmask t) bit) 0))
+      (when (and (!= t (.-Main q)) (not (.-exited t)) (== (.procOf s t) (.-proc s)) (== (bit-and (.-sigmask t) bit) 0))
         (return t)))
     (range [_ t (.-blocked q)]
-      (when (and (!= t (.-Main q)) (not (.-exited t)) (== (bit-and (.-sigmask t) bit) 0))
+      (when (and (!= t (.-Main q)) (not (.-exited t)) (== (.procOf s t) (.-proc s)) (== (bit-and (.-sigmask t) bit) 0))
         (return t)))
     (return nil)))

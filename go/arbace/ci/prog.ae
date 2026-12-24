@@ -516,8 +516,22 @@
         (set! envs (append envs at))))
 
     (let [rnd (.Static m 16 16)
-        ^{:line 359} vec (append (append (append (append (lit (slice uint64)) (spread ptrs)) 0) (spread envs)) 0 6 crt/PageSize 25 rnd 0 0)
-        ^{:line 360} av (.Static m (conv uint64 (* 8 (len vec))) 16)]
+        ^{:line 359} vec (append (append (append (append (lit (slice uint64)) (spread ptrs)) 0) (spread envs)) 0)
+        ;; one program header, PT_GNU_STACK's (the stack not executable): the image has no other, and Linux's AT_PHNUM is never 0
+        ph (.Static m 56 8)
+        ids (lit (slice uint64) (conv uint64 (os/Getuid)) (conv uint64 (os/Geteuid)) (conv uint64 (os/Getgid)) (conv uint64 (os/Getegid)))
+        ^uint64 secure 0]
+      (.Store32 m ph 0x6474e551)
+      (.Store32 m (+ ph 4) 6)
+      (when (or (!= (aget ids 0) (aget ids 1)) (!= (aget ids 2) (aget ids 3)))
+        (set! secure 1))
+      ;; the auxiliary vector (include/uapi/linux/auxvec.h): AT_PHDR, PHENT, PHNUM, PAGESZ, UID, EUID, GID, EGID, SECURE, RANDOM
+      ;; and EXECFN (the name run, argv[0] here)
+      (set! vec (append vec 3 ph 4 56 5 1 6 crt/PageSize 11 (aget ids 0) 12 (aget ids 1) 13 (aget ids 2) 14 (aget ids 3) 23 secure 25 rnd))
+      (when (> (len ptrs) 0)
+        (set! vec (append vec 31 (aget ptrs 0))))
+      (set! vec (append vec 0 0))
+      (let [av (.Static m (conv uint64 (* 8 (len vec))) 16)]
       (range [i v vec]
         (.Store64 m (+ av (conv uint64 (* 8 i))) v))
 
@@ -527,7 +541,7 @@
           (return (.Run p start (lit (slice Arg) (lit _ :K \i :I (conv int64 (.Addr main))) argc argvA (lit _ :K \i) (lit _ :K \i) (lit _ :K \i)))))
 
         (let [envp (lit Arg :K \i :I (conv int64 (+ av (conv uint64 (* 8 (+ (len argv) 1))))))]
-          (.Run p main (lit (slice Arg) argc argvA envp)))))))
+          (.Run p main (lit (slice Arg) argc argvA envp))))))))
 
 
 
