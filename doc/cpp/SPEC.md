@@ -1245,7 +1245,11 @@ by B(7) and V by its CI2, the virtual base nearest the class whose constructor i
 base between by its CI2 (`:mid`) -- B() had run, or, B without a default constructor, nothing, w.v unset; through a class
 derived from W and in a double diamond alike (silent/inherit-virtual-vbvb, -vbvb-nodef, -two). Where B has no default constructor,
 `struct Y : W { using W::W; }; Y y(8);` is g++'s `B(8)`, ours too; clang++ refuses it ("constructor inherited by 'Y' from base
-class 'B' is implicitly deleted"). Open, for cpp-diff-6 (a58e's reading, older than the branch and without `virtual` too): a
+class 'B' is implicitly deleted"). The base whose inheriting constructor is made, at each step down, is the one a
+using-declaration of the class names (a58e's second reading of 41f4b08e29): `struct R : Q, W { using W::W; }` with Q and W both over
+B had given Q the inheriting constructor and W its default one, Q() never run, where both compilers print `B(5) Q() r 5 3`; older
+than the branch, without `virtual` too, `r -1 5 3` for `r 5 -1 3` (silent/inherit-virtual-named, -named-2, -named-plain,
+-named-order, -named-paths: a58e's p1, p3, p5, p6 and m3, the lines both compilers print). Open, for cpp-diff-6 (a58e's reading, older than the branch and without `virtual` too): a
 base constructor inherited through a class whose own constructor of the same parameters hides it one class further down
 (`using B::B;` beside V(int), then `using V::V;`) is refused as ambiguous, the hiding ([namespace.udecl]/15) judged for the class
 constructed alone (loud); `noexcept(V(1L))` of an inherited constructor is always true (silent); and V(1) is taken where another
