@@ -421,6 +421,11 @@ code. Three kinds of things live here:
   report_use_of_moved_or_uninitialized, report_use_of_uninitialized's words, is_init_reachable and ConditionVisitor, the
   places after `rustc_mir_build/src/builder/` (as_operand, expr_into_pattern, lower_scrutinee, build_binary_op), as a flow
   over THIR's structured control; doc/core/SPEC.md §15.5 (E0381) its rules.
+  `arbace/rust/front/borrowck.ae` (rust-refuse-2-1223, 2026-12-23) ports, by hand from the same sources, what rustc's borrow checker
+  asks without regions, over the MIR as built: `rustc_borrowck/src/lib.rs`' check_if_path_or_subpath_is_moved,
+  check_if_assigned_path_is_moved, check_if_reassignment_to_immutable_state, check_access_permissions, is_mutable and
+  is_upvar_field_projection, and `rustc_mir_dataflow/src/move_paths/builder.rs`' illegal moves. `exhaust.ae`, `items.ae` and
+  `body_check.ae` beside it are Arbace's own, no port: rustc's error codes by name.
   rust-dup-1222 (2026-12-22) adds to `resolve.ae` rustc 1.99.1's refusals of a name given twice, by hand from the same sources:
   `rustc_resolve/src/{build_reduced_graph,imports,late}.rs`, `diagnostics/impls.rs`' report_conflict,
   `rustc_hir_analysis/src/collect.rs`' check_field_decl and `coherence/inherent_impls_overlap.rs`' duplicate items of one impl;
