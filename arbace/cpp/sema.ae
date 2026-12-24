@@ -6188,21 +6188,24 @@
                     ;; (cpp-checker-five-1224, a75a's reading: in every class but a pattern, and of a namespace too, `friend struct n::F;`)
                     (when (and (nil? fd) (not (header-node? k)) (or (seq (:targs (abi/cls id))) (not (:tmpl (abi/cls id)))))
                       (when-let [ct (some #(when (and (map? %) (= "ClassTemplateDecl" (:kind %))) %) (:inner k))]
-                        (let [[_ q nm] (re-find #"(?:struct|class|union)\s+((?:::\s*)?(?:[A-Za-z_]\w*\s*(?:<[^<>]*>)?\s*::\s*)+|::\s*)([A-Za-z_]\w*)\s*;?\s*$" (str (node-text k)))
-                              qparts (when q (vec (map str/trim (remove str/blank? (str/split (str/replace q #"\s+" "") #"::")))))
-                              qt (when (seq qparts) (try (let [e (first (filter #(= :type (:e %)) (lookup-qualified cs qparts)))] (some-> (:ty e) abi/unq))
-                                                         (catch arbace.lang.ExceptionInfo _ nil)))
+                        ;; (its qualifier from the parser's tokens, never the text, which a macro or a comment hides: a75a's g5, g6)
+                        (let [parts (mapv str/trim (split-scope (str (:_qname k)))) nm (:name ct)
+                              g? (and (< 1 (count parts)) (= "" (first parts)))
+                              q (vec (butlast (if g? (rest parts) parts)))
+                              qt (when (seq q)
+                                   (or (try (some-> (first (filter #(= :type (:e %)) (lookup-qualified cs q g?))) :ty abi/unq) (catch arbace.lang.ExceptionInfo _ nil))
+                                       (try (abi/unq (resolve-type cs (str (when g? "::") (str/join "::" q)))) (catch arbace.lang.ExceptionInfo _ nil))))
                               ctmpl #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %))
-                              mt (when (and nm (= nm (:name ct)))
+                              mt (when (< 1 (count parts))
                                    (if (and (map? qt) (abi/class? qt))
                                      (some ctmpl (.get ^java.util.HashMap (:names (:scope (abi/cls (:id qt)))) nm))
-                                     (try (some ctmpl (lookup-qualified cs (conj qparts nm) (str/starts-with? q "::"))) (catch arbace.lang.ExceptionInfo _ nil))))]
+                                     (try (some ctmpl (lookup-qualified cs (conj q nm) g?)) (catch arbace.lang.ExceptionInfo _ nil))))]
+                          (when (and (< 1 (count parts)) (nil? mt) (not (checking?)) (not (some cx-dependent-type? (:targs (abi/cls id)))))
+                            (fail :friend "the friend template '" (:_qname k) "' names no template found"))
                           ;; (cpp-checker-five-1224: an unqualified one beside it befriends too, by its namespace: cx-friend-ns-miss?)
-                          (when-not q (abi/update-cls! id update :cx-fcls-unres (fnil conj #{}) (:name ct)))
-                          (when (and q nm (= nm (:name ct)))
-                            (abi/update-cls! id (fn [c] (if mt
-                                                          (update-in c [:cx-fcls-tmpls nm] (fnil conj #{}) mt)
-                                                          (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
+                          (abi/update-cls! id (fn [c] (if mt
+                                                        (update-in c [:cx-fcls-tmpls nm] (fnil conj #{}) mt)
+                                                        (update c :cx-fcls-unres (fnil conj #{}) nm)))))))
                     ;; (queue 502: an unqualified elaborated friend class's namespace, cx-friend-class-ns!)
                     (cx-friend-class-ns! cs id k fd)
                     ;; (a32a's review of 206aeb9495: a friend class is the class its name names at the friend declaration -- `friend F;`
@@ -14194,7 +14197,7 @@
           nm (or (:name ct) (some-> qt (str/replace #"<.*$" "") (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim))
           ;; (cpp-headers-8-1224: a template's qualified name, `friend struct __detail::_Map_base;` of <hashtable.h>, had been taken for one
           ;; of the class's own namespace, so that the befriended _Map_base could not name _Hashtable's _Scoped_node)
-          elab? (or (and ct (not (re-find #"::\s*[A-Za-z_]\w*\s*;?\s*$" (str (node-text k)))))
+          elab? (or (and ct (not (< 1 (count (split-scope (str (:_qname k)))))))
                     (re-find #"^\s*(?:class|struct|union)\s+[A-Za-z_][A-Za-z_0-9]*\s*(?:<.*>)?\s*$" qt))
           ns (loop [s cs] (cond (nil? s) nil (= :ns (:kind s)) s (#{:class :tparams} (:kind s)) (recur (:parent s)) :else nil))]
       (when (and nm (seq nm))
