@@ -34626,6 +34626,11 @@ literal for a `char *`, GNU's extension, which outside a requirement is refused 
 `decltype((f))` of a function f is a pointer's type, not a reference's. Silent in any program: `S(a,__VA_ARGS__)` of the arguments
 `1, 2`, where S writes `#__VA_ARGS__`, keeps the space the source has before the 2, which g++ drops.
 
+**One rule where g++ and clang++ differ.** `f({b})` with b an object of an aggregate B that has `operator int`, for `f(B)` beside
+`f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++
+15.2 takes the initializer_list. `q({1})` for `q(int)` beside a `std::initializer_list` of a class made from an int is the same question, and
+there ours is g++'s, the initializer_list, clang++'s q(int). The random programs' judge drops such a program, its compilers disagreeing.
+
 **Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
 and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
 thirteen calls that g++ and clang++ resolve alike, the checker still gets five wrong and the generator none: a member's pointer converted to the nearer
