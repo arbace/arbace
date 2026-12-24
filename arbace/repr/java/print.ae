@@ -49,7 +49,7 @@
          literal-cond? untagged-jtype local-type-text lambda-use? decl-line tail-jump? uses-of fold-increment
          body-lines stmts rebinding? cond-leaves assigns-only-init? assign-chain-lines let-decls let-lines
          single-statement? if-else-lines has-postfix-temp? calls? hoistable-temp? if-lines if-instance-lines push-loop
-         break-to break-lines continue-lines try-lines resources-text pinned-cands ctor-call-lines letclass-lines
+         break-to break-lines continue-lines try-lines resources-text ctor-call-lines letclass-lines
          st loop-jumps jump-form? loop-tail temp-numbers labeled update-text mentions-sym?
          update-order recur-loop-lines empty-loop-lines for-each-coll-text loop-lines match-exception-default? switch-parts const-label-text
          pattern-label? case-head arm-lines switch-lines switch-expr-text ns-sym fn-env stmt-expr-text
@@ -1785,6 +1785,20 @@
 (defn- ctor-cands [bin n]
   (filter #(arity-ok? % n) (get-in (decl-of bin) [:methods "<init>"])))
 
+(defn- pin-cands
+  "The candidate the pin `ps` (erased types) names among the declarations `decls`: :ctvar-ps, its parameters whose type is a type
+  variable's erasure (the class's or the method's own), where the pin's widening cast would give javac an Object for the
+  instantiated T, or an A outside T's bounds (queue 610: t06095, t06076)."
+  [ps decls]
+  [{:ps ps :pinned true
+    :ctvar-ps (set (for [d decls :when (= ps (:ps d)) [j t] (map-indexed vector (map #(or %1 %2) (:ps-ctvar d) (:ps-mtvar d))) :when t] j))}])
+
+(defn- ctor-call-cands
+  "The candidates of a constructor's call with `args` in class `bin` (nil unknown): the pin of metadata `m`, else by arity."
+  [env m bin args]
+  (let [cands (when bin (ctor-cands bin (count args)))]
+    (if-let [pins (:param-tags m)] (pin-cands (mapv #(erase (:scope env) %) pins) cands) cands)))
+
 (defn- meta-tag
   "The :tag of form `x`'s metadata (a hint or cast in code), or nil."
   [x]
@@ -1899,17 +1913,9 @@
                 (and (symbol? head) (namespace head) (not (str/starts-with? (name head) "."))
                      (class-binary (:scope env) (ns-sym (namespace head)))))
          cands (cond
-                 pins (let [ps (mapv #(erase (:scope env) %) pins)
-                            ;; queue 610: a pin's parameter that is the erasure of a type variable, the declaring class's
-                            ;; (GenObject<T>.foo(T) inherited by a subclass of GenObject<String>, pinned ^[Object]: t06095) or
-                            ;; the method's (<T extends A & B<String>> f(T), pinned ^[A]: t06076): the pin's widening cast
-                            ;; would give javac an Object for the instantiated T, or an A outside T's bounds
-                            lb (or lb (and (symbol? head) (namespace head) (str/starts-with? (name head) ".")
-                                           (class-binary (:scope env) (ns-sym (namespace head)))))
-                            decls (when lb (filter #(= ps (:ps %)) (find-methods lb m (count args))))
-                            ctvar (set (for [d decls [j t] (map-indexed vector (map #(or %1 %2) (:ps-ctvar d) (:ps-mtvar d)))
-                                             :when t] j))]
-                        [{:ps ps :pinned true :ctvar-ps ctvar}])
+                 pins (let [lb (or lb (and (symbol? head) (namespace head) (str/starts-with? (name head) ".")
+                                           (class-binary (:scope env) (ns-sym (namespace head)))))]
+                        (pin-cands (mapv #(erase (:scope env) %) pins) (when lb (find-methods lb m (count args)))))
                  owner (find-methods owner m (count args)))
          spread (when (and lb (not pins))
                   (spread-varargs env args (or cands (find-methods lb m (count args))) #(find-methods lb m %)))]
@@ -1932,8 +1938,7 @@
         diamond (when (symbol? cls) (class-type-args-text sc (merge (meta cls) (:head-meta env))))
         env (dissoc env :diamond-for)
         bin (when (symbol? cls) (class-binary sc cls))
-        pins (or (:param-tags (meta cls)) (:param-tags (:head-meta env)))
-        cands (if pins [{:ps (mapv #(erase sc %) pins) :pinned true}] (when bin (ctor-cands bin (count args))))]
+        cands (ctor-call-cands env (or (when (:param-tags (meta cls)) (meta cls)) (:head-meta env)) bin args)]
     (e P-POSTFIX (str "new " (type-text sc cls) diamond (args-text env args cands)))))
 
 (defn- array-new-text [env t args]
@@ -3294,8 +3299,7 @@
                 simple (last (str/split (str c) #"[.$]"))]
             (e P-POSTFIX (str (ex-text env o P-POSTFIX) ".new " simple
                               (class-type-args-text (:scope env) (meta c))
-                              (args-text env more (or (pinned-cands env (meta h))
-                                                      (some-> (class-binary (:scope env) c) (ctor-cands (count more))))))))
+                              (args-text env more (ctor-call-cands env (meta h) (class-binary (:scope env) c) more)))))
           (and (namespace h) (= "new" hn)) (new-text env (symbol (namespace h)) args)
           (and (str/ends-with? hn ".") (> (count hn) 1) (not (#{"this." "super."} hn)) (nil? (namespace h)))
           (new-text (assoc env :head-meta (meta h)) (symbol (subs hn 0 (dec (count hn)))) args)
@@ -4197,17 +4201,13 @@
               [(if (str/blank? t) txt (str t "; " txt)) (add-local env s)]))
           ["" env] (partition 2 bv)))
 
-(defn- pinned-cands [env m]
-  (when-let [pins (:param-tags m)] [{:ps (mapv #(erase (:scope env) %) pins) :pinned true}]))
 
 (defn- ctor-call-lines [env [h & args]]
   (case (name h)
-    "this." [(str "this" (args-text env args (or (pinned-cands env (meta h)) (ctor-cands (:bin env) (count args)))) ";")]
-    "super." [(str "super" (args-text env args (or (pinned-cands env (meta h))
-                                                    (some-> (get *decls* (:bin env)) :super (ctor-cands (count args))))) ";")]
+    "this." [(str "this" (args-text env args (ctor-call-cands env (meta h) (:bin env) args)) ";")]
+    "super." [(str "super" (args-text env args (ctor-call-cands env (meta h) (:super (get *decls* (:bin env))) args)) ";")]
     ".super" [(str (ex-text env (first args) P-POSTFIX) ".super"
-                   (args-text env (rest args) (or (pinned-cands env (meta h))
-                                                  (some-> (get *decls* (:bin env)) :super (ctor-cands (count (rest args)))))) ";")]))
+                   (args-text env (rest args) (ctor-call-cands env (meta h) (:super (get *decls* (:bin env))) (rest args))) ";")]))
 
 (defn- letclass-lines [env [_ specs & body] ctx]
   (let [env' (reduce (fn [env spec]
@@ -4220,8 +4220,14 @@
                                         (into {} (for [m (:members (class-parts spec)) :when (is? m 'defclass)]
                                                    [(str (second m)) (str n "$" (second m))]))))))
                      env specs)
-        cls (vec (mapcat (fn [spec] (class-body-lines env' spec :local)) specs))]
-    (into cls (body-lines env' body ctx))))
+        ;; their declarations beside the corpus's, by simple name (class-frame-env's :local): new Loc(1L), this(1L) and
+        ;; super(1L) look for the overloads there
+        ds (let [acc (atom {})]
+             (doseq [spec specs] (decl-class! acc (:scope env') (str (class-name-sym spec)) spec))
+             @acc)]
+    (binding [*decls* (merge *decls* ds)]
+      (let [cls (vec (mapcat (fn [spec] (class-body-lines env' spec :local)) specs))]
+        (into cls (doall (body-lines env' body ctx)))))))
 
 (defn st
   "Form `x` as statement lines in `ctx`."
@@ -4956,8 +4962,8 @@
                            (and outer (seq? sup)) (str (simple (first sup)) "<" (str/join ", " (map #(type-text sc %) (rest sup))) ">")
                            diamond? (str (type-text sc (if (seq? sup) (first sup) sup)) "<>")
                            :else (type-text sc sup))
-                  (args-text env args (or (pinned-cands env (meta args))
-                                          (when (symbol? sup) (some-> (class-binary sc sup) (ctor-cands (count args)))))))
+                  (args-text env args (ctor-call-cands env (meta args)
+                                                   (let [c (if (seq? sup) (first sup) sup)] (when (symbol? c) (class-binary sc c))) args)))
         env' (class-frame-env env nil members nil nil :anon)
         lines (member-lines env' members :class)]
     (e P-POSTFIX (if (seq lines)
@@ -5188,7 +5194,7 @@
                          m (meta nm)
                          head (str (annotations-text (:scope env) m) (ident (name nm))
                                    (when (or (seq args) (and (seq? c) (seq members)))
-                                     (args-text env args (or (pinned-cands env (meta args)) (ctor-cands (:bin env) (count args))))))
+                                     (args-text env args (ctor-call-cands env (meta args) (:bin env) args))))
                          sep (if (< i (dec n)) "," ";")
                          lines (if (seq members)
                                  (let [env' (class-frame-env env nil members nil nil :anon)]

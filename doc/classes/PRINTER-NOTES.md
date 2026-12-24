@@ -547,3 +547,9 @@ in every argument whose text can choose (`args-text`), and so does what a call's
   `g(LongSupplier)` beside `g(IntSupplier)`; and one that returns nothing keeps the block of an expression with a value,
   `c(() -> { n++; })` of `c(Runnable)` beside `c(Callable)`, since `() -> n++` is a value's lambda too.
 - A pinned call's string, class or conditional of them has its cast, `m((Object) (c ? "a" : "b"))`.
+
+- A pin's parameter that is a type variable's erasure takes no cast (`:ctvar-ps`, as a method's call): `super((CharSequence) "x", 1)`
+  of a `G<T extends CharSequence>` would leave G(T, int) for G(Object, long). `pin-cands` and `ctor-call-cands` hold the rule for every
+  constructor's call.
+- A local class's declaration is beside the corpus's while its block is printed, so `new Loc(1L)`, `this(1L)` and `super(1L)` find its
+  overloads, and its fields their types.
