@@ -748,6 +748,11 @@
 ;; with every argument bound that is a substitution failure ([temp.deduct.general]/8), which a partial specialization's match
 ;; reads as no match (libstdc++'s __shared_ptr::__has_esft_base<_Yp, __void_t<__esft_base_t<_Yp>>>, whose __void_t drops it)
 (def ^:dynamic *decltype-failed* nil)
+;; (cpp-concepts-table-1223, the code generator: [flag instantiating] of the decltype whose operand is being analyzed, decltype-of's:
+;; a decltype met in that operand's own analysis -- not inside a template's instantiation it starts, *instantiating* the same --
+;; fails it)
+(def ^:dynamic *dt-own* nil)
+(declare ^:dynamic *instantiating*)
 ;; (cpp-last-e, the checker: the parameters' names of a class template's partial specialization whose arguments are being resolved at
 ;; its declaration, arbace.cpp.template's; decltype-of reports there an operand naming none of them that surely fails)
 (def ^:dynamic *cx-partial-reg* nil)
@@ -977,13 +982,19 @@
     (when-not n
       (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "decltype(" t ") not kept by the parser")))
       (fail :decltype "decltype(" t ")"))
-    (let [outer *decltype-failed*
+    (let [outer (or *decltype-failed* (let [[a i] *dt-own*] (when (and a (identical? i *instantiating*)) a)))
           ;; (the failures of the decltypes the operand's analysis meets on the way, overload candidates' signatures, are
           ;; theirs: only this decltype's own is its caller's, cpp-s2)
           ;; (fault-classes-1223, the code generator: the operand judged as a requirement's expression is, *in-requirement*: a program
           ;; sees by substitution whether it is well-formed, and `decltype(f(1.5))` of a deleted f(double), `decltype(++dv<int>())` had
           ;; been taken as well-formed)
-          x (try (let [x (binding [*decltype-failed* nil *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?)) *asker* {:scope scope}] (analyze {:scope scope :statics (atom [])} n))]
+          ;; (cpp-concepts-table-1223, the code generator: a decltype met in the operand's own analysis -- an alias's, `sizeof(Beg<T>)`,
+          ;; `dv<Beg<T> *>()` -- fails this one: its flag of its own, a failure there this decltype's (the catch below); an overload
+          ;; candidate's signature, its own *instantiating*, keeps its failures to itself (*dt-own*). With nil, Beg<SN>'s failure had been a
+          ;; dependent stand-in, and `decltype(sizeof(Beg<T>))` a valid parameter type of SN)
+          inner (when-not (checking?) (atom false))
+          x (try (let [x (binding [*decltype-failed* nil *dt-own* (when inner [inner *instantiating*]) *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?)) *asker* {:scope scope}] (analyze {:scope scope :statics (atom [])} n))
+                       _ (when (and inner @inner) (fail :decltype "a decltype in the operand of decltype(" t ") failed"))]
                    ;; (cpp-sema-inst (5), the checker: [temp.inst]/8 with [expr.const]/21, an immediate subexpression of a
                    ;; braced-init-list is potentially constant evaluated, unevaluated operand or not: a constexpr function
                    ;; template's specialization it names is needed for constant evaluation, its definition instantiated (an
@@ -1231,7 +1242,9 @@
   ;; pointer to member of type void" at the member, template/ptrmem15.C's `T A::* p;` of A<void>)
   ;; (and in a constraint's satisfaction, [temp.constr.atomic]/3: the substitution's failure, the constraint not satisfied with no
   ;; doubt -- cpp2a/concepts-requires18.C's subst<T&> of T = void in c1<void>)
-  (when (and (checking?) (or *cx-class-inst* (pos? (long *constraint-depth*))) (not (cx-subst?)))
+  ;; (cpp-concepts-table-1223: the constraint's in the code generator too: `requires(T &t) { ... }` of T = void had been
+  ;; satisfied, std::destructible<void> true, g++'s false)
+  (when (and (or (and (checking?) *cx-class-inst*) (pos? (long *constraint-depth*))) (not (cx-subst?)))
     (let [u (abi/unq t)
           tv (fn [t] (re-find #":k :(auto|dep|tparam|tdep|tspec)" (pr-str t)))
           bad (fn [m] (if (pos? (long *constraint-depth*))
@@ -1691,6 +1704,16 @@
                 ;; is zero or negative", [dcl.array]/1; GCC's words)
                 (when (and (number? n) (<= (long n) 0) (cx-subst?))
                   (cx-subst-fail! (if (zero? (long n)) "zero-size array" "size of array is negative")))
+                ;; (cpp-concepts-table-1223, the code generator: a negative bound too, [temp.deduct.general]/11 in a signature substituted
+                ;; -- `char (*)[sizeof(T) == 1 ? 1 : -1]` of an int had been a well-formed parameter type, the template viable --
+                ;; and outside one an ill-formed program, refused by name)
+                (when (and (number? n) (neg? (long n)) (not (checking?)))
+                  (throw (ex-info "codegen: size of array is negative" {:codegen/refused :subst :cx/sure-drop true})))
+                ;; (and a zero one while a signature is substituted, review CT1: [temp.deduct.general]/11's "a size that is zero
+                ;; or negative" -- `char (*)[sizeof(T) - 4]` of an int; *decltype-failed*, instantiate-fn*'s sig-failed, bound
+                ;; then and nil in a body; GNU's zero-length array elsewhere)
+                (when (and (number? n) (zero? (long n)) (not (checking?)) *decltype-failed* *instantiating*)
+                  (throw (ex-info "codegen: zero-size array (a signature substituted)" {:codegen/refused :subst :cx/sure-drop true})))
                 ;; (cpp-sema-inst (5), the checker: [dcl.array]/1's bound greater than zero, a bound no literal that a main-file class
                 ;; template's specialization's member makes zero -- `A<char[A<B>::i]>` in a typedef, a template argument's type -- under
                 ;; -pedantic-errors "ISO C++ forbids zero-size array" (GNU's zero-length array otherwise), at the member, the
@@ -1784,6 +1807,12 @@
       ;; size_t;): the others wait for decltype proper
       decltype (let [x (second f) t (str/trim (if (and (seq? x) (= 'cpp/text (first x))) (second x) (str x)))]
                  (cond (= t "nullptr") abi/nullptr-t
+                       ;; (cpp-concepts-table-1223, the code generator: an operand of its own still analyzed -- a substitution failure
+                       ;; in it this decltype's, `decltype(sizeof(Beg<T>))` of an SN whose Beg<SN> fails had been size_t, the parameter's
+                       ;; type well-formed; and the comma's type, `decltype(sizeof(dv<T>().begin()), char())` had been size_t, not char;
+                       ;; outside a substitution an operand that does not analyze stays size_t, as before)
+                       (and (re-find #"^(sizeof|alignof)\b" t) (not (checking?)) (not (re-find #"^sizeof\s*\(?\s*0\s*\)?$" t)))
+                       (let [r (decltype-of scope t)] (if (and (map? r) (:dependent-decltype r) (nil? *decltype-failed*)) abi/ulong* r))
                        (re-find #"^(sizeof|alignof)\b" t) abi/ulong*
                        :else (decltype-of scope t)))
       ;; (cpp-small: GNU's typeof of the forms g++.dg's tests name size_t and ptrdiff_t by, `typedef __typeof__ (sizeof 0)
@@ -2764,13 +2793,19 @@
 ;; and <true>, both (const C*, size_t), had been one function, its arguments the last's)
 (def ^:dynamic *instantiating* nil)
 
-(defn- find-redecl [scope f]
+(defn- find-redecl [scope f & [n]]
   (let [^java.util.HashMap m (:names scope)
+        ;; (cpp-concepts-table-1223: a member function whose trailing requires-clause differs declares another function, not
+        ;; the same one again, [basic.scope.scope]/4.3 ("corresponding" asks the same trailing requires-clauses): iota_view's
+        ;; iterator's `void operator++(int)` and `_Iterator operator++(int) requires incrementable<_Winc>`, the second dropped
+        ;; as the first's redeclaration; compared as written, as cx-udecl-hide!'s)
+        rq (fn [x] (some-> (:trailingRequiresClause x) node-text (str/replace #"\s+" "")))
+        same-rc? (fn [g] (or (nil? n) (nil? (:cls f)) (= (rq (:node g)) (rq n))))
         ;; (cpp-shared-ptr-1223: nor is a specialization one of another template's, `<Big T> int h(T)` and `<class T> int h(T)` both with
         ;; h<long>, nor of a function that is no template's, [temp.fct]/2: both defined outside their class, the one had the other's body)
         other-spec? (fn [g] (when-let [{:keys [tid args]} *instantiating*]
                               (let [ti (:tinst g)] (or (nil? ti) (not= tid (:tid ti)) (not= args (:args ti))))))]
-    (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e))))
+    (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e)))) (same-rc? (fnd (:id e)))
                              ;; (cpp-decl2, the checker: a base's member a using-declaration names is no declaration the class's
                              ;; own member redeclares: it hides it or overloads it, [namespace.udecl]/14, cx-udecl-hide!)
                              ;; (cpp-headers-2-1224: the code generator's too, here and in cx-udecl-hide!: `using A::f; int f(int)` had given
@@ -2827,14 +2862,39 @@
   nil)
 
 (declare gcc-type-str)
+(declare lambda-nx?)
+(def ^:dynamic *nx-strict*
+  "Review N2a: set while a lambda-declarator's noexcept-specifier is judged (lambda-nx?): an operand noexcept-of cannot analyze is
+  refused by name, not false, and a call through a pointer to function counts potentially-throwing. Reviews N2d and N2e: for
+  the operand's own expression alone. lambda-nx? binds ::own; noexcept-of's own call keeps it, any nested one (another
+  declaration's specifier met while the operand is analyzed: a specialization's, a member's) binds false; while the operand
+  is analyzed it is the operand's root node, and noexcept(e)'s walker is strict only for a CXXNoexceptExpr node of that
+  tree (identical?). So no result cached past the operand is computed strict: a concept's satisfaction
+  (template.ae's concept-satisfied? memo), a function template's or a generic lambda's specialization and its body
+  (instantiate-fn's memo, analyze-fn!, which rebinds it false besides), a class template's members and static inline
+  members, a variable template's and a constexpr variable's value (:cx-ice-val), the overload and alias-template memos and
+  a requires-expression's result -- their nodes are none of the operand's. `[]() noexcept(NX<int> || !NX<int>)` had cached
+  NX<int> false, `[g]() noexcept(noexcept(g(1)))` g<int>'s `noexcept(fp())`."
+  false)
+
 (defn- noexcept-of
   "Whether a function type's spelling says noexcept: `noexcept`, `noexcept(true)`, or noexcept(e) of a constant e
   true ([except.spec]/2; G4: the headers' noexcept(__and_<...>::value), evaluated in `scope`, not noexcept when it
   cannot be)."
   [scope ^String qt]
+  ;; (review N2e: strict for a lambda-declarator's own call alone, ::own, any nested one -- another declaration's specifier
+  ;; met while the operand is analyzed -- not)
+  (binding [*nx-strict* (if (identical? ::own *nx-strict*) ::own false)]
   (let [qt (or qt "")
-        m (re-matcher #"\bnoexcept\b" qt)]
-    (if-not (.find m)
+        m (re-matcher #"\bnoexcept\b" qt)
+        ;; (review N3: the function's own noexcept-specifier, at parenthesis depth 0 -- a parameter's `void (*)() noexcept`
+        ;; is none: a generic lambda's pattern `auto (void (*)() noexcept, T) const` had made its specializations noexcept)
+        depth0? (fn [p] (zero? (long (reduce (fn [d c] (case c \( (inc (long d)) \) (dec (long d)) d)) 0 (subs qt 0 p)))))
+        ;; (review: and before a trailing return type at depth 0, whose own noexcept is its type's, `auto () -> void (*)() noexcept`)
+        arrow (loop [i 0 d 0] (cond (>= i (dec (count qt))) nil (= \( (.charAt qt i)) (recur (inc i) (inc d)) (= \) (.charAt qt i)) (recur (inc i) (dec d))
+                                   (and (zero? d) (= \- (.charAt qt i)) (= \> (.charAt qt (inc i)))) i :else (recur (inc i) d)))
+        found (loop [] (if (.find m) (if (and (depth0? (.start m)) (or (nil? arrow) (< (.start m) (long arrow)))) true (recur)) false))]
+    (if-not found
       ;; throw(): noexcept(true) since C++17 ([except.spec]/1, clang's EST_DynamicNone)
       (boolean (re-find #"\bthrow\s*\(\s*\)" qt))
       (let [i (.end m)
@@ -2873,8 +2933,14 @@
                                                  (not (abi/ref? (:ty (var* (:id (:e %)))))))
                                            (tree-seq coll? (fn [c] (if (map? c) (vals c) (seq c))) a)))
                             (nx! (ex-info "codegen: use of parameter outside function body in a noexcept-specifier" {:codegen/refused :constexpr :cx/node x})))
-                        v (try (ce-try (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} x))))
-                               (catch arbace.lang.ExceptionInfo _ nil))
+                        ;; (review N2e: the operand's own nodes strict, *nx-strict* its root while it is analyzed)
+                        v (try (ce-try (rv (binding [*cutoff* Long/MAX_VALUE *nx-strict* (when *nx-strict* x)] (analyze {:scope scope} x))))
+                               (catch arbace.lang.ExceptionInfo ex
+                                 ;; (review N2a: a lambda-declarator's operand not analyzed -- a name of its own parameters, out of the
+                                 ;; enclosing scope's sight -- refused by name in the code generator, never a guessed false)
+                                 (when (and *nx-strict* (not (checking?)))
+                                   (fail :noexcept "noexcept operand with an implicit call not resolved (" e "): " (ex-message ex)))
+                                 nil))
                         ;; (cpp-def3: the operand a const or constexpr static data member's or variable's value with no initializer,
                         ;; not usable in constant expressions, [expr.const]/4: noexcept36.C's `noexcept (T::qq)`)
                         _ (when (and a (nil? v) (= :load (:op a)) (= :var (:op (:e a))))
@@ -2915,9 +2981,14 @@
                                       (not= :bool (:n (abi/unq (:ty a)))) (map? x) (not (header-node? x)) *on-refusal*)]
                       (h (ex-info (str "codegen: narrowing conversion of '" (:v v) "' to 'bool' in a noexcept-specifier") {:codegen/refused :narrowing :cx/node x}) x))
                     (boolean (and v (= :int (:op v)) (not (zero? (long (:v v)))))))
+                  ;; (review N2, N2a: a noexcept operator the native parser kept no node of -- since N2a a lambda-declarator's is
+                  ;; kept, analyzed above with its implicit calls -- is refused by name in the code generator, never a guessed
+                  ;; false; the checker's false as before)
+                  (and *nx-strict* (re-find #"^noexcept\s*\(" e) (not (checking?)))
+                  (fail :noexcept "noexcept operand with an implicit call not resolved (noexcept(" e "))")
                   :else (let [v (try (when-let [h (:trait-text @hooks)] (binding [*cutoff* Long/MAX_VALUE] (h scope e)))
                                      (catch arbace.lang.ExceptionInfo _ nil))]
-                          (and (number? v) (not (zero? (double v))))))))))))
+                          (and (number? v) (not (zero? (double v)))))))))))))
 
 (defn cx-noexcept-sure
   "cpp-last-e (the checker): the exception specification a function type's spelling `qt` gives, as a sure value: true
@@ -3693,6 +3764,9 @@
            :virtual (boolean (:virtual n)) :pure (boolean (:pure n))
            :constexpr (boolean (or (:constexpr n) (:_consteval n)))
            :consteval (boolean (:_consteval n))
+           ;; (review CT2: a generic lambda's call operator, its pattern's lambda-declarator noexcept, lambda-nx?; review N2a: judged
+           ;; with the specialization's parameters in scope, tscope)
+           :lambda-nx (when-let [h (:_lambda-head n)] (lambda-nx? (fn-type-scope rs n true) h))
            ;; GNU's always_inline (clang's AlwaysInlineAttr, `alwaysinline` in the IR: inlined at -O0 by LLVM's
            ;; AlwaysInliner, arbace.cpp.inline; P16 (a))
            ;; (CP362 (a), cpp-s5: a consteval constructor, for the code generator, inlined as always_inline (clang emits no
@@ -3799,7 +3873,7 @@
             (try (check-type-access! scope (get-in n [:type :qualType]) n)
                  (catch arbace.lang.ExceptionInfo x
                    (if (:codegen/refused (ex-data x)) (*on-refusal* x n) (throw x)))))
-        old (or (find-redecl home f)
+        old (or (find-redecl home f n)
                 ;; (cpp-rt-own: a function defined by a qualified name is the one declared before in the namespace it names or in
                 ;; one of its inline namespaces, [namespace.memdef]/2 with [namespace.def]/7: filesystem/path.cc's `size_t
                 ;; fs::hash_value(const path& p) noexcept` of <experimental/bits/fs_path.h>'s in ...::filesystem::v1::__cxx11,
@@ -7505,6 +7579,37 @@
     (when-not (< -9.2e18 d 9.2e18) (not-constant "a floating value out of an integer's range"))
     (long d)))
 
+(defn ldouble-lit-narrowed
+  "cpp-concepts-table-1223: the double that holds a long double literal's value converted to float or double, as clang's
+  ConstantEmitter folds `(double)3.14...L`: the literal's text rounded to x87's 64-bit significand, then once more to the
+  target's (24 or 53 bits), ties to even each time, as fptrunc rounds; nil when `x` is no such literal or `t` no such type.
+  <numbers>' `pi_v<double> = _Enable_if_floating<double>(3.14...L)`: the evaluator's double does not hold the literal, and the
+  initialization had gone to run time, read by `pi = pi_v<double>` before it ran."
+  [x t]
+  (let [bt (abi/bn (abi/underlying (abi/unq t)))]
+    (when (and (= :float (:op x)) (:lit x) (= :ldouble (abi/bn (abi/unq (:ty x)))) (#{:float :double} bt))
+      (when-let [^java.math.BigDecimal bd (try (java.math.BigDecimal. ^String (str/replace (:lit x) #"[lL]$" "")) (catch NumberFormatException _ nil))]
+        (if (zero? (.signum bd))
+          (if (str/starts-with? (str/trim (:lit x)) "-") -0.0 0.0)
+          (let [pow2 (fn ^java.math.BigDecimal [^long k]
+                       (if (neg? k)
+                         (.divide java.math.BigDecimal/ONE (java.math.BigDecimal. (.pow java.math.BigInteger/TWO (int (- k)))))
+                         (java.math.BigDecimal. (.pow java.math.BigInteger/TWO (int k)))))
+                neg (neg? (.signum bd)) a (.abs bd)
+                e (loop [e (long (Math/getExponent (.doubleValue a)))]
+                    (cond (neg? (.compareTo a (pow2 e))) (recur (dec e))
+                          (>= (.compareTo a (pow2 (inc e))) 0) (recur (inc e))
+                          :else e))
+                ;; the value rounded to `bits` significant bits, exactly
+                rnd (fn ^java.math.BigDecimal [^java.math.BigDecimal v ^long bits]
+                      (.multiply (java.math.BigDecimal. (.toBigInteger (.setScale (.multiply v (pow2 (- (dec bits) e))) 0 java.math.RoundingMode/HALF_EVEN)))
+                                 (pow2 (- e (dec bits)))))
+                ;; (a normal value of the target alone: outside, not folded here)
+                [bits emin emax] (if (= :float bt) [24 -126 127] [53 -1022 1023])]
+            (when (<= (long emin) e (dec (long emax)))
+              (let [r (.doubleValue (rnd (rnd a 64) bits))]
+                (if neg (- r) r)))))))))
+
 ;; fault-classes-1223: the evaluator holds a floating value as a double. What a double cannot hold, or would round a second time, is no
 ;; constant for the code generator: the initialization is left to the run, where the type's own arithmetic computes it. The checker,
 ;; whose verdicts need the value's being constant and not its last bits, keeps the double's.
@@ -7696,7 +7801,9 @@
                    ;; (h-cpp-consteval, the checker: [expr.const]/5.15, a reinterpret_cast of any kind)
                    _ (when (and (:cx-reinterpret e) (checking?)) (ub! e "'reinterpret_cast' is not a constant expression"))
                    _ (when (and (:cx-void-cast e) (checking?)) (ub! e "cast from 'void*' is not allowed in a constant expression"))
-                   v (ev (:e e))]
+                   ;; (cpp-concepts-table-1223, the code generator: a long double literal converted to float or double, folded,
+                   ;; ldouble-lit-narrowed's; the checker's double as before)
+                   v (or (when (and (= :fp (:ck e)) (not (checking?))) (ldouble-lit-narrowed (:e e) t)) (ev (:e e)))]
                (case (:ck e)
                  (:noop :int :int->fp :fp :fp->int) (if (ce-gaddr? v)
                                                       (if (= :noop (:ck e)) (ce-wrap t v) (not-constant "an address converted"))
@@ -17289,7 +17396,9 @@
             (fail :new-array "invalid use of array with unspecified bounds"))
         ;; (cpp-read-indep: an array new's elements alike, [expr.new]/22 with [dcl.init.general]/7.2: init/pr20039.C's `new const
         ;; X[2]`)
-        _ (when (and (checking?) (nil? initn) (:c et) (not (abi/ref? et))
+        ;; (cpp-concepts-table-1223: the code generator's too: `(void) ::new T` of default_initializable for T = const int had
+        ;; been well-formed, std::default_initializable<const int> true, g++'s false)
+        _ (when (and (nil? initn) (:c et) (not (abi/ref? et))
                      (or (abi/scalar? (abi/unq et))
                          (and (abi/class? (abi/unq et)) (not (cx-const-default-constructible? (:id (abi/unq et)))))))
             ;; (cpp-decl2, the checker: [expr.new]/22 with [dcl.init.general]/7, a new-expression without an initializer
@@ -17721,6 +17830,47 @@
                            k (gen-capture-keys scope nm)]
                        [k (if byref :ref :copy)]))))
 
+(defn- lambda-nx?
+  "Review CT2: whether a lambda's head (its text before the body) declares the call operator noexcept, by the
+  lambda-declarator's noexcept-specifier alone ([expr.prim.lambda.general]/1): read after the parameter clause's own
+  balanced closing parenthesis (a template parameter list skipped), up to a trailing return type, so a `noexcept` of a
+  parameter's type counts not; `noexcept(e)` evaluated as a function's is (noexcept-of)."
+  [scope ^String head]
+  (let [h (str/replace (or head "") #"/\*.*?\*/|//[^\n]*" "")
+        n (count h)
+        ws (fn [k] (loop [k k] (if (and (< k n) (Character/isWhitespace (.charAt h k))) (recur (inc k)) k)))
+        close (fn [i o c] (loop [k (inc i) d 1]
+                            (cond (>= k n) nil
+                                  (= o (.charAt h k)) (recur (inc k) (inc d))
+                                  (= c (.charAt h k)) (if (= d 1) k (recur (inc k) (dec d)))
+                                  :else (recur (inc k) d))))
+        i (str/index-of h "[")
+        j (when i (close i \[ \]))
+        k (when j (ws (inc j)))
+        k (if (and k (< k n) (= \< (.charAt h k))) (some-> (close k \< \>) inc ws) k)
+        ;; (review N3: a requires-clause between the template parameters and the parameter clause, [expr.prim.lambda.general]/1,
+        ;; skipped: its primary expressions, a parenthesized one or a name with its template arguments, joined by && and ||)
+        k (if (and k (re-find #"^requires\b" (subs h k)))
+            (loop [p (ws (+ k 8))]
+              (let [q (cond (>= p n) p
+                            ;; (review: a requires-expression whole, its parameter list and its body: e4's `requires requires (T t) {...}`)
+                            (re-find #"^requires\b" (subs h p))
+                            (let [a (ws (+ p 8)) a (if (and (< a n) (= \( (.charAt h a))) (ws (or (some-> (close a \( \)) inc) n)) a)]
+                              (if (and (< a n) (= \{ (.charAt h a))) (or (some-> (close a \{ \}) inc) n) a))
+                            (= \( (.charAt h p)) (or (some-> (close p \( \)) inc) n)
+                            :else (let [t (loop [t p] (if (and (< t n) (let [c (.charAt h t)] (or (Character/isLetterOrDigit c) (#{\_ \:} c)))) (recur (inc t)) t))
+                                        u (ws t)]
+                                    (if (and (< u n) (= \< (.charAt h u))) (or (some-> (close u \< \>) inc) n) (max t (inc p)))))
+                    r (ws q)]
+                (if (and (< (inc r) n) (#{"&&" "||"} (subs h r (+ r 2)))) (recur (ws (+ r 2))) r)))
+            k)
+        e (cond (nil? k) nil
+                (and (< k n) (= \( (.charAt h k))) (some-> (close k \( \)) inc)
+                :else k)
+        ;; (review N1: up to a trailing return type or a trailing requires-clause, both after the noexcept-specifier)
+        rest (when e (let [r (subs h e) a (some-> (re-find #"(?s)^(.*?)(?:->|\brequires\b)" r) second)] (or a r)))]
+    (boolean (when (and rest (re-find #"\bnoexcept\b" rest)) (binding [*nx-strict* ::own] (noexcept-of scope rest))))))
+
 (defn- lambda-expr [ctx n]
   (if (:_glam (first (kids n)))
     (generic-lambda-expr ctx n)
@@ -17807,6 +17957,8 @@
                                             (when nm (enter! fs nm {:e :var :id pid}))
                                             pid))
                                ps))
+        ;; (review N2a: the lambda-declarator's noexcept judged with its parameters in scope, noexcept(noexcept(sq(x))))
+        _ (upd-fn! fid assoc :lambda-nx (lambda-nx? fs head))
         lctx {:scope fs :fn-id fid :this-type (abi/ptr (cond-> t (not mutable) (assoc :c true))) :statics (atom []) :lambda lam}
         explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "=")) :when (not (cx-init-capture-item it))
                                 :let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]]
@@ -17990,7 +18142,9 @@
                   ;; (cpp-tpl2, the checker: its trailing requires-clause, the parser's :_glam :trc; cpp-shared-ptr-1223: the code
                   ;; generator's too, which had dropped both clauses without a word)
                   (:trc glam) (assoc :trailingRequiresClause (:trc glam))
-                  tr-loc (assoc :_tr-loc tr-loc))
+                  tr-loc (assoc :_tr-loc tr-loc)
+                  ;; (review CT2: the lambda-declarator's noexcept, each specialization's :lambda-nx)
+                  (re-find #"\bnoexcept\b" head) (assoc :_lambda-head head))
         encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
         inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
         ul? (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f))))))
@@ -19023,13 +19177,32 @@
                             thr (atom false)
                             walk (fn walk [x] (cond (map? x) (when-not (:kind x)
                                                                 (when (integer? (:fn x)) (swap! fns conj (:fn x)))
+                                                                ;; (review N2a, the code generator: a new-expression's allocation by the implicitly declared
+                                                                ;; operator new, a symbol and no function of the unit's, may throw, [basic.stc.dynamic.general]/2;
+                                                                ;; the nothrow form not: `noexcept(h(new int))` had been true)
+                                                                (when (and (= :new (:op x)) (not (checking?)) (map? (:alloc x)) (nil? (:fn (:alloc x)))
+                                                                           (not (str/includes? (str (:sym (:alloc x))) "nothrow_t")))
+                                                                  (reset! thr true))
+                                                                ;; (review N2a and N2c, the code generator: a call through a pointer or a
+                                                                ;; reference to function, in a lambda-declarator's noexcept operand alone
+                                                                ;; (*nx-strict*: a CXXNoexceptExpr node of the operand's own tree, N2e),
+                                                                ;; potentially-throwing, the lambda not noexcept as at this
+                                                                ;; branch's parent; plain noexcept(e) keeps the parent's non-throwing. The code
+                                                                ;; generator's function types carry no noexcept, so neither is the standard's
+                                                                ;; answer for both `void (*gp)()` and `void (*fp)() noexcept`: noexcept in the
+                                                                ;; type's value is cpp-noexcept-type-1224's, SPEC 51)
+                                                                (when (and (= :icall (:op x)) (map? *nx-strict*) (not (checking?)) (not (:nx (:fty x)))
+                                                                           (some #(identical? n %) (tree-seq coll? seq *nx-strict*)))
+                                                                  (reset! thr true))
                                                                 (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
                                                                   (reset! thr true))
                                                                 (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
                                                     (sequential? x) (doseq [y x] (walk y))
                                                     :else nil))]
                         (walk x)
-                        {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:implicit f) (:defaulted f))) @fns)) 1 0) :ty abi/bool* :cat :pr})
+                        ;; (review N2a: an implicitly declared allocation function, operator new(size_t), is potentially-throwing,
+                        ;; [basic.stc.dynamic.general]/2 with [except.spec]/6: `noexcept(h(new int))` had been true)
+                        {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:lambda-nx f) (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f)))))) @fns)) 1 0) :ty abi/bool* :cat :pr})
     "CXXNullPtrLiteralExpr" {:op :null :ty abi/nullptr-t :cat :pr}
     ;; (cpp-sema-rest3, the checker: GCC's extensions typed for its rules, their values the code generator's refusal as before: `&&label`
     ;; a void* prvalue (the GCC manual's "Labels as Values"), an imaginary constant `2i` a _Complex double prvalue ("Complex Numbers");
@@ -22384,7 +22557,13 @@
                              (h e n))
                            *on-refusal*)]
   ;; (cpp-extfloat: a body analyzed while a requirement is (an instantiation it asks) is no requirement's expression)
-  (if (or *cx-requirement* *in-requirement*) (binding [*cx-requirement* false *in-requirement* false] (analyze-fn!* fid)) (analyze-fn!* fid))))
+  ;; (cpp-concepts-table-1223, the code generator: nor an unevaluated operand's -- a body instantiated for its deduced return type
+  ;; inside a decltype, <memory_resource>'s generic lambda `[&](auto&&... __xs) { return std::construct_at(__p, ...); }` whose
+  ;; operator() std::apply's invoke_result asks: `__p` had been read as the enclosing function's parameter, not the capture,
+  ;; "no address for __p")
+  ;; (review N2d: nor a lambda-declarator's strict operand's, *nx-strict*, its result kept past the operand)
+  (binding [*unevaluated* (if (checking?) *unevaluated* false) *nx-strict* false]
+  (if (or *cx-requirement* *in-requirement*) (binding [*cx-requirement* false *in-requirement* false] (analyze-fn!* fid)) (analyze-fn!* fid)))))
 
 (defn- analyze-fn!*
   [fid]
