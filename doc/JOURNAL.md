@@ -3554,3 +3554,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - The last cure (6bc99771b8, a pipe with flags) and the driver's list for arm64 were read by the main session at the landing. Not run: arm64 with that cure; arm64's and amd64's own machine programs.
 - Beside it, found by the Mac: C++'s sample pointer-requirements had a stale digest on main since cpp-silent-1224, whose cure passes a pointer to member function in memory when the registers have run out; both hosts give the new one, the program's answers are the same, and it is recorded.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 09:22 UTC: C++: an operator's candidates are no members of the enclosing class; std::bind (cpp-headers-4-1224)
+
+- **Wrong without a word, cured:** `M()(1)` written in a member of a class B had B's own `operator()(A &&...)` as a candidate, the M its first argument, and called it: 2 for g++'s 1. The call of an object has its class's operators only ([over.call.object]); so have a subscript, `->` and `=`.
+- **The same fault, without end:** std::bind's _Bind instantiated its call operators for ever larger tuples; no result after 500 s. A program of std::bind equals g++ now.
+- **Refused, right now:** `n + n` of another class's object in a member of a class with an operator+ of its own: an operator's unqualified lookup ignores member functions ([over.match.oper]/3.2).
+- One function, `operator-lookup`, serves the checker and the code generator; the checker's filter of member templates after their instantiation and its catch for ambiguous bases are gone.
+- **Judged:** two new samples, operator-lookup and hdr-functional (std::bind with values, placeholders and a member function; std::function of a function, a closure and nullptr), equal g++ 15.2 at -O0 and -O2; 155 g++.dg files with operators and lambdas give the rows from before; of 282 samples without whole headers with recorded forms, hdr-functional among them, 281 keep them. The one that moved, pointer-requirements, moves on main at c7237d8fff too, to the same forms, which equal g++ at -O0 and -O2: an earlier landing's, not this branch's; its digest was renewed with crt-diff-1224's landing (cpp-silent-1224 had moved it).
+- **Compile check** of sema at 80e8448742: 1 source, 3554 classes, 0 failed.
+- **Read by a non-author** (another agent of the session): fit to land at 80e8448742, nothing wrong found that the branch makes. Met beside it, main too: `co_await` through a non-member `operator co_await` is refused by name, and the checker refuses `3 != n` with only `bool operator==(N, int)` in sight.
+- **Refused by name still:** a class object called through its conversion to a pointer to function (`w(3)`; written, on the next branch); std::visit. **Not known:** a program of `<chrono>` had no result after 400 s.
+- Built as recommended, not ruled by the user.
