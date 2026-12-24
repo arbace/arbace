@@ -10729,6 +10729,7 @@
           (or (abi/void? u) (cx-sure-scalar? u)) [(conj out [:end (boolean (:c x)) (boolean (:v x))]) u]
           :else nil)))))
 
+(declare qual-conv?)
 (defn- cx-array-qual-bad?
   "cpp-diag-b, round 2: [conv.qual]/3 (DR 330, P0388) for pointers whose pointees hold an array level: :similar-bad when the types
   are not similar or a bound differs (to an unknown bound from C++20 aside), :cv-bad when the cv-qualifiers are not added as
@@ -10743,13 +10744,9 @@
                                      (and (vector? ka) (vector? kb) (nil? (second kb)) (>= (long *cxx-year*) 20))))))
               (map vector lf lt))
         :similar-bad
-        :else
-        (loop [j 0 all-const true]
-          (when (< j (count lf))
-            (let [[_ fc fv] (nth lf j) [_ tc tv] (nth lt j)]
-              (cond (or (and fc (not tc)) (and fv (not tv))) :cv-bad
-                    (and (or (not= fc tc) (not= fv tv)) (pos? j) (not all-const)) :cv-bad
-                    :else (recur (inc j) (and all-const tc))))))))))
+        ;; (cpp-checker-share-1224: the generator's judgement, qual-conv?; the loop here had asked an array's own level for a const,
+        ;; [basic.type.qualifier]/3, and refused `volatile int (*z)[3] = &a;` of an int a[3])
+        (not (qual-conv? (:to from) (:to to))) :cv-bad))))
 
 (defn- cx-defining-cls?
   "cpp-read-tail2 (the checker): whether the class `id` is being defined and so incomplete here, [class.mem.general]/8: its
@@ -10761,8 +10758,8 @@
 
 (defn- cx-bad-ptr-conv?
   "Whether the prvalue of pointer type `from` surely does not convert implicitly to the pointer type `to` ([conv.ptr]/2-3:
-  to cv void* and to a base class's pointer; [conv.qual]: the cv-qualifiers added only, judged at the first level, the
-  deeper levels' alone similar; the rest no standard conversion makes)."
+  to cv void* and to a base class's pointer; [conv.qual], at every level: qual-conv?, the generator's judgement
+  (cpp-checker-share-1224: `const int *const *cpp = pp;` of an int **pp had been refused); the rest no standard conversion makes)."
   [from to]
   (let [f (:to from) t (:to to)]
     (when (and (cx-sure-scalar? from) (cx-sure-scalar? to))
@@ -10772,7 +10769,7 @@
         (= (abi/unq f) (abi/unq t)) (not (cx-cv-ok? f t))
         (and (class-id f) (class-id t)) (or (not (abi/derived-from? (class-id f) (class-id t))) (not (cx-cv-ok? f t))
                                             (cx-defining-cls? (class-id f)))
-        :else true))))
+        :else (not (qual-conv? f t))))))
 
 (defn- cx-tyname ^String [t] (pr-str (select-keys (abi/unq t) [:k :n :id :to :cls])))
 
@@ -10813,7 +10810,8 @@
             (and (not= a b) (abi/cls a) (abi/cls b) (not (abi/derived-from? b a)))
             (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (a pointer to member of a class not a base)")
             (and (not (abi/fn? (abi/unq ft))) (not (abi/fn? (abi/unq tt))) (cx-sure-scalar? (abi/unq ft)) (cx-sure-scalar? (abi/unq tt))
-                 (or (not= (abi/unq ft) (abi/unq tt)) (and (:c ft) (not (:c tt))) (and (:v ft) (not (:v tt)))))
+                 ;; (cpp-checker-share-1224: the generator's judgement, qual-conv?: `const int *A::*q = &A::p;` is refused, `const int *const A::*` not)
+                 (not (qual-conv? ft tt)))
             (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (another member type)")
             ;; (cpp-rind: a pointer to member function converts to none of another function type, [conv.mem]/2 keeping the
             ;; member's type T (C++17's [conv.fctptr] taking only noexcept away); judged when every parameter and result type is
@@ -11076,8 +11074,9 @@
       ;; classes or types is reinterpret_cast's, [expr.cast]/4)
       (and (not (checking?)) (abi/mptr? to) (abi/mptr? from) (mptr-base-refused? to from))
       (fail :conversion "a member of an ambiguous or a virtual base")
-      (and (not (checking?)) (abi/mptr? to) (abi/mptr? from) (= (abi/fn? (:to to)) (abi/fn? (:to from)))
-           (let [c (composite-mptr to from)] (if c (and (= (:cls to) (:cls from)) (or explicit? (= c to))) explicit?)))
+      ;; (cpp-checker-share-1224: the checker's too, but the cast between unrelated ones, which it judges below)
+      (and (abi/mptr? to) (abi/mptr? from) (= (abi/fn? (:to to)) (abi/fn? (:to from)))
+           (let [c (composite-mptr to from)] (if c (and (= (:cls to) (:cls from)) (or explicit? (= c to))) (and explicit? (not (checking?))))))
       (cast-node e :noop to)
       (and (abi/mptr? to) (abi/mptr? from) (abi/derived-from? (:cls to) (:cls from)))
       (do (when-not explicit? (asked-bases! to from))
@@ -15839,7 +15838,8 @@
                 both (and (checking?) (abi/mptr? lt) (abi/mptr? rt) (not (null-constant? l)) (not (null-constant? r))
                           (= (:to (abi/unq lt)) (:to (abi/unq rt))))
                 cid (fn [t] (let [c (:cls (abi/unq t))] (if (map? c) (:id c) c)))
-                pt (if-let [m (and (not (checking?)) (abi/mptr? lt) (abi/mptr? rt) (composite-mptr lt rt))] m pt)
+                ;; (cpp-checker-share-1224: the checker's too where the member types differ, `int *A::*` against `const int *A::*`)
+                pt (if-let [m (and (abi/mptr? lt) (abi/mptr? rt) (or (not (checking?)) (not= (:to (abi/unq lt)) (:to (abi/unq rt)))) (composite-mptr lt rt))] m pt)
                 pt (if (and both (number? (cid lt)) (number? (cid rt)) (not= (cid lt) (cid rt)) (abi/derived-from? (cid rt) (cid lt)))
                      (abi/unq rt)
                      pt)]
@@ -19383,7 +19383,8 @@
                                  (let [x (abi/unq (:to (abi/unq (:ty a)))) y (abi/unq (:to (abi/unq (:ty b))))]
                                    (or (and (abi/void? x) (abi/fn? y)) (and (abi/fn? x) (abi/void? y))))))
                     (fail :conversion "cannot convert between distinct pointer types implicitly (conditional expression between distinct pointer types lacks a cast)"))
-                cp (when (and (not (checking?)) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (not= (abi/unq (:ty a)) (abi/unq (:ty b)))) (composite-ptr (:ty a) (:ty b)))
+                ;; (cpp-checker-share-1224: the checker's too for pointers to no class, whose own rules stand below)
+                cp (when (and (or (not (checking?)) (not (or ca cb))) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (not= (abi/unq (:ty a)) (abi/unq (:ty b)))) (composite-ptr (:ty a) (:ty b)))
                 _ (when (and *in-requirement* (not (checking?)) (not= (abi/unq (:ty a)) (abi/unq (:ty b))))
                     (let [nl? (fn [x] (or (= :nullptr (abi/bn (abi/unq (:ty x)))) (null-constant? x))) p? (fn [x] (or (abi/ptr? (abi/unq (:ty x))) (abi/mptr? (abi/unq (:ty x)))))]
                       (when (or (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (nil? cp))
@@ -20271,10 +20272,10 @@
                         ;; create pointer to reference member 'A<0>::i'", template/ptrmem17.C)
                         (when (and (checking?) (abi/ref? (:ty f)))
                           (fail :mptr-ref "cannot create pointer to reference member '" (:name f) "'"))
-                        ;; (cpp-diff-5-1224, the code generator: [expr.unary.op]/4, the class whose direct member it is, `&L::d` of an
-                        ;; inherited d a K's: `R C::*` had matched with C = L)
-                        (cond-> {:op :mptr-data :off (+ (long (if (checking?) (second (abi/base-path qc (:cls e))) 0)) (abi/field-offset (:cls e) (:i e)))
-                                 :ty {:k :mptr :cls (if (checking?) qc (:cls e)) :to (:ty f)} :cat :pr
+                        ;; (cpp-diff-5-1224: [expr.unary.op]/4, the class whose direct member it is, `&L::d` of an inherited d a K's: `R C::*`
+                        ;; had matched with C = L; cpp-checker-share-1224: in the checker too, which refused `int K::*p = &L::d;`)
+                        (cond-> {:op :mptr-data :off (abi/field-offset (:cls e) (:i e))
+                                 :ty {:k :mptr :cls (:cls e) :to (:ty f)} :cat :pr
                                  ;; (cpp-diff-3-1223: the member, for a template argument's identity, template.ae's nttp-arg)
                                  :member [(:cls e) (:i e)]}
                           ;; (cpp-ce2, the checker: the member for the constant evaluator, ce-eval's :mptr-data)
