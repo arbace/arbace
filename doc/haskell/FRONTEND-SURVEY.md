@@ -5169,6 +5169,12 @@ a wanted of which no part needs a given is deferred whole, as before.
 argument for `a`. A signature's type carries what its explicit forall says of each binder (`sig-type`'s `:spec`); the elaborator and the kind check (haskell-kinds-2-1224)
 read it. An imported name's type has no such mark: a binder it does not use is skipped there, as before.
 
+**A local binding's type waits for the outside** (haskell-locals-1224; row `LocalGADT`, `managed-diff host haskell`'s r95 to r97). In a signed binding,
+`let go = case e of I n -> n; B b -> b in go` was refused, "cannot unify Bool with Int": the first branch bound go's type to Int. A meta made outside a pattern that
+gives an equality is GHC's untouchable there now: the equality on it waits (`*implic-eqs*`) until the binding ends, when the outside has fixed it, and the waiting
+meta is not generalised (MonoLocalBinds). Still taken where GHC refuses, as before: an equality the outside never fixes is bound when the module ends, so
+`show (case e of I n -> n)` passes (two branches that differ are refused); an existential that escapes, `let go = case s of S x -> x in 1` or `in show go`.
+
 **Right programs the new checks refused** (haskell-join-1224). lib-check on ghc-internal at 6fd71b32b9 found six modules worse than their record: Data.Type.Ord,
 Data.Dynamic, Data.Typeable, Data.Typeable.Internal, Generics, TypeError; small right programs beside GHC found more of the same kind. Rows: DataFamilyKinds,
 FamilyKinds, InstanceKinds, InstanceSigs, KindFixes, KindOfIndex, SameFieldForall; r94 is a conflict that stays refused.
