@@ -3449,6 +3449,36 @@
                 (or (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"weak" "__weak__"} (:_gnu %))) (:inner n))
                     (some #(#{"weak" "__weak__"} (:name %)) (:_gattrs n))))))
 
+(defn- link-name
+  "cpp-words-2-1224, the code generator: the symbol GNU's asm label (the manual's \"Asm Labels\", clang's AsmLabelAttr; the native
+  parser's :_asm) or weakref(\"target\") (\"weakref\": a weak reference to the target, clang's WeakRefAttr with its AliasAttr) gives the
+  declaration `n`, or nil."
+  [n]
+  (when (map? n)
+    (or (:_asm n)
+        (some #(when (and (map? %) (= "NativeAttr" (:kind %)) (#{"weakref" "__weakref__"} (:_gnu %)))
+                 (not-empty (apply str (map second (re-seq #"\"((?:[^\"\\]|\\.)*)\"" (str (:_arg %)))))))
+              (:inner n)))))
+
+(defn- weakref-node? [n]
+  (boolean (and (map? n) (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"weakref" "__weakref__"} (:_gnu %))) (:inner n)))))
+
+(defn- link-refusals!
+  "cpp-words-2-1224, the code generator: the GNU attributes of a function's or variable's declaration `n` whose meaning the
+  core's link and its C lowering do not carry, refused by name where they had been dropped in silence: section(\"s\") (the
+  ordinary section, the linker's __start_s and __stop_s undefined), ifunc (resolved at load time; g++ refuses it on musl),
+  aligned(N) on a function (its address no multiple of N), alias(\"t\") on a variable (the C lowering's aliases are functions')."
+  [n kind]
+  (when (and (not (checking?)) (map? n))
+    (doseq [a (:inner n) :when (and (map? a) (= "NativeAttr" (:kind a)))
+            :let [g (some-> (:_gnu a) (str/replace #"^__|__$" ""))]]
+      (case g
+        "section" (fail :attr "GNU's section(" (:_arg a) ") on '" (:name n) "' (the core's link places no section: __start_ and __stop_ undefined)")
+        "ifunc" (fail :attr "GNU's ifunc(" (:_arg a) ") on '" (:name n) "' (resolved at load time, which the core's link does not do)")
+        "aligned" (when (= kind :fn) (fail :attr "GNU's aligned" (when (:_arg a) (str "(" (:_arg a) ")")) " on the function '" (:name n) "' (the C lowering aligns no function at it)"))
+        "alias" (when (= kind :var) (fail :attr "GNU's alias(" (:_arg a) ") on the variable '" (:name n) "' (the C lowering's aliases are functions')"))
+        nil))))
+
 (defn- unavailable-node? [n]
   (boolean (and (map? n)
                 (or (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"unavailable" "__unavailable__"} (:_gnu %))) (:inner n))
@@ -3756,6 +3786,7 @@
   "A function, method, constructor or destructor declaration (or definition) in `scope`; out-of-line definitions join
   their declaration. One whose trailing requires-clause is not satisfied is not declared (nil; P14 (b), G4)."
   [scope n]
+  (link-refusals! n :fn)
   ;; (cpp-decl2, the checker: a non-member operator=, operator(), operator[] or operator-> is ill-formed, [over.ass]/1,
   ;; [over.call]/1, [over.sub]/1, [over.ref]/1 (the parser's error); GCC does not declare it, so its use is "'operator='
   ;; not defined", other/operator1.C)
@@ -3996,7 +4027,9 @@
            :used (boolean (gnu-attr-arg scope n "used"))
            ;; (cpp-silent-1224: GNU's weak on a function's declaration, the code generator's: an undefined one extern_weak, its
            ;; address null; a definition weak, as clang's GVA linkage; before, dropped and `f == nullptr` false, a call of it a fault)
-           :weak (and (not (checking?)) (weak-node? n))
+           :weak (and (not (checking?)) (or (weak-node? n) (weakref-node? n)))
+           ;; (cpp-words-2-1224: the symbol an asm label or weakref names, abi/mangle-fn's; before, dropped and the ordinary name called)
+           :asm-label (when-not (checking?) (link-name n))
            ;; (cpp-silent-1224: GNU's error("message") on a function, the code generator's: a call of it is a compile-time error, g++'s
            ;; and clang's "call to 'f' declared with attribute error"; before, dropped and the program run)
            :error-attr (and (not (checking?)) (boolean (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"error" "__error__"} (:_gnu %))) (:inner n))))
@@ -4254,6 +4287,7 @@
                             (:always-inline f) (assoc :always-inline true)
                             (:used f) (assoc :used true)
                             (:weak f) (assoc :weak true)
+                            (:asm-label f) (assoc :asm-label (:asm-label f))
                             (:error-attr f) (assoc :error-attr true)
                             (:noreturn f) (assoc :noreturn true)
                             (:unavailable f) (assoc :unavailable true)
@@ -4666,6 +4700,7 @@
 
 (defn- declare-var!
   [scope n storage]
+  (link-refusals! n :var)
   (let [qt (get-in n [:type :qualType])
         ;; (queue 367, the code generator: a qualifier naming a template-id, as declare-fn!'s, cpp-s13: limits.cc's out-of-line
         ;; definitions `constexpr bool numeric_limits<bool>::is_specialized;` of an explicit specialization's static members)
@@ -4753,6 +4788,10 @@
                       :cx-constinit (boolean (or (:cx-constinit (var* old)) (and (not (:constexpr n)) (:_constinit n))))))
           ;; (fault-classes-1223: an alignment written on the definition alone, [dcl.align]/6: `alignas(128) char S::s;`)
           (when-let [a (var-attr-align home n)] (upd-var! old update :align (fnil max 1) a))
+          ;; (cpp-words-2-1224: an asm label or weak on any of its declarations)
+          (when-not (checking?)
+            (when-let [l (link-name n)] (upd-var! old assoc :asm-label l))
+            (when (or (weak-node? n) (weakref-node? n)) (upd-var! old assoc :weak true)))
           (if init
             ;; (cpp-rt-own: a static data member's initializer is in its class's scope, [class.static.data]/3 (C++23
             ;; [class.static.data]/2): locale_facets.cc's `const money_base::pattern money_base::_S_default_pattern = { {symbol,
@@ -4784,6 +4823,10 @@
             v {:id id :name (:name n) :ty ty :storage st :init init :init-style (:init n) :path (:path home)
                :unavailable (and (checking?) (unavailable-node? n))
                :cx-weak (and (checking?) (weak-node? n))
+               ;; (cpp-words-2-1224, the code generator: GNU's weak on a variable, an undefined one extern_weak, its address null;
+               ;; and the symbol an asm label or weakref names, abi/mangle-var's; before, both dropped)
+               :weak (and (not (checking?)) (or (weak-node? n) (weakref-node? n) (boolean (and old (:weak (var* old))))))
+               :asm-label (when-not (checking?) (or (link-name n) (when old (:asm-label (var* old)))))
                :linkage (if (linkage-c? home) :c :cpp)
                ;; (queue 351: `extern` with an initializer is a definition, [basic.def]/2: hashtable-aux.cc's `extern const
                ;; unsigned long __prime_list[] = {...}`, external though const, [basic.link]/3)
@@ -5190,6 +5233,12 @@
               ts (map abi/b (concat (when (gnu-packed? n) (if (neg? lo) [:schar :short] [:uchar :ushort])) [:int :uint :long :ulong]))]
           (when-let [t (first (filter fits ts))]
             (when (not= t abi/int*) (swap! abi/*enums* assoc-in [id :under] t)))))
+      ;; (cpp-words-2-1224: GNU's mode attribute on an enumeration, the manual's "Common Type Attributes": its underlying type the
+      ;; mode's integer type, signed when an enumerator is negative, as GCC's handle_mode_attribute (c_common_type_for_mode of the
+      ;; enumeration's unsigned type, GCC's for nonnegative values): `enum __attribute__((mode(QI))) E { a, b }` of size 1, 4
+      ;; before)
+      (when (and (not fixed?) (some #(and (= "NativeAttr" (:kind %)) (#{"mode" "__mode__"} (:_gnu %))) (:inner n)))
+        (swap! abi/*enums* assoc-in [id :under] (mode-type n (if @neg abi/int* (abi/b :uint)))))
       ;; (cpp-read, 2026-11-24, the checker: [dcl.enum]/7, an enumeration without a fixed underlying type whose enumerators' values
       ;; no standard integer type represents -- a negative one beside one above long long's maximum, or one past unsigned long
       ;; long's -- is ill-formed (D342-4 (a): the standard's rule, no extended integer type): GCC's "no integral type can represent all
@@ -6219,7 +6268,11 @@
                         (.put ^java.util.HashMap (:names s) " inline" [])
                         (let [^java.util.ArrayList us (:usings scope)] (when-not (some #(identical? % s) us) (.add us s))))
                       (doseq [k (kids n)] (declare-node! s k)))
-    "LinkageSpecDecl" (let [s (assoc scope :extern-c (= "C" (:language n)))] (doseq [k (kids n)] (declare-node! s k)))
+    ;; (cpp-words-2-1224: a variable declared directly in a linkage specification, no braces, is declared as with extern, [dcl.link]/7:
+    ;; `extern "C" int bar_real;` a declaration alone, which had been a second definition, zero)
+    "LinkageSpecDecl" (let [s (assoc scope :extern-c (= "C" (:language n)))]
+                        (doseq [k (kids n)]
+                          (declare-node! s (cond-> k (and (not (:hasBraces n)) (= "VarDecl" (:kind k)) (nil? (:storageClass k))) (assoc :storageClass "extern")))))
     ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl") (let [r (declare-fn! scope n)] (cx-default-args! scope n) r)
     "VarDecl" (if-let [f (fn-road-node scope n (in-specialization? scope))]
                 ;; (cpp-decltype-function-1224: a function's declaration by its type alone, `decltype(pf) u1;`)

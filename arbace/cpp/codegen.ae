@@ -1335,7 +1335,8 @@
     (add-top! (list 'llvm/global (gsym nm) (cond (abi/ref? (abi/unq (:ty v))) 'ptr
                                                  (abi/scalar? (abi/unq (:ty v))) (abi/llvm-type (:ty v))
                                                  :else (list 'array (abi/size-of (:ty v)) 'i8))
-                    :linkage :external :align (abi/var-align v)))))
+                    ;; (cpp-words-2-1224: a weak one extern_weak, its address null when nothing defines it)
+                    :linkage (if (:weak v) :extern_weak :external) :align (abi/var-align v)))))
 
 (defn- var-addr [id]
   (or (get-in @*f* [:addr id])
@@ -2556,7 +2557,7 @@
 
 (declare emit-stmt emit-d0! emit-try! emit-if-branches!)
 
-(declare const-leaves leaves-constant array-constant)
+(declare const-leaves leaves-constant array-constant reaches-consteval?)
 (def ^:private ^:dynamic *const-top* true) ; the complete object's constant (its vptrs written), not a base's
 
 (defn- pod-default?
@@ -2579,14 +2580,24 @@
   text_encoding.cc's range-for `auto __end = __range.end();`, its _Sentinel copied from a constant, aliases_view::end() never
   called (written before). True when it initialized the object."
   [vid addr t init]
-  (let [u (abi/unq t) v (sema/var* vid)]
+  (let [u (abi/unq t) v (sema/var* vid)
+        ;; (cpp-words-2-1224: a constexpr local's initializer is manifestly constant-evaluated, [expr.const]/20 -- the variable
+        ;; is usable in constant expressions, [expr.const]/4 -- so `if consteval` and __builtin_is_constant_evaluated() answer
+        ;; true in it, its constructor's body too: `constexpr T t(1);` of `if consteval { v = 100; }` is 100, as clang's
+        ;; EmitAutoVarInit stores the variable's evaluated value. One whose initializer reaches either is constant-initialized
+        ;; whatever its class or array, or refused by name: the run-time branch would give another value)
+        cx (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))
+        forced (and cx (reaches-consteval? init))]
     ;; (cpp-rt-own4: a constructor's direct-initialization too, `year_month_day d{y, m, d}`, as clang's isConstantInitializer
     ;; evaluates a CXXConstructExpr)
-    (when (and (abi/class? u) (#{:expr :list :ctor} (:i init))
-               (let [cid (:id u) c (abi/cls cid)]
-                 (and (not (:union c)) (not (abi/dynamic? cid)) (not (vb-class? cid)) (not-any? :bits (:fields c))
-                      (sema/trivial-copy? cid) (sema/trivial-dtor? cid) (pod-default? cid))))
-      (when-let [leaves (binding [*const-top* true sema/*ce-object-manifest* false] (const-leaves t init 0))]
+    (when (or forced
+              (and (abi/class? u) (#{:expr :list :ctor} (:i init))
+                   (let [cid (:id u) c (abi/cls cid)]
+                     (and (not (:union c)) (not (abi/dynamic? cid)) (not (vb-class? cid)) (not-any? :bits (:fields c))
+                          (sema/trivial-copy? cid) (sema/trivial-dtor? cid) (pod-default? cid)))))
+      (when-let [leaves (or (binding [*const-top* true sema/*ce-object-manifest* (boolean cx)] (const-leaves t init 0))
+                            (when forced
+                              (fail :constexpr "a constexpr local's initializer that reaches `if consteval` or __builtin_is_constant_evaluated() not folded (" (:name v) ")")))]
         (let [size (abi/size-of t)
               zero-leaf? (fn [[_ _ x]] (or (and (number? x) (zero? (double x))) (= 'null x) (= 'zeroinitializer x) (= (list 'fp "0.000000e+00") x)))
               nz (remove zero-leaf? leaves)
@@ -4297,9 +4308,14 @@
                 nm (abi/mangle-var v)
                 init (:ginit v)
                 leaves (when-not (abi/ref? t) (const-leaves t init 0))
-                link (cond (:internal v) [:linkage :internal] (:explicit-inst v) [:linkage :weak_odr] (:linkonce v) [:linkage :linkonce_odr] :else [])]
+                link (cond (:internal v) [:linkage :internal] (:explicit-inst v) [:linkage :weak_odr] (:linkonce v) [:linkage :linkonce_odr]
+                           (:weak v) [:linkage :weak] :else [])]
             ;; a use through an earlier `extern` declaration of the same object needs no declaration of its own
             (swap! *top* update :declared conj nm)
+            ;; (cpp-words-2-1224: and one declared before under the symbol, another declaration's -- `extern "C" int bar_real;` beside
+            ;; `int foo asm("bar_real") = 5;` -- is this definition)
+            (swap! *top* update :forms (fn [fs] (filterv #(not (and (seq? %) (= 'llvm/global (first %)) (= (gsym nm) (second %))
+                                                                     (#{:external :extern_weak} (:linkage (apply hash-map (drop-while (complement keyword?) (drop 3 %))))))) fs)))
             (cond
               (and leaves (abi/scalar? (abi/unq t)) (<= (count leaves) 1))
               ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!)
@@ -4619,6 +4635,8 @@
                    (if-let [r (ps/nest-refusal e)] (fail :nest-limit (:message r)) (throw e))))
           _ (when (pos? (long (:declines u 0))) (fail :parse "the native parser declined " (:declines u) " constructs"
                                                            (when (seq (:reasons u)) (str ": " (str/join "; " (for [[w n] (sort-by key (:reasons u))] (str w " x" n)))))))
+          ;; (cpp-words-2-1224: a construct the native parser reads and the code generator would drop the meaning of, by name)
+          _ (when-let [w (first (:gen-refusals u))] (fail :unsupported w))
           ;; G5c: a preprocessor error (an #error, an include not found) is the compile's failure, as clang's: a header
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)
