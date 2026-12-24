@@ -33618,6 +33618,7 @@ on the code before. The others are the neighbours that must stay as they are.
 | amd64, `67` on BT, BTS, BTR, BTC of a register in memory | the bit's place added after the cut | added before it; the segment's base after |
 | arm64 UQSUB, UQXTN of 16-bit elements | QC as it was | set when one saturates (§47.12) |
 | amd64, `66` beside REX.W on MOVHLPS, MOVLHPS, MOVNTI, LDMXCSR, STMXCSR, LFENCE, MFENCE, SFENCE | the prefix dropped | the modifier `:data16`, which no row has: refused by name. The processor: SIGILL |
+| arm64, a should-be field not as it should be: Rs or Rt2 of LDAR, LDXR, STLXRB (`c8cdb000`, `c8437cf5`, `081bb9eb`), Ra of SMULH (`9b476648`) | no instruction | the same, kept (main, 2026-12-24): LLVM's decoder takes no such word and a compiler writes none; the Arm ARM leaves it CONSTRAINED UNPREDICTABLE, and this processor runs it |
 | amd64, REX before REX2 | the REX dropped | no instruction (Intel's APX: #UD; this processor has no APX, llvm-mc takes it) |
 | an ELF32 object of the same machine (x32, ILP32, rv32), and SHT_REL | read as 64-bit, and with addends of 0 | refused by the linker and by the lifting |
 | arm64 `MOVW_UABS_G0`, `G1`, `G2` | cut | held to 16, 32 and 48 bits, in ld.lld 23.1.5's words |
@@ -33636,6 +33637,32 @@ takes the two amd64 encodings above; the lifting's front (`arbace.kernel.asm.amd
 seed (3,000 of seed 1), each one instruction run by this processor between two signals and by its row from the same state, and a wrong meaning
 put in the table (AL's write clearing RAX), which it must find. What it sets aside it counts by name: no row, a trap by name, an address
 outside its pages, a jump into the string itself.
+
+arm64's twin is the same verb on an arm64 host, `test/core/diff/words-arm64.ae` alone (mach-arm64-hw-1224; no Python, no compiler): it
+writes its own static executable, a block a line, each block setting one state (X0-X30, SP, NZCV, FPSR with QC set half the time, FPCR's
+rounding mode, Q0-Q31 and 8 KiB of memory), then the line's own registers, running the line's word, or two, and writing the state out
+through TPIDR_EL0; a word that ends the program is the block after the last one written, and the program is run again past it. The table's
+side is each word decoded and its row run from the same state. A memory word's base is set inside the pages, sized by its offset and 16
+bytes aligned (and a register offset's index small); a line in ten is a pair, a word that sets NZCV (ADDS, SUBS, ADCS, ANDS, CCMP, FCMP, ...)
+then one that reads it (CSEL, CSINC, ADC, CCMP, FCSEL, ...). Its goal is the table's coverage: a batch draws main's saturating forms, MRS of
+FPSR, ADD and SUB of an immediate with every shift and every row's record first, then lines weighted toward the rows (75 in 100), pairs (10),
+any record (10) and any word (5); the rows not met (compared on both sides) are drawn again, two rounds, and what is left is printed by
+class. Two batches of 3,000 lines (seeds 1 and 2): 762 of the 762 records with a row met in each, 2,365 and 2,416 lines compared, no
+difference. What it sets aside it counts by name, as amd64's: no row, a branch (§47.2's), a system call, the thread register and the other
+system registers, a refusal or a trap by name, an address or a store outside the pages; and two of arm64's own:
+
+- **A failing store-exclusive at an address outside the pages** (main, 2026-12-24): with no reservation the store fails and writes
+  nothing, and the row says so (status 1); whether the address is still translated, and faults, is IMPLEMENTATION DEFINED, and this
+  processor faults (SIGSEGV). Counted by that name; the meaning is unchanged.
+- **FPCR's controls but its rounding mode**: a write of one is a trap by name where the processor goes on (crs23-fpcr-1223's choice, so
+  that no lowered program holds a value the rows do not read).
+
+The words LLVM's decoder calls no instruction and this processor runs (the table above) are listed, not failed. QC (§47.12): of the 14
+saturating forms only UQSUB and UQXTN of 16-bit elements have rows; every other NEON record of them, scalar and vector (121 to 123 drawn
+in a batch), is "no row". UQSUB's and UQXTN's QC was compared from both values: set where a lane saturates, never cleared (1 before, 1
+after in every case). `bin/core-kernel asm-words check` is the fixed seed, 400 lines, no rounds, and two controls on them, run side by
+side, which must be found: QC cleared where no lane saturates (`saturated`'s `or` dropped) and ADD's immediate made a subtraction; 16 s.
+The harness found one fault of ours: a load or store within its width of 2^63 threw Java's overflow (§44.3's runs now hold it).
 
 ## 47. What arm64's instructions do (CRS23 A8)
 
