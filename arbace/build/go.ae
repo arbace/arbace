@@ -278,13 +278,25 @@
     (.update md (.getBytes (str host-id "\n" (.getPath dir)) "UTF-8"))
     (File. (File. (str print-cache) "collect") (hex (.digest md)))))
 
+(def ^:private index-head "The collect index's first line, a comment to the reader: before the SHA-256 of the rest." ";; sha256 ")
+
+(defn- text-sha "The SHA-256 of a text's UTF-8 bytes." [^String s]
+  (hex (.digest (MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))))
+
+(defn- damaged! "Says that what the print cache holds in f is not what was written there." [^File f why]
+  (binding [*out* *err*] (println (str "build-go: the print cache's " (.getPath f) " is damaged (" why "): made again"))))
+
 (defn- read-index
-  "The collect index in f, or nil; its mtime set, as the print cache's entries' (trimmed alike)."
+  "The collect index in f, or nil; its mtime set, as the print cache's entries' (trimmed alike). One whose text is not the one its
+  first line has the SHA-256 of is not taken, and that is said."
   [^File f]
   (when (.isFile f)
     (.setLastModified f (System/currentTimeMillis))
-    (try (let [[m] (p/read-forms f)] (when (map? m) m))
-         (catch Throwable _ nil))))
+    (let [[head text] (str/split (slurp f) #"\n" 2)]
+      (if (= head (str index-head (text-sha (str text))))
+        (try (let [[m] (p/read-forms f)] (when (map? m) m))
+             (catch Throwable _ nil))
+        (damaged! f "its SHA-256 is not its first line's")))))
 
 (defn- write-index!
   "Writes the collect index atomically (a file renamed); an entry whose data does not print and
@@ -295,7 +307,8 @@
         index (update index :packages #(into (sorted-map) (filter (comp ok? :pkg val)) %))
         tmp (File. (.getParentFile f) (str (.getName f) ".tmp." (System/nanoTime)))]
     (.mkdirs (.getParentFile f))
-    (spit tmp (printed index))
+    (let [text (str (printed index) "\n")]
+      (spit tmp (str index-head (text-sha text) "\n" text)))
     (when-not (.renameTo tmp f) (.delete tmp))))
 
 (defn- own-packages
@@ -391,13 +404,21 @@
         (first forms))
       {})))
 
+(def ^:private caller-go-env
+  "The caller's GO* variables a build of ours leaves as they are: where the caches are and how much a process may use, which change
+  no byte (bin/lib/seed-go.bash's seed_go_env_clear has the same list)."
+  #{"GOCACHE" "GOMODCACHE" "GOPATH" "GOMAXPROCS" "GOMEMLIMIT" "GOGC"})
+
 (defn- run
-  "Runs cmd in dir with env added to the JVM's; [exit output] with output captured, or
+  "Runs cmd in dir with env added to the JVM's, less the caller's own GO* and CGO_* variables (caller-go-env); [exit output] with output captured, or
   [exit nil] with the child's output on the JVM's when inherit?."
   [cmd ^File dir env inherit?]
   (let [pb (ProcessBuilder. ^java.util.List (map str cmd))]
     (.directory pb dir)
     (let [penv (.environment pb)]
+      (doseq [^String k (vec (.keySet penv))
+              :when (and (or (.startsWith k "GO") (.startsWith k "CGO_")) (not (.startsWith k "GOI_")) (not (caller-go-env k)))]
+        (.remove penv k))
       (doseq [[k v] env] (.put penv k v)))
     (if inherit?
       (do (.inheritIO pb)
@@ -727,25 +748,51 @@
       (add ""))
     (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md)))))
 
-(defn- cached-texts
-  "The printed files of a package from the print cache, each the File of its entry's copy (its
-  bytes copied as they are, not decoded and encoded again), or nil. The entry's mtime is set:
-  bin/arbace-go trims entries unused for hours."
+(defn- entry-names
+  "What an entry's file names holds: a line per printed file, its SHA-256, two spaces and its name, then the SHA-256 of those lines."
+  [n-shas]
+  (let [lines (str/join (for [[n sha] (sort n-shas)] (str sha "  " n "\n")))]
+    (str lines (text-sha lines) "\n")))
+
+(defn- entry-files
+  "The files of a print cache's entry as {name File}, each with the SHA-256 the entry's names records; else why it is damaged, a
+  string."
   [^File entry]
   (let [names (File. entry "names")]
-    (when (.isFile names)
-      (.setLastModified entry (System/currentTimeMillis))
-      (into (sorted-map)
-            (for [n (str/split-lines (slurp names)) :when (seq n)]
-              [n (File. entry (str "f-" n))])))))
+    (if-not (.isFile names)
+      "it has no names"
+      (let [text (slurp names)
+            files (into (sorted-map)
+                        (for [l (butlast (str/split-lines text)) :let [[_ sha n] (re-matches #"([0-9a-f]{64})  (.+)" l)] :when n]
+                          [n [sha (File. entry (str "f-" n))]]))]
+        (if (not= text (entry-names (for [[n [sha]] files] [n sha])))
+          "names is not as it was written"
+          (or (first (for [[n [sha f]] files :when (not= sha (file-sha f))] (str "f-" n " is not as it was written")))
+              (into (sorted-map) (for [[n [_ f]] files] [n f]))))))))
+
+(defn- cached-texts
+  "The printed files of a package from the print cache, each the File of its entry's copy (its
+  bytes copied as they are, not decoded and encoded again), or nil. A damaged entry is not taken, and that is said (the package is
+  printed again): two builds that share a cache, as the fixpoint's G2 and G3, would share the damage and compare equal. The
+  entry's mtime is set: bin/arbace-go trims entries unused for hours."
+  [^File entry]
+  (when (.isDirectory entry)
+    (.setLastModified entry (System/currentTimeMillis))
+    (let [files (entry-files entry)]
+      (if (string? files) (damaged! entry files) files))))
 
 (defn- cache-texts!
-  "Records a package's printed files in the print cache, atomically (a directory renamed)."
+  "Records a package's printed files in the print cache with their SHA-256 (of the texts, not of what was written), atomically (a
+  directory renamed); a damaged entry there is moved aside first and removed."
   [^File entry texts]
-  (let [tmp (File. (.getParentFile entry) (str (.getName entry) ".tmp." (System/nanoTime)))]
+  (let [stamp (System/nanoTime)
+        tmp (File. (.getParentFile entry) (str (.getName entry) ".tmp." stamp))
+        old (File. (.getParentFile entry) (str (.getName entry) ".tmp." stamp ".old"))]
     (.mkdirs tmp)
     (doseq [[n text] texts] (spit (File. tmp (str "f-" n)) text))
-    (spit (File. tmp "names") (str/join (map #(str % "\n") (keys texts))))
+    (spit (File. tmp "names") (entry-names (for [[n text] texts] [n (text-sha (str text))])))
+    (when (and (.isDirectory entry) (string? (entry-files entry)))
+      (when (.renameTo entry old) (delete-tree old)))
     (when-not (.renameTo tmp entry) (delete-tree tmp))))
 
 (defn print-module

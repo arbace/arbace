@@ -26,6 +26,57 @@ must implement c.\n"
         (return (.DynImplements d c)))))
   ok)
 
+(go/func defaultDeclarers
+  "defaultDeclarers appends to acc the interfaces among decls that c is or extends, in HotSpot's order
+(classfile/defaultMethods.cpp: the class, its superclass's, its interfaces', each once).\n"
+  ^{:tag (slice (* Class))} [^{:tag (slice (* Class))} acc ^{:tag (* Class)} c ^{:tag (slice (* Class))} decls]
+  (when (== c nil)
+    (return acc))
+  (range [_ d decls]
+    (when (== d c)
+      (range [_ a acc]
+        (when (== a c)
+          (return acc)))
+      (set! acc (append acc c))))
+  (let [info (.Info c)]
+    (set! acc (defaultDeclarers acc (.-Super info) decls))
+    (range [_ i (.-Interfaces info)]
+      (set! acc (defaultDeclarers acc i decls))))
+  acc)
+
+(go/func SelectDefault
+  "SelectDefault is the JVM's selection (JVMS 5.4.6) of an interface's method name desc, which class c, t's, does not
+declare, among decls, the interfaces that declare it: the first defaults of them with a body, the others without. Of
+those t implements the maximally specific ones are weighed: the index of the one with a body, -1 when no interface with
+a body is among t's (the caller's AbstractMethodError); otherwise it panics as HotSpot does (its defaultMethods.cpp's
+methods and texts): AbstractMethodError when a more specific interface declares the method again without a body
+(ListIterator.remove), IncompatibleClassChangeError for bodies of several unrelated ones (List's and Set's
+spliterator).\n"
+  ^int [^Dynamic t ^{:tag (* Class)} c ^string name ^string desc ^int defaults ^{:tag (slice (* Class))} decls]
+  (let [sel -1 bodies false several false]
+    (range [i d decls]
+      (when (.DynImplements t d)
+        (when (< i defaults)
+          (set! bodies true)
+          (let [hidden false]
+            (range [_ o decls]
+              (when (and (!= o d) (.DynImplements t o) (.IsAssignableFrom_Class__Z d o))
+                (set! hidden true)
+                (break)))
+            (when (not hidden)
+              (when (>= sel 0)
+                (set! several true))
+              (set! sel i))))))
+    (when several
+      (let [m "Conflicting default methods:"]
+        (range [_ d (defaultDeclarers nil c decls)]
+          (set! m (+ m " " (strings/ReplaceAll (.-Name (.Info d)) "." "/") "." name)))
+        (panic (Thrown (IncompatibleClassChangeError_New_String (Str m))))))
+    (when (and bodies (< sel 0))
+      (panic (Thrown (AbstractMethodError_New_String
+                       (Str (+ "Method " (strings/ReplaceAll (.-Name (.Info c)) "." "/") "." name desc " is abstract"))))))
+    sel))
+
 (go/var ^{:tag (map (* Class) bool)
           :doc "dynamicClasses are the classes DefineDynamic made (under registryMu).\n"}
   dynamicClasses (make (map (* Class) bool)))

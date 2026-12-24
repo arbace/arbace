@@ -5564,6 +5564,14 @@ extracted CPython. On 2026-12-23 no step ran 29 of them. Run again, six failed: 
 `java/runner` fails seven of its ten fixtures on stage 0 ("not an object of a class made at run time") and passes all ten on a gate's build of 5259424ce3
 (2026-12-20), so its weekly step runs it on the gate's executable.
 
+**The builds' keys** (branch `gate-steps-keys-1223`: it moves every executable's key by its files' own bytes, so it lands just before a run that
+builds anyway). `J2G_CORE=all bin/arbace-go --gate-build` by hand kept its executable at the key the next gate takes: `gate_key` hashes files, and
+the switch was in none of them. Now the one who builds asks `arbace_switched` (`bin/lib/version.bash`) for the key: the plain one when no switch is set, a hash with
+the switches' values otherwise. The one who looks an executable up asks for the plain key as before, and so never takes one built under a switch. Seven places keep a
+build: the gate's build, its cover build, the fixpoint's G1, javac's tool twice, a program, the compiled namespaces (c2j's switches alone, since j2g's do not reach them).
+`first_env_vars` is the same list now, `J2G_CORE` in it. javac's tool's key also gets `arbace_core_key`, which only `gate_key` held. The kept classes of j2g
+(`ARBACE_J2G_CLASSES`, off by default) are not used under `J2G_CORE` or `J2G_SOURCES`, which their keys do not name. `switches-test` holds the lists to the 138 names the build's code reads.
+
 Tests: `test/gate/steps-test.bash` runs the whole `bin/gate` in a made-up repository (its own store, Go root and table, stand-ins for the
 builds), a control for each refusal above, and mutants of `bin/gate`, each caught by its control. `test/bin/switches-test.bash`, the full gate's step
 `switches`, holds the written list, with the declared names, to every name the steps' commands use, bin/ requires and the gate exports.
