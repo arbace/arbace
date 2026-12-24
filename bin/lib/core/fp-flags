@@ -1,0 +1,114 @@
+#!/bin/bash
+# The floating exceptions of float and double where a program asks for them (fp-flags-1224, doc/core/SPEC.md §12): ops.c (each
+# operation, conversion and comparison over an edge list and random operands) and lib.c (musl's functions that raise or keep them)
+# of test/core/fpflags, on ci's interpreter, the unit's evaluator, both after the passes too, and the native emitter's image,
+# with registers and without, and of ops.c the executable, each run's output gcc's (ops.gcc, lib.gcc: gcc 15.2.0's executables at -O0 -frounding-math, the same
+# at -O2 -frounding-math -ftrapping-math; on arm64 the image and the executable print the three digests of ops.arm64). The controls: a road whose program lost its mark (the first command, (fpflags)) prints
+# another answer on each road. Then consts.c (the constants gcc folds without a flag) and own.c (the flags of a thread and of a
+# signal handler) on ci, the evaluator, the passes and the image, consts.gcc and own.gcc being gcc's lines at -O0; consts.c
+# refused by name by cgo's Go and c2r's Rust, whose arithmetic keeps no flag; ops.c compiled as ci's --aot compiles (the flat
+# route); and plain.c, which asks for nothing: no mark in its node program or its unit.
+# Usage: bin/core-kernel fp-flags      Writes .tmp/core-kernel/fp-flags. Exit 1 when a run is not as it must be
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+w=$root/.tmp/core-kernel/fp-flags dir=$root/test/core/fpflags bad=0 n=0 t0=$(date +%s)
+flat_exe=$root/.tmp/core-flat/flatrun cirun=$root/.tmp/ci/cirun
+case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
+rm -rf "${w:?}"; mkdir -p "$w/nodes" "$w/lost"
+. "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+. "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
+"$root/bin/ci" cirun-build --ensure > "$w/build" 2>&1 || { cat "$w/build" >&2; exit 1; }
+"$root/bin/lib/core/flat-build" --ensure > "$w/build" 2>&1 || { cat "$w/build" >&2; exit 1; }
+for p in ops lib consts own plain; do printf '%s\t%s\tgnu23\t\t%s\n' $p "$root" "test/core/fpflags/$p.c"; done > "$w/list.tsv"
+arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$w" "$w/list.tsv" 1 > "$w/units.log" 2>&1 < /dev/null
+[ "$(cut -f2 "$w/units.tsv" 2> /dev/null | sort -u)" = ok ] || { echo "   FAIL fp-flags: no units: $(cat "$w/units.tsv" 2> /dev/null || tail -1 "$w/units.log")"; exit 1; }
+# run NAME WANTED equal|differs CMD...: differs: it ran to its end, status 0, and printed another answer
+run() {
+  local nm=$1 want=$2 v=$3 st got; shift 3; n=$((n + 1))
+  budget_run st 120 "$w/$nm.err" "$@" < /dev/null > "$w/$nm.out"
+  got="ended with status $st: $(grep -m1 . "$w/$nm.err" | cut -c1-200)"
+  [ "$st" != 0 ] || { cmp -s "$w/$nm.out" "$want" && got=equal || got=differs; }
+  if [ "$got" = "$v" ]; then echo "   ok   $nm: $v"
+  else echo "   FAIL $nm: $got, not $v: $(diff "$want" "$w/$nm.out" | grep '^>' | head -3 | tr '\n' ' ')"; bad=1; fi
+}
+# host_want GCC EXC OUT: OUT the want of the roads the processor runs: GCC (ops.gcc) with each
+# line EXC (ops.arm64) names, "KIND OP COUNT GCC", given its ARM64 digest instead; every other line of GCC as it is. Exit 1 (naming the
+# line) when EXC names a line GCC does not hold as it says, a stale exception. Without EXC (amd64, or no file) OUT is GCC.
+host_want() {
+  local gcc=$1 exc=$2 out=$3
+  [ -f "$exc" ] || { cp "$gcc" "$out"; return 0; }
+  awk -F'\t' -v exc="$exc" '
+    BEGIN { while ((getline l < exc) > 0) { if (l ~ /^#/ || l == "") continue; split(l, f, "\t"); k = f[1] " " f[2] " " f[3] " " f[4]
+              if (k in want) { print "fp-flags: " exc " names " k " twice" | "cat 1>&2"; bad = 1 } want[k] = f[1] " " f[2] " " f[3] " " f[5] } }
+    { if ($0 in want) { print want[$0]; seen[$0] = 1 } else print }
+    END { for (k in want) if (!(k in seen)) { print "fp-flags: " exc " names " k ", which ops.gcc does not hold: stale" | "cat 1>&2"; bad = 1 }
+          exit bad }' "$gcc" > "$out"
+}
+tool() { arbace_tool "$@" > "$w/tool.log" 2>&1 < /dev/null || { echo "   FAIL fp-flags: $(tail -1 "$w/tool.log" | cut -c1-300)"; bad=1; }; }
+# the roads whose code the processor runs: gcc's, but for the lines ops.arm64 names on arm64
+host_want "$dir/ops.gcc" "$dir/ops.$isa" "$w/ops.want" || { echo "   FAIL fp-flags: ops.$isa is stale"; bad=1; }
+cp "$dir/lib.gcc" "$w/lib.want"
+for p in ops lib; do
+  k=$w/nodes/$p g=$dir/$p.gcc
+  # the mark is the first command of both, once
+  n=$((n + 1))
+  if [ "$(grep -n '^(fpflags)$' "$k.nodes" | cut -d: -f1)" = 1 ] && [ "$(grep -c 'unit\.fp-flags' "$k.core")" = 1 ]; then echo "   ok   $p: marked"
+  else echo "   FAIL $p: its node program or its unit is not marked once, before its other commands"; bad=1; fi
+  sed '/^(fpflags)$/d' "$k.nodes" > "$w/lost/$p.nodes"; sed '/unit\.fp-flags/d' "$k.core" > "$w/lost/$p.core"
+  tool -m arbace.kernel.passes run "$root" "$k.core" "$w/$p.passed.core"
+  tool -m arbace.kernel.native emit "$k.core" "$w/$p.img" --isa $isa
+  if [ $p = ops ]; then # the image with registers, and the one that lost its mark: of the small program alone
+    tool -m arbace.kernel.native emit "$w/$p.passed.core" "$w/$p.loop.img" --isa $isa --regs loop
+    tool -m arbace.kernel.native emit "$w/lost/$p.core" "$w/lost/$p.img" --isa $isa
+  fi
+  run $p-ci "$g" equal "$cirun" "$k.nodes"
+  run $p-eval "$g" equal "$flat_exe" "$k.core"
+  run $p-passes "$g" equal "$flat_exe" "$w/$p.passed.core"
+  run $p-native "$w/$p.want" equal "$flat_exe" --native "$w/$p.img" --native-report "$w/$p.report" "$k.core"
+  [ $p = lib ] || run $p-native-loop "$w/ops.want" equal "$flat_exe" --native "$w/$p.loop.img" --native-report "$w/$p.loop.report" "$w/$p.passed.core"
+  run $p-ci-lost "$g" differs "$cirun" "$w/lost/$p.nodes"
+  run $p-eval-lost "$g" differs "$flat_exe" "$w/lost/$p.core"
+  [ $p = lib ] || run $p-native-lost "$g" differs "$flat_exe" --native "$w/lost/$p.img" "$w/lost/$p.core"
+done
+# gcc's folded constants, and the flags of a thread and of a signal handler: gcc's own lines at -O0
+for p in consts own; do
+  k=$w/nodes/$p g=$dir/$p.gcc
+  tool -m arbace.kernel.passes run "$root" "$k.core" "$w/$p.passed.core"
+  tool -m arbace.kernel.native emit "$k.core" "$w/$p.img" --isa $isa
+  run $p-ci "$g" equal "$cirun" "$k.nodes"
+  run $p-eval "$g" equal "$flat_exe" "$k.core"
+  run $p-passes "$g" equal "$flat_exe" "$w/$p.passed.core"
+  run $p-native "$g" equal "$flat_exe" --native "$w/$p.img" "$k.core"
+done
+# the roads whose arithmetic keeps no flag refuse the program by name: cgo's Go and c2r's Rust
+grep '^consts' "$w/list.tsv" > "$w/refused.tsv"
+for r in cgo c2r; do
+  n=$((n + 1)); mkdir -p "$w/$r"
+  CGO_GOI=0 arbace_tool -p "$root/test" -m arbace.kernel.$r sample "$root" "$w/$r" "$w/refused.tsv" 1 > "$w/$r.log" 2>&1 < /dev/null
+  if grep -q 'asks for the floating exceptions' "$w/$r/$r.tsv" 2> /dev/null; then echo "   ok   consts-$r: refused by name"
+  else echo "   FAIL consts-$r: not refused by name: $(cut -c1-200 "$w/$r/$r.tsv" 2> /dev/null || tail -1 "$w/$r.log" | cut -c1-200)"; bad=1; fi
+done
+# the executable of the operations, whose flags are the processor's
+tool -m arbace.kernel.native.exe build "$w/nodes/ops.core" "$w/ops.exe" --isa $isa
+run ops-exe "$w/ops.want" equal "$w/ops.exe"
+# ci's compiled road (bin/ci check --aot's: the program and its musl printed as one Go package, no prebuilt library, by the flat route)
+n=$((n + 1)); m=$w/aot; mkdir -p "$m/progs"
+for x in ci crt emu x86i cix86; do cp -r "$root/.tmp/ci/go/$x" "$m/"; done
+printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod"
+if "$root/bin/ci" aot --route flat "$w/nodes/ops.nodes" "$m/progs/ops" > "$w/aot.log" 2>&1 < /dev/null \
+   && (cd "$m" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=${CI_GOCACHE:-$root/.tmp/gocache-ci} "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" build -p 2 -trimpath -o "$w/ops.aot" ./progs/ops) >> "$w/aot.log" 2>&1; then
+  n=$((n - 1)); run ops-aot "$dir/ops.gcc" equal "$w/ops.aot"
+else echo "   FAIL ops-aot: not built: $(tail -1 "$w/aot.log" | cut -c1-300)"; bad=1; fi
+# the operations ran in native code, not as the evaluator's steps
+n=$((n + 1)); why=$(awk -F'\t' '$2 == "dd" || $2 == "ff" || $2 == "d1" || $2 == "f1" || $2 == "i1" { if ($3 != "native") b = b " " $2 ": " $3; c++ } END { print (c == 5 ? "" : c + 0 " of 5 found") b }' "$w/ops.report")
+if [ -z "$why" ]; then echo "   ok   ops-native: the operations' five functions native"; else echo "   FAIL ops-native: $why"; bad=1; fi
+n=$((n + 1))
+if grep -q 'fpflags\|fp-flags' "$w/nodes/plain.nodes" "$w/nodes/plain.core"; then echo "   FAIL plain: marked, and it asks for nothing"; bad=1; else echo "   ok   plain: no mark"; fi
+echo "core.kernel fp-flags: $n judged: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
+exit $bad

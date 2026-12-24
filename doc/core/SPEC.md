@@ -555,13 +555,13 @@ Rejected, with the reasons:
 
 ### 10.3 The operations (test/core/flat.edn)
 
-65 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
+66 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
 `:kinds` are the node kinds of ci's loader each comes from, and the kinds cover the loader's universe (the inventory's `:nodes`
 level, test/core/inventory/c.edn) exactly:
 
 | family | operations |
 |---|---|
-| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `mach.framed` (framed), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init); `flat.data` writes its static (`[[:write :default :op]]`) |
+| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `mach.framed` (framed), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init), `unit.fp-flags` (fpflags: the program asks for the floating exceptions, first of all, §12); `flat.data` writes its static (`[[:write :default :op]]`) |
 | value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.nop` |
 | place, unknown: control | `core.return` (ret and its reti retf retw retm), `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto), `core.trap` (trap) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
@@ -1218,17 +1218,56 @@ The comparison's flag (op-fcv-1223) costs an executable no instruction, one for 
 `fcmp`; `__builtin_isless` and its kin, which raise none for a quiet NaN, compare each operand with itself first. The passes
 take a float's comparison and a conversion between floating formats as values that raise a flag (`:fenv`, as an addition), so
 none is shared across a call that may clear or read them (five programs of floating arithmetic, mandelbrot, nbody,
-spectral-norm, fasta and almabench: the same text after the passes as without). Ci, the evaluator, the images and the printed Go
-and Rust stay without the comparisons' flags: no node of a unit says that the program reads them, so each `<` that is false
-would look for a NaN, two comparisons more, in every program. A cure without that cost needs the builder to know, over the whole
-program, that `fetestexcept` or its kin is reached, and a kind of its own for the comparison then.
+spectral-norm, fasta and almabench: the same text after the passes as without). The table's evaluator column is that of a program
+that asks for no flag, or whose node program was made before fp-flags-1224 (`limits.nodes`).
+
+*A program that asks for the floating exceptions* (fp-flags-1224; built as recommended, not ruled by the user). Before, `1.0 / 3`
+left `fetestexcept(FE_INEXACT)` 0 on every road but the executable's, in silence. The link knows the whole program: where a
+function or an object of it names `fetestexcept`, `fegetexceptflag`, `fegetenv` or `feholdexcept`, by a call or by its address,
+the node program's first command is `(fpflags)`, the unit's first operation `unit.fp-flags`. musl's own `fma`, `lrint`,
+`nearbyint` and their kin, which read a flag and leave the flags as the operation has them, do not make a program one that asks. A
+program without the mark has its text, its keys and its speed as before. With it:
+
+- ci and the evaluator take crt's `XAdd` and its kin (`go/arbace/crt/fpflags.ae`) for `fbin`, `fcmp`, `ftest`, `r32`, `r16`, `i2f` and
+  `f2i`, and `XSqrt` for `sqrt`: the plain operation's value, and x86-64's SSE's flags to nearest, tininess detected after
+  rounding. An operation is inexact when its residual is not 0 (a sum's by Fast2Sum, a product's, a quotient's and a root's by one
+  fused multiply-add). A `long double`'s conversion to an integer raises FE_INEXACT too (`X87FixFlags`), and to an unsigned 64-bit
+  one the flag of gcc's subtraction of 2^63. In flat.ae a body says both readings, `(flagged PLAIN ASKED)`: the evaluator's table asks the unit
+  (`$flags`), the passes and `flatc` bind the unit's (`*fp-flags*`), the native templates keep the plain one, for the processor raises.
+- the passes fold no such operation and drop none: each carries `:fenv`.
+- an image's code is entered through a stub that clears MXCSR or FPSR, calls it and leaves the word in the context before Go runs
+  again; `enter` (go/arbace/coreflat/native.ae) ors it into crt's `FFlags` before the exit's step, so a step or a call of
+  `fetestexcept` sees what the code before it raised. `<` `<=` `>` `>=` are `comisd` and `fcmpe` there, as the executables'.
+- musl's functions are the program's own on these roads (translated with it), so `sin(1.0)`, `strtod("0.1")` and
+  `printf("%.1f", 0.25)` leave gcc's flags.
+
+- a thread's flags are its own, as its MXCSR is on Linux: a new thread starts from its creator's, a signal handler from none, and the
+  interrupted code has its own back at the handler's return.
+- a constant's conversion or comparison in the program's own code is its value, as gcc's front end folds it without a flag, the pragma
+  FENV_ACCESS on or off (`float f = 0.1;`): the link does it in the text of a program that asks (`quiet-consts`, arbace/c/build.ae).
+  A value out of the integer's range stays an operation, as gcc leaves it; so do musl's, whose own build has -frounding-math.
+- a road whose arithmetic keeps no flag refuses the program by name: cgo's Go, and c2r's Rust, whose unit is refused where it names one
+  of the four functions. A program compiled ahead of time (`--aot`) by either route has crt's operations and its musl translated with it, not the
+  prebuilt library; a module of LLVM IR that names one is marked by the same link (`test/core/kernel/llvm-fp-flags.ll`).
+
+`bin/core-kernel fp-flags` judges it: every operation, conversion and comparison over an edge list's pairs and random operands
+(`test/core/fpflags/ops.c`, 92 digests) and 52 lines of musl's functions (`lib.c`), gcc 15.2's answers at -O0 -frounding-math, the same
+at -O2 -frounding-math -ftrapping-math; `consts.c` and `own.c`, gcc's at -O0. Named limits: a call of a function of the library
+gcc folds with its constant operand (`sqrt(2.0)`, `sin(1.0)`) is made, and raises what the function raises; arm64's processor detects
+tininess before rounding, so an image or an executable there raises FE_UNDERFLOW too for a result that rounds up to the least normal
+number (`test/core/fpflags/ops.arm64`); an
+image's copy of a `float` that is a signaling NaN raises FE_INVALID, as an executable's; a `float` of 2^87 or more converted to an
+unsigned 64-bit integer (undefined in C) raises FE_INVALID as gcc's, without the FE_INEXACT of the float subtraction gcc's code makes;
+a signaling NaN of `long double` tested for truth raises nothing, where x87's `fucomip` raises FE_INVALID; `double` and `float`
+converted to a 128-bit integer raise FE_INEXACT for a fraction dropped alone, where libgcc's `__fixdfti` raises it for exact values
+such as 1.0 too (C allows both).
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
 rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
 optimization level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N
 not 8, 16, 32 or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the
-evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`), where
-ci does: they are Go's own operators, which leave crt's flags alone; the values are ci's.
+evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`): they are Go's own
+operators, which leave crt's flags alone, so a program that asks for the flags is refused there; the values are ci's.
 
 *A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
 their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
@@ -17214,7 +17253,7 @@ already make.
 - **Sub-word operations.** A sub-word rmw or cmpxchg works at its own width (`u8`, `u16`, `u32`), and its old value comes back
   zero-extended. cmpxchg compares its expected value cut to the access's size.
 - **wait and notify.** One thread runs, as in wai. notify wakes nobody and gives 0. wait gives 1 when the value is not the one
-  expected, and 2 (timed out) when it is, because no other thread can wake it. wait on a memory that is not shared traps with
+  expected, and 2 (timed out) when it is, because no other thread can wake it; with a timeout below 0 it traps (below). wait on a memory that is not shared traps with
   "expected shared memory".
 - **Shared memories.** A shared memory is that module's ordinary memory: with one thread nothing else can see it move.
   §22.15's guess that a shared memory must be reserved at its largest size held only for several threads. An import's
@@ -17375,12 +17414,17 @@ and never linked:
   for the link's own checks.
 - **After, on the evaluator and natively.** 511 equal on each side, 0 different, 41 refused. All 41 are `imports.wast`'s link
   checks. The two unlinkable imports of another sharing are now judged and pass.
-- **Controls.** `test/core/kernel/wasm-flat-atomics.wast`: 35 verdicts on each side, and two mutants:
+- **Controls.** `test/core/kernel/wasm-flat-atomics.wast`: 45 verdicts on each side (35 before the waits below), and three mutants:
 
 | Mutant | Rule | Fails |
 |---|---|---|
 | no-align | an atomic access's alignment check left out | atomics#12 to 15, 19, 21, 26 |
 | cas-always | cmpxchg storing whatever value it found | atomics#6, 7 |
+| wait-ends | a wait with no end timed out | atomics#29, 32, 33 |
+
+**A wait with no end** (mach-silent-1224): `memory.atomic.wait32` and `wait64` whose value is the expected one and whose timeout is below 0
+trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there. A finite timeout still
+answers 2 at once.
 
 **Two stale rows** of wasm-flat-controls.txt, found by this step's controls run and the same at main 84344c22b0 (a clean checkout,
 the two mutants alone): chain-frames no longer fails deep#1, whose line a program that then dies keeps since the harness flushes a
@@ -21014,7 +21058,7 @@ The last four are package jd1 of `test/core/kernel/java_emit`, the others steps 
 class `FxDiffFound` is refused; without the steps of the finally five steps differ; repr/java refuses its Java.
 
 **The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
-interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 15 steps and 24
+interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 16 steps and 24
 classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
 world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
 `ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.
@@ -32357,6 +32401,7 @@ so the lowering to that dialect is a renaming and the evaluator, the compiler an
 | key | holds |
 |---|---|
 | `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `u128` a vector register's, `flag` a bit, 0 or 1 |
+| `:zeros` | `{NAME BITS}`: a view `:zero` that still has a width, which `(width r)` gives (x86-64's EIZ, §46; mach-silent-1224) |
 | `:arrays` | `{NAME [CELL ...]}`: cells taken by a number, `(nth NAME n)`, an expression and a place (§46.4) |
 | `:stack` | `{:of ARRAY :top CELL :full CELL}`: an array that is a stack: the number of the one on top, and a bit for each that holds something (§46.4) |
 | `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`). `[:number N]`: a register's name that is the number N to a row (x87's `ST3`) |
@@ -32397,7 +32442,7 @@ them is refused.
 | `(atomic-load T O p)` `(rmw OP T O p x)` `(cas T O p old new)` | `flat.atomic-*`, `O` C's order; the value found |
 | `(reserve-load T O p)` `(reserve-store T O p x)` | the store's value is 0 when it is done and 1 when it is not, no other number, whatever the instruction set leaves open. A pair (`ldxp`, `stxp`) is one access of `u128` |
 | `pc`, `next` | the instruction's address, and the one after it |
-| `(case n K e ...)`, `(bits T)`, `(width r)`, `(same r s)`, `(bitmask T n)` | known when the instruction is known. `n` is a number by then. `width` is a register operand's own, 0 for none; `same` is 1 when two operands are parts of one cell; `bitmask` is arm64's logical immediate N:immr:imms, its reserved encodings refused |
+| `(case n K e ...)`, `(bits T)`, `(width r)`, `(same r s)`, `(bitmask T n)` | known when the instruction is known. `n` is a number by then. `width` is a register operand's own, 0 for none, `:zeros`' number for a register that is always 0; `same` is 1 when two operands are parts of one cell; `bitmask` is arm64's logical immediate N:immr:imms, its reserved encodings refused |
 
 A word whose operands are all numbers is a number: an immediate costs nothing.
 
@@ -33730,6 +33775,39 @@ unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processo
 `fesetround`, which sets both units, then divides in `float`, `double` and `long double`, converts by `cvtsd2si`, `cvttsd2si` and `fistp`, prints with `%.0f`, `%.3g`, `%.0Lf` and `%.25Lf`, and
 saves, resets and raises by the rest of `fenv`: 575 bytes, the processor's.
 
+### 46.10 What was read and not said (mach-silent-1224)
+
+The lifting of the three machines was read for silent defaults: an answer given where the bytes, the object or the kernel say something
+else. Twelve were cured. `arbace.kernel.asm.silent`'s rows hold them, the `:file` rows of `bin/core-kernel asm-sample`; 38 of the first
+51 fail on the code before, and seven came from the review. The others are the
+neighbours that must stay as they are.
+
+| Where | It was | It is |
+|---|---|---|
+| arm64 ADD, SUB (immediate), bits 23:22 of 10 or 11 | a shift by 24 or 36 | no instruction (llvm-mc: invalid); the encoder refuses it too |
+| amd64, `67` with no base and EIZ | a sum not cut | cut to 32 bits (`:zeros`, §44.1) |
+| amd64, `67` on BT, BTS, BTR, BTC of a register in memory | the bit's place added after the cut | added before it; the segment's base after |
+| arm64 UQSUB, UQXTN of 16-bit elements | QC as it was | set when one saturates (§47.12) |
+| amd64, `66` beside REX.W on MOVHLPS, MOVLHPS, MOVNTI, LDMXCSR, STMXCSR, LFENCE, MFENCE, SFENCE | the prefix dropped | the modifier `:data16`, which no row has: refused by name. The processor: SIGILL |
+| amd64, REX before REX2 | the REX dropped | no instruction (Intel's APX: #UD; this processor has no APX, llvm-mc takes it) |
+| an ELF32 object of the same machine (x32, ILP32, rv32), and SHT_REL | read as 64-bit, and with addends of 0 | refused by the linker and by the lifting; not `.llvm.call-graph-profile`'s SHT_REL, whose `R_*_NONE`s have no addend (clang's object with a profile) |
+| arm64 `MOVW_UABS_G0`, `G1`, `G2` | cut | held to 16, 32 and 48 bits, in ld.lld 23.1.5's words |
+| arm64 `TLSLE_LDST*_TPREL_LO12` without `_NC` | cut to 12 bits | held to them (AAELF64); our own words, as ld.lld 23 has no such type |
+| arm64, a weak symbol nobody defines, relative to the place | address 0, or out of range | BL, B, CBZ, TBZ and MOVW_PREL count from the next instruction; ADR, LDR (literal), PREL and ADRP give the place, but ADRP of a hidden or internal one address 0's page: ld.lld's bytes |
+| the system call's number (amd64, arm64), rt_sigaction's signal | 64 bits looked at | 32, as Linux does; riscv64's a7 stays whole (`mach-{amd64,arm64}-number-high.s`) |
+| an executable that is ELF32, another machine's, not ET_EXEC, with PT_INTERP or program headers of another size | loaded | refused by name, `:executable` |
+
+A table's key that nothing reads is refused as well. The decoder of amd64 (arbace.asm.amd64.decode) is unchanged: it follows llvm-mc, which
+takes the two amd64 encodings above; the lifting's front (`arbace.kernel.asm.amd64`) is where the processor's answer stands.
+
+**Compared, no difference left but those above**: 26,639 riscv64 words and 68,318 arm64 words round every row's record beside llvm-mc 23.1.5;
+13,488 random amd64 strings run on this processor (AMD EPYC 7763) and by the rows, in registers, flags, xmm, memory and PC.
+
+`bin/core-kernel asm-words [COUNT [SEED]]` is that last comparison, by hand (Python and the host's gcc; no step of the gate): COUNT strings of a
+seed (3,000 of seed 1), each one instruction run by this processor between two signals and by its row from the same state, and a wrong meaning
+put in the table (AL's write clearing RAX), which it must find. What it sets aside it counts by name: no row, a trap by name, an address
+outside its pages, a jump into the string itself.
+
 ## 47. What arm64's instructions do (CRS23 A8)
 
 `test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, and the scalar floats of S and D
@@ -34388,8 +34466,9 @@ nothing.
   - frintx: IOC on a signalling NaN, IXC when the result is not its operand;
   - fcvtzs, fcvtzu, fcvtas, fcvtms, fcvtps and their unsigned forms (`cvt-exc`): IOC for a NaN or an integral part out of range, else IXC
     when inexact (FPToFixed). The fixed-point forms scale exactly, and their own multiply raises nothing.
-- **IDC** is never set: FPCR.FZ is 0, and an MSR that sets FZ traps by name (§47.13). **QC** is held as a cell. No saturating row on main sets it yet;
-  mach-real-arm64's uqsub and uqxtn will. **FPCR's trap enables** (IOE and the rest) stay refused: an MSR of FPCR that sets one traps by
+- **IDC** is never set: FPCR.FZ is 0, and an MSR that sets FZ traps by name (§47.13). **QC** is held as a cell. UQSUB and UQXTN of 16-bit elements
+  (`v4i16`, `v8i16`: zlib's) set it when an element saturates and leave it otherwise (mach-silent-1224: they left it as it was); the other
+  saturating records have no row. **FPCR's trap enables** (IOE and the rest) stay refused: an MSR of FPCR that sets one traps by
   name.
 - **MRS and MSR of FPSR** read and write the cells (`fpsr`, `fpsr!`). Any other bit reads 0, and a write of one is lost. The judge holds
   this to the processor: its `:fpsr-rest`, FPSR's bits that no cell holds, must read 0 after every state, MSR's random operands
@@ -35490,6 +35569,13 @@ taken by `int *`, then refused. One rule for both is a later branch's, with the 
 operand not substituted when the first decides ([temp.constr.op]/3-4). In `A || B` an operand whose substitution
 fails is false and the other decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++ has it; in the checker each operand is
 judged with its own explanation, told when both fail (cpp-diff-3-1223).
+
+**An empty virtual base ends a member's tail by its own size** (cpp-layout-left-1224). A [[no_unique_address]] member's class lends the
+next member its tail; where that class's empty virtual base could not stand at 0 and was placed past the data, g++ 15.2 counts it to its
+offset plus its own non-virtual size (GCC's `end_of_class`, `eoc_nv_or_dsize`): no byte for an empty class of no base, one for an empty
+class over an empty base. g4's C59, two bytes short, came down to one such base of C37 (C27 over E3). clang++ 23 differs for exactly this
+shape and counts no empty base there, so an object of such a class cannot cross between the two compilers' objects; ours is g++'s, the
+crop's judge (test/cpp/selftest/static-asserts/vbase-tail.cpp, the queue's 8bf20127de).
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
