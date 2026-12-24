@@ -3735,6 +3735,18 @@
                           (cond-> {:codegen/refused :template :cx/sure-drop true :cx/subst true}
                             (:cx-lambda-node c) (assoc :cx/node (:cx-lambda-node c))))))))))
 
+(defn- xobj-valid!
+  "cpp-this-param-1224, the code generator: what [dcl.fct]/6 and [dcl.fct.default]/4 forbid beside an explicit object parameter `p` of the
+  member `n` of class `cid`, refused by name; a lambda's call operator, whose type is spelled const, left out."
+  [n k cid qt p]
+  (when-let [what (cond (#{:ctor :dtor} k) "in a constructor or destructor"
+                        (= "static" (:storageClass n)) "in a static member function"
+                        (:virtual n) "in a virtual member function"
+                        (some #(not (str/ends-with? (str (:kind %)) "Attr")) (kids p)) "with a default argument"
+                        (:lambda (abi/cls cid)) nil
+                        (or (method-const? qt) (method-refq qt)) "beside a cv- or ref-qualifier")]
+    (fail :xobj "an explicit object parameter " what)))
+
 (defn- road-nx
   "cpp-decltype-function-1224, the code generator: whether a function declared by a type spelled `qt` that is no function
   declarator of its own is noexcept, by the road its type takes: decltype of a function's name (one function), that function's;
@@ -3889,14 +3901,16 @@
         ;; sequence, a user-defined one among them, [over.best.ics]; resolve-overload*, analyze-call, method-call); a lambda's with
         ;; a lambda-capture of a type neither the closure, a class derived from it nor a reference to such, the substitution's
         ;; failure ([expr.prim.lambda.closure]/5), cx-xobj-lambda-check!)
-        xobj-stat (when (and (checking?) cid (:isExplicitObjectParameter (first pn)))
+        ;; (cpp-this-param-1224: so in the code generator, but for a defaulted assignment, which stays the implicit object one)
+        xobj-stat (when (and cid (:isExplicitObjectParameter (first pn)) (or (checking?) (not (:explicitlyDefaulted n))))
+                    (if-not (checking?) (do (xobj-valid! n k cid qt (first pn)) (first (:ps ty)))
                     (let [o (first (:ps ty))]
                       (cx-xobj-lambda-check! cid o)
                       ;; (cpp-sema-rest3: and a reference to a class named in the body, `int get_ratio(this const t1& x) { return
                       ;; x.m_ratio; }`, the class's members then all declared: torture/accessor-fixits-9-xobj.C's `ptr_1->ratio`)
                       (when (or (not (and (abi/ref? o) (abi/class? (abi/unq (:to o)))))
                                 (and (:name (first pn)) body (map? o) (not (re-find #":k :(tparam|auto|dep|tdep|texpr|pack-exp)" (pr-str o)))))
-                        o)))
+                        o))))
         xobj (when (and cid (:isExplicitObjectParameter (first pn)) (not xobj-stat))
                (let [o (first (:ps ty))]
                  (when-not (and (abi/ref? o) (abi/class? (abi/unq (:to o)))
@@ -4038,6 +4052,10 @@
                                                            [_ t] (re-seq #"\"([^\"]*)\"" (str (:_arg a)))]
                                                        t)))))
         f (cond-> f xobj (assoc :xobj xobj) xobj-stat (assoc :xobj-static true :static true :cq false :refq nil) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e)
+            ;; (cpp-this-param-1224, the code generator: a conversion function is chosen by the object's constness and category, conv-cands')
+            (and xobj-stat (not (checking?)) (= k :conv))
+            (assoc :cq (boolean (or (not (abi/ref? xobj-stat)) (:c (:to xobj-stat))))
+                   :refq (when (abi/ref? xobj-stat) (if (= :rref (:k xobj-stat)) "&&" "&")))
             ;; (cpp-sema-rest, the checker: a member's noexcept-specifier operand, analyzed again once its class is complete)
             (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope)
             ;; (cpp-requires-1224, the code generator: a member's, judged again when its class is finished, late-noexcept!)
@@ -6734,10 +6752,15 @@
   (let [ps (:ps (:ty f))] (and (= :ctor (:kind f)) (not (tmpl-spec? f)) (one-param? f) (abi/ref? (first ps)) (= :ref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
 (defn- move-ctor? [f id]
   (let [ps (:ps (:ty f))] (and (= :ctor (:kind f)) (not (tmpl-spec? f)) (one-param? f) (= :rref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
+(defn- assign-ps
+  "The parameters of the assignment operator `f` but an explicit object parameter, [class.copy.assign]/1 (cpp-this-param-1224: one the
+  program defines with `this S &s` had left the implicit one declared beside it)."
+  [f]
+  (if (and (:xobj-static f) (not (checking?))) (vec (rest (:ps (:ty f)))) (:ps (:ty f))))
 (defn- copy-assign? [f id]
-  (let [ps (:ps (:ty f))] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (= :ref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
+  (let [ps (assign-ps f)] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (= :ref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
 (defn- move-assign? [f id]
-  (let [ps (:ps (:ty f))] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (= :rref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
+  (let [ps (assign-ps f)] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (= :rref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
 (defn- class-like-members [id]
   (concat (map :cls (:bases (abi/cls id)))
           (keep (fn [f] (let [t (loop [t (:ty f)] (if (abi/arr? t) (recur (:of t)) t))] (when (abi/class? t) (:id t)))) (:fields (abi/cls id)))))
@@ -6921,6 +6944,9 @@
         bv (mapcat #(base-virtuals (:cls %)) (:bases c))]
     (doseq [mid (:methods c)]
       (let [f (fnd mid)]
+        (when (and (not (checking?)) (:xobj-static f)
+                   (some #(let [g (fnd %)] (and (= (:name g) (:name f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (rest (:ps (:ty f))))))) bv))
+          (fail :xobj "'" (:name f) "' with an explicit object parameter overrides a virtual function"))
         (when (and (not (:virtual f)) (#{:method :dtor} (:kind f))
                    (some #(let [g (fnd %)] (and (= (:kind g) (:kind f)) (or (= :dtor (:kind f)) (and (= (:name g) (:name f)) (same-vq? f g) (= (:cq g) (:cq f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))) bv))
           (upd-fn! mid assoc :virtual true)
@@ -15290,6 +15316,15 @@
       {:op :deref :e {:op :load :e {:op :var :id id :ty t :cat :lv :raw true} :ty (abi/ptr (:to t)) :cat :pr} :ty (:to t) :cat :lv}
       {:op :var :id id :ty t :cat :lv})))
 
+(defn- xobj-closure
+  "cpp-this-param-1224, the code generator: the closure a lambda's body reaches through its explicit object parameter, the closure's
+  subobject of a class derived from it, [expr.prim.lambda.closure]/5."
+  [ctx]
+  (let [o (var-node (:xobj-self ctx)) lid (:cls (:lambda ctx)) oid (class-id (:ty o))]
+    (when-not (and oid (or (= oid lid) (abi/derived-from? oid lid)))
+      (fail :xobj "a lambda with captures and an explicit object parameter of an unrelated type"))
+    (if (= lid (class-id (:ty o))) o (subobject-lv o lid))))
+
 (defn- forwarded-param
   "The parameter `id` as a lambda's static invoker hands it to the call operator ([expr.prim.lambda.closure]/9: calling the pointer is as
   calling the closure): a class object by value the same object, no copy (cpp-diff-1223, the code generator: arg-values' :param-obj)."
@@ -15372,7 +15407,7 @@
       :capfield (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
-                  (field-node (var-node sid) (:cls (:lambda ctx)) (:i e))
+                  (field-node (if (checking?) (var-node sid) (xobj-closure ctx)) (:cls (:lambda ctx)) (:i e))
                   (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e)))
       :field (let [tc (some-> (:fn-id ctx) fnd :cls)]
                ;; (cpp-rind, the checker: [expr.prim.id.general]/3 (C++23 /4), a non-static data member named outside an
@@ -18197,9 +18232,11 @@
                   (when-let [c (user y x)] (operator-call ctx o [zero c])))))
     (let [c (three x y)
           ;; (cpp-diff-1223: the reversed one when better, reversed-better?)
-          rc (when (or (nil? c) (may-reverse? args)) (three y x))]
-      (cond (and rc (or (nil? c) (and (= :call (:op c) (:op rc)) (reversed-better? (:fn c) (:fn rc) x y)))) (operator-call ctx o [zero rc])
-            c (operator-call ctx o [c zero]))))))
+          rc (when (or (nil? c) (may-reverse? args)) (three y x))
+          ;; (cpp-this-param-1224, the code generator: an `int operator<=>`'s result is compared with 0 by the built-in operator)
+          at0 (fn [r a b] (if (and (not (checking?)) (abi/arith? (abi/unq (abi/non-ref (:ty r))))) (builtin-binop o a b) (operator-call ctx o [a b])))]
+      (cond (and rc (or (nil? c) (and (= :call (:op c) (:op rc)) (reversed-better? (:fn c) (:fn rc) x y)))) (at0 rc zero rc)
+            c (at0 c c zero))))))
 
 ;; cpp-diff-1223 (the code generator): C++20's reversed candidates are of one set with the others ([over.match.oper]/3.4.4, /3.4.2),
 ;; so y == x's operator== is x == y's when it takes the operands by better conversions, and y <=> x's likewise; only a tie goes to
@@ -18873,7 +18910,9 @@
         lid (:cls lam)
         caps (:caps lam)
         encl (:encl lam)
-        obj (deref-node {:op :this :ty (:this-type ctx) :cat :pr})]
+        obj (if (and (not (checking?)) (nil? (:this-type ctx)) (:xobj-self ctx))
+              (xobj-closure ctx)
+              (deref-node {:op :this :ty (:this-type ctx) :cat :pr}))]
     (if-let [i (get @caps k)]
       (let [f (nth (:fields (abi/cls lid)) i)] (cond (not= :this k) (field-node obj lid i)
                                                                ;; (cpp-diff-1223, the code generator: `[*this]`, the member is the object's
@@ -24259,7 +24298,7 @@
         ctx (cond-> {:scope fs :fn-id fid :this-type this-t :statics (atom []) :saw-return (atom false)} glam (assoc :lambda glam)
               ;; (cpp-sema-rest5, the checker: a lambda's call operator with an explicit object parameter, its captures named
               ;; through that parameter, [expr.prim.lambda.capture]/11 with [over.call.func]/? (P0847R7): entity-expr's :capfield)
-              (and (checking?) glam (:xobj-static f) (first pids)) (assoc :xobj-self (first pids)))]
+              (and glam (:xobj-static f) (first pids)) (assoc :xobj-self (first pids)))]
     (binding [*cutoff* (cond glam (long (:glam-cutoff (abi/cls cls))) cls (if (checking?) (long (or (:cx-lam-cutoff (abi/cls cls)) Long/MAX_VALUE)) Long/MAX_VALUE) :else (max (long cut) (long (or (:_b (:body f)) 0))))
               *src* (or (:src f) *src*)]
       (let [trace (fn [g] (if (System/getenv "CPP_HDR_TRACE")
