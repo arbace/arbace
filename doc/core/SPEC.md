@@ -37257,6 +37257,8 @@ A move calls what overload resolution chooses for each base, member and array el
 `X(const X &)` and `template <class T> X(T &&)` alone, the template's specialization, so the owner's move is not trivial and its class is
 passed by address; the same for operator=, and for the copy of a mutable member. A union with such
 a member has its move deleted and ignored, so its copy stands, trivial, and it is passed in a register. Row silent/template-move.
+An implicit or defaulted move that is defined as deleted, a base's or member's being deleted, inaccessible or a variant's not trivial, is no
+candidate: the class is copied and passed as its copy says. A move assignment is trivial by each member's own, at any depth. Row silent/deleted-move.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,

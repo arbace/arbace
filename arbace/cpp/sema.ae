@@ -7105,16 +7105,17 @@
               (:fields c))))))
 
 (defn- mutable-copied-by-template?
-  "Whether the implicit copy constructor of class `id` calls a template's specialization for a mutable member, a non-const lvalue."
-  [id]
+  "Whether the implicit copy constructor (`op` :ctor) or copy assignment (:assign) of class `id` calls a template's specialization for a
+  mutable member, a non-const lvalue."
+  [op id]
   (some (fn [f] (let [t (loop [t (:ty f)] (if (abi/arr? t) (recur (:of t)) t))]
-                  (when (and (:mutable f) (abi/class? t)) (by-template? :ctor (:id t) t :lv))))
+                  (when (and (:mutable f) (abi/class? t)) (by-template? op (:id t) t :lv))))
         (:fields (abi/cls id))))
 
 (defn trivial-copy? [id]
   (let [c (abi/cls id)]
     (and (not (abi/dynamic? id))
-         (not (mutable-copied-by-template? id))
+         (not (mutable-copied-by-template? :ctor id))
          (every? #(let [f (fnd %)] (or (not (copy-ctor? f id)) (and (or (:implicit f) (:defaulted f)) (:trivial f)))) (:ctors c))
          (every? trivial-copy? (class-like-members id)))))
 
@@ -7126,13 +7127,21 @@
 ;; does not make an entity of, so it is judged here; a member's move is its move constructor's, or its copy constructor's when it
 ;; has none.
 
-(declare move-trivial?)
+(declare move-trivial? gone? asks? nontrivial-member?)
+
+(defn- gone-move?
+  "The code generator's: whether `f` is class `id`'s move, by the predicate `move?`, implicit or defaulted and defined as deleted, so no
+  candidate: the copy is taken ([class.copy.ctor]/10, [class.copy.assign]/7; cpp-implicit-move-1224: a member beside a base whose move
+  is deleted had been moved from, and the class passed by address)."
+  [f id move?]
+  (and (not (checking?)) (or (:implicit f) (:defaulted f)) (move? f id) (gone? f)))
 
 (defn- implicit-move?
-  "Whether the class `id` has an implicitly declared move constructor ([class.copy.ctor]/8)."
+  "Whether the class `id` has an implicitly declared move constructor ([class.copy.ctor]/8), one that is not defined as deleted."
   [id]
   (let [c (abi/cls id)]
-    (and (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (or (copy-ctor? g id) (move-ctor? g id)))) (:ctors c))
+    (and (not-any? #(gone-move? (fnd %) id move-ctor?) (:ctors c))
+         (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (or (copy-ctor? g id) (move-ctor? g id)))) (:ctors c))
          (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (or (copy-assign? g id) (move-assign? g id)))) (:methods c))
          (let [d (:dtor c)] (or (nil? d) (:implicit (fnd d)))))))
 
@@ -7143,12 +7152,11 @@
   bases' and members' moves trivial), else its implicit one's, else (no move constructor) its copy constructor's."
   [id]
   (let [c (abi/cls id)
-        mv (filter #(let [g (fnd %)] (and (move-ctor? g id) (not (:implicit g)))) (:ctors c))]
+        mv (filter #(let [g (fnd %)] (and (move-ctor? g id) (not (:implicit g)) (not (gone-move? g id move-ctor?)))) (:ctors c))]
     (cond (seq mv) (every? #(let [g (fnd %)] (and (:defaulted g) (not (:deleted g)) (members-move-trivial? id))) mv)
           (implicit-move? id) (members-move-trivial? id)
           :else (trivial-copy? id))))
 
-(declare gone? asks?)
 (defn trivial-for-call?
   "Queue 378: the class `id` trivial for the purposes of calls (Itanium C++ ABI §3.1.2.1, clang's canPassInRegisters): passed in
   registers when the psABI classifies it so, else by address."
@@ -7182,7 +7190,13 @@
   (and (not (abi/dynamic? id))
        (not-any? #(let [f (fnd %)] (and (or (copy-assign? f id) (move-assign? f id)) (not (or (:implicit f) (:defaulted f)))))
                  (:methods (abi/cls id)))
+       (not (mutable-copied-by-template? :assign id))
        (every? trivial-assign? (class-like-members id))))
+
+(defn- massign-trivial?
+  "Whether the implicit or defaulted move assignment of class `id` is trivial, each base's and member's by its own move's."
+  [id]
+  (and (trivial-assign? id) (not (moved-by-template? :assign id)) (not-any? #(nontrivial-member? :massign %) (class-like-members id))))
 
 (defn- implicit-fn! [id k nm ty & {:as more}]
   (let [fid (next-id)
@@ -7560,7 +7574,7 @@
         ;; (cpp-implicit-copies-1224: trivial by the bases' and members' moves, [class.copy.ctor]/11, not by their copies: a member whose
         ;; class declares a move constructor and no copy was moved by its bytes, its constructor never called, an owning pointer freed twice)
         (implicit-fn! id :ctor (:name c) {:k :fn :ret abi/void :ps [rref] :va false} :trivial (members-move-trivial? id) :cx-move true)
-        (implicit-fn! id :method "operator=" {:k :fn :ret (abi/lref t) :ps [rref] :va false} :op "=" :trivial (and (trivial-assign? id) (not (moved-by-template? :assign id))) :cx-move true))))
+        (implicit-fn! id :method "operator=" {:k :fn :ret (abi/lref t) :ps [rref] :va false} :op "=" :trivial (massign-trivial? id) :cx-move true))))
     (doseq [x (:methods (abi/cls id))]
       ;; (queue 351: an assignment's triviality is its own, [class.copy.assign]/9: not the copy constructor's, which
       ;; std::allocator's user-provided one made non-trivial; clang writes no call of allocator<char>::operator=)
@@ -7568,7 +7582,7 @@
       ;; operator=(file_status&&) noexcept = default over two enumerations, a copy of the bytes in clang's IR, no
       ;; _ZNSt10filesystem11file_statusaSEOS0_ written)
       (let [g (fnd x)] (when (and (:defaulted g) (not (:ool-defaulted g)) (or (copy-assign? g id) (move-assign? g id)))
-                       (upd-fn! x assoc :trivial (and (trivial-assign? id) (not (and (move-assign? g id) (moved-by-template? :assign id))))))))
+                       (upd-fn! x assoc :trivial (if (move-assign? g id) (massign-trivial? id) (trivial-assign? id))))))
     (abi/update-cls! id assoc :user-ctor (boolean (seq (filter #(not (:implicit (fnd %))) (:ctors (abi/cls id)))))
                      :user-dtor (boolean (let [d (:dtor (abi/cls id))] (and d (not (:implicit (fnd d))))))
                      ;; (what makes the class no POD for abi's layout: a constructor declared, a template's or a defaulted one too, and a
@@ -11927,7 +11941,7 @@
       (boolean (some #(cond (and (map? (:node %)) (:explicitlyDeleted (:node %))) false
                             (given? %) true
                             :else (or (abi/dynamic? id) (some (partial nontrivial-member? op) (class-like-members id))
-                                      (case op :copy (mutable-copied-by-template? id) :move (moved-by-template? :ctor id)
+                                      (case op :copy (mutable-copied-by-template? :ctor id) :assign (mutable-copied-by-template? :assign id) :move (moved-by-template? :ctor id)
                                                :massign (moved-by-template? :assign id) nil)))
                      fs)))))
 
@@ -13051,7 +13065,7 @@
         ;; parameter 1, which is not yet defined"/"default argument mismatch": overload/extern-C-1.C)
         cs (if-not (checking?)
              ;; (fault-classes-1223: a defaulted move assignment defined as deleted is no candidate, [class.copy.assign]/7's note)
-             (if (asks?) (remove (fn [[cid]] (let [f (fnd cid)] (and (:cls f) (or (:implicit f) (:defaulted f)) (move-assign? f (:cls f)) (gone? f)))) cs) cs)
+             (remove (fn [[cid]] (let [f (fnd cid)] (and (:cls f) (gone-move? f (:cls f) move-assign?)))) cs)
              (let [key (fn [[cid]] (let [f (fnd cid)]
                                      (when (and (= :c (:linkage f)) (nil? (:cls f)) (:name f))
                                        [(:name f) (mapv abi/unq (:ps (:ty f))) (boolean (:va (:ty f)))])))
@@ -13385,7 +13399,7 @@
   (if (checking?)
     (remove #(let [f (fnd %)] (and (:deleted f) (or (:cx-move f) (not (:deleted-sure f))))) (:ctors (abi/cls id)))
     ;; (where the program asks, a deleted one is chosen and is the answer; a defaulted move defined as deleted is none, [class.copy.ctor]/11)
-    (remove #(let [f (fnd %)] (if (asks?) (and (or (:implicit f) (:defaulted f)) (move-ctor? f id) (gone? f)) (:deleted f))) (:ctors (abi/cls id)))))
+    (remove #(let [f (fnd %)] (or (gone-move? f id move-ctor?) (and (not (asks?)) (:deleted f)))) (:ctors (abi/cls id)))))
 
 (def ^:dynamic *cx-default-active* #{})
 
@@ -26121,9 +26135,11 @@
           (range (:n (abi/unq (:ty dst))))))
 
 (defn- array-by-template?
-  "Whether an element of the array expression `e`, of class `ec`, is initialized or assigned by a template's specialization (by-template?)."
+  "Whether an element of the array expression `e`, of class `ec`, is initialized or assigned by a template's specialization (by-template?),
+  its own members' too for an assignment."
   [op ec e]
-  (by-template? op ec (loop [t (:ty e)] (if (abi/arr? t) (recur (:of t)) t)) (:cat e)))
+  (or (by-template? op ec (loop [t (:ty e)] (if (abi/arr? t) (recur (:of t)) t)) (:cat e))
+      (and (= :assign op) (not (checking?)) (nontrivial-member? (if (= :lv (:cat e)) :assign :massign) ec))))
 
 (defn- memberwise-array?
   "Whether an implicit member copies the member array of type `t` element by element: always for the code generator; for the checker one
