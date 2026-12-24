@@ -35051,6 +35051,20 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   arbace.lang.ExceptionInfo, leaked before, and "corejrt: no method Nope.m()"); checkcast and instanceof of null resolve nothing
   (HotSpot's interpreter tests null first). A class the host has found is kept (`host-found`), an absent one asked again. Rows
   missCheckcast, missNew, missGetstatic, missInvokestatic, missAnewarray, missInstanceof; control `jvm-class-absent`.
+- **the access checks** (JVMS 5.4.4; `method-link` and `field-link` checked a private member's alone): a package-private member
+  from another package, a protected one from neither its package nor a subclass (`member-access`), and a class neither public
+  nor of the current class's package at the instruction resolving it (`class-access-error`, `inaccessible!`): IllegalAccessError
+  in HotSpot's words (linkResolver.cpp's check_method_accessability and check_field_accessability, Reflection's
+  verify_class_access), the member's access before its staticness, as resolve_method and resolve_field order them. Rows
+  pkgMethod, pkgField, protMethod, classAccess; control `jvm-access`. Not cured: the verifier's protected check of the receiver's
+  class (JVMS 4.10.1.8), a class outside the program asked of the host.
+- **a final field's update** (linkResolver.cpp:1041-1071): putstatic or putfield of a final field from another class than its
+  declaring one, or, the declaring class's file of version 53 or more, from a method other than `<clinit>` (putstatic) or
+  `<init>` (putfield): IllegalAccessError. Rows finalPutOther, finalPutOwn; control `jvm-final-put`.
+- **the method constant's kind** (JVMS 5.4.3.3, 5.4.3.4; the unit's `:itf`, which the lowering read only for invokespecial's
+  super rewrite): a Methodref of an interface or an InterfaceMethodref of a class of the program, IncompatibleClassChangeError
+  ("Method '...' must be InterfaceMethodref constant", "... Methodref constant"). Rows staticMethodrefIface,
+  staticImethodrefClass; control `jvm-ref-kind`.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
