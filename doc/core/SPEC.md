@@ -36137,8 +36137,10 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   function of each seed whose lines differ. The row is then `read`, "to be read": counted by itself, no failure, and not put down to the compiler, since a fault of ours in the same
   function would look the same. Either fact alone is met by a fault of ours that shows in optimized code only, a hit in another seed of the bundle beside it, and the difference stays
   one; so does a file whose lines or functions carry no seed, and any row on arm64, where the scan hits right code (its detail says "to be read"). `--controls` holds it on
-  `test/core/diff/narrow-spill.c`: the row as it must be, another answer wanted, a scan that finds nothing, a file without seeds, and a fault of ours in a second seed
-  (`stale-stack.go.txt`). Decision, not ruled: **CD-5** a run with such a row passes, its count printed.
+  `test/core/diff/narrow-spill.c`: the row as it must be; the same once read; read at another place; another answer wanted of the unoptimized build; a scan that finds nothing; a file
+  without seeds; a fault of ours in a second seed (`stale-stack.go.txt`). **CD-5**, built as recommended, not ruled: a run whose only open rows are such ends with 3, its last line
+  naming their count and seeds, and 0 means that every row is equal or in a recorded class; a row somebody has read stands in `test/core/diff/spills-read.tsv` by its road, family, seed,
+  the spill's functions and the line it gives, and then passes ("known"), as seed 118 does.
 
 Decisions, built as recommended, not ruled: **CD-1** the oracle is gcc at three settings, a disagreement among them the
 generator's; **CD-2** the kept set is text and not seeds, since a change of the generator changes a seed's program; **CD-3** the

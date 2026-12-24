@@ -23,7 +23,7 @@
 #        what the product refuses by a class of its own (refused, not-yet, unresolved): a throw, a tool's failure, a run's exit
 #        status, a program one road has no row of are faults, and a road that judged no program fails the run.
 # Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/c-diff): c/ID.c, want/ID.out, out/ROAD/ID.out, rows.tsv (ROAD ID VERDICT
-# DETAIL PROGRAMS), differs.tsv, refused.tsv. Exit 1 when a run differs.
+# DETAIL PROGRAMS), differs.tsv, refused.tsv, toread.tsv. Exit 1 when a run differs, 3 when none does and a row is to be read (gospill).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -61,17 +61,23 @@ if [ "$fams" = controls ]; then
     if [ $st = "$([ $c = none ] && echo 0 || echo 1)" ] && grep -q "$(case $c in none) echo 'no run differs' ;; crash) echo 'DIFFERS ci.*fault: threw: planted' ;; refuse) echo 'FAIL ci: no program judged' ;; drop) echo 'FAIL c-diff: .* programs dropped' ;; esac)" "$root/.tmp/core-kernel/c-diff-controls.log" && { [ $c != refuse ] || ! grep -q 'FAIL eval' "$root/.tmp/core-kernel/c-diff-controls.log"; }; then echo "   ok   control judge $c: status $st"
     else echo "   FAIL control judge $c: status $st, $(tail -1 "$root/.tmp/core-kernel/c-diff-controls.log")"; bad=1; fi
   done
-  # Go's narrow spill (gospill): a right program that gc compiles wrong has the row "read" and fails nothing. The difference stays one with
-  # another answer wanted (want); a scan that finds nothing (scan); a fault of ours in another seed that shows in optimized code only
-  # (ours: stale-stack.go.txt); functions or lines that carry no seed (unseeded). By amd64's gc alone: elsewhere no row of it
+  # Go's narrow spill (gospill): a right program that gc compiles wrong has the row "read" and the run ends with 3 (none); once read (known) the
+  # row passes, but not by a line of another place (elsewhere). The difference stays one, and the run ends with 1, where the unoptimized
+  # build answers otherwise than is wanted (want); a scan finds nothing (scan); a fault of ours stands in another seed that shows in
+  # optimized code only (ours: stale-stack.go.txt); functions carry no seed (unseeded). By amd64's gc alone: elsewhere no row of it
   if [ "$(uname -m)" = x86_64 ]; then
-    for c in none want scan ours unseeded; do
-      f=$root/test/core/diff/narrow-spill.c
-      [ $c != unseeded ] || { sed 's/p1_/q_/g' "$f" > "$cc.narrow-spill.c"; f=$cc.narrow-spill.c; }
+    for c in none known elsewhere want scan ours unseeded; do
+      f=$root/test/core/diff/narrow-spill.c w=$'^   DIFFERS cgo\t[a-z.-]*narrow-spill\tdiffers\tstatus 0' wst=1
+      case $c in
+        none|elsewhere) wst=3 w=$'^   cgo\tnarrow-spill\tread\tto be read: a narrow spill in main\\.p1_main, unoptimized as gcc is' ;;
+        known) wst=0 w=$'^   cgo\tnarrow-spill\tknown\t' ;;
+        unseeded) sed 's/p1_/q_/g' "$f" > "$cc.narrow-spill.c"; f=$cc.narrow-spill.c ;;
+      esac
       echo "$f" > "$cc.list"
-      CDIFF_SPILL_FAULT=$c CORE_KERNEL_WORK=$cc "$0" --roads cgo --files "$cc.list" --jobs 1 > "$cc.log" 2>&1; st=$?
-      if [ $st = "$([ $c = none ] && echo 0 || echo 1)" ] && grep -q "$([ $c = none ] && echo '^   read cgo.narrow-spill.read.to be read: a narrow spill in main\.p1_main, unoptimized as gcc is' || echo '^   DIFFERS cgo.[a-z.-]*narrow-spill.differs.status 0')" "$cc.log" &&
-        { [ $c != ours ] || grep -q '< 2\.1 5 > 2\.1 7' "$cc.log"; }; then echo "   ok   control spill $c: status $st"
+      printf 'cgo\tnarrow-spill\t1\t%s\t1.1 1 1\tthe control\n' "$([ $c = elsewhere ] && echo main.p1_show || echo main.p1_main)" > "$cc.read.tsv"
+      CDIFF_SPILLS_READ=$(case $c in known|elsewhere) echo "$cc.read.tsv" ;; *) echo /dev/null ;; esac) CDIFF_SPILL_FAULT=$c CORE_KERNEL_WORK=$cc "$0" --roads cgo --files "$cc.list" --jobs 1 > "$cc.log" 2>&1; st=$?
+      if [ $st = $wst ] && grep -q "$w" "$cc.log" && { [ $c != none ] || tail -1 "$cc.log" | grep -q 'no run differs, 1 to be read: cgo narrow-spill 1 ('; } &&
+        { [ $c != ours ] || grep -q '< 2\.1 5 > 2\.1 7' "$cc.log"; } && { [ $c != want ] || grep -qx '1\.1 0 1' "$cc"/log/spill.*.out; }; then echo "   ok   control spill $c: status $st"
       else echo "   FAIL control spill $c: status $st, $(tail -1 "$cc.log")"; bad=1; fi
     done
   fi
@@ -243,11 +249,13 @@ gobuild() {
 # Either alone, or the hit in another seed of the bundle, is met by a fault of ours that shows in optimized code only, and leaves the
 # difference what it is; so do a run that ended wrong, a file whose lines or functions carry no seed, and arm64, where the scan hits
 # right code. With both the row is "read": which of the two faults it is a person says, from the functions named; it is
-# counted by itself, neither equal nor a difference nor the compiler's
+# counted by itself, neither equal nor a difference nor the compiler's, and the run ends with 3. Once a person has read it, it is a line of
+# test/core/diff/spills-read.tsv (ROAD NAME SEED FUNCTIONS LINE WHY, NAME the family or the file, LINE the road's first that differs: another
+# program at the seed is another line), and the row is "known", which passes
 gospill() {
-  local hit n s seeds at=
+  local hit n s seeds at= known=1 new= line
   grep -q "^$1"$'\t'"$2"$'\tdiffers\tstatus 0;' "$cw/rows.tsv" || return 0
-  case ${CDIFF_SPILL_FAULT:-} in want) echo planted >> "$gd/want/$2.out" ;; scan) return 0 ;; esac
+  case ${CDIFF_SPILL_FAULT:-} in want) sed -i 's/^1\.1 .*/&9/' "$gd/want/$2.out" ;; scan) return 0 ;; esac
   # the seeds that differ, by lines of the same places: SEED.POINT and a value
   seeds=$(paste -d '\t' "$gd/want/$2.out" "$cw/out/$1/$2.out" | awk -F'\t' '{ split($1, a, " "); split($2, b, " "); if (a[1] !~ /^[0-9]+\.[0-9]+$/ || a[1] != b[1]) { exit bad = 1 }
     if ($1 != $2) { sub(/\..*/, "", a[1]); if (!(a[1] in seen)) print a[1]; seen[a[1]] } } END { exit bad }') || return 0
@@ -256,14 +264,17 @@ gospill() {
   hit=$(grep -o 'main\.[A-Za-z0-9_.]*' <<< "$hit" | sort -u)
   for s in $seeds; do
     n=$(grep -E "^main\.(.*[^A-Za-z0-9])?p${s}_" <<< "$hit" | tr '\n' ' '); [ -n "$n" ] || return 0
-    at+=$n
+    at+=$n; line=$(diff "$gd/want/$2.out" "$cw/out/$1/$2.out" | sed -n "s/^> \($s\..*\)/\1/p" | head -1)
+    n=$(printf '%s\t%s\t%s\t%s\t%s' "$1" "${2%%.*}" "$s" "${n% }" "$line")
+    cut -f1-5 "${CDIFF_SPILLS_READ:-$root/test/core/diff/spills-read.tsv}" | grep -qxF "$n" || { known=; new+=$n$'\n'; }
   done
   gotool "$g/exe/$3.plain" "$3" "-N -l" >> "$cw/log/spill.$3" 2>&1 || return 0
   budget_run n "${CDIFF_SECONDS:-120}" "$cw/log/spill.$3.err" "$g/exe/$3.plain" < /dev/null > "$cw/log/spill.$3.out"
   rm -f "${g:?}/exe/${3:?}.plain"
   [ "$n" = 0 ] && cmp -s "$cw/log/spill.$3.out" "$gd/want/$2.out" || return 0
   # (the row changed once all have run)
-  printf '%s\t%s\t%s\tto be read: a narrow spill in %s, unoptimized as gcc is\n' "$1" "$2" "$([ "$(uname -m)" = x86_64 ] && echo read || echo differs)" "${at% }" >> "$cw/spills.tsv"
+  printf '%s\t%s\t%s\tto be read: a narrow spill in %s, unoptimized as gcc is\n' "$1" "$2" "$([ "$(uname -m)" != x86_64 ] && echo differs || echo "${known:+known}" | sed 's/^$/read/')" "${at% }" >> "$cw/spills.tsv"
+  [ "$(uname -m)" != x86_64 ] || printf %s "$new" >> "$cw/toread.tsv"
 }
 # cgo's packages and cf2g's of the same programs, built in one module
 do_go() {
@@ -386,11 +397,14 @@ done
 grep $'\tdiffers\t' "$cw/rows.tsv" | sort > "$cw/differs.tsv"
 grep $'\trefused\t' "$cw/rows.tsv" | sort > "$cw/refused.tsv"
 sed 's/^/   DIFFERS /' "$cw/differs.tsv"
-grep $'\tread\t' "$cw/rows.tsv" | sort | sed 's/^/   read /'
+grep -E $'^[^\t]*\t[^\t]*\t(read|known)\t' "$cw/rows.tsv" | sort | sed $'s/\tknown\tto be read: /\tknown\t/;s/^/   /'
 sed 's/^/   refused /' "$cw/refused.tsv" | cut -c1-300
 for r in ${roads//,/ }; do
-  printf 'core.kernel c-diff: %-13s %s\n' "$r" "$(awk -F'\t' -v r="$r" '$1 == r { v[$3]++; n += $5 } END { printf "%d programs judged; %d files equal, %d differ, %d refused%s", n, v["equal"], v["differs"], v["refused"], v["read"] ? ", " v["read"] " to be read (a narrow spill of Go\047s compiler where it differs)" : "" }' "$cw/rows.tsv")"
+  printf 'core.kernel c-diff: %-13s %s\n' "$r" "$(awk -F'\t' -v r="$r" '$1 == r { v[$3]++; n += $5 } END { printf "%d programs judged; %d files equal, %d differ, %d refused%s", n, v["equal"], v["differs"], v["refused"], (v["read"] ? ", " v["read"] " to be read (a narrow spill of Go\047s compiler where it differs)" : "") (v["known"] ? ", " v["known"] " differ by a spill read before" : "") }' "$cw/rows.tsv")"
 done
 for r in $none; do echo "   FAIL $r: no program judged"; done
-say "$([ -s "$cw/differs.tsv" ] && echo "$(wc -l < "$cw/differs.tsv") runs differ" || echo "no run differs$(n=$(grep -c $'\tread\t' "$cw/rows.tsv"); [ "$n" = 0 ] || echo ", $n to be read")")"
+[ ! -s "$cw/toread.tsv" ] || sed 's/^/   to be read; once read, for spills-read.tsv: /' "$cw/toread.tsv"
+say "$([ -s "$cw/differs.tsv" ] && echo "$(wc -l < "$cw/differs.tsv") runs differ" || echo "no run differs")$([ ! -s "$cw/toread.tsv" ] || echo ", $(wc -l < "$cw/toread.tsv") to be read: $(cut -f1-3 "$cw/toread.tsv" | tr '\t' ' ' | sort | paste -sd, - | sed 's/,/, /g')")"
+# (nothing wrong but what is still to be read: 3, neither a pass nor a failure)
+[ -s "$cw/toread.tsv" ] && [ ! -s "$cw/differs.tsv" ] && [ -z "$none" ] && [ "$lost" = 0 ] && exit 3
 [ ! -s "$cw/differs.tsv" ] && [ -z "$none" ] && [ "$lost" = 0 ]
