@@ -33659,7 +33659,10 @@ system registers, a refusal or a trap by name, an address or a store outside the
 
 The words LLVM's decoder calls no instruction and this processor runs (the table above) are listed, not failed. QC (§47.12): of the 14
 saturating forms only UQSUB and UQXTN of 16-bit elements have rows; every other NEON record of them, scalar and vector (121 to 123 drawn
-in a batch), is "no row". UQSUB's and UQXTN's QC was compared from both values: set where a lane saturates, never cleared (1 before, 1
+in a batch), is "no row". A known gap of the table, for its next author: SQADD, UQADD, SQSUB, SQXTN, SQXTUN, SQDMULH, SQRDMULH,
+SQSHL, UQSHL, SQSHLU, SQRSHRN and UQRSHRN have no row at all, and UQSUB and UQXTN none but of 16-bit elements (UQSUB's v8i8,
+v16i8, v2i32, v4i32, v2i64 and scalar v1i8-v1i64; UQXTN's v8i8, v16i8, v2i32, v4i32 and scalar v1i8-v1i32). UQSUB's and
+UQXTN's QC was compared from both values: set where a lane saturates, never cleared (1 before, 1
 after in every case). `bin/core-kernel asm-words check` is the fixed seed, 400 lines, no rounds, and two controls on them, run side by
 side, which must be found: QC cleared where no lane saturates (`saturated`'s `or` dropped) and ADD's immediate made a subtraction; 16 s.
 The harness found one fault of ours: a load or store within its width of 2^63 threw Java's overflow (§44.3's runs now hold it).
