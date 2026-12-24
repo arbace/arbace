@@ -3065,7 +3065,7 @@
                     ;; in the checker, which leaves a static_assert that rests on it unjudged, and named)
                     (let [failed (when-not (some dependent? args) (atom false))
                           ty (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))
-                                       sema/*asker-fn* (when-not (sema/checking?) (if (= :fn (:tk t)) {:name (:name t)} {}))
+                                       sema/*asker-fn* (when-not (sema/checking?) (if (= :fn (:tk t)) {:name (:name t) :tid (:id t)} {}))
                                        sema/*decltype-failed* (or failed sema/*decltype-failed*)]
                                (sema/resolve-type s d))
                           left? (and failed (not @failed) (decltype-failed? ty))]
@@ -3817,6 +3817,39 @@
                 s (dissoc s :cq)]
             (upd-tmpl! (:id t) assoc :sig s)
             s))))
+
+(defn- sig-by-position
+  "cpp-friends-1224: a function type with each template parameter of its own known by its position alone ({:k :tparam :i}, its :tid
+  and :name dropped) and its top-level :cq dropped, so that two declarations of one template compare equal ([temp.over.link]/7)."
+  [ty]
+  (when (map? ty)
+    ((fn w [x] (cond (and (map? x) (= :tparam (:k x))) (select-keys x [:k :i :pack])
+                     ;; (a non-type or template template parameter named in the type, `int (&)[N]`, `W<T>`: by its position too)
+                     (and (map? x) (contains? x :tid) (contains? x :i)) (into {} (map (fn [[k v]] [k (w v)])) (dissoc x :tid :name))
+                     (and (map? x) (map? (:ttp x))) (into {} (map (fn [[k v]] [k (w v)])) (dissoc x :name))
+                     ;; (a32a's second reading: a decltype of the function's parameters, `decltype(t.x)` and `decltype(u.x)`, by :dt, whose
+                     ;; parameters are by position, not by :names, its text)
+                     (and (map? x) (= :tdep (:k x)) (some? (:dt x))) (into {} (map (fn [[k v]] [k (w v)])) (dissoc x :names))
+                     (map? x) (into {} (map (fn [[k v]] [k (w v)])) x)
+                     (vector? x) (mapv w x)
+                     (seq? x) (doall (map w x))
+                     :else x))
+     (dissoc ty :cq))))
+
+(defn friend-tmpl-type
+  "cpp-friends-1224: the function type a friend template declaration `fd` (a FunctionTemplateDecl node) of the class whose scope is
+  `cs` declares, resolved there with its own parameters standing for themselves -- a class template's specialization's arguments
+  in cs --, by position (sig-by-position); nil when it does not resolve."
+  [cs fd]
+  (try (let [ps (tparams fd)
+             ff (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner fd)))
+             s (bind-scope cs ps nil ::friend)]
+         (when (and ff (string? (get-in ff [:type :qualType])))
+           (sig-by-position (sema/resolve-type (sema/fn-type-scope s ff) (get-in ff [:type :qualType])))))
+       (catch arbace.lang.ExceptionInfo _ nil)))
+
+(defn tmpl-sig-by-position "cpp-friends-1224: sym-sig of the template `t` by position (sig-by-position), nil when it does not resolve." [t]
+  (try (sig-by-position (sym-sig t)) (catch arbace.lang.ExceptionInfo _ nil)))
 
 (defn- finish-deduction
   "The bindings as the template's argument list: the deduced bound of an array ({:bound}) typed by its parameter,
@@ -6704,7 +6737,7 @@
             _ (when-let [rc (:constraint t)]
                 ;; (n-cpp-concepts, the checker: a member template's, `this` its class's, sema's *constraint-this*)
                 (when-not (binding [sema/*constraint-doubt* d sema/*no-user* false sema/*cx-constraint-explain* (when (sema/checking?) ex)
-                                    sema/*asker-fn* (when-not (sema/checking?) {:name (:name t)})
+                                    sema/*asker-fn* (when-not (sema/checking?) {:name (:name t) :tid (:id t)})
                                     sema/*constraint-insts* (if (sema/checking?) (conj sema/*constraint-insts* [tid args]) sema/*constraint-insts*)
                                     sema/*constraint-this* (or sema/*constraint-this*
                                                                (when-let [c (and (sema/checking?) (:cls (:scope t)))] (abi/ptr {:k :class :id c})))]
@@ -6769,7 +6802,7 @@
                           ;; (cpp-sema-inst: the template's own parameters' names, decltype-of's hard errors)
                           sema/*cx-subst-own* (when (sema/checking?) (set (keep :name (:params t))))
                           sema/*cx-static-subst* (and (sema/checking?) (:cls (:scope t)) (map? (:pattern t)) (= "static" (:storageClass (:pattern t))))
-                          sema/*asker-fn* (when-not (or (sema/checking?) (dependent? args)) {:name (:name t)})
+                          sema/*asker-fn* (when-not (or (sema/checking?) (dependent? args)) {:name (:name t) :tid (:id t)})
                           sema/*decltype-failed* (or sig-failed sema/*decltype-failed*)]
                   (#'sema/declare-fn! ps (:pattern t)))
             _ (when-not fid (unsat "constraints"))
@@ -8836,6 +8869,23 @@
                                   (or (nil? dlk) (nil? ol) (every? (fn [[nm fs]] (or (not (contains? ol nm)) (= fs (get ol nm)))) dlk))))
                        (:id %))
                     named))
+          ;; (cpp-friends-1224, the code generator: [dcl.fct.default]/4, default arguments are added in a later declaration of a
+          ;; function that is no template alone: a namespace's function template already declared -- before, or by a friend
+          ;; declaration of a class, sema's :friend-fn-ids -- whose redeclaration gives a parameter a default argument is ill-formed,
+          ;; as g++ and clang++ say; it had been taken, the default argument the friend's)
+          _ (when (and (not (sema/checking?)) (not (sema/header-node? n)) (= :ns (:kind scope)) (not ctor?) (not conv?))
+              (let [dflt (fn [p] (vec (for [pv (kids p) :when (= "ParmVarDecl" (:kind pv))]
+                                        (boolean (first (remove #(str/ends-with? (str (:kind %)) "Attr") (kids pv)))))))
+                    mine (dflt pattern)
+                    added? (fn [theirs] (some true? (map #(and %1 (not %2)) mine (concat theirs (repeat false)))))
+                    sig (#'sema/friend-sig (mapv :name (tparams n)) qt)
+                    by-friend (and (some true? mine)
+                                   (some (fn [c] (some #(and (map? %) (= :tmpl (:k %)) (nil? (:def %)) (= (:ns %) (vec (:path scope))) (= (:sig %) sig))
+                                                       (get (:friend-fn-ids c) (:name n))))
+                                         (vals @abi/*classes*)))
+                    by-old (when-let [o (some-> old tmpl :pattern)] (and (not (identical? o pattern)) (added? (dflt o))))]
+                (when (or by-friend by-old)
+                  (fail :redecl "a default argument added to the function template '" (:name n) "' already declared ([dcl.fct.default]/4)"))))
           lam-sig? (or lam-sig? (and dlk (some #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                                      (:cx-dlookups (tmpl (:id %))) (not= (:id %) old))
                                                named)))
