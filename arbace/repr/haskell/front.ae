@@ -205,13 +205,15 @@
         dirs (if pool (vec (cons pool ifaces)) ifaces)
         rr (try (binding [rn/*ifdirs* (vec (cons local dirs)) rn/*main-fn* (or main-fn "main")]
                   (dissoc (rn/rename-file dump (str w "/tree") local) :tree))
-                (catch Throwable e [:rename (msg e)]))]
+                (catch Throwable e [:rename (msg e)]))
+        ;; the renamer's errors stop the module (managed-left-1224): a name not in scope, an ambiguous one (the renamer goes on with
+        ;; the first), an import without an interface, whose names are unknown (readMaybe of Text.Read had become the literal 0).
+        ;; Not a typed hole, _x: the elaborator reports it, or defers it (-fdefer-typed-holes)
+        errs (when (map? rr) (seq (remove #(re-find #"^not in scope: var _" %) (map str (:errors rr)))))]
     (cond
       (vector? rr) rr
-      ;; an import without an interface: what it brings into scope is not known (managed-left-1224: readMaybe of Text.Read was
-      ;; an unrenamed name, and the program ran with the literal 0 in its place)
-      (some #(str/starts-with? (str %) "no interface for ") (:errors rr))
-      [:rename (str/join " | " (filter #(str/starts-with? % "no interface for ") (map str (:errors rr))))]
+      ;; (a missing interface first: the names it would have brought follow from it)
+      errs [:rename (str/join " | " (take 3 (sort-by #(if (str/starts-with? % "no interface for ") 0 1) errs)))]
       :else
       ;; (hs-r5: the renamed tree held once, and only while it is elaborated: rename-file's result keeps it as :tree, which
       ;; nothing after reads, and the tree read again from its file is let go before the STG is made; ManyUbxSums' generated
