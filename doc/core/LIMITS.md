@@ -115,6 +115,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | `if constexpr` with a new-expression; a goto out of a scope with destructors; init-capture packs (`[...u = t]`); an object called through its conversion to a pointer to function; template arguments of a class that holds a union or a pointer to a function | refused by name | §51 | none | built |
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
 | bit-fields in an `ms_struct` class; `va_arg` of a class aligned over 16; a member of a partial specialization of a member template defined outside its class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
+| `requires { H(); }` of a class H with a member whose destructor is private | **unchecked**: true, g++'s false; access takes no implicit member away | §51 | none | asked (to tell) |
+| a static member function's pointer by a target type through an object expression, `int (*f)(int) = mk().s;` of an overloaded `s` | **unchecked**: `mk()` is not evaluated; of one `s` it is | §51 | none | asked (to tell) |
+| a defaulted `<=>` over an array member, or over a member with `<` and `==` alone | refused: "<=> of these operands" | §51 | none | asked (to tell) |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.

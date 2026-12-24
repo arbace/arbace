@@ -36246,13 +36246,16 @@ that a class defined after the variable counts as complete in it. `struct B; con
 asks `sizeof(T)` in a default template argument gives the answer of a complete B (1 for g++'s 2); the member is refused by name. To analyze
 each at its declaration changes the order of instantiation in every module.
 
-**Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
+**Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `requirements-answered-3.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
 function template of a friend function's name, or in a local class; too many initializers for `new T[n]{...}`, and its bound's conversion; a prvalue cast to
 an lvalue reference; `?:` of an object beside `0`; an explicit conversion function with a qualification conversion after it; `new auto(x)`; a string
 literal for a `char *`; `decltype((f))` of a function. A template-id's call takes no function that is no template. A member's `noexcept(e)` is judged
 when its class is finished, and a special member's or a destructor's own specification is derived ([except.spec]/7 to 11): before, a growing
 `std::vector` moved objects whose move may throw, where g++ copies. A compound requirement's `noexcept` asks the same, had been
-taken for true, and the destructors of an expression's temporaries count (`requirements-answered-2.cpp`). A defaulted `<=>` asks each subobject
+taken for true, and `throw`, `dynamic_cast` to a reference, `typeid(*p)` of a polymorphic class, `delete` and the destructors of an
+expression's temporaries count. A subobject's constructor counts without its default arguments, as in g++ and clang++, though [except.spec]/7.2 has
+them. Those destructors are accessible to who asks, or the requirement is false. The object expression before a static member or an enumerator is
+evaluated (`static-member-object.cpp`): `mk().s(1)` had never called `mk`. A defaulted `<=>` asks each subobject
 once (`spaceship-once.cpp`). A built-in relational operator goes before a rewritten `<=>`
 ([over.match.best.general]/2.8).
 
