@@ -139,6 +139,13 @@
     (when-not (contains? (:slots @*top*) skey)
       (swap! *top* (fn [t] (-> t (assoc-in [:slots skey] (count (:forms t))) (update :forms conj [::slot skey])))))))
 
+(defn- fn-align-addr!
+  "cpp-words-2-1224 (ab0c's review): the address of a function GNU's aligned(N) aligns, taken as a value: refused by name, the core's
+  run (ci) placing no function at N -- its address a multiple of N in g++'s program, not in ours -- where a call alone is right."
+  [fid]
+  (when-let [a (:fn-align (sema/fnd fid))]
+    (fail :attr "the address of '" (:name (sema/fnd fid)) "', a function GNU's aligned(" a ") aligns (the core's run places no function at it)")))
+
 (defn- declare! [^String nm ret ps & {:keys [va nounwind pattrs weak]}]
   (when-not (contains? (:declared @*top*) nm)
     (swap! *top* update :declared conj nm)
@@ -2062,7 +2069,7 @@
     :cast (cast! e)
     :decay (emit-lv (:e e))
     ;; (cpp-s14: a function glvalue's decay, a reference to function's value: the reference's own address)
-    :fnaddr (if (:fn e) (want-fn! (:fn e)) (emit-lv (:e e)))
+    :fnaddr (if (:fn e) (do (fn-align-addr! (:fn e)) (want-fn! (:fn e))) (emit-lv (:e e)))
     :addr (emit-lv (:e e))
     :this (or (when (identical? (first *this-val*) *f*) (second *this-val*)) (val! (list 'load 'ptr ['ptr (:this-slot @*f*)] :align 8)))
     :unop (let [v (emit-rv (:e e)) t (:ty e)]
@@ -2617,7 +2624,9 @@
         ;; EmitAutoVarInit stores the variable's evaluated value. One whose initializer reaches either is constant-initialized
         ;; whatever its class or array, or refused by name: the run-time branch would give another value)
         cx (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))
-        forced (and cx (reaches-consteval? init))]
+        ;; (ab0c's review: by the program's own functions alone, reaches-consteval?'s own-only; the library's two answers compute one
+        ;; value, `constexpr std::string_view s = "abc";` and std::sort's, which today's code keeps)
+        forced (and cx (reaches-consteval? init true))]
     ;; (cpp-rt-own4: a constructor's direct-initialization too, `year_month_day d{y, m, d}`, as clang's isConstantInitializer
     ;; evaluates a CXXConstructExpr)
     (when (or forced
@@ -2626,6 +2635,7 @@
                      (and (not (:union c)) (not (abi/dynamic? cid)) (not (vb-class? cid)) (not-any? :bits (:fields c))
                           (sema/trivial-copy? cid) (sema/trivial-dtor? cid) (pod-default? cid)))))
       (when-let [leaves (or (binding [*const-top* true sema/*ce-object-manifest* (boolean cx)] (const-leaves t init 0))
+                            ;; (not folded: refused, a function of the program's own answering otherwise at run time)
                             (when forced
                               (fail :constexpr "a constexpr local's initializer that reaches `if consteval` or __builtin_is_constant_evaluated() not folded (" (:name v) ")")))]
         (let [size (abi/size-of t)
@@ -3735,6 +3745,8 @@
                                  (when (or (nothrow-fn? f) (:always-inline f))
                                    [:attrs (vec (concat (when (:always-inline f) [:alwaysinline]) (when (nothrow-fn? f) [:nounwind])))])
                                  (when (:personality s) [:personality ['ptr (gsym "__gxx_personality_v0")]])
+                                 ;; (cpp-words-2-1224: GNU's aligned(N) on the function, sema's :fn-align)
+                                 (when-let [a (:fn-align f)] [:align a])
                                  [:body body])))
         ;; the complete object's constructor and destructor: aliases of the base ones for a strong definition
         ;; (queue 367: and for a weak_odr one, an explicit instantiation's, the alias weak_odr: clang's getCodegenToUse, Alias)
@@ -4131,7 +4143,7 @@
                                                                       ;; the lowering had refused as unknown globals)
                                                                       (or (global-addr-const (:id (:e e)) 0)
                                                                           (let [nm (abi/mangle-var v)] (declare-extern-var! v nm) (gsym nm))))))
-                                    :fnaddr (want-fn! (:fn e))
+                                    :fnaddr (do (fn-align-addr! (:fn e)) (want-fn! (:fn e)))
                                     :cast (case (:ck e)
                                             (:int :noop) (when-let [x (cv (:e e))] (if (number? x)
                                                                                      (let [bits (* 8 (abi/size-of tu))]
@@ -4312,8 +4324,11 @@
   "Review CT3 (cpp-concepts-table-1223): whether an initializer run at run time reaches `__builtin_is_constant_evaluated()`
   (sema's :int marked :ice) or `if consteval` (a statement with its constant evaluation's branch, ::ce-alt), in itself or in
   the bodies of the functions it calls, by their ids (:fn): a constexpr variable's answer there would be the run time's, not
-  the constant evaluation's [basic.start.static]/2 gives it."
-  [x]
+  the constant evaluation's [basic.start.static]/2 gives it. With `own-only` (cpp-words-2-1224), the bodies of the program's
+  own functions alone, a header's (the library's, whose two answers compute one value: char_traits' length, std::sort's
+  constant-evaluated path) not followed."
+  ([x] (reaches-consteval? x false))
+  ([x own-only]
   (let [seen (atom #{})]
     (letfn [(walk [x]
               (cond
@@ -4322,11 +4337,13 @@
                              (when-let [f (:fn x)]
                                (when (and (integer? f) (not (@seen f)))
                                  (swap! seen conj f)
-                                 (let [d (sema/fnd f)] (or (walk (:tbody d)) (walk (:tinits d))))))
+                                 (let [d (sema/fnd f)]
+                                   (when-not (and own-only (sema/header-node? (:node d)))
+                                     (or (walk (:tbody d)) (walk (:tinits d)))))))
                              (some walk (vals x)))
                 (or (vector? x) (seq? x) (set? x)) (some walk x)
                 :else false))]
-      (boolean (walk x)))))
+      (boolean (walk x))))))
 
 (defn- emit-globals!
   "Each defined namespace-scope variable: a constant initializer, or zero and a dynamic initialization in
@@ -4652,7 +4669,9 @@
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
   ([^String path ^String std args]
-  (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true]
+  (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true
+            ;; (cpp-words-2-1224, ab0c's review: a unit that names a section's bounds, the linker's __start_s and __stop_s)
+            sema/*section-bounds* (boolean (re-find #"\b__(?:start|stop)_\w" (slurp path :encoding "ISO-8859-1")))]
     (let [;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention (C's read refuses them by
           ;; name, arbace.repr.c.host/unmodelled-options, its rows for :cpp) are refused here too: the native parser would drop them, and the program's
           ;; IR be laid out by x86-64's psABI without a word (the auto route gives such a program to clang, whose IR carries them).

@@ -638,13 +638,16 @@
 (defn- rs-in?
   "cpp-words-2-1224: whether GNU's __restrict qualifies the parser's type `t` or a type it is made of (:of, :r; a function type's parameter below its top, its own top dropped, [dcl.fct]/5)."
   [t]
-  (boolean (and (map? t) (or (:rs t) (rs-below? t)))))
+  (boolean (and (map? t) (or (:rs t) (rs-below? t)
+                            ;; (a typedef's or an alias's name, its type)
+                            (and (= :n (:t t)) (map? (:ent t)) (rs-in? (:ty (:ent t))))))))
 
 (defn- rs-below?
   "cpp-words-2-1224: whether __restrict qualifies a type `t` is made of, below its top: `T *__restrict *`, a reference to a
   restrict pointer, a function type's parameter."
   [t]
-  (boolean (and (map? t) (or (rs-in? (:of t)) (rs-in? (:r t)) (some rs-below? (:ps t))))))
+  (boolean (and (map? t) (or (rs-in? (:of t)) (rs-in? (:r t)) (some rs-below? (:ps t))
+                            (and (= :n (:t t)) (map? (:ent t)) (rs-below? (:ty (:ent t))))))))
 
 (def ^:private mode-words
   ;; (cpp-words-2-1224: GNU's integer machine modes on x86-64 as clang's Sema::AddModeAttr reads them, sema's mode-bits: the
@@ -5764,7 +5767,6 @@
                 ;; (queue 365: round 54's [temp.variadic]/5 check of a parameter's type naming a pack removed: a parameter inside an
                 ;; expansion's pattern is valid, `fn<void(Ts)>...`, `void (*...fs)(Ts)`, a lambda's `(T x)` in a fold)
                 ty (moded p (build-type (cond-> base *vector-specs* (vectorized (:attrs ds))) d) (concat (:attrs ds) (:attrs d)) (:b ds)) ; (cpp-words-2-1224: moded)
-                _ (when (rs-below? ty) (gen-refuse! p (:b ds) "__restrict below the top of a parameter's type"))
                 qn (:name (last (name-chain d)))
                 nm (name-plain qn)
                 ni (if qn (long (:i (peek (:parts qn)))) (ix p))
@@ -8159,7 +8161,6 @@
                           base)
                   as (attr-nodes p)
                   ty (vectorized (build-type (with-cv base' (:c ds) (:v ds)) d) (concat (:attrs ds) (:attrs d) as))
-                  _ (when (rs-below? ty) (gen-refuse! p (:b ds) "__restrict below the top of a typedef's type")) ; (cpp-words-2-1224)
                   ;; (CP303 (a): the unknown GNU attributes as a variable's, CP294 (a))
                   ga (vec (concat (when (empty? out) (gattrs-in p (long (or (:gb ds) (:b ds))) (dec (long (:b d))))) (gattrs-in p (:b d) (last-ix p))))
                   n (node p "TypedefDecl" (:b ds) e0 (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)} :inner (vec (concat (:attrs ds) (:attrs d) as))}
@@ -8404,6 +8405,15 @@
               (when pre
                 (let [^java.util.HashMap m (sc/names-of (sc/decl-scope (scope p)))]
                   (when (identical? pre (.get m nm)) (.remove m nm))))
+              ;; (cpp-words-2-1224, ab0c's review: __restrict below the top of a parameter's type is a type of its own, which the code
+              ;; generator does not keep: refused by name only where it is told apart -- a function template's deduction, `k(T
+              ;; *__restrict *)` beside `k(T)`, and an overload set, `f(int *__restrict *)` beside `f(int **)` -- a declaration merely
+              ;; read, `void add(int n, double *__restrict *__restrict u)`, compiled as before)
+              (when (and nm (not (skim? p)) (main-tok? p (long (or (:b qn) ni))))
+                (let [rsp (some rs-below? (:types fs)) e (lookup (scope p) nm)
+                      other (and (map? e) (= :fn (:k e)) (not= (:qt e) fqt))]
+                  (cond (and rsp tmpl (pos? (long (:n tmpl)))) (gen-refuse! p (or (:b qn) ni) "__restrict below the top of a function template's parameter type")
+                        (and other (or rsp (:rsp e))) (gen-refuse! p (or (:b qn) ni) "__restrict below the top of a parameter's type in an overload set"))))
               (when (and nm (nil? (:args lp)) (not (:friend ds)) (not ctor) (not guide))
                 (declare! p (cond-> {:k :fn :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ptys (:types fs) :qt fqt}
                               ;; (cpp-read-tail5: a function template's parameters' kinds, for parse-template-args*' type/value rule)
@@ -8412,6 +8422,7 @@
                               (= "static" (:storage ds)) (assoc :static true)
                               nothrow (assoc :nothrow true)
                               noreturn (assoc :noreturn true)
+                              (some rs-below? (:types fs)) (assoc :rsp true)
                               true (assoc :fds [{:key fkey :sig fsig :tmpl (boolean tmpl) :nr (boolean (or stdnr (gnu "noreturn")))}])))
                 (when (and tmpl (= ctx :member)) (.add ^HashSet (stv p MTMPL) nm)))
               ;; (queue 601: a member operator function declared in its class's scope by its operator-function-id, so a
@@ -8460,9 +8471,6 @@
                   as1 (into as1 (attr-nodes p))
                   ;; (cpp-words-2-1224: GNU's mode attribute gives the declaration its integer type, moded)
                   ty (moded p ty (concat (:attrs ds) (:attrs d) as1) (:b ds))
-                  ;; (cpp-words-2-1224: `T *__restrict *`, a type of its own -- a template's deduction tells it from T **, as typeid's name --
-                  ;; which the code generator does not keep: by name)
-                  _ (when (rs-below? ty) (gen-refuse! p (:b ds) "__restrict below the top of a declaration's type"))
                   ;; (cpp-rt-own4: the class's complete scope looked up first for a member's initializer alone, [class.mem]/7; a
                   ;; block's declaration in a member function's body has it already below the function's parameters (fn-body),
                   ;; and first there it had hidden the block's own names: fast_float.h's bigint::shl_bits, `size_t shl = n;
@@ -9651,7 +9659,7 @@
                                 {:k :type :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :target e1 :scope (ent-scope e1)})
                         (not (and tmpl (pos? (long (:n tmpl))))) (assoc :ty ty)
                         (and tmpl (pos? (long (:n tmpl)))) (assoc :aty ty :atps (tparam-records p (:params tmpl)))))
-          (vec (concat (when (rs-in? ty) (gen-refuse! p b "__restrict in an alias declaration's type") nil) ; (cpp-words-2-1224)
+          (vec (concat
                        (when-let [n (:tag-node ds)] [n])
                        [(node p "TypeAliasDecl" b e {:name nm :loc (loc p ni) :type {:qualType (qt ty)} :inner (vec as)})]))))
       :else
