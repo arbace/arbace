@@ -92,6 +92,20 @@
 (defn- vector-number "A vector register's 128 bits, its halves two numbers: not negative, as the statements hold it." [^Random r]
   (.or (.shiftLeft (u64 (number r)) 64) (u64 (number r))))
 
+;; the saturating records' vectors in a directed state (mach-arm64-sat-1224, §47.12): every lane of a width at an edge, a pattern a
+;; 64-bit half repeats (0, all ones; the least and the greatest of 8-, 16-, 32- and 64-bit lanes; bytes of 1 and of 64, the register
+;; shifts' counts), the same pattern in every read vector cell of the first 12 states (two least lanes: the doubling's saturation), then shifted
+;; one a cell each 12 states;
+;; and CMEQv4i32, whose equal 32-bit lanes random halves never give: its corner unmet at 43745d0805 too (the step failing there since its
+;; row, 0fc226614f), met by the same lanes
+(def ^:private lane-edged #"^(SQADD|UQADD|SQSUB|UQSUB|SQXTN|SQXTUN|UQXTN|SQDMULH|SQRDMULH|SQSHLU|SQSHL|UQSHL|SQRSHRN|UQRSHRN|CMEQv4i32$)")
+(def ^:private lane-edges
+  [0 -1 (unchecked-long 0x8080808080808080) (unchecked-long 0x8000800080008000) (unchecked-long 0x8000000080000000) Long/MIN_VALUE
+   0x7f7f7f7f7f7f7f7f 0x7fff7fff7fff7fff 0x7fffffff7fffffff Long/MAX_VALUE 0x0101010101010101 0x4040404040404040])
+(defn- directed-vector
+  "The I-th read vector cell's 128 bits in the directed state G: both halves one of lane-edges."
+  [^long g ^long i]
+  (let [k (count lane-edges) h (u64 (nth lane-edges (mod (+ g (* i (quot g k))) k)))] (.or (.shiftLeft h 64) h)))
 (defn- class-of [ty]
   (let [t (d/table) o (get (:operands t) ty)]
     (cond (get (:regclasses t) ty) ty (#{:rc :regop} (:kind o)) (:rc o) :else nil)))
@@ -210,6 +224,8 @@
       "vecshiftL64" (ni 64) "vecshiftL32" (ni 32) "vecshiftL16" (ni 16) "vecshiftL8" (ni 8)
       ;; a right shift's amount, 1 to the lane's width (the decoder's own)
       "vecshiftR64" (inc (long (ni 64))) "vecshiftR32" (inc (long (ni 32))) "vecshiftR16" (inc (long (ni 16))) "vecshiftR8" (inc (long (ni 8)))
+      ;; a narrowing one's, 1 to the result's lane width, half its source's (vecshiftR16Narrow: 8-bit results)
+      "vecshiftR64Narrow" (inc (long (ni 32))) "vecshiftR32Narrow" (inc (long (ni 16))) "vecshiftR16Narrow" (inc (long (ni 8)))
       ;; the fixed-point conversions' fraction bits, 1 to the integer's width
       ("fixedpoint_recip_f32_i32" "fixedpoint_recip_f64_i32" "fixedpoint_f32_i32" "fixedpoint_f64_i32") (inc (long (ni 32)))
       ("fixedpoint_recip_f32_i64" "fixedpoint_recip_f64_i64" "fixedpoint_f32_i64" "fixedpoint_f64_i64") (inc (long (ni 64)))
@@ -296,12 +312,15 @@
         rs (if directed
              (let [named-as (fn [c] (some #(when (= c (cell-of t %)) (subs (str %) 0 1)) ops))]
                (reduce (fn [rs [i c]]
-                         (case (named-as c)
-                           "W" (assoc rs c (directed-number 32 g i))
-                           ("S" "D") (let [w (if (= "S" (named-as c)) 32 64)]
-                                       (assoc rs c (with-low (get rs c) w (directed-float w g i))))
-                           "Q" rs
-                           (assoc rs c (directed-number 64 g i))))
+                         (if (and (re-find lane-edged insn) (re-matches #"Q\d+" (str c)))
+                           ;; a lane-edged record's vector cell, whatever its operand names (B H S D Q): lanes at their edges
+                           (assoc rs c (directed-vector g i))
+                           (case (named-as c)
+                             "W" (assoc rs c (directed-number 32 g i))
+                             ("S" "D") (let [w (if (= "S" (named-as c)) 32 64)]
+                                         (assoc rs c (with-low (get rs c) w (directed-float w g i))))
+                             "Q" rs
+                             (assoc rs c (directed-number 64 g i)))))
                        rs (map-indexed vector (read-cells rs ss))))
              rs)
         ;; an edge turn's state (§47.6): each read S or D float the edge turn's, the other operands as drawn

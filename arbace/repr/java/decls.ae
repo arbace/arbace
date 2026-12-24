@@ -1755,7 +1755,8 @@
   (let [string? (or (= :string ka) (= :string kb))]
     (cond
       (and (= tag :PLUS) string?) [:string (str (const-string a) (const-string b))]
-      string? (case tag :EQ nil :NE nil nil)
+      ;; ConstFold's if_acmpeq and if_acmpne: two constant strings by their values (JLS 15.29)
+      string? (when (= ka kb) (case tag :EQ [:boolean (if (= va vb) 1 0)] :NE [:boolean (if (= va vb) 0 1)] nil))
       (and (= :boolean ka) (= :boolean kb))
       (let [x (not (zero? (long va))) y (not (zero? (long vb)))
             r (case tag (:AND :BITAND) (and x y) (:OR :BITOR) (or x y) :BITXOR (not= x y) :EQ (= x y) :NE (not= x y) nil)]
@@ -1892,10 +1893,34 @@
 (defn- class-class? [t] (and (= :class (:k t)) (= "java.lang.Class" (:flat (:c t)))))
 (defn- string-type? [t] (and (= :class (:k t)) (= "java.lang.String" (:flat (:c t)))))
 
+(def op-names
+  "The operators' tree tags and their text."
+  {:POS "+" :NEG "-" :NOT "!" :COMPL "~" :PREINC "++" :PREDEC "--" :POSTINC "++" :POSTDEC "--"
+   :OR "||" :AND "&&" :EQ "==" :NE "!=" :LT "<" :GT ">" :LE "<=" :GE ">=" :BITOR "|" :BITXOR "^"
+   :BITAND "&" :SL "<<" :SR ">>" :USR ">>>" :PLUS "+" :MINUS "-" :MUL "*" :DIV "/" :MOD "%"})
+
+(defn- expr-text
+  "Constant expression tree `t` as text, near the source's, for a message; a kind of tree no constant has as its tag."
+  [t]
+  (let [x #(expr-text (% t))]
+    (case (:tag t)
+      :LITERAL (let [[k v] (literal-const t)]
+                 (case k :string (pr-str v) :char (str "'" (char (int v)) "'") nil "null" (const-string [k v])))
+      :IDENT (str (:name t))
+      :SELECT (str (x :selected) "." (:name t))
+      :PARENS (str "(" (x :expr) ")")
+      :TYPECAST (str "(" (x :clazz) ") " (x :expr))
+      :CONDEXPR (str (x :cond) " ? " (x :truepart) " : " (x :falsepart))
+      (cond
+        (:lhs t) (str (x :lhs) " " (op-names (:tag t) (name (:tag t))) " " (x :rhs))
+        (:arg t) (str (op-names (:tag t) (name (:tag t))) (x :arg))
+        :else (name (or (:tag t) :none))))))
+
 (defn annotation-value
   "Annotate.attributeAnnotationValue: annotation element value tree `t` against the element type
   `et` in `env`: {:const [k v] :type et}, {:class t}, {:enum c :name n}, {:array et :values [...]},
-  {:compound ...}, or {:error true}."
+  {:compound ...}, or {:error true}. An expression whose constant value const-value does not know is
+  declined: javac takes constants alone here, so it is const-value's gap or an error of the program's."
   [env et t]
   (cond
     (nil? et) {:error true}
@@ -1908,7 +1933,7 @@
     (let [c (const-value env t)
           tk (if (keyword? et) et :string)]
       (cond
-        (nil? c) {:error true}
+        (nil? c) (decline! (str "an annotation's value: no constant is known for " (expr-text t)))
         (= tk :string) (if (= :string (first c)) {:const [:string (second c)] :type et} {:error true})
         (= tk :boolean) (if (= :boolean (first c)) {:const c :type et} {:error true})
         (num-rank (first c)) {:const [tk (as-kind (first c) (second c) tk)] :type et}
