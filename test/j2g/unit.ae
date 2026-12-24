@@ -299,6 +299,27 @@
     (check "bridge members: another synthetic method is no member"
            (= [] (of "q/Sb" "lambda$x$0")) (pr-str (of "q/Sb" "lambda$x$0")))))
 
+(defn test-generics-hand-written
+  "java-bridges-1224: the world's generic signatures (generics.edn), which the analysis of the Go build reads instead of
+  getGenericInterfaces, hold a hand-written extendable class whose supertype alone is generic: Date's Comparable<Date>, from
+  which `class DateSub extends Date { compareTo(Date) }` has its bridge compareTo(Object). Without it DateSub had none."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/dyniface" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        mw {:T (set (keys @(:compile-set world))) :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        g (w/with-world world
+            (binding [m/*w* (assoc mw :subclass-index (m/make-subclass-index mw)) env/*declared* (:classes e) edge/*edge* e]
+              (try (read-string (dyncf/generics-text [])) (catch Throwable t {:threw (str t)}))))
+        date (get g "java/util/Date")]
+    (check "generics: hand-written Date's Comparable<Date>, its own type parameters none"
+           (and (= [] (:tparams date)) (= ["java/util/Date"] (for [s (:supers date) a (:args s)] (:name a))))
+           (pr-str (or (:threw g) date)))
+    (check "generics: control: a hand-written class with neither (ReentrantLock) is not there"
+           (and (seq g) (not (:threw g)) (nil? (get g "java/util/concurrent/locks/ReentrantLock"))) (pr-str (or (:threw g) (get g "java/util/concurrent/locks/ReentrantLock"))))))
+
 (defn test-ctor-signatures
   "java-probes-1224 (p5k.Kinds on java 26): a constructor's Signature (G C) where javac's type differs from the erasure Lower
   gives it (jdk26u's ClassWriter.writeMemberAttrs: Lower prepends an enum's name and ordinal and appends a local or
@@ -4755,6 +4776,7 @@
   (test-throws)
   (test-ctor-signatures)
   (test-bridge-members)
+  (test-generics-hand-written)
   (test-mxbean-signatures)
   (test-annotation-gaps)
   (test-type-annotations)
