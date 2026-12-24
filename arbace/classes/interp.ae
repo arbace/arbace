@@ -1121,6 +1121,54 @@
         rm (when (and c (pos? i)) (find-method c (subs key 0 i) (subs key i)))]
     (boolean (and rm (not (java.lang.reflect.Modifier/isAbstract (.getModifiers rm)))))))
 
+(declare finish! receiver-ctx slot! nodes konst)
+
+(defn- throwing
+  "A method of k like m (its key, parameters and return) that throws an error of class c with message msg, for calls alone (flag bit 30,
+  no JVM's: no entry of reflection's table, dispatch-only)."
+  [^arbace.lang.Compiler$CF$Klass k ^arbace.lang.Compiler$CF$Meth m ^Class c msg]
+  (let [mt (arbace.lang.Compiler$CF$Meth. k (.-name m) (.-desc m) (int 0x40000001))]
+    (set! (.-ret mt) (.-ret m))
+    (set! (.-ptypes mt) (.-ptypes m))
+    (set! (.-builder mt)
+          (fn [mt] (let [[ps r] (t/parse-method-desc (.-desc m)) ctx (receiver-ctx (.-iname k) r) slots (vec (for [p ps] (slot! ctx p)))]
+                     (set! (.-pslots mt) (int-array slots))
+                     (finish! ctx mt (arbace.lang.Compiler$CF$Throw. (arbace.lang.Compiler$CF$NewR. (.getConstructor c (into-array Class [String]))
+                                                                            (nodes [(konst "Ljava/lang/String;" msg)]) (char-array [\L])))))))
+    mt))
+
+(defn- iface-methods
+  "The methods of key that x and its supertypes' interfaces declare, neither static nor private, in HotSpot's order: the interface, its
+  superclass's, its interfaces'. Interfaces of the world are not weighed."
+  [^arbace.lang.Compiler$CF$Klass x ^String key acc]
+  (let [m (when (.-iface x) (.declared x key))
+        acc (if (and m (not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))) (not (some #(identical? m %) acc))) (conj acc m) acc)
+        acc (if-let [sk (.-sup x)] (iface-methods sk key acc) acc)]
+    (reduce (fn [acc i] (iface-methods i key acc)) acc (.-ifaces x))))
+
+(defn- select-default
+  "Class or interface k's method of key among its superinterfaces' (JVMS 5.4.6 step 2, b): of the maximally specific ones, abstract ones
+  among them, the one that is not abstract; none, an abstract one, or in a concrete class a method that throws the
+  AbstractMethodError; of several a method that throws
+  IncompatibleClassChangeError, HotSpot's text (classfile/defaultMethods.cpp). arbace.lang.Bytecode's defaultMethod for a class file's class,
+  arbace.j2g.model's impl-of for a compiled one, jrt's SelectDefault for one made at run time over the world's interfaces."
+  [^arbace.lang.Compiler$CF$Klass k key]
+  (let [ms (iface-methods k key [])
+        top (remove (fn [^arbace.lang.Compiler$CF$Meth m]
+                      (some (fn [^arbace.lang.Compiler$CF$Meth o] (and (not (identical? (.-k o) (.-k m))) (.isSubclassOf (.-k o) (.-k m)))) ms))
+                    ms)
+        concrete (remove (fn [^arbace.lang.Compiler$CF$Meth m] (has? (.-flags m) ACC_ABSTRACT)) top)]
+    (cond (next concrete)
+          (throwing k (first top) IncompatibleClassChangeError
+                    (str "Conflicting default methods:" (apply str (map (fn [^arbace.lang.Compiler$CF$Meth m] (str " " (.-iname (.-k m)) "." (.-name m))) ms))))
+          (seq concrete) (first concrete)
+          ;; a concrete class's: hidden defaults, the JVM's own method of the class (an interface or an abstract class keeps the declaration)
+          (and (some (fn [^arbace.lang.Compiler$CF$Meth m] (not (has? (.-flags m) ACC_ABSTRACT))) ms)
+               (not (.-iface k)) (not (has? (.-flags k) ACC_ABSTRACT)))
+          (let [^arbace.lang.Compiler$CF$Meth m (first top)]
+            (throwing k m AbstractMethodError (str "Method " (.-iname k) "." (.key m) " is abstract")))
+          :else (first top))))
+
 (defn- vtable!
   "The virtual methods of k: its superclass's, its interfaces' defaults (when nothing else
   gives them), then its own non-static, non-private methods. An interface's abstract method
@@ -1129,13 +1177,19 @@
   redeclares Object's hashCode, t06256): a call reaches the world's method by reflection."
   [^arbace.lang.Compiler$CF$Klass k]
   (let [vt (.-vtable k)
-        wc (when-not (.-iface k) (or (.worldSuper k) Object))]
+        wc (when-not (.-iface k) (or (.worldSuper k) Object))
+        ;; the keys several interfaces give a method of, one of them a default or an earlier conflict: weighed together (select-default)
+        again (java.util.LinkedHashSet.)
+        weigh? (fn [^arbace.lang.Compiler$CF$Meth m] (or (not (has? (.-flags m) ACC_ABSTRACT)) (has? (.-flags m) 0x40000000)))]
     (when-let [sk (.-sup k)] (.putAll vt (.-vtable sk)))
     (doseq [^arbace.lang.Compiler$CF$Klass i (.-ifaces k)
             [key ^arbace.lang.Compiler$CF$Meth m] (.-vtable i)]
       (let [^arbace.lang.Compiler$CF$Meth old (.get vt key)]
+        (when (and old (not (identical? old m)) (or (.-iface (.-k old)) (has? (.-flags old) 0x40000000)) (or (weigh? old) (weigh? m)))
+          (.add again key))
         (when (and (or (nil? old)
-                       (has? (.-flags old) ACC_ABSTRACT)
+                       ;; (an interface's: a class's own abstract method hides the interfaces', JVMS 5.4.6 step 2, a)
+                       (and (.-iface (.-k old)) (has? (.-flags old) ACC_ABSTRACT))
                        ;; an interface's default inherited through the superclass that a more
                        ;; specific interface of this class overrides (JLS 8.4.8, 9.4.1.3: B extends A
                        ;; implements I2, A implements I1, I2 extends I1: I2.m; JC4b)
@@ -1144,9 +1198,14 @@
                             (.isSubclassOf (.-k m) (.-k old))))
                    (not (and (nil? old) (has? (.-flags m) ACC_ABSTRACT) (world-implements? wc key))))
           (.put vt key m))))
+    (doseq [key again] (.put vt key (select-default k key)))
     (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (.-methods k)]
       (when-not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))
-        (.put vt key m)))))
+        (.put vt key m)))
+    ;; what a concrete class leaves to an interface's declaration without a body, perhaps over a default of the interface's own
+    (when-not (or (.-iface k) (has? (.-flags k) ACC_ABSTRACT))
+      (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (vec vt) :when (and (.-iface (.-k m)) (has? (.-flags m) ACC_ABSTRACT))]
+        (.put vt key (select-default k key))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; method bodies
@@ -1404,6 +1463,15 @@
                                                     (arbace.lang.Compiler$CF$Local. \L (int (:self ctx))))
                                                   body)
                             body)))
+
+        ;; a call that selects a method without a body (an interface's or a class's, which a concrete class does not implement)
+        (has? (:flags m) ACC_ABSTRACT)
+        (let [ctx (receiver-ctx n (:ret m))
+              slots (vec (for [p (first (t/parse-method-desc (:desc m)))] (slot! ctx p)))]
+          (set! (.-pslots mt) (int-array slots))
+          (finish! ctx mt (arbace.lang.Compiler$CF$Throw. (arbace.lang.Compiler$CF$NewR. (.getConstructor AbstractMethodError (into-array Class [String]))
+                                                                 (nodes [(konst "Ljava/lang/String;" (str (str/replace n "/" ".") "." (:name m) (:desc m)))])
+                                                                 (char-array [\L])))))
 
         :else
         (fail (str "Method " (:name m) (:desc m) " of " n " has no body"))))))

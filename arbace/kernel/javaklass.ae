@@ -287,43 +287,57 @@
   ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key]
   (loop [c k] (when c (or (.get (.-methods c) key) (recur (.-sup c))))))
 
-;; JVMS 5.4.6 (A10's review, a MEDIUM): a class whose maximally-specific superinterface methods of a key hold more than one
-;; default, none of its own or a superclass's, has no method to select: IncompatibleClassChangeError at the call (classes
-;; compiled apart; javac refuses such a class). {Klass {KEY MESSAGE}}, the keys of all in conflict-keys.
+;; JVMS 5.4.6 (A10's review, a MEDIUM; clj-jvm-match-1224: arbace.classes.interp's select-default is the same rule): what a call of
+;; a key selects in a class that has none of its own or a superclass's: of its superinterfaces' declarations the maximally specific
+;; ones, abstract ones among them; one with a body, or an error (classes compiled apart; javac refuses such a class): two,
+;; IncompatibleClassChangeError; none, though a less specific one has a body, AbstractMethodError with the JVM's own text.
+;; {Klass {KEY [conflict? MESSAGE]}}, the keys of all in conflict-keys.
 (def ^:private conflicts (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
 (def ^:private conflict-keys (volatile! #{}))
 
+(defn- declarations
+  "The declarations of key by x and its supertypes' interfaces, neither static nor private, in HotSpot's order
+  (classfile/defaultMethods.cpp): the interface, its superclass's, its interfaces', each once."
+  [^Compiler$CF$Klass x ^String key acc]
+  (let [^Compiler$CF$Meth m (when (.-iface x) (.get (.-methods x) key))
+        acc (if (and m (not (has? (.-flags m) (bit-or STATIC PRIVATE))) (not-any? #(identical? m %) acc)) (conj acc m) acc)
+        acc (if-let [sk (.-sup x)] (declarations sk key acc) acc)]
+    (reduce (fn [acc i] (declarations i key acc)) acc (.-ifaces x))))
+
 (defn- conflicts!
-  "k's keys whose table's entry is an interface's default with another maximally specific one beside it (conflicts)."
+  "k's table's entries that are interfaces' weighed by JVMS 5.4.6, and the keys whose call is an error (conflicts)."
   [^Compiler$CF$Klass k]
   (let [vt (.-vtable k)
-        srcs (cons (.-sup k) (seq (.-ifaces k)))
+        srcs (remove nil? (cons (.-sup k) (seq (.-ifaces k))))
         inherited (when-let [sk (.-sup k)] (.get conflicts sk))
-        t (into {} (for [[key ^Compiler$CF$Meth m] vt
-                         :when (and (.-iface (.-k m)) (not (has? (.-flags m) ABSTRACT)))
-                         :let [cs (distinct (keep (fn [^Compiler$CF$Klass src]
-                                                    (when src
-                                                      (let [^Compiler$CF$Meth x (.get (.-vtable src) key)]
-                                                        (when (and x (.-iface (.-k x)) (not (has? (.-flags x) ABSTRACT))) x))))
-                                                  srcs))
-                               ms (remove (fn [^Compiler$CF$Meth x]
-                                            (some (fn [^Compiler$CF$Meth y] (and (not (identical? (.-k x) (.-k y))) (.isSubclassOf (.-k y) (.-k x)))) cs))
-                                          cs)
-                               ks (distinct (map (fn [^Compiler$CF$Meth x] (.-name (.-k x))) ms))]
-                         :when (or (> (count ks) 1) (contains? inherited key))]
-                     [key (or (get inherited key)
-                              (str "Conflicting default methods: " (str/join " " (map #(str % "." (subs key 0 (.indexOf ^String key "("))) ks))))]))]
+        class? (not (or (.-iface k) (has? (.-flags k) ABSTRACT)))
+        t (into {} (for [[key ^Compiler$CF$Meth m] (vec vt)
+                         :when (and (.-iface (.-k m)) (not (ctl? "conflicts"))
+                                    (or (contains? inherited key) (and class? (has? (.-flags m) ABSTRACT))
+                                        (> (count (distinct (keep (fn [^Compiler$CF$Klass src] (.get (.-vtable src) key)) srcs))) 1)))
+                         :let [ms (declarations k key [])
+                               top (remove (fn [^Compiler$CF$Meth x]
+                                             (some (fn [^Compiler$CF$Meth y] (and (not (identical? (.-k x) (.-k y))) (.isSubclassOf (.-k y) (.-k x)))) ms))
+                                           ms)
+                               body? (fn [^Compiler$CF$Meth x] (not (has? (.-flags x) ABSTRACT)))
+                               bodies (filter body? top)
+                               _ (when-not (next bodies) (when-let [x (or (first bodies) (first top))] (.put vt key x)))]
+                         :when (or (next bodies) (and class? (empty? bodies) (some body? ms)))]
+                     [key (if (next bodies)
+                            [true (str "Conflicting default methods:"
+                                       (str/join (map (fn [^Compiler$CF$Meth x] (str " " (str/replace (.-name (.-k x)) "." "/") "." (.-name x))) ms)))]
+                            [false (str "Method " (str/replace (.-name k) "." "/") "." key " is abstract")])]))]
     (when (seq t)
       (.put conflicts k t)
       (vswap! conflict-keys into (keys t)))))
 
 (defn select
   "Crop class k's method of key for a call resolved to r: JVMS 5.4.5's selection (selects) where k has one for r, else k's
-  table's (vtable); IncompatibleClassChangeError where k's defaults of key conflict (conflicts)."
+  table's (vtable); the error of a key that selects none (conflicts)."
   ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key r]
   (when (contains? @conflict-keys key)
-    (when-let [msg (some-> ^java.util.Map (.get conflicts k) (get key))]
-      (throw (IncompatibleClassChangeError. ^String msg))))
+    (when-let [[conflict ^String msg] (some-> ^java.util.Map (.get conflicts k) (get key))]
+      (throw (if conflict (IncompatibleClassChangeError. msg) (AbstractMethodError. msg)))))
   (or (when (and r (contains? @split-keys key))
         (some-> ^java.util.Map (.get selects k) (get key) (get r)))
       (.virtual k key)))
@@ -340,7 +354,8 @@
             [key ^Compiler$CF$Meth m] (.-vtable i)]
       (let [^Compiler$CF$Meth old (.get vt key) abs (has? (.-flags m) ABSTRACT)]
         (when (if old
-                (or (has? (.-flags old) ABSTRACT)
+                ;; (an interface's abstract one; a class's own hides the interfaces', JVMS 5.4.6 step 2, a)
+                (or (and (.-iface (.-k old)) (has? (.-flags old) ABSTRACT))
                     (and (.-iface (.-k old)) (not abs) (not (identical? (.-k old) (.-k m))) (.isSubclassOf (.-k m) (.-k old))))
                 (not (and abs (world-method? cx wc key))))
           (.put vt key m))))

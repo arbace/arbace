@@ -12,6 +12,7 @@
   The evaluator reaches it through the natives of Compiler$Dyn (arbace/lang/Compiler.ae):
   defineClass, setMethod, newInstance, getField, setField."
   (:require [arbace.string :as str]
+            [arbace.classes.env :as env]
             [arbace.classes.types :as t]
             [arbace.classes.analyze :as a]
             [arbace.j2g.model :as m]
@@ -153,6 +154,23 @@
                 [j (m/class-sym *pkg* (:owner impl) (str "_" (nm/method-base (first k) (second k))))])]
     (sort-by (fn [[j]] (- (count (m/all-supertypes j)))) cands)))
 
+(defn- selection
+  "Method k's declarers among ifaces, [defaults abstracts] ([owner fn-sym] and owner), when the receiver's class alone cannot be asked for
+  the most specific default it implements (defaults-for's order): an interface declares k again without a body over one's default
+  (ListIterator.remove over Iterator's), or unrelated ones have defaults (List.spliterator, Set.spliterator); nil for every other k."
+  [ifaces [name desc :as k]]
+  (let [ds (for [j ifaces
+                 :let [mm (m/find-vmethod j name desc)]
+                 :when (and mm (not (m/static? mm)) (not (m/private? mm)))]
+             [j (m/abstract-m? mm)])
+        fsym (fn [j] (m/class-sym *pkg* j (str "_" (nm/method-base name desc))))
+        ;; (a default of a jrt interface without its Go function is none, as impl-of's)
+        defaults (vec (for [[j abstract] ds :when (and (not abstract) (= j (:owner (m/impl-of j k))))] j))
+        abstracts (vec (for [[j abstract] ds :when abstract] j))]
+    (when (or (some (fn [d] (some #(env/subclass? % d) abstracts)) defaults)
+              (some (fn [d] (some #(not (or (env/subclass? d %) (env/subclass? % d))) defaults)) defaults))
+      [(mapv (fn [j] [j (fsym j)]) defaults) abstracts])))
+
 (defn- box-arg
   "A parameter of Go type for desc d as a Java object."
   [p d]
@@ -222,14 +240,21 @@
 (defn- iface-fallback
   "What a method of the interfaces does when its slot is unset (or its fn answers SUPER): the
   interface's default method, else AbstractMethodError. On a dynCore (core?) the default method
-  takes the object around it (Self) as the interface."
+  takes the object around it (Self) as the interface. A method of which several of the class's interfaces may have a say
+  (selection) is chosen by the JVM's rule, jrt's SelectDefault."
   ([ifaces k pn r] (iface-fallback ifaces k pn r false))
   ([ifaces [name desc :as k] pn r core?]
    (concat
-     (for [[j fsym] (defaults-for ifaces k)
-           :let [this (if core? (list 'assert (m/class-sym *pkg* j) '(.-Self t)) 't)]]
-       (list 'when (list '.DynImplements 't (m/class-sym *pkg* j "_class"))
-             (if (= "V" r) (list 'do (apply list fsym this pn) '(return)) (list 'return (apply list fsym this pn)))))
+     (let [this (fn [j] (if core? (list 'assert (m/class-sym *pkg* j) '(.-Self t)) 't))
+           ret (fn [j fsym] (if (= "V" r) (list 'do (apply list fsym (this j) pn) '(return)) (list 'return (apply list fsym (this j) pn))))]
+       (if-let [[defaults abstracts] (selection ifaces k)]
+         [(list 'let ['sel (list 'jrt/SelectDefault 't (list '.-Cls (list '.DynClassOf 't)) name desc (count defaults)
+                                 (apply list 'lit '(slice (* jrt/Class))
+                                        (for [j (concat (map first defaults) abstracts)] (m/class-sym *pkg* j "_class"))))]
+                (apply list 'do
+                       (map-indexed (fn [i [j fsym]] (list 'when (list '== 'sel i) (ret j fsym))) defaults)))]
+         (for [[j fsym] (defaults-for ifaces k)]
+           (list 'when (list '.DynImplements 't (m/class-sym *pkg* j "_class")) (ret j fsym)))))
      [(list 'panic (list 'dynAbstract 't (abstract-text (or *text-ifaces* ifaces) k)))])))
 
 (defn- method-form

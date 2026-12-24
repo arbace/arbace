@@ -723,7 +723,7 @@
     (and (mdesc-in-world? (:desc m)) (hw-method-exists? n m))
     (member-mdesc? n (:desc m))))
 
-(declare go-mname find-vmethod)
+(declare go-mname find-vmethod superclass-chain iface-declarers)
 
 (defn declared-vmethods
   "The virtual methods n declares that exist in Go, by [name desc]."
@@ -770,24 +770,54 @@
   interface or an abstract class) called on an object of class n, which does not implement it."
   [n owner [name desc]]
   (let [[ps r] (t/parse-method-desc desc)]
+    (if (and (not-any? #(when-not (interface? %) (find-vmethod % name desc)) (superclass-chain n))
+             (some (fn [[_ abstract]] (not abstract)) (iface-declarers n name desc)))
+      ;; an interface's default that a more specific one hides: the JVM's own method of the class (classfile/defaultMethods.cpp)
+      (str "Method " n "." name desc " is abstract")
     (str "Receiver class " (str/replace n "/" ".") " does not define or inherit an implementation of the resolved method "
          "'abstract " (java-type-name r) " " name "(" (str/join ", " (map java-type-name ps)) ")'"
-         (when owner (str " of " (if (interface? owner) "interface " "abstract class ") (str/replace owner "/" "."))) ".")))
+         (when owner (str " of " (if (interface? owner) "interface " "abstract class ") (str/replace owner "/" "."))) "."))))
 
 (door/defask superclass-chain [n]
   (take-while some? (iterate #(:super (info %)) n)))
 
 (defn- impl-facts [x] (when x (update x :method member-facts)))
 
+(door/defask iface-declarers
+  "The interfaces of class or interface n that declare method [name desc], neither static nor private, in HotSpot's order (n when it is
+  one, its superclass's, its interfaces', each once: classfile/defaultMethods.cpp's walk), as [interface abstract?]."
+  [n name desc]
+  (let [seen (volatile! #{})]
+    (letfn [(walk [acc c]
+              (if (or (nil? c) (@seen c) (not (in-world? c)))
+                acc
+                (let [_ (vswap! seen conj c)
+                      m (when (interface? c) (find-vmethod c name desc))
+                      acc (if (and m (not (static? m)) (not (private? m))) (conj acc [c (abstract-m? m)]) acc)
+                      i (info c)]
+                  (reduce walk (walk acc (:super i)) (:interfaces i)))))]
+      (walk [] n))))
+
+(defn conflict-text
+  "HotSpot's text of the IncompatibleClassChangeError of a method name of which owners, interfaces, declare unrelated defaults."
+  [name owners]
+  (str "Conflicting default methods:" (str/join (map #(str " " % "." name) owners))))
+
 (door/defask ^{:shape impl-facts} impl-of
   "The implementation of virtual method k = [name desc] for class n: {:kind :class :owner c
   :method m} for a method with a body in n or a superclass (a jrt class's: :jrt-impl when jrt
   has Impl_, :promoted when the method itself is on its struct), {:kind :default :owner j
-  :method m} for an interface's default method, or nil (abstract). k's name is a dispatch key's,
+  :method m} for an interface's default method, {:kind :conflict :owners [j ...]} for unrelated defaults of
+  several (IncompatibleClassChangeError), or nil (abstract): the JVM's selection (JVMS 5.4.6): a class's method, an abstract
+  one too, hides the interfaces'; of these the maximally specific ones are weighed, abstract ones among them
+  (ListIterator.remove hides Iterator's default). k's name is a dispatch key's,
   go-mname's (JCS122: a renamed package-private family's name matches its own declarations alone)."
   [n [name desc :as k]]
-  (or (some (fn [c]
+  (let [found
+      (some (fn [c]
               (if-let [m (and (not (interface? c)) (find-vmethod c name desc))]
+                (if (and (abstract-m? m) (not (hand-written? c)))
+                  :abstract
                 (when (and (not (static? m)) (not (abstract-m? m))
                            (or (not (private? m)) (= c n)))
                   (cond
@@ -798,7 +828,7 @@
                       (cond (contains? ms (nm/impl-name base)) {:kind :jrt-impl :owner c :method m}
                             (contains? ms base) {:kind :promoted :owner c :method m}
                             :else nil))
-                    :else {:kind :class :owner c :method m}))
+                    :else {:kind :class :owner c :method m})))
                 ;; java-dyn-1211: a method of jrt's hand-written class that its manifest does not declare but its Go struct
                 ;; has, j2g's support code's (ForkJoinPool's shutdownNow and its ExecutorService twins, out/fjp-support-forms,
                 ;; which main.ae's scan lists): the class's implementation, so that a subclass's super call (dyn's
@@ -810,17 +840,25 @@
                     (cond (contains? ms (nm/impl-name base)) {:kind :jrt-impl :owner c :method m}
                           (contains? ms base) {:kind :promoted :owner c :method m}
                           :else nil)))))
-            (superclass-chain n))
-      ;; default methods: the maximally specific one (JVMS 5.4.3.3)
+            (superclass-chain n))]
+    (cond
+      (= found :abstract) nil
+      found found
+      :else
+      ;; the maximally specific interface methods (JVMS 5.4.3.3), one of them with a body
       (let [cands (for [c (all-supertypes n)
                         :when (interface? c)
                         :let [m (find-vmethod c name desc)]
-                        :when (and m (not (abstract-m? m)) (not (static? m)) (not (private? m)))
-                        :when (or (not (hand-written? c))
+                        :when (and m (not (static? m)) (not (private? m)))
+                        ;; a default of a jrt interface without its Go function is none
+                        :when (or (abstract-m? m) (not (hand-written? c))
                                   (contains? (:funcs (:jrt *w*)) (str (go-name c) "_" (nm/method-base name desc))))]
                     {:kind :default :owner c :method m})
-            cands (remove (fn [x] (some #(and (not= (:owner %) (:owner x)) (env/subclass? (:owner %) (:owner x))) cands)) cands)]
-        (first cands))))
+            top (remove (fn [x] (some #(and (not= (:owner %) (:owner x)) (env/subclass? (:owner %) (:owner x))) cands)) cands)
+            top (remove #(abstract-m? (:method %)) top)]
+        (if (next top)
+          {:kind :conflict :owners (mapv first (iface-declarers n name desc))}
+          (first top))))))
 
 (door/defask serialization?
   "JCS167: is Java serialization in the world (java.io.ObjectStreamClass has Java forms)? Then the
