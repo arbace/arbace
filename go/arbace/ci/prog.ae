@@ -153,6 +153,7 @@
 
 
 (go/type Prog "Prog is a C program: its memory, its system calls, its functions by index, the natives by name.\n" (struct
+    ^{:tag int :doc "framedFns is how many functions (framed) says the whole program has.\n"} framedFns
     ^{:line 131 :tag (* crt/Mem)} M
     ^{:line 132 :tag (* crt/Sys)} Sys
     ^{:line 133 :tag (slice (* Func))} Funcs
@@ -250,10 +251,7 @@
       (set! f (addr (lit Func :ID id :Name name)))
       (aset (.-Funcs p) id f)
       (when (!= name "")
-        (aset (.-ByName p) name f))
-      ;; a machine program's: its handlers only note the signal (crt's Sys.Framed; mach-signals-1223)
-      (when (== name "mach$signal")
-        (set! (.-Framed (.-Sys p)) true)))
+        (aset (.-ByName p) name f)))
 
 
     ^{:line 167} f))
@@ -501,7 +499,24 @@
 
 
 
+(go/method unframed "unframed is why a program is refused as a machine program's, or empty: one lowered before its command (framed) was\n(the signals' rules would be C's, silently), and one linked with functions of others, whose handlers would run by the\nmachine program's rules.\n" ^string [^{:tag (* Prog)} p]
+  (when (not (.-Framed (.-Sys p)))
+    (when (and (!= (aget (.-ByName p) "mach$signal") nil) (!= (aget (.-ByName p) "mach$deliver") nil))
+      (return "refused: a machine program's signal handler (mach$signal, mach$deliver) with no (framed), made before mach 7: lower it again"))
+    (return ""))
+  (let [n 0]
+    (range [_ f (.-Funcs p)]
+      (when (!= f nil)
+        (inc! n)))
+    (when (!= n (.-framedFns p))
+      (return (fmt/Sprintf "refused: (framed) says the whole program has %d functions, and it has %d: a machine program is linked with no other" (.-framedFns p) n))))
+  (return ""))
+
+
+
 ^{:go/end 371} (go/method RunMain "RunMain runs the program with the command line argv: through musl's __libc_start_main (start)\nwhen given, which initializes the libc and calls exit(main(argc, argv, envp)), else main\ndirectly. The initial stack holds argv's strings and pointers, the environment Env (empty unless set) and the\nauxiliary vector (AT_PAGESZ, AT_RANDOM), as Linux's.\n" [^{:tag (* Prog)} p ^{:tag (* Func)} start ^{:tag (* Func)} main ^{:tag (slice string)} argv] :results [int error]
+  (when [why (.unframed p)] (!= why "")
+    (return 70 (fmt/Errorf "%s" why)))
   (let [m (.-M p)
       ^{:line 351 :tag (slice uint64)} ptrs (zero (slice uint64))
       ^{:tag (slice uint64)} envs (zero (slice uint64))]
