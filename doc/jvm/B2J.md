@@ -364,7 +364,9 @@ the JVMS rejects passes when b2j's run throws the rejection or refuses `verify`;
 is REFUSED, classed, not a failure; where the lifted forms keep less than the class file and the spec allows their run, the
 fixture's `:b2j-differs` states it and b2j's run is judged against it when it misses the plain expectation, a run that meets
 the plain one passing with a request to drop the key: line-numbers, §11). The negative controls: each case's lifted run judged against the next case's loader run
-must fail.
+must fail. Every class is also lifted twice in the one process, the two texts equal: a name taken from the runtime's counter
+(an unknown invokedynamic's `mt` and `cs`, until det-order-1224) would move with whatever was lifted before.
+It runs first in the gate's step `jvmi-b2j` (`--full`).
 
 | case | covers |
 |---|---|
@@ -375,6 +377,7 @@ must fail.
 | condy | ConstantBootstraps' nullConstant, primitiveClass, enumConstant, getStaticFinal; ldc of array classes; condy-invoke and condy-unknown: ConstantBootstraps.invoke (queue 641) |
 | ctors | a prologue that branches before `super(...)`, a field stored before it, `this(...)`, a `new` whose arguments branch |
 | exit | `System.exit` with a pending finally |
+| finals | final fields, one of them static, assigned in an ordinary method by a class file of version 50 (the JVM allows it before 53): `^:jvm/writes-finals` on the class, without which the forms' analysis refuses it (doc/classes/SPEC.md §5.14) |
 | finally | javac 1.5's try shapes, nested handlers, rethrow, return through finally, synchronized blocks entered and left by exceptions |
 | jsr | jsr/ret: javac 1.4's finally from the normal path, a catch and the catch-all, two call sites with values beneath |
 | link | members the world lacks: NoSuchMethodError, NoSuchFieldError at the instruction |

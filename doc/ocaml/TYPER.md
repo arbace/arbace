@@ -1099,6 +1099,11 @@ Rows: `test/ocaml/typer-repros/classes.txt`, small programs of our own, and `cla
 and the typer's words where they differ; `run.bash` compares both. OCaml's 133 programs are not copied here: `objects.tsv` names them and
 `objects.bash` cuts them from the pinned tarball and compares the verdicts.
 
+A cycle's text starts at the type its check starts from. A definition's types are checked in the order `Btype`'s iterator reaches them (the
+parameters, the manifest, the kind, a type before what stands under it: `types.ae`'s `nodes`); until det-order-1224 the order was an identity
+map's, and the text another from one run to the next. The rows `cycle_*` hold it: of 12 runs of each on the old code 7, 10 and 10 gave
+other words than `ocamlc`'s first type. (In `cycle_constructor` `ocamlc` goes one expansion further round the cycle.)
+
 Named limits:
 
 - **unsound, a wrong program typed without a word that could crash compiled; open:**

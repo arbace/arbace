@@ -44,7 +44,8 @@
   :any-page (an imported memory's page's size not compared), :no-super (a type's supertypes not looked at), :no-place (the types
   of one recursion group alike), :cast-any (a cast that never fails), :wrap-64 (a 64-bit address's bound computed as a sum), :low-32 (a
   64-bit address cut to 32 bits), :keep-reads (a value read from a global or the memory kept over a call), :no-align (an atomic
-  access's alignment check left out), :cas-always (cmpxchg storing whatever the value found); the harness's (arbace.kernel.wasmflat.run):
+  access's alignment check left out), :cas-always (cmpxchg storing whatever the value found), :wait-ends (an endless
+  wait timed out); the harness's (arbace.kernel.wasmflat.run):
   :run-failed (every row run), :no-gc-link (a flat module's rows kept after a managed unit links with it), :gc-link-gc-only (that only
   for a gc module, not for one importing from one)."
   nil)
@@ -67,7 +68,7 @@
 (def traps
   "The traps by code, the layer's wf$messages' order."
   {:unreachable 1 :div-zero 2 :overflow 3 :conversion 4 :memory 5 :table 6 :undefined 7 :uninitialized 8 :signature 9 :exhausted 10
-   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15 :uncaught 16 :unaligned 17 :not-shared 18})
+   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15 :uncaught 16 :unaligned 17 :not-shared 18 :endless-wait 19})
 
 (def max-pages 16384)     ; of 64 KiB, 1 GiB whatever a page is: wai's maxPages, maxTableSize and MaxDepth (go/arbace/wai)
 (def max-table 10000000)
@@ -483,7 +484,8 @@
 (defn- atomic-op!
   "An atomic access: its effective address a multiple of its size, else the trap \"unaligned atomic\", before its bounds (wai's
   order); then flat.atomic-load, -store, -rmw or -cas. fence is flat.fence. One thread runs: notify wakes none (0), and wait gives 1
-  when the value is not the one expected, 2 (timed out) when it is; wait on a memory that is not shared traps first."
+  when the value is not the one expected, 2 (timed out) at once when it is; with a timeout below 0, which never ends, it traps by name
+  (mach-silent-1224: it was 2; wai's words too); wait on a memory that is not shared traps first."
   [at es out]
   (let [op (:op at) ty (or (:ty at) 'i32) mi (or (:memory at) 0)
         n (long (or (:size at) (if (= 'i64 ty) 8 4))) ut (str "u" (* 8 n)) vt (keyword (name ty))
@@ -505,7 +507,11 @@
                            (list 'acas ut p (if (< n 8) (band v mask) v) w 0 "seq_cst" "seq_cst"))
                          (list 'armw (name (:rmw at)) ut p v "seq_cst")))
             :notify (give '(i 0))
-            :wait (give (list 'if (list 'cmp "ne" "u64" (list 'ald ut p "seq_cst") (band v mask)) '(i 1) '(i 2))))
+            :wait (let [r (tmp! :i)]
+                    (stmt! (set-stmt r (list 'cmp "ne" "u64" (list 'ald ut p "seq_cst") (band v mask))))
+                    (when-not (= *mutant* :wait-ends)
+                      (trap-when! (list 'bin "and" "u64" (list 'cmp "eq" "u64" (slot-node r) '(i 0)) (list 'cmp "lt" "i64" w '(i 0))) :endless-wait))
+                    (give (list 'if (slot-node r) '(i 1) '(i 2))) (free! {:tmps [r]})))
           (free! a) (run! free! vs))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------

@@ -5,7 +5,7 @@
   operation whose regions are its source's forms (unit.clojure's, unit.java's: region-ops) a shell unit and one unit a region
   (unit.region, CR6-P14); an operation whose one block is a sequence of bindings no value crosses (unit.haskell's: slice-ops) a
   shell and one unit a binding (CR6-P19). Each unit has its ids from 1 (CR6-D8 (a)), its values from their least %N (CR6-P13),
-  its process counters from their least (Clojure's fn__N, CR6-P17), its source lines from their least (CR6-P18), the alias
+  its process counters by their places in the unit (Clojure's fn__N, CR6-P17), its source lines from their least (CR6-P18), the alias
   definitions it uses copied in; the program's link (unit.link) holds their order, each unit's bases, the program's header and
   the forms no unit holds. Linked, the units are the program's unit byte for byte. A unit's dialects are its operations' and
   its crop's (enc/unit-dialects, CR6-P15): the crop's forms its attributes hold. Keys are the units' as their text reads
@@ -71,13 +71,14 @@
 ;; a counter of c2j's class names: in a segment after a $ (ns$name$fn__N, ns$name$local__N, ...), the shapes RT makes and
 ;; no other (review 806 M1: a user's h__3 in ns$g$h__3__6118 is none): a __N that ends the segment (the compiler's fn__N,
 ;; NAME__N), a gensym's G__N that starts it (defprotocol's method builder, ns$fn__N$G__M__K: G__M is gensym's, RT's nextID
-;; as the compiler's are; CR6-P29, queue 806), the reader's gensym of a syntax-quote NAME__N__auto__; and in a :datum's text
-;; (a macro's quoted forms) the reader's gensyms
+;; as the compiler's are; CR6-P29, queue 806), a gensym's of core's own macros that starts it before the compiler's own (a `for`'s
+;; ns$f$iter__N__M, a destructuring's default__N__M, condp's pred__N__M; det-order-1224), the reader's gensym of a syntax-quote NAME__N__auto__; and in a :datum's text
+;; (a macro's quoted forms) the reader's gensyms, a #()'s parameters too (p1__N#, in a syntax-quote p1__N__M__auto__)
 (def ^:private cre #"\$[^$/;]*")
-(def ^:private sre #"^(\$G)__(0|[1-9][0-9]*)|__(0|[1-9][0-9]*)__auto__|__(0|[1-9][0-9]*)$")
-(def ^:private gre #"__(0|[1-9][0-9]*)__auto__")
+(def ^:private sre #"^(\$(?:G|(?:all|b|default|excess|expr|first|i|iter|map|missing|notfound|notfound_QMARK_|p|pred|s|select|seq|temp|vec)(?=__[0-9]+__[0-9]+$)))__(0|[1-9][0-9]*)|__(0|[1-9][0-9]*)__auto__|__(0|[1-9][0-9]*)$")
+(def ^:private gre #"(?<=__)(?:0|[1-9][0-9]*)(?=__auto__)|(?<=(?<![A-Za-z0-9_])(?:p[0-9]{1,2}|rest)__)(?:0|[1-9][0-9]*)(?=#|__[0-9]+__auto__)")
 
-;; the counters' two families, each with its own base (review 806 M2): :classes, what the compiler numbers as it compiles a
+;; the counters' two families, each with its own table (review 806 M2): :classes, what the compiler numbers as it compiles a
 ;; unit (fn__N, NAME__N, G__N), and :gensyms, what the reader numbered as it read the unit's source (NAME__N__auto__); a
 ;; unit's two are numbered at two times, so that what a process does between its reading and its compiling moves one and
 ;; not the other
@@ -86,11 +87,11 @@
   (for [seg (re-seq cre s) [_ _ g a f] (re-seq sre seg)]
     (if a [:gensyms (Long/parseLong a)] [:classes (Long/parseLong (or g f))])))
 
-(defn- shift-class "A class name with every counter of its segments made N+(d FAMILY)." ^String [^String s d]
-  (str/replace s cre (fn [seg] (str/replace seg sre (fn [[_ p g a f]]
-                                                      (cond p (str p "__" (+ (Long/parseLong g) (long (d :classes))))
-                                                            a (str "__" (+ (Long/parseLong a) (long (d :gensyms))) "__auto__")
-                                                            :else (str "__" (+ (Long/parseLong f) (long (d :classes))))))))))
+(defn- map-class "A class name with every counter of its segments made (f FAMILY N)." ^String [^String s f]
+  (str/replace s cre (fn [seg] (str/replace seg sre (fn [[_ p g a n]]
+                                                      (cond p (str p "__" (f :classes (Long/parseLong g)))
+                                                            a (str "__" (f :gensyms (Long/parseLong a)) "__auto__")
+                                                            :else (str "__" (f :classes (Long/parseLong n)))))))))
 
 (defn- walk-counters
   "forms with f applied to every string that may hold a process counter, (f RE TEXT): a string of class-keys with cre, a
@@ -106,25 +107,30 @@
         :else x))
 
 (defn- counters-of "The counters of a string walk-counters gives, [FAMILY N] each: a class name's (cre), a :datum's gensyms' (gre)." [re ^String s]
-  (if (= re cre) (class-counters s) (map #(vector :gensyms (Long/parseLong (nth % 1))) (re-seq gre s))))
+  (if (= re cre) (class-counters s) (map #(vector :gensyms (Long/parseLong %)) (re-seq gre s))))
 
-(defn class-base
-  "The least N of each family of process counters in forms (CR6-P17, review 806 M2): {:classes C :gensyms G}, c2j's class
-  names' counters (class-keys) the compiler's and the reader's, a :datum's text's the reader's, both RT's nextID; a family
-  with none left out; nil when none."
+(defn counters
+  "The process counters in forms (CR6-P17, review 806 M2, det-order-1224): {:classes [N ...] :gensyms [N ...]}, c2j's class names'
+  counters (class-keys) the compiler's and the reader's, a :datum's text's the reader's, both RT's nextID, each once in the order it
+  first stands; a family with none left out; nil when none. Not a least one and distances from it: what a process loads between two forms,
+  or a macro's own text read long before, moves some of a family's numbers and not the others."
   [forms]
-  (let [m (volatile! {})]
-    (walk-counters (fn [re s] (doseq [[fam n] (counters-of re s)] (vswap! m update fam #(if % (min (long %) (long n)) n))) s) forms)
+  (let [m (volatile! {}) seen (java.util.HashSet.)]
+    (walk-counters (fn [re s] (doseq [[fam n :as c] (counters-of re s)] (when (.add seen c) (vswap! m update fam (fnil conj []) n))) s) forms)
     (not-empty @m)))
 
-(defn shift-classes "forms with every process counter class-base reads made N+(d FAMILY), d a map (a family missing: 0)." [forms d]
-  (let [d {:classes (long (get d :classes 0)) :gensyms (long (get d :gensyms 0))}]
-    (if (every? zero? (vals d))
-      forms
-      (walk-counters (fn [re s] (if (= re cre)
-                                  (shift-class s d)
-                                  (str/replace s gre (fn [x] (str "__" (+ (Long/parseLong (nth x 1)) (long (d :gensyms))) "__auto__")))))
-                     forms))))
+(defn map-counters "forms with every process counter that counters reads made (f FAMILY N)." [forms f]
+  (walk-counters (fn [re s] (if (= re cre)
+                              (map-class s f)
+                              (str/replace s gre (fn [x] (str (f :gensyms (Long/parseLong x)))))))
+                 forms))
+
+(defn uncounted "forms with every process counter made its place in cs (counters' of forms), 0 the first." [forms cs]
+  (let [at (into {} (for [[fam ns] cs [i n] (map-indexed vector ns)] [[fam n] i]))]
+    (map-counters forms (fn [fam n] (at [fam n])))))
+
+(defn counted "uncounted's inverse." [forms cs]
+  (map-counters forms (fn [fam i] (or (get-in cs [fam i]) (refuse "link: the counters' unit has no counter " i " of " fam)))))
 
 (defn- long? [x] (instance? Long x))
 
@@ -356,9 +362,9 @@
           (recur more))))))
 
 (def counters-name
-  "The name of the unit that holds the bases of a program's process counters (CR6-P25; review 757 M3): its one operation, a
-  unit.link, has :classes [[NAME C] ...] and :gensyms [[NAME G] ...] (the second when a unit holds the reader's), each unit's
-  least counter of the family (class-base; review 806 M2). The link holds none, so that its key is the program's,
+  "The name of the unit that holds a program's process counters (CR6-P25; review 757 M3): its one operation, a
+  unit.link, has :classes [[NAME [N ...]] ...] and :gensyms [[NAME [N ...]] ...] (the second when a unit holds the reader's), each unit's
+  counters of the family (counters; review 806 M2, det-order-1224). The link holds none, so that its key is the program's,
   not the process's: a lowering numbers on from wherever its process stands, and what the process loads between two of
   a program's forms numbers too, so no base relative to the program's least is the program's alone."
   [:counters])
@@ -389,7 +395,7 @@
   [[RNAME RBASE] ...]] (a shell, the operation without its :regions, and its regions' units; an operation of region-ops
   without :regions is a unit, [NAME BASE]) or [NAME BASE [[SNAME SBASE] ...] :slices]; and, when a unit of a crop of
   counter-crops holds a process counter, :counters counters-name, the unit (the units' last) of one (op [] unit.link []
-  :attrs {:classes [[NAME C] ...] :gensyms [[NAME G] ...]} :id 1), each such unit's least counter of each family (class-base,
+  :attrs {:classes [[NAME [N ...]] ...] :gensyms [[NAME [N ...]] ...]} :id 1), each such unit's counters of each family (counters,
   CR6-P17, CR6-P25; review 806 M2)."
   [{:keys [header forms]}]
   (let [crop (:crop (:source header))
@@ -399,8 +405,8 @@
         counted (contains? counter-crops crop)
         mk (fn [nm op]
              (let [[op pb] (path-out op)
-                   vb (value-base op) cb (when counted (class-base op)) lb (line-base crop op)
-                   op1 (cond-> (shift-values op (- vb)) cb (shift-classes (update-vals cb -)) lb (as-> o (map-lines crop o #(- (long %) (long lb)))))
+                   vb (value-base op) cb (when counted (counters op)) lb (line-base crop op)
+                   op1 (cond-> (shift-values op (- vb)) cb (uncounted cb) lb (as-> o (map-lines crop o #(- (long %) (long lb)))))
                    [op2 nid] (renumber op1)]
                [(cond-> {} (pos? vb) (assoc :values vb) cb (merge cb) lb (assoc :lines lb) pb (assoc :path pb))
                 {:header {:next-id nid :source {:crop crop :unit nm}} :forms (conj (aliases-for defs op2) op2)}]))
@@ -463,8 +469,8 @@
                       bases (fn [kk req]
                               (let [cs (get at kk)]
                                 (when-not (or (and (nil? cs) (not req))
-                                              (and (vector? cs) (every? #(and (vector? %) (= 2 (count %)) (integer? (second %)) (not (neg? (long (second %))))) cs)))
-                                  (refuse "link: the counters' unit holds no " kk " [[NAME C] ...]"))
+                                              (and (vector? cs) (every? #(and (vector? %) (= 2 (count %)) (vector? (second %)) (every? nat-int? (second %))) cs)))
+                                  (refuse "link: the counters' unit holds no " kk " [[NAME [N ...]] ...]"))
                                 (when-let [m (first (remove named (map first cs)))] (refuse "link: the counters name " (k/pr-data m) ", which the link does not"))
                                 (into {} cs)))]
                   {:classes (bases :classes true) :gensyms (bases :gensyms false)}))
@@ -474,7 +480,7 @@
                 (let [{vb :values lb :lines pb :path} b
                       nm (:unit (:source (:header u)))
                       cb (into {} (for [fam [:classes :gensyms] :let [c (or (get b fam) (get-in cmaps [fam nm]))] :when c] [fam c]))
-                      op (cond-> (shift-values (body-op u) (long (or vb 0))) (seq cb) (shift-classes cb) lb (as-> o (map-lines crop o #(+ (long %) (long lb))))
+                      op (cond-> (shift-values (body-op u) (long (or vb 0))) (seq cb) (counted cb) lb (as-> o (map-lines crop o #(+ (long %) (long lb))))
                            pb (path-in pb))
                       base @cur
                       op (walk-op op #(+ base (long %) -1 (- skip)))]
@@ -572,7 +578,7 @@
 
   control, for the negative controls: :drop (a unit dropped from the decoded units), :flip (a byte of a unit's section
   changed), :swap (two region units swapped in the link), :base (a unit's value base changed in the link), :class (a unit's
-  process counters' base changed in the counters' unit, CR6-P25), :lines (a unit's lines' base changed in the link), :twice
+  first process counter changed in the counters' unit, CR6-P25), :lines (a unit's lines' base changed in the link), :twice
   (a unit named twice in the link), :data (a binding's unit with a :data entry fewer than its shell's that it names,
   CR6-P27); each must fail."
   [reg u & [control]]
@@ -596,7 +602,7 @@
           units* (if (= control :class)
                    (mapv #(if (= counters-name (unit-name %))
                            (let [op (peek (:forms %))
-                                 op2 (apply list (concat (take 4 op) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (update-in v [:classes 0 1] inc) v)]) (k/op-pairs op))))]
+                                 op2 (apply list (concat (take 4 op) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (update-in v [:classes 0 1 0] inc) v)]) (k/op-pairs op))))]
                              (assoc % :forms (conj (pop (:forms %)) op2)))
                            %)
                         units*)
@@ -736,6 +742,31 @@
 
 (def ^:dynamic *say* println)
 
+(defn again
+  "Namespace id of source root path lowered `times` times in this process, ids of RT's taken between: the units' texts without their
+  counters, each once (one, when what the process did before moves nothing); or [:refused WHY]."
+  [root ^String id path times]
+  (let [one (fn [i]
+              (dotimes [_ (* 1009 (long i))] (arbace.lang.RT/nextID))
+              (let [u (second (first (lower-input root "clojure" id path nil)))]
+                (when (vector? u) (refuse id " is not lowered: " (second u)))
+                (let [cs (counters (:forms u))] (k/print-unit (cond-> u cs (assoc :forms (uncounted (:forms u) cs)))))))]
+    (vec (distinct (mapv one (range times))))))
+
+(defn- run-again
+  "again over the namespaces ids (cr6.again; cr9.*: test/core/clojure's), FILE a line of each one's text's hash: written by the first
+  process, held to by the next. True when each has one text, and FILE's."
+  [root ^String file ids]
+  (let [f (File. file) old (when (.isFile f) (into {} (map #(str/split % #"\t")) (str/split-lines (slurp f))))
+        rows (vec (for [^String id ids]
+                    (let [ts (again root id (cond (.startsWith id "cr6.") (str root "/test/core/kernel/munits") (.startsWith id "cr9.") (str root "/test/core/clojure")) 3)
+                          h (enc/hex (enc/sha256 (first ts)))
+                          bad (cond (next ts) (str (count ts) " texts of 3 lowerings in one process") (and old (not= h (get old id))) "another text than another process's")]
+                      (println (str "   " (if bad "FAIL" "ok  ") " again " id ": " (or bad (str "one text of 3 lowerings" (when old ", another process's")))))
+                      [id h bad])))]
+    (when-not old (spit f (apply str (for [[id h] rows] (str id "\t" h "\n")))))
+    (not-any? peek rows)))
+
 (defn- rm-tree [^File f]
   (when (.isDirectory f) (doseq [^File c (.listFiles f)] (rm-tree c)))
   (.delete f))
@@ -793,7 +824,7 @@
                                  ["regions-swapped" cu :swap "other bytes"]
                                  ["slices-swapped" hu :swap "other bytes"]
                                  ["value-base" cu :base "other bytes"]
-                                 ["class-base" cu :class "other bytes"]
+                                 ["class-counter" cu :class "other bytes"]
                                  ["line-base" cu :lines "other bytes"]
                                  ["link-names-twice" wu :twice "twice"]
                                  ["data-copied" hu :data "other :data"]]]
@@ -816,6 +847,13 @@
             (add! [:control "counters-relowered" (and (empty? mv) kept (not= (k/print-unit u1) (k/print-unit u2)))
                    (str (count ka) " units lowered twice (the program's text " (if (= (k/print-unit u1) (k/print-unit u2)) "the same" "other")
                         "): " (count mv) " moved " (pr-str mv) "; \"tag__1\" " (if kept "kept" "rewritten"))]))))
+      ;; one source, one text (det-order-1224; held to by -main's again, here and in a second process): each cure undone gives several
+      (doseq [[nm what redefs] [["again-map-order" "a closure's captured values in its map's order: " {(requiring-resolve 'arbace.kernel.clojure/made-in-order) (fn [_ lbs] lbs)}]
+                                ["again-gensym-names" "a gensym's name before the compiler's number no counter: "
+                                 {#'sre #"^(\$G)__(0|[1-9][0-9]*)|__(0|[1-9][0-9]*)__auto__|__(0|[1-9][0-9]*)$"}]
+                                ["again-parameters" "a #()'s parameters no counter: " {#'gre #"(?<=__)(?:0|[1-9][0-9]*)(?=__auto__)"}]]]
+        (let [n (count (with-redefs-fn redefs #(again root "cr6.again" (str root "/test/core/kernel/munits") 4)))]
+          (add! [:control nm (> n 1) (str what n " texts of 4 lowerings of cr6.again")])))
       ;; the same for arbace.test (review 806 M2): its assert-expr methods each hold the reader's gensyms (e__N__auto__, numbered
       ;; when the namespace was read) and the compiler's classes (fn__N, numbered as it lowers), 300 fns evaluated between
       (let [low #(second (first (lower-input root "clojure" "arbace.test" root nil)))
@@ -925,7 +963,10 @@
              "sample" (let [rows (check-sample root (str root "/.tmp/core-kernel/munits"))
                             bad (remove #(nth % 2) rows)]
                         (println (str "core.kernel units managed: " (count rows) " judged, " (count bad) " failed"))
-                        (empty? bad))
+                        ;; the first process of again's two (bin/core-kernel runs the second)
+                        (let [f (File. (str root "/.tmp/core-kernel/munits/again.tsv"))]
+                          (.mkdirs (.getParentFile f)) (.delete f)
+                          (and (run-again root (str f) ["cr6.again"]) (empty? bad))))
              "judge" (let [[_ _ lst out] args] (judge-list root lst out))
              "edit" (let [[_ _ crop id a b file] args
                           reg (enc/registry root)
@@ -939,6 +980,7 @@
                           (doseq [[kind xs] [["moved" (:moved m)] ["new" (:new m)] ["gone" (:gone m)]] x xs]
                             (println (str "   " kind " " (k/pr-data x))))
                           true)))
-             (do (println "usage: arbace.kernel.munits sample ROOT | judge ROOT LIST OUT | edit ROOT CROP ID A B [FILE]") false))]
+             "again" (let [[_ _ file & ids] args] (run-again root file ids))
+             (do (println "usage: arbace.kernel.munits sample ROOT | again ROOT FILE NS... | judge ROOT LIST OUT | edit ROOT CROP ID A B [FILE]") false))]
     (shutdown-agents)
     (System/exit (if ok 0 1))))
