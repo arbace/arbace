@@ -1409,7 +1409,8 @@
           say (fn [code & ws] (refuse-own! [{:code code :span (:span e) :words (apply str ws)}])) gone (remove (set ns) all)]
       (cond (not= (count ns) (count (distinct ns))) (say "E0062" "field `" (first (keep (fn [[n k]] (when (> (long k) 1) n)) (frequencies ns))) "` specified more than once")
             (= "Union" (:kind d)) (when (not= 1 (count ns)) (say "E0784" "union expressions should have exactly one field"))
-            (and (nil? (:base e)) (nil? (:rest-default e)) (seq gone) (not (some (fn [n] (re-matches #"\d+" n)) all))) (say "E0063" "missing field `" (first gone) "` in the initializer of `" (tc/variant-name vid) "`")))))
+            (and (:rest-default e) (not (tc/has-feature? "default_field_values"))) (say "E0797" "base expression required after `..`")
+            (and (nil? (:base e)) (not (:rest-default e)) (seq gone) (not (some (fn [n] (re-matches #"\d+" n)) all))) (say "E0063" "missing field `" (first gone) "` in the initializer of `" (tc/variant-name vid) "`")))))
 
 (defn- unqualified!
   "E0658: a qualified path (`<T as Tr>::V`) before the fields of the pattern or the struct expression X"
@@ -2854,7 +2855,8 @@
               ;; declare_binding's user type projections: the let's annotation, at the binding's field projections
               (when-let [projs (and user-ty (binding-projs pattern p))]
                 (upd! assoc-in [:locals l :user-ty] [(str "UserTypeProjection { base: UserType(" user-ty "), projs: [" (str/join ", " projs) "] }")]))
-              (upd! update :debug conj {:name (:name p) :scope vis :value (place-form (place l))})
+              ;; (rust-silent-5-1224: a destructuring assignment's own `lhs` has none, is_assign_desugar)
+              (when-not (str/starts-with? (str (:name p)) "lhs%") (upd! update :debug conj {:name (:name p) :scope vis :value (place-form (place l))}))
               (upd! assoc-in [:var-indices (:var p)] l)
               (when has-guard
                 (let [g (new-local! [:ref [:re-erased] false (:var-ty p)] :mut false :scope (:source-scope (st)) :user true)]
@@ -3697,7 +3699,10 @@
       :type (euv-walk-expr (:expr e))
       :unary (if (= "*" (:op e)) (euv-walk-expr (:expr e)) (euv-consume (:expr e)))
       :field (euv-walk-expr (:expr e))
-      :index (do (euv-walk-expr (:expr e)) (euv-consume (:index e)))
+      ;; (rust-silent-5-1224: an array's or a slice's own index reads its length, so it is borrowed: `|| { let _ = z[1]; }`)
+      :index (do (euv-walk-expr (:expr e))
+                 (when-not (= tc/*fault* "rf-index-borrow") (d-borrow! (cat-expr (:expr e)) :imm))
+                 (euv-consume (:index e)))
       :call (do (euv-consume (:func e)) (doseq [a (:args e)] (euv-consume a)))
       :method (do (euv-consume (:receiver e)) (doseq [a (:args e)] (euv-consume a)))
       :struct (euv-walk-struct e)

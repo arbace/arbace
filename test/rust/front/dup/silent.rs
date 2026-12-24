@@ -788,3 +788,363 @@ fn b7() { let d = |x: bool| { if x { return None; } return Some(a); }; d(true); 
 fn b8() { let d = |x: bool| { if x { return Some(b); } return Some(a); }; d(true); } //~ E0308
 fn b9() { let d = |x: bool| match x { true => return a, false => b }; d(true); } //~ E0308
 fn main() {}
+//# silent5-bounds-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::{fmt::{Debug, Display}, collections::*, ops::*}; struct N; #[derive(Clone)] struct C; trait T {} impl T for C {}
+struct Q<A: T>(A); struct Cp<A: Copy>(A); struct Wh<A>(A) where A: T; trait G<A: T> {} trait Tr<A = Self> {} trait As { type O: T; } enum Qe<A: T> { V(A) }
+struct F1(Q<N>); //~ E0277
+struct F2 { x: Q<u8> } //~ E0277
+struct F3<A>(Q<A>); //~ E0277
+struct F4<A: Clone>(Cp<A>); //~ E0277
+enum F5 { V(Q<N>) } //~ E0277
+enum F6 { V { x: Wh<N> } } //~ E0277
+struct F7(Vec<Q<N>>); //~ E0277
+struct F8(fn(Q<N>)); //~ E0277
+struct F9(Box<dyn G<N>>);
+struct G1<A>(<A as Iterator>::Item); //~ E0277
+struct G2<'a, A>(&'a [Q<A>]); //~ E0277
+union G3 { a: std::mem::ManuallyDrop<Q<N>> } //~ E0277
+fn s1(x: Q<N>) {} //~ E0277
+fn s2() -> Q<N> { loop {} } //~ E0277
+fn s3<A>(x: Q<A>) {} //~ E0277
+fn s4<A>(x: &Q<A>) {} //~ E0277
+fn s5(x: Option<Q<N>>) {} //~ E0277
+fn s6<A>(x: A) where Q<A>: Sized {} //~ E0277
+fn s7<A: G<N>>(x: A) {} //~ E0277
+fn s8<A>(x: A) where A: G<N> {} //~ E0277
+fn s9(x: impl G<N>) {} //~ E0277
+fn t1() -> impl G<N> { loop {} } //~ E0277
+fn t3<A>(x: BTreeMap<A, Q<A>>) {} //~ E0277
+fn t4() where u8: T {} //~ E0277
+fn t5() where N: Copy {} //~ E0277
+struct T6 where N: Copy; //~ E0277
+struct I1<A>(A); impl I1<Q<N>> {} //~ E0277
+impl<A> Q<A> {} //~ E0277
+impl<A> Q<A> { fn f() {} } //~ E0277
+trait T9 {} trait Ta {} impl T9 for Q<N> {} //~ E0277
+impl<A> Ta for Q<A> {} //~ E0277
+impl G<N> for u8 {} //~ E0277
+impl<A> G<A> for u16 {} //~ E0277
+trait J1 { fn f(x: Q<N>); } //~ E0277
+trait J2 { fn f(x: Q<Self>) where Self: Sized; } //~ E0277
+trait J3 { fn f<A>(x: A) -> Q<A>; } //~ E0277
+trait J4: G<N> {} //~ E0277
+trait J5<A>: G<A> {} //~ E0277
+trait J6 { type X: G<N>; } //~ E0277
+trait J7<A> where A: G<N> {} //~ E0277
+trait J8 { const C: Option<Q<N>>; } //~ E0277
+impl As for u8 { type O = N; } //~ E0277
+impl As for u16 { type O = Q<N>; } //~ E0277 E0277
+const K1: Option<Q<N>> = None; //~ E0277
+static K2: Option<Q<N>> = None; //~ E0277
+struct K3 { f: [Q<N>; 2] } //~ E0277
+fn k4(x: (Q<N>, u8)) {} //~ E0277
+fn k5(x: &dyn G<N>) {}
+fn k6(x: Box<dyn Fn(Q<N>)>) {} //~ E0277
+struct Df<A: T = N>(A); //~ E0277
+trait Dt<A: T = u8> {} //~ E0277
+struct Dg<A, B: T = A>(A, B);
+fn main() {}
+//# silent5-sizes-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::{fmt::{Debug, Display}, collections::*}; trait Da<A = Self> {} trait Ds: Sized {} trait Gn { fn g<A>(&self, a: A); } trait Sf { fn f(&self) -> Self; } trait Ok1 { fn f(&self); } struct Bx<A: ?Sized>(Box<A>); struct Sz<A>(A); trait Ob<A: ?Sized> {}
+trait Su: Da {} //~ E0277
+trait Sv<A>: Da<A> {}
+trait Sw: PartialEq {}
+trait Sx: Add {} use std::ops::Add; //~ E0277
+trait Sy: Into<Self> {}
+trait Sz1: Iterator<Item = Self> {}
+trait A1 { fn f(self) {} } //~ E0277
+trait A2 { fn f(x: Self) {} } //~ E0277
+trait A3 { fn f() -> Option<Self>; } //~ E0277
+trait A4 { fn f() -> Self { loop {} } } //~ E0277
+trait A5 { fn f(x: Vec<Self>); } //~ E0277
+trait A6 { type X: Da<Self>; fn f(x: Sz<Self>) where; } //~ E0277 E0277
+trait A7 { const C: Self; }
+trait A8 { const C: Option<Self>; } //~ E0277
+struct U1 { a: [u8], b: u8 } //~ E0277
+struct U2(str, u8); //~ E0277
+struct U3(dyn Debug, u8); //~ E0277
+enum U4 { V([u8]) } //~ E0277
+enum U5 { V { a: str } } //~ E0277
+union U6 { a: [u8] } //~ E0740 E0277
+struct U7 { a: Option<[u8]> } //~ E0277
+struct U8<A: ?Sized> { a: A, b: u8 } //~ E0277
+enum U9<A: ?Sized> { V(A) } //~ E0277
+struct V1<A: ?Sized>(Sz<A>); //~ E0277
+struct V2<A: ?Sized>(Vec<A>); //~ E0277
+fn v3(x: [u8]) {} //~ E0277
+fn v4(x: str) {} //~ E0277
+fn v5(x: dyn Debug) {} //~ E0277
+fn v6() -> [u8] { loop {} } //~ E0277
+fn v7() -> str { loop {} } //~ E0277
+fn v8<A: ?Sized>(x: A) {} //~ E0277
+fn v9<A: ?Sized>() -> A { loop {} } //~ E0277
+fn w1(x: (str, u8)) {} //~ E0277
+fn w2(x: ([u8], u8)) {} //~ E0277
+fn w3(x: &(str, u8)) {} //~ E0277
+fn w4(x: [str; 2]) {} //~ E0277
+fn w5(x: &[str]) {} //~ E0277
+fn w6(x: &[[u8]]) {} //~ E0277
+fn w7(x: Vec<str>) {} //~ E0277
+fn w8(x: Option<&Vec<[u8]>>) {} //~ E0277
+fn w9<A: ?Sized>(x: &[A]) {} //~ E0277
+type X1 = Vec<str>; fn x2(x: X1) {} //~ E0277
+trait X3 { fn f(x: [u8]) {} fn g(x: str); } //~ E0277
+trait X4 { type A; } impl X4 for u8 { type A = str; } //~ E0277
+static X5: [u8] = *b"a"; //~ E0277
+struct X7(&'static dyn Ds); //~ E0038
+fn x8(x: &dyn Sf) {} //~ E0038
+fn x9(x: Box<dyn Gn>) {} //~ E0038
+fn y1(x: &dyn Clone) {} //~ E0038
+fn y2() -> Box<dyn Gn> { loop {} } //~ E0038
+type Y3 = Box<dyn Gn>; fn y4(x: Y3) {} //~ E0038
+trait Y5 { type X: ?Sized; } impl Y5 for u8 { type X = dyn Gn; } //~ E0038
+trait Y6: Ob<dyn Gn> {} //~ E0038
+fn y7<A: Ob<dyn Gn>>(a: A) {} //~ E0038
+fn y8(x: Option<&'static dyn Gn>) {} //~ E0038
+const Y9: Option<Box<dyn Gn>> = None; //~ E0038
+enum Z1 { V(Box<dyn Gn>) } //~ E0038
+fn z2(x: fn(&dyn Gn)) {} //~ E0038
+fn z3(x: impl Fn(&dyn Gn)) {}
+trait Z4 { fn f(x: &dyn Z4) -> Self; } //~ E0038
+fn main() {}
+struct Tl<A: ?Sized>(u8, A); struct Tm(u8, Tl<str>);
+fn za(x: Tl<str>) {} //~ E0277
+fn zb(x: Tm) {} //~ E0277
+fn zc(x: std::path::Path) {} //~ E0277
+fn zd(x: Option<std::ffi::OsStr>) {} //~ E0277
+fn ze(x: std::cell::RefCell<[u8]>) {} //~ E0277
+fn zf(x: Tl<Tl<[u8]>>) where Tl<str>: Sized {} //~ E0277 E0277
+struct Zg(Tm, u8); //~ E0277
+fn zh() -> std::ffi::CStr { loop {} } //~ E0277
+fn zi(x: &Tm, y: &std::path::Path, z: Box<Tl<dyn std::fmt::Debug>>, w: Tl<u8>) {}
+//# silent5-bodies-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::fmt::Debug; struct N; trait T {} trait G<A: T> {} struct Q<A: T>(A);
+fn l1(p: &[u8]) { let x = *p; } //~ E0277
+fn l2(p: &str) { let x = *p; } //~ E0277
+fn l3(p: &dyn Debug) { let x = *p; } //~ E0277
+fn l4<A: ?Sized>(p: &A) { let x = *p; } //~ E0277
+fn l5() { let x: [u8]; } //~ E0277
+fn m2() { let x = |a: Q<N>| {}; } //~ E0277
+fn m3() { let x = std::mem::size_of::<str>(); } //~ E0277
+fn m4() { let x = std::mem::size_of::<Q<N>>(); } //~ E0277
+fn m5(p: &str) { let f = |x: str| {}; } //~ E0277
+fn m6() { let x: (str, u8); } //~ E0277
+fn m7(x: Option<Box<str>>) { let y = *x.unwrap(); } //~ E0277
+fn m9(n: usize) { let x = None::<Q<N>>; } //~ E0277
+fn main() {}
+//# silent5-bodies-2-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::{fmt::Debug, path::Path, marker::PhantomData}; struct N; trait T {} trait G<A: T> {} struct Q<A: T>(A); struct S<A>(A); struct U<A: ?Sized>(u8, A); enum E<A> { V(A), W } fn id<A>(a: A) -> A { a } fn un<A: ?Sized>(a: &A) {} trait K { fn k(self) where Self: Sized; fn r(&self) {} } impl K for u8 { fn k(self) {} } fn ph<A: ?Sized>() {}
+fn a1(p: &str) { let _ = *p; }
+fn a2(p: &str) { let _: str = *p; }
+fn a3(p: &str) { let _: str; }
+fn a4(p: &str) { id(*p); } //~ E0277
+fn b2(p: &str) { match *p { _ => {} } }
+fn b3(p: &str) { match *p { x => {} } } //~ E0277
+fn b4(p: &str) { match *p { ref x => {} } }
+fn b5(p: &Path) { let x = *p; } //~ E0277
+fn b6(p: &U<str>) { let x = *p; } //~ E0277
+fn b7(p: &U<str>) { let x = p.1; } //~ E0277
+fn b8(p: &U<str>) { let x = &p.1; un(x); un(&p.1); }
+fn b9(p: Box<dyn Debug>) { let x = &*p; let y: &dyn Debug = &p; }
+fn c1() { let f = || -> str { loop {} }; } //~ E0277
+fn c2() { let v: Vec<Box<str>> = Vec::new(); let w: PhantomData<str> = PhantomData; let z: &U<str>; }
+fn c3() { let v: Vec<U<str>>; } //~ E0277
+fn c4() { let v: &Vec<U<str>>; } //~ E0277
+fn c5() { let v: fn(str); let w: fn() -> str; let x: *const (str, u8); } //~ E0277
+fn c6() { let v: Box<Q<N>>; } //~ E0277
+fn c8() { let v = E::V::<Q<N>>; } //~ E0277
+fn c9() { let v = E::<Q<N>>::W; } //~ E0277
+fn d1() { let v = E::<str>::W; } //~ E0277
+fn d2() { ph::<Q<N>>(); } //~ E0277
+fn d3() { ph::<str>(); ph::<U<str>>(); ph::<(u8, str)>(); }
+fn d4() { ph::<(str, u8)>(); } //~ E0277
+fn d5() { ph::<[str]>(); } //~ E0277
+fn d7() { let x = &[] as &[Q<N>]; } //~ E0277
+fn d9(x: &dyn K) { x.r(); }
+fn e1<A: ?Sized>(x: Box<A>) { let y = *x; } //~ E0277
+fn e2<A: ?Sized>(x: &A) { let y = &*x; let z = std::mem::size_of_val(x); }
+fn e3<A: ?Sized>(x: &A) { std::mem::size_of::<A>(); } //~ E0277
+fn e4<A>(x: &A) { std::mem::size_of::<A>(); let y: [A; 0] = []; }
+fn e5() { let x: Option<<u8 as Iterator>::Item> = None; } //~ E0277
+fn e6<I: Iterator>(i: I) { let x: Option<I::Item> = None; }
+fn e7() { let x = <[u8]>::len(&[1]); let y = <str>::len("a"); let z = str::len; }
+fn e8() { let c = |x: &dyn G<u8>| {}; }
+fn e9() { let c: Option<Box<dyn Fn(&str, &[u8]) -> Box<str>>> = None; }
+fn f1(p: &mut [u8]) { let x = p[..]; } //~ E0277
+fn f2(p: &mut [u8]) { let x = p[..].len(); let [a, b @ ..] = p else { return }; }
+fn f3(p: &[u8]) { let [a, b @ ..] = *p else { return }; } //~ E0277
+fn f4(p: &[u8]) { if let [a, b @ ..] = p {} }
+fn f6(p: &str) { return *p; } //~ E0308
+fn f7(p: &str) -> &str { return p; }
+fn f9() { let x: [Q<N>; 0] = []; } //~ E0277
+fn main() {}
+//# silent5-const-args-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct CG9<const X: usize>; impl CG9<1> {}
+fn ca(x: CG9<true>) {} //~ E0308
+fn cb(x: CG9<'a'>) {} //~ E0308
+fn cc(x: CG9<{ 1u8 }>) {} //~ E0308
+fn cd<const N: u8>(x: CG9<N>) {} //~ codeless
+fn ce<const N: usize>(x: CG9<N>) {}
+struct Cf<A, const X: usize = 3>(A);
+struct Cg<const X: u8 = true>; //~ E0308
+struct Ch(CG9<false>); //~ E0308
+impl CG9<false> {} //~ E0308
+fn main() {}
+//# silent5-unused-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct D1<K, V, I>(I) where I: Iterator<Item = (K, V)>;
+struct D2<K, I: Iterator<Item = K>> { i: std::iter::Peekable<I> }
+struct D3<K, I: Iterator<Item = J>, J: Iterator<Item = K>>(I);
+struct D4<K, I: Iterator>(I); //~ E0392
+struct D5<K, I: Iterator<Item = K>>(u8, std::marker::PhantomData<K>); //~ E0392
+struct D6<K, I: Iterator<Item = K>>(u8); //~ E0392 E0392
+struct D7<K: Copy>(u8); //~ E0392
+enum D8<F: Fn(A) -> R, A, R> { V(F) } //~ E0392 E0392
+enum D9<F: Fn() -> R, R> { V(F) }
+fn main() {}
+//# silent5-fn-bounds-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::fmt::Debug; struct N; trait T {} trait G<A: T> {} struct Q<A: T>(A); trait Gn { fn g<A>(&self, a: A); } struct Qr<'a, A: T>(&'a A);
+fn a1(x: impl Fn(&dyn Gn)) {}
+fn a2(x: Box<dyn Fn(&dyn Gn)>) {} //~ E0038
+fn a3(x: impl Fn(Box<dyn Gn>)) {} //~ E0038
+fn a4<F: Fn(&dyn Gn)>(x: F) {}
+fn a5<F>(x: F) where F: Fn(&dyn Gn) {}
+fn a6<F: for<'a> Fn(&'a dyn Gn)>(x: F) {}
+fn a7<F: Fn(&'static dyn Gn)>(x: F) {} //~ E0038
+fn a8(x: impl Fn(&Q<N>)) {}
+fn a9(x: impl Fn(&str, Q<N>)) {}
+fn b1(x: impl Fn(Q<N>)) {} //~ E0277
+fn b2(x: impl Fn() -> Q<N>) {} //~ E0277
+fn b3(x: impl Fn(&u8) -> Q<N>) {} //~ E0277
+fn b4(x: fn(&Q<N>)) {} //~ E0277
+fn b5(x: Box<dyn Fn(&Q<N>)>) {} //~ E0277
+fn b6(x: for<'a> fn(Qr<'a, N>)) {} //~ E0277
+fn b7(x: for<'a> fn(Q<&'a N>)) {}
+fn b8(x: Q<&N>) {} //~ E0277
+fn b9<F: Fn(str)>(x: F) {} //~ E0277
+fn c1<F: Fn(&[str])>(x: F) {}
+fn c2(x: fn(str)) {}
+fn c3(x: fn() -> str) {}
+fn c4(x: fn([u8; 2]) -> [str; 1]) {} //~ E0277
+fn c5<F: Fn() -> str>(x: F) {}
+fn c6(x: &dyn for<'a> Fn(&'a (str, u8))) {} //~ E0277
+fn main() {}
+//# silent5-assignments-and-casts-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S2 { a: i32, b: u8 }
+fn a1(v: S2) { let mut a = 1; S2 { a, .. } = v; }
+fn a2(v: S2) { S2 { .. } = v; }
+fn a3(v: S2) { let mut a = 1; S2 { a } = v; } //~ E0027
+fn a4() { let x = S2 { a: 1, .. }; } //~ E0797
+fn a5() { let x = S2 { a: 1 }; } //~ E0063
+fn a6(v: S2) { let mut c = 1; S2 { c, .. } = v; } //~ E0026
+fn a7(v: S2) { let mut a = 1u8; S2 { a, .. } = v; } //~ E0308
+fn g() {}
+fn c1() -> usize { g as usize }
+fn c2() -> f64 { g as f64 } //~ E0606
+fn c3() -> char { g as char } //~ E0604
+fn c4() -> bool { g as bool } //~ E0054
+fn c5() -> *const str { g as *const str } //~ E0606
+fn c6() -> i8 { g as i8 }
+fn c7() -> &'static u8 { g as &u8 } //~ E0605
+fn d3(z: [String; 2]) { let f = || { let _ = z[1]; }; f(); drop(z); }
+fn main() {}
+//# silent5-statements-and-casts-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn g() {}
+fn a1(p: *const u8) { p as bool; } //~ E0054
+fn a2(p: *const u8) { p as char; } //~ E0604
+fn a3(p: char) { p as bool; } //~ E0054
+fn a4(p: fn()) { p as bool; } //~ E0054
+fn a5(p: fn()) { p as char; } //~ E0604
+fn a6(p: bool) { p as char; } //~ E0604
+fn a7(p: f32) { p as char; } //~ E0604
+fn a8() { g as bool; } //~ E0054
+fn a9(p: *const str) { p as bool; } //~ E0054
+fn b1(p: &u8) { p as bool; } //~ E0606
+fn b2(p: &u8) { p as char; } //~ E0606
+fn b3(p: char) { p as char; p as u8; }
+fn b4(p: bool) { p as bool; }
+fn b5(p: i8) { p as char; } //~ E0604
+fn b6(p: u8) { p as char; }
+fn b9(p: Box<str>) { *p; } //~ E0161
+fn c3(p: &str) { &*p; (*p).len(); }
+fn c5(p: &str) { p == p; *p == *p; *p < *p; }
+fn c7() { Box::<str>::new(loop {}); } //~ E0599
+fn c8() { std::rc::Rc::<[u8]>::new(loop {}); } //~ E0599
+fn c9(b: Box<str>) { Box::<str>::into_raw(b); }
+fn main() {}
+//# silent5-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::{fmt::{Debug, Display}, collections::*, ops::*, rc::Rc, borrow::Cow, cell::*, sync::*, marker::PhantomData, iter::*}; struct N; #[derive(Clone)] struct C; trait T {} impl T for C {} struct Q<A: T>(A); trait G<A: T> {} trait Un<A: ?Sized> {}
+trait A1: Clone { fn f(self) -> Self; fn g(x: Option<Self>); } trait A2: Default + Copy { fn f() -> Vec<Self>; } trait A3: Sized { fn f(self) {} } trait A4 { fn f(self) where Self: Sized {} fn g(self); fn h(self) -> Self where Self: Sized { self } } trait A5: A1 { fn k(self) {} fn m() -> (Self, Self); } trait A6: Into<Self> {} trait A7: PartialEq + Add<Output = Self> + Sized {} trait A8 where Self: Sized { fn f(self) {} } trait A9: Copy + Iterator { fn f(self) -> Option<Self::Item> { None } }
+struct S1<A: ?Sized>(PhantomData<A>, u8, A); struct S2<'a>(&'a str, &'a [u8], Box<str>, Rc<[u8]>, Arc<dyn Debug>, Cow<'a, str>, Cow<'a, [u8]>, Box<dyn Fn(&str) -> Box<str>>); struct S3<A: ?Sized> { a: *const A, b: Box<A>, c: RefCell<A> } struct S4([u8]); struct S5 { a: u8, b: str } struct S6(Mutex<[u8; 2]>, &'static Mutex<[u8]>, RwLock<u8>); struct S7<A: T>(Q<A>); struct S8<A>(Vec<A>, HashMap<A, Vec<A>>, BTreeMap<A, A>) where A: Clone; struct S9<I: Iterator>(Peekable<I>, Option<I::Item>, Fuse<I>); struct Sa<I>(Peekable<I>) where I: Iterator; struct Sb<A: T + ?Sized>(Box<A>); struct Sc<A: IntoIterator>(A::IntoIter, A::Item);
+fn f1(x: &str, y: &[u8], z: &dyn Debug, w: Box<str>, v: Rc<RefCell<dyn Debug>>, u: *const str, t: &mut [Box<str>]) {} fn f2(x: Q<C>) -> Option<Q<C>> { None } fn f3<A: T>(x: Q<A>, y: impl G<A>) {} fn f4<A: Un<str> + Un<[u8]> + Un<dyn Debug>>(x: A) {} fn f5(x: &S1<str>) {}
+fn f6<A>(x: &A) where for<'a> &'a A: IntoIterator, A: Clone {} fn f7<A, B>(x: A) -> <A as Add<B>>::Output where A: Add<B> { loop {} } fn f8<A: Iterator<Item = B>, B: Iterator>(x: A) -> Option<B::Item> { None } fn f9<A: Deref<Target = B>, B: ?Sized + Debug>(a: A) {} fn g1<A: ?Sized + Debug>(a: &A, b: Box<A>, c: &S1<A>) {} fn g2<A: AsRef<str>>(a: A) -> impl Iterator<Item = String> + Clone { vec![String::new()].into_iter() }
+fn g3<K: std::hash::Hash + Eq, V>(m: &HashMap<K, V>, e: hash_map::Entry<'_, K, V>) {} fn g4(b: BinaryHeap<u8>, c: binary_heap::PeekMut<'_, u8>) {} fn g5<A: ToOwned + ?Sized>(c: Cow<'_, A>) -> A::Owned { c.into_owned() } fn g6(l: LazyLock<String>, m: MutexGuard<'_, [u8]>, r: Ref<'_, str>) {}
+impl<A: T> Q<A> { fn n(self) -> A { self.0 } } impl<A: T> G<A> for Vec<A> {} impl<A: T + ?Sized> T for Box<A> {} impl<A: ?Sized> Un<A> for u8 {} impl Un<str> for u16 {} impl T for str {} impl T for [u8] {} impl T for dyn Debug {} impl<A: T> T for [A] {} impl<A: T> T for (A, A) {} impl<A: ?Sized + T> T for &A {}
+trait B1 { type X: ?Sized; type Y: G<C>; type Z<'a>: Iterator where Self: 'a; fn f(x: &Self::X) -> &Self::X; } struct Bv; impl G<C> for Bv {} impl B1 for u8 { type X = str; type Y = Bv; type Z<'a> = std::vec::IntoIter<u8>; fn f(x: &str) -> &str { x } } trait B2<A: T = C> {} trait B3<A = Self> where A: ?Sized {} trait B4: B3 {} trait B5 { const C: Self; const D: Option<&'static u8>; } impl B5 for u8 { const C: u8 = 1; const D: Option<&'static u8> = None; }
+struct D1<A: T = C>(A); struct D2<A = N, B = Vec<A>>(A, B); struct D3<A: ?Sized = str>(Box<A>); struct D4<A, B: T = A>(A, B); static K1: &str = "a"; const K2: &[&str] = &["a"]; static K3: Option<Q<C>> = None; const K4: [Option<Box<dyn Debug>>; 2] = [None, None]; type Y1<A> = Q<A>; type Y2 = Vec<str>;
+fn h1() where C: T, u8: Copy, Vec<u8>: Clone, for<'a> &'a u8: Copy {} fn h2<'a>(x: Q<&'a C>) {} enum E1<A: T> { V(Q<A>), W { x: Box<E1<A>> } } union U1 { a: u8, b: std::mem::ManuallyDrop<Q<C>> } #[derive(Clone, Debug, PartialEq, Default)] struct E2<A: Copy>(A, Vec<A>); #[derive(Debug)] struct E3<'a, A: ?Sized>(&'a A); #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] enum E4<A, B: T> { A(A), B(Box<B>) }
+fn main() {}
+//# silent5-bodies-right
+// rf: bodies
+#![allow(warnings)]
+pub fn a1(z: [String; 2]) { let f = || { let _ = z[1]; }; f(); drop(z); }
+pub fn a2(z: [u8; 2], i: usize) { let f = || { let _ = z[i]; }; f(); }
+pub fn a3(z: &[u8], i: usize) { let f = || { let _ = z[i]; }; f(); }
+pub fn a4(z: (Vec<u8>, u8)) { let f = || { let _ = z.0[1]; }; f(); }
+pub fn a5(z: Box<[u8; 2]>) { let f = || { let _ = z[1]; }; f(); }
+pub fn a6(z: ([u8; 2], u8)) { let f = || { let _ = z.0[1]; }; f(); }
+pub fn a7(z: [[u8; 2]; 2]) { let f = || { let _ = z[1][0]; }; f(); }
+fn g() {} fn h(x: u8) -> u8 { x } unsafe extern "C" { fn puts(x: *const u8) -> i32; }
+pub fn b1() -> usize { g as usize }
+pub fn b2() -> *const u8 { g as *const u8 }
+pub fn b3() -> *const () { h as *const () }
+pub fn b4() -> *mut u8 { puts as *mut u8 }
+pub fn b5() -> usize { h as fn(u8) -> u8 as usize }
+pub fn b6() -> u8 { g as u8 }
+pub fn b7(p: fn()) -> usize { p as usize }
+pub fn b8() -> *const u8 { std::mem::size_of::<u8> as *const u8 }
+struct S2 { a: i32, b: u8 }
+pub fn c1() -> i32 { let mut a = 1; S2 { a, .. } = S2 { a: 2, b: 1 }; a }
+pub fn c2(s: S2) { S2 { .. } = s; }
+pub fn c3(s: S2) -> u8 { let b; S2 { b, a: _ } = s; b }
+pub fn a8(mut z: [String; 2]) { let mut f = || { z[1].push('a'); let _ = z[0]; }; f(); }
+pub fn a9(z: (Box<[u8]>, u8), i: usize) -> u8 { let f = move || { let _ = z.0[i]; z.0[1] }; f() }
+pub fn d1(z: Vec<[u8; 2]>) { let f = || { let _ = z[1][0]; }; f(); }
+pub fn d2(z: *const [u8; 2]) { let f = || unsafe { let _ = (*z)[1]; }; f(); }
+pub fn d3(z: &mut [u8]) { let mut f = || { let _ = z[1]; z[0] = 2; }; f(); }
+pub fn b9() -> [usize; 2] { [h as fn(_) -> _ as usize, std::mem::swap::<u8> as usize] }
+struct T3(u8);
+pub fn e1() -> usize { T3 as usize }
+pub fn e2() -> usize { Some::<u8> as usize }
+pub struct S3 { x: i32, y: u8 }
+pub fn c4(z: (i32, S3)) -> i32 { let (mut a, mut b); (a, S3 { x: b, .. }) = z; [a, .., b] = [1, 2, 3]; a + b }
+fn main() {}

@@ -1197,6 +1197,20 @@
 
 (defn- unsized? [t] (#{:slice :str :dyn} (first (shallow t))))
 
+(defn- surely-unsized?
+  "rust-silent-5-1224: unsized?, and a tuple or a struct whose last field surely is (adt_sizedness_constraint): the crate's by its fields, a
+  library's by std-hidden's facts (Path, OsStr, `RefCell<str>`)"
+  [t]
+  (loop [t (shallow t) n 0]
+    (case (when (and (vector? t) (< n 16)) (first t))
+      (:slice :str :dyn) true
+      :tuple (if-let [e (last (second t))] (recur (shallow e) (inc n)) false)
+      :adt (let [d (second t) args (nth t 2 [])]
+             (cond (string? d) (let [i (std-hidden/tail d)] (cond (= :never i) true (and i (< (long i) (count args))) (recur (shallow (nth args i)) (inc n)) :else false))
+                   (= "Struct" (:kind (c/def-of d))) (if-let [[_ ft] (last (adt-fields d args))] (recur (shallow ft) (inc n)) false)
+                   :else false))
+      false)))
+
 (declare supertraits-of)
 
 (defn dyn-implements?
@@ -1417,6 +1431,12 @@
         (vector? t) (if (tvar? t) (let [s (shallow t)] (if (tvar? s) s (open-holes s))) (mapv open-holes t))
         :else t))
 
+(defn- asks-sized? "Whether the trait D says `Self: Sized` itself" [d]
+  (boolean (some (fn [[t as]] (and (= (c/lang "sized") (or (c/ext-of-local t) t)) (= [:param 0] (take 2 (first as)))))
+                 (if (number? d)
+                   (for [c (try (c/explicit-clauses d) (catch Exception _ [])) :when (= :trait (first c))] (second c))
+                   (for [p (:predicates (get (:traits c/*si*) d)) :when (= 'trait (head p))] [(nth p 1) (mapv c/sty->ty (nth p 2))])))))
+
 (defn holds?
   "Selection of a trait clause [TRAIT ARGS] (the solver's slice, RF8): Sized by the self type, a variable or a parameter
   assumed (an accepted program's obligation), else an impl whose header unifies and whose own clauses hold"
@@ -1432,13 +1452,16 @@
       (if (= :param (first self))
         (let [env (param-env)
               of-self (filter (fn [cl] (and (= :trait (first cl)) (= self (shallow (first (second (second cl))))))) env)
-              sized? (fn [cl] (= (c/lang "sized") (let [d (first (second cl))] (or (c/ext-of-local d) d))))]
+              ;; (rust-silent-5-1224: and a trait that asks `Self: Sized`, `trait T: Clone { fn f(self) {} }`; trait-supers leaves that clause out)
+              sized? (fn [cl] (let [d (first (second cl))] (or (= (c/lang "sized") (or (c/ext-of-local d) d)) (asks-sized? d))))]
           (or (empty? of-self) (boolean (some sized? of-self))))
-        (not (unsized? self)))
+        (not (if *ask* (surely-unsized? self) (unsized? self))))
       ;; (RF13c: in marker.rs these are the root file's own traits)
       (#{(c/lang "meta_sized") (c/lang "pointee_sized")} (or (c/ext-of-local tr) tr)) true
       ;; RF13e: Destruct holds for every type (its builtin candidate; the `[const]` bounds' constness is not checked here)
       (= (or (c/ext-of-local tr) tr) (c/lang "destruct")) true
+      ;; (rust-silent-5-1224: every type has the builtin traits Pointee and DiscriminantKind, `<T as Pointee>::Metadata` of a `T: ?Sized`)
+      (contains? #{"core::ptr::metadata::Pointee" "core::marker::DiscriminantKind"} (or (c/ext-of-local tr) tr)) true
       ;; RF19: the builtin Tuple (assemble_candidate_for_tuple): a tuple type implements it (`Args: Tuple` of the Fn traits'
       ;; impls, Box's `impl<Args: Tuple, F: Fn<Args> + ?Sized, A: Allocator> Fn<Args> for Box<F, A>`); a variable or a
       ;; parameter falls through to the rules below, any other type has no candidate
@@ -1984,6 +2007,61 @@
                                   :else t))]
         (binding [*call-scope* {} *closure-caps* caps] (clauses-met! (mapv own cs) who))))))
 
+(defn- bare "The parameters' own arguments of D's clauses" [cs args] (for [c cs :when (= :trait (first c))] [(first (second c)) (c/subst (second (second c)) args)]))
+
+(defn- adt-needs
+  "What the type D asks of its arguments, [TRAIT ARGS] each: the crate's own by its clauses, a library's by std-hidden's facts"
+  [d args]
+  (if (number? d)
+    (bare (c/explicit-clauses d) args)
+    (let [may (std-hidden/unsized-params d)]
+      (concat (for [[i a] (map-indexed vector args) :when (and (vector? a) (not (c/region? a)) (not (#{:cval :cparam :cexpr :cpath} (first a))) (not (may i)))] ["core::marker::Sized" [a]])
+              (for [[i t] (std-hidden/needs d) :when (< (long i) (count args))] [t [(nth args i)]])))))
+
+(defn trait-needs
+  "What a bound by the trait TR at ARGS (its Self first) asks of its other arguments: the clauses of the trait but its Self's own"
+  [tr args]
+  (let [cs (if (number? tr) (c/explicit-clauses tr)
+               (for [p (:predicates (get (:traits c/*si*) tr)) :when (= "trait" (name (first p)))] [:trait [(nth p 1) (mapv c/sty->ty (nth p 2))]]))]
+    (bare (remove #(and (= :trait (first %)) (= [:param 0] (take 2 (first (second (second %)))))) cs) args)))
+
+(defn bound-region? "Whether X names a lifetime a binder within it, or around it, binds" [x] (boolean (some #(and (vector? %) (= :re-bound (first %))) (tree-seq coll? seq x))))
+
+(defn- has-erased? [x] (boolean (some #(= [:re-erased] %) (tree-seq coll? seq x))))
+
+(defn wf-needs
+  "WfPredicates (rustc_trait_selection's wf.rs): the clauses the type T, as written, asks for: an ADT's, Sized of a slice's, an array's and a
+  tuple's elements, the trait of an associated type's projection. A trait object's own trait asks nothing here, what is within it does.
+  IN: within a binder, where a clause that names its lifetimes is not asked (`for<'a> fn(Q<&'a N>)`)"
+  [t & [in]]
+  (let [in (or in (and (vector? t) (contains? #{:fnptr :dyn} (first t))))
+        own (when (and (vector? t) (keyword? (first t)))
+              (case (first t)
+                :adt (adt-needs (second t) (vec (nth t 2)))
+                (:slice :array) [["core::marker::Sized" [(second t)]]]
+                :tuple (for [e (butlast (second t))] ["core::marker::Sized" [e]])
+                :proj (let [tr (c/def-parent (second t)) n (if (number? tr) (count (c/all-params (c/generics-of tr))) (count (:generics (get (:traits c/*si*) tr))))
+                            as (vec (take n (nth t 2)))]
+                        (when (and tr (pos? (long n))) (cons [tr as] (trait-needs tr as))))
+                nil))]
+    (concat (if in (remove #(or (bound-region? %) (has-erased? %)) own) own)
+            (when-not (and (vector? t) (c/region? t))
+              (mapcat #(when (coll? %) (wf-needs % in)) (cond (map? t) (vals t) (and (vector? t) (= :opaque (first t))) (nth t 3 nil) :else t))))))
+
+(defn- body-needs
+  "rust-silent-5-1224: what the types of the body being checked ask for, impl-clauses': of every expression and pattern a type whose own
+  clauses hold (its functions' arguments too), a known size of a name bound by value and of a closure's parameters and output; the planted
+  faults rf-wf-bodies, rf-wf-locals. Within a function pointer or a trait object a clause with a lifetime is not asked: the binder's may be it"
+  []
+  (let [xs (vals @*extra*) ts (distinct (concat (keep :ty xs) (mapcat (comp rest :callee) xs)))
+        size? (fn [t] (contains? #{:slice :str :dyn :adt :tuple :param :proj} (first t)))
+        sized (fn [ts] (when (and (not= *fault* "rf-wf-locals") (not (has-feature? "unsized_fn_params")) (not (has-feature? "unsized_locals"))) (for [t ts] ["core::marker::Sized" [t]])))
+        closures (distinct (filter #(and (vector? %) (= :closure (first %)) (not (c/lib-closure? %))) (mapcat #(tree-seq vector? seq %) ts)))]
+    (distinct (filter (fn [[tr as]] (or (not= tr "core::marker::Sized") (let [t (first as)] (and (vector? t) (size? t)))))
+                      (concat (when (not= *fault* "rf-wf-bodies") (mapcat wf-needs ts))
+                              (sized (for [x xs :when (= :no (first (:mode x)))] (:ty x)))
+                              (sized (mapcat (fn [c] (let [s (closure-sig c)] (conj (vec (:inputs s)) (:output s)))) closures)))))))
+
 (defn- unmet-bounds!
   "rust-refuse-2-1223, select_all_obligations_or_error's: E0277, E0271, the first function used, or value made a trait object, whose clauses
   surely fail at the body's end; in the order of the body's expressions; and an unstable library's function used, E0658"
@@ -2000,6 +2078,7 @@
               (refuse-call! (str "E0658: use of unstable library feature `" f "` (`" d "`)"))))
           (refuse-async! d "a use of")
           (clauses-met! (callee-clauses d args) (str "required by `" (if (number? d) (binding [c/*in-value* true] (c/print-def-path d [])) d) "`")))
+        (doseq [c (body-needs)] (clauses-met! [c] "required for a type to be well-formed or of a known size"))
         (doseq [c @*needs*]
           (if (map? c) (clauses-met! (opaque-needs c) "required by the function's `impl Trait`") (clauses-met! [c] "required for a trait object")))))))
 
@@ -2817,6 +2896,13 @@
                   (when-let [v (some #(when (= nm (variant-name %)) %) (map #(if (map? %) (or (:path %) (:id %)) %) (variants-any (second st))))]
                     (if (= "fn" (variant-ctor-kind v)) [:fndef (if (number? v) (:ctor (c/def-of v)) (str v "::{constructor#0}")) (nth st 2)] st))))
               (not-in-scope! (:scope path) bty (:ident (peek segs)) #(probe-assoc-fn bty (:ident (peek segs))))
+              ;; (rust-silent-5-1224: an inherent impl's function whose bounds the type written does not meet, `Vec::<str>::new()`: it was taken)
+              (let [st (shallow bty) nm (:ident (peek segs))]
+                (when (and *refuse-calls* *call-scope* (= :adt (first st)) (not= *fault* "rf-wf-bodies"))
+                  (when-let [ip (some (fn [ip] (when (impl-item ip nm) ip)) (concat (map first (local-impls false nil st)) (inherent-paths st)))]
+                    (when (some (fn [[i as self]] (let [sn (snapshot) r (and (try-unify self st) (not (bounds-may-hold? i as)))] (rollback! sn) r))
+                                (if (number? ip) (filter #(= ip (first %)) (local-impls false nil st)) [(std-impl-instance ip)]))
+                      (refuse-call! (str "E0599: `" nm "` of `" (print-fact-ty st) "` is of an impl whose bounds it does not meet"))))))
               ;; a parameter's (a trait's Self): the trait's associated constant or function
               (when (= :param (first (shallow bty)))
                 (some (fn [g] (let [d (c/def-of (:def g))]
@@ -3511,6 +3597,7 @@
         (let [[l1 c1] (lc off) [l2 c2] (lc end)] [l1 c1 l2 c2])))))
 
 (def ^:private fn-traits #{"core::ops::function::Fn" "core::ops::function::FnMut" "core::ops::function::FnOnce"})
+(defn fn-trait? [d] (contains? fn-traits d))
 
 (defn- deduce-closure-sig
   "deduce_closure_signature: from the expectation (a variable whose pending obligations name a Fn trait, a trait object of
@@ -4497,7 +4584,11 @@
                               bt))
            (set! *env* (conj *env* @env))
            (when (:init s) t))
-    :semi (check-expr (:expr s) nil)
+    ;; (rust-silent-5-1224: a place of no known size read as a statement, `*p;` of a &str, is a move of it, E0161; the planted fault rf-wf-locals)
+    :semi (let [t (check-expr (:expr s) nil)]
+            (when (and *refuse-calls* (#{:field :index :unary :block :if :match} (:kind (:expr s))) (not= *fault* "rf-wf-locals") (surely-unsized? t))
+              (refuse-call! (str "E0161: cannot move a value of type `" (print-fact-ty t) "`: its size cannot be statically determined")))
+            t)
     ;; check_expr_has_type_or_error(unit): a diverging expression statement coerced to `()` (NeverToAny)
     :expr (let [t (check-expr (:expr s) unit)] (when (= [:never] (shallow t)) (coerce! (:expr s) t unit)) t)
     nil))
@@ -4869,7 +4960,11 @@
                 ;; first for every cast, try_coercion_cast): a deref coercion (`&call_it(..) as &str` of a `&String`,
                 ;; box-fnonce.rs), an unsizing one (`&tmp as &dyn Debug`, thread-local-static-reference-70673.rs), a reborrow
                 (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2)))))
-        (let [sn (snapshot)] (when-not (coerce! x from to) (rollback! sn) (array-ptr-cast! x from to)))))))
+        (let [sn (snapshot)] (when-not (coerce! x from to) (rollback! sn) (array-ptr-cast! x from to))))
+      ;; (rust-silent-5-1224: do_check's FnDef: a function item cast to an integer or a raw pointer is made a function pointer first)
+      (when (and (= :fndef (first f)) (not (tvar? t)) (not= :fnptr (first t)) (not= *fault* "rf-item-cast"))
+        (let [s (c/fndef-sig (second f)) sig (erase (c/subst* (select-keys s [:inputs :output]) (vec (nth f 2))))]
+          (coerce! x from [:fnptr (cond-> sig (:safety s) (assoc :safety (:safety s)) (:abi s) (assoc :abi (:abi s)) (:variadic s) (assoc :c-variadic true))]))))))
 
 (defn- fix-scalar-builtins!
   "writeback's fix_scalar_builtin_expr: an operator both of whose operands ended scalar is builtin, its by-reference
