@@ -1440,6 +1440,455 @@
       (binding [*depth* 1] (event! f))))
   (load! :ref 0))
 
+;; ---- indy (round 2): invokedynamic by bootstraps of the program's own: static arguments of every constant kind, a call site
+;; at a join and in a loop (linked once, its target reused, a mutable one's changed), bootstraps that fail, a recursive one, a
+;; call site class's constructor as the bootstrap, string concatenation's recipes
+
+(def ^:private MT "Ljava/lang/invoke/MethodType;")
+(def ^:private MH "Ljava/lang/invoke/MethodHandle;")
+(def ^:private CS "Ljava/lang/invoke/CallSite;")
+(def ^:private CCS "java/lang/invoke/ConstantCallSite")
+(def ^:private MCS "java/lang/invoke/MutableCallSite")
+(def ^:private MHS "java/lang/invoke/MethodHandles")
+(defn- bsm-desc [params ret] (str "(" lookup-desc STR MT (apply str params) ")" ret))
+
+(defn- const-mh!
+  "[.. I] to [.. MH]: MethodHandles.constant(int.class, the int), of type ()I."
+  []
+  (invoke! 'invokestatic [:method "java/lang/Integer" "valueOf" "(I)Ljava/lang/Integer;"])
+  (emit! ['getstatic [:field "java/lang/Integer" "TYPE" "Ljava/lang/Class;"]]) (emit! ['swap])
+  (invoke! 'invokestatic [:method MHS "constant" (str "(Ljava/lang/Class;Ljava/lang/Object;)" MH)]))
+
+(defn- drop-params!
+  "[.. MH] to [.. MH]: the handle with the parameters of the method type in slot n put before its own (dropArguments)."
+  [n]
+  (iconst! 0) (load! :ref n)
+  (invoke! 'invokevirtual [:method "java/lang/invoke/MethodType" "parameterList" "()Ljava/util/List;"])
+  (invoke! 'invokestatic [:method MHS "dropArguments" (str "(" MH "ILjava/util/List;)" MH)]))
+
+(defn- int-site!
+  "[..] to [.. ConstantCallSite]: of the int (value) leaves, its parameters those of the method type in slot n."
+  [value n]
+  (emit! ['new CCS]) (emit! ['dup]) (value) (const-mh!) (drop-params! n)
+  (invoke! 'invokespecial [:method CCS "<init>" (str "(" MH ")V")]))
+
+(defn- hash!
+  "[.. v] to [.. I]: a value of a static argument's kind k as an int HotSpot gives the same on any run."
+  [k]
+  (case k
+    :int nil
+    :long (invoke! 'invokestatic [:method "java/lang/Long" "hashCode" "(J)I"])
+    :float (invoke! 'invokestatic [:method "java/lang/Float" "floatToRawIntBits" "(F)I"])
+    :double (do (invoke! 'invokestatic [:method "java/lang/Double" "doubleToRawLongBits" "(D)J"])
+                (invoke! 'invokestatic [:method "java/lang/Long" "hashCode" "(J)I"]))
+    :string (invoke! 'invokevirtual [:method "java/lang/String" "hashCode" "()I"])
+    :class (do (invoke! 'invokevirtual [:method "java/lang/Class" "getName" "()Ljava/lang/String;"])
+               (invoke! 'invokevirtual [:method "java/lang/String" "hashCode" "()I"]))
+    :mtype (do (invoke! 'invokevirtual [:method "java/lang/Object" "toString" "()Ljava/lang/String;"])
+               (invoke! 'invokevirtual [:method "java/lang/String" "hashCode" "()I"]))
+    :mh (do (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "type" (str "()" MT)])
+            (invoke! 'invokevirtual [:method "java/lang/Object" "toString" "()Ljava/lang/String;"])
+            (invoke! 'invokevirtual [:method "java/lang/String" "hashCode" "()I"]))
+    :obj (invoke! 'invokestatic [:method "java/util/Objects" "hashCode" "(Ljava/lang/Object;)I"])
+    :array (invoke! 'invokestatic [:method "java/util/Arrays" "hashCode" "([Ljava/lang/Object;)I"])))
+
+(defn- static-arg
+  "One static argument of kind k: [CONSTANT PARAMETER-DESC HASH-KIND]; boxable? whether an Object parameter may take it."
+  [k]
+  (let [as-obj (fn [[c p h]] (if (pct? 30) [c "Ljava/lang/Object;" :obj] [c p h]))]
+    (case k
+      :int (as-obj [[:int (pick int-corners)] "I" :int])
+      :long (as-obj [[:long (pick long-corners)] "J" :long])
+      :float (as-obj [[:float (pick float-corners)] "F" :float])
+      :double (as-obj [[:double (pick double-corners)] "D" :double])
+      :string (as-obj [[:string (pick strings)] STR :string])
+      :class [[:class (pick ["java/lang/String" "[I" (main) "[[J" "java/lang/Runnable"])] "Ljava/lang/Class;" :class]
+      :mtype [[:mtype (pick ["()V" "(IJ)D" "([Ljava/lang/String;)Ljava/lang/Object;" "(ZBCSFD)I"])] MT :mtype]
+      :mh [(pick [[:mh 6 [:method "java/lang/Integer" "bitCount" "(I)I"]] [:mh 5 [:method "java/lang/String" "length" "()I"]]
+                  [:mh 9 [:imethod "java/lang/CharSequence" "length" "()I"]] [:mh 2 [:field "java/lang/Integer" "MIN_VALUE" "I"]]
+                  [:mh 8 [:method SB "<init>" "(Ljava/lang/String;)V"]] [:mh 4 [:field (main) "log" STR]]])
+           MH :mh]
+      :dynamic (case (rnd 4)
+                 0 [[:dynamic (bsm! [(cb "primitiveClass" "" "Ljava/lang/Class;") []]) (pick ["I" "J" "Z" "D"]) "Ljava/lang/Class;"]
+                    "Ljava/lang/Class;" :class]
+                 1 [[:dynamic (bsm! [(cb "getStaticFinal" "" "Ljava/lang/Object;") []]) "MAX_VALUE" "I"] "I" :int]
+                 2 [[:dynamic (bsm! [(cb "nullConstant" "" "Ljava/lang/Object;") []]) "_" STR] "Ljava/lang/Object;" :obj]
+                 3 (let [[nm _] (own-bsm! false)]
+                     [[:dynamic (bsm! [[:mh 6 [:method (main) nm (str "(" lookup-desc "Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;")]] []])
+                       "_" "Ljava/lang/Object;"]
+                      "Ljava/lang/Object;" :obj])))))
+
+(defn- own-method!
+  "A private static method nm of the main class: its form added, nm."
+  [access nm desc body]
+  (add! :methods (build-method (main) access nm desc body))
+  nm)
+
+(defn- site-args!
+  "Arguments of the call site's descriptor d's parameters pushed."
+  [d]
+  (doseq [p (first (parse-desc d))]
+    (case p
+      "Ljava/lang/String;" (if (pct? 15) (emit! ['aconst_null]) (emit! ['ldc [:string (pick ["" "a" "xy" "hello" "-1"])]]))
+      "Z" (iconst! (rnd 2))
+      "C" (iconst! (long (int (pick [\a \Z \0 \space \~]))))
+      (expr! (desc->t p)))))
+
+(defn- indy! [b nm d] (emit! ['invokedynamic [:indy b nm d]]))
+
+(defn- indy-args!
+  "A call site whose bootstrap takes static arguments of several kinds, each hashed into the site's constant: the name's, the
+  type's and the arguments' hashes, the site's value; at times the bootstrap a varargs method of boxes."
+  []
+  (let [n (inc (rnd 5))
+        ks (vec (repeatedly n #(pick [:int :long :float :double :string :class :mtype :mh :dynamic])))
+        boxes? (and (pct? 25) (every? #{:int :long :float :double :string} ks))
+        args (mapv static-arg ks)
+        params (if boxes? ["[Ljava/lang/Object;"] (mapv second args))
+        nm (fresh-name "bsm")
+        d (pick ["()I" "(I)I" "(J)I" "(Ljava/lang/String;I)I" "(D)I"])
+        body (fn []
+               (int-site! (fn []
+                            (load! :ref 1) (hash! :string) (load! :ref 2) (hash! :mtype) (emit! ['iadd])
+                            (if boxes?
+                              (do (iconst! 31) (emit! ['imul]) (load! :ref 3) (hash! :array) (emit! ['iadd]))
+                              (reduce (fn [^long s [_ p h]]
+                                        (let [t (desc->t p)]
+                                          (iconst! 31) (emit! ['imul]) (load! (if (prim? t) t :ref) s) (hash! h) (emit! ['iadd])
+                                          (+ s (size t))))
+                                      3 args)))
+                          2)
+               (ret! CS))
+        _ (own-method! (if boxes? 0x008a 0x000a) nm (bsm-desc params CS) body)
+        b (bsm! [[:mh 6 [:method (main) nm (bsm-desc params CS)]] (mapv first args)])]
+    (event! (fn [] (site-args! d) (indy! b (pick ["m" "run" "x y" (str "n" (char 0x4e2d))]) d) :I))))
+
+(defn- counter-field! [] (let [c (fresh-name "n")] (add! :fields (field-form 0x000a c "I")) c))
+(defn- count! [c] (emit! ['getstatic [:field (main) c "I"]]) (iconst! 1) (emit! ['iadd]) (emit! ['dup]) (emit! ['putstatic [:field (main) c "I"]]))
+
+(defn- indy-loop!
+  "A call site run in a loop: linked once (its bootstrap counts its calls), its target reused; a mutable call site's target
+  changed after the first turn; at times a second site of the same bootstrap, linked on its own."
+  []
+  (let [c (counter-field!) mcs? (pct? 50) site (fresh-name "cs") nm (fresh-name "bsm")
+        _ (when mcs? (add! :fields (field-form 0x000a site (cdesc MCS))))
+        _ (own-method! 0x000a nm (bsm-desc [] CS)
+                       (fn []
+                         (if mcs?
+                           (do (emit! ['new MCS]) (emit! ['dup]) (count! c) (iconst! 7) (emit! ['imul]) (const-mh!)
+                               (invoke! 'invokespecial [:method MCS "<init>" (str "(" MH ")V")])
+                               (emit! ['dup]) (emit! ['putstatic [:field (main) site (cdesc MCS)]]))
+                           (int-site! (fn [] (count! c) (iconst! 7) (emit! ['imul])) 2))
+                         (ret! CS)))
+        b (bsm! [[:mh 6 [:method (main) nm (bsm-desc [] CS)]] []])
+        again? (pct? 40) retarget? (and mcs? (pct? 70))]
+    (event! (fn []
+              (let [acc (fresh-slot :I)]
+                (iconst! 0) (store! :I acc)
+                (let [k (counted! (+ 2 (rnd 3))) head (lbl)]
+                  (frozen! (fn []
+                             (place! head)
+                             (indy! b "m" "()I") (load! :I acc) (emit! ['iadd]) (store! :I acc)
+                             (when retarget?
+                               (emit! ['getstatic [:field (main) site (cdesc MCS)]]) (load! :I k) (const-mh!)
+                               (invoke! 'invokevirtual [:method MCS "setTarget" (str "(" MH ")V")]))
+                             (iinc! k -1) (load! :I k) (jump! 'ifgt head)))
+                  (uncount! k))
+                (when again? (indy! b "m" "()I") (load! :I acc) (emit! ['iadd]) (store! :I acc))
+                (load! :I acc) (emit! ['getstatic [:field (main) c "I"]]) (iconst! 1000) (emit! ['imul]) (emit! ['iadd])
+                :I)))))
+
+(defn- indy-join!
+  "A call site at a join: reached by two branches' values, or the head of a loop (its back edge), its target a static
+  argument's method handle (asType'd at times)."
+  []
+  (let [nm (fresh-name "bsm")
+        _ (own-method! 0x000a nm (bsm-desc [MH] CS)
+                       (fn []
+                         (emit! ['new CCS]) (emit! ['dup]) (load! :ref 3)
+                         (when (pct? 30) (load! :ref 2) (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "asType" (str "(" MT ")" MH)]))
+                         (invoke! 'invokespecial [:method CCS "<init>" (str "(" MH ")V")])
+                         (ret! CS)))
+        target (pick [[:method "java/lang/Integer" "bitCount" "(I)I"] [:method "java/lang/Integer" "reverse" "(I)I"]
+                      [:method "java/lang/Integer" "highestOneBit" "(I)I"] [:method "java/lang/Math" "abs" "(I)I"]
+                      [:method "java/lang/Integer" "signum" "(I)I"]])
+        b (bsm! [[:mh 6 [:method (main) nm (bsm-desc [MH] CS)]] [[:mh 6 target]]])]
+    (event! (fn []
+              (if (pct? 50)
+                (let [then (lbl) join (lbl)]
+                  (branch! then) (expr! :I) (jump! 'goto join) (place! then) (expr! :I) (place! join)
+                  (indy! b "j" "(I)I"))
+                (let [acc (fresh-slot :I)]
+                  (iconst! 0) (store! :I acc)
+                  (let [k (counted! (+ 2 (rnd 3))) head (lbl)]
+                    (frozen! (fn []
+                               (place! head)
+                               (load! :I k) (indy! b "j" "(I)I") (load! :I acc) (emit! ['iadd]) (store! :I acc)
+                               (iinc! k -1) (load! :I k) (jump! 'ifgt head)))
+                    (uncount! k))
+                  (load! :I acc)))
+              :I))))
+
+(def ^:private fail-kinds
+  [:throw-ise :throw-error :throw-linkage :null :wrong-type :not-cs :arity :no-method :bad-arg :site-type])
+
+(defn- indy-fail!
+  "A call site whose bootstrap fails, by each way (an exception, an error, null, a call site of another type, no call site, the
+  wrong arity, no such method, a static argument that does not resolve), its site run twice: the error, then again."
+  []
+  (let [k (pick fail-kinds) nm (fresh-name "bsm") f (fresh-name "f")
+        throw-new! (fn [c] (new-obj! c) (end! 'athrow))
+        [params ret body]
+        (case k
+          :throw-ise [[] CS #(throw-new! "java/lang/IllegalStateException")]
+          :throw-error [[] CS #(throw-new! "java/lang/AssertionError")]
+          :throw-linkage [[] CS #(throw-new! "java/lang/IncompatibleClassChangeError")]
+          :null [[] CS #(do (emit! ['aconst_null]) (ret! CS))]
+          :wrong-type [[] CS #(do (emit! ['new CCS]) (emit! ['dup])
+                                  (emit! ['lconst_1]) (invoke! 'invokestatic [:method "java/lang/Long" "valueOf" "(J)Ljava/lang/Long;"])
+                                  (emit! ['getstatic [:field "java/lang/Long" "TYPE" "Ljava/lang/Class;"]]) (emit! ['swap])
+                                  (invoke! 'invokestatic [:method MHS "constant" (str "(Ljava/lang/Class;Ljava/lang/Object;)" MH)])
+                                  (invoke! 'invokespecial [:method CCS "<init>" (str "(" MH ")V")]) (ret! CS))]
+          :not-cs [[] "Ljava/lang/Object;" #(do (iconst! 1) (invoke! 'invokestatic [:method "java/lang/Integer" "valueOf" "(I)Ljava/lang/Integer;"])
+                                                (ret! "Ljava/lang/Object;"))]
+          :arity [["I"] CS #(do (int-site! (fn [] (load! :I 3)) 2) (ret! CS))]
+          :bad-arg [["Ljava/lang/Class;"] CS #(do (int-site! (fn [] (iconst! 5)) 2) (ret! CS))]
+          (:no-method :site-type) [[] CS #(do (int-site! (fn [] (iconst! 5)) 2) (ret! CS))])
+        _ (own-method! 0x000a nm (bsm-desc params ret) body)
+        hd [:mh 6 [:method (main) (if (= k :no-method) (str nm "_none") nm) (bsm-desc params ret)]]
+        b (bsm! [hd (if (= k :bad-arg) [[:class (helper-class "Nope")]] [])])
+        sd (if (= k :site-type) "()J" "()I")
+        _ (own-method! 0x000a f (str "()" (subs sd 2)) (fn [] (indy! b "f" sd) (ret! (desc->t (subs sd 2)))))]
+    (dotimes [_ 2]
+      (event! (fn [] (invoke! 'invokestatic [:method (main) f (str "()" (subs sd 2))]) (desc->t (subs sd 2)))))))
+
+(defn- indy-rec!
+  "A bootstrap that runs its own call site again (its depth by a counter): the innermost linkage the site's, the outer
+  bootstraps' call sites discarded (JVMS 5.4.3.6); the site then run again."
+  []
+  (let [c (counter-field!) nm (fresh-name "bsm") f (fresh-name "r") depth (+ 2 (rnd 3))
+        d (bsm-desc [] CS)
+        b (bsm! [[:mh 6 [:method (main) nm d]] []])]
+    (own-method! 0x000a nm d
+                 (fn []
+                   (let [deep (lbl) j (lbl)]
+                     (count! c) (store! :I 3)
+                     (load! :I 3) (iconst! depth) (jump! 'if_icmpge deep)
+                     (invoke! 'invokestatic [:method (main) f "()I"]) (jump! 'goto j)
+                     (place! deep) (iconst! 0)
+                     (place! j) (store! :I 4)
+                     (int-site! (fn [] (load! :I 3) (iconst! 100) (emit! ['imul]) (load! :I 4) (emit! ['iadd])) 2)
+                     (ret! CS))))
+    (own-method! 0x000a f "()I" (fn [] (indy! b "r" "()I") (ret! :I)))
+    (event! (fn [] (invoke! 'invokestatic [:method (main) f "()I"]) (emit! ['getstatic [:field (main) c "I"]]) (iconst! 1000) (emit! ['imul]) (emit! ['iadd]) :I))
+    (event! (fn [] (invoke! 'invokestatic [:method (main) f "()I"]) :I))))
+
+(defn- indy-ctor!
+  "A call site class of the statement's own (a ConstantCallSite) whose constructor is the bootstrap (REF_newInvokeSpecial):
+  its handle made before super(), this uninitialized beneath it."
+  []
+  (let [k (helper-class (str "C" (vswap! (:k *ctx*) inc))) v (pick int-corners)
+        cd (str "(" lookup-desc STR MT ")V")]
+    (add! :classes (class-form {:name k :super CCS
+                                :methods [(build-method k 0x0001 "<init>" cd
+                                                        (fn [] (load! :ref 0) (iconst! v) (const-mh!) (drop-params! 3)
+                                                          (invoke! 'invokespecial [:method CCS "<init>" (str "(" MH ")V")]) (ret! nil)))]}))
+    (let [b (bsm! [[:mh 8 [:method k "<init>" cd]] []]) d (pick ["()I" "(I)I" "(JI)I"])]
+      (event! (fn [] (site-args! d) (indy! b "c" d) :I)))))
+
+(defn- indy-concat!
+  "StringConcatFactory's makeConcatWithConstants: a recipe of text, arguments (\\1) of several kinds and constants (\\2)."
+  []
+  (let [pieces (vec (repeatedly (inc (rnd 5)) #(weighted [[3 :text] [5 :arg] [2 :const]])))
+        args (vec (for [p pieces :when (= p :arg)] (weighted [[4 "I"] [2 "J"] [1 "Z"] [1 "C"] [3 STR] [1 "F"] [1 "D"]])))
+        consts (vec (for [p pieces :when (= p :const)]
+                      (case (rnd 5) 0 [:string (pick ["" "k" "=>"])] 1 [:int (pick int-corners)] 2 [:long (pick long-corners)]
+                            3 [:float (pick float-corners)] 4 [:double (pick double-corners)])))
+        recipe (apply str (map #(case % :text (pick ["a" " " "<" "x=" ","]) :arg (char 1) :const (char 2)) pieces))
+        consts (if (pct? 5) (conj consts [:string "extra"]) consts)
+        d (str "(" (apply str args) ")" STR)
+        b (bsm! [[:mh 6 [:method "java/lang/invoke/StringConcatFactory" "makeConcatWithConstants"
+                         (str "(" lookup-desc STR MT STR "[Ljava/lang/Object;)" CS)]]
+                 (into [[:string recipe]] consts)])]
+    (event! (fn [] (site-args! d) (indy! b "makeConcatWithConstants" d) STR))))
+
+(def ^:private indy-events
+  [[3 [:args indy-args!]] [2 [:loop indy-loop!]] [2 [:join indy-join!]] [3 [:fail indy-fail!]] [1 [:rec indy-rec!]]
+   [1 [:ctor indy-ctor!]] [2 [:concat indy-concat!]]])
+
+(defn- indy-stmt! []
+  (dotimes [_ (+ 2 (rnd 4))]
+    (let [[k f] (weighted indy-events)]
+      (note! k)
+      (binding [*depth* 1] (f))))
+  (load! :ref 0))
+
+;; ---- uninit (round 2): objects before their <init> across branches, in locals, into a handler's range and a loop; a
+;; constructor that branches before super() (this uninitialized at the join), sets its own field first, or calls super()
+;; again in a handler; and what the verifier refuses (each its own class, its frames stated: VerifyError where it is used)
+
+(defn- uninit-class!
+  "The statement's class k (:U an object of v = 1000 / arg; :P a superclass of p = 100 / arg), once: its name."
+  [k]
+  (or (get @(:world *ctx*) k)
+      (let [nm (helper-class (name k)) f (if (= k :U) "v" "p") n (if (= k :U) 1000 100)]
+        (vswap! (:world *ctx*) assoc k nm)
+        (add! :classes (class-form {:name nm :fields [(field-form 0x0001 f "I")]
+                                    :methods [(build-method nm 0x0001 "<init>" "(I)V"
+                                                            (fn [] (load! :ref 0) (invoke! 'invokespecial [:method "java/lang/Object" "<init>" "()V"])
+                                                              (load! :ref 0) (iconst! n) (load! :I 1) (emit! ['idiv])
+                                                              (emit! ['putfield [:field nm f "I"]]) (ret! nil)))]}))
+        nm)))
+
+(defn- arg! [] (if (pct? 25) (iconst! (pick [0 1 -1 7])) (binding [*depth* (+ 1 (rnd 3))] (expr! :I))))
+(defn- init-u! [u] (invoke! 'invokespecial [:method u "<init>" "(I)V"]))
+(defn- get-v! [u] (emit! ['getfield [:field u "v" "I"]]))
+
+(defn- ctor-class!
+  "A class W of the statement's own, a subclass of P, its field w and its constructor <init>(I)V by body: its name."
+  [body]
+  (let [p (uninit-class! :P) w (helper-class (str "W" (vswap! (:k *ctx*) inc)))]
+    (add! :classes (class-form {:name w :super p :fields [(field-form 0x0001 "w" "I")]
+                                :methods [(build-method w 0x0001 "<init>" "(I)V" #(body w p))]}))
+    w))
+
+(defn- new-w!
+  "[..] to [.. I]: new W(arg), its w plus its p."
+  [w]
+  (emit! ['new w]) (emit! ['dup]) (arg!) (init-u! w)
+  (emit! ['dup]) (emit! ['getfield [:field w "w" "I"]]) (emit! ['swap])
+  (emit! ['getfield [:field (uninit-class! :P) "p" "I"]]) (emit! ['iadd]))
+
+(defn- raw-method
+  "A method form as it is, its frames stated (none: an empty table), so that repr/jvm's frames neither add nor refuse one."
+  [access nm desc ms ml insns handlers frames]
+  (list 'method {:access access :name nm :desc desc}
+        (list 'Code {:max-stack ms :max-locals ml} (apply list 'insns insns) (apply list 'handlers handlers)
+              (list 'attrs (apply list 'StackMapTable frames)))))
+
+(defn- refused-class!
+  "A class of what the verifier refuses (kind k), its static t()I: its name."
+  [k]
+  (let [u (uninit-class! :U) p (uninit-class! :P) v (helper-class (str "V" (vswap! (:k *ctx*) inc)))
+        t (fn [ms insns] (raw-method 0x0009 "t" "()I" ms 0 insns [] []))
+        ctor (fn [insns handlers frames] (raw-method 0x0001 "<init>" "(I)V" 3 2 insns handlers frames))
+        sub (fn [insns handlers frames]
+              (class-form {:name v :super p :fields [(field-form 0x0001 "y" "I")]
+                           :methods [(ctor insns handlers frames)
+                                     (t 3 [['new v] ['dup] ['iconst_1] ['invokespecial [:method v "<init>" "(I)V"]]
+                                           ['getfield [:field p "p" "I"]] ['ireturn]])]}))
+        form
+        (case k
+          ;; a handler of super()'s range that returns, this uninitialized (flagThisUninit; JVMS 4.10.1.9 return)
+          :v-handler-return
+          (sub ['L0 ['aload_0] ['iload_1] ['invokespecial [:method p "<init>" "(I)V"]] 'L1 ['return] 'L2 ['pop] ['return]]
+               '[[L0 L1 L2 "java/lang/Throwable"]] '[[L2 [:uninit-this :int] [[:object "java/lang/Throwable"]]]])
+          ;; super() again in the handler of super()'s range: the handler held to the frame after super() too (this then
+          ;; initialized), which no frame of it can be
+          :v-handler-reinit
+          (sub ['L0 ['aload_0] ['iload_1] ['invokespecial [:method p "<init>" "(I)V"]] 'L1 ['return]
+                'L2 ['pop] ['aload_0] ['iconst_1] ['invokespecial [:method p "<init>" "(I)V"]] ['return]]
+               '[[L0 L1 L2 "java/lang/ArithmeticException"]] '[[L2 [:uninit-this :int] [[:object "java/lang/ArithmeticException"]]]])
+          ;; a new's object in a local, initialized in the handler of a range that holds its <init> (the frame after <init>
+          ;; holds it initialized: the handler's uninitialized(L0) is no frame of both)
+          :v-handler-uninit
+          (class-form {:name v
+                       :methods [(raw-method 0x0009 "t" "()I" 3 1
+                                             ['L0 ['new u] ['astore_0] 'L1 ['aload_0] ['iconst_0] ['invokespecial [:method u "<init>" "(I)V"]]
+                                              'L2 ['aload_0] ['getfield [:field u "v" "I"]] ['ireturn]
+                                              'L3 ['pop] ['aload_0] ['iconst_1] ['invokespecial [:method u "<init>" "(I)V"]]
+                                              ['aload_0] ['getfield [:field u "v" "I"]] ['ireturn]]
+                                             '[[L1 L2 L3 "java/lang/ArithmeticException"]]
+                                             '[[L3 [[:uninit L0]] [[:object "java/lang/ArithmeticException"]]]])]})
+          ;; a superclass's field set on this before super() (only the class's own fields may be: JVMS 4.10.1.9 putfield)
+          :v-super-field
+          (sub [['aload_0] ['iload_1] ['putfield [:field (if (pct? 50) p v) "p" "I"]] ['aload_0] ['iload_1]
+                ['invokespecial [:method p "<init>" "(I)V"]] ['return]] [] [])
+          :v-getfield (class-form {:name v :methods [(t 1 [['new u] ['getfield [:field u "v" "I"]] ['ireturn]])]})
+          :v-wrong-init (class-form {:name v :methods [(t 3 [['new u] ['dup] ['iconst_1] ['invokespecial [:method p "<init>" "(I)V"]]
+                                                              ['pop] ['iconst_0] ['ireturn]])]})
+          :v-arg (class-form {:name v :methods [(t 1 [['new u] ['invokestatic [:method "java/util/Objects" "hashCode" "(Ljava/lang/Object;)I"]] ['ireturn]])]})
+          :v-twice (class-form {:name v :methods [(t 4 [['new u] ['dup] ['dup] ['iconst_1] ['invokespecial [:method u "<init>" "(I)V"]]
+                                                         ['iconst_1] ['invokespecial [:method u "<init>" "(I)V"]] ['getfield [:field u "v" "I"]] ['ireturn]])]})
+          :v-return (class-form {:name v :methods [(raw-method 0x0009 "m" "()Ljava/lang/Object;" 1 0 [['new u] ['areturn]] [] [])
+                                                   (t 1 [['invokestatic [:method v "m" "()Ljava/lang/Object;"]]
+                                                         ['invokestatic [:method "java/util/Objects" "hashCode" "(Ljava/lang/Object;)I"]] ['ireturn]])]}))]
+    (add! :classes form)
+    v))
+
+(def ^:private uninit-events
+  [[3 [:new-join (fn [u] (emit! ['new u]) (emit! ['dup]) (binding [*depth* 2] (cond! :I)) (init-u! u) (get-v! u))]]
+   [3 [:new-expr (fn [u] (emit! ['new u]) (emit! ['dup]) (arg!) (init-u! u) (get-v! u))]]
+   [3 [:new-stored (fn [u] (let [k (fresh-slot "Ljava/lang/Object;")]
+                             (emit! ['new u]) (store! :ref k)
+                             (binding [*depth* 2] (cond! :I))
+                             (let [j (fresh-slot :I)] (store! :I j) (load! :ref k) (load! :I j))
+                             (init-u! u) (load! :ref k) (get-v! u)))]]
+   [2 [:new-loop (fn [u] (let [acc (fresh-slot :I)]
+                           (iconst! 0) (store! :I acc)
+                           (let [c (counted! (+ 1 (rnd 3))) head (lbl) stored? (pct? 50)]
+                             (frozen! (fn []
+                                        (place! head)
+                                        (emit! ['new u])
+                                        (if stored?
+                                          (let [k (fresh-slot "Ljava/lang/Object;")]
+                                            (store! :ref k) (load! :ref k) (load! :I c) (init-u! u) (load! :ref k))
+                                          (do (emit! ['dup]) (load! :I c) (init-u! u)))
+                                        (get-v! u) (load! :I acc) (emit! ['iadd]) (store! :I acc)
+                                        (iinc! c -1) (load! :I c) (jump! 'ifgt head)))
+                             (uncount! c))
+                           (load! :I acc)))]]
+   [3 [:new-range-local (fn [u] (let [k (fresh-slot "Ljava/lang/Object;") h (lbl) j (lbl)]
+                                  ;; the range ends before <init>: a handler of a range holding <init> sees the object made too
+                                  ;; (HotSpot's verifier checks a handler against each instruction's frame after it), so that
+                                  ;; an uninitialized local is live there only so (that case refused, :v-handler-uninit)
+                                  (emit! ['new u]) (store! :ref k)
+                                  (try! [["java/lang/ArithmeticException" h]] (fn [] (load! :ref k) (arg!)))
+                                  (jump! 'goto j)
+                                  (place! h) (emit! ['pop]) (load! :ref k) (iconst! 7)
+                                  (place! j) (init-u! u) (load! :ref k) (get-v! u)))]]
+   [2 [:new-range-stack (fn [u] (let [h (lbl) j (lbl)]
+                                  (emit! ['new u]) (emit! ['dup])
+                                  (try! [[nil h]] (fn [] (arg!) (init-u! u)))
+                                  (jump! 'goto j)
+                                  (place! h) (emit! ['pop]) (emit! ['new u]) (emit! ['dup]) (iconst! 3) (init-u! u)
+                                  (place! j) (get-v! u)))]]
+   [3 [:ctor-branch (fn [_] (new-w! (ctor-class! (fn [w p]
+                                                   (let [then (lbl) join (lbl)]
+                                                     (load! :I 1) (jump! (pick '[ifeq iflt ifgt]) then)
+                                                     (load! :ref 0) (binding [*depth* 2] (expr! :I)) (jump! 'goto join)
+                                                     (place! then) (load! :ref 0) (iconst! (pick [1 2 -5 0]))
+                                                     (place! join) (init-u! p) (ret! nil))))))]]
+   [2 [:ctor-local-join (fn [_] (new-w! (ctor-class! (fn [w p]
+                                                       (let [then (lbl)]
+                                                         (load! :I 1) (jump! 'ifne then) (iinc! 1 (pick [1 5 -3]))
+                                                         (place! then) (load! :ref 0) (load! :I 1) (init-u! p) (ret! nil))))))]]
+   [2 [:ctor-own-field (fn [_] (new-w! (ctor-class! (fn [w p]
+                                                      (load! :ref 0) (load! :I 1) (iconst! 3) (emit! ['imul])
+                                                      (emit! ['putfield [:field w "w" "I"]])
+                                                      (load! :ref 0) (load! :I 1) (init-u! p) (ret! nil)))))]]
+   [2 [:ctor-range-before-super (fn [_] (new-w! (ctor-class! (fn [w p]
+                                                               (let [h (lbl) j (lbl)]
+                                                                 (load! :ref 0)
+                                                                 (try! [["java/lang/ArithmeticException" h]]
+                                                                       (fn [] (iconst! 100) (load! :I 1) (emit! ['idiv])))
+                                                                 (jump! 'goto j)
+                                                                 (place! h) (emit! ['pop]) (load! :ref 0) (iconst! 1)
+                                                                 (place! j) (init-u! p) (ret! nil))))))]]
+   [1 [:v-handler-return nil]] [1 [:v-handler-reinit nil]] [1 [:v-handler-uninit nil]] [1 [:v-super-field nil]]
+   [1 [:v-getfield nil]] [1 [:v-wrong-init nil]] [1 [:v-arg nil]] [1 [:v-twice nil]] [1 [:v-return nil]]])
+
+(defn- uninit-stmt! []
+  (dotimes [_ (+ 2 (rnd 4))]
+    (let [[k f] (weighted uninit-events)]
+      (note! k)
+      (binding [*depth* 1]
+        (if f
+          (let [u (uninit-class! :U)] (event! (fn [] (f u) :I)))
+          (let [v (refused-class! k)]
+            (event! (fn [] (invoke! 'invokestatic [:method v "t" "()I"]) :I)))))))
+  (load! :ref 0))
+
 ;; ---- the families, the statements, the program
 
 (def families
@@ -1458,10 +1907,14 @@
    "array" {:stmts [[2 :expr] [3 :arrays]] :n [5 4] :nodes {:array 6 :bin 2 :conv 1 :cond 1 :assign 1}}
    "mix" {:stmts [[4 :expr] [2 :exc] [1 :invoke] [1 :init] [1 :mon] [1 :const] [1 :arrays]] :n [6 6] :features #{:turns :enc}
           :nodes {:bin 4 :un 1 :conv 3 :cmp 1 :cond 3 :assign 2 :iinc 1 :loop 2 :call 1 :array 2 :field 1 :switch 2 :shuffle 2
-                  :irreducible 1 :web 1}}})
+                  :irreducible 1 :web 1}}
+   ;; round 2 (class-diff-2-1224)
+   "indy" {:stmts [[1 :indy]] :n [3 3] :nodes {:bin 2 :conv 1 :cond 1}}
+   "uninit" {:stmts [[1 :uninit]] :n [3 3] :features #{:uninit} :nodes {:cond 3 :loop 2 :bin 2 :switch 1 :assign 1 :conv 1}}})
 
 (def ^:private stmt-fns
-  {:expr expr-stmt! :exc exc-stmt! :invoke invoke-stmt! :init init-stmt! :mon mon-stmt! :const const-stmt! :arrays array-stmt!})
+  {:expr expr-stmt! :exc exc-stmt! :invoke invoke-stmt! :init init-stmt! :mon mon-stmt! :const const-stmt! :arrays array-stmt!
+   :indy indy-stmt! :uninit uninit-stmt!})
 
 (defn- statement! [^long s]
   (binding [*seed* s *kids* (volatile! 0) *rng* (volatile! s)]
