@@ -1,6 +1,6 @@
 ; Variadic arguments aligned at 16 bytes where ci lays them right (cpp-loud-1224): a long double, an __int128 and a class of a long double
 ; whose place among the 8-byte slots is a multiple of 16 already, and a long double for musl's printf, whose C reads ci's own layout.
-; clang 23.1.5's -O1; its output (lli 23.1.5's)
+; clang 23.1.5's -O1, its llvm.ptrmask written as an and; its output (lli 23.1.5's)
 ;   239 439 239
 ;   1 2.5
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
@@ -37,7 +37,9 @@ define dso_local i32 @f(i32 noundef %0, ...) local_unnamed_addr #0 {
   %14 = getelementptr inbounds nuw i8, ptr %2, i64 8
   %15 = load ptr, ptr %14, align 8
   %16 = getelementptr inbounds nuw i8, ptr %15, i64 15
-  %17 = call align 16 ptr @llvm.ptrmask.p0.i64(ptr nonnull %16, i64 -16)
+  %m1 = ptrtoint ptr %16 to i64
+  %n1 = and i64 %m1, -16
+  %17 = inttoptr i64 %n1 to ptr
   %18 = getelementptr i8, ptr %17, i64 16
   store ptr %18, ptr %14, align 8
   %19 = load x86_fp80, ptr %17, align 16, !tbaa !9
@@ -106,8 +108,6 @@ declare void @llvm.lifetime.start.p0(ptr captures(none)) #1
 declare void @llvm.va_start.p0(ptr) #2
 
 declare void @llvm.lifetime.end.p0(ptr captures(none)) #1
-
-declare ptr @llvm.ptrmask.p0.i64(ptr, i64) #3
 
 declare void @llvm.va_end.p0(ptr) #2
 
@@ -181,7 +181,9 @@ define dso_local i32 @g(i32 noundef %0, ...) local_unnamed_addr #0 {
   %45 = getelementptr inbounds nuw i8, ptr %2, i64 8
   %46 = load ptr, ptr %45, align 8
   %47 = getelementptr inbounds nuw i8, ptr %46, i64 15
-  %48 = call align 16 ptr @llvm.ptrmask.p0.i64(ptr nonnull %47, i64 -16)
+  %m2 = ptrtoint ptr %47 to i64
+  %n2 = and i64 %m2, -16
+  %48 = inttoptr i64 %n2 to ptr
   %49 = getelementptr i8, ptr %48, i64 16
   store ptr %49, ptr %45, align 8
   %50 = load i128, ptr %48, align 16, !tbaa !16
@@ -245,7 +247,9 @@ define dso_local i32 @h(i32 noundef %0, ...) local_unnamed_addr #0 {
   %14 = getelementptr inbounds nuw i8, ptr %2, i64 8
   %15 = load ptr, ptr %14, align 8
   %16 = getelementptr inbounds nuw i8, ptr %15, i64 15
-  %17 = call align 16 ptr @llvm.ptrmask.p0.i64(ptr nonnull %16, i64 -16)
+  %m3 = ptrtoint ptr %16 to i64
+  %n3 = and i64 %m3, -16
+  %17 = inttoptr i64 %n3 to ptr
   %18 = getelementptr i8, ptr %17, i64 16
   store ptr %18, ptr %14, align 8
   %19 = load x86_fp80, ptr %17, align 16

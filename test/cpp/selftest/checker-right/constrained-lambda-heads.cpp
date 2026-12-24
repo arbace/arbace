@@ -1,0 +1,1 @@
+template <class T> concept S = sizeof(T) < 4; template <class... F> struct over : F... { using F::operator()...; }; template <class... F> over(F...) -> over<F...>; int main() { over o{[]<S T>(T) { return 1; }, []<class T>(T) { return 2; }}; return o((char)1); }

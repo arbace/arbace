@@ -340,20 +340,40 @@
     (symbol "g" s)
     :else (list 'g s)))
 
+(def ^:dynamic ^:private *gnext*
+  "llvm-verify-3-1224: the module's next number of an unnamed global (NumberedVals.getNext()), a long-array of one."
+  nil)
+
+(defn- def-global-name
+  "A defined global's, function's, alias's or ifunc's name: global-name's, `@\"\"` (a name written, semantically missing) the
+  next number as LLParser gives it (LLParser.cpp:1474-1478, 7227-7228; Assembler/skip-value-numbers-globals.ll)."
+  [^String s]
+  (let [^longs a *gnext*]
+    (cond
+      (nil? a) (global-name s)
+      (= s "") (let [k (aget a 0)] (aset a 0 (inc k)) (list 'g k))
+      (re-matches #"[0-9]{1,18}" s) (do (aset a 0 (max (aget a 0) (inc (Long/parseLong s)))) (global-name s))
+      :else (global-name s))))
+
+
+(defn- hex-digit? [c] (boolean (#{\0 \1 \2 \3 \4 \5 \6 \7 \8 \9 \a \b \c \d \e \f \A \B \C \D \E \F} c)))
+
 (defn unescape
-  "An LLVM string's bytes as a string of chars 0-255: \\\\ and \\XX (also a quoted name's, unescaped by the lexer)."
+  "An LLVM string's bytes as a string of chars 0-255: \\\\ and \\XX (also a quoted name's, unescaped by the lexer); a
+  backslash before anything else kept, as UnEscapeLexed keeps it (llvm/lib/AsmParser/LLLexer.cpp:126-144; llvm-verify-3-1224: CodeGen/RISCV/inline-asm-mem-constraint-2.ll's
+  `\\n` in an asm string)."
   ^String [^String s]
   (if-not (str/includes? s "\\")
     s
-    (let [b (StringBuilder.)]
+    (let [b (StringBuilder.) n (count s)]
       (loop [i 0]
-        (when (< i (count s))
+        (when (< i n)
           (let [c (.charAt s (int i))]
-            (if (and (= c \\) (< (inc i) (count s)))
-              (if (= (.charAt s (int (inc i))) \\)
-                (do (.append b \\) (recur (+ i 2)))
-                (do (.append b (char (Integer/parseInt (subs s (inc i) (+ i 3)) 16))) (recur (+ i 3))))
-              (do (.append b c) (recur (inc i)))))))
+            (cond
+              (and (= c \\) (< (inc i) n) (= (.charAt s (int (inc i))) \\)) (do (.append b \\) (recur (+ i 2)))
+              (and (= c \\) (< (+ i 2) n) (hex-digit? (.charAt s (int (inc i)))) (hex-digit? (.charAt s (int (+ i 2)))))
+              (do (.append b (char (Integer/parseInt (subs s (inc i) (+ i 3)) 16))) (recur (+ i 3)))
+              :else (do (.append b c) (recur (inc i)))))))
       (str b))))
 
 (defn- take-str! ^String [] (if (= (kind) :str) (let [s (unescape (text))] (adv!) s) (refuse "expected a string")))
@@ -486,7 +506,11 @@
   (nested
   (loop [t (parse-base-type)]
     (cond
-      (punct? "(") (do (adv!)
+      ;; llvm-verify-3-1224: parseFunctionType's isValidReturnType at its `(` (LLParser.cpp:3684-3685), in every type: a type
+      ;; definition's, an alias's, a call's written type whose return type is itself a function type
+      (punct? "(") (do (when (and (not (off? :parser/fn-type-return)) (or ('#{label metadata} t) (and (seq? t) (= 'fn (first t)))))
+                         (llerr "invalid function return type" (tok-start) :parser/fn-type-return))
+                       (adv!)
                        (let [ps (loop [out []]
                                   (cond
                                     (accept! ")") out
@@ -1233,7 +1257,8 @@
       (#{"tail" "musttail" "notail"} op) (do (expect! "call") (let [c (binding [*musttail* (= op "musttail")] (parse-call-like))]
                                                                 (with-opts ['call (:type c) (:callee c) (:args c)]
                                                                   (cons [:tail (keyword op)] (call-opts c)))))
-      (= op "ret") (if (word? "void") (do (adv!) (list 'ret 'void)) (let [[t v] (parse-typed)] (list 'ret t v)))
+      ;; (llvm-verify-3-1224: parseRet reads a whole type, void allowed: `void ()*` a typed pointer, Bitcode/dso_location.ll)
+      (= op "ret") (if (and (word? "void") (not (punct-at? 1 "("))) (do (adv!) (list 'ret 'void)) (let [[t v] (parse-typed)] (list 'ret t v)))
       (= op "br") (if (= (kind) :word)
                     (if (word? "label")
                       (do (adv!) (list 'br (parse-value 'label)))
@@ -1480,7 +1505,7 @@
         cc (parse-cconv)
         ra (parse-param-attrs)
         rt (parse-type)
-        nm (if (= (kind) :gname) (let [n (global-name (text))] (adv!) n) (refuse "expected the function's name"))
+        nm (if (= (kind) :gname) (let [n (def-global-name (text))] (adv!) n) (refuse "expected the function's name"))
         ps (parse-params)
         o2 (parse-global-prefix)
         fa (parse-fn-attrs true)
@@ -1553,7 +1578,7 @@
                  (when (and (not struct?) (second @d) (not (vector? st))) (note! o "non-struct types may not be recursive" :parser/type-recursive))
                  (when *tydefs* (.put *tydefs* s :defined))
                  (list 'llvm/type n t))))
-    :gname (let [n (global-name (text))] (adv!) (when-not (punct? "=") (llerr "expected '=' in global variable")) (adv!) (parse-global n))
+    :gname (let [n (def-global-name (text))] (adv!) (when-not (punct? "=") (llerr "expected '=' in global variable")) (adv!) (parse-global n))
     :comdat (let [n (text)] (adv!) (expect! "=") (expect! "comdat") (list 'llvm/comdat n (keyword (take-word!))))
     :meta (let [n (symbol (str "!" (text)))] (uint32! :parser/md-number-32) (adv!) (expect! "=")
             (if (re-matches #"![0-9]+" (str n))
@@ -1594,7 +1619,7 @@
 (defn read-tokens
   "read-module on the tokens `t` (`lex`'s), lexed as the parse asks for them: `tokens-lexed` tells how far."
   [^Toks t]
-  (binding [*t* t *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.)]
+  (binding [*t* t *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.) *gnext* (long-array 1)]
     (loop [out []]
       (if (= (kind) :eof) (with-notes out) (recur (conj out (parse-top)))))))
 
@@ -1610,7 +1635,7 @@
   ;; partial?: [forms spans error], an LLParser error (llerr) ending the reading with the forms read before it (a function
   ;; cut at the failing instruction), so that the checks of what LLParser parsed before the error can run first
   (binding [*t* (lex src) *items* (java.util.ArrayList.) *top* (long-array 1) *pending* (when partial? (volatile! nil)) *past-header* (volatile! false)
-            *dl* (volatile! "") *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.)]
+            *dl* (volatile! "") *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.) *gnext* (long-array 1)]
     (loop [out [] spans []]
       (if (= (kind) :eof)
         [(with-notes out) spans nil]

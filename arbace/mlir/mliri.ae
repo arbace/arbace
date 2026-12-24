@@ -10,7 +10,7 @@
   Verbs (the tools' host; bin/repr-mlir eval runs them):
     prepare LIST SRCROOT WORK     LIST's files (paths under SRCROOT, mlir/test's) read: WORK/gen/NAME.mlir (the generic print),
                                   WORK/plan.edn (the runs and the controls' runs), WORK/runs.tsv (the driver's runs: ID, NAME,
-                                  its arguments), WORK/files.tsv (each file read or not: NAME, FILE, read|custom|error, reason)
+                                  its arguments), WORK/files.tsv (each file read or not: NAME, FILE, read|custom|error|verifier-threw, reason)
     judge WORK SRCROOT RESULTS BESIDE CLASSES CONTROLS RECORD
                                   the runs judged (WORK/out/ID.{out,err,code}), the driver's prints compared (WORK/rt/NAME.mlir),
                                   the controls run; RESULTS and BESIDE compared with the fresh rows (RECORD \"record\": written)
@@ -23,6 +23,7 @@
                                   pin's YAML's (WORK/m2g-yaml.pin.tsv), which m2g check requires equal (queue 633, N7)"
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.print :as p]
+            [arbace.mlir.verify-road :as vr]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.apfloat :as af]
@@ -609,13 +610,16 @@
         plan (vec
               (for [f files]
                 (let [text (m/slurp-latin1 (src-path src f))
-                      r (try (m/read-section text)
-                             (catch Throwable e {:error {:msg (str "internal: " (.getMessage e))}}))
+                      ;; read and verified as mlir-opt parses it (arbace.mlir.verify-road: the verifier's first error refuses it)
+                      r (try (vr/read-verified :mliri f text #(m/read-section text) :forms (fn [e] {:error e}))
+                             ;; the verifier's own throw a class of its own (:verifier-threw), never a refusal
+                             (catch Throwable e (if (vr/threw? e) {:threw (.getMessage e)} {:error {:msg (str "internal: " (.getMessage e))}})))
                       ;; the math passes the runs name (all alike) run on the forms, as mlir-opt runs them first
                       mps (distinct (map :math (plan-runs text)))
                       r (if (and (:forms r) (= 1 (count mps)) (sequential? (first mps)))
-                          (try (assoc r :forms (run-math-passes (:forms r) (first mps)))
-                               (catch arbace.lang.ExceptionInfo e {:error {:msg (str "math pass: " (.getMessage e))}}))
+                          (try (let [fs (run-math-passes (:forms r) (first mps))]
+                                 (if-let [e (vr/passes-failure fs)] {:error e} (assoc r :forms fs)))
+                               (catch arbace.lang.ExceptionInfo e (if (vr/threw? e) {:threw (.getMessage e)} {:error {:msg (str "math pass: " (.getMessage e))}})))
                           r)
                       name (slug f)]
                   (if-let [forms (:forms r)]
@@ -631,8 +635,8 @@
                       {:file f :name name :read :read :runs (if (and (some :rv-verbose runs) (nil? rv))
                                                               (mapv #(assoc % :rv-refused true) runs)
                                                               runs)})
-                    {:file f :name name :read (if (:custom r) :custom :error)
-                     :reason (if (:custom r) (pr-str (:custom r)) (pr-str (:error r)))
+                    {:file f :name name :read (cond (:threw r) :verifier-threw (:custom r) :custom :else :error)
+                     :reason (cond (:threw r) (:threw r) (:custom r) (pr-str (:custom r)) :else (pr-str (:error r)))
                      :runs (plan-runs text)}))))
         by-id (into {} (for [x plan r (:runs x)] [(run-id (:file x) r) [x r]]))
         sb (StringBuilder.)]
@@ -738,11 +742,13 @@
 
 (defn- class-of
   "A row's class: the first of CLASSES whose :ids holds its ID, one of whose :id-match regexps finds its ID, or one of whose
-  :match regexps finds \"RESULT REASON\" (RESULT without its colon)."
+  :match regexps finds \"RESULT REASON\" (RESULT without its colon). A :verifier-threw row has none: the verifier's own throw fails the
+  check wherever it is met (arbace.mlir.verify-road/failure)."
   [classes [id res reason]]
   (let [s (str (name res) " " reason)]
-    (some (fn [c] (when (or (some #(= id %) (:ids c)) (some #(re-find % id) (:id-match c)) (some #(re-find % s) (:match c))) (:id c)))
-          classes)))
+    (when-not (= :verifier-threw res)
+      (some (fn [c] (when (or (some #(= id %) (:ids c)) (some #(re-find % id) (:id-match c)) (some #(re-find % s) (:match c))) (:id c)))
+            classes))))
 
 (def src-token
   "What a run's output holds in place of the sources' directory (mlir/test at the pin, as REPR_MLIR_SRC places it) before a record
@@ -941,6 +947,7 @@
         rows (vec
               (for [x plan
                     row (cond
+                          (= :verifier-threw (:read x)) [[(:file x) :verifier-threw (clip (str (:reason x)) 300)]]
                           (not= :read (:read x)) [[(:file x) :unread (clip (str (name (:read x)) ": " (:reason x)) 300)]]
                           (empty? (:runs x)) [[(:file x) :no-runs ""]]
                           :else (for [r (:runs x)]
@@ -1150,6 +1157,7 @@
         rows (vec
               (for [x plan
                     row (cond
+                          (= :verifier-threw (:read x)) [[(:file x) :verifier-threw (clip (str (:reason x)) 300)]]
                           (not= :read (:read x)) [[(:file x) :unread (clip (str (name (:read x)) ": " (:reason x)) 300)]]
                           (empty? (:runs x)) [[(:file x) :no-runs ""]]
                           :else (for [r (:runs x)]

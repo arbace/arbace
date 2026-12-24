@@ -1,0 +1,92 @@
+;; Loaders: test/programs/resources (jvm-resources-1224), from Java by arbace.repr.java; its lines of runs/main.out are java 26's.
+
+(in-ns 'res)
+
+(import '(java.io ByteArrayInputStream File IOException InputStream)
+        '(java.net MalformedURLException URL)
+        '(java.nio.file Files OpenOption)
+        '(java.nio.file.attribute FileAttribute)
+        '(java.util Collection Collections Enumeration List))
+
+(defclass ^:public Loaders
+  (defclass ^:static Own
+    :extends ClassLoader
+
+    (field ^:final ^File dir)
+
+    (constructor [this ^ClassLoader parent ^File dir]
+      (super. parent)
+      (set! (.-dir this) dir))
+
+    (method ^:protected findResource ^URL [this ^String name]
+      (let [f (File. dir name)]
+        (try (when (.isFile f) (.toURL (.toURI f))) (catch MalformedURLException e nil))))
+
+    (method ^:protected findResources ^{:tag (Enumeration URL)} [this ^String name]
+      (let [u (.findResource this name)]
+        (Collections/enumeration
+          ^Collection (if (nil? u) ^Collection (List/of) ^Collection (List/of u))))))
+
+  (defclass ^:static Plain
+    :extends ClassLoader
+
+    (constructor [this ^ClassLoader parent] (super. parent)))
+
+  (defclass ^:static Renames
+    :extends ClassLoader
+
+    (constructor [this ^ClassLoader parent] (super. parent))
+
+    (method ^:public getResource ^URL [this ^String name]
+      (.getResource super ^String (if (.equals name "other") "far.txt" name))))
+
+  (defclass ^:static Says
+    :extends ClassLoader
+
+    (constructor [this ^ClassLoader parent] (super. parent))
+
+    (method ^:public getResourceAsStream ^InputStream [this ^String name]
+      (let [in (.getResourceAsStream super name)]
+        (if (nil? in) ^InputStream (ByteArrayInputStream. (.getBytes "none")) in))))
+
+  (method ^:static url ^String [^URL u]
+    (if (nil? u)
+        "null"
+        (.substring (.toString u) (unchecked-add-int (.lastIndexOf (.toString u) \/) 1))))
+
+  (method ^:static text :throws [IOException] ^String [^InputStream in]
+    (if (nil? in) "null" (.trim (String. (.readAllBytes in)))))
+
+  (method ^:static run :throws [IOException] ^void []
+    (let [dir (.toFile (Files/createTempDirectory "res" (new FileAttribute/1 [])))
+          far (File. dir "far.txt")]
+      (Files/writeString (.toPath far) "from afar\n" (new OpenOption/1 []))
+      (let [app (.getClassLoader Loaders)
+            ^ClassLoader own (Own. app dir)
+            all (new ClassLoader/1
+                     [app own (Own. nil dir) (Plain. own) (Renames. own) (Says. (Plain. own))])]
+        (for-each [^ClassLoader l all]
+          (for-each [^String n (new String/1 ["data/greeting.txt" "far.txt" "other"])]
+            (.println System/out
+                      (java-str (if (identical? l app) "App" (.getSimpleName (.getClass l)))
+                                " "
+                                n
+                                ": "
+                                (Loaders/url (.getResource l n))
+                                ", "
+                                (Loaders/text (.getResourceAsStream l n))
+                                ", "
+                                (.size (Collections/list (.getResources l n)))
+                                ", "
+                                (.count (.resources l n))))))
+        (.println System/out
+                  (java-str "class: "
+                            (Loaders/text (.getResourceAsStream Loaders "/data/greeting.txt"))
+                            ", "
+                            (Loaders/text (.getResourceAsStream Loaders "data/greeting.txt"))
+                            ", "
+                            (Loaders/text (.getResourceAsStream Loaders/1 "/data/only-b.txt"))
+                            ", "
+                            (Loaders/url (.getResource Loaders "/data/only-b.txt"))))
+        (.delete far)
+        (.delete dir)))))

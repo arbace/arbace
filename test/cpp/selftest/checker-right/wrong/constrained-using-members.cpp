@@ -1,0 +1,1 @@
+template <class T> concept S = sizeof(T) < 4; template <class T> struct A { int f(T) requires S<T> { return 1; } }; template <class T> struct B { int f(T) { return 2; } }; struct D : A<char>, B<char> { using A<char>::f; using B<char>::f; }; int main() { D d; return d.f(1); } // error: ambiguous
