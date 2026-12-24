@@ -10,13 +10,14 @@
 #        bin/core-kernel crt-diff --controls    the judge's own mutants: an answer changed, a road that stops, a road that refuses all
 #        the seeds LO..HI (default 1-45), N to a C file (default 15), over the roads (default ci), J programs at a time (default 2);
 #        native and aot, whose builds take minutes a file, judge the first --dear M files alone (default 1)
-# A program is gcc's as root on this host, so: the text is held to gen_crt.py's rules before it is compiled (paths, calls); it runs in a directory
+# A program is gcc's as root on this host, so: the text is held to crt_lawful.py's lists before it is compiled (calls, names, paths, descriptors); it runs in a directory
 # of its own made for it, which it asks for (.crt-diff), with no descriptor of the harness's but 0 to 2, limits and a timeout.
 # gcc's program runs twice, in two directories: where the two differ the program is the generator's fault, dropped and counted, more than one in
 # ten a failure. A road's run that differs is judged by its first line that does: a named limit of crt's (test/core/diff/crt-known.tsv: the call, the
 # answer and the SPEC's words) or a difference. Statuses are compared; a timeout is one, and never equal to another.
 # Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/crt-diff): c/ID.c, want/SEED, out/ROAD/SEED, rows.tsv (ROAD SEED FAMILY VERDICT DETAIL). Exit 1
-# when a run differs with no limit's name, a road judged nothing, or a file is lost.
+# when a run differs with no limit's name, a road refused more than one program in ten, or a file is lost. What a program does after the line of
+# a named limit is not compared, nor is any program's standard error.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -43,12 +44,13 @@ while [ $# -gt 0 ]; do
 done
 if [ "$fams" = controls ]; then
   bad=0; mkdir -p "$root/.tmp/core-kernel"; log=$root/.tmp/core-kernel/crt-diff-controls.log
-  for c in none answer stop refuse; do
+  for c in none answer stop refuse most; do
     CRTDIFF_FAULT=$c CORE_KERNEL_WORK=$root/.tmp/core-kernel/crt-diff-controls "$0" --seeds 1-3 > "$log" 2>&1; st=$?
-    case $c in none) w=0 m='no run differs' ;; answer) w=1 m='DIFFERS ci' ;; stop) w=1 m='DIFFERS ci.*status' ;; refuse) w=1 m='FAIL ci: no program judged' ;; esac
+    case $c in none) w=0 m='no run differs' ;; answer) w=1 m='DIFFERS ci' ;; stop) w=1 m='DIFFERS ci.*status' ;; refuse) w=1 m='FAIL ci: no program judged' ;; most) w=1 m='FAIL ci: 2 of 3 programs refused' ;; esac
     if [ $st = $w ] && grep -q "$m" "$log"; then echo "   ok   control judge $c"
     else echo "   FAIL control judge $c: status $st, $(tail -1 "$log")"; bad=1; fi
   done
+  python3 -I "$gen" --out "$log.c" 1-9 && python3 -I "$root/test/core/diff/crt_lawful.py" --controls "$log.c" || bad=1
   exit $bad
 fi
 [[ $dear =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel crt-diff: --dear M is a number" >&2; exit 2; }
@@ -63,14 +65,6 @@ mkdir -p "$cw"/{c,exe,want,out,log,run,nodes}
 . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
 [ -x "$ARBACE_GCC" ] || { echo "core-kernel crt-diff: no gcc at its pin (bin/repr-c gcc take)" >&2; exit 2; }
 
-# lawful FILE: the generated text's rules, held before the program is ever run as root
-lawful() {
-  local t; t=$(awk '/^\/\* seed / { f = 1 } /^int main/ { f = 0 } f' "$1"); [ -n "$t" ] || return 1
-  ! grep -qE '"[^"]*\.\.[^"]*"|"/' <<< "$t" || return 1
-  ! grep -qE '\b([lf]?chmod(at)?|[lf]?chown(at)?|mknod(at)?|mkfifo|mount|umount2?|unshare|reboot|swapon|system|popen|set[a-z]*[ug]id|chroot|exec[vl][a-z]*|syscall)\(' <<< "$t" || return 1
-  ! grep -oE '\b(tg?kill|killpg|kill|sigqueue)\([^,]*' <<< "$t" | grep -qvE '^(kill|sigqueue)\(getpid\(\)$' || return 1
-  ! grep -qE '\b(close|dup2?|dup3|fcntl|ftruncate|fallocate|pwrite|lseek|ioctl)\([0-2]\b' <<< "$t"
-}
 # go OUT CMD...: one program in a directory of its own; its lines and its status in OUT
 go() {
   local o=$1 d st; shift
@@ -93,7 +87,7 @@ for f in ${fams//,/ }; do for ((s = ${seeds%-*}; s <= ${seeds#*-}; s += bundle))
 while read -r id; do
   s=${id##*.}
   if ! python3 -I "$gen" --family "${id%.*}" --out "$cw/c/$id.c" "${s//_/-}" 2> "$cw/log/$id.gen"; then echo "   FAIL $id: the generator: $(tail -1 "$cw/log/$id.gen")"; lost=$((lost + 1)); continue; fi
-  if ! lawful "$cw/c/$id.c"; then echo "   FAIL $id: the text breaks the generator's own rules: not compiled, not run"; lost=$((lost + 1)); continue; fi
+  if ! why=$(python3 -I "$root/test/core/diff/crt_lawful.py" "$cw/c/$id.c" 2>&1); then echo "   FAIL $id: not compiled, not run: $(tail -1 <<< "$why")"; lost=$((lost + 1)); continue; fi
   if ! "$ARBACE_GCC" -static -std=gnu23 -w -O0 "$cw/c/$id.c" -o "$cw/exe/$id" 2> "$cw/log/$id.gcc"; then echo "   FAIL $id: gcc: $(grep -m1 error "$cw/log/$id.gcc")"; lost=$((lost + 1)); continue; fi
   printf '%s\t%s\tgnu23\t\t%s\n' "$id" "$cw/c" "$id.c" >> "$cw/list.tsv"
   sed -n "s|^/\* seed \([0-9]*\), family \([a-z]*\) \*/|$id \1 \2|p" "$cw/c/$id.c" >> "$cw/progs"
@@ -151,7 +145,7 @@ for r in ${roads//,/ }; do
   case $r in native|aot) awk -F'\t' 'FNR == NR { d[$1]; next } { split($0, a, " ") } a[1] in d' "$cw/dear.tsv" "$cw/judged" ;; *) cat "$cw/judged" ;; esac > "$cw/log/judged.$r"
   while read -r id s f; do
     st=$(awk -F'\t' -v i="$id" '$1 == i { print $2 " " $3 }' "$cw/units.tsv")
-    [ "${CRTDIFF_FAULT:-}" != refuse ] || st="refused planted"
+    case ${CRTDIFF_FAULT:-} in refuse) st="refused planted" ;; most) [ "$s" = 1 ] || st="refused planted" ;; esac
     case $r in ci) c="$cirun --signals $cw/nodes/$id.nodes" ;; eval) c="$flat_exe --signals $cw/nodes/$id.core" ;; native) c="$flat_exe --signals --native $cw/nodes/$id.img $cw/nodes/$id.core" ;; aot) c="$cw/exe/$id.aot --signals" ;; *) echo "core-kernel crt-diff: no road $r" >&2; exit 2 ;; esac
     if [ "$r" != aot ] && [ "${st%% *}" != ok ]; then case $st in "refused "*|"not-yet "*|"unresolved "*) v=refused ;; *) v=differs st="fault: ${st:-no row}" ;; esac; printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$s" "$f" "$v" "$st" >> "$cw/rows.tsv"
     elif [ "$r" = native ] && [ ! -s "$cw/nodes/$id.img" ]; then printf '%s\t%s\t%s\tdiffers\tfault: no image\n' "$r" "$s" "$f" >> "$cw/rows.tsv"
@@ -174,6 +168,8 @@ for r in ${roads//,/ }; do
   say "$r: $(awk -F'\t' -v r="$r" '$1 == r { v[$4]++ } END { printf "%d equal, %d differ, %d by a named limit, %d refused", v["equal"], v["differs"], v["known"], v["refused"] }' "$cw/rows.tsv")"
 done
 for r in $none; do echo "   FAIL $r: no program judged"; done
+few=$(awk -F'\t' '{ n[$1]++ } $4 == "refused" { m[$1]++ } END { for (r in m) if (m[r] < n[r] && m[r] * 10 > n[r]) print "   FAIL " r ": " m[r] " of " n[r] " programs refused, more than one in ten" }' "$cw/rows.tsv")
+[ -z "$few" ] || echo "$few"
 n=$(awk -F'\t' '$4 == "differs"' "$cw/rows.tsv" | wc -l)
 say "$([ "$n" = 0 ] && echo "no run differs" || echo "$n runs differ")"
-[ "$n" = 0 ] && [ -z "$none" ] && [ "$lost" = 0 ]
+[ "$n" = 0 ] && [ -z "$none" ] && [ -z "$few" ] && [ "$lost" = 0 ]
