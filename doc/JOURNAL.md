@@ -3796,3 +3796,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Red on main since fp-flags-1224:** the full step core-native-template-meaning holds every template of the native emitter to be judged or listed with a reason; the code that raises FE_INEXACT of a long double's conversion to an integer is written only in a program that asks for the floating exceptions, and no case of the step asks. Four rows on amd64 and six on arm64 are listed with that reason: test/core/fpflags/ops.c's native run judges that code by gcc's answers. The step's sample passes on both.
 - Found by the reading of the final proofs' steps before they run (aa3f). Two more steps are known red and wait for a new record after the last landing: cgo-census (record of 12-20) and c2r-idiom (moved by c2r-assign-order-1224, the new output read and right).
 - Read by the main session.
+
+## 2026-12-24 10:53 UTC: class-diff's --kept is green again: a refused statement's own refusal at run time (jvm-lambda-1224's first commit)
+
+- **Red on main since K4** (2b9d422658: a refusal met at run time ends the program): the control "undone" of bin/lib/core/class-diff --kept wants each refused row by its own name, and the judge read the run's refusal as the whole program's. It was found when jvm-silent-3-1224's owed --kept run ended, after that branch had been merged: the main session landed it while the run was still going. The fault was loud, in the judge; no program's answer was wrong.
+- **The cure:** a refused method's refusal at run time names its method, and the judge gives it to that statement's row alone; the other rows are the run's, any other refusal still the whole program's. A new verb of the judge, own-refusal, is its control: four cases, run by --kept.
+- On the branch's tree --kept is green. Its --planted and jvm-eval's defaults were still running at the landing.
+- Read by the main session.
