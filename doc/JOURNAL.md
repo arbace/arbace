@@ -3593,3 +3593,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Left for a follow-up, all loud or text:** the header-name mask inside comments, the literal state across a line end, a comment over two lines in an import, `import <a;b>;`.
 - **Held for the user:** a lone CR as Python's line end in mode :full (branch read-print-diff-r2; Python work on the Mac beyond CR11's light slices needs the user's word). It is a known row.
 - Run at ac14043bf7: all ten languages as known; compile check 54 sources, 0 failed. Not run: the round-trip corpora with these cures (the final proofs).
+
+## 2026-12-24 09:36 UTC: C++: noexcept is part of a function's type (cpp-noexcept-type-1224)
+
+- By the Mac's agents; nothing vendored; built as recommended, not ruled by the user.
+- **What:** since C++17 a function type's noexcept is its own ([dcl.fct]/9). The code generator holds it as `:nx`: noexcept, noexcept(true), throw() and a constant operand, a declaration's computed specification, a noexcept lambda's conversion function. A call through a pointer to function is non-throwing only when its type is noexcept. No implicit conversion adds noexcept; the function pointer conversion that drops it is an Exact Match and orders overloads; the composite pointer type of `==` drops it.
+- **Names and type information:** `Do` in the mangled name where the type is a parameter, an argument, a pointee or a typeid, never in an entity's own name; `DO T_ E` for a template parameter's operand; flag 64 in the type_info of a pointer to such a function. `noexcept(NX)` is deduced in partial specializations. A redeclaration with another noexcept is refused as g++ words it; an instantiation-dependent operand other than a parameter is refused by name.
+- **Cured beside it:** one function's name converts to a class by a converting constructor (`hh(h)` of `H(int (*)(int))`), a fault without noexcept too.
+- **Judged:** twelve new samples; the reading's 29 programs have g++ 15.2's and clang++ 23.1.5's output and symbols in every line (run by the main session). At the merge 5df169f037 the whole codegen-gen record: 304 of 305 pass; the one failing, pointer-requirements, was main's own stale record, renewed since. Compile check: 5 sources, 7,933 classes, 0 failed.
+- With cpp-diff-5-1224 merged under it (both change how a member function's `decltype` is typed), 41 samples that either touches: all as recorded, on amd64.
+- Not run: the header samples of later landings with it; ci, the evaluator and native on the new samples; the C++ corpora; amd64's whole codegen-gen, once after the last landing.
