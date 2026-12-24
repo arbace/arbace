@@ -341,6 +341,7 @@
    ["-fbuiltin" :modelled #{:c :cpp} "the default, builtins on"]
    [#"-f(no-)?common" :modelled #{:c} "tentative definitions common ones or not (arbace.c.run's :common, crops-silent-2-1223)"]
    [#"-fexec-charset=.+" :modelled #{:c} "the read judges no character constant (:exec-charset); the run route refuses it"]
+   ["-nostdinc" :modelled #{:c} "no standard directory searched, stdc-predef.h's macros not defined (:nostdinc, c-reads-1224)"]
    ;; c-options-cpp-1223 (main's rulings 4 and 6, built as recommended, not ruled by the user): C++'s options the run lists met
    ;; (bin/lib/cppi/lists.bash's cppi_opts gives the refused ones, the run route refuses them by name: bin/lib/cppi/route.bash)
    [#"-fabi-version=(0|2\d|[3-9]\d|\d{3,})" [:taken :T-V] #{:cpp}
@@ -562,7 +563,8 @@
                                              (cond
                                                (contains? (:error md) o)
                                                {:verdict :refused :rule :gcc :why (refusal-words :gcc o (get (:error md) o))}
-                                               ;; the largest alignment (a bare `aligned`'s) ci lays out by is 16 (arbace.c.check)
+                                               ;; the largest alignment, _Alignof's of a wide vector, is ci's 16 (a bare `aligned` is 16 whatever the
+                                               ;; option, gcc 15.2); a judge of the diagnostics alone reads it (judge-config)
                                                big {:verdict :refused :rule :align
                                                     :why (refusal-words :align o (str "__BIGGEST_ALIGNMENT__ " big))}
                                                (and e (= lang :cpp))
@@ -659,6 +661,28 @@
   (when-let [{:keys [define undef]} (get (:macros @gcc-macros) o)]
     (concat (map #(str "#undef " %) (sort (remove alpine-macros undef)))
             (map (fn [[n v]] (str "#undef " n "\n#define " n " " v)) (sort-by key (remove (comp alpine-macros key) define))))))
+
+(defn- run-only?
+  "Whether the refused option `o` changes only what a run computes or calls, no diagnostic of the read (judge-config): the calls
+  of -finstrument-functions, or an ISA option whose macros gcc-macros records (:align)."
+  [^String o]
+  (or (some? (re-matches #"-finstrument-functions(-once|-exclude-.*)?" o)) (= :align (:rule (option-verdict o)))))
+
+(defn judge-config
+  "The configuration `fc` (file-config's) for a judge of a compile's diagnostics alone (arbace.c.dg's compile tests): the refused
+  options that only a run would notice (:run-only) taken, an ISA option's macros and largest alignment given to the read. Every other
+  reader keeps their refusal (c-reads-1224, built as recommended, not ruled by the user; -frounding-math is none of them: gcc then
+  refuses an inexact constant)."
+  [fc]
+  (if-let [ro (seq (:run-only fc))]
+    (let [ro? (set ro) bigs (keep #(some-> (get-in @gcc-macros [:macros % :define "__BIGGEST_ALIGNMENT__"]) Long/parseLong) ro)]
+      (cond-> (-> fc
+                  (update :unsupported #(vec (remove ro? %)))
+                  (update :refusals #(vec (remove (comp ro? first) %)))
+                  (assoc :run-only [])
+                  (update :pre #(str (str/join (map (fn [l] (str l "\n")) (mapcat macro-lines ro))) %)))
+        (seq bigs) (assoc :biggest-align (reduce max bigs))))
+    fc))
 
 (defn file-config
   "A file's configuration from `opts` (a compiler's options) and `default-std`: {:std :pre :inc :embed-dirs :args
@@ -776,11 +800,16 @@
         refused (cond-> (:refused s) gnu-no-asm (conj ["-fno-asm" (refusal-words :lang "-fno-asm" nil)]))
         args (cond-> (:args s) gnu-no-asm (conj "-fno-asm"))
         incs (:incs s) embed (:embed s)]
-    {:std std :pre (str/join (map #(str % "\n") (concat (:macros s) (:pre s)))) :inc incs :embed-dirs embed
+    {:std std :pre (str/join (map #(str % "\n") (concat (when (some #{"-nostdinc"} final)
+                                                          (map #(str "#undef " %) ["_STDC_PREDEF_H" "__STDC_IEC_559__" "__STDC_ISO_10646__"]))
+                                                        (:macros s) (:pre s)))) :inc incs :embed-dirs embed
      :args args
      ;; c-options-1223: the options refused (the read refuses the file), the spellings and with their words
      :unsupported (mapv first refused)
      :refusals refused
+     ;; those of them a judge of the diagnostics alone may take (judge-config); two ISA options' macros do not add up (F4)
+     :run-only (vec (filter #(and (run-only? %) (not (and isa-pair? (isa? %)))) (map first refused)))
+     :nostdinc (boolean (some #{"-nostdinc"} final))
      ;; modelled by the read, refused by the run route: the execution character set (no character constant judged)
      :run-unsupported (vec (filter #(.startsWith ^String % "-fexec-charset=") final))
      ;; CS231: -isystem DIR (or -isystemDIR): searched after -I, and a system directory (gcc ignores -isystem=DIR, a sysroot's)
@@ -831,9 +860,9 @@
   (let [n (str (.normalize (java.nio.file.Paths/get d (make-array String 0))))] (if (= n "") "." n)))
 
 (defn sys-dirs
-  "The system directories of a file read with `fc`, in gcc's order: -isystem, the host's list, -idirafter."
+  "The system directories of a file read with `fc`, in gcc's order: -isystem, the host's list (none under -nostdinc), -idirafter."
   [host fc]
-  (vec (concat (:isystem fc) (:search host) (:idirafter fc))))
+  (vec (concat (:isystem fc) (when-not (:nostdinc fc) (:search host)) (:idirafter fc))))
 
 (defn config
   "The preprocessor's configuration (arbace.repr.c.pp) for a file of configuration `fc` (file-config's)
