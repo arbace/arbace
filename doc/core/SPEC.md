@@ -35425,6 +35425,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-decl-class-ifaces` | a class's handle's declaring class looked for in its interfaces too, as on 7245ae051c (§49.12, aa590's G2) | silent-lambda | `invokeVirtual java.util.Collection.stream` |
 | `jvm-site-again` | a lambda site's absent class asked again at every execution, its cause each time (§49.12, G5) | silent-lambda | `absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException` |
 | `jvm-k7-named` | kind 7's class the declaring one from the reference, the caller's own whenever the reference names it (§49.13) | silent-kind7 | `Kh=G1.m` |
+| `jvm-handle-link` | a LambdaMetafactory site's handle linked by no check, as before (§49.14) | silent-handle | `corejrt: no method HlC.nope()` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -36256,6 +36257,46 @@ the core called ("G1.m").
     IncompatibleClassChangeError or IllegalAccessException at the linkage, the core LambdaConversionException or
     WrongMethodTypeException. A handle's linkage for every kind is jvm-handle-link-1224's question.
 - Built as aa590 proposed (on jvm-load-checks-1224's reading), not ruled by the user.
+
+### 49.14 A handle's own linkage (jvm-handle-link-1224)
+
+A LambdaMetafactory site's implementation handle is a MethodHandle constant, and HotSpot resolves it before the bootstrap
+runs: the class, then the constant's tag against the class's kind (jdk26u's constantPool.cpp:1229), then the method as the
+kind's instruction resolves it (linkResolver.cpp, by way of MethodHandleNatives.linkMethodHandleConstant). The core asked
+none of this, and the metafactory took the method. jvm-handle-link-1224's table (27 sites, kinds 5 to 9, each on a method that
+is missing, of the other staticness, inaccessible, or of an interface where a class is asked and the reverse; main's HotSpot
+run, -Xverify:all and -Xint equal) found eleven silent answers: 5static, 5private, 5package, 5protected, 5iface, 6instance,
+6private, 6package, 6ifaceTag, 9private and 9class gave a value where java throws. 6none refused the whole program. Plain call
+sites already ask the same questions (method-link, field-link: an eight-row probe of invokestatic, invokevirtual,
+invokeinterface, getstatic and getfield of the wrong kind or an inaccessible member gave HotSpot's texts), so only the handles
+were silent.
+
+- `handle-link` (main's ruling: one place, the handle's resolution before the metafactory), in HotSpot's order:
+  1. the constant's tag: IncompatibleClassChangeError "Inconsistent constant pool data in classfile for class C. Method '...'
+     at index N is CONSTANT_MethodRef and should be CONSTANT_InterfaceMethodRef", or the reverse; N the MethodHandle
+     constant's index, read from the class file (`:mh-index`);
+  2. the method found (JVMS 5.4.3.3, 5.4.3.4; a constructor its class's own): NoSuchMethodError;
+  3. the access (5.4.4, `member-access`): IllegalAccessError, with the module text;
+  4. the kind's staticness: "Expected static method" (6), "Expecting non-static method" (5, 7), "Expected instance not static
+     method" (9);
+  5. kind 7's own (linktime_ and runtime_resolve_special_method): an interface that is not the caller's direct superinterface,
+     IncompatibleClassChangeError "Interface method reference: '...', is not in a direct superinterface of C"; the method
+     selected from the caller's superclass abstract, or none selected (an interface's abstract method alone),
+     AbstractMethodError. This is the second of §49.13's names, cured.
+- The error is thrown at the site, each time it runs. A world class's handle asks none of this, nor a selection that reaches
+  a world class other than Object.
+- Program silent-handle (test/core/kernel/jvm_eval/sil-handle.ae, class Zhl, 30 rows): the table's 27 sites, HotSpot's lines,
+  and three of kind 7 (k7abstract, k7miranda, k7indirect), their lines predicted from jdk26u's source and HotSpot's to the letter
+  (main's run of pack 2). Control `jvm-handle-link`: no check, as before (6none refuses the program again).
+- **Not cured, named**:
+  - *No single default to choose* (§49.13's first): the "found" type of k8's L5, L7, L8 and Lo. java 26 names the reference's
+    class (Q, Amb), `special-target` an interface. HotSpot's MemberName takes the selected method's holder
+    (methodHandles.cpp, init_method_MemberName), so L5's class is an overpass's (an abstract redeclaration over a default).
+    L7's Amb is not explained by that: X.dn is Amb's only default, as I.dm is D's in k7's K6, where java names I. Left open.
+  - *An IllegalAccessException of the Lookup* (k8's Lg: a kind 7 handle on a class that is no superclass of the caller): the
+    Lookup's own check after the VM's, its text naming a module by hash.
+- Built as main ruled the order and the one function; the kind-7 checks built as recommended (§49.13's names), not ruled by
+  the user.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 

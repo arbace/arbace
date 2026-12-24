@@ -568,7 +568,8 @@
   "Bytecode/error's kinds."
   {"java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchFieldError" 6 "java.lang.IllegalAccessError" 7
    "java.lang.BootstrapMethodError" 10 "java.lang.ClassFormatError" 0 "java.lang.NoClassDefFoundError" 1 "java.lang.VerifyError" 4
-   "java.lang.UnsupportedClassVersionError" 12 "java.lang.ClassCircularityError" 11})
+   "java.lang.UnsupportedClassVersionError" 12 "java.lang.ClassCircularityError" 11 "java.lang.NoSuchMethodError" 5
+   "java.lang.AbstractMethodError" 9})
 
 (defn host-error
   "The class name the host's Bytecode/error makes for error class cn (dotted): its own, or a superclass standing in for it."
@@ -2358,6 +2359,88 @@
          (catch arbace.lang.ExceptionInfo e
            (if-let [m (::alt-iae (ex-data e))] {:iae m} (throw e))))))
 
+(defn- handle-link
+  "The linkage error of a LambdaMetafactory site's implementation handle of kind 5 to 9 (JVMS 5.4.3.5) on a method of a
+  program class, [ERROR-CLASS MESSAGE], or nil, as HotSpot resolves the MethodHandle constant before the bootstrap runs, in its
+  order (jvm-handle-link-1224, main's ruling and HotSpot's lines; jdk26u's constantPool.cpp:1229, linkResolver.cpp): the
+  constant's tag against the class's kind, IncompatibleClassChangeError naming the constant's index (:mh-index); the method
+  found (5.4.3.3, 5.4.3.4; a constructor its class's own), NoSuchMethodError; the access (5.4.4, member-access),
+  IllegalAccessError; the kind's staticness, IncompatibleClassChangeError. Kind 7's own (linktime_ and
+  runtime_resolve_special_method): an interface's reference from a class it is no direct superinterface of,
+  IncompatibleClassChangeError; the method selected from the caller's superclass abstract, or none selected (an interface's
+  abstract method alone), AbstractMethodError. A world class's handle asks none, nor a selection reaching a world class but
+  Object. The control jvm-handle-link: none, as before (k5static, k5private and nine more answered a value)."
+  [kind tag owner-int mname mdesc]
+  (let [owner (cname owner-int) key (str mname mdesc) h (get *hier* owner) cur (:class *m*)]
+    (when (and h (<= 5 (long kind) 9) (not (ctl? "jvm-handle-link")))
+      (let [kind (long kind)
+            icce "java.lang.IncompatibleClassChangeError"
+            [ps r] (parse-desc mdesc)
+            ;; the program's interfaces of classes cs and theirs, breadth first: the first declaring key, [IFACE FLAGS], and
+            ;; whether any declares it with a body (a default)
+            ifaces (fn [cs]
+                     (loop [todo (vec (mapcat #(:interfaces (get *hier* %)) cs)) seen #{} first-d nil default? false]
+                       (if-let [[i & more] (seq todo)]
+                         (if (seen i)
+                           (recur (vec more) seen first-d default?)
+                           (let [fl (get-in *hier* [i :mflags key])]
+                             (recur (into (vec more) (:interfaces (get *hier* i))) (conj seen i) (or first-d (when fl [i fl]))
+                                    (or default? (boolean (and fl (zero? (bit-and (long fl) 0x0408))))))))
+                         [first-d default?])))
+            chain (fn [c] (take-while some? (iterate #(:super (get *hier* %)) c)))
+            [dc f] (cond (= kind 8) (when-let [fl (get (:mflags h) key)] [owner fl])
+                         :else (or (method-decl owner key) (when (= kind 7) (first (ifaces (chain owner))))))
+            static? (and f (pos? (bit-and (long f) 0x0008)))
+            object-keys (delay (set (map (fn [^java.lang.reflect.Method m] (str (.getName m) "(" (apply str (map desc-of-class (.getParameterTypes m))) ")"
+                                                                                (desc-of-class (.getReturnType m))))
+                                         (.getDeclaredMethods Object))))
+            ;; kind 7's selection from the caller's superclass (runtime_resolve_special_method): [CLASS FLAGS] of the first
+            ;; class declaring key, not static; :none when no class does (Object's methods known); :world past the program
+            select (fn []
+                     (loop [c (:super (get *hier* cur))]
+                       (if-let [hc (get *hier* c)]
+                         (let [fl (get (:mflags hc) key)]
+                           (if (and fl (zero? (bit-and (long fl) 0x0008))) [c fl] (recur (:super hc))))
+                         (if (and (= c "java.lang.Object") (not (@object-keys key))) :none :world))))]
+        (cond (and (:iface h) (not= tag :imethod))
+              [icce (str "Inconsistent constant pool data in classfile for class " owner-int ". Method '" (external-name r) " " mname "("
+                         (str/join ", " (map external-name ps)) ")' at index " (get-in *hier* [cur :mh-index [kind tag owner-int mname mdesc]])
+                         " is CONSTANT_MethodRef and should be CONSTANT_InterfaceMethodRef")]
+              (and (not (:iface h)) (= tag :imethod))
+              [icce (str "Inconsistent constant pool data in classfile for class " owner-int ". Method '" (external-name r) " " mname "("
+                         (str/join ", " (map external-name ps)) ")' at index " (get-in *hier* [cur :mh-index [kind tag owner-int mname mdesc]])
+                         " is CONSTANT_InterfaceMethodRef and should be CONSTANT_MethodRef")]
+              (and (nil? dc) (or (= kind 8) (not (resolves? owner key)))) ["java.lang.NoSuchMethodError" (method-text owner mname mdesc)]
+              (nil? dc) nil
+              (member-access dc f cur)
+              ["java.lang.IllegalAccessError" (str "class " cur " tried to access " (when (pos? (bit-and (long f) 0x0400)) "abstract ")
+                                                   (member-access dc f cur) "method " (method-text dc mname mdesc) (module-text cur dc))]
+              (and (= kind 6) (not static?)) [icce (str "Expected static method " (method-text dc mname mdesc))]
+              (and (= kind 5) static?) [icce (str "Expecting non-static method " (method-text dc mname mdesc))]
+              (and (= kind 9) static?) [icce (str "Expected instance not static method " (method-text dc mname mdesc))]
+              (and (= kind 7) (:iface h) (not= cur owner) (not (some #{owner} (:interfaces (get *hier* cur)))))
+              [icce (str "Interface method reference: " (method-text dc mname mdesc) ", is not in a direct superinterface of " cur)]
+              (and (= kind 7) static?) [icce (str "Expecting non-static method " (method-text dc mname mdesc))]
+              (and (= kind 7) (not (:iface h)) (not= cur owner) (subclass-of? cur owner) (not= mname "<init>"))
+              (let [s (select)]
+                (cond (vector? s) (when (pos? (bit-and (long (second s)) 0x0400))
+                                    ["java.lang.AbstractMethodError" (method-text owner mname mdesc)])
+                      ;; no class declares it: an interface's default selected (or an overpass of HotSpot's), else none
+                      (= :none s) (when-not (second (ifaces (chain (:super (get *hier* cur)))))
+                                    ["java.lang.AbstractMethodError" (method-text dc mname mdesc)]))))))))
+
+(defn- mh-index
+  "Class file form full's MethodHandle constants of a method, {[KIND TAG OWNER NAME DESC] INDEX}, TAG :method or :imethod, OWNER
+  internal (handle-link's text names the constant's index, as HotSpot's)."
+  [full]
+  (let [pool (into {} (rest (first (filter #(and (seq? %) (= 'pool (first %))) full))))
+        utf (fn [i] (let [[t s] (get pool i)] (when (= 'Utf8 t) (str s))))]
+    (into {} (for [[i [t kind ref]] pool
+                   :when (= 'MethodHandle t)
+                   :let [[rt c nt] (get pool ref) [_ cn] (get pool c) [_ nn dn] (get pool nt)]
+                   :when (#{'Methodref 'InterfaceMethodref} rt)]
+               [[(long kind) (if (= 'Methodref rt) :method :imethod) (utf cn) (utf nn) (utf dn)] i]))))
+
 (defn- site-absent
   "The first class a LambdaMetafactory site's resolution meets that neither the program nor the host has now (class-literal-known?,
   its internal name, an array's its descriptor, \"[LNope;\"), or nil: the call site's type, then the static arguments in order,
@@ -2390,6 +2473,9 @@
              #(term (quote dc.abort) [(rt-call "jvm-site-absent" [(emit (quote core.const) [] :attrs {:class (:class *m*)}) (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst c)])] :attrs {:tag "jvm"})
              (fn [] nil))
         (null))
+  ;; the handle's own linkage, before the bootstrap (handle-link: jvm-handle-link-1224), its error at the site
+  (if-let [[ec msg] (let [[_ [_ k [t o mn md]]] bargs] (handle-link k t o mn md))]
+    (link-error! ec msg "Ljava/lang/Object;")
   (if (<= 1 (long (second (second bargs))) 4)
     (field-lambda! bargs)
     (if-let [[_ msg] (lambda-refusal sam-name desc bargs markers bridges)]
@@ -2397,7 +2483,7 @@
           (rt-call "jvm-indy-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
                                     (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst msg)])
           (null))
-      (lambda-site! sam-name desc bargs vs markers bridges serial)))))
+      (lambda-site! sam-name desc bargs vs markers bridges serial))))))
 
 (defn- lambda-site!
   [sam-name desc bargs vs markers bridges serial]
@@ -3384,6 +3470,7 @@
    "silent-late" {:fixture "sil-worker.ae" :entry ["Yxd" "pLate" [] []] :late "class"}
    ;; a80665d's G1 on d578b9eee3: a thread alive past the route's wait, its run's (thread-owners), the default list's last
    "silent-kind7" {:fixture "sil-kind7.ae" :entry ["Zq7" "run" [] []]}
+   "silent-handle" {:fixture "sil-handle.ae" :entry ["Zhl" "run" [] []]}
    "silent-starter" {:fixture "sil-starter.ae" :entry ["Yst" "pStart" [] []] :leaves true}
    "silent-starter-next" {:fixture "sil-starter.ae" :entry ["Yst" "pNext" [] []]}
    "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
@@ -3663,7 +3750,7 @@
                  bs)
         sect (fn [f s] (rest (first (filter #(and (seq? %) (= s (first %))) f))))
         enums (set (for [{:keys [n sym]} cs :when (and sym (= "java/lang/Enum" (str (:super (second sym)))))] (cname n)))
-        hier (into {} (for [{:keys [n b sym format-error]} cs]
+        hier (into {} (for [{:keys [n b sym format-error full]} cs]
                         (if-not sym
                           ;; a class whose format fails: its error, its superclass and interfaces (header-names, for the
                           ;; resolutions HotSpot makes before the error: load-error), thrown at each instruction resolving it
@@ -3689,6 +3776,8 @@
                               :simple-entry (some (fn [x] (when (and (seq? x) (= (quote InnerClasses) (first x)))
                                                             (some (fn [[i _ nm]] (when (= (str i) (str (:this h))) [(if nm (str nm) "")])) (rest x))))
                                                   (sect f (quote attrs)))
+                              ;; its MethodHandle constants' indexes (handle-link's text)
+                              :mh-index (when full (mh-index full))
                               :retention (retention-of (sect f 'attrs))
                               :catches (catch-types f)
                               :format-error format-error}]))))
@@ -4161,7 +4250,10 @@
    "jvm-decl-class-ifaces" ["silent-lambda" "invokeVirtual java.util.Collection.stream"]
    "jvm-site-again" ["silent-lambda" "absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException"]
    ;; jvm-kind7-1224: kind 7's selected class by the declaring class from the reference, as before (Kh's silent G1.m)
-   "jvm-k7-named" ["silent-kind7" "Kh=G1.m"]})
+   "jvm-k7-named" ["silent-kind7" "Kh=G1.m"]
+   ;; jvm-handle-link-1224: a LambdaMetafactory site's handle linked by no check, as before (eleven rows a value, k6none's
+   ;; missing method the whole program refused)
+   "jvm-handle-link" ["silent-handle" "corejrt: no method HlC.nope()"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected
