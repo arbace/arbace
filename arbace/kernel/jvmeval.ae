@@ -635,8 +635,9 @@
   (when-not (= ret "V") (if (#{"I" "Z" "B" "C" "S"} ret) (iconst 0) (case ret "J" (lconst 0) "F" (emit 'core.const [] :attrs {:type "java.lang.Float" :datum "0.0"}) "D" (emit 'core.const [] :attrs {:datum "0.0"}) (null)))))
 
 (def ^:private refusal-member
-  "The member a stub's code calls to refuse at run time (link-stub), lowered as refusal! (lower-op!); no class has it."
-  "arbace.kernel.JvmEvalRefusal/at")
+  "The member a stub's code calls to refuse at run time (link-stub), lowered as refusal! (lower-op!): a method name no class
+  file may hold (JVMS 4.2.2: < and > only in <init> and <clinit>; a80665d's note on 2b9d422658)."
+  "arbace.kernel.JvmEvalRefusal/<refuse>")
 
 (defn- refusal!
   "The lowered refusal by name of kind (a string) and words msg, met at run time: jvm-refuse-at-run's marker thrown, which every
@@ -1547,23 +1548,36 @@
   ;; the markers jvm-refuse-at-run made (by identity): a refusal met at run time
   (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
 
-(defn- refusal-of
-  "The refusal t carries, itself or a cause (a host's wrapping of it: an initializer's, a reflective call's, a bootstrap's), as
-  its line \"core.jvm-eval: core-refused: KIND: MSG\", or nil."
-  [^Throwable t]
-  (loop [x t n 0]
-    (when (and x (< n 32))
-      (if (.containsKey ^java.util.Map refusals x) (.getMessage x) (recur (.getCause x) (inc n))))))
+(defonce ^:private refusal-slot
+  ;; the run's first refusal's line (refuse-at-run), whichever thread met it: cleared before each entry, read after it returns
+  ;; or throws (refused-run), a set slot the run's result whatever the program printed, returned or caught (a80665d's M1 to M3
+  ;; on 2b9d422658: a host's code took the marker, FutureTask's, CompletableFuture's, a dying thread's, or gave it to the
+  ;; program; main: a refusal is a fact of the run, not only of the throw)
+  (java.util.concurrent.atomic.AtomicReference.))
+
+(defn- refused-run
+  "f's value, f the run of a program's entry (a thunk): the slot cleared first, and when a refusal set it during the run, its
+  line instead (\"core.jvm-eval: core-refused: KIND: MSG\"), f's value or what it threw disregarded; with what f threw rethrown
+  when none. Threads the entry started and left running are not waited for (not checked)."
+  [f]
+  (.set ^java.util.concurrent.atomic.AtomicReference refusal-slot nil)
+  (let [[v t] (try [(f) nil] (catch Throwable t [nil t]))]
+    (if-let [l (.get ^java.util.concurrent.atomic.AtomicReference refusal-slot)]
+      l
+      (if t (throw t) v))))
 
 (defn- refuse-at-run
   "A refusal by name of kind and words msg met at run time: an UnsupportedOperationException, its message the core's refusal
-  line, kept as a marker (refusals) that every lowered handler passes on (jvm-refusal-pass) and the routes report as the run's
-  refusal (invoke, run-fixture: status 125), never the program's to catch (a80665d's K4 on 71561f07f7; main's
-  refuse-at-run!, arbace.kernel.java's, ends its process instead, since its programs run one a process)."
+  line, kept as a marker (refusals) that every lowered handler passes on (jvm-refusal-pass), its line the run's slot's when it
+  is the first (refusal-slot: the routes give it as the run's result, run-fixture with status 125), never the program's to catch
+  (a80665d's K4 on 71561f07f7; main's refuse-at-run!, arbace.kernel.java's, ends its process instead, since its programs run
+  one a process)."
   ^Throwable [^String kind ^String msg]
   (count! (str "refused at run " kind) :refused)
-  (let [e (UnsupportedOperationException. (str "core.jvm-eval: core-refused: " kind ": " (str/replace-first msg #"^core\.jvm-eval refused [a-z]+: " "")))]
+  (let [l (str "core.jvm-eval: core-refused: " kind ": " (str/replace-first msg #"^core\.jvm-eval refused [a-z]+: " ""))
+        e (UnsupportedOperationException. l)]
     (.put ^java.util.Map refusals e true)
+    (when-not (ctl? "jvm-refusal-caught") (.compareAndSet ^java.util.concurrent.atomic.AtomicReference refusal-slot nil l))
     e))
 
 (defn jvm-refuse-at-run
@@ -1572,10 +1586,12 @@
   (throw (refuse-at-run kind msg)))
 
 (defn jvm-refusal-pass
-  "A lowered handler's first step (wrap!): what it caught thrown on when it carries a refusal (refusal-of), else nil, the
-  handler then testing its rows. The control jvm-refusal-caught: never thrown on, the program's handlers taking it."
+  "A lowered handler's first step (wrap!): what it caught thrown on when it is a refusal's marker (by identity alone: no method
+  of the program's exception called, a80665d's M4 on 2b9d422658, Exc's getCause counted once; a host's wrapping of the marker
+  is the slot's), else nil, the handler then testing its rows. The control jvm-refusal-caught: never thrown on, the program's
+  handlers taking it (and the slot never set)."
   [^Throwable e]
-  (when (and (refusal-of e) (not (ctl? "jvm-refusal-caught"))) (throw e))
+  (when (and (.containsKey ^java.util.Map refusals e) (not (ctl? "jvm-refusal-caught"))) (throw e))
   nil)
 
 (defonce ^:private class-errors
@@ -2774,7 +2790,17 @@
    "silent-loads" {:fixture "sil-loads.ae" :entry ["Zy" "run" [] []]}
    ;; K4's refusals (a refusal at run time ends the program: :refused, its kind) and noField (NoSuchFieldError, host-seed)
    "silent-refuse" {:fixture "sil-refuse.ae" :entry ["Yrf" "run" [] []] :refused "class"}
-   "silent-nofield" {:fixture "sil-nofield.ae" :entry ["Ynf" "run" [] []]}})
+   "silent-nofield" {:fixture "sil-nofield.ae" :entry ["Ynf" "run" [] []]}
+   ;; a80665d's M1 to M4 on 2b9d422658 (sil-refuse.ae's Yqz): a refusal a monitor's check, a host's code or the program takes,
+   ;; each its own program (a refusal ends the run); pCause's handlers' test calls no method of the program's
+   "silent-refuse-mon" {:fixture "sil-refuse.ae" :entry ["Yqz" "pMon" [] []] :refused "class"}
+   "silent-refuse-fut" {:fixture "sil-refuse.ae" :entry ["Yqz" "pFut" [] []] :refused "class"}
+   "silent-refuse-cf" {:fixture "sil-refuse.ae" :entry ["Yqz" "pCf" [] []] :refused "class"}
+   "silent-refuse-cfex" {:fixture "sil-refuse.ae" :entry ["Yqz" "pCfEx" [] []] :refused "class"}
+   "silent-refuse-sup" {:fixture "sil-refuse.ae" :entry ["Yqz" "pSup" [] []] :refused "class"}
+   "silent-refuse-thr" {:fixture "sil-refuse.ae" :entry ["Yqz" "pThr" [] []] :refused "class"}
+   "silent-refuse-ueh" {:fixture "sil-refuse.ae" :entry ["Yqz" "pUeh" [] []] :refused "class"}
+   "silent-refuse-cause" {:fixture "sil-refuse.ae" :entry ["Yqz" "pCause" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2814,7 +2840,7 @@
   (let [m (.getDeclaredMethod c mn (into-array Class ps))]
     (.setAccessible m true)
     (try (str (.invoke m nil (object-array args)))
-         (catch java.lang.reflect.InvocationTargetException e (let [c (.getCause e)] (or (refusal-of c) (str "error: " c)))))))
+         (catch java.lang.reflect.InvocationTargetException e (str "error: " (.getCause e))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the format checks at the load (jvm-silent-2-1224)
@@ -3084,12 +3110,13 @@
 (defonce ^:private loaded (atom #{}))
 
 (defn run-core
-  "Program p's result on the core: its classes loaded once (a fixture's programs share theirs)."
+  "Program p's result on the core: its classes loaded once (a fixture's programs share theirs); a refusal at run time's line
+  when the run met one (refused-run)."
   [root dir p]
   (let [src (or (:fixture (programs p)) p)
         _ (when-not (@loaded src) (load-classes! root (program-bytes root dir p)) (swap! loaded conj src))
         [cn mn ps args] (:entry (programs p))]
-    (invoke (Class/forName cn) mn ps args)))
+    (refused-run #(invoke (Class/forName cn) mn ps args))))
 
 (defn run-b2j
   "Program p's result by b2j's route (arbace.jvm.b2j: the lifted classes on the Java forms' interpreter), its class files
@@ -3151,19 +3178,22 @@
       ;; the main class initialized by Class.forName (since the review's H4, as the JVM's launcher initializes it before main):
       ;; what its initialization throws is the program's uncaught exception, as main's (JLS 12.4.2: an Error as it is, another
       ;; in an ExceptionInInitializerError)
-      ;; a refusal at run time (refusal-of) status 125 and its line, as arbace.kernel.java's refuse-at-run! ends its run
-      (let [uncaught (fn [x] (if-let [r (refusal-of x)]
-                               (do (.println System/err r) 125)
-                               (do (.println System/err (str "Exception in thread \"main\" " x))
-                                   (when (System/getenv "A10_TRACE") (.printStackTrace ^Throwable x e)) 1)))
+      ;; a refusal at run time (refusal-slot) status 125 and its line on stderr, whatever the program printed or caught, as
+      ;; arbace.kernel.java's refuse-at-run! ends its run
+      (let [uncaught (fn [x] (.println System/err (str "Exception in thread \"main\" " x))
+                       (when (System/getenv "A10_TRACE") (.printStackTrace ^Throwable x e)) 1)
+            _ (.set ^java.util.concurrent.atomic.AtomicReference refusal-slot nil)
             [c st] (try [(Class/forName (cname main)) nil] (catch Throwable x [nil (uncaught x)]))
             st (or st
                    (let [m (.getDeclaredMethod ^Class c "main" (into-array Class [(class (into-array String []))]))]
                      (try (.invoke m nil (object-array [(into-array String [])])) 0
-                          (catch java.lang.reflect.InvocationTargetException x (uncaught (.getCause x))))))]
+                          (catch java.lang.reflect.InvocationTargetException x (uncaught (.getCause x))))))
+            refused (.get ^java.util.concurrent.atomic.AtomicReference refusal-slot)]
         (restore)
-        (cond-> {:status st :stdout (.toString out "UTF-8")}
-          (pos? (.size err)) (assoc :stderr-first-line (first-line (.toString err "UTF-8")))))
+        (if refused
+          {:status 125 :stdout (.toString out "UTF-8") :stderr-first-line refused}
+          (cond-> {:status st :stdout (.toString out "UTF-8")}
+            (pos? (.size err)) (assoc :stderr-first-line (first-line (.toString err "UTF-8"))))))
       (catch Throwable x
         (restore)
         {:status 126 :stdout (.toString out "UTF-8") :stderr-first-line (str "core.jvm-eval: " main ": " x)}))))
@@ -3506,16 +3536,20 @@
         out (volatile! []) ok (volatile! true) seeds (volatile! [])
         say (fn [pass? s] (when-not pass? (vreset! ok false)) (vswap! out conj (str (if pass? "   ok   " "   FAIL ") s)))
         verdict (fn [p route v w]
-                  (cond (= v w) (say true (str p " " route ": " (pr-str v)))
-                        (and (some? v) (string? w) (= v (seen w)))
-                        (do (vswap! seeds conj p)
-                            (vswap! out conj (str "   seed   " p " " route ": " (pr-str v) ", host-seed: expected " (pr-str w))))
-                        ;; a refusal at run time (refuse-at-run) of the kind the program records (its :refused): a non-pass
-                        ;; of its own class, printed and counted, never equal (a80665d's K4 on 71561f07f7); any other a failure
-                        (and (string? v) (:refused (programs p))
-                             (str/starts-with? v (str "core.jvm-eval: core-refused: " (:refused (programs p)) ": ")))
-                        (vswap! out conj (str "   refused " p " " route ": " (pr-str v) ", recorded (:refused), never equal: expected " (pr-str w)))
-                        :else (say false (str p " " route ": " (pr-str v) ", expected " (pr-str w)))))]
+                  (cond
+                    ;; a program recording a refusal at run time (its :refused, the kind) on the core: the refusal's line of
+                    ;; that kind a non-pass of its own class, printed and counted, never equal (a80665d's K4 on 71561f07f7);
+                    ;; any other result a failure, an equal one stale (M5 on 2b9d422658: a cured refusal kept its :refused)
+                    (and (= route "core") (:refused (programs p)))
+                    (if (and (string? v) (str/starts-with? v (str "core.jvm-eval: core-refused: " (:refused (programs p)) ": ")))
+                      (vswap! out conj (str "   refused " p " " route ": " (pr-str v) ", recorded (:refused), never equal: expected " (pr-str w)))
+                      (say false (str p " " route ": " (pr-str v) (if (or (= v w) (= v (seen w))) ", stale: its :refused " ", expected the refusal its :refused ")
+                                      (pr-str (:refused (programs p))) " records")))
+                    (= v w) (say true (str p " " route ": " (pr-str v)))
+                    (and (some? v) (string? w) (= v (seen w)))
+                    (do (vswap! seeds conj p)
+                        (vswap! out conj (str "   seed   " p " " route ": " (pr-str v) ", host-seed: expected " (pr-str w))))
+                    :else (say false (str p " " route ": " (pr-str v) ", expected " (pr-str w)))))]
     (doseq [p (sort (distinct (map first (keys rs))))
             :let [w (get want p) c (get rs [p "core"])]]
       (verdict p "core" c w)
@@ -3566,8 +3600,16 @@
                   (if (and (empty? r) (:note (meta r)))
                     [true (str "   ok   control another seed: " (:note (meta r)))]
                     [false (str "   FAIL control another seed: " (count r) " readings hold")])))
-        all (and ok (first yes) (first read) (first other))]
-    [all (conj out (second yes) (second read) (second other)
+        ;; the judge's refused class: a program's expected result on the core, its :refused kept, must fail as stale (M5)
+        stale (let [p (first (sort (keep (fn [[p m]] (when (:refused m) p)) programs)))]
+                (if (nil? p)
+                  [true "        control refused stale: no program records a refusal"]
+                  (let [[sok sout] (judge* root [(str "result " p " core: " (pr-str (get (expected root) p)))] rd)]
+                    (if (and (not sok) (some #(str/includes? % ", stale: ") sout))
+                      [true (str "   ok   control refused stale: " p "'s expected result on the core, its :refused kept, fails as stale")]
+                      [false (str "   FAIL control refused stale: " p "'s expected result on the core does not fail as stale")]))))
+        all (and ok (first yes) (first read) (first other) (first stale))]
+    [all (conj out (second yes) (second read) (second other) (second stale)
                (str "core.jvm-eval: " (if all "pass" "FAIL")
                     (if (seq seeds)
                       (str ", " (count seeds) " programs host-seed (" (str/join ", " seeds) "), equal only when read as the host makes it ("
@@ -3584,7 +3626,7 @@
                              "core" (run-core root dir p)
                              "b2j" (run-b2j root dir p)
                              "jvm" (run-jvm root dir p))
-                           (catch Throwable e (or (refusal-of e) (str "error: " e))))]
+                           (catch Throwable e (str "error: " e)))]
                 (println (str "result " p " " route ": " (pr-str r)))))
             (when (= route "core") (println (count-line)))
             (flush)
@@ -3603,7 +3645,7 @@
                   (flush))
     "control" (let [[dir c] args
                     [p _ route] (controls c)
-                    r (try (if (= :b2j route) (run-b2j root dir p) (run-core root dir p)) (catch Throwable e (or (refusal-of e) (str "error: " e))))]
+                    r (try (if (= :b2j route) (run-b2j root dir p) (run-core root dir p)) (catch Throwable e (str "error: " e)))]
                 (println (str "control " c ": " (pr-str r))) (flush) (System/exit 0))
     "judge" (let [[ok ls] (judge root (mapcat #(str/split-lines (slurp %)) args))]
               (doseq [l ls] (println l))

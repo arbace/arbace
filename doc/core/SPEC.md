@@ -35257,16 +35257,29 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
         (`refusal-member`, which `link-stub` calls), an inaccessible class's, a refused method's (`refused-region`),
         jvm-class-absent's, and indy-again's.
       - The call throws `refuse-at-run`'s marker, kept by identity in `refusals`. Every lowered handler passes the marker on
-        before it tests its rows (wrap!'s `jvm-refusal-pass`, a host's wrapping in a cause included).
-      - The run route turns the marker into the line "core.jvm-eval: core-refused: KIND: MSG" (`refusal-of`). b2j's fixtures
-        get status 125 and that line, as arbace.kernel.java's refuse-at-run! does; it ends its process instead, since its
-        programs run one a process.
-      - The judge counts the line as a non-pass of its own class, "refused", never equal, and only for a program that
-        records the kind (`:refused`); any other refusal fails.
+        before it tests its rows (wrap!'s `jvm-refusal-pass`). The test is by identity alone, so no method of the
+        program's exception is called (a80665d's M4 on 2b9d422658: Exc's getCause was counted once).
+      - *The slot*: a refusal is a fact of the run, not only of the throw (main's word on a80665d's M1 to M3).
+        - `refuse-at-run` puts the first refusal's line, "core.jvm-eval: core-refused: KIND: MSG", in `refusal-slot`. That
+          is one atomic reference for the run, whichever thread meets the refusal.
+        - `refused-run` clears the slot before each entry and reads it after the entry returns or throws. A set slot is the
+          run's result, whatever the program printed, returned or caught. run-fixture gives status 125 and the line,
+          as arbace.kernel.java's refuse-at-run! does; that one ends its process instead, since its programs run one a
+          process.
+        - The slot closes the paths where the marker never reaches the entry: a monitor's check that throws its own
+          IllegalMonitorStateException over it (pMon); a host's code that takes it (FutureTask's run, pFut;
+          CompletableFuture's thenApply, pCf; a dying thread, pThr); and a host's code that gives it to the program (pCfEx,
+          pSup, pUeh, which printed the marker's text).
+      - The judge counts the line as a non-pass of its own class, "refused", never equal. It does so only for a program that
+        records the kind (`:refused`); any other refusal fails. A program recording a refusal that no longer refuses fails
+        as stale, even when its result is the expected one (M5); the judge's own control `refused stale` checks that.
       - Program silent-refuse holds the rows. Its expected lines are HotSpot's: refuseLdc, refuse52 and refuse50 (queue
-        2b8b591f2e), refU (hotspot-g). refFin's line is by reading: a finally that logs before it rethrows, the log never
-        printed.
-      - Control `jvm-refusal-caught`: the handlers take the marker, as before, and refU prints caught-uoe.
+        2b8b591f2e), refU (hotspot-g), and refFin (pack h: a finally that logs before it rethrows, the log never printed).
+        Programs silent-refuse-mon, -fut, -cf, -cfex, -sup, -thr and -ueh are each one of a80665d's M entries, refused,
+        with HotSpot's lines (pack i). silent-refuse-cause is pCause, "0", a pass.
+      - Control `jvm-refusal-caught`: the handlers take the marker and the slot stays empty, as before, so refU prints
+        caught-uoe.
+      - The stub's call is `refusal-member`, whose method name `<refuse>` no class file may hold (JVMS 4.2.2).
     - *K1's order*: the class named's loading error first. Then the member's resolution errors: no such member, the
       staticness, the access, and new's InstantiationError (`abstract-class?`). Then the declaring class's linking, none when
       the holder is the world's (`init-error`).
@@ -35289,8 +35302,8 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode, which is loaded and
     thrown as a loading error at the ldc (its stub cannot be made). Also a method's parser check against a fault in the
     same method's flags, name or descriptor: the checks order those first, at :load, as HotSpot does, but no row checks
-    it. And a refusal that a host's code takes without rethrowing (the bootstrap's, for one): indy-again keeps a
-    BootstrapMethodError's class and message alone, so a refusal it caused is passed on at its first execution only.
+    it. A thread the entry started and left running is not waited for: a refusal it meets after the entry's end is not
+    the run's. (A refusal that host code takes without rethrowing, a bootstrap's for one, is the slot's.)
 - **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
