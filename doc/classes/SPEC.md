@@ -1235,7 +1235,8 @@ below compiled to something else). The tables are `arbace.classes.parse`'s, the 
   constructor, an enum constant, a record component, a parameter, a local), and `exclusive`, of which a declaration has at most
   one. A word of another place (`(constructor ^:synchronized [this])`) and an unknown one (`^:synchronised`) are refused; other
   metadata is `notes`' (the reader's, the front end's own), an annotation, or a tool's key with a namespace. A local's metadata is
-  the program's but for Java's words. The classes made of Clojure's `fn`, `reify` and `deftype` carry the program's metadata and
+  the program's but for Java's words. A top-level class may have a member's `^:static`, `^:private` and `^:protected`: b2j keeps
+  a nested class whose name reads back as no member's (`Main$1`) a top-level form. The classes made of Clojure's `fn`, `reify` and `deftype` carry the program's metadata and
   are not asked. `:varargs` is no modifier: a rest parameter is written `&` (§4.6).
 - `options`: a class's, method's, constructor's and pattern case's options, each at most once.
 - `operands`: how many operands `return`, `throw`, `break`, `quote`, `set!`, `java-assert`, `if-instance`, `class-literal*`,
@@ -1246,7 +1247,7 @@ below compiled to something else). The tables are `arbace.classes.parse`'s, the 
 
 Two more are the analyzer's, being questions of the classes around the form: a final field is assigned in its class's
 constructors and instance initializers alone, a final static one in the static initializer, neither in a lambda (the JVM's
-IllegalAccessError; a class lifted from a class file, with `:class-data`, keeps its own code), and a method does not override a
+IllegalAccessError; `^:jvm/writes-finals`, b2j's word on a class file from before version 53, whose methods may all do it, lets them), and a method does not override a
 final one (JLS 8.4.3.3). Tests: `test/j2g/unit/shape.edn` (`bin/j2g-unit`'s test-shape), a planted form a fault.
 
 ## 6. What the compiler derives
