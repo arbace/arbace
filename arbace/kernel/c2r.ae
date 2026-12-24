@@ -5813,6 +5813,22 @@
           nm! (fn [] (loop [] (let [b (str "__anon_" @n)] (swap! n inc) (if (contains? taken b) (recur) b))))]
       (assoc rec :members (mapv #(if (and (nil? (:name %)) (not (:bits %))) (assoc % :name (nm!) :anon true) %) (:members rec))))))
 
+(defn- emitted-defns
+  "The TU T without a function's inline definition that gcc emits no body of where another defines it: `extern inline` of the gnu_inline
+  attribute, then the function itself (`extern inline __attribute__ ((gnu_inline)) int c (void) { return 3; } int c (void) { return 4; }`):
+  the name's two Rust functions did not build. C2R_FAULT inline-twice: both printed (test/c/run/front-answers.c)."
+  [t]
+  (let [ent (fn [o] (get-in (attrs o) [:c.sub [1]])) defn? (fn [o] (and (k/op? o) (= "unit.defn" (oname o))))
+        spare? (fn [o] (let [m (:m (ent o))] (and (:inline m) (:extern m) (contains? (gnu-attrs m) "gnu_inline"))))
+        ops (when (seq (regions t)) (region-ops (first (regions t))))
+        spare (set (for [[nm os] (group-by (comp :name ent) (filter defn? ops)) :when (and nm (next os) (some (complement spare?) os)) o os :when (spare? o)] (:id (k/op-opts o))))]
+    (if (or (empty? spare) (fault? "inline-twice"))
+      t
+      (apply list (map (fn [x] (if (and (vector? x) (seq? (first x)) (= 'region (ffirst x)))
+                                 (update x 0 (fn [r] (apply list (first r) (map (fn [b] (if (seq? b) (apply list (remove #(and (defn? %) (contains? spare (:id (k/op-opts %)))) b)) b)) (rest r)))))
+                                 x))
+                       t)))))
+
 (defn- units-of [unit]
   (let [forms (:forms unit)
         raw (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
@@ -5826,7 +5842,7 @@
                                       (assoc m (second r) (str n))
                                       m)))
                         {} (for [[_ o] (k/all-ops forms) :when (= "type.typedef" (oname o))] o))
-        tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
+        tus (map emitted-defns (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms))
         fns (vec (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.defn" (oname o))] (fn-info o)))
         ;; the file-scope objects the unit defines (an extern declaration of none is libc's data)
         vs (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.var" (oname o))] o)
