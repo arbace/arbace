@@ -70,12 +70,37 @@
     ^{:tag (slice byte)} cstrs
     ^{:tag (map string int)} at
     ^{:tag (map string int)} cat
-    ^{:tag (map string int)} entry))
+    ^{:tag (map string int)} entry
+    ^error err))
 
-(go/func put32 ^{:tag (slice byte)} [^{:tag (slice byte)} b & ^{:tag (slice int)} vs]
-  (range [_ v vs]
+;; the tables' columns by name, for a value past its word (emit-reloc-guard-1224): a row's word i is named by its i-th name, the last
+;; name standing for the words after it
+(go/var ^{:tag (slice string)} fnCols (lit (slice string) "fns.kind" "fns.fn" "fns.ni" "fns.body" "fns.nentry" "fns.nf" "fns.wstride" "fns.nw"
+  "fns.fields" "fns.code-offset" "fns.code-length" "fns.first-exit" "fns.exits" "fns.instructions" "fns.name-place" "fns.name-length"
+  "fns.why-place" "fns.why-length"))
+(go/var ^{:tag (slice string)} lineCols (lit (slice string) "fns.kind" "fns.line-place" "fns.line-length" "fns.unused"))
+(go/var ^{:tag (slice string)} placeCols (lit (slice string) "fns.place"))
+(go/var ^{:tag (slice string)} exitCols (lit (slice string) "exits.code" "exits.kind" "exits.op" "exits.resume" "exits.name-place" "exits.name-length"
+  "exits.wide-index" "exits.wide-count" "exits.wide-out" "exits.cut-place" "exits.cut-length"))
+(go/var ^{:tag (slice string)} wideCols (lit (slice string) "wide.register"))
+(go/var ^{:tag (slice string)} idCols (lit (slice string) "ids.entry"))
+(go/var ^{:tag (slice string)} poolCols (lit (slice string) "pool.bytes" "pool.form-place" "pool.form-length" "pool.text-place" "pool.text-length"))
+(go/var ^{:tag (slice string)} countCols (lit (slice string) "pool.entries"))
+
+(go/method put "put is b with the words vs, each a signed word as get32 reads it: the first value past one is w's error, by its column's name in\ncols, never cut to its low 32 bits.\n" ^{:tag (slice byte)} [^{:tag (* binWriter)} w ^{:tag (slice string)} cols ^{:tag (slice byte)} b & ^{:tag (slice int)} vs]
+  (range [i v vs]
+    (when (and (== (.-err w) nil) (!= (conv int (conv int32 v)) v))
+      (let [c (- (len cols) 1)]
+        (when (< i c)
+          (set! c i))
+        (set! (.-err w) (fmt/Errorf "native: column %s of %d past a word" (aget cols c) v))))
     (set! b (.AppendUint32 binary/LittleEndian b (conv uint32 v))))
   (return b))
+
+(go/func ColumnControl "ColumnControl is a control of the tables' words (emit-reloc-guard-1224): v written as a function's code offset, put's error.\n" ^error [^int v]
+  (let [w (addr (lit binWriter))]
+    (.put w fnCols nil 0 1 0 0 -1 0 0 0 0 v)
+    (return (.-err w))))
 
 (go/func get32 "get32 is the word i of b, signed.\n" ^int [^{:tag (slice byte)} b ^int i]
   (return (conv int (conv int32 (.Uint32 binary/LittleEndian (subslice b (* 4 i)))))))
@@ -102,8 +127,8 @@
     (when (not ok)
       (set! k (/ (len (.-pool w)) 20))
       (aset (.-entry w) kk k)
-      (set! (.-pool w) (put32 (.-pool w) n (.cstr w form) (len form) (.cstr w text) (len text))))
-    (set! (.-ids w) (put32 (.-ids w) k))))
+      (set! (.-pool w) (.put w poolCols (.-pool w) n (.cstr w form) (len form) (.cstr w text) (len text))))
+    (set! (.-ids w) (.put w idCols (.-ids w) k))))
 
 (go/func exitKind "exitKind is an exit's kind as the text names it, and its number in a record.\n" [^{:tag (* nativeExit)} x] :results [string int]
   (cond
@@ -136,7 +161,7 @@
       ;; mapCode's fill of the region's rest is the loader's
       (range [_ it (.-order im)]
         (when (== (.-fn it) nil)
-          (set! (.-fns w) (put32 (.-fns w) 1 (.str w (.-line it)) (len (.-line it)) 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+          (set! (.-fns w) (.put w lineCols (.-fns w) 1 (.str w (.-line it)) (len (.-line it)) 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
           (continue))
         (let [f (.-fn it)
               why (.-why f)
@@ -147,10 +172,10 @@
           (when (!= why "")
             (inc! bad)
             (.WriteString rep (fmt/Sprintf "%d\t%s\trefused\t%s\n" (.-Fn f) (.-Name f) why)))
-          (set! (.-fns w) (put32 (.-fns w) 0 (.-Fn f) (.-NI f) (.-Body f) (.-NEntry f) (.-NF f) (.-WStride f) (.-NW f) (.-fields it)
+          (set! (.-fns w) (.put w fnCols (.-fns w) 0 (.-Fn f) (.-NI f) (.-Body f) (.-NEntry f) (.-NF f) (.-WStride f) (.-NW f) (.-fields it)
                                  (aget offs (.-Fn f)) n (/ (len (.-exits w)) (* 4 exitWords)) (len (.-Exits f)) ni
                                  (.str w (.-Name f)) (len (.-Name f)) (.str w why) (len why)))
-          (set! (.-fns w) (put32 (.-fns w) (spread (.-place f))))
+          (set! (.-fns w) (.put w placeCols (.-fns w) (spread (.-place f))))
           (range [i _ (.-Exits f)]
             (let [x (addr (aget (.-Exits f) i))
                   (values _ k) (exitKind x)
@@ -160,16 +185,18 @@
               (when (.-HasW x)
                 (set! k (bit-or k 16)))
               (range [_ r (.-WIn x)]
-                (set! (.-wide w) (put32 (.-wide w) r)))
-              (set! (.-exits w) (put32 (.-exits w) (.-Code x) k (.-Op x) (conv int (conv int64 (.-Resume x))) (.str w (.-Name x)) (len (.-Name x)) wi
+                (set! (.-wide w) (.put w wideCols (.-wide w) r)))
+              (set! (.-exits w) (.put w exitCols (.-exits w) (.-Code x) k (.-Op x) (conv int (conv int64 (.-Resume x))) (.str w (.-Name x)) (len (.-Name x)) wi
                                        (len (.-WIn x)) (.-WOut x) (.str w (.-Cut x)) (len (.-Cut x))))))
           (range [_ q (.-Insts f)]
             (.ins w (.-Len q) (.-Form q) (.-Text q)))
           (range [_ q (.-Forms f)]
             (.ins w 4 q ""))))
       (let [out (make (slice byte) binHeader)
-            parts (lit (slice (slice byte)) (.-fns w) (.-exits w) (.-wide w) (.-strs w) code (.-ids w) (append (put32 nil (/ (len (.-pool w)) 20)) (spread (append (.-pool w) (spread (.-cstrs w))))))
+            parts (lit (slice (slice byte)) (.-fns w) (.-exits w) (.-wide w) (.-strs w) code (.-ids w) (append (.put w countCols nil (/ (len (.-pool w)) 20)) (spread (append (.-pool w) (spread (.-cstrs w))))))
             cold (sha256/New)]
+        (when (!= (.-err w) nil)
+          (return nil "" (.-err w)))
         (copy out (+ binFormat (.-ISA im) "\n"))
         (range [i p parts]
           (.PutUint64 binary/LittleEndian (subslice out (+ binParts (* 8 i))) (conv uint64 (len p)))

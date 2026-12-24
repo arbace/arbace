@@ -16,6 +16,14 @@
 #          samples, runtime, gxx-dg-run), rust-std:CORPUS/NAME (rsi's: eval, synthetic) or a fixture (default
 #          test/core/kernel/llvm-native-runtime.txt), each held to its crop's record; the runtime's units emitted at their first use at
 #          a key (.tmp/ci-runtime/direct-KIND-KEY), the machine code kept by function (ARBACE_NATIVE_STORE, .tmp/ci-runtime/direct-native), the packs fetched by pin when the store lacks them; then its own controls
+#        bin/core-kernel llvm-native --runtime --from DIR [--no-controls]
+#          the programs another host wrote and judged, for a host that runs no Python and no rustc (arm64's VM): DIR/rs/ID.rs,
+#          DIR/want/ID.out (rustc's agreeing runs there), DIR/ir/ID.ll and DIR/ir/ID.shim.ll (its IR and allocator shim), held by
+#          DIR/lawful.sha256 alone (bin/lib/core/pack-held.bash: gen.py's line test/rust/diff/gen.py's, every file listed as it is),
+#          else nothing runs; each id rust-pack:ID, linked with the runtimes as rust-std's are, run with no argument and no input,
+#          held to want/ID.out, status 0, nothing on standard error; the native runs' floor held to the record's
+#          ["random llvm-native rust-pack" :ISA ...] (bin/lib/core/native-floor, SPEC §58), the line observed in
+#          native-floor.observed; its controls: the list's, and an image of an emptied template set caught by a kind not recorded
 #        bin/core-kernel llvm-native --runtime-keys
 #          no run and no library made but one unit's: the controls of the libraries' key (bin/lib/core/llvm-native-runtime-keys; within 2 GiB)
 #        bin/core-kernel llvm-native --census [--isa ISA,...] [--corpus C,...] [--only LIST] [--rust]
@@ -29,10 +37,11 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/core/named.bash" || exit 1
 . "$root/bin/lib/budget-run.bash"   # budget_run: the runs' timeouts (leftovers-1222 row 33)
+. "$root/bin/lib/core/native-floor" || exit 1   # nf_stated: the functions a run left to the evaluator, by name (native-refused-count-1224)
 . "$root/bin/lib/core/regs-premise"   # a fixture's premise of registers mapped (unwind-loops-1224)
 cd "$root" || exit 1
 lw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/llvm-native} th=${CORE_KERNEL_THREADS:-1} jobs=${CORE_KERNEL_JOBS:-2} rc=0
-corpora= only= census= isas= rust= controls=1 runtime= keys=
+corpora= only= census= isas= rust= controls=1 runtime= keys= from=
 flat_exe=$root/.tmp/core-flat/flatrun
 case $(uname -m) in x86_64) isa=${CORE_KERNEL_ISA:-amd64} ;; *) isa=${CORE_KERNEL_ISA:-arm64} ;; esac
 while [ $# -gt 0 ]; do
@@ -44,8 +53,9 @@ while [ $# -gt 0 ]; do
     --rust) rust=1; shift ;;
     --runtime) runtime=1; shift ;;
     --runtime-keys) keys=1; shift ;;
+    --from) from=$(cd "$2" && pwd) || exit 2; shift 2 ;;
     --no-controls) controls=; shift ;;
-    *) sed -n '13,29p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '/^# Usage:/,/^# CORE_KERNEL_ISA/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 done
 . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$lw" llvm-native || exit 1   # one run at a time in its work directory (workdir-lock-1224)
@@ -72,9 +82,23 @@ rts=
 if [ -n "$runtime" ]; then
   . "$root/test/oracle-records/oracle.bash"
   [ -z "$corpora$census" ] || { echo "core-kernel llvm-native: --runtime takes no --corpus and no --census" >&2; exit 2; }
+  if [ -n "$from" ]; then   # (--from without --runtime: refused below)
+    [ -z "$only" ] || { echo "core-kernel llvm-native: --from takes no --only" >&2; exit 2; }
+    # the pack copied, then held by its list: what runs is what was held
+    . "$root/bin/lib/core/pack-held.bash" || exit 1
+    mkdir -p "$lw/pack"; cp "$from/lawful.sha256" "$lw/pack/" 2> "$lw/pack.err" || { echo "   FAIL llvm-native: --from's files are not held: no list $from/lawful.sha256: nothing run"; exit 1; }
+    for p in rs want ir; do [ ! -d "$from/$p" ] || cp -r "$from/$p" "$lw/pack/"; done
+    # (the list's other files, the pack's notes: crates.tsv, undefined.tsv, dropped.tsv)
+    awk '$2 != "gen.py" && $2 !~ /\// { print $2 }' "$from/lawful.sha256" | while IFS= read -r p; do [ ! -f "$from/$p" ] || cp "$from/$p" "$lw/pack/"; done
+    why=$(pack_held "$lw/pack" "$root/test/rust/diff/gen.py" rs want ir) || { echo "   FAIL llvm-native: --from's files are not held: $why: nothing run"; exit 1; }
+    (cd "$lw/pack/rs" && ls | sed -n 's/\.rs$//p' | LC_ALL=C sort | sed 's/^/rust-pack:/') > "$lw/from.txt"
+    [ -s "$lw/from.txt" ] || { echo "   FAIL llvm-native: --from holds no program"; exit 1; }
+    only=$lw/from.txt
+  fi
   [ -n "$only" ] || only=$root/test/core/kernel/llvm-native-runtime.txt
 fi
 
+[ -z "$from" ] || [ -n "$runtime" ] || { echo "core-kernel llvm-native: --from runs with --runtime" >&2; exit 2; }
 if [ -n "$keys" ]; then
   . "$root/test/oracle-records/oracle.bash"
   d=$(pack "$root/test/cpp/records/cpp-runtime-ir.sha256") || exit 1
@@ -111,10 +135,14 @@ fi
 "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
 if [ -z "$only" ] && [ -z "$corpora" ]; then only=$root/test/core/kernel/llvm-native-sample.txt; fi
 # the names read as named_unjudged reads them, a note after `#` no expectation (judges-named-1223's review, F11)
-if [ -n "$only" ]; then named_list "$only" > "$lw/only"; sed 's/#.*//' "$only" | awk 'NF > 1 { i = $1; w = $2; $1 = $2 = ""; sub(/^ +/, ""); print i "\t" w "\t" $0 }' > "$lw/expect"; else : > "$lw/expect"; fi
+# a line ID not-native:VERDICT N (NAME: WHY; ...) ... the functions its run leaves whole to the evaluator, by name (nf_stated;
+# native-refused-count-1224): a row states none unless it says so
+if [ -n "$only" ]; then named_list "$only" > "$lw/only"; sed 's/#.*//' "$only" | awk 'NF > 1 && $2 !~ /^not-native:/ { i = $1; w = $2; $1 = $2 = ""; sub(/^ +/, ""); print i "\t" w "\t" $0 }' > "$lw/expect"
+  sed 's/#.*//' "$only" | awk 'NF > 1 && $2 ~ /^not-native:/ { i = $1; $1 = ""; sub(/^ +/, ""); sub(/ +$/, ""); print i "\t" $0 }' > "$lw/stated"
+else : > "$lw/expect"; : > "$lw/stated"; fi
 # the modules: llvmi's by its packs, a fixture (fixture:NAME, test/core/kernel/NAME.ll), a Rust program (rust:NAME)
 : > "$lw/modules.tsv"
-if [ -n "$corpora" ] || grep -qv '^\(rust\|fixture\|cpp\|rust-std\):' "$lw/only"; then
+if [ -n "$corpora" ] || grep -qv '^\(rust\|fixture\|cpp\|rust-std\|rust-pack\):' "$lw/only"; then
   "$root/bin/llvmi" modules --corpus "${corpora:-ee,c-O0,c-O2,cpp,tx-O0,tx-O2}" "$lw/mods" > "$lw/modules.log" 2>&1 || { cat "$lw/modules.log" >&2; exit 1; }
   if [ -n "$only" ]; then awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/only" "$lw/mods/modules.tsv"
   else cat "$lw/mods/modules.tsv"; fi > "$lw/llvmi.tsv"
@@ -141,6 +169,7 @@ if [ -n "$only" ]; then
       cpp:gxx-dg-run/*) [ -z "$runtime" ] || printf '%s\t%s\n' "${id//\//%}" "$cppg/${id#cpp:}/x.ll" ;;
       cpp:samples/io) [ -z "$runtime" ] || printf '%s\t%s\t%s\n' "${id//\//%}" "$cpps/${id#cpp:}.cpp/x.ll" "${controls:+link:no-ctors}" ;;
       cpp:*) [ -z "$runtime" ] || printf '%s\t%s\n' "${id//\//%}" "$cpps/${id#cpp:}.cpp/x.ll" ;;
+      rust-pack:*) [ -z "$runtime" ] || printf '%s\t%s,%s\n' "$id" "$lw/pack/ir/${id#rust-pack:}.ll" "$lw/pack/ir/${id#rust-pack:}.shim.ll" ;;
       rust-std:*) d=${id#rust-std:}; case $d in eval/*) c=samples ;; *) c=synthetic ;; esac
         d="$lw/rs/$c/test%rust%${d//\//%}.rs"; [ -z "$runtime" ] || printf '%s\t%s,%s\n' "${id//\//%}" "$d/x.ll" "$d/shim.ll" ;;
       fixture:llvm-bits) printf '%s\t%s\t%s\n' "$id" "$root/test/core/kernel/llvm-bits.ll" bits-smear,bits-step ;; # its controls' images
@@ -207,6 +236,14 @@ for side in eval native; do
     > "$lw/$side/judge.out" 2>&1 || rc=1
   echo "core.kernel llvm-native: $side, by llvmi's judge:"; sed 's/^/   /' "$lw/$side/judge.out"
 done
+# ln_left ID REPORT: REPORT's functions left whole to the evaluator held to ID's statement in the list (none when it states none):
+# nothing when held, else why and status 1. The row and its control (llvm-native-controls) judge by it; ln_said ID the statement,
+# as the row's ok line says it
+ln_left() {
+  local s; s=$(awk -F'\t' -v i="$1" '$1 == i { print substr($0, index($0, "\t") + 1); exit }' "$lw/stated")
+  s=$(nf_stated "$2" "$s") || { echo "$s"; return 1; }
+}
+ln_said() { local s; s=$(awk -F'\t' -v i="$1" '$1 == i { print substr($0, index($0, "\t") + 1); exit }' "$lw/stated"); echo "${s:-none left to the evaluator}"; }
 # each native run against the evaluator's (status, output, error output), and a Rust program's or a fixture's against its own record
 while IFS= read -r id; do
   prem= e=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/eval/all.tsv") n=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/native/all.tsv")
@@ -222,6 +259,11 @@ while IFS= read -r id; do
             [ "$(cut -f1,2 <<< "$n" | tr '\t' ' ')" = "$w" ] || v="not rustc's recorded run ($w): $(cut -f1,2 <<< "$n" | tr '\t' ' ')" ;;
     rust-std:*) w=${id#rust-std:}; w=$(grep -F "\"test/rust/${w/\%//}.rs\"" "$root/test/rust/ref-rustc-1.99.1.edn" | sed 's/.*:status \([^ ]*\) :stdout "\([0-9a-f]*\)".*/\1 \2/')
             [ "$(cut -f1,2 <<< "$n" | tr '\t' ' ')" = "$w" ] || v="not rustc's recorded run ($w): $(cut -f1,2 <<< "$n" | tr '\t' ' ')" ;;
+    rust-pack:*) # the pack's answer: rustc's four agreeing runs, status 0, nothing on standard error
+      w=$lw/pack/want/${id#rust-pack:}.out
+      if [ "$(cut -f1 <<< "$n")" != 0 ]; then v="status $(cut -f1 <<< "$n"), not the pack's 0"
+      elif ! cmp -s "$w" "$lw/native/out/$id.out"; then v="not the pack's output: $(diff "$w" "$lw/native/out/$id.out" | grep -m1 '^[<>]' | cut -c1-160)"
+      elif [ -s "$lw/native/out/$id.err" ]; then v="an error output the pack has not: $(head -1 "$lw/native/out/$id.err" | cut -c1-160)"; fi ;;
     cpp:gxx-dg-run*) [ "$(cut -f1 <<< "$n")" = 0 ] || v="not g++'s recorded run (status 0): $(cut -f1 <<< "$n")" ;;
     cpp:*) # cppi's golden files: NAME.expect, NAME.cpp.expectrc (0), NAME.expect-stderr
       w=${id#cpp:}; case $w in samples%*) w=$root/test/cpp/samples/${w#samples%} ;; *) w=$root/test/cpp/runtime/samples/${w#runtime%} ;; esac
@@ -241,9 +283,12 @@ while IFS= read -r id; do
       fi ;;
   esac
   # past the case, whose branches may say ok of their own
+  # the functions the run left whole to the evaluator (the emitter's refusals, the loader's, an entry's), each by name, none but
+  # those the list states (native-refused-count-1224: the output is the evaluator's all the same, so nothing else tells them)
+  l=$(ln_left "$id" "$lw/nodes/$id.report") || v=$l
   [ "$(head -1 "$lw/nodes/$id.report" | cut -f3)" = sealed ] || v="its image not loaded by its seal"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(cut -f1 <<< "$n")" "$fns" "$steps" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/eval/all.tsv")" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/native/all.tsv")" >> "$lw/native.tsv"
-  if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps${prem:+; its premise: $prem}"; else echo "   FAIL $id: $v"; rc=1; fi
+  if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps, $(ln_said "$id")${prem:+; its premise: $prem}"; else echo "   FAIL $id: $v"; rc=1; fi
 done < "$lw/ok.txt"
 # a fixture's premise broken (unwind-loops-1224): its unit emitted again with the mapping's lists cut to one register each
 # (--regs-narrow), whose image the premise must refuse (regs_premise's 1: its 2, no ;mapped line for the processor or one without
@@ -294,7 +339,9 @@ if [ -n "$controls" ]; then
     done
   done < "$lw/ok.txt"
 fi
-if [ -n "$controls" ]; then . "$root/bin/lib/core/llvm-native${runtime:+-runtime}-controls"; fi
+if [ -n "$from" ]; then . "$root/bin/lib/core/llvm-native-from"; else
+  if [ -n "$controls" ]; then . "$root/bin/lib/core/llvm-native${runtime:+-runtime}-controls"; fi
+fi
 awk -F'\t' '{ n++; s += $4; e += $5; t += $6 } END { printf "core.kernel llvm-native: %d modules run natively, %d steps; seconds the evaluator %.1f, native %.1f\n", n, s, e, t }' "$lw/native.tsv"
 echo "core.kernel llvm-native: $(( $(date +%s) - t0 )) s"
 exit $rc

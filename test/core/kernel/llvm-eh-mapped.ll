@@ -10,6 +10,8 @@
 ;regs  loop
 ;mapped  arm64 cx$main x15 x4 x3 d24 d25 d26 d27
 ;mapped  arm64 maythrow x15 x4 x3 d24 d25 d26 d27 d28 d29 d30 d31
+;mapped  amd64 cx$main r15 rdi xmm8 xmm9 xmm10 xmm11
+;mapped  amd64 maythrow r15 rdi xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14
 ;   normal 0 s 499500 f 1.7299 acc 499500 dacc 1.7299
 ;   caught 1 s 500500 f 2.7299 acc 1000001 dacc 4.4597
 ;   normal 2 s 501500 f 3.7299 acc 1501501 dacc 8.1896

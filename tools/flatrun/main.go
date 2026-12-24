@@ -95,6 +95,18 @@ func main() {
 		}
 		os.Exit(0)
 	}
+	// a control of the binary image's tables (emit-reloc-guard-1224): V written as a function's code offset, refused by its
+	// column's name past a signed word
+	if len(args) == 2 && args[0] == "--native-column" {
+		v, err := strconv.Atoi(args[1])
+		if err != nil {
+			internal("--native-column: %q", args[1])
+		}
+		if err := coreflat.ColumnControl(v); err != nil {
+			internal("%v", err)
+		}
+		os.Exit(0)
+	}
 	if len(args) == 2 && args[0] == "--native-check" {
 		im, err := coreflat.OpenNative(args[1], true)
 		if err != nil {

@@ -68,3 +68,15 @@ movk	w0, #65535, lsl #32	// refuse ours: refused
 movk	x30, #7	// ok ours: [0xfe,0x00,0x80,0xf2]
 movk	xzr, #7	// ok ours: [0xff,0x00,0x80,0xf2]
 movk	sp, #7	// refuse ours: refused
+mov	w0, #65536	// ok ours: [0x20,0x00,0xa0,0x52]
+mov	w0, #4294967295	// ok ours: [0x00,0x00,0x80,0x12]
+mov	w0, #-1	// ok ours: [0x00,0x00,0x80,0x12]
+mov	w0, #-2147483648	// ok ours: [0x00,0x00,0xb0,0x52]
+mov	w0, #2147418112	// ok ours: [0xe0,0xff,0xaf,0x52]
+mov	w0, #4294967296	// either ours: refused
+mov	w0, #-2147483649	// either ours: refused
+mov	w0, #8589869056	// either ours: refused
+mov	w0, #-4294967296	// either ours: refused
+mov	x0, #4294967296	// ok ours: [0x20,0x00,0xc0,0xd2]
+mov	x0, #-2147483649	// ok ours: [0x00,0x00,0xb0,0x92]
+mov	x0, #140733193388032	// ok ours: [0xe0,0xff,0xcf,0xd2]
