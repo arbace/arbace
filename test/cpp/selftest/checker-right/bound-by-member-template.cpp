@@ -1,0 +1,1 @@
+constexpr int N = 2; struct S { int k; constexpr S(int a) : k(a) { } constexpr int g() const { return k; } }; template<class T> int f() { constexpr S s(N); int z[s.g()]; return sizeof z / sizeof(int) - 2; } int main() { return f<int>(); }

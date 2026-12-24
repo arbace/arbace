@@ -80,6 +80,10 @@
   "cpp-diff-1223, the code generator: true in a requirement's expression, and in a decltype's operand (fault-classes-1223), where an
   ill-formed expression is a value the program sees, not only an error; judging?."
   false)
+(def ^:dynamic *cx-requirement*
+  "cpp-extfloat, the checker: a requires-expression's expression requirement being analyzed, and since cpp-checker-shared-1224 a type
+  trait's question: what the program asks, whose \"no\" is a value and no error of the program's."
+  false)
 (def ^:dynamic *asker*
   "cpp-diff-3-1223, the code generator: the analysis context of that expression, whose class and function the access of a name is judged
   for ([class.access]/2); nil the namespace's, a type trait's."
@@ -4405,10 +4409,12 @@
       (:name (abi/cls (:id (abi/unq u)))))))
 
 (defn- cx-abstract!
-  "Reports, the analysis going on, the creation of an object of the abstract type `t` at the node `n` (`what` its kind)."
+  "Reports, the analysis going on, the creation of an object of the abstract type `t` at the node `n` (`what` its kind); where the
+  program only asks (*cx-requirement*), the answer is no (cpp-checker-shared-1224: `requires(A &a) { (A)a; }` had been an error)."
   [t n ^String what]
-  (when (and (checking?) *on-refusal* n (not (header-node? n)))
+  (when (and (checking?) *on-refusal* (or *cx-requirement* (and n (not (header-node? n)))))
     (when-let [cn (cx-abstract-type t)]
+      (when *cx-requirement* (fail :abstract "cannot declare " what " to be of abstract type '" cn "'"))
       (*on-refusal* (ex-info (str "codegen: cannot declare " what " to be of abstract type '" cn "'") {:codegen/refused :abstract :cx/node n}) n))))
 
 (defn- incomplete-var!
@@ -12800,7 +12806,6 @@
                  (:codegen/not-constant d) :nonconst
                  :else :unknown)))))
 
-(def ^:dynamic *cx-requirement* "cpp-extfloat: a requires-expression's expression requirement being analyzed (the checker)" false)
 
 (defn- narrow-check!
   "The initializer `init` (init-for's) of an object of type `t` from the list element `src`: a narrowing conversion refused
@@ -13493,7 +13498,8 @@
 ;; function" on the class's line, besides the use's); once a member)
 (defn- cx-deleted-implicit!
   [f]
-  (when (and (checking?) *on-refusal* (not *cx-in-implicit*) (or (:implicit f) (:defaulted f)) (:cx-sub-deleted f) (not (:cx-class-reported f)))
+  ;; (cpp-checker-shared-1224: no error where the program only asks, `__is_constructible(H1, const H1 &)`: the choice's refusal the "no")
+  (when (and (checking?) *on-refusal* (not *cx-in-implicit*) (not *cx-requirement*) (or (:implicit f) (:defaulted f)) (:cx-sub-deleted f) (not (:cx-class-reported f)))
     (when-let [cn (or (:cx-union-node f) (when (and (:defaulted f) (not (:implicit f))) (:node f)) (:cx-node (abi/cls (:cls f))))]
       (upd-fn! (:id f) assoc :cx-class-reported true)
       (*on-refusal* (ex-info (str "codegen: call to a deleted function " (:cx-sub-deleted f) " (implicitly defining " (:name f) ")")
@@ -14791,9 +14797,9 @@
                         (vec (map-indexed one items)))
                ;; (queue 569: a VLA's elements past the list's value-initialized too, its bound known when it is evaluated)
                :fill (when (or (and (:n tu) (< (count items) (long (:n tu)))) (:vla tu)) (init-for el nil ctx :value)) :n (:n tu)})))
-        ;; (cpp-diff-1223, the code generator: an aggregate from a list of one object of a class derived from it copies that object,
+        ;; (cpp-diff-1223, the checker too since cpp-checker-shared-1224: an aggregate from a list of one object of a class derived from it copies that object,
         ;; [dcl.init.list]/3.2, the parser's restored braces around it dropped)
-        (and (not (checking?)) (abi/class? tu) (aggregate? tu) (derived-item tu src))
+        (and (abi/class? tu) (aggregate? tu) (derived-item tu src))
         (init-for t (derived-item tu src) ctx :copy)
         (and (abi/class? tu) (aggregate? tu))
         (let [c (abi/cls (:id tu))
@@ -15096,10 +15102,11 @@
 
 (defn- forwarded-param
   "The parameter `id` as a lambda's static invoker hands it to the call operator ([expr.prim.lambda.closure]/9: calling the pointer is as
-  calling the closure): a class object by value the same object, no copy (cpp-diff-1223, the code generator: arg-values' :param-obj)."
+  calling the closure): a class object by value the same object, no copy (cpp-diff-1223: arg-values' :param-obj; the checker too since
+  cpp-checker-shared-1224: a lambda with a parameter of a class without a copy had been refused)."
   [id]
   (let [v (var-node id) t (abi/non-ref (:ty (var* id)))]
-    (if (and (not (checking?)) (not (abi/ref? (:ty (var* id)))) (abi/class? (abi/unq t))) {:op :param-obj :e v :ty (abi/unq t) :cat :pr} v)))
+    (if (and (not (abi/ref? (:ty (var* id)))) (abi/class? (abi/unq t))) {:op :param-obj :e v :ty (abi/unq t) :cat :pr} v)))
 
 (def ^:dynamic *unevaluated*
   "CP304 (a): true while an unevaluated operand is analyzed (sizeof's, alignof's, noexcept's): an enclosing function's
@@ -22999,20 +23006,19 @@
                ;; if consteval ([stmt.if]/4): at run time the branch of a context not constant-evaluated (G4: the
                ;; headers' std::__is_constant_evaluated)
                ;; (CP378 (a): the other branch, the constant evaluation's, kept as the run-time one's metadata ::ce-alt for
-               ;; ce-exec; not for the checker, whose verdicts it would move)
+               ;; ce-exec; for the checker too since cpp-checker-shared-1224: std::is_constant_evaluated() had been false in a constexpr
+               ;; variable's initializer)
                (let [[a e] (:inner n)
                      br (fn [x] (if x (stmt (block-ctx ctx) x) {:s :null}))
                      rt (if (:isNegatedConsteval n) (br a) (br e))
-                     alt (when-not (checking?)
-                           (try (if (:isNegatedConsteval n) (br e) (br a))
-                                (catch arbace.lang.ExceptionInfo x
-                                  (if (or (:codegen/refused (ex-data x)) (:codegen/not-constant (ex-data x))) :refused (throw x)))))
-                     ;; (cpp-sema-const, the checker: the consteval branch analyzed too, for its errors alone, as an immediate
+                     ;; (cpp-sema-const, the checker: the consteval branch analyzed for its errors too, as an immediate
                      ;; function context ([stmt.if]/4, [expr.const]/16): its constexpr variables' initializers still manifestly
                      ;; constant-evaluated, an immediate function's address no permitted result, cpp23/consteval-if12.C)
-                     _ (when (checking?)
-                         (when-let [x (if (:isNegatedConsteval n) e a)]
-                           (stmt (assoc (block-ctx ctx) :imm-ctx true) x)))]
+                     alt (if (checking?)
+                           (if-let [x (if (:isNegatedConsteval n) e a)] (stmt (assoc (block-ctx ctx) :imm-ctx true) x) {:s :null})
+                           (try (if (:isNegatedConsteval n) (br e) (br a))
+                                (catch arbace.lang.ExceptionInfo x
+                                  (if (or (:codegen/refused (ex-data x)) (:codegen/not-constant (ex-data x))) :refused (throw x)))))]
                  (if (and alt (map? rt)) (vary-meta rt assoc ::ce-alt alt) rt))
              (let [c (block-ctx ctx)
                    ks (vec (:inner n))
@@ -23907,7 +23913,9 @@
                              (let [x (class->scalar ctx x) y (class->scalar ctx y)]
                                ;; (cpp-sweep, the checker: no operator function and an operand of class type still, no conversion
                                ;; to a built-in operand: no match, sure)
-                               (when (and (checking?) (or (class-operand? x) (class-operand? y)))
+                               ;; (cpp-checker-shared-1224: of class type: an enumeration is an operand an operator function may take, and
+                               ;; the built-in one takes it too, [over.match.oper]/1, [expr.spaceship]/5)
+                               (when (and (checking?) (or (abi/class? (abi/unq (:ty x))) (abi/class? (abi/unq (:ty y)))))
                                  (fail :nomatch "no match for 'operator" o "' (no operator function, no conversion)"))
                                (builtin-binop o x y))))
         ;; (cpp-sweep, the checker: [class.compare.default]/1 with [class.eq]/2 and [class.spaceship]/2, a subobject whose
