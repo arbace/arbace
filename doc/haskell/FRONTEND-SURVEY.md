@@ -5121,14 +5121,23 @@ only what the line calls ok, after a scan of the imports; `managed-diff` ran the
 
 **What is right now** (`front.ae`, `tostg.ae`):
 - an error of the renamer stops the module: `rename no interface for Text.Read`, a name not in scope, a name of two modules (the renamer went
-  on with the first, and the line said ok). Not a typed hole, `_x`, which the elaborator reports or defers;
+  on with the first, and the line said ok). Not a typed hole, an expression's variable `_x`, which the elaborator reports or defers; an
+  export or a record's label of such a name is an error as any other;
+- so that this refuses no sound module, a name the module itself declares is looked up in the module (`rename.ae`, `*binder*`): its
+  definitions, signatures, fixities, pragmas, roles and fields may be named as an import's (GHC's `lookupTopBndrRn`, `lookupSigOccRn`), an
+  instance's signatures and pragmas name the class's methods, a record's labels the constructor's fields under `DisambiguateRecordFields`, an
+  update's labels fields alone (`lookupRecFieldOcc`, `lookupFieldGREs`). Before, `lookup x = x` counted an ambiguity that nobody read;
 - a module with errors of the elaborator gives its line `typecheck-errors` and no STG;
 - a literal, an expression or an alternative without a rule in `tostg` (`tostg/holes`) stops the module: `stg ... literal not handled: x`.
   `lib-stg` and `lib-check`, which judge binding by binding, go on as before;
 - `managed-diff` takes a program only when its line says ok.
 
-**Rows**: `bin/core-kernel managed-diff host haskell` (five modules refused, a sound one taken; a program is made of the last alone),
-`managed-diff judge-test` (`front-ok`, `front-errors`).
+**Rows**: `bin/core-kernel managed-diff host haskell` (nine modules refused, two sound ones taken), `managed-diff judge-test` (`front-ok`,
+`front-errors`), `test/haskell/eval/front/OwnNames.hs` (run-check; its answer is GHC 9.14.1's). By hand: 53 small modules, 42 of them a
+reader's, given to GHC 9.14.1 (`-fno-code -XGHC2021`) and to the front end: the two agree but for those under "Left".
 
 **Left**: 128 of base's 241 modules have no interface in the pack (`Data.Bool`, `Data.Tuple`, `Data.Void`, ...), which only GHC can record;
-a program that imports one is refused.
+a program that imports one is refused. Taken though GHC refuses them: an import of a name the module does not export
+(`import Data.List (nosuch)`), an export of a module never imported (`module Data.Nope`), a name defined twice, a type
+synonym that is no kind used as one (`type K = Maybe Int; type T :: K -> K`). Refused, by name, though GHC
+takes it: `f :: _a -> _` under NamedWildCards and PartialTypeSignatures.
