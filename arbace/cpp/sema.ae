@@ -14137,14 +14137,19 @@
       (when (or (and (:c ac) (not (:c pc))) (and (:v ac) (not (:v pc))))
         (fail :init "binding reference of type '" (gcc-type-str t) "' to '" (gcc-type-str (:ty e)) "' discards qualifiers"))
       (if (and (or (= :rref (:k t)) (and (:c pc) (not (:v pc))))
-               ;; (the checker: no temporary of a class g++ copies not trivially, packed-copy-trivial?: a copy constructor of its
-               ;; own, `const NT &r = a.n;`, convert_like's "cannot bind packed field" too, a destructor no matter. The code
-               ;; generator, which analyzes a class's implicit members that no one may call, copies it: a99929's g5.cpp's `struct A
-               ;; { char c; NT n __attribute__((packed, aligned(4))); ... }`, whose implicit copy constructor g++ never defines)
-               ;; An implicit or defaulted member's definition, which the checker analyzes whether or not it is called, copies it
-               ;; too: attrs.cpp's `struct D3 { char c; P p __attribute__((packed)); }` of a P with a virtual base
+               ;; (no temporary of a class g++ copies not trivially, packed-copy-trivial?: a copy constructor of its own, `const NT &r
+               ;; = a.n;`, convert_like's "cannot bind packed field" too, a destructor no matter; in the code generator too, whose
+               ;; double copy had been silent (main's f-p7.cpp's `B b2 = b;` of `packed, aligned(4)`: `9 8`). An implicit or defaulted
+               ;; member's definition, analyzed whether or not it is called (attrs.cpp's `struct D3 { char c; P p
+               ;; __attribute__((packed)); }`, a99929's g5.cpp's A), copies it, and is marked :packed-bad: the code generator refuses
+               ;; it where it is wanted, its want-fn!)
                (let [ec (array-elem-class pt) g (some-> (:fn-id ctx) fnd)]
-                 (or (nil? ec) (not (checking?)) (:implicit g) (:defaulted g) (packed-copy-trivial? ec))))
+                 (or (nil? ec) (packed-copy-trivial? ec)
+                     (when (or (:implicit g) (:defaulted g))
+                       (when-not (checking?)
+                         (upd-fn! (:fn-id ctx) assoc :packed-bad
+                                  (str "cannot bind packed field to '" (gcc-type-str t) "' (" (:name (abi/cls (:cls g))) "'s implicit member)")))
+                       true))))
         {:i :bind-temp :init (packed-temp-init ctx pt e) :ty (abi/unq pt)}
         (fail :init "cannot bind packed field to '" (gcc-type-str t) "'")))))
 
@@ -18957,7 +18962,11 @@
     (and (not (checking?)) (map? (:ty a)) (map? (:ty b)) (#{:lv :xv} (:cat a)) (= (:cat a) (:cat b)) (not (cx-bitfield-lv? a)) (not (cx-bitfield-lv? b))
          (not= (boolean (cond-binds? a b)) (boolean (cond-binds? b a))))
     (let [_ (asked-bases! (:ty a) (:ty b))
-          up (fn [e o] (assoc (if (and (class-id (:ty e)) (not= (class-id (:ty e)) (class-id (:ty o)))) (to-base-lv e (class-id (:ty o))) e) :ty (:ty o)))]
+          ;; (cpp-packed-ref-1224: a class operand so converted to its own class more qualified is bound directly, a packed field's too,
+          ;; as g++ and clang++ bind it (:packed-cast, packed-lv?): `const M &w = y ? static_cast<const M &>(a.m) : a.m;` binds
+          ;; the field, a99929's m4.cpp, where it had been copied)
+          up (fn [e o] (cond-> (assoc (if (and (class-id (:ty e)) (not= (class-id (:ty e)) (class-id (:ty o)))) (to-base-lv e (class-id (:ty o))) e) :ty (:ty o))
+                         (and (class-id (:ty e)) (= (class-id (:ty e)) (class-id (:ty o)))) (assoc :packed-cast true)))]
       (if (cond-binds? a b) {:op :cond :c c :then (up a b) :else b :ty (:ty b) :cat (:cat b)} {:op :cond :c c :then a :else (up b a) :ty (:ty a) :cat (:cat a)}))
     ;; (and /4.3 of a class and its base otherwise: the derived one copied as the base's, no qualifier lost; a prvalue)
     (and (not (checking?)) (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
@@ -20756,12 +20765,15 @@
                     ;; as g++ and clang++ make it, and its result no packed field: `const Q &r = static_cast<const Q &>(s.q);` binds it,
                     ;; `static_cast<Q &>(s.q)` and `Q &&g = static_cast<Q &&>(s.d)` too; to an lvalue reference to its base it binds as
                     ;; a declaration would, `static_cast<const Q &>(s.d)` a temporary and `static_cast<Q &>(s.d)` refused (a99929's
-                    ;; second reading, e1.cpp to e7.cpp). A C-style cast of a class's field is the field itself too (e5.cpp's `(const Q &)s.q`)
-                    a (if (and (#{"CXXStaticCastExpr" "CStyleCastExpr"} (:kind n)) (map? t) (abi/ref? t) (map? a) (lv? a) (map? (:ty a)) (packed-lv? a)
-                               (not (abi/packed-type? (:to t))))
+                    ;; second reading, e1.cpp to e7.cpp). A C-style cast of a class's field takes the same rule (e5.cpp's `(const Q &)s.q`)
+                    a (if (and (#{"CXXStaticCastExpr" "CStyleCastExpr" "CXXReinterpretCastExpr"} (:kind n)) (map? t) (abi/ref? t)
+                               (map? a) (lv? a) (map? (:ty a)) (packed-lv? a) (not (abi/packed-type? (:to t))))
                         (let [tc (class-id (:to t)) ac (class-id (:ty a))]
-                          (cond (and tc ac (or (= tc ac) (= :rref (:k t)) (= "CStyleCastExpr" (:kind n)))) (assoc a :packed-cast true)
-                                (= "CStyleCastExpr" (:kind n)) a
+                          (cond (and tc ac (or (= tc ac) (= :rref (:k t)) (= "CXXReinterpretCastExpr" (:kind n)))) (assoc a :packed-cast true)
+                                ;; (a C-style cast is static_cast's for a class to its base, g++'s: `(const Q &)s.d` a temporary, a99929's
+                                ;; g1.cpp, and `(Q &)s.d` refused, its k4.C; a scalar's or an unrelated class's is reinterpret_cast's,
+                                ;; which takes the field, as g++ does: k4.C's `reinterpret_cast<Q &>(s.d)`)
+                                (and (#{"CStyleCastExpr" "CXXReinterpretCastExpr"} (:kind n)) (not (and tc ac (abi/derived-from? ac tc)))) a
                                 :else (let [b (packed-bind t a ctx)] {:op :temp :init (:init b) :ty (:ty b) :cat :xv})))
                         a)
                     ;; (cpp-read-tail3: a cast of a class object to an enumeration, cx-class-to-enum!)

@@ -36354,20 +36354,25 @@ to a packed class binds it directly. A reference to a less qualified type is ref
 field discards qualifiers). A const non-volatile lvalue reference or an rvalue reference binds a temporary of its value (g++'s
 need_temporary_p: `const int &r = s.i; s.i = 10;` reads the old value), an array's copied element by element; the qualifiers
 are read at every level of an array, so `for (int x : b.v)` of a `const B &b` copies it. Any other is GCC's "cannot bind packed
-field", and so, in the checker, is the temporary of a class not copied trivially (a copy or move constructor of its own, a
-virtual function or base; its destructor no matter, as g++ asks whether the copy is trivial: packed-copy-trivial?). A class whose
-copy constructor is deleted and whose move constructor is trivial is copied by its bytes. The same rule covers `static_cast` to a
-reference (its temporary extended as a declaration's, in constant evaluation too), with one exception that g++ and clang++
-share: a class's field cast to a reference to its own class, or to an rvalue reference to its base, is the field itself
-(`const Q &r = static_cast<const Q &>(s.q);` binds it), while a cast to an lvalue reference to its base binds as a declaration
-does. It also covers the range-based for's `auto &&__range`, a by-reference init-capture, and the parameter of `std::move`,
-`forward`, `as_const` and `addressof`, which the code generator folds. A C-style cast and `reinterpret_cast` take the field, as
-g++ does. A temporary's member bound through a cast, `const int &r = static_cast<const L &>(L(x)).v;`, extends the temporary,
-as [class.temporary]/6 and clang++ 23 have it; g++ 15.2 destroys it at the full-expression's end (a99929's e8.cpp and e9.cpp).
-clang++ 23 binds every packed field directly and refuses none. Ours is g++'s, the crop's judge: main's r1.C and r2.C and
-a99929's findings (r3.C, r4.C, r5.C, k1.C, k2.C, k4.C), as rows (test/cpp/selftest/packed/, packed-diag.sh). The code generator
-lays out a member `packed, aligned(4)`, which keeps its type's alignment, and binds its temporaries (silent/packed-ref-run,
--const, -class, -xvalue and -cast, g++'s values; main's bound the field in silence). A member less aligned than its type it still
+field", and so is the temporary of a class not copied trivially (a copy or move constructor of its own, a virtual function or
+base; its destructor no matter, as g++ asks whether the copy is trivial: packed-copy-trivial?), in the code generator too, whose
+copy had been silent and double (main's f-p4.cpp and f-p7.cpp). An implicit member copying such a field, analyzed whether or not
+it is called, is refused where it is wanted (want-fn!), and taken when it never is. A class whose copy constructor is deleted
+and whose move constructor is trivial is copied by its bytes. The same rule covers `static_cast` to a reference (its temporary
+extended as a declaration's, in constant evaluation too), with one exception that g++ and clang++ share: a class's field cast to
+a reference to its own class, or to an rvalue reference to its base, is the field itself (`const Q &r = static_cast<const Q
+&>(s.q);` binds it), while a cast to an lvalue reference to its base binds as a declaration does. A C-style cast of a class takes
+static_cast's rule (g++'s `(const Q &)s.d` a temporary, `(Q &)s.d` refused); `reinterpret_cast`, and a C-style cast of a
+scalar, take the field, as g++ does. A `?:` operand converted to its own class more qualified is bound directly (`y ?
+static_cast<const M &>(a.m) : a.m`, both compilers), while two packed lvalues of one type make a packed one. It also covers the
+range-based for's `auto &&__range`, a by-reference init-capture, and the parameter of `std::move`, `forward`, `as_const` and
+`addressof`, which the code generator folds. A temporary's member bound through a cast, `const int &r = static_cast<const L
+&>(L(x)).v;`, extends the temporary, as [class.temporary]/6 and clang++ 23 have it; g++ 15.2 destroys it at the
+full-expression's end (a99929's e8.cpp and e9.cpp). clang++ 23 binds every packed field directly and refuses none. Ours is
+g++'s, the crop's judge: main's r1.C and r2.C, its five shapes (r6.C) and a99929's findings (r3.C, r4.C, r5.C, r7.C, k1.C, k2.C,
+k4.C), as rows (test/cpp/selftest/packed/, packed-diag.sh). The code generator lays out a member `packed, aligned(4)`, which
+keeps its type's alignment, and binds its temporaries (silent/packed-ref-run, -const, -class, -xvalue, -cast and -cond, g++'s
+values; main's bound the field in silence) or refuses them (-copy, -copy-local). A member less aligned than its type it still
 refuses ("a member less aligned than its type", silent/packed-ref-temp.refused, g++'s run in its header). `decltype(take(s.i))`
 is taken still, the operand's binding not judged. diag.ae's earlier walk stays for the class copies sema does not make
 (ext/packed8.C, other/crash-4.C); a line both report counts once.
