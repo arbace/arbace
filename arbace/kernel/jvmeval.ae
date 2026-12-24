@@ -1197,6 +1197,10 @@
                    (and static (= member "java.lang.Class/forName") (not (ctl? "jvm-reflect-link"))
                         (#{"(Ljava/lang/String;)Ljava/lang/Class;" "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"} desc))
                    (put! (as-desc (rt-call "jvm-for-name" (into [(emit 'core.const [] :attrs {:class (:class *m*)})] as)) "Ljava/lang/Class;"))
+                   ;; Class.getMethod: PublicMethods' choice among a program class's methods (jvm-get-method)
+                   (and (not static) (= member "java.lang.Class/getMethod") (not (ctl? "jvm-get-method"))
+                        (= desc "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;"))
+                   (put! (as-desc (rt-call "jvm-get-method" (into [(v! recv)] as)) "Ljava/lang/reflect/Method;"))
                    (= "<init>" (name-of member))
                    ;; the constructor's access first (member-access, its reference the class named: H3 of main's reading of
                    ;; jvm-handle-link-1224, a protected or private constructor of another class answered the object; the control
@@ -1231,9 +1235,10 @@
                    (and *hier* (not (ctl? "jvm-link")) (method-link (owner-of member) (name-of member) desc dispatch (get a :itf (= dispatch :interface))))
                    (let [[ec msg] (method-link (owner-of member) (name-of member) desc dispatch (get a :itf (= dispatch :interface)))]
                      (when-let [v (link-error! ec msg ret)] (put! v)))
-                   ;; invokespecial on an interface whose superinterfaces' maximally specific methods conflict (JVMS 6.5: the
-                   ;; selection's IncompatibleClassChangeError; Q61 of main's table; default-conflicts' control)
-                   (and *hier* (= dispatch :special) (:iface (get *hier* (owner-of member)))
+                   ;; invokespecial on a class or an interface whose maximally specific defaults conflict, or make one abstract
+                   ;; again (JVMS 6.5: the selection's error, from the class named; Q61 and Q19 of main's table; default-conflicts'
+                   ;; control)
+                   (and *hier* (= dispatch :special) (get *hier* (owner-of member))
                         (get (default-conflicts *hier* (owner-of member)) (str (name-of member) desc)))
                    (let [[ec msg] (get (default-conflicts *hier* (owner-of member)) (str (name-of member) desc))]
                      (when-let [v (link-error! ec msg ret)] (put! v)))
@@ -1881,6 +1886,22 @@
   [^Class c]
   (when-let [e (:link-error (get @class-errors (.getName c)))] (throw-class-error e))
   nil)
+
+(defn jvm-get-method
+  "The lowered Class.getMethod of a program's call: on a program class c, of its public methods of name n and parameter
+  classes ps (getMethods', in java.lang.PublicMethods' order) the first whose return type no later one's is more specific
+  than (PublicMethods.MethodList.getMostSpecific: of two unrelated interfaces' defaults the first; jvm-handle-link-1224's SlR4,
+  java 26's SlIa.dm where the host's jrt answered the last, SlIb.dm). Any other class, or none found: the host's getMethod
+  (its NoSuchMethodException). The control jvm-get-method: the host's alone, as before."
+  [^Class c ^String n ^"[Ljava.lang.Class;" ps]
+  (or (when (and n (@program-classes (.getName c)))
+        (reduce (fn [^java.lang.reflect.Method m ^java.lang.reflect.Method m2]
+                  (let [rt (.getReturnType m) rt2 (.getReturnType m2)]
+                    (if (and (not= rt rt2) (.isAssignableFrom rt rt2)) m2 m)))
+                (filter (fn [^java.lang.reflect.Method m]
+                          (and (= n (.getName m)) (java.util.Arrays/equals ^objects (.getParameterTypes m) ^objects (or ps (make-array Class 0)))))
+                        (.getMethods c))))
+      (.getMethod c n ps)))
 
 (defn jvm-class-absent
   "The lowered instruction of a class absent at the lowering (absent!): its resolution at run time by the caller's loader (JVMS
@@ -3810,15 +3831,16 @@
                        x))))
 
 (defn- default-conflicts
-  "Program class c's methods that defaultMethods.cpp's processing makes overpasses of, {KEY [ERROR-CLASS MESSAGE]}: for a class
-  of whose superinterfaces one declares a default, each interface method no class of its superclasses declares (one neither
-  static nor private; the world's superclasses asked by world-declares?), its family's maximally specific methods
-  (MethodFamily's qualified ones): two or more defaults, IncompatibleClassChangeError \"Conflicting default methods:\" naming
-  every interface's in the walk's order (the class, its superclass, then its interfaces, depth first); none, an abstract one
-  alone, AbstractMethodError \"Method C.KEY is abstract\" (Q62 and Q70 of main's table: an interface that makes a default
-  abstract again). An interface c (invokespecial's on it, JVMS 6.5: the maximally specific methods of its superinterfaces):
-  the conflict alone. Only the program's interfaces are asked: a world interface's default beside a program's not seen (named
-  in SPEC §49.14). The control jvm-default-conflict: none, as before."
+  "The selection's errors of invokespecial on program class or interface c (JVMS 6.5, defaultMethods.cpp's MethodFamily),
+  {KEY [ERROR-CLASS MESSAGE]}: for c of whose superinterfaces one declares a default, each interface method no class of c's
+  superclass chain declares (one neither static nor private; the world's superclasses asked by world-declares?), its
+  family's maximally specific methods (MethodFamily's qualified ones): two or more defaults, IncompatibleClassChangeError
+  \"Conflicting default methods:\" naming every interface's in the walk's order (the class, its superclass, then its
+  interfaces, depth first); for a class, none, an abstract one alone, AbstractMethodError \"Method C.KEY is abstract\" (an
+  interface that makes a default abstract again). A call that selects by its receiver asks javaklass's conflicts (noted on
+  the class, not a method of it: reflection sees none, aa590's reading of 29e0f60f8b); invokespecial selects from c itself
+  and asks this. Only the program's interfaces are asked: a world interface's default beside a program's not seen (SPEC
+  §49.15). The control jvm-default-conflict: none, as before."
   [hier c]
   (when-not (ctl? "jvm-default-conflict")
     (let [iface? (:iface (get hier c))
@@ -3844,49 +3866,12 @@
               (for [k (distinct (for [i walk [k fl] (:mflags (get hier i)) :when (and (inst? fl) (not (str/starts-with? k "<")))] k))
                     :let [ds (filterv #(some-> (get-in hier [% :mflags k]) inst?) walk)
                           top (remove (fn [i] (some #(and (not= % i) (contains? (supers %) i)) ds)) ds)
-                          defaults (filter #(default? (get-in hier [% :mflags k])) top)
-                          ;; a superclass's overpass of k (its own conflict) where c has one default: that default c's own
-                          ;; (HotSpot's default_methods entry; overpasses are no class's method: Q67 of main's table, Cd4 over
-                          ;; Cd, answered Cd's conflict)
-                          over? (and (= 1 (count defaults)) (not iface?)
-                                     (loop [x (:super (get hier c))]
-                                       (when-let [h (get hier x)]
-                                         (if (contains? (default-conflicts hier x) k) true (recur (:super h))))))]
-                    :when (and (not (class-has? k))
-                               (or over? (and (not= 1 (count defaults)) (seq top) (or (not iface?) (< 1 (count defaults)))))
-                               ;; the control klass:conflict (javaklass's conflicts not noted) leaves these out too: the
-                               ;; class files' road no longer reaches javaklass's for a program's defaults
-                               (not (and (< 1 (count defaults)) (ctl? "klass:conflict"))))]
-                [k (cond
-                     over? [:default (first defaults)]
-                     (< 1 (count defaults))
+                          defaults (filter #(default? (get-in hier [% :mflags k])) top)]
+                    :when (and (not (class-has? k)) (not= 1 (count defaults)) (seq top) (or (not iface?) (< 1 (count defaults))))]
+                [k (if (< 1 (count defaults))
                      ["java.lang.IncompatibleClassChangeError"
                       (apply str "Conflicting default methods:" (map #(str " " (internal %) "." (subs k 0 (.indexOf ^String k "("))) ds))]
-                     :else ["java.lang.AbstractMethodError" (str "Method " (internal c) "." k " is abstract")])]))))))
-
-(defn- with-overpasses
-  "Class file b (symbolic form x) with a method of each key of conflicts (default-conflicts) throwing its error, as HotSpot's
-  overpass (defaultMethods.cpp's create_defaults_and_exceptions); [:default I], I's default called."
-  ^bytes [b x conflicts]
-  (if (empty? conflicts)
-    b
-    (let [m (fn [[k [ec msg]]]
-              (let [i (.indexOf ^String k "(") [ps ret] (parse-desc (subs k i))
-                    w #(if (#{"J" "D"} %) 2 1)
-                    n (inc (reduce + (map w ps)))
-                    ty #(case % ("I" "Z" "B" "C" "S") "i" "J" "l" "F" "f" "D" "d" "a")
-                    insns (if (= :default ec)
-                            ;; the default, called as the interface's own (its arguments in their slots)
-                            (concat [['aload_0]]
-                                    (map (fn [p slot] [(symbol (str (ty p) "load")) slot]) ps (reductions + 1 (map w ps)))
-                                    [['invokespecial [:imethod (.replace ^String msg "." "/") (subs k 0 i) (subs k i)]]
-                                     (if (= "V" ret) ['return] [(symbol (str (ty ret) "return"))])])
-                            (let [e (.replace ^String ec "." "/")]
-                              [[(symbol "new") e] ['dup] ['ldc [:string msg]]
-                               ['invokespecial [:method e "<init>" "(Ljava/lang/String;)V"]] ['athrow]]))]
-                (list 'method {:access 0x1001 :name (subs k 0 i) :desc (subs k i)}
-                      (list 'Code {:max-stack (max 3 n) :max-locals n} (apply list 'insns insns) '(handlers) '(attrs)))))]
-      (jvm/assemble (map (fn [s] (if (and (seq? s) (= 'methods (first s))) (concat s (map m (sort-by key conflicts))) s)) x)))))
+                     ["java.lang.AbstractMethodError" (str "Method " (internal c) "." k " is abstract")])]))))))
 
 (defn load-classes!
   "Class files bs ([[NAME BYTES] ...]) lowered and loaded as one compilation: {:units [TEXT ...] :refused [...]}. Each class's
@@ -3963,7 +3948,7 @@
              (vec (for [{:keys [n b sym]} cs
                         :let [{:keys [load-error link-error]} (get hier (cname n))]
                         :when (not (or load-error (and link-error (ctl? "jvm-load-only"))))]
-                    (class-unit (if link-error (link-stub sym link-error) (with-overpasses b sym (when-not (:iface (get hier (cname n))) (default-conflicts hier (cname n))))) crop))))]
+                    (class-unit (if link-error (link-stub sym link-error) b) crop))))]
     (alter-var-root #'j/*root* (constantly root))
     ;; what the core does not find at run time (corejrt's lookups, the world's :refused since ef40019b06) the run's refusal
     ;; by name, its slot's, not java's end of the process (refuse-at-run!), the process all of jvm-eval's programs share
@@ -4275,10 +4260,15 @@
    "klass:pkg-private" ["pkg-private" "B.pk,C.pk,B.pk,Q.pk,P.pk,B.pk,C.pk,B.pk,"]
    ;; the linkage checks of a call's and a field's instruction left out (JVMS 5.4.3.2, 5.4.4, 6.5)
    "jvm-link" ["linkage" "core-refused: not-found: arbace.lang.ExceptionInfo: corejrt: no field Mf.nostatic"]
-   ;; javaklass: conflicting defaults not noted (JVMS 5.4.6)
+   ;; javaklass: conflicting defaults not noted (JVMS 5.4.6; on both roads: the class files' and the Java forms', java-klass's
+   ;; units p5k.Dm, since the class files carry no overpass)
    "klass:conflict" ["linkage" "MI1.m,MI1.m"]
    ;; jvm-handle-link-1224: an interface's default in place of a world superclass's method (javaklass's vtable!: aa590's find)
    "klass:world-first" ["silent-link" "SlL1=42"]
+   ;; javaklass: a conflict passed on from the superclass alone, not through an interface (conflicts!; p5k.Dm's first line too)
+   "klass:conflict-via" ["silent-link" "SlQ16=Ia.dm"]
+   ;; javaklass: an interface's abstract method that makes a default abstract again gives way to it (vtable!, conflicts!)
+   "klass:reabstract" ["silent-link" "SlQ62=Iq.dq"]
    ;; javaklass: no initialization for Class.forName (jrt's ClassInfo.Init unset)
    "klass:forname" ["forname" "|C"]
    ;; no cast of a lambda's SAM argument to the instantiated type
@@ -4424,8 +4414,10 @@
    "jvm-protected-ref" ["silent-link" "SlC01=A1.pr"]
    ;; a constructor's access not checked at invokespecial <init>
    "jvm-ctor-access" ["silent-link" "SlPb=P0"]
-   ;; no overpass of conflicting or re-abstracted defaults (default-conflicts)
-   "jvm-default-conflict" ["silent-link" "SlQ16=Ia.dm"]
+   ;; invokespecial's selection of conflicting or re-abstracted defaults not asked (default-conflicts)
+   "jvm-default-conflict" ["silent-link" "SlQs=Ia.dm"]
+   ;; Class.getMethod of a program class the host's alone (jvm-get-method: of two unrelated defaults the host's jrt the last)
+   "jvm-get-method" ["silent-link" "SlR4=public default java.lang.String SlIb.dm()"]
    ;; a site's absent classes all asked before its handle's own linkage
    "jvm-site-order" ["silent-link" "SlX1=java.lang.NoClassDefFoundError: Nope"]
    ;; a field's handle not resolved as a field before the metafactory

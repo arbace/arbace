@@ -294,13 +294,23 @@
 (def ^:private conflict-keys (volatile! #{}))
 
 (defn- conflicts!
-  "k's keys whose table's entry is an interface's default with another maximally specific one beside it (conflicts)."
+  "k's keys whose table's entry is an interface's default with another maximally specific one beside it (conflicts), k a
+  class or an interface: a source's (its superclass's, an interface's) conflict passes on to k where k's entry is the
+  source's own, so that one through an intermediate interface is k's too (I1 and I2 each a default m, I3 extends both, C
+  implements I3: jvm-handle-link-1224's SlQ16 shape, which the Java forms' analyzer takes, javac not; it answered I1's).
+  The text names the interfaces as HotSpot does, by their internal names. On both roads: the class files carry no overpass
+  (aa590's reading of 29e0f60f8b: reflection saw it); jvmeval's default-conflicts answers invokespecial alone."
   [^Compiler$CF$Klass k]
   (let [vt (.-vtable k)
         srcs (cons (.-sup k) (seq (.-ifaces k)))
-        inherited (when-let [sk (.-sup k)] (.get conflicts sk))
+        inherited (fn [key m] (some (fn [^Compiler$CF$Klass src]
+                                      (when (and src (or (not (ctl? "conflict-via")) (identical? src (.-sup k)))
+                                                 (identical? m (.get (.-vtable src) key)))
+                                        (some-> ^java.util.Map (.get conflicts src) (get key))))
+                                    srcs))
         t (into {} (for [[key ^Compiler$CF$Meth m] vt
-                         :when (and (.-iface (.-k m)) (not (has? (.-flags m) ABSTRACT)))
+                         ;; the control klass:conflict: none noted (one of them called)
+                         :when (and (not (ctl? "conflict")) (.-iface (.-k m)) (not (has? (.-flags m) ABSTRACT)) (not (identical? (.-k m) k)))
                          :let [cs (distinct (keep (fn [^Compiler$CF$Klass src]
                                                     (when src
                                                       (let [^Compiler$CF$Meth x (.get (.-vtable src) key)]
@@ -309,21 +319,41 @@
                                ms (remove (fn [^Compiler$CF$Meth x]
                                             (some (fn [^Compiler$CF$Meth y] (and (not (identical? (.-k x) (.-k y))) (.isSubclassOf (.-k y) (.-k x)))) cs))
                                           cs)
-                               ks (distinct (map (fn [^Compiler$CF$Meth x] (.-name (.-k x))) ms))]
-                         :when (or (> (count ks) 1) (contains? inherited key))]
-                     [key (or (get inherited key)
-                              (str "Conflicting default methods: " (str/join " " (map #(str % "." (subs key 0 (.indexOf ^String key "("))) ks))))]))]
+                               ks (distinct (map (fn [^Compiler$CF$Meth x] (str (.-iname (.-k x)))) ms))
+                               from (inherited key m)]
+                         :when (or (> (count ks) 1) (string? from))]
+                     [key (or (when (string? from) from)
+                              (str "Conflicting default methods: " (str/join " " (map #(str % "." (subs key 0 (.indexOf ^String key "("))) ks))))]))
+        ;; a class's entry an interface's abstract method that makes a default of a source's abstract again (the family's one
+        ;; qualified method abstract: defaultMethods.cpp's generate_method_message, HotSpot's overpass noted here, no method of
+        ;; the class's: reflection sees none, aa590's reading of 29e0f60f8b): AbstractMethodError "Method C.KEY is abstract",
+        ;; C the class (Q62 and Q70 of main's table, SlQ62 and SlQ70); the control klass:reabstract: none, the default answered
+        t (if (or (.-iface k) (ctl? "reabstract"))
+            t
+            (into t (for [[key ^Compiler$CF$Meth m] vt
+                          :when (and (.-iface (.-k m)) (has? (.-flags m) ABSTRACT)
+                                     (or (vector? (inherited key m))
+                                         (some (fn [^Compiler$CF$Klass src]
+                                                 (when src
+                                                   (some (fn [^Compiler$CF$Klass i]
+                                                           (let [^Compiler$CF$Meth x (.get (.-methods i) key)]
+                                                             (and x (not (has? (.-flags x) ABSTRACT)) (not (identical? i (.-k m)))
+                                                                  (.isSubclassOf (.-k m) i))))
+                                                         (tree-seq some? (fn [^Compiler$CF$Klass i] (seq (.-ifaces i))) src))))
+                                               srcs)))]
+                      [key [:abstract (str "Method " (.-iname k) "." key " is abstract")]])))]
     (when (seq t)
       (.put conflicts k t)
       (vswap! conflict-keys into (keys t)))))
 
 (defn select
   "Crop class k's method of key for a call resolved to r: JVMS 5.4.5's selection (selects) where k has one for r, else k's
-  table's (vtable); IncompatibleClassChangeError where k's defaults of key conflict (conflicts)."
+  table's (vtable); IncompatibleClassChangeError where k's defaults of key conflict, AbstractMethodError where one is made
+  abstract again (conflicts)."
   ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key r]
   (when (contains? @conflict-keys key)
     (when-let [msg (some-> ^java.util.Map (.get conflicts k) (get key))]
-      (throw (IncompatibleClassChangeError. ^String msg))))
+      (throw (if (vector? msg) (AbstractMethodError. ^String (second msg)) (IncompatibleClassChangeError. ^String msg)))))
   (or (when (and r (contains? @split-keys key))
         (some-> ^java.util.Map (.get selects k) (get key) (get r)))
       (.virtual k key)))
@@ -343,8 +373,12 @@
         ;; a world superclass's method that is not abstract keeps its place from an interface's default too (JVMS 5.4.6: the
         ;; superclass chain first; aa590's find on jvm-link-loader-1224, ArrayList.size beside a default size() answered the
         ;; default; the control klass:world-first: from an abstract one alone, as before)
+        ;; an abstract method gives way unless it is a more specific interface's (one that makes the default abstract again:
+        ;; conflicts! notes its AbstractMethodError; the control klass:reabstract: always, as before)
         (when (if old
-                (or (has? (.-flags old) ABSTRACT)
+                (or (and (has? (.-flags old) ABSTRACT)
+                         (or (ctl? "reabstract") (not (.-iface (.-k old))) (identical? (.-k old) (.-k m))
+                             (not (.isSubclassOf (.-k old) (.-k m)))))
                     (and (.-iface (.-k old)) (not abs) (not (identical? (.-k old) (.-k m))) (.isSubclassOf (.-k m) (.-k old))))
                 (not (and (or abs (not (ctl? "world-first"))) (world-method? cx wc key))))
           (.put vt key m))))
@@ -353,9 +387,9 @@
     ;; a Clojure fn's variadic arity, found by its name (CF$FnObj)
     (when (.-fnClass k)
       (doseq [[key m] (vec vt) :when (str/starts-with? key "doInvoke(")] (.put vt "doInvoke" m)))
-    (when-not (.-iface k)
-      (selections! k)
-      (when-not (ctl? "conflict") (conflicts! k)))))
+    (when-not (.-iface k) (selections! k))
+    ;; an interface's too, its conflicts passed on to the classes that take its entry (conflicts!)
+    (conflicts! k)))
 
 (defn- serial!
   "The host's allocation of k's objects for deserialization (JCS167) and its default serialVersionUID (JCS168: the

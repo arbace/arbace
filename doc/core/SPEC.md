@@ -20760,6 +20760,9 @@ own to a result (§37.6; `java-klass --controls-list-only` alone).
 p5k.Kinds (Java text read natively) holds one class of each kind with the constants, bridges, defaults, generic signatures,
 annotations and default serialVersionUIDs that tell a wrong class from a right one, printed through reflection; p5k.Sib (forms
 by hand) a `do` of siblings and item 467. Their `.out` files are the core's with `ARBACE_CORE_KLASS=interp`, not a JVM's.
+p5k.Dm (forms by hand, jvm-handle-link-1224) holds conflicting defaults, two of them through an intermediate interface, which
+javac refuses. Its `.out` follows JVMS 5.4.6: interp calls one of the defaults, the core throws. Controls `klass:conflict` and
+`klass:conflict-via` (§49.15).
 
 - At `core` on stage 0, the output equal to the probe's `.out`: p5k.Kinds, p5k.Sib, p738.Clone, Serial, Multi, PatLambda,
   Protected, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
@@ -20770,7 +20773,7 @@ by hand) a `do` of siblings and item 467. Their `.out` files are the core's with
   reference's site has run, and after; and a constructor called by a deserialization, which looks for frames of
   `arbace.kernel.javaklass` in its stack trace. It failed on both at first (an InvalidObjectException; one frame). The functions
   the host calls (`:serial-new`, `:factory`, `:replace`, `:stub`) are made in arbace.kernel.java (`host-fns`), as `:apply` was.
-- **From the units alone** (`java-klass units`): p5k.Kinds, p5k.Sib and p748.Des run at `core` with `ARBACE_CORE_UNITS`, then again in a new
+- **From the units alone** (`java-klass units`): p5k.Kinds, p5k.Sib, p5k.Dm and p748.Des run at `core` with `ARBACE_CORE_UNITS`, then again in a new
   process from the units written (4, the package's), `define!` and `analyze-forms` made to throw: the same output. This is what a
   compiled level (CR9b-15) starts from.
 
@@ -35430,10 +35433,13 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-class-ref` | a handle's and a class constant's class not checked for its access, as before (§49.15, H2) | silent-link | `SlQ30=class sp.SlH` |
 | `jvm-protected-ref` | a protected member's access without its reference's class, as before (§49.15, H3) | silent-link | `SlC01=A1.pr` |
 | `jvm-ctor-access` | a constructor's access not checked at invokespecial `<init>`, as before (§49.15, H3) | silent-link | `SlPb=P0` |
-| `jvm-default-conflict` | no overpass of conflicting or re-abstracted defaults, as before (§49.15) | silent-link | `SlQ16=Ia.dm` |
+| `jvm-default-conflict` | invokespecial's selection of conflicting or re-abstracted defaults not asked, as before (§49.15) | silent-link | `SlQs=Ia.dm` |
 | `jvm-site-order` | a site's absent classes all asked before its handle's own linkage, as before (§49.15, H4) | silent-link | `SlX1=java.lang.NoClassDefFoundError: Nope` |
 | `jvm-field-handle` | a field's handle not resolved as a field before the metafactory, as before (§49.15, H5) | silent-link | `SlF1=java.lang.LinkageError` |
 | `klass:world-first` | javaklass: an interface's default in place of a world superclass's method, as before (§49.15) | silent-link | `SlL1=42` |
+| `klass:conflict-via` | javaklass: a conflict passed on from the superclass alone, not through an interface (§49.15) | silent-link | `SlQ16=Ia.dm` |
+| `klass:reabstract` | javaklass: an interface's abstract method that makes a default abstract again gives way to it (§49.15) | silent-link | `SlQ62=Iq.dq` |
+| `jvm-get-method` | Class.getMethod of a program class the host's alone: of two unrelated defaults the last (§49.15) | silent-link | `SlR4=public default java.lang.String SlIb.dm()` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -36324,14 +36330,26 @@ name the rest. The resolution's parts, each asked by every instruction and handl
   declaring class, a superclass or a subclass of the caller (H3: through a sibling class answered the method). Control
   `jvm-protected-ref`. A constructor's access is asked at invokespecial `<init>` too, by plain new (protected from another
   package's non-subclass, private outside the nest). Control `jvm-ctor-access`.
-- `default-conflicts` and `with-overpasses` (defaultMethods.cpp): for a class whose superinterfaces declare a default, each
-  interface method no class of its superclass chain declares (neither static nor private), its maximally specific
-  declarations: two or more defaults make an overpass throwing IncompatibleClassChangeError "Conflicting default methods:
-  I.m J.m ..." (every declaring interface in the walk's order); an abstract one alone (an interface that makes a default
-  abstract again) AbstractMethodError "Method C.KEY is abstract". The overpass is a method of the class file, so every call
-  reaches it: invokevirtual, invokeinterface, invokespecial and a handle. A subclass with one default of its own where a
-  superclass has an overpass gets that default as its own method (HotSpot's default_methods entry; an overpass is no class's
-  method), and invokespecial on an interface whose superinterfaces conflict throws at the call. Control `jvm-default-conflict`.
+- `default-conflicts` (defaultMethods.cpp's MethodFamily): for a class or an interface whose superinterfaces declare a default,
+  each interface method that no class of its superclass chain declares (neither static nor private), and that method's
+  maximally specific declarations. Two or more defaults: IncompatibleClassChangeError "Conflicting default methods: I.m J.m
+  ..." (every declaring interface in the walk's order). For a class, an abstract one alone (an interface that makes a default
+  abstract again): AbstractMethodError "Method C.KEY is abstract". invokespecial selects from the class it names, so it asks
+  these at the call. Control `jvm-default-conflict`.
+- No overpass is written into the class file (aa590's reading of 29e0f60f8b: HotSpot leaves overpasses out of reflection,
+  jvm.cpp's getDeclaredMethods0, so getDeclaredMethods and getMethod answered the overpass). A call that selects by its receiver
+  asks javaklass instead, on both roads, the class files' and the Java forms':
+  - `conflicts!` is computed for interfaces too. A source's conflict (the superclass's, or an interface's) passes on to k
+    wherever k's table holds that source's own entry. So a conflict through an intermediate interface is k's too (I3 extends
+    I1 and I2, C implements I3, which the Java forms' analyzer takes and javac does not; it answered I1's). Control
+    `klass:conflict-via`. java-klass's units p5k.Dm holds the Java forms' road.
+  - An interface's abstract method that makes a default abstract again keeps its slot in vtable! and is noted as
+    AbstractMethodError "Method C.KEY is abstract". Control `klass:reabstract`.
+  - `klass:conflict` turns off the conflicts alone.
+- `jvm-get-method` (PublicMethods.MethodList.getMostSpecific): Class.getMethod on a program class is lowered to the first of its
+  public methods of that name and those parameters whose return type no later one's is more specific. Of two unrelated
+  interfaces' defaults that is the first (SlR4: java 26 SlIa.dm, where the host's jrt kept the last, SlIb.dm: jrt's
+  GetMethod replaces on an equal return type too). Control `jvm-get-method`.
 - javaklass's `vtable!` (JVMS 5.4.6, the superclass chain first): a world superclass's method that is not abstract keeps its
   slot from an interface's default, not only from an abstract method (aa590's find on jvm-link-loader-1224: `class L extends
   ArrayList implements I`, I's default size(), answered the default). Control `klass:world-first`.
@@ -36343,9 +36361,10 @@ name the rest. The resolution's parts, each asked by every instruction and handl
   (non-)static field: C.f/TYPE/KIND, from class D" (KIND the field's own) and "unexpected set of a final field". java's text
   ends in the caller's module and its hash ("(unnamed module @...)"), which no row can hold: the row SlF2 cuts it, as the
   condy's texts leave it out. Control `jvm-field-handle`. An ldc of a MethodHandle asks `handle-link` too.
-- Program silent-link (test/core/kernel/jvm_eval/sil-link.ae, class Zsl, 34 rows, the table's rows renamed Sl...): java 26's
+- Program silent-link (test/core/kernel/jvm_eval/sil-link.ae, class Zsl, 38 rows, the table's rows renamed Sl...): java 26's
   lines (main's run of the pack hotspot-link, -Xint equal; SlF1's NoSuchFieldError stage 0's IncompatibleClassChangeError, the
-  host's reading). Main's 243 rows on the cured core: 14 silent where there were 34.
+  host's reading; SlR1 to SlR4 the reflection of SlCq and SlCd, SlR3 and SlR4 the core's until java answers hotspot-link-3).
+  Main's 243 rows on the cured core: 14 silent where there were 34.
 - **Not cured, named**:
   - *The Lookup's own checks after the VM's* (A23, B03, C02): a handle on a public static method of a public class declared in
     a package-private superclass ("is not direct or cannot be cracked"), a protected constructor by kind 8 and a protected
@@ -36358,6 +36377,9 @@ name the rest. The resolution's parts, each asked by every instruction and handl
   - *A package-private method behind invokeinterface* (Q63: java's IllegalAccessError at the selection; the core calls it).
   - *Selection's receiver check of kind 7* (X8: java's ClassCastException at the invocation, the core's
     WrongMethodTypeException).
+  - *An overpass's frame* (the pack hotspot-link-3's SlT1 and SlT2, not in the fixture): java 26's first frame of the
+    AbstractMethodError and of the IncompatibleClassChangeError is the overpass's own, `SlCq.dq:-1` and `SlCd.dm:-1`, since
+    classFileParser.cpp marks a method hidden only for @Hidden. On the core every throw's frames are the host's.
   - *The verifier's invokespecial of an interface that is no direct superinterface* (Q68: VerifyError; the core answers).
   - *AbstractMethodError's texts* (Q36, Q37, Q65): the core's runtime names `C.KEY`; java names the method or the receiver.
   - *A world interface's default beside a program's*: not asked by `default-conflicts`.
