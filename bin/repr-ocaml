@@ -249,7 +249,7 @@ cmd_corpus_fetch() {
   got=$(sha256sum "$tb" | cut -d' ' -f1)
   if [ "$got" != "$sha" ]; then echo "repr-ocaml: $tb is $got, pinned $sha" >&2; return 1; fi
   if [ ! -f "$TOP/VERSION" ]; then
-    mkdir -p "$TOP"; tar -xJf "$tb" -C "$TOP" --strip-components=1
+    mkdir -p "$TOP"; tar -xJf "$tb" -C "$TOP" --strip-components=1 || { rm -f "$TOP/VERSION"; return 1; }
   fi
   echo "ocaml-5.5.0: $tb (sha256 ok), extracted into $TOP"
   cmd_opam_fetch
@@ -273,7 +273,7 @@ cmd_opam_fetch() {
     if [ "$got" != "$sha5" ]; then echo "repr-ocaml: $b has SHA-512 $got, pinned $sha5" >&2; return 1; fi
     if [ ! -f "$root/.tmp/repr-ocaml/opam/$n/.extracted" ]; then
       rm -rf "$root/.tmp/repr-ocaml/opam/$n"; mkdir -p "$root/.tmp/repr-ocaml/opam/$n"
-      tar -xf "$b" -C "$root/.tmp/repr-ocaml/opam/$n" --strip-components=1
+      tar -xf "$b" -C "$root/.tmp/repr-ocaml/opam/$n" --strip-components=1 || return 1
       touch "$root/.tmp/repr-ocaml/opam/$n/.extracted"
     fi
   done < "$pins"
@@ -299,7 +299,7 @@ corpus_rows() { # id files ml mli lines pin paths
 
 cmd_corpus_count_or_check() {
   local mode=$1 bad=0 id f ml mli l pin paths got base
-  cmd_corpus_fetch >/dev/null
+  cmd_corpus_fetch >/dev/null || return 1
   while read -r id f ml mli l pin paths; do
     case $pin in
       :ocaml-5.5.0) base=$TOP ;;
@@ -385,7 +385,7 @@ cmd_spec_check() {
   done
   "$exe" "$root/test/ocaml/spec_check.ae" "$d" || bad=1
   # coverage: every constructor of parsetree.mli (and asttypes.mli) is in the spec
-  cmd_corpus_fetch >/dev/null
+  cmd_corpus_fetch >/dev/null || return 1
   local missing=0 c
   for c in $(cat "$TOP/parsing/parsetree.mli" "$TOP/parsing/asttypes.mli" | grep -o '\b\(P[a-z]*_[a-z_]*\|Pcstr_[a-z]*\|Cfk_[a-z]*\|Pvc_[a-z]*\|Rtag\|Rinherit\|Otag\|Oinherit\|Unit\|Named\|Nolabel\|Labelled\|Optional\|Const_[a-z0-9]*\|Immutable\|Mutable\|Private\|Public\|Virtual\|Concrete\|Override\|Fresh\|Closed\|Open\|Upto\|Downto\|Nonrecursive\|Recursive\|Covariant\|Contravariant\|NoVariance\|Bivariant\|Injective\|NoInjectivity\)\b' | sort -u); do
     if ! grep -q "\b$c\b" "$spec"; then echo "MISSING from the spec: $c"; missing=$((missing + 1)); fi
@@ -473,7 +473,7 @@ corpus_list() {
     esac
     CORPUS_BASE=$base
     IFS=, read -ra pa <<< "$paths"
-    (cd "$base" && find "${pa[@]}" -type f \( -name '*.ml' -o -name '*.mli' \) | sed 's|^\./||' | LC_ALL=C sort)
+    (cd "$base" && find "${pa[@]}" -type f \( -name '*.ml' -o -name '*.mli' \) | sed 's|^\./||' | LC_ALL=C sort) || return 1
     return 0
   done < <(corpus_rows)
   echo "repr-ocaml: no corpus $id" >&2; return 1
@@ -769,7 +769,7 @@ now() { date +%s.%N; }
 dumps_corpus() {
   local id=$1 modes=$2 jobs=${REPR_OCAML_JOBS:-4} list pass t0 t1 t2 m n
   list="$root/.tmp/repr-ocaml/rt-$id.list"; mkdir -p "$(dirname "$list")"
-  corpus_list "$id" > "$list"
+  corpus_list "$id" > "$list" || return 1
   export OCD BASE="$CORPUS_BASE" ALL="" W="$root/.tmp/repr-ocaml/ty/$id"
   case $id in testsuite|samples|whiml) ;; *) ALL=1 ;; esac
   rm -rf "$W"; mkdir -p "$W/cmi"
@@ -805,7 +805,7 @@ dumps_corpus() {
 
 # cmd_dumps MODES [--jobs N] [--loc] [--simplify] [CORPUS...]
 cmd_dumps() {
-  need_ocdump; cmd_corpus_fetch >/dev/null
+  need_ocdump; cmd_corpus_fetch >/dev/null || return 1
   local modes=$1 ids=(); shift
   DUMPS_BAD=""
   while [ $# -gt 0 ]; do
@@ -825,7 +825,7 @@ cmd_dumps() {
 }
 
 cmd_roundtrip() {
-  cmd_corpus_fetch >/dev/null
+  cmd_corpus_fetch >/dev/null || return 1
   local spec="" ids=() bad=0 id list
   while [ $# -gt 0 ]; do
     case $1 in
@@ -870,7 +870,7 @@ cmd_roundtrip() {
   [ "$READER" = native ] || need_ocdump
   for id in "${ids[@]}"; do
     list="$root/.tmp/repr-ocaml/rt-$id.list"; mkdir -p "$(dirname "$list")"
-    corpus_list "$id" > "$list"
+    corpus_list "$id" > "$list" || return 1
     # GT9 --only-list FILE: the ids CORPUS/FILE (as test/ocaml/read-results.edn names them) the run is limited to; a corpus with none
     # of them is not run; the judges leave out what the run did not run (compare and full judge the dumps present, floors are not checked)
     if [ -n "${ONLY_LIST:-}" ]; then
@@ -943,7 +943,7 @@ cmd_roundtrip() {
 # controls test/ocaml/own-read-controls.txt failing as they must; --check: the record already says so; --list FILE: the verdicts
 # of FILE's paths (relative to the tarball's top), nothing written. No toolchain.
 cmd_own_read() {
-  cmd_corpus_fetch >/dev/null
+  cmd_corpus_fetch >/dev/null || return 1
   local id base st=0
   case "${1:-}" in
     --list) rt_arbace_ns arbace.repr.ocaml.native own-read --root "$TOP" --list "$2" ;;
@@ -1034,7 +1034,7 @@ cmd_errors_check() {
 }
 
 cmd_native_check() {
-  need_ocdump; cmd_corpus_fetch >/dev/null
+  need_ocdump; cmd_corpus_fetch >/dev/null || return 1
   local ids=() list="" base="$TOP" bad=0 id l
   LAYOUT=""
   while [ $# -gt 0 ]; do
@@ -1054,7 +1054,7 @@ cmd_native_check() {
     [ ${#ids[@]} = 0 ] && ids=(samples stdlib)
     for id in "${ids[@]}"; do
       l="$root/.tmp/repr-ocaml/native-check-$id.list"; mkdir -p "$(dirname "$l")"
-      corpus_list "$id" > "$l"
+      corpus_list "$id" > "$l" || return 1
       native_check_one "$id" "$CORPUS_BASE" "$l" || bad=1
     done
   fi
@@ -1063,7 +1063,7 @@ cmd_native_check() {
 
 # menhir [--check|--verify]: the native parser's tables from the tarball's parser.mly
 cmd_menhir() {
-  cmd_corpus_fetch >/dev/null
+  cmd_corpus_fetch >/dev/null || return 1
   local mly="$TOP/parsing/parser.mly" sha
   sha=$(sha256sum "$mly" | cut -d' ' -f1)
   case "${1:-}" in
