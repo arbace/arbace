@@ -6071,19 +6071,23 @@
                  (default-kind k)))))))
 
 ;;; ------------------------------------------------------------------------------------------
-;;; The written types' kinds (haskell-wrong-2-1224: nine programs of ill-kinded types were taken)
+;;; The written types' kinds (haskell-wrong-2-1224: ill-kinded types were taken)
 
-;; A check of its own beside the inference: the kinds are :star, :con, [:-> a b] and [:? n] (not known), a mismatch refused
-;; only between two known ones, so that a kind this checker cannot see (polymorphic, a representation's, a family's) passes
+;; A check of its own beside the inference: the kinds are :star, :con, [:k NAME] (Natural, Symbol, an own data type's),
+;; [:-> a b] and [:? n] (not known), a mismatch refused only between two known ones, so that a kind this checker cannot see
+;; (polymorphic, a representation's, a family's) passes. Nothing is defaulted: the module's own constructors' kinds are what
+;; their declarations fix and no more.
 
 (defn- k-walk [s k]
   (if (and (vector? k) (= :? (first k)) (contains? @s (second k))) (recur s (@s (second k))) k))
 
+(defn- k-arrow? [k] (and (vector? k) (= :-> (first k))))
+
 (defn- k-occurs? [s n k]
   (let [k (k-walk s k)]
-    (cond (not (vector? k)) false
-          (= :? (first k)) (= n (second k))
-          :else (or (k-occurs? s n (nth k 1)) (k-occurs? s n (nth k 2))))))
+    (cond (and (vector? k) (= :? (first k))) (= n (second k))
+          (k-arrow? k) (or (k-occurs? s n (nth k 1)) (k-occurs? s n (nth k 2)))
+          :else false)))
 
 (defn- k-unify
   "false when the two kinds surely differ"
@@ -6093,22 +6097,40 @@
       (= a b) true
       (and (vector? a) (= :? (first a))) (do (when-not (k-occurs? s (second a) b) (swap! s assoc (second a) b)) true)
       (and (vector? b) (= :? (first b))) (recur s b a)
-      (and (vector? a) (vector? b)) (and (k-unify s (nth a 1) (nth b 1)) (k-unify s (nth a 2) (nth b 2)))
+      (and (k-arrow? a) (k-arrow? b)) (and (k-unify s (nth a 1) (nth b 1)) (k-unify s (nth a 2) (nth b 2)))
       :else false)))
 
 (def ^:private k-count (atom 0))
 (defn- k-var [] [:? (swap! k-count inc)])
 
+(def ^:dynamic *k-own* nil) ; atom {NAME {:k kind :s substitution :copy?}}: the module's own type constructors and classes
+(def ^:dynamic *k-mod* nil)
+(def ^:dynamic *k-seen* #{}) ; the imported classes whose kinds are being derived (Data's methods have Data d => again)
+
+(defn- k-copy
+  "A kind under its substitution with fresh variables for the ones left: a use of a generalised kind"
+  [s k]
+  (let [m (atom {})]
+    ((fn w [k] (let [k (k-walk s k)]
+                 (cond (and (vector? k) (= :? (first k))) (or (@m (second k)) (let [v (k-var)] (swap! m assoc (second k) v) v))
+                       (k-arrow? k) [:-> (w (nth k 1)) (w (nth k 2))]
+                       :else k)))
+     k)))
+
 (defn- k-of-form
-  "A kind as this checker's: Type and Constraint and their arrows, anything else not known"
+  "A kind as this checker's"
   [k]
   (let [k (deep-expand (zonk k))]
     (cond
       (= k (deep-expand star-kind)) :star
-      (= :forall (first k)) (k-var)
-      (= :tc (first k)) (cond (= k constraint-kind) :con
-                              (and (= fun-tc (second k)) (= 2 (count (nth k 2)))) [:-> (k-of-form (first (nth k 2))) (k-of-form (second (nth k 2)))]
-                              :else (k-var))
+      (= :tc (first k)) (let [n (second k) as (nth k 2)]
+                          (cond (= k constraint-kind) :con
+                                (and (= fun-tc n) (= 2 (count as))) [:-> (k-of-form (first as)) (k-of-form (second as))]
+                                (and (empty? as) (vector? n)
+                                     (or (#{"Natural" "Symbol"} (str (occ n)))
+                                         (and (= *k-mod* (nmod n)) (= 'data (:flavour (get @*tycons* n))))))
+                                [:k n]
+                                :else (k-var)))
       :else (k-var))))
 
 (declare k-type k-pred)
@@ -6122,23 +6144,30 @@
                 (when (and a (k-unify s k [:-> a r])) r))))
           k ts))
 
+(defn- k-own-use
+  "The kind of an own constructor or class at a use: the declaration group's itself while it is checked, else a copy"
+  [s o]
+  (if (or (:copy? o) (not (identical? s (:s o)))) (k-copy (:s o) (:k o)) (:k o)))
+
+(defn- k-params [k]
+  (loop [k k out []] (if (k-arrow? k) (recur (nth k 2) (conj out (nth k 1))) out)))
+
 (defn- k-class
-  "A class's parameters' kinds: the module's inferred ones, an imported class's from its methods' types; else not known"
+  "A class's parameters' kinds: the module's own as declared, an imported class's from its methods' types; else nil"
   [s c]
-  (let [ci (get @*classes* c)
-        own (:kind ci)
-        tvs (:tvs ci)]
-    (cond
-      own (loop [k (k-of-form (if (= :forall (first own)) (nth own 3) own)) out []]
-            (if (and (vector? k) (= :-> (first k))) (recur (nth k 2) (conj out (nth k 1))) out))
-      (seq tvs) (let [ps (vec (repeatedly (count tvs) k-var))]
-                  (doseq [mn (:methods ci) :let [t (get @*genv* mn)] :when (and (vector? t) (= :forall (first t)))]
-                    (let [env (atom (zipmap tvs ps))
-                          try-s (atom @s)]
-                      ;; a method that does not fit teaches nothing
-                      (when (k-type try-s env (nth t 3)) (reset! s @try-s))))
-                  ps)
-      :else nil)))
+  (if-let [o (get @*k-own* c)]
+    (k-params (k-own-use s o))
+    (let [ci (get @*classes* c)
+          tvs (:tvs ci)]
+      (when (and (seq tvs) (not (*k-seen* c)))
+        (binding [*k-seen* (conj *k-seen* c)]
+          (let [ps (vec (repeatedly (count tvs) k-var))]
+            (doseq [mn (:methods ci) :let [t (get @*genv* mn)] :when (and (vector? t) (= :forall (first t)))]
+              (let [env (atom (zipmap tvs ps))
+                    try-s (atom @s)]
+                ;; a method that does not fit teaches nothing
+                (when (k-type try-s env (nth t 3)) (reset! s @try-s))))
+            ps))))))
 
 (defn- k-type
   "The kind of a type, or nil on a mismatch"
@@ -6150,11 +6179,14 @@
       :app (k-apply s env (k-type s env (nth t 1)) [(nth t 2)])
       :forall (let [env (atom (apply dissoc @env (nth t 1)))]
                 (when (every? (fn [p] (k-pred s env p)) (nth t 2)) (k-type s env (nth t 3))))
+      :lit [:k (ext-name "tc" (if (string? (second t)) "GHC.Internal.Types" "GHC.Internal.Bignum.Natural")
+                         (if (string? (second t)) "Symbol" "Natural"))]
       :tc (let [n (second t) as (nth t 2)]
             (cond
               (and (= fun-tc n) (= 2 (count as)))
               (when (every? (fn [a] (when-let [k (k-type s env a)] (k-unify s k :star))) as) :star)
               (or (some-> *families* deref (get n))
+                  (and (vector? n) (= "data" (nth n 1)))
                   (and (vector? n) (#{"GHC.Internal.Tuple" "GHC.Internal.Types" "GHC.Internal.Prim"} (nmod n))
                        (re-find #"^(Tuple|Sum|Unit|Solo|FUN|~|Coercible)" (str (occ n)))))
               (do (doseq [a as] (k-type s env a)) (k-var))
@@ -6165,7 +6197,9 @@
                   (when (every? true? (map (fn [p a] (boolean (when-let [k (k-type s env a)] (k-unify s p k)))) ps as))
                     (reduce (fn [acc p] [:-> p acc]) :con (reverse (drop (count as) ps))))
                   (k-var)))
-              :else (let [k (when-let [[_ k] (tycon-kind n)] (k-of-form k))]
+              :else (let [k (if-let [o (get @*k-own* n)]
+                              (k-own-use s o)
+                              (when-let [[_ k] (tycon-kind n)] (k-of-form k)))]
                       (k-apply s env (or k (k-var)) as))))
       (k-var))))
 
@@ -6175,42 +6209,167 @@
     (let [k (k-type s env [:tc c ts])] (boolean (and k (k-unify s k :con))))))
 
 (defn- k-closed
-  "Is a quantified type well-kinded: its context's constraints and its body of kind `as`"
-  [t as]
-  (let [s (atom {}) env (atom {})
+  "Is a quantified type well-kinded: its context's constraints and its body of kind `as` (nil: of any kind), anns the kinds
+  its binders are annotated with"
+  [t as & [anns]]
+  (let [s (atom {}) env (atom (or anns {}))
         [preds body] (if (= :forall (first t)) [(nth t 2) (nth t 3)] [[] t])]
     (and (every? (fn [p] (k-pred s env p)) preds)
-         (boolean (when-let [k (k-type s env body)] (k-unify s k as))))))
+         (boolean (when-let [k (k-type s env body)] (or (nil? as) (k-unify s k as)))))))
+
+(defn- k-annotation
+  "A binder's kind annotation as this checker's kind, or nil"
+  [b]
+  (let [bv (lval b) kb (arg bv 4)]
+    (when (= 'HsBndrKind (con kb))
+      (let [t (binding [*errors* nil] (try (let [x (arg kb 2) tvn (tv-names-of x)]
+                                             (hs-type (zipmap tvn (map (fn [v] [:tv (str (occ v))]) tvn)) x))
+                                           (catch Throwable _ nil)))]
+        (when t (k-of-form t))))))
+
+(defn- k-declare
+  "The module's own data types', newtypes' and classes' kinds: the parameters' from their annotations, else not known until
+  the declarations fix them; a standalone signature's (saks) or a complete annotation's (CUSK) generalised at every use"
+  [s tycl saks]
+  (into {}
+        (for [t tycl :when (#{'DataDecl 'ClassDecl} (con t))
+              :let [data? (= 'DataDecl (con t))
+                    n (nm (arg t (if data? 2 3)))
+                    bs (arg (arg t (if data? 3 4)) 2)
+                    anns (mapv k-annotation bs)
+                    end (if data? :star :con)
+                    saks-k (get saks n)
+                    k (if saks-k
+                        (k-of-form (if (= :forall (first saks-k)) (nth saks-k 3) saks-k))
+                        (reduce (fn [acc a] [:-> (or a (k-var)) acc]) end (reverse anns)))]]
+          [n {:k k :s s :copy? (boolean (or saks-k (and (seq bs) (every? some? anns)))) :params (mapv #(do %) (k-params k))}])))
+
+(defn- k-sig-anns
+  "The annotated binders of a written signature's foralls {type-variable kind}"
+  [hs]
+  (into {} (for [x (tree-seq coll? seq hs) :when (and (seq? x) (= 'HsTvb (first x)))
+                 :let [bv (arg x 3) a (when (= 'HsBndrVar (con bv)) (k-annotation (list 'L nil x)))]
+                 :when a]
+             [(tv-key (nm (arg bv 2))) a])))
 
 (defn- check-kinds!
-  "The module's signatures, instance heads and constructor fields"
-  [tycl decls sigs]
+  "The module's declarations and written signatures"
+  [m tycl decls binds sigs saks poly?]
   (let [bad (fn [what] (error! "kind mismatch in " what))
-        sig (fn [hs] (binding [*errors* nil] (try (sig-type hs) (catch Throwable _ nil))))]
-    (doseq [s sigs :let [v (lval s)] :when (= 'TypeSig (con v))
-            :let [hs (arg (arg v 3) 2)] :when (not (wildcard-context? hs))]
-      (when-let [t (sig hs)]
-        (when-not (k-closed t :star) (bad (str "the type signature of ‘" (str/join ", " (map (comp occ nm) (arg v 2))) "’")))))
-    (doseq [d decls :let [v (lval d)] :when (and (= 'InstD (con v)) (= 'ClsInstD (con (arg v 2))))]
-      (when-let [t (sig (arg (arg (arg v 2) 2) 2))]
-        (when-not (k-closed t :con) (bad "an instance head"))))
-    (doseq [t tycl :when (= 'DataDecl (con t))
-            :let [tn (nm (arg t 2))
-                  s (atom {}) shared (atom {})]]
-      (doseq [c (:cons (get @*tycons* tn))
-              :let [ct (get @*genv* c)]
-              :when (and (= :forall (first ct)) (not (get-in @*cons* [c :gadt])))]
-        (let [[_ names ctx body] ct
-              [args res] (loop [b body as []]
-                           (if (and (= :tc (first b)) (= fun-tc (second b)))
-                             (recur (second (nth b 2)) (conj as (first (nth b 2))))
-                             [as b]))
-              params (set (keep (fn [r] (when (= :tv (first r)) (second r))) (nth res 2 nil)))
-              env (atom (select-keys @shared params))]
-          (when-not (and (every? (fn [p] (k-pred s env p)) ctx)
-                         (every? (fn [a] (when-let [k (k-type s env a)] (k-unify s k :star))) args))
-            (bad (str "the constructor ‘" (occ c) "’")))
-          (swap! shared merge (select-keys @env params)))))))
+        sig (fn [hs] (binding [*errors* nil] (try (sig-type hs) (catch Throwable _ nil))))
+        s (atom {})]
+    (binding [*k-mod* m]
+      (binding [*k-own* (atom {})]
+        (reset! *k-own* (k-declare s tycl saks))
+        ;; the declarations, one group: constructors' fields, classes' superclasses and methods
+        (doseq [t tycl]
+          (case (con t)
+            DataDecl
+            (let [tn (nm (arg t 2))
+                  o (get @*k-own* tn)
+                  ps (k-params (:k o))
+                  shared (atom {})]
+              ;; a standalone signature against the declaration's arity and annotations
+              (when (get saks tn)
+                (let [anns (mapv k-annotation (arg (arg t 3) 2))]
+                  (when (or (> (count anns) (count ps))
+                            (not (every? true? (map (fn [p a] (or (nil? a) (k-unify (atom {}) (k-copy s p) a))) ps anns))))
+                    (bad (str "the declaration of ‘" (occ tn) "’ against its kind signature")))))
+              (doseq [c (:cons (get @*tycons* tn))
+                      :let [ct (get @*genv* c)]
+                      :when (and (= :forall (first ct)) (not (get-in @*cons* [c :gadt])))]
+                (let [[_ _ ctx body] ct
+                      [args res] (loop [b body as []]
+                                   (if (and (= :tc (first b)) (= fun-tc (second b)))
+                                     (recur (second (nth b 2)) (conj as (first (nth b 2))))
+                                     [as b]))
+                      pos (into {} (for [[i r] (map-indexed vector (nth res 2)) :when (= :tv (first r))] [(second r) i]))
+                      env (atom (merge (into {} (for [[v i] pos :let [p (nth ps i nil)] :when p] [v (if (:copy? o) (k-copy s p) p)]))))]
+                  (when-not (and (every? (fn [p] (k-pred s env p)) ctx)
+                                 (every? (fn [a] (when-let [k (k-type s env a)] (k-unify s k :star))) args))
+                    (bad (str "the constructor ‘" (occ c) "’")))))
+              (doseq [c (:cons (get @*tycons* tn))
+                      :let [ct (get @*genv* c)]
+                      :when (and ct (get-in @*cons* [c :gadt]))]
+                (when-not (k-closed ct :star) (bad (str "the constructor ‘" (occ c) "’")))))
+            ClassDecl
+            (let [cn (nm (arg t 3))
+                  o (get @*k-own* cn)
+                  ci (get @*classes* cn)
+                  ps (k-params (:k o))
+                  base (zipmap (:tvs ci) ps)]
+              (let [env (atom base)]
+                (when-not (every? (fn [p] (k-pred s env p)) (:supers ci))
+                  (bad (str "a superclass of ‘" (occ cn) "’"))))
+              (doseq [mn (:methods ci) :let [mt (get @*genv* mn)] :when (and (vector? mt) (= :forall (first mt)))]
+                (when-not (when-let [k (k-type s (atom base) (nth mt 3))] (k-unify s k :star))
+                  (bad (str "the class method ‘" (occ mn) "’")))))
+            nil))
+        ;; without PolyKinds a parameter nothing mentions is a Type (a phantom's, a class's without methods and superclasses)
+        (when-not poly?
+          (doseq [t tycl :when (#{'DataDecl 'ClassDecl} (con t))
+                  :let [data? (= 'DataDecl (con t))
+                        n (nm (arg t (if data? 2 3)))
+                        o (get @*k-own* n)]
+                  :when (not (get saks n))
+                  :when (if data?
+                          (let [info (get @*tycons* n)]
+                            (every? (fn [c] (not (get-in @*cons* [c :gadt]))) (:cons info)))
+                          (let [ci (get @*classes* n)] (and (empty? (:methods ci)) (empty? (:supers ci)))))
+                  :let [ps (k-params (:k o))]
+                  [i b] (map-indexed vector (arg (arg t (if data? 3 4)) 2))
+                  :let [v (let [bv (arg (lval b) 3)] (when (= 'HsBndrVar (con bv)) (tv-key (nm (arg bv 2)))))]
+                  :when (and v (not (k-annotation b)) (nth ps i nil))]
+            (when (or (not data?)
+                      (not-any? (fn [c] (let [ct (get @*genv* c)]
+                                          (when (and ct (= :forall (first ct)))
+                                            (let [args (loop [t (nth ct 3) as []]
+                                                         (if (and (= :tc (first t)) (= fun-tc (second t)))
+                                                           (recur (second (nth t 2)) (conj as (first (nth t 2))))
+                                                           as))]
+                                              (some #(contains? (free-tvs %) v) args)))))
+                                (:cons (get @*tycons* n))))
+              (k-unify s (nth ps i) :star))))
+        ;; from here on every use is a copy
+        (swap! *k-own* (fn [o] (into {} (for [[n v] o] [n (assoc v :copy? true)]))))
+        ;; type synonyms' bodies
+        (doseq [[n [vs rhs]] @*syns* :when (and (vector? n) (= m (nmod n)))]
+          (when-not (k-closed rhs nil) (bad (str "the type synonym ‘" (occ n) "’"))))
+        ;; data instances' constructors
+        (doseq [[tn info] @*tycons* :when (and (vector? tn) (= m (nmod tn)) (str/starts-with? (str (occ tn)) "R:"))
+                c (:cons info) :let [ct (get @*genv* c)] :when (and ct (= :forall (first ct)))]
+          (let [s2 (atom {}) env (atom {})
+                args (loop [b (nth ct 3) as []]
+                       (if (and (= :tc (first b)) (= fun-tc (second b)))
+                         (recur (second (nth b 2)) (conj as (first (nth b 2))))
+                         as))]
+            (when-not (every? (fn [a] (when-let [k (k-type s2 env a)] (k-unify s2 k :star))) args)
+              (bad (str "the constructor ‘" (occ c) "’")))))
+        ;; every written signature: top-level, local, a method's and a default's, an expression's, a pattern synonym's
+        (doseq [x (tree-seq coll? seq [decls binds sigs]) :when (and (seq? x) (#{'TypeSig 'ClassOpSig 'ExprWithTySig 'PatSynSig} (first x)))]
+          (let [hs (case (first x)
+                     TypeSig (arg (arg x 3) 2)
+                     ExprWithTySig (arg (arg x 3) 2)
+                     ClassOpSig (when (true? (arg x 2)) (arg x 4))
+                     PatSynSig (arg x 3))]
+            (when (and hs (not (wildcard-context? hs)) (not-any? #(and (seq? %) (= 'HsWildCardTy (first %))) (tree-seq coll? seq hs)))
+              (when-let [t (sig hs)]
+                (when-not (k-closed t :star (k-sig-anns hs))
+                  (bad (if (= 'TypeSig (first x))
+                         (str "the type signature of ‘" (str/join ", " (map (comp occ nm) (arg x 2))) "’")
+                         "a type signature")))))))
+        ;; instance heads
+        (doseq [d decls :let [v (lval d)] :when (and (= 'InstD (con v)) (= 'ClsInstD (con (arg v 2))))]
+          (when-let [t (sig (arg (arg (arg v 2) 2) 2))]
+            (when-not (k-closed t :con) (bad "an instance head"))))
+        ;; a family instance's right side against the family's declared result kind
+        (let [results (into {} (for [x (tree-seq coll? seq decls) :when (and (seq? x) (= 'FamilyDecl (first x)))
+                                     :let [r (lval (arg x 7))] :when (= 'KindSig (con r))
+                                     :let [k (binding [*errors* nil] (try (hs-type {} (arg r 2)) (catch Throwable _ nil)))]
+                                     :when k]
+                                 [(nm (arg x 4)) (k-of-form k)]))]
+          (doseq [[f eqn] (some-> *own-fam-insts* deref) :when (and (not (:data eqn)) (results f))]
+            (when-not (k-closed (:rhs eqn) (results f)) (bad (str "an equation of ‘" (occ f) "’")))))))))
 
 ;; (haskell-wrong-2-1224: ambiguous signatures were taken: GHC.Tc.Validity's checkAmbiguity, its sure cases)
 
@@ -6229,6 +6388,16 @@
                      (nth t 1))
       #{})))
 
+(defn- may-fix?
+  "Might a constraint of class c fix a variable the type does not: an equality, a quantified or unknown one, a functional
+  dependency, or any of these among its superclasses"
+  [c seen]
+  (or (#{:cvar :qc} c)
+      (and (vector? c) (#{"~" "~~"} (str (occ c))))
+      (let [ci (get @*classes* c)]
+        (or (nil? ci) (boolean (seq (:fundeps ci)))
+            (and (not (seen c)) (boolean (some (fn [[d _]] (may-fix? d (conj seen c))) (:supers ci))))))))
+
 (defn- ambiguous-var
   "A quantified variable of the type that no use can fix, or nil; nil too where a functional dependency, an equality or
   a constraint of another form might fix it"
@@ -6237,7 +6406,8 @@
     (let [[_ names preds body] t
           fixed (determined-tvs body)
           pred-tvs (fn [[c ts]] (if (= :qc c) #{} (reduce into #{} (map free-tvs ts))))
-          fixing? (fn [[c _]] (or (#{:cvar :qc} c) (seq (:fundeps (get @*classes* c))) (nil? (get @*classes* c))))]
+          fixing? (fn [[c _]] (may-fix? c #{}))
+          body (deep-expand body)]
       (first (for [v names
                    :when (not (fixed v))
                    :when (or (some #(contains? (pred-tvs %) v) preds) (contains? (free-tvs body) v))
@@ -7808,7 +7978,9 @@
             ;; HF10-P5 (a): desugared as GHC's dsFImport does (ds-fimport); one it does not take stays the placeholder tostg drops
             ;; (queue 364: desugared as dsForeigns' does, the imports last to first (tcg_fords' order), each with its stub:
             ;; a capi import's wrapper number is the module's next; the bindings in source order)
-            _ (when-not (seq @*errors*) (check-kinds! tycl decls sigs) (check-ambiguity! m sigs) (check-assoc! tycl decls))
+            _ (when-not (seq @*errors*) (check-kinds! m tycl decls binds sigs saks
+                                                             ;; (the extensions in effect: a flag's -XHaskell2010 is no name in :exts)
+                                                             (let [on (:on (second tree))] (or (nil? on) (boolean (some #{"PolyKinds"} on))))) (when-not (some #{"AllowAmbiguousTypes"} (:on (second tree))) (check-ambiguity! m sigs)) (check-assoc! tycl decls))
             fis (vec (for [d decls :let [v (lval d)] :when (and (= 'ForD (con v)) (= 'ForeignImport (con (arg v 2))))
                            :let [fi (arg v 2) n (nm (arg fi 2))]]
                        [n (sig-type (arg fi 3)) (arg fi 4)]))
