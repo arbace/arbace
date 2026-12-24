@@ -1,4 +1,4 @@
-// b118 (rust-refuse-2-1223; rustc's output): a const fn's call and a constant of a value in a pattern, by evaluation (refused by name before)
+// b126 (rust-refuse-2-1223; rustc's output): a const fn's call and a constant of a value in a pattern, by evaluation (refused by name before)
 // expect: ready
 // expect: prints 1 2 0 1 0 2 1 0 2 3 1 0 1 0 1 2 0 1 2 0 
 #![no_std]

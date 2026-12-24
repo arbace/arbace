@@ -1,4 +1,4 @@
-// b122 (rust-refuse-2-1223; rustc's output): the tags' sizes and signs of enums with a negative discriminant, a `match` of two arms at -1, a niche in one
+// b130 (rust-refuse-2-1223; rustc's output): the tags' sizes and signs of enums with a negative discriminant, a `match` of two arms at -1, a niche in one
 // expect: ready
 // expect: prints 2 1 2 2 4 1 4 2 1 -10 200 -10 127 -10 255 -1290 1 -10 40000 -70 -2 -10 3 1 4 77 
 #![no_std]

@@ -1,4 +1,4 @@
-// b119 (rust-refuse-2-1223; rustc's output): `Self::C` and an alias's variant in a pattern, an expression and a length (refused by name before)
+// b127 (rust-refuse-2-1223; rustc's output): `Self::C` and an alias's variant in a pattern, an expression and a length (refused by name before)
 // expect: ready
 // expect: prints 1 2 2 
 #![no_std]

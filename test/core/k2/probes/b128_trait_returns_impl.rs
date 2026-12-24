@@ -1,4 +1,4 @@
-// b120 (rust-refuse-2-1223; rustc's output): a trait's methods that return `impl N`, by the impl and by the default body
+// b128 (rust-refuse-2-1223; rustc's output): a trait's methods that return `impl N`, by the impl and by the default body
 // expect: ready
 // expect: prints 14000 1 21004 9000 6000 1 206 545 206 6 9 
 #![no_std]

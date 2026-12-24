@@ -1,4 +1,4 @@
-// b121 (rust-refuse-2-1223; rustc's output): an enum with a negative discriminant: its tag signed (`K::R => ` was the other arm)
+// b129 (rust-refuse-2-1223; rustc's output): an enum with a negative discriminant: its tag signed (`K::R => ` was the other arm)
 // expect: ready
 // expect: prints 1 1 1 1 -3 0 0 0 0 
 #![no_std]
