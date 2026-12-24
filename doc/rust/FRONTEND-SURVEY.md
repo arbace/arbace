@@ -9572,10 +9572,38 @@ vocabulary (doc/core/SPEC.md, G1), as s14 and b66 have it; nothing in it is the 
 
 Left: a parameter where its own associated type is wanted (`fn f<A: T>(a: A) -> A::O { a }`) is accepted. Refused, but in other words than
 rustc's: an index of a wrong type (E0277, ours "an overloaded index without its autoref"), an array pattern of another length (E0527, ours
-E0005), a closure of another argument for an `impl Fn` (E0631, ours E0277). Refused though right: a function item cast to an integer (`f
+E0005). Refused though right: a function item cast to an integer (`f
 as usize`), not built. A binding after `..` in a tuple's pattern has the type of an earlier field; rust-takes-1224 has the cure. A clause
 the solver has not decided in 20000 steps still counts as one that may hold. Right programs that unsize a struct by its tail or an
 `Rc<RefCell<..>>` were built with a wrong type before; the types check refuses them (E0308) until rust-front-diff-4-1224 builds them.
 
 DECISION (not ruled): the evaluator of const fns works over HIR, apart from the MIR interpreter, and has no value where it is not sure.
 Alternatives: build the function's MIR and interpret it (rustc's way; the lengths are asked for before any body is built), or go on refusing.
+
+### As built: coercions and closures whose clauses were not asked (rust-silent-3-1224)
+
+What the reader of rust-silent-2-1224 found left, and the neighbours of each in its rule. The programs are in
+test/rust/front/dup/silent.rs (`silent3-*`: 122 that rustc refuses, 4 files of right ones), the probes b180 to b186 and t42 to t45.
+
+- **An unsizing did not compare the elements**: `let y: &[u8] = x;` with `x: &[i32; 2]` was taken, and read other bytes. coerce! noted
+  the adjustment before it knew whether the types are one, and the types check then saw the type wanted. Behind a Box, an Rc, a Pin, a
+  raw pointer, in a struct's tail and in a cast alike. With it: a `&` as a `&mut` slice or object, `dyn Iterator<Item = i32>` as one of
+  u8, an object's associated types and auto traits (`dyn As<O = i32>`, `dyn Fn() + Send`). Faults rf-unsize-elements, rf-unsize-mut,
+  rf-object-projection, rf-object-autos.
+- **A function of another number of arguments met any Fn bound** where it was no call's own argument: `fn f() -> impl Fn(i32) -> i32 { || 1 }`,
+  `Box<dyn Fn(i32) -> i32>`. E0593 by the number, E0631 by a type. Fault rf-fn-count.
+- **A function pointer's ABI and safety were left out**: an `extern "C" fn` or an `unsafe fn` as a `fn`, by a value, a cast and a Fn
+  bound. A safe pointer as an unsafe one is a coercion of its own, `UnsafeFnPointer`, which was not built. Fault rf-fn-quals.
+- **A closure met every bound but its signature's**: Copy, Clone, Send, Sync, and Fn of one that writes or moves out, as typeck does not
+  know the captures. The clauses that name a closure are kept and judged when the captures are known, field by field (build's
+  root-analysis): `cp(move || s.n)` of a struct with a String stays right. E0525 by the kind. Fault rf-closure-needs.
+- **A trait's `-> impl Display` answered by a method that gives another type**, `fn o() -> P { P }`: the type asked for the trait's
+  bounds. Fault rf-output-any.
+- **A labeled block that ends without a value** whose breaks give one, E0308. Fault rf-block-end.
+- Refused though right, on main too: a closure called once that is not `move` and writes through a `&mut` it borrows,
+  `thread::scope(|s| { s.spawn(|| v.push(1)); })` (E0596): a closure's environment is a mutable local.
+- An `async` or `gen` block is refused by that name ("an expression Gen" before).
+
+Left: `'static` asked of a closure's captures (E0597, E0373) is not judged. A clause that fails within a blanket impl is told by its own
+bound: `|| 1` for an `impl Cb`, `impl<F: Fn(i32) -> i32> Cb for F`, is E0277 here, E0593 in rustc. A function item cast to an integer or
+to a raw pointer (`f as usize`, `f as *const ()`) is not built, refused by name.

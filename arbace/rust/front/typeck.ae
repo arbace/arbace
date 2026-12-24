@@ -120,6 +120,17 @@
 
 (declare normalize)
 
+(defn fn-quals
+  "rust-silent-3-1224: what a function pointer's type or a function's signature S says beside its inputs and output: [unsafe? ABI variadic?],
+  the ABI nil for Rust's"
+  [s]
+  [(= :unsafe (:safety s)) (let [a (some-> (:abi s) str)] (when-not (contains? #{nil "" "Rust"} a) a)) (boolean (or (:variadic s) (:c-variadic s)))])
+
+(defn- fn-reifies?
+  "Whether a function of FROM's [unsafe? ABI variadic?] is a pointer of TO's: the ABI is one, a safe function an unsafe pointer too"
+  [[fu fa fv] [tu ta tv]]
+  (or (= *fault* "rf-fn-quals") (and (= fa ta) (= fv tv) (or tu (not fu)))))
+
 (defn unify
   "Equate two types (regions ignored): true when they unify, binding variables; a projection normalized first"
   [a b]
@@ -154,6 +165,9 @@
                       (not (and na nb (not= na nb))))
                     (do (unify (nth a 2) (nth b 2)) true))
         :tuple (unify-all (second a) (second b))
+        ;; (rust-silent-3-1224: `let g: fn(_) -> i32 = p;`)
+        :fnptr (let [x (second a) y (second b)]
+                 (and (map? x) (map? y) (= (fn-quals x) (fn-quals y)) (unify-all (:inputs x) (:inputs y)) (unify (:output x) (:output y))))
         :fndef (and (= (second a) (second b)) (unify-all (nth a 2) (nth b 2)))
         :proj (and (= (second a) (second b)) (unify-all (nth a 2) (nth b 2)))
         ;; a trait object: its principal's and projections' arguments, its auto traits; its region ignored
@@ -1216,6 +1230,13 @@
 ;; queue 600e (600e-85): a closure's builtin Copy (builtin_copy_clone_conditions: every upvar Copy) decided by the caller, a function
 ;; of the closure type (build's copy?, which knows a closure's upvars); nil: Copy holds, as typeck assumes of an accepted program
 (def ^:dynamic *closure-copy* nil)
+(def ^:dynamic *closure-caps* "rust-silent-3-1224: a closure's type to its {:kind :tys}, its captures' types, nil when not known (closure-needs-met!)" nil)
+
+(defn- closure-called-as?
+  "Whether the closure's type T has the Fn trait TR by its kind, where that is known"
+  [t tr]
+  (let [k (when *closure-caps* (:kind (*closure-caps* t))) n {:fn 0 :fn-mut 1 :fn-once 2}]
+    (or (nil? k) (<= (long (n k 0)) (long (get {"core::ops::function::Fn" 0 "core::ops::function::FnMut" 1} tr 2))))))
 
 (declare variants-any all-fields-of-variant)
 (defn- freeze?
@@ -1382,7 +1403,7 @@
                               :tuple (second t)
                               (:array :slice) [(second t)]
                               (:ref :ptr) [(last t)]
-                              :closure (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t))
+                              :closure (or (when *closure-caps* (:tys (*closure-caps* t))) (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t)))
                               [])]
                   ;; (queue 600k: an error of the fields' lookup assumed, as before; a StackOverflowError no longer: the cycle that
                   ;; made it is a goal on the path now)
@@ -1447,14 +1468,20 @@
       (and (coroutine-sig self) (fn-traits tr)) false
       (and (#{:closure :fndef :fnptr} (first self)) (fn-traits tr))
       (let [sig (case (first self) :closure (closure-sig self) :fndef (sig-of self) :fnptr (erase (second self)))
-            tup (some-> (second args) shallow)]
-        (if (and (= :tuple (first tup)) (= (count (second tup)) (count (:inputs sig))))
-          (unify-all (vec (:inputs sig)) (vec (second tup)))
-          true))
+            tup (some-> (second args) shallow)
+            quals (case (first self) :closure nil :fndef (fn-quals (c/fndef-sig (second self))) :fnptr (fn-quals (second self)))]
+        ;; (rust-silent-3-1224: only a safe function of Rust's ABI has them; another number of arguments was taken)
+        (cond (and quals (not= quals [false nil false]) (not= *fault* "rf-fn-any")) false
+              (and (= :closure (first self)) (not (closure-called-as? self tr))) false
+              (not= :tuple (first tup)) true
+              (= (count (second tup)) (count (:inputs sig))) (unify-all (vec (:inputs sig)) (vec (second tup)))
+              :else (= *fault* "rf-fn-count")))
       (and (#{:closure :fndef :fnptr} (first self)) (nil? (coroutine-sig self)) (#{"core::clone::Clone" "core::marker::Copy"} tr))
       ;; (queue 600e, 600e-85: a closure's Copy by its upvars where the caller knows them, *closure-copy*: MaybeDangling<C>'s derived
       ;; `impl<P: Copy> Copy` at a closure C owning a Sender is no Copy, so spawn_unchecked's {closure#1} glue drops that field)
-      (if (and *closure-copy* (= :closure (first self)) (= "core::marker::Copy" tr)) (boolean (*closure-copy* self)) true)
+      (cond (and *closure-copy* (= :closure (first self)) (= "core::marker::Copy" tr)) (boolean (*closure-copy* self))
+            (and *closure-caps* (= :closure (first self))) (every? #(holds? [tr [%]]) (:tys (*closure-caps* self)))
+            :else true)
       ;; RF13e: the builtin Copy and Clone of tuples and arrays (builtin_copy_clone_conditions: their elements'), `()`
       ;; among them (`Result<(), fmt::Error>: Copy`)
       (and (#{:tuple :array} (first self)) (#{"core::clone::Clone" "core::marker::Copy"} (or (c/ext-of-local tr) tr)))
@@ -1894,6 +1921,69 @@
       (while (seq @todo) (let [[t v] (first @todo)] (swap! todo (comp vec rest)) (bounds! t v))))
     (let [proj? #(= :proj (first %))] (into (filterv proj? @out) (remove proj? @out)))))
 
+(defn output-unmet
+  "rust-silent-3-1224: of a trait's method's output WANT, at the impl's arguments, each `impl Trait` in it against what the impl's method's
+  output HAVE has at its place: the words of the first bound that surely fails, or nil. Within with-solver"
+  [want have]
+  (let [pairs (fn pairs [w h]
+                (cond (not (vector? w)) nil
+                      (= :opaque (first w)) (when (vector? h) [[w h]])
+                      (and (vector? h) (= (count w) (count h))) (mapcat pairs w h)))]
+    (binding [*call-scope* {} *needs* nil]
+      (some (fn [[w h]]
+              (let [u (atom nil)]
+                (when-not (or (= *fault* "rf-output-any") (clauses-may-hold? (opaque-needs {:opaque w :hidden h}) u))
+                  (let [c @u ty #(print-fact-ty (erase-all %))]
+                    (if (= :proj (first c))
+                      ["E0271" (str "type mismatch: `" (ty [:proj (second c) (nth c 2)]) "` is not `" (ty (nth c 3)) "`")]
+                      ["E0277" (str "the bound `" (ty (first (second c))) ": " (trait-name (first c)) "` is not satisfied")])))))
+            (pairs want have)))))
+
+(def ^:dynamic *closure-needs* "rust-silent-3-1224: the clauses that name a closure, [CLAUSES WHO] each, kept for closure-needs-met!; an atom" nil)
+
+(defn- clauses-met!
+  "The clauses CS, impl-clauses', of WHO: the one that surely fails refused, E0277, E0271, or a function's or closure's own code"
+  [cs who]
+  (let [u (atom nil)]
+    (when (and *closure-needs* (nil? *closure-caps*))
+      (let [cs (mapv #(if (= :proj (first %)) (let [[_ ad as term] %] [:proj ad (deep (vec as)) (deep term)]) (deep %)) cs)]   ; (a clause is no type)
+        (when (any-part? #{:closure} cs) (swap! *closure-needs* conj [cs who]))))
+    (when-not (clauses-may-hold? cs u)
+      (let [c @u ty #(print-fact-ty (erase-all %))
+            ;; (a function or closure of other parameters than its Fn bound's: E0593 by their number, E0631 by a type; a closure that is
+            ;; called in fewer ways: E0525)
+            self (when-not (= :proj (first c)) (shallow (first (second c)))) tup (when self (some-> (second (second c)) shallow))
+            sig (when (and self (fn-traits (first c)) (= :tuple (first tup)))
+                  (case (first self) :closure (closure-sig self) :fndef (sig-of self) :fnptr (second self) nil))
+            plain? (or (not (#{:fndef :fnptr} (first self))) (= [false nil false] (fn-quals (if (= :fndef (first self)) (c/fndef-sig (second self)) (second self)))))]
+        (refuse-call! (cond
+                        (= :proj (first c))
+                        (str "E0271: type mismatch: `" (ty [:proj (second c) (nth c 2)]) "` is not `" (ty (nth c 3)) "`, " who)
+                        (and sig plain? (not= (count (:inputs sig)) (count (second tup))))
+                        (str "E0593: `" (ty self) "` takes " (count (:inputs sig)) " arguments and " (count (second tup)) " are expected, " who)
+                        (and sig (= :closure (first self)) (not (closure-called-as? self (first c))))
+                        (str "E0525: `" (ty self) "` does not implement `" (trait-name (first c)) "`, " who)
+                        (and sig plain?)
+                        (str "E0631: type mismatch in the arguments of `" (ty self) "`, " who)
+                        :else
+                        (str "E0277: the bound `" (ty (first (second c))) ": " (trait-name (first c)) "` is not satisfied, " who)))))))
+
+(defn closure-needs-met!
+  "rust-silent-3-1224: a body's clauses that name a closure (body-results' :closure-needs), judged with its closures' captures, CAPS of a
+  closure's type {:kind :tys}: Copy, Clone and the auto traits by the captured types, Fn and FnMut by its kind; typeck itself took them to
+  hold, the captures not known there: `cp(move || s.len())` of a String. Within with-solver"
+  [needs caps]
+  (when-not (= *fault* "rf-closure-needs")
+    (doseq [[cs who] needs]
+      ;; (the variables left in them are of another table)
+      (let [vs (atom {})
+            own (fn own [t] (cond (tvar? t) (or (get @vs t) (let [v (fresh (second t))] (swap! vs assoc t v) v))
+                                  (map? t) (into {} (map (fn [[k v]] [k (own v)]) t))
+                                  (vector? t) (mapv own t)
+                                  (seq? t) (apply list (map own t))
+                                  :else t))]
+        (binding [*call-scope* {} *closure-caps* caps] (clauses-met! (mapv own cs) who))))))
+
 (defn- unmet-bounds!
   "rust-refuse-2-1223, select_all_obligations_or_error's: E0277, E0271, the first function used, or value made a trait object, whose clauses
   surely fail at the body's end; in the order of the body's expressions; and an unstable library's function used, E0658"
@@ -1901,14 +1991,7 @@
   (when (and *refuse-calls* *extra*)
     (binding [*call-scope* {}]
       (let [;; the expressions of the program's own text, no macro's expansion (which may name what is unstable)
-            written (set (for [{:keys [hir-id span]} @*facts* :when (and hir-id (vector? span) (not (and c/*expansion-span?* (c/*expansion-span?* span))))] hir-id))
-            no! (fn [cs who]
-                  (let [u (atom nil)]
-                    (when-not (clauses-may-hold? cs u)
-                      (let [c @u ty #(print-fact-ty (erase-all %))]
-                        (refuse-call! (if (= :proj (first c))
-                                        (str "E0271: type mismatch: `" (ty [:proj (second c) (nth c 2)]) "` is not `" (ty (nth c 3)) "`, " who)
-                                        (str "E0277: the bound `" (ty (first (second c))) ": " (trait-name (first c)) "` is not satisfied, " who)))))))]
+            written (set (for [{:keys [hir-id span]} @*facts* :when (and hir-id (vector? span) (not (and c/*expansion-span?* (c/*expansion-span?* span))))] hir-id))]
         (doseq [[id x] (sort-by (comp vec #(filter number? %) key) @*extra*)
                 [d args] [(:callee x) (let [t (:ty x)] (when (and (vector? t) (= :fndef (first t))) (rest t)))] :when d]
           ;; (its `#[unstable]`, a probe's of a method or a path found with no stable one: E0658)
@@ -1916,9 +1999,9 @@
             (when (and (string? f) (not (feature-on? f)) (contains? written id))
               (refuse-call! (str "E0658: use of unstable library feature `" f "` (`" d "`)"))))
           (refuse-async! d "a use of")
-          (no! (callee-clauses d args) (str "required by `" (if (number? d) (binding [c/*in-value* true] (c/print-def-path d [])) d) "`")))
+          (clauses-met! (callee-clauses d args) (str "required by `" (if (number? d) (binding [c/*in-value* true] (c/print-def-path d [])) d) "`")))
         (doseq [c @*needs*]
-          (if (map? c) (no! (opaque-needs c) "required by the function's `impl Trait`") (no! [c] "required for a trait object")))))))
+          (if (map? c) (clauses-met! (opaque-needs c) "required by the function's `impl Trait`") (clauses-met! [c] "required for a trait object")))))))
 
 (defn- object-clauses
   "A trait object's principal and its supertraits with their arguments, [TRAIT ARGS] each, Self the object U"
@@ -2216,7 +2299,11 @@
              ;; (queue 600l, the host's review batch A5: the same principal's arguments unified, as the upcast relates the two
              ;; principals: a target `dyn Bar<_>` of a `dyn Bar<u32>` is `dyn Bar<u32>`; it was left open, compared by def)
              (and (= pa pb) (let [sn (snapshot)]
-                              (or (unify-all (vec (second (:principal (second a)))) (vec (second (:principal (second b)))))
+                              (or (and (unify-all (vec (second (:principal (second a)))) (vec (second (:principal (second b)))))
+                                       ;; (rust-silent-3-1224: `Box<dyn Iterator<Item = i32>>` is none of u8)
+                                       (or (= *fault* "rf-object-projection")
+                                           (let [ts (into {} (for [[ad _ t] (:projections (second a))] [ad t]))]
+                                             (every? (fn [[ad _ t]] (or (not (contains? ts ad)) (unify (get ts ad) t))) (:projections (second b))))))
                                   (do (rollback! sn) false))))
              (and pa (not= pa pb) (upcast-principal! (:principal (second a)) (:principal (second b))))))))
 
@@ -2243,10 +2330,12 @@
         er (fn er [x] (cond (c/region? x) [:re-erased] (map? x) (into {} (for [[k v] x] [k (er v)])) (vector? x) (mapv er x) :else x))]
     (when (and *obligations* (vector? b) (= :dyn (first b)) (vector? a) (not= :dyn (first a)) (not (open-ty? a)))
       (let [{:keys [principal projections]} (second b)]
+        (when (and *needs* (not= *fault* "rf-object-autos")) (doseq [tr (:autos (second b))] (swap! *needs* conj [tr [a]])))   ; (`dyn Fn() + Send`)
         (when principal
           (when *needs* (swap! *needs* conj [(first principal) (into [a] (er (vec (second principal))))]))
           (swap! *obligations* conj [:trait [(first principal) (into [a] (er (vec (second principal))))]]))
         (doseq [[ad pas term] projections]
+          (when (and *needs* (not= *fault* "rf-object-projection")) (swap! *needs* conj [:proj ad (into [a] (er (vec pas))) (er term)]))
           (swap! *obligations* conj [:proj ad (into [a] (er (vec pas))) (er term)]))))))
 
 ;; rust-front-diff-4-1224: CoerceUnsized and Unsize as their impls have them (core/src/ops/unsize.rs, pin.rs, cell.rs, ptr/, alloc's boxed.rs,
@@ -2294,7 +2383,9 @@
     (and (vector? a) (vector? b)
          (case (first b)
            :dyn (and (not (open-ty? a)) (or (not= :dyn (first a)) (boolean (dyn-upcast? a b))))
-           :slice (= :array (first a))
+           ;; (rust-silent-3-1224: of elements that are one type: `&[i32; 2]` as `&[u8]` was taken)
+           :slice (and (= :array (first a))
+                       (or (= *fault* "rf-unsize-elements") (let [sn (snapshot) ok (unify (second a) (second b))] (rollback! sn) (boolean ok))))
            :adt (if-let [[x y] (tail-types a b)] (and (unsizes? x y) (let [sn (snapshot) ok (same-but-unsized! a b)] (rollback! sn) ok)) false)
            false))))
 
@@ -2360,15 +2451,23 @@
       ;; a function item (a non-capturing closure) to a function pointer: ReifyFnPointer (ClosureFnPointer)
       (and (#{:fndef :closure} (first f)) (= :fnptr (first t)))
       (let [sig (if (= :fndef (first f)) (sig-of f) (nth f 2))
-            ok (and (unify-all (:inputs sig) (:inputs (second t))) (unify (:output sig) (:output (second t))))]
+            ok (and (fn-reifies? (if (= :fndef (first f)) (fn-quals (c/fndef-sig (second f))) [false nil false]) (fn-quals (second t)))
+                    (unify-all (:inputs sig) (:inputs (second t))) (unify (:output sig) (:output (second t))))]
         (when ok (adjust! e [["Pointer" to]]))
         ok)
-      (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3)))))
+      ;; (rust-silent-3-1224: a safe function pointer as an unsafe one, coerce_from_safe_fn)
+      (and (= :fnptr (first f)) (= :fnptr (first t)) (not= (fn-quals (second f)) (fn-quals (second t))))
+      (let [ok (and (fn-reifies? (fn-quals (second f)) (fn-quals (second t)))
+                    (unify-all (:inputs (second f)) (:inputs (second t))) (unify (:output (second f)) (:output (second t))))]
+        (when ok (adjust! e [["Pointer" to]]))
+        ok)
+      (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2)) (= *fault* "rf-unsize-mut"))
+           (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3)))) (unsizes? (nth f 3) (nth t 3)))
       (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
           (unify (second (shallow (nth f 3))) (second (shallow (nth t 3)))))
       ;; &T to &dyn Trait (Unsize): a reborrow, then Pointer(Unsize)
       ;; (a trait object to one of its principal or none: the builtin upcast, a region change at least)
-      (and (= :ref (first f)) (= :ref (first t)) (= :dyn (first (shallow (nth t 3))))
+      (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2)) (= *fault* "rf-unsize-mut")) (= :dyn (first (shallow (nth t 3))))
            (or (not= :dyn (first (shallow (nth f 3)))) (dyn-upcast? (shallow (nth f 3)) (shallow (nth t 3)))))
       (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
           (unsize-obligations! (nth f 3) (nth t 3))   ; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
@@ -2397,7 +2496,7 @@
       true
       ;; RF13d: *const [T; N] to *const [T] (coerce_unsized of raw pointers): Pointer(Unsize)
       (and (= :ptr (first f)) (= :ptr (first t)) (or (second f) (not (second t)))
-           (= :array (first (shallow (nth f 2)))) (= :slice (first (shallow (nth t 2)))))
+           (= :array (first (shallow (nth f 2)))) (= :slice (first (shallow (nth t 2)))) (unsizes? (nth f 2) (nth t 2)))
       (do (adjust! e [["Pointer" to]])
           (unify (second (shallow (nth f 2))) (second (shallow (nth t 2)))))
       ;; queue 600e (threads' census): *mut T (*const T) to *mut dyn Trait (*const dyn Trait), coerce_unsized of raw pointers
@@ -4740,6 +4839,7 @@
                 ;; (of [T; N] to [T] and of a struct by its tail too, alloc's box_assume_init_into_vec_unsafe, `b.assume_init() as Box<[T]>`)
                 (and (= :adt (first f)) (= :adt (first t)) (some? (unsized-pair f t)))
                 (and (#{:fndef :closure} (first f)) (= :fnptr (first t)))
+                (and (= :fnptr (first f)) (= :fnptr (first t)))   ; (rust-silent-3-1224: `p as unsafe fn(i32)`)
                 ;; RF13b: *mut T to *const T (coerce_raw_ptr: `self as _` to *const T)
                 (and (= :ptr (first f)) (= :ptr (first t)) (second f) (not (second t)))
                 ;; queue 600l (the host's review batch A): a raw pointer to a raw pointer to a trait object of any mutability
@@ -4902,9 +5002,9 @@
   "RF10: one typeck root's results for THIR and MIR building (within collect/with-crate): {hir-id {:ty :adj :callee
   :pat-adj :mode}}, types resolved and regions erased"
   [d]
-  (binding [*extra* (atom {}) *scope-traits* (or *scope-traits* (std-traits-in-scope))]
+  (binding [*extra* (atom {}) *closure-needs* (atom []) *scope-traits* (or *scope-traits* (std-traits-in-scope))]
     (if (= "Variant" (:kind d)) (check-discriminant d) (check-body d))
-    @*extra*))
+    (with-meta @*extra* {:closure-needs @*closure-needs*})))
 
 (defn check-crate
   "RF9: every typeck root's facts (within collect/with-crate)"
