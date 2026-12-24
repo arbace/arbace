@@ -378,6 +378,15 @@ fn ow(k: u8) -> impl std::fmt::Debug { k } fn o1() { println!("{:?} {:?}", ow(1)
 macro_rules! t4 { ($f:ident, $v:expr) => { fn $f() { fn h() -> i32 { $v } let z = $v; println!("{z} {}", h()); } } } t4!(j1, 3); t4!(j2, 4);
 fn e2() { let k = 2; println!("{:?} {}", [1, 2].map(|x| x + k), { fn f() -> i32 { 1 } struct S(i32); f() + S(k).0 }); println!("{}", { fn f() -> u8 { 1 } struct S(u8); f() + S(2).0 }); }
 struct Rv<'a, I: Iterator>(I, std::marker::PhantomData<&'a ()>); fn e1() { println!("{:?}", Rv([1u8].iter(), std::marker::PhantomData).0.next()); }
+// a macro whose own body writes the path, in two blocks with an item of that name each
+macro_rules! mf { () => { println!("{}", f()) } } macro_rules! mg { ($e:expr) => { println!("{} {}", $e, g()) } } macro_rules! mc { () => { println!("{} {}", A::C, A::n(1)) } }
+macro_rules! ms { () => { println!("{:?} {}", A { v: 1 }, Vec::<A>::new().len() + std::mem::size_of::<A>()) } }
+fn m1() { { fn f() -> i32 { 1 } mf!(); } { fn f() -> u8 { 2 } mf!(); } } fn m2() { { fn g() -> i32 { 1 } mg!(g()); } { fn g() -> u8 { 2 } mg!(g()); } } fn m3() { let f = || 1u16; { fn f() -> i64 { 6 } mf!(); println!("{}", f()); } println!("{}", f()); }
+fn m4() { { struct A(u8); impl A { const C: u8 = 1; fn n(k: u8) -> u8 { k } } mc!(); } { struct A(i32); impl A { const C: i32 = 2; fn n(k: i32) -> i32 { k } } mc!(); } }
+fn m5() { { #[derive(Debug)] struct A { v: u8 } ms!(); } { #[derive(Debug)] struct A { v: i32 } ms!(); } }
+struct Hd<T>(T, u8); enum En<T> { A { t: T }, B } fn im() -> impl std::fmt::Debug + Clone { (1, "a") } fn o2() { let h = Hd(im(), 1); let e = En::A { t: im() }; let s = Some(im()); println!("{:?}", s.clone()); }
+trait Tr { fn t(&self) -> i32; } impl Tr for i32 { fn t(&self) -> i32 { *self } } struct W<A, T: ?Sized> { a: A, t: T }
+fn w1(p: *mut W<u8, [i32; 2]>) -> *const W<u8, [i32]> { p } fn w2(p: *mut W<u8, i32>) -> *const W<u8, dyn Tr> { p } fn w3(p: *mut W<u8, dyn Tr>) -> *const W<u8, dyn Tr> { p } fn w4(p: *mut W<u8, i32>) -> *const W<u8, i32> { p }
 }
 
 // rust-silent-1224: what the front did not know, or knew wrong, and went on with a default
