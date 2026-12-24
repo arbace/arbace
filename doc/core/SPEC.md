@@ -36357,14 +36357,19 @@ are read at every level of an array, so `for (int x : b.v)` of a `const B &b` co
 field", and so is the temporary of a class not copied trivially (a copy or move constructor of its own, a virtual function or
 base; its destructor no matter, as g++ asks whether the copy is trivial: packed-copy-trivial?), in the code generator too, whose
 copy had been silent and double (main's f-p4.cpp and f-p7.cpp). An implicit member copying such a field, analyzed whether or not
-it is called, is refused where it is wanted (want-fn!), and taken when it never is. A class whose copy constructor is deleted
-and whose move constructor is trivial is copied by its bytes. The same rule covers `static_cast` to a reference (its temporary
-extended as a declaration's, in constant evaluation too), with one exception that g++ and clang++ share: a class's field cast to
-a reference to its own class, or to an rvalue reference to its base, is the field itself (`const Q &r = static_cast<const Q
-&>(s.q);` binds it), while a cast to an lvalue reference to its base binds as a declaration does. A C-style cast of a class takes
-static_cast's rule (g++'s `(const Q &)s.d` a temporary, `(Q &)s.d` refused); `reinterpret_cast`, and a C-style cast of a
-scalar, take the field, as g++ does. A `?:` operand converted to its own class more qualified is bound directly (`y ?
-static_cast<const M &>(a.m) : a.m`, both compilers), while two packed lvalues of one type make a packed one. It also covers the
+it is called, is refused where it is wanted (want-fn!), and taken when it never is; as g++ makes it, a move moves the member
+through a cast, `move(src.m)`, no packed field, and an array member is copied or moved element by element through pointers, so
+both bind it directly (implicit-src-field: a99929's w03, w04, w09c, w11b, w33, c08, c09 and c10; silent/packed-ref-move and
+-array-copy). A class whose copy constructor is deleted and whose move constructor is trivial is copied by its bytes. The same
+rule covers `static_cast` to a reference (its temporary extended as a declaration's, in constant evaluation too), with one
+exception that g++ and clang++ share: a class's field cast to a reference to its own class, or to an rvalue reference to its
+base, is the field itself (`const Q &r = static_cast<const Q &>(s.q);` binds it), while a cast to an lvalue reference to its base
+binds as a declaration does. A C-style cast of a class takes static_cast's rule (g++'s `(const Q &)s.d` a temporary, `(Q &)s.d`
+refused); `reinterpret_cast` takes the field, as g++ does, and so does a C-style cast of a scalar to a reference to its own
+type; to another scalar type, `(const unsigned &)s.d.i`, g++ makes a temporary of the converted value, where ours still binds
+the field (a99929's c05.cpp, its cure on cpp-implicit-copies-1224). A `?:` operand converted to its own class more qualified is
+bound directly (`y ? static_cast<const M &>(a.m) : a.m`, both compilers), while two packed lvalues of one type make a packed
+one. It also covers the
 range-based for's `auto &&__range`, a by-reference init-capture, and the parameter of `std::move`, `forward`, `as_const` and
 `addressof`, which the code generator folds. A temporary's member bound through a cast, `const int &r = static_cast<const L
 &>(L(x)).v;`, extends the temporary, as [class.temporary]/6 and clang++ 23 have it; g++ 15.2 destroys it at the

@@ -23717,6 +23717,16 @@
                     (if (abi/arr? (abi/unq (:ty d))) (array-assigns ctx d s) [(full (assign-node ctx d s))])))
           (range (:n (abi/unq (:ty dst))))))
 
+(defn- implicit-src-field
+  "The source's member `fl` that an implicit or defaulted copy or move constructor or assignment of class `cls` copies or moves
+  from (`src`, the parameter's object). cpp-packed-ref-1224: a packed field's as g++ 15.2 makes it (cp/method.cc's
+  do_build_copy_constructor and do_build_copy_assign): a move's member is `move(src.m)`, a cast's xvalue and no packed field, so
+  NT&& binds it directly (`A b = mv(a);` of a `packed, aligned(4) NT n` with NT(NT &&) of its own: a99929's w03.cpp, 17); an array
+  member is copied or moved element by element through pointers (build_vec_init), each element bound directly (`R b = a;` of a
+  `packed, aligned(4) CO n[2]`: w04.cpp, 3); a copy of a member that is no array stays the packed field's (packed-bind)."
+  [src cls fl]
+  (cond-> (field-node src cls (:i fl)) (or (= :xv (:cat src)) (abi/arr? (:ty fl))) (assoc :packed-cast true)))
+
 (defn- analyze-implicit*!
   "An implicit (or defaulted) special member's definition: params and, for a default constructor, the members'
   initializers."
@@ -23888,9 +23898,9 @@
                                                              (if (abi/arr? t)
                                                                  (let [ec (array-elem-class t)]
                                                                    (if (and ec (not (checking?)) (not (and (trivial-copy? ec) (move-trivial? ec))))
-                                                                     (array-copy-init ctx t (field-node src cls (:i fl)) :direct)
-                                                                     {:i :copy-bytes :e (field-node src cls (:i fl))}))
-                                                                 (init-for t [(field-node src cls (:i fl))] ctx :direct)))}))})))))
+                                                                     (array-copy-init ctx t (implicit-src-field src cls fl) :direct)
+                                                                     {:i :copy-bytes :e (implicit-src-field src cls fl)}))
+                                                                 (init-for t [(implicit-src-field src cls fl)] ctx :direct)))}))})))))
     (when (and (= :method (:kind f)) (= "=" (:op f)))
       ;; (a defaulted move assignment's source an xvalue in the code generator's mode too, its members moved:
       ;; explicit-obj-default2.C, cpp-s3)
@@ -23901,7 +23911,7 @@
           (upd-fn! fid assoc :tassign
                    (vec (concat (for [b (:bases c)] (full (assign-node ctx (subobject-lv me (:cls b)) (subobject-lv src (:cls b)))))
                                 (mapcat (fn [fl]
-                                          (let [d (field-node me cls (:i fl)) s (field-node src cls (:i fl)) ec (when (abi/arr? (:ty fl)) (array-elem-class (:ty fl)))]
+                                          (let [d (field-node me cls (:i fl)) s (implicit-src-field src cls fl) ec (when (abi/arr? (:ty fl)) (array-elem-class (:ty fl)))]
                                             (cond (and ec (not (checking?)) (not (trivial-assign? ec))) (array-assigns ctx d s)
                                                   (abi/arr? (:ty fl)) [{:s :copy-bytes :dst d :src s}]
                                                   :else [(full (assign-node ctx d s))])))
