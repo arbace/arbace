@@ -26986,10 +26986,10 @@ c2j's run as a refusal, and hid the emitter's throw below.
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 43, by the JVM's 43 recorded rows (`--record`), 11 of them written by hand from what was found, 32 of the generator's small
-ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and twelve mutants of the roads
+**The kept programs**: 60, by the JVM's 60 recorded rows (`--record`), 12 of them written by hand from what was found, 32 of the generator's small
+ones and 16 of the second's (§33.16), none of them refused on any road (there a refusal is a fault); then the judge's controls, seven on each road (an eighth on eval and on core, by k10 and k8) and the seeding's, and twelve mutants of the roads
 (`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line, k8 one on the core's; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
+road, each held there to its whole line, k8 one on the core's, k10 one on the evaluator's; the other 55 are equal. Two processes one after the other, 2 min 26 s on the
 loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
@@ -27032,6 +27032,38 @@ moves (doc/JOURNAL.md, 2026-12-22 19:50 UTC, the Character; the conversion under
 
 **DECISION CLJE-20 (as recommended, 2026-12-23): the kept programs' place in the gate.** (a) **A step of its own**, `core-clojure-diff`, because the core road reads
 the core's tables (`:core-tables`), which core-clojure-emit does not declare. (b) At the end of core-clojure-emit, its inputs extended.
+
+### 33.16 A second set of random programs, and what the first one's counts are worth (clj-diff-2-1224)
+
+**Round 1's seeds were one stream.** Its generator's first state was the seed times splitmix64's step, so seed S+1 drew seed S's numbers one place on:
+hundreds of seeds were largely one program moved along. The first state is mixed now (`cdiff.gen/seed!`), `seeds-apart?` holds the seeds of a run apart,
+and the old seeding is its control. **A seed number of §33.15 (666, 1 to 700) gives another program now**; the kept programs are files and are as they
+were. What round 1 found stands; how many programs it was equal on says little. §56.1 has the other generators, read for the same fault.
+
+**A program that does not load is not equal.** One that failed to load alike on the JVM and on a road was counted equal. It is *unloaded* now, by name in
+the count; more than one in ten unloaded fails the run, with a control. Two of the new families had not loaded at all, and were 40 of 40 equal.
+
+**The second set** (`cdiff.gen2`; `--more LO HI`, `--family F`): sixteen families, each a list of templates filled by the first generator's
+expressions, a program two to four of them. protocols, records, deftypes (mutable fields), multimethods (hierarchies, prefers), transients, lazies (chunk
+borders, effects traced), transducers (early end, completion), sorted (own comparators), dynamics (bindings across a lazy realization), primloops (joins
+of a primitive local), letfns, tries (finally, recur outside), metadata, destructures, tower (bigint, ratio and double at the edges), constants (every
+class of box at any depth of a macro's data). The kept programs have one small program of each, by the JVM's rows.
+
+**What it draws only within limits.** No constant with a pattern is compared, and none hashed that may hold a class: both are by identity. A sorted map in a
+constant is drawn inside a fn: the JVM reference loads source, so in a top-level form's own code it keeps the macro's value itself, sorted, and a program
+compiled ahead has a plain map. A constant that is an empty collection with metadata is k9's (clj-empty-meta-1224), a constant that contains a fn is
+refused on the core's road by name, one that contains itself on the JVM too.
+
+COUNTS
+
+**What was found.**
+
+1. *The core's road and c2j's, in constants*: the boxes of §33.15's 5; an empty collection's metadata lost in a build (clj-empty-meta-1224).
+2. *The evaluator alone* (known.edn; each is cured with a new seed only): `record-create-converted`, `(map->R {:n 1.5})` of a ^long field converted, where the
+   JVM and the other roads throw; `return-mismatch-taken`, a ^long fn whose body is a char or a byte, which the JVM's compiler, c2j and the core
+   refuse; `symbol-metadata-live` (k10), a sorted map or a map entry in a quoted symbol's metadata kept as it is.
+3. *The harness*: the core's lowering names no evalN, so `fn--N` was cut from its names where the JVM's kept it; every unnamed fn before the first name is
+   cut on each road now (`cdiff.rt/clean`). An AbstractMethodError's and a module's wording are the host's.
 
 ## 34. The passes over the flat dialect
 
