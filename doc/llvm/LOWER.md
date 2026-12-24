@@ -287,6 +287,11 @@ Since small-tails (2026-11-21; doc/llvm/LLVM-CROP-SURVEY.md, "As built: small-ta
   replaces the module's layout with its target's ("overriding the module target triple") and runs it by x86-64's: 1, 1, 1 and
   8 for llvm-dl-big.ll, -agg, -last and llvm-as-sym.ll, where LangRef and the pinned opt give 0, 8, 0 and 4 (main's
   references, lsil/.tmp/refs-llvm/results.txt).
+  Each refusal names its reason (`layout-differs`), the data layout after it. A module with no `target datalayout` runs by the
+  host's, x86-64's, as lli's JIT runs it (LangRef's default, i64:32, differs: lli's interpreter and opt follow it), unless its
+  triple is not x86_64's: refused by name then (`missing-layout`, llvm-tri-i686.ll). The operand bundles taken are those that
+  change nothing a run observes (deopt, funclet, the assume bundles, convergencectrl); every other is refused by name, kcfi
+  among them (its check traps on a type mismatch, which neither road makes; llvm-bundle-kcfi.ll), and gc-live.
 
 For both: **blockaddress** is a token, `(void *)(unsigned long)N` with N distinct for each (function, block) of the module, and
 **indirectbr** a `switch` over its destinations' tokens (`default` traps): LangRef lets a block's address only be compared, stored

@@ -1356,9 +1356,10 @@
 (def ^:private harmless-bundles
   "The operand bundles that change nothing a run of ci observes (llvm-silent-1224, R2; LangRef's \"Operand Bundles\"): deopt
   (the state a deoptimization would read), funclet (Windows' pads, refused elsewhere), the assume bundles (align, nonnull,
-  dereferenceable, separate_storage, cold, ignore, noundef: facts, UB when false), kcfi (a check that traps only on a
-  mismatch) and convergencectrl."
-  #{"deopt" "funclet" "align" "nonnull" "dereferenceable" "separate_storage" "cold" "ignore" "noundef" "kcfi" "convergencectrl"})
+  dereferenceable, separate_storage, cold, ignore, noundef: facts, UB when false) and convergencectrl. Not kcfi:
+  the indirect call's check of its callee's !kcfi_type, which traps on a mismatch (llc's compare and ud2), a check neither
+  road makes, so a mismatched call ran; refused with the others (its review's F1)."
+  #{"deopt" "funclet" "align" "nonnull" "dereferenceable" "separate_storage" "cold" "ignore" "noundef" "convergencectrl"})
 
 (defn unknown-bundle
   "The tag of a call's first operand bundle (its :bundles, [[TAG ARG...] ...]) that is not harmless, or nil (llvm-silent-1224,
@@ -2001,15 +2002,17 @@
           [(alloc off al) al ms])
         :else (refuse :datalayout "the layout of " (pr-str t))))))
 
-(defn- layout-neutral?
-  "Whether the module's forms observe nothing in which data layout dl lays out otherwise than x86-64's (see above). Not
-  (llvm-silent-1224, W1, W4 and R4): a big-endian layout (E: every value's bytes in memory in the other order), one with a
-  specification dl-parse does not take (:other), and one in which an address space other than 0 the module names (a pointer
-  type's, an `:addrspace`'s, symbolic ones resolved by the layout) has pointers of other than 64 bits."
+(defn layout-differs
+  "Why the module's forms observe something data layout dl lays out otherwise than x86-64's (see above), a phrase, or nil when
+  they observe nothing (llvm-silent-1224, W1, W4 and R4; its review's N1, each refusal naming its reason): a big-endian layout
+  (E: every value's bytes in memory in the other order), a specification dl-parse does not take (:other), an address space
+  other than 0 the module names (a pointer type's, an `:addrspace`'s, symbolic ones resolved by the layout) whose pointers are
+  not 64 bits (the direct road's words, \"a pointer of N bits in address space N\") or that the layout does not name, a pointer
+  of another size held in memory or converted, a type laid out otherwise (its size, alignment or members' offsets: an integer
+  width's alignment, a:N, ...) and a getelementptr's stride of another size."
   [forms types ^String dl]
   (let [mine (dl-parse dl) ours (dl-parse expected-layout)
-        same? (fn [t] (= (dl-layout mine types t) (dl-layout ours types t)))
-        same-size? (fn [t] (= (first (dl-layout mine types t)) (first (dl-layout ours types t))))
+        lay (fn [t] [(dl-layout mine types t) (dl-layout ours types t)])
         ptr-differs (not= (first (:ptr mine)) (first (:ptr ours)))
         aggs (atom #{}) strides (atom #{}) ptr-mem (atom false) spaces (atom #{})
         ptr? (fn [t] (or (= t 'ptr) (and (seq? t) (= (first t) 'ptr))))
@@ -2029,15 +2032,38 @@
                (cond (seq? x) (doseq [y x] (walk y))
                      (vector? x) (doseq [y x] (walk y))
                      (map? x) (do (when-let [v (:addrspace x)] (swap! spaces conj v)) (doseq [y (vals x)] (walk y)))))
-        wide-space? (fn [x] (let [n (dl-space dl x)]
-                              (or (nil? n) (and (not= 0 (long n)) (not= 64 (long (get (:as mine) n (get (:as mine) 0 64))))))))]
+        space-why (fn [x] (let [n (dl-space dl x)]
+                            (cond (nil? n) (str "the address space " (pr-str x) ", which the data layout does not name")
+                                  (zero? (long n)) nil
+                                  :else (let [w (long (get (:as mine) n (get (:as mine) 0 64)))]
+                                          (when (not= 64 w) (str "a pointer of " w " bits in address space " n))))))
+        type-why (fn [t] (let [[[s a m] [s2 a2 m2]] (lay t)]
+                           (cond (not= [s a] [s2 a2]) (str "the type " (pr-str t) " of " s " bytes aligned to " a
+                                                           " (x86-64's " s2 " aligned to " a2 ")")
+                                 (not= m m2) (str "the type " (pr-str t) "'s members at other offsets"))))
+        stride-why (fn [t] (let [[[s] [s2]] (lay t)] (when (not= s s2) (str "a getelementptr's stride of " s " bytes over " (pr-str t) " (x86-64's " s2 ")"))))]
     (doseq [f forms] (walk f))
-    (and (not (:big mine))
-         (empty? (:other mine))
-         (not-any? wide-space? @spaces)
-         (not (and ptr-differs @ptr-mem))
-         (every? same? (concat (keys types) @aggs))
-         (every? same-size? @strides))))
+    (cond (:big mine) "big-endian (E)"
+          (seq (:other mine)) (str "the specification " (first (:other mine)) ", not read")
+          :else (or (some space-why (sort-by str @spaces))
+                    (when (and ptr-differs @ptr-mem) (str "a pointer of " (first (:ptr mine)) " bits held in memory or converted"))
+                    (some type-why (concat (sort-by str (keys types)) (sort-by pr-str @aggs)))
+                    (some stride-why (sort-by pr-str @strides))))))
+
+(defn- layout-neutral?
+  "Whether the module's forms observe nothing in which data layout dl lays out otherwise than x86-64's (layout-differs)."
+  [forms types ^String dl]
+  (nil? (layout-differs forms types dl)))
+
+(defn missing-layout
+  "llvm-silent-1224's review, F2 (main's rule after the pinned lli): a module with no `target datalayout` runs by the host's,
+  x86-64's, as lli's JIT runs it (LangRef's default, i64:32, differs) when it names no triple or an x86_64 one; one of another
+  triple without its layout: why it is refused, else nil."
+  [forms dl]
+  (when-not dl
+    (when-let [tr (some #(when (= (first %) 'llvm/triple) (second %)) forms)]
+      (when-not (re-matches #"x86_64-.*" (str tr))
+        (str "no data layout for the triple " tr " (x86-64's taken only for x86_64's)")))))
 
 (defn- module-asm-symbols
   "queue 831 (K3-S5): a module's `module asm` lines when each is a symbol directive an assembler applies to the module's own
@@ -2130,8 +2156,12 @@
         ;; the last `target datalayout`, as LLParser keeps it (llvm-silent-1224, W3)
         dl (last (keep #(when (= (first %) 'llvm/datalayout) (second %)) forms))
         ;; another data layout: refused, but for ci a module that observes nothing the two layouts lay out otherwise (small-tails)
-        _ (when (and dl (not= dl expected-layout) (not (and *ci* (layout-neutral? forms types dl))))
-            (refuse :datalayout "the data layout " dl))
+        ;; (its review's N1: the refusal names its reason, layout-differs'; F2: a missing one of another triple, missing-layout's)
+        _ (when (and dl (not= dl expected-layout))
+            (if *ci*
+              (when-let [why (layout-differs forms types dl)] (refuse :datalayout why " (the data layout " dl ")"))
+              (refuse :datalayout "the data layout " dl)))
+        _ (when-let [why (missing-layout forms dl)] (refuse :datalayout why))
         ;; another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's
         ;; 24 bytes (gp_offset 48, fp_offset 176, the overflow area, the save area; above), which no type shows, so a module of another
         ;; triple that starts, copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads
