@@ -4,7 +4,7 @@
 # a fabricated host's identity following its executable, version, files and environment, none without a :require command,
 # hosts.edn gaining only the table's hosts a step names (bin/gate's gate_host_ids); the gated crops' pins as bin/gate --pins's
 # awk reads them and as test/gate/crops.ae does; GTS216 (a)'s concurrent chains; the GT9 rules (gate.crops check) on a made-up
-# table and on steps.edn itself; a crop's fragment spliced into steps.edn (gate.crops splice). Seconds, no build, no gate run.
+# table and on steps.edn itself; a crop's fragment spliced into steps.edn (gate.crops splice); the fragments' steps equal to the table's (gate-copies-1224). Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
@@ -234,6 +234,44 @@ crops splice "$w/spliced.edn" "$w/frag3.edn" > "$w/spliced3.edn" 2> "$w/splice3.
 [ "$(cat "$w/sp3.out")" = "[gt9-test-step gt9-test-two] $(crops host-names "$src/test/gate/steps.edn" | wc -l)" ] && ok "a second fragment's crop entry joins the crop's vector (no second key; :host-ids untouched)" || bad "second splice: $(cat "$w/sp3.out")"
 printf ';;@ nowhere\n x\n' > "$w/frag2.edn"
 crops splice "$src/test/gate/steps.edn" "$w/frag2.edn" > "$w/sp2.out" 2>&1 && bad "a section with no marker spliced" || ok "a section with no marker refused"
+
+# ---- the crops' steps as the table holds them (gate-copies-1224): the gate runs steps.edn, a fragment is its copy; a fragment's
+# step that drifted (C++'s code generator had no essential check in the gate) or was never put in the table is said here
+cat > "$w/copies.ae" <<'F'
+(require '[gate.crops :as c] '[arbace.string :as str])
+(let [[table dir] *command-line-args*
+      by (into {} (for [s (:steps (c/read-table table))] [(str (:name s)) s]))]
+  (doseq [f (sort-by str (filter #(str/ends-with? (str %) ".edn") (.listFiles (java.io.File. ^String dir))))]
+    (let [lines (str/split-lines (slurp f))
+          at (fn [l] (second (re-find #"^\s*;;@ ([a-z-]+)\b" l)))
+          steps (first (reduce (fn [[acc in] l] (if-let [n (at l)] [acc (= n "steps")] [(if in (conj acc l) acc) in])) [[] false] lines))]
+      (doseq [s (read-string (str "[" (str/join "\n" steps) "\n]"))]
+        (if-let [o (by (str (:name s)))]
+          (when (not= o s)
+            (println "differs" (str (:name s)) (.getName f) (str/join " " (for [k (distinct (concat (keys s) (keys o))) :when (not= (k s) (k o))] (name k)))))
+          (println "absent" (str (:name s)) (.getName f)))))))
+F
+copies() { ARBACE_PATH=$src/test "$exe" "$w/copies.ae" "$1" "$src/test/gate/crops" 2>&1; }
+# NAME WHY: the fragments' steps the table does not hold (as each fragment's notes say); none was ever in it since the cut
+cat > "$w/left-out" <<'F'
+cpp-native-essential batch 5 of GT9's merge plan never spliced (doc/GATE-DIET-SURVEY.md, "The fragments")
+cpp-native batch 5, as cpp-native-essential
+llvm-roundtrip waits for bin/repr-llvm roundtrip-corpus (LL1)
+ocaml-native-essential batch 3 never spliced, as cpp-native-essential
+ocaml-native batch 3, as ocaml-native-essential
+python-roundtrip held for the records night (python-night.edn's notes); not spliced since its files came
+pyi-check-aot-goi as python-roundtrip
+pyi-check as python-roundtrip
+F
+copies "$src/test/gate/steps.edn" > "$w/copies.out" || bad "the copies not read: $(cat "$w/copies.out")"
+other=$(grep -v '^absent ' "$w/copies.out")
+[ -z "$other" ] && ok "every fragment's step the table holds is the table's, by data" || bad "a fragment and the table differ: $other"
+unlisted=$(comm -3 <(sed -n 's/^absent \([^ ]*\) .*/\1/p' "$w/copies.out" | sort) <(cut -d' ' -f1 "$w/left-out" | sort))
+[ -z "$unlisted" ] && ok "the fragments' steps left out of the table are the listed $(wc -l < "$w/left-out")" || bad "left out and not listed, or listed and not left out: $(echo $unlisted)"
+# control: one command of the table changed
+sed '/{:name cpp-essential /,/:summary/ s|:cmd "export |:cmd "export CHANGED=1 |' "$src/test/gate/steps.edn" > "$w/changed.edn"
+cmp -s "$w/changed.edn" "$src/test/gate/steps.edn" && bad "the control changed nothing"
+grep -q '^differs cpp-essential cpp.edn cmd$' <(copies "$w/changed.edn") && ok "a command changed in the table is said" || bad "control: $(copies "$w/changed.edn" | head -5)"
 
 [ $fail = 0 ] && echo "crops-test: ok" || echo "crops-test: FAILED"
 exit $fail
