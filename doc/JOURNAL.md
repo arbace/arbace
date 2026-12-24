@@ -3182,3 +3182,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Cost:** every `:clojure` unit with two counters gets a new key once. No dialect's version moved.
 - **Checked:** `units managed again` in two processes, one text (six rows fail on the old code); clojure-emit 42 namespaces with 55 controls; clojure-diff's 43 programs on four roads; OCaml's classes 278 of 278; `bin/b2j units` 17 cases, 37 of 40 fixtures, 3 pending as before; the compile check, before the last merge of main. **Not run:** the jvmi-b2j step itself, cgo's sample, haskell-run; typer-repros's refused programs only as far as 1,500 s went.
 - **Left, named in the report:** c2j's own order of a fn's captures is stable from build to build but shifts with an edit above a form; proposed as c2j-capture-order-1224, a question for the user.
+
+## 2026-12-24 06:01 UTC: crt: fourteen options and answers that were read past (crt-silent-2-1224)
+
+- The list's sections 2 and 3: the twelve silent and the two loud ones. Each answered as if the option were not there.
+- Cured: flags `fstatat`, `faccessat2`, `dup3`, `pipe2` and `getrandom` do not know; `mmap` without a kind, `MAP_FIXED_NOREPLACE`, `MAP_32BIT`, `MAP_SHARED_VALIDATE`; `munmap`'s range; `fsync`'s own answer; `SS_AUTODISARM`; `sigaction`'s flags and mask; `futex`'s operands; `clock_getres`, the processor clocks by number, `sync`, `sysinfo`, `futimens` of a pipe.
+- The loud ones: a mapping past the host's memory was Go's "out of memory" and is `ENOMEM` (from 1 GiB on the host is asked); a file's read-only mapping made writable ended at the first store by Go's fault.
+- A non-author's reading at 536ef621b4, six findings, all cured: `realloc` past the host's memory ended the run still (`mremap` asks now, and the host moves the pages, holes stay holes); a futex wake with a count of 0 or below woke none, Linux one, so a waiter never ended; `faccessat2` of a pipe; `O_DIRECT` shown by the read end; `mprotect` over several mappings; `fstatat` without a name.
+- Row: silent-options.c, failing first (Go's out of memory), its mutant differs; gcc 15.2 passes it.
+- Named limits: `MAP_DROPPABLE` is `EINVAL`; after a `longjmp` out of a handler `SS_AUTODISARM`'s stack is armed again; a private futex wake finds a shared waiter; `kill(p, 65)` of a process not crt's is `ESRCH`; `preadv`, `pwritev` and `eventfd2` are not built (`ENOSYS`); musl's `sigaltstack` leaves errno 2 at success, no AT_MINSIGSTKSZ in the auxiliary vector.
+- Run at a3e099536f, the branch's head with round 1 merged: 48 ci-run rows at both levels (those that meet what the cures changed), all pass; 24 machine programs of riscv64, 0 failed. Before the cures, at aa9d6cf20b: 87 rows at both levels, all pass.
+- Did not run: the whole of ci-run, the machine rows on arm64 and amd64, a build of Arbace's own, TamaGo's configurations (sys_other: read only).
+- The last merge of main (4300c287ae) changed no Go source of crt, ci or cirun; the rows were not run again on it. Built as recommended, not ruled by the user.
