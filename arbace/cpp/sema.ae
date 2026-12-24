@@ -6485,6 +6485,19 @@
   (concat (map :cls (:bases (abi/cls id)))
           (keep (fn [f] (let [t (loop [t (:ty f)] (if (abi/arr? t) (recur (:of t)) t))] (when (abi/class? t) (:id t)))) (:fields (abi/cls id)))))
 
+(defn- packed-copy-trivial?
+  "cpp-packed-ref-1224: whether class `id` is copied into a packed field's temporary trivially, as g++'s convert_like asks before it
+  makes one: no virtual function or base, each copy or move constructor not deleted trivial, one of them not deleted, and its bases'
+  and members' classes so. The destructor is not asked (a99929's second reading: g++ takes `const DT &r = a.d;` of a `~DT();`, and
+  `const MO &r = a.o;` of a `MO(MO &&) = default;` whose copy constructor is deleted)."
+  [id]
+  (let [cs (filter #(let [f (fnd %)] (or (copy-ctor? f id) (move-ctor? f id))) (:ctors (abi/cls id)))
+        live (remove #(:deleted (fnd %)) cs)]
+    (and (not (abi/dynamic? id))
+         (or (empty? cs) (seq live))
+         (every? #(let [f (fnd %)] (and (or (:implicit f) (:defaulted f)) (:trivial f))) live)
+         (every? packed-copy-trivial? (class-like-members id)))))
+
 (defn trivial-dtor? [id]
   (let [c (abi/cls id) d (when (:dtor c) (fnd (:dtor c)))]
     (and (or (nil? d) (and (:implicit d) (:trivial d)) (and (:defaulted d) (not (:virtual d)) (:trivial d)))
@@ -13908,7 +13921,7 @@
   (g++ 15.2 on main's r1.C and r2.C, the queue's 6ae1a43b83: `return s.i = 3;`, `(int &)s.i` taken, a packed class's base's member
   no packed field)."
   [e]
-  (boolean (case (:op e)
+  (boolean (case (when-not (:packed-cast e) (:op e)) ; (a cast's result the field itself: the static_cast arm's :packed-cast)
              :field (or (and (integer? (:i e)) (:cls e) (abi/packed-field? (:cls e) (:i e))) (packed-lv? (:obj e)))
              :base-lv (packed-lv? (:e e))
              :deref (let [p (:e e)]
@@ -13924,10 +13937,15 @@
 
 (defn- packed-temp-init
   "cpp-packed-ref-1224: the initializer of the temporary of type `u` (no reference) a packed field's lvalue `e` is copied into:
-  an array element by element (array-copy-init), anything else by copy-initialization."
+  an array element by element (array-copy-init), a class copied trivially whose copy constructor is deleted by its bytes, as g++
+  copies it (`const MO &r = a.o;` of a `MO(MO &&) = default;`, a99929's second reading), anything else by copy-initialization."
   [ctx u e]
   (binding [*packed-copy* true]
-    (if (abi/arr? (abi/unq u)) (array-copy-init ctx (abi/unq u) e :copy) (init-for (abi/unq u) e ctx :copy))))
+    (let [cid (class-id (abi/unq u))]
+      (cond (abi/arr? (abi/unq u)) (array-copy-init ctx (abi/unq u) e :copy)
+            (and cid (packed-copy-trivial? cid) (some #(let [g (fnd %)] (and (copy-ctor? g cid) (:deleted g))) (:ctors (abi/cls cid))))
+            {:i :copy-bytes :e e}
+            :else (init-for (abi/unq u) e ctx :copy)))))
 
 (defn- packed-bind
   "cpp-packed-ref-1224: a reference of type `t` bound to the lvalue or xvalue `e` of a packed field, [dcl.init.ref]/5 as g++ 15.2
@@ -13943,14 +13961,14 @@
       (when (or (and (:c ac) (not (:c pc))) (and (:v ac) (not (:v pc))))
         (fail :init "binding reference of type '" (gcc-type-str t) "' to '" (gcc-type-str (:ty e)) "' discards qualifiers"))
       (if (and (or (= :rref (:k t)) (and (:c pc) (not (:v pc))))
-               ;; (the checker: no temporary of a class g++ copies by no bytes, TREE_ADDRESSABLE: a copy constructor or a destructor
-               ;; of its own, `const NT &r = a.n;`, convert_like's "cannot bind packed field" too. The code generator, which analyzes
-               ;; a class's implicit members that no one may call, copies it: a99929's g5.cpp's `struct A { char c; NT n
-               ;; __attribute__((packed, aligned(4))); ... }`, whose implicit copy constructor g++ never defines)
+               ;; (the checker: no temporary of a class g++ copies not trivially, packed-copy-trivial?: a copy constructor of its
+               ;; own, `const NT &r = a.n;`, convert_like's "cannot bind packed field" too, a destructor no matter. The code
+               ;; generator, which analyzes a class's implicit members that no one may call, copies it: a99929's g5.cpp's `struct A
+               ;; { char c; NT n __attribute__((packed, aligned(4))); ... }`, whose implicit copy constructor g++ never defines)
                ;; An implicit or defaulted member's definition, which the checker analyzes whether or not it is called, copies it
                ;; too: attrs.cpp's `struct D3 { char c; P p __attribute__((packed)); }` of a P with a virtual base
                (let [ec (array-elem-class pt) g (some-> (:fn-id ctx) fnd)]
-                 (or (nil? ec) (not (checking?)) (:implicit g) (:defaulted g) (and (trivial-copy? ec) (trivial-dtor? ec)))))
+                 (or (nil? ec) (not (checking?)) (:implicit g) (:defaulted g) (packed-copy-trivial? ec))))
         {:i :bind-temp :init (packed-temp-init ctx pt e) :ty (abi/unq pt)}
         (fail :init "cannot bind packed field to '" (gcc-type-str t) "'")))))
 
@@ -20549,9 +20567,17 @@
                     ;; so a packed field's lvalue only to a const one: `static_cast<int &>(s.i)` is GCC's "cannot bind packed field";
                     ;; a C-style cast and reinterpret_cast take it, as g++ does; to a const or an rvalue reference the cast's
                     ;; operand is a temporary of its value, g++'s copy: ptemp.cpp's `static_cast<int &&>(s.i)` reads the old value)
-                    a (if (and (= "CXXStaticCastExpr" (:kind n)) (map? t) (abi/ref? t) (map? a) (lv? a) (map? (:ty a)) (packed-lv? a)
+                    ;; A class's field cast to a reference to its own class, or to an rvalue reference to its base, is the field itself,
+                    ;; as g++ and clang++ make it, and its result no packed field: `const Q &r = static_cast<const Q &>(s.q);` binds it,
+                    ;; `static_cast<Q &>(s.q)` and `Q &&g = static_cast<Q &&>(s.d)` too; to an lvalue reference to its base it binds as
+                    ;; a declaration would, `static_cast<const Q &>(s.d)` a temporary and `static_cast<Q &>(s.d)` refused (a99929's
+                    ;; second reading, e1.cpp to e7.cpp). A C-style cast of a class's field is the field itself too (e5.cpp's `(const Q &)s.q`)
+                    a (if (and (#{"CXXStaticCastExpr" "CStyleCastExpr"} (:kind n)) (map? t) (abi/ref? t) (map? a) (lv? a) (map? (:ty a)) (packed-lv? a)
                                (not (abi/packed-type? (:to t))))
-                        (let [b (packed-bind t a ctx)] {:op :temp :init (:init b) :ty (:ty b) :cat :xv})
+                        (let [tc (class-id (:to t)) ac (class-id (:ty a))]
+                          (cond (and tc ac (or (= tc ac) (= :rref (:k t)) (= "CStyleCastExpr" (:kind n)))) (assoc a :packed-cast true)
+                                (= "CStyleCastExpr" (:kind n)) a
+                                :else (let [b (packed-bind t a ctx)] {:op :temp :init (:init b) :ty (:ty b) :cat :xv})))
                         a)
                     ;; (cpp-read-tail3: a cast of a class object to an enumeration, cx-class-to-enum!)
                     _ (when (and (checking?) (#{"CXXFunctionalCastExpr" "CStyleCastExpr" "CXXStaticCastExpr"} (:kind n)) (map? (:ty a))
