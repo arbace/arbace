@@ -778,6 +778,16 @@ members_present() {
 # check_pins: every pinned tarball on this host with its pin's SHA-256 (AX10: the crops' pins, bin/gate --pins); no extraction
 # (judge-audit-1223) print_oracle_judged FILES SAME LINES: print-oracle compared something: files, printed lines, one file equal
 print_oracle_judged() { [ "$1" -gt 0 ] && [ "$2" -gt 0 ] && [ "$3" -gt 0 ] || { echo "FAIL repr-asm print-oracle: $1 files, $3 lines printed, $2 files equal: nothing compared, or no llvm-mc"; return 1; }; }
+# print_oracle_known EXTRA KNOWN ID: each file's printed lines not llvm-mc's (EXTRA: FILE TAB N, the files with any) held to KNOWN's rows of ID
+# (test/asm/print-oracle-known.tsv: ID TAB FILE TAB N TAB WHY): a file not listed, another count, or a row of a file without such lines is a
+# FAIL line; 1 when any (judges-named-3-1223: the lines were counted and printed, and the oracle passed on one file equal)
+print_oracle_known() {
+  awk -F'\t' -v id="$3" 'FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF >= 3 && $1 == id) k[$2] = $3; next } { got[$1] = $2
+      if (!($1 in k)) { print "FAIL repr-asm print-oracle: " $1 ": " $2 " printed lines not llvm-mc\047s, no row of the known list"; bad = 1 }
+      else if (k[$1] != $2) { print "FAIL repr-asm print-oracle: " $1 ": " $2 " printed lines not llvm-mc\047s, " k[$1] " known"; bad = 1 } }
+    END { for (x in k) if (!(x in got)) { print "FAIL repr-asm print-oracle: " x ": known, and its printed lines are llvm-mc\047s now (a stale row)"; bad = 1 }
+          exit bad }' "$2" "$1"
+}
 # (fail-open-1222) relax_differs OUT: the relax judge's own line, N stated targets (N > 0) of which fewer are equal
 relax_differs() { awk '/ stated targets, [0-9]+ equal/ { for (i = 1; i <= NF; i++) if ($i == "stated" && $(i + 1) == "targets,") { n = $(i - 1); e = $(i + 2); break } } END { exit !(n > 0 && e < n) }' "$1"; }
 # objv_only_whole ONLY SELECTED: every name ONLY lists (# comments dropped) is a row of SELECTED (the corpus's names it took), and
@@ -1396,7 +1406,7 @@ WRAP
     make_list "$id"
     o=$root/.tmp/repr-asm/print-oracle/$id; rm -rf "$o"; mkdir -p "$o"
     arbace_tool -m arbace.asm.amd64.check print-list "$lists/$id.list" "$o"
-    files=0 same=0 lines=0 extra=0
+    files=0 same=0 lines=0 extra=0; : > "$o/extra.tsv"
     for r in "$o"/*.run; do
       n=${r%.run}; IFS=$'\t' read -r opts path < "$r"
       # shellcheck disable=SC2086
@@ -1405,12 +1415,12 @@ WRAP
       files=$((files + 1)); lines=$((lines + $(wc -l < "$n.ours")))
       if cmp -s "$n.llvm" "$n.ours"; then same=$((same + 1)); else
         k=$(diff "$n.llvm" "$n.ours" | grep -c '^>' || true); extra=$((extra + k))
-        [ "$k" -gt 0 ] && echo "repr-asm print-oracle: ${n##*/}: $k printed lines not llvm-mc's"
+        [ "$k" -gt 0 ] && { echo "repr-asm print-oracle: ${n##*/}: $k printed lines not llvm-mc's"; printf '%s\t%s\n' "${n##*/}" "$k" >> "$o/extra.tsv"; }
       fi
     done
     echo "repr-asm print-oracle: $files files, $same with llvm-mc's very lines; $lines lines printed, $extra of them not llvm-mc's (diff $o/NAME.llvm $o/NAME.ours)"
     # (a missing llvm-mc, a printer that wrote nothing: no line of theirs compared)
-    print_oracle_judged "$files" "$same" "$lines" ;;
+    print_oracle_judged "$files" "$same" "$lines" && print_oracle_known "$o/extra.tsv" "$root/test/asm/print-oracle-known.tsv" "$id" ;;
   object) shift; [ "$arch" = riscv64 ] || export REPR_ASM_TABLE=$root/asm/amd64/table.edn; arbace_tool -m $objns object "$@" ;;
   object-dump) shift; arbace_tool -m $objns dump "$@" ;;
   link)

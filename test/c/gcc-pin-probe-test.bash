@@ -13,7 +13,7 @@
 #   7    a taken tree (a tree of the test's own: its marker, its key, wrappers that are stand-ins): named and first on PATH.
 # Usage: test/c/gcc-pin-probe-test.bash [LIB]; LIB (default the checkout's bin/lib/repr-c/gcc-pin.bash) is sourced from where it is,
 # with LIB/../../root-guard.bash beside it (an old copy: DIR/repr-c/gcc-pin.bash with bin/lib/root-guard.bash as DIR/root-guard.bash).
-# Builds and runs nothing else; by hand, wired to no gate step. Exit 0 when every leg holds, 1 with each failure named.
+# Builds and runs nothing else; in gate-tests by test/gate/elsewhere.txt. Exit 0 when every leg holds, 1 with each failure named.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
