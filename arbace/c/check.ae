@@ -3490,6 +3490,19 @@
       (res t-int :v (when x (cond (str/includes? b "isinf") (if (Double/isInfinite x) 1 0)
                                   (str/includes? b "isnan") (if (Double/isNaN x) 1 0)
                                   :else (if (or (Double/isInfinite x) (Double/isNaN x)) 0 1)))))
+    ;; llvm-direct-cures-1223 (ad027's reading): the type-generic isnan and issignaling of a constant, folded as gcc folds them
+    ;; (fold_builtin_classify, fold-const-call.cc), so a file-scope array's bound may use them: a signaling NaN of a nans builtin
+    ;; of a tag real_nan reads (its :snan-const; another tag's call is no constant to gcc, a80665d's F2) is a NaN and signaling,
+    ;; and cast to another real type a quiet one (:snan-conv, F3); a number by its value (the checker's NaN values are quiet
+    ;; ones: nan's, nan-payload's); an operand hiding a side effect, or of no value, is no constant (computed at run time,
+    ;; issignaling-node's)
+    ("__builtin_isnan" "__builtin_issignaling")
+    (let [r0 (first ras) v (:v r0) sig (= b "__builtin_issignaling")]
+      (res t-int :v (when (and (= 1 (count ras)) (not (:eff r0)))
+                      (cond (or (:snan-const r0) (= :same (:snan-conv r0))) 1
+                            (= :quiet (:snan-conv r0)) (if sig 0 1)
+                            (:ld r0) 0
+                            (number? v) (if (and (not sig) (Double/isNaN (double v))) 1 0)))))
     ;; item 359's round A (decision 86, gcc 15.2's answers data/885q n11 to n17, 111 to 117): the comparison macros' builtins over
     ;; two constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call is built (fold_build_call_array_loc):
     ;; each operand converted to the wider real type (an integer to the real one's), isunordered 1 when either is a NaN, else 0;
@@ -5023,6 +5036,11 @@
                                                   ;; 838: a pointer's value as an integer is no integer constant expression (6.6p8)
                                                   :nice (or (:nice r) (and (int-type? ut) (some? (pv-of r))))
                                                   :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))
+                                                  ;; llvm-direct-cures-1223 (a80665d's F3): a constant signaling NaN cast to a
+                                                  ;; real binary type, for the classifiers' fold alone: to its own type still
+                                                  ;; signaling (:same), to another quieted (:quiet, gcc's real_convert)
+                                                  :snan-conv (when (and (:snan-const r) (#{:float :double :ldouble} (:k ut)))
+                                                               (if (= (:k ut) (:snan r)) :same :quiet))
                                                   :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? ut)) (:ld r) (:v r)) t)))
                                              cv) r))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
