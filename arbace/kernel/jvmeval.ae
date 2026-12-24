@@ -536,7 +536,7 @@
 (def ^:private error-kinds
   "Bytecode/error's kinds."
   {"java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchFieldError" 6 "java.lang.IllegalAccessError" 7
-   "java.lang.BootstrapMethodError" 10})
+   "java.lang.BootstrapMethodError" 10 "java.lang.NoClassDefFoundError" 1})
 
 (defn host-error
   "The class name the host's Bytecode/error makes for error class cn (dotted): its own, or a superclass standing in for it."
@@ -660,6 +660,28 @@
     (when (and h *hier* (not (ctl? "jvm-access")) (not (ctl? "jvm-link")) (zero? (bit-and (long (:access h)) 0x0001))
                (not= (package-of c) (package-of cur)))
       ["java.lang.IllegalAccessError" (str "failed to access class " c " from class " cur (module-text c cur))])))
+(defn- catch-types
+  "The catch types of symbolic class file f's handlers, in the methods' order (internal names)."
+  [f]
+  (let [sect (fn [x s] (rest (first (filter #(and (seq? %) (= s (first %))) x))))]
+    (vec (for [[_ _ & items] (sect f 'methods)
+               code (filter #(and (seq? %) (= 'Code (first %))) items)
+               [_ _ _ t] (sect code 'handlers) :when t]
+           (str t)))))
+
+(defn- catch-error
+  "The verifier's load of a handler's catch type (JVMS 4.10.1.6 handlersAreLegal and 4.10.1.9: the catch type a subclass of
+  Throwable, asked of its class; HotSpot's check_code.c:1663 for a file before version 50, verifier.cpp's exception handler
+  table after): of catch types ts (catch-types'), the first that neither the program (bound *hier*) nor the host has, its
+  NoClassDefFoundError at the class's linking, [ERROR-CLASS MESSAGE], or nil (a80665d's J2 on jvm-silent-1224: the core leaked
+  corejrt's \"Class not found\" at the throw, twice; HotSpot's verifier keeps the error, thrown again at each call). The control
+  jvm-catch-absent: none. Not ordered against the verifier's other checks, which the lowering does not make."
+  [ts]
+  (when-not (ctl? "jvm-catch-absent")
+    (some (fn [t] (let [c (cname t)]
+                    (when-not (or (get *hier* c) (class-literal-known? c)) ["java.lang.NoClassDefFoundError" t])))
+          ts)))
+
 
 (defn- load-error
   "The error loading program class c (dotted) throws (JVMS 5.3.5; HotSpot's classFileParser.cpp, in its order), [ERROR-CLASS
@@ -667,32 +689,35 @@
   superclass an interface (:5770), or final (check_super_class_access, :4075); a method of c, neither private nor static nor
   <init>, overriding a final method of a superclass it may access (check_final_method_override, :4212). Bound *hier*. The
   control jvm-load-link: none, as before jvm-silent-1224. Not checked: a superclass or superinterface c may not access, a sealed
-  one's permits (refused elsewhere), a circularity."
-  ([c] (when-not (ctl? "jvm-load-link") (load-error c #{})))
+  one's permits (refused elsewhere), a circularity. After them, the class's linking's: its verifier's load of a catch type
+  (catch-error)."
+  ([c] (load-error c #{}))
   ([c seen]
-   (when-let [{:keys [super interfaces mflags]} (when-not (seen c) (get *hier* c))]
+   (when-let [{:keys [super interfaces mflags catches]} (when-not (seen c) (get *hier* c))]
      (let [seen (conj seen c)
            icce (fn [& s] ["java.lang.IncompatibleClassChangeError" (apply str s)])
            sh (get *hier* super)]
-       (or (some (fn [i] (or (load-error i seen)
-                             (when (and (get *hier* i) (not (:iface (get *hier* i))))
-                               (icce "class " c " can not implement " i ", because it is not an interface (" i
-                                     " is in unnamed module of loader 'app')"))))
-                 interfaces)
-           (when sh (load-error super seen))
-           (when (:iface sh) (icce "class " c " has interface " super " as super class"))
-           (when (and sh (pos? (bit-and (long (:access sh)) 0x0010))) (icce "class " c " cannot inherit from final class " super))
-           (some (fn [[k f]]
-                   (when-not (or (pos? (bit-and (long f) 0x000A)) (str/starts-with? k "<init>"))
-                     (loop [s super]
-                       (when-let [{sf :mflags ss :super} (get *hier* s)]
-                         (let [g (get sf k)]
-                           (if (and g (pos? (bit-and (long g) 0x0010)) (zero? (bit-and (long g) 0x000A))
-                                    (nil? (member-access s g c)))
-                             (let [i (.indexOf ^String k "(")]
-                               (icce "class " c " overrides final method " s "." (subs k 0 i) (subs k i)))
-                             (recur ss)))))))
-                 (sort-by key mflags)))))))
+       (or (when-not (ctl? "jvm-load-link")
+             (or (some (fn [i] (or (load-error i seen)
+                                   (when (and (get *hier* i) (not (:iface (get *hier* i))))
+                                     (icce "class " c " can not implement " i ", because it is not an interface (" i
+                                           " is in unnamed module of loader 'app')"))))
+                       interfaces)
+                 (when sh (load-error super seen))
+                 (when (:iface sh) (icce "class " c " has interface " super " as super class"))
+                 (when (and sh (pos? (bit-and (long (:access sh)) 0x0010))) (icce "class " c " cannot inherit from final class " super))
+                 (some (fn [[k f]]
+                         (when-not (or (pos? (bit-and (long f) 0x000A)) (str/starts-with? k "<init>"))
+                           (loop [s super]
+                             (when-let [{sf :mflags ss :super} (get *hier* s)]
+                               (let [g (get sf k)]
+                                 (if (and g (pos? (bit-and (long g) 0x0010)) (zero? (bit-and (long g) 0x000A))
+                                          (nil? (member-access s g c)))
+                                   (let [i (.indexOf ^String k "(")]
+                                     (icce "class " c " overrides final method " s "." (subs k 0 i) (subs k i)))
+                                   (recur ss)))))))
+                       (sort-by key mflags))))
+           (catch-error catches))))))
 
 (defn- method-link
   "A linkage error of a call (dispatch dsp; itf, its constant an InterfaceMethodref) of owner's nm desc, [ERROR-CLASS MESSAGE],
@@ -2514,7 +2539,9 @@
    "silent-defaults" {:fixture "sil.ae" :entry ["Zs" "run" [] []]}
    ;; the rows of silent-defaults the JVM crop's runner and b2j gave wrong, alone: b2j's route judged (:b2j), the jvm
    ;; judge's line equal after the re-seed (the runner's cure in arbace/lang/Bytecode.ae and BytecodeCode.ae)
-   "silent-runner" {:fixture "sil-runner.ae" :entry ["Zr" "run" [] []] :b2j true}})
+   "silent-runner" {:fixture "sil-runner.ae" :entry ["Zr" "run" [] []] :b2j true}
+   ;; jvm-silent-2-1224: a80665d's review's rows of jvm-silent-1224 (J1, J2)
+   "silent-review" {:fixture "sil-review.ae" :entry ["Zw" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2562,7 +2589,8 @@
                           :mflags (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name desc) (long access)]) ms))
                           :fields (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name ":" desc) (long access)]) fs))
                           :nest (cname (str (or nh (:this h))))
-                          :retention (retention-of (sect 'attrs))}]))
+                          :retention (retention-of (sect 'attrs))
+                          :catches (catch-types f)}]))
         ;; each class's loading's error (load-error), asked by each instruction naming the class
         hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c))])) hier))
         ;; a class whose loading fails is never defined: its unit not lowered (no instruction reaches it: inaccessible!)
@@ -2953,7 +2981,9 @@
    "b2j-forname" ["forname-own" "java.lang.ClassNotFoundException: FoX" :b2j]
    ;; jvm-silent-1224: b2j's boolean ConstantValue of any bit; its ObjectMethods toString of unpaired names and getters
    "b2j-cv-narrow" ["silent-runner" "cvBool=1" :b2j]
-   "b2j-record-names" ["silent-runner" "objectMethodsNames=Ro[a=0]" :b2j]})
+   "b2j-record-names" ["silent-runner" "objectMethodsNames=Ro[a=0]" :b2j]
+   ;; jvm-silent-2-1224: a handler's absent catch type not loaded at the class's linking
+   "jvm-catch-absent" ["silent-review" "catchNope=arbace.lang.ExceptionInfo"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected

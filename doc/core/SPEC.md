@@ -35087,6 +35087,12 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   constant-kind checks, which its line of silent-defaults showed missing before the load-time rows (pkgMethod=Q.m and the like);
   since them both judges fail silent-defaults whole (the runner defines every class first, "class Lfb cannot inherit from final
   class Lfa"; b2j's compile "Cannot extend final class Lfa"), where HotSpot fails each at its instruction.
+- **a handler's catch type absent** (a80665d's J2 on jvm-silent-1224; program `silent-review`, sil-review.ae): the verifier
+  loads each catch type at the class's linking (JVMS 4.10.1.6, 4.10.1.9; HotSpot's check_code.c:1663), so a class whose
+  handler names a class no class path holds fails its linking with NoClassDefFoundError naming it, at each instruction
+  resolving the class, again at each (`catch-types`, `catch-error`, in `load-error` after the loading's checks; the class's
+  unit not lowered). The core leaked corejrt's "Class not found" (arbace.lang.ExceptionInfo) at the throw. Row catchNope
+  (HotSpot's line, queue fefe28a5d7); control `jvm-catch-absent`. Not ordered against the verifier's other checks.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
