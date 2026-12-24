@@ -9,10 +9,11 @@
 #                   source of it in the checkout that differs from the embedded copy is loaded
 #                   from the checkout instead, evaluated (RT.toolSource; until S6 all of it loaded
 #                   from the checkout). The executable is REPR_GO_EXE, else the tools' host
-#                   (bin/lib/host.bash: ARBACE_HOST_EXE, else stage 0 built from the Go seed), run from
-#                   .tmp/repr-go-host/: a hard link to a stage 0, a copy of any other, refreshed when it differs: a build of the executable
+#                   (bin/lib/host.bash: ARBACE_HOST_EXE, else stage 0 built from the Go seed), run from a hard link in
+#                   .tmp/repr-go-host/ (a copy where none can be: bin/lib/host.bash, arbace_host_held), made again
+#                   when the executable is another: a build of the executable
 #                   (bin/arbace-go --build, REPR_GO_EXE=target/arbace-go/<arch>/arbace) may
-#                   replace it while the copy runs. The collector's settings are the
+#                   replace it while the link runs. The collector's settings are the
 #                   executable's (GOGC 200 unless set: GOGC=400 saves about 13% of the CPU
 #                   time, not of the wall time, for a third more memory; doc/STANDALONE-NOTES.md).
 #   repr_go_run NS ARG...   the same, as a command of the shell (not replacing it)
@@ -28,7 +29,7 @@
 #                   the sources were printed. Else a source was written meanwhile, and the program may be of the new text under the
 #                   older one's key: PROGRAM is removed, said, status 1; the caller then writes no key
 
-# repr_go_host_exe: prints the path of the copy of the Go executable to run (made or refreshed)
+# repr_go_host_exe: prints the path of the Go executable to run, its link (made or refreshed)
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 repr_go_host_exe() {
   local exe dir=$root/.tmp/repr-go-host
@@ -38,23 +39,7 @@ repr_go_host_exe() {
     echo "repr/go: no executable $exe (REPR_GO_EXE)" >&2
     return 1
   fi
-  mkdir -p "$dir"
-  (
-    # one refresh at a time (concurrent printings share the copy); a running copy is replaced
-    # by a rename, never written in place
-    flock 9
-    # already this very file: nothing compared (849 MB, 1.4 s a call until gate-steps-1223)
-    if [ "$exe" -ef "$dir/arbace" ]; then exit 0; fi
-    new=$dir/arbace.new.$$
-    rm -f "$new" # a stopped run's of this PID may be a link to stage 0: cp would write into it
-    case $exe in
-      # a stage 0 is made as a new file and put in place by a rename (bin/seed --build, --link), never written in place: linked, so
-      # that a checkout holds no 849 MB of its own; copied where a link cannot be made (another file system, a symbolic link)
-      */target/seed/*/arbace) if [ ! -L "$exe" ] && ln "$exe" "$new" 2> "$dir/link.err"; then mv -f "$new" "$dir/arbace"; exit; fi ;;
-    esac
-    # a built executable may be written in place while the copy runs: a copy, never a link
-    if ! cmp -s "$exe" "$dir/arbace"; then cp "$exe" "$new" && mv -f "$new" "$dir/arbace"; fi
-  ) 9> "$dir/lock" || return 1
+  arbace_host_held "$exe" "$dir" || return 1 # a hard link of it (host-link-1224), shared by concurrent printings
   echo "$dir/arbace"
 }
 

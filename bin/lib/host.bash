@@ -17,9 +17,34 @@
 #                     (GTS82 (a), review 001's fixes, doc/GATE-SURVEY.md); ARBACE_SEED_BUILD=1
 #                     builds the worktree's own as in the main checkout
 #   arbace_host_arch  amd64 or arm64, the host's architecture
+#   arbace_host_link  EXE FILE: FILE made EXE by a hard link, a copy where a link fails (another filesystem); put there by a rename
+#   arbace_host_held  EXE DIR: DIR/arbace is EXE, for a tool that runs it while EXE may be built again (host-link-1224)
 
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 arbace_host_arch() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; }
+
+# host-link-1224: a tool's host in a directory of its own was a copy of 0.85 GB in each worktree (bin/lib/repr-go-host.bash, bin/j2g:
+# eleven of them filled the disk on 2026-12-24). A link is the same: bin/seed removes its directory before it builds and `go build`
+# renames, so a new executable is another file and a link keeps the old one, whole, under the program that runs it; and Linux refuses
+# to write a file that runs. A file that is another's place by a link must never be written: it is replaced, by the rename here.
+# Not for a file handed out (bin/arbace-go's -o) nor for the gate's store of builds: these are copies.
+arbace_host_link() {
+  local exe new=$2.new.$BASHPID
+  exe=$(readlink -f "$1") && [ -f "$exe" ] || { echo "arbace_host_link: no file $1" >&2; return 1; }
+  [ "$exe" -ef "$2" ] && return
+  rm -f "$new"
+  if ! ln "$exe" "$new" 2> "$new.err"; then
+    rm -f "$new.err"
+    cmp -s "$exe" "$2" && return # no link can be here, and the copy is EXE's
+    cp "$exe" "$new" || { rm -f "$new"; return 1; }
+  fi
+  rm -f "$new.err"
+  mv -f "$new" "$2"
+}
+arbace_host_held() {
+  # one refresh at a time; a running file is replaced by the rename, never written in place
+  mkdir -p "$2" && ( flock 9; arbace_host_link "$1" "$2/arbace" ) 9> "$2/lock"
+}
 
 arbace_host_exe() {
   if [ -n "${ARBACE_HOST_EXE:-}" ]; then
