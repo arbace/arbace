@@ -854,7 +854,8 @@ carry the notice where they port code):
     ambiguous names there and, in `typeck.ae`, the statics not Sync and the impls that overlap (rust-refuse-1223):
     `rustc_resolve/src/lib.rs`, `rustc_hir_analysis/src/check/wfcheck.rs`, `rustc_trait_selection/src/traits/coherence.rs` too. A macro's name by its scopes in `expand.ae` (rust-front-left-1223):
     `rustc_resolve/src/{macros,ident}.rs`.
-  - `arbace/rust/front/pp.ae`, `lower.ae`, `hir_pretty.ae`: `rustc_ast_pretty/src/` (`pp.rs`, `pp/ring.rs`, `pprust/state.rs`),
+  - `arbace/rust/front/pp.ae`, `lower.ae`, `hir_pretty.ae`, `ast_pretty.ae`: `rustc_ast_pretty/src/` (`pp.rs`, `pp/ring.rs`,
+    `pprust/state.rs`, `pprust/state/{expr,fixup,item}.rs`), `rustc_ast/src/util/{classify,parser}.rs`,
     `rustc_ast_lowering/src/`, `rustc_hir_pretty/src/lib.rs`, `rustc_hir/src/hir.rs`, `rustc_ast/src/util/literal.rs`,
     `rustc_macros/src/print_attribute.rs`; judge `hir_check.ae`, sample `test/rust/front/lower1.rs`.
   - `arbace/rust/front/collect.ae` and the `--std-names` additions of `tools/rsdump/front.rs`:

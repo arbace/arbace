@@ -1431,7 +1431,7 @@ forms with their tags, no Go built, musl prebuilt by the route (so a program cos
 Forms that are the same without every function made by the compiler are the verdict `fallback`, a failure.
 A refusal, if one comes, is cf2g's kind (`aot-*`; `aot-raise`: a node the raising does not take), and the judge's as cf2g's are.
 
-**The sample** (`bin/core-kernel flat-aot-sample`, 417 s with musl's forms read, on a busy host, 2.0 GB): twelve programs of
+**The sample** (`bin/core-kernel flat-aot-sample`, 417 s with musl's forms read, on a busy host, 2.0 GB; a thirteenth since, loop-call-count): twelve programs of
 `test/core/kernel/flat-aot-sample.list` (setjmp and longjmp; structures through `va_arg`; long double; `_Complex`; a structure returned; a
 signal; threads; atomics; a function pointer; variable length arrays; bit-fields; a switch), each cf2g's forms byte for byte, built and
 run by the route: 12 pass by `check --aot`'s own judge. `test/rust/ci/threads.c` (thread-locals) through `bin/ci aot`: 921,436 bytes of Go,
@@ -1453,6 +1453,28 @@ The files differ by the names of the libraries' packages (`flat_musl_KEY`), the 
 
 **The cost of the route on stage 0**: compiling the 159 programs' own code 107 s against cf2g's 36 (thread-seconds), since stage 0 runs
 cf2g compiled and the kernel evaluated; of a program's whole cost (reading, checking, linking, printing) it is the smaller part.
+
+**The loops' count (c-flat-watch-1223, 2026-12-23).** cf2g's loops count against ci's preemption budget since crt-signals-1223
+(`ci.BackEdge`; doc/c/SPEC.md, crt's signals), and this route did not: a compiled spin on a flag that a handler or another thread
+sets never ended by it. `flatc`'s loops count by the same rule now, said of the operations: `compile-functions` is told by
+`:watch` (cf2g's own `watch?` of the program's names), a loop is spared where every turn surely passes a call through `ci.Enter`. First, on
+main's compiler: six of the seven signal and thread spins of ci-run differ from cf2g's forms and time out built by the route (alarm-default,
+alarm-spin-exit, itimer-real, loop-call-count, syscall-timer-spin, thread-spin; alarm-round has no such loop); after, the seven have the
+same forms and pass. A mutant that takes a call in one branch for a sure one is caught by loop-call-count alone. `flat-compile-sample` holds a row
+with the count and the control without it.
+
+One difference is meant, a fault of cf2g: it takes a call anywhere in a GNU statement expression for one every turn makes, so `for (n = 0; ({ if
+(verbose) tick(); !flag; }); n++) ;` is spared the count, and the spin never ends compiled by cf2g (timeout; gcc's ends). This route reads the
+statement as it reads a loop's body, and its program ends; so too where a `goto` in the expression goes round the call. cf2g is left as it is, being retired (a change there moves the key of every
+prebuilt library); the row (ci-run's loop-call-stmt.c) comes with the retirement, and the comparison below counts such a program apart, named. A second one: a loop's condition stands in the Go twice, before the loop and at its
+end, so one that defines a label (that `goto`'s) defined it twice, which Go refuses; cf2g still does, and `flatc` enters such a loop at
+its condition, written once.
+
+**What takes the old route's place in its other users, at the retirement.** `arbace.kernel.flatdiff` (`translate!`, flat-diff's Go road)
+puts `flataot/checked-translate` and `flataot/program-pre` in cf2g's place: it will call `cf2g/translate` with `aotlib/program-pre` as they
+stand, since cf2g's `translate` is then the core's route, and its plants stay rebindings of `flat`'s and `flatc`'s vars. The count of functions
+goes with the second compiler it told apart. `arbace.kernel.flatstore` binds `flatc/*through*` around `compile-unit`: the hook moves
+into `compile-functions`, which `compile-unit` then reaches by `cf2g/translate`, and is given the command and its number as now.
 
 Decisions (each recommendation taken in the build, confirmed as built by the user, 2026-12-22):
 
@@ -30850,7 +30872,8 @@ it is asked as it stood before; what it wrote is kept and made again on the prog
 
 ### 39.4 flatc, and a declaration's text (arbace.kernel.flatstore, arbace.kernel.goprint)
 
-Of other units flatc reads two facts, whether a static is thread-local and whether a function has code; they are in the key. It also
+Of other units flatc reads two facts, whether a static is thread-local and whether a function has code; they are in the key, and so
+is the program's one, whether its loops count against the preemption budget (`flatc/*watch*`, by the functions' names: §12.10). It also
 writes the functions', the statics' and the wide constants' indices without looking into them. So a command is compiled with a mark for each
 index and its Go text kept with the marks, filled in at the link: a string more in one function moves no other's entry.
 
@@ -35013,6 +35036,12 @@ thirteen calls that g++ and clang++ resolve alike, the checker still gets five w
 of two derived classes, two references to pointers that differ in qualifiers (both of `f(int *&&)` beside `f(const int *&&)` and of `const int
 *const *const &` beside `int *const *const &`), refused as ambiguous; a pointer to a const array taken by `void *`; and a pointer to volatile
 taken by `int *`, then refused. One rule for both is a later branch's, with the checker's records renewed.
+
+**A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
+`decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second
+operand not substituted when the first decides ([temp.constr.op]/3-4). One asymmetry stays: in the code generator a disjunction's first
+operand whose substitution fails is false and the second decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++
+has it; the checker still takes that failure for the whole constraint's, not satisfied, its explanation kept, until a branch renews its records.
 
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
