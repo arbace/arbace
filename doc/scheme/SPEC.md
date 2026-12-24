@@ -698,3 +698,11 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   back over (`unget-char` then: `cannot unget`). A bad utf-8 sequence is Chez's: a lead byte `C2` to `F4` and the continuation
   bytes that follow it up to its length, one replacement whether cut short or whole and refused (`E0 80`, `ED A0 80`, `F4 90 80
   80` one; `C0 80` and `F5 80` two).
+- PQ7 (row `si/ports-pq7`, the golden si's own model, built as recommended, not ruled by the user): `set-port-position!`
+  empties the buffer above, so the next read fills it anew, naming itself (2000 `A` then `FF 42`, five `read-char`s, the
+  position set to 1990: the first `get-char` raises, named `get-char`, and the next reads `#\B`). Unknown: how Chez repositions
+  a transcoded utf-8 port and its buffer (no Chez run).
+- Unknown, not probed on Chez (R1 to R3, the probe kept outside git): whether Chez's `parameterize` calls a
+  parameter's converter on exit and on a re-entry by a continuation. si calls it once, on the first entry (a body entered twice:
+  1 call; a converter `(* x 10)` and `(e 7)` in the body: `e` is 10 after); were Chez's swap to set `(p y)` on exit too, it
+  would give 2 calls and `e` 100 after.
