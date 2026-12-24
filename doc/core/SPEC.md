@@ -7749,7 +7749,8 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
    *Aligned by its size* (c-align16-1224; `seen-align`): an array, structure or union of 16 bytes or more that the unit defines and whose
    address a function casts to an integer (`(uintptr_t)a`, `(long)&s.m`, `(long)(a + n)`) has the builder's alignment, gcc's on x86-64
    (doc/c/SPEC.md §14): the wrapper, as an `aligned` one's. An address first kept in a pointer, given to a function or cast in a
-   static's initializer is not followed, and the object keeps its type's alignment.
+   static's initializer is not followed, and the object keeps its type's alignment. A string literal keeps its code unit's (the builder's
+   is 8 from 31 bytes on).
 3. *A designated initializer whose values have effects* : K3-D22.
 4. *An asm operand that is a constant under a register's constraint* (`"r" (3 * 8)`, an enumerator): written by the shim, of its own
    type (`asm-const`).

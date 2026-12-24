@@ -398,6 +398,12 @@
     (dotimes [i (alength b)] (.append sb (format "%02x" (bit-and 0xff (aget b i)))))
     (str sb)))
 
+(defn- string-align
+  "A string literal's alignment, its array of n bytes, the NUL's with them: its code unit's, and 8 from 31 bytes on, as gcc on x86-64
+  but at -Os (ix86_constant_alignment; c-align16-1224). CI_ALIGN_MUTANT=string: its code unit's."
+  ^long [^long n ^long esize]
+  (max 1 esize (if (and (>= n 31) (not= "string" (System/getenv "CI_ALIGN_MUTANT"))) 8 1)))
+
 (defn- string-static
   "A string literal's array (its code units of `esize` bytes and the NUL) in read-only memory: its index."
   [^bytes bs ^long esize]
@@ -412,7 +418,7 @@
         (let [i (swap! (:nstatic *p*) inc)
               n (+ (alength bs) esize)]
           (.put ss k i)
-          (emit! (list 'static i n (max 1 esize) 1))
+          (emit! (list 'static i n (string-align n esize) 1))
           (when (pos? (alength bs)) (emit! (list 'data i 0 hx)))
           i)))))
 
@@ -1247,17 +1253,23 @@
 
 (declare flex-extra int-of)
 
+(defn- va-list?
+  "Whether t is va_list, x86-64's struct __va_list_tag[1] (the checker's va-list-forms)."
+  [t]
+  (let [t (under t) e (when (and (= :array (:k t)) (= 1 (:n t))) (under (:of t)))]
+    (boolean (and (= :struct (:k e)) (:rec e) (= "__va_list_tag" (str (.get ^HashMap (:rec e) :tag)))))))
+
 (defn- room-align
   "c-align16-1224: the alignment an array, a structure or a union has from its size, as gcc on x86-64 (1 for any other type). A
   static one (STATIC): 32 for 32 bytes or more, 16 for 16, 8 for 8 (ix86_data_alignment), but 16 at most in a thread's storage
-  (:tls). An automatic one: 16 for 16 or more (ix86_local_alignment). The psABI promises the arrays' 16 (3.1.2). ci's one layout is
-  both hosts'. CI_ALIGN_MUTANT=room: 1."
+  (:tls). An automatic one: 16 for 16 or more, but a va_list's its type's 8 (ix86_local_alignment). The psABI promises the arrays' 16 (3.1.2). ci's one layout is
+  both hosts'. CI_ALIGN_MUTANT=room: 1; va-list: a va_list as any array."
   ^long [t static]
   (if (or (not (contains? #{:array :struct :union} (:k (under t)))) (= "room" (System/getenv "CI_ALIGN_MUTANT")))
     1
     (let [n (long (or (try (size-of t) (catch Exception _ nil)) 1))]
       (cond (and static (not= :tls static) (>= n 32)) 32
-            (>= n 16) 16
+            (and (>= n 16) (or static (not (va-list? t)) (= "va-list" (System/getenv "CI_ALIGN_MUTANT")))) 16
             (and static (>= n 8)) 8
             :else 1))))
 
@@ -7939,7 +7951,7 @@
                                                    (or (.get ss k)
                                                        (let [ix (next-static [:str esize hx])]
                                                          (.put ss k ix)
-                                                         (emit! (list 'static ix n (max 1 esize) 1))
+                                                         (emit! (list 'static ix n (string-align n esize) 1))
                                                          (when (pos? (count hx)) (emit! (list 'data ix 0 hx)))
                                                          ix)))))))))))
                      (let [d (ArrayList.) t (subst i (:text item) d)] (vreset! item-dropped d) t)))
