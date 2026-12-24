@@ -5,7 +5,8 @@
   carriage return (with its newline) the ends of a statement. A text is read as ISO-8859-1, a character a byte.
 
   A token is a vector [KIND START END VALUE WS]: KIND :ident, :int (VALUE the integer; a character literal too),
-  :local (a local label's reference `1f` or `2b`, VALUE [N :f]), :float (VALUE its text), :string (VALUE its bytes, the
+  :local (a local label's reference `1f` or `2b`, VALUE [N :f]), :float (VALUE its text), :error (a string or character
+  literal llvm-mc refuses: VALUE its words; repr-asm-escapes-1224), :string (VALUE its bytes, the
   escapes decoded), :punct (VALUE the punctuator's text: `,` `(` `<<` ...), :dot (`.` alone), :other (a character no
   token starts with: VALUE it); WS true when white space or a comment precedes it inside its statement. START and END
   are the offsets of its text.
@@ -124,49 +125,69 @@
 
 (defn- octal? [^long c] (<= 48 c 55))
 
+(defn- line-end
+  "An unterminated string's end: its first line's (the newline after its quote at i), else e (the text's end): nothing after
+  the error is read, and its statement's text stays its line (repr-asm-escapes-1224; mc-asmparser/quoted.s's err.s)."
+  ^long [^String s ^long i ^long e] (let [nl (.indexOf s "\n" (int i))] (if (neg? nl) e nl)))
+
 (defn lex-string
-  "[END VALUE] of the string whose `\"` is at `i`: GNU as's escapes decoded (\\b \\f \\n \\r \\t \\\" \\\\, \\ooo octal, \\xhh
-  hex, any other character itself), as LLVM's parseEscapedString. An unterminated string ends at the line's end."
+  "[END VALUE ERROR] of the string whose `\"` is at `i`: its escapes decoded as llvm-mc 23.1.5's parseEscapedString decodes
+  them (\\b \\f \\n \\r \\t \\\" \\\\, \\ooo octal, \\xh... hex, its low byte), ERROR nil or the words it refuses the string with
+  (repr-asm-escapes-1224), the first: an escape it does not know (`\\q`, `\\a`, `\\'`, a backslash before a new line) \"invalid
+  escape sequence (unrecognized character)\", `\\x` without a hex digit \"invalid hexadecimal escape sequence\", an octal past
+  255 \"invalid octal escape sequence (out of range)\", a string not closed \"unterminated string constant\" (VALUE nil, END its
+  first line's end, line-end). A
+  new line inside a string is kept, its CR alone of a CR LF (llvm-mc warns \"unterminated string; newline inserted\"). The
+  statement whose token it is is refused by those words (arbace.repr.asm.gnu), not the lexer, so a macro's body, lexed for its
+  .endm, is not. Plan 9's strings (`*dialect*`'s :p9) as before: one ends at its line's end, an escape it does not know or a
+  `\\x` without a digit its character."
   [^String s ^long i]
-  (let [b (StringBuilder.)]
-    (loop [j (inc i)]
+  (let [b (StringBuilder.) p9? (:p9 *dialect*)]
+    (loop [j (inc i) err nil]
       (let [c (ch s j)]
         (cond
-          (or (= c -1) (= c 10)) [j nil]
-          (= c 34) [(inc j) (str b)]
+          (= c -1) (if p9? [j nil nil] [(line-end s i j) nil "unterminated string constant"])
+          (and (= c 10) p9?) [j nil nil]
+          (= c 34) [(inc j) (str b) err]
+          (and (= c 10) (> j (inc i)) (= 13 (ch s (dec j)))) (recur (inc j) err)
           (= c 92)
           (let [d (ch s (inc j))]
             (cond
               (octal? d)
-              (let [e (loop [k (inc j) n 0] (if (and (< n 3) (octal? (ch s k))) (recur (inc k) (inc n)) k))]
-                (let [v (Long/parseLong (subs s (int (inc j)) (int e)) 8)]
-                  ;; (parseEscapedString's own refusal, sizes-1224: `\\777` was `\\377`)
-                  (when (> v 255) (throw (ex-info "invalid octal escape sequence (out of range)" {:asm/refused :syntax})))
-                  (.append b (char v)))
-                (recur (long e)))
+              (let [e (loop [k (inc j) n 0] (if (and (< n 3) (octal? (ch s k))) (recur (inc k) (inc n)) k))
+                    v (Long/parseLong (subs s (int (inc j)) (int e)) 8)]
+                ;; (parseEscapedString's own refusal, sizes-1224: `\\777` was `\\377`)
+                (.append b (char (bit-and v 255)))
+                (recur (long e) (or err (when (> v 255) "invalid octal escape sequence (out of range)"))))
               (and (contains? #{120 88} d) (hex-digit? (ch s (+ j 2))))
               (let [e (skip-while s (+ j 2) hex-digit?)]
                 (.append b (char (bit-and (.longValue (BigInteger. (subs s (int (+ j 2)) (int e)) 16)) 255)))
-                (recur (long e)))
-              (= d -1) [(inc j) nil]
+                (recur (long e) err))
+              (and (contains? #{120 88} d) (not p9?)) (recur (+ j 2) (or err "invalid hexadecimal escape sequence"))
+              (= d -1) (if p9? [(inc j) nil nil] [(line-end s i (inc j)) nil "unterminated string constant"])
               :else
-              (do (.append b (char (case (int d) 98 8, 102 12, 110 10, 114 13, 116 9, d)))
-                  (recur (+ j 2)))))
-          :else (do (.append b (char c)) (recur (inc j))))))))
+              (let [v (case (int d) 98 8, 102 12, 110 10, 114 13, 116 9, 34 34, 92 92, nil)]
+                (cond v (do (.append b (char v)) (recur (+ j 2) err))
+                      p9? (do (.append b (char d)) (recur (+ j 2) err))
+                      :else (recur (+ j 2) (or err "invalid escape sequence (unrecognized character)"))))))
+          :else (do (.append b (char c)) (recur (inc j) err)))))))
 
 (defn- lex-char
-  "[END VALUE] of a character literal at `i` (`'a`, `'a'`, `'\\n'`)."
+  "[END VALUE ERROR] of a character literal at `i` (`'a'`, `'\\n'`), as llvm-mc's LexSingleQuote: an escape's character its own
+  where it knows none (`'\\q'` q); one not closed after its character \"single quote way too long\" (`'a`, `'ab'`, `'\\x41'`), at
+  the text's end \"unterminated single quote\" (repr-asm-escapes-1224), each VALUE nil. Plan 9's (`*dialect*`'s :p9) as before:
+  its closing quote optional."
   [^String s ^long i]
-  (let [c (ch s (inc i))]
+  (let [p9? (:p9 *dialect*) c (ch s (inc i))
+        esc? (= c 92) d (when esc? (ch s (+ i 2)))
+        e (if esc? (+ i 3) (+ i 2))]
     (cond
-      (= c -1) [(inc i) nil]
-      (= c 92)
-      (let [d (ch s (+ i 2))
-            v (case (int d) 98 8, 102 12, 110 10, 114 13, 116 9, 39 39, 34 34, 92 92, d)
-            e (+ i 3)]
-        [(if (= (ch s e) 39) (inc e) e) v])
+      (or (= c -1) (and esc? (= d -1))) [(if esc? (+ i 2) (inc i)) nil (when-not p9? "unterminated single quote")]
       :else
-      (let [e (+ i 2)] [(if (= (ch s e) 39) (inc e) e) c]))))
+      (let [v (if esc? (case (int d) 98 8, 102 12, 110 10, 114 13, 116 9, 39 39, 34 34, 92 92, d) c)]
+        (cond (= (ch s e) 39) [(inc e) v nil]
+              p9? [e v nil]
+              :else [e nil "single quote way too long"])))))
 
 (def ^:private puncts2 #{"<<" ">>" "<=" ">=" "<>" "==" "!=" "&&" "||" "->"})
 
@@ -227,11 +248,11 @@
         (let [e (skip-while s (inc i) #(contains? #{48 49} %))]
           (recur (long e) false (conj! toks [:int i e (big (subs s (int (inc i)) (int e)) 2) ws]) cc))
         (= c 34)
-        (let [[e v] (lex-string s i)]
-          (recur (long e) false (conj! toks (if v [:string i e v ws] [:other i e "\"" ws])) cc))
+        (let [[e v err] (lex-string s i)]
+          (recur (long e) false (conj! toks (cond err [:error i e err ws] v [:string i e v ws] :else [:other i e "\"" ws])) cc))
         (= c 39)
-        (let [[e v] (lex-char s i)]
-          (recur (long e) false (conj! toks (if v [:int i e (long v) ws] [:other i e "'" ws])) cc))
+        (let [[e v err] (lex-char s i)]
+          (recur (long e) false (conj! toks (cond err [:error i e err ws] v [:int i e (long v) ws] :else [:other i e "'" ws])) cc))
         :else
         (let [two (when (< (inc i) (.length s)) (subs s (int i) (int (+ i 2))))]
           (if (or (contains? puncts2 two) (and high? (= two "@>")))

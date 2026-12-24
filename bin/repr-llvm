@@ -41,7 +41,7 @@
 #                                              modules, each one change meant to be invalid, into OUT/, OUT/mutants.list;
 #                                              FAMILY: base, attrs, cc, musttail, bundles, ... (arbace.repr.llvm.mutate/families)
 #   bin/repr-llvm probes-check                 (LLS30 revisited) every probe's reviewed `; verdict:` and `; rule:` lines held to their form
-#   bin/repr-llvm probes-oracle [REF]          (the oracle tier, no tool run) the probes' stated verdicts against opt's record, each flipped a control
+#   bin/repr-llvm probes-oracle [REF]          (the oracle tier, no tool run) the probes' stated verdicts against opt's record (a `; opt:` line in its place where ours refuses by its own rule), each flipped a control
 #   bin/repr-llvm judge-out-check              (the user's rule) test/llvm/judge-out.tsv: every case left to opt's record has its row and reason
 #   bin/repr-llvm reviewed-check [TABLE]       (D1120-1 (a)) test/llvm/llvmtest-reviewed.tsv's reviewed verdicts checked: each a module of
 #                                              verify-llvmtest its RUN lines leave without one, its BASIS a RUN line and a source line; nothing run
@@ -456,7 +456,8 @@ case ${1:-} in
     REPR_LLVM_THREADS=${REPR_LLVM_THREADS:-4} arbace_tool -m arbace.repr.llvm verify-list "$work/print.list" "$work/verify-print.tsv" > "$work/verify-print.log"
     awk -F'\t' -v w="$work" 'FILENAME == ARGV[1] { o[$1] = $2; next } FILENAME == ARGV[2] { p[$1] = $2; next }
       NF { f = w "/print/" $1 ".ll"; acc = (getline l < f) >= 0; close(f)
-           if (!acc || p[$1] == "") v = "none"; else v = (o[$1] == p[$1]) ? "same" : "differs"
+           # llvm-verify-1224: a crash of the verifier on either side is its own, never the same verdict
+           if (!acc || p[$1] == "") v = "none"; else if (o[$1] == "crash" || p[$1] == "crash") v = "crash"; else v = (o[$1] == p[$1]) ? "same" : "differs"
            print $1 "\t" v "\t" o[$1] "\t" p[$1] }' "$work/verify-orig.tsv" "$work/verify-print.tsv" "$list" > "$work/verifier.tsv"
     llvm_as=${REPR_LLVM_AS:-/usr/lib/llvm23/bin/llvm-as}
     [ -x "$llvm_as" ] || llvm_as=
@@ -519,7 +520,7 @@ case ${1:-} in
     # a check: every form equal, no judge differing, every file judged same by one of them (review 007's finding 11): the own
     # verdict (the forms and the verifier) in mode own, an object or bitcode judge in record and live
     [ "$nf" -gt 0 ] && [ "$nok" = "$nf" ] && [ "$nf" = "$(grep -c . "$list")" ] && [ "$ctl" = 0 ] || exit 1
-    awk -F'\t' '$2 == "differs" || $2 == "unjudged" { d = 1 } END { exit d }' "$work/verifier.tsv" "$work/objects.tsv" "$work/bitcode.tsv" || exit 1
+    awk -F'\t' '$2 == "differs" || $2 == "unjudged" || $2 == "crash" { d = 1 } END { exit d }' "$work/verifier.tsv" "$work/objects.tsv" "$work/bitcode.tsv" || exit 1
     if [ "$mode" != own ]; then
       judged=$(cat "$work/objects.tsv" "$work/bitcode.tsv" | awk -F'\t' '$2 == "same" { print $1 }' | sort -u | wc -l)
       [ "$judged" = "$nf" ]
@@ -653,26 +654,50 @@ case ${1:-} in
     # (REF, default test/llvm/ref-opt23.edn: :verdict and :first, by id; the record's :ll may predate the verdict lines, comments only):
     # `agree` (the verdict, and the stated message within opt's first), `verdict` or `message` (differs), `out` (left to the record, not
     # compared), `none` (no record); controls: every stated verdict flipped (invalid or debug to valid, valid to invalid) must not agree.
-    # Exit 1 on a difference or a control that agrees
+    # A probe ours refuses by its own rule where opt takes the module (main's ruling, 2026-12-24: a number the lexer wraps is another
+    # program) says opt's verdict too, a line `; opt: VERDICT REASON` beside its `; verdict:`: opt's record is held to that line (a
+    # record against it is the difference `opt`), the probe counted apart ("refused by our own rule"), its flipped control the `; opt:`
+    # line's; a `; opt:` line that states the probe's own verdict is `stale`, an error. Both are planted on the first such probe (its
+    # two controls). Exit 1 on a difference, a stale line, a control that agrees or a planted one not caught
     ref=${2:-$optref} st=0
     awk -F'\t' 'NF { print $1 "\t" $2 }' "$root/test/llvm/probes.list" | while IFS=$'\t' read -r n f; do
-      printf '%s\t%s\n' "$n" "$(grep -m1 '^; verdict: ' "$root/$f" | sed 's/^; verdict: *//')"
+      printf '%s\t%s\t%s\n' "$n" "$(grep -m1 '^; verdict: ' "$root/$f" | sed 's/^; verdict: *//')" "$(grep -m1 '^; opt: ' "$root/$f" | sed 's/^; opt: *//')"
     done > "$TMPDIR/probes-oracle.$$"
-    awk -F'\t' -v ref="$ref" 'BEGIN { while ((getline l < ref) > 0) if (l ~ /^\{:id "/) { id = l; sub(/^\{:id "/, "", id); sub(/".*/, "", id)
+    # shellcheck disable=SC2016
+    po_awk='BEGIN { while ((getline l < ref) > 0) if (l ~ /^\{:id "/) { id = l; sub(/^\{:id "/, "", id); sub(/".*/, "", id)
             v = l; if (match(v, /:verdict :[a-z]+/)) v = substr(v, RSTART + 10, RLENGTH - 10); else v = ""
             m = ""; if (match(l, /:first "([^"\\]|\\.)*"/)) { m = substr(l, RSTART + 8, RLENGTH - 9); gsub(/\\"/, "\"", m); gsub(/\\\\/, "\\", m) }
             V[id] = v; M[id] = m } }
       { w = $2; m = w; sub(/ .*/, "", w); if (m == w) m = ""; else sub(/^[a-z]+ +/, "", m)
         if (w == "out" || w == "") { o++; print "out " $1; next }
         if (!($1 in V)) { nn++; print "none " $1; next }
+        if ($3 != "") { ow = $3; sub(/ .*/, "", ow)
+          if (ow == w) { stale++; print "stale " $1 ": its ; opt: line states its own verdict, " w; next }
+          if (ow != V[$1]) { c["opt"]++; print "opt " $1 ": ; opt: " ow ", opt'"'"'s record " V[$1] " \"" M[$1] "\""; next }
+          own++; fw = (ow == "valid") ? "invalid" : "valid"; if (fw == V[$1]) { cp++; print "control agrees: " $1 " ; opt: flipped to " fw } else cf++
+          next }
         r = (w != V[$1]) ? "verdict" : (m != "" && index(M[$1], m) == 0) ? "message" : "agree"
         c[r]++; if (r != "agree") print r " " $1 ": stated " w (m != "" ? " \"" m "\"" : "") ", opt " V[$1] " \"" M[$1] "\""
         fw = (w == "valid") ? "invalid" : "valid"; if (fw == V[$1]) { cp++; print "control agrees: " $1 " flipped to " fw } else cf++ }
-      END { printf "probes-oracle: %d stated, %d agree with opt'"'"'s record, %d verdicts and %d messages differ, %d out, %d not recorded; controls: %d flipped verdicts, %d agree (each must not)\n", \
-              c["agree"] + c["verdict"] + c["message"], c["agree"], c["verdict"], c["message"], o, nn, cf + cp, cp
-            exit (c["verdict"] + c["message"] + nn + cp > 0) }' "$TMPDIR/probes-oracle.$$" > "$TMPDIR/probes-oracle.$$.out" || st=$?
+      END { printf "probes-oracle: %d stated, %d agree with opt'"'"'s record, %d verdicts and %d messages differ, %d out, %d not recorded; %d refused by our own rule where opt takes them (%d against their ; opt: line, %d stale); controls: %d flipped verdicts, %d agree (each must not)\n", \
+              c["agree"] + c["verdict"] + c["message"] + own + c["opt"] + stale, c["agree"], c["verdict"], c["message"], o, nn, own, c["opt"], stale, cf + cp, cp
+            exit (c["verdict"] + c["message"] + c["opt"] + stale + nn + cp > 0) }'
+    awk -F'\t' -v ref="$ref" "$po_awk" "$TMPDIR/probes-oracle.$$" > "$TMPDIR/probes-oracle.$$.out" || st=$?
     grep -v '^out \|^none ' "$TMPDIR/probes-oracle.$$.out" || true
-    rm -f "$TMPDIR/probes-oracle.$$" "$TMPDIR/probes-oracle.$$.out"; exit "${st:-0}" ;;
+    # the two planted controls on the first probe with a `; opt:` line: that line made the probe's own verdict (stale), and made a
+    # verdict neither its own nor its line's, which opt's record contradicts (a difference); each must fail by its name
+    pl=$(awk -F'\t' '$3 != "" { print; exit }' "$TMPDIR/probes-oracle.$$")
+    if [ -z "$pl" ]; then echo "probes-oracle: no probe with a ; opt: line, its controls not run"
+    else
+      IFS=$'\t' read -r pn pw po <<< "$pl"; po=${po%% *}
+      for k in stale opt; do
+        if [ $k = stale ]; then printf '%s\t%s\t%s\n' "$pn" "$pw" "${pw%% *} (planted)"; else printf '%s\t%s\t%s\n' "$pn" "$pw" "$(for x in valid invalid debug; do [ "$x" = "${pw%% *}" ] || [ "$x" = "$po" ] || { echo "$x"; break; }; done) (planted)"; fi > "$TMPDIR/probes-oracle.$$.ctl"
+        if awk -F'\t' -v ref="$ref" "$po_awk" "$TMPDIR/probes-oracle.$$.ctl" > "$TMPDIR/probes-oracle.$$.ctlout" || ! grep -q "^$k $pn: " "$TMPDIR/probes-oracle.$$.ctlout"; then
+          echo "probes-oracle: FAIL the planted control $k on $pn was not caught"; st=1
+        else echo "probes-oracle: the planted control $k on $pn caught: $(grep "^$k $pn: " "$TMPDIR/probes-oracle.$$.ctlout")"; fi
+      done
+    fi
+    rm -f "$TMPDIR/probes-oracle.$$" "$TMPDIR/probes-oracle.$$.out" "$TMPDIR/probes-oracle.$$.ctl" "$TMPDIR/probes-oracle.$$.ctlout"; exit "${st:-0}" ;;
   judge-out-check)
     # judge-out-check (the user's rule of 2026-11-20; llvm-judge-1120): test/llvm/judge-out.tsv, the cases out of the judge's cases, held
     # to the checks: every module of verify-llvmtest's lists and of the probes that its own verdict leaves to opt's record (`-`, with
@@ -953,7 +978,9 @@ case ${1:-} in
     if [ -n "${REPR_LLVM_KNOWN:-}" ] && [ -f "$REPR_LLVM_KNOWN" ]; then
       nk=$(awk -F'\t' 'NR == FNR { k[$1] = 1; next } $2 == "differs" && ($1 in k)' "$REPR_LLVM_KNOWN" "$work/full.tsv" | wc -l)
     fi
-    echo "verify-check: $sv of $n verdicts as the reference's ($nown by their own verdict, $((n - nown)) opt's, $mode); $sm of $ninv rejections with the reference's message; $nf of $nfo whole stderr equal to opt's${REPR_LLVM_KNOWN:+ ($nk more differ in the known classes)}"
+    # llvm-verify-1224: the modules whose check crashed (verdict crash), the verifier's fault, counted apart
+    ncr=$(awk -F'\t' '$3 == "crash"' "$work/verify.tsv" | wc -l)
+    echo "verify-check: $sv of $n verdicts as the reference's ($nown by their own verdict, $((n - nown)) opt's, $mode); $sm of $ninv rejections with the reference's message; $nf of $nfo whole stderr equal to opt's${REPR_LLVM_KNOWN:+ ($nk more differ in the known classes)}; $ncr crashed (Arbace's verifier's, counted apart, never LLVM's refusal)"
     # the negative controls (GTS81 (a)): ID SUBJECT REFERENCE; the SUBJECT's verify output judged against the REFERENCE's reference
     # (its own verdict, or opt's) by the judge above: the verdict, the message, opt's whole stderr; each must differ somewhere
     ctl=0

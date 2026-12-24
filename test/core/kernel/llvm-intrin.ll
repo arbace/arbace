@@ -380,12 +380,12 @@ define i32 @main() {
   %t40 = zext i8 %t38 to i32
   %t41 = call i32 (ptr, ...) @printf(ptr @.sd, i32 %t39, i32 %t40)
   %t42 = call i32 @llvm.usub.sat.i32(i32 5, i32 7)
-  %t43 = sext i32 %t42 to i32
-  %t44 = zext i32 %t42 to i32
+  %t43 = add i32 %t42, 0
+  %t44 = add i32 %t42, 0
   %t45 = call i32 (ptr, ...) @printf(ptr @.sd, i32 %t43, i32 %t44)
   %t46 = call i32 @llvm.usub.sat.i32(i32 7, i32 5)
-  %t47 = sext i32 %t46 to i32
-  %t48 = zext i32 %t46 to i32
+  %t47 = add i32 %t46, 0
+  %t48 = add i32 %t46, 0
   %t49 = call i32 (ptr, ...) @printf(ptr @.sd, i32 %t47, i32 %t48)
   %t50 = call i8 @llvm.sadd.sat.i8(i8 100, i8 100)
   %t51 = sext i8 %t50 to i32

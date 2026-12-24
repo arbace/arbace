@@ -8,6 +8,60 @@
 
 ;; ---------------------------------------------------------------- the reader
 
+(defn- told-name
+  "The name NM of a record's local ADT with the disambiguators its DefId's path writes (`main::A`, `DefId(0:20 ~ rd1[8076]::main::A#2)`:
+  `main::A{2}`, collect's *distinct-paths* text); NM itself where the path has none"
+  [nm did]
+  (if-let [[_ path] (re-matches #"DefId\(0:\d+ ~ [^\[]+\[[0-9a-f]+\]::(.*)\)" (str did))]
+    (let [ps (str/split path #"::") ns (str/split nm #"::") k (- (count ps) (count ns))
+          t (str/join "::" (map-indexed (fn [i s] (let [[_ x d] (re-matches #"([^#{}]+)#(\d+)" (nth ps (+ i k) ""))]
+                                                    (if (and d (= x (str/replace s "r#" ""))) (str s "{" d "}") s)))
+                                        ns))]
+      ;; (a name that does not end as its path does: the path beside it)
+      (if (and (= t nm) (re-find #"[^#{}:]#\d+(::|$)" path)) (str nm "{" path "}") t))
+    nm))
+
+(defn- told
+  "[X with the types of blocks told apart, the local ADTs' names it holds, in its structure's order]; TEXTS an atom, each type's text to those it
+  is told apart as. A type is told by its structure, whose ADTs have DefIds, never by its text's words: a text whose structure holds a block's
+  type gets the names beside it (`(main::A, main::A) [main::A main::A{1}]`), a key of its own. What the structure does not say (a function
+  pointer's types, a trait object's) no layout depends on. A closure keeps its text, by which its definition is found"
+  [texts x]
+  (cond (seq? x) (let [ps (mapv #(told texts %) x) xs (map first ps) names (vec (mapcat second ps)) h (first x)]
+                   (cond (and (= 'adt h) (string? (nth x 1 nil)) (str/starts-with? (str (nth x 2 nil)) "DefId(0:"))
+                         (let [nm (told-name (nth x 1) (nth x 2))] [(apply list h nm (drop 2 xs)) (into [[(nth x 1) nm]] names)])
+                         (and (= 'ty h) (string? (nth x 1 nil)) (seq names))
+                         (let [old (nth x 1) st (nth x 2 nil)
+                               t (cond (or (every? (fn [[a b]] (= a b)) names) (and (seq? st) (= 'closure (first st)))) old
+                                       ;; (the ADT itself: ours' own text)
+                                       (and (= 1 (count names)) (= old (ffirst names))) (second (first names))
+                                       :else (str old " [" (str/join " " (map second names)) "]"))]
+                           (swap! texts update old (fnil conj #{}) t)
+                           [(apply list h t (drop 2 xs)) names])
+                         :else [(apply list xs) names]))
+        (vector? x) (let [ps (mapv #(told texts %) x)] [(mapv first ps) (vec (mapcat second ps))])
+        (map? x) [(into (empty x) (map (fn [[k v]] [(first (told texts k)) (first (told texts v))])) x) []]
+        :else [x []]))
+
+(defn blocks-told
+  "A record's forms, read from TEXT, with the types that blocks of one function declare under one name told apart (told): rustc's text calls them
+  all `main::A`, so that a function or a layout found by it was the first's. The record's own table of layouts is by that text: an entry whose
+  text stands for one type is that type's, one that stands for more is left out (mono's own are taken)"
+  [text forms]
+  (if-not (re-find #"DefId\(0:\d+ ~ [^)\"]*::[^#{}:)\"]+#\d" text)
+    forms
+    (let [texts (atom {}) layouts? (fn [f] (and (seq? f) (= "layouts" (name (first f)))))
+          forms (mapv (fn [f] (if (layouts? f) f (first (told texts f)))) forms)]
+      (mapv (fn [f] (if (layouts? f)
+                      (apply list (first f) (into {} (keep (fn [[k v]] (let [ts (get @texts k)] (case (count ts) 0 [k v] 1 [(first ts) v] nil)))) (second f)) (drop 2 f))
+                      f))
+            forms))))
+
+(defn told?
+  "Whether the type form T is one blocks-told gave a text of its own, or holds one: rustc's text of a constant of it names no one item"
+  [t]
+  (boolean (some #(and (seq? %) (= 'adt (first %)) (string? (second %)) (re-find #"\{[^{}#]*\d\}" (second %))) (tree-seq coll? seq t))))
+
 (defn read-all
   "A `--mir-data` file: {:bodies [map ...] :layouts {TYPE-TEXT map}}. The bodies in rustc's order (the `mir/body` and
   `mir/trivial-const` forms' maps, with :form :body or :trivial-const); the layouts the helper's `layout_of` gave the

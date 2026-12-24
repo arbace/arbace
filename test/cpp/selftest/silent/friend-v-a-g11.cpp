@@ -1,0 +1,4 @@
+// a32a's review of cpp-friends-1224 at 206aeb9495, its a/g11 (cpp-friends-review-1224.md); at C++23 clang 1 1 1 ; gxx 1 1 1 ; 
+extern "C" int printf(const char *, ...);
+template<class... X> void out(X... x) { ((void)printf("%d ", (int)x), ...); printf("\n"); }
+template<class T> struct V {}; struct A { private: int p = 1; template<class T> friend constexpr bool f(T, V< T >); template<template<class> class W, class T> friend constexpr bool g(T, W<T>); template<class... T> friend constexpr bool h(T...); }; template<class U> constexpr bool f(U t, V<U>) { return requires { t.p; }; } template<template<class> class Z, class Y> constexpr bool g(Y t, Z<Y>) { return requires { t.p; }; } template<class... P> constexpr bool h(P... x) { return requires { (x.p, ...); }; } int main() { out(f(A(), V<A>()), g(A(), V<A>()), h(A())); }

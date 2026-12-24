@@ -474,3 +474,8 @@ def f_constants(g):
 
 
 FAMILIES = [v for k, v in sorted(globals().items()) if k.startswith("f_")]
+# The families whose programs leave a thread alive on purpose past their main, a daemon java 26 ends with the JVM (none: gen.py's
+# programs start no thread). gen.py marks such a program with a file "leaves" beside its Main.java; judge.py takes a thread left
+# over past the class road's wait ("left over: THREAD, of OWNER") as its own class only in a program so marked, a fault in any
+# other (a real hang would hide in the class: main's bound on jvm-load-checks-1224's item 5).
+LEAVES = set()
