@@ -200,13 +200,16 @@
             (when (> (conv int (.-Len in)) n)
               (return nil (.pageFault c (.-FaultAddr (.-AS c)) emu/FaultFetch "fetch")))
             ;; (dropped-words-2-1224: a lock prefix on an instruction that takes none is #UD, Intel SDM vol. 2A, LOCK. LLVM's decoder
-            ;; gives the prefix as an instruction of its own, LOCK_PREFIX, which famMisc ran as a nop: `f0 89 fb` (lock movl %edi,
-            ;; %ebx) was a plain mov. The instruction after it, decoded from the bytes fetched, must be lockable; one past them is
-            ;; left to run, as before)
-            (when (== (.-Name in) "LOCK_PREFIX")
-              (let [(values nx r2) (Decode (subslice buf (.-Len in)) false)]
-                (when (and (== r2 DecOK) (!= nx nil) (<= (+ (conv int (.-Len in)) (conv int (.-Len nx))) n) (not (lockable (.-Name nx))))
-                  (return nil (.raise c SIGILL rip (fmt/Sprintf "invalid instruction % x at %#x (a lock prefix on %s)" (subslice buf _ (min n 4)) rip (.-Name nx))))))))
+            ;; gives an f0 at the start as an instruction of its own, LOCK_PREFIX, which famMisc ran as a nop: `f0 89 fb` (lock movl
+            ;; %edi, %ebx) was a plain mov. The instruction a run of them locks (`f0 f0 01 07` the CPU's add), decoded from the bytes
+            ;; fetched, must be lockable; one past them is left to run, as before. After 66, 67 or a segment byte the decoder keeps
+            ;; the f0 on the instruction (Lock), abf570's reading: `66 f0 89 fb` had run as the mov)
+            (let [locked ""]
+              (if (== (.-Name in) "LOCK_PREFIX")
+                (set! locked (lockedName buf n))
+                (when (.-Lock in) (set! locked (.-Name in))))
+              (when (and (!= locked "") (not (lockable locked)))
+                (return nil (.raise c SIGILL rip (fmt/Sprintf "invalid instruction % x at %#x (a lock prefix on %s)" (subslice buf _ (min n 4)) rip locked))))))
 
           (case [DecUnsupported]
             (return nil (.raise c SIGILL rip (fmt/Sprintf ":unimplemented encoding % x at %#x" (subslice buf _ (min n 4)) rip))))
@@ -333,6 +336,15 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; operands
+
+(go/func lockedName "lockedName is the name of the instruction that a run of LOCK_PREFIX at buf's start locks (LLVM's decoder gives each\nf0 there as an instruction of its own: `f0 f0 01 07` locks ADD32mr), \"\" when it does not decode within the n bytes fetched.\n" ^string [^{:tag (slice byte)} buf ^int n]
+  (let [off 0]
+    (for [] (< off n) _
+      (let [(values nx r) (Decode (subslice buf off) false)]
+        (when (or (!= r DecOK) (== nx nil) (> (+ off (conv int (.-Len nx))) n)) (return ""))
+        (when (!= (.-Name nx) "LOCK_PREFIX") (return (.-Name nx)))
+        (set! off + (conv int (.-Len nx)))))
+    (return "")))
 
 (go/func lockable "lockable is whether the instruction of LLVM's name takes a lock prefix (Intel SDM vol. 2A, LOCK: ADD, ADC, AND, BTC, BTR,\nBTS, CMPXCHG, CMPXCHG8B, CMPXCHG16B, DEC, INC, NEG, NOT, OR, SBB, SUB, XOR, XADD and XCHG, their forms whose destination is\nmemory: NAMEsizem..., and the rm forms of CMPXCHG, XADD and XCHG).\n" ^bool [^string name]
   (let [i (strings/IndexAny name "0123456789")]
