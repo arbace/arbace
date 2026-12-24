@@ -3026,3 +3026,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **41 and 27 mutants,** each caught, and 8 more of the `_Bool` rule.
 - **Not run:** cgo-sample whole; the C corpora and C++'s samples whole; the C++ runtime's units; arm64, where an atomic load of an under-aligned object differs from gcc's.
 - Built as recommended, not ruled by the user. musl's forms key moves once (be8556b2), its new forms are published.
+
+## 2026-12-24 04:15 UTC: The JVM's class files on the core: silent defaults read out and cured (jvm-silent-1224)
+
+- **Looked for by reading,** not by a failing test: every place in the lowering of class files that goes on where it should refuse or throw. 14 wrong, 4 to refuse, 8 harmless. The first two groups are cured here.
+- **Values:** a dynamic constant of type char or boolean in a string concatenation gave its number (`65|1` for `A|true`); a boolean field's ConstantValue is its low bit (2 is false).
+- **Classes and members:** an instruction that names an absent class throws NoClassDefFoundError there, no more a compile error of ours that a program could catch; a member or class another package may not touch, a final field put from elsewhere, a method constant of the wrong kind and a class whose loading fails (a final superclass, an interface as superclass, a class as interface, a final method overridden) throw HotSpot's errors in HotSpot's words. A record's toString whose names and fields don't pair is its BootstrapMethodError.
+- **The judges beside it:** b2j refused a whole class for a byte constant of 300, and both b2j and the JVM crop's own runner had the boolean and the record's fault. The runner's cure (arbace/lang/Bytecode.ae, BytecodeCode.ae) is seen only by the next stage 0; until then the JVM judge's line of `silent-runner` differs.
+- **Judged by HotSpot 26** (-Xverify:all): 24 of 24 expected lines equal. The core's own answer is LinkageError in one, BootstrapMethodError's constructor missing from this stage 0: counted as host-seed, never a pass.
+- **Not cured, named in SPEC §49.10:** the verifier's rule for a protected member's receiver, an inaccessible superclass or interface, circular superclasses; both judges fail the whole program `silent-defaults` at its load-time rows.
+- **Found by the reader, HotSpot 26 agreeing, cured next** (jvm-silent-2-1224): a missing class reached through an array type is named by its element (`Nope` for `[LNope;`); a handler whose catch type is missing still gives our compile error.
+- Read by a non-author with a fixture of 21 classes; the judges' commit by the main session. **Run on arm64's host:** the two programs with their controls (60 in the list), the 40 default programs, unchanged. **Not run:** the whole class-file corpora, amd64.
