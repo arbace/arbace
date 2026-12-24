@@ -364,6 +364,22 @@ struct Hold<F: Fn(&str) -> usize> { f: F } fn i1() -> usize { let h = Hold { f: 
 struct Hw<A, F> where F: FnMut(A) -> A { a: A, f: F } fn i3() -> i32 { let mut h = Hw { a: 3, f: |x| x + 1 }; (h.f)(h.a) } enum En<F: Fn(u8) -> u8> { V { f: F }, W(F) } fn i4() { let e = En::V { f: |x| x }; let g = En::W(|x| x + 1); }
 }
 
+// rust-front-diff-4-1224: items of one name in two blocks, named in a format macro's arguments; the derives of a type inside a function's body
+mod blocks {
+fn a1() { { fn tw(k: u8) -> impl Fn(u8) -> u8 { move |x| x + k } println!("{}", tw(1)(2)); } { fn tw(k: i32) -> impl Fn(i32) -> i32 { move |x| x + k } println!("{}", tw(1)(2)); } }
+fn a3() { { fn ev(k: u8) -> Option<u8> { Some(k) } println!("{:?} {:?}", ev(1), ev(2)); } { fn ev(k: i32) -> Option<i32> { Some(k) } println!("{:?} {:?}", ev(1), ev(2)); } }
+fn a5() { { struct A(u8); impl A { fn n(&self) -> u8 { self.0 } const C: u8 = 1; } println!("{:?} {}", A(1).n(), A::C); } { struct A(i32); impl A { fn n(&self) -> i32 { self.0 } const C: i32 = 2; } println!("{:?} {}", A(1).n(), A::C); } }
+fn a7() { { const K: u8 = 3; println!("{}", K); } { const K: i32 = 4; println!("{}", K); } }
+fn d1() { #[derive(Clone, Copy, Debug, PartialEq)] struct A(i32); let a = A(1); let b = a; let c = a.clone(); println!("{:?} {}", a, b == c); }
+fn d3(x: i32) { if x > 1 { #[derive(Debug, Default)] struct A { v: i32 } println!("{:?}", A::default()); } let f = || { #[derive(Clone)] enum B { X, Y(i32) } let b = B::Y(1); b.clone(); }; match x { 1 => { #[derive(PartialOrd, PartialEq)] struct C(u8); let y = C(1) < C(2); } _ => {} } }
+fn d4() { let v = { #[derive(Clone, Copy)] struct A(i32); let a = A(1); let b = a; a.0 + b.0 }; for i in 0..2 { #[derive(Debug)] struct Q; println!("{:?}", Q); } unsafe { #[derive(Clone)] struct Z; Z.clone(); } }
+fn d5() { mod k { #[derive(Debug, Clone)] pub struct M(pub u8); } let m = k::M(1); println!("{:?}", m.clone()); { fn inner() { #[derive(Debug)] struct I(u8); println!("{:?}", I(1)); } inner(); } }
+fn ow(k: u8) -> impl std::fmt::Debug { k } fn o1() { println!("{:?} {:?}", ow(1), ow(2)); let x = ow(3); println!("{x:?}"); }
+macro_rules! t4 { ($f:ident, $v:expr) => { fn $f() { fn h() -> i32 { $v } let z = $v; println!("{z} {}", h()); } } } t4!(j1, 3); t4!(j2, 4);
+fn e2() { let k = 2; println!("{:?} {}", [1, 2].map(|x| x + k), { fn f() -> i32 { 1 } struct S(i32); f() + S(k).0 }); println!("{}", { fn f() -> u8 { 1 } struct S(u8); f() + S(2).0 }); }
+struct Rv<'a, I: Iterator>(I, std::marker::PhantomData<&'a ()>); fn e1() { println!("{:?}", Rv([1u8].iter(), std::marker::PhantomData).0.next()); }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 // (rust-front-diff-4-1224: the merged type of blocks, arms, breaks and returns, and its region)
 mod merged {

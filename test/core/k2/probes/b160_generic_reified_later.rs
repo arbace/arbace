@@ -1,4 +1,4 @@
-// b148 (rust-front-diff-4-1224, a29f9's M1; rustc's output): a generic function made a pointer out of a local is an instance to build too
+// b160 (rust-front-diff-4-1224, a29f9's M1; rustc's output): a generic function made a pointer out of a local is an instance to build too
 // expect: ready
 // expect: prints 5 8 4 3 7|
 #![no_std]
