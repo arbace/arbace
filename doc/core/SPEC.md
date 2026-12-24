@@ -36462,9 +36462,16 @@ are built as recommended, not ruled by the user.
   its type and refused when it gives an infinity or 0 (decimal-value, both roads'); a significand of zeros is 0 whatever its
   exponent, as LLVM's. A double's overflow and underflow are refused now too (LLVM 23 refuses `double 1.0e400`, which both roads
   took as an infinity). An x86_fp80's decimal past its range (a power of ten above 4932 or below -4951) is refused the same way,
-  before BigDecimal; one inside keeps its old road. Each refusal names its overflow or underflow, and the check reads the word:
-  `llvm-fp-huge-over.ll`, `llvm-fp-huge-under.ll`, `llvm-fp-double-over.ll` and `llvm-fp80-huge.ll`, required refused by both
-  (direct/float, float-format), like `llvm-fp-float-over.ll` and `-under.ll`. Built as recommended, not ruled by the user.
+  before BigDecimal; inside those powers (a9a3's X1: the powers alone passed 1.2e4932 and 1.0e-4951, which LLVM refuses, the
+  composed path ran them as an infinity and 0 and the direct road refused them as direct/wide) by the value after rounding
+  (arbace.cpp.lower/fp80-range, both roads'): at least the largest value plus half its unit, (2^65 - 1) * 2^16319, overflows
+  (1.18973149535723176506e4932 does, ...505e4932 rounds to the largest, as llvm-as 23.1.5 has them), at most half the least
+  subnormal, 2^-16446, underflows (1.8225e-4951 does, 1.8226e-4951 rounds to the least subnormal). A subnormal one is still refused by
+  the direct road as direct/wide, as before. Each refusal names its overflow or underflow, and the check reads the word:
+  `llvm-fp-huge-over.ll`, `llvm-fp-huge-under.ll`, `llvm-fp-double-over.ll`, `llvm-fp80-huge.ll`, `llvm-fp80-over.ll` (1.2e4932)
+  and `llvm-fp80-under.ll` (1.0e-4951), required refused by both (direct/float, float-format), like `llvm-fp-float-over.ll` and
+  `-under.ll`; `llvm-fp80-edge.ll` (...505e4932) runs on all three roads to llubi's output. Built as recommended, not ruled by
+  the user.
 - **A classification native given an x86_fp80** (x87-inf-1224): clang's call of a builtin it does not know, declared implicitly,
   `call i32 (x86_fp80, ...) @__builtin_isinfl` (tx-O0.pr39228, which aborted on every road: ci's native read the double the
   argument does not have, 0.0). The direct emission classifies the operand by is.fpclass's reading of its bits (`wide-native-call`:

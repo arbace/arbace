@@ -385,6 +385,25 @@
           :else (let [d (if (= t 'float) (double (Float/parseFloat text)) (Double/parseDouble text))]
                   (cond (Double/isInfinite d) :overflow (zero? d) :underflow :else d)))))
 
+(def ^:private fp80-limits
+  ;; [the least magnitude that rounds to an infinity, the greatest that rounds to 0] of x87's extended format, exact: its
+  ;; largest value (2^64 - 1) * 2^16320 and half its unit (2^65 - 1) * 2^16319, a tie rounding up (to even, past the largest);
+  ;; half the least subnormal 2^-16446, a tie rounding to 0 (to even)
+  (delay (let [two (BigInteger/valueOf 2)]
+           [(.multiply (java.math.BigDecimal. (.subtract (.shiftLeft BigInteger/ONE 65) BigInteger/ONE)) (java.math.BigDecimal. (.pow two 16319)))
+            (.divide java.math.BigDecimal/ONE (java.math.BigDecimal. (.pow two 16446)))])))
+
+(defn fp80-range
+  "a9a3's X1 on x87-inf-1224: whether the magnitude a (a BigDecimal, at least 0) of an x86_fp80 decimal constant rounds to an
+  infinity (:overflow) or to 0 from a value that is not (:underflow), as LLVM 23 refuses it (\"overflowed type\", \"underflowed
+  type\"): decided by the value after rounding, not by its power of ten alone (1.2e4932 and 1.0e-4951 have the powers of finite
+  ones); nil otherwise."
+  [^java.math.BigDecimal a]
+  (let [[^java.math.BigDecimal hi ^java.math.BigDecimal lo] @fp80-limits]
+    (cond (zero? (.signum a)) nil
+          (>= (.compareTo a hi) 0) :overflow
+          (<= (.compareTo a lo) 0) :underflow)))
+
 (defn fp-lit
   "A floating constant's C expression (`text`: LLVM's spelling)."
   [^String text t]
@@ -428,7 +447,12 @@
                 (refuse :float-format "the x86_fp80 constant " text " (it overflows an x86_fp80)"))
             _ (when (and s (neg? (.compareTo ^BigInteger s (BigInteger/valueOf -4951))))
                 (refuse :float-format "the x86_fp80 constant " text " (it underflows an x86_fp80)"))
-            v (if s (java.math.BigDecimal. text) java.math.BigDecimal/ZERO)]
+            v (if s (java.math.BigDecimal. text) java.math.BigDecimal/ZERO)
+            ;; a9a3's X1: inside those powers, by the value after rounding (fp80-range); the powers above are BigDecimal's guard
+            _ (case (fp80-range (.abs v))
+                :overflow (refuse :float-format "the x86_fp80 constant " text " (it overflows an x86_fp80)")
+                :underflow (refuse :float-format "the x86_fp80 constant " text " (it underflows an x86_fp80)")
+                nil)]
         (cond (zero? (.signum v)) (if (str/starts-with? text "-") '(- (lit long-double 0.0)) '(lit long-double 0.0))
               (neg? (.signum v)) (list '- (list 'lit 'long-double (.abs v)))
               :else (list 'lit 'long-double v)))
