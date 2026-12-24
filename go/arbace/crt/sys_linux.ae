@@ -3,6 +3,7 @@
 (in-ns 'go.arbace.crt) (go/file "sys_linux.go" :build ["//go:build linux"] :imports [
     [binary "encoding/binary"]
     [os "os"]
+    [runtime "runtime"]
     [strconv "strconv"]
     [strings "strings"]
     [syscall "syscall"]
@@ -289,6 +290,8 @@ review of b291726ef9, F6). Set when the program's flag changes (fcntl's F_SETFL,
 set-id and sticky ones too, less the host process's umask, which is the program's (hostUmask, hostSetUmask).
 " [^string path ^int gf ^int flags ^uint32 mode ^uint32 _] :results [(* os/File) error]
   (set! gf bit-or (hostFlags flags))
+  (when (!= (bit-and flags oDirectory) 0) ; F_GETFL's of a program that inherits it (hostGetfl)
+    (set! gf bit-or syscall/O_DIRECTORY))
   (switch
     (case [(== (bit-and flags oSync) oSync)]
       (set! gf bit-or syscall/O_SYNC))
@@ -497,3 +500,57 @@ answer): mapped, never touched, and unmapped.\n" ^bool [^uint64 size ^uint64 pro
     (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr (hostFd f)) 0 (conv uintptr p) 0 0 0)] (!= e 0)
       (return e))
     nil))
+
+(go/func StdFile "StdFile is the runner's standard stream n for a program: a descriptor of its own of the same description, since Go ends the process at an EPIPE
+of its descriptors 1 and 2, whatever the program does with SIGPIPE. f itself when there is no room.\n" ^{:tag (* os/File)} [^{:tag (* os/File)} f]
+  (let [(values fd _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr (hostFd f)) syscall/F_DUPFD_CLOEXEC 3)]
+    (when (!= e 0)
+      (return f))
+    (os/NewFile fd (.Name f))))
+
+(go/func hostStd "hostStd is the runner's standard descriptor n for the program, a copy (StdFile); the runner's own 0 and 1 are /dev/null from then on, so that the
+program's close of its is the last (a pipe's reader sees the end, a writer EPIPE). 2 stays, for what the runner says of a fault. nil when there is
+no room for a copy.
+" ^{:tag (* os/File)} [^int n]
+  (let [own (aget (lit (array 3 (* os/File)) os/Stdin os/Stdout os/Stderr) n)
+        f (StdFile own)]
+    (when (== f own)
+      (return nil))
+    (when (< n 2)
+      (when [(values z err) (os/OpenFile os/DevNull os/O_RDWR 0)] (== err nil)
+        (syscall/Dup3 (hostFd z) n 0)
+        (syscall/CloseOnExec n)
+        (.Close z)))
+    f))
+
+(go/func hostInherited "hostInherited is the host descriptors above 2 the runner was started with: those not close-on-exec, which every one of Go's own is.\n" ^{:tag (slice int)} []
+  (let [^{:tag (slice int)} out nil
+        (values es err) (os/ReadDir "/proc/self/fd")
+        look (fn [^int n]
+               (let [(values fl _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr n) syscall/F_GETFD 0)]
+                 (when (and (== e 0) (== (bit-and fl syscall/FD_CLOEXEC) 0))
+                   (set! out (append out n)))))]
+    (if (== err nil)
+      (range [_ e es]
+        (when [(values n err) (strconv/Atoi (.Name e))] (and (== err nil) (> n 2))
+          (look n)))
+      (for [n 3] (< n 65536) (inc! n) ; no /proc
+        (look n)))
+    (return out)))
+
+(go/func hostGetfl "hostGetfl is F_GETFL of the host's descriptor n, x86-64's numbers: the access mode and the flags the program may see.\n" ^int [^int n]
+  (let [(values r _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr n) syscall/F_GETFL 0)
+        h (conv int r)
+        fl (bit-and h (bit-or 3 oAppend oNonblock 04010000 oNoatime oPath))]
+    (when (!= e 0)
+      (return 0))
+    (when (!= (bit-and h syscall/O_DIRECT) 0)
+      (set! fl bit-or oDirect))
+    (when (!= (bit-and h syscall/O_DIRECTORY) 0)
+      (set! fl bit-or oDirectory))
+    (let [large 0100000]
+      (when (== runtime/GOARCH "arm64")
+        (set! large 0400000))
+      (when (!= (bit-and h large) 0)
+        (set! fl bit-or oLargefile)))
+    fl))
