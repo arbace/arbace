@@ -516,6 +516,7 @@ fdfam() { # MODE FAMILY: fd_family of FAMILY, the generator's MODE none (no list
   ( eval "$(fn fd_family "$here/bin/lib/core/flat-diff")"; eval "$(fn fd_verdict "$here/bin/lib/core/flat-diff")"
     fd_tool() { case $1:$FD_MODE in gen:none) echo "flat-diff: no family $2"; return 1 ;; gen:empty) : > "$5/list.tsv" ;;
                   gen:one) printf '%s-0\ta.nodes\ta.core\t0\n' "$2" > "$5/list.tsv" ;; esac; }
+    fd_random_floor() { :; } # (its own control is in flat-diff)
     fd_make() { :; }; fd_steps() { :; }; fd_judge() { : > "$1/faults.tsv"; : > "$1/refused.tsv"; echo 8 > "$1/eval.ref"; }
     fd_roads() { awk -F'\t' 'NF == 4' "$1/g/list.tsv" > "$1/raised.tsv" 2> /dev/null; }
     base=$fdw from=0 count=1 roads=ci,eval keep=1 FD_MODE=$1; fd_family "$2" ) > "$t/fd.out" 2>&1
