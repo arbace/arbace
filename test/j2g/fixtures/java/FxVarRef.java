@@ -101,4 +101,17 @@ public class FxVarRef {
         + " " + m.g((byte) 1, 2, 'c') + " " + si.i("a") + sl.j("a") + sd.d("a") + ii.i(8) + " "
         + thrown(() -> ci.i("a")) + thrown(() -> cl.j("a")) + thrown(() -> ni.i("b")) + thrown(() -> a.f(null)) + thrown(() -> g.g(null));
   }
+
+  static String ctorInt(int a) { return "c" + a; }
+  final static class Ci { final int a; Ci(int a) { this.a = a; } int plus(int b) { return a + b; } }
+
+  /** A null where a reference unboxes (JLS 15.13.3, 5.1.8): a parameter, a generic result, a constructor's, an unbound call's, an array constructor's; then the
+   array constructors' arguments in variables, beside other locals. */
+  public static String tNullArg() {
+    F1<Integer, String> a = FxVarRef::ctorInt; ToI<Integer> b = FxVarRef::same; ToJ<Integer> c = FxVarRef::same; F1<Integer, Ci> d = Ci::new; F2<Ci, Integer, Integer> e = Ci::plus;
+    F1<Integer, String[]> s = String[]::new; F1<Integer, int[]> i = int[]::new; F1<Character, long[][]> l = long[][]::new;
+    String r = thrown(() -> a.g(null)) + thrown(() -> b.i(null)) + thrown(() -> c.j(null)) + thrown(() -> d.g(null)) + thrown(() -> e.g(new Ci(1), null)) + thrown(() -> s.g(null)) + thrown(() -> i.g(null));
+    long x = 41, y = 42; Integer v = 7, z = null; Character q = 4;
+    return r + s.g(v).length + i.g(3).length + i.g(v).length + l.g(q).length + (x + y) + thrown(() -> s.g(z)) + thrown(() -> l.g(null));
+  }
 }

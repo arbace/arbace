@@ -1173,6 +1173,25 @@
     (set! (.-pslots mt) (int-array slots))
     (set! (.-ptypes mt) (char-array (map #(tc (:type %)) bs)))))
 
+(defn- lambda-params!
+  "params! for a lambda whose functional interface's method has erased descriptor desc: a primitive parameter where the method
+  takes a reference (an array constructor's int, F<Integer, String[]> f = String[]::new) is the argument's own slot, unboxed into
+  the parameter's when the body begins (JLS 15.13.3, 5.1.8: a null throws NullPointerException), since a call evaluates its
+  arguments by the parameters' kinds. The nodes that unbox, nil when none."
+  [ctx ^arbace.lang.Compiler$CF$Meth mt bs desc]
+  (let [ps (first (t/parse-method-desc desc))
+        in (mapv (fn [b p] (when (and (t/prim? (:type b)) (not (t/prim? p))) (slot! ctx p))) bs ps)]
+    (params! ctx mt bs)
+    (when (some some? in)
+      (let [own (vec (.-pslots mt))]
+        (set! (.-pslots mt) (int-array (map #(or %1 %2) in own)))
+        (set! (.-ptypes mt) (char-array (map (fn [b s] (if s \L (tc (:type b)))) bs in)))
+        (vec (keep (fn [[b s i]]
+                     (when s
+                       (arbace.lang.Compiler$CF$SetLocal. (char (tc (:type b))) (int i)
+                                                          (convert (arbace.lang.Compiler$CF$Local. \L (int s)) "Ljava/lang/Object;" (:type b)))))
+                   (map vector bs in own)))))))
+
 (defn- finish! [ctx ^arbace.lang.Compiler$CF$Meth mt body]
   (set! (.-self mt) (int (:self ctx)))
   (set! (.-nr mt) (int @(:mr ctx)))
@@ -1557,8 +1576,9 @@
         mt (arbace.lang.Compiler$CF$Meth. k (:name sam) (:desc sam) (int 1))
         ;; its body's frame, named as javac names the body's method (queue 416)
         _ (set! (.-lambdaName k) (:name an))
-        _ (params! lctx mt (:params an))
-        body (node lctx (:body an))]
+        unboxed (lambda-params! lctx mt (:params an) (:desc sam))
+        body (node lctx (:body an))
+        body (if unboxed (arbace.lang.Compiler$CF$Do. (char (tc (:ret an))) (nodes unboxed) body) body)]
     (set! (.-ret mt) (char (tc (:ret an))))
     (set! (.-cslots mt) (int-array (concat (when inst? [self]) cslots)))
     (set! (.-ctypes mt) (char-array (concat (when inst? [\L]) (map #(tc (:type %)) caps))))
