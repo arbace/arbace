@@ -1850,19 +1850,38 @@
 
 (defn- dl-parse
   "The ABI alignments (bits) of a data layout string's specifications over LLVM's defaults: {:i {width align} :f {...} :v {...}
-  :ptr [size align]}."
+  :ptr [size align]}; and (llvm-silent-1224, its W1-W4 and R4) :big (E, big-endian), :a (an aggregate's ABI alignment, a:N),
+  :as {N size} (each pN's pointer size, the last of an address space winning, as LLVM's), :named {\"A\" N \"G\" N \"P\" N} (the
+  alloca's, the globals' and the program's address spaces, 0 when absent) and :other (each specification read here that is
+  none of these nor one that changes no layout ci observes: e, m:, S, n, F, ni:)."
   [^String s]
   (let [num (fn [x] (when x (Long/parseLong (re-find #"[0-9]+" x))))]
     (reduce (fn [m tok]
               (let [[k & ns] (str/split tok #":")]
                 (cond
-                  (#{"p" "p0"} k) (assoc m :ptr [(num (first ns)) (num (second ns))])
+                  (= "" tok) m
+                  (#{"p" "p0"} k) (-> m (assoc :ptr [(num (first ns)) (num (second ns))]) (assoc-in [:as 0] (num (first ns))))
+                  (re-matches #"p[0-9]+" k) (assoc-in m [:as (num k)] (num (first ns)))
                   (re-matches #"i[0-9]+" k) (assoc-in m [:i (num k)] (num (first ns)))
                   (re-matches #"f[0-9]+" k) (assoc-in m [:f (num k)] (num (first ns)))
                   (re-matches #"v[0-9]+" k) (assoc-in m [:v (num k)] (num (first ns)))
-                  :else m)))
-            {:i {8 8 16 16 32 32 64 32} :f {16 16 32 32 64 64 128 128} :v {} :ptr [64 64]}
+                  (= "E" tok) (assoc m :big true)
+                  (= "e" tok) (dissoc m :big)
+                  (re-matches #"a[0-9]*" k) (assoc m :a (or (num (first ns)) 0))
+                  (re-matches #"[AGP][0-9]+" tok) (assoc-in m [:named (subs tok 0 1)] (num tok))
+                  (or (#{"m" "ni"} k) (re-matches #"S[0-9]+|n[0-9:]+|F[in][0-9]+" tok)) m
+                  :else (update m :other (fnil conj []) tok))))
+            {:i {8 8 16 16 32 32 64 32} :f {16 16 32 32 64 64 128 128} :v {} :ptr [64 64] :named {"A" 0 "G" 0 "P" 0}}
             (str/split s #"-"))))
+
+(defn dl-space
+  "The address space a pointer type's or an `:addrspace`'s X names under the data layout string dl (llvm-silent-1224, W4): N
+  itself, or a symbolic one (repr/llvm keeps addrspace(\"A\") as the string) as LLParser resolves it, A, G or P by the layout
+  (0 when it names none); nil for another name."
+  [^String dl x]
+  (cond (integer? x) (long x)
+        (string? x) (get (:named (dl-parse (or dl ""))) x)
+        :else nil))
 
 (defn- dl-layout
   "[alloc-size align member-layouts] of type t under the parsed data layout dl (bytes); member-layouts [[offset layout] ...]
@@ -1894,34 +1913,47 @@
               [off al ms] (reduce (fn [[off al ms] ft]
                                     (let [[s a :as l] (dl-layout dl types ft) a (if packed 1 a) o (alloc off a)]
                                       [(+ o s) (max al a) (conj ms [o l])]))
-                                  [0 1 []] (rest t))]
+                                  [0 1 []] (rest t))
+              ;; a non-packed struct aligned at least as a:N asks (llvm-silent-1224, W2; DataLayout::getAlignment: a packed one 1)
+              al (if packed al (max (long al) (long (bytes (or (:a dl) 0)))))]
           [(alloc off al) al ms])
         :else (refuse :datalayout "the layout of " (pr-str t))))))
 
 (defn- layout-neutral?
-  "Whether the module's forms observe nothing in which data layout dl lays out otherwise than x86-64's (see above)."
+  "Whether the module's forms observe nothing in which data layout dl lays out otherwise than x86-64's (see above). Not
+  (llvm-silent-1224, W1, W4 and R4): a big-endian layout (E: every value's bytes in memory in the other order), one with a
+  specification dl-parse does not take (:other), and one in which an address space other than 0 the module names (a pointer
+  type's, an `:addrspace`'s, symbolic ones resolved by the layout) has pointers of other than 64 bits."
   [forms types ^String dl]
   (let [mine (dl-parse dl) ours (dl-parse expected-layout)
         same? (fn [t] (= (dl-layout mine types t) (dl-layout ours types t)))
         same-size? (fn [t] (= (first (dl-layout mine types t)) (first (dl-layout ours types t))))
         ptr-differs (not= (first (:ptr mine)) (first (:ptr ours)))
-        aggs (atom #{}) strides (atom #{}) ptr-mem (atom false)
+        aggs (atom #{}) strides (atom #{}) ptr-mem (atom false) spaces (atom #{})
         ptr? (fn [t] (or (= t 'ptr) (and (seq? t) (= (first t) 'ptr))))
         walk (fn walk [x]
                (when (seq? x)
                  (let [h (first x)]
                    (cond
+                     (and (= h 'ptr) (some? (second x))) (swap! spaces conj (second x))
                      (and ('#{array vector} h) (integer? (second x))) (swap! aggs conj x)
                      (and ('#{struct packed} h) (seq (rest x)) (not-any? vector? (rest x))) (swap! aggs conj x)
                      (= h 'getelementptr) (let [[_ [st]] (split-flags (rest x))] (swap! strides conj st))
                      ('#{ptrtoint ptrtoaddr inttoptr} h) (reset! ptr-mem true)
                      (and (= h 'load) (ptr? (second x))) (reset! ptr-mem true)
                      (and (= h 'store) (vector? (second x)) (ptr? (first (second x)))) (reset! ptr-mem true))))
+               (when (sequential? x)
+                 (doseq [[k v] (partition 2 1 x) :when (and (= :addrspace k) (some? v))] (swap! spaces conj v)))
                (cond (seq? x) (doseq [y x] (walk y))
                      (vector? x) (doseq [y x] (walk y))
-                     (map? x) (doseq [y (vals x)] (walk y))))]
+                     (map? x) (do (when-let [v (:addrspace x)] (swap! spaces conj v)) (doseq [y (vals x)] (walk y)))))
+        wide-space? (fn [x] (let [n (dl-space dl x)]
+                              (or (nil? n) (and (not= 0 (long n)) (not= 64 (long (get (:as mine) n (get (:as mine) 0 64))))))))]
     (doseq [f forms] (walk f))
-    (and (not (and ptr-differs @ptr-mem))
+    (and (not (:big mine))
+         (empty? (:other mine))
+         (not-any? wide-space? @spaces)
+         (not (and ptr-differs @ptr-mem))
          (every? same? (concat (keys types) @aggs))
          (every? same-size? @strides))))
 
@@ -2002,7 +2034,8 @@
         forms (module-asm-symbols forms)
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
         groups (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))
-        dl (some #(when (= (first %) 'llvm/datalayout) (second %)) forms)
+        ;; the last `target datalayout`, as LLParser keeps it (llvm-silent-1224, W3)
+        dl (last (keep #(when (= (first %) 'llvm/datalayout) (second %)) forms))
         ;; another data layout: refused, but for ci a module that observes nothing the two layouts lay out otherwise (small-tails)
         _ (when (and dl (not= dl expected-layout) (not (and *ci* (layout-neutral? forms types dl))))
             (refuse :datalayout "the data layout " dl))

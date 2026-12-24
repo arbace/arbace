@@ -159,7 +159,15 @@ fx867="$fx867 llvm-dl-index-base"
 fx867="$fx867 llvm-fp-spell"
 # a80665d's F1: llvm-fp-float-dec.ll, a float's decimals rounded once to the float (clang's 8.000000e-01, a tie's neighbour), on all three
 fx867="$fx867 llvm-fp-float-dec"
-for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867 $fxend llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-as270-gep llvm-as270-load llvm-as270-attr llvm-fp128-const llvm-composed-link llvm-fp-float-hex llvm-fp-float-spell llvm-fp-float-over llvm-fp-float-under; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
+# llvm-silent-1224 (R4's control): llvm-dl-neutral.ll, the data layout's specifications that change nothing ci observes (a:0:64,
+# Fi8, ni:1, A0, G0, P0) beside x86-64's own, on all three
+fx867="$fx867 llvm-dl-neutral"
+# llvm-silent-1224 (W1-W4): a data layout's byte order (llvm-dl-big.ll), an aggregate's alignment (llvm-dl-agg.ll), the last of
+# two data layouts (llvm-dl-last.ll) and a symbolic address space of 32-bit pointers (llvm-as-sym.ll), each of which both roads
+# had run by x86-64's layout, must be refused, direct/datalayout and by the composed path's lowering datalayout; the control
+# layout-any emits each
+dlsil="llvm-dl-big llvm-dl-agg llvm-dl-last llvm-as-sym"
+for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867 $fxend $dlsil llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-as270-gep llvm-as270-load llvm-as270-attr llvm-fp128-const llvm-composed-link llvm-fp-float-hex llvm-fp-float-spell llvm-fp-float-over llvm-fp-float-under; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
 (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
 fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output and error output each judged
   local f=$1 side=$2 st key rec; shift 2
@@ -199,8 +207,8 @@ for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867; do
   fx_run $f ci "$flat_exe" --nodes "$fx/nodes/$f.nodes" || rc=1
   fx_run $f eval "$flat_exe" "$fx/nodes/$f.core" || rc=1
 done
-for f in llvm-wide $ehfx $fx833 llvm-va llvm-misc llvm-dl32 llvm-init-array llvm-bitcast-const llvm-fp80-nan llvm-fp-spell llvm-fp-float-dec; do fx_run $f composed "$flat_exe" --nodes "$fx/composed/$f.nodes" || rc=1; done
-for f in llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-as270-gep llvm-as270-load llvm-as270-attr; do  # llvm-dl-index32.ll since llvm-direct-real-1223 (a300's D2): an index width of 32 bits;
+for f in llvm-wide $ehfx $fx833 llvm-va llvm-misc llvm-dl32 llvm-init-array llvm-bitcast-const llvm-fp80-nan llvm-fp-spell llvm-fp-float-dec llvm-dl-neutral; do fx_run $f composed "$flat_exe" --nodes "$fx/composed/$f.nodes" || rc=1; done
+for f in llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-as270-gep llvm-as270-load llvm-as270-attr $dlsil; do  # llvm-dl-index32.ll since llvm-direct-real-1223 (a300's D2): an index width of 32 bits;
   # llvm-dl-index-last.ll (D2a: the last of two specs) and llvm-dl-index-as1.ll (D2c: address space 1's, a gep there) since its review;
   # llvm-as270-gep.ll and llvm-as270-load.ll (a reader's AS1: address space 270's 32-bit pointers, clang's own layout) since its
   # second review; llvm-as270-attr.ll (ad027's note 1: address space 270 named by attributes alone) since llvm-direct-cures-1223
@@ -234,6 +242,16 @@ for f in llvm-fp-float-hex:0x7FF4000000000001 llvm-fp-float-spell:+nan\(0x400000
     *) echo "   FAIL the fixture $n.ll: the composed path's lowering ${r:-no row ($(tail -1 "$fx/float-lower.log"))}, not refused float-format naming $k"; rc=1 ;;
   esac
 done
+# llvm-silent-1224 (W1-W4): the same four refused by the composed path's lowering too (class datalayout), which had run them
+for n in $dlsil; do printf '%s\t%s\n' $n "$root/test/core/kernel/$n.ll"; done > "$fx/dl-lower.tsv"
+(cd "$root" && arbace_tool -m arbace.llvm.run lower-list "$fx/dl-lower.tsv" "$fx/dl-lower" 1) > "$fx/dl-lower.log" 2>&1
+for n in $dlsil; do
+  r=$(awk -F'\t' -v i=$n '$1 == i { print $2 "\t" $3 }' "$fx/dl-lower/lower.tsv" 2>/dev/null)
+  case $r in
+    refused$'\t'datalayout) echo "   ok   the fixture $n.ll: the composed path's lowering refused datalayout" ;;
+    *) echo "   FAIL the fixture $n.ll: the composed path's lowering ${r:-no row ($(tail -1 "$fx/dl-lower.log"))}, not refused datalayout"; rc=1 ;;
+  esac
+done
 # fault-classes-1223: an fp128's bits from an integer, no initializer of the emission's (8 of its 16 bytes written before)
 r=$(awk -F'\t' '$1 == "llvm-fp128-const" { print $2 "\t" $3 }' "$fx/direct.tsv" 2>/dev/null)
 case $r in
@@ -251,14 +269,14 @@ esac
 for m in no-flag-test:llvm-eh-catch,llvm-eh-nested drop-cleanup:llvm-eh-cleanup,llvm-eh-rethrow filter-admits:llvm-eh-filter \
          reverse-clauses:llvm-eh-clauses externals-nounwind:llvm-eh-calls,llvm-eh-catch \
          fpclass-quiet:llvm-intrin fpclass-quiets:llvm-intrin,llvm-misc frexp-no-exp:llvm-intrin sat-wraps:llvm-intrin,llvm-real va-overflow-at-0:llvm-va vlist-area:llvm-va \
-         indirectbr-next:llvm-misc ptrtoint-whole:llvm-misc odd-container:llvm-misc layout-any:llvm-dl32-ptr,llvm-dl-index32,llvm-dl-index-last,llvm-dl-index-as1,llvm-as270-gep,llvm-as270-load,llvm-as270-attr \
+         indirectbr-next:llvm-misc ptrtoint-whole:llvm-misc odd-container:llvm-misc layout-any:llvm-dl32-ptr,llvm-dl-index32,llvm-dl-index-last,llvm-dl-index-as1,llvm-as270-gep,llvm-as270-load,llvm-as270-attr,llvm-dl-big,llvm-dl-agg,llvm-dl-last,llvm-as-sym \
          vlane-first:llvm-real sj-plain:llvm-setjmp,llvm-setjmp-via; do
   mu=${m%%:*} mx=$lw/mutant-$mu; mkdir -p "$mx"
   for f in $(echo "${m#*:}" | tr , ' '); do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$mx/list.tsv"
   (cd "$root" && DIRECT_EH_MUTANT=$mu arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$mx" "$mx/list.tsv" 1) > "$mx/direct.log" 2>&1
   for f in $(echo "${m#*:}" | tr , ' '); do
     if [ "$f" = llvm-dl32-ptr ] || [ "$f" = llvm-dl-index32 ] || [ "$f" = llvm-dl-index-last ] || [ "$f" = llvm-dl-index-as1 ] \
-       || [ "$f" = llvm-as270-gep ] || [ "$f" = llvm-as270-load ] || [ "$f" = llvm-as270-attr ]; then
+       || [ "$f" = llvm-as270-gep ] || [ "$f" = llvm-as270-load ] || [ "$f" = llvm-as270-attr ] || [[ " $dlsil " == *" $f "* ]]; then
       st=$(awk -F'\t' -v i=$f '$1 == i { print $2 }' "$mx/direct.tsv" 2>/dev/null)
       if [ "$st" = pass ]; then echo "   ok   the control $mu on $f.ll: rejected (emitted, where it must be refused)"
       else echo "   FAIL the control $mu on $f.ll: ${st:-no row} ($(grep -v warning "$mx/direct.log" | tail -1))"; rc=1; fi
