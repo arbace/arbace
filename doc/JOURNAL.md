@@ -4310,3 +4310,71 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Rows** r12 to r30 of managed-diff's host haskell. The renamer went over 1,477 of GHC's own sources: 1,451 read, 26 not reached in that run; one new refusal, time's ISO8601.hs, refused before too for want of Text.Read's interface.
 - **Read by a99929d97b3e0e0e0** at 370c672275: `import Data.Maybe (data Just)`, which GHC takes, was refused: cured at 53ab5a553e, whose other half (puns, wildcards, n+k, rec, mdo, parallel branches) the coordinator read. **Left, silent,** about twenty programs GHC refuses and we take, none new: named in FRONTEND-SURVEY.md, "Left".
 - It stands on options-silent-1224, so it lands behind c-names-1224, which carries that branch's musl read.
+
+## 2026-12-24 16:33 UTC: WebAssembly: an atomic wait passes its time (wasm-wait-timeout-1224)
+
+- `memory.atomic.wait32` and `wait64` of the expected value answered 2, timed out, at once; wasmtime answers after the timeout (silent-left-2's W1). Two implementations: wai's (`waitOut`, `time.Sleep`), whose text w2g, the managed evaluator and its compiled units run, and the flat dialect's (`wf$wait_out`, `nanosleep`, in `wasmflat/wait.c.ae`, linked only with a script that waits, so that every other program and its native floor stay as they were). Unchanged: another value gives 1 at once, a negative timeout traps by name, an unshared memory traps. No road has a second thread, so no notify can come in time.
+- Rows: `test/wasm/own/atomic-wait-time.wast` (`bin/wai own`) and `test/core/kernel/wasm-flat-wait.wast` (`wasm-flat --controls`), 200 ms of waits each, a floor on the run's time and no ceiling, so that a loaded host never fails them. Measured: wai 207 ms; flat 0.35 s evaluated, 0.27 s native, and 0.09 s and 0.12 s with the mutant wait-at-once, which is no standing control, since load would hide it.
+- The row of a timeout of 2^63 - 1 ns, which expected 2 at once, is one of 1000 ns.
+- Native floor: amd64's lines of wasm-flat-atomics.wast (565 to 570 functions, musl's nanosleep; two steps more) and wasm-flat-wait.wast (new); arm64's by the Mac.
+- Checks: `bin/wai own`, `w2g check`, `ops check`, three flat scripts on both sides, the wait script on the managed evaluator (0.21 s) and as w2g's program (0.20 s), all rows passing. Not run: the whole `wasm-flat --controls`.
+- Considered: a raw system call in the layer (one function more in every program) and the sleep in rt.c.ae (five more): both moved every floor line.
+- **Read by a99929:** yes, 20 assertions of its own on wai, the flat dialect evaluated and native. arm64's two floor lines were run on the Mac (the same numbers as amd64's). Nothing interrupts a wait (WAI.md says so).
+
+## 2026-12-24 16:33 UTC: C++: requirements and noexcept answer as g++'s (cpp-requires-1224)
+
+- **A member's `noexcept(e)` was judged while its class was open**, and special members had no specification of their own: the traits said yes to a move that may throw, and a growing `std::vector` moved such objects where g++ copies. Now judged when the class is finished ([class.mem.general]/7), and derived for special members and destructors ([except.spec]/7 to 11). Rows `noexcept-specifications.cpp`, `hdr-nothrow-traits.cpp`, `hdr-vector-grow.cpp`.
+- **The census's ten silent requirements** (limits-census-1224) answer as g++ 15.2: friends told apart by kind, local classes, new's bound and initializers, `new auto(x)`, casts of a prvalue, `?:` beside 0, conversions to pointers, `decltype((f))`, literals for `char *`; `alignof(T)` in a signature, `sizeof` of a function type. Row `requirements-answered.cpp`. Several rules had stood under the checker's flag alone.
+- **Found on the way:** `f<S>(s)` had called the plain `f(S)` that ADL found; `f1 < f2` of an enumeration with a user's `<=>` took the user's (a wrong value) and `size > cap` of an unnamed enumeration a rewritten `<=>`: the built-in goes first. Row `relational-builtin-first.cpp`.
+- **Three readings (a58e)**: elided braces in new's count, a compound requirement's `noexcept` (taken for true before), who asks for a private destructor, written friend template arguments, throw, dynamic_cast, typeid, delete and temporaries' destructors in `noexcept(e)`, a defaulted `<=>` that called a deciding member's operator twice. Friends are cpp-friends-1224's, written arguments compared. Rows `requirements-answered-2`, `-3`, `spaceship-once`.
+- **Evaluated wrongly in every program, old**: a static member's object expression never (`mk().s(1)`, `static-member-object.cpp`), the range of `for (int x : f())` twice when f returns an array by reference (`range-for-once.cpp`: bound once now, [stmt.ranged]/1).
+- **A type resolved with its template's parameters unbound**, for a mangled name or a base, failed the requirement being judged: `std::permutable<int *>` was false when asked first. Rows `constraint-alias-decltype.cpp`, `dependent-base-decltype.cpp`; `ranges::sort(a, {}, &Y::n)` runs.
+- **Stays silent**, in LIMITS.md: some private destructors asked by a requirement; `t ? 1 : 0` of two pointer conversions; `R r{mk()}` moves once more.
+- **Checks** at 930344daf8: compile check 6331 classes, 0 failed; all samples with `hdr-string` and `hdr-any-map`, two digests moved, explained in the digests' commit; the readings' programs (at fa6998da7e) equal g++ 15.2 but for LIMITS.md's rows; 349 g++.dg files, no row changed (at 309ba3d9b6, before the readings).
+
+## 2026-12-24 16:33 UTC: C++: constants cast to an enumeration over bool, floating enumerator values; c-diff's native reports (cpp-enum-bool-2-1224)
+
+- **What:** a cast to `enum E : bool` read from the text converts to bool first: `Q<(E)4>` is `Q<T1>` and `int a[(E)3 + 1]` has two elements; both had been wrong with no message (template arguments, array bounds, alignments, bit-field widths, enumerators; 21 of 32 programs). The checker refuses `enum A : bool { h = 1.0 }` and `= nullptr`, for every fixed underlying type and a scoped enumeration's int, on both compilers' lines. An array designator whose index is no integer literal (`int d[4] = {[k] = 3}` had put its element at 0) is refused by name in the code generator.
+- **Alternative:** g++ 15.2's low bit for such constants, not taken: clang++ and the standard convert to bool.
+- **c-diff** counts its native runs' reports beside its runs, one missing or empty a fault, with a control for each; its control `threw` makes cgo's raiser throw instead of planting the text, and a throw's row no longer counts cgo's milliseconds as programs judged.
+- **Run:** the three rows, enum-bool-diag, c-diff's four new controls, 93 of g++.dg's files with fixed enumerations or designators (the same verdicts as main's). Read by the main session. Not run: c-diff's older controls, the corpora.
+- **Left,** in doc/cpp/SPEC.md: narrowing template arguments (`Z<2>` for bool, `Z<1>` for an enumeration) and `int a[1.0]`, taken by the checker; an enumerator's value of class type, valid and refused.
+
+## 2026-12-24 16:33 UTC: C++: a subscript written integer first evaluates it first (cpp-eval-order-1224)
+
+- **What:** in `ix()[pa()]` E1 is sequenced before E2 ([expr.sub]/1, since C++17); sema swapped the two into a pointer and its index, and the code generator evaluated the pointer first. The swap is marked now (`:n-first`), for the code generator and the constant evaluator alike, which also evaluates an index once instead of again at each use (no effect had been seen twice). One order serves every year: C++14 leaves it unspecified.
+- **Row** subscript-order: each side a class that converts to the integer or the pointer, `i[p] +=`, constants beside run-time copies. g++ 15.2 and clang++ 23 agree with it but for two lines, each named in the row: `(i++)[a+i]` is 2 as the standard and clang++ (g++ 1), `*(i+p)` is unsequenced and follows g++.
+- **The code generator's samples:** 348, one form moved, `2[c]` of pointer-ranking, whose index now comes before the conversion call; its digest renewed. Read by the main session.
+
+## 2026-12-24 16:33 UTC: C's raised units: a mark a result has not is no entry (c-nil-meta-1224)
+
+- **What was wrong:** the essential step core-kernel-cstruct-sample was red on main since this morning (05:33 to 07:24 UTC): the C checker's results had gained `:reg nil`, `:untyped nil`, `:lv nil`, `:rv false` and `:snan-conv nil`, and a raised unit prints every key, so 34 of cstruct-order.core's 177 lines differed; every structured unit's text and key had moved with it. No program's answer was wrong.
+- **Cure:** one helper, `marked`, adds a mark only when it holds. The kept unit is unchanged and the sample green. c-sample.c's raised unit may hold nil under 20 known keys only: that light row would have caught it.
+- **Why unseen:** the step runs in the essential gate, which waits for the goal; the branches that added the marks ran their own rows.
+- **Left:** older nil entries (`:v`, `:ld`, `:at`, ...) stand in the kept text itself, about 17,000 in a 2.6 MB unit: a change of its own.
+- **Run:** cstruct-sample; the C checker's essential list of gcc's tests, 113 of 113. Read by the main session.
+
+## 2026-12-24 16:33 UTC: What a linker or a layout writes past its field is refused by name (emit-reloc-guard-1224)
+
+- **Asked:** after the emitters' guard, the same of relocations, branches and tables: by reading, and by one instruction with a symbol placed far off. Nearly all refuse by name already: amd64's 32, 32S, PC32, 8 and 16 bit relocations, arm64's branches, ADR, ADRP, scaled low-12 offsets of a misaligned symbol, thread offsets, RISC-V's jumps; the assemblers take the long form or refuse.
+- **Cured, both out of reach today because of a cap somewhere else:** a branch past rel32 in the amd64 emitter's own layout ("a branch of N bytes past rel32"), and a word of the binary image's tables, refused by its column's name. Controls ask both functions with values at and past the edges.
+- **Kept, named:** RISC-V's unchecked ADD, SUB and SET relocations, as lld 23 writes them.
+- Read by the main session.
+
+## 2026-12-24 16:33 UTC: C to Go: the sample was red on main, a fixture with dead code of its own (cgo-unused-dead-1224)
+
+- **What was wrong:** cgo-unused-1224 had put test/core/kernel/c-unused.c into cgo-sample's list, and four of its functions have dead code that stays in the Go; the sample allows none in a plain function, so core-kernel-cgo-sample (a full step) failed since that landing, its programs' answers right. It had been merged without the sample's run.
+- **Cure:** the four functions are a program of their own, test/c/run/unused-dead.c, judged by ci, compiled C and the C roads. No tool changed.
+- **A thought kept for later:** cgo already leaves dead code out except where a variable would then be written and never read; since such a variable is given to `_` now, the exception seems to have lost its reason. It wants cgo's whole run.
+- Read by the main session.
+
+## 2026-12-24 16:33 UTC: Random programs through arm64's lowered machine code, by packs a host without compilers can run; the random roads' native floors (arm64-random-1224)
+
+- **Why:** the random families (C, C++, Rust, LLVM's passes, MLIR, crt, the flat dialect, the managed languages) had only ever run their native road on amd64, and judged it by its output, which an image of an emptied template table gives too (the evaluator runs what is not native).
+- **Packs:** `CDIFF_FROM`, `CPPDIFF_FROM`, `CRTDIFF_C_FROM`, `PASSESDIFF_FROM`, `MANAGED_DIFF_FROM` and `llvm-native --from` run the programs another host wrote and judged, held by a list of sums alone (bin/lib/core/pack-held.bash: a file changed, missing, unlisted, a link, another generator, each a control). No Python and no C compiler is called there; a trap first on PATH marks a call.
+- **Floors:** each native road's reports are summed and held to test/core/native-floor.edn by kind (SPEC §58.7): a kind not recorded, a function not native or none entered is a fault, with the control floor-empty, whose output is equal and whose floor fails.
+- **Run on arm64 (the Mac):** C 100 programs, C++ 100, crt 15 (one by a named limit), MLIR's seven families and the flat dialect's eleven, five of Rust's: no difference. **On amd64:** the lines of c-diff, flat-diff and mlir-flat's int, scf and cf are recorded; mlir-flat's memref, vector, linalg and float, cpp-diff, crt-diff and the Rust pack have none yet: SPEC §58.7 names each command (the final proofs').
+- **Found on the way:** `timeout 1200 arbace_tool` runs a shell function under timeout, which cannot; one place, looked for over 752 shell files. A symbolic link in a pack passed its list (cured with a control).
+- **The merge** with main's c-diff (rows "to be read") keeps both, by hand; `c-diff --controls` run on the merged head.
+- **Left:** a pack's list itself is not pinned and its sum not printed; a run that leaves no report does not count against the floor (c-diff's is cured by cpp-enum-bool-2-1224's control).
+- **Built as recommended, not ruled by the user.**
