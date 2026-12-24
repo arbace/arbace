@@ -2839,8 +2839,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
   grows a file's mapping (mremap-file-run; it gave a private copy, zeros past its end),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
-  `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
-  asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
+  `prlimit64`. The limits: a child process does not get the program's resource limits; `tcgetattr` is `ENOTTY`.
 - **Answers that were a default** (crt-silent-1224; silent-answers-run, setlkw-wait-run, kill-group-run, clone-flags-run): `unlinkat` with a flag but
   `AT_REMOVEDIR` is `EINVAL` (it removed the file); a count of bytes that wraps the address space is `EFAULT` and an iovec's length below 0 `EINVAL`, before any
   byte moves (`write(fd, b, -1)` wrote all that was mapped after `b`); `rt_sigprocmask` and `rt_sigaction` read the new set and action before they write the
@@ -2862,6 +2861,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `SS_AUTODISARM` takes the alternate stack from the thread for the handler's time; after a `longjmp` out of such a handler it is armed again, where Linux leaves it off: a named limit.
   `sigaction` keeps the flags Linux knows alone and no `SIGKILL` or `SIGSTOP` in its mask. `futex` checks the word's place, the counts and `FUTEX_CLOCK_REALTIME`. `clock_getres` is the host's,
   the program's own processor clocks by number (`clock_getcpuclockid`) are its clocks, `sync` and `sysinfo` the host's.
+- **What a program is started with and what it writes** (crt-spawn-1224, descriptors-kept-run): the descriptors above 2 its runner was given and that are not
+  close-on-exec are the program's, by number, place and flags, from a shell or another ci program (it had none: `EBADF`). A `write` of 1 is the host's at once: the runner had a buffer of
+  64 KiB between, so a reader of a pipe saw nothing before the program's end, and two programs that ask and answer waited for good. What musl's stdio holds back it holds
+  back as under gcc. The standard output and error are copies of the runner's descriptors, since Go ends a process whose write of 1 or 2 is an `EPIPE`, whatever its `SIGPIPE`.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
