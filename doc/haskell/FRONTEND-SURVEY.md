@@ -5157,4 +5157,9 @@ and `ifThenElse` in scope, as `do`'s operators did; one not in scope is an error
 (`ol_rebindable`). NoMonomorphismRestriction: a binding without arguments or signature is general, a pattern's
 variables too; a banged pattern whose group takes dictionaries is not forced, as GHC's. Not refused: a pattern binding whose one variable's constraint
 another variable leaves ambiguous, `(p, q) = (\x -> x + 1, show)` (GHC-39999). Strict implies StrictData. A `-0.0` lexed as one literal is
-`negate 0.0` (it was negated twice). OverloadedLists under RebindableSyntax is refused by name (it gave plain lists).
+`negate 0.0` (it was negated twice). OverloadedLists under RebindableSyntax is refused by name (it gave plain lists). OverloadedStrings: a literal's type
+left open defaults to `String` after `Integer` and `Double`, unless a `default` declaration names the types (haskell-ostr-1224; r88 to r90, `StringDefaults`).
+
+**A wanted that a binding's givens solve in part** (haskell-join-1224; row `GivenParts`): `k :: Show a => a -> String; k a = show (a, 1)` was refused, the whole
+`Show (a, ?t)` deferred to where `Show a` is not given. It is reduced by its instance now, as GHC does, and only `Show ?t` is deferred (`split-by-givens!`);
+a wanted of which no part needs a given is deferred whole, as before.

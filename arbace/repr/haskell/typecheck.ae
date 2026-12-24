@@ -5383,6 +5383,26 @@
             x)))
     term))
 
+(defn- split-by-givens!
+  "A wanted that a binding's givens solve in part, Show (a, ?t) with Show a given and ?t to be defaulted later (haskell-join-1224:
+  `k :: Show a => a -> String; k a = show (a, 1)` was refused, deferred whole to where its given is not): reduced by its
+  instance as GHC's solver does, the parts the givens solve solved here, the others deferred. Its evidence, or nil when no part
+  needs a given (then deferred whole, as before)"
+  [w givens]
+  (let [plan (fn plan [pred depth]
+               (if-let [t (solve-pred pred givens 0)]
+                 {:term t :given (nil? (solve-pred pred [] 0))}
+                 (let [[c ts :as p] (zonk-pred pred)
+                       [dfun subs] (when (and (< depth 12) (vector? c) (not (eq-pred? p)) (seq (mapcat metas-of ts))) (reduce-by-instance p))
+                       parts (mapv #(plan % (inc depth)) subs)]
+                   (if (seq parts) {:dfun dfun :parts parts :given (boolean (some :given parts))} {:pred p}))))
+        term (fn term [{:keys [dfun parts pred] :as n}]
+               (cond (:term n) (:term n)
+                     dfun (list 'app (list 'v dfun) (mapv term parts))
+                     :else (let [i (fresh-id)] (swap! *wanteds* conj (assoc w :ev i :pred pred)) (list 'ev i))))
+        n (when (seq givens) (plan (:pred w) 0))]
+    (when (:given n) (term n))))
+
 (defn- solve-with-givens!
   "Solve the wanteds of a checked binding with its givens; the unsolved are deferred. In an instance's method a
   constraint the instances solve to a dictionary variable is solved so, else by the instance's own dictionary's
@@ -5413,7 +5433,10 @@
     ;; (again only when the round unified a meta: solving one cannot help another otherwise)
     (if (and (seq left) (< (count left) (count ws)) (not= before (mapv (comp zonk-pred :pred) ws)))
       (recur left)
-      (doseq [w0 left] (swap! *wanteds* conj w0))))))
+      (doseq [w0 left]
+        (if-let [t (under-givens w0 (fn [w] (split-by-givens! w givens)))]
+          (swap! *evidence* assoc (:ev w0) t)
+          (swap! *wanteds* conj w0)))))))
 
 (defn- core-name [top? n] (if top? n (lv n)))
 (defn- bind-core [top? n] (if (and top? (ext? n)) n (lv n)))
@@ -7342,6 +7365,8 @@
     "RealFloat" "Functor" "Monad" "MonadFail" "Foldable" "Traversable" "Semigroup" "Monoid" "Applicative"})
 (def numeric-classes #{"Num" "Real" "Integral" "Fractional" "Floating" "RealFrac" "RealFloat"})
 
+(def ^:private cls-isstring (ext-name "tc" "GHC.Internal.Data.String" "IsString"))
+
 (def ^:dynamic *defaults* nil) ; the module's default declaration's types (Haskell 2010 §4.3.4), nil: (Integer, Double)
 
 (defn- improve!
@@ -7490,10 +7515,16 @@
   (let [ws (mapv #(assoc % :pred (zonk-pred (:pred %))) wanteds)
         by-meta (group-by (fn [w] (let [ts (second (:pred w))] (when (and (= 1 (count ts)) (= :mv (first (first ts)))) (second (first ts))))) ws)]
     (doseq [[i group] by-meta :when i]
-      (let [classes (map (comp occ first :pred) group)]
-        (when (and (every? standard-classes classes) (some numeric-classes classes))
+      (let [classes (map (comp occ first :pred) group)
+            ;; (haskell-ostr-1224: under OverloadedStrings IsString counts as a standard class and asks for a default
+            ;; as a numeric one does: String, unless the module's default declaration names the types; GHC 9.14.1's runs)
+            strings? (and (contains? *exts* "OverloadedStrings") (some (fn [w] (= cls-isstring (first (:pred w)))) group))]
+        (when (and (every? (fn [w] (let [c (first (:pred w))] (or (standard-classes (occ c)) (and strings? (= cls-isstring c))))) group)
+                   (or strings? (some numeric-classes classes)))
           (when-let [t (first (filter (fn [t] (every? (fn [w] (solve-pred [(first (:pred w)) [t]] [] 0)) group))
-                                      (cond-> (or *defaults* [(con-ty tc-integer) (con-ty tc-double)]) *control* reverse)))]
+                                      (cond-> (or *defaults* (cond-> [(con-ty tc-integer) (con-ty tc-double)]
+                                                               strings? (conj (list-ty (con-ty tc-char)))))
+                                        *control* reverse)))]
             (unify [:mv i] t)))))
     ;; HF10-P54 (a): in rounds, until one solves nothing (a wanted a later one's instance improves: testeq2's Show ?b
     ;; after TypeEq [Char] [Char] ?b gave ?b := HTrue); a wanted made under a let ?x = e's bindings solved with them
