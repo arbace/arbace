@@ -35133,22 +35133,30 @@ requires-clause between the template parameters and the parameter clause, a requ
 requires true (...)`, `requires requires (T t) { ... } (T x)`). A function type's own noexcept-specifier is the one at
 parenthesis depth 0 and before a trailing return type (`noexcept-of`): a parameter's `void (*)() noexcept` had made a
 generic lambda's specializations noexcept, through its pattern's spelling, and `auto get4() -> void (*)() noexcept` had been
-noexcept itself. The operand of a lambda-declarator's `noexcept(e)` is kept by the native parser as a function's is and
-analyzed with the lambda's parameters in scope (the call operator's, or a generic lambda's specialization's), so
+noexcept itself. The operand of a lambda-declarator's `noexcept(e)` is kept by the native parser as a function's is, by
+the source text the lambda's head spells (`f()`, not the implicit member access `this->f()`, review N2c), and analyzed
+with the lambda's parameters in scope (the call operator's, or a generic lambda's specialization's), so
 `noexcept(noexcept(...))` is judged from the analyzed expression, its implicit calls counted (review N2a): an argument's
-copy constructor, a user operator+, a conversion function, each not noexcept, make it false, their noexcept kin true. Two
-calls the code generator had not counted are potentially-throwing now: the implicitly declared operator new of a
-new-expression (`noexcept(h(new int))`, functions' and lambdas' alike), and a call through a pointer or a reference to a
-function type that is not non-throwing (`void (*gp)()`); one that is, `void (*fp)() noexcept`, is non-throwing, read through
-aliases, typedefs, references, `*`, parameters and a lambda's `+` conversion from a mark in the function type's metadata
-(`::nx-hint`, review N2b) that no equality, conversion or mangling reads, the code generator's function types carrying no
-`:nx` but a member function pointer's (row noexcept-indirect-calls, 1 1 1 1 1 0 | 1 1 | 1 0). An operand that cannot be
-analyzed is refused by name ("noexcept operand with an implicit call not resolved"), never a guessed false. Rows
-lambda-noexcept-clauses (g++'s 1 0 0 1 0 0 0 0 | 1 0 0),
-noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1) and noexcept-spec-places (0 0 1 | 0 1 | 0). Limits: an operand
-with `->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument
-that calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a
-requires-clause, `[](auto x) -> int requires (...)`, refused "no operator()"; and a requires-expression or a concept-id in a
+copy constructor, a user operator+, a conversion function, each not noexcept, make it false, their noexcept kin true; a
+member function of the enclosing class named unqualified, `[this]() noexcept(noexcept(f()))`, by its own specifier. The
+implicitly declared operator new of a new-expression, which the code generator had not counted, is potentially-throwing
+now (`noexcept(h(new int))`, functions' and lambdas' alike). An operand that cannot be analyzed is refused by name
+("noexcept operand with an implicit call not resolved"), never a guessed false. Rows lambda-noexcept-clauses (g++'s 1 0 0
+1 0 0 0 0 | 1 0 0), noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1), noexcept-spec-places (0 0 1 | 0 1 | 0)
+and lambda-noexcept-member (1 0 | 1 0). Open, a call through a pointer or a reference to a function (reviews N2b and N2c;
+built as recommended, not ruled by the user): the code generator's function types carry no noexcept, so plain
+noexcept(e) counts every such call non-throwing, as at this branch's parent (`noexcept(gp())` of `void (*gp)()` 1 where
+the standard gives 0), and a lambda-declarator's operand counts it potentially-throwing (`noexcept(noexcept(fp()))` of
+`void (*fp)() noexcept` 0 where the standard gives 1, the parent's answer); neither specializations (`t(fp)` then
+`t(gp)`), the library's traits (`is_nothrow_invocable_v`, `noexcept(declval<F>()())`, `add_pointer_t`), a conditional's
+composite pointer type ([expr.cond]/7) nor a noexcept-specifier with a non-literal operand (`noexcept(sizeof(int) ==
+4)`, `noexcept(B)` of an alias template's `FB<true>`) tell the two types apart. A mark in the type's metadata (N2b) was
+tried and withdrawn: the code generator's noexcept and plain function types are equal maps, so the first made lent its
+mark to the other. The cure, noexcept in the function type's value with the function pointer conversion, the composite
+pointer type, the specializations' keys and `Do` in the mangling, is cpp-noexcept-type-1224's. Limits: an operand with
+`->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument that
+calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a requires-clause,
+`[](auto x) -> int requires (...)`, refused "no operator()"; and a requires-expression or a concept-id in a
 noexcept-specifier (`noexcept(requires { x + 1; })`, `noexcept(Inc<decltype(x)>)`) false where the standard gives true,
 at this branch's parent alike.
 
