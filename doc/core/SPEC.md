@@ -15116,7 +15116,9 @@ invoked fn before its arguments (46 of arbace.walk/walk).
   of 59 namespaces (test/core/cljemit.edn's, 2026-12-24) three units moved, cr9.forms, cr9.records and arbace.core, whose definlines' `:inline-arities`
   hold the Integers `count` gives.
   A constant so built is made anew at each evaluation by the evaluators, so `identical?` of it from two calls is false there and true in a
-  build. **Left**: `:line` and `:column`, the reader's Integers in a quoted list's metadata and a def's, are longs on the evaluators
+  build. That costs: a map of 2,000 entries with an Integer in each takes about 34 ms an evaluation on the core's evaluator (200 calls 6,794 ms, against
+  3 ms with Longs, which are one `core.const`). An empty list with a box in its metadata is `()` given it (RT's `arrayToList` of nothing is
+  nil), and only a def's own `:line` and `:column` are the analyzer's: those of a map within its metadata are the program's. **Left**: `:line` and `:column`, the reader's Integers in a quoted list's metadata and a def's, are longs on the evaluators
   (`line-a-long` in §33.15): munits moves lines in the text, where they are numbers.
 
 **DECISION CR9-22: the pilot's route.**
