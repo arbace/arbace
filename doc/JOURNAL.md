@@ -2761,3 +2761,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by non-authors** (two, both on the Mac): the first round found three faults, two cured here, the third (CIC3) open for a later branch; the cures hold on about 20 probes of their own; the last commit holds, with two mutants of the reader's own caught (`&&` that evaluates both, a counter that never counts)
 - **Run at 2b505f45ad, on arm64:** the selftest with its two mutants, both caught; the gate's plan and its two table tests; the compile check of 68 sources, 0 failed. codegen-gen whole ran at a22d5a5575: 204 of 204. **Not run:** the C++ runtime's build with it (its key moves; three more C++ branches move it too), anything on amd64.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:19 UTC: Loops of the core's flat route count against the preemption budget: a compiled spin that a handler or a thread ends does end (c-flat-watch-1223)
+
+- **The gap:** C's old compiled route (cf2g) has counted its loops since crt-signals-1223; the core's route, which is to replace it, did not. Six of the seven signal and thread spins of ci's run corpus never ended when built by it. Found while preparing the old route's removal.
+- **Now** flatc counts by the same rule, said of the operations: a loop is spared only where every turn surely passes a call. The seven have the old route's forms and pass; loop-call-count is a row of flat-aot-sample; a mutant that takes a call in one branch for a sure one is caught by it.
+- **Where the two routes now differ on purpose, the old one wrong:** a call anywhere in a statement expression counted as one of every turn, so such a spin never ends compiled by cf2g, as a user's program would be on main today. cf2g is left alone, being retired; the row lands with the retirement.
+- **Read by a non-author** at b0c5187c04, no finding. The merge of main into the branch (one conflict, test/core/unit_stores.ae) was read by nobody else.
+- **Run at 641cb9230b:** the seven spins' forms by both routes; loop-call-stmt.c by the core's route; flat-compile-sample, 6 judged, 0 failed; the compile check of 64 sources, 0 failed.
+- Built as recommended, not ruled by the user.
