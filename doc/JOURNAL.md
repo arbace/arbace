@@ -3857,3 +3857,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Found beside it, loud:** a native executable for arm64 refuses a call whose float arguments lie past 32,760 bytes of its frame ("the encoder refused"); given to sizes-1224's follow-up.
 - Not run on amd64: the two fixtures. They stand in the lists the final proofs run.
 - Read by the main session.
+
+## 2026-12-24 11:31 UTC: C++: constructors inherited through a virtual base, and through the base a using-declaration names (cpp-inherit-virtual-1224)
+
+- **Wrong in silence, cured:** (1) `struct V : virtual B { using B::B; }` constructed by an inherited constructor built the virtual base twice over or by its default constructor; so did a virtual base's own virtual base. (2) The code generator went down through the first base that has the constructor's class above it, not the one the using-declaration names: `struct R : Q, W { using W::W; }` with both over B gave Q the inheriting constructor and left W its default one; without `virtual` too, older than the branch. (3) An argument by value was moved once more than the compilers do; it is handed on as the same object now, and arguments a base's call drops are still evaluated.
+- **Refused by name:** a variadic constructor inherited through a virtual base.
+- **Read by a58e in three rounds,** about a hundred programs run beside g++ 15.2 and clang++ 23.1.5; the first two rounds found (1)'s second half and (2). At 7a9aed456f the third round's yes was given for this cure of (2), which the last commit is; its five programs are rows, with both compilers' lines, and fail with the old choice put back.
+- **Left, older than the branch, named in the reading:** `noexcept(V(1L))` of an inherited constructor, `__is_constructible` of a protected one, three ill-formed uses taken, three right ones refused loudly. They are ab0c's next items.
+- On the branch: the thirteen rows, nine samples, the compile check of sema (0 failed); not run again after the merge, whose two conflicts were tables (the refusals' list, the self-test's header).
