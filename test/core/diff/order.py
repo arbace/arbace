@@ -106,6 +106,11 @@ def moved(q):
     return bool(q.r & {"gp", "gs", "bp"}) and q.eff()
 
 
+def bare(e):
+    """e's text without its parentheses"""
+    return e.x.replace("(", "").replace(")", "")
+
+
 def clash(*es):
     return any(p.w & (q.r | q.w) or q.w & p.r for i, p in enumerate(es) for q in es[i + 1:])
 
@@ -264,7 +269,7 @@ class Gen:
                     return None
             if y.k == "comma!" or y.k == "comma" and not (x.k == "var" and x.t != "d") or x.k.startswith("comma") and y.eff():
                 return None
-            if x.x.strip("()") == y.x.strip("()"):  # (x | x is x)
+            if bare(x) == bare(y):  # (x | x is x)
                 return None
             if o in "==<" and (x.hi < y.lo or y.hi < x.lo):  # (its types may decide it)
                 return None
@@ -329,7 +334,7 @@ class Gen:
             return X("(%s, %s)" % (q.x, s.x), "s", k="comma", **rw(q, s))
         if c == 8:
             q, s, z = self.cond(n - 1), self.struct(n - 1), self.struct(n - 1)
-            return X("(%s ? %s : %s)" % (q.x, s.x, z.x), "s", k="cond", **rw(q, s, z)) if s.x != z.x else s
+            return X("(%s ? %s : %s)" % (q.x, s.x, z.x), "s", k="cond", **rw(q, s, z)) if bare(s) != bare(z) else s
         if c == 9:
             return self.joined(lambda x, y: X("(struct s){%s, %s}" % (x.x, y.x), "s", k="lits", **rw(x, y)), lambda: self.intv(n - 1), lambda: self.intv(n - 1))
         v = self.struct(n - 1)
@@ -398,7 +403,7 @@ class Gen:
             return X("(%s, %s)" % (q.x, v.x), v.t, v.lo, v.hi, k=comma(v), **rw(q, v))
         if c == 17 or c == 18:
             q, v, z = self.cond(n - 1), self.value(n - 1), self.value(n - 1)
-            if v.x == z.x or "u" in (v.t, z.t) and min(v.lo, z.lo) < 0:
+            if bare(v) == bare(z) or "u" in (v.t, z.t) and min(v.lo, z.lo) < 0:
                 return v
             t = "d" if "d" in (v.t, z.t) else "l" if "l" in (v.t, z.t) else "u" if "u" in (v.t, z.t) else "i"
             return X("(%s ? %s : %s)" % (q.x, v.x, z.x), t, min(v.lo, z.lo), max(v.hi, z.hi), k="cond", **rw(q, v, z))
