@@ -359,3 +359,63 @@ trait T<'a, 'b> {} fn f<X>(x: X) where for<'a> &'a X: for<'b> T<'a, 'b> {} fn ma
 // rf: lines
 #![allow(warnings)]
 fn f<'a>(x: &'a u8) { fn g(y: &'a u8) {} } fn main() { } //~ E0401
+//# lt-e0106-alias
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+type A = &i32; fn main() { let x: A = &1; } //~ E0106
+//# lt-e0106-path
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a i32); struct R { s: S } fn main() { } //~ E0106
+//# lt-e0106-trait-assoc
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait T { type A; } impl T for i32 { type A = &i32; } fn main() { } //~ codeless
+//# lt-e0106-under
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn f() -> Option<&'_ i32> { None } fn main() { f(); } //~ E0106
+//# lt-e0262-struct
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'static>(&'static i32); fn main() { S(&1); } //~ E0262
+//# lt-e0726-elided
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::fmt; struct S<'a>(&'a i32); impl fmt::Debug for S { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } } fn main() { } //~ E0726
+//# fault-rf-static-param-e0262-struct
+// rf: bodies
+// rf: lines
+// rf: fault rf-static-param
+#![allow(warnings)]
+struct S<'static>(&'static i32); fn main() { S(&1); } //~ E0262 E0392
+//# fault-rf-unnamed-e0106-path
+// rf: bodies
+// rf: lines
+// rf: fault rf-unnamed
+#![allow(warnings)]
+struct S<'a>(&'a i32); struct R { s: S } fn main() { }
+//# fault-rf-unnamed-e0106-trait-assoc
+// rf: bodies
+// rf: lines
+// rf: fault rf-unnamed
+#![allow(warnings)]
+trait T { type A; } impl T for i32 { type A = &i32; } fn main() { }
+//# fault-rf-header-lifetimes-e0726-elided
+// rf: bodies
+// rf: lines
+// rf: fault rf-header-lifetimes
+#![allow(warnings)]
+use std::fmt; struct S<'a>(&'a i32); impl fmt::Debug for S { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } } fn main() { }
+//# fault-rf-unnamed-e0106-under
+// rf: bodies
+// rf: lines
+// rf: fault rf-unnamed
+#![allow(warnings)]
+fn f() -> Option<&'_ i32> { None } fn main() { f(); }

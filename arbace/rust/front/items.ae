@@ -10,13 +10,16 @@
                          of its signature; E0185, E0186 `self`; E0323, E0324, E0325 an item of another kind; E0276, E0277, E0326 what a function
                          asks beyond its trait's, a supertrait or an associated type's bound not met, a constant's type; E0379 `const`, E0449 `pub`; E0199, E0200 `unsafe`
     an impl              E0116, E0118, E0390 of a type not the crate's; E0117, E0210 of a trait not the crate's for one; E0120 Drop of
-                         no ADT; E0184 Copy beside Drop; E0204, E0206 Copy; E0207 a parameter nothing determines; E0366, E0367 a Drop impl narrower
+                         no ADT; E0184 Copy beside Drop; E0204, E0206 Copy; E0207 a parameter nothing determines;
+                         E0726 a lifetime its header leaves out; E0366, E0367 a Drop impl narrower
                          than its type
-    a type               E0072 a value inside itself; E0081 a discriminant twice; E0106 a lifetime not written; E0392 a parameter unused; E0128 a default
+    a type               E0072 a value inside itself; E0081 a discriminant twice; E0106 a lifetime not named (a field's, an alias's); E0392 a parameter unused; E0128 a default
                          that names a later one; E0084, E0732 an enum's representation; E0044 a foreign function's type parameters
     a type's arguments   E0277 what the type asks of them, Sized among it; E0308 a const argument or default of another type
     a type written       E0404, E0405, E0411, E0425 its name, a trait's; E0401 an outer function's parameter; E0107 the number of its arguments; E0109 arguments of a primitive; E0121 `_` in a signature; E0038, E0191, E0225 of a trait object; E0658 `!` or an unstable item of a library; E0015 a length's call of a
                          function not `const`
+
+  rust-lifetime-names-1224's planted faults (tc/*fault*): rf-unnamed, rf-header-lifetimes, rf-static-param, each its check left out
 
   What is not surely wrong is taken: an unknown or an opaque type, a library's item its interface does not tell of
 
@@ -109,7 +112,7 @@
              ;; (rust-silent-3-1224: `fn o() -> P` for a trait's `fn o() -> impl Display`)
              (when-let [[code words] (tc/output-unmet (peek (sig want args)) (peek (sig have nil)))] [(err f code words ", required by `" nm "` of its trait")]))))))))
 
-(declare const-arg-error found at field-types super-closure)
+(declare const-arg-error found at field-types super-closure hidden-path?)
 
 (defn- within
   "The first of the clauses CS ([TRAIT ARGS] each) that surely fails where the definition D stands, or nil"
@@ -282,6 +285,17 @@
                                (= :fn k) (sig-errors f def targs)))))
                    mine)))))))
 
+(defn- header-lifetime-errors
+  "E0726 (rust-lifetime-names-1224): an impl's header that leaves out the lifetimes of a type or a trait it names (AnonymousCreateParameter's
+  report_in_path); fault rf-header-lifetimes"
+  [d]
+  (let [n (:node d)]
+    (when (not= tc/*fault* "rf-header-lifetimes")
+      (when-let [t (or (found (fn [t own] (and (not own) (hidden-path? d t))) (:self-ty n))
+                       (let [p (:path (:of-trait n))] (when (and (map? p) (hidden-path? d {:kind :path :path p})) {:span (:span p)}))
+                       (when-let [p (:path (:of-trait n))] (found (fn [t own] (and (not own) (hidden-path? d t))) (:segs p))))]
+        [(at d t "E0726" "implicit elided lifetime not allowed here")]))))
+
 ;; ---------------------------------------------------------------------------------------------
 ;; Coherence
 
@@ -375,7 +389,9 @@
              used (loop [used (param-uses ts)]
                     (let [more (into used (mapcat #(param-uses [(nth % 3)]) (filter #(every? used (param-uses (nth % 2))) ps)))]
                       (if (= more used) used (recur more))))]
-         (for [p (:params (c/generics-of (:id d))) :when (and (not= :const (:kind p)) (not (contains? used (:index p))))]
+         ;; (rust-lifetime-names-1224: a lifetime named 'static is E0262 alone, no parameter; fault rf-static-param)
+         (for [p (:params (c/generics-of (:id d))) :when (and (not= :const (:kind p)) (not (contains? used (:index p)))
+                                                         (or (not= "'static" (str (:name p))) (= tc/*fault* "rf-static-param")))]
            (err d "E0392" (if (= :lifetime (:kind p)) "lifetime" "type") " parameter `" (:name p) "` is never used"))))
      ;; a parameter's default that names one declared after it
      (let [ps (vec (:params (:generics (:node d))))]
@@ -431,15 +447,41 @@
 
 (defn- elided "The first reference of X whose lifetime is not written, and no binder's" [x] (found (fn [t own] (and (= :ref (:kind t)) (:unwritten t) (not own))) x))
 
+(defn- hidden-path?
+  "Whether T, a HIR path type, names a type or trait of lifetime parameters and writes none of its lifetimes (rust-lifetime-names-1224)"
+  [d t]
+  (and (= :path (:kind t)) (not (:lang (:path t))) (not (:paren (:args (peek (vec (:segs (:path t)))))))
+       (not-any? #(and (:lifetime %) (not (:unwritten %))) (:args (:args (peek (vec (:segs (:path t)))))))
+       (let [[k p kd] (try (c/in-def (:id d) (c/res-def (:path t))) (catch Exception _ nil))]
+         (and (#{:local :ext} k) (#{"Struct" "Enum" "Union" "TyAlias" "Trait"} (str kd))
+              (some #(and (= :lifetime (:kind %)) (not (:fresh %))) (:params (c/generics-any p)))))))
+
+(defn- unnamed
+  "The first type of X whose lifetime is not named, and no binder's: a reference without one or with `'_`, a path with `'_` or none of its type's
+  lifetimes (rust-lifetime-names-1224; fault rf-unnamed: a reference without one alone, as before)"
+  [d x]
+  (if (= tc/*fault* "rf-unnamed")
+    (elided x)
+    (found (fn [t own] (and (not own) (or (and (= :ref (:kind t)) (or (:unwritten t) (= "'_" (:lifetime t))))
+                                          (and (= :path (:kind t)) (some #(= "'_" (:lifetime %)) (:args (:args (peek (vec (:segs (:path t))))))))
+                                          (hidden-path? d t))))
+           x)))
+
 (defn- at [d t code & words] {:code code :span (if (vector? (:span t)) (:span t) (:span (:node d))) :words (apply str words)})
 
 (defn- lifetime-errors
-  "E0106: a field's reference without a lifetime; a returned one's that no parameter gives"
+  "E0106: a field's or an alias's type of a lifetime not named; a returned one's that no parameter gives. rustc's error of no code: an
+  associated type's reference without a lifetime in a trait's impl (rust-lifetime-names-1224)"
   [d]
   (case (kind-of d)
-    ("Struct" "Union" "Enum") (when-let [t (some (fn [[f _]] (elided (:ty (:node f)))) (field-types d))] [(at d t "E0106" "missing lifetime specifier")])
+    ("Struct" "Union" "Enum") (when-let [t (some (fn [[f _]] (unnamed d (:ty (:node f)))) (field-types d))] [(at d t "E0106" "missing lifetime specifier")])
+    "TyAlias" (when-let [t (when (map? (:ty (:node d))) (unnamed d (:ty (:node d))))] [(at d t "E0106" "missing lifetime specifier")])
+    "AssocTy" (let [p (c/def-of (:parent d))]
+                (when-let [t (when (and (impl? p) (:of-trait (:node p)) (map? (:ty (:node d))) (not= tc/*fault* "rf-unnamed"))
+                               (found (fn [t own] (and (not own) (= :ref (:kind t)) (or (:unwritten t) (= "'_" (:lifetime t))))) (:ty (:node d))))]
+                  [(at d t "error" "in the trait associated type is declared without lifetime parameters, so using a borrowed type for them requires that lifetime to come from the implemented type")]))
     ("Fn" "AssocFn")
-    (when-let [t (and (:output (:node d)) (elided (:output (:node d))))]
+    (when-let [t (and (:output (:node d)) (unnamed d (:output (:node d))))]
       (let [n (:node d) ins (map :ty (:params n)) from (atom 0)
             count! (fn [t own] (when-not own
                                  (when (= :ref (:kind t)) (swap! from inc))
@@ -681,7 +723,7 @@
               (mapcat (fn [d] (when (and (= "Trait" (kind-of d)) (some #(some #{(:id d)} (safe super-closure %)) (safe tc/supertraits-of (:id d)))
                                          (not-any? #(and (number? %) (< (long %) (long (:id d))) (some #{(:id d)} (safe super-closure %))) (safe super-closure (:id d))))
                                 [(err d "E0391" "cycle detected when computing the super predicates of `" (nm-of d) "`")])) ds)
-              (mapcat (fn [d] (when (impl? d) (concat (safe impl-errors d) (safe coherence-errors d) (safe copy-errors d drops) (safe unconstrained-errors d)))) ds)
+              (mapcat (fn [d] (when (impl? d) (concat (safe impl-errors d) (safe coherence-errors d) (safe copy-errors d drops) (safe unconstrained-errors d) (safe header-lifetime-errors d)))) ds)
               (mapcat (fn [d] (when (#{"Struct" "Union" "Enum"} (kind-of d)) (safe type-errors d))) ds)
               (mapcat (fn [d] (when-not (:foreign (:node d)) (concat (safe lifetime-errors d) (safe placeholder-errors d)))) ds)
               (mapcat (fn [d] (when (or (= "Fn" (kind-of d)) (word-kind (kind-of d))) (safe member-errors d))) ds)
