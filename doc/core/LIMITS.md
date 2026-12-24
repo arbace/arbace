@@ -142,8 +142,8 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | a requirement or SFINAE that asks for a cast within one class hierarchy or one type that is ill-formed (const lost, a private base, a prvalue to an lvalue reference, down from a virtual base) | **unchecked**: the answer is yes, g++'s no | §51 | none | asked (to tell) |
 | a fold over `sizeof(T)` in an alias template's argument in a function's signature, `K<(sizeof(T) + ...)>`; a member template's `requires (sizeof(A) == 4)` of its class's parameter | **unchecked**: mangled `1KIXstDpT_EE` for both compilers' `1KIXfrplstT_EE`, and A as `S2_` for their `T_`: the program runs, a unit of theirs naming it does not link | doc/cpp/SPEC.md §15.1 | none | built |
 | `sizeof...(T) == 2` in an alias template's argument; an aggregate's reference member bound to an array's braced cast, `H h{I3{1, 2, 3}, 4}`; an init-capture in a lambda's trailing `decltype`, `[x = x * 2](auto t) -> decltype(x + t)` | refused by name | doc/cpp/SPEC.md §15.1 | none | built |
-| a reference bound through `?:` to a cast's temporary, `const T &k = b ? static_cast<const T &>(mk()) : c;` | **other**: the temporary ends with the declaration, both compilers extend its life to k's | §51 | none | asked (to tell) |
-| `static_cast<const B &>(D(5))`, a prvalue of a derived class with a destructor bound to its base's reference by a cast | refused: "class prvalue :base-lv" | §51 | none | asked (to tell) |
+| `V v = r;`, by value from a function that gives a class derived from V | refused by name | §51 | none | asked (to tell) |
+| a cast to a base's reference where a converting constructor and a conversion function to a derived class both serve | g++'s: it chooses one; clang++ says ambiguous | §51 | none | built |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.

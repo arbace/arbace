@@ -36998,6 +36998,11 @@ none, so `(const Q &)i` reads i's bytes and `static_cast<const Q &>(i)` is refus
 function binds too, and the object's volatile counts in the choice: `operator int() const` before `const volatile`'s, std::atomic's two.
 A conversion function's object of a class derived from the reference's is bound as its base ([dcl.init.ref]/5.3.2, `ref-cast-derived.cpp`), in declarations and calls too.
 
+**A temporary bound through `?:`** (cpp-cond-temporary-1224; silent/cond-temporary, -2, -list, -const, `cond-temporary-throw.cpp`): each arm whose value can become the
+result gives its temporary the life of the reference ([class.temporary]/6), through parentheses, casts, a comma's right side, members, `.*` and
+nested `?:`. Only one arm runs, so its destructor stands under a flag that the arm sets; a static reference's is registered in the arm. A braced
+list's array likewise. clang++ does the same; g++ 15.2 ends some of them with the declaration, against the text.
+
 **A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
 enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
 
