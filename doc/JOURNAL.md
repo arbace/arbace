@@ -2859,3 +2859,8 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by two non-authors,** three rounds: ten findings, among them a check that had called a route "caught" that changed no text; all cured. Not read: three merges of main, one of them with a list resolved by hand.
 - **Run on arm64 at the landing head's parent 86cf46b776:** the kept texts (3 of 3) and the controls. By hand on this host, at an earlier head: seed 1's text has the same sum on amd64. **Not run:** the step on amd64 at this head.
 - **Limits, in the SPEC (§34.15):** the shapes' loop constant is 1, so one direction is drawn; volatile-move is no plant here.
+
+## 2026-12-24 01:32 UTC: cgo-sample whole: every run equal, one red of go vet's
+
+- The verdict that goi-instances-1223's entry still owed, at its head 2fb8ad5cdd: 102 programs, 101 of 101 runs equal ci's (cstruct-cases.c has none), 1,024 of 1,078 functions plain, goi errors 0, gofmt 0; 3,071 s, peak 3.4 GB. Before, the run could not end.
+- **It fails on one line:** in c-diff-kept.c, a random program, the C says `x && x`, cgo's Go says it too, and go vet refuses "redundant and". Cured on cgo-layouts-1224.
