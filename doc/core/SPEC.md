@@ -37008,7 +37008,9 @@ class's copy or move assignment, a conversion function is chosen by its object p
 are reached through the parameter, as the closure's subobject when it is a derived class. A defaulted comparison or assignment stays as one
 with the implicit object. Beside it: an `int operator<=>`'s result is compared with 0 by the built-in operator.
 An entity local to a function carries that function's qualifiers and `H` in its name, and a closure that its own operator() takes is a substitution
-there (silent/local-names, -2, NAME.names).
+there (silent/local-names, -2, NAME.names). A prvalue object is the by-value parameter itself, no move (silent/this-param-object); the qualifiers of a
+conversion function defined outside its class are its object parameter's (silent/this-param-conversion). A class template's explicit instantiation in
+the program itself that fails is refused by name.
 
 **An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
 first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.

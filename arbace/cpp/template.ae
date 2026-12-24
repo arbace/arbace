@@ -6507,10 +6507,13 @@
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
                 cq (boolean (re-find #"\)\s*const(\s|$|&)" qt))
+                ;; (cpp-this-param-1224, the code generator: a conversion function's explicit object parameter stands for its qualifiers)
+                xo? (and (not (sema/checking?)) (= :conv k) (:isExplicitObjectParameter (first (filter #(= "ParmVarDecl" (:kind %)) (kids n)))))
                 fids (keep (fn [id] (let [f (sema/fnd id)]
-                                      (when (and (= k (:kind f)) (or (#{:ctor :dtor} k) (if (= :conv k) (= (:ret (:ty f)) (:ret ty)) (= (:name f) (:name n)))) (= cq (boolean (:cq f))) (sema/same-vq? f {:vq (sema/method-volatile? qt)})
+                                      (when (and (= k (:kind f)) (or (#{:ctor :dtor} k) (if (= :conv k) (= (:ret (:ty f)) (:ret ty)) (= (:name f) (:name n)))) (or xo? (= cq (boolean (:cq f)))) (or (not= :conv k) (= (boolean xo?) (boolean (:xobj-static f))))
+                                                (sema/same-vq? f {:vq (sema/method-volatile? qt)})
                                                 ;; (cpp-headers-3-1224, the code generator: and the ref-qualifier: `f() &&` had been given the body of `f() &`)
-                                                (or (sema/checking?) (not (#{:method :conv} k)) (= (:refq f) (sema/method-refq qt)))
+                                                (or (sema/checking?) xo? (not (#{:method :conv} k)) (= (:refq f) (sema/method-refq qt)))
                                                  (= (mapv abi/unq (:ps (:ty f))) (mapv abi/unq (:ps ty))))
                                         id)))
                            (concat (:methods c) (when-not (sema/checking?) (sema/member-less-ids c))))
@@ -9583,6 +9586,8 @@
                                (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
                                           (re-find #"^codegen: template constraint failure for" (str (ex-message e))))
                                  (sema/*on-refusal* e n))
+                               ;; (cpp-this-param-1224, the code generator: the program's own is refused by name; it had defined nothing, silently)
+                               (when (and (not (sema/checking?)) (not (sema/header-node? n))) (throw e))
                                nil))]
             ;; (cpp-sema-tmpl, the checker: [temp.explicit]/5 (C++23 /6), a class template's explicit instantiation definition
             ;; names a specialization of a template defined before it: one only declared, `template <int> struct K;` then

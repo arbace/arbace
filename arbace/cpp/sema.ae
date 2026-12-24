@@ -357,7 +357,7 @@
 ;; s;` of ::S and M::S, `int S` beside them; lookup/using16.C's `struct ::S s;` of M::S and N::S)
 (def ^:dynamic *cx-type-only* false) ; IdentityHashMap: a scope's :usings list -> IdentityHashMap {nominee's :names -> the directive's position}
 
-(declare cx-type-key lookup-qualified lookup check-type-access! class-id cx-incomplete-cls cx-type-friend? cx-qual-type-access! cx-qual-type-names cx-sub-classes cx-access-ok? cx-const-default-constructible?)
+(declare xobj-arg cx-type-key lookup-qualified lookup check-type-access! class-id cx-incomplete-cls cx-type-friend? cx-qual-type-access! cx-qual-type-names cx-sub-classes cx-access-ok? cx-const-default-constructible?)
 
 (defn- cx-udir-visible? [s u]
   (or (not= :ns (:kind s))
@@ -12317,9 +12317,12 @@
   that is not volatile, <atomic>'s __atomic_base had been an ambiguous call)."
   [f obj-c cat]
   (let [rq (or (:refq f) (:refq (:ty f)))]
+    ;; (cpp-this-param-1224: a by-value explicit object parameter binds any object alike, `operator bool(this Q q)` beside `operator T(this Q &q)`)
+    (if (and (:xobj-static f) (not (abi/ref? (first (:ps (:ty f))))))
+      0
     (+ (if (and rq cat (not= :lv cat) (not= "&&" rq)) 2 0)
        (if (and (not (oc? obj-c)) (or (:cq f) (:cq (:ty f)))) 1 0)
-       (if (and (not (ov? obj-c)) (:vq f)) 1 0))))
+       (if (and (not (ov? obj-c)) (:vq f)) 1 0)))))
 
 (defn- void-best
   "cpp-requires-1224, the code generator: of conversion functions' candidates `cs`, [rank fid ...] each, tied for the target `t` a pointer to
@@ -13057,7 +13060,7 @@
                      :let [f (fnd cid)
                            ;; (cpp-read-tail3, the checker: an explicit object member function kept static, :xobj-static: its object
                            ;; argument matched against its first parameter, the rest against the arguments, declare-fn!)
-                           xo (when (and obj (:xobj-static f) (seq (:ps (:ty f)))) (ics obj (first (:ps (:ty f)))))
+                           xo (when (and obj (:xobj-static f) (seq (:ps (:ty f)))) (ics (xobj-arg f obj) (first (:ps (:ty f)))))
                            ps (if (and obj (:xobj-static f)) (vec (rest (:ps (:ty f)))) (:ps (:ty f)))
                            nreq (- (count ps) (count (filter some? (take-last (count ps) (concat (repeat (count ps) nil) (defaults-of f))))))
                            n (count args)]
@@ -17907,12 +17910,21 @@
 (defn- cx-odr-called! [fid]
   (when (and *cx-odr-fns* (not *unevaluated*) fid) (swap! *cx-odr-fns* conj fid)))
 
+(defn- xobj-arg
+  "The object argument of `f`, whose explicit object parameter is by value: a prvalue initializes the parameter itself ([dcl.init.general]/16.6.1),
+  so the temporary that a member access made of it is taken back (cpp-this-param-1224, the code generator); else `obj`."
+  [f obj]
+  (let [p (first (:ps (:ty f)))]
+    (if (and (not (checking?)) (= :temp (:op obj)) (= :expr (:i (:init obj))) (= :pr (:cat (:e (:init obj)))) (map? p) (abi/class? (abi/unq p))
+             (= (class-id p) (class-id (:ty obj))))
+      (:e (:init obj)) obj)))
+
 (defn- method-call
   "A call of the method `fid` on the object glvalue `obj` with the typed arguments."
   [ctx fid obj args virtual-ok]
   (if (and (:xobj-static (fnd fid)) obj)
     ;; (cpp-read-tail3: an explicit object member function kept static, its object the first argument, declare-fn!)
-    (fn-call ctx fid (cons obj args))
+    (fn-call ctx fid (cons (xobj-arg (fnd fid) obj) args))
   (let [_ (cx-odr-called! fid)
         f (fnd (deduced! fid))
         _ (cx-nx-needed! f)
@@ -18716,7 +18728,7 @@
                :else
              (cond
                ;; (cpp-read-tail3: an explicit object member function kept static, its object the first argument)
-               (and (:xobj-static f) obj) (fn-call ctx fid (cons obj args))
+               (and (:xobj-static f) obj) (fn-call ctx fid (cons (xobj-arg f obj) args))
                (and (:cls f) (not (:static f))) (method-call ctx fid obj args (not (:qualified callee)))
                :else (after-object obj (fn-call ctx fid args)))))
     (let [p (rv callee)
