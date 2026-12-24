@@ -7706,6 +7706,17 @@
     (into (set (for [f fns :when (= :x (:linkage f))] (:name f)))
           (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm))))
 
+(defn- common-unit?
+  "c-options-1224: whether UNIT's main unit.tu was raised from a unit read with -fcommon (arbace.kernel.cstruct's :c.common)."
+  [unit]
+  (boolean (some #(and (k/op? %) (= "unit.tu" (oname %)) (:c.common (attrs %))) (:forms unit))))
+
+(defn- common-objects
+  "c-options-1224: the objects both UNIT and OTHER define with external linkage."
+  [unit other]
+  (let [objs (fn [u] (set (for [[nm os] (:vars (units-of u)) :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm)))]
+    (filter (objs other) (objs unit))))
+
 (defn- weak-elsewhere
   "The functions UNIT defines weak that OTHER defines strong. In a pair's one crate a unit's uses of its weak function are its own
   body's, where C's link gives them the other's (weak-own? cures an object alone); two definitions of one symbol, one of them
@@ -7738,7 +7749,12 @@
         r1 (translate-program tu-unit id uchar no-builtin :module {:from 'super :structs (:snames r2) :path tu-path :others (external-names harness-unit)
                                                                    :cdtors (when-not (fault? "pair-cdtors") tu-cds)})
         pre (fn [m] (into {} (for [[k v] m] [(str "tu/" k) v])))
-        weak-why (into {} (concat (for [n (weak-elsewhere tu-unit harness-unit)] [(str "tu/" n) [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
+        weak-why (into {} (concat ;; c-options-1224: under -fcommon (the raise's :c.common) an object both units define is one
+                                  ;; object, as ci links them; the crate would hold two statics of it, so the pair is refused by name
+                                  (when (some common-unit? [tu-unit harness-unit])
+                                    (for [n (sort (common-objects tu-unit harness-unit))]
+                                      [n [(refusals :symbol) (str "the object " n " defined in both units under -fcommon: one object in C, two statics in the crate")]]))
+                                  (for [n (weak-elsewhere tu-unit harness-unit)] [(str "tu/" n) [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
                                   (for [n (weak-elsewhere harness-unit tu-unit)] [n [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
                                   ;; item 226: entries in both units, one crate's: the order of the module's statics against the
                                   ;; root's is rustc's, not ci's link order of the two units (cdtor-forms)
@@ -8145,6 +8161,13 @@
     (let [u (update unit :forms #(mapv (fn [t] (if (and (k/op? t) (= "unit.tu" (oname t))) (block-map t (fn [ops] (doall (map (fn [o] (if (= "unit.defn" (oname o)) (one o) o)) ops)))) t)) %))]
       (assoc u :assert-folds @folds :assert-undecided @undecided))))
 
+(defn tu-options
+  "c-options-1224: a read TU's (cs/read-tu's) plain char's signedness and its builtins off, [UCHAR NOB], as its checked unit holds
+  them: arbace.c.run's check-read and unit-options, each family's last spelling (file-config's :args), the one reading of every
+  road, so -fno-signed-char is -funsigned-char's and -funsigned-char -fsigned-char signed, -fno-builtin -fbuiltin builtins on."
+  [tu]
+  [(boolean (:unsigned-char (:unit tu))) (boolean (:no-builtin (:unit tu)))])
+
 (defn object-unit*
   "K3-S7: one C unit, its read TU (read-tu's) and its raised UNIT, as its own object (translate-program's :module shape in a
   library crate, as translate-pair's :tu-forms): OUT/ID.rs, OUT/ID.shim.c, OUT/ID.fns.tsv; objects' row but its ID and time.
@@ -8153,8 +8176,7 @@
   [tu unit ^String root ^String out ^String id rdn opts]
   (let [rs (java.io.File. (str out "/" id ".rs")) sf (java.io.File. (str out "/" id ".shim.c"))
         _ (do (.delete rs) (.delete sf))
-        uchar (boolean (some #(= % "-funsigned-char") opts))
-        nob (boolean (some #{"-fno-builtin" "-ffreestanding"} opts))
+        [uchar nob] (tu-options tu)
         plain (loosen (own-part unit (:forms (:read tu))) uchar)
         r (translate-program plain id uchar nob :module {:path rdn :object true :pic (boolean (some #{"-fPIC"} opts)) :cdtors (tu-cdtors tu)
                                                          :undecided (:assert-undecided plain)})
@@ -8207,15 +8229,14 @@
                                  _ (when (= id (System/getenv "C2R_CRASH")) (let [d #(loop [a nil i 0] (if (< i 3000000) (recur (conj () a) (inc i)) a))] (= (d) (d))))
                                  n (str "p" i)
                                  opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
-                                 uchar (boolean (some #(= % "-funsigned-char") opts))
-                                 nob (boolean (some #{"-fno-builtin" "-ffreestanding"} opts))
                                  t0 (System/currentTimeMillis)
                                  row (try
                                        (let [tu (cs/read-tu h opts base rdn)
                                              ;; K3-S1: X.c with X.main.c beside it, a TU and its hosted harness (translate-pair)
                                              hn (str/replace rdn #"\.c$" ".main.c")
                                              tu2 (when (and (not= hn rdn) (.exists (java.io.File. (str base "/" hn)))) (cs/read-tu h opts base hn))
-                                             tu (if (and tu2 (not= :ok (:status tu2))) tu2 tu)]
+                                             tu (if (and tu2 (not= :ok (:status tu2))) tu2 tu)
+                                             [uchar nob] (tu-options tu)]
                                          ;; ID N STATUS S V TOTAL UNSAFE RAW DET RT CENSUS RUNGS GAPS DETAIL
                                          (if (not= :ok (:status tu))
                                            [(name (:status tu)) "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (:message tu)]
