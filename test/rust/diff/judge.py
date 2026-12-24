@@ -71,7 +71,11 @@ def tell(road, rows):
     print(f"rust-diff: {road}: {judged} judged, {n['equal']} equal, {n['differs']} differ, {n['missing']} missing; {n['refused']} refused, {n['dropped']} dropped")
     if not judged:
         print(f"rust-diff: {road}: no case judged: a fault of the run")
-    return bad > 0 or judged == 0
+    # a case dropped is judged by nobody: more than one in ten, and the run says too little (gen-seeds-1224; bin/lib/core/drop-floor.bash)
+    few = n["dropped"] * 10 > len(rows)
+    if few:
+        print(f"rust-diff: {road}: {n['dropped']} of {len(rows)} cases dropped, more than one in ten: a fault of the run")
+    return bad > 0 or judged == 0 or few
 
 
 def read(p):
@@ -117,10 +121,10 @@ def controls():
     b = [r[2] for r in verdicts(want, want, want, {"1": ["w"], "2": ["w"]})]
     c = [r[2] for r in verdicts(want, want, cases("== 1 a\nx\n== 2 b\ny\nq\n== end\n"), {"2": ["w"]})]
     sys.stdout = open(os.devnull, "w")
-    t = (tell("x", [("1", "a", v, "") for v in a]), tell("x", [("1", "a", v, "") for v in b]), tell("x", [("1", "a", "equal", "")]))
+    t = (tell("x", [("1", "a", v, "") for v in a]), tell("x", [("1", "a", v, "") for v in b]), tell("x", [("1", "a", "equal", "")]), tell("x", [("1", "a", "equal", "")] * 8 + [("1", "a", "dropped", "")]))
     sys.stdout = sys.__stdout__
-    ok = a == ["equal", "missing"] and b == ["refused", "refused"] and c == ["equal", "differs"] and t == (True, True, False)
-    print("rust-diff: the judge's controls: a crash is a fault, a wrong line of a refused case too, a road of refusals alone fails the run" if ok else f"rust-diff: THE JUDGE'S CONTROLS FAILED {a} {b} {c} {t}")
+    ok = a == ["equal", "missing"] and b == ["refused", "refused"] and c == ["equal", "differs"] and t == (True, True, False, True)
+    print("rust-diff: the judge's controls: a crash is a fault, a wrong line of a refused case too, a road of refusals alone fails the run, and so does one case in nine dropped" if ok else f"rust-diff: THE JUDGE'S CONTROLS FAILED {a} {b} {c} {t}")
     return 0 if ok else 1
 
 
