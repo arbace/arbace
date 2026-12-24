@@ -2050,13 +2050,36 @@
       nf)))
 
 (declare op-value*)
+
+(defn- held-operands
+  "The operands vs of an operation marked :c.hold (cstruct's store!: what gives an assigned value after its place), each with an
+  effect or a read of its own bound, so that the place's effects come between them and the operation (a call, a place read);
+  held-value binds any other's."
+  [op vs]
+  (if (#{'core.call 'core.call-indirect 'core.builtin 'place.index 'place.member 'place.arrow 'flat.deref} (op-nm op))
+    (mapv (fn [v] (cond (or (go-const? v) (and (nil? (:e v)) (not (:place v)))) v
+                        (:place v) (let [[s es] (seqv (mapv bind (place-vals v)))]
+                                     (if (empty? es) v
+                                       (let [p (place-with v es)] (if (= :mem (:place p)) (assoc-in p [:addr :s] s) (machine! "a place held before another's effect")))))
+                        (and (agg-named (:g v)) (not (:agg-size v))) (machine! "an aggregate argument held before a place's effect")
+                        :else (merge v (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
+          vs)
+    vs))
+
+(defn- held-value
+  "The value v of the operation op marked :c.hold: where op is no call made at the store (a builtin computed), place or assignment,
+  bound, all of it before the place."
+  [op v]
+  (if (or (:call? v) (:place v) (#{'flat.store 'flat.update} (op-nm op)) (nil? (:e v))) v (assoc (bind v) :ct (:ct v))))
+
 (defn- op-value
   "The value of operation op, its operands' values vs (in operand order), with its C type :ct."
   [op vs]
   (let [late (boolean (and (:c.late (attrs op)) ('#{num.arith num.cmp} (op-nm op)) (= 2 (count vs))))
         v (try (binding [*late* late]
-                 (let [vs (if late (late-first vs) vs)]
-                   (or (nan-builtin op vs) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))))
+                 (let [vs (if late (late-first vs) (if (:c.hold (attrs op)) (held-operands op vs) vs))]
+                   (cond->> (or (nan-builtin op vs) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))
+                     (:c.hold (attrs op)) (held-value op))))
                (catch arbace.lang.ExceptionInfo e
                  (if (and (:cgo/machine (ex-data e)) (not (:op (ex-data e))))
                    (throw (ex-info (str (.getMessage e) " (" (op-nm op) ")") {:cgo/machine true :op true}))
@@ -2460,20 +2483,30 @@
                          ;; its right side's calls before the variables of its index and pointer expressions. Fault
                          ;; place-late (test/c/run/place-order.c): the value first, as before.
                          pvs (place-vals p)
-                         late? (fault? "place-late")
-                         pvs (if (and (not late?) (effects? v)) (mapv #(if (go-const? %) % (bind %)) pvs) pvs)
-                         v (if (and late? (effects? v) (some #(not (go-const? %)) pvs)) (bind v) v)
+                         ;; where gcc's order is another, the unit's mark says so (cstruct's store!): :value, all of the value
+                         ;; first; :late, its statements first, then the place, then its expression, whose operation
+                         ;; (:c.hold) has its operands bound in them
+                         order (:c.order a)
+                         late? (or (= :value order) (fault? "place-late"))
+                         v0 (if (= :late order) (vec (:s v)) [])
+                         v (if (= :late order) (assoc v :s []) v)
+                         hold? (:c.hold a)
+                         pvs (if (or hold? (= :late order) (and (not late?) (or (effects? v) (and *used* (some effects? pvs))))) (mapv #(if (go-const? %) % (bind %)) pvs) pvs)
+                         v (if (and late? (or order (effects? v)) (some #(not (go-const? %)) pvs)) (bind v) v)
                          [s es] (if late? (seqv (cons v pvs)) (let [[s es] (seqv (conj (vec pvs) v))] [s (cons (last es) (butlast es))]))
                          pl (place-with p (rest es))
                          go-var (= :local (:place p))
-                         out (if (and *used* (not go-var)) (bind {:e (first es) :g (:g p) :s []}) nil)
+                         s (into v0 s)
+                         out (if (and *used* (not go-var) (not hold?)) (bind {:e (first es) :g (:g p) :s []}) nil)
                          s (into (vec s) (:s out))
                          s (conj s (place-write pl (if out (:e out) (first es))))]
+                     ;; an assignment assigned: its object read again, after the place it is assigned to
+                     (if (and hold? *used*) (assoc (place-read pl) :s s :memw? true :writes (into (set (:writes v)) (keep identity [(place-name p)])))
                      (merge (merge-flags (cons v pvs))
                             {:s s :e (if go-var (:name p) (:e out)) :call? false :g (:g p) :mem? (= :mem (:place p))
                              :writes (into (set (:writes v)) (keep identity [(place-name p)]))
                              :memw? (or (:memw? v) (= :mem (:place p)))
-                             :reads (into (set (:reads v)) (keep identity [(place-name p)]))})))))))
+                             :reads (into (set (:reads v)) (keep identity [(place-name p)]))}))))))))
       flat.update (let [[p v] vs h (:c.head a)]
                     (when-not (:place p) (machine! "an update of no place"))
                     (when-not (:g p) (machine! "an aggregate updated"))
@@ -2495,8 +2528,10 @@
                           go-var (= :local (:place p))
                           ;; ci: the value first, then the place read; a place's own values evaluated once
                           ;; (a Go variable a call may change too: Go leaves open whether x += f() reads x first)
-                          v (if (or (and (not go-var) (effects? v)) (and (:call? v) (shared? p))) (bind v) v)
-                          vs0 (:s v) v (assoc v :s [])
+                          v (if (or (= :value (:c.order a)) (and (not go-var) (effects? v)) (and (:call? v) (shared? p))) (bind v) v)
+                          ;; :c.order :place (cstruct): a value of no effect read after the place's (`a[f ()] += g ? h : 3`)
+                          after? (= :place (:c.order a))
+                          vs0 (if after? [] (:s v)) vs1 (if after? (:s v) []) v (assoc v :s [])
                           pvs (mapv #(if (or (:call? %) (:mem? %) (seq (:s %))) (bind %) %) (place-vals p))
                           [ps pes] (seqv pvs)
                           p (place-with p pes)
@@ -2520,9 +2555,10 @@
                                  (list 'set! px (arith-op op g) (:e (rounded v)))
                                  :else nil)
                           [ns [ne]] (if stmt [nil nil] (seqv [new]))
-                          s1 (into (into (vec vs0) ps) (:s old))
+                          s1 (into (into (into (vec vs0) ps) vs1) (:s old))
                           s1 (if stmt (conj s1 stmt) (into s1 (conj (vec ns) (place-write p ne))))
-                          out (cond old old
+                          out (cond (:c.hold a) nil
+                                    old old
                                     (and *used* (not go-var)) (bind (place-read p))
                                     :else nil)
                           s1 (if (and out (not old)) (into s1 (:s out)) s1)]

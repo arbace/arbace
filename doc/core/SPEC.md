@@ -1002,6 +1002,18 @@ options stay below as they were put.
   Controls: `late-mark` (cgo_faults and c2r_faults, ci-run/operand-order.c) raises in gcc's order but drops the mark, and both
   printers' runs differ from ci's. Where gcc regroups an operand that is itself an operation before it orders (`g * 2 * f ()`),
   the order is not gcc's: doc/c/SPEC.md §13.3 names the limit.
+- **An assignment's order (`:c.order`, `:c.hold`).** A plain assignment's place and value are evaluated in gcc's order too
+  (c-assign-order-1224; doc/c/SPEC.md §13.3 has the rule), stated once in ci's builder (`arbace.c.build/store-order`) and asked
+  by cstruct's `store!`. A `flat.store` with no mark is the place and then the value, or its two sides cannot see each other. Where
+  gcc's order is another, the value's operations are raised before the place's and the store is marked: `:c.order :value`, all
+  of the value before the place; `:c.order :late`, the value's statements, then the place, then the operation that gives the
+  value, which is marked `:c.hold` when it needs something of its own before the place: a call its callee first, then its
+  arguments right to left, a place read its address's values, a `flat.store` or `flat.update` assigned (`a[P ()] = g = 5`) made and its object read again
+  after the outer place. A `flat.update` marked `:c.order :place` (`a[P ()] += g + 1`) reads its value, of no effect, after the place's effects;
+  one marked `:value` (`a[P ()] += v`, v volatile) all of it before; unmarked, the two cannot see each other. An operation marked `:c.hold` that is none of these (a builtin computed in
+  place) is evaluated whole before the place. cgo binds what `:c.hold` names (`held-operands`) and follows the order in `flat.store`; what it cannot
+  hold (an aggregate argument that is Go's own value) is machine. Controls: `store-mark` (cgo_faults and c2r_faults,
+  ci-run/assign-order.c), the store raised unmarked in the source's order.
 - **Visibility.** A declaration's place is used by references outside the region that defines it in two cases: a `for`'s init
   region defines what its condition, step and body use, and a `c/group`'s region what the rest of its block uses. The kernel
   checks a value's shape, not its dominance (§3), and §11.2's rule is widened to these two.
