@@ -19,7 +19,8 @@
   {:k :bitint :n N :u bool} (:bitfield T: no _BitInt but the type gcc gives a bit-field of N bits declared T, field-type), {:k :complex :of T}, {:k :ptr :to T}, {:k :array :of T :n N-or-nil :vla bool},
   {:k :fn :ret T :params [T] :variadic bool :proto bool}, {:k :struct|:union|:enum :rec R} (R a mutable
   record of the tag: its members, layout, completeness), {:k :nullptr}, {:k :invalid}; qualifiers in :q."
-  (:require [arbace.string :as str])
+  (:require [arbace.repr.c.pp :as pp]
+            [arbace.string :as str])
   (:import (java.util ArrayList HashMap HashSet IdentityHashMap)))
 
 (set! *warn-on-reflection* true)
@@ -1226,9 +1227,18 @@
 
 (defn- enum-packed?
   "Whether the enumeration's definition `f` with the attributes `post` after it is packed: one that an `aligned` precedes, `aligned(8), packed`,
-  gcc 15.2 drops, so the first of the two decides."
+  gcc 15.2 drops, so the first of the two decides. One of an underlying type is not: its `packed` changes nothing (c-silent-4-1223: C23's
+  `aligned` beside it was dropped)."
   [f post]
-  (= "packed" (some #(#{"packed" "aligned"} (first %)) (concat (attrs-of (meta f) :c/attrs) (attr-items (gnu-post (:c/type-attrs (meta f)))) (attr-items post)))))
+  (and (not (:c/underlying (meta f)))
+       (= "packed" (some #(#{"packed" "aligned"} (first %)) (concat (attrs-of (meta f) :c/attrs) (attr-items (gnu-post (:c/type-attrs (meta f)))) (attr-items post))))))
+
+(defn- first-aligned
+  "The alignment of a typedef's or a type name's specifiers by their attributes `as` (:c/decl-attrs): the last `aligned` of the first
+  place that has one (convert.ae's :c/place, C23's before GNU's in one; gcc 15.2), or nil. The last of all counted before c-silent-4-1223."
+  [as]
+  (some (fn [as] (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attr-items (vec as)))))
+        (vals (into (sorted-map) (group-by #(+ (* 2 (long (or (:c/place (meta %)) 0))) (if (and (seq? %) (= '__attribute__ (first %))) 1 0)) as)))))
 
 (defn- decl-post
   "The binding of *enum-post* for a declaration's base type form `tf` and the metadata `m` of a declarator."
@@ -1492,7 +1502,7 @@
   [t sp]
   ;; :c/decl-attrs has all of them, :c/type-attrs the ones after the type again
   (if-let [as (seq (or (:c/decl-attrs sp) (:c/type-attrs sp)))]
-    (paren-typed t [as])
+    (let [u (paren-typed t [as]) al (first-aligned as)] (if al (assoc u :talign al) u))
     t))
 
 (defn- fn-result
@@ -1530,7 +1540,11 @@
         ;; beside C23's after the same star the greater of the two (gcc 15.2; c-silent-4-1223)
         t (if star (let [u (paren-typed t [star]) al (:talign t)] (if (and al (< (long (:talign u al)) (long al))) (assoc u :talign al) u)) t)
         t (if pas (paren-typed t pas) t)]
-    (if (and sp (not (identical? f *param-type*))) (name-typed t (less-post sp f)) t)))
+    ;; c-silent-4-1223: beside an enumeration's packed that packs none counts in a type name (gcc: they conflict)
+    (if (and sp (not (identical? f *param-type*))
+             (not (and (enum-def-form? (spec-base f)) (enum-packed? (spec-base f) (gnu-post (:c/type-attrs sp))))))
+      (name-typed t (less-post sp f))
+      t)))
 
 (defn- parse-type*
   "A type form's type; struct, union and enum definitions in it defined where they stand,
@@ -1660,6 +1674,8 @@
   (vec (mapcat
          (fn [m]
            (cond
+             ;; c-silent-3-1223: the state changes there, for the structure's own layout at its `}` and for what follows
+             (and (seq? m) (= 'c/pragma (first m))) (do (pragma-pack! m) [])
              (and (seq? m) (= 'c/static-assert (first m))) (do ((resolve 'arbace.c.check/check-decl) m) [])
              (and (seq? m) (= 'c/bits (first m)))
              ;; c-silent-2-1223: a nameless bit-field's own `aligned` moves it and what follows, as a named one's; it was dropped
@@ -1812,14 +1828,14 @@
             ms (member-forms body)
             _ (attr-args! fm)
             _ (when (contains? fm :c/alignas) (exi (:c/alignas fm)))
+            ;; c-silent-3-1223: C23's attributes after the `}` are the specifiers' type's, of which gcc aligns a variant (`struct { char a; }
+            ;; [[gnu::aligned(8)]]` of size 1 and alignment 8, the tag's own 1) and packs nothing
+            {gnu true std false} (group-by #(and (seq? %) (= '__attribute__ (first %))) (:c/end-attrs fm))
+            std (attr-items (vec std))
             ;; (none that stands before `struct` in a declaration without a declarator, :c/decl-attrs: gcc 15.2 ignores it; c-silent-2-1223)
-            ;; C23's after the `}` are given to the type as it is laid out, a variant of it (gcc 15.2's finish_declspecs): `packed` is ignored,
-            ;; `aligned` is the alignment of what is declared and no size (`struct {char a; short b;} [[gnu::aligned(8)]] x`: 4 bytes at 8), a
-            ;; transparent_union counts; they laid the type out as GNU's do (c-silent-4-1223)
-            gnu? (fn [a] (and (seq? a) (= '__attribute__ (first a))))
-            std (vec (remove gnu? (:c/end-attrs fm)))
-            as (concat (apply attrs-of (cond-> (dissoc fm :c/decl-attrs) (seq std) (assoc :c/end-attrs (filterv gnu? (:c/end-attrs fm)))) all-attr-keys)
-                       (filter #(= "transparent_union" (first %)) (attr-items std)))
+            as (concat (apply attrs-of (assoc (dissoc fm :c/decl-attrs) :c/end-attrs (vec gnu)) all-attr-keys)
+                       (remove #(#{"packed" "aligned"} (first %)) std))
+            tal (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) std))
             ;; after-tag 419: a definition's scalar_storage_order, wherever it stands (after the keyword, after the `}`)
             _ (sso-attr! as)
             packed (some #(= "packed" (first %)) as)
@@ -1831,7 +1847,7 @@
         ;; the 244 request: GNU's ms_struct (gcc_struct the default here; of the two the first written wins, gcc ignoring the
         ;; other as incompatible)
         (.put r :ms (= "ms_struct" (some #(#{"ms_struct" "gcc_struct"} (first %)) as)))
-        ;; CS290 (a): the pack state as it is now (a statement-level #pragma pack changes it inside a body)
+        ;; CS290 (a): the pack state as it is now, at the `}` (a #pragma pack inside a body, or among the members, changes it)
         (let [pk (:pack @(cx :pack-state))]
           (when pk (feat! :cc-attr-layout))
           (layout! r ms kind packed pk))
@@ -1849,8 +1865,7 @@
                         (err! (str "redefinition of '" (name kind) " " tag "'"))
                         (.put ^HashMap (:tags (top-scope)) tag r))
                       {:k kind :rec r}))
-              ^HashMap r (:rec t)
-              tal (std-aligned std)]
+              ^HashMap r (:rec t)]
           (when (seq as) (feat! :cc-attr-layout))
           ;; cc's tree has no member list for {}: no s line
           (when (seq body) (ann! (str "s " (tstr t) " " (.get r :size) " " (.get r :align))))
@@ -6095,8 +6110,10 @@
         n (ident nm)
         m (assoc (meta nm) :tag tf)
         t (vectorize (binding [*decl-name* n] (with-post tf m (parse-type tf))) m)
-        ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
-        t (if-let [al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of (less-post m tf) :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs)))]
+        ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20), the specifiers' before the declarator's and
+        ;; of theirs the first place's (c-silent-4-1223)
+        t (if-let [al (let [m (less-post m tf) lst (fn [& ks] (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (apply attrs-of m ks))))]
+                        (or (first-aligned (:c/decl-attrs m)) (lst :c/attrs :c/after-attrs :c/list-attrs)))]
             (assoc t :talign al) t)
         ;; transparent_union on a typedef: a transparent copy of a complete union (c-attribs.cc)
         t (if (and (= :union (:k t)) (some #(= "transparent_union" (first %)) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs))
@@ -6386,13 +6403,7 @@
     ;; gcc, so built as the attribute's (429); default too (queue 870); big-endian, or anything else, refused
     (when-let [[_ p] (re-find #"^\s*(?:#\s*pragma\s+)?(weak|redefine_extname|scalar_storage_order(?!\s+(?:default|little\s*-\s*endian\b)))\b" t)]
       (unsupported! (str "#pragma " p)))
-    (when (re-find #"\bpack\b" t)
-      (let [n (some-> (re-find #"pack\s*\(\s*(?:push\s*,\s*)?(\d+)" t) second Long/parseLong)]
-        (cond
-          (re-find #"pack\s*\(\s*\)" t) (swap! (cx :pack-state) assoc :pack nil)
-          (re-find #"pop" t) (swap! (cx :pack-state) (fn [s] (let [st (:stack s)] (assoc s :pack (peek st) :stack (if (seq st) (pop st) st)))))
-          n (swap! (cx :pack-state) (fn [s] (assoc (if (re-find #"push" t) (update s :stack (fnil conj []) (:pack s)) s) :pack n)))
-          :else nil)))))
+    (swap! (cx :pack-state) pp/pack-step t)))
 
 (declare check-top)
 
