@@ -3261,3 +3261,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not run:** anything on an arm64 processor; asm-flat-amd64, the two meaning judges and wasm-flat --controls whole; the link corpora.
 - **Left for the final proofs:** the lifted amd64 and arm64 programs and the flat route's WebAssembly units lowered again; arm64's native-floor line of wasm-flat-atomics.wast, the old one until renewed there.
 - **The gate:** core-asm-sample's inputs lacked asm/arm64/table.edn, which it reads: added (a declaration alone). Read by the main session after the last cures; built as recommended, not ruled by the user.
+
+## 2026-12-24 06:40 UTC: C++: an empty virtual base past the data counts as its place and its own size (cpp-layout-left-a-1224)
+
+- **Silently wrong on main:** the size and the data size of a class whose virtual base is empty and stands past its data. The layout (arbace/cpp's abi.ae, `vfloor`) counted the base's place without its own size; g++'s rule is place plus size (0 or 1). clang++ 23 differs there and is named in SPEC §51; Arbace follows g++, the reference.
+- **Judged:** vbase-tail.cpp's classes by g++ 15.2's numbers, five lines of which fail before the cure. A non-author then compared 40 more classes in eight places each, 728 values of sizeof, alignof and offsetof (an empty virtual base reached twice, aligned empty bases, tails reused, packed ones): all as g++'s, where main had 118 wrong.
+- **Taken out of the branch:** the refusal of references bound to packed fields. It refused 16 right programs, since it walked the syntax and guessed types and scopes; it is being built where a reference binds instead (cpp-packed-ref-1224).
+- **Checked:** the compile check of abi.ae's namespace, 0 failed; the static-asserts selftest. **Not run:** the C++ record, the headers, the runtime: the final proofs'. Built as recommended, not ruled by the user.
