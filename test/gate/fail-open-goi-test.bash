@@ -4,6 +4,7 @@
 # rows and missing rows only: a test/goi/essential.txt program the reference records known, skip or fail passed with any result
 # (only the whole check's divergences held it). essential_held, on planted lists, results and reference; and the real list
 # against the real record (each of test/goi/essential.txt recorded :pass, so the step does not fail on main for it).
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

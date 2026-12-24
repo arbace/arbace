@@ -45,7 +45,7 @@ plan() { local d=$1; rm -rf "$d"; mkdir -p "$d"; cp "$t/files.sha256" "$t/hosts.
 col() { awk -F'\t' -v n="$2" -v c="$3" '$1 == n {print $c}' "$1/plan.tsv"; }
 # passes (at other keys: their peaks count, whatever the key): low 3.5 and 4 GiB (UNDER twice), once 5 GiB once, bare 3 GiB, high 1 GiB
 p() { local d=$store/$1 k; mkdir -p "$d"; k=$(printf '%s%s' "$1" "$2" | sha256sum | cut -c1-64)
-  printf '{:step "%s" :key "%s" :commit "c" :worktree "t" :date "2026-11-1%sT00:00:00Z" :secs 10 :maxrss-kib %s :tree-peak-kib %s}\n' "$1" "$k" "$2" "$3" "$4" > "$d/$k.edn"; }
+  printf '{:step "%s" :key "%s" :commit "c" :worktree "t" :date "2026-11-1%sT00:00:00Z" :secs 10 :maxrss-kib %s :tree-peak-kib %s :log-sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}\n' "$1" "$k" "$2" "$3" "$4" > "$d/$k.edn"; : > "$d/$k.log"; }
 p low 1 3670016 0; p low 2 1000 4194304; p once 1 5242880 0; p bare 1 3145728 3145728; p high 1 1048576 0
 plan "$t/a" || no "the plan: $(cat "$t/a.out")"
 [ "$(col "$t/a" low 9)" = 4.5 ] && [ "$(col "$t/a" low 18)" = 2 ] && ok "low: declared 2, peaks 3.5 and 4: admitted at 4.5 (1.1 x 4 up to half a GiB), DECLARED 2" || no "low: $(col "$t/a" low 9) $(col "$t/a" low 18)"
@@ -69,7 +69,7 @@ GATE_MEM_BUDGET_GIB=7.5 plan "$t/d"; st=$?
   || no "budget 7.5: status $st: $(cat "$t/d.out")"
 # a step skipped on its pass at this key is not refused (it does not run): high's pass recorded at its current key
 hk=$(col "$t/c" high 3)
-printf '{:step "high" :key "%s" :commit "c" :worktree "t" :date "2026-11-19T00:00:00Z" :secs 10 :maxrss-kib 1048576 :tree-peak-kib 0}\n' "$hk" > "$store/high/$hk.edn"
+printf '{:step "high" :key "%s" :commit "c" :worktree "t" :date "2026-11-19T00:00:00Z" :secs 10 :maxrss-kib 1048576 :tree-peak-kib 0 :log-sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}\n' "$hk" > "$store/high/$hk.edn"; : > "$store/high/$hk.log"
 GATE_MEM_BUDGET_GIB=7.5 plan "$t/e"; st=$?
 [ $st = 0 ] && [ "$(col "$t/e" high 2)" = skip ] && ok "budget 7.5: high skipped on its pass is not refused" || no "skipped high: status $st, $(col "$t/e" high 2): $(grep -i 'refused\|high' "$t/e.out" | head -3)"
 rm -f "$store/high/$hk".*

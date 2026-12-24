@@ -3,6 +3,8 @@
 (in-ns 'go.arbace.crt) (go/file "sys_linux.go" :build ["//go:build linux"] :imports [
     [binary "encoding/binary"]
     [os "os"]
+    [strconv "strconv"]
+    [strings "strings"]
     [syscall "syscall"]
     [unsafe "unsafe"]])
 
@@ -272,6 +274,101 @@ review of b291726ef9, F6). Set when the program's flag changes (fcntl's F_SETFL,
                        (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL (bit-xor fl syscall/O_NONBLOCK))))))))
 
 
+(go/func hostFlags "hostFlags is the host's numbers of the program's O_DIRECT and O_NOATIME among flags (arm64's O_DIRECT is another).\n" ^int [^int flags]
+  (let [^int h 0]
+    (when (!= (bit-and flags oDirect) 0)
+      (set! h bit-or syscall/O_DIRECT))
+    (when (!= (bit-and flags oNoatime) 0)
+      (set! h bit-or syscall/O_NOATIME))
+    h))
+
+(go/func hostOpen "hostOpen opens path with Go's flags gf and what the program's flags have beside them, which only the host can do
+(c-silent-2-1223: they showed in F_GETFL and nothing else): O_SYNC, O_DSYNC, O_DIRECT, O_NOATIME. A file it makes has the mode's bits,
+set-id and sticky ones too, less the host process's umask, which is the program's (hostUmask, hostSetUmask).
+" [^string path ^int gf ^int flags ^uint32 mode ^uint32 _] :results [(* os/File) error]
+  (set! gf bit-or (hostFlags flags))
+  (switch
+    (case [(== (bit-and flags oSync) oSync)]
+      (set! gf bit-or syscall/O_SYNC))
+    (case [(!= (bit-and flags oDsync) 0)]
+      (set! gf bit-or syscall/O_DSYNC)))
+  (os/OpenFile path gf (fileMode mode)))
+
+(go/func hostOpenFifo "hostOpenFifo opens a FIFO, never waiting for its other end (Sys.openFifo): O_NONBLOCK on the host's open, where a writer without
+a reader is ENXIO.
+" [^string path ^int gf ^int flags] :results [(* os/File) error]
+  (hostOpen path (bit-or gf syscall/O_NONBLOCK) flags 0 0))
+
+(go/func hostFifoHold "hostFifoHold is a path that names the FIFO at path itself, whatever becomes of that name (an O_PATH descriptor's in /proc; path where
+the host has none), and what ends it.
+" [^string path] :results [string (func [])]
+  (let [(values fd err) (syscall/Open path (bit-or 0x200000 syscall/O_CLOEXEC) 0)] ; O_PATH
+    (when (!= err nil)
+      (return path (fn [])))
+    (let [held (+ "/proc/self/fd/" (strconv/Itoa fd))]
+      (when [(values _ err) (os/Stat held)] (!= err nil)
+        (syscall/Close fd)
+        (return path (fn [])))
+      (return held (fn [] (syscall/Close fd))))))
+
+(go/func hostFifoWriter "hostFifoWriter is whether a writer has opened the FIFO since f, its reader, was (fifo_open's w_counter, which Linux shows to
+a reader opened with O_NONBLOCK): poll's POLLIN, or POLLHUP, which such a reader has only once a writer came and went; else a read's EAGAIN,
+which is 0 with no writer: a byte that comes between the two is b.
+" [^{:tag (* os/File)} f] :results [^bool came ^{:tag (slice byte)} b]
+  (when [(values ev ok) (hostPoll f 1)] (or (not ok) (!= ev 0))
+    (return true nil))
+  (let [b1 (make (slice byte) 1)
+        (values n err) (hostTryIO f true b1)]
+    (return (or (> n 0) (!= err nil)) (subslice b1 _ n))))
+
+(go/func hostMknod "hostMknod is the host's mknod of a file that is no device.\n" ^error [^string path ^uint32 mode]
+  (syscall/Mknod path mode 0))
+
+(go/func hostUmask "hostUmask is the host process's umask, which the program begins with as any process with its caller's: /proc's word for it, since
+umask(2) tells it only by changing it; without /proc (or before Linux 4.7), by umask(2) twice.
+" ^uint32 []
+  (let [(values b err) (os/ReadFile "/proc/self/status")]
+    (when (== err nil)
+      (when [(values _ l ok) (strings/Cut (conv string b) "\nUmask:\t")] ok
+        (let [(values w _ _) (strings/Cut l "\n")
+              (values n err) (strconv/ParseUint w 8 32)]
+          (when (== err nil)
+            (return (conv uint32 n)))))))
+  (let [m (syscall/Umask 022)]
+    (syscall/Umask m)
+    (return (conv uint32 m))))
+
+(go/func hostSetUmask "hostSetUmask gives the host process the program's umask: what the program makes and the processes it starts have it, as on Linux.
+" [^uint32 m]
+  (syscall/Umask (conv int m)))
+
+(go/func hostSetfl "hostSetfl gives f's host description the program's O_APPEND, O_DIRECT and O_NOATIME (F_SETFL); O_NONBLOCK is hostNonblock's.\n" ^error [^{:tag (* os/File)} f ^int flags]
+  (let [(values rc err) (.SyscallConn f)]
+    (when (!= err nil)
+      (return err))
+
+    (let [^error res nil
+          want (hostFlags flags)]
+      (when (!= (bit-and flags oAppend) 0)
+        (set! want bit-or syscall/O_APPEND))
+      (when [cerr (.Control rc (fn [^uintptr fd]
+                                 (let [(values fl _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_GETFL 0)
+                                       to (bit-or (bit-and-not (conv int fl) (bit-or syscall/O_APPEND syscall/O_DIRECT syscall/O_NOATIME)) want)]
+                                   (when (and (== e 0) (!= to (conv int fl)))
+                                     (set! (values _ _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL (conv uintptr to))))
+                                   (when (!= e 0)
+                                     (set! res e)))))] (!= cerr nil)
+        (return cerr))
+      res)))
+
+(go/func hostPwrite "hostPwrite is the host's pwrite, which appends on an O_APPEND description as Linux's does (Go's WriteAt refuses one).\n" [^{:tag (* os/File)} f ^{:tag (slice byte)} b ^int64 off] :results [int error]
+  (while true
+    (let [(values k err) (syscall/Pwrite (hostFd f) b off)]
+      (when (!= err syscall/EINTR)
+        (return (max k 0) err))))
+  (return 0 nil))
+
+
 (go/func hostStart "hostStart starts the host process exe with args, its directory dir, its environment env (nil: the host's, as
 os.StartProcess) and the host files as its descriptors by number (nil: none), each taken by hostFd, never Fd (F4): syscall's
 ForkExec, the process found again for its handle.
@@ -324,9 +421,9 @@ and true; false where the host gives no answer. A poll the host interrupted (EIN
               (.-Inblock ru) (.-Oublock ru) (.-Msgsnd ru) (.-Msgrcv ru) (.-Nsignals ru) (.-Nvcsw ru) (.-Nivcsw ru))
             nil)))
 
-(go/func hostCPUClock "hostCPUClock is the processor time the host process has used (CLOCK_PROCESS_CPUTIME_ID).\n" [] :results [^int64 sec ^int64 nsec ^error err]
+(go/func hostClock "hostClock is the host's clock id (clock_gettime), its errno when it has none.\n" [^int id] :results [^int64 sec ^int64 nsec ^error err]
   (let [ts (addr (lit syscall/Timespec))]
-    (when [(values _ _ e) (syscall/Syscall syscall/SYS_CLOCK_GETTIME clockProcessCPU (conv uintptr (conv unsafe/Pointer ts)) 0)] (!= e 0)
+    (when [(values _ _ e) (syscall/Syscall syscall/SYS_CLOCK_GETTIME (conv uintptr id) (conv uintptr (conv unsafe/Pointer ts)) 0)] (!= e 0)
       (return 0 0 e))
 
     (return (conv int64 (.-Sec ts)) (conv int64 (.-Nsec ts)) nil)))

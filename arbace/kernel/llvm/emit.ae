@@ -240,17 +240,51 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; constants
 
+(declare fp-bits*)
+
 (defn- fp-bits
   "A floating constant's double bits (a float's value as a double, as ci holds it)."
   ^long [^String text t]
   (when-not (#{'float 'double} t) (no :wide "a constant of type " t))
+  (let [b (fp-bits* text t) x (Double/longBitsToDouble b)]
+    ;; a float's constant by a double's 16 hex digits is a double a float holds exactly, as LLVM 23's lexer requires (it refuses
+    ;; an inexact one): a NaN's low 29 bits 0 (crt's F32ToF64's image), any other value the same after a float; another refused
+    ;; by name, never held wider than a float (ad027's note 2). A decimal is fp-bits*'s, rounded to the float (a80665d's F1)
+    (when (and (= t 'float) (re-matches #"f?0x[0-9A-Fa-f]{16}" text)
+               (if (Double/isNaN x)
+                 (not (zero? (bit-and b 0x1fffffff)))
+                 (not= x (double (.floatValue (Double/valueOf x))))))
+      (no :float "the float constant " text " (a double a float cannot hold)"))
+    b))
+
+(defn- fp-bits*
+  ^long [^String text t]
   (cond
     (re-matches #"[-+]?inf" text) (Double/doubleToRawLongBits (if (str/starts-with? text "-") Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY))
     (re-matches #"[-+]?(qnan|nan)" text) (bit-or (Double/doubleToRawLongBits Double/NaN) (if (str/starts-with? text "-") Long/MIN_VALUE 0))
+    ;; LLVM 23's NaN by its payload (llvm-direct-cures-1223), as its printer writes one: `+snan(0x200000)` signaling, `+nan(0x1)`
+    ;; quiet, the payload the fraction less the quiet bit; a float's as the double ci holds it (crt's F32ToF64: its fraction
+    ;; above the double's 29 low bits), so a signaling one stays signaling
+    (re-matches #"[-+](s?)nan\(0x[0-9A-Fa-f]+\)" text)
+    (let [[_ s p] (re-matches #"[-+](s?)nan\(0x([0-9A-Fa-f]+)\)" text)
+          fb (if (= t 'float) 23 52)
+          pl (BigInteger. ^String p 16)
+          _ (when (or (> (.bitLength pl) (dec fb)) (and (= s "s") (zero? (.signum pl)))) (no :float "the NaN " text))
+          frac (if (= s "s") pl (.setBit pl (int (dec fb))))]
+      (bit-or (if (str/starts-with? text "-") Long/MIN_VALUE 0) 0x7ff0000000000000
+              (.longValue (.shiftLeft frac (int (- 52 fb))))))
     (and (str/starts-with? text "f0x") (= 8 (- (count text) 3)))
     (Double/doubleToRawLongBits (double (Float/intBitsToFloat (unchecked-int (Long/parseLong (subs text 3) 16)))))
     (and (str/starts-with? text "f0x") (= 16 (- (count text) 3))) (.longValue (BigInteger. (subs text 3) 16))
     (re-matches #"0x[0-9A-Fa-f]{16}" text) (.longValue (BigInteger. (subs text 2) 16))
+    ;; a float's decimal rounded once to the nearest float, as LLVM 23's parser converts it at the type ("permit inexact
+    ;; literals": clang writes 0.8f as 8.000000e-01), never through a double; one that overflows to an infinity or underflows
+    ;; to 0 refused by name, as LLVM refuses it (a80665d's F1; the parent held the decimal's double, 0.8, for a float)
+    (and (= t 'float) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
+    (let [f (Float/parseFloat text)]
+      (cond (Float/isInfinite f) (no :float "the float constant " text " (it overflows a float)")
+            (and (zero? f) (not (zero? (.signum (java.math.BigDecimal. text))))) (no :float "the float constant " text " (it underflows a float)")
+            :else (Double/doubleToRawLongBits (double f))))
     (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text) (Double/doubleToRawLongBits (Double/parseDouble text))
     :else (no :float "the constant " text)))
 
@@ -1007,7 +1041,8 @@
         [pre ex frac quiet sign emax intbit]
         (case t
           float (let [b (list 'ld "u32" p)]
-                  [(list 'x (list 'ef (list 'fst "f32" p e))) (bin "and" (bin "shr" b (u 23)) (u 255)) (bin "and" b (u 0x7fffff))
+                  ;; (the control fpclass-quiets: the old quieting store, a conversion of the program's, crt's FConv32)
+                  [(list 'x (list 'ef (list 'fst "f32" p (if (= *eh-mutant* :fpclass-quiets) (list 'r32 e) e)))) (bin "and" (bin "shr" b (u 23)) (u 255)) (bin "and" b (u 0x7fffff))
                    (bin "and" b (u 0x400000)) (bin "shr" b (u 31)) 255 nil])
           double (let [b (list 'ld "u64" p)]
                    [(list 'x (list 'ef (list 'fst "f64" p e))) (bin "and" (bin "shr" b (u 52)) (u 0x7ff)) (bin "and" b (u 0xfffffffffffff))
@@ -1179,7 +1214,8 @@
 ;; address truncated by ptrtoint kept whole), :odd-container (an i24's or i40's store writing its container's bytes),
 ;; :layout-any (another data layout taken whatever the module observes); llvm-direct-real-1223's, on llvm-real.ll: :vlane-first (each
 ;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
-;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll
+;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll; llvm-direct-cures-1223's :fpclass-quiets (a float stored for
+;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll
 (def ^:dynamic *eh-mutant* nil)
 
 (def ^:private nomatch -2147483647)
@@ -2027,29 +2063,48 @@
                      (not (try (@#'lower/layout-neutral? forms types dl)
                                (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) false (throw e))))))
             (no :datalayout "the data layout " dl))
-        ;; llvm-direct-real-1223 (a300's D2): an address space's index width (pN:SIZE:ABI[:PREF[:IDX]], p and p0 address space 0's,
-        ;; IDX the size when absent; the last spec of an address space wins, as LLVM's; one with none takes address space 0's)
-        ;; other than 64 bits, for an address space a getelementptr or a ptrtoaddr of the module uses, which LLVM computes at that
-        ;; width (a gep's offset truncated and sign-extended, ptrtoaddr's result that wide) and ci at 64: refused by name
-        _ (when (and dl (not= dl expected-layout) (not= *eh-mutant* :layout-any))
+        ;; llvm-direct-real-1223 (a300's D2, a reader's D2a-d and AS1): an address space's pointer size and index width
+        ;; (pN:SIZE:ABI[:PREF[:IDX]], p and p0 address space 0's, IDX the size when absent; the last spec of an address space wins,
+        ;; as LLVM's; one with none takes address space 0's, 64 without), read from the data layout whatever it is, clang's own
+        ;; included (x86-64's p270 and p271, __ptr32's 32-bit pointers). Refused by name: an address space other than 0 that the
+        ;; module names, in a pointer type or an `:addrspace` attribute (a global's, a function's, a call's), whose pointers are not
+        ;; 64 bits wide (ci's every pointer is; address space 0's size is layout-neutral?'s, above), and an address space whose
+        ;; index width is not 64 that a getelementptr's base or
+        ;; a ptrtoaddr's operand is in (LLVM computes the gep's offset at that width, truncated and sign-extended, and
+        ;; ptrtoaddr's result that wide; ci at 64)
+        _ (when (not= *eh-mutant* :layout-any)
             (let [specs (reduce (fn [m s]
                                   (if-let [[_ as size _ _ _ idx] (re-matches #"p([0-9]*):([0-9]+):([0-9]+)(:([0-9]+))?(?::([0-9]+))?" s)]
-                                    (assoc m (if (= "" as) 0 (Long/parseLong as)) (Long/parseLong (or idx size)))
+                                    (assoc m (if (= "" as) 0 (Long/parseLong as))
+                                           [(Long/parseLong size) (Long/parseLong (or idx size))])
                                     m))
-                                {} (str/split dl #"-"))
-                  width (fn [as] (get specs as (get specs 0 64)))
-                  ;; the address spaces a form's pointer types name: ptr is 0's, (ptr N) N's
+                                {} (if dl (str/split dl #"-") []))
+                  spec (fn [as] (get specs as (get specs 0 [64 64])))
+                  ;; the address spaces a form names: its pointer types' (ptr is 0's, (ptr N) N's) and its attributes'
+                  ;; (`:addrspace N`, a global's, a function's, a call's: ad027's note 1)
                   spaces (fn spaces [x] (cond (= 'ptr x) #{0}
                                               (and (seq? x) (= 'ptr (first x)) (integer? (second x))) #{(long (second x))}
-                                              (coll? x) (reduce into #{} (map spaces x))
+                                              (coll? x) (reduce into (into #{} (keep (fn [[k v]] (when (and (= :addrspace k) (integer? v)) (long v))))
+                                                                           (partition 2 1 x))
+                                                        (map spaces x))
                                               :else #{}))
-                  used (reduce into (sorted-set)
-                               (for [x (tree-seq coll? seq forms)
-                                     :when (and (seq? x) ('#{getelementptr ptrtoaddr} (first x)))]
-                                 (spaces (rest x))))]
-              (when-let [as (first (filter #(not= 64 (long (width %))) used))]
-                (no :datalayout "a pointer's index width of " (width as) " bits"
-                    (when-not (zero? (long as)) (str " in address space " as)) " (the data layout " dl ")"))))
+                  ptr-type? (fn [t] (let [e (if (and (seq? t) (= 'vector (first t))) (last t) t)]
+                                      (or (= 'ptr e) (and (seq? e) (= 'ptr (first e))))))
+                  ;; a gep's base (its first operand [TYPE VALUE] of a pointer type: the source element type is no operand,
+                  ;; D2d) and a ptrtoaddr's operand
+                  indexed (reduce into (sorted-set)
+                                  (for [x (tree-seq coll? seq forms) :when (seq? x)]
+                                    (case (first x)
+                                      getelementptr (if-let [b (first (filter #(and (vector? %) (= 2 (count %)) (ptr-type? (first %))) (rest x)))]
+                                                      (spaces (first b)) #{})
+                                      ptrtoaddr (spaces (second x))
+                                      #{})))
+                  wide (first (filter #(and (not= 0 (long %)) (not= 64 (long (first (spec %))))) (sort (spaces forms))))
+                  narrow (first (filter #(not= 64 (long (second (spec %)))) indexed))]
+              (cond
+                wide (no :datalayout "a pointer of " (first (spec wide)) " bits in address space " wide " (the data layout " dl ")")
+                narrow (no :datalayout "a pointer's index width of " (second (spec narrow)) " bits"
+                           (when-not (zero? (long narrow)) (str " in address space " narrow)) " (the data layout " dl ")"))))
         _ (when (some #(= (first %) 'llvm/module-asm) forms) (or-absent :module "" #(no :asm "module asm") (fn [_ _])))
         _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
     (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
@@ -2196,9 +2251,13 @@
                    (st fst) (let [[h ty a v] x [_ off] (addr a)]
                               (cond
                                 (nil? off) (reset! bad x)
-                                (= h 'fst) (if (and (seq? v) (= 'f (first v)))
-                                             (if (= ty "f32") (put! off 4 (Float/floatToRawIntBits (.floatValue (Double/valueOf (Double/longBitsToDouble (second v))))))
-                                                 (put! off 8 (second v)))
+                                ;; (a float's bits as they stand, a signaling NaN's too; a constant's negation, C's builder not
+                                ;; folding a NaN's, its sign bit the other: llvm-direct-cures-1223)
+                                (= h 'fst) (if-let [b (cond (and (seq? v) (= 'f (first v))) (long (second v))
+                                                            (and (seq? v) (= 'fneg (first v)) (seq? (second v)) (= 'f (first (second v))))
+                                                            (bit-xor (long (second (second v))) Long/MIN_VALUE))]
+                                             (if (= ty "f32") (put! off 4 (.longValue ^BigInteger (float-raw b)))
+                                                 (put! off 8 b))
                                              (reset! bad x))
                                 (cval v) (put! off ({"u8" 1 "i8" 1 "b" 1 "u16" 2 "i16" 2 "u32" 4 "i32" 4} ty 8) (cval v))
                                 (and (= ty "p") (addr v)) (let [[t o] (addr v)] (.put m off [:reloc t o]))

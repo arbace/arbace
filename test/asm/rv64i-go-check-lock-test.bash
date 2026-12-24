@@ -79,11 +79,13 @@ STUB_LOG=$w/log34 STUB_SLEEP=2 gc > "$w/run4.out" 2>&1 & b=$!
 wait $a; ra=$?; wait $b; rb=$?
 echo "$(ts) checks 3 and 4 exit, status $ra and $rb"
 [ $ra = 0 ] && [ $rb = 0 ] || { echo "FAIL: checks 3 and 4: status $ra and $rb"; bad=1; }
-# the runs' intervals, in order of start: each must start after the one before it ended
-if awk '$1 == "start" { s[$3] = $2 } $1 == "end" { e[$3] = $2 }
-        END { n = 0; for (p in s) n++; if (n != 2) { print "runs: " n; exit 1 }
+# the runs' intervals, in order of start: each must start after the one before it ended. Two checks, each running the program on rv64i
+# and, on an amd64 host, natively too (go-check.bash's sides): 4 runs there, 2 elsewhere
+case $(uname -m) in x86_64|amd64) runs=4 ;; *) runs=2 ;; esac
+if awk -v runs=$runs '$1 == "start" { s[$3] = $2 } $1 == "end" { e[$3] = $2 }
+        END { n = 0; for (p in s) n++; if (n != runs) { print "runs: " n; exit 1 }
               for (p in s) for (q in s) if (p != q && s[p] < s[q] && s[q] < e[p]) { print "overlap"; exit 1 } }' "$w/log34"; then
-  echo "one at a time: the second run started after the first ended"
+  echo "one at a time: of $runs runs none started before the one before it ended"
 else echo "FAIL: one at a time: the runs overlap or did not both run ($w/log34)"; bad=1; fi
 
 [ $bad = 0 ] || { echo "FAIL: rv64i go-check lock test"; exit 1; }
