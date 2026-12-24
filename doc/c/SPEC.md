@@ -3705,6 +3705,18 @@ operation at run time on volatile operands. Two choices, built as recommended, *
 > alone, `_Float128` still through double. **Recommendation: (a)**: gcc folds `_Float128` in its format too, and the
 > code is one path.
 
+**The x86 intrinsics** (c-mm-1224). `<immintrin.h>` and the headers it includes (c/include/) had declarations alone, and a call stopped the run. Each function now has a body, C over
+the GNU vector types above, so every road that has those has it, on every host: what postgres (`_mm_crc32_u8`, `_u32`, `_u64`, `_mm_pause`), OCaml's libraries (`_mm_set_sd`, `_mm_min_sd`,
+`_mm_max_sd`, `_mm_cvtsd_f64`, xxhash's) and the corpora name, of SSE to SSE4.2 and AVX. The row ci-run/x86-intrinsics.c holds each to the answers of gcc 15.2's own headers over
+the values where lanes go wrong: the integers' ends, saturation, shifts at and past the width, zeros' signs, infinities, a NaN on either side. ci-run/x86-intrinsics-bits.c holds what its hashes leave out: `_mm_round_pd`'s exception flags and quiet NaN, and which operand min and max give,
+bit for bit. What stays apart:
+- `_mm_rcp_ps`, `_mm_rsqrt_ps` and `_mm256_rsqrt_ps` are declared only, and a call is refused by name (class `intrinsics-declared`): the Guide gives a bound for their error, each processor its own table
+  within it. Not ruled: the exact quotient is within the bound too, but differs from any processor's answer, silently.
+- The functions need no `-msse4.2` or `-mavx`, which gcc asks for; and a count or a selector that gcc wants constant may be a variable.
+- An aligned load or store of a misaligned address is done, where the processor faults (undefined in C).
+- Any other name of the Guide's is not declared: the checker refuses it where its result is used as a vector, and a call for its effect alone (`_mm_setcsr(n);`) stops by name,
+  "undefined function _mm_setcsr".
+
 ## 15. Coverage
 
 These tables check the spec against cc's productions (what the port parses) and N3220's syntax summary.
