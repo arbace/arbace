@@ -9,6 +9,9 @@
 //   RUSTC_BOOTSTRAP=1 R/bin/rustc --edition 2024 --sysroot S -L native=R/lib -C link-arg=-Wl,-rpath,R/lib -o rshidden rshidden.rs
 //   ./rshidden OUT rustc --edition 2024 --crate-type lib --emit=metadata -o empty.rmeta empty.rs
 //   python3 group.py OUT STD-IFACE.edn arbace/rust/front/std_hidden.ae
+// After them (rust-refuse-2-1223), what else rustc's checks ask of std that std-iface.edn does not say: (module PATH
+// FEATURE NAME ...), a module's unstable items (`#[unstable]`, its own inherited); (required TRAIT NAME ...), a trait's
+// items without a default; (open ENUM), a #[non_exhaustive] enum; (fields STRUCT NAME ...), a struct's public fields, where it has any.
 // OUT holds (CONTAINER FEATURE NAME ...) lines, FEATURE `-` for the private ones, CONTAINER the impl's or the trait's path as
 // std-iface.edn writes it; group.py writes them as std_hidden.ae's lines.
 #![feature(rustc_private)]
@@ -33,7 +36,7 @@ fn path(tcx: TyCtxt<'_>, d: DefId) -> String {
 
 fn hidden(tcx: TyCtxt<'_>) -> String {
     let ours = |d: DefId| matches!(tcx.crate_name(d.krate).as_str(), "std" | "core" | "alloc");
-    let (mut seen, mut types, mut holders) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut seen, mut types, mut holders, mut named) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
     let mut todo: Vec<DefId> = tcx.crates(()).iter().map(|c| c.as_def_id()).filter(|d| ours(*d)).collect();
     while let Some(m) = todo.pop() {
         if !seen.insert(m) {
@@ -44,6 +47,7 @@ fn hidden(tcx: TyCtxt<'_>) -> String {
             if !ours(d) {
                 continue;
             }
+            named.insert(d);
             match k {
                 DefKind::Mod => todo.push(d),
                 DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::ForeignTy => {
@@ -70,6 +74,36 @@ fn hidden(tcx: TyCtxt<'_>) -> String {
     for p in prims {
         holders.extend(tcx.incoherent_impls(p).iter().copied());
     }
+    let mut more = BTreeSet::new();
+    let mut unstable: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for d in named {
+        if let Some(StabilityLevel::Unstable { .. }) = tcx.lookup_stability(d).map(|s| s.level) {
+            let feature = tcx.lookup_stability(d).unwrap().feature.to_string();
+            unstable.entry((path(tcx, tcx.parent(d)), feature)).or_default().insert(tcx.item_name(d).to_string());
+        }
+        let quoted = |ns: Vec<String>| ns.iter().map(|n| format!(" {n:?}")).collect::<String>();
+        match tcx.def_kind(d) {
+            DefKind::Trait => {
+                let ns: Vec<String> = tcx.associated_items(d).in_definition_order().filter(|i| i.opt_name().is_some() && !i.defaultness(tcx).has_value()).map(|i| i.name().to_string()).collect();
+                if !ns.is_empty() {
+                    more.insert(format!("(required {:?}{})\n", path(tcx, d), quoted(ns)));
+                }
+            }
+            DefKind::Enum if tcx.adt_def(d).is_variant_list_non_exhaustive() => {
+                more.insert(format!("(open {:?})\n", path(tcx, d)));
+            }
+            DefKind::Struct => {
+                let ns: Vec<String> = tcx.adt_def(d).non_enum_variant().fields.iter().filter(|f| f.vis.is_public()).map(|f| f.name.to_string()).collect();
+                if !ns.is_empty() {
+                    more.insert(format!("(fields {:?}{})\n", path(tcx, d), quoted(ns)));
+                }
+            }
+            _ => {}
+        }
+    }
+    for ((m, why), ns) in unstable {
+        more.insert(format!("(module {m:?} {why:?} {})\n", ns.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(" ")));
+    }
     let mut out: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     for h in holders.into_iter().filter(|h| ours(*h)) {
         for it in tcx.associated_items(h).in_definition_order().filter(|it| it.opt_name().is_some()) {
@@ -93,6 +127,7 @@ fn hidden(tcx: TyCtxt<'_>) -> String {
             s += &format!("({:?} {:?} {})\n", h, why, ns.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(" "));
         }
     }
+    s.extend(more.into_iter().filter(|l| !l.contains("core_arch") && !l.contains("::arch")));
     s
 }
 
