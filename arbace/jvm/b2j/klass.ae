@@ -85,7 +85,7 @@
     (case name
       "<init>" (concat ['constructor] opts [(with-meta params meta)] (when body [body]))
       "<clinit>" (when body (list 'static-initializer body))
-      (concat ['method (with-meta (symbol (t/member-name mname)) meta)] opts
+      (concat ['method (with-meta (symbol (t/member-name mname)) (if (= name (t/member-name mname)) meta (assoc meta :jvm/name name)))] opts
               [(with-meta params {:tag (t/desc-sym rd)})]
               (when body [body])))))
 
@@ -110,7 +110,7 @@
                              (symbol (str (t/class-sym h)) "super") as)))
                (list 'do (code/rt-link this what)
                      (if (= rd "V") '(return) (list 'return (t/vzero (t/vkind (t/desc-kind rd)))))))]
-    (list 'method (with-meta (symbol (t/member-name name)) (assoc (flag-meta access method-bits) :synthetic true))
+    (list 'method (with-meta (symbol (t/member-name name)) (assoc (flag-meta access method-bits) :synthetic true :jvm/gained true))
           (with-meta (into ['this] as) {:tag (t/desc-sym rd)})
           body)))
 
@@ -207,7 +207,8 @@
         _ (binding [code/*super-helpers* helpers]
             (loop []
               (when-let [[k h] (some (fn [[_ h :as e]] (when (and (:copy h) (not (:form h))) e)) (sort-by (comp :name val) @helpers))]
-                (let [f (copy h)] (swap! helpers assoc-in [k :form] f))
+                (let [[head nm & more] (copy h)]
+                  (swap! helpers assoc-in [k :form] (list* head (vary-meta nm assoc :jvm/gained true) more)))
                 (recur))))
         gained (vec (link/overpasses code/look this))
         members (concat members (map :form (sort-by :name (vals @helpers))) (when-not *decl-only* (mapv #(overpass this interfaces %) gained)))]
@@ -267,11 +268,11 @@
   a definition, b2j's define): an enum ^{:enum :as-written} (Class.isEnum, its constants from $VALUES), the class file's
   reflected attributes (b2j.attrs) its :class-data (its InnerClasses flags Class.getModifiers', not the forms' ^:static), and a
   class kept top-level (top?) whose class file names another nest host :nest-host (the nest's private access)."
-  [{:keys [form info form-data]} top?]
+  [{:keys [form info data]} top?]
   (let [form (if (:enum? info) (concat [(first form) (vary-meta (second form) assoc :enum :as-written)] (drop 2 form)) form)
         host (:host info)]
     (add-options form (concat (when (and top? host (not= host (:name info))) [:nest-host (t/class-sym host)])
-                              (when (seq form-data) [:class-data form-data])))))
+                              (when (seq data) [:class-data data])))))
 
 (defn assemble-printable
   "assemble's top-level Java forms for a file (bin/b2j lift -o, the AOT route's input to j2g, which reads the forms back): each

@@ -306,9 +306,10 @@ the instruction runs:
   are for dispatch alone, as an inherited default is in the interpreter; a method under another name in the forms, `b2j$lambda$...` and
   `NAME$b2j` too, has its class file's name, and the interpreter's own list of lambda methods is left out, the class file's being
   there. Not java 26's: `Method.invoke` of a package-private method on an object of another package's subclass that has one of the
-  name runs the subclass's, the host choosing by name. This is the interpreter's half: the forms `lift -o` writes hold these
-  methods as methods, and a program j2g compiles from them lists them and has the forms' names (open: j2g's member table has no
-  mark for a method that reflection leaves out, nor for its name).
+  name runs the subclass's, the host choosing by name. In the forms `lift -o` writes, such a
+  method has `^:jvm/gained` or `^{:jvm/name NAME}` on its name, which j2g's member table reads (`arbace.j2g.out/member-tables`):
+  the one left out, the other by its own name. Open there: a stack trace has the forms' name of a renamed method, and a method
+  reference is listed as the forms' lambda.
 - **Evidence**: the fixtures `link-errors` (45 rows), `link-site` (36), `package-lines` and `inherited-default`,
   java 26's output, and seven mutants (§10), each a rule switched off; of the 243 rows of
   jvm-link-loader-1224's table 235 are java 26's (98 of 222 before; of the others 48 were the forms' compile errors, 15 refused by name, 61 answered or another error). The
