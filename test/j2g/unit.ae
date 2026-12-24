@@ -269,6 +269,36 @@
              (= 2 (count (filter #(str/starts-with? % "E ") ls))))
            (pr-str (data "q/Impl" :members true :throws true)))))
 
+(defn test-bridge-members
+  "java-bridges-1224 (aa590's reading at cd653529b6): a bridge is a member when no class of the supertypes declares a
+  method of its name and parameters that is not synthetic. jrt's StringBuilder has java 26's visibility bridges
+  (length()I, charAt(I)C ..., 0x1041) and its AbstractStringBuilder, package-private, no methods: the members of the
+  name were none (\"No accessible method substring in java.lang.StringBuilder\", in the interpreter and the core). The
+  classes here copy the table's flags: q/Sb (final, extends q/Asb, package-private, no methods) with length()I and
+  charAt(I)C as bridges and append(C) twice, Lq/Sb; and the bridge Ljava/lang/Appendable;; q/Sub2's bridge
+  length()I over q/Sup2's own."
+  []
+  (let [cls (fn [n sup flags methods]
+              {:info {:name n :flags flags :super sup :interfaces [] :interface? false :fields []
+                      :methods (vec (for [[nm desc fl] methods] {:name nm :desc desc :flags fl :throws []}))}})
+        d {"java/lang/Object" (cls "java/lang/Object" nil 1 [])
+           "q/Asb" (cls "q/Asb" "java/lang/Object" 0x420 [])
+           "q/Sb" (cls "q/Sb" "q/Asb" 0x31 [["length" "()I" 0x1041] ["charAt" "(I)C" 0x1041]
+                                            ["append" "(C)Lq/Sb;" 1] ["append" "(C)Ljava/lang/Appendable;" 0x1041]
+                                            ["lambda$x$0" "()V" 0x100a]])
+           "q/Sup2" (cls "q/Sup2" "java/lang/Object" 1 [["length" "()I" 1]])
+           "q/Sub2" (cls "q/Sub2" "q/Sup2" 1 [["length" "()I" 0x1041]])}
+        of (fn [n nm] (binding [env/*declared* d] (mapv (juxt :desc :flags) (env/member-methods n nm))))]
+    (check "bridge members: StringBuilder's visibility bridges length()I and charAt(I)C are its members"
+           (and (= [["()I" 0x1041]] (of "q/Sb" "length")) (= [["(I)C" 0x1041]] (of "q/Sb" "charAt")))
+           (pr-str (of "q/Sb" "length") (of "q/Sb" "charAt")))
+    (check "bridge members: append(C)'s bridge stays out beside append(C)Lq/Sb;"
+           (= [["(C)Lq/Sb;" 1]] (of "q/Sb" "append")) (pr-str (of "q/Sb" "append")))
+    (check "bridge members: a bridge over a superclass's own method stays out (javac's lookup finds q/Sup2's)"
+           (= [["()I" 1]] (of "q/Sub2" "length")) (pr-str (of "q/Sub2" "length")))
+    (check "bridge members: another synthetic method is no member"
+           (= [] (of "q/Sb" "lambda$x$0")) (pr-str (of "q/Sb" "lambda$x$0")))))
+
 (defn test-ctor-signatures
   "java-probes-1224 (p5k.Kinds on java 26): a constructor's Signature (G C) where javac's type differs from the erasure Lower
   gives it (jdk26u's ClassWriter.writeMemberAttrs: Lower prepends an enum's name and ordinal and appends a local or
@@ -4635,6 +4665,7 @@
   (test-analyze-only)
   (test-throws)
   (test-ctor-signatures)
+  (test-bridge-members)
   (test-mxbean-signatures)
   (test-annotation-gaps)
   (test-type-annotations)
