@@ -17588,6 +17588,11 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     message's row taken out, and wai's run and every route cut after the script's second command (W3; cut after the tenth,
     mem 2's seven rows were never cut and the control passed). One edit must be no fault: a trap's command refused `gc` on
     flat, without its message's row.
+  - One run at a time in `$work/wasm-diff`: each run holds `$work/wasm-diff.lock` (flock, beside the directory it removes), and a
+    second fails at once by name, "W is in use by PID P". Two runs sharing it had broken each other silently (2026-12-24 01:35,
+    the kept check beside a flat run: the flat run's scripts gone). Its control: a second run started from the kept check must
+    fail so (12 s with it; with the lock taken out the control fails, the second run going on). Built as recommended, not ruled
+    by the user.
   - The evaluator's planted faults (`wd_plants`), one a kept family's, each over the same script and each failing rows of its
     own family's seed (a plant whose rows are all another seed's says nothing of its family's code): mem 2's units with an
     `i32.add` made a `sub` (mem 2's memory checksum steps its address by an add); bulk 38's `memory.copy` with its destination
