@@ -35270,6 +35270,23 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
           IllegalMonitorStateException over it (pMon); a host's code that takes it (FutureTask's run, pFut;
           CompletableFuture's thenApply, pCf; a dying thread, pThr); and a host's code that gives it to the program (pCfEx,
           pSup, pUeh, which printed the marker's text).
+        - *Whose run* (a80665d's N1 on d9f76c876f: a thread pLeak left running refused in pAfter's run, which the slot
+          blamed). `begin-run!` sets a fresh token in `run-token`, an InheritableThreadLocal the entry's threads inherit,
+          and `run-current`.
+          - A refusal whose thread carries the run's token is the slot's. One with another run's token, or none, is late
+            (`late-refusals`). The run route prints each late refusal after its programs ("late-refusal PROGRAM: LINE",
+            PROGRAM the run whose token the thread carried, or "(none)"), and the judge fails it by that name.
+          - `end-run!` first waits for the non-daemon threads the run started, as the JVM waits for them before it exits.
+            Those are the host's live threads, which stage 0 lists through its root group's enumerate, less those alive at
+            the run's start. A thread still alive past 10 s (`thread-wait-ms`) fails the run with its name.
+          - Programs silent-leak, silent-after, silent-async and silent-after-2 run Yvz's pLeak, pAfter, pAsync and pAfter
+            in that order in one process. pLeak is refused under its own name (`:refused`) and pAfter gives "after" both
+            times.
+          - pAsync's refusal is a common-pool worker's, a daemon met after its run's end. On stage 0 the worker is a plain
+            thread that inherits the token of the run that started it, so the refusal is tied to silent-async, which records
+            it (`:late`): a non-pass of the refused class, stale when it no longer comes.
+          - The judge's own control `late refusal`: a late refusal of a program recording none fails by its name, and a
+            `:late` program's expected result without its late refusal fails as stale.
       - The judge counts the line as a non-pass of its own class, "refused", never equal. It does so only for a program that
         records the kind (`:refused`); any other refusal fails. A program recording a refusal that no longer refuses fails
         as stale, even when its result is the expected one (M5); the judge's own control `refused stale` checks that.
@@ -35302,8 +35319,9 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode, which is loaded and
     thrown as a loading error at the ldc (its stub cannot be made). Also a method's parser check against a fault in the
     same method's flags, name or descriptor: the checks order those first, at :load, as HotSpot does, but no row checks
-    it. A thread the entry started and left running is not waited for: a refusal it meets after the entry's end is not
-    the run's. (A refusal that host code takes without rethrowing, a bootstrap's for one, is the slot's.)
+    it. A pool's worker that one run started and another run gives a task carries the first run's token, so its late
+    refusal is failed under the first run's name (HotSpot's common-pool workers inherit no thread locals); no row checks
+    it. (A refusal that host code takes without rethrowing, a bootstrap's for one, is the slot's.)
 - **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
