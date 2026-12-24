@@ -32,6 +32,10 @@
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
+# cpp-param-shadow-1224: tparam-shadow-*, a template parameter's name declared again within its scope ([temp.local]/6), refused by name
+# (generated silently before); tparam-ok-*, the right neighbours ([temp.local]/7 in a block, /8, siblings, a friend's name), their .out by the
+# standard, the queue's for-main-cxx/ to be run by g++ 15.2 and clang++ 23. Not here: /7 in a member's definition outside its class whose
+# member hides the parameter of its name, which the generator gets wrong (it takes the parameter; checker-right/tparam-hidden-ool*).
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

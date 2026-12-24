@@ -651,3 +651,91 @@
     (catch arbace.lang.ExceptionInfo ex
       (when (System/getenv "REPR_CPP_SEMA_DEBUG") (binding [*out* *err*] (println "sema:" (ex-message ex))))
       (if (:cpp/sema (ex-data ex)) nil (throw ex)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; [temp.local]/6: a template parameter's name declared again within its scope
+
+(def ^:private tparam-kinds #{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"})
+
+(def ^:private tparam-heads #{"ClassTemplateDecl" "TypeAliasTemplateDecl" "VarTemplateDecl" "FunctionTemplateDecl" "VarTemplatePartialSpecializationDecl"
+                              "ClassTemplatePartialSpecializationDecl" "ConceptDecl"})
+
+(def tparam-redeclarers
+  "The kinds of the declarations judged by tparam-redeclarations, each with the word that names it in a refusal."
+  {"VarDecl" "variable" "ParmVarDecl" "parameter" "FieldDecl" "member" "BindingDecl" "structured binding" "TypedefDecl" "typedef"
+   "TypeAliasDecl" "alias" "CXXRecordDecl" "class" "EnumDecl" "enumeration" "EnumConstantDecl" "enumerator" "FunctionDecl" "function"
+   "CXXMethodDecl" "member function" "TemplateTypeParmDecl" "template parameter" "NonTypeTemplateParmDecl" "template parameter"
+   "TemplateTemplateParmDecl" "template parameter" "NamespaceAliasDecl" "namespace alias" "UsingDecl" "using-declarator"
+   "UnresolvedUsingValueDecl" "using-declarator" "UnresolvedUsingTypenameDecl" "using-declarator"})
+
+(defn tparam-redeclarations
+  "cpp-param-shadow-1224 ([temp.local]/6: \"The name of a template-parameter shall not be bound to any following declaration whose
+  locus is contained by the scope to which the template-parameter belongs\"): the main file's declarations among the parser's
+  top-level `nodes` that declare a name of a template parameter in its scope again, in the tree's order, each {:off :name :kind
+  :of}: the offset of its name, its kind (a key of tparam-redeclarers) and the name of the template whose parameter it is (nil when
+  the tree does not tell: a definition outside its class). The rule of the checker (arbace.repr.cpp.diag's tparam-shadows-within,
+  cpp-checker-share-1224, A25) and the code generator's refusal (arbace.cpp.codegen's gen-file): a function's parameter, a block's
+  declaration (a variable, a structured binding, a type, a class, an enumerator, a function, a namespace alias, a using-declaration),
+  a member of the template's class or of a class nested in it, local to it or defined outside it, a partial specialization's, a
+  lambda's parameters, an inner template header's parameters (a member's, a friend's, a lambda's, a template template parameter's own
+  list after an enclosing parameter), a member's defined outside its class (:_ohead, the parser's). Not judged, as the standard
+  wants: the parameter a member of the class hides in a definition outside it ([temp.local]/7, the parser's :_ohidden), a name a
+  friend declaration names (it binds no name in the scope; [temp.local]/6's example, `friend void T();`), a definition's own
+  qualified name, a label (no name of the scope); and, by our choice, an init-capture (g++ and clang++ differ) and a parameter inside
+  another parameter's declarator (not in the tree). A non-dependent base's member of the parameter's name hides the parameter
+  ([temp.local]/8) and is no declaration of the scope: not judged."
+  [nodes ^String main]
+  (let [out (ArrayList.)
+        param-names (fn [ps] (keep #(when (tparam-kinds (:kind %)) (:name %)) ps))
+        judge! (fn [x env]
+                 (let [k (:kind x) nm (or (:name x) (:_uname x))]
+                   (when (and nm (contains? tparam-redeclarers k) (contains? env nm) (not (:isImplicit x)) (not (:_qn x)) (not (:_ohidden x)))
+                     (let [lc (or (:loc x) (:_loc x) (:_uloc x))]
+                       (when (and (:offset lc) (= main (:file lc main)))
+                         (.add out {:off (long (:offset lc)) :name nm :kind k :of (get env nm)}))))))]
+    ;; env: the template parameters' names in scope, each to its template's name; own?: whether a node's own name is judged (not a
+    ;; friend declaration's). A type's entity (:_ent, :_t, :_qn; an entity's :ent and its :tps, the type maps under a node's keys, :_mfn's
+    ;; among them) holds other templates' headers and is not walked (template/friend87.C; codegen's constexpr-function-table.cpp)
+    (letfn [(kids [x env own?]
+              (reduce-kv (fn [_ k v] (when (and (coll? v) (not (#{:_ent :_t :referencedDecl :_qn :ent :tps} k))) (go v env own?)) nil) nil x))
+            (header! [ps env owner]
+              ;; (a header's own parameters judged under the names outside it; a template template parameter's own list after the
+              ;; parameters before it too)
+              (reduce (fn [prev y]
+                        (judge! y env)
+                        (kids y prev true)
+                        (if-let [nm (:name y)] (assoc prev nm owner) prev))
+                      env ps))
+            (go [x env own?]
+              (cond
+                (and (map? x) (:kind x))
+                (let [k (:kind x)]
+                  (when (and own? (not (tparam-kinds k))) (judge! x env))
+                  (cond
+                    (= "FriendDecl" k) (kids x env false)
+                    (tparam-kinds k) (header! [x] env nil)
+                    (tparam-heads k)
+                    (let [d (peek (vec (:inner x)))
+                          owner (or (:name x) (:name d))
+                          ;; (a class defined outside its class: less the parameters a member of that class hides, [temp.local]/7)
+                          env2 (into env (map (fn [nm] [nm owner])) (remove (set (:_ohidden d)) (param-names (:inner x))))]
+                      ;; (a member template defined outside its class: its own header under the enclosing headers' parameters too, :_ohead)
+                      (header! (filter #(tparam-kinds (:kind %)) (:inner x)) (into env (map (fn [nm] [nm nil])) (:_ohead d)) owner)
+                      (doseq [y (:inner x) :when (not (tparam-kinds (:kind y)))] (go y env2 own?))
+                      (kids (dissoc x :inner) env2 true))
+                    ;; (a lambda's parameters and body under its own parameters; its header, the class's :_glam, under the names outside)
+                    (= "LambdaExpr" k)
+                    (let [own (mapcat #(param-names (:tparams (:_glam %))) (filter map? (:inner x)))
+                          env2 (into env (map (fn [nm] [nm "a lambda"])) own)]
+                      (doseq [y (:inner x)] (go y (if (= "CXXRecordDecl" (:kind y)) env env2) true))
+                      (kids (dissoc x :inner) env true))
+                    :else (kids x (into env (map (fn [nm] [nm nil])) (:_ohead x)) true)))
+                (map? x) (kids x env own?)
+                (coll? x) (doseq [y x] (when (coll? y) (go y env own?)))
+                :else nil))
+            ;; (the main file's declarations: a header's are not walked)
+            (top [n]
+              (when (and (map? n) (= main (get-in n [:loc :file] main)))
+                (if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind n)) (run! top (:inner n)) (go n {} true))))]
+      (run! top nodes))
+    (vec out)))

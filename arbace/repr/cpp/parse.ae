@@ -6861,12 +6861,17 @@
                                                   (.get byargs (mapv #(arg-str p %) (:args part)))))))))))
                    (range (count ps))))))
 
+(declare dependent-arg?)
+
 (defn- outer-tparam-names
   "cpp-checker-share-1224 (A25, the checker's [temp.local]/6): the names of the template parameters of the headers a qualified
   declarator-id's qualifier takes (qtmpl-count), which wrap-template leaves out of the tree, less those a member of the class it names
-  hides ([temp.local]/7): what the definition's parameters and block declarations may not declare again."
+  hides ([temp.local]/7): what the definition's parameters and block declarations may not declare again. (cpp-param-shadow-1224: no
+  more headers than the qualifier has template-ids of dependent arguments: a friend's `template <class T> friend bool M<int>::ok(T);`
+  names a member of a specialization, its header ok's own, not one of M's.)"
   [^P p qn]
-  (let [k (long (qtmpl-count p qn))]
+  (let [k (min (long (qtmpl-count p qn))
+               (long (count (filter (fn [part] (some #(dependent-arg? p %) (:args part))) (butlast (:parts qn))))))]
     (when (and (pos? k) *full-headers* (not (skim? p)))
       (let [cs (:scope (:q qn))
             tss (loop [s (scope p) out ()] (cond (or (nil? s) (= :ns (sc/kind-of s))) out
@@ -9958,7 +9963,11 @@
                           ;; (cpp-s15, CP392 (a): the code generator's: the declaration's tokens as the preprocessor gave them, `using
                           ;; std :: vector` for <vector>'s `using _GLIBCXX_STD_C::vector;`, whose source text is the macro's name)
                           out (conj out (node p (cond (not dep) "UsingDecl" tn "UnresolvedUsingTypenameDecl" :else "UnresolvedUsingValueDecl") b e
-                                              (if *full-headers* {:_text (tok-text p b e)} {})))]
+                                              (cond-> (if *full-headers* {:_text (tok-text p b e)} {})
+                                                ;; (cpp-param-shadow-1224: the name it declares and its place, private keys no tree check
+                                                ;; reads, for [temp.local]/6, arbace.repr.cpp.sema's tparam-redeclarations; the main file's)
+                                                (and (:s lp) (:i lp) (not (skim? p)) (main-tok? p (long (:i lp))))
+                                                (assoc :_uname (:s lp) :_uloc (loc p (long (:i lp)))))))]
                       (if (accept! p ",") (recur out) out))))]
         (expect! p ";")
         out)))))
