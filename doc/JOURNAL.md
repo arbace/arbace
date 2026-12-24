@@ -2917,3 +2917,32 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Both were so before oi-class-1223 too; its reader found them. Five rows.
 - **Read by a non-author:** 197 programs, 192 verdicts as ocamlc 5.5.0; the other five are the existential that leaves its match, open and named in TYPER.md §35. A phrase of OCaml's own error_messages test is refused now, as there.
 - **Run at e15cbcadde:** the typer's rows, 275 of 275; the object programs, 131 of 133 with two recorded differences; the compile check, 0 failed.
+
+## 2026-12-24 02:10 UTC: Machine programs say for themselves that their signal frames are the machine's (mach-lua-1224)
+
+- **What was wrong:** ci took any function named `mach$signal` for a lowered machine program's and gave its handlers the machine's rules. A C program may give a function any name by an asm label: its handler then ran once for three signals, and the signal stayed blocked.
+- **Now the lowering writes a command, `(framed N)`,** the core's operation mach.framed (dialect mach, version 7), where N counts the machine program's functions. ci refuses, by name, a unit that has the signal functions and no command (made before version 7: lower it again), and a program that has other functions beside the N; the link of units refuses the same. An executable of the core's own refuses such a unit by name.
+- **Read by a non-author on the Mac,** who found the two silent gaps: an old unit without the command, and machine code linked with C. Both are refusals now, with controls. The last commits after the reading are read by me: refusals alone.
+- **Run:** asm-label-framed.c, interpreted on amd64 and interpreted and compiled on arm64, as gcc; the signal rows and controls at the last head, amd64 25, arm64 16, riscv64 17 judged, 0 failed, against the recorded reference; before the two refusals, arm64's 26 rows on the processor itself. The units' sample, 24 judged; the compile check, 77 sources, 0 failed. **Not run:** the machine tables whole.
+- **To know:** a unit lowered before this must be lowered again; ci says so.
+
+## 2026-12-24 02:10 UTC: Rust's front end: coercions, constants as patterns and calls through Fn as rustc has them (rust-front-diff-3-1223)
+
+- **Silent faults cured,** each found by comparing the front's MIR with rustc's on random and written programs:
+  - `Box::new(1)` put into a `Vec<Box<dyn Debug>>` stayed a `Box<i32>` in the trait object's place, main too;
+  - a program's own constant named MAX or MIN, as the end of a range pattern, was the integer type's;
+  - calling a boxed function called and moved the box itself; behind an Rc or a guard too.
+- **Refusals cured:** constants of any shape as patterns (`u8::MAX`, an enum's, a struct's, an array of literals), statics made by a const fn, functions merged from two arms, breaks with a value, std's functions as Fn, `x += y` of an integer whose type is known only later.
+- **The check grew:** 318 bodies of std-rows equal rustc's MIR (153 before), 21 planted faults, each seen; rust-diff has four more families, by name alone. `--record` fails when rustc refuses the file.
+- **Read by a non-author,** the whole branch in four rounds; its F1 to F4 and G1, G2 are cured.
+- **Still wrong, main the same, silent:** `let x = Default::default(); let b: Box<dyn Debug> = Box::new(x)` takes the trait object as x's type; `Rc<RefCell<S>>` where `Rc<RefCell<dyn T>>` is expected keeps a thin pointer. Both are rust-front-diff-4-1224's, the second cured there. A generic function made a pointer from a local stops with a message.
+- **Run at 093a48a93b:** std-rows, eleven probes run and printed as they must, the compile check (64 sources, 0 failed). **Not run:** rust-front essential, which the final proofs owe; the random families' whole ranges.
+
+## 2026-12-24 02:10 UTC: C to Rust: function names as values, and wide bit-fields at their own width (c2r-left-2-1223)
+
+- **Function names:** where no type stands around it (an arm of a conditional, a let without a type, a bound, a variadic argument) a function's name is cast to the pointer type. rustc had refused it, and through `...` it had passed garbage, silently.
+- **Bit-fields over 32 bits:** arithmetic is computed at gcc's own N-bit type; before, at the 64 bits of the declared type, silently wrong. One shape gcc has and ci has not yet is named in its fixture and comes with c-silent-4.
+- **Still wrong, silently:** narrower fields of 64-bit types, in C to Rust and C to Go; c2r-bits-1224 and cgo-layouts-1224 cure them.
+- **c2r-idiom's whole run had failed on main** for five rows of earlier landings; three of them had records and no place in its list. All five are recorded here, the check itself was not run whole again.
+- **Read by a non-author** at 5367c5a83f, nothing to cure; the merges after it by me.
+- **Run:** the compile check at 5367c5a83f and, for c2r, at a3cf1133a8; five fixtures by rustc, debug and -O, equal to gcc but for that one shape; ten idiom programs as recorded; the Rust crop's round trip of ten files for the printer's change. The control fn-bare, whose row was corrected, run once more: its program ends by a fault instead of ci's answer, as it must. **Not run:** c2r-sample whole, c2r-tools, the probes of shared mutability (stopped to free the lock).
