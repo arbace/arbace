@@ -28711,7 +28711,10 @@ reaches `kind`, which refuses it as `wide`, so a scalar, an arithmetic operation
 **The classes of the rest** (24 runs, 19 since §35.13; `run-refusal` and the lowering):
 - `async` (5: mlir-runner/async*.mlir): async's runtime (its tokens, values, groups and worker threads) is not on the core.
   It was a slice of its own, mlir-async-1223, and is lowered now (§35.13).
-- `amx` (7: Vector/CPU/X86/AMX): lli runs that use x86's AMX tiles. mliri does not run them either (its records fail them).
+- `verify` (7: Vector/CPU/X86/AMX, since mlir-verify-road-1224): refused at the read, in the verifier's words, as mlir-opt refuses
+  them on parse: their tiles are vectors where X86.td's AnyAMXTile requires `!x86.amx.tile` (test/mlir/divergences-eval.edn's
+  `:pin-rejects`). With the read's verification off (`REPR_MLIR_VERIFY_OFF=mlirflat`) they are `lli-x86` (lli's module, the
+  AMX tiles' operations named; `amx`, their class of its own until then, went with the verification, a073's note).
 - `lli-x86` (6: Vector/CPU/X86 dot, mask-compress, rsqrt, sparse-dot-product, vp2intersect-i32, inline-asm-vector-avx512):
   lli's module (mlir-translate --mlir-to-llvmir piped to lli --entry-function) and x86's own operations, neither of them
   lowered. Each reason names the x86 operations of its run.
@@ -36495,8 +36498,10 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   100 on the dear ones (rustc, the native emitter).
 - **The kept check** (`bin/core-kernel c-diff --kept`, the step `core-kernel-c-diff`): `test/core/kernel/c-diff-kept.c`, nine
   seeds that each found a fault, against `c-diff-kept.gcc` on ci, the evaluator and the native emitter, then a control a road that
-  must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults). No Python and no compiler of C: a step of the
-  gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
+  must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults,
+  run with the loader's rule of two slots in one register left out, `flatrun --native-two-slots off`; with it in, the loader
+  refuses the functions the mutant changed and the floor rises, native-check-share-1224). No Python and no compiler of C: a step
+  of the gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once
@@ -38546,6 +38551,26 @@ each run followed by `bin/core-kernel native-floor renew --rise FILE KEY` (all u
   (the main checkout's pack); FILE `native-floor.observed` of that work directory, KEY `random llvm-native rust-pack`.
 
 Not run on amd64 either: the floor controls after the records (c-diff, cpp-diff, flat-diff, crt-diff `--controls`).
+
+### 58.8 The functions left to the evaluator, by name (native-refused-count-1224)
+
+A function the emitter refuses (`refused`), the loader refuses (`refused-load`) or an entry turns away (`refused-entry`) runs
+whole on the evaluator, and its output is the evaluator's, so the comparison of outputs does not see it. `nf_not_native REPORT`
+says a report's such functions, a word per verdict with each function by name and its reason, `not-native:VERDICT N (NAME: WHY;
+...)` (a reason's `;` written `,`, its parentheses `[]`), and nothing when all are native; `nf_stated REPORT STATED` holds that
+to a statement, the names and reasons compared, not the count alone, so that a count that stays 1 while the function changes
+fails. The holds, each failing on one function refused whole (`emit --refuse`, the evaluator's output all the same) before it:
+
+- llvm-native's rows and --runtime's: none, unless the list's line `ID not-native:...` states them (no row states any today);
+  the control, llvm-bits's image again with the first function its run entered refused (`__libc_start_main`, 2026-12-24);
+- native-sample's eleven judged rows: none; the control, native-sample's image again with `main` refused;
+- mlir-flat's `run LIST native`: none, a random program stating nothing; the control, the first program's image with `main`
+  refused;
+- managed-wasm's run of managed-wasm.txt (and its sample): no unit refused, each named by its module (`mw_left`; its census, 78
+  units compiled of 78); the control, managed-wasm-call.wast's first unit marked refused (`MW_REFUSE=1`), every row the
+  evaluator's. An `--only` list's run (wasm-diff's random scripts) is not held.
+
+Built as recommended, not ruled by the user: the managed-wasm hold, by unit and not by function, the compiler refusing units.
 
 ## 59. Real programs' IR through the direct emission (llvm-direct-real-1223)
 
