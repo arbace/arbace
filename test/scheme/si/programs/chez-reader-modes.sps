@@ -13,7 +13,9 @@
   (newline))
 (for-each (lambda (s) (reads s 2))
   '("|a b| c" "a|b c|d e" "|a|b c" "|a||b| c" "a||b c" "||1 c" "(a|b)c|d) e" "a|b\n c| d" "a\\x41;b c" "a|b\\x41;c|d e" "a\\|b c"
-    "a|b" "a\\xZ b" "a'b" "a`b c" "a,b c" "a,@b c" "->'b c" "1'b c" "a|b'c|'d" "a;b\n c" "a[b] c" "#!fold-case A|B| C" "a.b c" "a@b c"))
+    "a|b" "a\\xZ b" "a'b" "a`b c" "a,b c" "a,@b c" "->'b c" "1'b c" "a|b'c|'d" "a;b\n c" "a[b] c" "#!fold-case A|B| C" "a.b c" "a@b c"
+    "->a|b c|d e" "...|x| y" "..|x| y" "->A|B| c" "->A\\bC d" "+a\\ b|c d|e f" "1\\ b c" "1+\\ b c" "-1\\|b c" "+|a b" "1|a| b" "+inf.0|a| b" "a#t c"
+    "#!fold-case \\A b" "#!fold-case A\\(B c" "#!fold-case A\\x42;\\c d" "#!fold-case A\\x42;C d" "#!fold-case ->A|B| c" "#!fold-case +A\\B C"))
 (for-each (lambda (s) (reads s 1)) '("#!r6rs |a b|" "#!r6rs #&1" "#!r6rs {"))
 (reads "|a b| #!r6rs (a) |b" 3)
 (reads "#!r6rs a #!chezscheme |a b| #!r6rs |" 3)

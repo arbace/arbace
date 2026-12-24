@@ -331,6 +331,17 @@ items, else padded with the last element), each element checked as Chez's reader
                     (set! out (append out sc))))))))))
     out))
 
+(go/method plainToken "plainToken reads the characters up to the next delimiter or backslash (R7RS's mode).\n"
+  ^{:tag (slice rune)} [^{:tag (* reader)} r]
+  (let [^{:tag (slice rune)} out nil]
+    (while true
+      (let [(values c ok) (.peek r)]
+        (when (or (not ok) (isDelim c) (isPrefix c) (== c \\))
+          (break))
+        (.next r)
+        (set! out (append out c))))
+    out))
+
 (go/method skipAtmosphere "skipAtmosphere skips whitespace, comments, directives and datum comments.\n" [^{:tag (* reader)} r]
   (while true
     (let [(values c ok) (.peek r)]
@@ -547,10 +558,11 @@ items, else padded with the last element), each element checked as Chez's reader
 
 (go/method symbol "symbol is the symbol at the reader in R7RS's mode, in parts as Chez reads it: |...| anywhere in it, each character of it
 itself (a|b c|d is ab cd), \\x41; and a backslash before any other character outside the bars; one that begins with a bar has R7RS's
-escapes in that part (readBar). A symbol with a bar is not folded (scheme-reader-port-1224).\n"
-  ^any [^{:tag (* reader)} r]
-  (let [^{:tag (slice rune)} out nil
-        bars false]
+escapes in that part (readBar). A symbol with a bar, or a backslash before another character than x, is not folded
+(scheme-reader-port-1224). out: its characters read before.\n"
+  ^any [^{:tag (* reader)} r ^{:tag (slice rune)} out]
+  (let [bars false
+        asis false]
     (while true
       (let [(values c ok) (.peek r)]
         (when (or (not ok) (isDelim c) (isPrefix c))
@@ -575,10 +587,10 @@ escapes in that part (readBar). A symbol with a bar is not folded (scheme-reader
               (return (.readEof r "symbol")))
             (if (== d \x)
               (set! out (append out (.hexEscape r (- (.-pos r) 2))))
-              (set! out (append out d))))
+              (do (set! asis true) (set! out (append out d)))))
           :else (set! out (append out c)))))
     (let [name (conv string out)]
-      (when (and (.-fold r) (not bars))
+      (when (and (.-fold r) (not bars) (not asis))
         (set! name (FoldCase name)))
       (Intern name))))
 
@@ -984,12 +996,22 @@ position, sfmt-review.chez).\n"
         (return (.refused r "close brace")))
       (case [\|]
         (when (.-r7rs r)
-          (return (.symbol r)))
+          (return (.symbol r nil)))
         (return (.refused r "|...| symbol escape")))
       (case [\#]
         (return (.hash r))))
-    (when (and (.-r7rs r) (not (isDigit c)) (!= c \+) (!= c \-) (!= c \.))
-      (return (.symbol r)))
+    ;; (what begins as a number does, +a or 1+, is a token, its bars its own characters, up to a backslash; -> and .. begin a symbol)
+    (when (.-r7rs r)
+      (let [parts (not (or (isDigit c) (== c \+)))]
+        (when (or (== c \-) (== c \.))
+          (let [(values d ok2) (.peek2 r)]
+            (set! parts (and ok2 (or (and (== c \-) (== d \>)) (and (== c \.) (== d \.)))))))
+        (when parts
+          (return (.symbol r nil))))
+      (let [tok (.plainToken r) (values p more) (.peek r)]
+        (when (and more (== p \\))
+          (return (.symbol r tok)))
+        (return (.classify r tok))))
     (let [tok (.token r false)
           (values _ more) (.peek r)]
       (when (not more)
