@@ -31,6 +31,7 @@
 ;; Identifiers and paths (typing/ident.ml, typing/path.ml)
 
 (def stamp (atom 1000))
+(declare nodes)
 (declare abbrev-memo self-memo unify)
 (def scope-windows
   "Identifiers' scopes (Ident.create_scoped): [first-stamp last-stamp-or-nil scope] of each local structure item of an
@@ -767,8 +768,9 @@
 
 (defn subst-module-ident
   "Ctype.instance_funct ~id_in ~p_out: t copied where a path names the module identifier id, that identifier replaced
-  by the path p (the nodes that mention none shared)"
-  [id p t]
+  by the path p (the nodes that mention none shared); level: an application's result, whose nodes with p are of the level of
+  the application, not of the function's (`fun f (module M : T) x -> r := f (module M) x`, M.t of a level under M's)"
+  [id p t & [level']]
   (let [sp (fn sp [q] (case (q 0) :Pident (if (= (q 1) id) p q) :Pdot [:Pdot (sp (q 1)) (q 2)] :Papply [:Papply (sp (q 1)) (sp (q 2))]))
         memo (atom {})]
     (letfn [(go [t]
@@ -776,7 +778,7 @@
                 (cond
                   (contains? @memo t) (@memo t)
                   (not (type-mentions? id t)) t
-                  :else (let [n (newty2 (level t) [:Tvar nil])]
+                  :else (let [n (newty2 (if level' (max level' (level t)) (level t)) [:Tvar nil])]
                           (swap! memo assoc t n)
                           (swap! n assoc :desc (let [d (map-desc go (desc t))]
                                                  (case (d 0)
@@ -946,7 +948,23 @@
 (def bind-functor-param "(fn [id pack-path constraints f]): f called with id bound to a module of the package's type, then id's entry restored" (atom nil))
 
 (declare unify-error)
-(defn- identifier-escape! [id t err]
+(defn arrow-modules
+  "The identifiers of dependent arrows (env's tfunctor-ident) that t names out of their arrows"
+  [t]
+  (let [seen (atom #{}) out (atom #{})]
+    (letfn [(go [bound t]
+              (let [t (repr t) d (desc t)]
+                (when-not (@seen [t bound])
+                  (swap! seen conj [t bound])
+                  (when (#{:Tconstr :Tpackage} (d 0))
+                    (let [h (path-head (d 1))] (when (and (:arrow h) (not (bound h))) (swap! out conj h))))
+                  (run! #(go (if (= :Tfunctor (d 0)) (conj bound (d 2)) bound) %) (children d)))))]
+      (go #{} t))
+    @out))
+
+(defn identifier-escape!
+  "Ctype.identifier_escape: the types of t through the module identifier id expanded in place, (err) for one that has no expansion"
+  [id t err]
   (let [seen (atom #{})]
     (letfn [(go [t] (let [t (repr t)]
                       (when-not (@seen t)
@@ -1114,12 +1132,16 @@
             (when-not (or (= (d1 1) (d2 1)) (= (*normalize-modtype-path* (d1 1)) (*normalize-modtype-path* (d2 1)))
                           (and @package-subtype (@package-subtype (d1 1) (d1 2) (d2 1) (d2 2)) (@package-subtype (d2 1) (d2 2) (d1 1) (d1 2))))
               (unify-error t1 t2)))
-          ;; Ctype.unify3's Tfunctor pair: the labels and packages equal, the results with the second's parameter
-          ;; renamed to the first's
-          (and (= :Tfunctor (d1 0) (d2 0)) (= (d1 1) (d2 1)) (= (map first (d1 4)) (map first (d2 4)))
-               (or (= (d1 3) (d2 3)) (= (*normalize-modtype-path* (d1 3)) (*normalize-modtype-path* (d2 3)))))
-          (do (unify-list (mapv second (d1 4)) (mapv second (d2 4)))
-              (unify (d1 5) (subst-module-ident (d2 2) [:Pident (d1 2)] (d2 5))))
+          ;; Ctype.unify3's Tfunctor pair: the labels equal, the packages unified (unify_package), then the results with the second's
+          ;; parameter renamed to the first's; a variable of theirs may not become a type of the parameter (its scope is the arrow's:
+          ;; occur_univar_or_unscoped)
+          (and (= :Tfunctor (d1 0) (d2 0)) (= (d1 1) (d2 1)))
+          (let [id (d1 2) r2 (subst-module-ident (d2 2) [:Pident id] (d2 5))
+                vs (filterv tvar? (nodes [(d1 5) r2]))]
+            (unify (newty [:Tpackage (d1 3) (d1 4)]) (newty [:Tpackage (d2 3) (d2 4)]))
+            ;; where the parameter is a module of the package (its constraints: Z.t is int of `(module Z : T with type t = int) -> Z.t`)
+            (if @bind-functor-param (@bind-functor-param id (d1 3) (d1 4) #(unify (d1 5) r2)) (unify (d1 5) r2))
+            (when (some #(type-mentions? id %) vs) (unify-error t1 t2)))
           ;; a Tfunctor against an arrow: equal when its result does not depend on its parameter (the package the
           ;; arrow's argument)
           ;; (queue 531) its result's S.n taken as the package's constraint for n, as identifier_escape_for expands them, when
@@ -1331,7 +1353,7 @@
 (defn- expand-abbrev-once
   "Ctype.expand_abbrev after safe_abbrev: t's abbreviation expanded once, nil when it cannot be"
   [t]
-  (let [d (desc t) decl (*find-type* (d 1))] (try-expand-decl decl (d 2) (level t))))
+  (let [d (desc t) decl (*find-type* (d 1))] (when (:manifest decl) (try-expand-decl decl (d 2) (level t)))))
 
 (defn- deep-occur? [t ts] (some #(deep-occur t %) ts))
 
@@ -1365,6 +1387,10 @@
                       [t2 c2] (build-subtype v loops posi level (d 3))
                       c (max c1 c2)]
                   (if (pos? c) [(newty [:Tarrow (d 1) t1 t2]) c] [t 0])))
+      :Tfunctor (if (or seen? (not @bind-functor-param))
+                  [t 0]
+                  (let [[r c] (@bind-functor-param (d 2) (d 3) (d 4) #(build-subtype (cons t visited) loops posi level (d 5)))]
+                    (if (pos? c) [(newty (assoc d 5 r)) c] [t 0])))
       :Ttuple (if seen?
                 [t 0]
                 (let [v (cons t visited)
@@ -1501,7 +1527,39 @@
                                          (throw (ex-info "Unify" {:unify :undo})))
                               @ok) (into cs more)
                             :else (conj cs [t1 t2])))
+                        ;; two dependent arrows (subtype_rec's Tfunctor pair): the second's package a subtype of the first's, the results
+                        ;; compared where the parameter is a module of the second's; a constraint left that names it would leave its
+                        ;; scope, so the two are unified instead, as on OCaml's Escape
+                        (and (= :Tfunctor (d1 0) (d2 0)) @bind-functor-param
+                             (or (= (d1 1) (d2 1)) (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
+                        (let [id (d1 2)]
+                          (or (sub-functor id (d2 3) (d2 4) (d1 5) (subst-module-ident (d2 2) [:Pident id] (d2 5))
+                                           (sub (newty [:Tpackage (d2 3) (d2 4)]) (newty [:Tpackage (d1 3) (d1 4)]) cs))
+                              (conj cs [t1 t2])))
+                        ;; one against an arrow from a package, the smaller package the parameter's
+                        (and (= :Tfunctor (d1 0)) (= :Tarrow (d2 0)) @bind-functor-param
+                             (or (= (d1 1) (d2 1)) (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1)))))
+                             (package-of (d2 2)))
+                        (let [pk (desc (package-of (d2 2)))]
+                          (or (sub-functor (d1 2) (pk 1) (pk 2) (d1 5) (d2 3) (sub (d2 2) (newty [:Tpackage (d1 3) (d1 4)]) cs))
+                              (conj cs [t1 t2])))
+                        (and (= :Tarrow (d1 0)) (= :Tfunctor (d2 0)) @bind-functor-param
+                             (or (= (d1 1) (d2 1)) (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
+                        (or (sub-functor (d2 2) (d2 3) (d2 4) (d1 3) (d2 5) (sub (newty [:Tpackage (d2 3) (d2 4)]) (d1 2) cs))
+                            (conj cs [t1 t2]))
                         :else (conj cs [t1 t2])))))))
+            (package-of [t]
+              ;; Ctype.extract_package_modulo_subtype: the package type t is, through private abbreviations too; nil for another type
+              (let [t (repr (expand-head t)) d (desc t)]
+                (case (d 0)
+                  :Tpackage t
+                  :Tconstr (when-let [e (expand-abbrev-once t)] (package-of e))
+                  nil)))
+            (sub-functor [id p pcs r1 r2 cs]
+              ;; Ctype.subtype_functor: cs and what makes r1 a subtype of r2 where the module id is one of the package p with pcs; nil when
+              ;; that names the module, which it would leave
+              (let [rs (@bind-functor-param id p pcs #(sub r1 r2 []))]
+                (when-not (some (fn [[a b]] (or (type-mentions? id a) (type-mentions? id b))) rs) (into cs rs))))
             (sub-fields [ty1 ty2 cs]
               ;; Ctype.subtype_fields
               (let [[f1 rest1] (flatten-fields ty1) [f2 rest2] (flatten-fields ty2)
