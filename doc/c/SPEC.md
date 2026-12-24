@@ -2811,6 +2811,14 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   emulators alone (emu-protect-1223: crt the one keeper of the pages' protection, emu's fetch asks X): no access of crt's
   reads it, so a C program's answers are the same with it and without, a mapping split where only `PROT_EXEC` changes included
   (mprotect-exec-run).
+- **Where `mmap` maps** (native-windows-1223; mmap-side-by-side-run): an anonymous mapping of under 64 MiB with no address
+  asked goes beside the one before it, in the lowest hole an unmapping left that holds it, or after the last; its bytes are
+  zeros either way. Private neighbours of one protection are one slab to crt, as they are one VMA to Linux; a shared one stays by itself, as
+  each is an object of its own there (an `mremap` across two is `EFAULT`). So an
+  access that overruns one mapping may land in the next, as on Linux, where until then a page nothing was mapped in lay between
+  any two and the access was a fault. `CI_MMAP_APART=1` maps as before (each by itself, that page after it), for a run
+  that looks for such overruns: the 30 or so programs of test/c/run that map or protect pages answer the same both ways.
+  Hosts other than Linux always map so.
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
   stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
   thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to
