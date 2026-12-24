@@ -17784,6 +17784,10 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     the kept check beside a flat run: the flat run's scripts gone). Its control: a second run started from the kept check must
     fail so (12 s with it; with the lock taken out the control fails, the second run going on). Built as recommended, not ruled
     by the user.
+    Since workdir-lock-1224 the lock is bin/lib/core/workdir-lock.bash's `wl_hold` (the same file and the same refusal, "W is in
+    use by PID P or its children"), which seventeen verbs share (the helper's comment names them; its judge,
+    bin/lib/core/workdir-lock-check, and its controls, test/gate/workdir-lock-test.bash); a child of the holder passes it, so the control starts
+    its second run with `env -u WL_HELD`, and `WD_LOCK_MUTANT=held` (the variable left set) must make the control fail.
   - The evaluator's planted faults (`wd_plants`), one a kept family's, each over the same script and each failing rows of its
     own family's seed (a plant whose rows are all another seed's says nothing of its family's code): mem 2's units with an
     `i32.add` made a `sub` (mem 2's memory checksum steps its address by an add); bulk 38's `memory.copy` with its destination
@@ -32467,8 +32471,10 @@ strongest order: a load has no release, a store no acquire. `ret` is a jump thro
 
 ### 44.3 The same form on amd64 and arm64
 
-`test/core/kernel/mach-meaning-forms.edn` holds these as small tables, checked by `asm-sample`, 30 runs with numbers worked out by hand among it. They
-are not A7's and A8's tables, but what those start from.
+`test/core/kernel/mach-meaning-forms.edn` holds these as small tables, checked by `asm-sample`, 36 runs with numbers worked out by hand among it. They
+are not A7's and A8's tables, but what those start from. Four of arm64's runs load and store across 2^63 (LDRXpost, STRHHpost, STPQpost):
+a byte's address wraps at 2^64 as the processor's does, and a byte the state has not is refused by name (`no byte at`); before, the sum of
+the address and the byte's place overflowed Java's long and the run threw (words-arm64's finding, mach-arm64-hw-1224).
 
 amd64's `add`, its four widths in one row. `EAX [RAX 0 32 :zero]`, `AX [RAX 0 16 :keep]`, `AH [RAX 8 8 :keep]` do the partial registers, so the row
 says nothing of them; the flags are cells, set like any other and dropped by the lowering where no one reads them:
@@ -33789,6 +33795,7 @@ neighbours that must stay as they are.
 | amd64, `67` on BT, BTS, BTR, BTC of a register in memory | the bit's place added after the cut | added before it; the segment's base after |
 | arm64 UQSUB, UQXTN of 16-bit elements | QC as it was | set when one saturates (§47.12) |
 | amd64, `66` beside REX.W on MOVHLPS, MOVLHPS, MOVNTI, LDMXCSR, STMXCSR, LFENCE, MFENCE, SFENCE | the prefix dropped | the modifier `:data16`, which no row has: refused by name. The processor: SIGILL |
+| arm64, a should-be field not as it should be: Rs or Rt2 of LDAR, LDXR, STLXRB (`c8cdb000`, `c8437cf5`, `081bb9eb`), Ra of SMULH (`9b476648`) | no instruction | the same, kept (main, 2026-12-24): LLVM's decoder takes no such word and a compiler writes none; the Arm ARM leaves it CONSTRAINED UNPREDICTABLE, and this processor runs it |
 | amd64, REX before REX2 | the REX dropped | no instruction (Intel's APX: #UD; this processor has no APX, llvm-mc takes it) |
 | an ELF32 object of the same machine (x32, ILP32, rv32), and SHT_REL | read as 64-bit, and with addends of 0 | refused by the linker and by the lifting; not `.llvm.call-graph-profile`'s SHT_REL, whose `R_*_NONE`s have no addend (clang's object with a profile) |
 | arm64 `MOVW_UABS_G0`, `G1`, `G2` | cut | held to 16, 32 and 48 bits, in ld.lld 23.1.5's words |
@@ -33807,6 +33814,35 @@ takes the two amd64 encodings above; the lifting's front (`arbace.kernel.asm.amd
 seed (3,000 of seed 1), each one instruction run by this processor between two signals and by its row from the same state, and a wrong meaning
 put in the table (AL's write clearing RAX), which it must find. What it sets aside it counts by name: no row, a trap by name, an address
 outside its pages, a jump into the string itself.
+
+arm64's twin is the same verb on an arm64 host, `test/core/diff/words-arm64.ae` alone (mach-arm64-hw-1224; no Python, no compiler): it
+writes its own static executable, a block a line, each block setting one state (X0-X30, SP, NZCV, FPSR with QC set half the time, FPCR's
+rounding mode, Q0-Q31 and 8 KiB of memory), then the line's own registers, running the line's word, or two, and writing the state out
+through TPIDR_EL0; a word that ends the program is the block after the last one written, and the program is run again past it. The table's
+side is each word decoded and its row run from the same state. A memory word's base is set inside the pages, sized by its offset and 16
+bytes aligned (and a register offset's index small); a line in ten is a pair, a word that sets NZCV (ADDS, SUBS, ADCS, ANDS, CCMP, FCMP, ...)
+then one that reads it (CSEL, CSINC, ADC, CCMP, FCSEL, ...). Its goal is the table's coverage: a batch draws main's saturating forms, MRS of
+FPSR, ADD and SUB of an immediate with every shift and every row's record first, then lines weighted toward the rows (75 in 100), pairs (10),
+any record (10) and any word (5); the rows not met (compared on both sides) are drawn again, two rounds, and what is left is printed by
+class. Two batches of 3,000 lines (seeds 1 and 2): 762 of the 762 records with a row met in each, 2,365 and 2,416 lines compared, no
+difference. What it sets aside it counts by name, as amd64's: no row, a branch (§47.2's), a system call, the thread register and the other
+system registers, a refusal or a trap by name, an address or a store outside the pages; and two of arm64's own:
+
+- **A failing store-exclusive at an address outside the pages** (main, 2026-12-24): with no reservation the store fails and writes
+  nothing, and the row says so (status 1); whether the address is still translated, and faults, is IMPLEMENTATION DEFINED, and this
+  processor faults (SIGSEGV). Counted by that name; the meaning is unchanged.
+- **FPCR's controls but its rounding mode**: a write of one is a trap by name where the processor goes on (crs23-fpcr-1223's choice, so
+  that no lowered program holds a value the rows do not read).
+
+The words LLVM's decoder calls no instruction and this processor runs (the table above) are listed, not failed. QC (§47.12): of the 14
+saturating forms only UQSUB and UQXTN of 16-bit elements have rows; every other NEON record of them, scalar and vector (121 to 123 drawn
+in a batch), is "no row". A known gap of the table, for its next author: SQADD, UQADD, SQSUB, SQXTN, SQXTUN, SQDMULH, SQRDMULH,
+SQSHL, UQSHL, SQSHLU, SQRSHRN and UQRSHRN have no row at all, and UQSUB and UQXTN none but of 16-bit elements (UQSUB's v8i8,
+v16i8, v2i32, v4i32, v2i64 and scalar v1i8-v1i64; UQXTN's v8i8, v16i8, v2i32, v4i32 and scalar v1i8-v1i32). UQSUB's and
+UQXTN's QC was compared from both values: set where a lane saturates, never cleared (1 before, 1
+after in every case). `bin/core-kernel asm-words check` is the fixed seed, 400 lines, no rounds, and two controls on them, run side by
+side, which must be found: QC cleared where no lane saturates (`saturated`'s `or` dropped) and ADD's immediate made a subtraction; 16 s.
+The harness found one fault of ours: a load or store within its width of 2^63 threw Java's overflow (§44.3's runs now hold it).
 
 ## 47. What arm64's instructions do (CRS23 A8)
 
@@ -35532,13 +35568,26 @@ bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `
 that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
 `int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
 literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's. Said accessible though not: an enumerator through a private base, a private
-`operator new`, a private destructor in a delete-expression, and a private member of a class with a friend function, asked for by a concept or a variable template.
+`decltype((f))` of a function f is a pointer's type, not a reference's.
 
-Silent in any program, for the next branch: an expansion inside another of the same pack, `il<(N + il<N...>::s)...>`, whose inner `N...` is taken
-for the one element; `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a partial
-specialization for `R(X...) noexcept`, taken for `int(int)` too; and a constrained member function beside an unconstrained one declared after it, which
-is then called.
+Silent in any program, for the next branch: `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a
+partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, or in a default
+argument, which does not judge who asks (the first two say yes to any private member, the last no to the class's own).
+
+**Members that differ in their requires-clauses alone** (cpp-diff-4-1224) are functions of their own: a call takes the more constrained
+([over.match.best.general]/2.6), its name the one clang 23 gives, and a definition outside the class is the member's whose clause it repeats; one whose
+clause is not satisfied defines nothing. Before, the two were one function, whose body was the last one's.
+
+**Who asks for an access** is known: a concept or a variable's initializer, a variable template's among them, is no class's friend and no member, whoever
+names it. A new- or delete-expression asked for in a requirement judges the functions it takes too. The text decides where g++ 15.2 answers otherwise;
+outside a requirement what g++ builds is built (the sample new-undeletable). g++ 15.2 says yes, and Arbace and clang++ 23 no, to:
+
+- `requires { new X; }` where X's operator delete is private or deleted ([expr.new]/24: access control for the deallocation function too);
+- `requires { new X[2]; }` where X's operator delete[] is private, or its destructor is private, protected or deleted (the same paragraph: the destructor is
+  potentially invoked);
+- `requires(X *p) { delete p; }` where X's destructor is virtual and its operator delete private ([class.free]: the access is checked statically);
+- `requires(void *p) { delete p; }` ([expr.delete]/1: a pointer to an object type);
+- a concept that names a private member, asked for first inside the member's class: a concept's answer is one ([temp.constr.atomic]/3).
 
 **One rule where g++ and clang++ differ.** `f({b})` with b an object of an aggregate B that has `operator int`, for `f(B)` beside
 `f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++

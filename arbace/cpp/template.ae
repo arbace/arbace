@@ -3135,11 +3135,28 @@
         (string? f) (map symbol (re-seq #"[A-Za-z_][A-Za-z_0-9]*" f))
         :else []))
 
+(defn- pattern-names
+  "The names of the pattern `f`, a form, that the ... after it may expand: not those of the expansions inside it ([temp.variadic]/5)."
+  [f]
+  (distinct (map #(if (namespace %) (first (str/split (namespace %) #"/")) (name %))
+                 (form-symbols (if (sema/checking?) f
+                                 ((fn w [f] (cond (and (sequential? f) (= 'pack-expand (first f))) nil
+                                                  (sequential? f) (doall (map w f))
+                                                  (string? f) (sema/outer-pattern f)
+                                                  :else f)) f))))))
+
 (defn- packs-named
-  "The packs among the entities the names `nms` denote in `scope`: [[name entity] ...]."
+  "The packs among the entities the names `nms` denote in `scope`: [[name entity] ...]. Inside an expansion a pack's name is bound to
+  one element (elementwise's scope), and an expansion there, `N...` of `(N + il<N...>::s)...`, is the whole pack's again
+  (cpp-diff-4-1224, the code generator)."
   [scope nms]
   (distinct (for [nm nms
-                  :let [e (first (sema/lookup scope nm))]
+                  :let [e (first (sema/lookup scope nm))
+                        e (if (or (nil? e) (#{:pack :varpack} (:e e)) (sema/checking?)) e
+                            (loop [s scope]
+                              (cond (nil? s) e
+                                    (.get ^java.util.HashMap (:names s) nm) (if (:elements s) (recur (:parent s)) (if (identical? s scope) e (first (sema/lookup s nm))))
+                                    :else (recur (:parent s)))))]
                   :when (#{:pack :varpack} (:e e))]
               [nm e])))
 
@@ -3155,7 +3172,7 @@
         (throw (ex-info "codegen: mismatched argument pack lengths while expanding a pattern" {:codegen/refused :pack :cx/sure-drop true}))
         (fail :pack "packs of different lengths in one expansion")))
     (for [i (range (or (first ns) 0))]
-      (let [s (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope))]
+      (let [s (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope) :elements true)]
         (doseq [[nm e] packs]
           (enter! s nm (if (= :varpack (:e e)) {:e :var :id (nth (:ids e) i) :pos -1} (arg-entity {:kind (:kind e)} (nth (:elems e) i)))))
         s))))
@@ -3164,8 +3181,7 @@
   "The :pack-expand hook: the types a pack expansion's pattern (Ts&... in a parameter list or argument list) stands
   for, one per element of its packs; in a template's signature, the pattern as {:k :pack-exp}."
   [scope X]
-  (let [names (distinct (map #(if (namespace %) (first (str/split (namespace %) #"/")) (name %)) (form-symbols X)))
-        packs (packs-named scope names)]
+  (let [packs (packs-named scope (pattern-names X))]
     (if (seq packs)
       (mapv #(sema/resolve-type-form % X) (elementwise scope packs))
       (let [t (sema/resolve-type-form scope X)]
@@ -3176,10 +3192,7 @@
   [ctx n]
   (let [pat (first (kids n))
         names (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (cond-> (or (node-text pat) "") (not (sema/checking?)) sema/outer-pattern)))
-        packs (packs-named (:scope ctx) names)
-        ;; (cpp-diff-3-1223: `ts...` inside another expansion of ts, `f(g(ts, ts...)...)`: the pack is a scope out of its element)
-        packs (loop [s (:parent (:scope ctx)) packs packs]
-                (if (or (seq packs) (nil? s) (sema/checking?)) packs (recur (:parent s) (packs-named s names))))]
+        packs (packs-named (:scope ctx) names)]
     (when (empty? packs) (fail :pack "a pack expansion without a pack"))
     (mapv #(sema/analyze (assoc ctx :scope %) pat) (elementwise (:scope ctx) packs))))
 
@@ -3209,8 +3222,7 @@
                               ;; (round 54: a pattern that is no name, GCC's `__integer_pack(num)...`, the slice's refusal, not a crash)
                               (let [pat (second f)
                                     epacks (when-not (or (symbol? pat) (string? pat))
-                                             (packs-named scope (distinct (map #(if (namespace %) (first (str/split (namespace %) #"/")) (name %))
-                                                                               (form-symbols pat)))))
+                                             (packs-named scope (pattern-names pat)))
                                     _ (when-not (or (symbol? pat) (string? pat) (seq epacks))
                                         (fail :template "a pack expansion of an expression that is not a parameter pack's name"))
                                     ;; (queue 518: a pattern that is an expression naming packs, `(Bools || true)...` of meta::and_c in
@@ -4484,6 +4496,18 @@
       (nil? q) true
       :else (and (subsumes? p q) (not (subsumes? q p))))))
 
+(declare constraint-scope)
+
+(defn member-more-constrained?
+  "cpp-diff-4-1224 (the code generator): of two member functions of one class template's specialization, whose class scope is `scope`,
+  the one with the trailing requires-clause `a` (nil: none) more constrained than the one with `b` ([temp.constr.order]/2), the
+  constraints compared as the class template writes them."
+  [scope a b]
+  (cond (nil? a) false
+        (nil? b) true
+        :else (when-let [cs (first (constraint-scope scope nil))]
+                (let [p (normal-form cs a nil 0) q (normal-form cs b nil 0)] (and (subsumes? p q) (not (subsumes? q p)))))))
+
 (def ^:dynamic *no-constraint-order*
   "cpp-decl2 (the checker): true while two member functions of different classes are compared, whose constraints
   [over.match.best.general]/2.6 (CWG 2789) does not compare."
@@ -4547,6 +4571,9 @@
                                                      (more-specialized-fn? (:tid ta) (:tid tb) n))
                                                    (and (:guide a) (:guide b) (not (more-specialized-fn? (:tid tb) (:tid ta) n)) (guide-better))))
       (and ta (not tb)) false
+      ;; (cpp-diff-4-1224: two members of one class whose constraints waited for the class to be complete, declare-fn!'s :trailing-defer)
+      (and (not (sema/checking?)) (:cls a) (= (:cls a) (:cls b)) (not= (:trc a) (:trc b)) (= (map abi/unq (:ps (:ty a))) (map abi/unq (:ps (:ty b)))))
+      (boolean (member-more-constrained? (:scope a) (:trailingRequiresClause (:node a)) (:trailingRequiresClause (:node b))))
       ;; (cpp-concepts-table-1223: [over.match.best.general]/2.6, two non-template functions with the same parameter types,
       ;; the one with a trailing requires-clause (satisfied, since declared) more constrained than the one without
       ;; ([temp.constr.order]/3): iota_view's iterator's `_Iterator operator++(int) requires incrementable<_Winc>` over its
@@ -6057,17 +6084,33 @@
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
                 cq (boolean (re-find #"\)\s*const(\s|$|&)" qt))
-                fid (some (fn [id] (let [f (sema/fnd id)]
-                                     (when (and (= k (:kind f)) (or (#{:ctor :dtor} k) (= (:name f) (:name n))) (= cq (boolean (:cq f))) (sema/same-vq? f {:vq (sema/method-volatile? qt)})
-                                                (= (mapv abi/unq (:ps (:ty f))) (mapv abi/unq (:ps ty))))
-                                       id)))
-                          (:methods c))
+                fids (keep (fn [id] (let [f (sema/fnd id)]
+                                      (when (and (= k (:kind f)) (or (#{:ctor :dtor} k) (= (:name f) (:name n))) (= cq (boolean (:cq f))) (sema/same-vq? f {:vq (sema/method-volatile? qt)})
+                                                 (= (mapv abi/unq (:ps (:ty f))) (mapv abi/unq (:ps ty))))
+                                        id)))
+                           (concat (:methods c) (when-not (sema/checking?) (sema/member-less-ids c))))
+                ;; (cpp-diff-4-1224, the code generator: [temp.mem.func]/1 with [temp.over.link], of several members that differ in their
+                ;; trailing requires-clauses the one with the definition's, its header's names read as the template's; one not
+                ;; declared, its clause not satisfied, is defined nowhere: the unconstrained one had been given its body)
+                trc (when-not (sema/checking?)
+                      (when-let [x (:trailingRequiresClause n)]
+                        (let [as (zipmap (:pnames o) (map :name params))]
+                          (str/replace (sema/trc-text x) #"(?<![\w:.])[A-Za-z_]\w*" #(or (get as %) %)))))
+                gone? (boolean (and trc (not-any? #(= trc (:trc (sema/fnd %))) fids)
+                                    (or (contains? (:dropped-trc c) [(:name n) trc])
+                                        ;; (written otherwise than in the class, `requires n::C<T>` of `requires C<T>`: not satisfied either)
+                                        (and (some #(= (:name n) (first %)) (:dropped-trc c))
+                                             (try (binding [sema/*cutoff* Long/MAX_VALUE] (not (sema/constraint-satisfied? s (:trailingRequiresClause n))))
+                                                  (catch arbace.lang.ExceptionInfo _ false))))))
+                fid (when-not gone?
+                      (if (sema/checking?) (first fids)
+                        (or (some #(when (= trc (:trc (sema/fnd %))) %) fids) (some #(when (= (nil? trc) (nil? (:trc (sema/fnd %)))) %) fids) (first fids))))
                 pn (filter #(= "ParmVarDecl" (:kind %)) (kids n))]
             ;; (cpp-s15: none in an instance whose definition did not finish -- a header's, dropped for a retry while a class it
             ;; names was incomplete: <bits/basic_ios.h>'s basic_ios<char> under `extern template class basic_ios<char>;` before
             ;; <ostream> defines basic_ostream, its `basic_ostream<_CharT, _Traits>* _M_tie` -- is no refusal: its out-of-line
             ;; members are attached when its definition finishes (class-completed!, :ool-pending))
-            (when-not fid
+            (when-not (or fid gone?)
               (if (not (:finished c))
                 (abi/update-cls! icid assoc :ool-pending tid)
                 (fail :template "no member " (:name n) " of " (:name t) " to define")))
@@ -6198,6 +6241,8 @@
                            ;; sema's *cx-constraint-explain*)
                            ex (when (sema/checking?) (atom []))
                            r (binding [sema/*constraint-doubt* d sema/*cx-constraint-explain* ex
+                                       ;; (cpp-diff-4-1224, the code generator: a concept is no class's friend, whoever names it: its answer is one)
+                                       sema/*asker* nil sema/*asker-fn* (when-not (sema/checking?) {})
                                        *cx-concepts-entered* (if (sema/checking?) (conj *cx-concepts-entered* k) *cx-concepts-entered*)
                                        sema/*cx-concept-cutoff* (:cx-cutoff c)]
                                ;; (queue 588, 584-1 (a), the checker: a main file's concept's constraint-expression is a
@@ -6536,6 +6581,7 @@
             _ (when-let [rc (:constraint t)]
                 ;; (n-cpp-concepts, the checker: a member template's, `this` its class's, sema's *constraint-this*)
                 (when-not (binding [sema/*constraint-doubt* d sema/*no-user* false sema/*cx-constraint-explain* (when (sema/checking?) ex)
+                                    sema/*asker-fn* (when-not (sema/checking?) {:name (:name t)})
                                     sema/*constraint-insts* (if (sema/checking?) (conj sema/*constraint-insts* [tid args]) sema/*constraint-insts*)
                                     sema/*constraint-this* (or sema/*constraint-this*
                                                                (when-let [c (and (sema/checking?) (:cls (:scope t)))] (abi/ptr {:k :class :id c})))]
@@ -7153,7 +7199,8 @@
                                  [(:pattern t) (:params t) args])]
     (or (get-in @*tmpls* [(:id t) :insts args])
         (let [ps (bind-scope (:scope t) params bound nil)
-              vid (binding [sema/*cutoff* Long/MAX_VALUE] (#'sema/declare-var! ps pattern :global))]
+              vid (binding [sema/*cutoff* Long/MAX_VALUE sema/*asker* nil sema/*asker-fn* (when-not (sema/checking?) {})] ; (nor is a variable)
+                    (#'sema/declare-var! ps pattern :global))]
           (.remove ^java.util.HashMap (:names ps) (:name pattern))
           ;; (cpp-sema-tmpl, the checker: [dcl.type.auto.deduct]/2 with [temp.inst]/7, a variable template's constrained
           ;; placeholder deduced for the specialization from its initializer, its constraint checked: GCC's "placeholder
