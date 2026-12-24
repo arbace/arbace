@@ -1,0 +1,4 @@
+// a32a's review of cpp-friends-1224 at 206aeb9495, its c/y2 (cpp-friends-review-1224.md); at C++23 clang 1 1 ; gxx REFUSED: error: explicit specialization in non-namespace scope 'struct A';  the .out by the text ([temp.friend]: M<int>::k alone is the friend), g++ refusing the explicit specialization in class scope; built as recommended, not ruled by the user
+extern "C" int printf(const char *, ...);
+template<class... X> void out(X... x) { ((void)printf("%d ", (int)x), ...); printf("\n"); }
+template<class T> struct M { template<class U> static bool ok(U t); static bool k(T); }; struct A { private: int p = 1; template<> template<class U> friend bool M<int>::ok(U); friend bool M<int>::k(int); }; template<class T> template<class U> bool M<T>::ok(U t) { return requires { t.p; }; } template<class T> bool M<T>::k(T) { return requires(A a) { a.p; }; } int main() { out(M<int>::k(1), M<char>::k('c')); }

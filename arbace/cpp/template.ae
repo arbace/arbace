@@ -183,7 +183,6 @@
                     (or (cx-ctad-placeholder scope (:qt p)) (throw e)))))))
 
 (declare extern-member! arg-entity cx-first-decl-node)
-(declare ^:dynamic *unstable*)
 
 (defn- bind-scope
   "A scope of the parameters `params` bound to `args` (a type each, or {:val n}) over `parent`; with `sym-tid` (and no
@@ -788,7 +787,7 @@
    "__is_base_of" (fn [_ [b d]] (let [b (abi/unq b) d (abi/unq d)]
                                   ;; (cpp-s8: a class whose definition is under way has not all its bases yet: the answer
                                   ;; may change, so a concept's satisfaction that asked it is not kept, *unstable*)
-                                  (when (and (abi/class? d) (not (:finished (abi/cls (:id d))))) (some-> *unstable* (reset! true)))
+                                  (when (and (abi/class? d) (not (:finished (abi/cls (:id d))))) (some-> abi/*unstable* (reset! true)))
                                   (and (abi/class? b) (abi/class? d) (or (= b d) (boolean (abi/derived-from? (:id d) (:id b)))))))
    "__is_convertible" (fn [scope [f t]] (trait-convertible? scope f t))
    "__is_convertible_to" (fn [scope [f t]] (trait-convertible? scope f t))
@@ -1410,14 +1409,14 @@
                                    ;; (cpp-sema-rest (2), the checker: [expr.sizeof]/1, no incomplete type, as const-form's)
                                    (when-let [c (and (sema/checking?) (not (dependent? ty)) ((resolve 'arbace.cpp.sema/cx-incomplete-cls) ty))]
                                      (throw (ex-info (str "codegen: invalid application of sizeof to incomplete type '" (:name c) "'") {:codegen/refused :incomplete})))
-                                   (if (dependent? ty) {:k :texpr :o "sizeof" :type ty} (abi/size-of ty)))
+                                   (if (dependent? ty) {:k :texpr :o "sizeof" :type ty} (abi/size-of (sema/sized ty "sizeof"))))
                   ;; (queue 380, W3d: alignof(T), C's _Alignof(T) and GNU's __alignof(T) of a type, as the analysis's
                   ;; UnaryExprOrTypeTraitExpr: ios_failure.cc's `typedef char A[1 / (__alignof(ios::failure) <=
                   ;; __alignof(runtime_error))]`; GNU's preferred alignment the ABI's on x86-64 for these)
                   (and (#{"alignof" "_Alignof" "__alignof" "__alignof__"} t) (= "(" (peek)))
                   (let [_ (next!)
                         ty (abi/non-ref (sema/resolve-type scope (str/trim (run "(" ")"))))]
-                    (if (dependent? ty) (fail :template "a dependent alignof in a constant") (abi/align-of ty)))
+                    (if (dependent? ty) (fail :template "a dependent alignof in a constant") (abi/align-of (sema/sized ty "alignof"))))
                   ;; (queue 484, the checker: GNU's older traits the slice does not evaluate, __has_nothrow_assign(T) and the
                   ;; rest of cx-trait-kinds, their preconditions judged before the refusal)
                   (and (= k :id) (= "(" (peek)) (not (contains? value-traits t)) (cx-trait-kinds t) (sema/checking?))
@@ -1784,7 +1783,7 @@
       ;; representations2.C's `int u[sizeof (S)];`)
       (when-let [c (and (sema/checking?) (not (dependent? ty)) ((resolve 'arbace.cpp.sema/cx-incomplete-cls) ty))]
         (throw (ex-info (str "codegen: invalid application of sizeof to incomplete type '" (:name c) "'") {:codegen/refused :incomplete})))
-      (if (dependent? ty) {:k :texpr :o "sizeof" :type ty} (abi/size-of ty)))
+      (if (dependent? ty) {:k :texpr :o "sizeof" :type ty} (abi/size-of (sema/sized ty "sizeof"))))
     ;; a functional cast T(e) of a constant (G4: the headers' bool(_Bn::value))
     (and (seq? f) (= 'fn (first f)) (vector? (second f)) (= 1 (count (second f))))
     (let [v (const-form scope (first (second f)))
@@ -3065,7 +3064,7 @@
                     ;; in the checker, which leaves a static_assert that rests on it unjudged, and named)
                     (let [failed (when-not (some dependent? args) (atom false))
                           ty (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))
-                                       sema/*asker-fn* (when-not (sema/checking?) (if (= :fn (:tk t)) {:name (:name t)} {}))
+                                       sema/*asker-fn* (when-not (sema/checking?) (if (= :fn (:tk t)) {:name (:name t) :tid (:id t)} {}))
                                        sema/*decltype-failed* (or failed sema/*decltype-failed*)]
                                (sema/resolve-type s d))
                           left? (and failed (not @failed) (decltype-failed? ty))]
@@ -3328,7 +3327,6 @@
 
 (declare deduce-by-type-match)
 (def ^:dynamic *satisfaction* nil)
-(def ^:dynamic *unstable* nil) ; cpp-s8: an atom set when a satisfaction asked about a class still being defined (not memoized)
 ;; queue 584 (the checker): the concepts' satisfactions under way, [tid canonical-args] each (concept-satisfied?'s key)
 (def ^:dynamic *cx-concepts-entered* #{})
 
@@ -3811,12 +3809,49 @@
           ;; instantiation whose definition comes before it, std::__distance's `__last - __first` of two __normal_iterators,
           ;; whose operator- <bits/stl_iterator.h> declares after <bits/stl_iterator_base_funcs.h>, had dropped out with "not a
           ;; template: __normal_iterator" under the caller's cutoff: cow-stdexcept.cc)
-          (let [s (try (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))]
+          ;; (cpp-headers-5-1224: with the template's own parameters nothing is substituted yet, so a decltype that does not analyze is
+          ;; dependent, no failure of whoever asks first: a constraint's atom, `{ s - i } -> same_as<D>`, had been false for the
+          ;; first iterator asked, by std::move_iterator's operator- beside its own, and stayed so: string::iterator no
+          ;; contiguous_iterator, since a22d5a5575)
+          (let [s (try (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0))) sema/*decltype-failed* nil sema/*dt-own* nil]
                          (sema/resolve-type (sema/fn-type-scope (sym-scope t) (:pattern t)) (get-in (:pattern t) [:type :qualType])))
                        (finally (upd-tmpl! (:id t) dissoc :sig-pending)))
                 s (dissoc s :cq)]
             (upd-tmpl! (:id t) assoc :sig s)
             s))))
+
+(defn- sig-by-position
+  "cpp-friends-1224: a function type with each template parameter of its own known by its position alone ({:k :tparam :i}, its :tid
+  and :name dropped) and its top-level :cq dropped, so that two declarations of one template compare equal ([temp.over.link]/7)."
+  [ty]
+  (when (map? ty)
+    ((fn w [x] (cond (and (map? x) (= :tparam (:k x))) (select-keys x [:k :i :pack])
+                     ;; (a non-type or template template parameter named in the type, `int (&)[N]`, `W<T>`: by its position too)
+                     (and (map? x) (contains? x :tid) (contains? x :i)) (into {} (map (fn [[k v]] [k (w v)])) (dissoc x :tid :name))
+                     (and (map? x) (map? (:ttp x))) (into {} (map (fn [[k v]] [k (w v)])) (dissoc x :name))
+                     ;; (a32a's second reading: a decltype of the function's parameters, `decltype(t.x)` and `decltype(u.x)`, by :dt, whose
+                     ;; parameters are by position, not by :names, its text)
+                     (and (map? x) (= :tdep (:k x)) (some? (:dt x))) (into {} (map (fn [[k v]] [k (w v)])) (dissoc x :names))
+                     (map? x) (into {} (map (fn [[k v]] [k (w v)])) x)
+                     (vector? x) (mapv w x)
+                     (seq? x) (doall (map w x))
+                     :else x))
+     (dissoc ty :cq))))
+
+(defn friend-tmpl-type
+  "cpp-friends-1224: the function type a friend template declaration `fd` (a FunctionTemplateDecl node) of the class whose scope is
+  `cs` declares, resolved there with its own parameters standing for themselves -- a class template's specialization's arguments
+  in cs --, by position (sig-by-position); nil when it does not resolve."
+  [cs fd]
+  (try (let [ps (tparams fd)
+             ff (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner fd)))
+             s (bind-scope cs ps nil ::friend)]
+         (when (and ff (string? (get-in ff [:type :qualType])))
+           (sig-by-position (sema/resolve-type (sema/fn-type-scope s ff) (get-in ff [:type :qualType])))))
+       (catch arbace.lang.ExceptionInfo _ nil)))
+
+(defn tmpl-sig-by-position "cpp-friends-1224: sym-sig of the template `t` by position (sig-by-position), nil when it does not resolve." [t]
+  (try (sig-by-position (sym-sig t)) (catch arbace.lang.ExceptionInfo _ nil)))
 
 (defn- finish-deduction
   "The bindings as the template's argument list: the deduced bound of an array ({:bound}) typed by its parameter,
@@ -4819,17 +4854,11 @@
                      ;; associated constraints, [temp.constr.decl]/3.1; cpp-s5: <format>'s formatter<__formattable_float _Tp,
                      ;; __char _CharT> matched formatter<int, char> beside the integers' one)
                      (or (not-any? :tc (:params pt))
-                         (let [k [:partial-tc (:id pt) (canonical ded)] m *satisfaction* v (if m (get @m k ::none) ::none)]
-                           (if (= ::none v)
-                             (let [r (boolean (type-constraints-satisfied? pt ded (bind-scope (:scope pt) (:params pt) ded nil)))]
-                               (when m (swap! m assoc k r)) r)
-                             v)))
+                         (sema/remembered *satisfaction* [:partial-tc (:id pt) (canonical ded)] ded
+                           (fn [] (boolean (type-constraints-satisfied? pt ded (bind-scope (:scope pt) (:params pt) ded nil))))))
                      (or (nil? (:constraint pt))
-                         (let [k [:partial (:id pt) (canonical ded)] m *satisfaction* v (if m (get @m k ::none) ::none)]
-                           (if (= ::none v)
-                             (let [r (sema/constraint-satisfied? (bind-scope (:scope pt) (:params pt) ded nil) (:constraint pt))]
-                               (when m (swap! m assoc k r)) r)
-                             v)))
+                         (sema/remembered *satisfaction* [:partial (:id pt) (canonical ded)] ded
+                           (fn [] (sema/constraint-satisfied? (bind-scope (:scope pt) (:params pt) ded nil) (:constraint pt)))))
                      ;; the partial specialization's arguments substituted ([temp.spec.partial.match]/2: a failure is no
                      ;; match, SFINAE: __void_t<typename _Alloc::value_type, decltype(...)>; G4) equal to the arguments
                      (or (nil? (:forms pt))
@@ -6370,21 +6399,11 @@
                                                              (:cx-cutoff c) (assoc :cx-cutoff (long (:cx-cutoff c))))
                                                            (:expr c)))]
                        [r @d (some-> ex deref seq vec)]))
-        [r d ex] (if-let [m *satisfaction*]
-                (let [v (get @m k ::none)]
-                  (if (= ::none v)
-                    (let [u (atom false)
-                          x (binding [*unstable* u] (eval1))
+        [r d ex] (sema/remembered *satisfaction* k args eval1)]
                           ;; (cpp-s11: a satisfaction for a class argument not yet finished is not kept either: its
                           ;; members may be missing yet, [temp.constr.atomic]/3's point of the check moves with them --
                           ;; view_interface<subrange<...>>'s members' requires-clauses asked forward_range<subrange<...>>
-                          ;; while subrange's base was instantiated, before its begin(), and every later ask read false)
-                          _ (when (some #(and (map? %) (= :class (:k %)) (not (:finished (abi/cls (:id %))))) (tree-seq coll? seq args))
-                              (reset! u true))]
-                      (if @u (some-> *unstable* (reset! true)) (swap! m assoc k x))
-                      x)
-                    v))
-                (eval1))]
+                          ;; while subrange's base was instantiated, before its begin(), and every later ask read false: sema's remembered)
     (when (System/getenv "CPP_CONCEPT_TRACE") (binding [*out* *err*] (println "concept" (:name c) (pr-str (canonical args)) "=>" r (if d "(doubt)" "") (pr-str (keep #(when (and (map? %) (= :class (:k %))) [(:id %) (select-keys (abi/cls (:id %)) [:defining :finished :complete])]) (tree-seq coll? seq args))))))
     (when d (sema/doubt!))
     (when-let [xs (when (and (seq ex) (not r)) sema/*cx-constraint-explain*)] (swap! xs into ex))
@@ -6704,7 +6723,7 @@
             _ (when-let [rc (:constraint t)]
                 ;; (n-cpp-concepts, the checker: a member template's, `this` its class's, sema's *constraint-this*)
                 (when-not (binding [sema/*constraint-doubt* d sema/*no-user* false sema/*cx-constraint-explain* (when (sema/checking?) ex)
-                                    sema/*asker-fn* (when-not (sema/checking?) {:name (:name t)})
+                                    sema/*asker-fn* (when-not (sema/checking?) {:name (:name t) :tid (:id t)})
                                     sema/*constraint-insts* (if (sema/checking?) (conj sema/*constraint-insts* [tid args]) sema/*constraint-insts*)
                                     sema/*constraint-this* (or sema/*constraint-this*
                                                                (when-let [c (and (sema/checking?) (:cls (:scope t)))] (abi/ptr {:k :class :id c})))]
@@ -6769,7 +6788,7 @@
                           ;; (cpp-sema-inst: the template's own parameters' names, decltype-of's hard errors)
                           sema/*cx-subst-own* (when (sema/checking?) (set (keep :name (:params t))))
                           sema/*cx-static-subst* (and (sema/checking?) (:cls (:scope t)) (map? (:pattern t)) (= "static" (:storageClass (:pattern t))))
-                          sema/*asker-fn* (when-not (or (sema/checking?) (dependent? args)) {:name (:name t)})
+                          sema/*asker-fn* (when-not (or (sema/checking?) (dependent? args)) {:name (:name t) :tid (:id t)})
                           sema/*decltype-failed* (or sig-failed sema/*decltype-failed*)]
                   (#'sema/declare-fn! ps (:pattern t)))
             _ (when-not fid (unsat "constraints"))
@@ -8836,6 +8855,23 @@
                                   (or (nil? dlk) (nil? ol) (every? (fn [[nm fs]] (or (not (contains? ol nm)) (= fs (get ol nm)))) dlk))))
                        (:id %))
                     named))
+          ;; (cpp-friends-1224, the code generator: [dcl.fct.default]/4, default arguments are added in a later declaration of a
+          ;; function that is no template alone: a namespace's function template already declared -- before, or by a friend
+          ;; declaration of a class, sema's :friend-fn-ids -- whose redeclaration gives a parameter a default argument is ill-formed,
+          ;; as g++ and clang++ say; it had been taken, the default argument the friend's)
+          _ (when (and (not (sema/checking?)) (not (sema/header-node? n)) (= :ns (:kind scope)) (not ctor?) (not conv?))
+              (let [dflt (fn [p] (vec (for [pv (kids p) :when (= "ParmVarDecl" (:kind pv))]
+                                        (boolean (first (remove #(str/ends-with? (str (:kind %)) "Attr") (kids pv)))))))
+                    mine (dflt pattern)
+                    added? (fn [theirs] (some true? (map #(and %1 (not %2)) mine (concat theirs (repeat false)))))
+                    sig (#'sema/friend-sig (mapv :name (tparams n)) qt)
+                    by-friend (and (some true? mine)
+                                   (some (fn [c] (some #(and (map? %) (= :tmpl (:k %)) (nil? (:def %)) (= (:ns %) (vec (:path scope))) (= (:sig %) sig))
+                                                       (get (:friend-fn-ids c) (:name n))))
+                                         (vals @abi/*classes*)))
+                    by-old (when-let [o (some-> old tmpl :pattern)] (and (not (identical? o pattern)) (added? (dflt o))))]
+                (when (or by-friend by-old)
+                  (fail :redecl "a default argument added to the function template '" (:name n) "' already declared ([dcl.fct.default]/4)"))))
           lam-sig? (or lam-sig? (and dlk (some #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                                      (:cx-dlookups (tmpl (:id %))) (not= (:id %) old))
                                                named)))
@@ -10064,7 +10100,8 @@
             reg! (fn [g] (let [gid (next-id)
                                g (assoc g :id gid :tk :guide :name gname :insts {} :ctid tid)
                                sig (try (let [s (guide-scope (:scope g) (:params g) nil gid (:pattern-of g))]
-                                          (binding [sema/*cutoff* Long/MAX_VALUE] (dissoc ((:mk g) s) :cq)))
+                                          ;; (cpp-atom-memo-1224: kept as sym-sig's is, no failure of the first asker's)
+                                          (binding [sema/*cutoff* Long/MAX_VALUE sema/*decltype-failed* nil sema/*dt-own* nil] (dissoc ((:mk g) s) :cq)))
                                         (catch arbace.lang.ExceptionInfo e
                                           (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "guide" gname (:kind g) "not built:" (.getMessage e) (pr-str (:params g)))))
                                           nil))
@@ -10773,7 +10810,8 @@
     (when (seq tids)
       (let [k [cid A (count tids)]
             m *conv-specs*]
-        (or (when m (get @m k))
+        (sema/remembered m k [{:k :class :id cid} A]
+          (fn []
             (let [r (vec (for [tid tids
                                ;; (cpp-sema-inst (6): the analysis' position kept, the specialization's declaration not the place of the
                                ;; conversion's own error -- a copy-initialization's "no viable function" had been reported at the
@@ -10791,8 +10829,7 @@
                   over (into {} (for [f r] [f (filter #(and (not= f %) (more-specialized-conv? % f)) r)]))
                   r (vec (remove (fn [f] (some #(or (not (:explicit (sema/fnd %))) (:explicit (sema/fnd f))) (over f)))
                                  (sort-by #(count (over %)) r)))]
-              (when m (swap! m assoc k r))
-              r))))))
+              r)))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The hooks
@@ -10968,5 +11005,6 @@
          :instantiate-class (fn [tid args] (instantiate-class tid args))
          ;; (a transform trait's name, not a function type returning a type named __x: __c_locale ())
          :is-trait (fn [nm] (contains? type-traits nm))
-         :wrap (fn [f] (binding [*tmpls* (atom {}) *cx-defcheck-done* (atom false) *conv-specs* (atom {}) *scanned* (atom #{}) *satisfaction* (atom {}) *provisional* (atom {:waits {} :remake {}})] (f)))
+         :wrap (fn [f] (binding [*tmpls* (atom {}) *cx-defcheck-done* (atom false) *conv-specs* (sema/memo-table) *scanned* (atom #{}) *satisfaction* (sema/memo-table) *provisional* (atom {:waits {} :remake {}})] (f)))
+         :state (fn [] {#'*tmpls* *tmpls* #'*cx-defcheck-done* *cx-defcheck-done* #'*conv-specs* *conv-specs* #'*scanned* *scanned* #'*satisfaction* *satisfaction* #'*provisional* *provisional*})
          :class-completed (fn [id] (class-completed! id))})

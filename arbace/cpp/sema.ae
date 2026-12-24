@@ -25,7 +25,8 @@
 ;; declaration node, nil when not one), :template-id (a type form (<> name args...)), :const-bound (an array bound
 ;; that is not a literal), :call-candidates (the specializations a call's function templates deduce), :tiebreak
 ;; ([over.match.best]/2.2-2.5: a non-template over a template, the more specialized template), :pending (the lazily
-;; instantiated definitions a round of analysis made used), :wrap (the analysis run inside the templates' state).
+;; instantiated definitions a round of analysis made used), :wrap (the analysis run inside the templates' state), :state (that state,
+;; {var value}, analysis-state's).
 (def hooks (atom {}))
 (declare cx-sure-incomplete-check!)
 
@@ -153,7 +154,7 @@
   [cid acc]
   (let [c (abi/cls cid)]
     (if (string? *cx-subst*)
-      (boolean (or (:friend-classes c) (seq (:friend-class-names c)) (contains? (:friend-fns c) *cx-subst*)
+      (boolean (or (:friend-classes c) (seq (:friend-class-names c)) (contains? (:friend-fn-ids c) *cx-subst*)
                    (and (= :protected acc) (some (fn [d] (and (:has-friends d) (abi/derived-from? (:id d) cid))) (vals @abi/*classes*)))))
       (cx-type-friend? cid acc))))
 (defn cx-subst-fail!
@@ -1544,21 +1545,6 @@
 (def ^:dynamic *cx-local-decl* false)
 
 (declare asked-type-access! asked-base! asked-bases! cx-access! judging?)
-
-(defn- gen-friend!
-  "cpp-diff-3-1223, the code generator: the friend declaration `k` of class `id` by the name it befriends, as the checker records them
-  below (:friend-fns, :friend-class-names; \"\" one it cannot tell), for cx-friend-of?."
-  [id k]
-  (let [fd (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "FunctionTemplateDecl"} (:kind %)) (:inner k)))
-        ct (some #(when (= "ClassTemplateDecl" (:kind %)) %) (:inner k))
-        nm (or (:name ct) (some-> (get-in k [:type :qualType])
-                                  (as-> q (loop [q q] (let [r (str/replace q #"<[^<>]*>" "")] (if (= r q) q (recur r)))))
-                                  (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim)
-               "")]
-    (abi/update-cls! id #(cond-> (assoc % :has-friends true)
-                           fd (assoc :friend-fn-any true)
-                           (and fd (seq (str (:name fd)))) (update :friend-fns (fnil conj #{}) (:name fd))
-                           (nil? fd) (-> (assoc :friend-classes true) (update :friend-class-names (fnil conj #{}) nm))))))
 
 (def ^:dynamic *nttp-type* "cpp-diff-3-1223: true while a non-type template parameter's type is resolved (template.ae's param-type)." nil)
 
@@ -5200,7 +5186,7 @@
                             (if (and (map? end) (:offset end)) (assoc n :range {:begin end}) n)))))))
     t))
 
-(declare cx-friend-member-access! cx-friend-class-ns! cx-tparam-access! cx-elab-decl-scope cx-friend-fn-ident!)
+(declare cx-friend-member-access! cx-friend-class-ns! cx-tparam-access! cx-elab-decl-scope cx-friend-fn-ident! cx-dependent-type? cx-friend-class-of)
 (declare cx-tinst-member-type-access! cx-alias-member-access! cx-base-type-access! cx-member-tparam-access! cx-inst-tparam-defaults!) ; queue 506
 
 (def ^:dynamic *class-ids* nil) ; cpp-tzdb: an atom {[class-id name] id}: the nested classes a remade instance reuses
@@ -5727,11 +5713,12 @@
                               (doseq [[mn es] (.entrySet ^java.util.HashMap (:names (:scope (abi/cls-of ft))))
                                       e es :when (#{:field :indirect} (:e e))]
                                 (enter! cs mn {:e :indirect :chain (into [[id i]] (if (= :field (:e e)) [[(:cls e) (:i e)]] (:chain e))) :pos -1})))))))
-            (do (when (and (not (checking?)) (= "FriendDecl" (:kind k))) (gen-friend! id k))
-                (when (and (checking?) (= "FriendDecl" (:kind k)))
+            (do (when (= "FriendDecl" (:kind k))
                   ;; (CP313 (a): the friends each class declares, clang's EffectiveContext's matching by them: a function's
                   ;; or a function template's name, else a class, else unknown)
-                  (let [fd (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "FunctionTemplateDecl"} (:kind %)) (:inner k)))
+                  ;; (cpp-friends-1224: one recorder for the checker and the code generator, whose own had kept the friends'
+                  ;; names alone, so that `n::is` counted as the befriended `::is`: each friend's identity, befriends?)
+                  (let [fd (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl" "FunctionTemplateDecl"} (:kind %)) (:inner k)))
                         ;; (cpp-sema-tmpl: a friend class template whose template-head is not the class template's of its name, the
                         ;; parameters' kinds or count another, declares no friend of it (its error at the friend, [temp.over.link]/6):
                         ;; template/friend31.C's `template<int i> friend class F;` of `template <typename T, typename U> struct F`, W's
@@ -5770,7 +5757,8 @@
                     (abi/update-cls! id #(cond-> (assoc % :has-friends true)
                                            ;; (cpp-singles: a friend function of any name, which ADL may find, sure-assoc-nss)
                                            fd (assoc :friend-fn-any true)
-                                           (and fd (string? (:name fd)) (seq (:name fd)) (not bad-qfriend)) (update :friend-fns (fnil conj #{}) (:name fd))
+                                           ;; (a qualified friend that matches no declaration names nothing: its identity not recorded)
+                                           bad-qfriend (assoc :cx-bad-qfriend fd)
                                            (and (nil? fd) (or (get-in k [:type :qualType]) (some (fn [x] (= "ClassTemplateDecl" (:kind x))) (:inner k))))
                                            (assoc :friend-classes true)
                                            ;; (the rest of CP313 (a): a friend class's name, its last component, matched by name)
@@ -5780,7 +5768,7 @@
                                                        ;; (cpp-sema-misc, the checker: the template-ids' argument lists taken out balanced, so
                                                        ;; `A<Q>::B` names B, not A: template/memfriend17.C)
                                                        (some-> (get-in k [:type :qualType])
-                                                               (as-> q (if (checking?) (loop [q q] (let [r (str/replace q #"<[^<>]*>" "")] (if (= r q) q (recur r)))) (str/replace q #"<.*$" "")))
+                                                               (as-> q (loop [q q] (let [r (str/replace q #"<[^<>]*>" "")] (if (= r q) q (recur r)))))
                                                                (str/replace #"^\s*(?:class|struct|union)\s+" "")
                                                                (str/split #"::") last str/trim)
                                                        ""))
@@ -5789,18 +5777,30 @@
                     ;; (cpp-sema-tmpl: a friend class template's own template parameters, its non-type parameters' types the
                     ;; instance substitutes, as a member template's: cpp0x/pr81246.C's `template < T > friend class B;` in A<float>
                     ;; before C++20, template.ae's cx-structural-params!)
-                    (when (and (:targs (abi/cls id)) (not (header-node? k)))
+                    (when (and (checking?) (:targs (abi/cls id)) (not (header-node? k)))
                       (when-let [f (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'cx-structural-params!))]
                         (doseq [ct (:inner k) :when (and (map? ct) (= "ClassTemplateDecl" (:kind ct)))] (f cs ct))))
+                    ;; (cpp-friends-1224: [temp.friend]/1, a friend specialization of a class template, `friend struct D<int>;` in a
+                    ;; class that is no specialization, befriends that one alone, not D<char>: its class recorded, befriends?'s match)
+                    (when (and (nil? fd) (not (header-node? k)) (empty? (:targs (abi/cls id))) (not (:tmpl (abi/cls id))))
+                      (when-let [qt (get-in k [:type :qualType])]
+                        (when (re-find #"^\s*(?:(?:class|struct|union)\s+)?[A-Za-z_]\w*\s*<.*>\s*$" (str qt))
+                          (let [nm (str/trim (str/replace (str/replace (str qt) #"<.*$" "") #"^\s*(?:class|struct|union)\s+" ""))
+                                t (try (resolve-type cs (str/replace (str qt) #"^\s*(?:class|struct|union)\s+" "")) (catch arbace.lang.ExceptionInfo _ nil))
+                                u (when (map? t) (abi/unq t))]
+                            (abi/update-cls! id (fn [c] (if (and u (abi/class? u) (not (cx-dependent-type? u)) (= nm (:name (abi/cls (:id u)))))
+                                                          (update-in c [:cx-fcls-ids nm] (fnil conj #{}) (:id u))
+                                                          (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
                     ;; (cpp-sema-misc: [class.friend]/2, a friend class named by a qualified name of a class template's
                     ;; specialization, `friend class A<Q>::B;` in an instance F1<int*>, befriends that class alone: its class
-                    ;; recorded by name, cx-friend-of?'s match; template/memfriend17.C's A<int>::B no friend of F1<int*>)
+                    ;; recorded by name, befriends?'s match; template/memfriend17.C's A<int>::B no friend of F1<int*>)
                     (when (and (nil? fd) (not (header-node? k)) (seq (:targs (abi/cls id))))
                       (when-let [qt (get-in k [:type :qualType])]
                         (if-not (re-find #"<[^<>]*>\s*::\s*[A-Za-z_]\w*\s*$" (str qt))
                           (let [nm (-> (loop [q (str qt)] (let [r (str/replace q #"<[^<>]*>" "")] (if (= r q) q (recur r))))
                                        (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim)]
-                            (abi/update-cls! id update :cx-fcls-unres (fnil conj #{}) nm))
+                            ;; (a32a's review: unresolved only when it names no class here; `friend struct M<T>;` in B<int> is M<int>, b/e2)
+                            (when-not (cx-friend-class-of cs k) (abi/update-cls! id update :cx-fcls-unres (fnil conj #{}) nm)))
                           (let [nm (-> qt (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim)
                                 t (try (resolve-type cs (str/replace qt #"^\s*(?:class|struct|union)\s+" "")) (catch arbace.lang.ExceptionInfo _ nil))
                                 u (when (map? t) (abi/unq t))]
@@ -5809,7 +5809,7 @@
                                                           (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
                     ;; (cpp-sema-misc: [class.friend]/2 with [temp.friend]/1, a friend class template named by a qualified name,
                     ;; `template<class V> friend struct A::B;` in a specialization, befriends that class's member template's
-                    ;; specializations alone: the template recorded by name, cx-friend-of?'s match; template/friend82.C's
+                    ;; specializations alone: the template recorded by name, befriends?'s match; template/friend82.C's
                     ;; A<int*>::C<long>, whose friends are A<int*>::B's, not A<double*>::B's)
                     (when (and (nil? fd) (not (header-node? k)) (seq (:targs (abi/cls id))))
                       (when-let [ct (some #(when (and (map? %) (= "ClassTemplateDecl" (:kind %))) %) (:inner k))]
@@ -5825,14 +5825,26 @@
                                                           (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
                     ;; (queue 502: an unqualified elaborated friend class's namespace, cx-friend-class-ns!)
                     (cx-friend-class-ns! cs id k fd)
+                    ;; (a32a's review of 206aeb9495: a friend class is the class its name names at the friend declaration -- `friend F;`
+                    ;; of a template parameter in A<G>, `friend GG;` of a typedef, `friend struct M<T>;` in B<int> --, recorded by its id;
+                    ;; an unqualified elaborated name that names none declares a class of the innermost enclosing namespace itself,
+                    ;; never one declared later in an inline namespace of it ([namespace.memdef]/3): :cx-fcls-new, cx-friend-ns-miss?)
+                    (when (and (nil? fd) (not (header-node? k)) (not-any? (fn [x] (= "ClassTemplateDecl" (:kind x))) (:inner k)))
+                      (when-let [qt (get-in k [:type :qualType])]
+                        (let [bare (str/trim (str/replace (str qt) #"^\s*(?:class|struct|union)\s+" ""))
+                              nm (-> (loop [q bare] (let [r (str/replace q #"<[^<>]*>" "")] (if (= r q) q (recur r)))) (str/split #"::") last str/trim)]
+                          (if-let [u (cx-friend-class-of cs k)]
+                            (abi/update-cls! id #(-> % (update :cx-fcls-exact (fnil conj #{}) u) (update-in [:cx-fcls-ids nm] (fnil conj #{}) u)))
+                            (when (and (re-find #"^\s*(?:class|struct|union)\s" (str qt)) (re-matches #"[A-Za-z_]\w*" bare))
+                              (abi/update-cls! id update :cx-fcls-new (fnil conj #{}) nm))))))
                     ;; (queue 499: a friend declaration naming another class's inaccessible member function)
                     (cx-friend-member-access! cs id k fd)
                     ;; (queue 505: a friend function's identity, cx-friend-fn-ident!)
-                    (cx-friend-fn-ident! cs id k fd)
+                    (when-not (and fd (identical? fd (:cx-bad-qfriend (abi/cls id)))) (cx-friend-fn-ident! cs id k fd))
                     ;; (cpp-tpl2: a friend class naming a constrained class template's specialization of non-dependent
                     ;; arguments, [temp.names]/7: its constraints checked, GCC's "template constraint failure" at the class
                     ;; declaring it, concepts-friend2.C's `friend class Foo<T>;` in S<X>)
-                    (when-let [qt (when (and (nil? fd) (not (header-node? n))) (get-in k [:type :qualType]))]
+                    (when-let [qt (when (and (checking?) (nil? fd) (not (header-node? n))) (get-in k [:type :qualType]))]
                       (when (str/includes? (str qt) "<")
                         (try (resolve-type cs (str/replace (str qt) #"^\s*(?:class|struct|union)\s+" ""))
                              (catch arbace.lang.ExceptionInfo x
@@ -10212,6 +10224,19 @@
       (fail :bit-cast "'__builtin_bit_cast' source size '" ssz "' not equal to destination type size '" sz "'"))
     (cond-> {:op :bit-cast :e (if (abi/class? (abi/unq st)) e (rv e)) :ty (abi/unq t) :cat :pr} bad-var (assoc :bad true))))
 
+(declare rv)
+
+(defn- folds-read?
+  "cpp-span-assign-1224 (the code generator): whether the lvalue `e` read is a constant variable's value, or a conditional's or a comma's that
+  may name one ([basic.def.odr]/3, the potential results)."
+  [e]
+  (and (lv? e)
+       (case (:op e)
+         :var (= :int (:op (rv e)))
+         :cond (or (folds-read? (:then e)) (folds-read? (:else e)))
+         :comma (folds-read? (:r e))
+         false)))
+
 (defn rv
   "The prvalue of a glvalue of non-class type (lvalue-to-rvalue), an array's decay, a function's."
   [e]
@@ -10249,9 +10274,14 @@
       ;; (cpp-diff-1223, the code generator: of two bit-fields, or one and an object: each loaded in its arm)
       (and (= :cond (:op e)) (not (checking?)) (#{:lv :xv} (:cat e)) (cx-bitfield-lv? e))
       (assoc e :then (rv (:then e)) :else (rv (:else e)) :ty (abi/unq t) :cat :pr)
+      ;; (cpp-span-assign-1224, the code generator: a constant variable that the whole conditional may name is no odr-use when it is read,
+      ;; [basic.def.odr]/4 with /3.3: `c ? k : S::m` had wanted S::m's definition, a link error where there is none, and defined
+      ;; string_view::npos where clang does not, floating_to_chars.cc)
+      (and (= :cond (:op e)) (not (checking?)) (lv? e) (not (abi/class? t)) (some #(folds-read? (% e)) [:then :else]))
+      (assoc e :then (rv (:then e)) :else (rv (:else e)) :ty (abi/unq t) :cat :pr)
       ;; o.k of a constant static member: o evaluated, k folded (not an odr-use)
-      (and (= :comma (:op e)) (= :var (:op (:r e))) (lv? e) (not (abi/class? t)))
-      (let [r (rv (:r e))] (if (= :int (:op r)) {:op :comma :l (:l e) :r r :ty (:ty r) :cat :pr} {:op :load :e e :ty (abi/unq t) :cat :pr}))
+      (and (= :comma (:op e)) (or (= :var (:op (:r e))) (and (not (checking?)) (folds-read? (:r e)))) (lv? e) (not (abi/class? t)))
+      (let [r (rv (:r e))] (if (or (= :int (:op r)) (not= :var (:op (:r e)))) {:op :comma :l (:l e) :r r :ty (:ty r) :cat :pr} {:op :load :e e :ty (abi/unq t) :cat :pr}))
       ;; (cpp-tzdb, the code generator: a constexpr pointer variable whose initializer is a string literal's address, read in
       ;; place, the literal's, as clang folds the read of a constexpr variable: <bits/chrono_io.h>'s __formatter_chrono<char>'s
       ;; `static constexpr const _CharT* _S_chars = _GLIBCXX_WIDEN(...)`, which clang never writes nor guards)
@@ -11574,6 +11604,32 @@
           (= 1 (count best)) (:fid (first best))
           :else :ambiguous)))
 
+(defn unfinished?
+  "Whether the types `x` names, a class among them however deep, are not finished yet (abi's :finished)."
+  [x]
+  (boolean (some #(and (map? %) (= :class (:k %)) (not (:finished (abi/cls (:id %))))) (tree-seq coll? seq x))))
+
+(defn memo-table
+  "A program's table of judgements for `remembered`; none with CPP_NO_MEMO set (a control: each judgement asked anew at every use, a
+  program's forms the same with and without; an answer kept too early makes them differ)."
+  []
+  (when-not (System/getenv "CPP_NO_MEMO") (atom {})))
+
+(defn remembered
+  "cpp-atom-memo-1224: the judgement (f), kept in the atom `m` under the key `k` when it is final. One about a class not finished
+  yet (`about`, or looked at on the way, abi's *unstable*) may change with the class's definition: it is given, and asked again next time;
+  the judgement that asked for it is not kept either. A no taken before `struct B`'s definition had stayed the answer after it."
+  [m k about f]
+  (let [v (if m (get @m k ::none) ::none)]
+    (if (not= ::none v) v
+      (let [u (atom false)]
+        ;; (a judgement that throws tells the one that asked as well)
+        (try (let [r (binding [abi/*unstable* u] (f))]
+               (when (unfinished? about) (reset! u true))
+               (when (and m (not @u)) (swap! m assoc k r))
+               r)
+             (finally (when @u (some-> abi/*unstable* (reset! true)))))))))
+
 (def ^:dynamic *no-user* false) ; inside a user-defined conversion: standard conversions only ([over.best.ics]/4)
 (def ^:dynamic *conv-tmpl-cache* nil) ; atom {[class arg-type cat value op] bool}: a converting constructor template converts
 
@@ -11584,12 +11640,9 @@
   specializations among them) for the elements as arguments; a refusal other than \"no viable function\" leaves it
   viable, as before. Memoized per class and the elements' types and categories."
   [id items]
-  (let [k [:list-ctor id (mapv (juxt :ty :cat :op) items)]
-        m *conv-tmpl-cache*
-        v (if m (get @m k ::none) ::none)]
-    (if (not= ::none v)
-      v
-      (let [r (cond
+  (remembered *conv-tmpl-cache* [:list-ctor id (mapv (juxt :ty :cat :op #(when (= :int (:op %)) (:v %))) items)] [{:k :class :id id} (mapv :ty items)]
+    (fn []
+              (cond
                 ;; (cpp-diff-1223, the code generator: a class of its own constructors with no default one takes no empty list but by an
                 ;; initializer-list constructor, below, [dcl.init.list]/3.5 with [over.match.list])
                 (and (empty? items)
@@ -11601,9 +11654,7 @@
                 (let [cands (concat (ctor-candidates id) (when-let [h (:ctor-candidates @hooks)] (h id items)))]
                   (try (resolve-overload cands items nil) true
                        (catch arbace.lang.ExceptionInfo e
-                         (not (re-find #"^codegen: no viable function" (str (ex-message e))))))))]
-        (when m (swap! m assoc k r))
-        r))))
+                         (not (re-find #"^codegen: no viable function" (str (ex-message e)))))))))))
 
 (defn- unspelled-fn [t] (when (map? t) (dissoc t :written :qual)))
 
@@ -11863,13 +11914,8 @@
                             (when-not (= :init-list (:op e))
                               ;; (by the class and the argument's type, category and, for a null pointer constant, value: a
                               ;; program asks the same conversion many times, and each asks deduction and instantiation)
-                              (let [k [(:id pt) (:ty e) (:cat e) (when (= :int (:op e)) (:v e)) (:op e)]
-                                    c *conv-tmpl-cache*]
-                                (if-some [v (when c (get @c k))]
-                                  v
-                                  (let [v (boolean (some converts? (binding [*no-user* true] (h (:id pt) [e]))))]
-                                    (when c (swap! c assoc k v))
-                                    v))))))
+                              (remembered *conv-tmpl-cache* [(:id pt) (:ty e) (:cat e) (when (= :int (:op e)) (:v e)) (:op e)] [pt (:ty e)]
+                                (fn [] (boolean (some converts? (binding [*no-user* true] (h (:id pt) [e])))))))))
                   ;; (queue 518, the checker: two converting constructors neither of whose argument conversions is better,
                   ;; an ambiguous conversion sequence, [over.best.ics]/10: a user-defined one indistinguishable from any other,
                   ;; whose use by the function chosen is ill-formed (resolve-overload*'s :amb): overload/ambig3.C's f(3l) for
@@ -12152,6 +12198,12 @@
                                 (if (and oid (not= oid mc) (abi/derived-from? oid mc))
                                   (assoc oc :rank 2 :d2b [oid mc])
                                   oc))
+                           ;; (cpp-span-assign-1224, the code generator: the implicit object parameter is a reference's binding, [over.match.funcs]/4, so that
+                           ;; its const is weighed against another reference's alone, [over.ics.rank]/3.2.6, no worse than a parameter by value: `s + t` had
+                           ;; taken a template's operator+(T, T) before S's operator+(const S &) const for objects not const)
+                           oc (if (and oc obj (not (checking?)) (:cls f) (not (:static f)) (not= :ctor (:kind f)))
+                                (cond-> (assoc oc :objp true :refb true :cvq (cond-> #{} (:cq f) (conj :c) (:vq f) (conj :v))) (nil? (:refq f)) (assoc :noref true))
+                                oc)
                            oc (if xo xo oc)]
                      :when (and oc (every? some? convs))]
                  ;; (a member operator's object is the first operand, a non-member's first operand its first argument:
@@ -12171,7 +12223,14 @@
         tiebreak (or (:tiebreak @hooks) (constantly false))
         better (fn [[fa a] [fb b]] (and (every? true? (map #(not (better-ics? %2 %1)) a b))
                                         (or (some true? (map better-ics? a b)) (tiebreak fa fb n0))))
-        best (filter (fn [x] (every? #(or (identical? % x) (better x %)) viable)) viable)]
+        best-of (fn [vs] (filter (fn [x] (every? #(or (identical? % x) (better x %)) vs)) vs))
+        best (best-of viable)
+        ;; (cpp-span-assign-1224, the code generator: none best, a member's const and a parameter by value or another const &: g++ takes the
+        ;; one whose worst conversion is better, the object's const an added qualifier ("ISO C++ says that these are ambiguous", a warning);
+        ;; clang++ refuses it)
+        best (if (and (empty? best) (some (fn [[_ cs]] (:objp (first cs))) viable))
+               (best-of (map (fn [[c cs]] [c (map #(if (:objp %) (dissoc % :objp :refb :cvq :noref) %) cs)]) viable))
+               best)]
     (cond
       (= 1 (count best)) (let [b (ffirst best) f (fnd b)
                                ;; (queue 497, the checker: GNU's unavailable attribute on the function chosen, GCC's "is
@@ -12391,6 +12450,22 @@
 
 (def ^:dynamic *cx-default-active* #{})
 
+(defn- default-arg-scope
+  "cpp-friends-1224, the code generator: the scope a call's default argument `i` of `f` (parameter types `ps`) is analyzed in, `scope`
+  with f's earlier named parameters in it ([basic.scope.param]: a default argument may name an earlier parameter in an unevaluated
+  operand, [dcl.fct.default]/9, `bool b = requires { t.p; }` after `T t`; cx-default-args!'s scope for the checker). Before, the name
+  was unknown and such a requirement false."
+  [f ps i scope]
+  (let [ns (:param-names f)]
+    (if (or (checking?) (nil? scope) (not-any? some? (take i ns)))
+      scope
+      (let [s (new-scope :block scope)]
+        (doseq [j (range (min i (count ns) (count ps))) :let [nm (nth ns j)] :when (and (string? nm) (seq nm))]
+          (let [id (next-id)]
+            (swap! *vars* assoc id {:id id :name nm :ty (nth ps j) :storage :param})
+            (enter! s nm {:e :var :id id})))
+        s))))
+
 (defn- ellipsis-init
   "The initializer of an argument `a` through a call's ellipsis ([expr.call]/12): a class's copy, :va-ty its type, else the
   default argument promotions'. (cpp-abi-2-1224, a7ac's review: call-args' own, for icall too, whose class had crashed the
@@ -12490,7 +12565,11 @@
                                            ;; default argument, in the declaration, not at the call that uses it ([dcl.fct.default]/5:
                                            ;; its names bound and its semantic constraints checked where it appears); its conversion to
                                            ;; the parameter's type still the call's: parse/crash40.C)
-                                           (try (analyze (assoc ctx :scope (or (:cx/scope (meta d)) (if (and (:tinst f) (:def-scope f) (not (checking?))) (:def-scope f) (:scope f)))) d)
+                                           (try (analyze (cond-> (assoc ctx :scope (default-arg-scope f ps i (or (:cx/scope (meta d)) (if (and (:tinst f) (:def-scope f) (not (checking?))) (:def-scope f) (:scope f)))))
+                                                                 ;; (cpp-friends-1224, the code generator: a requirement in a default argument is asked
+                                                                 ;; for the function it belongs to, [class.access]/8, not for the caller: asker-context)
+                                                                 (and (not (checking?)) (:id f)) (assoc :cx-default-of (:id f)))
+                                                        d)
                                                 (catch arbace.lang.ExceptionInfo x
                                                   (let [xd (ex-data x)]
                                                     (if (and (checking?) (:codegen/refused xd) (nil? (:cx/node xd)) (map? d) (not (header-node? d))
@@ -12757,7 +12836,14 @@
       (and (seq ss) (not-any? #{:any} ss) rs (= :ns (:kind rs))
            (let [rp (vec (:path rs))]
              (not-any? (fn [sp]
-                         (or (= sp (vec (take (count sp) rp)))
+                         ;; (cpp-friends-1224: a namespace nested in sp only through inline namespaces, [namespace.def]/7; before it
+                         ;; every namespace, the global one's path [] a prefix of all, so that `friend struct S;` at namespace scope
+                         ;; befriended m::S)
+                         (or (and (= sp (vec (take (count sp) rp)))
+                                  ;; (a32a's review: not an inline namespace's for a class the friend itself declared, :cx-fcls-new, b/h1)
+                                  (or (= (count sp) (count rp)) (not (contains? (:cx-fcls-new cl) nm)))
+                                  (every? (fn [k] (some-> (cx-ns-by-path (subvec rp 0 k)) cx-inline-ns?))
+                                          (range (inc (count sp)) (inc (count rp)))))
                              (let [s (cx-ns-by-path sp)]
                                (or (nil? s)
                                    (some (fn [e] (or (and (= :type (:e e)) (= r (class-id (:ty e))))
@@ -12809,46 +12895,82 @@
                              (map vector (:mtmpl e) mps)))))
               :else false)))))))
 
-(defn- cx-friend-fn-miss?
-  "Queue 505 (the checker; 502-1 (a)): whether the function `f`, of the name of a friend function of the class `cl`, is
-  surely none of the functions its friend declarations name, by the identities cx-friend-fn-ident! recorded under that
-  name (none :any): an unqualified non-template friend, a non-template non-member function of the innermost enclosing
-  namespace with the declaration's parameter types ([namespace.memdef]/3; template/friend79.C's friend of A<int> is not
-  A<void>'s); an unqualified friend function template, the specializations of a template of that namespace
-  ([temp.friend]/1.3); a friend template-id, the specialization of a template its name finds with those parameter types
-  ([temp.friend]/1.2; tc1/dr166.C's N::f<int>, not M::f<int> nor N::f<long>)."
-  [cl f]
-  (let [es (get (:friend-fn-ids cl) (:name f))]
-    (boolean
-      (and (seq es) (not-any? #{:any} es)
-           (let [p (vec (:path f)) ti (:tinst f) ps (some->> (:ty f) :ps (mapv abi/unq))]
-             (not-any? (fn [e]
-                         (case (:k e)
-                           :plain (and (nil? (:cls f)) (nil? ti) (= (:ns e) p) (= (:ps e) ps))
-                           :tmpl (and (nil? (:cls f)) (some? ti) (= (:ns e) p))
-                           :member (not (cx-friend-member-miss? e f))
-                           :spec (and (some? ti) (contains? (:tids e) (:tid ti)) (= (:ps e) ps)
-                                      (or (nil? (:targs e)) (not (vector? (:args ti)))
-                                          (not= (count (:targs e)) (count (:args ti)))
-                                          (= (:targs e) (mapv #(if (map? %) (abi/unq %) %) (:args ti)))))
-                           true))
-                       es))))))
+(defn- friend-tmpl
+  "cpp-friends-1224: the function template a function `f` is a specialization of, or whose signature is being substituted ({:tid}
+  of *asker-fn*): its record, or nil."
+  [f]
+  (let [tid (or (:tid f) (:tid (:tinst f)))]
+    (when (and tid (not (vector? tid)))
+      (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'tmpl) (apply [tid])))))
 
-(defn- cx-friend-of?
-  "GetFriendKind: whether class `c` may befriend the context `cx`: a friend function of its function's name (queue 505:
-  not one whose identity the friend declarations surely do not name, cx-friend-fn-miss?), a friend
-  class among its classes by name (queue 502: not one an unqualified friend declaration surely does not name,
-  cx-friend-ns-miss?), or a friend the slice did not classify."
+(defn- friend-sig
+  "cpp-friends-1224: a function template's signature as its declaration spells it, `qt` with the template parameters `names` by
+  their positions and no spaces, so that `bool (T, int)` and `bool (U, int)` are one ([temp.over.link]/7), `bool (T, long)` another."
+  [names qt]
+  (when (string? qt)
+    (str/replace (reduce (fn [s [n i]] (if (and (string? n) (seq n)) (str/replace s (re-pattern (str "\\b" (java.util.regex.Pattern/quote n) "\\b")) (str "#" i)) s))
+                         qt (map vector names (range)))
+                 #"\s+" "")))
+
+(defn- friend-tmpl-sig
+  "cpp-friends-1224: friend-sig of the template `t`'s pattern."
+  [t]
+  (when (map? (:pattern t)) (friend-sig (mapv :name (:params t)) (get-in (:pattern t) [:type :qualType]))))
+
+(defn- friend-fn-names?
+  "cpp-friends-1224: whether the friend identity `e` (cx-friend-fn-ident!) names the function `f` -- a function record, or {:name :tid}
+  for a function template whose signature is substituted, or {:name} alone when not known (any of the name then)."
+  [e f]
+  (let [t (friend-tmpl f)
+        ti (or (:tinst f) (when (:tid f) {:tid (:tid f)}))
+        own-cls (or (:cls f) (when (and (:tid f) t (= :class (:kind (:scope t)))) (:cls (:scope t))))
+        p (vec (or (:path f) (:path t)))
+        ps (some->> (:ty f) :ps (mapv abi/unq))
+        tsig (when t (friend-tmpl-sig t))
+        ;; (a32a's review of 206aeb9495: the types compared, the friend's declaration resolved in its class, not the text: `Q` and
+        ;; `A::Q`, `size_t` and `std::size_t`, `auto f(T) -> bool`; the text where either does not resolve)
+        tty (when (and t (:ty e)) (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'tmpl-sig-by-position) (apply [t])))
+        sig-ok? (fn [] (if (and (:ty e) tty) (= (:ty e) tty) (or (nil? (:sig e)) (nil? tsig) (= (:sig e) tsig))))
+        ;; (a friend defined in the class: the function that definition makes, in this class alone, [temp.friend]/4)
+        def-ok? (fn [] (or (nil? (:def e)) (nil? t) (nil? (:friend-cls t)) (= (:def e) (:friend-cls t))))]
+    (cond
+      (= :any e) true
+      (and (nil? (:id f)) (nil? (:tid f))) true
+      :else
+      (case (:k e)
+        :plain (and (nil? own-cls) (nil? ti) (= (:ns e) p) (= (:ps e) ps) (or (nil? (:def e)) (nil? (:friend-cls f)) (= (:def e) (:friend-cls f))))
+        :tmpl (and (nil? own-cls) (some? ti) (= (:ns e) p) (sig-ok?) (def-ok?))
+        :in-class (and (= (:cls e) own-cls)
+                       (if (:tmpl e)
+                         (and (some? t) (sig-ok?))
+                         (and (nil? ti) (or (nil? ps) (= (:ps e) ps)))))
+        :member (not (cx-friend-member-miss? e f))
+        :spec (and (some? ti) (contains? (:tids e) (:tid ti)) (= (:ps e) ps)
+                   (or (nil? (:targs e)) (not (vector? (:args ti)))
+                       (not= (count (:targs e)) (count (:args ti)))
+                       (= (:targs e) (mapv #(if (map? %) (abi/unq %) %) (:args ti)))))
+        true))))
+
+(defn befriends?
+  "cpp-friends-1224 (GetFriendKind, for the checker and the code generator alike): whether class `c` befriends the context `cx` --
+  its function by the identities of the friend functions of its name (friend-fn-names?: scope, template or not, signature or
+  parameter types, the specialization, the member of which class, the definition a hidden friend is), one of its classes by the
+  friend classes' (their names, then the namespace an unqualified one names, cx-friend-ns-miss?, and the class or template a
+  resolved one names), or a friend the slice did not classify. Before it the code generator matched by the name alone, so that
+  `n::is` was the befriended `::is`."
   [c cx]
-  (let [cl (abi/cls c)]
+  (let [cl (abi/cls c)
+        f (:fn cx)]
     (boolean (or (:friend-unknown cl)
-                 (and (:fn cx) (contains? (:friend-fns cl) (:name (:fn cx))) (not (cx-friend-fn-miss? cl (:fn cx))))
+                 (and f (some #(friend-fn-names? % f) (get (:friend-fn-ids cl) (:name f))))
+                 ;; (a32a's review: a friend class by the class its name named, `friend F;`, `friend GG;`)
+                 (and (seq (:cx-fcls-exact cl)) (some #(contains? (:cx-fcls-exact cl) %) (:records cx)))
                  (and (:friend-classes cl)
                       (or (contains? (:friend-class-names cl) "")
                           (some #(let [nm (:name (abi/cls %))]
                                    (and (contains? (:friend-class-names cl) nm) (not (cx-friend-ns-miss? cl %))
                                         ;; (cpp-sema-misc: a name every friend declaration of which named a resolved class: that class)
-                                        (or (not (checking?)) (contains? (:cx-fcls-unres cl) nm)
+                                        (or (contains? (:cx-fcls-unres cl) nm)
                                             (and (not (contains? (:cx-fcls-ids cl) nm)) (not (contains? (:cx-fcls-tmpls cl) nm)))
                                             (contains? (get (:cx-fcls-ids cl) nm) %)
                                             (contains? (get (:cx-fcls-tmpls cl) nm) (:tmpl (abi/cls %))))))
@@ -12861,12 +12983,12 @@
   [cx nc a obj]
   (or (= :public a)
       (contains? (:records cx) nc)
-      (cx-friend-of? nc cx)
+      (befriends? nc cx)
       (and (= :protected a)
            (boolean (some (fn [d] (and (not= d nc) (abi/derived-from? d nc)
                                        (or (nil? obj) (= obj d) (abi/derived-from? obj d))))
                           (concat (:records cx)
-                                  (keep (fn [[id c]] (when (and (:has-friends c) (cx-friend-of? id cx)) id)) @abi/*classes*)))))))
+                                  (keep (fn [[id c]] (when (and (:has-friends c) (befriends? id cx)) id)) @abi/*classes*)))))))
 
 (defn- cx-paths [from to]
   (if (= from to) [[]] (mapcat (fn [b] (map #(cons [from b] %) (cx-paths (:cls b) to))) (:bases (abi/cls from)))))
@@ -12909,6 +13031,25 @@
                         (boolean (some (fn [k] (and (ok? k j a0) (base-ok? i k))) (range (inc i) (inc j))))))]
           (ok? 0 (dec (count cs)) a)))
 
+(defn- cx-friend-class-of
+  "a32a's review of 206aeb9495: the class a friend class declaration `k` (no function) names in the class scope `cs`, its id, when
+  its type resolves there to a class no template parameter makes dependent; else nil. An unqualified elaborated name, `friend class
+  F;`, is looked up in the innermost enclosing namespace alone, with its inline namespaces, never past it ([namespace.memdef]/3,
+  [basic.lookup.elab]; a32a's second reading, v2/c6: not ::F where n::F is declared later): nil when that namespace holds none yet."
+  [cs k]
+  (when-let [qt (get-in k [:type :qualType])]
+    (let [bare (str/trim (str/replace (str qt) #"^\s*(?:class|struct|union)\s+" ""))
+          ns (loop [s cs] (cond (nil? s) nil (= :ns (:kind s)) s (#{:class :tparams} (:kind s)) (recur (:parent s)) :else nil))]
+      (if (and ns (re-find #"^\s*(?:class|struct|union)\s" (str qt)) (re-matches #"[A-Za-z_]\w*" bare))
+        (let [in-ns (fn in-ns [s]
+                      (or (some (fn [e] (when (= :type (:e e)) (let [u (abi/unq (:ty e))] (when (and (map? u) (abi/class? u)) (:id u)))))
+                                (.get ^java.util.HashMap (:names s) bare))
+                          (some (fn [u] (when (cx-inline-ns? u) (in-ns u))) (:usings s))))]
+          (in-ns ns))
+        (try (let [u (some-> (resolve-type cs bare) abi/unq)]
+               (when (and (map? u) (abi/class? u) (not (cx-dependent-type? u))) (:id u)))
+             (catch arbace.lang.ExceptionInfo _ nil))))))
+
 (defn- cx-friend-class-ns!
   "Queue 502 (the checker): a friend class declaration `k` of class `id` (its scope `cs`; `fd` nil): an unqualified
   elaborated-type-specifier (`friend struct B;`, `template<class U> friend struct B;`) names the class B of the innermost
@@ -12917,7 +13058,7 @@
   :friend-class-nss; any other friend class (qualified, a simple-type-specifier `friend B;`, a local befriending class)
   records :any, which cx-friend-ns-miss? never judges."
   [cs id k fd]
-  (when (and (checking?) (nil? fd))
+  (when (nil? fd)
     (let [ct (some (fn [x] (when (= "ClassTemplateDecl" (:kind x)) x)) (:inner k))
           qt (str (get-in k [:type :qualType]))
           nm (or (:name ct) (some-> qt (str/replace #"<.*$" "") (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim))
@@ -12933,26 +13074,32 @@
 
 (defn- cx-friend-fn-ident!
   "Queue 505 (the checker; 502-1 (a)): the identity of the friend function declaration `k` (its function `fd`) of class
-  `id` (its scope `cs`), recorded under the function's name in :friend-fn-ids for cx-friend-fn-miss?: {:k :plain :ns
+  `id` (its scope `cs`), recorded under the function's name in :friend-fn-ids for friend-fn-names?: {:k :plain :ns
   :ps} an unqualified non-template friend, {:k :tmpl :ns} an unqualified friend function template, {:k :spec :tids :ps}
   a template-id (the templates its name finds from the class); :any (never judged) for a qualified friend, a member, a
   class of the headers, a local class's friend, parameter types not known or dependent, or a plain friend whose name
   finds a function template (`friend void t<>(int);`, whose `<>` the tree does not keep)."
   [cs id k fd]
-  (when (and (checking?) fd (string? (:name fd)) (seq (:name fd)))
+  (when (and fd (string? (:name fd)) (seq (:name fd)))
     (let [nm (:name fd)
           ns (loop [s cs] (cond (nil? s) nil (= :ns (:kind s)) s (#{:class :tparams} (:kind s)) (recur (:parent s)) :else nil))
           ps (fn [] (try (let [t (resolve-type cs (get-in fd [:type :qualType]))]
                            (when (and (abi/fn? t) (not (cx-dependent-type? t))) (mapv abi/unq (:ps t))))
                          (catch arbace.lang.ExceptionInfo _ nil)))
-          qual? (or (and (string? (:_qual fd)) (seq (str/trim (:_qual fd))))
+          ;; (cpp-friends-1224: `friend int ::is(T);`, the global scope's qualifier alone, which the tree does not keep: read from the
+          ;; text, [class.friend]/11's qualified friend; before it the friend was the class's namespace's is)
+          gq? (and (not (some #(and (string? (:_qual %)) (seq (str/trim (:_qual %)))) (cons fd (:inner fd))))
+                   ;; (a32a's review: the name in parentheses, `bool (::is)(T)`, or a comment after the qualifier, `::/*c*/is`)
+                   (boolean (re-find (re-pattern (str "(?:^|[^\\w>:])::\\s*" (java.util.regex.Pattern/quote (str (:name fd))) "\\s*\\)?\\s*[(<]"))
+                                     (str/replace (str (node-text k)) #"(?s)/\*.*?\*/|//[^\n]*" " "))))
+          qual? (or gq? (and (string? (:_qual fd)) (seq (str/trim (:_qual fd))))
                     (some #(and (string? (:_qual %)) (seq (str/trim (:_qual %)))) (:inner fd)))
           ;; (cpp-read-tail2: a template friend naming a member of a class template's specialization of its own parameter,
           ;; `template <class U> friend void A<U>::h();` or, a member template, `template <class U> template <class V> friend
           ;; void A<U>::f(V);`: [temp.friend]/5, a member of a specialization S of A is a friend when deducing U from S succeeds
           ;; and the friend declaration substituted is a valid redeclaration of that member -- its template-head and its
           ;; function type the same, [basic.link]/? with [temp.over.link]: {:k :member :tid :u :mtmpl :qt}, judged by
-          ;; cx-friend-fn-miss?; template/memfriend7.C's members of A<T*> and of A<char> none of C's friends)
+          ;; friend-fn-names?; template/memfriend7.C's members of A<T*> and of A<char> none of C's friends)
           mem (when (and (= "FunctionTemplateDecl" (:kind fd)) (not (header-node? k)) ns)
                 (let [ff (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner fd)))
                       [_ tn u] (when (string? (:_qual ff)) (re-matches #"\s*([A-Za-z_]\w*)\s*<\s*([A-Za-z_]\w*)\s*>\s*::\s*" (:_qual ff)))
@@ -12964,12 +13111,59 @@
                      :mtmpl (when-not (some #(= u (:name %)) tps)
                               (mapv #(case (:kind %) "TemplateTypeParmDecl" [:type] "NonTypeTemplateParmDecl" [:value (str/trim (str (get-in % [:type :qualType])))] [:template]) tps))
                      :qt (get-in ff [:type :qualType])})))
+          tmpl? (= "FunctionTemplateDecl" (:kind fd))
+          ;; (cpp-friends-1224: a friend defined in the class, a hidden friend: the function or template that definition makes, the
+          ;; class's own -- of a class template's specialization, that specialization's, [temp.friend]/4 --, friend-fn-names?)
+          def (when (body-of (if tmpl? (or (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner fd))) fd) fd)) id)
+          ;; (cpp-friends-1224: a friend function template's signature, its parameters by position, friend-sig: the template of
+          ;; the friend `h(T, int)` is not `h(T, long)`)
+          sig (when tmpl?
+                (let [ff (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner fd)))
+                      tps (filter #(#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) (:inner fd))]
+                  (friend-sig (mapv :name tps) (get-in ff [:type :qualType]))))
+          ;; (cpp-friends-1224: a qualified friend's scope, [class.friend]/4 and /11 with [namespace.memdef]/3: a namespace, `::is`
+          ;; or `n::is`, whose function or template it names; a class, `M::ok` or `M<int>::ok`, whose member it names)
+          qtxt (some-> (or (when gq? "::") (when (and (string? (:_qual fd)) (seq (str/trim (:_qual fd)))) (:_qual fd))
+                           (some #(when (and (string? (:_qual %)) (seq (str/trim (:_qual %)))) (:_qual %)) (:inner fd)))
+                       str/trim)
+          qparts (when qtxt (vec (map str/trim (remove str/blank? (str/split (str/replace qtxt #"::\s*$" "") #"::")))))
+          qns (when qtxt
+                (if (empty? qparts)
+                  (when (re-matches #"::" (str/replace qtxt #"\s+" "")) [])
+                  (when (not-any? #(str/includes? % "<") qparts)
+                    (let [s0 (if (str/starts-with? qtxt "::") *root*
+                                 (:scope (first (filter #(= :ns (:e %)) (try (lookup cs (first qparts)) (catch arbace.lang.ExceptionInfo _ nil))))))
+                          s (reduce (fn [s p] (if-let [m (and s (:names s))]
+                                                (:scope (first (filter #(= :ns (:e %)) (.get ^java.util.HashMap m (str " ns " p)))))
+                                                (reduced nil)))
+                                    s0 (if (str/starts-with? qtxt "::") qparts (rest qparts)))]
+                      (when s (vec (:path s)))))))
+          qcls (when (and qtxt (seq qparts) (nil? qns))
+                 (try (let [t (resolve-type cs (str/replace qtxt #"::\s*$" ""))
+                            u (when (map? t) (abi/unq t))]
+                        (when (and (map? u) (abi/class? u) (not (cx-dependent-type? u))) (:id u)))
+                      (catch arbace.lang.ExceptionInfo _ nil)))
+          ;; (cpp-friends-1224: `friend bool z<>(A);`, a template-id whose `<>` the tree does not keep, read from the text)
+          tid-text? (and (not tmpl?) (not (str/starts-with? nm "operator"))
+                         (boolean (re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote nm) "\\s*<[^()]*>\\s*\\(")) (str (node-text k)))))
+          ;; (cpp-friends-1224, the code generator: `template <class T> friend bool M<int>::ok(T);` names a member template of a class
+          ;; template's specialization with the template-head of the member alone: no such declaration is there, g++'s and clang++'s
+          ;; error -- the member of every M<U> is `template <class U> template <class T> friend ... M<U>::ok(T)`, one explicit
+          ;; specialization's `template <> template <class T>` --; it had been taken, a friend of any `ok`)
+          ;; (a32a's review: not an explicit specialization, `template<> struct M<int>`, a class like any other whose member template
+          ;; the friend names, c/y3; nor the friend written with the specialization's own head, `template<> template<class U>`, c/y2)
+          _ (when (and (not (checking?)) tmpl? qcls (str/includes? (str qtxt) "<") (:tmpl (abi/cls qcls)) (not (:espec (abi/cls qcls)))
+                       (not (re-find #"template\s*<\s*>\s*template\s*<" (str (node-text k)))) (not (header-node? k)))
+              (fail :decl "a friend template '" nm "' names a member of the specialization '" (str/replace qtxt #"::\s*$" "") "' that is not declared"))
           ent (cond
                 mem mem
-                (or (nil? ns) qual? (:header (abi/cls id)) (header-node? k)) :any
-                (= "FunctionTemplateDecl" (:kind fd)) {:k :tmpl :ns (vec (:path ns))}
+                (or (:header (abi/cls id)) (header-node? k)) :any
+                (and qual? (some? qns)) (if tmpl? {:k :tmpl :ns qns :sig sig} (if-let [p (ps)] {:k :plain :ns qns :ps p} :any))
+                (and qual? qcls) (if tmpl? {:k :in-class :cls qcls :tmpl true :sig sig} (cond-> {:k :in-class :cls qcls} (ps) (assoc :ps (ps))))
+                (or (nil? ns) qual?) :any
+                tmpl? (cond-> {:k :tmpl :ns (vec (:path ns)) :sig sig} def (assoc :def def))
                 (not= "FunctionDecl" (:kind fd)) :any
-                (some #(= "TemplateArgument" (:kind %)) (:inner fd))
+                (or tid-text? (some #(= "TemplateArgument" (:kind %)) (:inner fd)))
                 (let [tids (try (set (keep #(when (= :tmpl (:e %)) (:id %)) (lookup cs nm))) (catch arbace.lang.ExceptionInfo _ nil))
                       p (ps)
                       ;; (cpp-sema-types: the template-id's written type arguments, so that only that specialization is
@@ -12983,8 +13177,12 @@
                   (if (and (seq tids) p) (cond-> {:k :spec :tids tids :ps p} tas (assoc :targs tas)) :any))
                 ;; (a template of the name visible: `friend void t<>(int);`, a template-id the tree does not mark, may be meant)
                 (try (some #(= :tmpl (:e %)) (lookup cs nm)) (catch arbace.lang.ExceptionInfo _ true)) :any
-                :else (if-let [p (ps)] {:k :plain :ns (vec (:path ns)) :ps p} :any))]
-      (abi/update-cls! id update-in [:friend-fn-ids nm] (fnil conj []) ent))))
+                :else (if-let [p (ps)] (cond-> {:k :plain :ns (vec (:path ns)) :ps p} def (assoc :def def)) :any))]
+      ;; (a32a's review of 206aeb9495: a friend template's type, resolved in the class -- a specialization's arguments there --, its
+      ;; parameters by position, which friend-fn-names? compares with the template's own; the text signature where it does not resolve)
+      (let [fty (when (and tmpl? (map? ent) (:sig ent))
+                  (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'friend-tmpl-type) (apply [cs fd])))]
+        (abi/update-cls! id update-in [:friend-fn-ids nm] (fnil conj []) (if fty (assoc ent :ty fty) ent))))))
 
 (defn- cx-friend-member-access!
   "Queue 499 (the checker): a friend declaration `k` of the class `id` (its scope `cs`) whose function `fd` is a member
@@ -13023,11 +13221,13 @@
   "cpp-diff-3-1223, the code generator: cx-context's answer for the expression the program asks about (*asker*, *asker-fn*): the
   innermost class of the scopes a signature or a requirement stands in, or the function's."
   [ctx]
-  (let [cx (if (or (:lambda ctx) (:fn-id ctx))
+  (let [cx (cond
+             (:cx-default-of ctx) (cx-context {:fn-id (:cx-default-of ctx)})
+             (or (:lambda ctx) (:fn-id ctx))
              (cx-context ctx)
-             (if-let [c (loop [s (:scope ctx)] (cond (nil? s) nil (:cls s) (:cls s) :else (recur (:parent s))))]
-               (when-let [rs (cx-enclosing-classes c)] {:records rs})
-               {:records #{}}))]
+             :else (if-let [c (loop [s (:scope ctx)] (cond (nil? s) nil (:cls s) (:cls s) :else (recur (:parent s))))]
+                     (when-let [rs (cx-enclosing-classes c)] {:records rs})
+                     {:records #{}}))]
     (cond-> cx (and cx (nil? (:fn cx)) (:name *asker-fn*)) (assoc :fn *asker-fn*))))
 
 (defn- asker-refused?
@@ -13035,7 +13235,7 @@
   the asker and its name is not known."
   [cx dc a nc obj]
   (boolean (and cx (false? (cx-access-ok? cx dc a nc obj))
-                (or (:fn cx) *asker-fn* (not-any? #(seq (:friend-fns (abi/cls %))) [dc nc])))))
+                (or (:fn cx) *asker-fn* (not-any? #(seq (:friend-fn-ids (abi/cls %))) [dc nc])))))
 
 (defn- cx-access!
   "The checker: a member `nm` of class `dc` with access `a`, named through class `nc` (nil: dc) with the object of class
@@ -13093,7 +13293,7 @@
              ;; it -- a friend class or function of that name, or one it cannot tell -- the error is sure: concepts-access2.C's B)
              (let [c (abi/cls dc) tn *cx-constraint-of*]
                (if (and (string? tn) c
-                        (not (contains? (:friend-class-names c) tn)) (not (contains? (:friend-fns c) tn))
+                        (not (contains? (:friend-class-names c) tn)) (not (contains? (:friend-fn-ids c) tn))
                         (not (contains? (:friend-class-names c) "")))
                  (throw x)
                  (doubt!)))
@@ -15305,6 +15505,14 @@
 (defn- incomplete-type? "Whether `t` is a class declared and not defined yet, or an array of unknown bound." [t]
   (let [t (abi/unq t)] (boolean (or (and (abi/arr? t) (nil? (:n t)) (not (:vla t))) (cx-incomplete-cls t)))))
 
+(defn sized
+  "cpp-atom-memo-1224, the code generator: the type `t` a sizeof or alignof (`what`) asks about, [expr.sizeof]/1, [expr.alignof]/1: an
+  incomplete class's is ill-formed, a substitution's failure. It had answered 1, as `sizeof(T) > 0` does of a class never defined."
+  [t what]
+  (when (and (not (checking?)) (map? t) (incomplete-type? (loop [t t] (if (and (abi/arr? t) (or (:n t) (= "alignof" what))) (recur (:of t)) t))))
+    (fail :incomplete "invalid application of " what " to an incomplete type"))
+  t)
+
 (defn- gen-operands!
   "The operands of types `lt` and `rt` a built-in binary operator takes ([expr.mul] to [expr.or]), or a refusal; `compound`: E1 op= E2's."
   [o l r compound]
@@ -16009,7 +16217,7 @@
   (let [c (abi/cls cid)]
     (boolean
       (or (:friend-unknown c)
-          (contains? (:friend-fns c) (:name f))
+          (contains? (:friend-fn-ids c) (:name f))
           (and (= :protected access)
                (some (fn [d] (and (:has-friends d) (not= (:id d) cid) (abi/derived-from? (:id d) cid))) (vals @abi/*classes*)))))))
 
@@ -16523,7 +16731,7 @@
   [args]
   ;; (cpp-singles: a friend class declaration, or a friend class template's, makes no function ADL could find, [basic.lookup.argdep]/4.3
   ;; naming friend functions alone: concepts-friend2.C's S<X> with `friend class Foo<T>;`)
-  (when (not-any? #(and (:has-friends %) (or (:friend-fn-any %) (:friend-unknown %) (seq (:friend-fns %)))) (vals @abi/*classes*))
+  (when (not-any? #(and (:has-friends %) (or (:friend-fn-any %) (:friend-unknown %) (seq (:friend-fn-ids %)))) (vals @abi/*classes*))
     (let [ns-of (fn [s] (loop [s s] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s)))))
           out (java.util.ArrayList.)
           ok (atom true)
@@ -17564,11 +17772,14 @@
         [x y] args
         ;; (queue 510, the checker: a deleted <=> chosen surely, resolve-overload*'s CX12 rule, is the error, not a rewritten
         ;; candidate's absence, [over.match.oper]/8 with [dcl.fct.def.delete]/2: cpp2a/spaceship-synth-neg5.C's `c1 > c2`)
+        ;; (cpp-span-assign-1224, the code generator: no built-in <=> here. Wherever it applies the built-in operator @ applies too, [over.built],
+        ;; by the same conversions, and is no rewritten candidate, [over.match.best]/2.8: an unnamed enumeration's `n > cap` had been
+        ;; (n <=> cap) > 0, its operator>(strong_ordering, __unspec) written where clang's IR has none)
         three (fn [a b] (or (when (or (class-operand? a) (class-operand? b))
                               (try (operator-call ctx "<=>" [a b])
                                    (catch arbace.lang.ExceptionInfo e
                                      (if (and (checking?) (re-find #"^codegen: call to a deleted function" (str (.getMessage e)))) (throw e) nil))))
-                            (try (three-way a b) (catch arbace.lang.ExceptionInfo _ nil))))]
+                            (when (checking?) (try (three-way a b) (catch arbace.lang.ExceptionInfo _ nil)))))]
     (let [c (three x y)
           ;; (cpp-diff-1223: the reversed one when better, reversed-better?)
           rc (when (or (nil? c) (may-reverse? args)) (three y x))]
@@ -20892,9 +21103,8 @@
                   :else (:ty x))
           ;; (cpp-diff-1223, the code generator: [expr.sizeof]/1, in a requirement, a decltype or a trait)
           _ (when (and *in-requirement* (not (checking?)) (map? t))
-              (when (incomplete-type? (abi/non-ref t)) (fail :incomplete "invalid application of " (:name n) " to an incomplete type"))
               (when (and (map? x) (cx-bitfield-lv? x)) (fail :sizeof-operand "invalid application of " (:name n) " to a bit-field")))
-          t (abi/non-ref t)
+          t (sized (abi/non-ref t) (if (= "sizeof" (:name n)) "sizeof" "alignof"))
           _ (late-refusal! t)
           ;; (cpp-sema-inst: such a specialization named now makes an incomplete instance marked :cx-sure-incomplete, incomplete-
           ;; instance!, judged as its refusal was, in a function template's body too)
@@ -24944,19 +25154,30 @@ protected:
                                {:codegen/refused :no-linkage :cx/node n})
                       n)))))
 
+(defn- analysis-state
+  "cpp-span-assign-1224 (the code generator): the analysis's own state, {var value}, for what the generator still asks of it: a constant it
+  folds (ce-try, ir-folds, ce-object) reads a const variable by its initializer analyzed again, which may name a template's
+  specialization (`const bool b = X<T>::n == 4 && x;`). Outside the analysis those were unbound, and such a unit a crash. The functions,
+  variables and classes are the generator's own copies (gen-module)."
+  []
+  (merge {#'*src* *src* #'*ids* *ids* #'*order* *order* #'*proot* *proot* #'*root* *root* #'*header-cache* *header-cache*
+          #'*last-anon* *last-anon* #'*lambda-counts* *lambda-counts* #'*conv-tmpl-cache* *conv-tmpl-cache*}
+         (when-let [h (:state @hooks)] (h))))
+
 (defn analyze-program
   "The program of the native parse's nodes (its global scope `proot`) of the source text `src`: {:fns {id fn} :vars
-  {id var} :order [...] :classes {id class} :enums {...}}."
+  {id var} :order [...] :classes {id class} :enums {...} :state {var value} (analysis-state, not the checker's)}."
   [nodes proot ^String src]
   (let [root (new-scope :ns nil :path [])
         ;; (queue 526: the checker's refusals that follow from a dropped declaration not reported, cx-poisoned?)
         dropped (when (checking?) (atom (set *cx-dropped-seed*)))
-        h0 *on-refusal*]
+        h0 *on-refusal*
+        state (atom nil)]
   (binding [*cx-dropped* dropped
             *on-refusal* (if dropped (fn [e n] (when-not (cx-poisoned? e n) (h0 e n))) h0)
             *src* src *fns* (atom {}) *vars* (atom {}) *ids* (atom 0) *order* (atom [])
             abi/*classes* (atom {}) abi/*enums* (atom {}) abi/*ns-tags* (atom {}) *proot* proot *root* root *header-cache* (atom {}) *last-anon* (atom nil) *lambda-counts* (atom {})
-            *conv-tmpl-cache* (atom {}) *cx-udir-pos* (when (checking?) (java.util.IdentityHashMap.))
+            *conv-tmpl-cache* (memo-table) *cx-udir-pos* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-ns* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-names* (when (checking?) (cx-hdr-names nodes))
             *cx-all-names* (when (checking?) (cx-all-names nodes))
@@ -24969,6 +25190,7 @@ protected:
     (do
       ((or (:wrap @hooks) (fn [f] (f)))
        (fn []
+         (when-not (checking?) (reset! state (analysis-state)))
          ;; (the headers parsed in full, G4: <typeinfo>'s own class)
          (when (and (re-find #"\btypeid\b|\btype_info\b" src) (not-any? header-node? nodes))
            (binding [*src* prelude-typeinfo]
@@ -25226,4 +25448,4 @@ protected:
       ;; (cpp-diff-3-1223: a specialization only named by a member typedef stays incomplete, its layout refused: :lazy-inst)
       (when-not (checking?)
         (swap! abi/*classes* (fn [m] (reduce-kv (fn [m k c] (if (:cx-lazy c) (assoc m k (-> c (dissoc :cx-lazy) (assoc :lazy-inst true))) m)) m m))))
-      {:fns @*fns* :vars @*vars* :order @*order* :classes @abi/*classes* :enums @abi/*enums* :ns-tags @abi/*ns-tags* :root root}))))
+      {:fns @*fns* :vars @*vars* :order @*order* :classes @abi/*classes* :enums @abi/*enums* :ns-tags @abi/*ns-tags* :root root :state @state}))))

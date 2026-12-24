@@ -468,6 +468,9 @@
 (defn- bool-type [] (if attr/*provider* :boolean (hook/call-fixed! :convert/javac-type :boolean)))
 (defn- object-type [] (if attr/*provider* (d/object-type (:reg attr/*provider*)) (hook/call-fixed! :convert/javac-type :object)))
 
+(defn- string-type []
+  (if attr/*provider* (d/ctype (d/class-named (:reg attr/*provider*) "java.lang.String")) (hook/call-fixed! :convert/javac-type :string)))
+
 (defn atype
   "The Arbace type of result `x` as a javac type (int for :lit-int, nil for :null)."
   [x]
@@ -949,6 +952,34 @@
   [m mtype n varargs-elem]
   (map first (arg-targets* m mtype n varargs-elem)))
 
+(defn- value-tails
+  "The tails of value form `f`: a conditional's or a switch's branches, a nil for one that is missing."
+  [f]
+  (if (seq? f)
+    (case (str (first f))
+      ("if" "if-not" "if-instance") (mapcat value-tails (take 2 (concat (drop 2 f) [nil])))
+      ("when" "when-not") [nil (last f)]
+      ("do" "let") (value-tails (last f))
+      "cond" (mapcat value-tails (take-nth 2 (drop 2 f)))
+      "switch" (mapcat value-tails (concat (take-nth 2 (drop 3 f)) (when (odd? (count f)) [(last f)])))
+      [f])
+    [f]))
+
+(defn- unhinted-tail?
+  "Has the conditional or switch form `f` of an Object local a tail that takes no hint (hint): a string, a static field, a class,
+  or in a switch's arm, which conditional's hint does not reach, a field? The compiler sees its own type there:
+  Object u = c ? \"a\" : \"b\" would be a String to m(u)'s overloads (java-layout-2-1224). f itself: a string or a class, or,
+  cast?, a static field, whose widening cast is dropped (Object u = (Object) C.K; C.O of an Object needs none)."
+  [env f cast?]
+  (let [locals (set (vals (:locals env)))
+        switch? (boolean (some #(and (seq? %) (= "switch" (str (first %)))) (tree-seq seq? seq f)))
+        tagged? (fn [x] (some #(and (vector? %) (= :tag (first %))) (f/items x)))]
+    (if-not (seq? f)
+      (or (string? f) (instance? CRef f) (boolean (and cast? (symbol? f) (namespace f))))
+      (boolean (some (fn [x] (or (string? x) (instance? CRef x)
+                                 (and (symbol? x) (or (namespace x) (and switch? (not (contains? locals x)))) (not (tagged? x)))))
+                     (value-tails f))))))
+
 (defn- literal-values
   "The values of form `f` when it is an integer literal, or a ?: whose branches all are (an if, cond or if-instance), else nil."
   [f]
@@ -967,7 +998,12 @@
   takes it as a long: m(1L, 1) of m(int, int) and m(long, int) is written (m 1 1), so it needs its pin (java-layout-1224)."
   [x]
   (let [t (or (:stub-t x) (:t x))
-        vs (when (and (m/type? t) (prim? t) (= "LONG" (tag-name t))) (literal-values (:f x)))]
+        vs (when (and (m/type? t) (prim? t) (= "LONG" (tag-name t))) (literal-values (:f x)))
+        ;; (Object) "a" and "b" of a ?: are Strings to the compiler
+        t (if (and (m/type? t) (not (prim? t)) (m/object? t) (seq? (:f x)) (not-any? #(and (vector? %) (= :tag (first %))) (f/items (:f x)))
+                   (let [ts (remove nil? (value-tails (:f x)))] (and (seq ts) (every? string? ts))))
+            (string-type)
+            t)]
     (if vs (res/arg-node :lit-int vs) (res/arg-node t (:vals x)))))
 
 (defn call-args
@@ -1299,10 +1335,20 @@
       (coerce env x (erasure t))
       (:f x))))
 
-(defn- float-compare-operand [env x]
-  (if (and (#{"INT" "LONG" "SHORT" "BYTE" "CHAR"} (some-> (atype x) tag-name)))
-    (do (note! :conv/float-promotion) (list 'unchecked-float (:f x)))
-    (:f x)))
+(defn- unboxed-operand
+  "Result `x` of a box's type as its value, the unboxing written out ((.longValue x)), else `x` itself."
+  [env x]
+  (let [u (when (and (m/type? (:t x)) (not (prim? (:t x)))) (m/unboxed (:t x)))]
+    (if u (r (unbox-call env (:f x) (:t x)) u) x)))
+
+(defn- float-compare-operand
+  "Operand result `x` of a comparison on float: an integer's value promoted to float, which the comparisons (a double's, SPEC §5.4)
+  do not do, a box's too (Long == float; java-layout-2-1224)."
+  [env x]
+  (let [v (unboxed-operand env x)]
+    (if (#{"INT" "LONG" "SHORT" "BYTE" "CHAR"} (some-> (atype v) tag-name))
+      (do (note! :conv/float-promotion) (list 'unchecked-float (:f v)))
+      (:f x))))
 
 (defn- long-compare-operand
   "Operand result `x` of a comparison on long (parameter type `p`) whose other operand is `y`: an int operand
@@ -1370,9 +1416,9 @@
             sym (op-sym tg (if shift? pa result))]
         (when-not sym (throw (ex-info (str "no operator for " tg " " pa) {})))
         ;; an int shifted by a long: javac's l2i of the distance written out (SPEC 5.4), but of a literal that is an int
-        (let [bf (coerce env b pb)
-              bf (if (and shift? (= "INT" (tag-name pa)) (= "LONG" (tag-name pb))
-                          (not (and (integer? bf) (<= Integer/MIN_VALUE bf Integer/MAX_VALUE))))
+        (let [l2i? (and shift? (= "INT" (tag-name pa)) (= "LONG" (tag-name pb)))
+              bf (coerce env (if l2i? (unboxed-operand env b) b) pb)
+              bf (if (and l2i? (not (and (integer? bf) (<= Integer/MIN_VALUE bf Integer/MAX_VALUE))))
                    (list 'unchecked-int bf)
                    bf)]
           (list (h env sym) (coerce env a pa) bf))))))
@@ -1406,7 +1452,8 @@
       ;; unary numeric promotion written out (+b of a byte is an int: JLS 15.15.3)
       "POS" (if (= :lit-int (:t x))
               x ;; +1: the literal itself, an int constant
-              (r (coerce env x p (and (prim? (:t x)) (not (same? (:t x) p)))) result))
+              (let [v (unboxed-operand env x)] ; of a box its value: +i of an Integer i is an int, null fails (java-layout-2-1224)
+                (r (coerce env v p (and (prim? (:t v)) (not (same? (:t v) p)))) result)))
       "NEG" (if (and (number? (:f x)) false)
               x
               (r (list (h env (case (tag-name p)
@@ -2349,6 +2396,7 @@
         tg (or (local-tag env d init-t)
                (when (and loop? (prim? decl) (not (#{"LONG" "DOUBLE" "BOOLEAN"} (tag-name decl))))
                  (m/prim-sym decl))
+               (when (and init (m/object? decl) (unhinted-tail? env init-f (tr/is? (tr/skip-parens (tr/f d :init)) :TYPECAST))) (type-form env decl))
                ;; the compiler unifies the branches of a conditional by their class chain
                ;; only: javac's type (a common interface) is written
                ;; (and an int switch of literals would be a long)
@@ -2403,12 +2451,29 @@
       (walk t))
     @found))
 
-(defn- cond-chain-form [env pairs decl]
+(defn- cond-chain-form
+  "The value of an if/else chain's `pairs` (assigns-only?) as `decl`; each branch's type is added to the volatile `ts`."
+  [env pairs decl ts]
   (let [[[c e] & more] pairs
-        conv (fn [env e] (coerce env (ex env e) decl))]
+        conv (fn [env e] (let [x (ex env e)] (vswap! ts conj (:t x)) (coerce env x decl)))]
     (if (nil? c)
       (conv env e)
-      (cond-form env c (fn [env'] (conv env' e)) (fn [env'] (cond-chain-form env' more decl))))))
+      (cond-form env c (fn [env'] (conv env' e)) (fn [env'] (cond-chain-form env' more decl ts))))))
+
+(defn- narrower-than-object?
+  "May the compiler give a conditional of branches of types `ts` another type than Object (their classes' common one, a
+  primitive's its box; null's own)? An Object local of such a value is tagged, or a call it is passed to is another overload's
+  (Object u; if (c) u = 1L; else u = 2L; m(u); java-layout-2-1224)."
+  [ts]
+  (let [classes (fn [t]
+                  (let [t (if (= t :lit-int) (int-type) t)
+                        t (when (m/type? t) (erasure (if (prim? t) (m/boxed t) t)))]
+                    (cond
+                      (nil? t) #{}
+                      (m/array? t) #{::array}
+                      :else (disj (set (m/closure-classes t)) (first (m/closure-classes (m/object-type-of t)))))))
+        cs (map classes (remove #(= :null %) ts))]
+    (or (empty? cs) (some (fn [c] (every? #(contains? % c) cs)) (first cs)))))
 
 (declare local-class-binding foldable-if? cond-form dup-sides match-exception-default pattern-instanceof?)
 
@@ -2478,14 +2543,15 @@
                 chain (when (and (nil? (tr/f d :init)) nxt) (assigns-only? nxt sym))]
             (if chain
               (let [decl (erasure (m/stype sym))
-                    init (cond-chain-form env chain decl)
+                    ts (volatile! [])
+                    init (cond-chain-form env chain decl ts)
                     s (local-sym env sym)
                     tg (type-form env (if (tr/var-decl? d) decl (m/stype sym)))
                     env' (add-local env sym s)]
                 (note! :flow/assigned-by-if)
                 [(apply list (h env 'let)
                         [(apply m+ s (concat (when (some #(contains? (assigned-syms %) sym) (subvec more 1)) [:mutable])
-                                             (when-not (m/object? decl) [[:tag tg]])))
+                                             (when (or (not (m/object? decl)) (narrower-than-object? @ts)) [[:tag tg]])))
                          init]
                         (or (seq (stmts env' ctx (subvec more 1))) [nil]))])
               (let [self-ref? (and (tr/f d :init) (refs-sym? (tr/f d :init) sym))
@@ -3018,13 +3084,15 @@
         sym (attr/sym d :local-decl)
         s (local-sym env sym)
         vt (m/stype sym)
+        et (attr/type-of (tr/f t :expr) :types/expr)
         sf (apply m+ s (concat (when (mutable? sym) [:mutable])
                                (annotation-items env (tr/f (tr/f d :mods) :annotations))
                                (let [tf (binding [*skip-anns* (mods-type-anns (tr/f d :mods))]
                                           (type-form env (if (tr/var-decl? d) (erasure vt) vt)))]
-                                 (when-not (and (m/object? vt) (empty? (f/items tf)))
+                                 ;; (Object of an array of another type is written: the binding is the element's type else)
+                                 (when-not (and (m/object? vt) (empty? (f/items tf))
+                                                (not (and (m/array? et) (not (m/object? (m/elemtype et))))))
                                    [[:tag tf]]))))
-        et (attr/type-of (tr/f t :expr) :types/expr)
         ;; a primitive binding over an Iterable of another primitive's box (for (float f :
         ;; Iterable<Integer>)): the element is cast to that box before its unboxing, as javac's
         ;; Lower casts it to the erased type argument; the analysis would cast to the binding's own
