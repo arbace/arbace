@@ -1299,9 +1299,40 @@ template's or a member class of one, a function template's or a local class in o
 a block's declaration whose function type comes by decltype or by a member typedef the parser does not see through is refused so
 even when it does not depend on a template parameter, which is well-formed (`template<class T> struct S { decltype(nf) h; };`,
 which g++ and clang++ take, main's run); a header's such declaration is not taken as a function either, refused by the same name,
-so dropped as a header's refused declaration is; an explicit specialization's member so declared (`template<> decltype(nf)
-S<int>::g;`, what `template<> int S<int>::g(int);` declares, which we take; g++ and clang++ take both, main's run) is taken for a static
-data member's and refused, "no static member g"; the checker is unchanged. Built as recommended, not ruled by the user.
+so dropped as a header's refused declaration is; the checker is unchanged. An explicit specialization's member so declared
+(`template<> decltype(nf) S<int>::g;`, what `template<> int S<int>::g(int);` declares; g++ and clang++ take both, main's run), refused
+before as a static data member's, "no static member g", is the member function's since cpp-headers-6-1224 (below). Built as
+recommended, not ruled by the user.
+
+**What the standard headers ask (cpp-headers-6-1224).** Main's census of real programs' headers (a58e's programs r01a, r02a, r02b,
+r04a and r06a, and l1 and l2 of the limits census) found six loud refusals, and cpp-decltype-function-1224 named a seventh, (e).
+Each is cured in the code generator, the checker unchanged, each with its row in `test/cpp/selftest/silent/` (`hdr6-*.cpp`,
+`fn-type-espec-member.cpp`) whose output is g++ 15.2's and clang++ 23's, alike (main's runs): (a) `T (&&)[N]` and `const T (&)[N]`
+deduce T and N from a braced list ([temp.deduct.call]/1, template.ae's P'[N] clause, the checker's before), so
+`std::to_array({3, 1, 2})` and `f({3, 1, 2})` are called (before, "no viable function among 0 for 1 arguments"); (b) the aggregate
+deduction candidate of a class whose last element is a base pack expansion, `template<class... T> struct ov : T... { using
+T::operator()...; }` deduced from lambdas, std::visit's overload set ([over.match.class.deduct]/1.5 and /1.8 with P2082R1: the
+trailing pack takes all the remaining items; before, "no viable constructor or deduction guide"); (c) a conversion function's
+implicit object parameter takes the object's volatile as it takes its const ([over.match.funcs]/4, [over.ics.rank]/3.2.6), so
+<atomic>'s `operator int() const` is chosen before `operator int() const volatile` for an object that is not volatile, and the
+volatile one alone for a volatile object (before, an ambiguous conversion); (d) <cmath>'s `__builtin_NAME` of double, float (f) and
+long double (l) calls the C library's NAME, as clang calls them under -fmath-errno, for acos to tgamma, atan2 to remainder, fma,
+ldexp, scalbn, scalbln, ilogb, lrint, lround, llrint, llround, modf, remquo and nexttoward (before, "unknown name
+__builtin_sqrt"); (e) the explicit specialization above; (f) an object called through its conversion to a pointer or a reference
+to function, or a reference to a pointer to function: the surrogate call functions ([over.call.object]/2-3), the one the
+arguments' conversions make best called through the conversion's result (before, "no operator()"); (g) init-capture packs,
+`[...u = e]` and `[&...u = e]` ([expr.prim.lambda.capture]/17): an init-capture for each element of the expansion, and the name a
+pack of those members, which the body's expansions, folds and sizeof... take (before, "a variable the lambda does not capture").
+Limits, by name: (b) not when an element before the pack is an array or an aggregate ("a guide not deduced by the slice"), an item
+is a braced list ("no viable constructor or deduction guide") or designated, or the pack is not the last element, as before; (d)
+not the type-generic builtins (isnormal), GCC's powi, nor the _Float128 and _Float16 forms of <cmath>'s other overloads ("unknown
+name", as before); (f) an operator() that is viable is called as before, though a surrogate call function whose arguments convert
+better makes the two ambiguous ([over.match.best]: the surrogate's object converts by a conversion function, never better than
+the member's): clang++ 23 refuses l1's `m(3)` of `operator F()` beside `operator()(long)` as ambiguous, where g++ 15.2 and ours call
+the member; a conversion function template gives no surrogate, and a braced or pack-expanded argument is refused, "no operator()",
+as before; (g) the parenthesized and braced init-capture packs (`...u(e)`, `...u{e}`) are refused, "capture of ...u(e)", and a
+nested lambda that names an init-capture pack, "an init-capture pack named in a nested lambda" (a plain init-capture named there
+crashes the code generator, a path this branch leaves as it was). Built as recommended, not ruled by the user.
 
 ## 16. Coverage
 

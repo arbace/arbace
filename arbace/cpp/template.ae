@@ -1391,7 +1391,7 @@
                   (let [_ (next!) _ (next!) nm (str/trim (run "(" ")"))
                         [[_ e]] (packs-named scope [nm])]
                     (if e
-                      (count (or (:elems e) (:ids e)))
+                      (count (or (:elems e) (:ids e) (:ents e)))
                       ;; (cpp-s13: in a signature, its parameter's index for the mangling, Itanium's sZ <template-param>)
                       (let [x (first (sema/lookup scope nm))
                             i (cond (and (= :type (:e x)) (= :tparam (:k (:ty x)))) (:i (:ty x))
@@ -3175,18 +3175,18 @@
   [scope nms]
   (distinct (for [nm nms
                   :let [e (first (sema/lookup scope nm))
-                        e (if (or (nil? e) (#{:pack :varpack} (:e e)) (sema/checking?)) e
+                        e (if (or (nil? e) (#{:pack :varpack :cappack} (:e e)) (sema/checking?)) e
                             (loop [s scope]
                               (cond (nil? s) e
                                     (.get ^java.util.HashMap (:names s) nm) (if (:elements s) (recur (:parent s)) (if (identical? s scope) e (first (sema/lookup s nm))))
                                     :else (recur (:parent s)))))]
-                  :when (#{:pack :varpack} (:e e))]
+                  :when (#{:pack :varpack :cappack} (:e e))]
               [nm e])))
 
 (defn- elementwise
   "The scopes over `scope` binding each pack of `packs` to its i-th element, for each i."
   [scope packs]
-  (let [ns (distinct (map (fn [[_ e]] (count (or (:elems e) (:ids e)))) packs))]
+  (let [ns (distinct (map (fn [[_ e]] (count (or (:elems e) (:ids e) (:ents e)))) packs))]
     ;; (cpp-sema-const, the checker: [temp.variadic]/7, the packs an expansion's pattern names have one number of elements,
     ;; else ill-formed -- in a deduction a substitution failure: GCC's "mismatched argument pack lengths while expanding";
     ;; cpp0x/variadic10.C's `tuple<pair<Outer, Inner>...>`)
@@ -3197,7 +3197,7 @@
     (for [i (range (or (first ns) 0))]
       (let [s (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope) :elements true)]
         (doseq [[nm e] packs]
-          (enter! s nm (if (= :varpack (:e e)) {:e :var :id (nth (:ids e) i) :pos -1} (arg-entity {:kind (:kind e)} (nth (:elems e) i)))))
+          (enter! s nm (case (:e e) :varpack {:e :var :id (nth (:ids e) i) :pos -1} :cappack (nth (:ents e) i) (arg-entity {:kind (:kind e)} (nth (:elems e) i)))))
         s))))
 
 (defn expand-type-pack
@@ -4171,8 +4171,10 @@
                           ;; [temp.deduct.call]/1: P' deduced from each element in turn, a nested list for an array P' likewise;
                           ;; more elements than N surely no conversion: cpp2a/class-deduction-aggr11.C's E e3{{1, 2, 3, 4}} of
                           ;; the guide E(T (&&)[2][2]); a deduction that succeeds left unsure as before, the list's conversion
-                          ;; to the array reference the slice's overload resolution does not rank)
-                          (and (sema/checking?) (= :init-list (:op e)) (seq (:items e))
+                          ;; to the array reference the slice's overload resolution does not rank; cpp-headers-6-1224: the code
+                          ;; generator's too, `std::to_array({3, 1, 2})` of to_array(_Tp (&&)[_Nm]) and f(T (&&)[N]) of a braced
+                          ;; list, refused before as no viable function)
+                          (and (= :init-list (:op e)) (seq (:items e))
                                (let [q (abi/unq (abi/non-ref (abi/unq P)))] (and (abi/arr? q) (or (number? (:n q)) (tparam-of? (:n q) tid)))))
                           (letfn [(arr [q e]
                                     (let [P1 (:of q) u1 (abi/unq P1)]
@@ -5617,7 +5619,7 @@
   still dependent {:dep the-pack-entity :n index-or-form}; `kind` :type or :expr (the refusal's class outside the checker)."
   [scope ^String nm f kind]
   (let [e (first (sema/lookup scope nm))
-        k (cond (= :varpack (:e e)) (count (:ids e)) (= :pack (:e e)) (count (:elems e)) :else nil)]
+        k (cond (= :varpack (:e e)) (count (:ids e)) (= :cappack (:e e)) (count (:ents e)) (= :pack (:e e)) (count (:elems e)) :else nil)]
     (if (nil? k)
       (if (and e (or (dependent? (:ty e)) (#{:nttp :texpr} (:e e))))
         {:dep e :n (try (const-form scope f) (catch arbace.lang.ExceptionInfo _ f))}
@@ -5659,7 +5661,7 @@
       (sema/fail :expr "a pack index of a dependent pack")
       (let [[e i] res
             s (new-scope :tparams (:scope ctx) :internal (:internal (:scope ctx)) :cls (:cls (:scope ctx)))]
-        (enter! s nm (if (= :varpack (:e e)) {:e :var :id (nth (:ids e) i) :pos -1} (arg-entity {:kind (:kind e)} (nth (:elems e) i))))
+        (enter! s nm (case (:e e) :varpack {:e :var :id (nth (:ids e) i) :pos -1} :cappack (nth (:ents e) i) (arg-entity {:kind (:kind e)} (nth (:elems e) i))))
         (sema/analyze (assoc ctx :scope s) r)))))
 
 (declare template-id)
@@ -6449,7 +6451,7 @@
             ;; <tuple>'s __tuple_concater, each has as many parameters as the packs its type names have elements)
             size (fn [p] (let [sc (or (:def-scope f) (:scope f))
                                ps (packs-named sc (distinct (re-seq #"[A-Za-z_]\w*" (str (get-in p [:type :qualType])))))
-                               k (distinct (map (fn [[_ e]] (count (or (:elems e) (:ids e)))) ps))]
+                               k (distinct (map (fn [[_ e]] (count (or (:elems e) (:ids e) (:ents e)))) ps))]
                            (when-not (= 1 (count k)) (fail :pack "the size of the parameter pack " (:name p) " of " (:name f)))
                            (first k)))
             sizes (if (next (filter true? packed)) (mapv (fn [p pack?] (when pack? (size p))) pn packed) (mapv #(when % (- total (dec (count pn)))) packed))
@@ -7688,6 +7690,15 @@
     (and (sema/checking?) (:espec c) (not= "VarDecl" (:kind n)) (string? (:name n))
          (some #(= :tmpl (:e %)) (sema/lookup (:scope c) (:name n))))
     (explicit-fn-spec! (:scope c) n (:id cls))
+    ;; (cpp-headers-6-1224, the code generator: a member function's explicit specialization declared by its function type,
+    ;; `template<> decltype(nf) S<int>::g;` -- [dcl.fct]/16, the declaration a function's, as `template<> int S<int>::g(int);`
+    ;; is, which g++ 15.2 and clang++ 23 take: a declaration without an initializer of no static member's name whose type is a
+    ;; function type, taken as the member function's (its type's error its own, not swallowed); before, "no static member g")
+    (and (not (sema/checking?)) (= "VarDecl" (:kind n)) (nil? (first (kids n))) (string? (:name n))
+         (not-any? #(= (:name (sema/var* %)) (:name n)) (:statics c))
+         (let [ty (sema/resolve-type (:scope c) (get-in n [:type :qualType]))]
+           (and (map? ty) (abi/fn? (abi/unq ty)))))
+    (explicit-member-spec! scope (-> n (assoc :kind "CXXMethodDecl") (dissoc :init :_args :_ctad :constexpr :tls :_constinit)))
     (= "VarDecl" (:kind n))
       (let [vid (or (some #(when (= (:name (sema/var* %)) (:name n)) %) (:statics c))
                     ;; (cpp-sema-tmpl, the checker: [temp.expl.spec]/? with [class.mem.general]/? : a specialization's member the
@@ -10209,8 +10220,24 @@
         elems (map #(subvec (vec %) 0 2) elems0)
         n (count items)
         ss (delay (guide-scope (:scope t) (vec (:params t)) nil -2 pat))
-        elem-ty (fn [qt] (try (binding [sema/*cutoff* Long/MAX_VALUE] (sema/resolve-type @ss qt)) (catch arbace.lang.ExceptionInfo _ nil)))]
+        elem-ty (fn [qt] (try (binding [sema/*cutoff* Long/MAX_VALUE] (sema/resolve-type @ss qt)) (catch arbace.lang.ExceptionInfo _ nil)))
+        ;; (cpp-headers-6-1224, the code generator: P2082R1's [over.match.class.deduct]/1.5 and /1.8, a trailing element that is a
+        ;; base pack expansion `T...` corresponds to all the remaining items, its parameters one function parameter pack T...: the
+        ;; overload set of lambdas for std::visit, `template<class... T> struct ov : T... { using T::operator()...; }` of
+        ;; `ov o{[](int) {...}, [](double) {...}}`, refused before, "no viable constructor or deduction guide"; the elements before
+        ;; it of types that are no array nor aggregate, no item a braced list or designated)
+        pk-cand (when (and (not (sema/checking?)) (seq elems0) (nth (last elems0) 2) (pk-plain? (last elems0))
+                           (not-any? #(nth % 2) (butlast elems0)) (>= n (dec (count elems0)))
+                           (not-any? #(or (:desigs %) (#{:pack-exp :init-list} (:op %))) items))
+                  (let [pre (vec (butlast elems0)) pnm (str/trim (str (first (last elems0))))]
+                    (when (every? (fn [[qt]] (let [ty (elem-ty qt)]
+                                               (and ty (not (abi/arr? ty)) (or (dependent? ty) (not (and (abi/class? ty) (sema/aggregate? ty)))))))
+                                  pre)
+                      {:kind :aggr :scope (:scope t) :pattern-of pat :params (vec (:params t)) :defaults []
+                       :mk (fn [s] {:k :fn :ret abi/void
+                                    :ps (into (mapv (fn [[qt]] (sema/resolve-type s qt)) pre) (expand-type-pack s (symbol pnm)))})})))]
     (cond
+      pk-cand pk-cand
       (and (sema/checking?) (some #(nth % 2) elems0)) (let [r (cx-aggr-trailing-pack t elems0 items)] (when-not (= ::conflict r) r))
       (some (fn [[qt nm]] (or (nil? qt) (nil? nm) (re-find #"\.\.\.|\(anonymous|\(unnamed" qt))) (take n elems)) :unsure
       ;; (queue 526, the checker, these three: a pack expansion among the bases, P2082R1's pack elements, which the slice does not model:
