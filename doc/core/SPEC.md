@@ -35373,8 +35373,22 @@ generator's fault when the VerifyErrors are not exactly the refused classes' fir
 are not stable from run to run (an uninitialized object's identity hash, Cduninit_82 rows 1 and 2), which is why they are masked
 and not compared.
 
-**The judge on the 200**: 112 pass, 0 faulty, 0 crashed, 0 the generator's; 19 refused whole by name (extend 19); 69 programs
-host-seed (133 rows); 4 rows known (nan-payload 4); 207 VerifyError events of 89 programs, the core's not.
+**The judge on the 200** (judged again from the same lines after ad027's notes, no rerun): 113 pass, 0 faulty, 0 crashed, 0 the
+generator's; 19 refused whole by name (extend 19); 68 programs host-seed (133 rows); 4 rows known (nan-payload 4); 207
+VerifyError events of 89 programs, the core's not. The host-seed rows are this host's three readings, each of stage 0's older
+runtime (§52.2): NoSuchFieldError as IncompatibleClassChangeError, BootstrapMethodError as LinkageError, NoClassDefFoundError
+without its cause.
+
+**ad027's notes on the judge**, cured: (a) a known row forgave any difference in its row; now its class says what alone it
+forgives (`known-classes`; nan-payload: the rows' tokens pairwise equal, or integers differing by a nonzero multiple of 2^22
+modulo 2^32, the quiet bit through the program's int hashes, as many tokens each side), a class with no entry forgiving
+nothing; (b) a program whose only differences were known rows was counted host-seed (0 rows); it passes, its known rows noted
+(`{:known [ROW ...]}`): Cdindy_76 moved to pass (Cdindy_38, 56 and 58 have host-seed rows too); (c) "programs
+printing nothing" counted a program when either side was blank; now both (one blank side is a row that differs, faulty). The
+judge's own logic has its controls (`logic-controls`, on every kept run, ad027's synthetic cases), each failing under its
+mutant: the generator's check (VerifyErrors as many as the refused classes; ad027's mutant m1, the check dropped, had passed the
+kept run), the floor (100 programs throwing alike fail, 99 pass), a known row's narrowness (a nan-payload row with another token
+changed is a fault; the quiet bit alone passes, its program a pass) and the blank sides.
 
 **Each family's rows** (the judge's line a family, main's check of 12-24): rows equal by a value, equal only as both threw alike,
 refused, programs refused alike, host-seed, the verifier's, known, faulty, empty, and programs that printed nothing; and a floor,
