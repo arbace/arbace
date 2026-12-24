@@ -337,11 +337,12 @@
 
 (defn section-member!
   "c-words-1224: the static IDX (SIZE ALIGN, RO a code of ro-code's) one of section s's objects, placed in its block at the link's end
-  (section-blocks!)."
-  [s ix size align ro nm]
+  (section-blocks!) by `ord`, [UNIT J]: GNU ld's, each input file's section in the link's order, in the file the objects as
+  declared (J their place among the unit's file-scope objects, a static local's after them as the link meets it)."
+  [s ix size align ro nm ord]
   (when s
     (let [^java.util.Map ss (:sections *p*)]
-      (.add ^ArrayList (or (.get ss s) (let [l (ArrayList.)] (.put ss s l) l)) [ix size align ro nm]))))
+      (.add ^ArrayList (or (.get ss s) (let [l (ArrayList.)] (.put ss s l) l)) [ix size align ro nm ord]))))
 
 (defn- static-idx
   "A static object's index, allocated (SIZE ALIGN RO) when new; ro true, false or :tls (a thread-local object). Its name: nm,
@@ -361,7 +362,7 @@
              (let [i (next-static key)]
                (.put ss key i)
                (emit! (list 'static i size align (ro-code ro) nm))
-               (section-member! sec i size align (ro-code ro) nm)
+               (section-member! sec i size align (ro-code ro) nm [(or (:idx *u*) 0) Long/MAX_VALUE])
                i)))))))
 
 ;; Queue 885 (after-tag 288): the statics a function or an object's initializer makes of no name of its own (a static local, a
@@ -5774,7 +5775,8 @@
 
 (defn- unit-names
   "The unit's file-scope names: {:weak the names a declaration makes weak, in any scope, :defined the objects and functions it defines (a
-  tentative definition included)}, cached by its forms (the same ones, not equal ones)."
+  tentative definition included), :sections {NAME SECTION} the section the first file-scope declaration that names one gives
+  (c-words-1224)}, cached by its forms (the same ones, not equal ones)."
   []
   (let [fs (:forms *u*)]
     (if (nil? fs)
@@ -5796,7 +5798,9 @@
                    :defined (set (for [[d e m] ds
                                        :when (or (= 'c/defn (first d))
                                                  (and (= 'c/var (first d)) (or (> (count d) 2) (not (:extern m)))))]
-                                   (:name e)))}]
+                                   (:name e)))
+                   :sections (reduce (fn [acc [_ e m]] (let [s (section-name m)] (cond-> acc (and s (not (contains? acc (:name e)))) (assoc (:name e) s))))
+                                     {} ds)}]
             (.put ^java.util.Map unit-names-cache fs [(java.lang.ref.WeakReference. fs) v])
             v)))))
 
@@ -5837,6 +5841,15 @@
                      (every? const-free? x))
         (vector? x) (every? const-free? x)
         :else (let [e (ident-entry x)] (not (and e (= :obj (:kind e)) (not (:constexpr (:m e))))))))
+
+(defn- decl-section
+  "c-words-1224: the section of e's declaration of metadata m, else of the unit's (*u*'s) first file-scope declaration of its name
+  that names one: gcc's declarations merged (adfca's s2, `extern int later S(\"ext\"); int later = 9;`, which ci laid out of any
+  section). CI_WORDS_MUTANT=sectdecl: m's alone."
+  [e m]
+  (or (section-name m)
+      (when-not (= "sectdecl" (System/getenv "CI_WORDS_MUTANT"))
+        (get (:sections (unit-names)) (:name e)))))
 
 (defn- weak-entry? "Whether e is weak, true or false: a fragment's candidate has it, compared with another emission's (llvm-direct)." [e]
   (boolean (or (contains? (:weak (unit-names)) (:name e)) (some #(= "weak" (first %)) (chk/decl-attr-items (:m e))))))
@@ -7009,6 +7022,17 @@
                       (.put (if (:obj d) defs chosen) own (assoc d :k own :kept k))
                       [own nm]))))))
 
+(defn- section-shadows!
+  "c-words-1224: a unit's definition in a section that the link does not take (a weak one another unit's overrides) keeps its bytes
+  in its file's section, as ld keeps them, under no name (adfca's s9a and s9b: `__attribute__((weak)) S(\"ov\") int w1 = 1;` and
+  another unit's `S(\"ov\") int w1 = 100;`, ld's section 1 2 7 100 6, ci's 100 2 7 6): into `defs` under [UNIT KEY], alias-target!'s
+  kept form, its initializer its own. `cands` in the link's order, `mine` link-objects'. CI_WORDS_MUTANT=sectweak: none kept."
+  [cands ^HashMap mine ^java.util.Map defs]
+  (when-not (= "sectweak" (System/getenv "CI_WORDS_MUTANT"))
+    (doseq [c cands :let [k (:k c) w (.get defs k)]
+            :when (and (:section c) (not (:common c)) (identical? c (.get mine [(:u c) k])) w (not= (:u w) (:u c)) (not (link-spare? c)))]
+      (.put defs [(:u c) k] (assoc c :k [(:u c) k] :kept k)))))
+
 (defn- link-aliases!
   "The aliases `chosen` takes: a function's key into fn-alias (item 281: it is its target's function, fn-target), an object's target's
   key into the candidate's :to. In the link's order (each candidate's unit, then its :j, its place among them; c-static-order-1223:
@@ -7070,7 +7094,7 @@
   [e m tentative]
   (let [as (set (map first (chk/decl-attr-items m)))
         weak (weak-entry? e)]
-    {:weak weak :obj true :tls (boolean (:thread_local m)) :section (section-name m)
+    {:weak weak :obj true :tls (boolean (:thread_local m)) :section (decl-section e m)
      :common (boolean (and tentative (not weak) (or (as "common") (:common *u*)) (not (as "nocommon")) (not (as "section"))
                            (not (:thread_local m))))}))
 
@@ -7104,10 +7128,12 @@
   the members' bytes, each at its alignment, an alias at its offset; __start_S at the block and __stop_S at its end, wherever the
   program names them (their (at IDX 0) taken back). A section of functions (:fsections): its bounds the lowest of their addresses
   and 16 bytes past the highest (crt.Text + 16 * ID). A section of read-only and writable objects, or of objects and functions, is
-  gcc's \"section type conflict\"; a thread-local object in one is refused by name. CI_WORDS_MUTANT=sections: none placed."
+  gcc's \"section type conflict\"; a thread-local object in one is refused by name. The blocks' aliases come before the link's own: an alias command takes its target's place when it comes,
+  and an object alias of a member (`extern int fa __attribute__((alias(\"first\")))`, adfca's s10) is the member's place in the
+  block. CI_WORDS_MUTANT=sections: none placed; sectorder: the blocks' aliases after the link's."
   []
   (when-not (= "sections" (System/getenv "CI_WORDS_MUTANT"))
-    (let [^HashMap ss (:statics *p*) ^ArrayList undef (:undefined *p*) ^ArrayList als (:aliases *p*)
+    (let [^HashMap ss (:statics *p*) ^ArrayList undef (:undefined *p*) als (ArrayList.)
           bound! (fn [nm cmd] ; the bound nm, when the program names it: cmd of its index
                    (when-let [ix (.get ss [:obj nm])]
                      (.removeIf undef (reify java.util.function.Predicate (test [_ x] (= ix (second x)))))
@@ -7119,7 +7145,8 @@
           (refuse :by-design "a thread-local object in section " s " (SPEC §14)"))
         (when (next (distinct (map #(nth % 3) ms)))
           (refuse :checker (nth (first (filter #(not= (nth % 3) (nth (first ms) 3)) ms)) 4) " causes a section type conflict (section " s ")"))
-        (let [al (reduce max 1 (map #(long (nth % 2)) ms))
+        (let [ms (if (= "sectweak" (System/getenv "CI_WORDS_MUTANT")) ms (sort-by #(nth % 5) (vec ms)))
+              al (reduce max 1 (map #(long (nth % 2)) ms))
               [offs total] (reduce (fn [[os off] [_ size align]]
                                      (let [a (long (max 1 align)) o (* a (quot (+ (long off) (dec a)) a))]
                                        [(conj os o) (+ o (long size))]))
@@ -7133,7 +7160,10 @@
           (when (seq ids)
             (let [lo (+ 0x400000 (* 16 (long (apply min ids)))) hi (+ 0x400000 (* 16 (inc (long (apply max ids)))))]
               (bound! (str "__start_" s) #(.add undef (list 'at % lo)))
-              (bound! (str "__stop_" s) #(.add undef (list 'at % hi))))))))))
+              (bound! (str "__stop_" s) #(.add undef (list 'at % hi)))))))
+      (if (= "sectorder" (System/getenv "CI_WORDS_MUTANT"))
+        (.addAll ^ArrayList (:aliases *p*) als)
+        (.addAll ^ArrayList (:aliases *p*) 0 als)))))
 
 (defn- cdtor-refs
   "The arrays' references as unimplemented-builtin's candidates: the runtime calls each function (a nested one's code is its
@@ -7211,7 +7241,7 @@
                               (let [k (body-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
                                 (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) (fn-sig (:t e)))}
                                   (> (long (or (:dalign e) 0)) 16) (assoc :align (:dalign e))
-                                  (section-name (chk/decl-meta d)) (assoc :section (section-name (chk/decl-meta d)))
+                                  (decl-section e (chk/decl-meta d)) (assoc :section (decl-section e (chk/decl-meta d)))
                                   (or (contains? inl (global-key e)) (contains? lazy k)) (assoc :inline true)
                                   un (assoc :unreached (vec un))
                                   true (assoc :item item)))))))
@@ -7522,7 +7552,7 @@
                                           (case (first spec)
                                             :n (let [[_ size align ro nm sec] spec ix (next-static [:n i l])]
                                                  (emit! (list 'static ix size align ro nm))
-                                                 (section-member! sec ix size align ro nm)
+                                                 (section-member! sec ix size align ro nm [i Long/MAX_VALUE])
                                                  ix)
                                             :str (let [[_ n esize hx] spec k [esize hx] ^HashMap ss (:strings *p*)]
                                                    (or (.get ss k)
@@ -7554,7 +7584,8 @@
       (let [os (vec (for [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
                       (cond-> (assoc c :k (rk i (:k c)) :u i :j j :obj true :own (or (nil? own) (boolean (own i))) :spare (spare i)) (:cx c) (assoc :cx [i j]))))]
         (when own (link-twice! (concat linked os)))
-        (.putAll defs (link-objects os chosen mine)))
+        (.putAll defs (link-objects os chosen mine))
+        (section-shadows! os mine defs))
       (link-weak-gone! chosen defs weak)
       (link-aliases! mine chosen defs (fn [c] (when-let [te (:te c)] [(rk (:u c) (:k te)) (:name te)])))
       ;; fp-flags-1224: the mark, before any other command
@@ -7570,7 +7601,8 @@
         (when-let [x (some :ex (or (:commons c) [c]))] (throw-ex x))
         (let [most (fn [f] (reduce max (map f (or (:commons c) [c]))))
               ix (static-idx [:obj k] (most :size) (most :align) (:ro c))]
-          (section-member! (:section c) ix (most :size) (most :align) (ro-code (:ro c)) (str (if (vector? k) (last k) k)))))
+          (section-member! (:section c) ix (most :size) (most :align) (ro-code (:ro c)) (str (if (vector? k) (last k) k))
+                           [(:u c) (:j c)])))
       (link-tls-aliases! chosen defs)
       (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] (init-order defs)]
@@ -7717,7 +7749,8 @@
               (take! {:k k :u (:idx u) :own (own-unit? u) :spare (spare (:idx u)) :asm af :weak (:weak af) :e e})))))
       (doseq [[k c] chosen :when (and (:f c) (not (:alias c)))]
         (fn-align! k (:dalign (:e c)))
-        (when (= 'c/defn (first (:f c))) (fsection-member! (section-name (chk/decl-meta (:f c))) k)))
+        (when (= 'c/defn (first (:f c)))
+          (fsection-member! (binding [*u* (units (:u c))] (decl-section (:e c) (chk/decl-meta (:f c)))) k)))
       ;; the objects: each symbol's definition
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
@@ -7725,12 +7758,13 @@
             (when (and e (= :obj (:kind e)) (#{:x :i} (:linkage e)) (not (second (decl-attrs (meta (second f))))))
               (let [has-init (> (count f) 2) def (boolean (tentative-or-def? f e))]
                 (when (or has-init def)
-                  (.add oc (cond-> (merge {:k (global-key e) :u (:idx u) :own (own-unit? u) :spare (spare (:idx u)) :e e :f f :init has-init :def def
+                  (.add oc (cond-> (merge {:k (global-key e) :u (:idx u) :j j :own (own-unit? u) :spare (spare (:idx u)) :e e :f f :init has-init :def def
                                            :open (and (not has-init) (open-array? (:t e)))}
                                           (link-attrs e (chk/decl-meta f) (not has-init)))
                              (:constexpr (:m e)) (assoc :cx [(:idx u) j])))))))))
       (when own (link-twice! (concat linked oc)))
       (.putAll defs (link-objects (vec oc) chosen mine))
+      (section-shadows! oc mine defs)
       (link-weak-gone! chosen defs weak)
       (link-aliases! mine chosen defs (fn [c] (let [u (units (:u c))]
                                                 (binding [*u* u] (when-let [te (sym-entry u (:alias c))] [(global-key te) (sym-name te)])))))
@@ -7748,7 +7782,8 @@
                              [(if open (max 1 (size-of (:of (under t)))) (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2)))))) (obj-align e t) ro]))))]
           (let [size (reduce max (map first places)) al (reduce max (map second places)) ro (nth (first places) 2)
                 ix (static-idx [:obj k] size al ro)]
-            (section-member! (:section d) ix size al (ro-code ro) (str (if (vector? k) (last k) k))))))
+            (section-member! (:section d) ix size al (ro-code ro) (str (if (vector? k) (last k) k))
+                             [(:u d) (:j d)]))))
       (link-tls-aliases! chosen defs)
       (cdtor-arrays! cdtors libc-start)
       (.addAll dcands ^java.util.Collection (vec (cdtor-refs cdtors)))
