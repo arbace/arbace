@@ -16,8 +16,8 @@
     ^{:tag (array 4 uint64)} info
     ^{:tag bool} lost))
 
-(go/method sigQueued "sigQueued is how many signals are queued for the program, the process's and each thread's: what RLIMIT_SIGPENDING bounds
-(Linux counts the user's, all processes together: a named limit).
+(go/method sigQueued "sigQueued is how many signals are queued for the program, the process's and each thread's, its running vfork children's too:
+what RLIMIT_SIGPENDING bounds (Linux counts the user's, all processes together: a named limit).
 " ^uint64 [^{:tag (* Sys)} s]
   (let [n (conv uint64 0)
         add (fn [^uint64 set ^{:tag (slice sigEnt)} ents]
@@ -28,16 +28,32 @@
                 (cond
                   (and (>= (.-sig e) sigRTMin) (not (.-lost e))) (inc! n)
                   (and (< (.-sig e) sigRTMin) (.-lost e)) (dec! n))))
+        ^{:tag (slice (* process))} seen (zero (slice (* process)))
+        ;; the processes out of place, p and those it is a vfork child of, and what the threads waiting for them keep (forkState)
+        procs (fn [^{:tag (* process)} p]
+                (for [] (!= p nil) (set! p (.-up p))
+                  (range [_ o seen]
+                    (when (== o p)
+                      (return)))
+                  (set! seen (append seen p))
+                  (when (!= p (.-proc s))
+                    (add (.-pending p) (.-sigents p)))
+                  (when (!= (.-by p) nil)
+                    (add (.-own (.-by p)) (.-ownents (.-by p))))))
         q (.-Sched s)]
     (add (.-pending s) (.-sigents s))
+    (procs (.-proc s))
     (when (== q nil)
       (add (.-ownpend s) (.-ownents s))
       (return n))
     (add (.-sigpend (.-Cur q)) (.-sigents (.-Cur q)))
+    (procs (.procOf s (.-Cur q)))
     (range [_ t (.-run q)]
+      (procs (.procOf s t))
       (when (!= t (.-Cur q))
         (add (.-sigpend t) (.-sigents t))))
     (range [_ t (.-blocked q)]
+      (procs (.procOf s t))
       (when (!= t (.-Cur q))
         (add (.-sigpend t) (.-sigents t))))
     (return n)))

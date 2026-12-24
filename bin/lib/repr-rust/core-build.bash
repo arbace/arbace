@@ -253,7 +253,7 @@ core_attrs_key() {
   local lib=$1
   { cat "$root/test/rust/front/core-attrs.txt"
     (cd "$lib/core/src" && grep -v '^#' "$root/test/rust/front/core-attrs.txt" | xargs sha256sum)
-    (cd "$root" && sha256sum arbace/rust/front/{expand,expand_derive,expand_format,resolve,lower,collect,core_check,mono}.ae \
+    (cd "$root" && sha256sum arbace/rust/front/{ast_pretty,pp,expand,expand_derive,expand_format,resolve,lower,collect,core_check,mono}.ae \
        arbace/repr/rust.ae $(find arbace/repr/rust -name '*.ae' | LC_ALL=C sort))
     cat "$(records_front)/std-iface.edn" | sha256sum; } | sha256sum | cut -c1-64
 }
