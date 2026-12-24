@@ -2369,6 +2369,7 @@
   ;; (:env GATE_CLEAN_INNER, which the clean run's inner gate sets): the keyed --full after it, unset, runs the
   ;; held tests at the default limit, once per held list. The clean record alone carries no confirmation: a
   ;; keyed --full must pass between the clean run and the tag (or the held ids run by hand).
+  ;; (skips-1224, by design: DEFERRED under the audit alone, said by name; the keyed --full after the clean run runs the held tests)
   {:name java-held :mem-gib 1 :phase :full :chain java :needs [go-build javac-tool] :uses ["java-judge/held.txt"]
    :cmd "if [ -n \"${GATE_AUDITED:-}\" ]; then echo \"java-held: DEFERRED, not run under the audit (strace): the keyed gate after the clean run runs the held tests untraced; held now: $(paste -sd' ' \"$GATE_OUTS/java-judge/held.txt\")\"; elif [ -s \"$GATE_OUTS/java-judge/held.txt\" ]; then env JAVA_CHECK_EXE=\"$GATE_EXE\" REPR_JAVA_EXE=\"$GATE_JAVAC\" JAVA_CHECK_FORMS=\"$GATE_JAVA_FORMS\" bin/java-check --levels interp --only \"^($(paste -sd'|' \"$GATE_OUTS/java-judge/held.txt\")) \"; else echo 'java-held: no test held'; fi"
    :hosts [:prog :stage0] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
@@ -5047,8 +5048,17 @@
   ;; 2 elsewhere): the host :amd64. MEASURED (cr12-merge-1222.md: 157 s, 20 rows; cr12-exe-1222.md: about 4 minutes); GOMEMLIMIT 3GiB
   {:name core-native-exe-sample :mem-gib 3 :phase :full :cmd "bin/core-kernel native-exe-sample"
    :hosts [:stage0 :amd64] :never-loads [arbace.j2g]
-   :inputs [:lib-tools :tools :c "bin/core-kernel" "bin/lib/core/native-exe" "test/core/exe/" "test/core/kernel/" "test/core/flat.edn"]
+   :inputs [:lib-tools :tools :c "bin/core-kernel" "bin/lib/core/native-exe" "bin/lib/core/workdir-lock.bash" "test/core/exe/" "test/core/kernel/" "test/core/flat.edn"]
    :summary ["^core|^   FAIL" 12]}
+  ;; skips-1224 (b): the six arm64 programs a64i cannot run (sig, thr, atom, stacks, volsig, volov: timers, fork, millions of
+  ;; atomic turns) built and run by an arm64 processor against their records, and the mutant atom-clobber caught; seven rows. On an
+  ;; arm64 CPU alone (the option exits 2 elsewhere): the host :arm64, absent on amd64, never passed there. MEASURED (skips-1224, the VM,
+  ;; under a 4 GiB ulimit -v): 249 s, 2.2 GiB, past two minutes, so weekly; thr, atom and stacks ran out of memory there
+  ;; (about 2.1 GB of heap), so :mem-gib 6, their builds owed to the weekly run
+  {:name core-native-exe-arm64 :mem-gib 6 :phase :weekly :cmd "bin/core-kernel native-exe-sample --arm64-native"
+   :hosts [:stage0 :arm64] :never-loads [arbace.j2g]
+   :inputs [:lib-tools :tools :c "bin/core-kernel" "bin/lib/core/native-exe" "bin/lib/core/workdir-lock.bash" "test/core/exe/" "test/core/kernel/" "test/core/flat.edn"]
+   :summary ["^core|^   FAIL" 8]}
   ;; Provenance (SPEC.md §38, core-prov-1222): an instruction, a fault and a passed operation back to the crop's form and line; the
   ;; images and executables the same bytes with and without --pc on both ISAs and the allocator's three modes; the controls and
   ;; mutants (86 rows). MEASURED (core-prov-1222.md: about 2 min; the merged tree 2026-12-22: 2 min 20 s); peak not measured,
@@ -5357,9 +5367,10 @@
    ;; amd64's meaning table (SPEC.md §46): every record of it by the statements, by this processor and by x86i, the traps and the controls.
    ;; The corners by rule (§44.8), those no state meets pinned in test/core/mach/amd64-unmet.edn. MEASURED (crs23-x87-1223.md, x87's 124
    ;; records and MXCSR in every mode, crs23-mxcsr-1223.md): 1,587 s on a loaded host (load 60 to 70), 3.7 GiB
+   ;; this CPU's own run: :amd64, absent on another host and never passed there (skips-1224: a uname case that printed "not run" was ok)
    {:name core-asm-amd64-meaning :mem-gib 4 :phase :full :needs [core-asm-sample] :start-after core-asm-sample
-    :cmd "case $(uname -m) in x86_64) bin/core-kernel asm-amd64-meaning ;; *) echo 'core.asm amd64 meaning: no amd64 host: not run' ;; esac"
-    :hosts [:stage0] :never-loads [arbace.j2g]
+    :cmd "bin/core-kernel asm-amd64-meaning"
+    :hosts [:stage0 :amd64] :never-loads [arbace.j2g]
     :inputs [:lib-tools :tools :core-tables "bin/core-kernel" "bin/repr-asm" "arbace/asm/" "arbace/repr/asm.ae" "arbace/repr/asm/" "asm/amd64/table.edn"
              "test/core/mach/" "test/core/kernel/asm-amd64-sum128.edn" "go/arbace/x86i.ae" "go/arbace/x86i/" "go/arbace/emu.ae" "go/arbace/emu/"
              "go/arbace/crt.ae" "go/arbace/crt/" "test/asm/x86i-driver/"]
@@ -5369,9 +5380,10 @@
    ;; default 1 4 1, the floats and their edge turn, 44 controls, the alignment faults asked one by one): 4 min 39 s on a loaded host, 2.4 GiB
    ;; with the exclusive pairs (crs23-a8b, §47.7: 432 blocks of nine kinds, each pinned, the refusals by name, 46 controls): 4 min 17 s
    ;; at 192 blocks; 432: 03:58:10-04:04:48 UTC 2026-12-23 behind the heavy lock (5 in its queue), the run itself not timed apart
+   ;; this CPU's own run: :arm64, absent on another host and never passed there (skips-1224: a uname case that printed "not run" was ok)
    {:name core-asm-arm64-meaning :mem-gib 3 :phase :full :needs [core-asm-sample] :start-after core-asm-sample
-    :cmd "case $(uname -m) in aarch64) bin/core-kernel asm-arm64-meaning ;; *) echo 'core.asm arm64 meaning: no arm64 host: not run' ;; esac"
-    :hosts [:stage0 :go] :never-loads [arbace.j2g]
+    :cmd "bin/core-kernel asm-arm64-meaning"
+    :hosts [:stage0 :go :arm64] :never-loads [arbace.j2g]
     :inputs [:lib-tools :tools :core-tables "bin/core-kernel" "bin/repr-asm" "arbace/asm/" "arbace/repr/asm.ae" "arbace/repr/asm/" "asm/arm64/table.edn"
              "test/core/mach/" "go/arbace/a64i.ae" "go/arbace/a64i/" "go/arbace/emu.ae" "go/arbace/emu/" "go/arbace/crt.ae" "go/arbace/crt/"
              "test/asm/a64i-driver/"]
@@ -5422,9 +5434,10 @@
   ;; processor's record, a static program, three refusals, seven controls; the processor runs them again. An arm64 host's, as the meaning's.
   ;; MEASURED (crs23-a8-flat-1223, the VM, stage 0, under heavy-lock, 4 cores, the evaluator kept): 2 min 1 s, 1.6 GiB; round 2 (23
   ;; judged, fourteen controls): 1 min 58 s, 1.6 GiB
+  ;; this CPU's own run: :arm64, absent on another host and never passed there (skips-1224: a uname case that printed "not run" was ok)
   {:name core-asm-flat-arm64 :mem-gib 2 :phase :full :needs [core-asm-flat-sample] :start-after core-asm-flat-sample
-   :cmd "case $(uname -m) in aarch64) bin/core-kernel asm-flat-arm64 ;; *) echo 'core.asm flat arm64: no arm64 host: not run' ;; esac"
-   :hosts [:stage0] :never-loads [arbace.j2g]
+   :cmd "bin/core-kernel asm-flat-arm64"
+   :hosts [:stage0 :arm64] :never-loads [arbace.j2g]
    :inputs [:lib-tools :tools :core-tables :core-flatrun "bin/core-kernel" "arbace/asm/" "asm/arm64/table.edn" "test/core/mach/" "test/core/kernel/"]
    :summary ["^core|^   FAIL" 10]}
   ;; CRS23 A6 (SPEC.md §45): rv64i's generated float programs (fp-arith-d/s, fp-fma-d/s, fp-cmp, fp-cvt-int, fp-cvt-fp) assembled by
@@ -5598,7 +5611,7 @@
  ;; step in exactly one (bin/gate --costs fails on a step in none, test/gate/costs-test.bash checks this table).
  ;; cpp-c2j and scheme-c2j are C++'s and Scheme's since the rows' merge (CP190 (a), merge plan batch 1)
  :crops {:shared [makefile markers seed stage0 go-build javac-tool go-smoke programs generated gate-tests c2j-tests core-resume claude-md j2g-edge reap crops-score records-check caches-table provenance core-inputs pipefail-grep-core core-inventory core-kernel core-kernel-c core-attach core-attach-embedded core-kernel-cstruct-sample core-kernel-cstruct core-kernel-cstruct-musl core-flat-sample core-flat-compile-sample core-kernel-cfacts core-kernel-c-diff core-kernel-class-diff core-kernel-class-diff-planted core-kernel-cpp-diff core-kernel-cgo-sample core-kernel-cgo core-kernel-c2r-sample core-kernel-c2r c2r-rustc c2r-tools core-kernel-c2r-refs c2r-refs core-kernel-llvm-sample core-kernel-llvm core-kernel-llvm-direct core-kernel-llvm-cpp core-kernel-llvm-rust pipefail-grep-llvm-rust core-bound core-bound-worlds core-bound-compiled core-managed-sample core-wasm-run-sample core-ocaml-run-sample core-go-run-sample core-python-run-sample core-haskell-sample core-haskell-run-sample gate-tests-light core-units-managed core-units-c2j core-control core-scheme-sample core-wasm-sample core-ocaml-sample core-go-sample core-python-sample core-jvm-sample core-js-sample core-js core-cstruct-units-sample core-passes-sample core-native-sample core-native-decode core-native-exe-sample core-kernel-cgo-census core-kernel-c2r-idiom core-java-klass core-jvm-eval core-jvm-eval-b2j core-jvm-eval-jar-calls core-clojure-emit core-clojure-classes core-clojure-diff core-managed-compile-sample core-managed-compile-ocaml core-managed-compile-python core-managed-compile-haskell core-managed-compile-haskell-judge core-managed-compile-js core-managed-diff core-managed-diff-host core-managed-diff-haskell core-managed-diff-host-haskell core-managed-diff-record core-prov-sample core-asm-sample core-native-template-meaning core-native-template-meaning-whole core-asm-flat-sample core-asm-flat-amd64 core-asm-flat-arm64 core-asm-fp-sample core-asm-amd64-meaning core-asm-arm64-meaning core-unit-stores-sample core-unit-stores-managed core-wasm core-wasm-flat core-mlir-flat core-mlir-native core-kernel-llvm-native core-js-run core-js-run-sample core-js-run-hosts core-js-run-shim core-kernel-flat core-kernel-fp-flags pipefail-grep
-                  fixpoint programs-full arm64-host j2g-edge-jvm switches core-prov-origins asm-words-arm64]
+                  fixpoint programs-full arm64-host j2g-edge-jvm switches core-prov-origins asm-words-arm64 core-native-exe-arm64]
          :clojure [suite-go oracle-go oracle-go-jvm diffcheck suite-aot-essential suite-aot suite-go-xml repr-clojure repr-clojure-rt-judges]
          :java [java-check java-check-judge java-rt-judges java-compiled repr-java-closure javac-check javac-verify javac-classes javac-platform-rebuild javac-platform-oracle javac-ctsym-rebuild javac-ctsym-oracle java-sources-oracle repr-java
                 repr-java-roundtrip jrt-convert java-fixtures repr-java-parse repr-java-front repr-java-platform repr-java-attr
@@ -6108,6 +6121,7 @@
   core-native-sample {:waived "the verb's own: the controls of run_native_sample (an operation out of the template set, a word the decoder refuses, a mul made an add, back edges without their poll, ...)"}
   core-native-decode {:waived "the verb's own: --native-check's controls"}
   core-native-exe-sample {:waived "the verb's own: ops.core's faults, the refusal, the controls and mutants (bin/lib/core/native-exe)"}
+  core-native-exe-arm64 {:waived "the verb's own: the mutant atom-clobber caught on the processor, and seven rows or the selection fails by name"}
   core-kernel-c-diff {:waived "the verb's own: a changed node program, a changed unit and an image of two values in one register, each of which must differ or the run fails"}
   core-kernel-class-diff {:waived "the verb's own: the judge's controls on the kept run (the reference missing, empty, with another line, a program dropped or twice; the route's row changed, line dropped, crash, row 0 refused, a program no list names; the host answering yes, another seed's pin), each failing, the outcomes' (a refusal planted into the run, failing by its program's name), the intervals undone (class-kept's programs under the lowering's :no-intervals: each row refused by name at its statement's row, its method kept by A4 for its table, crossing or row-order, none faulty), and a fault planted in Klass's couldNot, which class-diff-klass-init.ae must fail"}
   core-kernel-class-diff-planted {:waived "the verb's own: a planted fault a family (class-diff-planted.edn), each caught on its kept program, and the check without a control, which must fail"}
