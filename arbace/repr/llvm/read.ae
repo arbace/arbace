@@ -458,18 +458,30 @@
     })
 
 (defn- raw-parens
-  "The text between ( and its ), the cursor after the )."
-  ^String []
-  (expect! "(")
-  (let [s0 (tok-start)]
-    (loop [depth 1]
-      (cond
-        (= (kind) :eof) (refuse "unbalanced (")
-        (punct? "(") (do (adv!) (recur (inc depth)))
-        (punct? ")") (if (= depth 1)
-                       (let [e (tok-start)] (adv!) (subs (.src *t*) (int s0) (int e)))
-                       (do (adv!) (recur (dec depth))))
-        :else (do (adv!) (recur depth))))))
+  "The tokens between ( and its ), the cursor after the ): their source texts joined as LLVM's printer spaces them, so the form
+  holds no layout of the text's own (llvm-read-layout-1224, a51b's L1: the text between the parens had been kept, a tab or a
+  line comment inside giving another form; mode :full keeps the text's layout byte for byte as before). No space after `(`,
+  `<` or `[`, nor before `)`, `>`, `]`, `,` or `:`, none around `|` (denormal_fpenv's `dynamic|preservesign`), one space else;
+  `tight?`: none after `,` either, allocsize's and vscale_range's `(0,1)` as Attribute::getAsString writes them."
+  (^String [] (raw-parens false))
+  (^String [tight?]
+   (expect! "(")
+   (let [sb (StringBuilder.)
+         put! (fn [] (let [i (tok! 0) s (.src *t*) a (aget ^ints (buf 2) i) e (aget ^ints (buf 3) i)
+                           w (subs s (int a) (int e)) n (.length sb)]
+                       (when (and (pos? n) (not (#{\( \< \[ \|} (.charAt sb (dec n))))
+                                  (not (and tight? (= \, (.charAt sb (dec n)))))
+                                  (not (#{")" ">" "]" "," ":" "|"} w)))
+                         (.append sb " "))
+                       (.append sb w)))]
+     (loop [depth 1]
+       (cond
+         (= (kind) :eof) (refuse "unbalanced (")
+         (punct? "(") (do (put!) (adv!) (recur (inc depth)))
+         (punct? ")") (if (= depth 1)
+                        (do (adv!) (str sb))
+                        (do (put!) (adv!) (recur (dec depth))))
+         :else (do (put!) (adv!) (recur depth)))))))
 
 (defn- check-captures!
   "LLParser::parseCapturesAttr's errors over the tokens after `captures` (LL6), the cursor left where it was: `(`, components
@@ -582,7 +594,7 @@
               (= w "memory") (do (check-memory!) (list kw (raw-parens)))
               (punct? "(") (if (type-attrs w)
                              (do (adv!) (when-not (type-start?) (llerr "expected type")) (let [t (parse-type)] (expect! ")") (list kw t)))
-                             (list kw (raw-parens)))
+                             (list kw (raw-parens (contains? #{"allocsize" "vscale_range"} w))))
               (type-attrs w) (llerr "expected '('")
               (#{"captures" "initializes" "denormal_fpenv" "memory" "range" "nofpclass" "allockind" "allocsize" "vscale_range"} w) (llerr "expected '('")
               (and (= w "align") (= (kind) :int)) (list kw (take-num!))

@@ -731,6 +731,9 @@
         :else t))
 
 (def ^:dynamic *depth* 0)
+(def ^:private recursion-limit "rustc's default #![recursion_limit]: the depth of a question about a trait, the steps of autoderef" 128)
+(declare trait-name refuse-call! ^:dynamic *refuse-calls* ^:dynamic *ask*)
+(def ^:dynamic *holding* "rust-silent-1224: the questions holds? is answering, [TRAIT SELF ARGS] each: one within itself is a cycle" #{})
 (def ^:dynamic *profile* nil)   ; TYPECK_PROFILE: atom, the impl candidates tried per [trait self-kind vars? evaluating]
 (def ^:dynamic *evaluating* false)   ; within holds?'s evaluation, whose bindings are rolled back: the first impl suffices
 
@@ -787,7 +790,9 @@
                               (param-env))))
           try! (fn [[ip args self tr]]
                  (when *profile* (swap! *profile* update [trait (first (shallow t)) vars? *evaluating*] (fnil inc 0)))
-                 (and (or (nil? *budget*) (pos? (long (swap! *budget* dec))))
+                 (and (or (nil? *budget*) (pos? (long (swap! *budget* dec)))
+                  ;; (rust-silent-1224: a search given up is no answer; *ask*'s caller looks at the budget itself)
+                  (when-not *ask* (throw (ex-info (str "typeck: the impls of " (trait-name trait) " searched beyond the budget") {:what "the impls' search" :refused :budget}))))
                       (unify self t)
                       (or (nil? targs) (unify-all (vec (rest (second tr))) (vec (take (dec (count (second tr))) targs))))
                       (impl-predicates-hold? ip args)))]
@@ -968,7 +973,7 @@
   ;; Into<u64>`, made `b.into()` u64)
   (loop [todo (vec (filter #(and (= :trait (first %)) (#{t [:param -2 "impl"]} (first (second (second %))))) (opaque-clauses t)))
          seen #{} out [] n 0]
-    (if (or (empty? todo) (> n 8))
+    (if (or (empty? todo) (> n recursion-limit))
       out
       (let [seen (into seen todo)
             more (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))))]
@@ -1006,7 +1011,7 @@
                                        :when (= :trait (first cl))]
                                    (erase (c/subst cl (vec sargs)))))]
                     (loop [todo tbs seen #{} n 0]
-                      (when (and (seq todo) (<= n 8))
+                      (when (and (seq todo) (<= n recursion-limit))
                         (let [sups (mapcat #(trait-supers (second %)) todo)]
                           (or (fitting-projection sups ad args)
                               (let [seen (into seen todo)]
@@ -1453,20 +1458,23 @@
           ;; `F: MultiCharEq`, from `impl<F> MultiCharEq for F where F: FnMut(char) -> bool`; ba125a5e9 took the
           ;; parameter environment alone, and CharPredicateSearcher's next_match and Pattern for F's into_searcher lost
           ;; their callees)
-          (and (<= (long *depth*) 4)
+          (and (<= (long *depth*) (if (= *fault* "rf-depth-8") 4 recursion-limit)) (not (contains? *holding* [tr (deep self)]))
                (let [s (snapshot)
-                     r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for self tr (vec (rest args))))]
+                     r (binding [*holding* (conj *holding* [tr (deep self)])] (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for self tr (vec (rest args)))))]
                  (rollback! s)
                  (boolean r))))
       (or (tvar? self) (= :param (first self)) (= [:unknown] self)) true
       ;; a cycle or a chain too deep: not proven (the old solver's overflow is an error, never a success)
       ;; (queue 600c, slice 31c: 8 levels, not 4: core's exp_u128's `for` over StepBy<Rev<Skip<Range<usize>>>> needs
-      ;; IntoIterator → Iterator for StepBy → Rev → Skip: DoubleEndedIterator → Range: ExactSizeIterator, five deep; rustc's
-      ;; limit is the recursion limit, 128)
-      (> (long *depth*) 8) (if *ask* (do (reset! (:over *ask*) true) true) false)
+      ;; IntoIterator → Iterator for StepBy → Rev → Skip: DoubleEndedIterator → Range: ExactSizeIterator, five deep)
+      ;; (rust-silent-1224: rustc's recursion limit, not 8: a Box ten deep was not Clone, and `.clone()` cloned the reference; the
+      ;; question asked again within its own answer is the cycle, which does not hold)
+      (or (> (long *depth*) (if (= *fault* "rf-depth-8") 8 recursion-limit)) (and (not *ask*) (contains? *holding* [tr (deep self) (deep (rest args))])))
+      (if *ask* (do (reset! (:over *ask*) true) true) false)
       ;; evaluation (the bindings rolled back): whether some impl may apply, no winnowing needed
       :else (let [s (snapshot)
-                  r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for self tr (vec (rest args))))]
+                  r (binding [*depth* (inc (long *depth*)) *evaluating* true *holding* (if *ask* *holding* (conj *holding* [tr (deep self) (deep (rest args))]))]
+                      (impls-for self tr (vec (rest args))))]
               (rollback! s)
               (boolean r)))))
 
@@ -1488,14 +1496,21 @@
         (let [tgt (some-> tgt deep)] (rollback! s) tgt))
       (do (rollback! s) nil)))))
 
-(defn- autoderef
-  "Autoderef's steps of T: references, then Deref impls (at most 8)"
-  [t]
-  (loop [t (shallow t) acc [t] n 0]
-    (let [nx (cond (= :ref (first t)) (shallow (nth t 3))
-                   (and (or (= :adt (first t)) (rigid? t)) (< n 8)) (some-> (deref-target t) shallow)
-                   :else nil)]
-      (if (and nx (< n 8)) (recur nx (conj acc nx) (inc n)) acc))))
+(defn- autoderef-seq
+  "Autoderef's steps of T, each made when it is asked for: references, then Deref impls, at most rustc's recursion limit (rust-silent-1224:
+  8 were too few for `r.1` through twelve references, a place of another type); beyond it rustc's E0055"
+  [t0]
+  ((fn step [t n]
+     (cons t (lazy-seq
+               (let [nx (cond (= :ref (first t)) (shallow (nth t 3))
+                              (or (= :adt (first t)) (rigid? t)) (some-> (deref-target t) shallow)
+                              :else nil)]
+                 (cond (nil? nx) nil
+                       (< (long n) (if (= *fault* "rf-depth-8") 8 (long recursion-limit))) (step nx (inc (long n)))
+                       (and *refuse-calls* (not= *fault* "rf-depth-8")) (refuse-call! (str "E0055: reached the recursion limit while auto-dereferencing `" (c/print-ty (deep (shallow t0))) "`"))
+                       :else nil)))))
+   (shallow t0) 0))
+(defn- autoderef "All of autoderef-seq's steps" [t] (vec (autoderef-seq t)))
 
 (def ^:dynamic *scope-traits* nil)   ; std's traits in scope: the edition's prelude's and those the crate imports
 
@@ -1686,7 +1701,7 @@
                               b bs :when (= 'trait (head b))]
                           [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]])))]
       (loop [todo (vec (for [cl bounds :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) seen #{} n 0]
-        (when (and (seq todo) (<= n 8))
+        (when (and (seq todo) (<= n recursion-limit))
           (or (seq (for [cl todo :when (= tr (first (second cl)))] (vec (second (second cl)))))
               (let [seen (into seen todo)]
                 (recur (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo))))) seen (inc n)))))))
@@ -1711,7 +1726,7 @@
                                          (loop [todo [cl] seen #{} n 0]
                                            (cond (empty? todo) false
                                                  (some #(= tr (first (second %))) todo) true
-                                                 (> n 8) false
+                                                 (> n recursion-limit) false
                                                  :else (let [seen (into seen todo)
                                                              more (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))]
                                                          (recur (vec (distinct more)) seen (inc n)))))))
@@ -2414,6 +2429,8 @@
       "Char" [:char]
       ("Str" "StrRaw") [:ref [:re-static] false [:str]]
       ;; (format_args!'s template: its bytes; a written literal: its symbol's escapes cooked)
+      ;; (rust-silent-1224: a raw one had no type, `br"ab\n".len()`)
+      "ByteStrRaw" [:ref [:re-erased] false [:array [:uint "u8"] [:cval (str (count (.getBytes (str (:symbol l)) "UTF-8")))]]]
       "ByteStr" [:ref [:re-erased] false [:array [:uint "u8"] [:cval (str (if (:bytes l) (count (:bytes l)) (byte-count (str (:symbol l)))))]]]
       "Byte" [:uint "u8"]
       ;; queue 542 (C6): a C string literal (`c"main"`, std's sys::pal::unix::init): &'static CStr
@@ -2842,10 +2859,21 @@
   (loop [t (shallow t) acc [t]]
     (if (= :ref (first t)) (let [n (shallow (nth t 3))] (recur n (conj acc n))) acc)))
 
+(defn- seen-field?
+  "rust-silent-1224: whether the field NM of the struct or union ADT is visible in the body being checked (a library's
+  file sees its library's own)"
+  [adt nm]
+  (or (= *fault* "rf-private-fields")
+      (if (number? adt)
+        (every? #(seen-def? (:id %)) (filter #(and (= adt (:parent %)) (= "Field" (:kind %)) (= nm (second (:data %)))) (c/defs)))
+        (or (some? c/*local-paths*) (contains? (std-hidden/public-fields adt) nm)))))
+
 (defn- field-of
-  "check_field: the base's autoderef steps until one has the field (a struct's named or positional field, a tuple's)"
+  "check_field: the base's autoderef steps until one has the field (a struct's named or positional field, a tuple's), one that is
+  private here passed over (rust-silent-1224: `b.0` of a Box<(A, B)> was the Box's own pointer), E0616 where no step has another"
   [e base-ty nm]
-  (loop [steps (autoderef base-ty) i 0]
+  ;; (a step is made when the one before has no such field: `x.0` of a type that is its own Deref target is its field)
+  (loop [steps ((if (= *fault* "rf-deref-ahead") autoderef autoderef-seq) base-ty) i 0 private nil]
     (if-let [t (first steps)]
       (let [found (case (first t)
                     :adt (let [d (if (number? (second t)) (c/def-of (second t)) {:kind (:kind (get (:adts c/*si*) (second t)))})]
@@ -2853,10 +2881,12 @@
                              (some (fn [[fname fty]] (when (= fname nm) fty)) (adt-fields (second t) (nth t 2)))))
                     :tuple (when (re-matches #"\d+" nm) (nth (second t) (Long/parseLong nm) nil))
                     nil)]
-        (if found
-          (do (when (pos? i) (adjust! (:expr e) (vec (for [s (rest (take (inc i) (autoderef base-ty)))] ["Deref" s])))) found)
-          (recur (rest steps) (inc i))))
-      [:unknown])))
+        (cond (nil? found) (recur (rest steps) (inc i) private)
+              (and (= :adt (first t)) (not (seen-field? (second t) nm))) (recur (rest steps) (inc i) (or private t))
+              :else (do (when (pos? i) (adjust! (:expr e) (vec (for [s (rest (take (inc i) (autoderef-seq base-ty)))] ["Deref" s])))) found)))
+      (if (and private *refuse-calls*)
+        (refuse-call! (str "E0616: field `" nm "` of `" (c/print-ty (deep private)) "` is private"))
+        [:unknown]))))
 
 (def ^:private op-traits
   {"+" "add" "-" "sub" "*" "mul" "/" "div" "%" "rem" "&" "bitand" "|" "bitor" "^" "bitxor" "<<" "shl" ">>" "shr"
@@ -3048,20 +3078,39 @@
             (or out [:unknown]))
           (do (doseq [a (:args e)] (check-expr a nil)) [:unknown]))))))
 
+(defn- fn-bound-of
+  "rust-silent-1224: of the clauses CS on type T, by their traits' supertraits at every level (elaborate.rs: `F: Cb` where `trait Cb:
+  Fn(&str) -> usize`), the first that is a Fn trait's: [[TRAIT ARGS] OUTPUT-OR-NIL], or nil"
+  [cs t]
+  (let [on? (fn [cl] (= t (shallow (case (first cl) :trait (first (second (second cl))) :proj (first (nth cl 2)) nil))))
+        all (loop [todo (vec (filter on? cs)) out []]
+              (if-let [cl (first todo)]
+                (recur (into (subvec todo 1) (when (and (= :trait (first cl)) (not (fn-traits (first (second cl)))) (not (some #{cl} out)) (not= *fault* "rf-fn-supertrait"))
+                                               (filter on? (trait-supers (second cl)))))
+                       (conj out cl))
+                out))
+        tr (some (fn [cl] (when (and (= :trait (first cl)) (fn-traits (first (second cl)))) (second cl))) all)]
+    (when tr
+      [[(first tr) (vec (rest (second tr)))]
+       (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) all)])))
+
 (defn- param-fn-bound
   "A type parameter's Fn bounds in scope: [[[TRAIT ARGS] OUTPUT] ...]"
   [p]
-  (vec (for [g c/*scope*
-             d [(c/def-of (:def g))]
-             :when (#{"Fn" "AssocFn" "Impl { of_trait: true }" "Impl { of_trait: false }" "Struct" "Trait"} (:kind d))
-             :let [cs (try (c/explicit-clauses (:id d)) (catch Throwable _ []))]
-             cl cs
-             :when (= :trait (first cl))
-             :let [[tr args] (second cl)]
-             :when (fn-traits tr)
-             :when (= p (first args))]
-         [[tr (vec (rest args))]
-          (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c)) (= p (first (nth c 2)))) (nth c 3))) cs)])))
+  (let [owners (vec (for [g c/*scope*
+                          d [(c/def-of (:def g))]
+                          :when (#{"Fn" "AssocFn" "Impl { of_trait: true }" "Impl { of_trait: false }" "Struct" "Trait"} (:kind d))]
+                      (try (c/explicit-clauses (:id d)) (catch Throwable _ []))))
+        own (vec (for [cs owners
+                       cl cs
+                       :when (= :trait (first cl))
+                       :let [[tr args] (second cl)]
+                       :when (fn-traits tr)
+                       :when (= p (first args))]
+                   [[tr (vec (rest args))]
+                    (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c)) (= p (first (nth c 2)))) (nth c 3))) cs)]))]
+    ;; (rust-silent-1224: else by a bound's supertraits; the callee was unknown and the call a call of the value, moved, never dropped)
+    (if (seq own) own (vec (keep #(fn-bound-of % p) owners)))))
 
 (defn- std-struct-ty
   "A std struct's or variant's path in a struct expression or pattern: [adt-ty variant-key args]"
@@ -3141,7 +3190,9 @@
       (tvar? ex)
       (let [obs (when *obligations* @*obligations*)
             tr (some (fn [o] (when (and (= :trait (first o)) (fn-traits (first (second o))) (= ex (shallow (first (second (second o)))))) (second o))) obs)
-            out (some (fn [o] (when (and (= :proj (first o)) (= "core::ops::function::FnOnce::Output" (second o)) (= ex (shallow (first (nth o 2))))) (nth o 3))) obs)]
+            out (some (fn [o] (when (and (= :proj (first o)) (= "core::ops::function::FnOnce::Output" (second o)) (= ex (shallow (first (nth o 2))))) (nth o 3))) obs)
+            ;; (rust-silent-1224: by a bound's supertraits too, `cbt(|s| s.len())` for `F: Cb`)
+            [[tr1 as1] out1 :as sup] (when-not tr (fn-bound-of obs ex)) tr (or tr (when sup [tr1 (into [ex] as1)])) out (or out out1)]
         (when tr (let [args (shallow (second (second tr)))] (when (= :tuple (first args)) [(second args) (or out (fresh :ty))]))))
       ;; a fn pointer: its signature
       (= :fnptr (first ex)) [(:inputs (second ex)) (:output (second ex))]
@@ -3587,7 +3638,9 @@
           :const-block (check-expr (:expr e) expected)
           ;; RF13e: check_expr_offset_of: each field's (container, variant, field) indices (an enum's variant then its field,
           ;; a struct's or a tuple's field), the container the previous field's type; the expression a usize
-          :offset-of (let [idx (loop [cur (deep-normalize (body-ty (:container e))) fs (seq (:fields e)) acc []]
+          :offset-of (let [;; (rust-silent-1224: a field that is not there ended the path, the offset the one before it's)
+                           gone (fn [t f acc] (if *refuse-calls* (refuse-call! (str "E0609: no field `" f "` on type `" (c/print-ty (deep t)) "`")) acc))
+                           idx (loop [cur (deep-normalize (body-ty (:container e))) fs (seq (:fields e)) acc []]
                                  (if-let [f (first fs)]
                                    (let [t (shallow cur)
                                          fidx (fn [fields nm] (first (keep-indexed (fn [i [n ft]] (when (= n nm) [i ft])) fields)))]
@@ -3597,12 +3650,12 @@
                                                 (let [vs (map #(if (map? %) (or (:path %) (:id %)) %) (variants-any adt))
                                                       vi (first (keep-indexed (fn [i v] (when (= f (variant-name v)) i)) vs))
                                                       [fi ft] (when vi (fidx (adt-fields (nth (vec vs) vi) args) (second fs)))]
-                                                  (if fi (recur ft (nnext fs) (conj acc [t vi fi])) acc))
+                                                  (if fi (recur ft (nnext fs) (conj acc [t vi fi])) (gone t f acc)))
                                                 (let [[fi ft] (fidx (adt-fields adt args) f)]
-                                                  (if fi (recur ft (next fs) (conj acc [t 0 fi])) acc))))
+                                                  (if fi (recur ft (next fs) (conj acc [t 0 fi])) (gone t f acc)))))
                                        :tuple (let [i (parse-long f) tys (second t)]
-                                                (if (and i (< i (count tys))) (recur (nth tys i) (next fs) (conj acc [t 0 i])) acc))
-                                       acc))
+                                                (if (and i (< i (count tys))) (recur (nth tys i) (next fs) (conj acc [t 0 i])) (gone t f acc)))
+                                       (gone t f acc)))
                                    acc))]
                        (note! e :offset-of idx)
                        [:uint "usize"])
@@ -4671,6 +4724,20 @@
             (str/includes? (str (:kind (c/def-of ctor))) "Const") "const"
             :else "fn"))))
 
+(defn repr-pack
+  "The N of the crate's ADT's `repr(packed(N))`, 1 for `packed` alone, nil for one that is not packed (lower's `ReprPacked(Align(N bytes))`)"
+  [adt]
+  (let [ts (mapcat (fn [a] (filter string? (:toks a))) (:attrs (:node (c/def-of adt))))]
+    (or (some (fn [[a b c d n]] (when (and (= "ReprPacked" a) (= "(" b) (= "Align" c) (= "(" d)) (parse-long (str n)))) (partition 5 1 ts))
+        (when (some #{"ReprPacked"} ts) 1))))
+
+(defn repr-align
+  "The greatest N of the crate's ADT's `repr(align(N))`s, as ReprOptions keeps it (rust-silent-1224: the first was taken), or nil"
+  [adt]
+  (let [ts (mapcat (fn [a] (filter string? (:toks a))) (:attrs (:node (c/def-of adt))))
+        ns (keep (fn [[a b c d n]] (when (and (= "ReprAlign" a) (= "(" b) (= "Align" c) (= "(" d)) (parse-long (str n)))) (partition 5 1 ts))]
+    (when (seq ns) (if (= *fault* "rf-repr-first") (first ns) (reduce max ns)))))
+
 (defn discr-ty [adt] (if (string? adt) (get c/prim-tys (or (:repr (get (:adts c/*si*) adt)) "isize")) (get c/prim-tys (repr-int (:node (c/def-of adt))))))
 
 (defn discriminant-values
@@ -4678,15 +4745,18 @@
   [adt]
   (if (string? adt)
     (or (some-> (:discrs (get (:adts c/*si*) adt)) vec) (vec (range (count (std-variants adt)))))
-    (loop [vs (variants-of adt) prev -1 acc []]
-      (if-let [v (first vs)]
-        (let [x (:disr (:node v))
-              d (cond (nil? x) (inc prev)
-                      (= :lit (:kind x)) (parse-long (str/replace (str (:symbol (:lit x))) "_" ""))
-                      (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x)))) (- (parse-long (str (:symbol (:lit (:expr x))))))
-                      :else (throw (ex-info "build: a discriminant expression" {})))]
-          (recur (rest vs) d (conj acc d)))
-        acc))))
+    ;; (rust-silent-1224: by collect's evaluation, `0x7f`, `b'a'`, `1u8` and a constant's name too, decimal digits alone before)
+    (let [ds (c/enum-discrs adt (repr-int (:node (c/def-of adt))))]
+      (when (some nil? ds) (throw (ex-info "build: a discriminant expression" {:what "a discriminant expression"})))
+      ds)))
+
+(defn switch-values
+  "rust-silent-1224: discriminant-values as a SwitchInt on the discriminant holds them, unsigned at its type's width: an i8's -1 is 255.
+  The drop ladder and the analysis of a switch compared -1 with 255, no variant was the one matched, and its destructor did not run"
+  [adt]
+  (let [[k w] (discr-ty adt) bits (if (= k :int) (let [n (subs w 1)] (if (= n "size") 64 (parse-long n))) 0)]
+    (mapv (fn [d] (if (and (neg? d) (pos? bits) (not= *fault* "rf-signed-switch")) (+ (bigint d) (bigint (.shiftLeft java.math.BigInteger/ONE (int bits)))) d))
+          (discriminant-values adt))))
 
 (defn erased-sig [id] (erase (c/fn-sig id)))
 (defn erase-ty [t] (erase t))

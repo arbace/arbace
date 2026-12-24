@@ -296,6 +296,9 @@
       ;; (cpp-rt-own4: a specialization named lazily, template.ae's lazy-instance!, never instantiated: no layout, so no code
       ;; written from a class not defined)
       (when (:lazy-inst (cls id)) (fail :type "the layout of " (:name (cls id)) ", a specialization only named (never instantiated)"))
+      ;; (cpp-silent-1224: GNU's ms_struct with bit-fields, the Microsoft layout not modelled: refused by name, not laid out as GCC's own)
+      (when (and (:ms-struct (cls id)) (some :bits (:fields (cls id))))
+        (fail :layout "a class of ms_struct layout with bit-fields (" (:name (cls id)) ")"))
       (let [c (cls id)
             dyn (dynamic? id)
             ;; a placeholder while the primary base is chosen (nearly-empty? asks a base's layout, never this one's)
@@ -324,6 +327,10 @@
             ;; data size: clang's LayoutBase and LayoutField `setSize(max(getSize(), Offset + Size))`, so the class's
             ;; non-virtual size, and its size, include it while the next member and the virtual bases start at the data size)
             floor (atom 0)
+            ;; (cpp-layout-left-1224: where the empty virtual bases end for a potentially-overlapping member's data size: offset +
+            ;; the base's own non-virtual size, GCC's end_of_class in eoc_nv_or_dsize, "don't count trailing empty bases" by
+            ;; CLASSTYPE_SIZE_UNIT: 0 for an empty class of no base, 1 for one over an empty base)
+            vfloor (atom 0)
             order (if pbi (cons pbi (remove #(= % pbi) (range (count bases)))) (range (count bases)))
             [off align boffm]
             (reduce (fn [[off align m] i]
@@ -439,7 +446,7 @@
                                   (loop [o (align-up ds va)] (if (can-place? em (class-empties v o false)) o (recur (+ o (long (:nvalign vl)))))))
                               _ (place! em (class-empties v o false))
                               ;; (CP376 (a): an empty virtual base past the data size raises the size too, LayoutBase's setSize)
-                              _ (when (empty-class? v) (swap! floor max (+ (long o) (long (:size vl)))))]
+                              _ (when (empty-class? v) (swap! floor max (+ (long o) (long (:size vl)))) (swap! vfloor max (+ (long o) (long (:nvsize vl)))))]
                           (.put vbo v o)
                           (mark! v o)
                           [(if (empty-class? v) ds (+ o (long (if (:pod vl) (:size vl) (:nvsize vl))))) ; (a POD's whole size, as a base's)
@@ -447,7 +454,10 @@
                     [dsize0 nvalign]
                     (vbases id))
             size (align-up (max 1 (long dsize) nvsize (long @floor)) align) ; (an empty class of alignas(8) has 8 bytes)
-            l (assoc pre :size size :align align :full (max (long dsize) nvsize) :vbases (into {} vbo))]
+            ;; (cpp-layout-left-1224: a potentially-overlapping member's data size, :full, takes an empty virtual base placed past
+            ;; the data by its own non-virtual size, vfloor: g4's C37, whose virtual C27 (over E3) stands at 1156, the next member at
+            ;; 1157 by g++ 15.2; vtail.cpp's S, its virtual E at 9, the next at 9. clang++ 23 counts no empty base there)
+            l (assoc pre :size size :align align :full (max (long dsize) nvsize (long @vfloor)) :vbases (into {} vbo))]
         ;; (an incomplete class's layout is not kept: its definition may come, G5: basic_ios<char> named before it)
         ;; (kept when the class and every class it holds are finished: a layout computed while a member's class was
         ;; not yet is computed again, G5: basic_ostringstream's _M_stringbuf)
@@ -1480,13 +1490,21 @@
       (let [et (:of t)] (classify-into! acc et off) (classify-into! acc et (+ off (size-of et))))
       ;; (a GNU vector member: the psABI's __m64/__m128 classes are not modelled, n-cpp-eval)
       (= :vec (:k t)) (fail :type "a GNU vector type passed by value in a class")
+      ;; (a32a3ed's review, g7/i128: a 128-bit integer member is INTEGER in both its eightbytes, the psABI's __int128; it had marked
+      ;; the first alone, the class passed as one i64 and its upper half lost, between two objects of ours too)
+      (and (= 16 (size-of t)) (integral? t))
+      (let [e (quot off 8)] (mark! acc e :integer 8) (mark! acc (inc e) :integer 8))
       :else
       (let [e (quot off 8)] (mark! acc e (scalar-class t) (- (+ off (size-of t)) (* 8 e)))))))
 
 (defn classify-class
   "How a class of trivially copyable type passes by value: :ignore (an empty class), :memory, or the eightbytes'
-  [[:integer|:sse bytes] ...]."
-  [id]
+  [[:integer|:sse|:x87 bytes] ...]. (cpp-silent-1224, the psABI §3.2.3 as clang's X86_64ABIInfo::classifyReturnType and
+  classifyArgumentType read it: returned (`ret?`), a class of one long double -- X87 then X87UP -- comes back in %st0, [[:x87 10]],
+  where it had been MEMORY (sret) as an argument is; an eightbyte of padding alone (NO_CLASS) is not passed, where it had been an
+  SSE one (`struct {alignas(16) int x;}` returned `{i32, float}`, clang's i32), and a class of padding alone is ignored; the
+  first eightbyte padding: the second passed alone, its part [class bytes 8])"
+  [id & [ret?]]
   (let [sz (size-of {:k :class :id id})]
     (cond
       (and (empty-class? id) (= 1 sz)) :ignore
@@ -1495,8 +1513,13 @@
       (let [acc (atom [:none :none 0 0])]
         (classify-into! acc {:k :class :id id} 0)
         (let [[lo hi e0 e1] @acc
-              n (if (> sz 8) 2 1)]
-          (if (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87))
-            :memory
-            (vec (for [e (range n) :let [c (nth [lo hi] e) c (if (= c :none) :sse c)]]
-                   [c (max 1 (long (nth [e0 e1] e)))]))))))))
+              n (if (> sz 8) 2 1)
+              hi (if (= n 1) :none hi)]
+          (cond
+            (and ret? (= lo :x87) (= hi :none) (= n 2)) [[:x87 10]]
+            (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87)) :memory
+            (and (= lo :none) (= hi :none)) :ignore
+            ;; (a32a3ed's review, h/pd1: the second eightbyte alone, at its offset, clang's ABIArgInfo::getDirect(HighPart, 8) --
+            ;; `struct D { Less c; double d; }` passes and returns a double; refused by name before)
+            (= lo :none) [[hi (max 1 (long e1)) 8]]
+            :else (vec (for [[c b] [[lo e0] [hi e1]] :when (not= c :none)] [c (max 1 (long b))]))))))))

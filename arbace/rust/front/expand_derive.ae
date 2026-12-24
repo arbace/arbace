@@ -111,7 +111,7 @@
 
 (defn- derive-text
   "One derive's impls as text, the fields' types as fragments (frags: an atom of N -> {:frag :ty :ast})"
-  [trait {:keys [kind name tparams ptoks gparams shape variants copy? ord? default-variant field-spans const-traits union?]} frags]
+  [trait {:keys [kind name tparams ptoks gparams shape variants copy? ord? packed? default-variant field-spans const-traits union?]} frags]
   (let [fr (fn [ty] (let [n (count @frags)] (swap! frags assoc n {:frag :ty :ast ty}) (str "__rf_frag_" n)))
         ;; the type parameters' names are the item's own tokens (generic/mod.rs copies the parameters with their spans)
         tparams (map (fn [nm t] (if t (let [n (count @frags)] (swap! frags assoc n (titem t 0)) (str "__rf_frag_" n)) nm))
@@ -187,6 +187,9 @@
         of-enum (fn [f] (if (and (= kind :enum) (empty? variants)) "match *self {}" (f)))
         ;; a name's Symbol: `r#type`'s is `type`
         bare (fn [nm] (if (str/starts-with? (str nm) "r#") (subs nm 2) nm))
+        ;; create_struct_field_access_fields: a packed struct's field copied in a block, `&{ self.0 }` (rust-silent-1224: a derive took a
+        ;; reference to the unaligned field itself; the parentheses are for this text's parser, no part of the HIR)
+        of-struct (fn [o f] (if (and packed? (not= *fault* "rf-derive-packed")) (str "({ " o "." f " })") (str o "." f)))
         ref-last (fn [xs] (map-indexed (fn [i x] (if (= i (dec (count xs))) (str "&" x) x)) xs))]
     (case trait
       "Debug"
@@ -204,7 +207,7 @@
                                     "let values: &[&dyn $crate::fmt::Debug] = &[" (str/join ", " (ref-last vals)) "]; "
                                     "$crate::fmt::Formatter::debug_struct_fields_finish(f, \"" (bare nm) "\", names, values) }")))))
             body (if (= kind :struct)
-                   (dbg name shape (map #(str "&self." %) (fields shape)))
+                   (dbg name shape (map #(str "&" (of-struct "self" %)) (fields shape)))
                    (cond
                      (and single? fieldless?) (dbg (ffirst variants) (second (first variants)) [])
                      (and fieldless? (seq variants))
@@ -237,7 +240,7 @@
                      :tuple (str ctor "(" (str/join ", " (map #(str "$crate::clone::Clone::clone(" % ")") vals)) ")")
                      :named (str ctor " { " (str/join ", " (map (fn [f v] (str f ": $crate::clone::Clone::clone(" v ")")) (map first fs) vals)) " }")))
               body (if (= kind :struct)
-                     (cl name shape (map #(str "&self." %) (fields shape)))
+                     (cl name shape (map #(str "&" (of-struct "self" %)) (fields shape)))
                      (cond (empty? variants) "match *self {}" (and single? fieldless?) (cl (str name "::" (ffirst variants)) (second (first variants)) []) :else
                      (str "match self { "
                           (str/join " " (map (fn [[v sh]] (str (pat (str name "::" v) sh "__self_") " => "
@@ -261,7 +264,7 @@
                       (str/join " && " (map (fn [[a b]] (str a " == " b)) xs)))))
             tys-of (fn [[k fs]] (case k :named (map second fs) :tuple fs []))
             body (if (= kind :struct)
-                   (eqs (map #(str "self." %) (fields shape)) (map #(str "other." %) (fields shape)) (tys-of shape))
+                   (eqs (map #(of-struct "self" %) (fields shape)) (map #(of-struct "other" %) (fields shape)) (tys-of shape))
                    (let [with (filter #(seq (fields (second %))) variants)
                          discr "let __self_discr = $crate::intrinsics::discriminant_value(self); let __arg1_discr = $crate::intrinsics::discriminant_value(other); "]
                      (cond
@@ -283,7 +286,7 @@
             (str "#[inline] #[doc(hidden)] #[coverage(off)] fn assert_fields_are_eq(&self) { " (asserts "$crate::cmp::AssertParamIsEq" all-tys) "}"))
       "Hash"
       (let [body (if (= kind :struct)
-                   (str/join "; " (map #(str "$crate::hash::Hash::hash(&self." % ", state)") (fields shape)))
+                   (str/join "; " (map #(str "$crate::hash::Hash::hash(&" (of-struct "self" %) ", state)") (fields shape)))
                    (let [with (filter #(seq (fields (second %))) variants)
                          discr "let __self_discr = $crate::intrinsics::discriminant_value(self); $crate::hash::Hash::hash(&__self_discr, state)"]
                      (cond
@@ -328,7 +331,7 @@
                           c)))
               body (if (= kind :struct)
                      (let [fs (fields shape)]
-                       (if (seq fs) (chain (map #(vector (str "&self." %) (str "&other." %)) fs))
+                       (if (seq fs) (chain (map #(vector (str "&" (of-struct "self" %)) (str "&" (of-struct "other" %))) fs))
                            "$crate::option::Option::Some($crate::cmp::Ordering::Equal)"))
                      (let [with (filter #(seq (fields (second %))) variants)
                            discr "let __self_discr = $crate::intrinsics::discriminant_value(self); let __arg1_discr = $crate::intrinsics::discriminant_value(other); "]
@@ -353,7 +356,7 @@
                         c)))
             body (if (= kind :struct)
                    (let [fs (fields shape)]
-                     (if (seq fs) (chain (map #(vector (str "&self." %) (str "&other." %)) fs)) "$crate::cmp::Ordering::Equal"))
+                     (if (seq fs) (chain (map #(vector (str "&" (of-struct "self" %)) (str "&" (of-struct "other" %))) fs)) "$crate::cmp::Ordering::Equal"))
                    (let [with (filter #(seq (fields (second %))) variants)
                          discr "let __self_discr = $crate::intrinsics::discriminant_value(self); let __arg1_discr = $crate::intrinsics::discriminant_value(other); "]
                      (cond
@@ -492,6 +495,7 @@
                                            (fget data :variants)))
                   :field-spans (if (= 'Struct kw) (field-spans-of data) (vec (mapcat #(field-spans-of (fget % :data)) (fget data :variants))))
                   :copy? (some #{"Copy"} names) :ord? (some #{"Ord"} names) :const-traits (const-derive-names attrs)
+                  :packed? (boolean (some #(and (= "repr" (attr-name %)) (str/includes? (pr-str %) "(Ident \"packed\"")) attrs))
                   :union? (= 'Union (first k))}
             it' (fset it :attrs (vec (remove #(derive-attr? (derive-attr-name %)) attrs)))
             spans (into {} (derive-names attrs true))
