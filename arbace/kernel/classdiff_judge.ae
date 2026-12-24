@@ -236,6 +236,27 @@
   [readings ^String v]
   (reduce (fn [^String v [_ p r]] (str/replace v p r)) v readings))
 
+(def ^:private VE "!java.lang.VerifyError")
+
+(defn- refused-classes
+  "How many of a program's classes are class-diff's refused shapes (round 2's family uninit: MAIN$STATEMENT V N, each used by one
+  event of its statement, a VerifyError on HotSpot where it is used)."
+  ^long [cs]
+  (count (filter #(re-find #"\$\d+V\d+$" (str %)) cs)))
+
+(defn- verify-tokens ^long [^String w] (count (re-seq #"(?<=^|[ |])!java\.lang\.VerifyError(?=$|[ |])" w)))
+
+(defn- verifier-masked
+  "Row g with each event of it whose HotSpot event (row w's, by position) is a VerifyError taken as HotSpot's (the core has no
+  verifier: main's ruling, 2026-12-24, a named limit counted by its rows, no verifier built): [ROW MASKED-EVENTS]; g as it is
+  when the two rows' events do not pair up."
+  [^String w ^String g]
+  (let [tw (vec (.split w " " -1)) tg (vec (.split g " " -1))]
+    (if (or (not= (count tw) (count tg)) (not (some #{VE} tw)))
+      [g 0]
+      (let [n (count (filter (fn [i] (and (= VE (tw i)) (not= VE (tg i)))) (range (count tw))))]
+        [(str/join " " (map (fn [a b] (if (= VE a) a b)) tw tg)) n]))))
+
 (defn judge
   "GOT's lines (the core's, or a route's) held to WANT's (HotSpot's), for the programs of the lists (MAIN CLASS... a line): [OK
   LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's or of no listed one (a route's
@@ -254,6 +275,7 @@
         order (vec (distinct (map first lists)))
         listed (set order)
         main-of (into {} (for [[m cs] lists cl cs] [cl m]))
+        classes-of (into {} (for [[m cs] lists] [m cs]))
         per (volatile! (into {} (for [p order] [p {}])))
         note (fn [p k v] (vswap! per update p merge {k v}))
         note-a4 (fn [^String cl k v] (vswap! per update-in [(get main-of cl (first (str/split cl #"\$"))) k] (fnil conj []) v))
@@ -279,7 +301,10 @@
         (doseq [p order :let [w (get (:values want) p) g (get (:values got) p)]]
           (cond
             (nil? w) (do (fault :reference (str "reference lacks " p)) (note p :reference true))
-            (or (str/starts-with? w "!!") (re-find #"(^|\|| )!java\.lang\.(VerifyError|ClassFormatError)" w))
+            (or (str/starts-with? w "!!") (re-find #"(^|\|| )!java\.lang\.ClassFormatError" w)
+                ;; a VerifyError is HotSpot's word on one of the refused shapes only, one an event: as many as the program's
+                ;; refused classes (round 2), else the generator's
+                (not= (verify-tokens w) (refused-classes (classes-of p))))
             (do (fault :generator (str "generator " p ": HotSpot " (pr-str (cut w 300)))) (note p :generator true))
             (nil? g) (do (fault :missing (str p " missing: no line of the route")) (note p :missing true))
             ;; refused whole: !!refused FAMILY;... and no row (every row ends with |); a line of rows whose first is refused
@@ -291,7 +316,11 @@
               (cnt :compared) (vswap! bytes + (count w))
               (if (and (str/starts-with? g "!!") (not (str/starts-with? g "!!refused ")))
                 (do (fault :crash (str p " crash: " (cut g 400))) (note p :crash true))
-                (let [rw (rows w) rg (rows g)
+                (let [rw (rows w)
+                      vm (mapv (fn [i] (if (and (get rw i) (pos? (refused-classes (classes-of p)))) (verifier-masked (get rw i) (get (rows g) i)) [(get (rows g) i) 0])) (range (count (rows g))))
+                      rg (mapv first vm)
+                      vrows (filterv #(pos? (long (second (vm %)))) (range (count vm)))
+                      _ (when (seq vrows) (note p :verifier vrows) (cnt :verifier) (vswap! c update :verifier-events (fnil + 0) (reduce + (map second vm))))
                       ref? (fn [i] (str/starts-with? (str (get rg i)) "!!refused "))
                       differ (filter #(and (not (ref? %)) (not= (get rw %) (get rg %))) (range (max (count rw) (count rg))))
                       ;; a row equal only when HotSpot's value is read as the host makes it (host-readings): host-seed, never equal (the
@@ -327,7 +356,10 @@
                        (when (seq refused-rows) (str " (" (str/join ", " refused-rows) ")")) "; " (get k :host-seed 0)
                        " programs host-seed (" (get k :host-seed-rows 0) " rows), equal only when HotSpot's value is read as the host makes it ("
                        (if (seq readings) (str/join ", " (map first readings)) (or (:note (meta readings)) "the host has no reading: a host-seed row is a fault")) ")"
-                       "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"))
+                       "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"
+                       (when (pos? (long (get k :verifier 0)))
+                         (str "; the core has no verifier (main's ruling): " (get k :verifier-events 0) " events of " (get k :verifier 0)
+                              " programs HotSpot's VerifyError, the core's not"))))
        (assoc k :programs (into (sorted-map) (for [[p m] @per] [p (if (empty? m) :pass m)])))])))
 
 (defn- judge-says
