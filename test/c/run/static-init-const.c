@@ -42,6 +42,7 @@ static const char *const want[] = {
   "393: 1 3 1 1 1 1 0 0 2",
   "394: 25 4 50 5 1 1 1 7 33 50 50 1 25 1 1 0 1 1 16 16 50 3 2 1 20 1 1 1 4 1 0 1 1 0.25 0 2 3",
   "395: 1 0",
+  "396: 1 1 1 1 1 1 1 1 1 1 1 1",
 };
 static int line, bad;
 static void out(const char *f, ...) { char b[300]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
@@ -657,4 +658,7 @@ int main(void) {
    static int d7 = (cs.a == 4 && ca[0] == 8) || f(2); static double d8 = 1.0 / cs.a; static double d9 = 1.0 / __builtin_inf(); static int e1[2] = { [0] = 10 / cs.a, 7 / ca[1] };
    out("394: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %g %g %d %d", a1, a2, a3, a4, a5, a6, a7, a8, a9, b1, b2, b3, b4, b5, b6, b7, b8, b9, c1, c2, c3, c4, c5, c6, c7, c9, d1, d2, d3, d4, d5, d6, d7, d8, d9, e1[0], e1[1]); }
  { static int x395 = __builtin_strlen("abc") || f(1), y395 = __builtin_popcount(0) && f(1); out("395: %d %d", x395, y395); }
+ { struct F { int k; _Bool b; }; static int o0[2], o1, o2, o3[2], o4[2], o5, o6[2], o7[2], o8[2]; /* gcc takes an object's address so once, the next time not */
+   static struct F a = {1, o0}, b[2] = {{2, &o1}, {.b = main}}; static _Bool c = &o2, d = o3 + 0, e = (_Bool)"a", g = (_Bool)(o4 + 1), h = __func__, i = (void *)&o5, j[2] = {&*o6, &o7},
+   k = !!(o8 + 1); out("396: %d %d %d %d %d %d %d %d %d %d %d %d", a.b, b[0].b, b[1].b, c, d, e, g, h, i, j[0], j[1], k); }
  return bad ? 1 : 0; }

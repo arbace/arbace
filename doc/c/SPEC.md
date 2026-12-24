@@ -994,7 +994,7 @@ the lists of compound literals of static storage too: ci took `static unsigned v
 `init-constant!` asks each value for its class as gcc's `initializer_constant_valid_p` does of what `c_fully_fold` leaves (`const-class`,
 `const-lval`): a number; an address of static storage (a function's, a string's, `&ar[2]`, `gs.b + 1`) and a number added; differences and
 comparisons of addresses in one object; an address as an integer of its own width, "initializer element is not computable at load time" for a
-narrower one or a `_Bool`; a const object's value and its members' where the initializer gives them (`cs.a`, `car[1]`, not `*car`, `csp->a` or an element
+narrower one, and for a `_Bool` of a part's address (`&ar[0]`, `&s.a`), a string's or a weak symbol's, while a whole object's or a function's is 1 (gcc's too the first time it meets the object so, an error after); a const object's value and its members' where the initializer gives them (`cs.a`, `car[1]`, not `*car`, `csp->a` or an element
 no value initializes), as gcc's `decl_constant_value_1`; a call of a builtin gcc folds, its arguments constant without a const object's value
 (`folded-builtins`, each of gcc's own names asked of it); a whole compound literal of constants, no part of one. An operand that a constant one
 or another leaves unread is not asked (`0 && f (1)`, `1 ? 2 : f (1)`), a comma never constant. gcc folds what is one value for every value of an integer object,
