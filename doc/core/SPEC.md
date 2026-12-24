@@ -13355,12 +13355,15 @@ A build costs a base and then about an hour at up to 41 GiB (the Rust front's, b
 **Cured.** `attach_lazy` (bin/lib/attach/program.bash) lists what a reader resolves at a read, and the program holds it;
 `attach_named` reads every loaded file for quoted names and refuses a program when one of no base is neither held nor in
 `attach_left`, which gives the reason. The Haddock pass and MLIR's printers throw when their namespace is missing. MLIR's and
-the assemblers' tables are found under `ARBACE_ROOT`, which the client sets, before the working directory. Every such table is in
-`arbace.attach/crop-sources`, so an edit moves the crop's key.
+the assemblers' tables are found under `ARBACE_ATTACH_TABLES`, the client's checkout, alone when it is set (a table missing there is
+refused by name, never read from another checkout under this one's key), else in the working directory: a variable that the
+client gives its server alone (and `attach build` c2j), so that no other process reads another checkout's tables because its shell
+still names one in `ARBACE_ROOT`. Every such table is in
+`arbace.attach/crop-sources`, so an edit moves the crop's key. C's, C++'s and Python's readers do the same with theirs
+(cr10-data-root-1224): the fifteen stand-ins run from the empty directory. The keys of what C's reader makes outside the attached
+server (musl's forms, the runtimes read by it) name gcc's option and macro tables too, which they did not.
 
 **Left:**
-- C's, C++'s and Python's readers still take their tables from the working directory (CR10-A25): started elsewhere they refuse by
-  name; started in another checkout they take that one's. The cure edits arbace/repr/c, which moves the key of musl's forms.
 - That j2g and Go accept the programs, their speed, and the bytes of a whole corpus read by one: the first build's.
 
 ## 18. The managed dialect (CR7)
