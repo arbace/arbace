@@ -1193,8 +1193,9 @@ followed). Braces are not elided in parentheses, `AB(1, 2, 3)`; an array takes a
 mem-initializer) and is constructible from one; a list longer than its array is refused. A class that inherits constructors is no aggregate
 (C++17), and a base object neither constructs nor converts to it. A call of an implicit or defaulted member that is defined as deleted is
 refused, an inherited constructor's too (it had been written with an empty body); a deleted virtual function's slot is
-`__cxa_deleted_virtual`. Open, refused by name: `int a[](1, 2)`, a bound from a parenthesized list, and `Arr u({1, 2}, 3)`, a braced list
-for an aggregate's first member in parentheses.
+`__cxa_deleted_virtual`. A parenthesized list takes braced ones, `A a({1}, 2)`, and gives an array its bound, `int a[](1, 2)`,
+`char s[]("abc")` (`paren-nested`). It extends no temporary, the braced lists within it neither: `RR q(D0{5}, 6);` ends `D0{5}` with the
+statement, where `RR q{D0{5}, 6};` keeps it as long as q ([class.temporary]/6; `paren-references`: ours had kept both).
 
 **Alignments and pragmas.** `#pragma pack` is g++'s: a mark in the token stream where the directive or its `_Pragma` stands, in any file and in a macro's
 replacement or argument, so its state goes through a header and out of it. A class takes the limit in force at its `}`, a template's instances
@@ -1286,7 +1287,9 @@ refuses a `[[noreturn]]` function as the argument of a parameter typed as a poin
 with GNU's noreturn, template/pr34938-1.C's), and template.ae's noret-check! would take it once it saw the attribute
 (`test/cpp/selftest/noreturn/`). The first declaration is the one of the same scope, parameter types and
 qualifiers, a member defined out of its class judged by the class's: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
-declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1) is given (cpp-small-1224).
+declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1) is given (cpp-small-1224). A function template first declared without it, and
+a member's explicit specialization, are refused too, as clang++ and the standard have it; g++ 15.2 takes both. Not seen: a first
+declaration by a friend declaration or a typedef, or with a parameter type spelled otherwise (`const int`, `int[3]`).
 
 **The checker's own checks and right programs (cpp-checker-own-1224; `test/cpp/selftest/checker-own/`, o01 the right programs, o02 their
 wrong neighbours, against g++ 15.2 and clang++).** A member defined outside a partial specialization ([temp.spec.partial.member]/1) is
