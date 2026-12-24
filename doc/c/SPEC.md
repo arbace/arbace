@@ -1191,7 +1191,7 @@ unprototyped function get the default argument promotions, derived.
 |---|---|
 | `(T)e`, `(void)e` | `(conv T e)`, `(conv void e)` |
 | `sizeof e`, `sizeof(T)` | `(sizeof e)`, `(sizeof-type T)` |
-| `alignof(T)`, `_Alignof(T)`, GNU's `__alignof__(e)` | `(alignof-type T)`, `(alignof e)` |
+| `alignof(T)`, `_Alignof(T)`, GNU's `__alignof__(e)` | `(alignof-type T)`, `(alignof e)`; GNU's `__alignof__(T)` is `(alignof-type T)` with `:c/gnu` metadata: C's is at most 16 but where the program aligned T, GNU's the type's own (c-reads-1224) |
 | `_Generic(e, int: a, char *: b, default: c)` | `(generic e [int a] [(* char) b] [:default c])` |
 | `_Generic(int, ...)` (a type operand, C2y; gcc 15 accepts it with a pedantic diagnostic) | `(generic ^:c/type int ...)`: the operand is a type form |
 | `(T){1, 2}`, `(static T){...}` (C23 6.5.3.6) | `(compound-lit T 1 2)`, `^:static (compound-lit T ...)` (storage classes on the form) |
@@ -1840,8 +1840,9 @@ the builder builds the builtins that answer 1: `__builtin_extract_return_addr` a
 unchanged, x86-64), `__builtin_ia32_pause` (no effect), `__builtin_return` (the function returns the value its `__builtin_apply`
 block holds, its own return type's class), `__builtin_LINE` (the call's presumed line, as `__LINE__`'s: a main-file call's line under the read's `:line-map`, §10.3, item 415; gcc's and clang's "100 100" for data/c406's run/builtin-line.c),
 `__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its parts). One is not: `__builtin_has_attribute`
-(gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. A name has.tsv does not hold
-answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
+(gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. has.tsv
+holds every name gcc 15.2 answers other than 0, in each standard (c-front-silent-1224; before it, those the corpora spell, and
+17,929 answers of other names were 0), so a name it does not hold answers 0, gcc's answer (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
 Since queue 870 (after-tag 202) every library builtin has its prototype (`lib-builtin-fns`: gcc 15.2's builtin-types.def,
 checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so their result was an `int` (`__builtin_strnlen`,
 `fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
@@ -2109,6 +2110,23 @@ line (the value is 0 of type T); the printer writes the spelling back.
   gcc's folding without `-frounding-math`. This is x86-64's rule on every host; an arm64 C target, whose `long double` is
   binary128, would need the checker's `wide-formats` entry for it made binary128's (113 bits, as `_Float128`'s); none is
   made.
+- **A constant whose place lies beyond every binary floating type's range** (c-float-huge-1224) is written `1E+5100` or `1E-5100`
+  (the form's `1E+5100M`, in its type's `lit`): one of the literals that round to the constant's value at its type, as above, the
+  same infinity or zero gcc 15.2 gives with its -Woverflow warning ("floating constant exceeds range", "floating constant truncated
+  to zero") in each of them (`_Float128`'s largest place 2^16384, near 1.19e4932, its least denormal 2^-16494, near 6.5e-4966).
+  The place is the mantissa's first nonzero digit's plus the exponent, read whole: a decimal place above 5100 or below -5100, a
+  hexadecimal one above 2^16500 or below 2^-16600, so beyond the range with a margin (a place between the range's end and these
+  bounds is kept as written). A zero mantissa whose exponent has more than 6 characters is 0.0 (`0x0p99999999999L`). Until then
+  the reading built the power exactly or read the exponent into an int: `0x1p4294967297` and `0x0p99999999999L` threw
+  (toIntExact), `0x1p-1000000000L` ran out of memory, `1e3000000000` threw in BigDecimal's reading, `0x1p100000` was a form of
+  30,103 digits. The round trip: mode `:full` prints the constant as written, byte for byte; mode `:lines` prints `1E+5100L`,
+  whose reading is the same form (level 1). A decimal floating type's constant is clamped by its own bounds: one whose place lies
+  above 6200 or below -6250, beyond _Decimal128's range (its largest 9.99e6144, its least subnormal 1e-6176), is written `1E+6200`
+  or `1E-6250`, the type's infinity or zero (`1e3000000000DD` had thrown in BigDecimal's reading), and a zero one whose exponent
+  lies beyond those bounds `0E+6200` or `0E-6250` by the exponent's sign, a zero of the quantum's side; within them the constant
+  and its quantum are kept. A decimal floating suffix on a hexadecimal constant, which C has not (gcc's error), is refused by
+  name (it had thrown in BigDecimal's reading, or been clamped). The row: test/c/float-huge-read.bash, the forms and the reprint of
+  test/c/float-huge-read.c and the refusal of test/c/float-huge-refused.c.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
@@ -2180,6 +2198,14 @@ The reader preprocesses as the reference does for the file's `:std` and `:args`:
   stray token, `stray '\' in program` where it is read (gcc, g++ and clang; after-tag 247).
 - `#error` (active) makes the read fail with its message; `#warning` (C23) is a read warning, recorded in
   the read's report.
+- **What the text gets wrong is an error, in libcpp's words where it is one there** (c-front-silent-1224; the reading, a port of
+  cc's, had gone on with a default): an unknown or malformed directive, an operator's missing operand, a macro's wrong number of
+  arguments, a paste that makes no one token, an `#if` with anything after its expression, a call of what is no macro in it, a
+  constant that is no pp-number's value (`08`, `1''0`). A definition with an error defines nothing; a `#line` or linemarker with
+  a bad file name leaves the lines as they were; the error of a `_Pragma`'s text stands at the operator. What gcc only warns of is
+  taken with gcc's value: `4 >> -1` in an `#if` is a shift the other way, `#line 99999999999` its low 32 bits. An argument is
+  macro-expanded once a call, however many `__VA_OPT__` ask for it, in the order of their places (`__COUNTER__` tells).
+  test/c/run/pp-answers.c, variadic-blanks.c; test/c/refused/pp-macros.c, pp-directives.c, pp-numbers.c.
 
 ### 9.2 Directives as forms
 
@@ -2473,6 +2499,11 @@ checker's NaN values are quiet); an operand hiding a side effect none; test/c/ru
 recommended, not ruled by the user.
 
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
+
+What the checker meets and has no rule for is an error by name, never a default (c-front-silent-1224): the operands of each
+operator, the conversions as if by assignment, conditions, initializers, declarations, attributes and builtins' arguments that
+gcc 15.2 refuses are refused in its words. test/c/refused/operand-types.c, builtin-arguments.c and declarations.c hold a line of
+each rule, both compilers' words.
 
 gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
 (`arbace.c.dg`) and the annotations' (`arbace.repr.c.annot/port-dump`) pass the file's `-pedantic-errors`, with the lexical
@@ -3074,7 +3105,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     `-fcf-protection`, `-march=` and `-mtune=`, and the x86 ISA options (a builtin ci lacks is refused by name when called).
     While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken; one gcc
     refuses (`-mtune=i686` on x86-64) is refused with gcc's words; one that changes `__BIGGEST_ALIGNMENT__` (`-mavx`'s 32,
-    `-mavx512f`'s 64) is refused as a layout, since a bare `aligned` is ci's 16. The file is main's run of
+    `-mavx512f`'s 64) is refused, since `_Alignof` of a wide vector follows it (a bare `aligned` is 16 whatever the option). The file is main's run of
     bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
     Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
     ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
@@ -3093,9 +3124,14 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
     are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
     character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
-    `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
+    `-include`, `-imacros`, `-undef`, `-x`, an input character set other than UTF-8); options handed
     to another tool (`-Wl,`, `-Xlinker`, ...); the build host's processor (`-march=native`); a standard gcc's C has not
     (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
+  A judge of a compile's diagnostics alone (the dg route's compile and preprocess tests) reads with `judge-config`: the refused
+  options only a run would notice are taken there, `-finstrument-functions*` and an ISA option that raises the largest alignment
+  (its macros and `:biggest-align` given to the read); every other reader refuses them still (c-reads-1224, built as recommended, not
+  ruled by the user). `-frounding-math` stays refused there too: gcc then takes no inexact constant. `-nostdinc` is modelled:
+  no standard directory, none of stdc-predef.h's macros.
   The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
   is neither), each spelling of an accumulating one counts (`-D`, `-Werror=`); a Separate option takes its next word (`-isystem
   DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s code generator
