@@ -17523,15 +17523,58 @@ a fault's signature being its route and its reason with the numbers taken out.
   target's `:in-order?`, binds their operands first. Its rows, managed-wasm-order.wast in managed-wasm.txt, catch it in
   seconds, and two mutants hold the rule, so no seed is kept for it.
 
+**Round 2** (wasm-diff-2-1224, 2026-12-24; built as recommended, not ruled by the user): the families ref and bulk (the table
+above), nothing of round 1 run again; round 1's eleven families' text checked byte for byte (seeds 0..39 each, one digest before
+and after every change) and its kept seeds' (kept-check).
+- **The generator's own** (cured before any route ran): ref 0 was refused by wai, "undeclared function reference" (a leaf in
+  neither segment, taken by `ref.func`): every such leaf is now in an `elem declare` segment. bulk's planted fault (memory.copy
+  reversed) failed no row of bulk 0..49: its copies ran over zeros, where both directions give the same memory; they now copy at
+  the active segment. ref's and bulk's first draws trapped too often (ref 0..29: 40 of 73 commands traps at first, 27 of 148
+  once the indices were mostly in bounds); a last retune (smaller indices, a table of funcref of 2 to 5 entries its active
+  segment filling it mostly, an externref table of 1 entry at least, table and bulk statements rarer) took ref's run commands
+  with values from 33 to 41 in 100 and bulk's from 56 to 58.
+- **The seeds** (after a7ac's fault in clojure-diff, where `seed!` made seed n+1 seed n's stream shifted one draw): `-main draws
+  FAMILY FROM COUNT` prints each seed's first draws and how many of its first 4096 its neighbour's first 4096 share. Every
+  family's seeds 0..299 share none (2026-12-24): `seed-of` mixes the seed (splitmix64's finalizer over the family's salt and the
+  seed times the golden gamma), so neighbouring streams start at unrelated states. Its plant, the state set to the salt plus the
+  seed times gamma (a7ac's fault), shares 4095 of 4096 and fails. Round 1's seeds and kept text are unchanged.
+- **The alike results** (a7ac's judge counted "failed to load alike" as equal). A module wai does not take is the generator's
+  fault, never a row (the probe's rule above), so no row is a load error alike. Each run now says its commands apart
+  (`wd_alike`): `run` with values, with no result, trapped alike (`assert_trap`: the message judged, nothing after the trap
+  run), uncaught alike (`assert_exception`), the `state` commands (values always) and modules with no command; and each
+  route's refusals by class ("refused alike"). A run of 50 modules or more fails below 20 `run` commands in 100 with values
+  (`WD_VALUE_FLOOR`): seeds 0..299 give, per family, run commands with values / trapped / uncaught:
+
+| family | with values | trapped | uncaught |
+|---|---|---|---|
+| ctl | 635 of 743 (85%) | 108 | 0 |
+| num | 621 of 744 (83%) | 123 | 0 |
+| flow | 529 of 745 (71%) | 216 | 0 |
+| all | 538 of 758 (70%) | 220 | 0 |
+| mem | 495 of 751 (65%) | 256 | 0 |
+| simd | 489 of 747 (65%) | 258 | 0 |
+| exn | 481 of 743 (64%) | 62 | 200 |
+| around | 470 of 746 (63%) | 276 | 0 |
+| bulk | 432 of 740 (58%) | 308 | 0 |
+| ref | 314 of 751 (41%) | 289 | 148 |
+| mix | 278 of 749 (37%) | 400 | 71 |
+| gc | 278 of 769 (36%) | 491 | 0 |
+| grow | 276 of 751 (36%) | 475 | 0 |
+
+  No `run` gives no result and no module lacks a command; every `state` gives values. The floor is below the lowest family
+  (36: grow's accesses across a page's end and gc's casts trap by design) and the lowest script of 50 seeds (25, mix 200..249),
+  so a family as drawn passes; below a fifth, four runs in five trapped or threw alike. A run of fewer modules is counted, not
+  judged. Its control: ctl 0..49 with `WD_VALUE_FLOOR=90` fails (80 in 100).
+
 **The kept check**, as mlir-diff's (§35.14): the fewest seeds that catch each fault found and one planted fault per route,
 each route's seed and plant in its own step's lists, so nothing runs twice. One fault the families found was a route's wrong
 answer on a module, fault 2 (managed's), and its rows reduced from the seeds hold it in managed-wasm's sample; fault 1 and the
 harness's race are held by managed-wasm's sample and by the judge's controls.
 - **core-wasm's step**, after `bin/core-kernel wasm`: `bin/core-kernel wasm-diff --kept`, at most 30 s (6 s on arm64, 2026-12-23).
   - test/core/kernel/wasm-diff-kept.wast and wasm-flat-diff.wast must be the generator's text of the seeds of
-    wasm-diff-kept.txt (mem 2) and wasm-flat-diff.txt (around 10) (kept-check: the pinned scripts, their assertions made
+    wasm-diff-kept.txt (mem 2, bulk 38, ref 44) and wasm-flat-diff.txt (around 10) (kept-check: the pinned scripts, their assertions made
     probes again, line by line). A pinned script that is not the generator's text fails.
-  - wasm-diff-kept.wast (mem 2: a trap and its message, results not zero), and wasm-diff-rows.wast after it (each fault
+  - wasm-diff-kept.wast (mem 2: a trap and its message, results not zero; bulk 38; ref 44), and wasm-diff-rows.wast after it (each fault
     reduced to a row; none of the generator's faults was wai's or the evaluator's, so there is none yet), must pass on wai
     and the evaluator.
   - The judge's own controls run over that run's rows, the managed and the flat route's rows wai's own. Each of five edits
@@ -17539,8 +17582,12 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     message's row taken out, and wai's run and every route cut after the script's second command (W3; cut after the tenth,
     mem 2's seven rows were never cut and the control passed). One edit must be no fault: a trap's command refused `gc` on
     flat, without its message's row.
-  - The evaluator's planted fault, its units with an `i32.add` made a `sub`, must fail rows (mem 2's memory checksum
-    steps its address by an add).
+  - The evaluator's planted faults (`wd_plants`), one a kept family's, each over the same script and each failing rows of its
+    own family's seed (a plant whose rows are all another seed's says nothing of its family's code): mem 2's units with an
+    `i32.add` made a `sub` (mem 2's memory checksum steps its address by an add); bulk 38's `memory.copy` with its destination
+    and source swapped (its overlapping copy over bytes that are not zeros); ref 44's `table.set` into the table of externref
+    (state's null mask of the table of funcref). Since wasm-diff-2-1224 (9 s on arm64, 2026-12-24 01:38 UTC: 6 rows, 3 of them
+    mem's; 3, all bulk's; 4, all ref's, with bulk 32 and ref 25 before the retune below).
 - **core-wasm-flat's step**: wasm-flat-diff.wast (around 10: a global read below a call that writes it) is a fixture of
   `bin/core-kernel wasm-flat --controls`: evaluated and native, every function native, every row passing. wasmflat's
   `keep-reads` must fail its rows 3, 5 and 7 evaluated (with reenter's 11 to 13), and natively: `native:keep-reads`, a line

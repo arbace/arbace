@@ -139,19 +139,17 @@
 (assert_return (invoke "state") (i32.const 0x80000000) (i64.const 0xffffffff00000000) (i64.const 0x0000000000000000) (i64.const 0xa37238d293e7dcc9))
 (assert_return (invoke "run" (i64.const 4294967296) (i32.const 32) (i64.const -2147483648)) (i32.const 0x00000001) (i64.const 0x000000000000003f) (i64.const 0xffffffe080000000))
 (assert_return (invoke "state") (i32.const 0x80000000) (i64.const 0x0000000100000000) (i64.const 0x0000000000000000) (i64.const 0xc5f1190541e63da2))
-;; bulk 32
+;; bulk 38
 (module
-  (type $t0 (func))
-  (type $t1 (func (param i32 i64 i32) (result i32 i64)))
+  (type $t0 (func (param i32) (result i64)))
   (memory 1 2)
-  (data (i32.const 137) "\0e\3d\a2\b1\89\8f\95\c3\32\a2\71\8d\d3\92\92\83\06")
-  (data $d0 "\2f\47\43\0f\e4\eb\41\48\59\43\51\78\4a\f3\ec\77")
-  (data $d1 "\10\73\03")
-  (data $d2 "\3e\fc\e6\74\6d\99\e4\7a\75\d6\13\a8\02\3b\85\4d\1c\2e\4f\a7\37\60\fb\d3\42\9b\cd\c4\dd\c4\91\2d\2b\25\dc\80")
-  (global $g0 (mut i32) (i32.const 371506023))
-  (global $g1 (mut i32) (i32.const -1680074410))
-  (table 2 funcref)
-  (elem (i32.const 0) $f0 $f1)
+  (data (i32.const 198) "\78\da\56\93\b4\d4\fc\92\17\11\33\b4\1c\97\41\83\f5")
+  (data $d0 "\ab\f9\3e\83\10\f0\a2\4a\8d\e3\23\7a")
+  (data $d1 "\ae\ac\5f\86\ad\cb\05\40\65")
+  (global $g0 (mut i32) (i32.const 65535))
+  (global $g1 (mut i32) (i32.const 1223622630))
+  (global $g2 (mut i64) (i64.const -9153277289167617914))
+  (global $g3 (mut i64) (i64.const -3417926865177829706))
   (func $sum (result i64) (local i32 i64)
     block loop
       local.get 0 memory.size i32.const 16 i32.shl i32.ge_u br_if 1
@@ -159,136 +157,115 @@
       local.get 0 i32.const 8 i32.add local.set 0 br 0
     end end
     local.get 1)
-  (func $f0 (type $t0)
-    return
-  )
-  (func $f1 (type $t1) (local i32)
-    data.drop $d2
-    i32.const 4096
-    i32.load8_u
-    block (result i32)
-      local.get 0
-      i32.const 32760
-      i32.rotl
+  (func $f0 (type $t0) (local i32 i64 i64 i32 i32)
+    i32.const 3
+    local.set 4
+    loop (result i64)
+      local.get 4
       if
-        i32.const 152
-        i32.const 157
-        i32.const 13
+        local.get 4
+        i32.const 1
+        i32.sub
+        local.set 4
+        i32.const 204
+        i32.const 208
+        i32.const 7
         memory.copy
-        local.get 2
-        global.set $g1
-        local.get 2
-        i32.popcnt
+        local.get 1
+        local.get 0
+        i32.shl
+        local.tee 0
+        i32.const 0xffff
+        i32.and
+        global.get $g2
+        i64.clz
+        i64.extend32_s
+        i64.store32 offset=3 align=1
         br 1
       end
-      local.get 1
-      i64.extend32_s
-      i64.const -400555610457979796
-      local.get 1
-      i64.shr_s
-      i64.lt_s
-    end
-    i32.div_s
-    if
-      memory.size
-      i32.const 16
-      i32.shl
-      i32.const 0
-      i32.sub
-      local.get 2
-      if (result i32)
-        i32.const -231575098
-        global.set $g0
+      i32.const -644223676
+      i32.extend16_s
+      if (result i64)
+        local.get 2
+        global.set $g2
+        i32.const 0
+        i32.const 0x7ff8
+        i32.and
         local.get 0
+        i32.store8
+        i32.const 3
+        local.set 5
+        loop (result i64)
+          local.get 5
+          if
+            local.get 5
+            i32.const 1
+            i32.sub
+            local.set 5
+            global.get $g1
+            i32.const 0x7ff8
+            i32.and
+            i32.const 256
+            i32.store16 offset=4095
+            br 1
+          end
+          global.get $g2
+        end
       else
-        i32.const 2
-        br_table 1 1
-      end
-      local.tee 0
-      i32.const 0x7ff8
-      i32.and
-      i32.load8_s
-      i32.const 0
-      memory.fill
-      i32.const 3
-      local.set 3
-      loop
         local.get 3
-        if
-          local.get 3
-          i32.const 1
-          i32.sub
-          local.set 3
-          call $f0
-          local.get 1
-          i64.extend32_s
-          i64.eqz
-          i32.const 0x7ff8
-          i32.and
-          i32.const 65520
-          i32.const 32
-          memory.copy
-          br 1
+        local.set 3
+        i32.const 255
+        i32.const 0x7ff8
+        i32.and
+        local.get 1
+        i32.store
+        block (result i64)
+          i64.const 2147483647
         end
       end
-      local.get 0
-      br_table 0 0 0 0
+      memory.size
+      i64.extend_i32_u
+      i64.xor
     end
-    block (result i64)
-      global.get $g1
-      i32.const 0x7ff8
-      i32.and
-      local.get 2
-      i32.store16 offset=2
-      local.get 1
-    end
-    local.tee 1
-    local.get 1
-    i64.eq
-    i32.const 32768
-    i32.const -1
-    select
-    local.get 1
-    br 0
+    i64.ctz
+    return
   )
-  (func (export "run") (param i32 i64 i32) (result i32 i64) (local i32 i64)
+  (func (export "run") (param i32) (result i64) (local i64)
     local.get 0
+    call $f0
+    local.set 1
     local.get 1
-    local.get 2
-    call $f1
-    local.set 4
-    local.set 3
-    local.get 3
-    local.get 4
   )
-  (func (export "state") (result i32 i32 i64)
+  (func (export "state") (result i32 i32 i64 i64 i64)
     global.get $g0
     global.get $g1
+    global.get $g2
+    global.get $g3
     call $sum
   )
 )
-(assert_return (invoke "run" (i32.const 7) (i64.const 9177958285949230042) (i32.const 255)) (i32.const 0x00000001) (i64.const 0x7f5ea86f255b5bda))
-(assert_return (invoke "state") (i32.const 0x1624bb67) (i32.const 0x000000ff) (i64.const 0x4e4984e41a67eb4b))
-(assert_return (invoke "run" (i32.const 1073741824) (i64.const -9223372036854775807) (i32.const 619159046)) (i32.const 0x00000001) (i64.const 0x8000000000000001))
-(assert_return (invoke "state") (i32.const 0x1624bb67) (i32.const 0x24e79e06) (i64.const 0xb7f4b23a8261eb4b))
-(assert_return (invoke "run" (i32.const -128) (i64.const -9223372036854775807) (i32.const 2093162875)) (i32.const 0x00000001) (i64.const 0x8000000000000001))
-(assert_return (invoke "state") (i32.const 0x1624bb67) (i32.const 0x7cc3217b) (i64.const 0xdba6ac4abcb0eb4b))
-;; ref 25
+(assert_return (invoke "run" (i32.const 276047550)) (i64.const 0x0000000000000000))
+(assert_return (invoke "state") (i32.const 0x0000ffff) (i32.const 0x48eeffe6) (i64.const 0x0000000000000000) (i64.const 0xd09115a004cf9eb6) (i64.const 0x171682becb7ac5fa))
+(assert_return (invoke "run" (i32.const 2)) (i64.const 0x0000000000000000))
+(assert_return (invoke "state") (i32.const 0x0000ffff) (i32.const 0x48eeffe6) (i64.const 0x0000000000000000) (i64.const 0xd09115a004cf9eb6) (i64.const 0x5af458b68b7ac5fa))
+(assert_return (invoke "run" (i32.const -1964994202)) (i64.const 0x0000000000000000))
+(assert_return (invoke "state") (i32.const 0x0000ffff) (i32.const 0x48eeffe6) (i64.const 0x0000000000000000) (i64.const 0xd09115a004cf9eb6) (i64.const 0x5af458b68b7ac5fa))
+;; ref 44
 (module
-  (type $t0 (func (param i32) (result i64 i64 i32)))
-  (type $t1 (func (param i64 i32) (result i64)))
-  (type $t2 (func (param i64) (result i32 i32)))
+  (type $t0 (func (param i64 i32) (result i64 i32)))
+  (type $t1 (func (param i32 i32) (result i64)))
+  (type $t2 (func (param i64) (result i32)))
+  (type $t3 (func (param i32 i64) (result i64)))
   (tag $e0)
-  (tag $e1)
-  (tag $e2 (param i32))
-  (global $g0 (mut i32) (i32.const 1482276240))
-  (global $g1 (mut i64) (i64.const 1099511628211))
-  (global $g2 (mut i32) (i32.const 2071904686))
-  (table $r 1 2 funcref)
-  (table $x 0 3 externref)
-  (elem (table $r) (i32.const 0) func $h0)
-  (elem $p func $h0 $h0 $h0)
-  (elem declare func $h1)
+  (tag $e1 (param i64))
+  (global $g0 (mut i32) (i32.const 65532))
+  (global $g1 (mut i64) (i64.const -935175854516241000))
+  (global $g2 (mut i64) (i64.const -4294967296))
+  (table $r 5 6 funcref)
+  (table $x 1 2 externref)
+  (elem (table $r) (i32.const 0) func $h1 $h0 $h1 $h1 $h0)
+  (elem $p func $h0 $h0)
+  (elem declare func $h2)
   (func $maskr (result i32) (local i32 i32)
     block loop
       local.get 0 table.size $r i32.ge_u br_if 1 local.get 0 i32.const 32 i32.ge_u br_if 1
@@ -303,121 +280,91 @@
       local.get 0 i32.const 1 i32.add local.set 0 br 0
     end end
     local.get 1)
-  (func $h0 (type $t1)
+  (func $h0 (type $t1) (local exnref)
     block
-    end
-    i64.const -4118655039651547228
-    local.get 0
-    local.get 0
-    local.get 1
-    select
-    i32.wrap_i64
-    block (result i64 i32)
-      global.get $g1
-      global.get $g2
-      local.get 1
-      br_if 0
-      drop
-      drop
-      local.get 0
-      local.get 1
-    end
-    drop
-    global.get $g1
-    i64.le_s
-    i32.const 1
-    select
-    i32.const 65532
-    i32.add
-    br_if 0
-    return
-  )
-  (func $h1 (type $t2) (local i64)
-    i32.const -2147483648
-    global.get $g0
-    i32.const -2147483647
-    select
-    i32.const -113089694
-    i32.shr_s
-    i32.const 31
-    i32.const 1
-    i32.or
-    i32.rem_s
-    i32.extend16_s
-    if
-      br 0
-    end
-    global.get $g0
-    local.get 1
-    local.tee 1
-    i64.const 255
-    local.tee 1
-    local.get 0
-    global.get $g1
-    i64.const 1
-    i64.or
-    i64.rem_s
-    i64.lt_u
-    i32.const 2147483647
-    if (result i32)
-      global.get $g0
-      drop
-      global.get $g1
-      drop
-      i32.const 65532
-    else
-      global.get $g0
-    end
-    if (result i32)
-      i32.const -129
-    else
-      i32.const 619048276
-    end
-    i32.mul
-    if (result i64)
-      local.get 0
-    else
-      global.get $g1
-    end
-    i64.lt_u
-    return
-  )
-  (func $f0 (type $t0) (local i32 i32)
-    block
-      block (result i32)
-        try_table (catch $e2 0) (catch $e0 1)
-          i32.const 2
-          local.set 1
-          loop
-            local.get 1
-            if
-              local.get 1
-              i32.const 1
-              i32.sub
-              local.set 1
-              i32.const 2
-              ref.null extern
-              table.set $x
-              global.get $g1
-              i32.const 0
-              call_indirect $r (type $t2)
-              drop
-              if (result i64)
-                i64.const 32
-              else
-                local.get 1
-                br_if 5
-                i32.const 2
-                ref.func $h1
-                i32.const 2
-                table.fill $r
-                i64.const -64491168218385440
+      block (result i64)
+        try_table (catch $e1 0) (catch $e0 1)
+          block (result i32)
+            block
+              block (result i64 exnref)
+                try_table (catch_ref $e1 0) (catch $e0 1)
+                  local.get 0
+                  br_if 0
+                  i32.const -1268524957
+                  local.set 0
+                end
+                br 1
               end
-              global.set $g1
-              br 1
+              local.set 2
+              i32.wrap_i64
+              global.get $g0
+              i32.xor
+              global.set $g0
+              block (result i32 i32)
+                local.get 0
+                local.get 0
+              end
+              drop
+              if
+                local.get 2
+                throw_ref
+              end
             end
+            block
+              block (result i64)
+                try_table (catch $e1 0) (catch $e0 1)
+                  i64.const 255
+                  global.get $g0
+                  br_if 1
+                  drop
+                  local.get 0
+                  global.set $g0
+                end
+                br 1
+              end
+              i32.wrap_i64
+              global.get $g0
+              i32.xor
+              global.set $g0
+            end
+            global.get $g0
           end
-          i32.const 3
+          br_if 2
+        end
+        br 1
+      end
+      i32.wrap_i64
+      global.get $g0
+      i32.xor
+      global.set $g0
+    end
+    global.get $g2
+  )
+  (func $h1 (type $t2) (local i32 i32)
+    i32.const 0
+    if (result i64)
+      global.get $g2
+      i32.const -1107799989
+      br_if 0
+    else
+      global.get $g0
+      i32.const 32767
+      br_if 1
+      drop
+      throw $e0
+    end
+    i32.wrap_i64
+    if (result i32)
+      i32.const 2
+      local.set 1
+      loop
+        local.get 1
+        if
+          local.get 1
+          i32.const 1
+          i32.sub
+          local.set 1
+          i32.const 1
           local.set 2
           loop
             local.get 2
@@ -426,97 +373,164 @@
               i32.const 1
               i32.sub
               local.set 2
-              global.get $g2
-              local.get 1
-              i32.const 15
-              select (result i32)
-              local.get 1
-              i32.const -32768
-              i32.sub
               local.get 0
-              i32.const 1398767977
-              i32.and
-              select (result i32)
-              br_if 2
-              block
-              end
-              block
-                i32.const 32767
-                i32.const 2
-                i32.or
-                global.set $g2
-                i64.const 65
-                i32.const 65535
-                if (result i64)
-                  i64.const -4785233497114844709
-                else
-                  global.get $g0
-                  if
-                    i32.const 65535
-                    throw $e2
-                  end
-                  i64.const 1
-                end
-                i64.extend16_s
-                ref.null func
-                ref.is_null
-                i32.eqz
-                br 6
-              end
+              local.set 0
+              i64.const 9223372036854775807
+              global.set $g1
               br 1
             end
           end
-          local.get 1
-          local.get 2
-          i32.add
-          global.get $g2
-          local.get 2
-          i32.const 1
-          i32.or
-          i32.div_u
-          i32.sub
-          i64.const 255
-          i64.const 0
-          i64.xor
-          global.get $g1
-          global.get $g1
-          i64.lt_u
-          call_indirect $r (type $t2)
-          drop
-          i32.shl
-          if
-            local.get 2
-            table.get $r
-            i32.const 1
-            table.grow $r
-            local.set 0
-            block (result i32)
-              local.get 1
+          br 1
+        end
+      end
+      local.get 1
+    else
+      i32.const -2147483648
+    end
+    local.get 2
+    i32.rem_u
+    br 0
+  )
+  (func $h2 (type $t3) (local i64 exnref)
+    global.get $g0
+    local.set 0
+    block
+      block
+        try_table (catch $e0 0) (catch_all 1)
+          block
+            br 1
+          end
+          block
+            block (result i64 exnref)
+              try_table (catch_ref $e1 0) (catch_all 1) (catch $e0 1)
+                local.get 1
+                i64.extend32_s
+                local.get 0
+                local.tee 0
+                br_if 6
+                i32.const 1073741824
+                i32.extend8_s
+                local.get 0
+                i32.popcnt
+                i32.shr_u
+                br_if 6
+                drop
+                i32.const 15
+                local.set 0
+              end
+              br 1
             end
-            br_if 3
+            local.set 3
+            i32.wrap_i64
+            global.get $g0
+            i32.xor
+            global.set $g0
+            local.get 0
+            local.get 0
+            i32.or
+            if (result i32)
+              local.get 0
+            else
+              local.get 0
+            end
+            local.get 0
+            i32.const -68667663
+            select
+            if
+              local.get 3
+              throw_ref
+            end
           end
         end
         br 1
       end
-      global.get $g0
-      i32.xor
-      global.set $g0
     end
-    i64.const -1278515938439623104
-    global.get $g1
-    i32.const -2147483647
+    local.get 2
   )
-  (func (export "run") (param i32) (result i64 i64 i32) (local i64 i64 i32)
+  (func $f0 (type $t0) (local i32 i64 funcref funcref i32)
+    i32.const 32760
+    i32.const 33
+    if (result i32)
+      i32.const 65536
+      global.set $g0
+      local.get 1
+    else
+      i32.const 1482936867
+      drop
+      local.get 3
+      i32.const 0
+      local.get 1
+      br_if 1
+      drop
+      drop
+      global.get $g0
+    end
+    i32.shr_u
+    local.get 4
+    i32.const 0
+    table.grow $r
+    local.get 2
+    i32.shr_s
+    i32.const 1
+    i32.or
+    i32.rem_u
+    if (result i32)
+      block
+        ref.func $h0
+        i32.const 1
+        table.grow $r
+        global.set $g0
+        i32.const 65535
+        i32.const 63
+        i32.rotr
+        if
+          throw $e0
+        end
+      end
+      i32.const 2
+      local.set 6
+      loop (result i64)
+        local.get 6
+        if
+          local.get 6
+          i32.const 1
+          i32.sub
+          local.set 6
+          local.get 1
+          global.set $g0
+          br 1
+        end
+        block (result i64 i32)
+          elem.drop $p
+          local.get 0
+          local.get 1
+        end
+        drop
+      end
+      local.get 3
+      i32.const 7
+      select (result i64)
+      global.get $g0
+      i32.const 15
+      br_table 1
+    else
+      local.get 6
+    end
+    ref.null extern
+    table.set $x
+    i64.const 63
+    local.get 1
+  )
+  (func (export "run") (param i64 i32) (result i64 i32) (local i64 i32)
     local.get 0
+    local.get 1
     call $f0
     local.set 3
     local.set 2
-    local.set 1
-    local.get 1
     local.get 2
     local.get 3
   )
-  (func (export "state") (result i32 i64 i32 i32 i32 i32 i32)
+  (func (export "state") (result i32 i64 i64 i32 i32 i32 i32)
     global.get $g0
     global.get $g1
     global.get $g2
@@ -526,9 +540,9 @@
     call $maskx
   )
 )
-(assert_trap (invoke "run" (i32.const 63)) "out of bounds table access")
-(assert_return (invoke "state") (i32.const 0x5859bd90) (i64.const 0x00000100000001b3) (i32.const 0x7b7ec1ae) (i32.const 0x00000001) (i32.const 0x00000000) (i32.const 0x00000000) (i32.const 0x00000000))
-(assert_trap (invoke "run" (i32.const 32)) "out of bounds table access")
-(assert_return (invoke "state") (i32.const 0x5859bd90) (i64.const 0x00000100000001b3) (i32.const 0x7b7ec1ae) (i32.const 0x00000001) (i32.const 0x00000000) (i32.const 0x00000000) (i32.const 0x00000000))
-(assert_trap (invoke "run" (i32.const -2147483647)) "out of bounds table access")
-(assert_return (invoke "state") (i32.const 0x5859bd90) (i64.const 0x00000100000001b3) (i32.const 0x7b7ec1ae) (i32.const 0x00000001) (i32.const 0x00000000) (i32.const 0x00000000) (i32.const 0x00000000))
+(assert_return (invoke "run" (i64.const -4294967296) (i32.const 2)) (i64.const 0x000000000000003f) (i32.const 0x00000002))
+(assert_return (invoke "state") (i32.const 0x00010000) (i64.const 0xf3059683dd097d98) (i64.const 0xffffffff00000000) (i32.const 0x00000005) (i32.const 0x00000001) (i32.const 0x00000000) (i32.const 0x00000001))
+(assert_return (invoke "run" (i64.const 8926247051817970058) (i32.const 33)) (i64.const 0x000000000000003f) (i32.const 0x00000021))
+(assert_return (invoke "state") (i32.const 0x00010000) (i64.const 0xf3059683dd097d98) (i64.const 0xffffffff00000000) (i32.const 0x00000005) (i32.const 0x00000001) (i32.const 0x00000000) (i32.const 0x00000001))
+(assert_return (invoke "run" (i64.const 2) (i32.const 64)) (i64.const 0x000000000000003f) (i32.const 0x00000040))
+(assert_return (invoke "state") (i32.const 0x00010000) (i64.const 0xf3059683dd097d98) (i64.const 0xffffffff00000000) (i32.const 0x00000005) (i32.const 0x00000001) (i32.const 0x00000000) (i32.const 0x00000001))
