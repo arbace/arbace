@@ -1,0 +1,65 @@
+#!/bin/bash
+# bin/lib/core/workdir-lock-check [--tree DIR] [--list FILE] (workdir-lock-1224; built as recommended, not ruled by the user): every removal of a
+# fixed work directory in bin/core-kernel and bin/lib/core/* is held first by bin/lib/core/workdir-lock.bash's wl_hold, or listed
+# in test/gate/workdir-lock-frozen.tsv, the scripts not moved onto the helper yet (SCRIPT, a tab, the line's text without its
+# leading blanks: keyed by the text, not the line's number, so that an edit elsewhere in the script leaves it). Fails, each by
+# name: a removal neither held nor listed (SCRIPT:LINE), a listed one no longer found (held now, or its line changed: the entry
+# goes), and a list of another length than frozen_ceiling below. The list only shrinks: an entry removed lowers the ceiling
+# with it, and an entry added fails unless the ceiling is raised here, in the judge, where a review sees it.
+#   A fixed work directory: a variable whose value names .tmp/core-kernel, CORE_KERNEL_WORK or bin/core-kernel's $work, or one
+#   made from such a variable (w=$base/pack-$f after base=$work/flat-diff). A removal: rm -rf of "$V" or "${V:?}" or of a path
+#   under it. Held: a wl_hold of V, or of a variable V is made from, on a line before it. The text alone is read, no control
+#   flow (a hold in another function before it counts): a guard against forgetting, not a proof.
+#   --tree DIR reads DIR's bin/core-kernel and bin/lib/core/, --list FILE another list, the ceiling always this one's (the
+#   controls of test/gate/workdir-lock-test.bash). Seconds, no build.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+frozen_ceiling=79
+tree=$root list=$root/test/gate/workdir-lock-frozen.tsv
+while [ $# -gt 0 ]; do
+  case $1 in --tree) tree=$2; shift 2 ;; --list) list=$2; shift 2 ;; *) echo "usage: bin/lib/core/workdir-lock-check [--tree DIR] [--list FILE]" >&2; exit 2 ;; esac
+done
+[ -f "$list" ] || { echo "   FAIL workdir-lock: no list $list"; exit 1; }
+prog='
+  function vars(s,   out, r) { out = ""; while (match(s, /\$\{?[a-z_][a-z0-9_]*/)) { r = substr(s, RSTART, RLENGTH); sub(/^\$\{?/, "", r); out = out " " r; s = substr(s, RSTART + RLENGTH) } return out }
+  function anc(v,   q, seen, h, t, x, m, a, i) { h = 1; t = 1; q[1] = v; seen[v] = 1
+    while (h <= t) { x = q[h++]; if (x in held) return 1; m = split(from[x], a, " "); for (i = 1; i <= m; i++) if (!(a[i] in seen)) { seen[a[i]] = 1; q[++t] = a[i] } }
+    return 0 }
+  { line = $0; sub(/^[ \t]*#.*/, "", line) }
+  # assignments, NAME=VALUE (the value to the next blank outside quotes, near enough), in local lists too
+  { s = line
+    while (match(s, /(^|[ \t;(])[a-z_][a-z0-9_]*=("[^"]*"|\$\{[^}]*\}[^ \t;)]*|[^ \t;)]*)/)) {
+      as = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH); sub(/^[ \t;(]/, "", as); nm = as; sub(/=.*/, "", nm); val = substr(as, length(nm) + 2)
+      # its last assignment on a line before decides (a local w=$1 after w=$base/$1 elsewhere names no fixed directory)
+      fixed[nm] = (val ~ /core-kernel|CORE_KERNEL_WORK|\$\{?work([^a-z0-9_]|$)/)
+      from[nm] = vars(val); nq = split(from[nm], qq, " "); for (k = 1; k <= nq; k++) if (fixed[qq[k]]) fixed[nm] = 1 } }
+  { s = line; while (match(s, /wl_hold "\$\{?[a-z_][a-z0-9_]*/)) { r = substr(s, RSTART, RLENGTH); sub(/^wl_hold "\$\{?/, "", r); held[r] = 1; s = substr(s, RSTART + RLENGTH) } }
+  { s = line
+    while (match(s, /rm -rf "\$\{?[a-z_][a-z0-9_]*/)) { r = substr(s, RSTART, RLENGTH); sub(/^rm -rf "\$\{?/, "", r); s = substr(s, RSTART + RLENGTH)
+      if (fixed[r]) { t = $0; sub(/^[ \t]+/, "", t); print (anc(r) ? "held" : "open") "\t" F "\t" FNR "\t" r "\t" t } } }'
+. "$root/bin/lib/tmpdir.bash" || exit 2
+w=$(mktemp -d "$TMPDIR/workdir-lock-check.XXXXXX") || exit 2
+trap 'rm -rf "$w"' EXIT
+: > "$w/all"; n=0
+for f in "$tree/bin/core-kernel" "$tree"/bin/lib/core/*; do
+  [ -f "$f" ] || continue
+  case ${f##*/} in workdir-lock*) continue ;; esac
+  grep -q 'rm -rf' "$f" || continue
+  n=$((n + 1)); awk -v F="${f#"$tree/"}" "$prog" "$f" >> "$w/all"
+done
+awk -F'\t' -v OFS='\t' '$1 == "open" { print $2, $3, $4, $5 }' "$w/all" > "$w/found"
+# the list: SCRIPT TAB TEXT, comments and blank lines aside; each entry matches one removal (a text twice in a script, two entries)
+grep -v '^#' "$list" | grep . > "$w/list"
+bad=0
+awk -F'\t' -v lf="$w/list" 'FILENAME == lf { k = $1 "\t" $2; want[k]++; next }
+  { k = $1 "\t" $4; if (want[k] > 0) want[k]--; else printf "   FAIL workdir-lock: %s:%s: rm -rf of $%s, a fixed work directory, not held by wl_hold before it (nor on %s)\n", $1, $2, $3, L }
+  END { for (k in want) for (i = 0; i < want[k]; i++) { split(k, p, "\t"); printf "   FAIL workdir-lock: %s: a frozen entry no longer found (held now, or its line changed: remove it, lower frozen_ceiling): %s\n", p[1], p[2] } }' \
+  L="${list#"$root/"}" "$w/list" "$w/found" > "$w/out"
+bad=$(grep -c . "$w/out")
+cat "$w/out"
+m=$(grep -c . "$w/list")
+if [ "$m" -gt "$frozen_ceiling" ]; then echo "   FAIL workdir-lock: the frozen list grew: $m entries, its ceiling $frozen_ceiling (the list only shrinks)"; bad=$((bad + 1))
+elif [ "$m" -lt "$frozen_ceiling" ]; then echo "   FAIL workdir-lock: the frozen list shrank to $m entries: lower frozen_ceiling ($frozen_ceiling) to $m"; bad=$((bad + 1)); fi
+if [ "$bad" = 0 ]; then
+  echo "   ok   workdir-lock: every removal of a fixed work directory held or frozen ($n scripts that remove; $(grep -c "^held" "$w/all") held, $m frozen in $(cut -f1 "$w/list" | sort -u | grep -c .) scripts)"
+else echo "workdir-lock: $bad faults"; exit 1; fi
