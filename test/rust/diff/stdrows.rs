@@ -354,6 +354,90 @@ fn a7(n: usize) { let v = vec![0; n]; let s: &[u8] = &v; let i = 2; let w = &v[i
 }
 
 // `$crate` of a std macro was core's: println!, vec! had no meaning
+// (rust-front-diff-4-1224: the merged type of blocks, arms, breaks and returns, and its region)
+mod merged {
+use std::fmt::Debug;
+fn bb<T>(t: T) -> T { t }
+fn g1(x: i32) -> i32 { x } fn g2(x: i32) -> i32 { x - 5 }
+fn a1<'a>(s: &String, v: &'a Vec<i32>, c: i32) -> &'a [i32] { if c > 1 { return &[7, 8, 9][1..]; } if c > 0 { match c { 0 => v.as_slice(), 1 | 2 => { v } _ if c == 1 => &v[..1], _ => v.as_slice() } } else { if c < 0 { return &[1, 2]; } v } }
+fn a2(s: &String, t: &str, c: i32) { let f = || -> Box<dyn Fn(i32) -> i32> { { if s.is_empty() { return Box::new(g2); } { if t.len() > 3 { return Box::new(g1); } Box::new(move |x| x * c) } } }; f(); }
+fn a3(s: &String, c: i32) -> Box<dyn Fn(i32) -> i32> { { if s.is_empty() { return Box::new(g2); } Box::new(move |x| x * c) } }
+fn a4(s: &String, c: i32) -> Box<dyn Fn(i32) -> i32> { if s.is_empty() { return Box::new(g2); } if c > 1 { return Box::new(g1); } Box::new(move |x| x * c) }
+fn a5(s: &String, c: i32) -> Box<dyn Fn(i32) -> i32> { if s.is_empty() { return Box::new(g2); } if c > 1 { Box::new(g1) } else { Box::new(move |x| x * c) } }
+fn a6(s: &String, t: &str, v: &Vec<i32>, c: i32) { let r: &dyn Debug = match c { 0 => s, 1 => &c, _ => { if c > 4 { v } else { &t } } }; let q: &dyn Debug = loop { if c > 1 { break match c { 0 => s, _ => &t }; } if c > 2 { break { let z: &dyn Debug = &c; z }; } break v; }; }
+fn a7(s: &String, t: &str, v: &Vec<i32>, c: i32) { let f = || -> &dyn Debug { if c > 1 { return s; } if c > 3 { let z: &dyn Debug = v; return z; } if c > 7 { v } else { s } }; f(); let g = || -> &dyn Debug { if c > 1 { return s; } v }; let h = || -> &dyn Debug { { if c > 1 { return s; } } v }; }
+fn b1<'a>(c: i32) -> &'a [i32] { if c > 2 { &[1, 2] } else { &[] } }
+fn b2<'a>(c: i32) -> &'a [i32] { if c > 2 { &[1, 2] } else { &[3] } }
+fn b3<'a>(c: i32) -> &'a [i32] { match c { 1 => &[1, 2], 2 => &[3], _ => &[4, 5] } }
+fn b4(c: i32) { let g = || -> &[i32] { if c > 2 { &[1, 2] } else { &[] } }; g(); }
+fn b5(c: i32) { let g = || -> &[i32] { if c > 2 { &[1, 2] } else { &[3] } }; g(); }
+fn b6(c: i32) { let g = || -> &[i32] { match c { 1 => &[1, 2], 2 => &[3], _ => &[4, 5] } }; g(); }
+fn b7(c: i32) { let g: &[i32] = if c > 2 { &[1, 2] } else { &[3] }; let h: &[i32] = match c { 1 => &[1, 2], 2 => &[3], _ => &[4, 5] }; }
+fn b8<'a>(c: i32, v: &'a [i32], w: &'a [i32]) { let f = || -> &[i32] { if c > 2 { v } else { &[3] } }; f(); let g = || -> &[i32] { if c > 2 { v } else { w } }; g(); let h = || -> &[i32] { if c > 2 { &[1] } else { w } }; h(); }
+fn b9<'a>(c: i32, v: &'a i32, w: &'a i32, s: &String) { let f = || -> &i32 { if c > 2 { v } else { w } }; f(); let g = || -> &str { if c > 2 { s } else { "" } }; g(); let h = || -> &str { if c > 2 { "" } else { s } }; h(); let i = || -> &dyn std::fmt::Debug { if c > 2 { s } else { v } }; i(); }
+fn e1(c: i32) -> &'static i32 { if c > 3 { return &1; } if c > 4 { return &2; } &3 }
+fn e2(c: i32) { let f = || -> &'static i32 { if c > 3 { return &1; } if c > 4 { return &2; } &3 }; f(); let g = |x: &i32| -> &'static i32 { if c > 3 { return &1; } &3 }; g(&1); }
+fn e3(c: i32) { let r: &'static i32 = loop { if c > 3 { break &1; } if c > 4 { break &2; } break &3; }; let s: &'static str = if c > 1 { "a" } else { "b" }; let t: &'static str = match c { 1 => "a", 2 => s, _ => "c" }; }
+fn e4(c: i32, s: &'static str) -> &'static str { if c > 1 { return s; } if c > 2 { return "a"; } match c { 1 => s, 2 => "b", _ => s } }
+fn e5(c: i32, s: &'static str) { let f = || -> &'static str { if c > 1 { return s; } if c > 2 { return "a"; } match c { 1 => s, 2 => "b", _ => s } }; f(); }
+fn k1<'a>(w: &'a Vec<i32>, v: &'a [i32], c: i32) -> &'a [i32] { let r: &'a [i32] = loop { if c > 1 { break w.as_slice(); } if c > 0 { break &[1, 2]; } break v; }; if c > 3 { return v; } if c > 4 { return r; } if c > 5 { return &[3]; } if c > 6 { return v; } r }
+fn k2<'a>(v: &'a i32, c: i32) -> &'a i32 { if c > 3 { return v; } if c > 4 { return &*v; } if c > 5 { return &3; } if c > 6 { return v; } v }
+fn k3(v: &i32, c: i32) { let f = |x: &i32| -> &'static i32 { if c > 3 { return &1; } if c > 4 { return &2; } &3 }; f(v); let g = || -> &i32 { if c > 3 { return v; } if c > 4 { return &2; } v }; g(); let h = || -> Option<&i32> { if c > 3 { return Some(v); } Some(&c) }; h(); let i = || { if c > 3 { return v; } if c > 4 { return &2; } v }; i(); }
+fn h1<'a>(b: u8, s: &'a String, t: &'a str) -> &'a str { let r: &'a str = 'q: { if b == 1 { break 'q t } if b == 2 { break 'q "k" } if b == 3 { break 'q s } t }; r }
+fn h2<'a>(b: u8, t: &'a str) -> &'a str { 'q: { if b == 1 { break 'q t } if b == 2 { break 'q t } t } }
+fn h3(b: u8, s: &String, v: &Vec<i32>) { let r: &dyn Debug = 'q: { if b == 1 { break 'q s } if b == 2 { break 'q v } let z: &dyn Debug = &b; z }; let q: Box<dyn Debug> = 'q: { if b == 1 { break 'q Box::new(1) } if b == 2 { break 'q Box::new("a") } Box::new(2.5) }; }
+fn h4(b: u8, s: &String, v: &mut Vec<i32>) { let r: &mut [i32] = 'q: { if b == 1 { break 'q v } if b == 2 { break 'q &mut v[1..] } &mut v[..] }; r[0] = 1; let k = 'q: { if b == 1 { break 'q "a" } if b == 2 { break 'q s.as_str() } "c" }; }
+fn h5(b: bool, s: &str) -> &str { let f = |t: &'static str| -> &str { if b { return t } "x" }; loop { if b { break f("a") } if !b { break s } break "z" } }
+fn h7<'a>(s: &'a str, v: &'a mut Vec<&'a str>, o: Option<&'a str>) { let w = v; w.push(s); w.push("a"); let p = o; let q = match p { Some(x) => x, None => "z" }; let mut l = vec![s]; l.push("b"); let k = l; let x: &str = k[0]; }
+fn i1(b: u8, s: &str, v: &Vec<i32>) { let k = loop { if b == 1 { break "a" } if b == 2 { break s } break "c" }; let l = loop { if b == 1 { break s } break s }; let m = loop { break s }; let n = 'q: { if b == 1 { break 'q s } s }; let o = loop { if b == 1 { break 1 } if b == 2 { break 2u8 } break b }; }
+fn i2(b: u8, s: &str) -> usize { (loop { if b == 1 { break "a" } break s }).len() + ('q: { if b == 1 { break 'q s } "x" }).len() }
+fn i3(b: u8, v: &mut Vec<i32>, w: &mut Vec<i32>) { let k = loop { if b == 1 { break &mut *v } break &mut *w }; k.push(1); let r = 'q: { if b == 2 { break 'q None } if b == 3 { break 'q Some(1) } None }; let t = 'q: { if b == 2 { break 'q } if b == 1 { return } }; loop { if b == 3 { break } } }
+fn i4(b: u8, s: &str) { let k = 'q: { if b == 1 { break 'q return } if b == 2 { break 'q s } "z" }; let l = loop { if b == 1 { break panic!() } if b == 2 { break s } break "e" }; let m = 'q: { if b == 1 { break 'q s } panic!("x") }; let n = 'q: { if b == 1 { break 'q s } return; }; }
+fn i5(b: u8, s: &&str, v: &[Box<dyn Debug>]) { let k = loop { if b == 1 { break &v[0] } break &v[1] }; let l = loop { if b == 1 { break *s } break "z" }; let m = 'q: { for x in v { if b == 1 { break 'q x } } &v[0] }; let n = loop { if b == 1 { break b"a" } break b"c" }; let o = loop { if b == 1 { break &b } if b == 2 { break &1 } break &b }; }
+fn j1(b: u8) { let k = loop { if b == 1 { break "a" } break "c" }; }
+fn j2(b: u8) { let k = loop { if b == 1 { break b"a" } break b"c" }; }
+fn j3(b: u8) { let k = 'q: { if b == 1 { break 'q b"a" } b"c" }; }
+fn j4(b: u8) { let k = 'q: { if b == 1 { break 'q return } b"c" }; }
+fn j5(b: u8, s: &str) { let k = 'q: { if b == 1 { break 'q return } if b == 2 { break 'q s } "z" }; }
+fn j6(b: u8, s: &str) { let k = loop { if b == 1 { break panic!() } if b == 2 { break s } break "z" }; }
+fn j7(b: u8, s: &str) { let k = loop { if b == 1 { break panic!() } break s }; }
+fn j8(b: u8, s: &str) { let k: &str = loop { if b == 1 { break panic!() } break s }; let l: &str = match b { 1 => return, _ => s }; let m = match b { 1 => return, 2 => s, _ => "a" }; let n = if b == 1 { return } else { s }; }
+fn j9(b: u8) { let l = loop { if b == 1 { break return; } break 3; }; }
+fn ja(b: u8, s: &str) -> u8 { let k = 'q: { if b == 1 { break 'q return 1 } if b == 2 { break 'q return 2 } s }; let l: &[u8] = if b == 1 { b"a" } else { b"bc" }; let m: [&[u8; 1]; 2] = [b"a", b"c"]; let n: &[u8; 1] = match b { 1 => b"a", _ => b"c" }; let o = match b { 1 => b"a", _ => b"c" }; loop { if b == 1 { break return 3; } break; } let p = loop { if b == 1 { break return 4 } if b == 2 { break 5 } break b }; p }
+fn l1(s: &String, t: &str, v: &Vec<i32>, c: i32) { let r: &dyn Debug = if c > 1 { &1 } else { &(1, 'c') }; let r: &dyn Debug = match c { 0 => if c > 2 { &1 } else { &(1, 'c') }, 1 => { let z: &dyn Debug = s; z } _ => &2 }; let r: &dyn Debug = match c { 1 => { loop { if c > 3 { break &"x"; } break &(1, 'c'); } } _ => &2 }; }
+fn l2(s: &String, t: &str, v: &Vec<i32>, c: i32) { let r: &dyn Debug = match c { 0 => 'l3: { if c > 1 { break 'l3 &t; } v }, 1 => { let z: &dyn Debug = s; z } _ => v }; }
+fn l3(v: &Vec<i32>, c: i32) { let r: &i32 = match c { 0 => 'l4: loop { loop { if c > 1 { break 'l4 ('l5: loop { break &v[0]; }); } break; } break ('l6: loop { break v.last().unwrap(); }); }, _ => { let z: &i32 = &c; z } }; }
+fn l4(v: &Vec<i32>, c: i32) { let r: &i32 = match c { 0 => match c { 0 => &v[0], 1 => { { let z: &i32 = &c; z } } _ => { let z: &i32 = v.last().unwrap(); z } }, _ => &1 }; }
+fn l5(v: &Vec<i32>, c: i32) { let r: &i32 = 'l1: loop { if c == 1 { break 'l1 ('l2: loop { if c > 2 { break 'l2 v.last().unwrap(); } break &c; }); } break ('l3: { if c > 3 { break 'l3 &v[0]; } &v[0] }); }; }
+fn l6(s: &String, c: i32) -> Box<dyn Fn(i32) -> i32> { loop { if c > 1 { break (if c == 1 { 'l2: { if c > 5 { break 'l2 Box::new(|x| x + 1); } Box::new(g1) } } else { loop { if c > 2 { break Box::new(g2); } break Box::new(move |x| x * c); } }); } break ({ if s.is_empty() { return Box::new(move |x| x * c); } loop { if c > 3 { break Box::new(move |x| x * c); } break Box::new(g1); } }); } }
+fn l7(s: &String, t: &str, v: &Vec<i32>, c: i32) { let r: &dyn Debug = loop { if c > 1 { break (if c > 3 { { let z: &dyn Debug = &"x"; z } } else { s }); } break (if s.is_empty() { s } else { match c { 0 => &(1, 'c'), 1 => { &(1, 'c') } _ => v } }); }; }
+fn l8(s: &String, t: &str, c: i32) { let r: &str = 'l2: { if c > 3 { break 'l2 (match c { 0 => loop { if c > 1 { break "b".trim(); } break s; }, 1 => { loop { break "a"; } } _ => loop { if c > 2 { break "a"; } break "a"; } }); } loop { break t; } }; }
+fn l9(o: &Option<i32>) { let f = |&x| x; f(&3i32); let g = |&(a, b)| a + b; g(&(1i32, 2i32)); let h = |&mut x: &mut i32| x; h(&mut 3); let i = |&o| -> i32 { o }; i(&4); let j = |x: &i32| *x; j(&3); let k = |x, y| { let z: &i32 = x; *z + y }; k(&3, 4); }
+fn n1(s: &String, t: &str, v: &Vec<i32>, c: i32) { let f = || -> &dyn Debug { match c { 0 => { if c > 3 { return &"x"; } v }, 1 => { 'l5: { if c > 4 { break 'l5 (&"x"); } &1 } } _ => &2 } }; }
+fn n2(v: &Vec<i32>, c: i32) { let f = || -> &dyn Debug { match c { 0 => 'l6: { if c == 1 { break 'l6 (v); } v }, _ => &1 } }; }
+fn n3(v: &Vec<i32>, c: i32) { let f = || -> &dyn Debug { match c { 0 => v, _ => 'l7: { if c > 2 { break 'l7 (v); } &1 } } }; }
+fn n4(v: &Vec<i32>, c: i32) { let f = || -> &dyn Debug { match c { 0 => { v } _ => &1 } }; let f = || -> &dyn Debug { match c { 0 => v, _ => { v } } }; let f = || -> &dyn Debug { match c { 0 => { v } _ => { v } } }; }
+fn n5(v: &Vec<i32>, t: &str, c: i32) { let r: &dyn Debug = match c { 0 => if c > 1 { v } else { &t }, 1 | 2 => { &"x" } _ if c > 5 => loop { if c > 2 { break (&(1, 'c')); } break (&"x"); }, _ => loop { if c > 4 { break (&1); } break (v); } }; }
+fn n6(v: &Vec<i32>, t: &str, c: i32) { let r: &dyn Debug = match c { 0 => { let z: &dyn Debug = 'l3: { if c > 1 { break 'l3 (&"x"); } &"x" }; z }, _ => v }; }
+fn n7(s: &String, v: &Vec<i32>, t: &str, c: i32) { let r: &dyn Debug = match c { 0 => match c { 0 => &t, 1 => { &(1, 'c') } _ => s }, 1 => { match c { 0 => &(1, 'c'), 1 | 2 => { &"x" } _ => s } } _ => { let z: &dyn Debug = &"x"; z } }; }
+fn n8(s: &String, v: &Vec<i32>, t: &str, c: i32) { let r: &dyn Debug = match c { 0 => if c > 2 { 'l2: { if c == 1 { break 'l2 (&t); } v } } else { match c { 0 => s, 1 | 2 => { s } _ => &t } }, _ => { v } }; }
+fn n9(s: &String, v: &Vec<i32>, t: &str, c: i32) { let r: &dyn Debug = match c { 0 => { v } 1 => match c { 0 => &t, _ => s } _ => { v } }; let r: &dyn Debug = match c { 0 => { v } 1 => loop { if c > 3 { break &1; } break v; }, _ => { v } }; }
+fn o1(x: [&'static str; 3]) {} fn o2(x: (u8, [&'static str; 2])) {} fn o3(x: &'static str, y: &str) {}
+fn p1() { o1([bb("ab"), bb("c"), "d"]); }
+fn p2() { o2((bb(1), [bb("ab"), bb("c")])); }
+fn p3(s: &'static str) { o3(bb("a"), bb("b")); o3(s, s); o1([s, bb(s), s]); }
+fn p4<'a>(s: &'a str) -> [&'a str; 2] { let x: [&'a str; 2] = [bb(s), s]; let y: [&str; 2] = [bb(s), bb("a")]; let z = [bb(s), bb("a"), s]; let w: (&'static str, u8) = (bb("a"), 1); [bb(s), bb("a")] }
+fn p5(s: &'static str) -> [&'static str; 2] { let x: Option<&'static str> = Some(bb("a")); let v: Vec<&'static str> = vec![bb("a"), "b"]; [bb(s), bb("a")] }
+fn p6(c: &i32, f: fn(i32) -> i32) { let x: [&dyn std::fmt::Debug; 3] = [&1, &"a", c]; let y: [Box<dyn Fn(i32) -> i32>; 2] = [Box::new(|x| x), Box::new(f)]; let z: [fn(i32) -> i32; 3] = [|x| x, p7, f]; let w: [Option<&dyn std::fmt::Debug>; 2] = [None, Some(c)]; let v: &[&dyn std::fmt::Debug] = &[c, &2]; let u: [&[i32]; 2] = [&[1], &[2, 3]]; let t: [&[i32]; 0] = []; let q: [i64; 3] = [1, 2, 3]; }
+fn p7(x: i32) -> i32 { x }
+fn p8(b: bool, s: &str) -> usize { let q: [&str; 3] = [if b { s } else { "a" }, match b { true => return 1, _ => s }, "z"]; let r: [&str; 2] = [return 2, s]; 1 }
+}
+mod itemtexts {
+fn m1(q: *const u8) { assert!({ macro_rules! m { () => { *const u8 }; ($a:expr, $($b:tt)*) => ( $a + 1 ) } let q: m!() = q; q.is_null() }); }
+fn m2(n: i32) { assert!({ #[allow(dead_code)] macro_rules! k [ ($x:ident) => { $x > 2 && true } ]; k!(n) }); assert!({ let y = n; y > 1 }); }
+fn m3(n: u8) -> &'static str { macro_rules! s { () => { 1 } } stringify!({ macro_rules! m { () => { u8 } } n }) }
+}
+
 fn main() {
     let v = vec![1, 2];
     println!("{v:?} {:?}", vec![0; 2]);

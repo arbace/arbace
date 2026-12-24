@@ -1698,9 +1698,115 @@ def f_statics(g):
     return out
 
 
+# ---- rust-front-diff-4-1224's
+UNS = [("dyn Tr", ["S({k})", "{k}u8", "S({k} + 1)"], "{x}.n()"), ("dyn Debug", ["{k}", '"d{k}"', "S({k})", "({k}, 'c')", "Some({k}u8)", "2.5"], "format!(\"{{:?}}\", &{x})"),
+       ("[i32]", ["[{k}, 2, 3]", "[{k}; 2]", "[{k}]"], "{x}.len()"), ("T3<dyn Tr>", ["T3 {{ k: {k}, t: S({k}) }}", "T3 {{ k: 1, t: {k}u8 }}"], "({x}.k as i32 + {x}.t.n())"),
+       ("T3<[i32]>", ["T3 {{ k: {k}, t: [1, {k}] }}"], "({x}.k as usize + {x}.t.len())")]
+PTR = [("&'static {}", "&{}", "{}"), ("Box<{}>", "Box::new({})", "{}"), ("Rc<{}>", "Rc::new({})", "{}"), ("Arc<{}>", "Arc::new({})", "{}"), ("Pin<Box<{}>>", "Box::pin({})", "{}"),
+       ("Rc<RefCell<{}>>", "Rc::new(RefCell::new({}))", "{}.borrow()"), ("Arc<Mutex<{}>>", "Arc::new(Mutex::new({}))", "{}.lock().unwrap()"), ("Box<RwLock<{}>>", "Box::new(RwLock::new({}))", "{}.read().unwrap()"),
+       ("*const {}", "&{}", "unsafe {{ &*{} }}")]
+
+
+def f_unsz(g):
+    """Every pointer to something unsized, from a value of a sized one, where a coercion is made."""
+    g.items.append("use std::{rc::Rc, sync::{Arc, Mutex, RwLock}, cell::RefCell, pin::Pin}; trait Tr { fn n(&self) -> i32; } #[derive(Debug, Clone, Copy)] struct S(i32); impl Tr for S { fn n(&self) -> i32 { self.0 } } impl Tr for u8 { fn n(&self) -> i32 { *self as i32 + 100 } }\n"
+                   "struct T3<T: ?Sized> { k: u8, t: T } struct Hl<T>(u8, T); fn gen<T>(x: T) -> T { x }")
+    out = []
+    for _ in range(g.n(3, 6)):
+        dst, vals, use = g.pick(*UNS)
+        pt, mk, acc = g.pick(*PTR)
+        ty = pt.format(dst)
+        ev = lambda: mk.format(g.pick(*vals).format(k=g.n(1, 90)))
+        x = g.fresh("x")
+        show = lambda e: use.format(x="(" + acc.format(e) + ")")
+        k = g.pick("let", "local", "arg", "ret", "field", "tuple", "array", "vec", "if", "match", "assign", "closure", "some", "push", "break", "nested", "const")
+        if k == "const" and not pt.startswith("&"):
+            k = "local"
+        if k == "local":
+            out.append(f"let {x}l = {ev()}; let {x}: {ty} = {x}l;")
+        elif k in ("arg", "ret"):
+            h = g.fresh("h")
+            g.items.append(f"fn {h}(a: {ty}) -> {ty} {{ a }}" if k == "arg" else f"fn {h}(c: i32) -> {ty} {{ if c == 1 {{ return {ev()}; }} let a = {ev()}; a }}")
+            out.append(f"let {x} = {h}({ev() if k == 'arg' else 'bb(1)'});")
+        elif k == "field":
+            out.append(f"let {x} = Hl::<{ty}>(1, {ev()}).1;")
+        elif k == "tuple":
+            out.append(f"let ({x}, _): ({ty}, {ty}) = ({ev()}, {ev()});")
+        elif k in ("array", "vec"):
+            out.append(f"let {x}a: {'[' + ty + '; 2]' if k == 'array' else 'Vec<' + ty + '>'} = {'vec!' if k == 'vec' else ''}[{ev()}, {ev()}]; for {x} in {x}a.iter() {{ println!(\"{{}}\", {show('(*' + x + ')')}); }} let {x} = &{x}a[1];")
+            out.append(f"println!(\"{{}}\", {show('(*' + x + ')')});")
+            continue
+        elif k == "if":
+            out.append(f"let {x}: {ty} = if bb({g.pick('true', 'false')}) {{ {ev()} }} else {{ {ev()} }};")
+        elif k == "match":
+            out.append(f"let {x}: {ty} = match bb({g.n(0, 2)}) {{ 0 => {ev()}, 1 => {{ let a = {ev()}; a }} _ => {ev()} }};")
+        elif k == "assign":
+            out.append(f"let mut {x}: {ty} = {ev()}; if bb({g.pick('true', 'false')}) {{ {x} = {ev()}; }}")
+        elif k == "closure":
+            out.append(f"let {x}f = |c: i32| -> {ty} {{ if c == 1 {{ return {ev()}; }} {ev()} }}; let {x} = {x}f({g.n(1, 2)});")
+        elif k == "some":
+            out.append(f"let {x}o: Option<{ty}> = Some({ev()}); let {x} = {x}o.unwrap();")
+        elif k == "push":
+            out.append(f"let mut {x}v: Vec<{ty}> = Vec::new(); {x}v.push({ev()}); {x}v.push({ev()}); let {x} = {x}v.pop().unwrap();")
+        elif k == "break":
+            out.append(f"let {x}: {ty} = loop {{ if bb({g.pick('true', 'false')}) {{ break {ev()}; }} break {ev()}; }};")
+        elif k == "nested":
+            out.append(f"let {x}b: Box<{ty}> = Box::new({ev()}); let {x} = *{x}b;")
+        elif k == "const":
+            c = g.fresh("K")
+            g.items.append(f"const {c}: {ty} = {ev()};")
+            out.append(f"let {x} = {c};")
+        else:
+            out.append(f"let {x}: {ty} = {ev()};")
+        out.append(f"println!(\"{{}}\", {show(x)});" if g.p(0.7) else f"let {x}g = gen::<{ty}>({x}); println!(\"{{}}\", {show(x + 'g')});")
+    return out
+
+
+def f_late(g):
+    """A type known only later: closures' parameters by their calls, a variable by its use, reference patterns against an open type."""
+    out = []
+    for _ in range(g.n(5, 9)):
+        ty = g.pick("i32", "u8", "i64", "u64", "i16", "usize")
+        a, b, c = g.n(1, 9), g.n(1, 9), g.n(1, 5)
+        x = g.fresh("x")
+        t = g.pick(
+            "let {x} = |&a| a; println!(\"{{:?}}\", {x}(&{a}{ty}));",
+            "let {x} = |&(a, b)| a + b; println!(\"{{:?}}\", {x}(&({a}{ty}, {b})));",
+            "let {x} = |(a, &b)| a * b; println!(\"{{:?}}\", {x}(({a}{ty}, &{b})));",
+            "let {x} = |&mut a| a; println!(\"{{:?}}\", {x}(&mut {a}{ty}));",
+            "let {x} = |&&a| a; println!(\"{{:?}}\", {x}(&&{a}{ty}));",
+            "let {x} = |a, b| {{ let z: &{ty} = a; *z + b }}; println!(\"{{:?}}\", {x}(&{a}, {b}));",
+            "let {x} = |&o| match o {{ Some(x) => x, None => 0{ty} }}; println!(\"{{:?}}\", {x}(&Some({a})));",
+            "let {x} = Default::default(); let {x}b: Box<dyn Debug> = Box::new({x}); let {x}c: {ty} = {x}; println!(\"{{:?}} {{:?}}\", {x}b, {x}c);",
+            "let mut {x} = Vec::new(); {x}.push({a}); {x}.push({b}); let {x}c: {ty} = {x}[1]; println!(\"{{:?}} {{:?}}\", {x}, {x}c);",
+            "let mut {x} = None; if bb({c}) > 2 {{ {x} = Some({a}); }} let {x}c: Option<{ty}> = {x}; println!(\"{{:?}}\", {x}c);",
+            "let {x} = \"{a}\".parse().unwrap(); let {x}c: {ty} = {x}; println!(\"{{:?}}\", {x}c);",
+            "let mut {x} = 0; let mut {x}f = |a| {x} += a; {x}f({a}{ty}); {x}f({b}); println!(\"{{:?}}\", {x});",
+            "let mut {x} = {a}; {x} += &{b}; let {x}c: {ty} = {x}; println!(\"{{:?}}\", {x}c);",
+            "let {x} = {a}; let {x}b = {x} << {c}; let {x}c: {ty} = {x}b; println!(\"{{:?}} {{:?}}\", {x}, {x}c.pow(2) % 7);",
+            "let {x}v = vec![{a}{ty}, {b}, {c}]; let {x} = {x}v.iter().filter(|&&a| a > 2).map(|a| a * 2).collect::<Vec<_>>(); println!(\"{{:?}}\", {x});",
+            "let {x}v = [{a}{ty}, {b}, {c}]; let {x} = {x}v.iter().zip(&[{c}{ty}, {a}, 1]).map(|(a, &b)| *a * b).fold(0, |s, a| s + a); println!(\"{{:?}}\", {x});",
+            "let {x}v = [{a}{ty}, {b}, {c}]; if let Some(&{x}) = {x}v.iter().max() {{ println!(\"{{:?}}\", {x} + 1); }}",
+            "let {x}v = [(1, {a}{ty}), (2, {b})]; let {x} = {x}v.iter().max_by_key(|a| a.1).map(|&(i, _)| i); println!(\"{{:?}}\", {x});",
+            "let {x}v = [{a}{ty}, {b}, {c}, 4]; let [{x}, .., {x}z] = &{x}v; println!(\"{{:?}} {{:?}}\", {x} + {x}z, {x} == {x}z);",
+            "let ({x}, ref {x}r) = (bb({a}{ty}), String::from(\"r\")); println!(\"{{:?}} {{:?}}\", &{x} + &{b}, {x}r.len());",
+            "let {x}v: (Vec<_>, Vec<_>) = (1..{a}{ty} + 3).partition(|a| a % 2 == 0); println!(\"{{:?}}\", {x}v);",
+            "let {x} = |v: &Vec<_>| v.len(); println!(\"{{:?}}\", {x}(&vec![{a}{ty}; {c}]));",
+            "let {x}o = &Some({a}{ty}); let {x} = match {x}o {{ Some(a @ 1..=5) => a + 1, Some(a) => *a, None => 0 }}; println!(\"{{:?}}\", {x});",
+            "let {x} = {{ let k = {b}; move |a| a + k }}; let {x}c: {ty} = {x}({a}); println!(\"{{:?}}\", {x}c);",
+            "let {x} = |a| move |b| a * b; println!(\"{{:?}}\", {x}({a}{ty})({b}));",
+            "let {x} = std::iter::successors(Some({a}{ty}), |&a| if a < 60 {{ Some(a * 2) }} else {{ None }}).last(); println!(\"{{:?}}\", {x});",
+            "let {x} = if bb({c}) > 2 {{ Ok({a}) }} else {{ Err(\"e\") }}; let {x}c: Result<{ty}, _> = {x}; println!(\"{{:?}}\", {x}c.map(|a| a + 1).unwrap_or(0));",
+            "let {x}: Vec<({ty}, _)> = \"ab\".chars().enumerate().map(|(i, c)| (i as _, c)).collect(); println!(\"{{:?}}\", {x});",
+            "let mut {x} = [{a}, {b}, {c}]; {x}.sort_by(|a, b| b.cmp(a)); let {x}c: [{ty}; 3] = {x}; println!(\"{{:?}}\", {x}c);",
+            "let {x} = [{a}{ty}, {b}].iter().copied().reduce(|a, b| if a > b {{ a }} else {{ b }}); println!(\"{{:?}}\", {x}.as_ref().map(|a| a - 1));")
+        out.append(t.format(x=x, a=a, b=b, c=c, ty=ty))
+    return out
+
+
 BARE = [f_written, f_names, f_assoc, f_arrays, f_drops, f_macros, f_pats, f_clos, f_flow2, f_items]
 FAMILIES = [f_int, f_float, f_pattern, f_closure, f_drop, f_generic, f_iter, f_slice, f_const, f_flow, f_fmt, f_ops, f_dyn, f_niche, f_coll, f_rc, f_text, f_opt, f_nums, f_order]
-MORE = [f_calls, f_breaks, f_constpat, f_statics]
+MORE = [f_calls, f_breaks, f_constpat, f_statics, f_unsz, f_late]
 NAMES = [f.__name__[2:] for f in FAMILIES + BARE + MORE]
 
 HEAD = """#![allow(arithmetic_overflow, unconditional_panic, warnings)]

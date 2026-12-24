@@ -59,6 +59,15 @@
 (def ^:private int-tys #{:int :uint})
 (def ^:private unit [:tuple []])
 
+(def ^:dynamic *fault*
+  "rust-diff-1223: a fault planted in the type checker for a control (RF_FAULTS, build-run's rf-fault), else nil: rf-written-args, a path's
+  written arguments left out where a constant is among them or the segment is an enum's or a library struct's; rf-array-order (the passes'),
+  the elements a move left in an array dropped first to last; rf-one-span, one macro's calls at one span; rf-alias-args, an alias's written
+  arguments left out; rf-no-defaults, a parameter not written left open; collect/*any-self*, rf-self-const; expand/*fault*, rf-virtual-line,
+  line!() the virtual file's, rf-no-fragments, a macro's output not told; collect's rf-written-impls-alone, a method probe without the builtin
+  Clone; lower's rf-crate-by-span, `$crate` by a span's mark alone; rf-locals-by-name, a local's type by its name alone;
+  rf-first-function, of two functions merged the first; ast-pretty's rf-no-parens, rf-spaces-everywhere" nil)
+
 (defn- opaque-own-region?
   "queue 600l (slice 33b, the host's review batch H): a region an opaque type's bound binds itself, as collect writes it in the
   bound's clauses: Fn sugar's elided `[:re-bound nil N]`, a written `for<'y>`'s `[:re-bound \"'y\" :for]` (the bound's binder,
@@ -87,6 +96,9 @@
         ;; the type (a fn pointer's binder) kept
         (and (vector? t) (= :re-bound (first t)) (not= :inner (nth t 2 nil))) [:re-var (swap! *next-var* inc)]
         (and (vector? t) (= :infer (first t))) t
+        ;; (an invariant part's regions are its own, generalize.rs' regions: a closure's signature, what a mutable reference is to)
+        (and (vector? t) (= :closure (first t)) (not= *fault* "rf-generalize-all")) t
+        (and (vector? t) (= :ref (first t)) (nth t 2) (not= *fault* "rf-generalize-all")) (assoc t 1 (generalize (second t)))
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (generalize %) (map? %) (into {} (for [[k v] %] [k (generalize v)])) :else %) (rest t)))
         (vector? t) (mapv generalize t)
         :else t))
@@ -173,14 +185,6 @@
 (def ^:dynamic *user-self* nil)   ; RF10: atom, a type-relative path's written self type (instantiate_value_path's self_ty.raw)
 (def ^:dynamic *extra* nil)   ; RF10: atom hir-id -> {:ty :adj :callee :pat-adj ...} (unresolved), when the builder asks
 (def ^:dynamic *facts* nil)  ; atom [fact]
-(def ^:dynamic *fault*
-  "rust-diff-1223: a fault planted in the type checker for a control (RF_FAULTS, build-run's rf-fault), else nil: rf-written-args, a path's
-  written arguments left out where a constant is among them or the segment is an enum's or a library struct's; rf-array-order (the passes'),
-  the elements a move left in an array dropped first to last; rf-one-span, one macro's calls at one span; rf-alias-args, an alias's written
-  arguments left out; rf-no-defaults, a parameter not written left open; collect/*any-self*, rf-self-const; expand/*fault*, rf-virtual-line,
-  line!() the virtual file's, rf-no-fragments, a macro's output not told; collect's rf-written-impls-alone, a method probe without the builtin
-  Clone; lower's rf-crate-by-span, `$crate` by a span's mark alone; rf-locals-by-name, a local's type by its name alone;
-  rf-first-function, of two functions merged the first; ast-pretty's rf-no-parens, rf-spaces-everywhere" nil)
 (def ^:dynamic *env* nil)    ; the bindings in scope: [{name type}] innermost last
 (def ^:dynamic *ret* nil)    ; the body's return type
 (def ^:dynamic *ret-pushed* nil)   ; RF13e: atom, the expressions the body's return coercion (a CoerceMany) has taken
@@ -438,11 +442,23 @@
          (vector? t) (mapv #(infer-holes % memo) t)
          :else t)))
 
+(defn- own-objects "T with each trait object's region a new one" [t]
+  (let [t (shallow t)]
+    (cond (not (vector? t)) t
+          (= :dyn (first t)) (assoc t 2 [:re-var (swap! *next-var* inc)])
+          (= :adt (first t)) (assoc t 2 (mapv #(if (vector? %) (own-objects %) %) (nth t 2)))
+          :else t)))
+
 (defn- body-ty
   "A type written in a body; an unwritten object lifetime is each trait object's own there, no 'static (rustc's ObjectLifetimeDefault to
-  infer): `if b { Box::new(1) } else { r }`, r a local Box<dyn Tr>, unsizes r again"
+  infer): `if b { Box::new(1) } else { r }`, r a local Box<dyn Tr>, unsizes r again. A reference's own lifetime is a region variable: the
+  values of that very type (`|| -> &[i32] { if c { &[1] } else { &[] } }`'s blocks) are told from those of another"
   [t]
-  (binding [c/*object-unwritten* (if (= *fault* "rf-object-static") [:re-static] [:re-erased])] (infer-holes (erase (c/lower-ty t)))))
+  (let [w (binding [c/*object-unwritten* (if (= *fault* "rf-object-static") [:re-static] [:re-erased])] (c/lower-ty t)) t (infer-holes (erase w))]
+    (cond (or (not (vector? t)) (#{"rf-body-region" "rf-object-static"} *fault*)) t
+          (and (= :ref (first t)) (= [:re-erased] (second t)))
+          (assoc t 1 (if (= [:re-static] (second w)) [:re-static] [:re-var (swap! *next-var* inc)]) 3 (own-objects (nth t 3)))
+          :else (own-objects t))))
 
 (defn- fn-item-ty [def] [:fndef def (fresh-args def)])
 
@@ -2131,7 +2147,12 @@
         :adt (when (and (= :adt (first t)) (= (second f) (second t)) (not= *fault* "rf-unsize-pointers"))
                (let [d (or (c/ext-of-local (second f)) (second f)) a (first (type-args f)) b (first (type-args t))]
                  (cond (or (unsized-pointers d) (c/box-adt? (second f))) (when (and a b (unsizes? a b)) [a b])
-                       (unsized-wrappers d) (when (and a b) (unsized-pair a b)))))
+                       (unsized-wrappers d) (when (and a b) (unsized-pair a b))
+                       ;; (the program's own pointer, `impl<T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<P<U>> for P<T>`: by the one field
+                       ;; that is coerced, coerce_unsized_info's)
+                       (and (not= *fault* "rf-unsize-own") (seq (local-impls true (or (c/lang "coerce_unsized") "core::ops::unsize::CoerceUnsized") f)))
+                       (some (fn [[[_ x] [_ y]]] (when (not= (deep x) (deep y)) (unsized-pair x y)))
+                             (map vector (adt-fields (second f) (nth f 2)) (adt-fields (second t) (nth t 2)))))))
         nil))))
 
 (defn- coerce!
@@ -2282,19 +2303,54 @@
     (swap! exact #(cond (or (nil? %) (= *fault* "rf-break-region")) true
                         (not %) false
                         ;; (one unsized, or dereferenced further, `&String` to `&str`, has a region of its own)
+                        ;; (a trait object's box likewise, `Box::new(g)` twice: the LUB of the two object lifetimes)
+                        (and (= :adt (first o)) (not= *fault* "rf-break-object")) (or (= (deep t) (deep o)) (nil? (unsized-pair o o)))
                         :else (or (not= :ref (first o)) (not= :ref (first t))
                                   (and (= (deep (nth t 3)) (deep (nth o 3)))
                                        (or (= [:re-static] (second t)) (and (= (second t) (second o)) (not= [:re-erased] (second o))))))))))
 
+(defn- region-of "A reference type's region; nil of another" [t] (let [t (shallow t)] (when (and (vector? t) (= :ref (first t))) (second t))))
+
+(declare fresh-diverging)
 (defn- broken-type
   "The type of a loop or a labeled block whose breaks' target is TO: TO itself while EXACT, which coerced to TO is left alone (coerce! knows it by
   the metadata), a shared reference of a new region else, reborrowed there; a mutable one is always"
   [exact to]
   (let [o (shallow to)]
-    (cond (not= :ref (first o)) to
+    (cond (and (= :adt (first o)) (not @exact) (unsized-pair o o)) (own-objects o)
+          (not= :ref (first o)) to
           (and @exact (not (nth o 2))) (with-meta o {:exact to})
-          (= [:re-static] (second o)) to
-          :else (assoc o 1 [:re-erased]))))
+          (and (= [:re-static] (second o)) (= *fault* "rf-break-static")) to
+          ;; (a variable of its own: an arm whose type is one of these is not another's, `match c { 0 => .., _ => loop { break &1; break v } }`)
+          :else (assoc o 1 (if (= *fault* "rf-broken-erased") [:re-erased] [:re-var (swap! *next-var* inc)])))))
+
+(defn- merged-type
+  "broken-type of breaks whose target was a variable, EXPECTED's where there is one: it is the first value's type TO, so that a merged
+  type of its own is coerced to it, `let k = loop { if b { break \"a\" } break s.as_str() }`"
+  [exact to expected]
+  (when (and expected (not @exact) (tvar? (shallow expected))) (unify expected to))
+  (broken-type exact to))
+
+(defn- merge-value!
+  "A later value X of type T, of a loop's or a labeled block's breaks or a labeled block's tail, coerced to the merged type so far of
+  the target TO, EXACT its atom, as ret-coerce!'s; one of the target's very type, `break { let z: &dyn Debug = &c; z }`, is left alone"
+  [exact x t to]
+  (let [m (if (and (some? @exact) (not= *fault* "rf-break-merged")) (broken-type exact to) to)]
+    (or (and (some? @exact) (or (= :re-var (first (region-of t))) (= :adt (first (shallow t)))) (= (deep t) (deep m)) (not= *fault* "rf-break-same"))
+        (binding [*use-lub* (some? @exact)] (coerce! x t m)))))
+
+(defn- break-value!
+  "One more value X of type T of a loop's or a labeled block's {:brk the type so far :to the target, nil a variable, WANT the expected one
+  :exact}"
+  [{:keys [brk to want exact]} x t]
+  (cond to (do (merge-value! exact x t to) (break-region! exact t to) (reset! brk to))
+        ;; (the target a variable: the first value's type, generalized; after a diverging one the merged type is not the target's,
+        ;; lattice's variable)
+        (and (nil? @brk) (= [:never] (shallow t))) (let [v (if (and want (tvar? (shallow want))) want (fresh-diverging))] (coerce! x t v) (reset! brk v))
+        (or (nil? @brk) (and (not= [:never] (shallow t)) (tvar? (shallow @brk)) (= :ty (second (shallow @brk)))))
+        (let [g (generalize t)] (when @brk (unify @brk g)) (reset! exact (nil? @brk)) (reset! brk g))
+        (= [:never] (shallow t)) (coerce! x t @brk)
+        :else (do (one-function! @brk t) (merge-value! exact x t @brk) (break-region! exact t @brk))))
 
 (defn- ret-coerce!
   "RF13e: the return coercion (ret_coercion, a CoerceMany): the first expression (a `return`'s or the body's) coerced to
@@ -2305,7 +2361,7 @@
     (coerce! e ty *ret*)
     ;; (rust-front-diff-3-1223: a shared reference whose merged region is one of its own is no return type's any more: each later value
     ;; is reborrowed)
-    (and *ret-exact* (= :ref (first (shallow *ret*))) (not (nth (shallow *ret*) 2)) (not @*ret-exact*)
+    (and *ret-exact* (or (= :adt (first (shallow *ret*))) (and (= :ref (first (shallow *ret*))) (not (nth (shallow *ret*) 2)))) (not @*ret-exact*)
          (not= *fault* "rf-ret-region"))
     (binding [*use-lub* true] (coerce! e ty (broken-type *ret-exact* *ret*)))
     :else
@@ -2326,11 +2382,14 @@
       (do (doseq [[e ty] arms] (coerce! e ty [:never])) [:never])
       (let [target (or expected (fresh :ty))
             ;; queue 600 (C6): the merged type so far (try_find_coercion_lub's target)
-            cur (atom target)]
+            cur (atom target)
+            ;; (rust-front-diff-4-1224: whether its region is the expected type's own still, as a loop's breaks')
+            exact (atom nil)
+            merged (fn [] (if (and expected (identical? @cur target) (false? @exact) (not= *fault* "rf-lub-region")) (broken-type exact target) @cur))]
         (doseq [[i [e ty]] (map-indexed vector arms)]
           (if (zero? i)
             (coerce! e ty target)
-            (let [prev (deep @cur)]
+            (let [prev (deep (merged))]
               (when-not (= prev (deep ty))
                 (if-let [t (fn-lub! (map first (take i arms)) prev e ty)]
                   (reset! cur t)
@@ -2351,8 +2410,9 @@
                         (do (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "lub: previous arms not coerced" (pr-str (deep ty)) (nil? expected) (boolean *extra*))))
                             (rollback! sn2) (when ex2 (reset! *extra* ex2)) (when fs2 (reset! *facts* fs2))
                             ;; (as before: the new arm's coercion to the previous type, its failure ignored)
-                            (binding [*use-lub* true] (coerce! e ty prev))))))))))))
-        @cur))))
+                            (binding [*use-lub* true] (coerce! e ty prev)))))))))))
+          (when expected (break-region! exact ty target)))
+        (merged)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Expressions (check_expr_with_expectation)
@@ -2374,7 +2434,7 @@
       "Char" [:char]
       ("Str" "StrRaw") [:ref [:re-static] false [:str]]
       ;; (format_args!'s template: its bytes; a written literal: its symbol's escapes cooked)
-      "ByteStr" [:ref [:re-erased] false [:array [:uint "u8"] [:cval (str (if (:bytes l) (count (:bytes l)) (byte-count (str (:symbol l)))))]]]
+      "ByteStr" [:ref [:re-static] false [:array [:uint "u8"] [:cval (str (if (:bytes l) (count (:bytes l)) (byte-count (str (:symbol l)))))]]]
       "Byte" [:uint "u8"]
       ;; queue 542 (C6): a C string literal (`c"main"`, std's sys::pal::unix::init): &'static CStr
       ("CStr" "CStrRaw") [:ref [:re-static] false [:adt "core::ffi::c_str::CStr" []]]
@@ -3851,10 +3911,15 @@
                        ;; (an expected element type not known yet, the callee's own `T` in `vec![f, g]`, is bound by the whole array, not by
                        ;; its first element: the expectation there is a fudged copy, expected_inputs_for_expected_output)
                        elt (if (and (#{:array :slice} (first ex)) (or (= *fault* "rf-first-element") (not (tvar? (shallow (second ex)))))) (second ex) (fresh :ty))]
-                   [:array (reduce (fn [prev [i x]]
-                                     (let [t (check-expr x elt)]
-                                       (if (zero? i) (do (coerce! x t elt) elt) (merge-types! (take i (:exprs e)) prev x t))))
-                                   elt (map-indexed vector (:exprs e)))
+                   [:array (if (or (tvar? (shallow elt)) (empty? (:exprs e)) (= *fault* "rf-element-region"))
+                             (reduce (fn [prev [i x]]
+                                       (let [t (check-expr x elt)]
+                                         (if (zero? i) (do (coerce! x t elt) elt) (merge-types! (take i (:exprs e)) prev x t))))
+                                     elt (map-indexed vector (:exprs e)))
+                             ;; (a known one's values as a loop's breaks: `[bb("a"), bb("b"), "c"]` of &'static str)
+                             (let [exact (atom nil)]
+                               (doseq [x (:exprs e)] (break-value! {:brk (atom nil) :to elt :exact exact} x (check-expr x elt)))
+                               (broken-type exact elt)))
                     [:cval (str (count (:exprs e)))]])
           :repeat (let [ex (some-> expected shallow)
                         elt (if (#{:array :slice} (first ex)) (second ex) (fresh :ty))]
@@ -3900,15 +3965,14 @@
                        unit)
           :block (if (:label e)
                    ;; a labeled block: its tail and its breaks' values coerced to one type
-                   (let [brk (atom nil) exact (atom nil)
-                         to (break-target expected)
-                         t (binding [*loops* (cons {:label (:label e) :brk brk :to to :exact exact :block? true} *loops*)] (check-block (:block e) expected))
-                         tail (:expr (:block e))]
-                     (when (and to @brk tail) (break-region! exact (or (get-in (some-> *extra* deref) [(:hir-id tail) :ty]) t) to))
+                   (let [brk (atom nil) exact (atom nil) to (break-target expected)
+                         own {:label (:label e) :brk brk :to to :want expected :exact exact :block? true}
+                         t (binding [*loops* (cons own *loops*)] (check-block (:block e) expected own))]
                      (cond (nil? @brk) t
-                           (and to @brk) (broken-type exact to)
-                           (= [:never] (shallow t)) @brk
-                           :else (do (one-function! @brk t) (unify t @brk) t)))
+                           (some? @exact) (if to (broken-type exact to) (merged-type exact @brk expected))
+                           (or (:expr (:block e)) (= [:never] (shallow t))) @brk
+                           ;; (`break 'a` alone, and the end reached: ())
+                           :else (do (unify t @brk) t)))
                    (check-block (:block e) expected))
           ;; queue 600d: the branches checked with try_structurally_resolve_and_adjust_for_branches' expectation (resolved before
           ;; the then branch; an unresolved variable none), so `let x = if .. { &a } else if .. { &b } ..`'s inner `if` has a type
@@ -3926,17 +3990,13 @@
                   (do (coerce! (:then e) tt unit) unit)))
           ;; the enclosing breakable scopes (loops, labeled blocks) by label: a `break` without one leaves the innermost loop
           :loop (let [brk (atom nil) exact (atom nil) to (break-target expected)]
-                  (binding [*loops* (cons {:label (:label e) :brk brk :to to :exact exact} *loops*)]
+                  (binding [*loops* (cons {:label (:label e) :brk brk :to to :want expected :exact exact} *loops*)]
                     (check-block (:block e) unit))
-                  (or (when (and @brk to) (if (some? @exact) (broken-type exact to) @brk)) @brk (if (= :while (:source e)) unit [:never])))
+                  (or (when (and @brk (some? @exact)) (if to (broken-type exact to) (merged-type exact @brk expected))) @brk (if (= :while (:source e)) unit [:never])))
           :break (let [target (if-let [l (:label e)] (some #(when (= l (:label %)) %) *loops*) (some #(when-not (:block? %) %) *loops*))
                        b (:brk target)]
                    (when-let [x (:expr e)]
-                     (let [t (check-expr x (or (:to target) (some-> b deref)))] (when b
-                                                                                (if-let [to (:to target)]
-                                                                                  (do (binding [*use-lub* (boolean @(:exact target))] (coerce! x t to))
-                                                                                      (break-region! (:exact target) t to) (reset! b to))
-                                                                                  (if @b (do (one-function! @b t) (coerce! x t @b)) (reset! b t))))))
+                     (let [t (check-expr x (or (:to target) (some-> b deref)))] (when b (break-value! target x t))))
                    (when (and b (not @b)) (reset! b unit))
                    [:never])
           :continue [:never]
@@ -4031,7 +4091,9 @@
   []
   (let [v (fresh :ty)] (swap! *vars* assoc-in [(nth v 2) :diverging] true) v))
 
-(defn check-block [b expected]
+(defn check-block
+  "check_block_with_expected; MERGE a labeled block's own of *loops*, its tail one more value of its breaks', their type the caller's to tell"
+  [b expected & [merge]]
   (binding [*env* (conj *env* {})]
     (let [diverges (atom false)]
       ;; a statement of the never type makes the block diverge (FnCtxt::diverges)
@@ -4044,7 +4106,8 @@
         (let [has? (and expected (not (tvar? (shallow expected))))
               var? (and expected (tvar? (shallow expected)) (= :ty (second (shallow expected))))
               t (check-expr x expected)]
-          (cond has? (if (coerce! x t expected) expected t)
+          (cond (and merge @(:brk merge)) (do (break-value! merge x t) t)
+                has? (if (coerce! x t expected) expected t)
                 ;; an expected type variable (a local's, ExpectHasType(?T)): the tail coerced into it, the block's type
                 var? (do (coerce! x t expected) expected)
                 (= [:never] (shallow t)) (let [v (fresh-diverging)] (coerce! x t v) v)
@@ -4097,7 +4160,10 @@
       :tuple (let [ts (if (= :tuple (first ex)) (second ex) (vec (repeatedly (count (:pats p)) #(fresh :ty))))]
                (when-not (= :tuple (first ex)) (unify ex [:tuple ts]))
                (doseq [[sp t] (map vector (:pats p) ts)] (check-pat sp t env dbm)))
-      :ref (let [inner (if (= :ref (first ex)) (nth ex 3) (fresh :ty))] (check-pat (:pat p) inner env :none))
+      ;; (check_pat_ref: an open expectation is a reference then, `|&x| x`)
+      :ref (let [inner (if (= :ref (first ex)) (nth ex 3) (fresh :ty))]
+             (when (and (tvar? ex) (= :ty (second ex)) (not= *fault* "rf-pat-ref-open")) (unify ex [:ref [:re-var (swap! *next-var* inc)] (boolean (:mutbl p)) inner]))
+             (check-pat (:pat p) inner env :none))
       :lit (let [t (check-expr (:expr p) ex)] (unify t ex))
       :range (doseq [x [(:lo p) (:hi p)] :when x] (unify (check-expr x ex) ex))
       (:tuple-struct :struct :path)
