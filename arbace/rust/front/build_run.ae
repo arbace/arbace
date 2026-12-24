@@ -345,6 +345,16 @@
   (some (fn [kv] (let [[k v] (str/split kv #"=" 2)] (when (= k (str n)) v)))
         (remove str/blank? (str/split (or (System/getenv "RF_FAULTS") "") #","))))
 
+(def ^:private hash-names (atom {}))   ; {NAME what it names}
+
+(defn- hash-name
+  "The allocation named for X by its hash, PREFIX before it; two things of one name (a 32-bit hash) are refused (rust-silent-1224: the
+  second was taken for the first)"
+  [prefix x]
+  (let [nm (str prefix (if (= *fault* "rf-one-hash") 1 (Math/abs (long (hash x))))) old (get (swap! hash-names #(if (contains? % nm) % (assoc % nm x))) nm)]
+    (when-not (= old x) (throw (ex-info (str "build-run: two allocations of one name, " nm) {:what "two allocations of one name" :x nm})))
+    nm))
+
 (def ^:dynamic *statics-laying*
   "K2 (G2): the ids of the statics runtime-body is laying out, whose relocations to one another name their globals (a cycle of
   addresses, `static A: *const B = &raw const B`, B's pointing back)"
@@ -834,7 +844,19 @@
                                               ;; a struct's constructor, not an enum's variant (`E::V`: the variant's tag is in the layout)
                                               (and (contains? #{nil 0} (nth kind 5 nil)) (#{"struct" "fn" "const"} (str (nth kind 2 nil)))
                                                    (not (re-find #"(^|::)[A-Z][A-Za-z0-9_]*::[A-Z][A-Za-z0-9_]*$" (str (nth kind 4 nil)))))))
-                                     (swap! env assoc l (if (seq ops) (operand (first ops)) {:bytes [] :align 1}))
+                                     ;; (rust-silent-1224: at the struct's own size and alignment, `#[repr(align(16))] struct A(u8)`: an array of
+                                ;; them had a byte an element, and the code read past the global)
+                                (swap! env assoc l
+                                       (if (empty? ops)
+                                         {:bytes [] :align 1}
+                                         (let [f (operand (first ops)) n (count (:bytes f))]
+                                           (if (or (nil? layout-of) (= *fault* "rf-one-field"))
+                                             f
+                                             (let [ly (or (layout-or-nil (local-ty l)) (no "a struct of one field without its layout" kind)) sz (long (:size ly))]
+                                               (cond (= sz n) (assoc f :align (:align ly))
+                                                     (< sz n) (no "a struct smaller than its field" kind)
+                                                     :else (assoc f :align (:align ly) :bytes (into (vec (:bytes f)) (repeat (- sz n) 0))
+                                                                  :init (into (vec (or (:init f) (repeat n 1))) (repeat (- sz n) 0)))))))))
                                      ;; queue 542: a closure capturing nothing (`|| ..` promoted as a value): zero-sized
                                      (and (seq? kind) (= 'closure (first kind)) (empty? ops))
                                      (swap! env assoc l {:bytes [] :align 1})
@@ -1270,13 +1292,13 @@
                                                                                       (binding [*statics-laying* (conj *statics-laying* id)]
                                                                                         (str (second (fix-static (list 'static-ptr (:static-ptr tid) (:name tid) (:path tid)))))))]
                                                                                (and (map? tid) (:fn-symbol tid))
-                                                                               (let [fa (str "allocF" (Math/abs (long (hash (:fn-symbol tid)))))]
+                                                                               (let [fa (hash-name "allocF" (:fn-symbol tid))]
                                                                                  (when-not (some #(= fa (first %)) @static-data)
                                                                                    (swap! static-data conj [fa {:kind :fn :symbol (:fn-symbol tid)}]))
                                                                                  [off fa])
                                                                                (map? tid)
                                                                                ;; queue 600c: a CTFE value's nested allocation (static-value's)
-                                                                               [off (letfn [(lay! [v] (let [a (str "allocV" (Math/abs (long (hash v))))]
+                                                                               [off (letfn [(lay! [v] (let [a (hash-name "allocV" v)]
                                                                                                         (swap! static-data conj [a {:kind :memory :align (or (:align v) 1) :mutable false
                                                                                                                                     :bytes (apply str (map #(format "%02x" %) (:bytes v)))
                                                                                                                                     :init (init-text v)
@@ -1325,7 +1347,7 @@
                                                                             :init (init-text v) :relocs (vec (or relocs []))}])
                                                 a))
                                  ;; queue 542: a function's allocation (a closure's ClosureOnceShim reified by the constant)
-                                 fn-alloc (fn [sym] (let [a (str "allocF" (Math/abs (long (hash sym))))]
+                                 fn-alloc (fn [sym] (let [a (hash-name "allocF" sym)]
                                                       (when-not (some #(= a (first %)) @static-data)
                                                         (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                       a))
@@ -1466,7 +1488,7 @@
                                                                                      :bytes (apply str (map #(format "%02x" %) bytes))
                                                                                      :init (init-text v) :relocs (vec (or relocs []))}])
                                                          a))
-                                                  fa (fn [sym] (let [a (str "allocF" (Math/abs (long (hash sym))))]
+                                                  fa (fn [sym] (let [a (hash-name "allocF" sym)]
                                                                  (when-not (some #(= a (first %)) @static-data)
                                                                    (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                                  a))]
@@ -1536,7 +1558,11 @@
                                                     (println "rf-drop-glue:" (pr-str ty) "assumed:" (pr-str (distinct @build/*needs-drop-unknown*))))
                                                   r))
                                               ((:drop-glue facts) ty))
-                                            (catch Throwable e (when (System/getenv "RF_DROP_GLUE_TRACE") (println "rf-drop-glue: no glue for" (pr-str ty) (.getMessage e))) nil)))]
+                                            (catch Throwable e
+                                              (when (System/getenv "RF_DROP_GLUE_TRACE") (println "rf-drop-glue: no glue for" (pr-str ty) (.getMessage e)))
+                                              ;; rust-silent-1224: a drop whose glue has no symbol was dropped by nothing, in silence
+                                              (when-not (= *fault* "rf-no-glue")
+                                                (throw (ex-info (str "the drop glue of a " (try (build/ty-text ty) (catch Throwable _ (pr-str ty))) ": " (.getMessage e)) {:refused :drop-glue}))))))]
                         ;; (queue 581: core-instance's :param-drop mark kept, after the glue)
                         (apply list (cond-> ['drop p target (unwind u) r d (when g (list 'glue {:symbol g}))] (= :param-drop pd) (conj :param-drop))))
                  t))

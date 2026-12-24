@@ -556,7 +556,10 @@
 (def ^:dynamic *res* nil)   ; the body's type-check results by HIR id (tc/body-results)
 
 (defn- r-of [e] (get *res* (:hir-id e)))
-(defn- ty-of [e] (or (:ty (r-of e)) (unsupported "an expression without a type" (:kind e))))
+(defn- ty-of
+  "The type of the expression E (rust-silent-1224: one the type checker could not tell went on as a type of its own)"
+  [e]
+  (let [t (:ty (r-of e))] (if (or (nil? t) (and *refuse-unresolved* (= [:unknown] t) (not= tc/*fault* "rf-unknown-type"))) (unsupported "an expression without a type" (:kind e)) t)))
 
 (declare mirror-expr mirror-block mirror-block* lower-pattern closure-callee-adjs)
 (def ^:dynamic *as-cast-src* nil)   ; RF13b: [hir-id span] of a cast's operand (apply_adjustment's is_from_as_cast)
@@ -1598,7 +1601,7 @@
   (case (subs s 1 2)
     "n" "\n" "r" "\r" "t" "\t" "0" "\u0000" "'" "'" "\"" "\"" "\\" "\\"
     "x" (str (char (Integer/parseInt (subs s 2 4) 16)))
-    "u" (String. (Character/toChars (Integer/parseInt (subs s 3 (dec (count s))) 16)))
+    "u" (String. (Character/toChars (Integer/parseInt (str/replace (subs s 3 (dec (count s))) "_" "") 16)))
     s))
 
 (defn round-bits
@@ -1739,9 +1742,13 @@
                 \0 (recur (+ i 2) (conj acc 0)) \\ (recur (+ i 2) (conj acc 92)) \' (recur (+ i 2) (conj acc 39))
                 \" (recur (+ i 2) (conj acc 34))
                 \x (recur (+ i 4) (conj acc (Integer/parseInt (subs sym (+ i 2) (+ i 4)) 16)))
+                ;; (rust-silent-1224: `\u{..}` and a character by its code point, a C string's: its bytes are UTF-8)
+                \u (if (= tc/*fault* "rf-c-units") (recur (+ i 2) (conj acc 117)) (let [j (.indexOf sym "}" (int i))]
+                     (recur (inc j) (into acc (map #(bit-and (long %) 0xff) (.getBytes ^String (unesc-char (subs sym i (inc j))) "UTF-8"))))))
                 \newline (recur (loop [j (+ i 2)] (if (and (< j (count sym)) (Character/isWhitespace (.charAt sym j))) (recur (inc j)) j)) acc)
                 (recur (+ i 2) (conj acc (int d)))))
-            (recur (inc i) (into acc (map #(bit-and (long %) 0xff) (.getBytes (str c) "UTF-8"))))))))))
+            (let [n (if (and (not= tc/*fault* "rf-c-units") (Character/isHighSurrogate c) (< (inc i) (count sym))) 2 1)]
+              (recur (+ i n) (into acc (map #(bit-and (long %) 0xff) (.getBytes (subs sym i (+ i n)) "UTF-8")))))))))))
 
 (def ^:dynamic *allocs* nil)   ; atom {:next N :ids {bytes id}}: the session's allocations (allocate_bytes_dedup), per program
 
@@ -1907,11 +1914,11 @@
     (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))]
       [:const (str "const b\"" (apply str (map escape-ascii bs)) "\"") t (list 'raw-bytes (intern-alloc! bs))])
     ;; queue 542 (C6): a C string literal (`c"/dev/null"`): &CStr's fat pointer to its bytes with the NUL, its length counting
-    ;; the NUL (rustc's lit_to_const: CStr's bytes_with_nul), printed `c"..."`
+    ;; the NUL (rustc's lit_to_const: CStr's bytes_with_nul), printed as the slice it is (1.99.1 has no text for it)
     ("CStr" "CStrRaw")
     (let [raw? (= "CStrRaw" (str (:lit-kind lit)))
-          bs (vec (concat (or (:bytes lit) (byte-unesc (str (:symbol lit)) raw?)) [0]))]
-      [:const (str "const c\"" (apply str (map escape-ascii (butlast bs))) "\"") t (list 'raw-str (intern-alloc! bs))])
+          bs (vec (concat (or (:bytes lit) (byte-unesc (str (:symbol lit)) raw?)) [0])) id (intern-alloc! bs)]
+      [:const (str "const Slice { alloc_id: alloc" id ", meta: " (count bs) " }: " (binding [c/*erased-regions* true] (c/print-ty t))) t (list 'raw-str id)])
     (unsupported "a literal" (:lit-kind lit))))
 
 (defn fn-const-text
@@ -3556,8 +3563,9 @@
       (truncate! pl kind i)
       [pl kind])))
 
-(defn- packed? [t] (and (= :adt (first t)) (number? (second t))
-                        (some (fn [a] (some #(and (string? %) (= "packed" %)) (:toks a))) (:attrs (:node (c/def-of (second t)))))))
+(defn- packed?
+  "A type whose repr is packed (rust-silent-1224: the word looked for was never written, a closure captured `&p.1`, unaligned, for `&p`)"
+  [t] (and (= :adt (first t)) (number? (second t)) (not= tc/*fault* "rf-packed-capture") (some? (tc/repr-pack (second t)))))
 
 (defn- restrict-repr-packed [pl kind]
   (if-let [i (first (keep-indexed (fn [i [k _]] (when (and (= :field (first k)) (packed? (ty-before pl i))) i)) (:proj pl)))]
