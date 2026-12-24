@@ -87,7 +87,13 @@
                  v
                  (str/join "|" (map-indexed (fn [i ^String row] (if-let [f (by i)] (str "!!refused " f) row))
                                             (vec (.split ^String v "\\|" -1))))))))
-         (catch Throwable e (str "!!" (one-line e))))))
+         (catch Throwable e
+           ;; class-diff-2-1224's C1: a class of the program extending a host class the Go build's Java forms cannot
+           ;; extend (interp's layout!, Compiler$CFGo/canExtend: a ConstantCallSite subclass as a bootstrap) is the whole
+           ;; program refused by name (the family extend), counted; not a crash (main's ruling, 2026-12-24)
+           (if-let [[_ c] (re-find #"The Go build's Java forms cannot extend (\S+) yet" (str (one-line e) " " (ex-message (.getCause e))))]
+             (do (println (str "refused " mainc " extend -")) (str "!!refused extend"))
+             (str "!!" (one-line e)))))))
 
 (defn a4-lines
   "A4's round trip of class files bs (arbace.kernel.jvm/judge-bytes: lowered, printed, read, lifted, assembled to the same bytes):
@@ -236,6 +242,77 @@
   [readings ^String v]
   (reduce (fn [^String v [_ p r]] (str/replace v p r)) v readings))
 
+(def ^:private VE "!java.lang.VerifyError")
+
+(defn- refused-classes
+  "How many of a program's classes are class-diff's refused shapes (round 2's family uninit: MAIN$STATEMENT V N, each used by one
+  event of its statement, a VerifyError on HotSpot where it is used)."
+  ^long [cs]
+  (count (filter #(re-find #"\$\d+V\d+$" (str %)) cs)))
+
+(defn- verify-tokens ^long [^String w] (count (re-seq #"(?<=^|[ |])!java\.lang\.VerifyError(?=$|[ |])" w)))
+
+(defn- verifier-masked
+  "Row g with each event of it whose HotSpot event (row w's, by position) is a VerifyError taken as HotSpot's (the core has no
+  verifier: main's ruling, 2026-12-24, a named limit counted by its rows, no verifier built): [ROW MASKED-EVENTS]; g as it is
+  when the two rows' events do not pair up."
+  [^String w ^String g]
+  (let [tw (vec (.split w " " -1)) tg (vec (.split g " " -1))]
+    (if (or (not= (count tw) (count tg)) (not (some #{VE} tw)))
+      [g 0]
+      (let [n (count (filter (fn [i] (and (= VE (tw i)) (not= VE (tg i)))) (range (count tw))))]
+        [(str/join " " (map (fn [a b] (if (= VE a) a b)) tw tg)) n]))))
+
+
+
+(def ^:dynamic *known*
+  "The known rows in place of CLASS_DIFF_KNOWN's (the judge's own controls bind it), nil: read the variable's file."
+  nil)
+
+(defn- known-rows
+  "The rows a round's record names, CLASS_DIFF_KNOWN's file (edn vectors [MAIN ROW CLASS], none when unset), or *known*'s:
+  {[MAIN ROW] CLASS}, each such row's difference counted by its class when the class forgives it (known-classes), no fault."
+  []
+  (or *known*
+      (if-let [p (System/getenv "CLASS_DIFF_KNOWN")]
+        (into {} (for [[m r c] (read-string (str "[" (slurp p) "]"))] [[(str m) (long r)] (str c)]))
+        {})))
+
+(def ^:private quiet-steps
+  "2^22·31^k modulo 2^32 for k 0..15: the quiet bit (bit 22) set in a float's bits, then k more static arguments folded into the
+  bootstrap's hash (h = 31·h + hash(arg), arbace.kernel.classdiff's indy-args!)."
+  (set (for [k (range 16)] (bit-and (unchecked-multiply 0x400000 (.longValue (.mod (.pow (biginteger 31) (int k)) (biginteger 1024)))) 0xFFFFFFFF))))
+
+(def known-classes
+  "Each known class, what alone it forgives in its row: (fn [WANT GOT] true) when the two rows (HotSpot's as the host reads it,
+  the route's) differ by that alone. nan-payload (round 2's D3, class-diff-2-1224): a float static argument whose bits are a
+  signalling NaN (ff800001) quieted on the core (ffc00001), kept by HotSpot; round 1's rule, a NaN's payload is no difference,
+  which the round's bootstraps' floatToRawIntBits made visible. The rows hold the bits folded into the bootstrap's int hash
+  (h = 31·h + hash(arg)), so the quiet bit moves it by 2^22·31^k modulo 2^32, k the static arguments after the float: the rows'
+  tokens pairwise equal, or both integers the route's exceeding HotSpot's by one of quiet-steps modulo 2^32, as many tokens on
+  each side (ad027's note (a): a known row forgave any difference in its row; its second look: tightened to the hash's mixing, a
+  random difference passing about 16 in 2^32 a token). A class this map lacks forgives nothing."
+  {"nan-payload"
+   (fn [w g]
+     (let [tw (remove str/blank? (str/split (str w) #" ")) tg (remove str/blank? (str/split (str g) #" "))
+           int-of (fn [s] (when (re-matches #"-?\d+" s) (Long/parseLong s)))]
+       (and (= (count tw) (count tg)) (not= tw tg)
+            (every? (fn [[a b]]
+                      (or (= a b)
+                          (let [x (int-of a) y (int-of b)]
+                            (and x y (contains? quiet-steps (bit-and (- (long y) (long x)) 0xFFFFFFFF))))))
+                    (map vector tw tg)))))})
+(defn- family-of [p] (or (second (re-find #"^Cd([a-z]+)_" (str p))) "other"))
+
+(def value-floor
+  "Of a family's rows equal outright (neither refused, host-seed, known nor the verifier's), the share that must be equal by a
+  value, not only because both sides threw alike (main's check of 12-24, after a7ac's clojure-diff finding), once the family
+  has floor-rows of them: 50%, below the lowest share of rows with a value in HotSpot's own lines of round 1 and round 2 (exc
+  59.8%; array 79.3%, mix 87.4%, every other family 97% or more), so that a generator whose seeds collapse into throwing alike,
+  or a route that throws where HotSpot does too, fails by its family (built as recommended, not ruled by the user, 2026-12-24)."
+  0.5)
+(def floor-rows "The rows equal outright a family needs before value-floor holds (a round, not a kept program cut short)." 100)
+
 (defn judge
   "GOT's lines (the core's, or a route's) held to WANT's (HotSpot's), for the programs of the lists (MAIN CLASS... a line): [OK
   LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's or of no listed one (a route's
@@ -254,6 +331,8 @@
         order (vec (distinct (map first lists)))
         listed (set order)
         main-of (into {} (for [[m cs] lists cl cs] [cl m]))
+        classes-of (into {} (for [[m cs] lists] [m cs]))
+        known (known-rows)
         per (volatile! (into {} (for [p order] [p {}])))
         note (fn [p k v] (vswap! per update p merge {k v}))
         note-a4 (fn [^String cl k v] (vswap! per update-in [(get main-of cl (first (str/split cl #"\$"))) k] (fnil conj []) v))
@@ -279,25 +358,47 @@
         (doseq [p order :let [w (get (:values want) p) g (get (:values got) p)]]
           (cond
             (nil? w) (do (fault :reference (str "reference lacks " p)) (note p :reference true))
-            (or (str/starts-with? w "!!") (re-find #"(^|\|| )!java\.lang\.(VerifyError|ClassFormatError)" w))
+            (or (str/starts-with? w "!!") (re-find #"(^|\|| )!java\.lang\.ClassFormatError" w)
+                ;; a VerifyError is HotSpot's word on one of the refused shapes only, one an event: as many as the program's
+                ;; refused classes (round 2), else the generator's
+                (not= (verify-tokens w) (refused-classes (classes-of p))))
             (do (fault :generator (str "generator " p ": HotSpot " (pr-str (cut w 300)))) (note p :generator true))
             (nil? g) (do (fault :missing (str p " missing: no line of the route")) (note p :missing true))
             ;; refused whole: !!refused FAMILY;... and no row (every row ends with |); a line of rows whose first is refused
             ;; (!!refused FAMILY|...) has its other rows compared (the control "route refuses row 0")
             (and (str/starts-with? g "!!refused ") (not (str/includes? g "|")))
-            (do (cnt :refused) (doseq [f (str/split (subs g 10) #";")] (cnt [:refused f])) (note p :refused (subs g 10)))
+            (do (cnt :refused) (cnt [:fam (family-of p) :refused-program]) (doseq [f (str/split (subs g 10) #";")] (cnt [:refused f])) (note p :refused (subs g 10)))
             :else
             (do
               (cnt :compared) (vswap! bytes + (count w))
+              ;; both sides printed nothing (one blank side is a row that differs, faulty: ad027's note (c))
+              (when (and (str/blank? w) (str/blank? g)) (cnt [:fam (family-of p) :nothing]))
               (if (and (str/starts-with? g "!!") (not (str/starts-with? g "!!refused ")))
                 (do (fault :crash (str p " crash: " (cut g 400))) (note p :crash true))
-                (let [rw (rows w) rg (rows g)
+                (let [rw (rows w)
+                      vm (mapv (fn [i] (if (and (get rw i) (pos? (refused-classes (classes-of p)))) (verifier-masked (get rw i) (get (rows g) i)) [(get (rows g) i) 0])) (range (count (rows g))))
+                      rg (mapv first vm)
+                      vrows (filterv #(pos? (long (second (vm %)))) (range (count vm)))
+                      _ (when (seq vrows) (note p :verifier vrows) (cnt :verifier) (vswap! c update :verifier-events (fnil + 0) (reduce + (map second vm))))
                       ref? (fn [i] (str/starts-with? (str (get rg i)) "!!refused "))
                       differ (filter #(and (not (ref? %)) (not= (get rw %) (get rg %))) (range (max (count rw) (count rg))))
                       ;; a row equal only when HotSpot's value is read as the host makes it (host-readings): host-seed, never equal (the
                       ;; seed's limit: stage 0 lacks NoSuchFieldError, BootstrapMethodError and Klass.init's cause, the checkout has them)
                       mapped? (fn [i] (and (get rw i) (= (host-read readings (get rw i)) (get rg i))))
-                      bad (remove mapped? differ)
+                      kn (fn [i] (when-let [k (get known [p i])]
+                                   (when-let [ok? (known-classes k)] (when (ok? (host-read readings (get rw i)) (get rg i)) k))))
+                      _ (doseq [i (filter kn (remove mapped? differ))]
+                          (cnt :known) (cnt [:known (kn i)])
+                          (say (str "known " p " row " i " " (kn i) ": hotspot " (pr-str (get rw i)) " route " (pr-str (get rg i)))))
+                      bad (remove #(or (mapped? %) (kn %)) differ)
+                      ;; each row's class by the program's family (main's check of 12-24, after a7ac's clojure-diff finding:
+                      ;; rows equal only because both sides threw alike are counted apart from rows equal by their values)
+                      _ (let [fam (family-of p) dset (set differ) bset (set bad) vset (set vrows)]
+                          (doseq [i (range (dec (count rw)))]
+                            (let [ts (remove str/blank? (str/split (str (get rw i)) #" "))]
+                              (cnt [:fam fam (cond (ref? i) :refused (bset i) :faulty (and (dset i) (kn i)) :known
+                                                   (dset i) :host-seed (vset i) :verifier (empty? ts) :empty
+                                                   (every? #(str/starts-with? % "!") ts) :exception :else :value)]))))
                       refs (filter ref? (range (count rg)))]
                   (doseq [i refs] (cnt :refused-rows) (cnt [:refused-row (subs (get rg i) 10)]))
                   (when (seq refs) (note p :refused-rows (into (sorted-map) (for [i refs] [i (subs (get rg i) 10)]))))
@@ -306,20 +407,36 @@
                     (say (str "host-seed " p " row " i ": hotspot " (pr-str (get rw i)) " route " (pr-str (get rg i)))))
                   (when (seq (filter mapped? differ)) (note p :host-seed (vec (filter mapped? differ))))
                   (when (seq bad) (note p :faulty (vec bad)))
+                  (let [kr (vec (filter kn (remove mapped? differ)))] (when (seq kr) (note p :known kr)))
                   (cond
                     (seq bad) (do (cnt :faulty)
                                   (doseq [i bad]
                                     (cnt :rows)
                                     (say (str "fault " p " row " i ": hotspot " (pr-str (get rw i)) " route " (pr-str (get rg i))))))
-                    (seq differ) (cnt :host-seed)
+                    ;; a program whose only differences are known rows passes, its known rows noted (ad027's note (b))
+                    (some mapped? differ) (cnt :host-seed)
                     :else (cnt :pass)))))))
         (when (zero? (long (get @c :compared 0))) (fault :reference "reference: no line compared"))))
     (let [k @c
           fams (fn [kind] (sort (keep (fn [[x n]] (when (and (vector? x) (= kind (first x))) (str (second x) " " n))) k)))
+          by-fam (reduce (fn [m [x n]] (if (and (vector? x) (= :fam (first x))) (assoc-in m [(second x) (nth x 2)] n) m)) (sorted-map) k)
+          fam-line (fn [[fam m]]
+                     (let [rows (reduce + 0 (map #(long (get m % 0)) [:value :exception :refused :host-seed :known :verifier :faulty :empty]))
+                           v (long (get m :value 0)) eq (+ v (long (get m :exception 0)))
+                           share (if (pos? eq) (/ (double v) eq) 0.0)
+                           low? (and (>= eq (long floor-rows)) (< share (double value-floor)))]
+                       [low? (str (if low? "fault " "") "class-diff family " fam ": " rows " rows, " v " equal by a value ("
+                                  (format "%.1f" (* 100 share)) "% of the rows equal outright" (when low? (str ", under the floor " (long (* 100 (double value-floor))) "%")) "), "
+                                  (get m :exception 0) " equal only as both threw alike, " (get m :refused 0) " refused rows, "
+                                  (get m :refused-program 0) " programs refused alike, " (get m :host-seed 0) " host-seed, "
+                                  (get m :verifier 0) " the verifier's (named), " (get m :known 0) " known, " (get m :faulty 0) " faulty, "
+                                  (get m :empty 0) " empty rows, " (get m :nothing 0) " programs printing nothing")]))
+          fam-lines (mapv fam-line by-fam)
+          floor-bad (count (filter first fam-lines))
           refused (fams :refused) refused-rows (fams :refused-row)
-          faults (reduce + 0 (map #(long (get k % 0)) [:reference :missing :crash :faulty :generator :a4]))]
+          faults (+ (long floor-bad) (reduce + 0 (map #(long (get k % 0)) [:reference :missing :crash :faulty :generator :a4])))]
       [(zero? faults)
-       (conj @out (str "class-diff: " (count order) " programs; " (get k :compared 0) " lines of reference compared (" @bytes
+       (conj (into @out (map second fam-lines)) (str "class-diff: " (count order) " programs; " (get k :compared 0) " lines of reference compared (" @bytes
                        " bytes): " (get k :pass 0) " pass, " (get k :faulty 0) " faulty (" (get k :rows 0) " rows), "
                        (get k :crash 0) " crashed, " (get k :missing 0) " missing, " (get k :refused 0) " refused whole by name"
                        (when (seq refused) (str " (" (str/join ", " refused) ")")) ", " (get k :generator 0) " the generator's, "
@@ -327,13 +444,69 @@
                        (when (seq refused-rows) (str " (" (str/join ", " refused-rows) ")")) "; " (get k :host-seed 0)
                        " programs host-seed (" (get k :host-seed-rows 0) " rows), equal only when HotSpot's value is read as the host makes it ("
                        (if (seq readings) (str/join ", " (map first readings)) (or (:note (meta readings)) "the host has no reading: a host-seed row is a fault")) ")"
-                       "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"))
+                       "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"
+                       (when (pos? (long (get k :known 0))) (str "; " (get k :known 0) " rows known by name (" (str/join ", " (fams :known)) ")"))
+                       (when (pos? (long (get k :verifier 0)))
+                         (str "; the core has no verifier (main's ruling): " (get k :verifier-events 0) " events of " (get k :verifier 0)
+                              " programs HotSpot's VerifyError, the core's not"))))
        (assoc k :programs (into (sorted-map) (for [[p m] @per] [p (if (empty? m) :pass m)])))])))
 
 (defn- judge-says
   "The judge's lines of WANT GOT LISTS under the host's readings: [OK TEXT]."
   [w g ls readings]
   (let [[ok lines] (judge w g ls readings)] [ok (str/join "\n" lines)]))
+
+(defn logic-controls
+  "The judge's controls of its own logic (ad027's synthetic cases, class-diff-2-1224), each on lines made here (dir a scratch
+  directory) and each failing under its mutant: the generator's check (a VerifyError past the refused classes' first uses, or in
+  a program with none, is the generator's: ad027's mutant m1, the check dropped, passed every kept run); the floor (100 programs
+  that throw alike and nothing else fail by their family, 99 pass: floor-rows' boundary); a known row forgives its class's
+  difference alone (a nan-payload row whose other token differs is a fault; one that differs by the quiet bit alone passes, its
+  program counted pass); one blank side is a fault, both blank a program printing nothing. Lines, ok or FAIL; [OK LINES]."
+  [^String dir readings]
+  (.mkdirs (java.io.File. dir))
+  (let [put (fn [nm ls] (let [p (str dir "/" nm)] (spit p (str (str/join "\n" ls) "\n")) p))
+        run (fn [nm want got lst known]
+              (binding [*known* known]
+                (judge-says (put (str nm ".want") want) (put (str nm ".got") got) [(put (str nm ".list") lst)] readings)))
+        zz (fn [n] (for [i (range 1 (inc n))] (str "Cdzz_" i " !java.lang.ArithmeticException |")))
+        zl (fn [n] (for [i (range 1 (inc n))] (str "Cdzz_" i)))
+        cases
+        [["the generator's check: VerifyErrors as many as the refused classes"
+          (run "ver" ["Cduninit_1 5 !java.lang.VerifyError |" "Cduninit_2 5 !java.lang.VerifyError !java.lang.VerifyError |"
+                      "Cduninit_3 5 !java.lang.VerifyError |"]
+               ["Cduninit_1 5 123456 |" "Cduninit_2 5 1 2 |" "Cduninit_3 5 7 |"]
+               ["Cduninit_1 Cduninit_1$0V1" "Cduninit_2 Cduninit_2$0V1" "Cduninit_3"] {})
+          (fn [ok t] (and (not ok) (re-find #"(?m)^fault generator Cduninit_2: " t) (re-find #"(?m)^fault generator Cduninit_3: " t)
+                          (not (re-find #"(?m)^fault generator Cduninit_1: " t))))]
+         ["the floor: 100 programs that throw alike alone fail"
+          (run "floor100" (zz 100) (zz 100) (zl 100) {})
+          (fn [ok t] (and (not ok) (re-find #"(?m)^fault class-diff family zz: .*under the floor" t)))]
+         ["the floor: 99 pass (floor-rows)"
+          (run "floor99" (zz 99) (zz 99) (zl 99) {})
+          (fn [ok t] (and ok (not (re-find #"under the floor" t))))]
+         ["a known row forgives its class's difference alone"
+          (run "known-other" ["Cdindy_38 1 2 |3 4 |ff800001 9 |"] ["Cdindy_38 1 2 |3 4 |ffc00001 8 |"] ["Cdindy_38"]
+               {["Cdindy_38" 2] "nan-payload"})
+          (fn [ok t] (and (not ok) (re-find #"(?m)^fault Cdindy_38 row 2: " t)))]
+         ["a known row by the quiet bit alone: its program passes"
+          (run "known-bit" ["Cdindy_38 1 2 |3 4 |2139095041 9 |"] ["Cdindy_38 1 2 |3 4 |2143289345 9 |"] ["Cdindy_38"]
+               {["Cdindy_38" 2] "nan-payload"})
+          (fn [ok t] (and ok (re-find #" 1 pass, " t) (re-find #"1 rows known by name \(nan-payload 1\)" t)))]
+         ["a known row by a multiple of 2^22 that is no quiet bit through the hash (2^30) is a fault"
+          (run "known-step" ["Cdindy_56 1 |2 |100 |"] ["Cdindy_56 1 |2 |1073741924 |"] ["Cdindy_56"] {["Cdindy_56" 2] "nan-payload"})
+          (fn [ok t] (and (not ok) (re-find #"(?m)^fault Cdindy_56 row 2: " t)))]
+         ["a known row by the quiet bit through four more arguments (2^22·31^4) passes"
+          (run "known-mix" ["Cdindy_58 1 |-1407332859 |"] ["Cdindy_58 1 |-1940009467 |"] ["Cdindy_58"] {["Cdindy_58" 1] "nan-payload"})
+          (fn [ok t] (and ok (re-find #"1 rows known by name" t)))]
+         ["one blank side is a fault, both blank nothing printed"
+          (run "one" ["Cdxx_1 " "Cdxx_2 7 |" "Cdxx_3 "] ["Cdxx_1 7 |" "Cdxx_2 " "Cdxx_3 "] ["Cdxx_1" "Cdxx_2" "Cdxx_3"] {})
+          (fn [ok t] (and (not ok) (re-find #"(?m)^fault Cdxx_1 row 0: " t) (re-find #"(?m)^fault Cdxx_2 row 0: " t)
+                          (re-find #"family xx: .* 1 programs printing nothing" t)))]]
+        lines (for [[nm [ok text] good?] cases :let [good (boolean (good? ok text))]]
+                [good (str (if good "   ok   " "   FAIL ") "control judge " nm ": " (if ok "passes" "fails") ", "
+                           (last (str/split-lines text)))])]
+    [(every? first lines) (mapv second lines)]))
 
 (defn controls
   "The judge's own controls over a run's files WANT GOT LISTS (dir a scratch directory) under the host's readings: the run as it
@@ -391,7 +564,8 @@
                       good (and (empty? r) (some? (:note (meta r))))]
                   [good (str (if good "   ok   " "   FAIL ") "control judge another seed: "
                              (if (empty? r) (:note (meta r)) (str (count r) " readings hold")))]))]
-    [(and (every? first lines) (first host) (first other)) (conj (mapv second lines) (second host) (second other))]))
+    (let [[lok lls] (logic-controls (str dir "/logic") readings)]
+      [(and (every? first lines) (first host) (first other) lok) (into (conj (mapv second lines) (second host) (second other)) lls)])))
 
 
 ;; ---- the kept programs (doc/core/SPEC.md §52.3): their class files as repr/jvm's text, HotSpot's lines beside them, each

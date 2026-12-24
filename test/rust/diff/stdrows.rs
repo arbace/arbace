@@ -118,6 +118,164 @@ pub fn run() { println!("{} {} {}", mk(S), c5(), c6().0); println!("{} {} {} {}"
     println!("{} {} {} {} {} {:?}", q9(), q9t(), c1(), c2(), c3(), c4()); }
 }
 
+// a loop's and a labeled block's `break`s coerced to the first one's type where another was expected: the first function for both
+mod breaks {
+fn sz<T>() -> usize { std::mem::size_of::<T>() } fn gn<T>(x: T) -> T { x } fn it<T: Fn(i32) -> i32, const N: usize>(x: [T; N]) -> i32 { x[N - 1](1) }
+fn one_definition(b: bool) -> usize { let f = if b { sz::<u8> } else { sz::<u32> }; let g = [sz::<u8>, sz::<u32>, sz::<u8>]; let h = if b { gn::<i32> } else { gn }; f() + g[1]() + h(1) as usize }
+fn elements(b: bool) -> i32 { let v = vec![id, id3]; let w = vec![|x: i32| x, |x: i32| x + 1]; v[1](1) + w[1](1) + it([id, id3]) }
+fn id(x: i32) -> i32 { x }
+fn id3(x: i32) -> i32 { x + 3 }
+fn ap<T>(f: impl Fn(bool) -> T) -> T { f(false) }
+fn b1(b: bool) -> i32 { let f: fn(i32) -> i32 = loop { if b { break id } break id3 }; f(1) }
+fn b2(b: bool) -> i32 { let f: fn(i32) -> i32 = 'a: { if b { break 'a id } id3 }; f(1) }
+fn b3(b: bool, v: &[i32; 3], w: &Vec<i32>) -> usize { let s: &[i32] = loop { if b { break v } break w }; s.len() }
+fn b4(b: bool) -> usize { let s: Box<dyn Fn(i32) -> i32> = 'q: { if b { break 'q Box::new(id) } if s2() { break 'q Box::new(|x| x) } Box::new(id3) }; s(2) as usize }
+fn s2() -> bool { false }
+fn b5(b: bool) -> i32 { let x = loop { if b { break 5 } break 7 }; let y: i64 = 'a: { if b { break 'a 3 } 4 }; x + y as i32 }
+fn b6(b: bool) -> Option<i32> { 'a: { if b { break 'a None } if s2() { break 'a Some(3) } Some(loop { break 2 }) } }
+fn b7() -> i32 { let k = ap::<fn(i32) -> i32>(|b| { if b { return id; } id3 }); let j = || -> fn(i32) -> i32 { if k(1) == 1 { return id } id3 }; let l = |b: bool| { if b { id } else { id3 } }; k(1) + j()(1) + l(false)(2) }
+fn b8(b: bool) -> i32 { 'a: { if b { break 'a; } return 2; } 3 }
+fn b9(b: bool) -> Result<u8, String> { let v: u8 = loop { if b { break 1 } let x: Result<u8, &str> = Err("x"); break x?; }; Ok(v) }
+fn c1(v: &[i32; 3], w: &Vec<i32>, b: bool) -> usize { let s: &[i32] = { v }; let t: &[i32] = if b { v } else { w }; let u: &[i32] = { w }; let q: &[i32] = 'a: { if b { break 'a w } v }; s.len() + t.len() + u.len() + q.len() }
+fn c2(v: &'static str, b: bool) -> &'static str { let s: &'static str = loop { if b { break "x" } break v }; s }
+fn c3(v: &mut i32, b: bool) { let s: &mut i32 = loop { if b { break v } }; *s += 1; }
+}
+
+// a Box (an Rc) of a function item, a pointer or a closure was called as the function itself, and moved
+mod boxes {
+fn id(x: i32) -> i32 { x } fn id3(x: i32) -> i32 { x + 3 }
+fn a1(b: bool) -> i32 { Box::new(if b { id } else { id3 })(1) }
+fn a2(b: bool) -> i32 { let f = Box::new(if b { id } else { id3 }); f(1) }
+fn a3() -> i32 { let f = Box::new(id as fn(i32) -> i32); f(1) }
+fn a4() -> i32 { Box::new(id as fn(i32) -> i32)(1) }
+fn a5() -> i32 { let f = Box::new(id); f(1) }
+fn a6() -> i32 { let f = Box::new(|x: i32| x + 1); f(1) }
+fn a7(f: Box<fn(i32) -> i32>) -> i32 { f(1) }
+fn a8(f: &Box<fn(i32) -> i32>) -> i32 { f(1) }
+fn a9(f: std::rc::Rc<fn(i32) -> i32>) -> i32 { f(1) }
+fn b1(f: &std::rc::Rc<Box<fn(i32) -> i32>>) -> i32 { f(1) }
+fn b2(f: Box<Box<dyn Fn(i32) -> i32>>, g: Box<Box<fn(i32) -> i32>>) -> i32 { f(1) + g(2) }
+fn b3<F: Fn(i32) -> i32>(f: Box<F>, g: std::rc::Rc<F>, h: &&std::rc::Rc<F>) -> i32 { f(1) + g(2) + h(3) }
+fn b4() -> i32 { let k = 4; let f = std::rc::Rc::new(move |x: i32| x + k); let g = f.clone(); f(1) + g(2) }
+struct Hd { f: Box<fn(i32) -> i32>, g: Box<dyn Fn(i32) -> i32> }
+fn b5(s: &Hd) -> i32 { (s.f)(1) + (s.g)(2) + (*s.f)(3) }
+fn b6(v: Vec<Box<fn(i32) -> i32>>) -> i32 { v[0](1) + v.iter().map(|f| f(2)).sum::<i32>() }
+fn b7(m: std::sync::MutexGuard<'_, fn(i32) -> i32>) -> i32 { m(1) }
+fn c1<F: FnMut(i32) -> i32, G: FnOnce(i32) -> i32>(mut f: Box<F>, g: Box<G>, mut h: Box<dyn FnMut(i32) -> i32>, i: Box<dyn FnOnce(i32) -> i32>) -> i32 { f(1) + g(2) + h(3) + i(4) }
+}
+
+// a program's own constant named MAX was the type's in a range pattern; constants of any shape as patterns
+mod pats {
+struct W; impl W { const MAX: u8 = 9; const MIN: i32 = 3; } trait L { const MAX: u16; } impl L for W2 { const MAX: u16 = 77; } struct W2;
+#[derive(PartialEq, Eq)] struct Dw(u16); #[derive(PartialEq, Eq)] struct P2 { a: u8, b: Option<(i8, char)> } #[derive(PartialEq, Eq)] enum En { A, B(u8), C { x: &'static str } }
+fn a1(x: u8) -> i32 { match x { 0..=W::MAX => 1, _ => 2 } }
+fn a2(x: i32) -> i32 { match x { W::MIN..=7 => 1, W::MIN => 3, _ => 2 } }
+fn a4(x: u8, y: i64) -> i32 { match (x, y) { (u8::MAX, _) => 1, (_, i64::MIN) => 2, (3, i64::MAX) => 3, _ => 4 } }
+fn a5(x: Option<i64>) -> i32 { const NO: Option<i64> = None; const S5: Option<i64> = Some(5); match x { NO => 1, S5 => 2, Some(i64::MIN..0) => 3, _ => 4 } }
+fn a6(x: P2) -> i32 { const Q: P2 = P2 { b: Some((-3, 'c')), a: 4 }; const R: P2 = P2 { a: 1, b: None }; match x { Q => 1, R => 2, _ => 3 } }
+fn a7(x: En) -> i32 { const E1: En = En::A; const E2: En = En::B(7); const E3: En = En::C { x: "hy" }; match x { E1 => 1, E2 => 2, E3 => 3, _ => 4 } }
+fn a8(x: (i32, bool)) -> i32 { const T: (i32, bool) = (4 * 5, true); match x { T => 1, _ => 2 } }
+fn a9(x: u32) -> i32 { match x { u32::BITS => 1, std::u32::MAX => 2, _ => 3 } }
+fn b1(x: Dw) -> i32 { const D: Dw = Dw(0x11); match x { D => 1, _ => 2 } }
+fn b2(x: [u8; 3]) -> i32 { const A: [u8; 3] = [1, 2, 3]; match x { A => 1, _ => 2 } }
+fn b3(x: &[u8]) -> i32 { const A: &[u8] = &[1, 2]; const B: &[u8] = b"xyz"; match x { A => 1, B => 2, _ => 3 } }
+fn b4(x: std::cmp::Ordering) -> i32 { const L: std::cmp::Ordering = std::cmp::Ordering::Less; match x { L => 1, _ => 2 } }
+fn b6(x: Option<&str>) -> i32 { const K: Option<&str> = Some("k"); match x { K => 1, _ => 2 } }
+fn b7(x: char) -> i32 { match x { char::MAX => 1, _ => 2 } }
+fn raw() -> i32 { let r#y = 1; let mut r#abc = 2; abc += y; y + abc }
+fn twice(g: &Box<dyn Fn(i32) -> i32>, x: &mut i32) -> i32 { let mut inc = || { *x += 1; }; inc(); (&&g)(4) + (&&*g)(5) }
+}
+
+// a call through the first step with a Fn trait (a29f's nw.rs, br.rs), and which of a loop's references is reborrowed
+mod calls {
+use std::rc::Rc; use std::sync::{Arc, Mutex}; use std::cell::RefCell; use std::ops::Deref;
+fn sz<T>() -> usize { std::mem::size_of::<T>() } fn gn<T>(x: T) -> T { x } fn id(x: i32) -> i32 { x } fn id3(x: i32) -> i32 { x + 3 }
+struct Dr(fn(i32) -> i32); impl Deref for Dr { type Target = fn(i32) -> i32; fn deref(&self) -> &Self::Target { &self.0 } }
+fn t5(f: Rc<Box<fn(i32) -> i32>>, g: Box<Rc<fn(i32) -> i32>>) -> i32 { f(1) }
+fn t6(g: Box<Rc<fn(i32) -> i32>>) -> i32 { g(1) }
+fn t7(f: Rc<dyn Fn(i32) -> i32>, g: &Rc<dyn Fn(i32) -> i32>, h: Arc<Box<dyn Fn(i32) -> i32>>) -> i32 { f(1) + g(2) + h(3) }
+fn t8(f: &Rc<fn(i32) -> i32>, g: &&Rc<fn(i32) -> i32>, h: Rc<Rc<fn(i32) -> i32>>) -> i32 { f(1) + g(2) + h(3) }
+fn t9(f: Dr, g: &Dr, h: Rc<Dr>) -> i32 { f(1) + g(2) + h(3) }
+fn t10(f: Box<Dr>) -> i32 { f(1) }
+fn t11(f: Rc<&fn(i32) -> i32>) -> i32 { f(1) }
+fn t13(m: &Mutex<fn(i32) -> i32>, r: &RefCell<Box<fn(i32) -> i32>>) -> i32 { m.lock().unwrap()(1) + r.borrow()(2) }
+fn t18(f: Box<Box<fn(i32) -> i32>>, g: Box<&fn(i32) -> i32>, h: Box<&dyn Fn(i32) -> i32>) -> i32 { f(1) + g(2) + h(3) }
+fn t20(f: Box<unsafe fn(i32) -> i32>) -> i32 { unsafe { f(1) } }
+fn t21(f: Box<extern "C" fn(i32) -> i32>) -> i32 { f(1) }
+fn t22(f: Box<impl Fn(i32) -> i32>, g: Rc<impl Fn(i32) -> i32>) -> i32 { f(1) + g(2) }
+fn t45(b: bool) { let f: fn(i32) -> i32 = loop { if b { break id } break id3 }; f(1); }
+fn t51(b: bool) { let f = || -> fn(i32) -> i32 { if b { return id } id3 }; f()(1); }
+fn t53(b: bool) { let f: fn(i32) -> i32 = 'a: { if b { break 'a id } id3 }; f(1); let g: &dyn Fn(i32) -> i32 = 'a: { if b { break 'a &id } &id3 }; g(1); }
+fn t55(b: bool, s: &String) -> &str { let t: &str = loop { if b { break s } break "a" }; let u: Box<dyn Fn()> = loop { if b { break Box::new(|| ()) } break Box::new(super::main) }; let v: Option<&str> = loop { if b { break None } break Some(s) }; loop { if b { break t } break s } }
+fn t56(b: bool) -> Option<u64> { let x: u64 = loop { if b { break 1 } break 2 }; let y: &[u8] = loop { if b { break &[1] } break &[1, 2] }; let z = Some(loop { if b { break 1 } break 2 }); let w = loop { if b { break None } break Some(3) }; if b { z } else { w } }
+fn a1(g: &&Rc<fn(i32) -> i32>) -> i32 { g(2) }
+fn a2(g: &&Rc<fn(i32) -> i32>) -> i32 { g(2) + 1 }
+fn a3(g: &&&Dr) -> i32 { g(2) }
+fn a4(g: &Rc<&fn(i32) -> i32>) -> i32 { g(2) + 1 }
+fn a5(b: bool, s: &String) { let t: &str = loop { if b { break s } break "a" }; }
+fn a6(b: bool, s: &String) { let t: &str = loop { if b { break "a" } break s }; }
+fn a7(b: bool, s: &str) -> &str { loop { if b { break "a" } break s } }
+fn a8(b: bool) { let u: Box<dyn Fn()> = loop { if b { break Box::new(|| ()) } break Box::new(super::main) }; }
+fn a9(b: bool, s: &String) { let v: Option<&str> = loop { if b { break None } break Some(s) }; }
+fn b1(b: bool, s: &String) -> &str { let t: &str = "b"; loop { if b { break t } break s } }
+fn b2(b: bool, s: &String) -> &str { 'a: { if b { break 'a s } "a" } }
+fn b3(b: bool, s: &'static str) { let t: &'static str = loop { if b { break s } break "a" }; let x: &str = loop { break s }; let y: &[u8] = loop { break b"ab" }; let z: &i32 = loop { break &1 }; }
+fn b4<'a>(b: bool, s: &'a str) -> &'a str { let t: &'a str = loop { if b { break s } break "a" }; t }
+fn b5(m: &mut Vec<i32>) -> &mut [i32] { let r: &mut [i32] = loop { break m }; r }
+fn b6(m: &mut Vec<i32>) -> &[i32] { let r: &[i32] = loop { break m }; let q: *const i32 = loop { break r.as_ptr() }; r }
+fn c1(b: bool) { let g: &dyn Fn(i32) -> i32 = loop { if b { break &id } break &id3 }; let h: &dyn Fn(i32) -> i32 = loop { break &id3 }; let i: &[u8] = 'a: { if b { break 'a &[1] } &[1, 2] }; let j: &[u8] = 'a: { &[1, 2] }; g(1) + h(1); }
+fn c2(b: bool, s: &String, t: &str) { let g: &str = 'a: { if b { break 'a s } t }; let h: &str = 'a: { if b { break 'a t } s }; let i: &str = 'a: { if b { break 'a t } return }; let j: &str = 'a: { if b { break 'a "x" } "a" }; }
+fn c4(b: bool, s: &mut String) -> &mut str { let r: &mut str = 'a: { if b { break 'a s } return s }; r }
+fn sp_a(x: Option<&str>) -> i32 { match x { Some("k") => 1, _ => 2 } }
+fn sp_b(x: &str) -> i32 { const A: &str = "aa"; match x { A => 1, "b" => 2, _ => 3 } }
+fn sp_c(x: (u8, &str)) -> i32 { const A: (u8, &str) = (1, "aa"); match x { A => 1, (2, "zz") => 2, _ => 3 } }
+}
+
+// std's functions have Fn too (their ABI is written), `|x| n += x` with x an integer only later is builtin (gen.py's calls)
+mod items {
+use std::rc::Rc;
+fn id(x: i32) -> i32 { x }
+fn a1() -> i32 { let f = Box::new(id); (&f)(1) }
+fn a2() -> i32 { let f = &&id; f(1) + (&&f)(2) }
+fn a3() -> i32 { let f = &&&(id as fn(i32) -> i32); f(1) }
+fn a4() -> i32 { let f = Rc::new(Rc::new(id)); f(1) + (&f)(2) + (&&f)(3) }
+fn a5() -> i32 { let f = &&&|x: i32| x + 1; f(1) + (&f)(2) }
+fn a6() -> i32 { let f = Rc::new(&&id); f(1) }
+fn a7() -> i32 { let mut n = 3; let mut f: Box<dyn FnMut(i32) -> i32> = Box::new(|x| { n += x; n }); f(1); f(1) }
+fn a8() -> i64 { let mut n = 3; let mut g = |x| { n += x; n = n + x; n -= x * 2; n }; g(1i64); let mut m = 0; m += 1; m = m << 2; g(m) }
+fn a9() { let mut v = vec![1, 2]; let mut s = 0; v.iter().for_each(|x| s += x); v.iter_mut().for_each(|x| *x += 1); let t: u8 = (0..3).fold(0, |mut a, b| { a += b; a }); let u = [1u8, 2].iter().fold(0u8, |mut a, b| { a += *b; a }); let mut k = 7; let mut fs: Vec<Box<dyn FnMut(u16)>> = vec![]; fs.push(Box::new(|q| k ^= q)); }
+fn b1(b: bool) -> i64 { let f = Box::new(i64::from); let g = &&i32::wrapping_abs; let h: i32 = (&&g)(-3); let k = if b { id } else { i32::wrapping_abs }; let l = [id, i32::wrapping_neg]; f(2i32) + (&f)(k(l[1](h))) as i64 }
+}
+
+// a literal's Box is unsized (its integer variable is no unknown type), a merged return reference's region (gen.py's breaks)
+mod lits {
+use std::fmt::Debug;
+fn bb<T>(t: T) -> T { t }
+fn g1(x: i32) -> i32 { x } fn g2(x: i32) -> i32 { x - 5 }
+fn d1(c: i32) -> Box<dyn Fn(i32) -> i32> { if c > 1 { return Box::new(g2); } Box::new(move |x| x * c) }
+fn d2(c: i32) -> Box<dyn Debug> { { if c > 1 { return Box::new(1); } Box::new('c') } }
+fn d3(c: i32) -> Vec<Box<dyn Debug>> { if c == 1 { return vec![Box::new(1), Box::new('x')]; } vec![] }
+fn d4(c: i32) -> Vec<Box<dyn Debug>> { vec![Box::new(1), Box::new('x')] }
+fn d5(s: &String) { let f = || -> &dyn Debug { s }; f(); }
+fn d6(c: i32) { let f = || -> &i32 { &c }; f(); }
+fn d7(c: i32) { let f = || -> &[i32] { &[1, 2] }; f(); let g = || -> &[i32] { if c > 2 { &[1, 2] } else { &[] } }; g(); }
+fn d8<'a>(v: &'a Vec<i32>, c: i32) -> &'a [i32] { if c > 1 { return &[7, 8, 9][1..]; } if c > 0 { return &[1, 2]; } v }
+fn d9<'a>(v: &'a Vec<i32>, c: i32) -> &'a [i32] { if c > 1 { return &[7, 8, 9][1..]; } if c > 0 { v } else { v.as_slice() } }
+fn e1(c: i32) { let r: fn(i32) -> i32 = if c == 1 { 'l1: loop { if c > 2 { break 'l1 ('l2: loop { if c > 3 { break 'l2 (i32::wrapping_neg); } break (g1); }); } break (g2); } } else { g2 }; }
+fn e2(c: i32) { let r: Vec<Box<dyn Debug>> = loop { if c > 1 { break vec![Box::new(1), Box::new('x')]; } break vec![]; }; }
+fn e3(c: i32) { let r: Vec<Box<dyn Debug>> = match c { 0 => vec![Box::new(1), Box::new('x')], 1 => { vec![] } _ => vec![Box::new(3)] }; }
+fn e4(v: &Vec<i32>, s: &String, c: i32) { let r: &[i32] = loop { if c > 1 { break &[7, 8, 9][1..]; } if c > 0 { break &[]; } break v; }; let q: &dyn Debug = loop { if c > 1 { break s; } if c > 0 { break &1; } break v; }; }
+fn e5(v: &Vec<i32>, s: &String, c: i32) { let q: &dyn Debug = 'a: { if c > 1 { break 'a s; } if c > 0 { break 'a &c; } v }; let z: &dyn Debug = if c > 3 { s } else { v }; let y: &dyn Debug = match c { 0 => s, 1 => &c, _ => v }; }
+fn e6(s: &String, c: i32) { let f = || -> &dyn Debug { if c > 1 { return s; } if c > 2 { return &1; } &c }; f(); }
+fn e7(s: &String, c: i32) { let f = || -> &str { if c > 1 { return s; } 'a: { if c > 2 { break 'a "x"; } s } }; f(); }
+fn e8(c: i32) { let f = || -> Box<dyn Fn(i32) -> i32> { if c > 1 { return Box::new(g2); } Box::new(move |x| x * c) }; f(); }
+trait One { fn sz(&self) -> usize; } impl One for u8 { fn sz(&self) -> usize { std::mem::size_of_val(self) } }
+trait Two<T> { fn two(&self, t: T); } impl Two<u8> for i64 { fn two(&self, t: u8) {} } impl Two<u16> for i64 { fn two(&self, t: u16) {} }
+fn h1() { let b: Box<dyn One> = Box::new(1); b.sz(); let r: &dyn One = &2; r.sz(); let v: Vec<Box<dyn One>> = vec![Box::new(1), Box::new(3)]; }
+fn h2() { let b: std::rc::Rc<dyn Debug> = std::rc::Rc::new(1.5); let x: Box<dyn Two<u8>> = Box::new(5); x.two(3); let p: *const dyn Debug = &1 as *const i32; let q: Box<dyn Debug> = Box::new(None::<u8>.map_or(1, |x| 2)); }
+fn h3() { let x = 7; let b: Box<dyn Debug> = Box::new(x); let y: u8 = x; let z = 9; let r: &dyn Debug = &z; let w: i64 = z; let m: Option<Box<dyn Debug>> = Some(Box::new(4)); }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 fn main() {
     let v = vec![1, 2];

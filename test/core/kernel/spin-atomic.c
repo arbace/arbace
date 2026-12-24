@@ -11,7 +11,11 @@
    s  a volatile flag a SIGALRM handler sets, the spin with no call and no other thread (prints 1)
    n  the same spin inside a called function, a native frame called natively (a862's path: its first yield the look-ahead's,
       a signal delivered while a nested native frame waits) (prints 1)
+   e  a spin whose every turn leaves the native code for a function of ci's own, another thread waiting to set its flag; the
+      turns are bounded, so that a spin which never gives way ends by its own line (prints left 1; native-poll-1224)
+   g  the same spin until a SIGALRM handler sets the flag (prints left 1)
    The __atomic builtins: Arbace's C road has no stdatomic.h. */
+#include <fenv.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -73,6 +77,9 @@ static void *spin_then_set(void *p) {
 }
 static void on_alarm(int sig) { (void)sig; sflag = 1; }
 static int wait_alarm(void) { while (!sflag) ; return (int)sflag; }
+enum { LEAVES = 5000000 };
+static int leaves(volatile int *f) { int n = 0; for (; !*f && n < LEAVES; n++) feclearexcept(FE_ALL_EXCEPT); return n < LEAVES; }
+static void *leaver(void *p) { (void)p; spinners = leaves(&vflag); return 0; }
 int main(int argc, char **argv) {
   char k = argc > 1 ? argv[1][0] : 'l';
   pthread_t a, b, c;
@@ -113,6 +120,18 @@ int main(int argc, char **argv) {
     if (pthread_create(&a, 0, spin_then_set, 0)) return 2;
     pthread_join(a, 0);
     printf("%d\n", value);
+    break;
+  case 'e':
+    if (pthread_create(&a, 0, leaver, 0)) return 2;
+    usleep(1000);
+    vflag = 1;
+    pthread_join(a, 0);
+    printf("left %d\n", spinners);
+    break;
+  case 'g':
+    signal(SIGALRM, on_alarm);
+    ualarm(20000, 0);
+    printf("left %d\n", leaves(&sflag));
     break;
   case 'n':
     signal(SIGALRM, on_alarm);

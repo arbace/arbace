@@ -686,7 +686,12 @@ typedef, a member and a variable alike; before the type, after a qualifier that 
 for each of a list of declarators. C23's spelling after any specifiers is their type's (post-aligned): `int [[gnu::aligned(16)]] *p, i;` aligns i and what p points to, never p, a function's result
 too; the declaration's own `aligned` replaces a typedef's or raises a member's; none counts beside an enumeration's `packed` that packs, and `[[gnu::packed]]` there is ignored. An attribute before `struct` in a declaration without a declarator is ignored, as in gcc. After a
 structure's or a union's `}` C23's spelling aligns a variant of the type alone (`struct { char a; } [[gnu::aligned(8)]]` has size 1 and alignment 8, its tag 1),
-and `[[gnu::packed]]` is ignored (c-silent-3-1223, test/c/run/attributes-after-body.c; both were taken as GNU's). A
+and `[[gnu::packed]]` is ignored (c-silent-3-1223, test/c/run/attributes-after-body.c; both were taken as GNU's). After a pointer's star it
+is the pointer type's, `int *[[gnu::aligned(16)]] p` (it was dropped), beside GNU's after the same star the greater of the two (c-silent-4-1223,
+test/c/run/attribute-variants.c). Of several `aligned` among the specifiers of a typedef or a type name the last of the first place that has
+one counts, a run of attributes being one place, C23's before GNU's in it, the declarator's after them (convert.ae's :c/place; the last
+of all, before c-silent-4-1223); in a type name none beside an enumeration's `packed`, which on one of an underlying type changes
+nothing (test/c/run/aligned-places.c). A
 union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
 that an `aligned` precedes (`aligned(8), packed`) is dropped, as in gcc, which warns; before the `aligned` it packs. A type name may begin with an attribute wherever
 one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. ci also accepts two programs gcc refuses: an array element
@@ -983,6 +988,24 @@ it names or a function it reaches names; a program with no call and every read a
 raised is cleared when the program reads the floating exceptions, gcc's constants raising none (`init-flags`). Every back end runs the
 commands in the node program's order, the prebuilt units' too (`*link-trace*`'s lines follow). A call's value is musl's, which may differ
 from gcc's correctly rounded one in the last bit.
+
+**An object of static storage is initialized by constants alone** (6.7.11p5; c-silent-4-1223), at file scope, in a block, thread-local ones and
+the lists of compound literals of static storage too: ci took `static unsigned v = f (1);` without a word and ran it when the program is loaded.
+`init-constant!` asks each value for its class as gcc's `initializer_constant_valid_p` does of what `c_fully_fold` leaves (`const-class`,
+`const-lval`): a number; an address of static storage (a function's, a string's, `&ar[2]`, `gs.b + 1`) and a number added; differences and
+comparisons of addresses in one object; an address as an integer of its own width, "initializer element is not computable at load time" for a
+narrower one, and for a `_Bool` of a part's address (`&ar[0]`, `&s.a`), a string's or a weak symbol's, while a whole object's or a function's is 1 (gcc's too the first time it meets the object so, an error after); a const object's value and its members' where the initializer gives them (`cs.a`, `car[1]`, not `*car`, `csp->a` or an element
+no value initializes), as gcc's `decl_constant_value_1`; a call of a builtin gcc folds, its arguments constant without a const object's value
+(`folded-builtins`, each of gcc's own names asked of it); a whole compound literal of constants, no part of one. An operand that a constant one
+or another leaves unread is not asked (`0 && f (1)`, `1 ? 2 : f (1)`), a comma never constant. gcc folds what is one value for every value of an integer object,
+`gi - gi`, `(gi & 7) < 8`: `sampled` computes such an expression for several values and takes it when all agree, which gcc's rules may not. The
+judge was gcc 15.2's `-fsyntax-only` on 1,222 declarations: test/c/run/static-init-const.c has what it takes, test/c/refused/static-init.c what it refuses. Taken still, though
+gcc refuses them: a builtin's domain error (`sqrt (-1.0)`, `log (0.0)`) and `gi ? 0 : 0` for a pointer. A constant whose value the checker does not compute (a
+builtin's, two addresses' difference) is a constant still, as a divisor or a condition too: the load computes it, and `100 / __builtin_strlen ("")` is left to it. Refused
+though gcc takes them: a comma as a condition, `gp == gp` of a pointer object, `sizeof (int[ci])`. The initializers that remain ci's to
+run are the calls and copies above.
+Equal string literals are one object to a constant, as they are when the program runs (`"ab" - "ab"`). An array takes a list or a string literal, one of static storage an array
+compound literal too; `char a[4] = str;` is refused (it was given str's address; test/c/refused/array-init.c).
 
 **A value in a list is converted to what it initializes as by assignment** (6.7.11p13 and p23; c-static-init-1223): `struct t v = {u};` of a
 struct t u is an error, v.x being given the whole u ("incompatible types when initializing type 'int' using type 'struct t'"), where a member
@@ -2412,6 +2435,24 @@ an overflow or an inexact value. ci's natives read a `double`: isunordered raise
 argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
 
+**`__builtin_issignaling`** (llvm-direct-cures-1223; arbace.cpp.lower's is.fpclass of a signaling NaN calls it, and ci had built
+none, C's link refusing it by name; test/c/run/builtin-issignaling.c): by the value's bits as gcc 15.2 answers. float, double and
+_Float16 as gcc/builtins.cc's expand_builtin_issignaling reads them, on the double ci holds (crt's widening keeps a signaling
+NaN signaling), `((b ^ quiet bit) & ~sign) >u (exponent and quiet bit)`; binary128 by its high and low words; a decimal's six
+bits below the sign. x87's extended by the pinned gcc 15.2's runs at -O0 and -O2 over 60 encodings (the row holds them all), not
+by that source's generic expansion: an exponent other than 0 with the integer bit clear is signaling (a pseudo-NaN, a
+pseudo-infinity, an unnormal: x87's invalid operands), and so is a NaN with the integer bit set, the quiet bit clear and another
+mantissa bit set; an exponent of 0 never is. The operand is evaluated once and nothing is raised; a constant folds
+(fold-const-call.cc), so a static initializer takes it. Built as recommended, not ruled by the user.
+The checker folds it too, and the type-generic `__builtin_isnan`, over a constant (ad027's reading of llvm-direct-cures-1223:
+both had no value there, so a file-scope array bounded by either was refused, "variably modified at file scope", where gcc 15.2
+folds them by fold_builtin_classify and fold-const-call.cc): a nans builtin's signaling NaN of a tag real_nan reads (`:snan-const`;
+another tag's call is no constant to gcc, which refuses such a bound: test/c/refused/nans-junk-bound.c, a80665d's F2) is a NaN and
+signaling; cast to another real binary type a quiet one, real_convert quieting it, isnan 1 and issignaling 0, and to its own type
+still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c); a number by its value (the
+checker's NaN values are quiet); an operand hiding a side effect none; test/c/run/builtin-classify-bound.c. Built as
+recommended, not ruled by the user.
+
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
 
 gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
@@ -2666,15 +2707,21 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   (resethand-flags-run, the reading of crs23-signals, S2; crt cleared the bit, for a fault too); the pending signals that mask
   leaves deliverable are delivered before it runs, as the kernel sets up each frame on the last, so of signals pending
   together the lowest is taken first and the highest's handler runs first; at the handler's return the mask before it again,
-  the pending signals it unblocks delivered; a handler left by `longjmp` leaves the mask as it was, as on Linux (an interval
+  the pending signals it unblocks delivered; a handler left by `longjmp` leaves the mask as it was, as on Linux, and one left by `siglongjmp` has the mask that
+  `sigsetjmp` saved, when it was asked to (handler-leaves-run; ci saved none, and a handler that a wait's end ran could not leave at all:
+  status 70) (an interval
   timer's expiries during a long handler coalesce, never nested: handler-mask-run, resethand-async-run). A signal generated
-  while its action ignores it (`SIG_IGN`, or a default that ignores it: `SIGCHLD`, `SIGURG`, `SIGWINCH`) is discarded only
-  when its thread neither blocks it nor blocked it before a `sigtimedwait` it is in (Linux's sig_ignored, `blocked` and
+  while its action ignores it (`SIG_IGN`, or a default that ignores it: `SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`) is discarded only
+  when the thread asked first for it (below; crt asked the one that ran till crt-wait-1224) neither blocks it nor blocked it before a `sigtimedwait` it is in (Linux's sig_ignored, `blocked` and
   `real_blocked`: a blocked signal is never ignored, and the set waited for does not count: waitset-unblocked-run), and
   setting such an action discards the signal pending, the process's and every thread's, blocked or not (sigwait-ignored-run;
-  F4, O2). The limits (the reviews of 52a10acebd): a `kill` of the process by a thread that does not block it runs its handler
-  on the sender's thread, where Linux's complete_signal gives it to the main thread whenever the main thread does not block
-  it; a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks
+  F4, O2). A signal of the process is the main thread's while that one does not block it, whichever thread sends it or runs (complete_signal;
+  handler-leaves-run; crt gave it to the sender, a named limit till crt-fifo-1223), a child's end's the thread's that made the child
+  (do_notify_parent; signal-first-run): no other thread takes it from the process's queue then, and one that waits for its vfork child takes it
+  at the child's end. A default action that ends the program does not while the thread asked waits for the signal (`real_blocked`: SIGTERM in a
+  `sigtimedwait`). A named limit: a second signal while the first asked waits for its vfork child, which Linux gives to another thread, waits too. A host signal (`Wake`) that comes while every thread waits interrupts the one with the earliest deadline, a
+  poll's and select's looks among them.
+  The limits (the reviews of 52a10acebd): a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks
   the application's signals around `clone` and whose new thread sets its creator's mask itself before any signal can reach it
   (thread-create-pending-run passes with the task's mask left empty: f5b); rv64i's and a64i's threads keep their own mask in
   their CPU (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's
@@ -2684,8 +2731,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `setitimer` and `getitimer` as Linux answers them (`EINVAL` for a timeval past its range or another `which`; `NULL` disarms;
   the old value written, its time left at least 1 µs while armed, which no row checks: a timer within 1 µs of its expiry),
   `alarm` its seconds left rounded as alarm_setitimer (musl's `alarm` calls `setitimer` and rounds the old value up: 1.5 s,
-  1.3 s and 0.2 s left give 2, 2 and 1; alarm-round-run), and at its expiry `SIGALRM` for the process, given to the running
-  thread when it does not block it, else to one that does not (complete_signal), the timer reloaded by its interval
+  1.3 s and 0.2 s left give 2, 2 and 1; alarm-round-run), and at its expiry `SIGALRM` for the process, given to the main
+  thread when it does not block it, else to the running one, else to one that does not (complete_signal), the timer reloaded by its interval
   (itimer-real-run). `sigwait`, `sigwaitinfo` and `sigtimedwait` (rt_sigtimedwait) take the lowest pending signal of their
   set, the thread's own first (dequeue_signal), its siginfo's `si_code` `SI_USER` for `kill`, `SI_TKILL` for `tkill` and
   `raise`, `SI_KERNEL` for `ITIMER_REAL`'s, `SI_USER` for a write's `SIGPIPE`; crt keeps Linux's two queues, the thread's own
@@ -2716,12 +2763,18 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   of the core's emitter (flatrun --native) counts too: a back edge's poll that runs out yields to Go (CR12-P9), and that yield is
   its `pollBudget` back edges (16384), each counted against the budget as the interpreter counts its own (`ci.BackEdges`), so a
   native spin is preempted after as many back edges as an interpreted one (atomic-spin-1223: a C11 spin on `atomic_load` and an
-  `atomic_flag` lock held across a call ended on every route but the native one). `CI_BACKEDGES=off` counts none, the control:
+  `atomic_flag` lock held across a call ended on every route but the native one). An exit that is no yield (a call of a native
+  function of ci's, a step) takes 3 of them from the next entry's count while a thread or a timer could run, so a spin that leaves the image each turn
+  yields as well. What the count's register had counted since the entry is lost at
+  an exit, so with k back edges between two exits (fewer than 16384) it yields after about (16384 - k) / 3 exits: some 5500 for a loop
+  whose every turn exits, some 22 million back edges, 0.05 to 0.2 s, at the worst, k near 8192. That yield counts as 16384 back edges
+  too, here and for `CI_BACKEDGES_FAULT`, whatever ran (native-poll-1224: each entry began the count again, and `while (!stop)
+  feclearexcept(63);` in a thread never let main run). `CI_BACKEDGES=off` counts none, the control:
   test/core/kernel/spin-atomic.c's spins (`bin/core-kernel native-sample --only spin`, on the evaluator and natively) end under
   the count; without it, `CI_BACKEDGES_FAULT=N` ends a run by a named fault once N times `EdgeTurns` back edges went uncounted
   while a thread or a timer could run (SIGALRM's 142, "a spin past its budget: M back edges uncounted"), so each control says why
   it ended rather than meeting a timeout; every case that waits on another thread or a signal is controlled on both routes (a
-  leaf's spin has its call, an uncontended CAS loop nothing to wait for). The limits:
+  leaf's spin has its call, an uncontended CAS loop nothing to wait for), and the two that leave the image also with their exits uncounted (`--native-yield-state exits`). The limits:
   `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux
   keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
@@ -2740,9 +2793,17 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept.
   It stops the thread that made it alone, and is a process of its own: descriptors, actions, pending signals, directory, limits and umask are an object each thread
   points to, put in place when the baton passes to it (crt/spawn's process; c-silent-3-1223, vfork-threads-run: built as recommended, not
-  ruled). A signal sent meanwhile to the thread that waits is delivered as its `clone` returns. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
+  ruled). A signal sent meanwhile to the thread that waits is delivered as its `clone` returns. The child has an id of its own (`getpid`, `gettid`; `getppid`
+  is its parent's), so a signal it sends its parent, by `kill`, `tgkill` or `sigqueue`, is its parent's: that one's action, mask and queue, taken at the
+  child's end, a default action's end of the program too (vfork-signals-run; crt-wait-1224: built as recommended, not ruled). A signal that another thread of the parent sends the child while it runs is the child's,
+  and one whose default action ends a process ends the child alone (`WIFSIGNALED`, no core written); a stop sent to it (`SIGSTOP`, or `SIGTSTP`, `SIGTTIN`, `SIGTTOU` by
+  default) is `ENOSYS`, and what ci does not run, met in
+  the child, ends the program by name: named limits. A fault of the child's own that no handler takes ends the child alone (`WIFSIGNALED`; crt-wait-2-1224: the program ended). A thread in `waitpid(-1)` sees a
+  child made after it began to wait, and one that runs still is a child (`WNOHANG` is 0): wait-any-new-run. The id, above Linux's largest
+  `pid_max`, is the one `clone` returns when the child exits; after an `execve` that is the host process's, another number: a named limit. musl's `raise` and `abort` read the thread's id from its descriptor, which in a
+  vfork child is its parent's, as on Linux. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
   going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
-  the program (a child's `kill` of its parent: `getppid` answers 1).
+  the program (an exec'd child's `kill` of its parent: the program's own `getppid` answers 1).
 - **Answers of the process and the host** (crt-silent-1223; each was given in silence, the call answering as if done):
   the auxiliary vector musl's start reads (`getauxval`) holds the four ids, `AT_SECURE`, one program header (`PT_GNU_STACK`'s, ci's program having no image),
   the page size, 16 random bytes and `AT_EXECFN`, the name run, no `AT_HWCAP`, `AT_CLKTCK`, `AT_BASE` or `AT_SYSINFO_EHDR`; `getresuid` and `getresgid` give the
@@ -2762,7 +2823,17 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   and `O_NOATIME`, and a new file's mode its set-id and sticky bits, less the process's umask, which is the caller's at the start as
   for any process, changed by `umask` alone, given to what the program execs and not left by a `clone`'s child (umask-own-run; it was 022
   whatever the caller had) (open-given-run; `F_GETFL`
-  showed the flags and the file had none). A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  showed the flags and the file had none). `mknod` and `mknodat` make a regular file, a FIFO and a socket as the host does; a device is
+  `EPERM`, as for a process without `CAP_MKNOD`, whoever runs it. A FIFO's open is Linux's `fifo_open` (fifo-open-run; crt had no
+  `mknod`, and an open waited on the host, `O_NONBLOCK` or not, with every other thread stopped): a reader waits for a writer and a writer for
+  a reader, the other threads running, one of which may be the other end's; a signal ends the wait (`EINTR`, or made again under `SA_RESTART`)
+  and leaves no end open; with `O_NONBLOCK` a reader is there at once and a writer without a reader is `ENXIO`; `O_RDWR` never waits. The host's own open never
+  waits, crt looks again as `poll` does, every 5 ms at most, the other threads running meanwhile (wait-baton-run; a call that waits holds its open file for its length, whoever closes the descriptor,
+  and a read looks its buffer up after the wait: wait-closed-run; a named limit: the bytes that a read took from the host and could not give, `EFAULT` or interrupted, are the next read's
+  alone, a short count where Linux adds what has come since): a writer that waits is not yet a writer for another process's `O_NONBLOCK`
+  reader, and does not see a reader that comes and goes between two looks; a reader's open takes bytes that a writer now gone left (another reader
+  has the FIFO open) for a writer, where Linux waits for the next one: the host tells a reader opened with `O_NONBLOCK` of neither; the descriptor's number is taken at the open's end, not at its
+  start. A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
   (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
   `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
@@ -2791,6 +2862,14 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   emulators alone (emu-protect-1223: crt the one keeper of the pages' protection, emu's fetch asks X): no access of crt's
   reads it, so a C program's answers are the same with it and without, a mapping split where only `PROT_EXEC` changes included
   (mprotect-exec-run).
+- **Where `mmap` maps** (native-windows-1223; mmap-side-by-side-run): an anonymous mapping of under 64 MiB with no address
+  asked goes beside the one before it, in the lowest hole an unmapping left that holds it, or after the last; its bytes are
+  zeros either way. Private neighbours of one protection are one slab to crt, as they are one VMA to Linux; a shared one stays by itself, as
+  each is an object of its own there (an `mremap` across two is `EFAULT`). So an
+  access that overruns one mapping may land in the next, as on Linux, where until then a page nothing was mapped in lay between
+  any two and the access was a fault. `CI_MMAP_APART=1` maps as before (each by itself, that page after it), for a run
+  that looks for such overruns: the 30 or so programs of test/c/run that map or protect pages answer the same both ways.
+  Hosts other than Linux always map so.
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
   stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
   thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to
@@ -2847,6 +2926,14 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit, never straddling a unit's boundary for their type (a field that does not fit starts the next
   unit); `T : 0` ends the unit; an unnamed bit-field does not affect the struct's alignment; plain `int`
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
+  **A bit-field's type** (c-silent-4-1223): gcc gives one narrower than its declared type a type of its own of as many bits (c-decl.cc's
+  finish_struct, c_build_bitfield_integer_type), `int`, `signed char`, `short` or `long`, or unsigned, where it is as wide as that. The
+  checker's `field-type` gives it, `{:k :bitint :n 40 :u true :bitfield T}`, and every result keeps it: `~s.b`, `(s.b - 3) * 2`, a comma's,
+  a conditional's, an assignment's, a `switch`'s, `typeof(s.b + 0)`'s; the greater precision is the common type, a _BitInt less than such a type of its
+  own precision; narrower than int it promotes to int. It matches no `_Generic` association but itself; its size is its machine mode's. ci had
+  the width for an operand that is the field itself alone. A `_BitInt` field promotes to its declared type and a `_Bool` stays one. C2r and cgo
+  read the declared type, as before (`declared-results`). C++'s fields have their declared type by its standard, and its front its own checker.
+  test/c/run/bitfield-types.c.
 - A **flexible array member** adds no size beyond the alignment it imposes. An object of static storage whose initializer sets it
   (GNU) is as large as the initializer, designated, braced or not (after-tag 264; build.ae's `flex-extra`). An automatic one whose
   initializer gives the member an element is refused, gcc 15.2's error "non-static initialization of a flexible array member"
