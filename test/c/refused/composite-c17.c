@@ -15,3 +15,19 @@ struct S *q = &s;
 extern struct S s;
 int a (int (*)[]); int a (int (*)[3]);
 _Static_assert (_Generic (a, int (*) (int (*)[4]): 1, default: 2) == 2, "");
+
+/* a declarator without a prototype agrees with a prototype whose parameters the promotions leave alone, or, a definition after it, as written */
+void v1 (int c, void (*p) (int, ...), void (*r) (float), void (*s) (int, double, char *), void (*q) ())
+{
+  c ? s : q;
+  c ? p : q; /* { dg-error "pointer type mismatch in conditional expression" } */
+  c ? r : q; /* { dg-error "pointer type mismatch in conditional expression" } */
+}
+int d1 (a) char a; { return a; }
+int d1 (char); /* { dg-error "conflicting types for 'd1'" } */
+int d2 (a) char a; { return a; }
+int d2 (int);
+int d3 (float); int d3 (a) float a; { return a; }
+int d4 (int, ...); int d4 (a) int a; { return a; }
+int d5 (); int d5 (long, enum E *);
+int d6 (); int d6 (short); /* { dg-error "conflicting types for 'd6'" } */

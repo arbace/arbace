@@ -408,6 +408,27 @@
               (boolean (some (fn [m] (let [mt (:t m)] (compatible? (if (= :array (:k mt)) mt (unq mt)) o)))
                              (.get r :members)))))))
 
+(declare compatible?)
+
+(defn- self-promoting?
+  "Whether the prototype `t` agrees with a declarator without one (C17 6.7.6.3p15; gcc's self_promoting_args_p): no ellipsis, and no
+  parameter the default argument promotions change; and with the parameters of `old`, an old-style definition's, promoted."
+  [t old]
+  (let [narrow #{:bool :char :schar :uchar :short :ushort}
+        promoted (fn [p] (let [p (unq p)] (cond (narrow (:k p)) t-int (= :float (:k p)) t-double :else p)))]
+    (and (not (:variadic t))
+         (not-any? #(or (= :float (:k (unq %))) (narrow (:k (unq %)))) (:params t))
+         (or (empty? (:params old))
+             (and (= (count (:params t)) (count (:params old))) (not-any? #(contains? (quals %) :atomic) (concat (:params t) (:params old)))
+                  (every? true? (map #(compatible? (unq %1) (promoted %2)) (:params t) (:params old))))))))
+
+(defn- old-style-as?
+  "Whether the old-style definition `d` has the parameters of the prototype `t` that stands before it, as they are written (GNU's
+  `int f (float); int f (x) float x; {}`)."
+  [t d]
+  (and (seq (:params d)) (= (count (:params t)) (count (:params d)))
+       (every? true? (map #(and (= (contains? (quals %1) :atomic) (contains? (quals %2) :atomic)) (compatible? (unq %1) (unq %2))) (:params t) (:params d)))))
+
 (defn compatible?
   "Type compatibility (6.2.7), qualifiers compared."
   [a b]
@@ -422,10 +443,12 @@
         :ptr (compatible? (:to a) (:to b))
         :array (and (compatible? (:of a) (:of b)) (or (nil? (:n a)) (nil? (:n b)) (:vla a) (:vla b) (= (:n a) (:n b))))
         :fn (and (compatible? (unq (:ret a)) (unq (:ret b)))
-                 (or (not (:proto a)) (not (:proto b))
-                     (and (= (count (:params a)) (count (:params b))) (= (boolean (:variadic a)) (boolean (:variadic b)))
-                          (every? true? (map (fn [p q] (let [p (unq p) q (unq q)]
-                                                                         (or (compatible? p q) (union-param-match? p q) (union-param-match? q p))))
+                 (or (and (not (:proto a)) (not (:proto b)))
+                     (and (not (:proto a)) (self-promoting? b a))
+                     (and (not (:proto b)) (or (self-promoting? a b) (old-style-as? a b)))
+                     (and (:proto a) (:proto b) (= (count (:params a)) (count (:params b))) (= (boolean (:variadic a)) (boolean (:variadic b)))
+                          (every? true? (map (fn [p q] (let [at (= (contains? (quals p) :atomic) (contains? (quals q) :atomic)) p (unq p) q (unq q)]
+                                                                         (and at (or (compatible? p q) (union-param-match? p q) (union-param-match? q p)))))
                                              (:params a) (:params b))))))
         (:struct :union :enum) (let [^HashMap ra (:rec a) ^HashMap rb (:rec b)]
                                  (or (identical? ra rb)
@@ -3502,11 +3525,12 @@
             ua (unq-elem ea) ub (unq-elem eb)]
         (cond
           (or (= :invalid (:k ua)) (= :invalid (:k ub))) ta
-          (void-type? ua) (ptr (cond-> t-void (seq q) (assoc :q q)))
-          (void-type? ub) (ptr (cond-> t-void (seq q) (assoc :q q)))
+          ;; _Atomic void is no void here (gcc.dg/c11-atomic-3.c)
+          (and (void-type? ua) (not (:atomic (quals ea)))) (ptr (cond-> t-void (seq q) (assoc :q q)))
+          (and (void-type? ub) (not (:atomic (quals eb)))) (ptr (cond-> t-void (seq q) (assoc :q q)))
           ;; 6.5.15 p6: pointers to qualified or unqualified versions of compatible types give a pointer to the composite
           ;; type with the qualifiers of both (CS141); else gcc's "pointer type mismatch"
-          (or (compatible? ua ub) (compatible-ptr-targets? ua ub))
+          (and (= (contains? (quals ea) :atomic) (contains? (quals eb) :atomic)) (or (compatible? ua ub) (compatible-ptr-targets? ua ub)))
           (ptr (reduce qual (if (compatible? ua ub) (merge-types ua ub nil) ua) q))
           :else (do (when (int-conv-error?) (err! "pointer type mismatch in conditional expression")) (ptr (reduce qual ua q)))))
       ;; an integer that is no null pointer constant: gcc 14+'s -Wint-conversion permerror, the pointer's type kept
@@ -6163,6 +6187,11 @@
               (and (= :obj kind) (not (:static m)) (not (:extern m)) (= :i pl)) (err! (str "non-static declaration of '" n "' follows static declaration")))
         (and (= :obj kind) (:extern m) (= :n pl)) (err! (str "extern declaration of '" n "' follows declaration with no linkage"))))))
 
+(defn- constexpr-as-const
+  "The type `t` of a declaration with the specifiers `m`: const when they say constexpr (6.7.2p13), which the entry's own type leaves out."
+  [m t]
+  (if (:constexpr m) (qual t :const) t))
+
 (defn- declare-object!
   "A declared object or function: entered in its scope, its d annotation written."
   [^String n t m kind init param]
@@ -6208,25 +6237,27 @@
         tyof? (fn [mm] (or (:c/auto-type mm) (:auto mm)
                            (some #{'typeof 'typeof-type 'typeof-unqual 'typeof-unqual-type} (tree-seq coll? seq (:tag mm)))))
         _ (when (and prev* (not param) (not dk) (not (tyof? m)) (not (tyof? (:m prev*)))
-                     (not (compatible? (if (:constexpr (:m prev*)) (qual (:t prev*) :const) (:t prev*)) (if (:constexpr m) (qual t :const) t)))
+                     (not (compatible? (constexpr-as-const (:m prev*) (:t prev*)) (constexpr-as-const m t)))
                      (not= :invalid (:k (:t prev*))) (not= :invalid (:k t)))
             (err! (str "conflicting types for '" n "'")))
         _ (when-not (or param dk) (linkage! n m kind (or prev* (when (and (:extern m) (not (file-scope?))) (block-entry n)))))
-        ;; the type of the identifier over all its declarations with a linkage, those of blocks that have ended too (gcc's u.type of the
-        ;; external scope's binding), which each later one is held to (c-composite-1224): (cx :ext-types), {name [kind type]}
-        _ (when (and (or linked (and (file-scope?) (not param))) (#{:x :i} lk) (not dk) (not= :invalid (:k t)))
-            (let [^HashMap et (cx :ext-types) [k x] (.get et n)]
+        ;; the type of the identifier over all its declarations of external linkage, those of blocks that have ended too (gcc's u.type of
+        ;; the external scope's binding), which each later one is held to (c-composite-1224): (cx :ext-types), {name [kind type]}. An
+        ;; array's without the size its initializer alone counted, as it is declared
+        _ (when (and (or linked (and (file-scope?) (not param))) (= :x lk) (not dk) (not= :invalid (:k t)))
+            (let [^HashMap et (cx :ext-types) [k x] (.get et n) t (constexpr-as-const m (if (:c/counted (meta t)) (dissoc t :n) t))]
               (cond (or (nil? k) (not= k kind)) (.put et n [kind t])
                     (compatible? x t) (.put et n [kind (merge-types t x nil)])
                     ;; said above already of the visible one, unless that one agrees
-                    (or (nil? prev*) (compatible? (:t prev*) t)) (err! (str "conflicting types for '" n "'")))))
+                    (or (nil? prev*) (compatible? (constexpr-as-const (:m prev*) (:t prev*)) t)) (err! (str "conflicting types for '" n "'")))))
         ;; a declaration a block has ended is not visible after it (6.2.7p4): its type gives nothing here
         t (if (and prev (#{:obj :fn} (:kind prev)) (not (:block-only prev))) (composite (:t prev) t) t)
         ;; a block's `extern int a[];` where a declaration of a with a linkage is visible has the composite type too (6.2.7p4): its
         ;; size was unknown and `sizeof a` refused (c-constraints-1224); any type's since c-composite-1224
         t (or (when (and linked (not prev))
                 (let [v (lookup n)]
-                  (when (and v (= kind (:kind v)) (#{:x :i} (:linkage v)) (not (:implicit v)) (not (:block-only v)) (compatible? (:t v) t)) (composite (:t v) t))))
+                  (when (and v (= kind (:kind v)) (#{:x :i} (:linkage v)) (not (:implicit v)) (not (:block-only v)) (compatible? (constexpr-as-const (:m v) (:t v)) t))
+                    (composite (constexpr-as-const (:m v) (:t v)) t))))
               t)
         ;; the declaration's own alignment (gcc's DECL_ALIGN: the aligned attributes and alignment specifiers of every
         ;; declaration of the identifier, merged by duplicate_decls), which __alignof__ of the name reads (c_alignof_expr's
@@ -6248,9 +6279,10 @@
                   (Object.)))
         e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
            :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :oalign oal :nfn nfn}
-        ;; `extern const int v;` after `constexpr int v = 1;` (in the scope of its definition) leaves it a constexpr object (c23-constexpr-1.c)
-        e (if (and prev (not param) (= :obj kind (:kind prev)) (:constexpr (:m prev)) (not (:constexpr m)))
-            (merge e (select-keys prev [:v :ld :cinit :cres]) {:m (assoc m :constexpr true)}) e)
+        ;; `extern const int v;` after `constexpr int v = 1;`, in its scope or a block's, leaves it a constexpr object (c23-constexpr-1.c)
+        cxp (or prev (when linked (lookup n)))
+        e (if (and cxp (not param) (= :obj kind (:kind cxp)) (:constexpr (:m cxp)) (not (:constexpr m)))
+            (merge e (select-keys cxp [:v :ld :cinit :cres]) {:m (assoc m :constexpr true)}) e)
         e (if param (assoc e :param true) e)]
     (attr-args! m)
     (when (and fn? (not param)) (note-fn-decl! (or nfn n) m))

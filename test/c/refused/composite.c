@@ -55,3 +55,23 @@ void e3 (void) { extern struct T; struct T *p = &t0; static_assert (sizeof *p ==
 void e4 (void) { struct T; struct T *p = &t0; } /* { dg-error "incompatible pointer type" } */
 void e5 (void) { struct T { int x; }; struct T *p = &t0; int c; c = 1; struct T { int x; }; }
 void e6 (void) { struct T { int x; }; int c; c = 1; struct T { int y; }; } /* { dg-error "redefinition of" } */
+
+/* a later declaration is held to those of ended blocks only for a name of external linkage, and to an array's size only as declared */
+extern int x1[]; void y1 (void) { extern int x1[5]; } int x1[] = { 1, 2 };
+extern int x2[]; void y2 (void) { extern int x2[5]; } int x2[2] = { 1, 2 }; /* { dg-error "conflicting types for 'x2'" } */
+static char (*x3)[]; void y3 (void) { extern char (*x3)[3]; } static char (*x3)[4];
+static int x4 (char (*)[]); void y4 (void) { int x4 (char (*)[3]); } static int x4 (char (*p)[4]) { return 0; }
+
+/* an object declared again after its constexpr definition, at file scope or in a block, is that constant still */
+constexpr int w1 = 3; void y5 (void) { extern const int w1; static_assert (w1 == 3); } extern const int w1; extern const int w1;
+void y6 (void) { extern const int w1; enum { A = w1 }; static_assert (w1 == 3); }
+struct w { int x, y; }; constexpr struct w w2 = { 1, 2 }; void y7 (void) { extern const struct w w2; static_assert (w2.x == 1); }
+constexpr int w3[] = { 1, 2 }; void y8 (void) { extern const int w3[]; static_assert (sizeof w3 == 8); }
+
+/* _Atomic is no qualifier that ?: drops */
+void y9 (int c, _Atomic int *p, int *r) { (void) (c ? p : r); } /* { dg-error "pointer type mismatch in conditional expression" } */
+void y10 (int c, int (*_Atomic *p)[4], int (**r)[4]) { (void) (c ? p : r); } /* { dg-error "pointer type mismatch in conditional expression" } */
+void y11 (int c, _Atomic int *p, int *r) { void *v = c ? p : (void *) r; (void) (c ? p : p); }
+void y12 (int c, _Atomic int *p, _Atomic void *v) { (void) (c ? v : v); (void) (c ? p : v); } /* { dg-error "pointer type mismatch in conditional expression" } */
+void y13 (const int); void y13 (int);
+void y14 (_Atomic int); void y14 (int); /* { dg-error "conflicting types for 'y14'" } */
