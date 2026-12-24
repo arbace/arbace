@@ -201,6 +201,12 @@
   [t]
   (let [^HashMap r (:rec t)] (or (.get r :under) t-uint)))
 
+(defn bool-type?
+  "Whether t is _Bool or an enumeration whose underlying type it is (C23's `enum E : bool`, enum-bool-1224): a value enters either as
+  v != 0, and is not cut to a width."
+  [t]
+  (let [t (unq t)] (or (= :bool (:k t)) (and (= :enum (:k t)) (some? (:rec t)) (= :bool (:k (unq (enum-under t))))))))
+
 (defn int-type? [t] (let [k (:k t)] (or (contains? int-info k) (= k :bitint) (= k :enum))))
 (defn float-type? [t] (contains? float-rank (:k t)))
 (defn complex-type? [t] (= :complex (:k t)))
@@ -230,7 +236,7 @@
   "An integer value converted to the integer type `t` (two's complement, modulo its width)."
   [v t]
   (when (some? v)
-    (if (= :bool (:k (unq t)))
+    (if (bool-type? t)
       (if (zero? v) 0 1)
       (let [[bits signed] (int-bits t)
             b (biginteger v)
@@ -2555,7 +2561,7 @@
   hold): gcc does not fold it outside a static initializer."
   [x t]
   (let [t (unq t)]
-    (boolean (and (int-type? t) (not= :bool (:k t)) (or (instance? Double x) (instance? java.math.BigDecimal x))
+    (boolean (and (int-type? t) (not (bool-type? t)) (or (instance? Double x) (instance? java.math.BigDecimal x))
                   (nil? (fix-val x t false))))))
 
 (defn- conv-val
@@ -2570,7 +2576,7 @@
                               (cond
                                 ;; 6.3.1.2: to bool, 0 when the value compares equal to 0, else 1 (a NaN and an infinity
                                 ;; too); never truncated first ((bool)0.5 is 1, queue 173)
-                                (= :bool (:k t)) (if (instance? Double v) (if (zero? (double v)) 0 1) (if (zero? (.signum ^java.math.BigDecimal v)) 0 1))
+                                (bool-type? t) (if (instance? Double v) (if (zero? (double v)) 0 1) (if (zero? (.signum ^java.math.BigDecimal v)) 0 1))
                                 ;; queue 814 (review 814's H1): gcc's folding, saturated in a static initializer, else none
                                 ;; out of range (until then: wrapped modulo 2^w, which neither gcc's fold nor its run gives)
                                 :else (fix-val v t)))
@@ -2594,7 +2600,7 @@
     (cond
       (and ld (int-type? ut)) (do (feat! :cc-float-fold)
                                   ;; queue 814 (ported at the merge): out of range, gcc's folding (fix-val)
-                                  [(if (= :bool k) (if (zero? (.signum ld)) 0 1) (fix-val ld ut)) nil])
+                                  [(if (bool-type? ut) (if (zero? (.signum ld)) 0 1) (fix-val ld ut)) nil])
       (and ld (binary-formats k)) [(let [d (double (round-big ld k))] (if (and (zero? d) (res-neg? r)) -0.0 d)) nil]
       (wide-formats k) (let [e (wide-exact r k)]
                          [(if e (exact-double e (res-neg? r)) (conv-val (:v r) t)) e])
@@ -4800,8 +4806,8 @@
                        (and (record-type? dt) (record-type? st) (compatible? dt st))
                        @transparent?))
               :else (or (and (ptr-type? dt) (or (float-type? st) (complex-type? st)))
-                        ;; (an enumeration takes no pointer in any mode; an integer's is a permerror, ptr-conv!)
-                        (and (ptr-type? st) (or (float-type? dt) (complex-type? dt) (and (= :enum kd) (not (:builtin-call rs)))))))]
+                        ;; (an enumeration takes no pointer in any mode, but for one over bool; an integer's is a permerror, ptr-conv!)
+                        (and (ptr-type? st) (or (float-type? dt) (complex-type? dt) (and (= :enum kd) (not (bool-type? dt)) (not (:builtin-call rs)))))))]
     (cond
       (= :void no?) "void value not ignored as it ought to be"
       (not no?) nil
@@ -5000,7 +5006,7 @@
                            (and (contains? int-info ks) (not= :bool ks))
                            (when-not (= (size t) (size st)) (str "cannot convert a value of type '" (tstr st) "' to vector type '" (tstr t) "' which has different size"))
                            :else "cannot convert value to a vector")
-      (= :bool kt) (cond (record-type? st) (str "used " (name ks) " type value where scalar is required")
+      (bool-type? t) (cond (record-type? st) (str "used " (name ks) " type value where scalar is required")
                          (= :vector ks) "used vector type where scalar is required")
       (ptr-type? t) (when-not (or (int-type? st) (ptr-type? st) (= :nullptr ks)) "cannot convert to a pointer type")
       (int-type? t) (cond (record-type? st) "aggregate value used where an integer was expected"
@@ -5067,7 +5073,7 @@
   constant's member is one), nil when unknown: its element's (0 for one no element initializes), converted to t."
   [x t]
   (let [ut (unq t)]
-    (when (and (int-type? ut) (not= :bool (:k ut)))
+    (when (and (int-type? ut) (not (bool-type? ut)))
       (when-let [[e _ ^IdentityHashMap rs] (cx-init x)]
         (let [v (cond (nil? e) 0
                       (or (number? e) (char? e)) (:v (lit-type e))
@@ -5493,7 +5499,7 @@
           (cond (= :void (:k t)) nil
                 (= :num (:k x)) (assoc num :v (if (some? (:v r)) (:v r) (when (number? (:v x)) (first (conv-res (assoc (res-of b) :v (:v x)) t)))))
                 (ptr-type? t) x
-                (= :bool (:k t)) (when-not (:weak (:at x)) (assoc num :v 1))
+                (bool-type? t) (when-not (:weak (:at x)) (assoc num :v 1))
                 (int-type? t) (when (= 64 (long (first (int-bits t)))) x)
                 :else nil)))
       (or (some? (:v r)) (:ld r) (:dec r)) (assoc num :v (:v r))
@@ -5590,7 +5596,7 @@
               (cond
                 (and (seq? e) (= 'init (first e))) (doseq [x (rest e)] (leaf x nil false))
                 (or (keyword? e) (and (seq? e) (#{'at 'c/embed} (first e))) (number? e) (char? e)
-                    (and (string? e) (not= :bool (:k (unq (or dt (.get ^IdentityHashMap @walked e) t-int)))))) nil
+                    (and (string? e) (not (bool-type? (or dt (.get ^IdentityHashMap @walked e) t-int))))) nil
                 ;; a compound literal's value is its list's (one of static storage was asked itself)
                 (and (seq? e) (= 'compound-lit (first e)) (or (not= :array (:k (unq (:t (res-of e))))) (and top (= :array (:k (unq t))))))
                 (when-not (or (file-scope?) (:static (meta e))) (binding [*fold-arg* true] (doseq [x (drop 2 e)] (leaf x nil false)))) ; gcc folds no const object there
@@ -5599,13 +5605,13 @@
                   (cond
                     (nil? c) (no! e "initializer element is not constant")
                     ;; whether an address is null: an object's or a function's own is not, a part's, a string's or a weak symbol's is not asked
-                    (and (= :at (:k c)) (= :bool (:k (unq (or dt (.get ^IdentityHashMap @walked e) t-long)))))
+                    (and (= :at (:k c)) (bool-type? (or dt (.get ^IdentityHashMap @walked e) t-long)))
                     (when (or (:part (:at c)) (:str (:at c)) (:weak (:at c)) (int-type? (unq (:t (res-of e)))))
                       (no! e "initializer element is not computable at load time"))
                     ;; an address as an integer, to a narrower one
                     (and (= :at (:k c)) (int-type? (unq (:t (res-of e)))))
                     (let [dt (unq (or dt (.get ^IdentityHashMap @walked e) t-long))]
-                      (when-not (or (ptr-type? dt) (#{:struct :union :array} (:k dt)) (and (int-type? dt) (not= :bool (:k dt)) (= 64 (long (first (int-bits dt))))))
+                      (when-not (or (ptr-type? dt) (#{:struct :union :array} (:k dt)) (and (int-type? dt) (not (bool-type? dt)) (= 64 (long (first (int-bits dt))))))
                         (no! e "initializer element is not computable at load time")))))))]
       (leaf init (when-not (and (seq? init) (= 'init (first init))) t) true)
       (not @bad))))
@@ -5770,7 +5776,7 @@
                          ut (unq t)
                          ;; queue 838's fix round (H1, ported at task 892's merge): an address constant cast to an
                          ;; integer type, its value
-                         v (if (and (nil? v) (int-type? ut) (not= :bool (:k ut))) (some-> (pv-of r) (conv-val t)) v)
+                         v (if (and (nil? v) (int-type? ut) (not (bool-type? ut))) (some-> (pv-of r) (conv-val t)) v)
                          cv (when (= :complex (:k ut))
                               (cond (:cv r) (complex-pcv (first (:cv r)) (second (:cv r)) (:of ut))
                                     (and (some? (:v r)) (not= :complex (:k (unq (:t r))))) (complex-cv r (lit-type 0) (:of ut))))]
@@ -6323,7 +6329,10 @@
       ;; 814's second review, M1: an out-of-range floating constant converted to an integer type ((int)1e10, (unsigned)-1.0) is
       ;; no integer constant expression: gcc judges int_const_expr on the initializer before it folds it (gcc/c/c-typeck.cc:
       ;; 8891-8893), then check_constexpr_init refuses it (9172-9173)
-      (and r (:fixov r) (int-type? ut) (not= :bool (:k ut)))
+      (and r (:fixov r) (int-type? ut) (not (bool-type? ut)))
+      (err! "'constexpr' integer initializer is not an integer constant expression")
+      ;; a bool takes a pointer's value, a constexpr one none, nullptr and (void *) 0 among them
+      (and (bool-type? ut) r (not (string? e)) (#{:ptr :nullptr} (:k (decay (unq (:t r))))))
       (err! "'constexpr' integer initializer is not an integer constant expression")
       (and (int-type? ut) (not (#{:bool :enum} (:k ut))))
       (cond
@@ -6333,7 +6342,7 @@
         (err! "'constexpr' integer initializer is not an integer constant expression")
         (and r (integer? (:v r)) (int-type? (unq (:t r))) (not (int-fits? (:v r) ut)))
         (err! "'constexpr' initializer not representable in type of object"))
-      (and (= :bool (:k ut)) r (integer? (:v r)) (int-type? (unq (:t r))) (not (#{0 1} (:v r))))
+      (and (bool-type? ut) r (integer? (:v r)) (int-type? (unq (:t r))) (not (#{0 1} (:v r))))
       (err! "'constexpr' initializer not representable in type of object")
       (float-type? ut)
       (when (and r (complex-type? (unq (:t r)))) (err! "'constexpr' initializer for a real type is of complex type")))))
