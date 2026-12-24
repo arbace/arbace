@@ -462,3 +462,329 @@ impl T1 for u8 { fn n(&self) -> std::vec::IntoIter<i32> { vec![1].into_iter() } 
 fn main() {}
 impl T2<i32> for V { type B = u8; fn p(a: i32) -> i32 { a } fn q(&self) -> Option<u8> { None } fn r(self) -> V { self } } impl<X: Clone + PartialEq> T2<X> for Vec<X> { type B = X; fn p(a: X) -> X { a } fn q(&self) -> Option<impl PartialEq<X>> { self.first().cloned() } fn r(self) -> Self { self } }
 fn b1(v: &mut Vec<i32>) { o(|| { o(|| v.push(1)); }); std::thread::scope(|s| { s.spawn(|| v.push(1)); }); }
+//# silent4-objects-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::fmt::{Debug, Display}; use std::rc::{Rc, Weak}; use std::sync::{Arc, Mutex}; use std::any::Any; use std::cell::{Cell, RefCell}; use std::pin::Pin; use std::error::Error;
+trait T { fn t(&self) -> i32 { 1 } } trait S: T + Send {} trait S2: S + Sync {} trait Q: T {} trait G<A>: Send {} trait U: T where Self: Send {}
+struct W<X: ?Sized> { a: u8, t: X } fn se<X: Send + ?Sized>(x: &X) {} fn sy<X: Sync + ?Sized>(x: &X) {}
+fn a1(x: Box<dyn Debug>) -> Box<dyn Debug + Send> { x } //~ E0308
+fn a2(x: &dyn T) -> &(dyn T + Send) { x } //~ E0308
+fn a3(x: &mut dyn T) -> &mut (dyn T + Sync) { x } //~ E0308
+fn a4(x: Rc<dyn T>) -> Rc<dyn T + Send> { x } //~ E0308
+fn a5(x: Arc<dyn T + Send>) -> Arc<dyn T + Send + Sync> { x } //~ E0308
+fn a6(x: *const dyn T) -> *const (dyn T + Send) { x } //~ E0308
+fn a7(x: *mut dyn T) -> *mut (dyn T + Send) { x } //~ E0308
+fn a8(x: *const dyn T) -> *const (dyn T + Send) { x as *const (dyn T + Send) } //~ E0804
+fn a9(x: Pin<Box<dyn T>>) -> Pin<Box<dyn T + Send>> { x } //~ E0308
+fn b1(x: Box<dyn Q>) -> Box<dyn T + Send> { x } //~ E0308
+fn b2(x: Box<dyn T + Sync>) -> Box<dyn T + Send> { x } //~ E0308
+fn b3(x: Box<dyn T>) -> Box<dyn Send> { x } //~ E0308
+fn b4(x: Box<dyn Send>) -> Box<dyn Sync> { x } //~ E0308
+fn b5(x: Box<Box<dyn T>>) -> Box<Box<dyn T + Send>> { x } //~ E0308
+fn b6(x: Box<Box<dyn T + Send>>) -> Box<Box<dyn T>> { x } //~ E0308
+fn b7(x: Vec<Box<dyn T + Send>>) -> Vec<Box<dyn T>> { x } //~ E0308
+fn b8(x: &W<dyn T>) -> &W<dyn T + Send> { x } //~ E0308
+fn b9(x: Rc<RefCell<dyn T>>) -> Rc<RefCell<dyn T + Send>> { x } //~ E0308
+fn c1(x: Box<dyn Fn()>) -> Box<dyn Fn() + Send> { x } //~ E0308
+fn c3(x: Box<dyn Any>) { let y: Box<dyn Any + Send> = x; } //~ E0308
+fn c4(x: Option<Box<dyn T>>) -> Option<Box<dyn T + Send>> { x } //~ E0308
+fn c5(x: Box<dyn T>) { fn g(x: Box<dyn T + Send>) {} g(x); } //~ E0308
+fn c6(x: Box<dyn T>) { struct Z { b: Box<dyn T + Send> } let z = Z { b: x }; } //~ E0308
+fn c7(x: Box<dyn T>, c: bool, y: Box<dyn T + Send>) -> Box<dyn T + Send> { if c { x } else { y } } //~ E0308
+fn c8(x: fn(Box<dyn T>)) -> fn(Box<dyn T + Send>) { x } //~ E0308
+fn c9(x: &Box<dyn T + Send>) -> &Box<dyn T> { x } //~ E0308
+fn d1(x: &dyn T) { se(x); } //~ E0277
+fn d2(x: &(dyn T + Sync)) { se(x); } //~ E0277
+fn d3(x: &(dyn S)) { sy(x); } //~ E0277
+fn d4(x: Box<dyn T>) { std::thread::spawn(move || x.t()); } //~ E0277
+fn d5(x: Box<dyn Error>) -> Box<dyn Error + Send + Sync> { x } //~ E0308
+fn d6(x: Box<dyn G<u8>>) -> Box<dyn G<u8> + Sync> { x } //~ E0308
+fn d7(x: [Box<dyn T>; 1]) -> [Box<dyn T + Send>; 1] { x } //~ E0308
+fn d8(x: &[Box<dyn T>]) -> &[Box<dyn T + Send>] { x } //~ E0308
+fn d9(x: (u8, Rc<dyn T>)) -> (u8, Rc<dyn T + Send>) { x } //~ E0308
+fn e1(x: Box<dyn Send>) -> Box<dyn T> { x } //~ E0308
+fn e2(x: Box<dyn S>) -> Box<dyn S2> { x } //~ E0308
+fn main() {}
+//# silent4-objects-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::fmt::{Debug, Display}; use std::rc::{Rc, Weak}; use std::sync::{Arc, Mutex}; use std::any::Any; use std::cell::{Cell, RefCell}; use std::pin::Pin; use std::error::Error;
+trait T { fn t(&self) -> i32 { 1 } } trait S: T + Send {} trait S2: S + Sync {} trait Q: T {} trait G<A>: Send {} trait U: T where Self: Send {}
+struct W<X: ?Sized> { a: u8, t: X } fn se<X: Send + ?Sized>(x: &X) {} fn sy<X: Sync + ?Sized>(x: &X) {}
+fn a1(x: Box<dyn S>) -> Box<dyn S + Send> { x }
+fn a2(x: Box<dyn S>) -> Box<dyn T + Send> { x }
+fn a3(x: Box<dyn T + Send + Sync>) -> Box<dyn T + Sync> { x }
+fn a4(x: Box<dyn S + Sync>) -> Box<dyn T + Send + Sync> { x }
+fn a5(x: &(dyn Any + Send + Sync)) -> &(dyn Any + Send) { x }
+fn a6(x: Box<dyn S>) -> Box<dyn Send> { x }
+fn a7(x: Rc<dyn S2>) -> Rc<dyn S + Sync> { x } fn a8(x: Arc<dyn S2>) -> Arc<dyn T + Send + Sync> { x }
+fn a9(x: *const (dyn T + Send)) -> *const dyn T { x } fn b1(x: *mut (dyn T + Send)) -> *mut dyn T { x as *mut dyn T }
+fn b2(x: Box<dyn G<u8>>) -> Box<dyn G<u8> + Send> { x } fn b3(x: &mut dyn S2) -> &mut (dyn Send + Sync) { x }
+fn b4(x: &dyn S) { se(x); } fn b5(x: &dyn S2) { se(x); sy(x); } fn b6(x: Box<dyn S>) { std::thread::spawn(move || x.t()); }
+fn b7(x: Box<dyn Error + Send + Sync>) -> Box<dyn Error> { x } fn b8(e: std::fmt::Error) -> Result<(), Box<dyn Error + Send + Sync>> { Err("a")?; Err(Box::new(e)) }
+fn b9(x: Box<dyn Send + T>) -> Box<dyn T + Send> { x } fn c1(x: Box<dyn T + Send + Send>) -> Box<dyn T + Send> { x }
+fn c2(v: Vec<Box<dyn T + Send>>) -> Vec<Box<dyn T>> { v.into_iter().map(|b| b as Box<dyn T>).collect() }
+fn c3(x: Pin<Box<dyn S>>) -> Pin<Box<dyn T + Send>> { x } fn c4(x: &W<dyn S>) -> &W<dyn T + Send> { x } fn c5(x: Rc<RefCell<dyn T + Send>>) -> Rc<RefCell<dyn T>> { x }
+type Bs = Box<dyn Fn(u8) -> u8 + Send + 'static>; fn c6() -> Bs { Box::new(|x| x) } fn c7(b: Bs) -> Box<dyn Fn(u8) -> u8 + Send> { b } fn c8(b: Bs) -> Box<dyn Fn(u8) -> u8> { b }
+fn c9(r: std::thread::Result<()>) -> Option<String> { match r { Err(e) => e.downcast_ref::<String>().cloned(), _ => None } } fn d1(x: Box<dyn Any + Send>) -> Result<Box<u8>, Box<dyn Any + Send>> { x.downcast::<u8>() }
+fn d2(m: &Mutex<Vec<Box<dyn FnOnce() + Send>>>) { let f = m.lock().unwrap().pop(); if let Some(f) = f { f() } m.lock().unwrap().push(Box::new(|| ())); }
+fn d3(x: Option<Box<dyn T + Send>>) -> Option<Box<dyn T>> { x.map(|x| x as _) } fn d4<'a>(x: &'a mut (dyn T + Send + 'a)) -> &'a mut (dyn T + 'a) { x }
+fn d5(c: bool, x: Box<dyn S>) -> Box<dyn T + Send> { if c { x } else { struct Z; impl T for Z {} Box::new(Z) } } fn d6(x: Arc<dyn Any + Send + Sync>) -> Option<Arc<u8>> { x.downcast::<u8>().ok() }
+fn d7(x: Box<dyn U>) { x.t(); }
+fn main() {}
+//# silent4-pointer-casts-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait T { fn t(&self) -> i32 { 1 } } trait S: T + Send {} trait Q {} trait G<A> {} trait I { type O; }
+struct W<X: ?Sized> { a: u8, t: X } struct Wi<X: ?Sized>(u8, X);
+fn a1(x: *const dyn T) { let y = x as *const (dyn T + Send); } //~ E0804
+fn a2(x: *const u8) { let y = x as *const [u8]; } //~ E0607
+fn a3(x: *const u8) { let y = x as *const dyn T; } //~ E0277
+fn a5(x: *const dyn T) { let y = x as *const [u8]; } //~ E0606
+fn a6(x: *const dyn T) { let y = x as *const dyn Q; } //~ E0606
+fn a7(x: *const dyn G<u8>) { let y = x as *const dyn G<i8>; } //~ E0606
+fn a8(x: *const W<dyn T>) { let y = x as *const W<dyn T + Send>; } //~ E0804
+fn a9(x: *const dyn Send) { let y = x as *const dyn T; } //~ E0606
+fn b1(x: *const dyn I<O = u8>) { let y = x as *const dyn I<O = i8>; } //~ E0606
+fn b2(x: *mut dyn T) { let y = x as *mut W<dyn Q>; } //~ E0606
+fn b3(x: *mut u8) { let y = x as *mut str; } //~ E0607
+fn b4(x: usize) { let y = x as *const [u8]; } //~ E0606
+fn b5(x: *const [u8]) { let y = x as usize; } //~ E0606
+fn b6(x: *mut (dyn T + Sync)) { let y = x as *mut (dyn T + Send); } //~ E0804
+fn main() {}
+//# silent4-pointer-casts-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait T { fn t(&self) -> i32 { 1 } } trait S: T + Send {} trait Q {} trait G<A> {} trait U: T where Self: Send {}
+struct W<X: ?Sized> { a: u8, t: X } struct Wi<X: ?Sized>(u8, X);
+fn a1(x: *const (dyn T + Send)) { let y = x as *const dyn T; let z = x as *const u8; let w = x as *mut (dyn T + Send); let u = x as *const () as usize; }
+fn a2(x: *const [u8]) { let y = x as *const [u16]; let z = x as *const str; let w = x as *mut u8; let v = x as *const W<[i32]>; }
+fn a3(x: *const dyn T) { let y = x as *mut dyn T; let z = x as *const W<dyn T>; let w = x as *const Wi<dyn T>; }
+fn a4(x: *const dyn S) { let y = x as *const (dyn S + Send); let z = x as *const (dyn T + Send); let w = x as *const dyn Send; }
+fn a5<X>(x: *const X, y: *const [X]) { let z = x as *const u8; let w = y as *const X; let v = y as *const [u8]; }
+fn a6<X: ?Sized>(x: *const X) { let z = x as *const u8; let w = x as *mut X; let v = x as *const (); }
+fn a7(x: *const W<dyn T>) { let z = x as *const W<dyn T>; } fn a8(x: *const dyn G<u8>) { let y = x as *mut dyn G<u8>; }
+fn a9(x: Box<dyn U>) -> Box<dyn T + Send> { x }
+fn main() {}
+//# silent4-variadic-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+unsafe extern "C" { fn printf(f: *const i8, ...) -> i32; fn puts(p: *const i8) -> i32; }
+type V = unsafe extern "C" fn(*const i8, ...) -> i32;
+fn a1() { let p: unsafe extern "C" fn(*const i8) -> i32 = printf; } //~ E0308
+fn a2() { let p: V = puts; } //~ E0308
+fn a3(p: V) { let q: unsafe extern "C" fn(*const i8) -> i32 = p; } //~ E0308
+fn a4(p: V) { unsafe { p(); } } //~ E0060
+fn a5(p: V) { unsafe { p(1); } } //~ E0308
+fn a6(p: V) { p(std::ptr::null()); } //~ E0133
+fn a7(p: V) { unsafe { p(std::ptr::null(), 1.0f32); } } //~ E0617
+fn a8(p: V) { unsafe { p(std::ptr::null(), true); } } //~ E0617
+fn a9(p: V) { unsafe { p(std::ptr::null(), 1u8); } } //~ E0617
+fn b1() { let p: unsafe extern "C" fn(*const u8, ...) -> i32 = printf; } //~ E0308
+fn b2() { let p: extern "C" fn(*const i8, ...) -> i32 = printf; } //~ E0308
+fn b3() { let p: unsafe extern "C" fn(*const i8, i32, ...) -> i32 = printf; } //~ E0308
+fn b4(p: V) { unsafe { p(std::ptr::null(), puts); } } //~ E0617
+fn b5(p: V) -> impl Fn(*const i8) -> i32 { p } //~ E0277
+fn main() {}
+//# silent4-variadic-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+unsafe extern "C" { fn printf(f: *const i8, ...) -> i32; fn open(p: *const i8, f: i32, ...) -> i32; }
+type V = unsafe extern "C" fn(*const i8, ...) -> i32; fn never() -> ! { loop {} }
+fn a1(p: V) -> V { p }
+fn a2(p: V) { unsafe { p(std::ptr::null(), 1, 2.0f64); p(std::ptr::null()); } let q: V = p; let o: Option<V> = Some(p); a1(q); }
+struct Sv { v: V }
+fn a3(s: &Sv) -> i32 { unsafe { (s.v)(std::ptr::null()) + (s.v)(std::ptr::null(), 1u32, 2u64, "a".as_ptr()) } }
+fn a4(p: V) { let s = Sv { v: p }; let t = p as *const (); let u = p as usize; let z = Sv { v: printf }; }
+fn a5() { let r: unsafe extern "C" fn(*const i8, ...) -> i32 = printf; let s = printf as V; unsafe { r(c"%d".as_ptr() as *const i8, 5) }; }
+fn a6() { let r: unsafe extern "C" fn(*const i8, i32, ...) -> i32 = open; let v: [V; 2] = [printf, printf]; }
+fn a7(c: bool, p: V) { let r = if c { p } else { printf }; unsafe { r(std::ptr::null(), 1); } }
+static T: V = printf; const C: V = printf;
+fn a8(f: &V) { let g = *f; unsafe { g(std::ptr::null(), 'a' as u32); } }
+fn main() {}
+//# silent4-mentions-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct N(String); struct P { a: String, b: (u8, String) } enum E { A(String), B }
+fn sy<F: Fn()>(f: F) {} fn st<F: Fn() + 'static>(f: F) {} fn cp<F: Fn() + Copy>(f: F) {}
+fn a1(z: String) { let f = || { let _ = z; }; f(); f(); drop(z); }
+fn a2(z: String) { let f = move || { let _ = z; }; f(); f(); drop(z); }
+fn a3(z: &str) { sy(|| { let _ = z; }); }
+fn a4(z: P) { let f = || { let _ = z.a; }; let q = z.a; f(); }
+fn a5(z: P) { let f = || { let _ = z.b.1; let _ = &z.b.0; }; let q = z.a; f(); }
+fn a6(z: String) { st(|| { let _ = z; }); cp(move || { let _ = z; }); }
+fn a7(z: (String, u8)) { let f = || { let (_, n) = z; n }; let g = z.0; f(); }
+fn a8(z: P) { let f = || { let P { a: _, b: _ } = z; }; drop(z); f(); }
+fn a9(z: Option<String>) { let f = || { if let Some(_) = z { 1 } else { 2 } }; f(); drop(z); }
+fn b1(z: E) { let f = || match z { E::A(_) => 1, E::B => 2 }; f(); f(); }
+fn b2(z: E) { let f = || match z { _ => 1 }; f(); let y = z; f(); }
+fn b3(z: Box<String>) { let f = || { let _ = *z; }; f(); drop(z); }
+fn b4(z: &P) { let f = || { let _ = z.a; let _ = z.b; }; f(); f(); }
+fn b5(z: [String; 2]) { let f = || { let [_, _] = z; }; f(); drop(z); }
+fn b6(z: String) { let f = || { _ = z; }; f(); drop(z); }
+fn b7(z: String) { let f = || { let g = || { let _ = z; }; g(); }; f(); drop(z); }
+fn b8(z: String, w: String) { let f = || { let _ = z; w.len() }; drop(z); f(); }
+fn main() {}
+fn c1(z: String) { let f = || { let _: String = z; }; f(); drop(z); }
+fn c2(z: String, c: bool) { let f = || match z { _ if c => 1, _ => 2 }; drop(z); f(); }
+fn c3(z: String) { let mut n = 0; let mut f = || { let (_, _) = (n += 1, &z); let _ = z; }; f(); }
+fn c4(z: (String, String)) { let f = || { let (_, ref b) = z; b.len() }; let q = z.0; f(); }
+fn d1(z: String) { _ = z; drop(z); } fn d2(z: (u8, u8)) { let a; ((_, a)) = z; (_) = a; _ = z.0 + a; _ = String::new(); }
+//# silent4-lifetimes-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct X; struct Y; struct Z; struct A1; struct A2; struct A3;
+impl T1 for X { fn m1<'a: 'a>(x: &'a u8) -> &'a u8 { x } } //~ E0195
+impl T2 for X { fn m2<'a>(x: &'a u8) -> &'a u8 { x } } //~ E0195
+impl T3 for X { fn m3<'a, 'b>(x: &'a u8, y: &'b u8) {} } //~ E0195
+impl T4 for X { fn m4(x: &u8) {} } //~ E0195
+impl T5 for X { fn m5<'a>() {} }
+impl T6 for X { type O<'a> = &'a u8; type Q = u8; type R<'a, 'b> = &'a u8; } //~ E0195 E0195 E0195
+trait T1 { fn m1<'a>(x: &'a u8) -> &'a u8; }
+trait T2 { fn m2<'a: 'a>(x: &'a u8) -> &'a u8; }
+trait T3 { fn m3<'a: 'a>(x: &'a u8, y: &'a u8); }
+trait T4 { fn m4<'a: 'a>(x: &'a u8); }
+trait T5 { fn m5(); }
+trait T6 { type O; type Q<'a>; type R<'a>; }
+fn main() {}
+//# silent4-lifetimes-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct X;
+impl T1 for X { fn m1<'b>(x: &'b u8) -> &'b u8 { x } fn m2<'a, 'b>(x: &'a u8, y: &'b u8) -> &'a u8 { x } fn m3<'b: 'b>(x: &'b u8) {} fn m4<'a>(x: &'a u8, y: &'a u8) {} fn m5(x: &u8) {} fn m6<'x>(x: &'x u8) where 'x: 'x {} fn m7<'a>(x: &'a u8) {} type O<'b> = &'b u8; }
+trait T1 { fn m1<'a>(x: &'a u8) -> &'a u8; fn m2<'a>(x: &'a u8, y: &u8) -> &'a u8; fn m3<'a: 'a>(x: &'a u8); fn m4(x: &u8, y: &u8) where Self: Sized; fn m5<'a>(x: &'a u8); fn m6<'a: 'a>(x: &'a u8); fn m7(x: &u8); type O<'a>; }
+fn main() {}
+trait L1 { fn m<'a>(x: &'a i32) -> i32; fn n<'a, 'b>(x: &'a i32, y: &'b i32); fn o(x: &i32); fn q<'a>(x: &'a i32) -> &'a i32; } struct L;
+impl L1 for L { fn m<'a, 'b>(x: &'a i32) -> i32 { *x } fn n(x: &i32, y: &i32) {} fn o<'a, 'b, 'c>(x: &'a i32) {} fn q<'z>(x: &'z i32) -> &'z i32 { x } }
+//# silent4-operands-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn b1(n: u8) { let s = |f: &dyn Fn() -> _| if n < 2 { 1 } else { n + f() }; let r: i32 = s(&|| 3); } //~ E0308
+fn main() {}
+//# silent4-operands-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn fix<A, R>(f: &dyn Fn(&dyn Fn(A) -> R, A) -> R, a: A) -> R { f(&|b| fix(f, b), a) }
+fn su(x: u32) {} fn s8(x: u8) {}
+fn a1() { let r = fix(&|s, n: u32| if n < 2 { 1 } else { n * s(n - 1) }, 5); su(r); }
+fn a2(n: u32) { let s = |f: &dyn Fn() -> _| if n < 2 { 1 } else { n * f() }; s(&|| 3u32); }
+fn a3() { let r = fix(&|s, n: u8| if n < 2 { 1 } else { s(n - 1) * n }, 5); s8(r); }
+fn a4(n: u8) { let s = |f: &dyn Fn() -> _| if n < 2 { 1 } else { n + f() }; let r = s(&|| 3); s8(r); }
+fn a5(n: u8) { let s = |f: &dyn Fn() -> _| if n < 2 { 1 } else { f() + n }; let r = s(&|| 3); s8(r); }
+fn a6() { let r = fix(&|s, n: f64| if n < 2.0 { 1.0 } else { n * s(n - 1.0) }, 5.0); let q: f64 = r; }
+fn a7(n: u8) { let s = |f: &dyn Fn() -> _| match n { 0 => 0, 1 => 1, _ => n + f() }; s8(s(&|| 1)); }
+fn a8(n: u8) { let s = |f: &dyn Fn() -> _| { if n == 0 { return 1; } n + f() }; s8(s(&|| 1)); }
+fn main() {}
+fn b3(n: u32) { let g = |f: &dyn Fn() -> _| { let a = n * f(); let b: u32 = a + 1; f() }; su(g(&|| 2)); }
+fn b4(n: u32) { let mut x = Default::default(); let y = n + x; x = 3u32; su(y); let mut z = None; let w = n + z.unwrap(); z = Some(&3u32); su(w); }
+fn b5(s: String) { let mut x = Default::default(); let t = s + x; let u: &str = x; let v: String = t; }
+fn b6(n: i32) -> bool { let mut x = Default::default(); let b = n < x; let c = n == x; b && c }
+fn b7<T: std::ops::Add<T, Output = T> + std::ops::Add<u8, Output = u8> + Copy>(n: T) { let mut x = Default::default(); let y = n + x; let z: u8 = x; s8(y); }
+//# silent4-return-edge-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn never() -> ! { loop {} } struct S(String);
+fn a1(o: Option<S>) { let s = match o { Some(s) => s, None => never() }; drop(s); drop(s); } //~ E0382
+fn a2(o: Option<i32>) -> i32 { let x: i32; match o { Some(g) => x = g, None => {} } x / 3 } //~ E0381
+fn a3(s: S, c: bool) { if c { drop(s); } else { never() } drop(s); } //~ E0382
+fn a4(s: S, c: bool) -> i32 { (if c { drop(s); 1 } else { never() }) / (if c { drop(s); 1 } else { 2 }) } //~ E0382
+fn main() {}
+//# silent4-return-edge-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn never() -> ! { loop {} } struct S(String); fn mk() -> S { S(String::new()) }
+fn a1(o: Option<fn(i32) -> i32>) -> i32 { (match o { Some(g) => g(5), None => never() }) % 3 }
+fn a2(o: Option<i32>) -> i32 { (match o { Some(g) => g, None => never() }) / 3 }
+fn a3(o: Option<i32>) -> i32 { (match o { Some(g) => g, None => return 1 }) / 3 }
+fn a4(o: Option<i32>) -> i32 { (match o { Some(g) => g, None => panic!() }) % 3 }
+fn a5(o: Option<i32>) -> i32 { (match o { None => never(), Some(g) => g }) + 1 }
+fn a6(c: bool) -> i32 { (if c { 1 } else { never() }) / 2 }
+fn a7(o: Option<i32>, d: i32) -> i32 { 7 / (match o { Some(g) => g, None => never() }) + 8 % (if d > 1 { d } else { never() }) }
+fn a8(o: Option<i32>) -> i32 { loop { let x = (match o { Some(g) => g, None => break 1 }) / 3; let y = (match o { Some(g) => g, None => continue }) % 3; } }
+fn a9(o: Option<S>) -> usize { let s = match o { Some(s) => s, None => never() }; let n = s.0.len(); drop(s); n }
+fn b1(o: Option<i32>) -> i32 { -(match o { Some(g) => g, None => never() }) }
+fn b2(o: Option<usize>, v: &[u8]) -> u8 { v[match o { Some(g) => g, None => never() }] }
+fn b3(o: Option<u32>) -> i32 { 1 << (match o { Some(g) => g, None => never() }) }
+unsafe extern "C" { fn abort() -> !; } fn null_call() -> ! { unsafe { abort() } }
+fn b4(o: Option<unsafe extern "C" fn(i32) -> i32>) -> i32 { (match o { Some(g) => unsafe { g(5) }, None => null_call() }) % 3 }
+fn b5(o: Option<i32>) -> i32 { let x; match o { Some(g) => x = g, None => never() } x / 3 }
+fn main() {}
+//# silent4-uninhabited-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+enum V {} struct W(V); struct T { a: u8, v: V } enum E { A(V), B(V, u8) } struct G<X>(X);
+mod m { pub enum V {} pub struct P(V); pub struct Q(pub V); pub fn p() -> P { loop {} } pub fn q() -> Q { loop {} } }
+fn w() -> W { loop {} } fn t() -> T { loop {} } fn e() -> E { loop {} } fn tu() -> (u8, V) { loop {} } fn ar() -> [V; 2] { loop {} }
+fn a0() -> [V; 0] { [] } fn r() -> Result<V, V> { loop {} } fn g() -> G<V> { loop {} } fn rf() -> &'static V { loop {} } fn o() -> Option<V> { None }
+fn b1(c: bool) -> i32 { let x: i32; if c { x = 1 } else { w(); } x }
+fn b2(c: bool) -> i32 { let x: i32; if c { x = 1 } else { t(); } x }
+fn b3(c: bool) -> i32 { let x: i32; if c { x = 1 } else { e(); } x }
+fn b4(c: bool) -> i32 { let x: i32; if c { x = 1 } else { tu(); } x }
+fn b5(c: bool) -> i32 { let x: i32; if c { x = 1 } else { ar(); } x }
+fn b6(c: bool) -> i32 { let x: i32; if c { x = 1 } else { a0(); } x } //~ E0381
+fn b7(c: bool) -> i32 { let x: i32; if c { x = 1 } else { r(); } x }
+fn b8(c: bool) -> i32 { let x: i32; if c { x = 1 } else { g(); } x }
+fn b9(c: bool) -> i32 { let x: i32; if c { x = 1 } else { rf(); } x } //~ E0381
+fn c1(c: bool) -> i32 { let x: i32; if c { x = 1 } else { o(); } x } //~ E0381
+fn c2(c: bool) -> i32 { let x: i32; if c { x = 1 } else { m::p(); } x } //~ E0381
+fn c3(c: bool) -> i32 { let x: i32; if c { x = 1 } else { m::q(); } x }
+fn d1(s: String, c: bool) { if c { drop(s); w(); } drop(s) }
+fn d2(s: String, c: bool) { if c { drop(s); m::p(); } drop(s) } //~ E0382
+fn d3(s: String, c: bool) { if c { drop(s); a0(); } drop(s) } //~ E0382
+fn d4(s: String, c: bool) { if c { drop(s); r(); } drop(s) }
+fn main() {}
+//# silent4-empty-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+mod m { pub enum V {} pub struct P(V); pub struct Q(pub V); pub enum E { A(V) } pub fn in_p(p: P) -> u8 { match p {} } }
+enum Z {}
+fn a1(p: m::P) -> u8 { match p {} } //~ E0004
+fn a2(p: m::Q) -> u8 { match p {} }
+fn a3(p: m::E) -> u8 { match p {} }
+fn a4(p: Result<u8, m::P>) -> u8 { let Ok(x) = p; x } //~ E0005
+fn a5(p: Result<u8, m::Q>) -> u8 { let Ok(x) = p; x }
+fn a6(p: Result<u8, [Z; 2]>) -> u8 { let Ok(x) = p; x }
+fn a7(p: Result<u8, [Z; 0]>) -> u8 { let Ok(x) = p; x } //~ E0005
+fn a8(p: Result<u8, Box<Z>>) -> u8 { let Ok(x) = p; x } //~ E0005
+fn a9(p: Result<u8, &Z>) -> u8 { let Ok(x) = p; x } //~ E0005
+fn main() {}
+//# silent4-returns-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn a() -> i32 { 1 } fn b() -> i32 { 2 } unsafe fn u() -> i32 { 3 } fn i2(x: i32) -> i32 { x }
+fn a1() { let d = |x: bool| { if x { return a; } return b; }; d(true); } //~ E0308
+fn a2() { let d = |x: bool| { if x { return a; } b }; d(true); } //~ E0308
+fn a3() { let d = |x: bool| { if x { return a as fn() -> i32; } return b; }; d(true); }
+fn a4() { let d = |x: bool| -> fn() -> i32 { if x { return a; } return b; }; d(true); }
+fn a5() { let d = |x: bool| if x { a } else { b }; d(true); }
+fn a6() { let d = |x: bool| { if x { return a; } return u; }; d(true); } //~ E0308
+fn a7() { let d = |x: bool| { if x { return a; } return i2; }; d(true); } //~ E0308
+fn a8() { let d = |x: bool| { if x { return a; } a }; d(true); }
+fn a9() { let d = |x: bool| { if x { return |y: i32| y; } |y: i32| y + 1 }; d(true); } //~ E0308
+fn b1() { let d = |x: bool| { if x { return |y: i32| y; } return |y: i32| y + 1; }; d(true); } //~ E0308
+fn b2(x: bool) { let d = loop { if x { break a; } break b; }; d(); } //~ E0308
+fn b3(x: bool) { let d = 'l: { if x { break 'l a; } b }; d(); } //~ E0308
+fn b4() { let d = |x: bool| { if x { return &[1, 2][..]; } return &[1]; }; d(true); }
+fn b5() { let d = |x: bool| { if x { return &[1, 2]; } return &[1]; }; d(true); } //~ E0308
+fn b6() { let d = |x: bool| { if x { return a; } return b as fn() -> i32; }; d(true); } //~ E0308
+fn b7() { let d = |x: bool| { if x { return None; } return Some(a); }; d(true); }
+fn b8() { let d = |x: bool| { if x { return Some(b); } return Some(a); }; d(true); } //~ E0308
+fn b9() { let d = |x: bool| match x { true => return a, false => b }; d(true); } //~ E0308
+fn main() {}

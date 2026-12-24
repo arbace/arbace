@@ -4160,3 +4160,35 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Alternative:** g++'s low bit; not taken, the standard says otherwise and our own constants did. Built as recommended, not ruled.
 - **Read by a99929d97b3e0e0e0:** seven programs and about 45 lines through the checker beside both compilers: at run time every value is clang++'s; yes. **Left for cpp-enum-bool-2, silent, main's too:** a constant that is a template argument, an array bound or an enumerator's value is not converted; `enum A : bool { h = 1.0 }` is taken.
 - **Rows:** test/cpp/selftest/enum-bool/ (three files, a control among them), silent/enum-bool.
+
+## 2026-12-24 14:32 UTC: arm64's encoder at its edges, held to llvm-mc's words (arm64-encode-1224)
+
+- **What:** test/asm/encode-edges-arm64.ae, 9,750 rows: the forms the native emitter writes (153 shapes by its images' census) at the ends of their ranges: all 5,334 and 1,302 logical immediates and 524 that have none, all 256 floating-point ones, shifts, bitfields, loads and stores scaled, unscaled and in pairs, branches at their reach. 8,472 have a word, the rest a refusal; none is against the architecture, and a64i's own lowering gives the same 8,472 words. `bin/repr-asm --arch arm64 encode-edges` (6 s) is the last command of asm-arm64-essential.
+- **llvm-mc 23.1.5 over every line,** alone, by the pack's judge.sh: 0 words differ in 9,750. `fcmp d0, #0`, the zero the emitter writes, LLVM refuses (it wants `#0.0`): the two lines have the verdict `either` and the judge names them.
+- **A silent wrong word, in the asm crop's text alone** (the emitter writes no such immediate): the reader kept no spelling, so `fmov d0, #0x10`, LLVM's encoded imm8 (4.0), got 16.0's word, and `#010`, LLVM's 10.0, got 8.0's. gnu.ae marks an FP operand's `#0x..` as `(hex N WIDTH)` and another spelling as its float; the printer writes them back as written; past 255 or negated is refused by name. 54 rows failed before; the control is the reader without the marking.
+- **Alternative:** every integer refused as an FP immediate (the first commit): loud, but `fmov d3, #3` is right code.
+- **Built as recommended, not ruled:** the `either` rows. **Read by the coordinator** at both commits, the judge's last line added at the landing. **Left, each an acceptance or a refusal:** `#0x10+1` is taken by its value, where LLVM reads one token.
+
+## 2026-12-24 14:36 UTC: Rust's front end refuses what rustc refuses, fourth round (rust-silent-4-1224)
+
+- **Refused now, with rustc's codes:** an object given an auto trait it has not (E0308); casts between raw pointers to unsized types whose metadata differ (E0606, E0607, E0804); other lifetime parameters than the trait's (E0195). **Right now, wrong before:** an object has the auto traits its supertraits give; a function pointer with `...` keeps it in its type and its call; `let _ = z` in a closure captures nothing; an operator whose right side is not known yet waits; the borrow check reads a body after the return edges of calls that give `!` are gone (`(match o { Some(g) => g(5), None => never() }) % 3` was E0382); one answer to whether a type has a value.
+- **Rows:** 100 wrong programs refused and 7 files of right ones taken (test/rust/front/dup/silent.rs); probes b187 to b191x, t46 to t49. t49's planted fault rf-operand-open had been caught by no control; it is now.
+- **Read by abe5 at c614902362:** yes. Since then three probes rewritten and main merged, no rule changed.
+- **Checked:** dup-check 879 of 879, std-rows 836 of 836 bodies with 56 of 56 planted faults (before the merge); on the merged tree 11 probes and the compile check. **Not run:** the whole types group after its two rewritten probes; core-kernel's c2r controls as a whole (the final proofs').
+- **Left:** `n * f()` of a u8 where f's result proves to be a u32 later is E0308 here, E0277 in rustc. Alternatives and limits: doc/rust/FRONTEND-SURVEY.md, rust-silent-4-1224.
+- **Built as recommended, not ruled by the user.**
+
+## 2026-12-24 14:40 UTC: amd64's encoder at its edges, held to llvm-mc's bytes; asm-amd64-essential's copy in steps.edn (amd64-encode-edges-1224)
+
+- **What:** test/asm/encode-edges-amd64.ae, 3,588 rows: the forms the native emitter writes at the ends of their fields (every base, index and scale, disp8 and disp32, imm8 and imm32, the byte registers with and without REX, shifts, SSE and AVX with memory, the locked widths, lea, the short forms of rax). 3,296 encoded, 292 refused by name, none against the architecture; x86i decodes 3,295 of the 3,296 as the matcher says (the one is an absolute address of 0x80000000, which its disp32 sign-extends). `bin/repr-asm encode-edges` now serves amd64 and arm64.
+- **llvm-mc 23.1.5** (the main host, the pack's judge.sh): 3,588 lines, 3,588 the same.
+- **Found:** a value wider than its field is cut by llvm-mc and by our matcher alike (100 rows named `either`). The emitter writes none, and the loader's check would refuse one in an image, but an executable has no such check: emit-imm-guard-1224 makes it a refusal in the emitter.
+- **The gate's table:** steps.edn's copy of asm-amd64-essential lacked `bin/repr-asm limits` since sizes-1224, so that check ran in no step; the copy is the fragment's again. The same comparison over the 195 fragment steps found cpp-essential's copy behind too (gate-copies-1224 cures it and holds the copies equal).
+- **Read by the coordinator.** `encode-edges` is the last command of asm-amd64-essential (18 s, 1.7 GiB on the arm64 VM). **Not run:** that step's whole chain (the final proofs').
+
+## 2026-12-24 14:40 UTC: The gate's table and the crops' fragments hold the same steps (gate-copies-1224)
+
+- **Found** while reading amd64-encode-edges-1224: test/gate/steps.edn, which the gate runs, keeps copies of the steps of test/gate/crops/*.edn, and two had fallen behind. cpp-essential's lacked `bin/cppi codegen-gen --only-list` of the essential list and the self-test, so C++'s own code generator had no essential check in the gate since the fragment gained it; asm-amd64-essential's lacked `bin/repr-asm limits` (cured by its own branch). asm-arm64-decode's fragment lacked the table's :start-after.
+- **Cured,** and test/gate/crops-test.bash now holds every step of a fragment equal to the table's, by data, with a control (one command changed). Eight steps stand in fragments alone, listed there with their reasons: C++'s and OCaml's compiled checks were never put in, LLVM's round trip waits for a verb, Python's three waited for records now in the tree. Putting them in is the user's to decide.
+- The fragments' input groups (:cpp, :rust, :pyi) had fallen behind the table's too: aligned and held.
+- **Checked:** bin/gate --plan, audited-test 19 of 19, crops-test. **Not run:** cpp-essential itself (about 30 s more on the arm64 VM; amd64 not measured).
