@@ -164,6 +164,40 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
            ok)
          (finally (.delete f)))))
 
+;; rust-cfg-1224: every attribute a stage of the front reads, by hand from lower, expand, resolve, items, typeck, build and mono
+(def ^:private attributes
+  ["inline" "inline(never)" "inline(always)" "unsafe(no_mangle)" "unsafe(export_name = \"x\")" "unsafe(link_section = \".x\")" "link_name = \"x\""
+   "repr(C)" "repr(align(16))" "repr(align(0x10), C)" "repr(packed)" "repr(packed(2))" "repr(C, u8)" "repr(i64)" "repr(transparent)" "repr(simd)"
+   "doc = \"x\\ty\"" "doc(hidden)" "derive(Clone)" "derive(Clone, Copy, core::fmt::Debug)" "must_use" "must_use = \"x\"" "track_caller" "cold"
+   "coverage(off)" "target_feature(enable = \"avx2,sse3\")" "allow(unused, dead_code)" "deny(unsafe_op_in_unsafe_fn)" "expect(unused, reason = \"x\")"
+   "macro_export" "macro_export(local_inner_macros)" "macro_use" "macro_use(a, b)" "non_exhaustive" "path = \"x.rs\"" "automatically_derived"
+   "global_allocator" "panic_handler" "lang = \"phantom_data\"" "thread_local" "rustfmt::skip" "diagnostic::on_unimplemented(message = \"x\", label = \"y\")"
+   "deprecated(since = \"1\", note = \"x\")" "link(name = \"x\", kind = \"static\")" "coroutine" "naked" "optimize(size)" "prelude_import"
+   "rustc_inherit_overflow_checks" "rustc_force_inline = \"x\"" "rustc_deprecated_safe_2024(audit_that = \"x\")" "rustc_builtin_macro(x, attributes(y))"])
+
+(defn- attrs-told?
+  "The control of the attributes that a cfg_attr gives: each of `attributes` before an item, written plainly and within a cfg_attr, and a
+  second one beside it, is the same form, apart from its places and the trace; with the fault rf-attr-args (its list left out) many differ"
+  [macros]
+  (let [f (java.io.File/createTempFile "attrs" ".rs")
+        bare (fn bare [x] (cond (and (seq? x) (keyword? (second x))) (apply list (first x) (mapcat (fn [[k v]] (when-not (#{:span :dspan :eq_span :open :close :id} k) [k (bare v)])) (partition 2 (rest x))))
+                                (seq? x) (case (first x) span 'span id (apply list (take 3 x)) (apply list (map bare x)))
+                                (vector? x) (if (and (seq x) (every? number? x)) 'span (vec (remove #(and (seq? %) (= 'Attribute (first %)) (= 'Synthetic (first (second (rest %))))) (map bare x))))
+                                :else x))
+        read (fn [fault attr] (spit f (str "#![no_core]\n" attr " struct X(u8);\n"))
+               (binding [expand/*fault* fault] (try (bare (expand/expand-file (str f) 2024 macros)) (catch Throwable e (str e)))))
+        differ (fn [fault] (vec (for [a attributes :when (or (not= (read nil (str "#[" a "]")) (read fault (str "#[cfg_attr(all(), " a ")]")))
+                                                             (not= (read nil (str "#[" a "] #[cold]")) (read fault (str "#[cfg_attr(unix, cfg_attr(not(windows), " a ", cold))]"))))] a)))]
+    (try (let [got (differ nil) stopped (filterv #(string? (read nil (str "#[" % "]"))) attributes) ctl (count (differ "rf-attr-args"))
+               ;; (a crate cut out whole keeps the prelude's items alone; rustc then asks for `main`, E0601, which the front does not)
+               names (fn [attr] (let [x (read nil (str attr "\nstruct Y;"))] (count (re-seq #"\(id \"?[XY]\"? " (pr-str x)))))
+               out (map names ["#![cfg(unix)]" "#![cfg(windows)]" "#![cfg_attr(unix, cfg(windows))]"])
+               ok (and (empty? got) (empty? stopped) (< 20 ctl) (= [2 0 0] out))]
+           (println (str "   " (if ok "ok  " "FAIL") " " (count attributes) " attributes given by a cfg_attr as written plainly" (when (seq got) (str ", but for " (pr-str got)))
+                         (when (seq stopped) (str "; not read: " (pr-str stopped))) "; with their lists left out " ctl " differ; a crate's items by its #![cfg] " (pr-str out)))
+           ok)
+         (finally (.delete f)))))
+
 (defn -main [std-file & args]
  (binding [build-check/*std-tables* (atom {})]
   (let [pin (pin-told? std-file)
@@ -172,6 +206,7 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
         iface {:std (collect/load-std std-file) :si (collect/load-std-iface (str (.getParent (java.io.File. ^String std-file)) "/std-iface.edn")) :generics (lower/load-std-generics std-file)}
         formats (formats-told? macros names (:generics iface))
         numbers (names-told? std-file)
+        attrs (attrs-told? macros)
         base (fn [f] (.getName (java.io.File. ^String f)))
         rs (doall (for [f files]
                     (let [r (try (cond (re-find #"(?m)^// rf: bodies$" (slurp f)) (body-errors f std-file)
@@ -194,4 +229,4 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
     (when out
       (spit out (str/join "" (for [[f _ got] rs d got] (str (base f) " " (str/join ":" (:at d)) " " (:code d) " " (:words d) "\n")))))
     (println (str "dup-check: " (count (filter second rs)) " of " (count rs) " files as annotated"))
-    (System/exit (if (and pin formats numbers (every? second rs)) 0 1)))))
+    (System/exit (if (and pin formats numbers attrs (every? second rs)) 0 1)))))

@@ -9692,7 +9692,7 @@ stub that build-run makes of its declaration (t50).
 
 **The judge of right programs** is std's own sources through `items/errors`, module by module, with the whole interface for what a module does
 not see. Judged on 2026-12-24: alloc's 84 modules (6119 definitions; only its string module again after the cures), std's 230 with hashbrown and unwind
-(10131 definitions). NOT judged as of that date: core's own sources, and libc. Of the new rules one was wrong there (`Pointee`), and is cured. What stays is no rule of this round: features not
+(10131 definitions). core's own sources were judged later that day, in the state of rust-lifetime-names-1224 (cde6b58b78), as told below. NOT judged: libc. Of the new rules one was wrong there (`Pointee`), and is cured. What stays is no rule of this round: features not
 switched on, impls and private items that only std itself may write or name, and libc's names, which the run left out for their time (a type
 that names one is asked nothing). A dev run; no check runs it. The 456 modules of rust-run-takes-1224's right programs (many of them the
 same in several files): none refused by a rule of this round. Five stop by name for older reasons and are not judged: async (three), `f32::INFINITY`
@@ -9742,19 +9742,60 @@ Three tables answered `cfg`: a program's (expand_derive.ae), the crates' of core
 said no to `target_feature = "sse2"`, where rustc says yes, and to every key it did not have. There is one now, arbace.rust.front.cfg: each cfg and
 the set of its values, under the settings of the crate (a stable or a nightly compiler's, panic, debug assertions, overflow checks).
 
-- A program is expanded under the stable compiler's cfgs, or a nightly's once it has a `#![feature(..)]`. DECISION (not ruled): with
-  RUSTC_BOOTSTRAP=1 rustc also gives a program without a feature the nightly's `target_feature = "x87"` and the bare `target_has_atomic`; the
-  front answers as the stable compiler.
+- A program is expanded under the stable compiler's cfgs, or a nightly's once it has a feature, by `#![feature(..)]` or a `#![cfg_attr(..)]` that
+  holds. DECISION (not ruled): with RUSTC_BOOTSTRAP=1 rustc also gives a program without a feature the nightly's `target_feature = "x87"` and the
+  bare `target_has_atomic`; the front answers as the stable compiler.
 - A no_std program without a personality of its own is built with -C panic=abort, so its `cfg(panic = "abort")` holds; it answered "unwind".
+  `cfg(overflow_checks)` holds where the program is built with the checks (`// rf: overflow-checks`, build-check's setting), as `run` builds it.
 - A cfg behind a feature (rustc's GATED_CFGS: `ub_checks`, `overflow_checks`, `target_has_atomic_load_store` and others) is E0658 in a program
-  without that feature. It was taken, and answered no. Expansion stops at the first of them, so one is told a run.
-- `cfg(version(..))` and `cfg(target(..))` are refused by name, no longer answered no; no source of the library writes them.
+  without that feature, in the program's own macros too, at the place where it is written; a macro of the library's may ask them all.
+- `#![cfg(..)]` on the crate is asked: one that does not hold leaves the crate empty.
 - core's crates are built with debug assertions and without overflow checks, as before. The library that a program is linked with has neither:
   mono reads its attributes so (`#[cfg_attr(debug_assertions, track_caller)]` is not in force there).
 
+**An attribute given by a cfg_attr lost its arguments**, but for derive's and inline's, in silence: `cfg_attr(all(), repr(align(16)))` had the size 1.
+Such an attribute is read by the parser of a plain one now, `#[..]` before an item, and a cfg or a cfg_attr among them is processed in turn. The
+control, in each dup-check: 52 attributes, all that a stage of the front reads, written plainly and within a cfg_attr (and one within
+another), give the same form; with the fault rf-attr-args 30 differ.
+
+The predicate has one reader for attributes, `cfg!`, cfg_if! and cfg_select!. A malformed one has rustc's code: E0805 (not one predicate), E0539
+(no list, a value that is no string), E0565 (a literal or a path for a name), or none; it was taken. A string's escapes are read.
+`cfg(version(..))` and `cfg(target(..))` are E0658, and with their feature refused by name; no source of the library writes them. An attribute
+on an expression that can't be left out is E0658 without stmt_expr_attributes, and an error if its cfg does not hold. Expansion stops at the first of
+these errors, so one is told a run.
+
+Left: an attribute that does not exist is taken, plain or by cfg_attr; an attribute on the expression a macro gives as a whole is not looked at; a
+binary crate without `main` is no E0601; a call of a `#[target_feature]` function outside `unsafe` is taken (unsafety.ae's list).
+
+A pattern type (`pattern_type!(u32 is 1..)`) is Copy and Clone as its base is; it was refused with E0204 (21 times in core's own modules; fault
+rf-pat-copy, not in a row yet).
+
+**core's own sources under the items' checks** (2026-12-24, the tree of rust-lifetime-names-1224 at cde6b58b78 with resolution's lifetime checks not left
+out for a library): 275 modules, 33,800 definitions, 167,315 lines. core::num was judged cut to four integer types. Each module is judged alone and
+sees the rest of core as another crate, which most refusals come from. 95 modules have no refusal at all. No lifetime check refuses anything (E0261,
+E0262, E0637, E0726, E0106, E0496; a control with four errors planted tells them), nor in alloc's 83 modules judged. rustc takes all of core, so each
+refusal is this run's or a fault of the front:
+
+| code | times | cause |
+| --- | --- | --- |
+| E0658 | 2020 | core's crate features, which a module's run is not given |
+| E0117, E0210, E0116, E0390 | 909 | the coherence rules: a type or trait of another module counts as another crate's |
+| E0603 | 92 | private items of the parent module |
+| E0046 | 24 | an impl that specializes another leaves its items out: asks core's feature |
+| E0204 | 21 | a pattern type was not Copy: a fault of the front, cured here |
+| E0277 | 7 | `Self: Iterator` within the trait's own module (6), `?Sized` of a feature (1) |
+| E0107 | 4 | `ChangeOutputType`, an alias private to core, is not in the interface |
+| E0405 | 2 | `Thin`, a trait alias: asks a feature |
+| E0206, E0392 | 2 | `Copy` for an array, and PhantomData's parameter: core's own privileges |
+
+std's 250 modules, with hashbrown and unwind, in the same tree: no lifetime check refuses anything. 246 E0220, 147 E0425 and 2 E0576 name libc's items, which the run
+leaves out; E0107 (18) and E0603 (25) private items; E0658 (907) features; E0117, E0116, E0390 (80) coherence as above. The one E0204 was a fault of the
+front, and any program had it: `#[derive(Clone, Copy)] struct G(__m128i);` was refused, for the interface tells nothing of core::arch's types. A clause
+about a library's type that the interface does not tell of may hold now (fault rf-untold-type). A call of their functions still stops by name.
+
 The check, `bin/rust-front cfg-check` (seconds, in essential): the table against rustc's own `--print cfg` under seven settings
 (test/rust/front/cfg-rustc-1.99.1.txt), either way, with three controls; `--rustc` prints the record again and compares. The one difference on
-purpose, `target_vendor`, stands in doc/rust/SPEC.md. The programs of test/rust/front/dup/cfg.rs are judged by rustc.
+purpose, `target_vendor`, stands in doc/rust/SPEC.md. The 46 programs of test/rust/front/dup/cfg.rs are judged by rustc.
 
 ### As built: the numbers of definitions (rust-numbering-1224)
 
