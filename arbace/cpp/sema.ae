@@ -11229,7 +11229,11 @@
                                 (cond k (and (not (and (= :default kind) (:init fl)))
                                              (or (sub-bad? k) (and (:union c) (not (and (= :default kind) (some :init fields))) (variant-bad? k))
                                                  ;; (cpp-implicit-copies-1224: a const member of a class with no const operator=)
-                                                 (and (:c e) (#{:assign :massign} kind) (not-any? :cq (copies k false)))))
+                                                 (and (:c e) (#{:assign :massign} kind) (not-any? :cq (copies k false)))
+                                                 ;; (and a const member no constructor of its class moves or copies: `const MO m` of a class with
+                                                 ;; `MO(MO &&)` alone)
+                                                 (and (:c e) (= :move kind) (empty? (:ctor-tmpls (abi/cls k))) (seq (concat (copies k true) (moves k true)))
+                                                      (every? #(or (gone? %) (not (:c (:to (first (:ps (:ty %))))))) (concat (copies k true) (moves k true))))))
                                       (abi/ref? t) (or (#{:assign :massign} kind) (and (= :default kind) (not (:init fl))) (and (= :copy kind) (= :rref (:k t))))
                                       (:c e) (or (#{:assign :massign} kind) (and (= :default kind) (not (:init fl)) (not (:union c))))
                                       :else false)))
@@ -16080,6 +16084,33 @@
                  (unrelated? (:to (abi/unq (:ty r))) (:to (abi/unq (:ty (:e r))))))
       :reinterpret-lv (unrelated? (:ty r) (abi/non-ref (:ty (:e r))))
       false)))
+
+(defn- similar-types?
+  "[conv.qual]/2: the types `a` and `b` the same but for the cv-qualifiers at every level of pointers and arrays."
+  [a b]
+  (let [a (abi/unq a) b (abi/unq b)]
+    (cond (and (abi/ptr? a) (abi/ptr? b)) (recur (:to a) (:to b))
+          (and (abi/arr? a) (abi/arr? b)) (recur (:of a) (:of b))
+          :else (or (= a b) (and (abi/mptr? a) (abi/mptr? b))))))
+
+(defn- cast-ref-operand
+  "cpp-implicit-copies-1224: what a static_cast or a C-style cast of `e` to the reference type `t` binds, when that is not the object of `e`:
+  T(e) binds as the declaration `T r(e);` does ([expr.static.cast]/4; a C-style cast takes it before reinterpret_cast, [expr.cast]/4), so
+  to a const lvalue or an rvalue reference to another scalar type, or to a class that converts, a temporary of the converted value (or what
+  the conversion function returns): `(const unsigned &)i` of an int i had been i itself. nil: a reference to the same or a related type, a
+  non-const lvalue reference and a conversion no declaration makes, reinterpret_cast's."
+  [ctx t e]
+  (when (and (map? t) (abi/ref? t) (map? e) (map? (:ty e)) (not= :fnset (:op e)) (not (abi/fn? (abi/unq (:ty e)))))
+    (let [pt (:to t) pu (abi/unq pt) at (abi/unq (:ty e)) tc (class-id pt) ac (class-id (:ty e))]
+      (when (and (or (= :rref (:k t)) (and (:c pt) (not (:v pt))))
+                 (or (abi/scalar? pu) tc) (or (abi/scalar? at) (abi/arr? at) ac)
+                 (if (and tc ac) (not (or (= tc ac) (abi/derived-from? tc ac) (abi/derived-from? ac tc)))
+                     (or (not (similar-types? pt (:ty e))) (and (not (checking?)) (lv? e) (cx-bitfield-lv? e)))))
+        (when-let [b (try (when (ics e t) (init-for t e ctx :copy)) (catch arbace.lang.ExceptionInfo _ nil))]
+          (case (:i b)
+            :bind-temp (when-not (:to b) {:op :temp :init (:init b) :ty (:ty b) :cat :xv})
+            :bind (:e b)
+            nil))))))
 
 (defn- cast-expr [ctx t e explicit]
   (cond
@@ -21143,6 +21174,7 @@
                                 (and (#{"CStyleCastExpr" "CXXReinterpretCastExpr"} (:kind n)) (not (and tc ac (abi/derived-from? ac tc)))) a
                                 :else (let [b (packed-bind t a ctx)] {:op :temp :init (:init b) :ty (:ty b) :cat :xv})))
                         a)
+                    a (if (#{"CXXStaticCastExpr" "CStyleCastExpr" "CXXFunctionalCastExpr"} (:kind n)) (or (cast-ref-operand ctx t a) a) a)
                     ;; (cpp-read-tail3: a cast of a class object to an enumeration, cx-class-to-enum!)
                     _ (when (and (checking?) (#{"CXXFunctionalCastExpr" "CStyleCastExpr" "CXXStaticCastExpr"} (:kind n)) (map? (:ty a))
                                  (not (abi/ref? t)) (abi/enum? (abi/unq t)))
