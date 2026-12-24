@@ -9500,7 +9500,8 @@ process's record by CR6-P25 (a)'s design, and holds no definition.
 its counters' numbers. Four causes, each with its control (above; and `units managed sample` lowers `cr6.again` three times in one process and three
 times in a second one, the texts held to the first process's by their hash):
 - a fn's closed-over locals were lowered in the order of c2j's map of them, whose hash is that of a local's name and place, a macro's local's name
-  holding gensym's number: `+`'s operands' operations could stand in another order. Now in the order their values were made (`made-in-order`).
+  holding gensym's number: `+`'s operands' operations could stand in another order. Now in the order their values were made (`made-in-order`),
+  which c2j's text does not follow: the emitter's judge takes the order of such reads away (§33.3, N9).
 - the counters' recognizer missed the names core's own macros give (`for`'s `iter__N`, `condp`'s `pred__N`, `case`'s ...), before the compiler's number,
   and a `#()`'s parameters (`p1__N#`) in a constant's text.
 - a unit's counters were kept as their least and each one's distance from it. The distances move too: what a process loads between two forms, or the text of a
@@ -26585,7 +26586,7 @@ region is emitted, both among the classes a build of the loaded namespaces compi
 interfaces, a call of whose methods c2j guards: SA142); both codes, with every class they make, are brought to one normal form and
 compared. The normal form is what the code does in order: each step with an effect (a call, a var's or a mutable field's read, a cast, a throw, a branch, a loop, a new
 object), its operands terms over the steps before it. A fn's or reify's class is read where the object is made; a deftype's member
-by member. It takes away eight things and nothing else:
+by member. It takes away nine things and nothing else:
 
 - **N1 names**: of locals, temporaries, captured fields, and a captured field's place in the constructor: the constructor is read, each
   field the value it sets it to;
@@ -26595,7 +26596,11 @@ by member. It takes away eight things and nothing else:
 - **N5 one operation, two spellings**: a literal's box and the constant; an intrinsic's method and its `num` operation; a widening
   Java makes itself that changes no value, an int's to long, a float's to double; a cast that cannot fail; a boolean and its box;
 - **N6** a `try`'s catches inside its `finally`; **N7** a loop nothing turns is a `let`;
-- **N8** a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read.
+- **N8** a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read;
+- **N9** the order of reads that have no effect between them (det-order-1224): a captured value's read of its cell, and, in a deftype's method, a final
+  field's of `this`. c2j reads a new fn's captured values in its map's order, the lowering in the order they were made (§16.14). Such a read is
+  a term, not a step: a cell's carries its place among the steps, so one moved past the cell's clearing, or past any other step, still differs
+  (control `cell-read-late`); a final field has one value, and another's read for it differs (`field-of-another`).
 
 **Primitive types** (since the review of clj-run-1222). A value has the type of the local, parameter, field or conversion it was kept as.
 The int an `(long i)` widens is the same value, and the core writes that `long` where c2j leaves it to Java (138 forms of the census, the review counted), so
@@ -26610,7 +26615,7 @@ types says otherwise; one c2j tells the emitter must tell.
 A mutable local's read is a step, and so is a new array that more than one place uses, a loop or a closure. Code the normal form
 cannot read (a name bound nowhere) is a difference.
 
-What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N8 take away wrongly. The controls test
+What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N9 take away wrongly. The controls test
 the second in part. By name:
 
 - an Integer, Short, Byte or Float **inside** a constant (`[#=(int 1)]`): the unit's text gives it back as a Long or a Double, so the judge
