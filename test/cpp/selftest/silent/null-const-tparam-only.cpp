@@ -1,6 +1,6 @@
-// cpp-null-const-1224: a template parameter's zero of an integer type converts to a pointer where nothing better is viable, as
-// g++ 15.2 converts it (clang++ 23 refuses each): an initialization, a return, an assignment, a call of g(int *) alone, a
-// mem-initializer, a default member initializer, a default argument; beside f(...) the ellipsis wins (the last, 2)
+// cpp-null-const-1224: a template parameter's zero of an integer type converts to a pointer where nothing better is viable: an
+// initialization, a return, an assignment, a call of g(int *) alone, a mem-initializer, a default member initializer, a default
+// argument; beside f(...) the ellipsis wins (the last, 2). The output is g++ 15.2's; clang++ 23 refuses the seven (the queue's c25d89857b)
 #include <cstdio>
 int g(int *p) { return p ? 1 : 0; }
 int f(int *) { return 1; }
