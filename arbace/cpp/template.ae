@@ -7534,7 +7534,7 @@
                        (when (= :placeholder (:codegen/refused (ex-data e))) (h e pattern)))))))
           (upd-var! vid assoc :tinst {:tid (:id t) :args args :name (:name t)} :linkonce true :defined false :pending-def true
                     :internal (boolean (:internal ps)) :internal-l false)
-          (when undef (upd-var! vid #(-> % (assoc :extern true) (dissoc :pending-def))))
+          (when undef (upd-var! vid #(-> % (assoc :extern true :other-unit true) (dissoc :pending-def))))
           (upd-tmpl! (:id t) assoc-in [:insts args] vid)
           ;; (cpp-sema-inst (5), the checker: [dcl.spec.auto.general]/11 with [temp.inst]/7, a variable template's specialization
           ;; declared with a placeholder type has its type deduced from its initializer when it is instantiated -- a use's type
@@ -7864,7 +7864,9 @@
   [scope n]
   (let [t (when-not (sema/checking?) (str (or (:_qual n) (sema/text-before-name n))))
         qs (some->> (when t (re-find #"(?:[A-Za-z_]\w*\s*::\s*)+$" t)) (re-seq #"[A-Za-z_]\w*") vec)]
-    (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (:id %)) (if (seq qs) (sema/lookup-qualified scope (conj qs (:name n))) (sema/lookup scope (:name n))))))
+    (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (:id %))
+          ;; (of a class template's specialization, `template <> template <> int X<int>::d<int> = 3;`: refused by name)
+          (if (and (not (sema/checking?)) (ool-qualifier n)) nil (if (seq qs) (sema/lookup-qualified scope (conj qs (:name n))) (sema/lookup scope (:name n)))))))
 
 (defn- explicit-member-spec!
   "An explicit specialization of a member of an implicitly instantiated class template specialization
@@ -8049,6 +8051,18 @@
       (nil? (next cands)) (first (filter #(= (norm qt all) (norm (ty-of %) (all-of %))) cands))
       :else (or (choose same) (choose cs)))))
 
+(defn- define-static-tmpl!
+  "cpp-loud-1224, the code generator: the static member template `ot` given its definition outside its class, the declaration `pattern` of `n`, in
+  `scope`: one without an initializer defines the variable with that of its declaration in the class ([class.static.data]/4)."
+  [ot n pattern scope]
+  (let [own? (and (nil? (#'sema/init-kid pattern)) (#'sema/init-kid (:pattern ot))) ps (tparams n)]
+    ;; (a specialization named before, `sizeof(S::d<int>)`, was taken for another unit's: made again)
+    (upd-tmpl! (:id ot) update :insts (fn [m] (into {} (remove (fn [[_ vid]] (:other-unit (sema/var* vid))) m))))
+    (upd-tmpl! (:id ot) assoc :ool-def true)
+    (when-not own?
+      (upd-tmpl! (:id ot) assoc :pattern pattern :scope scope
+                 :params (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get (:params ot) i))) (inherit-default p (:params ot) ps i) p)) ps))))))
+
 (defn- attach-member-template!
   "A member template defined outside its class (o: {:node FunctionTemplateDecl :pnames outer names}) given to the
   class `cid`'s member template of its name: its pattern, parameters and a scope binding the outer names."
@@ -8066,6 +8080,7 @@
                                (bind-scope in (mapv (fn [nm p] (cond-> {:name nm :kind (:kind p)} (:pack p) (assoc :pack true))) (:pnames o) outer-params) bargs nil)
                                (bind-scope in (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c) nil))
                              in))
+        svar (when-not (sema/checking?) (first (filter #(= "VarDecl" (:kind %)) (kids n))))
         pat (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))
         ;; (cpp-s13: a constructor template is its class's :ctor-tmpls, not a name of its scope: basic_format_args'
         ;; template<typename... _Args> basic_format_args(const _Store<_Args...>&), defined outside the class template;
@@ -8100,6 +8115,11 @@
                 (throw (ex-info (str "codegen: no declaration matches '" (:name n) "' in '" (:name c) "' (an out-of-class member template's definition)")
                                 {:codegen/refused :decl :cx/node (if (get-in pat [:loc :offset]) {:range {:begin (:loc pat)}} pat)})))))
         mid (:id (or exact (when (nil? (next cands)) (first cands))))]
+    (if svar
+      (define-static-tmpl! (or (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (tmpl (:id %))) (.get ^java.util.HashMap (:names (:scope c)) (:name n)))
+                               (fail :template "no static member template " (:name n) " of " (:name c) " to define"))
+                           n svar (outer-scope))
+      (do
     ;; (one of several, none surely its own: refused by name, never given to another)
     (when-not (or mid (sema/header-node? n) (and (sema/checking?) (next cands)))
       (fail :template (if (next cands) "no one declaration of the member template " "no member template ") (:name n) " to define"))
@@ -8130,7 +8150,7 @@
                ;; (the requires-clause of the definition, whose parameters' names it has: the declaration's may be other names)
                :constraint (or (:requiresClause n) (:constraint (tmpl mid)))
                :sig nil
-               :scope (outer-scope)))))
+               :scope (outer-scope)))))))
 
 (defn- cx-member-tmpl-spec-miss!
   "cpp-sema-inst (5), the checker: a member function template of a class template's specialization specialized with its own
@@ -8221,9 +8241,9 @@
   of the primary; template <> template <class U> R A<int>::f(U): for that specialization only."
   [scope n [cn qt]]
   ;; the pattern's range starts at the outer template header (the FunctionTemplateDecl's at the inner one)
-  (let [text (or (node-text (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))) "")]
+  (let [text (or (node-text (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl" "VarDecl"} (:kind %)) (kids n)))) "")]
     (if (and (not (sema/checking?)) (re-find #"^\s*template\s*<\s*[^>\s]" text) (split-qualifier qt))
-      (ool-nested-def! scope n text (ool-qualifier (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))) true)
+      (ool-nested-def! scope n text (ool-qualifier (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl" "VarDecl"} (:kind %)) (kids n)))) true)
       (do
     (if (or (re-find #"^\s*template\s*<\s*>" text)
             ;; (cpp-read-tail2: one template-head and a qualifier naming none of its parameters, `template <class U> void
@@ -9366,16 +9386,22 @@
                      (.get ^java.util.HashMap (:names scope) (:name n))))
           ;; (cpp-loud-1224, the code generator: a static member's definition by a qualified name, `template <class T> int S::d = 4;`, had
           ;; been a template of its own, every S::d<T> 0)
-          ot (or ot (when (and (= :var tk) (not (sema/checking?)))
+          oq (when (and (= :var tk) (not (sema/checking?))) (ool-qualifier pattern))
+          sot (when (and (= :var tk) (not (sema/checking?)) (nil? ot) (nil? oq))
                       (when-let [q (seq (#'sema/qualifier-before pattern))]
-                        (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (tmpl (:id %))) (sema/lookup-qualified scope (conj (vec q) (:name n)))))))
+                        (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (tmpl (:id %))) (sema/lookup-qualified scope (conj (vec q) (:name n))))))
+          _ (when sot (define-static-tmpl! sot n pattern (:scope sot)))
+          _ (when oq
+              (when (seq (nth oq 2 nil)) (fail :template "a static member template of a member class of " (second oq) ", defined outside"))
+              (ool-member-template! scope n oq))
+          def? (or sot oq)
           _ (when ot
-              (upd-tmpl! (:id ot) assoc :pattern pattern :ool-def true
+              (upd-tmpl! (:id ot) assoc :pattern pattern
                          :params (mapv (fn [o p] (if (and (nil? (:default p)) (:default o)) (merge o (select-keys p [:name])) p)) (:params ot) (tparams n))))
           tid (next-id)]
-      (when-not ot (swap! *tmpls* assoc tid {:id tid :tk tk :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
+      (when-not (or ot def?) (swap! *tmpls* assoc tid {:id tid :tk tk :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
                                 :pos (:_b n) :insts {} :constraint (:requiresClause n)}))
-      (when-not ot (enter! scope (:name n) {:e :tmpl :tk tk :id tid :pos (long (or (:_b n) 0))}))
+      (when-not (or ot def?) (enter! scope (:name n) {:e :tmpl :tk tk :id tid :pos (long (or (:_b n) 0))}))
       ;; (cpp-sema-inst, the checker: [temp.inst]/3, a member alias template's declaration is instantiated with its class's
       ;; specialization: a template-id of its defining-type-id whose template is then an alias template, given a pack expansion
       ;; for a parameter that is no pack with no pack before it -- `using type = T<Y..., Z...>;` of T = C, `template <class X,
@@ -9407,6 +9433,8 @@
           ;; (cpp-s14: one declared with a qualified name, its primary in the namespace the qualifier names, [temp.spec.partial]
           ;; /1 with [dcl.meaning]/1: <bits/ranges_util.h>'s `inline constexpr bool __detail::__is_subrange<subrange<...>>`)
           q (seq (#'sema/qualifier-before n))
+          _ (when-let [[_ qt] (when-not (sema/checking?) (ool-qualifier n))]
+              (fail :template "a partial specialization of a static member template of " qt ", defined outside"))
           tid (or (when q (some pick (try (sema/lookup-qualified scope (conj (vec q) (:name n))) (catch arbace.lang.ExceptionInfo _ nil))))
                   (some pick (sema/lookup scope (:name n))) (fail :template "no primary variable template " (:name n)))
           t (tmpl tid)

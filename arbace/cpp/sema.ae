@@ -997,6 +997,8 @@
 
 (declare mptr-fn-node)
 
+(declare member-decl-type)
+
 (defn- decltype-of
   "decltype(e) ([dcl.type.decltype]/1): the operand the native parser kept for the text `t`, analyzed in `scope`
   (unevaluated: its result is not kept); an unparenthesized id-expression or member access its entity's declared type,
@@ -1211,6 +1213,9 @@
         (and (checking?) (not (cx-subst?)) (not *cx-tc-args*) (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x))
              (> (count (distinct (:fns x))) 1) (= "DeclRefExpr" (:kind n)))
         (fail :overload-addr "statement cannot resolve address of overloaded function: decltype cannot resolve address of overloaded function")
+        ;; (cpp-words-1224, the code generator: a member's, or a captured variable's, declared type, [dcl.type.decltype]/1.3: `decltype(s.k)` of
+        ;; a const s had been const int)
+        (member-decl-type n x) (member-decl-type n x)
         (#{"DeclRefExpr" "MemberExpr"} (:kind n)) (:ty x)
         (and (checking?) (cx-decltype-closure-type scope n)) (cx-decltype-closure-type scope n)
         (= :lv (:cat x)) (abi/lref (:ty x))
@@ -10437,6 +10442,11 @@
   (if (and (:v o) (not (checking?)))
     (if (abi/arr? t) (assoc t :of (vol-of (:of t) o)) (assoc t :v true))
     t))
+(defn- const-of
+  "The type `t` const: of an array its elements, [basic.type.qualifier]/3 (the code generator: `ov(s.a[0])` of a const s had chosen ov(int &) before
+  ov(const int &), cpp-words-1224)."
+  [t]
+  (if (and (abi/arr? t) (not (checking?))) (assoc t :of (const-of (:of t))) (assoc t :c true)))
 (defn- cv-of "The unqualified class type `t` with the qualifiers of the type `o`." [t o] (vol-of (assoc t :c (:c o)) o))
 
 (defn- discarded
@@ -15218,7 +15228,7 @@
         ft (:ty f)]
     (if (abi/ref? ft)
       {:op :deref :e {:op :load :e {:op :field :obj o :cls cid :i i :ty (vol-of abi/void (:ty obj)) :cat :lv :raw true} :ty (abi/ptr (:to ft)) :cat :pr} :ty (:to ft) :cat :lv}
-      {:op :field :obj o :cls cid :i i :ty (vol-of (cond-> ft (and (:c (:ty obj)) (not (:mutable f))) (assoc :c true)) (:ty obj)) :cat (if (= :lv (:cat obj)) :lv :xv)})))
+      {:op :field :obj o :cls cid :i i :ty (vol-of (if (and (:c (:ty obj)) (not (:mutable f))) (const-of ft) ft) (:ty obj)) :cat (if (= :lv (:cat obj)) :lv :xv)})))
 
 (declare has-auto? global-init)
 
@@ -15317,7 +15327,7 @@
                (fail :local-use "use of " (if (= :param (:storage v)) "parameter" "local variable with automatic storage") " from containing function ('" (or (not-empty (:name v)) (get-in n [:referencedDecl :name])) "')"))
              (if (and (:lambda ctx) (#{:local :param} (:storage v)) (not= (:fn v) (:fn-id ctx)) (not *unevaluated*))
                ;; (cpp-sema-rest4, the checker: the captured variable kept beside its closure member, decltype-auto-of's)
-               (cond-> (capture-field ctx (:id e)) (checking?) (assoc :cx-cap (:id e)))
+               (assoc (capture-field ctx (:id e)) (if (checking?) :cx-cap :cap-of) (:id e))
                (var-node (:id e))))
       ;; a structured binding of an array's element or a data member: the subobject's expression (decomposition!)
       :binding (cond (not (and (:lambda ctx) (not= (:fn e) (:fn-id ctx)))) (:expr e)
@@ -16037,8 +16047,9 @@
                   {:op :cmp :o o :l (convert-scalar l ct false) :r (convert-scalar r ct false) :ct ct :ty abi/bool* :cat :pr}))))
       "&&" {:op :land :l (fold-mark (to-bool l)) :r (to-bool r) :ty abi/bool* :cat :pr}
       "||" {:op :lor :l (fold-mark (to-bool l)) :r (to-bool r) :ty abi/bool* :cat :pr}
-      ;; (cpp-diff-1223, the code generator: a class temporary on the left, made and at the full expression's end destroyed: `(Q(2), 3)`)
-      "," {:op :comma :l (if (and (not (checking?)) (= :temp-obj (:op l))) {:op :addr :e (materialize l) :ty (abi/ptr (abi/unq (:ty l))) :cat :pr} l)
+      ;; (cpp-diff-1223, the code generator: a class temporary on the left, made and at the full expression's end destroyed: `(Q(2), 3)`;
+      ;; cpp-loud-1224: a call's and a comma's too, `(f(), 3)`, `(Q(1), Q(2), 3)`)
+      "," {:op :comma :l (if (and (not (checking?)) (or (= :temp-obj (:op l)) (and (= :pr (:cat l)) (abi/class? (abi/unq (:ty l)))))) {:op :addr :e (materialize l) :ty (abi/ptr (abi/unq (:ty l))) :cat :pr} l)
            :r r :ty (:ty r) :cat (:cat r)}
       (".*" "->*")
       (let [obj (if (= o "->*") (deref-node l) l)
@@ -22411,11 +22422,12 @@
 
 (defn- member-decl-type
   "cpp-loud-1224 (the code generator): the declared type of the member that the expression `x` of the node `e` names, `int &` of `decltype(auto) r = s.m;`
-  with `int &m`, and int of an `int k` whatever the object's const; or nil."
+  with `int &m`, and int of an `int k` whatever the object's const; the captured variable's of a capture, `[&x] { decltype(auto) r = x; }`; or nil."
   [e x]
   (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr"} (:kind e)))
+   (if (:cap-of x) (:ty (var* (:cap-of x)))
     (let [r (when (and (= :deref (:op x)) (= :load (get-in x [:e :op]))) (get-in x [:e :e])) f (if (and (= :field (:op r)) (:raw r)) r x)]
-      (when (= :field (:op f)) (:ty (nth (:fields (abi/cls (:cls f))) (:i f)))))))
+      (when (= :field (:op f)) (:ty (nth (:fields (abi/cls (:cls f))) (:i f))))))))
 
 (defn- decltype-auto-of
   "cpp-read-tail3 (the checker): the type decltype(auto) deduces from the initializer node `e`, analyzed as `x` ([dcl.type.auto.deduct]/5:
