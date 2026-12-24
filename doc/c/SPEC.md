@@ -3261,8 +3261,8 @@ emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 co
 significand), amd64's wide class its step (CR12-A13). Each conversion that gives its integer
 indefinite value (or the unsigned 64-bit sequence's 0 past 2^64) raises FE_INVALID, as `cvttsd2si` and `fistp` do: crt's
 FFlags, set by ci's `cvtt64` and `cvtt32` and crt's `Fist` and `FistU64` (the 12-22 sweep's row 5; before, no flag:
-`(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is not
-raised by these conversions (nor by ci's double arithmetic). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
+`(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is
+raised by these conversions, as by ci's double arithmetic, only in a program that asks for the flags (`(fpflags)`, below). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
 raise it on their indefinite paths (fcvtzs never runs there); amd64's `gen-f2i` when cvttsd2si's result is the indefinite
 value and the operand is a NaN, below the range, or past its upper end, and its `x87-to-int!` from the x87's own IE
 (cleared on the u64 path of 2^63 to 2^64); the control `--f2i-no-invalid` drops it. Control: test/c/run/ftoi-invalid.c
@@ -3482,7 +3482,9 @@ Since queue 522 (CR3 (a), the user's ruling of 2026-11-22) `long double` (and `_
 ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` templates are lowered to `sqrtl` and `atan2l`.
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
-signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats), unless the
+program asks: one that names `fetestexcept`, `fegetexceptflag`, `fegetenv` or `feholdexcept` has the command `(fpflags)` first in its
+node program, and its float and double operations then raise every flag x86-64's do (fp-flags-1224, doc/core/SPEC.md §12).
 A conversion between two of these formats, or one of them and `_Float16`, is an operation too (Annex F): it quiets a signaling NaN
 and raises FE_INVALID (`r32` and `r16`; test/c/run/snan-convert.c), where a copy at one type keeps its bits (op-fcv-1223).
 A program reaches no other direction: `fesetround` and `fesetenv` refuse them (§12.2, c-left-3-1223).
