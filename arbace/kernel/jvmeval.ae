@@ -2204,6 +2204,44 @@
                     (in-ifaces (take 256 (take-while some? (iterate super-of own)))))))))
         own)))
 
+(defn- special-target
+  "The class a kind 7 (REF_invokeSpecial) handle on owner's (internal) method mname of descriptor mdesc (dotted) reaches from
+  host, the caller (dotted), as the metafactory's class's invokespecial selects it (JVMS 6.5 invokespecial, 5.4.3.3): for an
+  interface owner, owner or its superinterface declaring it (declaring-of); for a class, the lookup starts at host when owner
+  is host, else at host's direct superclass, whatever class owner names: the first class up from there declaring it, else the
+  most specific superinterface of those classes with it as a default method (none that a subinterface's default overrides);
+  else owner (jvm-kind7-1224, main's k7 programs: K3's (G3)String for a reference naming G1, Kc's (A2), K6's and Ke's
+  interfaces, Kh's inherited m not its own). The control jvm-k7-named: the declaring class from owner (declaring-of), and
+  the caller's own called whenever the reference names it, as before."
+  ^String [^String owner ^String mname ^String mdesc ^String host]
+  (let [own (cname owner)
+        key (str mname mdesc)
+        prog (fn [c] (when *hier* (get *hier* c)))
+        world (fn [c] (try (Class/forName c false (.getContextClassLoader (Thread/currentThread))) (catch Throwable _ nil)))
+        wm (fn [c] (when-let [^Class w (world c)]
+                     (some (fn [^java.lang.reflect.Method m]
+                             (when (and (= mname (.getName m))
+                                        (= mdesc (str "(" (apply str (map desc-of-class (.getParameterTypes m))) ")" (desc-of-class (.getReturnType m)))))
+                               m))
+                           (try (.getDeclaredMethods w) (catch Throwable _ nil)))))
+        ;; the method's flags in c, or nil when c declares none
+        flags (fn [c] (if-let [h (prog c)] (get (:mflags h) key) (some-> ^java.lang.reflect.Method (wm c) .getModifiers long)))
+        super-of (fn [c] (if-let [h (prog c)] (some-> (:super h) cname) (some-> ^Class (world c) .getSuperclass .getName)))
+        ifaces-of (fn [c] (if-let [h (prog c)] (map cname (:interfaces h)) (map #(.getName ^Class %) (some-> ^Class (world c) .getInterfaces))))
+        iface? (if-let [h (prog own)] (:iface h) (some-> ^Class (world own) .isInterface))
+        all-supers (fn [cs] (loop [todo (vec cs) seen []]
+                              (if-let [[c & r] (seq todo)]
+                                (if (some #{c} seen) (recur (vec r) seen) (recur (into (vec r) (ifaces-of c)) (conj seen c)))
+                                seen)))]
+    (cond (ctl? "jvm-k7-named") (declaring-of owner mname mdesc)
+          (or iface? (str/starts-with? owner "[")) (declaring-of owner mname mdesc)
+          :else
+          (let [chain (vec (take 256 (take-while some? (iterate super-of (if (= own host) host (super-of host))))))]
+            (or (some #(when (flags %) %) chain)
+                (let [cands (filter #(when-let [fl (flags %)] (zero? (bit-and (long fl) 0x040A))) (all-supers (mapcat ifaces-of chain)))]
+                  (first (remove (fn [c] (some #(and (not= % c) (some #{c} (rest (all-supers [%])))) cands)) cands)))
+                own)))))
+
 (defn- lambda-refusal
   "The factory's refusal of call site desc (factoryType) with interface method name sam-name and static arguments bargs (its
   three: interfaceMethodType, the implementation's handle, dynamicMethodType), markers (dotted) and bridges (descriptors):
@@ -2395,25 +2433,28 @@
                                            "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;" :static)
                                      (call as m mdesc :static))
                                  (5 9) (call (into [(first recv)] as) m mdesc (if (= kind 9) :interface :virtual))
-                                 ;; kind 7 (REF_invokeSpecial): the handle's receiver is narrowed to the caller's class, so
-                                 ;; one named by another class (a superclass's method) is called by the metafactory's class
-                                 ;; with the named class's type: WrongMethodTypeException at the call, as java 26 throws it
-                                 ;; (main's run of the review row Rk.sup, 2026-12-23); the caller's own (a private method, an
-                                 ;; older javac's) called as invokespecial. The control jvm-lambda-special: another class's
+                                 ;; kind 7 (REF_invokeSpecial): the metafactory's class calls by invokespecial the method its
+                                 ;; lookup from the caller selects (special-target); the caller's own (a private method, an
+                                 ;; older javac's, an override of its own) called as invokespecial, another class's with that
+                                 ;; class's type: WrongMethodTypeException at the call, as java 26 throws it (main's run of
+                                 ;; the review row Rk.sup, 2026-12-23; main's k7 programs, jvm-kind7-1224: Kh's inherited m,
+                                 ;; named by Kh itself, G1's, not Kh's). The control jvm-lambda-special: another class's
                                  ;; called as invokespecial too (the superclass's answer, Kb.m)
-                                 7 (if (or (= (cname owner) host) (ctl? "jvm-lambda-special"))
+                                 7 (let [target (special-target owner mname mdesc host)]
+                                   ;; the control jvm-k7-named: the caller's own when the reference names it, as before
+                                   (if (or (if (ctl? "jvm-k7-named") (= (cname owner) host) (= target host)) (ctl? "jvm-lambda-special"))
                                      (call (into [(first recv)] as) m mdesc :special)
                                      (let [mt (fn [r] (str "(" (str/join "," (cons r (map simple-type mps))) ")" (simple-type mret)))
                                            msg (str "handle's method type " (mt (subs host (inc (.lastIndexOf ^String host ".")))) " but found "
-                                                    ;; the receiver as the site types it, its captured value's or the dynamic type's first (pack c's
-                                                    ;; kind7World: (AbstractCollection)String, java 26's); the control jvm-lambda-decl: the
-                                                    ;; named class's, as before
-                                                    (mt (simple-type (if (ctl? "jvm-lambda-decl") (str "L" owner ";") (or (first cap-ds) (first ips))))))]
+                                                    ;; the selected class's (pack c's kind7World: (AbstractCollection)String; the
+                                                    ;; review row's (Kb)String; k7's (G3), (A2), (I), (Collection), java 26's); the
+                                                    ;; control jvm-lambda-decl: the named class's, as before
+                                                    (mt (simple-type (str "L" (.replace ^String (if (ctl? "jvm-lambda-decl") (cname owner) target) "." "/") ";"))))]
                                        (if! (emit 'core.const [] :attrs {:datum "true"})
                                             #(term 'dc.abort [(emit 'obj.new [(sconst msg)] :attrs {:member "java.lang.invoke.WrongMethodTypeException/<init>" :desc "(Ljava/lang/String;)V"})]
                                                    :attrs {:tag "jvm"})
                                             (fn [] nil))
-                                       (null)))
+                                       (null))))
                                  8 (if ((:crop *m*) (cname owner))
                                      (let [o (emit 'obj.new [] :attrs {:class (cname owner)})] (call (into [o] as) m mdesc :special) o)
                                      (emit 'obj.new as :attrs {:member m :desc mdesc}))
@@ -3350,6 +3391,7 @@
    "silent-worker-mk-2" {:fixture "sil-worker.ae" :entry ["Yxv" "pMk" [] []]}
    "silent-late" {:fixture "sil-worker.ae" :entry ["Yxd" "pLate" [] []] :late "class"}
    ;; a80665d's G1 on d578b9eee3: a thread alive past the route's wait, its run's (thread-owners), the default list's last
+   "silent-kind7" {:fixture "sil-kind7.ae" :entry ["Zq7" "run" [] []]}
    "silent-starter" {:fixture "sil-starter.ae" :entry ["Yst" "pStart" [] []] :leaves true}
    "silent-starter-next" {:fixture "sil-starter.ae" :entry ["Yst" "pNext" [] []]}
    "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
@@ -4125,7 +4167,9 @@
    "jvm-lambda-serializable" ["silent-lambda" "serialPresent=2"]
    "jvm-thread-owner" ["silent-starter" "left over: [\"silent-starter-next\"]" ["silent-starter" "silent-starter-next"]]
    "jvm-decl-class-ifaces" ["silent-lambda" "invokeVirtual java.util.Collection.stream"]
-   "jvm-site-again" ["silent-lambda" "absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException"]})
+   "jvm-site-again" ["silent-lambda" "absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException"]
+   ;; jvm-kind7-1224: kind 7's selected class by the declaring class from the reference, as before (Kh's silent G1.m)
+   "jvm-k7-named" ["silent-kind7" "Kh=G1.m"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected
