@@ -188,6 +188,9 @@
 #                                         by hand alone (Python, and gcc, rustc and clang at their pins): test/core/diff/gen.py's
 #                                         programs of the seeds over the core's roads, each run against gcc's (bin/lib/core/c-diff's
 #                                         header); test/core/diff/reduce.py makes a program that differs smaller
+#        bin/core-kernel crt-diff [--roads R,...] [--family F,...] [--seeds LO-HI] [--again] | --controls
+#                                         by hand alone (Python, and gcc at its pin): test/core/diff/gen_crt.py's random programs that use the
+#                                         system, each run beside gcc's, as the caller, in a directory of its own (SPEC.md §50.1; bin/lib/core/crt-diff's header)
 #        bin/core-kernel c-real [lua|zlib ...] [--roads R,...] [--keep]    by hand alone: Lua 5.4.4's interpreter and zlib 1.2.11's programs
 #                                         at work over the core's roads, each case's status, output, errors and files against gcc's kept
 #                                         answers (SPEC.md §61; bin/lib/core/c-real's header; test/core/real); minutes to an hour. --record makes them
@@ -546,7 +549,9 @@
 #                                         random programs of the flat dialect written as itself (arbace.kernel.flatdiff), each run by ci, the
 #                                         evaluator, flatc's Go and the native emitter with and without its register allocator, held to ci's run;
 #                                         a road ROAD+NAME is ROAD with a planted fault (SPEC.md §54, bin/lib/core/flat-diff)
-#        bin/core-kernel asm-words [COUNT [SEED]]  random amd64 instructions one at a time, this processor beside the meaning table (SPEC.md §46.10), by hand
+#        bin/core-kernel asm-words [COUNT [SEED]]  random instructions of this host's machine one at a time, this processor beside the meaning
+#                                         table (SPEC.md §46.10), by hand: amd64's (Python, the host's gcc) or arm64's (test/core/diff/words-arm64.ae,
+#                                         no compiler); arm64's `asm-words check` is its fixed seed, 600 lines and the two controls
 #        bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...]
 #                                         a whole real program as machine code (SPEC.md §47.11, bin/lib/core/mach-real): the executable on
 #                                         this processor and its lowered unit on the evaluator, case by case, the files left too
@@ -557,6 +562,10 @@
 #                                         arm64's meaning table (SPEC.md §47, arbace.kernel.asm.arm64-judge): every record with V choices of
 #                                         operands and N states each (default 1 4 1), by the statements, this processor and a64i; the traps;
 #                                         the controls. An arm64 host's; a64i's light driver is built when missing
+#        bin/core-kernel asm-libc-arm64   musl 1.2.6's aarch64 libc.a, the pinned musl-dev apk's (SPEC.md §47.5.2, bin/lib/core/asm-libc): every
+#                                         member read, lowered, printed, read again and encoded again, section by section, each held to its
+#                                         row of test/core/kernel/asm-libc-arm64.tsv and the totals to its # total line; its ten controls.
+#                                         On any host
 #        bin/core-kernel native-template-meaning [check|sample|gaps|cover] [amd64|arm64|both] [--all]
 #                                         the native emitters' templates (SPEC.md §48, arbace.kernel.native.template-judge): each kind's
 #                                         cases emitted, their bytes run by the machine's meaning table, the number, the memory, the traps
@@ -986,8 +995,21 @@ flat_row() {
 # changed, must give another run than ci's
 run_flat_sample() {
   local rc=0 n=0 bad=0 ci core r k st dir=$root/test/core/kernel t u w ci2 co2
-  arbace_tool -p "$root/test" -m arbace.kernel.flat check "$root" || rc=1
+  local fnames=$work/flat-names m says; rm -rf "$fnames"
+  arbace_tool -p "$root/test" -m arbace.kernel.flat check "$root" "$fnames" || rc=1
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
+  # what a unit may not say (test/core/kernel/flat-names.edn, SPEC.md §12.19): the evaluator's loader refuses each edited unit by the
+  # row's words, before a line is written; a row's mutant takes it
+  while IFS=$'\t' read -r k m says; do
+    r=$("$flat_exe" "$fnames/$k.core" 2>&1 < /dev/null); st=$?; n=$((n + 1))
+    if [ $st = 70 ] && [[ $r = "flatrun: internal: "*"$says"* ]]; then echo "   ok   names $k: the evaluator: $(head -1 <<< "${r#flatrun: internal: }")"
+    else echo "   FAIL names $k: the evaluator took it or said another thing: status $st: $(head -1 <<< "$r" | cut -c1-200)"; bad=$((bad + 1)); fi
+    [ "$m" = - ] && continue
+    r=$(timeout 20 "$flat_exe" --mutate "$m" "$fnames/$k.core" 2>&1 < /dev/null); st=$?; n=$((n + 1))
+    if [[ $r != *"$says"* ]]; then echo "   ok   control $m: $k is taken (status $st)"
+    else echo "   FAIL control $m: $k is still refused: $(head -1 <<< "$r" | cut -c1-200)"; bad=$((bad + 1)); fi
+  done < "$fnames/names.tsv"
+  [ $n -ge 20 ] || { echo "   FAIL names: $n rows on the evaluator"; bad=$((bad + 1)); }
   ci=$(flat_one --nodes "$dir/c-sample.nodes" 60 | cut -f1-4)
   core=$(flat_one "$dir/c-sample.core" 60 | cut -f1-4)
   n=$((n + 1))
@@ -1027,8 +1049,11 @@ run_flat_sample() {
   # -1) too, and the masked ones are 2 (7 by 259 and 254 by 255 at i8, 7 by 2^32 + 3 at i32, the remainder of 7 by 261 at i8)
   # sx/ (c-left-3-1223): a jump out of a statement expression leaves it (a return, a goto, one in another's, a loop's step): 5
   # fcv-flags (op-fcv-1223): what a conversion between floating formats raises, 0 or the first line that differs
-  for u in "$dir"/udiv/*.nodes "$dir"/sdiv/*.nodes "$dir"/sx/*.nodes "$dir/fcv-flags.nodes"; do
-    w=136; case $u in *-masked.nodes) w=2 ;; */sx/*) w=5 ;; */fcv-flags.nodes) w=0 ;; esac
+  # param-mem (engine-silent-1224): a parameter of each scalar type in memory, whose type the table of names must know
+  # exe/ops: its switches with no default (:default 0), which the check of jumps must take; its status alone, since its line of floats
+  # reads the flags, which ci's arithmetic does not keep (test/c/divergences.edn)
+  for u in "$dir"/udiv/*.nodes "$dir"/sdiv/*.nodes "$dir"/sx/*.nodes "$dir/fcv-flags.nodes" "$dir/param-mem.nodes" "$dir/../exe/ops.nodes"; do
+    w=136; case $u in *-masked.nodes) w=2 ;; */sx/*) w=5 ;; */fcv-flags.nodes|*/param-mem.nodes) w=0 ;; */ops.nodes) w=41 ;; esac
     ci2=$(flat_one --nodes "$u" 60 | cut -f1); co2=$(flat_one "${u%.nodes}.core" 60 | cut -f1); n=$((n + 1))
     if [ "$ci2" = "$w" ] && [ "$co2" = "$w" ]; then echo "   ok   ${u#"$dir"/}: status $w on ci and on the evaluator"
     else echo "   FAIL ${u#"$dir"/}: ci's status $ci2, the evaluator's $co2, $w wanted"; bad=$((bad + 1)); fi
@@ -1780,10 +1805,14 @@ nat_seal_rows() {
   nat_seal_say "seal: native-entry $r"
   # the check's name in the header is the digest of the printed sources of what decides a verdict; a byte more in any of the seven packages is another's
   why=; r=$(nat_seal_hex "$b" | cut -c193-384 | sed 's/\(00\)*$//; s/../\\x&/g'); r=$(printf "$r")
-  w=$("$root/bin/lib/core/flat-build" --identity "$root/.tmp/core-flat/go")
-  [ -n "$w" ] && { [ "$r" = "$w exe" ] || [ "$r" = "$w pie" ]; } || why="the header's check $r, the sources' $w"
+  # .tmp/core-flat/go read under flat-build's lock, shared (bin/lib/atomic-build.bash): flat-build removes and prints it again under that
+  # lock, held exclusively by no caller of this; one copy taken under it, the identities asked of the copy
+  . "$root/bin/lib/atomic-build.bash" && rm -rf "$nw/flat-go" && mkdir "$nw/flat-go" &&
+    ab_read "$root/.tmp/core-flat/build.lock" core-kernel cp -r "$root/.tmp/core-flat/go"/{a64i,x86i,coreread,coreflat,corecheck,ci,crt} "$nw/flat-go/" || why="no copy of .tmp/core-flat/go"
+  w=$("$root/bin/lib/core/flat-build" --identity "$nw/flat-go")
+  [ -n "$w" ] && { [ "$r" = "$w exe" ] || [ "$r" = "$w pie" ]; } || why="${why:+$why; }the header's check $r, the sources' $w"
   for x in a64i x86i coreread coreflat corecheck ci crt; do
-    rm -rf "$nw/identity"; mkdir "$nw/identity"; cp -r "$root/.tmp/core-flat/go"/{a64i,x86i,coreread,coreflat,corecheck,ci,crt} "$nw/identity/"
+    rm -rf "$nw/identity"; cp -r "$nw/flat-go" "$nw/identity"
     at=$(find "$nw/identity/$x" -name '*.go' | LC_ALL=C sort | head -1); echo >> "$at"
     [ "$("$root/bin/lib/core/flat-build" --identity "$nw/identity")" != "${r% *}" ] || why="$why; a byte more in $x and the same name"
   done
@@ -2257,7 +2286,7 @@ emitters-x16-address|ok|w 08dffe09 (ldarb (reg w9) (mem (reg x16)));$ret"
 # The 23 records kernel-records-1223 renewed (c-static-order-1223's ruling), each by the builder's changes since it was made,
 # read in its diff after the statics and functions were renumbered by name (the link's order) and each `vol` taken away: a
 # record whose .nodes differ in anything else is a finding to rule, not a renewal.
-nat_records="c-sample native-ldconv native-shape native-yield native-many native-oob native-wheld native-wlstack native-wlimbs native-agg native-cut native-known atomic-sample fcv-flags native-smem native-depth native-map native-x87a native-x87fix native-x87u native-x87u2 pass-sample native-wframes native-sample native-entry native-wcalls native-big native-wret native-va native-temps volatile-sample regs-bench regs-sample native-ldrand native-null native-ro native-fptr native-fenv"
+nat_records="c-sample native-ldconv native-shape native-yield native-many native-oob native-wheld native-wlstack native-wlimbs native-agg native-cut native-known atomic-sample fcv-flags param-mem native-smem native-depth native-map native-x87a native-x87fix native-x87u native-x87u2 pass-sample native-wframes native-sample native-entry native-wcalls native-big native-wret native-va native-temps volatile-sample regs-bench regs-sample native-ldrand native-null native-ro native-fptr native-fenv"
 nat_records_rows() {
   local dir=$1 d=$2/records f e="" built=""
   nat_rec_n=0; nat_rec_bad=0
@@ -3386,6 +3415,8 @@ case ${1:-} in
        arbace_tool -m arbace.kernel.asm.arm64-judge "$root" "$w" "${A64I_EXE:-$root/.tmp/a64i/a64i}" "$v" "$n" "$seed" controls "$@" \
          2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) ;;
   native-template-meaning) shift; . "$root/bin/lib/core/templates"; run_template_judge "$@" ;;
+  asm-libc-arm64) shift; [ $# = 0 ] || { echo "core-kernel asm-libc-arm64: no arguments" >&2; exit 2; }
+       . "$root/bin/lib/core/asm-libc"; run_asm_libc_arm64 ;;
   asm) shift; [ $# -ge 2 ] || { echo "core-kernel asm: lower CROP FILE [ARCH] | fixture CROP FILE | judge CROP OUT LIST [ARCH]" >&2; exit 2; }
        (cd "$root" && arbace_tool -m arbace.kernel.asm "$@") 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) ;;
   wasm-run-sample) . "$root/bin/lib/core/wasm-run"; run_wasm_run_sample ;;
@@ -3467,6 +3498,7 @@ case ${1:-} in
   native-floor) shift; [ "${1:-}" = renew ] && shift || { echo "core-kernel native-floor: renew [--rise] FILE KEY..." >&2; exit 2; }; . "$root/bin/lib/core/native-floor" && nf_renew "$@" ;;
   fp-flags) "$root/bin/lib/core/fp-flags" ;;
   c-diff) shift; if [ "${1:-}" = --kept ]; then "$root/bin/lib/core/c-diff-kept"; else "$root/bin/lib/core/c-diff" "$@"; fi ;;
+  crt-diff) shift; "$root/bin/lib/core/crt-diff" "$@" ;;
   llvm-diff) shift; "$root/bin/lib/core/llvm-diff" "$@" ;;
   cpp-diff) shift; case ${1:-} in --kept|--record) "$root/bin/lib/core/cpp-diff-kept" "$1" ;; *) "$root/bin/lib/core/cpp-diff" "$@" ;; esac ;;
   c2r-refs) shift; . "$root/bin/lib/core/c2r-refs"; run_c2r_refs "$@" ;;
@@ -3484,5 +3516,5 @@ case ${1:-} in
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
   *) [ -n "${1:-}" ] || set -- given
-     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-diff, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, java-diff, clojure-emit, clojure-diff, flat-sample, flat, passes, passes-sample, passes-diff, passes-shapes, native-sample, native-template-meaning, native, native-exe, native-exe-sample, native-floor, fp-flags, flat-compile-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-direct-census, llvm-composed, llvm-native, llvm-sample, asm-sample, asm-words, asm-flat-sample, asm-flat, asm-flat-amd64, asm-flat-arm64, asm-flat-diff, flat-diff, asm-flat-real, asm-fp-sample, asm-amd64-meaning, asm-arm64-meaning, asm, jvm-sample, jvm, jvm-eval, class-diff, jvm-jar, wasm-sample, wasm, wasm-run-sample, wasm-flat, wasm-diff, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-diff, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c-diff, cpp-diff, c-real, llvm-diff, c2r-refs, c2r-sample, c2r-controls, c2r, c2r-idiom, c2r-tools, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, go-diff, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
+     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-diff, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, java-diff, clojure-emit, clojure-diff, flat-sample, flat, passes, passes-sample, passes-diff, passes-shapes, native-sample, native-template-meaning, native, native-exe, native-exe-sample, native-floor, fp-flags, flat-compile-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-direct-census, llvm-composed, llvm-native, llvm-sample, asm-sample, asm-words, asm-flat-sample, asm-flat, asm-flat-amd64, asm-flat-arm64, asm-flat-diff, flat-diff, asm-flat-real, asm-fp-sample, asm-amd64-meaning, asm-arm64-meaning, asm-libc-arm64, asm, jvm-sample, jvm, jvm-eval, class-diff, jvm-jar, wasm-sample, wasm, wasm-run-sample, wasm-flat, wasm-diff, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-diff, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c-diff, cpp-diff, crt-diff, c-real, llvm-diff, c2r-refs, c2r-sample, c2r-controls, c2r, c2r-idiom, c2r-tools, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, go-diff, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
 esac

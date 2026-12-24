@@ -1,0 +1,485 @@
+;; Random arm64 words, this processor beside the meaning table (doc/core/SPEC.md §46.10, bin/lib/core/mach-words): arm64's twin of words-amd64.c,
+;; .ae and .py in one file, for a host with no compiler. The processor's side is a static executable written here (no libc), a block a line: the
+;; block sets one state (the registers, SP, NZCV, FPSR, FPCR, the vector registers and 8 KiB of memory copied from a pristine image), then the
+;; line's own registers (a memory word's base, inside the pages), runs the line's word, or two (a word that sets the flags, then one that reads
+;; them), saves the registers through TPIDR_EL0 and writes the state, with the block's number, and the memory to the standard output. A word
+;; that ends the program (a trap, a fault) is the block after the last one written; the executable is run again from the block after it (its ELF
+;; entry moved), and the signal is that word's answer. The table's side is each word decoded and its row run (meaning/run) from the same state.
+;;
+;; The goal is the table's coverage: a batch draws every row's record first, then words weighted toward the rows; after it, the rows not met
+;; (compared on both sides at least once) are drawn again, up to ROUNDS times, and what is still unmet is printed by class.
+;;
+;; Usage: arbace_tool words-arm64.ae TABLE WORK COUNT SEED [FROM TO]: COUNT lines of SEED (or COUNT the words themselves in hex, each followed by
+;; a comma, a pair as A+B, from no flags; then no rounds); FROM TO a wrong meaning put in the table's text (the control). ROUNDS (the
+;; environment's WORDS_ROUNDS, 2 by default) the rounds after the first. Prints a line a kind of fault with its first case, the coverage and
+;; the counts; status 1 when anything differs or nothing was compared.
+;;
+;; What it sets aside, it counts by name: no instruction (and whether the processor traps there), no row, a branch (its target is the meaning
+;; judge's, §47.2), a system call, the thread register and the other system registers, a refusal or a trap by name, an address or a store
+;; outside the pages, and a failing store-exclusive whose address this processor translates (IMPLEMENTATION DEFINED). The words LLVM's decoder
+;; calls no instruction and this processor runs (a should-be field not as it should be: CONSTRAINED UNPREDICTABLE) are listed, not failed.
+(require '[arbace.asm.arm64.decode :as d] '[arbace.kernel.asm.arm64 :as a] '[arbace.kernel.asm.float :as fl] '[arbace.kernel.asm.meaning :as m]
+         '[arbace.string :as str])
+(import '(java.io File) '(java.nio ByteBuffer ByteOrder) '(java.util Random) '(java.util.concurrent TimeUnit))
+
+(def args *command-line-args*)
+(def table-file (nth args 0)) (def work (nth args 1)) (def count-asked (nth args 2)) (def seed (parse-long (nth args 3)))
+(def from (nth args 4 nil)) (def to (nth args 5 nil))
+(def rounds (parse-long (or (System/getenv "WORDS_ROUNDS") "2")))
+(def t (let [s (slurp table-file)]
+         (when (and from (not (str/includes? s from))) (throw (ex-info (str "the control's text is not in the table: " from) {})))
+         (m/table (read-string (if from (str/replace s from to) s)))))
+(.mkdirs (File. ^String work))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the places and the state
+
+(def code-at 0x400000) (def D 0x10000000) (def P 0x10100000) (def S 0x10200000) (def SLOT 0x20000000)
+(def mem-size 8192) (def slot-size 800)
+(def xs '[X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 FP LR])
+(def qs (mapv #(symbol (str "Q" %)) (range 32)))
+(def fpsr-cells '[IOC DZC OFC UFC IXC IDC QC]) (def fpsr-bits [0 1 2 3 4 7 27])
+(def NZCV 55824) (def TPIDR 56962) (def DCZID 55303) (def FPCR 55840) (def FPSR 55841)
+
+;; the registers: pointers into the memory (near its middle and its edges), the integers' edges, shifts at the widths
+(def x-state [(+ D 0x1000) 3 5 (+ D 0x1010) -16 (+ D 0xff0) 0x1122334455667788 (+ D 0x1100) 0x40 -1 Long/MIN_VALUE (+ D 0x1040)
+              Long/MAX_VALUE 0xffffffff 63 (+ D 0x10f8) 0x80000000 32 1 (+ D 0x1200) 0 0x7fff 0xffff (+ D 0xf00) -2 0x5555555555555555
+              64 (+ D 0x1008) 0x100000000 (+ D 0x1800) (+ D 0x1080)])
+(def sp-state (+ D 0x1400))
+(def f32s [0 0x80000000 0x3f800000 0xbf800000 0x7f800000 0xff800000 0x7fc00001 0x7f800001 0xffc00abc 1 0x007fffff 0x00800000 0x7f7fffff
+           0x3f000000 0x4f000000 0xcf000000 0x5f000000 0x4effffff 0x3fc00000 0xbf000000])
+(def f64s [0 Long/MIN_VALUE 0x3ff0000000000000 0x7ff0000000000000 -0x10000000000000 0x7ff8000000000123 0x7ff0000000000001 1 0x000fffffffffffff
+           0x0010000000000000 0x7fefffffffffffff 0x43e0000000000000 -0x3c20000000000000 0x41e0000000000000 0x3fe0000000000000 -0x4008000000000000])
+(def i16s [0 1 0x7fff 0x8000 0xffff 0xfffe 0x100 0x7ffe 0x8001 0x00ff])
+(def i32s [0 1 0xffff 0x10000 0x7fffffff 0x80000000 0xffffffff 0xfffe 0x7fff 0x80000001])
+(defn lanes "BITS-wide lanes LS as 128 bits, the first lowest." [bits ls]
+  (reduce (fn [^BigInteger v [i x]] (.or v (.shiftLeft (.and (biginteger x) (.subtract (.shiftLeft BigInteger/ONE (int bits)) BigInteger/ONE)) (int (* i bits)))))
+          BigInteger/ZERO (map-indexed vector ls)))
+(defn pick-from [xs i n] (for [k (range n)] (nth xs (mod (+ (* 3 i) k) (count xs)))))
+(def q-state (vec (for [i (range 32)]
+                    (case (long i)
+                      0 (.subtract (.shiftLeft BigInteger/ONE 128) BigInteger/ONE) 1 BigInteger/ZERO
+                      10 (lanes 32 [0xffff 0x1234 0 0xfffe]) 11 (lanes 16 (repeat 8 1)) 12 (lanes 16 (repeat 8 0x8000))
+                      (case (long (mod i 4)) 0 (lanes 32 (pick-from f32s i 4)) 1 (lanes 64 (pick-from f64s i 2)) 2 (lanes 16 (pick-from i16s i 8)) (lanes 32 (pick-from i32s i 4)))))))
+(def pristine (let [bs (byte-array mem-size) b (.order (ByteBuffer/wrap bs) ByteOrder/LITTLE_ENDIAN)]
+                (dotimes [i mem-size] (aset bs i (unchecked-byte (+ (* i 7) (quot i 256)))))
+                (doseq [[k v] (map-indexed vector f64s)] (.putLong b (int (+ 0x1000 (* 8 k))) (long v)))
+                (doseq [[k v] (map-indexed vector f32s)] (.putInt b (int (+ 0x1100 (* 4 k))) (unchecked-int v)))
+                bs))
+(def base-bytes (into {} (for [i (range mem-size)] [(+ D i) (bit-and 0xff (aget ^bytes pristine i))])))
+(defn value-of "The register R's value in a line's state, its own SETS first." ^long [sets r]
+  (or (get sets r) (if (= 'SP r) sp-state (let [i (.indexOf ^java.util.List xs r)] (if (neg? i) -1 (long (nth x-state i)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the records and their classes
+
+(defn enc [insn & ops] (a/encode-insn insn (vec ops) nil nil))
+(defn word-bytes [w] (mapv #(bit-and 0xff (bit-shift-right (long w) (* 8 (long %)))) (range 4)))
+(def recs (:insns (d/table)))
+(def rec-names (vec (sort (keys recs))))
+(defn class-of
+  "The class of the record INSN, for the report."
+  [insn]
+  (condp re-find insn
+    #"^(SQADD|UQADD|SQSUB|UQSUB|SQXTN|SQXTUN|UQXTN|SQDMULH|SQRDMULH|SQSHL|UQSHL|SQSHLU|SQRSHRN|UQRSHRN)" "saturating"
+    #"^(LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS|LDAPR|LDAR|STLR|LDA?X|STL?X)" "atomic"
+    #"^(LD|ST)(R|UR|P|N|1|2|3|4)|^PRFM" "load-store"
+    #"^(ADR|ADRP)$" "address"
+    #"^(SCVTF|UCVTF|FCVT|FJCVT|FMOV(SW|WS|DX|XD|XDHigh|DXHigh))" "conversion"
+    #"^F.*v[0-9]+[fi][0-9]+" "fp-vector"
+    #"^F" "fp-scalar"
+    #"^(B|BL|Bcc|BR|BLR|RET|CBN?Z[WX]|TBN?Z[WX])$" "branch"
+    #"^(MRS|MSR|HINT|NOP|DMB|DSB|ISB|CLREX|SYSxt|SVC|BRK|UDF)" "system"
+    #"^(ASRV|LSLV|LSRV|RORV|BFM|SBFM|UBFM|EXTR)" "shift-bitfield"
+    #"^(CSEL|CSINC|CSINV|CSNEG|CCMN|CCMP)" "cond"
+    #"^(MADD|MSUB|SMADDL|SMSUBL|UMADDL|UMSUBL|SMULH|UMULH|SDIV|UDIV)" "mul-div"
+    #"(v[0-9]+|vi[0-9]+|_shift|_idx|lane|gpr|_ns|_msl|One$|SHLd|MOVID|DUPi)" "neon-int"
+    "integer"))
+(def sys-ok #{NZCV FPSR FPCR DCZID})
+(defn aside
+  "Why the decoded word D is set aside by name, or nil."
+  [{:keys [insn ops]}]
+  (cond (not= :next (:kind (a/flow-of insn))) "a branch (its target the meaning judge's, §47.2)"
+        (= "SVC" insn) "a system call"
+        (and (#{"MRS" "MSR"} insn) (= TPIDR (if (= "MRS" insn) (second ops) (first ops)))) "the thread register"
+        (and (#{"MRS" "MSR"} insn) (not (sys-ok (if (= "MRS" insn) (second ops) (first ops))))) "another system register"
+        :else nil))
+(def qc-list "main's saturating forms (the records named so, scalar and vector)" #"^(SQADD|UQADD|SQSUB|UQSUB|SQXTN|SQXTUN|UQXTN|SQDMULH|SQRDMULH|SQSHL|UQSHL|SQSHLU|SQRSHRN|UQRSHRN)")
+(def row-recs "The records the table has rows for, what this harness runs (no branch, no system call)."
+  (vec (sort (filter #(and (get recs %) (= :next (:kind (a/flow-of %))) (not= "SVC" %)) (keys (:rows t))))))
+(def qc-recs
+  "Their NEON records, scalar and vector, the ones whose predicates name NEON (HasNEON): SVE's and SME's names start the same, and an
+  underscore told them apart before mach-arm64-sat-1224, which dropped NEON's own _shift and _indexed records (45) with them"
+  (vec (sort (filter #(and (re-find qc-list %) (some #{"HasNEON"} (:preds (get recs %)))) rec-names))))
+;; a word that sets NZCV, and one that reads it
+(def setters (vec (filter #(re-find #"^(ADDS|SUBS|ADCS|SBCS|ANDS|BICS|CCMP|CCMN|FCMP|FCCMP)" %) row-recs)))
+(def readers (vec (filter #(re-find #"^(CSEL|CSINC|CSINV|CSNEG|CCMP|CCMN|ADC|SBC|FCSEL|FCCMP)" %) row-recs)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the words
+
+(defn filled "A word of the record INSN: its fixed bits, the others drawn." [^Random r insn]
+  (let [[mask value] (:enc (get recs insn))] (bit-and 0xffffffff (bit-or (long value) (bit-and (bit-not (long mask)) (.nextLong r))))))
+(defn literal? [insn] (boolean (re-find #"^(LDR(W|X|SW|S|D|Q)|PRFM)l$" insn)))
+(defn rand-nth* [^Random r v] (nth v (.nextInt r (count v))))
+(defn drawn
+  "A word of the record INSN for the table: MRS and MSR of the system registers the harness keeps (NZCV, FPSR, FPCR, DCZID_EL0), the others
+  filled."
+  [^Random r insn]
+  (case insn
+    "MRS" (bit-or 0xd5200000 (bit-shift-left (long (rand-nth* r (vec sys-ok))) 5) (.nextInt r 31))
+    "MSR" (bit-or 0xd5000000 (bit-shift-left (long (rand-nth* r [NZCV FPSR FPCR])) 5) (.nextInt r 31))
+    ;; DC ZVA, the one SYS the table has a row for (its address set by sets-for)
+    "SYSxt" (bit-or 0xd50b7420 (.nextInt r 31))
+    ;; a literal a few words back, in the code before it (bits 23:5, words)
+    (if (literal? insn)
+      (bit-or (bit-and (filled r insn) (bit-not (bit-shift-left 0x7ffff 5))) (bit-shift-left (bit-and (- (+ 1 (.nextInt r 48))) 0x7ffff) 5))
+      (filled r insn))))
+(defn scale-of "The units of an offset of type TY: uimm12s8's 8, simm7s16's 16, simm9's 1." ^long [ty]
+  (if-let [[_ s] (re-find #"imm\d+s(\d+)$" (str ty))] (parse-long s) 1))
+(defn sets-for
+  "{REGISTER VALUE} that puts the decoded memory word DD's address inside the pages: its base (and a register offset's index, small), 16
+  bytes aligned; {} for any other word."
+  [^Random r dd]
+  (let [{:keys [insn ops]} dd sl (d/slots-of insn) names (mapv :name sl)
+        at (fn [n] (let [i (.indexOf ^java.util.List names n)] (when-not (neg? i) (nth ops i))))
+        base (at "Rn") rn-type (some #(when (= "Rn" (:name %)) (:type %)) sl)]
+    (cond
+      (and (= "SYSxt" insn) (= [3 7 4 1] (take 4 ops)) (not= (quote XZR) (nth ops 4))) {(nth ops 4) (+ D 0x800 (* 64 (.nextInt r 0x18)))}
+      (or (:data dd) (nil? base) (not (#{"GPR64sp" "GPR64sp0"} rn-type)) (not (#{"atomic" "load-store"} (class-of insn))) (literal? insn))
+      {}
+      :else
+      (let [off (some (fn [s] (when (and (#{"offset" "imm"} (:name s)) (integer? (at (:name s)))) (* (long (at (:name s))) (scale-of (:type s))))) sl)
+            indexed (re-find #"(pre|post)$" insn)
+            spot (+ D 0x800 (* 16 (.nextInt r 0x60)))
+            rm (at "Rm")]
+        (cond-> {}
+          true (assoc base (if (and off (not indexed)) (- spot (long off)) (+ spot 0x600)))
+          (and rm (not= rm base) (re-find #"ro[WX]$" insn) (not (#{'XZR 'WZR} rm))) (assoc ({(quote W29) (quote FP) (quote W30) (quote LR)} rm (symbol (str/replace (str rm) #"^W" "X"))) (* 8 (.nextInt r 16))))))))
+(defn flags-of [^Random r]
+  {:nzcv (.nextInt r 16) :fpsr (bit-or (if (.nextBoolean r) (bit-shift-left 1 27) 0) (if (zero? (.nextInt r 4)) (bit-and 0x9f (.nextInt r 256)) 0))
+   :mode (.nextInt r 4)})
+(defn line-of "A line: its words (one, or a pair), the flags it starts from and its own registers." [^Random r ws]
+  {:ws (vec ws) :f (flags-of r) :set (let [dd (a/decode-at (word-bytes (first ws)) 0)] (if (:data dd) {} (sets-for r dd)))})
+(defn gen
+  "N lines of SEED: every record of TARGETS EACH times first, then lines weighted toward the rows: a row's record filled (75 in 100), a pair
+  of a word that sets NZCV and one that reads it (10), any record filled (10), any word (5). The first round's TARGETS: UQSUB and UQXTN,
+  every record of main's saturating forms and MRS of FPSR, ADD and SUB of an immediate with every shift (two reserved: no instruction),
+  then every row's record."
+  [n sd targets each]
+  (let [r (Random. (long sd))
+        firsts (for [i targets _ (range each)] [(drawn r i)])]
+    (vec (take n (concat (map #(line-of r %) firsts)
+                         (repeatedly #(line-of r (let [p (.nextInt r 100)]
+                                                   (cond (< p 75) [(drawn r (rand-nth* r row-recs))]
+                                                         (< p 85) [(drawn r (rand-nth* r setters)) (drawn r (rand-nth* r readers))]
+                                                         (< p 95) [(filled r (rand-nth* r rec-names))]
+                                                         :else [(bit-and 0xffffffff (.nextLong r))])))))))))
+(defn with-qc "The line L starting with QC (FPSR's bit 27) Q, 0 or 1." [l q]
+  (update-in l [:f :fpsr] #(if (zero? (long q)) (bit-and (long %) (bit-not (bit-shift-left 1 27))) (bit-or (long %) (bit-shift-left 1 27)))))
+(defn field "The word W of the record INSN with its operand NM's fields V (the table's :enc: [NAME FROM-BIT AT WIDTH] ...)." [w insn nm v]
+  (reduce (fn [w [n from at width]]
+            (if (= n nm)
+              (let [m (dec (bit-shift-left 1 (long width)))]
+                (bit-or (bit-and (long w) (bit-not (bit-shift-left m (long at)))) (bit-shift-left (bit-and (bit-shift-right (long v) (long from)) m) (long at))))
+              w))
+          w (nth (:enc (get recs insn)) 2)))
+(defn width-of "The lanes' width of a saturating record, by its name: v8i16's 16, the scalar b's 8." ^long [insn]
+  (if-let [[_ b] (re-find #"v\d+i(\d+)" insn)] (parse-long b) (case (last insn) \b 8 \h 16 \s 32 \d 64)))
+(def doubling "SQDMULH's and SQRDMULH's records, which saturate only where both lanes are the least" (vec (filter #(re-find #"^SQR?DMULH" %) qc-recs)))
+(def reg-shifts "SQSHL's and UQSHL's by a register, by the signed low byte of Rm's lane" (vec (filter #(re-find #"^[SU]QSHLv\d+i\d+$" %) qc-recs)))
+(defn counts
+  "A vector register whose W-bit lanes' low bytes are the counts past the width either way, -128, -W, W and 127, from the R-th (the scalar's
+  lane 0 takes each by R), their upper bytes 0x5a (ignored)."
+  [w r]
+  (lanes w (for [j (range (quot 128 (long w)))]
+             (bit-or (nth [0x80 (- 256 (long w)) w 0x7f] (mod (+ j (long r)) 4)) (bit-and 0x5a5a5a5a5a5a5a00 (if (= 64 (long w)) -1 (dec (bit-shift-left 1 (long w)))))))))
+(defn first-lines
+  "The fixed lines first: MRS of FPSR, ADD and SUB of an immediate with every shift, pairs; every saturating record twice, from QC clear and
+  from QC set (mach-arm64-sat-1224); the doubling pair by name, Rn and Rm the same register of least lanes (Q12's 16-bit lanes 0x8000, Q15's
+  lane 0 0x80000000), idx 0, from both QC states; each register shift with Rm Q30 set to the counts past the width, four rotations, and
+  those of 64-bit lanes to 33 and -40; then
+  lines of SEED toward the rows."
+  [n sd]
+  (let [r (Random. (long (+ 7 sd)))
+        fixed (concat (for [_ (range 8)] [(bit-or 0xd53b4420 (.nextInt r 31))])
+                      ;; ADD and SUB of an immediate, the shift field drawn: its two reserved values are no instruction (decode's `reserved`)
+                      (for [i ["ADDXri" "SUBXri" "ADDSWri" "SUBSXri"] _ (range 6)] [(bit-or (filled r i) (bit-shift-left (.nextInt r 4) 22))])
+                      (for [_ (range 24)] [(drawn r (rand-nth* r setters)) (drawn r (rand-nth* r readers))]))
+        sat (concat (for [i qc-recs q [0 1]] (with-qc (line-of r [(filled r i)]) q))
+                    (for [i doubling q [0 1]]
+                      (with-qc (line-of r [(-> (filled r i) (field i "Rn" (if (= 16 (width-of i)) 12 15)) (field i "Rm" (if (= 16 (width-of i)) 12 15)) (field i "idx" 0))]) q))
+                    (for [i reg-shifts k (range 4)]
+                      (assoc (with-qc (line-of r [(field (filled r i) i "Rm" 30)]) (mod k 2)) :set {'Q30 (counts (width-of i) k)}))
+                    ;; a 64-bit lane's counts between 32 and 63 either way, 33 and -40, each in lane 0 once: no other line holds one; Rn Q30 as
+                    ;; well: the lane of 33 its upper bytes 0, so that 33 moves it left without saturating, the lane of -40 its upper bytes
+                    ;; 0x5a, so that 40 to the right leaves some
+                    (for [i reg-shifts :when (= 64 (width-of i)) k (range 2)]
+                      (assoc (with-qc (line-of r [(-> (filled r i) (field i "Rn" 30) (field i "Rm" 30))]) k)
+                             :set {'Q30 (lanes 64 (for [j (range 2)] (nth [33 0x5a5a5a5a5a5a5ad8] (mod (+ j k) 2))))})))
+        lines (concat (map #(line-of r %) fixed) sat)]
+    (vec (take n (concat lines (gen (- n (count lines)) sd row-recs 1))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the processor's executable
+
+(def NOP 0xd503201f)
+(defn mov16 [x n] (concat (enc "MOVZXi" x (bit-and (long n) 0xffff) 0) (enc "MOVKXi" x x (bit-and (bit-shift-right (long n) 16) 0xffff) 16)))
+(defn mov64 [x n] (concat (enc "MOVZXi" x (bit-and (long n) 0xffff) 0)
+                          (mapcat #(enc "MOVKXi" x x (bit-and (bit-shift-right (long n) (long %)) 0xffff) %) [16 32 48])))
+(defn head [{:keys [nzcv fpsr mode]}]
+  (concat (enc "MOVZXi" 'X0 (bit-shift-right D 16) 16) (enc "MOVZXi" 'X1 (bit-shift-right P 16) 16) (enc "MOVZXi" 'X2 (quot mem-size 16) 0)
+          (enc "LDPXpost" 'X1 'X3 'X4 'X1 2) (enc "STPXpost" 'X0 'X3 'X4 'X0 2) (enc "SUBSXri" 'X2 'X2 1) (enc "Bcc" 1 -3)
+          (enc "MOVZXi" 'X28 (bit-shift-right S 16) 16)
+          (enc "MOVZXi" 'X0 (bit-shift-left (long nzcv) 12) 16) (enc "MSR" NZCV 'X0)
+          (mov16 'X0 fpsr) (enc "MSR" FPSR 'X0)
+          (enc "MOVZXi" 'X0 (bit-shift-left (long mode) 6) 16) (enc "MSR" FPCR 'X0)
+          (mapcat (fn [i] (enc "LDRQui" (qs i) 'X28 (+ 16 i))) (range 32))
+          (enc "LDRXui" 'X0 'X28 31) (enc "ADDXri" 'SP 'X0 0)
+          (mapcat (fn [i] (enc "LDRXui" (xs i) 'X28 i)) (remove #{28} (range 31)))
+          (enc "LDRXui" 'X28 'X28 28)))
+(def set-room "The bytes of a block's own registers, NOPs after them." 64)
+(defn vreg? "Whether R names a vector register (Q0-Q31)." [r] (str/starts-with? (str r) "Q"))
+(defn own
+  "A block's own registers SETS: SP and a vector register by X28, which is loaded again after them (a Q's 128 bits by fmov of its two
+  halves: mach-arm64-sat-1224's counts of a register shift), the X registers by their moves."
+  [sets]
+  (let [sp (get sets 'SP) back (concat (enc "MOVZXi" 'X28 (bit-shift-right S 16) 16) (enc "LDRXui" 'X28 'X28 28))
+        bs (concat (when sp (concat (mov64 'X28 sp) (enc "ADDXri" 'SP 'X28 0) back))
+                   (mapcat (fn [[q v]] (let [v (biginteger v)]
+                                         (concat (mov64 'X28 (.longValue v)) (enc "FMOVXDr" (symbol (str "D" (subs (str q) 1))) 'X28)
+                                                 (mov64 'X28 (.longValue (.shiftRight v 64))) (enc "FMOVXDHighr" q 'X28 0) back)))
+                           (filter (comp vreg? key) sets))
+                   (mapcat (fn [[x v]] (mov64 x v)) (remove (comp vreg? key) (dissoc sets 'SP))))]
+    (when (> (count bs) set-room) (throw (ex-info "too many registers of a line's own" {:sets sets})))
+    (concat bs (mapcat (fn [_] (word-bytes NOP)) (range (quot (- set-room (count bs)) 4))))))
+(defn tail [k]
+  (concat (enc "MSR" TPIDR 'X0) (enc "MOVZXi" 'X0 (bit-shift-right SLOT 16) 16)
+          (mapcat (fn [i] (enc "STRXui" (xs i) 'X0 i)) (range 1 31))
+          (enc "MRS" 'X1 TPIDR) (enc "STRXui" 'X1 'X0 0)
+          (enc "ADDXri" 'X1 'SP 0) (enc "STRXui" 'X1 'X0 31)
+          (enc "MRS" 'X1 NZCV) (enc "STRXui" 'X1 'X0 32) (enc "MRS" 'X1 FPSR) (enc "STRXui" 'X1 'X0 33) (enc "MRS" 'X1 FPCR) (enc "STRXui" 'X1 'X0 34)
+          (mov16 'X1 k) (enc "STRXui" 'X1 'X0 35)
+          (mapcat (fn [i] (enc "STRQui" (qs i) 'X0 (+ 18 i))) (range 32))
+          (enc "MSR" FPCR 'XZR) (enc "MSR" FPSR 'XZR)
+          (enc "MOVZXi" 'X1 (bit-shift-right SLOT 16) 16) (enc "MOVZXi" 'X2 slot-size 0) (enc "MOVZXi" 'X0 1 0) (enc "MOVZXi" 'X8 64 0) (enc "SVC" 0)
+          (enc "MOVZXi" 'X1 (bit-shift-right D 16) 16) (enc "MOVZXi" 'X2 mem-size 0) (enc "MOVZXi" 'X0 1 0) (enc "SVC" 0)))
+(def lead (+ (count (head {:nzcv 0 :fpsr 0 :mode 0})) set-room))
+(def block-size (+ lead 8 (count (tail 0))))
+(defn block-at ^long [k] (+ code-at (* (long k) (long block-size))))
+(def the-end (concat (enc "MOVZXi" 'X0 0 0) (enc "MOVZXi" 'X8 93 0) (enc "SVC" 0)))
+
+(defn put-ints [^ByteBuffer b xs] (doseq [x xs] (.put b (unchecked-byte x))))
+(defn state-image []
+  (let [b (.order (ByteBuffer/allocate 768) ByteOrder/LITTLE_ENDIAN)]
+    (doseq [x x-state] (.putLong b (long x))) (.putLong b (long sp-state))
+    (doseq [q q-state] (.putLong b (.longValue ^BigInteger q)) (.putLong b (.longValue (.shiftRight ^BigInteger q 64))))
+    (.array b)))
+(defn write-executable "The blocks of the lines LS at PATH, and their code's bytes." [path ls]
+  (let [code (byte-array (vec (concat (apply concat (for [[k {:keys [ws f set]}] (map-indexed vector ls)]
+                                                     (concat (head f) (own set) (word-bytes (first ws)) (word-bytes (or (second ws) NOP)) (tail k))))
+                                      the-end)))
+        st (state-image) up (fn [n] (* 0x1000 (quot (+ (long n) 0xfff) 0x1000)))
+        p-off (up (+ 0x1000 (alength code))) s-off (up (+ p-off mem-size)) total (+ s-off (alength ^bytes st))
+        b (.order (ByteBuffer/allocate (int total)) ByteOrder/LITTLE_ENDIAN)]
+    (put-ints b [0x7f 0x45 0x4c 0x46 2 1 1 0 0 0 0 0 0 0 0 0])
+    (.putShort b (short 2)) (.putShort b (short 183)) (.putInt b 1) (.putLong b code-at) (.putLong b 64) (.putLong b 0) (.putInt b 0)
+    (doseq [v [64 56 5 64 0 0]] (.putShort b (short v)))
+    (doseq [[fl off addr fsz msz] [[5 0x1000 code-at (alength code) (alength code)] [4 p-off P mem-size mem-size] [4 s-off S (alength ^bytes st) (alength ^bytes st)]
+                                   [6 0 D 0 mem-size] [6 0 SLOT 0 0x1000]]]
+      (.putInt b 1) (.putInt b (int fl)) (doseq [v [off addr addr fsz msz 0x1000]] (.putLong b (long v))))
+    (.position b 0x1000) (.put b code) (.position b (int p-off)) (.put b ^bytes pristine) (.position b (int s-off)) (.put b ^bytes st)
+    (java.nio.file.Files/write (.toPath (File. (str path))) (.array b) (make-array java.nio.file.OpenOption 0))
+    (.setExecutable (File. (str path)) true)
+    code))
+
+(defn run-from "The executable at PATH from block K (its entry moved): [STATUS RECORDS], RECORDS {BLOCK BYTES}." [path k]
+  (let [f (java.io.RandomAccessFile. (str path) "rw")]
+    (.seek f 24) (.write f (byte-array (word-bytes (block-at k)))) (.write f (byte-array (word-bytes (bit-shift-right (block-at k) 32)))) (.close f))
+  (let [out (File. (str path ".out"))
+        p (.start (doto (ProcessBuilder. ^java.util.List [(str path)]) (.redirectOutput out) (.redirectError (File. (str path ".err")))))
+        st (if (.waitFor p 30 TimeUnit/SECONDS) (.exitValue p) (do (.destroyForcibly p) (.waitFor p) :timeout))
+        bs (java.nio.file.Files/readAllBytes (.toPath out)) one (+ slot-size mem-size)]
+    [st (into (sorted-map) (for [i (range (quot (alength bs) one)) :let [b (.order (ByteBuffer/wrap bs (int (* i one)) (int one)) ByteOrder/LITTLE_ENDIAN)]]
+                             [(.getLong b (int (+ (* i one) 280))) (java.util.Arrays/copyOfRange bs (int (* i one)) (int (* (inc i) one)))]))]))
+
+(defn processor
+  "Each block's answer: {K {:state BYTES} or {:signal N} or {:stopped WHY}}, the executable run again past each block that ends it."
+  [path n]
+  (loop [k 0 acc {}]
+    (if (>= k n)
+      acc
+      (let [[st rs] (run-from path k)
+            acc (into acc (for [[i b] rs] [i {:state b}]))
+            nxt (if (seq rs) (inc (long (key (last rs)))) k)]
+        (cond (>= nxt n) acc
+              (= 0 st) (recur n acc)
+              ;; the block that ended the run: its signal (Java's status for a process ended by one is 128 and it), or the alarm
+              :else (recur (inc nxt) (assoc acc nxt (if (= :timeout st) {:stopped "no end within 30 s"} {:signal (- (long st) 128)}))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table's side
+
+(def ^:dynamic *code* nil)
+(defn decoded "What the table says of the word W: {:none true}, {:no-row INSN}, {:aside WHY} or the decoded word." [w]
+  (let [dd (a/decode-at (word-bytes w) 0)]
+    (cond (:data dd) {:none true}
+          (not (contains? (:rows t) (:insn dd))) {:no-row (:insn dd)}
+          :else (if-let [why (aside dd)] {:aside why :insn (:insn dd)} (update dd :ops vec)))))
+(defn step
+  "The decoded word DD at PC by its row from the state S0: {:refused WHY}, {:run WHY}, {:trap WHY}, {:threw WHY} or {:state E}."
+  [{:keys [insn ops]} pc s0]
+  (let [nx (+ (long pc) 4)
+        place? (or (= "ADR" insn) (literal? insn))
+        whole (when place? (+ (long pc) (* (if (= "ADR" insn) 1 4) (long (nth ops 1)))))
+        ss (try (if whole (m/instance t insn (assoc ops 1 :target) nil {:pc pc :next nx :target whole}) (m/instance t insn ops nil {:pc pc :next nx}))
+                (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e))))]
+    (if (string? ss)
+      {:refused ss}
+      (let [lit (when (and (literal? insn) whole (<= code-at whole) (< (+ (long whole) 16) (+ code-at (alength ^bytes *code*))))
+                  (into {} (for [i (range 16)] [(+ (long whole) i) (bit-and 0xff (aget ^bytes *code* (int (+ (- (long whole) code-at) i))))])))
+            s0 (update s0 :bytes merge lit)
+            e (try (binding [fl/*tiny-before* (= :before (:tininess (:float t)))] (m/run ss s0))
+                   (catch arbace.lang.ExceptionInfo x (if (:asm/class (ex-data x)) (.getMessage x) (throw x)))
+                   ;; a failure of the run's own, no refusal by name: a fault of ours
+                   (catch ArithmeticException x {:threw (str x)}))]
+        (cond (string? e) {:run e}
+              (:threw e) e
+              (:trap e) {:trap (str (:trap e))}
+              :else {:state e :outside (> (count (:bytes e)) (count (:bytes s0)))})))))
+(defn table-run
+  "The line L of block K by its rows from its state: the first word's answer, or the second's from the first's state; :insn and :ops, of the
+  words joined by a plus."
+  [{:keys [ws f set]} k]
+  (let [{:keys [nzcv fpsr mode]} f
+        ds (mapv decoded ws)
+        label (fn [o] (assoc o :insn (str/join "+" (map #(or (:insn %) (:no-row %) "?") ds)) :ops (mapv :ops ds) :insns (mapv :insn ds)))]
+    (if-let [o (first (filter #(or (:none %) (:no-row %) (:aside %)) ds))]
+      (label o)
+      (let [s0 (merge (zipmap xs x-state) (zipmap qs q-state)
+                      {'SP sp-state 'TPIDR_EL0 0 'FPCR (bit-shift-left (long mode) 22) :bytes base-bytes}
+                      set
+                      (zipmap '[N Z C V] (map #(bit-and 1 (bit-shift-right (long nzcv) (long %))) [3 2 1 0]))
+                      (zipmap fpsr-cells (map #(bit-and 1 (bit-shift-right (long fpsr) (long %))) fpsr-bits)))
+            pc (+ (block-at k) (long lead))
+            o1 (step (first ds) pc s0)]
+        (label (if (and (:state o1) (second ds))
+                 (let [o2 (step (second ds) (+ pc 4) (:state o1))] (assoc o2 :outside (or (:outside o1) (:outside o2))))
+                 o1))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the comparison
+
+(def two64 (.shiftLeft BigInteger/ONE 64))
+(defn u64 ^BigInteger [v] (.mod (biginteger v) ^BigInteger two64))
+(defn hx [v] (if (= :undefined v) "?" (.toString (.mod (biginteger v) (.shiftLeft BigInteger/ONE 128)) 16)))
+(defn read-processor [^bytes bs]
+  (let [b (.order (ByteBuffer/wrap bs) ByteOrder/LITTLE_ENDIAN) fp (.getLong b 264) nz (.getLong b 256)]
+    (merge (zipmap xs (map #(.getLong b (int (* 8 %))) (range 31)))
+           {'SP (.getLong b 248) 'FPCR (.getLong b 272) :fpsr-rest (bit-and fp (bit-not 0x800009f))}
+           (zipmap '[N Z C V] (map #(bit-and 1 (bit-shift-right nz (long %))) [31 30 29 28]))
+           (zipmap fpsr-cells (map #(bit-and 1 (bit-shift-right fp (long %))) fpsr-bits))
+           (zipmap qs (for [i (range 32)] (.or (.shiftLeft (u64 (.getLong b (int (+ 296 (* 16 i))))) 64) (u64 (.getLong b (int (+ 288 (* 16 i))))))))
+           {:memory (java.util.Arrays/copyOfRange bs (int slot-size) (int (+ slot-size mem-size)))})))
+(defn differences "[CELL PROCESSOR OURS] where the statements E and the processor's state P differ, E's undefined cells apart." [e p]
+  (vec (concat (for [c (concat xs '[SP N Z C V] fpsr-cells '[FPCR]) :let [w (get e c) g (get p c)]
+                     :when (and (some? w) (not= :undefined w) (not= (u64 w) (u64 g)))]
+                 [c (hx g) (hx w)])
+               (for [q qs :let [w (get e q) g (get p q)] :when (and (some? w) (not= :undefined w) (not= (.mod (biginteger w) (.shiftLeft BigInteger/ONE 128)) g))]
+                 [q (hx g) (hx w)])
+               (when-not (zero? (long (:fpsr-rest p))) [[:fpsr-rest (hx (:fpsr-rest p)) "0"]])
+               (take 4 (for [i (range mem-size) :let [g (bit-and 0xff (aget ^bytes (:memory p) i)) w (get (:bytes e) (+ D i))]
+                             :when (and (some? w) (not= :undefined w) (not= g (long w)))]
+                         [(str "@" (Long/toHexString (+ D i))) (hx g) (hx w)])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a round: its lines run both ways and judged
+
+(def kinds (atom (array-map))) (def n (atom (sorted-map))) (def runs (atom (sorted-set)))
+(def met "{RECORD COUNT}: the records compared on both sides" (atom {}))
+(def named "{RECORD #{WHAT}}: the records met only by a name that set them aside" (atom {}))
+(def qc (atom (sorted-map))) (def qc-none (atom (sorted-set)))
+(defn count! [k] (swap! n update k (fnil inc 0)))
+(defn add! [kind name cell detail] (swap! kinds update [kind name cell] (fnil conj []) detail))
+(defn by-name! [o what] (doseq [i (:insns o) :when i] (swap! named update i (fnil conj #{}) what)) (count! what))
+
+(defn round! [tag ls]
+  (let [exe (str work "/" tag)
+        ;; the lines the processor need not run: no row, set aside by name
+        keep? (fn [l] (let [ds (map decoded (:ws l))]
+                        (doseq [x ds :when (and (:no-row x) (re-find qc-list (:no-row x)))] (swap! qc-none conj (:no-row x)))
+                        (if-let [o (first (filter #(or (:no-row %) (:aside %)) ds))]
+                          (do (count! (or (:aside o) "no row")) false)
+                          true)))
+        ls (vec (filter keep? ls))
+        code (write-executable exe ls)
+        cpu (processor exe (count ls))]
+    (binding [*code* code]
+      (doseq [[k l] (map-indexed vector ls)
+              :let [{:keys [ws f set]} l o (table-run l k) c (get cpu k) hw (str/join "+" (map #(format "%08x" %) ws))
+                    fl (str "nzcv=" (:nzcv f) " qc=" (bit-and 1 (bit-shift-right (long (:fpsr f)) 27)) " mode=" (:mode f) (when (seq set) (str " " (pr-str set))))
+                    nm (:insn o) head (str hw " " nm " " (pr-str (:ops o)) " " fl)
+                    rn (fn [] (let [dd (first (:ops o)) x (last dd)] (value-of set x)))]]
+        (cond
+          (:none o) (if (:signal c) (count! (str "no instruction, the processor's signal " (:signal c)))
+                        (do (count! "no instruction, which the processor runs (CONSTRAINED UNPREDICTABLE)") (swap! runs conj hw)))
+          (:refused o) (by-name! o "a refusal by name")
+          (:threw o) (add! "ours throws, no refusal by name" nm "-" (str head " " (:threw o)))
+          (:run o) (by-name! o (if (re-find #"no byte|byte of no" (:run o)) "an address outside the pages, by name" "a run stopped by name"))
+          ;; FPCR's controls but its rounding mode: a write of one is a trap by name where the processor goes on (crs23-fpcr-1223, so that no
+          ;; lowered program holds a value the rows do not read)
+          (and (:trap o) (:state c) (str/starts-with? (:trap o) "FPCR: a control other than the rounding mode"))
+          (by-name! o "FPCR's other controls, a trap by name where the processor goes on (crs23-fpcr-1223)")
+          (:trap o) (do (by-name! o "a trap by name") (when (:state c) (add! "ours stops, the processor goes on" nm "-" (str head " " (:trap o)))))
+          (:outside o)
+          (if (:signal c) (by-name! o "a store outside the pages, the processor's signal") (add! "ours stores outside the pages, the processor goes on" nm "-" head))
+          ;; a store-exclusive with no reservation fails and writes nothing (ours, the Arm ARM's); whether its address is still translated, and
+          ;; faults, is IMPLEMENTATION DEFINED: this processor faults
+          (and (= 11 (:signal c)) (re-find #"^ST(L?)X(R|P)" (str nm)) (not (<= D (rn) (+ D mem-size -1))))
+          (by-name! o "a failing store-exclusive outside the pages, the processor's fault (IMPLEMENTATION DEFINED)")
+          (:stopped c) (add! "the processor does not end" nm "-" head)
+          (:signal c) (add! (str "the processor stops, signal " (:signal c)) nm "-" head)
+          (nil? c) (add! "no answer of the processor" nm "-" head)
+          :else (let [p (read-processor (:state c)) dd (differences (:state o) p)]
+                  (count! (if (second ws) "compared, a pair" "compared"))
+                  (doseq [i (:insns o)] (swap! met update i (fnil inc 0)))
+                  (doseq [i (:insns o) :when (re-find qc-list i)]
+                    (swap! qc update [i (bit-and 1 (bit-shift-right (long (:fpsr f)) 27)) (get p 'QC)] (fnil inc 0)))
+                  (when (seq dd)
+                    (count! "differ")
+                    (add! "differs" nm (str (first (first dd))) (str head " " (str/join "; " (for [[cell g w] dd] (str cell " " g ", ours " w))))))))))
+    (count ls)))
+
+(defn unmet [] (vec (remove #(contains? @met %) row-recs)))
+(defn by-class [rs] (into (sorted-map) (frequencies (map class-of rs))))
+
+(let [given (str/includes? count-asked ",")
+      ls (if given
+           (let [r (Random. 0)] (vec (for [h (str/split count-asked #",") :when (seq h)]
+                                       (assoc (line-of r (map #(Long/parseLong % 16) (str/split h #"\+"))) :f {:nzcv 0 :fpsr 0 :mode 0}))))
+           (first-lines (parse-long count-asked) seed))]
+  (round! "r0" ls)
+  (when-not given
+    (loop [i 1]
+      (let [u (unmet)]
+        (println (str "   after round " (dec i) ": " (count @met) " of " (count row-recs) " rows' records met; unmet by class " (pr-str (by-class u))))
+        (when (and (<= i rounds) (seq u))
+          (round! (str "r" i) (gen (* 6 (count u)) (+ seed (* 1000 i)) u 6))
+          (recur (inc i))))))
+  (let [u (unmet) only (remove #(contains? @met %) (keys @named))]
+    (doseq [[[kind name cell] v] @kinds] (println (str "   FAIL " kind " " name " " cell ": " (count v) ", the first " (first v))))
+    (println (str "   rows' records met by class " (pr-str (by-class (keys @met))) "; unmet " (pr-str (by-class u))))
+    (println (str "   unmet, set aside by name only: " (count only) " "
+                  (str/join " " (for [i (sort only)] (str i " (" (str/join ", " (sort (get @named i))) ")")))))
+    (println (str "   unmet, never set aside either: " (str/join " " (sort (remove (set only) u)))))
+    (println (str "   QC, the saturating words compared ([RECORD QC-BEFORE QC-AFTER] COUNT): " (pr-str @qc)))
+    (println (str "   QC, the saturating records drawn that have no row: " (count @qc-none) " " (str/join " " @qc-none)))
+    ;; each saturating record from both QC states (mach-arm64-sat-1224): those compared from one alone, or from neither, with a row
+    (let [from (reduce (fn [m [[i b _] _]] (update m i (fnil conj #{}) b)) {} @qc)
+          one (sort (for [i qc-recs :when (contains? (:rows t) i) :when (not= #{0 1} (get from i))] (str i (pr-str (vec (sort (get from i)))))))]
+      (println (str "   QC, the saturating records with a row not compared from both QC states: " (count one) " " (str/join " " one))))
+    (when (seq @runs) (println (str "   no instruction to the table, run by the processor: " (count @runs) " " (str/join " " (take 12 @runs)))))
+    (println (str "core.asm arm64 words: " (str/join ", " (for [[k c] (sort-by (comp - val) @n)] (str c " " k))) "; "
+                  (count @met) " of " (count row-recs) " rows' records met; " (count @kinds) " kinds that fail")))
+  (shutdown-agents)
+  (System/exit (if (or (seq @kinds) (not (some #(str/starts-with? (key %) "compared") @n))) 1 0)))

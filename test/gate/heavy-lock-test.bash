@@ -34,6 +34,8 @@
 #  16. a signal (TERM, HUP) to a job's process group: heavy-lock exits 143 with its group removed (a fake root); the control
 #      HEAVY_LOCK_TEST_OLD_SIG (the version before, a bin/heavy-lock) leaves it.
 #  17. the command's environment is the caller's (`root` and other names that heavy-lock assigns itself, exported by the caller).
+#  18. a first argument that begins with `-`: --status is refused by name, status 2, -h and --help print the usage, status 0, and
+#      none makes a ticket, a queue or a lock file.
 # The cgroups (cases 2b, 8, 12, 15): never the host's arbace-lock/ (its live jobs' groups): HEAVY_LOCK_CGROUP_ROOT is a parent of
 # the test's own, /sys/fs/cgroup/arbace-lock-test-PID (made with +memory +pids when the root has the memory controller and
 # this runs as root, removed at the end), else a directory with no controller (the real-cgroup cases skipped).
@@ -418,6 +420,18 @@ for held in "" 1; do
         ${held:+env ARBACE_HEAVY_HELD=1} "$HL" bash -c 'echo "$root|$lock|$all|$q|${fd-unset}|${EMPTY-unset}|$ARBACE_HEAVY_HELD|${ARBACE_HEAVY_SLOT:-none}|${slots-unset}"')
   w="/of/the/caller|l|a|two  words|9||1|$([ -n "$held" ] && echo none || echo 1)|unset"
   [ "$r" = "$w" ] && ok "17: the command has the caller's own root, lock, all, q and fd${held:+ (the lock held already)}" || bad "17: ${held:+held }the command's environment: $r, not $w"
+done
+
+# 18. a dash first: no ticket, no queue, no lock file (the lock's directory stays empty)
+mkdir -p "$T/dash"
+dash() { ARBACE_HEAVY_LOCK=$T/dash/l HEAVY_LOCK_CGROUP=0 timeout 20 "$HL" "$@" > "$T/dash.out" 2> "$T/dash.err"; }
+dash --status; st=$?
+[ $st = 2 ] && grep -q '^heavy-lock: --status: no option' "$T/dash.err" && [ -z "$(ls -A "$T/dash")" ] \
+  && ok "18: --status refused by name, status 2, no ticket made" || bad "18: --status: status $st, $(cat "$T/dash.err"), made: $(ls -A "$T/dash")"
+for a in -h --help; do
+  dash "$a"; st=$?
+  [ $st = 0 ] && grep -q '^Usage: bin/heavy-lock CMD' "$T/dash.out" && [ -z "$(ls -A "$T/dash")" ] \
+    && ok "18: $a prints the usage, status 0, no ticket made" || bad "18: $a: status $st, $(head -3 "$T/dash.out"), made: $(ls -A "$T/dash")"
 done
 
 [ "$fail" = 0 ] && echo "heavy-lock-test: passed" || echo "heavy-lock-test: FAILED"

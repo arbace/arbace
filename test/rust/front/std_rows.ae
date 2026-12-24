@@ -11,36 +11,62 @@
 ;; the choices planted wrong, each with the body that shows it
 (def ^:private faults {"rf-crate-by-span" "main" "rf-no-fragments" "numbers::{closure#0}" "rf-written-impls-alone" "pair"
                        "rf-locals-by-name" "hygiene" "rf-first-function" "either" "rf-no-parens" "assertions" "rf-spaces-everywhere" "texts"
-                       "rf-path-node" "paths::c7" "rf-box-called" "boxes::a7" "rf-own-max" "pats::a1" "rf-unsize-literal" "lits::d4" "rf-ret-region" "lits::d8" "rf-assign-fix" "items::a8::{closure#0}" "rf-fn-behind" "calls::t6" "rf-fn-any" "calls::t20" "rf-break-region" "calls::a6" "rf-pattern-alloc" "calls::sp_a" "rf-break-first" "breaks::b1" "rf-one-definition" "breaks::one_definition" "rf-first-element" "breaks::elements" "rf-variant-always" "<impl at stdrows.rs:38:56: 38:60>::hash"})
+                       "rf-path-node" "paths::c7" "rf-box-called" "boxes::a7" "rf-own-max" "pats::a1" "rf-break-object" "merged::a4" "rf-lub-region" "merged::a1"
+                       "rf-body-region" "merged::b4::{closure#0}" "rf-break-merged" "merged::k1" "rf-break-same" "merged::a6"
+                       "rf-break-static" "merged::e1" "rf-broken-erased" "merged::n5" "rf-element-region" "merged::p1"
+                       "rf-unsize-own" "own::r1" "rf-unsize-same" "again::a1" "rf-adt-bounds" "again::i1" "rf-format-names" "blocks::a1" "rf-block-derives" "blocks::d1" "rf-opaque-field" "blocks::o1" "rf-format-forms" "blocks::m1" "rf-unsize-raw" "blocks::w1" "rf-pat-ref-open" "merged::l9::{closure#0}" "rf-generalize-all" "merged::h5" "rf-unsize-pointers" "unsz::q1" "rf-object-static" "unsz::r4" "rf-unsize-sized" "sized::t1" "rf-literal-output" "nums::a1" "rf-unsize-literal" "lits::d4" "rf-ret-region" "lits::d8" "rf-assign-fix" "items::a8::{closure#0}" "rf-fn-behind" "calls::t6" "rf-fn-any" "calls::t20" "rf-break-region" "calls::a6" "rf-pattern-alloc" "calls::sp_a" "rf-break-first" "breaks::b1" "rf-one-definition" "breaks::one_definition" "rf-first-element" "breaks::elements" "rf-variant-always" "<impl at stdrows.rs:38:56: 38:60>::hash"
+                       ;; rust-silent-1224's
+                       "rf-signed-switch" "quiet::e1" "rf-packed-drops" "quiet::p2" "rf-packed-capture" "quiet::r1" "rf-derive-packed" "quiet::<impl*>::fmt"
+                       "rf-private-fields" "quiet::h1" "rf-depth-8" "quiet::d1" "rf-digit-byte" "quiet::c3" "rf-any-size-of" "quiet::c5" "rf-c-units" "quiet::c1" "rf-fn-supertrait" "quiet::cbt"})
 
 (defn- normal [t] (-> t (str/replace #"impl at [^> ]*/stdrows\.rs" "impl at stdrows.rs") (str/replace #"\{closure@[^{}]*\}" "{closure}") (str/replace #"const [^\n]*::promoted\[(\d+)\]" "const promoted[$1]") str/trimr))
 
 (defn- read-rows "{NAME TEXT} of the .mir file" [f]
   (into {} (for [b (rest (str/split (slurp f) #"(?m)^// MIR for `"))] (let [i (str/index-of b "`\n")] [(subs b 0 i) (str/trimr (subs b (+ i 2)))]))))
 
-(defn- ours "{NAME TEXT-OR-ERROR} of the program's bodies and their promoted ones; ONLY's, one row's, where given" [front-dir & [only]]
-  (binding [bc/*virtual-spans* true bc/*only* (when only (fn [nm] (= only (normal nm))))]
-    (into {} (for [[nm b err] (bc/build-program front-dir "stdrows")
-                   [k sb] (if b (get (:stages b) pass) {nm nil})]
-               [(normal k) (cond err (str "refused: " err) (:error sb) (str "refused: " (:error sb)) sb (normal (#'bc/print-text sb)) :else "not built")]))))
+(defn- texts "{NAME TEXT-OR-ERROR} of the bodies build-program gives and their promoted ones" [got]
+  (into {} (for [[nm b err] got
+                 [k sb] (if b (get (:stages b) pass) {nm nil})]
+             [(normal k) (cond err (str "refused: " err) (:error sb) (str "refused: " (:error sb)) sb (normal (#'bc/print-text sb)) :else "not built")])))
+
+(defn- one-row [row] (fn [nm] (= row (normal nm))))
+
+(defn- ours "texts of the program's bodies; ONLY's, one row's, where given" [front-dir & [only]]
+  (binding [bc/*virtual-spans* true bc/*only* (when only (one-row only))] (texts (bc/build-program front-dir "stdrows"))))
+
+(defn- ours-rounds
+  "texts of the whole program, then of each of FAULTS' [FAULT ROW] row with the fault planted in what is done a body (typeck, build, the
+  passes): one program read for all"
+  [front-dir faults]
+  (binding [bc/*virtual-spans* true
+            bc/*rounds* (into [(fn [build] (texts (build)))]
+                              (for [[f row] faults] (fn [build] (binding [tc/*fault* f c/*fault* f bc/*only* (one-row row)] (texts (build))))))]
+    (bc/build-program front-dir "stdrows")))
 
 (defn- wrong "The rows whose body is not rustc's" [want got]
-  (vec (for [[k w] (sort want) :let [g (get got k "not built")] :when (not= (#'bc/alloc-ids-normal w) (#'bc/alloc-ids-normal g))] [k w g])))
+  (vec (for [[k w] (sort want) :let [g (get got k "not built")] :when (not= (#'bc/crate-hash-normal w) (#'bc/crate-hash-normal g))] [k w g])))
 
 (defn -main [front-dir mir & [built]]
   (if built
     (let [rows (#'bc/oracle-bodies (File. (str built "/stdrows")) pass)]
-      (spit mir (apply str (for [[k t] (sort rows)] (str "// MIR for `" (normal k) "`\n" (normal t) "\n\n"))))
+      ;; (an array length's own body is not the front's to build here: `an anonymous constant`)
+      (spit mir (apply str (for [[k t] (sort rows) :when (not (re-find #"^quiet::c\d::\{constant#" (normal k)))] (str "// MIR for `" (normal k) "`\n" (normal t) "\n\n"))))
       (println (str "std-rows: " (count rows) " bodies written")))
-    (let [want (read-rows mir) bad (wrong want (ours front-dir))]
+    (let [want (read-rows mir)
+          ;; (a derive's impl by its place in the file: `*` for it)
+          row-of (fn [row] (if (str/includes? row "*") (let [[a b] (str/split row #"\*")] (first (filter #(and (str/starts-with? % a) (str/ends-with? % b)) (sort (keys want))))) row))
+          ;; (STD_ROWS_FAULTS=F,..: those faults alone, by hand)
+          planted-faults (if-let [o (System/getenv "STD_ROWS_FAULTS")] (select-keys faults (str/split o #",")) faults)
+          fs (vec (for [[f row] (sort planted-faults)] [f (row-of row)])) [all & planted] (ours-rounds front-dir fs) bad (wrong want all)
+          seen? (fn [row got] (and (get got row) (get want row) (seq (wrong {row (get want row)} {row (get got row)}))))]
       (doseq [[k w g] bad]
         (println "FAIL" k)
         (if (str/includes? g "\n") (println "  " (pr-str (#'bc/first-diff (#'bc/alloc-ids-normal w) (#'bc/alloc-ids-normal g)))) (println "  " g)))
-      (let [quiet (vec (for [[f row] (sort faults)
-                             :let [g (get (binding [tc/*fault* f c/*fault* f] (ours front-dir row)) row)]
-                             :when (or (nil? g) (nil? (get want row)) (empty? (wrong {row (get want row)} {row g})))]
+      ;; (a fault not seen so may be of the reading, the expansion or what a program keeps: a program of its own)
+      (let [quiet (vec (for [[[f row] got] (map vector fs planted)
+                             :when (not (or (seen? row got) (seen? row (binding [tc/*fault* f c/*fault* f] (ours front-dir row)))))]
                          f))]
         (doseq [f quiet] (println "FAIL the fault" f "is not seen"))
         (println (str "std-rows: " (if (or (zero? (count want)) (seq bad) (seq quiet)) "FAILED" "passed") ": " (- (count want) (count bad)) " of " (count want)
-                      " bodies rustc's, " (- (count faults) (count quiet)) " of " (count faults) " planted faults seen"))
+                      " bodies rustc's, " (- (count planted-faults) (count quiet)) " of " (count planted-faults) " planted faults seen"))
         (System/exit (if (or (zero? (count want)) (seq bad) (seq quiet)) 1 0))))))

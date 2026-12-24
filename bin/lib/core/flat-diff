@@ -27,6 +27,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/core/named.bash" || exit 1
+. "$root/bin/lib/atomic-build.bash" || exit 1   # ab_read: .tmp/core-flat/go read under flat-build's lock
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
@@ -35,6 +36,7 @@ case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
 base=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel}/flat-diff
 kept_list=$root/test/core/kernel/flat-diff-kept.txt
 . "$root/bin/lib/core/native-floor"   # nf_judge, nf_all_kinds: the kept seeds' native floors (SPEC.md §58.6)
+. "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$base" flat-diff || exit 1   # one run at a time in its work directory (workdir-lock-1224)
 fams= fams_given= from=0 count=20 roads=ci,eval,go,native-off,native-block,native-loop jobs=${CORE_KERNEL_JOBS:-3} keep= mode=run pack=
 while [ $# -gt 0 ]; do
   case $1 in
@@ -78,7 +80,10 @@ fd_one() {
 fd_shard() {
   local w=$1 m=$2 exe=$3 arch=${4:-} p
   mkdir -p "$m/shard"
-  for p in ci crt emu x86i cix86; do [ -d "$m/$p" ] || cp -r "$root/.tmp/core-flat/go/$p" "$m/"; done
+  # .tmp/core-flat/go read under flat-build's lock, shared (bin/lib/atomic-build.bash): flat-build removes and prints it again
+  # under that lock, held exclusively by no caller of this
+  local cps=(); for p in ci crt emu x86i cix86; do [ -d "$m/$p" ] || cps+=("$root/.tmp/core-flat/go/$p"); done
+  [ ${#cps[@]} = 0 ] || ab_read "$root/.tmp/core-flat/build.lock" flat-diff cp -r "${cps[@]}" "$m/" || return 1
   printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod"
   awk -F'\t' '$3 == "ok" { print $2 }' "$m/translate.tsv" > "$m/built"
   {
@@ -403,9 +408,14 @@ run_pack() {
   [ -n "$fams" ] || fams=$(fd_tool families | tr ' ' ,)
   rm -rf "$d"; mkdir -p "$d/bin"
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
-  (cd "$root/.tmp/core-flat/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$root/.tmp/core-flat/gocache GOMAXPROCS=4 GOARCH=amd64 \
-     "$go" build -p 2 -trimpath -ldflags "-X arbace/corecheck.Identity=$("$root/bin/lib/core/flat-build" --identity "$root/.tmp/core-flat/go")" \
-     -o "$d/bin/flatrun" ./flatrun) || { echo "flat-diff pack: flatrun for amd64 not built" >&2; return 1; }
+  # flatrun for amd64 built inside .tmp/core-flat/go under flat-build's lock, shared (bin/lib/atomic-build.bash): flat-build removes
+  # and prints the tree again under that lock; --ensure above has let it go
+  fd_pack_go() {
+    (cd "$root/.tmp/core-flat/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$root/.tmp/core-flat/gocache GOMAXPROCS=4 GOARCH=amd64 \
+       "$go" build -p 2 -trimpath -ldflags "-X arbace/corecheck.Identity=$("$root/bin/lib/core/flat-build" --identity "$root/.tmp/core-flat/go")" \
+       -o "$d/bin/flatrun" ./flatrun)
+  }
+  ab_read "$root/.tmp/core-flat/build.lock" flat-diff fd_pack_go || { echo "flat-diff pack: flatrun for amd64 not built" >&2; return 1; }
   # besides, float-rawnan: the float family with its NaNs printed as each road makes them (FLATDIFF_RAW_NAN), held to the VM's ci: whether
   # ci's NaN, which §12.4 makes the one result, is the same on another instruction set (§54.6)
   for f in ${fams//,/ } float-rawnan; do

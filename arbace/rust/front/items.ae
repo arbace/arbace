@@ -69,6 +69,8 @@
       (= :err (first (:output want))) nil
       (not= (count ls) (count ts)) [(err f "E0049" "`" nm "` has " (count ls) " type parameters but its trait's has " (count ts))]
       (not= (count (:inputs want)) (count (:inputs have))) [(err f "E0050" "`" nm "` has " (count (:inputs have)) " parameters but its trait's has " (count (:inputs want)))]
+      (not= (= :unsafe (:safety want)) (= :unsafe (:safety have)))
+      [(err f "E0053" "method `" nm "` has an incompatible type for trait: expected " (if (= :unsafe (:safety want)) "unsafe" "safe") " fn, found " (if (= :unsafe (:safety have)) "unsafe" "safe") " fn")]
       :else
       (let [own (loop [ps (:params (c/generics-any tf)) ls ls out []]
                   (if-let [p (first ps)]
@@ -285,6 +287,13 @@
                  :else (some (fn [v] (some (fn [[_ ft]] (inside? d ft (conj seen a))) (tc/variant-fields (if (map? v) (or (:path v) (:id v)) v) args))) (tc/variants-any a))))
     false))
 
+(defn- aligned-inside?
+  "check_packed_inner: whether a field of the type D of the crate is of a type with a `repr(align)`, or holds one so in turn"
+  [d seen]
+  (boolean (some (fn [[_ t]] (when (and (= :adt (first t)) (number? (second t)) (not (contains? seen (second t))))
+                               (let [a (c/def-of (second t))] (or (some #{"ReprAlign"} (mapcat :toks (:attrs (:node a)))) (aligned-inside? a (conj seen (second t)))))))
+                 (field-types d))))
+
 (defn- type-errors [d]
   (let [fs (field-types d) ts (map second fs)]
     (concat
@@ -301,7 +310,7 @@
          (at d t "E0128" "generic parameter defaults cannot reference parameters before they are declared")))
      (let [ts (mapcat :toks (:attrs (:node d))) packed (some #{"ReprPacked"} ts) align (some #{"ReprAlign"} ts) clear (some #{"ReprTransparent"} ts)
            an (when align (parse-long (str (nth (drop-while #(not= "ReprAlign" %) ts) 4 nil))))]
-       (cond (and packed (some (fn [[_ t]] (and (= :adt (first t)) (number? (second t)) (some #{"ReprAlign"} (mapcat :toks (:attrs (:node (c/def-of (second t)))))))) (field-types d)))
+       (cond (and packed (aligned-inside? d #{}))
              [(err d "E0588" "packed type cannot transitively contain a `#[repr(align)]` type: `" (nm-of d) "`")]
              (and clear (< 1 (count (filter (fn [[_ t]] (#{:int :uint :float :bool :char :ref :ptr :fnptr} (first t))) (field-types d)))))
              [(err d "E0690" "transparent " (str/lower-case (kind-of d)) " needs at most one field with non-trivial size or alignment")]
@@ -323,7 +332,7 @@
          (when (and (some #(:disr (:node %)) vs) (some #(or (seq (kids % "Field")) (seq (:fields (:node %)))) vs))
            [(err d "E0732" "`#[repr(inttype)]` must be specified for enums with explicit discriminants and non-unit variants: `" (nm-of d) "`")])))
      (when (= "Enum" (kind-of d))
-       (let [top (get {"u8" 255N "i8" 127N "u16" 65535N "i16" 32767N "u32" 4294967295N "i32" 2147483647N "u64" 18446744073709551615N} (second (tc/discr-ty (:id d))) 9223372036854775807N)
+       (let [top (get {"u8" 255N "i8" 127N "u16" 65535N "i16" 32767N "u32" 4294967295N "i32" 2147483647N "u64" 18446744073709551615N "usize" 18446744073709551615N} (second (tc/discr-ty (:id d))) 9223372036854775807N)
              vs (try (vec (tc/discriminant-values (:id d))) (catch Exception _ nil))
              over (first (for [[v n] (map vector (kids d "Variant") vs) :when (and (nil? (:disr (:node v))) (integer? n) (> n top))] v))]
          (if over [(err over "E0370" "enum discriminant overflowed at `" (nm-of over) "`")]

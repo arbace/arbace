@@ -556,7 +556,14 @@
 (def ^:dynamic *res* nil)   ; the body's type-check results by HIR id (tc/body-results)
 
 (defn- r-of [e] (get *res* (:hir-id e)))
-(defn- ty-of [e] (or (:ty (r-of e)) (unsupported "an expression without a type" (:kind e))))
+(declare note-untyped!)
+(defn- ty-of
+  "The type of the expression E (rust-silent-1224: one the type checker could not tell is noted, check-typed! refuses its body)"
+  [e]
+  (let [t (:ty (r-of e))]
+    (when (nil? t) (unsupported "an expression without a type" (:kind e)))
+    (when (and *refuse-unresolved* (= [:unknown] t)) (note-untyped! e))
+    t))
 
 (declare mirror-expr mirror-block mirror-block* lower-pattern closure-callee-adjs)
 (def ^:dynamic *as-cast-src* nil)   ; RF13b: [hir-id span] of a cast's operand (apply_adjustment's is_from_as_cast)
@@ -1071,7 +1078,8 @@
                          ;; dyn Tr: Unsize<dyn Tr>, so it is Unsize; a slice's or str's pointee has no Unsize to itself, so
                          ;; coerce_unsafe_ptr's MutToConstPointer, as for a sized pointee)
                          (and (#{:ref :ptr} (first (:ty x))) (= :ptr (first target)) (= (last (:ty x)) (last target))
-                              (not= :dyn (first (last target)))
+                              ;; (rust-front-diff-4-1224: a struct with a trait object last too)
+                              (not (tc/object-tail? (last target)))
                               (if (= :ptr (first (:ty x))) (second (:ty x)) (nth (:ty x) 2)) (not (second target))) "MutToConstPointer"
                          :else (pointer-cast-kind k)))
       :else (unsupported "an adjustment" k))))
@@ -1481,6 +1489,7 @@
 (def ^:dynamic *b* nil)   ; atom: the builder (below)
 
 (defn- st [] @*b*)
+(defn- note-untyped! [e] (if *b* (swap! *b* update :untyped #(or % (:kind e))) (unsupported "an expression without a type" (:kind e))))
 (defn- upd! [f & args] (apply swap! *b* f args))
 
 ;; CFG (cfg.rs)
@@ -1598,7 +1607,7 @@
   (case (subs s 1 2)
     "n" "\n" "r" "\r" "t" "\t" "0" "\u0000" "'" "'" "\"" "\"" "\\" "\\"
     "x" (str (char (Integer/parseInt (subs s 2 4) 16)))
-    "u" (String. (Character/toChars (Integer/parseInt (subs s 3 (dec (count s))) 16)))
+    "u" (String. (Character/toChars (Integer/parseInt (str/replace (subs s 3 (dec (count s))) "_" "") 16)))
     s))
 
 (defn round-bits
@@ -1739,9 +1748,13 @@
                 \0 (recur (+ i 2) (conj acc 0)) \\ (recur (+ i 2) (conj acc 92)) \' (recur (+ i 2) (conj acc 39))
                 \" (recur (+ i 2) (conj acc 34))
                 \x (recur (+ i 4) (conj acc (Integer/parseInt (subs sym (+ i 2) (+ i 4)) 16)))
+                ;; (rust-silent-1224: `\u{..}` and a character by its code point, a C string's: its bytes are UTF-8)
+                \u (if (= tc/*fault* "rf-c-units") (recur (+ i 2) (conj acc 117)) (let [j (.indexOf sym "}" (int i))]
+                     (recur (inc j) (into acc (map #(bit-and (long %) 0xff) (.getBytes ^String (unesc-char (subs sym i (inc j))) "UTF-8"))))))
                 \newline (recur (loop [j (+ i 2)] (if (and (< j (count sym)) (Character/isWhitespace (.charAt sym j))) (recur (inc j)) j)) acc)
                 (recur (+ i 2) (conj acc (int d)))))
-            (recur (inc i) (into acc (map #(bit-and (long %) 0xff) (.getBytes (str c) "UTF-8"))))))))))
+            (let [n (if (and (not= tc/*fault* "rf-c-units") (Character/isHighSurrogate c) (< (inc i) (count sym))) 2 1)]
+              (recur (+ i n) (into acc (map #(bit-and (long %) 0xff) (.getBytes (subs sym i (+ i n)) "UTF-8")))))))))))
 
 (def ^:dynamic *allocs* nil)   ; atom {:next N :ids {bytes id}}: the session's allocations (allocate_bytes_dedup), per program
 
@@ -1907,11 +1920,11 @@
     (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))]
       [:const (str "const b\"" (apply str (map escape-ascii bs)) "\"") t (list 'raw-bytes (intern-alloc! bs))])
     ;; queue 542 (C6): a C string literal (`c"/dev/null"`): &CStr's fat pointer to its bytes with the NUL, its length counting
-    ;; the NUL (rustc's lit_to_const: CStr's bytes_with_nul), printed `c"..."`
+    ;; the NUL (rustc's lit_to_const: CStr's bytes_with_nul), printed as the slice it is (1.99.1 has no text for it)
     ("CStr" "CStrRaw")
     (let [raw? (= "CStrRaw" (str (:lit-kind lit)))
-          bs (vec (concat (or (:bytes lit) (byte-unesc (str (:symbol lit)) raw?)) [0]))]
-      [:const (str "const c\"" (apply str (map escape-ascii (butlast bs))) "\"") t (list 'raw-str (intern-alloc! bs))])
+          bs (vec (concat (or (:bytes lit) (byte-unesc (str (:symbol lit)) raw?)) [0])) id (intern-alloc! bs)]
+      [:const (str "const Slice { alloc_id: alloc" id ", meta: " (count bs) " }: " (binding [c/*erased-regions* true] (c/print-ty t))) t (list 'raw-str id)])
     (unsupported "a literal" (:lit-kind lit))))
 
 (defn fn-const-text
@@ -2553,8 +2566,12 @@
     ;; a union's aggregate prints its fields' names zipped with its one operand (the first field's name, as rustc's Debug)
     ;; (its arguments as generic arguments: queue 472, a const one `(cst "16")` as the records write `Mask::<i8, 16>(..)`'s,
     ;; where ty-form wrote `(other ":cparam")`, `(other ":cval")` at the instance)
-    (list 'adt nm kind (mapv (comp str first) (tc/all-fields-of-variant vid))
-          (binding [c/*in-value* false] (c/print-def-path adt [])) (:variant x) (mapv arg-form args))))
+    ;; (:agg: what the passes' reveal-consts writes the name again from, an opaque type among the arguments revealed)
+    (with-meta (list 'adt nm kind (mapv (comp str first) (tc/all-fields-of-variant vid))
+                     (binding [c/*in-value* false] (c/print-def-path adt [])) (:variant x) (mapv arg-form args))
+      {:agg [vid args]})))
+
+(defn agg-name "The text an aggregate of the variant or struct VID at ARGS is written with" [vid args] (binding [c/*in-value* true] (c/print-def-path vid args)))
 
 (defn expr-into-dest [dest bb x]
   (let [scope? (#{:block :scope} (:k x))]
@@ -3556,8 +3573,9 @@
       (truncate! pl kind i)
       [pl kind])))
 
-(defn- packed? [t] (and (= :adt (first t)) (number? (second t))
-                        (some (fn [a] (some #(and (string? %) (= "packed" %)) (:toks a))) (:attrs (:node (c/def-of (second t)))))))
+(defn- packed?
+  "A type whose repr is packed (rust-silent-1224: the word looked for was never written, a closure captured `&p.1`, unaligned, for `&p`)"
+  [t] (and (= :adt (first t)) (number? (second t)) (not= tc/*fault* "rf-packed-capture") (some? (tc/repr-pack (second t)))))
 
 (defn- restrict-repr-packed [pl kind]
   (if-let [i (first (keep-indexed (fn [i [k _]] (when (and (= :field (first k)) (packed? (ty-before pl i))) i)) (:proj pl)))]
@@ -4340,6 +4358,12 @@
         (let [what (str (:code e) ": " (:words e) " --> " (span-at (at e)))]
           (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))})))))))
 
+(defn- check-typed!
+  "rust-silent-1224: within a run with no record, a body with an expression whose type nobody could tell is refused by name: after the
+  checks above, since most such bodies are wrong programs and those have rustc's code"
+  []
+  (when (and *refuse-unresolved* (:untyped (st)) (not= tc/*fault* "rf-unknown-type")) (unsupported "an expression without a type" (:untyped (st)))))
+
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a
   scope (the region tree's var_parent none: they live as long as the value)"
@@ -4383,6 +4407,7 @@
             ;; item 312: a static's initializer borrow-checked as a fn's body (main's rustc, data/rf312's m1); item 426: a
             ;; constant's too (data/rf312's m4: E0596 alone)
             (check-mutability! tx [])
+            (check-typed!)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4447,6 +4472,7 @@
             (check-unsafety! tx [] (if (unsafety/fault? "inline-const") :block (hir-safety-at d (:hir-id e))))   ; (queue 827: its owner's context at the const block)
             ;; item 426: an inline const's block borrow-checked as a constant's
             (check-mutability! tx [])
+            (check-typed!)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4543,6 +4569,7 @@
             (check-unsafety! thir-body params (if closure? (hir-safety-at root (:hir-id n)) (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe)))
             ;; item 312: the mutability of the places borrowed mutably or assigned (rustc's borrowck, E0596 and E0594)
             (check-mutability! thir-body params)
+            (check-typed!)
             (start-new-block!)
             (upd! update :source-scopes conj [nil nil])
             (let [call-site [(:hir-id body-expr) :call-site]
