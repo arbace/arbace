@@ -1190,7 +1190,11 @@
         ;; (cpp-s14: a function's name, an overload set of one function and no template: the function's type
         ;; ([dcl.type.decltype]/1.3, [over.over]/1's set of one: `decltype(f)`, <refwrap.h>'s users); several, ill-formed)
         (and (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x)) (= 1 (count (distinct (:fns x)))))
-        (:ty (fnd (first (:fns x))))
+        (let [f (fnd (first (:fns x)))]
+          ;; (cpp-requires-1224, the code generator: in parentheses no id-expression, [dcl.type.decltype]/1.5: an lvalue's type, `void (&)()`)
+          (if (and (not (checking?)) (= "ParenExpr" (:kind n)) (or (not (:cls f)) (:static f)))
+            (abi/lref (cond-> (:ty f) (and (:noexcept f) (>= (long *cxx-year*) 17)) (assoc :nx true)))
+            (:ty f)))
         ;; (cpp-noexcept-type-1224, the code generator: and `&C::f` of one member function, its pointer to member's type, mptr-fn-node's
         ;; ([dcl.type.decltype]/1.5, [over.over]/1's set of one): `Mem<decltype(&S::f)>` had been of an overload set's type, no partial
         ;; specialization over `R (C::*)(A...) noexcept(NX)` matched)
@@ -1543,7 +1547,7 @@
 ;; a member's value through this in a member function
 (def ^:dynamic *cx-local-decl* false)
 
-(declare asked-type-access! asked-base! asked-bases! cx-access! judging?)
+(declare asked-type-access! asked-base! asked-bases! cx-access! judging? node-text)
 
 (defn- gen-friend!
   "cpp-diff-3-1223, the code generator: the friend declaration `k` of class `id` by the name it befriends, as the checker records them
@@ -1558,6 +1562,12 @@
     (abi/update-cls! id #(cond-> (assoc % :has-friends true)
                            fd (assoc :friend-fn-any true)
                            (and fd (seq (str (:name fd)))) (update :friend-fns (fnil conj #{}) (:name fd))
+                           ;; (cpp-requires-1224: [temp.friend]/1, a function template, a template-id or a qualified name befriends
+                           ;; specializations; `friend void z();` no specialization of a template z)
+                           (and fd (or (= "FunctionTemplateDecl" (:kind fd))
+                                       (re-find (re-pattern (str "::\\s*~?" (java.util.regex.Pattern/quote (str (:name fd))) "|" (java.util.regex.Pattern/quote (str (:name fd))) "\\s*<"))
+                                                (str (node-text k)))))
+                           (update :friend-tmpl-fns (fnil conj #{}) (:name fd))
                            (nil? fd) (-> (assoc :friend-classes true) (update :friend-class-names (fnil conj #{}) nm))))))
 
 (def ^:dynamic *nttp-type* "cpp-diff-3-1223: true while a non-type template parameter's type is resolved (template.ae's param-type)." nil)
@@ -11041,6 +11051,11 @@
         (if (and (= :float (abi/bn from)) (= :double (abi/bn to))) 1 2))
       (and (= :bool (abi/bn to)) (or (abi/ptr? from) (abi/arith? from))) 2
       (and (abi/ptr? to) (null-constant? e)) 2
+      ;; (cpp-requires-1224, the code generator: a string literal to `char *`, GNU's (C++03's [conv.array]/2, a warning in g++ and in
+      ;; clang), after the conversion to `const char *`: `requires { h("x"); }` of h(char *) had been false)
+      (and (not (checking?)) (abi/ptr? to) (abi/ptr? from) (= :str (:op (if (= :decay (:op e)) (:e e) e))) (:c (:to from)) (not (:c (:to to))) (not (:v (:to to)))
+           (= (abi/unq (:to from)) (abi/unq (:to to))))
+      1
       ;; (queue 518, the checker: [conv.ptr]/1, an integral null pointer constant to std::nullptr_t, a null pointer conversion
       ;; as to a pointer's, so `k(0)` for k(char*) and k(nullptr_t) is ambiguous: cpp0x/nullptr19.C)
       (and (= :nullptr (abi/bn to)) (abi/integral? from) (null-constant? e)) 2 ; (the generator's too: cpp-diff-1223)
@@ -11193,6 +11208,11 @@
                          (and (#{:lv :xv} (:cat e)) (keeps-cv? et (:to t)))))
           (fail :conversion "no such cast to a reference in a requirement"))
         (when (or (abi/class? tu) (abi/void? tu) (class-id et)) (fail :conversion "no such cast of or to a class or void in a requirement")))))
+  ;; (cpp-requires-1224: a scalar's prvalue to an lvalue reference to non-const, `(D &)1`: no cast takes it, [expr.static.cast]/2-3,
+  ;; [expr.reinterpret.cast]/11, [expr.const.cast]/4)
+  (when (and *in-requirement* (not (checking?)) (map? e) (map? (:ty e)) (not (abi/class? (abi/unq (:ty e)))) (= :ref (:k t)) (= :pr (:cat e))
+             (not (abi/fn? (abi/unq (:to t)))) (or (not (:c (:to t))) (#{"CXXReinterpretCastExpr" "CXXConstCastExpr"} kind)))
+    (fail :conversion "a cast of a prvalue to an lvalue reference"))
   (when (and *in-requirement* (not (checking?)) (map? e) (map? (:ty e)) (not (abi/class? (abi/unq (:ty e)))) (not (abi/ref? t)))
     (let [e (rv e) ft (abi/unq (:ty e)) tt (abi/unq t)
           null? (fn [t] (= :nullptr (abi/bn t))) num? (fn [t] (or (abi/arith? t) (abi/enum? t))) int? (fn [t] (and (num? t) (not (abi/floating? t))))
@@ -11363,7 +11383,11 @@
                     ;; the type, or one a qualification conversion converts to it, [over.match.conv]/1.1; since CP312 (a) for
                     ;; the code generator too)
                     :when (or (not explicit?) (not (:explicit f)) (abi/class? (abi/unq t))
-                              (= (abi/unq (abi/non-ref (:ret (:ty f)))) (abi/unq t)))
+                              (= (abi/unq (abi/non-ref (:ret (:ty f)))) (abi/unq t))
+                              ;; (cpp-requires-1224, the code generator: the qualification conversion too, `static_cast<const int *>(x)`
+                              ;; by `explicit operator int *()`)
+                              (and (not (checking?)) (abi/ptr? (abi/unq t)) (abi/ptr? (abi/unq (abi/non-ref (:ret (:ty f)))))
+                                   (qual-type-conv? (abi/unq (abi/non-ref (:ret (:ty f)))) t)))
                     ;; (cpp-s14: an array or function result decayed first, [over.best.ics]'s second standard conversion
                     ;; from the lvalue: a conversion function template returning a reference to one, [temp.deduct.conv]/3)
                     :let [rt (abi/non-ref (:ret (:ty f)))
@@ -12581,7 +12605,20 @@
               s (loop [s (:outer cl)] (if (and s (= :tparams (:kind s))) (recur (:parent s)) s))]
           (cond (or (nil? s) (= :ns (:kind s))) out
                 (and (= :class (:kind s)) (:cls s)) (recur (:cls s) out)
+                ;; (cpp-requires-1224, the code generator: [class.local]/1, a local class has the access of the function it is in: that
+                ;; function's class and its enclosing ones)
+                (not (checking?)) (let [g (some (fn [[k g]] (when (= :local k) g)) (rseq (vec (:path cl))))]
+                                    (when g (if (:cls g) (recur (:cls g) out) out)))
                 :else nil))))))
+
+(defn- local-in-fn
+  "The function the local class `cid`, or the class it is nested in, is declared in, or nil."
+  [cid]
+  (loop [c cid]
+    (let [cl (abi/cls c) s (loop [s (:outer cl)] (if (and s (= :tparams (:kind s))) (recur (:parent s)) s))]
+      (when (and cl (not (:lambda cl)))
+        (if (and s (= :class (:kind s)) (:cls s)) (recur (:cls s))
+            (some (fn [[k g]] (when (= :local k) g)) (rseq (vec (:path cl)))))))))
 
 (defn- cx-tinst-context
   "Queue 502 (the checker; 499-3 (a)): EffectiveContext of the body of a function template's specialization `f`
@@ -12718,7 +12755,8 @@
   [c cx]
   (let [cl (abi/cls c)]
     (boolean (or (:friend-unknown cl)
-                 (and (:fn cx) (contains? (:friend-fns cl) (:name (:fn cx))) (not (cx-friend-fn-miss? cl (:fn cx))))
+                 (and (:fn cx) (contains? (:friend-fns cl) (:name (:fn cx))) (not (cx-friend-fn-miss? cl (:fn cx)))
+                      (or (checking?) (not (:tmpl-fn (:fn cx))) (contains? (:friend-tmpl-fns cl) (:name (:fn cx)))))
                  (and (:friend-classes cl)
                       (or (contains? (:friend-class-names cl) "")
                           (some #(let [nm (:name (abi/cls %))]
@@ -12895,16 +12933,23 @@
                                  {:codegen/refused :access :cx/node k})
                         k))))))
 
+(defn- fn-tmpl-inst? "Whether the function `f` is a function template's specialization, no class template's member or friend." [f]
+  (= :fn ((or (:tmpl-kind @hooks) (fn [_] nil)) (:tid (:tinst f)))))
+
 (defn- asker-context
   "cpp-diff-3-1223, the code generator: cx-context's answer for the expression the program asks about (*asker*, *asker-fn*): the
   innermost class of the scopes a signature or a requirement stands in, or the function's."
   [ctx]
   (let [cx (if (or (:lambda ctx) (:fn-id ctx))
-             (cx-context ctx)
+             (let [cx (cx-context ctx) g (when (:cls (:fn cx)) (local-in-fn (:cls (:fn cx))))]
+               (if g (assoc cx :fn g) cx)) ; (cpp-requires-1224: a local class's member befriended as the function it is in)
              (if-let [c (loop [s (:scope ctx)] (cond (nil? s) nil (:cls s) (:cls s) :else (recur (:parent s))))]
                (when-let [rs (cx-enclosing-classes c)] {:records rs})
                {:records #{}}))]
-    (cond-> cx (and cx (nil? (:fn cx)) (:name *asker-fn*)) (assoc :fn *asker-fn*))))
+    ;; (cpp-requires-1224: a function template's specialization is befriended as such, :tmpl-fn)
+    (cond-> cx
+      (and cx (nil? (:fn cx)) (:name *asker-fn*)) (assoc :fn *asker-fn*)
+      (and cx (:tinst (:fn cx)) (fn-tmpl-inst? (:fn cx))) (assoc-in [:fn :tmpl-fn] true))))
 
 (defn- asker-refused?
   "Whether a member of class `dc` with access `a`, named through `nc`, is surely inaccessible to `cx`; not where a friend function may be
@@ -15165,6 +15210,9 @@
   [t what]
   (when (and (not (checking?)) (map? t) (incomplete-type? (loop [t t] (if (and (abi/arr? t) (or (:n t) (= "alignof" what))) (recur (:of t)) t))))
     (fail :incomplete "invalid application of " what " to an incomplete type"))
+  ;; (cpp-requires-1224: GNU's sizeof of void or of a function type is 1 in a program, no answer to whether it is well-formed)
+  (when (and *in-requirement* (not (checking?)) (map? t) (or (abi/void? (abi/unq t)) (and (= "sizeof" what) (abi/fn? (abi/unq t)))))
+    (fail :incomplete "invalid application of " what " to void or a function type"))
   t)
 
 (defn- gen-operands!
@@ -16836,7 +16884,8 @@
                                    ;; (cpp-sema-rest (2), the checker: argument-dependent lookup's functions that are no templates
                                    ;; are no candidates of a template-id either, [temp.names]/3 as nontmpl above: cpp1z/decomp10.C's
                                    ;; get<0>(e) of a structured binding finding `int get(A3b&&)`)
-                                   (and (checking?) (:targs-text callee)) (remove #(let [f (fnd %)] (and (not (:tinst f)) (not (:tid f))))))))
+                                   ;; (cpp-requires-1224, the code generator too: `f<S>(s)` had called the plain f(S) such a lookup adds, an exact match)
+                                   (:targs-text callee) (remove #(let [f (fnd %)] (and (not (:tinst f)) (not (:tid f))))))))
                  _ (when (and (empty? cands) (System/getenv "CPP_TMPL_TRACE"))
                      (binding [*out* *err*] (println "call of" (:name callee) "no candidates:" (count (:fns callee)) "fns" (count (:tmpls callee)) "templates" (pr-str (map :ty args)))))
                  ;; (queue 588, the checker: a template argument-dependent lookup found, dropped by its deduction or constraints,
@@ -17733,6 +17782,20 @@
     (when (:deleted f) (fail :overload "call to a deleted function " (:name f)))
     (when (:cls f) (cx-access! ctx (:cls f) (:name f) (:access f) (:cls f) nil))))
 
+(declare deduce-auto)
+
+(defn- new-bound
+  "The analyzed bound `x` of an array new, [expr.new]/8: a class object's by its one conversion function to an integral or unscoped
+  enumeration type that is not explicit (cpp-requires-1224, the code generator: refused before)."
+  [ctx x]
+  (let [e (analyze ctx x)]
+    (if (or (checking?) (not (abi/class? (abi/unq (or (:ty e) {}))))) e
+        (let [ok? (fn [t] (or (and (abi/integral? t) (not (abi/enum? t))) (and (abi/enum? t) (not (:scoped (abi/enm (:id t)))))))
+              ts (distinct (for [fid (conv-fns (class-id (:ty e))) :let [f (fnd fid) t (abi/unq (abi/non-ref (:ret (:ty f))))]
+                                 :when (and (not (:explicit f)) (ok? t))] t))]
+          (when-not (= 1 (count ts)) (fail :new-array "an array new's bound of a class with " (count ts) " conversions to an integral type"))
+          (user-conv ctx e (first ts) false)))))
+
 (defn- new-expr [ctx n]
   ;; (cpp-sema-inst (5), the checker: [dcl.type.class.deduct]/2, a placeholder for a deduced class type in a new-type-id is its
   ;; type-specifier alone, [expr.new]/2 deducing the allocated type from the new-initializer: a class template's name with a
@@ -17744,6 +17807,14 @@
                (not-any? #(#{:type :var :fn :field} (:e %)) (try (lookup (:scope ctx) nm) (catch arbace.lang.ExceptionInfo _ nil))))
       (fail :type (if (:sizeOmitted n) "creating array of template placeholder type '" "invalid use of placeholder type '") nm "' in a new-expression")))
   (let [t (resolve-type (:scope ctx) (get-in n [:type :qualType]))
+        ;; (cpp-requires-1224, the code generator: [expr.new]/2, `new auto(x)` allocates the type a variable's auto deduces from x;
+        ;; one expression, or a braced list of one)
+        t (if (and (not (checking?)) (has-auto? (:to t)) (not (:isArray n)))
+            (let [k (when (:initStyle n) (first (kids n)))
+                  xs (if (#{"ParenListExpr" "InitListExpr"} (:kind k)) (analyze-args ctx (kids k)) (analyze-args ctx (when k [k])))]
+              (when-not (= 1 (count xs)) (fail :new-auto "a new-expression's placeholder deduced from " (count xs) " expressions"))
+              (assoc t :to (deduce-auto (:to t) (first xs))))
+            t)
         et (:to t)
         ks (kids n)
         ;; (cpp-sema-types, the checker: [expr.new]/5, when the allocated object is an array -- the type-id or new-type-id denotes
@@ -17839,7 +17910,13 @@
                (= "PackExpansionExpr" (:kind initn)) (let [as (vec (analyze-args ctx [initn]))] (made (when (seq as) as) (if (seq as) :direct :value)))
                :else (made [(analyze ctx initn)] :direct))
         init (if (and (= :ctor (:i init)) (empty? (:args init)) (nil? initn)) init init)]
-    (when (and nexpr initn (not= "InitListExpr" (:kind initn))) nil)
+    ;; (cpp-requires-1224, the code generator: no more elements than a constant bound holds, [dcl.init.aggr]/9: `new int[2]{1, 2, 3}`)
+    (when (and nexpr initn (not (checking?)) (#{"InitListExpr" "ParenListExpr"} (:kind initn)) (seq (kids initn))
+               (not (and (= 1 (count (kids initn))) (= "StringLiteral" (:kind (first (kids initn))))))
+               (not-any? #(#{"PackExpansionExpr" "DesignatedInitExpr"} (:kind %)) (kids initn)))
+      (let [v (ce-try (rv (new-bound ctx nexpr)))]
+        (when (and (map? v) (= :int (:op v)) (integer? (:v v)) (< -1 (long (:v v)) (count (kids initn))))
+          (fail :init "too many initializers for an array new of " (:v v) " elements"))))
     (when (and nexpr (checking?)) (cx-new-size! ctx n nexpr et))
     ;; (cpp-sweep, the checker: [expr.new]/8, the expression of a noptr-new-declarator of integral or unscoped enumeration
     ;; type, or a class converted to one: a floating one, a template's specialization's among them (the parser's check judges
@@ -17909,7 +17986,7 @@
      :cookie (boolean (and nexpr (not placement) (let [bt (loop [x (abi/unq et)] (if (abi/arr? x) (recur (abi/unq (:of x))) x)) c (class-id bt)]
                                    (or (and c (not (trivial-dtor? c)))
                                        (:size (delete-dealloc et true (boolean (:isGlobal n))))))))
-     :ty t :et et :n (when nexpr (convert-scalar (rv (analyze ctx nexpr)) abi/ulong* false))
+     :ty t :et et :n (when nexpr (convert-scalar (rv (new-bound ctx nexpr)) abi/ulong* false))
      :init (if nexpr
              (cond (nil? initn) (init-for et nil ctx :default)
                    ;; (cpp-diff-5-1224, the code generator: an array of characters from a string literal, `new char[8]("abc")` or in
@@ -18739,7 +18816,13 @@
           ;; of [over.built]/27: a null pointer constant or a pointer beside a class whose non-explicit conversion function
           ;; yields a pointer, both converted to it (conversion/op8.C's `0 ? 0 : a`, A's `explicit A(int)` and `operator void*`);
           ;; with no such candidate GCC's "operands to '?:' have different types")
-          pc (when (and (checking?) (not (conv-for (class-id kt) ot false (:c (:ty k)))) (not (ics o kt)))
+          ;; (cpp-requires-1224, the code generator's too: `b ? t : 0` of t's `operator int *()` had been refused; two such functions
+          ;; ambiguous beside a null pointer constant)
+          pc (when (and (not (conv-for (class-id kt) ot false (:c (:ty k)))) (not (ics o kt)))
+               (when (and (not (checking?)) (null-constant? (rv o))
+                          (< 1 (count (distinct (for [fid (conv-fns (class-id kt)) :let [f (fnd fid) rt (abi/unq (abi/non-ref (:ret (:ty f))))]
+                                                      :when (and (not (:explicit f)) (abi/ptr? rt))] rt)))))
+                 (fail :conversion "operands to '?:', a null pointer constant and a class of several conversions to pointers"))
                (or (when (or (null-constant? (rv o)) (abi/ptr? ot))
                      (some #(let [f (fnd %) rt (abi/unq (abi/non-ref (:ret (:ty f))))]
                               (when (and (not (:explicit f)) (abi/ptr? rt) (or (not (:c (:ty k))) (:cq f) (:cq (:ty f)))

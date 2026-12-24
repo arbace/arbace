@@ -1429,7 +1429,9 @@
                   (and (#{"alignof" "_Alignof" "__alignof" "__alignof__"} t) (= "(" (peek)))
                   (let [_ (next!)
                         ty (abi/non-ref (sema/resolve-type scope (str/trim (run "(" ")"))))]
-                    (if (dependent? ty) (fail :template "a dependent alignof in a constant") (abi/align-of (sema/sized ty "alignof"))))
+                    (if (dependent? ty)
+                      ;; (cpp-requires-1224: kept as a sizeof's; a signature's `I<alignof(T)> *` had dropped the candidate in silence)
+                      (if (#{"alignof" "_Alignof"} t) {:k :texpr :o "alignof" :type ty} (fail :template "a dependent alignof in a constant")) (abi/align-of (sema/sized ty "alignof"))))
                   ;; (queue 484, the checker: GNU's older traits the slice does not evaluate, __has_nothrow_assign(T) and the
                   ;; rest of cx-trait-kinds, their preconditions judged before the refusal)
                   (and (= k :id) (= "(" (peek)) (not (contains? value-traits t)) (cx-trait-kinds t) (sema/checking?))
@@ -1797,6 +1799,10 @@
       (when-let [c (and (sema/checking?) (not (dependent? ty)) ((resolve 'arbace.cpp.sema/cx-incomplete-cls) ty))]
         (throw (ex-info (str "codegen: invalid application of sizeof to incomplete type '" (:name c) "'") {:codegen/refused :incomplete})))
       (if (dependent? ty) {:k :texpr :o "sizeof" :type ty} (abi/size-of (sema/sized ty "sizeof"))))
+    ;; (cpp-requires-1224, the code generator: alignof(T) alike, had been read as a functional cast)
+    (and (not (sema/checking?)) (seq? f) (= 'fn (first f)) (vector? (second f)) (= 1 (count (second f))) (#{'alignof '_Alignof} (nth f 2 nil)))
+    (let [ty (abi/non-ref (sema/resolve-type-form scope (first (second f))))]
+      (if (dependent? ty) {:k :texpr :o "alignof" :type ty} (abi/align-of (sema/sized ty "alignof"))))
     ;; a functional cast T(e) of a constant (G4: the headers' bool(_Bn::value))
     (and (seq? f) (= 'fn (first f)) (vector? (second f)) (= 1 (count (second f))))
     (let [v (const-form scope (first (second f)))
@@ -3073,7 +3079,7 @@
                     ;; in the checker, which leaves a static_assert that rests on it unjudged, and named)
                     (let [failed (when-not (some dependent? args) (atom false))
                           ty (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))
-                                       sema/*asker-fn* (when-not (sema/checking?) (if (= :fn (:tk t)) {:name (:name t)} {}))
+                                       sema/*asker-fn* (when-not (sema/checking?) (if (= :fn (:tk t)) {:name (:name t) :tmpl-fn true} {}))
                                        sema/*decltype-failed* (or failed sema/*decltype-failed*)]
                                (sema/resolve-type s d))
                           left? (and failed (not @failed) (decltype-failed? ty))]
@@ -3935,6 +3941,9 @@
   [P tid]
   (distinct ((fn walk [x]
                (cond (and (map? x) (= :tdep (:k x))) []
+                     ;; (cpp-requires-1224, the code generator: nor an expression's, [temp.deduct.type]/5.3: `I<sizeof(T)> *` takes 0 and
+                     ;; nullptr, the candidate had dropped out)
+                     (and (map? x) (= :texpr (:k x)) (not (sema/checking?))) []
                      (and (map? x) (#{:tparam :tparam-v :ttp} (:k x)) (= tid (:tid x))) (cons (:i x) (mapcat walk (vals x)))
                      (map? x) (mapcat walk (vals x))
                      (coll? x) (mapcat walk x)
@@ -6699,7 +6708,7 @@
             _ (when-let [rc (:constraint t)]
                 ;; (n-cpp-concepts, the checker: a member template's, `this` its class's, sema's *constraint-this*)
                 (when-not (binding [sema/*constraint-doubt* d sema/*no-user* false sema/*cx-constraint-explain* (when (sema/checking?) ex)
-                                    sema/*asker-fn* (when-not (sema/checking?) {:name (:name t)})
+                                    sema/*asker-fn* (when-not (sema/checking?) {:name (:name t) :tmpl-fn true})
                                     sema/*constraint-insts* (if (sema/checking?) (conj sema/*constraint-insts* [tid args]) sema/*constraint-insts*)
                                     sema/*constraint-this* (or sema/*constraint-this*
                                                                (when-let [c (and (sema/checking?) (:cls (:scope t)))] (abi/ptr {:k :class :id c})))]
@@ -6764,7 +6773,7 @@
                           ;; (cpp-sema-inst: the template's own parameters' names, decltype-of's hard errors)
                           sema/*cx-subst-own* (when (sema/checking?) (set (keep :name (:params t))))
                           sema/*cx-static-subst* (and (sema/checking?) (:cls (:scope t)) (map? (:pattern t)) (= "static" (:storageClass (:pattern t))))
-                          sema/*asker-fn* (when-not (or (sema/checking?) (dependent? args)) {:name (:name t)})
+                          sema/*asker-fn* (when-not (or (sema/checking?) (dependent? args)) {:name (:name t) :tmpl-fn true})
                           sema/*decltype-failed* (or sig-failed sema/*decltype-failed*)]
                   (#'sema/declare-fn! ps (:pattern t)))
             _ (when-not fid (unsat "constraints"))
@@ -10965,4 +10974,5 @@
          ;; (a transform trait's name, not a function type returning a type named __x: __c_locale ())
          :is-trait (fn [nm] (contains? type-traits nm))
          :wrap (fn [f] (binding [*tmpls* (atom {}) *cx-defcheck-done* (atom false) *conv-specs* (sema/memo-table) *scanned* (atom #{}) *satisfaction* (sema/memo-table) *provisional* (atom {:waits {} :remake {}})] (f)))
+         :tmpl-kind (fn [tid] (:tk (tmpl tid))) ; (cpp-requires-1224)
          :class-completed (fn [id] (class-completed! id))})
