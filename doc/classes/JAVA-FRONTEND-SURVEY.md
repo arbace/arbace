@@ -7618,7 +7618,7 @@ tool) gives the forms below for the fixtures.
   javac, or refused by name where there is none), a case label refused by name.
 - **An overload chosen by an upcast in an anonymous class.** `up((Object) "s")` of `up(Object)` and `up(String)` is pinned by its class's name; an
   anonymous class has none, so the pin was dropped (`:warn/anonymous-qualifier`) and the call was of `up(String)`. The upcast is
-  written now (`convert/cast-args`), and refused by name where the casts do not choose the method either.
+  written now, and a literal's own type where int and long would do (`convert/cast-args`), and refused by name where the casts do not choose the method either.
 
 Rows: `FxDiffFound`'s tAnonymousOverload, tConstantStringLabel and the annotation type SameText (`bin/j2g-check order`, `order-interp`); the forms of
 all three were wrong with the reader before. The other places that counted `:warn/...`: a type, a name or a local variable the converter does
@@ -7657,7 +7657,7 @@ program cannot name those.
 **Rows**: `bin/j2g-unit`'s "annotation gaps" (two of four fail with the encoder before); jrt's `TestAnnotationGaps`, `TestAnnotationValues`, `TestIsHidden` (`bin/jrt test`).
 
 **Left.** All of it shows only in an executable built from this source: stage 0's jrt is the seed's. Type annotations (`AnnotatedType`) have no
-place for a gap, their records being a class file's bytes: one that names a missing class is still left out in silence. A platform class's members'
+place for a gap, their records being a class file's bytes: one that names a missing class is still left out in silence. So is one of a class defined from bytes (`SetAnnotationSource`; by reading). A platform class's members'
 annotations are not recorded at all outside `--program` (`Thread.class.getMethod("stop").getAnnotations()` is empty). `Parameter.getAnnotation(X)`
 asks for all of the parameters' annotations and is refused with them. An enum lists the bridge `compareTo(Object)` as its own, since jrt's member
 tables lack the bridges of its hand-written `Comparable` classes.

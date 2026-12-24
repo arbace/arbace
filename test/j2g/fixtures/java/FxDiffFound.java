@@ -136,6 +136,14 @@ public class FxDiffFound {
       int in(String t) { return n += 10; }
       String own() { return in((Object) "s") + " " + in("s") + " " + in((String) null) + " " + in((Object) 5) + " "; }
     };
+    var y = new Object() {
+      int in(int i) { return i + 1; }
+      int in(long l) { return (int) l + 10; }
+      int in(Integer b) { return b + 100; }
+      int in(double d) { return (int) (d * 1000); }
+      String own() { return in(1) + " " + in(1L) + " " + in((long) 2) + " " + in((Integer) 1) + " " + in(0.5f) + " " + in('a') + " "; }
+    };
+    s += y.own() + y.in(3) + " " + y.in(3L) + " ";
     s += x.own() + x.in((Object) "s") + " " + x.in("s") + " " + up((Object) "s") + up("s");
     return s;
   }
