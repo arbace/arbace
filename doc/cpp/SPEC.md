@@ -1344,6 +1344,12 @@ operator's operands and the built-in operators' choice of a conversion function.
 again in its scope, [temp.local]/6. The explanations of a refused call are compared by their words and place, never hashed: a node of theirs
 may reach a scope that holds itself.
 
+**Who names a private member in a substitution (cpp-checker-five-1224; `checker-right/partial-friend-*`, `silent/partial-friends`).** The innermost
+substitution alone asks: a function template's signature by the friends that name the template, as a class's member by that class; a partial
+specialization's arguments by the class template, its enclosing classes and the friend declarations that name it or its specialization
+([class.friend]/2, [temp.friend]). A friend class grants its members alone. One record serves the checker (`*cx-subst*`) and the code generator
+(`*asker-fn*`), judged by `befriends?`. A friend class declaration completes no specialization it names ([temp.inst]/2).
+
 **The checker's own checks and right programs (cpp-checker-own-1224; `test/cpp/selftest/checker-right/`, the rows b1- to b8-, and their
 wrong neighbours in its `wrong/`, against g++ 15.2 and clang++).** A member defined outside a partial specialization ([temp.spec.partial.member]/1) is
 that specialization's: the parser keeps each partial specialization by its arguments, their parameters by position, and its head's

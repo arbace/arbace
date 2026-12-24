@@ -116,6 +116,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | `[=] { (void)k; }` of a constant k captures it: the closure's size is 4; g++ and the standard say 1, clang++ 4 | other | §51 | none | built |
 | the checker's: `int o(int); static int o(int);`, declared extern and later static | **unchecked**: taken | §51 | none | built |
 | the checker's: `void (*p)(int, char) = &f<int>;` of a function template with a parameter pack that the target extends | refused; g++ takes it, and the code generator does | §51 | none | built |
+| the checker's: `decltype(T::k)` of a private static data member `k` in a function template's signature | **unchecked**: taken as well-formed; a partial specialization's arguments are judged, and the code generator judges both | doc/cpp/SPEC.md §15.1 | none | built |
+| an explicit specialization defined twice, its arguments once deduced and once written (`template <> int S::n(int) {}`, `template <> int S::n<int>(int) {}`) | **unchecked**: taken by the checker, the code generator takes any two | doc/cpp/SPEC.md §15.1 | none | built |
+| the checker's: `int (*p)(int) noexcept = M::g;` of a static member set with a template, without `&` | refused; both compilers take it, and `&M::g` is taken here | doc/cpp/SPEC.md §15.1 | none | built |
 | bit-fields in an `ms_struct` class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | a class template's static member template: its partial or explicit specialization outside the class (`template <> template <> int X<int>::d<int> = 3;`), its definition when it is a member class's (`int X<T>::Y::d = 1;`) | refused by name | §51 | none | cpp-loud-1224 |
 | a template's static member that a default argument alone names, `int d(int x = S<int>::v)` | initialized where the first call stands, g++ before the function; the order is not specified | §51 | none | cpp-loud-1224 |
