@@ -1266,12 +1266,45 @@ unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 
 such a function ends its block with `unreachable`, as clang's EmitCall writes it, and ends a constant switch's case. A virtual call
 does not, whichever the spelling, since its overrider may return: g++ 15.2 prints `40` and `43` for
 `struct B { [[noreturn]] virtual void f(); }; struct C : B { void f() override { p(40); } };` called through a `B &` (clang++
-23 does too for `[[noreturn]]`, and dies after 40 for GNU's attribute; `silent/dead-case-virtual-*`). The checker stays blind to the
-standard spelling (sema's noreturn-node? keeps the old pattern under the checker), and that gives g++'s verdict by accident: g++
-refuses a `[[noreturn]]` function as the argument of a parameter typed as a pointer to a non-returning function (a typedef declared
-with GNU's noreturn, template/pr34938-1.C's), and template.ae's noret-check! would take it once it saw the attribute
-(`test/cpp/selftest/noreturn/`). A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
-declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first declaration must say it) is not given.
+23 does too for `[[noreturn]]`, and dies after 40 for GNU's attribute; `silent/dead-case-virtual-*`). The checker keeps its old
+pattern, blind to the standard spelling, and it no longer matters there: g++ 15.2 refuses every function as the argument of a
+parameter typed as a pointer to a non-returning function (a typedef declared with GNU's noreturn, template/pr34938-1.C's): a
+specialization, GNU's noreturn, the standard one and a plain function alike, as `S<g>` of `template <fptr> struct S` and
+through `bar<g>` and `&bar<g>`. template.ae's noret-check! refuses always where the argument is a function's name, plain or
+with & (main's review of fd51800e90; it had taken GNU's spelling; clang++ 23 takes that one and refuses the others;
+`test/cpp/selftest/noreturn/`). Still taken where g++ refuses: `S<(g)>`, a cast of the function, `S<0>`, a constexpr pointer to it
+and a default argument that is one. A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first
+declaration must say it) is not given.
+
+**Function types by another road (cpp-decltype-function-1224).** A declarator whose type is a function type by another road than a
+function declarator of its own declares a function ([dcl.fct]/16), as g++ and clang++ make it: `decltype(f) g;` of a function f
+([dcl.type.decltype]/1.3), a typedef or an alias of a function type or of such a decltype (`F g;`, `using A = decltype(nf); A g;`),
+an alias template's specialization (`id<int(int)> g;`), a member typedef of a class template's specialization (`rp<int(int)>::type g;`),
+at namespace scope, in a namespace, at block scope, extern, as a member (`F f;`, `decltype(nf) h;`, `static F s;`), as a virtual member
+(`virtual F q;`, `virtual decltype(nf) r;`, and `virtual F p = 0;`, the pure-specifier) and as a friend (`friend F fr;`,
+`friend decltype(nf) fr2;`, a FriendDecl of the parser's, no member). Before, the parser saw through a typedef of a function type
+alone, and a friend's or a decltype's declaration was a variable: `decltype(pf) u1;` one byte, called as a function, wrong code and
+no refusal. The function's noexcept is its type's ([except.spec]/1): decltype's function's, and an alias's or a typedef's of such a
+decltype (`using A = decltype(nf); A g;`). A parameter of such a type is a pointer ([dcl.fct]/5), as it was. One that acquires its
+function type through a template argument is ill-formed ([temp.spec.general]/8) and refused by name, "declared with the function
+type": `T m;` of `A<int(int)>`, a member typedef's `F m;` of `W<int(int)>`, a block's `T x;` of `f<int(int)>()`, a member class's
+`T m;` of `O<int(int)>::I`, a local class's of `f<int(int)>()`, a variable template's `T vt;` of `vt<int(int)>`. The address of a
+function template's specialization is taken, by a template-id that names one (`&g<false>`, `&h<int>`, `auto t = &h<long>;`,
+[temp.arg.explicit]/4) or deduced from the target type (`int (*s)(int) = &h;`, [over.over]/2); before, "codegen: lvalue" and "call
+of a non-function". `typeid(&S::m)` was cured before, by cpp-headers-3-1224's member pointers' type_info. A qualified declarator
+of such a type redeclares its namespace's function (`decltype(nf) N::g;`, `F N::h;`, then defined), as g++ and clang++ take it
+(main's run); a class's member so declared out of its class is no definition and is refused, "out-of-line declaration of a member
+must be a definition" (`decltype(nf) S::g;`), as both refuse it ("must be a definition"). A declaration without an initializer
+whose type is no function's is left to the variable's path as before, a placeholder for a deduced class type among them (`D d;`;
+resolved first as a function's type, it had been "unknown type D" before the follow-up). The rows:
+`test/cpp/selftest/silent/fn-type-*.cpp` and `fn-tmpl-addr.cpp`. Limits, by name: inside a template's specialization (a class
+template's or a member class of one, a function template's or a local class in one, an explicit specialization too), a member's or
+a block's declaration whose function type comes by decltype or by a member typedef the parser does not see through is refused so
+even when it does not depend on a template parameter, which is well-formed (`template<class T> struct S { decltype(nf) h; };`,
+which g++ and clang++ take, main's run); a header's such declaration is not taken as a function either, refused by the same name,
+so dropped as a header's refused declaration is; an explicit specialization's member so declared (`template<> decltype(nf)
+S<int>::g;`, what `template<> int S<int>::g(int);` declares, which we take; g++ and clang++ take both, main's run) is taken for a static
+data member's and refused, "no static member g"; the checker is unchanged. Built as recommended, not ruled by the user.
 
 ## 16. Coverage
 
