@@ -12,7 +12,9 @@
  * the member's descriptor matched exactly; a handle is a DirectMethodHandle; the combinators are
  * MethodHandleImpl's adapters. The caller-sensitive lookup() is resolved where it is called: the Java forms'
  * analyzer writes MethodHandles.lookup() as jdk.internal.jrt.Invokers.lookup(C.class), whose access is
- * registered below; lookup() itself, reached only by reflection, answers the public lookup.
+ * registered below; lookup() itself is reached only by reflection (its caller's by the stack, Invokers.programCaller;
+ * the public lookup when the caller is not the program's code) and by a method handle, which findStatic and unreflect
+ * bind to the lookup class that found it (jvm-resources-1224), as MethodHandleImpl.bindCaller.
  * VarHandles (JB4, J2G-SPEC section 8.5, "As built: JB4"): findVarHandle, findStaticVarHandle, unreflectVarHandle,
  * arrayElementVarHandle, byteArrayViewVarHandle, byteBufferViewVarHandle, the invokers and VarHandle's combinators
  * (filterValue and its kin) make jrt's handles (VarHandleImpl); j2g still compiles a class's constant handles statically.
@@ -77,10 +79,12 @@ public class MethodHandles {
     /**
      * Returns a lookup object with full capabilities to emulate all supported bytecode behaviors of the
      * caller. jrt: a call of it in Java forms is the caller's (jdk.internal.jrt.Invokers.lookup); reached
-     * by reflection it has no caller frame to read, and answers the public lookup.
+     * by reflection its caller is the program's class that made the reflective call, or, that not known, the
+     * answer is the public lookup.
      */
     public static Lookup lookup() {
-        return Lookup.PUBLIC_LOOKUP;
+        Class<?> caller = Invokers.programCaller();
+        return caller == null ? Lookup.PUBLIC_LOOKUP : new Lookup(caller);
     }
 
     /** Returns a lookup object which is trusted minimally. */
@@ -417,7 +421,20 @@ public class MethodHandles {
             if (!Modifier.isStatic(m.getModifiers()))
                 throw accessException("expected a static field or method", m, REF_invokeStatic);
             checkAccess(REF_invokeStatic, refc, m);
-            return direct(type, REF_invokeStatic, m);
+            return isLookup(m) ? boundLookup(type) : direct(type, REF_invokeStatic, m);
+        }
+
+        /** Is m MethodHandles.lookup(), the caller-sensitive method whose caller a handle binds? */
+        private static boolean isLookup(Method m) {
+            return m.getDeclaringClass() == MethodHandles.class && m.getName().equals("lookup") && m.getParameterCount() == 0;
+        }
+
+        /** The handle of MethodHandles.lookup() this lookup makes: its lookup class is the caller (findBoundCallerLookup, bindCaller). */
+        private MethodHandle boundLookup(MethodType type) throws IllegalAccessException {
+            if ((lookupModes() & ORIGINAL) == 0)
+                throw new IllegalAccessException("Attempt to lookup caller-sensitive method using restricted lookup object");
+            Class<?> caller = lookupClass;
+            return adapter(type, args -> new Lookup(caller));
         }
 
         private static MethodHandle direct(MethodType type, byte kind, Method m) {
@@ -742,7 +759,7 @@ public class MethodHandles {
                 checkAccess(kind, refc, m);
             }
             MethodType type = memberType(m);
-            if (kind == REF_invokeStatic) return direct(type, kind, m);
+            if (kind == REF_invokeStatic) return isLookup(m) ? boundLookup(type) : direct(type, kind, m);
             DirectMethodHandle mh = new DirectMethodHandle(type.insertParameterTypes(0, refc), kind, refc,
                                                            m.getName(), type, m);
             MethodHandle h = (!m.isAccessible() && restrictProtectedReceiver(m)) ? restrictReceiver(mh, m, kind) : mh;

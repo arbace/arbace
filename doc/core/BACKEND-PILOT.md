@@ -4072,7 +4072,7 @@ else is taken, so a poll still leaves for Go within a bounded number of instruct
 |---|---|
 | G1. A slot written in a region is stored before anything that reads the frame | `--regs-no-store`: a step reads a stale slot |
 | G2. After anything that may write the frame or change registers, every mapped slot is loaded | `--regs-no-load`: a callee's clobber; `--regs-no-reload`: a step's |
-| G3. Two slots never share a register in one region, nor does a held value take a region's | `--regs-share` |
+| G3. Two slots never share a register in one region, nor does a held value take a region's | `--regs-share` (refused by the loader since native-check-share-1224, §32.9) |
 | G4. A back edge finds the mapping the loop's top expects, a yield's resume included | `--regs-edge`: the resume skips the loads |
 | G5. Leaving a region by any way stores what it wrote | `--regs-jump`: a `goto` out does not |
 | G6. A held value is not taken past a write of its slot | the value's slot is written once, by its own operation (SSA): nothing to break |
@@ -4511,8 +4511,18 @@ each instruction's registers as the decoder reads them (amd64) or as the checked
   84 of 21 fixtures, both ISAs, and 703 kept from earlier rounds. Not seen: its use as an address before the two ways meet, since the arena's records are addressed the same way.
 - It refuses nothing else: 593 images of both ISAs, 23,772 functions, `off` and allocated, but for the enumeration's own controls; and none of
   native-sample.core under each of the 75 older control flags, whose rows need their broken code to run.
-- **What it does not see**: a register never stored, or stored too late, two slots in one register, a jump past a transition's moves, a copy read after its
-  variable changed. Those are still the runs' (`no-store`, `no-step`, `share`, `jump`, `alias`, `cc`). To see them the image would have to say which slot
+- **Two slots in one register** (native-check-share-1224): where the frame's values come back to their registers (after a step, a native call, a
+  yield's resume, a region's start), each mapped slot is loaded into its own register, so a run of slot loads that loads one register from two slots
+  has lost the first one's value. `twoSlots` (check_regs.ae; slotLoadA64, slotLoadX86) refuses it on both ISAs; stores are not judged, since one value
+  may go to two slots (a_fetch_or's `str x15, [x20, #48]` then `str x15, [x20, #16]`). It refuses every function `--regs-share` changes where that was
+  counted: 75 of 75 in llvm-eh-mapped's unit on each ISA, 49 of 49 in c-diff-kept's on each, 57 of 57 in cpp-diff-kept's on amd64 (57 refused on
+  arm64), flat-diff ctl-0's one on amd64 (arm64's caught too). Over 341 images
+  of the hosts' worktrees (333 arm64, 159,297 functions; 8 amd64, 4,653), it refused 256 functions, all in the four `--regs-share` images among them,
+  and nothing else (142 images of earlier emitters unread, 45 gone); arm64's and amd64's templates' enumerations (6,529 and 1,326 functions) refuse
+  the 30 and 5 they refused before. The share mutant's values are still run by a road's own judge with the rule left out (`flatrun --native-two-slots off`,
+  c-diff-kept's control-native-share-unchecked, cpp-diff-kept's control-native-unchecked on arm64).
+- **What it does not see**: a register never stored, or stored too late, a jump past a transition's moves, a copy read after its
+  variable changed. Those are still the runs' (`no-store`, `no-step`, `jump`, `alias`, `cc`). To see them the image would have to say which slot
   each register holds.
 
 ### 32.10 Decisions (CR12-P107 to CR12-P110; none ruled)
@@ -4869,6 +4879,26 @@ cppi's own lists, llvmi's AOT, arm64.
 > **CR12-P127. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
 > `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
 > both runtimes made again. Not ruled.
+
+### 34.10 An absent function asked by its C name (arm64-random-1224)
+
+`runtime-link` keeps of a runtime's absent functions (§34.5: the emission refused them, each body names itself and aborts)
+those the linked program defines, by the name or by its C name, `emit/c-name`. c-name's two flags came at c2ecc70205
+(llvm-composed-1223) and this call kept one argument: it threw ArityException for every program linked with a runtime that has
+an absent function, which is every Rust program (std's symbolizer is left out on purpose, §34.2), and no check saw it: the
+`--runtime` list runs by hand alone, and the sample's modules link no runtime. On arm64 the Rust pack's 20 programs (main's,
+`llvm-native --runtime --from`) all threw so before the cure, `(c-name nm true false)`: an absent function is the runtime's own.
+
+The sample (`bin/core-kernel llvm-native`, core-kernel-llvm-native's step) now holds that road with a runtime of its own,
+`test/core/kernel/llvm-rt-stub-lib.ll`, one unit linked as C++'s kind (its names Itanium's): `_Z8stub_onev`, which
+`llvm-rt-stub.ll`'s main calls, and `_Z8stub_badDv2_d`, refused by the emission (direct/vector: llvm.fmuladd.v2f64), absent and
+not reached. The program returns 7, natively and on the evaluator; its own emission, beside the list's, about 30 s with the
+library at its key. Its control, the link mutant `link:c-name-1` (`*link-mutant*`'s `{:c-name-1 true}`), makes the call of one
+argument again and must throw ArityException; a stub whose absent function the link did not ask would leave it silent.
+
+`rust-std:eval/unwind` and the rest of `llvm-native-runtime.txt` stay out of every step: no step of any tier emits Rust's
+runtime natively (none runs `llvm-native --runtime`; rsi-check's roads are ci's), so they are left to the run by hand, the Rust
+pack's (`llvm-native --runtime --from DIR`) and the list's. Built as recommended, not ruled by the user.
 
 ## 35. An image that loads in the time of its bytes (native-load-1223), as built
 

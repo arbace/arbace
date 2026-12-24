@@ -18,7 +18,7 @@
 # NAME.std: the standard the program is generated at (default c++23); one that defines operator new itself runs without the stub's
 # (options-silent-1224: std-alloc-*, the allocation functions a standard has).
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
-# bit, its header says so.
+# bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

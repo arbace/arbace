@@ -20,14 +20,15 @@ package java.util;
  * the JDK's, for the bundles the Go build has as classes (the CLDR locale data of java.base,
  * and of jdk.localedata, which jrt's locale providers chain themselves), and Control's
  * candidate locales, which the providers use. getBundle(baseName) and getBundle(baseName,
- * locale) find a bundle name's bundle in the default Control's two formats, in its order: the
- * java.class format, the world's classes (j2g translates every concrete ResourceBundle
+ * locale) find a bundle name's bundle in the default Control's two formats, in its order, by its
+ * newBundle0 and so from the loader given, else the caller's, as the JDK's (jvm-lookup-1224): the
+ * java.class format, the loader's classes (the application loader's: the world's (j2g translates every concrete ResourceBundle
  * subclass's public no-argument constructor, which Class.forName and reflection reach; javac's
  * messages, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN2"), else the java.properties
- * format, the resource NAME.properties (the bundle name's dots as slashes) of the program's class
- * path (its embedded resources, then ARBACE_PATH: Class.getResourceAsStream's absolute name, as
- * the JDK's newBundle asks the caller's loader for the resource) read by PropertyResourceBundle
- * (Xerces' messages, a library's or a program's own bundles); by the candidate and fallback
+ * format, the loader's resource NAME.properties (the bundle name's dots as slashes) read by
+ * PropertyResourceBundle; what the loader does not find is then asked of the runtime itself, a
+ * class of the bootstrap loader's or a resource of the executable's or ARBACE_PATH's (Xerces'
+ * messages, which the JDK's own loaders see; there are no modules here); by the candidate and fallback
  * locales as the JDK's getBundle searches them, and chain them, each with its locale and base
  * name (getLocale, getBaseBundleName). The getBundle overloads with a Control load through it as
  * the JDK's (its formats, candidate and fallback locales, newBundle, time to live), from the
@@ -98,12 +99,32 @@ public abstract class ResourceBundle {
     }
 
     /**
-     * The bundle of baseName for locale (getBundle(String, Locale)): jrt has one class registry, so the
-     * loader names no other place to look (F5: java.util.logging's Logger and LogRecord call this form).
+     * The bundle of baseName for locale (getBundle(String, Locale)), loader asked for what the world's
+     * class registry and resources do not hold (F5: java.util.logging's Logger and LogRecord call this form).
      */
     public static ResourceBundle getBundle(String baseName, Locale locale, ClassLoader loader) {
         Objects.requireNonNull(loader);
-        return getBundle(baseName, locale);
+        return getBundle0(baseName, locale, loader);
+    }
+
+    /**
+     * The defining loader of getBundle's caller (the JDK's getLoader of Reflection.getCallerClass), java.util.logging's
+     * callers behind it (Logger gives the JDK's getBundle its own caller's module), or the system class loader
+     * for a caller with none.
+     */
+    private static ClassLoader callerLoader() {
+        Class<?> caller = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(s -> {
+            Iterator<StackWalker.StackFrame> frames = s.iterator();
+            while (frames.hasNext()) {
+                Class<?> c = frames.next().getDeclaringClass();
+                if (c != null && c != ResourceBundle.class && !c.getName().startsWith("java.util.logging.")) {
+                    return c;
+                }
+            }
+            return null;
+        });
+        ClassLoader loader = caller == null ? null : caller.getClassLoader();
+        return loader == null ? ClassLoader.getSystemClassLoader() : loader;
     }
 
     /**
@@ -113,9 +134,14 @@ public abstract class ResourceBundle {
      * a base bundle alone (Locale.ROOT's) is the result only when no fallback finds more.
      */
     public static final ResourceBundle getBundle(String baseName, Locale locale) {
+        return getBundle0(baseName, locale, callerLoader());
+    }
+
+    private static ResourceBundle getBundle0(String baseName, Locale locale, ClassLoader loader) {
         Objects.requireNonNull(baseName);
         Objects.requireNonNull(locale);
         Control control = Control.INSTANCE;
+        Throwable[] cause = new Throwable[1];
         ResourceBundle baseBundle = null;
         for (Locale target = locale; target != null; target = control.getFallbackLocale(baseName, target)) {
             List<Locale> candidates = control.getCandidateLocales(baseName, target);
@@ -123,7 +149,7 @@ public abstract class ResourceBundle {
             ResourceBundle last = null;
             Locale found = null;
             for (Locale l : candidates) {
-                ResourceBundle b = newBundle(control.toBundleName(baseName, l));
+                ResourceBundle b = newBundle(control.toBundleName(baseName, l), loader, cause);
                 if (b == null) {
                     continue;
                 }
@@ -149,21 +175,19 @@ public abstract class ResourceBundle {
             }
         }
         if (baseBundle == null) {
-            throw new MissingResourceException("Can't find bundle for base name " + baseName
-                                               + ", locale " + locale,
-                                               baseName + "_" + locale, "");
+            throwMissingResourceException(baseName, locale, cause[0]);
         }
         return baseBundle;
     }
 
     /** The bundle of baseName for the default locale, loaded through control (the caller's loader). */
     public static final ResourceBundle getBundle(String baseName, Control control) {
-        return getBundleImpl(baseName, Locale.getDefault(), ClassLoader.getSystemClassLoader(), control);
+        return getBundleImpl(baseName, Locale.getDefault(), callerLoader(), control);
     }
 
     /** The bundle of baseName for targetLocale, loaded through control (the caller's loader). */
     public static final ResourceBundle getBundle(String baseName, Locale targetLocale, Control control) {
-        return getBundleImpl(baseName, targetLocale, ClassLoader.getSystemClassLoader(), control);
+        return getBundleImpl(baseName, targetLocale, callerLoader(), control);
     }
 
     /** The bundle of baseName for targetLocale, loaded through control from loader. */
@@ -295,10 +319,7 @@ public abstract class ResourceBundle {
                 // ResourceBundle.Control.newBundle may be overridden
                 bundle = control.newBundle(baseName, targetLocale, format, loader, false);
             } catch (LinkageError | Exception error) {
-                // CacheKey.setCause: the first, unless a ClassNotFoundException
-                if (cause[0] == null || cause[0] instanceof ClassNotFoundException) {
-                    cause[0] = error;
-                }
+                keepCause(cause, error);
             }
             if (bundle != null) {
                 bundle.name = baseName;
@@ -348,45 +369,50 @@ public abstract class ResourceBundle {
     }
 
     /**
-     * A new bundle of bundle name, or null, as the default Control's newBundle tries its formats
-     * (FORMAT_DEFAULT), the next when one finds none or fails: the java.class format, a class of
-     * the name that is a bundle with a public no-argument constructor; then the java.properties
-     * format, the resource toResourceName(name, "properties") of the program's class path read
-     * into a PropertyResourceBundle (null for a name with "://", as toResourceName0, for no such
-     * resource, and for one that does not read: an IOException, or Properties.load's
-     * IllegalArgumentException of a malformed Unicode escape, which the JDK's getBundle catches too).
-     * The class is found without its initialization, as newBundle0's loader.loadClass finds it: a
-     * class of the name that is no bundle is left uninitialized (review-1206); a bundle class is
-     * initialized by its construction.
+     * A new bundle of bundle name, or null, as the default Control's newBundle tries its formats (FORMAT_DEFAULT)
+     * through loader, the next when one finds none or fails, what it fails with kept as cause (keepCause): the
+     * java.class format, then the java.properties format (Control.newBundle0). What loader does not find, the
+     * runtime's own (jvm-lookup-1224: asked first it answered one loader's class for another's): a class of the world
+     * whose loader is the bootstrap one, and not one a loader has defined, found without its initialization
+     * (review-1206); then a resource of the world's, which a loader without the application's as a parent misses.
      */
-    private static ResourceBundle newBundle(String name) {
-        Class<?> c = null;
-        try {
-            c = Class.forName(name, false, null);
-        } catch (ClassNotFoundException | LinkageError e) {
-        }
-        if (c != null && ResourceBundle.class.isAssignableFrom(c)) {
+    private static ResourceBundle newBundle(String name, ClassLoader loader, Throwable[] cause) {
+        for (String format : Control.FORMAT_DEFAULT) {
             try {
+                ResourceBundle bundle = Control.INSTANCE.newBundle0(name, format, loader, false);
+                if (bundle != null) {
+                    return bundle;
+                }
+            } catch (LinkageError | Exception e) {
+                keepCause(cause, e);
+            }
+        }
+        try {
+            Class<?> c = Class.forName(name, false, null);
+            if (c.getClassLoader() == null && ResourceBundle.class.isAssignableFrom(c)) {
                 return (ResourceBundle) c.getConstructor().newInstance();
-            } catch (ReflectiveOperationException e) {
             }
+        } catch (ClassNotFoundException e) {
+            // no class of the world's
+        } catch (LinkageError | Exception e) {
+            keepCause(cause, e);
         }
-        if (name.contains("://")) {
+        String resourceName = Control.INSTANCE.toResourceName0(name, "properties");
+        if (resourceName == null) {
             return null;
         }
-        String resourceName = Control.INSTANCE.toResourceName(name, "properties");
-        java.io.InputStream stream = ResourceBundle.class.getResourceAsStream("/" + resourceName);
-        if (stream == null) {
-            return null;
-        }
-        try {
-            try {
-                return new PropertyResourceBundle(stream);
-            } finally {
-                stream.close();
-            }
+        try (java.io.InputStream stream = ResourceBundle.class.getResourceAsStream("/" + resourceName)) {
+            return stream == null ? null : new PropertyResourceBundle(stream);
         } catch (java.io.IOException | IllegalArgumentException e) {
+            keepCause(cause, e);
             return null;
+        }
+    }
+
+    /** The JDK's CacheKey.setCause: the first failure, unless a ClassNotFoundException. */
+    private static void keepCause(Throwable[] cause, Throwable error) {
+        if (cause[0] == null || cause[0] instanceof ClassNotFoundException) {
+            cause[0] = error;
         }
     }
 

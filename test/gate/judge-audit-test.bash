@@ -172,13 +172,19 @@ must pass "wasm-flat --native: a function entered" "held" entered '1\tf\tnative\
 must fail "wasm-flat --native: none entered" "no function entered" entered '1\tf\tnative\t10 words, 1 exits; 0 entries, 0 steps (); 0 yields; 0 nested\n'
 must fail "wasm-flat --native: a kind left that no record allows" "a kind not recorded: num.int" entered '1\tf\tnative\t10 words, 1 exits; 3 entries, 2 steps (num.int 2); 0 yields; 0 nested\n'
 must fail "wasm-flat --native: a function the loader refused" "not native: refused-load 1" entered '1\tf\tnative\t10 words, 1 exits; 3 entries, 0 steps (); 0 yields; 0 nested\n2\tg\trefused-load\tx\n'
-mw() { # UNIT-VERDICT
+mw() { # UNIT-VERDICT [VERDICT-OF-A-SECOND-UNIT]
   local out=$t/mw root=$t; rm -rf "$out"; mkdir -p "$out/run/src"; printf 'u\t1\t%s\n' "$1" > "$out/run/src/u.unit"; echo 0 > "$out/run/bad"
+  # (mw_left reads the modules' names by the two lists: native-refused-count-1224)
+  printf 'u\t1\tu.core\n' > "$out/run/emit.list"; printf 'x/a.wasm\tu.core\n' > "$out/run/units.list"
+  [ -z "${2:-}" ] || { printf 'v\t1\t%s\n' "$2" > "$out/run/src/v.unit"; printf 'v\t1\tv.core\n' >> "$out/run/emit.list"; printf 'x/b.wasm\tv.core\n' >> "$out/run/units.list"; }
+  eval "$(body "$L/managed-wasm" mw_left)"; eval "$(body "$L/managed-wasm" mw_left_none)"
   mw_run() { :; }; set -- run
   eval "case run in $(sed -n '/^  run) only=/,/;;$/p' "$L/managed-wasm") esac"
 }
 must pass "managed-wasm run: a unit compiled" "" mw ok
 must fail "managed-wasm run: every unit refused" "no unit compiled" mw 'managedc: x'
+must pass "managed-wasm run: two units compiled" "" mw ok ok
+must fail "managed-wasm run: one of two units refused" "a unit left to the evaluator: b.wasm: managedc: x" mw ok 'managedc: x'
 
 # ---- core-kernel: an empty units run, no unit native
 ck=$src/bin/core-kernel
@@ -237,11 +243,18 @@ must pass "c-diff: one program in ten dropped as the generator's" "" env_cdiff 1
 must fail "c-diff: two in eleven dropped as the generator's" "FAIL c-diff" env_cdiff 2 a b
 mdiff() { # FILES-GENERATED FILES-RUN: mlir-flat diff's text after its stubs
   local d=$t/md work=$t root=$t fam=x seed=1 n=1 st=0 t0=0 f rc; rm -rf "$d"; mkdir -p "$d/gen" "$d/mliri"; for f in $1; do : > "$d/gen/$f.mlir"; done; for f in $2; do echo "$f"; done | tee "$d/mliri/runs.tsv" > "$d/list"
+  diff_floor() { :; }   # (the floor its own rows: mfloor below)
   eval "$(awk '/^    done < "\$d\/mliri\/runs.tsv"$/ { on = 1; next } on { if (/MLIR_FLAT_WORK=/) print "    echo \"   ok  \" > \"$d/flat.log\""; else print } on && /^    exit \$st/ { exit }' "$L/mlir-flat" | sed 's/ ;;$//')"
 }
 must pass "mlir-flat diff: each file run by mliri" "" mdiff "a b" "a b"
 must fail "mlir-flat diff: a file mliri's prepare dropped" "2 files generated, 1 run" mdiff "a b" "a"
 must fail "mlir-flat diff: no file" "0 files generated" mdiff "" ""
+mfloor() { # REPORTS: mlir-flat diff's floor over a run of those native reports (arm64-random-1224)
+  local d=$t/mf root=$here exe=false; rm -rf "$d"; mkdir -p "$d/flat/run/runs"; [ -z "$1" ] || printf "%b" "$1" > "$d/flat/run/runs/a.report"
+  . "$here/bin/lib/core/native-floor"; eval "$(body "$L/mlir-flat" diff_floor)"; diff_floor "$d" x
+}
+must fail "mlir-flat diff: a run with no native report" "floor: no report of any native run" mfloor ""
+must fail "mlir-flat diff: a family with no record" "no record for \"random mlir-flat diff x\"" mfloor "1\tmain\tnative\t9 words, 1 exits; 1 entries, 1 steps (core.call 1); 0 yields; 0 nested\n"
 objs() { # NM: the symbols' comparison with nm a stub printing NM
   local o=$t w=; nmout=$1; nm() { printf "$nmout"; }; eval "$(grep '^c2r_object_globals()' "$L/c2r-objects")"; eval "$(grep '^c2r_weak_bodies()' "$L/c2r-objects")"
   eval "cmpr() { $(sed -n '/^  ld -r -o "\$o\/unit.o"/,/the symbols differ/p' "$L/c2r-objects" | sed 1d); return 0; }"; cmpr
