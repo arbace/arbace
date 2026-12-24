@@ -6,11 +6,13 @@
 #   arbace_host_exe   prints the path of the host executable: ARBACE_HOST_EXE when set, else
 #                     stage 0, the executable built from the Go-source seed (bin/seed --build,
 #                     target/seed/<host arch>/arbace), built first when missing or when the seed
-#                     changed (target/seed/seed.sha256 names the seed it was built from); in a
+#                     changed (target/seed/seed.sha256 names the seed it was built from), when it
+#                     was built with another Go pin than seed/goroot.sha256 or is not of the size
+#                     it was made (bin/lib/seed-go.bash's seed_go_stage0_usable); in a
 #                     linked worktree (git's common dir not the checkout's own .git), its own
 #                     target/seed when bin/seed --kept keeps it (the whole pins line, as
 #                     bin/gate's stage0 step), else the main checkout's linked into it (bin/seed
-#                     --link: hard links of its executable, seed.sha256 and pins, when --kept
+#                     --link: hard links of its executable, seed.sha256, exes.sha256 and pins, when --kept
 #                     accepts it), else a refusal naming ARBACE_HOST_EXE and ARBACE_SEED_BUILD=1
 #                     (GTS82 (a), review 001's fixes, doc/GATE-SURVEY.md); ARBACE_SEED_BUILD=1
 #                     builds the worktree's own as in the main checkout
@@ -22,9 +24,19 @@ arbace_host_arch() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;;
 arbace_host_exe() {
   if [ -n "${ARBACE_HOST_EXE:-}" ]; then
     [ -x "$ARBACE_HOST_EXE" ] || { echo "ARBACE_HOST_EXE: no executable $ARBACE_HOST_EXE" >&2; return 1; }
+    # (cut, by the size recorded beside a stage 0 or a gate build: seed_go_exes_check's cheap part; a stage 0 or a gate build, its
+    # pins, seed.sha256 or key beside it, whose record is gone or does not name it: said, and used)
+    local hd hs= hn=${ARBACE_HOST_EXE##*/}
+    hd=$(cd "$(dirname "$ARBACE_HOST_EXE")" && pwd) || return 1
+    [ ! -f "$hd/../exes.sha256" ] || hs=$(awk -v f="${hd##*/}/$hn" '$3 == f {print $2}' "$hd/../exes.sha256")
+    if [ -n "$hs" ] && [ "$(stat -L -c %s "$ARBACE_HOST_EXE")" != "$hs" ]; then
+      echo "ARBACE_HOST_EXE: $ARBACE_HOST_EXE is not of the $hs bytes it was made with" >&2; return 1
+    elif [ -z "$hs" ] && { [ -f "$hd/../pins" ] || [ -f "$hd/../seed.sha256" ] || [ -f "$hd/../key" ]; }; then
+      echo "ARBACE_HOST_EXE: no digest of $ARBACE_HOST_EXE beside it (exes.sha256): whether it is whole is not known" >&2
+    fi
     echo "$ARBACE_HOST_EXE"; return
   fi
-  local a seed want have exe
+  local a seed want exe
   a=$(arbace_host_arch)
   exe=$root/target/seed/$a/arbace
   # the seed's pin, as bin/seed's seed_go_pin_file (GG1: the archive is out of git, fetched by bin/seed --build when it builds):
@@ -35,7 +47,6 @@ arbace_host_exe() {
   [ -n "$seed" ] && [ -f "$seed.sha256" ] && pin=$seed.sha256
   [ -n "${ARBACE_SEED_PIN:-}" ] && case $ARBACE_SEED_PIN in /*) pin=$ARBACE_SEED_PIN ;; *) pin=$root/$ARBACE_SEED_PIN ;; esac
   want=$([ -f "$pin" ] && grep -v '^#' "$pin" | awk 'NF {print $1; exit}')
-  have=$([ -f "$root/target/seed/seed.sha256" ] && cat "$root/target/seed/seed.sha256")
   # GTS82 (a), review 001's fixes: in a linked worktree (git's common dir another checkout's .git) the
   # stage 0 is the one bin/seed --kept accepts (the gate's identity: the whole pins line), its own, else the
   # main checkout's linked into its own target/seed (bin/seed --link: hard links, checked again after
@@ -66,14 +77,14 @@ arbace_host_exe() {
     echo "arbace_host_exe: this worktree's own (bin/seed --build: about 10 minutes, 8 GB)" >&2
     return 1
   fi
-  if [ ! -x "$exe" ] || [ -z "$want" ] || [ "$want" != "$have" ]; then
+  # seed-audit-1223: of this seed, of this checkout's Go pin (until then a stage 0 another toolchain built went on here) and not cut
+  if ! why=$( . "$root/bin/lib/seed-go.bash" && seed_go_stage0_usable "$root/target/seed" "$a" "$want"); then
     mkdir -p "$root/.tmp"
     (
       # one stage 0 build at a time (concurrent tools share target/seed)
       flock 9
-      have=$([ -f "$root/target/seed/seed.sha256" ] && cat "$root/target/seed/seed.sha256")
-      if [ ! -x "$exe" ] || [ "$want" != "$have" ]; then
-        echo "== stage 0: bin/seed --build --arch $a (the host of Arbace's tools)" >&2
+      if ! why=$( . "$root/bin/lib/seed-go.bash" && seed_go_stage0_usable "$root/target/seed" "$a" "$want"); then
+        echo "== stage 0: bin/seed --build --arch $a (the host of Arbace's tools): $why" >&2
         SEED_BUILD_LOCKED=1 "$root/bin/seed" --build --arch "$a" >&2 || exit 1
       fi
     ) 9> "$root/.tmp/seed-build.lock" || { echo "no stage 0: bin/seed --build failed" >&2; return 1; }

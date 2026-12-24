@@ -1722,6 +1722,18 @@ both. So j2g writes, for a non-leaf class `C` and its subclasses:
 Forwarders are the price of keeping Java's dispatch on Go's interfaces; they are small and gc
 inlines most of them. §13.6 measures the code size.
 
+**A default method declared again** (clj-jvm-match-1224; JVMS 5.4.6). What an object answers to an interface's method that no class of its chain declares (a class's own
+declaration counts first, abstract or not) is chosen among its maximally specific superinterfaces that declare it, with a body or without: the one with a body;
+AbstractMethodError when none has one (`interface B extends A { void m(); }` over A's default; HotSpot's text `Method C.m()V is abstract`); IncompatibleClassChangeError when
+several have (`Conflicting default methods: A.m A2.m`, every declarer in HotSpot's order). `m/impl-of` answers `:abstract` or `:conflict` and the class gets a method that
+throws. An object of a class made at run time asks jrt's `SelectDefault` (go/arbace/jrt/dyn.ae) where the interfaces of the world contest the method, and only there (`dyn/selection`):
+the text of every other method is as it was. The records are the JVM's own (test/j2g/fixtures/FxSelect.ae; jrt's TestSelectDefault). A run-time subclass of a class of the world that only inherits the
+default asks the same way (world-default-1224: `AbstractMap` inherits `Map`'s `computeIfAbsent`, and a class that extends it and implements `ConcurrentMap` runs
+`ConcurrentMap`'s): `DynSub_C`'s method asks the object's interfaces where no class of C's chain declares the method and an interface that C lacks does
+(`dyn/subclass-says?`), every other method is C's as it was; `super.m()` from such a class names the interface (`arbace.classes.interp/super-owner`,
+`BytecodeCode/superOwner`). Of defaults that lie on one line, only the interfaces that declare one are asked: `SequencedMap`, which inherits `Map`'s, had stood
+before `ConcurrentMap`'s. Not covered: an interface made at run time that declares a default of the world's again.
+
 ### 5.5 Interfaces
 
 - A Java interface `J` is a Go interface listing `Is_J()` (its **marker**), its abstract and
@@ -2223,6 +2235,10 @@ world (`CF$CallV`'s fallback) and reads and writes such a field through `Host.su
 `superHas` (`dynCfSupers_C`'s entry; jvm-super-unsupported-1224): `superCall`'s own
 UnsupportedOperationException for a key it lacks cannot be told from the method's
 (`AbstractList.removeRange` of a list without `remove`), so no caller may take it for an absence.
+A protected method C leaves abstract (`RecursiveAction.compute`, which a program's abstract subclass
+may call) is in `dynCfAbstract_C`, with the class that declares it, and the native `superAbstract`
+gives that class: the loader's resolution finds such a method, and AbstractMethodError is left for the
+receiver's class without a body (interp-super-default-1224; the fixture `abstract-world`).
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
 
@@ -4485,7 +4501,7 @@ These tables check the spec against the Java forms spec and the analyzer's outpu
 |---|---|
 | `defclass` (class, `^:interface`, `^:enum`, `^:record`, `^:annotation`) | §4.5, §5.2-§5.5, §7.13 |
 | record components | fields, accessors, canonical constructor from the analyzer; §7.13 |
-| `:extends`, `:implements`, `:permits`, `:type-params`, `:package` | struct embedding and class interface; markers; nothing (sealing is checked by the analyzer); erased; the Go package by §4.2 |
+| `:extends`, `:implements`, `:permits`, `:type-params`, `:package` | struct embedding and class interface; markers; nothing (sealing is checked by the analyzer; a class a permits clause does not name refused as the JVM refuses it, `checks/sealed-violations`, doc/classes/SPEC.md §4.13); erased; the Go package by §4.2 |
 | modifiers `public` `protected` `private` (package access) | checked by the analyzer; `Modifiers` in the member tables; private methods non-virtual (§5.4); package-private pairs across packages (§4.4) |
 | `static` | package members (§4.4, §6.1) |
 | `final` | classes: leaves (§5.3); fields: nothing beyond §8.3; methods: dispatch as others; locals, parameters: nothing |
