@@ -1056,7 +1056,8 @@
         tn (.getName type)
         mods (when f (.getModifiers f))
         pkg (fn [^Class c] (let [n (.getName c) i (.lastIndexOf n ".")] (if (neg? i) "" (subs n 0 i))))
-        member (fn [] (str (.getName owner) "." nm "/" tn "/getField"))]
+        ;; MemberName's text: the declaring class, name, type and its reference kind (getStatic, an instance field getField)
+        member (fn [] (str (.getName (.getDeclaringClass f)) "." nm "/" tn (if (java.lang.reflect.Modifier/isStatic mods) "/getStatic" "/getField")))]
     (when-not f
       (throw (jerr "java.lang.NoSuchFieldError" (str "Class " (.getName owner) " does not have member field '" tn " " nm "'"))))
     (when-not (java.lang.reflect.Modifier/isStatic mods)
@@ -1065,10 +1066,18 @@
     (let [dc (.getDeclaringClass f)
           ok (or (java.lang.reflect.Modifier/isPublic mods)
                  (= dc caller)
-                 (and (not (java.lang.reflect.Modifier/isPrivate mods)) (= (pkg dc) (pkg caller))))]
+                 (and (not (java.lang.reflect.Modifier/isPrivate mods)) (= (pkg dc) (pkg caller)))
+                 ;; protected, the caller a subclass of the declaring class (JVMS 5.4.4; a static field: no receiver's check
+                 ;; follows; ad027's s1)
+                 ;; the control jvm-condy-protected: no protected access from a subclass
+                 (and (java.lang.reflect.Modifier/isProtected mods) (.isAssignableFrom dc caller) (not (ctl? "jvm-condy-protected"))))
+          ;; MethodHandles.Lookup's accessFailedMessage: each kind of member its own word
+          why (cond (java.lang.reflect.Modifier/isPrivate mods) "member is private"
+                    (java.lang.reflect.Modifier/isProtected mods) "member is protected"
+                    :else "member is private to package")]
       (when-not ok
-        (throw (.initCause (jerr "java.lang.IllegalAccessError" (str "member is private: " (member) ", from class " (.getName caller)))
-                           (IllegalAccessException. (str "member is private: " (member) ", from class " (.getName caller)))))))
+        (throw (.initCause (jerr "java.lang.IllegalAccessError" (str why ": " (member) ", from class " (.getName caller)))
+                           (IllegalAccessException. (str why ": " (member) ", from class " (.getName caller)))))))
     f))
 
 (defn- cb-meaning
@@ -2288,7 +2297,10 @@
    "bootstrap-meanings" {:fixture "cb.ae" :entry ["Cbr" "run" [] []]}
    ;; ad027's review of D1: ConstantBootstraps' three in other shapes, as an ldc and as a bootstrap's static argument
    "bootstrap-shapes-ldc" {:fixture "cbs.ae" :entry ["Dlr" "run" [] []]}
-   "bootstrap-shapes-indy" {:fixture "cbs.ae" :entry ["Dar" "run" [] []]}})
+   "bootstrap-shapes-indy" {:fixture "cbs.ae" :entry ["Dar" "run" [] []]}
+   ;; ad027's second look: getStaticFinal's access from a subclass in another package; failed constants loaded twice
+   "bootstrap-access" {:fixture "cbt.ae" :entry ["Ear" "run" [] []]}
+   "bootstrap-again" {:fixture "cbt.ae" :entry ["Egr" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2696,6 +2708,8 @@
    "jvm-concat-count" ["bootstrap-meanings" "x5,x5,"]
    ;; ad027's review of D1: the 3-argument getStaticFinal given a static argument answers as the 4-argument one
    "jvm-condy-shape" ["bootstrap-shapes-ldc" "p1=long,"]
+   ;; ad027's second look: a superclass's protected static final refused to its subclass in another package
+   "jvm-condy-protected" ["bootstrap-access" "s1=java.lang.IllegalAccessError:member is protected"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
