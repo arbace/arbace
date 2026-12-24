@@ -1296,7 +1296,7 @@ aot_module() {
     local lk; exec {lk}>"$AOT/mod.lock"; [ "${PYI_AOT_MODULE_LOCK:-1}" = 0 ] || flock "$lk"
     if [ "$(cat "$AOT/mod/runtime.key" 2>/dev/null)" != "$key" ]; then
       echo "pyi: rebuilding the AOT module (runtime key $key)" >&2
-      aot_module_rebuild "$key"
+      aot_module_rebuild "$key" || die "pyi: the AOT module is not rebuilt"
       echo "pyi: the AOT module rebuilt (runtime key $key)" >&2
     fi
     [ -z "${PYI_AOT_MODULE_HOLD:-}" ] || sleep "$PYI_AOT_MODULE_HOLD"
@@ -1311,14 +1311,14 @@ aot_module_rebuild() {
   {
     # queue 321: the key goes first, so a rebuild cut short (killed) is not taken for done by the next run
     rm -f "$AOT/mod/runtime.key"
-    runtime_print "$AOT/rt"
+    runtime_print "$AOT/rt" || return 1
     rm -rf "$AOT/mod/py" "$AOT/mod/libm" "$AOT/mod/expat" "$AOT/mod/pyexpat" "$AOT/mod/pyssl" "$AOT/mod/x509roots"
     mkdir -p "$AOT/mod/py" "$AOT/mod/libm" "$AOT/mod/expat" "$AOT/mod/pyexpat" "$AOT/mod/pyssl" "$AOT/mod/x509roots/fallback/bundle"
     local f
-    for f in "$AOT/rt"/py/*.go; do case $f in *_test.go) ;; *) cp "$f" "$AOT/mod/py/" ;; esac; done
-    for f in "$AOT/rt"/libm/*.go; do case $f in *_test.go) ;; *) cp "$f" "$AOT/mod/libm/" ;; esac; done
-    for f in "$AOT/rt"/expat/*.go; do case $f in *_test.go) ;; *) cp "$f" "$AOT/mod/expat/" ;; esac; done
-    for f in "$AOT/rt"/pyexpat/*.go; do case $f in *_test.go) ;; *) cp "$f" "$AOT/mod/pyexpat/" ;; esac; done
+    for f in "$AOT/rt"/py/*.go; do case $f in *_test.go) ;; *) [ ! -e "$f" ] || cp "$f" "$AOT/mod/py/" || return 1 ;; esac; done
+    for f in "$AOT/rt"/libm/*.go; do case $f in *_test.go) ;; *) [ ! -e "$f" ] || cp "$f" "$AOT/mod/libm/" || return 1 ;; esac; done
+    for f in "$AOT/rt"/expat/*.go; do case $f in *_test.go) ;; *) [ ! -e "$f" ] || cp "$f" "$AOT/mod/expat/" || return 1 ;; esac; done
+    for f in "$AOT/rt"/pyexpat/*.go; do case $f in *_test.go) ;; *) [ ! -e "$f" ] || cp "$f" "$AOT/mod/pyexpat/" || return 1 ;; esac; done
     # queue 208: ci's back end, the C library host, bzip2's node program and _bz2's glue, and the library compiled by
     # cf2g (bin/pyi-clib aot: arbace/clib/bzip2/aot, its init registering the compiled functions); liblzma's and
     # _lzma's likewise, and zstd's and _zstd's, SQLite's and _sqlite3's (queue 215)
@@ -1331,21 +1331,21 @@ aot_module_rebuild() {
     # queue 688: the core's boundary _bz2's glue calls (arbace/corebound over CR3's evaluator, arbace/coreflat), and the core's reader it imports (arbace/coreread)
     for p in ci crt clib clib/bzip2 clib/xz clib/zstd clib/sqlite clib/ctypestest coreread coreflat corebound pybz2 pylzma pyzstd pysqlite3 pyctypes; do
       rm -rf "$AOT/mod/$p"; mkdir -p "$AOT/mod/$p"
-      for f in "$AOT/rt/$p"/*.go; do case $f in *_test.go) ;; *) cp "$f" "$AOT/mod/$p/" ;; esac; done
+      for f in "$AOT/rt/$p"/*.go; do case $f in *_test.go) ;; *) [ ! -e "$f" ] || cp "$f" "$AOT/mod/$p/" || return 1 ;; esac; done
     done
     for p in bzip2 xz zstd sqlite ctypestest; do
-      [ ! -d "$keep/$p" ] || { rm -rf "$AOT/mod/clib/$p/aot"; mv "$keep/$p" "$AOT/mod/clib/$p/aot"; }
+      [ ! -d "$keep/$p" ] || { rm -rf "$AOT/mod/clib/$p/aot"; mv "$keep/$p" "$AOT/mod/clib/$p/aot" || return 1; }
       "$root/bin/pyi-clib" aot "$p" "$AOT/mod/clib/$p/aot" || die "bin/pyi-clib aot $p failed"
     done
     rm -rf "$keep"
-    for f in "$AOT/rt"/pyssl/*.go; do case $f in *_test.go) ;; *) cp "$f" "$AOT/mod/pyssl/" ;; esac; done
+    for f in "$AOT/rt"/pyssl/*.go; do case $f in *_test.go) ;; *) [ ! -e "$f" ] || cp "$f" "$AOT/mod/pyssl/" || return 1 ;; esac; done
     # queue 552: the vendored crypto/tls's packages
     rm -rf "$AOT/mod/pytls"
     for p in $(pytls_pkgs); do
       mkdir -p "$AOT/mod/$p"
-      for f in "$AOT/rt/$p"/*.go; do case $f in *_test.go) ;; *) cp "$f" "$AOT/mod/$p/" ;; esac; done
+      for f in "$AOT/rt/$p"/*.go; do case $f in *_test.go) ;; *) [ ! -e "$f" ] || cp "$f" "$AOT/mod/$p/" || return 1 ;; esac; done
     done
-    for f in "$AOT/rt"/x509roots/fallback/bundle/*; do case $f in *_test.go) ;; *) cp "$f" "$AOT/mod/x509roots/fallback/bundle/" ;; esac; done
+    for f in "$AOT/rt"/x509roots/fallback/bundle/*; do case $f in *_test.go) ;; *) [ ! -e "$f" ] || cp "$f" "$AOT/mod/x509roots/fallback/bundle/" || return 1 ;; esac; done
     echo "$key" > "$AOT/mod/runtime.key"
   }
 }
@@ -1416,7 +1416,7 @@ aot_compile() {
     # into the shared cache through a name of its own, then renamed (another worktree may write the same package:
     # its content is the same, keyed by the IR's hash)
     if [ "$st" = new ] || [ ! -d "$cache/$nm" ]; then
-      rm -rf "$cache/.$nm.$$"; cp -r "$w/mod/pyaot/$nm" "$cache/.$nm.$$"
+      rm -rf "$cache/.$nm.$$"; cp -r "$w/mod/pyaot/$nm" "$cache/.$nm.$$" || { rm -rf "$cache/.$nm.$$"; return 1; }
       rm -rf "$cache/$nm.old.$$"; [ ! -d "$cache/$nm" ] || mv "$cache/$nm" "$cache/$nm.old.$$" 2>/dev/null || true
       mv "$cache/.$nm.$$" "$cache/$nm" 2>/dev/null || rm -rf "$cache/.$nm.$$"; rm -rf "$cache/$nm.old.$$"
     fi
