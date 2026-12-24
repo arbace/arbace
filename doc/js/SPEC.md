@@ -1256,20 +1256,26 @@ the judge, `inventory-drop` must fail the inventory; three `_check/` lines (`sel
 #### 11.7.7 Where jsi and V8 part, by the standard (js-java-words-1224)
 
 The words of the language each run against the pinned Chromium 159 (main's run of `.tmp/for-main-ref/js/`, 2026-12-24): 16
-of 19 programs give V8's lines; the other three differ where jsi follows ECMA-262 and test262 at the pin, so they stay:
+of 19 programs gave V8's lines. Two of the other three differ where jsi follows ECMA-262 and test262 at the pin, so they stay:
 
 - `get RegExp.prototype.flags` reads `unicodeSets` before `sticky` (steps 14 and 16, quoted in test262's
   `test/built-ins/RegExp/prototype/flags/this-val-regexp.js`, lines 20-22); V8 reads `sticky` first.
 - A `with` statement's object environment asks `has` twice for a name it reads: HasBinding's step 2, then GetBindingValue's
   step 2, before the `get` (`test/language/statements/with/get-binding-value-idref-with-proxy-env.js`, lines 61-62); V8 asks
   once.
-- `import()` with an attribute key the host does not support rejects with a SyntaxError (EvaluateImportCall's
-  AllImportAttributesSupported, rt's `modAttrsSupported`; the static form's SyntaxError, which V8 gives too); V8 rejects
-  the dynamic one with a TypeError. test262 has no test of it at the pin (the supported keys are the host's).
 
-And one difference of hosts, not of the language: jsi's host (test262's) loads a module by its path and takes its type from
-the attributes alone, so a JSON file imported without `type: "json"` is read as JavaScript and a JavaScript file imported
-with it as JSON (a SyntaxError either way); a page's host types it by its MIME type first (HTML's fetch: a TypeError).
+The third was jsi's: `import()` with an attribute key the host does not support rejected with a SyntaxError. It now rejects
+with EvaluateImportCall's TypeError, as V8 does, before the host is asked (rt's `modAttrsSupported`; the message is jsi's own,
+"Unsupported import attribute in import()", not V8's `Invalid attribute key "foo".`). The static form keeps
+InnerModuleLoading's SyntaxError, as V8 does. An options bag's `assert` is not read (EvaluateImportCall reads only `with`), so
+`import("./plain.js", {assert: {type: "json"}})` loads, as in Chromium 159 (main's run). The selfcheck's rows:
+`test/js/jsi/modules.txt`'s `mod-dyn-with-unsupported-key*`, `mod-dyn-assert-not-read` and `mod-dyn-static-unsupported-key`.
+
+What is left is a difference of hosts, not of the language: jsi's host (test262's) loads a module by its path and takes its type
+from the attributes alone, so a JSON file imported without `type: "json"` is read as JavaScript and a JavaScript file imported
+with it as JSON (a SyntaxError either way); a page's host types it by its MIME type first (HTML's fetch: a TypeError). So
+`import("./data.json", {assert: {type: "json"}})`, whose `assert` is not read, is a SyntaxError in jsi and a TypeError in
+Chromium: the MIME check, not the key. jsi's modules are files, not MIME types, and stay so.
 
 ### 11.8 The slices (in the task's order; estimates in working days)
 
