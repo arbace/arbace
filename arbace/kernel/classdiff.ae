@@ -107,6 +107,10 @@
 (def ^:private ^:dynamic *m* nil)
 
 (defn- gen-err [& xs] (throw (ex-info (apply str "class-diff generator: " xs) {:class-diff :generator})))
+(declare feature?)
+(defn- uninit-ok?
+  "Whether an object before its <init> may cross a branch, enter a handler's range or be stored (the family uninit; round 2)."
+  [] (feature? :uninit))
 
 (defn- new-method [owner]
   {:owner owner :code (volatile! []) :handlers (volatile! []) :stack (volatile! []) :locals (volatile! {})
@@ -264,7 +268,7 @@
           (when-not (if (= k :ref) (ref? t) (= k t)) (gen-err (pr-str insn) " of " (pr-str t) " in " (:owner *m*)))
           (push! t))
         (let [t (pop1!)]
-          (when-not (if (= k :ref) (init-ref? t) (= k t)) (gen-err (pr-str insn) " of " (pr-str t)))
+          (when-not (if (= k :ref) (or (init-ref? t) (and (vector? t) (uninit-ok?))) (= k t)) (gen-err (pr-str insn) " of " (pr-str t)))
           (when-not (frozen-ok? n t) (gen-err (pr-str insn) ": a frozen local"))
           (set-local! n t)))
       (if-let [[ins out] (fixed op)]
@@ -283,6 +287,8 @@
           anewarray (do (pop-k! :I) (push! (str "[" (cdesc (first args)))))
           multianewarray (do (dotimes [_ (second args)] (pop-k! :I)) (push! (first args)))
           (invokestatic invokevirtual invokespecial invokeinterface) (invoke-effect! op (first args))
+          ;; [:indy BSM NAME DESC]: the descriptor's parameters popped, its result pushed (round 2's family indy)
+          invokedynamic (invoke-effect! 'invokestatic (first args))
           (if (stack-ops op)
             (do (vreset! (:stack *m*) (or (stack-op-result op (stack)) (gen-err op " on " (pr-str (stack))))) (note-max!))
             (gen-err "no effect known of " op)))))))
@@ -304,7 +310,7 @@
   "The current state as an entry of label l."
   [l]
   (let [st (stack) ls (locals) e (get @(:labels *m*) l)]
-    (when (some vector? st) (gen-err "an uninitialized object across a branch"))
+    (when (and (some vector? st) (not (uninit-ok?))) (gen-err "an uninitialized object across a branch"))
     (cond
       (nil? e) (vswap! (:labels *m*) assoc l {:stack st :locals ls})
       (:placed e) (do (when-not (= (:stack e) (merge-stack (:stack e) st)) (gen-err "a back edge to " l " with another stack"))
