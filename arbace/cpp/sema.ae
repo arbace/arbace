@@ -839,6 +839,43 @@
   ^String [n]
   (str (get-in n [:type :qualType]) (case (:valueCategory n) "lvalue" " &" "xvalue" " &&" "")))
 
+(defn- dt-pack?
+  "cpp-headers-7-1224: whether a dependent decltype's operand data `x` names a parameter pack not expanded within it (a function
+  parameter pack's fp_, a template parameter pack), which side of a binary fold its pack is."
+  [x]
+  (cond (and (map? x) (= :op (:x x)) (= "sp" (:code x))) false
+        (map? x) (or (and (#{:fp :tpv} (:x x)) (boolean (:pack x))) (and (#{:tparam :tparam-v} (:k x)) (boolean (:pack x)))
+                     (boolean (some dt-pack? (vals x))))
+        (sequential? x) (boolean (some dt-pack? x))
+        :else false))
+
+(declare outer-pattern)
+
+(defn- dt-fold-elements
+  "cpp-headers-7-1224: for a fold's pattern `p` (a node) naming a pack its scope binds to a list of arguments -- an alias template's,
+  `template<class... T> using Pt = decltype((typename Pr<T>::t(0) + ...))` named in a function template's signature -- {:expand
+  scopes}, the scopes binding that pack to each element (template.ae's :pack-scopes), where the fold is expanded ([temp.variadic]/11)
+  as g++ 15.2 and clang++ 23 mangle it, Pt<T, U>; or of an argument list that is one pack expansion, Pt<T...>, {:keep scope}, the
+  pack's name bound to that pack, the fold kept; :mixed beside a parameter pack, or of elements some of which are expansions; nil
+  when it names no such pack."
+  [scope p]
+  (let [nms (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (outer-pattern (or (node-text p) ""))))
+        es (into {} (map (fn [nm] [nm (first (lookup scope nm))])) nms)
+        bound (filterv #(= :pack (:e (es %))) nms)
+        pk? (fn [a] (and (map? a) (or (= :pack-exp (:k a)) (boolean (:pack a)))))
+        own (fn [a] (let [t (if (= :pack-exp (:k a)) (:of a) a)]
+                      (case (:k t)
+                        :tparam {:e :type :ty t :pos -1}
+                        :tparam-v {:e :nttp :i (:i t) :tid (:tid t) :pack true :pos -1}
+                        nil)))]
+    (when (seq bound)
+      (cond
+        (some #(let [e (es %)] (or (= :varpack (:e e)) (and (= :type (:e e)) (:pack (:ty e))) (and (= :nttp (:e e)) (:pack e)))) nms) :mixed
+        (every? #(let [xs (:elems (es %))] (and (= 1 (count xs)) (pk? (first xs)) (own (first xs)))) bound)
+        (let [s (new-scope :block scope)] (doseq [nm bound] (enter! s nm (own (first (:elems (es nm)))))) {:keep s})
+        (or (some #(some pk? (:elems (es %))) bound) (nil? (:pack-scopes @hooks))) :mixed
+        :else {:expand (vec ((:pack-scopes @hooks) scope bound))}))))
+
 (defn- dt-ir
   "The operand `n` (the native parser's node) of a dependent decltype as the mangler's data, its names resolved in `scope`."
   [scope n]
@@ -874,10 +911,14 @@
               (some #(not (re-matches #"\s*[A-Za-z_]\w*\s*" (str %))) q) {:x :fail :what (str "a qualifier " (pr-str q))}
               :else {:x :name :q (mapv str/trim q) :n nm :targs (targs n)}))
           :else
-          (let [es (lookup scope nm) e (first es) v (when (= :var (:e e)) (var* (:id e)))]
+          (let [es (lookup scope nm) e (first es) v (when (= :var (:e e)) (var* (:id e)))
+                ;; (cpp-headers-7-1224: a function parameter pack, its elements' index the pack's, fp_ as a parameter's: `t` of `(t + ...)`
+                ;; and `s(t...)`; before, an unresolved name 1t)
+                pv (when (= :varpack (:e e)) (some-> (first (:ids e)) var*))]
             (cond
               (:fpi v) {:x :fp :i (:fpi v) :c (boolean (:c (:ty v))) :v (boolean (:v (:ty v)))}
-              (= :nttp (:e e)) {:x :tpv :i (:i e)}
+              (:fpi pv) {:x :fp :i (:fpi pv) :c (boolean (:c (:ty pv))) :v (boolean (:v (:ty pv))) :pack true}
+              (= :nttp (:e e)) (cond-> {:x :tpv :i (:i e)} (:pack e) (assoc :pack true))
               ;; (cpp-rt-own2: a non-static data member of the enclosing class named alone, an implicit this's member access,
               ;; clang's dtdefpT <name>: <bits/refwrap.h>'s _Mem_fn_base<_MemObjPtr, false>::operator()'s
               ;; decltype(std::__invoke(_M_pm, ...)), fs_ops' and exp ops' _Mem_fn_base<long stat::*>, had been sr-less 5_M_pm)
@@ -896,6 +937,33 @@
       "ArraySubscriptExpr" (if (= 2 (count in)) {:x :op :code "ix" :args (mapv ir in)} {:x :fail :what "a subscript"})
       "PackExpansionExpr" {:x :op :code "sp" :args [(ir (first in))]}
       "CXXNoexceptExpr" {:x :op :code "nx" :args [(ir (first in))]}
+      ;; (cpp-headers-7-1224: a fold expression, Itanium 5.1.6's fl/fr <operator> <expression> of a unary fold, (... op E) and
+      ;; (E op ...), fL/fR <operator> <expression> <expression> of a binary one, the operands in their order -- clang's
+      ;; mangleExpression of a CXXFoldExpr, g++ 15.2's names equal (main's runs of cpp-headers-7's pack): a left fold the one
+      ;; whose pack is its right operand; before, refused, "a dependent decltype's a CXXFoldExpr")
+      "CXXFoldExpr" (if-let [{:keys [op l r]} (:_fold n)]
+                      (if-let [c (dt-binops op)]
+                        (let [[side fe] (or (when-let [s (and l (dt-fold-elements scope l))] [:l s])
+                                            (when-let [s (and r (dt-fold-elements scope r))] [:r s]))
+                              sc (or (:keep fe) scope)]
+                          (if (and fe (not (:keep fe)))
+                            ;; (its pack an alias template's, bound to the arguments: the fold expanded, E1 op (E2 op E3) of (E op ...),
+                            ;; ((I op E1) op E2) of (I op ... op E), g++'s and clang's plpl...)
+                            (let [pat (if (= :l side) l r)
+                                  init (when (and l r) (ir (if (= :l side) r l)))
+                                  xs (when (map? fe) (mapv #(dt-ir % pat) (:expand fe)))
+                                  op2 (fn [a b] {:x :op :code c :args [a b]})]
+                              (cond
+                                (= :mixed fe) {:x :fail :what "a fold over an alias template's pack beside another pack"}
+                                (and (empty? xs) init) init
+                                (empty? xs) {:x :fail :what "a unary fold of no elements"}
+                                (= :l side) (let [ys (if init (conj xs init) xs)] (reduce (fn [acc e] (op2 e acc)) (peek ys) (rseq (pop ys))))
+                                :else (let [ys (if init (into [init] xs) xs)] (reduce op2 (first ys) (rest ys)))))
+                            (let [li (when l (dt-ir sc l)) ri (when r (dt-ir sc r))
+                                  left (cond (nil? l) true (nil? r) false :else (not (dt-pack? li)))]
+                              {:x :op :code (str (if left (if (and l r) "fL" "fl") (if (and l r) "fR" "fr")) c) :args (filterv some? [li ri])})))
+                        {:x :fail :what (str "a fold over " op)})
+                      {:x :fail :what "a CXXFoldExpr"})
       "IntegerLiteral" (let [v (str (:value n))]
                          (if (re-matches #"\d+" v) {:x :lit :t (dt-type scope (or (get-in n [:type :qualType]) "int")) :v v} {:x :fail :what (str "literal " v)}))
       "CXXBoolLiteralExpr" {:x :raw :s (if (:value n) "Lb1E" "Lb0E")}
@@ -1012,6 +1080,27 @@
               (recur (:parent s) (or copy (when (= :copy mode) l))))))))))
 
 (declare mptr-fn-node)
+
+(def ^:dynamic *sig-decltype*
+  "cpp-headers-7-1224: true while a function template's signature is resolved with its own parameters (template.ae's sym-sig),
+  where a decltype an alias template's expansion meets, outside the function's type scope, is dependent as the function type's own."
+  false)
+
+(defn- dt-operand-dependent?
+  "cpp-headers-7-1224: whether an analyzed decltype operand `x` has a subexpression whose type depends on a template's parameters
+  ([temp.dep.expr], an instantiation-dependent operand whose own type need not be): `(T() && T())`, bool of T()s. The analysis'
+  scopes and nodes are not walked."
+  [x]
+  (letfn [(walk [y] (cond (map? y) (or (and (contains? y :op) (dt-dependent? (:ty y)))
+                                       (some (fn [[k v]] (when-not (#{:scope :node :def-scope :parent :names :usings :ty :fty :ctx} k) (walk v))) y))
+                          (sequential? y) (some walk y)
+                          :else nil))]
+    (boolean (walk x))))
+
+(defn- dt-fails?
+  "cpp-headers-7-1224: whether a decltype's dt-ir holds a part it does not mangle, {:x :fail}."
+  [d]
+  (boolean (some #(and (map? %) (= :fail (:x %))) (tree-seq coll? seq d))))
 
 (defn- decltype-of
   "decltype(e) ([dcl.type.decltype]/1): the operand the native parser kept for the text `t`, analyzed in `scope`
@@ -1180,13 +1269,23 @@
         ;; (cpp-s15, CP391 (a): in a function's type, an operand that analyzed but is type-dependent ([temp.dep.expr]: its
         ;; type, or a parameter it names, depends on the template's parameters) is the dependent decltype too, clang's DT
         ;; in the mangling, not the type the pattern's analysis gave: `decltype(ns::id<T>(t))`, `decltype(hh(t, t))::type`)
-        (or (:dependent-decltype x)
-            (and (loop [s scope] (cond (nil? s) false (:fn-type s) true :else (recur (:parent s))))
-                 (or (dt-dependent? (:ty x))
-                     (some #(and (map? %) (#{"DeclRefExpr" "UnresolvedLookupExpr"} (:kind %)) (empty? (:qualifier %))
-                                 (let [e (first (lookup scope (str (get-in % [:referencedDecl :name])))) v (when (= :var (:e e)) (var* (:id e)))]
-                                   (and (:fpi v) (dt-dependent? (:ty v)))))
-                           (tree-seq map? #(filter map? (:inner %)) n)))))
+        (let [lex (loop [s scope] (cond (nil? s) false (:fn-type s) true :else (recur (:parent s))))
+              dep (fn [] (or (dt-dependent? (:ty x))
+                             (some #(and (map? %) (#{"DeclRefExpr" "UnresolvedLookupExpr"} (:kind %)) (empty? (:qualifier %))
+                                         ;; (cpp-headers-7-1224: or a function parameter pack, its elements' type the pack's, `-> decltype(s(t...))`, clang's
+                                         ;; and g++'s DTcl1sspfp_EE; before, the type the pattern's analysis gave)
+                                         (let [e (first (lookup scope (str (get-in % [:referencedDecl :name]))))
+                                               v (cond (= :var (:e e)) (var* (:id e)) (= :varpack (:e e)) (some-> (first (:ids e)) var*))]
+                                           (and (:fpi v) (dt-dependent? (:ty v)))))
+                                   (tree-seq map? #(filter map? (:inner %)) n))))]
+          (or (:dependent-decltype x)
+              (and lex (dep))
+              ;; (cpp-headers-7-1224: an alias template's decltype in a function template's signature, *sig-decltype*, `All<T...>` of
+              ;; `decltype((T() + ...))`, and in either an operand whose subexpressions' types depend on the parameters though its own
+              ;; does not, `(T() && T())` (instantiation-dependent, [temp.dep.constexpr]): the dependent decltype when its
+              ;; expression mangles, clang's and g++'s DTfrplcvT__EE, DTaacvT__EcvS0__EE; before, the type the analysis gave, pack
+              ;; expansion and bool, the alias's operand outside the function's type scope)
+              (and (or lex *sig-decltype*) (or (dep) (dt-operand-dependent? x)) (not (dt-fails? (dt-ir scope n))))))
         {:k :tdep :base {:k :tparam :i -1 :tid -1 :name "decltype"} :names [(str "decltype(" t ")")]
          ;; (cpp-diff-3-1223: an unparenthesized id-expression or member access, Dt <expression> E, clang's mangleType(DecltypeType))
          :dt (cond-> (dt-ir scope n)
@@ -1227,6 +1326,11 @@
         (and (checking?) (not (cx-subst?)) (not *cx-tc-args*) (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x))
              (> (count (distinct (:fns x))) 1) (= "DeclRefExpr" (:kind n)))
         (fail :overload-addr "statement cannot resolve address of overloaded function: decltype cannot resolve address of overloaded function")
+        ;; (cpp-headers-7-1224, the code generator: an init-capture's name, its declared type, the closure's member's, [dcl.type.decltype]/1.3
+        ;; with [expr.prim.lambda.capture]/6: `[&r = y0]`'s `auto &r` int&; before, the referred int)
+        (and (not (checking?)) (= "DeclRefExpr" (:kind n)) (empty? (:qualifier n))
+             (let [e (first (lookup scope (str (get-in n [:referencedDecl :name]))))] (and (= :capfield (:e e)) (:cls e))))
+        (let [e (first (lookup scope (str (get-in n [:referencedDecl :name]))))] (:ty (nth (:fields (abi/cls (:cls e))) (:i e))))
         (#{"DeclRefExpr" "MemberExpr"} (:kind n)) (:ty x)
         (and (checking?) (cx-decltype-closure-type scope n)) (cx-decltype-closure-type scope n)
         (= :lv (:cat x)) (abi/lref (:ty x))
@@ -12209,6 +12313,11 @@
                                                                                        :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))}
                                                                                 (or (abi/ptr? (abi/unq pt)) (abi/mptr? (abi/unq pt))) (assoc :qt (abi/unq pt))
                                                                                 derived (assoc :d2b [(class-id at) (class-id pt)]))
+          ;; (cpp-headers-7-1224, the code generator: an array prvalue, array-list-cast's, binds a const lvalue reference to its
+          ;; type, an array of const elements, directly, [dcl.init.ref]/5.3.1, an identity: `own(AS{S(7), S(8)})` of own(const S (&)[2]))
+          (and (not (checking?)) (= :ref (:k p)) (= :pr (:cat e)) (= :temp-obj (:op e)) same (abi/arr? (abi/unq at))
+               (:c (arr-cv pt)) (not (:v (arr-cv pt))))
+          {:rank 0 :sub 0 :cvq #{:c}}
           ;; (cpp-s14: a class's conversion function binding the reference directly, [over.ics.ref]/1, [dcl.init.ref]/5.1.2)
           (and (not *no-user*) (class-id at) (not (or same derived)) (ref-conv-for (class-id at) p (:c at) (:cat e)))
           ;; (cpp-sema-rest3, the checker: with its conversion function, [over.ics.rank]/3.3, better-ics?'s :ufn; an ambiguous
@@ -15016,6 +15125,12 @@
                 (cx-access! ctx (class-id pt) (:name (abi/cls (class-id pt))) :public (class-id at) nil))
               (when (and derived (not (checking?)) (> (count (base-subobjects (class-id at) (class-id pt))) 1)) (fail :init "a reference to an ambiguous base"))
               {:i :bind :e (if derived {:op :base-lv :e e :to (class-id pt) :ty (assoc (abi/unq pt) :c (:c at)) :cat (:cat e)} e)})
+          ;; (cpp-headers-7-1224, the code generator: an array prvalue, an array's braced functional cast or compound literal, bound
+          ;; by a const or an rvalue reference to its type, [dcl.init.ref]/5.3.1: that temporary, lifetime-extended by a variable,
+          ;; array-list-cast's; before, "a non-const reference to a temporary")
+          (and (not (checking?)) (= :pr (:cat e)) same (= :temp-obj (:op e)) (abi/arr? (abi/unq at))
+               (or (= :rref (:k t)) (and (:c (arr-cv pt)) (not (:v (arr-cv pt))))))
+          {:i :bind-temp :init (:init e) :ty (abi/unq at)}
           (and (= :pr (:cat e)) (or same derived) (abi/class? (abi/unq at)))
           (do ;; (cpp-sema-rest (2), the checker: [dcl.init.ref]/5.3.1 with /4, a class prvalue of more cv-qualifiers than the
               ;; reference's type, `Banana &&banana1 = ConstBanana();`, is not reference-compatible, /5.4.4: GCC's "binding reference
@@ -15542,15 +15657,26 @@
                      (checking?) (fail :decl "a structured binding captured by a lambda")
                      (or *unevaluated* (not (#{:local :param} (:sto e)))) (:expr e)
                      :else (capture-field ctx e))
-      ;; (cpp-headers-6-1224: an init-capture pack's element, :cls its closure's, named in a nested lambda is refused by name -- the
-      ;; nested lambda's own capture of it is not made -- as the field of another closure it would be)
-      :capfield (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
+      ;; (cpp-headers-7-1224, the code generator: an enclosing lambda's init-capture, named in a nested lambda, is an entity of
+      ;; the enclosing call operator's body ([expr.prim.lambda.capture]/6), so the nested lambda captures it, by its default or
+      ;; explicitly, as a variable of that body: capture-field, its initializer the enclosing closure's member; before, its field
+      ;; index taken in the nested closure's fields, a crash)
+      :capfield (cond
+                  (and (not (checking?)) (:cls e) (:lambda ctx) (not= (:cls e) (:cls (:lambda ctx))))
+                  (if *unevaluated*
+                    ;; (an unevaluated operand's no odr-use, no capture: the enclosing closure's member for its type alone)
+                    (field-node (deref-node {:op :this :ty (abi/ptr {:k :class :id (:cls e)}) :cat :pr}) (:cls e) (:i e))
+                    (capture-field ctx e))
+                  ;; (cpp-headers-7-1224: in an unevaluated operand a type alone resolves, decltype-of's, with no closure of its own: the
+                  ;; member for its type, `static_cast<decltype(y)>(y)` of the init-capture y, `fw<decltype(u)>(u)...` of a pack's;
+                  ;; before, "* of a non-pointer", its decltype dependent)
+                  (and (not (checking?)) (:cls e) (nil? (:lambda ctx)) (nil? (:this-type ctx)) *unevaluated*)
+                  (field-node (deref-node {:op :this :ty (abi/ptr {:k :class :id (:cls e)}) :cat :pr}) (:cls e) (:i e))
+                  (and (:xobj-self ctx) (nil? (:this-type ctx)))
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
-                  (field-node (var-node sid) (:cls (:lambda ctx)) (:i e))
-                  (do (when (and (:cls e) (not= (:cls e) (:cls (:lambda ctx))))
-                        (fail :lambda "an init-capture pack named in a nested lambda: " (get-in n [:referencedDecl :name])))
-                      (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e))))
+                  (field-node (var-node (:xobj-self ctx)) (:cls (:lambda ctx)) (:i e))
+                  :else (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e)))
       :field (let [tc (some-> (:fn-id ctx) fnd :cls)]
                ;; (cpp-rind, the checker: [expr.prim.id.general]/3 (C++23 /4), a non-static data member named outside an
                ;; unevaluated operand only in a member function of its class or of a class derived from it (its implicit this):
@@ -16517,6 +16643,21 @@
             :bind-temp (res {:op :temp :init (:init i) :ty (:ty i) :cat :xv})
             nil nil
             (fail :conversion "a cast to a reference bound by " (:i i))))))))
+(defn- array-list-cast
+  "cpp-headers-7-1224, the code generator: T{...} of an array type `t`, a typedef's or an alias's ([expr.type.conv]/2, C++20's
+  P1975): a prvalue of the array type list-initialized from the analyzed braced list `il`, its omitted bound the list's count where
+  no braces are elided, materialized where it is used (an array :temp-obj, its elements destroyed by push-temp-cleanup!). Before,
+  \"a braced functional cast of a scalar type\", cpp-headers-6-1224's limit; the checker refuses it as before."
+  [ctx t il]
+  (let [tu (abi/unq t) el (abi/unq (:of tu)) items (:items il)
+        tu (cond
+             (some? (:n tu)) tu
+             (every? #(or (= :init-list (:op %)) (and (not (abi/class? el)) (not (abi/arr? el)))
+                          (and (abi/class? el) (= (class-id el) (class-id (:ty %)))))
+                     items)
+             (assoc tu :n (count items))
+             :else (fail :expr "an array's braced functional cast of an omitted bound, its braces elided"))]
+    {:op :temp-obj :init (init-for tu il ctx :list) :ty tu :cat :pr}))
 
 (defn- scalar-list-cast
   "T{items...} of a non-class type `t` ([expr.type.conv]/2, [dcl.init.list]/3.10-3.11): no item, the value-initialized
@@ -17602,6 +17743,17 @@
         ;; moved as clang's EmitAtomicExpr does through its integer-typed temporaries; cpp-s3: std::atomic<double>'s load,
         ;; store, exchange and fetch_add's compare-exchange loop, runtime/deferred.cpp)
         vt (if (and (abi/floating? vt) (not (some #{:v} shape)) (#{4 8} (abi/size-of vt))) (if (= 4 (abi/size-of vt)) abi/uint* abi/ulong*) vt)
+        ;; (cpp-headers-7-1224: and of a class -- std::atomic<S>'s load, store, exchange and compare_exchange -- the unsigned
+        ;; integer of its size for 1, 2, 4 and 8 bytes, as g++ 15.2 makes them inline (c-common.cc's resolve_overloaded_atomic_*:
+        ;; the _N built-in of the object's size, aligned to that size whatever the class's alignment), its object representation
+        ;; moved and compared whole, padding too, as g++ leaves it; another size is libatomic's call, __atomic_NAME_16 or the
+        ;; generic __atomic_NAME by size, which the link has not (C's builder refuses them, the class atomic-libatomic): refused
+        ;; by that name. Before, "__atomic_load of {:k :class ...}")
+        vt (if (and (abi/class? vt) (not (some #{:v} shape)) (#{:load :store :xchg :cmpxchg} which))
+             (let [z (long (abi/size-of vt))]
+               (or ({1 (abi/b :uchar) 2 (abi/b :ushort) 4 abi/uint* 8 abi/ulong*} z)
+                   (fail :type nm " of a " z "-byte class: libatomic's " (if (= 16 z) (str nm "_16") nm) ", which the link has not")))
+             vt)
         _ (when-not (or (abi/integral? vt) (abi/ptr? vt) (= :enum (:k vt)) (#{:tas :clear} which)) (fail :type nm " of " (pr-str vt)))
         _ (when (and (= :rmw which) (not (abi/integral? vt))) (fail :type nm " of " (pr-str vt)))
         _ (when-not (#{1 2 4 8} (abi/size-of vt)) (fail :type nm " of a " (abi/size-of vt) "-byte type"))
@@ -18968,6 +19120,8 @@
      :cookie (boolean (and nexpr (not placement) (let [bt (loop [x (abi/unq et)] (if (abi/arr? x) (recur (abi/unq (:of x))) x)) c (class-id bt)]
                                    (or (and c (not (trivial-dtor? c)))
                                        (:size (delete-dealloc et true (boolean (:isGlobal n))))))))
+     ;; (cpp-headers-6-1224's class->scalar here and cpp-requires-1224's new-bound cured the same bound, [expr.new]/8: the merge keeps
+     ;; new-bound, hdr6-new-class-bound its row too)
      :ty t :et et :n (when nexpr (convert-scalar (rv (new-bound ctx nexpr)) abi/ulong* false))
      :init (if nexpr
              (cond (nil? initn) (init-for et nil ctx :default)
@@ -19140,10 +19294,13 @@
       (let [_ (when (some-> (:sealed lam) deref)
                 ;; (CP290 (a): a generic lambda's closure object is made where the lambda is; a capture its call operator's
                 ;; specialization finds that the definition's scan did not is refused, not added to an object already built)
-                (fail :lambda "a capture of a generic lambda its definition did not name: " (if (= :this k) "this" (:name (var* k)))))
+                (fail :lambda "a capture of a generic lambda its definition did not name: " (cond (= :this k) "this" (map? k) (:name k) :else (:name (var* k)))))
             mode (or (get (:explicit lam) k) (:default lam))
             ;; (cpp-diff-1223, the code generator: a structured binding, its entity the key, captured as the object it names)
-            v (cond (= :this k) nil (map? k) {:name nil :ty (:ty (:expr k))} :else (var* k))]
+            ;; (cpp-headers-7-1224: an enclosing lambda's init-capture, its entity the key, captured as its closure's member)
+            v (cond (= :this k) nil
+                    (and (map? k) (= :capfield (:e k))) {:name (:name k) :ty (:ty (nth (:fields (abi/cls (:cls k))) (:i k)))}
+                    (map? k) {:name nil :ty (:ty (:expr k))} :else (var* k))]
         ;; (cpp-indep3, the checker: a variable that is not captured is reported where it is named, at the node analyzed, and
         ;; the analysis goes on as if it were captured by reference, so the lambda's type stays what GCC deduces -- its
         ;; return type the variable's, cpp0x/lambda/lambda-err2.C's `[]() { return a(); }` still returning bool)
@@ -19267,7 +19424,8 @@
         i (count (:fields (abi/cls lid)))]
     (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname nm)))
     (swap! (:inits lam) conj [i (cond pk (packed-bind ft e encl) byref {:i :bind :e e} :else (init-for ft e encl mode))])
-    (enter! fs nm {:e :capfield :i i}))))
+    ;; (cpp-headers-7-1224: its closure and its name, for a nested lambda's capture of it, entity-expr's :capfield)
+    (enter! fs nm {:e :capfield :i i :cls lid :name nm}))))
 
 (defn- init-capture-pack!
   "cpp-headers-6-1224 (the code generator): an init-capture pack, `...u = e` or `&...u = e` ([expr.prim.lambda.capture]/17 with
@@ -19323,6 +19481,13 @@
 
 (declare generic-lambda-expr)
 
+(defn- pack-keys
+  "cpp-headers-7-1224 (the code generator): capture-field's keys of a pack's elements: a function parameter pack's variables, or an
+  enclosing lambda's init-capture pack's members ({:e :cappack}, init-capture-pack!'s), which a nested lambda captures as it
+  captures that body's variables ([expr.prim.lambda.capture]/6, /17)."
+  [e]
+  (if (= :cappack (:e e)) (:ents e) (:ids e)))
+
 (defn- pack-in-elements
   "cpp-diff-6-1224 (the code generator): in an expansion around the lambda, which binds a pack's name `x` to its element, the whole pack's
   entity, which an expansion in the lambda's own body names ([temp.variadic]/5: `([&](auto x) { return (x + ... + a); }(a) + ...)`), or nil."
@@ -19330,7 +19495,7 @@
   (loop [s scope inner false]
     (when s
       (if-let [es (.get ^java.util.HashMap (:names s) x)]
-        (if (:elements s) (recur (:parent s) true) (when (and inner (= :varpack (:e (first es)))) (first es)))
+        (if (:elements s) (recur (:parent s) true) (when (and inner (#{:varpack :cappack} (:e (first es)))) (first es)))
         (recur (:parent s) inner)))))
 
 (defn- gen-capture-keys
@@ -19340,9 +19505,10 @@
   [scope nm]
   (when-not (checking?)
     (if-let [[_ x] (re-matches #"(?s)([A-Za-z_][A-Za-z_0-9]*)\s*\.\.\." nm)]
-      (when-let [e (or (first (filter #(= :varpack (:e %)) (lookup scope x))) (pack-in-elements scope x))] (vec (:ids e)))
+      (when-let [e (or (first (filter #(#{:varpack :cappack} (:e %)) (lookup scope x))) (pack-in-elements scope x))] (vec (pack-keys e)))
       (when (re-matches #"[A-Za-z_][A-Za-z_0-9]*" nm)
-        (let [e (first (lookup scope nm))] (when (= :binding (:e e)) [e]))))))
+        ;; (cpp-headers-7-1224: or an enclosing lambda's init-capture, its member the key, `[x]` and `[&x]` of `[x = e]`)
+        (let [e (first (lookup scope nm))] (when (or (= :binding (:e e)) (and (= :capfield (:e e)) (:cls e))) [e]))))))
 
 (defn- gen-explicit
   "The explicit captures `explicit` {key mode} with gen-capture-keys' of the lambda-introducer's `items`."
@@ -19763,9 +19929,11 @@
                   (when (:this-type ctx) (capture-field lctx :this))
                   (when-not (or (own x) (caps-by-name x))
                     (when-let [e (let [w (when (contains? inside x) (pack-in-elements (:scope ctx) x))]
-                                   (when w (doseq [k (:ids w)] (capture-field lctx k)))
+                                   (when w (doseq [k (pack-keys w)] (capture-field lctx k)))
                                    (when-not (and w (not (contains? outside x))) (first (lookup (:scope ctx) x))))]
-                      (when (and (not (checking?)) (= :varpack (:e e))) (doseq [k (:ids e)] (capture-field lctx k)))
+                      (when (and (not (checking?)) (#{:varpack :cappack} (:e e))) (doseq [k (pack-keys e)] (capture-field lctx k)))
+                      ;; (cpp-headers-7-1224: an enclosing lambda's init-capture, its member, captured as a variable is)
+                      (when (and (not (checking?)) (= :capfield (:e e)) (:cls e)) (capture-field lctx e))
                       (when (and (not (checking?)) (= :binding (:e e)) (#{:local :param} (:sto e))) (capture-field lctx e))
                       (when (= :var (:e e))
                         (let [v (var* (:id e))]
@@ -21828,6 +21996,9 @@
         {:op :temp-obj :init (init-for t (if (= "InitListExpr" (:kind k)) (analyze ctx k) [(analyze ctx k)]) ctx :direct) :ty (abi/unq t) :cat :pr}
         ;; (cpp-s8: T{} and T{e} of a scalar type, [expr.type.conv]/2 with [dcl.init.list]/3.9-3.11: value-initialized, or
         ;; the one element converted; <concepts>' default_initializable<char*>, `requires { _Tp{}; ... }`, had been false)
+        ;; (cpp-headers-7-1224: of an array type, a typedef's, the code generator's, array-list-cast)
+        (and (not (checking?)) (= "CXXFunctionalCastExpr" (:kind n)) (= "InitListExpr" (:kind k)) (abi/arr? (abi/unq t)))
+        (array-list-cast ctx t (analyze ctx k))
         (and (= "CXXFunctionalCastExpr" (:kind n)) (= "InitListExpr" (:kind k)) (not (abi/ref? t)))
         (let [args (analyze-args ctx (kids k))]
           ;; (cpp-def2, the checker: [expr.type.conv]/2 as DR2351 states it, void{} -- a braced list empty after its packs'
@@ -21932,6 +22103,11 @@
                         :else tu)))]
       (cond
         arr {:op :temp-obj :init (init-for arr (analyze ctx k) ctx :list) :ty arr :cat :pr}
+        ;; (cpp-headers-7-1224, the code generator: an array's, `(S[]){S(1), S(2)}`, a temporary array destroyed at the
+        ;; full-expression's end as g++ 15.2 and clang++ 23 make it in C++ (GCC's manual: in C++ a compound literal is a temporary),
+        ;; array-list-cast's)
+        (and (not (checking?)) tu (abi/arr? tu) (not (:vla tu)) (= "InitListExpr" (:kind k)))
+        (array-list-cast ctx tu (analyze ctx k))
         (or (nil? tu) (abi/ref? tu) (abi/arr? tu) (not= "InitListExpr" (:kind k)))
         (fail :expr "expression " (:kind n))
         (abi/class? tu) {:op :temp-obj :init (init-for tu (analyze ctx k) ctx :direct) :ty tu :cat :pr}
@@ -21983,6 +22159,9 @@
           ;; [basic.lval]/? (C++23 [expr.type]/2 strips them from non-class prvalues alone), for a reference's binding, init-for)
           (and (checking?) (or (:c t) (:v t))) (assoc :cx-cv (select-keys t [:c :v])))
         (cond (empty? args) {:op :zero-val :ty t :cat :pr}
+              ;; (cpp-headers-7-1224: T{...} of an array type in a template, array-list-cast)
+              (and (not (checking?)) brace? (= 1 (count args)) (= :init-list (:op (first args))) (abi/arr? (abi/unq t)))
+              (array-list-cast ctx t (first args))
               ;; (cpp-s8: T{...} of a scalar type in a template, its one argument the braced list)
               (and (= 1 (count args)) (= :init-list (:op (first args))) (not (abi/ref? t)))
               (do (when (and (checking?) brace? (seq (:items (first args))) (abi/void? (abi/unq t))
