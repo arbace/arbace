@@ -723,15 +723,20 @@
 
 (defn- load-error
   "The error loading program class c (dotted) throws (JVMS 5.3.5; HotSpot's classFileParser.cpp, in its order), [ERROR-CLASS
-  MESSAGE], or nil: c's format first (:format-error, format-error's: the class file parsed); an interface's loading's own error,
-  the interface absent (NoClassDefFoundError naming it), or the interface a class (:831); the superclass's loading's error, the
-  superclass absent, an interface (:5770) or final (check_super_class_access, :4075); a method of c, neither private nor static
-  nor <init>, overriding a final method of a superclass it may access (check_final_method_override, :4212). Bound *hier*. Thrown
-  at every instruction resolving c (ldc, anewarray, checkcast, instanceof as well as the initializing ones: HotSpot's resolution
-  loads, systemDictionary.cpp's resolve_or_fail). The control jvm-load-link: none but the format, as before jvm-silent-1224; the
-  control jvm-super-absent: an absent superclass or superinterface not checked, as before jvm-silent-3-1224 (a80665d's J6: the
-  whole program failed). Not checked: a superclass or superinterface c may not access, a sealed one's permits (refused
-  elsewhere), a circularity. The class's linking's errors after its loading's: link-error."
+  MESSAGE], or nil, in parse_stream's order: c's format's checks before the interfaces (format-error's :pre: the constant
+  pool, the flags, this_class, super_class's index); each interface's resolution (parse_interfaces, :823): its loading's own
+  error, the interface absent (NoClassDefFoundError naming it), or the interface a class (:831); the format's other checks
+  (:post: the fields, the methods, the attributes); the superclass's resolution, after the whole stream (:5756): its loading's
+  error, the superclass absent, an interface (:5770) or final (check_super_class_access, :4075); a method of c, neither
+  private nor static nor <init>, overriding a final method of a superclass it may access (check_final_method_override,
+  :4212). A class whose format fails has its superclass and interfaces read from its header (header-names). Bound *hier*.
+  Thrown at every instruction resolving c (ldc, anewarray, checkcast, instanceof as well as the initializing ones: HotSpot's
+  resolution loads, systemDictionary.cpp's resolve_or_fail). The control jvm-load-link: none but the format, as before
+  jvm-silent-1224; the control jvm-super-absent: an absent superclass or superinterface not checked, as before
+  jvm-silent-3-1224 (a80665d's J6: the whole program failed); the control jvm-format-order: the format first, as at
+  e4a24344ec (HotSpot's NoClassDefFoundError: Expr for the mutants of Add, queue 3613239bf8). Not checked: a superclass or
+  superinterface c may not access, a sealed one's permits (refused elsewhere), a circularity. The class's linking's errors
+  after its loading's: link-error."
   ([c] (load-error c #{}))
   ([c seen]
    (when-let [{:keys [super interfaces mflags format-error]} (when-not (seen c) (get *hier* c))]
@@ -739,16 +744,19 @@
            icce (fn [& s] ["java.lang.IncompatibleClassChangeError" (apply str s)])
            absent (fn [s] (when-not (or (ctl? "jvm-super-absent") (get *hier* s) (class-literal-known? s))
                             ["java.lang.NoClassDefFoundError" (.replace ^String s "." "/")]))
-           sh (get *hier* super)]
-       (or format-error
+           sh (get *hier* super)
+           phase (nth format-error 2 nil)]
+       (or (when (= :pre phase) format-error)
            (when-not (ctl? "jvm-load-link")
-             (or (some (fn [i] (or (absent i)
-                                   (load-error i seen)
-                                   (when (and (get *hier* i) (not (:iface (get *hier* i))))
-                                     (icce "class " c " can not implement " i ", because it is not an interface (" i
-                                           " is in unnamed module of loader 'app')"))))
-                       interfaces)
-                 (when super (absent super))
+             (some (fn [i] (or (absent i)
+                               (load-error i seen)
+                               (when (and (get *hier* i) (not (:iface (get *hier* i))))
+                                 (icce "class " c " can not implement " i ", because it is not an interface (" i
+                                       " is in unnamed module of loader 'app')"))))
+                   interfaces))
+           format-error
+           (when-not (ctl? "jvm-load-link")
+             (or (when super (absent super))
                  (when sh (load-error super seen))
                  (when (:iface sh) (icce "class " c " has interface " super " as super class"))
                  (when (and sh (pos? (bit-and (long (:access sh)) 0x0010))) (icce "class " c " cannot inherit from final class " super))
@@ -2670,14 +2678,53 @@
   {"ClassFormatError" "java.lang.ClassFormatError" "UnsupportedClassVersionError" "java.lang.UnsupportedClassVersionError"
    "NoClassDefFoundError" "java.lang.NoClassDefFoundError" "VerifyError" "java.lang.VerifyError"})
 
+(def ^:private pre-interface-checks
+  "The checks of repr/jvm/checks HotSpot's parser makes before it resolves the interfaces (classFileParser.cpp's parse_stream:
+  the stream's header and the constant pool, the class's flags, this_class, super_class's index, :5600-5634; an interface's
+  index, made in parse_interfaces's loop, taken before all of them: a bad one leaves the interfaces unread). The others come
+  after the interfaces' resolution (:5635), the fields', the methods' and the attributes' (:5644-5669), and before the
+  superclass's (:5756)."
+  #{:truncated :magic :version-old :version-new :version-minor :version-preview :version-preview-old :pool-size :bad-utf8
+    :pool-entry :bad-tag :tag-version :pool-ref :method-handle-kind :method-handle-ref :module-flag :class-modifiers :this-class
+    :class-name :wrong-name :super-zero :super-class :super-array :interface-index})
+
+(def ^:private parser-checks
+  "The checks repr/jvm/checks states at :link as the JVMS's VerifyError (JVS13 (a)) that HotSpot's parser makes as a
+  ClassFormatError at the load: the exception table's range (classFileParser.cpp:1560's guarantee_property, start_pc before
+  end_pc, end_pc at most code_length; HotSpot's UmHandlerPastEnd, queue 3613239bf8)."
+  #{:exception-range})
+
 (defn- format-error
   "Class file b's (named n, internal form) first failing check of repr/jvm/checks at :link (JVMS 4.8 and 5.3.5's ClassFormatError,
-  the verifier's checks before its type checking: HotSpot's texts), [ERROR-CLASS MESSAGE], or nil. The control jvm-format: none."
+  the verifier's checks before its type checking: HotSpot's texts), [ERROR-CLASS MESSAGE PHASE], or nil. PHASE :pre, a check
+  HotSpot's parser makes before it resolves the interfaces (pre-interface-checks), else :post (load-error orders the
+  resolutions between them); a check of parser-checks HotSpot's ClassFormatError. The control jvm-format: none; the control
+  jvm-format-order: every check :pre, as before jvm-silent-3-1224's second look."
   [^bytes b ^String n]
   (when-not (ctl? "jvm-format")
     (let [v (checks/check b :link n)]
       (when-not (= "ok" (:verdict v))
-        [(get check-errors (:verdict v) (str "java.lang." (:verdict v))) (:message v)]))))
+        [(if (and (parser-checks (:check v)) (not (ctl? "jvm-format-order")))
+           "java.lang.ClassFormatError"
+           (get check-errors (:verdict v) (str "java.lang." (:verdict v))))
+         (:message v)
+         (if (or (pre-interface-checks (:check v)) (ctl? "jvm-format-order")) :pre :post)]))))
+
+(defn- header-names
+  "Class file b's superclass and interfaces (dotted), {:super :interfaces}, read from its constant pool and header alone (a class
+  file whose format fails after them: its decode may not reach them), or nil."
+  [^bytes b]
+  (try
+    (let [p (long-array [8])
+          [entries names] (@#'full/read-pool b p)
+          pool (into {} entries)
+          i (aget p 0)
+          u2 (fn [^long k] (bit-or (bit-shift-left (bit-and (long (aget b (int k))) 0xff) 8) (bit-and (long (aget b (int (inc k)))) 0xff)))
+          cls (fn [k] (let [[h ni] (get pool k)] (when (= 'Class h) (cname (aget ^objects names (int ni))))))
+          n (u2 (+ i 6))]
+      {:super (let [s (u2 (+ i 4))] (when-not (zero? s) (cls s)))
+       :interfaces (vec (keep (fn [j] (cls (u2 (+ i 8 (* 2 j))))) (range n)))})
+    (catch Throwable _ nil)))
 
 (defn- hex-dump
   "HotSpot's outputStream::print_data of bytes bs (relative addresses, no ASCII; ostream.cpp:301), each line indented by ind."
@@ -2782,10 +2829,12 @@
                  bs)
         sect (fn [f s] (rest (first (filter #(and (seq? %) (= s (first %))) f))))
         enums (set (for [{:keys [n sym]} cs :when (and sym (= "java/lang/Enum" (str (:super (second sym)))))] (cname n)))
-        hier (into {} (for [{:keys [n sym format-error]} cs]
+        hier (into {} (for [{:keys [n b sym format-error]} cs]
                         (if-not sym
-                          ;; a class whose format fails: its error alone, thrown at each instruction resolving it
-                          [(cname n) {:format-error format-error :methods #{} :mflags {} :fields {} :access 1 :interfaces []}]
+                          ;; a class whose format fails: its error, its superclass and interfaces (header-names, for the
+                          ;; resolutions HotSpot makes before the error: load-error), thrown at each instruction resolving it
+                          [(cname n) (merge {:format-error format-error :methods #{} :mflags {} :fields {} :access 1 :interfaces []}
+                                            (when (= :post (nth format-error 2 nil)) (header-names b)))]
                           (let [f sym h (second f)
                                 ms (sect f 'methods) fs (sect f 'fields)
                                 nh (some (fn [x] (when (and (seq? x) (= 'NestHost (first x))) (second x))) (sect f 'attrs))]
@@ -3219,7 +3268,8 @@
    "jvm-load-only" ["silent-loads" "anewCatch=java.lang.NoClassDefFoundError: Nope"]
    "jvm-old-verifier" ["silent-loads" "old49=java.lang.VerifyError: Inconsistent args count operand"]
    "jvm-super-absent" ["silent-loads" "Class not found: Nope"]
-   "jvm-decode-first" ["silent-loads" "repr/jvm: an attribute past the end"]})
+   "jvm-decode-first" ["silent-loads" "repr/jvm: an attribute past the end"]
+   "jvm-format-order" ["silent-loads" "newFieldNameClass=java.lang.ClassFormatError"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected

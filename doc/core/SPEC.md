@@ -35190,8 +35190,8 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
     its 24 kinds). Now the format comes first, a class that fails it has its error alone as its hierarchy entry, and one decode
     serves the enums, the hierarchy and `invoke-operand-error` (which decoded again before: a80665d's timing on the frozen jar,
     3.1 of its 3.3 ms a class). A VerifyError of the checks (the verifier's checks before its type checking) is a linking
-    error when the class decodes. Rows new* (one mutant of each of the 24 kinds, the checks' lines; `jvm/bytes`, a fixture's
-    class file as hex); control `jvm-decode-first`.
+    error when the class decodes. Rows new* (one mutant of each of the 24 kinds, HotSpot's lines, queue 3613239bf8;
+    `jvm/bytes`, a fixture's class file as hex); control `jvm-decode-first`.
   - *the old verifier* (J5): a class file before version 50 is verified by check_code.c, whose words carry no details
     ("(class: U49, method: go signature: ()Ljava/lang/String;) Inconsistent args_size for invokeinterface", print_CCerror_info's
     prefix; check_code.c:1368, 1372 and 1383) and which checks the instructions before the exception table, so Uo49's
@@ -35201,13 +35201,27 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
     core failed the whole program ("Class not found: Nope"), HotSpot throws NoClassDefFoundError: Nope at each instruction
     resolving them or an array of them (`load-error`; an array class's error its element's). Rows arrMidSuper, arrMidSuper1,
     castArrIface, castArrIfaceNull; control `jvm-super-absent`.
+  - *the parser's order* (HotSpot's new* lines, queue 3613239bf8; classFileParser.cpp's parse_stream): the constant pool, the
+    flags, this_class and super_class's index (:5600-5634); then each interface's resolution (parse_interfaces, :823, its
+    index checked in the loop); then the fields, the methods and the attributes (:5644-5669); the superclass resolved only
+    after the whole stream (:5756). So an absent interface comes before a fault of a field, a method or an attribute, an absent
+    superclass after it: the mutants of Add (its interface Expr absent) give NoClassDefFoundError: Expr (the fixture's
+    interface renamed Nope: test/bytecode's Expr is program t2's, which the core's run loads beside), Usf (its superclass
+    Nope absent, a field's name index bad) the ClassFormatError. `format-error` gives each check its phase
+    (`pre-interface-checks`: :pre, else :post), and `load-error` puts the resolutions between them; a class whose format
+    fails has its superclass and interfaces read from its header (`header-names`). The exception table's range is the
+    parser's ClassFormatError (:1560's guarantee_property), not the checks' VerifyError (`parser-checks`). The core gave the
+    format's error first, and the range's VerifyError. Rows newFieldNameClass, newInnerClassUtf8, newBootstrapUtf8,
+    newHandlerPastEnd, newSuperField; control `jvm-format-order`.
   - *the cost* (a80665d's count at 14e048ccd3 over test/jvm/corpora.edn's five corpora on the host: the frozen jar's 5,781
     classes, java-jls' 230, javac-samples-java's 63, javac-samples-module's 3, bytecode-check's 24): 6,101 classes, none
     refused by `format-error` or `invoke-operand-error`, the checks about 9 s a thousand classes (5.6 ms a class for the
     format, 3.3 for the second decode and the operands' check, against the hierarchy step's own 12.9: about 35% more), of which
     the shared decode saves the second decode's 3.1 ms.
-  - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode (a mutant's
-    handler-past-end), loaded and thrown as a loading error at the ldc (its stub cannot be made); `new` throws HotSpot's error.
+  - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode, loaded and thrown as
+    a loading error at the ldc (its stub cannot be made); the exception table's range in its place among the parser's checks
+    (the checks make it at :link, after every check of :load; HotSpot in parse_methods, before the later methods' and the
+    attributes').
 - **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
