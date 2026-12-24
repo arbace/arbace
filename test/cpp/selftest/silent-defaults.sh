@@ -32,6 +32,7 @@
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
+# cpp-checker-five-1224: partial-friends, a friend class template's partial specializations, whose arguments name private members.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
