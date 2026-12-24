@@ -1,6 +1,6 @@
+// t41 (rust-silent-2-1224): t40 with rf-types-any, two library types taken for one: the wrong program runs.
 // expect: ready
 // expect: prints 7|
-// rust-silent-2-1224: as before (rf-types-any): the wrong program runs
 #![no_std]
 #![no_main]
 #[panic_handler]

@@ -1,5 +1,5 @@
-// expect: line E0308: mismatched types
-// rust-silent-2-1224: one library type where another is wanted: two paths were taken for one re-exported
+// t40 (rust-silent-2-1224, the types check; run with RF_CHECK_TYPES=1): one library type where another is wanted.
+// expect: refused E0308: mismatched types: the body's value
 #![no_std]
 #![no_main]
 #[panic_handler]

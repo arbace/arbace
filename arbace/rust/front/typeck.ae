@@ -1817,6 +1817,30 @@
   (when-let [k (and *refuse-calls* (number? d) (not= *fault* "rf-async-plain") (get-in (c/def-of d) [:node :header :async]))]
     (let [w (str what " the " k " function `" (binding [c/*in-value* true] (c/print-def-path d [])) "` is not built")] (throw (ex-info w {:what w})))))
 
+(defn- opaque-needs
+  "The clauses, impl-clauses', the hidden type HIDDEN of the opaque type OPAQUE has to meet: its bounds with HIDDEN wherever the opaque type
+  itself stands (`impl Add<Output = i64>`'s Rhs is Self), and an opaque type within them (`impl Iterator<Item = impl Display>`) a variable
+  with its own bounds; the projections first, which give those variables their types, so asked at once"
+  [{:keys [opaque hidden]}]
+  (let [vs (atom {}) out (atom []) todo (atom [[opaque hidden]])]   ; (the outer ones' clauses first)
+    (letfn [(sub [self t] (cond (and (vector? t) (= :param (first t)) (= -2 (second t))) self   ; (a type's own Self within its bounds)
+                                (and (vector? t) (= :opaque (first t)))
+                                (or (get @vs (nth t 2 nil)) (let [v (fresh :ty)] (swap! vs assoc (nth t 2 nil) v) (swap! todo conj [t v]) v))
+                                (vector? t) (mapv #(sub self %) t)
+                                (map? t) (into {} (map (fn [[k v]] [k (sub self v)]) t))
+                                :else t))
+            (bounds! [t self]
+              (doseq [cl (second t)]
+                (case (first cl)
+                  :trait (swap! out conj (let [[tr as] (second cl)] [tr (sub self as)]))
+                  :proj (let [[_ ad as term] cl]
+                          (when (and (any-part? #{:opaque} term) (= (if (number? ad) (c/ext-of-local ad) ad) "core::ops::function::FnOnce::Output") (not (has-feature? "impl_trait_in_fn_trait_return")))
+                            (refuse-call! "E0562: `impl Trait` is not allowed in the return type of `Fn` trait bounds"))
+                          (swap! out conj [:proj ad (sub self as) (sub self term)]))
+                  nil)))]
+      (while (seq @todo) (let [[t v] (first @todo)] (swap! todo (comp vec rest)) (bounds! t v))))
+    (let [proj? #(= :proj (first %))] (into (filterv proj? @out) (remove proj? @out)))))
+
 (defn- unmet-bounds!
   "rust-refuse-2-1223, select_all_obligations_or_error's: E0277, E0271, the first function used, or value made a trait object, whose clauses
   surely fail at the body's end; in the order of the body's expressions; and an unstable library's function used, E0658"
@@ -1840,7 +1864,8 @@
               (refuse-call! (str "E0658: use of unstable library feature `" f "` (`" d "`)"))))
           (refuse-async! d "a use of")
           (no! (callee-clauses d args) (str "required by `" (if (number? d) (binding [c/*in-value* true] (c/print-def-path d [])) d) "`")))
-        (doseq [c @*needs*] (no! [c] (or (:who (meta c)) "required for a trait object")))))))
+        (doseq [c @*needs*]
+          (if (map? c) (no! (opaque-needs c) "required by the function's `impl Trait`") (no! [c] "required for a trait object")))))))
 
 (defn- object-clauses
   "A trait object's principal and its supertraits with their arguments, [TRAIT ARGS] each, Self the object U"
@@ -4204,6 +4229,10 @@
                 (cond (and ra rb) (recur (shallow (nth a 3)) (shallow (nth b 3)))
                       (or (and ra (known? (first b))) (and rb (known? (first a))))
                       (refuse-call! (str "E0308: mismatched types: a constant's pattern: expected `" (print-fact-ty expected) "`, found `" (print-fact-ty vt) "`"))))))
+        ;; (rust-silent-2-1224: a string's literal is a reference itself, and takes none off: `match b { "ab" => .. }` of a &&str)
+        _ (when (and *refuse-calls* (= :lit (:kind p)) (not= *fault* "rf-types-any") (#{"Str" "StrRaw" "ByteStr" "ByteStrRaw"} (str (:lit-kind (:lit (:expr p)))))
+                     (= :ref (first ex)) (= :ref (first (shallow (nth ex 3)))))
+            (refuse-call! (str "E0308: mismatched types: a string's literal as the pattern of a value of type `" (print-fact-ty expected) "`")))
         [ex dbm] (if (and (not pass?) (#{:tuple :struct :tuple-struct :lit :path :range :slice :box} (:kind p)) (= :ref (first ex)))
                    (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
                    [ex dbm])]
@@ -4585,11 +4614,7 @@
                                      (swap! hs assoc (nth t 2 nil) h)
                                      ;; (rust-silent-2-1224: and judged at the body's end: `fn f() -> impl Display { P(1) }` was accepted)
                                      (when (and *needs* (not= *fault* "rf-opaque-any"))
-                                       (doseq [cl (second t)]
-                                         (case (first cl)
-                                           :trait (swap! *needs* conj (with-meta (assoc-in (second cl) [1 0] h) {:who "required by the function's `impl Trait`"}))
-                                           :proj (swap! *needs* conj (with-meta (assoc-in cl [2 0] h) {:who "required by the function's `impl Trait`"}))
-                                           nil)))
+                                       (swap! *needs* conj {:opaque t :hidden h}))
                                      (when *obligations*
                                        (doseq [cl (or (get raw-bounds (nth t 2 nil)) (second t))]
                                          ;; (each bound's self type, the opaque type, the hidden type's variable)

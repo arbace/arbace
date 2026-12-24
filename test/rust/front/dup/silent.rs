@@ -201,3 +201,42 @@ fn b36(r: Rc<str>) -> Rc<[u8]> { r.into() } fn b37(x: u8) -> i32 { const N: u8 =
 fn b40() -> [Box<dyn Fn(i32) -> i32>; 2] { [Box::new(|x| x), Box::new(|x| x + 1)] } fn b41(v: Vec<(i32, String)>) -> i32 { let mut n = 0; for (i, (a, s)) in v.iter().enumerate() { n += *a + i as i32; } n } fn b44() -> impl T<O = u8> { 5 }
 type Cb = Box<dyn FnMut(&P) -> bool>; fn b45() -> Cb { Box::new(|p| p.0 > 0) } fn b46(a: [i32; 3]) -> i32 { let [x, .., y] = a; let [p, q @ ..] = a; x + q[0] } fn b47(o: Option<Option<i32>>) -> i32 { if let Some(Some(n @ 1..=5)) = o { n } else { 0 } } fn b48(a: Arc<i32>) -> Arc<dyn Debug> { a }
 fn main() {}
+//# silent2-impl-right
+// rf: bodies
+#![allow(warnings)]
+use std::fmt::{Debug, Display}; use std::ops::{Add, AddAssign, Deref, Index};
+trait Df<A = Self, B = Option<A>> { type O; const K: usize = 1; fn g(&self) -> usize { 1 } } impl Df for i32 { type O = u8; } impl Df<u8> for i64 { type O = i64; } trait Co { const K: usize; type T; } impl Co for u8 { const K: usize = 2; type T = [u8; 2]; }
+fn a1() -> impl Df { 1i32 } fn a2() -> impl Df<u8, O = i64> { 1i64 } fn a3() -> impl Co<T = [u8; 2]> + Copy { 1u8 } fn a4() -> impl Co<T = impl Debug + Clone> { 1u8 } fn a5<'a>(x: &'a str) -> impl Deref<Target = str> + 'a { x } fn a6(v: Vec<u8>) -> impl Index<usize, Output = u8> { v }
+fn b1() -> impl for<'a> Fn(&'a str) -> &'a str { |s| s } fn b2() -> impl for<'a, 'b> Fn(&'a u8, &'b u8) -> bool + Copy { |a, b| a == b } fn b3() -> impl Fn(i32) -> Option<i32> + 'static + Send { Some } fn b4(k: String) -> impl FnOnce() -> String { move || k } fn b5<F: Fn(i32) -> i32>(f: F) -> impl Fn(i32) -> i32 { move |x| f(f(x)) }
+fn c1(x: impl PartialEq + Copy) -> impl PartialEq + Copy { x } fn c2(x: impl Df) -> impl Df { 2i32 } fn c3<T: ?Sized + Debug>(x: &T) -> impl Debug + '_ { x } fn c4(i: impl Iterator<Item = impl Display>) -> impl Iterator<Item = String> { i.map(|x| x.to_string()) } fn c5<T>(b: Box<T>) -> impl AsRef<T> + Deref<Target = T> where T: ?Sized { b }
+fn d1() -> impl Iterator<Item = (impl Display, Vec<impl Debug>)> { vec![(1, vec!["a"])].into_iter() } fn d2() -> Result<impl Iterator<Item = impl Into<String>>, impl Debug> { if true { Ok(["a"].into_iter()) } else { Err(1) } } fn d3() -> impl IntoIterator<Item = impl IntoIterator<Item = impl Display>> { vec![vec![1]] } fn d4() -> Box<impl Fn(i32) -> i32> { Box::new(|x| x) }
+fn e1() -> impl Add<i32, Output = impl PartialEq<i32>> { 1i32 } fn e2() -> impl Add + Copy { 1u8 } fn e3<const N: usize>() -> impl AsRef<[u8]> + IntoIterator<Item = u8, IntoIter = std::array::IntoIter<u8, N>> { [0u8; N] } struct W<T = i32>(T); impl<T> W<T> { fn m(self) -> impl Into<Option<T>> { self.0 } }
+// the twelve a51b found refused
+mod r0 { use std::fmt::{Debug, Display}; fn f() -> impl PartialEq<i32> { 3 } fn g() -> impl DoubleEndedIterator<Item = u8> + ExactSizeIterator { vec![1u8].into_iter() } type I = i32; fn h() -> impl Iterator<Item = I> { 0..3 } fn k() -> impl std::ops::Add<Output = i64> { 2i64 } }
+mod r1 { use std::fmt::{Debug, Display}; fn f() -> impl Iterator<Item = impl Display> { vec![1, 2].into_iter() } fn g() -> Vec<impl Debug> { vec![1u8] } fn h() -> (impl Debug, impl Clone) { (1, "a") } }
+mod r2 { use std::fmt::{Debug, Display}; fn k() -> impl std::ops::Add<Output = i64> { 2i64 } }
+mod r3 { use std::fmt::{Debug, Display}; fn f() -> impl PartialEq { 3 } }
+mod r4 { use std::fmt::{Debug, Display}; fn f() -> impl PartialOrd + Copy { 1.5f64 } }
+mod r5 { use std::fmt::{Debug, Display}; fn f() -> impl Iterator<Item = impl Display> { vec![1].into_iter() } }
+mod r6 { use std::fmt::{Debug, Display}; fn f() -> impl IntoIterator<Item = impl Into<String>> { vec!["a"] } }
+mod r7 { use std::fmt::{Debug, Display}; fn f() -> impl Iterator<Item = (impl Debug, i32)> { vec![("a", 1)].into_iter() } }
+mod r8 { use std::fmt::{Debug, Display}; trait Tr<R = Self> { fn t(&self, r: R) {} } impl Tr for u8 {} fn f() -> impl Tr { 1u8 } }
+mod r9 { use std::fmt::{Debug, Display}; fn f() -> impl std::ops::AddAssign { 1u32 } }
+mod r10 { use std::fmt::{Debug, Display}; fn f() -> impl Iterator<Item = impl Iterator<Item = u8>> { vec![vec![1u8].into_iter()].into_iter() } }
+mod r11 { use std::fmt::{Debug, Display}; fn f() -> impl std::ops::Add { 2i64 } fn g() -> impl std::ops::Mul<i32, Output = i32> { 2i32 } }
+fn main() {}
+//# silent2-impl-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::fmt::{Debug, Display}; struct P; trait Df<A = Self> {} impl Df<u8> for i32 {}
+fn x1() -> impl Iterator<Item = impl Display> { vec![P].into_iter() } //~ E0277
+fn x2() -> impl Df { 1i32 } //~ E0277
+fn x3() -> impl std::ops::Add<Output = u8> { 2i64 } //~ E0271
+fn x4() -> Option<impl Debug> { Some(P) } //~ E0277
+fn x5() -> impl PartialEq { P } //~ E0277
+fn x6() -> impl Fn() -> impl Display { || 1 } //~ E0562
+fn x7() -> impl IntoIterator<Item = impl IntoIterator<Item = impl Display>> { vec![vec![P]] } //~ E0277
+fn x8(b: &&[u8]) -> i32 { match b { b"ab" => 1, _ => 2 } } //~ E0308
+fn x9(b: &&str) -> i32 { match b { "ab" => 1, _ => 2 } } //~ E0308
+fn main() {}

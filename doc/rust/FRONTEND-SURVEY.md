@@ -9544,14 +9544,17 @@ test/rust/front/dup/silent.rs (`silent2-*`), test/rust/diff/stdrows.rs (module `
   know and more than 200000 steps have no value, and the length or argument is refused by name as before. Fault rf-no-const-run.
 - **Items.** E0634, two `packed` of different N; E0589, every `packed` and `align` that is no power of two or past 2^29; E0053, a method's
   own ABI, a fn pointer's safety and ABI and an object's trait in its signature.
-- **Types that were any type** to the types check (`types/same?`): a trait object, a closure, a function item, and two types of which one is
-  another crate's, as two paths may be one re-exported: `fn f(s: String) -> Vec<u8> { s }` was accepted. Two paths std's interface has are
-  two types now. With it: constant arguments that differ, the literals within a pattern (`Some("a")` of an Option<i32>), a variant's
+- **Types that were any type** to the types check (`types/same?`): a trait object, a closure, a function item, and two types of which one
+  is another crate's, as two paths may be one re-exported: `fn f(s: String) -> Vec<u8> { s }` was accepted. Two paths std's interface has
+  are two types now. With it: constant arguments that differ, the literals within a pattern (`Some("a")` of an Option<i32>), a variant's
   pattern of another type, a tuple pattern's count, a library struct's fields, casts of an enum with fields and of a reference to an
-  integer. Of forty small programs rustc refuses, one kind of error each, the front accepted 22; now one, and it refuses
-  four in other words than rustc's (below). Fault rf-types-any.
+  integer. Probes t40 and t41 (the check is on under c2r's judge alone, RF_CHECK_TYPES). Of forty small programs rustc refuses, one kind
+  of error each, the front accepted 22; now one, and it refuses four in other words than rustc's (below). Fault rf-types-any.
 - **An `impl Trait` function's value was not asked for the trait**: `fn f() -> impl Display { P(1) }`. The bounds are judged at the body's end,
-  with a call's. Fault rf-opaque-any.
+  with a call's: Self, a defaulted parameter's too (`impl Add<Output = i64>`), is the hidden type, and an `impl` within a bound
+  (`impl Iterator<Item = impl Display>`) a type of its own with its own bounds. `impl Fn() -> impl Display` is E0562. Fault rf-opaque-any.
+  The reader's 48 programs found the first form refusing 12 right ones, bounds taken as written; they are in `silent2-impl-right`.
+- **A string's literal took references off** in a pattern (`match b { "ab" => .. }` of a `&&str`, E0308).
 - **`async` was dropped**: an `async fn`'s call and an async closure's ran the body at once, so `let _f = count(&mut n);` counted, where
   rustc's program does not: a right program's wrong answer. The body and each use are refused by name; futures are not built. Fault
   rf-async-plain.
@@ -9565,8 +9568,10 @@ vocabulary (doc/core/SPEC.md, G1), as s14 and b66 have it; nothing in it is the 
 
 Left: a parameter where its own associated type is wanted (`fn f<A: T>(a: A) -> A::O { a }`) is accepted. Refused, but in other words than
 rustc's: an index of a wrong type (E0277, ours "an overloaded index without its autoref"), an array pattern of another length (E0527, ours
-E0005), a closure of another argument for an `impl Fn` (E0631, ours E0277). Refused though right: a function item cast to an integer
-(`f as usize`), not built. A binding after `..` in a tuple's pattern has the type of an earlier field; rust-takes-1224 has the cure.
+E0005), a closure of another argument for an `impl Fn` (E0631, ours E0277). Refused though right: a function item cast to an integer (`f
+as usize`), not built. A binding after `..` in a tuple's pattern has the type of an earlier field; rust-takes-1224 has the cure. A clause
+the solver has not decided in 20000 steps still counts as one that may hold. Right programs that unsize a struct by its tail or an
+`Rc<RefCell<..>>` were built with a wrong type before; the types check refuses them (E0308) until rust-front-diff-4-1224 builds them.
 
 DECISION (not ruled): the evaluator of const fns works over HIR, apart from the MIR interpreter, and has no value where it is not sure.
 Alternatives: build the function's MIR and interpret it (rustc's way; the lengths are asked for before any body is built), or go on refusing.
