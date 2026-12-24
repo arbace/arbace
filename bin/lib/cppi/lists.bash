@@ -84,7 +84,7 @@ cppi_last_o() { # cppi_last_o OPTION...: the last -O's index (-Ofast counts when
   local o i=0 k=-1; for o; do case $o in -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) k=$i ;; esac; i=$((i + 1)); done; echo $k
 }
 cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
-  local p=${1:-} y o out="" lasto="" i=0 at=-1 n rfe=-1 seo=-1 v arg=0 fep tv=-1 wv=-1
+  local p=${1:-} y o out="" lasto="" i=0 at=-1 n rfe=-1 seo=-1 v arg=0 fep tv=-1 wv=-1 fb=-1
   y=$(cppi_std_year "${2:-}")
   case ${2:-gnu} in gnu*) fep=fast ;; *) fep=standard ;; esac # (c-family/c-opts.cc: flag_excess_precision's default)
   local -a toks
@@ -98,6 +98,9 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
       # last one wins), the code generator checking the program's signed arithmetic (arbace.cpp.codegen/trapv!); -fwrapv is ours
       -ftrapv) tv=$i ;;
       -fwrapv|-fno-strict-overflow) wv=$i ;;
+      # c-options-1224 (a1385's reading): -fno-builtin dropped when a later -fbuiltin undoes it (gcc's one flag_no_builtin, the
+      # last given wins; g++ has no -fhosted)
+      -fbuiltin) fb=$i ;;
     esac
     i=$((i + 1))
   done
@@ -114,6 +117,7 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
   for o in ${toks[@]+"${toks[@]}"}; do
     if [ $arg = 1 ]; then arg=0; out+="$o " # (-include's or -imacros' file)
     elif [ "$o" = -ftrapv ]; then [ $i = $tv ] && [ $tv -gt $wv ] && out+="$o "
+    elif [ "$o" = -fno-builtin ] && [ $i -lt $fb ]; then :
     elif [[ $o =~ $cppi_mean ]]; then
       if [ "$o" != -Ofast ] || [ $i -ge "$(cppi_last_o "${toks[@]}")" ]; then out+="$o "; fi
       case $o in -include|-imacros) arg=1 ;; esac

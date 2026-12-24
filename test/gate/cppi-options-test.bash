@@ -253,9 +253,12 @@ refusal "-DX=-ftrapv " "$t/plain.C" ''
 # -fno-builtin-abs still left out (g++ 15.2 calls a program's own abs with or without it)
 refusal "-ffreestanding " "$t/plain.C" '^-ffreestanding: a freestanding program'
 refusal "-fno-builtin " "$t/plain.C" "^-fno-builtin: gcc's builtins off"
-a=$(printf '%s' '-ffreestanding -fhosted -fno-builtin -fbuiltin -fno-builtin-abs' | cppi_opts)
-[ "$a" = "-ffreestanding -fno-builtin " ] && ok "cppi_opts: -ffreestanding and -fno-builtin kept, -fno-builtin-abs left out" \
-  || no "cppi_opts: -ffreestanding -fhosted -fno-builtin -fbuiltin -fno-builtin-abs gave [$a]"
+a=$(printf '%s' '-ffreestanding -fhosted -fno-builtin -fbuiltin -fno-builtin-abs' | cppi_opts); b=$(printf '%s' '-fbuiltin -fno-builtin -fno-builtin -fbuiltin -fno-builtin' | cppi_opts)
+# a1385's reading: gcc's one flag_no_builtin, the last given wins: -fno-builtin dropped when a later -fbuiltin undoes it
+[ "$a" = "-ffreestanding " ] && ok "cppi_opts: -ffreestanding kept, -fno-builtin undone by a later -fbuiltin, -fno-builtin-abs left out" \
+  || no "cppi_opts: -ffreestanding -fhosted -fno-builtin -fbuiltin -fno-builtin-abs gave [$a], want [-ffreestanding ]"
+[ "$b" = "-fno-builtin " ] && ok "cppi_opts: the last -fno-builtin kept, the two a later -fbuiltin undoes dropped" \
+  || no "cppi_opts: -fbuiltin -fno-builtin -fno-builtin -fbuiltin -fno-builtin gave [$b], want [-fno-builtin ]"
 printf '// pthread and std::thread named in a comment alone\nconst char *s = "<thread>";\nint main () {}\n' > "$t/tsthr.C"
 refusal "-fno-threadsafe-statics " "$t/tsthr.C" ''
 printf '#include "pthread.h"\nint main () {}\n' > "$t/tsinc.C"
