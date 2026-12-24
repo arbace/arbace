@@ -1028,7 +1028,7 @@
       ;; queue 827: ExprKind::InlineAsm (`asm!`, its operands not kept by the expansion): the unsafety check's operation; MIR
       ;; building refuses it (category)
       :inline-asm (mk e :inline-asm ty)
-      (unsupported "an expression" (:kind e)))))
+      (unsupported "an expression" (or (:ast e) (:kind e))))))
 
 (defn- pointer-cast-kind [k]
   (let [s (str k) i (str/index-of s "(")] (if i (subs s (inc i) (str/last-index-of s ")")) "Unsize")))
@@ -1341,7 +1341,8 @@
         std-value (when (string? d) (:value (get (:consts c/*si*) d)))
         prim? (and (string? d) (re-find #"^core::(num|(legacy_int_modules::)?[iu](8|16|32|64|128|size))::" d))
         bits (when (#{:int :uint} (first t)) (int-bits (second t)))]
-    (cond (and *pattern-const* (number? d) (#{:int :uint :float :char :bool} (first t)) (:named (const-named (*pattern-const* d args) t)))
+    ;; (rust-takes-1224: std's float constants too, `f32::INFINITY =>`, by *pattern-const*'s std-const-value)
+    (cond (and *pattern-const* (or (number? d) (= :float (first t))) (#{:int :uint :float :char :bool} (first t)) (:named (const-named (*pattern-const* d args) t)))
           {:k :constant :ty t :value (:named (const-named (*pattern-const* d args) t))}
           (and (integer? std-value) bits) {:k :constant :ty t :value (int-const std-value t)}
           (and prim? bits (= "MIN" nm)) {:k :constant :ty t :value (int-const (if (= :int (first t)) (- (pow2 (dec bits))) 0) t)}
@@ -3463,7 +3464,8 @@
                       (and (= :expr (:node y)) (= :closure (:kind y))) (doseq [k (upvars-mentioned y)] (use! k))
                       :else (do (when (and (= :expr (:node y)) (= :path (:kind y)))
                                   (when-let [k (local-res* (:path y))] (use! k)))
-                                (doseq [c (hir-children y)] (w c))))))]
+                                ;; (intravisit's walk_expr: an assignment's right side first)
+                                (doseq [c (if (#{:assign :assign-op} (:kind y)) [(:rhs y) (:lhs y)] (hir-children y))] (w c))))))]
           (doseq [p (:params cl)] (w (:pat p)))
           (w (:body cl)))
         (let [v (vec acc)] (swap! *upvars-mentioned* assoc (:hir-id cl) v) v))))

@@ -777,7 +777,9 @@
         ;; a function body's items, then its module's names
         (when-not (or (:module d) (= :crate (first (:data d)))) (when-let [m (module-parent module)] (lookup-name nm m false)))
         (when use-prelude
-          (when-let [p (std-child (str *root-crate* "::prelude::rust_" (if (= 2015 *edition*) 2015 *edition*)) nm :type)] [:ext p])))))))
+          ;; (rust-takes-1224: its functions too, the root's glob of it names both: `println!("{}", size_of::<u32>())` in a module)
+          (let [m (str *root-crate* "::prelude::rust_" (if (= 2015 *edition*) 2015 *edition*))]
+            (when-let [p (or (std-child m nm :type) (std-child m nm nil))] [:ext p]))))))))
 
 (defn- std-path-def
   "A written std path (a derive's `$crate::fmt::Debug`): its definition through std's modules' children"
@@ -1104,6 +1106,54 @@
     (or (when res (let [r (try (res-def (assoc p1 :res [res])) (catch Throwable _ nil))] (when-not (= :unresolved (first r)) r)))
         (try (res-def (assoc p1 :res nil)) (catch Throwable _ nil)))))
 
+(def ^:private int-methods
+  "The const methods of core's integers that int-method evaluates: how many arguments, and the type of the value: :self the receiver's,
+  :unsigned that of its width, else its name"
+  (into {} (concat (for [m ["pow" "wrapping_add" "wrapping_sub" "wrapping_mul" "wrapping_pow" "wrapping_shl" "wrapping_shr" "saturating_add"
+                            "saturating_sub" "saturating_mul" "saturating_pow" "rotate_left" "rotate_right" "div_euclid" "rem_euclid" "div_ceil"
+                            "next_multiple_of"]] [m [1 :self]])
+                   (for [m ["abs" "wrapping_abs" "wrapping_neg" "signum" "isqrt" "swap_bytes" "reverse_bits" "next_power_of_two"]] [m [0 :self]])
+                   (for [m ["count_ones" "count_zeros" "leading_zeros" "trailing_zeros" "leading_ones" "trailing_ones"]] [m [0 "u32"]])
+                   [["abs_diff" [1 :unsigned]] ["unsigned_abs" [0 :unsigned]]])))
+
+(def ^:private shift-methods "Those of int-methods whose argument is a u32" #{"pow" "wrapping_pow" "saturating_pow" "wrapping_shl" "wrapping_shr" "rotate_left" "rotate_right"})
+
+(defn- int-method
+  "core's const method M of int-methods at the integer V of the type named T, its argument A (nil for none): the value; nil where it
+  panics (an overflow, a division by zero) and for a method the type has not"
+  [t m v a]
+  (let [signed (str/starts-with? t "i") n (if (str/ends-with? t "size") 64 (parse-long (subs t 1)))
+        big (fn [x] (biginteger x)) p2 (fn [k] (bigint (.shiftLeft java.math.BigInteger/ONE (int k))))
+        lo (if signed (- (p2 (dec n))) 0N) hi (dec (p2 (if signed (dec n) n)))
+        fits (fn [x] (when (and x (<= lo x hi)) (bigint x))) wrap (fn [x] (bigint (int-wrap t x))) sat (fn [x] (bigint (max lo (min hi x))))
+        ;; (a power's exact value while it is small: past the type's width it is out of range for every base but 0, 1 and -1)
+        pw (fn [] (if (#{0 1 -1} (long (if (< -2 v 2) v 2))) (bigint (cond (= a 0) 1 (= v -1) (if (even? a) 1 -1) :else v))
+                      (when (<= a 128) (bigint (.pow ^java.math.BigInteger (big v) (int a))))))
+        bits (mod (bigint v) (p2 n)) ones (fn [x] (.bitCount ^java.math.BigInteger (big x))) lead (fn [x] (- n (.bitLength ^java.math.BigInteger (big x))))
+        trail (fn [x] (if (zero? x) n (.getLowestSetBit ^java.math.BigInteger (big x)))) compl (- (dec (p2 n)) bits)
+        rot (fn [k] (let [k (mod k n)] (wrap (+ (mod (* bits (p2 k)) (p2 n)) (quot bits (p2 (- n k)))))))
+        ;; (Euclid's: the remainder is never negative)
+        rem-e (fn [] (when-not (zero? a) (mod (bigint v) (let [a (bigint a)] (if (neg? a) (- a) a)))))]
+    (case m
+      "pow" (fits (pw)) "wrapping_add" (wrap (+ (bigint v) a)) "wrapping_sub" (wrap (- (bigint v) a)) "wrapping_mul" (wrap (* (bigint v) a))
+      "wrapping_pow" (loop [r 1N b bits e (bigint a)] (if (zero? e) (wrap r) (recur (if (odd? e) (mod (* r b) (p2 n)) r) (mod (* b b) (p2 n)) (quot e 2))))
+      "wrapping_shl" (wrap (* bits (p2 (mod a n)))) "wrapping_shr" (bigint (.shiftRight ^java.math.BigInteger (big v) (int (mod a n))))
+      "saturating_add" (sat (+ (bigint v) a)) "saturating_sub" (sat (- (bigint v) a)) "saturating_mul" (sat (* (bigint v) a))
+      "saturating_pow" (sat (or (pw) (if (and (neg? v) (odd? a)) lo hi)))
+      "rotate_left" (rot a) "rotate_right" (rot (- n (mod a n)))
+      "div_euclid" (when-let [r (rem-e)] (fits (quot (- (bigint v) r) a))) "rem_euclid" (when (and (rem-e) (fits (quot (bigint v) a))) (rem-e))
+      "div_ceil" (when-not (or signed (zero? a)) (quot (+ (bigint v) a -1) a))
+      "next_multiple_of" (when-not (or signed (zero? a)) (fits (* a (quot (+ (bigint v) a -1) a))))
+      "abs" (when signed (fits (if (neg? v) (- (bigint v)) v))) "wrapping_abs" (when signed (wrap (if (neg? v) (- (bigint v)) v))) "wrapping_neg" (wrap (- (bigint v)))
+      "signum" (when signed (bigint (compare v 0))) "isqrt" (when-not (neg? v) (bigint (.sqrt ^java.math.BigInteger (big v))))
+      "swap_bytes" (wrap (reduce (fn [r k] (+ (* 256 r) (mod (quot bits (p2 (* 8 k))) 256))) 0N (range (quot n 8))))
+      "reverse_bits" (wrap (reduce (fn [r k] (+ (* 2 r) (mod (quot bits (p2 k)) 2))) 0N (range n)))
+      "next_power_of_two" (when-not signed (fits (if (<= v 1) 1 (p2 (.bitLength ^java.math.BigInteger (big (dec v)))))))
+      "count_ones" (bigint (ones bits)) "count_zeros" (bigint (ones compl)) "leading_zeros" (bigint (lead bits)) "trailing_zeros" (bigint (trail bits))
+      "leading_ones" (bigint (lead compl)) "trailing_ones" (bigint (trail compl))
+      "abs_diff" (let [d (- (bigint v) a)] (if (neg? d) (- d) d)) "unsigned_abs" (when signed (if (neg? v) (- (bigint v)) (bigint v)))
+      nil)))
+
 (defn- int-ty-of
   "The integer type's name of the expression X of eval-int*'s by its own text and the constants it names; :lit when it is made of
   unsuffixed literals alone (its place types it); nil when it is not known."
@@ -1120,7 +1170,11 @@
       :cast (prim-int-name (:ty x))
       :binary (if (#{"<<" ">>"} (:op x)) (int-ty-of (:lhs x)) (both (int-ty-of (:lhs x)) (int-ty-of (:rhs x))))
       :call "usize"
-      :method (case (str (:ident (:seg x))) ("ilog" "ilog2" "ilog10") "u32" "len" "usize" nil)
+      :method (let [m (str (:ident (:seg x)))]
+                (case m ("ilog" "ilog2" "ilog10") "u32" "len" "usize"
+                  (when-let [[_ r] (int-methods m)]
+                    (let [rt (int-ty-of (:receiver x))]
+                      (cond (string? r) r (not (string? rt)) nil (= :self r) rt :else (str "u" (subs rt 1)))))))
       :path (let [segs (:segs (:path x))]
               (or (when (and (= 2 (count segs)) (= "BITS" (str (:ident (second segs)))) (re-matches #"[iu](?:8|16|32|64|128|size)" (str (:ident (first segs))))) "u32")
                   (when (and (= 2 (count segs)) (#{"MAX" "MIN"} (str (:ident (second segs)))))
@@ -1290,6 +1344,14 @@
                     (loop [k 0N p (bigint b)] (if (> p v) k (recur (inc k) (* p b))))))
                 (and (= "len" m) (empty? (:args x)))
                 (some-> (byte-str-len (:receiver x)) bigint)
+                ;; rust-takes-1224: core's other const methods of an integer whose type the expression says (`2usize.pow(3)`)
+                (int-methods m)
+                (let [rt (int-ty-of (:receiver x)) [n ret] (int-methods m)]
+                  (when (and (string? rt) (= n (count (:args x))))
+                    (let [at (if (contains? shift-methods m) "u32" rt)
+                          v (binding [*int-ty* rt *int-place* true] (eval-int* (:receiver x)))
+                          a (when (= n 1) (binding [*int-ty* at *int-place* true] (eval-int* (first (:args x)))))]
+                      (when (and v (or (= n 0) a)) (int-method rt m v a)))))
                 :else nil))
     ;; round 52: a path to a constant of the crate, its own expression's value (btree's `[MaybeUninit<K>; CAPACITY]`,
     ;; `CAPACITY = 2 * B - 1`, `B = 6`: rustc's type_of writes the length evaluated, 11)
@@ -1868,7 +1930,10 @@
             ;; gives them the use's arguments)
             (cond-> [:opaque (into (implicit-sizedness self (:bounds t) false) (lower-bounds self (:bounds t)))]
               id (conj id (identity-args (generics-of (:parent (def-of id)))))))
-    :impl-param (let [nm (synthetic-name (:bounds t)) p (scope-param nm)] (if p [:param (:index p) nm] [:err nm]))
+    :impl-param (let [nm (synthetic-name (:bounds t))
+                       ;; (rust-takes-1224: `fn d(x: impl Display, y: impl Display)`: two parameters of one name, this one's by its own bounds)
+                       p (or (some (fn [g] (some #(when (and (= nm (:name %)) (= (:bounds t) (:synthetic (:hir %)))) %) (all-params g))) *scope*) (scope-param nm))]
+                   (if p [:param (:index p) nm] [:err nm]))
     ;; a fn pointer's elided lifetimes are its own binder's variables
     :fnptr [:fnptr {:inputs (binding [*elided* :fn-binder *binder-counter* (atom 0)] (mapv lower-ty (:inputs t)))
                     :output (binding [*elided* :erased] (if (:output t) (lower-ty (:output t)) unit))

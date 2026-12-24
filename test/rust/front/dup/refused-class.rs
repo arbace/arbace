@@ -234,3 +234,8 @@ mod e_struct_match { #[derive(Clone, Copy)] struct S(i32); const C: S = S(1); fn
 mod e_struct_match2 { struct S(i32); impl PartialEq for S { fn eq(&self, o: &S) -> bool { true } } const C: S = S(1); fn f(x: S) -> i32 { match x { C => 1, _ => 2 } } pub fn main_() -> i32 { { f(S(1)) } } } //~ codeless
 mod e_struct_match3 { struct S(i32); const C: Option<S> = Some(S(1)); fn f(x: Option<S>) -> i32 { match x { C => 1, _ => 2 } } pub fn main_() -> i32 { { f(None) } } } //~ codeless
 mod l_empty_range {  pub fn main_() -> i32 { { match 5u8 { 9..=1 => 1, _ => 2 } } } } //~ E0030
+mod e0308_else { fn f(o: Option<i32>) -> i32 { let Some(x) = o else { return 2; 3 }; x } pub fn main_() -> i32 { { f(None) } } } //~ E0308
+mod e0308_else2 { fn f(o: Option<i32>) -> i32 { let Some(x) = o else { if o.is_some() { return 1; } }; x } pub fn main_() -> i32 { { f(None) } } } //~ E0308
+mod e0308_after { fn f(c: bool) -> i32 { while { if c { return 3; } true } {} } pub fn main_() -> i32 { { f(true) } } } //~ E0308
+mod e0308_stmt { macro_rules! st { ($($s:stmt;)*) => { $($s;)* }; } fn f(x: i32) -> i32 { st! { x + 1; } 1 } pub fn main_() -> i32 { { f(1) } } } //~ E0308
+mod e0277_never { fn f() -> i32 { let a = 1 + return 2; } pub fn main_() -> i32 { { f() } } } //~ E0277

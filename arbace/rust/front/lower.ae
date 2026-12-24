@@ -1010,7 +1010,7 @@
 
 (defn- lower-fn [f]
   (binding [*anon-index* (anon-consts-index f)]
-  (let [sig (fv f :sig) d (fv sig :decl) h (fv sig :header)
+  (let [sig (fv f :sig) d (fv sig :decl) h (fv sig :header) co (some-val (fv h :coroutine_kind))
         params (binding [*sig* true] (lower-fn-decl-params d))
         ;; impl Trait in argument position (at any depth, an associated item constraint's too): a synthetic type parameter
         ;; each, named by the type's text, the inner ones first (lowered before the bounds that hold them), the type its path
@@ -1039,10 +1039,18 @@
                            :else nil))}
      :self (implicit-self (fv d :inputs))
      :params params
-     :output (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o)))))
+     ;; (rust-takes-1224: an async or gen fn returns a coroutine and its body is the coroutine's: not lowered, its type and its body are
+     ;; refused by name; it was a function of its written type before)
+     :output (if co
+               (node {:node :ty :kind :err})
+               (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o))))))
      ;; K2 (G6): C-variadic (a definition's too: its `...` the last of :params, marked :c-variadic)
      :variadic (boolean (some :c-variadic params))
-     :body (some-> (some-val (fv f :body)) lower-block)})))
+     :body (when-let [b (some-val (fv f :body))]
+             (if co
+               (assoc (lower-block (list 'Block :stmts [] :rules 'Default :span (fv b :span)))
+                      :expr (node {:node :expr :kind :err :ast (symbol (str (head co) "Fn")) :span (span-of b)}))
+               (lower-block b)))})))
 
 (defn- use-items [tree prefix sp attrs vis & [file]]
   ;; one item per leaf of a use tree (lower_use_tree), and a ListStem for a nested tree
