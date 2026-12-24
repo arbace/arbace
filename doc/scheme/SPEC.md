@@ -721,6 +721,7 @@ Built as recommended, not ruled by the user; row `si/chez-reader-modes`, the gol
   end a token (`a'b` is `a` and `'b`).
 - `|...|` and `#&` under `#!r6rs` are refused with Chez's text, the port left after the character refused.
 
-Named limits: a `#` ends a token that begins as a number does (`1#` and `+a#b` are one datum in Chez); the escapes in a symbol that begins with a bar are R7RS's (`|a\x41;b|` is `aAb`, `|a\|b|` is `a|b`), where Chez has the backslash
+Named limits: a `#` ends a token that begins as a number does (`1#` and `+a#b` are one datum in Chez); such a token that can be no number any more keeps bars of its own
+  characters (`1->| \(|`, `+é|`, `1!|`; Chez reads it in parts from there on); the escapes in a symbol that begins with a bar are R7RS's (`|a\x41;b|` is `aAb`, `|a\|b|` is `a|b`), where Chez has the backslash
 itself; Chez's own syntax beyond R7RS's (`#&` boxes, `#!eof`, `#36r`, `#\101`, gensyms, `{` as a symbol) stays refused by name on a port outside
 the mats' mode; a symbol refused under `#!r6rs` for a character inside it is named whole (`a|b symbol`), where Chez names the character.
