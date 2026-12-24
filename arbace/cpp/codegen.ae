@@ -413,6 +413,13 @@
 (defn- takes-vtt? "The base-object constructor or destructor of a class with virtual bases: a VTT after this." [f v]
   (and (#{:ctor :dtor} (:kind f)) (vb-class? (:cls f)) (= 2 (fn-variant f v))))
 
+(defn- drops-args?
+  "cpp-inherit-virtual-1224: the base-object variant (CI2) of a constructor inherited through a virtual base (sema's
+  :inh-vb), which takes no parameters but the VTT: the virtual base is the complete object's to construct (clang's
+  CodeGenTypes::inheritingCtorHasParams)."
+  [f v]
+  (and (= :ctor (:kind f)) (some? (:inh-vb f)) (takes-vtt? f v)))
+
 ;; The calling convention (CODEGEN.md's P3, decided (b)): scalars and references as clang passes them; a class whose
 ;; copy and destruction are trivial by the SysV psABI's classes (arbace.cpp.abi/classify-class) in up to two registers'
 ;; eightbytes, as separate arguments and as a return value of one type or a struct of two, an empty one not at all, a
@@ -521,7 +528,7 @@
   "[ret-type param-types variadic plan] of a function (its variant `v`) as this code generator calls it: sret first,
   this, the VTT, the parameters."
   [f & [v]]
-  (let [plan (sig-plan (:ret (:ty f)) (:ps (:ty f)) (boolean (and (:cls f) (not (:static f)))) (takes-vtt? f v))]
+  (let [plan (sig-plan (:ret (:ty f)) (if (drops-args? f v) [] (:ps (:ty f))) (boolean (and (:cls f) (not (:static f)))) (takes-vtt? f v))]
     [(:ret plan) (:ps plan) (:va (:ty f)) plan]))
 
 (declare val! emit! alloca! memcpy!)
@@ -1123,14 +1130,22 @@
         (when-not (abi/empty-class? (:cls f)) (memcpy! obj src (abi/size-of {:k :class :id (:cls f)})))
         obj)
       :else
-      (let [plan (nth (fn-sig f v) 3)
+      (let [;; (cpp-inherit-virtual-1224: a CI2 that drops its arguments called with them, a base's mem-initializer `V2(x)`:
+            ;; they are evaluated and passed beyond its parameters, as clang's EmitCXXConstructorCall writes the call; with
+            ;; none, an inheriting constructor's own call of it, CI2 alone)
+            full (and (drops-args? f v) (seq inits))
+            plan (if full
+                   (sig-plan (:ret (:ty f)) (:ps (:ty f)) true true)
+                   (nth (fn-sig f v) 3))
+            ft (if (and (drops-args? f v) (not full)) (assoc (:ty f) :ps []) (:ty f))
             ;; (a virtual destructor called explicitly: its complete-object slot, D1)
             callee (if virtual (vcall-target (:cls f) fid (when (= :dtor (:kind f)) 1) obj) (want-fn! fid (if ab 2 v)))]
         (let [r (binding [*as-base* nil]
-                  (emit-call! plan callee va (:ty f) inits (when (and (:cls f) (not (:static f))) obj) dest (nothrow-fn? f)
+                  (emit-call! plan callee va ft inits (when (and (:cls f) (not (:static f))) obj) dest (nothrow-fn? f)
                               (when (takes-vtt? f v) (:vtt ab))))]
-          ;; a function that does not return: the block ends (G5c; clang's EmitCall, the unreachable after the call)
-          (when (and (:noreturn f) (abi/void? (abi/unq (:ret (:ty f))))) (emit! '(unreachable)))
+          ;; a function that does not return: the block ends (G5c; clang's EmitCall, the unreachable after the call). Not a virtual
+          ;; call (cpp-dead-case-1224, main's review b01): its overrider may return, as g++ goes on after it, whichever spelling
+          (when (and (not virtual) (:noreturn f) (abi/void? (abi/unq (:ret (:ty f))))) (emit! '(unreachable)))
           r)))))
 
 ;; queue 392: a virtual call whose object's dynamic type is known is a direct one, as clang's EmitCXXMemberOrOperatorMemberCallExpr
@@ -2942,6 +2957,23 @@
      (sequential? s) (boolean (some #(contains-label? % in-switch) s))
      :else false)))
 
+(defn- switch-ends?
+  "cpp-dead-case-1224: does the statement `s` of a switch's body, holding no label, end every execution that enters it -- the
+  next item reached by no fall-through from it: a break, return, goto or continue; a throw, or a direct call of a function
+  declared [[noreturn]] (a virtual one not: its overrider need not be), as an expression statement; a block one of whose items
+  ends (what follows that item reached by no execution, the block holding no label); an if both of whose branches end.
+  Anything else -- a loop, whose break is its own, a try, a labeled statement -- false, the loud side: the items after it live.
+  Before, the first four alone, so `case 1: { x = 4; break; } default: er(2);` took er(2) as live and refused it."
+  [s]
+  (case (:s s)
+    (:break :return :goto :continue) true
+    :expr (let [e (:e s)]
+            (boolean (or (#{:throw :rethrow} (:op e))
+                         (and (= :call (:op e)) (not (:virtual e)) (:fn e) (:noreturn (sema/fnd (:fn e)))))))
+    :block (boolean (some switch-ends? (:items s)))
+    :if (boolean (and (:else s) (switch-ends? (:then s)) (switch-ends? (:else s))))
+    false))
+
 (defn- switch-dead-items
   "cpp-silent-1224 (a32a3ed's second look): of a switch whose condition is the constant `cv` in the IR, its `body`'s parts no execution
   reaches, as clang's EmitSwitchStmt leaves them unwritten: :all when no case matches, no default stands and the body holds no label
@@ -2968,7 +3000,7 @@
                 (let [[live inner] (loop [y x live live] (if (#{:case :default} (:s y)) (recur (:body y) (or live (taken? y))) [live y]))]
                   (if (contains-label? inner)
                     (recur (rest xs) (inc i) true out)
-                    (recur (rest xs) (inc i) (and live (not (#{:break :return :goto :continue} (:s inner)))) (if live out (conj out i)))))
+                    (recur (rest xs) (inc i) (and live (not (switch-ends? inner))) (if live out (conj out i)))))
                 (not-empty out))))))
 
 (defn- folds-to
@@ -3525,7 +3557,7 @@
           (let [s (alloca! 'ptr 8)]
             (emit! (list 'store ['ptr this] ['ptr s] :align 8))
             (swap! *f* assoc :this-slot s)))
-        (doseq [[i pid] (map-indexed vector (:params f))]
+        (doseq [[i pid] (map-indexed vector (when-not (drops-args? f v) (:params f)))]
           (let [t (:ty (sema/var* pid)) pp (nth (:params plan) i)
                 n (case (:k pp) :regs (count (:parts pp)) :ignore 0 1)
                 pv (subvec pnames @k (+ (long @k) (long n)))
