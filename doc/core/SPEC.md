@@ -35044,6 +35044,13 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   BootstrapMethodErrors have). Row objectMethodsNames; control `jvm-record-names`. Not cured, by reading: the `Bad method type`
   checks of each name's descriptor, and equals, which tests getClass equality where ObjectMethods tests `isInstance`, after a
   same-object shortcut that calls no getter.
+- **an instruction of a class absent at the lowering** (checkcast, instanceof, new, anewarray, a field's or a method's owner:
+  `absent-class`, the lowering's `class-literal-known?`, which an ldc of a class asks since class-diff-1223): NoClassDefFoundError
+  naming the class at the instruction, as HotSpot's resolution throws it, asked at run time (`jvm-class-absent`; a class defined
+  since the lowering refused by name), the instruction not lowered, so no operation names the class (corejrt's "Class not found",
+  arbace.lang.ExceptionInfo, leaked before, and "corejrt: no method Nope.m()"); checkcast and instanceof of null resolve nothing
+  (HotSpot's interpreter tests null first). A class the host has found is kept (`host-found`), an absent one asked again. Rows
+  missCheckcast, missNew, missGetstatic, missInvokestatic, missAnewarray, missInstanceof; control `jvm-class-absent`.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 

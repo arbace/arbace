@@ -331,6 +331,11 @@
         (linked-const! [:dynamic i nm desc] desc fam)
         (refuse fam "a dynamic constant of the bootstrap " b)))))
 
+(defonce ^:private host-found
+  ;; the class names the host has found (class-literal-known?, asked at each instruction naming a class: absent-class); only a
+  ;; class found is kept, an absent one asked again (a loader may define it later)
+  (atom #{}))
+
 (defn- class-literal-known?
   "Whether class literal n (Class.getName's: a.b.C, [I, [La.b.C;) names a class the lowering knows exists: a primitive's array,
   a class of the program, one the host finds now. Any other is resolved at the ldc's run (linked-const!): absent, it is
@@ -341,8 +346,59 @@
         e (if (and (not= e n) (str/starts-with? e "L") (str/ends-with? e ";")) (subs e 1 (dec (count e))) e)]
     (or (and (not= e n) (= 1 (count e)))
         (contains? (:crop *m*) e)
-        (boolean (try (arbace.lang.RT/classForNameNonLoading e) (catch Throwable _ nil))))))
+        (contains? @host-found e)
+        (when (try (arbace.lang.RT/classForNameNonLoading e) (catch Throwable _ nil)) (swap! host-found conj e) true))))
 
+
+(declare rt-call)
+
+(defn- element-name
+  "Class name n (Class.getName's) without its array dimensions: a.b.C of [[La.b.C;, I of [I."
+  ^String [^String n]
+  (let [e (str/replace n #"^\[+" "")]
+    (if (and (not= e n) (str/starts-with? e "L") (str/ends-with? e ";")) (subs e 1 (dec (count e))) e)))
+
+(defn- absent-class
+  "The class operation nm (attrs a) resolves (JVMS 5.4.3.1) when neither the program nor the host has it now (class-literal-known?),
+  else nil: new's, checkcast's, instanceof's and anewarray's class, a field's or a method's owner (not an <init>'s: new's class
+  was resolved first). The control jvm-class-absent: none."
+  [nm a]
+  (when-not (ctl? "jvm-class-absent")
+    (let [c (case nm
+              (obj.new obj.cast obj.is obj.array-new) (:class a)
+              (obj.get obj.set) (owner-of (:member a))
+              obj.call (when-not (= "<init>" (name-of (:member a))) (owner-of (:member a)))
+              nil)]
+      (when (and c (not (class-literal-known? (str c)))) c))))
+
+(defn- zero-of
+  "A value of descriptor ret for the operations after an instruction that throws (never reached); nil for V."
+  [^String ret]
+  (when-not (= ret "V")
+    (if (#{"I" "Z" "B" "C" "S"} ret) (iconst 0)
+        (case ret "J" (lconst 0) "F" (emit 'core.const [] :attrs {:type "java.lang.Float" :datum "0.0"}) "D" (emit 'core.const [] :attrs {:datum "0.0"}) (null)))))
+
+(defn- absent!
+  "Operation nm (attrs a, operands xs) of class c absent at the lowering: NoClassDefFoundError at the instruction, as HotSpot's
+  resolution throws it (its message the class's internal name; jvm-silent-1224's miss* rows, java 26's), asked at run time
+  (jvm-class-absent: a class defined later is refused by name, never assumed); the operation itself is not lowered, so no
+  operation names the class (corejrt's \"Class not found\", arbace.lang.ExceptionInfo, leaked before). checkcast and instanceof
+  of null resolve nothing (HotSpot's interpreter tests null first): null and 0. put! binds the result."
+  [nm a xs put! ^String c]
+  (count! "linkage NoClassDefFoundError" :lowered)
+  (let [abort! (fn [] (term 'dc.abort [(rt-call "jvm-class-absent" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                                                    (sconst (.replace (element-name c) "." "/"))])]
+                            :attrs {:tag "jvm"}))
+        always! (fn [] (if! (emit 'core.const [] :attrs {:datum "true"}) abort! (fn [] nil)))]
+    (case nm
+      (obj.cast obj.is) (let [x (v! (first xs))]
+                          (if! (emit 'obj.eq [x (null)]) (fn [] nil) abort!)
+                          (put! (if (= nm 'obj.cast) x (iconst 0))))
+      obj.new (do (always!) (put! {:uninit (or (:label a) (some-> (:loc a) second) (gensym "absent")) :class c :absent true}))
+      obj.get (do (always!) (put! (zero-of (:desc a))))
+      obj.set (always!)
+      obj.call (do (always!) (put! (zero-of (second (parse-desc (:desc a))))))
+      obj.array-new (do (always!) (put! (null))))))
 (defn- const!
   "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null, :dynamic, :method-type, :handle): its value."
   [a]
@@ -376,7 +432,8 @@
   (let [v (val-of x)]
     (if (map? v)
       ;; an object of the world: made now; every copy of the uninitialized value the object
-      (let [o (emit 'obj.new (vec as) :attrs {:member m :desc d})]
+      ;; (a class absent at the lowering, absent!'s: its new threw, the object never made, no operation naming the class)
+      (let [o (if (:absent v) (null) (emit 'obj.new (vec as) :attrs {:member m :desc d}))]
         ;; a local that holds the uninitialized value (astore before the <init>, JVMS 4.10.2.4): stored the object now
         (doseq [[kx kv] @*vals* :when (and (vector? kx) (= :local (first kx)) (= kv v))]
           (emit 'place.set [(local (second kx)) o]))
@@ -713,6 +770,8 @@
   (let [nm (k/op-name o) a (attrs-of o) xs (operands o) rs (results o) r (first rs)
         put! (fn [v] (when r (bind! r v)))]
     (count! nm :lowered)
+    (if-let [c (absent-class nm a)]
+      (absent! nm a xs put! c)
     (case nm
       core.nop (cond
                  (:copy a) (let [n (- (count xs) (count rs))] (doseq [[rr x] (map vector rs (drop n xs))] (bind! rr (val-of x))))
@@ -828,7 +887,7 @@
                          (held-exit! o)
                          (emit 'place.set [p (emit 'num.int [(emit 'place.get [p]) (iconst 1)] :attrs {:op "sub" :ty "i32" :overflow "wrap"})])))
       jvm.call-site (put! (call-site! a (mapv v! xs)))
-      (refuse nm "the operation " nm))))
+      (refuse nm "the operation " nm)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the linkage at run time (CRS23-A10b-B1): what the JVM resolves at a call site's or a loadable constant's first execution,
@@ -1185,6 +1244,15 @@
       (f)
       (once caller (pr-str c) f))))
 
+
+(defn jvm-class-absent
+  "The lowered instruction of a class absent at the lowering (absent!): its resolution at run time by the caller's loader (JVMS
+  5.4.3.1), absent NoClassDefFoundError naming it (rt-class's, its cause the ClassNotFoundException), as HotSpot's; a class
+  defined since the lowering is refused by name (the instruction was not lowered)."
+  [^Class caller ^String internal-name]
+  (rt-class (.getClassLoader caller) (str "L" internal-name ";"))
+  (throw (UnsupportedOperationException.
+           (str "core.jvm-eval refused class: " internal-name " absent at the lowering, defined at the run"))))
 (defn jvm-const
   "The lowered ldc of a loadable constant: data the edn {:c CONSTANT :bsms {N [HANDLE ARGS]}} (read at the first resolution)."
   [^Class caller ^String data]
@@ -2742,6 +2810,8 @@
    "jvm-cv-bool" ["silent-defaults" "cvBool=1"]
    ;; ObjectMethods' toString of names and getters not paired: the shorter list's components
    "jvm-record-names" ["silent-defaults" "objectMethodsNames=Zo[a=0]"]
+   ;; an instruction of a class absent at the lowering lowered as it is: corejrt's "Class not found"
+   "jvm-class-absent" ["silent-defaults" "missNew=arbace.lang.ExceptionInfo"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
