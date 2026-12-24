@@ -1247,7 +1247,9 @@ at -O2 -frounding-math -ftrapping-math. Named limits: the flags are one word for
 tininess before rounding, so an image there may raise FE_UNDERFLOW for a result that rounds up to the least normal number; an
 image's copy of a `float` that is a signaling NaN raises FE_INVALID, as an executable's; a `float` of 2^87 or more converted to an
 unsigned 64-bit integer (undefined in C) raises FE_INVALID as gcc's, without the FE_INEXACT of the float subtraction gcc's code makes;
-a signaling NaN of `long double` tested for truth raises nothing, where x87's `fucomip` raises FE_INVALID. The printed Go and Rust (cgo, c2r), cf2g's
+a signaling NaN of `long double` tested for truth raises nothing, where x87's `fucomip` raises FE_INVALID; `double` and `float`
+converted to a 128-bit integer raise FE_INEXACT for a fraction dropped alone, where libgcc's `__fixdfti` raises it for exact values
+such as 1.0 too (C allows both). The printed Go and Rust (cgo, c2r), cf2g's
 and `flatc`'s with a prebuilt library, and LLVM's direct road do not read the mark yet: FE_INVALID alone, as before.
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
