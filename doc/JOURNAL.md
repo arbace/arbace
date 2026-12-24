@@ -3766,3 +3766,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read** by a7ac, and by a51b on the Mac: its 48 right programs found 12 refused by the new check of `impl Trait`, all cured; of the 48, two are refused, as rustc does.
 - **Run at b2d92810a6:** dup-check 850 of 851 (the one was main's own, since cured); what ran on the merged tree stands in the entry of rust-takes-1224 above.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 10:34 UTC: The attached Haskell reader's 14 files that differed: 13 cured (hs-attach-14-1224)
+
+- **What:** the attached reader (CR10, doc/core/SPEC.md §17) gave 14 files of the corpora otherwise than the reader in process, each a known limit of class :reader-bug. 13 are cured by their cause; test/haskell/attach14_test.ae has a row for each cause (case 11 of `bin/repr-haskell test`) and eight mutants, each failing its row.
+- **Twelve of nofib's literate modules:** unlit's dropped text was added to the dump as comments even inside a token read across lines (a block comment, a string's gap over bird tracks), which gave overlapping entries. An entry that begins inside an earlier one's span is dropped.
+- **T3389.hs:** every `-optP` option was taken as a define. -D, -U, -C and -ffreestanding are modelled in the native preprocessor now, attached or as a separate word; every other one is refused by name.
+- **The fourteenth, parsing001.hs,** is refused by name at the reader's nesting bound (one application of 84,092 arguments); its row carries the message of today.
+- **GHC 9.14.1's answers,** on this host: `ghc -E` of T3389.hs is byte for byte ours and the program prints abc; a module under -ffreestanding sees no hosted environment, as ours; the two literate rows are accepted, and the helper's comment token [6 3 12 4] and string token [6 19 8 13] are ours.
+- **Records:** 13 rows out of the limits, the bounds of attach-thrown.edn lowered (nofib 15, testsuite 618).
+- Read by a656, a non-author, who holds it, with four small notes for a follow-up, none silent. Run there: the attachment of the 14 both ways, haskell-read-essential (51 of 51 byte-identical), the light checks.
