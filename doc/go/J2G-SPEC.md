@@ -3357,7 +3357,7 @@ amendment B5).
 
 **Where the patch lives** (amendment T15, accepted 2026-10-08). The patched runtime files are Go
 forms in a forms root of their own, `overlay/go/runtime/`, outside `go/` (whose package files
-`bin/build-go` collects): `overlay/go/runtime.ae` is the package file naming the three files,
+`bin/build-go` collects): `overlay/go/runtime.ae` is the package file naming the four files,
 `arbace_local.ae` is hand-written, and `proc.ae` and `runtime2.ae` are the toolchain's
 `proc.go` and `runtime2.go` as `bin/repr-go read --goos linux runtime` converts them, with the
 patch's two lines each marked `; Arbace` (the same forms serve amd64, arm64 and, having no
@@ -3366,6 +3366,15 @@ for `$ARBACE_GOROOT`; `bin/jrt overlay --check` converts the toolchain's runtime
 the forms to equal the conversion but for the marked lines, so a toolchain update shows up as a
 failure. Without the overlay jrt fails to link (`relocation target runtime.arbace_setLocal not
 defined`), so a build cannot silently miss the patch.
+
+**gc for arm64's bounds records** (window-getmethod-1224). `panic.ae` is the toolchain's `panic.go`,
+converted as `proc.ae` is, with one line marked `; Arbace`: `panicBounds64` calls `arbaceBoundsFix`
+(`arbace_local.go`) before it panics. gc for arm64 (go1.27.1) moves a constant index or slice bound
+outside 0..31 into a register when the length is in one, but records it as the constant 0 (or 1),
+so `a[-1]` with a length not known when compiling said `Index 0`; amd64's same case is right.
+Where the recorded constant could not have failed the check against the length, the record is that
+fault and the value is the register's; an index 0 or 1 against a length 0 (or 1), and a slice bound
+1 against 0, stay as recorded (JRT-NOTES.md).
 
 **The box's event goroutine** (amendment BX52, accepted 2026-10-12; BOX-NOTES.md, "Wake on
 events"). The patch also holds what lets the box's guest wait for its host without polling:
