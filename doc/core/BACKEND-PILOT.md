@@ -4713,7 +4713,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 - Rust's composed road (`arbace.rust.run`) keeps its own text of the constructors' order, called from musl's `_init`; std on musl has no constructor of its own.
 - A program's own `extern_weak` function that nothing defines is refused by its name, where a runtime's is null.
 - The names a program may reach that nothing defines, or that were not emitted, are in `units.tsv` alone; the driver prints none.
-- `setjmp` and `longjmp` through the direct emission end at the run (`longjmp to a frame that returned`, status 139), on main too: a refusal by class would be better.
+- `setjmp` and `longjmp` through the direct emission end at the run (`longjmp to a frame that returned`, status 139), on main too: a refusal by class would be better. (Cured since: SPEC.md §59, but for a setjmp called through a pointer nothing resolves.)
 - The other recorded programs that name a runtime: 18 of gxx-dg-run's 23, samples/decls and layouts, and 62 of rsi's 73.
 - arm64: a run.
 - A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.

@@ -255,6 +255,17 @@
                                  (if refused (str "; our route refused it (" refused ")") "; not tried by our route (CPPI_ROUTE=clang, or an option it does not model)"))
           :else "none: no IR made (not built)")))
 
+(defn inputs-lost
+  "The cases whose IR the inputs record OLD, [[ID {:ir V}] ...], has as Arbace's own (:own) and the run does not: NOW, [[ID V] ...], each [ID WORDS].
+  A program our generator refuses passes on the pack's IR (route auto), so its verdict does not show it (cpp-inputs-held-1224: runtime/library.cpp).
+  ROUTE the route asked for: clang's asks for the pack, and nothing is held."
+  [old now route]
+  (if (= route "clang")
+    (do (println "cppi: whose IR it is is not held to the record: the route asked for is clang") [])
+    (let [own (set (for [[id m] old :when (= :own (:ir m))] id))]
+      (vec (for [[id v] now :when (and (own id) (not= :own v))]
+             [id (str "inputs: recorded as our generator's own IR, now " v)])))))
+
 (defn- inputs-text [rows header]
   (str header "[\n" (str/join "\n" (map pr-str rows)) "\n]\n"))
 
@@ -286,7 +297,9 @@
                (let [f (java.io.File. (str out "/inputs.edn"))]
                  (if (.exists f) (slurp f) (do (println (str "runtime-inputs: no " out "/inputs.edn (runtime-build first)")) (System/exit 2)))))]
     (if (some #{"--record"} more)
-      (do (spit "test/cpp/runtime/inputs-linux-amd64.edn" text)
+      (do (let [f "test/cpp/runtime/inputs-linux-amd64.edn"]
+            (doseq [[u w] (inputs-lost (read-string (slurp f)) (for [[u m] (read-string text)] [u (:ir m)]) nil)] (println "runtime-inputs: recorded anew as lost:" u w))
+          (spit f text))
           (println (str "runtime-inputs: recorded test/cpp/runtime/inputs-linux-amd64.edn: "
                         (str/join ", " (for [[k v] (frequencies (map (comp #(if (= :own %) "own" (first (str/split % #":"))) :ir second) (read-string text)))]
                                          (str k " " v))))))
@@ -321,7 +334,11 @@
         summary {:units (count rs) :pass (count (filter #(= :pass (:outcome %)) rs)) :outcomes (by (comp name :outcome)) :routes (by :route)
                  :objects (by :object) :lowering (by :lower)
                  :libsupc++ (count (filter #(str/starts-with? (:unit %) "libsupc++/") rs))
-                 :libstdc++exp (count (filter #(str/starts-with? (:unit %) "exp/") rs))}]
+                 :libstdc++exp (count (filter #(str/starts-with? (:unit %) "exp/") rs))}
+        ;; (cpp-inputs-held-1224) a unit recorded as made by our route and made of the pack's IR now: a pass no more
+        lost (inputs-lost (read-string (slurp (or (System/getenv "CPPI_INPUTS_REF") "test/cpp/runtime/inputs-linux-amd64.edn")))
+                          (for [r rs] [(:unit r) (if (= "ours" (:route r)) :own (str "the pack's" (some->> (slurp? (str out "/units/" (:unit r) "/ours/gen.refused")) (str "; our route refused it: "))))])
+                          (System/getenv "CPPI_RUNTIME_ROUTE"))]
     (spit (str out "/results.tsv") (str "unit\toutcome\tir\tforms\tobject\tlowering\tgcc\troute\tnames\n"
                                         (str/join "\n" (for [r rs] (str/join "\t" [(:unit r) (name (:outcome r)) (:ir r) (:forms r) (:object r) (:lower r) (:gcc r) (:route r) (:names r)])))
                                         "\n"))
@@ -330,7 +347,8 @@
     (spit (str out "/inputs.edn") (runtime-inputs-text (for [r rs] [(:unit r) (:route r)]) "bin/cppi runtime-build (runtime-judge)"))
     (println (str "runtime-build: " (count rs) " units, " (:pass summary) " pass" (when (get (:routes summary) "ours") (str ", " (get (:routes summary) "ours") " by our route"))))
     (doseq [r rs :when (not= :pass (:outcome r))] (println "  failing:" (:unit r) (name (:outcome r)) (:lower r)))
-    (when (not= (:pass summary) (count rs)) (System/exit 1))))
+    (doseq [[u w] lost] (println "  failing:" u w))
+    (when (or (seq lost) (not= (:pass summary) (count rs))) (System/exit 1))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The run checks (bin/cppi check, check --aot; doc/cpp/CPP-SURVEY.md, "As built: CX8 (write-ahead)"): C's judge
@@ -407,7 +425,10 @@
         ct (c-target-input)
         inf (str "test/cpp/" (if aot "aot" "eval") "-inputs-linux-amd64.edn")
         iold (if (.exists (java.io.File. inf)) (read-string (slurp inf)) [])
-        iall (sort-by first (concat (remove (comp in? first) iold) (for [[id] rows] [id {:ir (ir-input work id) :ci-target ct}])))]
+        inow (for [[id] rows] [id {:ir (ir-input work id) :ci-target ct}])
+        iall (sort-by first (concat (remove (comp in? first) iold) inow))]
+    ;; (cpp-inputs-held-1224) a loss is said by every command that records it
+    (doseq [[id w] (inputs-lost iold (for [[id m] inow] [id (:ir m)]) nil)] (println "cppi inputs: recorded anew as lost:" id w))
     (spit inf (inputs-text iall (str ";; The " (if aot "AOT" "eval") " cell's programs and their inputs (bin/cppi check" (if aot " --aot" "")
                                      " --record, arbace.cpp.check run-judge, or bin/cppi inputs; queue 324, CP356 (a); CP401 (a)):\n"
                                      ";; [ID {:ir :own|SOURCE :ci-target :own|TARGET}], :ir :own when Arbace's own front end and code generator made the program's IR\n"
@@ -480,6 +501,11 @@
                                         " in class " (some-> (nth n 3 nil) name))]))]
               (update cmp :regressions into moved))
         failing (filter #(and (not= :pass (second %)) (nil? (nth % 3 nil))) rows)
+        ;; (cpp-inputs-held-1224) whose IR each program ran on, against the inputs record
+        inf (str "test/cpp/" (if aot "aot" "eval") "-inputs-linux-amd64.edn")
+        lost (inputs-lost (or (some-> (System/getenv "CPPI_INPUTS_REF") slurp read-string) (if (.exists (java.io.File. inf)) (read-string (slurp inf)) []))
+                          (for [[id] rows] [id (ir-input work id)]) (System/getenv "CPPI_ROUTE"))
+        lost (if record [] lost) ; (write-case-inputs says them)
         controls (filterv #(= :run (:level %)) (read-string (slurp "test/cpp/controls.edn")))
         cfail (vec (for [{:keys [id subject reference]} controls
                          :let [c (first (str/split subject #"/"))
@@ -529,7 +555,7 @@
         ;; level for the cell's sources, the run's corpora's rows replaced as in the record): test/crops/independence.edn's :case-inputs
         (write-case-inputs work rows corpora aot)))
     (let [fids (set (map first failing))
-          failing (concat failing (remove #(fids (first %)) ((resolve 'arbace.c.run/report-record) cmp)) cfail)]
+          failing (concat failing (remove #(fids (first %)) ((resolve 'arbace.c.run/report-record) cmp)) cfail (map (fn [[id w]] [id :fail w]) lost))]
       (doseq [r (take 40 failing)] (println "FAIL" (first r) (nth r 2)))
       (System/exit (if (seq failing) 1 0)))))
 
