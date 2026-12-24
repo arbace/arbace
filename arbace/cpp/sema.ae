@@ -12433,6 +12433,24 @@
           (= 1 (count best)) (:fid (first best))
           :else :ambiguous)))
 
+(defn- ref-derived-conv
+  "cpp-ref-cast-2-1224, the code generator: the conversion function of class `id` whose prvalue or xvalue of a class derived from the
+  reference `t`'s it binds directly, [dcl.init.ref]/5.3.2 with [over.match.ref]: `const V &v = r;` of an R with `operator C()`, C derived
+  from V; the object's binding first, then the nearer class, [over.ics.rank]/4.4; :ambiguous, or nil. Asked where no other conversion is
+  found: such a declaration had been refused, and a C-style cast had read r's own bytes."
+  [id t & [obj-c obj-cat]]
+  (let [pt (:to t) pc (class-id pt) pv (arr-cv pt)]
+    (when (and pc (or (= :rref (:k t)) (and (:c pv) (not (:v pv)))))
+      (let [cands (for [fid (distinct (concat (conv-fns id) (conv-specs id t)))
+                        :let [f (fnd fid) r (:ret (:ty f)) rt (abi/non-ref r) rc (class-id rt) rv (arr-cv rt)]
+                        :when (and rc (not= :ref (:k r)) (not (:explicit f)) (abi/derived-from? rc pc)
+                                   (or (:c pv) (not (:c rv))) (or (:v pv) (not (:v rv)))
+                                   (or (not (oc? obj-c)) (:cq f) (:cq (:ty f))) (or (not (ov? obj-c)) (:vq f)) (cx-refq-viable? f obj-cat))]
+                    [(conv-obj-rank f obj-c obj-cat) fid rc])
+            better? (fn [[o _ c] [p _ d]] (or (< (long o) (long p)) (and (= o p) (not= c d) (abi/derived-from? d c))))
+            best (filter (fn [x] (every? #(or (= % x) (better? x %)) cands)) cands)]
+        (cond (empty? cands) nil (= 1 (count best)) (second (first best)) :else :ambiguous)))))
+
 (defn unfinished?
   "Whether the types `x` names, a class among them however deep, are not finished yet (abi's :finished)."
   [x]
@@ -12714,6 +12732,12 @@
                               (ctor-candidates pc))
                       (empty? (:ctor-tmpls (abi/cls pc))) (not (:header (abi/cls pc))))))
           nil
+          (and (not (checking?)) (not *no-user*) (class-id at) (class-id pt) (not same) (not derived) (nil? (ics e pt))
+               (ref-derived-conv (class-id at) p (obj-q at) (:cat e)))
+          (let [u (ref-derived-conv (class-id at) p (obj-q at) (:cat e))]
+            (if (= :ambiguous u) {:rank 3 :amb true}
+              {:rank 3 :by u :then {:rank 2 :d2b [(class-id (abi/non-ref (:ret (:ty (fnd u))))) (class-id pt)]} :sub (if (= :rref (:k p)) -1 0)
+               :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))}))
           :else (when-let [r (let [r (ics (if (lv? e) e e) pt)]
                                ;; (cpp-diff-1223, the code generator: the conversion's lvalue of the type itself binds no rvalue reference,
                                ;; [dcl.init.ref]/5.4.1: f(const int &) alone of f(int &&) beside it for an object of `operator int &`)
@@ -15669,6 +15693,12 @@
                                (every? #(let [g (fnd %)] (or (:implicit g) (copy-ctor? g pc) (move-ctor? g pc) (not= 1 (count (:ps (:ty g))))))
                                        (ctor-candidates pc)))))))
           (fail :init "binding reference of type '" (gcc-type-str t) "' to the result of a conversion function of '" (:name (abi/cls (class-id at))) "' (cannot bind: an lvalue for an rvalue reference, or discarding qualifiers)")
+          ;; (cpp-ref-cast-2-1224: a conversion function's object of a class derived from the reference's, ref-derived-conv)
+          (and (not (checking?)) (class-id at) (class-id pt) (not same) (not derived) (nil? (ics e pt))
+               (ref-derived-conv (class-id at) t (obj-q at) (gen-cat e)))
+          (let [u (ref-derived-conv (class-id at) t (obj-q at) (gen-cat e))]
+            (when (= :ambiguous u) (fail :init "reference initialization is ambiguous (two conversion functions bind it, neither better)"))
+            (init-for t (method-call ctx u (if (= :pr (:cat e)) (materialize e) e) [] true) ctx :copy))
           (or (and (:c pt) (not (and (checking?) (:v pt)))) (= :rref (:k t)))
           {:i :bind-temp :init (if (and (checking?) (vector? src) (>= (long *cxx-year*) 20) (abi/class? (abi/unq pt)) (aggregate? (abi/unq pt))
                                         (not (class-id at)))
@@ -17192,7 +17222,7 @@
               res #(cond-> % (not (abi/fn? tu)) (assoc :ty pt :cat (if (= :rref (:k t)) :xv :lv)))]
           (case (:i i)
             :bind (res (:e i))
-            :bind-temp (res {:op :temp :init (:init i) :ty (:ty i) :cat :xv})
+            :bind-temp (let [tm {:op :temp :init (:init i) :ty (:ty i) :cat :xv}] (res (if (:to i) {:op :base-lv :e tm :to (:to i) :ty pt :cat :xv} tm)))
             nil nil
             (fail :conversion "a cast to a reference bound by " (:i i))))))))
 (defn- array-list-cast
