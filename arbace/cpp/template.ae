@@ -774,21 +774,34 @@
   "Whether every function an analyzed initialization or expression calls is noexcept (an implicit or defaulted special
   member counted so: the trivial and the implicit ones of the samples' classes)."
   [x]
+  (if-not (sema/checking?)
+    (sema/nothrow-tree? x) ; (cpp-requires-1224: an implicit or defaulted one by its subobjects', [except.spec]/7-11)
   (let [acc (atom {:fns #{} :vars #{} :classes #{}})]
     (walk-refs acc x)
-    (every? (fn [id] (let [f (sema/fnd id)] (or (:noexcept f) (:implicit f) (:defaulted f)))) (:fns @acc))))
+    (every? (fn [id] (let [f (sema/fnd id)] (or (:noexcept f) (:implicit f) (:defaulted f)))) (:fns @acc)))))
 
+
+(defn- dtor-quiet?
+  "cpp-requires-1224, the code generator: whether the destructor of the type `t` is non-throwing; `~T() noexcept(false)`'s had been."
+  [t]
+  (let [u (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))
+        d (when (and (abi/class? u) (not (sema/checking?))) (:dtor (abi/cls (:id u))))]
+    (or (nil? d) (sema/dtor-nx? (sema/fnd d)))))
 
 (defn- trait-nothrow-constructible? [scope t args]
   (and (trait-constructible? scope t args)
+       (dtor-quiet? t) ; ([meta.unary.prop]: is_nothrow_constructible's variable definition destroys it too)
        (try (calls-nothrow? (sema/init-for t (cond (empty? args) nil
                                                    (= 1 (count args)) (if (abi/class? (abi/unq t)) [(declval-node (first args))] (declval-node (first args)))
                                                    :else (mapv declval-node args))
                                            {:scope scope :statics (atom [])} (if (empty? args) :value :direct)))
             (catch arbace.lang.ExceptionInfo _ false))))
 
+(declare trait-assignable?)
+
 (defn- trait-nothrow-assignable? [scope t u]
-  (try (calls-nothrow? (#'sema/assign-node {:scope scope :statics (atom [])} (declval-node t) (declval-node u)))
+  ;; (cpp-requires-1224: assignable first, as is_nothrow_constructible is constructible: a deleted operator= had been nothrow)
+  (try (and (or (sema/checking?) (trait-assignable? scope t u)) (calls-nothrow? (#'sema/assign-node {:scope scope :statics (atom [])} (declval-node t) (declval-node u))))
        (catch arbace.lang.ExceptionInfo _ false)))
 
 (defn- trait-convertible? [scope from to]
@@ -895,7 +908,7 @@
    "__is_trivially_assignable" (fn [scope [t u]] (and (trait-assignable? scope t u)
                                                       (let [c (abi/unq (abi/non-ref t))] (or (not (abi/class? c)) (sema/trivial-copy? (:id c))))))
    "__is_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a)))
-   "__is_nothrow_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a)))
+   "__is_nothrow_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a) (dtor-quiet? a)))
    "__is_trivially_destructible" (fn [_ [a]] (and (not (abi/void? (abi/unq a))) (trivial-class? (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) sema/trivial-dtor?)))
    ;; (queue 584: the GCC manual's "Type Traits": true for a trivial type or a reference, else a class with a trivial destructor
    ;; or an array of one; false for cv void and a function type, cpp2a/concepts-traits1.C's f7<void>())
@@ -1507,7 +1520,9 @@
                   (and (#{"alignof" "_Alignof" "__alignof" "__alignof__"} t) (= "(" (peek)))
                   (let [_ (next!)
                         ty (abi/non-ref (sema/resolve-type scope (str/trim (run "(" ")"))))]
-                    (if (dependent? ty) (fail :template "a dependent alignof in a constant") (abi/align-of (sema/sized ty "alignof"))))
+                    (if (dependent? ty)
+                      ;; (cpp-requires-1224: kept as a sizeof's; a signature's `I<alignof(T)> *` had dropped the candidate in silence)
+                      (if (#{"alignof" "_Alignof"} t) {:k :texpr :o "alignof" :type ty} (fail :template "a dependent alignof in a constant")) (abi/align-of (sema/sized ty "alignof"))))
                   ;; (queue 484, the checker: GNU's older traits the slice does not evaluate, __has_nothrow_assign(T) and the
                   ;; rest of cx-trait-kinds, their preconditions judged before the refusal)
                   (and (= k :id) (= "(" (peek)) (not (contains? value-traits t)) (cx-trait-kinds t) (sema/checking?))
@@ -1885,6 +1900,10 @@
       (when-let [c (and (sema/checking?) (not (dependent? ty)) ((resolve 'arbace.cpp.sema/cx-incomplete-cls) ty))]
         (throw (ex-info (str "codegen: invalid application of sizeof to incomplete type '" (:name c) "'") {:codegen/refused :incomplete})))
       (if (dependent? ty) {:k :texpr :o "sizeof" :type ty} (abi/size-of (sema/sized ty "sizeof"))))
+    ;; (cpp-requires-1224, the code generator: alignof(T) alike, had been read as a functional cast)
+    (and (not (sema/checking?)) (seq? f) (= 'fn (first f)) (vector? (second f)) (= 1 (count (second f))) (#{'alignof '_Alignof} (nth f 2 nil)))
+    (let [ty (abi/non-ref (sema/resolve-type-form scope (first (second f))))]
+      (if (dependent? ty) {:k :texpr :o "alignof" :type ty} (abi/align-of (sema/sized ty "alignof"))))
     ;; a functional cast T(e) of a constant (G4: the headers' bool(_Bn::value))
     (and (seq? f) (= 'fn (first f)) (vector? (second f)) (= 1 (count (second f))))
     (let [v (const-form scope (first (second f)))
@@ -4087,6 +4106,9 @@
   [P tid]
   (distinct ((fn walk [x]
                (cond (and (map? x) (= :tdep (:k x))) []
+                     ;; (cpp-requires-1224, the code generator: nor an expression's, [temp.deduct.type]/5.3: `I<sizeof(T)> *` takes 0 and
+                     ;; nullptr, the candidate had dropped out)
+                     (and (map? x) (= :texpr (:k x)) (not (sema/checking?))) []
                      (and (map? x) (#{:tparam :tparam-v :ttp} (:k x)) (= tid (:tid x))) (cons (:i x) (mapcat walk (vals x)))
                      (map? x) (mapcat walk (vals x))
                      (coll? x) (mapcat walk x)
@@ -4846,7 +4868,9 @@
       (when-not explicit?
         (let [ss (bind-scope (:scope t) params nil (next-id))]
           (abi/update-cls! cid assoc :dep-bases
-                           (set (keep-indexed (fn [i bs] (when (try (dependent? (sema/resolve-type ss (get-in bs [:type :qualType])))
+                           ;; (cpp-requires-1224: the parameters unbound here, a decltype that fails so is nobody's failure: the expression
+                           ;; that first asked for std::common_reference<string_view, string_view> had counted as ill-formed by it)
+                           (set (keep-indexed (fn [i bs] (when (try (dependent? (binding [sema/*decltype-failed* nil sema/*dt-own* nil] (sema/resolve-type ss (get-in bs [:type :qualType]))))
                                                                     (catch arbace.lang.ExceptionInfo _ true))
                                                            i))
                                               (:bases node))))))
@@ -5440,7 +5464,7 @@
 (defn- instantiate-class*
   [tid args]
   (sema/tick!)
-  (binding [sema/*sig-default* nil sema/*decltype-failed* nil ; (a class's own members' dependent decltypes are not its user's failure)
+  (binding [sema/*sig-default* nil sema/*decltype-failed* nil sema/*dt-own* nil ; (a class's own members' dependent decltypes are not its user's failure)
             sema/*in-requirement* false sema/*asker* nil sema/*asker-fn* nil ; (nor what it declares the asked expression: cpp-diff-3-1223)
             ;; (cpp-sema-inst: a specialization a substitution asks for, its member's error the candidate's sure drop, not
             ;; reported member by member: sema's cx-member-recover!)
@@ -5694,7 +5718,7 @@
         (println "cx-lazy instance" (:name t) cid "instantiated")
         (when (= "stack" (System/getenv "CPP_LAZY_TRACE"))
           (doseq [f (take 25 (.getStackTrace (Throwable.)))] (when (re-find #"cpp" (str f)) (println "    at" (str f)))))))
-    (binding [sema/*cx-lazy-name* false sema/*lazy-typedef* false sema/*sig-default* nil sema/*decltype-failed* nil sema/*cx-subst* false
+    (binding [sema/*cx-lazy-name* false sema/*lazy-typedef* false sema/*sig-default* nil sema/*decltype-failed* nil sema/*dt-own* nil sema/*cx-subst* false
               *inst-depth* (inc (long *inst-depth*)) *inst-stack* (conj *inst-stack* (:id t))]
       (prof-call (str "lazy " (:name t) " " (pr-str args)) (fn [] (chain-members! #(select-instance! t args cid)))))
     (when-not (sema/checking?) (drop-layouts!))
@@ -6697,7 +6721,10 @@
       (and s (not (sema/checking?)))
       (assoc :pnames pnames
              :types (into {} (for [a (constraint-texts node)
-                                   :let [ty (try (sema/resolve-type s a) (catch Exception _ nil))]
+                                   ;; (cpp-requires-1224: resolved with the parameters unbound, for the name alone: `iter_reference_t<_It1>`'s decltype
+                                   ;; that fails so is no failure of the constraint being judged, whose flag it had set: std::permutable<int *>
+                                   ;; was false when it was the first to ask for ranges::iter_swap)
+                                   :let [ty (binding [sema/*decltype-failed* nil sema/*dt-own* nil] (try (sema/resolve-type s a) (catch Exception _ nil)))]
                                    :when (and (map? ty) (:k ty) (not= :overload (:k ty)))]
                                [a ty]))
              ;; (cpp-tzdb: a compound requirement's type-constraint, a concept named alone, `-> __boolean_testable`: its
@@ -11134,6 +11161,8 @@
          :fnaddr-specs fnaddr-specs
          :fnaddr-sure-none? fnaddr-sure-none?
          :fnaddr-explicit-specs fnaddr-explicit-specs
+         ;; (cpp-requires-1224: the written arguments `text` of a template-id of the function template `tid`, or nil)
+         :friend-targs (fn [tid text scope] (try (vec (explicit-args (tmpl tid) text scope)) (catch arbace.lang.ExceptionInfo _ nil)))
          :fnaddr-explicit-sure-drop fnaddr-explicit-sure-drop
          :conv-candidates conv-candidates
          :same-tmpl? (fn [a b] (same-fn-template? a b))

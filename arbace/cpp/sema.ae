@@ -1195,7 +1195,11 @@
         ;; (cpp-s14: a function's name, an overload set of one function and no template: the function's type
         ;; ([dcl.type.decltype]/1.3, [over.over]/1's set of one: `decltype(f)`, <refwrap.h>'s users); several, ill-formed)
         (and (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x)) (= 1 (count (distinct (:fns x)))))
-        (:ty (fnd (first (:fns x))))
+        (let [f (fnd (first (:fns x)))]
+          ;; (cpp-requires-1224, the code generator: in parentheses no id-expression, [dcl.type.decltype]/1.5: an lvalue's type, `void (&)()`)
+          (if (and (not (checking?)) (= "ParenExpr" (:kind n)) (or (not (:cls f)) (:static f)))
+            (abi/lref (cond-> (:ty f) (and (:noexcept f) (>= (long *cxx-year*) 17)) (assoc :nx true)))
+            (:ty f)))
         ;; (cpp-noexcept-type-1224, the code generator: and `&C::f` of one member function, its pointer to member's type, mptr-fn-node's
         ;; ([dcl.type.decltype]/1.5, [over.over]/1's set of one): `Mem<decltype(&S::f)>` had been of an overload set's type, no partial
         ;; specialization over `R (C::*)(A...) noexcept(NX)` matched)
@@ -1549,7 +1553,7 @@
 (def ^:dynamic *cx-local-decl* false)
 (def ^:dynamic *packed-copy* "cpp-packed-ref-1224: true while the temporary a packed field binds is copied from it (packed-bind)" false)
 
-(declare asked-type-access! asked-base! asked-bases! cx-access! judging?)
+(declare asked-type-access! asked-base! asked-bases! cx-access! judging? node-text)
 
 (def ^:dynamic *nttp-type* "cpp-diff-3-1223: true while a non-type template parameter's type is resolved (template.ae's param-type)." nil)
 
@@ -4035,7 +4039,10 @@
                                                        t)))))
         f (cond-> f xobj (assoc :xobj xobj) xobj-stat (assoc :xobj-static true :static true :cq false :refq nil) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e)
             ;; (cpp-sema-rest, the checker: a member's noexcept-specifier operand, analyzed again once its class is complete)
-            (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope))
+            (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope)
+            ;; (cpp-requires-1224, the code generator: a member's, judged again when its class is finished, late-noexcept!)
+            (and (not (checking?)) cid (re-find #"\bnoexcept\s*\(" (str qt)))
+            (assoc :nx-spec true :nx-late (when-not (or (re-find #"\bnoexcept\s*\(\s*(true|false)\s*\)" (str qt)) (:finished (abi/cls cid))) [tscope qt])))
         ;; (CX12, the checker: a deletion the program wrote, a call of which it diagnoses; a volatile member function)
         f (cond-> f (method-volatile? (or qt "")) (assoc :vq true)
             (and cid (not (checking?)) *member-access*) (assoc :access *member-access*)
@@ -6813,6 +6820,34 @@
                   (str "member '" (:name fl) "'"))))
             (:fields c)))))
 
+(defn- late-noexcept!
+  "cpp-requires-1224, the code generator: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, of
+  the enclosing classes too: the operands of `id`'s members, and of its nested classes', judged again when the outermost class
+  still open is finished; one asking another's is judged until none changes. Judged at the declaration alone, `void a()
+  noexcept(noexcept(b())); void b() noexcept;` had been potentially-throwing."
+  [id]
+  (when-not (checking?)
+    (let [c (abi/cls id)
+          ids (distinct (concat (:nx-open c) (filter #(:nx-late (fnd %)) (concat (:methods c) (:ctors c) (when (:dtor c) [(:dtor c)])))))
+          outer (loop [s (:parent (:scope c))]
+                  (cond (nil? s) nil
+                        (and (= :class (:kind s)) (:cls s) (:defining (abi/cls (:cls s))) (not (:finished (abi/cls (:cls s))))) (:cls s)
+                        :else (recur (:parent s))))]
+      (when (seq ids)
+        (if outer
+          (abi/update-cls! outer update :nx-open (fnil into []) ids)
+          (loop [left 8]
+            (let [changed (filterv (fn [fid] (let [f (fnd fid) [sc qt] (:nx-late f) v (boolean (noexcept-of sc qt))]
+                                               (when (not= v (boolean (:noexcept f)))
+                                                 (upd-fn! fid assoc :noexcept v)
+                                                 ;; (a static one's type is a function's own, its pointer's too)
+                                                 (when (and (:static f) (>= (long *cxx-year*) 17)) (upd-fn! fid update :ty #(if v (assoc % :nx true) (dissoc % :nx))))
+                                                 true)))
+                                   ids)]
+              (cond (empty? changed) (doseq [fid ids] (upd-fn! fid dissoc :nx-late))
+                    (zero? left) (fail :noexcept "the noexcept-specifiers of class " (:name c) " depend on one another")
+                    :else (recur (dec left))))))))))
+
 (defn finish-class!
   "A complete class: its virtual functions (declared or overriding), its implicit special members, its vtable."
   [id]
@@ -7155,6 +7190,7 @@
     ;; (the layout of the finished class, any earlier one computed while its members were entered dropped)
     (abi/update-cls! id #(-> % (assoc :finished true) (dissoc :layout)))
     (abi/layout id)
+    (late-noexcept! id)
     id))
 
 (defn aggregate?
@@ -10319,6 +10355,25 @@
       (fail :bit-cast "'__builtin_bit_cast' source size '" ssz "' not equal to destination type size '" sz "'"))
     (cond-> {:op :bit-cast :e (if (abi/class? (abi/unq st)) e (rv e)) :ty (abi/unq t) :cat :pr} bad-var (assoc :bad true))))
 
+(declare materialize)
+
+(defn- idle-expr?
+  "Whether evaluating the glvalue or prvalue `x` does nothing: a name, a member, an element, a dereference or a constant."
+  [x]
+  (or (not (map? x)) (#{:null :int :var :param :this} (:op x))
+      (and (#{:load :field :cast :deref :decay :addr :base} (:op x)) (idle-expr? (or (:e x) (:obj x))))
+      (and (= :ptradd (:op x)) (idle-expr? (:p x)) (idle-expr? (:n x)))))
+
+(defn- after-object
+  "cpp-requires-1224, the code generator: `r`, the use of a static member function named through the object expression `obj`, after
+  `obj`'s evaluation, [expr.ref]/2: `mk().s(1)` had never called mk; `r` itself where evaluating `obj` does nothing."
+  [obj r]
+  (if (or (checking?) (idle-expr? obj)) r
+      {:op :comma :l (cond (= :pr (:cat obj)) {:op :addr :e (materialize obj) :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr}
+                           (= :temp (:op obj)) {:op :addr :e obj :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr}
+                           :else obj)
+       :r r :ty (:ty r) :cat (:cat r)}))
+
 (declare rv)
 
 (defn- folds-read?
@@ -10353,8 +10408,8 @@
       ;; (cpp-diff-6-1224, the code generator: the set kept beside its function for the target type to choose from: `int (*p)(int) = s` of
       ;; `int s(char)` and `template <class T> int s(T)` was s(char))
       (= :fnset (:op e)) (if-let [f (fn-matching e nil)]
-                           (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
-                             (and (not (checking?)) (seq (:tmpls e)) (not (:obj e))) (assoc :set e))
+                           (after-object (:obj e) (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+                             (and (not (checking?)) (seq (:tmpls e)) (not (:obj e))) (assoc :set e)))
                            e)
       (= :mptr-fnset (:op e)) (if (and (= 1 (count (:fns e))) (not (:open e))) (mptr-fn-node (first (:fns e))) e)
       (abi/arr? t) {:op :decay :e e :ty (abi/ptr (:of t)) :cat :pr}
@@ -11313,6 +11368,11 @@
         (if (and (= :float (abi/bn from)) (= :double (abi/bn to))) 1 2))
       (and (= :bool (abi/bn to)) (or (abi/ptr? from) (abi/arith? from))) 2
       (and (abi/ptr? to) (null-constant? e)) 2
+      ;; (cpp-requires-1224, the code generator: a string literal to `char *`, GNU's (C++03's [conv.array]/2, a warning in g++ and in
+      ;; clang), after the conversion to `const char *`: `requires { h("x"); }` of h(char *) had been false)
+      (and (not (checking?)) (abi/ptr? to) (abi/ptr? from) (= :str (:op (if (= :decay (:op e)) (:e e) e))) (:c (:to from)) (not (:c (:to to))) (not (:v (:to to)))
+           (= (abi/unq (:to from)) (abi/unq (:to to))))
+      1
       ;; (queue 518, the checker: [conv.ptr]/1, an integral null pointer constant to std::nullptr_t, a null pointer conversion
       ;; as to a pointer's, so `k(0)` for k(char*) and k(nullptr_t) is ambiguous: cpp0x/nullptr19.C)
       (and (= :nullptr (abi/bn to)) (abi/integral? from) (null-constant? e)) 2 ; (the generator's too: cpp-diff-1223)
@@ -11465,6 +11525,11 @@
                          (and (#{:lv :xv} (:cat e)) (keeps-cv? et (:to t)))))
           (fail :conversion "no such cast to a reference in a requirement"))
         (when (or (abi/class? tu) (abi/void? tu) (class-id et)) (fail :conversion "no such cast of or to a class or void in a requirement")))))
+  ;; (cpp-requires-1224: a scalar's prvalue to an lvalue reference to non-const, `(D &)1`: no cast takes it, [expr.static.cast]/2-3,
+  ;; [expr.reinterpret.cast]/11, [expr.const.cast]/4)
+  (when (and *in-requirement* (not (checking?)) (map? e) (map? (:ty e)) (not (abi/class? (abi/unq (:ty e)))) (= :ref (:k t)) (= :pr (:cat e))
+             (not (abi/fn? (abi/unq (:to t)))) (or (not (:c (:to t))) (#{"CXXReinterpretCastExpr" "CXXConstCastExpr"} kind)))
+    (fail :conversion "a cast of a prvalue to an lvalue reference"))
   (when (and *in-requirement* (not (checking?)) (map? e) (map? (:ty e)) (not (abi/class? (abi/unq (:ty e)))) (not (abi/ref? t)))
     (let [e (rv e) ft (abi/unq (:ty e)) tt (abi/unq t)
           null? (fn [t] (= :nullptr (abi/bn t))) num? (fn [t] (or (abi/arith? t) (abi/enum? t))) int? (fn [t] (and (num? t) (not (abi/floating? t))))
@@ -11604,6 +11669,15 @@
     (+ (if (and rq cat (not= :lv cat) (not= "&&" rq)) 2 0)
        (if (and (not obj-c) (or (:cq f) (:cq (:ty f)))) 1 0))))
 
+(defn- void-best
+  "cpp-requires-1224, the code generator: of conversion functions' candidates `cs`, [rank fid ...] each, tied for the target `t` a pointer to
+  void, those of a pointer to a class that is derived from another's dropped, [over.ics.rank]/4.4."
+  [cs t]
+  (let [k (fn [c] (let [r (abi/unq (abi/non-ref (:ret (:ty (fnd (second c))))))] (when (abi/ptr? r) (class-id (:to r)))))]
+    (if (and (next cs) (abi/ptr? (abi/unq t)) (abi/void? (abi/unq (:to (abi/unq t)))))
+      (remove (fn [c] (some (fn [d] (let [a (k c) b (k d)] (and a b (not= a b) (abi/derived-from? a b)))) cs)) cs)
+      cs)))
+
 (defn- conv-for
   "The conversion function of class `id` that converts best to the non-class type `t` (explicit ones when
   `explicit?`), or nil."
@@ -11614,7 +11688,8 @@
       ;; (cpp-diff-1223, the code generator: the implicit object parameter's binding before the result's conversion,
       ;; [over.match.best.general]/2.1 before /2.2: `operator double()` before `operator int() const` for an int of an object that
       ;; is not const, `operator int() &&` before `operator int() const &` for an rvalue)
-      (second (first (sort-by (fn [[r fid]] [(conv-obj-rank (fnd fid) obj-c obj-cat) r]) cs))))))
+      (let [key (fn [[r fid]] [(conv-obj-rank (fnd fid) obj-c obj-cat) r]) cs (sort-by key cs)]
+        (second (first (void-best (take-while #(= (key %) (key (first cs))) cs) t)))))))
 
 (defn- conv-cands
   "conv-for's candidates, [rank fid] each."
@@ -11635,7 +11710,11 @@
                     ;; the type, or one a qualification conversion converts to it, [over.match.conv]/1.1; since CP312 (a) for
                     ;; the code generator too)
                     :when (or (not explicit?) (not (:explicit f)) (abi/class? (abi/unq t))
-                              (= (abi/unq (abi/non-ref (:ret (:ty f)))) (abi/unq t)))
+                              (= (abi/unq (abi/non-ref (:ret (:ty f)))) (abi/unq t))
+                              ;; (cpp-requires-1224, the code generator: the qualification conversion too, `static_cast<const int *>(x)`
+                              ;; by `explicit operator int *()`)
+                              (and (not (checking?)) (abi/ptr? (abi/unq t)) (abi/ptr? (abi/unq (abi/non-ref (:ret (:ty f)))))
+                                   (qual-type-conv? (abi/unq (abi/non-ref (:ret (:ty f)))) t)))
                     ;; (cpp-s14: an array or function result decayed first, [over.best.ics]'s second standard conversion
                     ;; from the lvalue: a conversion function template returning a reference to one, [temp.deduct.conv]/3)
                     :let [rt (abi/non-ref (:ret (:ty f)))
@@ -11664,6 +11743,9 @@
                                     ;; (cpp-sema-ovl: or any scalar result of the target's type exactly, an identity: two
                                     ;; bases' `operator bool*` a using-declaration of each brings in, cpp1z/using-variadic1c.C)
                                     (and (map? rt) (abi/scalar? (abi/unq rt)) (= (abi/unq rt) (abi/unq t))) 0
+                                    ;; (cpp-requires-1224, the code generator: two pointers to void *, `operator int *` and `operator long *`)
+                                    (and (not (checking?)) (map? rt) (abi/ptr? (abi/unq rt)) (abi/ptr? (abi/unq t)) (abi/void? (abi/unq (:to (abi/unq t)))))
+                                    (std-rank {:op :call :ty rt} rt t)
                                     :else nil)]
                       :when r]
                   [r fid (boolean (or (:cq f) (:cq (:ty f))))])
@@ -11671,7 +11753,8 @@
                   cands
                   (let [ob (fn [[_ fid]] (conv-obj-rank (fnd fid) obj-c obj-cat)) m (reduce min (map ob cands))] (filter #(= m (ob %)) cands)))
           best (when (seq cands) (reduce min (map first cands)))
-          tied (filter #(= best (first %)) cands)]
+          tied (filter #(= best (first %)) cands)
+          tied (if (checking?) tied (void-best tied t))]
       (boolean (and best (or (not (checking?)) (<= (long best) 1)) (>= (count tied) 2) (empty? (conv-specs id t))
                     (= 1 (count (distinct (map #(nth % 2) tied)))))))))
 
@@ -12895,7 +12978,20 @@
               s (loop [s (:outer cl)] (if (and s (= :tparams (:kind s))) (recur (:parent s)) s))]
           (cond (or (nil? s) (= :ns (:kind s))) out
                 (and (= :class (:kind s)) (:cls s)) (recur (:cls s) out)
+                ;; (cpp-requires-1224, the code generator: [class.local]/1, a local class has the access of the function it is in: that
+                ;; function's class and its enclosing ones)
+                (not (checking?)) (let [g (some (fn [[k g]] (when (= :local k) g)) (rseq (vec (:path cl))))]
+                                    (when g (if (:cls g) (recur (:cls g) out) out)))
                 :else nil))))))
+
+(defn- local-in-fn
+  "The function the local class `cid`, or the class it is nested in, is declared in, or nil."
+  [cid]
+  (loop [c cid]
+    (let [cl (abi/cls c) s (loop [s (:outer cl)] (if (and s (= :tparams (:kind s))) (recur (:parent s)) s))]
+      (when (and cl (not (:lambda cl)))
+        (if (and s (= :class (:kind s)) (:cls s)) (recur (:cls s))
+            (some (fn [[k g]] (when (= :local k) g)) (rseq (vec (:path cl)))))))))
 
 (defn- cx-tinst-context
   "Queue 502 (the checker; 499-3 (a)): EffectiveContext of the body of a function template's specialization `f`
@@ -13057,6 +13153,9 @@
                          (and (nil? ti) (or (nil? ps) (= (:ps e) ps)))))
         :member (not (cx-friend-member-miss? e f))
         :spec (and (some? ti) (contains? (:tids e) (:tid ti)) (= (:ps e) ps)
+                   (let [flat (fn [as] (vec (mapcat #(if (and (map? %) (:pack %)) (:pack %) [%]) as)))
+                         ws (when (and (:text e) (vector? (:args ti))) (some-> ((:friend-targs @hooks) (:tid ti) (:text e) (:scope e)) flat))]
+                     (or (nil? ws) (= ws (vec (take (count ws) (flat (:args ti)))))))
                    (or (nil? (:targs e)) (not (vector? (:args ti)))
                        (not= (count (:targs e)) (count (:args ti)))
                        (= (:targs e) (mapv #(if (map? %) (abi/unq %) %) (:args ti)))))
@@ -13266,9 +13365,18 @@
           _ (when (and (not (checking?)) tmpl? qcls (str/includes? (str qtxt) "<") (:tmpl (abi/cls qcls)) (not (:espec (abi/cls qcls)))
                        (not (re-find #"template\s*<\s*>\s*template\s*<" (str (node-text k)))) (not (header-node? k)))
               (fail :decl "a friend template '" nm "' names a member of the specialization '" (str/replace qtxt #"::\s*$" "") "' that is not declared"))
+          ;; (cpp-requires-1224, the code generator: its written arguments, `gi<3>`, `g2<int>` of two, which friend-fn-names? compares)
+          tid (when (and tid-text? (not (checking?)))
+                {:text (second (re-find (re-pattern (str "(\\b" (java.util.regex.Pattern/quote nm) "\\s*<.*)\\(")) (str (node-text k)))) :scope cs})
           ent (cond
                 mem mem
                 (or (:header (abi/cls id)) (header-node? k)) :any
+                ;; (`friend int n::q<int>(int);` had been a plain function's)
+                (and tid qual? (some? qns))
+                (let [tids (try (set (keep #(when (= :tmpl (:e %)) (:id %)) (lookup-qualified cs (conj qparts nm) (str/starts-with? qtxt "::"))))
+                                (catch arbace.lang.ExceptionInfo _ nil))
+                      p (ps)]
+                  (if (and (seq tids) p) (merge tid {:k :spec :tids tids :ps p}) :any))
                 (and qual? (some? qns)) (if tmpl? {:k :tmpl :ns qns :sig sig} (if-let [p (ps)] {:k :plain :ns qns :ps p} :any))
                 (and qual? qcls) (if tmpl? {:k :in-class :cls qcls :tmpl true :sig sig} (cond-> {:k :in-class :cls qcls} (ps) (assoc :ps (ps))))
                 (or (nil? ns) qual?) :any
@@ -13285,7 +13393,7 @@
                               (try (let [ts (mapv #(resolve-type cs (get-in % [:type :qualType])) as)]
                                      (when (not-any? cx-dependent-type? ts) (mapv abi/unq ts)))
                                    (catch arbace.lang.ExceptionInfo _ nil))))]
-                  (if (and (seq tids) p) (cond-> {:k :spec :tids tids :ps p} tas (assoc :targs tas)) :any))
+                  (if (and (seq tids) p) (cond-> (merge tid {:k :spec :tids tids :ps p}) tas (assoc :targs tas)) :any))
                 ;; (a template of the name visible: `friend void t<>(int);`, a template-id the tree does not mark, may be meant)
                 (try (some #(= :tmpl (:e %)) (lookup cs nm)) (catch arbace.lang.ExceptionInfo _ true)) :any
                 :else (if-let [p (ps)] (cond-> {:k :plain :ns (vec (:path ns)) :ps p} def (assoc :def def)) :any))]
@@ -13335,7 +13443,8 @@
   (let [cx (cond
              (:cx-default-of ctx) (cx-context {:fn-id (:cx-default-of ctx)})
              (or (:lambda ctx) (:fn-id ctx))
-             (cx-context ctx)
+             (let [cx (cx-context ctx) g (when (:cls (:fn cx)) (local-in-fn (:cls (:fn cx))))]
+               (if g (assoc cx :fn g) cx)) ; (cpp-requires-1224: a local class's member befriended as the function it is in)
              :else (if-let [c (loop [s (:scope ctx)] (cond (nil? s) nil (:cls s) (:cls s) :else (recur (:parent s))))]
                      (when-let [rs (cx-enclosing-classes c)] {:records rs})
                      {:records #{}}))]
@@ -13531,21 +13640,21 @@
 ;; invocation"; [basic.stc.static], [basic.stc.auto], [stmt.dcl]: a variable of class type, or an array of them, of static
 ;; or automatic storage duration; the user-declared destructor's access as cx-ctor-access! judges a constructor's)
 (defn- cx-dtor-access!
-  [ctx t]
+  [ctx t & [obj?]] ; (cpp-requires-1224: `obj?`, of an object of type `t` itself, no subobject: [class.protected]/1 asked too)
   (when (and (judging?) t (not (abi/ref? t)))
     (let [u (loop [u (abi/unq t) k 0] (if (and (abi/arr? u) (< k 8)) (recur (abi/unq (:of u)) (inc k)) u))]
       (when (abi/class? u)
         (when-let [d (some-> (:dtor (abi/cls (:id u))) fnd)]
           ;; (queue 463: a deleted one, written so or implicitly deleted for a subobject's, [class.dtor]/15 with
           ;; [dcl.fct.def.delete]/2, GCC's "use of deleted function 'A::~A()'")
-          (when (and (not (checking?)) (:deleted d)) (fail :overload "call to a deleted function " (:name d)))
+          (when (and (not (checking?)) (or (:deleted d) (and obj? (gone? d)))) (fail :overload "call to a deleted function " (:name d)))
           (when (and (checking?) (:deleted d) (:deleted-sure d))
             (cx-deleted-implicit! d)
             (fail :overload "call to a deleted function " (:name d) (if (:implicit d) " (implicitly deleted)" "")))
           (when (and (#{:private :protected} (:access d)) (:cls d) (not (:implicit d)))
             (if (:cx-global ctx)
               (fail :access "'" (:name d) "' is a " (name (:access d)) " member of '" (:name (abi/cls (:cls d))) "'")
-              (cx-access! ctx (:cls d) (:name d) (:access d) nil nil))))))))
+              (cx-access! ctx (:cls d) (:name d) (:access d) nil (when obj? (:id u))))))))))
 
 ;; queue 492 (the checker): a variable's copy-list-initialization (`T t = {...};`) in progress, [over.match.list]/1: in
 ;; copy-list-initialization an explicit constructor chosen makes the program ill-formed.
@@ -15699,6 +15808,9 @@
   [t what]
   (when (and (not (checking?)) (map? t) (incomplete-type? (loop [t t] (if (and (abi/arr? t) (or (:n t) (= "alignof" what))) (recur (:of t)) t))))
     (fail :incomplete "invalid application of " what " to an incomplete type"))
+  ;; (cpp-requires-1224: GNU's sizeof of void or of a function type is 1 in a program, no answer to whether it is well-formed)
+  (when (and *in-requirement* (not (checking?)) (map? t) (or (abi/void? (abi/unq t)) (and (= "sizeof" what) (abi/fn? (abi/unq t)))))
+    (fail :incomplete "invalid application of " what " to void or a function type"))
   t)
 
 (defn- gen-operands!
@@ -16653,7 +16765,8 @@
                           (if (and (:ucls e) (not (checking?)))
                             (when (judging?) (cx-static-access! ctx (:ucls e) nm (:uaccess e) (or qcid cid)))
                           (when (and (judging?) (:cx-access v)) (cx-static-access! ctx (:cx-cls v) nm (:cx-access v) (or qcid cid))))
-                          {:op :comma :l obj :r (var-node (:id e)) :ty (:ty v) :cat :lv})
+                          {:op :comma :l (if (and (not (checking?)) (= :pr (:cat obj))) {:op :addr :e (materialize obj) :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr} obj)
+                           :r (var-node (:id e)) :ty (:ty v) :cat :lv})
         (#{:fn :tmpl} (:e e))
         (let [tm (vec (keep (fn [[_ x]] (when (= :tmpl (:e x)) (:id x))) (class-lookup (or qcid cid) nm)))
               t (or (node-text n) "")
@@ -16667,7 +16780,7 @@
             (and (seq tm) (not (:_wn n)) (re-find #"<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*$" t)) (assoc :targs-text (second (re-find #"(?:\.|->)\s*(?:template\s+)?(.*)$" t)) :targs-scope (:scope ctx))))
         (= :enumerator (:e e)) (do (when (and *in-requirement* (not (checking?)) (or (:ucls e) (:cx-cls e))) ; (cpp-diff-4-1224)
                                      (cx-static-access! ctx (or (:ucls e) (:cx-cls e)) nm (or (:uaccess e) (:cx-access e) :public) (or qcid cid)))
-                                 {:op :int :v (:val e) :ty (:ty e) :cat :pr})
+                                 (after-object obj {:op :int :v (:val e) :ty (:ty e) :cat :pr}))
         ;; (cpp-last-g, the checker: [expr.ref]/6.5, "If E2 is a nested type, the expression E1.E2 is ill-formed": GCC's "invalid
         ;; use of 'container5::begin'"; cpp0x/range-for13.C's typedef members begin and end, range.begin())
         (and (checking?) (= :type (:e e))) (fail :member "invalid use of the nested type '" nm "' in a class member access")
@@ -17385,7 +17498,8 @@
                                    ;; (cpp-sema-rest (2), the checker: argument-dependent lookup's functions that are no templates
                                    ;; are no candidates of a template-id either, [temp.names]/3 as nontmpl above: cpp1z/decomp10.C's
                                    ;; get<0>(e) of a structured binding finding `int get(A3b&&)`)
-                                   (and (checking?) (:targs-text callee)) (remove #(let [f (fnd %)] (and (not (:tinst f)) (not (:tid f))))))))
+                                   ;; (cpp-requires-1224, the code generator too: `f<S>(s)` had called the plain f(S) such a lookup adds, an exact match)
+                                   (:targs-text callee) (remove #(let [f (fnd %)] (and (not (:tinst f)) (not (:tid f))))))))
                  _ (when (and (empty? cands) (System/getenv "CPP_TMPL_TRACE"))
                      (binding [*out* *err*] (println "call of" (:name callee) "no candidates:" (count (:fns callee)) "fns" (count (:tmpls callee)) "templates" (pr-str (map :ty args)))))
                  ;; (queue 588, the checker: a template argument-dependent lookup found, dropped by its deduction or constraints,
@@ -17503,7 +17617,7 @@
                ;; (cpp-read-tail3: an explicit object member function kept static, its object the first argument)
                (and (:xobj-static f) obj) (fn-call ctx fid (cons obj args))
                (and (:cls f) (not (:static f))) (method-call ctx fid obj args (not (:qualified callee)))
-               :else (fn-call ctx fid args))))
+               :else (after-object obj (fn-call ctx fid args)))))
     (let [p (rv callee)
           ft (let [t (abi/unq (:ty p))] (if (abi/ptr? t) (:to t) t))]
       ;; (queue 526, the checker: a callee whose type the slice left undeduced or dependent -- a class template's
@@ -17990,11 +18104,22 @@
                                    (catch arbace.lang.ExceptionInfo e
                                      (if (and (checking?) (re-find #"^codegen: call to a deleted function" (str (.getMessage e)))) (throw e) nil))))
                             (when (checking?) (try (three-way a b) (catch arbace.lang.ExceptionInfo _ nil)))))]
+    ;; (cpp-requires-1224, the code generator: operands of no class have a built-in x @ y, which goes before a rewritten candidate of
+    ;; conversions no better, [over.match.best.general]/2.8: `size > cap` of an unnamed enumeration had been `(size <=> cap) > 0`, and
+    ;; `f1 < f2` of an enumeration the user's operator<=>'s; a user's alone better for operands of two types, E and int)
+    (if (and (not (checking?)) (nil? (class-id (:ty x))) (nil? (class-id (:ty y))))
+      (when (not= (abi/unq (abi/non-ref (:ty x))) (abi/unq (abi/non-ref (:ty y))))
+        (let [user (fn [a b] (when-let [c (operator-call ctx "<=>" [a b])]
+                               (when (and (= :call (:op c)) (let [ps (:ps (:ty (fnd (:fn c))))]
+                                                              (every? (fn [[e p]] (= (abi/unq (abi/non-ref (:ty e))) (abi/unq (abi/non-ref p)))) (map vector [a b] ps))))
+                                 c)))]
+          (if-let [c (user x y)] (operator-call ctx o [c zero])
+                  (when-let [c (user y x)] (operator-call ctx o [zero c])))))
     (let [c (three x y)
           ;; (cpp-diff-1223: the reversed one when better, reversed-better?)
           rc (when (or (nil? c) (may-reverse? args)) (three y x))]
       (cond (and rc (or (nil? c) (and (= :call (:op c) (:op rc)) (reversed-better? (:fn c) (:fn rc) x y)))) (operator-call ctx o [zero rc])
-            c (operator-call ctx o [c zero])))))
+            c (operator-call ctx o [c zero]))))))
 
 ;; cpp-diff-1223 (the code generator): C++20's reversed candidates are of one set with the others ([over.match.oper]/3.4.4, /3.4.2),
 ;; so y == x's operator== is x == y's when it takes the operands by better conversions, and y <=> x's likewise; only a tie goes to
@@ -18295,6 +18420,22 @@
     (when (:deleted f) (fail :overload "call to a deleted function " (:name f)))
     (when (:cls f) (cx-access! ctx (:cls f) (:name f) (:access f) (:cls f) nil))))
 
+(declare deduce-auto)
+
+(defn- new-bound
+  "The analyzed bound `x` of an array new, [expr.new]/8: a class object's by its one conversion function to an integral or unscoped
+  enumeration type that is not explicit (cpp-requires-1224, the code generator: refused before)."
+  [ctx x]
+  (let [e (analyze ctx x)]
+    (when (and (not (checking?)) (map? (:ty e)) (abi/arith? (abi/unq (:ty e))) (not (abi/integral? (abi/unq (:ty e)))))
+      (fail :new-array "size in array new must have integral type")) ; (g++'s; clang++ converts it)
+    (if (or (checking?) (not (abi/class? (abi/unq (or (:ty e) {}))))) e
+        (let [ok? (fn [t] (or (and (abi/integral? t) (not (abi/enum? t))) (and (abi/enum? t) (not (:scoped (abi/enm (:id t)))))))
+              ts (distinct (for [fid (conv-fns (class-id (:ty e))) :let [f (fnd fid) t (abi/unq (abi/non-ref (:ret (:ty f))))]
+                                 :when (and (not (:explicit f)) (ok? t))] t))]
+          (when-not (= 1 (count ts)) (fail :new-array "an array new's bound of a class with " (count ts) " conversions to an integral type"))
+          (user-conv ctx e (first ts) false)))))
+
 (defn- new-expr [ctx n]
   ;; (cpp-sema-inst (5), the checker: [dcl.type.class.deduct]/2, a placeholder for a deduced class type in a new-type-id is its
   ;; type-specifier alone, [expr.new]/2 deducing the allocated type from the new-initializer: a class template's name with a
@@ -18306,6 +18447,14 @@
                (not-any? #(#{:type :var :fn :field} (:e %)) (try (lookup (:scope ctx) nm) (catch arbace.lang.ExceptionInfo _ nil))))
       (fail :type (if (:sizeOmitted n) "creating array of template placeholder type '" "invalid use of placeholder type '") nm "' in a new-expression")))
   (let [t (resolve-type (:scope ctx) (get-in n [:type :qualType]))
+        ;; (cpp-requires-1224, the code generator: [expr.new]/2, `new auto(x)` allocates the type a variable's auto deduces from x;
+        ;; one expression, or a braced list of one)
+        t (if (and (not (checking?)) (has-auto? (:to t)) (not (:isArray n)))
+            (let [k (when (:initStyle n) (first (kids n)))
+                  xs (if (#{"ParenListExpr" "InitListExpr"} (:kind k)) (analyze-args ctx (kids k)) (analyze-args ctx (when k [k])))]
+              (when-not (= 1 (count xs)) (fail :new-auto "a new-expression's placeholder deduced from " (count xs) " expressions"))
+              (assoc t :to (deduce-auto (:to t) (first xs))))
+            t)
         et (:to t)
         _ (late-refusal! et)
         ks (kids n)
@@ -18402,7 +18551,17 @@
                (= "PackExpansionExpr" (:kind initn)) (let [as (vec (analyze-args ctx [initn]))] (made (when (seq as) as) (if (seq as) :direct :value)))
                :else (made [(analyze ctx initn)] :direct))
         init (if (and (= :ctor (:i init)) (empty? (:args init)) (nil? initn)) init init)]
-    (when (and nexpr initn (not= "InitListExpr" (:kind initn))) nil)
+    ;; (cpp-requires-1224, the code generator: no more elements than a constant bound holds, [dcl.init.aggr]/9: `new int[2]{1, 2, 3}`)
+    (when (and nexpr initn (not (checking?)) (#{"InitListExpr" "ParenListExpr"} (:kind initn)) (seq (kids initn))
+               (not (and (= 1 (count (kids initn))) (= "StringLiteral" (:kind (first (kids initn))))))
+               (not-any? #(#{"PackExpansionExpr" "DesignatedInitExpr"} (:kind %)) (kids initn)))
+      (let [v (ce-try (rv (new-bound ctx nexpr)))]
+        (when (and (map? v) (= :int (:op v)) (integer? (:v v)) (< -1 (long (:v v)) (count (kids initn)))
+                   ;; (an element that is an array or an aggregate takes the items its elided braces enclose, [dcl.init.aggr]/14-16; none
+                   ;; elided in parentheses)
+                   (or (= "ParenListExpr" (:kind initn)) (abi/scalar? (abi/unq et))
+                       (< (long (:v v)) (long (list-bound et (:items (analyze ctx initn)))))))
+          (fail :init "too many initializers for an array new of " (:v v) " elements"))))
     (when (and nexpr (checking?)) (cx-new-size! ctx n nexpr et))
     ;; (cpp-sweep, the checker: [expr.new]/8, the expression of a noptr-new-declarator of integral or unscoped enumeration
     ;; type, or a class converted to one: a floating one, a template's specialization's among them (the parser's check judges
@@ -18472,7 +18631,7 @@
      :cookie (boolean (and nexpr (not placement) (let [bt (loop [x (abi/unq et)] (if (abi/arr? x) (recur (abi/unq (:of x))) x)) c (class-id bt)]
                                    (or (and c (not (trivial-dtor? c)))
                                        (:size (delete-dealloc et true (boolean (:isGlobal n))))))))
-     :ty t :et et :n (when nexpr (convert-scalar (rv (analyze ctx nexpr)) abi/ulong* false))
+     :ty t :et et :n (when nexpr (convert-scalar (rv (new-bound ctx nexpr)) abi/ulong* false))
      :init (if nexpr
              (cond (nil? initn) (init-for et nil ctx :default)
                    ;; (cpp-diff-5-1224, the code generator: an array of characters from a string literal, `new char[8]("abc")` or in
@@ -19278,6 +19437,43 @@
     (and (or (= (arr-unq te) (arr-unq to)) (and ce co (not= ce co) (abi/derived-from? ce co)))
          (or (:c (arr-cv to)) (not (:c (arr-cv te)))) (or (:v (arr-cv to)) (not (:v (arr-cv te)))))))
 
+(defn- no-mptr!
+  "Refuses a pointer to the member `f`, a reference or a bit-field, [dcl.mptr]/4, [class.bit]/3."
+  [f]
+  (when (abi/ref? (:ty f)) (fail :mptr-ref "cannot create pointer to reference member '" (:name f) "'"))
+  (when (:bits f) (fail :mptr-bits "invalid pointer to bit-field '" (:name f) "'")))
+
+(defn- cond-pointer
+  "cpp-requires-1224, the code generator: the pointer type `?:` converts both operands to, [expr.cond]/6 with [over.built]/27: the operand `k`
+  of the class `cid`, by a conversion function to a pointer that `k`'s qualifiers allow, and the null pointer constant or the pointer `o`
+  of type `ot`; nil when there is none. The built-in candidates are the types the functions give, `ot` merged in; each converts `k` by its
+  best function ([over.match.conv]: the object's qualification first, then the exact type), and two reached by different functions are ambiguous."
+  [k o ot cid]
+  (let [null? (null-constant? (rv o))
+        same (fn [a b] (= (update a :to dissoc :c :v) (update b :to dissoc :c :v)))
+        qual? (fn [a b] (and (same a b) (or (:c (:to b)) (not (:c (:to a)))) (or (:v (:to b)) (not (:v (:to a)))))) ; a's converts to b's
+        fs (for [fid (distinct (conv-fns cid)) :let [f (fnd fid) rt (abi/unq (abi/non-ref (:ret (:ty f)))) cq (boolean (or (:cq f) (:cq (:ty f))))]
+                 :when (and (not (:explicit f)) (or (abi/ptr? rt) (abi/mptr? rt)) (or (not (:c (:ty k))) cq))]
+             {:fid fid :rt rt :cq cq})
+        merged (fn [rt] (cond null? rt
+                              (not (abi/ptr? ot)) nil
+                              :else (let [q (cond-> {} (or (:c (:to rt)) (:c (:to ot))) (assoc :c true) (or (:v (:to rt)) (:v (:to ot))) (assoc :v true))]
+                                      (cond (same rt ot) (assoc rt :to (merge (:to rt) q))
+                                            (or (abi/void? (abi/unq (:to rt))) (abi/void? (abi/unq (:to ot)))) (assoc rt :to (merge (abi/unq abi/void) q))
+                                            :else nil))))
+        to? (fn [f r] (or (qual? (:rt f) r) (and (not null?) (abi/void? (abi/unq (:to r))))))
+        best (fn [r] (let [cs (filter #(to? % r) fs)
+                           cs (if (and (not (:c (:ty k))) (some (complement :cq) cs)) (remove :cq cs) cs)
+                           xs (filter #(= (:rt %) r) cs)]
+                       (set (map :fid (if (seq xs) xs cs)))))
+        rs (distinct (keep #(merged (:rt %)) fs))
+        picks (map best rs)]
+    (when (seq rs)
+      (when (not= 1 (count (reduce into #{} picks)))
+        (fail :conversion "operands to '?:', a pointer and a class of several conversions to pointers"))
+      ;; (one function: the type it gives exactly, the least converted)
+      (let [f (first (filter #(= (:fid %) (first (first picks))) fs))] (merged (:rt f))))))
+
 (defn- cond-node
   "The conditional operator's node of the analyzed condition `c` (contextually bool) and operands `a`, `b` ([expr.cond])."
   [ctx c a b]
@@ -19337,13 +19533,19 @@
           ;; of [over.built]/27: a null pointer constant or a pointer beside a class whose non-explicit conversion function
           ;; yields a pointer, both converted to it (conversion/op8.C's `0 ? 0 : a`, A's `explicit A(int)` and `operator void*`);
           ;; with no such candidate GCC's "operands to '?:' have different types")
-          pc (when (and (checking?) (not (conv-for (class-id kt) ot false (:c (:ty k)))) (not (ics o kt)))
-               (or (when (or (null-constant? (rv o)) (abi/ptr? ot))
-                     (some #(let [f (fnd %) rt (abi/unq (abi/non-ref (:ret (:ty f))))]
-                              (when (and (not (:explicit f)) (abi/ptr? rt) (or (not (:c (:ty k))) (:cq f) (:cq (:ty f)))
-                                         (or (null-constant? (rv o)) (= rt ot)))
-                                rt))
-                           (distinct (conv-fns (class-id kt)))))
+          ;; (cpp-requires-1224, the code generator's too: `b ? t : 0` of t's `operator int *()` had been refused; two such functions
+          ;; ambiguous beside a null pointer constant)
+          _ (when (and (not (checking?)) (abi/ptr? ot) (cx-conv-ambiguous? (class-id kt) ot false (:c (:ty k)) nil)) ; ([expr.cond]/4)
+              (fail :conversion "an ambiguous conversion of an operand of '?:' to the other's type"))
+          pc (when (and (not (conv-for (class-id kt) ot false (:c (:ty k)))) (not (ics o kt)))
+               (or (if (checking?)
+                     (when (or (null-constant? (rv o)) (abi/ptr? ot))
+                       (some #(let [f (fnd %) rt (abi/unq (abi/non-ref (:ret (:ty f))))]
+                                (when (and (not (:explicit f)) (abi/ptr? rt) (or (not (:c (:ty k))) (:cq f) (:cq (:ty f)))
+                                           (or (null-constant? (rv o)) (= rt ot)))
+                                  rt))
+                             (distinct (conv-fns (class-id kt)))))
+                     (cond-pointer k o ot (class-id kt)))
                    (fail :conversion "cannot convert " (cx-tyname (:ty (rv o))) " to '" (:name (abi/cls (class-id kt))) "' implicitly (operands to '?:' have different types)")))
           ;; (queue 602, the checker: both sequences formed -- the class's conversion function to the other's type and a
           ;; converting constructor from it -- ill-formed, [expr.cond]/4.3: expr/cond10.C's C(const char*) with operator
@@ -19899,6 +20101,151 @@
                (reset! *at* n)))
            (throw x)))))
 
+(declare ctor-inits init-for assign-node operator-call)
+
+(declare fn-nothrow?)
+
+(declare dtor-nx?)
+
+(defn- temp-types
+  "cpp-requires-1224, the code generator: the types of the temporaries the analyzed expression or initialization `x` makes and destroys,
+  [class.temporary]/4, its own value among them; with `params?` the by-value parameters of the functions it calls too."
+  [x params?]
+  (let [acc (atom [])
+        add! (fn [t] (when (map? t) (swap! acc conj t)))
+        pr! (fn [e] (when (and (map? e) (= :pr (:cat e)) (map? (:ty e)) (abi/class? (abi/unq (:ty e)))) (add! (:ty e))))
+        walk (fn walk [x] (cond (map? x) (when-not (:kind x)
+                                           (when (or (#{:temp :temp-obj} (:op x)) (= :bind-temp (:i x))) (add! (:ty x)))
+                                           (when (= :comma (:op x)) (pr! (:l x)))
+                                           (when (= :cast (:op x)) (pr! (:e x)))
+                                           (when (and params? (not (:bare x)) (integer? (:fn x))) (doseq [p (:ps (:ty (fnd (:fn x)))) :when (and (map? p) (not (abi/ref? p)))] (add! p)))
+                                           (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
+                                (sequential? x) (doseq [y x] (walk y))
+                                :else nil))]
+    (pr! x)
+    (walk x)
+    (distinct @acc)))
+
+(defn nothrow-tree?
+  "Whether the analyzed expression or initialization `x` throws nothing: every function it calls non-throwing (fn-nothrow?), no call
+  through a type that may throw, no allocation by the implicitly declared operator new."
+  [x]
+  (let [fns (atom #{})
+        ;; (cpp-rt-own4, the code generator: a call through a pointer to member function of a type not
+        ;; non-throwing may throw, [except.spec]/6, since C++17 when noexcept is the type's (its :nx):
+        ;; <type_traits>' __call_is_nt for `long (Z::*)() const`, __is_nothrow_invocable had been true)
+        thr (atom false)
+        quiet! (fn [t] (let [t (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))
+                             d (when (abi/class? t) (:dtor (abi/cls (:id t))))]
+                         (when (and d (not (dtor-nx? (fnd d)))) (reset! thr true))))
+        walk (fn walk [x] (cond (map? x) (when-not (:kind x)
+                                            (when (integer? (:fn x)) (swap! fns conj (:fn x)))
+                                            ;; (cpp-requires-1224, the code generator: [except.spec]/6 with [expr.throw], [expr.dynamic.cast]/9,
+                                            ;; [expr.typeid]/3 (`typeid(*p)` of a polymorphic class) and [expr.delete]/6, the object's destructor)
+                                            (when-not (checking?)
+                                              (case (:op x)
+                                                (:throw :rethrow) (reset! thr true)
+                                                :dyncast (when (:ref x) (reset! thr true))
+                                                :typeid (when (:of-deref x) (reset! thr true))
+                                                :delete (let [t (abi/unq (:ty (:e x)))] (when (abi/ptr? t) (quiet! (:to t))))
+                                                nil))
+                                            ;; (review N2a, the code generator: a new-expression's allocation by the implicitly declared
+                                            ;; operator new, a symbol and no function of the unit's, may throw, [basic.stc.dynamic.general]/2;
+                                            ;; the nothrow form not: `noexcept(h(new int))` had been true)
+                                            (when (and (= :new (:op x)) (not (checking?)) (map? (:alloc x)) (nil? (:fn (:alloc x)))
+                                                       (not (str/includes? (str (:sym (:alloc x))) "nothrow_t")))
+                                              (reset! thr true))
+                                            ;; (review N2a, cpp-noexcept-type-1224, the code generator: a call through a pointer or
+                                            ;; a reference to function is potentially-throwing unless the function type it reaches is
+                                            ;; noexcept, [except.spec]/6 with [dcl.fct]/1, its :nx: `noexcept(gp())` of `void (*gp)()`
+                                            ;; false, of `void (*fp)() noexcept` true, in a lambda-declarator's operand alike)
+                                            (when (and (= :icall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
+                                              (reset! thr true))
+                                            (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
+                                              (reset! thr true))
+                                            (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
+                                (sequential? x) (doseq [y x] (walk y))
+                                :else nil))]
+    (walk x)
+    ;; (cpp-requires-1224, the code generator: and the destructors of the temporaries it makes, [except.spec]/6 with
+    ;; [class.temporary]/4, a by-value argument's and the discarded prvalue's own: `noexcept(TD())`)
+    (when (and (not (checking?)) (map? x)) (run! quiet! (temp-types x true)))
+    ;; (review N2a: an implicitly declared allocation function, operator new(size_t), is potentially-throwing,
+    ;; [basic.stc.dynamic.general]/2 with [except.spec]/6: `noexcept(h(new int))` had been true)
+    (boolean (and (not @thr) (every? #(fn-nothrow? (fnd %)) @fns)))))
+
+(def ^:dynamic *deriving-nx* #{}) ; the functions whose exception specification is being derived
+
+(defn- derived-nothrow?
+  "cpp-requires-1224, the code generator: [except.spec]/7-11, the exception specification of the implicitly declared or first-declaration
+  defaulted function `f`: non-throwing when what its implicit definition calls for the class's bases and members is, their default member
+  initializers too. Before, every one had counted as noexcept: a struct holding a T with a throwing move was nothrow move
+  constructible, and std::vector moved it where g++'s copies."
+  [f]
+  (let [cid (:cls f) c (abi/cls cid) t {:k :class :id cid} ps (:ps (:ty f)) p0 (first ps)
+        ctx {:scope (:scope c) :cls cid :this-type (abi/ptr t) :statics (atom [])}
+        of (fn [m] (loop [m m] (if (abi/arr? (abi/unq m)) (recur (:of (abi/unq m))) m)))
+        subs (when-not (:union c)
+               (concat (map (fn [b] {:k :class :id (:cls b)}) (:bases c)) (keep (fn [fl] (when-not (:static fl) (of (:ty fl)))) (:fields c))))
+        subs (filter #(abi/class? (abi/unq %)) subs)
+        arg (fn [m] (let [q (abi/non-ref p0)] {:op :declval :ty (if (:c q) (assoc m :c true) m) :cat (if (= :rref (:k p0)) :xv :lv)}))
+        own (fn [m] {:op :declval :ty (assoc m :c true) :cat :lv})
+        quiet? (fn [g] (binding [*cutoff* Long/MAX_VALUE *unevaluated* true *in-requirement* false] (nothrow-tree? (g))))
+        cmp? (fn [o m] (quiet? #(operator-call ctx o [(own m) (own m)])))
+        ;; (a subobject's constructor alone, not its default arguments, though [except.spec]/7.2 has them: g++'s and clang++'s; a default
+        ;; member initializer whole)
+        bare (fn bare [x] (cond (and (map? x) (= :ctor (:i x))) (assoc (dissoc x :args) :bare true)
+                                (and (map? x) (:field x) (:init (nth (:fields c) (:field x)))) x
+                                (map? x) (into {} (for [[k v] x] [k (if (#{:scope :node :def-scope :parent :names :usings :ty :at} k) v (bare v))]))
+                                (sequential? x) (mapv bare x)
+                                :else x))]
+    (cond
+      (:union c) true
+      (:inh-from f) (and (fn-nothrow? (fnd (:inh-from f)))
+                         (quiet? #(ctor-inits ctx (assoc f :inits [] :pre-inits {(:inh-base f) {:i :none}}))))
+      (and (= :ctor (:kind f)) (or (empty? ps) (not= cid (:id (abi/unq (abi/non-ref p0))))))
+      (quiet? #(bare (ctor-inits ctx (assoc f :inits []))))
+      (= :ctor (:kind f)) (every? (fn [m] (quiet? #(bare (init-for (abi/unq m) (arg m) ctx :direct)))) subs)
+      (= "operator=" (:name f)) (every? (fn [m] (quiet? #(assign-node ctx {:op :declval :ty m :cat :lv} (arg m)))) subs)
+      (= "operator==" (:name f)) (every? #(cmp? "==" %) subs)
+      (= "operator<=>" (:name f)) (every? (fn [m] (let [r (try [(cmp? "<=>" m)] (catch arbace.lang.ExceptionInfo _ nil))]
+                                                    (if r (first r) (and (cmp? "==" m) (cmp? "<" m)))))
+                                          subs)
+      (= "operator!=" (:name f)) (cmp? "==" t)
+      (#{"operator<" "operator>" "operator<=" "operator>="} (:name f)) (cmp? "<=>" t)
+      :else true)))
+
+(defn dtor-nx?
+  "Whether the destructor `f` is non-throwing: its own noexcept-specifier, else, since C++11, written or not, by its subobjects'
+  destructors ([except.spec]/8 with [class.dtor])."
+  [f]
+  (let [c (abi/cls (:cls f)) own? (or (:implicit f) (:defaulted f))]
+    (cond (:noexcept f) true
+          (or (:noexcept-false f) (:nx-spec f)) false
+          (and (< (long *cxx-year*) 11) (not own?)) false
+          (*deriving-nx* (:id f)) true
+          :else (binding [*deriving-nx* (conj *deriving-nx* (:id f))]
+                  (every? (fn [cid] (let [d (:dtor (abi/cls cid))] (or (nil? d) (dtor-nx? (fnd d)))))
+                          (concat (map :cls (:bases c))
+                                  (keep (fn [fl] (when-not (:static fl)
+                                                   (let [t (loop [t (abi/unq (:ty fl))] (if (abi/arr? t) (recur (abi/unq (:of t))) t))] (when (abi/class? t) (:id t)))))
+                                        (when-not (:union c) (:fields c)))))))))
+
+(defn fn-nothrow?
+  "Whether the function `f` is declared non-throwing, or is so implicitly ([except.spec]/7-11)."
+  [f]
+  (let [own? (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f))))]
+    (cond (or (:noexcept f) (:lambda-nx f)) true
+          (or (checking?) (nil? (:cls f))) (boolean own?)
+          (= :dtor (:kind f)) (dtor-nx? f)
+          (or (not own?) (:noexcept-false f) (:nx-spec f) (:ool-defaulted f) (:out-of-line-default f)) false
+          (and (:lambda (abi/cls (:cls f))) (not= :ctor (:kind f)) (not= "operator=" (:name f))) true
+          (contains? f :nx-derived) (:nx-derived f)
+          (*deriving-nx* (:id f)) true
+          :else (let [v (binding [*deriving-nx* (conj *deriving-nx* (:id f))] (derived-nothrow? f))]
+                  (when (and (fnd (:id f)) (empty? *deriving-nx*) (:finished (abi/cls (:cls f)))) (upd-fn! (:id f) assoc :nx-derived v))
+                  v))))
+
 (defn- analyze-node
   [ctx n]
   (tick!)
@@ -20165,6 +20512,10 @@
                                             ;; meaning of `-> T` that GCC goes on with after its error: concepts/pr71385.C's `{x + x} -> T`
                                             ;; satisfied by int, cpp2a/concepts-requires5.C's `{t} -> U&` not by a private base,
                                             ;; static_assert(ConvertibleTo<D, B>) failing; a conversion not judged surely a doubt)
+                                            ;; (cpp-requires-1224, the code generator: [expr.prim.req.compound]/1.2, the noexcept: had been taken for true)
+                                            (and (:_noexcept r) (not (checking?)) (not (nothrow-tree? x))) false
+                                            ;; (and its temporaries are destroyed: their destructors accessible to who asks, [class.dtor]/15)
+                                            (and (not (checking?)) (map? x) (do (binding [*in-requirement* true *asker* c] (doseq [t (temp-types x false)] (cx-dtor-access! c t true))) false)) false
                                             (:_ret_bad r)
                                             (if-not (checking?)
                                               true
@@ -20188,7 +20539,7 @@
                                               (when @d (doubt!))
                                               ;; (cpp-sema-const: the noexcept part unjudged, a doubt, unless the type-constraint is
                                               ;; surely false, which makes the requirement false whatever it: concepts/diagnostic7.C)
-                                              (when (and (:_noexcept r) (not (and (false? ok) (not @d)))) (doubt!))
+                                              (when (and (checking?) (:_noexcept r) (not (and (false? ok) (not @d)))) (doubt!))
                                               ;; (cpp-tpl2: a return-type-requirement surely not satisfied, GCC's "placeholder
                                               ;; constraints not satisfied" at it at -fconcepts-diagnostics-depth=2 or more)
                                               (when-let [xs (when (and (checking?) (false? ok) (not @d) (>= (long *concepts-diag-depth*) 2)) *cx-constraint-explain*)]
@@ -20202,6 +20553,7 @@
                                             ;; function the user declared without any exception specification -- false;
                                             ;; cpp2a/concepts-noexcept1.C's `{ f1(t) } noexcept;` of `void f1(int);`)
                                             (and (checking?) (:_noexcept r) (nil? (:_ret r)) (cx-sure-throwing? x)) false
+                                            (and (:_noexcept r) (nil? (:_ret r)) (not (checking?))) true
                                             (or (:_ret r) (:_noexcept r)) (do (doubt!) true)
                                             ;; (cpp-tpl2, the checker: a non-static member function named by a class member access
                                             ;; and not called, [expr.ref]/6.3.2 ("can be used only as the left-hand operand of a
@@ -20226,35 +20578,8 @@
                                                 (:inner n))) 1 0) :ty abi/bool* :cat :pr}))
     ;; noexcept(e) ([expr.unary.noexcept]): e unevaluated, true when no function it calls may throw (an implicit or
     ;; defaulted special member counted as not throwing; G4)
-    "CXXNoexceptExpr" (let [x (binding [*unevaluated* true *cx-uneval-operand* true] (analyze ctx (first (kids n))))
-                            fns (atom #{})
-                            ;; (cpp-rt-own4, the code generator: a call through a pointer to member function of a type not
-                            ;; non-throwing may throw, [except.spec]/6, since C++17 when noexcept is the type's (its :nx):
-                            ;; <type_traits>' __call_is_nt for `long (Z::*)() const`, __is_nothrow_invocable had been true)
-                            thr (atom false)
-                            walk (fn walk [x] (cond (map? x) (when-not (:kind x)
-                                                                (when (integer? (:fn x)) (swap! fns conj (:fn x)))
-                                                                ;; (review N2a, the code generator: a new-expression's allocation by the implicitly declared
-                                                                ;; operator new, a symbol and no function of the unit's, may throw, [basic.stc.dynamic.general]/2;
-                                                                ;; the nothrow form not: `noexcept(h(new int))` had been true)
-                                                                (when (and (= :new (:op x)) (not (checking?)) (map? (:alloc x)) (nil? (:fn (:alloc x)))
-                                                                           (not (str/includes? (str (:sym (:alloc x))) "nothrow_t")))
-                                                                  (reset! thr true))
-                                                                ;; (review N2a, cpp-noexcept-type-1224, the code generator: a call through a pointer or
-                                                                ;; a reference to function is potentially-throwing unless the function type it reaches is
-                                                                ;; noexcept, [except.spec]/6 with [dcl.fct]/1, its :nx: `noexcept(gp())` of `void (*gp)()`
-                                                                ;; false, of `void (*fp)() noexcept` true, in a lambda-declarator's operand alike)
-                                                                (when (and (= :icall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
-                                                                  (reset! thr true))
-                                                                (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
-                                                                  (reset! thr true))
-                                                                (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
-                                                    (sequential? x) (doseq [y x] (walk y))
-                                                    :else nil))]
-                        (walk x)
-                        ;; (review N2a: an implicitly declared allocation function, operator new(size_t), is potentially-throwing,
-                        ;; [basic.stc.dynamic.general]/2 with [except.spec]/6: `noexcept(h(new int))` had been true)
-                        {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:lambda-nx f) (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f)))))) @fns)) 1 0) :ty abi/bool* :cat :pr})
+    "CXXNoexceptExpr" (let [x (binding [*unevaluated* true *cx-uneval-operand* true] (analyze ctx (first (kids n))))]
+                        {:op :int :v (if (nothrow-tree? x) 1 0) :ty abi/bool* :cat :pr})
     "CXXNullPtrLiteralExpr" {:op :null :ty abi/nullptr-t :cat :pr}
     ;; (cpp-sema-rest3, the checker: GCC's extensions typed for its rules, their values the code generator's refusal as before: `&&label`
     ;; a void* prvalue (the GCC manual's "Labels as Values"), an imaginary constant `2i` a _Complex double prvalue ("Complex Numbers");
@@ -20303,6 +20628,8 @@
                         ;; create pointer to reference member 'A<0>::i'", template/ptrmem17.C)
                         (when (and (checking?) (abi/ref? (:ty f)))
                           (fail :mptr-ref "cannot create pointer to reference member '" (:name f) "'"))
+                        ;; (cpp-requires-1224, the code generator: nor to a bit-field, [class.bit]/3: `requires { &T::b; }` had been true of both)
+                        (when-not (checking?) (no-mptr! f))
                         ;; (cpp-diff-5-1224, the code generator: [expr.unary.op]/4, the class whose direct member it is, `&L::d` of an
                         ;; inherited d a K's: `R C::*` had matched with C = L)
                         (cond-> {:op :mptr-data :off (+ (long (if (checking?) (second (abi/base-path qc (:cls e))) 0)) (abi/field-offset (:cls e) (:i e)))
@@ -20313,7 +20640,7 @@
                           (checking?) (assoc :cx-cls (:cls e) :cx-i (:i e))))
                ;; (cpp-diff-5-1224, the code generator: a member of an anonymous union, a member of the class around it, [class.union.anon]/1)
                :indirect (when-not (checking?)
-                           (let [ch (:chain e) [k i] (peek (vec ch))]
+                           (let [ch (:chain e) [k i] (peek (vec ch)) _ (no-mptr! (nth (:fields (abi/cls k)) i))]
                              {:op :mptr-data :off (reduce + (map (fn [[c i]] (long (abi/field-offset c i))) ch))
                               :ty {:k :mptr :cls (ffirst ch) :to (:ty (nth (:fields (abi/cls k)) i))} :cat :pr}))
                :fn (let [fs (mapv :id (filter #(= :fn (:e %)) es))
@@ -20381,7 +20708,8 @@
                                            ;; &print_string)` of print_string's two overloads; the first stands alone)
                                            ;; (queue 514, the checker: the address of a name that is one function and no template
                                            ;; is typed by it exactly, :one, so a deduction from it may fail surely)
-                                           (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+                                           ;; (cpp-requires-1224, the code generator: the object expression evaluated, `&gr().g<3>`)
+                                           (cond->> (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
                                              (and (empty? (:tmpls e)) (< 1 (count (distinct (:fns e))))) (assoc :set e)
                                              ;; (cpp-diff-6-1224, the code generator: a set with function templates, `&s` for an int (*)(int))
                                              (and (not (checking?)) (seq (:tmpls e)) (not (:obj e))) (assoc :set e)
@@ -20390,7 +20718,8 @@
                                              ;; (cpp-sema-misc, the checker: the address of templates alone, `&g`, its set kept for the
                                              ;; target type's deduction, [over.over]/2: convert-scalar's)
                                              (and (checking?) (nil? f) (seq (:tmpls e)) (nil? (:targs-text e)) (not (:obj e))) (assoc :set e)
-                                             (and (checking?) (empty? (:tmpls e)) (= 1 (count (distinct (:fns e))))) (assoc :one true)))
+                                             (and (checking?) (empty? (:tmpls e)) (= 1 (count (distinct (:fns e))))) (assoc :one true))
+                                             (and f (:obj e) (:static (fnd f)) (not (< 1 (count (distinct (:fns e)))))) (after-object (:obj e))))
                       ;; (queue 602, the checker: [expr.unary.op]/3, the operand an lvalue: an xvalue none, GCC's "taking address
                       ;; of rvalue", cpp0x/rv-lvalue-req.C's &declval<int>())
                       (and (judging?) (= :xv (:cat e))) (fail :addr "& of an rvalue (an xvalue)")
@@ -21372,7 +21701,8 @@
                   :else (:ty x))
           ;; (cpp-diff-1223, the code generator: [expr.sizeof]/1, in a requirement, a decltype or a trait)
           _ (when (and *in-requirement* (not (checking?)) (map? t))
-              (when (and (map? x) (cx-bitfield-lv? x)) (fail :sizeof-operand "invalid application of " (:name n) " to a bit-field")))
+              (when (and (map? x) (cx-bitfield-lv? x)) (fail :sizeof-operand "invalid application of " (:name n) " to a bit-field"))
+              (when (map? x) (doseq [t (temp-types x false)] (cx-dtor-access! ctx t true))))
           t (sized (abi/non-ref t) (if (= "sizeof" (:name n)) "sizeof" "alignof"))
           _ (late-refusal! t)
           ;; (cpp-sema-inst: such a specialization named now makes an incomplete instance marked :cx-sure-incomplete, incomplete-
@@ -21530,7 +21860,16 @@
               _ (when (and (checking?) (cx-vm? (:ty e))) (cx-vm-typeid! n))
               cid (class-id (:ty e))]
           (if (and cid (lv? e) (abi/dynamic? cid))
-            {:op :typeid :e e :ty ti :cat :lv}
+            ;; (:of-deref, cpp-requires-1224: written `*p` or `p[i]`, null p's std::bad_typeid, [expr.typeid]/3: noexcept(e) asks)
+            (cond-> {:op :typeid :e e :ty ti :cat :lv}
+              (and (not (checking?))
+                   (let [bare (fn [k] (loop [k k] (cond (= "ParenExpr" (:kind k)) (recur (first (kids k)))
+                                                          (and (= "BinaryOperator" (:kind k)) (= "," (:opcode k))) (recur (second (kids k)))
+                                                          :else k)))
+                         k (bare (first (kids n)))]
+                     (or (= "ArraySubscriptExpr" (:kind k))
+                         (and (= "UnaryOperator" (:kind k)) (= "*" (:opcode k)) (not= "&" (:opcode (bare (first (kids k)))))))))
+              (assoc :of-deref true))
             {:op :comma :l (if (and cid (= :pr (:cat e))) {:op :cast :ck :void :e e :ty abi/void :cat :pr} {:op :cast :ck :void :e e :ty abi/void :cat :pr})
              :r {:op :typeid :t (abi/unq (:ty e)) :ty ti :cat :lv} :ty ti :cat :lv}))))
     "CXXDynamicCastExpr"
@@ -23165,6 +23504,13 @@
       ;; for (T x : a) as { T* b = a; T* e = a + N; for (; b != e; ++b) { T x = *b; body } }
       (let [et (:of at)
             pt (abi/ptr et)
+            ;; (cpp-requires-1224, the code generator: [stmt.ranged]/1, `auto &&__range = init;` bound once, as a class's: `for (int x : f())`
+            ;; of an `int (&f())[2]` had called f twice, for the begin and for the end)
+            rid (when-not (or (checking?) (idle-expr? range-e)) (next-id))
+            rt (when rid (if (= :lv (:cat range-e)) (abi/lref at) (abi/rref at)))
+            _ (when rid (swap! *vars* assoc rid {:id rid :name "__range" :ty rt :storage :local :fn (:fn-id ctx)}))
+            rdecl (when rid {:s :decl :var rid :init (init-for rt range-e c :copy)})
+            range-e (if rid (var-node rid) range-e)
             bid (next-id) eid (next-id)
             _ (swap! *vars* assoc bid {:id bid :name "__begin" :ty pt :storage :local :fn (:fn-id ctx)} eid {:id eid :name "__end" :ty pt :storage :local :fn (:fn-id ctx)})
             bvar {:op :var :id bid :ty pt :cat :lv}
@@ -23180,7 +23526,7 @@
                           linit (init-for lt de ic :copy)]
                       (enter! (:scope ic) (:name loopd) {:e :var :id lid})
                       [{:s :decl :var lid :init linit}]))]
-        {:s :block :items [{:s :decl :var bid :init {:i :expr :e (rv range-e)}}
+        {:s :block :items [(or rdecl {:s :null}) {:s :decl :var bid :init {:i :expr :e (rv range-e)}}
                            {:s :decl :var eid :init {:i :expr :e {:op :ptradd :o "+" :p (rv range-e) :n {:op :int :v (:n at) :ty abi/long* :cat :pr} :ty pt :cat :pr}}}
                            {:s :for :cond {:op :cmp :o "!=" :l (rv bvar) :r (rv evar) :ct pt :ty abi/bool* :cat :pr}
                             :inc {:op :incdec :o "++" :post false :e bvar :ty pt :cat :lv}
@@ -24033,8 +24379,18 @@
                     zero {:op :int :v 0 :ty abi/int* :cat :pr}
                     as-rt (fn [x] (if (= (class-id (:ty x)) (class-id rt)) x {:op :temp-obj :init (init-for rt [x] ctx :copy) :ty rt :cat :pr}))
                     e (reduce (fn [acc x] {:op :cond :c (to-bool (bin "!=" x zero)) :then (as-rt x) :else acc :ty rt :cat :pr})
-                              {:op :ord :v 0 :ty rt :cat :pr} (reverse cs))]
-                (upd-fn! fid #(-> % (assoc-in [:ty :ret] rt) (assoc :params pids :tbody {:s :return :init {:i :expr :e e}})))))))))
+                              {:op :ord :v 0 :ty rt :cat :pr} (reverse cs))
+                    ;; (cpp-requires-1224, the code generator: [class.spaceship]/3, each x <=> y evaluated once: a user's operator<=> had been
+                    ;; called for the test and again for the result)
+                    once (when (and (not (checking?)) (some #(= :call (:op %)) cs))
+                           (conj (vec (mapcat (fn [x]
+                                                (let [vt (abi/unq (abi/non-ref (:ty x))) vid (next-id) v {:op :var :id vid :ty vt :cat :lv}]
+                                                  (swap! *vars* assoc vid {:id vid :name nil :ty vt :storage :local :fn fid})
+                                                  [{:s :decl :var vid :init (init-for vt x ctx :copy)}
+                                                   {:s :if :cond (to-bool (bin "!=" v zero)) :then {:s :return :init (init-for rt [v] ctx :copy)}}]))
+                                              cs))
+                                 {:s :return :init {:i :expr :e {:op :ord :v 0 :ty rt :cat :pr}}}))]
+                (upd-fn! fid #(-> % (assoc-in [:ty :ret] rt) (assoc :params pids :tbody (if once {:s :block :items once} {:s :return :init {:i :expr :e e}}))))))))))
     (when (seq @explain) (upd-fn! fid assoc :cx-cmp-explain @explain))
     fid))
 
