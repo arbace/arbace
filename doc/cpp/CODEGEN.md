@@ -258,8 +258,11 @@ names are kept, clang's IR the oracle.
     - unnamed bit-fields are INTEGER, where clang ignores them;
     - `union { __float128 a; double p[2]; }` goes in two SSE registers.
 
-    A class of unnamed bit-fields alone agrees with neither once the integer registers run out. It has no row yet: what
-    each compiler passes there is for a foreign pack.
+    A class of unnamed bit-fields alone stays neither compiler's: once the integer registers run out ours differs from both,
+    and it has no row.
+  - A class with a flexible array member (`struct { int n; int d[]; }`, nested too) is MEMORY, as g++ and clang++ have it, and
+    one with `int d[0]` in registers (row `sysvabi-flexible-array`: ours had both in registers). gcc's C differs from g++ here:
+    it passes the flexible one in registers, and so does the Rust printed from C (test/core/kernel/object-flexible.c).
 - **Constant evaluation** (`ExprConstant.cpp` as the model): constexpr functions with parameters, locals, conditions,
   loops and assignments evaluated where clang folds them -- globals' initializers (constant initialization), constexpr
   and const integral locals, enumerators, case labels; called at run time elsewhere. Globals of classes whose implicit

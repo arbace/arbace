@@ -3819,3 +3819,26 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Red on main's full tier and cured:** workdir-lock-test (two work directories of flat-sample and crt-diff without a lock) and ci-exe-relative-test, which passed while its script had ended with 1 for a missing library. Planted checkouts of the tests now say which file they lack (test/gate/planted.bash).
 - The changed verbs of repr-rust, repr-go, repr-haskell, javad, the vendoring scripts and the goroot checks were not run for real: their controls and bash's syntax check at most. The final proofs run them.
 - Read by the main session: the scripts' changes line by line, the inputs' table by its test.
+
+## 2026-12-24 11:14 UTC: C++: what ends a switch's case, and [[noreturn]] seen by the code generator (cpp-dead-case-1224)
+
+- **Taken and refused wrongly:** a constant switch's live part ended only at an item that is itself a break, return, goto or continue, so `case 1: { x = 4; break; } default: er(2);` refused the default's call of a function with GNU's error attribute, which both compilers take. It now ends at a block that ends, an `if` both of whose branches end, a throw, and a direct call of a function that does not return.
+- **`[[noreturn]]` was not seen by the code generator** (the native parser's node of a standard attribute begins at its name); its calls now end their block, as clang's do. A virtual call never does, whichever spelling: the overrider may return, and g++ goes on after it. The first version of the branch had let such a program die; a99929's reading found it, two rows hold it.
+- **The checker stays as it was,** blind to the standard spelling: seeing it would accept a `[[noreturn]]` function as the argument of a template parameter that points to a non-returning function, which g++ refuses. **One of the new rows is wrong by g++:** test/cpp/selftest/noreturn/n02 takes GNU's spelling there, as the checker's rule did before this branch; g++ 15.2 refuses every function in that place, clang++ 23 takes GNU's and refuses the standard one (asked by the main session just before the landing). The rule and the row are to follow g++ in the next C++ branch.
+- Read by a99929 (20 programs of its own beside both compilers, 17 alike at the first reading, the others the virtual call), the last commit by the main session, which also ran the new rows by both compilers: alike, but for GNU's attribute on a virtual function, where clang++'s own program dies.
+- On the branch: the silent rows, the ten g++.dg files that mention noreturn, five samples and the compile check; not run again after the merge.
+
+## 2026-12-24 11:17 UTC: C++: a class with a flexible array member is passed in memory (cpp-abi-flex-1224)
+
+- **Silent:** `struct T { int n; int d[]; }` by value, nested ones too, went in registers, where g++ and clang++ pass it in memory; linked with their objects it gave wrong values one way and a segfault the other. Three lines in arbace/cpp/abi.ae's classifier; `int d[0]` stays in registers, as both have it. Found by a7ac in the reading of cpp-abi-2-1224, older than that branch.
+- The row test/cpp/codegen/sysvabi-flexible-array, crossed with clang++'s object both ways: right with the cure, wrong without. The sixteen sysvabi samples pass on the merged tree, the other fifteen digests unmoved.
+- **C needs nothing:** gcc 15.2's C, unlike g++, passes such a structure in registers. The one road of C that meets gcc's objects is c2r's object shape, and rustc has it as gcc's C does: a fixture of the oracle tier, test/core/kernel/object-flexible, linked with a harness of gcc's and equal.
+- Read by the main session.
+
+## 2026-12-24 11:20 UTC: Java's reader: a loop's pattern variable is in scope after the loop again (java-loop-pattern-1224)
+
+- **Red on main since java-layout-1224:** after `while (!(q instanceof T m)) { }` Java keeps `m` in scope. The reader converted the rest of the block with the scope from before the loop and came out right only because an unknown local was written by its bare name; that branch made the fallback a refusal, so valid Java was refused, the reader's own sample test/repr/java/PrintSyntax.java among it. Found by cr10-compiled-1224's `attach check`, three Java rows of 305. The landing's light checks had not read that sample.
+- **The cure:** the tests' patterns are made first, in their order, and each later test and the rest of the block are converted in the scope they leave. The 23 sample files equal javac's forms again (none did on main), 29 of 29 units match; four such loops print what Java 26 prints, from the forms and from the text printed anew.
+- **Left, refused by name:** such a loop whose test calls a method or reads a field, when its variable is used afterwards; before java-layout-1224 it gave forms with an unbound name. In jdk26u's sources one loop of the kind was found by text (XWindow.java 309, a local), the others are javac's own tests. Its cure is in java-refs-1224.
+- Not run: `bin/repr-java check` and test/repr/java/layout.bash; the final proofs' rows 4.17 and 4.26 hold java-layout-1224's other refusals to the larger corpora.
+- Read by the main session.
