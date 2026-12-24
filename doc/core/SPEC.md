@@ -9002,7 +9002,7 @@ taken**; CR6-P23 is taken as (b), and CR6-P24 to P28 (queue 763, after review 75
   `:next-id`; an ENTRY `[:form J]` (the link unit's J-th form), `[NAME BASE]`, `[NAME BASE [[RNAME RBASE] ...]]` (a shell and
   its regions) or `[NAME BASE [[SNAME SBASE] ...] :slices]`; BASE `{:values V :lines L :path P}`, each left out when 0 or
   none (P a Python code object's path); `:counters [:counters]` when a unit holds a process counter: the unit of that name,
-  one `unit.link` whose `:classes [[NAME C] ...]` give each such unit's least counter, the units' last (CR6-P25). Link refuses
+  one `unit.link` whose `:classes [[NAME [N ...]] ...]` give each such unit's counters, the units' last (CR6-P25, det-order-1224). Link refuses
   a link that names a unit twice, a unit it does not name, and a binding's `:data` other than its shell's that it names.
 - **Canonical** (`canonical`): a unit is split as its text reads (§2). The lowerings give some kinds in memory that their text
   does not (Clojure's `:line`, an `Integer` from the reader, prints and reads as a long; CR6-P1's tag 19 would key them apart).
@@ -9045,12 +9045,15 @@ the five crop dialects above, each `[[1 nil]]`; `wasm-forms`'s line is queue 740
 | `slices-swapped` | two binding units of haskell_sample swapped in the link | the same |
 | `slices-crossing` | a binding's `unit.global-set` given the value of the binding before it | the module not sliced |
 | `value-base` | a region unit's values' base raised by one in the link | "linked, printed, other bytes" |
-| `class-base` | a unit's process counters' base raised by one in the counters' unit | the same |
+| `class-counter` | a unit's first process counter raised by one in the counters' unit | the same |
 | `line-base` | its lines' base raised by one | the same |
 | `link-names-twice` | a Wasm link's entry repeated (queue 763, L4) | "the link names ... twice" |
 | `data-copied` | a Haskell binding's `:data` one entry short (CR6-P27) | "holds other :data than its shell's" |
 | `counters-relowered` | `cr6.msample` lowered twice in one process (H1, M3) | every key the same but the counters' unit's, `"tag__1"` kept |
 | `counters-arbace-test` | arbace.test lowered twice, 300 fns evaluated between (review 806 M2) | every key the same but the counters' unit's |
+| `again-map-order` | `cr6.again` with a fn's closed-over locals in the order of c2j's map (det-order-1224) | several texts of 4 lowerings |
+| `again-gensym-names` | `cr6.again`, core's macros' `iter__N`, `pred__N` taken for the program's names | the same |
+| `again-parameters` | `cr6.again`, the number of a `#()`'s parameter in a quoted form taken for the program's | the same |
 | `data-edit` | haskell_sample's `UnicodeByteArray` made strict (M5) | the shell and the 3 bindings that name it move, no other |
 | `region-inserted` | a `defmethod` inserted first in `cr6.msample` (L1) | the shell moves, one region new, none renamed |
 | `python-constant-inserted` | a constant inserted first in python_sample's module (M7) | the module moves, none renamed |
@@ -9600,6 +9603,20 @@ process's record by CR6-P25 (a)'s design, and holds no definition.
   names twice.
 - (c) As P25 left it: the key of a definition depends on what the process loaded (DHS1 (a) broken).
 - *Recommended and taken: (a)*; (b) if the counters' unit should be the program's too.
+
+**The same source, the same text** (det-order-1224). A namespace lowered again, in the same process or in another, gave another text in more than
+its counters' numbers. Four causes, each with its control (above; and `units managed sample` lowers `cr6.again` three times in one process and three
+times in a second one, the texts held to the first process's by their hash):
+- a fn's closed-over locals were lowered in the order of c2j's map of them, whose hash is that of a local's name and place, a macro's local's name
+  holding gensym's number: `+`'s operands' operations could stand in another order. Now in the order their values were made (`made-in-order`),
+  which c2j's text does not follow: the emitter's judge takes the order of such reads away (§33.3, N9).
+- the counters' recognizer missed the names core's own macros give (`for`'s `iter__N`, `condp`'s `pred__N`, `case`'s ...), before the compiler's number,
+  and a `#()`'s parameters (`p1__N#`) in a constant's text.
+- a unit's counters were kept as their least and each one's distance from it. The distances move too: what a process loads between two forms, or the text of a
+  macro read long before, moves some numbers of a family and not the others (`cr9.forms`). Now the counters' unit holds each unit's counters themselves,
+  `:classes [[NAME [N ...]] ...]` and `:gensyms` so, and the unit's text a counter's place among them, 0 the first: **every `:clojure` unit with two
+  counters has a new key**, no dialect's version moves (the unit's form is the same; a store's old counters' unit is refused by `link`, by name).
+- `arbace.c2j.emit` was loaded between two forms at a process's first lowering, which numbered the later ones on: loaded before the first form now.
 
 **c2j's units as built** (`arbace/kernel/c2ju.ae`, `arbace.kernel.c2ju`; `bin/core-kernel units c2j [sample | all | NS ...]`,
 `bin/lib/core/c2j-units`). c2j's tree (`arbace.c2j.main/run`'s, compiled on stage 0 as `bin/ci c2j-check` compiles ci's:
@@ -26772,7 +26789,7 @@ region is emitted, both among the classes a build of the loaded namespaces compi
 interfaces, a call of whose methods c2j guards: SA142); both codes, with every class they make, are brought to one normal form and
 compared. The normal form is what the code does in order: each step with an effect (a call, a var's or a mutable field's read, a cast, a throw, a branch, a loop, a new
 object), its operands terms over the steps before it. A fn's or reify's class is read where the object is made; a deftype's member
-by member. It takes away eight things and nothing else:
+by member. It takes away nine things and nothing else:
 
 - **N1 names**: of locals, temporaries, captured fields, and a captured field's place in the constructor: the constructor is read, each
   field the value it sets it to;
@@ -26782,7 +26799,11 @@ by member. It takes away eight things and nothing else:
 - **N5 one operation, two spellings**: a literal's box and the constant; an intrinsic's method and its `num` operation; a widening
   Java makes itself that changes no value, an int's to long, a float's to double; a cast that cannot fail; a boolean and its box;
 - **N6** a `try`'s catches inside its `finally`; **N7** a loop nothing turns is a `let`;
-- **N8** a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read.
+- **N8** a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read;
+- **N9** the order of reads that have no effect between them (det-order-1224): a captured value's read of its cell, and, in a deftype's method, a final
+  field's of `this`. c2j reads a new fn's captured values in its map's order, the lowering in the order they were made (§16.14). Such a read is
+  a term, not a step: a cell's carries its place among the steps, so one moved past the cell's clearing, or past any other step, still differs
+  (control `cell-read-late`); a final field has one value, and another's read for it differs (`field-of-another`).
 
 **Primitive types** (since the review of clj-run-1222). A value has the type of the local, parameter, field or conversion it was kept as.
 The int an `(long i)` widens is the same value, and the core writes that `long` where c2j leaves it to Java (138 forms of the census, the review counted), so
@@ -26797,7 +26818,7 @@ types says otherwise; one c2j tells the emitter must tell.
 A mutable local's read is a step, and so is a new array that more than one place uses, a loop or a closure. Code the normal form
 cannot read (a name bound nowhere) is a difference.
 
-What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N8 take away wrongly. The controls test
+What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N9 take away wrongly. The controls test
 the second in part. By name:
 
 - a `:line` or a `:column` in a constant: an Integer from the reader, a long in the unit's text (CLJE-16), and one to the judge. Every other
