@@ -5163,3 +5163,8 @@ left open defaults to `String` after `Integer` and `Double`, unless a `default` 
 **A wanted that a binding's givens solve in part** (haskell-join-1224; row `GivenParts`): `k :: Show a => a -> String; k a = show (a, 1)` was refused, the whole
 `Show (a, ?t)` deferred to where `Show a` is not given. It is reduced by its instance now, as GHC does, and only `Show ?t` is deferred (`split-by-givens!`);
 a wanted of which no part needs a given is deferred whole, as before.
+
+**Type applications take the binders as written** (haskell-join-1224; row `TypeArguments`): `h :: forall a b. (Show b, Read b) => String -> String` applied `@Int
+@Double` gave Int to `b`, since `a` occurs in no type (`h "2"` printed 2, GHC 2.0), in silence; `forall k (a :: k).` lost its `k`, and `forall {a} b.` took an
+argument for `a`. A signature's type carries what its explicit forall says of each binder (`sig-type`'s `:spec`); the elaborator and the kind check (haskell-kinds-2-1224)
+read it. An imported name's type has no such mark: a binder it does not use is skipped there, as before.

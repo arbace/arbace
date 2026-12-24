@@ -2069,7 +2069,8 @@
       (when-not (= :mv (first (prune k))) k))))
 
 (defn sig-type
-  "A signature (HsSig ext outer body) as a closed type: [:forall [tv...] [pred...] body]"
+  "A signature (HsSig ext outer body) as a closed type: [:forall [tv...] [pred...] body]; its metadata's :spec, of an explicit
+  forall's binders, {tv :specified | :inferred} (forall {a}.): what a type application takes (haskell-join-1224)"
   [sig]
   (let [s (lval sig) body (arg s 3)
         ;; the variables of an enclosing signature in scope are not quantified again (ScopedTypeVariables), nor those an
@@ -2085,6 +2086,9 @@
         explicit (when (and (seq? outer) (= 'HsOuterExplicit (con outer)))
                    (vec (keep (fn [b] (let [bb (arg (lval b) 3)] (when (and (seq? bb) (= 'HsBndrVar (con bb))) (nm (arg bb 2)))))
                               (arg outer 2))))
+        spec (when explicit
+               (into {} (for [b (arg outer 2) :let [bv (lval b) bb (arg bv 3)] :when (and (seq? bb) (= 'HsBndrVar (con bb)))]
+                          [(tv-key (nm (arg bb 2))) (if (some #(= 'InferredSpec %) (tree-seq coll? seq (arg bv 2))) :inferred :specified)])))
         ns (remove #(or (contains? *scoped-tvs* (tv-key %)) (some-> *pat-tvs* deref (contains? (tv-key %))) (contains? inner %))
                    (distinct (concat explicit (tv-names-of body))))
         names (mapv tv-key ns)
@@ -2092,9 +2096,10 @@
         t (hs-type tvs body)]
     ;; a body that is itself quantified (errorWithoutStackTrace's `forall (r :: RuntimeRep). forall (a :: TYPE r).`,
     ;; or a context's [:forall [] ctx t]) is one quantifier with the outer's, its variables after them
-    (if (= :forall (first t))
-      [:forall (into names (nth t 1)) (nth t 2) (nth t 3)]
-      [:forall names [] t])))
+    (with-meta (if (= :forall (first t))
+                 [:forall (into names (nth t 1)) (nth t 2) (nth t 3)]
+                 [:forall names [] t])
+      (when (seq spec) {:spec spec}))))
 
 ;;; ------------------------------------------------------------------------------------------
 ;;; Core
@@ -4172,7 +4177,9 @@
                                  (when (lsp e) [(str (span-text (lsp e)) "|multi-way if") true]))])
       ;; TypeApplications (GHC.Tc.Gen.App's tcApp: a type argument instantiates the next specified quantifier): the
       ;; head's type with its quantifiers taken by the type arguments in order, an erased kind's quantifier (not in
-      ;; the body) skipped as GHC's inferred ones are; a local or unknown head ignores them
+      ;; the body) skipped as GHC's inferred ones are; a local or unknown head ignores them. (haskell-join-1224: the binders of
+      ;; an own signature's explicit forall each take their argument, used or not, `forall a b.` with a in no type as
+      ;; `forall k (a :: k).`, an inferred one, `forall {a}.`, none)
       HsAppType (let [[h tas] (loop [x v tas []]
                                 (if (= 'HsAppType (con x)) (recur (lval (arg x 2)) (cons (arg (arg x 3) 2) tas)) [x (vec tas)]))
                       [n label] (checked-assert (when (= 'HsVar (con h)) (nm (arg h 2))))
@@ -4187,14 +4194,17 @@
                                   (:mono le) (let [mt (prune (:mono le))] (when (and (vector? mt) (= :forall (first mt)) (seq (nth mt 1))) mt)))
                       le (if (and le (:mono le) (not (:core le))) (do (note-type! (lv n) (:mono le)) (assoc le :core (lv n))) le)]
                   (if (and sigma (= :forall (first sigma)))
-                    (let [occurs (fn [x t] (contains? (set (keep (fn [y] (when (and (vector? y) (= :tv (first y))) (second y))) (tree-seq coll? seq t))) x))
+                    (let [spec (:spec (meta sigma))
+                          occurs (fn [x t] (contains? (set (keep (fn [y] (when (and (vector? y) (= :tv (first y))) (second y))) (tree-seq coll? seq t))) x))
                           [t preds] (loop [t sigma tas tas m {} preds []]
                                       (if (and (seq tas) (= :forall (first t)))
                                         (let [vs (nth t 1) body [:forall [] (nth t 2) (nth t 3)]
                                               [m vs-left tas] (loop [vs vs m m tas tas left []]
                                                                 (cond (empty? vs) [m left tas]
                                                                       (empty? tas) [m (into left vs) tas]
-                                                                      (not (occurs (first vs) body)) (recur (rest vs) (assoc m (first vs) (fresh-meta)) tas left)
+                                                                      (case (get spec (first vs))
+                                                                        :specified false :inferred true
+                                                                        (not (occurs (first vs) body))) (recur (rest vs) (assoc m (first vs) (fresh-meta)) tas left)
                                                                       :else (recur (rest vs) (assoc m (first vs) (hs-type {} (first tas))) (rest tas) left)))
                                               ms (into m (map (fn [x] [x (fresh-meta)]) vs-left))
                                               ps (mapv (fn [[c ts]] [c (mapv #(subst ms %) ts)]) (nth t 2))]
@@ -6458,16 +6468,18 @@
                   sigma (when (= 'HsVar (con h)) (let [n (nm (arg h 2))] (or (own n) (get @*genv* n))))
                   [vs preds body] (when (and (vector? sigma) (= :forall (first sigma))) (rest sigma))
                   s (atom {}) env (atom {})
+                  spec (:spec (meta sigma))
                   occurring (when vs
                               (let [used (into #{} (for [y (tree-seq coll? seq [preds body]) :when (and (vector? y) (= :tv (first y)))]
                                                      (second y)))]
-                                (filterv used vs)))]
+                                (filterv #(case (get spec %) :specified true :inferred false (used %)) vs)))]
               (when vs (doseq [p preds] (k-pred s env p)) (k-type s env body))
               (doseq [[i ty] (map-indexed vector tys) :when ty]
                 (let [k (k-type s (atom {}) ty)
                       ;; (a binder neither the context nor the body mentions, `forall a f. f Int -> Int`, takes its
                       ;; argument all the same: then which binder an argument is for is not known here)
-                      v (when (= (count occurring) (count vs)) (nth occurring i nil))
+                      ;; (an own signature's explicit forall says it, as the elaborator's HsAppType reads it)
+                      v (when (or spec (= (count occurring) (count vs))) (nth occurring i nil))
                       want (when v (get @env v))]
                   (when-not (and k (or (nil? want) (k-unify s want k))) (bad "a type application")))))))
         ;; instance heads
