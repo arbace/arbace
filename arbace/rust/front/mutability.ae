@@ -215,19 +215,7 @@
 (def ^:dynamic ^:private *inits* nil)    ; atom: {var [{:span S :bb B :ord O}]}: every assignment of the binding
 (def ^:dynamic ^:private *errs* nil)     ; atom: {var error}, the first use found uninitialized of each binding
 (def ^:dynamic ^:private *overflow* nil) ; whether `+`, `-`, `*`, shifts and negation assert (the body's overflow checks)
-(def ^:dynamic ^:private *uninhabited-adt?* (constantly false)) ; build's uninhabited-adt? (the caller's)
 (def ^:dynamic ^:private *needs-drop?* (constantly false))      ; build's needs-drop? (the caller's)
-
-(defn- uninhabited?
-  "passes' uninhabited? (LintAndRemoveUninhabited's, Ty::is_inhabited_from's negation for the types the slice meets): `!`, a
-  tuple of one, an ADT build finds uninhabited"
-  [t]
-  (and (vector? t)
-       (case (first t)
-         :never true
-         :tuple (boolean (some uninhabited? (second t)))
-         :adt (boolean (try (*uninhabited-adt?* t) (catch Throwable _ false)))
-         false)))
 
 (defn- drops? [t] (boolean (and (some? t) (try (*needs-drop?* t) (catch Throwable _ false)))))
 
@@ -413,7 +401,7 @@
         (doseq [y (children x)] (ev y)))
       ;; (an expression of type `!` ends the path; a call into an uninhabited type too: LintAndRemoveUninhabited, run in
       ;; mir_built before borrowck, removes its return edge)
-      (when (or (= [:never] (:ty x)) (and (= :call (:k x)) (uninhabited? (:ty x)))) (reset! *st* nil)))))
+      (when (or (= [:never] (:ty x)) (and (= :call (:k x)) (tc/uninhabited? (:ty x)))) (reset! *st* nil)))))
 
 (defn- ev-cond
   "then_else_break_inner (builder/matches/mod.rs): an `if` condition's states [THEN ELSE]: `&&`'s then only through its right
@@ -560,15 +548,15 @@
   "Item 424: MaybeUninitializedPlaces' E0381 over THIR (a body's expression as build's mirror makes it): each use (a read, a
   move, a shared, mutable or raw borrow) of a binding declared by a `let` without an initializer where it may be uninitialized
   on a path reaching the use, the first of each binding, in the order of their places: [{:code \"E0381\" :words W :span SPAN
-  :mark M :near N}] (as check's). OPTS: :overflow, whether the body checks overflow (its Asserts end blocks); :uninhabited-adt?
+  :mark M :near N}] (as check's). OPTS: :overflow, whether the body checks overflow (its Asserts end blocks),
   and :needs-drop?, build's predicates. A body holding inline assembly is not judged (its operands are not kept: an
   `out(reg) x` is an assignment unseen)"
-  [thir {:keys [overflow uninhabited-adt? needs-drop?]}]
+  [thir {:keys [overflow needs-drop?]}]
   (if (some #(and (map? %) (= :inline-asm (:k %))) (tree-seq coll? seq thir))
     []
     (binding [*st* (atom {}) *tracked* (atom {}) *off* (atom (left-bindings thir)) *bb* (atom 0) *ord* (atom 0)
               *breaks* (atom {}) *inits* (atom {}) *errs* (atom {}) *overflow* overflow *near* nil
-              *uninhabited-adt?* (or uninhabited-adt? (constantly false)) *needs-drop?* (or needs-drop? (constantly false))]
+              *needs-drop?* (or needs-drop? (constantly false))]
       (ev thir)
       (vec (for [e (sort-by :ord (vals @*errs*)) :when (not (contains? @*off* (:var e)))]
              {:code "E0381" :words (or (:words e) (init-words thir e)) :span (:span e) :mark (:mark e) :near (:near e)})))))

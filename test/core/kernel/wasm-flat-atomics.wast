@@ -50,7 +50,7 @@
 (assert_return (invoke "load" (i32.const 0)) (i32.const 0))
 (assert_trap (invoke "load" (i32.const 3)) "unaligned atomic")
 ;; a timeout below 0 waits for ever, and no other thread can wake it: a trap by name, not 2, timed out (mach-silent-1224; wai's words too). Only
-;; when the value is the one expected; one past every clock's end is not below 0, and 2 as any other
+;; when the value is the one expected; a finite one is 2 once its time has passed (wasm-flat-wait.wast)
 (module
   (memory 1 1 shared)
   (func (export "wait32") (param i32 i32 i64) (result i32) (memory.atomic.wait32 (local.get 0) (local.get 1) (local.get 2)))
@@ -58,7 +58,7 @@
   (func (export "forever") (result i32) (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1))))
 (assert_return (invoke "wait32" (i32.const 0) (i32.const 1) (i64.const -1)) (i32.const 1))
 (assert_trap (invoke "wait32" (i32.const 0) (i32.const 0) (i64.const -1)) "endless wait with no other thread")
-(assert_return (invoke "wait32" (i32.const 0) (i32.const 0) (i64.const 0x7fffffffffffffff)) (i32.const 2))
+(assert_return (invoke "wait32" (i32.const 0) (i32.const 0) (i64.const 1000)) (i32.const 2))
 (assert_return (invoke "wait64" (i32.const 8) (i64.const 0x100000000) (i64.const -1)) (i32.const 1))
 (assert_trap (invoke "wait64" (i32.const 8) (i64.const 0) (i64.const 0x8000000000000000)) "endless wait with no other thread")
 (assert_trap (invoke "forever") "endless wait with no other thread")

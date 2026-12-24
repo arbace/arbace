@@ -625,7 +625,11 @@ code. Three kinds of things live here:
   visitDIDerivedType's set type, visitDICompileUnit's lists, visitGlobalVariable's `!dbg`, LLParser's DICompileUnit language rule and
   instruction `!dbg` rule, and `AutoUpgrade.cpp`'s memory intrinsics with their alignment and lifetime of two parameters
   (upgradeIntrinsicFunction1, UpgradeIntrinsicCall's cases and its default case), into expect.ae and, for the fixes, verify.ae, of the
-  same release; the unit tests
+  same release; since llvm-verify-1224 (2026-12-24) also, into verify.ae and read.ae, the rules of that release the pack of
+  73 modules found missing (LLParser's named types, array, vector and empty-array constants, the floating-point literals, binary
+  constant expressions, fence, indirectbr, alloca's count, landingpad's clauses, the attribute groups, the argument and name-length
+  rules, dso_local_equivalent; the Verifier's aliasee, comdat, dllimport, llvm.used, swifterror, callbr, cmpxchg, landingpad catch,
+  byref and inalloca size, entry blockaddress, intrinsic address and vector_extract/insert rules), each with its file and line; the unit tests
   `test/repr/llvm/expect_test.ae` are Arbace's own; LICENSE.md: Apache 2.0 with LLVM Exceptions; the rest of repr/llvm is Arbace's own.
 - Arbace's own namespaces of the program, not derived from Clojure: `box.ae` and `box/`
   (`arbace.box`, the store, over its host layer `arbace.box.host`; the box's build driver

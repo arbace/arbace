@@ -793,6 +793,7 @@ class Gen:
     def program(self):
         body, tests, extra = [], [], []
         import_fam = families_of(self)
+        self.leaves = any(fam.__name__[2:] in LEAVES for fam in import_fam)
         n = self.ch([0, 1, 1]) if not self.fixture else 0 if self.families else 1
         funs = []
         for i in range(self.r.randint(0, 2)):
@@ -883,7 +884,7 @@ def as_fixture(self, members, n, end):
 
 Gen.as_fixture = as_fixture
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from families import FAMILIES  # noqa: E402
+from families import FAMILIES, LEAVES  # noqa: E402
 
 
 def families_of(g):
@@ -919,6 +920,8 @@ def main(av):
         os.makedirs("%s/p%d" % (out, s), exist_ok=True)
         with open("%s/p%d/Main.java" % (out, s), "w") as f:
             f.write(t)
+        if g.leaves:  # a program that leaves a thread alive on purpose (families.LEAVES): judge.py reads the mark
+            open("%s/p%d/leaves" % (out, s), "w").close()
         total += g.c
         progs += Counter(list(g.c))
     if counts:
