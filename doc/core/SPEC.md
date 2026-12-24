@@ -36116,8 +36116,10 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   100 on the dear ones (rustc, the native emitter).
 - **The kept check** (`bin/core-kernel c-diff --kept`, the step `core-kernel-c-diff`): `test/core/kernel/c-diff-kept.c`, nine
   seeds that each found a fault, against `c-diff-kept.gcc` on ci, the evaluator and the native emitter, then a control a road that
-  must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults). No Python and no compiler of C: a step of the
-  gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
+  must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults,
+  run with the loader's rule of two slots in one register left out, `flatrun --native-two-slots off`; with it in, the loader
+  refuses the functions the mutant changed and the floor rises, native-check-share-1224). No Python and no compiler of C: a step
+  of the gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once

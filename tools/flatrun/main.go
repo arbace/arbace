@@ -32,6 +32,8 @@
 // the two held to each other; --lines, each line of a file a text of its own.
 // --native-unlinked, first: the checks taken out, as in a program that does not link arbace/corecheck (a control: every native
 // function refused, the evaluator running it).
+// --native-two-slots off: the loader's rule of two slots in one register left out (coreflat.NativeTwoSlots, corecheck's twoSlots;
+// a control: the share mutant's image run natively, its values judged by the road's own judge), no image sealed and no seal taken.
 package main
 
 import (
@@ -106,7 +108,7 @@ func main() {
 		os.Exit(0)
 	}
 	for len(args) > 0 && (args[0] == "--read-check" || args[0] == "--nodes" || args[0] == "--env" || args[0] == "--signals" || args[0] == "--quiet-faults" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
-		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-yield-state" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-arena" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only") {
+		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-yield-state" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-arena" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only" || args[0] == "--native-two-slots") {
 		switch args[0] {
 		case "--read-check":
 			readCheck(args[1:])
@@ -201,6 +203,16 @@ func main() {
 			}
 			coreflat.NativeStackMove = args[1] == "on"
 			args = args[1:]
+		case "--native-two-slots":
+			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
+				internal("--native-two-slots: on or off")
+			}
+			// (off: no image sealed and no seal taken, since the checks then are not the ones Checker names)
+			coreflat.NativeTwoSlots = args[1] == "on"
+			if !coreflat.NativeTwoSlots {
+				coreflat.Checker = ""
+			}
+			args = args[1:]
 		case "--native-seal-asked":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
 				internal("--native-seal-asked: on or off")
@@ -242,7 +254,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal("usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale|fresh] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-arena mapped|heap|refused] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
+		internal("usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale|fresh] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-arena mapped|heap|refused] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only] [--native-two-slots on|off]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
