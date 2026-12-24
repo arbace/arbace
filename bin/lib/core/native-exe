@@ -5,9 +5,12 @@
 #                                                             UNIT a unit's text (.core) or a node program (.nodes)
 #        bin/core-kernel native-exe census UNIT ID            what the program reaches that has no template, a row an operation
 #        bin/core-kernel native-exe census-list FILE          the same for FILE's rows ID UNIT
-#        bin/core-kernel native-exe-sample                    test/core/exe's programs and three of the pilot's fixtures built and run
+#        bin/core-kernel native-exe-sample [--arm64-native]   test/core/exe's programs and three of the pilot's fixtures built and run
 #                                                             against their outputs, the faults, the limits, the refusals, the
 #                                                             controls and mutants
+#                                                             (--arm64-native, an arm64 host's alone: the six programs a64i cannot
+#                                                             run, sig, thr, atom, stacks, volsig and volov, run by this processor;
+#                                                             .tmp/core-kernel/native-exe-arm64/; skips-1224)
 # The sample writes .tmp/core-kernel/native-exe/. Environment: GOMEMLIMIT (default 3GiB).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -28,8 +31,17 @@ case $host in
   Linux/aarch64) ARBACE_EXE_ARM64=${ARBACE_EXE_ARM64:-env} ;;
   *) echo "core-kernel native-exe-sample: the executables are linux/amd64's and linux/arm64's; this host is $host" >&2; exit 2 ;;
 esac
+# --arm64-native (skips-1224): the six programs a64i cannot run, by an arm64 processor, and nothing else (the gate's step on :arm64)
+six=
+case ${2:-} in
+  '') ;;
+  --arm64-native) six=1
+    [ "$host" = Linux/aarch64 ] || { echo "core-kernel native-exe-sample --arm64-native: an arm64 host's; this host is $host" >&2; exit 2; } ;;
+  *) echo "core-kernel native-exe-sample [--arm64-native]" >&2; exit 2 ;;
+esac
 
-w=$root/.tmp/core-kernel/native-exe d=$root/test/core n=0 bad=0
+w=$root/.tmp/core-kernel/native-exe${six:+-arm64} d=$root/test/core n=0 bad=0
+. "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" native-exe-sample || exit 1   # one run at a time in its work directory (workdir-lock-1224)
 rm -rf "${w:?}"; mkdir -p "$w"
 row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
 # exe_run EXE OUT ARG...: the status (a signal's as the shell's 128 + N), the output in OUT; no core file, no standard input
@@ -214,7 +226,8 @@ fi
 # millions of turns take it minutes
 a64=${ARBACE_EXE_ARM64:-$root/bin/a64i run}
 while read -r u o want arg fl; do
-  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes|*/volsig.nodes|*/volov.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;; esac
+  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes|*/volsig.nodes|*/volov.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;;
+    *) [ -z "$six" ] || continue ;; esac
   b=$w/$(basename "${u%.nodes}").a64; case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
   # shellcheck disable=SC2086
   if ! exe_tool build "$f" "$b" --isa arm64 $fl > "$b.log"; then row bad "arm64 $u: no executable: $(tail -1 "$b.log")"; continue; fi
@@ -258,5 +271,7 @@ b=$w/atom-clobber.a64; exe_tool build "$d/exe/atomloop.nodes" "$b" --isa arm64 -
 # shellcheck disable=SC2086
 st=$(exe_end $a64 "$b")
 if [ -e "$b" ] && [ "$st" = timeout ]; then row ok "arm64 mutant atom-clobber: caught, its loop never ends (timeout)"; else row bad "arm64 mutant atom-clobber: status $st"; fi
-echo "core.kernel native-exe-sample: $n rows, $bad failed ($w)"
+# --arm64-native: the six programs and the mutant, seven rows, or the selection is not the six (an empty one fails by name)
+[ -z "$six" ] || [ "$n" = 7 ] || row bad "--arm64-native: $n rows, not the six programs' and the mutant's 7"
+echo "core.kernel native-exe-sample${six:+ --arm64-native}: $n rows, $bad failed ($w)"
 [ "$bad" = 0 ]
