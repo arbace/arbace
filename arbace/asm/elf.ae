@@ -17,7 +17,7 @@
 (def SHT_NULL 0) (def SHT_PROGBITS 1) (def SHT_SYMTAB 2) (def SHT_STRTAB 3) (def SHT_RELA 4) (def SHT_NOBITS 8) (def SHT_REL 9)
 (def SHT_GROUP 17)
 ;; 615: clang's address-significance table (ELF.h's SHT_LLVM_ADDRSIG; SHF_EXCLUDE, a section no link keeps)
-(def SHT_LLVM_ADDRSIG 0x6fff4c03) (def SHF_EXCLUDE 0x80000000)
+(def SHT_LLVM_ADDRSIG 0x6fff4c03) (def SHT_LLVM_CALL_GRAPH_PROFILE 0x6fff4c09) (def SHF_EXCLUDE 0x80000000)
 (def SHF_WRITE 1) (def SHF_ALLOC 2) (def SHF_EXECINSTR 4) (def SHF_MERGE 0x10) (def SHF_STRINGS 0x20) (def SHF_INFO_LINK 0x40)
 (def SHF_GROUP 0x200) (def SHF_TLS 0x400)
 (def STB_LOCAL 0) (def STB_GLOBAL 1) (def STB_WEAK 2)
@@ -129,6 +129,11 @@
         addrsig-idx (when addrsig (add! {:name ".llvm_addrsig" :type SHT_LLVM_ADDRSIG :flags SHF_EXCLUDE :align 1}))
         ;; the symbol table
         symtab-idx (add! {:name ".symtab" :type SHT_SYMTAB :flags 0 :align wa :entsize (if c32 16 24)})
+        ;; sizes-1224: the header's e_shnum and a symbol's st_shndx are of 16 bits, their values from SHN_LORESERVE (0xff00) on reserved;
+        ;; the larger table's form (SHN_XINDEX, .symtab_shndx) is not written, and an index was cut to its 16 bits
+        _ (when (>= (inc (.size table)) 0xff00)
+            (let [msg (str (inc (.size table)) " sections: an object of 65,280 sections or more is not written")]
+              (throw (ex-info msg {:obj/error msg :elf/error :sections}))))
         ;; a file is NAME, or [NAME K]: its STT_FILE before the locals among the first K symbols' successors (the first file first)
         files (map-indexed (fn [i f] (if (string? f) [f 0] (if (zero? (long i)) [(first f) 0] f))) files)
         names (concat (map :name table) (map first files) (keep #(when-not (:section-sym %) (:name %)) symbols))
@@ -314,3 +319,10 @@
                     (let [s (nth syms (:sym r) nil)]
                       [(:section r) (:offset r) (get reloc-names (:type r) (:type r))
                        (cond (nil? s) "" (= STT_SECTION (:type s)) (sname (:shndx s)) :else (:name s)) (:addend r)])))}))
+
+(defn in-place-addends
+  "The first relocation of the object O whose addend is in the bytes it changes (SHT_REL), which nothing here reads; nil when there is none. Not
+  the .llvm.call-graph-profile's: LLVM writes its R_*_NONEs as SHT_REL on every machine, and they have no addend (mach-silent-1224)."
+  [o]
+  (let [secs (:sections o)]
+    (first (filter #(and (:rel %) (not= SHT_LLVM_CALL_GRAPH_PROFILE (:type (nth secs (:target %))))) (:relocs o)))))

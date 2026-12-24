@@ -142,6 +142,33 @@ func typeNames() {
 	fmt.Printf("%T %T\n", box[chan (<-chan int)]{}, box[chan<- <-chan int]{})
 }
 
+type rec struct {
+	n  int
+	in *rec
+}
+
+func said(s string, v int) int { fmt.Print(s, " "); return v }
+
+// an assignment's two phases: the place's own calls, the value, then the place's nil and bounds checks and the store; the value an
+// operation adds to is read after the calls of the value added
+func assignOrder() {
+	var p *rec
+	var s []int
+	try("nil field", func() { p.n = said("v", 1) })
+	try("nil chain", func() { (&rec{}).in.n = said("v", 1) })
+	try("index", func() { s[said("i", 7)] = said("v", 1) })
+	try("op index", func() { s[said("i", 7)] += said("v", 1) })
+	try("made", func() { s = nil; s[1] = func() int { s = []int{1, 2, 3}; return 6 }(); fmt.Print(s, " ") })
+	try("tuple", func() { x := 0; s = nil; x, s[said("i", x)] = said("v", 1), said("w", 2); fmt.Print(x) })
+	try("divided", func() { z := 0; s = nil; s[0] = 1 / z })
+	try("asserted", func() { var e any = "s"; s = nil; s[4] = e.(int) })
+	a, m, n := []int{1}, map[string]int{"a": 1}, 1
+	a[0] += func() int { a[0] = 10; return 5 }()
+	m["a"] += func() int { m["a"] = 20; return 5 }()
+	n += func() int { n = 30; return 5 }()
+	fmt.Println(a, m, n)
+}
+
 func main() {
 	selectElem()
 	selectLiteral()
@@ -152,4 +179,5 @@ func main() {
 	nilAssert()
 	bigRune()
 	typeNames()
+	assignOrder()
 }

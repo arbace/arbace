@@ -21,6 +21,131 @@
   (reduce (fn [acc k] (if (and (get m k) (allowed k)) (bit-or acc (modifier-flags k)) acc))
           0 (keys modifier-flags)))
 
+;; ---------------------------------------------------------------------------------------------
+;; the shape of a form (SPEC §4.2, §5.14): what each place takes. What a place has not is refused by name; before
+;; c2j-silent-1224 it was dropped without a word
+
+(def modifiers
+  "The modifiers of each place. A top-level class has a member's too: b2j keeps a nested class whose name reads back as no member's
+  (Main$1) a top-level form."
+  (let [class #{:public :private :protected :static :final :abstract :sealed :non-sealed :strictfp :synthetic :deprecated
+                :interface :enum :record :annotation}
+        method #{:public :private :protected :static :final :abstract :synchronized :native :strictfp
+                 :synthetic :bridge :deprecated}]
+    {:class class
+     :local-class (disj class :private :protected)
+     :member-class class
+     :field #{:public :private :protected :static :final :transient :volatile :synthetic :deprecated}
+     :method method
+     ;; JVMS 4.5, 4.6: an interface's method is never final, synchronized, native or protected, its field public static final
+     :interface-method #{:public :private :static :abstract :default :strictfp :synthetic :bridge :deprecated}
+     :interface-field #{:public :static :final :synthetic :deprecated}
+     :constructor #{:public :private :protected :synthetic :deprecated :compact}
+     :constant #{:deprecated}
+     :component #{}
+     :parameter #{:final :mutable}
+     :local #{:final :mutable :const}}))
+
+(def place-names
+  {:class "a top-level class" :local-class "a local class" :member-class "a member class" :field "a field" :interface-field "an interface's field"
+   :method "a class's method" :interface-method "an interface's method" :constructor "a constructor"
+   :constant "an enum constant" :component "a record component" :parameter "a parameter" :local "a local"})
+
+(def notes
+  "Metadata that is no modifier: the reader's, the front end's own and Clojure's. A key with a namespace is its tool's."
+  #{:tag :line :column :file :end-line :end-column :doc :added :reflection
+    :clojure-fn :clojure-type :clojure-method :clojure-tag :type-args :param-tags})
+
+(def exclusive
+  "The modifiers of which a declaration has at most one; :method's a method alone (a member class may be abstract and static)."
+  {:all [[:public :protected :private] [:final :abstract] [:final :volatile] [:sealed :non-sealed]
+         [:interface :annotation :enum :record] [:interface :final] [:annotation :final]]
+   :method [[:abstract :private] [:abstract :static] [:abstract :native] [:abstract :synchronized]
+            [:default :abstract] [:default :static] [:default :private]]})
+
+(def options
+  "The options (:keyword value) of each place."
+  {:class #{:extends :implements :permits :type-params :package :parameters :nest-host :class-data}
+   :method #{:throws :type-params :default}
+   :constructor #{:throws :type-params}
+   :case #{:when}})
+
+(def operands
+  "The least and the most operands of the forms that read theirs by position (nil: no most), after a leading label where
+  the third is :label."
+  '{return* [0 1], throw [1 1], break* [0 1 :label], quote [1 1], set! [2 2], class-literal* [1 1]
+    java-assert* [1 2], if-instance* [2 3]
+    arbace.core/alength [1 1], arbace.core/aget [2 nil], arbace.core/aset [3 nil]
+    member/field [1 2]})
+
+(defn refuse [msg form] (throw (ex-info msg {:form form :arbace/compile-error true})))
+
+(defn misshapen
+  "Why the form is not one of its head's (or of `head`, a core function's or a member's: arbace.core/aget, member/field), or nil: its operands counted
+  (operands), a try's clauses in their order."
+  ([form] (misshapen (first form) form))
+  ([head form]
+   (let [shown (fn [] (let [s (binding [*print-length* 6 *print-level* 4] (pr-str form))]
+                        (if (> (count s) 160) (str (subs s 0 160) "...") s)))
+         nm (str/replace (name head) #"\*$" "")]
+     (if (= 'try head)
+       (let [clause #(when (seq? %) ('#{catch finally} (first %)))
+             after (drop-while (complement clause) (rest form))]
+         (cond
+           (some (complement clause) after) (str "try: only catch and finally may follow a catch or finally: " (shown))
+           (some #(= 'finally (clause %)) (butlast after)) (str "try: finally is not the last clause: " (shown))))
+       (when-let [[least most label] (operands head)]
+         (let [n (count (rest form))
+               n (if (and label (keyword? (second form))) (dec n) n)]
+           (when (or (< n least) (and most (> n most)))
+             (str nm " takes " (cond (nil? most) (str "at least " least) (= least most) least
+                                     :else (str least " to " most))
+                  (if (= 1 least most) " operand" " operands") ", not " n ": " (shown)))))))))
+
+(defn check-modifiers
+  "Refuses a modifier in metadata m that the place has not (modifiers), or two that exclude each other (exclusive)."
+  [place who m]
+  (when m
+    (let [allowed (modifiers place)]
+      (doseq [[k v] m
+              :when (and v (keyword? k) (nil? (namespace k)) (not (allowed k)) (not (notes k)))
+              :let [java? (some #(contains? % k) (vals modifiers))]
+              ;; a local's metadata is the program's own but for Java's words
+              :when (or java? (not= :local place))]
+        (refuse (if java?
+                  (str "Modifier ^" k " means nothing on " (place-names place) ": " who)
+                  (str "Unknown modifier ^" k " on " (place-names place) ": " who))
+                k))
+      (doseq [ks (concat (:all exclusive) (when (#{:method :interface-method} place) (:method exclusive)))
+              :let [both (filter #(get m %) ks)]
+              :when (next both)]
+        (refuse (str "Modifiers ^" (first both) " and ^" (second both) " exclude each other on " (place-names place) ": " who)
+                both)))))
+
+(defn distinct!
+  "Refuses the first of names (strings) given twice, as `what`."
+  [what names]
+  (when-not (or (empty? names) (apply distinct? names))
+    (refuse (str what ": " (first (keep (fn [[n c]] (when (> c 1) n)) (frequencies names)))) names)))
+
+(defn- check-class!
+  "The modifiers of a parsed class and its members (check-modifiers). The classes made of Clojure's fn, reify and deftype
+  (arbace.classes.lower) carry the program's own metadata and are not asked."
+  [{:keys [sym kind meta nesting components members] :as decl}]
+  (when-not (:clojure-fn meta)
+    (let [params (fn [who ps] (doseq [p ps :when (symbol? p)] (check-modifiers :parameter (str p " of " who) (arbace.core/meta p))))]
+      (when-not (= :anon nesting)
+        (check-modifiers (case nesting :member :member-class :local :local-class :class) (str sym) meta))
+      (doseq [c components] (check-modifiers :component (str c) (arbace.core/meta c)))
+      (doseq [{:keys [kind] :as mb} members :let [who (str (:name mb)) in-interface? (#{:interface :annotation} (:kind decl))]]
+        (case kind
+          :field (check-modifiers (if in-interface? :interface-field :field) who (:meta mb))
+          :method (do (check-modifiers (if in-interface? :interface-method :method) who (:meta mb))
+                      (params who (:params mb)))
+          :ctor (do (check-modifiers :constructor (str sym) (:vmeta mb)) (params (str sym) (:params mb)))
+          :constants (doseq [c (:constants mb)] (check-modifiers :constant (:name c) (:meta c)))
+          nil)))))
+
 (defn has? [flags f] (not (zero? (bit-and flags f))))
 
 (defn enum-as-written?
@@ -34,12 +159,18 @@
         (:annotation m) :annotation :else :class))
 
 (defn split-options
-  "Splits leading keyword/value options off a sequence. Returns [options-map rest]."
-  [xs]
-  (loop [xs xs opts {}]
-    (if (and (keyword? (first xs)) (next xs))
-      (recur (nnext xs) (assoc opts (first xs) (second xs)))
-      [opts xs])))
+  "Splits leading keyword/value options off a sequence. Returns [options-map rest]. With place and who, an option the
+  place has not (options) or one given twice is refused."
+  ([xs] (split-options nil nil xs))
+  ([place who xs]
+   (loop [xs xs opts {}]
+     (if (and (keyword? (first xs)) (next xs))
+       (let [k (first xs)]
+         (when place
+           (when-not (contains? (options place) k) (refuse (str "Unknown option " k " of " who) k))
+           (when (contains? opts k) (refuse (str "Option " k " given twice to " who) k)))
+         (recur (nnext xs) (assoc opts k (second xs))))
+       [opts xs]))))
 
 (defn expand-members
   "Splices `do` and expands member macros, resolved in namespace ns."
@@ -73,20 +204,30 @@
   (cond-> (assoc (parse-member* ns f) :mid (swap! member-ids inc))
     (:line (meta f)) (assoc :line (:line (meta f)))))
 
+(defn- body-of
+  "The body after a parameter vector: an option there would be a statement, dropped."
+  [who body]
+  (when (and (keyword? (first body)) (next body))
+    (refuse (str "Option " (first body) " of " who " after its parameters: options come before them") body))
+  body)
+
 (defn- parse-member* [ns f]
   (case (first f)
     field (let [[_ nm & init] f]
+            (when-let [e (misshapen 'member/field f)] (refuse e f))
             {:kind :field :sym nm :name (name nm) :meta (meta nm)
              :has-init (boolean (seq init)) :init (first init)})
     method (let [[_ nm & more] f
-                 [opts more] (split-options more)
-                 [pv & body] more]
+                 [opts more] (split-options :method (str "the method " nm) more)
+                 [pv & body] more
+                 body (body-of (str "the method " nm) body)]
              (merge {:kind :method :sym nm :name (name nm) :meta (meta nm) :opts opts
                      :body body :has-body (boolean (seq body))}
                     (parse-params pv)))
     constructor (let [[_ & more] f
-                      [opts more] (split-options more)
+                      [opts more] (split-options :constructor "a constructor" more)
                       [pv & body] more
+                      body (body-of "a constructor" body)
                       pp (parse-params pv)]
                   (merge {:kind :ctor :name "<init>" :opts opts :body body} pp))
     initializer {:kind :init :body (rest f)}
@@ -163,13 +304,14 @@
         [components more] (if (and (= kind :record) (vector? (first more)))
                             [(first more) (rest more)]
                             [nil more])
-        [opts members] (split-options more)
+        [opts members] (split-options :class (str "the class " nm) more)
         members (map #(parse-member (:ns ctx) %) (expand-members (:ns ctx) members))
         constants (some #(when (= :constants (:kind %)) (:constants %)) members)
         decl {:sym nm :simple (name nm) :kind kind :meta m :nesting (:nesting ctx)
               :outer-kind (:kind (:outer ctx))
               :opts opts :components components :constants constants
               :members (vec members) :ns (:ns ctx)}]
+    (check-class! decl)
     (when (some #(str/includes? (name nm) %) [";" "[" "/" "<" ">"])
       (throw (ex-info (str "Bad class name: " nm) {})))
     (merge decl (class-flags decl))))

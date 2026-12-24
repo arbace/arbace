@@ -423,6 +423,11 @@ code. Three kinds of things live here:
   report_use_of_moved_or_uninitialized, report_use_of_uninitialized's words, is_init_reachable and ConditionVisitor, the
   places after `rustc_mir_build/src/builder/` (as_operand, expr_into_pattern, lower_scrutinee, build_binary_op), as a flow
   over THIR's structured control; doc/core/SPEC.md §15.5 (E0381) its rules.
+  `arbace/rust/front/borrowck.ae` (rust-refuse-2-1223, 2026-12-23) ports, by hand from the same sources, what rustc's borrow checker
+  asks without regions, over the MIR as built: `rustc_borrowck/src/lib.rs`' check_if_path_or_subpath_is_moved,
+  check_if_assigned_path_is_moved, check_if_reassignment_to_immutable_state, check_access_permissions, is_mutable and
+  is_upvar_field_projection, and `rustc_mir_dataflow/src/move_paths/builder.rs`' illegal moves. `exhaust.ae`, `items.ae` and
+  `body_check.ae` beside it are Arbace's own, no port: rustc's error codes by name.
   rust-dup-1222 (2026-12-22) adds to `resolve.ae` rustc 1.99.1's refusals of a name given twice, by hand from the same sources:
   `rustc_resolve/src/{build_reduced_graph,imports,late}.rs`, `diagnostics/impls.rs`' report_conflict,
   `rustc_hir_analysis/src/collect.rs`' check_field_decl and `coherence/inherent_impls_overlap.rs`' duplicate items of one impl;
@@ -620,7 +625,11 @@ code. Three kinds of things live here:
   visitDIDerivedType's set type, visitDICompileUnit's lists, visitGlobalVariable's `!dbg`, LLParser's DICompileUnit language rule and
   instruction `!dbg` rule, and `AutoUpgrade.cpp`'s memory intrinsics with their alignment and lifetime of two parameters
   (upgradeIntrinsicFunction1, UpgradeIntrinsicCall's cases and its default case), into expect.ae and, for the fixes, verify.ae, of the
-  same release; the unit tests
+  same release; since llvm-verify-1224 (2026-12-24) also, into verify.ae and read.ae, the rules of that release the pack of
+  73 modules found missing (LLParser's named types, array, vector and empty-array constants, the floating-point literals, binary
+  constant expressions, fence, indirectbr, alloca's count, landingpad's clauses, the attribute groups, the argument and name-length
+  rules, dso_local_equivalent; the Verifier's aliasee, comdat, dllimport, llvm.used, swifterror, callbr, cmpxchg, landingpad catch,
+  byref and inalloca size, entry blockaddress, intrinsic address and vector_extract/insert rules), each with its file and line; the unit tests
   `test/repr/llvm/expect_test.ae` are Arbace's own; LICENSE.md: Apache 2.0 with LLVM Exceptions; the rest of repr/llvm is Arbace's own.
 - Arbace's own namespaces of the program, not derived from Clojure: `box.ae` and `box/`
   (`arbace.box`, the store, over its host layer `arbace.box.host`; the box's build driver

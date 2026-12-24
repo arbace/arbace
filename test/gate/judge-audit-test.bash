@@ -180,28 +180,17 @@ mw() { # UNIT-VERDICT
 must pass "managed-wasm run: a unit compiled" "" mw ok
 must fail "managed-wasm run: every unit refused" "no unit compiled" mw 'managedc: x'
 
-# ---- core-kernel: an empty units run, no unit native, nothing the same by both routes, no unit of musl's
+# ---- core-kernel: an empty units run, no unit native
 ck=$src/bin/core-kernel
-flatc() { # UNITS: flat-compile's list of two programs with UNITS' rows, its own judge content
-  root=$t work=$t/fc; eval "$(body "$ck" flat_units_whole)"; eval "$(body "$ck" run_flat_compile)"
-  units=$1; c_list() { mkdir -p "$1"; printf 'a\nb\n' > "$1/list.tsv"; }; arbace_tool() { case " $* " in *' units '*) printf "$units" > "$work/flat-compile/units.tsv" ;; esac; }
-  mkdir -p "$root/test"; run_flat_compile
+units() { # UNITS: a list of two programs with UNITS' rows
+  local fw=$t/fc; mkdir -p "$fw"; printf 'a\nb\n' > "$fw/list.tsv"; printf "$1" > "$fw/units.tsv"; eval "$(body "$ck" flat_units_whole)"; flat_units_whole "$fw"
 }
-must pass "flat-compile: each program its unit" "" flatc 'a\tok\nb\tok\n'
-must fail "flat-compile: the units' run left nothing" "0 units' rows for 2" flatc ''
+must pass "flat units: each program its unit" "" units 'a\tok\nb\tok\n'
+must fail "flat units: the units' run left nothing" "0 units' rows for 2" units ''
 nat() { eval "$(body "$ck" units_native)"; printf "$1" > "$t/native.tsv"; eval "$(grep '^  awk .*"\$nw/native.tsv"\( && units_native.*\)\?$' "$ck" | tail -1 | sed "s#\$nw#$t#g")"; }
 must pass "native: a unit native" "" nat 'a\tequal\t0\t0\t3\t0\t1\t1\t\n'
 must fail "native: no program run" "no program run" nat ''
 must fail "native: every unit refused by the emitter" "beside itself" nat 'a\tequal\t0\t0\t0\t3\t1\t1\t\n'
-aot() { # ROUTES ARG...
-  local rows=$1; shift; root=$t work=$t/fa flat_corpora=x main=$t; mkdir -p "$work/flat-aot" "$t/bin/lib/crops"; echo 'ci_musl_hold() { :; }' > "$t/bin/lib/crops/musl-hold.bash"
-  c_list() { printf 'a\nb\n' > "$1/list.tsv"; : > "$1/nodes.tsv"; }; arbace_tool() { printf "$rows" | tee "$work/flat-aot/routes.tsv" > "$work/flat-aot/routes-musl.tsv"; }
-  eval "$(body "$ck" run_flat_aot)"; run_flat_aot "$@"
-}
-must pass "flat-aot: one the same, one refused by both" "" aot 'a\tsame\t\t1\t1\t\nb\tboth-refused\t\t1\t1\t\n'
-must fail "flat-aot: all refused by both" "translated by both" aot 'a\tboth-refused\t\t1\t1\t\nb\tboth-refused\t\t1\t1\t\n'
-must pass "flat-aot --musl: a unit the same" "" aot 'a\tsame\t\t1\t1\t\n' --musl
-must fail "flat-aot --musl: no unit" "no unit judged" aot '' --musl
 
 # ---- cgo and c2r: a program listed with no row; c2r's layout judge silent; go vet not run
 rowsw() { eval "$(body "$L/corpus-driver" rows_whole)"; printf 'a\nb\n' > "$t/l"; printf "$1" > "$t/rw"; rows_whole x "$t/l" "$t/rw"; }
@@ -236,13 +225,16 @@ must fail "c2r-refs --mutants: none raised" "no mutant raised" muts
 
 # ---- c-diff: a file the generator failed on or gcc's builds never agree on; mlir-flat diff: a file mliri's prepare dropped;
 # c2r-objects: a host nm that names nothing
-cdiff() { # FILE-WITH-AN-ANSWER...: of the two asked for, a and b
-  local cw=$t/cd none= lost=0 i; rm -rf "$cw"; mkdir -p "$cw/want" "$cw/log" "$cw/c"; printf 'a\nb\n' > "$cw/ids"; : > "$cw/differs.tsv"; : > "$cw/dropped.tsv"; echo a > "$cw/list.tsv"
+cdiff() { # FILE-WITH-AN-ANSWER...: of the two asked for, a and b; CD_LOST programs dropped as the generator's
+  local root=$here cw=$t/cd none= lost=0 i; rm -rf "$cw"; mkdir -p "$cw/want" "$cw/log" "$cw/c"; printf 'a\nb\n' > "$cw/ids"; : > "$cw/differs.tsv"; seq "${CD_LOST:-0}" > "$cw/dropped.tsv"; echo a > "$cw/list.tsv"; progs() { echo 9; }
   for i in "$@"; do echo 1 > "$cw/want/$i.out"; done; say() { echo "$*"; }
   eval "$(sed -n '/^sed .*dropped\.tsv"$/,/^\[ -s "\$cw\/list.tsv" \]/p' "$L/c-diff")"; eval "$(tail -1 "$L/c-diff")"
 }
+env_cdiff() { local CD_LOST=$1; shift; cdiff "$@"; }
 must pass "c-diff: gcc's answer of each file" "" cdiff a b
 must fail "c-diff: a file with no answer of gcc's" "FAIL reference b" cdiff a
+must pass "c-diff: one program in ten dropped as the generator's" "" env_cdiff 1 a b
+must fail "c-diff: two in eleven dropped as the generator's" "FAIL c-diff" env_cdiff 2 a b
 mdiff() { # FILES-GENERATED FILES-RUN: mlir-flat diff's text after its stubs
   local d=$t/md work=$t root=$t fam=x seed=1 n=1 st=0 t0=0 f rc; rm -rf "$d"; mkdir -p "$d/gen" "$d/mliri"; for f in $1; do : > "$d/gen/$f.mlir"; done; for f in $2; do echo "$f"; done | tee "$d/mliri/runs.tsv" > "$d/list"
   eval "$(awk '/^    done < "\$d\/mliri\/runs.tsv"$/ { on = 1; next } on { if (/MLIR_FLAT_WORK=/) print "    echo \"   ok  \" > \"$d/flat.log\""; else print } on && /^    exit \$st/ { exit }' "$L/mlir-flat" | sed 's/ ;;$//')"
@@ -360,6 +352,27 @@ fdl() { # CLEAN-REPORT-LINE ROAD
 must pass "flat-diff plant: refused by the loader, the road without it not" "" fdl '2\tf\tnative\t-\n' native-loop+p
 must fail "flat-diff plant: refused by the loader as in the road without it" "also refused in native-loop" fdl '2\tf\trefused-load\tregister: x27 is read\n' native-loop+p
 must fail "flat-diff road: its image refused by the loader" "the image refused by the loader" fdl '2\tf\trefused-load\tregister: x27 is read\n' native-loop
+
+# ---- a list that comes out empty is no pass (checks-left-1224): bin/ci selfcheck-controls and call-types, over a planted
+# tree's table and a stub of bin/ci
+mkdir -p "$r/test/c/run" "$r/test/c/call-types"
+printf '#!/bin/bash\nexit 1\n' > "$r/bin/ci"; chmod +x "$r/bin/ci"
+printf '/* ci-run verdict: exit 0. */\nint x = 1;\n' > "$r/test/c/run/a.c"
+printf 'a.c\tx = 1\tx = 2\n' > "$r/test/c/selfcheck-mutants.tsv"
+sc() { "$r/bin/lib/ci/selfcheck-controls" "$@"; }
+must pass "selfcheck-controls: a mutant that differs" "" sc a.c
+must fail "selfcheck-controls: a path where the table has bare names" "no mutant judged" sc test/c/run/a.c
+must fail "selfcheck-controls: a name of none beside one it has" "FAIL selfcheck-controls b.c" sc a.c b.c
+printf '# no row\n' > "$r/test/c/selfcheck-mutants.tsv"
+must fail "selfcheck-controls: a table of no mutant" "no mutant judged" sc
+printf '# name\tstd\tfiles\n' > "$r/test/c/call-types/rows.tsv"
+must fail "call-types: a table of no row" "no row in" "$r/bin/lib/ci/call-types"
+
+# rust-front's *-check verbs by name (rf_named)
+rfn() { eval "$(body "$src/bin/rust-front" rf_named)"; mkdir -p "$t/rfn" && : > "$t/rfn/a.tc.edn"; rf_named typeck-check "$t/rfn" .tc.edn "$@"; }
+must pass "rust-front: a program its directory holds" "" rfn a
+must fail "rust-front: a name its directory does not hold" "FAIL typeck-check b:" rfn a b
+must fail "rust-front: no program" "nothing to judge" rfn
 
 echo "judge-audit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo FAILED)"
 exit $fail

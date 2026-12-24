@@ -11,7 +11,6 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,11 +21,8 @@ import (
 	"arbace/crt"
 )
 
-// internal reports a failure of cirun's own, the program's output flushed first.
-func internal(out *bufio.Writer, format string, a ...any) {
-	if out != nil {
-		out.Flush()
-	}
+// internal reports a failure of cirun's own.
+func internal(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "cirun: internal: "+format+"\n", a...)
 	os.Exit(70)
 }
@@ -40,30 +36,33 @@ func main() {
 			env = true
 		case "--signals":
 			sigs = true
-		default:
+		case "--quiet-faults":
 			quiet = true
 		}
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: cirun [--env] PROGRAM.nodes [ARG...]")
+		internal("usage: cirun [--env] PROGRAM.nodes [ARG...]")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
-		internal(nil, "%v", err)
+		internal("%v", err)
 	}
 	tops, err := ci.Parse(string(text))
 	if err != nil {
-		internal(nil, "%v", err)
+		internal("%v", err)
 	}
-	out := bufio.NewWriterSize(os.Stdout, 1<<16)
 	defer func() {
 		if r := recover(); r != nil {
-			internal(out, "%v\n%s", r, debug.Stack())
+			internal("%v\n%s", r, debug.Stack())
 		}
 	}()
 	m := crt.NewMem()
-	sys := crt.NewSys(m, os.Stdin, out, os.Stderr)
+	// the streams themselves, no buffer: what the program wrote is written (crt-spawn-1224: its bytes stayed here till its end, and one
+	// that wrote a pipe and waited for the answer waited for good)
+	sys := crt.NewSys(m, os.Stdin, os.Stdout, os.Stderr)
+	sys.Inherit()
+	sys.StartWith()
 	p := ci.NewProg(sys)
 	if env {
 		p.Env = os.Environ()
@@ -92,11 +91,10 @@ func main() {
 		l.Top(t)
 	}
 	if l.Entry == nil {
-		internal(out, "no entry")
+		internal("no entry")
 	}
 	argv := append([]string{"a.out"}, args[1:]...)
 	status, fault := p.RunMain(l.Start, l.Entry, argv)
-	out.Flush()
 	if fault != nil && !quiet {
 		fmt.Fprintln(os.Stderr, "cirun: fault:", fault)
 	}

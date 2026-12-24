@@ -124,7 +124,7 @@ key() {
   { echo "$sha256"
     # shellcheck disable=SC2086
     (cd "$root" && find "tools/pyi/clib/$lib" $root_includes arbace/repr/c.ae arbace/repr/c arbace/c/build.ae arbace/c/check.ae \
-       arbace/c/run.ae arbace/c/musl.ae test/c/host bin/pyi-clib -type f | LC_ALL=C sort | xargs sha256sum)
+       arbace/c/run.ae arbace/c/musl.ae test/c/host test/c/gcc-options.edn test/c/gcc-macros.edn bin/pyi-clib -type f | LC_ALL=C sort | xargs sha256sum)
     "$root/bin/lib/ci/musl" key; } | sha256sum | cut -c1-64
 }
 
@@ -252,6 +252,10 @@ aot_forms_into() {
   rm -rf "$t"
 }
 
+# translator: the sources of what makes the Go of a node program: cf2g and the namespaces it loads (arbace/c), and the core's
+# compiler (bin/lib/crops/cf2g-kernel.txt, the one list: arbace.c.aotlib's key, bin/pyi's and ppref's read it too)
+translator() { (cd "$root" && cat arbace/c.ae arbace/c/*.ae && xargs cat < bin/lib/crops/cf2g-kernel.txt); }
+
 case $cmd in
   fetch) fetch; echo "$tb" ;;
   key) key ;;
@@ -277,12 +281,12 @@ case $cmd in
       echo "pyi-clib: go/arbace/clib/$lib DIFFERS from the build (diff -r go/arbace/clib/$lib $work/verify/forms/go/arbace/clib/$lib)"; exit 1
     fi ;;
   exe)
-    # one build at a time (two lex-checks at once wait, then keep it); its key: the Nodes' digest and ci's back end's
+    # one build at a time (two lex-checks at once wait, then keep it); its key: the Nodes' digest, ci's back end's and the translator's sources
     out=${3:-$cmain/.tmp/pyi-clib/$lib/exe}
     mkdir -p "$out"
     exec {lk}>"$out.lock"; flock "$lk"
     "$root/bin/ci" cirun-build --ensure > "$out/cirun-build.log" 2>&1 || { cat "$out/cirun-build.log" >&2; die "ci's back end did not build"; }
-    nk=$( { sha256sum < "$root/go/arbace/clib/$lib/nodes.ae"; cat "$root/.tmp/ci/key"; } | sha256sum | cut -c1-64)
+    nk=$( { sha256sum < "$root/go/arbace/clib/$lib/nodes.ae"; cat "$root/.tmp/ci/key"; translator; } | sha256sum | cut -c1-64)
     if [ -x "$out/$lib" ] && [ "$(cat "$out/exe.key" 2>/dev/null)" = "$nk" ]; then echo "$out/$lib"; exit 0; fi
     rm -f "$out/exe.key" "$out/$lib"
     n=$out/prog.nodes
@@ -304,10 +308,10 @@ case $cmd in
   aot)
     out=${3:?bin/pyi-clib aot LIB OUT}
     mkdir -p "$out"
-    # py-core-1124: the key also the translator's sources (cf2g and the namespaces it loads, arbace/c), so bin/pyi's AOT module
+    # py-core-1124: the key also the translator's sources (translator, above), so bin/pyi's AOT module
     # can keep a translation across its rebuilds (aot_module_rebuild)
-    nk=$( { cat "$root/go/arbace/clib/$lib/nodes.ae" "$root/tools/pyi/clib/aot_text.ae" "$root/arbace/c.ae" "$root/arbace/c"/*.ae
-            forms_key "$root/go/arbace/clib/$lib"; } | sha256sum | cut -c1-64)
+    nk=$( { cat "$root/go/arbace/clib/$lib/nodes.ae" "$root/tools/pyi/clib/aot_text.ae"; translator
+            forms_key "$root/go/arbace/clib/$lib"; (. "$root/bin/lib/repr-go-host.bash" && repr_go_printer_key); } | sha256sum | cut -c1-64)
     if [ -f "$out/prog.go" ] && [ "$(cat "$out/nodes.key" 2>/dev/null)" = "$nk" ]; then exit 0; fi
     # queue 521: a compiled world's committed forms (aot-forms), printed when they are of this node program and this translator
     # (leftovers-1222 row 44: aot.ae carries nodes.ae's digest, never $nk, so the shortcut asked for $nk never matched)

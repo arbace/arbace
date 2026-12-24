@@ -102,14 +102,18 @@
 (defn- name* ^String [k] (if (keyword? k) (name k) (str k)))
 
 (defn file-entry
-  "A file's entry: {:name :out :fc}, its configuration from the corpus's :std and its dg-options."
+  "A file's entry: {:name :out :fc}, its configuration from the corpus's :std and its dg-options. The corpus's :cflags
+  {FILE {:both [FLAG...] :ref [FLAG...]}} (ci-cflags-1224) give one file flags of its own: :both after its dg-options, as
+  gcc's reference and ci read it; :ref in :ref-flags, for gcc's reference alone (bin/ci record-ref)."
   [corpus ^String base ^String name]
   (let [std (if (= (:std corpus) :from-file) "gnu23" (name* (:std corpus)))
-        oi (host/dg-options-info (slurp-latin1 (str base "/" name)) (str/replace base #"/+$" ""))]
+        oi (host/dg-options-info (slurp-latin1 (str base "/" name)) (str/replace base #"/+$" ""))
+        {:keys [both ref]} (get (:cflags corpus) name)]
     ;; gcc's testsuite gives the compiler a file's absolute name (DejaGnu's $srcdir): __FILE__ and #embed
     ;; __FILE__ see it so
     (cond-> {:name name :read (if (:absolute corpus) (str base "/" name) name) :out (str name ".tsv")
-             :fc (host/file-config (:opts oi) std)}
+             :fc (host/file-config (cond-> (:opts oi) both (-> vec (into both))) std)}
+      (or both ref) (assoc :cflags (vec (concat both ref)) :ref-flags (vec ref))
       ;; option lines kept whose selector the targets' table cannot decide (review 027, finding 5)
       (seq (:uncertain oi)) (assoc :opts-uncertain (:uncertain oi)))))
 
@@ -150,6 +154,8 @@
             _ (when-let [m (and (:dedup corpus) (dedup-refusal man roots corpus))] (throw (ex-info m {})))
             files (corpus-files corpus dir)
             files (if (= (:dg-do corpus) :run) (run-files dir files) files)
+            _ (when-let [bad (seq (remove (set files) (keys (:cflags corpus))))]
+                (throw (ex-info (str "corpus " id ": :cflags names files the corpus does not hold: " (str/join " " (sort bad))) {})))
             corpus (assoc corpus :absolute (= (:root (:where corpus)) :gcc-15.2.0))
             entries (mapv #(file-entry corpus dir %) files)
             d (str work "/" id)
@@ -171,6 +177,10 @@
         (spit (str d "/gcc.list")
               (str/join (for [e entries]
                           (str (:name e) "\t" (:std (:fc e)) "\t" (host/list-args (:fc e)) "\t" (:read e) "\n"))))
+        ;; record-ref's: NAME, the flags of gcc's reference alone, every flag of its own (as the record shows them)
+        (spit (str d "/cflags.tsv")
+              (str/join (for [e entries :when (:cflags e)]
+                          (str (:name e) "\t" (str/join " " (:ref-flags e)) "\t" (str/join " " (:cflags e)) "\n"))))
         (println (str id ": " (count files) " files" (when want (str ", " (count entries) " of them listed (--only)"))
                       (when (and (:count corpus) (not= (:count corpus) (count files)))
                         (str " (the manifest counts " (:count corpus) ")"))))
@@ -816,10 +826,17 @@
         [opts files] (split-with #(.startsWith ^String % "-") args)
         text? (some #{"--text"} opts)
         opts (vec (remove #{"--text"} opts))
-        fc (host/file-config opts "gnu23")]
+        fc (host/file-config opts "gnu23")
+        refusal (host/config-refusal fc)]
+    ;; an option `read` refuses is refused here too, in its words (-traditional-cpp was preprocessed as ISO C with no word)
+    (when refusal
+      (binding [*out* *err*] (doseq [f files] (println (str f ": refused: " refusal))) (flush))
+      (System/exit 1))
     (doseq [f files]
       (let [r (pp/preprocess (host/config h fc ".") f)]
         (print (if text? (pp/text r) (pp/dump r)))
+        ;; the text has no place for the errors the dump lists (a failed #include ended the stream with no word)
+        (when text? (doseq [e (:errors r)] (binding [*out* *err*] (println "error:" e))))
         (doseq [w (:warnings r)] (binding [*out* *err*] (println "warning:" w)))))
     (flush)))
 

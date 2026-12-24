@@ -1,0 +1,73 @@
+(ns repr.go.escape-tags-test
+  "The escape tags a run keeps of a package (arbace.go.escape's *tag-cache*, bin/goi check's .tmp/goi-check/escape-tags) are those of
+  the forms the next run finds (memo-sweep-1224): qa.F gives its parameter to qb.G, and qb's file changes between two runs, so that G
+  lets it escape, then no more. The kept tags were keyed by qa's own forms alone (the mutant, *fault* \"own-forms\": F still says that
+  its parameter does not escape), and a fault met while making them (a full memory's too) was kept as a package without tags.
+  And they are the package's own (memo-sweep-2-1224): made for a program under -d=checkptr and -d=defer, qc.H, marked nocheckptr,
+  stays inlinable for that program and for the next one, and the defer of qc.D is not among the program's (the mutant, *fault*
+  \"caller's\").
+  The argument: a directory to write the two packages and the caches in."
+  (:require [arbace.go.escape :as escape]
+            [arbace.go.check.load :as load]))
+
+(defn- write! [dir p body] (let [f (java.io.File. (str dir "/go/" p ".ae"))] (.mkdirs (.getParentFile f)) (spit f body)))
+
+(defn- package [p f]
+  (str "(ns go." p "\n  (:require [arbace.go :as go]))\n\n(go/package " p " :path \"" p "\" :config {:goos \"linux\" :goarch \"amd64\" :lang \"go1.27\" "
+       ":compiler \"gc\"} :files [\"" f ".go\"])\n(load \"" p "/" f "\")\n"))
+
+(defn- qb! [dir body]
+  (write! dir "qb/b" (str "(in-ns 'go.qb)\n(go/file \"b.go\" :imports [])\n(go/var ^{:tag (* int)} sink)\n(go/func G [^{:tag (* int)} p] " body ")\n")))
+
+(defn- tags
+  "What a run says of qa.F's parameter, :leaks or :stays (nil: no tags): the memory of the process dropped, as a run begins"
+  [dir]
+  (doseq [v [#'escape/pkg-tags #'escape/forms-keys]] (reset! @v {}))
+  (load/clear-cache!)
+  (binding [escape/*import-root* dir escape/*tag-cache* (str dir "/tags")]
+    (when-let [t (get-in (#'escape/load-package-tags "qa") ["F" :tags 0])]
+      (if (pos? (long (first t))) :leaks :stays))))
+
+(defn- flags
+  "qc's tags made first for a program under -d=checkptr and -d=defer, then asked for by one under none"
+  [dir]
+  (write! dir "qc" (package "qc" "c"))
+  (write! dir "qc/c" (str "(in-ns 'go.qc)\n(go/file \"c.go\" :imports [])\n(go/var ^int n)\n"
+                          "(go/func ^:go/nocheckptr H [] (set! n 1))\n(go/func D [] (defer (H)))\n"))
+  (let [log (volatile! {})
+        ask (fn [] (doseq [v [#'escape/pkg-tags #'escape/forms-keys]] (reset! @v {}))
+              (load/clear-cache!)
+              (binding [escape/*import-root* dir escape/*tag-cache* (str dir "/tags")] (#'escape/load-package-tags "qc")))
+        one (binding [escape/*debug* {:zerocopy 1 :checkptr 1} escape/*defer-log* log] (ask))
+        two (ask)
+        inl? (fn [t] (if (get t "H") (if (get-in t ["H" :inl]) :inlinable :not) :no-tags))]
+    [["nocheckptr's H under -d=checkptr" :inlinable (inl? one)]
+     ["H for the next program" :inlinable (inl? two)]
+     ["the import's defers among the program's" 0 (count (:defers @log))]]))
+
+(defn- run [dir]
+  (write! dir "qa" (package "qa" "a"))
+  (write! dir "qa/a" "(in-ns 'go.qa)\n(go/file \"a.go\" :imports [[qb \"qb\"]])\n(go/func F [^{:tag (* int)} p] (qb/G p))\n")
+  (write! dir "qb" (package "qb" "b"))
+  (let [stays "(set! p nil)" leaks "(set! sink p)"
+        at (fn [body] (qb! dir body) (tags dir))]
+    [["G does not keep it" :stays (at stays)]
+     ["G stores it" :leaks (at leaks)]
+     ["G does not keep it, again" :stays (at stays)]
+     ["kept after a run that met a fault" :stays
+      (do (qb! dir (str stays " (set! p nil)"))
+          (with-redefs [escape/std-result (fn [_] (throw (OutOfMemoryError. "planted")))] (tags dir))
+          (tags dir))]]))
+
+(defn -main [& [dir]]
+  (let [failing (fn [rows] (vec (for [[n want got] rows :when (not= want got)] (str n ": " (pr-str got) ", not " want))))
+        own (into (run (str dir "/own")) (flags (str dir "/flags")))
+        bad (failing own)
+        mutant (failing (binding [escape/*fault* "own-forms"] (run (str dir "/mutant"))))
+        callers (failing (binding [escape/*fault* "caller's"] (flags (str dir "/callers"))))
+        bad (cond-> bad (empty? mutant) (conj "the mutant own-forms passes")
+                    (not= 3 (count callers)) (conj (str "the mutant caller's fails " (count callers) " of 3 rows")))]
+    (doseq [b bad] (println "FAIL " b))
+    (println (str "escape-tags-test: " (count own) " rows, " (count bad) " failing; the mutants fail " (count mutant) " and " (count callers)))
+    (shutdown-agents)
+    (System/exit (if (seq bad) 1 0))))

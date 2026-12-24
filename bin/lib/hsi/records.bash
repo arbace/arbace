@@ -90,7 +90,9 @@ hsi_record_libs() {
   name=$(oracle_pin_name "$pin"); man=$(oracle_manifest "$pin")
   rm -rf "$stage"; mkdir -p "$stage/$name"; : > "$stage/ids"
   if [ -f "$man" ] && [ -f "$pin" ] && d=$(oracle_unpack "$pin" 2>"$TMPDIR/hsi-records.err"); then
-    cp -a "$d/$name/." "$stage/$name/"; awk -F'\t' '!/^#/ && NF {print $1 "\t" $2}' "$man" > "$stage/ids"
+    cp -a "$d/$name/." "$stage/$name/" || return 1; awk -F'\t' '!/^#/ && NF {print $1 "\t" $2}' "$man" > "$stage/ids"
+  elif [ -f "$man" ] && [ -n "$only" ]; then # (checks-left-1224) the pack made anew would hold the named packages alone
+    cat "$TMPDIR/hsi-records.err" >&2 2>/dev/null; echo "hsi record: the pack recorded cannot be unpacked: not rewritten from $only alone" >&2; return 1
   fi
   keys=$stage/keys; hsi_lib_keys > "$keys"
   for pk in $(ls "$dd/stg"); do
@@ -98,7 +100,7 @@ hsi_record_libs() {
     if [ -n "$only" ] && [[ ",$only," != *",$pk,"* ]]; then continue; fi
     awk -F'\t' -v p="$pk" '$1 == p {f = 1} END {exit !f}' "$keys" || { echo "hsi record: $pk is no package of the plan" >&2; return 1; }
     awk -F'\t' -v p="$pk/" 'index($1, p) != 1' "$stage/ids" > "$stage/ids.new"; mv "$stage/ids.new" "$stage/ids"
-    rm -rf "${stage:?}/$name/$pk"; mkdir -p "$stage/$name/$pk"; cp "$dd/stg/$pk/"*.stg.ae "$stage/$name/$pk/"
+    rm -rf "${stage:?}/$name/$pk"; mkdir -p "$stage/$name/$pk"; cp "$dd/stg/$pk/"*.stg.ae "$stage/$name/$pk/" || return 1
     (cd "$stage/$name" && ls "$pk"/*.stg.ae) | while IFS= read -r m; do printf '%s\t%s\n' "$m" "$(awk -F'\t' -v p="$pk" '$1 == p {print $2}' "$keys")"; done >> "$stage/ids"
   done
   oracle_make "$pin" "$stage" "$stage/ids" "${how:-${HSI_DUMP_OPT:+HSI_DUMP_OPT=$HSI_DUMP_OPT }bin/hsi dumps --record${only:+ --packages $only}}" ghc || return 1

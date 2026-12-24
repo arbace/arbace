@@ -88,6 +88,8 @@
 ;; given to a printed parameter made a zero object's address; cgo-refs-struct.c), ref-cfacts-throw (cfacts failing,
 ;; arbace.kernel.cgo.refs/answer), ref-refs-throw (refs/crt-declines failing), ref-slice-offset and ref-slice-long (ref-subslice;
 ;; cgo-refs-slice.c), and ref-on, which plants nothing: each turns *refs* on (cgo-controls' refs-on).
+;; c2r-silent-1224's: void-cond, tas-wide (c-void-cond.c), assume-offset, overflow-bits (test/c/run/builtin-operands.c).
+;; cgo-unused-1224's, refused by Go before a run: unread, member-stmt (c-unused.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -312,6 +314,24 @@
         (wide-g? (:g v)) (list 'not (list '.IsZero (wt-of (:g v)) (:e v)))
         :else (list '!= (:e v) (if (float-g? (:g v)) 0.0 0))))
 
+(defn- and-or-chain
+  "The values vs joined by op ('and or 'or) as one Go condition. One the chain has already, of no call and no memory, with neither a
+  call nor a write since, is left out: Go's vet refuses `x != 0 && x != 0`, C's `x && x` (cgo-layouts-1224). One that reads a volatile
+  Go variable stays, each of its reads the program's (CR4b-Q16 (a)): `x != 0 && x != 0 == true`, which vet takes. CGO_FAULT
+  and-or-twice: kept as it is; and-or-volatile: a volatile one left out too."
+  [op vs]
+  (let [parts (fn parts [e] (if (and (seq? e) (= op (first e))) (mapcat parts (rest e)) [e]))
+        acts? #(or (:call? %) (:memw? %) (seq (:writes %)))
+        vol? (fn [v] (and (some (or (:volatiles @*f*) #{}) (:reads v)) (not (fault? "and-or-volatile"))))]
+    (loop [e nil seen #{} vs (seq vs)]
+      (if-not vs
+        e
+        (let [v (first vs) seen (if (acts? v) #{} seen) told? (not (or (acts? v) (:mem? v)))
+              again? (fn [c] (and told? (every? seen (parts c)) (not (fault? "and-or-twice"))))
+              c (cond-> (cnd v) (vol? v) (->> (iterate #(list '== % true)) (drop-while again?) first))]
+          (recur (cond (nil? e) c (again? c) e :else (list op e c))
+                 (if told? (into seen (parts c)) seen) (next vs)))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; statements: a flat list in which (::decl SYM INIT) declares SYM for the rest of the list, nested into lets at the end
 
@@ -524,6 +544,21 @@
       (unsigned-g? g) (list 'bit-and e (unchecked-dec (bit-shift-left 1 n)))
       :else (list '>> (list '<< e (- w n)) (- w n)))))
 
+(defn- own-op
+  "The bit-field's own type [N SIGNED] that the operation of the attributes a gives a value of (cstruct/own-of: the checker's rule), or by
+  kk (:c.op-own) is computed at; nil where the unit's type is it. CGO_FAULT nbit-wide: never (the declared type's 64 bits)."
+  [a & [kk]]
+  (when-not (fault? "nbit-wide") (if kk (kk a) (cs/own-of a))))
+
+(defn- own-wrap
+  "The value x reduced to the bit-field's own type [N SIGNED], as its Go type holds it; x itself with none."
+  [x [n sg :as own]]
+  (let [g (:g x)]
+    (cond (or (nil? own) (not (int-g? g)) (wide-g? g) (>= (long n) (long (widths g)))) x
+          (integer? (:c x)) (merge x (lit-val (wrap-int (wrap-bits (:c x) n sg) g) g) {:s (vec (:s x))})
+          sg (assoc (dissoc x :fmul ::place) :e (bits-mask (:e x) {:bits n} g))
+          :else (assoc (dissoc x :fmul ::place) :e (list 'bit-and (:e x) (unchecked-dec (bit-shift-left 1 (long n))))))))
+
 (defn- mem-read
   "The Go expression reading a value of Go type g (bits: a bit-field's member) at int64 address expression a."
   [g bits a]
@@ -658,7 +693,10 @@
   [p]
   (when-not (:g p) (machine! "an aggregate read whole"))
   ;; (:truth: the expression of a _Bool object's value, 0 or 1: conv-ct)
-  ((fn [v] (if (and (:ct p) (= :bool (:k (chk/unq (:ct p))))) (assoc v :truth (:e v)) v))
+  ((fn [v]
+     ;; (the names a volatile object is read by: and-or-chain)
+     (when (and (:ct p) (contains? (chk/quals (:ct p)) :volatile)) (swap! *f* update :volatiles (fnil into #{}) (:reads v)))
+     (if (and (:ct p) (facts/bool-c? (:ct p))) (assoc v :truth (:e v)) v))
   (case (:place p)
     :mem (let [a (:addr p)]
            (merge (merge-flags [a]) {:e (mem-read (:g p) (:bits p) (:e a)) :g (:g p) :s (vec (:s a)) :mem? true}))
@@ -679,7 +717,7 @@
   [v ct]
   (let [g (gtype ct)]
     (cond
-      (or (not= :bool (:k (chk/unq ct))) (= :bool (:g v)) (and (:truth v) (= (:truth v) (:e v))) (fault? "bool-low")) (conv v g)
+      (or (not (facts/bool-c? ct)) (= :bool (:g v)) (and (:truth v) (= (:truth v) (:e v))) (fault? "bool-low")) (conv v g)
       (and (contains? v :c) (number? (:c v))) (assoc (lit-val (if (zero? (:c v)) 0 1) g) :s (:s v))
       :else (conv (assoc v :e (cnd v) :g :bool) g))))
 
@@ -1517,6 +1555,23 @@
     (coll? x) (into #{} (mapcat reads-of) x)
     :else #{}))
 
+(defn- read-unread
+  "A function's finished body, a variable that nothing in it reads given to _ after its declaration: Go refuses one declared and not
+  used, and what the C reads may leave no trace in the Go (a comma's left side, a statement of its own, dead code dropped). Asked
+  of the Go itself, not of the C's reads (cgo-unused-1224). The names are unique in a function (fresh-name)."
+  [body]
+  (let [read (reads-of body)
+        unread (fn [bv] (for [x (take-nth 2 bv) y (if (symbol? x) [x] (when (and (seq? x) (= 'values (first x))) (rest x)))
+                              :when (and (symbol? y) (not= '_ y) (not (contains? read y)))]
+                          (list 'set! '_ (with-meta y nil))))
+        walk (fn walk [x]
+               (cond (and (seq? x) (= 'let (first x)) (vector? (second x)))
+                     (with-meta (apply list 'let (with-meta (mapv walk (second x)) (meta (second x))) (concat (unread (second x)) (map walk (drop 2 x)))) (meta x))
+                     (seq? x) (with-meta (apply list (map walk x)) (meta x))
+                     (vector? x) (with-meta (mapv walk x) (meta x))
+                     :else x))]
+    (if (fault? "unread") body (walk body))))
+
 (defn- expr-stmt
   "A value computed for its effect: its statements, then its expression when it calls (a call as Go's expression statement,
   another expression assigned to _)."
@@ -1534,6 +1589,7 @@
     (let [e (or (:raw-call v) (loop [e (:e v)] (if (and (seq? e) (#{'conv '.-I '.-F '.-W 'real 'imag '.-re '.-im} (first e))) (recur (last e)) e)))]
       (conj (vec (:s v))
             (if (and (seq? e) (symbol? (first e))
+                     (or (fault? "member-stmt") (not (str/starts-with? (name (first e)) ".-"))) ; (a member of a call's struct, `f().a;`: no statement of Go's)
                      (not (#{'+ '- '* '/ '% '<< '>> 'bit-and 'bit-or 'bit-xor 'bit-not '== '!= '< '> '<= '>= 'and 'or 'not 'b2i
                              'aget 'lit 'complex 'ci/SDiv 'ci/UDiv 'ci/SRem 'ci/URem 'ci/F2IConv 'ci/X87Fix 'ci/WFix} (first e))))
               e
@@ -1597,8 +1653,12 @@
   [nm ct vs]
   (let [[op generic?] (build/atomic-name nm)
         p0 (first vs)
-        pt (if (= :fence op)
-             {:k :int}
+        pt (cond
+             (= :fence op) {:k :int}
+             ;; the byte at the address, whatever it points to (the builder's; an int's four had been read and written:
+             ;; c2r-silent-1224). Fault (test/core/kernel/c-void-cond.c): tas-wide
+             (and (#{:tas :clear} op) (not (fault? "tas-wide"))) {:k :uchar}
+             :else
              (let [t (ctype (or (:ct p0) (machine! nm " of no type")))]
                (if (= :ptr (:k t)) (ctype (:to t)) (machine! nm " of a non-pointer"))))
         int-like? (fn [t] (#{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :ptr :nullptr} (:k t)))
@@ -1806,9 +1866,10 @@
   "__builtin_OP_overflow (a, b, res) and __builtin_OP_overflow_p (a, b, c), their typed kin too (queue 863): the exact result
   in an integer wide enough for it (Go's int64, else crt's signed 128 bits), narrowed to the result's type and stored, 1 when
   widened back it differs; the predicate stores nothing, its third operand evaluated for its effects (build.ae's
-  overflow-call, whose __int128 is the same value). Fault (test/core/kernel/cgo-overflow.c): overflow-narrow, the result is
+  overflow-call, whose __int128 is the same value). bits: the predicate's third operand is a bit-field of that width, the
+  result held to it (cstruct's :c.result-bits; a _Bool's is its type's; fault overflow-bits, test/c/run/builtin-operands.c). Fault (test/core/kernel/cgo-overflow.c): overflow-narrow, the result is
   never found too large."
-  [nm vs]
+  [nm vs bits-of]
   (let [[a b p] vs pred? (str/ends-with? nm "_p")
         op (cond (str/includes? nm "add") '+ (str/includes? nm "sub") '- :else '*)
         rt (if pred? (:ct p) (:to (ctype (or (:ct p) (machine! nm " of a result of no type")))))
@@ -1822,30 +1883,31 @@
         [x y] (map (comp bits :g) [a b])
         exact (long (if (= op '*) (- (+ (long x) (long y)) (if (some unsigned? [a b]) 1 0)) (inc (max (long x) (long y)))))
         ;; an unsigned 64-bit result of an exact one int64 holds: too large only when negative
-        u64? (and (= rg 'uint64) (<= exact 64))
+        fb (when (and bits-of (not= :bool (some-> rt ctype :k))) {:bits bits-of})
+        u64? (and (= rg 'uint64) (<= exact 64) (not fb))
         need (if u64? exact (max exact (long (bits rg))))
         g (cond (<= need 64) 'int64 (<= need 128) (wide-g "s128") :else (machine! nm " of more than 128 bits"))
         x (bind (binary op (conv a g) (conv b g) g))
         ;; the sign alone tells a predicate's 64-bit unsigned one: nothing narrowed
-        n (if (and u64? pred?) {:s []} (bind (conv (assoc x :s []) rg)))
+        n (if (and u64? pred?) {:s []} (let [v (conv (assoc x :s []) rg)] (bind (if fb (assoc v :e (bits-mask (:e v) fb rg)) v))))
         [ps [pe]] (if pred? [(if (effects? p) (evaluated-stmts p) []) [nil]] (seqv [(conv p 'int64)]))
         back (fn [] (:e (conv (assoc n :s []) g)))
         e (cond u64? (list '< (:e x) 0) (= g 'int64) (list '!= (back) (:e x)) :else (list '!= (list '.Cmp (wt-of g) (back) (:e x)) 0))
         e (if (fault? "overflow-narrow") (list 'and e false) e)]
     (merge (merge-flags vs)
            {:e e :g :bool :memw? true :call? false :reads #{(:e x) (:e n)}
-            :s (-> (vec (:s x)) (into ps) (into (:s n)) (into (when-not pred? [(mem-write rg nil pe (:e n))])))})))
+            ;; (the predicate's third operand first, as gcc evaluates them)
+            :s (-> (if pred? (into (vec ps) (:s x)) (into (vec (:s x)) ps)) (into (:s n)) (into (when-not pred? [(mem-write rg nil pe (:e n))])))})))
 
 (defn- classify-value
-  "__builtin_classify_type's constant (queue 863), by its operand's type as the builder gives it; the operand is not evaluated
+  "__builtin_classify_type's constant (queue 863), by its operand's type (build.ae's type-class); the operand is not evaluated
   (a Go variable read by it alone is not read: plain-fn's unread). Fault (test/core/kernel/cgo-builtins.c): classify-float,
   a floating operand is a pointer's class."
   [v]
-  (let [k (if (:ct v) (:k (ctype (:ct v))) (cond (:void v) :void (= :bool (:g v)) :int (int-g? (:g v)) :int (float-g? (:g v)) :double
-                                                 :else (machine! "__builtin_classify_type of no type")))
-        c (case k :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
-                :bitint 18 (:ptr :array) 5 (:float :double :ldouble :float32 :float64) (if (fault? "classify-float") 5 8) :complex 9 :struct 12 :union 13 :fn 10 -1)]
-    (lit-val c 'int32)))
+  (let [t (if (:ct v) (ctype (:ct v)) {:k (cond (:void v) :void (= :bool (:g v)) :int (int-g? (:g v)) :int (float-g? (:g v)) :double
+                                                 :else (machine! "__builtin_classify_type of no type"))})
+        c (build/type-class t)]
+    (lit-val (if (and (= 8 c) (fault? "classify-float")) 5 c) 'int32)))
 
 (def ^:private quiet-compares
   '{"__builtin_isgreater" > "__builtin_isgreaterequal" >= "__builtin_isless" < "__builtin_islessequal" <= "__builtin_islessgreater" <>})
@@ -1905,7 +1967,7 @@
       (= nm "__builtin_prefetch") (prefetch-value vs)
       (= nm "__builtin_classify_type") (classify-value (first vs))
       (contains? quiet-compares nm) (quiet-compare (quiet-compares nm) vs)
-      (re-matches #"__builtin_[su]?(add|sub|mul)l*_overflow(_p)?" nm) (overflow-value nm vs)
+      (re-matches #"__builtin_[su]?(add|sub|mul)l*_overflow(_p)?" nm) (overflow-value nm vs (when-not (fault? "overflow-bits") (:c.result-bits a)))
       (#{"__builtin_shuffle" "__builtin_shufflevector"} nm) (vec-shuffle nm vs ct)
       ;; the frame's queries as the builder lowers them (queue 822, CR4b-Q18 (a)): a return address is ci's constant 0 (its
       ;; machine has none), a frame's address its base, ci's (fp 0): the function then takes t and enters its frame at ci's
@@ -1931,10 +1993,11 @@
             ps (when (:proto ft) (:params ft))]
         (when (some :init-list vs) (machine! "an aggregate argument"))
         (call-value lib (vec (map-indexed (fn [i v] (if (< i (count ps)) (conv v (gtype (nth ps i))) (promoted v))) vs)) g))
-      ;; its other arguments evaluated too (pr85156), right after the first's value
+      ;; its other arguments evaluated too (pr85156; assume_aligned's offset, c2r-silent-1224), right after the first's value.
+      ;; Fault (test/c/run/builtin-operands.c): assume-offset, the offset dropped
       (#{"__builtin_expect" "__builtin_expect_with_probability" "__builtin_assume_aligned"} nm)
       (let [x (conv (first vs) g)
-            more (if (= nm "__builtin_assume_aligned") [] (filter #(or (seq (:s %)) (:call? %)) (rest vs)))]
+            more (if (and (= nm "__builtin_assume_aligned") (fault? "assume-offset")) [] (filter #(or (seq (:s %)) (:call? %)) (rest vs)))]
         (if (empty? more)
           x
           (let [b (bind x)]
@@ -2050,13 +2113,36 @@
       nf)))
 
 (declare op-value*)
+
+(defn- held-operands
+  "The operands vs of an operation marked :c.hold (cstruct's store!: what gives an assigned value after its place), each with an
+  effect or a read of its own bound, so that the place's effects come between them and the operation (a call, a place read);
+  held-value binds any other's."
+  [op vs]
+  (if (#{'core.call 'core.call-indirect 'core.builtin 'place.index 'place.member 'place.arrow 'flat.deref} (op-nm op))
+    (mapv (fn [v] (cond (or (go-const? v) (and (nil? (:e v)) (not (:place v)))) v
+                        (:place v) (let [[s es] (seqv (mapv bind (place-vals v)))]
+                                     (if (empty? es) v
+                                       (let [p (place-with v es)] (if (= :mem (:place p)) (assoc-in p [:addr :s] s) (machine! "a place held before another's effect")))))
+                        (and (agg-named (:g v)) (not (:agg-size v))) (machine! "an aggregate argument held before a place's effect")
+                        :else (merge v (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
+          vs)
+    vs))
+
+(defn- held-value
+  "The value v of the operation op marked :c.hold: where op is no call made at the store (a builtin computed), place or assignment,
+  bound, all of it before the place."
+  [op v]
+  (if (or (:call? v) (:place v) (#{'flat.store 'flat.update} (op-nm op)) (nil? (:e v))) v (assoc (bind v) :ct (:ct v))))
+
 (defn- op-value
   "The value of operation op, its operands' values vs (in operand order), with its C type :ct."
   [op vs]
   (let [late (boolean (and (:c.late (attrs op)) ('#{num.arith num.cmp} (op-nm op)) (= 2 (count vs))))
         v (try (binding [*late* late]
-                 (let [vs (if late (late-first vs) vs)]
-                   (or (nan-builtin op vs) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))))
+                 (let [vs (if late (late-first vs) (if (:c.hold (attrs op)) (held-operands op vs) vs))]
+                   (cond->> (or (nan-builtin op vs) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))
+                     (:c.hold (attrs op)) (held-value op))))
                (catch arbace.lang.ExceptionInfo e
                  (if (and (:cgo/machine (ex-data e)) (not (:op (ex-data e))))
                    (throw (ex-info (str (.getMessage e) " (" (op-nm op) ")") {:cgo/machine true :op true}))
@@ -2216,7 +2302,7 @@
                  (if-let [rs (seq (regions op))]
                    {:e nil :g nil :void true :s (vec (mapcat effect-region rs)) :mem? true :memw? true :call? false}
                    (assoc (first vs) :void true))
-                 (= :bool (:k (chk/unq ct))) (let [x (first vs)] (conv (assoc x :e (cnd x) :g :bool) 'uint8))
+                 (facts/bool-c? ct) (let [x (first vs)] (conv (assoc x :e (cnd x) :g :bool) 'uint8))
                  ;; a Go pointer to the same target, another qualifier (the reference rungs)
                  (gptr? (first vs)) (if (= :ptr (:k (ctype ct))) (assoc (first vs) :ct ct) (machine! "a Go pointer converted"))
                  ;; the value's C type its own (an operand's kept would name the pointee of a cast pointer wrongly)
@@ -2224,7 +2310,7 @@
                       (< (long (widths (gtype ct))) (long (widths (:g (first vs)))))) (first vs)
                  (or (vec-info ct) (vec-of (first vs))) (assoc (vec-bits (first vs) ct) :ct ct)
                  (and (:implicit a) (cx-of (gtype ct)) (not (cx-of (:g (first vs))))) (assoc (conv (first vs) (gtype ct)) :ct ct ::real (first vs))
-                 :else (cond-> (assoc (conv (first vs) (gtype ct)) :ct ct) (and (not (:implicit a)) (or (cx-of (gtype ct)) (float-g? (gtype ct)))) (dissoc ::place)))
+                 :else (cond-> (assoc (own-wrap (conv (first vs) (gtype ct)) (own-op a)) :ct ct) (and (not (:implicit a)) (or (cx-of (gtype ct)) (float-g? (gtype ct)))) (dissoc ::place)))
       core.query (cond
                    (integer? (:value a)) (lit-val (wrap-int (:value a) (gtype ct)) (gtype ct))
                    ;; sizeof of a VLA held as a Go slice: its length (fixed at its declaration, as ci's) times its element's size
@@ -2321,7 +2407,13 @@
                                  :ct ct :g (place-g ct)}
                           (:vd x) (assoc :vd (:vd x)))))))))
       core.init-list {:init-list (vec vs) :els (init-els a vs 1) :ct ct}
-      place.compound-lit {:place :clit :meta (cs/undatum (:c.meta a)) :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
+      place.compound-lit (let [g (when (scalar? ct) (place-g ct)) int? (and g (int-g? g) (not (wide-g? g)) (not (facts/bool-c? ct))) ; (a _Bool's is v != 0: init-expr)
+                               ;; a bit-field's own type's (`(u40){-1}`): its value reduced to it
+                               vs (if (and int? (own-op a)) (mapv #(own-wrap (conv % g) (own-op a)) vs) vs)
+                               ;; an integer's of one constant is that constant when read (`((unsigned long long){-1}) + 1`: Go folds no conversion of it)
+                               v (when (and int? (= 1 (count vs))) (conv (first vs) g))]
+                         {:place :clit :meta (cs/undatum (:c.meta a)) :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)
+                          :cval (when (and v (integer? (:c v)) (empty? (:s v))) v)})
       core.builtin (builtin-value a ct vs)
       core.label-addr (let [c (or (get (:lcodes @*f*) (label-of op)) (machine! "the address of a label of no code"))]
                         (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (if ct (value-g ct) 'int64)))
@@ -2332,9 +2424,9 @@
                   (let [[x y] vs]
                     (if ('#{<< >>} h)
                       ;; a wide count read as its low 64 bits (the builder's conv to long)
-                      (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g)
-                      (binary h (cx-operand x g) (cx-operand y g) g))))))
-      num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D is no place's value (read-place)
+                      (own-wrap (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g) (when (= '<< h) (own-op a)))
+                      (own-wrap (binary h (cx-operand x g) (cx-operand y g) g) (when-not (= '% h) (own-op a))))))))
+      num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (own-wrap (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D is no place's value (read-place)
                   (cond
                     (= h '+) x
                     (cx-of g) (cx-unary h x)
@@ -2345,7 +2437,7 @@
                     (and (contains? x :c) (= h 'bit-not)) (lit-val (wrap-int (.not (biginteger (:c x))) g) g)
                     (= h '-) (assoc x :e (list '- (:e x)) :fmul nil)
                     (= h 'bit-not) (assoc x :e (list 'bit-not (:e x)))
-                    :else (machine! "a unary " h))))
+                    :else (machine! "a unary " h))) (own-op a)))
       num.not (let [x (first vs)] (merge (dissoc x :cc) {:e (list 'not (cnd x)) :g :bool}))
       num.cmp (if (some gptr? vs) (ref-compare (:c.head a) vs) (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [h (:c.head a)
                     ot (if (:c.op-type a) (gtype (:c.op-type a)) (if ('#{== !=} h) 'int64 'uint64))
@@ -2460,20 +2552,30 @@
                          ;; its right side's calls before the variables of its index and pointer expressions. Fault
                          ;; place-late (test/c/run/place-order.c): the value first, as before.
                          pvs (place-vals p)
-                         late? (fault? "place-late")
-                         pvs (if (and (not late?) (effects? v)) (mapv #(if (go-const? %) % (bind %)) pvs) pvs)
-                         v (if (and late? (effects? v) (some #(not (go-const? %)) pvs)) (bind v) v)
+                         ;; where gcc's order is another, the unit's mark says so (cstruct's store!): :value, all of the value
+                         ;; first; :late, its statements first, then the place, then its expression, whose operation
+                         ;; (:c.hold) has its operands bound in them
+                         order (:c.order a)
+                         late? (or (= :value order) (fault? "place-late"))
+                         v0 (if (= :late order) (vec (:s v)) [])
+                         v (if (= :late order) (assoc v :s []) v)
+                         hold? (:c.hold a)
+                         pvs (if (or hold? (= :late order) (and (not late?) (or (effects? v) (and *used* (some effects? pvs))))) (mapv #(if (go-const? %) % (bind %)) pvs) pvs)
+                         v (if (and late? (or order (effects? v)) (some #(not (go-const? %)) pvs)) (bind v) v)
                          [s es] (if late? (seqv (cons v pvs)) (let [[s es] (seqv (conj (vec pvs) v))] [s (cons (last es) (butlast es))]))
                          pl (place-with p (rest es))
                          go-var (= :local (:place p))
-                         out (if (and *used* (not go-var)) (bind {:e (first es) :g (:g p) :s []}) nil)
+                         s (into v0 s)
+                         out (if (and *used* (not go-var) (not hold?)) (bind {:e (first es) :g (:g p) :s []}) nil)
                          s (into (vec s) (:s out))
                          s (conj s (place-write pl (if out (:e out) (first es))))]
+                     ;; an assignment assigned: its object read again, after the place it is assigned to
+                     (if (and hold? *used*) (assoc (place-read pl) :s s :memw? true :writes (into (set (:writes v)) (keep identity [(place-name p)])))
                      (merge (merge-flags (cons v pvs))
                             {:s s :e (if go-var (:name p) (:e out)) :call? false :g (:g p) :mem? (= :mem (:place p))
                              :writes (into (set (:writes v)) (keep identity [(place-name p)]))
                              :memw? (or (:memw? v) (= :mem (:place p)))
-                             :reads (into (set (:reads v)) (keep identity [(place-name p)]))})))))))
+                             :reads (into (set (:reads v)) (keep identity [(place-name p)]))}))))))))
       flat.update (let [[p v] vs h (:c.head a)]
                     (when-not (:place p) (machine! "an update of no place"))
                     (when-not (:g p) (machine! "an aggregate updated"))
@@ -2495,17 +2597,23 @@
                           go-var (= :local (:place p))
                           ;; ci: the value first, then the place read; a place's own values evaluated once
                           ;; (a Go variable a call may change too: Go leaves open whether x += f() reads x first)
-                          v (if (or (and (not go-var) (effects? v)) (and (:call? v) (shared? p))) (bind v) v)
-                          vs0 (:s v) v (assoc v :s [])
+                          v (if (or (= :value (:c.order a)) (and (not go-var) (effects? v)) (and (:call? v) (shared? p))) (bind v) v)
+                          ;; :c.order :place (cstruct): a value of no effect read after the place's (`a[f ()] += g ? h : 3`)
+                          after? (= :place (:c.order a))
+                          vs0 (if after? [] (:s v)) vs1 (if after? (:s v) []) v (assoc v :s [])
                           pvs (mapv #(if (or (:call? %) (:mem? %) (seq (:s %))) (bind %) %) (place-vals p))
                           [ps pes] (seqv pvs)
                           p (place-with p pes)
                           post? (#{'inc! 'dec!} h)
                           old (when (and post? *used*) (bind (place-read p)))
                           cur (place-read p)
-                          new (binary op (cx-operand cur ot) v ot)
+                          ;; (computed at a bit-field's own type / and % alone show it, and a _Bool's test: a store keeps the low bits of any other)
+                          new (binary op (cond-> (cx-operand cur ot) ('#{/ %} op) (own-wrap (own-op a :c.op-own))) v ot)
+                          new (if bool? (own-wrap new (own-op a :c.op-own)) new)
                           new (if bool? (conv (assoc new :e (cnd new) :g :bool) g) (conv new g))
-                          simple (and (#{:local :gelem :gv} (:place p)) (not (:bits p)) (= ot g) (empty? (:s new)) (empty? (:s v)) (not (wide-g? g))
+                          own (when-not (:bits p) (own-op a)) ; an object of such a type (`typeof (s.b + 0) x`)
+                          new (own-wrap new own)
+                          simple (and (#{:local :gelem :gv} (:place p)) (not (:bits p)) (nil? own) (= ot g) (empty? (:s new)) (empty? (:s v)) (not (wide-g? g))
                                       (or (nil? cx) (and (:native cx) ('#{+ -} op) (cx-of (:g v)))))
                           px (when (not= :mem (:place p)) (place-expr p))
                           ;; Go's ++ and -- step by 1: a pointer to a wider pointee steps by += its size
@@ -2520,9 +2628,10 @@
                                  (list 'set! px (arith-op op g) (:e (rounded v)))
                                  :else nil)
                           [ns [ne]] (if stmt [nil nil] (seqv [new]))
-                          s1 (into (into (vec vs0) ps) (:s old))
+                          s1 (into (into (into (vec vs0) ps) vs1) (:s old))
                           s1 (if stmt (conj s1 stmt) (into s1 (conj (vec ns) (place-write p ne))))
-                          out (cond old old
+                          out (cond (:c.hold a) nil
+                                    old old
                                     (and *used* (not go-var)) (bind (place-read p))
                                     :else nil)
                           s1 (if (and out (not old)) (into s1 (:s out)) s1)]
@@ -2545,7 +2654,7 @@
         (if (every? #(empty? (:s %)) rvs)
           (let [[s [ex]] (seqv [x])]
             (merge (merge-flags (cons x rvs))
-                   {:e (reduce #(list (if andp 'and 'or) %1 (cnd %2)) (cnd (assoc x :e ex)) rvs) :g :bool :s s}))
+                   {:e (and-or-chain (if andp 'and 'or) (cons (assoc x :e ex) rvs)) :g :bool :s s}))
           (let [b (bind (assoc x :e (cnd x) :g :bool))
                 t (:e b)]
             (merge (merge-flags (cons x rvs))
@@ -2810,8 +2919,9 @@
 (defn- literal-value
   "A compound literal only read: its value, a Go composite literal (or the scalar), no object made."
   [p]
+  (if-let [v (:cval p)] v
   (let [[s e] (init-expr (:init p) (:ct p)) vs (mapv :v (filter :v (node-leaves (init-node (:init p) (:ct p)) (:ct p))))]
-    (merge (merge-flags vs) {:e e :g (:g p) :s (vec s)})))
+    (merge (merge-flags vs) {:e e :g (:g p) :s (vec s)}))))
 
 (defn- size-expr
   "An array's size n (its declarator's form) as Go's int64: a constant, the name of an object in scope, or + - * / % over them
@@ -3121,19 +3231,22 @@
 (defn- body-of
   "A region's statements as a Go body: a lone block of its own unwrapped (the body is a block already)."
   [r]
-  (let [ops (region-ops r) st (block-stmts ops (HashMap.) (uses-of ops))]
+  (let [;; a ?: of void type, its other branch's a value (`c ? f () : (void)0`): the value is no use, its effect a statement
+        ;; (c2r-silent-1224: `x ? y++ : (void)0` had printed nothing). Fault (test/core/kernel/c-void-cond.c): void-cond
+        st (if (fault? "void-cond") (let [ops (region-ops r)] (block-stmts ops (HashMap.) (uses-of ops))) (effect-region r))]
     (nest (if (and (= 1 (count st)) (seq? (first st)) (= 'do (ffirst st))) (vec (rest (first st))) st))))
 
 (defn- case-values
-  "A case label's values, each a constant expression of Go type g."
-  [lab g]
+  "A case label's values, each a constant expression of Go type g; own: the switch's value's bit-field's own type (cstruct's :c.op-own),
+  which the constants are converted to (`case -1` of an unsigned 40-bit field is its greatest value)."
+  [lab g & [own]]
   (let [rs (regions lab)
         const (fn [r] (let [[cv] (value-region r)
                             ;; the checker's value of an expression the raiser does not fold (1L << 40)
                             k (when-not (contains? cv :c) (cs/undatum (:value (attrs (last (butlast (region-ops r)))))))
                             cv (conv (if (integer? k) (lit-val k (:g cv)) cv) g)]
                         (when-not (contains? cv :c) (machine! "a case of no constant"))
-                        cv))]
+                        (own-wrap cv own)))]
     (case (count rs)
       1 [(:e (const (first rs)))]
       ;; GNU's case range lo ... hi: each value of it, when there are few (Go's case list)
@@ -3158,12 +3271,12 @@
   case label a Go label, its own breaks a goto past its end. goto-pass then opens the blocks a label stands in, as it does a C
   label's (CR4b-Q20 and Q21), and hoists the declarations. Fault (test/core/kernel/cgo-case-block.c): case-default, a value of no
   case falls into the body."
-  [e g ops]
+  [e g ops own]
   (let [end (keyword (str (fresh-name "done")))
         default? (fn [labs] (some #(= 'scf.default (op-nm %)) labs))
         ;; [LABEL OPERATIONS VALUES], a label named by its first value: case0
         groups (vec (for [labs (own-cases ops)
-                          :let [es (vec (mapcat #(case-values % g) (filter #(= 'scf.case (op-nm %)) labs)))
+                          :let [es (vec (mapcat #(case-values % g own) (filter #(= 'scf.case (op-nm %)) labs)))
                                 k (first es)]]
                       [(keyword (str (fresh-name (cond (default? labs) "other" (and (integer? k) (neg? k)) (str "caseMinus" (- k)) (integer? k) (str "case" k) :else "arm"))))
                        labs es]))
@@ -3182,7 +3295,7 @@
   "C's switch over value v, its body's operations ops: Go's switch, each case label a clause, a clause that falls into the next
   ending in fallthrough, a clause's last break dropped; switch-jumps' when a label stands inside a block, or something before
   the first."
-  [v ops]
+  [v ops own]
   (let [g (if (= :bool (:g v)) 'int32 (:g v))
         g (if (and ('#{int8 uint8 int16 uint16} g)
                    (switch-promoted? (widths g) (not (unsigned-g? g)) (mapcat #(case-values % 'int32) (filter #(= 'scf.case (op-nm %)) (apply concat (own-cases ops))))))
@@ -3195,7 +3308,7 @@
     (if (or (not (or (empty? ops) (label? (first ops))))
             (some #(= 'place.local (op-nm %)) ops)
             (some (fn [labs] (some (fn [o] (not-any? #(identical? o %) ops)) labs)) (own-cases ops)))
-      (into (vec s) (switch-jumps e g ops))
+      (into (vec s) (switch-jumps e g ops own))
   (let [groups (case-clauses ops)
         clauses (vec (for [[lab body] groups]
                        (let [st (block-stmts body (HashMap.) (uses-of body))
@@ -3218,7 +3331,7 @@
                          st (if (and falls (not ended-break)) (conj st '(fallthrough)) st)]
                      (if (= 'scf.default (op-nm lab))
                        (with-meta (apply list 'default st) (when (has-break? st #{'break}) {::breaks true}))
-                       (let [es (case-values lab g)]
+                       (let [es (case-values lab g own)]
                          (with-meta (apply list 'case es st) (when (has-break? st #{'break}) {::breaks true}))))))))))))
 
 (defn- parallel-step
@@ -3355,7 +3468,7 @@
       ;; effects, in order, as the valued comma's parts before its last
       scf.comma (vec (mapcat effect-region (regions op)))
       scf.for (loop-stmts op)
-      scf.switch (switch-stmts (first vs) (region-ops (first (regions op))))
+      scf.switch (switch-stmts (first vs) (region-ops (first (regions op))) (own-op a :c.op-own))
       scf.break ['(break)]
       ;; a case label of a switch lowered to jumps (switch-jumps)
       (scf.case scf.default) (let [m (:case-labels @*f*) i (:id (k/op-opts op))]
@@ -3407,7 +3520,7 @@
   (if (:place v)
     (case (:place v)
       ;; a compound literal as a statement: its values' effects
-      :clit (vec (mapcat unused-stmts (remove :desig (get-in v [:init :els]))))
+      :clit (vec (mapcat unused-stmts (facts/list-values (:init v)))) ; (a nested list's too: `(struct t){z++, {z++}};`)
       :mem (if (:g v) (let [r (place-read v)] (conj (vec (:s r)) (list 'set! '_ (:e r)))) (expr-stmt (:addr v)))
       (:gelem :gv :cpart) (let [[s es] (seqv (place-vals v))] (conj (vec s) (list 'set! '_ (place-expr (place-with v es)))))
       ;; a volatile Go variable read alone (CR4b-Q16 (a)); another's read is no access a run can tell, printed as nothing
@@ -3976,7 +4089,6 @@
         labels (set (for [o own :when (= 'cf.label (op-nm o))] (label-of o)))
         left (vec (sort (filter labels (distinct (mapcat #(out-labels (region-ops (first (regions %)))) (filter #(= 'unit.defn (op-nm %)) own))))))
         _ (when (and (seq nested) (not (apply distinct? nested))) (machine! "two nested functions of one name"))
-        _ (facts/nbit-uses! (facts/walk op))
         refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (operands o)))] [(first (results o)) (first (operands o))]))
         ;; a complex object's part is the object read (z = complex(1, imag(z)))
         refs (into refs (for [o all :when (and (= 'num.part (op-nm o)) (refs (first (operands o))))] [(first (results o)) (refs (first (operands o)))]))
@@ -4126,7 +4238,7 @@
             ;; its nested functions' addresses: each an address of this activation's, given back when it ends
             body (into (vec (mapcat (fn [a] (let [drop (list '.DropClosure 'P a)]
                                              [(list ::decl a '(.NewClosure P)) (cond (fault? "nested-stale") drop (fault? "nested-keep") (list 'set! '_ a) :else (list 'defer drop))])) (:closure-vars @*f*))) body)
-            body (fill-closures (nest body))
+            body (read-unread (fill-closures (nest body)))
             _ (when (some #(= ::no-static %) (tree-seq coll? seq body)) (machine! "a string literal with no static"))
             _ (when (and (System/getenv "CGO_DEBUG") (some #(= ::decl %) (tree-seq coll? seq body)))
                 (binding [*out* *err*] (prn :undeclared name body)))
@@ -4382,10 +4494,10 @@
     (when (and l (not= l (:name e))) l)))
 
 (defn- asm-labels "A checked unit's asm labels that are not the C name: {:own {C-NAME SYMBOL} :taken {SYMBOL C-NAME}}." [u]
-  (let [ls (for [r (.values ^java.util.Map (:results u)) e [r (when (map? r) (:entry r))]
-                 :when (and (map? e) (#{:fn :obj} (:kind e)) (:name e))
-                 :let [l (asm-label-of e)] :when l]
-             [(:name e) l])]
+  (let [ls (sort (for [r (.values ^java.util.Map (:results u)) e [r (when (map? r) (:entry r))] ; (:results is keyed by identity)
+                       :when (and (map? e) (#{:fn :obj} (:kind e)) (:name e))
+                       :let [l (asm-label-of e)] :when l]
+                   [(:name e) l]))]
     {:own (into {} ls) :taken (into {} (map (fn [[n l]] [l n]) ls))}))
 
 (defn- label-reason
@@ -4448,6 +4560,9 @@
         [frag fn-frames] (build/fn-frames #(build/unit-fragment u))
         lt ((requiring-resolve 'arbace.c.runtime/link-traced) lib [u])
         cmds (build/read-program (:text lt))
+        ;; fp-flags-1224: Go's own + - * / raise no floating exception fetestexcept could see: refused by name, no silent 0
+        _ (when (= '(fpflags) (first cmds))
+            (throw (ex-info "cgo: the program asks for the floating exceptions (fetestexcept and its kin), which Go's arithmetic does not keep" {:cgo/refused :fp-flags})))
         tr (:trace lt)
         fmap0 (first (:fmaps tr)) smap0 (first (:smaps tr))
         fn-ids (into {} (for [[[kk nm] id] (map vector (:fns frag) fmap0) :when id] [nm (long id)]))

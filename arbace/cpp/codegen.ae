@@ -139,10 +139,12 @@
     (when-not (contains? (:slots @*top*) skey)
       (swap! *top* (fn [t] (-> t (assoc-in [:slots skey] (count (:forms t))) (update :forms conj [::slot skey])))))))
 
-(defn- declare! [^String nm ret ps & {:keys [va nounwind pattrs]}]
+(defn- declare! [^String nm ret ps & {:keys [va nounwind pattrs weak]}]
   (when-not (contains? (:declared @*top*) nm)
     (swap! *top* update :declared conj nm)
-    (add-top! (apply list 'llvm/declare (gsym nm) ret (cond-> (mapv (fn [t i] (into [t] (nth pattrs i nil))) ps (range)) va (conj '&)) (when nounwind [:attrs [:nounwind]])))))
+    ;; (cpp-silent-1224: a weak function's declaration extern_weak, its address null when nothing defines it)
+    (add-top! (apply list 'llvm/declare (gsym nm) ret (cond-> (mapv (fn [t i] (into [t] (nth pattrs i nil))) ps (range)) va (conj '&))
+                     (concat (when weak [:linkage :extern_weak]) (when nounwind [:attrs [:nounwind]]))))))
 
 ;; (cpp-s12, CP382 (a): a wide or Unicode literal's global, its code units as an array of i16 or i32, clang's
 ;; GetAddrOfConstantStringFromLiteral: the same `.str` numbering, all zero as zeroinitializer, aligned to the unit)
@@ -338,13 +340,55 @@
   [t]
   (let [t (abi/unq t)] (and (abi/class? t) (abi/empty-class? (:id t)))))
 
-(defn- memset! [dst ^long n]
+(defn- memset! [dst ^long n & [b]]
   (declare! "llvm.memset.p0.i64" 'void '[ptr i8 i64 i1])
-  (emit! (list 'call 'void (gsym "llvm.memset.p0.i64") [['ptr dst] ['i8 0] ['i64 n] ['i1 false]])))
+  (emit! (list 'call 'void (gsym "llvm.memset.p0.i64") [['ptr dst] ['i8 (or b 0)] ['i64 n] ['i1 false]])))
 
 (defn- elem-type [t] (let [t (abi/unq t)] (if (or (abi/scalar? t) (abi/ref? t)) (abi/llvm-type t) (list 'array (abi/size-of t) 'i8))))
 
 (defn- zero-of [t] (let [l (abi/llvm-type t true)] (cond (abi/mfn-ptr? (abi/unq t)) 'zeroinitializer (abi/mptr? (abi/unq t)) -1 (= l 'ptr) 'null (#{'float 'double 'x86_fp80} l) (list 'fp "0.000000e+00") (= l 'i1) false :else 0)))
+
+;; (cpp-diff-5-1224: a zero-initialized object ([dcl.init.general]/6) that holds pointers to data members: each one null, -1 and not
+;; zero, Itanium 2.3. `S s;` at namespace scope, `S s = {1};`, `new S()`, `DP a[3] = {0}`: `s.d == 0` had been false, without a word)
+(defn- null-slots
+  "The offsets of the pointers to data members in a zero-initialized object of type `t`; a union's first member's."
+  [t]
+  (let [u (abi/unq t)]
+    (cond
+      (abi/mptr? u) (if (abi/mfn-ptr? u) [] [0])
+      (abi/arr? u) (let [in (null-slots (:of u)) es (long (abi/size-of (:of u)))]
+                     (if (empty? in) [] (vec (for [i (range (long (or (:n u) 0))) o in] (+ (* (long i) es) (long o))))))
+      (abi/class? u) (let [c (abi/cls (:id u)) l (abi/layout (:id u))
+                           at (fn [off t] (when off (map #(+ (long off) (long %)) (null-slots t))))]
+                       (vec (distinct (concat (mapcat (fn [o b] (at o {:k :class :id (:cls b)})) (:bases l) (:bases c))
+                                              (mapcat (fn [[v o]] (at o {:k :class :id v})) (:vbases l))
+                                              (mapcat (fn [o fd] (when-not (or (:bits fd) (abi/ref? (:ty fd))) (at o (:ty fd))))
+                                                      (:fields l) (if (:union c) (take 1 (:fields c)) (:fields c)))))))
+      :else [])))
+
+(defn- with-null-slots
+  "The constant leaves `leaves` of an object of type `t` at `off`, and null for each pointer to data member they leave out."
+  [t leaves ^long off]
+  (let [zs (null-slots t)]
+    (if (empty? zs) leaves
+      (let [os (set (map first leaves))]
+        (vec (concat leaves (for [z zs :let [o (+ off (long z))] :when (not-any? os (range o (+ o 8)))] [o 'i64 -1])))))))
+
+(declare zero-constant add-top! gsym)
+
+(defn- zero-object!
+  "Zero-initializes the object of type `t` at `dst`."
+  [dst t]
+  (let [zs (null-slots t) n (long (abi/size-of t))]
+    (cond (empty? zs) (memset! dst n)
+          (= n (* 8 (count zs))) (memset! dst n -1)
+          (> (count zs) 16) (let [nm (loop [i 0] (let [n (str "__null." i)] (if (contains? (:const-locals @*top*) n) (recur (inc i)) n))) ; (copied from a constant)
+                                  [ct cv] (zero-constant t n)]
+                              (swap! *top* update :const-locals (fnil conj #{}) nm)
+                              (add-top! (list 'llvm/global (gsym nm) ct cv :linkage :private :unnamed-addr :unnamed_addr :constant true :align (abi/align-of t)))
+                              (memcpy! dst (gsym nm) n))
+          :else (do (memset! dst n)
+                    (doseq [z zs] (emit! (list 'store ['i64 -1] ['ptr (offset! dst (long z))] :align 8)))))))
 
 (defn- zero-mem "A scalar's zero as memory holds it (bool an i8 0)." [t] (let [z (zero-of t)] (if (false? z) 0 z)))
 
@@ -369,24 +413,41 @@
 (defn- takes-vtt? "The base-object constructor or destructor of a class with virtual bases: a VTT after this." [f v]
   (and (#{:ctor :dtor} (:kind f)) (vb-class? (:cls f)) (= 2 (fn-variant f v))))
 
+(defn- drops-args?
+  "cpp-inherit-virtual-1224: the base-object variant (CI2) of a constructor inherited through a virtual base (sema's
+  :inh-vb), which takes no parameters but the VTT: the virtual base is the complete object's to construct (clang's
+  CodeGenTypes::inheritingCtorHasParams)."
+  [f v]
+  (and (= :ctor (:kind f)) (some? (:inh-vb f)) (takes-vtt? f v)))
+
 ;; The calling convention (CODEGEN.md's P3, decided (b)): scalars and references as clang passes them; a class whose
 ;; copy and destruction are trivial by the SysV psABI's classes (arbace.cpp.abi/classify-class) in up to two registers'
 ;; eightbytes, as separate arguments and as a return value of one type or a struct of two, an empty one not at all, a
 ;; MEMORY one (and one that no longer fits the six integer and eight SSE registers) by address; a class with a
 ;; non-trivial copy or destructor by the address of the caller's copy, its result by sret
 
+;; (cpp-abi-2-1224: an SSE with SSEUP part, a __float128's vector register, fp128; an X87 one, a result in %st0, x86_fp80)
 (defn- part-ltype [[c ^long b]]
-  (if (= c :sse) (if (<= b 4) 'float 'double) (case b 1 'i8 2 'i16 (3 4) 'i32 'i64)))
+  (case c
+    :sse (if (<= b 4) 'float 'double)
+    :sseup 'fp128
+    :x87 'x86_fp80
+    (case b 1 'i8 2 'i16 (3 4) 'i32 'i64)))
+
+;; (cpp-abi-2-1224: the byte offset of the part `i`: its third element where it has one (cpp-silent-1224's second eightbyte
+;; alone, at 8), else eightbytes 8 apart, x87 ones 16, _Complex long double's two in %st0 and %st1)
+(defn- part-off ^long [parts ^long i]
+  (long (or (get (nth parts i) 2) (* i (if (= :x87 (first (first parts))) 16 8)))))
 
 (defn- class-pass
-  "How a class type passes by value: :ignore, :ind (by address) or the eightbytes' parts."
-  [t]
+  "How a class type passes by value (`ret?`: is returned): :ignore, :ind (by address) or the eightbytes' parts."
+  [t & [ret?]]
   (let [id (:id (abi/unq t))]
     ;; (queue 378: the Itanium ABI's "non-trivial for the purposes of calls", the copy and move constructors and the destructor,
     ;; sema/trivial-for-call?; before, the copy constructors and the destructor alone)
     (if (sema/trivial-for-call? id)
       ;; (and a base's or member's not trivial for calls, the psABI's MEMORY: byval, as clang's x86-64 classification gives it)
-      (let [c (if (sema/call-memory? id) :memory (abi/classify-class id))] (if (= :memory c) :ind c))
+      (let [c (if (sema/call-memory? id) :memory (abi/classify-class id ret?))] (if (= :memory c) :ind c))
       :ind)))
 
 (defn- byval-class? [t] (let [id (:id (abi/unq t))] (sema/trivial-for-call? id)))
@@ -395,7 +456,13 @@
   "{:ret llvm-type :ret-k :sret|:regs|:ignore|:direct :ret-parts :ps [llvm-types] :params [{:k :direct|:regs|:ind|:ignore
   :parts}]} of a function type (`this?`: a method's object first; `vtt?`: a VTT after it)."
   [ret-t ps-t this? & [vtt?]]
-  (let [rc (when (abi/class? (abi/unq ret-t)) (class-pass ret-t))
+  (let [cx-ret (= :complex (:k (abi/unq ret-t)))
+        rc (cond (abi/class? (abi/unq ret-t)) (class-pass ret-t true)
+                 ;; (cpp-abi-2-1224: a GNU complex result in its registers, abi/classify-complex; before, an array of bytes. One
+                 ;; of the psABI's MEMORY, _Complex __float128, is refused)
+                 cx-ret (let [c (abi/classify-complex ret-t true)]
+                          (when (= :memory c) (fail :type "a _Complex of more than 16 bytes returned by value"))
+                          c))
         ret-k (cond (nil? rc) :direct (= :ind rc) :sret (= :ignore rc) :ignore :else :regs)
         ints (atom (- 6 (if (= ret-k :sret) 1 0) (if this? 1 0) (if vtt? 1 0)))
         sses (atom 8)
@@ -416,12 +483,37 @@
                                     (if (and (<= ni (max 0 (long @ints))) (<= ns (max 0 (long @sses))))
                                       (do (swap! ints - ni) (swap! sses - ns) {:k :regs :parts c})
                                       {:k :ind :t 'ptr :attrs [(list :byval (list 'array (abi/size-of t) 'i8)) (list :align (max 8 (abi/align-of t)))]}))))
+                        ;; (cpp-abi-2-1224: a GNU complex value as a class of its two parts passes, abi/classify-complex: _Complex float
+                        ;; one SSE register, _Complex double two, _Complex long double on the stack (byval); before, an array of
+                        ;; bytes, its parts in integer registers one byte each)
+                        (= :complex (:k (abi/unq t)))
+                        (let [c (abi/classify-complex t false)
+                              mem {:k :ind :t 'ptr :cx true :attrs [(list :byval (list 'array (abi/size-of t) 'i8)) (list :align (max 8 (abi/align-of t)))]}]
+                          (if (= :memory c)
+                            mem
+                            (let [ni (count (filter #(= :integer (first %)) c)) ns (- (count c) ni)]
+                              (if (and (<= ni (max 0 (long @ints))) (<= ns (max 0 (long @sses))))
+                                (do (swap! ints - ni) (swap! sses - ns) {:k :regs :parts c :cx true})
+                                mem))))
+                        ;; (cpp-silent-1224: each scalar's registers as the psABI classifies it, §3.2.3: a long double X87, in memory,
+                        ;; none; half, bfloat and __float128 one SSE register; __int128 and a member function pointer two integer
+                        ;; ones, or none when two are not left (the whole argument on the stack); before, every one but float and
+                        ;; double took one integer register, so a class after six long doubles went byval, clang's in registers)
+                        ;; (a32a3ed's review, g8/mf: a member function pointer when two are not left goes by the address of a copy, byval,
+                        ;; as clang's getIndirectResult writes it -- it is an aggregate for the ABI, isAggregateTypeForABI --; it had been
+                        ;; written as its {i64, i64}, which the back end splits, half in the last register and half on the stack)
                         :else (let [lt (abi/llvm-type t true)]
-                                (if (#{'float 'double} lt) (swap! sses dec) (swap! ints dec))
-                                {:k :direct :t lt}))))]
+                                (if (and (= '(struct i64 i64) lt) (= :mptr (:k (abi/unq t))) (< (long @ints) 2))
+                                  {:k :ind :t 'ptr :mptr true :attrs [(list :byval '(struct i64 i64)) (list :align 8)]}
+                                  (do
+                                    (cond (#{'float 'double 'half 'bfloat 'fp128} lt) (swap! sses dec)
+                                          (= 'x86_fp80 lt) nil
+                                          (#{'i128 '(struct i64 i64)} lt) (when (>= (long @ints) 2) (swap! ints - 2))
+                                          :else (swap! ints dec))
+                                    {:k :direct :t lt}))))))]
     {:ret (case ret-k :direct (if (abi/ref? ret-t) 'ptr (abi/llvm-type ret-t true)) (:sret :ignore) 'void
                 :regs (if (= 1 (count rc)) (part-ltype (first rc)) (apply list 'struct (map part-ltype rc))))
-     :ret-k ret-k :ret-parts (when (= ret-k :regs) rc)
+     :ret-k ret-k :ret-parts (when (= ret-k :regs) rc) :cx-ret cx-ret
      :ps (vec (concat (when (= ret-k :sret) ['ptr]) (when this? ['ptr]) (when vtt? ['ptr])
                       (mapcat (fn [p] (case (:k p) :regs (map part-ltype (:parts p)) :ignore [] [(:t p)])) params)))
      :pattrs (vec (concat (when (= ret-k :sret) [[]]) (when this? [[]]) (when vtt? [[]])
@@ -436,7 +528,7 @@
   "[ret-type param-types variadic plan] of a function (its variant `v`) as this code generator calls it: sret first,
   this, the VTT, the parameters."
   [f & [v]]
-  (let [plan (sig-plan (:ret (:ty f)) (:ps (:ty f)) (boolean (and (:cls f) (not (:static f)))) (takes-vtt? f v))]
+  (let [plan (sig-plan (:ret (:ty f)) (if (drops-args? f v) [] (:ps (:ty f))) (boolean (and (:cls f) (not (:static f)))) (takes-vtt? f v))]
     [(:ret plan) (:ps plan) (:va (:ty f)) plan]))
 
 (declare val! emit! alloca! memcpy!)
@@ -444,19 +536,21 @@
 (defn- coerce-out!
   "The eightbytes of the object at `addr` (`size` bytes) as [[type value] ...]."
   [addr parts ^long size]
-  (let [buf (alloca! '(array 16 i8) 8)]
+  (let [buf (alloca! (if (= :x87 (first (first parts))) (list 'array (* 16 (count parts)) 'i8) '(array 16 i8)) 8)]
     (memcpy! buf addr size)
     (vec (map-indexed (fn [i p] (let [t (part-ltype p)
-                                      a (if (zero? i) buf (val! (list 'getelementptr :inbounds 'i8 ['ptr buf] ['i64 8])))]
+                                      o (part-off parts i)
+                                      a (if (zero? o) buf (val! (list 'getelementptr :inbounds 'i8 ['ptr buf] ['i64 o])))]
                                   [t (val! (list 'load t ['ptr a] :align 8))]))
                       parts))))
 
 (defn- coerce-in!
   "Stores the eightbytes' values `vs` into the object at `addr` (`size` bytes)."
   [vs parts addr ^long size]
-  (let [buf (alloca! '(array 16 i8) 8)]
+  (let [buf (alloca! (if (= :x87 (first (first parts))) (list 'array (* 16 (count parts)) 'i8) '(array 16 i8)) 8)]
     (doseq [[i p v] (map vector (range) parts vs)]
-      (let [a (if (zero? i) buf (val! (list 'getelementptr :inbounds 'i8 ['ptr buf] ['i64 8])))]
+      (let [o (part-off parts i)
+            a (if (zero? o) buf (val! (list 'getelementptr :inbounds 'i8 ['ptr buf] ['i64 o])))]
         (emit! (list 'store [(part-ltype p) v] ['ptr a] :align 8))))
     (memcpy! addr buf size)))
 
@@ -486,6 +580,9 @@
   [fid & [v]]
   (let [f (sema/fnd fid) c1 (when (and (= 1 v) (#{:ctor :dtor} (:kind f))) (abi/mangle-fn f 1))
         v (fn-variant f (or v 2)) nm (fn-name fid v)]
+    ;; (cpp-packed-ref-1224: an implicit or defaulted member that copies a packed field of a class not copied trivially, sema's
+    ;; :packed-bad, is refused where it is wanted, as g++ refuses it at its definition; never wanted, it is taken: a99929's g5.cpp)
+    (when-let [m (:packed-bad f)] (fail :init m))
     (when c1 (swap! *top* update :c1 (fnil conj #{}) c1))
     (when-not (contains? (:wanted @*top*) [fid v])
       (swap! *top* update :wanted conj [fid v])
@@ -496,7 +593,7 @@
                          (extern-inst? f) (not (:always-inline f)))))
         (do (when-not *eager-want* (reserve! nm))
             (swap! *top* update :queue conj [fid v]))
-        (let [[r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan)))))
+        (let [[r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan) :weak (:weak f)))))
     (gsym nm)))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -559,6 +656,14 @@
 
 (declare slot! add-top! gsym)
 
+(declare array-constant leaves-constant)
+
+(defn- zero-constant
+  "[type value] of a zero-initialized static object of type `t`, no scalar, of `s` bytes (null-slots)."
+  [t s]
+  (let [ls (if (abi/ref? t) [] (with-null-slots t [] 0))]
+    (if (empty? ls) [(list 'array s 'i8) 'zeroinitializer] (or (array-constant t ls s) (leaves-constant ls s)))))
+
 (defn- extended-slot!
   "The storage of the temporary the map `x` makes: a static object's for a static variable's."
   [x ty]
@@ -569,15 +674,15 @@
                   (when (pos? k) (str/upper-case (Long/toString (dec k) 36))) "_")]
       (when (:tls *static*) (fail :tls "a temporary a thread-local variable extends"))
       (swap! (:n *static*) inc)
-      (add-top! (list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (list 'array s 'i8))
-                      (if (abi/scalar? (abi/unq ty)) (zero-mem ty) 'zeroinitializer) :linkage (:linkage *static*) :align a))
+      (add-top! (list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (first (zero-constant ty s)))
+                      (if (abi/scalar? (abi/unq ty)) (zero-mem ty) (second (zero-constant ty s))) :linkage (:linkage *static*) :align a))
       (gsym nm))))
 
 (declare emit-rv emit-lv emit-into emit-init call-dtor! eh-typeinfo! dealloc-call!)
 
 (defn- nontrivial-dtor? [cid] (and cid (not (sema/trivial-dtor? cid))))
 
-(declare call-insn! push-cleanup!)
+(declare call-insn! push-cleanup! call!)
 
 (defn- run-cleanup! [c]
   (cond
@@ -586,6 +691,8 @@
     (:stackrestore c) (let [sp (val! (list 'load 'ptr ['ptr (:stackrestore c)] :align 8))]
                         (declare! "llvm.stackrestore.p0" 'void '[ptr])
                         (emit! (list 'call 'void (gsym "llvm.stackrestore.p0") [['ptr sp]])))
+    ;; (cpp-silent-1224: GNU's cleanup(f) on an automatic variable, f(&v) when its scope is left, normally or by an exception)
+    (:call-fn c) (call! (:call-fn c) nil [{:done ['ptr (:addr c)]}] nil false)
     (:end-catch c) (do (declare! "__cxa_end_catch" 'void []) (call-insn! 'void 'void (gsym "__cxa_end_catch") [] (not (:might-throw c))))
     :else
   (cond
@@ -954,10 +1061,13 @@
         ;; from the declared ones (clang's X86_64ABIInfo::computeInfo classifies the variadic arguments alike); the call's
         ;; type stays the declared prototype's
         xs (drop (count (:ps ft)) inits)
-        aplan (if (some :va-ty xs)
+        ;; (cpp-abi-2-1224, a32a's and a7ac's reviews: and a GNU complex value, classified as a fixed parameter of its type is,
+        ;; abi/classify-complex -- `f(1, c, 3, 4.0)` of a _Complex double c two doubles, as clang's; it had passed [16 x i8])
+        cx? (fn [x] (= :complex (some-> x :e :ty abi/unq :k)))
+        aplan (if (some #(or (:va-ty %) (cx? %)) xs)
                 (sig-plan (:ret ft) (concat (:ps ft) (map #(or (:va-ty %) (:ty (:e %))) xs)) (some? obj) (some? vtt))
                 plan)
-        aps (vec (concat (:ps ft) (map :va-ty xs)))
+        aps (vec (concat (:ps ft) (map #(or (:va-ty %) (when (cx? %) (:ty (:e %)))) xs)))
         vals (arg-values aps inits)
         plan* plan
         plan aplan
@@ -965,9 +1075,18 @@
                          (map-indexed (fn [i [t v]]
                                         (let [pp (nth (:params plan) i nil)]
                                           (case (:k pp)
-                                            :regs (coerce-out! v (:parts pp) (abi/size-of (nth aps i)))
+                                            ;; (cpp-abi-2-1224: a complex value spilled to a slot, its parts read from there or the slot passed byval)
+                                            :regs (coerce-out! (if (:cx pp) (let [s (slot! (abi/unq (nth aps i)))] (store! (nth aps i) v s) s) v) (:parts pp) (abi/size-of (nth aps i)))
                                             :ignore []
-                                            [(vec (concat [t] (:attrs pp) [v]))])))
+                                            (cond
+                                              (:cx pp)
+                                              [(vec (concat ['ptr] (:attrs pp) [(let [s (slot! (abi/unq (nth aps i)))] (store! (nth aps i) v s) s)]))]
+                                              (:mptr pp)
+                                              ;; (a member function pointer by the address of its copy, sig-plan's byval)
+                                              (let [s (alloca! '(struct i64 i64) 8)]
+                                                (emit! (list 'store ['(struct i64 i64) v] ['ptr s] :align 8))
+                                                [(vec (concat ['ptr] (:attrs pp) [s]))])
+                                              :else [(vec (concat [t] (:attrs pp) [v]))]))))
                                       vals)))
         plan plan*
         args (vec (concat (when (= :sret (:ret-k plan)) [['ptr dest]]) (when obj [['ptr obj]]) (when vtt [['ptr vtt]]) args))
@@ -977,16 +1096,23 @@
     (case (:ret-k plan)
       :regs (let [parts (:ret-parts plan)
                   vs (if (= 1 (count parts)) [r] (vec (for [i (range (count parts))] (val! (list 'extractvalue [ret r] i)))))]
-              (coerce-in! vs parts dest (abi/size-of (:ret ft)))
-              nil)
+              ;; (cpp-abi-2-1224: a complex result through a slot of its own, its value loaded)
+              (if (:cx-ret plan)
+                (let [s (slot! (abi/unq (:ret ft)))] (coerce-in! vs parts s (abi/size-of (:ret ft))) (load! (:ret ft) s))
+                (do (coerce-in! vs parts dest (abi/size-of (:ret ft))) nil)))
       :ignore nil
       r)))
+
+;; (cpp-silent-1224) whether the code being written is one no execution reaches though clang writes it (a while (false)'s body)
+(def ^:dynamic *dead-code* false)
 
 (defn- call!
   "Calls the function `fid` (the object's address `obj` for a method, `dest` for a class result) with the parameters'
   initializers; the result's operand (an address for a reference result)."
   [fid obj inits dest virtual]
   (let [f (sema/fnd fid)
+        ;; (cpp-silent-1224: a call of a function declared with GNU's error attribute, g++'s and clang's error at -O0: refused by name)
+        _ (when (and (:error-attr f) (not *dead-code*)) (fail :attr "a call of " (:name f) ", declared with the error attribute"))
         ;; a base subobject's constructor or destructor (*as-base*: its VTT): the base-object variant
         ab (when (#{:ctor :dtor} (:kind f)) *as-base*)
         v (if (and ab (vb-class? (:cls f))) 2 1)
@@ -1007,14 +1133,22 @@
         (when-not (abi/empty-class? (:cls f)) (memcpy! obj src (abi/size-of {:k :class :id (:cls f)})))
         obj)
       :else
-      (let [plan (nth (fn-sig f v) 3)
+      (let [;; (cpp-inherit-virtual-1224: a CI2 that drops its arguments called with them, a base's mem-initializer `V2(x)`:
+            ;; they are evaluated and passed beyond its parameters, as clang's EmitCXXConstructorCall writes the call; with
+            ;; none, an inheriting constructor's own call of it, CI2 alone)
+            full (and (drops-args? f v) (seq inits))
+            plan (if full
+                   (sig-plan (:ret (:ty f)) (:ps (:ty f)) true true)
+                   (nth (fn-sig f v) 3))
+            ft (if (and (drops-args? f v) (not full)) (assoc (:ty f) :ps []) (:ty f))
             ;; (a virtual destructor called explicitly: its complete-object slot, D1)
             callee (if virtual (vcall-target (:cls f) fid (when (= :dtor (:kind f)) 1) obj) (want-fn! fid (if ab 2 v)))]
         (let [r (binding [*as-base* nil]
-                  (emit-call! plan callee va (:ty f) inits (when (and (:cls f) (not (:static f))) obj) dest (nothrow-fn? f)
+                  (emit-call! plan callee va ft inits (when (and (:cls f) (not (:static f))) obj) dest (nothrow-fn? f)
                               (when (takes-vtt? f v) (:vtt ab))))]
-          ;; a function that does not return: the block ends (G5c; clang's EmitCall, the unreachable after the call)
-          (when (and (:noreturn f) (abi/void? (abi/unq (:ret (:ty f))))) (emit! '(unreachable)))
+          ;; a function that does not return: the block ends (G5c; clang's EmitCall, the unreachable after the call). Not a virtual
+          ;; call (cpp-dead-case-1224, main's review b01): its overrider may return, as g++ goes on after it, whichever spelling
+          (when (and (not virtual) (:noreturn f) (abi/void? (abi/unq (:ret (:ty f))))) (emit! '(unreachable)))
           r)))))
 
 ;; queue 392: a virtual call whose object's dynamic type is known is a direct one, as clang's EmitCXXMemberOrOperatorMemberCallExpr
@@ -1266,26 +1400,51 @@
       (let [s (abi/signed? t)]
         (val! (list 'icmp (case o "<" (if s :slt :ult) ">" (if s :sgt :ugt) "<=" (if s :sle :ule) ">=" (if s :sge :uge) "==" :eq "!=" :ne) lt a b))))))
 
-(defn- pow2 ^java.math.BigDecimal [^long e]
-  (if (neg? e)
-    (.divide java.math.BigDecimal/ONE (java.math.BigDecimal. (.pow java.math.BigInteger/TWO (int (- e)))))
-    (java.math.BigDecimal. (.pow java.math.BigInteger/TWO (int e)))))
+(defn- times2
+  "`bd` times 2^k, exactly (a power of two's reciprocal terminates)."
+  ^java.math.BigDecimal [^java.math.BigDecimal bd ^long k]
+  (if (neg? k)
+    (.divide bd (java.math.BigDecimal. (.shiftLeft java.math.BigInteger/ONE (int (- k)))))
+    (.multiply bd (java.math.BigDecimal. (.shiftLeft java.math.BigInteger/ONE (int k))))))
 
 (defn fp80-hex
   "The x86 80-bit extended value nearest the decimal `s` (or the BigDecimal), as LLVM 23 writes it: f0x, then the sign
-  and the biased exponent (4 hex digits) and the 64-bit significand with its integer bit (16)."
+  and the biased exponent (4 hex digits) and the 64-bit significand with its integer bit (16). (cpp-silent-1224: the exponent
+  estimated from the decimal's digits, then corrected, where it had been sought a step at a time from the double's -- 1e-4950L,
+  whose double is 0, ran out of memory --; below the normal range the denormal, exponent field 0, and a value beyond the
+  largest an infinity, as APFloat rounds them, where the biased exponent had been written out of its field; its siblings, one
+  conversion each and the same rounding edges, arbace.cpp.lower/fp80-range and arbace.kernel.llvm.emit/f80-hex, x87-inf-1224)"
   ^String [x]
-  (let [^java.math.BigDecimal bd (if (instance? java.math.BigDecimal x) x (java.math.BigDecimal. ^String (str/replace (str x) #"[lLfF]$" "")))]
+  (let [^java.math.BigDecimal bd (if (instance? java.math.BigDecimal x) x (java.math.BigDecimal. ^String (str/replace (str x) #"[lLfF]$" "")))
+        neg (or (neg? (.signum bd)) (and (zero? (.signum bd)) (str/starts-with? (str/trim (str x)) "-")))
+        sign (if neg 0x8000 0)
+        bd (.abs bd)]
     (if (zero? (.signum bd))
-      (if (str/starts-with? (str x) "-") "f0x80000000000000000000" "f0x00000000000000000000")
-      (let [neg (neg? (.signum bd)) ^java.math.BigDecimal bd (.abs bd)
-            e (loop [e (long (Math/getExponent (.doubleValue bd)))]
-                (cond (neg? (.compareTo bd (pow2 e))) (recur (dec e))
-                      (>= (.compareTo bd (pow2 (inc e))) 0) (recur (inc e))
-                      :else e))
-            ^java.math.BigInteger m (.toBigInteger (.setScale (.multiply bd (pow2 (- 63 e))) 0 java.math.RoundingMode/HALF_EVEN))
-            [m e] (if (>= (.bitLength m) 65) [(.shiftRight m 1) (inc e)] [m e])]
-        (format "f0x%04X%016X" (bit-or (if neg 0x8000 0) (+ (long e) 16383)) m)))))
+      (format "f0x%04X%016X" sign 0)
+      (let [;; 2^e <= bd < 2^(e+1): from log10(bd) in [precision - scale - 1, precision - scale), then corrected; (a9a3's F1) an
+            ;; estimate far beyond the range clamped before any power of two is built, the infinity or the signed zero APFloat gives
+            ;; (1e100000L had built 2^332000 and more, gen out of memory)
+            e0 (long (Math/floor (* (- (.precision bd) (.scale bd) 1) 3.321928094887362)))
+            e (cond (> e0 16400) 16400
+                    (< e0 -16470) -16470
+                    :else (loop [e e0]
+                            (cond (neg? (.compareTo bd (times2 java.math.BigDecimal/ONE e))) (recur (dec e))
+                                  (>= (.compareTo bd (times2 java.math.BigDecimal/ONE (inc e))) 0) (recur (inc e))
+                                  :else e)))
+            rnd (fn [^long k] (.toBigInteger (.setScale (times2 bd k) 0 java.math.RoundingMode/HALF_EVEN)))]
+        (cond
+          (>= e 16400) (format "f0x%04X%016X" (bit-or sign 0x7FFF) (.shiftLeft java.math.BigInteger/ONE 63))
+          (<= e -16470) (format "f0x%04X%016X" sign 0)
+          (< e -16382)
+          ;; a denormal: the significand bd * 2^(16382 + 63), exponent field 0; rounded up to 2^63, the least normal (field 1)
+          (let [^java.math.BigInteger m (rnd (+ 16382 63))]
+            (format "f0x%04X%016X" (bit-or sign (if (>= (.bitLength m) 64) 1 0)) m))
+          :else
+          (let [^java.math.BigInteger m (rnd (- 63 e))
+                [m e] (if (>= (.bitLength m) 65) [(.shiftRight m 1) (inc e)] [m e])]
+            (if (> (long e) 16383)
+              (format "f0x%04X%016X" (bit-or sign 0x7FFF) (.shiftLeft java.math.BigInteger/ONE 63))
+              (format "f0x%04X%016X" (bit-or sign (+ (long e) 16383)) m))))))))
 
 (defn- fp-const [t ^double v & [lit]]
   (when (#{:float16 :float128} (abi/bn (abi/unq t))) (fail :codegen "a constant of " (name (abi/bn (abi/unq t)))))
@@ -1378,7 +1537,7 @@
     (push-temp-cleanup! (:id (abi/unq (:ty e))) t e)
     t))
 
-(declare folds-to short-circuit-branches! cond-branches2!)
+(declare folds-to short-circuit-branches! cond-branches2! ir-dead switch-dead-items)
 
 (defn- short-circuit! [e]
   ;; a left operand that folds (ScalarExprEmitter::VisitBinLAnd, VisitBinLOr): the right one alone, or a constant
@@ -1407,20 +1566,29 @@
     (f (if k (:then e) (:else e)))
     (cond-branches2! e f t)))
 
+(defn- ir-dead
+  "cpp-silent-1224: the side of a branch on `c` that no execution reaches when `c` is a constant in the IR clang writes at -O0 though it
+  does not fold (sema's ir-folds: `__builtin_constant_p(n)`, `nullptr`): :then, :else or nil. A call there of a function with GNU's error
+  attribute is taken (*dead-code*), as g++ and clang++ take it; the branch is written as before."
+  [c]
+  (when (nil? (folds-to c))
+    (when-let [v (sema/ir-folds c)] (if (zero? (long v)) :then :else))))
+
 (defn- cond-branches2! [e f t]
   (let [lt (new-label "cond.true") lf (new-label "cond.false") le (new-label "cond.end")
-        c (emit-rv (:c e))]
+        c (emit-rv (:c e))
+        dead (ir-dead (:c e))]
     (condbr! c lt lf)
     (begin! lt)
     (if-let [k (some #(when (#{:throw :rethrow} (:op (% e))) %) (when-not (abi/void? (abi/unq (:ty e))) [:then :else]))]
       ;; (cpp-diff-1223: an operand that throws gives no value, [expr.cond]/2.1; the other's is the operator's)
-      (let [arm (fn [x] (binding [*cond* (inc (long *cond*))] (if (= x k) (do (emit-rv (x e)) nil) (let [v (f (x e))] (br! le) v))))
+      (let [arm (fn [x] (binding [*cond* (inc (long *cond*)) *dead-code* (or *dead-code* (= dead x))] (if (= x k) (do (emit-rv (x e)) nil) (let [v (f (x e))] (br! le) v))))
             a (arm :then) _ (do (close-block!) (start! lf)) b (arm :else)]
         (close-block!) (start! le)
         (if (= k :then) b a))
-    (let [a (binding [*cond* (inc (long *cond*))] (f (:then e))) fa (:label @*f*)]
+    (let [a (binding [*cond* (inc (long *cond*)) *dead-code* (or *dead-code* (= dead :then))] (f (:then e))) fa (:label @*f*)]
       (br! le) (close-block!) (start! lf)
-      (let [b (binding [*cond* (inc (long *cond*))] (f (:else e))) fb (:label @*f*)]
+      (let [b (binding [*cond* (inc (long *cond*)) *dead-code* (or *dead-code* (= dead :else))] (f (:else e))) fb (:label @*f*)]
         (begin! le)
         (when t (val! (list 'phi t [a fa] [b fb]))))))))
 
@@ -1459,7 +1627,7 @@
         (let [rsa (val! (list 'load 'ptr ['ptr (va-field! ap 3)] :align 8))
               ga (when gp (val! (list 'getelementptr 'i8 ['ptr rsa] ['i32 gp])))
               fa (when fp (val! (list 'getelementptr 'i8 ['ptr rsa] ['i32 fp])))
-              ar (if (or (zero? ns) (and (zero? ni) (= 1 ns)))
+              ar (if (and (or (zero? ns) (and (zero? ni) (= 1 ns))) (not-any? #(get % 2) c))
                    (or ga fa)
                    ;; mixed classes, or two SSE eightbytes (16 bytes apart in the save area): assembled in a temporary
                    (let [tmpa (alloca! (list 'array (abi/size-of t) 'i8) (max 8 (long (abi/align-of t))))]
@@ -1468,7 +1636,7 @@
                          (let [p (first ps) pt (part-ltype p) sse? (= :sse (first p))
                                src (if sse? (offset! fa (* 16 si)) (offset! ga (* 8 gi)))
                                v (val! (list 'load pt ['ptr src] :align 8))]
-                           (emit! (list 'store [pt v] ['ptr (offset! tmpa (* 8 i))] :align 8))
+                           (emit! (list 'store [pt v] ['ptr (offset! tmpa (or (get p 2) (* 8 i)))] :align 8))
                            (recur (next ps) (inc i) (if sse? gi (inc gi)) (if sse? (inc si) si)))))
                      tmpa))]
           (when gp (emit! (list 'store ['i32 (val! (list 'add 'i32 gp (* 8 ni)))] ['ptr gpa] :align 4)))
@@ -1904,6 +2072,19 @@
     :cassign (load! (:ty e) (emit-lv e))
     :incdec (let [r (incdec! e)] (if (:post e) r (load! (:ty e) r)))
     :comma (do (emit-rv (:l e)) (emit-rv (:r e)))
+    ;; (cpp-silent-1224: an overflow builtin, sema's :overflow: the operands, then the result's address, as clang evaluates them; a
+    ;; op b in i128, exact for operands of 64 bits at most (a product of two below 2^127 in magnitude, or of two unsigned 64-bit
+    ;; ones, which wraps to a value no 64-bit type holds), stored truncated to the result's type, true when the stored value
+    ;; widened again is not the exact one)
+    :overflow (let [w {:k :b :n :i128}
+                    a (int-cast! (abi/unq (:ty (:l e))) w (emit-rv (:l e)))
+                    b (int-cast! (abi/unq (:ty (:r e))) w (emit-rv (:r e)))
+                    p (emit-lv (:e e))
+                    t (abi/unq (:ty (:e e)))
+                    x (val! (list ({"+" 'add "-" 'sub "*" 'mul} (:o e)) 'i128 a b))
+                    s (int-cast! w t x)]
+                (store! t s p)
+                (val! (list 'icmp :ne 'i128 (int-cast! t w s) x)))
     :bind-opaque (bind-opaque! e emit-rv)
     :co-await (co-await! e emit-rv)
     :coro-frame (:frame (or (:coro @*f*) (fail :coroutine "the frame outside a coroutine's resume function")))
@@ -2040,11 +2221,12 @@
     :bitop (emit-bitop! e)
     :fmath (emit-fmath! e)
     ;; va_arg as clang's X86_64ABIInfo::EmitVAArg writes it for one INTEGER or SSE eightbyte: from the register save
-    ;; area while gp_offset <= 40 (fp_offset <= 160), else from the overflow area
+    ;; area while gp_offset <= 40 (fp_offset <= 160), else from the overflow area. (cpp-abi-2-1224, a7ac's review: a GNU complex
+    ;; refused by name, its parts in two eightbytes or one SSE one; `va_arg(ap, _Complex float)` had read the integer area)
     :va-arg (let [t (:ty e)
                   _ (when (abi/class? t) (fail :va "va_arg of a class as a scalar"))
                   sse (abi/floating? t)
-                  _ (when (or (abi/class? t) (= :ldouble (abi/bn t)) (> (long (abi/size-of t)) 8)) (fail :va "va_arg of " (pr-str t)))
+                  _ (when (or (abi/class? t) (= :ldouble (abi/bn t)) (= :complex (:k (abi/unq t))) (> (long (abi/size-of t)) 8)) (fail :va "va_arg of " (pr-str t)))
                   ap (emit-rv (:e e))
                   op (va-field! ap (if sse 1 0))
                   o (val! (list 'load 'i32 ['ptr op] :align 4))
@@ -2304,8 +2486,8 @@
   (let [tu (abi/unq t)]
     (case (:i init)
       :none nil
-      :zero (cond (abi/scalar? tu) (store! tu (zero-of tu) addr) (empty-rec? tu) nil :else (memset! addr (abi/size-of tu)))
-      :zero-then (do (when-not (empty-rec? tu) (memset! addr (abi/size-of tu))) (emit-init addr t (:then init)))
+      :zero (cond (abi/scalar? tu) (store! tu (zero-of tu) addr) (empty-rec? tu) nil :else (zero-object! addr tu))
+      :zero-then (do (when-not (empty-rec? tu) (zero-object! addr tu)) (emit-init addr t (:then init)))
       :expr (if (abi/class? tu) (emit-into (:e init) addr) (store! tu (emit-rv (:e init)) addr))
       :ctor (call! (:fn init) addr (:args init) nil false)
       (:copy :copy-bytes) (let [src (emit-lv (:e init))] (when-not (empty-rec? tu) (memcpy! addr src (abi/size-of tu))))
@@ -2338,7 +2520,7 @@
                     (let [fill (:fill init)]
                       (cond
                         (#{:none} (:i fill)) nil
-                        (= :zero (:i fill)) (memset! (offset! addr (* (count (:items init)) sz)) (* (- n (count (:items init))) sz))
+                        (= :zero (:i fill)) (zero-object! (offset! addr (* (count (:items init)) sz)) (assoc tu :n (- n (count (:items init)))))
                         :else (doseq [i (range (count (:items init)) n)] (item! i fill)))))
                   (partial-done! part)))
               (let [cid (:id tu) c (abi/cls cid) l (abi/layout cid)
@@ -2485,7 +2667,10 @@
         nrvo nil
         (abi/arr? (abi/unq t))
         (push-cleanup! {:array addr :n (quot (abi/size-of t) (abi/size-of bt)) :cls (:id bt)})
-        :else (push-cleanup! {:addr addr :cls (:id bt)}))))))
+        :else (push-cleanup! {:addr addr :cls (:id bt)})))
+    ;; (cpp-silent-1224: GNU's cleanup(f), pushed after the destructor's, so run before it, as clang's EmitAutoVarCleanups)
+    (when-let [cf (:cleanup-fn (sema/var* (:var s)))]
+      (push-cleanup! {:call-fn cf :addr addr})))))
 
 (defn- array-dtor!
   "The function that destroys the array of `n` objects of class `cid` at `addr`, clang's __cxx_global_array_dtor."
@@ -2538,7 +2723,7 @@
         t (:ty v)
         [s _] (abi/size-align t) a (abi/var-align v)
         init (:sinit v)
-        cinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) 'zeroinitializer))
+        cinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s))))
         cexpr (when (and (= :expr (:i init)) (abi/scalar? (abi/unq t))) (let [e (:e init)] (when (#{:int :float :null} (:op e)) (emit-rv e))))
         ;; (cpp-s14: another constant initializer -- an array's or a class's elements constants, `static unsigned short
         ;; t[256] = {};` -- is constant initialization ([basic.start.static]/2, [stmt.dcl]/3: no guard), its leaves
@@ -2552,14 +2737,14 @@
                            (empty? leaves) [nil 'zeroinitializer]
                            :else (or (array-constant t leaves s) (leaves-constant leaves s)))
         cexpr (or cexpr lval)
-        ltype (or ltype (if (abi/scalar? (abi/unq t)) (abi/llvm-type t) (list 'array s 'i8)))
+        ltype (or ltype (if (abi/scalar? (abi/unq t)) (abi/llvm-type t) (first (zero-constant t s))))
         ;; queue 392: a static local of an inline function (or a template's specialization) with external linkage is one
         ;; object for the program, linkonce_odr with its guard (clang's GetGVALinkageForVariable: the enclosing function's
         ;; linkage, GVA_StrongODR downgraded to GVA_DiscardableODR); of any other function, internal: <ext/bitmap_allocator.h>'s
         ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
         lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)]
     (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
-    (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) 'zeroinitializer)) :linkage lk :align a))
+    (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
     (when-not (or cinit cexpr)
       ;; the guard ([stmt.dcl]/3, Itanium §3.3.2)
       (let [g (str "_ZGV" (subs nm 2))
@@ -2614,7 +2799,8 @@
            (not (and (= :block (:s s)) (:flat s) (every? #(#{:decl :static-local :null} (:s %)) (:items s))))
            (not (contains-label? s)))
     nil
-    (emit-stmt* s)))
+    ;; (cpp-silent-1224: an item of a switch's body no execution reaches, switch-dead-items)
+    (if (::dead s) (binding [*dead-code* true] (emit-stmt* (dissoc s ::dead))) (emit-stmt* s))))
 
 (defn- emit-stmt* [s]
   (case (:s s)
@@ -2643,7 +2829,10 @@
              (condbr! (with-full (emit-rv (:cond s))) lb le)
              (begin! lb)
              (swap! *f* update :loops conj {:break le :continue lc :depth d})
-             (emit-stmt (:body s))
+             ;; (cpp-silent-1224: a while (false)'s body, written as clang writes it, holds code no execution reaches: a call there of a
+             ;; function with GNU's error attribute is taken, as g++ and clang take it; a body holding a label, a goto's or a case's, live,
+             ;; contains-label?: g++ and clang++ refuse the call reached that way, a32a3ed's second look)
+             (binding [*dead-code* (or *dead-code* (and (false? (:folds (:cond s))) (not (contains-label? (:body s)))))] (emit-stmt (:body s)))
              (swap! *f* update :loops pop)
              (when-not (:term @*f*) (br! lc))
              (close-block!) (start! le))
@@ -2682,7 +2871,7 @@
                   ;; the labels of the body's cases and default, found first
                   collect (fn walk [x] (when (map? x)
                                          (case (:s x)
-                                           :case (do (swap! cases conj [(:v x) (new-label "sw.bb")]) (walk (:body x)))
+                                           :case (do (swap! cases conj [(:v x) (new-label "sw.bb") (:hi x)]) (walk (:body x)))
                                            :default (do (swap! cases conj [:default (new-label "sw.default")]) (walk (:body x)))
                                            :switch nil
                                            (doseq [k [:items :then :else :body]] (let [y (get x k)] (if (vector? y) (doseq [z y] (walk z)) (walk y)))))))
@@ -2690,9 +2879,25 @@
                   dflt (or (some (fn [[k l]] (when (= k :default) l)) @cases) le)
                   lt (abi/llvm-type (:ty s) true)
                   d (cleanup-depth)]
-              (emit! (list 'switch lt v dflt (vec (for [[k l] @cases :when (not= k :default)] [lt k l]))))
+              ;; (cpp-silent-1224: a GNU case range's every value from :v to :hi, as clang's EmitCaseStmtRange writes a small one; an
+              ;; empty one none, GCC's "empty range specified"; a wider one refused by name, not written as clang's comparisons)
+              (emit! (list 'switch lt v dflt (vec (for [[k l h] @cases :when (not= k :default)
+                                                         x (if (nil? h) [k]
+                                                               (if (> (- (bigint h) (bigint k)) 4096)
+                                                                 (fail :codegen "a case range of more than 4097 values")
+                                                                 (range k (inc h))))]
+                                                     [lt x l]))))
               (swap! *f* update :loops conj {:break le :depth d :labels (atom @cases)})
-              (emit-stmt (:body s))
+              ;; (cpp-silent-1224: a condition that is a constant, `switch (0) { case 1: ... default: ... }`: clang's EmitSwitchStmt writes
+              ;; the statements of the label it takes, the case that matches or else the default, and those that fall in from them,
+              ;; so that a call of a function with GNU's error attribute anywhere else is taken: switch-dead-items, each item of the
+              ;; body no execution reaches under *dead-code*; the body written as before)
+              (let [cv (sema/ir-folds (:e s))
+                    deads (when cv (switch-dead-items (:body s) cv))]
+                (binding [*dead-code* (or *dead-code* (= deads :all))]
+                  (if (and (set? deads) (= :block (:s (:body s))))
+                    (emit-stmt (update (:body s) :items (fn [xs] (vec (map-indexed (fn [i x] (if (contains? deads i) (assoc x ::dead true) x)) xs)))))
+                    (emit-stmt (:body s)))))
               (swap! *f* update :loops pop)
               (begin! le))
     (:case :default) (let [sw (last (filter :labels (:loops @*f*)))
@@ -2755,6 +2960,52 @@
      (sequential? s) (boolean (some #(contains-label? % in-switch) s))
      :else false)))
 
+(defn- switch-ends?
+  "cpp-dead-case-1224: does the statement `s` of a switch's body, holding no label, end every execution that enters it -- the
+  next item reached by no fall-through from it: a break, return, goto or continue; a throw, or a direct call of a function
+  declared [[noreturn]] (a virtual one not: its overrider need not be), as an expression statement; a block one of whose items
+  ends (what follows that item reached by no execution, the block holding no label); an if both of whose branches end.
+  Anything else -- a loop, whose break is its own, a try, a labeled statement -- false, the loud side: the items after it live.
+  Before, the first four alone, so `case 1: { x = 4; break; } default: er(2);` took er(2) as live and refused it."
+  [s]
+  (case (:s s)
+    (:break :return :goto :continue) true
+    :expr (let [e (:e s)]
+            (boolean (or (#{:throw :rethrow} (:op e))
+                         (and (= :call (:op e)) (not (:virtual e)) (:fn e) (:noreturn (sema/fnd (:fn e)))))))
+    :block (boolean (some switch-ends? (:items s)))
+    :if (boolean (and (:else s) (switch-ends? (:then s)) (switch-ends? (:else s))))
+    false))
+
+(defn- switch-dead-items
+  "cpp-silent-1224 (a32a3ed's second look): of a switch whose condition is the constant `cv` in the IR, its `body`'s parts no execution
+  reaches, as clang's EmitSwitchStmt leaves them unwritten: :all when no case matches, no default stands and the body holds no label
+  of its own; else, the body a block, the set of its items' indices that neither the label taken (the case that matches, else the
+  default) nor a fall-through from one reaches -- an item live from a label taken and after a live item that does not end in break,
+  return, goto or continue; an item holding a label beyond its leading case labels (a goto's or this switch's case or default nested,
+  contains-label?) live, as is all after it --; nil when nothing is dead."
+  [body cv]
+  (let [labels (atom [])
+        _ ((fn walk [x] (cond (map? x) (case (:s x)
+                                         (:case :default) (do (swap! labels conj x) (walk (:body x)))
+                                         :switch nil
+                                         (doseq [v (vals x)] (walk v)))
+                              (sequential? x) (doseq [v x] (walk v))))
+           body)
+        hit? (fn [x] (and (= :case (:s x)) (if (:hi x) (<= (bigint (:v x)) (bigint cv) (bigint (:hi x))) (= (bigint (:v x)) (bigint cv)))))
+        any-case (boolean (some hit? @labels))
+        taken? (fn [x] (if any-case (hit? x) (= :default (:s x))))]
+    (cond
+      (not (some taken? @labels)) (when-not (contains-label? body true) :all)
+      (not= :block (:s body)) nil
+      :else (loop [xs (:items body) i 0 live false out #{}]
+              (if-let [x (first xs)]
+                (let [[live inner] (loop [y x live live] (if (#{:case :default} (:s y)) (recur (:body y) (or live (taken? y))) [live y]))]
+                  (if (contains-label? inner)
+                    (recur (rest xs) (inc i) true out)
+                    (recur (rest xs) (inc i) (and live (not (switch-ends? inner))) (if live out (conj out i)))))
+                (not-empty out))))))
+
 (defn- folds-to
   "The condition's folded value (arbace.cpp.sema/fold-mark's :folds): true, false or nil."
   [c]
@@ -2770,15 +3021,18 @@
 
 (defn- emit-if-branches! [s]
   (let [lt (new-label "if.then") le (new-label "if.else") lend (new-label "if.end")
-        c (with-full (emit-rv (:cond s)))]
+        c (with-full (emit-rv (:cond s)))
+        ;; (cpp-silent-1224: a branch on a constant of the IR, ir-dead: its dead side's error-attribute calls taken, unless that side
+        ;; holds a label, a goto's or a case's, contains-label?, which execution may enter)
+        dead (ir-dead (:cond s))]
     (condbr! c lt (if (:else s) le lend))
     (close-block!) (start! lt)
-    (emit-stmt (:then s))
+    (binding [*dead-code* (or *dead-code* (and (= dead :then) (not (contains-label? (:then s)))))] (emit-stmt (:then s)))
     (if (:else s)
       (let [then-reaches (not (:term @*f*))]
         (when then-reaches (br! lend))
         (close-block!) (start! le)
-        (emit-stmt (:else s))
+        (binding [*dead-code* (or *dead-code* (and (= dead :else) (not (contains-label? (:else s)))))] (emit-stmt (:else s)))
         ;; G5c: neither branch reaching the end, it has no predecessor and the code after the statement is unreachable
         ;; (clang's EmitBlock(ContBlock, IsFinished) erases the unused block: no insertion point)
         (when (or then-reaches (not (:term @*f*))) (begin! lend)))
@@ -3096,6 +3350,8 @@
 (defn- linkage-of [f]
   (cond
     (:internal f) [:linkage :internal]
+    ;; (cpp-silent-1224: GNU's weak definition, clang's weak linkage)
+    (:weak f) [:linkage :weak]
     ;; (queue 367: a member an explicit instantiation definition names, clang's GVA_StrongODR)
     (:explicit-inst f) [:linkage :weak_odr]
     (or (:inline f) (:implicit f) (and (:defaulted f) (not (:out-of-line-default f)))) [:linkage :linkonce_odr]
@@ -3304,7 +3560,7 @@
           (let [s (alloca! 'ptr 8)]
             (emit! (list 'store ['ptr this] ['ptr s] :align 8))
             (swap! *f* assoc :this-slot s)))
-        (doseq [[i pid] (map-indexed vector (:params f))]
+        (doseq [[i pid] (map-indexed vector (when-not (drops-args? f v) (:params f)))]
           (let [t (:ty (sema/var* pid)) pp (nth (:params plan) i)
                 n (case (:k pp) :regs (count (:parts pp)) :ignore 0 1)
                 pv (subvec pnames @k (+ (long @k) (long n)))
@@ -3313,9 +3569,15 @@
             (cond
               (= :regs (:k pp)) (let [s (slot! (abi/unq t))] (coerce-in! pv (:parts pp) s (abi/size-of t)) (swap! *f* assoc-in [:addr pid] s))
               (= :ignore (:k pp)) (swap! *f* assoc-in [:addr pid] (slot! (abi/unq t)))
+              ;; (cpp-abi-2-1224: a complex value on the stack, byval: its address the parameter's)
+              (and (= :ind (:k pp)) (:cx pp)) (swap! *f* assoc-in [:addr pid] p)
               (abi/ref? t) (let [s (alloca! 'ptr 8)] (emit! (list 'store ['ptr p] ['ptr s] :align 8)) (swap! *f* assoc-in [:addr pid] s))
               (abi/class? (abi/unq t)) (swap! *f* assoc-in [:addr pid] p)
+              ;; (a member function pointer passed byval: the parameter's address is the copy's, sig-plan)
+              (:mptr pp) (swap! *f* assoc-in [:addr pid] p)
               :else (let [s (slot! t)] (store! t p s) (swap! *f* assoc-in [:addr pid] s)))))
+        ;; (cpp-abi-2-1224: a complex result in registers returned through its slot, the return statement's store there)
+        (when (and (:cx-ret plan) (= :regs (:ret-k plan))) (swap! *f* assoc :ret-slot sret :ret-ty (:ret (:ty f))))
         (when-not (or (= 'void ret) sret (= :regs (:ret-k plan)))
           (let [rt (if (abi/ref? (:ret (:ty f))) (abi/ptr abi/void) (:ret (:ty f)))]
             (swap! *f* assoc :ret-slot (slot! rt) :ret-ty rt)))
@@ -3677,12 +3939,18 @@
           (swap! *top* update :declared conj nm ts)
           (add-top! (list 'llvm/global (gsym ts) (list 'array (inc (count mn)) 'i8) (list 'c-string (str mn (char 0))) :linkage :linkonce_odr :constant true :align 1))
           (cond
-            (abi/ptr? t)
+            ;; (cpp-headers-3-1224: a pointer to member's, its class after its pointee, and a noexcept function's flag 64, the pointee
+            ;; written without it, Itanium 2.9.5: std::function's of `&Dr::m`)
+            (or (abi/ptr? t) (abi/mptr? t))
             (let [to (:to t)
-                  inner (eh-typeinfo! to)
-                  vt (abi-class-global! "_ZTVN10__cxxabiv119__pointer_type_infoE")]
-              (add-top! (list 'llvm/global (gsym nm) '(struct ptr ptr i32 ptr)
-                              (list 'struct vt ['ptr (gsym ts)] ['i32 (+ (if (:c to) 1 0) (if (:v to) 2 0))] ['ptr inner])
+                  nx? (and (abi/fn? to) (:nx to))
+                  inner (eh-typeinfo! (if nx? (dissoc to :nx) to))
+                  cid (when (abi/mptr? t) (let [c (:cls t)] (if (map? c) (:id c) c)))
+                  cinfo (when cid (typeinfo! cid))
+                  vt (abi-class-global! (if cid "_ZTVN10__cxxabiv129__pointer_to_member_type_infoE" "_ZTVN10__cxxabiv119__pointer_type_infoE"))]
+              (add-top! (list 'llvm/global (gsym nm) (if cid '(struct ptr ptr i32 ptr ptr) '(struct ptr ptr i32 ptr))
+                              (concat (list 'struct vt ['ptr (gsym ts)] ['i32 (+ (if (:c to) 1 0) (if (:v to) 2 0) (if nx? 64 0))] ['ptr inner])
+                                      (when cid (list ['ptr cinfo])))
                               :linkage :linkonce_odr :constant true :align 8)))
             (abi/enum? t)
             (add-top! (list 'llvm/global (gsym nm) '(struct ptr ptr) (list 'struct (abi-class-global! "_ZTVN10__cxxabiv116__enum_type_infoE") ['ptr (gsym ts)])
@@ -3712,6 +3980,25 @@
       (declare-extern-var! v nm)
       (if (zero? off) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 off])))))
 
+(defn- bit-leaves
+  "The bit-fields `bfs` of a class of the layout `l` as i8 leaves at `off`, each one's value (value-of field); nil when one is unknown, but an
+  unnamed one's, zero."
+  [l bfs value-of ^long off]
+  (let [bytes (reduce (fn [m fd]
+                        (if (nil? m) m
+                          (let [x (value-of fd)
+                                w (long (:bits fd)) b0 (long (nth (:bitoffs l) (:i fd)))]
+                            (cond (and (nil? x) (nil? (:name fd))) m
+                                  (not (integer? x)) nil
+                                  :else (let [bits (.and (biginteger x) (.subtract (.shiftLeft java.math.BigInteger/ONE (int w)) java.math.BigInteger/ONE))]
+                                          (reduce (fn [m k]
+                                                    (if (.testBit bits (int k))
+                                                      (let [p (+ b0 (long k))] (update m (quot p 8) (fnil bit-or 0) (bit-shift-left 1 (rem p 8))))
+                                                      (update m (quot (+ b0 (long k)) 8) (fnil identity 0))))
+                                                  m (range w)))))))
+                      {} bfs)]
+    (when bytes (mapv (fn [[i x]] [(+ off (long i)) 'i8 (if (> (long x) 127) (- (long x) 256) (long x))]) (sort bytes)))))
+
 (defn- object-leaves
   "cpp-rt-own: the constant leaves [[offset llvm-type value] ...] of an object value of sema's ce-object (a class's fields and bases
   by its layout, arrays element by element, integers and floats), at `off`; nil for what it cannot write (a pointer, a bit-field, a
@@ -3725,6 +4012,7 @@
       (abi/ptr? u) (if (sema/ce-null? v)
                      [[off 'ptr 'null]]
                      (when-let [[id o] (sema/ce-global-addr v)] (when-let [c (global-addr-const id (long o))] [[off 'ptr c]])))
+      (abi/mptr? u) (when (sema/ce-null? v) (with-null-slots u [] off))
       (and (abi/class? u) (:union (abi/cls (:id u))))
       (when (and (map? v) (not (abi/dynamic? (:id u))))
         (if-let [k (sema/ce-union-member v)]
@@ -3736,16 +4024,24 @@
                            ls (map-indexed (fn [i x] (object-leaves et x (+ off (* (long i) (long es))))) v)]
                        (when (every? some? ls) (vec (apply concat ls)))))
       (abi/class? u) (let [cid (:id u) c (abi/cls cid) l (abi/layout cid)]
-                       (when (and (map? v) (not (abi/dynamic? cid)) (not (:union c)) (not-any? :bits (:fields c)) (not (vb-class? cid)))
+                       (when (and (map? v) (not (abi/dynamic? cid)) (not (:union c)) (not (vb-class? cid)))
                          (let [bl (map-indexed (fn [i b] (object-leaves {:k :class :id (:cls b)} (sema/ce-field-value v [:b (:cls b)]) (+ off (long (nth (:bases l) i)))))
                                                (:bases c))
                                fl (map (fn [fd] (let [x (sema/ce-field-value v (:i fd))]
                                                   (if (and (nil? x) (abi/class? (abi/unq (:ty fd))) (abi/empty-class? (:id (abi/unq (:ty fd)))))
                                                     []
                                                     (object-leaves (:ty fd) x (+ off (long (nth (:fields l) (:i fd))))))))
-                                       (:fields c))]
-                           (when (and (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl)))))))
+                                       (remove :bits (:fields c)))
+                               ;; (cpp-concepts-table-1223: the bit-fields, their storage bytes as i8 leaves: each field's value, its width's
+                               ;; low bits, at its bit offset (abi's :bitoffs, little-endian, the unit's lowest bit first); an unnamed
+                               ;; one's bits zero -- `constexpr B b = {7, 7, 7, 7, 7, 7}` of bit-fields had been initialized at run time)
+                               bfs (filter #(pos? (long (:bits %))) (filter :bits (:fields c)))
+                               bfl (bit-leaves l bfs #(sema/ce-field-value v (:i %)) off)]
+                           (when (and bfl (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl) bfl))))))
       :else nil)))
+
+(def ^:dynamic ^:private *part*
+  "Whether const-leaves is at a part of an object, a base, a member or an array's element (cpp-diff-6-1224)." false)
 
 (defn- const-leaves
   "The initializer as constant leaves [[offset llvm-type value] ...] of an object of type `t` at `off`, or nil when it
@@ -3753,20 +4049,35 @@
   [t init ^long off]
   (let [tu (abi/unq t)]
     (case (:i init)
-      (:none :zero) []
+      (:none :zero) (with-null-slots t [] off)
       :expr (let [e (:e init)]
-              (if-not (abi/scalar? tu)
+              (cond
+                ;; (cpp-diff-6-1224: a pointer to member function's two words, the function's address or its slot's, Itanium 2.3)
+                (and (= :mptr-fn (:op e)) (abi/mfn-ptr? tu))
+                (let [f (sema/fnd (:fn e))]
+                  [(if (:virtual f) [off 'i64 (inc (* 8 (long (vtable-index (:cls f) (:fn e) nil))))] [off 'ptr (want-fn! (:fn e))])
+                   [(+ off 8) 'i64 0]])
+                ;; (and one converted to a derived class's, its adjustment the base's offset)
+                (and (= :mptr-adj (:op e)) (abi/mfn-ptr? tu))
+                (when-let [[f [o lt adj]] (const-leaves (:ty (:e e)) (assoc init :e (:e e)) off)]
+                  (when (integer? adj) [f [o lt (+ (long adj) (long (:off e)))]]))
+                (not (abi/scalar? tu))
                 ;; (cpp-rt-own2: a class object initialized by a prvalue a constant expression gives, by the evaluator, as clang's
                 ;; ConstantEmitter: <charconv>'s `static constexpr type value = (_DecOnly, _S_make_table());`, text_encoding.cc's
                 ;; __from_chars_alnum_to_val_table<false>::value, initialized at run time behind a guard before)
                 (when (and *const-top* (abi/class? tu) (not (abi/dynamic? (:id tu))))
                   (when-let [v (sema/ce-object t init)] (object-leaves t v off)))
+                :else
                 (let [lt (abi/llvm-type tu)
                       v (letfn [(cv [e]
                                   (case (:op e)
                                     :int (:v e)
                                     :float (fp-const (:ty e) (:v e) (:lit e))
-                                    :null 'null
+                                    ;; (cpp-diff-5-1224: a pointer to member's is -1, or two zeros, Itanium 2.3: `int K::*p = 0;` refused by the linker's reader)
+                                    :null (if (abi/mptr? (abi/unq (:ty e))) (zero-of (:ty e)) 'null)
+                                    ;; (a member's address, its offset, [basic.start.static]/2: `int K::*p = &K::n;` had been null until the
+                                    ;; program's dynamic initialization)
+                                    :mptr-data (:off e)
                                     :decay (when (= :str (:op (:e e))) (gsym (str-global (:e e))))
                                     :addr (when (= :var (:op (:e e))) (let [v (sema/var* (:id (:e e)))]
                                                                     (when (#{:global :member-static} (:storage v))
@@ -3774,7 +4085,8 @@
                                                                       ;; declares it: locale_init.cc's locale::_S_twinned_facets, the
                                                                       ;; addresses of numpunct<char>::id and the other facets' ids, which
                                                                       ;; the lowering had refused as unknown globals)
-                                                                      (let [nm (abi/mangle-var v)] (declare-extern-var! v nm) (gsym nm)))))
+                                                                      (or (global-addr-const (:id (:e e)) 0)
+                                                                          (let [nm (abi/mangle-var v)] (declare-extern-var! v nm) (gsym nm))))))
                                     :fnaddr (want-fn! (:fn e))
                                     :cast (case (:ck e)
                                             (:int :noop) (when-let [x (cv (:e e))] (if (number? x)
@@ -3784,19 +4096,41 @@
                                                                                        (if (>= bits 64) x (let [m (dec (bit-shift-left 1 bits)) y (bit-and (long x) m)]
                                                                                                            (if (and (abi/signed? tu) (>= y (bit-shift-left 1 (dec bits)))) (- y (bit-shift-left 1 bits)) y))))
                                                                                      x))
-                                            :int->fp (when-let [x (cv (:e e))] (when-some [d (when (number? x) (sema/int->fp (:ty (:e e)) tu x))] (fp-const tu d)))
+                                            ;; (cpp-concepts-table-1223: an integer to long double, the x87 constant itself -- its 64-bit
+                                            ;; significand holds every 64-bit integer exactly, which the evaluator's double does not:
+                                            ;; `constexpr long double ld = 9007199254740993LL` had gone to run time, then refused as a
+                                            ;; constexpr variable not folded)
+                                            :int->fp (when-let [x (cv (:e e))]
+                                                       (if (and (integer? x) (= :ldouble (abi/bn tu)))
+                                                         (let [st (abi/underlying (abi/unq (:ty (:e e))))
+                                                               b (if (and (neg? (long x)) (not (abi/signed? st)) (= 8 (long (abi/size-of st))))
+                                                                   (+ (bigint x) 18446744073709551616N) (bigint x))]
+                                                           (list 'fp (fp80-hex (java.math.BigDecimal. (biginteger b)))))
+                                                         (when-some [d (when (number? x) (sema/int->fp (:ty (:e e)) tu x))] (fp-const tu d))))
                                             :to-bool (when-let [x (cv (:e e))] (when (number? x) (if (zero? (long x)) 0 1)))
                                             nil)
                                     :unop (when (= "-" (:o e)) (let [x (cv (:e e))] (when (number? x) (- (long x)))))
                                     ;; (cpp-rt-own: another constant expression folded by the evaluator, as clang's ConstantEmitter
                                     ;; tries every initializer: libcpp's files.cc `static constexpr signed char base64_dec[] = {
                                     ;; base64_dec_fn (0), ... }`, initialized at run time before and base64_dec_fn written)
-                                    (when-let [r (sema/ce-try e)]
+                                    (when-let [r (or (sema/ce-try e)
+                                                     ;; (cpp-diff-3-1223: two addresses compared, `X == nullptr` of a template parameter)
+                                                     (when *const-top* (when-let [b (sema/static-truth e)] {:op :int :v b})))]
                                       (case (:op r) :int (:v r) :float (fp-const (:ty r) (:v r) nil) nil))))]
-                          (cv e))
+                          (or (cv e)
+                              ;; (cpp-diff-3-1223: an address in a static object, `&arr[1]`: its symbol, defined here and not written yet, as :addr's)
+                              (when (and *const-top* (abi/ptr? tu))
+                                (when-let [[k id o] (sema/static-address e)]
+                                  (when (= :var k)
+                                    (or (global-addr-const id o)
+                                        (let [v (sema/var* id) nm (abi/mangle-var v)]
+                                          (when-not (or (:internal v) (:tls v))
+                                            (if (zero? (long o)) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 o]))))))))))
                       v (if (and (= :bool (abi/bn tu)) (boolean? v)) (if v 1 0) v)]
-                  (when (some? v) [[off lt v]]))))
-      :list (if (abi/arr? tu)
+                  ;; (a null pointer to member function is zeros, no leaf)
+                  (cond (nil? v) nil (= 'zeroinitializer v) [] :else [[off lt v]]))))
+      :list (binding [*part* true]
+             (if (abi/arr? tu)
               (let [et (:of tu) sz (abi/size-of et)
                     ls (map-indexed (fn [i it] (const-leaves et it (+ off (* i sz)))) (:items init))
                     fill (:fill init)]
@@ -3808,18 +4142,35 @@
                            (let [l0 (const-leaves et fill 0)]
                              (when l0 (for [i (range k n)] (mapv (fn [[o lt v]] [(+ off (* i sz) (long o)) lt v]) l0)))))]
                   (when (and (every? some? ls) (or (nil? fill) (#{:none :zero} (:i fill)) fl))
-                    (vec (concat (apply concat ls) (apply concat fl))))))
+                    (vec (concat (apply concat ls) (or (when-not fl (when (> n k) (with-null-slots (assoc tu :n (- n k)) [] (+ off (* k sz))))) (apply concat fl)))))))
               (let [cid (:id tu) l (abi/layout cid) c (abi/cls cid)
                     subs (concat (map-indexed (fn [i b] [(nth (:bases l) i) {:k :class :id (:cls b)}]) (:bases c))
                                  (map (fn [i] [(nth (:fields l) i) (:ty (nth (:fields c) i))]) (or (:fields-used init) (range (count (:fields c))))))
                     ls (map (fn [[o st] it] (const-leaves st it (+ off (long o)))) subs (:items init))]
-                (when (and (not (abi/dynamic? cid)) (not-any? :bits (:fields c)) (every? some? ls)) (vec (apply concat ls)))))
+                (if (some :bits (:fields c))
+                  ;; (cpp-concepts-table-1223: a class with bit-fields by the evaluator, object-leaves' bit-fields' bytes, as the
+                  ;; :expr and :ctor objects are: `constexpr B b = {7, 7, 7, 7, 7, 7}` had been initialized at run time)
+                  (when (and *const-top* (not (abi/dynamic? cid)))
+                    (or (when-let [v (try (sema/ce-object t init) (catch arbace.lang.ExceptionInfo _ nil))] (object-leaves t v off))
+                        ;; (cpp-diff-6-1224: or with a member the evaluator holds no value of, a pointer to member, item by item: `S s = {1, &K::n};`
+                        ;; had been filled at the program's start, after what an earlier initializer read, [basic.start.static]/2)
+                        (when-not (:union c)
+                          (let [nb (count (:bases c))
+                                prs (map vector (or (:fields-used init) (range (count (:fields c)))) (drop nb (:items init)))
+                                fd #(nth (:fields c) %)
+                                bl (map (fn [[o st] it] (const-leaves st it (+ off (long o)))) (take nb subs) (:items init))
+                                fl (for [[i it] prs :when (not (:bits (fd i)))] (const-leaves (:ty (fd i)) it (+ off (long (nth (:fields l) i)))))
+                                bv (into {} (for [[i it] prs :when (:bits (fd i))]
+                                              [i (when-let [ls (const-leaves (:ty (fd i)) it 0)] (if (seq ls) (nth (first ls) 2) 0))]))
+                                bs (bit-leaves l (filter #(pos? (long (:bits %))) (filter :bits (:fields c))) #(get bv (:i %)) off)]
+                            (when (and bs (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl) bs)))))))
+                  (when (and (not (abi/dynamic? cid)) (every? some? ls)) (vec (apply concat ls)))))))
       :string (if-let [us (:units (:e init))]
                 (let [w (long (:w (:e init))) n (long (or (:n init) (inc (count us)))) lt (case w 2 'i16 4 'i32)]
                   (vec (map-indexed (fn [i u] [(+ off (* i w)) lt u]) (take n (concat us (repeat 0))))))
                 (let [s (:s (:e init)) n (long (or (:n init) (inc (count s))))]
                   (vec (map-indexed (fn [i ch] [(+ off i) 'i8 (long (int ch))]) (subs (str s (apply str (repeat n (char 0)))) 0 n)))))
-      :zero-then (const-leaves t (:then init) off)
+      :zero-then (when-let [ls (const-leaves t (:then init) off)] (with-null-slots t ls off))
       ;; a GNU vector's lanes (n-cpp-eval): each a constant, those not written zero
       :vec (let [et (:of tu) es (abi/size-of et)
                  ls (map-indexed (fn [i x] (const-leaves et {:i :expr :e x} (+ off (* i es)))) (:items init))]
@@ -3831,23 +4182,43 @@
       ;; a polymorphic category, which clang constant-initializes (its vptr) and whose base's constructor it then never emits)
       :ctor (let [f (sema/fnd (:fn init)) cid (:cls f) ti (:tinits f)
                   body (:tbody f)]
+              ;; (cpp-diff-6-1224: a member or a base that is left without a value makes the object no constant, [expr.const]/2: `struct B { int x = 1;
+              ;; int c; }; B g;` is filled at the program's start; but the complete object whose constructor sets nothing at all, zeros)
+              (let [nothing? (and (not *part*) (not (abi/dynamic? cid)) (every? (fn [i] (= :none (:i (:init i)))) (concat (:fields ti) (:bases ti))))
+                    unset? (fn [ty] (and (not nothing?) (not (:union (abi/cls cid)))
+                                         (let [u (loop [t (abi/unq ty)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))] (not (and (abi/class? u) (abi/empty-class? (:id u)))))))]
+              (binding [*part* true]
               (or
               (when (and (or (:implicit f) (:defaulted f)
                              (and (:constexpr f) (= :block (:s body)) (empty? (:items body))))
                          (empty? (:ps (:ty f))) (empty? (:args init)) (not (vb-class? cid)) ti (not (:delegate ti)))
                 (let [l (abi/layout cid)
-                      bl (binding [*const-top* false] (mapv (fn [b] (const-leaves {:k :class :id (:base b)} (:init b) (+ off (long (nth (:bases l) (:idx b)))))) (:bases ti)))
+                      bl (binding [*const-top* false] (mapv (fn [b] (when-not (and (= :none (:i (:init b))) (unset? {:k :class :id (:base b)})) (const-leaves {:k :class :id (:base b)} (:init b) (+ off (long (nth (:bases l) (:idx b))))))) (:bases ti)))
                       fl (binding [*const-top* true] (mapv (fn [fi] (let [fd (nth (:fields (abi/cls cid)) (:field fi))]
-                                         (when-not (:bits fd) (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi))))))))
+                                         (if (:bits fd) [] (when-not (and (= :none (:i (:init fi))) (unset? (:ty fd))) (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi)))))))))
                               (:fields ti)))
+                      ;; (a field without an initializer, zero-initialized in a static object, [basic.start.static]/2)
+                      fl (into fl (for [[i fd] (map-indexed vector (:fields (abi/cls cid)))
+                                        :when (not (or (:bits fd) (abi/ref? (:ty fd)) (:union (abi/cls cid)) (some #(= i (:field %)) (:fields ti))))]
+                                    (when-not (unset? (:ty fd)) (with-null-slots (:ty fd) [] (+ off (long (nth (:fields l) i)))))))
                       vl (when (and *const-top* (abi/dynamic? cid))
-                           (for [{c :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [c o])]))]
-                  (when (and (every? some? bl) (every? some? fl))
-                    (vec (concat (apply concat bl) (apply concat fl) vl)))))
+                           (for [{c :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [c o])]))
+                      ;; (cpp-diff-6-1224: its bit-fields' bytes, `struct B { int x = 1; int bf : 3 = 2; }; B gb;`
+                      ;; had been filled at the program's start, after what an earlier initializer read, [basic.start.static]/2)
+                      bfs (filter #(pos? (long (:bits %))) (filter :bits (:fields (abi/cls cid))))
+                      bs (if (or (empty? bfs) (and (:union (abi/cls cid)) (not-any? #(:bits (nth (:fields (abi/cls cid)) (:field %))) (:fields ti)))) []
+                           (let [bv (into {} (for [fi (:fields ti) :let [fd (nth (:fields (abi/cls cid)) (:field fi))] :when (and (:bits fd) (not= :none (:i (:init fi))))]
+                                               [(:field fi) (when-let [ls (const-leaves (:ty fd) (:init fi) 0)] (if (seq ls) (nth (first ls) 2) 0))]))]
+                             ;; (a named one left out has no value, the object no constant initializer, [expr.const]/2 (g++'s `B()` too, zeroed
+                             ;; first), unless the constructor sets nothing)
+                             (when-not (:union (abi/cls cid))
+                               (bit-leaves l bfs #(get bv (:i %) (when nothing? 0)) off))))]
+                  (when (and bs (every? some? bl) (every? some? fl))
+                    (vec (concat (apply concat bl) (apply concat fl) bs vl)))))
               ;; (cpp-rt-own: else a constexpr constructor's object by the evaluator, its body's assignments too, when the object
               ;; is a constant: libcpp's init.cc `constexpr _cpp_trigraph_map_s _cpp_trigraph_map_d;`)
               (when (and (:constexpr f) *const-top* (not (abi/dynamic? cid)))
-                (when-let [v (sema/ce-object t init)] (object-leaves t v off)))))
+                (when-let [v (sema/ce-object t init)] (object-leaves t v off)))))))
       nil)))
 
 (defn- array-constant
@@ -3893,6 +4264,26 @@
             sz (case t i8 1 i16 2 i32 4 i64 8 float 4 double 8 ptr 8 x86_fp80 10)]
         (recur (rest ls) (+ (long o) sz) (conj ts t) (conj vs [t v]))))))
 
+(defn- reaches-consteval?
+  "Review CT3 (cpp-concepts-table-1223): whether an initializer run at run time reaches `__builtin_is_constant_evaluated()`
+  (sema's :int marked :ice) or `if consteval` (a statement with its constant evaluation's branch, ::ce-alt), in itself or in
+  the bodies of the functions it calls, by their ids (:fn): a constexpr variable's answer there would be the run time's, not
+  the constant evaluation's [basic.start.static]/2 gives it."
+  [x]
+  (let [seen (atom #{})]
+    (letfn [(walk [x]
+              (cond
+                (map? x) (or (and (= :int (:op x)) (:ice x))
+                             (some? (::sema/ce-alt (meta x)))
+                             (when-let [f (:fn x)]
+                               (when (and (integer? f) (not (@seen f)))
+                                 (swap! seen conj f)
+                                 (let [d (sema/fnd f)] (or (walk (:tbody d)) (walk (:tinits d))))))
+                             (some walk (vals x)))
+                (or (vector? x) (seq? x) (set? x)) (some walk x)
+                :else false))]
+      (boolean (walk x)))))
+
 (defn- emit-globals!
   "Each defined namespace-scope variable: a constant initializer, or zero and a dynamic initialization in
   _GLOBAL__sub_I_FILE (llvm.global_ctors)."
@@ -3922,18 +4313,31 @@
                       (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
-              (do (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
-                  (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (list 'array s 'i8)) (if (abi/ref? t) 'null 'zeroinitializer) (concat link [:align a])))
+              (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
+                  (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
+                  ;; (cpp-concepts-table-1223, built as recommended, not ruled by the user: a constexpr variable is constant-
+                  ;; initialized, [basic.start.static]/2. One whose initializer is not folded here is refused by name when its
+                  ;; dynamic initialization would be unordered or partially ordered, [basic.start.dynamic]/1 -- a template's
+                  ;; specialization, an inline variable: <numbers>' `pi = pi_v<double>` had read pi_v<double> before its
+                  ;; initialization ran. An ordered one is initialized ahead of every other dynamic initialization of its unit,
+                  ;; at priority 100 below init_priority's 101 (its value depends on constants alone), so no reader in the unit
+                  ;; sees zero, not one through a function an earlier initializer calls. Review CT3: refused too when the initializer
+                  ;; reaches __builtin_is_constant_evaluated() or `if consteval` (reaches-consteval?), whose run-time answer is not
+                  ;; the constant evaluation's. Review CT4: only its store runs early, :init-early; its destructor is registered at
+                  ;; its declaration's place, [:dtor id], so it is destroyed in the reverse order of the unit's other objects)
+                  (when (and early (or (:linkonce v) (:explicit-inst v) (reaches-consteval? (:ginit v))))
+                    (fail :constexpr "a constexpr variable's initializer not folded (" (:name v) ")"))
+                  (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (first (zero-constant t s))) (if (abi/ref? t) 'null (second (zero-constant t s))) (concat link [:align a])))
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
                   ;; wrapper _ZTW (clang's ItaniumCXXABI::EmitThreadLocalInitFuncs), not by the global constructor
                   (if (:tls v)
                     (do (when (static-cleanup t (gsym nm))
                           (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
                         (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
-                    (swap! dyn conj [:init id])))))))))
+                    (if early (swap! dyn conj [:init-early id :early] [:dtor id]) (swap! dyn conj [:init id]))))))))))
     ;; the dynamic initializations by priority (init_priority(N): a function _GLOBAL__I_00000N of its own, clang's), then
     ;; the functions __attribute__((constructor(N))) names, all in llvm.global_ctors
-    (let [groups (group-by (fn [[_ id]] (long (or (:init-priority (sema/var* id)) 65535))) @dyn)
+    (let [groups (group-by (fn [[_ id e]] (if e 100 (long (or (:init-priority (sema/var* id)) 65535)))) @dyn)
           entries (atom [])
           ;; (the constructor functions first, then the initializations' functions: clang's order, ties at a
           ;; priority run in it)
@@ -3950,7 +4354,9 @@
                   ;; a template's static member (linkonce_odr, defined in each unit that uses it): initialized once,
                   ;; behind its guard variable _ZGV..., as clang writes it (CODEGEN.md G3)
                   guard (when (and (= k :init) (:linkonce v))
-                          (let [g (str "_ZGV" (subs (abi/mangle-var v) 2))]
+                          ;; (cpp-concepts-table-1223: a namespace-scope variable of the global namespace, its name unmangled,
+                          ;; `inline int g = f();`: _ZGV1g, clang's, where the guard's name had been cut out of `g` -- a crash)
+                          (let [m (abi/mangle-var v) g (if (str/starts-with? m "_Z") (str "_ZGV" (subs m 2)) (str "_ZGV" (count m) m))]
                             (add-top! (list 'llvm/global (gsym g) 'i64 0 :linkage :linkonce_odr :align 8))
                             g))
                   done (when guard
@@ -3961,9 +4367,9 @@
                            (begin! l1)
                            (emit! (list 'store ['i8 1] ['ptr (gsym guard)] :align 8))
                            l2))]
-              (when (= k :init) (static-init! (abi/mangle-var v) t (:ginit v) (if (:linkonce v) :linkonce_odr :internal)))
+              (when (#{:init :init-early} k) (static-init! (abi/mangle-var v) t (:ginit v) (if (:linkonce v) :linkonce_odr :internal)))
               (when done (begin! done))
-              (some-> (static-cleanup t addr) at-exit!))))
+              (when-not (= k :init-early) (some-> (static-cleanup t addr) at-exit!)))))
           (emit! '(ret void))
           (close-block!))
         (let [s @state blocks (:blocks s) entry (first blocks)
@@ -4016,7 +4422,15 @@
      (when (seq @entries)
        (add-top! (list 'llvm/global (gsym "llvm.global_ctors") (list 'array (count @entries) '(struct i32 ptr ptr))
                        (apply list 'array (for [[prio nm] @entries] ['(struct i32 ptr ptr) (list 'struct ['i32 prio] ['ptr (gsym nm)] ['ptr 'null])]))
-                       :linkage :appending))))))
+                       :linkage :appending)))
+     ;; (cpp-silent-1224: the functions __attribute__((destructor(N))) names, in llvm.global_dtors as clang's AddGlobalDtor writes
+     ;; them; before, none)
+     (let [ds (vec (for [[fid f] (sort-by key (:fns prog)) :when (:dtor-attr f) :when (:tbody (sema/fnd fid))]
+                     [(:dtor-attr f) (let [g (want-fn! fid)] (if (symbol? g) (name g) (second g)))]))]
+       (when (seq ds)
+         (add-top! (list 'llvm/global (gsym "llvm.global_dtors") (list 'array (count ds) '(struct i32 ptr ptr))
+                         (apply list 'array (for [[prio nm] ds] ['(struct i32 ptr ptr) (list 'struct ['i32 prio] ['ptr (gsym nm)] ['ptr 'null])]))
+                         :linkage :appending)))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The module
@@ -4169,6 +4583,17 @@
                  (when (:va-tag @*top*) [(list 'llvm/type va-tag '(struct i32 i32 ptr ptr))])
                  (:forms @*top*))))))
 
+(defn- defines?
+  "Whether the declarations `ns` (a file's, or a namespace's or linkage specification's) define the function or variable of name `nm`."
+  [ns nm]
+  (boolean (some (fn [n]
+                   (case (:kind n)
+                     ("LinkageSpecDecl" "NamespaceDecl") (defines? (:inner n) nm)
+                     "FunctionDecl" (and (= nm (:name n)) (some #(= "CompoundStmt" (:kind %)) (:inner n)))
+                     "VarDecl" (and (= nm (:name n)) (or (:init n) (not= "extern" (:storageClass n))))
+                     false))
+                 ns)))
+
 (defn gen-file
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
@@ -4179,11 +4604,11 @@
           ;; IR be laid out by x86-64's psABI without a word (the auto route gives such a program to clang, whose IR carries them).
           ;; c-options-1223, D6 (built as recommended, not ruled by the user): every option is judged by C's allow-list in its
           ;; :cpp column (arbace.repr.c.host/option-verdict) at the program's standard, a Separate option with its argument
-          layout (let [tokens (requiring-resolve (quote arbace.repr.c.host/option-tokens))
-                       why (requiring-resolve (quote arbace.repr.c.host/option-refusal))
-                       ;; a300: each family's last spelling alone, as file-config takes it (D3)
-                       lasts (requiring-resolve (quote arbace.repr.c.host/last-spellings))]
-                   (vec (for [[o a] (lasts (tokens args)) :let [w (why o :cpp std)] :when w] [(if a (str o " " a) o) w])))
+          ;; (options-silent-1224: by arbace.repr.cpp.host/read-options, each family's last spelling alone (a300, D3), and beside the
+          ;; table's refusals the spellings it calls modelled that this route did nothing with, host/unread-options)
+          ro ((requiring-resolve (quote arbace.repr.cpp.host/read-options)) args std :run)
+          args (:opts ro)
+          layout (:refused ro)
           _ (when (seq layout)
               (fail :option "option " (str/join " " (map first layout)) ": not modelled by our route ("
                     (str/join "; " (distinct (map second layout))) ")"))
@@ -4198,9 +4623,15 @@
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)
           _ (when-let [e (first (:pp-errors u))] (fail :pp "the preprocessor: " (str/replace (str (or (:message e) e)) #"\s+" " ")))
+          ;; (cpp-pack-1223: a pragma that gives a symbol another name, or one the program does not define a meaning at the link: the
+          ;; first called the old name in silence, the second was the linker's error)
+          _ (doseq [t (:link-pragmas u) :let [[_ verb nm more] (re-find #"^(\w+)\s*(\S*)\s*(.*)$" t)]]
+              (when-not (and (= verb "weak") (= more "") (defines? (:nodes u) nm))
+                (fail :pragma "#pragma " t)))
           src (llvm/latin1 path)
-          prog (binding [sema/*decltypes* (:decltypes u) sema/*packs* (some-> (:packs u) sema/pack-states)] (sema/analyze-program (:nodes u) (:root u) src))]
-      (gen-module prog (.getName (java.io.File. path)))))))
+          prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
+      ;; (cpp-span-assign-1224: under the analysis's state, sema's analysis-state)
+      (with-bindings (:state prog) (gen-module prog (.getName (java.io.File. path))))))))
 
 (defn- write-drops
   "CP364 (a): OUT/drops.tsv, the header declarations the analysis dropped (G4) by cause, the largest first: COUNT, the

@@ -1,0 +1,66 @@
+# needs-host
+# cpp-silent-1224 (the code generator's silent defaults, read by hand and run on 2026-12-24): each program of
+# silent/ compiled by our route alone (arbace.cpp.codegen gen: the native parser, sema, the code generator, the lowering), its C read,
+# linked with musl, the exceptions' runtime (bin/cppi runtime) and silent/rt-stub.c (operator new and delete, the guards, the
+# terminate handlers: what the lowered runtime would give) and run by ci: its stdout NAME.out, status 0 -- g++ 15.2's and clang++
+# 23's runs, which agreed on every program (the queue's data/cpp-silent-1224/for-vm/, 2026-12-24) -- or, with NAME.refused, gen's
+# refusal naming that text. Before the cures each printed another answer silently (case-range `20 30 20 30`, ovf `0 ... 0`, cleanup,
+# dtor-attr and ctor-prio their calls missing or misordered, ms-struct `4 4`, weak-decl a fault); bitfield40 a control, right
+# before and after (the references' too), controls.cpp the cures' other paths (g++'s and clang's output too, the queue's
+# 50911871fb, once its overflow results had statements of their own). dead-case-*: main's review for cpp-dead-case-1224, their .out
+# g++ 15.2's (clang++ 23 compiles each but dead-case-falls and dead-case-if-else, whose header says why g++ is followed);
+# dead-case-throw and -noreturn vary main's u06 and u07 so that no exception runs, and dead-case-gnu-noreturn is the branch's
+# own: their .out by the standard.
+# cpp-inherit-virtual-1224: inherit-virtual (main's probe, g++ 15.2's and clang++ 23's output, clang's definitions as NAME.defs) and
+# inherit-virtual-va (refused by name), constructors inherited through a virtual base; inherit-virtual-2 (the branch's probe), -byvalue (a
+# class parameter by value handed on as the same object, N's without a virtual base too), -dropped (the arguments a base's call drops),
+# -vbvb, -vbvb-nodef and -two (a58e's reading: a virtual base's virtual base, a double diamond).
+# NAME.std: the standard the program is generated at (default c++23); one that defines operator new itself runs without the stub's
+# (options-silent-1224: std-alloc-*, the allocation functions a standard has).
+# cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
+# bit, its header says so.
+# SILENT_ONLY="NAME..." runs those alone. No compiler.
+. "$(dirname "$0")/lib.bash"
+d=$root/test/cpp/selftest/silent
+cd "$root" || exit 1
+"$root/bin/cppi" runtime "$t/rt.c" > "$t/rt.log" 2>&1 || die "the runtime's C: $(tail -2 "$t/rt.log")"
+names=${SILENT_ONLY:-$(cd "$d" && ls *.cpp | sed 's/\.cpp$//')}
+for n in $names; do
+  w=$t/$n; mkdir -p "$w"
+  std=c++23; [ -f "$d/$n.std" ] && std=$(cat "$d/$n.std")
+  own=(); grep -q '^void \*operator new' "$d/$n.cpp" && own=(-DOWN_ALLOC=1)
+  arbace_tool -m arbace.cpp.codegen gen "$d/$n.cpp" "$w/gen" --std "$std" > "$w/gen.log" 2>&1; gst=$?
+  if [ -f "$d/$n.refused" ]; then
+    if [ "$gst" != 0 ] && grep -qF "$(cat "$d/$n.refused")" "$w/gen.log"; then ok "$n: refused by name ($(cat "$d/$n.refused"))"
+    else bad "$n: not refused as $(cat "$d/$n.refused") (gen exits $gst)"; fi
+    continue
+  fi
+  # NAME.sig: the program's definitions but main's, as clang++ -O0 -S -emit-llvm writes them (the queue's), their names, linkage
+  # words, parameter names and attribute groups dropped: the psABI's calling convention of each
+  if [ -f "$d/$n.sig" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(grep '^define' "$w/gen/gen.ll" | grep -v '@main(' | sed -E 's/dso_local //; s/noundef //g; s/ (internal|linkonce_odr|weak_odr) / /; s/ \{$//; s/ #[0-9]+$//; s/ %[0-9A-Za-z._]+//g') "$d/$n.sig"
+    then ok "$n: clang's signatures"
+    else bad "$n: the signatures differ from clang's: $(grep '^define' "$w/gen/gen.ll" 2>/dev/null | grep -v '@main(' | head -3 | tr '\n' ' ')"; fi
+  fi
+  # (cpp-inherit-virtual-1224) NAME.defs: the same lines sorted, where the order is not judged (the definitions' order differs from
+  # clang's there, the callee wanted before its arguments' constructors, as in every constructor call): the names and parameters.
+  # NAME.calls: the calls of inheriting constructors (CI1, CI2), each callee and its arguments' types, sorted. Both made from
+  # clang++ -O0 -S -emit-llvm's IR by the same functions, defs_of and calls_of: a CI2 that drops its arguments called with none, or with them beyond
+  defs_of() { grep '^define' "$1" | grep -v '@main(' | sed -E 's/dso_local //; s/noundef //g; s/ (internal|linkonce_odr|weak_odr) / /; s/ \{$//; s/ nonnull align [0-9]+ dereferenceable\([0-9]+\)//g; s/ unnamed_addr//; s/ #[0-9]+( comdat( align [0-9]+)?)?$//; s/ %[0-9A-Za-z._]+//g' | LC_ALL=C sort; }
+  calls_of() { grep -E '(call|invoke) void @_ZN[^(]*CI[12]' "$1" | sed -E 's/ to label .*$//; s/.*(call|invoke) void (@[^(]*)\((.*)\)$/\2(\3)/; s/getelementptr [^)]*\)//g; s/noundef //g; s/nonnull align [0-9]+ dereferenceable\([0-9]+\) //g; s/align [0-9]+ //g; s/ %[A-Za-z0-9._]+//g; s/ -?[0-9]+([,)])/\1/g; s/ptr  */ptr/g' | LC_ALL=C sort; }
+  if [ -f "$d/$n.defs" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(defs_of "$w/gen/gen.ll") "$d/$n.defs"
+    then ok "$n: clang's definitions"
+    else bad "$n: the definitions differ from clang's: $(diff <(defs_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.defs" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+  fi
+  if [ -f "$d/$n.calls" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(calls_of "$w/gen/gen.ll") "$d/$n.calls"
+    then ok "$n: clang's calls of the inheriting constructors"
+    else bad "$n: the inheriting constructors' calls differ from clang's: $(diff <(calls_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.calls" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+  fi
+  [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
+  "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
+  if [ "$st" = 0 ] && cmp -s "$w/out" "$d/$n.out"; then ok "$n: status 0, the references' output"
+  else bad "$n: status $st, $(diff "$w/out" "$d/$n.out" | grep '^[<>]' | head -4 | tr '\n' ' ') $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/err" | tail -1)"; fi
+done
+finish

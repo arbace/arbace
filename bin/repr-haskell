@@ -424,7 +424,7 @@ corpus_fetch() {
     if [ ! -f "$dir/$name.extracted" ] || [ "$(cat "$dir/$name.extracted")" != "$sha $dirs" ]; then
       rm -rf "${dir:?}/$name"
       # shellcheck disable=SC2086
-      tar -xJf "$tb" -C "$dir" $dirs
+      tar -xJf "$tb" -C "$dir" $dirs || exit 1
       echo "$sha $dirs" > "$dir/$name.extracted"
     fi
     # the headers a package's configure script makes (Cabal's build-type Configure: unix,
@@ -445,7 +445,7 @@ corpus_fetch() {
         { tail -20 "$dir/$name/$pdir/configure.log" >&2; echo "repr-haskell: $pname: configure failed" >&2; exit 1; }
     done < "$pl"
     rm -f "$pl"
-  ) 8> "$dir/fetch.lock"
+  ) 8> "$dir/fetch.lock" || return 1
   srcroot=$dir/$name
   hackage_link "$c"
 }
@@ -509,7 +509,7 @@ corpus_records_get() {
     if [ -n "$(awk -F'\t' -v p="$pk/" -v k="$want" 'index($1, p) == 1 && $2 != k {print "x"; exit}' "$man")" ]; then
       echo "STALE $name: $pk's sources' pin, the helper, the corpus's plan or test/haskell/generated changed since the record" >&2; rm -f "$TMPDIR/repr-haskell-recplan.$$"; return 1
     fi
-    mkdir -p "$out/$pk"; cp -r "$u/$name/$pk/." "$out/$pk/"
+    mkdir -p "$out/$pk"; cp -r "$u/$name/$pk/." "$out/$pk/" || return 1
   done < "$TMPDIR/repr-haskell-recplan.$$"
   rm -f "$TMPDIR/repr-haskell-recplan.$$"
 }
@@ -557,7 +557,7 @@ target_libffi() {
   [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "repr-haskell: $tb: SHA-256 differs from libffi.edn's $sha" >&2; return 1; }
   if [ ! -f "$d/libffi.extracted" ] || [ "$(cat "$d/libffi.extracted")" != "$sha" ]; then
     rm -rf "$d/libffi"; mkdir -p "$d/libffi"
-    tar -xzf "$tb" -C "$d/libffi" "${top}configure.ac" "${top}include/ffi.h.in" "${top}src/x86/ffitarget.h" "${top}LICENSE"
+    tar -xzf "$tb" -C "$d/libffi" "${top}configure.ac" "${top}include/ffi.h.in" "${top}src/x86/ffitarget.h" "${top}LICENSE" || return 1
     echo "$sha" > "$d/libffi.extracted"
   fi
   TLIBFFI=$d/libffi/${top%/}
@@ -602,7 +602,7 @@ target_hsc_mode() {
 # ci, crt, emu, x86i and cix86, tools/cirun, repr/go's printer, TamaGo's version); test/gate/steps.edn's :hsc-ci declares the same
 target_ci_key() {
   { (cd "$root" && find bin/ci bin/lib/ci bin/lib/crops/musl-hold.bash bin/lib/repr-c c arbace/c.ae arbace/c arbace/repr/c.ae arbace/repr/c \
-       tools/cirun test/c/host test/c/corpora.edn tools/gcc/gcc-apks.sha256 go/arbace/ci.ae go/arbace/ci go/arbace/crt.ae go/arbace/crt \
+       tools/cirun test/c/host test/c/gcc-options.edn test/c/gcc-macros.edn test/c/corpora.edn tools/gcc/gcc-apks.sha256 go/arbace/ci.ae go/arbace/ci go/arbace/crt.ae go/arbace/crt \
        go/arbace/emu.ae go/arbace/emu go/arbace/x86i.ae go/arbace/x86i go/arbace/cix86.ae go/arbace/cix86 bin/repr-go bin/lib/repr-go-host.bash \
        arbace/repr/go.ae arbace/repr/go -type f 2>"$TMPDIR/repr-haskell-cikey.err" | LC_ALL=C sort | xargs -d '\n' sha256sum) || true
     head -1 "${ARBACE_GOROOT:-/root/tamago-go}/VERSION" 2>"$TMPDIR/repr-haskell-cikey.err" || true; } | sha256sum | cut -c1-64
@@ -1048,7 +1048,7 @@ genprimopcode_build() {
   ghc -O0 $(for p in $pkgs; do echo -package "$p"; done) -outputdir "$tw/obj" -o "$genprimopcode" \
     -i"$srcroot/$d" "$srcroot/$d/$main" > "$tw/build.log" 2>&1 || { cat "$tw/build.log" >&2; return 1; }
   # shellcheck disable=SC2086
-  $cpp "$srcroot/$pp" -o "$primops"
+  $cpp "$srcroot/$pp" -o "$primops" || return 1
   rm -rf "$tw/obj"
   echo "$key" > "$tw/key"
 }
@@ -1067,17 +1067,17 @@ iface_level() {
   shift
   local sides=() cands=()
   while [ $# -gt 0 ]; do sides+=("$1"); cands+=("$2"); shift 2; done
-  ghc_check
-  genprimopcode_build "$c"
+  ghc_check || return 1
+  genprimopcode_build "$c" || return 1
   opt=$(iface_conf "$c" :opt)
   rm -rf "${ib:?}"; mkdir -p "$ib/orig"
   t0=$(date +%s)
   local pl; pl=$(mktemp "$TMPDIR/repr-haskell-plan.XXXXXX")
-  iface_plan "$c" > "$pl"
+  iface_plan "$c" > "$pl" || return 1
   while IFS=$'\x1f' read -r name dir flags mods files hscs hflags gens gfiles; do
     local o=$ib/orig/$name h g mf i k
     mkdir -p "$o"
-    (cd "$srcroot/$dir" && tar --exclude=./tests -cf - .) | tar -xf - -C "$o"
+    (cd "$srcroot/$dir" && tar --exclude=./tests -cf - .) | tar -xf - -C "$o" || return 1
     for g in $gfiles; do mkdir -p "$(dirname "$o/${g%%=*}")"; cp "$root/${g#*=}" "$o/${g%%=*}"; done
     for h in $hscs; do
       # shellcheck disable=SC2086
@@ -1088,10 +1088,10 @@ iface_level() {
     for i in "${!sides[@]}"; do
       k=$ib/${sides[$i]}/$name
       mkdir -p "$ib/${sides[$i]}"
-      cp -a "$o" "$k"
+      cp -a "$o" "$k" || return 1
       for mf in $files; do
         mf=${mf#*=}
-        if [ -f "${cands[$i]}/$name/$mf" ]; then cp "${cands[$i]}/$name/$mf" "$k/$mf"; else rm -f "${k:?}/${mf:?}"; fi
+        if [ -f "${cands[$i]}/$name/$mf" ]; then cp "${cands[$i]}/$name/$mf" "$k/$mf" || return 1; else rm -f "${k:?}/${mf:?}"; fi
       done
     done
   done < "$pl"
@@ -1103,7 +1103,7 @@ iface_level() {
   # most of them small, left the cores idle one by one), in the corpus's order
   local np=${REPR_HASKELL_PACKAGES:-4}
   local pl; pl=$(mktemp "$TMPDIR/repr-haskell-plan.XXXXXX")
-  iface_plan "$c" > "$pl"
+  iface_plan "$c" > "$pl" || return 1
   while IFS=$'\x1f' read -r name dir flags mods files hscs hflags gens gfiles; do
     while [ "$(jobs -rp | wc -l)" -ge $((np * (1 + ${#sides[@]}))) ]; do wait -n || true; done
     local side
@@ -1120,7 +1120,7 @@ iface_level() {
   # one ghc --show-iface per converted module, over every package and side at once (R5); a
   # missing .hi leaves no .iface (reported)
   local pl; pl=$(mktemp "$TMPDIR/repr-haskell-plan.XXXXXX")
-  iface_plan "$c" > "$pl"
+  iface_plan "$c" > "$pl" || return 1
   while IFS=$'\x1f' read -r name dir flags mods files hscs hflags gens gfiles; do
     local side
     for side in orig "${sides[@]}"; do
@@ -1137,7 +1137,7 @@ iface_level() {
     '[ -f "$1" ] && ghc --show-iface "$1" > "$2.part" 2>&1 && mv "$2.part" "$2"; rm -f "$2.part"; :' _
   rm -f "$pl"
   local pl; pl=$(mktemp "$TMPDIR/repr-haskell-plan.XXXXXX")
-  iface_plan "$c" > "$pl"
+  iface_plan "$c" > "$pl" || return 1
   while IFS=$'\x1f' read -r name dir flags mods files hscs hflags gens gfiles; do
     local side
     for side in orig "${sides[@]}"; do rm -rf "${ib:?}/$side/$name.out" "${ib:?}/$side/${name:?}"; done
@@ -1280,7 +1280,7 @@ text_level() {
   [ "$reader" = native ] && dumps=$rh/ndumps/$c-full
   t0=$(date +%s)
   echo "== repr-haskell roundtrip $c: text level: dump (--full, the $reader reader)" >&2
-  if [ "$reader" = native ]; then native_dump_corpus "$c" "$dumps" full; else dump_corpus "$c" "$dumps" --full; fi
+  if [ "$reader" = native ]; then native_dump_corpus "$c" "$dumps" full; else dump_corpus "$c" "$dumps" --full || return 1; fi
   t1=$(date +%s)
   echo "== repr-haskell roundtrip $c: text level: convert (mode :full; $((t1 - t0)) s dumping)" >&2
   rm -rf "$forms"; mkdir -p "$(dirname "$forms")"
@@ -1299,7 +1299,7 @@ text_level() {
   else
   echo "== repr-haskell roundtrip $c: text level: trees in mode :full ($((t3 - t2)) s printing)" >&2
   rm -rf "$trees"; mkdir -p "$trees/orig" "$trees/cand"
-  tree_jobs --full "$trees/orig" "$cand" "$trees/cand/PKG"
+  tree_jobs --full "$trees/orig" "$cand" "$trees/cand/PKG" || return 1
   t4=$(date +%s)
   fi
   echo "== repr-haskell roundtrip $c: text level: compare ($((t4 - t3)) s parsing)" >&2
@@ -1325,7 +1325,7 @@ tree_level() {
   t0=$(date +%s)
   if [ -z "$reuse" ]; then
     echo "== repr-haskell roundtrip $c$what: dump (the $reader reader)" >&2
-    if [ "$reader" = native ]; then native_dump_corpus "$c" "$dumps" lines; else dump_corpus "$c" "$dumps"; fi
+    if [ "$reader" = native ]; then native_dump_corpus "$c" "$dumps" lines; else dump_corpus "$c" "$dumps" || return 1; fi
   fi
   t1=$(date +%s)
   if [ -z "$reuse" ]; then
@@ -1360,7 +1360,7 @@ tree_level() {
   # the trees: of the originals (in the corpus's tree) and of the printed modules (in the
   # candidate's), each parsed by the helper under its package's configuration
   if [ -z "$reuse" ]; then rm -rf "${orig:?}"; mkdir -p "$orig"; fi
-  tree_jobs "" "$orig" "$cand" "$cand/PKG.trees" $reuse
+  tree_jobs "" "$orig" "$cand" "$cand/PKG.trees" $reuse || return 1
   t4=$(date +%s)
   echo "== repr-haskell roundtrip $c$what: compare ($((t4 - t3)) s parsing)" >&2
   arbace_tool -m arbace.repr.haskell compare --corpus "$(corpus_file "$c")" --orig "$orig" --cand "$cand" \

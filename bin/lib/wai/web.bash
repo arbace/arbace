@@ -21,16 +21,19 @@ web_controls=$root/test/wasm/controls-js.txt
 # web_build_scene: the demo (wasm/demo: the module arbace, packages arbace/webgpu and arbace/scene; Go text until repr/go reads
 # js/wasm, WAS46) built by TamaGo's go for js/wasm; cached by its files' and the toolchain's hash; echoes the module's path
 web_build_scene() {
-  local key out
+  local key out new
   key=$( (cd "$root" && find wasm/demo -type f | LC_ALL=C sort | xargs sha256sum; head -1 "$goroot/VERSION") | sha256sum | cut -c1-24)
   out=$web_dir/scene-$key.wasm
   if [ ! -f "$out" ]; then
     mkdir -p "$web_dir"
+    # built under a name of its own (two builds at once shared OUT.tmp), the files of builds since killed removed first
+    # (bin/lib/atomic-build.bash's ab_sweep)
+    . "$root/bin/lib/atomic-build.bash" && ab_sweep "$out" || return 1; new=$out.new.$BASHPID
     (cd "$root/wasm/demo" && env GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 GOOS=js \
        GOARCH=wasm GOCACHE="$main/.tmp/wai-go/gocache-js" GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${JS_GO_GOMEMLIMIT:-1200MiB} \
-       GO111MODULE=on GOWORK=off "$goroot/bin/go" build -trimpath -o "$out.tmp" ./scene/) \
-      > "$web_dir/scene-build.log" 2>&1 || { echo "build failed: $(head -1 "$web_dir/scene-build.log" | cut -c1-200)"; return 1; }
-    mv -f "$out.tmp" "$out"
+       GO111MODULE=on GOWORK=off "$goroot/bin/go" build -trimpath -o "$new" ./scene/) \
+      > "$web_dir/scene-build.log" 2>&1 || { rm -f "$new"; echo "build failed: $(head -1 "$web_dir/scene-build.log" | cut -c1-200)"; return 1; }
+    mv -f "$new" "$out"
   fi
   echo "$out"
 }

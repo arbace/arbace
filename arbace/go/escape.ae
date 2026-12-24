@@ -46,6 +46,8 @@
   is on by default)."
   {:zerocopy 1})
 
+(def ^:private own-debug "The -d flags the other packages are compiled with: gc's defaults." {:zerocopy 1})
+
 (def ^:dynamic *msgs*
   "A volatile vector of the messages: [line text]."
   nil)
@@ -3108,9 +3110,12 @@
   nil)
 
 (def ^:dynamic *tag-cache*
-  "A directory the packages' tags are kept in between runs ({name tags} per package, keyed by
-  the package's forms and this namespace's source), or nil."
+  "A directory the packages' tags are kept in between runs ({name tags} per package, keyed by the package's forms, every
+  form under *import-root* (forms-key: a package's tags follow its imports'), goi's configuration, the inliner's switches and
+  tag-version), or nil."
   nil)
+
+(def ^:dynamic *fault* "A control's mutant: \"own-forms\", the kept tags keyed by the package's own forms alone (test/go/escape_tags_test.ae)" nil)
 
 (def ^:private tag-version
   "The version of the tags' analysis, in the cache's keys: changed with the analysis."
@@ -3159,17 +3164,29 @@
   -> {name f}; one for the analysis of each package (dropped when its tags are made, for memory)."
   (atom {}))
 
+(defn- as-own
+  "(f) under the switches another package is compiled with, its own: gc's compiler reads the tags its imports' export data
+  hold, which a build of theirs made, not this package's -d flags (a checkptr's, smallframes), not its -p, not in a function
+  being inlined; and what the analysis notes of the package's defers and conversions is not the program's (*defer-log*).
+  Under the caller's, the tags a run made first depended on its flags and stayed, in the process and in *tag-cache*, for every
+  later one, and -d=defer listed the import's defers whenever no tags were kept. *fault* \"caller's\": the caller's (the control)."
+  [f]
+  (if (= *fault* "caller's")
+    (f)
+    (binding [*debug* own-debug *gc-pkgpath* nil *defer-log* nil *big-caller* false *ctx* nil] (f))))
+
 (defn foreign-body
   "Another package's function f (a foreign record) with its body, or nil."
   [f]
   (let [path (fn-get f :pkg-path)
         m (or (get @*pkg-bodies* path)
               (let [m (try
-                        (let [r (binding [*ctx* nil] (std-result path))]
-                          (if (seq (:errors r))
-                            {}
-                            (binding [*msgs* (volatile! []) *m* 0 *phase-a* true]
-                              (into {} (for [g (analyze-package r) :when (fn-get g :obj)] [(fn-get g :name) g])))))
+                        (as-own (fn []
+                          (let [r (binding [*ctx* nil] (std-result path))]
+                            (if (seq (:errors r))
+                              {}
+                              (binding [*msgs* (volatile! []) *m* 0 *phase-a* true]
+                                (into {} (for [g (analyze-package r) :when (fn-get g :obj)] [(fn-get g :name) g])))))))
                         (catch Throwable ex {}))]
                 (swap! *pkg-bodies* assoc path m)
                 m))]
@@ -3184,6 +3201,36 @@
   else without it (a run that finds no tags made by the warm-up)."
   false)
 
+(def ^:private forms-keys
+  "forms-key's, a root's once a process: arbace.go.run alone asks, for a program's -m and -d lines, and a REPL never; forms
+  rewritten under one root while a process lives would need it dropped, with pkg-tags (as escape_tags_test does)."
+  (atom {}))
+
+(defn- forms-key
+  "The key of every form under import root ROOT/go: GOI_ESCAPE_STD_KEY (bin/goi's, one for a check's processes), else the
+  SHA-256 of the files' paths and bytes."
+  [root]
+  (or (System/getenv "GOI_ESCAPE_STD_KEY")
+      (get @forms-keys root)
+      (let [md (java.security.MessageDigest/getInstance "SHA-256")
+            base (.toPath (java.io.File. (str root "/go")))]
+        (doseq [^java.io.File f (sort-by #(.getPath ^java.io.File %) (filter #(.isFile ^java.io.File %) (file-seq (.toFile base))))]
+          (.update md (.getBytes (str (.relativize base (.toPath f)) "\n" (.length f) "\n") "UTF-8"))
+          (.update md (java.nio.file.Files/readAllBytes (.toPath f))))
+        (let [k (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest md)))]
+          (swap! forms-keys assoc root k)
+          k))))
+
+(defn- std-inline-asked? "GOI_ESCAPE_STD_INLINE=1: the tags made with the inliner in a run without the warm-up." [] (= "1" (System/getenv "GOI_ESCAPE_STD_INLINE")))
+
+(defn- tags-key
+  "What a package's kept tags follow besides its own forms, V the kind's version."
+  [v]
+  (if (= *fault* "own-forms")
+    v
+    (let [c @(requiring-resolve 'arbace.go.repl/config)]
+      (pr-str [v (into (sorted-map) (if (delay? c) @c c)) (std-inline-asked?) (forms-key *import-root*)]))))
+
 (defn- forms-digest [^java.io.File dir ^java.io.File pf version]
   (let [md (java.security.MessageDigest/getInstance "SHA-256")
         files (sort-by #(.getPath ^java.io.File %)
@@ -3193,8 +3240,8 @@
     (.update md (.getBytes ^String version "UTF-8"))
     (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (take 16 (.digest md))))))
 
-(defn- load-package-tags
-  "Package path's functions' tags, from its forms under *import-root*: {name {:tags :sig ...}},
+(defn- load-package-tags*
+  "load-package-tags under the package's own switches (as-own). Package path's functions' tags, from its forms under *import-root*: {name {:tags :sig ...}},
   or {} when its forms are missing or goi's checker does not check them."
   [path]
   (let [root *import-root*
@@ -3204,12 +3251,14 @@
     (if-not (.isFile pf)
       {}
       (let [cfile (fn [v] (when *tag-cache*
-                            (java.io.File. (str *tag-cache* "/" (str/replace path "/" "%") "-" (forms-digest dir pf v) ".edn"))))
+                            (java.io.File. (str *tag-cache* "/" (str/replace path "/" "%") "-" (forms-digest dir pf (tags-key v)) ".edn"))))
             inl-cf (cfile (str tag-version "-inline"))
-            plain-cf (cfile tag-version)
+            ;; (-own: the tags of runs before as-own may be another flag's; the warm-up's processes had none)
+            plain-cf (cfile (str tag-version "-own"))
             ;; the inliner's tags when the warm-up made them, else the ones without it
             found (first (filter #(and % (.isFile ^java.io.File %)) (if *std-inline* [inl-cf] [inl-cf plain-cf])))
-            cf (if *std-inline* inl-cf plain-cf)]
+            cf (if *std-inline* inl-cf plain-cf)
+            fault? (volatile! false)]
         (if found
           (read-string (slurp found))
           (let [r (try
@@ -3222,7 +3271,7 @@
                         ;; the analysis without the inliner (gc compiles the standard library with it:
                         ;; the inlined bodies' effects on the tags are left out, for memory: the
                         ;; packages' analyses would nest the inlined packages' checks)
-                        (binding [*msgs* (volatile! []) *m* 0 *inline* (or *std-inline* (= "1" (System/getenv "GOI_ESCAPE_STD_INLINE"))) *phase-a* false
+                        (binding [*msgs* (volatile! []) *m* 0 *inline* (or *std-inline* (std-inline-asked?)) *phase-a* false
                                   *pkg-bodies* (atom {})]
                           (let [costs (binding [*phase-a* :costs]
                                         (into {} (for [f (analyze-package r) :when (fn-get f :obj)]
@@ -3238,14 +3287,18 @@
                       (when (System/getenv "GOI_ESCAPE_TRACE")
                         (binding [*out* *err*] (println "escape: package" path "not analyzed:" (.getMessage ex))
                           (when (= path (System/getenv "GOI_ESCAPE_TRACE")) (.printStackTrace ex))))
-                      {}))]
-            (when cf
+                      ;; a fault of the analysis or of the process (its memory), not the package's: not kept
+                      ::fault))
+                r (if (= r ::fault) (do (vreset! fault? true) {}) r)]
+            (when (and cf (not @fault?))
               ;; through a temporary name: parallel checks share the cache
               (.mkdirs (.getParentFile cf))
               (let [tmp (java.io.File. (str cf ".tmp" (System/nanoTime)))]
                 (spit tmp (pr-str r))
                 (.renameTo tmp cf)))
             r))))))
+
+(defn- load-package-tags "load-package-tags*, whoever asks (as-own)." [path] (as-own #(load-package-tags* path)))
 
 (defn std-imports
   "The import paths of standard package path's forms (its files for the configuration)."
@@ -3277,7 +3330,7 @@
                          dir (java.io.File. (str *import-root* "/" rel))]
                      (or (not (.isFile pf))
                          (.isFile (java.io.File. (str *tag-cache* "/" (str/replace p "/" "%") "-"
-                                                      (forms-digest dir pf (str tag-version "-inline")) ".edn"))))))
+                                                      (forms-digest dir pf (tags-key (str tag-version "-inline"))) ".edn"))))))
                  @out))))
 
 (defn warm-package!

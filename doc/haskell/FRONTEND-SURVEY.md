@@ -5111,3 +5111,42 @@ this run (`libcheck record`, the same headers). ghc-internal's own pass took 19 
 - **54-3 roles**. (a) Only the module's `type role` annotations for Coercible's improvement; (b) infer roles as GHC does and read
   them from the interfaces (the own interfaces write `representational` everywhere). *Recommended and taken (round 54): (a)* for
   now; (b) when a module needs an imported nominal role.
+
+## A module with errors makes no program (managed-left-1224, 2026-12-24)
+
+**What was wrong.** `import Text.Read (readMaybe)` over the pack haskell-ifaces: the pack has no interface of `Text.Read`. The renamer counted
+"no interface for Text.Read" among its errors, and nothing printed them; the elaborator put a hole for the unknown name, `tostg` wrote the
+hole as the literal 0 with a line on stderr, and `front build` wrote the module's STG beside its line `typecheck-errors`. `bin/hsi check` runs
+only what the line calls ok, after a scan of the imports; `managed-diff` ran the file: "applying int64(0) to 1 arguments".
+
+**What is right now** (`front.ae`, `tostg.ae`):
+- an error of the renamer stops the module: `rename no interface for Text.Read`, a name not in scope, a name of two modules (the renamer went
+  on with the first, and the line said ok). Not a typed hole, an expression's variable `_x`, which the elaborator reports or defers; an
+  export or a record's label of such a name is an error as any other;
+- so that this refuses no sound module, a name the module itself declares is looked up in the module (`rename.ae`, `*binder*`): its
+  definitions, signatures, fixities, pragmas, roles and fields may be named as an import's (GHC's `lookupTopBndrRn`, `lookupSigOccRn`), an
+  instance's signatures and pragmas name the class's methods, a record's labels the constructor's fields under `DisambiguateRecordFields`, an
+  update's labels fields alone (`lookupRecFieldOcc`, `lookupFieldGREs`). Before, `lookup x = x` counted an ambiguity that nobody read;
+- a module with errors of the elaborator gives its line `typecheck-errors` and no STG;
+- a literal, an expression or an alternative without a rule in `tostg` (`tostg/holes`) stops the module: `stg ... literal not handled: x`.
+  `lib-stg` and `lib-check`, which judge binding by binding, go on as before;
+- `managed-diff` takes a program only when its line says ok.
+
+**Rows**: `bin/core-kernel managed-diff host haskell` (nine modules refused, two sound ones taken), `managed-diff judge-test` (`front-ok`,
+`front-errors`), `test/haskell/eval/front/OwnNames.hs` (run-check; its answer is GHC 9.14.1's). By hand: 53 small modules, 42 of them a
+reader's, given to GHC 9.14.1 (`-fno-code -XGHC2021`) and to the front end: the two agree but for those under "Left".
+
+**Left**: 128 of base's 241 modules have no interface in the pack (`Data.Bool`, `Data.Tuple`, `Data.Void`, ...), which only GHC can record;
+a program that imports one is refused. Refused, by name, though GHC takes them: `f :: _a -> _` under NamedWildCards and
+PartialTypeSignatures, and a value of a field's name under NoFieldSelectors (`ambiguous occurrence`). Taken though GHC refuses them: a method defined in an
+instance where it is not visible, or by a qualified name; an import of a class of which the module exports only a method; an export of a constructor alone,
+of a `T(x)` whose x is not in scope or not T's, of two entities of one name; and, declared twice, a field in two instances of one data family, a `type data`
+constructor, a type signature, a fixity, an associated type's default.
+
+**Names GHC refuses** (silent-left-1224): these were taken in silence, the last definition or none winning. Now refused, each a row of
+`managed-diff host haskell` beside its right neighbours: an import of a name the module does not export, or of a constructor without its type (GHC-61689,
+GHC-10237, GHC-35373; in a `hiding` list only a warning, as GHC's); an export of a module that is not imported, or is under another name (GHC-90973); a
+name the module declares twice, fields of two types among them but for DuplicateRecordFields and NoFieldSelectors (GHC-29916, GHC-85524);
+a variable bound twice by one match's or one statement's patterns, puns and wildcards among them, by two statements of a parallel
+comprehension's branches (GHC-81232), by two statements of one `rec` or `mdo`, or by one `let`, `where` or instance (GHC-10498); a definition in an instance that is no
+method of its class (GHC-54721).

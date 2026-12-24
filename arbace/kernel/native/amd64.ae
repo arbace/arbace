@@ -21,6 +21,7 @@
   over the frame's area, long double by the x87 itself. What stays each operation's step (P6 (b)): binary128's arithmetic and
   conversions, the decimal types', a division over 128 bits, the wide bit-fields."
   (:require [arbace.asm.amd64.asm :as a]
+            [arbace.asm.amd64.fit :as fit]
             [arbace.asm.amd64.obj :as obj]
             [arbace.kernel.flat :as flat]
             [arbace.kernel.native :as n :refer [refuse lng nm ins! label! deflabel! br! back? alloc! release! falloc! frelease!
@@ -31,7 +32,7 @@
                                                 env-wslots env-depth *items* *exits* *poll* *label-codes* *fid* *entry-poll* *callable*
                                                 *pendable* *pending* *wregs* *wtys* *f32-nan* *ret-f32* *va-store* *bits-sign* *vla-sp*
                                                 *igoto-cmp* *frame* *slow* *fregs* *labels* *tls* *controls* *warea* wslot-off
-                                                wcount-off *wstride* *abi-mutants* env-fflags env-round
+                                                wcount-off *wstride* *abi-mutants* *asks-flags* env-fflags env-round
                                                 windows-first *exe* mapped fmapped room? dead? *steady* poll-resume store-regs! regs? *regs-mutants*
                                                 *isa-state* rel! rt-call! *wcarry* *wdiv-sign* *x87-round* *x87-mode* *x87-inexact*]]
             [arbace.kernel.native.templates :as tpl]
@@ -922,9 +923,10 @@
   '{== [false "e" "np" andb] != [false "ne" "p" orb] < [true "a"] <= [true "ae"] > [false "a"] >= [false "ae"]})
 (defn- fcmp-mn
   "The instruction of a comparison h: an executable's < <= > >= is comisd, invalid for a quiet NaN too, as gcc's (C's Annex F);
-  == and != ucomisd, and an image's every one, whose flags are the evaluator's, which raises none there."
+  == and != ucomisd, and an image's every one, whose flags are the evaluator's, which raises none there, but in a program that
+  asks for the floating exceptions (*asks-flags*), where both raise them."
   [h]
-  (if (and *exe* (not (#{'== '!=} h)) (not (:fcmp-quiet *abi-mutants*))) 'comisd 'ucomisd))
+  (if (and (or *exe* *asks-flags*) (not (#{'== '!=} h)) (not (:fcmp-quiet *abi-mutants*))) 'comisd 'ucomisd))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the wide class w (cr12-x87-1222, BACKEND-PILOT.md §24): crt's Wide values of any number of limbs, memory to memory. A wide
@@ -1470,7 +1472,7 @@
   indefinite value out of range, for a NaN and for an operand the x87 does not support, as crt's Fist and gcc's code. Only there
   is the operand looked at, for u64 and p: a value of 2^63 or more its significand (below 2^64) or 0. FE_INVALID as crt's Fist
   and FistU64 raise it (the 12-22 sweep's row 5): the x87's own IE (cleared before, read after, or'd into crt's word), cleared
-  on u64's path of 2^63 to 2^64, whose fisttp gcc's code does not run; no FE_INEXACT, as crt's."
+  on u64's path of 2^63 to 2^64, whose fisttp gcc's code does not run; FE_INEXACT only in a program that asks (*asks-flags*), as crt's."
   [ty t ka]
   (when-not (x87? t) (refuse "native" nil "an x87 conversion of " (:name t)))
   (let [w (case ty ("i64" "u32" "u64" "p") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 (refuse "native" nil "a long double's conversion to " ty))
@@ -1508,11 +1510,26 @@
           (ins! (list 'addq (R 'rcx) (R 'rcx)))
           (jcc! "ne" done)
           (deflabel! z)
+          ;; gcc's code subtracts 2^63 first, inexact from 2^127 up but for 2^127 itself and an infinity
+          (when *asks-flags*
+            (let [exact (label!) cut (label!)]
+              (ins! (list 'cmpq (R 'rax) (imm 0x7fff)))
+              (jcc! "e" exact)
+              (ins! (list 'cmpq (R 'rax) (imm (+ 16383 127))))
+              (jcc! "b" exact)
+              (jcc! "a" cut)
+              (ins! (list 'movq (R 'rcx) (M b oa)))
+              (ins! (list 'addq (R 'rcx) (R 'rcx)))
+              (jcc! "e" exact)
+              (deflabel! cut)
+              (ins! (list 'movl (R32 'rax) (imm 32)))
+              (raise-rax!)
+              (deflabel! exact)))
           (ins! (list 'xorl (R32 d) (R32 d))))))
     (deflabel! done)
     (when-not (:f2i-no-invalid *abi-mutants*)
       (ins! '(fnstsw (reg ax)))
-      (ins! (list 'andl (R32 'rax) (imm 1)))
+      (ins! (list 'andl (R32 'rax) (imm (if *asks-flags* 0x21 1)))) ; and PE where the program asks: a fraction cut
       (raise-rax!))
     (release! b)
     (when-let [k ({"u32" :u32 "i32" :i32 "u16" :u16 "i16" :i16 "i8" :i8 "u8" :u8} ty)] (canon! k d))
@@ -2514,12 +2531,14 @@
   (str (apply str (map hex bytes)) " " (pr-str form) " | " text "\n"))
 
 (defn- encode
-  "The form's encoding {:inst :bytes :fixups :mi}: a branch relaxed to its long form."
+  "The form's encoding {:inst :bytes :fixups :mi}: a branch relaxed to its long form; an immediate, count or displacement past its
+  instruction's field refused by name (arbace.asm.amd64.fit, emit-imm-guard-1224), never cut to the field's width."
   [form]
   (or (.get enc-cache form)
       (let [r (a/assemble-one form 64 {})
             _ (when (or (:error r) (:unsupported r) (:wait r))
                 (refuse "native" nil "the encoder refused " (pr-str form) ": " (or (:error r) (:what r) "fwait")))
+            _ (when-let [c (fit/cut form (:inst r))] (refuse "native" nil "the encoder refused " (pr-str form) ": " c))
             r (if (#{"JCC_1" "JMP_1"} (:inst r)) (relax-enc r 64) r)
             e {:inst (:inst r) :bytes (vec (:bytes r)) :fixups (vec (:fixups r)) :mi (vec (:mi r))}
             ;; one with nothing the layout patches: its text, and its line's after the offset (code-lines), made once
@@ -2680,8 +2699,8 @@
                         (vec (distinct (mapcat #(if (= :? %) (vals m) (when-let [v (m %)] [v])) (ev (first as))))))
         locked (vec (keep #(when (seq? %) (locked %)) (ev (first as))))
         (bin-mn fbin-mn x87-ops logic-mn) (vec (distinct (vals ({'bin-mn bin-mn 'fbin-mn fbin-mn 'x87-ops x87-ops 'logic-mn logic-mn} h))))
-        ;; a float comparison's: the one that raises for a quiet NaN an executable's alone (fcmp-mn, op-fcv-1223)
-        fcmp-mn (if tpl/*as-exe* '[ucomisd comisd] '[ucomisd])
+        ;; a float comparison's: the one that raises for a quiet NaN an executable's and an asking program's (fcmp-mn, op-fcv-1223)
+        fcmp-mn '[ucomisd comisd]
         symbol (let [[_ p y] (first as)]
                  (vec (for [v (ev y) s (if (string? v) [v] tpl-ccs)] (symbol (str p s)))))
         jmp-form [(jmp-form (first (ev (first as))))]

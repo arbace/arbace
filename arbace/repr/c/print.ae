@@ -266,23 +266,30 @@
              (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")"))
              (alignas-more-str m))))
 
+(declare split-type)
+
 (defn- words-spec
   "A declaration's type specifiers as written, from the converter's :c/bad-specs words (CS203 (a), CS221 (a), CS232 (a)):
-  the words joined, `_BitInt` with the width of the base type form `t`; nil when the words are not a vector or `t` is a
-  form the words cannot spell (a struct's, typeof's, _Atomic's: the normalized type then)."
+  the words joined, `_BitInt` with the width of the base type form `t`, a tag's, a typeof's or an _Atomic(T)'s word as `t` prints;
+  nil when the words are not a vector or do not hold `t`'s."
   ^String [words t]
   (when (vector? words)
     (let [u (if (and (seq? t) (= (first t) 'complex)) (second t) t)]
       (cond
         (and (seq? u) ('#{bit-int unsigned-bit-int} (first u)) (= 1 (count (filter #{"_BitInt"} words))))
         (str/join " " (map #(if (= % "_BitInt") (str "_BitInt(" (expr-str (second u) 15 (meta u) 1) ")") %) words))
-        (and (or (symbol? u) (and (seq? u) (= (first u) 'c/id))) (not-any? #{"_BitInt"} words)) (str/join " " words)
-        :else nil))))
+        (some #{"_BitInt"} words) nil
+        (or (symbol? u) (and (seq? u) (= (first u) 'c/id))) (str/join " " words)
+        ;; (the first word of several tokens, or all of them when a macro's name alone, is the base's)
+        :else (when-let [i (first (keep-indexed (fn [i w] (when (re-find #"[\s({]" w) i)) words))]
+                (str/join " " (assoc words i (first (split-type u "" nil)))))))))
 
 (defn- qual-head?
-  "Whether a type form begins with a qualifier: const, volatile, ... or an (atomic T) whose T does (the qualifier _Atomic)."
+  "Whether a type form begins with a qualifier: const, volatile, ... or an (atomic T) that is the qualifier _Atomic, not the specifier
+  `_Atomic(T)` (:c/of): `_Atomic CI x` of a typedef of const int is right C, `_Atomic(CI) x` is not (silent-left-1224)."
   [t]
-  (and (seq? t) (or (contains? quals (first t)) (and (= 'atomic (first t)) (qual-head? (second t))))))
+  (and (seq? t) (or (contains? quals (first t))
+                    (and (= 'atomic (first t)) (not (:c/of (meta t))) (let [u (second t)] (not (and (seq? u) ('#{array fn} (first u)))))))))
 
 (defn split-type
   "A type form around the declarator text `inner`: [specifiers declarator] (no type: implicit int); with `words` (a
@@ -292,8 +299,8 @@
   (loop [t (if (nil? t) 'int t) inner inner]
     (cond
       (paren-attrs t) (recur (vary-meta t dissoc :c/paren-attrs) (paren-wrap (paren-attrs t) inner))
-      ;; qualifiers: on a pointer after its *, else before the base; an (atomic T) of a qualified T is the qualifier _Atomic
-      ;; (`_Atomic const volatile int`: _Atomic(T) of a qualified T is a constraint violation, 6.7.3.5)
+      ;; qualifiers: on a pointer after its *, else before the base; an (atomic T) is the qualifier _Atomic but for the
+      ;; specifier's mark :c/of (6.7.3.5: `_Atomic const volatile int` is right, _Atomic(T) of a qualified T is not)
       (qual-head? t)
       (let [[qs x] (loop [t t qs []] (if (qual-head? t) (recur (second t) (conj qs (first t))) [qs t]))
             qname #(if (= 'atomic %) "_Atomic" (name %))]
@@ -312,8 +319,8 @@
       (and (seq? t) (= (first t) 'array))
       (let [m (meta t)
             [size u] (if (= 3 (count t)) [(nth t 1) (nth t 2)] [nil (nth t 1)])
-            q (str/join " " (concat (when (:c/static m) ["static"]) (when-let [a (:c/index-attrs m)] [(attrs-str a)]) (map name (:c/quals m))))
-            sz (cond (= size '*) "*" (some? size) (expr-str size 15 m 1) :else "")]
+            q (str/join " " (concat (when (:c/static m) ["static"]) (when-let [a (:c/index-attrs m)] [(attrs-str a)]) (map #(if (= 'atomic %) "_Atomic" (name %)) (:c/quals m))))
+            sz (cond (= size '*) "*" (= 3 (count t)) (expr-str size 15 m 1) :else "")] ; (array nil T): `[nullptr]`
         (recur u (str inner "[" (join-sp q sz) "]" (when-let [a (:c/attrs m)] (str " " (attrs-str a))))))
       (and (seq? t) (= (first t) 'fn))
       (let [[_ ps r] t]
@@ -329,7 +336,7 @@
   ^String [t]
   (let [sm (when (instance? arbace.lang.IMeta t) (:c/spec (meta t)))
         t (if sm (vary-meta t dissoc :c/spec) t)
-        [s d] (split-type t "" nil)]
+        [s d] (split-type t "" nil (:c/bad-specs sm))]
     (join-sp (spec-meta-str sm) s (type-attrs-str sm) d)))
 
 (defn- implicit
@@ -358,7 +365,7 @@
                              [s d] (split-type (:tag m) (str nm (when-let [a (:c/attrs m)] (str " " (attrs-str a)))) nil (:c/bad-specs m))]
                          (join-sp (decl-head m) (implicit s m) (type-attrs-str m) d (attrs-str (:c/after-attrs m))))
                        ;; queue 873: the specifiers' attributes before the declarator (`int __attribute__((x)) [3]`), as a name's
-                       :else (let [sm (:c/spec (meta p)) [s d] (split-type (if sm (vary-meta p dissoc :c/spec) p) "" nil)]
+                       :else (let [sm (:c/spec (meta p)) [s d] (split-type (if sm (vary-meta p dissoc :c/spec) p) "" nil (:c/bad-specs sm))]
                                (join-sp (decl-head sm) s (type-attrs-str sm) d))))
                    ps))))
 
@@ -539,7 +546,7 @@
                 sizeof (let [s (a 1 2)] [(if (.startsWith ^String s "(") (str "sizeof" s) (str "sizeof " s)) 2])
                 alignof (let [s (a 1 2)] [(if (.startsWith ^String s "(") (str "__alignof__" s) (str "__alignof__ " s)) 2])
                 sizeof-type [(str "sizeof(" (type-name (nth x 1)) ")") 2]
-                alignof-type [(str "_Alignof(" (type-name (nth x 1)) ")") 2]
+                alignof-type [(str (if (:c/gnu (meta x)) "__alignof__(" "_Alignof(") (type-name (nth x 1)) ")") 2]
                 label-addr [(str "&&" (name (nth x 1))) 2]
                 real [(str "__real__ " (a 1 2)) 2]
                 imag [(str "__imag__ " (a 1 2)) 2]
@@ -563,6 +570,7 @@
                                (apply str (map (fn [d] (if (keyword? d) (str "." (name d)) (str "[" (expr-str d 16 nil nil) "]"))) (drop 3 x)))
                                ")") 0]
                 types-compatible? [(str "__builtin_types_compatible_p(" (type-name (nth x 1)) ", " (type-name (nth x 2)) ")") 0]
+                convertvector [(str "__builtin_convertvector(" (a 1 15) ", " (type-name (nth x 2)) ")") 0]
                 bit-cast [(str "__builtin_bit_cast(" (type-name (nth x 1)) ", " (a 2 15) ")") 0]
                 c/call [(str (a 1 1) "(" (str/join ", " (map #(a % 15) (range 2 (count x)))) ")") 1]
                 (cond

@@ -102,6 +102,16 @@
   "A struct's, union's or enumeration's record: of the records recs, or of the program's (*ctx*)."
   ([t] (rec-of (:recs *ctx*) t))
   ([recs t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) (get recs (second r))))))
+(def ^:private enum-byte-fault? (boolean (some #(= "enum-byte" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+(defn bool-c?
+  "Whether t is _Bool or an enumeration whose underlying type it is (chk/bool-type?, over the datum's records): a value enters it as v != 0.
+  Fault (test/c/run/enum-bool.c, cgo and c2r): enum-byte, _Bool alone, an enumeration's value cut to its byte."
+  ([t] (bool-c? (:recs *ctx*) t))
+  ([recs t]
+   (let [t (chk/unq (un t))]
+     (or (= :bool (:k t))
+         (and (= :enum (:k t)) (not enum-byte-fault?)
+              (let [u (:under (rec-of recs t))] (and (map? u) (= :bool (:k (chk/unq u))))))))))
 (defn has-union? [recs t]
   (let [t (un t)]
     (case (:k t)
@@ -623,7 +633,7 @@
 
 (defn nbit-field?
   "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit or 128-bit type (its
-  arithmetic wraps at its width, build.ae's promoted; the unit types it as its declared type), or of an enumeration of one."
+  arithmetic wraps at its width: cstruct/own-of), or of an enumeration of one."
   [m]
   (and (:bits m) (> (long (:bits m)) 32) (#{:long :ulong :llong :ullong :int128 :uint128} (:k (ctype (:t m))))))
 
@@ -637,101 +647,8 @@
   (let [usize (max 1 (csize (:t m))) pos (long (or (:bitoff m) 0)) n (long (:bits m))]
     {:unit (case (long (if (> (+ pos n) (* 8 usize)) 8 usize)) 1 "u8" 2 "u16" 4 "u32" "u64") :pos pos :n n :signed signed?}))
 
-(def ring-heads
-  "The integer operators whose low N bits are those of the operands' low N bits."
-  '#{+ - * bit-and bit-or bit-xor})
-
-(defn nbit-uses!
-  "CR4b: a bit-field of gcc's N-bit type (nbit-field?) is read and written as its declared 64-bit type, sound wherever its
-  N-bit arithmetic cannot show: its value converted, stored, passed, returned or tested; an operand of + - * & | ^ or a
-  comparison beside an operand of 64 bits of its own (the operation is then 64-bit in gcc too); a shift's count; the value
-  of a compound assignment of + - * & | ^ << >> (the result converted to the target's type); a compound assignment to it
-  of + - * & | ^ << or ++ -- (the store keeps the low N bits, which wrap alike). Any other use is machine: an N-bit
-  value is an operand of arithmetic at its own width (bitfld-3)."
-  [walk]
-  (let [prod (into {} (for [[o] walk r (results o)] [r o]))
-        nbit-place? (fn [o] (and o ('#{place.member place.arrow} (op-nm o)) (nbit-field? (:member (:c.res (attrs o))))))
-        nbit-load? (fn [o] (and o (= 'flat.load (op-nm o)) (nbit-place? (get prod (first (operands o))))))
-        own-64? (fn [o] (and o (not (nbit-load? o)) (not (and (= 'num.conv (op-nm o)) (:implicit (attrs o))))
-                             (#{:long :ulong :llong :ullong} (:k (chk/unq (or (:c.type (attrs o)) (:c.lit-type (attrs o))))))))
-        upd-op (fn [o] (case (:c.head (attrs o)) (inc! dec!) '+ (get (:c.data (attrs o)) 2)))
-        us (uses walk)
-        bad! #(machine! "a bit-field of gcc's N-bit type " %)]
-    (doseq [[o] walk]
-      (when (and (= 'flat.update (op-nm o)) (nbit-place? (get prod (first (operands o)))))
-        (when-not (contains? (conj ring-heads '<<) (upd-op o)) (bad! "updated by an operation that does not wrap alike")))
-      (when (nbit-load? o)
-        (doseq [[u i] (.get ^java.util.HashMap us (first (results o)))]
-          (case (op-nm u)
-            num.conv nil
-            (num.arith num.cmp)
-            (let [h (:c.head (attrs u))]
-              (cond
-                ('#{<< >>} h) (when-not (= 1 i) (bad! "shifted"))
-                (and (or (= 'num.cmp (op-nm u)) (ring-heads h)) (own-64? (get prod (nth (operands u) (- 1 (long i))))))  nil
-                :else (bad! "an operand at its own width")))
-            flat.update (when-not (contains? (into ring-heads '[<< >>]) (upd-op u)) (bad! "an operand at its own width"))
-            scf.yield (bad! "a branch's value")
-            (when (and (symbol? (op-nm u)) (.startsWith (name (op-nm u)) "num."))
-              (bad! "an operand at its own width"))))))))
-
-(defn nbit-types
-  "gcc's types of the operations on bit-fields wider than int (c2r-left-2-1223): such a field (nbit-field?, of a 64-bit type) has a
-  type of its own width, so an operation of it and a narrower operand, or of two such, is computed at the greater width, the
-  unsigned one of two alike (c-typeck.cc's c_common_type); beside a signed 64-bit operand it is signed, where the unit, which types
-  the field as declared, may be unsigned. {:of F :op G}: (F RESULT) the type [N signed? bits?] of a value of an integer type (an
-  implicit conversion's operand's), :no of a value of another, nil where none is told; bits?: a wide bit-field had a part in it.
-  (G OP) the type OP is computed at where one of its operands has bits?, else nil: the unit's own type is C's; :unknown where the
-  other's is not told. heads: a fold's inner steps' operators, by id."
-  [walk heads]
-  (let [prod (into {} (for [[o] walk r (results o)] [r o]))
-        nbit-m (fn [o] (when (and o ('#{place.member place.arrow} (op-nm o)))
-                         (let [m (:member (:c.res (attrs o)))] (when (and (nbit-field? m) (not (wide-nbit-field? m))) m))))
-        width (fn [t] (let [k (:k (chk/unq (ctype t)))]
-                        (case k
-                          (:bool :char :schar :uchar :short :ushort :int) [32 true]
-                          :uint [32 false] (:long :llong) [64 true] (:ulong :ullong) [64 false] :int128 [128 true] :uint128 [128 false]
-                          :no)))
-        own (fn [o] (some-> (or (:c.type (attrs o)) (:t (:c.res (attrs o))) (:c.lit-type (attrs o))) width))
-        field (fn [m] [(long (:bits m)) (boolean (#{:long :llong} (:k (ctype (:t m))))) true])
-        join (fn [a b] (let [bits? #(and (vector? %) (nth % 2 nil))]
-                         (cond (not (or (bits? a) (bits? b))) nil
-                               (or (= :no a) (= :no b)) nil
-                               (or (nil? a) (nil? b)) :unknown
-                               :else (let [[m s] a [n t] b]
-                                       [(max (long m) (long n)) (cond (> (long m) (long n)) s (> (long n) (long m)) t :else (boolean (and s t))) true]))))
-        int? (fn [w] (vector? w))
-        memo (java.util.HashMap.)
-        yielded (fn [r] (let [y (peek (region-ops r))] (when (and y (= 'scf.yield (op-nm y))) (first (operands y)))))]
-    (letfn [(of [r]
-              (if (.containsKey memo r) (.get memo r)
-                  (let [v (when-let [o (get prod r)] (value o))] (.put memo r v) v)))
-            (value [o]
-              (let [g (op o)]
-                (cond
-                  (= :unknown g) nil
-                  (and g (not= 'num.cmp (op-nm o)) (not= 'flat.update (op-nm o))) g
-                  :else
-                  (case (op-nm o)
-                    (flat.load flat.store flat.update) (if-let [m (nbit-m (get prod (first (operands o))))] (field m) (own o))
-                    num.conv (if (and (:implicit (attrs o)) (first (operands o)) (int? (own o))) (of (first (operands o))) (own o))
-                    (scf.comma scf.stmt-expr) (or (some-> (last (regions o)) yielded of) (own o))
-                    (num.cmp num.not scf.and scf.or) [32 true]
-                    (own o)))))
-            (op [o]
-              (let [[a b] (operands o) h (or (un (:c.head (attrs o))) (get heads (:id (k/op-opts o))))
-                    one #(when (nth % 2 nil) %)
-                    g (case (op-nm o)
-                        num.arith (cond (not (int? (own o))) nil (#{'<< '>>} h) (let [x (of a)] (when (int? x) (one x))) :else (join (of a) (of b)))
-                        num.cmp (join (of a) (of b))
-                        num.unary (let [x (of a)] (when (and (int? (own o)) (int? x)) (one x)))
-                        scf.elvis (when (int? (own o)) (join (of a) (some-> (first (regions o)) yielded of)))
-                        scf.if (when (and (int? (own o)) (= 2 (count (regions o)))) (let [[x y] (map yielded (regions o))] (when (and x y) (join (of x) (of y)))))
-                        flat.update (let [t (if-let [m (nbit-m (get prod a))] (field m) (some-> (get prod a) own))]
-                                      (cond (nil? b) nil (#{'<< '>>} (get (un (:c.data (attrs o))) 2)) nil :else (join t (of b))))
-                        nil)]
-                (when-not (and (vector? g) (> (long (first g)) 64)) g)))]
-      {:of of :op op})))
+(def ^:private fault (or (System/getenv "CGO_FAULT") (System/getenv "C2R_FAULT")))
+(defn- fault? [nm] (= fault nm))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; constants: values folded and wrapped as C's types hold them
@@ -751,7 +668,7 @@
   (double (.floatValue (Double/valueOf (double d)))))
 
 (defn fold-int
-  "The exact value of integers a h b, h one of ring-heads (wrap-bits wraps it to its type)."
+  "The exact value of integers a h b, h one of + - * bit-and bit-or bit-xor (wrap-bits wraps it to its type)."
   [h a b]
   (let [a (biginteger a) b (biginteger b)]
     (case h + (.add a b) - (.subtract a b) * (.multiply a b) bit-and (.and a b) bit-or (.or a b) bit-xor (.xor a b))))
@@ -800,6 +717,8 @@
         v (if (contains? a :value) (cs/undatum (:value a)) f)
         n (lit-number v)]
     (cond (some? n) n
+          ;; C23's nullptr, the null constant of its own type (enum-bool-1224: a function that named one was left to cf2g)
+          (and (nil? v) (= :nullptr (:k (chk/unq (un (or (:c.lit-type a) (:c.type a))))))) 0
           (imaginary-value f) v
           :else (machine! "a literal " (pr-str (:c.form a))))))
 
@@ -814,9 +733,6 @@
 ;; 6.7.11p20 leaves it open). A range's value stands in a leaf an element and is evaluated once in C: held-values names those a raiser
 ;; binds. Faults (CGO_FAULT): init-designator (test/core/kernel/cgo-inits.c), a designator's element is put one place on; range-reread
 ;; (test/core/kernel/c-init-once.c), a value only read is not held
-
-(def ^:private fault (or (System/getenv "CGO_FAULT") (System/getenv "C2R_FAULT")))
-(defn- fault? [nm] (= fault nm))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a constant's conversion and a switch's type (core-diff-1223's cures in both raisers, one text since cfacts-4-1223)
@@ -898,7 +814,7 @@
 (defn- node-values "The values of a node's leaves." [x]
   (cond (:tree x) (mapcat node-values (vals (:tree x))) (:v x) [(:v x)] :else nil))
 
-(defn- list-values "The values of an initializer, its nested lists' too." [v]
+(defn list-values "The values of an initializer, its nested lists' too." [v]
   (cond (:init-list v) (mapcat list-values (remove :desig (:els v))) (or (nil? v) (:str v)) nil :else [v]))
 
 (defn init-node
@@ -1390,7 +1306,7 @@
                                                        (= '- (un (:c.head a))))]]
                           "num.conv" (let [t (un (:c.type a)) from (ptr-to (op-type (.get prod v)))]
                                        (cond (= :void (:k t)) nil
-                                             (= :bool (:k t)) (use! :null-test at op)
+                                             (bool-c? t) (use! :null-test at op)
                                              (ptr-to t) (if (and from (= (plain-type from) (plain-type (ptr-to t))))
                                                           [[:ptr r at]] (use! :retyped at op))
                                              :else (use! :to-integer at op)))

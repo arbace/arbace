@@ -24,10 +24,14 @@
   "The units' Go format: in the key."
   2)
 
-(def aot-sources
-  "The sources a unit's Go is made by, beyond the fragments' (whose key covers the checker and the builder)."
-  ["arbace/c/cf2g.ae" "arbace/c/aotlib.ae" "arbace/repr/go/print.ae" "arbace/repr/go/print_code.ae"
-   "arbace/repr/go/print_emit.ae" "arbace/repr/go/print_text.ae" "arbace/repr/go/layout.ae"])
+(defn aot-sources
+  "The sources a unit's Go is made by, beyond the fragments' (whose key covers the checker and the builder): cf2g's, the core's
+  compiler's as cf2g loads it from the checkout ROOT (bin/lib/crops/cf2g-kernel.txt: the one list, which every key that holds
+  cf2g reads), and the printer's."
+  [^String root]
+  (concat ["arbace/c/cf2g.ae" "arbace/c/aotlib.ae"]
+          (str/split-lines (slurp (File. root "bin/lib/crops/cf2g-kernel.txt")))
+          ["arbace/repr/go/print.ae" "arbace/repr/go/print_code.ae" "arbace/repr/go/print_emit.ae" "arbace/repr/go/print_text.ae" "arbace/repr/go/layout.ae"]))
 
 (defn- sha256-hex ^String [^String s]
   (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))
@@ -48,7 +52,7 @@
   (let [sb @#'arbace.c.runtime/source-bytes]
     (sha256-hex (str "ci-aot-lib " aot-version "\n"
                      "fragments " (:runtime-key lib) "\n"
-                     (str/join (for [f aot-sources :let [[how b] (sb root f)]] (str f " " how " " (bytes-hex b) "\n")))))))
+                     (str/join (for [f (aot-sources root) :let [[how b] (sb root f)]] (str f " " how " " (bytes-hex b) "\n")))))))
 
 (def ^:private lib-keys (ConcurrentHashMap.))   ; the fragments' directory -> the Go key (once per process)
 
@@ -113,9 +117,10 @@
 (defn program-pre
   "translate's `pre` of a traced link ({:text :trace :frag-libs}: arbace.c.runtime/link-traced's, arbace.rust.run's): each code
   command or init that is a library unit's translated item, the unit packages the program imports and their relocation tables
-  (an unresolved placeholder -1). CI_AOT_LIB_OFF=1: none (the whole program translated, as before)."
-  [^String root {:keys [trace frag-libs]}]
-  (if (or (System/getenv "CI_AOT_LIB_OFF") (nil? trace))
+  (an unresolved placeholder -1). CI_AOT_LIB_OFF=1: none (the whole program translated, as before); none either for a program that
+  asks for the floating exceptions (its first command (fpflags), fp-flags-1224), whose musl raises them too."
+  [^String root {:keys [trace frag-libs text]}]
+  (if (or (System/getenv "CI_AOT_LIB_OFF") (nil? trace) (and text (.startsWith ^String text "(fpflags)")))
     nil
     (let [;; each library's directory marked as used now (bin/ci aot-lib prune removes only keys unused for a day)
           _ (doseq [lib (distinct (keep first frag-libs))]

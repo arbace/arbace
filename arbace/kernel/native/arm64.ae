@@ -13,10 +13,11 @@
                                                 *items* *free* *exits* *defined* *poll* *callees* *label-codes* *fid*
                                                 *entry-poll* *callable* *pendable* *pending* *steps* *wregs* *f32-nan* *ret-f32*
                                                 *va-store* *bits-sign* *vla-sp* *igoto-cmp* *frame* *slow* *ffree* *fregs* *labels* *tls*
-                                                env-fflags env-round *isa-state* *x87-round* *wstride* wcount-off wconst-all *wcarry*
+                                                *asks-flags* env-fflags env-round *isa-state* *x87-round* *wstride* wcount-off wconst-all *wcarry*
                                                 *x87-mode* *x87-inexact* *wdiv-sign* *warea* *abi-mutants*
                                                 *exe* rel! rt-call! *wtys* env-tls]]
             [arbace.repr.asm.arm64.enc :as enc]
+            [arbace.repr.asm.arm64.fit :as fit]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -796,9 +797,9 @@
 
 (defn- fcmp-mn
   "The instruction of a comparison h: an executable's < <= > >= is fcmpe, invalid for a quiet NaN too, as amd64's comisd; == and !=
-  fcmp, and an image's every one (the evaluator raises none there)."
+  fcmp, and an image's every one (the evaluator raises none there), but in a program that asks for the floating exceptions."
   [h]
-  (if (and *exe* (not (#{'== '!=} h))) 'fcmpe 'fcmp))
+  (if (and (or *exe* *asks-flags*) (not (#{'== '!=} h))) 'fcmpe 'fcmp))
 (def ^:private fcmp-conds '{== "eq" != "ne" < "mi" <= "ls" > "gt" >= "ge"})
 (def ^:private fbin-ops '{crt/FAdd fadd crt/FSub fsub crt/FMul fmul crt/FDiv fdiv})
 
@@ -1584,13 +1585,14 @@
   the indefinite value, as a NaN (u64 too: gcc's compare unordered, fistp of it); a pseudo-infinity's and a pseudo-NaN's
   exponent of all ones takes the NaN's path already. Its control --ldfix-unsup-value converts one as a value. FE_INVALID or'd
   into crt's FFlags wherever the indefinite value or u64's 0 past 2^64 is given, as crt's Fist and FistU64 raise it (the 12-22
-  sweep's row 5); no FE_INEXACT, as theirs."
+  sweep's row 5); FE_INEXACT only in a program that asks (*asks-flags*): X16 then the significand's bits below the unit."
   [t tw w]
   (let [bits (case t ("i64" "u32") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 ("u64" "p") 0
                  (refuse "native" nil "a long double's conversion to " t))
         u64 (zero? bits)
         v (wreg! w tw) [lo hi] (:w v) d (alloc!)
-        special (label!) over (label!) zero (label!) zinv (label!) neg (label!) ind (label!) done (label!) ok0 (label!)
+        special (label!) over (label!) zero (label!) zinv (label!) neg (label!) ind (label!) done (label!) ok0 (label!) small (label!) inex (label!) asks *asks-flags*
+        out! (fn [] (b! (if asks inex done)))
         lim! (fn [] (mov-imm! 17 (bit-shift-left 1 (dec (if u64 64 bits)))))]
     (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
     (ins! (list 'movz (X 17) (imm 0x7fff)))
@@ -1603,25 +1605,28 @@
     (ins! (list 'movz (X 17) (imm 16446)))
     (ins! (list 'sub (X 16) (X 16) (X 17)))
     (ins! (list 'cmn (X 16) (imm 63)))
-    (bcond! "lt" zero)
+    (bcond! "lt" (if asks small zero))
     (ins! (list 'cmp (X 16) (imm 0)))
     (bcond! "gt" over)
     (ins! (list 'neg (X 17) (X 16)))
     (ins! (list 'lsr (X d) (X lo) (X 17)))
+    (when asks
+      (ins! (list 'lsl (X 16) (X d) (X 17)))
+      (ins! (list 'eor (X 16) (X lo) (X 16))))
     (br! neg (fn [off] (list 'tbnz (X hi) (imm 15) (imm off))))
     ;; positive: M when M < 2^(w-1) (u64: any)
     (when-not u64
       (lim!)
       (ins! (list 'cmp (X d) (X 17)))
       (bcond! "hs" ind))
-    (b! done)
+    (out!)
     ;; negative: -M when M <= 2^(w-1)
     (deflabel! neg)
     (lim!)
     (ins! (list 'cmp (X d) (X 17)))
     (bcond! "hi" ind)
     (ins! (list 'neg (X d) (X d)))
-    (b! done)
+    (out!)
     ;; an infinity (the significand 2^63) or a NaN: the indefinite value; u64's +infinity 0
     (deflabel! special)
     (if u64
@@ -1633,7 +1638,21 @@
       (b! ind))
     ;; 2^64 or more: the indefinite value; u64's positive one 0
     (deflabel! over)
-    (when u64 (br! zinv (fn [off] (list 'tbz (X hi) (imm 15) (imm off)))))
+    (when u64
+      (if asks
+        ;; gcc's code subtracts 2^63 first, inexact from 2^127 up (e 64) but for 2^127 itself
+        (let [cut (label!)]
+          (br! ind (fn [off] (list 'tbnz (X hi) (imm 15) (imm off))))
+          (ins! (list 'cmp (X 16) (imm 64)))
+          (bcond! "lt" zinv)
+          (bcond! "gt" cut)
+          (mov-imm! 17 Long/MIN_VALUE)
+          (ins! (list 'cmp (X lo) (X 17)))
+          (bcond! "eq" zinv)
+          (deflabel! cut)
+          (raise-flags! 32)
+          (b! zinv))
+        (br! zinv (fn [off] (list 'tbz (X hi) (imm 15) (imm off))))))
     (deflabel! ind)
     (when-not (:f2i-no-invalid *abi-mutants*) (raise-flags! 1))
     (mov-imm! d (bit-shift-left -1 (dec (if u64 64 bits))))
@@ -1643,6 +1662,15 @@
     (when-not (:f2i-no-invalid *abi-mutants*) (raise-flags! 1))
     (deflabel! zero)
     (ins! (list 'movz (X d) (imm 0)))
+    (when asks
+      (b! done)
+      ;; a magnitude below 1: 0, inexact unless the value is
+      (deflabel! small)
+      (ins! (list 'movz (X d) (imm 0)))
+      (ins! (list 'mov (X 16) (X lo)))
+      (deflabel! inex)
+      (cbz! 16 done)
+      (raise-flags! 32))
     (deflabel! done)
     (wdone! v)
     (when-let [k ({"u32" :u32 "i32" :i32 "u16" :u16 "i16" :i16 "i8" :i8 "u8" :u8} t)] (canon! k d))
@@ -2747,7 +2775,13 @@
         :f (let [d (falloc!)]
              (fslot! 'ldr d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
              (when x (f32-round! d))
-             (ins! (list 'str (D d) (mem (X 27) (imm (* 8 (+ record-words NI ps))))))
+             ;; past a scaled str's reach (an executable's frame of more than 4095 integer slots: the pilot sends it through
+             ;; Go, native.ae's callee-frame) x16 the slot's address, as fmem's (llvm-far-args-1224); emit --farg-near, a
+             ;; control, writes the bare immediate, which the encoder refuses
+             (let [off (* 8 (+ record-words NI ps))]
+               (if (or (<= off 32760) (:farg-near *abi-mutants*))
+                 (ins! (list 'str (D d) (mem (X 27) (imm off))))
+                 (do (mov-imm! 16 off) (ins! (list 'add (X 16) (X 27) (X 16))) (ins! (list 'str (D d) (mem (X 16) (imm 0)))))))
              (frelease! d))
         :w (binding [n/*slow* (atom slow)] (wide-arg! a ps x t3))
         :s (binding [n/*slow* (atom slow)] (scalar-arg! a ps x t3))
@@ -2843,10 +2877,14 @@
 
 (def ^:private ^java.util.concurrent.ConcurrentHashMap enc-cache (java.util.concurrent.ConcurrentHashMap.))
 
-(defn- encode-word ^long [form]
+(defn- encode-word
+  "The form's word; a 32-bit instruction's immediate past its 32 bits refused by name (arbace.repr.asm.arm64.fit,
+  emit-imm-guard-1224), never cut to them."
+  ^long [form]
   (if-let [w (.get enc-cache form)]
     w
     (let [r (try (enc/encode form) (catch Exception x (refuse "native" nil "the encoder refused " (pr-str form) ": " (.getMessage x))))]
+      (when-let [c (fit/cut form)] (refuse "native" nil "the encoder refused " (pr-str form) ": " c))
       (when (seq (:fixups r)) (refuse "native" nil "a fixup in " (pr-str form)))
       (.put enc-cache form (long (:word r)))
       (long (:word r)))))

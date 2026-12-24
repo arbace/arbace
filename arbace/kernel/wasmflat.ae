@@ -44,7 +44,13 @@
   :any-page (an imported memory's page's size not compared), :no-super (a type's supertypes not looked at), :no-place (the types
   of one recursion group alike), :cast-any (a cast that never fails), :wrap-64 (a 64-bit address's bound computed as a sum), :low-32 (a
   64-bit address cut to 32 bits), :keep-reads (a value read from a global or the memory kept over a call), :no-align (an atomic
-  access's alignment check left out), :cas-always (cmpxchg storing whatever the value found); the harness's (arbace.kernel.wasmflat.run):
+  access's alignment check left out), :cas-always (cmpxchg storing whatever the value found), :wait-ends (an endless
+  wait timed out); ref's and bulk's (wasm-flat-faults-1224): :null-set (ref.null a reference not null), :is-null-not (ref.is_null
+  turned over), :func-null (ref.func null), :get-null (table.get null), :set-lost (table.set's store left out), :size-off
+  (table.size one past), :grow-none (table.grow by 0), :tab-fill-lost (table.fill left out), :tab-copy-swap (table.copy's
+  destination and source swapped), :tab-init-zero (table.init's offset in the segment 0), :elem-kept (elem.drop left out),
+  :mem-fill-zero (memory.fill's value 0), :mem-copy-swap (memory.copy's destination and source swapped), :mem-init-zero
+  (memory.init's offset in the segment 0), :data-kept (data.drop left out); the harness's (arbace.kernel.wasmflat.run):
   :run-failed (every row run), :no-gc-link (a flat module's rows kept after a managed unit links with it), :gc-link-gc-only (that only
   for a gc module, not for one importing from one)."
   nil)
@@ -67,7 +73,7 @@
 (def traps
   "The traps by code, the layer's wf$messages' order."
   {:unreachable 1 :div-zero 2 :overflow 3 :conversion 4 :memory 5 :table 6 :undefined 7 :uninitialized 8 :signature 9 :exhausted 10
-   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15 :uncaught 16 :unaligned 17 :not-shared 18})
+   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15 :uncaught 16 :unaligned 17 :not-shared 18 :endless-wait 19})
 
 (def max-pages 16384)     ; of 64 KiB, 1 GiB whatever a page is: wai's maxPages, maxTableSize and MaxDepth (go/arbace/wai)
 (def max-table 10000000)
@@ -483,7 +489,8 @@
 (defn- atomic-op!
   "An atomic access: its effective address a multiple of its size, else the trap \"unaligned atomic\", before its bounds (wai's
   order); then flat.atomic-load, -store, -rmw or -cas. fence is flat.fence. One thread runs: notify wakes none (0), and wait gives 1
-  when the value is not the one expected, 2 (timed out) when it is; wait on a memory that is not shared traps first."
+  when the value is not the one expected, 2 (timed out) at once when it is; with a timeout below 0, which never ends, it traps by name
+  (mach-silent-1224: it was 2; wai's words too); wait on a memory that is not shared traps first."
   [at es out]
   (let [op (:op at) ty (or (:ty at) 'i32) mi (or (:memory at) 0)
         n (long (or (:size at) (if (= 'i64 ty) 8 4))) ut (str "u" (* 8 n)) vt (keyword (name ty))
@@ -505,7 +512,11 @@
                            (list 'acas ut p (if (< n 8) (band v mask) v) w 0 "seq_cst" "seq_cst"))
                          (list 'armw (name (:rmw at)) ut p v "seq_cst")))
             :notify (give '(i 0))
-            :wait (give (list 'if (list 'cmp "ne" "u64" (list 'ald ut p "seq_cst") (band v mask)) '(i 1) '(i 2))))
+            :wait (let [r (tmp! :i)]
+                    (stmt! (set-stmt r (list 'cmp "ne" "u64" (list 'ald ut p "seq_cst") (band v mask))))
+                    (when-not (= *mutant* :wait-ends)
+                      (trap-when! (list 'bin "and" "u64" (list 'cmp "eq" "u64" (slot-node r) '(i 0)) (list 'cmp "lt" "i64" w '(i 0))) :endless-wait))
+                    (give (list 'if (slot-node r) '(i 1) '(i 2))) (free! {:tmps [r]})))
           (free! a) (run! free! vs))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1019,9 +1030,9 @@
       "memory.size" (give! (first outs) (assoc (pure (if (wide-mem? (or (:memory at) 0)) :i64 :i32) (list 'bin "shr" "i64" (list 'il (second (get (:window *s*) (or (:memory at) 0)))) (list 'i (page-shift (or (:memory at) 0))))) :glob true))
       "memory.grow" (let [m (or (:memory at) 0)]
                       (spill-writes!) (grown (wide-mem? m) (apply call "wf$mem_grow" (obj (mem-sym m)) ns*)) (read-window!))
-      "table.grow" (do (spill-writes!) (grown (wide-table? (:table at)) (apply call "wf$tab_grow" (obj (nth (:tables *m*) (:table at))) ns*)))
-      "data.drop" (stmt! (list 'x (list 'ei (list 'st "i64" (off (obj (str (:prefix *m*) "d" (:data at))) 8) '(i 0)))))
-      "elem.drop" (stmt! (list 'x (list 'ei (list 'st "i64" (off (obj (str (:prefix *m*) "e" (:elem at))) 8) '(i 0))))))))
+      "table.grow" (do (spill-writes!) (grown (wide-table? (:table at)) (apply call "wf$tab_grow" (obj (nth (:tables *m*) (:table at))) (cond-> (vec ns*) (= *mutant* :grow-none) (assoc 1 '(i 0))))))
+      "data.drop" (when-not (= *mutant* :data-kept) (stmt! (list 'x (list 'ei (list 'st "i64" (off (obj (str (:prefix *m*) "d" (:data at))) 8) '(i 0))))))
+      "elem.drop" (when-not (= *mutant* :elem-kept) (stmt! (list 'x (list 'ei (list 'st "i64" (off (obj (str (:prefix *m*) "e" (:elem at))) 8) '(i 0)))))))))
 
 (defn- lower-op! [o]
   (let [nm (k/op-name o) opts (k/op-opts o) at (or (:attrs opts) {}) outs (nth o 1) out (first outs)
@@ -1038,7 +1049,7 @@
       core.trap (stmt! (trap-stmt :unreachable '(i 0)))
       core.nop (run! free! (args))
       core.const (cond
-                   (:null at) (give! out (const :ref '(i 0)))
+                   (:null at) (give! out (const :ref (if (= *mutant* :null-set) '(i 1) '(i 0))))
                    (= 'v128 (:ty at)) (give! out {:t :v128 :c :i :k :const :parts (mapv #(list 'i (le-word (:hex at) %)) [0 1])})
                    :else (let [vt (keyword (name (:ty at)))]
                            (give! out (const vt (case vt
@@ -1070,14 +1081,14 @@
                     (give! out (pure (:t a) (list (if (= :f (:c a)) 'fif 'if) (:n c) (:n a) (:n b)) a b c)))))
       flat.load (let [es (args)] (give! out (if (= 'v128 (:ty at)) (vec-load at es) (load-op at (first es)))))
       flat.store (let [[a v] (args)] (if (= 'v128 (:ty at)) (vec-store! at a v) (store-op! at a v)))
-      flat.copy (let [es (args) m (obj (mem-sym (or (:memory at) 0)))]
+      flat.copy (let [es (args) m (obj (mem-sym (or (:memory at) 0))) ns (mapv :n es)]
                   (spill! :mem)
-                  (apply eff! (cond (:fill at) (apply ecall "wf$mem_fill" m (map :n es))
-                                    (= :data (:from at)) (apply ecall "wf$mem_init" m (seg "d" (:data at)) (map :n es))
-                                    :else (apply ecall "wf$mem_copy" m (obj (mem-sym (or (:src at) 0))) (map :n es)))
+                  (apply eff! (cond (:fill at) (apply ecall "wf$mem_fill" m (cond-> ns (= *mutant* :mem-fill-zero) (assoc 1 '(i 0))))
+                                    (= :data (:from at)) (apply ecall "wf$mem_init" m (seg "d" (:data at)) (cond-> ns (= *mutant* :mem-init-zero) (assoc 1 '(i 0))))
+                                    :else (apply ecall "wf$mem_copy" m (obj (mem-sym (or (:src at) 0))) (cond-> ns (= *mutant* :mem-copy-swap) (assoc 0 (ns 1) 1 (ns 0)))))
                          es))
       core.fn-ref (cond (:prim at) (.put ^HashMap (:prims *s*) out at)
-                        :else (give! out (const :ref (rec-node (:func at)))))
+                        :else (give! out (const :ref (if (= *mutant* :func-null) '(i 0) (rec-node (:func at))))))
       core.call (let [{:keys [sym type]} (nth (:funcs *m*) (:func at))]
                   (if (:tail at) (tail-call! (:func at) (args))
                   (call-result! (fref sym) (args) (mapv val-type (second type)) outs (contains? (:growers *m*) (:func at)) (contains? (:throwers *m*) (:func at)))))
@@ -1102,23 +1113,27 @@
                  (if (:tail at) (tail-record! r es*)
                    (call-result! (list 'ld "p" (off (slot-node r) 8)) es* (mapv val-type rs) outs (:shared-growth *m*) *throws*))
                  (free! i) (free! {:tmps [r]})))
-      obj.is (if (:null at) (let [[a] (args)] (give! out (pure :i32 (list 'lnot (:n a)) a)))
+      obj.is (if (:null at) (let [[a] (args)] (give! out (pure :i32 (if (= *mutant* :is-null-not) (list 'lnot (list 'lnot (:n a))) (list 'lnot (:n a))) a)))
                  (let [[a] (args) a (settle! a)] (give! out (settle! (pure :i32 (is-node (:n a) (:ref at)) a)))))
       (obj.array-get obj.array-set obj.array-len obj.array-copy)
       (do
         (when-not (= :table (:of at)) (no :gc nm))
         (let [t (obj (nth (:tables *m*) (:table at))) es (args)]
           (case nm
-            obj.array-len (give! out (assoc (pure (if (wide-table? (:table at)) :i64 :i32) (word (nth (:tables *m*) (:table at)) 1)) :glob true))
-            obj.array-get (let [[p i] (table-place! (:table at) (first es) :table)] (give! out (assoc (pure :ref (list 'ld "u64" p) i) :glob true)))
+            obj.array-len (give! out (assoc (pure (if (wide-table? (:table at)) :i64 :i32)
+                                                  (cond->> (word (nth (:tables *m*) (:table at)) 1) (= *mutant* :size-off) (list 'bin "add" "i64" '(i 1))))
+                                           :glob true))
+            obj.array-get (let [[p i] (table-place! (:table at) (first es) :table)] (give! out (assoc (pure :ref (if (= *mutant* :get-null) '(i 0) (list 'ld "u64" p)) i) :glob true)))
             obj.array-set (let [v (settle! (second es)) [p i] (table-place! (:table at) (first es) :table)]
                             (spill! :glob)
-                            (eff! (list 'x (list 'ei (list 'st "u64" p (:n v)))) i v))
-            obj.array-copy (do (spill! :glob)
-                               (apply eff! (cond (:fill at) (apply ecall "wf$tab_fill" t (map :n es))
-                                                 (= :elem (:from at)) (apply ecall "wf$tab_init" t (seg "e" (:elem at)) (map :n es))
-                                                 :else (apply ecall "wf$tab_copy" t (obj (nth (:tables *m*) (:src at))) (map :n es)))
-                                      es)))))
+                            (if (= *mutant* :set-lost) (run! free! [i v]) (eff! (list 'x (list 'ei (list 'st "u64" p (:n v)))) i v)))
+            obj.array-copy (let [ns (mapv :n es)]
+                             (spill! :glob)
+                             (if (and (:fill at) (= *mutant* :tab-fill-lost)) (run! free! es)
+                               (apply eff! (cond (:fill at) (apply ecall "wf$tab_fill" t ns)
+                                                 (= :elem (:from at)) (apply ecall "wf$tab_init" t (seg "e" (:elem at)) (cond-> ns (= *mutant* :tab-init-zero) (assoc 1 '(i 0))))
+                                                 :else (apply ecall "wf$tab_copy" t (obj (nth (:tables *m*) (:src at))) (cond-> ns (= *mutant* :tab-copy-swap) (assoc 0 (ns 1) 1 (ns 0)))))
+                                      es))))))
       num.vector (give! out (vec-op at (args)))
       conc.atomic (atomic-op! at (args) out)
       obj.cast (do (when (:desc at) (no :gc nm))

@@ -5,8 +5,10 @@ Usage: python3 -I gen.py --out FILE [--family F[,F...]] [--trace] [--drop N[,N..
 
 One C file holding a program a seed, each its own types, objects and functions under the prefix pSEED_, and a main that runs
 them in turn; a program prints lines "SEED.POINT HASH", the running checksum at each point, so the first line that differs is
-near its cause (--trace: every value given to the checksum on a line of its own). The same seed, family and generator give the
-same program. The family "all" is every family in turn, seed S the family S modulo their number (--families prints them).
+near its cause (--trace: every value given to the checksum on a line of its own). A local that nothing reads is given to it whole, at
+its declaration or after its last write (seen; until gen-seeds-1224 most of them were computed for nothing, two or three a program). The same seed, family and generator give the
+same program. The family "all" is every family in turn, seed S the family S modulo their number (--families prints them, "unused" after
+them, which "all" does not draw: objects, values, labels, functions and parameters that nothing uses, s_unused).
 
 Defined by construction: every integer expression carries the interval of its values, and an operator is printed on operands
 whose intervals exclude overflow, a shift past the width and a division by zero, else the operands are narrowed first (a mask,
@@ -17,6 +19,7 @@ infinity. What gcc defines and ISO C leaves to it (conversions to a signed type,
 read) is used, both of gcc and of clang.
 """
 import random
+import re
 import sys
 
 # ------------------------------------------------------------------------------------------------------------------ types
@@ -50,6 +53,11 @@ FLIM = {FLOAT: 1 << 66, DOUBLE: 1 << 80}  # the bound of what a floating object 
 
 def canon(t):
     return getattr(t, "canon", t)
+
+
+def size(t):
+    """how many arithmetic values an object of type t holds"""
+    return t.n * size(t.el) if isinstance(t, Arr) else sum(size(m[1]) for m in t.members) if isinstance(t, Rec) else 1
 
 
 def promote(t, bw=None):
@@ -163,6 +171,8 @@ def conv(e, t):
 
 FAMILIES = ["ints", "bitfields", "structs", "unions", "arrays", "inits", "fnptr", "switch", "goto", "loops", "varargs",
             "statics", "compound", "comma", "floats", "bool", "enums", "int128", "recurse", "mix"]
+# families asked for by name alone: none of "all"'s seeds changes its program
+MORE = ["unused"]
 
 
 class Gen:
@@ -915,6 +925,8 @@ class Gen:
 
     def local(self):
         """a declaration of a local object with its initializer"""
+        if self.has("unused") and self.p(.3):
+            return self.unused()
         t = self.objtype()
         name = self.new("v") if self.p(.93) or not isinstance(t, T) else self.shadow()
         if isinstance(t, T):
@@ -956,8 +968,32 @@ class Gen:
                 out += self.local()
             else:
                 out += self.stmt(d)
+        out = self.seen(out)
         self.scopes.pop()
         return out
+
+    def seen(self, out):
+        """OUT, the lines of the scope at hand, with what nothing would read given to the checksum: a local or a parameter that they
+        name once, after the line that does (a parameter's one use may be in an inner block of a loop: its cost is then counted low);
+        and one whose last mention is a write, at the scope's end, before the jump that ends it"""
+        text = "\n".join(out)
+        end = []
+        for o in self.scopes[-1]:
+            n = o[3][2:]
+            at = [i for i, x in enumerate(out) if re.search(r"\b%s\b" % n, x)] if o[3].startswith("l:") else []
+            if not at:
+                continue
+            if len(re.findall(r"\b%s\b" % n, text)) == 1:
+                if out[at[0]].rstrip().endswith(";"):
+                    out = out[:at[0] + 1] + self.dump(n, o[2], 0) + out[at[0] + 1:]
+                    self.fn["cost"] += self.mult * size(o[2])
+                    self.fn["w"].add("g:h")
+            elif re.search(r"(\+\+|--)\(?%s\b[^\w]*$|\b%s\)?((\.\w+|\[[^][]*\])*)\s*(\+\+|--|([-+*/%%&|^]|<<|>>)?=(?!=))(?!.*\b%s\b)" % (n, n, n), out[at[-1]]):
+                end += self.dump(n, o[2], 0)
+                self.fn["cost"] += self.mult * size(o[2])
+                self.fn["w"].add("g:h")
+        k = len(out) - (1 if out and re.match(r"\s*(return\b|break;|continue;|goto\b)", out[-1]) else 0)
+        return out[:k] + end + out[k:]
 
     def ind(self, ls):
         return ["  " + x for x in ls]
@@ -972,11 +1008,11 @@ class Gen:
         fam = [("assign", 6), ("ck", 3), ("if", 2), ("for", 1.5)]
         for f, k, w in (("switch", "switch", 7), ("goto", "goto", 7), ("loops", "loop", 7), ("arrays", "ptr", 6), ("structs", "rec", 6),
                         ("bitfields", "rec", 2), ("fnptr", "fp", 6), ("varargs", "va", 6), ("unions", "union", 6), ("compound", "assign", 6),
-                        ("comma", "comma", 4), ("statics", "static", 4), ("switch", "ck", 1), ("floats", "fl", 4)):
+                        ("comma", "comma", 4), ("statics", "static", 4), ("unused", "unused", 9), ("switch", "ck", 1), ("floats", "fl", 4)):
             if self.has(f):
                 fam.append((k, w))
         if d <= 0:
-            fam = [(k, w) for k, w in fam if k in ("assign", "ck", "rec", "fp", "va", "union", "comma", "fl")]
+            fam = [(k, w) for k, w in fam if k in ("assign", "ck", "rec", "fp", "va", "union", "comma", "fl", "unused")]
         k = self.rnd.choices([a for a, _ in fam], [b for _, b in fam])[0]
         if self.mult > 200 and k in ("for", "loop", "goto", "ptr"):
             k = "assign"
@@ -1023,6 +1059,97 @@ class Gen:
         if k == 1:
             return ["%s ? (%s) : (%s);" % (self.par(g, LOR), a.x, b.x)]
         return ["%s && ((%s), %s) || (%s);" % (self.par(g, BOR), a.x, self.par(c, ASSIGN), b.x)]
+
+    def s_unused(self, d):
+        return ["{"] + self.ind(self.unused()) + ["}"]
+
+    def unused(self):
+        """an object that nothing reads, and what may be done to it: its value never, or only to a comma's left, a cast to void, a
+        statement of its own, sizeof, dead code or itself. No scope holds it, so no other statement names it"""
+        self.fn["w"].add("g:h")
+        a, i, l, lit = self.new("u"), self.new("i"), "L_", str(self.ri(0, 9))
+        k = self.rnd.random()
+        if self.recs and k < .2:
+            t = self.ch(self.recs)
+        elif k < .35:
+            t = Arr(self.ty(), self.ri(1, 4))
+        else:
+            t = self.ty()
+
+        def value(t):  # an initializer of t
+            if isinstance(t, T):
+                e = self.fexpr(1, FLIM[t]) if t.kind == "float" else self.expr(1)
+                if t.kind == "int" and conv(e, t) is None:
+                    e = self.lit()
+                self.use(e)
+                return self.par(e, ASSIGN)
+            x, r = self.init(t, 1)
+            self.use(E("", 0, INT, 0, 0, frozenset(r)))
+            return x
+        q = self.ch(["", "", "", "", "register ", "volatile ", "static ", "const ", "[[maybe_unused]] "])
+        if q == "register " and not isinstance(t, T):
+            q = ""
+        noaddr = q == "register "
+        if q == "static ":
+            self.constmode = True
+        init = self.p(.75) or q == "const "
+        head = [self.decl(a, t, value(t) if init else None, q)]
+        self.constmode = False
+        # what reads or writes one part of it
+        x, u = a, t
+        while not isinstance(u, T):
+            if isinstance(u, Arr):
+                x, u = "%s[%d]" % (x, self.ri(0, u.n - 1)), u.el
+            else:
+                m = self.ch(u.members)
+                x, u = "%s.%s" % (x, m[0]), m[1]
+        bit = "." in x or noaddr
+        ops = []
+        if q != "const ":
+            ops += [lambda: ["%s = %s;" % (x, value(u))]] * 3
+            ops += [lambda: ["%s = %s;" % (x, value(u)), "%s = %s;" % (x, lit)],
+                    lambda: ["for (int %s = 0; %s < 2; %s++) %s = %s;" % (i, i, i, x, i)],
+                    lambda: ["ck((%s = %s, %s));" % (x, value(u), lit)],
+                    lambda: ["if (%s) %s = 1; else %s = 0;" % (value(INT), x, x)],
+                    lambda: ["for (;;) {", "  break;", "  %s = 1;" % x, "}"],
+                    lambda: ["do {", "  continue;", "  %s = 0;" % x, "} while (0);"],
+                    lambda: ["goto %s;" % l, "%s = 1;" % x, "ck(%s != 0);" % x, l + ": ;"],
+                    lambda: ["switch (%s) {" % lit, "  %s = 1;" % x, "  default: ck(%s);" % lit, "}"]]
+            if u.kind == "int" and init:
+                ops += [lambda: ["%s ^= 1;" % x], lambda: ["%s = %s;" % (x, x)]]
+        if init:
+            ops += [lambda: ["(void)%s;" % a], lambda: ["%s;" % a], lambda: ["(void)%s;" % x], lambda: ["%s;" % x],
+                    lambda: ["ck((%s, %s));" % (a, lit)], lambda: ["ck((%s, %s));" % (x, lit)], lambda: ["%s, ck(%s);" % (x, lit)],
+                    lambda: ["ck((%s == 0, %s));" % (x, value(INT))], lambda: ["!%s;" % x], lambda: ["%s == 0;" % x],
+                    lambda: ["%s && %s;" % (x, value(INT))], lambda: ["%s ? %s : %s;" % (value(INT), x, lit)],
+                    lambda: ["(void)(%s ? %s : 1);" % (value(INT), x)], lambda: ["(char)(%s != 0);" % x],
+                    lambda: ["({ %s; });" % x], lambda: ["ck(({ %s; %s; }));" % (x, lit)],
+                    lambda: ["for (int %s = 0; %s, %s < 2; %s, %s++) ck(%s);" % (i, x, i, x, i, i)]]
+        ops += [lambda: [], lambda: [], lambda: ["ck(0 && %s);" % x], lambda: ["ck(1 || %s);" % x], lambda: ["ck(1 ? %s : (%s != 0));" % (lit, x)],
+                lambda: ["if (0) ck(%s != 0);" % x], lambda: ["while (0) ck(%s != 0);" % x], lambda: ["for (; 0;) %s;" % x],
+                lambda: ["goto %s;" % l, "ck(%s != 0);" % x, l + ": ;"], lambda: [l + ": ;"],
+                lambda: ["switch (%s) {" % lit, "  case 10: ck(%s != 0);" % x, "}"],
+                lambda: ["for (;;) {", "  break;", "  ck(%s != 0);" % x, "}"],
+                lambda: ["typeof(%s) %s_ = 0;" % (x, a)] if not bit else []]
+        ops += [lambda: ["ck(sizeof %s);" % a]]
+        ops += [] if "." in x else [lambda: ["ck(sizeof(%s));" % x]]
+        if not noaddr:
+            ops += [lambda: ["&%s;" % a], lambda: ["(void)&%s;" % a], lambda: ["void *%s_p = (void *)&%s;" % (a, a)],
+                    lambda: ["void *%s_q;" % a, "%s_q = (void *)&%s;" % (a, a)], lambda: ["ck((&%s, %s));" % (a, lit)]]
+        out = list(head)
+        for _ in range(self.ri(0, 2)):
+            n = self.label()
+            out += [y.replace(l, n) for y in self.ch(ops)()]
+        # a name an operation makes is made once
+        seen, r = set(), []
+        for y in out:
+            m = re.match(r"(?:typeof\(.*\) |void \*)(\w+_[pq]?)[ ;]", y)
+            n = m and m[1]
+            if n and n in seen:
+                continue
+            seen.add(n)
+            r.append(y)
+        return r
 
     def s_if(self, d):
         c = self.use(self.expr(3))
@@ -1559,7 +1686,7 @@ class Gen:
             if conv(e, ret) is None:
                 e = self.lit()
         self.use(e)
-        body.append("return %s;" % e.x)
+        body = self.seen(body + ["return %s;" % e.x])
         self.scopes.pop()
         q = self.ch(["static ", "static ", "static __attribute__((noinline)) ", "static inline ", ""])
         out = ["%s%s %s(%s) {" % (q, ret.name, name, self.ptext(ps, names))] + self.ind(body) + ["}"]
@@ -1672,6 +1799,12 @@ class Gen:
             k = self.rnd.random()
             ret = self.ch(self.recs + self.unions) if (self.recs or self.unions) and k < .35 and (self.has("structs") or self.has("unions")) else self.ty()
             out += self.function(ret, self.ptypes(), self.ri(2, 4), 2)
+        if self.has("unused"):
+            self.fn = {"name": "", "ret": INT, "params": [], "r": set(), "w": set(), "cost": 0}
+            t = self.ty()
+            out.append("static %s;" % self.decl(self.pre + "never", t)[:-1])
+            out.append("static int %snever1(int a, %s b) { int c = a; %s: return 1; }" % (self.pre, t.name, self.label()))
+            out.append("static void %snever2(void) { %snever1(1, 2); }" % (self.pre, self.pre))
         # the program's own main
         self.fn = {"name": self.pre + "main", "ret": INT, "params": [], "r": set(), "w": set(), "cost": 0}
         out.append("static void %smain(void) {" % self.pre)
@@ -1771,14 +1904,14 @@ def main():
         elif x == "--drop":
             drop = {int(y) for y in a.pop(0).split(",") if y}
         elif x == "--families":
-            print(" ".join(FAMILIES))
+            print(" ".join(FAMILIES + MORE))
             return 0
         elif "-" in x[1:]:
             lo, hi = x.split("-")
             seeds += range(int(lo), int(hi) + 1)
         else:
             seeds.append(int(x))
-    if fam not in FAMILIES + ["all"] or not seeds:
+    if fam not in FAMILIES + MORE + ["all"] or not seeds:
         print(__doc__, file=sys.stderr)
         return 2
     text = bundle([s for s in seeds if s not in drop], fam, trace)

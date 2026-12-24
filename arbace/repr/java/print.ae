@@ -38,18 +38,18 @@
          declare-units desc-jtypes host-decl decl-of supertypes arity-ok? find-methods find-field
          choose-ret jtype-text e wrap ex-text local? temp? add-local
          forms-of local-jtype this-jtype recv-jtype call-jtype type-of literal? int-lit
-         long-literal-text operand unary-text binop-text param-at assignable-jtype? long-literal-arg? conditional-form?
+         long-literal-text operand unary-text binop-text literal-cond? long-literals param-at assignable-jtype? long-literal-arg? conditional-form?
          arg-form mtvar-param? fi-arg-cast tvar-arg-cast args-text ctor-cands meta-tag strip-tag
          class-sym? static-target receiver-text type-args-text call-text new-text array-new-text place-text
          generic-form? field-read? call-decls tvar-ret-call? generic-ret-call? own-form decl-form-of tvar-throws?
-         tvar-target? target-text same-form? compound assign-text let-temps subst expand-temps
-         postfix-text fallback-expr boxing-call? non-wrapper-ref? unbox-branches cond-text expr-form? if-instance-text
+         tvar-target? target-text return-text same-form? compound assign-text let-temps subst expand-temps
+         postfix-text fallback-expr static-qualifier? boxing-call? non-wrapper-ref? unbox-branches cond-text expr-form? if-instance-text
          intersection-fn-cast ex binding-mods pattern-text indent block simple-statement? value-stmt
          java-label fresh-label assigned? default-value? da-flow assigning-chain? definitely-assigned? tag-only-without-init?
-         int-literalish? untagged-jtype local-type-text lambda-use? decl-line tail-jump? uses-of fold-increment
+         literal-cond? untagged-jtype local-type-text lambda-use? decl-line tail-jump? uses-of fold-increment
          body-lines stmts rebinding? cond-leaves assigns-only-init? assign-chain-lines let-decls let-lines
          single-statement? if-else-lines has-postfix-temp? calls? hoistable-temp? if-lines if-instance-lines push-loop
-         break-to break-lines continue-lines try-lines resources-text pinned-cands ctor-call-lines letclass-lines
+         break-to break-lines continue-lines try-lines resources-text ctor-call-lines letclass-lines
          st loop-jumps jump-form? loop-tail temp-numbers labeled update-text mentions-sym?
          update-order recur-loop-lines empty-loop-lines for-each-coll-text loop-lines match-exception-default? switch-parts const-label-text
          pattern-label? case-head arm-lines switch-lines switch-expr-text ns-sym fn-env stmt-expr-text
@@ -329,6 +329,8 @@
   (let [n (str s)]
     (cond
       (local-class-name n) (local-class-name n)
+      ;; a local class's own name with a $ in it (record D$E, java-layout-1224)
+      (and (str/includes? n "$") (= n (get (:members scope) n))) n
       (str/includes? n ".") (canonical n)
       (str/includes? n "$")
       (let [[first-seg & more] (str/split n #"\$")
@@ -880,6 +882,7 @@
                                           :when (zero? (bit-and (:flags m) 0x40))
                                           :let [[ps r] (desc-jtypes (:desc m))]]
                                       {:name (:name m) :ps ps :ret r :static? (not (zero? (bit-and (:flags m) 8)))
+                                       :host-abstract? (not (zero? (bit-and (:flags m) 0x400)))
                                        :varargs? (not (zero? (bit-and (:flags m) 0x80)))}))
                  :host? true})
               (catch Throwable _ nil))
@@ -1209,17 +1212,52 @@
 (def ^:private compound-ops
   (into {} (for [[k [op _]] binops] [k op])))
 
+(def ^:private string-literal-supers
+  "The types Java casts a string literal to directly: any other needs (T) (Object) \"s\"."
+  #{"java.lang.Object" "java.lang.CharSequence" "java.lang.Comparable" "java.io.Serializable" "java.lang.constant.Constable"
+    "java.lang.constant.ConstantDesc"})
+
 (defn- literal? [x] (or (number? x) (string? x) (char? x) (boolean? x) (nil? x)))
 
 (defn- int-lit [x long?] (e (if (neg? x) P-UNARY P-PRIMARY) (int-literal x long?)))
+
+(defn- map-branches
+  "The ?: form `x` (if, if-not, if-instance, cond with an :else) with `f` of each branch, or nil: no such form."
+  [f x]
+  (when (seq? x)
+    (cond
+      (and (#{"if" "if-not" "if-instance"} (str (head x))) (= 4 (count x)))
+      (with-meta (list (nth x 0) (nth x 1) (f (nth x 2)) (f (nth x 3))) (meta x))
+      (and (is? x 'cond) (odd? (count x)) (< 3 (count x)) (= :else (nth x (- (count x) 2))))
+      (with-meta (apply list (first x) (mapcat (fn [[c v]] [c (f v)]) (partition 2 (rest x)))) (meta x)))))
+
+(defn- literal-cond?
+  "Is `x` an integer literal, or a ?: whose branches all are?"
+  [x]
+  (or (integer? x)
+      (let [ok (volatile! true)]
+        (and (some? (map-branches (fn [b] (when-not (literal-cond? b) (vreset! ok false)) b) x)) @ok))))
+
+(defn- long-literals
+  "literal-cond? form `x` with each literal a long to Java, 1L: bare it is an int, another box or another overload
+  (java-layout-1224)."
+  [x]
+  (if (integer? x)
+    (with-meta (list 'long x) {::long-literal true})
+    (map-branches long-literals x)))
+
+(defn- unboxed-value
+  "The value of boxing call `x`, (W/valueOf v), as Java boxes it bare: a Long's literals are longs."
+  [x]
+  (let [v (second x)]
+    (if (and (= "Long" (str/replace (namespace (first x)) #"^java\.lang\." "")) (literal-cond? v)) (long-literals v) v)))
 
 (defn- long-literal-text
   "Form `x` where Java needs a long: integer literals (also those of a conditional) as longs."
   [env x min]
   (cond
     (integer? x) (wrap (int-lit x true) min)
-    (and (is? x 'if) (= 4 (count x)) (integer? (nth x 2)) (integer? (nth x 3)))
-    (wrap (e P-COND (str (ex-text env (second x) P-OR) " ? " (int-literal (nth x 2) true) " : " (int-literal (nth x 3) true))) min)
+    (literal-cond? x) (ex-text env (long-literals x) min)
     :else (ex-text env x min)))
 
 (defn- operand
@@ -1228,6 +1266,13 @@
   (if (long-ops op)
     (long-literal-text env x min)
     (ex-text env x min)))
+
+(defn- yield-text
+  "A switch expression's yielded value: (long 1), a literal the converter says the type of, is 1L (elsewhere 1, which Java widens)."
+  [env x]
+  (if (and (is? x 'long) (= 2 (count x)) (integer? (second x)))
+    (wrap (int-lit (second x) true) P-ASSIGN)
+    (ex-text env x P-ASSIGN)))
 
 (defn- unary-text [op [p t]]
   (let [t (if (< p P-UNARY) (str "(" t ")") t)]
@@ -1242,7 +1287,8 @@
 (defn- negate-text [env a long?]
   (if (integer? a)
     (str "-(" (int-literal a long?) ")")
-    (unary-text "-" (ex env a))))
+    (let [a (if (and long? (literal-cond? a)) (long-literals a) a)]
+    (unary-text "-" (ex env a)))))
 
 (defn- floating? [env x]
   (or (float? x) (contains? #{"double" "float" "java.lang.Double" "java.lang.Float"} (type-of env x))))
@@ -1252,7 +1298,7 @@
         ;; queue 610: an operator on a double or float operand promotes the other to it, so an integer literal there (also a
         ;; conditional of them) is the source's int, not a long (1E100 + (c ? 1 : 2): i2d, not l2d; t03380)
         fl? (and (long-ops op-name) (or (floating? env a) (floating? env b)))
-        a-t (cond (and (long-shifts op-name) (integer? a)) (wrap (int-lit a true) p)
+        a-t (cond (and (long-shifts op-name) (literal-cond? a)) (long-literal-text env a p)
                   fl? (ex-text env a p)
                   :else (operand env op-name a p))
         b-t (if fl? (ex-text env b (inc p)) (operand env op-name b (inc p)))]
@@ -1299,7 +1345,13 @@
   same)?"
   ([cands i] (long-literal-arg? cands i nil))
   ([cands i ats]
-   (let [ok (filter (fn [m] (every? (fn [j] (or (= j i) (assignable-jtype? (nth ats j nil) (param-at m j))))
+   (let [;; argument j for m's parameter there: also a varargs parameter's whole array (java-layout-2-1224: s(1L, "a") of
+         ;; s(long, String...) beside s(int, String...), whose form holds the array)
+         takes? (fn [m j] (let [at (nth ats j nil) ps (:ps m)]
+                            (or (assignable-jtype? at (param-at m j))
+                                (and (:varargs? m) (= j (dec (count ps)) (dec (count ats))) (string? at)
+                                     (assignable-jtype? at (peek ps))))))
+         ok (filter (fn [m] (every? (fn [j] (or (= j i) (takes? m j)))
                                     (range (count ats))))
                     cands)
          ps (keep #(param-at % i) ok)
@@ -1311,7 +1363,7 @@
                          (some (fn [m] (every? (fn [j] (let [p (param-at m j)]
                                                          (if (= :int-literal (nth ats j))
                                                            (long-accepting p)
-                                                           (assignable-jtype? (nth ats j) p))))
+                                                           (takes? m j))))
                                                (range (count ats))))
                                cands))]
      (and (seq ps)
@@ -1320,6 +1372,33 @@
               ;; long boxed to Long whatever the phase (the converter boxes an int literal for one explicitly,
               ;; Integer/valueOf): ra.lazySet(0, 6L) of an AtomicReferenceArray<Long>, t05715
               (every? #(and (long-accepting %) (not (prim-names %))) ps))))))
+
+(defn- overload-chosen?
+  "May the text of argument `i` choose the overload of a call of `cands`: a pinned call, one of no known candidate, or of
+  candidates of different types there? A long constant in it is written with its L (java-layout-2-1224)."
+  [cands i]
+  (or (empty? cands) (:pinned (first cands)) (< 1 (count (distinct (map #(param-at % i) cands))))))
+
+(defn- widened-long-text
+  "The text with an L of an integer constant widened to float or double that is written by its own digits, (float N) or
+  -1.0, where they would be an int's (x(16777217L) of x(float) beside x(int)); else nil."
+  [env a]
+  (when (if (seq? a)
+          (and (is? a 'float) (= 2 (count a)) (number? (second a)) (not (integer? (second a))))
+          (float? a))
+    (let [t (second (ex env a))] (when (re-matches #"-?[0-9]+" t) (str t "L")))))
+
+(defn- value-lambda-param?
+  "May a lambda that returns a value be candidate `m`'s argument `i`: is its parameter there an interface whose abstract
+  method returns one, or an unknown class?"
+  [m i]
+  (let [p (param-at m i) d (when p (decl-of p))]
+    (cond
+      (or (nil? p) (prim-names p) (str/ends-with? p "[]")) false
+      (nil? d) true
+      :else (boolean (some (fn [x] (and (or (:abstract? x) (:host-abstract? x)) (not= "void" (:ret x))
+                                        (not (#{"equals" "hashCode" "toString"} (:name x)))))
+                           (mapcat #(mapcat val (:methods (decl-of %))) (cons p (supertypes p))))))))
 
 (defn- conditional-form? [x]
   (and (seq? x) (#{"if" "if-not" "when" "when-not" "cond" "if-instance" "when-instance" "switch"} (str (head x)))))
@@ -1545,6 +1624,14 @@
                                                (not (tv-erasures b)))))))))
                       ps)))))
 
+(defn- unhinted-value?
+  "Is `a` a value that takes no hint: a string, a class, or a conditional of such values (java-layout-2-1224)? The converter pins
+  the call of its widening cast, m((Object) String.class), m(c ? (Object) \"a\" : \"b\")."
+  [env a]
+  (or (string? a)
+      (and (symbol? a) (nil? (namespace a)) (nil? (meta-tag a)) (= "java.lang.Class" (type-of env a)) (some? (class-binary (:scope env) a)))
+      (and (is? a 'if) (nil? (meta-tag a)) (= 4 (count a)) (every? #(unhinted-value? env %) (drop 2 a)))))
+
 (defn- args-text
   ([env args] (args-text env args nil))
   ([env args cands]
@@ -1552,8 +1639,8 @@
      (args-text env spread nil)
    (let [raw-recv? (:raw-recv env)
          recv-call? (:recv-call env)
-         env (dissoc env :raw-recv :recv-call)
-         ats (mapv (fn [a] (if (integer? a) :int-literal (type-of env a))) args)]
+         env (dissoc env :raw-recv :recv-call :overloaded)
+         ats (mapv (fn [a] (if (literal-cond? a) :int-literal (type-of env a))) args)]
    (str "(" (str/join ", " (map-indexed (fn [i a]
                                           (let [a (verifier-hint-arg env (arg-form a))
                                                 ;; an erasure cast of a generic value for a parameter that
@@ -1564,13 +1651,15 @@
                                                     a)]
                                             (cond
                                               (and (integer? a) (long-literal-arg? cands i ats)) (int-literal a true)
+                                              (and (seq? a) (literal-cond? a) (long-literal-arg? cands i ats))
+                                              (ex-text env (long-literals a) P-ASSIGN)
                                               ;; a pinned call's integer literal for its pin's long parameter: 1L, the
                                               ;; overload the pin records (sb.insert(0, 1L) pinned ^[int long]; written 1,
                                               ;; javac takes insert(int, int): t04669, t04675); a long parameter's widened
                                               ;; int constant is the same constant to javac
-                                              (and (integer? a) (:pinned (first cands)) (= 1 (count cands))
-                                                   (= "long" (param-at (first cands) i)))
-                                              (int-literal a true)
+                                              (and (literal-cond? a) (:pinned (first cands)) (= 1 (count cands))
+                                                   (#{"long" "float" "double"} (param-at (first cands) i)))
+                                              (long-literal-text env a P-ASSIGN)
                                               ;; a pinned call's reference argument of another type than its
                                               ;; parameter (v((Object) "s") pinned ^[Object]): the source's
                                               ;; widening cast, which chose the overload and the converter
@@ -1583,7 +1672,7 @@
                                               ;; ^[Object Object Object]); its cast would read back as a hint, the pin
                                               ;; lost
                                               (and (:pinned (first cands)) (= 1 (count cands)) (some? a)
-                                                   (not (or (seq? a) (and (symbol? a) (nil? (namespace a)))))
+                                                   (or (unhinted-value? env a) (not (or (seq? a) (and (symbol? a) (nil? (namespace a))))))
                                                    (not (get (:ctvar-ps (first cands)) i))
                                                    (not (and (seq? a) (#{"lambda" "method-ref"} (str (head a)))))
                                                    (let [p (param-at (first cands) i) at (nth ats i nil)]
@@ -1609,10 +1698,7 @@
                                                          w (str "java.lang." (str/replace (namespace (first a)) #"^java\.lang\." ""))]
                                                      (and p (string? p) (not (prim-names p)) (not= p w) (some #{p} (supertypes w)))))
                                               (str "(" (jtype-text (:scope env) (param-at (first cands) i)) ") "
-                                                   (if (and (integer? (second a))
-                                                            (= "Long" (str/replace (namespace (first a)) #"^java\.lang\." "")))
-                                                     (int-literal (second a) true)
-                                                     (ex-text env (second a) P-UNARY)))
+                                                   (ex-text env (unboxed-value a) P-UNARY))
                                               ;; ^W (W/valueOf x): javac's boxing of a primitive argument,
                                               ;; hinted with its box (a type variable's parameter); written
                                               ;; out, valueOf reads back unhinted (the source's own call)
@@ -1625,7 +1711,7 @@
                                                    ;; the converter hints its own boxing alone, of a primitive
                                                    (not (string? (second a)))
                                                    (let [pt (type-of env (second a))] (or (nil? pt) (prim-names pt))))
-                                              (ex-text env (second a) P-ASSIGN)
+                                              (ex-text env (unboxed-value a) P-ASSIGN)
                                               (vector? (tvar-arg-cast env a cands i))
                                               (str "(" (second (tvar-arg-cast env a cands i)) ") " (ex-text env (nth a 2) P-UNARY))
                                               (tvar-arg-cast env a cands i) (str (tvar-arg-cast env a cands i) (ex-text env a P-UNARY))
@@ -1685,12 +1771,40 @@
                                               ;; explicitly typed by its tags, javac infers them from those
                                               (and recv-call? (recv-lambda-explicit? env a cands i))
                                               (ex-text (assoc env :explicit-params true) a P-ASSIGN)
+                                              ;; a long constant a lambda returns, g(() -> 1L) of g(LongSupplier) beside
+                                              ;; g(IntSupplier), or widened to a float parameter
+                                              (and (or (seq? a) (float? a)) (overload-chosen? cands i))
+                                              (or (widened-long-text env a)
+                                                  (ex-text (cond-> env
+                                                             (or (is? a 'lambda) (conditional-form? a))
+                                                             (assoc :overloaded (if (or (:pinned (first cands)) (some #(value-lambda-param? % i) cands)) :value :long))) a P-ASSIGN))
                                               :else (ex-text env a P-ASSIGN))))
                                         args))
         ")")))))
 
 (defn- ctor-cands [bin n]
   (filter #(arity-ok? % n) (get-in (decl-of bin) [:methods "<init>"])))
+
+(defn- pin-cands
+  "The candidate the pin `ps` (erased types) names among the declarations `decls`: :ctvar-ps, its parameters whose type is a type
+  variable's erasure (the class's or the method's own), where the pin's widening cast would give javac an Object for the
+  instantiated T, or an A outside T's bounds (queue 610: t06095, t06076)."
+  [ps decls]
+  [{:ps ps :pinned true
+    :ctvar-ps (set (for [d decls :when (= ps (:ps d)) [j t] (map-indexed vector (map #(or %1 %2) (:ps-ctvar d) (:ps-mtvar d))) :when t] j))}])
+
+(defn- ctor-call-cands
+  "The candidates of a constructor's call with `args` in class `bin` (nil unknown): the pin of metadata `m`, else by arity."
+  [env m bin args]
+  (let [cands (when bin (ctor-cands bin (count args)))]
+    (if-let [pins (:param-tags m)]
+      (let [ps (mapv #(erase (:scope env) %) pins)
+            ;; an enum constant's and an anonymous class's arguments stand for a variable arity's array one by one: each its element
+            spread? (and (some #(and (= ps (:ps %)) (:varargs? %)) cands)
+                         (not (and (= (count args) (count ps))
+                                   (or (nil? (last args)) (some-> (type-of env (last args)) (str/ends-with? "[]"))))))]
+        (cond->> (pin-cands ps cands) spread? (mapv #(assoc % :varargs? true))))
+      cands)))
 
 (defn- meta-tag
   "The :tag of form `x`'s metadata (a hint or cast in code), or nil."
@@ -1806,17 +1920,9 @@
                 (and (symbol? head) (namespace head) (not (str/starts-with? (name head) "."))
                      (class-binary (:scope env) (ns-sym (namespace head)))))
          cands (cond
-                 pins (let [ps (mapv #(erase (:scope env) %) pins)
-                            ;; queue 610: a pin's parameter that is the erasure of a type variable, the declaring class's
-                            ;; (GenObject<T>.foo(T) inherited by a subclass of GenObject<String>, pinned ^[Object]: t06095) or
-                            ;; the method's (<T extends A & B<String>> f(T), pinned ^[A]: t06076): the pin's widening cast
-                            ;; would give javac an Object for the instantiated T, or an A outside T's bounds
-                            lb (or lb (and (symbol? head) (namespace head) (str/starts-with? (name head) ".")
-                                           (class-binary (:scope env) (ns-sym (namespace head)))))
-                            decls (when lb (filter #(= ps (:ps %)) (find-methods lb m (count args))))
-                            ctvar (set (for [d decls [j t] (map-indexed vector (map #(or %1 %2) (:ps-ctvar d) (:ps-mtvar d)))
-                                             :when t] j))]
-                        [{:ps ps :pinned true :ctvar-ps ctvar}])
+                 pins (let [lb (or lb (and (symbol? head) (namespace head) (str/starts-with? (name head) ".")
+                                           (class-binary (:scope env) (ns-sym (namespace head)))))]
+                        (pin-cands (mapv #(erase (:scope env) %) pins) (when lb (find-methods lb m (count args)))))
                  owner (find-methods owner m (count args)))
          spread (when (and lb (not pins))
                   (spread-varargs env args (or cands (find-methods lb m (count args))) #(find-methods lb m %)))]
@@ -1839,8 +1945,7 @@
         diamond (when (symbol? cls) (class-type-args-text sc (merge (meta cls) (:head-meta env))))
         env (dissoc env :diamond-for)
         bin (when (symbol? cls) (class-binary sc cls))
-        pins (or (:param-tags (meta cls)) (:param-tags (:head-meta env)))
-        cands (if pins [{:ps (mapv #(erase sc %) pins) :pinned true}] (when bin (ctor-cands bin (count args))))]
+        cands (ctor-call-cands env (or (when (:param-tags (meta cls)) (meta cls)) (:head-meta env)) bin args)]
     (e P-POSTFIX (str "new " (type-text sc cls) diamond (args-text env args cands)))))
 
 (defn- array-new-text [env t args]
@@ -2248,6 +2353,16 @@
      (str "(" (type-text (:scope env) tform) ") " (ex-text env x P-UNARY))
      :else (ex-text env x P-ASSIGN))))
 
+(defn- return-text
+  "Returned value `x`; a long constant of an overloaded call's lambda (args-text's :overloaded) is written with its L."
+  [env x]
+  (or (when (:ret-long env)
+        (cond
+          (literal-cond? x) (long-literal-text env x P-ASSIGN)
+          (and (is? x 'long) (= 2 (count x)) (integer? (second x))) (yield-text env x)
+          :else (widened-long-text env x)))
+      (target-text env x (:ret-jt env) (:ret-tag env))))
+
 (defn- same-form? [a b] (= a b))
 
 (defn- read-of?
@@ -2402,6 +2517,27 @@
     (vector? x) (let [y (mapv #(subst m %) x)] (if (meta x) (with-meta y (meta x)) y))
     :else x))
 
+;; The converter's holders (convert.ae's flow-tests; java-refs-1224): the value a loop's condition or a case's guard tests by a
+;; pattern, kept for the test made again around the statements its variables reach, (let [^:mutable held-1 nil] (loop [] (if-instance
+;; [^String s (set! held-1 (next))] nil (do ... (recur)))) (if-instance [^String s held-1] REST (throw (MatchException. nil nil)))).
+(defn- held? [x] (and (symbol? x) (nil? (namespace x)) (some? (re-matches #"held-\d+" (name x)))))
+
+(defn- unheld
+  "Form `x` without the converter's holders: no binding, the value tested where it was kept; the tests made again keep the name."
+  [x]
+  (let [keep-meta (fn [y] (if (meta x) (with-meta y (merge (meta x) (meta y))) y))]
+    (cond
+      (and (is? x 'set!) (held? (second x))) (unheld (nth x 2))
+      (and (is? x 'let) (vector? (second x)) (some held? (take-nth 2 (second x))))
+      (let [bv (vec (mapcat (fn [[s i]] (when-not (held? s) [s (unheld i)])) (partition 2 (second x))))
+            body (map unheld (drop 2 x))]
+        (cond (seq bv) (keep-meta (apply list (first x) (with-meta bv (meta (second x))) body))
+              (next body) (keep-meta (apply list 'do body))
+              :else (first body)))
+      (seq? x) (let [ys (map unheld x)] (if (every? true? (map identical? x ys)) x (keep-meta (apply list ys))))
+      (vector? x) (let [ys (mapv unheld x)] (if (every? true? (map identical? x ys)) x (keep-meta ys)))
+      :else x)))
+
 (defn- expand-temps
   "The form a let of temporaries stands for, as a pseudo-form the expression printer knows,
   or nil: postfix increments (:postfix place op), compound assignments on places with an
@@ -2505,8 +2641,8 @@
   "The branches of a ?: as Java writes them: a primitive the converter boxed because the other
   branch is a reference (javac boxes it there too) loses its valueOf."
   [env a b]
-  [(if (and (boxing-call? a) (non-wrapper-ref? env b)) (second a) a)
-   (if (and (boxing-call? b) (non-wrapper-ref? env a)) (second b) b)])
+  [(if (and (boxing-call? a) (non-wrapper-ref? env b)) (unboxed-value a) a)
+   (if (and (boxing-call? b) (non-wrapper-ref? env a)) (unboxed-value b) b)])
 
 (defn- promoted-branches
   "The branches of a ?: without the widening the converter wrote for its binary numeric promotion, ^:promoted
@@ -2521,8 +2657,11 @@
                       (if (and (seq? y) (#{"if" "if-not"} (str (head y))) (instance? arbace.lang.IObj y))
                         (vary-meta y assoc ::paren true)
                         y))
-                    x))]
-    [(w a) (w b)]))
+                    x))
+        ;; the literal beside a branch promoted to long is the source's long, which promoted it: i > 3 ? 1L : 'c'
+        long? (fn [x] (and (is? x 'long) (:promoted (meta x))))
+        l (fn [x other] (if (and (literal-cond? x) (long? other)) (long-literals x) (w x)))]
+    [(l a b) (l b a)]))
 
 (defn- paren-text
   "Branch `x`'s text at precedence `p`, in parentheses when promoted-branches marked it ::paren."
@@ -2536,6 +2675,18 @@
 
 (declare pattern-text)
 
+(defn- static-qualifier?
+  "In (do a (C/m ...)) or (do a C/f), is `a` the expression Java reaches C's static member `m` through, a.m(...)? Not a
+  primitive's or an array's, nor another class's, its superclass's neither (the converter names a's own class): that is two
+  statements, a; C.m(...);, and a.m(...) would be refused or be a's class's own m (java-layout-1224)."
+  [env a m]
+  (let [t (type-of env a)
+        c (class-binary (:scope env) (symbol (namespace m)))]
+    (cond
+      (nil? t) true
+      (or (prim-names t) (str/ends-with? t "[]")) false
+      :else (or (nil? c) (= t c)))))
+
 (defn- expr-form?
   "Can form `x` be written as a Java expression?"
   [env x]
@@ -2545,7 +2696,10 @@
     (case (str (head x))
       ("let") (boolean (expand-temps env x))
       ;; (do obj (C/m ...)) and (do obj C/f): obj.m(...), obj.f
-      ("do") (and (= 3 (count x)) (expr-form? env (nth x 1)) (not (prim-names (type-of env (nth x 1))))
+      ("do") (and (= 3 (count x)) (expr-form? env (nth x 1))
+                  (let [l (nth x 2)
+                        h (if (seq? l) (first l) l)]
+                    (or (not (symbol? h)) (nil? (namespace h)) (static-qualifier? env (nth x 1) h)))
                   (let [l (nth x 2)]
                     (or (and (symbol? l) (namespace l))
                         (and (seq? l) (symbol? (first l)) (namespace (first l))
@@ -2799,7 +2953,7 @@
 
 (defn fold-cond
   "The condition with patterns test form `x` expands, folded back: {:expr :t :e} (the condition, its
-  leaves), or nil. `kind` :stmt (an if statement: kept when it holds a || or a ! inside it, which
+  leaves), or nil. `kind` :loop (a loop's condition, two tests or more), :stmt (an if statement: kept when it holds a || or a ! inside it, which
   and-chain does not fold) or :value (a ?: or a pattern value: kept when it has two tests or more);
   `fixed-e`, the else leaf when known (a once label's (do))."
   [env x kind & [fixed-e]]
@@ -2830,7 +2984,9 @@
                       (let [ms (distinct (map fold-norm (walk x)))]
                         (when (= 1 (count ms)) (first ms)))))
             accept? (fn [ex]
-                      (if (= kind :stmt)
+                      (case kind
+                        :loop true
+                        :stmt
                         (or (pos? (fold-count :or ex))
                             (pos? (fold-count :not (if (= :not (first ex)) (second ex) ex))))
                         (not (or (= :atom (first ex)) (and (= :not (first ex)) (= :atom (first (second ex))))))))
@@ -2877,6 +3033,15 @@
     :or (let [l (fold-text env (nth x 1)) r (fold-text (:fenv l) (nth x 2))]
           {:p P-OR :t (str (wrap [(:p l) (:t l)] P-OR) " || " (wrap [(:p r) (:t r)] (inc P-OR)))
            :tenv env :fenv (:fenv r)})))
+
+(defn- fold-not
+  "Condition `x` negated, its negation at the tests: !(a && b) as !a || !b."
+  [x]
+  (case (first x)
+    :atom [:not x]
+    :not (second x)
+    :and [:or (fold-not (nth x 1)) (fold-not (nth x 2))]
+    :or [:and (fold-not (nth x 1)) (fold-not (nth x 2))]))
 
 (defn- fold-value
   "A conditional value with patterns folded (fold-cond :value): {:text [p t]} for && and || (a leaf
@@ -3040,8 +3205,13 @@
           (cmpops hn)
           (let [[a b] args
                 ;; a comparison's float promotion is the converter's (float-compare-operand), not a double's cast to float
-                un (fn [y] (if (and (is? y 'unchecked-float) (not= "double" (type-of env (second y)))) (second y) y))
-                [a b] (if (or (is? a 'unchecked-float) (is? b 'unchecked-float)) [(un a) (un b)] [a b])
+                ;; and only one side's: the other operand must be a float yet (l < (float) 16777217, java-layout-1224)
+                ;; ((float) 16777217 < d of a double d is the source's cast)
+                promoted? (fn [y other]
+                            (and (is? y 'unchecked-float)
+                                 (or (integer? (second y)) (#{"int" "short" "byte" "char" "long"} (type-of env (second y))))
+                                 (contains? #{"float" "java.lang.Float"} (type-of env other))))
+                [a b] (cond (promoted? a b) [(second a) b] (promoted? b a) [a (second b)] :else [a b])
                 p (if (#{"==" "=" "identical?"} hn) P-EQ P-REL)]
             (e p (str (ref-operand-text env hn a p) " " (cmpops hn) " " (ref-operand-text env hn b (inc p)))))
           (= hn "nil?") (e P-EQ (str (ex-text env (first args) P-EQ) " == null"))
@@ -3072,12 +3242,17 @@
           (e P-UNARY (negate-text env (first args) true))
           (= "bit-not-int" hn) (e P-UNARY (unary-text "~" (ex env (first args))))
           (= "bit-not" hn)
-          (e P-UNARY (unary-text "~" (if (integer? (first args)) (int-lit (first args) true) (ex env (first args)))))
+          (e P-UNARY (unary-text "~" (if (literal-cond? (first args)) (ex env (long-literals (first args))) (ex env (first args)))))
           (incs hn) (e P-ADD (str (ex-text env (first args) P-ADD) (if (= "++" (incs hn)) " + 1" " - 1")))
           (conversions hn)
           (let [a (first args)
                 t (conversions hn)]
             (cond
+              ;; a long constant's cast, or its widening past int's range: with its cast, its value alone being a long where
+              ;; nothing converts it ((int) (float) N, "" + (double) N, l / (double) N), and all its digits, for a float
+              ;; rounded through a double is rounded twice (java-layout-1224)
+              (and (= t hn) (#{"float" "double"} t) (integer? a) (<= Long/MIN_VALUE a Long/MAX_VALUE))
+              (e P-UNARY (str "(" t ") " (wrap (int-lit a true) P-UNARY)))
               ;; an int or long constant widened to float (float f = 16777217; = -1): the form holds the
               ;; integer's value, which a float literal would round (or, negative, read as a negation): the integer's own
               ;; literal, which the converter widens again as it did
@@ -3089,14 +3264,12 @@
                        (not= (double a) (Double/parseDouble (Float/toString (float (double a)))))))
               (let [n (long (double a))] (int-lit n (not (int-range? n))))
               (and (= t "float") (number? a) (= hn "float")) (e P-PRIMARY (float-literal a))
-              ;; an int or long constant widened to double ((double 1163089569715148800)): its own literal, which
-              ;; the converter widens again; (unchecked-double 77) is a cast (double) 77
-              (and (= t "double") (integer? a) (= hn "double")) (int-lit a (not (int-range? a)))
+              ;; (unchecked-double 77) is a cast (double) 77
               (and (= t "double") (integer? a)) (e P-UNARY (str "(double) " (wrap (int-lit a (not (int-range? a))) P-UNARY)))
               (and (= t "double") (number? a)) (e P-PRIMARY (double-literal a))
               ;; (long 1): only the converter's literal branches of an int ?: in a compound
               ;; assignment to a long (javac's constants of the operator's type)
-              (and (= t "long") (integer? a) (= hn "long")) (int-lit a false)
+              (and (= t "long") (integer? a) (= hn "long")) (int-lit a (boolean (::long-literal (meta x))))
               (and (= hn "unchecked-int") (integer? a) (> a Integer/MAX_VALUE) (<= a 0xFFFFFFFF))
               (e P-PRIMARY (if-let [tk (get *radix* (bigint a))] (radix-java tk) (str "0x" (Long/toHexString (long a)))))
               (and (= hn "unchecked-long") (integer? a) (> a Long/MAX_VALUE))
@@ -3129,7 +3302,7 @@
           (let [[t v] args
                 ;; a cast javac would leave out (of a literal already of its type) goes through
                 ;; Object, as Java writes it to keep the cast's type annotations
-                v (if (and (string? v) (= "java.lang.String" (erase (:scope env) t))) (with-meta (list 'cast 'Object v) {}) v)
+                v (if (and (string? v) (not (string-literal-supers (erase (:scope env) t)))) (with-meta (list 'cast 'Object v) {}) v)
                 op (wrap (ex env v) P-UNARY)
                 op (if (and (not (prim-names (str t))) (or (str/starts-with? op "-") (str/starts-with? op "+")))
                      (str "(" op ")") op)]
@@ -3164,7 +3337,8 @@
                 ;; o.new Inner(...): Inner's simple name, in o's class
                 simple (last (str/split (str c) #"[.$]"))]
             (e P-POSTFIX (str (ex-text env o P-POSTFIX) ".new " simple
-                              (class-type-args-text (:scope env) (meta c)) (args-text env more))))
+                              (class-type-args-text (:scope env) (meta c))
+                              (args-text env more (ctor-call-cands env (meta h) (class-binary (:scope env) c) more)))))
           (and (namespace h) (= "new" hn)) (new-text env (symbol (namespace h)) args)
           (and (str/ends-with? hn ".") (> (count hn) 1) (not (#{"this." "super."} hn)) (nil? (namespace h)))
           (new-text (assoc env :head-meta (meta h)) (symbol (subs hn 0 (dec (count hn)))) args)
@@ -3193,9 +3367,9 @@
             (cond
               ;; obj.staticMethod(): (do obj (C/m args)), obj.STATIC: (do obj C/f)
               (and (= 2 (count args)) (seq? b) (namespace (head b)) (not (str/starts-with? (name (head b)) "."))
-                   (not (prim-names (type-of env a))))
+                   (static-qualifier? env a (head b)))
               (call-text env (ex-text env a P-POSTFIX) (name (head b)) (head b) (rest b))
-              (and (= 2 (count args)) (symbol? b) (namespace b) (not (prim-names (type-of env a))))
+              (and (= 2 (count args)) (symbol? b) (namespace b) (static-qualifier? env a b))
               (e P-POSTFIX (str (ex-text env a P-POSTFIX) "." (ident (name b))))
               :else (fallback-expr env x)))
           ;; a condition with patterns, folded back into its && and || (fold-cond)
@@ -3299,12 +3473,33 @@
                   (= hn "do")
                   (and (= hn "let") true))))))
 
+(defn- statement-expr?
+  "Is form `x` one Java writes as a statement: an assignment, a call, an object's creation?"
+  [env x]
+  (and (seq? x) (symbol? (head x))
+       (or (is? x 'set!) (is? x 'aset)
+           (let [hn (name (head x)) nsp (namespace (head x))]
+             (or (and nsp (not (str/starts-with? hn "-")))
+                 (and (nil? nsp) (re-matches #"\.[^-.].*|.*[^.]\." hn)))))))
+
+(defn- never-completes?
+  "Does statement form `x` always jump (a throw, a return, ... at the end of each path)?"
+  [x]
+  (and (seq? x)
+       (case (str (head x))
+         ("throw" "return" "break" "continue") true
+         ("do" "let" "locking") (never-completes? (last x))
+         ("if" "if-not") (and (= 4 (count x)) (never-completes? (nth x 2)) (never-completes? (nth x 3)))
+         false)))
+
 (defn- value-stmt
   "Expression form `x` in `ctx`."
   [env x ctx]
   (case ctx
-    :return [(str "return " (target-text env x (:ret-jt env) (:ret-tag env)) ";")]
-    :yield [(str "yield " (ex-text env x P-ASSIGN) ";")]
+    :return (if (and (:value-unused env) (statement-expr? env x))
+              (value-stmt env x :stmt)
+              [(str "return " (return-text env x) ";")])
+    :yield [(str "yield " (yield-text env x) ";")]
     (cond
       (or (literal? x) (and (symbol? x) (not (namespace x)))) []
       (and (seq? x) (or (is? x 'set!) (is? x 'aset)
@@ -3456,16 +3651,6 @@
         (and (= t "double") (= 0.0 init))
         (and (= t "float") (= '(float 0.0) init)))))
 
-(defn- int-literalish?
-  "Is form `x` an integer literal or a conditional of them (an int to Java, a long untagged)?"
-  [x]
-  (cond
-    (integer? x) true
-    (seq? x) (case (str (head x))
-               "if" (and (int-literalish? (nth x 2)) (int-literalish? (nth x 3 nil)))
-               false)
-    :else false))
-
 (defn- object-method-jtype
   "The return type of a call of one of Object's methods that no override can change, whatever its
   receiver: equals (boolean) and hashCode (int), primitive, and toString (String, a final class); nil
@@ -3484,7 +3669,7 @@
   literal, else the initializer's type; nil when the printer cannot tell."
   [env init]
   (cond
-    (int-literalish? init) "long"
+    (literal-cond? init) "long"
     (is? init 'cast) (when-not (is? (second init) '&) (erase (:scope env) (second init)))
     ;; a switch expression of references: Object's (the converter tags a conditional's or a
     ;; switch's local with its type unless Object, long, double or boolean), where var would take
@@ -3499,6 +3684,20 @@
                         vs))))
     "java.lang.Object"
     :else (or (type-of env init) (object-method-jtype init))))
+
+(defn- type-args
+  "The type arguments that constructor call `x` writes, new ArrayList<String>()."
+  [x]
+  (when (seq? x) (seq (:type-args (meta (first x))))))
+
+(defn- for-each-use?
+  "Is local `s` the collection of a for-each in `forms`, or the receiver of the call that gives it, the element's type not Object
+  (which a raw collection's would be: for (String e : m.keySet()))?"
+  [s forms]
+  (letfn [(root [c] (if (and (seq? c) (symbol? (first c)) (str/starts-with? (name (first c)) ".")) (recur (second c)) c))]
+    (boolean (some (fn [x] (and (is? x 'for-each) (vector? (second x))
+                                (let [[b c] (second x)] (and (tag-of b) (= s (root c))))))
+                   (tree-seq coll? seq forms)))))
 
 (defn- local-type-text
   "The declared type of a local binding `s` with initializer `init`: its tag, else what an
@@ -3516,6 +3715,8 @@
        :else
        (let [jt (untagged-jtype env init)]
          (cond
+           ;; a for-each over it, or over a call on it, whose elements have a type: var too, the constructor's type arguments kept
+           (and (type-args init) (for-each-use? s scope-forms)) "var"
            (and jt (not (seq (:tparams (get *decls* jt))))) (jtype-text (:scope env) jt)
            ;; a generic class: Java declared it raw (the same erasure), or with var (javac's
            ;; type arguments); var when lambdas passed to its methods need its types, else
@@ -3602,18 +3803,30 @@
                      (and (is? s 'set!) (= v (nth s 2)) (symbol? (second s)) (nil? (namespace (second s))))))
         (subst {v [:postfix-of v nxt]} s)))))
 
-(defn- escaping-binding
-  "The name of the pattern binding that loop statement `x` introduces into the statements after
-  it (Java's while (!(o instanceof T t)) {...} and do {...} while (!(o instanceof T t))), or nil."
+(defn- pattern-names
+  "The names of the variables that pattern form `p` binds."
+  [p]
+  (cond (symbol? p) (when-not (= "_" (name p)) [(name p)])
+        (seq? p) (mapcat pattern-names (rest p))
+        :else nil))
+
+(defn- escaping-bindings
+  "The names of the pattern variables that loop statement `x`, a label's or a for's too, introduces into the statements after it
+  (Java's while (!(o instanceof T t)) {...} and do {...} while (!(o instanceof T t))): those of the tests that hold where it ends."
   [x]
-  (when (and (is? x 'loop) (= [] (second x)))
+  (cond
+    (and (is? x 'label) (= 3 (count x))) (escaping-bindings (nth x 2))
+    (and (is? x 'let) (= 3 (count x)) (is? (nth x 2) 'loop)) (escaping-bindings (nth x 2))
+    (and (is? x 'loop) (= [] (second x)))
     (let [l (last x)
-          p (cond
-              (and (= 3 (count x)) (is? l 'if-instance) (= 4 (count l)) (nil? (nth l 2))) (first (second l))
-              (and (is? l 'when-not) (= 3 (count l)) (= '(recur) (nth l 2)) (is? (second l) 'if-instance)
-                   (= [true false] (drop 2 (second l))))
-              (first (second (second l))))]
-      (when (and (symbol? p) (nil? (namespace p))) (name p)))))
+          at (fn at [end? f ns]
+               (if (end? f)
+                 ns
+                 (when-let [[c a b inst?] (fold-view f)]
+                   (concat (at end? a (if inst? (concat (pattern-names (first c)) ns) ns)) (at end? b ns)))))]
+      (cond (and (is? l 'when-not) (= 3 (count l)) (= '(recur) (nth l 2))) (at true? (second l) nil)
+            (= 3 (count x)) (at nil? l nil)))
+    :else nil))
 
 (defn- binds-name?
   "Does form `x` bind a local or pattern variable named `n` anywhere?"
@@ -3627,28 +3840,55 @@
     (vector? x) (some #(binds-name? % n) x)
     :else false))
 
+(defn- retest?
+  "Is `x` the converter's test again of pattern variables already in Java's flow scope, `ns` their names (a loop's condition when
+  false, a case's guard: JLS 6.3; its else unreachable)?"
+  [x ns]
+  (and (is? x 'if-instance) (vector? (second x)) (is? (nth x 3 nil) 'throw) (is? (second (nth x 3 nil)) 'MatchException.)
+       (let [ps (pattern-names (first (second x)))] (and (seq ps) (every? (set ns) ps)))))
+
 (defn- binding-blocks
-  "Statements `xs` with a loop whose pattern binding escapes into the statements after it grouped
-  with them in a block of their own, [::block forms] (the source's block, which the forms do not
-  keep), when a later statement binds that name again."
+  "Statements `xs`, a loop whose pattern variables are in scope past it grouped with the statements they reach: the tests made
+  again around those (retest?) as [::flow [PATTERN ...] FORMS], their code alone with the variables in scope; with the loop in a
+  block of their own, [::block forms] (the source's block, which the forms do not keep), when statements follow the tests or a
+  later one binds such a name again."
   [xs]
-  (loop [i 0 out [] xs xs]
+  (loop [i 0 out []]
     (if (>= i (count xs))
       out
-      (let [n (escaping-binding (xs i))
-            ;; the converter's test again of the loop's binding after it (JC5: the rest in an
-            ;; if-instance of the same test, its else the unreachable MatchException): its code
-            ;; alone, the binding being in Java's flow scope after the loop (PrintSyntax)
-            retest? (fn [x] (and n (is? x 'if-instance) (vector? (second x)) (symbol? (first (second x)))
-                                 (= n (name (first (second x)))) (is? (nth x 3 nil) 'throw)
-                                 (is? (second (nth x 3 nil)) 'MatchException.)))
-            xs (if (and n (< (inc i) (count xs)) (retest? (xs (inc i))))
-                 (vec (concat (subvec xs 0 (inc i)) (forms-of (nth (xs (inc i)) 2)) (subvec xs (+ i 2))))
-                 xs)
-            j (when n (first (filter #(binds-name? (xs %) n) (range (inc i) (count xs)))))]
-        (if j
-          (recur j (conj out [::block (subvec xs i j)]) xs)
-          (recur (inc i) (conj out (xs i)) xs))))))
+      (let [ns (seq (escaping-bindings (xs i)))
+            nxt (when (< (inc i) (count xs)) (xs (inc i)))]
+        (if (and ns nxt (retest? nxt ns))
+          (let [[ps f] (loop [ps [] f nxt] (if (retest? f ns) (recur (conj ps (first (second f))) (nth f 2)) [ps f]))
+                fl [::flow ps (forms-of f)]]
+            (let [l (xs i)
+                  ;; a for's own variable around the loop: a for statement, the variables in scope past it (for-flow-lines)
+                  g (cond (is? l 'let) [[::for (second l) (nth l 2) fl]]
+                          (and (is? l 'label) (is? (nth l 2) 'let))
+                          (let [[_ bv lp] (nth l 2)] [[::for bv (list 'label (second l) lp) fl]])
+                          :else [l fl])]
+              (if (= (+ i 2) (count xs))
+                (into out g)
+                (recur (+ i 2) (conj out [::block g])))))
+          (let [j (when ns (first (filter (fn [k] (some #(binds-name? (xs k) %) ns)) (range (inc i) (count xs)))))]
+            (if j
+              (recur j (conj out [::block (subvec xs i j)]))
+              (recur (inc i) (conj out (xs i))))))))))
+
+(declare body-lines let-decls)
+
+(defn- for-flow-lines
+  "[::for BINDINGS LOOP FLOW]: a for whose condition's pattern variables the statements after it use, for (int i = 0; !(o instanceof T
+  t); ) { ... } and FLOW; with more than one declaration, a block that holds them all."
+  [env [_ bv lp fl] ctx]
+  (let [[dl env1] (let-decls env bv [lp])
+        ll (vec (st env1 lp :stmt))
+        k (first (keep-indexed (fn [k l] (when (re-find #"^(while|for) \(" l) k)) (take 2 ll)))
+        [_ w c] (when k (re-matches #"(?s)(while|for) \((.*)\) \{" (ll k)))]
+    (if (and c (= 1 (count dl)) (or (= w "while") (str/starts-with? c "; ")))
+      (into (assoc ll k (str "for (" (first dl) (if (= w "while") (str " " c "; ") (subs c 1)) ") {"))
+            (body-lines env [fl] ctx))
+      (block "" (vec (concat dl ll (body-lines env1 [fl] ctx)))))))
 
 (defn body-lines
   "The forms `xs` as statements, the last one in `ctx`; `more?`: more statements follow them."
@@ -3663,15 +3903,18 @@
                  (recur (+ i 2) (conj out (fold-increment env (xs i) (xs (inc i)))))
                  :else (recur (inc i) (conj out (xs i)))))
              xs)
-        xs (binding-blocks xs)
+        xs (if (some #(and (vector? %) (#{::flow ::for} (first %))) xs) xs (binding-blocks xs))
         n (count xs)]
     (vec (mapcat (fn [i x]
                    (let [last? (and (= i (dec n)) (not more?))
-                         lines (if (and (vector? x) (= ::block (first x)))
-                                 (block "" (body-lines env (second x) :stmt true))
-                                 (st env x (if last? ctx :stmt)))]
+                         lines (cond
+                                 (and (vector? x) (= ::block (first x))) (block "" (body-lines env (second x) :stmt true))
+                                 (and (vector? x) (= ::flow (first x)))
+                                 (body-lines (reduce (fn [e p] (:env (pattern-text e p))) env (second x)) (nth x 2) (if last? ctx :stmt) (not last?))
+                                 (and (vector? x) (= ::for (first x))) (for-flow-lines env x (if last? ctx :stmt))
+                                 :else (st env x (if last? ctx :stmt)))]
                      (cond
-                       (and (vector? x) (= ::block (first x))) lines
+                       (and (vector? x) (#{::block ::flow ::for} (first x))) lines
                        ;; a let or letclass followed by more statements gets its own block, as
                        ;; Java's block scoping wants
                        (and (not last?) (or (is? x 'let) (is? x 'letclass)) (> (count lines) 0)
@@ -3925,8 +4168,7 @@
         (if-else-lines head (st env a ctx) (when b? (st env b ctx))))))))
 
 (defn- if-instance-lines [env [_ [pat x] a b] ctx]
-  (if (and (symbol? pat) (contains? (:locals env) (name pat))
-           (is? b 'throw) (is? (second b) 'MatchException.))
+  (if (retest? (list 'if-instance [pat x] a b) (keys (:locals env)))
     ;; the converter's test again of a pattern binding already in Java's flow scope (a case's
     ;; guard, a loop's condition when false: JC5's re-test, its else unreachable): the code in
     ;; its scope alone, which Java scopes so (BindingsTest1, Guards, Unnamed, AnalysisGaps)
@@ -3980,7 +4222,7 @@
   "(break), (break :L), (break :L v)."
   [env [_ kw v :as x] ctx]
   (cond
-    (and kw (= kw (:yield env))) [(str "yield " (if (= 3 (count x)) (ex-text env v P-ASSIGN) "null") ";")]
+    (and kw (= kw (:yield env))) [(str "yield " (if (= 3 (count x)) (yield-text env v) "null") ";")]
     (nil? kw) (if-let [lp (first (:loops env))] [(break-to env lp)] ["break;"])
     :else
     (let [lbl (get (:labels env) kw)]
@@ -4014,6 +4256,10 @@
   (let [[body clauses] (split-with #(not (or (is? % 'catch) (is? % 'finally))) forms)
         catches (filter #(is? % 'catch) clauses)
         fin (first (filter #(is? % 'finally) clauses))
+        env-fin env
+        ;; what the body or a catch says last is no value where the finally always throws or returns: n++;, not
+        ;; return n++; (whose type need not be the method's, java-layout-1224)
+        env (if (and (= ctx :return) fin (never-completes? (last fin))) (assoc env :value-unused true) env)
         ;; Java's try with resources and catch or finally clauses
         twr (when (and (= 1 (count body)) (is? (first body) 'with-resources)) (first body))
         [head-t body-l] (if twr
@@ -4036,7 +4282,7 @@
                                       (conj (indent hl) "}")))))
                       lines catches)]
     (if fin
-      (into (pop lines) (into ["} finally {"] (conj (indent (body-lines env (rest fin) :stmt)) "}")))
+      (into (pop lines) (into ["} finally {"] (conj (indent (body-lines env-fin (rest fin) :stmt)) "}")))
       lines)))
 
 (defn resources-text
@@ -4051,15 +4297,13 @@
               [(if (str/blank? t) txt (str t "; " txt)) (add-local env s)]))
           ["" env] (partition 2 bv)))
 
-(defn- pinned-cands [env m]
-  (when-let [pins (:param-tags m)] [{:ps (mapv #(erase (:scope env) %) pins)}]))
 
 (defn- ctor-call-lines [env [h & args]]
   (case (name h)
-    "this." [(str "this" (args-text env args (or (pinned-cands env (meta h)) (ctor-cands (:bin env) (count args)))) ";")]
-    "super." [(str "super" (args-text env args (or (pinned-cands env (meta h))
-                                                    (some-> (get *decls* (:bin env)) :super (ctor-cands (count args))))) ";")]
-    ".super" [(str (ex-text env (first args) P-POSTFIX) ".super" (args-text env (rest args)) ";")]))
+    "this." [(str "this" (args-text env args (ctor-call-cands env (meta h) (:bin env) args)) ";")]
+    "super." [(str "super" (args-text env args (ctor-call-cands env (meta h) (:super (get *decls* (:bin env))) args)) ";")]
+    ".super" [(str (ex-text env (first args) P-POSTFIX) ".super"
+                   (args-text env (rest args) (ctor-call-cands env (meta h) (:super (get *decls* (:bin env))) (rest args))) ";")]))
 
 (defn- letclass-lines [env [_ specs & body] ctx]
   (let [env' (reduce (fn [env spec]
@@ -4072,8 +4316,14 @@
                                         (into {} (for [m (:members (class-parts spec)) :when (is? m 'defclass)]
                                                    [(str (second m)) (str n "$" (second m))]))))))
                      env specs)
-        cls (vec (mapcat (fn [spec] (class-body-lines env' spec :local)) specs))]
-    (into cls (body-lines env' body ctx))))
+        ;; their declarations beside the corpus's, by simple name (class-frame-env's :local): new Loc(1L), this(1L) and
+        ;; super(1L) look for the overloads there
+        ds (let [acc (atom {})]
+             (doseq [spec specs] (decl-class! acc (:scope env') (str (class-name-sym spec)) spec))
+             @acc)]
+    (binding [*decls* (merge *decls* ds)]
+      (let [cls (vec (mapcat (fn [spec] (class-body-lines env' spec :local)) specs))]
+        (into cls (doall (body-lines env' body ctx)))))))
 
 (defn st
   "Form `x` as statement lines in `ctx`."
@@ -4151,7 +4401,7 @@
                       (block (str l ":") (body-lines (assoc-in env [:labels kw] {:java l}) body ctx)))))
         "break" (break-lines env x ctx)
         "continue" (continue-lines env x)
-        "return" (if (next x) [(str "return " (target-text env (second x) (:ret-jt env) (:ret-tag env)) ";")] ["return;"])
+        "return" (if (next x) [(str "return " (return-text env (second x)) ";")] ["return;"])
         "throw" [(str "throw " (if-let [tv (first (filter #(tvar-throws? env %) (:throws env)))]
                                  (str "(" tv ") " (ex-text env (second x) P-UNARY))
                                  (ex-text env (second x) P-ASSIGN))
@@ -4388,6 +4638,12 @@
             env' (push-loop env frame)]
         (labeled frame (block (str "while (!(" (ex-text env y P-REL) " instanceof " text "))")
                               (vec (loop-tail env' else)))))
+      ;; while with a condition of several tests, patterns among them, that ends the loop where it is false: folded back (fold-cond)
+      (and (= 1 (count body)) (fold-view lastf) (not (fold-off? :stmt))
+           (when-let [r (fold-cond env lastf :loop)] (or (nil? (:t r)) (nil? (:e r)))))
+      (let [{:keys [expr t e]} (fold-cond env lastf :loop)
+            {ct :t tenv :tenv} (fold-text env (if (nil? t) (fold-not expr) expr))]
+        (labeled frame (block (str "while (" ct ")") (vec (loop-tail (push-loop tenv frame) (if (nil? t) e t))))))
       :else
       (let [env' (push-loop env frame)
             bl (vec (loop-tail env' (apply list 'do body)))]
@@ -4552,7 +4808,7 @@
                                 (is? y 'and) (mapcat gbs (rest y))
                                 :else nil))
                             g))
-                      benv (reduce (fn [e b] (if (symbol? b) (:env (pattern-text e b)) e)) env' gb)]
+                      benv (reduce (fn [e b] (:env (pattern-text e b))) env' gb)]
                   [(str "case " text (when (= kw :when) (str " when " (ex-text env' g P-ASSIGN)))) benv])
     (seq? l) [(str "case " (str/join ", " (map #(const-label-text env %) l))) env]
     :else [(str "case " (const-label-text env l)) env]))
@@ -4646,7 +4902,7 @@
                 (and standalone? (seq? b) (nil? (meta-tag b)) (#{"lambda" "method-ref"} (str (head b)))
                      (not (is? (second b) '&)))
                 [(str h " -> (" (fi-instance-text e2 b) ") " (second (ex e2 b)) ";")]
-                (expr-form? e2 b) [(str h " -> " (ex-text e2 b P-ASSIGN) ";")]
+                (expr-form? e2 b) [(str h " -> " (yield-text e2 b) ";")]
                 :else (arm-lines h (body-lines e2 [b] :yield))))
         lines (vec (concat
                     (mapcat (fn [[l b]] (let [[h e2] (case-head env' l)] (arm h e2 b))) arms)
@@ -4667,7 +4923,7 @@
 (defn- fn-env
   "The env of a lambda's body or a class body: no loops or labels from outside."
   [env]
-  (assoc env :loops () :jstack () :labels {} :yield nil :fi-target nil :explicit-params nil))
+  (assoc env :loops () :jstack () :labels {} :yield nil :fi-target nil :explicit-params nil :overloaded nil))
 
 (defn- stmt-expr-text
   "An expression statement's text (an assignment written as one: x++, not ++x)."
@@ -4702,7 +4958,10 @@
 (defn lambda-text [env [_ fi params & body]]
   (let [sc (:scope env)
         pm (meta params)
-        void? (= 'void (:tag pm))]
+        void? (= 'void (:tag pm))
+        body (if (and (= 1 (count body)) (is? (first body) 'do) (nnext (first body)) (not (:java/line (meta (first body)))))
+               (rest (first body))
+               body)]
     (if (and (:method-ref pm) (= 1 (count body)) (is? (first body) 'new))
       ;; T[]::new, which javac makes a lambda of (SPEC §5.12)
       (e P-POSTFIX (str (type-text sc (second (first body))) "::new"))
@@ -4710,7 +4969,8 @@
             ;; :lambda, a lambda's parameter: its tag is the erasure of the type javac infers
             ;; (args-text's raw-lambda-arg-cast)
             env' (reduce (fn [env p] (add-local env p :lambda true)) (assoc (fn-env env) :ret-void void?
-                                                                :ret-jt (if-let [r (:tag pm)] (erase (:scope env) r) "java.lang.Object")
+                                                                :ret-long (when (:overloaded env) (#{"long" "float" "double"} (str (:tag pm))))
+                                                                :value-unused false :ret-jt (if-let [r (:tag pm)] (erase (:scope env) r) "java.lang.Object")
                                                                 :ret-tag (:tag pm))
                          ps)
             mods? (some #(or (:final (meta %)) (seq (annotation-items (meta %)))) ps)
@@ -4730,7 +4990,10 @@
                     :else (str "(" (str/join ", " (map ident ps)) ")"))
             b (first body)
             body-t (cond
-                     (and (= 1 (count body)) void? (simple-statement? b) (not (is? b 'let)))
+                     (and (= 1 (count body)) void? (simple-statement? b) (not (is? b 'let))
+                          ;; { n++; } or { f(); } of an f with a value stays a block for an overloaded call: an
+                          ;; expression would be a value's lambda too, m(Callable) before m(Runnable) (java-layout-2-1224)
+                          (not (and (= :value (:overloaded env)) (not= "void" (type-of env' b)))))
                      (stmt-expr-text env' b)
                      ;; a lambda as a lambda's value: cast to its interface, its types instantiated
                      ;; (i -> (Callable<Void>) () -> ...), which javac cannot infer when the outer
@@ -4744,7 +5007,11 @@
                           ;; temporary named after the place, x-2): the source's { return x++; },
                           ;; which an expression body (x -> x++, old-2) would not give back
                           (not (and (is? b 'let) (= :before (first (expand-temps env' b))))))
-                     (ex-text env' b P-ASSIGN)
+                     ;; the literal of a Supplier<Long>'s () -> 1L, which the form's ^Long [] says
+                     (cond
+                       (:ret-long env') (return-text env' b)
+                       (and (= "java.lang.Long" (:ret-jt env')) (literal-cond? b)) (long-literal-text env' b P-ASSIGN)
+                       :else (ex-text env' b P-ASSIGN))
                      :else (str/join "\n" (block "" (body-lines env' body (if void? :stmt :return)))))]
         (e P-ASSIGN (str (fi-cast-text env fi) ptext " -> " body-t))))))
 
@@ -4800,8 +5067,8 @@
                            (and outer (seq? sup)) (str (simple (first sup)) "<" (str/join ", " (map #(type-text sc %) (rest sup))) ">")
                            diamond? (str (type-text sc (if (seq? sup) (first sup) sup)) "<>")
                            :else (type-text sc sup))
-                  (args-text env args (or (pinned-cands env (meta args))
-                                          (when (symbol? sup) (some-> (class-binary sc sup) (ctor-cands (count args)))))))
+                  (args-text env args (ctor-call-cands env (meta args)
+                                                   (let [c (if (seq? sup) (first sup) sup)] (when (symbol? c) (class-binary sc c))) args)))
         env' (class-frame-env env nil members nil nil :anon)
         lines (member-lines env' members :class)]
     (e P-POSTFIX (if (seq lines)
@@ -4935,7 +5202,7 @@
         [ptext env'] (params-text env1 ps)
         rp (when recv (receiver-param-text env1 recv))
         ptext (if rp (str "(" rp (when (seq ps) ", ") (subs ptext 1)) ptext)
-        env' (assoc env' :recv (when recv (name recv)) :ret-jt (if rt (erase sc rt) "java.lang.Object") :ret-tag rt
+        env' (assoc env' :recv (when recv (name recv)) :value-unused false :ret-jt (if rt (erase sc rt) "java.lang.Object") :ret-tag rt
                     :throws (:throws opts))
         void? (= 'void rt)
         iface? (#{:interface :annotation} ckind)
@@ -5032,13 +5299,15 @@
                          m (meta nm)
                          head (str (annotations-text (:scope env) m) (ident (name nm))
                                    (when (or (seq args) (and (seq? c) (seq members)))
-                                     (args-text env args (or (pinned-cands env (meta args)) (ctor-cands (:bin env) (count args))))))
+                                     (args-text env args (ctor-call-cands env (meta args) (:bin env) args))))
                          sep (if (< i (dec n)) "," ";")
-                         lines (if (seq members)
+                         lines (if (seq (remove #{'(do)} members))
                                  (let [env' (class-frame-env env nil members nil nil :anon)]
                                    (conj (pop (block head (member-lines env' members :class))) (str "}" sep)))
-                                 ;; (V []): a constant with an empty class body, V {} (a plain V is a symbol)
-                                 [(str head (when (and (seq? c) (empty? args)) " {}") sep)])]
+                                 ;; (V []) and (V [1] (do)): a constant with an empty class body, V {} (a plain V is a
+                                 ;; symbol, and a pinned V without a body has its param-tags)
+                                 [(str head (when (or (seq members) (and (seq? c) (empty? args) (nil? (:param-tags (meta args)))))
+                                              " {}") sep)])]
                      (into (vec (javadoc m)) lines)))
                  (range n) cs))))
 
@@ -5384,7 +5653,8 @@
       (let [results (doall
                      (for [u units]
                        (try
-                         (let [text (cond
+                         (let [u (assoc u :forms (with-meta (mapv unheld (:forms u)) (meta (:forms u))))
+                               text (cond
                                       (and (= "full" layout) (or (:java/file (meta (first (:forms u)))) (:file-record u)))
                                       (binding [*anew* anew] (java-text-full u))
                                       (= "declarations" layout) (binding [*declarations* true] (java-text u))

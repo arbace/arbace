@@ -14,11 +14,13 @@
   parser cannot read is a node of kind \"NativeDecline\" over its text, which the converter writes as a text form
   and counts."
   (:require [arbace.repr.c.lex] ; (named in full below; first, so that this namespace loads alone)
+            [arbace.repr.c.pp :as pp]
             [arbace.repr.cpp.lit :as lit]
             [arbace.repr.cpp.scope :as sc]
             [arbace.repr.cpp.sema :as sema]
             [arbace.repr.cpp.skim :as skim]
             [arbace.repr.cpp.stack :as stk]
+            [arbace.repr.cpp.types :as ct]
             [arbace.string :as str]
             [arbace.cpp.nfc :as nfc] [arbace.cpp.uname :as uname])
   (:import [arbace.repr.c.lex Tok CFile]
@@ -89,6 +91,12 @@
   (let [n (.length src)]
     (loop [i o] (if (and (< i n) (let [c (.charAt src (int i))] (or (Character/isLetterOrDigit c) (= c \_) (= c \$) (> (int c) 127)))) (recur (inc i)) (max 1 (- i o))))))
 
+(def ^:dynamic *packs*
+  "cpp-pack-1223: an atom tokens sets, when bound, to the #pragma pack states, [[TOKEN LIMIT-or-nil] ...]: the limit in force from that token
+  on, whatever file or macro the pragma and the token came from, as g++'s, whose pragma is a token of the stream. parse-unit reads it.
+  Its metadata's :others: the texts of the other marked pragmas, weak's and redefine_extname's (arbace.repr.c.pp/marked)."
+  nil)
+
 (def ^:dynamic *spellings*
   "queue 577: an atom tokens sets, when bound, to a long array of each token's spelling offset in the main file (-1: none)."
   nil)
@@ -119,10 +127,16 @@
         ;; elsewhere, else -1, arbace.repr.c.lex/*spelling*'s)
         spo (when *spellings* (ArrayList.))
         sp (volatile! -1)
+        pack (volatile! {:pack nil :stack ()}) packs (volatile! []) others (volatile! [])
         add (fn [k ^String s o n f mac glue] (.add out (T. k s (long o) (long n) f mac glue @scr)) (when spo (.add spo @sp)))]
     (doseq [^Tok t pp-toks]
       (let [ch (.-ch t)]
-        (when-not (or (= ch \space) (= ch \newline))
+        (when (= ch :PRAGMA-MARK)
+          (if-not (re-find #"^\s*pack\b" (.-src t))
+            (vswap! others conj (str/trim (.-src t)))
+            (do (vswap! pack pp/pack-step (.-src t))
+                (vswap! packs conj [(.size out) (:pack @pack)]))))
+        (when-not (or (= ch \space) (= ch \newline) (= ch :PRAGMA-MARK))
           (when spo
             (vreset! sp (let [^Tok r (arbace.repr.c.lex/spelling t)
                               ^CFile rf (when r (.-pf r))]
@@ -159,7 +173,11 @@
     (let [^T l (when (pos? (.size out)) (.get out (dec (.size out))))]
       (.add out (T. :eof "" (if l (+ (.-o l) (.-n l)) 0) 0 main nil nil nil)))
     (when spo (.add spo -1) (reset! *spellings* (long-array spo)))
+    (when *packs* (reset! *packs* (with-meta @packs {:others @others})))
     (.toArray out)))
+
+(defn- pack-at "The #pragma pack limit in force at the token `i` (*packs*), or nil." [^long i]
+  (when *packs* (second (peek (into [] (take-while #(<= (long (first %)) i)) @*packs*)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The parser's state
@@ -191,6 +209,9 @@
 (def ^:private ^:const ELLS 22)    ; queue 843: the count of `...` tokens before each index (an int array, made once)
 (def ^:private ^:const DEPTH 23)   ; queue 843: the nesting levels open (nest!), a Long
 
+;; cpp-diff-6-1224: the template arguments whose text holds a `<` that is an operator after a name, first token -> last (a HashMap): tok-text
+;; writes them in parentheses, so that the text's readers, which know no names, take the `<` as the operator, [temp.names]/3
+(def ^:private ^:const LTARGS 24)
 
 (defn- stv [^P p k] (aget ^objects (.-st p) (int k)))
 
@@ -549,11 +570,15 @@
   "The tokens' texts from b to e (included), a space between: a printed name's or expression's text, its integer
   literals and builtin types' words as clang's StmtPrinter writes them."
   ^String [^P p ^long b ^long e]
-  (let [sb (StringBuilder.)]
+  (let [sb (StringBuilder.) ^HashMap lts (stv p LTARGS)
+        ;; (the closing parentheses after each token, of the arguments LTARGS names within b..e)
+        closes (when-not (.isEmpty lts)
+                 (reduce (fn [m i] (if-let [x (.get lts i)] (if (<= (long x) e) (update m x (fnil inc 0)) m) m)) {} (range b (inc e))))]
     (loop [i b]
       (when (<= i e)
         (let [^T t (tok-at p i)]
           (when (> i b) (when-not (and (t= (tok-at p (dec i)) ">") (.-glue (tok-at p (dec i)))) (.append sb " ")))
+          (when closes (when-let [x (.get lts i)] (when (<= (long x) e) (.append sb "( "))))
           (if (and (identical? :kw (.-k t)) (contains? builtin-type-words (.-s t)))
             (let [j (loop [j i] (if (and (<= (inc j) e) (let [^T n (tok-at p (inc j))] (and (identical? :kw (.-k n)) (contains? builtin-type-words (.-s n))))) (recur (inc j)) j))]
               (.append sb (builtin-name (mapv #(.-s ^T (tok-at p %)) (range i (inc j)))))
@@ -561,6 +586,7 @@
             (do (.append sb (if (and (identical? :num (.-k t)) (lit/int-literal (.-s t)))
                               (let [[v ty] (lit/int-literal (.-s t))] (lit/int-print v ty))
                               (.-s t)))
+                (when closes (dotimes [_ (long (get closes i 0))] (.append sb " )")))
                 (recur (inc i)))))))
     (str sb)))
 
@@ -677,6 +703,28 @@
 (defn- type-ent? [e] (= :type (:k e)))
 (defn- concept-ent? [e] (= :concept (:k e)))
 
+(defn- less-op?
+  "cpp-diff-6-1224: whether the `<` at token `j`, after a name, is the operator, [temp.names]/3: true when lookup finds the name and it is no
+  template, a member of a dependent type without `template` before it too; nil when that is not known."
+  [^P p ^long j]
+  (let [^T n (tok-at p (dec j)) nm (.-s n) known? (fn [e] (and e (not (tmpl-ent? e)) (not (type-ent? e)) (not= :fn (:k e)) (not= :ns (:k e))))]
+    (when (identical? :id (.-k n))
+      (let [^T q (tok-at p (- j 2))]
+        (cond
+          (or (t= q ".") (t= q "->") (t= q "template") (t= q "operator")) nil
+          (t= q "::")
+          (let [names (loop [i (- j 3) out ()]
+                        (let [^T t (tok-at p i)]
+                          (cond (not (identical? :id (.-k t))) nil
+                                (t= (tok-at p (dec i)) "::") (recur (- i 2) (cons (.-s t) out))
+                                :else (cons (.-s t) out))))]
+            (when-let [e0 (when names (lookup (scope p) (first names)))]
+              (if (:tparam e0)
+                true
+                (when-let [e (reduce (fn [e x] (when e (find-member e x))) e0 (rest names))]
+                  (when (known? (find-member e nm)) true)))))
+          :else (when (known? (lookup (scope p) nm)) true))))))
+
 (defn- angle-close
   "The index of the > that closes the < at token `i` (the ones in parentheses, brackets and braces not counted), or nil
   when the list does not close before a ; or an unbalanced closer: whether `<` can open a template argument list."
@@ -700,6 +748,9 @@
         ;; (only a name does): <type_traits>' `__bool_constant<_Tp(-1) < _Tp(0)>`, whose class was declined)
         (t= t "<") (let [^T pv (tok-at p (dec j))]
                      (if (or (identical? :num (.-k pv))
+                             (less-op? p j)
+                             ;; (cpp-diff-6-1224: nor after a template argument list's >, `T::template w<N> < 9`)
+                             (and (t= pv ">") (not (t= (tok-at p (- j 2)) "operator")) (not (t= (tok-at p (- j 3)) "operator")))
                              (and (t= pv ")") (not (and (t= (tok-at p (- j 2)) "(") (t= (tok-at p (- j 3)) "operator")))))
                        (recur (inc j) d pd bd)
                        (recur (inc j) (inc d) pd bd)))
@@ -1075,11 +1126,29 @@
                   (is-type-id? p :targ) {:k :type :t (binding [*tdef-ctx* "in template arguments"] (parse-type-id p :targ))}
                   :else {:k :expr :x (parse-cond-expr p)})
               a (assoc a :b b :e (last-ix p))
+              _ (when (= :expr (:k a))
+                  (when (loop [j (inc b) pd 0]
+                          (when (<= j (long (:e a)))
+                            (let [t (tok-at p j)]
+                              (cond (or (t= t "(") (t= t "[") (t= t "{")) (recur (inc j) (inc pd))
+                                    (or (t= t ")") (t= t "]") (t= t "}")) (recur (inc j) (dec pd))
+                                    (and (zero? pd) (t= t "<") (or (t= (tok-at p (dec j)) ">") (less-op? p j))) true
+                                    :else (recur (inc j) pd)))))
+                    (.put ^HashMap (stv p LTARGS) b (:e a))))
               ;; (cpp-last-i: a main file's non-type argument with a braced-init-list, `A<F<X>{}()>`, kept by its text for the checker,
               ;; which evaluates it by sema where the text evaluator cannot (arbace.cpp.template's eval-text, "targ:"))
               _ (when (and *full-headers* (= :expr (:k a)) (map? (:x a)) (not (skim? p)) (main-tok? p b)
                            (some #(t= (tok-at p %) "{") (range b (inc (long (:e a))))))
                   (.put ^HashMap (stv p DECLTYPES) (str "targ:" (str/replace (tok-text p b (long (:e a))) #"\s+" "")) (:x a)))
+              ;; (cpp-diff-3-1223: a non-type argument kept by the form its text is read as, "ntt:", for the code generator's typed
+              ;; argument, arbace.cpp.template's nttp-arg: a main file's, and a header's for a placeholder parameter)
+              _ (when (and *full-headers* (= :expr (:k a)) (map? (:x a)) (not (skim? p))
+                           (or (main-tok? p b) (some #(re-find #"\bauto\b" (str (get-in % [:type :qualType]))) (:tps tmpl))))
+                  ;; (under both its texts, as clang prints it and as written, `10UL` and `0xAlu`: an explicit specialization's name is
+                  ;; read from the source)
+                  (doseq [t (distinct [(tok-text p b (long (:e a))) (str/join " " (map #(ts (tok-at p %)) (range b (inc (long (:e a))))))])]
+                    (when-let [f (try (first (ct/template-args (vec (ct/tokens (str t " >"))) 0)) (catch arbace.lang.ExceptionInfo _ nil))]
+                      (when (= 1 (count f)) (.put ^HashMap (stv p DECLTYPES) (str "ntt:" (pr-str (first f))) (:x a))))))
               ;; (round 54, second pass: [dcl.spec.auto.general]/5, a placeholder is no template argument's type-id: GCC's
               ;; "invalid use of 'auto' in template argument")
               ;; (cpp-indep2: and a type-id whose type-specifier is auto, `t<auto(&)(const int*) -> auto&>`; concepts/auto8.C)
@@ -3867,7 +3936,9 @@
     "no_thread_safety_analysis" "noinit" "persistent" "strict_flex_arrays" "unsafe_buffer_usage" "using_if_exists"
     "btf_decl_tag" "btf_type_tag" "randomize_layout" "no_randomize_layout" "nonblocking" "nonallocating" "blocking"
     "allocating" "hybrid_patchable" "vecreturn" "matrix_type" "simd" "symver" "init_seg" "selectany" "dllimport"
-    "dllexport" "thread" "nonnull_if_nonzero"})
+    "dllexport" "thread" "nonnull_if_nonzero"
+    ;; (cpp-silent-1224: clang 23's MSStructAttr, which it knows, ms_struct read by sema: before, dropped as unknown)
+    "ms_struct"})
 
 (defn- known-gnu-attr? [^String s] (contains? gnu-attrs (str/replace s #"^__|__$" "")))
 
@@ -3939,6 +4010,23 @@
 ;; cpp-read-tail3: whether the tokens from `i` read as a type-id (the cursor put back)
 (defn- is-type-id-at? [^P p ^long i]
   (let [save (ix p)] (seek! p i) (let [r (try (is-type-id? p :targ) (catch arbace.lang.ExceptionInfo _ false))] (seek! p save) r)))
+
+;; (cpp-alignas-1224: the code generator's and the checker's Sema read an alignment by its text, sizeof's operand in parentheses only:
+;; `alignas(sizeof 0) int b;`, valid, had lost the member, g++.dg's cpp2a/bit-cast12.C)
+(defn- with-align-expr
+  "The attribute map `m` of an alignment (alignas, GNU's aligned) whose argument starts at token `i`, with the argument's expression
+  parsed, :_ae (a pack expansion's pattern), when it is one and no lone number."
+  [^P p i m]
+  (let [a (:_arg m) i (long i)
+        e (when (and a *full-headers* (not (skim? p)) (not *tentative*) (or (nil? (:_gnu m)) (#{"aligned" "__aligned__"} (:_gnu m)))
+                     (not (re-matches #"\s*\d+[uUlL]*\s*" a)))
+            (let [save (ix p)]
+              (try (seek! p i)
+                   (when-not (is-type-id? p :targ)
+                     (let [e (with-gt p true (parse-assign-expr p))] (when (or (is? p ")") (is? p "...")) e)))
+                   (catch arbace.lang.ExceptionInfo _ nil)
+                   (finally (seek! p save)))))]
+    (cond-> m (map? e) (assoc :_ae e))))
 
 (defn attr-nodes
   "The attribute-specifiers at the cursor: [[...]], __attribute__((...)), alignas(...): their nodes."
@@ -4051,11 +4139,11 @@
                                              (nil? nsname) (contains? std-attrs (ts (tok-at p b)))
                                              (#{"gnu" "__gnu__"} nsname) (known-gnu-attr? (ts (tok-at p (+ b 2))))
                                              :else (known-attr-ns? nsname))
-                                     (conj out (node p "NativeAttr" b (last-ix p) (cond-> (cond (#{"gnu" "__gnu__"} nsname) (cond-> {:_gnu (ts (tok-at p (+ b 2)))}
+                                     (conj out (node p "NativeAttr" b (last-ix p) (cond-> (cond (#{"gnu" "__gnu__"} nsname) (with-align-expr p (+ b 4) (cond-> {:_gnu (ts (tok-at p (+ b 2)))}
                                                                                                                               ;; (its argument, as __attribute__'s below: aligned(8) had been read
                                                                                                                               ;; as aligned, 16; fault-classes-1223)
                                                                                                                               (t= (tok-at p (+ b 3)) "(") (assoc :_arg (let [e (last-ix p)] ; (an attribute's pack expansion, its ... after the argument's `)`)
-                                                                                                                                                                       (if (t= (tok-at p e) "...") (str (tok-text p (+ b 4) (- e 2)) " ...") (tok-text p (+ b 4) (- e 1))))))
+                                                                                                                                                                       (if (t= (tok-at p e) "...") (str (tok-text p (+ b 4) (- e 2)) " ...") (tok-text p (+ b 4) (- e 1)))))))
                                                                                                 nua {:_std "no_unique_address"}
                                                                                                 :else {})
                                                                                    @assume-expr (assoc :_assume @assume-expr))))
@@ -4082,8 +4170,8 @@
                           (adv! p) (when (is? p "(") (when-not (attr-args-semicolon! p) (gnu-attr-args! p)) (skip-balanced! p))
                           (when-not (known-gnu-attr? (ts (tok-at p b))) (unknown-gnu-attr! p b b (t= (tok-at p (inc b)) "(")))
                           (recur (if (and (known-gnu-attr? (ts (tok-at p b))) (not gcc-kind))
-                                   (conj out (node p "NativeAttr" b (last-ix p) (cond-> {:_gnu (ts (tok-at p b))}
-                                                                                  (t= (tok-at p (inc b)) "(") (assoc :_arg (tok-text p (+ b 2) (- (ix p) 2))))))
+                                   (conj out (node p "NativeAttr" b (last-ix p) (with-align-expr p (+ b 2) (cond-> {:_gnu (ts (tok-at p b))}
+                                                                                  (t= (tok-at p (inc b)) "(") (assoc :_arg (tok-text p (+ b 2) (- (ix p) 2)))))))
                                    out)))
                         :else (perr p "a GNU attribute")))]
             (recur out)))
@@ -4130,7 +4218,7 @@
                                      (range (+ b 2) (long (first e)))))
                   (soft-diag! p (long (first e)) "expansion pattern contains no parameter packs"))
                 (skip-balanced! p))))
-        (recur (conj out (node p "AlignedAttr" b b {:_arg (tok-text p (+ b 2) (- (ix p) 2))}))))
+        (recur (conj out (node p "AlignedAttr" b b (with-align-expr p (+ b 2) {:_arg (tok-text p (+ b 2) (- (ix p) 2))})))))
       (and (is? p "__declspec") (is-at? p 1 "(")) (do (adv! p) (skip-balanced! p) (recur out))
       ;; an attribute keyword without its parenthesis (`alignas a`, g++.dg's cpp0x/pr96440.C): clang's "expected '('" (ParseAlignmentSpecifier,
       ;; ParseGNUAttributes); a declaration-specifier loop that asks again would otherwise never advance (cpp-90)
@@ -5304,7 +5392,14 @@
                              e (ix p)]
                          (expect! p "]")
                          (aset lastx 0 (last-ix p))
-                         (recur (conj out (cond-> {:a true :n (when x (tok-text p (nb x) (ne x))) :x x} sn (assoc :sn sn)))))))
+                         (let [n (when x (tok-text p (nb x) (ne x)))]
+                           ;; (cpp-diff-5-1224: a bound that is an expression kept by the form its text is read as, as a template argument is,
+                           ;; "ntt:", for one the text's reader refuses: `int a[sq(3)]` of a function template sq)
+                           (when (and n *full-headers* (map? x) (not (skim? p)) (main-tok? p (long (nb x))) (not= "IntegerLiteral" (:kind x)))
+                             (when-let [f (try (let [t (ct/parse-type (str "int[" n "]"))] (when (and (seq? t) (= 'array (first t)) (= 3 (count t))) (second t)))
+                                               (catch arbace.lang.ExceptionInfo _ nil))]
+                               (.put ^HashMap (stv p DECLTYPES) (str "ntt:" (pr-str f)) x)))
+                           (recur (conj out (cond-> {:a true :n n :x x} sn (assoc :sn sn))))))))
                  (and (is? p "(") (or (not= mode :named) (nil? name) (special-name? name)
                                       ;; a qualified declarator-id naming a member function (Sema::isDeclaratorFunctionLike)
                                       (and qcls (= :fn (:k (sc/find-in (:scope qcls) (:s (peek (:parts name)))))))
@@ -6343,6 +6438,8 @@
                       (cond-> {:tagUsed kw :completeDefinition true :bases bases :inner (vec (concat attrs post fin-n members))
                                :loc (loc p (if lp (long (:i lp)) kb))}
                         (seq cm-uses) (assoc :_cm-uses (into {} cm-uses))
+                        ;; g++ lays a class out under the limit in force at its `}`, a template's instances under its definition's
+                        (pack-at e) (assoc :_pack (pack-at e))
                         nm (assoc :name nm)
                         (:args lp) (assoc :_args (:args lp) :_qn qn)))
               ;; (cpp-sema-inst (4): a class template's specialization defined at namespace scope without `template <>` -- GCC's
@@ -8339,17 +8436,29 @@
                   ;; `FIC f;` in a class a member function, at namespace scope a function, cv on the function type ignored ([dcl.fct]/9);
                   ;; its node the function's declaration, the qualifiers in its type -- cpp0x/ref-qual7.C's `F f;` of `typedef void F()
                   ;; &;`, other/cv_func.C, cv_func4.C)
-                  fnty (when (and nm (nil? x) (nil? bits) (not (:typedef ds)) (not (:friend ds)) (nil? (:args lp)) (#{:member :top :block} ctx)
+                  ;; (cpp-decltype-function-1224: so does a member's declarator a friend or a virtual specifier makes a function's, its type a
+                  ;; typedef's of a function type or a decltype the parser does not see through ([dcl.fct]/16 with [class.friend]/1 and
+                  ;; [class.virtual]/1, the pure-specifier [class.abstract]/2):
+                  ;; `friend F fr;`, `friend decltype(nf) fr2;`, `virtual F q;` -- and `virtual F p = 0;`, the pure-specifier -- each a
+                  ;; function's declaration, the friend's in a FriendDecl, as clang's tree has them; before, a variable of the class, the
+                  ;; friend and virtual specifiers dropped)
+                  pure0 (and (= ctx :member) (:virtual ds) (= init "c") (= "IntegerLiteral" (:kind x)) (= "0" (str (:value x))))
+                  fnty (when (and nm (or (nil? x) pure0) (nil? bits) (not (:typedef ds)) (nil? (:args lp)) (#{:member :top :block} ctx)
+                                  (or (not (:friend ds)) (= ctx :member))
                                   (empty? (mapcat :ptrs (name-chain d))) (empty? (mapcat :sufs (name-chain d))) (= 1 (count (:parts qn))))
                          (let [tt (if (= :n (:t ty)) (or (:ty (:ent ty)) ty) ty)]
-                           (when (and (map? tt) (= :f (:t tt))) tt)))
+                           (cond (and (map? tt) (= :f (:t tt))) tt
+                                 (and (= ctx :member) (or (:friend ds) (:virtual ds)) (map? tt) (= :dt (:t tt))) tt)))
                   n (cond
                       fnty
-                      (node p (if (= ctx :member) "CXXMethodDecl" "FunctionDecl") (:b ds) e
-                            (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt (dissoc fnty :c :v))} :inner (vec (concat (:attrs ds) (:attrs d) as1))
-                                     :_qtmpl (qtmpl-count p qn)}
-                              (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
-                              (:inline ds) (assoc :inline true)))
+                      (let [f (node p (if (and (= ctx :member) (not (:friend ds))) "CXXMethodDecl" "FunctionDecl") (:b ds) e
+                                    (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt (dissoc fnty :c :v))} :inner (vec (concat (:attrs ds) (:attrs d) as1))
+                                             :_qtmpl (qtmpl-count p qn)}
+                                      (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
+                                      (:inline ds) (assoc :inline true)
+                                      (and (:virtual ds) (not (:friend ds))) (assoc :virtual true)
+                                      pure0 (assoc :pure true)))]
+                        (if (:friend ds) (node p "FriendDecl" (:b ds) e {:loc (loc p ni) :inner [f]}) f))
                       field
                       (node p "FieldDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
@@ -8387,7 +8496,7 @@
                               (and *full-headers* (:q qn) (> (count (:parts qn)) 1) (:i (first (:parts qn))))
                               (assoc :_qual (tok-text p (long (:i (first (:parts qn)))) (dec (long ni))))
                               (seq ga) (assoc :_gattrs ga))))]
-              (when fnty (declare! p (cond-> {:k :fn :name nm :ptys (:ps fnty) :qt (qt fnty)} (= "static" (:storage ds)) (assoc :static true))))
+              (when (and fnty (not (:friend ds))) (declare! p (cond-> {:k :fn :name nm :ptys (:ps fnty) :qt (qt fnty)} (= "static" (:storage ds)) (assoc :static true))))
               (when (and nm (nil? (:args lp)) (not fnty) (not (and (:undeclared-type ds) (= ctx :block)))) (declare! p (cond-> {:k :var :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ty ty :vat ni}
                                                              ;; (cpp-indep3: a variable template's parameters, for parse-template-args' count)
                                                              (and tmpl (pos? (long (:n tmpl))) (seq (:params tmpl))) (assoc :tps (:params tmpl))
@@ -9650,6 +9759,27 @@
   (when-not (is? p ";") (skip-until! p #{";"}))
   (accept! p ";"))
 
+(defn- header-name!
+  "An import's <...> header-name at the cursor, consumed: the tokens of the main file that begin at or before the first > of
+  its line in the text, a header-name being no tokens (read-print-diff-4-1224, gap 5: `import <it's>;` and `import <a//b>;`,
+  whose > the lexer took into a character literal or a comment, ran to the next > of the file). True when the line's ; after
+  that > is no token of its own (it went with them, as GCC's header-name leaves it the line's); without a > on the line, a
+  macro's or another file's, the tokens to the next > as before."
+  [^P p]
+  (let [^T lt (cur p) ^String src (.-src p) o (.-o lt)
+        nl (when src (let [k (.indexOf src "\n" (int o))] (if (neg? k) (.length src) k)))
+        gt (when (and src (main-tok? p (ix p)) (not (.-mac lt)) (< o (.length src)) (= \< (.charAt src (int o))))
+             (let [g (.indexOf src ">" (int o))] (when (and (pos? g) (< g (long nl))) g)))]
+    (if (nil? gt)
+      (do (skip-until! p #{">"}) (expect! p ">") false)
+      (do (loop []
+            (let [^T t (cur p)]
+              (when (and (not (identical? :eof (.-k t))) (main-tok? p (ix p)) (not (.-mac t)) (<= (.-o t) (long gt)))
+                (adv! p) (recur))))
+          (let [^T t (cur p)]
+            (and (not (and (t= t ";") (main-tok? p (ix p)) (< (.-o t) (long nl))))
+                 (str/includes? (subs src (inc (long gt)) nl) ";")))))))
+
 (defn- parse-module-line
   "A module declaration or an import ([module.unit], [module.import]): `module;` (the global module fragment), `export?
   module NAME [:PARTITION] attrs;`, `module :private;`, `export? import NAME|:PARTITION|<header>|\"header\" attrs;`.
@@ -9669,13 +9799,16 @@
                       (module-semi! p)
                       [])))
       (do (adv! p) ; import
-          (cond
-            (accept! p ":") (module-name! p)
-            (identical? :str (tk (cur p))) (adv! p)
-            (is? p "<") (do (skip-until! p #{">"}) (expect! p ">"))
-            :else (module-name! p))
-          (attr-nodes p)
-          (let [e (ix p)] (module-semi! p) [(node p "ImportDecl" b e {})])))))
+          (let [sw (cond
+                     (accept! p ":") (do (module-name! p) false)
+                     (identical? :str (tk (cur p))) (do (adv! p) false)
+                     (is? p "<") (header-name! p)
+                     :else (do (module-name! p) false))]
+            (attr-nodes p)
+            ;; (a ; the lexer took into a literal or a comment is the import's: it ends at the token that holds it)
+            (if sw
+              [(node p "ImportDecl" b (dec (ix p)) {})]
+              (let [e (ix p)] (module-semi! p) [(node p "ImportDecl" b e {})])))))))
 
 (defn parse-external-decl
   "A declaration at the cursor in context `ctx` (:top, :member, :block): its nodes, its ; or } consumed."
@@ -9999,7 +10132,11 @@
                                         ;; iterator's specialization and <format>'s basic_string(_Utf_iterator, _Utf_iterator)
                                         ;; no constructor; the requirement is still kept as its text)
                                         (skip-until! p #{";"})
-                                        (keep-decltypes! p (inc rb) (ix p)) (let [e (last-ix p)] (expect! p ";")
+                                        (keep-decltypes! p (inc rb) (ix p))
+                                        ;; (cpp-diff-3-1223: and its template arguments that are expressions, "ntt:", `typename A<T{}>`)
+                                        (when (and *full-headers* (main-tok? p rb) (some #(contains? #{"{" "(" "&" "-" "["} (.-s ^T (tok-at p %))) (range rb (ix p))))
+                                          (let [end (ix p)] (seek! p (inc rb)) (tentatively p (fn [p] (parse-type-id p :targ) nil)) (seek! p end)))
+                                        (let [e (last-ix p)] (expect! p ";")
                                                                                   (recur (conj out {:kind "TypeRequirement" :type {:qualType (tok-text p (inc rb) e)}}))))
                    (is? p "{") (do (adv! p)
                                    (let [x (with-gt p true (parse-expr p))]
@@ -10237,7 +10374,19 @@
                                  (when (or (is? p "constexpr") (is? p "consteval")) (vreset! cexpr true)) (adv! p) (recur))
                              (is? p "noexcept") (do (adv! p)
                                                     (when (and (is? p "(") (is-at? p 1 ")")) (soft-diag! p (inc (ix p)) "expected primary-expression before ')' token"))
-                                                    (when (is? p "(") (skip-balanced! p)) (recur))
+                                                    ;; (review N2a: the operand parsed and kept by its text for the code generator, as a
+                                                    ;; function's noexcept-specifier's is: sema's noexcept-of analyzes it, its implicit calls
+                                                    ;; seen, where the text alone had been judged;
+                                                    ;; review N2c: its key the source text the head spells, `f()`, not tok-text-this's `this->f()`)
+                                                    (if (is? p "(")
+                                                      (let [ob (ix p)
+                                                            x (when (and *full-headers* (not (skim? p)))
+                                                                (binding [*cm-scopes* nil]
+                                                                  (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x))))))]
+                                                        (skip-balanced! p)
+                                                        (when (map? x) (dt-put! p (str "noexcept:" (str/replace (tok-text p (inc ob) (- (ix p) 2)) #"\s+" "")) x)))
+                                                      nil)
+                                                    (recur))
                              (and (is? p "throw") (is-at? p 1 "(")) (do (adv! p) (skip-balanced! p) (recur))
                              (or (and (is? p "[") (is-at? p 1 "[")) (is? p "__attribute__")) (do (vreset! latt true) (if pl (type-attrs! p) (attr-nodes p)) (recur))
                              :else nil))
@@ -10624,10 +10773,10 @@
   ([toks main src year gnu] (parse-unit toks main src year gnu nil))
   ([^objects toks ^String main ^String src ^long year gnu cache-parts]
   (let [root (sc/new-scope :ns nil {:k :ns :name ""})
-        p (P. toks (alength toks) (long-array 1) (object-array 24) main src year gnu)]
+        p (P. toks (alength toks) (long-array 1) (object-array 25) main src year gnu)]
     (st! p LOCS (object-array (alength toks))) (st! p LOCI (HashMap.))
     (st! p SCOPE root) (st! p ROOT root) (st! p SKIM false) (st! p MTMPL (HashSet.)) (st! p DECLINES 0) (st! p GTOP true)
-    (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))
+    (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p LTARGS (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))
     (doseq [nm builtin-types] (sc/declare! root {:k :type :name nm}))
     (lexical-diags! p)
     ;; clang's builtin templates (BuiltinTemplateDecl: __type_pack_element<N, T...>, __make_integer_seq<Seq, T, N>), names in

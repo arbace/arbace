@@ -34,6 +34,29 @@
 
 ;; finding 1: a read that failed, errors not in the main file, a missing row, a preprocessor's panic
 
+;; ci-cflags-1224: a file's own flags (test/c/corpora.edn's :cflags) and the record's lines, a flag dropped from either side
+(deftest cflags-record
+  (let [man {:corpora [{:id :ci-run :cflags {"a.c" {:ref ["-DX"] :both ["-DY"]}}} {:id :mir}]}
+        line (fn [id & [f]] (cond-> {:id id :status 0} f (assoc :cflags f)))
+        refusals (fn [man & ref] (run/cflags-refusals man (vec ref) ["ci-run" "mir"]))]
+    (is (= [] (refusals man (line "ci-run/a.c" "-DY -DX") (line "mir/b.c"))))
+    (testing "recorded without the flags, with fewer, or not at all"
+      (is (= 1 (count (refusals man (line "ci-run/a.c")))))
+      (is (= 1 (count (refusals man (line "ci-run/a.c" "-DX")))))
+      (is (= 1 (count (refusals man)))))
+    (testing "the manifest's entry dropped"
+      (is (= 1 (count (refusals {:corpora [{:id :ci-run} {:id :mir}]} (line "ci-run/a.c" "-DY -DX"))))))
+    (testing "which side reads them: :both is the file's configuration, :ref gcc's reference alone"
+      (let [e (ppcheck/file-entry {:std :gnu23 :cflags {"asm-effects.c" {:both ["-DY"] :ref ["-DX"]}}} judge-dir "asm-effects.c")
+            args (host/list-args (:fc e))]
+        (is (= ["-DY" "-DX"] (:cflags e)))
+        (is (= ["-DX"] (:ref-flags e)))
+        (is (str/includes? args "-DY"))
+        (is (not (str/includes? args "-DX")))))
+    (testing "the checkout's manifest and record agree"
+      (is (= [] (run/cflags-refusals (read-string (slurp "test/c/corpora.edn")) (read-string (str "[" (slurp "test/c/ref-gcc15.edn") "\n]"))
+                                     ["ci-run"]))))))
+
 (deftest no-read-row
   (is (= :crash (second (dg/verdict (dg/analyze "/* { dg-do compile } */") nil)))))
 
@@ -64,11 +87,18 @@
     (is (= :stopped (second (dg/verdict d r))))))
 
 (deftest preprocessor-panic
-  (let [r (read-one "pp-panic.c" :preprocess)
-        d (dg/analyze (slurp (str judge-dir "/pp-panic.c")))]
-    (is (= :crash (:status r)))
-    (is (str/includes? (:message r) "panic"))
-    (is (= :crash (second (dg/verdict d r))))))
+  ;; c-front-silent-1224: pp-panic.c's unterminated argument list, cc's panic before, is gcc's error now; the judge's word of a panic (what is
+  ;; left of them in C is a stack overflow) asked with a preprocessor that gives one
+  (let [d (dg/analyze (slurp (str judge-dir "/pp-panic.c")))
+        r (read-one "pp-panic.c" :preprocess)]
+    (is (= :read-error (:status r)))
+    (is (str/includes? (:message r) "unterminated argument list invoking macro 'F'"))
+    (is (= :extra (second (dg/verdict d r))))
+    (let [r (with-redefs [arbace.repr.c.pp/preprocess (fn [& _] {:panic true :errors [] :warnings ["panic: stack overflow"]})]
+              (read-one "pp-panic.c" :preprocess))]
+      (is (= :crash (:status r)))
+      (is (str/includes? (:message r) "panic"))
+      (is (= :crash (second (dg/verdict d r)))))))
 
 ;; finding 4: the runner's own failure (status 70 and its refusal line) is never the program's status
 
@@ -500,6 +530,40 @@
       (is (= 2 (sh-status {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--record" "--corpus" "judge-zz")))
       (is (= 2 (sh-status {"CI_DG_WORK" (.getPath work)} "bin/ci" "dg" "--judge" "--record" "--corpus" "judge-zz")))
       (is (= [true true true] (mapv #(= %1 (slurp %2)) before recs)))
+      (finally
+        (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
+;; after-tag 478, checks-left-1224: --judge --record with no run, or with a run not whole, refuses by name and writes nothing
+(deftest judge-record-without-a-run
+  (let [root (System/getProperty "user.dir")
+        work (java.io.File. (str root "/.tmp/judge-test-no-run"))
+        _ (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))
+        d (doto (java.io.File. work "judge-zz") (.mkdirs))
+        refusal (fn [] (or ((requiring-resolve 'arbace.c.run/no-run-record-refusal) (.getPath work) ["judge-zz"]) ""))
+        ;; the refusal is the judge's exit 2; check --aot's script ends with 1 on any failing judge
+        judge (fn [] [(sh-status {"CI_CHECK_WORK" (.getPath work)} "bin/ci" "check" "--judge" "--record" "--corpus" "judge-zz")
+                      (sh-status {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--record" "--corpus" "judge-zz")])
+        put (fn [n s] (spit (java.io.File. d n) s))
+        recs ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"]
+        before (mapv slurp recs)]
+    (try
+      (is (str/includes? (refusal) "no run to judge for judge-zz"))
+      (is (= [2 1] (judge)))
+      (put "list.tsv" "")
+      (is (str/includes? (refusal) "its list holds no program"))
+      (is (= [2 1] (judge)))
+      (put "list.tsv" "judge-zz/x.c\t.\tc23\t\tx.c\njudge-zz/y.c\t.\tc23\t\ty.c\n")
+      (put "nodes.tsv" "judge-zz/x.c\tok\t\t\n")
+      (is (str/includes? (refusal) "is not whole, 2 of 2"))
+      (put "nodes.tsv" "judge-zz/x.c\tok\t\t\njudge-zz/y.c\trefused\tc\tm\n")
+      (put "run.tsv" "")
+      (is (str/includes? (refusal) "is not whole, 1 of 2 programs with no result (judge-zz/x.c)"))
+      (is (= [2 1] (judge)))
+      ;; the control: a whole run is not refused
+      (put "run.tsv" "judge-zz/x.c\t0\tab\t1\t\n")
+      (is (= "" (refusal)))
+      (is (= before (mapv slurp recs)))
       (finally
         (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
         (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
@@ -1580,7 +1644,7 @@
                       "-fsanitize=address" [:refused :instr] "-Werror" [:refused :status] "-Werror=format" [:refused :status]
                       "-Wno-int-conversion" [:refused :status] "-Wno-implicit-function-declaration" [:refused :status]
                       "-traditional-cpp" [:refused :lang] "-include" [:refused :lang] "-imacros" [:refused :lang]
-                      "-nostdinc" [:refused :lang] "-undef" [:refused :lang] "-fgnu89-inline" [:modelled :file-config] "-fno-gnu89-inline" [:modelled :file-config]
+                      "-nostdinc" [:modelled :modelled] "-undef" [:refused :lang] "-fgnu89-inline" [:modelled :file-config] "-fno-gnu89-inline" [:modelled :file-config]
                       "-Wl,-u,_printf_float" [:refused :pass] "-march=native" [:refused :host] "-std=c++20" [:refused :std]
                       "-std=gnu2z" [:refused :std] "-mno-eabi" [:refused :no-option] "-fbogus" [:refused :no-option]
                       "-fdeps-format=p1689r5" [:refused :unknown]}]
@@ -1605,6 +1669,18 @@
     (let [fc (host/file-config ["-fno-gnu89-inline" "-fgnu89-inline"] "gnu23")]
       (is (= ["-fgnu89-inline"] (:args fc)) "the last of the two")
       (is (= "#undef __GNUC_STDC_INLINE__\n#define __GNUC_GNU_INLINE__ 1\n" (:pre fc))))
+    ;; c-reads-1224 (built as recommended, not ruled by the user): what only a run would notice is refused by every reader but the
+    ;; judge of a compile's diagnostics, which reads it with its macros and its largest alignment; -frounding-math changes them
+    (let [fc (host/file-config ["-finstrument-functions" "-mavx2" "-frounding-math"] "gnu23") j (host/judge-config fc)]
+      (is (= ["-finstrument-functions" "-mavx2" "-frounding-math"] (:unsupported fc)))
+      (is (= ["-frounding-math"] (:unsupported j) (map first (:refusals j))))
+      (is (= 32 (:biggest-align j)))
+      (is (str/includes? (:pre j) "#define __BIGGEST_ALIGNMENT__ 32\n"))
+      (is (not (str/includes? (:pre fc) "__BIGGEST_ALIGNMENT__")))
+      (is (= ["-mavx2" "-mavx512f"] (:unsupported (host/judge-config (host/file-config ["-mavx2" "-mavx512f"] "gnu23"))))
+          "two ISA options' macros do not add up (F4)")
+      (is (= [] (host/sys-dirs {:search ["/usr/include"]} (host/file-config ["-nostdinc"] "gnu23"))))
+      (is (= ["i"] (host/sys-dirs {:search ["/usr/include"]} (host/file-config ["-nostdinc" "-isystem" "i"] "gnu23")))))
     ;; the words of a refusal name the option and its kind (arbace.repr.c's :option class)
     (is (= [["-ffast-math" "a floating-point semantics ci does not compute, -ffast-math"]]
            (:refusals (host/file-config ["-std=c99" "-ffast-math"] "gnu23"))))
@@ -2999,10 +3075,13 @@
                  (is (and (= 0 (:declines (:native r))) (= [] (:pp-errors (:native r)))) (str n ": C++"))))]
     (put-files w {"b1.c" "int a = 1;\nint b = 3;\\\n" "b3.c" "int a = 1;\nint b = 4; // note \\\n" "cr.c" "int b = 5;\\\r\n" "endif.c" "#if 1\nint b = 6;\n#endif\\\n"
                   "note.c" "int b = 7; // note \\" "b2.c" "int b = 8;\n#define X 1\\" "stray.c" "int a = 1;\nint b;\\"
-                  "h1.h" "#define X 9\\\n" "h1.c" "#include \"h1.h\"\nint b = X;\n" "h2.h" "#define X 1\\" "h2.c" "#include \"h2.h\"\nint b = X;\n"})
+                  "h1.h" "#define X 9\\\n" "h1.c" "#include \"h1.h\"\nint b = X;\n" "h2.h" "#define X 1\\" "h2.c" "#include \"h2.h\"\nint b = X;\n"
+                  ;; (c-names-1224: blanks after the backslash: a stray token where no new-line follows them, a splice before one)
+                  "blank.c" "int a = 1;\nint b;\\ \t" "spl.c" "int b = 9;\\ \n"})
     (kept "b1.c" "b 3") (kept "b3.c" "b 4") (kept "cr.c" "b 5") (kept "endif.c" "b 6") (kept "note.c" "b 7") (kept "b2.c" "b 8")
     (kept "h1.c" "9")
-    (stray "stray.c" ":2:7")
+    (kept "spl.c" "b 9")
+    (stray "stray.c" ":2:7") (stray "blank.c" ":2:7")
     (stray "h2.c" ":2:9")))
 
 ;; 870's review, F1: a GNU attribute after a declarator's `*` or in its parentheses is the declaration's when only a declaration can have it
@@ -3299,10 +3378,11 @@
                            ;; c-options-1223: j1's text, emitted under -fgnu89-inline (gnu89: an inline definition not extern is external)
                            ["-fgnu89-inline" "k7.c" "inline int f (int x) { return __builtin_frobnicate (x); }\n"]]]
       (refused-as (build std nm (str text "int main (void) { return 0; }\n")) "__builtin_frobnicate" "f"))
-    ;; 854's review r4: the _chk family is refused too (musl has no __memcpy_chk)
+    ;; 854's review r4: the _chk family is refused too (musl has no __strcpy_chk), but memcpy's, memmove's, mempcpy's and memset's, built
+    ;; where gcc expands them (c-front-silent-1224, test/c/run/memory-checked.c)
     (refused-as (build "h.c" (str "int main (void) { char a[4], b[4] = \"abc\"; volatile int z = 0;"
-                                  " if (z) __builtin___memcpy_chk (a, b, 4, 4); return 0; }\n"))
-                "__builtin___memcpy_chk" "main")
+                                  " if (z) __builtin___strcpy_chk (a, b, 4); return 0; }\n"))
+                "__builtin___strcpy_chk" "main")
     ;; the small round's F9: musl's functions gcc has no builtin of (builtins.def) are no library builtins
     (doseq [[nm call] [["__builtin_dprintf" "__builtin_dprintf (1, \"x\")"] ["__builtin_vdprintf" "__builtin_vdprintf (1, \"x\", 0)"]
                        ["__builtin_reallocarray" "__builtin_reallocarray (0, 1, 1)"] ["__builtin_strcasestr" "__builtin_strcasestr (\"a\", \"a\")"]]]
@@ -3695,7 +3775,7 @@
     (put-files w {"f.c" (str "extern int no (void) __attribute__((weak)); int (*p) (void) = no; __attribute__((constructor)) static void a (void) { }\n"
                              "int main (void) { return no ? no () : 0; }\n")})
     (let [fr ((resolve 'arbace.c.build/unit-fragment) (run/read-unit h ["-std=gnu23"] w "f.c"))]
-      (is (= [:fns :sts :objs :fcands :weak-fns :cdtors] (vec (keys fr))))
+      (is (= [:fns :sts :objs :fcands :convs :weak-fns :cdtors] (vec (keys fr)))) ; (:convs, no's call: ci-call-types-1223)
       (is (= ["no"] (map #(second ((:fns fr) %)) (:weak-fns fr))))
       (is (= [:pass ""] (take 2 ((requiring-resolve 'arbace.kernel.llvm/fragment-judge) fr "f.c")))))
     ;; the objects' marks for the link (:weak :obj :tls :common :open :cx, c-real-1223) through it, one with more than eight keys too

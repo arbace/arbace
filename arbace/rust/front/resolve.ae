@@ -45,6 +45,23 @@
 (defn- id-ctxt [x] (if (and (seq? x) (= 'id (first x))) (nth x 2 0) 0))
 (defn- root-span? [s] (and (vector? s) (= 4 (count s))))
 
+(def ^:dynamic *fault* "The planted fault of the controls (rf-format-names, rf-format-forms), else nil" nil)
+
+(defn- own-place
+  "The place in the text [l1 c1 l2 c2] of an expansion's span that has one, `(span \"<expansion>\" l1 c1 l2 c2 M)`, else nil"
+  [span]
+  (when (and (seq? span) (= 'span (first span)) (= "<expansion>" (second span)) (pos? (long (nth span 2 0))) (not= *fault* "rf-format-names"))
+    (vec (take 4 (drop 2 span)))))
+
+(defn- placed "R, what it names by its place in the text too (a definition's in an expansion)" [r]
+  (if-let [at (when (map? r) (own-place (:span r)))] (assoc r :span at) r))
+
+(defn- by-form?
+  "Whether what FORM, a path an expansion wrote from this file's text, names is kept by its form (note-res!): two expansions of one macro
+  have one place"
+  [form r]
+  (and (own-place (fv form :span)) (map? r) (not (#{:local :err} (:t r))) (not= *fault* "rf-format-forms")))
+
 (defn- segs [path] (vec (fv path :segments)))
 (defn- seg-name [s] (id-name (fv s :ident)))
 
@@ -313,8 +330,10 @@
                      (some-> (std-module-res sp) (module-get ns nm seen) localize)))))))
      (= :def (:t mres))
      (when-let [m (get *std* (:path mres))]
-       (when-let [c (first (filter #(and (= ns (:ns %)) (= nm (:name %))) (:children m)))]
-         {:t :def :kind (:kind c) :path (:path c)}))
+       (if-let [c (first (filter #(and (= ns (:ns %)) (= nm (:name %))) (:children m)))]
+         {:t :def :kind (:kind c) :path (:path c)}
+         ;; (rust-takes-1224: core::primitive's names are the built-in types, no definition's: `core::primitive::u8::MIN` was E0425)
+         (when (and (= ns :type) (= "core::primitive" (:path mres)) (contains? prims nm)) {:t :prim :name nm})))
      :else nil)))
 
 (defn- module-like? [r]
@@ -856,9 +875,22 @@
 
 (def ^:dynamic *acc* nil)  ; atom {span [res...]}
 
-(defn- emit! [span r]
-  (when (and (root-span? span) r (map? r))
-    (swap! *acc* update span (fn [v] (let [f (res-form r)] (if (some #{f} v) v (conj (or v []) f)))))))
+(defn- emit!
+  "R what the path at SPAN names. A path a format macro's arguments write has an expansion's span at the text's own place, and lower asks for
+  it there (rust-front-diff-4-1224: it was dropped, and the path found by its name alone in the body: `println!(\"{}\", f())` in a second block
+  called the first block's `f`); where two expansions share the place and the name but not the definition, none is told"
+  [span r]
+  (let [own? (own-place span) span (or own? span)
+        r (placed r)]   ; (what it names, a closure's parameter there, by its place too)
+    ;; (a local of that name is found by its scope, as before; what is not found here, `{z}` in a macro's body by its hygiene, too)
+    (when (and (root-span? span) r (map? r) (not (and own? (#{:local :err} (:t r)))))
+      (let [f (res-form r)]
+        (swap! *acc* (fn [m]
+                       (let [v (get m span)]
+                         (cond (some #{f} v) m
+                               (contains? (::shared (meta m)) span) m
+                               (and own? (seq v)) (vary-meta (dissoc m span) update ::shared (fnil conj #{}) span)
+                               :else (assoc m span (conj (or v []) f))))))))))
 
 (defn- find-ident-at?
   "Whether NAME is written at [l c] in the root file"
@@ -868,7 +900,7 @@
 (defn- prefix-span
   "The span of a path's first K segments: from its start to the end of segment K's identifier or arguments"
   [path k]
-  (let [sp (fv path :span) ss (segs path)]
+  (let [sp0 (fv path :span) sp (or (own-place sp0) sp0) ss (segs path)]
     (when (root-span? sp)
       (let [[l c] sp
             end (loop [i 0 col (long c)]
@@ -949,12 +981,20 @@
             (cond-> s (hygienic? (id-ctxt ident)) (assoc :unsure true)
                     (map? base) (assoc :base (cond-> {}
                                                        ;; (another file's text, a std macro's: its own item has no place in this one)
-                                                       (or (root-span? (fv form :span)) (not= :local-def (:t base))) (assoc :res (res-form base))
+                                                       (or (root-span? (fv form :span)) (not= :local-def (:t base)) (by-form? form base)) (assoc :res (res-form (placed base)))
                                                        (and (= "Trait" (:kind base)) (:mod base)) (assoc :uid (:uid (:mod base))))))))))
 
 (defn- walk-seg-args [path]
   (doseq [s (segs path)]
     (when-let [a (some-val (fv s :args))] (walk-generic-args a))))
+
+(defn- note-res!
+  "What a path of an expansion names, by its form, for lower's form-res: two expansions of one macro (`m!()` with `println!(\"{}\", f())` in its
+  body, in two blocks with an `f` each) have one place in the text, which emit! can't tell apart. Kept in *trait-scopes* under the path's
+  segments, a form no scope is kept under"
+  [path r]
+  (when (and *trait-scopes* (by-form? path r))
+    (.put ^java.util.IdentityHashMap *trait-scopes* (fv path :segments) [(res-form (placed r))])))
 
 (defn- report-path [path ns & [q]]
   (let [ss (segs path)
@@ -970,13 +1010,14 @@
                  "ribs" (pr-str (for [r *ribs*] (cond (:locals r) (vec (keys (:locals r))) (:module r) :module :else (vec (keys r))))))))
     (cond
       (nil? res) (emit! (fv path :span) {:t :err})
-      (== resolved (count ss)) (emit! (fv path :span) res)
+      (== resolved (count ss)) (do (note-res! path res) (emit! (fv path :span) res))
       ;; `Self::Variant` in an enum's impl: the variant (resolve_ty_and_res_fully_qualified_call's enum variant)
       (and (= :self-ty-alias (:t res)) (== 1 resolved) (== 2 (count ss))
            (when-let [of (:of res)] (#{"Enum"} (:kind of)))
            (module-get (:of res) ns (seg-name (nth ss 1))))
       (emit! (fv path :span) (module-get (:of res) ns (seg-name (nth ss 1))))
-      :else (emit! (prefix-span path resolved) res))))
+      ;; (a format macro's argument's: its span as it was given, ended there)
+      :else (let [sp (fv path :span) p (prefix-span path resolved)] (emit! (if (and p (own-place sp)) (concat (take 2 sp) p (drop 6 sp)) p) res)))))
 
 (defn walk-generic-args [a]
   (case (head a)

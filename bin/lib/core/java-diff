@@ -47,6 +47,7 @@ done
 for r in ${roads//,/ }; do case $r in core|interp|class|j2g|emit) ;; *) echo "core-kernel java-diff: no road $r (core, interp, class, j2g, emit)" >&2; exit 2 ;; esac; done
 case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
 [ -n "$w" ] || { echo "core-kernel java-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+. "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" java-diff || exit 1   # one run at a time in its work directory (workdir-lock-1224)
 t0=$(date +%s)
 say() { echo "core.kernel java-diff: $* ($(( $(date +%s) - t0 )) s)"; }
 quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|Boxed math' || true; }
@@ -120,6 +121,7 @@ small_make() {
   (cd "$f" && ls -- *.java) | sed 's/\.java$//' > "$w/names"
   while read -r n; do echo "== $n"; cat "$f/$n.out"; done < "$w/names" > "$w/want.txt"
   say "$(wc -l < "$w/names") programs"
+  . "$root/bin/lib/core/drop-floor.bash"; drop_floor java-diff "$(cut -d. -f1 "$w/dropped" | sort -u | wc -l)" "$(wc -l < "$w/names")" || exit 1
   (cd "$f" && REPR_JAVA_PACK=1 GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.repr.java read --no-javac "$w/forms" .) > "$w/read.log" 2>&1
   sed -n 's|^FAILED .*/\(S[0-9]*\)\.java |read\t\1\trefused\t|p' "$w/read.log" | cut -c1-300 >> "$w/rows.tsv"
   cp "$w"/forms/j2g/fixtures/*.ae "$w/fx/" || return 1
@@ -148,15 +150,22 @@ if [ -n "$small" ]; then
   exit
 fi
 
+# (checks-left-1224) --only names programs of --dir: without it the list was read by nothing and the whole run ran
+[ -z "$only" ] || [ -n "$dir" ] || { echo "core-kernel java-diff: --only goes with --dir" >&2; exit 2; }
 if [ -z "$again" ]; then
   rm -rf "${w:?}"; mkdir -p "$w/src" "$w/forms" "$w/out"; : > "$w/dropped"; : > "$w/rows.tsv"
   if [ -n "$dir" ]; then
     [ -n "$only" ] || only=$(cd "$dir" && ls -d */Main.java | sed 's|/.*||')
-    for n in $only; do mkdir -p "$w/src/$n"; cp "$dir/$n/Main.java" "$w/src/$n/"; echo "$n"; done > "$w/names"
+    for n in $only; do [ -f "$dir/$n/Main.java" ] || { echo "   FAIL java-diff $n: named, and $dir holds no $n/Main.java" >&2; exit 1; }; done
+    for n in $only; do mkdir -p "$w/src/$n"; cp "$dir/$n/Main.java" "$w/src/$n/"; [ ! -f "$dir/$n/leaves" ] || : > "$w/src/$n/leaves"; echo "$n"; done > "$w/names"
+    [ -s "$w/names" ] || { echo "   FAIL java-diff: $dir holds no program" >&2; exit 1; }
   else
     python3 -I -B "$d/gen.py" --out "$w/src" --counts "$w/features.tsv" ${fams:+--families "$fams"} "$seeds" || exit 1
     seq "${seeds%-*}" "${seeds#*-}" | sed 's/^/p/' > "$w/names"
   fi
+  # the programs that leave a thread alive on purpose (a file "leaves" beside Main.java: gen.py's by families.LEAVES, a --dir
+  # program's its own), judge.py's mark for a thread left over (item 5 of jvm-load-checks-1224)
+  while read -r n; do [ ! -f "$w/src/$n/leaves" ] || echo "$n"; done < "$w/names" > "$w/leaves"
   if [ -n "$dir" ] && answered; then
     while read -r n; do echo "== $n"; cat "$dir/$n/Main.out"; done < "$w/names" > "$w/want.txt"
   else java26 || exit 1; fi
@@ -165,6 +174,7 @@ if [ -z "$again" ]; then
     if [ -n "$dir" ] && [ -f "$dir/$n.ae" ]; then cp "$dir/$n.ae" "$w/forms/"; mkdir -p "$w/forms/$n"; cp "$dir/$n/Main.ae" "$w/forms/$n/"; else echo "$n"; fi
   done < "$w/names" > "$w/unread"
   say "$(wc -l < "$w/names") programs, $(grep -ac . "$w/want.txt") lines of java 26's, $(cut -d/ -f1 "$w/dropped" | sort -u | wc -l) dropped as the generator's faults"
+  . "$root/bin/lib/core/drop-floor.bash"; drop_floor java-diff "$(cut -d/ -f1 "$w/dropped" | sort -u | wc -l)" "$(wc -l < "$w/names")" || exit 1
   [ ! -s "$w/unread" ] || { read_forms; say "$(ls "$w"/forms/*.ae | wc -l) read"; }
 else
   grep -P '^read\t' "$w/rows.tsv" > "$w/rows.new"; mv "$w/rows.new" "$w/rows.tsv"

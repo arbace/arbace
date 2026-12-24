@@ -5,8 +5,10 @@
 ;; by Self, the command that runs the program: cirun with its node program, a compiled program's shard) or another program.
 ;; wait4 waits for it. A child that fails before its exec ends with its _exit status, as a child that never ran.
 (in-ns 'go.arbace.crt) (go/file "spawn.go" :doc "crt: child processes (doc/rust/EVAL.md §12): posix_spawn's vfork child run on the parent's goroutine with a\ncopy of the descriptors, signal actions, mask and working directory; its execve starts a host process (the program\nitself again by Self, or another), which wait4 waits for.\n" :imports [
+    [fmt "fmt"]
     [os "os"]
     [filepath "path/filepath"]
+    [sort "sort"]
     [strings "strings"]
     [syscall "syscall"]])
 
@@ -40,7 +42,8 @@ signals, their si_codes and entries, alternate stack, and the state of a child i
     ^{:tag (array 65 int32)} codes
     ^{:tag (slice sigEnt)} ownents
     ^altStack alt
-    ^{:tag (* forkState)} up))
+    ^{:tag (* forkState)} up
+    ^{:tag (array 2 int)} fenv))
 
 (go/type SpawnExec "SpawnExec is the panic of a vfork child's successful execve: the host process's pid.\n" (struct ^int Pid))
 
@@ -55,6 +58,8 @@ signals, their si_codes and entries, alternate stack, and the state of a child i
 end; kept when a signal interrupted the wait that began it, for the restarted wait4 or the next (crt-signals-1223, the reading's F3).
 "} wait
     ^{:tag syscall/WaitStatus :doc "ws is wait's status.\n"} ws
+    ^{:tag syscall/Rusage :doc "ru is wait's usage (zeros for a vfork child that ended before its exec: it ran here).\n"} ru
+    ^{:tag int :doc "pg is the process group the child ended in, once startWait has reaped it (under endMu; group).\n"} pg
     ^{:tag int :doc "pid is its pid; end is closed at its end, which leaves it to be waited for (childEnded), code and info the SIGCHLD's
 si_code and siginfo from byte 16 on.
 "} pid
@@ -193,10 +198,13 @@ child its sender. The thread that waits there takes the signal at the child's en
               (set! (values (.-below s) (.-sentBy s)) (values nil 0)))))
     (return (send))))
 
+(go/method stops "stops is whether sig would stop the process c.\n" ^bool [^{:tag (* process)} c ^int sig]
+  (or (== sig sigSTOP) (and (>= sig 20) (<= sig 22) (== (aget (aget (.-actions c) sig) 0) 0)))) ; SIGTSTP, SIGTTIN, SIGTTOU
+
 (go/method down "down is sig sent to the running vfork child c by a thread of another process, its parent's as a rule, which runs on beside it: c's one
 thread takes it, by c's actions and mask, SIGKILL too (it ends the child alone: ChildKilled). A stop is not built: ENOSYS, SIGSTOP and the terminal's three by default.
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* process)} c ^int sig ^int32 code ^{:tag (* (array 4 uint64))} info]
-  (when (or (== sig sigSTOP) (and (>= sig 20) (<= sig 22) (== (aget (aget (.-actions c) sig) 0) 0))) ; SIGTSTP, SIGTTIN, SIGTTOU
+  (when (.stops c sig)
     (return (- eNOSYS)))
   (let [own (.-proc s)]
     (set! (.-sentBy s) (pidOf own))
@@ -243,7 +251,7 @@ reference counted once more) and no pending signal, as copy_process: an action t
     (set! (.-proc s) (.-prog s)))
   (let [t (.curTask s)
         (values own codes oents) (.ownQ s nil)
-        st (addr (lit forkState :of (.-proc s) :mask (.-mask s) :own @own :codes @codes :ownents @oents :alt @(.altOf s)))
+        st (addr (lit forkState :of (.-proc s) :mask (.-mask s) :own @own :codes @codes :ownents @oents :alt @(.altOf s) :fenv (lit (array 2 int) FFlags RoundMode)))
         nf (make (map int (* sysFd)))]
     (range [fd e (.-fds s)]
       (inc! (.-refs (.-of e)))
@@ -269,6 +277,7 @@ and the calling thread's own state back.
   (when [t (.curTask s)] (!= t nil)
     (set! (values (.-fork t) (.-proc t)) (values (.-up st) (.-of st))))
   (set! (.-mask s) (.-mask st))
+  (set! (values FFlags RoundMode) (values (aget (.-fenv st) 0) (aget (.-fenv st) 1)))
   (set! @(.altOf s) (.-alt st))
   (let [(values own codes oents) (.ownQ s nil)]
     (set! (values @own @codes @oents) (values (.-own st) (.-codes st) (.-ownents st)))))
@@ -333,6 +342,38 @@ crt-signals-1223's wait-any cure, E2: crt took them in Go's map order, at random
         (set! a + 8)))
     (return out)))
 
+(go/method Inherit "Inherit gives the program the descriptors its runner was started with, by their numbers, as an execve leaves them (crt-spawn-1224: the
+program run again, or any program run with one, had none above 2, and what it wrote there was EBADF, seldom looked at; the standard three
+were character devices without a place, whatever they were). For a runner to call before the program starts, which has given its own 0
+and 1 up then (hostStd).
+" [^{:tag (* Sys)} s]
+  (range [_ n (append (lit (slice int) 0 1 2) (spread (hostInherited)))]
+    (let [at (fmt/Sprintf "/proc/self/fd/%d" n)
+          (values path _) (os/Readlink at)
+          (values fi err) (os/Stat at)
+          fl (hostGetfl n)
+          of (addr (lit sysFile :flags fl))]
+      (when (!= err nil)
+        (continue))
+      (when (not (strings/HasPrefix path "/")) ; a pipe's, a socket's: no path
+        (set! path ""))
+      (set! (.-path of) path)
+      (set! (.-dir of) (.IsDir fi))
+      (cond
+        (< n 3)
+        (when [f (hostStd n)] true
+          (when (== f nil) ; no copy to be had: the runner's stream, as NewSys has it
+            (continue))
+          (set! (.-f of) f))
+        (!= (bit-and fl oPath) 0)
+        (set! (.-opath of) true)
+        :else
+        (do
+          (syscall/CloseOnExec n) ; a child process has it by hostStart's list, only when the program leaves it open
+          (set! (.-f of) (os/NewFile (conv uintptr n) path))))
+      (set! (.-refs of) 1)
+      (aset (.-fds s) n (addr (lit sysFd :of of))))))
+
 (go/method hostFile "hostFile is a descriptor as the host's file for a child process: its file, or the standard stream it is.\n" ^{:tag (* os/File)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of]
   (switch
     (case [(!= (.-f of) nil)] (return (.-f of)))
@@ -383,6 +424,9 @@ crt-signals-1223's wait-any cure, E2: crt took them in Go's map order, at random
           (.Flush f))
         (when [(values f ok) (assert flusher (.-Stderr s))] ok
           (.Flush f))
+        (when (!= exe path)
+          (when [e (.startEnv s)] (!= e "")
+            (set! envp (append (append (lit (slice string)) (spread envp)) e))))
         (let [(values p err) (hostStart exe args (.-cwd s) envp files)] ; never Fd (F4: hostStart)
           (when (!= err nil)
             (return (eno err)))
@@ -408,6 +452,35 @@ with no host file), for a child process's execve (RV9+: rv64i's and a64i's, emu'
       (when [(values f ok) (assert flusher (.-Stderr s))] ok
         (.Flush f))
       (return files))))
+
+(go/const startSignals "ARBACE_CRT_SIGNALS")
+
+(go/method StartWith "StartWith gives the program, before it runs, the signals blocked and those ignored that it is started with: the variable that execve's startEnv
+wrote, two hexadecimal sets by number, bit n - 1, which leaves the environment here, before a runner hands it on (no argument, which could be
+the program's own). One that startEnv did not write ends the run.
+" [^{:tag (* Sys)} s]
+  (let [(values v ok) (os/LookupEnv startSignals)
+        ^uint64 ign 0]
+    (when (not ok)
+      (return))
+    (os/Unsetenv startSignals)
+    (when [(values n err) (fmt/Sscanf v "%x,%x" (addr (.-mask s)) (addr ign))] (or (!= n 2) (!= err nil))
+      (fmt/Fprintf os/Stderr "crt: internal: %s=%q is not BLOCKED,IGNORED\n" startSignals v)
+      (os/Exit 70))
+    (for [i 1] (<= i 64) (inc! i)
+      (when (!= (bit-and (>> ign (- i 1)) 1) 0)
+        (aset (aget (.-actions s) i) 0 1)))))
+
+(go/method startEnv "startEnv is StartWith's variable for the program run again (Self): the signals the running process blocks and ignores, which an execve keeps;
+empty when there are none. Another program starts with none blocked, Go having unblocked them: a named limit (crt-diff-1224).
+" ^string [^{:tag (* Sys)} s]
+  (let [^uint64 ign 0]
+    (for [i 1] (<= i 64) (inc! i)
+      (when (== (aget (aget (.-actions s) i) 0) 1)
+        (set! ign bit-or (<< (conv uint64 1) (- i 1)))))
+    (when (== (bit-or ign (.-mask s)) 0)
+      (return ""))
+    (fmt/Sprintf "%s=%x,%x" startSignals (.-mask s) ign)))
 
 (go/method Dir "Dir is the program's working directory as the host names it (chdir's, fchdir's).\n" ^string [^{:tag (* Sys)} s]
   (.-cwd s))
@@ -438,13 +511,14 @@ stopped or continued under WUNTRACED or WCONTINUED.
       (<! (.-end c)))
     (return true)))
 
-(go/method reap "reap is wait4's answer for the child c that is ready: its SIGCHLD raised first (look), then its pid, its status stored and the
-child forgotten once it ended; ECHILD when SIGCHLD's action left none to wait for (childSignals).
-" ^int64 [^{:tag (* Sys)} s ^{:tag (* childProc)} c ^uint64 status ^int options]
+(go/method reap "reap is wait4's answer for the child c that is ready: its SIGCHLD raised first (look), then its pid, its status and its usage stored and the
+child forgotten once it ended (no other error forgets it); ECHILD when SIGCHLD's action left none to wait for (childSignals).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* childProc)} c ^uint64 status ^int options ^uint64 usage]
   (.look s)
   (when (!= (aget (.-procs s) (.-pid c)) c)
     (return (- 10))) ; ECHILD
-  (let [^error err nil]
+  (let [^error err nil
+        n 1]
     (cond
       (.-done c)
       (set! (.-ws c) (conv syscall/WaitStatus (.-status c)))
@@ -454,24 +528,85 @@ child forgotten once it ended; ECHILD when SIGCHLD's action left none to wait fo
         (set! (.-wait c) nil)
         (set! err (.-err op)))
       :else
-      (set! (values _ err) (syscall/Wait4 (.-pid c) (addr (.-ws c)) (bit-or options syscall/WNOHANG) nil)))
-    (when (or (!= err nil) (.Exited (.-ws c)) (.Signaled (.-ws c)))
+      (set! (values n err) (syscall/Wait4 (.-pid c) (addr (.-ws c)) (bit-or options syscall/WNOHANG) (addr (.-ru c)))))
+    (when (and (== err nil) (== n 0)) ; a stop that was gone before it was taken: wait4 looks again
+      (return (- 10)))
+    (when (or (== (errnoOf err) 10) (.Exited (.-ws c)) (.Signaled (.-ws c)))
       (delete (.-procs s) (.-pid c)))
     (when (!= err nil)
       (return (eno err)))
     (when (!= status 0) ; the child gone by now, whatever status points at
       (.Store32 (.-M s) status (conv uint32 (.-ws c))))
+    (when (!= usage 0)
+      (.putRusage s usage (addr (.-ru c))))
     (return (conv int64 (.-pid c)))))
 
-(go/method wait4 "wait4(pid, status, options): a child process's end (WNOHANG: 0 while it runs); pid -1 any child, the eldest of those ready
+(go/const "wait4's options but WNOHANG (linux/wait.h; TamaGo's syscall has none of them).\n"
+  [^{:val 2} wUntraced 2]
+  [^{:val 8} wContinued 8]
+  [^{:val 536870912} wNothread 0x20000000]
+  [^{:val 1073741824} wAll 0x40000000]
+  [^{:val 2147483648} wClone 0x80000000])
+
+(go/func groupPid "groupPid is the process group a wait4's or a kill's pid names, 0 the program's own: a child made before its exec, which crt runs
+itself, is in it as every process is at first.\n" ^int [^int64 pid]
+  (when (== pid 0)
+    (return (hostGroup 0)))
+  (conv int (- pid)))
+
+(go/method waitsFor "waitsFor is whether wait4's pid names the child c: itself, any (-1), or its process group (0, below -1), the host's word for it.\n" ^bool [^{:tag (* Sys)} s ^int64 pid ^{:tag (* childProc)} c]
+  (when (or (== pid -1) (> pid 0))
+    (return (or (== pid -1) (== pid (conv int64 (.-pid c))))))
+  (== (.group s c) (groupPid pid)))
+
+(go/method getpgid "getpgid is getpgid(2) of the program (0, its pid, a running vfork child's) or of a child.\n" ^int64 [^{:tag (* Sys)} s ^int pid]
+  (let [c (aget (.-procs s) pid)]
+    (when (!= c nil)
+      (when [g (.group s c)] (!= g 0)
+        (return (conv int64 g)))
+      (return (- eSRCH)))
+    (when (or (== pid 0) (== pid (.Pid s)) (== pid sysPid) (!= (aget (.-running s) pid) nil))
+      (return (conv int64 (hostGroup 0))))
+    (return (- eSRCH))))
+
+(go/method group "group is the child c's process group: the host's word for it, or the one it ended in once startWait has reaped it (0: none known).\n" ^int [^{:tag (* Sys)} s ^{:tag (* childProc)} c]
+  (when (== (.-p c) nil)
+    (return (hostGroup 0)))
+  (let [g (hostGroup (.-pid c))]
+    (.Lock (.-endMu s))
+    (defer (.Unlock (.-endMu s)))
+    (when (or (== g 0) (!= (.-pg c) 0))
+      (return (.-pg c)))
+    g))
+
+(go/method mine "mine is whether by, a child's maker (nil: the main thread), is the running thread.\n" ^bool [^{:tag (* Sys)} s ^{:tag (* Task)} by]
+  (let [t (.curTask s)]
+    (or (== t by) (and (== by nil) (== t (.-Main (.-Sched s)))))))
+
+(go/method wait4 "wait4(pid, status, options, usage): a child process's end (WNOHANG: 0 while it runs); pid -1 any child, the eldest of those ready
 (do_wait over every child, in their list's order; the reading of crt-signals-1223's wait-any.c), or the first to end (reaped).
 Without WNOHANG the host's wait4 runs on a goroutine of its own (startWait) while the thread waits as a pipe's read does (awaitIO):
 the other threads run, and a signal ends the wait, -ERESTARTSYS (EINTR after a handler without SA_RESTART, else made
 again: SyscallSig), the host's wait kept for the restarted call (the reading's F3) - but not when a child waited for is ready by
 then, its own SIGCHLD's case: Linux's do_wait looks at the children again before it looks for a signal. A vfork child that runs counts as
 one not ended (running; ad027's reading of crt-wait-2-1224: ECHILD); its end makes the wait look again (reaped).
-" ^int64 [^{:tag (* Sys)} s ^int64 pid ^uint64 status ^int options]
-  (let [intr false
+pid 0 is any child of the program's process group, below -1 one of the group -pid (waitsFor). An option Linux has not is EINVAL before any
+child is looked at (crt-silent-1224: it forgot the child); __WCLONE finds none, every child's exit signal being SIGCHLD (ci's __clone
+refuses others); __WNOTHREAD leaves the other threads' children out; __WALL adds nothing. The child's usage at usage (it was never written).
+" ^int64 [^{:tag (* Sys)} s ^int64 pid ^uint64 status ^int options ^uint64 usage]
+  (when (!= (bit-and-not options (bit-or syscall/WNOHANG wUntraced wContinued wNothread wAll wClone)) 0)
+    (return (- eINVAL)))
+  (when (== pid -2147483648) ; INT_MIN: no group is its negative
+    (return (- eSRCH)))
+  (when (== (bit-and options (bit-or wClone wAll)) wClone)
+    (return (- 10))) ; ECHILD
+  (.waitChild s pid options (fn ^int64 [^{:tag (* childProc)} c ^int options] (.reap s c status options usage))))
+
+(go/method waitChild "waitChild is wait4's and waitid's wait: take is given the child found and its options, and answers for the call, or -ECHILD to look
+again.\n" ^int64 [^{:tag (* Sys)} s ^int64 pid ^int options ^{:tag (func [(* childProc) int] [int64])} take]
+  (let [own (!= (bit-and options wNothread) 0)
+        options (bit-and-not options (bit-or wNothread wAll wClone))
+        intr false
         any (.reapedCh s)]
     (while true
       (set! any (.reapedCh s)) ; taken before the children are looked at: an end after this closes it
@@ -480,14 +615,14 @@ one not ended (running; ad027's reading of crt-wait-2-1224: ECHILD); its end mak
         (set! intr true))
       (let [^{:tag (slice (* childProc))} cs (zero (slice (* childProc)))]
         (range [_ k (.children s)]
-          (when (or (== pid -1) (== pid (conv int64 k)))
+          (when (and (.waitsFor s pid (aget (.-procs s) k)) (or (not own) (.mine s (.-by (aget (.-procs s) k)))))
             (set! cs (append cs (aget (.-procs s) k)))))
-        (when (and (== (len cs) 0) (not (.runs s pid)))
+        (when (and (== (len cs) 0) (not (.runs s pid own)))
           (return (- 10))) ; ECHILD
         (let [gone false]
           (range [_ c cs]
             (when (.ready s c options)
-              (when [r (.reap s c status options)] (!= r -10)
+              (when [r (take c options)] (!= r -10)
                 (return r))
               (set! gone true)))
           (when gone
@@ -500,14 +635,107 @@ one not ended (running; ad027's reading of crt-wait-2-1224: ECHILD); its end mak
           (when (== (.-wait c) nil)
             (.startWait s c options)))
         (let [op (addr (lit ioOp :done any))]
-          (when (and (!= pid -1) (> (len cs) 0))
+          (when (and (> pid 0) (> (len cs) 0))
             (set! op (.-wait (aget cs 0))))
           (set! intr (not (.awaitIO s op true)))))))
   0)
 
-(go/method runs "runs is whether a vfork child of the running thread's process that wait4's pid names runs still.\n" ^bool [^{:tag (* Sys)} s ^int64 pid]
+(go/const "waitid's options and si_codes (linux/wait.h, asm-generic/siginfo.h).\n"
+  [^{:val 4} wExited 4]
+  [^{:val 16777216} wNowait 0x01000000]
+  [^{:val 1} cldExited 1]
+  [^{:val 2} cldKilled 2]
+  [^{:val 3} cldDumped 3]
+  [^{:val 5} cldStopped 5]
+  [^{:val 6} cldContinued 6])
+
+(go/func cldCode "cldCode is a wait's status as waitid spells it: si_code and si_status.\n" [^syscall/WaitStatus ws] :results [^int32 code ^int32 status]
+  (cond
+    (.Exited ws) (return cldExited (conv int32 (.ExitStatus ws)))
+    (.CoreDump ws) (return cldDumped (conv int32 (.Signal ws)))
+    (.Signaled ws) (return cldKilled (conv int32 (.Signal ws)))
+    (.Stopped ws) (return cldStopped (conv int32 (.StopSignal ws))))
+  (return cldContinued 18)) ; SIGCONT
+
+(go/func waitWhich "waitWhich is whom waitid waits for, as wait4's pid, and -ECHILD, or the arguments' own error.\n" [^int idtype ^int64 pid ^int options] :results [int64 int64]
+  (when (or (!= (bit-and-not options (bit-or syscall/WNOHANG wUntraced wExited wContinued wNowait wNothread wAll wClone)) 0)
+            (== (bit-and options (bit-or wExited wUntraced wContinued)) 0))
+    (return 0 (- eINVAL)))
+  (switch
+    (case [(== idtype 0)]
+      (return -1 -10))
+    (case [(and (== idtype 1) (> pid 0))]
+      (return pid -10))
+    (case [(and (== idtype 2) (== pid 1))] ; init's group: -1 is any child's to wait4
+      (return -2147483647 -10))
+    (case [(and (== idtype 2) (>= pid 0))]
+      (return (- pid) -10))
+    (case [(and (== idtype 3) (>= pid 0))]
+      (return 0 (- eBADF))))
+  (return 0 (- eINVAL)))
+
+(go/method waitid "waitid is waitid(2) of a child (P_PID), any (P_ALL) or a process group's (P_PGID), over wait4's wait: the siginfo's si_signo, si_errno, si_code, si_pid,
+si_uid and si_status stored, zeros when none is ready under WNOHANG and for an error (do_waitid; crt-diff-1224: ENOSYS). WNOWAIT leaves the child
+to be waited for. EOPNOTSUPP, by name: a wait without WEXITED where there is a child, a stop waited for with WNOWAIT and no WNOHANG, and
+WNOWAIT's usage; P_PIDFD's descriptor is EBADF, crt having no pidfd.
+" ^int64 [^{:tag (* Sys)} s ^int idtype ^int32 id ^uint64 info ^int options ^uint64 usage]
+  (let [(values pid ^int64 r) (waitWhich idtype (conv int64 id) options)
+        keep (!= (bit-and options wNowait) 0)
+        ^int64 who 0
+        ^int32 code 0
+        ^int32 status 0]
+    (when (and (== r -10) (!= (bit-and options (bit-or wClone wAll)) wClone))
+      (set! r (.waitChild s pid (bit-and-not options (bit-or wExited wNowait))
+                (fn ^int64 [^{:tag (* childProc)} c ^int opts]
+                  (when (or (== (bit-and options wExited) 0) (and keep (or (!= usage 0) (and (!= (bit-and options (bit-or wUntraced wContinued)) 0) (== (bit-and options syscall/WNOHANG) 0)))))
+                    (return (- eOPNOTSUPP)))
+                  (when (not keep)
+                    (when [r (.reap s c 0 opts usage)] (<= r 0)
+                      (return r))
+                    (set! (values code status) (cldCode (.-ws c)))
+                    (set! who (conv int64 (.-pid c)))
+                    (return who))
+                  (.look s) ; as reap: its SIGCHLD first, and SIG_IGN's children gone with it
+                  (when (!= (aget (.-procs s) (.-pid c)) c)
+                    (return -10))
+                  (cond
+                    (.-done c)
+                    (set! (values code status) (cldCode (conv syscall/WaitStatus (.-status c))))
+                    (!= (.-wait c) nil) ; the host's wait has it: what wait4 will take
+                    (do (<! (.-done (.-wait c)))
+                        (when (!= (.-err (.-wait c)) nil)
+                          (return (.reap s c 0 opts 0)))
+                        (set! (values code status) (cldCode (.-ws c))))
+                    :else
+                    (let [(values k i err) (hostWaitid (.-pid c) (bit-or opts syscall/WNOHANG))]
+                      (when (!= err nil)
+                        (return (eno err)))
+                      (when (== k 0)
+                        (return -10))
+                      (set! (values code status) (values k (conv int32 (conv uint32 (aget i 1)))))))
+                  (set! who (conv int64 (.-pid c)))
+                  who))))
+    (when (!= info 0)
+      (let [m (.-M s)
+            ^uint32 sig 0
+            ^uint32 uid 0]
+        (when (!= who 0)
+          (set! (values sig uid) (values SIGCHLD (conv uint32 (os/Getuid)))))
+        (.Store32 m info sig)
+        (.Store32 m (+ info 4) 0)
+        (.Store32 m (+ info 8) (conv uint32 code))
+        (.Store32 m (+ info 16) (conv uint32 who))
+        (.Store32 m (+ info 20) uid)
+        (.Store32 m (+ info 24) (conv uint32 status))))
+    (when (> r 0)
+      (return 0))
+    r))
+
+(go/method runs "runs is whether a vfork child of the running thread's process that wait4's pid names runs still (own: one the running
+thread made).\n" ^bool [^{:tag (* Sys)} s ^int64 pid ^bool own]
   (range [k c (.-running s)]
-    (when (and (or (== pid -1) (== pid (conv int64 k))) (== (.-up c) (.-proc s)))
+    (when (and (or (== pid -1) (== pid (conv int64 k)) (and (<= pid 0) (== (groupPid pid) (hostGroup 0))))
+               (== (.-up c) (.-proc s)) (or (not own) (== (.-on c) (.curTask s))))
       (return true)))
   false)
 
@@ -533,13 +761,74 @@ child is taken only once its end is noted (childEnded), so that no SIGCHLD is lo
         opts (bit-and-not options syscall/WNOHANG)]
     (set! (.-wait c) op)
     (go ((fn []
-        (when [(values code _ err) (hostWaitid (.-pid c) opts)] (and (== err nil) (<= code 3))
-          (<! (.-end c)))
-        (let [(values r err) (syscall/Wait4 (.-pid c) (addr (.-ws c)) opts nil)]
+        (let [r 0
+              ^error err nil]
+          (while (== r 0) ; again when a stop was gone before it was taken
+            (let [(values code _ werr) (hostWaitid (.-pid c) opts)]
+              (if (!= werr nil)
+                (set! (values r err) (syscall/Wait4 (.-pid c) (addr (.-ws c)) opts (addr (.-ru c))))
+                (do
+                  (when (<= code 3)
+                    (<! (.-end c)))
+                  ;; reaped under endMu, its group kept, so that no signal goes to its pid once the host may give that to another (tellChild)
+                  (.Lock (.-endMu s))
+                  (let [g (hostGroup (.-pid c))]
+                    (set! (values r err) (syscall/Wait4 (.-pid c) (addr (.-ws c)) (bit-or opts syscall/WNOHANG) (addr (.-ru c))))
+                    (when (and (== r (.-pid c)) (or (.Exited (.-ws c)) (.Signaled (.-ws c))))
+                      (set! (.-pg c) g)))
+                  (.Unlock (.-endMu s)))))
+            (when (!= err nil)
+              (break)))
           (set! (.-n op) r)
           (set! (.-err op) err)
           (close (.-done op))
           (.tellReaped s)))))))
+
+(go/method killGroup "killGroup is kill(2) of a process group, the program's own (0, or its number) or a child's: its children in it (a named limit: a
+child's own children are not seen), the vfork children that run, a vfork child's parents, and last itself, whose signal is taken as the
+call ends. -ESRCH for a group with none of them, whatever the signal: crt sends to its own processes alone. A stop while a vfork child runs is ENOSYS (down).
+" ^int64 [^{:tag (* Sys)} s ^int pid ^int sig]
+  (let [pg (groupPid (conv int64 pid))
+        own (== pg (hostGroup 0))
+        ^int64 r (- eSRCH)
+        ^{:tag (slice int)} vs (zero (slice int))]
+    (when own
+      (when (or (< sig 0) (> sig 64))
+        (return (- eINVAL)))
+      (range [_ c (.-running s)]
+        (when (and (!= c (.-proc s)) (!= (.-on c) (.curTask s)) (.stops c sig)) ; before any is told
+          (return (- eNOSYS)))))
+    (range [_ k (.children s)]
+      (let [c (aget (.-procs s) k)]
+        (when (and (!= (.-p c) nil) (== (.group s c) pg))
+          (when [e (.tellChild s c sig)] (or (== e 0) (!= r 0))
+            (set! r e)))))
+    (when (not own)
+      (return r))
+    (range [k c (.-running s)]
+      (when (and (!= c (.-proc s)) (!= (.-on c) (.curTask s)))
+        (set! vs (append vs k))))
+    (sort/Ints vs)
+    (range [_ k vs]
+      (when [c (aget (.-running s) k)] (!= c nil)
+        (.down s c sig 0 nil)))
+    (when (.-inChild s)
+      (for [q (.-up (.-proc s))] (!= q nil) (set! q (.-up q))
+        (.upward s q (fn ^int64 [] (.raise s sig)))))
+    (return (.raise s sig))))
+
+(go/method tellChild "tellChild is sig sent to the host child c. One that startWait has reaped, while no wait4 of the program's has taken it, is a zombie to
+the program: 0, and nothing sent, its pid another process's by now perhaps.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* childProc)} c ^int sig]
+  (.Lock (.-endMu s))
+  (defer (.Unlock (.-endMu s)))
+  (when (!= (.-pg c) 0)
+    (when (or (< sig 0) (> sig 64))
+      (return (- eINVAL)))
+    (return 0))
+  (when [err (syscall/Kill (.-pid c) (conv syscall/Signal sig))] (!= err nil)
+    (return (eno err)))
+  0)
 
 (go/method killChild "killChild is kill(2) of a child process; false when pid is none of them.\n" [^{:tag (* Sys)} s ^int pid ^int sig] :results [int64 bool]
   (when [c (aget (.-running s) pid)] (and (!= c nil) (!= (.-on c) (.curTask s)))
@@ -547,6 +836,4 @@ child is taken only once its end is noted (childEnded), so that no SIGCHLD is lo
   (let [c (aget (.-procs s) pid)]
     (when (or (== c nil) (== (.-p c) nil))
       (return 0 false))
-    (when [err (syscall/Kill pid (conv syscall/Signal sig))] (!= err nil)
-      (return (eno err) true))
-    (return 0 true)))
+    (return (.tellChild s c sig) true)))

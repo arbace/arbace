@@ -47,7 +47,10 @@ t=$(mktemp -d "$TMPDIR/core-cures-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 root=$here; . "$here/bin/lib/tools.bash"
 n=0 fail=0
 ok() { n=$((n + 1)); echo "ok   $1"; }
-no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
+no() { n=$((n + 1)); fail=1; echo "FAIL $1"; planted_missing_all; }
+# (fail-open-4-1224) a made-up checkout that misses a file says so under the FAIL it makes
+. "$here/test/gate/planted.bash"
+planted_missing_all() { local d; for d in "$t"/*/bin; do [ ! -d "$d" ] || planted_missing "${d%/bin}" "$t" || :; done; }
 fn() { sed -n "/^$1() {/,/^}/p" "$2"; }  # a shell function's text, to be run alone
 
 # ---- P1: core-kernel-flat
@@ -290,7 +293,7 @@ done
 # scripts read of the crops (their modules, keys and drivers) is a file or a function of a line
 kb=$t/kb; mkdir -p "$kb/bin/lib/repr-js" "$kb/bin/lib/jsi" "$kb/bin/lib/core" "$kb/bin/lib/ci" "$kb/goroot/bin" "$kb/.tmp/tmp" "$kb/arbace/repr/go" "$kb/seed" "$kb/test/gate"
 cp "$here"/bin/lib/core/*-build "$kb/bin/lib/core/"; cp "$here/bin/lib/ci/cirun-build" "$kb/bin/lib/ci/"
-cp "$here"/bin/lib/{tmpdir,root-guard,repr-go-host}.bash "$kb/bin/lib/"
+cp "$here"/bin/lib/{tmpdir,root-guard,repr-go-host,atomic-build}.bash "$kb/bin/lib/"
 echo v > "$kb/VERSION"; echo v > "$kb/goroot/VERSION"; : > "$kb/arbace/repr/go.ae"; : > "$kb/seed/arbace-seed-go.tar.xz.sha256"
 for p in crt ci emu x86i cix86 a64i coreread coreflat corecheck corebound coreunits clib clib/bzip2 libm gomath gomath/cmplx scm coremanaged oi oicapi coreocaml coreworlds \
          corejs corepy hs corehs corejrt corewasm py expat pyexpat pytls; do
@@ -342,8 +345,8 @@ core/bound-build core-bound/boundrun go/arbace/corebound.ae
 EOF
 # and no build writes a key it has not asked again (bound-build --compiled is held by this alone: its sides need the compilers)
 for f in "$here"/bin/lib/core/*-build "$here/bin/lib/ci/cirun-build"; do
-  r=$(awk '/printf .%s\\n. "\$r?k" > "\$[a-z]+\/(rt\.)?key"/ { n++; if (last !~ /build_key_held /) bad = bad " " NR } { last = $0 } END { print n + 0 (bad ? " bare:" bad : "") }' "$f")
-  case $r in 0|*bare*) no "K1: ${f##*/}: keys written: $r (its line before is no build_key_held)" ;; *) ok "K1: ${f##*/}: each key it writes ($r) asked again first" ;; esac
+  r=$(awk '/printf .%s\\n. "\$r?k" > "\$[a-z]+\/(rt\.)?key"/ { n++; if (last !~ /build_key_held |ab_build .*_same /) bad = bad " " NR } { last = $0 } END { print n + 0 (bad ? " bare:" bad : "") }' "$f")
+  case $r in 0|*bare*) no "K1: ${f##*/}: keys written: $r (its line before is no build_key_held, nor an ab_build with a key asked again)" ;; *) ok "K1: ${f##*/}: each key it writes ($r) asked again first" ;; esac
 done
 
 
@@ -356,12 +359,12 @@ done
 # the rule's helper (bin/lib/core/named.bash, judges-named-1223's review, F7), and a made-up checkout for the drivers that are scripts
 [ ! -f "$here/bin/lib/core/named.bash" ] || . "$here/bin/lib/core/named.bash"
 plant() { # DIR SCRIPT...: a made-up checkout DIR: its tool a stub that writes its arguments into DIR/tool.calls and fails, the libraries the
-  # scripts read stubs (the C sysroot, musl's hold, the code stamp, the budget), the root guard and bin/lib/core's named.bash and native-floor the
+  # scripts read stubs (the C sysroot, musl's hold, the code stamp, the budget), the root guard and bin/lib/core's named.bash, native-floor and workdir-lock.bash the
   # checkout's, flat-build a stub that passes, llvmi's modules two (m.a, m.b); SCRIPT... (bin/lib/core's) copied in
   local d=$1 s; shift
   mkdir -p "$d/bin/lib/core" "$d/bin/lib/repr-c" "$d/bin/lib/crops" "$d/test/oracle-records"; echo v > "$d/VERSION"
-  cp "$here/bin/lib/root-guard.bash" "$d/bin/lib/"; local l
-  for l in named.bash native-floor; do [ ! -f "$here/bin/lib/core/$l" ] || cp "$here/bin/lib/core/$l" "$d/bin/lib/core/"; done
+  cp "$here/bin/lib/root-guard.bash" "$here/bin/lib/atomic-build.bash" "$d/bin/lib/"; local l
+  for l in named.bash native-floor workdir-lock.bash; do [ ! -f "$here/bin/lib/core/$l" ] || cp "$here/bin/lib/core/$l" "$d/bin/lib/core/"; done
   : > "$d/bin/lib/tmpdir.bash"; : > "$d/bin/lib/budget-run.bash"
   echo 'arbace_tool() { echo "$*" >> "$root/tool.calls"; return 1; }' > "$d/bin/lib/tools.bash"
   echo 'c_sysroot() { :; }; c_target_host() { :; }' > "$d/bin/lib/repr-c/sysroot.bash"; echo 'ci_musl_hold() { :; }' > "$d/bin/lib/crops/musl-hold.bash"
@@ -453,6 +456,7 @@ rw --step 2 a.wast b.wast && no "N3: the round trip --only a.wast b.wast --step 
 mr=$t/mr; mkdir -p "$mr/bin/lib/core" "$mr/.tmp/core-flat" "$mr/data"; echo v > "$mr/VERSION"
 cp "$here/bin/lib/core/mach-real" "$mr/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$mr/bin/lib/"
 [ ! -f "$here/bin/lib/core/native-floor" ] || cp "$here/bin/lib/core/native-floor" "$mr/bin/lib/core/" # (mach-real reads it as it starts, native-floor-1223)
+[ ! -f "$here/bin/lib/core/workdir-lock.bash" ] || cp "$here/bin/lib/core/workdir-lock.bash" "$mr/bin/lib/core/" # (mach-real holds its work directory first, workdir-lock-1224)
 printf '#!/bin/bash\necho hello "$@"\n' > "$mr/prog"; printf '#!/bin/bash\nshift; echo hello "$@"\n' > "$mr/.tmp/core-flat/flatrun"
 chmod +x "$mr/prog" "$mr/.tmp/core-flat/flatrun"
 printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$(sha256sum < "$mr/prog" | cut -d' ' -f1)" > "$mr/unit.core"

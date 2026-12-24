@@ -4,7 +4,8 @@
 #         each one program (arbace.kernel.wasmflat.run units) run by CR3's evaluator (tools/flatrun), with --native also through the
 #         own back end; every command judged against wai's record test/wasm/eval-results.edn
 #         (doc/core/SPEC.md §22.19, CR11-W48: a script whose program refused a module as a managed unit's, for gc, also runs whole
-#         on the managed side, the core's evaluator over wai's machine, and the judge takes those rows from that run)
+#         on the managed side, the core's evaluator over wai's machine, and the judge takes those rows from that run); with --native, a
+#         checkout script with a ;;regs line also held to its premise and its controls (wasm-flat-controls' wasm_regs_controls)
 #   bin/core-kernel wasm-flat --census [--only LIST]
 #         every module of the scripts (default the whole testsuite) lowered, nothing run: lowered, or refused by its class
 #   bin/core-kernel wasm-flat --controls
@@ -16,6 +17,7 @@
 #         test/core/kernel/wasm-flat-gc{,-link}.wast, managed units (doc/core/SPEC.md §22.19): each row's verdict or refusal
 #         wasm-flat-gc.rows', and the harness's mutants no-gc-link and gc-link-gc-only each caught
 . "$root/bin/lib/core/wasm-run"
+. "$root/bin/lib/core/regs-premise"   # a script's ;;regs mode and its premise (unwind-loops-1224)
 
 flat_plans() { # ONLY OUT-DIR
   local only=$1 w=$2
@@ -24,8 +26,17 @@ flat_plans() { # ONLY OUT-DIR
     grep -Ev '^(test|\.tmp)/' "$only" > "$w/only.txt" || true
     if grep -qv '^#\|^$' "$w/only.txt"; then wasm_scripts "$w/only.txt" 1 "$w/ts.list" || return 1; else : > "$w/ts.list"; fi
     cat "$w/ts.list" "$w/own.list" > "$w/scripts.list"
-  else wasm_scripts "$only" 1 "$w/scripts.list" || return 1; fi
+  else rm -f "$w/own.list"; wasm_scripts "$only" 1 "$w/scripts.list" || return 1; fi
   arbace_tool -m arbace.wasm.check plan "$w/scripts.list" "$w" 2> "$w/plan.err" > "$w/plan.log" || { cat "$w/plan.err" >&2; return 1; }
+  # a script of the checkout's with a ;;regs line (bin/lib/core/regs-premise, unwind-loops-1224): its program emitted with that mode,
+  # the plan's fourth column
+  [ -s "$w/own.list" ] || return 0
+  local nm plan mods src m
+  while IFS=$'\t' read -r nm plan mods; do
+    src=$(awk -F'\t' -v n="$nm" '$1 == n { print $2; exit }' "$w/own.list") m=
+    [ -z "$src" ] || m=$(regs_mode "$src")
+    if [ -n "$m" ]; then printf '%s\t%s\t%s\t%s\n' "$nm" "$plan" "$mods" "$m"; else printf '%s\t%s\t%s\n' "$nm" "$plan" "$mods"; fi
+  done < "$w/plans.list" > "$w/plans.list.regs" && mv "$w/plans.list.regs" "$w/plans.list"
 }
 . "$root/bin/lib/code-stamp.bash" # what the images' emitter's key names (BACKEND-PILOT.md §35.2)
 flat_tool() { ARBACE_CODE_STAMP=${ARBACE_CODE_STAMP:-$(arbace_code_stamp "$root")} arbace_tool -m arbace.kernel.wasmflat.run "$@" 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2); }
@@ -70,22 +81,24 @@ flat_managed() {
 }
 
 run_wasm_flat() {
-  local w=$work/wasm-flat only='' native='' census='' controls='' failed='' gc='' mutant='' isa=- record=$root/test/wasm/eval-results.edn rc=0 fl= fv=
+  local w=$work/wasm-flat only='' native='' census='' controls='' failed='' gc='' mutant='' isa=- record=$root/test/wasm/eval-results.edn rc=0 fl= fv= floorcut=
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
       --native) native=1; shift ;; --census) census=1; shift ;; --controls) controls=1; shift ;; --failed) failed=1; shift ;; --gc) gc=1; shift ;;
-      --mutant) mutant=$2; shift 2 ;;
-      *) echo "core-kernel wasm-flat: [--only LIST] [--native] [--mutant M] | --census [--only LIST] | --controls | --failed | --gc" >&2; return 2 ;;
+      --mutant) mutant=$2; shift 2 ;; --floor-cut) floorcut=1; shift ;;
+      *) echo "core-kernel wasm-flat: [--only LIST] [--native] [--mutant M] | --census [--only LIST] | --controls | --floor-cut | --failed | --gc" >&2; return 2 ;;
     esac
   done
   export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-4GiB}
+  . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" wasm-flat || return 1   # one run at a time in $work/wasm-flat (workdir-lock-1224, a073's F2)
   rm -rf "${w:?}"; mkdir -p "$w"; cd "$root" || return 1
   if [ -n "$census" ]; then flat_plans "$only" "$w" && flat_tool census "$w/plans.list" "$w/census.tsv"; return; fi
   . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
   . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   if [ -n "$controls" ]; then . "$root/bin/lib/core/wasm-flat-controls"; run_wasm_flat_controls "$w"; return; fi
+  if [ -n "$floorcut" ]; then . "$root/bin/lib/core/wasm-flat-controls"; . "$root/bin/lib/core/native-floor" && wasm_floor_cut "$w/floor-cut" "$(case $(uname -m) in x86_64) echo amd64 ;; *) echo arm64 ;; esac)"; return; fi
   if [ -n "$failed" ]; then . "$root/bin/lib/core/wasm-flat-controls"; run_wasm_flat_failed "$w"; return; fi
   if [ -n "$gc" ]; then . "$root/bin/lib/core/wasm-flat-controls"; run_wasm_flat_gc "$w/gc"; return; fi
   [ -n "$native" ] && case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
@@ -101,10 +114,13 @@ run_wasm_flat() {
     # evaluator, summed, by kind, its kinds held to the record's ["random wasm" :ISA "KIND, ..."] (a list's scripts, the sample's
     # or wasm-diff's drawn ones, judged as one family); a function the loader refused is a kind no record allows
     . "$root/bin/lib/core/native-floor" || return 1
-    if fl=$(nf_count "$w"/native/*.report) && fv=$(nf_allow wasm "$fl"); then echo "   native: $fl: $fv"
+    rm -f "$w/native-floor.observed"  # the family's kinds line as this run would renew it (bin/core-kernel native-floor renew --rise)
+    if fl=$(nf_count "$w"/native/*.report) && fv=$(nf_allow wasm "$fl" "$w/native-floor.observed"); then echo "   native: $fl: $fv"
     else echo "   FAIL native: $fl: ${fv:-no floor}"; rc=1; fi
     cat "$w"/native/*.census | awk -F'\t' '{ s += $5 } END { printf "   native: %d steps of the evaluator\n", s }'
     paste "$w/eval/time.tsv" "$w/native/time.tsv" | awk -F'\t' '{ printf "   time %s: evaluated %s s, native %s s\n", $1, $3, $6 }'
+    # a script of the checkout's with a ;;regs line: its premise and its controls (wasm-flat-controls' wasm_regs_controls)
+    if [ -s "$w/own.list" ]; then . "$root/bin/lib/core/wasm-flat-controls" && wasm_regs_controls "$w" "$isa" || rc=1; fi
   fi
   return $rc
 }

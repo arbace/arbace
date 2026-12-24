@@ -7,7 +7,6 @@
 ;; SjRun over the function's body as a closure. A compiled program's data (its statics, natives and
 ;; aliases) is node program text the Loader reads; AotMain runs it as tools/cirun runs a node program.
 (in-ns 'go.arbace.ci) (go/file "aot.go" :doc "ci: the compiled programs' side (doc/C23-SURVEY.md §7, \"As built: C6 (write-ahead)\"): what the Go\nthat cf2g (arbace.c.cf2g) translates a node program into calls. A compiled function is a Func's\nNative: Enter makes its frame in the C stack as Call does for an interpreted one (its memory\nparameters, its varargs area, the thread's innermost frame), its slots are Go locals, Leave pops\nit. The operators whose machine behaviour needs more than one Go operator (division's SIGFPE,\ncvttsd2si, bit-fields, va_arg, alloca, wide division) are functions here; setjmp's re-entry is\nSjRun over the function's body as a closure. A compiled program's data (its statics, natives and\naliases) is node program text the Loader reads; AotMain runs it as tools/cirun runs a node program.\n" :imports [
-    [bufio "bufio"]
     [fmt "fmt"]
     [os "os"]
     [filepath "path/filepath"]
@@ -323,18 +322,17 @@
     t))
 
 (go/func AotMain "AotMain runs a compiled program as tools/cirun runs a node program: setup loads its data and\nsets its compiled functions, then the program runs with argv (argv[0] \"a.out\", then args) on the\nstandard streams (--env first: the runner's environment as the program's); the process exits with its status, a fault reported as \"ciaot: fault: ...\".\n" [^{:tag (slice string)} args ^{:tag (func [(* Prog) (* Loader)])} setup]
-  (let [out (bufio/NewWriterSize os/Stdout (<< 1 16))
-        m (crt/NewMem)
-        sys (crt/NewSys m os/Stdin out os/Stderr)
+  (let [m (crt/NewMem) ; no buffer between, as tools/cirun: what the program wrote is written
+        sys (crt/NewSys m os/Stdin os/Stdout os/Stderr)
         p (NewProg sys)
         l (NewLoader p)]
-    ;; a panic of ci's own (not the program's exit, fault or longjmp, which Run takes): the output flushed, the
+    ;; a panic of ci's own (not the program's exit, fault or longjmp, which Run takes): the
     ;; refusal line "ciaot: internal: ..." and status 70, which the judge tells from a program's own status
     (defer ((fn []
           (when [r (recover)] (!= r nil)
-            (.Flush out)
             (fmt/Fprintf os/Stderr "ciaot: internal: %v\n%s" r (debug/Stack))
             (os/Exit 70)))))
+    (.Inherit sys)
     (setup p l)
     ;; CIAOT_CPUPROFILE=FILE: the run's CPU profile (runtime/pprof), for cf2g's code
     (when [f (os/Getenv "CIAOT_CPUPROFILE")] (!= f "")
@@ -344,12 +342,13 @@
       (fmt/Fprintln os/Stderr "ciaot: internal: no entry")
       (os/Exit 70))
     ;; --env first: the program's environment is the runner's (RES29 (a)), else empty
+    (.StartWith sys)
     (let [sigs false]
       (while (and (> (len args) 0) (or (== (aget args 0) "--env") (== (aget args 0) "--signals") (== (aget args 0) "--quiet-faults")))
         (switch (aget args 0)
           (case ["--env"] (set! (.-Env p) (os/Environ)))
           (case ["--signals"] (set! sigs true))
-          (default (set! quietFaults true)))
+          (case ["--quiet-faults"] (set! quietFaults true)))
         (set! args (subslice args 1)))
       (set! dieBySignal sigs))
     ;; the program run again as a child process (crt's spawn.go): the shard's executable, its package and flags
@@ -364,7 +363,6 @@
       (set! (.-StdFiles sys) (lit (array 3 (* os/File)) os/Stdin os/Stdout os/Stderr)))
     (let [argv (append (lit (slice string) "a.out") (spread args))
           (values status fault) (.RunMain p (.-Start l) (.-Entry l) argv)]
-      (.Flush out)
       (pprof/StopCPUProfile)
       (when (and (!= fault nil) (not quietFaults))
         (fmt/Fprintln os/Stderr "ciaot: fault:" fault))

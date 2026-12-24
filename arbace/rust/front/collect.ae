@@ -229,7 +229,7 @@
                :else [:re-bound n]))
     ;; (queue 600e, slice 42e: an unsafe or non-Rust-ABI fn pointer's `{:safety :unsafe :abi "C"}` after its signature, core_check's)
     fnptr [:fnptr (cond-> {:inputs (mapv sty->ty (nth s 1)) :output (sty->ty (nth s 2))}
-                    (map? (nth s 3 nil)) (merge (select-keys (nth s 3) [:safety :abi])))]
+                    (map? (nth s 3 nil)) (merge (select-keys (nth s 3) [:safety :abi :c-variadic])))]
     dyn (let [[_ pr projs autos r] s]
           [:dyn {:principal (when (seq? pr) [(nth pr 1) (mapv sty->ty (nth pr 2))])
                  :projections (vec (for [p projs] [(nth p 1) (mapv sty->ty (nth p 2)) (sty->ty (nth p 3))]))
@@ -777,7 +777,9 @@
         ;; a function body's items, then its module's names
         (when-not (or (:module d) (= :crate (first (:data d)))) (when-let [m (module-parent module)] (lookup-name nm m false)))
         (when use-prelude
-          (when-let [p (std-child (str *root-crate* "::prelude::rust_" (if (= 2015 *edition*) 2015 *edition*)) nm :type)] [:ext p])))))))
+          ;; (rust-takes-1224: its functions too, the root's glob of it names both: `println!("{}", size_of::<u32>())` in a module)
+          (let [m (str *root-crate* "::prelude::rust_" (if (= 2015 *edition*) 2015 *edition*))]
+            (when-let [p (or (std-child m nm :type) (std-child m nm nil))] [:ext p]))))))))
 
 (defn- std-path-def
   "A written std path (a derive's `$crate::fmt::Debug`): its definition through std's modules' children"
@@ -834,6 +836,11 @@
         (when (and o (not (:module o)) (not= :crate (first (:data o))))
           (or (some #(when (and (= (:id o) (:parent %)) (#{[:type nm] [:value nm]} (:data %)) (not (#{"Closure" "InlineConst"} (:kind %)))) (:id %)) @*defs*)
               (recur (def-of (:parent o)))))))))
+
+(defn- prefix-res
+  "The resolutions of the first segment of PATH, whose place is PSP; an expansion's path has its own, resolve's (note-traits!'s base)"
+  [path psp]
+  (let [b (when (:expn path) (:res (:base (:scope path))))] (if b [b] (get *res* psp))))
 
 (defn res-def
   "A path's resolution as [:local ID KIND] [:ext PATH KIND] [:prim N] [:param P] [:self-alias] [:self-param] or nil"
@@ -892,7 +899,7 @@
                                                        (if (= :local (first r)) [:local (second r) (:kind (def-of (second r)))] [:ext (second r) (ext-kind (second r))]))
                       (get prim-tys nm) [:prim nm]
                       :else [:unresolved nm]))
-              (and (> (count segs) 1) (not (:lang path)) (nil? (get *res* (let [sp (:span path)] (when (vector? sp) [(nth sp 0) (nth sp 1) (nth sp 0) (+ (long (nth sp 1)) (count (:ident (first segs))))])))))
+              (and (> (count segs) 1) (not (:lang path)) (nil? (prefix-res path (let [sp (:span path)] (when (vector? sp) [(nth sp 0) (nth sp 1) (nth sp 0) (+ (long (nth sp 1)) (count (:ident (first segs))))])))))
               ;; RIND5: a name of the body's block items (a macro 2.0 expansion's `struct Impl` in main's block) before the module's
               (when-let [r (or (when (and *body* (not (#{"self" "super" "crate" "$crate" "std" "core" "alloc"} (first names))))
                                  (resolve-written names *body*))
@@ -1064,21 +1071,46 @@
 
 (declare inherent-const-defs eval-int*)
 
+(defn- enum-discrs*
+  "The crate's enum E's [VARIANT DISCRIMINANT]s in order, TY its discriminant type's name where the place gives it; each the value of its
+  own expression, else the one before it and 1; nil from the first expression with no value here on"
+  [e ty]
+  (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of e) *module* (module-of e) *body* nil *int-ty* ty *int-place* false]
+    (loop [ds (filter #(and (= e (:parent %)) (= "Variant" (:kind %))) @*defs*) prev -1N acc []]
+      (if-let [d (first ds)]
+        (let [n (when prev (if-let [q (:disr (:node d))] (eval-int* q) (inc prev)))]
+          (recur (rest ds) (some-> n bigint) (conj acc [(:id d) n])))
+        acc))))
+
+(defn enum-discrs "The discriminants of the crate's enum E, of the integer type named TY, nil for one with no value here" [e ty]
+  (mapv (fn [[_ n]] (when n (if (<= Long/MIN_VALUE n Long/MAX_VALUE) (long n) n))) (enum-discrs* e ty)))
+
+(declare base-type-def)
+(defn- type-variant
+  "rust-refuse-2-1223: res-def's of the unit variant a path names by an alias of its enum or by `Self` (`Al::Count`), or nil"
+  [path]
+  (when (next (:segs path))
+    (let [[k id kd] (base-type-def path) nm (:ident (peek (vec (:segs path))))
+          t (cond (= :self-alias k) *self-ty* (and (= :local k) (= "TyAlias" kd)) (try (type-of id) (catch Throwable _ nil)))]
+      (when (and (vector? t) (= :adt (first t)) (number? (second t)))
+        (when-let [v (some #(when (and (= (second t) (:parent %)) (= "Variant" (:kind %)) (= nm (second (:data %)))) %) @*defs*)]
+          (when (= :unit (:kind (:data (:node v)))) [:local (:id v) "Ctor(Variant, Const)"]))))))
+
 (defn- variant-discr
   "rust-traits-2-1223: the discriminant of the crate's unit variant the path X names (`[u8; Kind::Count as usize]`): its own expression's value,
   else the one before it and 1; nil for anything else, and for an expression with no value here"
   [x]
   (case (:kind x)
     (:paren :group) (variant-discr (:expr x))
-    :path (let [r (when (> (count (:segs (:path x))) 0) (try (res-def (:path x)) (catch Throwable _ nil)))]
-            (when (and (= :local (first r)) (= "Ctor(Variant, Const)" (str (nth r 2 nil))) (< (long *const-depth*) 16))
+    :path (let [r (when (> (count (:segs (:path x))) 0) (try (res-def (:path x)) (catch Throwable _ nil)))
+                r (if (= :local (first r)) r (or (type-variant (:path x)) r))]
+            (when (and (= :local (first r)) (< (long *const-depth*) 16)
+                       ;; (rust-refuse-2-1223: or the variant itself, by its name where resolution's record has no such place: within an impl's constant)
+                       (or (= "Ctor(Variant, Const)" (str (nth r 2 nil)))
+                           (and (= "Variant" (str (nth r 2 nil))) (some #(and (= (second r) (:parent %)) (= "Ctor(Variant, Const)" (str (:kind %)))) @*defs*))))
               ;; (the resolution's definition is the variant, or its constructor within it)
               (let [d (def-of (second r)) v (if (= "Variant" (:kind d)) (:id d) (:parent d)) e (:parent (def-of v))]
-                (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of e) *module* (module-of e) *body* nil *int-ty* nil *int-place* false]
-                  (loop [ds (filter #(and (= e (:parent %)) (= "Variant" (:kind %))) @*defs*) prev -1N]
-                    (when-let [d (first ds)]
-                      (when-some [n (if-let [q (:disr (:node d))] (eval-int* q) (inc prev))]
-                        (if (= v (:id d)) n (recur (rest ds) (bigint n))))))))))
+                (some (fn [[id n]] (when (= v id) n)) (enum-discrs* e nil)))))
     nil))
 
 (defn- base-type-def
@@ -1089,6 +1121,55 @@
     (or (when res (let [r (try (res-def (assoc p1 :res [res])) (catch Throwable _ nil))] (when-not (= :unresolved (first r)) r)))
         (try (res-def (assoc p1 :res nil)) (catch Throwable _ nil)))))
 
+(def ^:private int-methods
+  "The const methods of core's integers that int-method evaluates: how many arguments, and the type of the value: :self the receiver's,
+  :unsigned that of its width, else its name"
+  (into {} (concat (for [m ["pow" "wrapping_add" "wrapping_sub" "wrapping_mul" "wrapping_pow" "wrapping_shl" "wrapping_shr" "saturating_add"
+                            "saturating_sub" "saturating_mul" "saturating_pow" "rotate_left" "rotate_right" "div_euclid" "rem_euclid" "div_ceil"
+                            "next_multiple_of"]] [m [1 :self]])
+                   (for [m ["abs" "wrapping_abs" "wrapping_neg" "signum" "isqrt" "swap_bytes" "reverse_bits" "next_power_of_two"]] [m [0 :self]])
+                   (for [m ["count_ones" "count_zeros" "leading_zeros" "trailing_zeros" "leading_ones" "trailing_ones"]] [m [0 "u32"]])
+                   [["abs_diff" [1 :unsigned]] ["unsigned_abs" [0 :unsigned]]])))
+
+(def ^:private shift-methods "Those of int-methods whose argument is a u32" #{"pow" "wrapping_pow" "saturating_pow" "wrapping_shl" "wrapping_shr" "rotate_left" "rotate_right"})
+
+(defn- int-method
+  "core's const method M of int-methods at the integer V of the type named T, its argument A (nil for none): the value; nil where it
+  panics (an overflow, a division by zero) and for a method the type has not"
+  [t m v a]
+  (let [signed (str/starts-with? t "i") n (if (str/ends-with? t "size") 64 (parse-long (subs t 1)))
+        big (fn [x] (biginteger x)) p2 (fn [k] (bigint (.shiftLeft java.math.BigInteger/ONE (int k))))
+        lo (if signed (- (p2 (dec n))) 0N) hi (dec (p2 (if signed (dec n) n)))
+        fits (fn [x] (when (and x (<= lo x hi)) (bigint x))) wrap (fn [x] (bigint (int-wrap t x))) sat (fn [x] (bigint (max lo (min hi x))))
+        ;; (a power's exact value while it is small: past the type's width it is out of range for every base but 0, 1 and -1)
+        pw (fn [] (if (#{0 1 -1} (long (if (< -2 v 2) v 2))) (bigint (cond (= a 0) 1 (= v -1) (if (even? a) 1 -1) :else v))
+                      (when (<= a 128) (bigint (.pow ^java.math.BigInteger (big v) (int a))))))
+        bits (mod (bigint v) (p2 n)) ones (fn [x] (.bitCount ^java.math.BigInteger (big x))) lead (fn [x] (- n (.bitLength ^java.math.BigInteger (big x))))
+        trail (fn [x] (if (zero? x) n (.getLowestSetBit ^java.math.BigInteger (big x)))) compl (- (dec (p2 n)) bits)
+        rot (fn [k] (let [k (mod k n)] (wrap (+ (mod (* bits (p2 k)) (p2 n)) (quot bits (p2 (- n k)))))))
+        ;; (Euclid's: the remainder is never negative)
+        rem-e (fn [] (when-not (zero? a) (mod (bigint v) (let [a (bigint a)] (if (neg? a) (- a) a)))))]
+    (case m
+      "pow" (fits (pw)) "wrapping_add" (wrap (+ (bigint v) a)) "wrapping_sub" (wrap (- (bigint v) a)) "wrapping_mul" (wrap (* (bigint v) a))
+      "wrapping_pow" (loop [r 1N b bits e (bigint a)] (if (zero? e) (wrap r) (recur (if (odd? e) (mod (* r b) (p2 n)) r) (mod (* b b) (p2 n)) (quot e 2))))
+      "wrapping_shl" (wrap (* bits (p2 (mod a n)))) "wrapping_shr" (bigint (.shiftRight ^java.math.BigInteger (big v) (int (mod a n))))
+      "saturating_add" (sat (+ (bigint v) a)) "saturating_sub" (sat (- (bigint v) a)) "saturating_mul" (sat (* (bigint v) a))
+      "saturating_pow" (sat (or (pw) (if (and (neg? v) (odd? a)) lo hi)))
+      "rotate_left" (rot a) "rotate_right" (rot (- n (mod a n)))
+      "div_euclid" (when-let [r (rem-e)] (fits (quot (- (bigint v) r) a))) "rem_euclid" (when (and (rem-e) (fits (quot (bigint v) a))) (rem-e))
+      "div_ceil" (when-not (or signed (zero? a)) (quot (+ (bigint v) a -1) a))
+      "next_multiple_of" (when-not (or signed (zero? a)) (fits (* a (quot (+ (bigint v) a -1) a))))
+      "abs" (when signed (fits (if (neg? v) (- (bigint v)) v))) "wrapping_abs" (when signed (wrap (if (neg? v) (- (bigint v)) v))) "wrapping_neg" (wrap (- (bigint v)))
+      "signum" (when signed (bigint (compare v 0))) "isqrt" (when-not (neg? v) (bigint (.sqrt ^java.math.BigInteger (big v))))
+      "swap_bytes" (wrap (reduce (fn [r k] (+ (* 256 r) (mod (quot bits (p2 (* 8 k))) 256))) 0N (range (quot n 8))))
+      "reverse_bits" (wrap (reduce (fn [r k] (+ (* 2 r) (mod (quot bits (p2 k)) 2))) 0N (range n)))
+      "next_power_of_two" (when-not signed (fits (if (<= v 1) 1 (p2 (.bitLength ^java.math.BigInteger (big (dec v)))))))
+      "count_ones" (bigint (ones bits)) "count_zeros" (bigint (ones compl)) "leading_zeros" (bigint (lead bits)) "trailing_zeros" (bigint (trail bits))
+      "leading_ones" (bigint (lead compl)) "trailing_ones" (bigint (trail compl))
+      "abs_diff" (let [d (- (bigint v) a)] (if (neg? d) (- d) d)) "unsigned_abs" (when signed (if (neg? v) (- (bigint v)) (bigint v)))
+      nil)))
+
+(declare own-const-fn)
 (defn- int-ty-of
   "The integer type's name of the expression X of eval-int*'s by its own text and the constants it names; :lit when it is made of
   unsuffixed literals alone (its place types it); nil when it is not known."
@@ -1104,8 +1185,12 @@
       :if (both (some-> (:then x) int-ty-of) (some-> (:else x) int-ty-of))
       :cast (prim-int-name (:ty x))
       :binary (if (#{"<<" ">>"} (:op x)) (int-ty-of (:lhs x)) (both (int-ty-of (:lhs x)) (int-ty-of (:rhs x))))
-      :call "usize"
-      :method (case (str (:ident (:seg x))) ("ilog" "ilog2" "ilog10") "u32" "len" "usize" nil)
+      :call (or (when-let [d (own-const-fn (:func x))] (when (:output (:node d)) (prim-int-name (:output (:node d))))) "usize")
+      :method (let [m (str (:ident (:seg x)))]
+                (case m ("ilog" "ilog2" "ilog10") "u32" "len" "usize"
+                  (when-let [[_ r] (int-methods m)]
+                    (let [rt (int-ty-of (:receiver x))]
+                      (cond (string? r) r (not (string? rt)) nil (= :self r) rt :else (str "u" (subs rt 1)))))))
       :path (let [segs (:segs (:path x))]
               (or (when (and (= 2 (count segs)) (= "BITS" (str (:ident (second segs)))) (re-matches #"[iu](?:8|16|32|64|128|size)" (str (:ident (first segs))))) "u32")
                   (when (and (= 2 (count segs)) (#{"MAX" "MIN"} (str (:ident (second segs)))))
@@ -1181,6 +1266,148 @@
                  (for [d @*defs* :when (and (= [:value nm] (:data d)) (str/starts-with? (str (:kind d)) "AssocConst") (= "Trait" (:kind (def-of (:parent d)))))] (:parent d)))]
     (when (= 1 (count vs)) (first vs))))
 
+(defn- char-lit-int
+  "The value of a byte's or a character's literal by its text S, its escape read (rust-silent-1224: `[u8; b'7' as usize]` was of 7), or nil"
+  [^String s]
+  (let [e (get {"\\n" 10 "\\r" 13 "\\t" 9 "\\0" 0 "\\\\" 92 "\\'" 39 "\\\"" 34} s) [_ x u] (re-matches #"\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]+)\})" s)]
+    (cond e (bigint e)
+          (or x u) (bigint (Long/parseLong (str/replace (or x u) "_" "") 16))
+          (and (pos? (count s)) (= 1 (.codePointCount s 0 (count s)))) (bigint (.codePointAt s 0)))))
+
+;; rust-silent-2-1224: the crate's own const fn called in a length or a const argument, run: integers and booleans, `let`, assignment,
+;; `if`, `loop`, `while` and calls of others such. A value is [V T], T its integer type's name, "bool", or :lit for literals nothing has
+;; typed yet: what is computed of those alone must fit every integer type (0 to 127), since the type a later use gives it decides its
+;; overflow. Anything else, an overflow, a division by zero and a run too long have no value here, and the caller refuses the length by name.
+(def ^:dynamic ^:private *ct-fuel* nil)
+(defn- ct-no [] (throw (ex-info "no value" {:ct :no})))
+(defn- ct-as "The value [V T] in a place of type W" [[v t] w]
+  (cond (nil? w) [v t] (= t w) [v t]
+        (and (= :lit t) (not= "bool" w) (= (int-wrap w v) v)) [v w]
+        :else (ct-no)))
+(defn- ct-fit [v t]
+  (if (if (= :lit t) (<= 0 v 127) (= (int-wrap t v) v)) [v t] (ct-no)))
+(defn- ct-type "The type's name the node T writes, else no value" [t]
+  (or (prim-int-name t)
+      (when (and (= :path (:kind t)) (= 1 (count (:segs (:path t)))) (= "bool" (str (:ident (first (:segs (:path t))))))) "bool")
+      (ct-no)))
+(defn- ct-key "The place of the plain binding P's name, a local path's resolution (typeck's binding-key)" [p]
+  (let [[l1 c1 l2 c2 :as sp] (:span p) n (count (str (:name p)))]
+    (if (and (= :binding (:kind p)) (not (:by-ref p)) (not (:sub p)) (sequential? sp) (= 4 (count sp)) (= l1 l2) (= (- c2 c1) (+ n (if (:mutbl p) 4 0))))
+      [l2 (- c2 n) l2 c2]
+      (ct-no))))
+(defn- ct-op [op [a t] [b u]]
+  (cond
+    (#{"<<" ">>"} op)
+    (let [n (cond (= :lit t) (ct-no) (str/ends-with? t "size") 64 :else (parse-long (subs t 1)))]
+      (when-not (and (not= "bool" t) (not= "bool" u) (<= 0 b) (< b n)) (ct-no))
+      [(if (= "<<" op) (int-wrap t (bigint (.shiftLeft (biginteger a) (int b)))) (bigint (.shiftRight (biginteger a) (int b)))) t])
+    :else
+    (let [w (cond (= t u) t (= :lit t) u (= :lit u) t :else (ct-no)) [a] (ct-as [a t] w) [b] (ct-as [b u] w) bool? (= "bool" w)]
+      (case op
+        "==" [(= a b) "bool"] "!=" [(not= a b) "bool"]
+        "&" (if bool? [(and a b) w] [(bigint (.and (biginteger a) (biginteger b))) w])
+        "|" (if bool? [(or a b) w] [(bigint (.or (biginteger a) (biginteger b))) w])
+        "^" (if bool? [(not= a b) w] [(bigint (.xor (biginteger a) (biginteger b))) w])
+        (if bool?
+          (ct-no)
+          (case op
+            "<" [(< a b) "bool"] "<=" [(<= a b) "bool"] ">" [(> a b) "bool"] ">=" [(>= a b) "bool"]
+            "+" (ct-fit (+ a b) w) "-" (ct-fit (- a b) w) "*" (ct-fit (* a b) w)
+            ("/" "%") (do (when (zero? b) (ct-no)) (ct-fit (quot a b) w) (if (= "/" op) [(quot a b) w] [(rem a b) w]))
+            (ct-no)))))))
+
+(defn- ct-eval
+  "The value of the expression X of a const fn's body, W the type its place gives it or nil, ENV an atom {PLACE [V T]} of its locals by the
+  place each is bound at; [nil :unit] for `()`; a `break`, a `continue` and a `return` are thrown"
+  [x w env]
+  (when (neg? (long (swap! *ct-fuel* dec))) (ct-no))
+  (let [local (fn [x] (when (= :path (:kind x)) (let [r (first (:res (:path x)))] (when (and (seq? r) (= 'local (first r)) (contains? @env (second r))) (second r)))))
+        ev (fn [x w] (ct-eval x w env))
+        truth (fn [x] (first (ct-as (ev x "bool") "bool")))
+        ;; (a block's locals end with it; one bound where another still lives is a macro's at one place: no value)
+        block (fn [b w]
+                (let [own (atom [])]
+                  (try
+                    (doseq [st (:stmts b)]
+                      (case (:kind st)
+                        :let (let [k (ct-key (:pat st)) t (when (:ty st) (ct-type (:ty st))) v (if (:init st) (ev (:init st) t) [nil :unset])]
+                               (when (or (:els st) (= :unit (second v)) (contains? @env k)) (ct-no))
+                               (swap! own conj k)
+                               (swap! env assoc k (if (and t (= :unset (second v))) (ct-no) v)))
+                        (:semi :expr) (ev (:expr st) nil)
+                        (ct-no)))
+                    (if (:expr b) (ev (:expr b) w) [nil :unit])
+                    (finally (swap! env #(apply dissoc % @own))))))
+        ;; both sides of an operator, a local of literals taking the other side's type from here on
+        both (fn [a b]
+               (let [va (ev a nil) vb (ev b nil)
+                     typed (fn [x v [_ u]] (if (and (= :lit (second v)) (string? u)) (let [v (ct-as v u)] (when-let [l (local x)] (swap! env assoc l v)) v) v))]
+                 [(typed a va vb) (typed b vb va)]))
+        put (fn [l v] (let [[_ t] (get @env l)] (swap! env assoc l (if (string? t) (ct-as v t) v)) [nil :unit]))]
+    (ct-as
+     (case (:kind x)
+       (:paren :group :drop-temps) (ev (:expr x) w)
+       :lit (let [k (str (:lit-kind (:lit x))) sx (some-> (:suffix (:lit x)) str not-empty)]
+              (if (= "Bool" k)
+                [(= "true" (str (or (:symbol (:lit x)) (:text (:lit x))))) "bool"]
+                (let [v (or (when (#{"Integer" "Byte"} k) (eval-int* x)) (ct-no)) t (if (= "Byte" k) "u8" (or sx (when (string? (int-ty-of x)) (int-ty-of x))))]
+                  (if t (ct-as [v :lit] t) [v :lit]))))
+       :path (if-let [l (local x)]
+               (let [v (get @env l)] (when (= :unset (second v)) (ct-no)) (when (and (= :lit (second v)) (string? w)) (swap! env assoc l (ct-as v w))) (get @env l))
+               (let [t (int-ty-of x) v (when (string? t) (binding [*int-ty* t *int-place* false] (eval-int* x)))] (if v (ct-as [v :lit] t) (ct-no))))
+       :cast (let [t (or (prim-int-name (:ty x)) (ct-no)) [v u] (ev (:expr x) nil)]
+               (cond (= "bool" u) [(if v 1N 0N) t] (= :unit u) (ct-no) :else [(int-wrap t v) t]))
+       :unary (let [[v t] (ev (:expr x) w)]
+                (case (:op x)
+                  "!" (cond (= "bool" t) [(not v) t] (= :lit t) (ct-no) :else [(int-wrap t (- (inc v))) t])
+                  "-" (if (and (string? t) (str/starts-with? t "i")) (ct-fit (- v) t) (ct-no))
+                  (ct-no)))
+       :binary (let [op (:op x)]
+                 (case op
+                   "&&" [(and (truth (:lhs x)) (truth (:rhs x))) "bool"]
+                   "||" [(or (truth (:lhs x)) (truth (:rhs x))) "bool"]
+                   ("<<" ">>") (ct-op op (ev (:lhs x) w) (ev (:rhs x) nil))
+                   (let [[a b] (both (:lhs x) (:rhs x))] (ct-op op a b))))
+       :assign (if-let [l (local (:lhs x))] (put l (ev (:rhs x) (let [t (second (get @env l))] (when (string? t) t)))) (ct-no))
+       :assign-op (if-let [l (local (:lhs x))]
+                    (let [op (str/replace (str (:op x)) "=" "") r (if (#{"<<" ">>"} op) [(ev (:lhs x) nil) (ev (:rhs x) nil)] (both (:lhs x) (:rhs x)))]
+                      (put l (ct-op op (first r) (second r))))
+                    (ct-no))
+       :if (if (truth (:cond x)) (ev (:then x) w) (if (:else x) (ev (:else x) w) [nil :unit]))
+       :block (if (:label x) (ct-no) (block (:block x) w))
+       :loop (loop []
+               (let [r (try (block (:block x) nil) ::next
+                            (catch arbace.lang.ExceptionInfo e
+                              (let [{:keys [ct label v]} (ex-data e)]
+                                (cond (or (not (#{:break :continue} ct)) (and label (not= label (:label x)))) (throw e)
+                                      (= :break ct) v :else ::next))))]
+                 (if (= ::next r) (recur) r)))
+       :break (throw (ex-info "break" {:ct :break :label (:label x) :v (if (:expr x) (ev (:expr x) nil) [nil :unit])}))
+       :continue (throw (ex-info "continue" {:ct :continue :label (:label x)}))
+       :ret (throw (ex-info "return" {:ct :ret :v (if (:expr x) (ev (:expr x) nil) [nil :unit])}))
+       :call (let [d (or (own-const-fn (:func x)) (ct-no)) ps (:params (:node d))]
+               (when (or (not= (count ps) (count (:args x))) (>= (long *const-depth*) 64)) (ct-no))
+               (let [vs (mapv (fn [p a] (ev a (ct-type (:ty p)))) ps (:args x))
+                     out (if (:output (:node d)) (ct-type (:output (:node d))) (ct-no)) b (:body (:node d)) b (if (= :block (:kind b)) (:block b) b)]
+                 (when-not (and (= :const (:constness (:header (:node d)))) (map? b)
+                                (empty? (remove #(= :lifetime (:kind %)) (:params (:generics (:node d))))))
+                   (ct-no))
+                 (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id d)) *module* (module-of (:id d)) *body* nil *int-ty* nil *int-place* false *const-args* nil]
+                   (try (ct-eval {:kind :block :block b} out (atom (zipmap (map #(ct-key (:pat %)) ps) vs)))
+                        (catch arbace.lang.ExceptionInfo e (if (= :ret (:ct (ex-data e))) (ct-as (:v (ex-data e)) out) (throw e)))))))
+       (ct-no))
+     (when (string? w) w))))
+
+(defn- own-const-fn "The crate's own fn the callee F names, or nil" [f]
+  (when (and (= :path (:kind f)) (nil? *local-paths*))
+    (let [[k id kd] (try (res-def (:path f)) (catch Throwable _ nil))]
+      (when (and (= :local k) (= "Fn" (str kd))) (def-of id)))))
+
+(defn- const-call-int "The integer the call X of the crate's own const fn gives (ct-eval), or nil" [x]
+  (when-not (= *fault* "rf-no-const-run")
+    (try (let [[v t] (binding [*ct-fuel* (or *ct-fuel* (atom 200000))] (ct-eval x nil (atom {})))] (when (and (string? t) (not= "bool" t)) v))
+         (catch arbace.lang.ExceptionInfo e (if (:ct (ex-data e)) nil (throw e))))))
+
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -1189,7 +1416,8 @@
     :lit (let [t (str (or (:symbol (:lit x)) (:text (:lit x)) (:lit x)))
                t (str/replace (str/replace t "_" "") #"(u|i)(8|16|32|64|128|size)$" "")]
            ;; (RF20: a hexadecimal, octal or binary literal too: `0x80`, `0b1110_0000`)
-           (cond (str/starts-with? (str (:suffix (:lit x))) "f") nil ; a float: `300f32`
+           (cond (and (#{"Byte" "Char"} (str (:lit-kind (:lit x)))) (not= *fault* "rf-digit-byte")) (char-lit-int (str (:symbol (:lit x))))
+                 (str/starts-with? (str (:suffix (:lit x))) "f") nil ; a float: `300f32`
                  (re-matches #"[0-9]+" t) (bigint t)
                  (re-matches #"0x[0-9a-fA-F]+" t) (bigint (java.math.BigInteger. (subs t 2) 16))
                  (re-matches #"0o[0-7]+" t) (bigint (java.math.BigInteger. (subs t 2) 8))
@@ -1198,10 +1426,21 @@
     :block (when (empty? (:stmts (:block x))) (some-> (:expr (:block x)) eval-int*))
     ;; RF13c: `size_of::<T>()` of a thin pointer, a unit or a primitive (TypeId's `16 / size_of::<*const ()>()`): its
     ;; layout's size on the target (x86_64: 8-byte pointers)
-    :call (when (empty? (:args x))
+    ;; (rust-silent-2-1224: a call of the crate's own const fn, run)
+    :call (if-let [v (when (own-const-fn (:func x)) (const-call-int x))] v (when (empty? (:args x))
             (let [f (:func x) segs (:segs (:path f)) sg (peek segs)
                   tys (keep :ty (:args (:args sg)))]
-              (when (and (= :path (:kind f)) (= "size_of" (:ident sg)) (= 1 (count tys)))
+              ;; (rust-silent-1224: the crate's own function of that name is not core's; one of a single expression has that one's value)
+              (if-let [own (when (and (= :path (:kind f)) (nil? *local-paths*) (< (long *const-depth*) 16) (not= *fault* "rf-any-size-of"))
+                             (own-const-fn f))]
+                (let [n (:node own) b (:body n) b (if (= :block (:kind b)) (:block b) b)]
+                  (when (and (= :const (:constness (:header n))) (map? b) (empty? (:stmts b)))
+                    (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id own)) *module* (module-of (:id own)) *body* nil *int-ty* nil *int-place* false]
+                      (some-> (:expr b) eval-int*))))
+              (when (and (= :path (:kind f)) (= "size_of" (:ident sg)) (= 1 (count tys))
+                         (or (= *fault* "rf-any-size-of")
+                             (let [r (try (res-def (:path f)) (catch Throwable _ nil))]
+                               (or (not= :local (first r)) (= "core::mem::size_of" (ext-of-local (second r)))))))
                 (let [t (first tys)
                       prim {"u8" 1 "i8" 1 "bool" 1 "u16" 2 "i16" 2 "u32" 4 "i32" 4 "f32" 4 "char" 4 "u64" 8 "i64" 8 "f64" 8
                             "usize" 8 "isize" 8 "u128" 16 "i128" 16}
@@ -1220,7 +1459,7 @@
                                 ;; type's const-layout
                                 ;; (rust-diff-1223: a generic impl's parameter at the arguments its constant is asked for)
                                 :else (some-> (try (cond-> (lower-ty t) *const-args* (subst *const-args*)) (catch Throwable _ nil)) const-layout first))
-                          bigint)))))
+                          bigint)))))))
     ;; (a shift's count has a type of its own, the other operations' operands one)
     :binary (let [o (int-ty-of x) t (if (string? o) o *int-ty*)
                   a (binding [*int-ty* t] (eval-int* (:lhs x)))
@@ -1275,6 +1514,14 @@
                     (loop [k 0N p (bigint b)] (if (> p v) k (recur (inc k) (* p b))))))
                 (and (= "len" m) (empty? (:args x)))
                 (some-> (byte-str-len (:receiver x)) bigint)
+                ;; rust-takes-1224: core's other const methods of an integer whose type the expression says (`2usize.pow(3)`)
+                (int-methods m)
+                (let [rt (int-ty-of (:receiver x)) [n ret] (int-methods m)]
+                  (when (and (string? rt) (= n (count (:args x))))
+                    (let [at (if (contains? shift-methods m) "u32" rt)
+                          v (binding [*int-ty* rt *int-place* true] (eval-int* (:receiver x)))
+                          a (when (= n 1) (binding [*int-ty* at *int-place* true] (eval-int* (first (:args x)))))]
+                      (when (and v (or (= n 0) a)) (int-method rt m v a)))))
                 :else nil))
     ;; round 52: a path to a constant of the crate, its own expression's value (btree's `[MaybeUninit<K>; CAPACITY]`,
     ;; `CAPACITY = 2 * B - 1`, `B = 6`: rustc's type_of writes the length evaluated, 11)
@@ -1537,10 +1784,12 @@
     ;; the const fn's value, `<[T; N]>::len` being N
     (and (map? x) (= :method (:kind x)) (= "len" (str (:ident (:seg x)))) (empty? (:args x)) (array-literal-len (:receiver x)))
     [:cval (str (array-literal-len (:receiver x)))]
-    (and (map? x) (#{:binary :unary :qpath :type-relative} (:kind x)) (eval-int* x)) [:cval (str (eval-int* x))]
+    ;; (:method, :cast: rust-takes-1224, `[u8; 2usize.pow(3)]`, a struct of which had no layout)
+    (and (map? x) (#{:binary :unary :qpath :type-relative :method :cast} (:kind x)) (eval-int* x)) [:cval (str (eval-int* x))]
     ;; C4 (2026-11-22): a call const evaluation gives (num's `[u8; size_of::<Self>()]` in an inherent impl of a primitive: the helper's
     ;; `(array (prim "u8") "1")` for i8's from_be_bytes; eval-int-expr's size_of)
     (and (map? x) (= :call (:kind x)) (eval-int-expr x)) [:cval (str (eval-int-expr x))]
+    (and (map? x) (= :call (:kind x)) (own-const-fn (:func x)) (eval-int* x)) [:cval (str (eval-int* x))]   ; (negative: `S<{ neg(3) }>`)
     ;; queue 572: a backtrace crate's constant or cast count (`[0; MAX_HUFF_TREE_SIZE]`, `[0; FAST_LOOKUP_SIZE as usize]`) evaluated
     (and *int-bitops* (map? x) (#{:path :cast} (:kind x))
          (not (and (= :path (:kind x)) (= 1 (count (:segs (:path x)))) (scope-param (:ident (first (:segs (:path x)))))))
@@ -1698,7 +1947,7 @@
   (let [segs (:segs path) sp (:span path)
         base-name (:ident (first segs))
         psp (when (vector? sp) [(nth sp 0) (nth sp 1) (nth sp 0) (+ (long (nth sp 1)) (count base-name))])
-        base-res (get *res* psp)
+        base-res (prefix-res path psp)
         nm (:ident (peek segs))
         base (res-def {:res base-res :segs [(first segs)]})]
     (when (= 2 (count segs))
@@ -1748,13 +1997,15 @@
                  [:err (str "local " k)]))
       (or (type-relative path) [:err (str "unresolved " (pr-str (mapv :ident (:segs path))) " " (pr-str (:res path)))]))))
 
+(def ^:dynamic *object-unwritten* "An object lifetime with neither a written bound nor a reference around: 'static in an item's types" [:re-static])
+
 (defn- object-region
   "An object type's region: its written `+ 'a`, else the object lifetime default (resolve_bound_vars: a reference's
   region, else 'static for a type parameter without lifetime bounds)"
   [t default]
   (if-let [b (first (filter :lifetime (:bounds t)))]
     (lower-region (:lifetime b))
-    (or default [:re-static])))
+    (or default *object-unwritten*)))
 
 (def ^:dynamic *object-default* nil)
 
@@ -1811,7 +2062,12 @@
                      tr (lower-trait-ref {:segs (subvec segs 0 pos) :res tres :span sp} qself)
                      found (when tr (assoc-in-trait tr (:ident (peek segs))))]
                  (if found [:proj (first found) (second found)] [:err "qpath"]))))
-               [:err "qpath"]))
+               ;; (rust-refuse-2-1223: `<T>::Item`, T a parameter: as `T::Item`)
+               (or (when (and (= 1 (count segs)) (= :param (first qself)))
+                     (let [f (or (some (fn [g] (some (fn [p] (when (and (= (:index p) (nth qself 1)) (= (:name p) (nth qself 2))) (trait-bounds-defining p (:ident (peek segs))))) (:params g))) *scope*)
+                                 (when (= "Self" (nth qself 2)) (when-let [tg (first (filter :has-self *scope*))] (assoc-in-trait [(:def tg) (identity-args tg)] (:ident (peek segs))))))]
+                       (when f [:proj (first f) (second f)])))
+                   [:err "qpath"])))
     :ref (let [r (lower-region (:lifetime t))]
            [:ref r (:mutbl (:mt t)) (binding [*object-default* r] (lower-ty (:ty (:mt t))))])
     :ptr [:ptr (:mutbl (:mt t)) (lower-ty (:ty (:mt t)))]
@@ -1848,9 +2104,14 @@
             ;; gives them the use's arguments)
             (cond-> [:opaque (into (implicit-sizedness self (:bounds t) false) (lower-bounds self (:bounds t)))]
               id (conj id (identity-args (generics-of (:parent (def-of id)))))))
-    :impl-param (let [nm (synthetic-name (:bounds t)) p (scope-param nm)] (if p [:param (:index p) nm] [:err nm]))
+    :coroutine [:err (:what t)]   ; (rust-takes-1224: an async fn's output, no type of ours: lower)
+    :impl-param (let [nm (synthetic-name (:bounds t))
+                       ;; (rust-takes-1224: `fn d(x: impl Display, y: impl Display)`: two parameters of one name, this one's by its own bounds)
+                       p (or (some (fn [g] (some #(when (and (= nm (:name %)) (= (:bounds t) (:synthetic (:hir %)))) %) (all-params g))) *scope*) (scope-param nm))]
+                   (if p [:param (:index p) nm] [:err nm]))
     ;; a fn pointer's elided lifetimes are its own binder's variables
     :fnptr [:fnptr {:inputs (binding [*elided* :fn-binder *binder-counter* (atom 0)] (mapv lower-ty (:inputs t)))
+                    :c-variadic (true? (:c-variadic t))
                     :output (binding [*elided* :erased] (if (:output t) (lower-ty (:output t)) unit))
                     :safety (when (and (seq? (:safety t)) (= 'Unsafe (first (:safety t)))) :unsafe)
                     :abi (let [x (:ext t)] (cond (= 'Implicit (head x)) "C"
@@ -1916,12 +2177,14 @@
     (some #(when (and (= nm (:name %)) (= "AssocTy" (:kind %))) (:path %)) (:children (get (:mods *std*) d)))))
 
 (defn- supertraits
-  "A trait ref's direct supertraits [[DEF ARGS] ...] (explicit_super_clauses_of: positive trait bounds on Self)"
+  "A trait ref's direct supertraits [[DEF ARGS] ...] (explicit_super_clauses_of: positive trait bounds on Self, those of a
+  `where Self: Send` too: rust-silent-4-1224)"
   [[d args]]
   (if (number? d)
     (let [t (:node (def-of d))]
       (binding [*scope* [(generics-of d)] *self-ty* nil]
-        (vec (for [b (:bounds t) :when (:trait b) :when (not= 'Maybe (head (:polarity b)))
+        (vec (for [b (concat (:bounds t) (mapcat :bounds (filter #(and (= :path (:kind (:ty %))) (= ["Self"] (map :ident (:segs (:path (:ty %)))))) (:where (:generics t)))))
+                   :when (:trait b) :when (not= 'Maybe (head (:polarity b)))
                    :let [tr (lower-trait-ref (:trait b) [:param 0 "Self"])] :when tr]
                [(first tr) (subst (second tr) args)]))))
     (vec (for [s (:supertraits (get (:traits *std*) d))]
@@ -2212,11 +2475,11 @@
           :else (let [pre (print-def-path parent parent-args) s (data-sym (def-of def))]
                   (str pre (when (seq pre) "::") s)))))))
 
-(defn- print-fn-sig-tail [inputs output]
-  (str "(" (str/join ", " (map print-ty inputs)) ")" (when-not (= output unit) (str " -> " (print-ty output)))))
+(defn- print-fn-sig-tail [inputs output & [variadic?]]
+  (str "(" (str/join ", " (cond-> (mapv print-ty inputs) variadic? (conj "..."))) ")" (when-not (= output unit) (str " -> " (print-ty output)))))
 
-(defn print-sig [{:keys [inputs output safety abi]}]
-  (str (when (= :unsafe safety) "unsafe ") (when (and abi (not= "Rust" abi)) (str "extern \"" abi "\" ")) "fn" (print-fn-sig-tail inputs output)))
+(defn print-sig [{:keys [inputs output safety abi c-variadic]}]
+  (str (when (= :unsafe safety) "unsafe ") (when (and abi (not= "Rust" abi)) (str "extern \"" abi "\" ")) "fn" (print-fn-sig-tail inputs output c-variadic)))
 
 (defn- fn-trait? [d] (contains? #{(lang "fn") (lang "fn_mut") (lang "fn_once")} d))
 

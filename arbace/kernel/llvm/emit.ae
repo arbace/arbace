@@ -279,13 +279,19 @@
     (re-matches #"0x[0-9A-Fa-f]{16}" text) (.longValue (BigInteger. (subs text 2) 16))
     ;; a float's decimal rounded once to the nearest float, as LLVM 23's parser converts it at the type ("permit inexact
     ;; literals": clang writes 0.8f as 8.000000e-01), never through a double; one that overflows to an infinity or underflows
-    ;; to 0 refused by name, as LLVM refuses it (a80665d's F1; the parent held the decimal's double, 0.8, for a float)
-    (and (= t 'float) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
-    (let [f (Float/parseFloat text)]
-      (cond (Float/isInfinite f) (no :float "the float constant " text " (it overflows a float)")
-            (and (zero? f) (not (zero? (.signum (java.math.BigDecimal. text))))) (no :float "the float constant " text " (it underflows a float)")
-            :else (Double/doubleToRawLongBits (double f))))
+    ;; to 0 refused by name, as LLVM refuses it (a80665d's F1; the parent held the decimal's double, 0.8, for a float); a
+    ;; double's too, and an exponent of any size, read from the text before any parse (x87-inf-1224: BigDecimal threw
+    ;; "Exponent overflow." on `float 1.0e-2147483649`; arbace.cpp.lower/decimal-value, the composed path's own)
+    (and (#{'float 'double} t) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
+    (let [v (lower/decimal-value text t)]
+      (case v
+        :overflow (no :float "the " (name t) " constant " text " (it overflows a " (name t) ")")
+        :underflow (no :float "the " (name t) " constant " text " (it underflows a " (name t) ")")
+        (Double/doubleToRawLongBits (double v))))
     (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text) (Double/doubleToRawLongBits (Double/parseDouble text))
+    ;; a C99 hex literal (LLLexer's HexFPLiteral, read since a656's item 8 on llvm-verify-1224), rounded once at the type
+    (and (#{'float 'double} t) (re-matches #"[-+]?0x[0-9A-Fa-f]+\.[0-9A-Fa-f]*[pP][-+]?[0-9]+" text))
+    (Double/doubleToRawLongBits (if (= t 'float) (double (Float/parseFloat text)) (Double/parseDouble text)))
     :else (no :float "the constant " text)))
 
 (defn- f80-hex
@@ -299,9 +305,20 @@
       (re-matches #"[-+]?(inf|qnan|nan)" text)
       (hex20 (str (if (str/starts-with? text "-") "f" "7") "fff" (if (str/ends-with? text "inf") "8" "c") "000000000000000"))
       (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text)
-      (let [bd (java.math.BigDecimal. text)
+      (let [s (lower/dec-scale text)
+            ;; x87-inf-1224: a power of ten no x86_fp80 reaches (its largest 1.19e4932, its least subnormal 3.65e-4951) refused by
+            ;; name, as LLVM refuses it, before BigDecimal (which throws on an exponent outside an int)
+            _ (when (and s (pos? (.compareTo ^BigInteger s (BigInteger/valueOf 4932)))) (no :float "the x86_fp80 constant " text " (it overflows an x86_fp80)"))
+            _ (when (and s (neg? (.compareTo ^BigInteger s (BigInteger/valueOf -4951)))) (no :float "the x86_fp80 constant " text " (it underflows an x86_fp80)"))
+            bd (if s (java.math.BigDecimal. text) java.math.BigDecimal/ZERO)
             sign (if (str/starts-with? text "-") (.shiftLeft BigInteger/ONE 79) BigInteger/ZERO)
-            a (.abs bd)]
+            a (.abs bd)
+            ;; a9a3's X1: inside those powers, by the value after rounding (arbace.cpp.lower/fp80-range, the composed path's
+            ;; own), so the overflow or underflow is named, not refused as out of the normal range (direct/wide)
+            _ (case (lower/fp80-range a)
+                :overflow (no :float "the x86_fp80 constant " text " (it overflows an x86_fp80)")
+                :underflow (no :float "the x86_fp80 constant " text " (it underflows an x86_fp80)")
+                nil)]
         (if (zero? (.signum a))
           (str "0x" (.toString sign 16))
           (let [u (.unscaledValue a) sc (.scale a)
@@ -1215,7 +1232,9 @@
 ;; :layout-any (another data layout taken whatever the module observes); llvm-direct-real-1223's, on llvm-real.ll: :vlane-first (each
 ;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
 ;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll; llvm-direct-cures-1223's :fpclass-quiets (a float stored for
-;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll
+;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll; llvm-silent-1224's
+;; :sext-held (a variadic argument marked signext passed as held, zero-extended), on llvm-sext-va.ll; x87-inf-1224's
+;; :wide-native-as-is (a classification native given an x86_fp80 called as before, reading its double), on llvm-fp80-classify.ll
 (def ^:dynamic *eh-mutant* nil)
 
 (def ^:private nomatch -2147483647)
@@ -1312,6 +1331,14 @@
                 (for [[i v1] lanes :when (not (zero-sym? v1))]
                   (list 'x (lane-enode et (lane-at (list 'fp off) i ls) (opnd v1 et))))))
      off]))
+
+(defn- lane-of
+  "A shuffle mask's lane i (of the mask m): its integer, an undefined one (undef, poison: any lane, LangRef's) 0; else refused by
+  name (llvm-silent-1224, W6: any other was taken as lane 0, a hex integer's `(int \"u0x1\")` among them)."
+  [i m]
+  (cond (integer? i) (long i)
+        (zero-sym? i) 0
+        :else (no :vector "a shuffle mask's lane " (pr-str i) " in " (pr-str m))))
 
 (defn- vec-src
   "A vector operand v of type t: [STATEMENTS ADDRESS] (a constant's place filled once by the statements)."
@@ -1415,8 +1442,8 @@
                           [pa an] (vec-src a t) [pb bn] (vec-src b t)
                           ;; an undefined lane (poison, undef) taken as lane 0, as the lowering's shuffle-indices
                           ix (cond (zero-sym? m) (repeat k 0)
-                                   (and (seq? m) (= 'vector (first m))) (map (fn [[_ i]] (if (integer? i) (long i) 0)) (rest m))
-                                   (and (seq? m) (= 'splat (first m))) (repeat k (let [i (peek (second m))] (if (integer? i) (long i) 0)))
+                                   (and (seq? m) (= 'vector (first m))) (map (fn [[_ i]] (lane-of i m)) (rest m))
+                                   (and (seq? m) (= 'splat (first m))) (repeat k (lane-of (peek (second m)) m))
                                    :else (no :vector "a shuffle mask " (pr-str m)))]
                       (vec (concat pa pb (for [[j i] (map-indexed vector ix)]
                                            (put et j (if (< (long i) n) (get t an i) (get t bn (- (long i) n))))))))
@@ -1503,12 +1530,58 @@
          (or (and (global-ref? callee) (contains? setjmp-names (gname callee)))
              (and (symbol? callee) (contains? (:sj-regs @*fn*) callee))))))
 
+(declare inst-opts)
+
+(def ^:private wide-natives
+  ;; x87-inf-1224: the classification natives of ci's table (go/arbace/ci/builtins.ae), each reading its operands as doubles (an
+  ;; Arg's F), and the indices of the operands each classifies (C's builder's native-classifiers)
+  (merge (zipmap ["__builtin_isnan" "__builtin_isnanf" "__builtin_isnanl" "__builtin_isinf" "__builtin_isinff" "__builtin_isinfl"
+                  "__builtin_isinf_sign" "__builtin_isfinite" "__builtin_finite" "__builtin_finitef" "__builtin_finitel"
+                  "__builtin_isnormal" "__builtin_signbit" "__builtin_signbitf" "__builtin_signbitl"]
+                 (repeat [0]))
+         {"__builtin_fpclassify" [5] "__builtin_isunordered" [0 1]}))
+
+(defn- wide-native-call
+  "x87-inf-1224: a call of a declared classification native gn (wide-natives) an operand it classifies an x86_fp80 (clang's call
+  of a builtin it does not know, implicitly declared: pr39228's `call i32 (x86_fp80, ...) @__builtin_isinfl`): [PRE NODE], the
+  class read from the operands' own bits by is.fpclass's reading (fpclass), as the builtin called directly answers of the value;
+  else nil. The native read the double an x86_fp80 argument does not have: 0.0. The control :wide-native-as-is leaves it to the
+  native, as before."
+  [^String gn args rt]
+  (when-let [is (and (not= *eh-mutant* :wide-native-as-is) (get wide-natives gn))]
+    (when (and (= 'llvm/declare (first (:form (get *globals* gn))))
+               (= (count args) (case gn "__builtin_fpclassify" 6 "__builtin_isunordered" 2 1))
+               (some #(= 'x86_fp80 (first (nth args %))) is)
+               (every? #(contains? '#{float double x86_fp80} (first (nth args %))) is))
+      (let [k (fn [i ^long m] (rest (fpclass (first (nth args i)) (tval (nth args i)) m)))
+            x (first is)
+            pre (atom [])
+            c (fn [i m] (let [[p v] (k i m)] (swap! pre into p) v))
+            node (case gn
+                   ("__builtin_isnan" "__builtin_isnanf" "__builtin_isnanl") (c x 3)
+                   ("__builtin_isinf" "__builtin_isinff" "__builtin_isinfl") (c x 0x204)
+                   "__builtin_isinf_sign" (list 'if (c x 0x200) '(i 1) (list 'if (c x 4) '(i -1) '(i 0)))
+                   ("__builtin_isfinite" "__builtin_finite" "__builtin_finitef" "__builtin_finitel") (c x 0x1f8)
+                   "__builtin_isnormal" (c x 0x108)
+                   ("__builtin_signbit" "__builtin_signbitf" "__builtin_signbitl")
+                   (let [p (list 'fp (frame-alloc! 16 16))]
+                     (swap! pre conj (list 'x (list 'ew (list 'wst "q80" p (tval (nth args x))))))
+                     (list 'bin "shr" "u64" (list 'ld "u8" (list 'adds p '(i 9) 1)) '(i 7)))
+                   "__builtin_fpclassify" (let [a (fn [i] (tval (nth args i)))]
+                                            (list 'if (c x 3) (a 0) (list 'if (c x 0x204) (a 1)
+                                                                          (list 'if (c x 0x108) (a 2) (list 'if (c x 0x90) (a 3) (a 4))))))
+                   "__builtin_isunordered" (list 'or (c 0 3) (c 1 3)))]
+        [@pre (if-let [w (int-bits rt)] (norm w node) node)]))))
+
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
         rt (if (and (seq? ty) (= (first ty) 'fn)) (second ty) ty)
-        gn (when (global-ref? callee) (gname callee))]
+        gn (when (global-ref? callee) (gname callee))
+        wn (when (and gn (contains? wide-natives gn) (not= rt 'void)) (wide-native-call gn args rt))]
     (when (and (seq? callee) (= 'asm (first callee)))
       (if (and (= "" (second callee)) (= rt 'void)) nil (no :asm "inline assembly")))
+    ;; llvm-silent-1224 (R2): an operand bundle that changes what the call does (clang.arc.attachedcall, ptrauth, preallocated, ...)
+    (when-let [b (lower/unknown-bundle (:bundles (inst-opts x)))] (no :bundle "the operand bundle " (pr-str b)))
     (cond
       (and (seq? callee) (= 'asm (first callee))) []
       (and gn (str/starts-with? gn "llvm."))
@@ -1524,6 +1597,8 @@
           :stmts r
           :pre-value (conj (vec r) (value-stmt res pv (cls rt)))
           :value [(value-stmt res r (if (= rt 'void) :i (cls rt)))]))
+      wn
+      (let [[pre v] wn] (conj (vec pre) (value-stmt res v :i)))
       :else
       (let [cn (cond gn (let [info (get *globals* gn)]
                           (when-not (= :fn (:kind info)) (no :call "a call of the object " gn))
@@ -1532,6 +1607,17 @@
                      :else (let [r (fold callee 'ptr)]
                              (if (= :fn (first r)) (list 'fnref (fn-ref (second r))) (no :call "a call of " (pr-str callee)))))
             as (mapv arg-node args)
+            ;; llvm-silent-1224 (W5): a variadic argument of fewer than 32 bits marked signext sign-extended, as the attribute
+            ;; asks the caller (LangRef's "Parameter Attributes"; x86-64's ABI: to 32 bits) and the lowering's does; held
+            ;; zero-extended, a printf's %d of i8 signext -1 had read 255
+            fixed (when (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2))) (count (remove #{'&} (nth ty 2))))
+            as (if (and fixed (not= *eh-mutant* :sext-held))
+                 (vec (map-indexed (fn [i an] (let [a (nth args i) w (int-bits (first a))]
+                                                (if (and (>= (long i) (long fixed)) w (< (long w) 32) (some #{:signext} a) (= 'ai (first an)))
+                                                  (list 'ai (sx w (second an)))
+                                                  an)))
+                                   as))
+                 as)
             ;; a va_list passed to libc's v* functions is its address, ci's va_list being x86-64's struct since after-tag 276, as the
             ;; lowering has it (native-runtime-1222: this gave its overflow_arg_area until then, right for the va_list ci had
             ;; before; the mutant :vlist-area still does)
@@ -2050,63 +2136,37 @@
   "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands} and, when it has any, :cdtors, the builder's shape. Refuses with
   {:direct/class CLASS}."
   [forms]
-  (let [;; a target extension type as its layout type (queue 867, the lowering's small-tails for ci: target-types-out)
+  (let [;; each hex integer literal, which repr/llvm keeps as `(int "u0x..")`, as its value, as the lowering takes it
+        ;; (llvm-silent-1224, W6 and R3: refused as an unknown constant, a switch's case a throw, a shuffle mask's lane 0)
+        forms (mapv @#'lower/hex-ints forms)
+        ;; a target extension type as its layout type (queue 867, the lowering's small-tails for ci: target-types-out)
         forms (if (some #(and (seq? %) (= 'target (first %)) (string? (second %))) (tree-seq coll? seq forms))
                 (try (mapv @#'lower/target-types-out forms)
                      (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :type (.getMessage e)) (throw e))))
                 forms)
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
-        dl (some #(when (= (first %) 'llvm/datalayout) (second %)) forms)
+        ;; the last `target datalayout`, as LLParser keeps it (llvm-silent-1224, W3)
+        dl (last (keep #(when (= (first %) 'llvm/datalayout) (second %)) forms))
         ;; another data layout: refused unless the module observes nothing the two lay out otherwise (queue 867, the lowering's
         ;; layout-neutral? for ci, small-tails)
-        _ (when (and dl (not= dl expected-layout) (not= *eh-mutant* :layout-any)
-                     (not (try (@#'lower/layout-neutral? forms types dl)
-                               (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) false (throw e))))))
-            (no :datalayout "the data layout " dl))
-        ;; llvm-direct-real-1223 (a300's D2, a reader's D2a-d and AS1): an address space's pointer size and index width
-        ;; (pN:SIZE:ABI[:PREF[:IDX]], p and p0 address space 0's, IDX the size when absent; the last spec of an address space wins,
-        ;; as LLVM's; one with none takes address space 0's, 64 without), read from the data layout whatever it is, clang's own
-        ;; included (x86-64's p270 and p271, __ptr32's 32-bit pointers). Refused by name: an address space other than 0 that the
-        ;; module names, in a pointer type or an `:addrspace` attribute (a global's, a function's, a call's), whose pointers are not
-        ;; 64 bits wide (ci's every pointer is; address space 0's size is layout-neutral?'s, above), and an address space whose
-        ;; index width is not 64 that a getelementptr's base or
-        ;; a ptrtoaddr's operand is in (LLVM computes the gep's offset at that width, truncated and sign-extended, and
-        ;; ptrtoaddr's result that wide; ci at 64)
+        ;; (its review's N1: the refusal names its reason, layout-differs', an address space's 32-bit pointers in the words of the
+        ;; check below; F2: a missing one of another triple, missing-layout's)
+        _ (when (and dl (not= dl expected-layout) (not= *eh-mutant* :layout-any))
+            (when-let [why (try (lower/layout-differs forms types dl)
+                                (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (.getMessage e) (throw e))))]
+              (no :datalayout why " (the data layout " dl ")")))
         _ (when (not= *eh-mutant* :layout-any)
-            (let [specs (reduce (fn [m s]
-                                  (if-let [[_ as size _ _ _ idx] (re-matches #"p([0-9]*):([0-9]+):([0-9]+)(:([0-9]+))?(?::([0-9]+))?" s)]
-                                    (assoc m (if (= "" as) 0 (Long/parseLong as))
-                                           [(Long/parseLong size) (Long/parseLong (or idx size))])
-                                    m))
-                                {} (if dl (str/split dl #"-") []))
-                  spec (fn [as] (get specs as (get specs 0 [64 64])))
-                  ;; the address spaces a form names: its pointer types' (ptr is 0's, (ptr N) N's) and its attributes'
-                  ;; (`:addrspace N`, a global's, a function's, a call's: ad027's note 1)
-                  spaces (fn spaces [x] (cond (= 'ptr x) #{0}
-                                              (and (seq? x) (= 'ptr (first x)) (integer? (second x))) #{(long (second x))}
-                                              (coll? x) (reduce into (into #{} (keep (fn [[k v]] (when (and (= :addrspace k) (integer? v)) (long v))))
-                                                                           (partition 2 1 x))
-                                                        (map spaces x))
-                                              :else #{}))
-                  ptr-type? (fn [t] (let [e (if (and (seq? t) (= 'vector (first t))) (last t) t)]
-                                      (or (= 'ptr e) (and (seq? e) (= 'ptr (first e))))))
-                  ;; a gep's base (its first operand [TYPE VALUE] of a pointer type: the source element type is no operand,
-                  ;; D2d) and a ptrtoaddr's operand
-                  indexed (reduce into (sorted-set)
-                                  (for [x (tree-seq coll? seq forms) :when (seq? x)]
-                                    (case (first x)
-                                      getelementptr (if-let [b (first (filter #(and (vector? %) (= 2 (count %)) (ptr-type? (first %))) (rest x)))]
-                                                      (spaces (first b)) #{})
-                                      ptrtoaddr (spaces (second x))
-                                      #{})))
-                  wide (first (filter #(and (not= 0 (long %)) (not= 64 (long (first (spec %))))) (sort (spaces forms))))
-                  narrow (first (filter #(not= 64 (long (second (spec %)))) indexed))]
-              (cond
-                wide (no :datalayout "a pointer of " (first (spec wide)) " bits in address space " wide " (the data layout " dl ")")
-                narrow (no :datalayout "a pointer's index width of " (second (spec narrow)) " bits"
-                           (when-not (zero? (long narrow)) (str " in address space " narrow)) " (the data layout " dl ")"))))
+            (when-let [why (lower/missing-layout forms dl)] (no :datalayout why)))
+        ;; llvm-direct-real-1223 (a300's D2, a reader's D2a-d and AS1): an address space whose pointers are not 64 bits wide, one the
+        ;; layout does not resolve, or a gep's or ptrtoaddr's whose index width is not 64, refused by name (lower's space-differs,
+        ;; both roads' since llvm-composed-layout-1224)
+        _ (when (not= *eh-mutant* :layout-any)
+            (when-let [why (lower/space-differs forms dl)] (no :datalayout why)))
         _ (when (some #(= (first %) 'llvm/module-asm) forms) (or-absent :module "" #(no :asm "module asm") (fn [_ _])))
-        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
+        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))
+        ;; llvm-silent-1224 (R1): prefix data (bytes before a function's entry, LangRef's "Prefix Data") and prologue data (code run
+        ;; at its entry), which both roads dropped: refused by name
+        _ (when-let [f (lower/prefix-or-prologue forms)] (no :prefix "the prefix or prologue data of " (gname (second f))))]
     (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
       (let [unw (boolean (or *unwind-all* (unwinds? forms)))
             globals (into {}
@@ -2457,8 +2517,18 @@
         _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str cdir "/" id ".c") (:c lc)))
         tu (when (:c lc) ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] cdir (str id ".c")))
         cf (when (= :ok (:status tu)) ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit tu)))
-        [bp] (cond (nil? cf) [[(str "the composed path: " (or (:message lc) (:message tu)))]]
-                   back (bar back cf layer-keys)
+        ;; a refusal names its class (a80665d's note): lower's keyword (:refused), or C's read or check status, then the message
+        [bp] (cond (nil? cf) [[(str "the composed path: " (cond (:refused lc) (str (name (:refused lc)) ": " (:message lc))
+                                                                   tu (str "C " (some-> (:status tu) name) ": " (:message tu))
+                                                                   :else (:message lc)))]]
+                   ;; the bar's control (judges-named-3-1223, DIRECT_EH_MUTANT=bar-weak): the direct fragment's first function's
+                   ;; :weak inverted for the bar alone, which must then fail the verb unless llvm-direct-bar.tsv records it
+                   back (bar (case (:mutant ctx)
+                               ;; (bar-weak-2: the first two, for a count above the one recorded)
+                               (:bar-weak :bar-weak-2)
+                               (update back :fcands (fn [cs] (vec (map-indexed (fn [i c] (if (< i (if (= (:mutant ctx) :bar-weak-2) 2 1)) (update c :weak not) c)) cs))))
+                               back)
+                             cf layer-keys)
                    :else [nil])
         cn (when (and cf (or (not eh) linked))
              ;; C's link under the module's id: its exceptions test/c/link-unresolved.edn's (queue 837)
@@ -2479,15 +2549,27 @@
   WORK/composed/ID.nodes). The direct side runs first and its program is let go before the composed side's is linked. ctx's
   :mutant binds *eh-mutant* (the controls')."
   [ctx ^String id ^String path]
-  (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))
-        eh (boolean (unwinds? forms))
-        fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
-                (catch arbace.lang.ExceptionInfo e
-                  (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
-    (if (:refused fr)
-      [:refused (:refused fr) nil 0]
-      (let [[v why n back] (direct-side ctx id fr eh)]
-        [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
+  ;; llvm-verify-1224: the module read through LLVM's checks (arbace.llvm.run/read-module): one LLVM refuses is refused by name,
+  ;; verify and LLVM's words, and the composed side's lowering does not check it again; a crash of the checks is the verifier's
+  ;; fault, never LLVM's refusal: the status :verifier-crash, apart (as :throw is)
+  (let [forms (try ((requiring-resolve 'arbace.llvm.run/read-module) path)
+                   (catch arbace.lang.ExceptionInfo e
+                     (case (:llvm/refused (ex-data e))
+                       :verify {:status :refused :why (str "verify: " (.getMessage e))}
+                       :verify-crash {:status :verifier-crash :why (.getMessage e)}
+                       (throw e))))]
+    (if (map? forms)
+      [(:status forms) (:why forms) nil 0]
+      (let [eh (boolean (unwinds? forms))
+            fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
+                    (catch arbace.lang.ExceptionInfo e
+                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
+        (if (:refused fr)
+          [:refused (:refused fr) nil 0]
+          (let [[v why n back] (direct-side ctx id fr eh)]
+            [v why (with-bindings {(requiring-resolve 'arbace.llvm.run/*verify*) false}
+                     (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))))
+             n]))))))
 
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its
@@ -2595,31 +2677,161 @@
                 (.write w (str prog "\t" m "\t" (second (nth forms i)) "\t" (tsv-esc o) "\t" (- (System/currentTimeMillis) t1) "\n")))))))
       (.flush w))))
 
+(declare bar-list-file)
+
+(defn bar-list
+  "test/core/kernel/llvm-direct-bar.tsv (judges-named-3-1223; DIRECT_BAR_KNOWN names another file: the controls'), read and checked
+  before any emission: a row ID TAB N TAB CLASS [TAB NOTE] records a module whose bar is known not byte for byte (N its mismatches,
+  CLASS the first one's leading fields: `function \"NAME\"`, `object \"NAME\"` or `the constructors and destructors`, then ': '
+  and more if wanted), a row ID TAB refused TAB CLASS [TAB NOTE] one the composed path refuses (CLASS its whole text, as
+  stable-text puts it: no count backs the row; `the composed path: CLASS: ...`,
+  its lowering's or C's, or `the composed path's link: WORD...`, its link's); # comments. A map [ID :bar] -> {:n :class},
+  [ID :refused] -> {:class}; a malformed row (no N, N not a number as written, a field with spaces at its ends, no CLASS, a CLASS
+  of no such form) or a duplicate throws by its line. A CLASS matches a problem that is it or begins with it and ': ' (class-of?)."
+  [^String root]
+  (bar-list-file (or (not-empty (System/getenv "DIRECT_BAR_KNOWN")) (str root "/test/core/kernel/llvm-direct-bar.tsv"))))
+
+(defn bar-list-file
+  "bar-list's reading of file nm."
+  [^String nm]
+  (let [f (java.io.File. nm)
+        bad (fn [i why] (throw (ex-info (str nm ":" (inc i) ": " why) {})))]
+    (if-not (.isFile f) {}
+      (reduce (fn [m [i ^String l]]
+                (if (or (str/blank? l) (str/starts-with? l "#")) m
+                  (let [[id n cl] (str/split l #"\t" -1)
+                        k [id (if (= n "refused") :refused :bar)]]
+                    (cond (or (nil? cl) (str/blank? cl)) (bad i "no CLASS (ID TAB N TAB CLASS, or ID TAB refused TAB CLASS)")
+                          (some #(not= % (str/trim %)) [id n cl]) (bad i "a field with spaces at its ends")
+                          (str/blank? id) (bad i "no ID")
+                          (not (or (= n "refused") (re-matches #"[1-9][0-9]*" n))) (bad i (str "N " (pr-str n) " is neither a count nor refused"))
+                          (and (= n "refused") (not (re-matches #"the composed path(: |'s link: )[^ :].*" cl)))
+                          (bad i (str "CLASS " (pr-str cl) " is no refusal's: the composed path: WORD... or the composed path's link: WORD..."))
+                          (and (not= n "refused") (not (re-matches #"((function|object) \".*\"|the constructors and destructors)(: .+)?" cl)))
+                          (bad i (str "CLASS " (pr-str cl) " is no mismatch's: function \"NAME\", object \"NAME\" or the constructors and destructors, then : and more"))
+                          (contains? m k) (bad i (str "a second row of " id (when (= :refused (second k)) " refused")))
+                          :else (assoc m k (cond-> {:class cl :line (inc i)} (not= n "refused") (assoc :n (Long/parseLong n))))))))
+              {} (map-indexed vector (str/split-lines (slurp f)))))))
+
+(defn stable-text
+  "A problem's text with the names a lowering or a C build makes up and an unrelated change moves (SPEC.md §13.6) put as N: LLVM's
+  unnamed values, blocks, globals and metadata (%12, @3, !7 as %N, @N, !N), the number that ends a name LLVM made unique (%add12,
+  %tmp.12, @.str.3 as %addN, %tmp.N, @.str.N: digits that end the whole name, never a run inside it) and a position in the
+  lowered C (ID.c:120:7 as ID.c:L:C). Names whose last digits mean something stay whole: LLVM's intrinsics (@llvm.powi.f64.i32,
+  @llvm.ctpop.i32) and named types (%struct.S1, %union.U2, %class.C3; ad027's glance at 8fc3dda744), and so do the program's own
+  names without a sigil (cx$main, a builtin's). What no rule tells apart: a source's name ending in digits, %x1, is cut as LLVM's
+  uniquing %add12 is."
+  ^String [^String p]
+  (-> p
+      (str/replace #"([%@!])[0-9]+(?![-A-Za-z0-9_.$])" "$1N")
+      (str/replace #"[%@][-A-Za-z_.$][-A-Za-z0-9_.$]*"
+                   (fn [^String nm] (if (re-find #"^(@llvm\.|%struct\.|%union\.|%class\.)" nm) nm (str/replace nm #"(?<=[^0-9])[0-9]+$" "N"))))
+      (str/replace #"(\.c):[0-9]+:[0-9]+" "$1:L:C")))
+
+(defn class-of?
+  "Whether problem p is of the recorded class cl: p is cl, or begins with cl and ': ' (whole fields, a80665d's N3)."
+  [^String p ^String cl]
+  (or (= p cl) (str/starts-with? p (str cl ": "))))
+
+(defn refusal-of?
+  "Whether refusal p is the recorded one cl: no count backs a refused row, so its CLASS is the whole text (a80665d's note), each side
+  as stable-text puts it."
+  [^String p ^String cl]
+  (= (stable-text p) (stable-text cl)))
+
+(defn lowering-refusal?
+  "Whether a bar's problem p is the composed path's refusal before its fragment (its lowering, its C): no bar compared."
+  [^String p]
+  (str/starts-with? p "the composed path: "))
+
+(defn composed-refusal?
+  "Whether a bar's problem p is the composed path's refusal, no mismatch (llvm-direct-cures' composed link, judges-named-3-1223's
+  A1-5): its lowering's or C's (lowering-refusal?: no fragment, no bar compared), or its link's (`the composed path's link: `: the
+  fragment there, the bar compared beside it, its program not linked)."
+  [^String p]
+  (or (lowering-refusal? p) (str/starts-with? p "the composed path's link: ")))
+
+(defn- refusal-text [^String p]
+  (if (lowering-refusal? p) (str "no bar compared, the composed path refused: " p) (str "the composed path's link refused, the bar compared: " p)))
+
+(defn- bar-byte-for-byte?
+  "A module's bar compared and every comparison byte for byte: no mismatch, no refusal before the composed fragment (a refusal of
+  the composed link leaves the bar compared)."
+  [bp]
+  (and (some? bp) (not-any? lowering-refusal? bp) (empty? (remove composed-refusal? bp))))
+
+(defn bar-verdicts
+  "Each module's bar held to the list known (bar-list): [LINE BAD?] a line. A mismatch (its problems but the composed path's
+  refusals) passes when recorded with its count and its first problem's class (class-of?); a refusal on the composed path when
+  recorded refused with its whole text (refusal-of?); a recorded module of the run with no such problem is stale. whole, the corpora this run takes
+  whole (ID prefixes as written, c-O0. or llvm-, DIRECT_BAR_WHOLE, comma-separated; bin/lib/core/llvm-direct sets only those whose
+  every module the run reaches): a recorded module of theirs the run did not reach is stale too; a run of a list (--only) sets none."
+  [known rows whole]
+  (let [ran (set (map first rows))]
+    (concat
+     (for [[id _ _ bp] rows
+           :let [mis (remove composed-refusal? bp) refs (filter composed-refusal? bp)
+                 kb (get known [id :bar]) kr (get known [id :refused])]
+           v [(cond (seq mis)
+                    (let [ok (and kb (= (:n kb) (count mis)) (class-of? (first mis) (:class kb)))]
+                      [(str "   BAR " (when ok "(known, llvm-direct-bar.tsv) ") id ": " (count mis)
+                            (when (and kb (not= (:n kb) (count mis))) (str " (recorded " (:n kb) ")")) ": " (first mis)
+                            (when (and kb (not (class-of? (first mis) (:class kb)))) (str " (recorded class " (pr-str (:class kb)) ")")))
+                       (not ok)])
+                    kb [(str "   STALE BAR " id ": " (if (or (nil? bp) (some lowering-refusal? bp)) "no bar compared" "no mismatch now") ": llvm-direct-bar.tsv's row " (:line kb) " to remove") true])
+              (cond (seq refs)
+                    (let [ok (and kr (refusal-of? (first refs) (:class kr)))]
+                      [(str "   REFUSED " (when ok "(known, llvm-direct-bar.tsv) ") id ": " (refusal-text (first refs))
+                            (cond (nil? kr) " (not recorded)" (not ok) (str " (recorded class " (pr-str (:class kr)) ")")))
+                       (not ok)])
+                    kr [(str "   STALE REFUSED " id ": " (if (nil? bp) "no bar compared" "the composed path takes it now") ": llvm-direct-bar.tsv's row " (:line kr) " to remove") true])]
+           :when v]
+       v)
+     (for [[[id kind] r] (sort-by (comp :line val) known)
+           :when (and (not (ran id)) (some #(str/starts-with? id %) whole))]
+       [(str "   STALE " (if (= kind :bar) "BAR " "REFUSED ") id ": no module of this whole run: llvm-direct-bar.tsv's row " (:line r) " to remove") true]))))
+
 (defn -main [& args]
   (case (first args)
     ;; direct ROOT WORK LIST THREADS [RTLIB]: WORK/direct.tsv, a line a module (RTLIB: the modules that unwind linked with C++'s
     ;; lowered runtime)
     "direct" (let [[_ root work list threads rtlib] args
                    lines (vec (remove str/blank? (str/split-lines (slurp list))))
+                   ;; the bar's list, read and checked before the emission (A1-3)
+                   known (try (bar-list root)
+                              (catch arbace.lang.ExceptionInfo e
+                                (println (str "core.kernel llvm-direct: FAIL the bar's list: " (.getMessage e) " (nothing emitted)"))
+                                (System/exit 2)))
+                   whole (remove str/blank? (str/split (or (System/getenv "DIRECT_BAR_WHOLE") "") #","))
                    t0 (System/currentTimeMillis)
-                   rows (direct root work lines (Long/parseLong threads) (not-empty rtlib))]
+                   rows (direct root work lines (Long/parseLong threads) (not-empty rtlib))
+                   verdicts (bar-verdicts known rows whole)]
                (spit (str work "/direct.tsv")
-                     (apply str (for [[id v why bp n ms] rows]
+                     (apply str (for [[id v why bp n ms] rows
+                                      :let [mis (remove composed-refusal? bp) refs (filter composed-refusal? bp)]]
                                   (str id "\t" (name v) "\t" (tsv-esc why) "\t"
-                                       (cond (nil? bp) "" (empty? bp) "ok" :else (tsv-esc (str (count bp) ": " (str/join " | " bp))))
+                                       (cond (nil? bp) "" (empty? bp) "ok"
+                                             :else (tsv-esc (str/join " | " (concat (when (bar-byte-for-byte? bp) ["ok"])
+                                                                                    (when (seq mis) [(str (count mis) ": " (str/join " | " mis))])
+                                                                                    (map refusal-text refs)))))
                                        "\t" n "\t" ms "\n"))))
                (doseq [[id v why] rows :when (#{:fail :throw :heavy :unit} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
-               (doseq [[id v _ bp] rows :when (seq bp)] (println (str "   BAR " id ": " (count bp) ": " (first bp))))
+               ;; the bar (judges-named-3-1223): a mismatch fails the verb unless test/core/kernel/llvm-direct-bar.tsv records it, a
+               ;; refusal on the composed path unless it is recorded refused, a recorded module with neither now is stale (bar-verdicts)
+               (doseq [[l _] verdicts] (println l))
                (println (str "core.kernel llvm-direct: " (count rows) " modules, "
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
-                             "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, " (count (filter #(seq (nth % 3)) rows)) " not; "
+                             "; the bar: " (count (filter #(bar-byte-for-byte? (nth % 3)) rows)) " byte for byte, "
+                             (count (filter #(seq (remove composed-refusal? (nth % 3))) rows)) " not, "
+                             (count (filter #(some lowering-refusal? (nth % 3)) rows)) " refused on the composed path, "
+                             (count (filter #(some (fn [p] (and (composed-refusal? p) (not (lowering-refusal? p)))) (nth % 3)) rows)) " refused by its link; "
                              (reduce + 0 (map #(nth % 4) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
                ;; link-unresolved.edn's stale rows (833's review, L1): named, and failing the verb (837's review, L2)
                (doseq [[id nm] (sort (:stale (meta rows)))]
                  (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: link-unresolved.edn's row to remove")))
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
-               (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows)))) 1 0)))
+               (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows))) (some second verdicts)) 1 0)))
     ;; census LIST OUT (llvm-direct-real-1223, §59): LIST's modules emitted whole and function by function, OUT a line each
     "census" (let [[_ list out] args] (census list out) (System/exit 0))
     (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB] | census LIST OUT") (System/exit 2))))

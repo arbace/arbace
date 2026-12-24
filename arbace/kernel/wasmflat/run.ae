@@ -15,6 +15,7 @@
                                 difference. MANAGED, the managed side's run of the scripts (CR11-W48): a row refused as a
                                 managed unit's takes its verdict from it"
   (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as c]
             [arbace.kernel.wasm :as kw]
             [arbace.kernel.wasmflat :as wf]
             [arbace.kernel.llvm.emit :as emit]
@@ -36,7 +37,10 @@
 (defn- esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
 (defn- tsv [path] (for [l (str/split-lines (slurp path)) :when (not (str/blank? l))] (vec (str/split l #"\t" -1))))
 (defn- unhex ^String [^String h] (String. (.parseHex (java.util.HexFormat/of) h) "UTF-8"))
-(defn- plans-of [f] (for [[nm plan mods] (tsv f)] {:name nm :plan plan :mods mods :slug (.getName (java.io.File. ^String mods))}))
+(defn- plans-of
+  "The plans' lines NAME PLAN MODS [REGS], REGS the script's ;;regs line's mode (bin/lib/core/regs-premise, unwind-loops-1224)."
+  [f]
+  (for [[nm plan mods regs] (tsv f)] {:name nm :plan plan :mods mods :slug (.getName (java.io.File. ^String mods)) :regs (when-not (str/blank? regs) regs)}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a script's modules
@@ -193,7 +197,7 @@
         lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)]
     (norm-objs ((requiring-resolve 'arbace.c.build/link-text) (into all (map #(lib-fragment lib %) srcs)) :libc-start true))))
 
-(defn- unit-row [ctx work isa {:keys [slug] nm :name :as p}]
+(defn- unit-row [ctx work isa {:keys [slug regs] nm :name :as p}]
   (let [t0 (System/currentTimeMillis)
         {:keys [rows frags mods]} (wast/with-profile nm #(walk p))
         run (vec (filter :thunk rows))
@@ -204,7 +208,11 @@
     (spit (str f ".core") text)
     (spit (str f ".cmds") (binding [*print-length* nil] (pr-str rows)))
     (let [st (when isa
-               (let [[img st] (binding [n/*isa* (n/isa-table isa)] (n/emit-unit (k/read-unit text)))]
+               ;; the mutant icall-max8: the emitter's own control of a bound (calls through a pointer cut past max-icands, not
+               ;; max-tcands): the floor's control of a cut held by its cause (wasm-diff-2-1224)
+               (let [[img st] (binding [n/*isa* (n/isa-table isa) n/*regs-mode* (if regs (n/regs-of regs) n/*regs-mode*)
+                                        n/*abi-mutants* (cond-> n/*abi-mutants* (= wf/*mutant* :icall-max8) (conj :icall-max8))]
+                                (n/emit-unit (c/read-flat text)))]
                  (spit (str f ".img") img)
                  (n/write-key! (str f ".img") img st)
                  (spit (str f ".img.tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (esc why) "\n"))))
@@ -332,13 +340,13 @@
         (vswap! total #(merge-with + % c))
         (vswap! bad + (count dif))
         (vswap! nman + man)
-        (println (str "   " (if (seq dif) "FAIL" "ok  ") " " (short nm) (if own? " (not in the record: by its own values)" "") ": " (:equal c 0) " equal, " (:different c 0) " different, " (:refused c 0) " refused"
+        (println (str "   " (if (seq dif) "FAIL" "ok  ") " " (short nm) (if own? " (not in the record: by its own values)" "") ": " (:equal c 0) " equal, " (:different c 0) " different, " (:refused c 0) " refused by the lowering"
                       (when (:unjudged c) (str ", " (:unjudged c) " unjudged"))
                       (when (pos? man) (str "; " man " of them the managed side's"))
                       (when (:refused c) (str " (" (str/join ", " (for [[k n] (sort (frequencies (for [[_ res why] rows :when (= res :refused)] (first (str/split why #":")))))] (str n " " k))) ")"))))
         (doseq [[id res why] (take 5 dif)] (println (str "        " id " " (name res) " " why " (the record: " (some-> (rec id) name) ")")))))
     (println (str "core.wasm flat " side ": " (count us) " scripts, " (:equal @total 0) " verdicts equal to the record, " (:different @total 0) " different, "
-                  (:refused @total 0) " refused, " (:unjudged @total 0) " unjudged (a result no assertion expects)"
+                  (:refused @total 0) " refused by the lowering, " (:unjudged @total 0) " unjudged (a result no assertion expects)"
                   (when (pos? (long @nman)) (str "; " @nman " verdicts the managed side's (CR11-W48)"))))
     (zero? (long @bad))))
 

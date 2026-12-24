@@ -1,0 +1,147 @@
+;; The namespaces a step's entry points require, against its inputs (gate-inputs-1224; a tool: bin/lib/tools.bash's arbace_tool).
+;;
+;; Usage: load-inputs.ae TABLE ROOT TRACKED [EXCEPTIONS [STEP]]
+;;   EXCEPTIONS {STEP {PATH WHY}}: what the step is known not to load (PATH a file, or a directory ending in /).
+;;   TABLE the steps' table, ROOT the checkout, TRACKED a file of `git ls-files`. Prints STEP, the file and the file that
+;;   requires it, a tab between, for each file a step's entry points load and its inputs do not hold; then nothing else.
+;;
+;; A step is read when its :cmd or :audit-cmd runs `bin/core-kernel VERB` or a script of bin/lib/core/. Its text: VERB's branches of bin/core-kernel's case, the functions of bin/core-kernel they call, and the
+;; files of bin/lib/core/ named in any of these, read through; comment lines apart. Its entry points: the namespaces and the
+;; checkout's .ae files that text names. Their closure: each file's ns form, `load`s and top-level `require`s; no run. The
+;; inputs, the groups expanded, are the planner's own reading (gate.plan/expand and /matching). Not counted: arbace/lang/
+;; (compiled into the executable, never read from the checkout). Not seen: what a text computes, `requiring-resolve`, and the
+;; scripts under bin/ other than bin/core-kernel (their verbs share a file).
+(require 'gate.plan '[arbace.string :as str])
+
+(def expand @#'gate.plan/expand)
+(def matching @#'gate.plan/matching)
+
+(def table-file (nth *command-line-args* 0))
+(def root (nth *command-line-args* 1))
+(def tracked (set (str/split-lines (slurp (nth *command-line-args* 2)))))
+(def exc (let [f (nth *command-line-args* 3 nil)] (if f (read-string (slurp f)) {})))
+(def only (nth *command-line-args* 4 nil))
+(defn excused? [step f] (some (fn [[p _]] (or (= p f) (and (str/ends-with? p "/") (str/starts-with? f p)))) (get exc step)))
+
+(def table (read-string (slurp table-file)))
+
+(defn code-lines
+  "TEXT without its comment lines and the comments after code"
+  [text]
+  (str/join "\n" (for [l (str/split-lines text) :when (not (re-find #"^\s*#" l))] (str/replace l #"\s#\s.*$" ""))))
+
+(def kernel (if (contains? tracked "bin/core-kernel") (str/split-lines (slurp (str root "/bin/core-kernel"))) []))
+
+;; bin/core-kernel's functions, NAME to text: from NAME() to the first line that is } alone, or the one line
+(def functions
+  (loop [ls kernel, acc {}]
+    (if-let [l (first ls)]
+      (if-let [[_ n] (re-find #"^([A-Za-z_][A-Za-z0-9_]*)\(\) *\{" l)]
+        (if (re-find #"\}\s*(#.*)?$" l)
+          (recur (rest ls) (assoc acc n l))
+          (let [[body more] (split-with #(not (re-find #"^\}" %)) (rest ls))]
+            (recur more (assoc acc n (str/join "\n" (cons l body))))))
+        (recur (rest ls) acc))
+      acc)))
+
+;; the branches of the verbs' case: VERB to text, from "  VERB)" to the line that ends it with ;;
+(def branches
+  (loop [ls (drop-while #(not (re-find #"^case \$\{1:-" %)) kernel), acc {}]
+    (if-let [l (first ls)]
+      (if-let [[_ vs] (re-find #"^  ([a-z0-9][a-z0-9|_-]*)\)" l)]
+        (let [[body more] (split-with #(not (re-find #";;\s*(#.*)?$" %)) ls)
+              text (str/join "\n" (concat body (take 1 more)))]
+          (recur (rest more) (reduce #(assoc %1 %2 text) acc (str/split vs #"\|"))))
+        (recur (rest ls) acc))
+      acc)))
+
+(def script-text
+  (memoize (fn [p] (if (contains? tracked p) (code-lines (slurp (str root "/" p))) ""))))
+
+(defn texts
+  "the texts of a step's verbs and drivers: [NAME TEXT] pairs. KEPT (the command says --kept): a verb's script NAME is read
+  as NAME-kept where there is one, which the verb's branch runs instead"
+  [verbs drivers kept]
+  (loop [todo (concat (for [v verbs] [:verb v]) (for [d drivers] [:file d])), seen #{}, out []]
+    (if-let [[kind n :as k] (first todo)]
+      (if (seen k)
+        (recur (rest todo) seen out)
+        (let [text (case kind
+                     :verb (code-lines (get branches n ""))
+                     :fn (code-lines (get functions n ""))
+                     :file (script-text n))
+              more (concat
+                    (for [f (re-seq #"(?<![A-Za-z0-9_./-])[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_=./-])" text)
+                          :when (contains? functions f)] [:fn f])
+                    (for [[_ f] (re-seq #"(bin/lib/core/[A-Za-z0-9_.-]+[A-Za-z0-9_-])" text) :when (contains? tracked f)
+                          :when (not (and kept (= kind :verb) (tracked (str f "-kept"))))] [:file f])
+                    (for [[_ v] (re-seq #"bin/core-kernel\"? +([a-z0-9][a-z0-9_-]*)" text)] [:verb v]))]
+          (recur (concat (rest todo) more) (conj seen k) (conj out [n text]))))
+      out)))
+
+(defn ns-file
+  "the tracked file of namespace NS, or nil"
+  [ns]
+  (let [base (str/replace (str/replace (str ns) "-" "_") "." "/")]
+    (first (filter tracked [(str base ".ae") (str "test/" base ".ae") (str "tools/" base ".ae")]))))
+
+(defn entries
+  "the files TEXT names as Arbace's code: a namespace after -m or written out, a .ae file of the checkout"
+  [text]
+  (concat
+   (keep (fn [[_ n]] (ns-file n)) (re-seq #"(?<![A-Za-z0-9_./-])(arbace(?:\.[a-z0-9][a-z0-9_-]*)+)" text))
+   (keep (fn [[_ n]] (ns-file n)) (re-seq #"(?<![A-Za-z0-9_-])-m +([a-z][a-z0-9_.-]*)" text))
+   (filter tracked (map second (re-seq #"(?:\$\{?root\}?/|\$\{?main\}?/|(?<![A-Za-z0-9_./$-]))((?:arbace|test|tools)/[A-Za-z0-9_./-]*\.ae)(?![A-Za-z0-9_])" text)))))
+
+(defn libspecs
+  "the namespaces a libspec of :require, :use or require names, a prefix list's too"
+  [spec]
+  (cond (symbol? spec) [spec]
+        (and (seqable? spec) (symbol? (first spec)))
+        (let [[p & more] spec]
+          (if (or (empty? more) (keyword? (first more)))
+            [p]
+            (for [m more, n (libspecs m)] (symbol (str p "." n)))))
+        :else []))
+
+(def requires
+  (memoize
+   (fn [p]
+     (let [text (slurp (str root "/" p))
+           ;; the ns form: from its line to the reader's end of it
+           at (re-matcher #"(?m)^\(ns[\s]" text)
+           form (when (.find at)
+                  (binding [*read-eval* false, *default-data-reader-fn* (fn [_ v] v)]
+                    (read-string {:read-cond :allow} (subs text (.start at)))))
+           named (for [clause (filter seq? form) :when (#{:require :use} (first clause))
+                       spec (rest clause) :when (not (keyword? spec))
+                       n (libspecs spec)] n)
+           top (map second (re-seq #"(?m)^\(require +'\[?([a-z][a-z0-9_.-]*)" text))
+           dir (subs p 0 (inc (.lastIndexOf p "/")))
+           loads (for [[_ f] (re-seq #"(?m)^\(load +\"([^\"]+)\"" text)
+                       :let [q (if (str/starts-with? f "/") (str (subs f 1) ".ae") (str dir f ".ae"))]
+                       :when (tracked q)] q)]
+       (distinct (concat (keep ns-file (concat named top)) loads))))))
+
+(defn closure
+  "the files ENTRIES load, each with the file that names it first: {FILE BY}"
+  [entries]
+  (loop [todo (vec (for [[f by] entries] [f by])), seen {}]
+    (if-let [[f by] (peek todo)]
+      (if (contains? seen f)
+        (recur (pop todo) seen)
+        (recur (into (pop todo) (for [g (requires f)] [g f])) (assoc seen f by)))
+      seen)))
+
+(let [cache (atom {}), groups (:groups table)]
+  (doseq [s (:steps table)
+          :when (or (nil? only) (= only (str (:name s))))
+          :let [verbs (distinct (for [k [:cmd :audit-cmd], [_ v] (re-seq #"bin/core-kernel +([a-z0-9][a-z0-9_-]*)" (str (get s k)))] v))
+                drivers (distinct (for [k [:cmd :audit-cmd], f (re-seq #"bin/lib/core/[A-Za-z0-9_-]+" (str (get s k)))
+                                        :when (tracked f)] f))]
+          :when (or (seq verbs) (seq drivers))]
+    (let [es (for [[n text] (texts verbs drivers (str/includes? (str (:cmd s) " " (:audit-cmd s)) "--kept")), f (distinct (entries text))] [f n])
+          held (matching cache tracked (expand groups (concat (:inputs s) (mapcat :inputs (:parts s)))))]
+      (doseq [[f by] (sort (closure (reverse es)))
+              :when (not (or (held f) (str/starts-with? f "arbace/lang/") (excused? (:name s) f)))]
+        (println (str (:name s) "\t" f "\t" by))))))

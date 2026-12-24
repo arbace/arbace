@@ -32,7 +32,7 @@ t=$(mktemp -d "${TMPDIR:-$here/.tmp/tmp}/steps-test.XXXXXX") || exit 2
 n=0 bad=0
 ok() { n=$((n + 1)); echo "ok   $*"; }
 no() { n=$((n + 1)); bad=$((bad + 1)); echo "FAIL $*"; }
-r=$t/root; mkdir -p "$r"/{bin,test/gate,test/oracle,test/c/host,seed,jdk/javac,arbace,go,overlay,x509roots,tamago/goroot,tools/godump,core,.tmp/tmp,target/seed/amd64} "$t"/{goroot/{src,test,bin},jdk}
+r=$t/root; mkdir -p "$r"/{bin,test/gate,test/oracle,test/c/host,seed,jdk/javac,arbace,go,overlay,x509roots,tamago/goroot,tools/godump,core,.tmp/tmp,target/seed} "$t"/{goroot/{src,test,bin},jdk}
 cp -r "$here/bin/lib" "$r/bin/"; cp "$gate" "$r/bin/gate"; cp "$here/bin/gate-lane" "$here/bin/heavy-lock" "$r/bin/"; chmod +x "$r/bin/gate"
 for f in plan crops lanes clean; do cp "$here/test/gate/$f.ae" "$r/test/gate/"; done
 if [ -n "${STEPS_TEST_SED:-}" ]; then
@@ -47,8 +47,11 @@ mkdir -p "$r/lib" "$r/core/skip"; echo l > "$r/lib/a.txt"; echo z > "$r/core/ski
 echo go-toy > "$t/goroot/VERSION"; echo p > "$t/goroot/src/p.go"; echo q > "$t/goroot/test/q.go"
 tree() { (cd "$t/goroot" && find "$@" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64); }
 echo "$(tree VERSION src)  go-toy" > "$r/seed/goroot.sha256"; echo "$(tree test)" > "$r/seed/goroot-test.sha256"; echo "seed0  x" > "$r/seed/arbace-seed-go.tar.xz.sha256"
+# (stage 0 under this host's arch: under amd64/ alone, an arm64 host's gate found none and 50 checks failed at "the oracle
+# tier's hosts ... no plan", which names no cause; the Mac, 2026-12-24)
+case $(uname -m) in aarch64) arch=arm64 ;; *) arch=amd64 ;; esac; mkdir -p "$r/target/seed/$arch"   # (arbace_host_arch's)
 # (a symbolic link: a hard link has stage 0's age, and a gate running in this checkout prunes .tmp/tmp of files older than two days)
-ln -s "$exe" "$r/target/seed/amd64/arbace"; echo seed0 > "$r/target/seed/seed.sha256"
+ln -s "$exe" "$r/target/seed/$arch/arbace"; echo seed0 > "$r/target/seed/seed.sha256"
 echo n > "$r/target/seed/note"; printf 'of x\n%s 2 note\n' "$(sha256sum < "$r/target/seed/note" | cut -c1-64)" > "$r/target/seed/exes.sha256"
 fake() { printf '#!/bin/bash\n%s\n' "$2" > "$r/bin/$1"; chmod +x "$r/bin/$1"; }
 fake markers-check 'echo "markers: ok"'

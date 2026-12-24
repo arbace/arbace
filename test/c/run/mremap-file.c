@@ -1,5 +1,5 @@
 /* ci-run verdict: exit 0. A file's mapping that mremap grows is the file's still: its new pages the file's next ones, a shared one's
-   writes in the file; or the call is refused (EOPNOTSUPP, ci's) and the old mapping stands. Linux grows it. Before c-silent-2-1223
+   writes in the file; or the call is refused (EOPNOTSUPP, ci's until crt-diff-1224) and the old mapping stands. Linux grows it. Before c-silent-2-1223
    ci gave a private copy with zeros past its end. Checks itself. */
 #define _GNU_SOURCE
 #include <errno.h>

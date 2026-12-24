@@ -16,6 +16,8 @@
 #                                         get, invoke across modules; rows against test/wasm/eval-results.edn (--record rewrites the
 #                                         run's scripts' rows), every non-pass in a class of test/wasm/divergences-eval.edn, the
 #                                         negative controls of test/wasm/controls-eval.txt failing; WORK .tmp/wai/check
+#   bin/wai own                           test/wasm/own's scripts, planned and run as check's: every assertion of NAME.wast passes, its trap's
+#                                         message too, and every one of NAME-control.wast fails; essential runs it first
 #   bin/wai essential                     check --only test/wasm/essential-eval.txt
 #                                         every module the planner writes and every assert_invalid's module also validated by wai's
 #                                         own validator (WAS30 (a)), its verdict against arbace.wasm.valid's: valid/ rows, beside
@@ -90,7 +92,7 @@ edn() { arbace_tool -e "(let [c (read-string (slurp \"$corpora\"))] $1)"; }
 
 srcs_key() {
   { (cd "$root" && find go/arbace/wai.ae go/arbace/wai test/wasm/wai-driver -type f | LC_ALL=C sort | xargs sha256sum)
-    head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
+    (. "$root/bin/lib/repr-go-host.bash" && repr_go_printer_key); head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
 # the light driver: go/arbace/wai and test/wasm/wai-driver printed by repr/go (bin/build-go --print-only), built by TamaGo's go
@@ -229,6 +231,30 @@ check() {
   [ $fails = 0 ]
 }
 
+# own: bin/wai own. A script's modules are planned under the threads proposal's name, whose profile takes shared memories
+own() {
+  local work=$wai_dir/own f n bad=0 pass fail want
+  rm -rf "$work"; mkdir -p "$work"
+  for f in "$root"/test/wasm/own/*.wast; do printf 'testsuite/proposals/threads/own/%s\t%s\n' "${f##*/}" "$f"; done > "$work/scripts.list"
+  light
+  arbace_tool -m arbace.wasm.check plan "$work/scripts.list" "$work" > "$work/plan.log" || { cat "$work/plan.log" >&2; return 1; }
+  GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout 60 "$wai_exe" wast "$work/plans.list" "$work/rows.raw" > "$work/run.log" || { cat "$work/run.log" >&2; return 1; }
+  for f in "$root"/test/wasm/own/*.wast; do
+    n=${f##*/}
+    # the rows of its assertions, by command and by message; the modules' must pass in both
+    pass=$(grep -c "^\[\"[a-z]*/proposals/threads/own/$n#[0-9]*\" :pass" "$work/rows.raw" || true)
+    fail=$(grep "^\[\"[a-z]*/proposals/threads/own/$n#" "$work/rows.raw" | grep -vc '" :pass' || true)
+    want=$(grep -c '^(assert_' "$f")
+    case $n in
+      *-control.wast) if [ "$fail" -ge "$want" ]; then echo "wai own: control $n: its $want assertions fail, as they must"
+                      else echo "FAIL: wai own: control $n: $fail of $want assertions fail"; bad=1; fi ;;
+      *) if [ "$fail" = 0 ] && [ "$pass" -gt "$want" ]; then echo "wai own: $n: $want assertions pass ($pass rows)"
+         else echo "FAIL: wai own: $n: $pass rows pass, $fail do not"; grep "/$n#" "$work/rows.raw" | grep -v '" :pass'; bad=1; fi ;;
+    esac
+  done
+  [ $bad = 0 ]
+}
+
 . "$root/bin/lib/wai/go-run.bash"
 . "$root/bin/lib/wai/aot.bash"
 . "$root/bin/lib/wai/web.bash"
@@ -261,7 +287,8 @@ case ${1:-} in
     shift; record=; only=; aot=
     while [ $# -gt 0 ]; do case $1 in --record) record=1; shift ;; --only) only=$2; shift 2 ;; --aot) aot=1; shift ;; *) echo "wai check: $1?" >&2; exit 2 ;; esac; done
     check "$record" "$only" ;;
-  essential) check "" "$root/test/wasm/essential-eval.txt" ;;
+  own) own ;;
+  essential) own; check "" "$root/test/wasm/essential-eval.txt" ;;
   aot-essential) aot=1; check "" "$root/test/wasm/essential-aot.txt" ;;
   divergences)
     if [ "${2:-}" = --aot ]; then r=${3:-$aot_results}; judge "$r" "$r" "$aot_classes" "" "" aot

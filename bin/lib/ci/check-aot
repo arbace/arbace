@@ -1,8 +1,8 @@
 #!/bin/bash
 # ci's AOT check (doc/C23-SURVEY.md §7, "As built: C6 (write-ahead)"; CS13 (a)): every program of the run corpora
 # read by repr/c, checked, linked with musl 1.2.6's forms and built into its node program as bin/ci check does, then
-# translated by cf2g (arbace.c.cf2g) into Go forms over go/arbace/ci and go/arbace/crt, printed by repr/go and built
-# by TamaGo's go, in shards of programs (one package each, a shard one executable); each program run with an empty
+# compiled by cf2g (arbace.c.cf2g, through the core's flat dialect) into Go forms over
+# go/arbace/ci and go/arbace/crt, printed by repr/go and built by TamaGo's go, in shards of programs (one package each, a shard one executable); each program run with an empty
 # standard input (a ci-run row's test/c/run/NAME.stdin when there: ci_stdin), no arguments, 10 s (more for the programs of test/c/check-budget.edn, CS216), its status and standard output's SHA-256 against gcc 15.2's -O0 run
 # (test/c/ref-gcc15.edn), every program that does not pass in a class of test/c/divergences-aot.edn or
 # test/c/divergences.edn (cf2g's judge); and against the interpreted check's runs (CI_INTERP: CORPUS/run.tsv, the
@@ -68,6 +68,11 @@ work=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir CI_AOT_WORK "${CI_AO
 # the interpreted side: this run's (CI_AOT_NODES), else CI_INTERP's directory when named, else none: not compared (CS214, R3:
 # bin/ci check's scratch, .tmp/ci-check, has no key and may be an older state or a subset)
 if [ -n "${CI_AOT_NODES:-}" ]; then interp=${CI_INTERP:-$work/interp}; else interp=${CI_INTERP:-}; fi
+# the translation's memory limit (aot-mem-1224): a process holds 1.2 to 1.7 GB live (the crop, the kernel evaluated, three threads), so
+# under the old 1800MiB its collector ran back to back: test/c/essential-aot.txt's 178 programs, no library unit kept, 2,933 CPU s and
+# 2,149 MiB at the peak; under 4GiB 2,016 CPU s and 3,620 MiB. In the gate capped at the step's admission (bin/gate-policy). The
+# coverage route (compile1), a process a program and CI_JOBS of them at once, keeps 1800MiB
+memlimit=${CI_GOMEMLIMIT:-$("$root/bin/gate-policy" mem 4GiB)}
 threads=${CI_THREADS:-3}
 jobs=${CI_JOBS:-4}; [ "$jobs" -gt 4 ] && jobs=4
 gop=${CI_GO_P:-2}
@@ -95,7 +100,7 @@ compile1() {
   rw=$(mktemp -d "$work/compile.XXXXXX")
   printf '%s\n' "$1" > "$rw/one.list"
   c=$(cover_env ci-cf2g "$id")
-  (cd "$root" && export "$c" && env -u ARBACE_PATH_FIRST -u ARBACE_NO_AOT -u ARBACE_NO_IMAGE GOMAXPROCS=4 GOMEMLIMIT=${CI_GOMEMLIMIT:-1800MiB} \
+  (cd "$root" && export "$c" && env -u ARBACE_PATH_FIRST -u ARBACE_NO_AOT -u ARBACE_NO_IMAGE ARBACE_PATH="$root" GOMAXPROCS=4 GOMEMLIMIT=${CI_GOMEMLIMIT:-1800MiB} \
      "$cexe" -m arbace.c.cf2g compile-list test/c/host "$rw" "$rw/one.list" 1) > "$rw/log" 2>&1
   cover_settle ci-cf2g "$id"
   [ -d "$rw/progs/$pkg" ] && mv "$rw/progs/$pkg" "$mod/progs/$pkg"
@@ -119,7 +124,8 @@ export CI_AOT_LIB=${CI_AOT_LIB:-${root%%/.tmp/worktrees/*}/.tmp/ci-aot-lib}
 module() {
   "$root/bin/ci" cirun-build --ensure > "$work/cirun-build.log" 2>&1 || { cat "$work/cirun-build.log"; exit 1; }
   rm -rf "$mod"; mkdir -p "$mod/progs" "$mod/shard"
-  cp -r "$root/.tmp/ci/go/ci" "$root/.tmp/ci/go/crt" "$root/.tmp/ci/go/emu" "$root/.tmp/ci/go/x86i" "$root/.tmp/ci/go/cix86" "$mod/"
+  # .tmp/ci/go read under cirun-build's lock, shared (bin/lib/atomic-build.bash; this script holds no builder's lock)
+  . "$root/bin/lib/atomic-build.bash" && ab_read "$root/.tmp/ci/build.lock" ci-check-aot cp -r "$root/.tmp/ci/go/ci" "$root/.tmp/ci/go/crt" "$root/.tmp/ci/go/emu" "$root/.tmp/ci/go/x86i" "$root/.tmp/ci/go/cix86" "$mod/" || exit 1
   printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
   # the prebuilt libraries' units (RES34, arbace.c.aotlib: CI_AOT_LIB above) as arbace/cilib/...
   mkdir -p "$CI_AOT_LIB"; ln -sfn "$CI_AOT_LIB" "$mod/cilib"
@@ -170,7 +176,7 @@ if [ -z "$judge" ]; then
         export -f compile1 cover_env cover_settle; export work root mod cexe ARBACE_COVER_DIR
         tr '\n' '\0' < "$s.list" | xargs -0 -P "$jobs" -I{} bash -c 'compile1 "$1"' _ {} > "$mod/nodes.tsv" 2> "$s.compile.log"
       else
-      (cd "$root" && GOMAXPROCS=4 GOMEMLIMIT=${CI_GOMEMLIMIT:-1800MiB} arbace_tool -m arbace.c.cf2g compile-list test/c/host "$mod" "$s.list" "$threads") > "$s.compile.log" 2>&1
+      (cd "$root" && GOMAXPROCS=4 GOMEMLIMIT=$memlimit arbace_tool -m arbace.c.cf2g compile-list test/c/host "$mod" "$s.list" "$threads") > "$s.compile.log" 2>&1
       fi
       [ -f "$mod/nodes.tsv" ] && cat "$mod/nodes.tsv" >> "$d/nodes.tsv" && rm -f "$mod/nodes.tsv"
       # the shard's executable: a main naming each translated package
@@ -205,7 +211,7 @@ if [ -z "$judge" ]; then
         run1() { # ID PKG
           local rd st sum
           rd=$(mktemp -d "$work/run.XXXXXX")
-          (cd "$rd" && { [ -z "${ARBACE_COVER_DIR:-}" ] || export "$(cover_env ci-aot "$1")"; } \
+          (cd "$rd" && ci_close && { [ -z "${ARBACE_COVER_DIR:-}" ] || export "$(cover_env ci-aot "$1")"; } \
              && timeout "$(( $(ci_budget "$1") * cover_x ))" "$exe" "$2" < "$(ci_stdin "$1" "$work/empty-stdin")" > out 2> err); st=$?
           cover_settle ci-aot "$1"
           [ $st = 124 ] && st=timeout
@@ -215,7 +221,7 @@ if [ -z "$judge" ]; then
           # the interpreted run of the same node program (tools/cirun), diffcheck's other side
           if [ -n "${CI_AOT_NODES:-}" ] && [ -f "$mod/progs/$2/prog.nodes" ]; then
             rd=$(mktemp -d "$work/run.XXXXXX")
-            (cd "$rd" && timeout "$(ci_budget "$1")" "$cirun" "$mod/progs/$2/prog.nodes" < "$(ci_stdin "$1" "$work/empty-stdin")" > out 2> err); st=$?
+            (cd "$rd" && ci_close && timeout "$(ci_budget "$1")" "$cirun" "$mod/progs/$2/prog.nodes" < "$(ci_stdin "$1" "$work/empty-stdin")" > out 2> err); st=$?
             [ $st = 124 ] && st=timeout
             printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" "$(grep -m1 '^\(cirun: \(fault\|internal\)\|fatal error: \|runtime: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')" >> "$ilog.$BASHPID"
             rm -rf "$rd"
@@ -223,7 +229,7 @@ if [ -z "$judge" ]; then
         }
         ilog=$work/interp/$id/run.tsv
         mkdir -p "$work/interp/$id"
-        export -f run1 ci_budget ci_stdin cover_env cover_settle; export work exe mod ilog cirun root cover_x
+        export -f run1 ci_close ci_budget ci_stdin cover_env cover_settle; export work exe mod ilog cirun root cover_x
         # ID PKG lines (an id may hold spaces): the package names the program, the id is looked up again
         [ -x "$exe" ] && cut -f2 "$s.built" | xargs -P "$jobs" -I{} bash -c 'run1 "$(awk -F"\t" -v p="$1" '"'"'$2 == p {print $1}'"'"' "$2")" "$1"' _ {} "$s.built" >> "$d/run.tsv"
         for f in "$ilog".[0-9]*; do [ -f "$f" ] && cat "$f" >> "$ilog" && rm -f "$f"; done
@@ -242,7 +248,7 @@ if [ -z "$judge" ]; then
              && awk -F'\t' -v i="$i" '$1 == i && $2 == "timeout" {f = 1} END {exit !f}' "$ilog" \
              && grep -qF "[\"$i\" :pass " test/c/check-linux-amd64.edn; then
             rd=$(mktemp -d "$work/run.XXXXXX")
-            (cd "$rd" && timeout "$(ci_budget "$i")" "$cirun" "$mod/progs/$p/prog.nodes" < "$work/empty-stdin" > out 2> err); st=$?
+            (cd "$rd" && ci_close && timeout "$(ci_budget "$i")" "$cirun" "$mod/progs/$p/prog.nodes" < "$work/empty-stdin" > out 2> err); st=$?
             [ $st = 124 ] && st=timeout
             r=$(printf '%s\t%s\t%s\t%s\t%s' "$i" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" "$(grep -m1 '^\(cirun: \(fault\|internal\)\|fatal error: \|runtime: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')")
             rm -rf "$rd"

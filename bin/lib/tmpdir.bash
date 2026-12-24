@@ -28,3 +28,11 @@ if [ -n "$arbace_tmpdir_why" ]; then
 fi
 unset arbace_tmpdir_why
 mkdir -p "$TMPDIR"
+# Go's work directory on the checkout's filesystem (flat-build-atomic-1224; built as recommended, not ruled by the user): `go build
+# -o OUT` moves its link onto OUT by one rename only when its work directory ($GOTMPDIR, else $TMPDIR) is on OUT's filesystem, else
+# writes OUT afresh under its name, where a reader can find half a file (cmd/go/internal/work/shell.go, moveOrCopyFile). Every
+# builder's OUT is under the checkout's .tmp/ or target/ (a worktree's and the clean run's clone's under their own), so when
+# GOTMPDIR is unset it is the checkout's .tmp/tmp, whatever TMPDIR is. One given stays, an inherited one too: a worktree's or a clean
+# run's clone's script started from another checkout's environment keeps that one's GOTMPDIR (its own only in a fresh environment;
+# on one filesystem, still one rename). Go refuses a GOTMPDIR that does not exist.
+if [ -z "${GOTMPDIR:-}" ]; then export GOTMPDIR=$root/.tmp/tmp; mkdir -p "$GOTMPDIR"; fi

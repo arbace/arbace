@@ -9,6 +9,8 @@ and prints the state after it, a line "SEED.TEST ...", so the first line that di
 generator give the same program. Every program is deterministic by the Java language specification: no identity hash, no time,
 no thread; loops are bounded and a counter of fuel ends what grows; a NullPointerException, a ClassCastException and an
 initializer's error print their class alone (their messages are the JVM's), the others their message too.
+Every value counts: a local variable is taken into a sum when its block ends (see; at once when nothing reads it), and so is what the caps on lines and on the
+trace cut; each test prints the sum, "seen N" (gen-seeds-1224: 3 locals of 10 were computed and read by nothing).
 A random statement or expression may do anything to the state its neighbours read: Java orders all of it (JLS 15.7).
 --fixture prints the seed's program as a class of test/j2g/fixtures/java: its tests are the methods tA, tB, ..., each giving the
 lines it would print as one string, of what the fixtures' small world has (no collections).
@@ -43,6 +45,12 @@ class V:
 
     def __init__(self, name, ty, w=True, cap=False):
         self.name, self.ty, self.w, self.cap = name, ty, w, cap
+
+
+def see(v):
+    """the variable's value into the test's sum"""
+    return "see(%s);" % ("Arrays.toString(%s)" % v.name if v.ty.endswith("[]") else
+                         "%s == null ? \"-\" : %s.x + \" \" + %s.y + \" \" + %s.n" % ((v.name,) * 4) if v.ty == "C0" else '"" + ' + v.name)
 
 
 class Gen:
@@ -437,6 +445,12 @@ class Gen:
             out += ls
             if not done:
                 break
+        for v in self.env[mark:]:
+            at = [i for i, l in enumerate(out) if re.search(r"\b%s\b" % v.name, l)]
+            if len(re.findall(r"\b%s\b" % v.name, "\n".join(out))) == 1:  # read by nothing: at once, the block may end early
+                out.insert(at[0] + 1, "  " * ind + see(v))
+            elif done:
+                out.append("  " * ind + see(v))
         del self.env[mark:]
         return out, done
 
@@ -706,7 +720,7 @@ class Gen:
             out.append("      %s;" % ("super(%s)" % self.e("int", 2) if sup else "super()") if not self.p(.3) or not sup else "      this(a, %s);" % self.e("long", 1))
             self.sup = False
             self.env += flds
-            out += ["      tick();", "      %s" % self.effect(2), "      tr(\"%s\" + m(1));" % c, "    }"]
+            out += ["      tick();", "      %s" % self.effect(2), "      see(\"\" + o%s);" % c, "      tr(\"%s\" + m(1));" % c, "    }"]
             self.env = [V("a", "int", True, False), V("b", "long", True, False)]
             out.append("    %s(int a, long b) {" % c)
             self.sup = True
@@ -747,8 +761,9 @@ class Gen:
                 out.append("  interface Fi%s { %s ap(int v); }" % (c, t))
         out += ["  static int fuel = 500;", "  static int line = 0;", "  static StringBuilder trace = new StringBuilder();",
                 "  static void tick() { if (--fuel < 0) throw new Stop(); }",
-                "  static void tr(String s) { if (trace.length() < 200) trace.append(s).append(' '); }",
-                "  static void p(String s) { if (line++ < 60) System.out.println(\"%d. \" + s); }" % s,
+                "  static int seen = 0;", "  static void see(String s) { seen = seen * 31 + s.hashCode(); }",
+                "  static void tr(String s) { if (trace.length() < 200) trace.append(s).append(' '); else see(s); }",
+                "  static void p(String s) { if (line++ < 60) System.out.println(\"%d. \" + s); else see(s); }" % s,
                 "  static String cut(String s) { return s != null && s.length() > 40 ? s.substring(0, 12) + s.hashCode() : s; }",
                 "  static boolean same(Object a, Object b) { return a == b || a != null && a.equals(b); }",
                 "  static int h(String s) { return s == null ? -1 : s.hashCode(); }",
@@ -778,6 +793,7 @@ class Gen:
     def program(self):
         body, tests, extra = [], [], []
         import_fam = families_of(self)
+        self.leaves = any(fam.__name__[2:] in LEAVES for fam in import_fam)
         n = self.ch([0, 1, 1]) if not self.fixture else 0 if self.families else 1
         funs = []
         for i in range(self.r.randint(0, 2)):
@@ -803,7 +819,7 @@ class Gen:
         out += frame + cls + funs + extra
         for t in tests:
             out += t
-        out += ["  static void end(int n) {", "    line = 0;", "    p(\"end\" + n + \" \" + trace);"] + end + ["    trace.setLength(0);", "  }",
+        out += ["  static void end(int n) {", "    line = 0;", "    p(\"end\" + n + \" \" + trace);", "    p(\"seen \" + seen);", "    seen = 0;"] + end + ["    trace.setLength(0);", "  }",
                 "  public static void main(String[] args) {"]
         for i in range(len(tests)):
             out.append("    fuel = 1000; line = 0; try { test%d(); } catch (Throwable e) { p(\"thrown \" + why(e)); } end(%d);" % (i, i))
@@ -831,7 +847,7 @@ def used(lines, text):
     while grew:
         grew = False
         for n, (ns, ls) in enumerate(items):
-            if n not in keep and (not ns or any(re.search(r"\b%s\b" % x, text) for x in ns) or "tick()" in ls[0] or "fuel" in ls[0] or "trace" in ls[0]):
+            if n not in keep and (not ns or any(re.search(r"\b%s\b" % x, text) for x in ns) or "tick()" in ls[0] or "fuel" in ls[0] or "trace" in ls[0] or "seen" in ls[0]):
                 keep.add(n)
                 text += "\n" + "\n".join(ls)
                 grew = True
@@ -852,12 +868,12 @@ def used(lines, text):
 def as_fixture(self, members, n, end):
     name = self.fixture
     t = "\n".join(members)
-    t = t.replace("  static void p(String s) { if (line++ < 60) System.out.println(\"%d. \" + s); }" % self.seed,
-                  "  static StringBuilder out = new StringBuilder();\n  static void p(String s) { if (line++ < 60) out.append(s.replace('\\n', '/')).append(\"; \"); }")
+    t = t.replace("  static void p(String s) { if (line++ < 60) System.out.println(\"%d. \" + s); else see(s); }" % self.seed,
+                  "  static StringBuilder out = new StringBuilder();\n  static void p(String s) { if (line++ < 60) out.append(s.replace('\\n', '/')).append(\"; \"); else see(s); }")
     out = ["package j2g.fixtures;", "", "import java.util.function.*;", "",
            "/** test/core/javadiff/gen.py --fixture %s%s %d: a random program (doc/core/SPEC.md §24.29), its answers in %s.out. */"
            % (name, " --families " + ",".join(self.families) if self.families else "", self.seed, name), "@SuppressWarnings(\"all\")", "public class %s {" % name, t,
-           "  static void end(int n) {", "    line = 0;", "    p(trace.toString());"] + end + ["    trace.setLength(0);", "  }"]
+           "  static void end(int n) {", "    line = 0;", "    p(trace.toString());", "    p(\"seen \" + seen);", "    seen = 0;"] + end + ["    trace.setLength(0);", "  }"]
     for i in range(n):
         out.append("  public static String t%s() { out.setLength(0); fuel = 1000; line = 0; try { test%d(); } catch (Throwable e) { p(\"thrown \" + why(e)); } end(%d); return out.toString(); }"
                    % (chr(65 + i), i, i))
@@ -868,7 +884,7 @@ def as_fixture(self, members, n, end):
 
 Gen.as_fixture = as_fixture
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from families import FAMILIES  # noqa: E402
+from families import FAMILIES, LEAVES  # noqa: E402
 
 
 def families_of(g):
@@ -904,6 +920,8 @@ def main(av):
         os.makedirs("%s/p%d" % (out, s), exist_ok=True)
         with open("%s/p%d/Main.java" % (out, s), "w") as f:
             f.write(t)
+        if g.leaves:  # a program that leaves a thread alive on purpose (families.LEAVES): judge.py reads the mark
+            open("%s/p%d/leaves" % (out, s), "w").close()
         total += g.c
         progs += Counter(list(g.c))
     if counts:
