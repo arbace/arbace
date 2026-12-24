@@ -1207,6 +1207,16 @@ table pointer. A primary base brings its own alignment, not a pointer's. A base 
 member, or provides a destructor or a copy assignment (one defaulted where it is declared does not count). A [[no_unique_address]] member with virtual bases takes their bytes too.
 An empty class of alignas(8) has 8 bytes. A member's own packed on a type made of a template's argument, no pointer, is ignored.
 
+**The generator's own constants are read under the analysis's state** (cpp-span-assign-1224; test/cpp/selftest/silent/const-again.cpp). A branch's or a switch's constant
+in the IR, and a static object's initializer, are folded while the code is written; a const variable is read there by its initializer analyzed again, in its own scope.
+That initializer may name a template's specialization, make a closure or call a builtin, `const bool b = X<T>::n == 4 && x > 2; if (b)`: the program's :state holds the
+templates and the counters for it. Without them such a unit was a crash, libstdc++'s floating_to_chars.cc among them.
+
+**Three picks of cpp-span-assign-1224.** `n > cap` whose operands have no operator of their own is the built-in operator, never `(n <=> cap) > 0`: where a built-in <=> applies
+so does the operator itself, which is no rewritten candidate ([over.match.best]/2.8). A member's object binds a reference ([over.match.funcs]/4): its const makes it worse than
+another reference without it, not than a parameter by value; where no function is best by the standard, the one g++ takes with its warning is taken (clang++ refuses). A constant
+variable that a conditional or a comma may name is no odr-use when the whole is read ([basic.def.odr]/4): `c ? k : S::m` needs no definition of S::m.
+
 **Refusals and limits of cpp-silent-1224.** A class of `ms_struct` layout with bit-fields is refused by name (before, laid out by the
 Itanium rules: ms-struct.cpp's 4 bytes, g++'s and clang's 12); without bit-fields it is taken, laid out by the Itanium rules.
 A call of a function declared with GNU's `error` attribute is refused by name
@@ -1229,7 +1239,38 @@ Open, for a later branch (main's word, a32a3ed's reviews of 9679b7ae7f and 4ed9b
 only, as it is mostly used, its dead call still written, so that the link fails loudly with it undefined where both compilers link
 (the rows define it); and `switch ((unsigned)x) { case -1: case 4294967295u: ; }` is not seen as a duplicate case value, clang refusing
 the IR then, so the program fails loudly. A constructor inherited through a virtual base, `struct V2 : virtual B2 { using B2::B2; }`,
-is refused, a limit (on main too). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
+is taken since cpp-inherit-virtual-1224 ([class.inhctor.init]/1 as CWG 2504 words it): the complete object's inheriting constructor,
+CI1, constructs the virtual base by the inherited constructor with the arguments, and the base-object one, CI2, takes no argument
+but the VTT (clang's CodeGenTypes::inheritingCtorHasParams; the mangled name keeps the parameters, `_ZN2V2CI22B2Ei`), so that a class
+derived from V2 constructs B2 itself: by B2(args) again when it inherits V2's constructors (`struct D : V2 { using V2::V2; }`, D's
+CI1 calling V2's CI2), by B2's default constructor or its own mem-initializer when its constructor calls V2's inherited one as a
+base's (`E(int x) : V2(x)`: x dropped, passed beyond CI2's parameters as clang writes the call); test/cpp/selftest/silent/inherit-virtual
+(main's probe, g++ 15.2's and clang++ 23's output and clang's definitions) and test/cpp/codegen/inherit-virtual, -2. A variadic
+constructor so inherited, which clang's CodeGen does not compile, is refused by name ("a variadic constructor of B2 inherited
+through a virtual base", inherit-virtual-va). An inheriting constructor hands a parameter of class type by value on to the base
+constructor as the same object, no copy or move (clang's EmitDelegateCallArg; g++'s alike): `N n(K(7), 8)` of `struct N : B { using
+B::B; }`, no virtual base, had printed `K(7) Km(207) B(207,8) ~K(207) ~K(7)` where both print `K(7) B(7,8) ~K(7)`, a silent wrong
+output on main before (silent/inherit-virtual-byvalue: main's byvalue.cpp, the lines both compilers print alike). Where the two
+compilers differ, named and not judged: a base's mem-initializer calling an inherited constructor whose arguments are dropped,
+`E(int n) : V(K(n), n)` with `V : virtual B { using B::B; }`, has its arguments evaluated by clang++ (`B() K(5) ~K(5) E`) and not
+by g++ (`B() E`); ours evaluates and drops them, as clang does (F's alike, `K(7) B(7,2) ~K(7) K(6) ~K(6) F` against g++'s `K(7)
+B(7,2) ~K(7) F`). And an inheriting constructor whose parameters repeat a class, `B(K a, K b)` inherited by V, is mangled
+`_ZN1VCI11BE1KS1_` by g++ and by ours (the base's name B a substitution candidate, abi/unqualified-name) and `_ZN1VCI11BE1KS0_` by
+clang++, which does not count it: ours links with itself, not with clang's objects for that symbol. A virtual base's virtual base
+(a58e's reading of c02d77a581): `struct V : virtual B { using B::B; }; struct W : virtual V { using V::V; }; W w(7);` constructs B
+by B(7) and V by its CI2, the virtual base nearest the class whose constructor is inherited taken (`:inh-vb`), and every virtual
+base between by its CI2 (`:mid`) -- B() had run, or, B without a default constructor, nothing, w.v unset; through a class
+derived from W and in a double diamond alike (silent/inherit-virtual-vbvb, -vbvb-nodef, -two). Where B has no default constructor,
+`struct Y : W { using W::W; }; Y y(8);` is g++'s `B(8)`, ours too; clang++ refuses it ("constructor inherited by 'Y' from base
+class 'B' is implicitly deleted"). The base whose inheriting constructor is made, at each step down, is the one a
+using-declaration of the class names (a58e's second reading of 41f4b08e29): `struct R : Q, W { using W::W; }` with Q and W both over
+B had given Q the inheriting constructor and W its default one, Q() never run, where both compilers print `B(5) Q() r 5 3`; older
+than the branch, without `virtual` too, `r -1 5 3` for `r 5 -1 3` (silent/inherit-virtual-named, -named-2, -named-plain,
+-named-order, -named-paths: a58e's p1, p3, p5, p6 and m3, the lines both compilers print). Open, for cpp-diff-6 (a58e's reading, older than the branch and without `virtual` too): a
+base constructor inherited through a class whose own constructor of the same parameters hides it one class further down
+(`using B::B;` beside V(int), then `using V::V;`) is refused as ambiguous, the hiding ([namespace.udecl]/15) judged for the class
+constructed alone (loud); `noexcept(V(1L))` of an inherited constructor is always true (silent); and V(1) is taken where another
+base has no default constructor, which g++ and clang++ call deleted (silent). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
 (`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
 "duplicate case value" or, the first label in source order that meets an earlier one a GNU range, "duplicate (or overlapping) case
 value". `__builtin_add_overflow` and its
@@ -1237,6 +1278,50 @@ siblings over `__int128` operands or results, which g++ and clang take, are refu
 of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses and clang takes, is refused too, as is an enumeration's. The rows of
 `test/cpp/selftest/silent-defaults.sh` link `silent/rt-stub.c`, whose `__cxa_throw` aborts: a throw, and a cleanup run as one
 unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 4`, `caught 5`, `end`).
+
+**noreturn in cpp-dead-case-1224.** The code generator reads a standard `[[noreturn]]` as it reads GNU's noreturn: a direct call of
+such a function ends its block with `unreachable`, as clang's EmitCall writes it, and ends a constant switch's case. A virtual call
+does not, whichever the spelling, since its overrider may return: g++ 15.2 prints `40` and `43` for
+`struct B { [[noreturn]] virtual void f(); }; struct C : B { void f() override { p(40); } };` called through a `B &` (clang++
+23 does too for `[[noreturn]]`, and dies after 40 for GNU's attribute; `silent/dead-case-virtual-*`). The checker keeps its old
+pattern, blind to the standard spelling, and it no longer matters there: g++ 15.2 refuses every function as the argument of a
+parameter typed as a pointer to a non-returning function (a typedef declared with GNU's noreturn, template/pr34938-1.C's): a
+specialization, GNU's noreturn, the standard one and a plain function alike, as `S<g>` of `template <fptr> struct S` and
+through `bar<g>` and `&bar<g>`. template.ae's noret-check! refuses always where the argument is a function's name, plain or
+with & (main's review of fd51800e90; it had taken GNU's spelling; clang++ 23 takes that one and refuses the others;
+`test/cpp/selftest/noreturn/`). Still taken where g++ refuses: `S<(g)>`, a cast of the function, `S<0>`, a constexpr pointer to it
+and a default argument that is one. A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first
+declaration must say it) is not given.
+
+**Function types by another road (cpp-decltype-function-1224).** A declarator whose type is a function type by another road than a
+function declarator of its own declares a function ([dcl.fct]/16), as g++ and clang++ make it: `decltype(f) g;` of a function f
+([dcl.type.decltype]/1.3), a typedef or an alias of a function type or of such a decltype (`F g;`, `using A = decltype(nf); A g;`),
+an alias template's specialization (`id<int(int)> g;`), a member typedef of a class template's specialization (`rp<int(int)>::type g;`),
+at namespace scope, in a namespace, at block scope, extern, as a member (`F f;`, `decltype(nf) h;`, `static F s;`), as a virtual member
+(`virtual F q;`, `virtual decltype(nf) r;`, and `virtual F p = 0;`, the pure-specifier) and as a friend (`friend F fr;`,
+`friend decltype(nf) fr2;`, a FriendDecl of the parser's, no member). Before, the parser saw through a typedef of a function type
+alone, and a friend's or a decltype's declaration was a variable: `decltype(pf) u1;` one byte, called as a function, wrong code and
+no refusal. The function's noexcept is its type's ([except.spec]/1): decltype's function's, and an alias's or a typedef's of such a
+decltype (`using A = decltype(nf); A g;`). A parameter of such a type is a pointer ([dcl.fct]/5), as it was. One that acquires its
+function type through a template argument is ill-formed ([temp.spec.general]/8) and refused by name, "declared with the function
+type": `T m;` of `A<int(int)>`, a member typedef's `F m;` of `W<int(int)>`, a block's `T x;` of `f<int(int)>()`, a member class's
+`T m;` of `O<int(int)>::I`, a local class's of `f<int(int)>()`, a variable template's `T vt;` of `vt<int(int)>`. The address of a
+function template's specialization is taken, by a template-id that names one (`&g<false>`, `&h<int>`, `auto t = &h<long>;`,
+[temp.arg.explicit]/4) or deduced from the target type (`int (*s)(int) = &h;`, [over.over]/2); before, "codegen: lvalue" and "call
+of a non-function". `typeid(&S::m)` was cured before, by cpp-headers-3-1224's member pointers' type_info. A qualified declarator
+of such a type redeclares its namespace's function (`decltype(nf) N::g;`, `F N::h;`, then defined), as g++ and clang++ take it
+(main's run); a class's member so declared out of its class is no definition and is refused, "out-of-line declaration of a member
+must be a definition" (`decltype(nf) S::g;`), as both refuse it ("must be a definition"). A declaration without an initializer
+whose type is no function's is left to the variable's path as before, a placeholder for a deduced class type among them (`D d;`;
+resolved first as a function's type, it had been "unknown type D" before the follow-up). The rows:
+`test/cpp/selftest/silent/fn-type-*.cpp` and `fn-tmpl-addr.cpp`. Limits, by name: inside a template's specialization (a class
+template's or a member class of one, a function template's or a local class in one, an explicit specialization too), a member's or
+a block's declaration whose function type comes by decltype or by a member typedef the parser does not see through is refused so
+even when it does not depend on a template parameter, which is well-formed (`template<class T> struct S { decltype(nf) h; };`,
+which g++ and clang++ take, main's run); a header's such declaration is not taken as a function either, refused by the same name,
+so dropped as a header's refused declaration is; an explicit specialization's member so declared (`template<> decltype(nf)
+S<int>::g;`, what `template<> int S<int>::g(int);` declares, which we take; g++ and clang++ take both, main's run) is taken for a static
+data member's and refused, "no static member g"; the checker is unchanged. Built as recommended, not ruled by the user.
 
 ## 16. Coverage
 

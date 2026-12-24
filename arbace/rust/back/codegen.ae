@@ -742,20 +742,24 @@
   "The length N when `from` is a pointer (a reference, a raw pointer, a Box or another wrapper around one type argument) to a
   [T; N] and `to` the same pointer to [T]; else nil."
   [from to]
-  (let [pointee (fn [t] (case (ty-kind t)
-                          ("ref" "ptr") (pointee-type t)
-                          "adt" (let [a (first (nth (ty-struct t) 3))] (when (and (seq? a) (= "ty" (name (first a)))) a))
-                          nil))
-        pf (pointee from) pt (pointee to)
-        ;; RF13: a struct whose tail is unsized (PolymorphicIter<[T; N]> to PolymorphicIter<[T]>): the length of the type argument
-        ;; that goes from an array to a slice (the struct's unsized tail field: its metadata is the slice's)
-        tail (fn tail [a b]
+  ;; RF13: a struct whose tail is unsized (PolymorphicIter<[T; N]> to PolymorphicIter<[T]>): the length of the type argument that goes from an
+  ;; array to a slice (the struct's unsized tail field: its metadata is the slice's); rust-unsize-run-1224: a smart pointer's likewise, whatever
+  ;; its first argument is (`Pin<&[T; N]>`, `Rc<RefCell<[T; N]>>`)
+  (let [tail (fn tail [a b]
                (cond (and (= "array" (ty-kind a)) (= "slice" (ty-kind b))) (Long/parseLong (nth (ty-struct a) 2))
+                     (and (#{"ref" "ptr"} (ty-kind a)) (#{"ref" "ptr"} (ty-kind b))) (tail (pointee-type a) (pointee-type b))
                      (and (= "adt" (ty-kind a)) (= "adt" (ty-kind b)) (= (nth (ty-struct a) 2) (nth (ty-struct b) 2)))
                      (some (fn [[x y]] (when (and (seq? x) (seq? y) (= "ty" (name (first x))) (not= (second x) (second y))) (tail x y)))
                            (map vector (nth (ty-struct a) 3) (nth (ty-struct b) 3)))
                      :else nil))]
-    (when (and pf pt) (tail pf pt))))
+    (when (and (#{"ref" "ptr" "adt"} (ty-kind from)) (#{"ref" "ptr" "adt"} (ty-kind to))) (tail from to))))
+
+(defn- dyn-tail?
+  "rust-unsize-run-1224: whether type T is a trait object or a struct with one last (its entry's :tail)"
+  [lt t]
+  (loop [t t] (case (ty-kind t) "dyn" true "adt" (if-let [x (:tail (get lt (second t)))] (recur x) false) false)))
+
+(defn- unsized-type? [lt t] (or (contains? #{"dyn" "slice" "str"} (ty-kind t)) (and (= "adt" (ty-kind t)) (some? (:tail (get lt (second t)))))))
 
 (defn pair-align
   "The align attribute of component `i` of a fat reference's pair: a slice reference's data pointer (its element's alignment),
@@ -1336,6 +1340,49 @@
                               parent-ly (:ly (second e))]
                           nil))
         ;; the place of an in-memory operand: a memory local, or a deref'd pointer, then fields
+        ;; rust-unsize-run-1224 (size_of_val.rs' size_and_align_of_dst): the size and the alignment of a value of type TY whose metadata is META, a trait
+        ;; object's from its vtable (entries 1 and 2), a slice's by its length, a struct's from its last field's: the field stands at its
+        ;; offset rounded up to its alignment, the size rounded up to the whole's
+        int-op! (fn [bb op a b]
+                  (if (and (number? a) (number? b))
+                    (case op add (+ a b) sub (- a b) and (bit-and (long a) (long b)) mul (* a b))
+                    (let [r (fresh!)] (emit! bb (list '= r (if (= op 'mul) (list 'mul :nuw :nsw 'i64 a b) (list op 'i64 a b)))) r)))
+        round-up! (fn [bb v align] (if (= 1 align) v (int-op! bb 'and (int-op! bb 'add v (int-op! bb 'sub align 1)) (int-op! bb 'sub 0 align))))
+        pick! (fn [bb cc a b] (let [c (fresh!) r (fresh!)]
+                                (emit! bb (list '= c (list 'icmp cc 'i64 a b))) (emit! bb (list '= r (list 'select ['i1 c] ['i64 a] ['i64 b]))) r))
+        umax! (fn [bb a b] (if (= 1 a) b (pick! bb :ugt a b)))
+        umin! (fn [bb a b] (pick! bb :ult a b))
+        dst-size-align! (fn dst-size-align! [bb ty meta]
+                          (case (ty-kind ty)
+                            "dyn" (vec (for [off [8 16]]
+                                         (let [g (fresh!) r (fresh!)]
+                                           (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr meta] ['i64 off])))
+                                           (emit! bb (list '= r (list 'load 'i64 ['ptr g] :align 8)))
+                                           r)))
+                            ("slice" "str") (let [ul (if (= "str" (ty-kind ty)) {:size 1 :align 1} (layout lt (second (ty-struct ty))))]
+                                              [(int-op! bb 'mul meta (:size ul)) (:align ul)])
+                            (let [l (layout lt ty) e (get lt (second ty))]
+                              (if-let [tail (when (and (= "adt" (ty-kind ty)) (not (static-fault? "rf-dst-size"))) (:tail e))]
+                                (let [[fs fa] (dst-size-align! bb tail meta)
+                                      fa (if-let [pk (:pack e)] (if (number? fa) (min (long fa) (long pk)) (umin! bb fa pk)) fa)
+                                      al (if (number? fa) (max (long fa) (long (:align l))) (umax! bb (:align l) fa))
+                                      at (round-up! bb (peek (:offsets l)) fa)]
+                                  [(round-up! bb (int-op! bb 'add at fs) al) al])
+                                [(:size l) (:align l)]))))
+        ;; rust-unsize-run-1224: the thin pointer V and its new metadata META a fat pointer; a pointer struct in memory of more than its pointer
+        ;; (coerce_unsized_into) copied field by field where build_run's :coerced says, its pointer with META
+        coerced! (fn [bb v meta r t]
+                   (let [cf (second (drop-while #(not= :coerced %) r)) tl (layout lt t)]
+                     (cond (= "ptr" (:ty v)) {:pair [v meta]}
+                           (and cf (:ref v) (= :memory (:kind tl)))
+                           (let [src (:ref v) tmp (scratch! (:size tl) (:align tl)) [so to] (:ptr cf) x (fresh!)
+                                 at (fn [p off] (gep! bb p off))]
+                             (doseq [[a b n] (:copy cf)] (memcpy! bb {:ptr (at tmp b) :align (restrict-align (:align tl) b)} {:ptr (at (:ptr src) a) :align (restrict-align (:align src) a)} n))
+                             (emit! bb (list '= x (list 'load 'ptr ['ptr (at (:ptr src) so)] :align 8)))
+                             (emit! bb (list 'store ['ptr x] ['ptr (at tmp to)] :align 8))
+                             (emit! bb (list 'store [(symbol (:ty meta)) (:v meta)] ['ptr (at tmp (+ (long to) 8))] :align 8))
+                             {:ref {:ptr tmp :align (:align tl) :ly tl :ty t}})
+                           :else (unsupported (str "an unsizing to " (second t) " of a value " (cond (:ref v) "in memory" (:pair v) "of two" :else (pr-str (:ty v))) (when-not cf ", its fields not told"))))))
         place-of! (fn [bb p]
                     (let [l (place-local p) projs (place-projs p)
                           ;; (queue 600e: a memory local's slice pointer whose deref takes a constant index from the end: the
@@ -1376,7 +1423,17 @@
                                                        (:offsets ly))
                                                 off (nth offs fi)
                                                 fl (layout lt t)]
-                                            {:ptr (gep! bb (:ptr pl) off) :align (restrict-align (:align pl) off) :ly fl :ty t})
+                                            ;; rust-unsize-run-1224 (place.rs' project_field): a last field whose alignment its vtable tells
+                                            ;; stands at its offset rounded up to it
+                                            (if (and (dyn-tail? lt t) (pos? (long off)) (not (static-fault? "rf-dst-offset")))
+                                              (let [_ (when-not (:len pl) (unsupported "a trait object's field without its metadata"))
+                                                    [_ al] (dst-size-align! bb t (:len pl))
+                                                    al (if-let [pk (:pack (get lt (second (:ty pl))))] (umin! bb al pk) al)
+                                                    r (fresh!) at (round-up! bb off al)]
+                                                (emit! bb (list '= r (list 'getelementptr :inbounds 'i8 ['ptr (:ptr pl)] ['i64 at])))
+                                                {:ptr r :align (:align fl) :ly fl :ty t :len (:len pl)})
+                                              (cond-> {:ptr (gep! bb (:ptr pl) off) :align (restrict-align (:align pl) off) :ly fl :ty t}
+                                                (and (:len pl) (unsized-type? lt t)) (assoc :len (:len pl)))))
                                   "index" (let [el (layout lt (second (ty-struct (:ty pl))))
                                                 idx (if (contains? mem (second e))
                                                       (:v (load-scalar! bb (:scalar (nth lay (second e))) (get-in @st [:allocas (second e)]) (:align (nth lay (second e)))))
@@ -1831,7 +1888,7 @@
                                (and (.startsWith ^String kind "PointerCoercion(Unsize") (not (some #{:vtable} r))
                                     (let [dyn-text (fn [t] (let [p (case (ty-kind t)
                                                                      ("ref" "ptr") (pointee-type t)
-                                                                     "adt" (let [a (first (nth (ty-struct t) 3))] (when (and (seq? a) (= "ty" (name (first a)))) a))
+                                                                     "adt" (first (filter #(and (seq? %) (= "ty" (name (first %)))) (nth (ty-struct t) 3)))
                                                                      nil)]
                                                              (when (and p (str/includes? (str (second p)) "dyn "))
                                                                (-> (str (second p)) (str/replace #"^\((.*)\)$" "$1") (str/replace #" \+ '[A-Za-z_]+" "")
@@ -1840,12 +1897,9 @@
                                       (and a (= a b))))
                                (operand! bb o)
                                (and (.startsWith ^String kind "PointerCoercion(Unsize") (some #{:vtable} r))
-                               (let [v (operand! bb o)
-                                     vt (second (drop-while #(not= :vtable %) r))]
-                                 {:pair [v {:ty "ptr" :v (alloc-sym! vt)}]})
-                               (and (.startsWith ^String kind "PointerCoercion(Unsize") (unsize-array-len (ty-of o) t))
-                               (let [v (operand! bb o) n (unsize-array-len (ty-of o) t)]
-                                 {:pair [v {:ty "i64" :v n}]})
+                               (coerced! bb (operand! bb o) {:ty "ptr" :v (alloc-sym! (second (drop-while #(not= :vtable %) r)))} r t)
+                               (and (.startsWith ^String kind "PointerCoercion(Unsize") (or (some #{:array-len} r) (unsize-array-len (ty-of o) t)))
+                               (coerced! bb (operand! bb o) {:ty "i64" :v (or (second (drop-while #(not= :array-len %) r)) (unsize-array-len (ty-of o) t))} r t)
                                ;; (queue 600g: FnPtrToPtr as PtrToPtr, codegen_rvalue_operand's pointer casts: a scalar `ptr` kept)
                                (#{"PtrToPtr" "FnPtrToPtr"} kind)
                                (let [fl (layout lt (ty-of o)) tl (layout lt t) v (operand! bb o)]
@@ -1853,6 +1907,8 @@
                                        (and (= :pair (:kind fl)) (= :pair (:kind tl))) v
                                        (and (= :pair (:kind fl)) (= :scalar (:kind tl))) (first (:pair v))
                                        :else (unsupported "PtrToPtr between these layouts")))
+                               ;; rust-silent-3-1224: a safe function pointer as an unsafe one, the value itself (codegen_rvalue_operand)
+                               (.startsWith ^String kind "PointerCoercion(UnsafeFnPointer") (operand! bb o)
                                (#{"Transmute" "BoxDerefTransmute"} kind)
                                (let [fl (layout lt (ty-of o)) tl (layout lt t) v (operand! bb o)]
                                  (cond (and (= :scalar (:kind fl)) (= :scalar (:kind tl)) (= (:imm (:scalar fl)) (:imm (:scalar tl)))) v
@@ -1911,7 +1967,7 @@
                                  (if (number? (:v v))
                                    {:ty "ptr" :v (list 'inttoptr (symbol (:imm (:scalar fl))) (:v v) 'ptr)}
                                    (let [r (fresh!)] (emit! bb (list '= r (list 'inttoptr (symbol (:imm (:scalar fl))) (:v v) 'ptr))) {:ty "ptr" :v r})))
-                               :else (unsupported (str "cast " kind))))
+                               :else (unsupported (str "cast " kind " of " (second (ty-of o)) " to " (second t)))))
                     ;; (the address of `*p` is p, a fat pointer staying a pair; queue 600e: a raw pointer to an unsized place keeps
                     ;; its metadata as a reference does: `&raw const (*_1).0` of a Slice, the len_of_slice_or_array of
                     ;; try_check_public_boundary's `self.inner[index]`, PtrMetadata of it)
@@ -1923,7 +1979,8 @@
                                     ;; `&self.inner` of a Path, an OsStr, a Slice, each a newtype over [u8]), whose layout the table
                                     ;; writes size 0 (its sized prefix); the reference was a thin pointer, so `as_encoded_bytes(&self.inner)`
                                     ;; passed nothing where std's IR passes the pair
-                                    (or (#{"slice" "str"} (ty-kind pt))
+;; (rust-unsize-run-1224: or a trait object, `&(*w).t` of a `&W<dyn Tr>`)
+                                    (or (#{"slice" "str" "dyn"} (ty-kind pt))
                                         (and (= "adt" (ty-kind pt)) (seq? abi) (= "memory" (name (first abi))) (false? (second abi)))))
                                 ;; a reference to the unsized tail field of a struct behind a fat pointer: the field's address, the same metadata
                                 (if (and (= 2 (count projs)) (= "subslice" (proj-kind (second projs))) (nth (second projs) 3 nil)
@@ -2372,7 +2429,10 @@
                                            (let [v (if (contains? mem l)
                                                      (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)})
                                                      (get-in @st [:vals l]))]
-                                             (when (:pair v) [(:v (first (:pair v))) (:v (second (:pair v)))])))]
+                                             (when (:pair v) [(:v (first (:pair v))) (:v (second (:pair v)))])))
+                                     ;; (rust-unsize-run-1224: a struct's last field that is one, RefCell<dyn Tr>'s glue)
+                                     fat (or fat (when (and (> (count projs) 1) (= "dyn" (ty-kind (place-type body p))))
+                                                   (let [pl (place-of! bb p)] [(:ptr pl) (or (:len pl) (unsupported "the drop of a trait object without its metadata"))])))]
                                  (cond
                                    fat
                                    (let [[dv vv] fat g (fresh!) f (fresh!) c (fresh!)
@@ -2399,9 +2459,13 @@
                                          argv [(vec (concat ['ptr] (when (> (:align (:ly pl)) 1) [(list :align (:align (:ly pl)))]) [(:ptr pl)]))]
                                          ;; queue 600e: an unsized place's drop passes its metadata too (codegen_drop_terminator's
                                          ;; `[llval, llextra]`): Box<[T]>'s drop glue calls drop_glue::<[T]> with the slice's length
-                                         argv (if (and (= 1 (count projs)) (:len pl) (#{"slice" "str"} (ty-kind (:ty pl))))
-                                                (conj argv ['i64 (:len pl)])
-                                                argv)
+                                         argv (if (and (#{"slice" "str"} (ty-kind (:ty pl))) (or (= 1 (count projs)) (not (static-fault? "rf-slice-drop"))))
+                                                ;; (rust-unsize-run-1224: a struct's last field too, `Out<[D]>`'s: its elements were not dropped)
+                                                (conj argv ['i64 (or (:len pl) (unsupported "the drop of a slice without its length"))])
+                                                ;; (rust-unsize-run-1224: a struct's whose tail is unsized, Rc's `drop_in_place(&mut (*p).value)`)
+                                                (if (and (= "adt" (ty-kind (:ty pl))) (:tail (get lt (second (:ty pl)))))
+                                                  (conj argv [(if (dyn-tail? lt (:ty pl)) 'ptr 'i64) (or (:len pl) (unsupported "the drop of an unsized struct without its metadata"))])
+                                                  argv))
                                          unw (unwind-block! b unwind)]
                                      (if unw
                                        (let [ret-bb (llbb-wc! b target)]
@@ -2813,22 +2877,9 @@
                                      ;; queue 600: size_and_align_of_dst's both values, as rustc emits them whichever the intrinsic
                                      ;; takes: a dyn's size (the vtable's entry 1) and then its align (entry 2) loaded, a slice's or
                                      ;; str's size the length times the unit (unchecked_sumul, emitted for a unit of 1 too)
-                                     (let [a (operand! bb (first args)) pt (second (ty-struct (ty-of (first args)))) k (ty-kind pt)
-                                           [size align]
-                                           (case k
-                                             "dyn" (vec (for [off [8 16]]
-                                                          (let [g (fresh!) r (fresh!)]
-                                                            (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v (second (:pair a)))] ['i64 off])))
-                                                            (emit! bb (list '= r (list 'load 'i64 ['ptr g] :align 8)))
-                                                            r)))
-                                             ("slice" "str")
-                                             (let [ul (if (= k "str") {:size 1 :align 1} (layout lt (second (ty-struct pt))))
-                                                   len (second (:pair a))]
-                                               [(if (number? (:v len))
-                                                  (* (:size ul) (:v len))
-                                                  (let [r (fresh!)] (emit! bb (list '= r (list 'mul :nuw :nsw 'i64 (:v len) (:size ul)))) r))
-                                                (:align ul)])
-                                             (let [l (layout lt pt)] [(:size l) (:align l)]))]
+                                     (let [a (operand! bb (first args)) pt (second (ty-struct (ty-of (first args))))
+                                           ;; (rust-unsize-run-1224: a struct's with an unsized tail too, RcInner<dyn Tr>'s; it was its sized prefix's)
+                                           [size align] (dst-size-align! bb pt (when (:pair a) (:v (second (:pair a)))))]
                                        (assign! bb dest {:ty "i64" :v (if (= intrinsic "size_of_val") size align)})
                                        (when target (br-or-merge bb t target)))
                                      ;; queue 600g (slice 22g): rustc_codegen_llvm's raw_eq (raw-eq-value!)
