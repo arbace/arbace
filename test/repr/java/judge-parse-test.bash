@@ -8,6 +8,10 @@ t=${TMPDIR:-$root/.tmp/tmp}/judge-parse-test.$$
 rm -rf "$t"; mkdir -p "$t"; trap 'rm -rf "$t"' EXIT
 make_fake_parse_root "$t/r"
 cd "$t/r"
+# the cases' own records, whatever the checkout's hold: samples and jdk26u at 0, tests, the mutants' count and their set not recorded (the
+# checkout recorded all of them since, and the cases below judged those numbers)
+sed -i -E '/^ :(tests|mutants) /d; s/^( :(samples|jdk26u)) .*/\1 0/' test/repr/java/parse-check-diagnostics.edn
+sed -i -E '/^ :(digest|files) /d' test/repr/java/parse-check-mutants.edn
 pc() { env JDK_SRC="$t/r/jdk/src" REPR_JAVA_PARSE_WORK="$t/work" "$@" bash bin/lib/repr-java/parse-check --corpus "${CORPUS:-samples}" ${PCARGS:-} > "$t/out.log" 2>&1; }
 
 # finding 3: javac's syntax errors are judged

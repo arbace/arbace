@@ -39,7 +39,7 @@ s0run() {  # s0run CASE [VAR=VALUE...]: the block once, its log in $s/CASE.log, 
     GATE_HEAVY_CMD=$s/fakelock
     for kv in "$@"; do export "${kv?}"; done
     . "$here/bin/lib/gate-run.bash"
-    stage0_cmd=(bash -c 'echo "bin/seed: stage 0 kept: fake held=${ARBACE_HEAVY_HELD:-} mem=${GATE_STEP_MEM_GIB:-}"')
+    stage0_cmd=(bash -c 'echo "bin/seed: stage 0 kept: fake held=${ARBACE_HEAVY_HELD:-} mem=${GATE_STEP_MEM_GIB:-} force=${ARBACE_SEED_FORCE:-}"')
     . "$s/block.bash"
   ) > "$s/$c.log" 2>&1
   cp "$s/lock.log" "$s/$c.lock"
@@ -56,9 +56,28 @@ cut -d' ' -f1 "$s/seed/arbace-seed-go.tar.xz.sha256" > "$s/target/seed/seed.sha2
 "$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"
 "$s/bin/seed" --kept "$s/target/seed" > "$s/kept.txt" 2>&1 || bad "the fabricated stage 0 is not kept: $(cat "$s/kept.txt")"
 s0run kept
-if [ ! -s "$s/kept.lock" ] && grep -q 'held= mem=$' "$s/logs-kept/stage0.log" && ! grep -q 'stage0 builds' "$s/kept.log"; then
+if [ ! -s "$s/kept.lock" ] && grep -q 'held= mem= force=$' "$s/logs-kept/stage0.log" && ! grep -q 'stage0 builds' "$s/kept.log"; then
   ok "stage0 kept: no lock, nothing held"
 else bad "stage0 kept: lock [$(cat "$s/kept.lock")], $(cat "$s/kept.log" "$s/logs-kept/stage0.log" 2>&1 | tr '\n' ' ')"; fi
+# kept by its pins, its executable other bytes than it was made with (bin/lib/seed-go.bash's seed_go_exes_whole, here one that says
+# so, seed-audit-1223's in the tree): built again under the lock, ARBACE_SEED_FORCE=1 for the build; whole: kept as above
+cp "$s/bin/lib/seed-go.bash" "$s/seed-go.keep"
+repin() { rm -f "$s/target/seed/pins"; "$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"; } # (the pins hold seed-go.bash's digest)
+printf 'seed_go_exes_whole() { echo "$1/x is not the executable that was made there"; return 1; }\n' >> "$s/bin/lib/seed-go.bash"
+repin; s0run damaged
+if [ "$(cat "$s/damaged.lock")" = "lock HEAVY_MEM_GIB=32" ] && grep -q 'held=1 mem=32 force=1' "$s/logs-damaged/stage0.log" \
+   && grep -q 'stage0 is damaged (.*/x is not the executable that was made there): built again' "$s/damaged.log"; then ok "a damaged stage 0: built again under the lock, forced"
+else bad "a damaged stage 0: lock [$(cat "$s/damaged.lock")], $(cat "$s/damaged.log" "$s/logs-damaged/stage0.log" 2>&1 | tr '\n' ' ')"; fi
+cp "$s/bin/lib/seed-go.bash" "$s/seed-go.damaged"; cp "$s/seed-go.keep" "$s/bin/lib/seed-go.bash"
+printf 'seed_go_exes_whole() { return 0; }\n' >> "$s/bin/lib/seed-go.bash"
+repin; s0run whole
+if [ ! -s "$s/whole.lock" ] && grep -q 'held= mem= force=$' "$s/logs-whole/stage0.log"; then ok "a whole one: kept, no lock"; else bad "a whole stage 0: $(cat "$s/whole.log" | tr '\n' ' ')"; fi
+# the mutant: the digests not asked
+cp "$s/seed-go.damaged" "$s/bin/lib/seed-go.bash"; cp "$s/block.bash" "$s/block.keep"
+sed -i 's/^elif ! s0_why=.*MUTANT:stage0-whole$/elif false; then/' "$s/block.bash"; repin; s0run mutant
+if ! cmp -s "$s/block.bash" "$s/block.keep" && [ ! -s "$s/mutant.lock" ]; then ok "mutant (the digests not asked): a damaged stage 0 is used, which the control above refuses"
+else bad "the mutant is not one: $(cat "$s/mutant.log" | tr '\n' ' ')"; fi
+cp "$s/block.keep" "$s/block.bash"; cp "$s/seed-go.keep" "$s/bin/lib/seed-go.bash"; repin
 # kept, but ARBACE_SEED_FORCE=1 (bin/seed --build builds then): the lock
 s0run force ARBACE_SEED_FORCE=1
 [ "$(cat "$s/force.lock")" = "lock HEAVY_MEM_GIB=32" ] && grep -q 'held=1 mem=32' "$s/logs-force/stage0.log" \

@@ -52,6 +52,15 @@
 #                                   the fixpoint and programs-full on j2g's, repr/go's and the build's); the parked :clean-only
 #                                   parts are the clean run's alone; the night's runner bin/night runs it on the night that
 #                                   starts on Saturday, --nightly on the others
+#        bin/gate [--oracle] --steps NAME,... [--rerun] [--plan]  (doc/GATE-SURVEY.md, "As built: --steps") the named steps alone (a
+#                                   step, a part NAME.PART, a parted step's name for all its parts, a weekly one, a build; the
+#                                   oracle tier's with --oracle) with what they :need, planned as a whole --weekly plans them, so
+#                                   at its keys: run, judged and locked as in any gate, each pass recorded for a later gate to
+#                                   skip. Refused before anything runs: a name the plan has not, a step absent here, a tree not
+#                                   HEAD's commit (changed, untracked or ignored files), a variable no key holds. No pass when the
+#                                   tree or HEAD changed meanwhile. Not a whole gate: its last line says == gate --steps passed,
+#                                   its logs are in .tmp/gate-steps. --plan: the decisions alone. Not with a clean run, which
+#                                   takes no pass from the store
 #        bin/gate --loads-update [LOGDIR...]  (GD3, GDS9 (a)) test/gate/loads.edn, the steps' load closures, made again from
 #                                   audited runs' logs (NAME.loaded, NAME.paths; default every .tmp/gate-clean/*.logs/gate of
 #                                   the main checkout, oldest first, and .tmp/gate-audit): gate.loads
@@ -439,15 +448,71 @@
 # javac-tool (serial is the default since GT3, GTS13 (a): the chains at once overload a 62 GB host,
 # 20 GiB j2g runs, repr-go-native's reads, REAP9, 2026-10-26; GATE_FULL_SERIAL is accepted, a
 # no-op); GATE_FRESH_G1=1: the fixpoint builds its G1 (the clean run's hook, GT7); ARBACE_SEED_LINK_WAIT, in a
-# linked worktree the stage0 step's longest wait for the main checkout's stage 0 build (bin/seed). Every other variable
-# of the tools' families (ARBACE_*, GATE_*, J2G_*, REPR_*, JAVA_CHECK_*, CLOJURE_TESTS_*, GOI_*, FROZEN_*,
-# ...: gate_scrub_env) is dropped and named on stderr, since no key holds it (queue 023, report 022
-# finding 1); GATE_STEPS, GATE_PROG_UNITS, GATE_JAVAC_PROG_UNITS need ARBACE_GATE_STORE.
+# linked worktree the stage0 step's longest wait for the main checkout's stage 0 build (bin/seed). A step starts from an empty
+# environment (2026-12-23) with one short list of names and those it declares in :env, which its key holds (bin/lib/gate-run.bash's
+# step_env); the gate itself starts again from one with the names it judges (gate_start_env). What else the caller set reaches no step
+# and is named on stderr; --steps refuses when the tree's code reads one of them (gate_env_read). LANG and TZ are C.UTF-8 and UTC.
+# GATE_STEPS, GATE_PROG_UNITS, GATE_JAVAC_PROG_UNITS and a GATE_HEAVY_CMD of another kind need an ARBACE_GATE_STORE of their own.
 # Exit status: 0 when every step passed or was skipped.
 
 set -uo pipefail
 export CGO_ENABLED=0 # Go's builds never use cgo (doc/go/BOX-NOTES.md, "... cgo dropped", 2026-10-16)
 root=$(cd "$(dirname "$0")/.." && pwd)
+# gate_declared_env_of TABLE: the names TABLE's steps declare in :env, one a line: the strings of every `:env [...]`
+# outside strings and comments (read as the Clojure reader would: no stage 0 yet, the scrub runs before it)
+gate_declared_env_of() {
+  # (line by line, the string and the vector carried over: the whole file as one string, a substr of it a character, took a minute of
+  # CPU at every gate's start and --plan once the table passed 600 KB)
+  awk '{
+      n = length($0); i = 1
+      while (i <= n) {
+        c = substr($0, i, 1)
+        if (q) {
+          if (c == "\\") { t = t substr($0, i, 2); i += 2; continue }
+          if (c == "\"") { q = 0; if (inv) print t } else t = t c
+          i++; continue
+        }
+        if (w && c !~ /[ \t,]/ && c != ";") { w = 0; if (c == "[") { inv = 1; i++; continue } }
+        if (c == "\"") { q = 1; t = ""; i++; continue }
+        if (c == ";") break
+        if (c == "\\") { i += 2; continue }
+        if (!inv && substr($0, i, 4) == ":env") { w = 1; i += 4; continue }
+        if (inv && c == "]") inv = 0
+        i++
+      }
+      if (q) t = t "\n"
+    }' "$1"
+}
+gate_pin_vars="CHEZ CHIBI ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_CHIBI_BIN REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI
+  LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_LLVM_ROOT ARBACE_RUSTC ARBACE_GHC
+  ARBACE_GCC ARBACE_GXX ARBACE_GCC_BIN ARBACE_GXX_BIN ARBACE_GCC_ROOT ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN
+  ARBACE_OCAML_LIB OCAMLLIB ARBACE_PYTHON ARBACE_PYTHON_BIN ARBACE_PYTHON_ROOT ARBACE_RISCV_GCC ARBACE_RISCV_GCC_ROOT"
+# what a fetch through a proxy needs: the two pre-steps that may fetch the seed get them (pins, stage0); a step of the table takes its
+# trees from their stores, and one that must fetch declares them
+gate_fetch_env="HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR"
+# ---- the gate starts again from an empty environment (2026-12-23), before any other program of its own: with the environment's few, the
+# families of names it judges itself (gate_scrub_env, below), what the table's steps declare, the toolchains' names (dropped below
+# without --oracle) and what a fetch needs. So nothing else of the caller's (BASH_ENV, exported functions, names bash cannot hold,
+# LD_*, MAKEFLAGS, GIT_*) reaches the gate's own programs; a step starts from an empty one of its own (bin/lib/gate-run.bash's
+# step_env). GATE_ENV_PID, this process's, says it is done (exec keeps the PID; a caller's own is another's); GATE_ENV_LEFT the names left
+gate_start_env() {
+  case $1 in
+    HOME|PATH|TMPDIR|USER|TERM|GOCACHE|JDK|JDK_SRC) return 0 ;;
+    ARBACE_*|GATE_*|J2G_*|REPR_*|JAVA_CHECK_*|CLOJURE_TESTS_*|GOI_*|FROZEN_*|JAVAC_*|BOX_*|HEAVY_*|JRT_*|G2A_*|J2A_*|A2G_*|C2A_*) return 0 ;;
+    *) case " $gate_declared_env $gate_pin_vars $gate_fetch_env " in *[[:space:]]"$1"[[:space:]]*) return 0 ;; esac; return 1 ;;
+  esac
+}
+if [ "${GATE_ENV_PID:-}" != $$ ]; then   # MUTANT:start-again
+  gate_declared_env=$(gate_declared_env_of "${GATE_STEPS:-$root/test/gate/steps.edn}" | tr '\n' ' ') || gate_declared_env=
+  gate_env=() gate_left=
+  while IFS= read -r v; do
+    # (the environment as the process got it: compgen does not list the functions nor a name bash cannot hold)
+    case $v in GATE_ENV_PID|GATE_ENV_LEFT|''|*[[:space:]]*) continue ;; esac
+    if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && gate_start_env "$v"; then gate_env+=("$v=${!v-}"); else gate_left="$gate_left $v"; fi
+  done <<< "$(tr '\n\0' ' \n' < /proc/$$/environ | sed 's/=.*//')"
+  exec env -i "${gate_env[@]}" GATE_ENV_PID=$$ GATE_ENV_LEFT="${gate_left# }" "$BASH" "$0" "$@"
+fi
+gate_left=${GATE_ENV_LEFT:-}; unset GATE_ENV_PID GATE_ENV_LEFT
 . "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
 . "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
 # the caller's tools' host (--costs, and --plan/--why's gate_plan_host: they read and key nothing), a relative path taken
@@ -460,10 +525,10 @@ cd "$root"
 . "$root/bin/lib/mem-floor.bash"
 mem_budget_gib > /dev/null || { echo "gate: ARBACE_MEM_FLOOR_GIB=${ARBACE_MEM_FLOOR_GIB:-}: not a whole number of GiB: nothing done" >&2; exit 2; }
 unset ARBACE_HOST_EXE J2G_GO_EXE REPR_GO_EXE
-usage() { echo "usage: bin/gate [--full|--nightly|--weekly] [--oracle] [--rerun] | bin/gate --rotation-status [--days N] | bin/gate [--full] --plan [--builds] | bin/gate [--full] --costs [--last N] [--tsv] | bin/gate --why STEP | bin/gate --audit [STEP...] | bin/gate --prune [--dry-run] [--cheap] [--worktrees] | bin/gate [--full] --clean [--tag TAG] [--from URL] [--only STEP,...|failed|changed|needed] [--plan] | bin/gate --pins [FILE] | bin/gate --full|--nightly [--clean] --concurrent [--plan] | bin/gate [--full] --mem-check" >&2; exit 2; }
+usage() { echo "usage: bin/gate [--full|--nightly|--weekly] [--oracle] [--rerun] | bin/gate [--oracle] --steps NAME,... [--rerun] [--plan] | bin/gate --rotation-status [--days N] | bin/gate [--full] --plan [--builds] | bin/gate [--full] --costs [--last N] [--tsv] | bin/gate --why STEP | bin/gate --audit [STEP...] | bin/gate --prune [--dry-run] [--cheap] [--worktrees] | bin/gate [--full] --clean [--tag TAG] [--from URL] [--only STEP,...|failed|changed|needed] [--plan] | bin/gate --pins [FILE] | bin/gate --full|--nightly [--clean] --concurrent [--plan] | bin/gate [--full] --mem-check" >&2; exit 2; }
 oracle= full= plan_only= why= rerun= audit= prune= dry= cheap= wts= clean= clean_tag= clean_from= pins= pins_out= concurrent= builds= only= outside=
 nightly= weekly= rotation_status= rot_days=
-costs= costs_last=5 costs_fmt=text mem_check= loads_update=
+costs= costs_last=5 costs_fmt=text mem_check= loads_update= steps=
 steps_arg=() orig_args=("$@")
 while [ $# -gt 0 ]; do
   case $1 in
@@ -484,6 +549,7 @@ while [ $# -gt 0 ]; do
     --outside-pins) outside=1 ;;
     --why) [ $# -ge 2 ] || usage; why=$2; full=1; shift ;;
     --rerun) rerun=1 ;;
+    --steps) [ $# -ge 2 ] && [ -z "$steps" ] || usage; steps=${2//,/ }; [ -n "${steps// /}" ] || usage; shift ;;
     --audit) audit=1; full=1 ;;
     --prune) prune=1 ;;
     --dry-run) dry=--dry-run ;;
@@ -500,6 +566,13 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$clean_from" ] && [ -z "$clean" ] && usage
+# --steps (doc/GATE-SURVEY.md, "As built: --steps"): planned as --weekly plans, every tier's steps but the oracle's (whose keys --full's
+# and the clean run's are); with no other mode or tier
+if [ -n "$steps" ]; then
+  [ -n "$full$audit$prune$clean$pins$concurrent$builds$only$outside$rotation_status$costs$mem_check$loads_update$why" ] && usage
+  case $steps in *[!A-Za-z0-9._\ -]*) usage ;; esac
+  full=1
+fi
 mode=essential; [ -n "$full" ] && mode=full
 # GDS1 (a), GD1, GD3 (GDS4 (b); doc/GATE-DIET-SURVEY.md, "As built: GD3"): --weekly, --full with the weekly tier's steps and
 # parts (:phase :weekly, the planner's --weekly), keyed as --full keys them; the parked :clean-only parts not (GD1 had them,
@@ -510,7 +583,7 @@ if [ -n "$weekly" ]; then
   [ -n "$nightly$clean$audit" ] && usage
   plan_weekly=(--weekly)
 fi
-[ -n "$clean$audit${GATE_CLEAN_INNER:-}" ] && plan_weekly=(--weekly)
+[ -n "$clean$audit$steps${GATE_CLEAN_INNER:-}" ] && plan_weekly=(--weekly)
 # the oracle tier (doc/ORACLE-RECORDS-SURVEY.md, ORS1 (a), ORS8 (a), §3.6): --oracle its :oracle steps alone (gcc on Arbace's
 # output, the records verified), absent where their toolchain is not; --full --oracle beside --full's; never in the clean run
 if [ -n "$oracle" ]; then
@@ -625,8 +698,12 @@ gate_keep_env() {
     GATE_LANE_SHARED|GATE_LANE_RULE) return 0 ;;
     # (MemAvailable given: the gate's own tests, with a store of their own, as GATE_NOW)
     GATE_LANE_MEMAVAIL_KIB) [ -n "${ARBACE_GATE_STORE:-}" ] ;;
+    # (and the free disk given and the wait for it, steps-test's: with a store of their own too)
+    GATE_DISK_FREE_FILE|GATE_DISK_WAIT) [ -n "${ARBACE_GATE_STORE:-}" ] ;;
     # (and the --plan view's durations: another store, more records of walls, the records first)
     GATE_LANES_STORE|GATE_LANES_RECORDS|GATE_LANES_PREFER) return 0 ;;
+    # (the caller's need at the big lock, bin/heavy-lock's: scheduling; a step's own is its admission)
+    HEAVY_MEM_GIB) return 0 ;;
     # (GD3: GATE_LOADS, another load closures' file, test/gate/loads.edn's, for the planner's tests)
     GATE_STEPS|GATE_PROG_UNITS|GATE_JAVAC_PROG_UNITS|GATE_LOADS) [ -n "${ARBACE_GATE_STORE:-}" ] ;;
     # queue 085 (report 084 finding 5, GTS112 (b)): a name a step of the table declares in :env, which its key
@@ -635,34 +712,36 @@ gate_keep_env() {
     *) case " ${gate_declared_env-} " in *" $1 "*) return 0 ;; esac; return 1 ;;
   esac
 }
-# gate_declared_env_of TABLE: the names TABLE's steps declare in :env, one a line: the strings of every `:env [...]`
-# outside strings and comments (read as the Clojure reader would: no stage 0 yet, the scrub runs before it)
-gate_declared_env_of() {
-  awk '{ b = b $0 "\n" }
-    END {
-      n = length(b); i = 1; inv = 0
-      while (i <= n) {
-        c = substr(b, i, 1)
-        if (c == "\"") {
-          j = i + 1
-          while (j <= n && substr(b, j, 1) != "\"") { if (substr(b, j, 1) == "\\") j++; j++ }
-          if (inv) print substr(b, i + 1, j - i - 1)
-          i = j + 1; continue
-        }
-        if (c == ";") { while (i <= n && substr(b, i, 1) != "\n") i++; continue }
-        if (c == "\\") { i += 2; continue }
-        if (!inv && substr(b, i, 4) == ":env") {
-          k = i + 4
-          while (k <= n && substr(b, k, 1) ~ /[ \t\n,]/) k++
-          if (substr(b, k, 1) == "[") { inv = 1; i = k + 1; continue }
-        }
-        if (inv && c == "]") inv = 0
-        i++
-      }
-    }' "$1"
+# steps_env_ok NAMES: a --steps run is asked for its passes, so a variable the scrub drops refuses it (whoever set J2G_CORE=1
+# wanted the step with it; the step would run without); a whole gate, and --plan, drop it and say so
+steps_env_ok() {
+  [ -n "${steps:-}" ] && [ -z "${plan_only:-}" ] && [ -n "$1" ] || return 0
+  echo "gate --steps: refused: ${1# } set, which no key holds: a pass would not be of what was asked; unset it (a variable a step declares in :env is keyed)" >&2
+  exit 2
+}
+# gate_env_read NAME...: those of the caller's names no step gets that the tree holds as a word (its code, scripts, forms and tests, a comment
+# too), and Go's own, which its toolchain alone reads: a switch some tool may read, whatever its family. It decides what is said and
+# what --steps refuses, never what a step sees. The shell's and the terminal's own names (gate_env_plain) are no switch
+gate_env_plain=" LOGNAME SHELL PWD OLDPWD SHLVL _ HOSTNAME COLUMNS LINES MAIL EDITOR PAGER LANG LANGUAGE TZ CHARSET LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME CGO_ENABLED PS1 PS2 LESS DISPLAY "
+gate_env_read() {
+  local v rest=()
+  for v in "$@"; do case $gate_env_plain in *" $v "*) ;; *) rest+=("$v") ;; esac; done
+  [ ${#rest[@]} -gt 0 ] || return 0
+  # (its list not written, a full disk: every one of them is taken for read)
+  printf '%s\n' "${rest[@]}" > "${TMPDIR:?}/gate-env.$$" && [ "$(wc -l < "${TMPDIR:?}/gate-env.$$")" = ${#rest[@]} ] || { printf '%s\n' "${rest[@]}"; return 0; }
+  # (those that change what a shell, a program's loader or make does need no reader of ours)
+  { grep -xE 'C?GO[A-Z0-9_]+|BASH_ENV|ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|LD_[A-Z_]+|MAKEFLAGS|MAKEFILES|GNUMAKEFLAGS|MFLAGS' "${TMPDIR:?}/gate-env.$$"
+    (cd "$root" && grep -rhowF -f "${TMPDIR:?}/gate-env.$$" bin arbace go jdk overlay tools test --include='*.ae' --include='*.go' --include='*.bash' --include='*.sh' --include='*.py'
+     find bin tools test -type f ! -name '*.*' -exec grep -howF -f "${TMPDIR:?}/gate-env.$$" {} +) 2>"${TMPDIR:?}/gate-env.err"
+    rm -f "${TMPDIR:?}/gate-env.$$"; } | LC_ALL=C sort -u
 }
 gate_scrub_env() {
-  local v dropped=()
+  local v dropped=() read
+  # a store that is the shared one, given by its name, is no store of the tests' own
+  if [ -n "${ARBACE_GATE_STORE:-}" ]; then
+    . "$root/bin/lib/gate-cache.bash"
+    [ "$(readlink -f "$ARBACE_GATE_STORE")" != "$(readlink -f "$(arbace_main_checkout "$root")/.tmp/gate-pass")" ] || unset ARBACE_GATE_STORE
+  fi
   for v in GATE_STEPS GATE_PROG_UNITS GATE_JAVAC_PROG_UNITS GATE_LOADS; do
     if [ -n "${!v+x}" ] && [ -z "${ARBACE_GATE_STORE:-}" ]; then
       echo "gate: $v is set (the gate's own tests: another table or the units given) but ARBACE_GATE_STORE is not: its passes would go into the shared store; set ARBACE_GATE_STORE to a store of its own, or unset $v" >&2
@@ -670,6 +749,8 @@ gate_scrub_env() {
     fi
   done
   gate_declared_env=$(gate_declared_env_of "${GATE_STEPS:-$root/test/gate/steps.edn}" | tr '\n' ' ') || gate_declared_env=
+  # (the declared names the caller set: each reaches the steps that declare it alone; --steps asks that one of its steps does)
+  gate_declared_set=; for v in $gate_declared_env; do [ -z "${!v+x}" ] || gate_declared_set="$gate_declared_set $v"; done
   for v in $(compgen -e); do
     gate_keep_env "$v" && continue
     case $v in
@@ -677,22 +758,47 @@ gate_scrub_env() {
         unset "$v"; dropped+=("$v") ;;
     esac
   done
-  [ ${#dropped[@]} -eq 0 ] || echo "gate: the environment's ${dropped[*]} dropped (no key holds them; doc/GATE-SURVEY.md, queue 023)" >&2
+  # and what the start (above) left: named, those that the tree reads apart (the tools' own switches: CORE_*, C2R_*, CPPI_*, PYI_*, ...)
+  read=$(gate_env_read ${gate_left-} | tr '\n' ' ')
+  steps_env_ok "${dropped[*]}${read:+ ${read% }}"   # MUTANT:env
+  [ -z "${dropped[*]}$read" ] || echo "gate: the environment's ${dropped[*]}${dropped:+ }${read}reach no step (no key holds them; a step's own list and :env: bin/lib/gate-run.bash's step_env)" >&2
+  read=$(for v in ${gate_left-}; do case " $read$gate_env_plain" in *" $v "*) ;; *) echo "$v" ;; esac; done | tr '\n' ' ')
+  [ -z "$read" ] || echo "gate: nor do, though nothing here reads them: ${read% }" >&2
+}
+# gate_fixed_env: the locale and the time zone of every step, whoever calls: C.UTF-8 and UTC, no LC_* of the caller's (LC_COLLATE, LC_ALL
+# order a list, LC_NUMERIC writes a number's point, TZ a file's date: in no key, so a pass must not depend on the caller's). In
+# every mode, the clean run's inner gate and --pins included; a step's own LC_ALL=C stands
+gate_fixed_env() {
+  local v
+  for v in $(compgen -e); do case $v in LC_*|LANGUAGE|CHARSET) unset "$v" ;; esac; done
+  export LANG=C.UTF-8 TZ=UTC
+}
+gate_fixed_env   # MUTANT:locale
+# gate_heavy_ok: GATE_HEAVY_CMD is the command a heavy step runs under, so only one that runs it: none given (bin/heavy-lock), env (the
+# caller holds the lock), a checkout's bin/heavy-lock, or flock FILE; another (GATE_HEAVY_CMD=true ran nothing, and its passes were
+# recorded) with a store of the tests' own alone
+gate_heavy_ok() {
+  local c=${GATE_HEAVY_CMD-}
+  case $c in
+    ''|env) return 0 ;;
+    'flock '[!-]*) case ${c#flock } in *[[:space:]]*) ;; *) return 0 ;; esac ;;
+    /*[[:space:]]*) ;;
+    /*/bin/heavy-lock) [ -x "$c" ] && cmp -s "$c" "$root/bin/heavy-lock" && return 0 ;;
+  esac
+  [ -n "${ARBACE_GATE_STORE:-}" ]
 }
 if [ -z "${GATE_CLEAN_INNER:-}" ] && [ -z "$pins" ] && { [ -z "$clean" ] || [ -n "$plan_only" ]; }; then
   gate_scrub_env
 fi
+gate_heavy_ok || { echo "gate: refused: GATE_HEAVY_CMD=$GATE_HEAVY_CMD: a heavy step runs under it: env, flock FILE or bin/heavy-lock (another needs an ARBACE_GATE_STORE of its own)" >&2; exit 2; }   # MUTANT:heavy
 # queue 764 (review 768c, M2 (b)): outside --oracle the toolchains are the pinned trees' alone, whatever the mode (--pins and the
 # clean run's inner gate included, which skip the scrub above; CHEZ, CHIBI, LLVM_BIN and LLI are in none of its families): a
 # caller's choice of a toolchain is dropped, so that the pin libraries below name the trees, or none, and no step or pins verb runs
 # the caller's (CHEZ=chez bin/gate --pins ran the host's chez). With --oracle a caller's is kept, as the oracle tier's children rely on
-gate_pin_vars="CHEZ CHIBI ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_CHIBI_BIN REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI
-  LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_LLVM_ROOT ARBACE_RUSTC ARBACE_GHC
-  ARBACE_GCC ARBACE_GXX ARBACE_GCC_BIN ARBACE_GXX_BIN ARBACE_GCC_ROOT ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN
-  ARBACE_OCAML_LIB OCAMLLIB ARBACE_PYTHON ARBACE_PYTHON_BIN ARBACE_PYTHON_ROOT ARBACE_RISCV_GCC ARBACE_RISCV_GCC_ROOT"
 if [ -z "$oracle" ]; then
   gate_pin_dropped=
   for v in $gate_pin_vars; do [ -n "${!v+x}" ] && { unset "$v"; gate_pin_dropped="$gate_pin_dropped $v"; }; done
+  steps_env_ok "$gate_pin_dropped"   # MUTANT:env
   [ -z "$gate_pin_dropped" ] || [ -n "${GATE_CLEAN_INNER:-}" ] \
     || echo "gate: outside --oracle the toolchains are the pinned trees' alone: the environment's$gate_pin_dropped dropped (queue 764)" >&2
 fi
@@ -752,10 +858,10 @@ gate_host_id() {  # gate_host_id RECIPE: a host's identity from its recipe (OP<T
   while IFS= read -r -u 3 line; do
     IFS=$'\t' read -r -a a <<< "$line"
     case ${a[0]} in
-      require) for x in "${a[@]:1}"; do command -v "$(gate_host_expand "$x")" > "$TMPDIR/gate-host.which" || { echo none; return; }; done ;;
+      require) for x in "${a[@]:1}"; do command -v "$(gate_host_expand "$x")" > "${TMPDIR:?}/gate-host.which" || { echo none; return; }; done ;;
       arch) m=; for x in "${a[@]:1}"; do [ "$x" = "$cpu" ] && m=1; done; [ -n "$m" ] || { echo none; return; } ;;
       require-dir) rd=(); for x in "${a[@]:1}"; do rd+=("$(gate_host_expand "$x")"); done
-                   hdir=$("${rd[@]}" 2>"$TMPDIR/gate-host.err") && [ -n "$hdir" ] && [ -d "$hdir" ] || { echo none; return; } ;;
+                   hdir=$("${rd[@]}" 2>"${TMPDIR:?}/gate-host.err") && [ -n "$hdir" ] && [ -d "$hdir" ] || { echo none; return; } ;;
     esac
   done 3< "$f"
   { while IFS= read -r -u 3 line; do
@@ -764,19 +870,19 @@ gate_host_id() {  # gate_host_id RECIPE: a host's identity from its recipe (OP<T
       case $op in
         require|require-dir) ;;
         arch) echo "arch $cpu" ;;
-        version) "${a[@]}" 2>"$TMPDIR/gate-host.err" | head -1 ;;
+        version) "${a[@]}" 2>"${TMPDIR:?}/gate-host.err" | head -1 ;;
         version-any) "${a[@]}" 2>&1 | head -1 ;;
-        lines) "${a[@]}" 2>"$TMPDIR/gate-host.err" ;;
+        lines) "${a[@]}" 2>"${TMPDIR:?}/gate-host.err" ;;
         exe) sha256sum < "$(readlink -f "$(command -v "${a[0]}")")" | cut -c1-64 ;;
-        prog) m=${a[0]}; p=$(readlink -f "$("${a[@]:1}" 2>"$TMPDIR/gate-host.err")" 2>"$TMPDIR/gate-host.err")
+        prog) m=${a[0]}; p=$(readlink -f "$("${a[@]:1}" 2>"${TMPDIR:?}/gate-host.err")" 2>"${TMPDIR:?}/gate-host.err")
               if [ -f "$p" ]; then sha256sum < "$p" | cut -c1-64; else echo "$m"; fi ;;
-        dir) hdir=$("${a[@]}" 2>"$TMPDIR/gate-host.err") ;;
+        dir) hdir=$("${a[@]}" 2>"${TMPDIR:?}/gate-host.err") ;;
         file) for g in "${a[@]}"; do
                 m=0
                 for p in $g; do [ -f "$p" ] && { sha256sum < "$p" | cut -c1-64; m=1; }; done
                 [ $m = 1 ] || echo "missing $g"
               done ;;
-        digest-list) awk '{print $2}' "$root/${a[0]}" 2>"$TMPDIR/gate-host.err" | while read -r p; do # [ROOT]: the paths read under ROOT, named as listed
+        digest-list) awk '{print $2}' "$root/${a[0]}" 2>"${TMPDIR:?}/gate-host.err" | while read -r p; do # [ROOT]: the paths read under ROOT, named as listed
                        if [ -f "${a[1]:-}$p" ]; then printf '%s  %s\n' "$(sha256sum < "${a[1]:-}$p" | cut -c1-64)" "$p"; else echo "missing $p"; fi; done ;;
         *) echo "unknown $op" ;;
       esac
@@ -850,6 +956,13 @@ gate_crop_pins_list() {  # gate_crop_pins_list TABLE
       line[++np] = k "\t" w "\t" c; key[np] = k }
     END { for (i = 1; i <= np; i++) if (isnew[key[i]] && gated[key[i]]) print line[i] }' "$1"
 }
+# gate_go_tools WHO GOROOT PIN: Go's own executables (bin/go, the compiler, the linker), which no pin in git names, are those first seen on
+# this host under the pin (bin/lib/seed-go.bash's seed_go_tools_check, seed-audit-1223); said when the checkout has no such check yet
+gate_go_tools() {
+  declare -F seed_go_tools_check > /dev/null || { echo "$1: Go's own executables: not checked (no seed_go_tools_check in bin/lib/seed-go.bash)"; return 0; }
+  if seed_go_tools_check "$2" "$3" 2>"${TMPDIR:?}/gate-go-tools.err"; then echo "$1: Go's own executables unchanged on this host"
+  else echo "$1: FAILED: $(tail -1 "${TMPDIR:?}/gate-go-tools.err")"; return 1; fi
+}
 # clean_pins [FILE]: what the clean run takes from outside its clone, checked by its pins (§7):
 # the seed (bin/seed --check --fetch, GG1), arbace-2026's frozen tree (bin/arbace-2026, GG2), TamaGo's go (seed/goroot.sha256), jdk26u and the JDK build tree's platform (jdk/javac/platform.sha256),
 # with --oracle (JO4, JDO6 (a)) the frozen jar (test/oracle/frozen-jar.sha256, when FROZEN_JAR gives it: else the clone builds
@@ -861,33 +974,34 @@ clean_pins() {
   # this run's own scratch for the lists it reads back (the crops' pins verbs, C's tarballs), not fixed $TMPDIR names that a
   # run beside could rewrite under its loop (night 13, bin/repr-asm's make_list); removed at the return (the logs a FAILED line
   # names stay in $TMPDIR)
-  pt=$(mktemp -d "$TMPDIR/gate-pins.XXXXXX")
+  pt=$(mktemp -d "${TMPDIR:?}/gate-pins.XXXXXX")
   . "$root/bin/lib/seed-go.bash"
   g=$(seed_go_goroot)
   ph=$(grep -v '^#' "$seed_go_pin" | awk 'NF {print $1; exit}'); pv=$(grep -v '^#' "$seed_go_pin" | awk 'NF {print $2; exit}')
   have=$(seed_go_goroot_hash "$g") || have=none
   if [ "$have" = "$ph" ] && [ "$(head -1 "$g/VERSION")" = "$pv" ]; then echo "pins: TamaGo's go $g, $pv, its sources $(echo "$have" | cut -c1-16): seed/goroot.sha256's"
-  else echo "pins: FAILED: TamaGo's go $g is $(head -1 "$g/VERSION" 2>"$TMPDIR/pins.err") with sources $have; seed/goroot.sha256 pins $pv, $ph"; st=1; fi
+  else echo "pins: FAILED: TamaGo's go $g is $(head -1 "$g/VERSION" 2>"${TMPDIR:?}/pins.err") with sources $have; seed/goroot.sha256 pins $pv, $ph"; st=1; fi
+  gate_go_tools pins "$g" "$ph" || st=1
   # $GOROOT/test (GTS50 (a)): pinned by seed/goroot-test.sha256 (the steps that read it declare it)
-  gt=$(seed_go_test_hash "$g" 2>"$TMPDIR/pins.err") || gt=none
-  tp=$(grep -v '^#' "$root/seed/goroot-test.sha256" 2>"$TMPDIR/pins.err" | awk 'NF {print $1; exit}')
+  gt=$(seed_go_test_hash "$g" 2>"${TMPDIR:?}/pins.err") || gt=none
+  tp=$(grep -v '^#' "$root/seed/goroot-test.sha256" 2>"${TMPDIR:?}/pins.err" | awk 'NF {print $1; exit}')
   if [ -n "$tp" ] && [ "$gt" = "$tp" ]; then echo "pins: \$GOROOT/test $(echo "$gt" | cut -c1-16) ($(cd "$g" && find test -type f | wc -l) files): seed/goroot-test.sha256's"
   else echo "pins: FAILED: \$GOROOT/test of $g is $gt; seed/goroot-test.sha256 pins ${tp:-nothing}"; st=1; fi
   . "$root/bin/lib/repr-java/judge.bash"
-  jdk=$(judge_jdk_root 2>"$TMPDIR/pins.err") || { echo "pins: FAILED: $(cat "$TMPDIR/pins.err")"; st=1; jdk=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_dir); }
-  c=$(git -C "$jdk" rev-parse HEAD 2>"$TMPDIR/pins.err") || c=none
-  if grep -q "^# .* at $c," "$root/jdk/javac/platform.sha256" 2>"$TMPDIR/pins.err" || grep -q "$c" "$root/jdk/javac/platform.sha256"; then
+  jdk=$(judge_jdk_root 2>"${TMPDIR:?}/pins.err") || { echo "pins: FAILED: $(cat "${TMPDIR:?}/pins.err")"; st=1; jdk=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_dir); }
+  c=$(git -C "$jdk" rev-parse HEAD 2>"${TMPDIR:?}/pins.err") || c=none
+  if grep -q "^# .* at $c," "$root/jdk/javac/platform.sha256" 2>"${TMPDIR:?}/pins.err" || grep -q "$c" "$root/jdk/javac/platform.sha256"; then
     echo "pins: jdk26u $jdk at $c: jdk/javac/platform.sha256's"
   else echo "pins: FAILED: jdk26u $jdk at $c, not jdk/javac/platform.sha256's commit"; st=1; fi
   # the platform: with the own pin (JOP3 (a)) no input from outside but what javac-tool's step builds, held there to the pin; a
   # checkout that has not built it yet (the clean run's clone, whose pins are checked first) has nothing to check here (GG4,
   # 2026-12-14: the clean run would have stopped at this line)
   pd=$root/.tmp/pins-platform
-  if grep -q '^# kind: own' "$root/jdk/javac/platform.sha256" && ! "$root/bin/javac-vendor" platform-cache --check > "$TMPDIR/pins-platform.log" 2>&1; then
+  if grep -q '^# kind: own' "$root/jdk/javac/platform.sha256" && ! "$root/bin/javac-vendor" platform-cache --check > "${TMPDIR:?}/pins-platform.log" 2>&1; then
     echo "pins: the platform: not built here yet (the javac-tool step builds it from jdk26u's sources and holds it to jdk/javac/platform.sha256)"
-  elif "$root/bin/javac-vendor" platform "$pd" > "$TMPDIR/pins-platform.log" 2>&1; then
+  elif "$root/bin/javac-vendor" platform "$pd" > "${TMPDIR:?}/pins-platform.log" 2>&1; then
     echo "pins: the platform: its $(ls "$pd" | wc -l) modules jdk/javac/platform.sha256's"
-  else echo "pins: FAILED: the platform ($TMPDIR/pins-platform.log):"; grep -m3 'javac-vendor' "$TMPDIR/pins-platform.log" | sed 's/^/   /'; st=1; fi
+  else echo "pins: FAILED: the platform (${TMPDIR:?}/pins-platform.log):"; grep -m3 'javac-vendor' "${TMPDIR:?}/pins-platform.log" | sed 's/^/   /'; st=1; fi
   rm -rf "${pd:?}"
   # JO4 (JDO6 (a), the user 2026-12-02; doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4"): the JDK (the reference javac, the
   # frozen jar's JVM) and the frozen jar are the oracle tier's alone, checked with --oracle (bin/gate --oracle --pins); without
@@ -897,7 +1011,7 @@ clean_pins() {
   # queue 764: without --oracle no JDK runs at all (neither java -version, arbace_use_java26's choice, nor javac -version): the
   # system JDK is the oracle tier's alone, reported as such (:system-jdk {:version "oracle"})
   if [ -z "$oracle" ]; then jv=oracle; echo "pins: the system JDK (the reference javac, the frozen jar's JVM): the oracle tier's alone, none run here (bin/gate --oracle --pins)"
-  elif arbace_use_java26 2>"$TMPDIR/pins-jdk.err" && c=$(command -v javac); then
+  elif arbace_use_java26 2>"${TMPDIR:?}/pins-jdk.err" && c=$(command -v javac); then
     jv=$(javac -version 2>&1 | head -1); c=$(readlink -f "$c")
     [ -f "${c%/bin/javac}/release" ] && jrel=$(sha256sum < "${c%/bin/javac}/release" | cut -c1-64)
     echo "pins: the system JDK (the reference javac, the oracle tier's): $jv, ${c%/bin/javac}, its release file $(echo "$jrel" | cut -c1-16)"
@@ -910,7 +1024,7 @@ clean_pins() {
     fj=oracle; echo "pins: the frozen jar: the oracle tier's alone (bin/gate --oracle --pins checks FROZEN_JAR against test/oracle/frozen-jar.sha256)"
   elif [ -n "${FROZEN_JAR:-}" ]; then
     want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $(basename "$FROZEN_JAR")\$/\1/p" "$root/test/oracle/frozen-jar.sha256")
-    got=$(sha256sum < "$FROZEN_JAR" 2>"$TMPDIR/pins.err" | cut -c1-64)
+    got=$(sha256sum < "$FROZEN_JAR" 2>"${TMPDIR:?}/pins.err" | cut -c1-64)
     if [ -n "$want" ] && [ "$got" = "$want" ]; then fj=$FROZEN_JAR; echo "pins: the frozen jar $FROZEN_JAR: test/oracle/frozen-jar.sha256's"
     else echo "pins: FAILED: the frozen jar $FROZEN_JAR is ${got:-missing}, pinned ${want:-nothing for its name}"; st=1; fi
   else
@@ -921,17 +1035,17 @@ clean_pins() {
   # no FROZEN_JAR the frozen jar's tag too (its worktree builds the jar)
   local ftag ftl
   for ftag in arbace-for-java-26-v1 $([ "$fj" = built ] && echo arbace-for-java-26-v4); do
-    if "$root/bin/arbace-2026" fetch "$ftag" > "$TMPDIR/pins-2026.log" 2>&1 && ftl=$("$root/bin/arbace-2026" check "$ftag" 2>&1); then
+    if "$root/bin/arbace-2026" fetch "$ftag" > "${TMPDIR:?}/pins-2026.log" 2>&1 && ftl=$("$root/bin/arbace-2026" check "$ftag" 2>&1); then
       [ "$ftag" = arbace-for-java-26-v1 ] && ft=$(awk '{sub(/,$/, "", $3); print $3; exit}' <<< "$ftl")
       echo "pins: arbace-2026's $ftag$([ "$ftag" = arbace-for-java-26-v1 ] && echo ' (the frozen tree clojure/)'): ${ftl#arbace-2026: } (bin/arbace-2026, $("$root/bin/arbace-2026" path))"
-    else echo "pins: FAILED: arbace-2026's $ftag: $(grep -h 'arbace-2026' "$TMPDIR/pins-2026.log" | tail -1) ${ftl:-}"; st=1; [ "$ftag" = arbace-for-java-26-v1 ] && ft=none; fi
+    else echo "pins: FAILED: arbace-2026's $ftag: $(grep -h 'arbace-2026' "${TMPDIR:?}/pins-2026.log" | tail -1) ${ftl:-}"; st=1; [ "$ftag" = arbace-for-java-26-v1 ] && ft=none; fi
   done
   # GG1 (doc/GREAT-GREAT-SURVEY.md §2.2, GGS6 (a)): the seed by its pin, fetched into the cache when absent (the mirror, GitHub)
   local sd=none
-  if "$root/bin/seed" --check --fetch > "$TMPDIR/pins-seed.log" 2>&1; then sd=$(cut -c1-64 < "$root/seed/arbace-seed-go.tar.xz.sha256")
-    local sfrom; sfrom=$(sed -n 's/.* fetched from \(.*\) into .*/fetched from \1/p' "$TMPDIR/pins-seed.log" | head -1)
-    echo "pins: the seed $(grep -m1 'as pinned' "$TMPDIR/pins-seed.log") (${sfrom:-in the cache}; seed/arbace-seed-go.tar.xz.url's places)"
-  else echo "pins: FAILED: the seed (bin/seed --check --fetch): $(tail -1 "$TMPDIR/pins-seed.log")"; st=1; fi
+  if "$root/bin/seed" --check --fetch > "${TMPDIR:?}/pins-seed.log" 2>&1; then sd=$(cut -c1-64 < "$root/seed/arbace-seed-go.tar.xz.sha256")
+    local sfrom; sfrom=$(sed -n 's/.* fetched from \(.*\) into .*/fetched from \1/p' "${TMPDIR:?}/pins-seed.log" | head -1)
+    echo "pins: the seed $(grep -m1 'as pinned' "${TMPDIR:?}/pins-seed.log") (${sfrom:-in the cache}; seed/arbace-seed-go.tar.xz.url's places)"
+  else echo "pins: FAILED: the seed (bin/seed --check --fetch): $(tail -1 "${TMPDIR:?}/pins-seed.log")"; st=1; fi
   # C's (the user, 2026-11-02; doc/C23-SURVEY.md, "As built: C's full checks in the gate"): gcc 15.2.0's and musl 1.2.6's
   # tarballs against test/c/corpora.edn's SHA-256 (the copy the tools take: REPR_C_GCC_TARBALL or CI_MUSL_TARBALL, the
   # checkout's .tmp, then the main checkout's; none: the tool fetches it from the pin's URL and checks it there), and
@@ -960,11 +1074,11 @@ clean_pins() {
   local gw gwh gwant mc cch ccwant
   . "$root/bin/lib/crops/gowhim.bash"; gw=$(gowhim_dir)
   gwant=$(sed -n '/^ *:go-whim-80c49bf5$/,/:root/s/.*:commit "\([0-9a-f]*\)".*/\1/p' "$root/test/c/corpora.edn" | head -1)
-  gwh=$(git -C "$gw" rev-parse HEAD 2>"$TMPDIR/pins.err") || gwh=none
-  if [ -n "$gwant" ] && [ "$gwh" = "$gwant" ] && "$root/bin/go-whim" check "$gw" >"$TMPDIR/pins.err" 2>&1; then echo "pins: go-whim $gw at $gwh, every pinned tree: test/c/corpora.edn's, test/ocaml's and test/scheme's (bin/go-whim check)"
-  else echo "pins: FAILED: go-whim $gw is at $gwh, test/c/corpora.edn pins ${gwant:-nothing} ($(head -c 200 "$TMPDIR/pins.err" | tr '\n' ' ')): bin/go-whim fetch"; st=1; fi
-  mc=$(GOFLAGS= "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" env GOMODCACHE 2>"$TMPDIR/pins.err") || mc=none
-  cch=$(cat "$mc/cache/download/modernc.org/ccorpus2/@v/v1.6.0.ziphash" 2>"$TMPDIR/pins.err") || cch=none
+  gwh=$(git -C "$gw" rev-parse HEAD 2>"${TMPDIR:?}/pins.err") || gwh=none
+  if [ -n "$gwant" ] && [ "$gwh" = "$gwant" ] && "$root/bin/go-whim" check "$gw" >"${TMPDIR:?}/pins.err" 2>&1; then echo "pins: go-whim $gw at $gwh, every pinned tree: test/c/corpora.edn's, test/ocaml's and test/scheme's (bin/go-whim check)"
+  else echo "pins: FAILED: go-whim $gw is at $gwh, test/c/corpora.edn pins ${gwant:-nothing} ($(head -c 200 "${TMPDIR:?}/pins.err" | tr '\n' ' ')): bin/go-whim fetch"; st=1; fi
+  mc=$(GOFLAGS= "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" env GOMODCACHE 2>"${TMPDIR:?}/pins.err") || mc=none
+  cch=$(cat "$mc/cache/download/modernc.org/ccorpus2/@v/v1.6.0.ziphash" 2>"${TMPDIR:?}/pins.err") || cch=none
   ccwant=$(sed -n '/^ *:ccorpus2-v1.6.0$/,/:zip-sha256/s/^ *:h1 "\(h1:[^"]*\)".*/\1/p' "$root/test/c/corpora.edn" | head -1)
   if [ -n "$ccwant" ] && [ "$cch" = "$ccwant" ]; then echo "pins: modernc.org/ccorpus2 v1.6.0 in $mc: $cch, test/c/corpora.edn's"
   else echo "pins: FAILED: modernc.org/ccorpus2 v1.6.0 in $mc is $cch, test/c/corpora.edn pins ${ccwant:-nothing}"; st=1; fi
@@ -973,8 +1087,8 @@ clean_pins() {
   # (the user's ruling of 2026-12-10: the gcc at its pin, ARBACE_GCC, gcc_pin_env's; a gcc of another version is none here)
   # queue 764: without --oracle no gcc runs (bin/repr-c host check runs it): test/c/host/'s answers are the oracle tier's (:host-check :oracle)
   if [ -z "$oracle" ]; then ch=:oracle; echo "pins: test/c/host/'s answers (the gcc at its pin): the oracle tier's alone, no gcc run here (bin/gate --oracle --pins, its c-records-verify)"
-  elif ! command -v "${ARBACE_GCC:-gcc}" > "$TMPDIR/pins-gcc.out" 2>&1; then ch=absent; echo "pins: no gcc 15.2.0 here: test/c/host/'s answers are checked by the oracle tier (bin/gate --oracle's c-records-verify)"
-  elif ct=$("$root/bin/repr-c" host check 2>&1); then ch=true; echo "pins: the gcc at its pin ($("${ARBACE_GCC:-gcc}" --version 2>"$TMPDIR/pins.err" | head -1)): test/c/host/'s answers ($(ls "$root/test/c/host/predefined" | wc -l) standards, $(wc -l < "$root/test/c/host/headers.sha256") headers)"
+  elif ! command -v "${ARBACE_GCC:-gcc}" > "${TMPDIR:?}/pins-gcc.out" 2>&1; then ch=absent; echo "pins: no gcc 15.2.0 here: test/c/host/'s answers are checked by the oracle tier (bin/gate --oracle's c-records-verify)"
+  elif ct=$("$root/bin/repr-c" host check 2>&1); then ch=true; echo "pins: the gcc at its pin ($("${ARBACE_GCC:-gcc}" --version 2>"${TMPDIR:?}/pins.err" | head -1)): test/c/host/'s answers ($(ls "$root/test/c/host/predefined" | wc -l) standards, $(wc -l < "$root/test/c/host/headers.sha256") headers)"
   else echo "pins: FAILED: the host's gcc against test/c/host/ (bin/repr-c host check):"; printf '%s\n' "$ct" | grep -v ': OK$' | head -5 | sed 's/^/   /'; st=1; fi
   # GTS211 (a): the gated new crops' pins verbs, each run in the checkout; recorded as :crops (absent while no new crop is gated)
   local crop what cmd cok crops_edn=
@@ -982,8 +1096,8 @@ clean_pins() {
   gate_crop_pins_list "${GATE_STEPS:-$root/test/gate/steps.edn}" > "$pt/pins-crops.tsv"
   while IFS=$'\t' read -r crop what cmd; do
     # queue 764: GATE_ORACLE=1 with --oracle, else empty: a command runs its host toolchains' probes with it alone (C++'s)
-    if (cd "$root" && GATE_ORACLE=${oracle:+1} bash -c "$cmd") > "$TMPDIR/pins-crop.$crop.log" 2>&1; then cok=true; echo "pins: $crop: $what ($cmd)"
-    else cok=false; st=1; echo "pins: FAILED: $crop: $what ($cmd; $TMPDIR/pins-crop.$crop.log):"; tail -5 "$TMPDIR/pins-crop.$crop.log" | sed 's/^/   /'; fi
+    if (cd "$root" && GATE_ORACLE=${oracle:+1} bash -c "$cmd") > "${TMPDIR:?}/pins-crop.$crop.log" 2>&1; then cok=true; echo "pins: $crop: $what ($cmd)"
+    else cok=false; st=1; echo "pins: FAILED: $crop: $what ($cmd; ${TMPDIR:?}/pins-crop.$crop.log):"; tail -5 "${TMPDIR:?}/pins-crop.$crop.log" | sed 's/^/   /'; fi
     crops_edn="$crops_edn {:crop :$crop :what \"$(esc "$what")\" :cmd \"$(esc "$cmd")\" :ok $cok}"
   done < "$pt/pins-crops.tsv"
   [ -z "$crops_edn" ] || crops_edn=$'\n'"  :crops [${crops_edn# }]"
@@ -991,10 +1105,10 @@ clean_pins() {
   # (ARBACE_ORACLE_PACKS, the main checkout's .tmp/oracle-packs by default) with its bytes and its members, and the
   # tampered-pack control (ORS7 (a))
   local op=false
-  if "$root/bin/oracle-records" pins > "$TMPDIR/pins-oracle.log" 2>&1; then op=true; sed 's/^pins: //; s/^/pins: oracle-records: /' "$TMPDIR/pins-oracle.log"
-  else echo "pins: FAILED: the oracles' packs (bin/oracle-records pins):"; grep 'FAILED' "$TMPDIR/pins-oracle.log" | head -5 | sed 's/^/   /'; st=1; fi
+  if "$root/bin/oracle-records" pins > "${TMPDIR:?}/pins-oracle.log" 2>&1; then op=true; sed 's/^pins: //; s/^/pins: oracle-records: /' "${TMPDIR:?}/pins-oracle.log"
+  else echo "pins: FAILED: the oracles' packs (bin/oracle-records pins):"; grep 'FAILED' "${TMPDIR:?}/pins-oracle.log" | head -5 | sed 's/^/   /'; st=1; fi
   [ -n "$out" ] && printf '{:go {:goroot "%s" :version "%s" :sources-sha256 "%s"} :goroot-test-sha256 "%s"\n  :jdk26u {:dir "%s" :commit "%s"} :system-jdk {:version "%s" :release-sha256 "%s"}\n  :frozen-jar "%s" :frozen-tree "%s" :seed "%s"\n  :c {:gcc-tarball %s :musl-tarball %s :host-check %s :go-whim {:dir "%s" :commit "%s"} :ccorpus2 {:version "v1.6.0" :h1 "%s"}}%s\n  :oracle-packs %s :ok %s}\n' \
-    "$g" "$pv" "$have" "$gt" "$jdk" "$(git -C "$jdk" rev-parse HEAD 2>"$TMPDIR/pins.err")" "$jv" "$jrel" "$fj" "$ft" "$sd" "$cg" "$cm" "$ch" "$gw" "$gwh" "$cch" "$crops_edn" "$op" "$([ $st = 0 ] && echo true || echo false)" > "$out"
+    "$g" "$pv" "$have" "$gt" "$jdk" "$(git -C "$jdk" rev-parse HEAD 2>"${TMPDIR:?}/pins.err")" "$jv" "$jrel" "$fj" "$ft" "$sd" "$cg" "$cm" "$ch" "$gw" "$gwh" "$cch" "$crops_edn" "$op" "$([ $st = 0 ] && echo true || echo false)" > "$out"
   [ $st = 0 ] && echo "pins: ok" || echo "pins: FAILED"
   rm -rf "$pt"
   return $st
@@ -1013,22 +1127,23 @@ outside_pins() {
   . "$root/bin/lib/seed-go.bash"
   g=$(seed_go_goroot)
   ph=$(grep -v '^#' "$seed_go_pin" | awk 'NF {print $1; exit}'); pv=$(grep -v '^#' "$seed_go_pin" | awk 'NF {print $2; exit}')
-  have=$(seed_go_goroot_hash "$g" 2>"$TMPDIR/outside-pins.err") || have=none
-  if [ "$have" = "$ph" ] && [ "$(head -1 "$g/VERSION" 2>"$TMPDIR/outside-pins.err")" = "$pv" ]; then
+  have=$(seed_go_goroot_hash "$g" 2>"${TMPDIR:?}/outside-pins.err") || have=none
+  if [ "$have" = "$ph" ] && [ "$(head -1 "$g/VERSION" 2>"${TMPDIR:?}/outside-pins.err")" = "$pv" ]; then
     echo "outside: TamaGo's go $g, $pv, its sources seed/goroot.sha256's"
-  else echo "outside: FAILED: TamaGo's go $g is $(head -1 "$g/VERSION" 2>"$TMPDIR/outside-pins.err") with sources $have; seed/goroot.sha256 pins $pv, $ph"; st=1; fi
-  gt=$(seed_go_test_hash "$g" 2>"$TMPDIR/outside-pins.err") || gt=none
-  tp=$(grep -v '^#' "$root/seed/goroot-test.sha256" 2>"$TMPDIR/outside-pins.err" | awk 'NF {print $1; exit}')
+  else echo "outside: FAILED: TamaGo's go $g is $(head -1 "$g/VERSION" 2>"${TMPDIR:?}/outside-pins.err") with sources $have; seed/goroot.sha256 pins $pv, $ph"; st=1; fi
+  gate_go_tools outside "$g" "$ph" || st=1
+  gt=$(seed_go_test_hash "$g" 2>"${TMPDIR:?}/outside-pins.err") || gt=none
+  tp=$(grep -v '^#' "$root/seed/goroot-test.sha256" 2>"${TMPDIR:?}/outside-pins.err" | awk 'NF {print $1; exit}')
   if [ -n "$tp" ] && [ "$gt" = "$tp" ]; then echo "outside: \$GOROOT/test seed/goroot-test.sha256's"
   else echo "outside: FAILED: \$GOROOT/test of $g is $gt; seed/goroot-test.sha256 pins ${tp:-nothing}"; st=1; fi
   # JO1 (doc/JDK-OPTIONAL-SURVEY.md): the tree bin/lib/jdk26u.bash resolves ($JDK, else /root/jdk26u at the pin, else the
   # fetched tree), held to the pin by its tree id (git status hashes a tracked file whose stat changed; no lock, nothing written)
   . "$root/bin/lib/jdk26u.bash"
-  if jdk=$(jdk26u_root 2>"$TMPDIR/outside-pins.err"); then
+  if jdk=$(jdk26u_root 2>"${TMPDIR:?}/outside-pins.err"); then
     if [ -e "$jdk/.git" ]; then
       local head tree
       head=$(jdk26u_head "$jdk") || head=none
-      tree=$(git -C "$jdk" rev-parse -q --verify 'HEAD^{tree}' 2>"$TMPDIR/outside-pins.err") || tree=none
+      tree=$(git -C "$jdk" rev-parse -q --verify 'HEAD^{tree}' 2>"${TMPDIR:?}/outside-pins.err") || tree=none
       dirty=$(git --no-optional-locks -C "$jdk" status --porcelain --untracked-files=no 2>&1 | head -5)
       if [ "$head" != "$JDK26U_COMMIT" ] || [ "$tree" != "$JDK26U_TREE" ]; then
         echo "outside: FAILED: jdk26u $jdk is at $head (tree $tree), the pin $JDK26U_COMMIT (tree $JDK26U_TREE, bin/lib/jdk26u.bash)"; st=1
@@ -1065,7 +1180,7 @@ gate_plan_stage0_ok() {
   a=$(arbace_host_arch)
   [ -f "$d/$a/arbace" ] && [ -x "$d/$a/arbace" ] || { echo "no executable file $d/$a/arbace"; return 1; }
   case $a in arm64) m='b7 00' ;; amd64) m='3e 00' ;; *) echo "no ELF machine known for $a"; return 1 ;; esac
-  e=$(od -An -tx1 -N20 "$d/$a/arbace" 2>"$TMPDIR/gate-plan-host.err" | tr -s ' \n' ' ')
+  e=$(od -An -tx1 -N20 "$d/$a/arbace" 2>"${TMPDIR:?}/gate-plan-host.err" | tr -s ' \n' ' ')
   [ "${e:1:12}" = "7f 45 4c 46 " ] && [ "${e:13:2}" = 02 ] && [ "${e:55:5}" = "$m" ] || { echo "$d/$a/arbace is not an ELF executable of $a"; return 1; }
   want=$(grep -v '^#' "$root/seed/arbace-seed-go.tar.xz.sha256" | awk 'NF {print $1; exit}')
   [ -f "$d/seed.sha256" ] || { echo "no seed.sha256 in $d"; return 1; }
@@ -1084,9 +1199,9 @@ gate_plan_host() {
   local a common m why= why2 which
   declare -F arbace_host_arch > /dev/null || . "$root/bin/lib/host.bash" || return 1
   a=$(arbace_host_arch)
-  common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>"$TMPDIR/gate-plan-host.err") || return 0
+  common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>"${TMPDIR:?}/gate-plan-host.err") || return 0
   [ "$(cd "$(dirname "$common")" && pwd -P)" != "$(cd "$root" && pwd -P)" ] || return 0
-  "$root/bin/seed" --kept "$root/target/seed" --arch "$a" > "$TMPDIR/gate-plan-kept.log" 2>&1 && return 0
+  "$root/bin/seed" --kept "$root/target/seed" --arch "$a" > "${TMPDIR:?}/gate-plan-kept.log" 2>&1 && return 0
   if [ -n "$caller_host_exe" ]; then
     if [ "$caller_host_exe" = "$(dirname "$(dirname "$caller_host_exe")")/$a/arbace" ] && why=$(gate_plan_stage0_ok "$(dirname "$(dirname "$caller_host_exe")")"); then
       gate_plan_use "$caller_host_exe"
@@ -1103,7 +1218,7 @@ gate_plan_host() {
     echo "gate: the plan's tools' host: $which stage 0, $m/$a/arbace (this worktree keeps none; queue 839)" >&2
     return 0
   fi
-  echo "gate: no tools' host for the plan: $root keeps no stage 0 (bin/seed --kept: $(tail -1 "$TMPDIR/gate-plan-kept.log" | sed 's/^bin\/seed: //')), ARBACE_HOST_EXE is not set, and $which will not do ($why2); set ARBACE_HOST_EXE=/path/to/target/seed/$a/arbace (a stage 0 of this seed)" >&2
+  echo "gate: no tools' host for the plan: $root keeps no stage 0 (bin/seed --kept: $(tail -1 "${TMPDIR:?}/gate-plan-kept.log" | sed 's/^bin\/seed: //')), ARBACE_HOST_EXE is not set, and $which will not do ($why2); set ARBACE_HOST_EXE=/path/to/target/seed/$a/arbace (a stage 0 of this seed)" >&2
   return 1
 }
 
@@ -1157,7 +1272,7 @@ publish_passes() {
         cp -a "$d$k.$f" "$t.$f.tmp" && rm -rf "${to:?}/$n/$k.$f" && mv -T "$t.$f.tmp" "$to/$n/$k.$f" \
           || { rm -rf "${t:?}".*; echo "   gate --clean: warning: the pass $n/$k not published" >&2; continue 2; }
       done
-      cp "$e" "$t.edn.tmp" && pass_reads "$t.edn.tmp" "$n" "$k" "$to/$n/$k.log" && mv -f "$t.edn.tmp" "$to/$n/$k.edn" \
+      cp "$e" "$t.edn.tmp" && pass_reads "$t.edn.tmp" "$n" "$k" "$to/$n/$k.log" "$to/$n/$k.out" && mv -f "$t.edn.tmp" "$to/$n/$k.edn" \
         || { rm -rf "${t:?}".*; echo "   gate --clean: warning: the pass $n/$k not published" >&2; continue; }
       pub=$((pub + 1))
     done
@@ -1170,14 +1285,14 @@ clean_launch() {
   sha=$(git rev-parse HEAD) || return 1
   tag=${clean_tag:-${GATE_CLEAN_TAG:-$(git rev-parse --short=12 HEAD)}}
   case $tag in */*|"") echo "gate --clean: a tag names a file (test/gate/clean-TAG.edn): $tag" >&2; return 2 ;; esac
-  [ -z "$(git status --porcelain --untracked-files=no 2>"$TMPDIR/gate-git.err")" ] \
+  [ -z "$(git status --porcelain --untracked-files=no 2>"${TMPDIR:?}/gate-git.err")" ] \
     || echo "gate --clean: warning: the checkout has uncommitted changes; the clean run tests the commit $sha alone"
   main=$(main_checkout)
   common=$(git rev-parse --path-format=absolute --git-common-dir)
   base=${GATE_CLEAN_ROOT:-$root/.tmp/gate-clean}
   dir=$base/$sha out=$base/$sha.logs
   mkdir -p "$base" || return 1
-  [ -e "$dir" ] && { chmod -R u+w "$dir" 2>"$TMPDIR/gate-clean.err"; rm -rf "${dir:?}"; }
+  [ -e "$dir" ] && { chmod -R u+w "$dir" 2>"${TMPDIR:?}/gate-clean.err"; rm -rf "${dir:?}"; }
   echo "== gate$( [ -n "$full" ] && echo ' --full') --clean: $(git log -1 --format='%h %s'), tag $tag, in $dir"
   # GT8.4, GTS204 (a): the clean run runs the compressed corpora (the subsets); the rest is the rotation's record,
   # which must be complete first (GATE_CLEAN_ROTATION=0: not checked, said in the record; GATE_CLEAN_WHOLE=1: whole parts)
@@ -1239,7 +1354,7 @@ clean_launch() {
   st=$?
   rm -rf "${out:?}"; mkdir -p "$out"
   for e in txt edn; do [ -f "$base/$sha.rotation.$e" ] && cp "$base/$sha.rotation.$e" "$out/rotation.$e"; done
-  cp -a "$dir/.tmp/gate" "$out/gate" 2>"$TMPDIR/gate-clean.err"
+  cp -a "$dir/.tmp/gate" "$out/gate" 2>"${TMPDIR:?}/gate-clean.err"
   cp "$base/$sha.out" "$out/summary.txt"
   if [ -f "$dir/.tmp/gate/clean-record.edn" ]; then
     cp "$dir/.tmp/gate/clean-record.edn" "$root/test/gate/clean-$tag.edn"
@@ -1263,8 +1378,8 @@ clean_launch() {
       mkdir -p "$store_to/_rotation"
       {
         flock 9
-        off=$(cat "$store_to/_rotation/.seq" 2>"$TMPDIR/gate-clean.err" || echo 0)
-        cmax=$(cat "$dir/.tmp/gate-pass/_rotation/.seq" 2>"$TMPDIR/gate-clean.err" || echo 0)
+        off=$(cat "$store_to/_rotation/.seq" 2>"${TMPDIR:?}/gate-clean.err" || echo 0)
+        cmax=$(cat "$dir/.tmp/gate-pass/_rotation/.seq" 2>"${TMPDIR:?}/gate-clean.err" || echo 0)
         for rf in "$dir/.tmp/gate-pass/_rotation"/*.runs "$dir/.tmp/gate-pass/_rotation"/*.failed; do
           [ -f "$rf" ] || continue
           case $rf in *.runs) c=8 ;; *) c=1 ;; esac
@@ -1285,7 +1400,7 @@ clean_launch() {
     fi
   fi
   if [ "$st" = 0 ] && [ -z "${GATE_CLEAN_KEEP:-}" ]; then
-    chmod -R u+w "$dir" 2>"$TMPDIR/gate-clean.err"; rm -rf "${dir:?}"; echo "   the clone removed"
+    chmod -R u+w "$dir" 2>"${TMPDIR:?}/gate-clean.err"; rm -rf "${dir:?}"; echo "   the clone removed"
   else
     rm -rf "${dir:?}/.tmp/go-build"
     echo "   the clone kept (its Go cache removed): $dir; rm -rf it when done"
@@ -1465,10 +1580,10 @@ clean_stop() {
 # slice of every rotated part passed within the period, no file failed since
 rotation_check() {
   # review 181 (the user's (a)): only this commit's ancestors' runs from clean trees count
-  local anc=$TMPDIR/gate-ancestors.$$ st
+  local anc=${TMPDIR:?}/gate-ancestors.$$ st
   git rev-list HEAD > "$anc" || return 1
   # GGS12 (a) (doc/GREAT-GREAT-SURVEY.md §3.1 H9): and arbace-2026's commits whose runs count after the cut, a committed list
-  grep -v '^#' "$root/test/gate/ancestors-arbace-2026.txt" >> "$anc" 2>"$TMPDIR/gate-ancestors.err" || :
+  grep -v '^#' "$root/test/gate/ancestors-arbace-2026.txt" >> "$anc" 2>"${TMPDIR:?}/gate-ancestors.err" || :
   arbace_tool -p "$root/test" -m gate.plan rotation-status "$root" "${ARBACE_GATE_STORE:-$(main_checkout)/.tmp/gate-pass}" \
     --ancestors "$anc" ${rot_days:+--days "$rot_days"} "$@"; st=$?
   rm -f "$anc"; return $st
@@ -1594,9 +1709,100 @@ stage0_choose() {
   # GTS101 (b): bin/seed's stderr (its "waiting for CHECKOUT's stage 0 build" line, re-review 020's finding 2:
   # up to ARBACE_SEED_LINK_WAIT s) printed as it comes, so that a gate waiting for the main checkout's rebuild
   # says so; its stdout (the outcome) after, as before
-  bin/seed --link "$m/target/seed" 2>&1 > "$TMPDIR/gate-stage0-link.txt" \
+  bin/seed --link "$m/target/seed" 2>&1 > "${TMPDIR:?}/gate-stage0-link.txt" \
     | while IFS= read -r l; do printf '     %s\n' "$l"; done
-  grep -v 'nothing linked' "$TMPDIR/gate-stage0-link.txt" | sed 's/^/     /'
+  grep -v 'nothing linked' "${TMPDIR:?}/gate-stage0-link.txt" | sed 's/^/     /'
+}
+
+# ---- bin/gate --steps (doc/GATE-SURVEY.md, "As built: --steps"): here, not in bin/lib/gate-run.bash: it chooses steps, and what a step
+# sees, runs under and is judged by is the runner's, unchanged
+# plan_run DIR [--rerun]: run_plan; for --steps without the cover (a named essential step runs though a full one covers it) and the
+# canary, two choices of what runs, in no key; the variables this call's alone, in no step's environment
+plan_run() {
+  if [ -n "$steps" ]; then GATE_SUBSUME=0 GATE_CANARY=0 run_plan "$@"
+  else run_plan "$@"; fi
+}
+# steps_tree_why: why the tree is not HEAD's commit, or HEAD not the run's (commit, once set); nothing when it is. The planner keys every
+# file outside .git, .tmp, target and .claude, tracked or not, so an untracked or an ignored one counts too. A git that fails is a reason
+steps_tree_why() {
+  local h l
+  h=$(git rev-parse HEAD 2>&1) || { echo "no HEAD: $h"; return; }
+  [ -z "${commit:-}" ] || [ "$h" = "$commit" ] || { echo "HEAD was ${commit:0:12}, is ${h:0:12}"; return; }   # MUTANT:head-at-record
+  l=$(git ls-files -v 2>&1 | grep '^[a-zS] ' | head -3 | tr '\n' ';')   # MUTANT:hidden
+  [ -z "$l" ] || { echo "git is told to not look at files (update-index --assume-unchanged or --skip-worktree): $l"; return; }
+  l=$(git --no-optional-locks status --porcelain --ignored --untracked-files=normal 2>&1) || { echo "git status failed: $l"; return; }
+  l=$(grep -vE '^!! (\.tmp|target|\.claude)/' <<< "$l" | head -5 | tr '\n' ';')
+  [ -z "${l//;/}" ] || echo "the tree is not HEAD's commit (changed, untracked or ignored files, which the plan keys): $l commit or remove them"
+}
+if [ -n "$steps" ]; then
+  # a pass is recorded only of HEAD's commit as the run found it (inputs_unchanged, the runner's, looks at the step's declared files alone)
+  eval "steps_record_pass() $(declare -f record_pass | tail -n +2)"
+  record_pass() {
+    local w=
+    w=$(steps_tree_why)   # MUTANT:tree-at-record
+    [ -z "$w" ] || { echo "gate --steps: the pass of $1 not recorded: $w" >&2; echo "$w" > "$logs/$1.unrecorded"; return 1; }
+    steps_record_pass "$@"
+  }
+fi
+# steps_apply: the loaded plan cut to the named steps and what they need (order, dec): a needed step the store skips needs nothing in its
+# turn, as in a whole gate; every other step has the status none and leaves the order (not run, not reported). After the builds' second
+# plan again, the builds made before kept. A name that cannot give a pass here stops the run (status 2)
+steps_built=" "
+steps_apply() {
+  local n x sel=" " todo=() bad= keep=() hit
+  for n in $steps; do
+    hit=()
+    if [ -n "${dec[$n]+set}" ]; then hit=("$n")
+    else for x in "${order[@]}"; do case $x in "$n".*) hit+=("$x") ;; esac; done; fi
+    [ ${#hit[@]} -gt 0 ] || { bad="$bad; $n: no step of this plan (bin/gate --weekly --plan lists them; the oracle tier's need --oracle, a :clean-only part GATE_ALL_PARTS=1)"; continue; }
+    for x in "${hit[@]}"; do
+      if [ "${kind[$x]}" = always ]; then bad="$bad; $x: a pre-step, which every gate runs and no pass is kept of"
+      elif [ "${dec[$x]}" = absent ]; then bad="$bad; $x: absent here (${why[$x]})"   # MUTANT:absent
+      elif [ -n "$oracle" ] && [ "${phase[$x]}" != oracle ]; then bad="$bad; $x: not the oracle tier's: name it without --oracle"
+      else todo+=("$x"); fi
+    done
+  done
+  [ -z "$bad" ] || { echo "gate --steps: refused: ${bad#; }" >&2; exit 2; }
+  while [ ${#todo[@]} -gt 0 ]; do
+    n=${todo[0]}; todo=("${todo[@]:1}")
+    case $sel in *" $n "*) continue ;; esac
+    sel="$sel$n "
+    [ "${kind[$n]}" = build ] && [ "${dec[$n]}" = none ] && { dec[$n]=build; why[$n]="named, or needed by a build that is"; }
+    case ${dec[$n]} in run|after|build)
+      for x in ${needs[$n]}; do [ "$x" = - ] || todo+=("$x"); done   # MUTANT:needs
+      ;;
+    esac
+  done
+  for n in "${order[@]}"; do
+    if [ "${kind[$n]}" = always ]; then keep+=("$n"); continue; fi
+    case "$sel$steps_built" in *" $n "*) keep+=("$n"); continue ;; esac
+    dec[$n]=none; echo none > "$logs/$n.status"; touch "$logs/$n.done"
+  done
+  order=("${keep[@]}")
+  # a declared name the caller set reaches the steps that declare it: one that none of these does was meant for them
+  bad=
+  for x in ${gate_declared_set:-}; do
+    hit=(); for n in "${order[@]}"; do [ "${kind[$n]}" = always ] || ! grep -qxF "$x" "$logs/plan/$n.env" 2>"$logs/count.err" || hit+=("$n"); done
+    [ ${#hit[@]} -gt 0 ] || bad="$bad $x"
+  done
+  steps_env_ok "$bad"   # MUTANT:declared
+  for n in "${order[@]}"; do [ "${kind[$n]}" = build ] && steps_built="$steps_built$n "; done
+}
+# steps_verdict: each check of the cut plan: its pass at its key in the store now, or that there is none and why, which fails the run
+# (a deferred one: incomplete)
+steps_verdict() {
+  local n st k
+  for n in "${order[@]}"; do
+    [ "${kind[$n]}" = check ] || continue
+    # (a step decided once its producers ran, in its chain's own shell: its key from the material the runner completed)
+    st=$(cat "$logs/$n.status" 2>"$logs/count.err") k=$(sha256sum < "$logs/plan/$n.inputs" | cut -c1-64)
+    case $st in
+      0|skip) if pass_reads "$store/$n/$k.edn" "$n" "$k"; then echo "   pass  $n at ${k:0:12} ($( [ "$st" = 0 ] && echo recorded || echo "in the store before" ))"; continue; fi
+              echo "   no pass  $n: it passed, its pass not recorded: $(cat "$logs/$n.unrecorded" 2>"$logs/count.err" || echo "its inputs changed while it ran, or the store cannot be written ($logs/$n.recheck)")"; status=1 ;;
+      deferred) echo "   no pass  $n: deferred: $(cat "$logs/$n.deferred" 2>"$logs/count.err")" ;;
+      *) echo "   no pass  $n: ${st:-never run}"; status=1 ;;
+    esac
+  done
 }
 
 if [ -n "$prune" ]; then gate_prune $dry $cheap $wts; exit; fi
@@ -1633,7 +1839,14 @@ if [ -n "$plan_only$why" ]; then
     rm -f "$d"/*.done
     run_plan "$d"
   else
-    echo "== gate$( [ -n "$nightly" ] && echo ' --nightly' || { [ -n "$weekly" ] && echo ' --weekly'; } || { [ -n "$full" ] && echo ' --full'; })$( [ -n "$oracle" ] && echo " --oracle")$( [ -n "$clean" ] && echo ' --clean')$( [ -n "$concurrent" ] && echo ' --concurrent') --plan: $(git log -1 --format='%h %s'), store $store"
+    echo "== gate${steps:+ --steps ${steps// /,}}$( [ -n "$nightly" ] && echo ' --nightly' || { [ -n "$weekly" ] && echo ' --weekly'; } || { [ -n "$full" ] && [ -z "$steps" ] && echo ' --full'; })$( [ -n "$oracle" ] && echo " --oracle")$( [ -n "$clean" ] && echo ' --clean')$( [ -n "$concurrent" ] && echo ' --concurrent') --plan: $(git log -1 --format='%h %s'), store $store"
+    if [ -n "$steps" ]; then
+      logs=$d; plan_run "$d" ${rerun:+--rerun} > "$d.txt" 2>&1 || { cat "$d.txt"; exit 1; }
+      load_plan; steps_apply
+      for n in "${order[@]}"; do [ "${kind[$n]}" = always ] || printf '   %-6s %-28s %s\n' "${dec[$n]}" "$n" "${why[$n]}"; done
+      n=$(steps_tree_why); [ -z "$n" ] || echo "   a run would be refused: $n"
+      exit 0
+    fi
     run_plan "$d" ${rerun:+--rerun} || exit 1
     # GTS216 (a): the chains a --full or --nightly would run beside its serial run (said only when there are some)
     if [ -n "$full" ] && [ -z "$clean" ] && [ -z "$concurrent" ]; then
@@ -1665,14 +1878,24 @@ if [ -n "$plan_only$why" ]; then
 fi
 
 logs=$root/.tmp/gate
+# one run at a time in a checkout, whole or --steps: two would run the same step over one work directory in .tmp (unlocked by the EXIT
+# trap: the sampler's last sleep still holds the descriptor; a killed run's lock lasts as long as a step of it does)
+exec {run_lock}>>"$root/.tmp/gate-run.lock"
+flock -n "$run_lock" || { echo "gate: refused: another bin/gate runs in $root" >&2; exit 2; }   # MUTANT:lock
+if [ -n "$steps" ]; then
+  # its own logs, so that the latest whole gate's stay
+  logs=$root/.tmp/gate-steps
+  steps_why=$(steps_tree_why)   # MUTANT:clean-tree
+  [ -z "${steps_why:-}" ] || { echo "gate --steps: refused: $steps_why" >&2; exit 2; }
+fi
 rm -rf "${logs:?}"
 mkdir -p "$logs"
 start=$(date +%s)
 status=0
-commit=$(git rev-parse HEAD 2>"$TMPDIR/gate-git.err" || echo unknown)
-dirty=false; [ -z "$(git status --porcelain --untracked-files=no 2>"$TMPDIR/gate-git.err")" ] || dirty=true
+commit=$(git rev-parse HEAD 2>"${TMPDIR:?}/gate-git.err" || echo unknown)
+dirty=false; [ -z "$(git status --porcelain --untracked-files=no 2>"${TMPDIR:?}/gate-git.err")" ] || dirty=true
 
-echo "== gate$( [ -n "$nightly" ] && echo ' --nightly' || { [ -n "$weekly" ] && echo ' --weekly'; } || { [ -n "$full" ] && echo ' --full'; })$( [ -n "$oracle" ] && echo " --oracle"): $(git log -1 --format='%h %s')"
+echo "== gate${steps:+ --steps ${steps// /,}}$( [ -n "$nightly" ] && echo ' --nightly' || { [ -n "$weekly" ] && echo ' --weekly'; } || { [ -n "$full" ] && [ -z "$steps" ] && echo ' --full'; })$( [ -n "$oracle" ] && echo " --oracle"): $(git log -1 --format='%h %s')"
 # GD4 (GDS17 (a)): the caches' cheap rules at every gate's start (test/gate/caches.edn: Go's build cache held to its size by
 # the least recently used, by bin/lib/gocache.bash's cap, the one a build's trim follows (whose ARBACE_GOCACHE_KEEP_MIN
 # the gate puts at Go's own five days); TMPDIR's old files), and again before a step at most every 5 minutes (gate_cache_cap)
@@ -1691,7 +1914,7 @@ stop_bg() {
     kill $(tree_pids "$bgpid") 2>"$logs/tree.err"
   fi
 }
-trap 'st=$?; kill "$sampler_pid" 2>"$logs/sampler.err"; [ -z "${bgpid:-}" ] || stop_bg; clean_stop "$st"' EXIT
+trap 'st=$?; kill "$sampler_pid" 2>"$logs/sampler.err"; [ -z "${bgpid:-}" ] || stop_bg; clean_stop "$st"; [ -z "${run_lock:-}" ] || flock -u "$run_lock"' EXIT
 
 # GT7's fix round: a reducer's watchdog that found it stalled (tools/gateaudit/watch.go) left NAME.reduce.stalled
 # beside the step's FIFO and killed the step: said loudly in the summary, and the gate fails
@@ -1738,7 +1961,7 @@ only_apply() {
 
 # the clean run (GT7): first what it takes from outside the clone, by its pins; the audit's reducer
 if [ -n "${GATE_CLEAN_INNER:-}" ]; then
-  pre_step pins '^pins:' 12 "$root/bin/gate" --pins "$logs/pins.edn"
+  pre_env=$gate_fetch_env pre_step pins '^pins:' 13 "$root/bin/gate" --pins "$logs/pins.edn"
   audit_reducer "$root/.tmp/gate-audit"
 fi
 # before the plan, one after the other: each needs the one before (steps.edn's :pre)
@@ -1746,7 +1969,7 @@ pre_step makefile - 0 make -s check-makefile
 pre_step markers '^markers: (ok|FAIL|CONTROL)' 2 bin/markers-check
 pre_step seed 'pinned' 1 bin/seed --check
 # queue 023, report 022 finding 4: the trees outside the checkout against their pins (the clean run's pins step above)
-[ -n "${GATE_CLEAN_INNER:-}" ] || pre_step outside '^outside:' 3 "$root/bin/gate" --outside-pins
+[ -n "${GATE_CLEAN_INNER:-}" ] || pre_step outside '^outside:' 4 "$root/bin/gate" --outside-pins
 stage0_choose
 # --- stage0-heavy begin (test/gate/host-seed-test.bash runs this block on a fabricated stage 0)
 # queue 655 (report 654's F5): stage0 under the heavy lock only when it builds (stage0_builds: bin/seed --kept), as the plan
@@ -1757,17 +1980,21 @@ s0_hv= s0_mem=
 if s0_why=$(stage0_builds "$root/target/seed"); then
   s0_hv=yes s0_mem=$stage0_mem_gib
   echo "     stage0 builds ($(printf '%s' "$s0_why" | tail -1)): under the heavy lock ($GATE_HEAVY_CMD, HEAVY_MEM_GIB $s0_mem)"
+elif ! s0_why=$(stage0_whole "$root/target/seed"); then   # MUTANT:stage0-whole
+  # kept by its pins and sizes, its bytes others than the ones it was made with: built again, never used
+  s0_hv=yes s0_mem=$stage0_mem_gib stage0_cmd=(env ARBACE_SEED_FORCE=1 "${stage0_cmd[@]}")
+  echo "     stage0 is damaged ($(printf '%s' "$s0_why" | tail -1)): built again under the heavy lock ($GATE_HEAVY_CMD, HEAVY_MEM_GIB $s0_mem)"
 fi
-pre_heavy=$s0_hv GATE_STEP_MEM_GIB=$s0_mem audit_step=${audit_all:+1} \
+pre_env=${gate_fetch_env-} pre_heavy=$s0_hv GATE_STEP_MEM_GIB=$s0_mem audit_step=${audit_all:+1} \
   pre_step stage0 'bin/seed: .*arbace|stage 0 in|stage 0 kept' 2 "${stage0_cmd[@]}"
 # --- stage0-heavy end
 # the plan (GT2): each step's key, run or skipped
 t0=$(date +%s)
-if ! run_plan "$logs" ${rerun:+--rerun} > "$logs/plan.log" 2>&1; then
+if ! plan_run "$logs" ${rerun:+--rerun} > "$logs/plan.log" 2>&1; then
   cat "$logs/plan.log"; echo "== gate FAILED: no plan ($(secs "$start"))"; exit 1
 fi
 load_plan
-echo "   ok  plan ($(secs "$t0"); store $store; .tmp/gate/plan.log)"
+echo "   ok  plan ($(secs "$t0"); store $store; ${logs#"$root"/}/plan.log)"
 # GTS53 (a): stage 0's own build, traced above (the clean run), against its declarations (the plan's files)
 if [ -n "$audit_all" ]; then
   audit_compare stage0 0
@@ -1784,6 +2011,7 @@ if [ -n "$audit_all" ]; then
 fi
 sed -n '1p' "$logs/plan.log" | sed 's/^/     /'
 [ -n "${GATE_CLEAN_ONLY:-}" ] && only_apply builds
+[ -n "$steps" ] && steps_apply
 
 # the builds (go-build; with --full javac-tool), one after the other, when needed: all of them before
 # the checks (GT5), so that the program hosts' units are known to a second plan
@@ -1830,7 +2058,7 @@ done
 if [ -n "$built" ]; then
   cp "$logs/plan.tsv" "$logs/plan1.tsv"; cp "$logs/plan.log" "$logs/plan1.log"
   t0=$(date +%s)
-  if ! run_plan "$logs" ${rerun:+--rerun} > "$logs/plan.log" 2>&1; then
+  if ! plan_run "$logs" ${rerun:+--rerun} > "$logs/plan.log" 2>&1; then
     cat "$logs/plan.log"
     # GM-3 (b): past a failed build the first plan stands (the clean run reruns every check: its keys only name the passes)
     if [ -n "$build_failed" ]; then
@@ -1845,6 +2073,7 @@ if [ -n "$built" ]; then
   sed -n '1p' "$logs/plan.log" | sed 's/^/     /'
 fi
 [ -n "${GATE_CLEAN_ONLY:-}" ] && only_apply checks
+[ -n "$steps" ] && [ -n "$built" ] && steps_apply
 
 # the essential checks, concurrently on the cached executables. The heavy ones (the whole-program
 # j2g runs, the suite's 12 processes) take the heavy lock each, one at a time (GT6: it replaces
@@ -1856,7 +2085,8 @@ else
   pids=()
   queue_chains essential
   for c in $(chains_of essential); do run_chain essential "$c" & pids+=($!); done
-  wait "${pids[@]}"
+  # (none, --steps naming no essential step: a bare wait would wait for the sampler, for ever)
+  [ ${#pids[@]} -eq 0 ] || wait "${pids[@]}"
 fi
 for n in $(names_of essential); do [ "${kind[$n]}" = build ] || report "$n"; done
 stall_report
@@ -1866,7 +2096,7 @@ if [ -n "$full" ]; then
     pids=()
     queue_chains full
     for c in $(chains_of full); do run_chain full "$c" & pids+=($!); done
-    wait "${pids[@]}"
+    [ ${#pids[@]} -eq 0 ] || wait "${pids[@]}"
   else
     # GTS216 (a): the new crops' light chains beside the serial run (none: the serial run alone, as before)
     cchains=" $(gate_crop_chains | tr '\n' ' ')" cpids=()
@@ -1884,8 +2114,11 @@ if [ -n "$full" ]; then
   # the builds beside the others (the lanes): their outcomes, a failure the run's
   if [ -n "$bgpid" ]; then wait "$bgpid"; for n in "${bgb[@]}"; do report "$n"; done; fi
   # GTS34 (a): the store trimmed at the end of every --full (seconds)
-  gate_prune > "$logs/prune.log" 2>&1 || echo "gate: warning: the store's prune failed ($logs/prune.log)"
-  tail -1 "$logs/prune.log" | sed 's/^/   /'
+  # (not at --steps' end: a whole gate's)
+  if [ -z "$steps" ]; then
+    gate_prune > "$logs/prune.log" 2>&1 || echo "gate: warning: the store's prune failed ($logs/prune.log)"
+    tail -1 "$logs/prune.log" | sed 's/^/   /'
+  fi
 fi
 # the oracle tier, one step after another (ORS1 (a)): an absent step is reported as such
 if [ -n "$oracle" ]; then
@@ -1905,10 +2138,14 @@ echo "   $ran steps run, $skipped skipped$( [ "$nights" -gt 0 ] && echo ", $nigh
 # the clean run's record (--only: merged with the base's, the steps of earlier runs kept, each with its run); a run that stops
 # before here writes it from the EXIT trap (clean_stop)
 clean_write
+if [ -n "$steps" ]; then
+  steps_verdict   # MUTANT:verdict
+  :
+fi
 # GD4 (GDS12 (a)): a run that left steps deferred for the disk passed nothing it did not run: incomplete, exit 3 (bin/night
 # fast-forwards nothing), never a failure of theirs
 if [ $status = 0 ] && [ "$deferred" -gt 0 ]; then
-  echo "== gate INCOMPLETE: $deferred step(s) deferred for the disk, the rest passed ($(secs "$start"); .tmp/gate/disk.log)"; exit 3
+  echo "== gate${steps:+ --steps} INCOMPLETE: $deferred step(s) deferred for the disk, the rest passed ($(secs "$start"); ${logs#"$root"/}/disk.log)"; exit 3
 fi
-if [ $status = 0 ]; then echo "== gate passed ($(secs "$start"))"; else echo "== gate FAILED ($(secs "$start"))$( [ "$deferred" -gt 0 ] && echo ", $deferred deferred for the disk")"; fi
+if [ $status = 0 ]; then echo "== gate${steps:+ --steps} passed ($(secs "$start"))"; else echo "== gate${steps:+ --steps} FAILED ($(secs "$start"))$( [ "$deferred" -gt 0 ] && echo ", $deferred deferred for the disk")"; fi
 exit $status

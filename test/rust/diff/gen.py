@@ -1314,8 +1314,172 @@ def f_flow2(g):
     return out
 
 
+def ints(g, lo, hi, a=1, b=7, t=""):
+    return ", ".join(f"{g.n(lo, hi)}{t}" for _ in range(g.n(a, b)))
+
+
+def f_coll(g):
+    """VecDeque, BTreeMap, BTreeSet, HashMap and HashSet (sorted), BinaryHeap, Vec's own."""
+    out = []
+    for _ in range(g.n(2, 4)):
+        c = g.n(0, 6)
+        k = lambda: g.n(-2, 12)
+        s = []
+        if c == 0:
+            s = [f"let mut d: std::collections::VecDeque<i32> = [{ints(g, -9, 9)}].into_iter().collect();"]
+            for _ in range(g.n(2, 6)):
+                s.append(g.pick(f"d.push_front({k()});", f"d.push_back({k()});", "println!(\"{:?}\", d.pop_front());", "println!(\"{:?}\", d.pop_back());", f"d.rotate_left({g.n(0, 1)});", f"d.truncate({g.n(1, 5)});", f"d.extend([{ints(g, 0, 9)}]);", f"println!(\"{{:?}} {{:?}}\", d.get({g.n(0, 5)}), d.iter().rev().take(2).collect::<Vec<_>>());", f"d.make_contiguous().sort();", f"d.retain(|x| x % {g.n(2, 3)} != 0);", f"println!(\"{{}}\", d[{g.n(0, 6)}]);", f"println!(\"{{:?}}\", d.iter().position(|x| *x == {k()}));"))
+            s.append("println!(\"{d:?} {}\", d.len());")
+        elif c == 1:
+            s = [f"let mut m: std::collections::BTreeMap<i32, String> = [{ints(g, -5, 9)}].into_iter().map(|k| (k, format!(\"v{{k}}\"))).collect();"]
+            for _ in range(g.n(2, 6)):
+                s.append(g.pick(f"println!(\"{{:?}}\", m.insert({k()}, \"n\".to_string()));", f"println!(\"{{:?}}\", m.remove(&{k()}));", f"m.entry({k()}).or_default().push('e');", f"m.entry({k()}).and_modify(|s| s.push('!')).or_insert_with(|| \"new\".into());", f"println!(\"{{:?}}\", m.range({g.n(-5, 2)}..{g.n(2, 9)}).map(|(k, v)| (*k, v.len())).collect::<Vec<_>>());", f"let r = m.split_off(&{k()}); println!(\"{{r:?}}\");", "println!(\"{:?} {:?}\", m.first_key_value(), m.last_key_value());", "println!(\"{:?}\", m.pop_first());", f"m.retain(|k, _| k % 2 == {g.n(0, 1)});", f"if let Some(v) = m.get_mut(&{k()}) {{ v.clear(); }}", f"println!(\"{{}}\", m[&{k()}]);"))
+            s.append(f"println!(\"{{m:{g.pick('?', '#?')}}} {{}}\", m.values().map(|s| s.len()).sum::<usize>());")
+        elif c == 2:
+            s = [f"let mut m: std::collections::HashMap<{g.pick('i32', 'u8', 'i64')}, i32> = Default::default(); for (i, k) in [{ints(g, 0, 6, 2, 9)}].into_iter().enumerate() {{ *m.entry(k).or_insert({g.n(0, 3)}) += i as i32; }}",
+                 f"println!(\"{{:?}} {{:?}}\", m.get(&{g.n(0, 6)}), m.contains_key(&{g.n(0, 6)}));", f"println!(\"{{:?}}\", m.remove(&{g.n(0, 6)}));", "let mut v: Vec<_> = m.into_iter().collect(); v.sort(); println!(\"{v:?}\");"]
+        elif c == 3:
+            s = [f"let a: std::collections::BTreeSet<i32> = [{ints(g, 0, 9)}].into(); let b: std::collections::BTreeSet<i32> = [{ints(g, 0, 9)}].into();"]
+            s += [f"println!(\"{{:?}}\", {g.pick('&a | &b', '&a & &b', '&a - &b', '&a ^ &b', 'a.is_subset(&b)', 'a.range(3..).next()', 'a.iter().rev().zip(&b).collect::<Vec<_>>()', 'a.cmp(&b)')});" for _ in range(3)]
+        elif c == 4:
+            s = [f"let a: std::collections::HashSet<String> = [{ints(g, 0, 9)}].iter().map(|x| x.to_string()).collect(); let b: std::collections::HashSet<String> = [{ints(g, 0, 9)}].iter().map(|x| x.to_string()).collect();",
+                 f"let mut v: Vec<_> = a.{g.pick('union', 'intersection', 'difference', 'symmetric_difference')}(&b).cloned().collect(); v.sort_unstable(); println!(\"{{v:?}} {{}} {{}}\", a.len(), a.contains(\"{g.n(0, 9)}\"));"]
+        elif c == 5:
+            s = [f"let mut h: std::collections::BinaryHeap<{g.pick('i32', 'std::cmp::Reverse<i32>')}> = std::collections::BinaryHeap::new(); for x in [{ints(g, -9, 9, 2, 8)}] {{ h.push(x.into2()); }}", "print!(\"{:?} \", h.peek()); while let Some(x) = h.pop() { print!(\"{x:?} \"); } println!();"]
+            g.items.append("trait Into2<T> { fn into2(self) -> T; } impl Into2<i32> for i32 { fn into2(self) -> i32 { self } } impl Into2<std::cmp::Reverse<i32>> for i32 { fn into2(self) -> std::cmp::Reverse<i32> { std::cmp::Reverse(self) } }" if not any("Into2" in i for i in g.items) else "")
+        else:
+            s = [f"let mut v: Vec<i32> = vec![{ints(g, -9, 20, 2, 9)}];"]
+            for _ in range(g.n(2, 5)):
+                s.append(g.pick(f"v.insert({g.n(0, 4)}, {k()});", f"println!(\"{{}}\", v.remove({g.n(0, 4)}));", f"println!(\"{{}}\", v.swap_remove({g.n(0, 3)}));", f"println!(\"{{:?}}\", v.drain({g.n(0, 1)}..{g.n(1, 3)}).collect::<Vec<_>>());", f"println!(\"{{:?}}\", v.splice({g.n(0, 1)}..{g.n(1, 2)}, [7, 8, 9]).collect::<Vec<_>>());", f"let t = v.split_off({g.n(0, 3)}); println!(\"{{t:?}}\");", f"v.dedup_by_key(|x| *x / {g.n(2, 6)});", f"v.resize({g.n(0, 9)}, {k()});", f"v.extend_from_within({g.n(0, 1)}..);", f"v.sort_by_key(|x| (x.rem_euclid({g.n(2, 5)}), std::cmp::Reverse(*x)));", f"v.retain_mut(|x| {{ *x += 1; *x % {g.n(2, 4)} != 0 }});", f"println!(\"{{:?}}\", v.iter().copied().reduce(|a, b| a * {g.n(2, 3)} - b));"))
+            s.append("println!(\"{v:?}\");")
+        out.append("q(|| { " + " ".join(s) + " });")
+    return out
+
+
+def f_rc(g):
+    """Rc, Weak, RefCell, Cell, Box<dyn Trait>, Cow."""
+    g.items.append("struct N { v: i32, kids: RefCell<Vec<Rc<N>>>, up: RefCell<Weak<N>> } impl Drop for N { fn drop(&mut self) { println!(\"~N{}\", self.v); } }\nuse std::{rc::{Rc, Weak}, cell::{Cell, RefCell}, borrow::Cow};")
+    g.items.append("trait Sh { fn a(&self) -> i64; fn b(&mut self, k: i64) { println!(\"b{k}\"); } fn nm(&self) -> String { format!(\"d{}\", self.a()) } } struct Q(i64); struct R { w: i64, h: i64 } impl Sh for Q { fn a(&self) -> i64 { self.0 * self.0 } fn nm(&self) -> String { \"q\".into() } } impl Sh for R { fn a(&self) -> i64 { self.w * self.h } fn b(&mut self, k: i64) { self.w += k; } } impl Drop for Q { fn drop(&mut self) { println!(\"~Q{}\", self.0); } } fn cow(s: &str) -> Cow<'_, str> { if s.contains('a') { Cow::Owned(s.replace('a', \"b\")) } else { Cow::Borrowed(s) } }")
+    out = []
+    for _ in range(g.n(2, 4)):
+        c = g.n(0, 5)
+        if c == 0:
+            s = [f"let p = Rc::new(N {{ v: {g.n(0, 9)}, kids: RefCell::new(vec![]), up: RefCell::new(Weak::new()) }});", f"for i in 0..{g.n(1, 3)} {{ let k = Rc::new(N {{ v: 10 + i, kids: RefCell::default(), up: RefCell::new(Rc::downgrade(&p)) }}); p.kids.borrow_mut().push(k{g.pick('.clone()', '')}); }}",
+                 "println!(\"{} {} {:?}\", Rc::strong_count(&p), Rc::weak_count(&p), p.kids.borrow().iter().map(|k| k.v + k.up.borrow().upgrade().map_or(0, |u| u.v)).collect::<Vec<_>>());", g.pick("let w = Rc::downgrade(&p); drop(p); println!(\"{}\", w.upgrade().is_none());", "p.kids.borrow_mut().pop();", f"let k = p.kids.borrow().get({g.n(0, 2)}).cloned(); drop(p); if let Some(k) = k {{ println!(\"k{{}} {{}}\", k.v, k.up.borrow().upgrade().is_some()); }}")]
+        elif c == 1:
+            s = [f"let r = RefCell::new(vec![{ints(g, 0, 9)}]);", "let a = r.borrow();", g.pick("println!(\"{}\", r.try_borrow_mut().is_err());", "r.borrow_mut().push(1);", "drop(a); r.borrow_mut().push(5);", "let b = r.borrow(); println!(\"{}\", a.len() + b.len());"), "println!(\"{:?}\", r);"]
+        elif c == 2:
+            s = [f"let mut v: Vec<Box<dyn Sh>> = vec![{', '.join(g.pick(f'Box::new(Q({g.n(-5, 9)}))', f'Box::new(R {{ w: {g.n(1, 9)}, h: {g.n(1, 9)} }})') for _ in range(g.n(2, 4)))}];", f"for (i, x) in v.iter_mut().enumerate() {{ x.b(i as i64 * {g.n(1, 3)}); }}", g.pick("v.sort_by_key(|x| x.a());", "v.reverse();", "v.remove(0);", "v.retain(|x| x.a() % 2 == 0);"), "println!(\"{}\", v.iter().map(|x| x.nm()).collect::<Vec<_>>().join(\",\"));"]
+        elif c == 3:
+            s = [f"let c = Rc::new(Cell::new({g.n(0, 9)})); let d = c.clone(); let f = move |x: i32| {{ d.set(d.get() * 2 + x); d.get() }};", f"println!(\"{{}} {{}} {{}}\", f({g.n(0, 5)}), c.replace({g.n(0, 9)}), f(1)); println!(\"{{}} {{:?}}\", Rc::strong_count(&c), c.take());"]
+        elif c == 4:
+            s = [f"let mut a = Rc::new(vec![{ints(g, 0, 9)}]); let b = {g.pick('a.clone()', 'Rc::new(vec![1])')}; Rc::make_mut(&mut a).push({g.n(0, 9)}); println!(\"{{a:?}} {{b:?}} {{}}\", Rc::ptr_eq(&a, &b)); println!(\"{{:?}}\", Rc::try_unwrap(b).map(|v| v.len()));"]
+        else:
+            s = [f"for w in [{', '.join(g.r.choice(STRS) for _ in range(3))}] {{ let c = cow(w); println!(\"{{}} {{c}} {{}}\", matches!(c, Cow::Borrowed(_)), c.clone().into_owned() + \"!\"); }}"]
+        out.append("q(|| { " + " ".join(s) + " });")
+    return out
+
+
+def f_text(g):
+    """char and str: classification, case, numbers, splits, lines, bytes, escapes, comparisons."""
+    S = ['"a1 b22  c"', '"Grüße, Jürgen"', '"x=1;y=;=z"', '"line\\nTwo\\r\\n\\nend"', '"ŉǅßİ"', '"  pad\\t"', '""', '"日本語text"', '"-42"', '"0x1F"', '"a\\u{301}e"', '"tEsT"']
+    out = []
+    for _ in range(g.n(3, 6)):
+        s = g.r.choice(S)
+        e = g.pick("s.split_whitespace().map(|w| w.len()).collect::<Vec<_>>()", "s.char_indices().filter(|(_, c)| !c.is_ascii()).collect::<Vec<_>>()", "s.lines().collect::<Vec<_>>()", f"s.split({g.pick(chr(39) + ';' + chr(39), chr(34) + '=' + chr(34), '[' + chr(39) + ' ' + chr(39) + ', ' + chr(39) + ',' + chr(39) + ']', '|c: char| c.is_ascii_digit()')}).collect::<Vec<_>>()", f"s.splitn({g.n(1, 3)}, ' ').collect::<Vec<_>>()", "s.rsplit(' ').collect::<Vec<_>>()", "s.rsplit_once('=')", "s.split_terminator(';').collect::<Vec<_>>()", "s.split_inclusive(' ').collect::<Vec<_>>()", "s.to_uppercase()", "s.to_lowercase()", "s.to_ascii_uppercase()", "s.chars().map(|c| c.len_utf8() * 10 + c.len_utf16()).collect::<Vec<_>>()", "s.trim()", "s.trim_end_matches(char::is_alphabetic)", "s.matches(char::is_alphanumeric).count()", "s.match_indices('e').collect::<Vec<_>>()", "s.rfind(char::is_whitespace)", "s.escape_debug().to_string()", "s.escape_unicode().take(12).collect::<String>()", "s.parse::<i32>()", "s.trim().parse::<f64>().map_err(|e| e.to_string())", "s.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))", "s.eq_ignore_ascii_case(\"TEST\")", "s.chars().filter_map(|c| c.to_digit(16)).sum::<u32>()", "s.chars().flat_map(char::to_uppercase).rev().collect::<String>()", "s.is_char_boundary(2)", "s.char_indices().map(|(i, _)| i).nth(3)", "String::from_utf8_lossy(&s.as_bytes()[..s.len().min(3)])", "std::str::from_utf8(&s.as_bytes()[..s.len().min(4)]).map_err(|e| e.valid_up_to())", "s.encode_utf16().count()", "s.chars().max()", "s.cmp(\"b\")", "s.chars().all(|c| c.is_ascii_graphic())")
+        out.append(f"q(|| {{ let s = bb({s}); println!(\"{{:?}}\", {e}); }});")
+    for _ in range(g.n(1, 3)):
+        c = g.pick("'a'", "'Z'", "'ß'", "'9'", "'٣'", "'\\t'", "'\\u{1F600}'", "'_'", "'ǆ'")
+        e = g.pick("c.is_alphanumeric()", "c.to_digit(10)", "c.to_digit(36)", "c.to_uppercase().collect::<String>()", "c.is_numeric()", "(c as u32, c as u8)", "char::from_u32(c as u32 ^ 0xD800)", f"char::from_digit({g.n(0, 20)}, {g.pick(10, 16, 36)})", "(c..='~').count()", "c.escape_default().to_string()", "c.is_lowercase()", "char::from(c as u8).is_ascii_punctuation()", "c.to_ascii_lowercase()", "u8::try_from(c)", "c.encode_utf8(&mut [0; 4]).len()")
+        out.append(f"q(|| {{ let c = bb({c}); println!(\"{{:?}}\", {e}); }});")
+    if g.p(0.5):
+        out.append(f"{{ let mut s = String::with_capacity(9); for (i, w) in [{', '.join(g.r.choice(STRS) for _ in range(4))}].iter().enumerate() {{ if i > 0 {{ s += \", \"; }} s.push_str(w); }} s.retain(|c| c != '{g.pick('a', 'z', ' ')}'); println!(\"{{s}} {{}}\", s.len()); use std::fmt::Write; let _ = write!(s, \"{{:>{g.n(1, 7)}}}\", {g.n(0, 9999)}); println!(\"{{s:?}}\"); }}")
+    return out
+
+
+def f_opt(g):
+    """Option's and Result's combinators and `?`."""
+    g.items.append("#[derive(Debug, PartialEq)] enum Er { P(std::num::ParseIntError), Neg(i32), S(&'static str) } impl From<std::num::ParseIntError> for Er { fn from(e: std::num::ParseIntError) -> Er { println!(\"from\"); Er::P(e) } } impl From<&'static str> for Er { fn from(e: &'static str) -> Er { Er::S(e) } } struct Dd(&'static str); impl Drop for Dd { fn drop(&mut self) { println!(\"~{}\", self.0); } }\nimpl std::fmt::Display for Er { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Er::P(e) => write!(f, \"P:{e}\"), Er::Neg(n) => write!(f, \"neg {n:+}\"), Er::S(s) => f.pad(s) } } } impl std::error::Error for Er {}")
+    g.items.append(f"fn pz(s: &str) -> Result<i32, Er> {{ let _a = Dd(\"a\"); let n: i32 = s.trim().parse()?; let _b = Dd(\"b\"); if n < {g.n(0, 3)} {{ return Err(Er::Neg(n)); }} let _ = Dd(\"tmp\"); if n == {g.n(3, 9)} {{ Err(\"magic\")? }} Ok(n * 2) }} fn op(v: &[i32]) -> Option<i32> {{ let _d = Dd(\"o\"); let a = v.first()?; let b = v.get(*a as usize)?; Some(a + b) }} fn bx(s: &str) -> Result<i32, Box<dyn std::error::Error>> {{ let v = pz(s)?; if v > {g.n(6, 14)} {{ Err(format!(\"big {{v}}\"))? }} Ok(v + s.parse::<i32>()?) }}")
+    out = []
+    o = lambda: g.pick("None::<i32>", f"Some({g.n(-3, 9)})", f"Some({g.n(-3, 9)})")
+    rs = lambda: g.pick(f"Err(Er::Neg({g.n(-9, 0)}))", f"Ok({g.n(-3, 9)})", f"Ok({g.n(-3, 9)})")
+    for _ in range(g.n(2, 4)):
+        e = g.pick(".map(|x| x * 2)", ".and_then(|x| (x > 2).then_some(x))", ".filter(|x| x % 2 == 0)", f".or({o()})", f".or_else(|| {{ println!(\"else\"); {o()} }})", f".xor({o()})", f".zip({o()})", ".ok_or(Er::S(\"none\"))", f".unwrap_or({g.n(0, 9)})", ".unwrap_or_default()", ".map_or(-1, |x| x + 1)", ".is_some_and(|x| x > 3)", ".unwrap()", ".expect(\"wanted\")", ".into_iter().chain([1]).collect::<Vec<_>>()", ".map(|x| x as u8).and(Some('c'))", ".is_none_or(|x| x < 5)")
+        out.append(f"q(|| {{ let a: Option<i32> = bb({o()}); println!(\"{{:?}}\", a{e}); }});")
+    for _ in range(g.n(2, 4)):
+        e = g.pick(".map(|x| x * 2)", ".map_err(|e| format!(\"<{e}>\"))", ".and_then(|x| if x > 3 { Ok(x) } else { Err(Er::S(\"small\")) })", ".ok()", ".err()", ".unwrap_or_else(|e| { println!(\"{e}\"); 0 })", ".unwrap()", ".unwrap_err()", ".is_ok_and(|x| x > 1)", ".iter().sum::<i32>()", ".or_else(|e| match e { Er::Neg(n) => Ok(-n), e => Err(e) })", ".expect(\"no\")", ".map_or_else(|e| e.to_string(), |x| x.to_string())")
+        out.append(f"q(|| {{ let a: Result<i32, Er> = bb({rs()}); println!(\"{{:?}}\", a{e}); }});")
+    ss = ", ".join('"' + g.pick(str(g.n(-3, 9)), str(g.n(-3, 9)), "x", " 7 ", "", "99999999999") + '"' for _ in range(3))
+    out.append(f"for s in [{ss}] {{ println!(\"{{:?}}\", {g.pick('pz(s)', 'bx(s).map_err(|e| e.to_string())')}); }}")
+    out.append(f"println!(\"{{:?}} {{:?}}\", op(&[{ints(g, 0, 4, 1, 4)}]), op(&[]));")
+    out.append(f"println!(\"{{:?}} {{:?}}\", [{ss}].iter().map(|s| s.parse::<i32>()).collect::<Result<Vec<_>, _>>(), [{o()}, {o()}, None::<i32>, {o()}].into_iter().{g.pick('collect::<Option<Vec<_>>>()', 'flatten().collect::<Vec<_>>()', 'map(|x| x.ok_or(2)).sum::<Result<i32, i32>>()')});")
+    out.append(f"{{ let mut a: Option<i32> = {o()}; {g.pick('println!(\"{:?}\", a.take());', 'println!(\"{:?}\", a.replace(4));', '*a.get_or_insert(3) += 1;', 'a.insert(8);', 'if let Some(x) = a.as_mut() { *x = -*x; }')} println!(\"{{a:?}} {{:?}}\", a.as_ref().map(|x| *x + 1).transpose2()); }}".replace(".transpose2()", ""))
+    return out
+
+
+def f_nums(g):
+    """Integers' and floats' methods the family int leaves out: bytes, logs, roots, conversions, next_multiple_of, carrying pairs, rounding."""
+    out = []
+    for _ in range(g.n(4, 8)):
+        t = g.r.choice(INTS)
+        a, b = f"bb({g.lit(t)})", f"bb({g.lit(t)})"
+        if g.p(0.65):
+            t2 = g.r.choice(INTS)
+            L = [f"{a}.to_{g.pick('be', 'le')}_bytes()", f"{t}::from_{g.pick('be', 'le')}_bytes({a}.to_be_bytes())", f"{a}.checked_ilog2()", f"{a}.checked_ilog10()", f"{a}.checked_ilog({b})", f"{t2}::try_from({a})", f"{t2}::try_from({a}).map_err(|e| e.to_string())", f"{a}.checked_neg()", f"{a}.overflowing_{g.pick('shl', 'shr')}({g.n(0, 200)})", f"{a}.checked_pow({g.n(0, 9)})", f"{a}.overflowing_pow({g.n(0, 9)})", f"{a}.isqrt()", f"{a}.ilog2()", f"{a}.clamp({', '.join(sorted_lits(g, t))})", f"{a}.cmp(&{b})", f"{a} as f64", f"{a} as f32", f"{t}::from_str_radix(\"{g.pick('7f', '-80', '101', 'zz', '')}\", {g.pick(2, 10, 16, 36)})", f"{a}.leading_zeros()", f"{a} as u8 as char", f"{a}.checked_div({b})", f"{a}.div_euclid({b})", f"{a}.unbounded_shl({g.n(0, 200)})"]
+            if signed(t):
+                L += [f"{a}.unsigned_abs()", f"{a}.checked_abs()", f"{a}.overflowing_abs()", f"{a}.is_negative()", f"{a}.checked_isqrt()", f"{a}.saturating_neg()", f"{a}.checked_add_unsigned(bb({g.lit('u' + t[1:])}))", f"{a}.cast_unsigned()"]
+            else:
+                L += [f"{a}.next_power_of_two()", f"{a}.checked_next_power_of_two()", f"{a}.next_multiple_of({b})", f"{a}.div_ceil({b})", f"{a}.checked_add_signed(bb({g.lit('i' + t[1:])}))", f"{a}.is_multiple_of({b})", f"{a}.checked_signed_diff({b})", f"{a}.cast_signed()"]
+            e = g.r.choice(L)
+        else:
+            t = g.r.choice(FLOATS)
+            a, b = f"bb({g.flit(t)})", f"bb({g.flit(t)})"
+            e = g.pick(f"{a}.floor()", f"{a}.ceil()", f"{a}.round()", f"{a}.round_ties_even()", f"{a}.trunc()", f"{a}.fract()", f"{a}.abs()", f"{a}.signum()", f"{a}.copysign({b})", f"{a}.sqrt()", f"{a}.mul_add({b}, 1.5)", f"{a}.rem_euclid({b})", f"{a}.div_euclid({b})", f"{a} % {b}", f"{a}.max({b})", f"{a}.min({b})", f"{a}.total_cmp(&{b})", f"{a}.partial_cmp(&{b})", f"{a} as {'f32' if t == 'f64' else 'f64'}", f"{a}.to_bits() >> 3", f"{a}.to_be_bytes().len()", f"{a}.powi({g.n(0, 3)})", f"{a}.recip()", f"{a}.clamp(-1.0, 2.5)", f"{a}.is_sign_negative()", f"{a}.next_up()", f"{a}.midpoint({b})", f"{a}.to_degrees()")
+            e = f"(|x| if format!(\"{{x:?}}\").contains(\"NaN\") {{ \"nan\".to_string() }} else {{ format!(\"{{x:?}}\") }})({e})"
+        out.append(f"q(|| println!(\"{{:?}}\", {e}));")
+    return out
+
+
+def sorted_lits(g, t):
+    a, b = sorted((g.value(t), g.value(t)))
+    return [g.lit(t, a), g.lit(t, b)]
+
+
+def f_order(g):
+    """Drop order: temporaries, tuples, struct fields, arms, tail expressions, early exits, loops, replaced and moved values, unwinding."""
+    g.items.append("struct L(&'static str, i32); impl Drop for L { fn drop(&mut self) { println!(\"~{}{}\", self.0, self.1); } } impl L { fn v(&self) -> i32 { self.1 } fn r(&self) -> &L { self } fn t(self) -> i32 { self.1 } } fn mk(s: &'static str, i: i32) -> L { println!(\"+{s}{i}\"); L(s, i) } struct P2 { b: L, a: L, c: Option<Box<L>> } impl std::ops::Add for L { type Output = L; fn add(self, o: L) -> L { mk(\"s\", self.1 + o.1) } }")
+    out = []
+    m = lambda s=None: f"mk(\"{s or g.pick('a', 'b', 'c', 'd')}\", {g.n(0, 9)})"
+    for _ in range(g.n(3, 6)):
+        s = g.pick(
+            f"let x = {m()}; let _ = {m()}; let _y = {m()}; let x = {m()}; println!(\"{{}}\", x.v());",
+            f"match {m()}.r().v() {{ {g.n(0, 4)} => println!(\"lo\"), n if {m()}.v() > n => println!(\"g\"), _ => println!(\"hi\") }}",
+            f"let P2 {{ a, .. }} = (P2 {{ a: {m('a')}, b: {m('b')}, c: Some(Box::new({m('c')})) }}); println!(\"{{}}\", a.v());",
+            f"let mut p = P2 {{ b: {m('b')}, a: {m('a')}, c: None }}; p.c = Some(Box::new({m('c')})); p.b = {m('n')}; drop(p.a); println!(\"end\");",
+            f"let t = ({m()}, {m()}, {m()}); let (_, y, _) = t; println!(\"{{}}\", y.v());",
+            f"let z = {{ let a = {m('a')}; {m('t')}.v() + a.v() }}; println!(\"{{z}}\");",
+            f"for i in 0..{g.n(2, 4)} {{ let _g = mk(\"l\", i); if i == {g.n(0, 2)} {{ {g.pick('continue', 'break')}; }} println!(\"i{{i}}\"); }}",
+            f"let mut v = vec![{m()}, {m()}, {m()}]; let o = std::mem::replace(&mut v[{g.n(0, 2)}], {m('r')}); v.{g.pick('truncate(1)', 'pop()', 'remove(0)', 'clear()', 'swap(0, 2)')}; println!(\"{{}} {{}}\", v.len(), o.v());",
+            f"if let L(_, {g.n(0, 9)}..) = {m()} {{ println!(\"yes\"); }} else {{ println!(\"no\"); }}",
+            f"let f = {{ let c = {m('c')}; move |k: i32| c.v() + k }}; println!(\"{{}}\", f(1)); let g = f; println!(\"{{}}\", g(2));",
+            f"let c = {m('c')}; let f = move || c.t(); println!(\"{{}}\", f());",
+            f"let x = {m()} + {m()} + {m()}; println!(\"{{}}\", x.v());",
+            f"let a = [{m()}, {m()}]; let _z = {m('z')}; if a[0].v() > {g.n(0, 9)} {{ panic!(\"out\"); }} println!(\"in\");",
+            f"let r; {{ let t = {m('t')}; r = if t.v() % 2 == 0 {{ Some(t) }} else {{ None }}; }} println!(\"{{}}\", r.is_some());",
+            f"let _a = {m('a')}; let v: Vec<L> = (0..4).map(|i| if i == {g.n(1, 6)} {{ panic!(\"mid\") }} else {{ mk(\"m\", i) }}).collect(); println!(\"{{}}\", v.len());",
+            f"let Some(x) = Some({m('x')}).filter(|l| l.v() > {g.n(0, 9)}) else {{ println!(\"else\"); return; }}; let _w = {m('w')}; println!(\"{{}}\", x.v());",
+            f"let x = 'o: {{ let _i = {m('i')}; if bb({g.n(0, 1)}) == 0 {{ break 'o {m('k')}; }} {m('j')} }}; println!(\"{{}}\", x.v());",
+            f"let b: Box<dyn Fn() -> i32> = {{ let l = {m('l')}; Box::new(move || l.v()) }}; println!(\"{{}}\", b()); drop(b); println!(\"after\");",
+            f"let mut o = Some({m('o')}); while let Some(l) = o.take() {{ if l.v() > {g.n(1, 6)} {{ o = Some(mk(\"w\", l.v() - 3)); }} }} println!(\"done\");",
+            f"let x; let y = {m('y')}; x = {m('x')}; let w = (&x, &y); println!(\"{{}}\", w.0.v() + w.1.v());",
+            f"println!(\"{{}} {{}}\", {m()}.v(), {{ let t = {m()}; t.v() }}); let s: &L = &{m('e')}; println!(\"{{}}\", s.v());")
+        out.append("q(|| { " + s + " });")
+    return out
+
+
 BARE = [f_written, f_names, f_assoc, f_arrays, f_drops, f_macros, f_pats, f_clos, f_flow2, f_items]
-FAMILIES = [f_int, f_float, f_pattern, f_closure, f_drop, f_generic, f_iter, f_slice, f_const, f_flow, f_fmt, f_ops, f_dyn, f_niche]
+FAMILIES = [f_int, f_float, f_pattern, f_closure, f_drop, f_generic, f_iter, f_slice, f_const, f_flow, f_fmt, f_ops, f_dyn, f_niche, f_coll, f_rc, f_text, f_opt, f_nums, f_order]
 NAMES = [f.__name__[2:] for f in FAMILIES + BARE]
 
 HEAD = """#![allow(arithmetic_overflow, unconditional_panic, warnings)]

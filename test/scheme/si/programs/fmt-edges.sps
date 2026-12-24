@@ -1,0 +1,17 @@
+;; scheme-format-1223 (a80665d's SD2, SD3): the &format part of errorf, warningf, a primitive's, read's and an i/o error's conditions,
+;; simple-conditions and condition rebuilt from them, the bindings of assertion-violationf and make-format-condition
+(import (chezscheme))
+(define (row tag c)
+  (printf "~a: " tag) (display-condition c) (newline)
+  (printf "  ~s ~s ~s ~s\n" (format-condition? c) (and (message-condition? c) (condition-message c))
+          (and (irritants-condition? c) (condition-irritants c)) (map (lambda (x) (record-type-name (record-rtd x))) (simple-conditions c))))
+(define-syntax catch (syntax-rules () ((_ e) (guard (c (#t c)) e))))
+(row "read" (catch (read (open-input-string "(1 2"))))
+(row "open" (catch (open-input-file "/nonexistent-dir/x")))
+(row "rebuilt" (apply condition (simple-conditions (catch (car 1)))))
+(row "compound" (condition (catch (car 1)) (make-warning)))
+(row "errorf" (catch (errorf 'w "a ~s" 1)))
+(row "warningf" (catch (warningf 'w "a ~s" 1)))
+(row "rc" (call/cc (lambda (k) (with-exception-handler k (lambda () (raise-continuable (condition (make-message-condition "n ~s") (make-irritants-condition '(7)))))))))
+(define (bound? s) (guard (e (#t #f)) (eval s (environment '(chezscheme))) #t))
+(printf "bound: ~s\n" (map bound? '(assertion-violationf condition/report-string make-format-condition)))
