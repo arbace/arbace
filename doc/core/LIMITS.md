@@ -2,7 +2,7 @@
 
 What a program meets on the core's roads that it would not meet with its language's own compiler: one table a language. The
 detail and the reasons are in [SPEC.md](SPEC.md) at the section named; where this list and the SPEC differ, the SPEC and the
-code win. Written from the text and the code of 2026-12-24 (main 0aa401ce2f). Speed and plans are not here.
+code win. Written from the text and the code of 2026-12-24 (main b0c139724b). Speed and plans are not here.
 
 **What happens** is one of four words:
 
@@ -52,8 +52,8 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | `ms_abi` and other calling conventions; address spaces; `weakref`, `ifunc`; `#pragma weak`, `redefine_extname`; options that change the layout | refused by name | c/SPEC §5.6, §14 | classes `by-design`, `abi`, `refused-option` | batch 12-22 |
 | `__bf16`, `_Float128x` arithmetic; integers of complex type past what gcc's tests use | refused by name | c/SPEC §14 | classes `by-design`, `complex-int` | batch 12-22 |
 | a builtin ci lacks | refused: "not implemented by ci" | c/SPEC §14 | class `missing-builtin` | built |
-| variable length arrays inside structures, a bit-field after one, `sizeof` of some | refused: "sizeof of a variably modified type" and its kin | c/SPEC §13 | class `vla` | batch 12-22 |
-| `__builtin_apply` and `__builtin_apply_args` beyond plain integer and double arguments; `#embed` inside an initializer; file-scope assembly with data or relocations | refused: "(not built)" | none | none | built |
+| variable length arrays inside structures, a bit-field after one, `sizeof` of some | refused: "sizeof of a variably modified type" and its kin | c/SPEC §6.2 | class `vla` | batch 12-22 |
+| `__builtin_apply` and `__builtin_apply_args` beyond plain integer and double arguments; `#embed` inside an initializer; file-scope assembly with data or relocations | refused: "(not built)" | c/SPEC §14 (not `#embed`) | none | built |
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
 | `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
@@ -110,6 +110,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | patterns `R C::*`; a requirement in a closure, a local class or a default argument | **unchecked** in any program | §51 | none | built |
 | `if constexpr` with a new-expression, a static constexpr class object read as a constant, a goto out of a scope with destructors, init-capture packs, some template arguments of class type, `U<T[N]>` | refused by name | §51 | none | built |
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
+| bit-fields in an `ms_struct` class; `va_arg` of a class aligned over 16; some definitions of member templates outside a partial specialization | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
@@ -152,7 +153,7 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
 | no verifier | **unchecked**: a class HotSpot refuses with VerifyError is run | §52.7 | class-diff's masked count | built |
-| a depth of 10,000 nestings (767 Java frames on stage 0, where the core is itself interpreted) | stops: StackOverflowError, earlier than HotSpot's | §49.2 | test/core/kernel/jvm_eval/md.ae | user (10,000 kept) |
+| a depth of 10,000 nestings (767 Java frames on stage 0, where the core is itself interpreted) | stops: StackOverflowError, earlier than HotSpot's | §49.2 | test/core/kernel/jvm_eval/md.ae | user (§49.2) |
 | a method with `jsr` or an exception table no nesting holds, in a class of version 51 or later; a native method; some bootstrap methods | that method throws UnsupportedOperationException: "core.jvm-eval refused FAMILY: ..." | §49.2, §55 | test/core/kernel/class-kept.ae | batch 12-22, built |
 | a class absent at the lowering and defined later | stops: "absent at the lowering, defined at the run" | §49 | jvm-eval's controls | built |
 | a class that extends a core class HotSpot lets it extend (ConstantCallSite) | refused whole: `extend` | §52.7 | class-diff | built |
@@ -171,7 +172,7 @@ The evaluator, the core, c2j and the emitter agree with each other on each of th
 | a deftype that leaves out a method its interface declares again | other: the older default runs | §33 | none | asked |
 | a primitive hint on a fn of more than 4 arguments; a `try` in a primitive `loop` | other: taken; the JVM refuses both | §33.15 | known.edn `prims-over-4`, `jvm-try-branch` | built |
 | the evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other | §33.16 | known.edn (four ids) | asked (to tell) |
-| `definterface`, `gen-class` and `proxy` inside a form; a protocol method of primitive types | refused by name | §33 | test/core/cljemit.edn | batch 12-22 |
+| a method of a primitive signature the evaluator cannot set, of a deftype, a reify or a protocol | refused by name | §24, §33 | test/core/cljemit.edn | batch 12-22 |
 
 known.edn is test/core/clojure/cdiff/known.edn, 15 rows of 9 ids; the ninth, `line-a-long`, is the core's `:line` as a Long where the JVM has an Integer.
 
@@ -196,7 +197,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 |---|---|---|---|---|
 | a frame run while a trace or profile function is set | none on the evaluator: pyi's loop takes it, counted | §31.4, §31.8 | test/core/kernel/python-fallback-classes.txt | batch 12-22 (CR11-P17) |
 | compiled: a trace function set in the middle of an expression | other: the events of that line are missed | §32.20 | none | built |
-| an abandoned generator, a `__del__` | other: run when the collector comes, not at once | test/python/divergences-315.edn | the same file | batch 12-22 |
+| an abandoned generator, a `__del__` | other: run when the collector comes, not at once | §32.60 | none | batch 12-22 |
 
 123 classes against CPython 3.15 in that file, 113 in test/python/divergences.edn; they are pyi's and the core inherits them.
 
@@ -214,9 +215,9 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | road | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|---|
 | flat | a module with garbage-collected types | refused `gc`; the managed road runs it | §22.17, §22.19 | bin/core-kernel wasm-flat's record | built |
-| flat | a flat module that a gc module links with | refused `gc-link`: the rows after the link | §22.19 | test/core/kernel, `wasm-flat-gc-link.wast` | user 12-23 (outside) |
+| flat | a flat module that a gc module links with | refused `gc-link`: the rows after the link | §22.19 | test/core/kernel/wasm-flat-gc-link.wast | user 12-23 (outside) |
 | flat | an exception | other: its memory is never freed | §22.15 | none | built (CR11-W40) |
-| flat | more than 1,024 parameters or results | refused by name | none | none | built |
+| flat | more than 1,024 parameters or results | refused by name | §22.13 | none | built |
 | all | one thread: `memory.atomic.wait` | `2`, timed out, at once; stops: "endless wait with no other thread" when it has no limit | §22.17 | bin/wai own | built |
 | all | a first memory past 1 GiB, a table past 10,000,000 | stops as the module is instantiated | §22.15 | none | built (CR11-W41) |
 | all | relaxed SIMD; the bits of a NaN | one fixed choice, which the standard allows | §22.15, §22.17 | the spec's scripts | built (CR11-W39) |
@@ -276,7 +277,7 @@ every floating operation (§12.4).
 
 ### The SPEC said it, the code no longer has it
 
-Corrected with this document, each a sentence:
+Corrected with this document, each a sentence (§35.12's count too, below):
 
 - SPEC §62: "Left: the order of an assignment's place and value": cured by c-assign-order-1224 (doc/c/SPEC.md §13.3; test/c/run/assign-order.c).
 - SPEC §44.10: "`clone` still not handed on": threads run since §44.11.
@@ -287,21 +288,17 @@ Lists in the SPEC that a later section replaces, left as the record of their day
 
 ### The code refuses it, no text names it
 
-Of about 2,160 refusal texts in arbace/kernel, arbace/c/build.ae and arbace/cpp/lower.ae, some 1,480 stand in no document. Most are
+Of about 2,160 refusal texts in arbace/kernel, arbace/c/build.ae and arbace/cpp/lower.ae, some 1,480 stand word for word in no document. Most are
 checks of a lowering's own shape that no source program reaches (all of OCaml's, Haskell's, Python's and Scheme's lifts), or name a
 class the SPEC describes in other words. Those a program can meet, now in the tables above but in no SPEC section:
 
-- C: `__builtin_apply_args` "in a variadic function (not built)", "file-scope asm with relocations (not built)", "#embed in an
-  initializer (CS75)", `__builtin_clear_padding` "of a type with over N bytes of padding", "offsetof of a variably modified type";
-- c2r: "the kernel profile has no heap", "a variable length array a nested function names", "a va_list stored in gcc's order",
-  "a pointer to a variadic function";
-- executables: "more than 48 MiB of code", "a thread-local object aligned to more than a page, in a program with threads",
-  "this executable needs a processor with SSE3 (fisttp), and this one has none";
+- C: which calls `__builtin_apply_args` and `__builtin_apply` do not take (now said in c/SPEC §14),
+  "#embed in an initializer (CS75)", `__builtin_clear_padding` "of a type with over N bytes of padding", "offsetof of a variably modified type";
+- c2r: "the kernel profile has no heap" (only in K3-BRIEF.md), "a va_list stored in gcc's order", "a pointer to a variadic function";
+- executables: "read-only data beyond 64 MiB";
 - Java: "a variable arity method reference", "a closing with no catch around its body";
-- Wasm, flat: "more than 1024 parameters or results";
-- MLIR: "tosa.max_pool2d's nan_mode IGNORE" is named, "a memref of memrefs", "an encoding of more than 16 levels" and about 40
-  more are not;
-- machine code: "SHT_REL relocations", "a store-exclusive of another size than its load-exclusive (constrained unpredictable)".
+- MLIR: "a memref of memrefs", "an encoding of more than 16 levels" and about 40 more, each under a class the SPEC has;
+- OCaml's typer and Haskell's missing interfaces: the two rows marked asked in §9 stand in no SPEC.
 
 ### Two places that disagree
 
