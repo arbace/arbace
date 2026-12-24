@@ -332,7 +332,26 @@
 (def ^:dynamic *pending-scopes* nil) ; atom [GIVENS-ATOM...]: the scopes a given was left pending in, in bindings without a signature
 (def ^:dynamic *signed?* false)      ; the binding being typed has a signature
 
-(declare stuck-family?)
+(declare stuck-family? kind-shaped? adjust-levels!)
+
+;; (haskell-locals-1224) GHC's untouchables (Note [Untouchable meta-variables]): under a given equality, a meta made
+;; outside the pattern's scope is not bound from inside it; the equality waits for the outside to fix the meta
+;; (MonoLocalBinds: `let go = case e of I n -> n; B b -> b in go`). A scope's map carries as metadata ::at, the
+;; counter where it was opened, and, once it has a given equality, ::mark
+(defn- alt-givens [m] (atom (with-meta m (assoc (meta m) ::at @*counter*))))
+
+(defn- give!
+  "Bind a given equality's side k to v; kinds do not make anything untouchable"
+  [k v & kvs]
+  (swap! *given-eqs* (fn [m] (let [m (apply assoc m k v kvs)]
+                               (if-let [at (::at (meta m))] (vary-meta m assoc ::mark at) m)))))
+
+;; a deferred equality retried: a meta still unbound is not this scope's to bind, whenever it was made (go ++ go's element)
+(def ^:dynamic *retrying* false)
+
+(defn- untouchable? [g t]
+  (boolean (when (= :mv (first t)) (when-let [mark (::mark (meta @g))] (or *retrying* (<= (second t) mark))))))
+
 (defn- given-of [t]
   (when *given-eqs*
     (case (first t)
@@ -359,6 +378,15 @@
       (= a b) true
       (given-of a) (unify (given-of a) b)
       (given-of b) (unify a (given-of b))
+      ;; a meta older than the scope: bind a younger one to it, else defer (retried when the binding ends; at the
+      ;; module's end, *implic-eqs* unbound, bound as before)
+      (and *implic-eqs* *given-eqs* (or (untouchable? *given-eqs* a) (untouchable? *given-eqs* b)))
+      (let [[o y] (if (untouchable? *given-eqs* a) [a b] [b a])]
+        (if (and (= :mv (first y)) (not (untouchable? *given-eqs* y)))
+          (do (adjust-levels! o (:level (get @*metas* (second y)))) (swap! *metas* assoc-in [(second y) :ref] o) true)
+          (do (swap! *implic-eqs* conj [a b *given-eqs*]) true)))
+      ;; while equalities wait, of two metas the younger is bound: the older stays the one they name, and untouchable
+      (and (= :mv (first a)) (= :mv (first b)) (< (second a) (second b)) (some-> *implic-eqs* deref seq)) (unify b a)
       (and (= :mv (first a)) (occurs? (second a) b))
       (do (error! "occurs check: cannot construct the infinite type " (pr-str (zonk a)) " ~ " (pr-str (zonk b))) true)
       (= :mv (first a)) (do (adjust-levels! b (:level (get @*metas* (second a))))
@@ -4669,14 +4697,14 @@
             (when (and *pending-scopes* (not *signed?*)) (swap! *pending-scopes* conj *given-eqs*)))
         (unify a b))
       (and (= :tv (first a)) *given-eqs* (not (some #{a} (tree-seq coll? seq b))))
-      (do (swap! *given-eqs* assoc (second a) b) (given-kinds! a b))
+      (do (if (kind-shaped? b) (swap! *given-eqs* assoc (second a) b) (give! (second a) b)) (given-kinds! a b))
       (and (= :tv (first b)) *given-eqs* (not (some #{b} (tree-seq coll? seq a))))
-      (do (swap! *given-eqs* assoc (second b) a) (given-kinds! b a))
+      (do (if (kind-shaped? a) (swap! *given-eqs* assoc (second b) a) (give! (second b) a)) (given-kinds! b a))
       ;; HF10-P50 (a): a family application on one side bound to the other (given-of)
       (and (stuck-family? a) (not (stuck-family? b)) *given-eqs* (not (some #{a} (tree-seq coll? seq b))))
-      (swap! *given-eqs* assoc [:fam a] b ::fams true)
+      (give! [:fam a] b ::fams true)
       (and (stuck-family? b) (not (stuck-family? a)) *given-eqs* (not (some #{b} (tree-seq coll? seq a))))
-      (swap! *given-eqs* assoc [:fam b] a ::fams true)
+      (give! [:fam b] a ::fams true)
       (or (stuck-family? a) (stuck-family? b)) nil
       (fun-vs-prim? a b) (add-given! (as-prim-fun a) (as-prim-fun b))
       (and (= :tc (first a)) (= :tc (first b)) (= (second a) (second b)) (= (count (nth a 2)) (count (nth b 2))))
@@ -5084,7 +5112,7 @@
         ;; `Just HRefl <- ta `eqTypeRep` tb`, rewrote tb's Typeable b wanted, made in the where clause, to Typeable a)
         alts (with-ips env1 (mapv (fn [g]
                      (let [outer (some-> *given-eqs* deref) w0 (count @*wanteds*)]
-                       (binding [*given-eqs* (atom (or outer {})) *guard-w* (atom [])]
+                       (binding [*given-eqs* (alt-givens (or outer {})) *guard-w* (atom [])]
                          (let [gv (lval g)
                                [env2 gs] (infer-guards env1 (arg gv 2))
                                c (check-expr env2 (arg gv 3) r)]
@@ -5158,7 +5186,7 @@
             (if final?
               (binding [*implic-eqs* nil] (unify a b))
               (let [errs (atom [])]
-                (binding [*errors* errs] (unify a b))
+                (binding [*errors* errs *retrying* true] (unify a b))
                 (when (seq @errs) (swap! *implic-eqs* conj [a b g]))))))
         (when (and (< k 4) (seq @*implic-eqs*) (not= (count ds) (count @*implic-eqs*))) (recur (inc k)))))))
 
@@ -5178,7 +5206,7 @@
   (doseq [[_ ts :as p] preds :when (eq-pred? p)]
     (add-given! (last (butlast ts)) (last ts))))
 
-(defn- scope-givens [] (atom (or (some-> *given-eqs* deref) {})))
+(defn- scope-givens [] (alt-givens (or (some-> *given-eqs* deref) {})))
 
 (defn infer-matches
   "A match group (MG origin (L sp [Match...])): [type core]; ctx {:scrut [t c] :res r} for a case; expected a type
@@ -5218,7 +5246,7 @@
                   (when (seq splits) (assume-eqs! (mapcat :preds splits)))
                   (mapv (fn [m]
                         (let [outer (some-> *given-eqs* deref)]
-                          (binding [*given-eqs* (atom (or outer {})) *pat-tvs* (atom (or (some-> *pat-tvs* deref) {}))
+                          (binding [*given-eqs* (alt-givens (or outer {})) *pat-tvs* (atom (or (some-> *pat-tvs* deref) {}))
                                     ;; (queue 369: tcMatch's MatchInCtxt)
                                     *ectx* (if *defer-log* (cons [:match m] *ectx*) *ectx*)]
                             (let [w0 (count @*wanteds*)
@@ -5352,6 +5380,9 @@
   (improve-coercibles!)
   (loop [k 0] (when (and (< k 4) (interact-deferred!)) (recur (inc k))))
   (let [inner? (fn [i] (> (:level (get @*metas* i)) *level*))
+        ;; (haskell-locals-1224: a meta an implication waits for is the enclosing level's, not generalised)
+        _ (doseq [[a b g] (some-> *implic-eqs* deref) t [a b] m (metas-of (zonk t))]
+            (adjust-levels! [:mv m] *level*))
         ty-metas (vec (filter inner? (distinct (mapcat metas-of tys))))
         ;; simplify: solve by instances what has a known head, keep the rest
         ;; the constraints a local binding deferred come after the group's own (GHC solves them later)
