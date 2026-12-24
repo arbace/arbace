@@ -4143,3 +4143,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 
 - **What:** bin/pyi took `-S` and dropped it, so sys.flags.no_site was 0 where CPython 3.14.10 says 1. PYI_START_FLAGS carries it to go/arbace/py/sys.ae now. pyi imports site for no program, so the flag is all that changes. Found by silent-left-1224's sweep of options taken and not read.
 - **Read by the coordinator.** It moves the Python runtime's key. **Not run:** test_cmd_line and test_site, whose rows are owed to the next lib-test run. **Left:** PYI_START_FLAGS is lost where bin/pyi runs the interpreted runtime beside an older executable's compiled copy, which reads and unsets it first; a build of the checkout ends it.
+
+## 2026-12-24 14:24 UTC: C: an enumeration over bool converts as a _Bool; c-diff counts the slower tiers (enum-bool-1224)
+
+- **What:** C23's `enum E : bool` was cut to its byte by cgo and c2r at every place (2 stayed 2, 256 was 0); ci folded a constant's cast to its low bit, and the checker refused a pointer's value. One question now, `chk/bool-type?`, and over the datum `cfacts/bool-c?`. Rows ci-run/enum-bool.c, ci-refused/enum-bool.c, cgo-enum-bool.c; the fault `enum-byte`.
+- **nullptr:** cgo left each function that names it to cf2g ("a literal nil"); it is 0 of its type now. Found by the count below.
+- **c-diff:** cgo's functions left to cf2g and the native images' left to the evaluator are counted beside the rows, and a function on which cgo's raiser threw is a fault: c-constraints-1224's metadata on members had moved every struct function there, unseen (c-member-line-1224).
+- **Alternative:** the enum's type replaced by its underlying one in the raisers' types; refused, since names and refusals of enumerations read the type.
+- **Read by adfca8627129a6923:** five programs, 489 lines equal to gcc 15.2 on ci, native and cgo, three of them on eval and aot, two on c2r (it refuses the others by name); 59 one-line cases of the checker, gcc's verdict but in three that are older or pedantic; yes. **Left:** the native images' count drops a program whose report is missing without a word; the control `threw` plants the text of a throw, not a throw.
+- C++'s same fault is cpp-enum-bool-1224's. c2r's idiom counts (test/core/kernel/c2r-idiom.edn) are renewed after the last C landing.
+- **With it, c-composite-2-1224 (6c8b8c8ba6):** an old-style definition's parameters are held to the prototype before it one by one, each as written or promoted (c-composite's reading had found a mixed one refused); twelve declarations fail on gcc's lines and no others; one row in test/c/refused/composite-c17.c. Read by the coordinator. The two branches' two questions of an enumeration over bool are one now, `bool-type?`.
