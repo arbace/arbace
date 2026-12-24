@@ -5,6 +5,7 @@
 ;; by Self, the command that runs the program: cirun with its node program, a compiled program's shard) or another program.
 ;; wait4 waits for it. A child that fails before its exec ends with its _exit status, as a child that never ran.
 (in-ns 'go.arbace.crt) (go/file "spawn.go" :doc "crt: child processes (doc/rust/EVAL.md §12): posix_spawn's vfork child run on the parent's goroutine with a\ncopy of the descriptors, signal actions, mask and working directory; its execve starts a host process (the program\nitself again by Self, or another), which wait4 waits for.\n" :imports [
+    [fmt "fmt"]
     [os "os"]
     [filepath "path/filepath"]
     [sort "sort"]
@@ -340,6 +341,38 @@ crt-signals-1223's wait-any cure, E2: crt took them in Go's map order, at random
         (set! out (append out (.CString m p)))
         (set! a + 8)))
     (return out)))
+
+(go/method Inherit "Inherit gives the program the descriptors its runner was started with, by their numbers, as an execve leaves them (crt-spawn-1224: the
+program run again, or any program run with one, had none above 2, and what it wrote there was EBADF, seldom looked at; the standard three
+were character devices without a place, whatever they were). For a runner to call before the program starts, which has given its own 0
+and 1 up then (hostStd).
+" [^{:tag (* Sys)} s]
+  (range [_ n (append (lit (slice int) 0 1 2) (spread (hostInherited)))]
+    (let [at (fmt/Sprintf "/proc/self/fd/%d" n)
+          (values path _) (os/Readlink at)
+          (values fi err) (os/Stat at)
+          fl (hostGetfl n)
+          of (addr (lit sysFile :flags fl))]
+      (when (!= err nil)
+        (continue))
+      (when (not (strings/HasPrefix path "/")) ; a pipe's, a socket's: no path
+        (set! path ""))
+      (set! (.-path of) path)
+      (set! (.-dir of) (.IsDir fi))
+      (cond
+        (< n 3)
+        (when [f (hostStd n)] true
+          (when (== f nil) ; no copy to be had: the runner's stream, as NewSys has it
+            (continue))
+          (set! (.-f of) f))
+        (!= (bit-and fl oPath) 0)
+        (set! (.-opath of) true)
+        :else
+        (do
+          (syscall/CloseOnExec n) ; a child process has it by hostStart's list, only when the program leaves it open
+          (set! (.-f of) (os/NewFile (conv uintptr n) path))))
+      (set! (.-refs of) 1)
+      (aset (.-fds s) n (addr (lit sysFd :of of))))))
 
 (go/method hostFile "hostFile is a descriptor as the host's file for a child process: its file, or the standard stream it is.\n" ^{:tag (* os/File)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of]
   (switch

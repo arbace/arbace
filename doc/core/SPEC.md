@@ -21058,7 +21058,7 @@ The last four are package jd1 of `test/core/kernel/java_emit`, the others steps 
 class `FxDiffFound` is refused; without the steps of the finally five steps differ; repr/java refuses its Java.
 
 **The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
-interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 15 steps and 24
+interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 16 steps and 24
 classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
 world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
 `ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.

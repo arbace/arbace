@@ -3194,3 +3194,39 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Run at a3e099536f, the branch's head with round 1 merged: 48 ci-run rows at both levels (those that meet what the cures changed), all pass; 24 machine programs of riscv64, 0 failed. Before the cures, at aa9d6cf20b: 87 rows at both levels, all pass.
 - Did not run: the whole of ci-run, the machine rows on arm64 and amd64, a build of Arbace's own, TamaGo's configurations (sys_other: read only).
 - The last merge of main (4300c287ae) changed no Go source of crt, ci or cirun; the rows were not run again on it. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:20 UTC: The native emitter's kept units renewed; an alias's trace on a fixture of its own (kernel-records-1223)
+
+- **23 kept units of test/core/kernel written anew** from today's C front and link: the class of va_start (its store at the frame's start, a larger area), a static's order, temporaries' places. No meaning moved: each unit's rows run as before.
+- **arm64's wrong-word control** of va_start's area is pinned at the offset the renewed units have (32, before 16); the control itself is unchanged. amd64's heads are opcodes and none is va_start's; only an amd64 run proves it.
+- **CR12-P52's alias:** the link resolves native-entry's alias since c-static-order-1223, so its row and its control could no longer differ. That row expects the function's own name now; the alias's trace and its control stand on a fixture written by hand (native-alias.nodes, nine lines), since kept units still hold `fnalias`.
+- **Checked on arm64:** native-sample whole before the last commit, 572 judged, the alias pair alone failed, all 38 record rows passed; `native-sample --only entry` after it, 16 judged, 0 failed. **Not run on amd64**, nor native-exe-sample and passes-sample: the final proofs'. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:24 UTC: crt-spawn-1224: a ci program has the descriptors it was started with, and what it writes is written
+
+- Two silent faults of the runners (cirun, AotMain, flatrun, cinterp), found by crt-silent-1224's rows, not in crt's system calls.
+- The buffer was the runner's: 64 KiB after the program's own write(2), given to the host at its end alone. A parent reading a pipe from a living child got nothing, and two programs that ask and answer waited for good. There is none now; what musl's stdio holds back it holds back as under gcc.
+- A program had no descriptor above 2: a child's write to 9 was EBADF, its bytes lost. It has those its runner was given and that are not close-on-exec, by number, place and flags; on the host they are close-on-exec, so a child gets what the program leaves open and no more.
+- A third, met by the row: 0, 1 and 2 were character devices of size 0 without places, whatever they were, so fstat, lseek, pread and mmap of a redirected file were wrong. They are host files now; the runner's own 0 and 1 become /dev/null, so a program's close of its stdout is the end for the reader.
+- The standard output and error are copies of the runner's descriptors: Go ends a process at an EPIPE of 1 or 2 whatever its SIGPIPE.
+- Met on the way: a program under bin/ci then saw the harness's own locks (musl's forms lock, open for writing); `ci_close` closes them before a program starts.
+- Row: descriptors-kept.c, failing first; its mutant differs; gcc 15.2 passes it. A non-author compared 32 descriptors in ten starts with gcc: equal but for the limits.
+- Named limits: the signals ignored or blocked at the start (`trap '' PIPE`) are not the program's, nor its child's (built and taken out: a harness under `nohup` would change a row's answers); a program that closes 2 does not end that pipe; an inherited O_PATH descriptor stays a child's though the program closed it; the REPL's C program has the standard three alone; a runner started with 0, 1 or 2 closed shows /dev/null.
+- Run at 79d2f2dc17: 103 ci-run rows at both levels, all pass; 24 machine programs of riscv64, 0 failed; cinterp-check at 2837cec7fd. After it ci_close and SPEC alone, and main merged in.
+- Did not run: the whole of ci-run, a build of Arbace's own, the seed's embedded ci (it has the buffer until the next seed), TamaGo's configurations.
+- **To know:** a ci program sees what its runner was given, so a harness that keeps a lock open for writing hands it on: ci's own close theirs; bin/lib/core's, Rust's and C++'s were read, and nothing that breaks was found. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:30 UTC: A long switch's literals, and a wait nobody can end (managed-silent-2-1224)
+
+- **Read for defaults taken in silence:** JavaScript, Haskell, Scheme, Python and OCaml, by their lowerings and one program of corner cases each. The crop's own machine, the core's evaluator and the compiled program gave the same output on every line; no silent fault found in the five lowerings. Python equals CPython 3.14.10 on every line.
+- **Java:** `f(switch (k) { case 1 -> 1; default -> 2L; })` chose f(int), since the form of `2L` is that of `2`. The reader (repr/java) writes the literals of a switch expression of type long as `(long n)` now, `+2L` too (the review's), and the printer prints them `1L`. Row: FxDiffFound's tLongSwitch, against Java 26's answer. By reading, none of the JDK's 2,070 switch forms changes.
+- **wai:** `memory.atomic.wait32/64` without a timeout answered 2 (timed out) at once, though no other thread can wake it: a trap by name now, "endless wait with no other thread", as the core's lowering since mach-silent-1224. `bin/wai own` and its control, run by `bin/wai essential`.
+- **Left:** `f(k == 1 ? 1 : 2L)` printed anew is `1 : 2`; a finite wait answers 2 without the time passing (WAI.md).
+- **Checked:** `order-interp core` 362 of 363, the one that fails fails on main too; the compile check of two sources, 0 failed. **Not run:** java-check, repr-java's round trip, j2g-edge: the final proofs' rows 1.1, 2.5 and 4.18. Read by a non-author. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:30 UTC: The gate's own tests and plan: work done many times over is done once (gate-tests-time-1224)
+
+- **Measured on a loaded host:** gate-tests-test ran the whole suite of the gate's tests four times, three of them only to show that gate-reads-test refuses a bad trace; audited-test-test traced every call of a whole plan; and a `--full` plan asked each rotated part's digest seven times, 180 of its 250 to 320 seconds.
+- **Cured:** the planner asks each digest once (254 s to 144 s on the same load), plan.tsv, plan/ and rotation/ byte for byte the same; the three fake traces run no suite (0.4 s together): the one without `-f` runs a directory of one test, the same verdict, and its comment says that it would be refused with `-f` too; audited-test-test's strace stops on its own calls alone (`--seccomp-bpf`: 2 min 20 s, 14 min before).
+- **Why now:** the tests grew from 59 to 111 and the steps from 315 to 454 this week.
+- **Checked:** plan-logic, plan-store, rotation (73 rows), rotation-controls, audited-test-test and the three fakes. **Not run whole:** gate-tests-test, whose run through a symlink is still one whole suite. Read by the main session. Built as recommended, not ruled by the user.

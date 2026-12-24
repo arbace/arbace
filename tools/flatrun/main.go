@@ -35,7 +35,6 @@
 package main
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -54,10 +53,7 @@ import (
 	"arbace/crt"
 )
 
-func internal(out *bufio.Writer, format string, a ...any) {
-	if out != nil {
-		out.Flush()
-	}
+func internal(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "flatrun: internal: "+format+"\n", a...)
 	os.Exit(70)
 }
@@ -90,17 +86,17 @@ func main() {
 	if len(args) == 2 && args[0] == "--native-text" {
 		b, err := os.ReadFile(args[1])
 		if err != nil {
-			internal(nil, "%v", err)
+			internal("%v", err)
 		}
 		if err := coreflat.BinText(b, os.Stdout); err != nil {
-			internal(nil, "%v", err)
+			internal("%v", err)
 		}
 		os.Exit(0)
 	}
 	if len(args) == 2 && args[0] == "--native-check" {
 		im, err := coreflat.OpenNative(args[1], true)
 		if err != nil {
-			internal(nil, "%v", err)
+			internal("%v", err)
 		}
 		r := im.CheckAll()
 		fmt.Print(r)
@@ -118,35 +114,35 @@ func main() {
 			gcProbe = true
 		case "--native-poll-budget":
 			if len(args) < 2 {
-				internal(nil, "--native-poll-budget: no number")
+				internal("--native-poll-budget: no number")
 			}
 			n, err := strconv.ParseUint(args[1], 10, 64)
 			if err != nil || n == 0 {
-				internal(nil, "--native-poll-budget: %q", args[1])
+				internal("--native-poll-budget: %q", args[1])
 			}
 			coreflat.PollBudget = n
 			args = args[1:]
 		case "--native-yield":
 			if len(args) < 2 || (args[1] != "return" && args[1] != "gosched") {
-				internal(nil, "--native-yield: return or gosched")
+				internal("--native-yield: return or gosched")
 			}
 			coreflat.YieldGosched = args[1] == "gosched"
 			args = args[1:]
 		case "--native-calls":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
-				internal(nil, "--native-calls: on or off")
+				internal("--native-calls: on or off")
 			}
 			coreflat.NativeCalls = args[1] == "on"
 			args = args[1:]
 		case "--native-nwide":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
-				internal(nil, "--native-nwide: on or off")
+				internal("--native-nwide: on or off")
 			}
 			coreflat.NativeNwide = args[1] == "on"
 			args = args[1:]
 		case "--native-arena":
 			if len(args) < 2 || (args[1] != "mapped" && args[1] != "heap" && args[1] != "refused") {
-				internal(nil, "--native-arena: mapped, heap or refused")
+				internal("--native-arena: mapped, heap or refused")
 			}
 			coreflat.NativeArena = args[1]
 			if args[1] == "mapped" {
@@ -155,25 +151,25 @@ func main() {
 			args = args[1:]
 		case "--native-wfree":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
-				internal(nil, "--native-wfree: on or off")
+				internal("--native-wfree: on or off")
 			}
 			coreflat.NativeWfree = args[1] == "on"
 			args = args[1:]
 		case "--native-wlheap":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
-				internal(nil, "--native-wlheap: on or off")
+				internal("--native-wlheap: on or off")
 			}
 			coreflat.NativeWlHeap = args[1] == "on"
 			args = args[1:]
 		case "--native-ahead":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off" && args[1] != "unchecked") {
-				internal(nil, "--native-ahead: on, off or unchecked")
+				internal("--native-ahead: on, off or unchecked")
 			}
 			coreflat.NativeAhead, coreflat.NativeAheadCheck = args[1] != "off", args[1] != "unchecked"
 			args = args[1:]
 		case "--native-windows":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off" && args[1] != "stale" && args[1] != "fresh") {
-				internal(nil, "--native-windows: on, off, stale or fresh")
+				internal("--native-windows: on, off, stale or fresh")
 			}
 			coreflat.NativeWindows, coreflat.NativeWindowsStale, coreflat.NativeWindowsKept = args[1] != "off", args[1] == "stale", args[1] != "fresh"
 			args = args[1:]
@@ -184,30 +180,30 @@ func main() {
 			case len(args) > 1 && (args[1] == "gen" || args[1] == "ver" || args[1] == "sp" || args[1] == "top" || args[1] == "depth" || args[1] == "arena" || args[1] == "exits"):
 				coreflat.NativeYieldDrop = args[1]
 			default:
-				internal(nil, "--native-yield-state: on, gen, ver, sp, top, depth, arena or exits")
+				internal("--native-yield-state: on, gen, ver, sp, top, depth, arena or exits")
 			}
 			args = args[1:]
 		case "--native-sse3":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
-				internal(nil, "--native-sse3: on or off")
+				internal("--native-sse3: on or off")
 			}
 			coreflat.NativeSSE3 = args[1] == "on"
 			args = args[1:]
 		case "--native-tls":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
-				internal(nil, "--native-tls: on or off")
+				internal("--native-tls: on or off")
 			}
 			coreflat.NativeTLS = args[1] == "on"
 			args = args[1:]
 		case "--native-stack-move":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
-				internal(nil, "--native-stack-move: on or off")
+				internal("--native-stack-move: on or off")
 			}
 			coreflat.NativeStackMove = args[1] == "on"
 			args = args[1:]
 		case "--native-seal-asked":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
-				internal(nil, "--native-seal-asked: on or off")
+				internal("--native-seal-asked: on or off")
 			}
 			coreflat.NativeSealAsked = args[1] == "on"
 			args = args[1:]
@@ -219,7 +215,7 @@ func main() {
 			env = true
 		case "--native", "--native-report", "--native-census", "--native-checks":
 			if len(args) < 2 {
-				internal(nil, "%s: no file", args[0])
+				internal("%s: no file", args[0])
 			}
 			switch args[0] {
 			case "--native":
@@ -234,7 +230,7 @@ func main() {
 			args = args[1:]
 		default:
 			if len(args) < 2 {
-				internal(nil, "--mutate: no mutation")
+				internal("--mutate: no mutation")
 			}
 			coreflat.Mutate = args[1]
 			args = args[1:]
@@ -242,20 +238,21 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale|fresh] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-arena mapped|heap|refused] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
+		internal("usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale|fresh] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-arena mapped|heap|refused] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
-		internal(nil, "%v", err)
+		internal("%v", err)
 	}
-	out := bufio.NewWriterSize(os.Stdout, 1<<16)
 	defer func() {
 		if r := recover(); r != nil {
-			internal(out, "%v\n%s", r, debug.Stack())
+			internal("%v\n%s", r, debug.Stack())
 		}
 	}()
 	m := crt.NewMem()
-	sys := crt.NewSys(m, os.Stdin, out, os.Stderr)
+	// the streams themselves, no buffer, and the descriptors flatrun was started with, as tools/cirun (crt-spawn-1224)
+	sys := crt.NewSys(m, os.Stdin, os.Stdout, os.Stderr)
+	sys.Inherit()
 	p := ci.NewProg(sys)
 	if env {
 		p.Env = os.Environ()
@@ -288,7 +285,7 @@ func main() {
 	if nodes {
 		tops, err := ci.Parse(string(text))
 		if err != nil {
-			internal(out, "%v", err)
+			internal("%v", err)
 		}
 		l := ci.NewLoader(p)
 		for _, t := range tops {
@@ -299,19 +296,19 @@ func main() {
 		if native != "" {
 			im, err := coreflat.OpenNative(native, false)
 			if err != nil {
-				internal(out, "%v", err)
+				internal("%v", err)
 			}
 			im.Prepare()
 			coreflat.Native = im
 		}
 		fl, err := coreflat.LoadText(p, string(text))
 		if err != nil {
-			internal(out, "%v", err)
+			internal("%v", err)
 		}
 		start, entry = fl.L.Start, fl.L.Entry
 	}
 	if entry == nil {
-		internal(out, "no entry")
+		internal("no entry")
 	}
 	argv := append([]string{"a.out"}, args[1:]...)
 	var probeDone func()
@@ -319,7 +316,6 @@ func main() {
 		probeDone = startGCProbe()
 	}
 	status, fault := p.RunMain(start, entry, argv)
-	out.Flush()
 	if probeDone != nil {
 		probeDone()
 	}
@@ -350,7 +346,7 @@ func readCheck(files []string) {
 	for _, f := range files {
 		b, err := os.ReadFile(f)
 		if err != nil {
-			internal(nil, "%v", err)
+			internal("%v", err)
 		}
 		n, own, edited := 0, 0, 0
 		if lines {
@@ -385,14 +381,14 @@ func emitterOf(image string, text []byte) string {
 		return ""
 	}
 	if err != nil {
-		internal(nil, "%v", err)
+		internal("%v", err)
 	}
 	var key, sum string
 	if n, _ := fmt.Sscanf(string(b), "arbace-native-key 1 %s %s\n", &key, &sum); n != 2 || len(key) != 64 {
-		internal(nil, "%s.key: not an emitter's key", image)
+		internal("%s.key: not an emitter's key", image)
 	}
 	if sum != fmt.Sprintf("%x", sha256.Sum256(text)) {
-		internal(nil, "%s.key: the emitter's key of another text", image)
+		internal("%s.key: the emitter's key of another text", image)
 	}
 	return key
 }
@@ -402,14 +398,14 @@ func emitterOf(image string, text []byte) string {
 func imageOf(in, bin string) {
 	text, err := os.ReadFile(in)
 	if err != nil {
-		internal(nil, "%v", err)
+		internal("%v", err)
 	}
 	im, err := coreflat.OpenNative(bin, false)
 	if err == nil {
 		err = coreflat.ImageOf(im, text, emitterOf(in, text))
 	}
 	if err != nil {
-		internal(nil, "%s: %v", bin, err)
+		internal("%s: %v", bin, err)
 	}
 	os.Exit(0)
 }
@@ -421,28 +417,28 @@ func seal(in, out string, unit []string) {
 	if to, err := os.Stat(out); err == nil {
 		for _, f := range append([]string{in}, unit...) {
 			if st, err := os.Stat(f); err == nil && os.SameFile(st, to) {
-				internal(nil, "%s: the binary image would replace what it is made from", out)
+				internal("%s: the binary image would replace what it is made from", out)
 			}
 		}
 	}
 	text, err := os.ReadFile(in)
 	if err != nil {
-		internal(nil, "%v", err)
+		internal("%v", err)
 	}
 	utext := []byte{}
 	if len(unit) > 0 {
 		if utext, err = os.ReadFile(unit[0]); err != nil {
-			internal(nil, "%v", err)
+			internal("%v", err)
 		}
 	}
-	p := ci.NewProg(crt.NewSys(crt.NewMem(), os.Stdin, bufio.NewWriter(os.Stdout), os.Stderr))
+	p := ci.NewProg(crt.NewSys(crt.NewMem(), os.Stdin, os.Stdout, os.Stderr))
 	b, report, err := coreflat.Seal(string(text), p, string(utext), emitterOf(in, text))
 	if err != nil {
-		internal(nil, "%s: %v", in, err)
+		internal("%s: %v", in, err)
 	}
 	f, err := os.CreateTemp(filepath.Dir(out), ".seal-*")
 	if err != nil {
-		internal(nil, "%v", err)
+		internal("%v", err)
 	}
 	_, err = f.Write(b)
 	if err == nil {
@@ -456,7 +452,7 @@ func seal(in, out string, unit []string) {
 	}
 	if err != nil {
 		os.Remove(f.Name())
-		internal(nil, "%v", err)
+		internal("%v", err)
 	}
 	fmt.Print(report)
 	os.Exit(0)
