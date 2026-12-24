@@ -114,6 +114,8 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
 | a virtual call in a demanded constant; a member template of a member template's partial specialization, defined outside; template arguments of a class that holds a union or a pointer to a function; a template argument that reads a scalar through a reference, `il<cr>` of `const int &cr = ci;` | refused by name | §51 | none | built |
 | `[=] { (void)k; }` of a constant k captures it: the closure's size is 4; g++ and the standard say 1, clang++ 4 | other | §51 | none | built |
+| a type trait of a class that is incomplete there, `static_assert(__is_trivially_copyable(A))` before A's definition | **unchecked**: judged by the later definition; g++ and clang++ refuse | "The generator judges what must be a constant expression" | none | built |
+| an array bound or a case label that is an object of a class, `int a[Lit(3)]`, `case Lit(2):` | refused by name where g++ and clang++ convert it | "The generator judges what must be a constant expression" | none | built |
 | the checker's: `int o(int); static int o(int);`, declared extern and later static | **unchecked**: taken | §51 | none | built |
 | the checker's: `void (*p)(int, char) = &f<int>;` of a function template with a parameter pack that the target extends | refused; g++ takes it, and the code generator does | §51 | none | built |
 | bit-fields in an `ms_struct` class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |

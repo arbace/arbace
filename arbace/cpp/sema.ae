@@ -7045,7 +7045,17 @@
                                   (and c (or (not (:header c)) (not (checking?)))
                                        ;; (a specialization's scope binds its parameters; any other class under a template's
                                        ;; parameters is a pattern's)
+                                       ;; (cpp-static-assert-1224, the code generator: nor is a member class of a specialization a pattern's, nor a
+                                       ;; local class, whose function is a specialization when its body is analyzed)
                                        (or (:tmpl c)
+                                           (and (not (checking?))
+                                                (loop [s scope k 0]
+                                                  (cond (or (nil? s) (> k 64) (= :tparams (:kind s))) false
+                                                        (and (= :class (:kind s)) (some (fn [[p _]] (= :local p)) (:path (abi/cls (:cls s))))) true
+                                                        (and (= :class (:kind s)) (:tmpl (abi/cls (:cls s))))
+                                                        (not-any? #(and (map? %) (#{:tparam :tparam-v :ttp :dep :tdep :texpr :auto :pack-exp} (:k %)))
+                                                                  (tree-seq coll? seq (:targs (abi/cls (:cls s)))))
+                                                        :else (recur (:parent s) (inc k)))))
                                            (not (loop [s scope k 0] (when (and s (< k 64)) (or (= :tparams (:kind s)) (recur (:parent s) (inc k)))))))
                                        (not-any? #(and (map? %) (#{:tparam :tparam-v :ttp :dep :tdep :texpr :auto :pack-exp} (:k %)))
                                                  (tree-seq coll? seq (:targs c))))))
@@ -22082,7 +22092,7 @@
                                         (when-let [xs (when (and (checking?) (sure-expr-failure? e) (>= (long *concepts-diag-depth*) 2)) *cx-constraint-explain*)]
                                           (swap! xs conj {:msg (ex-message e) :node (or (:cx/node (ex-data e)) (first (:inner r)) r)}))
                                         (when (System/getenv "CPP_CONCEPT_TRACE") (binding [*out* *err*] (println "requirement" (:kind r) "fails:" (ex-message e) "|" (some-> (node-text r) (subs 0 (min 120 (count (node-text r))))))))
-                                        (if (and (checking?) (sure-expr-failure? e)) false (doubt!)))))]
+                                        (if (if (checking?) (sure-expr-failure? e) (sure-failure? e)) false (doubt!)))))]
                        {:op :int :v (if (and (not @void-param) (every? (fn [r] (let [v (ok? r)]
                                                          (when (and (not v) (System/getenv "CPP_CONCEPT_TRACE"))
                                                            (binding [*out* *err*] (println "requirement" (:kind r) "false:" (pr-str (some-> (node-text r) (subs 0 (min 120 (count (node-text r)))))) (pr-str (keys r)))))
@@ -27045,7 +27055,7 @@
                                      (some #(= id (:id (loop [t (abi/unq (:ty %))] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))) (remove :static (:fields c)))))
                 needed? (fn needed? [id seen]
                           (or (:sized (abi/cls id)) (:explicit-inst-def (abi/cls id)) (contains? called id)
-                              (some (fn [[k c]] (and (not (seen k)) (holds c id) (or (not (:tmpl c)) (needed? k (conj seen k))))) @abi/*classes*)))]]
+                              (some (fn [[k c]] (and (not (seen k)) (holds c id) (or (not (abi/of-template? k)) (needed? k (conj seen k))))) @abi/*classes*)))]]
     (if (needed? cid #{cid}) (fail :sassert m)
         (swap! *sasserts* update :open (fnil conj []) (assoc entry 2 "false, in a specialization that may be only named")))))
 
@@ -27058,7 +27068,24 @@
                           :else false))]
     (let [f (some-> (:fn-id ctx) fnd)]
       (boolean (or (some dep? (:args (:tinst f)))
+                   (some (fn [[p g]] (and (= :local p) (map? g) (some dep? (:args (:tinst g))))) (:path (abi/cls (:cls ctx))))
                    (some (fn [cid] (some dep? (:targs (abi/cls cid)))) (remove nil? [(:cls ctx) (:cls f)])))))))
+
+(defn- sassert-place
+  "[AT CLASSES] of a static_assert-declaration `n` the code generator judges: AT, the source offset a class is complete before, or nil for
+  one of a header or of a template's specialization, which is judged where it is instantiated; CLASSES, those a member-declaration is
+  within, incomplete there ([class.mem.general]/7: no complete-class context, as a member function's body is)."
+  [ctx n]
+  (let [f (some-> (:fn-id ctx) fnd)
+        within (when (:sassert-member ctx)
+                 (loop [id (:cls ctx) out #{}]
+                   (let [s (loop [s (:outer (abi/cls id))] (if (= :tparams (:kind s)) (recur (:parent s)) s)) out (conj out id)]
+                     (if (and (= :class (:kind s)) (:cls s) (not (out (:cls s)))) (recur (:cls s) out) out))))
+        params? (loop [s (:scope ctx) k 0] (when (and s (< k 64)) (or (= :tparams (:kind s)) (recur (:parent s) (inc k)))))]
+    [(when-not (or (header-node? n) (:lambda ctx) (:tinst f) (:tmpl (abi/cls (:cls f))) (some #(:tmpl (abi/cls %)) within)
+                   (and (:sassert-member ctx) params?))
+       (:_b n))
+     (or within #{})]))
 
 (defn- gen-static-assert!
   "cpp-static-assert-1224, the code generator: a static_assert-declaration ([dcl.pre]/10) the analysis reaches, of a function's body, of a
@@ -27076,17 +27103,18 @@
           open! (fn [why] (when *sasserts* (swap! *sasserts* update :open (fnil conj []) (entry why))) nil)
           why (fn [^Throwable x] (str (or (.getMessage x) (class x))))
           msg (fn [] (when-let [m (second (kids n))] (when (= "StringLiteral" (:kind m)) (node-text m))))
+          [at-b within] (sassert-place ctx n)
           v (try (let [e (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d *sassert-judging* true
-                                   abi/*complete-at* (let [f (some-> (:fn-id ctx) fnd)]
-                                                        (long (or (when-not (header-node? n)
-                                                                    (or *cx-sassert-at*
-                                                                        (when (and f (not (:tinst f)) (not (:tmpl (abi/cls (:cls f)))) (not (:lambda ctx))) (:_b n))))
-                                                                  Long/MAX_VALUE)))] (to-bool (rv (analyze (assoc ctx :statics (atom [])) c))))]
+                                   *cx-sassert-at* at-b abi/*unfinished* within abi/*complete-at* (long (or at-b Long/MAX_VALUE))]
+                           (to-bool (rv (analyze (assoc ctx :statics (atom [])) c))))]
                    (binding [*ce-manifest* true *ce-steps* (atom 0) *ce-wide* true *constraint-doubt* d *sassert-judging* true] (ce-eval e)))
                  (catch arbace.lang.ExceptionInfo x
                    (if (or (:cg/sure (ex-data x)) (:cx/sure (ex-data x)))
                      (fail :sassert "non-constant condition for static assertion (" (str/replace (why x) #"^not a constant: " "") ")")
-                     (open! (why x))))
+                     ;; (its operand a class incomplete there, abi's incomplete-at?, `static_assert(sizeof(M) == 4)` within M)
+                     (if (and at-b (= :incomplete (:codegen/refused (ex-data x))) (re-find #"^codegen: invalid use of incomplete type '" (why x)))
+                       (fail :sassert (subs (why x) (count "codegen: ")) " in a static assertion")
+                       (open! (why x)))))
                  (catch RuntimeException x (open! (why x))))
           v (if (boolean? v) (if v 1 0) v)]
       (when *at* (reset! *at* at))
@@ -27096,7 +27124,7 @@
             @d (open! "a constraint of its condition is judged with a doubt")
             :else (let [m (str "static assertion failed" (when-let [m (msg)] (str ": " m))) cid (:cls ctx)]
                     (when *at* (reset! *at* n))
-                    (if (and *sasserts* cid (:tmpl (abi/cls cid)))
+                    (if (and *sasserts* cid (abi/of-template? cid))
                       (do (abi/update-cls! cid assoc :late-sassert true)
                           (swap! *sasserts* update :late (fnil conj []) [cid m (entry nil)]) nil)
                       (fail :sassert m)))))))
@@ -27829,9 +27857,9 @@ protected:
                                                        (not (re-find #"'reinterpret_cast' is not a constant expression" (str (.getMessage e))))) nil
                                                   :else (h e (some-> *at* deref)))))
                                      (when-not (checking?)
-                                       (binding [*cx-sassert-at* (when-not (:member id) (:_b (:node id)))]
-                                         (gen-static-assert! (cond-> {:scope (:scope id) :statics (atom [])} (:member id) (assoc :cls (:cls (:scope id))))
-                                                             (:node id)))))
+                                       (gen-static-assert! (cond-> {:scope (:scope id) :statics (atom [])}
+                                                             (:member id) (assoc :cls (:cls (:scope id)) :sassert-member true))
+                                                           (:node id))))
                           :var (let [v (var* id)]
                                  ;; (CP321 (a), the checker: a static data member's in-class initializer, analyzed in its class's
                                  ;; scope as the definition's would be ([class.static.data]/3-4, [dcl.init]); a class template's

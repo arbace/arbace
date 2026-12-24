@@ -144,21 +144,36 @@
   incomplete there and has no size. The analysis reaches a static_assert once every declaration is read."
   nil)
 
+(def ^:dynamic *unfinished*
+  "cpp-static-assert-1224: the ids of the classes a member static_assert sema evaluates is within: each is incomplete there,
+  [class.mem.general]/7 with [basic.types.general]/5, a class template's specialization too."
+  #{})
+
 (def ^:dynamic *in-layout*
   "cpp-static-assert-1224: true while a class is laid out: a member's size asked then is no use of the member's class of its own (:sized, a
   class template's specialization with a false static_assert, sema's late-sasserts!)."
   false)
 
-(defn needed!
-  "The definition of the class `id`, a template's specialization, is needed: :sized."
+(defn of-template?
+  "Whether the class `id` is a class template's specialization or a member class of one."
   [id]
-  (when-not *in-layout* (let [c (cls id)] (when (and (:tmpl c) (not (:sized c))) (update-cls! id assoc :sized true)))))
+  (loop [c (cls id) k 0]
+    (cond (or (nil? c) (> k 64)) false
+          (:tmpl c) true
+          :else (let [s (loop [s (:outer c)] (if (= :tparams (:kind s)) (recur (:parent s)) s))] (if (= :class (:kind s)) (recur (cls (:cls s)) (inc k)) false)))))
+
+(defn needed!
+  "The definition of the class `id` is needed: :sized, read of one of a template (of-template?)."
+  [id]
+  (when-not *in-layout* (let [c (cls id)] (when (and c (not (:sized c))) (update-cls! id assoc :sized true)))))
 
 (defn- incomplete-at?
-  "Whether the class `c`, of the main file and of no template, is incomplete at *complete-at*."
-  [c]
-  (and c (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)) (not (:defining c))
-       (or (not (:complete c)) (and (:cx-def-b c) (> (long (:cx-def-b c)) (long *complete-at*))))))
+  "Whether the class `id` is incomplete at *complete-at*: one of *unfinished*, or of the main file and of no template."
+  [id]
+  (or (contains? *unfinished* id)
+      (let [c (cls id)]
+        (and c (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)) (not (:defining c))
+             (or (not (:complete c)) (and (:cx-def-b c) (> (long (:cx-def-b c)) (long *complete-at*))))))))
 
 (defn size-align
   "[size align] of a complete object type."
@@ -171,7 +186,7 @@
     :arr (if (:vla t) (fail :type "the size of a variable-length array") (let [[s a] (size-align (:of t))] [(* (long s) (long (or (:n t) 0))) a]))
     ;; (sizes-1224: a class template's specialization whose alignment no class has, judged where its size is asked, sema's *align-late*)
     :class (let [_ (when-let [e (:layout-refusal (cls (:id t)))] (throw e))
-                 _ (when (and *complete-at* (incomplete-at? (cls (:id t)))) (fail :incomplete "invalid use of incomplete type '" (:name (cls (:id t))) "'"))
+                 _ (when (and *complete-at* (incomplete-at? (:id t))) (fail :incomplete "invalid use of incomplete type '" (:name (cls (:id t))) "'"))
                  _ (needed! (:id t))
                  l (layout (:id t))] [(:size l) (:align l)])
     :fn [1 1]
