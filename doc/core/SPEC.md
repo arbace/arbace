@@ -27029,7 +27029,7 @@ c2j's run as a refusal, and hid the emitter's throw below.
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
 **The kept programs**: 51, by the JVM's 51 recorded rows (`--record`), 19 of them written by hand from what was found, 32 of the generator's small
-ones; a refusal is a fault there, but for x1 to x4, whose recur the JVM's compiler refuses and each road by that name. Then the judge's controls, six on
+ones; a refusal is a fault there, but for x1 to x4, whose recur the JVM's compiler refuses and each road by that name. Then the judge's controls on
 each road, and sixteen mutants of the roads (`cdiff.mutants`), cured faults put back among them, each held to the difference it must make. The core's road
 is equal on 50 (k8 below, `line-a-long`), c2j's and emit's on 50 (p3 below), stage 0's evaluator on 41, its ten differences known until a seed holds its
 cure. 2 min 54 s on the loaded host. The gate's step is `core-clojure-diff`.
