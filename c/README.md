@@ -23,8 +23,13 @@ target"; doc/CROPS-SCORE.md, the independence of the C crop). Before it, the rea
   `bin/lib/ci/musl`'s `derive_tree`), byte for byte what `CC=gcc ./configure` gives (`bin/ci musl verify-derived`, with gcc, by hand);
   `config.mak` is written from configure's rules with no compiler probed (ci reads musl's sources itself).
 - The libraries' headers (`target/libraries.txt`): gmp-dev's `gmp.h` and pcre2-dev's `pcre2.h`, which four benchmarksgame
-  programs include. They are libraries' interfaces, not a toolchain's: taken from the host's packages' files, each with the
-  digest `test/c/host/headers.sha256` records.
+  programs include. They are libraries' interfaces, not a toolchain's: pinned there by digest, as C++'s fortify and
+  kernel headers are in `cpp/target/libraries.sha256`, and taken by digest from the main
+  checkout's `.tmp/library-headers/`, never from the host by name (its packages move). The store fills itself from any place
+  that has the pinned bytes: the host's file, the pinned gcc's tree, an unpacked pack, an earlier sysroot, the pack
+  `library-headers`. A header that is nowhere stands in the sysroot as an `#error` with its name and digest: the program
+  that reaches it is refused, no other is; and the sysroot's name says what it holds, so none with such a hole is taken
+  again once the header is there. `bin/repr-c libraries` lists them (exit 1 when one is nowhere).
 - `target/`: the target description, in the layout `arbace.repr.c.host/load-host` reads (gcc's `test/c/host/` has the
   same): `abi.edn` (the ABI's types, the floating formats, the dialect's identification), `dialect.edn` (the GNU dialect's
   attributes, builtins and features as `__has_` answers them), `probes.tsv` (the names the corpora probe), and what

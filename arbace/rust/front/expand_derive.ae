@@ -37,7 +37,7 @@
                           ;; the last identifier of each comma-separated path
                           groups (reduce (fn [acc t] (let [k (fget (second t) :kind)]
                                                        (cond (= 'Comma k) (conj acc nil)
-                                                             (and (seq? k) (= 'Ident (first k))) (conj (pop acc) [(second k) (fget (second t) :span)])
+                                                             (and (seq? k) ('#{Ident NtIdent} (first k))) (conj (pop acc) [(second k) (fget (second t) :span)])
                                                              :else acc)))
                                          [nil] toks)]
                       (filter some? groups))))
@@ -180,32 +180,41 @@
                 :named (str vname " { " (str/join ", " (map-indexed (fn [i [f _]] (str f ": " prefix i)) fs)) " }")
                 :tuple (str vname "(" (str/join ", " (map-indexed (fn [i _] (str prefix i)) fs)) ")")
                 vname))
+        ;; expand_enum_method_body's degenerate cases (rust-front-diff-2-1223: the discriminants of an enum of one variant were taken as well, and
+        ;; its derived Hash wrote one more word than rustc's): no variant, `match *self {}`; one, no operation on the discriminants
+        single? (and (= kind :enum) (= 1 (count variants)) (not= *fault* "rf-variant-always"))
+        fieldless? (and (= kind :enum) (every? #(empty? (fields (second %))) variants))
+        of-enum (fn [f] (if (and (= kind :enum) (empty? variants)) "match *self {}" (f)))
+        ;; a name's Symbol: `r#type`'s is `type`
+        bare (fn [nm] (if (str/starts-with? (str nm) "r#") (subs nm 2) nm))
         ref-last (fn [xs] (map-indexed (fn [i x] (if (= i (dec (count xs))) (str "&" x) x)) xs))]
     (case trait
       "Debug"
       (let [dbg (fn [nm [k fs :as sh] vals]
                   (let [n (count vals)]
                     (case (if (zero? n) :unit k)   ; (RF20: debug.rs' special case for no fields, a cfg'd-out field's struct too: write_str)
-                      :unit (str "$crate::fmt::Formatter::write_str(f, \"" nm "\")")
+                      :unit (str "$crate::fmt::Formatter::write_str(f, \"" (bare nm) "\")")
                       :tuple (if (<= n 5)
-                               (str "$crate::fmt::Formatter::debug_tuple_field" n "_finish(f, \"" nm "\", " (str/join ", " (ref-last vals)) ")")
-                               (str "{ let values: &[&dyn $crate::fmt::Debug] = &[" (str/join ", " (ref-last vals)) "]; $crate::fmt::Formatter::debug_tuple_fields_finish(f, \"" nm "\", values) }"))
+                               (str "$crate::fmt::Formatter::debug_tuple_field" n "_finish(f, \"" (bare nm) "\", " (str/join ", " (ref-last vals)) ")")
+                               (str "{ let values: &[&dyn $crate::fmt::Debug] = &[" (str/join ", " (ref-last vals)) "]; $crate::fmt::Formatter::debug_tuple_fields_finish(f, \"" (bare nm) "\", values) }"))
                       :named (if (<= n 5)
-                               (str "$crate::fmt::Formatter::debug_struct_field" n "_finish(f, \"" nm "\", "
-                                    (str/join ", " (map (fn [f v] (str "\"" f "\", " v)) (map first fs) (ref-last vals))) ")")
-                               (str "{ let names: &'static _ = &[" (str/join ", " (map #(str "\"" (first %) "\"") fs)) "]; "
+                               (str "$crate::fmt::Formatter::debug_struct_field" n "_finish(f, \"" (bare nm) "\", "
+                                    (str/join ", " (map (fn [f v] (str "\"" (bare f) "\", " v)) (map first fs) (ref-last vals))) ")")
+                               (str "{ let names: &'static _ = &[" (str/join ", " (map #(str "\"" (bare (first %)) "\"") fs)) "]; "
                                     "let values: &[&dyn $crate::fmt::Debug] = &[" (str/join ", " (ref-last vals)) "]; "
-                                    "$crate::fmt::Formatter::debug_struct_fields_finish(f, \"" nm "\", names, values) }")))))
+                                    "$crate::fmt::Formatter::debug_struct_fields_finish(f, \"" (bare nm) "\", names, values) }")))))
             body (if (= kind :struct)
                    (dbg name shape (map #(str "&self." %) (fields shape)))
-                   (if (every? #(= :unit (first (second %))) variants)
+                   (cond
+                     (and single? fieldless?) (dbg (ffirst variants) (second (first variants)) [])
+                     (and fieldless? (seq variants))
                      (str "$crate::fmt::Formatter::write_str(f, match self { "
-                          (str/join " " (map (fn [[v _]] (str name "::" v " => \"" v "\",")) variants)) " })")
-                     (str "match self { "
+                          (str/join " " (map (fn [[v sh]] (str (pat (str name "::" v) sh "__self_") " => \"" (bare v) "\",")) variants)) " })")
+                     :else (of-enum #(str "match self { "
                           (str/join " " (map (fn [[v sh]] (str (pat (str name "::" v) sh "__self_") " => "
-                                                               (dbg v sh (map #(str "__self_" %) (range (count (fields sh))))) ","))
+                                                               (dbg v sh (map (fn [i] (str "__self_" i)) (range (count (fields sh))))) ","))
                                              variants))
-                          " }")))]
+                          " }"))))]
         (head "" false "$crate::fmt::Debug" "$crate::fmt::Debug"
               (str "#[inline] fn fmt(&self, f: &mut $crate::fmt::Formatter) -> $crate::fmt::Result { " body " }")))
       "Clone"
@@ -229,11 +238,12 @@
                      :named (str ctor " { " (str/join ", " (map (fn [f v] (str f ": $crate::clone::Clone::clone(" v ")")) (map first fs) vals)) " }")))
               body (if (= kind :struct)
                      (cl name shape (map #(str "&self." %) (fields shape)))
+                     (cond (empty? variants) "match *self {}" (and single? fieldless?) (cl (str name "::" (ffirst variants)) (second (first variants)) []) :else
                      (str "match self { "
                           (str/join " " (map (fn [[v sh]] (str (pat (str name "::" v) sh "__self_") " => "
                                                                (cl (str name "::" v) sh (map #(str "__self_" %) (range (count (fields sh))))) ","))
                                              variants))
-                          " }"))]
+                          " }")))]
           (head "" false "$crate::clone::Clone" "$crate::clone::Clone"
                 (str "#[inline] fn clone(&self) -> " self-ty " { " body " }"))))
       "Copy" (head "" false "$crate::marker::Copy" "$crate::marker::Copy" " ")
@@ -255,13 +265,15 @@
                    (let [with (filter #(seq (fields (second %))) variants)
                          discr "let __self_discr = $crate::intrinsics::discriminant_value(self); let __arg1_discr = $crate::intrinsics::discriminant_value(other); "]
                      (cond
+                       (empty? variants) "match *self {}"
+                       (and single? fieldless?) "true"
                        (empty? with) (str discr "__self_discr == __arg1_discr")
-                       :else (str discr "__self_discr == __arg1_discr && match (self, other) { "
+                       :else (str (when-not single? (str discr "__self_discr == __arg1_discr && ")) "match (self, other) { "
                                   (str/join " " (map (fn [[v sh]] (let [n (count (fields sh))]
                                                                     (str "(" (pat (str name "::" v) sh "__self_") ", " (pat (str name "::" v) sh "__arg1_") ") => "
                                                                          (eqs (map #(str "__self_" %) (range n)) (map #(str "__arg1_" %) (range n)) (tys-of sh)) ",")))
                                                      with))
-                                  (if (< (count with) (count variants)) " _ => true," " _ => unsafe { $crate::intrinsics::unreachable() }")
+                                  (cond (< (count with) (count variants)) " _ => true," single? "" :else " _ => unsafe { $crate::intrinsics::unreachable() }")
                                   " }"))))]
         (str (head "" false "$crate::marker::StructuralPartialEq" "$crate::cmp::PartialEq" " ")
              (head "" false "$crate::cmp::PartialEq" "$crate::cmp::PartialEq"
@@ -274,9 +286,12 @@
                    (str/join "; " (map #(str "$crate::hash::Hash::hash(&self." % ", state)") (fields shape)))
                    (let [with (filter #(seq (fields (second %))) variants)
                          discr "let __self_discr = $crate::intrinsics::discriminant_value(self); $crate::hash::Hash::hash(&__self_discr, state)"]
-                     (if (empty? with)
-                       discr
-                       (str discr "; match self { "
+                     (cond
+                       (empty? variants) "match *self {}"
+                       (and single? fieldless?) ""
+                       (empty? with) discr
+                       :else
+                       (str (when-not single? (str discr "; ")) "match self { "
                             (str/join " " (map (fn [[v sh]] (let [n (count (fields sh))
                                                                   hs (map #(str "$crate::hash::Hash::hash(__self_" % ", state)") (range n))]
                                                               (str (pat (str name "::" v) sh "__self_") " => "
@@ -317,14 +332,17 @@
                            "$crate::option::Option::Some($crate::cmp::Ordering::Equal)"))
                      (let [with (filter #(seq (fields (second %))) variants)
                            discr "let __self_discr = $crate::intrinsics::discriminant_value(self); let __arg1_discr = $crate::intrinsics::discriminant_value(other); "]
-                       (if (empty? with)
-                         (str discr "$crate::cmp::PartialOrd::partial_cmp(&__self_discr, &__arg1_discr)")
-                         (str discr "match (self, other) { "
+                       (cond
+                         (empty? variants) "match *self {}"
+                         (and single? fieldless?) "$crate::option::Option::Some($crate::cmp::Ordering::Equal)"
+                         (empty? with) (str discr "$crate::cmp::PartialOrd::partial_cmp(&__self_discr, &__arg1_discr)")
+                         :else
+                         (str (when-not single? discr) "match (self, other) { "
                               (str/join " " (map (fn [[v sh]] (let [n (count (fields sh))]
                                                                 (str "(" (pat (str name "::" v) sh "__self_") ", " (pat (str name "::" v) sh "__arg1_") ") => "
                                                                      (chain (map #(vector (str "__self_" %) (str "__arg1_" %)) (range n))) ",")))
                                                  with))
-                              " _ => $crate::cmp::PartialOrd::partial_cmp(&__self_discr, &__arg1_discr), }"))))]
+                              (if single? " }" " _ => $crate::cmp::PartialOrd::partial_cmp(&__self_discr, &__arg1_discr), }")))))]
           (head "" false "$crate::cmp::PartialOrd" "$crate::cmp::PartialOrd"
                 (str "#[inline] fn partial_cmp(&self, other: &" self-ty ") -> $crate::option::Option<$crate::cmp::Ordering> { " body " }"))))
       "Ord"
@@ -338,15 +356,18 @@
                      (if (seq fs) (chain (map #(vector (str "&self." %) (str "&other." %)) fs)) "$crate::cmp::Ordering::Equal"))
                    (let [with (filter #(seq (fields (second %))) variants)
                          discr "let __self_discr = $crate::intrinsics::discriminant_value(self); let __arg1_discr = $crate::intrinsics::discriminant_value(other); "]
-                     (if (empty? with)
-                       (str discr "$crate::cmp::Ord::cmp(&__self_discr, &__arg1_discr)")
-                       (str discr "match $crate::cmp::Ord::cmp(&__self_discr, &__arg1_discr) { $crate::cmp::Ordering::Equal => match (self, other) { "
+                     (cond
+                       (empty? variants) "match *self {}"
+                       (and single? fieldless?) "$crate::cmp::Ordering::Equal"
+                       (empty? with) (str discr "$crate::cmp::Ord::cmp(&__self_discr, &__arg1_discr)")
+                       :else
+                       (str (when-not single? (str discr "match $crate::cmp::Ord::cmp(&__self_discr, &__arg1_discr) { $crate::cmp::Ordering::Equal => ")) "match (self, other) { "
                             (str/join " " (map (fn [[v sh]] (let [n (count (fields sh))]
                                                               (str "(" (pat (str name "::" v) sh "__self_") ", " (pat (str name "::" v) sh "__arg1_") ") => "
                                                                    (chain (map #(vector (str "__self_" %) (str "__arg1_" %)) (range n))) ",")))
                                                with))
-                            (if (< (count with) (count variants)) " _ => $crate::cmp::Ordering::Equal," " _ => unsafe { $crate::intrinsics::unreachable() }")
-                            " }, cmp => cmp, }"))))]
+                            (cond (< (count with) (count variants)) " _ => $crate::cmp::Ordering::Equal," single? "" :else " _ => unsafe { $crate::intrinsics::unreachable() }")
+                            (if single? " }" " }, cmp => cmp, }")))))]
         (head "" false "$crate::cmp::Ord" "$crate::cmp::Ord"
               (str "#[inline] fn cmp(&self, other: &" self-ty ") -> $crate::cmp::Ordering { " body " }")))
       (throw (ex-info (str "expand: the derive " trait " is not taken") {:expand true})))))

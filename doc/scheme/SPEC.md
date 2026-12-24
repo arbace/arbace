@@ -503,8 +503,10 @@ golden is now Chez's run of it (it had been si's, against the rule). The mats of
 scheme-display-1223, built as recommended, not ruled by the user; each golden Chez 10.3.0's run at its pin (main, `--program`):
 
 - `display-condition` (CSUG 12.1) writes a condition as Chez's REPL reports it, `Exception in WHO: MESSAGE` (the runtime's
-  `$condition-text`, the top level's report). A reader error's message is Chez's `~? at char ~a of ~s`, and si's `format` has
-  no `~?` yet: `display-condition` of one writes the directive as it stands (named limit; the mats' items hold the same text).
+  `$condition-text`, the top level's report). A reader error's message is Chez's `~? at char ~a of ~s`; the runtime's format had
+  no `~?` then (a named limit), and has since scheme-format-1223 (`~?` and `~@?`, unit row TestFormatIndirect): `unexpected close
+  parenthesis at char 0 of #<input port string>` from a port since scheme-format-1223 (below). The mats' items hold the message
+  unformatted, as `condition-message` gives it.
 - `display` and `format`'s `~a` abbreviate a proper list of exactly two elements whose first is `quote`, `quasiquote`, `unquote`,
   `unquote-splicing`, `syntax`, `quasisyntax`, `unsyntax` or `unsyntax-splicing` (`'a`, `` `a ``, `,a`, `,@a`, `#'a`, `` #`a ``,
   `#,a`, `#,@a`), at every depth, in lists and vectors; `(quote)`, `(quote a b)` and `(quote . a)` stay long; `write` and `~s`
@@ -537,8 +539,8 @@ a box's printing, a record's uid, `equal-hash`'s value), built as recommended, n
 
 - `display-condition` formats a message only of a `&format` condition, Chez's own errors' (`errorf`, `assertion-violationf`):
   si's primitives' conditions carry the runtime's `&format` part when their message holds a directive, and the library's own
-  errors are raised by `$assertion-violationf`; `format-condition?` asks for the part, and `simple-conditions` does not list it
-  (larceny/exceptions' golden, Chez's). Any other condition, `(error who msg
+  errors are raised by `$assertion-violationf`; `format-condition?` asks for the part, and `simple-conditions` lists it since
+  scheme-format-1223 (below). Any other condition, `(error who msg
   irritant ...)`'s, has its message written as it stands, then ` with irritant X` for one irritant and ` with irritants (X ...)`
   for more, each written (never abbreviated): `(error 'f "bad ~a" ''x)` is `Exception in f: bad ~a with irritant (quote x)`.
   Unit row TestConditionMessageFormat. si's missing library, `cannot locate library in library-path with irritant (x y)` since,
@@ -551,3 +553,148 @@ a box's printing, a record's uid, `equal-hash`'s value), built as recommended, n
   + count ~s is beyond the end of ~s`.
 - `utf8->string`: one U+FFFD a whole ill-formed sequence (`E0 80 80` one, `F0 80 80 80` one, `FF 80` two, `F8` and four
   continuation bytes five), as Chez's, not Unicode's maximal subparts (which bytevector.ms leaves to the implementation).
+
+scheme-format-1223, built as recommended, not ruled by the user; each golden Chez 10.3.0's run at its pin (main, `--program`):
+
+- The runtime's format (the text `display-condition` writes) takes `~a`, `~s`, `~d`, `~c`, `~%`, `~n`, `~~`, `~?` (a control
+  string and its list of arguments), `~@?` (a control string over the arguments that follow) and `~(` `~)`: the text between
+  lower-cased, `~:(` each word capitalized, `~@(` the first word, `~:@(` upper-cased (CSUG's format), so an i/o error reads `failed
+  for /x: no such file or directory`. Unit rows TestFormatIndirect, TestFormatCase.
+- `&format` sits after a condition's kind, as Chez's (`&assertion &format &who &message &irritants`), and `simple-conditions`
+  lists it: `(apply condition (simple-conditions e))` keeps it and displays formatted. larceny/exceptions' golden lists it too.
+  `errorf` and `warningf` raise `&format` conditions, the control string their message and the arguments their irritants
+  (`Exception in w: a 1`, `Warning in w: a 1`, the warning continuable); `assertion-violationf` and `make-format-condition` are
+  bound in `(chezscheme)`. A user's own message condition without the part stays written, `Exception: n ~s with irritant 7`.
+- `read` from a port raises `&i/o-port &lexical &i/o-read &format &who` with `read`, the port the message's last argument
+  (`#<input port string>`); an end-of-file error is at the position where the list, string, symbol or character began, an invalid
+  character name and `#!` directive at their `#`, and a `#` before a character that starts no syntax `invalid sharp-sign prefix
+  #<`. From text that is no port (a program's source), no `&who` and `#f`.
+- Rows `si/format-indirect` (format-indirect.chez) and `si/fmt-edges` (fmt-edges.chez). Named limits, the goldens holding si's
+  line: si has no `&continuation` (Chez lists it after `&irritants`); si's reader takes no `|...|` inside a symbol, Chez's
+  extension, so `abc|def` reads as one symbol where Chez's read ends in its escape (`unexpected end-of-file reading symbol`).
+
+The review's cases (sfmt-review.chez, Chez 10.3.0; row `si/sfmt-review`), built as recommended, not ruled by the user:
+
+- One formatter: `(chezscheme)` gives the runtime its `format` (`$condition-formatter!`), and a `&format` condition's text, for
+  `display-condition` and the top level's report alike, is that `format`'s, every directive of Chez's: `errorf`'s `~{~a~^, ~}`
+  is `1, 2, 3`, `~x` `FF`, `~8,'0d` `00000042`. When `format` refuses the control string or its arguments (too few, `~?` without
+  a string, `~c` of no character) the message is written as any other's, then its irritants: `Exception in w: ~c with irritant
+  65`. Without `(chezscheme)` (si's own errors in an `(rnrs)` program) the runtime's format above.
+- `errorf`, `warningf` and `assertion-violationf` check their arguments as Chez's `errorf`: `invalid message argument 5 (who = w,
+  irritants = ())` and `invalid who argument 5 (message = "x", irritants = ())`, an `&assertion` of the procedure itself under
+  its own name (the who checked first when both are wrong, sfmt-cure.chez; sfmt-print-limits.chez probes warningf's and
+  assertion-violationf's).
+- A condition's text cuts what it writes, never what it displays, as Chez's report (sfmt-print-limits.chez, row
+  `si/sfmt-print-limits`): `~s` and the irritants after `with irritant` are cut, `~a`, `~d` and `~{~a~}` whole. A list or vector
+  past six elements ends in ` ...`, `(0 1 2 3 4 5 ...)`, an improper tail after the sixth kept, `(1 2 3 4 5 6 . 7)`; one nested
+  deeper than three levels is its opener, `...` and its closer, `(1 (2 (3 (...))))`, `#(#(#(...)))` (the irritants' list the first
+  level of `with irritants`); strings are whole. si's own errors' texts too: `10 is not a valid index for
+  `#(0 0 0 0 0 0 ...)`. Unit rows TestConditionMessageCut, TestConditionMessageCutDisplay. `write` elsewhere is whole. Named
+  limit: a box is a record of si's, written `#[box-type 1]`, where Chez's `#&1`, cut `#&#&#&#&...`; the row holds si's line.
+- A read error in a program's own source (`ReadProgram`, before the program runs) is reported as an uncaught condition, status
+  255, never a Go panic (row `si/source-read-error`): no `&who` and `#f`, the position counted from the end of the datum before it
+  (Chez's `at line L, char C of FILE`, its load's form, a named limit).
+- `(scheme)`'s exports are `(chezscheme)`'s, in their order: `scheme/lib/scheme.sls` is `tools/scheme/gen-scheme-sls.sps`'s
+  output (run from the checkout, `.tmp/si/si-light --pp .tmp/si/psyntax.pp.ss --lib scheme/lib tools/scheme/gen-scheme-sls.sps >
+  scheme/lib/scheme.sls`), and the row `si/scheme-exports` checks the two lists agree; it gained `assertion-violationf`,
+  `make-format-condition`, `format-condition?`, `display-condition`, `get-string-some!`, `get-bytevector-some!` and
+  `bytevector-truncate!`.
+- A warning raised with no handler (`warningf` at top level) is reported on stderr, `Warning in w: top 1`, and the raise returns:
+  the program goes on, status 0. A warning raised non-continuably is reported the same, and its return then raises
+  `&non-continuable`, uncaught: `Exception occurred with condition components:` and `  0. &non-continuable`, status 255 (a
+  condition with no message is reported by its components, numbered).
+- `read`'s positions count from the port's start (each text port counts the characters read, `unget-char` one back,
+  `set-port-position!` sets it): the second read of `(a) (1 2` fails at char 4. A quote's or a `#;` comment's end of file is at
+  its own start (`reading quote`, `reading s-expression comment`); an invalid number at its `#`; `#q` and `#qq` are `invalid
+  sharp-sign prefix #q`; a `t` or `f` after `#` that spells no boolean is `invalid boolean #fo` up to its first wrong character, or
+  at the end of the text `reading boolean`; `get-datum`'s errors are its own (`Exception in get-datum`).
+- Named limits, the golden holding si's line: `#9q` and `#@x`, Chez's fasl texts (`outdated object file format`, `unsupported old
+  fasl format detected`), are si's `invalid syntax #9q` and `invalid sharp-sign prefix #@`; `#!eof` is the eof object in Chez's
+  lexical mode alone (scheme-display-1223's named limit of Chez's lexical syntax). Out of the row, as it writes no file: a file port's error is
+  Chez's `before file-position 6 of #<input port F>; the character position might differ`, si's `at char 4` (characters, not
+  bytes after the token), and `load`'s `at line 2, char 1 of F` (Chez's `$&src` part), si's the port's form `at char 13 of
+  #<input port F>`.
+
+The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as recommended, not ruled by the user:
+
+- The report binds its own limits, six and three, over the user's: under `print-length` 2 or 10 and `print-level` 1 or 5 alike
+  `(0 1 2 3 4 5 ...)`; the library's format runs with both unset, and only format's own refusals (who `format`) fall back to
+  the plain message, never another error (SFC1). A bytevector is cut as a list, `#vu8(7 7 7 7 7 7 ...)`; a circular list is cut,
+  `(1 2 1 2 1 2 ...)`, with no graph marks; a quote form written long, `(quote (a b c d e f ...))`.
+- `errorf`'s who is checked before its message: `(errorf 5 6)` is `invalid who argument 5 (message = 6, irritants = ())`.
+- A boolean after `#` folds case: `#Fo` is `invalid boolean #fo`, `#Tr` at the end of the text `reading boolean`, `#tru x`
+  `invalid boolean #tru ` (the delimiter); after a whole boolean, `#t1` and `#true1`, `invalid delimiter 1 for boolean`; `#abc`
+  `invalid sharp-sign prefix #a`. Positions after `unget-char`, `peek-char`, `set-port-position!`, `get-line`, `get-string-n`, a
+  `#;` comment and non-ASCII text are Chez's.
+- Named limits, the row holding si's line: `#&1` (Chez's box syntax; si's boxes are records), and `read` of a `transcoded-port`
+  over a bytevector port, which si refuses as `not permitted on closed port` (Chez reads it and names its file position; si's
+  `transcoded-port` closes the port it wraps and its reads find it closed, a fault of its own, left for later). With the earlier
+  ones: `&continuation`, Chez's `warning` procedure (si's `(chezscheme)` has none), the fasl texts, and a file's and `load`'s
+  positions.
+- The report's formatter under the user's `print-radix` and `print-vector-length` (SFF1, row `si/sfmt-report-limits`): it runs
+  with both unset as well as `print-length` and `print-level`, so `(parameterize ((print-radix 16)) (errorf 'w "~s and ~a" 255
+  255))` reports `Exception in w: 255 and 255`, and any raise out of the formatter falls back to the plain message with the
+  machine's state restored, so a report never ends in a Go panic (built as recommended, not ruled by the user). Named limits, the
+  row holding si's lines: the report does not honour the user's `print-radix` or `print-vector-length` (whether Chez's does is
+  not known); and a warning with no message raised continuably at top level (SFF2) prints `Exception occurred with condition
+  components:` and `  0. &warning` on stderr and the program goes on, as si's componentsText makes it, not checked against Chez.
+- A formatter that raises (SFR1, row `si/sfmt-formatter-wind`, a user formatter through `(psyntax system $all)`'s si-own
+  `$condition-formatter!`, so the golden is si's): formatCondition winds the machine back to its wind list before the plain message,
+  so the formatter's `dynamic-wind` after thunks run and its `parameterize` ends at once, not at a later continuation jump; the
+  library's formatter guards every raise, `(guard (e (#t #f)) ...)`; and the report of an uncaught raise flushes the output ports
+  after its text is made, so what a formatter wrote before it raised is written.
+- Rows `si/sfmt-wind-raise` and `si/sfmt-nested-report` (SFW1, SFW2; user formatters again, the goldens si's): an after thunk of
+  the formatter's that raises while the report winds back is passed over as the formatter's own raise is, the winding going on
+  from the next one, so the report still gives the plain message and never a Go panic; and a report made inside another (a
+  formatter's `display-condition`) saves and restores the outer one's cut, so both are cut. Named limit: a continuation captured
+  inside a formatter is one-shot as every nested run's is (re-entering it after the report has given its text loses that
+  report's text).
+- scheme-ports-1223, row `si/ports-look` (ports-look.chez, Chez 10.3.0's run of a systematic look at ports): `transcoded-port`
+  gives a new port over the bytes of the one it wraps and closes that one, as Chez's (`port-closed?` of it `#t`), so reads,
+  `read`, positions and every eol style and error mode work through it, and a bytevector output port's extractor gives what was
+  written through it (the read of a transcoded port named above as a limit is cured; A3). `unget-char` and `unget-u8` step the
+  port back over the last item read, the item given unused, as Chez's input index (an end of file pushed back is still read
+  first; the console keeps the item given). `port-closed?` is Chez's. A custom port's `read!` error names the caller (`get-char`),
+  and `get-output-string` of another port and the many-values error carry `&format`: the first's message Chez's control string
+  (`~s is not a string output port`), the second's made before the condition (`returned 2 values to single value return
+  context`, no irritants; Chez's run of `si/complex`). Named limits, the row holding si's line: an encoding error under error
+  mode `raise` comes at `put-string` (Chez buffers and raises at `flush-output-port`), `(eol-style bogus)`'s syntax error carries
+  `&who` and `&trace` besides Chez's `&syntax` and `&message`, and `read`'s error on a transcoded port names a character position
+  (`at char 3`) where Chez names a byte position (`before file-position 5 ...; the character position might differ`, `si/sfmt-cure`).
+- scheme-ports-1223, round 2, row `si/ports-look2` (ports-look2.chez): output through a transcoded port at each eol style,
+  positions, transcoded file ports and decoding errors are Chez's; a utf-8 sequence the end of the bytes cuts short is one bad
+  character (one replacement), and `read-char`'s decoding error after a `get-char` names `get-char` (below). Its two named
+  limits (D3, `port-position` after a decoding error; D5, `get-string-all` after one) are cured by row `si/ports-q4`'s buffer
+  (below), and the golden is Chez's run whole.
+- SFX1 (row `si/ports-formatter-handlers`, a user formatter, the golden si's): the formatter runs with no handlers, and a frame
+  under its run gives the program's back, so a continuation captured in the formatter and entered after the report finds them
+  (before, the rest of `display-condition`'s continuation ran with none).
+- `parameterize` of `current-output-port`, `current-input-port` and `current-error-port` (row `si/ports-param`, ports-param.chez):
+  SRFI 39's `dynamic-bind` (scheme/lib/srfi/%3a39/parameters.sls) swaps a parameter it did not make in and out as Chez's
+  `parameterize` does, the parameters it makes still bound by its cells. Named limit: si has no `set-timer`, and its
+  `timer-interrupt-handler` is a parameter nothing calls; `watchdog`, psyntax's own name in `(psyntax system $all)` for the mats'
+  harness, does not fire in a tight named let whose body sets a variable (it fires in one that does not).
+- `si/complex`'s `(angle 1.0)` stays `0.0` under `(rnrs)` where Chez's run at the pin gives `0`: the user's decision of 2026-11-22
+  (SCS4 (d), doc/scheme/SCHEME-SURVEY.md), R6RS's answers for `(rnrs)`, Chez's exact `0` for `(chezscheme)`'s `angle`.
+- Row `si/ports-q3` (ports-q3.chez, a80665d's questions run on Chez at the pin): `parameterize` takes its bindings in order on
+  entry and on exit, a made parameter's at its turn, and a swap that raises leaves those before it in place, undoing nothing
+  (`((p 3) (current-output-port 5))` leaves `p` 3, the other order 1; `((current-output-port o4) (current-output-port o5))`
+  writes to `o5`). A utf-8 sequence cut short, at the end or by a byte that cannot follow, is one replacement (its maximal
+  subpart: `E2 82 42` is U+FFFD then `B`, `E2 82 E2 82` two). A decoding error names the read that first decoded the port (Chez
+  decodes its buffer at once: a first `read-char`, `peek-char` or `lookahead-char` names itself, `get-char` then `read-char`
+  names `get-char`). `unget-char` of a character after an ungot end of file drops it and steps back (`"ab"` at its end: `#\b`,
+  then the end); after an end reached past ignored bytes, `unget-char` is `cannot unget`.
+- Row `si/ports-q4` (ports-q4.chez, a80665d's PQ1 to PQ6 run on Chez at the pin, the golden Chez's run whole), correcting the
+  bullet above where they differ. `parameterize` swaps as Chez's does, on entry and on exit alike: every binding's value read
+  first, then every binding set in its order, then the values read kept for the next swap (`((current-output-port o4)
+  (current-output-port o5))` leaves the console; an exit whose second swap raises has restored the first). A parameter
+  `make-parameter` made has its converter run at its turn, after the swaps before it (`((current-output-port o2) (g 'bad))`
+  leaves `o2`), its binding put on at its turn on entry and taken off at its turn on exit. Under error mode `raise` a decoding
+  error is Chez's buffer's: the read that fills the buffer raises it, naming itself (`read` names `read-char`), the
+  characters decoded before it are dropped, and its bad bytes are consumed, so the next read goes on after them (`41 E2 82 42`:
+  the first `get-char` raises; `FF 41`: a raising `peek-char`, then `#\A`). si's buffer is 1024 characters committed from the
+  read that began it, scanned as far for an error; Chez's own size is unknown here (the probe shows only that it is under
+  20000; built as recommended, not ruled by the user). An end of file read or peeked on a decoded port leaves nothing to step
+  back over (`unget-char` then: `cannot unget`). A bad utf-8 sequence is Chez's: a lead byte `C2` to `F4` and the continuation
+  bytes that follow it up to its length, one replacement whether cut short or whole and refused (`E0 80`, `ED A0 80`, `F4 90 80
+  80` one; `C0 80` and `F5 80` two).

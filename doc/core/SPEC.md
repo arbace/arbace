@@ -1431,7 +1431,7 @@ forms with their tags, no Go built, musl prebuilt by the route (so a program cos
 Forms that are the same without every function made by the compiler are the verdict `fallback`, a failure.
 A refusal, if one comes, is cf2g's kind (`aot-*`; `aot-raise`: a node the raising does not take), and the judge's as cf2g's are.
 
-**The sample** (`bin/core-kernel flat-aot-sample`, 417 s with musl's forms read, on a busy host, 2.0 GB): twelve programs of
+**The sample** (`bin/core-kernel flat-aot-sample`, 417 s with musl's forms read, on a busy host, 2.0 GB; a thirteenth since, loop-call-count): twelve programs of
 `test/core/kernel/flat-aot-sample.list` (setjmp and longjmp; structures through `va_arg`; long double; `_Complex`; a structure returned; a
 signal; threads; atomics; a function pointer; variable length arrays; bit-fields; a switch), each cf2g's forms byte for byte, built and
 run by the route: 12 pass by `check --aot`'s own judge. `test/rust/ci/threads.c` (thread-locals) through `bin/ci aot`: 921,436 bytes of Go,
@@ -1453,6 +1453,28 @@ The files differ by the names of the libraries' packages (`flat_musl_KEY`), the 
 
 **The cost of the route on stage 0**: compiling the 159 programs' own code 107 s against cf2g's 36 (thread-seconds), since stage 0 runs
 cf2g compiled and the kernel evaluated; of a program's whole cost (reading, checking, linking, printing) it is the smaller part.
+
+**The loops' count (c-flat-watch-1223, 2026-12-23).** cf2g's loops count against ci's preemption budget since crt-signals-1223
+(`ci.BackEdge`; doc/c/SPEC.md, crt's signals), and this route did not: a compiled spin on a flag that a handler or another thread
+sets never ended by it. `flatc`'s loops count by the same rule now, said of the operations: `compile-functions` is told by
+`:watch` (cf2g's own `watch?` of the program's names), a loop is spared where every turn surely passes a call through `ci.Enter`. First, on
+main's compiler: six of the seven signal and thread spins of ci-run differ from cf2g's forms and time out built by the route (alarm-default,
+alarm-spin-exit, itimer-real, loop-call-count, syscall-timer-spin, thread-spin; alarm-round has no such loop); after, the seven have the
+same forms and pass. A mutant that takes a call in one branch for a sure one is caught by loop-call-count alone. `flat-compile-sample` holds a row
+with the count and the control without it.
+
+One difference is meant, a fault of cf2g: it takes a call anywhere in a GNU statement expression for one every turn makes, so `for (n = 0; ({ if
+(verbose) tick(); !flag; }); n++) ;` is spared the count, and the spin never ends compiled by cf2g (timeout; gcc's ends). This route reads the
+statement as it reads a loop's body, and its program ends; so too where a `goto` in the expression goes round the call. cf2g is left as it is, being retired (a change there moves the key of every
+prebuilt library); the row (ci-run's loop-call-stmt.c) comes with the retirement, and the comparison below counts such a program apart, named. A second one: a loop's condition stands in the Go twice, before the loop and at its
+end, so one that defines a label (that `goto`'s) defined it twice, which Go refuses; cf2g still does, and `flatc` enters such a loop at
+its condition, written once.
+
+**What takes the old route's place in its other users, at the retirement.** `arbace.kernel.flatdiff` (`translate!`, flat-diff's Go road)
+puts `flataot/checked-translate` and `flataot/program-pre` in cf2g's place: it will call `cf2g/translate` with `aotlib/program-pre` as they
+stand, since cf2g's `translate` is then the core's route, and its plants stay rebindings of `flat`'s and `flatc`'s vars. The count of functions
+goes with the second compiler it told apart. `arbace.kernel.flatstore` binds `flatc/*through*` around `compile-unit`: the hook moves
+into `compile-functions`, which `compile-unit` then reaches by `cf2g/translate`, and is given the command and its number as now.
 
 Decisions (each recommendation taken in the build, confirmed as built by the user, 2026-12-22):
 
@@ -7805,7 +7827,9 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    builder's reads-late? (build.ae, c-complex-1222) as c2r's `reads-late?`: the left operand, a variable's own read
    (place.ref's place: `:decl`, its read `:decl-e`) of the operation's own type under +, *, == or != of two complex operands
    whose parts are the operation's part type, or a floating variable of the part type added to a complex, is bound after
-   the right one (cplx-bin's both paths, cplx-cmp). Fixture c2r-complex-order.c; control `cx-late` (left to right always).
+   the right one (cplx-bin's both paths, cplx-cmp). Fixture c2r-complex-order.c. **Gone since c-silent-2-1223**: cstruct's
+   `:c.late` (c-order-core-1222) binds the right operand before the operator, so the copy moved the text and no output (rustc 1.99.1 over 47
+   shapes of operands, with it and without); the fixture's control is `late-mark@complex`, that mark dropped.
    (d) *Annex G's thresholds pinned* (F4): c2r-complex-annexg.c holds the review's rv481-cx.c (G.5.2.2's boxed zero's sign
    beside a NaN divisor part, now equal with (a)), a ratio in (2^-16382, 2^-63) (`rmin80`) and a dividend part below the
    least normal beside a divisor not below 2^-63 (`small-0`, `small-ab`, `small-ba`: the second scaling); controls `cx-neg`, `cx-rmin80`, `cx-small`, `cx-fold-ld`.
@@ -7837,8 +7861,7 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    on the way, and the zero's sign follows that NaN's, which Rust leaves open; C leaves it open too (Annex G gives the
    zero, not its sign there), so no cure, and no fixture prints it.
    (d) *The order rule's rows*: c2r-complex-order.c gains `!=`, `-` and `/`, a member, a complex of another part type on
-   the right, a real of another type and an integer real; controls `cx-late-ne`, `cx-late-subdiv`, `cx-late-any`,
-   `cx-late-parts`, `cx-late-real`. The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
+   the right, a real of another type and an integer real; its controls `cx-late-..` went with the rule ((c) above). The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
    operand is converted to the complex type before cplx-bin (num.conv keeps `:real-op` for floating parts alone), so the
    rule's integer test never decides.
 9. **The last commit** (main's re-check of 4b3b59094, its finding 1, HIGH, and main's own faults beside it; gcc 15.2 at -O0
@@ -30497,8 +30520,8 @@ lld-check, repr-cpp's roundtrip-corpus, repr-mlir's attrs and diag check, repr-h
 and repr-ocaml's --only-list for a corpus not in the run; an empty value of each, and of repr-llvm check --only, is refused.
 Not looked at: repr-haskell lib-check --only, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check --list.
 
-Open: amd64's meaning (arbace.kernel.asm.amd64-judge, its
-lines 482 and 817) goes with main's own cure of that file, mach-read-1223 (653c344093).
+amd64's meaning (arbace.kernel.asm.amd64-judge) has the
+same rule since mach-read-1223: a record that is named and not judged fails by its name.
 
 Every row of N that plants a fault fails at 6475429402 (before this branch) and passes at the branch's tip; the rows that pass
 at both are its positive controls (a run of names it has reaches its judge; a fault fails the verdict). The rows added after
@@ -30557,6 +30580,19 @@ only literals (which hold no metadata) and the forms of headers have none. So th
   the command's length. The raising gives each operation its node's (`arbace.kernel.c/*from*`).
 - By way of the structured dialect the lowering rebuilds C's forms from the operations (§11) and keeps which operation gave which form
   (`arbace.kernel.cstruct/*form-ids*`): the same table then holds the structured operation's id beside the line.
+- **One count, by construction** (prov-origins-1223). A line's table counts the lists the line reads back with. The link may take a
+  list out of a fragment's text after its table was made: ci-call-types-1223's `(cv ?yN X)`, which becomes X alone where the two
+  widths agree (`conv-widths`). It reports each list it takes out, by its line and its index in pre-order (`list-places`), and the
+  link takes the same lists out of that line's table (`origins-without`: each run one shorter, an emptied run gone, two runs of one
+  origin joined). So any text edit the link makes to a fragment must report its lists the same way. Before this, the table was one
+  list longer than its command on every line holding a call to another unit (libc's too) of equal widths, and `attach-origins`
+  refused it: `prov build`
+  of any program calling `puts` failed (found by passes-diff-2's kept set, 2026-12-23).
+- **Its judge: `bin/core-kernel prov origins`** (any host; musl's forms, gate step `core-prov-origins`). Every line with a table of
+  test/core/kernel/prov-libc.c (with prov-libc2.c: calls to libc whose conversion is taken out, and one to another unit whose
+  conversion is kept), prov-sample.c, c-sample.c, pass-sample.c and ops.c has its two counts equal: origins-of's, and the lists of the
+  command read back. The control `origins-whole` (`arbace.c.build/*origins-whole*`, the link's tables kept whole) must make
+  prov-libc's differ, each such line longer than its command. Then `prov build` of the puts program and of prov-libc, kept rows.
 
 ```
 (from 2 KEY [["FILE" SHA] ...])                 ; SHA the source's, so that its text is shown only while it is that text
@@ -30755,7 +30791,8 @@ it is asked as it stood before; what it wrote is kept and made again on the prog
 
 ### 39.4 flatc, and a declaration's text (arbace.kernel.flatstore, arbace.kernel.goprint)
 
-Of other units flatc reads two facts, whether a static is thread-local and whether a function has code; they are in the key. It also
+Of other units flatc reads two facts, whether a static is thread-local and whether a function has code; they are in the key, and so
+is the program's one, whether its loops count against the preemption budget (`flatc/*watch*`, by the functions' names: §12.10). It also
 writes the functions', the statics' and the wide constants' indices without looking into them. So a command is compiled with a mark for each
 index and its Go text kept with the marks, filled in at the link: a string more in one function moves no other's entry.
 
@@ -32220,7 +32257,7 @@ want of a program not built); each run plants one such control in its own table 
 - **Signals** (§44.10, crs23-signals-1223): `mach-riscv64-sigread`, whose handler of a kill reads a register and the pc through its ucontext, and
   `mach-riscv64-sigwrite`, whose handler changes two registers there, the result of `kill` one of them; each with an amd64 and an arm64 twin, which the
   processor runs where the judge runs on one (arm64's gives 0 for both, as rv64i does).
-  Besides, on each instruction set, `sigdefer`, `sigmask`, `sigreplace`, `sigtwo`, `sigheld` and `siglater`, riscv64's written for its struct (the mask at 16, no restorer), and
+  Besides, on each instruction set, `sigdefer`, `sigmask`, `sigreplace`, `sigtwo`, `sigsetup` (c-silent-2-1223), `sigheld` and `siglater`, riscv64's written for its struct (the mask at 16, no restorer), and
   `sigfcsr`, which traps by name (rv64i gives 0 for all seven); and `mach-riscv64-noasm`, a program the assembler refuses, one named failure.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
@@ -32366,7 +32403,7 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **Named limits**: the flags are no cells of the state, and a
   handler's change of them traps by its name (above), never read back; arm64's FPCR is its rounding mode where a program holds it (§47.13), else 0; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`, `si_pid` and what a sender gave); `sigaltstack` by a number not
   known where it is called traps, any other is the machine's own (§44.14); several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
-  where Linux stacks them; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
+  where Linux stacks them (the action is each one's own at the set-up, `SA_RESETHAND`'s SIG_DFL there too: c-silent-2-1223, row `sigsetup`; its control `:signal-action-late` ends with 4, the other handler run); a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
 - **Precision notes**: a way out of a handler to a named label is no such jump: the program is read as one that jumps through a register, so its
   named labels are entries, and a handler that puts back the stack pointer and the mask itself (rt_sigprocmask) and branches to one runs on as
@@ -32534,7 +32571,8 @@ on aarch64 and riscv64 `libc.page_size` (PAGE_SIZE there) 0, so pthread_create's
   argc, the two ends, the vector's 272 bytes and the 16: up to 2,009 arguments (before it 2,045; neither is checked).
 - **The entries**, in Linux's order (fs/binfmt_elf.c, create_elf_tables, for a static executable without a vDSO):
   AT_HWCAP, AT_PAGESZ 4096, AT_CLKTCK 100, AT_PHDR, AT_PHENT 56, AT_PHNUM, AT_BASE 0, AT_FLAGS 0, AT_ENTRY e_entry, AT_UID, AT_EUID,
-  AT_GID, AT_EGID (0, crt's getuid and the others), AT_SECURE 0, AT_RANDOM, AT_EXECFN (argv[0]'s string), AT_NULL. Left out:
+  AT_GID, AT_EGID (what crt's getuid, geteuid, getgid and getegid answer, asked at the start: the runner's own, c-silent-2-1223; 0 before), AT_SECURE (1 when
+  an effective one differs, else 0), AT_RANDOM, AT_EXECFN (argv[0]'s string), AT_NULL. Left out:
   AT_SYSINFO_EHDR (no vDSO; musl calls the system), AT_MINSIGSTKSZ (musl falls back to its constant), AT_HWCAP2 to AT_HWCAP4, AT_PLATFORM,
   AT_BASE_PLATFORM, AT_RSEQ_*. Linux's own order for this subset is checked by this processor (below).
 - **AT_HWCAP** holds the bits whose instructions the meaning table has meanings for, Linux's numbering: arm64 FP, ASIMD and ATOMICS
@@ -34918,6 +34956,12 @@ of two derived classes, two references to pointers that differ in qualifiers (bo
 *const *const &` beside `int *const *const &`), refused as ambiguous; a pointer to a const array taken by `void *`; and a pointer to volatile
 taken by `int *`, then refused. One rule for both is a later branch's, with the checker's records renewed.
 
+**A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
+`decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second
+operand not substituted when the first decides ([temp.constr.op]/3-4). One asymmetry stays: in the code generator a disjunction's first
+operand whose substitution fails is false and the second decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++
+has it; the checker still takes that failure for the whole constraint's, not satisfied, its explanation kept, until a branch renews its records.
+
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
@@ -35573,6 +35617,7 @@ The families, each seed's test function's statements, every value it computes pu
 - **deep**: trees of depth 6 of every class whose leaves are the parameters, then a call whose 12 arguments are such trees: the register
   allocator's spills and the calls' argument areas under pressure.
 - **addr**: ptr-diff at every size (0, odd sizes, distances no size divides, negative ones) and alloca's blocks written and read.
+- **regs**: loops whose slots the native emitter's registers hold over a call, a step and a back edge (§54.8).
 
 The roads: **ci** (`flatrun --nodes`, the reference), **eval** (the evaluator, `flatrun X.core`), **go** (flatc's Go: one executable a
 family), **native-off**, **native-block**, **native-loop** (the native emitter for this host's instruction set, the register allocator
@@ -35652,9 +35697,9 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
 | `go+wide-xor` | flatc's wide add made an xor (its `*bodies*`) | wide 7 of 10; mem, call, deep too |
 | `native-off+wide-nocarry` | the native emitter's wide add drops its carry (`*wcarry*`) | wide 5 of 10, only once widths past 128 bits were drawn |
 | `native-off+bits-unsigned` | a signed bit-field loaded unsigned (`*bits-sign*`) | mem, 3 seeds of 20 |
-| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | **nothing** since timeouts do not count: ctl's loops, 4 of 10, timed out (a counter never stored) |
+| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | regs, its even seeds (§54.8); before them **nothing** since timeouts do not count: ctl's loops, 4 of 10, timed out (a counter never stored) |
 | `native-loop+regs-share` | two slots in one register (emit `--regs-share`) | ctl, 10 of 10 (outputs); no other family of seeds 0..9 |
-| `native-loop+regs-no-reload` | the allocator never loads a register again after a call or a step | **nothing**: a finding (§54.6) |
+| `native-loop+regs-no-reload` | the allocator never loads a register again after a call or a step | regs, its odd seeds (§54.8); before them nothing by an output (§54.6) |
 
 ### 54.6 Findings
 
@@ -35667,10 +35712,9 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
 - **The set lacked shapes, found by its plants** (the plant not caught until the shape was added): a wide add or sub past 128 bits (none
   drew one: s192, s200, u256 added) for `wide-nocarry`; a call or a step inside a register-held loop (added: `in-loop`) for
   `regs-no-store` (as timeouts: a counter never stored; since the review of 12-23 a timeout is no catch, so it stands uncaught).
-  **Still not caught: `regs-no-reload`** (no load of the registers after a step,
-  native.ae's `reload-regs!`), on none of the families' programs, the in-loop steps among them. Its fault shows only when a step
-  changes, in the frame, a slot a register holds and a later use reads that register; why no drawn program does is not established
-  here: an open finding, by hand.
+  `regs-no-reload` (no load of the registers after a step, native.ae's `reload-regs!`) was caught by no output, on none of the
+  families' programs, the in-loop steps among them: established by hand in §54.8 (judges-named-3-1223), where the regs family now
+  catches both.
 - **What the dialect has not**: no vector operations (no kind of c.ae's table is one), no block
   arguments (its loops carry their values in slots), so neither is drawn. The VLA's three operations are not drawn: their slots are a
   frame's bookkeeping, which a random program would have to keep as C does.
@@ -35701,6 +35745,52 @@ What the `native` lines don't see: they pin the emitter's static table (`.img.ts
 run time, and a call that leaves native code, is not counted there. Probe: c-diff-kept's unit emitted with `--no-poll` has the same
 table (379 native, 0 step, 0 refused), while 29 of its functions are refused at load and run whole on the evaluator, with equal output.
 The count at run time is native-floor's (§58), and these roads take it when that lands.
+
+### 54.8 The regs family (judges-named-3-1223)
+
+Two plants of §54.5 were caught by nothing: `regs-no-store` only by a timeout, `regs-no-reload` by no output. The family `regs`
+(arbace.kernel.flatdiff's `regs-family`) has one shape a seed's parity, each a loop whose slots registers hold with an evaluator's
+step in it (r16 of a value below 1024, which keeps it), and the kept list runs each plant on the seed of its shape: regs-0 and
+regs-1, by every road: regs-no-store caught by an output, regs-no-reload by the check's refusal (below; both pinned: `caught`).
+
+- **Even, `regs-no-store`**: a loop with a call of a function (`mixer`) whose own loop takes every register the allocator gives; a
+  value over the call, stored and read back, a value through both arms of a branch, each arm with its step, the accumulator over
+  the back edge. Without the stores before a step the loads after it take the frame's words, as the call last stored them: the
+  slots go back to the turn's start, and the loop still ends, since the call stores them again each turn (ctl's loops have no call
+  there, so their count went back to the loop's start each turn: the timeouts).
+- **Odd, `regs-no-reload`**: what the probes found. After a step the image's check (flatrun --native-check, which the loader runs)
+  refuses a function that reads one of the allocator's registers (arm64's x3, x4, x15; amd64's r15, rdi) before loading it again:
+  such a function runs on the evaluator, with ci's output, so the plant was caught by the check and seen by no output. The leaf
+  register (arm64's x27, amd64's r12: one more where a loop has no call) is the one the check passes here: every entry from Go sets
+  it to the arena's top (the prologue), and the first read after the step is the count's own `k + 1`, which the check takes for an
+  address on the arena (below). A loop with neither a call nor a branch, its count the
+  heaviest slot (so in the leaf register) and read after the step, the accumulator written before it is read: without the loads
+  the count is the arena's address and the loop ends. A branch in the loop, a call, or a static's access takes the leaf register
+  away (each probed: the fault no longer shows). The output puts whether each slot is that of the same loop without the step
+  (the reference), never the slot itself, an address being no run's output; six runs of the planted image gave one digest.
+
+The check's blind spot, on both instruction sets: `lostLeaf` (BACKEND-PILOT.md §32.9) knows that the leaf register holds the
+arena's top after a step, and refuses a read of it as a value there. A read as an address's base it lets pass, since the arena's
+records are written through it, and the emitter adds a constant to a slot's register by the same instruction: `leaq 1(%r12), %r12`
+(`LEA64r R12 R12 1 - 1 -`), `add x27, x27, #1`. Built in now (corecheck's `regsA64` and `regsX86`): an `add` of the leaf register
+into itself (arm64, by any operand) and a `lea` whose result and base are both the leaf register (amd64) count as a read of a value.
+The check refuses regs-1's planted image at that instruction on both instruction sets (arm64: `register: x27 is read by word 74`;
+amd64: `r12 is read by instruction 60`, the image decoded on the VM) and regs-0's with `regs-no-reload`, and passes the four images of
+regs-0 and regs-1 without a plant. With the check in the loader the function runs on the evaluator, so no output can show
+`regs-no-reload`: an image whose read after a step the check passes is the only way such a plant shows by an output, so a check that
+is right leaves it none. flat-diff therefore takes a native plant's function the loader's check refused (flatrun's
+`--native-report`, `refused-load`) for a catch (`fd_plant_ok`; a fault `refused by the loader's check`), pinned as `caught
+native-loop+regs-no-reload regs-1 refused-load regs_1 register`, the refusal's first word with the function: a catch is a
+refusal for `register:` alone, never the loader's other refusals (`decode:`, `poll:`, `exit N:`, `map:`, or no check linked), and a
+timeout is still none. The blind spot is narrowed, not closed: the same sum into another register (`add x9, x27, #1`, `lea rax,
+[r12+1]`) still passes as an address on the arena.
+
+On the amd64 host (2026-12-23, main 168baa38eb merged, before the check's cure above): every shared pin was made as pinned, the
+images' counts and the two catching digests too, and both plants were caught by an output, six runs of each planted image one digest:
+regs-0 differed in the accumulator, the value of both arms and the value over the call, regs-1 in both of its comparisons with the
+reference. regs-1's planted image then passed the check (4 functions of 4); with the cure it is refused (above), and regs-0's with
+`regs-no-reload` was refused for rdi already. The native-floor rows are recorded.
+`regs-no-store` on regs-1 still ends in a timeout, which is why the list runs it on regs-0 alone.
 
 ## 55. Exception tables that no nesting holds (class-kept-1223)
 
@@ -36040,9 +36130,14 @@ recommended (exact lines for kept units, the families' kinds for random ones), n
 | check, road | the floor |
 |---|---|
 | c-diff-kept native-loop | 379 native, 4 entered; 14 steps (core.call 9, core.call-indirect 3, core.return(ret) 2) |
-| cpp-diff-kept native | 459 native, 6 entered; 106 steps (core.call 97, core.call-indirect 5, core.return(ret) 4) |
+| cpp-diff-kept native | 509 native, 8 entered; 146 steps (core.call 133, core.call-indirect 7, core.return(ret) 6) |
 | mlir-flat diff-int-169 (emit-sample) | 2210 native, 4 entered; 13 steps (core.call 8, core.call-indirect 3, core.return(ret) 2) |
-| mlir-flat complex/add-f32 (emit-sample) | 528 native, 78 entered; 946 steps (core.call 422, core.call-indirect 3, core.return(ret) 75, flat.load 224, flat.store 149, num.float 73) |
+| mlir-flat complex/add-f32 (emit-sample) | 528 native, 5 entered; 873 steps (core.call 349, core.call-indirect 3, core.return(ret) 2, flat.load 224, flat.store 149, num.conv 73, num.float 73) |
+
+The two lines' renewals at native-calls-1223 (arm64, 2026-12-23): cpp-diff-kept's because test/cpp/codegen/core-kept.cpp grew from
+152 to 219 lines, only calls and returns risen; complex/add-f32's because `printF32`'s 73 calls of `neg_nan32` are native since
+§60 (entered, core.call and core.return(ret) 73 fewer each) while each NaN it prints is a num.conv step since op-fcv (crt's
+FConv32 an evaluator step for a NaN). The text below is abfc's reading, before both.
 
 Every function is native. What the steps are, read from the census (`flatrun --native-census`) and the units:
 
@@ -36060,8 +36155,8 @@ Every function is native. What the steps are, read from the census (`flatrun --n
 - complex/add-f32's `main`, the list's main of more than 4095 float slots: flat.load 224, flat.store 149 and num.float 73, its far
   float slots' accesses left to the evaluator (the review's F2), kinds of the template set as steps by design.
 
-The controls: emptied, c-diff-kept 359,411 steps, cpp-diff-kept 85,179, diff-int-169 41,746; without bin, 30,019 (num.int
-30,005), 1,881 (num.int 1,775) and 2,885 (num.int 2,872). amd64's lines are main's to record.
+The controls: emptied, c-diff-kept 359,411 steps, cpp-diff-kept 85,179 (141,236 at the 219 lines), diff-int-169 41,746; without bin,
+30,019 (num.int 30,005), 1,881 (num.int 1,775; 2,904 and 2,758 at the 219 lines) and 2,885 (num.int 2,872). amd64's lines are main's to record.
 
 ### 58.3 Wasm's fixtures and random scripts (arm64)
 
@@ -36268,3 +36363,176 @@ reference on stdout, stderr, the status and the files. The rows: `test/core/kern
   the composed path (llvmi's lowering to C, C's read and check, C's fragment) in 3.1 to 3.8 s; the linked programs (musl's parts
   in both) raise to 135,965 operations direct and 139,062 composed (16.3 and 16.6 million characters), the direct module's own
   fragment 2,402 operations.
+
+## 60. Calls between native functions that are still steps (native-calls-1223)
+
+abfc's floor (§58) found that calls stay steps even where both functions are native. In c-diff-kept native-loop, all 14 steps
+that remain are calls; in cpp-diff-kept native, 106. In mlir-flat's add-f32, printF32 calls neg_nan32 directly, yet neg_nan32 is
+entered from Go 73 times. wasm-flat-deep has 726,300 steps. This section names what each step is, cures two causes, and gives
+the cost of the rest. It is built as recommended, not ruled by the user.
+
+### 60.1 What this branch changes, and what it leaves to ab604b3cf10ab2362
+
+This branch changes the calls part of the native code:
+- `call-plan` (arbace/kernel/native.ae): only the control --plan-swap;
+- `scalar-arg!` in both ISAs, and arm64's `f32-move!`;
+- the loader's `arenaWords` (go/arbace/coreflat/native.ae).
+
+It changes no line of `run`; native-yield-1223 merges first. The accesses outside the native windows belong to
+ab604b3cf10ab2362's branch after op-fcv: the load and store templates, `host-range!`, and the windows' `set` and `cover`. Lua's
+bench has 1.7 million such steps.
+
+### 60.2 Gap 1: a direct call taken as a step
+
+(a) **A NaN argument to a float parameter in memory.** This is ci's storeArg, for a parameter whose address the callee takes.
+`scalar-arg!` used to send an image's NaN to the slow path, so the whole call was the evaluator's step. In add-f32 that made 73
+steps of printF32 and 73 entries of neg_nan32. Cured (ba32b6cac6): the double is narrowed by crt's F64ToF32 bits, as an
+executable always did (`f32-move!`, `f32-conv!`). A signaling NaN stays signaling when its payload's top 23 bits are not all
+zero; else it is crt's quiet 0x400000 (measured by the review on arm64, natively as on the evaluator: 0x7ff0000000000001 gives
+0x7fc00000, 0xfff0000010000000 gives 0xffc00000, 0x7ff4000020000000 gives 0x7fa00001).
+- Row native-calls: its 21 calls of fbits.
+- Control --smem-fcvt: line fbits.
+- The template judge's case "call of a scalar in memory f32" may no longer ask for the step.
+
+(b) **The arena.** It held 1<<20 words, about 19,000 frames of 55 words. Past that, every call and its return was a step.
+wasm-flat-deep's 357,602 call-indirect and 357,505 return steps were this and not gap 2: it is a recursion past the arena.
+Cured (8f84dfd4c5) with 1<<24 words, enough for MaxDepth's frames of up to 64 words.
+- wasm-flat-deep: 726,300 steps become 88.
+- wasm-flat-more: 1,272 become 335.
+- Row native-deep: 679,930 steps become 6.
+
+What it costs in resident memory (arm64, 18:32 UTC, two runs each, peak RSS by `/usr/bin/time -f %M`):
+
+| run | arena 1<<20 | arena 1<<24 |
+| --- | --- | --- |
+| native-deep | 906 and 930 MB, 0.30 s | 79 and 81 MB, 0.01 s |
+| wasm-flat-deep | 204 and 232 MB | 138 MB |
+| wasm-flat-more | 147 and 143 MB | 147 and 172 MB |
+
+The 1<<20 runs used a flatrun built from the same printed Go with arenaWords 1<<20 alone. The evaluator's frames, which past the
+old arena carried every further call, cost far more than native frames.
+
+The arena itself (the review's NC1, cured in this branch). As a slice of Go's heap, as first built, it counted as live heap: the
+collector's goal doubled past it, and a run whose steps make garbage kept up to the arena's size of it resident, though the
+arena's own pages were never written. native-churn (one native call, then 400,000 calls through a pointer of another type, each
+the evaluator's step), arm64, 20:04 UTC: 141,100, 143,164 and 141,112 KB natively, against 31,936 and 44,532 KB on the evaluator;
+the review measured 36,588 to 49,220 KB with the arena of 1<<20 words. Now the arena is an anonymous mapping outside Go's heap
+(`mapArena`, MAP_NORESERVE, a guard page of no access below and above it), which the collector neither counts nor scans (its
+words hold no Go pointer). The guard pages are a second bound only: each native call asks for its frame's room below the
+arena's end before it writes it, and an activation starts at least 4096 words below it. native-churn at 20:11 UTC: 26,104, 40,660 and 34,536 KB natively; native-deep 80,152 and 80,472 KB, as
+before. A program that never recurses deeply now pays nothing for it in resident memory, only 128 MiB more of address space; when
+the kernel refuses the mapping, the arena is the old 8 MiB of Go's heap (`arenaSmall`). It is the main thread's alone, mapped
+once and never unmapped: no native call runs once a second thread exists. The row: native-churn's peak resident under 80 MB.
+The most the arena can take is its whole 128 MiB, when MaxDepth's frames all have 64 words.
+
+(c) **What remains: the kinds a native call does not take.** For each, what adding it would cost:
+
+| Kind | Where | Cost |
+| --- | --- | --- |
+| an f16 parameter in memory | `scalar-param` (no width 2 float) | small: crt's F64ToF16 by its bits, about 25 instructions an ISA, the template judge's case |
+| a wide parameter over the area's registers, a wide variadic argument of no known type | `callee-frame`, `call-plan` | medium: a limb count per call, the arena's frame grows |
+| an aggregate over max-inline (1024 bytes) | `call-plan` | small: rt.memmove instead of the inline copy; the row native-big's bounds rise (CR12-P42 (d) ruled the limit) |
+| a callee that reads its own va pack, `__builtin_va_arg_pack` | `callee-frame`, an executable's only (§29.4) | large: the caller's own record word in an image |
+| a setjmp prompt or capture in the callee | `callee-frame` (a natively called frame has no prompt) | large: SjRun's frame per native frame |
+| cf.indirect-br, a frame over 32,760 bytes | `callee-frame` | small each; none in the corpora's floors |
+| a used result of another class than the callee's | `fit` | none: C's undefined behaviour, the evaluator's answer |
+| the callee's first entry from Go (fntab 0 until checked) | `direct-call!`, lookAhead | one step per callee per run, and none for a direct callee whose caller entered from Go |
+| ci's natives (write, exit, the syscalls) | no code | none: Go's own |
+
+### 60.3 Gap 2: a call through a pointer whose target is native
+
+The cause is neither the type's spelling nor the candidates' list. It is the first entry. In every unit measured, each indirect
+target is entered from Go exactly once, as one call-indirect step and one return step, and every later call is native:
+- native-fptr's ten targets;
+- c-diff-kept's main, stage2 and `__stdout_write`;
+- cpp-diff-kept's `va2::run` and `mp1::run`;
+- wasm-flat-deep's 36 and wasm-flat-more's 50.
+
+`lookAhead` checks a function's direct callees at its first entry and never its indirect candidates, because Go does not know
+them.
+
+The safe form is already the code. An indirect call compares the target's address with each candidate of the image's own
+table, `*fnrefs*`, at 0x400000 + 16 × fid, and so compares its type. A target matched by no candidate is the step, as before.
+Examples: native-calls' other, a double function called as a long one; main given by `unit.entry`, not by a `core.fn-ref`.
+
+Not built, as main recommended on 12-23 (not ruled by the user): two steps per distinct target, once a run, are not worth a
+wider look-ahead. Its cost would be one more line per function in the image: its indirect sites' candidates (`icands FID ...`).
+That means:
+- the emitter;
+- the text and binary images' readers (`native_bin.ae`, the seal's format);
+- `lookAhead` taking them in `run`'s armed entry;
+- the floor's lines renewed.
+
+The gain is two steps per distinct target per run: 5 in c-diff-kept, 9 in cpp-diff-kept, about 100 in wasm-flat-more.
+
+### 60.4 The controls
+
+- **A plan with a wrong register** (emit --plan-swap, 1b66515dfa): the first two integer parameters each get the other's
+  argument. Every shape and class check still passes, so only the run can tell: native-calls' `say` faults where the evaluator
+  does not.
+- **A pointer to a function of another type**: native-calls' `other` ends as the evaluator ends it, with its call a step.
+
+### 60.5 --regs-no-store, caught by a timeout alone in the random families
+
+A call's step spills every register itself (`spill-all!`), so --regs-no-store shows only at a step that is not a call, such as
+a NaN's or a window's. There the loop's counter is reloaded stale as well, so a loop with such a step in every turn never ends.
+regs-sample's letters s and b already show the mutant in their output (bin/lib/core/regs). The random families' kept plants step
+in every turn, and so they end by the timeout.
+
+### 60.6 The rows on amd64
+
+bin/core-kernel native-sample on an amd64 host runs:
+- the probe rows native-calls (status 36, core.call at most 4, core.call-indirect at most 3) and native-deep (status 7, core.call
+  at most 3, core.call-indirect at most 1);
+- the controls smem-fcvt and plan-swap on native-calls;
+- --decode-only --isa amd64, which checks both images here.
+
+## 61. Real C programs over the core's roads (c-real-1223)
+
+The corpora are small tests and the random programs smaller. A real program asks what neither does: a hundred files' worth of
+declarations at once, tables of functions, unions seen through casts, setjmp, its own allocator, a build of several files.
+
+- **The programs**: Lua 5.4.4's interpreter (33 files) and zlib 1.2.11 (its example, its minigzip, and a program of ours that drives
+  every level and strategy and damaged streams), from the Go module cache by pin. Each does a day's work for a user, by a script.
+- **The judge**: exit status, standard output, standard error and the files left, against gcc 15.2.0's static build, whose -O0 and
+  -O2 agree (`test/core/real/expect.tsv`).
+- **By hand** (`bin/core-kernel c-real [lua|zlib] [--roads R,...]`, bin/lib/core/c-real): no step of a gate, since the reading alone
+  is minutes.
+
+What each road gave on 2026-12-23. Single runs on a loaded host, the tools' front end evaluated by stage 0 and not compiled: sizes,
+no benchmark. Translation in seconds of the clock, runs in seconds of the processor; Lua's run is bench.lua at 5, zlib's work.c.
+
+| road | Lua: translate | run | zlib: translate | run | verdict |
+|---|---|---|---|---|---|
+| gcc -O0, -O2 | | 0.17, 0.08 | | 0.83, 0.29 | |
+| ci's node program | 282 to 409 | 29 | 134 | 59 | equal |
+| cf2g's Go, from the nodes | 89 | 2.3 | 40 | 7.7 | equal |
+| flatc's Go | 157 | 2.0 | not run | | equal |
+| the amd64 executable | 661 | 0.37 | 208 | 1.95 | equal |
+| the evaluator, one unit | 457 | 53 | 109 | 97 | equal |
+| the emitter's image in process, from the unit | 280 | 13.9 | 48 | 6.4 | equal |
+| cgo's Go | 928 to 1,216 | 1.25 | 250 | 5.3 | equal, once cured |
+| c2r's Rust, rustc -O0 and -O2 | refused | | 340 | 2.2, 0.28 | equal; Lua refused `c2r-setjmp` |
+
+QuickJS 2025-09-13 and SQLite 3.50.4's shell are read into nodes with no refusal, 478 s and 3.6 GB, 909 s and 5.2 GB; they were not run on any road, and are not kept.
+
+Peak memory 2 to 4 GB, cgo's raise of Lua 4.9. cgo leaves 5 of Lua's 1,094 functions to the machine form, each by name.
+
+What the programs found, each a class cured with its fixture:
+
+- **A value has its operation's type** (cgo): an operand's value passed on kept the operand's C type. The address of a first member
+  stands at its object's address and kept the object's pointer type, so the next arrow looked in the wrong structure: Go that does
+  not type-check in Lua, a wrong member in silence in the reduction. Now `op-value` gives every value but a place its operation's
+  type (cgo-arrow-type.c, c-first-member.c, c-value-type.c; fault `operand-type`).
+- **A string literal is a pointer wherever one stands** (c2r): `*LUA_PATH_SEP` and `"path" + 2` were refused by name, an indexed one
+  was not (c2r-str-deref.c). So was an arrow through a statement expression that ends in a variable (c-value-type.c).
+- **A NaN keeps its payload** (asked beside the slice): c2r refused `__builtin_nans` and a payload, cgo's plain functions dropped the
+  payload in silence (c-nan-payload.c).
+- **After the review** (c-nan-cast.c): c2r dropped the side effects before a NaN with a payload in silence, and its payload with them
+  (fault `nan-lit`); a cast from or to long double and a negation took the checker's NaN, which has no payload, in both
+  (`nan-fold`); cgo took a long double's sign by comparisons, so `__builtin_fabsl` kept that of -0 and of a NaN (`sign-cmp`).
+  Limits, not cured: the arithmetic of two NaN constants gives the default NaN in ci, cgo and c2r, where gcc gives the first operand;
+  a float's NaN that Rust's `as` converts to a double after an effect loses its payload under rustc's optimizer.
+
+Decisions, built as recommended, not ruled: **CR-3** the kept programs are run by hand alone; **CR-4** the answers are kept as
+digests, made by the pinned gcc, so that a check needs no compiler of C.

@@ -76,19 +76,19 @@ jsi_fma_bun() {
       || { cat "$d/fmacheck.log" >&2; jsi_fma_die "a product of $p may fuse (tools/fmacheck -w on the printed Go, read back)"; }
     n=$((n + 1))
   done
-  # the control: process.go's Getrusage conversion, float64(t.Sec)*1000000.0 + float64(t.Usec), unconverted must be found
+  # the control: process.go's Getrusage conversion, float64(t.Sec)*1e6 + float64(t.Usec), unconverted must be found
   printf 'module arbace\n\ngo 1.27\n' > "$d/control/go.mod"
   for p in "$bmod"/*/; do p=$(basename "$p"); [ "$p" = js ] || ln -s "$bmod/$p" "$d/control/$p"; done
   for p in "$bmod"/js/*; do [ "$(basename "$p")" = bun ] || ln -s "$p" "$d/control/js/"; done
   mkdir -p "$d/control/js/bun"
   for p in "$bmod"/js/bun/*; do ln -s "$p" "$d/control/js/bun/"; done
   rm "$d/control/js/bun/process.go"
-  sed 's/^\(\t*return \)float64(float64(t\.Sec)\*1000000\.0) + float64(t\.Usec)$/\1float64(t.Sec)*1000000.0 + float64(t.Usec)/' \
+  sed 's/^\(\t*return \)float64(float64(t\.Sec)\*1e6) + float64(t\.Usec)$/\1float64(t.Sec)*1e6 + float64(t.Usec)/' \
     "$bmod/js/bun/process.go" > "$d/control/js/bun/process.go"
   cmp -s "$d/control/js/bun/process.go" "$bmod/js/bun/process.go" && jsi_fma_die "the Bun control's change was not made (process.go)"
   if (cd "$d/control" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$2/fmacheck" ./js/bun > "$d/control.log" 2>&1); then
     jsi_fma_die "the Bun control passed: fmacheck did not find process.go's unconverted product"; fi
-  grep -q 'process.go:.*float64(t\.Sec)\*1000000\.0$' "$d/control.log" || jsi_fma_die "the Bun control failed otherwise ($d/control.log)"
+  grep -q 'process.go:.*float64(t\.Sec)\*1e6$' "$d/control.log" || jsi_fma_die "the Bun control failed otherwise ($d/control.log)"
   echo "fma-check: the Bun control (process.go's time conversion unconverted) found by fmacheck, as it must"
   jsi_fma_objdump "$go" "$bexe" "$bmod" "$d/fma.txt"
   echo "fma-check: tools/fmacheck finds every product of the Bun driver's $n packages (js/bun's, jsi/bun) converted; $(basename "$bexe") has no FMA instruction in arbace/js, arbace/jsi and arbace/libm functions${fma_allowed:+ but at math.FMA lines:$fma_allowed}"

@@ -30,3 +30,15 @@
 (go/func entryAt "entryAt is the native function at pc as a Go function value.\n" ^entryFn [^uintptr pc]
   (let [fv (addr (lit funcval :pc pc))]
     (return (deref (conv (* entryFn) (conv unsafe/Pointer (addr fv)))))))
+
+(go/func mapArena "mapArena is n words of an anonymous private mapping (MAP_NORESERVE) between two guard pages of no access, for the native\nframes' arena (native-calls-1223, the review's NC1): outside Go's heap, so that the collector neither counts it as live (a\nslice of the heap of 128 MiB doubled its goal past it, and a run's garbage stayed resident up to that) nor scans it (its words\nhold no Go pointer: a slice of uint64, noscan before too). The guard pages are a second bound: each native call asks for its\nframe's room below the arena's end (the context's word 21) before it writes it, and an activation starts only 4096 words below\nit. Never unmapped (one arena, the main thread's: no native call once a second thread exists). nil when the kernel refuses the\nmapping (ulimit -v, a cgroup's limit): the caller then takes a smaller arena of Go's heap.\n"
+  ^{:tag (slice uint64)} [^int n]
+  (let [page (syscall/Getpagesize)
+        size (+ (* 8 n) (* 2 page))
+        (values b err) (syscall/Mmap -1 0 size syscall/PROT_NONE (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON syscall/MAP_NORESERVE))]
+    (when (!= err nil)
+      (return nil))
+    (when [err (syscall/Mprotect (subslice b page (+ page (* 8 n))) (bit-or syscall/PROT_READ syscall/PROT_WRITE))] (!= err nil)
+      (syscall/Munmap b)
+      (return nil))
+    (return (unsafe/Slice (conv (* uint64) (conv unsafe/Pointer (addr (aget b page)))) n))))
