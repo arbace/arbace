@@ -3976,7 +3976,10 @@
                                                        t)))))
         f (cond-> f xobj (assoc :xobj xobj) xobj-stat (assoc :xobj-static true :static true :cq false :refq nil) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e)
             ;; (cpp-sema-rest, the checker: a member's noexcept-specifier operand, analyzed again once its class is complete)
-            (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope))
+            (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope)
+            ;; (cpp-requires-1224, the code generator: a member's, judged again when its class is finished, late-noexcept!)
+            (and (not (checking?)) cid (re-find #"\bnoexcept\s*\(" (str qt)))
+            (assoc :nx-spec true :nx-late (when-not (or (re-find #"\bnoexcept\s*\(\s*(true|false)\s*\)" (str qt)) (:finished (abi/cls cid))) [tscope qt])))
         ;; (CX12, the checker: a deletion the program wrote, a call of which it diagnoses; a volatile member function)
         f (cond-> f (method-volatile? (or qt "")) (assoc :vq true)
             (and cid (not (checking?)) *member-access*) (assoc :access *member-access*)
@@ -6603,6 +6606,30 @@
                   (str "member '" (:name fl) "'"))))
             (:fields c)))))
 
+(defn- late-noexcept!
+  "cpp-requires-1224, the code generator: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, of
+  the enclosing classes too: the operands of `id`'s members, and of its nested classes', judged again when the outermost class
+  still open is finished; one asking another's is judged until none changes. Judged at the declaration alone, `void a()
+  noexcept(noexcept(b())); void b() noexcept;` had been potentially-throwing."
+  [id]
+  (when-not (checking?)
+    (let [c (abi/cls id)
+          ids (distinct (concat (:nx-open c) (filter #(:nx-late (fnd %)) (concat (:methods c) (:ctors c) (when (:dtor c) [(:dtor c)])))))
+          outer (loop [s (:parent (:scope c))]
+                  (cond (nil? s) nil
+                        (and (= :class (:kind s)) (:cls s) (:defining (abi/cls (:cls s))) (not (:finished (abi/cls (:cls s))))) (:cls s)
+                        :else (recur (:parent s))))]
+      (when (seq ids)
+        (if outer
+          (abi/update-cls! outer update :nx-open (fnil into []) ids)
+          (loop [left 8]
+            (let [changed (filterv (fn [fid] (let [f (fnd fid) [sc qt] (:nx-late f) v (boolean (noexcept-of sc qt))]
+                                               (when (not= v (boolean (:noexcept f))) (upd-fn! fid assoc :noexcept v) true)))
+                                   ids)]
+              (cond (empty? changed) (doseq [fid ids] (upd-fn! fid dissoc :nx-late))
+                    (zero? left) (fail :noexcept "the noexcept-specifiers of class " (:name c) " depend on one another")
+                    :else (recur (dec left))))))))))
+
 (defn finish-class!
   "A complete class: its virtual functions (declared or overriding), its implicit special members, its vtable."
   [id]
@@ -6945,6 +6972,7 @@
     ;; (the layout of the finished class, any earlier one computed while its members were entered dropped)
     (abi/update-cls! id #(-> % (assoc :finished true) (dissoc :layout)))
     (abi/layout id)
+    (late-noexcept! id)
     id))
 
 (defn aggregate?
@@ -19273,6 +19301,108 @@
                (reset! *at* n)))
            (throw x)))))
 
+(declare ctor-inits init-for assign-node operator-call)
+
+(declare fn-nothrow?)
+
+(defn nothrow-tree?
+  "Whether the analyzed expression or initialization `x` throws nothing: every function it calls non-throwing (fn-nothrow?), no call
+  through a type that may throw, no allocation by the implicitly declared operator new."
+  [x]
+  (let [fns (atom #{})
+        ;; (cpp-rt-own4, the code generator: a call through a pointer to member function of a type not
+        ;; non-throwing may throw, [except.spec]/6, since C++17 when noexcept is the type's (its :nx):
+        ;; <type_traits>' __call_is_nt for `long (Z::*)() const`, __is_nothrow_invocable had been true)
+        thr (atom false)
+        walk (fn walk [x] (cond (map? x) (when-not (:kind x)
+                                            (when (integer? (:fn x)) (swap! fns conj (:fn x)))
+                                            ;; (review N2a, the code generator: a new-expression's allocation by the implicitly declared
+                                            ;; operator new, a symbol and no function of the unit's, may throw, [basic.stc.dynamic.general]/2;
+                                            ;; the nothrow form not: `noexcept(h(new int))` had been true)
+                                            (when (and (= :new (:op x)) (not (checking?)) (map? (:alloc x)) (nil? (:fn (:alloc x)))
+                                                       (not (str/includes? (str (:sym (:alloc x))) "nothrow_t")))
+                                              (reset! thr true))
+                                            ;; (review N2a, cpp-noexcept-type-1224, the code generator: a call through a pointer or
+                                            ;; a reference to function is potentially-throwing unless the function type it reaches is
+                                            ;; noexcept, [except.spec]/6 with [dcl.fct]/1, its :nx: `noexcept(gp())` of `void (*gp)()`
+                                            ;; false, of `void (*fp)() noexcept` true, in a lambda-declarator's operand alike)
+                                            (when (and (= :icall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
+                                              (reset! thr true))
+                                            (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
+                                              (reset! thr true))
+                                            (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
+                                (sequential? x) (doseq [y x] (walk y))
+                                :else nil))]
+    (walk x)
+    ;; (review N2a: an implicitly declared allocation function, operator new(size_t), is potentially-throwing,
+    ;; [basic.stc.dynamic.general]/2 with [except.spec]/6: `noexcept(h(new int))` had been true)
+    (boolean (and (not @thr) (every? #(fn-nothrow? (fnd %)) @fns)))))
+
+(def ^:dynamic *deriving-nx* #{}) ; the functions whose exception specification is being derived
+
+(defn- derived-nothrow?
+  "cpp-requires-1224, the code generator: [except.spec]/7-11, the exception specification of the implicitly declared or first-declaration
+  defaulted function `f`: non-throwing when what its implicit definition calls for the class's bases and members is, their default member
+  initializers too. Before, every one had counted as noexcept: a struct holding a T with a throwing move was nothrow move
+  constructible, and std::vector moved it where g++'s copies."
+  [f]
+  (let [cid (:cls f) c (abi/cls cid) t {:k :class :id cid} ps (:ps (:ty f)) p0 (first ps)
+        ctx {:scope (:scope c) :cls cid :this-type (abi/ptr t) :statics (atom [])}
+        of (fn [m] (loop [m m] (if (abi/arr? (abi/unq m)) (recur (:of (abi/unq m))) m)))
+        subs (when-not (:union c)
+               (concat (map (fn [b] {:k :class :id (:cls b)}) (:bases c)) (keep (fn [fl] (when-not (:static fl) (of (:ty fl)))) (:fields c))))
+        subs (filter #(abi/class? (abi/unq %)) subs)
+        arg (fn [m] (let [q (abi/non-ref p0)] {:op :declval :ty (if (:c q) (assoc m :c true) m) :cat (if (= :rref (:k p0)) :xv :lv)}))
+        own (fn [m] {:op :declval :ty (assoc m :c true) :cat :lv})
+        quiet? (fn [g] (binding [*cutoff* Long/MAX_VALUE *unevaluated* true *in-requirement* false] (nothrow-tree? (g))))
+        cmp? (fn [o m] (quiet? #(operator-call ctx o [(own m) (own m)])))]
+    (cond
+      (:union c) true
+      (:inh-from f) (and (fn-nothrow? (fnd (:inh-from f)))
+                         (quiet? #(ctor-inits ctx (assoc f :inits [] :pre-inits {(:inh-base f) {:i :none}}))))
+      (and (= :ctor (:kind f)) (or (empty? ps) (not= cid (:id (abi/unq (abi/non-ref p0))))))
+      (quiet? #(ctor-inits ctx (assoc f :inits [])))
+      (= :ctor (:kind f)) (every? (fn [m] (quiet? #(init-for (abi/unq m) (arg m) ctx :direct))) subs)
+      (= "operator=" (:name f)) (every? (fn [m] (quiet? #(assign-node ctx {:op :declval :ty m :cat :lv} (arg m)))) subs)
+      (= "operator==" (:name f)) (every? #(cmp? "==" %) subs)
+      (= "operator<=>" (:name f)) (every? (fn [m] (let [r (try [(cmp? "<=>" m)] (catch arbace.lang.ExceptionInfo _ nil))]
+                                                    (if r (first r) (and (cmp? "==" m) (cmp? "<" m)))))
+                                          subs)
+      (= "operator!=" (:name f)) (cmp? "==" t)
+      (#{"operator<" "operator>" "operator<=" "operator>="} (:name f)) (cmp? "<=>" t)
+      :else true)))
+
+(defn dtor-nx?
+  "Whether the destructor `f` is non-throwing: its own noexcept-specifier, else, since C++11, written or not, by its subobjects'
+  destructors ([except.spec]/8 with [class.dtor])."
+  [f]
+  (let [c (abi/cls (:cls f)) own? (or (:implicit f) (:defaulted f))]
+    (cond (:noexcept f) true
+          (or (:noexcept-false f) (:nx-spec f)) false
+          (and (< (long *cxx-year*) 11) (not own?)) false
+          (*deriving-nx* (:id f)) true
+          :else (binding [*deriving-nx* (conj *deriving-nx* (:id f))]
+                  (every? (fn [cid] (let [d (:dtor (abi/cls cid))] (or (nil? d) (dtor-nx? (fnd d)))))
+                          (concat (map :cls (:bases c))
+                                  (keep (fn [fl] (when-not (:static fl)
+                                                   (let [t (loop [t (abi/unq (:ty fl))] (if (abi/arr? t) (recur (abi/unq (:of t))) t))] (when (abi/class? t) (:id t)))))
+                                        (when-not (:union c) (:fields c)))))))))
+
+(defn fn-nothrow?
+  "Whether the function `f` is declared non-throwing, or is so implicitly ([except.spec]/7-11)."
+  [f]
+  (let [own? (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f))))]
+    (cond (or (:noexcept f) (:lambda-nx f)) true
+          (or (checking?) (nil? (:cls f))) (boolean own?)
+          (= :dtor (:kind f)) (dtor-nx? f)
+          (or (not own?) (:noexcept-false f) (:nx-spec f) (:ool-defaulted f) (:out-of-line-default f)) false
+          (:lambda (abi/cls (:cls f))) true
+          (contains? f :nx-derived) (:nx-derived f)
+          (*deriving-nx* (:id f)) true
+          :else (let [v (binding [*deriving-nx* (conj *deriving-nx* (:id f))] (derived-nothrow? f))]
+                  (when (and (fnd (:id f)) (empty? *deriving-nx*) (:finished (abi/cls (:cls f)))) (upd-fn! (:id f) assoc :nx-derived v))
+                  v))))
+
 (defn- analyze-node
   [ctx n]
   (tick!)
@@ -19600,35 +19730,8 @@
                                                 (:inner n))) 1 0) :ty abi/bool* :cat :pr}))
     ;; noexcept(e) ([expr.unary.noexcept]): e unevaluated, true when no function it calls may throw (an implicit or
     ;; defaulted special member counted as not throwing; G4)
-    "CXXNoexceptExpr" (let [x (binding [*unevaluated* true *cx-uneval-operand* true] (analyze ctx (first (kids n))))
-                            fns (atom #{})
-                            ;; (cpp-rt-own4, the code generator: a call through a pointer to member function of a type not
-                            ;; non-throwing may throw, [except.spec]/6, since C++17 when noexcept is the type's (its :nx):
-                            ;; <type_traits>' __call_is_nt for `long (Z::*)() const`, __is_nothrow_invocable had been true)
-                            thr (atom false)
-                            walk (fn walk [x] (cond (map? x) (when-not (:kind x)
-                                                                (when (integer? (:fn x)) (swap! fns conj (:fn x)))
-                                                                ;; (review N2a, the code generator: a new-expression's allocation by the implicitly declared
-                                                                ;; operator new, a symbol and no function of the unit's, may throw, [basic.stc.dynamic.general]/2;
-                                                                ;; the nothrow form not: `noexcept(h(new int))` had been true)
-                                                                (when (and (= :new (:op x)) (not (checking?)) (map? (:alloc x)) (nil? (:fn (:alloc x)))
-                                                                           (not (str/includes? (str (:sym (:alloc x))) "nothrow_t")))
-                                                                  (reset! thr true))
-                                                                ;; (review N2a, cpp-noexcept-type-1224, the code generator: a call through a pointer or
-                                                                ;; a reference to function is potentially-throwing unless the function type it reaches is
-                                                                ;; noexcept, [except.spec]/6 with [dcl.fct]/1, its :nx: `noexcept(gp())` of `void (*gp)()`
-                                                                ;; false, of `void (*fp)() noexcept` true, in a lambda-declarator's operand alike)
-                                                                (when (and (= :icall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
-                                                                  (reset! thr true))
-                                                                (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
-                                                                  (reset! thr true))
-                                                                (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
-                                                    (sequential? x) (doseq [y x] (walk y))
-                                                    :else nil))]
-                        (walk x)
-                        ;; (review N2a: an implicitly declared allocation function, operator new(size_t), is potentially-throwing,
-                        ;; [basic.stc.dynamic.general]/2 with [except.spec]/6: `noexcept(h(new int))` had been true)
-                        {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:lambda-nx f) (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f)))))) @fns)) 1 0) :ty abi/bool* :cat :pr})
+    "CXXNoexceptExpr" (let [x (binding [*unevaluated* true *cx-uneval-operand* true] (analyze ctx (first (kids n))))]
+                        {:op :int :v (if (nothrow-tree? x) 1 0) :ty abi/bool* :cat :pr})
     "CXXNullPtrLiteralExpr" {:op :null :ty abi/nullptr-t :cat :pr}
     ;; (cpp-sema-rest3, the checker: GCC's extensions typed for its rules, their values the code generator's refusal as before: `&&label`
     ;; a void* prvalue (the GCC manual's "Labels as Values"), an imaginary constant `2i` a _Complex double prvalue ("Complex Numbers");

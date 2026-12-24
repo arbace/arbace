@@ -686,21 +686,34 @@
   "Whether every function an analyzed initialization or expression calls is noexcept (an implicit or defaulted special
   member counted so: the trivial and the implicit ones of the samples' classes)."
   [x]
+  (if-not (sema/checking?)
+    (sema/nothrow-tree? x) ; (cpp-requires-1224: an implicit or defaulted one by its subobjects', [except.spec]/7-11)
   (let [acc (atom {:fns #{} :vars #{} :classes #{}})]
     (walk-refs acc x)
-    (every? (fn [id] (let [f (sema/fnd id)] (or (:noexcept f) (:implicit f) (:defaulted f)))) (:fns @acc))))
+    (every? (fn [id] (let [f (sema/fnd id)] (or (:noexcept f) (:implicit f) (:defaulted f)))) (:fns @acc)))))
 
+
+(defn- dtor-quiet?
+  "cpp-requires-1224, the code generator: whether the destructor of the type `t` is non-throwing; `~T() noexcept(false)`'s had been."
+  [t]
+  (let [u (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))
+        d (when (and (abi/class? u) (not (sema/checking?))) (:dtor (abi/cls (:id u))))]
+    (or (nil? d) (sema/dtor-nx? (sema/fnd d)))))
 
 (defn- trait-nothrow-constructible? [scope t args]
   (and (trait-constructible? scope t args)
+       (dtor-quiet? t) ; ([meta.unary.prop]: is_nothrow_constructible's variable definition destroys it too)
        (try (calls-nothrow? (sema/init-for t (cond (empty? args) nil
                                                    (= 1 (count args)) (if (abi/class? (abi/unq t)) [(declval-node (first args))] (declval-node (first args)))
                                                    :else (mapv declval-node args))
                                            {:scope scope :statics (atom [])} (if (empty? args) :value :direct)))
             (catch arbace.lang.ExceptionInfo _ false))))
 
+(declare trait-assignable?)
+
 (defn- trait-nothrow-assignable? [scope t u]
-  (try (calls-nothrow? (#'sema/assign-node {:scope scope :statics (atom [])} (declval-node t) (declval-node u)))
+  ;; (cpp-requires-1224: assignable first, as is_nothrow_constructible is constructible: a deleted operator= had been nothrow)
+  (try (and (or (sema/checking?) (trait-assignable? scope t u)) (calls-nothrow? (#'sema/assign-node {:scope scope :statics (atom [])} (declval-node t) (declval-node u))))
        (catch arbace.lang.ExceptionInfo _ false)))
 
 (defn- trait-convertible? [scope from to]
@@ -807,7 +820,7 @@
    "__is_trivially_assignable" (fn [scope [t u]] (and (trait-assignable? scope t u)
                                                       (let [c (abi/unq (abi/non-ref t))] (or (not (abi/class? c)) (sema/trivial-copy? (:id c))))))
    "__is_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a)))
-   "__is_nothrow_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a)))
+   "__is_nothrow_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a) (dtor-quiet? a)))
    "__is_trivially_destructible" (fn [_ [a]] (and (not (abi/void? (abi/unq a))) (trivial-class? (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) sema/trivial-dtor?)))
    ;; (queue 584: the GCC manual's "Type Traits": true for a trivial type or a reference, else a class with a trivial destructor
    ;; or an array of one; false for cv void and a function type, cpp2a/concepts-traits1.C's f7<void>())
