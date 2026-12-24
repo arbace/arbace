@@ -2369,12 +2369,13 @@
                                         ;; (:uw: unsafe for the unions on its way alone; :um: their members, the S check's)
                                         union (assoc :unsafe true :union true :uw (boolean (or (:uw v) (not (:unsafe v)))))
                                         um? (update :um (fnil conj []) (dot '_ f))
-                                        bit (assoc :bit bit))]
+                                        bit (assoc :bit bit)
+                                        (:from v) (assoc :from (op-value* op [(:from v)])))]
                          ;; item 481's last commit: a member of a value's member (`mk(a).p.x`) no place op consumes: read, as
                          ;; a value's member is below (a place given as a value had no form: the printer's nil). C2R_FAULT
                          ;; rvalue-member: the place as the value
                          (if (and (:rvalue v) (not (fault? "rvalue-member")) (not (some place-cons (get *cons* (first (results op))))))
-                           (read-place m)
+                           (cond-> (read-place m) (:from m) (assoc :from (:from m)))
                            m))
                        (let [m (cond-> {:p (dot (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit)
                                  ;; the member's place of the object read whole, for a held one (held-value)
@@ -2382,7 +2383,7 @@
                          ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
                          (if (some place-cons (get *cons* (first (results op))))
                            m
-                           (read-place m)))))
+                           (cond-> (read-place m) (:from m) (assoc :from (:from m)))))))
     "place.arrow" (let [[v] args
                         ;; a chain p->a->b (cstruct's one operation, its members' names its data in order: pr41750): each
                         ;; member but the last read through its pointer, a pointer itself
@@ -2606,7 +2607,7 @@
   (letfn [;; a held member's value: the commas on the way to the object it is a part of (`(f (), t).x`)
           (part [v] (when-let [o (get *prod* v)]
                       (case (oname o)
-                        "place.member" (part (first (operands o)))
+                        ("place.member" "place.index") (part (first (operands o)))
                         "scf.comma" (cons (:id (k/op-opts o)) (part (yielded (last (regions o)))))
                         nil)))
           (yielded [r] (when-let [y (peek (region-ops r))]
@@ -2616,7 +2617,7 @@
             (when-let [o (get *prod* v)]
               (let [id (:id (k/op-opts o)) xs (operands o)]
                 (if (:c.hold (attrs o))
-                  (cons id (when (= "place.member" (oname o)) (part (first xs))))
+                  (cons id (when (#{"place.member" "place.index"} (oname o)) (part (first xs))))
                   (case (oname o)
                     ("num.conv" "num.unary" "flat.load" "flat.addr" "flat.deref" "flat.decay" "num.part") (go (first xs))
                     ("num.arith" "flat.offset" "place.index" "place.compound-lit") (mapcat go (remove lit? xs))
@@ -2776,7 +2777,8 @@
       (let [[ls xs] (hold-args op args (= n "core.call-indirect"))] (pend! sid ls) (op-value* op xs))
       ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow")
       ;; (a value's part, `f ().x`, is a value; a part of an object read whole, `(f (), t).x`, is the object's)
-      (let [p (op-value* op args) p (if (and (:rvalue p) (:p (:from p))) (:from p) p) [ls p] (if (:p p) (hold-place p) (let [[l v] (bind-value p true)] [[l] v]))] (pend! sid ls) p)
+      (let [args (if (and (= n "place.index") (:p (:from (first args)))) (assoc (vec args) 0 (:from (first args))) args)
+            p0 (op-value* op args) own (when (:p (:from p0)) (:from p0)) p (or own p0) [ls p] (if (:p p) (hold-place p) (let [[l v] (bind-value p true)] [[l] v]))] (pend! sid ls) (if (and own (:e p0)) (read-place p) p))
       ("flat.store" "flat.update")
       (let [[p v] args order (:c.order (attrs op))
             pend (when (= :late order) (take-pend! (:id (k/op-opts op))))
