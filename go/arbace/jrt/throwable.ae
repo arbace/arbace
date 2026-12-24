@@ -40,6 +40,7 @@ use.\n"
           ^{:tag (slice GoiFrame)} goiTrace
           ^{:tag any :doc "the interpreted Java frames when it was made (InterpTrace's snapshot), or nil\n"} interpTrace
           ^{:tag (* RefArray)} stackTrace
+          ^{:tag string :doc "the class whose leading frames the trace leaves out when it is made (ElideTop), or \"\"\n"} elide
           ^{:tag (slice Throwable_I)} suppressed
           ^bool noSuppression
           ^bool notWritable
@@ -143,16 +144,40 @@ nothing (no JFR).\n"
     (set! (.-evalTrace t) (evalTrace))
     (set! (.-goiTrace t) (goiTrace))
     (set! (.-interpTrace t) (interpTrace))
+    (set! (.-elide t) "")
     (set! (.-stackTrace t) nil))
   this)
 
 (go/method Impl_GetStackTrace__StackTraceElement1 ^{:tag (* RefArray)} [^{:tag (* Throwable)} t ^Throwable_I this]
   (.Copy (.ourStackTrace t)))
 
-(go/method ourStackTrace ^{:tag (* RefArray)} [^{:tag (* Throwable)} t]
-  (when (== (.-stackTrace t) nil)
-    (set! (.-stackTrace t) (javaFrames (.-pcs t) (.-evalTrace t) (.-goiTrace t) (.-interpTrace t))))
-  (.-stackTrace t))
+(go/var ^{:tag sync/Mutex
+          :doc "traceMu guards the stackTrace fields: a trace is made on first use, by whichever thread asks first
+(the JDK's getOurStackTrace and setStackTrace are synchronized). Not held while a trace is made, which runs
+other code (InterpTrace's).\n"}
+  traceMu)
+
+(go/method ourStackTrace
+  "ourStackTrace is Throwable.getOurStackTrace: the trace, made on first use, one array for every thread.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Throwable)} t]
+  (.Lock traceMu)
+  (let [have (.-stackTrace t)]
+    (.Unlock traceMu)
+    (when (!= have nil)
+      (return have)))
+  (let [made (javaFramesFrom (.-pcs t) (.-evalTrace t) (.-goiTrace t) (.-interpTrace t) (.-elide t))]
+    (.Lock traceMu)
+    (defer (.Unlock traceMu))
+    (when (== (.-stackTrace t) nil)
+      (set! (.-stackTrace t) made))
+    (.-stackTrace t)))
+
+(go/method ElideTop
+  "ElideTop has t's trace, when it is made, leave out its leading frames of the class cls: what setStackTrace of
+the rest of getStackTrace() gives, without making the trace of an exception that nobody asks for one (ex-info's
+own frames, ExceptionInfo.elideTop). Nothing once the trace is made or set; fillInStackTrace forgets it.\n"
+  [^{:tag (* Throwable)} t ^string cls]
+  (set! (.-elide t) cls))
 
 (go/method Impl_SetStackTrace_StackTraceElement1__V
   [^{:tag (* Throwable)} t ^Throwable_I this ^{:tag (* RefArray)} trace]
@@ -161,7 +186,9 @@ nothing (no JFR).\n"
       (when (== e nil)
         (panic (NullPointerException_New_String (Str (+ "stackTrace[" (strconv/Itoa i) "]"))))))
     (when (not (.-notWritable t))
-      (set! (.-stackTrace t) c))))
+      (.Lock traceMu)
+      (set! (.-stackTrace t) c)
+      (.Unlock traceMu))))
 
 (go/method Impl_PrintStackTrace__V [^{:tag (* Throwable)} t ^Throwable_I this]
   (StderrPrint (.String (StackTraceString this))))
@@ -777,10 +804,22 @@ traces.\n"
         (set! raw (subslice raw (+ i 1)))))
     raw))
 
+(go/func leadingCut
+  "leadingCut is fs without its leading frames of the class cls.\n"
+  ^{:tag (slice jframe)} [^{:tag (slice jframe)} fs ^string cls]
+  (while (and (!= cls "") (> (len fs) 0) (== (.-cls (aget fs 0)) cls))
+    (set! fs (subslice fs 1)))
+  fs)
+
 (go/func javaFrames
   "javaFrames maps captured program counters to Java's StackTraceElement[] (stackFrames).\n"
   ^{:tag (* RefArray)} [^{:tag (slice uintptr)} pcs ^{:tag (* RefArray)} evals ^{:tag (slice GoiFrame)} goi ^any interp]
-  (let [fs (stackFrames (rawFrames pcs) evals goi (interpFrames interp) false)
+  (javaFramesFrom pcs evals goi interp ""))
+
+(go/func javaFramesFrom
+  "javaFramesFrom is javaFrames without the leading frames of the class elide (ElideTop; \"\": all).\n"
+  ^{:tag (* RefArray)} [^{:tag (slice uintptr)} pcs ^{:tag (* RefArray)} evals ^{:tag (slice GoiFrame)} goi ^any interp ^string elide]
+  (let [fs (leadingCut (stackFrames (rawFrames pcs) evals goi (interpFrames interp) false) elide)
         a (NewRefArray StackTraceElement_class (conv int32 (len fs)))]
     (range [i f fs]
       (aset (.-A a) i (frameElement (.-cls f) (.-method f) (.-file f) (conv int32 (.-line f)))))

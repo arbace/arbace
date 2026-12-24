@@ -316,7 +316,9 @@ not thrown (the class stays failed: a first use throws `NoClassDefFoundError` wi
 **Stack traces** (§7.9.6, A4).
 
 - **Capture.** The constructor captures up to 1,024 program counters through
-  `fillInStackTrace` (64 first). `getStackTrace` maps them on first use.
+  `fillInStackTrace` (64 first). `getStackTrace` maps them on first use, one array for every thread (`traceMu`).
+- **`ElideTop`** (exinfo-lazy-1224): the trace leaves out its leading frames of one class when it is mapped: `ex-info`'s, asked for
+  by `ExceptionInfo`'s constructor (doc/VENDOR-NOTES.md, hand change 43). `setStackTrace` and `fillInStackTrace` go past it.
 - **The frame table.** j2g's `j2g_frames.go` calls `RegisterFrames([]FrameInfo{{Go, Class,
   Method, Flags}})`, where `Go` is `runtime.Frame.Function`'s name and `FrameElide` hides a
   frame.
