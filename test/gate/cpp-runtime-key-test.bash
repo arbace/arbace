@@ -61,7 +61,7 @@ done
 gens() { # gens NAME SETTING...: runtime_ours over five units in a fresh OUT, its processes a line each in OUT/procs, the units in OUT/made
   local o=$d/gen-$1; shift; mkdir -p "$o/units" "$d/gcc/libstdc++-v3/libsupc++" "$d/gcc/libstdc++-v3/src/c++20"
   : > "$d/gcc/libstdc++-v3/libsupc++/new_op.cc"; : > "$d/gcc/libstdc++-v3/src/c++20/tzdata.zi"; : > "$o/shims.txt"; : > "$o/procs"; : > "$o/made"
-  for u in a b c++20/tzdb x y; do printf '%s.cc\t%s.cc\tc++17\t\n' $u $u; mkdir -p "$o/units/$u.cc"; echo pack > "$o/units/$u.cc/x.ll"; done > "$o/units.tsv"
+  for u in a c++17/b x y c++20/tzdb; do printf '%s.cc\t%s.cc\tc++17\t\n' $u $u; mkdir -p "$o/units/$u.cc"; echo pack > "$o/units/$u.cc/x.ll"; done > "$o/units.tsv"
   ( unset GATE_STEP_MEM_GIB HEAVY_MEM_GIB CPPI_GEN_JOBS CPPI_GEN_MEMLIMIT GOMEMLIMIT; [ $# = 0 ] || export "$@"
     export rt=$o gcc_root=$d/gcc; root=$d/fake; mkdir -p "$root/bin/lib/repr-cpp"; : > "$root/bin/lib/repr-cpp/sysroot.bash"
     cpp_sysroot() { :; }; c_lib_refused() { return 1; }; rt_route() { echo auto; }; rt_ours_glob() { echo all; }; rt_ours_match() { return 0; }
@@ -78,7 +78,7 @@ for c in "none 1500MiB 1" "m2.5 1500MiB 1 GATE_STEP_MEM_GIB=2.5" "m11 2500MiB 3 
      && [ "$(cat "$o"/units/*/x.ll "$o"/units/*/*/x.ll | sort -u)" = ours ]; then ok "runtime_ours, ${more:-no memory told}: $k at $lim, each unit once"
   else bad "runtime_ours, ${more:-no memory told}: $(tr '\n' ' ' < "$o/procs"); made $(tr '\n' ' ' < "$o/made"); $(tail -1 "$o/log")"; fi
 done
-head -1 "$d/gen-m12/ours.order" | grep tzdb > "$d/first" && ok "tzdb.cc first" || bad "the order: $(head -1 "$d/gen-m12/ours.order")"
+o=$(sed 's/\.cc\t.*//; s/.*gcc\///' "$d/gen-m12/ours.order" | tr '\n' ' '); [ "$o" = "c++20/tzdb c++17/b a x y " ] && ok "the long units first" || bad "the order: $o"
 ! gens dies HEAVY_MEM_GIB=12 DIES=1 && grep -q 'of 4 generators failed: 1 2 3 4' "$d/gen-dies/log" && ok "a generator that dies fails the build" || bad "a dying generator: $(tail -1 "$d/gen-dies/log")"
 ! gens leaves HEAVY_MEM_GIB=12 LEAVES=x.cc && grep -q 'no generator made or refused: x.cc' "$d/gen-leaves/log" && ok "a unit left unmade fails the build by its name" || bad "an unmade unit: $(tail -1 "$d/gen-leaves/log")"
 [ "$fails" = 0 ] && echo "cpp-runtime-key-test: ok" || { echo "cpp-runtime-key-test: $fails failures"; exit 1; }
