@@ -252,6 +252,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | inline and module assembly, scalable vectors, `ifunc`, an alias of a variable, operand bundles with a meaning, prefix data | refused by class | §13.9, §57 | test/core/kernel/llvm-bundle.ll and kin | batch 12-22, built |
 | LLVM, both | another target's `va_list`; pointers or indexes that are not 64 bits; a triple other than x86_64 with no data layout | refused `target`, `datalayout` | §57 | test/core/kernel/llvm-real-refused, `llvm-as270-gep.ll` | built |
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |
+| LLVM, both, and C++ | a variadic argument aligned at 16 bytes or more (a long double, an `__int128`, an over-aligned class) at a place that is not a multiple of its alignment, to a callee of the module or through a pointer | refused `va-align`: ci lays them every 8 bytes, unpadded (c-va-align-1224 to cure) | §51 | test/core/kernel/llvm-va-align.ll | main, 12-24 |
 | LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
 | direct | `callbr`, x86_fp80 vectors and subnormals, some vector constants and integers over 64 bits | refused by class; take the composed road | §13.9, §59 | none | built |

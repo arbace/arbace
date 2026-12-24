@@ -36666,7 +36666,9 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   bases and members are, [except.spec]/8 (`inheriting-noexcept.cpp`).
 - **A member of a member template's partial specialization** is defined outside its class by the arguments it writes (`partial-specialization-members.cpp`); an inline static member without
   an initializer is defined and default-initialized (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`), and
-  the C that the IR is lowered to gives an argument on the stack its alignment and keeps one of 16 bytes or less there (`va-arg-overaligned.cpp`); a class
+  the C that the IR is lowered to gives an argument on the stack its alignment and keeps one of 16 bytes or less there (`va-arg-overaligned.cpp`, right through gcc; ci lays
+  variadic arguments every 8 bytes from a multiple of 16, unpadded, so the core's roads refuse one that this misplaces, class `va-align`: a long double, an `__int128` or a class
+  aligned at 16 or more, in LLVM's IR and in that C; `llvm-va-align.ll`, and `llvm-va-align-ok.ll` of ones laid right. C's own `va_arg` reads ci's layout); a class
   with a reference member has a deleted assignment operator, a reference to a function's too (`function-references.cpp`).
 
 Limits, each refused by name: a virtual call in a demanded constant; a member template of such a partial specialization defined outside; a template argument of class type that
