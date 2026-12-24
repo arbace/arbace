@@ -2987,7 +2987,8 @@ rules:
     the rung (the census counts 41 volatile own objects held as Go values in the torture lists' plain-ranked functions,
     `:volatile-objects-plain`); (c) a function holding one machine. *Recommended and taken: (a)*: the access is kept in the
     Go text, as ci's builder keeps it in its slot or frame; gc may drop a dead read of a local, which no observer can see. Its
-    fixture is `cgo-lvalues.c` (`vstruct`).
+    fixture is `cgo-lvalues.c` (`vstruct`). The second read of `x && x` stays too, printed `x != 0 && x != 0 == true`, since Go's
+    vet refuses the condition repeated as it is (cgo-layouts-1224; another object's second read is left out).
 17. **CR4b-Q17, an empty asm template whose input reads a volatile object** (review 803's L2: `asm("" : : "r"(vol))`). ci's
     builder takes it for a barrier (`build/empty-asm?`, the K2 line's `asm-effects?` region byte for byte) and evaluates no
     input; gcc reads `vol` once. (a) cgo's rule counts such an operand as an effect: the census's `:asm` cause
@@ -3167,8 +3168,10 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
   VlaAlloc does (`vlaDown`, 6704a02e4). Machine: a VLA in a nested block beside ci frames, a VLA of wide values, a size over an
   unsigned name.
 - **gcc's N-bit bit-fields** are plain under a usage check (converted, stored, passed, returned, tested, an operand beside a
-  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine. (cgo's rule;
-  c2r computes them, §15.28.)
+  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine (cgo's rule; c2r
+  computes them, §15.28). The value of an assignment to such a field is asked the same, and a switch on one is machine
+  (cgo-bit-values.c, cgo-layouts-1224). A switch on a field of at most 32 bits of a `long` is on the `int` or `unsigned int` gcc
+  makes of it, from cstruct on, so in c2r too.
 - **Statement expressions** become their statements, then their last value. A jump out of one, or a label in one, is machine.
 - **effect-region** (e9e47827a) is the one helper for a value not wanted: a comma's parts before its last, every part of a void
   comma, and a void cast's expression. Its yield counts as no use.
@@ -3195,6 +3198,9 @@ must be refused by its judge, and the unchanged package and the unfaulted fixtur
 | plain-finding | a self-assignment in `twice` and `args = args` in the first own machine function | a finding in a plain function (Q12 (b)) |
 | admit | cstruct-cases.c's `walk` admitted at P2 by force | the census: P1, address-taken |
 | and-or-last, do-while-twice, call-args, static-crt (CGO_FAULT) | the raiser's fault, alone, into cgo-ops-control.c | the run against ci's |
+| nbit-stored, switch-bits (CGO_FAULT) | an assignment to a field over 32 bits not asked for its uses; a switch on a field of 32 bits or fewer of a long at 64 bits, into cgo-bit-values.c | the run against ci's |
+| and-or-volatile (CGO_FAULT, `:text`) | `x && x` of a volatile Go value read once, into cgo-bit-values.c | its Go text not the unfaulted fixture's |
+| and-or-twice (CGO_FAULT, `:vet`) | C's `x && x` printed twice, into cgo-bit-values.c | a finding in a plain function, its run ci's |
 | ptr-step (CGO_FAULT) | into cgo-ops-update.c | the run against ci's |
 | conv-narrow (CGO_FAULT) | into cgo-ops-arith.c | the run against ci's |
 
@@ -4814,10 +4820,10 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
   That file's names are std's impls by number, so it holds the digest of the std-iface.edn it was made with, and a program is refused by
   name under another (`check-pin!`; dup-check's control).
-  **Limits.** A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
+  **Limits.** A wrong program taken: a bound's argument of the wrong type (`X::put(&x, 5u32)` under
   `X: Put<u8>`, E0308), which is the types check's to refuse (t39), so taken where that is off, as every E0308; two bounds of one trait
-  apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`; a call whose arguments' count or
-  clauses are wrong once its function is found (`St::mf()`, E0061; `x.sort()` of a `Vec<St>`, `St` not Ord, E0277).
+  apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`. (An unstable item found alone, a wrong
+  count of arguments and a callee's clauses are rust-refuse-2-1223's, below.)
   Another code: a private associated const by a path is E0599, rustc's E0624.
   A program refused, or stopped by name: `*mut T` has not `*const T`'s methods (E0599); no autoderef through a parameter's
   `Deref<Target = [i32]>`; `A: Add<B>, A::Output: Add<B, Output = A::Output>` ends the stack; two bounds of one trait on a returned
@@ -4837,8 +4843,49 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   rust-diff-1223's). *A constant in a pattern* is found by what
   its path names (`path-const`; `S::MIN..=0` was i32::MIN whatever S's, and `m::MAX` u8::MAX, with no word), a reference's not peeled
   (pat.rs, `AdjustMode::Pass`), its value, where it is no scalar or literal, written as a pattern (`const-pattern`: literals, integer arithmetic, casts, constructors,
-  tuples, arrays, references, other constants; another refused by name: a const fn's call, a float's MIN). Left: rustc's E0658 of a
-  qualified path before a struct or tuple pattern's fields. The judge: b85 to b89b (c2r_mutability_controls).
+  tuples, arrays, references, other constants; a const fn's call by evaluation, rust-refuse-2-1223; a float's MIN refused by name).
+  The judge: b85 to b89b (c2r_mutability_controls).
+- **What rustc checks and the front did not, by error code** (rust-refuse-2-1223; rustc 1.99.1's sources, named in each file's
+  head). One smallest program was written for each code that a program without macros of its own can meet, each judged by the pinned
+  rustc; those the front ran in silence were cured or are named here. All of it only within a run with no record, as E0277's of a static.
+  *The items* (`arbace.rust.front.items`, beside the names given twice): an impl against its trait (E0046, E0049, E0050, E0053, E0185,
+  E0186, E0199, E0200, E0276, E0323 to E0326, a supertrait's and an associated type's bounds E0277); an impl's right to be (E0116, E0117, E0118, E0119,
+  E0120, E0184, E0204, E0206, E0207, E0210, E0366, E0367, E0390); a type's shape (E0072, E0081, E0084, E0128, E0262, E0370, E0392, E0587 to
+  E0589, E0690, E0692, E0732, E0740, E0770); a type as written (E0106, E0107, E0109, E0121, E0220, E0223, E0229, E0401, E0404, E0405, E0411, E0425,
+  E0573, E0576, E0782, a trait object's E0038, E0191, E0225); a private item by a path (E0603), `pub` where none may be (E0449), `const` in a trait
+  (E0379), a foreign function's parameters (E0044), an ABI (E0703), a supertrait of itself (E0391); a `break` or `continue` with no such target (E0267,
+  E0268, E0426, E0571, E0695, E0696, E0767); what a stable program may not name or write (E0658: an item or a method of a library under
+  `#[unstable]`, `!`, `auto trait`, `impl !Trait`, an associated type's default, `type A = impl T`, a qualified path before a pattern's or an
+  expression's fields; a crate with any `#![feature]` is let be where the feature is not known).
+  *A body's types* (`typeck/unmet-bounds!`): at the body's end the clauses of every function it uses, its impl's too, and of every value made a
+  trait object (E0277, E0271). *A body's expressions* (`body-check`, `exhaust`, build's patterns): the count of a call's arguments (E0057,
+  E0060, E0061), a turbofish's (E0107), a function not `const` where a constant is evaluated (E0015), `drop` called (E0040), what is assigned to
+  (E0067, E0070), a private field (E0451, E0616), a repeated value (E0277), a closure's kind and count (E0525, E0593), an operator (E0368, E0369, E0600), a value called (E0618), a
+  number's field (E0610), a pointer made wide (E0607), a pattern's and a struct expression's fields (E0023, E0025 to E0027, E0062, E0063,
+  E0532, E0784), a `match` or a `let` that does not cover (E0004, E0005: Maranget's usefulness, over the THIR patterns), an empty range (E0030, E0579),
+  a constant of a type that derives no PartialEq, or a NaN, in a pattern (rustc's errors without a code).
+  *The borrow checker without regions* (`arbace.rust.front.borrowck`, over the MIR as built): a move out of what cannot be moved from
+  (E0507, E0508, E0509), a use after a move (E0382), a second assignment (E0384), a write through a `&`, a `*const` or what is not
+  `mut`, a closure's captures too (E0594, E0596: `*x = 3` with `x: &i32` ran before), a reference to a packed field (E0793).
+  What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
+  **Left, each taken in silence unless it says otherwise**: *all that asks regions* (E0499, E0502, E0503, E0505, E0506, E0510, E0515, E0521, E0597,
+  E0621, E0716, E0373, E0310, E0195, E0261, E0582, E0637): a program that breaks only these has the meaning its text says, but may read
+  freed memory; *inference* (E0282, E0283, E0790: a type nothing tells; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
+  (E0492, E0493, E0764; E0010); E0080 is told where the constant is evaluated, not where it is unused; E0091, E0130, E0221, E0308 between two
+  closures or of a literal under a reference, E0446, E0565, E0569, E0697, E0720, E0735, E0795; E0658 of `default fn`, `#[lang]`,
+  `#[thread_local]`, `#[rustc_*]`; the lints that deny by default (`static_mut_refs`), an `extern` block not `unsafe`, a macro's fragment
+  not named. Some are refused by another code than rustc's: E0033 as E0507, E0401 as E0425 where the outer item is no function, E0423, E0424, E0433, E0434 as
+  E0425 or E0063, E0527 and E0528 as E0004, E0631 as E0277, E0689 as E0599, E0746 as E0277, E0277 of an operator as E0369.
+  *Taken now, though refused by name before*: a const fn's call and any constant of a value in a pattern (its evaluation read back as a pattern,
+  const_to_pat's valtree, `build-run/value-pattern`), `Self::C`, an alias's variant and discriminant (`Al::B as usize`, a length too), a trait method that
+  returns `impl N`, its default body too (`typeck/normalize-trait-opaque`). A library's const fn whose body the run has not (`3u32.pow(4)`
+  in a pattern) is still refused by name.
+  *Wrong answers met on the way*: a write through an index or a `*` over an overloaded deref (`x.v[0] = 2`, x: X with
+  `X: DerefMut<Target = S>`) called `deref`, not `deref_mut`; a returned `impl N + Copy` was moved, not copied; an enum's tag is
+  signed as soon as one discriminant is negative (`repr_discr`; `enum K { P = 5, R = -3 }`
+  matched `K::R` as the other arm), and codegen stopped at an exhaustive `match` of two arms one of which is -1.
+  The judge: `bin/rust-front dup-check`, test/rust/front/dup/refused-class.rs, each code's smallest program with rustc's code at its line, and
+  accepted-class.rs, what is near and valid; probes b126 to b130 (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
@@ -17520,7 +17567,10 @@ Wasm runs them. A row that one route answers otherwise is a fault.
 - **NaNs.** A float whose bits become visible is canonicalized first: a store, a reinterpret, copysign's sign, `run`'s results,
   and in simd every f32x4 or f64x2 result, lane by lane. The NaN payloads Wasm leaves open are then no difference.
 - **Families** (`-main families`). A feature's weight is 0 outside its families, so adding a family changes no other family's
-  text (checked byte for byte when around was added).
+  text (checked byte for byte when around was added, and when ref and bulk were: round 1's eleven families, seeds 0..39 each, one
+  digest before and after: the sha256 of the eleven scripts `-main gen FAMILY 0 40 40 DIR` writes, DIR/wd-FAMILY-0.wast, the
+  probes with no assertion, concatenated in the families' name order (all, around, ctl, exn, flow, gc, grow, mem, mix, num,
+  simd): 5d7185a9447d59d56ca7f65b58c1edd8eaf48adaaeb8883f1e1a1ba9ca1e6fde, at 9ab6985c76 as before ref and bulk).
 
 | family | what it adds |
 |---|---|
@@ -17530,11 +17580,13 @@ Wasm runs them. A row that one route answers otherwise is a fault.
 | all | num with the memory and tail calls |
 | gc | ctl with structs (packed fields, mutable or not), arrays, i31, `ref.test`, `ref.cast`, `ref.eq`, `ref.is_null`, `br_on_null`, `array.fill`, `array.copy`; references in locals and in a global, never a parameter or a result |
 | exn | ctl with tags, `throw` (a block's end, or under an `if`), and a `try_table` whose handler folds what it caught into `$g0`; `catch_ref`'s exception thrown again (`throw_ref`) or not; `catch_all` |
-| mix | all of the above but flow, grow, simd and around |
+| mix | all of the above but flow, grow, simd, around, ref and bulk |
 | flow | mem with `block`, `if` and `loop` taking a parameter; a loop's branch back gives its parameter again; `br_table` reaches a loop's label with values |
 | grow | mem with `(memory 0..1 1..3)`; `memory.grow` by 0, 1, 2, 3, -1, 65536 or any value, as an expression and into `$g0`; addresses within 8 bytes of the end of each page the memory may have, so a store of 1 to 16 bytes crosses it, and `state` after the trap shows whether any byte was written |
 | simd | all's memory and floats with v128: constants (a `v128.const` one time in four, else splat and replace_lane), lanes, every v128 load and store (lanes, splat, zero, extend), the shapes' unary and binary operations, shifts, bitselect, shuffle, swizzle, select |
 | around | mem with a mutable global or the memory read, then a call to an earlier function (which may write it), the read's value what the expression gives |
+| ref | exn with the tables of references (wasm-diff-2-1224): `(table $r N M funcref)` with an active and a passive segment of leaf functions, `(table $x N M externref)`; `table.get`, `table.set` and `table.fill` (in bounds, at the end, past it, with length 0 at the end and past it), `table.size`, `table.grow` (by 0, 1, 2, past the maximum for -1, any), `table.copy` overlapping and between tables, `table.init` (after `elem.drop` too), `call_indirect` through `$r`, `ref.func` of a function declared only in an `elem declare` segment, `ref.is_null`, `ref.null` both ways; under exn's `try_table`, `catch_all_ref` (never in exn); `state` gives both sizes and the null mask of the first 32 entries of each |
+| bulk | mem with bulk memory (wasm-diff-2-1224): passive data segments, `memory.fill` and `memory.copy` in bounds, at the bound, with length 0 exactly at the end (no trap) and past it (a trap), `memory.copy` overlapping both ways at the active segment (where the bytes are not zeros), `memory.init` around the segment's length, `data.drop` and `memory.init` after it (a trap unless the length is 0 at 0) |
 
 **The routes** (`bin/core-kernel wasm-diff`, bin/lib/core/wasm-diff).
 1. Each module is first a probe: its commands assert nothing, and wai's light driver shows what each one gives (its values,
@@ -17603,15 +17655,64 @@ a fault's signature being its route and its reason with the numbers taken out.
   target's `:in-order?`, binds their operands first. Its rows, managed-wasm-order.wast in managed-wasm.txt, catch it in
   seconds, and two mutants hold the rule, so no seed is kept for it.
 
+**Round 2** (wasm-diff-2-1224, 2026-12-24; built as recommended, not ruled by the user): the families ref and bulk (the table
+above), nothing of round 1 run again; round 1's eleven families' text checked byte for byte (seeds 0..39 each, one digest before
+and after every change) and its kept seeds' (kept-check).
+- **The generator's own** (cured before any route ran): ref 0 was refused by wai, "undeclared function reference" (a leaf in
+  neither segment, taken by `ref.func`): every such leaf is now in an `elem declare` segment. bulk's planted fault (memory.copy
+  reversed) failed no row of bulk 0..49: its copies ran over zeros, where both directions give the same memory; they now copy at
+  the active segment. ref's and bulk's first draws trapped too often (ref 0..29: 40 of 73 commands traps at first, 27 of 148
+  once the indices were mostly in bounds); a last retune (smaller indices, a table of funcref of 2 to 5 entries its active
+  segment filling it mostly, an externref table of 1 entry at least, table and bulk statements rarer) took ref's run commands
+  with values from 33 to 41 in 100 and bulk's from 56 to 58.
+- **The seeds** (after a7ac's fault in clojure-diff, where `seed!` made seed n+1 seed n's stream shifted one draw): `-main draws
+  FAMILY FROM COUNT` prints each seed's first draws and how many of its first 4096 its neighbour's first 4096 share. Every
+  family's seeds 0..299 share none (2026-12-24): `seed-of` mixes the seed (splitmix64's finalizer over the family's salt and the
+  seed times the golden gamma), so neighbouring streams start at unrelated states. Its plant, the state set to the salt plus the
+  seed times gamma (a7ac's fault), shares 4095 of 4096 and fails. Round 1's seeds and kept text are unchanged.
+- **The alike results** (a7ac's judge counted "failed to load alike" as equal). A module wai does not take is the generator's
+  fault, never a row (the probe's rule above), so no row is a load error alike. Each run now says its commands apart
+  (`wd_alike`): `run` with values, with no result, trapped alike (`assert_trap`: the message judged, nothing after the trap
+  run), uncaught alike (`assert_exception`), the `state` commands (values always) and modules with no command; and each
+  route's refusals by class ("refused alike"). A run of 50 modules or more fails below 20 `run` commands in 100 with values
+  (`WD_VALUE_FLOOR`; the floor built as recommended, not ruled by the user, for the three reasons after the table): seeds 0..299
+  give, per family, run commands with values / trapped / uncaught:
+
+| family | with values | trapped | uncaught |
+|---|---|---|---|
+| ctl | 635 of 743 (85%) | 108 | 0 |
+| num | 621 of 744 (83%) | 123 | 0 |
+| flow | 529 of 745 (71%) | 216 | 0 |
+| all | 538 of 758 (70%) | 220 | 0 |
+| mem | 495 of 751 (65%) | 256 | 0 |
+| simd | 489 of 747 (65%) | 258 | 0 |
+| exn | 481 of 743 (64%) | 62 | 200 |
+| around | 470 of 746 (63%) | 276 | 0 |
+| bulk | 432 of 740 (58%) | 308 | 0 |
+| ref | 314 of 751 (41%) | 289 | 148 |
+| mix | 278 of 749 (37%) | 400 | 71 |
+| gc | 278 of 769 (36%) | 491 | 0 |
+| grow | 276 of 751 (36%) | 475 | 0 |
+
+  No `run` gives no result and no module lacks a command; every `state` gives values. The floor is below the lowest family
+  (36: grow's accesses across a page's end and gc's casts trap by design) and the lowest script of 50 seeds (25, mix 200..249),
+  so a family as drawn passes; below a fifth, four runs in five trapped or threw alike. A run of fewer modules is counted, not
+  judged. Its control: ctl 0..49 with `WD_VALUE_FLOOR=90` fails (80 in 100).
+- **The runs** (the retuned text, ref and bulk 0..299, 50 a script, every route; ended 2026-12-24 02:07 UTC): no fault, nothing
+  refused. ref: eval 24 s, managed 101 s (300 units compiled, 2391 rows, every one the evaluator's), flat 280 s (2091 verdicts
+  equal, evaluated and native; the floor held, its cut exits §58.3's). bulk: eval 15 s, managed 55 s (300 compiled, 2388
+  rows), flat 194 s (2088 equal). Before the retune both had run so as well (2207 and 2121 flat verdicts), the flat route failing
+  only the floor's cut kind until it was renewed (§58.3). The planted faults: §22.21's kept check below.
+
 **The kept check**, as mlir-diff's (§35.14): the fewest seeds that catch each fault found and one planted fault per route,
 each route's seed and plant in its own step's lists, so nothing runs twice. One fault the families found was a route's wrong
 answer on a module, fault 2 (managed's), and its rows reduced from the seeds hold it in managed-wasm's sample; fault 1 and the
 harness's race are held by managed-wasm's sample and by the judge's controls.
 - **core-wasm's step**, after `bin/core-kernel wasm`: `bin/core-kernel wasm-diff --kept`, at most 30 s (6 s on arm64, 2026-12-23).
   - test/core/kernel/wasm-diff-kept.wast and wasm-flat-diff.wast must be the generator's text of the seeds of
-    wasm-diff-kept.txt (mem 2) and wasm-flat-diff.txt (around 10) (kept-check: the pinned scripts, their assertions made
+    wasm-diff-kept.txt (mem 2, bulk 38, ref 44) and wasm-flat-diff.txt (around 10) (kept-check: the pinned scripts, their assertions made
     probes again, line by line). A pinned script that is not the generator's text fails.
-  - wasm-diff-kept.wast (mem 2: a trap and its message, results not zero), and wasm-diff-rows.wast after it (each fault
+  - wasm-diff-kept.wast (mem 2: a trap and its message, results not zero; bulk 38; ref 44), and wasm-diff-rows.wast after it (each fault
     reduced to a row; none of the generator's faults was wai's or the evaluator's, so there is none yet), must pass on wai
     and the evaluator.
   - The judge's own controls run over that run's rows, the managed and the flat route's rows wai's own. Each of five edits
@@ -17619,8 +17720,22 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     message's row taken out, and wai's run and every route cut after the script's second command (W3; cut after the tenth,
     mem 2's seven rows were never cut and the control passed). One edit must be no fault: a trap's command refused `gc` on
     flat, without its message's row.
-  - The evaluator's planted fault, its units with an `i32.add` made a `sub`, must fail rows (mem 2's memory checksum
-    steps its address by an add).
+  - One run at a time in `$work/wasm-diff`: each run holds `$work/wasm-diff.lock` (flock, beside the directory it removes), and a
+    second fails at once by name, "W is in use by PID P". Two runs sharing it had broken each other silently (2026-12-24 01:35,
+    the kept check beside a flat run: the flat run's scripts gone). Its control: a second run started from the kept check must
+    fail so (12 s with it; with the lock taken out the control fails, the second run going on). Built as recommended, not ruled
+    by the user.
+  - The evaluator's planted faults (`wd_plants`), one a kept family's, each over the same script and each failing rows of its
+    own family's seed (a plant whose rows are all another seed's says nothing of its family's code): mem 2's units with an
+    `i32.add` made a `sub` (mem 2's memory checksum steps its address by an add); bulk 38's `memory.copy` with its destination
+    and source swapped (its overlapping copy over bytes that are not zeros); ref 44's `table.set` into the table of externref
+    (state's null mask of the table of funcref). Since wasm-diff-2-1224 (18 s on arm64, ended 2026-12-24 02:07 UTC: 6 rows, 3 of them
+    mem's; 3, all bulk's; 3, all ref's; 9 s at 01:38 with bulk 32 and ref 25, before the retune below).
+  - The gaps of the other routes' plants (a073's reading, 2026-12-24): managed's is held since by `wasm-copy-swap` (below); flat's
+    is open. wasm-flat's fixtures have no memory.init, data.drop or elem.drop, and wasm-flat-diff.wast holds around 10 alone:
+    ref's and bulk's operations run natively only in the random scripts of wasm-diff's flat route, no plant of the flat
+    lowering on them. Adding bulk 38 and ref 44 to wasm-flat-diff.txt moves the fixture's floor line on both ISAs (amd64's only
+    measurable there) and its controls' step: left to a branch of its own.
 - **core-wasm-flat's step**: wasm-flat-diff.wast (around 10: a global read below a call that writes it) is a fixture of
   `bin/core-kernel wasm-flat --controls`: evaluated and native, every function native, every row passing. wasmflat's
   `keep-reads` must fail its rows 3, 5 and 7 evaluated (with reenter's 11 to 13), and natively: `native:keep-reads`, a line
@@ -17634,6 +17749,9 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
   (its three `state` rows, the checksum's step and bound moved: out of bounds). around 10 is not kept there: under `wasm-k32`
   (every i32 constant one more) it does not end, a counted loop whose counter starts at 2 counting 3, 1, -1, ... (stopped by
   hand past 135 s). Fault 2's rows, managed-wasm-order.wast, are in the same list, with their two mutants (§32.50).
+  Since wasm-diff-2-1224 the kept script holds bulk 38 and ref 44 too, both compiled; the sample's control `wasm-copy-swap`
+  (memory.copy's destination and source given to the evaluator's step swapped, managedc's lowering of a copy being that step)
+  over it must give other verdicts, bulk 38's alone having a copy (a073's reading: no managed plant held copy or table operations).
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
@@ -35208,26 +35326,61 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   subobject, `m.A2::v` of a base held twice (`naming-class.cpp`); a lambda's pointer to function hands its by-value parameters on, no
   second copy (`lambda-pointers.cpp`); an expression of
   type `std::nullptr_t` is evaluated before it is a null pointer (`null-pointer-values.cpp`); an ill-formed operand of `decltype` takes a
-  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`).
+  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`);
+  a private or protected member, base or member type is ill-formed where the program asks, though not in the class, its friends and
+  derived classes (`access-requirements.cpp`, `access-friends.cpp`); an array's qualifiers are its elements', a const reference to a
+  bit-field binds a temporary (`array-qualifiers.cpp`); `Bs(k)...` initializes each base (`pack-mem-initializers.cpp`); a partial
+  specialization's members defined outside it are never the primary's (`partial-members.cpp`); `#__VA_ARGS__` keeps the spaces around
+  its commas (`variadic-strings.cpp`); a member that a using-declaration names is judged by the using-declaration's
+  access in its class (`access-using-declarations.cpp`); a non-static member is named with no object where nothing is evaluated, `decltype(S::m)`, and a member
+  typedef names the next specialization without making it (`unevaluated-members.cpp`).
+- **A non-type template argument has a type** (CPD-5): of a placeholder parameter (`auto`, `auto *`, `auto &`, `decltype(auto)`, `C auto`) the one
+  its expression gives, so `A<1>`, `A<1u>` and `A<true>` are three classes; deduced with the value and equal to the parameter's
+  ([temp.deduct.type]/13, /20); a constrained placeholder that it does not satisfy takes the candidate out (`nttp-auto-values.cpp`,
+  `nttp-auto-addresses.cpp`, `nttp-auto-deduction.cpp`, `nttp-auto-constrained.cpp`). A value is a number, a function, a member, or an address in a static object
+  with its offset; of a class type it is one const object a value, `_ZTAX...E` (`nttp-class-values.cpp`). A parameter's type is also a class deduced from the
+  argument, `template <std::array A>`, and an argument deduces the parts of its parameter's type, `template <class C, class T, T C::*M> struct
+  X<M>` (`nttp-deduced-types.cpp`). The names are clang 23's, `TnDa` among them.
+  An explicit specialization's literal is found as written, `K<5l>`, `K<0xAlu>`, `K<unsigned(3)>` (`nttp-literal-specializations.cpp`).
+- **A pack's name inside an expansion around it is one element** (`T` in `f(box<T>...)`), at any place of an argument list, and a
+  fold-expression is evaluated in a template argument (`eif_t<(same<T, U> && ...), int>`; `pack-elements-and-folds.cpp`).
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
-constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
-ones; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+constexpr object of a class read as a constant; a goto out of a scope with destructors; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
 
+Two questions on a placeholder that the compilers answer differently, and the text that decides. `template <int X> struct A<X>` of
+`template <auto X> struct A` does not take `A<'c'>`: the argument's type is the one its expression gives, char ([temp.arg.nontype]/1), and a deduction
+whose value has another type than its parameter fails ([temp.deduct.type]/20). `template <auto N> void f(int (&)[N])` gives N the type
+`std::size_t`, the type of an array's bound in a deduction ([temp.deduct.type]/18).
+
+A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
+template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
+
 **Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
 ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
 `int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: what a private base forbids
-(`A *a = p`, `p.x`, `std::is_convertible_v<P *, A *>`), and a private member named, `decltype(std::declval<Y &>().x)` or `&Y::x`; a member function's `&` or `&&` against the object's category; `&A::b` of a
+and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a private member asked for by a
+function template that shares its name with a friend function of the class; a member function's `&` or `&&` against the object's category; `&A::b` of a
 bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
 that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
 `int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
-literal for a `char *`, GNU's extension, which outside a requirement is refused by name; a pointer to an
-array converted to one of volatile elements (`f(volatile int (*)[3])` of `&a`: refused, and beside `f(...)` the wrong one is chosen); `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's.
+literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
+`decltype((f))` of a function f is a pointer's type, not a reference's. Said accessible though not: an enumerator through a private base, a private
+`operator new`, a private destructor in a delete-expression, and a private member of a class with a friend function, asked for by a concept or a variable template.
+
+Silent in any program, for the next branch: an expansion inside another of the same pack, `il<(N + il<N...>::s)...>`, whose inner `N...` is taken
+for the one element; `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a partial
+specialization for `R(X...) noexcept`, taken for `int(int)` too; and a constrained member function beside an unconstrained one declared after it, which
+is then called.
+
+**One rule where g++ and clang++ differ.** `f({b})` with b an object of an aggregate B that has `operator int`, for `f(B)` beside
+`f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++
+15.2 takes the initializer_list. `q({1})` for `q(int)` beside a `std::initializer_list` of a class made from an int is the same question, and
+there ours is g++'s, the initializer_list, clang++'s q(int). The random programs' judge drops such a program, its compilers disagreeing.
 
 **Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
 and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
@@ -35238,14 +35391,15 @@ taken by `int *`, then refused. One rule for both is a later branch's, with the 
 
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second
-operand not substituted when the first decides ([temp.constr.op]/3-4). One asymmetry stays: in the code generator a disjunction's first
-operand whose substitution fails is false and the second decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++
-has it; the checker still takes that failure for the whole constraint's, not satisfied, its explanation kept, until a branch renews its records.
+operand not substituted when the first decides ([temp.constr.op]/3-4). In `A || B` an operand whose substitution
+fails is false and the other decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++ has it; in the checker each operand is
+judged with its own explanation, told when both fail (cpp-diff-3-1223).
 
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
-than the three roads to run; **CPD-4** the wide run is no step of any tier.
+than the three roads to run; **CPD-4** the wide run is no step of any tier; **CPD-5** a template argument's type is the code generator's
+alone (the checker keeps its values, its records unchanged), and where clang's and g++'s names of an argument differ ours are clang's.
 
 ## 52. Random class files against HotSpot (class-diff-1223)
 
@@ -36595,7 +36749,54 @@ record allows.
 A kinds hold sees neither counts nor entries, by design (a random program's numbers are its own): a kind's steps a thousand times
 over hold. And a list's scripts are summed and judged as the one family `wasm`, whatever families drew them: the eleven families
 share one kinds line, and a kind any family leaves is allowed for all (a300's NF3). A family the templates cover wholly is
-written by hand, `["random FAMILY" :ISA ""]`: renew writes the kept lines alone.
+written by hand, `["random FAMILY" :ISA ""]`; a family's kinds line renew writes from wasm-flat's observed line (below).
+The call's cut exits are one kind (wasm-diff-2-1224, built as recommended, not ruled by the user): nf_kinds reads
+`core.call-indirect(cut:LEFT-OUT/ALL)` as `core.call-indirect(cut)`, its steps summed, while the line printed keeps the numbers,
+so a reader sees how many candidates were cut. The numbers are the harness's, not a family's: a flat script of fifty
+wasm-diff modules puts every function its tables hold into one call_indirect's candidates, past the emitter's max-tcands
+(native.ae), and the call takes its named exit to the evaluator, no wrong answer. ref 0..299 cut six counts (134/198 to
+160/224, 141/205 among them) and bulk 0..299 six others (109/173 to 125/189), each script its own, as first drawn (after the
+retune of §22.21's round 2, ref 198 to 222 candidates, bulk 172 to 190, the line held without another renewal). A kept unit's line holds the
+kind's steps like any other kind's (more cut steps a rise); a random family's line holds the kind alone (renewed --rise by
+name from bulk 0..299's observed line, ref's the same; ref and bulk 0..299 then held on the flat route). wasm-flat writes the
+family's line as its run would renew it (`W/native-floor.observed`, the record's kinds and the run's in name order: a kinds
+line never falls), and `bin/core-kernel native-floor renew --rise FILE "random wasm"` takes it, by name, a kind the record
+lacks being a rise (`renew` without `--rise` refuses it). nf_selftest's rows: a cut kind with other numbers held (a kept line
+and a family's), its steps risen a rise, a call whole in a kept line and cut now a rise (a kind not recorded, the steps as
+many: main's condition), flat.load beside it still a kind not recorded, the family's line refused but by
+`--rise` (the first three failing first with the numbers kept in the kind).
+**The cut held by its cause** (a073's F1 on wasm-diff-2-1224, built as recommended, not ruled by the user). Held by its name
+alone, the kind let any cut of any call hold on a random line: a073's mutant, the emitter's max-tcands 64 made 16, cut calls
+of 20 to 34 candidates that were whole (`cut:14/30`, `cut:18/34`, 155 more steps of the evaluator over ref 0..49), and the
+line held, status 0; a call of 9 candidates cut 1, or 204 of 205 left out, held too. Now the random line's kind is
+`core.call-indirect(cut past T)`, T the bound as the record states it (64, max-tcands), and nf_allow allows a run's
+`core.call-indirect(cut:N/M)` only when M > T and N = M − T; any other cut is "a kind not recorded: ... (not a cut past T)", and
+a moved bound fails because T is the record's, not the code's. max-site-code has no share on wasm for a call of at most two
+v128 parameters: a wasm function's plan takes no aggregate, and site-cost charges 48 a candidate and 4 a limb of a wide
+argument, 8 a v128, so with two v128 parameters 64 candidates come to 4096 at most, its bound (wasm-diff's generator writes
+i32, i64, f32 and f64 parameters alone, v128 only as locals: 3072). A cut max-site-code makes first (three v128 parameters: 72
+a candidate, 56 kept of 69, cut:13/69; a073's M1 on 310f780b17) leaves more than M − T out and fails, a false rise but a loud
+one; no generated call makes it, and nf_selftest holds it a rise. One line a key and one bound a line (a073's M2): a key's
+second line, or a line's second bound, is refused by name ("two lines for ...", "two bounds (16, 64) for ..."), never read by
+its first; the lines are counted by the awk that matches them, so the empty form ("", none: the templates cover the family) is
+one line (a656's F1 on fcf2a3b95f). nf_allow's observed line writes the run's cuts as
+`(cut past M − N)` when every cut gives one value, else each as it came (a line no record can hold, which renew refuses by name,
+"cuts of two causes (...): renew refused", the record left as it was; a656's F3 at 8b30195dd3); a run with no cut keeps the
+record's bound (a kinds line never falls; a656's F2: it was dropped). nf_selftest's rows: 141/205
+and 160/224 held; 1/9, 204/205, 14/30 and 5/70 not cuts past 64; a record with the bare kind `core.call-indirect(cut)` holds
+no cut (each failing first with the kind held by its name); B2 and B3 refused by name (each failing first, read by its first
+bound), S1 a rise, the empty form held for a run of no step and a step not recorded, a run with no cut keeping the bound
+(each of a656's failing first at fcf2a3b95f), and cuts of two causes (141/205 and 13/69) not renewed, the record unchanged
+(failing first at 8b30195dd3). The control of a run (`wasm_floor_cut`, in wasm-flat `--controls`,
+or alone `bin/core-kernel wasm-flat --floor-cut`): wasm-diff-kept.wast emitted with the emitter's own `icall-max8` (the bound
+8) and run natively, must fail by "not a cut past 64" (`cut:3/11`; its floor line alone is judged, not its verdicts). The record's arm64 line was renewed `--rise`
+by name from ref 0..49's flat route (25 a script: 99 and 106 candidates). At the cure (2026-12-24, by date -u 02:59 to 03:03): the
+control not held by its cut, nf_selftest ok, `--kept` passed in 11 s, ref 0..49 on the flat route held (cut:35/99, cut:42/106) in
+74 s, and managed-wasm over the kept script alone 25 rows the evaluator's, 3 not under `wasm-copy-swap`.
+amd64's line was renewed the same way (2026-12-24) from ref and bulk 0..49's flat routes, each failing first by the cut kind alone:
+ref cut:35/99 and cut:42/106 as on arm64, bulk cut:22/86 and cut:24/88. ref run again is held; bulk's reports are held by the line.
+A kept unit's line (nf_hold) still sums the kind's steps under `core.call-indirect(cut)`: a cut of another call with as many
+steps holds there (a073's P3). No kept line holds a cut today; one that comes should name its call's numbers.
 The fixtures held are those of the list (W/fixture.txt), each by its report: a fixture no unit was made of is "no report", and
 the count held is checked against the record's `wasm-flat` lines ("9 fixtures held, the record's 9"; failing first, a fixture
 dropped from the units: the old loop held 8 and passed, a300's NF6). The floor's controls run on wasm-flat-diff.wast alone.
@@ -36751,6 +36952,30 @@ are built as recommended, not ruled by the user.
   `llvm-fp-float-dec.ll` (0.8, 0.1 by its hex form, and 1.000000059604644785390625, above a tie, 0x3f800001) runs on all three
   roads to llubi's output, `llvm-fp-float-over.ll` (3.5e+38) and `llvm-fp-float-under.ll` (1.0e-46) required refused by both.
   Built as recommended, not ruled by the user.
+- **An exponent of any size** (x87-inf-1224): a decimal's power of ten is read from its text (arbace.cpp.lower's dec-scale, the
+  first digit that is not 0 and the exponent as a BigInteger) before any parse, as BigDecimal threw "Exponent overflow." on an
+  exponent outside an int (`float 1.0e-2147483649`: the direct road's emission threw, the composed path's lowering crashed). A
+  float's or a double's decimal past 10^400 either way overflows or underflows without a parse; one inside is rounded once at
+  its type and refused when it gives an infinity or 0 (decimal-value, both roads'); a significand of zeros is 0 whatever its
+  exponent, as LLVM's. A double's overflow and underflow are refused now too (LLVM 23 refuses `double 1.0e400`, which both roads
+  took as an infinity). An x86_fp80's decimal past its range (a power of ten above 4932 or below -4951) is refused the same way,
+  before BigDecimal; inside those powers (a9a3's X1: the powers alone passed 1.2e4932 and 1.0e-4951, which LLVM refuses, the
+  composed path ran them as an infinity and 0 and the direct road refused them as direct/wide) by the value after rounding
+  (arbace.cpp.lower/fp80-range, both roads'): at least the largest value plus half its unit, (2^65 - 1) * 2^16319, overflows
+  (1.18973149535723176506e4932 does, ...505e4932 rounds to the largest, as llvm-as 23.1.5 has them), at most half the least
+  subnormal, 2^-16446, underflows (1.8225e-4951 does, 1.8226e-4951 rounds to the least subnormal). A subnormal one is still refused by
+  the direct road as direct/wide, as before. Each refusal names its overflow or underflow, and the check reads the word:
+  `llvm-fp-huge-over.ll`, `llvm-fp-huge-under.ll`, `llvm-fp-double-over.ll`, `llvm-fp80-huge.ll`, `llvm-fp80-over.ll` (1.2e4932)
+  and `llvm-fp80-under.ll` (1.0e-4951), required refused by both (direct/float, float-format), like `llvm-fp-float-over.ll` and
+  `-under.ll`; `llvm-fp80-edge.ll` (...505e4932) runs on all three roads to llubi's output. Built as recommended, not ruled by
+  the user.
+- **A classification native given an x86_fp80** (x87-inf-1224): clang's call of a builtin it does not know, declared implicitly,
+  `call i32 (x86_fp80, ...) @__builtin_isinfl` (tx-O0.pr39228, which aborted on every road: ci's native read the double the
+  argument does not have, 0.0). The direct emission classifies the operand by is.fpclass's reading of its bits (`wide-native-call`:
+  isnan, isinf, isinf_sign, isfinite, isnormal, signbit, fpclassify and isunordered, and the float and long double spellings of
+  ci's table); the composed path's C builder by the value as passed (doc/c/SPEC.md, "The classifications of a wide operand").
+  `llvm-fp80-classify.ll` (nine values, eight classifiers) runs on all three roads; its control `wide-native-as-is` (the call left
+  to the native) fails it on ci and on the evaluator. Built as recommended, not ruled by the user.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.

@@ -637,6 +637,9 @@
   (let [usize (max 1 (csize (:t m))) pos (long (or (:bitoff m) 0)) n (long (:bits m))]
     {:unit (case (long (if (> (+ pos n) (* 8 usize)) 8 usize)) 1 "u8" 2 "u16" 4 "u32" "u64") :pos pos :n n :signed signed?}))
 
+(def ^:private fault (or (System/getenv "CGO_FAULT") (System/getenv "C2R_FAULT")))
+(defn- fault? [nm] (= fault nm))
+
 (def ring-heads
   "The integer operators whose low N bits are those of the operands' low N bits."
   '#{+ - * bit-and bit-or bit-xor})
@@ -646,12 +649,14 @@
   N-bit arithmetic cannot show: its value converted, stored, passed, returned or tested; an operand of + - * & | ^ or a
   comparison beside an operand of 64 bits of its own (the operation is then 64-bit in gcc too); a shift's count; the value
   of a compound assignment of + - * & | ^ << >> (the result converted to the target's type); a compound assignment to it
-  of + - * & | ^ << or ++ -- (the store keeps the low N bits, which wrap alike). Any other use is machine: an N-bit
-  value is an operand of arithmetic at its own width (bitfld-3)."
+  of + - * & | ^ << or ++ -- (the store keeps the low N bits, which wrap alike). Its value is a read's, and an assignment's to it.
+  Any other use is machine: an N-bit value is an operand of arithmetic at its own width (bitfld-3), or switched on."
   [walk]
   (let [prod (into {} (for [[o] walk r (results o)] [r o]))
         nbit-place? (fn [o] (and o ('#{place.member place.arrow} (op-nm o)) (nbit-field? (:member (:c.res (attrs o))))))
-        nbit-load? (fn [o] (and o (= 'flat.load (op-nm o)) (nbit-place? (get prod (first (operands o))))))
+        ;; the field's value: read, or what an assignment to it is (`(s.b += 3) - 9`; CGO_FAULT nbit-stored: a read alone)
+        nbit-load? (fn [o] (and o ((if (fault? "nbit-stored") '#{flat.load} '#{flat.load flat.store flat.update}) (op-nm o)) (first (results o))
+                                (nbit-place? (get prod (first (operands o))))))
         own-64? (fn [o] (and o (not (nbit-load? o)) (not (and (= 'num.conv (op-nm o)) (:implicit (attrs o))))
                              (#{:long :ulong :llong :ullong} (:k (chk/unq (or (:c.type (attrs o)) (:c.lit-type (attrs o))))))))
         upd-op (fn [o] (case (:c.head (attrs o)) (inc! dec!) '+ (get (:c.data (attrs o)) 2)))
@@ -672,6 +677,7 @@
                 :else (bad! "an operand at its own width")))
             flat.update (when-not (contains? (into ring-heads '[<< >>]) (upd-op u)) (bad! "an operand at its own width"))
             scf.yield (bad! "a branch's value")
+            scf.switch (bad! "switched on") ; (its constants are converted to the N-bit type)
             (when (and (symbol? (op-nm u)) (.startsWith (name (op-nm u)) "num."))
               (bad! "an operand at its own width"))))))))
 
@@ -814,9 +820,6 @@
 ;; 6.7.11p20 leaves it open). A range's value stands in a leaf an element and is evaluated once in C: held-values names those a raiser
 ;; binds. Faults (CGO_FAULT): init-designator (test/core/kernel/cgo-inits.c), a designator's element is put one place on; range-reread
 ;; (test/core/kernel/c-init-once.c), a value only read is not held
-
-(def ^:private fault (or (System/getenv "CGO_FAULT") (System/getenv "C2R_FAULT")))
-(defn- fault? [nm] (= fault nm))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a constant's conversion and a switch's type (core-diff-1223's cures in both raisers, one text since cfacts-4-1223)
