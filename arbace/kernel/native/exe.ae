@@ -24,6 +24,7 @@
   (:require [arbace.asm.elf :as elf]
             [arbace.asm.link :as link]
             [arbace.kernel :as k]
+            [arbace.kernel.c :as c]
             [arbace.kernel.native :as n :refer [refuse lng ins! label! deflabel! br! slot-st! slot-ld! return! env-cur-base env-sp
                                                 env-lo env-arena-lim env-fslots env-wslots env-fflags env-round env-tls
                                                 record-words *items* *isa-state*]]
@@ -103,13 +104,17 @@
                   (when (> (- e (long rodata0)) 0x4000000) (refuse "flat.static" nil "read-only data beyond 64 MiB"))
                   (recur more (assoc m id p) dn dend e tls))
               2 (recur more m dn dend rn (conj tls [id size al]))
-              (let [p (align-up dn al)
+              0 (let [p (align-up dn al)
                     [p dend] (if (or (zero? (long dend)) (> (+ p size) (long dend)))
                                (let [base (if (zero? (long dend)) (align-up dn page) (+ (align-up dend page) (long page)))]
                                  [(align-up base al) (+ base (align-up (max (+ size al) 0x100000) page))])
                                [p dend])]
                 (recur more (assoc m id p) (+ (long p) (max 1 size)) dend rn tls))))
-          "flat.static-alias" (recur more (assoc m (lng (:static a)) (+ (long (or (m (lng (:of a))) 0)) (lng (:offset a)))) dn dend rn tls)
+          ;; a thread-local object has no one address, and one not yet placed none (engine-silent-1224: address 0)
+          "flat.static-alias" (let [at (or (m (lng (:of a)))
+                                           (refuse "flat.static-alias" nil "static " (lng (:static a)) ": an alias of static " (lng (:of a))
+                                                   (if (some #(= (lng (:of a)) (first %)) tls) ", which is thread-local" ", which has no address before it")))]
+                                (recur more (assoc m (lng (:static a)) (+ (long at) (lng (:offset a)))) dn dend rn tls))
           "flat.static-at" (recur more (assoc m (lng (:static a)) (lng (:address a))) dn dend rn tls)
           (recur more m dn dend rn tls))))))
 
@@ -1261,7 +1266,7 @@
   "The unit of the file f: a unit's text, or a node program's (.nodes) raised."
   [^String f]
   (let [t (slurp f)
-        u (k/read-unit (if (.endsWith f ".nodes") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) t (.getName (java.io.File. f))) t))]
+        u (c/read-flat (if (.endsWith f ".nodes") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) t (.getName (java.io.File. f))) t))]
     (when (seq (:problems u)) (refuse "native" nil "the unit: " (first (:problems u))))
     u))
 
