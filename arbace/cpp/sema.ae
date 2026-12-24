@@ -7180,7 +7180,9 @@
                          (or (< (long *cxx-year*) 17) (empty? (:inherits-ctors c)))
                          (or (>= (long *cxx-year*) 17) (empty? (:bases c)))
                          (or (>= (long *cxx-year*) 14) (not-any? #(and (not (:static %)) (:init %)) (:fields c))))
-                    (not (:user-ctor c)))
+                    ;; (cpp-small-1224, the code generator: no inherited constructor since C++17: `I i(b)` of `struct I : B { using
+                    ;; B::B; }` and a B had been taken as an aggregate's base initialized)
+                    (and (not (:user-ctor c)) (or (checking?) (< (long *cxx-year*) 17) (empty? (:inherits-ctors c)))))
                   (empty? (:ctor-tmpls c)) (not (abi/dynamic? id))
                   (every? #(= :public (:access %)) (:fields c))
                   (every? #(= :public (:access %)) (:bases c)))))))
@@ -11115,7 +11117,10 @@
   subobject's member that access or an ambiguity takes away is not judged."
   [f id]
   (let [c (abi/cls id)
-        kind (cond (= :dtor (:kind f)) :dtor (and (= :ctor (:kind f)) (empty? (:ps (:ty f)))) :default
+        ;; (cpp-small-1224: an inheriting constructor initializes the subobjects as a default one, but the base it inherits from and
+        ;; the virtual ones its :inh-vb constructs, [class.inhctor.init]/1)
+        inh (when (:inh-from f) (into (set [(:inh-base f) (:base (:inh-vb f))]) (keys (:mid (:inh-vb f)))))
+        kind (cond inh :default (= :dtor (:kind f)) :dtor (and (= :ctor (:kind f)) (empty? (:ps (:ty f)))) :default
                    (copy-ctor? f id) :copy (move-ctor? f id) :move (copy-assign? f id) :assign (move-assign? f id) :massign)
         fields (remove :static (:fields c))
         elem (fn [t] (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))
@@ -11146,7 +11151,8 @@
            (or (and (#{:copy :assign} kind) (:implicit f) (moved? id))
                (and (:lambda c) (= :default kind) (or (< (long *cxx-year*) 20) (seq fields)))
                (and (:lambda c) (#{:assign :massign} kind) (or (< (long *cxx-year*) 20) (seq fields)))
-               (some #(sub-bad? (:cls %)) (:bases c))
+               (and inh (or (gone? (fnd (:inh-from f))) (some #(and (contains? inh (:cls %)) (some-> (dtor (:cls %)) gone?)) (:bases c))))
+               (some #(and (not (contains? inh (:cls %))) (sub-bad? (:cls %))) (:bases c))
                (some (fn [fl] (let [t (:ty fl) k (sub t) e (elem t)]
                                 (cond k (and (not (and (= :default kind) (:init fl)))
                                              (or (sub-bad? k) (and (:union c) (not (and (= :default kind) (some :init fields))) (variant-bad? k))))
@@ -13882,7 +13888,10 @@
           ;; (CP330 (a), the code generator: the class's inheriting constructor for the chosen base constructor, called
           ;; with the arguments as that constructor's own would be, [class.inhctor.init]/1)
           ;; (a constructor inherited through a base that inherits it: that base's inheriting constructor first, cpp-s4)
-          (some #{fid} inh) (let [d (inherit-through! id fid)] {:i :ctor :fn d :args (call-args (fnd d) args ctx)})
+          (some #{fid} inh) (let [_ (cx-ctor-access! ctx {:i :ctor :fn fid}) ; (where the program asks: the base's member, [namespace.udecl]/19)
+                                  d (inherit-through! id fid)
+                                  _ (when (gone? (fnd d)) (fail :overload "call to a deleted function " (:name (abi/cls id)) " (inherited from " (:name (fnd fid)) ")"))]
+                              {:i :ctor :fn d :args (call-args (fnd d) args ctx)})
           ;; (cpp-s11: a trivial copy or move from a braced list, `T x({...})`, copies the list's temporary, [over.ics.list]:
           ;; the list initializes it, and the initialization is that temporary's)
           ;; (cpp-indep, the checker: that parameter's initialization a copy-list-initialization, [over.match.list]/1 with
@@ -13962,7 +13971,9 @@
         fid (first cands)
         ;; (fault-classes-1223: where the program asks, [dcl.fct.def.delete]/2)
         _ (when (and fid (asks?) (gone? (fnd fid))) (fail :overload "call to a deleted function " (:name (fnd fid))))
-        fid (if (and fid (not= id (:cls (fnd fid)))) (inherit-through! id fid) fid)]
+        fid (if (and fid (not= id (:cls (fnd fid)))) (inherit-through! id fid) fid)
+        _ (when (and fid (:inh-from (fnd fid)) (not (checking?)) (gone? (fnd fid)))
+            (fail :overload "call to a deleted function " (:name (abi/cls id)) " (inherited from " (:name (abi/cls (:inh-base (fnd fid)))) ")"))]
     (if (and (nil? fid) (checking?)
              (or (:cx-inst-refused (abi/cls id))
                  ;; (cpp-sema-tmpl: or one of whose members' declarations its error left out, the member's error the one:
@@ -14110,7 +14121,7 @@
     (if (and (= 1 (count items)) (abi/class? u) (= (class-id (:ty (first items))) (:id u)))
       src
       (let [[out r] (binding [*cx-elide-off* (or *cx-elide-off* (boolean (:paren src)))
-                              *cx-no-elide* (and (checking?) (boolean (:paren src)))] (elide-agg u items))]
+                              *cx-no-elide* (boolean (:paren src))] (elide-agg u items))]
         (if (seq r) src (assoc src :items out))))))
 
 
@@ -14461,7 +14472,8 @@
         ;; (cpp-sema-rest4, the checker: one expression for an array that is no string literal for an array of characters, C++20's
         ;; parenthesized initialization of the array too, [dcl.init.general]/16.3 before /16.5: `int a4[]("raccoon");`, its element
         ;; copy-initialized from the literal, GCC's "invalid conversion"; cpp2a/paren-init11.C)
-        (and (= 1 (count src)) (checking?) (>= (long *cxx-year*) 20) (abi/arr? tu) (map? (first src))
+        ;; (cpp-small-1224: the code generator's too)
+        (and (= 1 (count src)) (>= (long *cxx-year*) 20) (abi/arr? tu) (map? (first src))
              (not= :init-list (:op (first src)))
              (if (= :str (:op (first src)))
                (not (#{:char :schar :uchar :char8 :wchar :char16 :char32} (abi/bn (abi/unq (:of tu)))))
@@ -14471,7 +14483,7 @@
         ;; (cpp-sema-rest3, the checker: C++20's parenthesized initialization of an array, [dcl.init.general]/16.5 (P0960R3): the
         ;; elements copy-initialized from the expression-list in order, as a braced list's without brace elision or the
         ;; narrowing check -- a mem-initializer's too: init/array28.C's `x(Foo(4), Foo(5))` of `Foo x[2]`)
-        (and (checking?) (>= (long *cxx-year*) 20) (abi/arr? tu) (not-any? #(= :init-list (:op %)) src))
+        (and (>= (long *cxx-year*) 20) (abi/arr? tu) (not-any? #(= :init-list (:op %)) src))
         (init-for t {:op :init-list :items (vec src) :paren true} ctx :list)
         :else (fail :init "several values for a scalar"))
       (nil? src)
@@ -14506,7 +14518,7 @@
               ;; (cpp-sema-tmpl, the checker: [dcl.init.aggr]/9 (C++23 /10), a braced list holds no more initializer-clauses than
               ;; the array has elements: GCC's "too many initializers for 'const short int [1]'", a mem-initializer's too;
               ;; cpp0x/initlist21.C's `data {1,2}` of `const short data[1]`; no GNU designator among them)
-              _ (when (and (judging?) (integer? (:n tu)) (> (count items) (long (:n tu))) (not (:vla tu))
+              _ (when (and (integer? (:n tu)) (> (count items) (long (:n tu))) (not (:vla tu))
                            (not (and (= 1 (count items)) (= :str (:op (first items)))))
                            (not-any? #(and (map? %) (or (:desig %) (:index %) (:range-desig %))) items)
                            (not (:desig src)))
@@ -25456,7 +25468,10 @@ protected:
                                                     ;; (cpp-decl2: a member defaulted on its first declaration that the subobjects'
                                                     ;; overload resolution surely deletes, analyze-implicit*'s :cx-defaulted-delete)
                                                     (and (checking?) (:defaulted (fnd id)) (:cx-defaulted-delete (ex-data e)))
-                                                    (and (:implicit (fnd id))
+                                                    ;; (cpp-small-1224, the code generator: one defaulted on its first declaration as an
+                                                    ;; implicit one, [dcl.fct.def.default]/5: `H() = default;` over a member without a default constructor)
+                                                    (and (or (:implicit (fnd id))
+                                                             (and (not (checking?)) (:defaulted (fnd id)) (not (:ool-defaulted (fnd id))) (not (:out-of-line-default (fnd id)))))
                                                         (or (= :overload (:codegen/refused (ex-data e)))
                                                             ;; ([class.default.ctor]/2.5: a member or base with no default
                                                             ;; constructor deletes the implicit one; CX12)

@@ -1181,11 +1181,20 @@ checker's r31-array-bounds.C). `template <class T> int M<T>::b[][2] = {1, 2, 3, 
 Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
-The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
-of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
+The reverse, `A{1}` of an array type, counts as ill-formed and is not.
 Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivially_copyable` is 0 for a class whose copy constructor
-is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1); `__is_constructible(T)` is 1 for a class with a
-deleted destructor, and `__is_constructible(int[2], int)`, C++20's parenthesized aggregate, is 0.
+is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1).
+
+**A class's shape and deleted members (cpp-small-1224; `test/cpp/selftest/silent/`, against g++ 15.2, the code generator's).**
+`__is_trivial`, `__is_pod` and `__has_trivial_constructor` ask the default constructor itself, not whether it had been analyzed yet, and the
+first two that it is not deleted; `__is_standard_layout` is [class.prop]/3's: members of one access in one class of the hierarchy, no
+reference, no base repeated or of the first member's type. clang++ 23 differs for an array or a union as the first member (g++ is
+followed). Braces are not elided in parentheses, `AB(1, 2, 3)`; an array takes a parenthesized list (`int a[2](1, 2)`, `new`, a
+mem-initializer) and is constructible from one; a list longer than its array is refused. A class that inherits constructors is no aggregate
+(C++17), and a base object neither constructs nor converts to it. A call of an implicit or defaulted member that is defined as deleted is
+refused, an inherited constructor's too (it had been written with an empty body); a deleted virtual function's slot is
+`__cxa_deleted_virtual`. Open, refused by name: `int a[](1, 2)`, a bound from a parenthesized list, and `Arr u({1, 2}, 3)`, a braced list
+for an aggregate's first member in parentheses.
 
 **Alignments and pragmas.** `#pragma pack` is g++'s: a mark in the token stream where the directive or its `_Pragma` stands, in any file and in a macro's
 replacement or argument, so its state goes through a header and out of it. A class takes the limit in force at its `}`, a template's instances
@@ -1275,8 +1284,9 @@ does not, whichever the spelling, since its overrider may return: g++ 15.2 print
 standard spelling (sema's noreturn-node? keeps the old pattern under the checker), and that gives g++'s verdict by accident: g++
 refuses a `[[noreturn]]` function as the argument of a parameter typed as a pointer to a non-returning function (a typedef declared
 with GNU's noreturn, template/pr34938-1.C's), and template.ae's noret-check! would take it once it saw the attribute
-(`test/cpp/selftest/noreturn/`). A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
-declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first declaration must say it) is not given.
+(`test/cpp/selftest/noreturn/`). The first declaration is the one of the same scope, parameter types and
+qualifiers, a member defined out of its class judged by the class's: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
+declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1) is given (cpp-small-1224).
 
 **Function types by another road (cpp-decltype-function-1224).** A declarator whose type is a function type by another road than a
 function declarator of its own declares a function ([dcl.fct]/16), as g++ and clang++ make it: `decltype(f) g;` of a function f

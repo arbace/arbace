@@ -580,6 +580,11 @@
   [fid & [v]]
   (let [f (sema/fnd fid) c1 (when (and (= 1 v) (#{:ctor :dtor} (:kind f))) (abi/mangle-fn f 1))
         v (fn-variant f (or v 2)) nm (fn-name fid v)]
+    ;; (cpp-small-1224: an implicit member whose definition the subobjects' members did not allow (sema's :deleted) had been written
+    ;; with an empty body: the program's error, or a gap of the slice's in a header's class; one the program deletes, called by an
+    ;; implicit member, was an undefined symbol)
+    (when (and (:deleted f) (not= :dtor (:kind f)) (or (:implicit f) (:defaulted f) (and (map? (:node f)) (:explicitlyDeleted (:node f)))))
+      (fail :overload "call to a deleted function " (:name f) (when (:cls f) (str " of " (:name (abi/cls (:cls f))))) (when (:implicit f) " (implicitly deleted)")))
     (when c1 (swap! *top* update :c1 (fnil conj #{}) c1))
     (when-not (contains? (:wanted @*top*) [fid v])
       (swap! *top* update :wanted conj [fid v])
@@ -3735,7 +3740,7 @@
   (let [c (abi/cls cid)]
     (when (and (abi/dynamic? cid) (not (:tinst c))
                (or (not (:targs c)) (:espec c)))
-      (first (filter (fn [id] (let [f (sema/fnd id)] (and (:virtual f) (not (:pure f)) (not (:inline f)) (not (:implicit f)))))
+      (first (filter (fn [id] (let [f (sema/fnd id)] (and (:virtual f) (not (:pure f)) (not (:inline f)) (not (:implicit f)) (not (:deleted f))))) ; (no deleted one: clang's isUserProvided)
                      (:methods c))))))
 
 (defn- vtable-home
@@ -3885,6 +3890,9 @@
                        :unused ['ptr 'null]
                        :fn (let [[_ fid v adj] it f (sema/fnd fid)]
                              (cond
+                               ;; (cpp-small-1224: a deleted virtual function's slot, clang's and g++'s; it had named the undefined function)
+                               (and (:deleted f) (not= :dtor (:kind f)))
+                               (do (declare! "__cxa_deleted_virtual" 'void []) ['ptr (gsym "__cxa_deleted_virtual")])
                                adj ['ptr (thunk! fid v adj)]
                                (= 0 v) (do (want-fn! fid 1) (want-d0! fid) ['ptr (gsym (abi/mangle-fn f 0))])
                                :else ['ptr (want-fn! fid 1)])))))]
