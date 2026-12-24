@@ -10,28 +10,26 @@
                               under the checkout, `@` before each); each read, printed generically and read again by repr/mlir,
                               the two prints and their forms equal (a difference printed as `ROUNDTRIP`, the status 1). The
                               source's own forms differ from the print's by what the generic print names (a block's label)
-    families                  the families' names"
-  (:require [arbace.repr.mlir :as m]
+    draws                     the seeds' streams apart (arbace.kernel.draw/check)
+    families                  the families' names
+  --first-drawing beside a verb: the drawing of the kept seeds (arbace.kernel.draw)"
+  (:require [arbace.kernel.draw :as draw]
+            [arbace.repr.mlir :as m]
             [arbace.repr.mlir.print :as p]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the generator's randomness: splitmix64, its first state the seed's (state-of)
+;; the generator's randomness: splitmix64 (arbace.kernel.draw), its first state the family's and the seed's (rng-of)
 
 (def ^:dynamic *rng* nil)
-(defn- next! ^long []
-  (let [s (unchecked-add (long @*rng*) -7046029254386353131)]
-    (reset! *rng* s)
-    (let [z (unchecked-multiply (bit-xor s (unsigned-bit-shift-right s 30)) -4658895280553007687)
-          z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)]
-      (bit-xor z (unsigned-bit-shift-right z 31)))))
-(defn- state-of
-  "A seed's first state: the seed mixed (splitmix's own output of it), so that seeds next to each other start their streams far
-  apart (a state of seed times the step, the first cut's, made seed S+1's stream seed S's one draw on)."
-  ^long [^long seed]
-  (binding [*rng* (atom seed)] (next!)))
+(defn- next! ^long [] (draw/next! *rng*))
+(defn- rng-of
+  "A new stream of FAM's SEED, in either drawing (arbace.kernel.draw): the first mixed the seed alone (splitmix's own output of it),
+  so its families drew one stream."
+  [first? fam ^long seed]
+  (atom (if first? (draw/next! (atom seed)) (draw/state "mlir-diff" fam seed))))
 (defn- rint "0 <= r < n" ^long [^long n] (Long/remainderUnsigned (next!) n))
 (defn- pick "An element of xs, nil when there is none." [xs] (let [xs (vec xs)] (when (seq xs) (nth xs (rint (count xs))))))
 (defn- chance [^long pct] (< (rint 100) pct))
@@ -480,16 +478,17 @@
 (def ^:private run-line
   "// RUN: mlir-runner %s -e main -entry-point-result=void -shared-libs=%mlir_c_runner_utils,%mlir_runner_utils | FileCheck %s --match-full-lines\n")
 (defn- functions "FAMILY's functions of SEED, named by TAG." ^String [fam ^long seed tag]
-  (binding [*rng* (atom (state-of seed)) *tag* tag] ((families fam))))
+  (binding [*rng* (rng-of @draw/first? fam seed) *tag* tag] ((families fam))))
 
+(defn- drawing "The second drawing said in a module's first line; the first's modules are as they were." [] (when-not @draw/first? ", the second drawing"))
 (defn module-text
   "FAMILY's module of SEED, its RUN line first; with N, the modules of SEED to SEED+N-1 in one, each a pair @kS, @mS, main
   calling each @mS in turn (one image for many: what the native route costs is the image's)."
-  (^String [fam ^long seed] (str "// mlir-diff " fam " " seed " (arbace.kernel.mlirdiff)\n" run-line (functions fam seed "") decls))
+  (^String [fam ^long seed] (str "// mlir-diff " fam " " seed (drawing) " (arbace.kernel.mlirdiff)\n" run-line (functions fam seed "") decls))
   (^String [fam ^long seed ^long n]
    (if (= n 1) (module-text fam seed)
        (let [ss (range seed (+ seed n))]
-         (str "// mlir-diff " fam " " seed " " n " (arbace.kernel.mlirdiff)\n" run-line
+         (str "// mlir-diff " fam " " seed " " n (drawing) " (arbace.kernel.mlirdiff)\n" run-line
               (apply str (for [s ss] (functions fam s (str "_" s))))
               "func.func @main() {\n" (apply str (for [s ss] (str "  func.call @m_" s "() : () -> ()\n"))) "  return\n}\n" decls)))))
 
@@ -510,8 +509,11 @@
                          (str (pr-str a) " / " (pr-str b))))
                   :else nil)))))))
 
-(defn -main [& args]
+(defn- run-main [args]
   (case (first args)
+    ;; draws: the seeds' streams apart, the first drawing's not (arbace.kernel.draw/check)
+    "draws" (let [of (fn [first?] (fn [f s] (let [r (rng-of first? f s)] (fn [n] (draw/rint r n)))))]
+              (System/exit (if (draw/check "mlir-diff" (sort (keys families)) (of false) (of true) [:shared]) 0 1)))
     "families" (doseq [f (sort (keys families))] (println f))
     "gen" (let [[_ fam s n dir b] args s (Long/parseLong s) n (Long/parseLong n) b (if b (Long/parseLong b) 1) bad (atom 0)
                 root (.getCanonicalPath (java.io.File. "."))
@@ -523,4 +525,6 @@
             (spit (str dir "/list") (apply str (for [f files] (str "@" (subs (.getCanonicalPath (java.io.File. ^String f)) (inc (count root))) "\n"))))
             (println (str "mlir-diff gen: " n " modules of " fam " from seed " s " in " (count files) " files, " @bad " not round"))
             (when (pos? (long @bad)) (System/exit 1)))
-    (do (println "arbace.kernel.mlirdiff: gen FAMILY SEED N DIR [B] | families") (System/exit 2))))
+    (do (println "arbace.kernel.mlirdiff: gen FAMILY SEED N DIR [B] | draws | families; --first-drawing") (System/exit 2))))
+
+(defn -main "A verb of run-main; --first-drawing beside it: the kept seeds' drawing (arbace.kernel.draw)." [& args] (run-main (draw/options args)))

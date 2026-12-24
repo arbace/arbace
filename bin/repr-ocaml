@@ -188,8 +188,9 @@ floor() {
   # a corpus compiles at least one file, and --record does not record a count of 0 (re-review 049)
   if [ "$n" -le 0 ]; then echo "  FLOOR $kind $c: $n, nothing compiles"; return 1; fi
   if [ "${RECORD:-}" = 1 ]; then
-    { grep -v -P "^$kind\t$c\t" "$FLOORS" 2>/dev/null || true; printf '%s\t%s\t%s\n' "$kind" "$c" "$n"; } | LC_ALL=C sort > "$FLOORS.new"
-    mv "$FLOORS.new" "$FLOORS"; echo "  floor $kind $c: $n recorded"; return 0
+    { grep -v -P "^$kind\t$c\t" "$FLOORS" 2>/dev/null || true; printf '%s\t%s\t%s\n' "$kind" "$c" "$n"; } | LC_ALL=C sort > "$FLOORS.new" &&
+      mv "$FLOORS.new" "$FLOORS" || return 1
+    echo "  floor $kind $c: $n recorded"; return 0
   fi
   want=$(awk -F'\t' -v k="$kind" -v c="$c" '$1 == k && $2 == c { print $3 }' "$FLOORS" 2>/dev/null)
   if [ -z "$want" ]; then
@@ -360,13 +361,22 @@ cmd_samples() {
   if [ $bad = 0 ]; then echo "samples: $n files read, no error"; else echo "samples: $bad failures"; return 1; fi
 }
 
+# spec_extract DIR: the spec's examples into DIR (emptied first), one ID.ml or ID.mli and ID.kind each; an extract that fails,
+# or gives fewer than the floor, is named
+spec_extract() {
+  rm -rf "$1"; mkdir -p "$1"
+  python3 -I "$root/tools/ocdump/spec_extract.py" "$root/doc/ocaml/SPEC.md" "$1" \
+    || { echo "repr-ocaml: the spec's examples not extracted: tools/ocdump/spec_extract.py failed (status $?)" >&2; return 1; }
+  floor spec-entries all "$(ls "$1"/*.kind 2>/dev/null | wc -l)"
+}
+
 cmd_spec_check() {
   [ "${1:-}" = --record ] && RECORD=1
   need_ocdump
   local exe d spec="$root/doc/ocaml/SPEC.md" bad=0
   exe=$(arbace_exe)
-  d="$root/.tmp/repr-ocaml/spec"; rm -rf "$d"; mkdir -p "$d"
-  python3 -I "$root/tools/ocdump/spec_extract.py" "$spec" "$d"
+  d="$root/.tmp/repr-ocaml/spec"
+  spec_extract "$d" || return 1
   local f id kind flag
   for f in "$d"/*.kind; do
     [ -e "$f" ] || continue
@@ -375,7 +385,6 @@ cmd_spec_check() {
     "$OCD" $flag --file "$id.ml" "$src" > "$d/$id.dump"
   done
   "$exe" "$root/test/ocaml/spec_check.ae" "$d" || bad=1
-  floor spec-entries all "$(ls "$d"/*.kind 2>/dev/null | wc -l)" || bad=1
   # coverage: every constructor of parsetree.mli (and asttypes.mli) is in the spec
   cmd_corpus_fetch >/dev/null
   local missing=0 c
@@ -908,7 +917,8 @@ cmd_roundtrip() {
   if [ -n "$spec" ]; then
     echo "== spec examples"
     local d="$root/.tmp/repr-ocaml/spec" n
-    cmd_spec_check >/dev/null 2>&1 || true
+    # (the extract alone: spec-check's own verdict is its step's, and the round trip needs no dumps)
+    spec_extract "$d" || return 1
     # each example's source as a file of its own: .ml (or .mli for sigitems and intf)
     list="$root/.tmp/repr-ocaml/rt-spec.list"; : > "$list"
     local f id2 kind
