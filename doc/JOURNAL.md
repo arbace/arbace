@@ -3278,3 +3278,20 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Left: W15 and T3 are rust-front-diff-4-1224's; the review's list is in doc/rust/FRONTEND-SURVEY.md's last section.
 - Checked: the compile check of the 12 changed front namespaces, 0 failed; the K2 probes b140 to b149 with their planted faults, 21 of 21 as they must be; std-rows 366 of 366 bodies and 31 of 31 planted faults, dup-check 838 of 839 (the one failure is main's own, t15_macro_in_macro_arg.rs), both at 3fb9f16e8c: after it one change was made outside the tests, the reason given when an instance has no body. Not run: the Rust corpora, the front's essential run (the final proofs').
 - Read by a non-author. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:48 UTC: Builds replaced whole, and read only whole (flat-build-atomic-1224)
+
+- **The fault:** a build that writes its executable in place, or a tree that is removed and printed again, is seen half made by another step that reads it at that moment.
+- **bin/lib/atomic-build.bash:** a builder takes its lock, builds to a private name and moves it into place by one rename, its key removed before and written after; a reader takes the same lock shared for the length of its copy, and says by name when it can't have it in 30 minutes; the private files of dead builds are swept. flat-build, gocmp and the JavaScript shims' and web scenes' builds use it.
+- **Readers under the lock:** the six of `.tmp/ci/go` outside every build key (rsi, ci, cppi, repr-cpp's ppref, repr-mlir's runner, bin/llvmi) and the three of `.tmp/core-flat/go` (the seal's identity, flat-diff's shards and its pack). Each fails on a failed copy.
+- **GOTMPDIR**, when unset, is the checkout's `.tmp/tmp`: Go moves its link onto the output by a rename only from the same file system, and copies under the final name otherwise.
+- **Control:** test/gate/atomic-build-test.bash, 11 rows, with mutants that build in place, take no lock, sweep a live build's file or take any suffix for a process id: each caught.
+- **Left:** pyi-clib reads `.tmp/ci/go` without the lock: it hashes itself into every C library's key (after the goal).
+- **Cost:** bin/lib/tmpdir.bash is in the library base, so every step keyed by it runs again once; the evening's other landings move those keys anyway.
+- **Checked:** the control, root-guard-test (154 checks), one scoped run through each of the three readers. Read by a non-author, whose three findings are cured in the last commit. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:48 UTC: heavy-lock refuses an option it has not, and a plan does each lookup once (heavy-lock-dash-1224, gate-plan-2-1224)
+
+- **bin/heavy-lock:** `--help` and `--status` were each queued as a command of 24 GiB. A first argument that begins with `-`, but for `--queue`, is refused by name, status 2, before a ticket is written; `-h` and `--help` print the usage. Rows in test/gate/heavy-lock-test.bash (case 18), which show that no ticket, queue or lock file is made.
+- **test/gate/plan.ae:** most :inputs patterns are literal names, and each was a scan of the whole checkout; they are looked up in the paths' set now. A record's ids and a corpora file's subset, asked for half a dozen times in one plan, are kept as long as the file's time and length are the same. A digest's hex digits come from one number instead of 32 formats. A `--full` plan: 130 s to 87 s, byte for byte the same (after gate-tests-time-1224's 254 s to 144 s under more load).
+- **Checked:** heavy-lock-test, plan-logic, the plan's outputs compared. Read by the main session. Built as recommended, not ruled by the user.
