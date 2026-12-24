@@ -17,7 +17,8 @@ ci_stdin() {
 ci_close() {
   local f n
   for f in /proc/"$BASHPID"/fd/*; do n=${f##*/}
-    case $n in 0|1|2|255|*[!0-9]*) ;; *) eval "exec $n>&-" ;; esac
-  done 2>/dev/null
+    # the redirection inside the loop: around it bash would keep the real 2 at a number of its own, which the loop would close
+    case $n in 0|1|2|255|*[!0-9]*) ;; *) { eval "exec $n>&-"; } 2>/dev/null ;; esac
+  done
   return 0
 }
