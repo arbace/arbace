@@ -326,10 +326,14 @@
                      (if (#{"Ljava/lang/Object;" (t/internal->desc (t/box-of from))} to)
                        b
                        (arbace.lang.Compiler$CF$CheckCast. (desc->class to) (klass (t/desc->internal to)) b)))
-    ;; from a type that is not a wrapper (a generic T): the value's own wrapper unboxed and
-    ;; widened (LambdaMetafactory's return conversion: a Short as an int)
-    (and (t/prim? to) (not= "Z" to) (nil? (get t/unbox-of from)))
-    (arbace.lang.Compiler$CF$Unbox. (char (tc to)) \L n)
+    ;; from a type that is not a wrapper (a generic T): the value's own wrapper, a Number, unboxed and
+    ;; widened (LambdaMetafactory's return conversion: a Short as an int; a Character is no Number, so
+    ;; that Map<String, Character>'s m::get as a ToIntFunction throws ClassCastException)
+    (and (t/prim? to) (not (#{"Z" "C"} to)) (nil? (get t/unbox-of from)))
+    (arbace.lang.Compiler$CF$Unbox. (char (tc to)) \L (value-convert n from "Ljava/lang/Number;"))
+    ;; from another wrapper (Integer to the long of Main::cube): unboxed, then widened
+    (and (t/prim? to) (not= to (get t/unbox-of from to)))
+    (let [w (get t/unbox-of from)] (convert (value-convert n from w) w to))
     (t/prim? to) (let [w (t/internal->desc (t/box-of to))
                        n (if (= from w) n (arbace.lang.Compiler$CF$CheckCast. (desc->class w) nil n))]
                    (arbace.lang.Compiler$CF$Unbox. (char (tc to)) (char (tc to)) n))
@@ -1121,12 +1125,23 @@
         rm (when (and c (pos? i)) (find-method c (subs key 0 i) (subs key i)))]
     (boolean (and rm (not (java.lang.reflect.Modifier/isAbstract (.getModifiers rm)))))))
 
+(defn- world-hides?
+  "Does class c of the world hide an interface's default method of key: a public method that c or a superclass of it declares
+  (JVMS 5.4.6, JLS 8.4.8: a class's method before any interface's, ArrayList's size for an interface with a default size())?
+  Not a default that c itself inherits, which a more specific interface's overrides. Object is not asked: no interface
+  has a default of its methods' signatures (JLS 9.4.1.2)."
+  [^Class c ^String key]
+  (let [i (.indexOf key "(")
+        rm (when (and c (not (identical? c Object)) (pos? i)) (find-method c (subs key 0 i) (subs key i)))]
+    (boolean (and rm (java.lang.reflect.Modifier/isPublic (.getModifiers rm)) (not (.isInterface (.getDeclaringClass rm)))))))
+
 (defn- vtable!
   "The virtual methods of k: its superclass's, its interfaces' defaults (when nothing else
   gives them), then its own non-static, non-private methods. An interface's abstract method
   that k's nearest superclass of the world implements is not k's (JLS 8.4.8: the class's
   inherited method implements it; java-tail-1129, SerializableObjectMethods' I2, which
-  redeclares Object's hashCode, t06256): a call reaches the world's method by reflection."
+  redeclares Object's hashCode, t06256): a call reaches the world's method by reflection. Nor is
+  a default method that such a superclass's method hides (world-hides?)."
   [^arbace.lang.Compiler$CF$Klass k]
   (let [vt (.-vtable k)
         wc (when-not (.-iface k) (or (.worldSuper k) Object))]
@@ -1142,7 +1157,7 @@
                        (and (.-iface (.-k old)) (not (has? (.-flags m) ACC_ABSTRACT))
                             (not (identical? (.-k old) (.-k m)))
                             (.isSubclassOf (.-k m) (.-k old))))
-                   (not (and (nil? old) (has? (.-flags m) ACC_ABSTRACT) (world-implements? wc key))))
+                   (not (and (nil? old) (if (has? (.-flags m) ACC_ABSTRACT) (world-implements? wc key) (world-hides? wc key)))))
           (.put vt key m))))
     (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (.-methods k)]
       (when-not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))
@@ -1168,6 +1183,25 @@
   (let [slots (mapv #(bind! ctx %) bs)]
     (set! (.-pslots mt) (int-array slots))
     (set! (.-ptypes mt) (char-array (map #(tc (:type %)) bs)))))
+
+(defn- lambda-params!
+  "params! for a lambda whose functional interface's method has erased descriptor desc: a primitive parameter where the method
+  takes a reference (an array constructor's int, F<Integer, String[]> f = String[]::new) is the argument's own slot, unboxed into
+  the parameter's when the body begins (JLS 15.13.3, 5.1.8: a null throws NullPointerException), since a call evaluates its
+  arguments by the parameters' kinds. The nodes that unbox, nil when none."
+  [ctx ^arbace.lang.Compiler$CF$Meth mt bs desc]
+  (let [ps (first (t/parse-method-desc desc))
+        in (mapv (fn [b p] (when (and (t/prim? (:type b)) (not (t/prim? p))) (slot! ctx p))) bs ps)]
+    (params! ctx mt bs)
+    (when (some some? in)
+      (let [own (vec (.-pslots mt))]
+        (set! (.-pslots mt) (int-array (map #(or %1 %2) in own)))
+        (set! (.-ptypes mt) (char-array (map (fn [b s] (if s \L (tc (:type b)))) bs in)))
+        (vec (keep (fn [[b s i]]
+                     (when s
+                       (arbace.lang.Compiler$CF$SetLocal. (char (tc (:type b))) (int i)
+                                                          (convert (arbace.lang.Compiler$CF$Local. \L (int s)) "Ljava/lang/Object;" (:type b)))))
+                   (map vector bs in own)))))))
 
 (defn- finish! [ctx ^arbace.lang.Compiler$CF$Meth mt body]
   (set! (.-self mt) (int (:self ctx)))
@@ -1553,8 +1587,9 @@
         mt (arbace.lang.Compiler$CF$Meth. k (:name sam) (:desc sam) (int 1))
         ;; its body's frame, named as javac names the body's method (queue 416)
         _ (set! (.-lambdaName k) (:name an))
-        _ (params! lctx mt (:params an))
-        body (node lctx (:body an))]
+        unboxed (lambda-params! lctx mt (:params an) (:desc sam))
+        body (node lctx (:body an))
+        body (if unboxed (arbace.lang.Compiler$CF$Do. (char (tc (:ret an))) (nodes unboxed) body) body)]
     (set! (.-ret mt) (char (tc (:ret an))))
     (set! (.-cslots mt) (int-array (concat (when inst? [self]) cslots)))
     (set! (.-ctypes mt) (char-array (concat (when inst? [\L]) (map #(tc (:type %)) caps))))

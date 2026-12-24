@@ -289,6 +289,9 @@
         :underflow (no :float "the " (name t) " constant " text " (it underflows a " (name t) ")")
         (Double/doubleToRawLongBits (double v))))
     (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text) (Double/doubleToRawLongBits (Double/parseDouble text))
+    ;; a C99 hex literal (LLLexer's HexFPLiteral, read since a656's item 8 on llvm-verify-1224), rounded once at the type
+    (and (#{'float 'double} t) (re-matches #"[-+]?0x[0-9A-Fa-f]+\.[0-9A-Fa-f]*[pP][-+]?[0-9]+" text))
+    (Double/doubleToRawLongBits (if (= t 'float) (double (Float/parseFloat text)) (Double/parseDouble text)))
     :else (no :float "the constant " text)))
 
 (defn- f80-hex
@@ -1608,6 +1611,10 @@
             ;; asks the caller (LangRef's "Parameter Attributes"; x86-64's ABI: to 32 bits) and the lowering's does; held
             ;; zero-extended, a printf's %d of i8 signext -1 had read 255
             fixed (when (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2))) (count (remove #{'&} (nth ty 2))))
+            ;; cpp-loud-1224: a misplaced variadic argument (lower/va-misplaced)
+            _ (when fixed
+                (when-let [al (lower/va-misplaced size-align (when gn (:form (get *globals* gn))) (drop fixed args))]
+                  (no :va-align "a variadic argument aligned at " al " bytes (ci lays them every 8)")))
             as (if (and fixed (not= *eh-mutant* :sext-held))
                  (vec (map-indexed (fn [i an] (let [a (nth args i) w (int-bits (first a))]
                                                 (if (and (>= (long i) (long fixed)) w (< (long w) 32) (some #{:signext} a) (= 'ai (first an)))
@@ -2546,15 +2553,27 @@
   WORK/composed/ID.nodes). The direct side runs first and its program is let go before the composed side's is linked. ctx's
   :mutant binds *eh-mutant* (the controls')."
   [ctx ^String id ^String path]
-  (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))
-        eh (boolean (unwinds? forms))
-        fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
-                (catch arbace.lang.ExceptionInfo e
-                  (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
-    (if (:refused fr)
-      [:refused (:refused fr) nil 0]
-      (let [[v why n back] (direct-side ctx id fr eh)]
-        [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
+  ;; llvm-verify-1224: the module read through LLVM's checks (arbace.llvm.run/read-module): one LLVM refuses is refused by name,
+  ;; verify and LLVM's words, and the composed side's lowering does not check it again; a crash of the checks is the verifier's
+  ;; fault, never LLVM's refusal: the status :verifier-crash, apart (as :throw is)
+  (let [forms (try ((requiring-resolve 'arbace.llvm.run/read-module) path)
+                   (catch arbace.lang.ExceptionInfo e
+                     (case (:llvm/refused (ex-data e))
+                       :verify {:status :refused :why (str "verify: " (.getMessage e))}
+                       :verify-crash {:status :verifier-crash :why (.getMessage e)}
+                       (throw e))))]
+    (if (map? forms)
+      [(:status forms) (:why forms) nil 0]
+      (let [eh (boolean (unwinds? forms))
+            fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
+                    (catch arbace.lang.ExceptionInfo e
+                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
+        (if (:refused fr)
+          [:refused (:refused fr) nil 0]
+          (let [[v why n back] (direct-side ctx id fr eh)]
+            [v why (with-bindings {(requiring-resolve 'arbace.llvm.run/*verify*) false}
+                     (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))))
+             n]))))))
 
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its

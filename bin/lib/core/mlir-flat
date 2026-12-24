@@ -27,7 +27,8 @@
 #   mlir-flat diff-check         the diff check alone (sample's last part; SPEC §35.14)
 #   mlir-flat diff FAMILY SEED N [B]  random modules of arbace.kernel.mlirdiff's FAMILY (seeds SEED..SEED+N-1, B to a file, 25)
 #                                each run by mliri, its output made the module's CHECK lines, then run on the evaluator, held to
-#                                them, and natively, held to the evaluator's (SPEC §35.14); WORK/diff/FAMILY-SEED
+#                                them, and natively, held to the evaluator's (SPEC §35.14), its floor held to the family's kinds line
+#                                ["random mlir-flat diff FAMILY" :ISA ...] (SPEC §58), with its control; WORK/diff/FAMILY-SEED
 # Environment: REPR_MLIR_SRC mlir/test at the pin (default: the main checkout's), MLIR_FLAT_WORK (default .tmp/core-mlirflat),
 # MLIR_FLAT_BUDGET a run's seconds (120), MLIR_FLAT_DRAWING=--first-drawing (diff: the seeds as drawn until gen-seeds-1224, SPEC §56.1).
 # Memory (emit, emit-sample): an emission of a linked program (a unit of 15-20 MB, musl's closure in it) is one stage-0 process;
@@ -111,6 +112,32 @@ run_all() { # DIR SUFFIX [MODE]: each program of DIR/runs on the evaluator (or c
     echo "$st" > "$b$sfx.code"
   done
 }
+# diff_floor D FAMILY: mlir-flat diff's floor (arm64-random-1224, built as recommended, not ruled by the user; SPEC §58): the native runs'
+# reports summed, held to the family's kinds line ["random mlir-flat diff FAMILY" :ISA ...]; a family with no record says the line
+# it would record in D/native-floor.observed. Its control: the first run's image of an emptied template set, the evaluator's output, its
+# floor caught by a kind not recorded
+diff_floor() {
+  local d=$1 fam=$2 st=0 hisa reps p l v c1 fst
+  hisa=amd64; [ "$(uname -m)" = aarch64 ] && hisa=arm64
+  reps=(); for p in "$d"/flat/run/runs/*.report; do [ -s "$p" ] && reps+=("$p"); done
+  if [ ${#reps[@]} = 0 ]; then echo "   FAIL mlir-flat diff $fam: floor: no report of any native run"; st=1
+  elif ! l=$(nf_count "${reps[@]}"); then echo "   FAIL mlir-flat diff $fam: floor: $l"; st=1
+  elif v=$(nf_allow "mlir-flat diff $fam" "$l" "$d/native-floor.observed"); then echo "   ok   floor $fam: $l: $v"
+  else echo "   FAIL floor $fam: $l: $v"; st=1
+    case $v in "no record"*) nf_observed "mlir-flat diff $fam" "$l" >> "$d/native-floor.observed" ;; esac
+  fi
+  c1=$(ls "$d"/flat/run/runs/*.report 2> "$d/floor.err" | head -1); c1=${c1%.report}
+  if [ -n "$c1" ] && [ -f "$c1.core" ]; then
+    if (cd "$root" && arbace_tool -m arbace.kernel.native emit "$c1.core" "$d/floor-empty.img" --isa "$hisa" --without "$(nf_all_kinds)") > "$d/floor-empty.log" 2>&1 < /dev/null; then
+      (cd "$d/flat/run" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$d/floor-empty.img" --native-report "$d/floor-empty.report" "$c1.core" < /dev/null > "$d/floor-empty.out" 2> "$d/floor-empty.err"); fst=$?
+      l=$(nf_count "$d/floor-empty.report"); v=$(nf_allow "mlir-flat diff $fam" "$l")
+      if [ "$fst" = "$(cat "$c1.code")" ] && cmp -s "$c1.out" "$d/floor-empty.out" && [[ $v == "a kind not recorded"* ]]; then echo "   ok   floor control $fam empty: the evaluator's output, the floor caught: ${v:0:160}"
+      else echo "   FAIL floor control $fam empty: status $fst, $(cmp -s "$c1.out" "$d/floor-empty.out" && echo "the evaluator's output" || echo "not the evaluator's output"), floor $l: $v"; st=1; fi
+    else echo "   FAIL floor control $fam empty: no image: $(tail -1 "$d/floor-empty.log")"; st=1; fi
+    rm -f "$d/floor-empty.img"
+  else echo "   FAIL floor control $fam empty: no native run's unit"; st=1; fi
+  return $st
+}
 emit_all() { # DIR "ISA ..." [FLAG ...]: each built program of DIR/runs emitted for each ISA into DIR/ISA, its refused functions in
   # DIR/refused.tsv (ISA RUN FUNCTION WHY), one line a program and ISA; status 1 when one is refused or not emitted. The images
   # are removed once checked, but EMIT_KEEP_ISA's
@@ -162,8 +189,20 @@ case ${1:-} in
       while read -r b; do
         cmp -s "$d/runs/$b.out" "$d/runs/$b.native.out" && cmp -s "$d/runs/$b.code" "$d/runs/$b.native.code" || { echo "   BAD native $b: not the evaluator's output and status"; st=1; }
         [ "$(head -1 "$d/runs/$b.report" 2>&1 | cut -f3)" = sealed ] && ! grep -q '	refused-load	' "$d/runs/$b.report" || { echo "   BAD native $b: its image not loaded by its seal, or a function refused by the loader's check"; st=1; }
+        # every function native (native-refused-count-1224): one the emitter or the loader refused runs whole on the evaluator, the
+        # output the same, and only this tells it (a random program states none)
+        l=$(nf_stated "$d/runs/$b.report" "") || { echo "   BAD native $b: $l"; st=1; }
         echo "   native $b: $(awk -F'\t' '$3 == "sealed" {next} {n[$3]++; c++} $2 == "main" {m = ", main " $3} END {for (k in n) printf "%d %s, ", n[k], k; printf "of %d functions%s", c, m}' "$d/runs/$b.report")"
       done < "$d/ids"
+      # its control (native-refused-count-1224): the first program's image again with its main refused (emit --refuse), run: the
+      # evaluator's output and status, and the hold above names main
+      b=$(head -1 "$d/ids")
+      if [ -n "$b" ] && (cd "$root" && arbace_tool -m arbace.kernel.native emit "$d/runs/$b.core" "$d/runs/$b.refuse.img" --isa $isa --refuse main) > "$d/runs/$b.refuse.log" 2>&1; then
+        (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$d/runs/$b.refuse.img" --native-report "$d/runs/$b.refuse.report" "$d/runs/$b.core" < /dev/null > "$d/runs/$b.refuse.out" 2> "$d/runs/$b.refuse.err"); c=$?
+        if [ "$c" = "$(cat "$d/runs/$b.code")" ] && cmp -s "$d/runs/$b.out" "$d/runs/$b.refuse.out" && ! l=$(nf_stated "$d/runs/$b.refuse.report" ""); then echo "   ok   control native $b, main refused: the evaluator's output, the hold says: $l"
+        else echo "   BAD control native $b, main refused: status $c, the hold: ${l:-held}"; st=1; fi
+        rm -f "$d/runs/$b.refuse.img"
+      else echo "   BAD control native: main not refused: $(tail -1 "$d/runs/$b.refuse.log" 2>&1)"; st=1; fi
     fi
     exit $st ;;
   emit)
@@ -277,6 +316,7 @@ case ${1:-} in
     if [ "$f" = 0 ] || [ "$f" != "$rc" ]; then echo "   FAIL mlir-flat diff: $f files generated, $rc run by mliri"; st=1; fi
     [ -s "$d/list" ] || { echo "   FAIL mlir-flat diff: no module run by mliri, none judged"; exit 1; }
     MLIR_FLAT_WORK=$d/flat "$0" run "$d/list" native > "$d/flat.log" 2>&1 || st=1; rm -f "$d"/flat/run/runs/*.img "$d"/flat/run/runs/*.bin
+    diff_floor "$d" "$fam" || st=1
     grep '^   BAD\|^   refused\|THROW' "$d/flat.log"
     echo "mlir-flat diff $fam $seed $n: $(grep -c . "$d/list") run by mliri, $(grep -c '^   ok ' "$d/flat.log") as mliri's on the evaluator, $(grep -c '^   BAD native' "$d/flat.log") native not the evaluator's, $(grep -c '^   BAD .*:fail recorded' "$d/flat.log") not mliri's, $(grep -c '^   refused' "$d/flat.log") refused; $(( $(date +%s) - t0 )) s"
     exit $st ;;

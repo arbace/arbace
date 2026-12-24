@@ -1,0 +1,1 @@
+template <class T> struct A { struct I { int a(); }; }; template <class T> struct A<T *> { struct I { int b(); int z; }; }; template <class T> int A<T>::I::a() { return 1; } template <class T> int A<T *>::I::b() { return z; } int main() { A<int *>::I i{3}; return A<int>::I().a() + i.b() - 4; }

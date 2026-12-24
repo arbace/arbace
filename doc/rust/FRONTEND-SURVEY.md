@@ -9612,3 +9612,86 @@ to a raw pointer (`f as usize`, `f as *const ()`) is not built, refused by name.
 typeck's select-cache keeps an ambiguous answer. No program shows it stale: its key is the trait reference with every variable known so
 far put in, so a variable fixed in between asks anew, and it lives for one body. A strict and a non-strict question share a key; each
 hit answered again and compared (dup-check's 863 programs, std-rows' 836 bodies) gave the same answer every time.
+
+### As built: auto traits an object gains, types without a value, pointers with `...` (rust-silent-4-1224)
+
+What the reader of rust-silent-3-1224 found left, a program of c2r's random C that was refused, and their neighbours. The programs are in
+test/rust/front/dup/silent.rs (`silent4-*`: 100 that rustc refuses, 7 files of right ones), the probes b187 to b191 and t46 to t49.
+
+- **An object gained an auto trait by being given**: `fn f(b: Box<dyn Debug>) -> Box<dyn Debug + Send> { b }`, behind `&`, Rc, Arc, a raw
+  pointer and nested. Two objects were one type by their principals alone. E0308; one that loses an auto trait is a coercion and stays
+  right. Fault rf-object-gains.
+- **An object did not have the auto trait its supertrait gives**: `trait S: N + Send` (and `where Self: Send`), a `&dyn S` as a
+  `&(dyn N + Send)`, was refused. Fault rf-super-autos.
+- **A cast between raw pointers to unsized types** was not asked: `*const dyn A` as `*const dyn B` (E0606), one that adds an auto trait
+  (E0804), a thin pointer as a fat one (E0607).
+- **A function pointer with `...`** lost it: too few arguments, another type, an f32, a call outside `unsafe` were taken, and codegen
+  called through it as if it took what this call gives. It is part of the type now, and the call is made at that type
+  (b187).
+- **`let _ = z` in a closure** captured z, as did `match z { _ => .. }`: `drop(z)` after it was E0382. A place that is only named is no
+  capture. `_ = z` was not lowered at all. The MIR is rustc's, byte for byte, for 22 bodies of these shapes. Fault rf-upvar-mentioned.
+- **An integer literal became an i32 too early**: in `if n < 2 { 1 } else { n * s(n - 1) }`, where s's result is not known yet, the
+  operator was given up; now `u32: Mul<?>` waits with its output, as an operand that is a variable did. Fault rf-operand-open.
+- **A method or an associated type with other lifetime parameters than the trait's**, E0195: the early-bound ones of a method (those in a
+  bound or not in an input), all of a type. A late-bound one more is right. Fault rf-lifetimes.
+- **`(match o { Some(g) => g(5), None => never() }) % 3` was E0382**: rustc's borrow check reads the body after LintAndRemoveUninhabited has
+  taken the return edge of a call that gives `!`; ours read it before. Fault rf-return-edge.
+- **Whether a type has a value** was answered in three places, each in part. One answer now (typeck's `uninhabited?`): a struct, a tuple,
+  an array of a length but 0 with such a field, an enum with only such variants, and a private field says nothing where it is not seen:
+  `match p {}` of a `struct P(Void)` from another module was taken, and is E0004. Fault rf-uninhabited-shallow.
+
+Two functions of a `loop`'s breaks or of a closure's returns, left as taken by rust-front-diff-1223, are refused (E0308): rows only.
+
+DECISION (not ruled): `uninhabited?` gives up at eight levels of nesting and says that the type has a value, and it does not know a
+library's `#[non_exhaustive]` types.
+
+Left: `n * f()` with n a u8, where f's result proves to be a u32 later, is E0308 here and E0277 in rustc. A const item whose body fills
+an array in a loop with calls of a const fn, and a static's array length by another constant's `len()`, are refused by name on the running
+road (found by rust-run-takes-1224, with rustc's record; not looked into).
+
+### As built: the numbers of definitions (rust-numbering-1224)
+
+A definition's path has a number wherever the name alone does not tell it: `{impl#3}`, `{closure#1}`, `{constant#0}`, a second `struct S` of one function,
+`main::S#1`. A symbol's `s_`, `s0_`.. says it. Ours was the place in the text, with a cure for derives that read the item's source lines; an item a
+macro makes was numbered in the call's place. A wrong number is an undefined symbol or a local instance not found: a refusal or a failed
+link, no wrong answer met.
+
+**rustc's rule**, as `-Zunpretty=hir-tree` of the pinned 1.99.1 shows it on fifteen programs (every definition with its DefId, its path and its span; nothing is
+built). The files named are where rustc has each part; its compiler's sources are not in our pins, the rule is measured, not read:
+1. The key is the parent with the path's part (DefPathData: a name among the types, a name among the values, an impl, a closure, an anonymous
+   constant..), its number the count of the definitions of that key made before (`Definitions::create_def`).
+2. Definitions are made fragment by fragment (`fully_expand_fragment`, rustc_expand). The file's text is the first: its definitions in the text's order, with
+   all its modules', functions' and closures' within, but what is an *invocation* is left out: a macro's call in any place (item, statement,
+   expression, pattern, type, associated item) and an item, statement or match arm under an attribute that is a macro's.
+3. Then each invocation in the text's order: its output is a fragment, made whole; what is left out in it comes before the next one (depth
+   first).
+4. `#[derive(..)]` is such an attribute, `#[rustfmt::skip]` too; `#[allow]`, `#[repr]`, `#[inline]` are not. The item is of the *last* one's
+   fragment. A derive's traits follow it, a fragment each, before the calls within the item: under `#[derive(Debug)] #[derive(Clone)] struct A;`
+   the impl of Debug, then A, then the impl of Clone. A trait may make two impls (Clone with Copy: TrivialClone's first; PartialEq:
+   StructuralPartialEq's first), both numbered.
+5. So a hand-written `impl T for A {}` comes before A's derived impls and before any impl a macro makes, wherever each stands; of two `struct S` in two
+   blocks the one without a derive is `S`; a closure in `vec![..]`'s argument comes after every closure of the text around it.
+6. `{constant#n}` counts inline consts, array lengths, repeat counts, braced const arguments and discriminants alike, each its innermost item's,
+   closure's or constant's child.
+
+**Ours.** expand.ae numbers each fragment as it expands it (`of-fragment`, `item-fragments`) and tells it on the form (metadata), lower.ae hands it on
+(`:expansion`) and numbers the anonymous constants by it (`anon-consts-index-of`, a closure's own now too), collect.ae gives each definition its
+fragment and numbers all of them by fragment, then text (`number-defs!`); mono.ae's DefIndexes are the same order. mono's reading
+of source lines (`derive-item?`) is gone. The crates of std (core-check, `:rf-order`) keep their own numbering of impls, which holds what a program does
+not need: a macro known only once another call is expanded is put off after all others.
+
+With it: an inline const in a closure was no expression (`|x| x + const { 6 }`, `offset_of!` in a closure), refused; it is built now. One
+that needs a generic function's parameter stops the run by name ("no body for f::{closure#0}::<u8>"), in a run with no record in the function itself too. And a struct's last field
+of a `?Sized` type is Sized where its declaration's bounds make it so by a supertrait (`T: ?Sized + Clone`), so its fields' order is rustc's.
+And a record names a type in a method's block by its DefId's path (`{impl#0}::go::Y#2`), which mono compared with the printed one (`S::go::Y{2}`): "no
+layout" for the second of two such types; `raw-path` writes rustc's.
+
+The judge: `bin/rust-front dup-check`, test/rust/front/dup/programs-named.rs, each program's `//@ ` lines rustc's names in rustc's order
+(`--rustc` asks it again), and its control, three planted faults (rf-derive-order, rf-macro-items, rf-no-fragments), each with other names, and a
+fourth (rf-raw-path), by which a method's type is not found by its path; probes b192
+and b193 (faults rf-closure-consts, rf-sized-alone).
+
+Left: a length, a count and a discriminant are no definitions of ours, so an item within one (`[0; { const fn z() -> usize { 4 } z() }]`) is
+its function's child; it is evaluated and never linked. An inline const within one is not built. typeck's facts and MIR's texts number the lengths and counts
+of a body apart from its inline consts (`body-const-order`, build-check's `anon-consts`).
+`#[default]` on a variant is an invocation too: it moves DefIndexes, no path. `#[test]`, `#[global_allocator]` and `#[derive]` on what is no item are not measured.
