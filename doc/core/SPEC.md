@@ -9205,7 +9205,7 @@ taken**; CR6-P23 is taken as (b), and CR6-P24 to P28 (queue 763, after review 75
   kernel unit of its own; the link holds the program's own and puts them back.
 - **The link** (`unit.link`, `test/core/cstruct.edn`): `{:header H :units [ENTRY ...]}`, H the program's header but its
   `:next-id`; an ENTRY `[:form J]` (the link unit's J-th form), `[NAME BASE]`, `[NAME BASE [[RNAME RBASE] ...]]` (a shell and
-  its regions) or `[NAME BASE [[SNAME SBASE] ...] :slices]`; BASE `{:values V :lines L :path P}`, each left out when 0 or
+  its regions) `[NAME BASE [[SNAME SBASE] ...] :slices]` or `[NAME BASE [[DNAME DBASE] ...] :defs]` (a program and its definitions, §16.18); BASE `{:values V :lines L :path P}`, each left out when 0 or
   none (P a Python code object's path); `:counters [:counters]` when a unit holds a process counter: the unit of that name,
   one `unit.link` whose `:classes [[NAME [N ...]] ...]` give each such unit's counters, the units' last (CR6-P25, det-order-1224). Link refuses
   a link that names a unit twice, a unit it does not name, and a binding's `:data` other than its shell's that it names.
@@ -9317,7 +9317,7 @@ Before CR6-P17 and P18, the Clojure constant moved 13 of 15 units (the counters)
 Python's inserted line 34 of 34. What still moves is a value the program sees: Python's class bodies hold their
 `__firstlineno__` as a constant, and `arbace.set`'s `subset?` and `superset?` evaluate their var's metadata, its `:line`, as a
 constant. Wasm names its functions, globals and types by index, so a function inserted first moves the units after it
-(CR6-P21). Scheme's and OCaml's programs are one unit (CR6-P20): their edits move the program.
+(CR6-P21). Scheme's and OCaml's programs were one unit here, and an edit moved the program; since §16.18 (CR6-P20 (b)) they are a unit a definition.
 
 **Decisions (CR6-P13 to CR6-P22), not taken: what is built carries the recommended option.**
 
@@ -9373,7 +9373,8 @@ lets); values cross its definitions.
 - (a) **One unit a program (a dump's unit, a Lambda module)** as now.
 - (b) The lowerings name a program's top-level definitions (a cell's or a global's name) and refer to each other by name, as
   Haskell's do: a unit a definition, (a)'s split then (P19 (a)).
-- *Recommended: (b)* as the next step of CR7's and CR11's OCaml lowering; *carried: (a).*
+- *Recommended: (b)* as the next step of CR7's and CR11's OCaml lowering; carried at first: (a). **Built since: (b)** (§16.18), as recommended, not ruled,
+  by the split and not by the lowerings: a program's core text is what it was.
 
 **DECISION CR6-P21: Wasm's indices.**
 - (a) **Names by index, as Wasm's own identity is**: an insertion moves the units after it.
@@ -10054,6 +10055,107 @@ map with a `:line` key in a constant shifts with the lines (stability only; exac
 - `bin/heavy-lock bin/core-kernel units c2j all` (its 8 shards, about 40 minutes; `C2JU_SHARDS=1` for one c2j run, as the
   build's prepare, over 8 GiB here), and the build's own prepared tree through `arbace.kernel.c2ju check`;
 - the decisions CR6-P29 and CR6-C1 to C7 for the user.
+
+### 16.18 A program's definitions (CR6-P20 (b); core-def-units-1224, amd64, stage 0, light runs)
+
+A Scheme or an OCaml program was one unit, so an edit of one definition moved all of it. It is now a shell and a unit for each top-level definition
+(`arbace/kernel/defs.ae`: `cut`, `join`; `munits`' split and link). Built as CR6-P20 recommended, **not ruled**. The lowerings are not touched: a program's
+core text, and so its judge, its compiled package, its result and its speed, are what they were.
+
+**What a definition is.**
+
+| crop | where they stand | a definition's unit | the program's own unit (`:def :body`) |
+|---|---|---|---|
+| Scheme | the `scf.scope {:letrec N}` a `unit.scheme`'s form opens with | a cell, its init's operations and the write | what follows the last write |
+| OCaml | the block of a `unit.ocaml`'s first `scf.scope` | a `let` and its operand; a `let rec`, all its functions together; a `let mutable`'s cell | the exports' block |
+
+- Scheme's mutually recursive procedures are a unit each: they meet through their cells, by name. OCaml's stand in one `let rec`, one unit.
+- An OCaml submodule or functor is one binding, so one unit. A file that is one functor (`Stdlib__Map`) stays whole.
+- An expression between two definitions (Scheme's `(display ...)`, OCaml's `let () =`) is a unit named after the last named definition before it: `["n" :then]`,
+  `["n" :then 2]`. A definition inserted between the two renames it.
+- A name the program gives more than once (psyntax calls every helper of a record type `g`; an OCaml `let` that shadows another) is told apart by the next definition whose
+  name is its own: `["g" :for "point?"]`, `["g" :for "point?" 2]`. Counted through the program, as at first, a record type inserted renamed those of every later one.
+- The order of the effects is the order of the link's `:defs`. Two definitions swapped in the source move no named definition, only the link.
+
+**What a unit says, and what the link says instead.** A unit names nothing by its place in the program:
+
+| in the program | in the unit | in the link (its base) |
+|---|---|---|
+| a value of another definition | a parameter of its block, named in `:uses [NAME ...]` | |
+| its own values `%N` | ranks after the parameters | `:own [[N COUNT] ...]` |
+| Scheme's constants `:k I`, `:checked I` | an index in its own `:consts [TEXT ...]`, every constant it uses by first appearance | `:consts [[I N] ...]`; two units that share a constant name one place |
+| OCaml's stamps `area_1004`, a static exit's label | ranks | `:stamps`, `:labels` |
+| Scheme's gensyms `#{x g26}`, outside a constant's strings, `|symbols|` and characters | ranks | `:uids` |
+| a Scheme definition's place in the letrec (`:init I`) | 0 | its place in `:defs` |
+
+A stamp, a label and a gensym's number are identities, as a value's number is: the unit says which of its own are the same, the link which one of the program's each
+is. So a store that keeps something made of one unit alone has to take the base's `:uids` as a part when what it makes holds them. A string, a symbol and a character are
+values: their text stays in the unit whatever it looks like (`"cost g$5"`, `'g$12`, `"#{n g30}"`). psyntax's marks (`g$26`) read as symbols, so their numbers stay too; they stand
+only in a library's `:info` and its macros' graph, its shell. Which definitions share a constant is not in a unit, so starting or ending to share one moves no other
+definition. Both rules are the non-author review's: before them such a string's edit moved no unit, and a second caller of a procedure moved its first.
+
+A Scheme definition named `dummy`, psyntax's own name for an expression's binding, is taken for an expression and named after the definition before it.
+
+Split takes the cut only when joining it again gives the operation it was cut from (`munits/definitions`); otherwise the program stays one unit, a right answer
+that is never silent: the link names it, `:whole [[NAME REASON] ...]`.
+
+| reason | what | said |
+|---|---|---|
+| `:no-block`, `:one-definition` | nothing to part | in the link |
+| `:unnamed` | a Scheme dump without places: its cells have no names | in the link, and on stderr by `units managed judge` and `edit` |
+| `:crossing` | a definition uses a value that no name gives | the same |
+| `:not-joined` | the cut put together again is not the program: a fault of `defs` | the same |
+
+`units managed judge` counts the last three for each crop and fails when there is one. `unit` is version 22 (`:uses`, `:consts`, the link's `:defs` and `:whole`).
+
+**An edit moves what it names.** Each edited source was typed or expanded again by the crop's own front end (`test/core/kernel/munits/defs`; bin/si's light
+driver with `--places`, and `arbace.repr.ocaml.typer lambda --simplify`, whose dump of the unedited sample is the committed one byte for byte):
+
+| edit | units | moved | new, gone |
+|---|---:|---|---|
+| Scheme: `show`'s body | 19 | `show` | |
+| Scheme: `extra` defined after `n` | 19 | the shell (its count of cells) | `extra` and the two expressions now after it; the same two after `n` |
+| Scheme: `k` and `n` in the other order | 19 | none | the two expressions, now after `k`; the same two after `n` |
+| Scheme (`scheme-texts`): a number in a string, in a quoted symbol, and in a string that reads as a gensym | 21 | `price`, `mark`, `label` | |
+| Scheme (`scheme-texts`): `q` calls `h`, which `p` alone called; `d`'s constant is now `c`'s too, `first`'s one of `both`'s | 21 | `q`, `d`, `first` | |
+| Scheme (`scheme-texts`): a record type defined after `first` (every later gensym's number another) | 21 | the shell | its 4 procedures and 3 helpers |
+| OCaml: `twice`'s body | 20 | `twice` | |
+| OCaml: `odd`'s body | 20 | `even` (the `let rec` of both) | |
+| OCaml: `extra` defined before `twice` | 20 | the shell (its size), the exports' block | `extra` |
+
+The link moves in each but the texts'. A blank line inserted moves the link alone (Scheme; OCaml's dump has no lines without `--debug`).
+
+**The proof.** Split, read back, encoded, decoded and linked, printed byte for byte, 0 failed:
+
+| crop | programs | their units cut | left whole | definitions' units (the programs' own parts among them) |
+|---|---:|---:|---:|---:|
+| Scheme: test/scheme/srfi's 11, managed-sample, managed-compile, oneshot's gen, with places | 14 | 31 | 0 | 2,415 |
+| OCaml: the stdlib's and `Testing`'s Lambda (the oracle pack's) | 72 | 61 | 11 | 2,037 |
+
+The 11 have one definition or none to part (`Map`, `Set` and the `Labels` modules among them); none was left whole for another reason. The crops' whole corpora (§16.14's 39 and 94) were not judged again.
+
+**Controls** (`units managed`, 66 rows, one of them that neither sample is left whole): a join that gives another program, a value crossing two definitions, a cell without a name
+(each program judged as one unit, named in its link and on stderr with its reason); the fronts' numbers left in the units (16 units move for 2 in OCaml, 5 for 1 in Scheme); a program one unit (the edit
+moves the program); two definitions swapped, or their names swapped, in the link; a stamp, a constant's place or a value's number changed; a definition left out;
+a macros' graph (`:late`) with another gensym's number, which moves nothing, and with another string, which moves the shell.
+
+**The compilers still take a program whole (CR6-S27 (a), §39.12).** So for these two crops "a unit's change rebuilds that unit alone" holds for the units, their
+keys and the link, **not for the compiled code**. A definition kept through the store would have to be cut out and keyed at every run, and that alone costs about what
+compiling the whole unit costs (stage 0, one process, GOMAXPROCS 2, the second of two rounds, ms):
+
+| unit | definitions | operations | compiled whole | cut | definitions keyed | cut and keyed |
+|---|---:|---:|---:|---:|---:|---:|
+| srfi-1's test program | 208 | 20,768 | 2,766 | 5,089 | 527 | 5,616 |
+| `(chezscheme)` of oneshot's gen | 374 | 10,393 | 1,433 | 2,760 | 475 | 3,235 |
+| `(si format)` | 88 | 8,152 | 1,097 | 2,145 | 326 | 2,471 |
+| `(srfi :1 lists)` | 110 | 5,311 | 834 | 1,360 | 158 | 1,518 |
+| `CamlinternalFormat` | 76 | 8,968 | 1,375 | 1,369 | 348 | 1,717 |
+| `Stdlib__Format` | 232 | 3,806 | 655 | 674 | 153 | 827 |
+| `Stdlib__List` | 75 | 2,935 | 408 | 521 | 71 | 592 |
+
+`cut` was not made fast. Were it free, keying and reading the entries back would still leave at most about 2 s to save of srfi-1's program, whose text alone takes 5 s to read; and
+Go compiles a package whole whichever definition moved (its time was not measured here). A definition compiled alone would also have to lose what the compiler knows across
+definitions today: OCaml's top-level values are Go locals and its known functions direct calls.
 
 ## 17. CR10: attachment, a crop's reader and printer over a pipe
 
@@ -32104,7 +32206,7 @@ samples keep short; an edit of one unit of a program makes that one again (39.12
 
 #### 39.12.6 Decisions (none ruled by the user) and a finding
 
-- **CR6-S27, the grain.** (a) the compiler's unit, as listed; (b) a function. Built (a): no target compiles a function alone (a
+- **CR6-S27, the grain.** (a) the compiler's unit, as listed; (b) a function (for Scheme and OCaml a definition: §16.18 has what it would cost). Built (a): no target compiles a function alone (a
   JavaScript script's functions share its package's tables of operations and constants; a Scheme unit's closures one package).
 - **CR6-S28, what is kept.** (a) the compiled forms; (b) the printed Go. Built (a), as the slice's brief asks: the printer is repr/go's,
   with a store of its own to come (§39.4's goprint).
