@@ -17800,8 +17800,13 @@ and never linked:
 | wait-ends | a wait with no end timed out | atomics#29, 32, 33 |
 
 **A wait with no end** (mach-silent-1224): `memory.atomic.wait32` and `wait64` whose value is the expected one and whose timeout is below 0
-trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there. A finite timeout still
-answers 2 at once.
+trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there.
+
+**A wait with a timeout** (wasm-wait-timeout-1224) passes its nanoseconds, then answers 2: `wf$wait_out` (`nanosleep`; `wasmflat/wait.c.ae`, linked only with a script that waits) here, `waitOut` in wai, whose
+text the managed evaluator, its compiled units and w2g run. It answered 2 at once, on every road. Nothing can notify it: a module has one thread on
+each road. `wasm-flat-wait.wast` waits 200 ms in all, and the controls ask that of its run on each side; `bin/wai own` the same of
+`atomic-wait-time.wast`. A floor alone, so that a loaded host fails neither. The mutant wait-at-once changes no verdict, only the time, so no
+control runs it.
 
 **Two stale rows** of wasm-flat-controls.txt, found by this step's controls run and the same at main 84344c22b0 (a clean checkout,
 the two mutants alone): chain-frames no longer fails deep#1, whose line a program that then dies keeps since the harness flushes a

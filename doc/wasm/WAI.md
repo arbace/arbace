@@ -24,7 +24,7 @@ Threads (queue 326, round 2; `proposals/threads`): shared memories (`Limits.Shar
 exactly, spectest's `shared_memory`), the atomic accesses (0xfe: loads, stores, the read-modify-writes and `cmpxchg` over
 `atomicAt`, which traps "unaligned atomic" at an address not aligned to the access, their alignment immediate exactly natural),
 `memory.atomic.notify` (0 woken), `memory.atomic.wait32`/`wait64` ("expected shared memory" on another, else 1 not-equal or 2
-timed-out, at once and without the time's passing: wai runs one thread, so nothing can wake a wait; a negative timeout, none, traps
+timed-out, once the timeout's nanoseconds have passed: wai runs one thread, so nothing can wake a wait; a negative timeout, none, traps
 "endless wait with no other thread": `bin/wai own`) and `atomic.fence`. With one thread an atomic access is a plain one; the
 scripts have no `thread` command.
 

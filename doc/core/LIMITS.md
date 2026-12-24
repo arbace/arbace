@@ -226,7 +226,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | flat | a flat module that a gc module links with | refused `gc-link`: the rows after the link | §22.19 | test/core/kernel/wasm-flat-gc-link.wast | user 12-23 (outside) |
 | flat | an exception | other: its memory is never freed | §22.15 | none | built (CR11-W40) |
 | flat | more than 1,024 parameters or results | refused by name | §22.13 | none | built |
-| all | one thread: `memory.atomic.wait` | `2`, timed out, at once; stops: "endless wait with no other thread" when it has no limit | §22.17 | bin/wai own | built |
+| all | one thread: `memory.atomic.wait` | `2`, timed out, once its time has passed, never woken; stops: "endless wait with no other thread" when it has no limit | §22.17 | bin/wai own | built |
 | all | a first memory past 1 GiB, a table past 10,000,000 | stops as the module is instantiated | §22.15 | none | built (CR11-W41) |
 | all | relaxed SIMD; the bits of a NaN | one fixed choice, which the standard allows | §22.15, §22.17 | the spec's scripts | built (CR11-W39) |
 | compiled | the legacy `try`, `rethrow`, `delegate` | refused by name, the unit runs on the evaluator | §32.51 | test/core/kernel/managed-wasm-refused.wast | built (CR11-W51) |
