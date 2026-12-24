@@ -10,7 +10,8 @@
   runs -m arbace.build.go with the same arguments. DIR holds the program's packages as forms
   under DIR/go/ (SPEC §4.1: go/<path>.ae, the package file, and the files it loads), and
   optionally DIR/program.edn, {:module \"path\" :go \"1.N\"} (go.mod's module and go lines; by
-  default the main package's path and the toolchain's language version). Each package is
+  default the main package's path and the packages' own language version, their :config's
+  :lang, else the toolchain's). Each package is
   printed (arbace.repr.go.print) into a temporary module, its other and embedded files copied
   from its forms directory (go/<path>/), and the main package is built with
 
@@ -480,6 +481,16 @@
       l
       (fail (str "go env GOVERSION: " v)))))
 
+(defn- module-lang
+  "The language version, 1.N, that packages pkgs of module m carry in their :config's :lang (their go.mod's go line as read), nil
+  when none does; two versions in one module have no go.mod that says both."
+  [m pkgs]
+  (let [ls (into (sorted-map) (for [p pkgs :let [l (get-in p [:package :config :lang])] :when l] [(str l) (:path p)]))]
+    (when (< 1 (count ls))
+      (fail (str "the packages of module " m " have " (count ls) " language versions ("
+                 (str/join ", " (for [[l p] ls] (str p " " l))) "): give program.edn's :go")))
+    (when-let [l (ffirst ls)] (str/replace l #"^go" ""))))
+
 (defn program
   "The program in DIR: {:module :go :main pkg :packages [pkg ...]}, every package with :dir,
   its directory in the module (\"\" for the module's root). With :library? (opts), no main
@@ -487,7 +498,8 @@
   :module, a library may hold several (GOROOT/src's tree, module std: Go's toolchain, cmd/'s,
   standalone S9; box/, module arbace: the launcher and the test guests, doc/go/BOX-NOTES.md);
   :main-path (opts), the import path of the main package, chooses it among several;
-  :go (opts) the language version when program.edn does not (else the toolchain's)."
+  :go (opts) the language version when program.edn does not (else the version the module's packages carry in :config's :lang,
+  else the toolchain's); :module-go, {module version}, those of the other roots' modules, their packages' own (else :go)."
   ([^File dir goroot] (program dir goroot {}))
   ([^File dir goroot {:keys [library? roots] :as opts}]
   (let [pkgs (packages dir roots (:print-cache opts))
@@ -500,9 +512,6 @@
         edn (read-program-edn dir)
         module (or (:module edn) (:module opts) (:path main)
                    (fail "no module path: give program.edn's :module or --module"))
-        ;; go.mod's go line: program.edn's, the caller's (:go), or the toolchain's (go env, a
-        ;; process: not in the box); the standard library has no go.mod
-        golang (or (:go edn) (:go opts) (when-not (= module "std") (toolchain-lang goroot)))
         pkgs (vec (for [pkg pkgs]
                     (let [path (:path pkg)]
                       (cond
@@ -518,11 +527,16 @@
                         ;; arbace, bin/arbace-go --build-program, REAP7b)
                         (and (:other-root pkg) (not= module "std"))
                         (assoc pkg :dir (str "_modules/" path) :module (first (str/split path #"/")))
-                        :else (fail (str "package " path " is not in the module " module))))))]
+                        :else (fail (str "package " path " is not in the module " module))))))
+        ;; go.mod's go line: program.edn's, the caller's (:go), the packages' own (go-words-1224), or the toolchain's (go env, a
+        ;; process: not in the box); the standard library has no go.mod
+        golang (or (:go edn) (:go opts)
+                   (when-not (= module "std") (or (module-lang module (remove :module pkgs)) (toolchain-lang goroot))))]
     {:module module :go (str golang) :packages pkgs
      ;; go.mod's godebug lines, kept in the main package's :config
      :godebug (vec (get-in main [:package :config :godebug]))
      :modules (vec (sort (distinct (keep :module pkgs))))
+     :module-go (into {} (for [[m ps] (group-by :module pkgs) :when m] [m (or (module-lang m ps) (str golang))]))
      :main (first (filter #(= "main" (str (:name %))) pkgs))})))
 
 ;; ---------------------------------------------------------------------------------------
@@ -760,12 +774,12 @@
   printed, those printed at once held to print-budget's bytes of forms files). With print-cache (a directory) and the
   environment's REPR_GO_HOST_ID, a package printed before by the same host from the same forms is
   taken from the cache (standalone S6: a build reprints only what changed)."
-  [{:keys [module packages modules godebug] golang :go} ^File dir ^File out {:keys [layout line-file tests goos goroot goos-dir print-cache]}]
+  [{:keys [module packages modules module-go godebug] golang :go} ^File dir ^File out {:keys [layout line-file tests goos goroot goos-dir print-cache]}]
   (.mkdirs out)
   ;; the other roots' modules (program's :modules): each its go.mod under _modules/
   (doseq [m modules]
     (.mkdirs (File. out (str "_modules/" m)))
-    (spit (File. out (str "_modules/" m "/go.mod")) (str "module " m "\n\ngo " golang "\n")))
+    (spit (File. out (str "_modules/" m "/go.mod")) (str "module " m "\n\ngo " (get module-go m golang) "\n")))
   (when-not (= module "std")
     (spit (File. out "go.mod") (str "module " module "\n\ngo " golang "\n"
                                     (when (seq godebug) (str "\n" (str/join (map #(str "godebug " % "\n") godebug))))

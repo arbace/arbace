@@ -233,3 +233,24 @@
       (spit f "module m\n\ngo 1.27\n\ngodebug default=go1.21\ngodebug (\n\tpanicnil=1 // as before\n\n\thttp2client=0\n)\nrequire x v1.0.0\n")
       (is (= ["default=go1.21" "panicnil=1" "http2client=0"] (#'arbace.repr.go.load/module-godebug (.getPath dir))))
       (finally (.delete f) (.delete dir)))))
+
+(deftest module-lang
+  ;; a package's :lang is its own module's go line (a replaced module's too); a go.mod without one: go 1.16's
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory "repr-go-lang" (make-array java.nio.file.attribute.FileAttribute 0)))
+        old (File. dir "old")
+        put (fn [d n s] (doto (File. ^File d ^String n) (spit s)))
+        langs (fn [gomod oldmod]
+                (put dir "go.mod" gomod) (put old "go.mod" oldmod)
+                (into {} (for [j (#'arbace.repr.go.load/package-jobs
+                                   {:goroot "/nonexistent" :goos "linux" :goarch "amd64" :release-tags ["go1.1"]}
+                                   {:cwd (.getCanonicalPath dir) :args ["." "ex.com/old"] :deps true})]
+                           [(:key j) (get-in j [:header :config :go-version])])))]
+    (.mkdir old)
+    (let [fs [(put dir "m.go" "package main\n\nimport \"ex.com/old\"\n\nfunc main() { old.F() }\n")
+              (put old "o.go" "package old\n\nfunc F() {}\n")]]
+      (try
+        (is (= {"m" "go1.27" "ex.com/old" "go1.21"}
+               (langs "module m\n\ngo 1.27\n\nrequire ex.com/old v0.0.0\n\nreplace ex.com/old => ./old\n" "module ex.com/old\n\ngo 1.21\n")))
+        (is (= {"m" "go1.16" "ex.com/old" "go1.16"}
+               (langs "module m\n\nreplace ex.com/old => ./old\n" "module ex.com/old\n")))
+        (finally (doseq [^File f (concat fs [(File. old "go.mod") (File. dir "go.mod") old dir])] (.delete f)))))))

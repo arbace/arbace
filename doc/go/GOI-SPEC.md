@@ -5994,8 +5994,8 @@ interface. Its conversion to a `uintptr` panicked, and an interface that held it
 Words of a program's `go.mod` and files that goi took and did not follow:
 
 - **The language version.** repr/go keeps the module's `go` line in the package's `:config` (`:lang "go1.20"`), and the run's own configuration,
-  the toolchain's `go1.27`, went over it. A `go.mod` without a `go` line is go 1.16's, as go build has it. The package's wins now (`arbace.go.check.load/package-config`); a file's own `:lang` still wins over
-  that, and `--errorcheck --lang` over both the package's and the run's. `go/run-compiled` gives gc the main package's version as `go.mod`'s line.
+  the toolchain's `go1.27`, went over it. The module is the package's own, a replaced one too; a `go.mod` without a `go` line is go 1.16's, as go build has it. The package's wins now (`arbace.go.check.load/package-config`); a file's own `:lang` still wins over
+  that, and `--errorcheck --lang` over both the package's and the run's. `go/run-compiled` gives gc the main package's version as `go.mod`'s line, and so does `bin/build-go` without a `program.edn`'s `:go`.
 - **A range loop below go1.22** has one variable for the whole loop. Captured or addressed, it is a cell, which nothing made: a nil
   dereference. The cell is made before the loop (`range-cells`).
 - **GODEBUG's defaults** (`arbace.go.repl/godebug!`): `panicnil`, by a `//go:debug` line of a main package's file, a `godebug` line of its `go.mod`
@@ -6005,5 +6005,5 @@ Words of a program's `go.mod` and files that goi took and did not follow:
   compiled standard library has the toolchain's.
 - **reflect's package path** of a main package's types and unexported fields is `main`, whatever its module's path.
 
-`test/goi/run/go/t/oldloop.ae` and `panicnil.ae` have a `go.mod` in the directory beside them, which gc's reference is built with. `SetPanicNil` and
+`test/goi/run/go/t/oldloop.ae`, `nogoline.ae` and `panicnil.ae` have a `go.mod` in the directory beside them, which gc's reference is built with. `SetPanicNil` and
 a named type's `PkgPath` are the back end's: true from the next build of the executable. An older one refuses a `panicnil=1` that is asked for by name.
