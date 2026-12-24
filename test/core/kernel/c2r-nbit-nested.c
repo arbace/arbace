@@ -1,8 +1,7 @@
-/* The rows of c2r-nbit.c's kind that ci computes at the declared type (doc/core/SPEC.md §15.28): the result of an operation on a
-   bit-field wider than int has gcc's N-bit type too, so has a comma's, a statement expression's and a conditional's, a switch's
-   constants are converted to it, and typeof tells it. In no list: c2r-sample holds a run to ci's. When ci has gcc's answers
-   (c-silent-4-1223) it goes into the sample's list with the pin `run: equal`. gcc 15.2's output, -O0 and -O2, is
-   c2r-nbit-nested.out; c2r's Rust, by rustc debug and -O, gives it but for the last line, typeof's, the checker's type.
+/* The rows of c2r-nbit.c's kind that ci computed at the declared type until c-silent-4-1223 (doc/core/SPEC.md §15.28): the result of
+   an operation on a bit-field wider than int has gcc's N-bit type too, so has a comma's, a statement expression's and a
+   conditional's, and a switch's constants are converted to it. gcc 15.2's output, -O0 and -O2, is c2r-nbit-nested.out; ci's and
+   that of c2r's Rust by rustc, debug and -O, are the same. A variable of the type itself: c2r-nbit-typeof.c.
    Arbace's own, EPL-1.0. */
 #include <stdio.h>
 typedef unsigned long long U; typedef long long S;
@@ -24,6 +23,5 @@ int main(void) {
   P((l + s.b) / 2); P((l * s.b) >> 1); C(l + s.b < 0); P((one ? l : s.b) / 2);
   for (int n = 0; n < 12; n++) printf("switch %d %d\n", plain(p, n), entered(p, n));
   printf("switch %d\n", mixed(p));
-  { typeof(s.b + 0) t = -1; P(t); }
   return 0;
 }

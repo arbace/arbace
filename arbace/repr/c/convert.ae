@@ -855,7 +855,13 @@
         ;; an attribute declaration of empty specifiers, `[[]];` (C23 6.7): its :c/decl-attrs [] (the print's [[]]), which a
         ;; declaration with type specifiers does not keep (an empty [[]] before them is printed as none)
         had-attr (volatile! false)
-        late-qual (volatile! false)] ; a qualifier stood after an enumeration's definition
+        late-qual (volatile! false) ; a qualifier stood after an enumeration's definition
+        ;; c-silent-4-1223: the places attributes stand in, a run of them each: of a typedef's or a type name's `aligned` gcc 15.2 takes the
+        ;; last of the first place that has one, `int __attribute__((aligned(8))) const __attribute__((aligned(4)))` 8, without the const 4
+        places (volatile! -1) in-run (volatile! false)
+        placed (fn [as]
+                 (when-not @in-run (vswap! places inc) (vreset! in-run true))
+                 (if (pos? (long @places)) (map #(if (iobj? %) (vary-meta % assoc :c/place @places) %) as) as))]
     (when *soft-errors*
       (scspec-errors! (keep (fn [e] (case (cs e)
                                       :DeclarationSpecifiersStorage [:sc (g e :StorageClassSpecifier)]
@@ -864,13 +870,17 @@
                             els)))
     (doseq [e els]
       ;; CS140: an attribute after a type specifier stood after the type (it appertains to it, not to the declaration)
-      (let [add-attrs (fn [as]
-                        (when as (vreset! had-attr true))
+      (when-not (or (= (cs e) :DeclarationSpecifiersAttr)
+                    (and (#{:DeclarationSpecifiersTypeQual :SpecifierQualifierListTypeQual} (cs e)) (= (cs (g e :TypeQualifier)) :TypeQualifierAttr)))
+        (vreset! in-run false))
+      (let [add-attrs (fn [as0]
+                        (when as0 (vreset! had-attr true))
                         ;; c-silent-2-1223: GNU's after an enumeration's `}` are the enumeration's, but with a qualifier between them the
                         ;; declaration's (gcc 15.2): kept with the ones before the type, where print.ae writes them
+                        (let [as (when as0 (placed as0))]
                         (if (and @late-qual (every? #(and (seq? %) (= '__attribute__ (first %))) as))
                           (.addAll at (- (.size at) (.size tat)) as)
-                          (do (.addAll at as) (when (pos? (.size tspecs)) (.addAll tat as)))))]
+                          (do (.addAll at as) (when (pos? (.size tspecs)) (.addAll tat as))))))]
       (case (cs e)
         :DeclarationSpecifiersStorage
         (let [sc (g e :StorageClassSpecifier)]
@@ -957,10 +967,10 @@
 
 (defn- add-lead-attrs
   "queue 873: a declaration's metadata `m` with the attributes `as` after its leading ones: in :c/decl-attrs before those that
-  stood after the specifiers, its end (:c/type-attrs; print.ae's lead-attrs). After them, `int A a, B b;` printed b with A twice."
+  stood after the specifiers, its end (:c/type-attrs; print.ae's lead-attrs), their place (:c/place, specifiers) after all of those. After them, `int A a, B b;` printed b with A twice."
   [m as]
   (let [da (vec (:c/decl-attrs m)) n (max 0 (- (count da) (count (:c/type-attrs m))))]
-    (assoc m :c/decl-attrs (-> (subvec da 0 n) (into as) (into (subvec da n))))))
+    (assoc m :c/decl-attrs (-> (subvec da 0 n) (into (map #(if (iobj? %) (vary-meta % assoc :c/place 1000) %)) as) (into (subvec da n))))))
 
 (defn- name-fn-attrs
   "queue 873: a declared or defined function's name's metadata `m` with the parentheses' attributes of its type `t`, whose form
