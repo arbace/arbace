@@ -1898,55 +1898,104 @@ GR9a)."
         ::selrecv [[(:k v) (local-node (:k v) (:vs v))] [:I (local-node :I (:oks v))]]))
     (mapv (fn [n ty] (ex n ty)) nodes (concat tys (repeat nil))))))
 
+(def ^:private pure-builtins
+  "The builtins that run nothing of the program's: a value of one is read where it stands."
+  #{"len" "cap" "min" "max" "real" "imag" "complex" "Sizeof" "Alignof" "Offsetof" "Add" "Slice" "SliceData" "String" "StringData"})
+
+(defn- runs?
+  "Whether checked node n calls or receives where it is evaluated (a function literal's body does not run there): what a statement's
+  order can show."
+  [n]
+  (cond
+    (map? n) (and (not (and (= :constant (:mode n)) (not= :unknown (:val n)))) (not= :fn (:op n))
+                  (or (and (= :call (:op n)) (not (and (= :builtin (:kind n)) (contains? pure-builtins (:builtin n)))))
+                      (= :recv (:op n))
+                      (some runs? (vals (dissoc n :form :type :obj :method :field :val :to :recv-type :iface)))))
+    (vector? n) (some runs? n)
+    :else false))
+
+(defn- stops?
+  "Whether checked node n may panic by an operation of its own that a store's place could panic before: a type assertion, a division."
+  [n]
+  (cond
+    (map? n) (and (not (and (= :constant (:mode n)) (not= :unknown (:val n)))) (not= :fn (:op n))
+                  (or (and (= :assert (:op n)) (not (:comma-ok n)))
+                      (and (= :binary (:op n)) (#{"/" "%"} (:go/op n)) (= :I (kind (:type n))) (not (const-of (:y n))))
+                      (some stops? (vals (dissoc n :form :type :obj :method :field :val :to :recv-type :iface)))))
+    (vector? n) (some stops? n)
+    :else false))
+
 (defn- prepare-place
   "[statements place]: the operands of place p evaluated into temporaries now (an assignment's
-  first phase, §4.5: Go evaluates the places' index and pointer operands, then the values)."
+  first phase, §4.5: Go evaluates the places' index and pointer operands, then the values).
+  LATE: only the operands that call or receive, what gc evaluates before the values; the others are read
+  when the place is assigned, after the values' calls, as gc reads them."
+  ([p] (prepare-place p false))
+  ([p late]
+   (let [pre (volatile! [])
+         freeze (fn [x]
+                  (if (or (nil? x) (const-of x) (= ::node (:op x)) (and late (not (runs? x))))
+                    x
+                    (let [kn (ex x) k (if (= :B (first kn)) :I (first kn)) s (temp! k)]
+                      (vswap! pre conj (set-slot k s (as-kind kn k)))
+                      {:op ::node :k k :node (local-node k s) :type (:type x) :mode :value})))
+         ;; a selection's chain down to the pointer or the slice it goes through (x.f.g's x when x.f is not one; a[i].f's a and i)
+         chain (fn chain [x]
+                 (case (:op x)
+                   (:field :place-field) (if (first (:derefs x)) (assoc x :x (freeze (:x x))) (assoc x :x (chain (:x x))))
+                   (:index :place-index) (let [u (t/under (:type (:x x)))]
+                                           (cond (t/string-type? (:type (:x x))) (freeze x)
+                                                 (and (vector? u) (#{:slice :pointer} (nth u 0)))
+                                                 (assoc x :x (freeze (:x x)) :index (freeze (:index x)))
+                                                 :else (assoc x :x (chain (:x x)) :index (freeze (:index x)))))
+                   (:deref :place-deref) (assoc x :x (freeze (:x x)))
+                   x))]
+     (cond
+       (or (= :blank p) (slot-of-place p)) [[] p]
+       (and (#{:place-local :local} (:op p)) (= :cell (nth (loc (:obj p)) 0))) [[] p]
+       (and (= :place-map (:op p)) late)
+       (let [p2 (assoc p :x (freeze (:x p)) :key (freeze (:key p)))] [@pre p2])
+       (= :place-map (:op p))
+       (let [m (:x p) mt (:type m) [_ K V] (t/under mt)
+             tm (temp! :R) kk (kind K) tk (temp! kk)]
+         [[(set-slot :R tm (exk m :R)) (set-slot kk tk (as-kind (ex (:key p) K) kk))]
+          {:op ::map-temp :m (local-node :R tm) :k (local-node kk tk) :mt mt :vtype V}])
+       ;; the place's pointer and index operands frozen into temporaries; its address, with Go's
+       ;; nil and bounds checks, is made when it is assigned
+       :else (let [p2 (chain p)] [@pre p2])))))
+
+(defn- settled-place?
+  "Whether assigning place p evaluates no operand and checks nothing: a variable's, or none's."
   [p]
-  (cond
-    (or (= :blank p) (slot-of-place p)) [[] p]
-    (and (#{:place-local :local} (:op p)) (= :cell (nth (loc (:obj p)) 0))) [[] p]
-    (= :place-map (:op p))
-    (let [m (:x p) mt (:type m) [_ K V] (t/under mt)
-          tm (temp! :R) kk (kind K) tk (temp! kk)]
-      [[(set-slot :R tm (exk m :R)) (set-slot kk tk (as-kind (ex (:key p) K) kk))]
-       {:op ::map-temp :m (local-node :R tm) :k (local-node kk tk) :mt mt :vtype V}])
-    :else
-    ;; the place's pointer and index operands frozen into temporaries; its address, with Go's
-    ;; nil and bounds checks, is made when it is assigned
-    (let [pre (volatile! [])
-          freeze (fn [x]
-                   (if (or (nil? x) (const-of x))
-                     x
-                     (let [kn (ex x) k (if (= :B (first kn)) :I (first kn)) s (temp! k)]
-                       (vswap! pre conj (set-slot k s (as-kind kn k)))
-                       {:op ::node :k k :node (local-node k s) :type (:type x) :mode :value})))
-          u (when (:x p) (t/under (:type (:x p))))
-          ;; a selection's chain down to the pointer it indirects (x.f.g's x when x.f is not one)
-          chain (fn chain [x]
-                  (if (#{:field :place-field} (:op x))
-                    (if (first (:derefs x)) (assoc x :x (freeze (:x x))) (assoc x :x (chain (:x x))))
-                    x))
-          p2 (case (:op p)
-               :place-deref (assoc p :x (freeze (:x p)))
-               :place-index (if (and (vector? u) (#{:slice :pointer} (nth u 0)))
-                              (assoc p :x (freeze (:x p)) :index (freeze (:index p)))
-                              (assoc p :x (chain (:x p)) :index (freeze (:index p))))
-               :place-field (chain p)
-               p)]
-      [@pre p2])))
+  (or (= :blank p) (not (map? p)) (boolean (slot-of-place p)) (contains? #{:place-local :local :place-global :global ::p-temp ::map-temp} (:op p))))
 
 (defn assign-stmt [n]
-  (let [ps (:lhs n)]
-    (if (= 1 (count ps))
-      (assign-to (first ps) (first (rhs-nodes (:rhs n) [(when (map? (first ps)) (:type (first ps)))])))
-      (let [prepared (mapv prepare-place ps)
-            vals (rhs-nodes (:rhs n) (map #(when (map? %) (:type %)) ps))
-            [evals ts] (temps-of vals)]
-        (op "Assign" (oa (concat (mapcat first prepared) evals)) (oa (map assign-to (map second prepared) ts)))))))
+  (let [ps (:lhs n) rhs (:rhs n) run? (boolean (some runs? rhs))]
+    (cond
+      (and (= 1 (count ps)) (or (settled-place? (first ps)) (not (or run? (some stops? rhs)))))
+      (assign-to (first ps) (first (rhs-nodes rhs [(when (map? (first ps)) (:type (first ps)))])))
+      ;; the place's own calls, the value, then the place's nil and bounds checks and the store (the specification's two phases: an
+      ;; index out of range or a nil pointer on the left panics when it is assigned, after the value)
+      (= 1 (count ps))
+      (let [p (first ps) [pre p2] (prepare-place p true) [evals ts] (temps-of (take 1 (rhs-nodes rhs [(:type p)])))]
+        (op "Assign" (oa (concat pre evals)) (oa [(assign-to p2 (first ts))])))
+      :else
+      (let [early (mapv #(prepare-place % run?) ps)
+            vals (rhs-nodes rhs (map #(when (map? %) (:type %)) ps))
+            [evals ts] (temps-of vals)
+            prepared (if run? (mapv #(prepare-place (second %)) early) early)]
+        (op "Assign" (oa (concat (mapcat first early) evals (when run? (mapcat first prepared)))) (oa (map assign-to (map second prepared) ts)))))))
 
 (defn op-assign-stmt [n]
   (let [p (:place n) op* (:go/op n) ty (:type p) v (:value n)]
     (cond
+      ;; a value that calls is evaluated first, after the place's own calls: the place's old value is read, its nil and bounds
+      ;; checks made, after them (gc's order)
+      (and (not (slot-of-place p)) (runs? v))
+      (let [[pre p2] (prepare-place p true) [k _ :as kn] (ex v (when-not (#{"<<" ">>"} op*) ty)) k (if (= k :B) :I k) s (temp! k)]
+        (op "Seq" (oa (conj (vec pre) (set-slot k s (as-kind kn k))
+                            (op-assign-stmt (assoc n :place p2 :value {:op ::node :k k :node (local-node k s) :type (:type v) :mode :value}))))
+            (oa [])))
       (slot-of-place p)
       (let [[k s] (slot-of-place p)
             cur {:op ::node :k k :node (local-node k s) :type ty :mode :value}

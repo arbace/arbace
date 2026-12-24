@@ -16,6 +16,9 @@
     N6  try's two parts: catches inside finally
     N7  a loop nothing turns is a let
     N8  a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read
+    N9  the order of reads with no effect between them: a captured value's of its cell, and a final field's of this in a deftype's
+        method. Each is the value at its place among the steps (a cell's; a final field has one value), not a step: c2j reads a new
+        fn's captured values in its map's order, the lowering in the order they were made (§16.14)
   The lines the two put on their steps are compared beside, not in the verdict.
 
   -main census ROOT [NS ...]     the namespaces' forms judged (those of test/core/cljemit.edn); exit 1 when one differs, or the counts
@@ -47,15 +50,18 @@
 (defn- lit "A literal's term: a double by its bits (0.0 is not -0.0)." [v] (if (float? v) [:lit v (str v)] [:lit v]))
 
 (defn- shape
-  "The classes in collection v, at each place, which its text does not tell (an array map, a hash map). An Integer, Short or Byte is a
-  Long here and a Float a Double: a unit's text gives one inside a constant back so (a build has the objects)."
-  [v]
-  (cond (map? v) [(.getName (class v)) (mapv (fn [[k x]] [(shape k) (shape x)]) v)]
-        (coll? v) [(.getName (class v)) (mapv shape v)]
-        (nil? v) nil
-        (or (instance? Integer v) (instance? Short v) (instance? Byte v)) "java.lang.Long"
-        (float? v) "java.lang.Double"
-        :else (.getName (class v))))
+  "The classes in value v and in its metadata, at each place, which its text does not tell (an array map, a hash map; an Integer, a
+  Long). A :line or a :column is an Integer or a Long here: a unit's text gives the reader's back as a long (CLJE-16). In metadata a seq
+  is one, whichever its class: c2j's object may hold a vector's seq, of which its pool makes a list."
+  ([v] (shape v false))
+  ([v in-meta]
+   (let [at (fn [in-meta [k x]] [(shape k in-meta) (if (and (#{:line :column} k) (instance? Integer x)) "java.lang.Long" (shape x in-meta))])
+         s (cond (map? v) [(.getName (class v)) (mapv (partial at in-meta) v)]
+                 (coll? v) [(if (and in-meta (seq? v)) "seq" (.getName (class v))) (mapv #(shape % in-meta) v)]
+                 (nil? v) nil
+                 :else (.getName (class v)))
+         m (when (instance? arbace.lang.IObj v) (not-empty (meta v)))]
+     (if m [s :meta (set (map (partial at true) m))] s))))
 
 (defn- const-term [v]
   (cond (nil? v) [:lit nil]
@@ -194,7 +200,7 @@
   "S for a method of nesting level l: its steps numbered from none, its parameters ps by level and place, nothing known of the
   values numbered so in another method of the level."
   [S l ps]
-  (let [own (fn [m] (volatile! (into {} (remove (fn [[[k n]]] (and (#{:v :param :mut-param} k) (>= (long n) (long l)))) @m))))
+  (let [own (fn [m] (volatile! (into {} (remove (fn [[[k n]]] (if (= :field-of-this k) (= 1 (long l)) (and (#{:v :param :mut-param :captured} k) (>= (long n) (long l))))) @m))))
         S (-> S (assoc :lvl l :n (volatile! -1)) (update :cast own) (update :prim own) (update :under own))]
     (reduce (fn [S [i p]] (bind S p [(if (:mutable (meta p)) :mut-param :param) l i])) S (map-indexed vector ps))))
 
@@ -224,7 +230,7 @@
         _ ((fn w [x] (cond (and (seq? x) (= 'set! (first x)) (seq? (second x)) (= 'this (second (second x)))) (do (swap! muts conj (first (second x))) (run! w (drop 2 x)))
                            (coll? x) (run! w x)))
            (filter #(= 'method (first %)) ms))
-        S (assoc S :this (:name c) :caps caps :order (mapv #(get caps %) own) :muts @muts :env {} :consts (get (:pools S) (em/top-of (:name c))))]
+        S (assoc S :this (:name c) :caps caps :finals nil :order (mapv #(get caps %) own) :muts @muts :env {} :consts (get (:pools S) (em/top-of (:name c))))]
     [:clos (:name c) (:kind c) (:super c) (:interfaces c) (:variadic c) (:prims c) (:specs c)
      (vec (for [[h nm ps & body :as m] ms :when (= 'method h)]
             (let [ps' (drop-while '#{this this__ self} ps)
@@ -236,7 +242,8 @@
 (defn- deftype-code
   "A deftype's class record c: its members in order, a method's or a constructor's code read with its parameters by place."
   [S c]
-  (let [S (assoc S :this (:name c) :caps {} :muts #{} :lvl 1 :env {} :consts (get (:pools S) (:name c)))
+  (let [finals (set (for [[h f] (:members c) :when (and (= 'field h) (:final (meta f)) (not (:static (meta f))))] (symbol (str ".-" f))))
+        S (assoc S :this (:name c) :caps {} :muts #{} :lvl 1 :env {} :consts (get (:pools S) (:name c)))
         tg #(str (:tag (meta %)))
         code (fn [ps body & [ret]] (block (in-method S 1 (drop-while '#{this this__} ps)) #(typed % ret (seq-nf % body))))]
     [:deftype (:name c) (str (:super c)) (mapv str (:interfaces c))
@@ -244,7 +251,8 @@
             (case h
               field (let [[f] xs] [:field (str f) (tg f) (into (sorted-map) (select-keys (meta f) [:public :final :volatile]))])
               constructor (let [[ps & body] xs] [:constructor (mapv tg ps) (code ps body)])
-              method (let [[nm ps & body] xs] [:method (str nm) (boolean (:static (meta nm))) (mapv tg ps) (tg ps) (code ps body (tg ps))])
+              method (let [[nm ps & body] xs] [:method (str nm) (boolean (:static (meta nm))) (mapv tg ps) (tg ps)
+                                          (block (assoc (in-method S 1 (drop-while '#{this this__} ps)) :finals finals) #(typed % (tg ps) (seq-nf % body)))])
               static-initializer [:clinit (code [] xs)])))]))
 
 (defn- const-of
@@ -475,8 +483,8 @@
         (str/starts-with? nm ".-")
         (let [[o] as]
           (if (and (= o 'this) (contains? (:caps S) h))
-            (let [t (get (:caps S) h)] (if (contains? (:muts S) h) (field-read S (step S f :captured t) nil (subs nm 2)) t))
-            (let [t (nf S o)] (if (= t none) none (field-read S (step S f :get-field (subs nm 2) (class-of-term S t) t) (class-of-term S t) (subs nm 2))))))
+            (let [t (get (:caps S) h)] (if (contains? (:muts S) h) (field-read S [:captured (:lvl S) @(:n S) t] nil (subs nm 2)) t))
+            (let [t (nf S o)] (if (and (= o 'this) (contains? (:finals S) h)) (field-read S [:field-of-this (subs nm 2)] (class-of-term S t) (subs nm 2)) (if (= t none) none (field-read S (step S f :get-field (subs nm 2) (class-of-term S t) t) (class-of-term S t) (subs nm 2)))))))
         (and (str/starts-with? nm ".") (not= nm ".")) (instance-call S f nil (subs nm 1) (first as) (rest as))
         (and (str/ends-with? nm ".") (not= nm ".")) (let [c (subs nm 0 (dec (count nm))) [ts t] (member-args S f c nil as)]
                                                       (if (some #{none} ts) none (step S f :newc c t ts)))
@@ -755,7 +763,7 @@
    ["last-use-dropped" 'cr9.sample "once-twice" "a ^:once fn's last read of a captured value not clearing it"
     (at (fn [os i] (and ((opn? 'place.cell-get) (os i)) (some-> (get os (+ i 2)) ((opn? 'place.cell-set))))) 3
         (fn [[o]] [o]))
-    "new: captured | nothing"]
+    "new: set-captured | nothing"]
    ["recur-as-call" 'arbace.zip "root" "a recur made a call of the fn"
     (at (fn [os i] ((opn? 'scf.continue) (os i))) 1
         (fn [[o]] [(mop '%m1 'unit.global-get [] {:name "arbace.zip/root"}) (mop '%m2 'core.call-indirect (into ['%m1] (nth o 3)))
@@ -828,6 +836,8 @@
      ["record-hash-object" 'cr9.records "P2" "the int a record's hash is kept in an Object (every defrecord, refused by j2g)"
       (in-code (fn [x] (when (and (seq? x) (= 'let (first x)))
                          (apply list 'let (vec (mapcat (fn [[s v]] [(if (= 'int (:tag (meta s))) (vary-meta s assoc :tag 'java.lang.Object) s) v]) (partition 2 (second x)))) (drop 2 x))))) "if: v | long"]
+     ["field-of-another" 'cr9.farfield "Three" "a deftype's field given to a fn as another's"
+      (in-code #(when (and (vector? %) (some #{'(.-n this)} %)) (replace '{(.-n this) (.-leaf this)} %))) "static arbace.lang.Tuple/create: \"n\" | \"leaf\""]
      ["conversion-lost" 'cr9.records "n14" "a long divided as a double, its conversion lost" (in-code #(when (and (seq? %) (= 'arbace.lang.RT/doubleCast (first %))) (second %))) "static arbace.lang.Numbers/divide: conv | param"]
      ["set-in-another-box" 'cr9.classes "M" "the long a deftype's field is set to, used as a value, in a Double"
       (in-code #(when (and (seq? %) (= 'java.lang.Long/valueOf (first %)) (symbol? (second %))) (list (with-meta 'java.lang.Double/valueOf '{:param-tags [double]}) (second %)))) "static arbace.lang.RT/vector: \"java.lang.Long\" | \"java.lang.Double\""]]))
@@ -859,6 +869,9 @@
      (c2j/link {:var v :root (f/r) :args [(new java.lang.Object/1 []) (new java.lang.Object/1 [])]}) "arr | static f/r"]
     ["zero-division" "a division nothing uses, by what may be 0, and none" (let [^long a (f/l)] (do (unchecked-divide 1 a) 1)) (let [^long a (f/l)] 1) "op | nothing"]
     ["nested-class" "a constant holding an array map, and a hash map" const-0 const-0 "const | const" {} {} [(array-map :a 1)] [(hash-map :a 1)]]
+    ["nested-box" "a constant holding an Integer, and a Long" const-0 const-0 "const | const" {} {} [[(int 1)]] [[1]]]
+    ["nested-box-in-metadata" "a constant whose metadata holds a Float, and a Double" const-0 const-0 "const | const" {} {}
+     [(with-meta [1] {:a (float 1.5)})] [(with-meta [1] {:a 1.5})]]
     ["literal-cast" "a cast of true to String, which fails" (cast java.lang.String true) true "cast java.lang.String | nothing"]
     ["array-identity" "one array twice, and two" (let [a (new java.lang.Object/1 [])] (identical? a a))
      (identical? (new java.lang.Object/1 []) (new java.lang.Object/1 [])) "arr | nothing"]
@@ -869,6 +882,9 @@
     ["long-of-double" "a double made a long, and not" (java.lang.Long/toString (long 1.5)) (java.lang.Long/toString 1.5) "static java.lang.Long/toString: conv | lit"]
     ["overload-by-type" "a char[] printed as an Object, and as chars" (.println java.lang.System/out (cast java.lang.Object (new char/1 [])))
      (.println java.lang.System/out (new char/1 [])) "call java.io.PrintStream/println: \"java.lang.Object\" | \"char/1\""]
+    ["cell-read-late" "a captured value read before its cell is cleared, and after" (new p.A (f/a)) (new p.A (f/a)) "new: -1 | 0"
+     {"p.A" [(field x) (constructor [this a] (super.) (set! (.-x this) a)) (method m [this self] (let [r (.-x this)] (do (set! (.-x this) nil) r)))]}
+     {"p.A" [(field x) (constructor [this a] (super.) (set! (.-x this) a)) (method m [this self] (do (set! (.-x this) nil) (.-x this)))]}]
     ["captured-or-own" "a fn's captured first parameter of the fn around it, and its own" (new p.A) (new p.A) "new: param | param"
      {"p.A" [(method invoke [this self x] (new p.B x))] "p.B" [(field x) (constructor [this a] (super.) (set! (.-x this) a)) (method invoke [this self y] (.-x this))]}
      {"p.A" [(method invoke [this self x] (new p.B x))] "p.B" [(field x) (constructor [this a] (super.) (set! (.-x this) a)) (method invoke [this self y] y)]}]

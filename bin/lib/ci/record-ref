@@ -9,6 +9,8 @@
 #   {:id "CORPUS/NAME" :status N :stdout "SHA256" :bytes N :first "first line, at most 80 chars" :o2 :same|:differ|:no-build}
 # :status is the -O0 run's exit status (128+signal), or :timeout; a compile failure is :status :no-build with
 # :error "first error line of gcc's (or the linker's)"; :o2 compares the -O2 run's status and stdout with -O0's.
+# A file with flags of its own (test/c/corpora.edn's :cflags, ci-cflags-1224) is compiled with them (the :ref ones here
+# alone), and its line ends :cflags "FLAGS"; bin/ci check holds the record to the manifest's.
 #
 # Usage: bin/ci record-ref [--corpus C,...] [--only]
 #   --corpus   test/c/corpora.edn's ids (default the single-file run corpora: torture-execute,
@@ -57,8 +59,9 @@ for id in "${ids[@]}"; do rm -rf "${work:?}/$id"; done
 REPR_C_ONLY= arbace_tool -m arbace.repr.c.ppcheck lists "$work" "$roots" "${ids[@]}" || exit 1
 
 esc() { LC_ALL=C tr -cd '\11\40-\176' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-run1() { # DIR NAME STD ARGS BASE READ
-  local d=$1 f=$2 std=$3 args=$4 base=$5 rd=$6 gstd s o2s rs rs2 first err sum bytes id sc
+run1() { # DIR NAME STD ARGS BASE READ OWN-REF-FLAGS OWN-FLAGS
+  local d=$1 f=$2 std=$3 args="$4 $7" base=$5 rd=$6 gstd s o2s rs rs2 first err sum bytes id sc shown=""
+  [ -z "$8" ] || shown=" :cflags \"$(printf '%s' "$8" | esc)\""
   gstd=$std; [ "$std" = c94 ] && gstd=iso9899:199409
   id=$(basename "$d")/$f
   s=$(mktemp -d "$d/s.XXXXXX")
@@ -69,7 +72,7 @@ run1() { # DIR NAME STD ARGS BASE READ
     # CSP5 (doc/CROPS-SCORE.md): no host path in the record: the checkout as ${root}, the Alpine builder's tree the
     # host's musl objects name (its crt1.o's debug lines) as ${aports}
     err=$(printf '%s\n' "$err" | cut -c1-200 | sed -e "s|$root/|\${root}/|g" -e "s|$mainroot/|\${root}/|g" -e 's|/home/buildozer/aports/|${aports}/|g' | esc)
-    printf '{:id "%s" :status :no-build :error "%s"}\n' "$id" "$err" >> "$d/ref.part.$$"
+    printf '{:id "%s" :status :no-build :error "%s"%s}\n' "$id" "$err" "$shown" >> "$d/ref.part.$$"
     rm -rf "$s"; return
   fi
   mkdir -p "$s/r0"
@@ -87,7 +90,7 @@ run1() { # DIR NAME STD ARGS BASE READ
   sum=$(sha256sum "$s/out0" | cut -d' ' -f1); bytes=$(stat -c %s "$s/out0")
   first=$(head -n1 "$s/out0" | cut -c1-80 | esc)
   if [ "$rs" = timeout ]; then sc=:timeout; else sc=$rs; fi
-  printf '{:id "%s" :status %s :stdout "%s" :bytes %s :first "%s" :o2 %s}\n' "$id" "$sc" "$sum" "$bytes" "$first" "$o2s" >> "$d/ref.part.$$"
+  printf '{:id "%s" :status %s :stdout "%s" :bytes %s :first "%s" :o2 %s%s}\n' "$id" "$sc" "$sum" "$bytes" "$first" "$o2s" "$shown" >> "$d/ref.part.$$"
   rm -rf "$s"
 }
 mainroot=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd) # a worktree's corpora may be the main checkout's
@@ -97,8 +100,9 @@ for id in "${ids[@]}"; do
   d=$work/$id
   rm -f "$d"/ref.part.*
   base=$(cat "$d/base.txt")
-  awk -F'\t' -v d="$d" -v b="$base" '{print d "\037" $1 "\037" $2 "\037" $3 "\037" b "\037" $4}' "$d/gcc.list" | tr '\n' '\0' \
-    | xargs -0 -P "$jobs" -I{} bash -c 'IFS=$'"'"'\037'"'"' read -r d f std args base rd <<< "$1"; run1 "$d" "$f" "$std" "$args" "$base" "${rd:-$f}"' _ {}
+  awk -F'\t' -v d="$d" -v b="$base" 'FILENAME == ARGV[1] { r[$1] = $2; a[$1] = $3; next }
+      {print d "\037" $1 "\037" $2 "\037" $3 "\037" b "\037" $4 "\037" r[$1] "\037" a[$1]}' "$d/cflags.tsv" "$d/gcc.list" | tr '\n' '\0' \
+    | xargs -0 -P "$jobs" -I{} bash -c 'IFS=$'"'"'\037'"'"' read -r d f std args base rd own all <<< "$1"; run1 "$d" "$f" "$std" "$args" "$base" "${rd:-$f}" "$own" "$all"' _ {}
   cat "$d"/ref.part.* > "$d/ref.edn" 2>"$work/cat.err"
   rm -f "$d"/ref.part.*
   echo "$id: $(wc -l < "$d/ref.edn") files" >&2

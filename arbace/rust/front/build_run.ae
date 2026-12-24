@@ -345,6 +345,16 @@
   (some (fn [kv] (let [[k v] (str/split kv #"=" 2)] (when (= k (str n)) v)))
         (remove str/blank? (str/split (or (System/getenv "RF_FAULTS") "") #","))))
 
+(def ^:private hash-names (atom {}))   ; {NAME what it names}
+
+(defn- hash-name
+  "The allocation named for X by its hash, PREFIX before it; two things of one name (a 32-bit hash) are refused (rust-silent-1224: the
+  second was taken for the first)"
+  [prefix x]
+  (let [nm (str prefix (if (= *fault* "rf-one-hash") 1 (Math/abs (long (hash x))))) old (get (swap! hash-names #(if (contains? % nm) % (assoc % nm x))) nm)]
+    (when-not (= old x) (throw (ex-info (str "build-run: two allocations of one name, " nm) {:what "two allocations of one name" :x nm})))
+    nm))
+
 (def ^:dynamic *statics-laying*
   "K2 (G2): the ids of the statics runtime-body is laying out, whose relocations to one another name their globals (a cycle of
   addresses, `static A: *const B = &raw const B`, B's pointing back)"
@@ -381,10 +391,45 @@
 
 (declare eval-promoted iface-const-value)
 
+(declare ctfe-instance native-core-map)
+
+(defn- value-pattern
+  "rust-refuse-2-1223, const_to_pat over an evaluated constant (valtree_to_pat): the value of the type T in BYTES, no pointer among them, as a
+  THIR pattern (build/lower-pattern's), by mono's layouts; nil for a type it does not follow"
+  [n t bytes]
+  (let [part (fn [o t] (let [size (:size (mono/type-layout-form n (with-meta '(ty) {:tc t})))] (value-pattern n t (subvec bytes o (+ (long o) (long size))))))
+        l (delay (mono/type-layout-form n (with-meta '(ty) {:tc t})))
+        subs (fn [offsets tys] (let [ps (map-indexed (fn [i [o ft]] [i (part o ft)]) (map vector offsets tys))] (when (every? second ps) (vec ps))))
+        tys (fn [v] (map second (tc/variant-fields (if (map? v) (or (:path v) (:id v)) v) (nth t 2))))]
+    (case (first t)
+      (:int :uint :bool :char :float) (when-let [k (build/scalar-named [(bytes->int bytes) (count bytes)] t)] {:k :constant :ty t :value k})
+      :tuple (when-let [ps (subs (:fields @l) (second t))] {:k :leaf :ty t :subpatterns ps})
+      :array (let [[_ stride cnt] (:fields @l) ps (mapv #(part (* (long %) (long stride)) (second t)) (range cnt))]
+               (when (every? some? ps) {:k :array :ty t :len cnt :prefix ps :slice nil :suffix []}))
+      :adt (let [adt (second t) vs (vec (tc/variants-any adt))]
+             (if-not (tc/enum? adt)
+               (when-let [ps (and (vector? (:fields @l)) (subs (:fields @l) (tys (first vs))))] {:k :leaf :ty t :subpatterns ps})
+               (let [[kind m] (:variants @l) {:keys [tag tag-field encoding variants]} (when (= 'multiple kind) m)
+                     vi (case kind
+                          single m
+                          multiple (let [size (quot (long (if (= 'ptr (first tag)) 64 (second tag))) 8) o (long (nth (:fields @l) tag-field)) lim (reduce *' (repeat size 256N))
+                                         v (bytes->int (subvec bytes o (+ o size)))]
+                                     (if (= 'direct (first encoding))
+                                       (first (keep-indexed (fn [i d] (when (= v (mod (bigint d) lim)) i)) (:discrs @l)))
+                                       (let [[_ untagged lo hi start] encoding r (mod (- v (bigint start)) lim)] (if (<= r (- (long hi) (long lo))) (+ (long lo) (long r)) untagged))))
+                          nil)
+                     v (when vi (nth vs vi))
+                     ps (when v (subs (if variants (:offsets (nth variants vi)) (:fields @l)) (tys v)))]
+                 (when ps {:k :variant :ty t :adt adt :variant vi :vid (if (map? v) (or (:path v) (:id v)) v) :subpatterns ps}))))
+      nil)))
+
+(def ^:private ^:dynamic *pattern-calls* "The calls pattern-const's evaluation is inside" 0)
+
 (defn pattern-const
   "rust-diff-1223: build/*pattern-const* of program N: the value of constant D at ARGS (const_to_pat's), its instance's by
-  mono/const-instance, a literal's expression or a scalar by const evaluation of its body; the constants its body names in turn. OPTS
-  build-const's"
+  mono/const-instance, a literal's expression, a scalar by const evaluation of its body, or (rust-refuse-2-1223) another's as a pattern
+  (value-pattern); the constants its body names in turn, a const fn it calls by its body, the program's built here, a library's exported.
+  OPTS build-const's"
   [n opts d args]
   (if (string? d)
     ;; (std's: an integer's or a float's associated constant, a dependency's by its interface's fact)
@@ -399,15 +444,28 @@
             (try
               (let [args' (vec (remove c/region? args')) b (build/build-const def opts)
                     b (if (seq args') (mono/instantiate-runtime n b args') b)
+                    lay (fn [tyf] (mono/type-layout-form n tyf))
+                    unit (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
+                    uv (fn [tyf vidx fields] (variant-bytes (lay tyf) vidx fields))
                     lc (fn [_ tyf v] (let [[d2 as] (:nc (meta v))]
                                        (if (string? d2) (or (iface-const-value d2) (when (empty? as) (eval-local-const d2 #{})))
                                            (let [w (pattern-const n opts d2 as)]
                                              (cond (:scalar w) (apply list 'scalar (:scalar w))
-                                                   (:lit w) (let [[_ _ _ v] (build/scalar-lit (:lit w) (:tc (meta tyf)))] v))))))
-                    {:keys [bytes relocs ty]} (binding [*const-call* nil *arg-values* nil]
-                                                (eval-promoted b nil nil nil (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
-                                                               (fn [tyf] (mono/type-layout-form n tyf)) lc true))]
-                (when (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes)) {:scalar [(bytes->int bytes) (count bytes)]}))
+                                                   (:lit w) (let [[_ _ _ v] (build/scalar-lit (:lit w) (:tc (meta tyf)))] v)
+                                                   (:bytes w) (select-keys w [:bytes :align :relocs]))))))
+                    within (fn [vals f] (when (< (long *pattern-calls*) 64)
+                                          (binding [*pattern-calls* (inc (long *pattern-calls*)) *arg-values* vals]
+                                            (try (f) (catch Throwable e (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "pattern-const: a call" (.getMessage e)))) nil)))))
+                    call (fn [cd targs vals] (when-let [ce (when (string? cd) (get (native-core-map) cd))]
+                                               (within vals #(eval-promoted (:body (ctfe-instance ce (vec targs))) nil nil uv unit nil lay lc true))))
+                    own (fn [id targs vals] (within vals #(let [fb (build/build-body (c/def-of id) opts) as (vec (remove c/region? targs))]
+                                                            (eval-promoted (if (seq as) (mono/instantiate-runtime n fb as) fb) nil nil uv unit nil lay lc true))))
+                    {:keys [bytes align relocs ty]} (binding [*const-call* call *local-const-call* own *arg-values* nil]
+                                                (eval-promoted b nil nil uv unit nil lay lc true))]
+                (when (and (empty? relocs) (vector? bytes))
+                  (if (and (scalar-kind (or ty (:ret b))) (seq bytes))
+                    {:scalar [(bytes->int bytes) (count bytes)]}
+                    (when-let [p (when-let [t (:tc (meta (:ret b)))] (value-pattern n t bytes))] {:pattern p :bytes bytes :align align :relocs []}))))
               (catch Throwable e
                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "pattern-const" d (.getMessage e))))
                 nil)))))))))
@@ -786,7 +844,19 @@
                                               ;; a struct's constructor, not an enum's variant (`E::V`: the variant's tag is in the layout)
                                               (and (contains? #{nil 0} (nth kind 5 nil)) (#{"struct" "fn" "const"} (str (nth kind 2 nil)))
                                                    (not (re-find #"(^|::)[A-Z][A-Za-z0-9_]*::[A-Z][A-Za-z0-9_]*$" (str (nth kind 4 nil)))))))
-                                     (swap! env assoc l (if (seq ops) (operand (first ops)) {:bytes [] :align 1}))
+                                     ;; (rust-silent-1224: at the struct's own size and alignment, `#[repr(align(16))] struct A(u8)`: an array of
+                                ;; them had a byte an element, and the code read past the global)
+                                (swap! env assoc l
+                                       (if (empty? ops)
+                                         {:bytes [] :align 1}
+                                         (let [f (operand (first ops)) n (count (:bytes f))]
+                                           (if (or (nil? layout-of) (= *fault* "rf-one-field"))
+                                             f
+                                             (let [ly (or (layout-or-nil (local-ty l)) (no "a struct of one field without its layout" kind)) sz (long (:size ly))]
+                                               (cond (= sz n) (assoc f :align (:align ly))
+                                                     (< sz n) (no "a struct smaller than its field" kind)
+                                                     :else (assoc f :align (:align ly) :bytes (into (vec (:bytes f)) (repeat (- sz n) 0))
+                                                                  :init (into (vec (or (:init f) (repeat n 1))) (repeat (- sz n) 0)))))))))
                                      ;; queue 542: a closure capturing nothing (`|| ..` promoted as a value): zero-sized
                                      (and (seq? kind) (= 'closure (first kind)) (empty? ops))
                                      (swap! env assoc l {:bytes [] :align 1})
@@ -1222,13 +1292,13 @@
                                                                                       (binding [*statics-laying* (conj *statics-laying* id)]
                                                                                         (str (second (fix-static (list 'static-ptr (:static-ptr tid) (:name tid) (:path tid)))))))]
                                                                                (and (map? tid) (:fn-symbol tid))
-                                                                               (let [fa (str "allocF" (Math/abs (long (hash (:fn-symbol tid)))))]
+                                                                               (let [fa (hash-name "allocF" (:fn-symbol tid))]
                                                                                  (when-not (some #(= fa (first %)) @static-data)
                                                                                    (swap! static-data conj [fa {:kind :fn :symbol (:fn-symbol tid)}]))
                                                                                  [off fa])
                                                                                (map? tid)
                                                                                ;; queue 600c: a CTFE value's nested allocation (static-value's)
-                                                                               [off (letfn [(lay! [v] (let [a (str "allocV" (Math/abs (long (hash v))))]
+                                                                               [off (letfn [(lay! [v] (let [a (hash-name "allocV" v)]
                                                                                                         (swap! static-data conj [a {:kind :memory :align (or (:align v) 1) :mutable false
                                                                                                                                     :bytes (apply str (map #(format "%02x" %) (:bytes v)))
                                                                                                                                     :init (init-text v)
@@ -1277,7 +1347,7 @@
                                                                             :init (init-text v) :relocs (vec (or relocs []))}])
                                                 a))
                                  ;; queue 542: a function's allocation (a closure's ClosureOnceShim reified by the constant)
-                                 fn-alloc (fn [sym] (let [a (str "allocF" (Math/abs (long (hash sym))))]
+                                 fn-alloc (fn [sym] (let [a (hash-name "allocF" sym)]
                                                       (when-not (some #(= a (first %)) @static-data)
                                                         (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                       a))
@@ -1418,7 +1488,7 @@
                                                                                      :bytes (apply str (map #(format "%02x" %) bytes))
                                                                                      :init (init-text v) :relocs (vec (or relocs []))}])
                                                          a))
-                                                  fa (fn [sym] (let [a (str "allocF" (Math/abs (long (hash sym))))]
+                                                  fa (fn [sym] (let [a (hash-name "allocF" sym)]
                                                                  (when-not (some #(= a (first %)) @static-data)
                                                                    (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                                  a))]
@@ -1488,7 +1558,11 @@
                                                     (println "rf-drop-glue:" (pr-str ty) "assumed:" (pr-str (distinct @build/*needs-drop-unknown*))))
                                                   r))
                                               ((:drop-glue facts) ty))
-                                            (catch Throwable e (when (System/getenv "RF_DROP_GLUE_TRACE") (println "rf-drop-glue: no glue for" (pr-str ty) (.getMessage e))) nil)))]
+                                            (catch Throwable e
+                                              (when (System/getenv "RF_DROP_GLUE_TRACE") (println "rf-drop-glue: no glue for" (pr-str ty) (.getMessage e)))
+                                              ;; rust-silent-1224: a drop whose glue has no symbol was dropped by nothing, in silence
+                                              (when-not (= *fault* "rf-no-glue")
+                                                (throw (ex-info (str "the drop glue of a " (try (build/ty-text ty) (catch Throwable _ (pr-str ty))) ": " (.getMessage e)) {:refused :drop-glue}))))))]
                         ;; (queue 581: core-instance's :param-drop mark kept, after the glue)
                         (apply list (cond-> ['drop p target (unwind u) r d (when g (list 'glue {:symbol g}))] (= :param-drop pd) (conj :param-drop))))
                  t))
@@ -5470,7 +5544,7 @@
                     ;; (item 312: and a place borrowed mutably or assigned that is not mutable, E0596 and E0594, as rustc's
                     ;; borrow checker refuses it; item 424: and a binding used where it may be uninitialized, E0381)
                     _ (when record-less?
-                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(034|599|624|425|617|133|308|054|06[0139]|277|283|317|369|381|59[46]|60[0456]|618): " err))) bodies))]
+                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^(E0(?!080)\d{3}|error): " err))) bodies))]
                           (throw (ex-info (str err " (in `" nm "`)") {:refused (keyword (str/lower-case (subs err 0 5)))}))))
                     ;; K2 (G8): every free constant item without generics (`const _: () = assert!(..)` too) evaluated, as
                     ;; rustc's analysis does (rustc_hir_analysis' check_crate: eval_to_const_value_raw of each DefKind::Const
@@ -5695,7 +5769,9 @@
                                            (swap! lines conj (str "record " nm " (" (.getMessage e) ")"))
                                            (fact! :bodies false)
                                            (if-let [r (get rec-by-name nm)] (list 'mir/body r) (throw e))))
-                                    (do (swap! lines conj (str "record " nm " (" err ")")) (fact! :bodies false)
+                                    ;; (rust-silent-1224: an instance the collector could not walk to has its generic body's reason)
+                                    (let [err (or err (when-let [i (str/index-of nm "::<")] (second (get ours (subs nm 0 i)))))]
+                                        (swap! lines conj (str "record " nm " (" err ")")) (fact! :bodies false)
                                         (list 'mir/body (or (get rec-by-name nm) (throw (ex-info (str "no body for " nm (when err (str " (" err ")"))) {}))))))))
                     ;; RF12-P6: the native core bodies made runtime bodies; S4: one by one, a body that fails at run time keeps the
                     ;; record's body of its symbol (`record-kept`); queue 503 (498-2 (a)): one the record has no body of is left

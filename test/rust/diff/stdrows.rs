@@ -380,6 +380,24 @@ fn e2() { let k = 2; println!("{:?} {}", [1, 2].map(|x| x + k), { fn f() -> i32 
 struct Rv<'a, I: Iterator>(I, std::marker::PhantomData<&'a ()>); fn e1() { println!("{:?}", Rv([1u8].iter(), std::marker::PhantomData).0.next()); }
 }
 
+// rust-silent-1224: what the front did not know, or knew wrong, and went on with a default
+mod quiet { use std::fmt::Debug;
+pub struct S(pub i32); impl Drop for S { fn drop(&mut self) {} } #[derive(Clone)] pub struct K(i32); pub struct N { value: i32, ptr: u8 } fn eat(s: S) -> i32 { s.0 } type B<T> = Box<T>;
+#[repr(i8)] pub enum E { A(S) = -1, B(S, S) = 1, C = 5 }
+fn e1(e: E) -> i32 { match e { E::A(s) => eat(s), E::B(s, _) => eat(s), E::C => 0 } } fn e2(e: E, b: bool) -> i32 { match e { E::A(s) if b => eat(s), E::B(_, _) => 2, _ => 0 } }
+#[repr(packed)] pub struct P(pub u8, pub S, pub S); #[repr(C, packed(2))] pub struct Q { a: u8, s: S, t: S } #[repr(packed)] pub struct R(pub u8, pub i32);
+fn p1(p: P) {} fn p2(p: P) -> i32 { let P(_, a, _) = p; eat(a) } fn p3(q: Q, b: bool) -> i32 { if b { eat(q.t) } else { 0 } }
+fn r1(r: R) -> i32 { let f = || r.1 + 1; f() } fn r2(mut r: R) -> i32 { let mut f = || { r.1 += 1; }; f(); r.1 }
+#[repr(packed)] #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Default)] pub struct D { a: u8, b: u32 } #[repr(packed)] #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct T(u8, u32);
+fn h1(a: Box<K>) -> i32 { a.0 } fn h2(a: std::rc::Rc<N>) -> u8 { a.ptr } fn h3(a: &std::cell::RefCell<N>) -> i32 { a.borrow().value } fn h4(b: Box<(fn(i32) -> i32, u8)>) -> i32 { (b.0)(3) } fn h5(a: Box<K>) -> i32 { let f = || a.0; f() }
+pub mod inner { pub struct W<T>(pub T, u8); impl<T> std::ops::Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } } } fn h6(w: inner::W<(i32, u16)>) -> u16 { w.1 }
+fn d1(a: &B<B<B<B<B<B<B<B<B<B<K>>>>>>>>>>) -> i32 { let c = a.clone(); std::mem::size_of_val(&c) as i32 } fn d2(p: (i32, u8)) -> u8 { let r = &&&&&&&&&&&&p; r.1 }
+fn c1() -> usize { c"\u{e9}\u{1F600}\x80".count_bytes() } fn c2() -> char { '\u{1_F6_00}' } const L7: usize = b'7' as usize; const LN: usize = b'\n' as usize; fn c3() -> [u8; L7] { [1; L7] } fn c4() -> [u8; LN] { [1; LN] }
+mod own { pub const fn size_of<T>() -> usize { 3 } } const LS: usize = own::size_of::<u64>(); fn c5() -> [u8; LS] { [1; LS] }
+fn mk_copy() -> impl Copy + Debug { 5u8 } fn show<T: Debug>(t: T) {} fn o1() { let a = mk_copy(); show(a); show(a); }
+pub trait Cb: Fn(&str) -> usize {} impl<F: Fn(&str) -> usize> Cb for F {} fn cbt<F: Cb>(f: F) -> usize { f("abc") } fn b1() -> usize { cbt(|s| s.len()) }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 // (rust-front-diff-4-1224: the merged type of blocks, arms, breaks and returns, and its region)
 mod merged {

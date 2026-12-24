@@ -70,9 +70,12 @@ enc_tool() {
   key=$(cat "$root"/tools/whatwgenc/*.go "$root/tools/whatwgenc/go.mod" "$goroot/VERSION" | sha256sum | cut -c1-64)
   mkdir -p "$dir"
   if [ ! -x "$dir/whatwgenc" ] || [ "$(cat "$dir/key" 2> /dev/null)" != "$key" ]; then
-    (cd "$root/tools/whatwgenc" && env -u GOOS -u GOARCH GOROOT="$goroot" GOFLAGS= GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 \
-       GOCACHE="${GOCACHE:-$dir/gocache}" "$goroot/bin/go" build -trimpath -o "$dir/whatwgenc.new" .) >&2 || return 1
-    mv -f "$dir/whatwgenc.new" "$dir/whatwgenc"; echo "$key" > "$dir/key"
+    # built under a name of this build's own and moved into place by one rename (bin/lib/atomic-build.bash: two builds at once
+    # shared whatwgenc.new); the key removed first, written last
+    . "$root/bin/lib/atomic-build.bash" || return 1
+    enc_go() { (cd "$root/tools/whatwgenc" && env -u GOOS -u GOARCH GOROOT="$goroot" GOFLAGS= GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 \
+       GOCACHE="${GOCACHE:-$dir/gocache}" "$goroot/bin/go" build -trimpath -o "$1" .) >&2; }
+    rm -f "$dir/key"; ab_build "$dir/whatwgenc" enc_go || return 1; echo "$key" > "$dir/key"
   fi
   echo "$dir/whatwgenc"
 }

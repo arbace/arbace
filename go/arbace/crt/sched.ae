@@ -32,6 +32,7 @@ review 612 F2). Only a machine that calls Interrupt ever sees it.
     ^{:tag int} Tid
     ^{:tag uint64} FS
     ^{:tag uint64} ClearTid
+    ^{:tag (array 2 int) :doc "fenv is the thread's floating environment while it does not run: FFlags and RoundMode, its processor's MXCSR on Linux.\n"} fenv
     ^{:tag (slice byte)} TLS
     ^{:tag (chan bool)} baton
     ^{:tag bool :doc "kernel is the thread's Mem.Kernel while it does not run: whether it waits in a system call (the c-left-rows\nreview's row 21: a fault is a system call's EFAULT on that thread alone).\n"} kernel
@@ -41,6 +42,7 @@ review 612 F2). Only a machine that calls Interrupt ever sees it.
     ^{:tag bool} timed
     ^{:tag time/Time} deadline
     ^{:tag bool} woken
+    ^{:tag (* ioOp) :doc "op is the host read, write or wait4 the thread waits for (awaitIO; nil: none): its end makes it runnable (due).\n"} op
     ^{:tag bool :doc "Intr is a signal for the task that interrupts its wait (Interrupt; RV7, review 612 F2): its futex wait, sleep or host I/O
 returns (-EINTR, -ERESTARTSYS), which consumes it; the machine clears it when it delivers the task's signals.
 "} Intr
@@ -92,7 +94,7 @@ thread than the sender takes), delivered when it no longer blocks them: at its s
 
 (go/method NewTask "NewTask is a new thread's task (its id the next), not yet runnable, its signal mask the creator's (pthread_create).\n" ^{:tag (* Task)} [^{:tag (* Sys)} s]
   (let [q (.Threads s)
-        t (addr (lit Task :Tid (.-nextTid q) :baton (make (chan bool) 1) :sigmask (.-mask s) :proc (.-proc s)))]
+        t (addr (lit Task :Tid (.-nextTid q) :baton (make (chan bool) 1) :sigmask (.-mask s) :fenv (lit (array 2 int) FFlags RoundMode) :proc (.-proc s)))]
     (inc! (.-nextTid q))
     (inc! (.-live q))
     (return t)))
@@ -146,8 +148,8 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
     (when (and (== t (.-Main q)) (!= (.-Over q) nil))
       (panic (.-Over q)))
 
-    ;; a signal another thread routed here (raise, raiseTask), unless t is in a system call SyscallSig made: its end delivers it
-    (when (and (!= (bit-and-not (bit-or (.-sigpend t) (.-pending s)) (.-mask s)) 0) (not (.-in (.-call t))))
+    ;; a signal another thread routed here (raise, signalTask), unless t is in a system call SyscallSig made: its end delivers it
+    (when (and (!= (bit-and-not (bit-or (.-sigpend t) (.shared s)) (.-mask s)) 0) (not (.-in (.-call t))))
       (.deliverPending s)
       (set! (.-Intr t) false))))
 
@@ -157,6 +159,8 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
     (when (!= from next)
       (set! (.-FS from) (.-FS s))
       (set! (.-sigmask from) (.-mask s))
+      (set! (values (aget (.-fenv from) 0) (aget (.-fenv from) 1)) (values FFlags RoundMode))
+      (set! (values FFlags RoundMode) (values (aget (.-fenv next) 0) (aget (.-fenv next) 1)))
       (set! (.-kernel from) (.-Kernel (.-M s)))
       (when (!= (.-OnSwitch q) nil)
         ((.-OnSwitch q) from next))
@@ -168,14 +172,14 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
         (.enter s (.procOf s next))))
     (>! (.-baton next) true)))
 
-(go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout), ITIMER_REAL's expiry and the children's ends first (look).\n" [^{:tag (* Sys)} s]
+(go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout) or whose host op has ended (awaitIO), ITIMER_REAL's expiry and the children's ends first (look).\n" [^{:tag (* Sys)} s]
   (.look s)
   (let [q (.-Sched s)]
     (when (> (len (.-blocked q)) 0)
       (let [now (time/Now)
             ^{:tag (slice (* Task))} keep (zero (slice (* Task)))]
         (range [_ t (.-blocked q)]
-          (if (and (.-timed t) (not (.Before now (.-deadline t))))
+          (if (or (and (.-timed t) (not (.Before now (.-deadline t)))) (and (!= (.-op t) nil) (ioDone (.-op t))))
             (do
               (set! (.-woken t) false)
               (set! (.-run q) (append (.-run q) t)))
@@ -184,7 +188,8 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
 
 (go/method pick "pick is the next thread to run: the first runnable one, else the waiting one whose deadline comes first, slept for (its
 wait timed out), or ITIMER_REAL's expiry when it comes first (its signal's thread then runnable: post); nil when every thread waits
-with no deadline, no timer armed and no child alive (a child may still raise a signal: the wait goes on, 10 ms a look).
+with no deadline and no host op, no timer armed and no child alive (a child may still raise a signal: the wait goes on, 10 ms a look).
+A host op's end wakes it (ioWake).
 " ^{:tag (* Task)} [^{:tag (* Sys)} s]
   (let [q (.-Sched s)]
     (while true
@@ -194,48 +199,38 @@ with no deadline, no timer armed and no child alive (a child may still raise a s
           (set! (.-run q) (subslice (.-run q) 1))
           (return t)))
       (let [best -1
+            io -1
             armed (not (.IsZero (.-itEnd s)))]
         (range [i t (.-blocked q)]
+          (when (!= (.-op t) nil)
+            (set! io i))
           (when (and (.-timed t) (or (< best 0) (.Before (.-deadline t) (.-deadline (aget (.-blocked q) best)))))
             (set! best i)))
         ;; no deadline and no timer: a child alive can still raise a signal (its SIGCHLD, its kill of its parent; crs23-clone's merge,
         ;; item 2), looked for every 10 ms as waitRound looks; else nil, a deadlock
         (when (and (< best 0) (not armed) (> (len (.-procs s)) 0))
-          (.nap s (* 10 time/Millisecond))
+          (.napTo s (* 10 time/Millisecond) (.-ioWake s))
           (continue))
-        (when (and (< best 0) (not armed))
+        (when (and (< best 0) (not armed) (< io 0))
           (return nil))
         (let [end (.-itEnd s)]
+          (when (and (< best 0) (not armed)) ; a host op alone: until its end, or Wake
+            (set! end (.Add (time/Now) time/Hour)))
           (when (and (>= best 0) (or (not armed) (.Before (.-deadline (aget (.-blocked q) best)) end)))
             (set! end (.-deadline (aget (.-blocked q) best))))
           (let [d (time/Until end)]
             (when (and (< best 0) (< d (* 20 time/Microsecond)))
               (set! d (* 20 time/Microsecond)))
             ;; RV9+: a machine's Wake (a host signal) ends the sleep early, the task's wait then interrupted
-            (when (and (.nap s d) (not (.-ownWake s)) (>= best 0))
+            (when (< best 0)
+              (set! best io))
+            (when (and (.napTo s d (.-ioWake s)) (not (.-ownWake s)) (>= best 0))
               (let [t (aget (.-blocked q) best)]
                 (set! (.-Intr t) true)
                 (set! (.-blocked q) (append (subslice (.-blocked q) _ best) (spread (subslice (.-blocked q) (+ best 1)))))
                 (set! (.-woken t) false)
                 (return t))))))))
   nil)
-
-(go/method untilDue "untilDue is the time until the first deadline of a waiting thread (a sleep, a timed futex wait), and whether there
-is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its sleep ends.
-" [^{:tag (* Sys)} s] :results [time/Duration bool]
-  (let [q (.-Sched s)
-      ^time/Duration best 0
-      found false]
-    (when (== q nil)
-      (return 0 false))
-
-    (range [_ t (.-blocked q)]
-      (when (.-timed t)
-        (let [u (time/Until (.-deadline t))]
-          (when (or (not found) (< u best))
-            (set! (values best found) (values u true))))))
-
-    (return best found)))
 
 (go/method Yield "Yield lets the other runnable threads run first (sched_yield, ci's preemption): the running one\ngoes last in the order.\n" [^{:tag (* Sys)} s]
   (let [q (.-Sched s)]
@@ -319,8 +314,21 @@ is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its
 
 (go/method futex "futex is futex(2) (op without FUTEX_PRIVATE_FLAG and FUTEX_CLOCK_REALTIME): with one thread a WAIT\nreturns at once (0, or -EAGAIN) or sleeps out its timeout, as before the first clone; with several the\nthreads wait and wake (futexWait, futexWake).\n" ^int64 [^{:tag (* Sys)} s ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6]
   (let [m (.-M s)
-        op (bit-and a2 127)
+        op (bit-and-not (conv uint32 a2) 0x180) ; FUTEX_CMD_MASK: a bit not known is no operation's
         q (.-Sched s)]
+    ;; do_futex's order (crt-silent-2-1224: none of these was looked at): FUTEX_CLOCK_REALTIME where no operation built here but WAIT_BITSET has it
+    ;; ENOSYS; no bit in a bitset, a word not aligned, a count below 0 of the requeues EINVAL; no address of a shared word EFAULT
+    (when (and (!= (bit-and a2 256) 0) (!= op 9) (or (<= op 5) (== op 10)))
+      (return (- eNOSYS)))
+    (when (or (<= op 1) (and (>= op 3) (<= op 5)) (== op 9) (== op 10))
+      (when (and (>= op 9) (== (conv uint32 a6) 0))
+        (return (- eINVAL)))
+      (when (and (or (== op 3) (== op 4)) (or (< (conv int32 a3) 0) (< (conv int32 a4) 0)))
+        (return (- eINVAL)))
+      (when (or (!= (% a1 4) 0) (and (>= op 3) (<= op 5) (!= (% a5 4) 0)))
+        (return (- eINVAL)))
+      (when (and (== (bit-and a2 128) 0) (< (.Readable m a1 4) 4))
+        (return (- eFAULT))))
     (switch op
       (case [0 9] ; WAIT (a relative timeout), WAIT_BITSET (an absolute one, CLOCK_REALTIME when flag 256)
         (let [timed (!= a4 0)
@@ -370,7 +378,7 @@ is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its
         (let [^uint32 mask 0xffffffff]
           (when (== op 10)
             (set! mask (conv uint32 a6)))
-          (let [(values w _) (.futexWake s a1 (conv int64 (conv int32 a3)) mask 0 0)]
+          (let [(values w _) (.futexWake s a1 (max 1 (conv int64 (conv int32 a3))) mask 0 0)] ; one at a count of 0 or below too, as futex_wake counts
             (return w))))
       (case [3 4] ; REQUEUE, CMP_REQUEUE (a4 the number to requeue, a5 the second word, a6 CMP's value)
         (when (and (== op 4) (!= (.Load32 m a1) (conv uint32 a6)))
@@ -395,7 +403,9 @@ is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its
             (case [4] (set! nv (bit-xor old oparg)))
             (default (return (- eNOSYS))))
           (.Store32 m a5 (conv uint32 nv))
-          (let [(values w _) (.futexWake s a1 (conv int64 (conv int32 a3)) 0xffffffff 0 0)
+          (when (> cmp 5) ; found after the word is changed, before any is woken (futex_atomic_op_inuser)
+            (return (- eNOSYS)))
+          (let [(values w _) (.futexWake s a1 (max 1 (conv int64 (conv int32 a3))) 0xffffffff 0 0) ; as FUTEX_WAKE's counts, both
                 ok false]
             (switch cmp
               (case [0] (set! ok (== old cmparg)))
@@ -405,7 +415,7 @@ is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its
               (case [4] (set! ok (> old cmparg)))
               (case [5] (set! ok (>= old cmparg))))
             (if ok
-              (let [(values w2 _) (.futexWake s a5 (conv int64 (conv int32 a4)) 0xffffffff 0 0)]
+              (let [(values w2 _) (.futexWake s a5 (max 1 (conv int64 (conv int32 a4))) 0xffffffff 0 0)]
                 (return (+ w w2)))
               (return w))))))
     (return (- eNOSYS))))
@@ -496,6 +506,8 @@ the time that remains and true.
     (return false)))
 
 (go/method Tid "Tid is the running thread's id (gettid).\n" ^int64 [^{:tag (* Sys)} s]
+  (when (and (.-inChild s) (!= (.-pid (.-proc s)) 0))
+    (return (conv int64 (.-pid (.-proc s)))))
   (when (== (.-Sched s) nil)
     (return sysPid))
   (return (conv int64 (.-Tid (.-Cur (.-Sched s))))))
@@ -517,6 +529,57 @@ the time that remains and true.
       (when (and (== (.-Tid t) tid) (not (.-exited t)))
         (return t)))
     (return nil)))
+
+
+(go/method sigMask "sigMask is the mask t's thread has for the signals of the process in place, and whether it is a live thread of that process:
+where a vfork child runs on it, the mask kept for the thread that waits for the child (forkState), which Linux's complete_signal
+chooses as any other: the signal waits for the child's end (crt-wait-1224).
+" [^{:tag (* Sys)} s ^{:tag (* Task)} t] :results [uint64 bool]
+  (when (.-exited t)
+    (return 0 false))
+  (when (== (.procOf s t) (.-proc s))
+    (return (.maskOf s t) true))
+  (when [f (.waiting s t)] (!= f nil)
+    (return (.-mask f) true))
+  (return 0 false))
+
+
+(go/method leader "leader is the thread Linux asks first for a signal of the process in place (kill's, ITIMER_REAL's): the main one, a zombie or not
+(sig_ignored reads its mask), a vfork child's only one; nil before the first clone.
+" ^{:tag (* Task)} [^{:tag (* Sys)} s]
+  (when (or (== (.-Sched s) nil) (.-inChild s))
+    (return (.curTask s)))
+  (.-Main (.-Sched s)))
+
+
+(go/method firstFor "firstFor is the thread asked first for sig, pending in the process in place: a child's end's SIGCHLD is its parent's, the thread
+that made it (do_notify_parent; crt-wait-1224), while it lives; every other the leader's.
+" ^{:tag (* Task)} [^{:tag (* Sys)} s ^int sig]
+  (when [t (.-chldTo s)] (and (== sig SIGCHLD) (!= t nil) (not (.-exited t)) (not (.-inChild s)))
+    (return t))
+  (.leader s))
+
+
+(go/method chosen "chosen is Linux's complete_signal: the thread that takes a signal, bit's, of the process in place, first asked first, then the running
+one, then the others in the order they run or began to wait: those alive that do not block it. here is whether it is the running thread;
+nil and false when every thread blocks it.
+" [^{:tag (* Sys)} s ^{:tag (* Task)} first ^uint64 bit] :results [^{:tag (* Task)} t ^bool here]
+  (let [cur (.curTask s)]
+    (when (== cur nil)
+      (return nil (and (== (.waiting s nil) nil) (== (bit-and (.-mask s) bit) 0))))
+    (let [at (== (.waiting s cur) nil)] ; not a thread that waits for the vfork child running on it
+      (when [(values m ok) (.sigMask s first)] (and ok (== (bit-and m bit) 0))
+        (return first (and at (== first cur))))
+      (when (and at (== (bit-and (.-mask s) bit) 0))
+        (return cur true)))
+    (return (.takerOf s bit) false)))
+
+
+(go/method wake "wake interrupts the wait of t, chosen for a signal (Linux's signal_wake_up); a thread that waits for its vfork child is not told
+before the child's end: the wait there is the child's.
+" [^{:tag (* Sys)} s ^{:tag (* Task)} t]
+  (when (== (.waiting s t) nil)
+    (.Interrupt s t)))
 
 
 (go/method maskOf "maskOf is t's signal mask: the running thread's is Sys.mask.
@@ -554,20 +617,18 @@ for a vfork child where they are kept (forkState); another process's threads kee
     (set! (.-ownents f) (dropSig (.-ownents f) bit))))
 
 
-(go/method takerOf "takerOf is a thread other than the running one that does not block bit and has not exited, the main thread first
-(Linux's complete_signal: the group leader, then the others): the one that takes a signal of the process the running thread blocks;
-of the process in place (a vfork child's thread is none of its parent's); nil for none.
+(go/method takerOf "takerOf is a thread of the process in place (a vfork child's is none of its parent's) other than the running one that does not
+block bit and has not exited, the main thread first; nil for none.
 " ^{:tag (* Task)} [^{:tag (* Sys)} s ^uint64 bit]
-  (let [q (.-Sched s)]
-    (when (== q nil)
-      (return nil))
-    (let [m (.-Main q)]
-      (when (and (!= m (.-Cur q)) (not (.-exited m)) (== (.procOf s m) (.-proc s)) (== (bit-and (.-sigmask m) bit) 0))
-        (return m)))
+  (let [q (.-Sched s)
+        takes (fn ^bool [^{:tag (* Task)} t]
+                (return (and (not (.-exited t)) (== (.procOf s t) (.-proc s)) (== (bit-and (.-sigmask t) bit) 0))))]
+    (when (and (!= (.-Main q) (.-Cur q)) (takes (.-Main q)))
+      (return (.-Main q)))
     (range [_ t (.-run q)]
-      (when (and (!= t (.-Main q)) (not (.-exited t)) (== (.procOf s t) (.-proc s)) (== (bit-and (.-sigmask t) bit) 0))
+      (when (takes t)
         (return t)))
     (range [_ t (.-blocked q)]
-      (when (and (!= t (.-Main q)) (not (.-exited t)) (== (.procOf s t) (.-proc s)) (== (bit-and (.-sigmask t) bit) 0))
+      (when (takes t)
         (return t)))
     (return nil)))
