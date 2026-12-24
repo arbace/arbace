@@ -3,6 +3,7 @@
 (in-ns 'go.arbace.crt) (go/file "sys_linux.go" :build ["//go:build linux"] :imports [
     [binary "encoding/binary"]
     [os "os"]
+    [runtime "runtime"]
     [strconv "strconv"]
     [strings "strings"]
     [syscall "syscall"]
@@ -450,6 +451,22 @@ and true; false where the host gives no answer. A poll the host interrupted (EIN
 (go/func hostWritable "hostWritable makes the file's mapping b (hostMapFile) writable, private or shared: the host's answer.\n" ^error [^{:tag (slice byte)} b]
   (syscall/Mprotect b (bit-or syscall/PROT_READ syscall/PROT_WRITE)))
 
+(go/func hostMove "hostMove moves the pages of src, whole pages of hostAlloc's mapping, to dst, as many of another's, and leaves zeros at src, which stays mapped
+(MREMAP_DONTUNMAP): pages never touched cost nothing. false where the host does not (older than 5.7, larger pages): copy them.
+" ^bool [^{:tag (slice byte)} dst ^{:tag (slice byte)} src]
+  (when (== (len src) 0)
+    (return true))
+  (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_MREMAP (conv uintptr (conv unsafe/Pointer (addr (aget src 0)))) (conv uintptr (len src)) (conv uintptr (len src))
+                                         7 (conv uintptr (conv unsafe/Pointer (addr (aget dst 0)))) 0)] ; MAYMOVE, FIXED, DONTUNMAP
+    (== e 0)))
+
+(go/func hostAccess "hostAccess is the host's faccessat2 of f's own descriptor (AT_EMPTY_PATH), the mode mode.\n" ^error [^{:tag (* os/File)} f ^uint32 mode]
+  (let [^{:tag (array 1 byte)} none (zero (array 1 byte))
+        (values _ _ e) (syscall/Syscall6 439 (conv uintptr (hostFd f)) (conv uintptr (conv unsafe/Pointer (addr (aget none 0)))) (conv uintptr mode) 0x1000 0 0)]
+    (when (!= e 0)
+      (return e))
+    nil))
+
 (go/func hostRoom "hostRoom is whether the host would map size bytes with the protection prot and the program's MAP_NORESERVE among flags (its overcommit's
 answer): mapped, never touched, and unmapped.\n" ^bool [^uint64 size ^uint64 prot ^uint64 flags]
   (let [fl (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON)]
@@ -516,4 +533,9 @@ of its descriptors 1 and 2, whatever the program does with SIGPIPE. f itself whe
       (set! fl bit-or oDirect))
     (when (!= (bit-and h syscall/O_DIRECTORY) 0)
       (set! fl bit-or oDirectory))
+    (let [large 0100000]
+      (when (== runtime/GOARCH "arm64")
+        (set! large 0400000))
+      (when (!= (bit-and h large) 0)
+        (set! fl bit-or oLargefile)))
     fl))

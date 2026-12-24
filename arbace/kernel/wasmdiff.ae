@@ -10,7 +10,9 @@
   trapping addresses, the conversions; gc's structs (packed fields), arrays, i31, ref.test, ref.cast, br_on_null (the family
   gc); throw and try_table, catch_ref's exception thrown again (exn); blocks, ifs and loops with parameters (flow); memory.grow at its
   limits and accesses across the end of every page the memory may have (grow); v128 (simd); a global or the memory read before a
-  call and its value used after it (around). `run` calls the last function with the command's
+  call and its value used after it (around); the tables of funcref and externref, their segments active, passive and declared,
+  table.get, set, fill, copy, init, grow and size, elem.drop, call_indirect through them, catch_all_ref (ref); memory.fill, copy
+  and init at and past the bound, data.drop (bulk). `run` calls the last function with the command's
   arguments and gives its results as integers (a float canonicalized, then its bits); `state` gives every number global and a
   checksum of the memory. A float that reaches bits (a store, a reinterpret, copysign's sign, a result) is canonicalized first:
   the NaNs' payloads Wasm leaves open are no difference.
@@ -23,6 +25,8 @@
   -main seeds FAMILY S1,S2,... DIR [ROWS...]   the seeds' modules as one script, wd-FAMILY-S1.wast
   -main kept LIST DIR [ROWS...]                LIST's seeds (FAMILY SEED a line) as one script, DIR/NAME.wast (LIST NAME.txt)
   -main kept-check LIST PINNED [LIST PINNED]...  each PINNED, its assertions made probes again, the generator's text of its LIST's seeds
+  -main draws FAMILY FROM COUNT [SHOW [DEPTH]]  each seed's first SHOW draws (20) and how many of its first DEPTH (4096) its
+                                               neighbour's first DEPTH share: status 1 when any (a seed a shift of another's)
   -main families                               the families and their features"
   (:require [arbace.string :as str]))
 
@@ -230,7 +234,9 @@
   (let [tags (:tags (:mod c)) k (rnd (count tags)) ps (nth tags k) ref? (pct? 30)
         hs (if ref? (conj ps :exn) ps)
         cout (push c []) ch (cond-> (push cout hs) ref? (update :labels #(conj (pop %) (assoc (peek %) :no-br true)))) ct (push ch [])
-        extra (j (if (pct? 50) ["(catch_all 1)"] [])
+        ;; the family ref: catch_all_ref to the same handler, when it takes an exnref alone
+        extra (j (if (and (:ref (:feat c)) ref? (empty? ps)) ["(catch_all_ref 0)"] [])
+                 (if (pct? 50) ["(catch_all 1)"] [])
                  (vec (keep-indexed (fn [i ts] (when (and (empty? ts) (not= i k) (pct? 50)) (str "(catch $e" i " 1)"))) tags)))
         clauses (str "(" (if ref? "catch_ref" "catch") " $e" k " 0)" (when (seq extra) (str " " (str/join " " extra))))
         e (when ref? (new-local! c :exn))]
@@ -242,6 +248,133 @@
               (j [(str "local.set " e)] (fold-caught ps) (expr cout :i32) ["if" (str "  local.get " e) "  throw_ref" "end"])
               (fold-caught ps)))
        ["end"])))
+
+;; ---- reference types (the family ref, wasm-diff-2-1224): a funcref table $r of the leaf functions $h0.. (each calls nothing, so
+;; a call through $r ends whatever $r holds), its active segment, a passive one $p (table.init, elem.drop), the last $h declared
+;; only by a declarative segment when there are two or more (ref.func of it); an externref table $x of nulls; funcref locals
+
+(defn- tsize [tb] [(str "table.size " tb)])
+
+(defn- tab-idx
+  "An index into table TB: a small constant (one past the smallest table too), its size less 1 to 3 (less 0 now and then: its
+  end), any value masked to 0..3, or any value. Within bounds mostly, so that a run goes past its first table access."
+  [c tb]
+  (case (weighted [[8 :small] [3 :end] [1 :mask] [1 :raw]])
+    :small [(str "i32.const " (rnd 2))]
+    :end (j (tsize tb) [(str "i32.const " (if (pct? 20) 0 (inc (rnd 2)))) "i32.sub"])
+    :mask (j (expr c :i32) ["i32.const 3" "i32.and"])
+    :raw (expr c :i32)))
+
+(defn- gen-fref
+  "A funcref on the stack: a local, ref.func of a leaf, ref.null, table.get $r (out of bounds traps), a typed select."
+  [c]
+  (burn!)
+  (let [ls (locals-of c :funcref) nh (count (:hs (:mod c))) lo (or (low?) (>= (long (:depth c)) 5)) c (update c :depth inc)]
+    (case (weighted [[(if (seq ls) 3 0) :local] [4 :func] [1 :null] [(if lo 0 3) :get] [(if lo 0 1) :select]])
+      :local [(str "local.get " (pick ls))]
+      :func [(str "ref.func $h" (rnd nh))]
+      :null ["ref.null func"]
+      :get (j (tab-idx c "$r") ["table.get $r"])
+      :select (j (gen-fref c) (gen-fref c) (expr c :i32) ["select (result funcref)"]))))
+
+(defn- tab-span
+  "A destination and a length in table TB ([D N], each instructions), at its edges: exactly to its end, one past it, length 0 at
+  the end (no trap) and just past it (a trap), or small ones."
+  [c tb]
+  (case (weighted [[5 :small] [2 :to-end] [1 :past-end] [1 :zero-end] [1 :zero-past]])
+    :small [[(str "i32.const " (rnd 2))] [(str "i32.const " (rnd 3))]]
+    :to-end (let [k (rnd 4)] [(j (tsize tb) [(str "i32.const " k) "i32.sub"]) [(str "i32.const " k)]])
+    :past-end (let [k (rnd 4)] [(j (tsize tb) [(str "i32.const " k) "i32.sub"]) [(str "i32.const " (inc k))]])
+    :zero-end [(tsize tb) ["i32.const 0"]]
+    :zero-past [(j (tsize tb) ["i32.const 1" "i32.add"]) ["i32.const 0"]]))
+
+(defn- grow-by [c]
+  (case (weighted [[2 :zero] [4 :one] [2 :two] [2 :past] [1 :neg] [1 :any]])
+    :zero ["i32.const 0"] :one ["i32.const 1"] :two ["i32.const 2"] :past [(str "i32.const " (+ 4 (rnd 6)))] :neg ["i32.const -1"]
+    :any (expr c :i32)))
+
+(defn- ref-expr
+  "A value of T from the tables: their sizes, table.grow (its old size, -1 past the maximum), ref.is_null, a call through $r."
+  [c t]
+  (let [hs (filterv #(= t (first (:results %))) (:hs (:mod c))) i32? (= t :i32)]
+    (case (weighted [[(if i32? 2 0) :size] [(if i32? 3 0) :grow] [(if i32? 1 0) :xgrow] [(if i32? 2 0) :isnull] [(if i32? 1 0) :xnull]
+                     [(if (seq hs) 4 0) :call] [1 :none]])
+      :size (tsize (pick ["$r" "$x"]))
+      :grow (j (gen-fref c) (grow-by c) ["table.grow $r"])
+      :xgrow (j ["ref.null extern"] (grow-by c) ["table.grow $x"])
+      :isnull (j (gen-fref c) ["ref.is_null"])
+      :xnull (j (tab-idx c "$x") ["table.get $x" "ref.is_null"])
+      :call (let [h (pick hs)] (j (exprs c (:params h)) (tab-idx c "$r") [(str "call_indirect $r (type $t" (:type h) ")")] (drops (dec (count (:results h))))))
+      :none nil)))
+
+(defn- ref-stmt
+  "A statement on the tables: table.set, table.fill, table.copy (overlapping, either way; into $T, the calls' table, too),
+  table.init from $p, elem.drop, table.grow into $g0, a funcref local set."
+  [c]
+  (let [fl (writable c :funcref) T (pos? (long (:ntab (:mod c))))]
+    (case (weighted [[3 :set] [1 :xset] [2 :fill] [1 :xfill] [3 :copy] [(if T 1 0) :copy-T] [2 :init] [1 :drop] [1 :grow] [(if (seq fl) 2 0) :local]])
+      :set (j (tab-idx c "$r") (gen-fref c) ["table.set $r"])
+      :xset (j (tab-idx c "$x") ["ref.null extern" "table.set $x"])
+      :fill (let [[d n] (tab-span c "$r")] (j d (gen-fref c) n ["table.fill $r"]))
+      :xfill (let [[d n] (tab-span c "$x")] (j d ["ref.null extern"] n ["table.fill $x"]))
+      ;; d, then s = d - 2 .. d + 2 (overlapping both ways), then n
+      :copy (let [d (rnd 3) s (max 0 (+ d (- (rnd 5) 2)))]
+              (case (weighted [[3 :overlap] [1 :span]])
+                :overlap [(str "i32.const " d) (str "i32.const " s) (str "i32.const " (rnd 3)) "table.copy $r $r"]
+                :span (let [[d n] (tab-span c "$r")] (j d [(str "i32.const " (rnd 3))] n ["table.copy $r $r"]))))
+      :copy-T [(str "i32.const " (rnd (:ntab (:mod c)))) (str "i32.const " (rnd 4)) (str "i32.const " (rnd 3)) "table.copy 0 $r"]
+      ;; d s n: s within $p's entries, past them, 0 at its end (no trap, even dropped) and 0 past it
+      :init (let [np (count (:pas (:mod c))) s (rnd (+ np 2))]
+              [(str "i32.const " (rnd 4)) (str "i32.const " s) (str "i32.const " (if (pct? 30) 0 (rnd (- (+ np 2) s)))) "table.init $r $p"])
+      :drop ["elem.drop $p"]
+      :grow (j (gen-fref c) (grow-by c) ["table.grow $r" "global.set $g0"])
+      :local (j (gen-fref c) [(str "local.set " (pick fl))]))))
+
+(defn- mask-fn
+  "The null mask of table TB's first 32 entries, an i32 (`state`'s)."
+  [tb]
+  [(str "(func $mask" (subs tb 1) " (result i32) (local i32 i32)")
+   "  block loop"
+   (str "    local.get 0 table.size " tb " i32.ge_u br_if 1 local.get 0 i32.const 32 i32.ge_u br_if 1")
+   (str "    local.get 1 local.get 0 table.get " tb " ref.is_null local.get 0 i32.shl i32.or local.set 1")
+   "    local.get 0 i32.const 1 i32.add local.set 0 br 0"
+   "  end end"
+   "  local.get 1)"])
+
+;; ---- bulk memory (the family bulk, wasm-diff-2-1224): passive data segments $d0.., memory.fill, memory.copy, memory.init,
+;; data.drop, at the memory's edges
+
+(defn- mem-end [k] ["memory.size" "i32.const 16" "i32.shl" (str "i32.const " k) "i32.sub"])
+
+(defn- mem-span
+  "A destination (or source) and a length ([D N], each instructions): masked or at the fixed edges with a small length, exactly
+  to the memory's end, one past it, length 0 at the end (no trap) and just past it (a trap), or any values."
+  [c]
+  (case (weighted [[6 :masked] [2 :edge] [2 :to-end] [1 :past-end] [1 :zero-end] [1 :zero-past] [1 :raw]])
+    :masked [(j (expr c :i32) ["i32.const 0x7ff8" "i32.and"]) [(str "i32.const " (rnd 33))]]
+    :edge [[(str "i32.const " (pick [0 1 8 255 4096 65520 65535 65536 131056]))] [(str "i32.const " (rnd 17))]]
+    :to-end (let [k (rnd 17)] [(mem-end k) [(str "i32.const " k)]])
+    :past-end (let [k (rnd 17)] [(mem-end k) [(str "i32.const " (inc k))]])
+    :zero-end [(mem-end 0) ["i32.const 0"]]
+    :zero-past [(mem-end -1) ["i32.const 0"]]
+    :raw [(expr c :i32) (j (expr c :i32) ["i32.const 0xff" "i32.and"])]))
+
+(defn- bulk-stmt
+  "memory.fill, memory.copy (overlapping either way, or at the edges: destination and source each), memory.init from a
+  passive segment (within it, past it, 0 at its end and past it), data.drop."
+  [c]
+  (let [ds (:datas (:mod c))]
+    (case (weighted [[3 :fill] [2 :copy] [2 :copy-edge] [3 :init] [1 :drop]])
+      :fill (let [[d n] (mem-span c)] (j d (expr c :i32) n ["memory.fill"]))
+      ;; d within the active segment (8 bytes either side), s = d - 8 .. d + 8, n up to 32: the copy's two directions over bytes
+      ;; that are not zeros
+      :copy (let [d (max 0 (+ (long (or (:data0 (:mod c)) 0)) (rnd 72) -8)) s (max 0 (+ d (rnd 17) -8))]
+              [(str "i32.const " d) (str "i32.const " s) (str "i32.const " (rnd 33)) "memory.copy"])
+      :copy-edge (let [[d n] (mem-span c) [s m] (mem-span c)] (j d s (if (pct? 50) n m) ["memory.copy"]))
+      :init (let [k (rnd (count ds)) len (count (nth ds k)) s (rnd (+ len 2)) n (if (pct? 30) 0 (rnd (- (+ len 3) s)))
+                  d (first (mem-span c))]
+              (j d [(str "i32.const " s) (str "i32.const " n) (str "memory.init $d" k)]))
+      :drop [(str "data.drop $d" (rnd (count ds)))])))
 
 (defn- leaf [c t]
   (let [ls (locals-of c t) gs (globals-of c t false)]
@@ -436,7 +569,7 @@
                        [(if (and (:mem f) (= t :i32)) 1 0) :size] [(if (:gc f) 6 0) :gc]
                        [(if (:params f) 2 0) :pblock] [(if (:params f) 1 0) :pif] [(if (and (:params f) (< (long (:loops c)) 2)) 2 0) :ploop]
                        [(if (:simd f) 4 0) :simd] [(if (and (:grow f) (= t :i32)) 2 0) :grow]
-                       [(if (and (:around f) (seq (callees c any?))) 5 0) :around]])
+                       [(if (and (:around f) (seq (callees c any?))) 5 0) :around] [(if (:ref f) 4 0) :ref]])
         :leaf (leaf c t)
         ;; a global or the memory read, then a call (which may write it), the read's value what the expression gives: the value
         ;; from before the call (a lowering that reads it again after the call is wrong: wasmflat's keep-reads)
@@ -446,6 +579,7 @@
                        (if (:mem f) (let [[op w] (pick (loads t))] (j (addr c) [(str op (memarg w))])) (leaf c t)))
                      (call c g false) (drops (count (:results g)))))
         :gc (or (gc-expr c t) (leaf c t))
+        :ref (or (ref-expr c t) (leaf c t))
         :pblock (param-block c t false)
         :pif (param-block c t true)
         :ploop (counted-loop c t (pick types))
@@ -483,9 +617,11 @@
                        [(if deep 0 2) :block] [(if deep 0 3) :if] [(if (or deep (>= (long (:loops c)) 2)) 0 2) :loop] [2 :brif]
                        [(if (seq fs) 3 0) :call] [(if (and (seq fs) (> (long (:ntab (:mod c))) 0)) 1 0) :call-ind]
                        [(if (:mem f) (if (:grow f) 3 1) 0) :grow] [(if (:gc f) 6 0) :gc] [(if (and (:exn f) (not deep)) 3 0) :try] [(if (:exn f) 1 0) :throw-if]
-                       [(if (:simd f) 5 0) :simd]])
+                       [(if (:simd f) 5 0) :simd] [(if (:ref f) 3 0) :ref] [(if (:bulk f) 2 0) :bulk]])
         :gc (gc-stmt c)
         :simd (simd-stmt c)
+        :ref (ref-stmt c)
+        :bulk (bulk-stmt c)
         :try (try-stmt c)
         ;; the throw inside its if: the if a label of its own (exn 63, a br_if of the throw's operand one label short)
         :throw-if (j (expr c :i32) ["if"] (ind (throw-of (push c []))) ["end"])
@@ -508,7 +644,9 @@
 (def families
   "The families: each a set of features (the types beside i32 and i64, the memory, the tail calls, gc's objects, exceptions)."
   {"ctl" #{:tail} "mem" #{:mem :tail} "num" #{:float} "all" #{:float :mem :tail} "gc" #{:gc :tail} "exn" #{:exn :tail} "mix" #{:float :mem :tail :gc :exn}
-   "flow" #{:params :tail :mem} "grow" #{:mem :grow :tail} "simd" #{:simd :mem :float} "around" #{:around :mem :tail}})
+   "flow" #{:params :tail :mem} "grow" #{:mem :grow :tail} "simd" #{:simd :mem :float} "around" #{:around :mem :tail}
+   ;; round 2 (wasm-diff-2-1224): the tables of references, catch_all_ref; bulk memory
+   "ref" #{:ref :exn :tail} "bulk" #{:bulk :mem :tail}})
 
 (defn- sig-text [{:keys [params results]}]
   (str (when (seq params) (str " (param " (str/join " " (map tn params)) ")"))
@@ -529,8 +667,12 @@
                     (if (= i (dec nf))
                       {:params (mapv (fn [_] (pick [:i32 :i64])) (range (inc (rnd 3)))) :results (mapv (fn [_] (pick types)) (range (inc (rnd 3))))}
                       {:params (mapv (fn [_] (pick types)) (range (rnd 4))) :results (mapv (fn [_] (pick types)) (range (rnd 3)))})))
-        tys (vec (distinct sigs))
-        funcs (vec (map-indexed (fn [i s] (assoc s :i i :type (first (keep-indexed (fn [k u] (when (= u s) k)) tys)))) sigs))
+        ;; the family ref: the leaf functions $h0.. ($r's), their types after the f's
+        hsigs (when (:ref feat) (vec (for [_ (range (inc (rnd 3)))] {:params (mapv (fn [_] (pick types)) (range (rnd 3))) :results (mapv (fn [_] (pick types)) (range (inc (rnd 2))))})))
+        tys (vec (distinct (concat sigs hsigs)))
+        type-of (fn [s] (first (keep-indexed (fn [k u] (when (= u s) k)) tys)))
+        funcs (vec (map-indexed (fn [i s] (assoc s :i i :type (type-of s))) sigs))
+        hs (vec (map-indexed (fn [i s] (assoc s :i i :type (type-of s))) hsigs))
         globals (j [{:t :i32 :mut true}] (mapv (fn [_] {:t (pick types) :mut (pct? 80)}) (range (rnd 4))))
         globals (mapv #(assoc % :init (const (:t %))) globals)
         sts ["i8" "i16" "i32" "i64"]
@@ -539,19 +681,38 @@
         globals (if (:gc feat) (conj globals {:t [:s 0] :mut true :init "ref.null $s0"}) globals)
         tags (when (:exn feat) (mapv (fn [_] (mapv (fn [_] (pick types)) (range (rnd 3)))) (range (inc (rnd 3)))))
         ntab (if (> nf 1) nf 0)
-        mod {:globals globals :funcs funcs :ntab ntab :structs structs :arrays arrays :tags tags}
+        ;; the family ref: $r's size and maximum, its active entries (a prefix), $p's entries, $x's size and maximum; the last $h
+        ;; (of two or more) in the declarative segment alone, with any other in neither of the others. The family bulk: the
+        ;; passive segments' bytes
+        nh (count hs) seen (if (> nh 1) (dec nh) nh)
+        rlim (when (:ref feat) (let [n (+ 2 (rnd 4))] [n (+ n (rnd 4))]))
+        ract (when (:ref feat) (vec (for [_ (range (- (long (first rlim)) (if (pct? 25) (rnd 2) 0)))] (rnd seen))))
+        pas (when (:ref feat) (vec (for [_ (range (inc (rnd 4)))] (rnd seen))))
+        xlim (when (:ref feat) (let [n (inc (rnd 2))] [n (+ n 1 (rnd 3))]))
+        datas (when (:bulk feat) (vec (for [_ (range (inc (rnd 3)))] (mapv (fn [_] (rnd 256)) (range (rnd 41))))))
+        mod {:globals globals :funcs funcs :ntab ntab :structs structs :arrays arrays :tags tags :hs hs :pas pas :datas datas}
         rts (j (mapv #(vector :s %) (range (count structs))) (mapv #(vector :a %) (range (count arrays))) [:i31 :eq :any])
         limits (if (:grow feat) (let [lo (rnd 2)] [lo (+ lo 1 (rnd 2))]) [1 2])
         data (when (and (:mem feat) (pos? (long (first limits)))) [(rnd 256) (mapv (fn [_] (rnd 256)) (range (+ 8 (rnd 56))))])
+        mod (assoc mod :data0 (first data)) ; the family bulk's copies near the active segment, where the memory is not zeros
         bodies (vec (for [f funcs]
                       (binding [*fuel* (volatile! (+ 20 (rnd 60)))]
                         (let [loc (atom (vec (concat (:params f) (mapv (fn [_] (pick types)) (range (rnd 4)))
                                                      (when (:gc feat) (mapv (fn [_] (pick rts)) (range (rnd 4))))
-                                                     (when (:simd feat) (vec (repeat (inc (rnd 2)) :v128))))))
+                                                     (when (:simd feat) (vec (repeat (inc (rnd 2)) :v128)))
+                                                     (when (:ref feat) (vec (repeat (rnd 3) :funcref))))))
                               c {:feat feat :types types :mod mod :loc loc :writable (vec (range (count @loc))) :labels [{:ts (:results f)}]
                                  :results (:results f) :self (:i f) :depth 0 :loops 0}
                               b (body c (:results f))]
                           {:locals (subvec @loc (count (:params f))) :body b}))))
+        ;; the leaves: no table of references (so no call through $r) and no function before them (so no call at all)
+        hbodies (vec (for [h hs]
+                       (binding [*fuel* (volatile! (+ 10 (rnd 30)))]
+                         (let [loc (atom (vec (concat (:params h) (mapv (fn [_] (pick types)) (range (rnd 3))))))
+                               c {:feat (disj feat :ref) :types types :mod mod :loc loc :writable (vec (range (count @loc))) :labels [{:ts (:results h)}]
+                                  :results (:results h) :self 0 :depth 0 :loops 0}
+                               b (body c (:results h))]
+                           {:locals (subvec @loc (count (:params h))) :body b}))))
         main (peek funcs) mr (:results main) np (count (:params main))
         lines (j (mapv (fn [k s] (str "(type $t" k " (func" (sig-text s) "))")) (range) tys)
                  (vec (map-indexed (fn [i s] (str "(type $s" i " (struct" (apply str (map #(str " (field " (if (:mut %) (str "(mut " (:st %) ")") (:st %)) ")") (:fields s))) "))")) structs))
@@ -559,8 +720,15 @@
                  (vec (map-indexed (fn [i ps] (str "(tag $e" i (sig-text {:params ps}) ")")) tags))
                  (if (:mem feat) [(str "(memory " (first limits) " " (second limits) ")")] [])
                  (if data [(str "(data (i32.const " (first data) ") \"" (apply str (map #(format "\\%02x" %) (second data))) "\")")] [])
+                 (vec (map-indexed (fn [i bs] (str "(data $d" i " \"" (apply str (map #(format "\\%02x" %) bs)) "\")")) datas))
                  (vec (map-indexed (fn [i g] (str "(global $g" i (if (:mut g) (str " (mut " (tn (:t g)) ")") (str " " (tn (:t g)))) " (" (:init g) "))")) globals))
                  (if (pos? ntab) [(str "(table " ntab " funcref)") (str "(elem (i32.const 0) " (str/join " " (map #(str "$f" %) (range nf))) ")")] [])
+                 (if (:ref feat)
+                   (j [(str "(table $r " (first rlim) " " (second rlim) " funcref)") (str "(table $x " (first xlim) " " (second xlim) " externref)")]
+                      (if (seq ract) [(str "(elem (table $r) (i32.const 0) func " (str/join " " (map #(str "$h" %) ract)) ")")] [])
+                      [(str "(elem $p func " (str/join " " (map #(str "$h" %) pas)) ")")]
+                      (let [rest (remove (set (concat ract pas)) (range nh))] (if (seq rest) [(str "(elem declare func " (str/join " " (map #(str "$h" %) rest)) ")")] [])))
+                   [])
                  (if (:float feat)
                    ["(func $canon32 (param f32) (result f32) local.get 0 f32.const nan local.get 0 local.get 0 f32.eq select)"
                     "(func $canon64 (param f64) (result f64) local.get 0 f64.const nan local.get 0 local.get 0 f64.eq select)"]
@@ -578,6 +746,11 @@
                     "  end end"
                     "  local.get 1)"]
                    [])
+                 (if (:ref feat) (j (mask-fn "$r") (mask-fn "$x")) [])
+                 (seqv (fn [[h {:keys [locals body]}]]
+                         (j [(str "(func $h" (:i h) " (type $t" (:type h) ")" (when (seq locals) (str " (local " (str/join " " (map tn locals)) ")")))]
+                            (ind body) [")"]))
+                       (map vector hs hbodies))
                  (seqv (fn [[f {:keys [locals body]}]]
                          (j [(str "(func $f" (:i f) " (type $t" (:type f) ")" (when (seq locals) (str " (local " (str/join " " (map tn locals)) ")")))]
                             (ind body) [")"]))
@@ -588,9 +761,10 @@
                          (mapv #(str "local.set " (+ np (long %))) (reverse (range (count mr))))
                          (seqv (fn [[i t]] (j [(str "local.get " (+ np (long i)))] (as-int t))) (map-indexed vector mr))))
                  [")"]
-                 [(str "(func (export \"state\")" (sig-text {:results (j (mapv (comp int-type :t) (filter (comp keyword? :t) globals)) (if (:mem feat) [:i64] []))}))]
+                 [(str "(func (export \"state\")" (sig-text {:results (j (mapv (comp int-type :t) (filter (comp keyword? :t) globals)) (if (:mem feat) [:i64] []) (if (:ref feat) [:i32 :i32 :i32 :i32] []))}))]
                  (ind (j (seqv (fn [[i g]] (j [(str "global.get $g" i)] (as-int (:t g)))) (filter (comp keyword? :t second) (map-indexed vector globals)))
-                         (if (:mem feat) ["call $sum"] [])))
+                         (if (:mem feat) ["call $sum"] [])
+                         (if (:ref feat) ["table.size $r" "table.size $x" "call $maskr" "call $maskx"] [])))
                  [")"])
         runs (vec (for [_ (range (+ 2 (rnd 2)))] (j ["run"] (mapv #(str "(" (const %) ")") (:params main)))))]
     {:lines lines :invokes (vec (mapcat (fn [r] [r ["state"]]) runs))}))
@@ -686,6 +860,19 @@
                                       (println (str "   ok   wasm-diff kept: " nm ", " (count (kept-seeds kept)) " seeds, the generator's text ("
                                                     (count made) " lines)")))))]
                    (when (some true? bad) (System/exit 1)))
+    ;; the seeds' streams (wasm-diff-2-1224, after a7ac's seed! fault in clojure-diff): each seed's first SHOW draws, and how many
+    ;; of its first N are among the previous seed's first N (a stream a shift of its neighbour's shares nearly all of them)
+    "draws" (let [[family from n show depth] args from (Long/parseLong from) to (+ from (Long/parseLong n))
+                  show (Long/parseLong (or show "20")) depth (Long/parseLong (or depth "4096"))
+                  stream (fn [s] (binding [*rng* (volatile! (seed-of family s))] (vec (repeatedly depth next-long))))
+                  worst (volatile! 0)]
+              (when-not (families family) (throw (ex-info (str "wasm-diff: no family " family) {})))
+              (doseq [s (range from to) :let [xs (stream s) prev (when (> s from) (set (stream (dec s))))
+                                              shared (if prev (count (filter prev xs)) 0)]]
+                (vswap! worst max shared)
+                (println family s (str "shared " shared "/" depth) (str/join " " (map #(format "%016x" %) (take show xs)))))
+              (println (str "draws " family " " from ".." (dec to) ": " @worst " of " depth " draws shared at most with a neighbour"))
+              (when (pos? (long @worst)) (System/exit 1)))
     "families" (doseq [[k v] (sort families)] (println k (str/join " " (sort (map name v)))))
-    (do (binding [*out* *err*] (println "wasm-diff: gen FAMILY FROM COUNT BATCH DIR [ROWS...] | seeds FAMILY S1,S2,... DIR [ROWS...] | kept LIST DIR [ROWS...] | kept-check LIST PINNED [LIST PINNED]... | families"))
+    (do (binding [*out* *err*] (println "wasm-diff: gen FAMILY FROM COUNT BATCH DIR [ROWS...] | seeds FAMILY S1,S2,... DIR [ROWS...] | kept LIST DIR [ROWS...] | kept-check LIST PINNED [LIST PINNED]... | draws FAMILY FROM COUNT [SHOW [DEPTH]] | families"))
         (System/exit 2))))

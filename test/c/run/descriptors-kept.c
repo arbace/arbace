@@ -1,5 +1,5 @@
 /* ci-run verdict: exit 0. A program run by another, itself: it has the descriptors that were left open, by their numbers, their places and their
-   flags; and what it writes to a pipe is there at once for one who reads it and answers. Before crt-spawn-1224 ci's program had none above 2,
+   flags, its standard error one open for both, which it reads; and what it writes to a pipe is there at once for one who reads it and answers. Before crt-spawn-1224 ci's program had none above 2,
    and its writes to 1 were kept back till its end, so the two waited for each other; a pipe with no reader ended it by Go's SIGPIPE or
    not at all. gcc 15.2 passes it on x86-64 Linux 7.3.9 (2026-12-24). Checks itself. */
 #define _GNU_SOURCE
@@ -30,7 +30,7 @@ static int child(char *self) {
   int s, p;
   char *a[] = {self, "child", "of the child", 0};
   CK(!fcntl(39, F_SETFD, FD_CLOEXEC)), close(40), CK(!posix_spawn(&p, self, 0, 0, a, environ)), CK(waitpid(p, &s, 0) == p && !s);
-  signal(SIGPIPE, SIG_IGN), CK(write(1, "more", 4) == -1 && errno == EPIPE);
+  signal(SIGPIPE, SIG_IGN), CK(fcntl(2, F_GETFL) == (O_RDWR | O_APPEND | 0100000)), CK(pread(2, b, 2, 0) == 2 && !memcmp(b, "ab", 2)), CK(write(1, "more", 4) == -1 && errno == EPIPE);
   return bad != 0;
 }
 
@@ -41,7 +41,7 @@ int main(int n, char **v) {
   char *a[] = {v[0], "child", 0}, b[8] = "";
   posix_spawn_file_actions_t f;
   CK(write(fd, "abc", 3) == 3), pipe2(in, O_CLOEXEC), pipe2(out, O_CLOEXEC), pipe2(other, O_CLOEXEC), dup3(fd, 41, O_CLOEXEC);
-  posix_spawn_file_actions_init(&f), posix_spawn_file_actions_adddup2(&f, in[0], 0), posix_spawn_file_actions_adddup2(&f, out[1], 1);
+  posix_spawn_file_actions_init(&f), posix_spawn_file_actions_adddup2(&f, in[0], 0), posix_spawn_file_actions_adddup2(&f, out[1], 1), posix_spawn_file_actions_adddup2(&f, fd, 2);
   posix_spawn_file_actions_adddup2(&f, fd, 39), posix_spawn_file_actions_adddup2(&f, d, 40), posix_spawn_file_actions_adddup2(&f, other[1], 42);
   CK(!posix_spawn(&p, v[0], &f, 0, a, environ)), close(in[0]), close(out[1]), close(other[1]);
   struct pollfd q = {out[0], POLLIN, 0};
