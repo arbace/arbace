@@ -4844,8 +4844,9 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   const_to_pat's valtree, `build-run/value-pattern`), `Self::C`, an alias's variant and discriminant (`Al::B as usize`, a length too), a trait method that
   returns `impl N`, its default body too (`typeck/normalize-trait-opaque`). A library's const fn whose body the run has not (`3u32.pow(4)`
   in a pattern) is still refused by name.
-  *Wrong answers met on the way*: a write through an index or a `*` over an overloaded deref (`x.v[0] = 2`, x: X with `X: DerefMut<Target = S>`)
-  called `deref`, not `deref_mut`; a returned `impl N + Copy` was moved, not copied; `*h.get(..) += 1` whose type is told later was refused; an enum's tag is signed as soon as one discriminant is negative (`repr_discr`; `enum K { P = 5, R = -3 }`
+  *Wrong answers met on the way*: a write through an index or a `*` over an overloaded deref (`x.v[0] = 2`, x: X with
+  `X: DerefMut<Target = S>`) called `deref`, not `deref_mut`; a returned `impl N + Copy` was moved, not copied; an enum's tag is
+  signed as soon as one discriminant is negative (`repr_discr`; `enum K { P = 5, R = -3 }`
   matched `K::R` as the other arm), and codegen stopped at an exhaustive `match` of two arms one of which is -1.
   The judge: `bin/rust-front dup-check`, test/rust/front/dup/refused-class.rs, each code's smallest program with rustc's code at its line, and
   accepted-class.rs, what is near and valid; probes b126 to b130 (c2r_mutability_controls).
