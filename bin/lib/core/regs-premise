@@ -1,0 +1,27 @@
+# A row's premise that the allocator held a loop's slots in registers (unwind-loops-1224, doc/core/BACKEND-PILOT.md §30.2, §26.1):
+# sourced by bin/lib/core/llvm-native and bin/lib/core/wasm-flat-controls, never run. Without it, a row that means to test a value
+# held in a register across a throw tests nothing once a later rule of the mapping leaves the register out.
+#
+# A fixture states it in its comments (;regs and ;mapped after one or two semicolons):
+#   ;regs  MODE                  its images emitted with --regs MODE (llvm-native: the module's; wasm-flat: the script's program)
+#   ;mapped  ISA FN REG...       on ISA, the native row of the function FN in the image's table (IMAGE.tsv) names each REG among
+#                                the registers its mappings hold (arbace.kernel.native's ", mapped REG ..."); a fixture with a ;regs
+#                                line and no ;mapped line for the ISA run fails, so another processor's run says what it lacks
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
+
+regs_mode() { sed -n 's/^;;\{0,1\}regs  \([a-z]*\)$/\1/p' "$1" | head -1; } # SRC: its ;regs line's mode, or nothing
+
+# regs_premise SRC TSV ISA: prints one line, "FN mapped REG ..." or what is missing; 0 when every ;mapped line of ISA holds
+regs_premise() {
+  local src=$1 tsv=$2 isa=$3 lines got fn want r miss= said=
+  lines=$(sed -n "s/^;;\{0,1\}mapped  $isa \(.*\)$/\1/p" "$src")
+  [ -n "$lines" ] || { echo "no ;mapped line for $isa in ${src##*/}"; return 1; }
+  [ -s "$tsv" ] || { echo "no image table $tsv"; return 1; }
+  while read -r fn want; do
+    got=$(awk -F'\t' -v f="$fn" '$2 == f && $3 == "native" { s = $4; sub(/.*, mapped /, "", s); if (s == $4) s = ""; print s; exit }' "$tsv")
+    for r in $want; do case " $got " in *" $r "*) ;; *) miss="$miss $fn:$r" ;; esac; done
+    said="$said; $fn mapped ${got:-nothing}"
+  done <<< "$lines"
+  if [ -n "$miss" ]; then echo "not mapped:$miss (${said#; })"; return 1; fi
+  echo "${said#; }"
+}

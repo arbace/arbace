@@ -1700,7 +1700,9 @@
                   (if (:alias *regs-mutants*) (constantly nil) (fn [o] (:writes (slots-of o held dead)))))
      (when (= :loop *regs-mode*)
        (regs/plan rs (merge {:slots-of #(slots-of % held dead) :away? away? :lng lng :share (:share *regs-mutants*)}
-                            (cond-> (isa :regs) *exe* (dissoc :leaf)))))]))
+                            (cond-> (isa :regs)
+                              *exe* (dissoc :leaf)
+                              (:narrow *regs-mutants*) (-> (update :int #(vec (take 1 %))) (update :float #(vec (take 1 %))))))))]))
 
 (defn- wjoin
   "The one type of ts, :any (a type not known yet, unit-wrets's) aside; :any when all are; nil when two differ (an
@@ -1947,6 +1949,17 @@
           (def! r nil))))
     out))
 
+(defn- mapped-regs
+  "The registers the function's mappings (§30.2: the body's, its loops', its labels') hold slots in, in the ISA's spelling (arm64's
+  numbers as xN and dN), the integer ones then the float ones, each sorted: what a row that needs a loop's registers mapped reads in
+  its image's table (unwind-loops-1224), nil for none."
+  [rplan]
+  (when rplan
+    (let [ms (remove nil? (concat [(:body rplan)] (some-> ^IdentityHashMap (:loops rplan) .values seq) (vals (:labels rplan))))
+          spell (fn [p r] (if (number? r) (str p r) (str r)))
+          of (fn [cls p] (sort-by (fn [s] [(count s) s]) (distinct (for [m ms r (vals (cls m))] (spell p r)))))]
+      (seq (concat (of :i "x") (of :f "d"))))))
+
 (defn emit-code
   "A core.code operation's native function: {:fn :ni :nI :code [...] :body OFF :nentry OFF :NF N :exits [...]} (:code the ISA's
   encoded instructions), or ex-info with :native/op (the refusing operation's name) and :native/kind."
@@ -2003,7 +2016,8 @@
           {:pcs (when *pcs* (pc-ranges @*items* code)) :relocs relocs :traps (:traps @*isa-state* 0) :fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1) :NF (if me (:NF me) -1)
            :wstride *wstride* :NW (if me (:NW me) 0)
            :code code
-           :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)})))))))
+           :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)
+           :mapped (mapped-regs rplan)})))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the image (the loader's input): a line a fact
@@ -2046,7 +2060,8 @@
         (.append sb "end\n")
         {:text (.toString sb) :pcs (:pcs f) :words (count (:code f)) :steps (:steps f) :cuts (:cuts f) :known (mapv #(into [fid fname] %) (:known f))
          :rows (-> [[fid fname "native" (str (count (:code f)) " " unit ", " (count (:exits f)) " exits"
-                                             (when (seq (:steps f)) (str ", " (count (:steps f)) " operations their steps")))]]
+                                             (when (seq (:steps f)) (str ", " (count (:steps f)) " operations their steps"))
+                                             (when (seq (:mapped f)) (str ", mapped " (str/join " " (:mapped f)))))]]
                    (into (map (fn [why] [fid fname "step" why])) (:steps f))
                    (into (map (fn [why] [fid fname "cut" why])) (:cuts f)))})
       (catch arbace.lang.ExceptionInfo e
@@ -2249,7 +2264,9 @@
    ;; a path's control, not a mutant: no compare joined to its branch
    "--regs-no-fuse" :no-fuse "--regs-no-lend" :no-lend
    "--regs-no-freload" :no-freload "--regs-no-step" :no-step
-   "--regs-no-leaf" :no-leaf "--regs-no-leaf-edge" :no-leaf-edge "--regs-retarget-any" :retarget-any "--regs-fuse-far" :fuse-far})
+   "--regs-no-leaf" :no-leaf "--regs-no-leaf-edge" :no-leaf-edge "--regs-retarget-any" :retarget-any "--regs-fuse-far" :fuse-far
+   ;; unwind-loops-1224: the mapping's lists cut to their first register each (the premise of a row that needs a loop's registers mapped)
+   "--regs-narrow" :narrow})
 (def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs" "--known-out"})
 (def ^:private emit-flags (into switch-flags (mapcat keys) [control-flags abi-flags regs-flags]))
 

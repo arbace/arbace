@@ -1,5 +1,5 @@
 # bin/core-kernel wasm-flat --controls (doc/core/SPEC.md §22.10, §22.13), sourced by bin/lib/core/wasm-flat: the scripts
-# test/core/kernel/wasm-flat-{controls,reenter,more,deep,simd,exn,types,atomics,diff}.wast pass on the evaluator and natively, no row refused
+# test/core/kernel/wasm-flat-{controls,reenter,more,deep,simd,exn,types,atomics,diff,mapped}.wast pass on the evaluator and natively, no row refused
 # and every function native; more's native run leaves the evaluator no more accesses of memory, and no more steps, than its two
 # numbers; each mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names of the scripts it names, on the evaluator
 # (native:MUTANT: natively; wasm-flat-diff.wast is wasm-diff's seed, doc/core/SPEC.md §22.21);
@@ -12,13 +12,25 @@ flat_steps() { [ -s "$2" ] && awk -F'\t' -v p="$1" '$4 ~ p { s += $5 } END { pri
 run_wasm_flat_controls() {
   local w=$1 t=$root/test/core/kernel isa=arm64 m want got rc=0 d n s side i
   [ "$(uname -m)" = x86_64 ] && isa=amd64
-  printf 'test/core/kernel/wasm-flat-%s.wast\n' controls reenter more deep simd exn types atomics diff > "$w/fixture.txt"
+  printf 'test/core/kernel/wasm-flat-%s.wast\n' controls reenter more deep simd exn types atomics diff mapped > "$w/fixture.txt"
   flat_plans "$w/fixture.txt" "$w" || return 1
   flat_tool units "$root" "$w" "$w/plans.list" "$isa" > "$w/units.log" || { cat "$w/units.log"; return 1; }
   n=$(awk -F'\t' '{ s += $7 } END { print s + 0 }' "$w/units.tsv")
   if [ "$n" = 0 ]; then echo "   ok   every function native"; else echo "   FAIL $n functions not native"; rc=1; fi
   flat_side "$w" eval; flat_tool judge "$w" eval - || rc=1
   flat_side "$w" native; flat_tool judge "$w" native - || rc=1
+  # a script's premise of registers mapped (bin/lib/core/regs-premise, unwind-loops-1224): its image's loop registers, then the same
+  # unit emitted with the mapping's lists cut to one register each (--regs-narrow), which the premise must refuse
+  local src slug r
+  while IFS=$'\t' read -r _ src; do
+    m=$(regs_mode "$src"); [ -n "$m" ] || continue
+    slug=${src##*/} n=premise
+    if r=$(regs_premise "$src" "$w/$slug.img.tsv" "$isa"); then echo "   ok   $n $slug: $r"; else echo "   FAIL $n $slug: $r"; rc=1; fi
+    if ! arbace_tool -m arbace.kernel.native emit "$w/$slug.core" "$w/$slug.narrow.img" --isa "$isa" --regs "$m" --regs-narrow > "$w/$slug.narrow.log" 2>&1 < /dev/null; then
+      echo "   FAIL control $slug narrowed: not emitted: $(tail -1 "$w/$slug.narrow.log")"; rc=1
+    elif r=$(regs_premise "$src" "$w/$slug.narrow.img.tsv" "$isa"); then echo "   FAIL control $slug narrowed: its premise held: $r"; rc=1
+    else echo "   ok   control $slug narrowed: its premise refused ($r)"; fi
+  done < "$w/own.list"
   wasm_floor "$w" "$isa" || rc=1
   wasm_floor_cut "$w/floor-cut" "$isa" || rc=1
   while read -r m want; do

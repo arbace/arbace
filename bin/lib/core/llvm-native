@@ -29,6 +29,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/core/named.bash" || exit 1
 . "$root/bin/lib/budget-run.bash"   # budget_run: the runs' timeouts (leftovers-1222 row 33)
+. "$root/bin/lib/core/regs-premise"   # a fixture's premise of registers mapped (unwind-loops-1224)
 cd "$root" || exit 1
 lw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/llvm-native} th=${CORE_KERNEL_THREADS:-1} jobs=${CORE_KERNEL_JOBS:-2} rc=0
 corpora= only= census= isas= rust= controls=1 runtime= keys=
@@ -146,7 +147,9 @@ if [ -n "$only" ]; then
       fixture:llvm-rust-intrin) printf '%s\t%s\t%s\n' "$id" "$root/test/core/kernel/llvm-rust-intrin.ll" emit:bitrev-pairs+fpsat-max+wide-ssub ;;
       fixture:llvm-rt-eh) printf '%s\t%s\t%s\n' "$id" "$root/test/core/kernel/llvm-rt-eh.ll" \
         "${controls:+link:eh=drop-cleanup,link:swap=_ZNSt13runtime_errorC1EPKc=_ZNSt13runtime_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE}" ;;
-      fixture:*) f=$root/test/core/kernel/${id#fixture:}; printf '%s\t%s\n' "$id" "$f.ll$([ ! -f "$f-2.ll" ] || echo ",$f-2.ll")" ;; # (its second module)
+      fixture:*) f=$root/test/core/kernel/${id#fixture:} m=$(regs_mode "$root/test/core/kernel/${id#fixture:}.ll") # its ;regs line's mode (bin/lib/core/regs-premise)
+        if [ -n "$m" ]; then printf '%s\t%s\tregs=%s\n' "$id" "$f.ll$([ ! -f "$f-2.ll" ] || echo ",$f-2.ll")" "$m"
+        else printf '%s\t%s\n' "$id" "$f.ll$([ ! -f "$f-2.ll" ] || echo ",$f-2.ll")"; fi ;; # (its second module)
     esac
   done < "$lw/only" >> "$lw/modules.tsv"
   while IFS= read -r id; do
@@ -206,7 +209,7 @@ for side in eval native; do
 done
 # each native run against the evaluator's (status, output, error output), and a Rust program's or a fixture's against its own record
 while IFS= read -r id; do
-  e=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/eval/all.tsv") n=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/native/all.tsv")
+  prem= e=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/eval/all.tsv") n=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/native/all.tsv")
   steps=$(awk -F'\t' '{ s += $5 } END { print s + 0 }' "$lw/nodes/$id.census") fns=$(awk -F'\t' '$3 == "native" && $4 !~ /; 0 entries/' "$lw/nodes/$id.report" | wc -l)
   bad=$(awk -F'\t' '$3 == "refused-load"' "$lw/nodes/$id.report" | wc -l)
   v=ok; [ "$e" = "$n" ] && [ -n "$e" ] || v="differs: native $(tr '\t' ' ' <<< "$n"), the evaluator $(tr '\t' ' ' <<< "$e")"
@@ -233,13 +236,28 @@ while IFS= read -r id; do
         sed -n 's/^;   //p' "$f" | cmp -s - "$lw/native/out/$id.out" || v="not the fixture's own lines"
         [ "$(cut -f1 <<< "$n")" = "$w" ] || v="status $(cut -f1 <<< "$n"), not the fixture's $w"
         [ -z "$p" ] || grep -qF -e "$p" <<< "$stub" || v="not the fixture's way out: $stub"
+        # its premise (bin/lib/core/regs-premise): with a ;regs line, the loop's registers its ;mapped lines name, in its image
+        if [ "$v" = ok ] && [ -n "$(regs_mode "$f")" ]; then r=$(regs_premise "$f" "$lw/nodes/$id.img.tsv" "$isa") && prem=$r || v="its premise: $r"; fi
       fi ;;
   esac
   # past the case, whose branches may say ok of their own
   [ "$(head -1 "$lw/nodes/$id.report" | cut -f3)" = sealed ] || v="its image not loaded by its seal"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(cut -f1 <<< "$n")" "$fns" "$steps" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/eval/all.tsv")" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/native/all.tsv")" >> "$lw/native.tsv"
-  if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps"; else echo "   FAIL $id: $v"; rc=1; fi
+  if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps${prem:+; its premise: $prem}"; else echo "   FAIL $id: $v"; rc=1; fi
 done < "$lw/ok.txt"
+# a fixture's premise broken (unwind-loops-1224): its unit emitted again with the mapping's lists cut to one register each
+# (--regs-narrow), whose image the premise must refuse, so that the row's check of it is seen to fail when the mapping leaves them out
+if [ -n "$controls" ]; then
+  while IFS= read -r id; do
+    case $id in fixture:*) ;; *) continue ;; esac
+    s=$root/test/core/kernel/${id#fixture:}.ll m=$(regs_mode "$s"); [ -n "$m" ] || continue
+    mkdir -p "$lw/controls"
+    if ! arbace_tool -m arbace.kernel.native emit "$lw/nodes/$id.core" "$lw/controls/$id.narrow.img" --isa "$isa" --regs "$m" --regs-narrow > "$lw/controls/$id.narrow.log" 2>&1 < /dev/null; then
+      echo "   FAIL control $id narrowed: not emitted: $(tail -1 "$lw/controls/$id.narrow.log")"; rc=1
+    elif r=$(regs_premise "$s" "$lw/controls/$id.narrow.img.tsv" "$isa"); then echo "   FAIL control $id narrowed: its premise held: $r"; rc=1
+    else echo "   ok   control $id narrowed: its premise refused ($r)"; fi
+  done < "$lw/ok.txt"
+fi
 if [ -n "$controls" ]; then . "$root/bin/lib/core/llvm-native${runtime:+-runtime}-controls"; fi
 awk -F'\t' '{ n++; s += $4; e += $5; t += $6 } END { printf "core.kernel llvm-native: %d modules run natively, %d steps; seconds the evaluator %.1f, native %.1f\n", n, s, e, t }' "$lw/native.tsv"
 echo "core.kernel llvm-native: $(( $(date +%s) - t0 )) s"
