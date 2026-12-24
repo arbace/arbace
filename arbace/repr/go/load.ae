@@ -147,6 +147,19 @@
         (or (= d "/") (= d ".")) nil
         :else (recur (clean (str d "/..")))))))
 
+(defn- module-godebug
+  "The godebug lines of module directory root's go.mod, [\"NAME=VALUE\" ...]: the defaults of GODEBUG its main packages
+  are built with, below their own //go:debug lines."
+  [^String root]
+  (loop [ls (map #(str/trim (str/replace % #"//.*$" "")) (str/split-lines (slurp (File. (str root "/go.mod"))))) in false acc []]
+    (if-let [l (first ls)]
+      (cond
+        (and in (= l ")")) (recur (rest ls) false acc)
+        in (recur (rest ls) true (if (= l "") acc (conj acc l)))
+        (re-matches #"godebug\s*\(" l) (recur (rest ls) true acc)
+        :else (recur (rest ls) false (if-let [[_ kv] (re-matches #"godebug\s+(\S.*)" l)] (conj acc kv) acc)))
+      acc)))
+
 (defn- plan-config
   "arbace.box.plan's cfg for configuration c, modules {path dir} as Files."
   [c modules]
@@ -193,8 +206,8 @@
 
 (defn- header
   "A dump's header (godump's write, before :files): what the native dump carries of it."
-  [c {:keys [path lang dir for-test]} more]
-  (merge {:godump 2 :package path :config (header-config c lang) :dir (rel-dir c dir)}
+  [c {:keys [path lang dir for-test godebug]} more]
+  (merge {:godump 2 :package path :config (cond-> (header-config c lang) (seq godebug) (assoc :godebug godebug)) :dir (rel-dir c dir)}
          (when for-test {:for-test for-test})
          more))
 
@@ -217,6 +230,7 @@
         ;; each pattern to its argument as spelled (a not-found row names it: queue 812)
         arg-of (zipmap patterns args)
         mod-lang (version-lang (:go gm))
+        godebug (when gm (module-godebug root))
         pkgs (plan/list-packages pc patterns {:deps deps})]
     (vec
       (mapcat
@@ -231,7 +245,8 @@
                         {:key k :dir dir :files (vec files)
                          ;; each import as written to its path (GP4's checker resolves them so)
                          :import-map (import-map raw-imports res)
-                         :header (header c {:path path :lang lang :dir dir :for-test (when (or (:xtest opts) (:tests opts)) (:path p))}
+                         :header (header c {:path path :lang lang :dir dir :for-test (when (or (:xtest opts) (:tests opts)) (:path p))
+                                            :godebug (when (and (:module p) (= "main" (:name p))) godebug)}
                                          (assoc (lists p dir opts)
                                                 :imports (imports-of raw-imports (if (:xtest opts)
                                                                                    #(if (= % (:path p)) (:path p) (resolve %))

@@ -148,6 +148,12 @@
 (defonce ^{:doc "The generations of local named types: one counter for every build, so that their
   descriptors (interned by package, name and generation) stay distinct."} local-gen (atom 1000000))
 
+(defonce ^{:doc "The import paths of the main packages, which gc's linker, and so reflect, calls main whatever their module's
+  path: the names go run and goi's tests give one, and those of the interpreted main packages (arbace.go.repl/build-context)."}
+  main-paths (atom #{"command-line-arguments" "main"}))
+
+(defn- main-path "Package path p as gc's linker names it: a main package's is main." [p] (if (contains? @main-paths p) "main" p))
+
 (defn method-data
   "The checker's method data of method object m (its declaration checked): t/*method-obj*
   while building."
@@ -297,7 +303,7 @@
   (let [fs (nth u 1)]
     [(oa (map :name fs)) (oa (map #(desc (:type %)) fs)) (oa (map #(tag-text (:tag %)) fs))
      ;; the path gc's linker gives a main package's names: main
-     (oa (map #(or (when-not (t/exported? (:name %)) (let [p (or (:pkg %) (:path *ctx*))] (if (= p "command-line-arguments") "main" p))) "") fs))
+     (oa (map #(or (when-not (t/exported? (:name %)) (main-path (or (:pkg %) (:path *ctx*)))) "") fs))
      (oa (map #(boolean (:embedded %)) fs))]))
 
 (defn method-key
@@ -2598,6 +2604,15 @@ GR9a)."
       :func (let [yps (nth (t/under (first (nth u 1))) 1)] [(first yps) (second yps)])
       [nil nil])))
 
+(defn- range-cells
+  "Loop s of a range over the variables objs, made new by it: the cells of those that are not the iteration's own (a file
+  below go1.22: one variable for the whole loop, captured or addressed) made before it."
+  [objs s]
+  (let [cs (filter #(and % (nil? (::temp %)) (not (e/o % :per-iteration?)) (= :cell (first (loc %)))) objs)]
+    (if (seq cs)
+      (op "Seq" (oa (conj (mapv #(op "NewCell" (long (nth (loc %) 1)) (desc (e/o % :type))) cs) s)) (oa []))
+      s)))
+
 (defn- range-stmt [n]
   (let [x (:x n) xt (:type x) u (t/under xt)
         [[kt vt] new?] (range-targets n)
@@ -2627,7 +2642,7 @@ GR9a)."
         iter (when new? (per-iteration-cells []))
         mk (fn [f] (let [body (push-target tg #(loop-body n))
                          body (if (seq @pre) (op "Seq" (oa (conj @pre body)) (oa [])) body)]
-                     (f body)))]
+                     (cond->> (f body) new? (range-cells [kt vt]))))]
     (case (:over n)
       :int (let [xn (exk x :I) ks (idx-setter kt new? (:type x))]
              (mk #(op "RangeInt" xn ks % brk cont iter)))
@@ -3373,8 +3388,6 @@ GR9a)."
 (defonce ^:private inst-gens (java.util.concurrent.ConcurrentHashMap.))
 
 (declare sym-name)
-
-(defn- main-path [p] (if (#{"command-line-arguments" "main"} p) "main" p))
 
 (defn- type-text
   "A type's text as cmd/compile's types/fmt.go writes it, in one of its two modes. link? (LinkString, fmtTypeID): what identifies

@@ -12,6 +12,7 @@
             [arbace.repr.go.convert :as cv]
             [arbace.repr.go.layout :as layout]
             [arbace.repr.go.lit :as lit]
+            [arbace.repr.go.load]
             [arbace.repr.go :as main]
             [arbace.repr.go.read :as rd]
             [arbace.string :as str])
@@ -213,3 +214,22 @@
   (let [r (convert "units/s4_names.go.edn")
         opts (apply hash-map (nnext (:package r)))]
     (is (= '[(go/id "false") (go/id "true") y] (:init-order opts)))))
+
+(deftest misplaced-build-constraint
+  ;; a //go:build line after the package clause constrains nothing: gc's noder refuses it, and so does the converter
+  (let [d (rd/read-dump (str dumps "/units/s4_names.go.edn"))
+        name (:file (first (:files d)))
+        with (fn [p text] (update d :directives (fnil conj []) [(str name ":" p) text]))]
+    (is (= (str name ":9999:3: misplaced compiler directive")
+           (try (cv/convert-package (with "9999:1" "//go:build ignore") {:positions :lines}) nil
+                (catch arbace.lang.ExceptionInfo ex (ex-message ex)))))
+    (is (:files (cv/convert-package (with "9999:1" "//go:builder x") {:positions :lines})))))
+
+(deftest module-godebug
+  ;; go.mod's godebug lines, single and in a block, kept in a main package's :config
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory "repr-go-mod" (make-array java.nio.file.attribute.FileAttribute 0)))
+        f (File. dir "go.mod")]
+    (try
+      (spit f "module m\n\ngo 1.27\n\ngodebug default=go1.21\ngodebug (\n\tpanicnil=1 // as before\n\n\thttp2client=0\n)\nrequire x v1.0.0\n")
+      (is (= ["default=go1.21" "panicnil=1" "http2client=0"] (#'arbace.repr.go.load/module-godebug (.getPath dir))))
+      (finally (.delete f) (.delete dir)))))

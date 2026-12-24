@@ -5988,3 +5988,22 @@ interface. Its conversion to a `uintptr` panicked, and an interface that held it
   gives it its type (`deferred-call`).
 
 `test/goi/run/go/t/nilunsafe.ae` tries one in 49 ways, gc's output beside it (27 of its lines were wrong before).
+
+## Since v1: a module's Go version and GODEBUG (2026-12-24, branch `go-words-1224`)
+
+Words of a program's `go.mod` and files that goi took and did not follow:
+
+- **The language version.** repr/go keeps the module's `go` line in the package's `:config` (`:lang "go1.20"`), and the run's own configuration,
+  the toolchain's `go1.27`, went over it. The package's wins now (`arbace.go.check.load/package-config`); a file's own `:lang` still wins over
+  that, and `--errorcheck --lang` over both the package's and the run's. `go/run-compiled` gives gc the main package's version as `go.mod`'s line.
+- **A range loop below go1.22** has one variable for the whole loop. Captured or addressed, it is a cell, which nothing made: a nil
+  dereference. The cell is made before the loop (`range-cells`).
+- **GODEBUG's defaults** (`arbace.go.repl/godebug!`): `panicnil`, by a `//go:debug` line of a main package's file, a `godebug` line of its `go.mod`
+  (`:config`'s `:godebug`), `default=go1.N`, or a version below go1.21; the environment's `GODEBUG` wins over all of them. `panic(nil)` then
+  panics with a value of goi's own (`nilPanic`), for which `recover` gives nil. Every other setting is refused by name (status 125), and a line
+  that gc's build refuses is refused in its words. **Not followed:** the other defaults of an older version (go1.20's `httplaxcontentlength`, say): the
+  compiled standard library has the toolchain's.
+- **reflect's package path** of a main package's types and unexported fields is `main`, whatever its module's path.
+
+`test/goi/run/go/t/oldloop.ae` and `panicnil.ae` have a `go.mod` in the directory beside them, which gc's reference is built with. `SetPanicNil` and
+a named type's `PkgPath` are the back end's: true from the next build of the executable. An older one refuses a `panicnil=1` that is asked for by name.
