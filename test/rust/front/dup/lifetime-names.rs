@@ -419,3 +419,58 @@ use std::fmt; struct S<'a>(&'a i32); impl fmt::Debug for S { fn fmt(&self, f: &m
 // rf: fault rf-unnamed
 #![allow(warnings)]
 fn f() -> Option<&'_ i32> { None } fn main() { f(); }
+//# lt-e0107-fn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn f<'a: 'a>(x: &'a i32) {} fn main() { f::<'static, 'static>(&1); } //~ E0107
+//# lt-e0207-lifetime
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S; trait T { type A; } impl<'a> T for S { type A = &'a i32; } fn main() { } //~ E0207
+//# lt-e0227-ambiguous
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait F<'f>: 'f {} trait B<'b>: 'b {} trait Z<'f, 'b>: F<'f> + B<'b> {} struct S<'f, 'b> { x: dyn Z<'f, 'b> } fn main() { } //~ E0227
+//# lt-e0228-object
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait T {} struct F<'a, 'b, X: ?Sized + 'a + 'b> { x: &'a i32, y: &'b i32, t: Box<X> } type A<'a, 'b> = F<'a, 'b, dyn T>; fn main() { } //~ E0228
+//# lt-e0794-late
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn f<'a>(x: &'a str) -> &'a str { x } fn main() { f::<'static>("a"); } //~ E0794
+//# fault-rf-fn-lifetimes-e0794-late
+// rf: bodies
+// rf: lines
+// rf: fault rf-fn-lifetimes
+#![allow(warnings)]
+fn f<'a>(x: &'a str) -> &'a str { x } fn main() { f::<'static>("a"); }
+//# fault-rf-fn-lifetimes-e0107-fn
+// rf: bodies
+// rf: lines
+// rf: fault rf-fn-lifetimes
+#![allow(warnings)]
+fn f<'a: 'a>(x: &'a i32) {} fn main() { f::<'static, 'static>(&1); }
+//# fault-rf-impl-lifetimes-e0207-lifetime
+// rf: bodies
+// rf: lines
+// rf: fault rf-impl-lifetimes
+#![allow(warnings)]
+struct S; trait T { type A; } impl<'a> T for S { type A = &'a i32; } fn main() { }
+//# fault-rf-object-lifetimes-e0228-object
+// rf: bodies
+// rf: lines
+// rf: fault rf-object-lifetimes
+#![allow(warnings)]
+trait T {} struct F<'a, 'b, X: ?Sized + 'a + 'b> { x: &'a i32, y: &'b i32, t: Box<X> } type A<'a, 'b> = F<'a, 'b, dyn T>; fn main() { }
+//# fault-rf-object-lifetimes-e0227-ambiguous
+// rf: bodies
+// rf: lines
+// rf: fault rf-object-lifetimes
+#![allow(warnings)]
+trait F<'f>: 'f {} trait B<'b>: 'b {} trait Z<'f, 'b>: F<'f> + B<'b> {} struct S<'f, 'b> { x: dyn Z<'f, 'b> } fn main() { }
