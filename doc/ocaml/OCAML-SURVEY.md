@@ -5682,4 +5682,5 @@ crop's other steps are native and never needed OCaml.
 and so the core, whose lowering calls oi's `MakeArray`; so did the runtime of the Java forms (`jdk/ocaml/ocaml/rt`). Now there is one: `atom0`
 (`ext_array.ae`), returned by `MakeArray`, the array primitives, a constant block without fields and `input_value`; `Rt/EMPTY` in the Java runtime.
 Row: `data_test.ae`, five ways to make one (`bin/oi test`; it fails with a new block in `emptyArray`). The Java runtime was checked by hand at `Rt/makeArray`,
-`caml_array_sub` and `caml_make_vect`; no program was run on it. Not looked at: the externals that build a block of a list they gathered (`Unix.environment` ...).
+`caml_array_sub` and `caml_make_vect`; no program was run on it. Still a block of its own: `Obj.dup` and `Obj.with_tag` of an empty block (with_tag writes the
+tag into its copy) and the empty raw backtraces; not looked at: the externals that build a block of a list they gathered (`Unix.environment` ...).
