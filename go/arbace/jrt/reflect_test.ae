@@ -382,6 +382,97 @@ the bridges only when nothing else matches; for an interface, Object's too.\n"
     (when (or (== a b) (not (.Equals_O__Z a b)) (!= (.HashCode__I a) (.HashCode__I b)))
       (.Error t "Method.equals, hashCode"))))
 
+;; java-bridges-1224: test.Cov, a class as j2g writes its table, by descriptor: the bridge get()Object before
+;; get()String; and test.MyDate, a class of ours extending jrt's hand-written Date, whose class file holds the bridge
+;; compareTo(Object)
+(go/type testCov (struct Object))
+(go/var testCov_class
+  (Define (addr (lit ClassInfo :Name "test.Cov" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/jrt.testCov"
+                     :Methods (lit (slice MethodInfo)
+                                   (lit MethodInfo :Name "get" :Return Object_class :Modifiers (bit-or AccPublic AccBridge AccSynthetic)
+                                        :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (Intern "cov")))
+                                   (lit MethodInfo :Name "get" :Return String_class :Modifiers AccPublic
+                                        :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (Intern "cov"))))))))
+(go/type testMyDate (struct Date))
+(go/var testMyDate_class
+  (Define (addr (lit ClassInfo :Name "test.MyDate" :Kind KindClass :Modifiers AccPublic :Super Date_class
+                     :Go "arbace/jrt.testMyDate"))))
+
+(go/func TestDeclaredMethodCovariant
+  "TestDeclaredMethodCovariant: of the methods with one name and parameter list, getDeclaredMethod and getMethod answer
+the one whose return type is most specific (Class.searchMethods and getMethod, JDK 26), whatever their order in the
+table (test.Cov's). And the bridges of jrt's hand-written classes from java 26's class files: StringBuilder's
+append(char) and ForkJoinPool's submit(Callable), declared twice, one of them the bridge, which Method.invoke runs
+through to the covariant method; a subclass of Date inherits its compareTo(Object).\n"
+  [^{:tag (* testing/T)} t]
+  (range [_ m (lit (slice (* Method)) (.GetDeclaredMethod_String_Class1__Method testCov_class (Str "get") nil)
+                   (.GetMethod_String_Class1__Method testCov_class (Str "get") nil))]
+    (when (or (!= (.GetReturnType__Class m) String_class) (.IsBridge__Z m))
+      (.Errorf t "test.Cov, the bridge first in its table: %s" (.String (.ToString__String m)))))
+  (range [_ c (lit (slice (slice any))
+                   (lit (slice any) StringBuilder_class "append" Prim_char StringBuilder_class Appendable_class)
+                   (lit (slice any) ForkJoinPool_class "submit" Callable_class ForkJoinTask_class Future_class))]
+    (let [k (assert (* Class) (aget c 0))
+          n (assert string (aget c 1))
+          p (assert (* Class) (aget c 2))
+          want (assert (* Class) (aget c 3))
+          bret (assert (* Class) (aget c 4))
+          what (+ (.-Name (.-info k)) "." n)]
+      (range [_ m (lit (slice (* Method)) (.GetMethod_String_Class1__Method k (Str n) (classArgs p))
+                       (.GetDeclaredMethod_String_Class1__Method k (Str n) (classArgs p)))]
+        (when (or (!= (.GetReturnType__Class m) want) (.IsBridge__Z m) (.IsSynthetic__Z m))
+          (.Errorf t "%s: getMethod or getDeclaredMethod answers %s" what (.String (.ToString__String m)))))
+      (let [found ""]
+        (range [_ x (.-A (.GetDeclaredMethods__Method1 k))]
+          (let [m (assert (* Method) x)]
+            (when (and (== (.String (.GetName__String m)) n) (== (len (.-params m)) 1) (== (aget (.-params m) 0) p))
+              (set! found (+ found " " (.-Name (.-info (.GetReturnType__Class m))) ":"
+                             (strconv/FormatBool (.IsBridge__Z m)) ":" (strconv/FormatInt (conv int64 (.GetModifiers__I m)) 16))))))
+        (when [w (+ " " (.-Name (.-info want)) ":false:1 " (.-Name (.-info bret)) ":true:1041")] (!= found w)
+          (.Errorf t "%s: getDeclaredMethods lists%s, java 26%s" what found w)))))
+  ;; Method.invoke on StringBuilder's bridge append(char)Appendable runs append(char)StringBuilder
+  (let [sb (StringBuilder_New)
+        ^{:tag (* Method)} b nil]
+    (range [_ x (.-A (.GetDeclaredMethods__Method1 StringBuilder_class))]
+      (let [m (assert (* Method) x)]
+        (when (and (== (.String (.GetName__String m)) "append") (.IsBridge__Z m) (== (len (.-params m)) 1)
+                   (== (aget (.-params m) 0) Prim_char))
+          (set! b m))))
+    (if (== b nil)
+      (.Error t "StringBuilder: no bridge append(char)")
+      (let [r (.Invoke_O_O1__O b sb (objArgs (Character_ValueOf_C__Character \x)))]
+        (when (or (!= r (any sb)) (!= (.String (.ToString__String sb)) "x"))
+          (.Errorf t "invoke of the bridge append(char): %s" (.String (.ToString__String sb)))))))
+  ;; getMethods of a class of ours extending Date: Date's compareTo(Date) and its bridge compareTo(Object)
+  (let [ks (strings/Fields (methodKeys testMyDate_class))
+        ^{:tag (slice string)} cs nil]
+    (range [_ k ks]
+      (when (strings/Contains k ".compareTo(")
+        (set! cs (append cs k))))
+    (when [got (strings/Join cs " ")] (!= got "java.util.Date.compareTo(java.lang.Object)int java.util.Date.compareTo(java.util.Date)int")
+      (.Errorf t "getMethods(test.MyDate)'s compareTo: %s" got))
+    (let [m (.GetMethod_String_Class1__Method testMyDate_class (Str "compareTo") (classArgs Object_class))]
+      (when (or (not (.IsBridge__Z m)) (!= (.GetDeclaringClass__Class m) Date_class))
+        (.Errorf t "getMethod(test.MyDate, compareTo(Object)): %s" (.String (.ToString__String m)))))))
+
+;; java-bridges-1224 (aa590's Br.P0): an enum of ours, whose getMethod compareTo(Object) is Enum's bridge
+(go/type testP0 (struct Enum))
+(go/var testP0_class
+  (Define (addr (lit ClassInfo :Name "test.P0" :Kind KindEnum :Modifiers (bit-or AccPublic AccFinal AccEnum)
+                     :Super Enum_class :Go "arbace/jrt.testP0"))))
+
+(go/func TestEnumBridgeLookup
+  "TestEnumBridgeLookup: P0.class.getMethod(\"compareTo\", Object.class) is Enum's bridge, as java 26 answers (Br's
+P0refl: public int java.lang.Enum.compareTo(java.lang.Object)), not Comparable's abstract method: of the two of one
+name, parameters and return, getMethods keeps the class's over the interface's.\n"
+  [^{:tag (* testing/T)} t]
+  (let [m (.GetMethod_String_Class1__Method testP0_class (Str "compareTo") (classArgs Object_class))]
+    (when [got (.String (.ToString__String m))] (!= got "public int java.lang.Enum.compareTo(java.lang.Object)")
+      (.Errorf t "getMethod(test.P0, compareTo(Object)): %s, java 26 public int java.lang.Enum.compareTo(java.lang.Object)" got))
+    (when (not (.IsBridge__Z m))
+      (.Error t "getMethod(test.P0, compareTo(Object)) is no bridge"))))
+
 (go/func TestReflectInvoke [^{:tag (* testing/T)} t]
   (let [sq (testSquare_New_D 3.0)
         cases (lit (slice (struct ^string name ^{:tag (func [] [any])} f ^string want))

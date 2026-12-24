@@ -129,7 +129,7 @@
     (when members
       (concat
         (signature-lines n d)
-        (throws-lines n d)
+        (throws-lines n d :bridges true)
         (parameters-lines n d)))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -212,8 +212,32 @@
     (apply str "W " (if ctor (str "C " (bin desc)) (str "M " (:name mm) " " (bin desc))) " " (count ps)
            (for [[nm f] ps] (str " " (if (and names? nm) (enc-string nm) "-") " " f)))))
 
+(defn- ctor-signature
+  "java-probes-1224 (p5k.Kinds on java 26): the Signature javac writes for constructor mm of class n (analyzed: d) without a
+  generic one of its own. javac writes a member's Signature when its type differs from its erasure (jdk26u's
+  ClassWriter.writeMemberAttrs), and Lower changes a constructor's erasure: it prepends an enum's name and ordinal and
+  appends a local or anonymous class's captured values (Lower.visitMethodDef). The outer instance is only the class
+  file's descriptor (MethodSymbol.externalType), so it makes no Signature. The Signature is then the declared
+  parameters, which Constructor.getGenericParameterTypes and toGenericString give: private Kinds$Op() beside its
+  getParameterTypes [String, int]. An anonymous class's constructor is javac's own (jdk26u's
+  TypeEnter.getDefaultConstructorHelper, lines 1134 to 1150). When the class extends a class, Object named too, or an
+  interface by the diamond, Attr resolved a constructor (nc.constructor), and AnonClassConstructorHelper marks the one
+  it makes ANONCONSTR (line 1435). writeMemberAttrs writes no Signature for that, captures or not (line 364). An
+  anonymous class of an interface gets the plain helper, so the captured values give it one. An enum constant's body
+  extends its enum, a class: the same rule. So: an enum's own constructors, a local class's that captures, and an
+  anonymous class's that captures and implements an interface without the diamond (p5k.Kinds's Kinds$1, a
+  Supplier)."
+  [d mm]
+  (let [caps (seq (when (#{:local :anon} (:nesting d)) (:captures @(:state d))))]
+    (when (and (= :ctor (:kind mm))
+               (or (and (= :enum (:kind d)) (not (:enum-body d)))
+                   (and caps (= :local (:nesting d)))
+                   (and caps (= :anon (:nesting d)) (seq (:interfaces d)) (not (:diamond d)))))
+      (:desc mm))))
+
 (defn signature-lines
-  "The G records of class n (analyzed: d): its methods', constructors' and fields' Signatures. Written with the
+  "The G records of class n (analyzed: d): its methods', constructors' and fields' Signatures, and a constructor's
+  declared parameters where javac's Signature leaves its implicit ones out (ctor-signature). Written with the
   members' data (attribute-lines) and, since n-j2g-mxsig (doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built:
   n-j2g-mxsig\"), alone for an MXBean interface of the world (class-data's :signatures, mxbean-interface?): JMX's
   MXBean introspection maps each getter by its generic return type (RuntimeMXBean's List<String> getInputArguments)."
@@ -221,7 +245,7 @@
   (concat
     (for [mm (:methods d)
           :when (reflected-member? mm)
-          :let [sig (:sig mm)]
+          :let [sig (or (:sig mm) (ctor-signature d mm))]
           :when sig]
       (if (= :ctor (:kind mm))
         (str "G C " (bin (safe-ctor-desc n mm)) " " sig)
@@ -260,10 +284,14 @@
   members' data (attribute-lines) and, since F27 (JCS240 (a), doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: F27
   (write-ahead)\"), alone for every other class j2g translates (class-data's :throws): RMI's remote interfaces are the
   JDK's (Registry, DGC, JMX's RMIServer and RMIConnection), and sun.rmi.server.Util.checkMethod requires each of their
-  methods to declare RemoteException, as RemoteObjectInvocationHandler rethrows only what the method declares."
-  [n d]
+  methods to declare RemoteException, as RemoteObjectInvocationHandler rethrows only what the method declares. With
+  :bridges (the members' data, java-probes-1224) the bridges' too: javac's bridge has the overridden method's throws
+  clause (TransTypes.addBridge, the erasure's thrown types), its Exceptions attribute, which Method.toGenericString
+  prints (p5k.Kinds's Sub.pick(List) throws IOException); alone, for j2g's classes without their members' data, as
+  before."
+  [n d & {:keys [bridges]}]
   (for [mm (:methods d)
-        :when (#{:method :ctor} (:kind mm))
+        :when (or (#{:method :ctor} (:kind mm)) (and bridges (= :bridge (:derived mm))))
         :let [ts (seq (:throws mm))]
         :when ts]
     (str "E " (if (= :ctor (:kind mm))
