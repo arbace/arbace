@@ -18203,6 +18203,16 @@
 
 (declare generic-lambda-expr)
 
+(defn- pack-in-elements
+  "cpp-diff-6-1224 (the code generator): in an expansion around the lambda, which binds a pack's name `x` to its element, the whole pack's
+  entity, which an expansion in the lambda's own body names ([temp.variadic]/5: `([&](auto x) { return (x + ... + a); }(a) + ...)`), or nil."
+  [scope x]
+  (loop [s scope inner false]
+    (when s
+      (if-let [es (.get ^java.util.HashMap (:names s) x)]
+        (if (:elements s) (recur (:parent s) true) (when (and inner (= :varpack (:e (first es)))) (first es)))
+        (recur (:parent s) inner)))))
+
 (defn- gen-capture-keys
   "cpp-diff-1223, the code generator: the keys (capture-field's) of a simple-capture `nm` that names no single variable: a function
   parameter pack's expansion, `x...`, its elements' ([expr.prim.lambda.capture]/17), or a structured binding, itself (/8, C++20's
@@ -18210,7 +18220,7 @@
   [scope nm]
   (when-not (checking?)
     (if-let [[_ x] (re-matches #"(?s)([A-Za-z_][A-Za-z_0-9]*)\s*\.\.\." nm)]
-      (when-let [e (first (filter #(= :varpack (:e %)) (lookup scope x)))] (vec (:ids e)))
+      (when-let [e (or (first (filter #(= :varpack (:e %)) (lookup scope x))) (pack-in-elements scope x))] (vec (:ids e)))
       (when (re-matches #"[A-Za-z_][A-Za-z_0-9]*" nm)
         (let [e (first (lookup scope nm))] (when (= :binding (:e e)) [e]))))))
 
@@ -18446,6 +18456,18 @@
       (walk body))
     (vec out)))
 
+(defn- expansion-names
+  "The names `body` refers to inside its pack expansions and fold-expressions, and those it refers to outside them: [inside outside], sets."
+  [body]
+  (let [exp? #(and (map? %) (#{"PackExpansionExpr" "CXXFoldExpr"} (:kind %)))
+        in (atom [])
+        refs (fn refs [x] (cond (exp? x) (do (swap! in conj x) nil)
+                                (and (map? x) (= "DeclRefExpr" (:kind x))) [x]
+                                (map? x) (doall (mapcat refs (node-children x)))
+                                (sequential? x) (doall (mapcat refs x))))
+        out (set (glam-names (vec (refs body))))]
+    [(set (glam-names @in)) out]))
+
 (defn- glam-declared
   "The names a generic lambda's body declares (its variables, bindings, functions' parameters): a reference to one of
   them is not taken for a capture."
@@ -18603,12 +18625,15 @@
         ;; the implicit captures of a capture-default: what the body names, in order
         _ (when default
             (let [own (into (glam-declared body) (keep :name pn))
-                  caps-by-name (set (keys (:names fs)))]
+                  caps-by-name (set (keys (:names fs)))
+                  [inside outside] (when-not (checking?) (expansion-names body))]
               (doseq [x (glam-names body)]
                 (if (= :this x)
                   (when (:this-type ctx) (capture-field lctx :this))
                   (when-not (or (own x) (caps-by-name x))
-                    (when-let [e (first (lookup (:scope ctx) x))]
+                    (when-let [e (let [w (when (contains? inside x) (pack-in-elements (:scope ctx) x))]
+                                   (when w (doseq [k (:ids w)] (capture-field lctx k)))
+                                   (when-not (and w (not (contains? outside x))) (first (lookup (:scope ctx) x))))]
                       (when (and (not (checking?)) (= :varpack (:e e))) (doseq [k (:ids e)] (capture-field lctx k)))
                       (when (and (not (checking?)) (= :binding (:e e)) (#{:local :param} (:sto e))) (capture-field lctx e))
                       (when (= :var (:e e))
