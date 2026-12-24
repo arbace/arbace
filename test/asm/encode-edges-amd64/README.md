@@ -71,6 +71,10 @@ prints them. VERDICT is the architecture's:
 The judge runs `llvm-mc -triple=x86_64 -show-encoding` on each line alone and compares the result with the `ours:` field. When
 both give bytes and they differ, it decodes both with `llvm-mc -triple=x86_64 -disassemble` and compares the texts.
 
+Main's run of judge.sh with llvm-mc 23.1.5 on 9388cbc717: "3588 lines: 3588 the same, 0 other, 0 differ, 0 accepted by Arbace
+alone, 0 unlike the pack's verdict". Every word of ours was llvm-mc's own bytes, so the judge never reached its `-disassemble`
+path. That path has run only against `bin/repr-asm encode-edges`' stub llvm-mc, never against the real one.
+
 | llvm-mc | ours                                    | class                                                      |
 |---------|-----------------------------------------|------------------------------------------------------------|
 | bytes B | B                                       | the same                                                   |
