@@ -108,4 +108,52 @@ mod guards {
     fn a4<'s, 'e>(s: &Scope<'s, 'e>, y: &'e u8) -> &'s u8 { y }
     fn a5<'a, 'b>(f: &mut std::fmt::DebugStruct<'a, 'b>) { f.finish(); }
 }
+mod upcasts {
+    use std::{fmt::Debug, cell::*, rc::Rc, sync::{Arc, Mutex}, any::Any};
+    trait Ev<E> { fn e(&self, e: E); } trait Su<E>: Ev<E> + Debug {}
+    fn a1<'a, T>(x: Rc<RefCell<dyn Ev<T>>>) -> Rc<RefCell<dyn Ev<T> + 'a>> { x }
+    fn a2<'a, T>(x: &'a mut (dyn Ev<T> + 'static)) -> &'a mut (dyn Ev<T> + 'a) { x }
+    fn a3<T>(x: Box<dyn Su<T>>) -> Box<dyn Ev<T>> { x }
+    fn a4<T>(x: Box<dyn Su<T>>) -> Box<dyn Debug> { x }
+    fn a5<'a, T>(x: Arc<Mutex<dyn FnMut(T) + Send>>) -> Arc<Mutex<dyn FnMut(T) + 'a>> { x }
+    fn a6<'a, 'b>(x: Rc<RefCell<dyn Ev<&'b u8>>>) -> Rc<RefCell<dyn Ev<&'b u8> + 'a>> { x }
+    fn a7<'b>(x: Rc<dyn Su<&'b u8>>) -> Rc<dyn Ev<&'b u8>> { x }
+    fn a8<T>(x: Box<dyn Ev<T> + Send>) -> Box<dyn Ev<T>> { x }
+    fn a9<'a, T>(x: Vec<Box<dyn Fn(&T) -> bool + Send + Sync>>) -> Vec<Box<dyn Fn(&T) -> bool + 'a>> { let mut v: Vec<Box<dyn Fn(&T) -> bool + 'a>> = Vec::new(); for f in x { v.push(f) } v }
+}
+mod dyn_to_dyn {
+    use std::{fmt::Debug, cell::*, rc::Rc, sync::*};
+    trait Ev<E> { fn e(&self, e: E); } trait Ga<'a>: Debug { fn n(&self) -> &'a str; }
+    fn a1<'a, 'b>(x: Box<dyn Ev<&'b str>>) -> Box<dyn Ev<&'b str> + 'a> { x }
+    fn a2<'a, 'b>(x: Box<dyn Fn(&'b str) -> u8>) -> Box<dyn Fn(&'b str) -> u8 + 'a> { x }
+    fn a3<'a, 'b>(x: Rc<dyn Ga<'b>>) -> Rc<dyn Ga<'b> + 'a> { x }
+    fn a4<'a, T>(x: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T + 'a> { x }
+    fn a5<'a, T>(x: Vec<Box<dyn Ev<T>>>, y: Box<dyn Ev<T> + 'a>) -> Vec<Box<dyn Ev<T> + 'a>> { let mut v: Vec<Box<dyn Ev<T> + 'a>> = vec![y]; for i in x { v.push(i); } v }
+    fn a6<'b>(x: Box<dyn Ga<'b>>) -> Box<dyn Debug> { x }
+    fn a7<'a, 'b>(x: &'a (dyn Ga<'b> + 'a)) -> &'a dyn Ga<'b> { x }
+    fn a8<T>(x: &'static dyn Fn(T)) -> Arc<dyn Fn(T)> { Arc::new(x) }
+    fn a9<T>(x: fn(T)) -> Box<dyn Fn(T)> where T: 'static { Box::new(x) }
+    struct Bus<E> { l: RefCell<Vec<Rc<dyn Fn(&E)>>> } impl<E> Bus<E> { fn get(&self, i: usize) -> Option<Rc<dyn Fn(&E)>> { self.l.borrow().get(i).cloned() } fn on(&self, f: Rc<dyn Fn(&E)>) { self.l.borrow_mut().push(f) } fn bx(&self, f: Box<dyn Fn(&E)>) -> Box<dyn Fn(&E) + '_> { f } }
+}
+mod members {
+    use std::{fmt::Debug, any::Any, borrow::*, collections::*, future::Future, iter::*, marker::PhantomData, ops::*, pin::Pin, slice, rc::Rc, str::FromStr};
+    trait Tl<'a> { type O: 'a; } trait Ts { type O: 'static; } trait Tr { type O; } trait Tg { type G<'x> where Self: 'x; } trait Tb<T> { type O: Deref<Target = T>; } trait Li { type I<'x>: Iterator<Item = &'x Self::T> where Self: 'x; type T; } trait Tw<'a> { type W: 'a where Self: 'a; } struct Rq<'a, T: 'a>(&'a T); struct Qs<T: 'static>(T); struct Wh<'a, T>(PhantomData<&'a T>) where T: 'a;
+    impl<'a, T: 'a> Tl<'a> for Vec<T> { type O = T; }
+    impl<'a, 'b: 'a> Tl<'a> for &'b str { type O = &'b str; }
+    impl<'a, T> Tl<'a> for &'a [T] { type O = &'a T; }
+    impl<'a, T: 'a> Tl<'a> for (T,) { type O = Box<dyn Fn(&'a T) -> T + 'a>; }
+    impl<'a> Tl<'a> for u8 { type O = fn(&u8) -> &u8; }
+    impl<'a, T> Tl<'a> for Option<Rq<'a, T>> { type O = Rq<'a, T>; }
+    impl<'a, 'b, T> Tl<'a> for Rq<'a, &'b T> { type O = &'b T; }
+    impl<T: 'static> Ts for Vec<T> { type O = T; } impl<T> Ts for Qs<T> { type O = Vec<T>; } impl<T: Any> Ts for Option<T> { type O = Rc<T>; } impl Ts for str { type O = Box<dyn for<'x> Fn(&'x str) -> &'x str>; } impl<T> Ts for [T] { type O = usize; } impl<T: Ts> Ts for (T,) { type O = T::O; } impl<T: Tr> Ts for (T, u8) where T::O: 'static { type O = T::O; }
+    impl<'a, T> Tr for &'a T { type O = &'a T; } impl<'a, T: ?Sized> Tr for &'a mut T { type O = &'a mut T; } impl<'a, T> Tr for Rq<'a, T> { type O = &'a T; } impl<'a, 'b, T> Tr for (&'a &'b T,) { type O = &'a T; } impl<'a, 'b, T> Tr for (&'a [&'b T], u8) { type O = Rq<'a, &'b T>; } impl<'a, T: Tr> Tr for (&'a T, u16) { type O = Wh<'a, T>; } impl<'a, T> Tr for Wh<'a, T> { type O = slice::Iter<'a, T>; } impl<T: Tr> Tr for Vec<T> { type O = Vec<T::O>; } impl<'a, T: ToOwned + ?Sized> Tr for Cow<'a, T> { type O = Cow<'a, T>; } impl<'a, T> Tr for (&'a dyn Fn(T), T) { type O = &'a T; }
+    impl<T> Tg for Vec<T> { type G<'x> = &'x T where T: 'x; } impl<T, const N: usize> Tg for [T; N] { type G<'x> = slice::Iter<'x, T> where Self: 'x; } impl<'b, T> Tg for &'b mut [T] { type G<'x> = &'x mut [T] where Self: 'x; } impl<K, V> Tg for HashMap<K, V> { type G<'x> = (&'x K, &'x mut V) where Self: 'x; } impl<'b> Tg for Cow<'b, str> { type G<'x> = &'x Cow<'b, str> where 'b: 'x; } impl<T: Tg> Tg for Box<T> { type G<'x> = T::G<'x> where T: 'x; } impl<A: Tg, B: Tg> Tg for (A, B) { type G<'x> = (A::G<'x>, &'x B) where Self: 'x; }
+    impl<T> Tb<T> for Vec<T> { type O = Box<T>; } impl<'a, T> Tb<T> for &'a [T] { type O = &'a T; } impl<T: 'static> Tb<T> for u8 { type O = &'static T; }
+    impl<T> Li for Vec<T> { type I<'x> = slice::Iter<'x, T> where Self: 'x; type T = T; } impl<T> Li for [T] { type I<'x> = Rev<slice::Iter<'x, T>> where T: 'x; type T = T; } impl<T> Li for Option<T> { type I<'x> = Box<dyn Iterator<Item = &'x T> + 'x> where Self: 'x; type T = T; }
+    impl<'a, T> Tw<'a> for Vec<T> { type W = &'a T where Self: 'a; } impl<'a, 'b> Tw<'a> for &'b u8 { type W = &'a &'b u8 where 'b: 'a; }
+    struct Ch<'a, T> { v: &'a [T], n: usize } impl<'a, T> Iterator for Ch<'a, T> { type Item = &'a [T]; fn next(&mut self) -> Option<&'a [T]> { if self.v.is_empty() { return None; } let (a, b) = self.v.split_at(self.n.min(self.v.len())); self.v = b; Some(a) } } impl<'a, T: 'a> IntoIterator for &'a Ch<'a, T> { type Item = &'a T; type IntoIter = slice::Iter<'a, T>; fn into_iter(self) -> slice::Iter<'a, T> { self.v.iter() } }
+    struct My<T>(Vec<T>); impl<T> Deref for My<T> { type Target = [T]; fn deref(&self) -> &[T] { &self.0 } } impl<T> Index<usize> for My<T> { type Output = T; fn index(&self, i: usize) -> &T { &self.0[i] } } impl<'s, T> IntoIterator for &'s My<T> { type Item = &'s T; type IntoIter = slice::Iter<'s, T>; fn into_iter(self) -> slice::Iter<'s, T> { self.0.iter() } } impl<'s, T> IntoIterator for &'s mut My<T> { type Item = &'s mut T; type IntoIter = slice::IterMut<'s, T>; fn into_iter(self) -> slice::IterMut<'s, T> { self.0.iter_mut() } } impl<T> IntoIterator for My<T> { type Item = T; type IntoIter = std::vec::IntoIter<T>; fn into_iter(self) -> std::vec::IntoIter<T> { self.0.into_iter() } } impl<'a, T: Clone> Add<&'a My<T>> for &'a My<T> { type Output = My<T>; fn add(self, o: &'a My<T>) -> My<T> { My(self.0.iter().chain(&o.0).cloned().collect()) } } impl<'a, 'b, T: Clone> Mul<&'b My<T>> for &'a My<T> { type Output = (&'a T, &'b T); fn mul(self, o: &'b My<T>) -> (&'a T, &'b T) { (&self.0[0], &o.0[0]) } } impl<A: 'static> FromIterator<A> for My<A> { fn from_iter<I: IntoIterator<Item = A>>(i: I) -> Self { My(i.into_iter().collect()) } }
+    trait Sv<R> { type Rs; type Er: Debug + Send + 'static; type Fu: Future<Output = Result<Self::Rs, Self::Er>>; fn call(&mut self, r: R) -> Self::Fu; } struct Lg<S>(S); impl<S: Sv<R>, R> Sv<R> for Lg<S> where S::Fu: 'static { type Rs = S::Rs; type Er = S::Er; type Fu = Pin<Box<dyn Future<Output = Result<S::Rs, S::Er>>>>; fn call(&mut self, r: R) -> Self::Fu { Box::pin(self.0.call(r)) } }
+    trait Pt: Sized { type A: Any; type B: 'static + Clone; const N: usize; } impl<X: Clone + 'static, Y: Pt> Pt for (X, PhantomData<Y>) { type A = (X, Y::A); type B = Y::B; const N: usize = 1 + Y::N; } mod m { pub trait Q<'q> { type Z: ?Sized + 'q; } impl<'q, 'r: 'q, T: ?Sized + 'r> Q<'q> for &'r T { type Z = T; } impl<'q> Q<'q> for () { type Z = dyn Fn(&'q u8) + 'q; } }
+}
 fn main() {}

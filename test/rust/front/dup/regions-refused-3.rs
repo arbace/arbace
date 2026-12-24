@@ -123,3 +123,10 @@ mod inner {
     fn k4<T>(x: Box<dyn Ev<T>>) -> Box<dyn Any> { Box::new(x) } //~ E0310
     fn k6<'a, T>(y: Box<dyn Ev<T> + 'a>) -> Box<dyn Ev<T> + 'a> { Box::new(y) } impl<T, U: Ev<T> + ?Sized> Ev<T> for Box<U> { fn e(&self, e: T) {} } //~ E0309
 }
+mod upcasts {
+    trait Ev<E> { fn e(&self, e: E); }
+    trait Su<E>: Ev<E> {}
+    fn u1<'a, T>(x: Box<dyn Ev<T> + 'a>) -> Box<dyn Ev<T>> { x } //~ codeless
+    fn u2<'a, T>(x: Box<dyn Su<T> + 'a>) -> Box<dyn Ev<T>> { x } //~ codeless
+    fn u3<'a, 'b, T>(x: &'a (dyn Su<T> + 'a), y: &'b u8) -> &'a (dyn Ev<T> + 'b) { x } //~ codeless
+}
