@@ -11412,8 +11412,6 @@
           (= 1 (count best)) (:fid (first best))
           :else :ambiguous)))
 
-(def ^:dynamic *unstable* nil) ; cpp-s8: an atom set when a judgement asked about a class still being defined (not memoized)
-
 (defn unfinished?
   "Whether the types `x` names, a class among them however deep, are not finished yet (abi's :finished)."
   [x]
@@ -11427,17 +11425,18 @@
 
 (defn remembered
   "cpp-atom-memo-1224: the judgement (f), kept in the atom `m` under the key `k` when it is final. One about a class not finished
-  yet (`about`, or asked on the way, *unstable*) may change with the class's definition: it is given, and asked again next time;
+  yet (`about`, or looked at on the way, abi's *unstable*) may change with the class's definition: it is given, and asked again next time;
   the judgement that asked for it is not kept either. A no taken before `struct B`'s definition had stayed the answer after it."
   [m k about f]
   (let [v (if m (get @m k ::none) ::none)]
     (if (not= ::none v) v
-      (let [u (atom false)
-            r (binding [*unstable* u] (f))]
-        (if (or @u (unfinished? about))
-          (some-> *unstable* (reset! true))
-          (when m (swap! m assoc k r)))
-        r))))
+      (let [u (atom false)]
+        ;; (a judgement that throws tells the one that asked as well)
+        (try (let [r (binding [abi/*unstable* u] (f))]
+               (when (unfinished? about) (reset! u true))
+               (when (and m (not @u)) (swap! m assoc k r))
+               r)
+             (finally (when @u (some-> abi/*unstable* (reset! true)))))))))
 
 (def ^:dynamic *no-user* false) ; inside a user-defined conversion: standard conversions only ([over.best.ics]/4)
 (def ^:dynamic *conv-tmpl-cache* nil) ; atom {[class arg-type cat value op] bool}: a converting constructor template converts
@@ -11449,7 +11448,7 @@
   specializations among them) for the elements as arguments; a refusal other than \"no viable function\" leaves it
   viable, as before. Memoized per class and the elements' types and categories."
   [id items]
-  (remembered *conv-tmpl-cache* [:list-ctor id (mapv (juxt :ty :cat :op) items)] [{:k :class :id id} (mapv :ty items)]
+  (remembered *conv-tmpl-cache* [:list-ctor id (mapv (juxt :ty :cat :op #(when (= :int (:op %)) (:v %))) items)] [{:k :class :id id} (mapv :ty items)]
     (fn []
               (cond
                 ;; (cpp-diff-1223, the code generator: a class of its own constructors with no default one takes no empty list but by an
