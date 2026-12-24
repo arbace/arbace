@@ -31,7 +31,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | Rust programs that rustc refuses are taken: no lifetime check, no "type annotations needed" | Rust | §4 |
 | OCaml programs that ocamlc refuses are taken: a type in a signature is not compared with the structure's | OCaml | §9 |
 | A destructor runs before an uncaught exception ends the program | C++, Rust | §3, §4 |
-| Nine kinds of requirement answer yes or no wrongly | C++ | §3 |
+| Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
 | Signed overflow wraps under `-ftrapv` | C | §2 |
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
 | Two threads on one structure are not made safe | C to Rust | §2 |
@@ -48,7 +48,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
-| `<immintrin.h>`'s `_mm_*` with no body here | refused at the link, by the name | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
+| `<immintrin.h>`'s `_mm_*` with no body here | stops at the call: "undefined function _mm_set1_epi32" | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
 | `scalar_storage_order` big-endian, attribute or pragma | refused by name | c/SPEC §7.9, §14 | class `scalar-storage-order` | user 12-22 |
 | `ms_abi` and other calling conventions; address spaces; `weakref`, `ifunc`; `#pragma weak`, `redefine_extname`; options that change the layout | refused by name | c/SPEC §5.6, §14 | classes `by-design`, `abi`, `refused-option` | batch 12-22 |
 | `__bf16`, `_Float128x` arithmetic; integers of complex type past what gcc's tests use | refused by name | c/SPEC §14 | classes `by-design`, `complex-int` | batch 12-22 |
@@ -108,9 +108,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | an exception nothing catches | other: the cleanups run, then the program ends with 134; g++ runs none | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
 | requirements that answer yes though ill-formed: a private member that a function template of a friend function's name asks for, `new T[2]{1, 2, 3}`, `(D &)1` with an ambiguous base | **unchecked** inside a requirement; refused outside | §51 | none | built |
-| requirements that answer no though valid: `b ? t : 0` of an object that converts to a pointer, `new int[c]` of an object c, `static_cast<const int *>(x)` through an explicit `operator int *`, `new auto(x)`; and `decltype((f))` of a function f is a pointer's type | **unchecked** in the same places | §51 | none | built |
+| requirements that answer no though valid: `b ? t : 0` of an object that converts to a pointer, `new int[c]` of an object c, `static_cast<const int *>(x)` through an explicit `operator int *`, `new auto(x)`, a string literal for a `char *` (GNU's extension); and `decltype((f))` of a function f is a pointer's type | **unchecked** in the same places | §51 | none | built |
 | a requirement in a member function of a local class does not judge who asks: yes to any private member | **unchecked** in any program | §51 | none | built |
-| `if constexpr` with a new-expression; a goto out of a scope with destructors; init-capture packs (`[...u = t]`); an object called through its conversion to a pointer to function; template arguments of a class that holds a union or a pointer to a function; `U<T[N]>` of an array of unknown bound | refused by name | §51 | none | built |
+| `if constexpr` with a new-expression; a goto out of a scope with destructors; init-capture packs (`[...u = t]`); an object called through its conversion to a pointer to function; template arguments of a class that holds a union or a pointer to a function | refused by name | §51 | none | built |
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
 | bit-fields in an `ms_struct` class; `va_arg` of a class aligned over 16; a member of a partial specialization of a member template defined outside its class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
