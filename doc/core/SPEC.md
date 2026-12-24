@@ -35135,6 +35135,11 @@ pointer to an object type only, never to void or a function (GNU's void* arithme
 needs the same pointee up to cv; `<`, `==` and `?:` need a composite pointer type; an array is not assigned. The cases are
 test/cpp/selftest/concepts/r19-pointer-operators.C, 37 static_asserts, each one judged (`// judged: all`). Outside a requirement,
 `b ? ip : lp` of int* and long* and `ip - lp` are refused, as both compilers refuse them (r20-pointer-operators-outside.C).
+Member pointers of a class and its base meet in `?:` at the derived class's (`int Derived::*`), `++` of one is ill-formed, and
+`?:` of void* and a function pointer has no composite type (r21-pointer-weigh.C, r22-pointer-sfinae.C, r23-pointer-shapes.C, a
+non-author's cases, g++'s and clang's answers alike). **Left for a follow-up:** a pointer to function in arithmetic is a sure
+failure in a requirement but not yet in a signature's substitution: `decltype(p + 1, 1)` of `void (*)()` picks that overload,
+where g++ discards it (r22's line 24, kept as a comment).
 
 **Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
 and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
