@@ -10015,6 +10015,10 @@ process, kept for development; (b), compiled into the executable, for the core a
 Queue 681. This section is the protocol (§17.1-§17.7), written before the pilot, then the pilot's record (§17.8 onwards).
 **Nothing in a DECISION block (§17.7) is taken**: what is built carries the recommendations, marked with their names.
 
+**No compiled server has been built** (2026-12-24): every measurement of an attached server in this section is of one evaluated on
+stage 0, and where the text says what a compiled program does, it is what its directory and its build are made for. §17.13 says
+what has been shown without a build, and what has not.
+
 ### 17.1 The parts
 
 - **The server**: a crop program, a process whose entry is `arbace.attach.server` with the crop's name (`-m arbace.attach.server
@@ -13249,7 +13253,8 @@ this commit: 5 files copied for C, C++, LLVM, Python and Scheme (the attach laye
 assembly, 12 for Wasm, 10 for the JVM, 106 for MLIR, 25 for Haskell; Haskell's and Wasm's attached evaluated on stage 0 from
 their directories (their copies first on `ARBACE_PATH`), a read the same as in process. A namespace an adapter resolves only
 when a read needs it (`requiring-resolve`: Haskell's errors, MLIR's verifier, ...) is not copied: the compiled program loads
-it from the checkout, evaluated, and the crop's sources, the key, hold it.
+it from the checkout, evaluated, and the crop's sources, the key, hold it. *(Wrong since CR10-A30, corrected 2026-12-24: the
+program is started without `ARBACE_PATH` and finds no file of the checkout, so such a read failed; it is copied now, §17.13.)*
 
 **The main host's runs** (each from the checkout; none on the VM, the base build and the programs' builds heavy):
 
@@ -13264,6 +13269,36 @@ for c in c mlir scheme asm wasm llvm jvm cpp python haskell; do
 The keys before (d6eabdea5) and after are in queue 807's report; every crop's key moves (`server-sources`), so every stored
 program of `.tmp/attach-exe` is rebuilt at its new key, and the base's aot key and gate_key move once (the attach layer
 leaves them).
+
+### 17.13 What a compiled server would lack, found without building it (cr10-compiled-1224)
+
+A build costs a base and then about an hour at up to 41 GiB (the Rust front's, built the same way on 2026-12-08: 1:04, peak
+25.7 GB). What can be shown before it, on stage 0, 2026-12-24:
+
+- **c2j over each program's `src/`,** as `bin/arbace-go --build-program` runs it: fourteen of the fifteen compile, no source
+  refused, 7 to 46 s and 1.4 to 3.9 GB each. MLIR's did not load: `arbace.repr.mlir.attrs` reads mlir/ods.edn at load from the
+  working directory, which at a build is the program's own.
+- **A stand-in** (`bin/core-kernel attach standin`, the full tier's core-attach-standin): the server run by the tools' host with
+  the program's `src/` and what a base embeds on `ARBACE_PATH`, and nothing else of the checkout, from a directory that holds no
+  checkout. The stand-ins before it had the checkout on the path, which hid what follows.
+  - **Haskell: every read threw.** `fileargs`, `errors` and `haddock` are resolved at a read, so the loads did not show them and the
+    program did not hold them. The Haddock pass's absence was even caught: with the other two there, a read would have lost the
+    module's documentation comments and said nothing.
+  - **MLIR: the same** for the ODS predicates, the definitions' invariants, the verifier's type printer and LLVM's data layouts,
+    two of them caught and replaced by another text.
+  - **Tables looked for in the working directory:** MLIR's and the assemblers'; C's (test/c/gcc-options.edn, gcc-macros.edn),
+    C++'s (cpp/target/host) and Python's character names too. None was in the crop's key.
+
+**Cured.** `attach_lazy` (bin/lib/attach/program.bash) lists what a reader resolves at a read, and the program holds it;
+`attach_named` reads every loaded file for quoted names and refuses a program when one of no base is neither held nor in
+`attach_left`, which gives the reason. The Haddock pass and MLIR's printers throw when their namespace is missing. MLIR's and
+the assemblers' tables are found under `ARBACE_ROOT`, which the client sets, before the working directory. Every such table is in
+`arbace.attach/crop-sources`, so an edit moves the crop's key.
+
+**Left:**
+- C's, C++'s and Python's readers still take their tables from the working directory (CR10-A25): started elsewhere they refuse by
+  name; started in another checkout they take that one's. The cure edits arbace/repr/c, which moves the key of musl's forms.
+- That j2g and Go accept the programs, their speed, and the bytes of a whole corpus read by one: the first build's.
 
 ## 18. The managed dialect (CR7)
 
