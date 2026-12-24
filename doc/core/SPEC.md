@@ -36130,7 +36130,7 @@ no step of any tier.
 
 A round of N seeds says as much as N programs only if the seeds are apart. Clojure's generator (test/core/clojure/cdiff/gen.ae) was
 found with a first state of seed times splitmix64's step: seed S+1 drew seed S's numbers one place on. Every other generator was
-read, and its draws printed. Five were at fault and are cured:
+read, and its draws printed. Four were at fault in their seeds, and four more in what they print; all are cured:
 
 | generator | its first drawing | proof |
 |---|---|---|
