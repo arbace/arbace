@@ -3413,3 +3413,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - The hosts' record stays of the programs as they were (`--first-drawing`): Scheme's host rows, 322 of 322; the other languages' were not run.
 - Seeds 1 to 25 of all five languages: the three roads agree. Left: Rust's generator, 24 of 256 names used once, mostly drop guards.
 - Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 08:12 UTC: The Java forms' front end refuses by name what a form's place does not take (c2j-silent-1224)
+
+- Read: c2j, j2g and the Java forms' front end for places that go on where they do not know: 18 that dropped a part of a form without a word (a try's form after its catch, a second finally, return, throw or set! of too many, a switch's label twice, a misspelt modifier or option, two methods of one signature, ...), and nine that answer otherwise than Java (W1 to W9).
+- Cured in one place: `arbace.classes.parse`'s tables (`modifiers`, `exclusive`, `options`, `operands`) and `distinct!`; the analyzer refuses the assignment of a final field where the JVM throws IllegalAccessError, and a final method's override. `(unchecked-double 18446744073709551616)` is the literal's own value, no longer 0.0. doc/classes/SPEC.md §5.14.
+- b2j says `^:jvm/writes-finals` of a class file from before version 53 that assigns its finals in a method, which the JVM allows there.
+- Proof: 45 planted forms, each answering before and refused (two: right) now, and 7 that must stay right (test/j2g/unit/shape.edn); the tree's 8,966 top classes read, none refused, and all bodies analyzed by the changed front end: 13,321 classes of the JDK, javac and OCaml's runtime, 15,763 with 45 MB of compiled `arbace.*` namespaces, no failure; j2g's Go byte for byte main's over java.util, java.time and the compiled `arbace.*` namespaces (2,261 files, 166 MB); the compile check, 52 sources; b2j's units (one new, finals) and j2g's 807.
+- Not cured: four differences of Clojure programs from the JVM (W1, W2, W3, W5) are a question for the user, with ^long's; `catch Exception` in classes/annot.ae and j2g/vh.ae (W8, W9), counted over 9,167 classes, swallow one exception twice (a type annotation of Cleaner or WeakHashMap whose annotation class the edge has not). A static method hiding a final static one stays allowed, as in the JVM.
+- Read by a non-author, whose questions are cured at the landed head. Owed to the final proofs: a gate build, `j2g-edge verify`, java-check's tiers, jvmi-b2j's corpus, arm64. Built as recommended, not ruled by the user.
