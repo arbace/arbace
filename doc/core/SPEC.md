@@ -26724,6 +26724,8 @@ effects, polymorphic variants, 63-bit ints; Python's generators, big ints, `fina
 **Deterministic by construction.** Only what the definition, or the crop's stated order, fixes is written: no address, time or hash order; NaN is printed by name; Scheme's `map` never has an effect in its function (the order is open), while an application's operands may
 (R7RS leaves the order open too: the roads are held to si's, left to right). A counter of 3,000 turns bounds a program, a loop may grow nothing past a cut, and at most 120 lines are printed.
 
+**What nothing reads is printed** (2026-12-24). A let whose name nothing reads hid its value from the judge: 7,495 of 11,599 lets of OCaml's seeds 1-1000, as many in each language. One of an int, float, boolean, string, list or variant is printed where it is bound (`tree.shown`), drawing nothing new; arrays and closures are not (they have no print of their own). `--first-drawing` gives the programs as before, which the hosts' record (`host/`) is of.
+
 **A run.** Many programs in one file, each line beginning with its program's number, so that one build judges a hundred. A road that ends early loses what comes after: those run again without the program it ended in. `reduce.py --lang L --seed N --road R` makes a program that differs smaller: each round prints up to forty smaller trees as one file, one build judges them, and it goes on from the smallest that still differs.
 
 **The judge.** A program is equal when all its lines are the reference's and it ends. A refusal is only one the product makes by name (`refused: managedc: ...`, an evaluator's own line) and is counted; so is a function left to the crop's
