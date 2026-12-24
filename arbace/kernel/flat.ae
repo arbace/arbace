@@ -69,9 +69,20 @@
    'sWideFloat (fn [t] (contains? #{\q \d} (first t)))
    'sX87 (fn [t] (= t "q80"))})
 
+;; fp-flags-1224: a unit whose program asks for the floating exceptions (its operation unit.fp-flags) has every operation of float
+;; and double raise them all (crt's fpflags.ae). The bodies hold both readings, (flagged PLAIN ASKED)
+(def ^:dynamic *fp-flags*
+  "Which reading of (flagged PLAIN ASKED) the bodies' expansion takes: nil or false the plain one, true the one that raises every
+  flag, :staged both, the evaluator's choice when the unit loads (the hole ($flags))."
+  nil)
+
+(defn asks-flags? "Whether a unit's program asks for the floating exceptions: the operation unit.fp-flags among its forms." [forms]
+  (boolean (some #(= 'unit.fp-flags (k/op-name %)) forms)))
+
 (def body-macros
   "The bodies' macros: a name and a function of its argument forms to a body form."
-  {'norm (fn [t e]
+  {'flagged (fn [plain asked] (case *fp-flags* (nil false) plain :staged (list 'static-if '($flags) asked plain) asked))
+   'norm (fn [t e]
            (list 'static-case t
                  ["i8"] (list 'conv 'int64 (list 'conv 'int8 e))
                  ["u8"] (list 'conv 'int64 (list 'conv 'uint8 e))
@@ -183,13 +194,17 @@
     vlamark (then (ci/VlaMarkAt ($t) (addr ($slot :i :slot)) ($slot :i :last)) 0)
     vlalloc (let-bind :i [?v (ci/VlaAllocAt ($t) (addr ($slot :i :start)) (addr ($slot :i :end)) (addr ($slot :i :last)) ($i 0))] ?v)
     cv      (norm ($s :ty) ($i 0))
-    f2i     (ci/F2IConv ($s :ty) ($f 0))
-    i2f     (static-if (!= ($n :f32) 0) (conv float64 (conv float32 (u64p ($s :ty) ($i 0)))) (conv float64 (u64p ($s :ty) ($i 0))))
-    r32     (crt/FConv32 ($f 0))
-    r16     (crt/FConv16 ($f 0))
+    f2i     (flagged (ci/F2IConv ($s :ty) ($f 0)) (ci/F2IFlags ($s :ty) ($f 0)))
+    i2f     (flagged
+              (static-if (!= ($n :f32) 0) (conv float64 (conv float32 (u64p ($s :ty) ($i 0)))) (conv float64 (u64p ($s :ty) ($i 0))))
+              (static-if (or (== ($s :ty) "u64") (== ($s :ty) "p"))
+                (static-if (!= ($n :f32) 0) (crt/XU64F32 (conv uint64 ($i 0))) (crt/XU64 (conv uint64 ($i 0))))
+                (static-if (!= ($n :f32) 0) (crt/XI64F32 ($i 0)) (crt/XI64 ($i 0)))))
+    r32     (flagged (crt/FConv32 ($f 0)) (crt/XConv32 ($f 0)))
+    r16     (flagged (crt/FConv16 ($f 0)) (crt/XConv16 ($f 0)))
     ;; a long double by x86-64's rule (ci's X87Fix: fistp's widths, queue 814), a _Float128 or a decimal by ci's WFix (libgcc's
     ;; conversions, the 12-22 sweep's row 4), any other wide value its low bits
-    w2i     (static-if (sX87 ($s :from)) (ci/X87Fix ($s :ty) ($wt :from) ($w 0))
+    w2i     (static-if (sX87 ($s :from)) (flagged (ci/X87Fix ($s :ty) ($wt :from) ($w 0)) (ci/X87FixFlags ($s :ty) ($wt :from) ($w 0)))
               (static-if (sWideFloat ($s :from)) (ci/WFix ($s :ty) ($wt :from) ($w 0)) (norm ($s :ty) (conv int64 (.Uint64 ($wt :from) ($w 0))))))
     w2f     (static-case ($n :mode)
               [1] (conv float64 (.Float32 ($wt :from) ($w 0)))
@@ -210,15 +225,28 @@
     bnot    (norm ($s :ty) (bit-not ($i 0)))
     wneg    (.Neg ($wt :ty) ($w 0))
     wnot    (.Not ($wt :ty) ($w 0))
-    fbin    (fround (static (!= ($n :f32) 0)) (fop ($s :op) ($f 0) ($f 1)))
+    fbin    (flagged
+              (fround (static (!= ($n :f32) 0)) (fop ($s :op) ($f 0) ($f 1)))
+              (static-if (!= ($n :f32) 0)
+                (static-case ($s :op)
+                  ["add"] (crt/XAdd32 ($f 0) ($f 1)) ["sub"] (crt/XSub32 ($f 0) ($f 1))
+                  ["mul"] (crt/XMul32 ($f 0) ($f 1)) ["div"] (crt/XDiv32 ($f 0) ($f 1)))
+                (static-case ($s :op)
+                  ["add"] (crt/XAdd ($f 0) ($f 1)) ["sub"] (crt/XSub ($f 0) ($f 1))
+                  ["mul"] (crt/XMul ($f 0) ($f 1)) ["div"] (crt/XDiv ($f 0) ($f 1)))))
     fneg    (- ($f 0))
     cmp     (ci/B (cmp-op ($s :op) (uw ($s :ty) ($i 0)) (uw ($s :ty) ($i 1))))
     wcmp    (static-if (sWideFloat ($s :ty))
               (ci/B (.CmpOp ($wt :ty) ($s :op) ($w 0) ($w 1)))
               (ci/B (cmp-op ($s :op) (.Cmp ($wt :ty) ($w 0) ($w 1)) 0)))
-    fcmp    (ci/B (cmp-op ($s :op) ($f 0) ($f 1)))
+    fcmp    (flagged
+              (ci/B (cmp-op ($s :op) ($f 0) ($f 1)))
+              (static-case ($s :op)
+                ["eq"] (ci/B (crt/XEq ($f 0) ($f 1))) ["ne"] (ci/B (crt/XNe ($f 0) ($f 1)))
+                ["lt"] (ci/B (crt/XLt ($f 0) ($f 1))) ["le"] (ci/B (crt/XLe ($f 0) ($f 1)))
+                ["gt"] (ci/B (crt/XGt ($f 0) ($f 1))) ["ge"] (ci/B (crt/XGe ($f 0) ($f 1)))))
     lnot    (ci/B (== ($i 0) 0))
-    ftest   (ci/B (!= ($f 0) 0))
+    ftest   (flagged (ci/B (!= ($f 0) 0)) (ci/B (crt/XNe ($f 0) 0)))
     wtest   (ci/B (not (.IsZero ($wt :ty) ($w 0))))
     va      ($vaa)
     vplen   (conv int64 (len (.-VArgs ($fr))))
@@ -245,7 +273,7 @@
 
 (def unknown ::unknown)
 
-(def ^:private attr-holes '#{$s $n $u64})
+(def ^:private attr-holes '#{$s $n $u64 $flags})
 
 (defn hole? [x] (and (seq? x) (symbol? (first x)) (.startsWith ^String (name (first x)) "$")))
 (defn hole-key "An attribute hole's key (its last element)." [h] (last h))
@@ -330,6 +358,7 @@
     (hole? x) (case (first x)
                 $s (list '.S 'a (name (hole-key x)))
                 ($n $u64) (list '.N 'a (name (hole-key x)))
+                $flags '(.Flags a)
                 (throw (ex-info (str "a static form reads the hole " (pr-str x)) {})))
     (and (seq? x) (= 'static (first x))) (go-static (last x))
     (seq? x) (apply list (first x) (map go-static (rest x)))
@@ -530,7 +559,7 @@
       (line "")
       (line "(go/func " (kind-fn-name kd) " " (go-str (str (kind-fn-name kd) " is the node kind " kd "'s evaluation, from its body:\n" (pr-str b) "\n"))
             " ^any [^{:tag (* args)} a]")
-      (line (fmt-go (ev-node cls (expand b) {}) 2) ")"))
+      (line (fmt-go (ev-node cls (binding [*fp-flags* :staged] (expand b)) {}) 2) ")"))
     (.toString sb)))
 
 (def table-file "go/arbace/coreflat/table.ae")
