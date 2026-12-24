@@ -35,6 +35,15 @@ public class FxDiffFound {
     return over(true ? 1 : "s") + over(YES ? "a" : new Object()) + over(no ? 1 : (Object) "x") + over(true ? "a" : null) + over(!YES ? 2 : Integer.valueOf(3)) + v.length();
   }
 
+  /** A branch not taken that breaks out: the statement's label has no break of its. */
+  public static String tDeadBreak() {
+    StringBuilder b = new StringBuilder(); char c = 'x';
+    out: { b.append("in "); if (YES) b.append("on "); else break out; }
+    while (b.length() < 9) if (YES) b.append(c); else break;
+    top: while (b.length() < 14) { b.append('.'); while (b.length() % 3 > 0) if (YES) b.append(c); else break top; }
+    return b.toString();
+  }
+
   /** A floating constant narrows by int, which saturates. */
   public static String tNarrowedConstants() {
     return (int) 1e10 + " " + (byte) 1e10 + " " + (short) -1e10f + " " + (int) (char) 1e10 + " " + (int) Double.NaN + " " + (long) (1.0 / 0) + " " + (long) (-1f / 0);

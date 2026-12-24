@@ -836,6 +836,8 @@ code. No Go panic is used for control flow (as CF, CLASSFORMS-REPL.md §2.2).
   nil and bounds checks belong to the store: when the value calls, receives, asserts a type or
   divides, it is a temporary of its own, made after the place's own calls and before those checks
   (`p.n = f()` runs `f` when `p` is nil). `x op= f()` reads `x` after the call, as gc does.
+  Left: when the value only panics by an index, a nil pointer, a slice's bounds or a comparison of
+  interfaces (`a[9] = b[7]`), the place's own check may come first and its panic be the one seen.
   **Class variable-beside-call**, a known difference from gc that is no fault: a variable read
   beside a call that writes it (`x + f()`, `g(x, f())`, `return x, f()`, `a, b := x, f()`,
   `[]int{x, f()}`) is read where it stands. Go's specification leaves that order open ("Order of
