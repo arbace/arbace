@@ -7155,7 +7155,7 @@ and	x0, x1, #-9223372036854775808	// ok ours: [0x20,0x00,0x41,0x92]
 and	x0, x1, #2147483647	// ok ours: [0x20,0x78,0x40,0x92]
 and	w0, w1, #-2	// either ours: [0x20,0x78,0x1f,0x12]
 and	w0, w1, #-2147483648	// either ours: [0x20,0x00,0x01,0x12]
-and	w0, w1, #-2147483649	// either ours: [0x20,0x78,0x00,0x12]
+and	w0, w1, #-2147483649	// either ours: refused
 and	w0, w1, #-1	// refuse ours: refused
 orr	x0, x1, #1	// ok ours: [0x20,0x00,0x40,0xb2]
 orr	x30, x30, #-9223372036854775808	// ok ours: [0xde,0x03,0x41,0xb2]
@@ -7189,5 +7189,6 @@ tst	x1, #1	// ok ours: [0x3f,0x00,0x40,0xf2]
 tst	x1, #0	// refuse ours: refused
 tst	w1, #1	// ok ours: [0x3f,0x00,0x00,0x72]
 tst	w1, #0	// refuse ours: refused
+tst	w1, #-2147483649	// either ours: refused
 tst	x1, #64	// ok ours: [0x3f,0x00,0x7a,0xf2]
 mov	x0, #6148914691236517205	// ok ours: [0xe0,0xf3,0x00,0xb2]

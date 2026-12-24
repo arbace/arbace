@@ -63,7 +63,7 @@ To check the judge itself, with no llvm-mc, run `bin/repr-asm --arch arm64 encod
 
 The pack's shasum: `sha256sum -c SHA256SUMS` in this directory.
 
-## The table as written (2026-12-24)
+## The table as written (2026-12-24, with the guard)
 
 | family      | rows  | ours: a word | ours: refused | ok   | refuse | either |
 |-------------|-------|--------------|---------------|------|--------|--------|
@@ -78,15 +78,57 @@ The pack's shasum: `sha256sum -c SHA256SUMS` in this directory.
 | ldst-imm    | 239   | 102          | 137           | 99   | 83     | 57     |
 | ldst-pair   | 56    | 37           | 19            | 37   | 18     | 1      |
 | ldst-reg    | 66    | 46           | 20            | 34   | 20     | 12     |
-| logical-imm | 7189  | 6665         | 524           | 6662 | 524    | 3      |
-| move-wide   | 66    | 39           | 27            | 39   | 27     | 0      |
+| logical-imm | 7190  | 6664         | 526           | 6662 | 524    | 4      |
+| move-wide   | 78    | 47           | 31            | 47   | 27     | 4      |
 | radix       | 92    | 60           | 32            | 60   | 31     | 1      |
 | shift-imm   | 64    | 48           | 16            | 48   | 16     | 0      |
 | system      | 21    | 18           | 3             | 18   | 3      | 0      |
-| all         | 9750  | 8472         | 1278          | 8408 | 1175   | 167    |
+| all         | 9763  | 8479         | 1284          | 8416 | 1175   | 172    |
 
-On this side, every `ok` row gets a word and every `refuse` row is refused. Of the 167 `either` rows, Arbace refuses 103 (the
-alias spellings it does not take) and gives a word for 64. a64i's check: 8472 of 8472 words equal.
+On this side, every `ok` row gets a word and every `refuse` row is refused. Of the 172 `either` rows:
+
+- the encoder refuses 103 (the alias spellings it does not take);
+- the guard refuses 6 (values past 32 bits, below);
+- the emitter gives a word for 63.
+
+The table's last column (`emitter`) says which, for every row. a64i's check: 8479 of 8479 words equal.
+
+## The guard: a 32-bit instruction's immediate past 32 bits
+
+emit-imm-guard-1224 puts a guard on the emitter's encoding (arbace.repr.asm.arm64.fit, called by arbace.kernel.native.arm64's
+`encode-word`). An instruction whose first operand is a W register, with an integer immediate outside −2^31 ≤ v < 2^32, is
+refused by name, with the instruction and the value. It is never cut to its low 32 bits. Built as main ruled, not ruled by the
+user.
+
+The encoder reads such a value as LLVM's parser does, by its low 32 bits:
+
+- `mov w0, #4294967296` gives movz w0, #0. The MOVZ and MOVN aliases mask the value, after AArch64_AM::isMOVZMovAlias.
+- `and w0, w1, #-2147483649` gives #0x7fffffff. A logical immediate whose bits above 32 are all ones is taken as a bitwise
+  NOT, as AArch64Operand::isLogicalImm does.
+
+The encoder holds every other field to its range itself and refuses past it: a shift's, a bitfield's, an offset's, a branch's.
+
+The guard brings 13 rows to the table:
+
+- `tst w1, #-2147483649` (either);
+- `mov w0` past 32 bits (4294967296, −2147483649, 0x1ffff0000, −4294967296; either);
+- `mov w0` within 32 bits (5 rows, ok);
+- `mov x0` with the same values (3 rows, ok).
+
+The 6 rows the guard refuses are `and` and `tst w`, #−2147483649, and the four `mov w0`. The emitter's own forms write none of
+them: it builds its constants on X registers with movz and movk.
+
+The guard's control (guard-off, `fit/*guard*` false): the 6 rows are all encoded with the guard off, and `mov w0, #4294967296`
+is then 52800000 (movz w0, #0). With the guard on, it is refused by name.
+
+The cost is measured as for amd64 (test/asm/encode-edges-amd64/README.md):
+
+- The templates' test writes the same images with the guard, apart from its source line labels.
+- The default sample's digests are unchanged.
+- The guard takes 35–44 ms over all 52,815 words of native-sample's arm64 image, about 0.7 µs a call: at most 7 ms for its
+  9,156 distinct forms, against 2.5–4 s of emission.
+
+The new lines have not been through llvm-mc yet.
 
 Main's first run of judge.sh, with llvm-mc 23.1.5 over the 9,708 lines of the first pack, found no word that differs. It found
 these lines that the pack's verdict had wrong, and they are now `either`:
