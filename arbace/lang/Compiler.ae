@@ -1534,6 +1534,18 @@
       (let [c (.getJavaClass e)] (when (Util/isPrimitive c) (return c))))
     nil)
 
+  ;; a fn's or a method's body returned as the primitive class ret (ObjMethod.emitBody): a body of another primitive class is
+  ;; refused but for an int as a long, a float as a double, and a long as an int, a double as a float, which are cast
+  (method ^:static checkReturn ^void [^Class ret ^Expr body]
+    (let [c (when (and (some? ret) (.isPrimitive ret) (not (identical? ret Void/TYPE))) (arbace.lang.Compiler/maybePrimitiveType body))]
+      (when-not (or (nil? c) (identical? c ret)
+                    (and (identical? ret Long/TYPE) (identical? c Integer/TYPE))
+                    (and (identical? ret Double/TYPE) (identical? c Float/TYPE))
+                    (and (identical? ret Integer/TYPE) (identical? c Long/TYPE))
+                    (and (identical? ret Float/TYPE) (identical? c Double/TYPE)))
+        (throw (IllegalArgumentException.
+                 (java-str "Mismatched primitive return, expected: " ret ", had: " (.getJavaClass body)))))))
+
   (defclass ^:public ^:static FISupport
     ;; the functional interfaces made at run time (gen-interface with ^FunctionalInterface), and
     ;; the fn making an object of each from a fn: the Go build gives them no annotation data,
@@ -4069,6 +4081,7 @@
                             (recur (unchecked-inc-int i)))
                         nil)))
                 (set! (.-body method) (.parse (Compiler$BodyExpr$Parser.) C/RETURN body))
+                (arbace.lang.Compiler/checkReturn (.-retClass method) (.-body method))
                 method)))
           (finally (Var/popThreadBindings)))))
 
@@ -6135,6 +6148,7 @@
                       (set! (.-parms method) parms)
                       (set! (.-argLocals method) argLocals)
                       (set! (.-body method) (.parse (Compiler$BodyExpr$Parser.) C/RETURN body))
+                      (arbace.lang.Compiler/checkReturn (.-retClass method) (.-body method))
                       method))))
               (finally (Var/popThreadBindings)))))))
 
@@ -11414,6 +11428,12 @@
         (instance? Integer v) (Integer/valueOf (.intValue (cast Integer v)))
         (instance? Character v) (Character/valueOf (.charValue (cast Character v)))
         (or (instance? IRecord v) (instance? IType v)) v
+        ;; (its metadata rebuilt as any constant's: a sorted map there is no longer sorted)
+        (instance? Symbol v)
+          (let [m (.meta (cast Symbol v))]
+            (if (> (RT/count m) 0)
+                (.withMeta (cast Symbol v) (cast IPersistentMap (Evaluator/constant (arbace.lang.Compiler/elideMeta m))))
+                v))
         (not (or (instance? IPersistentMap v) (instance? IPersistentVector v)
                  (instance? PersistentHashSet v) (instance? ISeq v) (instance? IPersistentList v)))
           v
