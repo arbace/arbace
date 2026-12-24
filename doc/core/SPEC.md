@@ -36300,6 +36300,8 @@ or alone `bin/core-kernel wasm-flat --floor-cut`): wasm-diff-kept.wast emitted w
 by name from ref 0..49's flat route (25 a script: 99 and 106 candidates). At the cure (2026-12-24, by date -u 02:59 to 03:03): the
 control not held by its cut, nf_selftest ok, `--kept` passed in 11 s, ref 0..49 on the flat route held (cut:35/99, cut:42/106) in
 74 s, and managed-wasm over the kept script alone 25 rows the evaluator's, 3 not under `wasm-copy-swap`.
+amd64's line was renewed the same way (2026-12-24) from ref and bulk 0..49's flat routes, each failing first by the cut kind alone:
+ref cut:35/99 and cut:42/106 as on arm64, bulk cut:22/86 and cut:24/88. ref run again is held; bulk's reports are held by the line.
 A kept unit's line (nf_hold) still sums the kind's steps under `core.call-indirect(cut)`: a cut of another call with as many
 steps holds there (a073's P3). No kept line holds a cut today; one that comes should name its call's numbers.
 The fixtures held are those of the list (W/fixture.txt), each by its report: a fixture no unit was made of is "no report", and
