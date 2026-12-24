@@ -3263,6 +3263,10 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   both; `-fcommon`'s pair refused by c2r; then arbace.kernel.cstruct's own judge on each row, which links the lowered unit again:
   test/c/options/gnu89-inline.c, an inline `rand` of no other declaration, is musl's `rand` since C99 and its own body under
   `-fgnu89-inline`, so a raise without `:c.gnu89-inline` fails it).
+- **C90 and C94 read** (c-options-1224): the checker's builtin prelude (arbace.repr.c.parse's `builtin`) held a `//` comment, which
+  `-std=c90`, `-ansi` and `-std=iso9899:199409` read as two `/` tokens, so `__builtin_va_list` was unknown and every program with a
+  header failed to check; it is a block comment now. `4 //**/ 2` is 2 there and 4 from gnu90 and C99 on; digraphs from gnu90 and C94;
+  `inline` an identifier in C90 and C94 alone (test/c/options/std-c90.c, digraphs.c, inline-ident.c).
 - **What each option of main's list does now** (c-options-1224's table): honoured: `-fwrapv` (ci wraps always; gcc folds
   `x + 1 > x` to 1 without it, even at -O0, an undefined overflow), the char signedness spellings, `-fno-builtin`, `-ffreestanding`,
   `-fgnu89-inline`, `-f(no-)common` (c2r: a pair's object of both units refused by name), `-std=`, `-ftrapv` (§13.2); taken,
