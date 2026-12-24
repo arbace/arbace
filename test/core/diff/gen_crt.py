@@ -47,6 +47,9 @@ PRELUDE = r'''/* made by test/core/diff/gen_crt.py */
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifndef RWF_NOAPPEND
+#define RWF_NOAPPEND 0x20
+#endif
 extern char **environ;
 static char B[1 << 21], W[8192], longname[301], *self;
 static int f[8], seedno, stepno;
@@ -119,6 +122,16 @@ static void rv(const char *w, int fd, int a, int b, int c, int n) {
 static void wv(const char *w, int fd, int a, int b, int c, int n) {
   struct iovec v[3] = {{W, a}, {W + 100, b}, {W + 200, c}};
   if (!blocks(fd, POLLOUT)) rep(w, writev(fd, v, n));
+}
+static void prv(const char *w, int fd, int a, int b, int n, off_t o, int fl) {
+  struct iovec v[2] = {{B, a}, {B + 5000, b}};
+  if (o == -1 && blocks(fd, POLLIN)) return;
+  memset(B, '.', 10000);
+  if (rep(w, preadv2(fd, v, n, o, fl)) > 0) out("  %08x", sum(B, 10000));
+}
+static void pwv(const char *w, int fd, int a, int b, int n, off_t o, int fl) {
+  struct iovec v[2] = {{W, a}, {W + 100, b}};
+  if (o != -1 || !blocks(fd, POLLOUT)) rep(w, pwritev2(fd, v, n, o, fl));
 }
 static void shows(const char *w, long r) {
   if (rep(w, r) == -1) return;
@@ -269,6 +282,19 @@ static void eintr(int fl) {
   sigaction(SIGALRM, &a, &o), sigprocmask(SIG_UNBLOCK, &u, &old), feed = p[1], setitimer(ITIMER_REAL, &t, 0);
   rep("read of a pipe", read(p[0], B, 9)), told(), feed = -1, setitimer(ITIMER_REAL, &z, 0);
   sigprocmask(SIG_SETMASK, &old, 0), sigaction(SIGALRM, &o, 0), close(p[0]), close(p[1]);
+}
+/* close_range by its number (musl has no function of it), never of 0 to 2 */
+static int closes(unsigned a, unsigned b) { return a < 3 ? -1 : syscall(SYS_close_range, a, b, 0); }
+/* a wait under a mask of its own: what is ready first, then the signals it lets come */
+static void waits(const char *w, int fd, int ev, unsigned long b, int kind) {
+  sigset_t s = set(b);
+  struct timespec t = {0, 0};
+  struct pollfd p = {fd, ev, 77};
+  fd_set r;
+  if (kind && (fd < 0 || fd >= FD_SETSIZE)) return;
+  FD_ZERO(&r);
+  if (kind) FD_SET(fd, &r);
+  rep(w, kind ? pselect(fd + 1, &r, 0, 0, &t, &s) : ppoll(&p, 1, &t, &s)), out("  %d", kind ? !!FD_ISSET(fd, &r) : p.revents), told(), pending();
 }
 /* children: this program again, "c", what to do, a number */
 static void status(int s) {
@@ -469,6 +495,8 @@ class Gen:
         n = self.of("(size_t)-1", "1UL << 63", "1 << 20") if self.p(0.1) else self.size()
         if self.p(0.3):
             return self.call("prd", [self.fd(), n, self.off()])
+        if self.p(0.12):
+            return self.call("prv", [self.fd(), self.size(), str(self.r.randrange(300)), self.of("0", "1", "2", "2"), self.off(), self.of("0", "0", "0", "RWF_NOWAIT", "RWF_HIPRI", "1 << 20")])
         if self.p(0.2):
             return self.call("rv", [self.fd(), self.size() if self.p(0.9) else "-1", str(self.r.randrange(50)), str(self.r.randrange(300)), self.of("0", "1", "2", "3", "3", "-1", "2000")])
         return self.call("rd", [self.fd(), n])
@@ -477,6 +505,8 @@ class Gen:
         n = self.of("(size_t)-1", "1UL << 63") if self.p(0.06) else self.size()
         if self.p(0.3):
             return "T(pwrite(%s, W, %s, %s));" % (self.fd(), n, self.off())
+        if self.p(0.12):
+            return self.call("pwv", [self.fd(), str(self.r.randrange(90)), str(self.r.randrange(90)), self.of("0", "1", "2", "2"), self.off(), self.of("0", "0", "RWF_NOAPPEND", "RWF_APPEND", "RWF_DSYNC", "RWF_NOAPPEND | RWF_APPEND", "1 << 20")])
         if self.p(0.2):
             return self.call("wv", [self.fd(), str(self.r.randrange(90)) if self.p(0.9) else "-1", str(self.r.randrange(90)), str(self.r.randrange(90)), self.of("0", "1", "2", "3", "3", "-1", "2000")])
         if self.p(0.05):
@@ -585,6 +615,9 @@ class Gen:
             s = "SIGUSR1"
         return self.of("suspend(%s, %d);" % (s, self.r.randrange(1, 4)), "timedwait(%s, %d);" % (self.set_(), self.r.randrange(0, 3)), "eintr(%s);" % self.of("0", "SA_RESTART"), "pending();")
 
+    def s_waits(self):
+        return self.call("waits", [self.fd(), self.of("POLLIN", "POLLOUT", "0"), self.set_(), self.of("0", "1")])
+
     def s_altstack(self):
         return self.call("altstack", [self.of("sizeof alt", "sizeof alt", "16384", "100", "0"), self.of("0", "0", "SS_DISABLE", "SS_ONSTACK", "4")])
 
@@ -611,12 +644,12 @@ class Gen:
 
     def s_absent(self):
         k, a = self.slot(), self.fd()
-        c = self.r.randrange(7)
+        c = self.r.randrange(6)
         if c in (0, 1, 2):
             self.open.add(k)
         return ["T(f[%d] = epoll_create1(0));" % k, "T(f[%d] = eventfd(3, EFD_NONBLOCK));" % k, "{ int p[2] = {-1, -1}; T(socketpair(AF_UNIX, SOCK_STREAM, 0, p)); f[%d] = p[0]; if (p[1] >= 0) T(write(p[1], \"xy\", 2)); }" % k,
                 "T(fallocate(%s, %s, %s, %s));" % (a, self.of("0", "FALLOC_FL_KEEP_SIZE", "999"), self.of("0", "100", "-1"), self.of("10", "5000", "0", "-1")), "{ off_t o = 0; T(copy_file_range(%s, &o, %s, 0, 10, 0)); }" % (a, self.fd()),
-                "{ struct iovec v = {B, 10}; bytes(B, T(preadv(%s, &v, 1, 0))); }" % a, "T(close_range(70, 80, 0));"][c]
+                "T(closes(70, 80));"][c]
 
     MIXES = {
         "files": "open*5 close*2 read*6 write*7 lseek*4 trunc*3 stat*2 fcntl*2 dup lock",
@@ -624,7 +657,7 @@ class Gen:
         "fds": "open*4 close*3 dup*7 fcntl*7 lseek read*2 write*2 lock*2 pipe stat ioctl",
         "pipes": "pipe*4 read*6 write*6 poll*6 close*3 fcntl*3 dup*2 ioctl*2 stat lseek",
         "maps": "open*3 write*3 map*6 mem*11 remap*3 trunc*2 read*2 close",
-        "signals": "sigact*6 raise*7 mask*5 sigwait*3 altstack*2 timer*2 pipe read",
+        "signals": "sigact*6 raise*7 mask*5 sigwait*3 waits*3 altstack*2 timer*2 pipe read",
         "procs": "spawn*6 open*3 pipe*2 write*2 read*2 fcntl dup sigact mask wait close",
         "threads": "thread*5 sigact*2 mask pipe write read open spawn",
         "absent": "absent*4 open*2 write read poll*2 pipe close",

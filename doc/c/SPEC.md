@@ -2903,6 +2903,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `renameat2` has `RENAME_NOREPLACE` and `RENAME_EXCHANGE` (rename-flags-run), `RENAME_WHITEOUT` `EOPNOTSUPP`, by name. `O_TMPFILE` is the host's; a link made from such a file is `EOPNOTSUPP`, by name.
   `sigsuspend`, `ppoll` and `pselect6` give the caller's mask back at the first handler's return, as Linux's saved mask is the frame's, so of three signals queued one is handled; they tell a ready descriptor
   before a signal, and an interrupted `select` leaves its sets (wait-masks-run). `linkat`, `renameat2`, `flock` and `ftruncate` give the first of two errors that Linux gives.
+  Not in crt, each `ENOSYS`, whatever its arguments: `epoll`, `eventfd`, `socketpair`, `fallocate`, `copy_file_range` and `close_range` (the generator's family `absent`): named limits.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.

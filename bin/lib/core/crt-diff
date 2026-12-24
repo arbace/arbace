@@ -8,7 +8,8 @@
 # Usage: bin/core-kernel crt-diff [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N]
 #        bin/core-kernel crt-diff --again [--roads R,...]    the last run's programs, gcc's lines and units over the roads once more (crt changed, no program)
 #        bin/core-kernel crt-diff --controls    the judge's own mutants: an answer changed, a road that stops, a road that refuses all
-#        the seeds LO..HI (default 1-45), N to a C file (default 15), over the roads (default ci), J programs at a time (default 2)
+#        the seeds LO..HI (default 1-45), N to a C file (default 15), over the roads (default ci), J programs at a time (default 2);
+#        native and aot, whose builds take minutes a file, judge the first --dear M files alone (default 1)
 # A program is gcc's as root on this host, so: the text is held to gen_crt.py's rules before it is compiled (paths, calls); it runs in a directory
 # of its own made for it, which it asks for (.crt-diff), with no descriptor of the harness's but 0 to 2, limits and a timeout.
 # gcc's program runs twice, in two directories: where the two differ the program is the generator's fault, dropped and counted, more than one in
@@ -26,7 +27,7 @@ ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
 gen=$root/test/core/diff/gen_crt.py known=$root/test/core/diff/crt-known.tsv cw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/crt-diff}
 flat_exe=$root/.tmp/core-flat/flatrun cirun=${CIRUN:-$root/.tmp/ci/cirun}
-roads=ci fams=all seeds=1-45 bundle=15 jobs=2 threads=2 again=
+roads=ci fams=all seeds=1-45 bundle=15 jobs=2 threads=2 again= dear=1
 while [ $# -gt 0 ]; do
   case $1 in
     --roads) roads=$2; shift 2 ;;
@@ -34,9 +35,10 @@ while [ $# -gt 0 ]; do
     --seeds) seeds=$2; shift 2 ;;
     --bundle) bundle=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
+    --dear) dear=$2; shift 2 ;;
     --again) again=1; shift ;;
     --controls) fams=controls; shift ;;
-    *) echo "core-kernel crt-diff: [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] | --again [--roads R,...] | --controls" >&2; exit 2 ;;
+    *) echo "core-kernel crt-diff: [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] [--dear M] | --again [--roads R,...] | --controls" >&2; exit 2 ;;
   esac
 done
 if [ "$fams" = controls ]; then
@@ -49,6 +51,7 @@ if [ "$fams" = controls ]; then
   done
   exit $bad
 fi
+[[ $dear =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel crt-diff: --dear M is a number" >&2; exit 2; }
 [[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ && $jobs =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel crt-diff: --seeds LO-HI, --bundle N and --jobs N are numbers" >&2; exit 2; }
 case $cw in *..*) cw= ;; "$root"/.tmp/?*) ;; *) cw= ;; esac
 [ -n "$cw" ] || { echo "core-kernel crt-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
@@ -113,13 +116,14 @@ if [ $((drops * 10)) -gt $((drops + kept)) ]; then echo "   FAIL crt-diff: $drop
 ! want_road eval && ! want_road native || "$root/bin/lib/core/flat-build" --ensure > "$cw/log/flat-build" 2>&1 || { cat "$cw/log/flat-build" >&2; exit 1; }
 [ -n "$again" ] || arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$cw" "$cw/list.tsv" "$threads" > "$cw/log/units" 2>&1 < /dev/null
 [ -f "$cw/units.tsv" ] || { echo "   FAIL crt-diff: no units: $(tail -1 "$cw/log/units")"; exit 1; }
+head -n "$dear" "$cw/list.tsv" > "$cw/dear.tsv"
 if want_road native; then
-  awk -F'\t' '$2 == "ok" { print $1 }' "$cw/units.tsv" > "$cw/ok"; rm -f "$cw"/nodes/*.img
+  awk -F'\t' 'FNR == NR { d[$1]; next } $2 == "ok" && $1 in d { print $1 }' "$cw/dear.tsv" "$cw/units.tsv" > "$cw/ok"; rm -f "$cw"/nodes/*.img
   arbace_tool -p "$root/test" -m arbace.kernel.native emit-list "$cw/nodes" "$cw/ok" --isa amd64 --regs off > "$cw/log/native" 2>&1 < /dev/null
 fi
 if want_road aot; then
   g=$cw/aot; rm -rf "${g:?}"; mkdir -p "$g/mod/progs" "$g/s"
-  CGO_GOI=0 arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$g/s" "$cw/list.tsv" "$threads" > "$cw/log/aot" 2>&1 < /dev/null
+  CGO_GOI=0 arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$g/s" "$cw/dear.tsv" "$threads" > "$cw/log/aot" 2>&1 < /dev/null
   for p in ci crt emu x86i cix86; do ln -s "$root/.tmp/ci/go/$p" "$g/mod/$p"; done
   printf 'module arbace\n\ngo 1.27\n' > "$g/mod/go.mod"
   while IFS=$'\t' read -r id n st rest; do
@@ -144,6 +148,7 @@ judge() {
 : > "$cw/rows.tsv"; none=
 for r in ${roads//,/ }; do
   rm -rf "${cw:?}/out/$r"; mkdir -p "$cw/out/$r"
+  case $r in native|aot) awk -F'\t' 'FNR == NR { d[$1]; next } { split($0, a, " ") } a[1] in d' "$cw/dear.tsv" "$cw/judged" ;; *) cat "$cw/judged" ;; esac > "$cw/log/judged.$r"
   while read -r id s f; do
     st=$(awk -F'\t' -v i="$id" '$1 == i { print $2 " " $3 }' "$cw/units.tsv")
     [ "${CRTDIFF_FAULT:-}" != refuse ] || st="refused planted"
@@ -152,15 +157,15 @@ for r in ${roads//,/ }; do
     elif [ "$r" = native ] && [ ! -s "$cw/nodes/$id.img" ]; then printf '%s\t%s\t%s\tdiffers\tfault: no image\n' "$r" "$s" "$f" >> "$cw/rows.tsv"
     elif [ "$r" = aot ] && [ ! -x "${c%% *}" ]; then printf '%s\t%s\t%s\tdiffers\tfault: no build\n' "$r" "$s" "$f" >> "$cw/rows.tsv"
     else echo "$cw/out/$r/$id.$s $c $s"; fi
-  done < "$cw/judged" > "$cw/log/runs.$r"
+  done < "$cw/log/judged.$r" > "$cw/log/runs.$r"
   xargs -r -P "$jobs" -L1 bash -c 'go "$@"' _ < "$cw/log/runs.$r"
   # (--controls: one answer changed; one program stopped half way)
   case ${CRTDIFF_FAULT:-} in
     answer) read -r o _ < "$cw/log/runs.$r"; sed -i '2s/$/0/' "$o" ;;
     stop) read -r o _ < "$cw/log/runs.$r"; sed -i '5,$d' "$o"; echo "status 124" >> "$o" ;;
   esac
-  while read -r id s f; do [ ! -f "$cw/out/$r/$id.$s" ] || judge "$r" "$id" "$s" "$f"; done < "$cw/judged" >> "$cw/rows.tsv"
-  while read -r id s f; do awk -F'\t' -v r="$r" -v s="$s" -v f="$f" '$1 == r && $2 == s && $3 == f { x = 1 } END { exit !x }' "$cw/rows.tsv" || printf '%s\t%s\t%s\tdiffers\tfault: no row\n' "$r" "$s" "$f" >> "$cw/rows.tsv"; done < "$cw/judged"
+  while read -r id s f; do [ ! -f "$cw/out/$r/$id.$s" ] || judge "$r" "$id" "$s" "$f"; done < "$cw/log/judged.$r" >> "$cw/rows.tsv"
+  while read -r id s f; do awk -F'\t' -v r="$r" -v s="$s" -v f="$f" '$1 == r && $2 == s && $3 == f { x = 1 } END { exit !x }' "$cw/rows.tsv" || printf '%s\t%s\t%s\tdiffers\tfault: no row\n' "$r" "$s" "$f" >> "$cw/rows.tsv"; done < "$cw/log/judged.$r"
   [ "$(awk -F'\t' -v r="$r" '$1 == r && $4 != "refused" { n++ } END { print n + 0 }' "$cw/rows.tsv")" -gt 0 ] || none="$none $r"
 done
 awk -F'\t' '$4 == "differs" { print "   DIFFERS " $1 " " $2 " " $3 ": " $5 }' "$cw/rows.tsv"
