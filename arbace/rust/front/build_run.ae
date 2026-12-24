@@ -5621,6 +5621,8 @@
                                               ;; RF13: a call through a function pointer (the operand a local): no instance to resolve,
                                               ;; codegen calls the operand's value
                                               (not= 'const (first f)) nil
+                                              ;; (rust-ctor-cast-1224: or a constant that is one, `const K: fn(i32) -> E = E::A; K(3)`)
+                                              (let [tc (:tc (meta (nth f 2 nil)))] (and (vector? tc) (= :fnptr (first tc)))) nil
                                               (and c (not (mono/error? c))) (do (fact! :callees true) (list 'callee c))
                                               :else (do (fact! :callees false #(str txt ": " (pr-str c)))
                                                         (when (System/getenv "RF_CALLEE_TRACE") (swap! lines conj (str "debug no-callee " txt " " (pr-str c))))
@@ -5679,6 +5681,7 @@
                                           (or (iface-const-value d) (eval-local-const d #{})
                                               (when *data-alloc*
                                                 (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))))))))
+                    fn-ptrs (atom {})
                     nf {:fsym fsym :statics statics :native-call native-call :header header :assert-loc assert-loc
                         ;; K2 (G2): with no record, a program static static-bytes deferred (an address, a function pointer, a
                         ;; struct) evaluated as CTFE evaluates it: its built body by eval-promoted, a static's address its
@@ -5776,7 +5779,8 @@
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))
-                        :fn-ptr-symbol (fn [ft] (mono/fn-ptr-symbol n ft))
+                        ;; (rust-ctor-cast-1224: each pointer a constant's evaluation gave a body, `pointed` below)
+                        :fn-ptr-symbol (fn [ft] (let [sy (mono/fn-ptr-symbol n ft)] (when sy (swap! fn-ptrs assoc sy ft)) sy))
                         :unit-variant unit-variant}
                     local? (fn [b] (str/starts-with? (str (:def-id b)) "DefId(0:"))
                     ;; queue 600 H5: the collector's instances with a type or const argument (program-primitive-clones)
@@ -5784,6 +5788,7 @@
                     ext-syms (set (map :symbol (:ext-items facts)))
                     rec-by-name (into {} (for [r rec-bodies] [(:name r) r]))
                     body-form (fn [nm]
+                                (when-not nm (throw (ex-info "an item of the program without a body's name" {})))
                                 (let [[b err] (get ours nm) rec (or (get rec-by-name nm) {:name nm})]
                                   (if b
                                     (try (let [r (runtime-body b rec nf abort?)
@@ -5915,6 +5920,17 @@
                                       (fact! :ctor-shims true)
                                       (list 'mir/body (assoc b :symbol symbol :name def :phase "arbace-native-ctor" :instance (str "Shim(Ctor(" def "))"))))))
                     native-taken (if native-done (set (map first native-done)) #{})
+                    ;; rust-ctor-cast-1224: and those the program's own bodies make pointers (mono's :ctors), each symbol once
+                    ctor-form (fn [sy d args]
+                                (when-not sy (throw (ex-info (str "no symbol for the constructor " d) {})))
+                                (let [b (:body (mono/ctor-shim-instance n d args))]
+                                  (swap! lines conj (str "native " (:def b) " (a constructor's shim, built natively)"))
+                                  (fact! :ctor-shims true)
+                                  (list 'mir/body (assoc b :symbol sy :name (:def b) :phase "arbace-native-ctor" :instance (str "Shim(Ctor(" (:def b) "))")))))
+                    ctor-forms (let [have (into native-taken (concat (map #(:symbol (second %)) ctor-forms) (when-not record-less? (map :symbol rec-bodies))))]
+                                 (into (vec ctor-forms)
+                                       (for [[sy [d args]] (into {} (for [[d args] (:ctors facts)] [(mono/fn-ptr-symbol n [:fndef d args]) [d args]])) :when (not (have sy))]
+                                         (ctor-form sy d args))))
                     _ (doseq [[h _] core-items :when (native-taken (:symbol h))] (swap! lines conj (str "native " (:name h))) (fact! :core-bodies true))
                     ;; the module from the collector's items: our bodies, then core's bodies (the record's: RF12), the statics,
                     ;; the lang items' symbols, the layouts; the record's entry wrapper for a std program
@@ -5951,6 +5967,18 @@
                               (when (not= e (second f)) (swap! lines conj (str "entry: mono's " (pr-str e) " differs from the record's " (pr-str (second f)))))
                               (list 'mir/entry e))
                           (do (fact! :entry false #(str (pr-str e) " (the record's " (pr-str f) ")")) f)))))
+                    ;; rust-ctor-cast-1224: in a run without a record, what the constants' values point to and nothing above has a body
+                    ;; of: a constructor's shim (one of a generic item's constant, known at its instance alone); any other
+                    ;; function stops the run by its name: codegen's stub of it would abort in the program instead
+                    new-forms (if-not (and record-less? (seq @fn-ptrs)) new-forms
+                                (let [have (set (keep #(when (= 'mir/body (first %)) (:symbol (second %))) new-forms))
+                                      named (into #{} (filter #(and (string? %) (contains? @fn-ptrs %) (not (have %)))) (tree-seq coll? seq new-forms))
+                                      more (vec (for [sy (sort named) :let [[_ d args] (get @fn-ptrs sy)]
+                                                      :when (not (and (number? d) (:foreign (:node (c/def-of d)))))]
+                                                  (if (mono/ctor-def? d) (ctor-form sy d (vec args))
+                                                      (throw (ex-info (str "no body for " (binding [c/*in-value* true] (c/print-def-path d args)) ", which a constant points to") {})))))
+                                      [bodies-first others] (split-with #(= 'mir/body (first %)) new-forms)]
+                                  (doall (concat bodies-first more others))))
                     _ (mem-mark (str n " module's forms"))
                     our-forms (into (mono/ty-forms (keep first (vals ours))) (mapcat passes/run-ty-forms (keep first (vals ours))))
                     core-forms (mono/ty-forms (concat (for [f new-forms :when (= 'mir/body (first f)) :let [b (second f)] :when (not= "arbace-built+cleanup" (:phase b))] (dissoc b :alloc-data))

@@ -3362,7 +3362,8 @@
 
 (defn- call-fndef [t]
   (when (and (seq? t) (= 'call (first t)))
-    (let [f (second t)] (when (and (seq? f) (= 'const (first f))) (let [ty (nth f 2 nil)] (:tc (meta ty)))))))
+    ;; (rust-ctor-cast-1224: a constant that is a function pointer, `const K: fn(i32) -> E = E::A; K(3)`, names no function item)
+    (let [f (second t) tc (when (and (seq? f) (= 'const (first f))) (:tc (meta (nth f 2 nil))))] (when (and (vector? tc) (= :fndef (first tc))) tc))))
 
 ;; queue 600e (C2, shims): a call's function item type in body B as rustc's collector takes it, `func.ty(body)`: a constant's, or a
 ;; local's (through derefs) of a function item's type, a FnPtrShim's `move _1` or `move (*_1)` (build_call_shim's CallKind::Indirect)
@@ -4007,10 +4008,40 @@
                                        ;; allocation by its link symbol, never a root without a body, `:order`'s nil name)
                                        :when (not (:foreign (:node (c/def-of (second ft)))))]
                                    (second ft)))
+          closure-ptr-keys (fn [b]
+                             (for [cty (when b (closure-fnptr-casts b))
+                                   :let [sig (nth cty 2 nil)
+                                         in (if (and (vector? sig) (= :fnsig (first sig))) (second sig) (:inputs sig))
+                                         r (when (vector? in)
+                                             (try (resolve-instance "core::ops::function::FnMut::call_mut" [cty [:tuple (erase-regions in)]])
+                                                  (catch Throwable _ nil)))
+                                         k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
+                                   :when k]
+                               k))
+          ;; rust-ctor-cast-1224: and, in a run without a record, those the constants' bodies make pointers, closures and a generic
+          ;; one's instances too (`const K: fn(i32) -> i32 = dbl;`): none had a body, and the call ended in the stub that aborts
+          const-roots (when (and *fn-item-calls?* (not= "rf-const-pointers" tc/*fault*))
+                        (distinct (for [b (vals ours) :when (and (map? b) (#{:static :const} (:const-kind b)))
+                                        k (concat (closure-ptr-keys b)
+                                                  (for [blk (:blocks b) st (:stmts blk)
+                                                        :when (and (seq? st) (= 'assign (first st)))
+                                                        :let [rv (nth st 2 nil)]
+                                                        :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                                        :let [[txt ft] (reified-item b rv)]
+                                                        :when (and (vector? ft) (= :fndef (first ft)) (not (ctor-def? (second ft)))
+                                                                   (not-any? #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq (nth ft 2))))
+                                                        :let [[_ fd fargs] ft
+                                                              r (if (trait-method? fd) (try (resolve-instance fd (erase-regions fargs)) (catch Throwable _ nil)) [fd fargs])
+                                                              k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
+                                                        :when (and k (not (:foreign (:node (c/def-of (if (vector? k) (first k) k))))))]
+                                                    k))]
+                                    k)))
           ;; the collector: from the roots through the calls of our bodies (core's bodies' own uses are the pack's)
-          items (loop [todo (vec (concat roots std-roots static-roots)) seen #{} acc []]
+          items (loop [todo (vec (concat roots std-roots static-roots const-roots)) seen #{} acc []]
                   (if-let [d (first todo)]
-                    (if (contains? seen d)
+                    ;; (rust-ctor-cast-1224: a tuple constructor made a pointer, `let f: fn(i32) -> Tp = Tp;`, has no body of the
+                    ;; program's: `:ctors` below, its shim the build's; the planted fault rf-ctor-item)
+                    (if (or (contains? seen d) (and (not= "rf-ctor-item" tc/*fault*) (ctor-def? (if (vector? d) (first d) d))))
                       (recur (subvec todo 1) seen acc)
                       (let [b (mono-reachable (item-body d))
                             ;; K2 (G9): a call's function item by `func.ty(body)`, as MirUsedCollector's visit_terminator takes
@@ -4053,16 +4084,7 @@
                                                    k))
                                                ;; (rust-diff-1223: the closures it reifies to function pointers: the ClosureOnceShim the
                                                ;; pointer names calls the closure, whose own body no call of the program's reaches)
-                                               (when *fn-item-calls?*
-                                                 (for [cty (when b (closure-fnptr-casts b))
-                                                       :let [sig (nth cty 2 nil)
-                                                             in (if (and (vector? sig) (= :fnsig (first sig))) (second sig) (:inputs sig))
-                                                             r (when (vector? in)
-                                                                 (try (resolve-instance "core::ops::function::FnMut::call_mut" [cty [:tuple (erase-regions in)]])
-                                                                      (catch Throwable _ nil)))
-                                                             k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
-                                                       :when k]
-                                                   k))
+                                               (when *fn-item-calls?* (closure-ptr-keys b))
                                                ;; RF13: the local functions it reifies to function pointers
                                                (for [blk (:blocks b) st (:stmts blk)
                                                      :when (and (seq? st) (= 'assign (first st)))
@@ -4119,6 +4141,18 @@
                                                              next-local))
                                (conj seen d) (conj acc d))))
                     acc))
+          ;; rust-ctor-cast-1224: the tuple constructors, the program's and the libraries', that the bodies of the items, the
+          ;; statics and the constants make pointers, [DEF ARGS] each: a shim of rustc's (build_ctor), instantiated where it is used
+          ;; (a constant's of a generic item, whose arguments are the instance's, is not told)
+          ctors (distinct (for [b (concat (keep #(mono-reachable (item-body %)) items) (filter #(and (map? %) (#{:static :const} (:const-kind %))) (vals ours)))
+                                blk (:blocks b) st (:stmts blk)
+                                :when (and (seq? st) (= 'assign (first st)))
+                                :let [rv (nth st 2 nil)]
+                                :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                :let [[txt ft] (reified-item b rv)]
+                                :when (and (vector? ft) (= :fndef (first ft)) (ctor-def? (second ft))
+                                           (not-any? #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq (nth ft 2))))]
+                            [(second ft) (vec (erase-regions (nth ft 2)))]))
           ;; (G9: a callee through a local too, call-fndef-in's, as the local items' walk above)
           ext-items (distinct (for [d items :let [b (item-body d)] :when b t (map :term (:blocks b)) :let [ft (call-fndef-in b t)] :when ft
                                     :let [[cd args] (let [[_ cd args] ft]
@@ -4251,7 +4285,7 @@
           _ (when (System/getenv "BUILD_TRACE")
               (doseq [d items :when (nil? (by-def d))]
                 (binding [*out* *err*] (println "mono: an item without a body's name" (pr-str d) (pr-str (some-> (c/def-of (if (vector? d) (first d) d)) (select-keys [:kind :data])))))))]
-      {:crate *local* :items (into {} (for [d items] [(by-def d) (item-fact d)])) :order (mapv by-def items)
+      {:crate *local* :items (into {} (for [d items] [(by-def d) (item-fact d)])) :order (mapv by-def items) :ctors (vec ctors)
        ;; RF15: the generic instances' bodies to instantiate: {name [base-name args]}
        :instances (into {} (for [k items :when (and (vector? k) (item-body k))] [(by-def k) [(get by-def* (first k)) (second k)]]))
        :ext-items (vec (for [x ext-items] (assoc x :symbol (try-fact #(instance-symbol x)))))

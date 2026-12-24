@@ -9715,6 +9715,27 @@ Left:
   name, without the code: the interface may lack it, as it lacks alloc's `io::Error::new`, a right program that is refused so too (t51).
 - A blanket impl's clause that fails is told by the impl's bound, not by the clause.
 
+### As built: a tuple constructor as a function pointer (rust-ctor-cast-1224)
+
+`let f: fn(i32) -> Tp = Tp;` ended a run without a record in a NullPointerException, and so did `Tp as usize`, once rust-silent-5-1224 let a
+function item be cast (found by its reader). The collector took the constructor as an item of the program with a body; it has none. rustc makes its body
+as a shim (build_ctor), instantiated where it is used. Ours had that shim for a constructor that core calls (`map(Tp)`) alone.
+
+- mono's collector leaves a constructor out of its items and tells those that the bodies of the items, the statics and the constants make
+  pointers (`:ctors`), the program's and the libraries' (`Some`); build-run adds the shim of each, once a symbol. Fault rf-ctor-item (t54).
+- `K(3)` of a `const K: fn(i32) -> E` is a call through a pointer: the constant was taken for a function item and had no callee, whatever it
+  pointed to.
+- A function that only a constant points to (`const K: fn(i32) -> i32 = dbl;`) had no body in a run without a record. The run said "ready", and
+  the call ended in codegen's stub, which aborts. The collector follows the constants' pointers now, as the statics': functions, a generic
+  one's instance, a trait's method, a closure. Fault rf-const-pointers (t55).
+- What a constant's value points to is known for certain once it is evaluated, a generic item's constant at its instance too. So the run keeps
+  each pointer the evaluation gave: a constructor still without a shim gets it, any other function without a body stops the run by its
+  name ("no body for dbl, which a constant points to"). An item without a body's name stops by name too, no longer in an exception of the reader's.
+
+The judge: t53, fifteen checks, each its own status; rustc 1.99.1's program ends in 0, at -O0 and at -O3.
+
+Left: a run with rustc's record adds the constructors' shims, but neither follows the constants' pointers nor stops for one without a body.
+
 ### As built: the numbers of definitions (rust-numbering-1224)
 
 A definition's path has a number wherever the name alone does not tell it: `{impl#3}`, `{closure#1}`, `{constant#0}`, a second `struct S` of one function,
