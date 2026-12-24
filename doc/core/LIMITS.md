@@ -121,6 +121,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | the checker's: `void (*p)(int, char) = &f<int>;` of a function template with a parameter pack that the target extends | refused; g++ takes it, and the code generator does | §51 | none | built |
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
 | bit-fields in an `ms_struct` class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
+| a member template of a class template, a variable, defined outside the class (`template <class U> template <class T> int S<U>::d = 1;`) | the link fails, the symbol undefined | §51 | none | cpp-loud-1224 |
+| a template's static member that a default argument alone names, `int d(int x = S<int>::v)` | initialized where the first call stands, g++ before the function; the order is not specified | §51 | none | cpp-loud-1224 |
+| `decltype(auto) r((x));`, a declaration as a `switch`'s condition | refused by name | §51 | none | cpp-loud-1224 |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.

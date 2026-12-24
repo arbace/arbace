@@ -4708,10 +4708,12 @@
   (let [qt (get-in n [:type :qualType])
         ;; (queue 367, the code generator: a qualifier naming a template-id, as declare-fn!'s, cpp-s13: limits.cc's out-of-line
         ;; definitions `constexpr bool numeric_limits<bool>::is_specialized;` of an explicit specialization's static members)
-        q (or (qualifier-before n) (when-not (checking?) (qualifier-tid-before n))
+        ;; (:_of-tmpl: a variable template's specialization, declared in its own scope by whatever name: cpp-loud-1224)
+        q (when-not (:_of-tmpl n)
+            (or (qualifier-before n) (when-not (checking?) (qualifier-tid-before n))
               ;; (queue 411: a definition a macro writes, its qualifier from the parser's tokens after expansion: limits.cc's
               ;; INT_N(__GLIBCXX_TYPE_INT_N_0), numeric_limits<__int128>'s static members)
-              (expanded-qualifier n))
+              (expanded-qualifier n)))
         ;; (CP311 (a): a deduced class type, deduced from the initializer analyzed as global-init would)
         ct (when (empty? q) (ctad-template scope (or (:_ctad n) qt)))
         cv (when ct (binding [*cutoff* Long/MAX_VALUE]
@@ -7833,7 +7835,9 @@
 (defn- comma-left
   "The left operand of a comma in a constant expression: a class temporary made there as itself (the code generator holds its address)."
   [l]
-  (if (and (= :addr (:op l)) (= :temp (:op (:e l)))) (:e (:init (:e l))) l))
+  (if (and (= :addr (:op l)) (= :temp (:op (:e l))))
+    (if (or (checking?) (trivial-dtor? (class-id (:ty (:e l))))) (:e (:init (:e l))) (:e l))
+    l))
 
 (defn- not-constant [& msg] (when (System/getenv "CPP_NC_STACK") (.printStackTrace (Exception. ^String (apply str msg)))) (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true})))
 
@@ -9059,7 +9063,7 @@
   "An operand whose value is discarded; the code generator's prvalue of a class with a destructor an object, a temporary destroyed at the
   full-expression's end ([class.temporary]/4): `T(&n);` had run no destructor (cpp-loud-1224)."
   [e env]
-  (if (and (not (checking?)) *ce-manifest* (= :pr (:cat e)) (class-id (:ty e)) (not (trivial-dtor? (class-id (:ty e)))))
+  (if (and (not (checking?)) (or (= :pr (:cat e)) (= :temp (:op e))) (class-id (:ty e)) (not (trivial-dtor? (class-id (:ty e)))))
     (ce-lv e env)
     (ce-eval e env)))
 
@@ -9879,7 +9883,10 @@
                                             (try (ce-init pt i env)
                                                  (catch arbace.lang.ExceptionInfo x (when (:cx/sure (ex-data x)) (throw x)))))
                                           ::empty)
-                                        (ce-store pt (ce-init pt i env))))]
+                                        (let [x (ce-init pt i env)]
+                                          ;; (cpp-loud-1224: a reference parameter's temporary, destroyed at the call's full-expression's end)
+                                          (when (and (not (checking?)) (= :bind-temp (:i i)) (ce-loc? x)) (ce-temp! (::cell x)))
+                                          (ce-store pt x))))]
                            (ce-adopt! c [] @c)
                            c)]))
                 inits (:params f)))]
@@ -22391,13 +22398,24 @@
     {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}
     e))
 
-(defn- ref-field-type
-  "cpp-loud-1224 (the code generator): the reference type of the member that the expression `x` of the node `e` names, `decltype(auto) r = s.m;` of
-  an `int &m`, or nil."
+(defn implicit-inst?
+  "cpp-loud-1224: whether the variable `v` is an implicit instantiation: of a variable template, or a member of a class that is one or is nested
+  in one ([temp.inst]/3-4), nothing of it explicitly instantiated or specialized."
+  [v]
+  (and (not (:explicit-inst v)) (not (:explicit-spec v))
+       (or (some? (:tinst v))
+           (loop [c (some-> (or (:of-cls v) (:cls (:def-scope v))) abi/cls)]
+             (cond (or (nil? c) (:espec c) (:explicit-inst-pos c)) false
+                   (:targs c) true
+                   :else (recur (some-> (:cls (:outer c)) abi/cls)))))))
+
+(defn- member-decl-type
+  "cpp-loud-1224 (the code generator): the declared type of the member that the expression `x` of the node `e` names, `int &` of `decltype(auto) r = s.m;`
+  with `int &m`, and int of an `int k` whatever the object's const; or nil."
   [e x]
-  (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (= :deref (:op x)) (= :load (get-in x [:e :op])))
-    (let [f (get-in x [:e :e])]
-      (when (and (= :field (:op f)) (:raw f)) (:ty (nth (:fields (abi/cls (:cls f))) (:i f)))))))
+  (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr"} (:kind e)))
+    (let [r (when (and (= :deref (:op x)) (= :load (get-in x [:e :op]))) (get-in x [:e :e])) f (if (and (= :field (:op r)) (:raw r)) r x)]
+      (when (= :field (:op f)) (:ty (nth (:fields (abi/cls (:cls f))) (:i f)))))))
 
 (defn- decltype-auto-of
   "cpp-read-tail3 (the checker): the type decltype(auto) deduces from the initializer node `e`, analyzed as `x` ([dcl.type.auto.deduct]/5:
@@ -22414,7 +22432,7 @@
           (and (= "DeclRefExpr" (:kind e)) (= :deref (:op x)) (= :load (get-in x [:e :op]))
                (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw]))
           (:ty (var* (get-in x [:e :e :id])))
-          (ref-field-type e x) (ref-field-type e x)
+          (member-decl-type e x) (member-decl-type e x)
           (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (:ty x)
           (= :lv (:cat x)) (abi/lref (:ty x))
           (= :xv (:cat x)) (abi/rref (:ty x))
@@ -23351,7 +23369,7 @@
                                                                  (and (= "DeclRefExpr" (:kind e)) (= :deref (:op x)) (= :load (get-in x [:e :op]))
                                                                       (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw]))
                                                                  (:ty (var* (get-in x [:e :e :id])))
-                                                                 (ref-field-type e x) (ref-field-type e x)
+                                                                 (member-decl-type e x) (member-decl-type e x)
                                                                  (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (:ty x)
                                                                  (= :lv (:cat x)) (abi/lref (:ty x))
                                                                  (= :xv (:cat x)) (abi/rref (:ty x))
