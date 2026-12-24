@@ -2752,3 +2752,48 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** at the landing head 40461d6179: can land. It ran 17 programs of its own against rustc. **Silent faults it found, as wrong before this branch, open for the next round:** one generic function at two arguments typed as the first; an array of functions as an argument of a generic call; calling a `Box<F>` of a function pointer calls the box.
 - **Run at that head:** std-rows; eight programs on the running road, seven with rustc's output and one refused by name; mir-diff's seeds 16 to 43, 416 of 418 bodies equal (two differ in an unwind edge, cause not known); two compile checks. **Not run:** `bin/rust-front essential`; an audited run of the five hand-edited rows of test/gate/loads.edn.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:16 UTC: C++: a constraint's atoms answer one by one, as the standard has it (cpp-iter-concepts-1223)
+
+- **Silent before:** a `decltype` that failed inside a constraint made the function around it not viable, or the whole constraint false, where only its own atom is ([temp.constr.atomic]/3): `requires (T::v > 0) || (sizeof(T) == 4)` was false for `int`, true in g++. Found by the census of libstdc++'s headers (iterator concepts).
+- **Now** the code generator judges each atom with its own substitution, and `&&` and `||` stop at the operand that decides. The checker still counts a failed first operand for the whole constraint: the other half, on cpp-diff-3-1223, which waited for this.
+- **Rows:** iterator-concepts, constraint-own-answer, constraint-atoms (samples of codegen-gen beside g++), and a selftest that counts the atoms evaluated, since no output shows a needless evaluation. C++'s essential subset gains the generator's five light samples (cpp-essential, 30 s with the others on arm64).
+- **Read by non-authors** (two, both on the Mac): the first round found three faults, two cured here, the third (CIC3) open for a later branch; the cures hold on about 20 probes of their own; the last commit holds, with two mutants of the reader's own caught (`&&` that evaluates both, a counter that never counts)
+- **Run at 2b505f45ad, on arm64:** the selftest with its two mutants, both caught; the gate's plan and its two table tests; the compile check of 68 sources, 0 failed. codegen-gen whole ran at a22d5a5575: 204 of 204. **Not run:** the C++ runtime's build with it (its key moves; three more C++ branches move it too), anything on amd64.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:19 UTC: Loops of the core's flat route count against the preemption budget: a compiled spin that a handler or a thread ends does end (c-flat-watch-1223)
+
+- **The gap:** C's old compiled route (cf2g) has counted its loops since crt-signals-1223; the core's route, which is to replace it, did not. Six of the seven signal and thread spins of ci's run corpus never ended when built by it. Found while preparing the old route's removal.
+- **Now** flatc counts by the same rule, said of the operations: a loop is spared only where every turn surely passes a call. The seven have the old route's forms and pass; loop-call-count is a row of flat-aot-sample; a mutant that takes a call in one branch for a sure one is caught by it.
+- **Where the two routes now differ on purpose, the old one wrong:** a call anywhere in a statement expression counted as one of every turn, so such a spin never ends compiled by cf2g, as a user's program would be on main today. cf2g is left alone, being retired; the row lands with the retirement.
+- **Read by a non-author** at b0c5187c04, no finding. The merge of main into the branch (one conflict, test/core/unit_stores.ae) was read by nobody else.
+- **Run at 641cb9230b:** the seven spins' forms by both routes; loop-call-stmt.c by the core's route; flat-compile-sample, 6 judged, 0 failed; the compile check of 64 sources, 0 failed.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:33 UTC: goi's checker: a program's generic instances end with it, and cgo's programs share one checked library (goi-instances-1223)
+
+- **The fault:** the instances of every generic type stood in one table of the process, so no session of goi's checker was ever freed: about 54 MB for each program that cgo-sample checks, until its memory limit; the step had no verdict since.
+- **The cure:** an instance is held by the newest type among the generic type, its arguments' named types and type parameters: an instance over a program's own type goes with the program, one over the library's types stays with the library. With that, all programs of one cgo process share one session of the library.
+- **Measured** (this host, loaded): ten programs, 7 to 12 s each once the library is checked, where a session of their own took 50 to 97 s; the live heap stays level over ten checks. The same ten programs, as they are and with two planted errors each: the same answers both ways.
+- **Read by a non-author** (on the Mac, at this head): no defect; ill-typed and invalid recursive types checked in either order leave the others as they are alone; 5 times 32 checks at once over one cold session, each its answer alone. The first commit had a second reader.
+- **Tests:** goi's checker tests, 7 tests, 76 assertions, 0 failures; two mutants of the rule fail them. Compile check of 92 sources, 0 failed.
+- **Not run:** cgo-sample whole at this head (it waits for its place under the lock; its verdict is entered when it is there), goi's records over the corpora, `annotations linux-dirtest`.
+
+## 2026-12-24 00:39 UTC: Scheme: ports, their transcoders and `parameterize` answer as Chez does (scheme-ports-1223)
+
+- **How it was found and judged:** six programs of questions about ports (ports-look, -look2, -param, -q3, -q4 and a formatter's handlers), each run once on this host by the pinned Chez 10.3.0; five goldens are Chez's own output, ports-formatter-handlers' golden is si's own. Written on the Mac, each round's questions by a reader who had not written the cure.
+- **What was wrong in silence:** `parameterize` of the current ports did not restore them as Chez does, on entry, on exit and when a swap raises; a cut-short utf-8 sequence gave another number of replacement characters; a decoding error named another procedure, and reading on after it began at another byte; `unget-char` at an end of file gave back the wrong item; `transcoded-port` left the port it wraps open.
+- **Two false passes found on the way:** in Chez's own test file 7.ms two clauses had passed only because a procedure was called with one argument too many and the error satisfied the test; they now stop at a name si does not bind, and count as not run.
+- **Kept as the user ruled (SCS4 (d)):** `(angle 1.0)` is 0.0 under `(rnrs)`.
+- **Run, on arm64:** nine port programs interpreted, ports-q4 and ports-look2 compiled, all as their goldens; si's unit tests; the essential subset without a regression; the 13 test files of Chez's that the change can reach (102 mats pass, 29 fail, 252 not run, 4 skipped, unchanged by the last commit), their records renewed.
+- **Limits, in the SPEC (§14):** the size of Chez's decoding buffer is not known (under 20,000 bytes), si's is 1,024 characters: built as recommended, not ruled by the user; an encoding error under error mode `raise` comes at the write and not at the flush.
+- **Not run:** the other files of Chez's tests, amd64. The last commit (f5bab01175) read by the same reader: holds; one small fault it found (a repositioned port in error mode `raise` keeps what it had decoded) is cured in a commit of its own, still to come.
+
+## 2026-12-24 00:43 UTC: Three checks that were red on this amd64 host, cured (hunt-amd64-1223)
+
+- **How they were found:** a run, step by step on this host, of the gate steps' tests that nothing had run since the branches of 12-22 and 12-23 landed (39 steps, cut to what those branches touch); it goes on.
+- **core-cures-test was red on main** since judges-named-3 landed: run_scheme calls a function the test did not cut out with it, and reads a record the test did not make. The test has both now: 242 checks, 0 failed.
+- **asm-arm64-decode** judged the host's own code as arm64's on a host that is not one: it is judged only where the host is an arm64 ELF.
+- **jsi-fma-check:** two products of the page world's file times could be fused into one rounding on arm64; both are converted now. Its control looked for `1000000.0`, which the printer writes `1e6` since its literals changed: it had not been able to find the fault it plants.
+- **Read** by the main session, line by line; the cures' author is the one who ran the hunt. **Not run:** 107 of the 109 tests of test/gate at today's main: they run once when the gate's light tests have landed.
