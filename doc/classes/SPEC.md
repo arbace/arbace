@@ -561,7 +561,9 @@ default with `(.m Iface/super ...)`.
 ```
 
 - `(constants ...)` is the first member. Each constant is a name, or a list with constructor
-  arguments and optionally a body. A body makes an anonymous subclass `E$1` as in Java.
+  arguments and optionally a body. A body makes an anonymous subclass `E$1` as in Java, one that
+  declares nothing too: Java's `H(1) { }` is `(H [1] (do))`, whose `getClass()` is not
+  `getDeclaringClass()` (java-refs-1224).
   Annotations go on the name, param-tags pinning the constructor on the argument vector:
   `(NAME ^[int] [x])`.
 - The compiler derives what javac derives: the `public static final` constant fields, the
@@ -1206,6 +1208,15 @@ constant operands folded into the recipe. Constant operands only give a constant
   members across packages and the like).
 - Clojure's `fn` is unchanged, including Clojure 1.12's conversion of a `fn` passed where a
   functional interface is expected. That makes an `IFn`, not a Java lambda.
+- **The array of a variable arity.** A reference to a method of variable arity makes the array of its
+  parameter's erased element. When Java infers another element for a generic one (`<T> T[] arr(T... ts)` as a
+  function to `String[]`), or the reference writes it (`C::<CharSequence>arr`), the method symbol names it:
+  `(method-ref F2 ^String/1 [String String] ^{:varargs String} C/arr)`. Without it `arr` answers an `Object[]`,
+  whose cast throws (java-refs-1224).
+- **Wrappers.** An argument whose instantiated type is a wrapper is unboxed, then widened to the method's
+  parameter (`Integer` to a `long`). A result of a type that is no wrapper (a generic `T`, erased) given as a
+  number is cast to `Number`, as `LambdaMetafactory` does it: a `Character` there throws ClassCastException
+  (`Map<String, Character>`'s `m::get` as a `ToIntFunction`).
 
 ### 5.13 Clojure inside class bodies
 
