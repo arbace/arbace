@@ -224,7 +224,9 @@ void sf_toint(u64 *env, u64 *d, const void *a, long f, long n, long bits, long s
 static u64 fistp(u64 *env, const u64 *a, long bits) {
   struct un x; take(&x, a, 1);
   if (bits == 0) {
-    if (!x.neg && (x.cls == 2 || (x.cls == 1 && x.e > 62))) { if (x.cls == 1 && x.e == 63) return x.sig >> 64; env[0] |= 1; return 0; }
+    if (!x.neg && (x.cls == 2 || (x.cls == 1 && x.e > 62))) { if (x.cls == 1 && x.e == 63) return x.sig >> 64;
+      /* a - 2^63 is inexact from 2^127 up, but for 2^127 itself */
+      env[0] |= x.cls == 1 && (x.e > 127 || (x.e == 127 && x.sig << 1 != 0)) ? 33 : 1; return 0; }
     bits = 64;
   }
   u64 f = 0, r; sf_toint(&f, &r, a, 1, 1, bits, 1); env[0] |= f;
