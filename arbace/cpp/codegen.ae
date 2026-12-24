@@ -2817,7 +2817,10 @@
         t (:ty v)
         [s _] (abi/size-align t) a (abi/var-align v)
         init (:sinit v)
-        cinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s))))
+        zinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s))))
+        ;; (cpp-explicit-inst-1224: one with a non-trivial destructor keeps its guard, which registers it: `static F f;` of a class with a trivial
+        ;; constructor was never destroyed, libstdc++'s mt_allocator.cc's freelist)
+        cinit (when-not (static-cleanup t nm) zinit)
         cexpr (if (abi/ref? t) (ref-constant nm init (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal) (:tls v))
                (when (and (= :expr (:i init)) (abi/scalar? (abi/unq t))) (let [e (:e init)] (when (#{:int :float :null} (:op e)) (emit-rv e)))))
         ;; (cpp-s14: another constant initializer -- an array's or a class's elements constants, `static unsigned short
@@ -2838,7 +2841,7 @@
         ;; linkage, GVA_StrongODR downgraded to GVA_DiscardableODR); of any other function, internal: <ext/bitmap_allocator.h>'s
         ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
         lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)]
-    (when (and (:constinit v) (not (or cinit cexpr))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
+    (when (and (:constinit v) (not (or zinit cexpr (and (not (abi/ref? t)) (const-leaves t init 0))))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
     (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
     (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
     (when-not (or cinit cexpr)
