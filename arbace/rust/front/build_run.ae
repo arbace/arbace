@@ -379,7 +379,7 @@
                  (and (seq adt) (let [n (strip-generic-args nm) a (strip-generic-args adt)]
                                   (and (str/starts-with? n (str a "::")) (not (str/includes? (subs n (+ 2 (count a))) "::")))))))))
 
-(declare eval-promoted)
+(declare eval-promoted iface-const-value)
 
 (declare ctfe-instance native-core-map)
 
@@ -421,6 +421,10 @@
   (value-pattern); the constants its body names in turn, a const fn it calls by its body, the program's built here, a library's exported.
   OPTS build-const's"
   [n opts d args]
+  (if (string? d)
+    ;; (std's: an integer's or a float's associated constant, a dependency's by its interface's fact)
+    (when-let [[_ bits size] (or (std-const-value (str "const " (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d args)))) (iface-const-value d))]
+      {:scalar [bits size]})
   (when (number? d)
     (when-let [[d' args'] (if (= *fault* "rf-const-default") [d args] (mono/const-instance n d args))]
       (when (number? d')
@@ -454,7 +458,7 @@
                     (when-let [p (when-let [t (:tc (meta (:ret b)))] (value-pattern n t bytes))] {:pattern p :bytes bytes :align align :relocs []}))))
               (catch Throwable e
                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "pattern-const" d (.getMessage e))))
-                nil))))))))
+                nil)))))))))
 
 (defn eval-promoted
   "RF11 (RF10's slice 5's first part): a promoted constant's body evaluated as rustc's CTFE evaluates it into its allocation, for
@@ -4946,11 +4950,11 @@
           (binding [bc/*virtual-spans* (not= *fault* "rf-one-span")
                     bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
                     bc/*no-bodies* (boolean warm)
-                    tc/*pattern-values* (boolean record-less?)
-                    build/*pattern-const* (when record-less? (fn [d args] (pattern-const n {:overflow-checks true :edition 2024} d args)))
+                    tc/*pattern-values* true
+                    build/*pattern-const* (fn [d args] (pattern-const n {:overflow-checks true :edition 2024} d args))
                     ;; rust-diff-1223: two items of one name (in two blocks, by a macro's two calls) told apart by their paths
                     c/*distinct-paths* (when (not= *fault* "rf-same-names") (atom nil))
-                    build/*static-bytes-defer-own* record-less?
+                    build/*static-bytes-defer-own* true
                     build/*refuse-unresolved* record-less?
                     tc/*refuse-calls* record-less?
                     bc/*fn-inline-consts* record-less?]
@@ -5620,7 +5624,7 @@
                         ;; K2 (G2): with no record, a program static static-bytes deferred (an address, a function pointer, a
                         ;; struct) evaluated as CTFE evaluates it: its built body by eval-promoted, a static's address its
                         ;; relocation to that static's global (*static-ptr-value*), a function's its function allocation
-                        :static-value (when record-less?
+                        :static-value (do
                                         (let [memo (atom {})]
                                           (fn [p]
                                             (if (contains? @memo p)
@@ -5640,7 +5644,7 @@
                                                                          ;; eval-static-body calls one)
                                                                          *const-call* (let [depth (atom 0)]
                                                                                         (fn [cd targs vals]
-                                                                                          (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
+                                                                                          (when-let [e (and (< @depth 8) (get (ctfe-core-map) cd))]
                                                                                             (swap! depth inc)
                                                                                             (try (binding [*arg-values* vals]
                                                                                                    (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil unit-variant nil nil

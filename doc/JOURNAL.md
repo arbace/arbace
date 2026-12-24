@@ -2859,3 +2859,107 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by two non-authors,** three rounds: ten findings, among them a check that had called a route "caught" that changed no text; all cured. Not read: three merges of main, one of them with a list resolved by hand.
 - **Run on arm64 at the landing head's parent 86cf46b776:** the kept texts (3 of 3) and the controls. By hand on this host, at an earlier head: seed 1's text has the same sum on amd64. **Not run:** the step on amd64 at this head.
 - **Limits, in the SPEC (§34.15):** the shapes' loop constant is 1, so one direction is drawn; volatile-move is no plant here.
+
+## 2026-12-24 01:32 UTC: cgo-sample whole: every run equal, one red of go vet's
+
+- The verdict that goi-instances-1223's entry still owed, at its head 2fb8ad5cdd: 102 programs, 101 of 101 runs equal ci's (cstruct-cases.c has none), 1,024 of 1,078 functions plain, goi errors 0, gofmt 0; 3,071 s, peak 3.4 GB. Before, the run could not end.
+- **It fails on one line:** in c-diff-kept.c, a random program, the C says `x && x`, cgo's Go says it too, and go vet refuses "redundant and". Cured on cgo-layouts-1224.
+
+## 2026-12-24 01:38 UTC: OCaml's typer: classes, object types, polymorphic methods and fields judged as ocamlc does (oi-class-1223)
+
+- **What it cures:** class types and their constraints, `#c` types, self types, coercions, polymorphic methods and record fields with the value restriction and an instance at each use, recursive values; a universal variable that leaves its scope is refused, universal variables pair as they are met. A type too deep for the typer is "Limit of the typer", no crash.
+- **How it was read:** a non-author ran 175 small programs in four rounds against ocamlc 5.5.0 and main. Each of the first rounds found right programs that main took and the branch refused; one cure broke 44 right prefixes of OCaml's own typing-poly tests, which the author's proof caught. At the landing head 168 of the 175 verdicts are ocamlc's, and in the other seven main judges the same.
+- **Run at c7ef8db006:** the typer's rows, 270 of 270; the object programs, 131 of 133 as ocamlc, two recorded differences; the 95 phrases of typing-poly that main takes; the 143 files of the standard library, all typed, four signatures printed otherwise (a polytype's variables by name); the compile check, 64 sources, 0 failed. **Not run:** OCaml's corpora beyond these, the gate.
+- **Unsound and open, main the same, named in doc/ocaml/TYPER.md §35:** the inclusion of a signature's type declarations is never checked (`sig type t = int … end` over `struct type t = string … end` passes), variance annotations are not checked, private rows unify through their manifest, an existential can leave its match. They are the crop's own, outside the core plan: the user is asked whether to go on.
+- Two later findings of the reader are on oi-class-2-1224.
+
+## 2026-12-24 01:43 UTC: crt: a wait lets the other threads run, a signal goes to the thread Linux asks, a FIFO's two ends in two threads (crt-fifo-1223, crt-wait-1224)
+
+- **A FIFO's open** was made on the running thread, so a program whose reader and writer are two threads never went on (20 s, stopped by the limit; now 0.2 s). A reader waits for a writer and a writer for a reader while other threads run; a signal ends the wait and leaves no end open; O_NONBLOCK answers as Linux. mknod and mknodat make regular files, FIFOs and sockets, in the machine-code roads too; a device is EPERM whoever runs it.
+- **Every wait gives up the baton now** (poll, select, a FIFO's open, flock, the host's reads, writes and wait4). Before, one waiting poll or open made a computing thread 3.6 to 5.5 times slower; now it costs little (one waiting open: 1.30 s against 1.32 s; two loaded runs of poll scattered from 0.74 to 1.46 times). Forty opens at once are served in 15 ms, 6.5 s before.
+- **A call that waits holds its open file** until it ends: another thread's close and reopen of the same number could have put a flock on the wrong file. A second reader of one pipe no longer keeps its buffer's bytes while it waits.
+- **Signals:** a handler that interrupts a wait and leaves by longjmp (the usual `alarm` around a read) had ended ci with status 70; sigsetjmp saved no mask; a signal of the process goes to the main thread first; one ignored by default is dropped only if the thread Linux asks does not block it (a sigtimedwait for SIGCHLD beside a computing thread had got -1); SIGCONT's default no longer ends the program.
+- **A vfork child has a process id of its own** (it had its parent's), so its signals to the parent use the parent's action, mask and queue, those to its own id reach it from any thread, and one whose default action ends it ends it alone.
+- **Rows, each passed by gcc and failed by the crt before:** fifo-open, handler-leaves, signal-first, wait-baton, wait-closed, vfork-signals; mach-arm64-mknodat and mach-riscv64-mknodat.
+- **Read by non-authors:** crt-fifo by one (four differences from Linux, cured or named here), each commit of crt-wait by another on the Mac, who found the flock, the unreachable child and the low ids; all cured.
+- **Run on arm64 at 31d9469a58:** the four rows of crt-wait 20 times each, and the 44 rows of ci-run on signals, threads, pipes, vfork, waits, FIFOs, futexes and poll: all pass.
+- **Run on amd64 at the same commit:** the whole of ci-run interpreted, 215 programs, 213 pass, the other two main's recorded classes (setjmp-plain, longjmp-returned); 10 compiled rows; the machine tables' rows on signals, threads, files and mknodat, arm64 72 and riscv64 45 judged, 0 failed, against the recorded reference; the compile check of arbace.kernel.asm.run. **Not run:** the slabs of native-windows-1223 beside it; riscv64 on a processor.
+- **Limits, in the SPEC:** a reader opened with O_NONBLOCK beside a gone writer's bytes; a waiting writer unseen by another process's reader; after an exec the child's id is not the one it saw; a stop sent to the child is ENOSYS for SIGSTOP alone, SIGTSTP and its kin still end it.
+- **Still open here, cured on crt-wait-2-1224, not read yet:** a real fault inside a vfork child ends the whole program, where Linux ends the child; waitpid(-1) of another thread is not woken by a vfork child's end while a host child is outstanding.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 01:56 UTC: C++: shared_ptr works; a template defined outside its class goes to the declaration it defines (cpp-shared-ptr-1223)
+
+- **What was wrong:** `std::shared_ptr<int> p(new int)` was refused, and is_constructible said no. A constructor template defined outside its class went to the first declaration with as many parameters. The tag arbace-reaps-18-crops-v1 has the fault too; the commit that brought it was not looked for.
+- **Now the definition finds its declaration as g++ does:** by kind, constraints and resolved signature, whatever the parameters are called; one that fits none or several is refused by name. A definition keeps its own requires-clause and its declaration's explicit and default arguments.
+- **Cured on the way, each with rows that failed before:** conversion function templates (the more specialized one is chosen); a requires-clause of a friend function template was dropped, and the excluded friend called, silently; both requires-clauses of a generic lambda, and `[](Small auto)`; a class assignment without a viable operator= counted as possible in a trait; `>=` in a template argument; `::n::bag<V>`; a call operator template brought in by a using-declaration.
+- **<memory>, <any> and <map> are compared whole** with g++ now (hdr-memory, hdr-any-map).
+- **How it was read:** a non-author wrote 121 programs against g++ and main, in three rounds. Earlier heads refused right programs that main takes; those are cured, with rows. One answer is lost against main and left for the second branch: `explicit(…)` over a pack that the definition calls otherwise is judged false for <int, long> in a requirement; the call itself is right.
+- **Run:** all 203 samples and the six whole headers at b8b58f824d (200 keep their forms, the three changed ones equal g++ at -O0 and -O2); 108 g++.dg files its later commits touch, no row changed; after the last commit, c0d11af49f, the four samples and the files it can touch, and the compile check (45 sources, 0 failed). **Not run:** the C++ runtime built with it, the whole of g++.dg at this head.
+- **Open, on main too and silent:** a derived class's own template beside `using A::f` is run for a plain `A` object (r5/x3); `B b = &i` takes an explicit constructor template (r4/e3c). Both, with the next library headers, are on cpp-headers-2-1224.
+
+## 2026-12-24 02:00 UTC: LLVM modules read directly say what the road through C says; NaN tests and float constants as gcc and LLVM have them (llvm-direct-cures-1223)
+
+- **Address spaces:** a module that names an address space whose pointers are not 64 bits wide is refused by name under any layout, also when only an attribute names it; a getelementptr's index width comes from its base's address space alone.
+- **Constants:** the direct road reads LLVM 23's spellings of NaNs and infinities, and keeps a float NaN's own bits (the road through C had quieted them). A decimal for a float is rounded once to the nearest float on both roads; only one that overflows or underflows is refused, as LLVM's own parser does. The branch's first form had refused every inexact decimal, six torture modules among them: found by its reader, cured.
+- **C's `__builtin_issignaling`** exists now, for float, double, `long double`, binary128 and the decimals, by the value's bits as gcc 15.2 expands it; 60 encodings of the extended format held against gcc's answers. `__builtin_isnan` and `issignaling` of constants fold, so a file-scope array bound may use them, a cast NaN quieted as gcc does.
+- **A refusal had been dropped silently:** when C's link refused a module on the composed road, the comparison said nothing of it; it is a named problem now, with a control.
+- **Rows:** builtin-issignaling, builtin-classify-bound and builtin-classify-conv in ci-run, each with gcc 15.2's line; two files gcc refuses; eleven LLVM fixtures, each failing first.
+- **Read by three non-authors on the Mac,** in turn. The last checked the rounding against an exact oracle, 31 of 31. Left for x87-inf-1224: a decimal whose exponent passes 32 bits crashes both roads (LLVM calls it an underflow); a NaN cast twice or negated in a file-scope bound is refused where gcc folds it.
+- **Run on arm64:** at cf8a2c5e7e the direct road's scoped set, 151 ok, 2 failed; six torture modules lowered, one of them checked by eval and AOT; the classify rows, the two refused files, the compile check. At f4964a159a builtin-classify-conv. **Not run:** the whole LLVM corpora, amd64.
+- **The two failures are one module, tx-O0.pr39228,** which no record holds. Its multiplication is right; `__builtin_isinfl`, called through a declaration without parameters as clang writes it, reads a `long double` as 0 and says no, silently, and so do isnanl, finitel and signbitl. Older than this branch; the cure is x87-inf-1224's.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 02:03 UTC: OCaml's typer: two more verdicts as ocamlc's (oi-class-2-1224)
+
+- **A right program was refused:** in `type t = { f : 'a. ('a list as 'r) -> 'r; g : 'b. ('b array as 'r) -> 'r }` each label's type is an annotation of its own, so the two `'r` are two names.
+- **A wrong one was accepted:** in `< m : 'a. ('a list as 'x) -> 'x; k : 'x >` the variable leaves its scope.
+- Both were so before oi-class-1223 too; its reader found them. Five rows.
+- **Read by a non-author:** 197 programs, 192 verdicts as ocamlc 5.5.0; the other five are the existential that leaves its match, open and named in TYPER.md §35. A phrase of OCaml's own error_messages test is refused now, as there.
+- **Run at e15cbcadde:** the typer's rows, 275 of 275; the object programs, 131 of 133 with two recorded differences; the compile check, 0 failed.
+
+## 2026-12-24 02:10 UTC: Machine programs say for themselves that their signal frames are the machine's (mach-lua-1224)
+
+- **What was wrong:** ci took any function named `mach$signal` for a lowered machine program's and gave its handlers the machine's rules. A C program may give a function any name by an asm label: its handler then ran once for three signals, and the signal stayed blocked.
+- **Now the lowering writes a command, `(framed N)`,** the core's operation mach.framed (dialect mach, version 7), where N counts the machine program's functions. ci refuses, by name, a unit that has the signal functions and no command (made before version 7: lower it again), and a program that has other functions beside the N; the link of units refuses the same. An executable of the core's own refuses such a unit by name.
+- **Read by a non-author on the Mac,** who found the two silent gaps: an old unit without the command, and machine code linked with C. Both are refusals now, with controls. The last commits after the reading are read by me: refusals alone.
+- **Run:** asm-label-framed.c, interpreted on amd64 and interpreted and compiled on arm64, as gcc; the signal rows and controls at the last head, amd64 25, arm64 16, riscv64 17 judged, 0 failed, against the recorded reference; before the two refusals, arm64's 26 rows on the processor itself. The units' sample, 24 judged; the compile check, 77 sources, 0 failed. **Not run:** the machine tables whole.
+- **To know:** a unit lowered before this must be lowered again; ci says so.
+
+## 2026-12-24 02:10 UTC: Rust's front end: coercions, constants as patterns and calls through Fn as rustc has them (rust-front-diff-3-1223)
+
+- **Silent faults cured,** each found by comparing the front's MIR with rustc's on random and written programs:
+  - `Box::new(1)` put into a `Vec<Box<dyn Debug>>` stayed a `Box<i32>` in the trait object's place, main too;
+  - a program's own constant named MAX or MIN, as the end of a range pattern, was the integer type's;
+  - calling a boxed function called and moved the box itself; behind an Rc or a guard too.
+- **Refusals cured:** constants of any shape as patterns (`u8::MAX`, an enum's, a struct's, an array of literals), statics made by a const fn, functions merged from two arms, breaks with a value, std's functions as Fn, `x += y` of an integer whose type is known only later.
+- **The check grew:** 318 bodies of std-rows equal rustc's MIR (153 before), 21 planted faults, each seen; rust-diff has four more families, by name alone. `--record` fails when rustc refuses the file.
+- **Read by a non-author,** the whole branch in four rounds; its F1 to F4 and G1, G2 are cured.
+- **Still wrong, main the same, silent:** `let x = Default::default(); let b: Box<dyn Debug> = Box::new(x)` takes the trait object as x's type; `Rc<RefCell<S>>` where `Rc<RefCell<dyn T>>` is expected keeps a thin pointer. Both are rust-front-diff-4-1224's, the second cured there. A generic function made a pointer from a local stops with a message.
+- **Run at 093a48a93b:** std-rows, eleven probes run and printed as they must, the compile check (64 sources, 0 failed). **Not run:** rust-front essential, which the final proofs owe; the random families' whole ranges.
+
+## 2026-12-24 02:10 UTC: C to Rust: function names as values, and wide bit-fields at their own width (c2r-left-2-1223)
+
+- **Function names:** where no type stands around it (an arm of a conditional, a let without a type, a bound, a variadic argument) a function's name is cast to the pointer type. rustc had refused it, and through `...` it had passed garbage, silently.
+- **Bit-fields over 32 bits:** arithmetic is computed at gcc's own N-bit type; before, at the 64 bits of the declared type, silently wrong. One shape gcc has and ci has not yet is named in its fixture and comes with c-silent-4.
+- **Still wrong, silently:** narrower fields of 64-bit types, in C to Rust and C to Go; c2r-bits-1224 and cgo-layouts-1224 cure them.
+- **c2r-idiom's whole run had failed on main** for five rows of earlier landings; three of them had records and no place in its list. All five are recorded here, the check itself was not run whole again.
+- **Read by a non-author** at 5367c5a83f, nothing to cure; the merges after it by me.
+- **Run:** the compile check at 5367c5a83f and, for c2r, at a3cf1133a8; five fixtures by rustc, debug and -O, equal to gcc but for that one shape; ten idiom programs as recorded; the Rust crop's round trip of ten files for the printer's change. The control fn-bare, whose row was corrected, run once more: its program ends by a fault instead of ci's answer, as it must. **Not run:** c2r-sample whole, c2r-tools, the probes of shared mutability (stopped to free the lock).
+
+## 2026-12-24 02:22 UTC: The gate's own tests, run once at main, and two reds cured (sweep-1224)
+
+- **All 70 tests of test/gate and test/bin that no step had run lately** were run at 21632b1678, four at once: 69 passed.
+- **The red one, gate-reads-test:** the step gate-tests read 11 files that it did not declare (two object judges and two data files, brought in by core-cures-test). Declared now, in steps.edn and in loads.edn; checked by tracing that one test. The hour-long test itself was not run again.
+- **A second red, outside those 70:** test/cpp/selftest library-headers failed six rows in every checkout without a kept C++ tree, so in a fresh clone too: it named a directory it had removed. Cured, passes without one.
+- Read by me: declarations and one line of a test, no code.
+
+## 2026-12-24 02:22 UTC: crt: a vfork child's own fault ends it alone, and a running child is a child for wait (crt-wait-2-1224)
+
+- **A fault in a running vfork child** (a bad address, a division by zero, a trap, a call of an address that is no function) ends the child alone, as on Linux; it had ended the whole program. What ci does not run still ends the program by name.
+- **waitpid of another thread** gets a child made after it began to wait, and sees one that still runs: 0 under WNOHANG, its status at its end; both had been ECHILD or a wait for the older child.
+- **SIGTSTP, SIGTTIN and SIGTTOU** sent to the child are ENOSYS by default as SIGSTOP is; they had ended it. A named limit, as is a short read after a second reader's bad buffer.
+- **Rows,** each failing before: wait-any-new.c, and new cases in vfork-signals.c and wait-closed.c, all as gcc's program does on Linux.
+- **Read by a non-author on the Mac** up to 40e399bfd0, which found the invisible running child; the commit that cures it read by me.
+- **Run:** at 40e399bfd0 on arm64 the 56 rows on signals, threads, waits, faults and spawns, all pass; at 54617691cf on amd64 ten rows interpreted and compiled, and three mutants, each caught. **Not run:** ci-run whole at this head.
+- Built as recommended, not ruled by the user.

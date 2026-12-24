@@ -4,7 +4,11 @@
 ; an alias an id of its own, a finding of queue 867's report), an address truncated by ptrtoint in a constant expression, computed
 ; where it is used (MCJIT's test-constantexpr, test-common-symbols-alignment, 2003-10-18-PHINode-ConstantExpr-CondCode-Failure),
 ; integers whose store size is not their container's, loaded and stored by those bytes only (cpp's samples bitfields: i24 and
-; i40; here i20 too), and a target extension type as its layout type (Interpreter/test-interp-target-ext-type). The base's
+; i40; here i20 too), a target extension type as its layout type (Interpreter/test-interp-target-ext-type), and a float
+; global initialized to a signaling NaN, read back by its bits and asked is.fpclass of masks 1, 2 and 3 by a load, an argument
+; and a select (llvm-direct-cures-1223: LLVM answers signaling, llubi 23.1.5; the composed path wrote the global as a double's
+; __builtin_nans converted to float, which quiets it, and ci built no __builtin_issignaling, its is.fpclass of masks 1 and 2;
+; the control fpclass-quiets). The base's
 ; emission refuses the module (direct/alias, the first class it meets). bin/core-kernel llvm-direct runs it on ci, on CR3's evaluator and by
 ; the composed path, each run's status 0, its error output empty and its output
 ;   pick 10 20 30 50
@@ -13,6 +17,8 @@
 ;   ptr 0 0 5 0 1 1
 ;   mem aa123456 aaffffffffff3456 aaffff ffffff3456 fff34
 ;   target ok
+;   snan 7fa00000
+;   fpclass 1 0 1 1 0 1 1 0 1
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -26,9 +32,24 @@ target triple = "x86_64-unknown-linux-gnu"
 @.ptr = private constant [23 x i8] c"ptr %d %d %d %d %d %d\0A\00"
 @.mem = private constant [32 x i8] c"mem %llx %llx %llx %llx %llx\0A\00\00\00"
 @.target = private constant [10 x i8] c"target ok\00"
+@.snan = private constant [10 x i8] c"snan %x\0A\00"
+@snan = global float 0x7FF4000000000000
+@.fpc = private constant [36 x i8] c"fpclass %d %d %d %d %d %d %d %d %d\0A\00"
 
 declare i32 @printf(ptr, ...)
 declare i32 @puts(ptr)
+declare i1 @llvm.is.fpclass.f32(float, i32 immarg)
+
+; is.fpclass of an argument, its three masks
+define [3 x i1] @fpc(float %x) noinline {
+  %s = call i1 @llvm.is.fpclass.f32(float %x, i32 1)
+  %q = call i1 @llvm.is.fpclass.f32(float %x, i32 2)
+  %n = call i1 @llvm.is.fpclass.f32(float %x, i32 3)
+  %r0 = insertvalue [3 x i1] poison, i1 %s, 0
+  %r1 = insertvalue [3 x i1] %r0, i1 %q, 1
+  %r2 = insertvalue [3 x i1] %r1, i1 %n, 2
+  ret [3 x i1] %r2
+}
 
 ; a jump through a table of block addresses
 define i32 @pick(i32 %i) {
@@ -103,5 +124,30 @@ define i32 @main() {
   %e1 = load target("spirv.Event"), ptr %e, align 8
   store target("spirv.Event") %e1, ptr @ev, align 8
   %r5 = call i32 @puts(ptr @.target)
+  %sn = load volatile i32, ptr @snan
+  %r6 = call i32 (ptr, ...) @printf(ptr @.snan, i32 %sn)
+  %sf = load volatile float, ptr @snan
+  %c1 = call i1 @llvm.is.fpclass.f32(float %sf, i32 1)
+  %c2 = call i1 @llvm.is.fpclass.f32(float %sf, i32 2)
+  %c3 = call i1 @llvm.is.fpclass.f32(float %sf, i32 3)
+  %ar = call [3 x i1] @fpc(float %sf)
+  %a1 = extractvalue [3 x i1] %ar, 0
+  %a2 = extractvalue [3 x i1] %ar, 1
+  %a3 = extractvalue [3 x i1] %ar, 2
+  %t = icmp ne i32 %sn, 0
+  %se = select i1 %t, float %sf, float 1.0
+  %s1 = call i1 @llvm.is.fpclass.f32(float %se, i32 1)
+  %s2 = call i1 @llvm.is.fpclass.f32(float %se, i32 2)
+  %s3 = call i1 @llvm.is.fpclass.f32(float %se, i32 3)
+  %z1 = zext i1 %c1 to i32
+  %z2 = zext i1 %c2 to i32
+  %z3 = zext i1 %c3 to i32
+  %z4 = zext i1 %a1 to i32
+  %z5 = zext i1 %a2 to i32
+  %z6 = zext i1 %a3 to i32
+  %z7 = zext i1 %s1 to i32
+  %z8 = zext i1 %s2 to i32
+  %z9 = zext i1 %s3 to i32
+  %r7 = call i32 (ptr, ...) @printf(ptr @.fpc, i32 %z1, i32 %z2, i32 %z3, i32 %z4, i32 %z5, i32 %z6, i32 %z7, i32 %z8, i32 %z9)
   ret i32 0
 }
