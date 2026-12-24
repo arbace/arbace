@@ -47,6 +47,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
+| an object, structure or union of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused in gcc's words | c/SPEC §13.1 | test/c/refused/sizes.c | built |
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
 | `<immintrin.h>`'s `_mm_*` with no body here | stops at the call: "undefined function _mm_set1_epi32" | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
 | `scalar_storage_order` big-endian, attribute or pragma | refused by name | c/SPEC §7.9, §14 | class `scalar-storage-order` | user 12-22 |
@@ -105,6 +106,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
+| a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class template's specialization's alignment where the class is needed complete | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
+| the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
+| an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
 | an exception nothing catches | other: the cleanups run, then the program ends with 134; g++ runs none | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
 | a variable's initializer at namespace scope that asks about a class defined after it: `struct B; constexpr int k = a((B *)0); struct B { int i; };`, `a` asking `sizeof(T)` | **unchecked**: B counts as complete (1 for g++'s 2); a static data member's is refused | §51 | none | built |
@@ -160,6 +164,7 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 | a monitor released by a frame that did not take it, or still held at a method's end | other: IllegalMonitorStateException as the method ends, not at the instruction, so its own handlers miss it | §49.2 | b2j-known.edn, in test/core/kernel/jvm_eval | user 12-23 (outside) |
 | a `byte`, `char` or `short` argument out of its range (300 as a byte) | other: narrowed to 44 | §49.2 | none | batch 12-22 |
 | a NaN's payload in 4 rows; StackWalker and stack traces see the core's frames | other | §52.7 | test/core/kernel/class-diff-2-known.edn | built |
+| writing a class: a method's code of 65,536 bytes or more, a conditional branch of more than 32 KiB (`goto` and `jsr` are lengthened), a table or a constant's text past its 16-bit count | refused by name, never cut | doc/jvm/SPEC.md | by reading (arbace/repr/jvm/full.ae, assemble.ae) | built |
 
 ## 8. Clojure
 
@@ -255,6 +260,12 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 | a store to read-only memory | stops, but with 132 where Linux gives 139 | §44.9 | none | built |
 | 16-byte atomics but for arm64's pairs; an object not linked; an executable that is ELF32, position-independent or has PT_INTERP | refused by name | §44.9, §46.10 | none | built |
 | a jump through a table the lifting cannot read | stops, by name | §47.10 | test/core/kernel/mach-arm64-switch-unknown-cross.s and kin | built |
+| a function or a loop of more than 1 MiB of arm64 code (`b.cond`, `cbz`: 262,143 instructions; `tbz`: 8,191) | refused by name: no branch is lengthened; an image leaves the function to the evaluator, an executable is not built | §44 | none | built |
+| an object of 65,280 sections or more (ELF, COFF), of 255 or more (Mach-O, as llvm-mc) | refused by name | §44 | bin/repr-asm limits | built |
+| an assembler's literal past 64 bits, a data directive's value past its width, `.p2align` past 31, an octal escape past 255 | refused, as llvm-mc | §44 | bin/repr-asm limits | built |
+| COFF's `.comm` aligned to more than 32 bytes, or of 2^32 bytes or more | refused by name (llvm-mc stops at the first and cuts the second) | §44 | bin/repr-asm limits | built |
+| Mach-O's `.comm` of a negative alignment; `.build_version` numbers past 65535, 255 and 255 | refused by name (llvm-mc takes the first) | §44 | bin/repr-asm limits | built |
+| DWARF: a `.loc` column past 65,535, a line past 2^32 | written whole, where llvm-mc cuts it | §44 | none | built |
 
 ## 15. The passes
 
