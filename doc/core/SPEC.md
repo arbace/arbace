@@ -36543,10 +36543,10 @@ never a missing row or a timeout: `native-loop+regs-share` on ctl-0 holds the lo
 It pins each seed's outcomes (`fd_pins`; a review's findings of 12-23): flatc's translation ran or was refused by its class (`outcome go
 ID ran`), each native image's functions emitted, its operations left to the evaluator as their steps and its functions refused whole
 (`native ROAD ID FNS STEPS REFUSED`: a native road sending its work to the evaluator prints ci's bytes, so the counts are what tells), and
-each plant's catching row (`caught ROAD+NAME ID STATUS SHA`). One such row is held by its length, `caught eval+add-sub int-10 0
-bytes:26214400` (native-windows-1223): with add as sub the program writes 100 times the 256 KiB from its buffer on, its own memory, and
-the digest moved when crt's start-up vector there grew (c-silent-3-1223), which says nothing of the evaluator. Such a line asks for status
-0, an output that is not ci's, and that length; the list's header says when a line may be so marked. A pinned line not made, or a made one not pinned, is a fault of its road;
+each plant's catching row (`caught ROAD+NAME ID STATUS SHA`). A row whose wrong output is the program's own memory may be held by its
+length, `caught ROAD+NAME ID 0 bytes:N` (native-windows-1223; the list's header says when): it asks for status 0, an output that is not
+ci's, and that length. None is today: eval+add-sub on int-10 was, until crt answered its writes of a count below 0 with EFAULT
+(crt-silent-1224) and its output became empty, so the four controls of such a line have none to run on. A pinned line not made, or a made one not pinned, is a fault of its road;
 the run writes the lines it made to its `pins.txt`, to pin again when flatc or the native emitter changes. Then the judge's thirteen
 controls (§54.3), each of which must give a fault, and four of a line held by its length: another length, another status and ci's own
 output, each a fault, and another output of that length, none. FD_TIMEOUT is 5 seconds a run there. At 19a57c1a62 it took 25 to 27 s on the VM at
