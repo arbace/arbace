@@ -38,12 +38,12 @@
          declare-units desc-jtypes host-decl decl-of supertypes arity-ok? find-methods find-field
          choose-ret jtype-text e wrap ex-text local? temp? add-local
          forms-of local-jtype this-jtype recv-jtype call-jtype type-of literal? int-lit
-         long-literal-text operand unary-text binop-text param-at assignable-jtype? long-literal-arg? conditional-form?
+         long-literal-text operand unary-text binop-text literal-cond? long-literals param-at assignable-jtype? long-literal-arg? conditional-form?
          arg-form mtvar-param? fi-arg-cast tvar-arg-cast args-text ctor-cands meta-tag strip-tag
          class-sym? static-target receiver-text type-args-text call-text new-text array-new-text place-text
          generic-form? field-read? call-decls tvar-ret-call? generic-ret-call? own-form decl-form-of tvar-throws?
          tvar-target? target-text same-form? compound assign-text let-temps subst expand-temps
-         postfix-text fallback-expr boxing-call? non-wrapper-ref? unbox-branches cond-text expr-form? if-instance-text
+         postfix-text fallback-expr static-qualifier? boxing-call? non-wrapper-ref? unbox-branches cond-text expr-form? if-instance-text
          intersection-fn-cast ex binding-mods pattern-text indent block simple-statement? value-stmt
          java-label fresh-label assigned? default-value? da-flow assigning-chain? definitely-assigned? tag-only-without-init?
          int-literalish? untagged-jtype local-type-text lambda-use? decl-line tail-jump? uses-of fold-increment
@@ -1220,13 +1220,32 @@
 
 (defn- int-lit [x long?] (e (if (neg? x) P-UNARY P-PRIMARY) (int-literal x long?)))
 
+(defn- literal-cond?
+  "Is `x` an integer literal, or a ?: whose branches all are?"
+  [x]
+  (or (integer? x)
+      (and (is? x 'if) (= 4 (count x)) (literal-cond? (nth x 2)) (literal-cond? (nth x 3)))))
+
+(defn- long-literals
+  "literal-cond? form `x` with each literal a long to Java, 1L: bare it is an int, another box or another overload
+  (java-layout-1224)."
+  [x]
+  (if (integer? x)
+    (with-meta (list 'long x) {::long-literal true})
+    (with-meta (list 'if (nth x 1) (long-literals (nth x 2)) (long-literals (nth x 3))) (meta x))))
+
+(defn- unboxed-value
+  "The value of boxing call `x`, (W/valueOf v), as Java boxes it bare: a Long's literals are longs."
+  [x]
+  (let [v (second x)]
+    (if (and (= "Long" (str/replace (namespace (first x)) #"^java\.lang\." "")) (literal-cond? v)) (long-literals v) v)))
+
 (defn- long-literal-text
   "Form `x` where Java needs a long: integer literals (also those of a conditional) as longs."
   [env x min]
   (cond
     (integer? x) (wrap (int-lit x true) min)
-    (and (is? x 'if) (= 4 (count x)) (integer? (nth x 2)) (integer? (nth x 3)))
-    (wrap (e P-COND (str (ex-text env (second x) P-OR) " ? " (int-literal (nth x 2) true) " : " (int-literal (nth x 3) true))) min)
+    (literal-cond? x) (ex-text env (long-literals x) min)
     :else (ex-text env x min)))
 
 (defn- operand
@@ -1256,7 +1275,8 @@
 (defn- negate-text [env a long?]
   (if (integer? a)
     (str "-(" (int-literal a long?) ")")
-    (unary-text "-" (ex env a))))
+    (let [a (if (and long? (literal-cond? a)) (long-literals a) a)]
+    (unary-text "-" (ex env a)))))
 
 (defn- floating? [env x]
   (or (float? x) (contains? #{"double" "float" "java.lang.Double" "java.lang.Float"} (type-of env x))))
@@ -1266,7 +1286,7 @@
         ;; queue 610: an operator on a double or float operand promotes the other to it, so an integer literal there (also a
         ;; conditional of them) is the source's int, not a long (1E100 + (c ? 1 : 2): i2d, not l2d; t03380)
         fl? (and (long-ops op-name) (or (floating? env a) (floating? env b)))
-        a-t (cond (and (long-shifts op-name) (integer? a)) (wrap (int-lit a true) p)
+        a-t (cond (and (long-shifts op-name) (literal-cond? a)) (long-literal-text env a p)
                   fl? (ex-text env a p)
                   :else (operand env op-name a p))
         b-t (if fl? (ex-text env b (inc p)) (operand env op-name b (inc p)))]
@@ -1567,7 +1587,7 @@
    (let [raw-recv? (:raw-recv env)
          recv-call? (:recv-call env)
          env (dissoc env :raw-recv :recv-call)
-         ats (mapv (fn [a] (if (integer? a) :int-literal (type-of env a))) args)]
+         ats (mapv (fn [a] (if (literal-cond? a) :int-literal (type-of env a))) args)]
    (str "(" (str/join ", " (map-indexed (fn [i a]
                                           (let [a (verifier-hint-arg env (arg-form a))
                                                 ;; an erasure cast of a generic value for a parameter that
@@ -1578,6 +1598,8 @@
                                                     a)]
                                             (cond
                                               (and (integer? a) (long-literal-arg? cands i ats)) (int-literal a true)
+                                              (and (seq? a) (literal-cond? a) (long-literal-arg? cands i ats))
+                                              (ex-text env (long-literals a) P-ASSIGN)
                                               ;; a pinned call's integer literal for its pin's long parameter: 1L, the
                                               ;; overload the pin records (sb.insert(0, 1L) pinned ^[int long]; written 1,
                                               ;; javac takes insert(int, int): t04669, t04675); a long parameter's widened
@@ -1623,10 +1645,7 @@
                                                          w (str "java.lang." (str/replace (namespace (first a)) #"^java\.lang\." ""))]
                                                      (and p (string? p) (not (prim-names p)) (not= p w) (some #{p} (supertypes w)))))
                                               (str "(" (jtype-text (:scope env) (param-at (first cands) i)) ") "
-                                                   (if (and (integer? (second a))
-                                                            (= "Long" (str/replace (namespace (first a)) #"^java\.lang\." "")))
-                                                     (int-literal (second a) true)
-                                                     (ex-text env (second a) P-UNARY)))
+                                                   (ex-text env (unboxed-value a) P-UNARY))
                                               ;; ^W (W/valueOf x): javac's boxing of a primitive argument,
                                               ;; hinted with its box (a type variable's parameter); written
                                               ;; out, valueOf reads back unhinted (the source's own call)
@@ -1639,7 +1658,7 @@
                                                    ;; the converter hints its own boxing alone, of a primitive
                                                    (not (string? (second a)))
                                                    (let [pt (type-of env (second a))] (or (nil? pt) (prim-names pt))))
-                                              (ex-text env (second a) P-ASSIGN)
+                                              (ex-text env (unboxed-value a) P-ASSIGN)
                                               (vector? (tvar-arg-cast env a cands i))
                                               (str "(" (second (tvar-arg-cast env a cands i)) ") " (ex-text env (nth a 2) P-UNARY))
                                               (tvar-arg-cast env a cands i) (str (tvar-arg-cast env a cands i) (ex-text env a P-UNARY))
@@ -2519,8 +2538,8 @@
   "The branches of a ?: as Java writes them: a primitive the converter boxed because the other
   branch is a reference (javac boxes it there too) loses its valueOf."
   [env a b]
-  [(if (and (boxing-call? a) (non-wrapper-ref? env b)) (second a) a)
-   (if (and (boxing-call? b) (non-wrapper-ref? env a)) (second b) b)])
+  [(if (and (boxing-call? a) (non-wrapper-ref? env b)) (unboxed-value a) a)
+   (if (and (boxing-call? b) (non-wrapper-ref? env a)) (unboxed-value b) b)])
 
 (defn- promoted-branches
   "The branches of a ?: without the widening the converter wrote for its binary numeric promotion, ^:promoted
@@ -2535,8 +2554,11 @@
                       (if (and (seq? y) (#{"if" "if-not"} (str (head y))) (instance? arbace.lang.IObj y))
                         (vary-meta y assoc ::paren true)
                         y))
-                    x))]
-    [(w a) (w b)]))
+                    x))
+        ;; the literal beside a branch promoted to long is the source's long, which promoted it: i > 3 ? 1L : 'c'
+        long? (fn [x] (and (is? x 'long) (:promoted (meta x))))
+        l (fn [x other] (if (and (literal-cond? x) (long? other)) (long-literals x) (w x)))]
+    [(l a b) (l b a)]))
 
 (defn- paren-text
   "Branch `x`'s text at precedence `p`, in parentheses when promoted-branches marked it ::paren."
@@ -2550,6 +2572,19 @@
 
 (declare pattern-text)
 
+(defn- static-qualifier?
+  "In (do a (C/m ...)) or (do a C/f), is `a` the expression Java reaches C's static member `m` through, a.m(...)? Not a
+  primitive's or an array's, nor another class's: that is two statements, a; C.m(...);, and a.m(...) would be refused or be
+  a's class's own m (java-layout-1224)."
+  [env a m]
+  (let [t (type-of env a)
+        c (class-binary (:scope env) (symbol (namespace m)))]
+    (cond
+      (nil? t) true
+      (or (prim-names t) (str/ends-with? t "[]")) false
+      (or (nil? c) (= t c) (nil? (decl-of t))) true
+      :else (boolean (some #{c} (supertypes t))))))
+
 (defn- expr-form?
   "Can form `x` be written as a Java expression?"
   [env x]
@@ -2559,7 +2594,10 @@
     (case (str (head x))
       ("let") (boolean (expand-temps env x))
       ;; (do obj (C/m ...)) and (do obj C/f): obj.m(...), obj.f
-      ("do") (and (= 3 (count x)) (expr-form? env (nth x 1)) (not (prim-names (type-of env (nth x 1))))
+      ("do") (and (= 3 (count x)) (expr-form? env (nth x 1))
+                  (let [l (nth x 2)
+                        h (if (seq? l) (first l) l)]
+                    (or (not (symbol? h)) (nil? (namespace h)) (static-qualifier? env (nth x 1) h)))
                   (let [l (nth x 2)]
                     (or (and (symbol? l) (namespace l))
                         (and (seq? l) (symbol? (first l)) (namespace (first l))
@@ -3088,7 +3126,7 @@
           (e P-UNARY (negate-text env (first args) true))
           (= "bit-not-int" hn) (e P-UNARY (unary-text "~" (ex env (first args))))
           (= "bit-not" hn)
-          (e P-UNARY (unary-text "~" (if (integer? (first args)) (int-lit (first args) true) (ex env (first args)))))
+          (e P-UNARY (unary-text "~" (if (literal-cond? (first args)) (ex env (long-literals (first args))) (ex env (first args)))))
           (incs hn) (e P-ADD (str (ex-text env (first args) P-ADD) (if (= "++" (incs hn)) " + 1" " - 1")))
           (conversions hn)
           (let [a (first args)
@@ -3115,7 +3153,7 @@
               (and (= t "double") (number? a)) (e P-PRIMARY (double-literal a))
               ;; (long 1): only the converter's literal branches of an int ?: in a compound
               ;; assignment to a long (javac's constants of the operator's type)
-              (and (= t "long") (integer? a) (= hn "long")) (int-lit a false)
+              (and (= t "long") (integer? a) (= hn "long")) (int-lit a (boolean (::long-literal (meta x))))
               (and (= hn "unchecked-int") (integer? a) (> a Integer/MAX_VALUE) (<= a 0xFFFFFFFF))
               (e P-PRIMARY (if-let [tk (get *radix* (bigint a))] (radix-java tk) (str "0x" (Long/toHexString (long a)))))
               (and (= hn "unchecked-long") (integer? a) (> a Long/MAX_VALUE))
@@ -3212,9 +3250,9 @@
             (cond
               ;; obj.staticMethod(): (do obj (C/m args)), obj.STATIC: (do obj C/f)
               (and (= 2 (count args)) (seq? b) (namespace (head b)) (not (str/starts-with? (name (head b)) "."))
-                   (not (prim-names (type-of env a))))
+                   (static-qualifier? env a (head b)))
               (call-text env (ex-text env a P-POSTFIX) (name (head b)) (head b) (rest b))
-              (and (= 2 (count args)) (symbol? b) (namespace b) (not (prim-names (type-of env a))))
+              (and (= 2 (count args)) (symbol? b) (namespace b) (static-qualifier? env a b))
               (e P-POSTFIX (str (ex-text env a P-POSTFIX) "." (ident (name b))))
               :else (fallback-expr env x)))
           ;; a condition with patterns, folded back into its && and || (fold-cond)

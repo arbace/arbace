@@ -3,7 +3,7 @@
 #   1. test/repr/java/java/sample/OnceElse.java with two comments a line, and on one line, gives the forms of
 #      test/repr/java/expected (its once labels are decided on its tokens, not on its text);
 #   2. test/repr/java/layout/lay/Esc.java, its words and numbers in Unicode escapes, gives the forms of the text decoded;
-#   3. Num.java (constants that keep their casts) and Tr.java there, printed anew and read again, give the same forms.
+#   3. Num.java and Lng.java (constants that keep their types), Qual.java and Tr.java there, printed anew and read again, give the same forms.
 # Usage: test/repr/java/layout.bash [WORK-DIR] (default .tmp/repr-java-layout); on javac's tool executable (bin/repr-java).
 # Exit status: 0 when all hold.
 set -uo pipefail
@@ -37,8 +37,8 @@ read_forms esc "$work/esc" && read_forms dec "$work/dec" && for f in "" .native;
 if read_forms lay "$root/test/repr/java/layout"; then
   bin/repr-java print --quiet --layout lines "$work/f/lay" "$work/p" > "$work/print.log" 2>&1 ||
     { echo "layout: not printed ($work/print.log)"; status=1; }
-  read_forms again "$work/p" && for f in Num Tr; do same "anew-$f" "$work/f/lay/lay/$f.ae" "$work/f/again/lay/$f.ae"; done
+  read_forms again "$work/p" && for f in Lng Num Qual Tr; do same "anew-$f" "$work/f/lay/lay/$f.ae" "$work/f/again/lay/$f.ae"; done
 fi
-[ "$n" = 8 ] || { echo "layout: $n of 8 comparisons made"; status=1; }
+[ "$n" = 10 ] || { echo "layout: $n of 10 comparisons made"; status=1; }
 [ $status = 0 ] && echo "layout: $n comparisons, 0 differ"
 exit $status
