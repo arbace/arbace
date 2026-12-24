@@ -39,6 +39,7 @@
     ^{:line 39} [39 (lit _ -1 0)] ; getpid
     ^{:line 40} [186 (lit _ -1 0)] ; gettid
     ^{:line 41} [110 (lit _ -1 0)] ; getppid
+    [218 (lit _ -1 0)] ; set_tid_address: the thread's id (emu-signals-1224: every program of a libc ended its comparison there)
     ^{:line 42} [63 (lit _ 0 390)] ; uname
     ^{:line 43} [204 (lit _ 2 -1)] [18 ; sched_getaffinity(pid, len, mask)
     ;; queue 310: the calls whose effect on the file system is not to be made twice (both processes act on the same files): pwrite64
@@ -71,6 +72,8 @@
     ^{:line 97 :tag uint64} stackLo
     ^{:line 98 :tag bool} stepping
     ^{:line 99 :tag uint64} sinceMem
+    ^bool unsettled ; the native's registers are those of a wait a signal interrupted, its frame yet to settle them (interrupted)
+    ^int passOn ; a signal the native ignores and ptrace stopped it with, given to it at the next step (ignored)
     ^{:line 100 :tag uint64} lastSys ; the step mode's last system call's number
     ^{:line 101 :tag (slice (array 2 uint64))} shared ; queue 310: the shared file mappings' base and size (refreshShared)
     ^{:line 102 :tag (map uint64 (array 2 uint64))} cpuidAt)) ; x86-print: the sys mode's patched cpuid sites: address -> its length, its first byte
@@ -194,12 +197,20 @@
 
 
           (return (conv int64 nret) true))
-        (case [(and (== sn 62) (== (aget a 0) (conv uint64 (.-Pid (.-t l)))))] ; kill of the native's pid (getpid's answer copied): the process itself
-          (let [(values r _) (.Syscall (.-k l) 62 0 (aget a 1) 0 0 0 0)]
-            (return r true)))
-        (case [(and (== sn 200) (== (aget a 0) (conv uint64 (.-Pid (.-t l)))))] ; tkill of the native's thread (gettid's answer copied): crt's (emu-top-1224)
-          (let [(values r _) (.Syscall (.-k l) 200 (conv uint64 (.Tid (.-Sys (.-k l)))) (aget a 1) 0 0 0 0)]
-            (return r true)))
+        (case [(.toSelf l sn a)] ; a signal to the process itself by the native's ids (getpid's and gettid's answers copied): crt's own
+          ;; the program's end by it is handed on (emu-signals-1224: it was dropped, and "equal, status 0" said of a program that died by 138)
+          (let [me (conv uint64 (.Pid (.-Sys (.-k l))))
+                ti (conv uint64 (.Tid (.-Sys (.-k l))))
+                b a]
+            (switch sn
+              (case [200] (aset b 0 ti))
+              (case [62 129] (aset b 0 me))
+              (default
+                (set! (values (aget b 0) (aget b 1)) (values me ti))))
+            (let [(values r exit) (.Syscall (.-k l) sn (aget b 0) (aget b 1) (aget b 2) (aget b 3) (aget b 4) (aget b 5))]
+              (when (not injEnd)
+                (set! (.-sigEnd (.-c l)) exit))
+              (return r true))))
         (case [(and (== sn 9) (>= (conv int64 nret) 0) (not (.-stepping l)))] ; mmap at the native's address
           (let [(values r _) (.Syscall (.-k l) 9 nret (aget a 1) (aget a 2) (bit-or (aget a 3) 0x10) (aget a 4) (aget a 5))]
             (return r true)))
@@ -214,6 +225,24 @@
           (return r true)))
 
       (return 0 false))))
+
+
+(go/method toSelf "toSelf is whether system call sn sends a signal to the native itself by its own ids: kill, tkill, tgkill, rt_sigqueueinfo and
+rt_tgsigqueueinfo.\n" ^bool [^{:tag (* lockstep)} l ^uint64 sn ^{:tag (array 6 uint64)} a]
+  (let [p (conv uint64 (.-Pid (.-t l)))]
+    (switch sn
+      (case [62 129 200]
+        (return (== (aget a 0) p)))
+      (case [234 297]
+        (return (and (== (aget a 0) p) (== (aget a 1) p)))))
+    false))
+
+
+(go/method interrupted "interrupted is whether the native's result nret is a wait a signal interrupted, as ptrace shows it before the kernel has settled it (-ERESTARTSYS,
+-ERESTARTNOINTR, -ERESTARTNOHAND, -ERESTART_RESTARTBLOCK), while x86i has the signal's frame to make: the two frames' registers, compared
+whole (deliver), say whether the call answers EINTR or is made again.\n" ^bool [^{:tag (* lockstep)} l ^uint64 nret]
+  (let [v (conv int64 nret)]
+    (and (or (== v -512) (== v -513) (== v -514) (== v -516)) (!= (.PendingSignal (.-c l)) 0))))
 
 
 ^{:go/end 249} (go/method noteShared "noteShared records a shared file mapping at its mmap (the native's address nret) and forgets the ones under munmap\nor a MAP_FIXED (queue 310); sysHook's and the step mode's layoutHook's, which makes mmap itself.\n" [^{:tag (* lockstep)} l ^uint64 sn ^{:tag (array 6 uint64)} a ^uint64 nret]
@@ -340,6 +369,7 @@
                     (return nil err))
 
                   (when (== ns emu/StopExit)
+                    (set! (.-SysHook c) (.sysHook l n 0)) ; a kill's by the native's pid
                     (when [r (.Step c)] (and (!= r stopExit) (!= r stopSignal))
                       (return (.fail l "system call %d ended the native (%d); x86i went on" n (.-Status t))))
 
@@ -357,7 +387,7 @@
                       (when (!= r stepOK)
                         (return (.fail l "system call %d: x86i stopped (%d) where the native went on" n r)))
 
-                      (when (!= (aget (.-R c) 0) nret)
+                      (when (and (!= (aget (.-R c) 0) nret) (not (.interrupted l nret)))
                         (return (.fail l "system call %d%v: result native %#x, x86i %#x" n args nret (aget (.-R c) 0))))
 
                       (when (and (>= (.-StepFrom (.-opts l)) 0) (>= (.-Syscalls (.-res l)) (.-StepFrom (.-opts l))) (.-Step (.-opts l)))
@@ -413,12 +443,28 @@
   nil)
 
 
+(go/method ignored "ignored is whether the native's stop is a signal whose action discards it, which ptrace shows all the same and x86i, rightly, does not
+have: it is given back to the native.\n" ^bool [^{:tag (* lockstep)} l]
+  (let [sig (.-Sig (.-t l))
+        h (.-Handler (aget (.-Act (.-c l)) sig))]
+    (when (or (== sig (.-Signal (.-c l))) (!= (.PendingSignal (.-c l)) 0))
+      (return false))
+    (when (and (.-stepping l) (> (.-SigCode (.-t l)) 0) (or (== sig SIGILL) (== sig SIGTRAP) (== sig SIGBUS) (== sig SIGFPE) (== sig SIGSEGV)))
+      (return false)) ; a trap's own: forced, whatever its action
+    (or (== h 1) (and (== h 0) (or (== sig 17) (== sig 18) (== sig 23) (== sig 28)))))) ; SIGCHLD, SIGCONT, SIGURG, SIGWINCH
+
+
 ^{:go/end 458} (go/method sysResume "sysResume resumes the native to its next stop (Resume), each patched cpuid's int3 answered with x86i's model\n(CpuidModel: EAX, EBX, ECX and EDX set, RIP past the instruction) and the native resumed (x86-print).\n" [^{:tag (* lockstep)} l] :results [int error]
 
 
-  (let [t (.-t l)]
+  (let [t (.-t l)
+        pass 0]
     (while true
-      (let [(values ns err) (.Resume t 0)]
+      (let [(values ns err) (.Resume t pass)]
+        (set! pass 0)
+        (when (and (== err nil) (== ns emu/StopSignal) (.ignored l))
+          (set! pass (.-Sig t))
+          (continue))
         (when (or (!= err nil) (!= ns emu/StopSignal) (!= (.-Sig t) (conv int sys/SIGTRAP)))
           (return ns err))
 
@@ -481,9 +527,10 @@
             (when (!= err nil)
               (return nil err))
 
-            (when (or (!= ns emu/StopSignal) (!= (.-Sig t) sig) (!= (.-Rip native) rip))
+            (when (or (!= ns emu/StopSignal) (!= (.-Sig t) sig) (and (!= (.-Rip native) rip) (not (.-unsettled l))))
               (return (.stepFail l rip "signal %d pending in x86i; the native stopped (%d) with signal %d at %#x" sig ns (.-Sig t) (.-Rip native))))
 
+            (set! (.-unsettled l) false)
             (when [(values r err) (.deliver l rip)] (or (!= r nil) (!= err nil))
               (return r err))
 
@@ -494,9 +541,13 @@
           (let [isSys (and (!= in nil) (== (.-fam in) famMisc) (== (.-Mnem in) "syscall"))
               ^{:line 516} isRep (and (!= in nil) (== (.-fam in) famString) (!= (.-Rep in) 0))
               ^{:line 517} info (or (== in nil) (== (.-Mnem in) "int3") (== (.-fam in) famNone))
-              (values ns err) (.StepOnce t 0 info)]
+              (values ns err) (.StepOnce t (.-passOn l) info)]
+            (set! (.-passOn l) 0)
             (when (!= err nil)
               (return nil err))
+            (while (and (== ns emu/StopSignal) (== (.-Rip native) rip) (.ignored l)) ; one sent before: the instruction has not run
+              (when [(set! (values ns err) (.StepOnce t (.-Sig t) info))] (!= err nil)
+                (return nil err)))
 
             (while (and isRep (== ns emu/StopStep) (== (.-Rip native) rip)) ; a rep instruction traps after each iteration
               (when [(set! (values ns err) (.StepOnce t 0 false))] (!= err nil)
@@ -505,6 +556,7 @@
 
             (when isSys
               (when (== ns emu/StopExit)
+                (set! (.-SysHook c) (.sysHook l (aget (.-R c) 0) 0))
                 (when [r (.Step c)] (and (!= r stopExit) (!= r stopSignal))
                   (return (.stepFail l rip "the system call ended the native (%d); x86i went on" (.-Status t))))
 
@@ -537,7 +589,16 @@
                 (return (.-res l) nil))
 
               (switch
+                (case [(and (== ns emu/StopStep) (== xs stepOK) isSys (.interrupted l (.-Rax native)))]
+                  (inc! (.-Stepped (.-res l)))
+                  (set! (.-unsettled l) true)
+                  (set! (.-R11 native) bit-and-not TF) ; the step's own trace flag, saved in R11: not in the frame (compare)
+                  (when [err (.SetRegs t)] (!= err nil)
+                    (return nil err))
+                  (continue))
                 (case [(and (== ns emu/StopStep) (== xs stepOK))])
+                (case [(and (== ns emu/StopSignal) (== xs stepOK) isSys (.ignored l))] ; after a system call, at its next instruction
+                  (set! (.-passOn l) (.-Sig t)))
                 (case [(and (== ns emu/StopSignal) (== xs stopSignal))]
                   (when (!= (.-Sig t) (.-Signal c))
                     (return (.stepFail l rip "the native raised signal %d, x86i %d (%s)" (.-Sig t) (.-Signal c) (.-Reason c))))
@@ -561,8 +622,9 @@
                   (return (.finish l)))
                 (case [(and (== ns emu/StopSignal) (== xs stepOK) (== (.PendingSignal c) (.-Sig t)))] ; a kill's: the instruction's effects, then the handler
                   (inc! (.-Stepped (.-res l)))
-                  (when [(values r err) (.compare l rip in isSys)] (or (!= r nil) (!= err nil))
-                    (return r err))
+                  (when (not (and isSys (.interrupted l (.-Rax native))))
+                    (when [(values r err) (.compare l rip in isSys)] (or (!= r nil) (!= err nil))
+                      (return r err)))
 
                   (when [(values r err) (.deliver l (.-RIP c))] (or (!= r nil) (!= err nil))
                     (return r err))
@@ -583,7 +645,9 @@
               ;; single-stepping's artifact: each step's trap is a SIGTRAP the kernel forces, unblocking SIGTRAP when it is blocked
               ;; (in its handler), so the native never keeps it blocked across a step; and it is the thread's last trap (#DB: its
               ;; number 1, error code 0, which a later frame shows); x86i's mask and trap state follow
-              (set! (.-Mask c) bit-and-not (bit SIGTRAP))
+              (when (!= (bit-and (.-Mask c) (bit SIGTRAP)) 0)
+                (.SetMask (.-Sys (.-k l)) (bit-and-not (.-Mask c) (bit SIGTRAP)))
+                (.syncMask c))
               (set! (values (.-trapno (.-trap c)) (.-err (.-trap c))) (values 1 0))
               (when (!= in nil)
                 (switch (.-Mnem in)
@@ -981,6 +1045,12 @@ call; the native stops with that signal before its next instruction, and ends by
         (values ns err) (.Resume t 0)]
     (when (!= err nil)
       (return nil err))
+    ;; the frames made before the end (a handler's that does not block the signal that ends): no instruction of theirs runs
+    (range [_ n (.-notes c)]
+      (when (or (!= ns emu/StopSignal) (!= (.-Sig t) (.-sig n)))
+        (return (.fail l "x86i ended by signal %d after signal %d's frame; the native stopped (%d) with signal %d" (.-Signal c) (.-sig n) ns (.-Sig t))))
+      (when [(set! (values ns err) (.Resume t (.-Sig t)))] (!= err nil)
+        (return nil err)))
     (when (or (!= ns emu/StopSignal) (!= (.-Sig t) (.-Signal c)))
       (return (.fail l "x86i ended by signal %d at %#x; the native stopped (%d) with signal %d" (.-Signal c) (.-RIP c) ns (.-Sig t))))
     (when [(values _ err) (.Resume t (.-Sig t))] (!= err nil)
@@ -994,7 +1064,7 @@ call; the native stops with that signal before its next instruction, and ends by
       ^{:line 999} sig (.-Signal c)]
     (when (== sig 0)
       (set! sig (.PendingSignal c))
-      (.TakePending c sig))
+      (.TakePending c))
 
     (let [(values ns err) (.StepOnce t sig false)]
       (when (!= err nil)
