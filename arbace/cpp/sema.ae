@@ -7809,7 +7809,7 @@
   (when (and (checking?) (not *ce-in-call*) (not *ce-fold*))
     (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/top (some-> *ce-pos* deref)}))))
 
-(declare ce-loop-limit! ce-undefined? ce-lv ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
+(declare ce-loop-limit! ce-undefined? ce-lv ce-const-object ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
 
 (def ^:dynamic *ce-analyzing*
   "h-cpp-read: the functions whose bodies a constant evaluation is analyzing (their ids), so that a call of one from within
@@ -8185,7 +8185,9 @@
                      (if (checking?)
                        (ce-sure! "the value of '" (:name v) "' is not usable in a constant expression (used in its own initializer)")
                        (not-constant "a variable in its own initializer")))
-                   (if (and v (:c (:ty v)) init (or (abi/integral? (:ty v)) (:constexpr v) (and *ce-fold* (abi/floating? (:ty v)))))
+                   (if (and v (:c (:ty v)) init (or (abi/integral? (:ty v)) (:constexpr v) (and *ce-fold* (abi/floating? (:ty v)))
+                                               ;; (cpp-diff-5-1224, the code generator: a constexpr pointer or floating variable of namespace or class scope)
+                                               (and (:cg-constexpr v) *ce-manifest* (not *ce-gaddr*) (not (checking?)))))
                      ;; (its initializer manifestly constant-evaluated: the variable is usable in constant expressions, CP378 (a))
                      (ce-wrap (:ty v) (let [ix (rv (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))] (analyze {:scope (or (:def-scope v) *root*)} init)))]
                                         ;; (cpp-small, H: a const variable, not constexpr, whose initializer is surely not constant:
@@ -8465,6 +8467,7 @@
                                      ;; invocation returns folds back to it, imm-fold)
                                      {::base (into cs (repeat (max 0 (- n (count cs))) 0)) ::i 0 ::lit a})
                   (and (= :var (:op a)) (contains? env (:id a)) (vector? @(get env (:id a)))) {::base (get env (:id a)) ::i 0}
+                  (and (= :var (:op a)) (not (contains? env (:id a))) (ce-const-object (:id a))) {::base (ce-const-object (:id a)) ::i 0}
                   ;; (cpp-def, the checker: a constexpr array of static storage duration, its elements its initializer's values
                   ;; ([expr.const]/4, usable in constant expressions): ubsan/pr63956.C's fn5 (m1, 4), m1[4] outside its bounds)
                   (and (checking?) (= :var (:op a)) (not (contains? env (:id a)))
@@ -9091,6 +9094,26 @@
   (if (= from to) []
       (some (fn [b] (when-let [p (ce-base-path (:cls b) to)] (into [[:b (:cls b)]] p))) (:bases (abi/cls from)))))
 
+(declare global-init)
+
+(defn- ce-const-object
+  "cpp-diff-5-1224 (the code generator, a manifestly constant-evaluated expression): the cell of the constexpr array or class object `id` ([expr.const]/4: usable in constant expressions), its initializer's value, or nil. One cell a variable, so
+  that two pointers into it are into one object."
+  [id]
+  (when (and *ce-manifest* (not *ce-gaddr*) (not (checking?)))
+    (let [v (var* id)]
+      (when (and (not (abi/ref? (:ty v)))
+                 (or (:ce-linit v) (and (or (:constexpr v) (:cg-constexpr v)) (map? (:sinit v)) (not= :none (:i (:sinit v))))
+                     (and (:cg-constexpr v) (#{:global :member-static} (:storage v)) (or (:ginit v) (:init v)) (not= :none (:i (:ginit v)))))
+                 (let [u (abi/unq (:ty v))] (or (and (abi/arr? u) (:n u)) (abi/class? u))) (not (contains? *vci-active* id)))
+        (let [c (or (:ce-cell v)
+                    (let [i (binding [*vci-active* (conj *vci-active* id)] (or (:ce-linit v) (:sinit v) (:ginit v) (global-init id)))
+                          c (atom (binding [*ce-in-call* true *vci-active* (conj *vci-active* id)] (ce-init (:ty (var* id)) i {})))]
+                      (upd-var! id assoc :ce-cell c)
+                      c))]
+          (when *ce-const* (swap! *ce-const* conj c))
+          c)))))
+
 (defn- ce-lv
   "CP378 (a): the location of the glvalue `e` (a local, a member, a base subobject, an object through a pointer or a
   reference, a temporary)."
@@ -9123,6 +9146,7 @@
                ;; (cpp-rt-own4, the code generator: a constexpr object of class type of namespace or class scope, usable in
                ;; constant expressions ([expr.const]/4), its initializer's value as the checker's: <chrono>'s `inline constexpr
                ;; month January{1}` in tzdb.cc's year::min()/January/1, whose POD local clang initializes from a constant)
+               (ce-const-object (:id e)) {::cell (ce-const-object (:id e)) ::path []}
                (and (not (checking?)) (:cg-constexpr v) (#{:global :member-static} (:storage v)) (map? (:ginit v)) (not= :none (:i (:ginit v)))
                     (not (abi/ref? (:ty v))) (abi/class? (abi/unq (:ty v))))
                (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (:ginit v) {})))]
@@ -9788,6 +9812,7 @@
              v (binding [*ce-manifest* manifest *ce-wide* (boolean (wide? t))] (ce-eval e))]
          (cond (abi/floating? t) {:op :float :v (double v) :ty t :cat :pr}
                (wide-value? v) {:op :int :v (wide-literal v) :ty t :cat :pr}
+               (not (number? v)) nil ; (a pointer into an object: no literal)
                :else {:op :int :v (long v) :ty t :cat :pr}))
        (catch arbace.lang.ExceptionInfo x (when-not (:codegen/not-constant (ex-data x)) (when-not (:codegen/refused (ex-data x)) (throw x))) nil))))
 
@@ -21568,6 +21593,9 @@
                            ;; function among 0"; declare-local!'s :init, its type then not deduced)
                            (when (and (not (checking?)) (not pre) (init-kid d) (nil? (:init (var* id))) (map? t) (:c t) (abi/integral? (abi/unq t)))
                              (upd-var! id assoc :init (init-kid d) :def-scope (:scope ctx)))
+                           ;; (and a constexpr array or class object its initializer as analyzed, ce-const-object's: `il<l[1]>`)
+                           (when (and (not (checking?)) (:constexpr d) (map? init) (map? t) (not (abi/ref? t)))
+                             (let [u (abi/unq (:ty (var* id)))] (when (or (abi/arr? u) (abi/class? u)) (upd-var! id assoc :ce-linit init))))
                            (when (and (checking?) (:constexpr d) (map? init) (abi/class? (abi/unq t)))
                              (upd-var! id assoc :cx-linit init))
                            (cond-> {:s :decl :var id :init init} (and (checking?) (:range d)) (assoc :cx-at (:range d))))))

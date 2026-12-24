@@ -2589,6 +2589,21 @@
             (and (symbol? f) (nil? (namespace f)) (re-matches #"[A-Za-z_]\w*" (name f))) {:kind "DeclRefExpr" :referencedDecl {:name (name f)}}
             :else nil)))
 
+(defn- const-arg
+  "const-form's value of a non-type template argument's form `f`; in the code generator, one its text's reader refuses is evaluated from the
+  expression as the parser kept it (cpp-diff-5-1224: `il<sizeof((N + ...))>`, a call of a function template)."
+  [scope f]
+  (if (sema/checking?) (const-form scope f)
+    (try (const-form scope f)
+         (catch arbace.lang.ExceptionInfo x
+           (let [n (get sema/*decltypes* (str "ntt:" (pr-str f)))]
+             (or (when (and n (not (:cx/sure-drop (ex-data x))))
+                   (or (try (sema/const-int scope n) (catch arbace.lang.ExceptionInfo _ nil))
+                       ;; (an element of a constexpr array, `k[2]`: the constant evaluator's)
+                       (try (let [r (sema/ce-try (sema/rv (sema/analyze {:scope scope :statics (atom [])} n)) true)] (when (= :int (:op r)) (:v r)))
+                            (catch arbace.lang.ExceptionInfo _ nil))))
+                 (throw x)))))))
+
 (defn- var-mangled [id] (let [v (sema/var* id) m (abi/mangle-var v)] (if (str/starts-with? m "_Z") m (str "_Z" (abi/source-name m)))))
 
 (defn- constrained!
@@ -2950,7 +2965,7 @@
             (cx-class-object-arg scope f pt)
             (cx-member-pointer-arg scope f pt)
             (do (cx-value-arg-text! f pt)
-                (value-arg (if-some [c (cx-class-targ scope f pt)] c (const-form scope f)) (:name p) pt)))))))
+                (value-arg (if-some [c (cx-class-targ scope f pt)] c (const-arg scope f)) (:name p) pt)))))))
 
 (defn- node-arg
   "A TemplateArgument node's argument for the parameter `p` (an explicit specialization's)."
@@ -3243,7 +3258,7 @@
                                                                   (catch arbace.lang.ExceptionInfo _ nil))
                                                              scope))
                                                        p)]
-                                    (mapv #(if (typed-param? pt) (nttp-arg % pt pat) (value-arg (const-form % pat) nil pt)) (elementwise scope epacks)))
+                                    (mapv #(if (typed-param? pt) (nttp-arg % pt pat) (value-arg (const-arg % pat) nil pt)) (elementwise scope epacks)))
                                   (seq packs) (vec (:elems (second (first packs))))
                                   :else
                                   ;; (CP338 (a): the parameter's type in the template's own scope, as resolve-arg's: IT's
@@ -10669,7 +10684,7 @@
                                                  ;; std::size_t, [dcl.array]/1, [expr.const]/12: a variable of class type converted by
                                                  ;; its conversion function, cx-class-targ's, init/new43.C's `new char [2][s3]`)
                                                  (when (sema/checking?) (cx-class-targ scope f abi/ulong*))
-                                                 (const-form scope f))] (if (map? v) v (long v))))
+                                                 (const-arg scope f))] (if (map? v) v (long v))))
          ;; (cpp-last-f: a placement deallocation function template's specialization for the allocation function's parameter
          ;; types `ptys`, deduced as [temp.deduct.decl]/1 asks (the types as the arguments' types, deduce-call), or nil: sema's
          ;; find-allocation, [expr.new]/30.1)
