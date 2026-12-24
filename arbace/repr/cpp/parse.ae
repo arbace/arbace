@@ -14,11 +14,13 @@
   parser cannot read is a node of kind \"NativeDecline\" over its text, which the converter writes as a text form
   and counts."
   (:require [arbace.repr.c.lex] ; (named in full below; first, so that this namespace loads alone)
+            [arbace.repr.c.pp :as pp]
             [arbace.repr.cpp.lit :as lit]
             [arbace.repr.cpp.scope :as sc]
             [arbace.repr.cpp.sema :as sema]
             [arbace.repr.cpp.skim :as skim]
             [arbace.repr.cpp.stack :as stk]
+            [arbace.repr.cpp.types :as ct]
             [arbace.string :as str]
             [arbace.cpp.nfc :as nfc] [arbace.cpp.uname :as uname])
   (:import [arbace.repr.c.lex Tok CFile]
@@ -89,6 +91,12 @@
   (let [n (.length src)]
     (loop [i o] (if (and (< i n) (let [c (.charAt src (int i))] (or (Character/isLetterOrDigit c) (= c \_) (= c \$) (> (int c) 127)))) (recur (inc i)) (max 1 (- i o))))))
 
+(def ^:dynamic *packs*
+  "cpp-pack-1223: an atom tokens sets, when bound, to the #pragma pack states, [[TOKEN LIMIT-or-nil] ...]: the limit in force from that token
+  on, whatever file or macro the pragma and the token came from, as g++'s, whose pragma is a token of the stream. parse-unit reads it.
+  Its metadata's :others: the texts of the other marked pragmas, weak's and redefine_extname's (arbace.repr.c.pp/marked)."
+  nil)
+
 (def ^:dynamic *spellings*
   "queue 577: an atom tokens sets, when bound, to a long array of each token's spelling offset in the main file (-1: none)."
   nil)
@@ -119,10 +127,16 @@
         ;; elsewhere, else -1, arbace.repr.c.lex/*spelling*'s)
         spo (when *spellings* (ArrayList.))
         sp (volatile! -1)
+        pack (volatile! {:pack nil :stack ()}) packs (volatile! []) others (volatile! [])
         add (fn [k ^String s o n f mac glue] (.add out (T. k s (long o) (long n) f mac glue @scr)) (when spo (.add spo @sp)))]
     (doseq [^Tok t pp-toks]
       (let [ch (.-ch t)]
-        (when-not (or (= ch \space) (= ch \newline))
+        (when (= ch :PRAGMA-MARK)
+          (if-not (re-find #"^\s*pack\b" (.-src t))
+            (vswap! others conj (str/trim (.-src t)))
+            (do (vswap! pack pp/pack-step (.-src t))
+                (vswap! packs conj [(.size out) (:pack @pack)]))))
+        (when-not (or (= ch \space) (= ch \newline) (= ch :PRAGMA-MARK))
           (when spo
             (vreset! sp (let [^Tok r (arbace.repr.c.lex/spelling t)
                               ^CFile rf (when r (.-pf r))]
@@ -159,7 +173,11 @@
     (let [^T l (when (pos? (.size out)) (.get out (dec (.size out))))]
       (.add out (T. :eof "" (if l (+ (.-o l) (.-n l)) 0) 0 main nil nil nil)))
     (when spo (.add spo -1) (reset! *spellings* (long-array spo)))
+    (when *packs* (reset! *packs* (with-meta @packs {:others @others})))
     (.toArray out)))
+
+(defn- pack-at "The #pragma pack limit in force at the token `i` (*packs*), or nil." [^long i]
+  (when *packs* (second (peek (into [] (take-while #(<= (long (first %)) i)) @*packs*)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The parser's state
@@ -1080,6 +1098,15 @@
               _ (when (and *full-headers* (= :expr (:k a)) (map? (:x a)) (not (skim? p)) (main-tok? p b)
                            (some #(t= (tok-at p %) "{") (range b (inc (long (:e a))))))
                   (.put ^HashMap (stv p DECLTYPES) (str "targ:" (str/replace (tok-text p b (long (:e a))) #"\s+" "")) (:x a)))
+              ;; (cpp-diff-3-1223: a non-type argument kept by the form its text is read as, "ntt:", for the code generator's typed
+              ;; argument, arbace.cpp.template's nttp-arg: a main file's, and a header's for a placeholder parameter)
+              _ (when (and *full-headers* (= :expr (:k a)) (map? (:x a)) (not (skim? p))
+                           (or (main-tok? p b) (some #(re-find #"\bauto\b" (str (get-in % [:type :qualType]))) (:tps tmpl))))
+                  ;; (under both its texts, as clang prints it and as written, `10UL` and `0xAlu`: an explicit specialization's name is
+                  ;; read from the source)
+                  (doseq [t (distinct [(tok-text p b (long (:e a))) (str/join " " (map #(ts (tok-at p %)) (range b (inc (long (:e a))))))])]
+                    (when-let [f (try (first (ct/template-args (vec (ct/tokens (str t " >"))) 0)) (catch arbace.lang.ExceptionInfo _ nil))]
+                      (when (= 1 (count f)) (.put ^HashMap (stv p DECLTYPES) (str "ntt:" (pr-str (first f))) (:x a))))))
               ;; (round 54, second pass: [dcl.spec.auto.general]/5, a placeholder is no template argument's type-id: GCC's
               ;; "invalid use of 'auto' in template argument")
               ;; (cpp-indep2: and a type-id whose type-specifier is auto, `t<auto(&)(const int*) -> auto&>`; concepts/auto8.C)
@@ -6343,6 +6370,8 @@
                       (cond-> {:tagUsed kw :completeDefinition true :bases bases :inner (vec (concat attrs post fin-n members))
                                :loc (loc p (if lp (long (:i lp)) kb))}
                         (seq cm-uses) (assoc :_cm-uses (into {} cm-uses))
+                        ;; g++ lays a class out under the limit in force at its `}`, a template's instances under its definition's
+                        (pack-at e) (assoc :_pack (pack-at e))
                         nm (assoc :name nm)
                         (:args lp) (assoc :_args (:args lp) :_qn qn)))
               ;; (cpp-sema-inst (4): a class template's specialization defined at namespace scope without `template <>` -- GCC's
@@ -9999,7 +10028,11 @@
                                         ;; iterator's specialization and <format>'s basic_string(_Utf_iterator, _Utf_iterator)
                                         ;; no constructor; the requirement is still kept as its text)
                                         (skip-until! p #{";"})
-                                        (keep-decltypes! p (inc rb) (ix p)) (let [e (last-ix p)] (expect! p ";")
+                                        (keep-decltypes! p (inc rb) (ix p))
+                                        ;; (cpp-diff-3-1223: and its template arguments that are expressions, "ntt:", `typename A<T{}>`)
+                                        (when (and *full-headers* (main-tok? p rb) (some #(contains? #{"{" "(" "&" "-"} (.-s ^T (tok-at p %))) (range rb (ix p))))
+                                          (let [end (ix p)] (seek! p (inc rb)) (tentatively p (fn [p] (parse-type-id p :targ) nil)) (seek! p end)))
+                                        (let [e (last-ix p)] (expect! p ";")
                                                                                   (recur (conj out {:kind "TypeRequirement" :type {:qualType (tok-text p (inc rb) e)}}))))
                    (is? p "{") (do (adv! p)
                                    (let [x (with-gt p true (parse-expr p))]

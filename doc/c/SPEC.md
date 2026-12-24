@@ -686,7 +686,12 @@ typedef, a member and a variable alike; before the type, after a qualifier that 
 for each of a list of declarators. C23's spelling after any specifiers is their type's (post-aligned): `int [[gnu::aligned(16)]] *p, i;` aligns i and what p points to, never p, a function's result
 too; the declaration's own `aligned` replaces a typedef's or raises a member's; none counts beside an enumeration's `packed` that packs, and `[[gnu::packed]]` there is ignored. An attribute before `struct` in a declaration without a declarator is ignored, as in gcc. After a
 structure's or a union's `}` C23's spelling aligns a variant of the type alone (`struct { char a; } [[gnu::aligned(8)]]` has size 1 and alignment 8, its tag 1),
-and `[[gnu::packed]]` is ignored (c-silent-3-1223, test/c/run/attributes-after-body.c; both were taken as GNU's). A
+and `[[gnu::packed]]` is ignored (c-silent-3-1223, test/c/run/attributes-after-body.c; both were taken as GNU's). After a pointer's star it
+is the pointer type's, `int *[[gnu::aligned(16)]] p` (it was dropped), beside GNU's after the same star the greater of the two (c-silent-4-1223,
+test/c/run/attribute-variants.c). Of several `aligned` among the specifiers of a typedef or a type name the last of the first place that has
+one counts, a run of attributes being one place, C23's before GNU's in it, the declarator's after them (convert.ae's :c/place; the last
+of all, before c-silent-4-1223); in a type name none beside an enumeration's `packed`, which on one of an underlying type changes
+nothing (test/c/run/aligned-places.c). A
 union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
 that an `aligned` precedes (`aligned(8), packed`) is dropped, as in gcc, which warns; before the `aligned` it packs. A type name may begin with an attribute wherever
 one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. ci also accepts two programs gcc refuses: an array element
@@ -983,6 +988,24 @@ it names or a function it reaches names; a program with no call and every read a
 raised is cleared when the program reads the floating exceptions, gcc's constants raising none (`init-flags`). Every back end runs the
 commands in the node program's order, the prebuilt units' too (`*link-trace*`'s lines follow). A call's value is musl's, which may differ
 from gcc's correctly rounded one in the last bit.
+
+**An object of static storage is initialized by constants alone** (6.7.11p5; c-silent-4-1223), at file scope, in a block, thread-local ones and
+the lists of compound literals of static storage too: ci took `static unsigned v = f (1);` without a word and ran it when the program is loaded.
+`init-constant!` asks each value for its class as gcc's `initializer_constant_valid_p` does of what `c_fully_fold` leaves (`const-class`,
+`const-lval`): a number; an address of static storage (a function's, a string's, `&ar[2]`, `gs.b + 1`) and a number added; differences and
+comparisons of addresses in one object; an address as an integer of its own width, "initializer element is not computable at load time" for a
+narrower one, and for a `_Bool` of a part's address (`&ar[0]`, `&s.a`), a string's or a weak symbol's, while a whole object's or a function's is 1 (gcc's too the first time it meets the object so, an error after); a const object's value and its members' where the initializer gives them (`cs.a`, `car[1]`, not `*car`, `csp->a` or an element
+no value initializes), as gcc's `decl_constant_value_1`; a call of a builtin gcc folds, its arguments constant without a const object's value
+(`folded-builtins`, each of gcc's own names asked of it); a whole compound literal of constants, no part of one. An operand that a constant one
+or another leaves unread is not asked (`0 && f (1)`, `1 ? 2 : f (1)`), a comma never constant. gcc folds what is one value for every value of an integer object,
+`gi - gi`, `(gi & 7) < 8`: `sampled` computes such an expression for several values and takes it when all agree, which gcc's rules may not. The
+judge was gcc 15.2's `-fsyntax-only` on 1,222 declarations: test/c/run/static-init-const.c has what it takes, test/c/refused/static-init.c what it refuses. Taken still, though
+gcc refuses them: a builtin's domain error (`sqrt (-1.0)`, `log (0.0)`) and `gi ? 0 : 0` for a pointer. A constant whose value the checker does not compute (a
+builtin's, two addresses' difference) is a constant still, as a divisor or a condition too: the load computes it, and `100 / __builtin_strlen ("")` is left to it. Refused
+though gcc takes them: a comma as a condition, `gp == gp` of a pointer object, `sizeof (int[ci])`. The initializers that remain ci's to
+run are the calls and copies above.
+Equal string literals are one object to a constant, as they are when the program runs (`"ab" - "ab"`). An array takes a list or a string literal, one of static storage an array
+compound literal too; `char a[4] = str;` is refused (it was given str's address; test/c/refused/array-init.c).
 
 **A value in a list is converted to what it initializes as by assignment** (6.7.11p13 and p23; c-static-init-1223): `struct t v = {u};` of a
 struct t u is an error, v.x being given the whole u ("incompatible types when initializing type 'int' using type 'struct t'"), where a member
@@ -2411,6 +2434,19 @@ operand compare it in its own format, ordered comparisons only once it compares 
 an overflow or an inexact value. ci's natives read a `double`: isunordered raised the conversion's exceptions, and the other three, whose
 argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
+So too a call that binds to one of those natives by a declaration of the unit's own (x87-inf-1224): an asm label naming it, the way
+arbace.cpp.lower declares clang's call of a builtin it does not know (torture-execute/pr39228.c's IR, `call i32 (x86_fp80, ...)
+@__builtin_isinfl`, lowered as `unsigned g(...) __asm__("__builtin_isinfl")`). An operand it classifies passed wide (a `long double`,
+`_Float128` or decimal through `...`, which keeps it as it is, or as a parameter of that type) is classified inline at the type it is
+passed at, as the builtin called directly classifies it: isnan, isinf, isinf_sign, isfinite, isnormal, signbit, fpclassify and
+isunordered, and the spellings the table holds as their generic native (isnanf and isnanl, isinff and isinfl, finite, finitef and
+finitel, signbitf and signbitl: each answers of the value as passed, not converted to its own type). The native read the double a wide
+argument does not have, 0.0: isinfl of x87's infinity 0, finitel of a NaN 1 (test/c/run/builtin-classify-native.c, each call against
+the direct builtin's answer over nine values of each wide type; gcc links no `__builtin_` symbol, so its reference is the program's
+`-DDIRECT_ONLY` build, the direct calls alone). The direct emission does the same for an x86_fp80 by is.fpclass's reading of its bits
+(arbace.kernel.llvm.emit's wide-native-call; test/core/kernel/llvm-fp80-classify.ll, its control `:wide-native-as-is`). The natives
+of a double alone (`__builtin_fabs`, `__builtin_sqrt` and the like) are left out: a long double passed where a double is read is
+undefined in C, and no lowering writes it. Built as recommended, not ruled by the user.
 
 **`__builtin_issignaling`** (llvm-direct-cures-1223; arbace.cpp.lower's is.fpclass of a signaling NaN calls it, and ci had built
 none, C's link refusing it by name; test/c/run/builtin-issignaling.c): by the value's bits as gcc 15.2 answers. float, double and
@@ -2426,7 +2462,12 @@ both had no value there, so a file-scope array bounded by either was refused, "v
 folds them by fold_builtin_classify and fold-const-call.cc): a nans builtin's signaling NaN of a tag real_nan reads (`:snan-const`;
 another tag's call is no constant to gcc, which refuses such a bound: test/c/refused/nans-junk-bound.c, a80665d's F2) is a NaN and
 signaling; cast to another real binary type a quiet one, real_convert quieting it, isnan 1 and issignaling 0, and to its own type
-still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c); a number by its value (the
+still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c), and so through a second
+operation (x87-inf-1224, `snan-conv-to`; test/c/run/builtin-classify-chain.c, its 14 pairs once refused as variably modified): a
+cast of a cast, a quiet NaN quiet through any conversion and a signaling one signaling only through casts to its own type,
+`(double)(float)` quiet, `(double)(double)` signaling; unary `-` and `+` keeping it as it is; a conditional whose condition is a
+constant, its chosen operand at the result's type; and a cast to any real binary type, `_Float128` and the _FloatN types among
+them; a number by its value (the
 checker's NaN values are quiet); an operand hiding a side effect none; test/c/run/builtin-classify-bound.c. Built as
 recommended, not ruled by the user.
 
@@ -2740,12 +2781,18 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   of the core's emitter (flatrun --native) counts too: a back edge's poll that runs out yields to Go (CR12-P9), and that yield is
   its `pollBudget` back edges (16384), each counted against the budget as the interpreter counts its own (`ci.BackEdges`), so a
   native spin is preempted after as many back edges as an interpreted one (atomic-spin-1223: a C11 spin on `atomic_load` and an
-  `atomic_flag` lock held across a call ended on every route but the native one). `CI_BACKEDGES=off` counts none, the control:
+  `atomic_flag` lock held across a call ended on every route but the native one). An exit that is no yield (a call of a native
+  function of ci's, a step) takes 3 of them from the next entry's count while a thread or a timer could run, so a spin that leaves the image each turn
+  yields as well. What the count's register had counted since the entry is lost at
+  an exit, so with k back edges between two exits (fewer than 16384) it yields after about (16384 - k) / 3 exits: some 5500 for a loop
+  whose every turn exits, some 22 million back edges, 0.05 to 0.2 s, at the worst, k near 8192. That yield counts as 16384 back edges
+  too, here and for `CI_BACKEDGES_FAULT`, whatever ran (native-poll-1224: each entry began the count again, and `while (!stop)
+  feclearexcept(63);` in a thread never let main run). `CI_BACKEDGES=off` counts none, the control:
   test/core/kernel/spin-atomic.c's spins (`bin/core-kernel native-sample --only spin`, on the evaluator and natively) end under
   the count; without it, `CI_BACKEDGES_FAULT=N` ends a run by a named fault once N times `EdgeTurns` back edges went uncounted
   while a thread or a timer could run (SIGALRM's 142, "a spin past its budget: M back edges uncounted"), so each control says why
   it ended rather than meeting a timeout; every case that waits on another thread or a signal is controlled on both routes (a
-  leaf's spin has its call, an uncontended CAS loop nothing to wait for). The limits:
+  leaf's spin has its call, an uncontended CAS loop nothing to wait for), and the two that leave the image also with their exits uncounted (`--native-yield-state exits`). The limits:
   `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux
   keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
@@ -2897,6 +2944,14 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit, never straddling a unit's boundary for their type (a field that does not fit starts the next
   unit); `T : 0` ends the unit; an unnamed bit-field does not affect the struct's alignment; plain `int`
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
+  **A bit-field's type** (c-silent-4-1223): gcc gives one narrower than its declared type a type of its own of as many bits (c-decl.cc's
+  finish_struct, c_build_bitfield_integer_type), `int`, `signed char`, `short` or `long`, or unsigned, where it is as wide as that. The
+  checker's `field-type` gives it, `{:k :bitint :n 40 :u true :bitfield T}`, and every result keeps it: `~s.b`, `(s.b - 3) * 2`, a comma's,
+  a conditional's, an assignment's, a `switch`'s, `typeof(s.b + 0)`'s; the greater precision is the common type, a _BitInt less than such a type of its
+  own precision; narrower than int it promotes to int. It matches no `_Generic` association but itself; its size is its machine mode's. ci had
+  the width for an operand that is the field itself alone. A `_BitInt` field promotes to its declared type and a `_Bool` stays one. C2r and cgo
+  read the declared type, as before (`declared-results`). C++'s fields have their declared type by its standard, and its front its own checker.
+  test/c/run/bitfield-types.c.
 - A **flexible array member** adds no size beyond the alignment it imposes. An object of static storage whose initializer sets it
   (GNU) is as large as the initializer, designated, braced or not (after-tag 264; build.ae's `flex-extra`). An automatic one whose
   initializer gives the member an element is refused, gcc 15.2's error "non-static initialization of a flexible array member"

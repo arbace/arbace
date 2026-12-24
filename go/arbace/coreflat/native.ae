@@ -173,7 +173,7 @@
 
 (go/var ^{:tag bool :doc "NativeWindowsKept: tools/flatrun --native-windows fresh clears it (the comparison): each entry from Go learns its windows again.\n"} NativeWindowsKept true)
 
-(go/var ^{:tag string :doc "NativeYieldDrop: tools/flatrun --native-yield-state sets it (controls, native-yield-1223): what a poll's yield and a step\nthat is no call leave out. gen: the windows not set again when the memory changed (Mem.Gen);\nver: nor when another entry of the thread's moved them (a handler's, which had the new Gen); sp, top, depth, arena: the C\nstack's pointer, the innermost frame, the depth of calls, the arena's top not published before other code may run.\n"} NativeYieldDrop "")
+(go/var ^{:tag string :doc "NativeYieldDrop: tools/flatrun --native-yield-state sets it (controls, native-yield-1223): what a poll's yield and a step\nthat is no call leave out. gen: the windows not set again when the memory changed (Mem.Gen);\nver: nor when another entry of the thread's moved them (a handler's, which had the new Gen); sp, top, depth, arena: the C\nstack's pointer, the innermost frame, the depth of calls, the arena's top not published before other code may run;\nexits: an exit that is no yield not counted (native-poll-1224).\n"} NativeYieldDrop "")
 
 (go/method again "again sets the windows again when the memory's slabs changed since they were set (crt's Mem.Gen: any mapping, unmapping,\nprotection or growth moves it) or another entry of the thread's moved them (ver, seen the one this entry's context has), and\nends native calls when a thread was started (the arena is the main thread's): asked at every way back into the native code,\nafter a call, a yield, or a load or store whose fault ran a handler (native-yield-1223).\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base ^uint64 seen ^bool call]
   (when (and (or (!= (.-gen w) (.-Gen m)) (and (!= (.-ver w) seen) (!= NativeYieldDrop "ver"))) (or call (!= NativeYieldDrop "gen")))
@@ -204,7 +204,7 @@
 
 (go/const ^{:doc "pollBudget is the back edges a native function runs between two yields to Go (CR12-P9 (a), BACKEND-PILOT.md §14),\nchosen by measurement: at native-sample's kernel (about 9 ns a back edge) a yield every 140 µs (about 35 µs at 2 ns a back\nedge), a runtime.GC() beside it 1.7 ms on average against the poll's 4.4 ms at 65536, the loop 4 % slower than without\nthe poll (2 % the poll's instructions, 2 % the yields).\n"} pollBudget 16384)
 
-(go/var ^{:tag uint64 :doc "PollBudget is the countdown each entry starts from: pollBudget (tools/flatrun --native-poll-budget sets another, the\nprobe's control).\n"} PollBudget pollBudget)
+(go/var ^{:tag uint64 :doc "PollBudget is the countdown a run and each yield start from: pollBudget (tools/flatrun --native-poll-budget sets another, the\nprobe's control).\n"} PollBudget pollBudget)
 
 (go/func yieldEdges "yieldEdges is the back edges a poll's yield stands for, PollBudget, at most 2^30 (the probe's control sets 2^64-1).\n" ^int []
   (when (> PollBudget (<< 1 30))
@@ -869,9 +869,18 @@
         (aset env 20 (+ a0 (conv uint64 (* 8 base))))
         (aset env 21 (+ a0 (conv uint64 (* 8 (len arena)))))
         (aset env 24 (addrOf (addr (aget (.-fntab im) 0)))))
-      (let [cur f]
+      (let [cur f
+            left PollBudget
+            step (+ (>> PollBudget 13) 1)]
         (while true
-          (aset env 16 PollBudget)
+          ;; the count is a register each entry loads: an exit that is no yield leaves the next entry a smaller one, so a loop that
+          ;; leaves the image each time round (a call of a native function of ci's, a step) comes to its poll's yield too, where a thread
+          ;; or a timer could run (Watch)
+          (aset env 16 left)
+          (when (and (.-Watch (.-Sys p)) (!= NativeYieldDrop "exits"))
+            (if (> left step)
+              (set! left - step)
+              (set! left 1)))
           (let [code ((.-entry cur) (conv uintptr (conv unsafe/Pointer (addr (aget env 0)))))
                 nested (!= (aget env 17) (aget env 0))]
             (runtime/KeepAlive fr)
@@ -905,6 +914,7 @@
                       (moveStack)))
                   (do
                     (inc! (.-Yields cur))
+                    (set! left PollBudget) ; not after the look-ahead above, which lets nothing run
                     ;; with threads or a timer, a yield is its PollBudget back edges, each counted as the interpreter counts
                     ;; them (ci's BackEdges; crt-signals-1223, atomic-spin-1223): a native loop with no call, spinning on a flag
                     ;; another thread or a handler sets, lets it run. What runs there finds the thread as a step's evaluator does:
