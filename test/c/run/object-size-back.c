@@ -2,7 +2,8 @@
    object of one moved back (`&buf[16] - 4`), and ci gave it 0 bytes, so that a right checked copy through it was refused. Each row holds
    gcc 15.2 -O0's four answers (types 0 to 3); the unknown (-1 -1 0 0) is right too, since ci folds less than gcc does (`buf + 4 - 1`).
    gcc -O2 folds more, and answers 1 here. Checks itself; its mutant CI_WORDS_MUTANT=osback. An argument with a side effect
-   is unknown and not evaluated (gcc's answers, ab9aa's a.c; the mutant oseffect), so those rows take the unknown alone. */
+   is unknown and not evaluated (gcc's answers, ab9aa's a.c; the mutant oseffect), so those rows take the unknown alone. A string
+   literal plus a constant is followed (`"abc" + 1`, gcc 3 -1 3 0; c-words-roads-2-1224, abf570; the mutant osstr). */
 #include <stdio.h>
 #include <string.h>
 struct rec { char tag[4]; char body[12]; } r, rs[4];
@@ -68,6 +69,8 @@ int main (void)
   copy (END (buf) - 4, "end", 4);
   copy ((char *) &r + 16 - 12, "body", 5);
   if (__builtin_object_size ((row, buf), 0) != 16 || __builtin_object_size ((char *) (long) buf, 1) != 16 || __builtin_object_size (&buf[3], 0) != 13)
+    bad = 1;
+  if (__builtin_object_size ("abc" + 1, 0) != 3 || __builtin_object_size ("abc" + 1, 2) != 3 || __builtin_object_size (1 + "abcdef", 0) != 6)
     bad = 1;
   if (strcmp (rs[3].tag, "0123456789abcde") || strcmp (buf + 12, "end") || strcmp (r.body, "body")) bad = 1;
   return bad;

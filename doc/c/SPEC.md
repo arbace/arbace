@@ -3467,6 +3467,16 @@ modified check made it the checker's, in gcc's words, at task 892's merge; test/
 constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
 nil there, which its own rules take.
 
+**A constexpr object's arithmetic** (c-words-roads-2-1224, gcc 15.2's answers, main's runs at -std=c23): an operation of its
+initializer that a constant expression's fold may not take is refused, the checker's `constexpr-bad-op` through the initializer's
+arithmetic and casts: a signed `+`, `-` or `*` whose exact value its type cannot hold (`2147483647 + 1`, which ci wrapped:
+"'constexpr' integer initializer is not an integer constant expression"), a division or remainder by 0 (`1 / 0`, which faulted
+at run time) and a negative shift count (`1 << -1`): "initializer element is not constant". gcc takes, with a warning at most, a
+left shift of a negative value (`-1 << 1`, -2), a shift past the width (`1 << 40`, `1u << 32`, `1uwb << 99`) and unsigned
+wrapping, and so does the checker. The row: test/c/refused/constexpr-ops.c (its mutant CI_WORDS_MUTANT=cxops). Not yet: an
+enumerator `1 << 33`, which gcc takes with a warning, the checker refuses ("enumerator value for 'e' is not an integer
+constant"), a loud refusal of a right program; a signed division's overflow (`(-2147483647 - 1) / -1`) is not asked.
+
 **A bit-field** converts at run time through its declared type's column, a known difference (review 814's L1): gcc gives a bit-field
 the narrow type of its width (gcc/c/c-decl.cc:9734-9736), so `expand_fix` picks the mode of that width. `unsigned u:12`
 (HImode) from 3e9L is x87's `fistp` to 32 bits, the indefinite value's low 12 bits 0, and from the double 3e9
@@ -3874,7 +3884,8 @@ bit for bit. What stays apart:
 - GNU's mode on an enumeration's definition is its precision: the integer type of the mode's bits, unsigned when no value is negative
   (enum-mode-type). Values the mode cannot hold get gcc's "specified mode too small for enumerated values".
 - aligned(N) on a function puts it at a multiple of N: the link gives it an id that is a multiple of N/16, the ids before it gaps. Past 4 MiB
-  is refused by name. A declaration after the definition that raises it, a function's or an object's, counts too (check.ae's late-aligns!).
+  is refused by name. A declaration after the definition that raises it, a function's or an object's, counts too (check.ae's late-aligns!), and so does a
+  block's declaration of the name (`extern int o __attribute__ ((aligned (1024)));` in a function: gcc merges it into the symbol).
 - `__builtin_return_address (0)` is crt.LabelBase - 1, a place in the text that no function or label begins at. It is not 0, but it is not
   a return address: ci keeps none. A level above 0 is refused by name.
 - `__builtin_object_size` and `__builtin_dynamic_object_size` of an object's address (`&x`, `&x.m`, `&a[2]`, an array that decays) are folded
@@ -3883,7 +3894,12 @@ bit for bit. What stays apart:
   or a static local, stays unknown). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
   string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). So are an address through an integer of its
   size and a comma's last operand. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
-  object stays unknown: ci follows -O0, where gcc -O2 may know it.
+  object stays unknown: ci follows -O0, where gcc -O2 may know it. Where gcc -O0 knows more, ci gives the unknown, which never stops a
+  right program: a member through a pointer conversion of a known pointer (`&((struct s *) ga)->b`, `((struct s *) ga)->a`), an index
+  gcc folds that the checker does not (`&ga[n * 0]`), a conditional whose condition is a constant (`1 ? ga : lb`), a statement
+  expression's value (`({ ga; })`), a parameter's object for types 0 and 1 (`&argc`), and the dynamic builtin of a null pointer for
+  type 0 (gcc's 0). Where ci knows more: a constexpr object is a constant to ci, so `&ga[kx]` of `constexpr int kx = 2` is 14, the
+  true size, which gcc -O0 leaves unknown (it knows `ga + kx`, 14 too); ours (c-words-roads-2-1224, abf570's ow.c).
   An argument with a side effect anywhere (`effects?`, a volatile read too: `(row++, buf)`, `&buf[row++]`) has the unknown, and nothing of it is
   evaluated, as gcc's (ab9aa's a.c).
 - The checker refuses, in gcc's words, a mode on a pointer (other than its own), on a function or on an array; an asm operand's or goto
@@ -3903,8 +3919,10 @@ bit for bit. What stays apart:
     (c2r-fn-aligned.c; translate-fn), an alignment a declaration after the definition gives too (the checker's late-aligns!).
   - `__builtin_object_size` of an operand whose object ci may know: c2r printed the unknown where ci folds, so it is not yet,
     unless ci surely answers the unknown (os-unknown?): a pointer loaded or returned, a conversion or a constant offset of one,
-    a varying offset or index, a place through such a pointer (`sp->a`, FORTIFY's shape, `&gp[3]`), or an operand with a side
-    effect anywhere (os-effect?: `(k++, a)`, `&a[k++]`, gcc's unknown, nothing evaluated). c2r does not fold it itself while
+    a varying offset or index (a constexpr object's load is no varying one, os-const?, nor an offset's integer operand an
+    unknown pointer, os-pointer-val?: ci folds `ga + kx`), a place through such
+    a pointer (`sp->a`, FORTIFY's shape, `&gp[3]`), or an operand with a side effect anywhere (os-effect?: `(k++, a)`,
+    `&a[k++]`, gcc's unknown, nothing evaluated). c2r does not fold it itself while
     ci's fold is still settling (c2r-object-size.c, c2r-object-size-unknown.c; builtin-value, os-folded!).
     c2r-constant-p.c asks pointers' objects, which are the unknown on every road. The dynamic one's unknown is gcc's and ci's,
     0 for types 2 and 3.
