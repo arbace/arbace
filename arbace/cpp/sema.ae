@@ -7022,6 +7022,9 @@
 ;; invocation), where `__builtin_is_constant_evaluated()` and `if consteval` say true; false in the folds of code that runs
 ;; (fold-mark's, ce-try's), as clang's InConstantContext
 (def ^:dynamic *ce-manifest* false)
+;; (cpp-silent-1224: a fold as the code generator's IR folds at -O0, ir-folds: __builtin_constant_p of a value no constant 0, a null
+;; pointer 0, as clang's CGBuiltin and IRBuilder write them)
+(def ^:dynamic *ce-ir-fold* false)
 ;; (cpp-rt-own2: an atom while ce-object evaluates a namespace-scope object's initializer, which may then take the address of an
 ;; object of static storage duration, [expr.const]/13's address constant: ce-global-addr; it holds true once one was taken)
 (def ^:dynamic *ce-gaddr* nil)
@@ -7782,14 +7785,14 @@
        :int (cond (and (:ice e) *ce-manifest*) 1
                   ;; (cpp-rt-own2: __builtin_constant_p of a value that is no constant: false when manifestly constant-evaluated, else
                   ;; no constant, clang's EvaluateBuiltinConstantP)
-                  (:no-fold e) (if *ce-manifest* 0 (not-constant "__builtin_constant_p of a value"))
+                  (:no-fold e) (if (or *ce-manifest* *ce-ir-fold*) 0 (not-constant "__builtin_constant_p of a value"))
                   :else (if (and (:ty e) (wide? (:ty e))) (ce-wrap (:ty e) (:v e)) (:v e)))
        ;; (a long double literal's own text, :lit, where the double it was read as is not its value)
        :float (if (and (:lit e) (not (checking?)) (not (zero? (.compareTo (java.math.BigDecimal. (double (:v e))) (try (java.math.BigDecimal. ^String (:lit e)) (catch NumberFormatException _ java.math.BigDecimal/ZERO))))))
                 (fp-inexact (:v e) t) (:v e))
        ;; (h-cpp-consteval, the checker: a null pointer, the value 0 of a pointer type -- not in the code generator's folds)
        ;; (cpp-tzdb: under ce-object, the object's constant initialization, a null pointer value its pointer leaf writes)
-       :null (cond (checking?) 0 *ce-gaddr* {::gaddr ::null ::off 0} :else (not-constant "a null pointer"))
+       :null (cond (checking?) 0 *ce-gaddr* {::gaddr ::null ::off 0} *ce-ir-fold* 0 :else (not-constant "a null pointer"))
        ;; (CP378 (a): class objects: `this`, an address, a prvalue object, a value-initialized scalar)
        :this (ce-res (or (::this env) (not-constant "this outside a member's evaluation")))
        :addr (do (when (and (checking?) (:cx-outer (:e e)) (not (and (= :var (:op (:e e))) (contains? env (:id (:e e))))))
@@ -9733,6 +9736,14 @@
                (wide-value? v) {:op :int :v (wide-literal v) :ty t :cat :pr}
                :else {:op :int :v (long v) :ty t :cat :pr}))
        (catch arbace.lang.ExceptionInfo x (when-not (:codegen/not-constant (ex-data x)) (when-not (:codegen/refused (ex-data x)) (throw x))) nil))))
+
+(defn ir-folds
+  "cpp-silent-1224: the value the condition `c` has in the IR clang writes at -O0 when it does not fold as fold-mark's (a branch on a
+  constant, whose dead side the back end never selects, so that a call there of a function with GNU's error attribute is no error):
+  the integer, or nil. __builtin_constant_p of a value no constant is 0 there, a null pointer 0 (*ce-ir-fold*)."
+  [c]
+  (when-let [v (binding [*ce-ir-fold* true] (ce-try c))]
+    (when (= :int (:op v)) (:v v))))
 
 (defn fold-mark
   "The condition `c` with :folds true or false when it constant-folds to an integer as clang's CodeGen asks

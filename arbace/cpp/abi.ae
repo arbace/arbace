@@ -1481,6 +1481,10 @@
       (let [et (:of t)] (classify-into! acc et off) (classify-into! acc et (+ off (size-of et))))
       ;; (a GNU vector member: the psABI's __m64/__m128 classes are not modelled, n-cpp-eval)
       (= :vec (:k t)) (fail :type "a GNU vector type passed by value in a class")
+      ;; (a32a3ed's review, g7/i128: a 128-bit integer member is INTEGER in both its eightbytes, the psABI's __int128; it had marked
+      ;; the first alone, the class passed as one i64 and its upper half lost, between two objects of ours too)
+      (and (= 16 (size-of t)) (integral? t))
+      (let [e (quot off 8)] (mark! acc e :integer 8) (mark! acc (inc e) :integer 8))
       :else
       (let [e (quot off 8)] (mark! acc e (scalar-class t) (- (+ off (size-of t)) (* 8 e)))))))
 
@@ -1490,7 +1494,7 @@
   classifyArgumentType read it: returned (`ret?`), a class of one long double -- X87 then X87UP -- comes back in %st0, [[:x87 10]],
   where it had been MEMORY (sret) as an argument is; an eightbyte of padding alone (NO_CLASS) is not passed, where it had been an
   SSE one (`struct {alignas(16) int x;}` returned `{i32, float}`, clang's i32), and a class of padding alone is ignored; the
-  first eightbyte padding and the second not refused by name)"
+  first eightbyte padding: the second passed alone, its part [class bytes 8])"
   [id & [ret?]]
   (let [sz (size-of {:k :class :id id})]
     (cond
@@ -1506,5 +1510,7 @@
             (and ret? (= lo :x87) (= hi :none) (= n 2)) [[:x87 10]]
             (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87)) :memory
             (and (= lo :none) (= hi :none)) :ignore
-            (= lo :none) (fail :type "a class passed by value whose first eightbyte is padding alone (" (:name (cls id)) ")")
+            ;; (a32a3ed's review, h/pd1: the second eightbyte alone, at its offset, clang's ABIArgInfo::getDirect(HighPart, 8) --
+            ;; `struct D { Less c; double d; }` passes and returns a double; refused by name before)
+            (= lo :none) [[hi (max 1 (long e1)) 8]]
             :else (vec (for [[c b] [[lo e0] [hi e1]] :when (not= c :none)] [c (max 1 (long b))]))))))))

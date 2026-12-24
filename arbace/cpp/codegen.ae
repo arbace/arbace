@@ -422,12 +422,18 @@
                         ;; none; half, bfloat and __float128 one SSE register; __int128 and a member function pointer two integer
                         ;; ones, or none when two are not left (the whole argument on the stack); before, every one but float and
                         ;; double took one integer register, so a class after six long doubles went byval, clang's in registers)
+                        ;; (a32a3ed's review, g8/mf: a member function pointer when two are not left goes by the address of a copy, byval,
+                        ;; as clang's getIndirectResult writes it -- it is an aggregate for the ABI, isAggregateTypeForABI --; it had been
+                        ;; written as its {i64, i64}, which the back end splits, half in the last register and half on the stack)
                         :else (let [lt (abi/llvm-type t true)]
-                                (cond (#{'float 'double 'half 'bfloat 'fp128} lt) (swap! sses dec)
-                                      (= 'x86_fp80 lt) nil
-                                      (#{'i128 '(struct i64 i64)} lt) (when (>= (long @ints) 2) (swap! ints - 2))
-                                      :else (swap! ints dec))
-                                {:k :direct :t lt}))))]
+                                (if (and (= '(struct i64 i64) lt) (= :mptr (:k (abi/unq t))) (< (long @ints) 2))
+                                  {:k :ind :t 'ptr :mptr true :attrs [(list :byval '(struct i64 i64)) (list :align 8)]}
+                                  (do
+                                    (cond (#{'float 'double 'half 'bfloat 'fp128} lt) (swap! sses dec)
+                                          (= 'x86_fp80 lt) nil
+                                          (#{'i128 '(struct i64 i64)} lt) (when (>= (long @ints) 2) (swap! ints - 2))
+                                          :else (swap! ints dec))
+                                    {:k :direct :t lt}))))))]
     {:ret (case ret-k :direct (if (abi/ref? ret-t) 'ptr (abi/llvm-type ret-t true)) (:sret :ignore) 'void
                 :regs (if (= 1 (count rc)) (part-ltype (first rc)) (apply list 'struct (map part-ltype rc))))
      :ret-k ret-k :ret-parts (when (= ret-k :regs) rc)
@@ -456,7 +462,8 @@
   (let [buf (alloca! '(array 16 i8) 8)]
     (memcpy! buf addr size)
     (vec (map-indexed (fn [i p] (let [t (part-ltype p)
-                                      a (if (zero? i) buf (val! (list 'getelementptr :inbounds 'i8 ['ptr buf] ['i64 8])))]
+                                      o (long (or (get p 2) (if (zero? i) 0 8)))
+                                      a (if (zero? o) buf (val! (list 'getelementptr :inbounds 'i8 ['ptr buf] ['i64 o])))]
                                   [t (val! (list 'load t ['ptr a] :align 8))]))
                       parts))))
 
@@ -465,7 +472,8 @@
   [vs parts addr ^long size]
   (let [buf (alloca! '(array 16 i8) 8)]
     (doseq [[i p v] (map vector (range) parts vs)]
-      (let [a (if (zero? i) buf (val! (list 'getelementptr :inbounds 'i8 ['ptr buf] ['i64 8])))]
+      (let [o (long (or (get p 2) (if (zero? i) 0 8)))
+            a (if (zero? o) buf (val! (list 'getelementptr :inbounds 'i8 ['ptr buf] ['i64 o])))]
         (emit! (list 'store [(part-ltype p) v] ['ptr a] :align 8))))
     (memcpy! addr buf size)))
 
@@ -978,7 +986,12 @@
                                           (case (:k pp)
                                             :regs (coerce-out! v (:parts pp) (abi/size-of (nth aps i)))
                                             :ignore []
-                                            [(vec (concat [t] (:attrs pp) [v]))])))
+                                            (if (:mptr pp)
+                                              ;; (a member function pointer by the address of its copy, sig-plan's byval)
+                                              (let [s (alloca! '(struct i64 i64) 8)]
+                                                (emit! (list 'store ['(struct i64 i64) v] ['ptr s] :align 8))
+                                                [(vec (concat ['ptr] (:attrs pp) [s]))])
+                                              [(vec (concat [t] (:attrs pp) [v]))]))))
                                       vals)))
         plan plan*
         args (vec (concat (when (= :sret (:ret-k plan)) [['ptr dest]]) (when obj [['ptr obj]]) (when vtt [['ptr vtt]]) args))
@@ -1419,7 +1432,7 @@
     (push-temp-cleanup! (:id (abi/unq (:ty e))) t e)
     t))
 
-(declare folds-to short-circuit-branches! cond-branches2!)
+(declare folds-to short-circuit-branches! cond-branches2! ir-dead)
 
 (defn- short-circuit! [e]
   ;; a left operand that folds (ScalarExprEmitter::VisitBinLAnd, VisitBinLOr): the right one alone, or a constant
@@ -1448,20 +1461,29 @@
     (f (if k (:then e) (:else e)))
     (cond-branches2! e f t)))
 
+(defn- ir-dead
+  "cpp-silent-1224: the side of a branch on `c` that no execution reaches when `c` is a constant in the IR clang writes at -O0 though it
+  does not fold (sema's ir-folds: `__builtin_constant_p(n)`, `nullptr`): :then, :else or nil. A call there of a function with GNU's error
+  attribute is taken (*dead-code*), as g++ and clang++ take it; the branch is written as before."
+  [c]
+  (when (nil? (folds-to c))
+    (when-let [v (sema/ir-folds c)] (if (zero? (long v)) :then :else))))
+
 (defn- cond-branches2! [e f t]
   (let [lt (new-label "cond.true") lf (new-label "cond.false") le (new-label "cond.end")
-        c (emit-rv (:c e))]
+        c (emit-rv (:c e))
+        dead (ir-dead (:c e))]
     (condbr! c lt lf)
     (begin! lt)
     (if-let [k (some #(when (#{:throw :rethrow} (:op (% e))) %) (when-not (abi/void? (abi/unq (:ty e))) [:then :else]))]
       ;; (cpp-diff-1223: an operand that throws gives no value, [expr.cond]/2.1; the other's is the operator's)
-      (let [arm (fn [x] (binding [*cond* (inc (long *cond*))] (if (= x k) (do (emit-rv (x e)) nil) (let [v (f (x e))] (br! le) v))))
+      (let [arm (fn [x] (binding [*cond* (inc (long *cond*)) *dead-code* (or *dead-code* (= dead x))] (if (= x k) (do (emit-rv (x e)) nil) (let [v (f (x e))] (br! le) v))))
             a (arm :then) _ (do (close-block!) (start! lf)) b (arm :else)]
         (close-block!) (start! le)
         (if (= k :then) b a))
-    (let [a (binding [*cond* (inc (long *cond*))] (f (:then e))) fa (:label @*f*)]
+    (let [a (binding [*cond* (inc (long *cond*)) *dead-code* (or *dead-code* (= dead :then))] (f (:then e))) fa (:label @*f*)]
       (br! le) (close-block!) (start! lf)
-      (let [b (binding [*cond* (inc (long *cond*))] (f (:else e))) fb (:label @*f*)]
+      (let [b (binding [*cond* (inc (long *cond*)) *dead-code* (or *dead-code* (= dead :else))] (f (:else e))) fb (:label @*f*)]
         (begin! le)
         (when t (val! (list 'phi t [a fa] [b fb]))))))))
 
@@ -1500,7 +1522,7 @@
         (let [rsa (val! (list 'load 'ptr ['ptr (va-field! ap 3)] :align 8))
               ga (when gp (val! (list 'getelementptr 'i8 ['ptr rsa] ['i32 gp])))
               fa (when fp (val! (list 'getelementptr 'i8 ['ptr rsa] ['i32 fp])))
-              ar (if (or (zero? ns) (and (zero? ni) (= 1 ns)))
+              ar (if (and (or (zero? ns) (and (zero? ni) (= 1 ns))) (not-any? #(get % 2) c))
                    (or ga fa)
                    ;; mixed classes, or two SSE eightbytes (16 bytes apart in the save area): assembled in a temporary
                    (let [tmpa (alloca! (list 'array (abi/size-of t) 'i8) (max 8 (long (abi/align-of t))))]
@@ -1509,7 +1531,7 @@
                          (let [p (first ps) pt (part-ltype p) sse? (= :sse (first p))
                                src (if sse? (offset! fa (* 16 si)) (offset! ga (* 8 gi)))
                                v (val! (list 'load pt ['ptr src] :align 8))]
-                           (emit! (list 'store [pt v] ['ptr (offset! tmpa (* 8 i))] :align 8))
+                           (emit! (list 'store [pt v] ['ptr (offset! tmpa (or (get p 2) (* 8 i)))] :align 8))
                            (recur (next ps) (inc i) (if sse? gi (inc gi)) (if sse? (inc si) si)))))
                      tmpa))]
           (when gp (emit! (list 'store ['i32 (val! (list 'add 'i32 gp (* 8 ni)))] ['ptr gpa] :align 4)))
@@ -2758,7 +2780,14 @@
                                                                  (range k (inc h))))]
                                                      [lt x l]))))
               (swap! *f* update :loops conj {:break le :depth d :labels (atom @cases)})
-              (emit-stmt (:body s))
+              ;; (cpp-silent-1224: a condition that is a constant no case and no default takes, `switch (0) { case 1: ... }`: no
+              ;; execution enters the body, which clang's EmitSwitchStmt does not write, so that a call there of a function with
+              ;; GNU's error attribute is taken; the body written as before, under *dead-code*)
+              (binding [*dead-code* (or *dead-code*
+                                        (let [cv (sema/ir-folds (:e s))]
+                                          (boolean (and cv (not-any? (fn [[k _ h]] (or (= k :default) (if h (<= (bigint k) (bigint cv) (bigint h)) (= (bigint k) (bigint cv)))))
+                                                                     @cases)))))]
+                (emit-stmt (:body s)))
               (swap! *f* update :loops pop)
               (begin! le))
     (:case :default) (let [sw (last (filter :labels (:loops @*f*)))
@@ -2836,15 +2865,17 @@
 
 (defn- emit-if-branches! [s]
   (let [lt (new-label "if.then") le (new-label "if.else") lend (new-label "if.end")
-        c (with-full (emit-rv (:cond s)))]
+        c (with-full (emit-rv (:cond s)))
+        ;; (cpp-silent-1224: a branch on a constant of the IR, ir-dead: its dead side's error-attribute calls taken)
+        dead (ir-dead (:cond s))]
     (condbr! c lt (if (:else s) le lend))
     (close-block!) (start! lt)
-    (emit-stmt (:then s))
+    (binding [*dead-code* (or *dead-code* (= dead :then))] (emit-stmt (:then s)))
     (if (:else s)
       (let [then-reaches (not (:term @*f*))]
         (when then-reaches (br! lend))
         (close-block!) (start! le)
-        (emit-stmt (:else s))
+        (binding [*dead-code* (or *dead-code* (= dead :else))] (emit-stmt (:else s)))
         ;; G5c: neither branch reaching the end, it has no predecessor and the code after the statement is unreachable
         ;; (clang's EmitBlock(ContBlock, IsFinished) erases the unused block: no insertion point)
         (when (or then-reaches (not (:term @*f*))) (begin! lend)))
@@ -3383,6 +3414,8 @@
               (= :ignore (:k pp)) (swap! *f* assoc-in [:addr pid] (slot! (abi/unq t)))
               (abi/ref? t) (let [s (alloca! 'ptr 8)] (emit! (list 'store ['ptr p] ['ptr s] :align 8)) (swap! *f* assoc-in [:addr pid] s))
               (abi/class? (abi/unq t)) (swap! *f* assoc-in [:addr pid] p)
+              ;; (a member function pointer passed byval: the parameter's address is the copy's, sig-plan)
+              (:mptr pp) (swap! *f* assoc-in [:addr pid] p)
               :else (let [s (slot! t)] (store! t p s) (swap! *f* assoc-in [:addr pid] s)))))
         (when-not (or (= 'void ret) sret (= :regs (:ret-k plan)))
           (let [rt (if (abi/ref? (:ret (:ty f))) (abi/ptr abi/void) (:ret (:ty f)))]

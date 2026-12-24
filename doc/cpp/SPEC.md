@@ -1196,7 +1196,14 @@ Itanium rules: ms-struct.cpp's 4 bytes, g++'s and clang's 12); without bit-field
 A call of a function declared with GNU's `error` attribute is refused by name
 except in code no execution reaches: `if (0)`, a constant's `if (b)`, `while (false)` and after a `return`, all four
 taken as g++ 15.2 takes them (clang++ 23 refuses the constant's `if (b)`, so there the route is narrower than clang's refusal); built
-as recommended, not ruled by the user. Of an explicit specialization, the attribute of an earlier declaration holds at its definition
+as recommended, not ruled by the user. So too behind a branch on a constant of the IR clang writes at -O0 that does not fold in the
+front end, `if (__builtin_constant_p(n))`, `__builtin_constant_p(n) ? er(1) : 7`, `if (nullptr)`, and in the body of a switch whose
+constant no case and no default takes, `switch (0) { case 1: ... }`: g++ and clang++ take each (a32a3ed's review; the row
+error-attr-ir-dead.cpp). The calling convention: a class whose first eightbyte is padding alone, `struct D { Less c; double d; }`,
+passes and returns its second alone, a double (clang's direct argument at offset 8); a class of one `__int128` is INTEGER in both
+eightbytes; a member function pointer that does not find two integer registers goes byval, by the address of a copy (the row
+abi-review.cpp). A long double or binary128 literal below the normal range is rounded to the denormal's fewer bits, ties to even,
+`0x1.8p-16445L` the second least long double (ldouble-denormal-ties.cpp). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
 (`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
 "duplicate case value" or, the first label in source order that meets an earlier one a GNU range, "duplicate (or overlapping) case
 value". `__builtin_add_overflow` and its
