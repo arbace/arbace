@@ -7052,9 +7052,9 @@
    (boolean
     (and (>= (long *cxx-year*) 14) (= "operator=" (:name f)) (or (:implicit f) (:defaulted f)) (not (:body f)) (not (:deleted f)) (:cls f)
          (let [id (:cls f) c (abi/cls id)]
-           (and c (not (seen id)) (not (:header c)) (not (cx-non-literal {:k :class :id id}))
+           (and c (not (seen id)) (not (and (checking?) (:header c))) (not (cx-non-literal {:k :class :id id}))
                 (every? (fn [m] (let [mc (abi/cls m)]
-                                  (and mc (not (:header mc))
+                                  (and mc (not (and (checking?) (:header mc)))
                                        (every? (fn [g] (let [g (fnd g)]
                                                          (or (not (or (copy-assign? g m) (move-assign? g m))) (:constexpr g)
                                                              (cx-implicit-assign-constexpr? g (conj seen id)))))
@@ -7647,6 +7647,11 @@
   "cpp-rt-own2: [var-id byte-offset] of an address value of ce-object's object (the code generator's pointer leaf), else nil."
   [v]
   (when (and (ce-gaddr? v) (not (ce-null? v))) [(::gaddr v) (::off v)]))
+
+(defn ce-fn-addr
+  "The function whose address the evaluator's value is, or nil."
+  [v]
+  (when (map? v) (::fnp v)))
 
 (defn ce-union-member
   "cpp-rt-own2: the active member's index of a union's value of ce-object's, nil when none is."
@@ -8579,7 +8584,8 @@
                                   ;; (cpp-def3, the checker: [class.copy.assign]/12 since C++14, an implicit or defaulted
                                   ;; assignment constexpr by its class's and subobjects': evaluated memberwise below,
                                   ;; cpp1y/constexpr-89336-3.C's `w.a = { 5, 0 }` of a union's struct member)
-                                  (and (checking?) (cx-implicit-assign-constexpr? f))))
+                                  ;; (cpp-headers-5-1224: the code generator's too, std::visit's table made by assignments)
+                                  (cx-implicit-assign-constexpr? f)))
                          (:virtual e))
                  (not-constant "a call of " (:name f)))
                ;; (h-cpp-read: a call from within the function's own definition, before its body is analyzed -- f3's
@@ -8796,7 +8802,7 @@
                   (not-constant "the bit operation " (:which e))))
        ;; (cpp-p2564, the checker: a function's address and a call through it, in global-init's judgment of P2564's enclosing
        ;; expression alone, *ce-fnptr*)
-       :fnaddr (if (and *ce-fnptr* (:fn e)) {::fnp (:fn e)} (not-constant "the expression :fnaddr"))
+       :fnaddr (if (and *ce-fnptr* (:fn e)) (do (when *ce-gaddr* (reset! *ce-gaddr* true)) {::fnp (:fn e)}) (not-constant "the expression :fnaddr"))
        :icall (let [p (when *ce-fnptr* (ev (:callee e)))]
                 (if-let [fid (and (map? p) (::fnp p))]
                   (ev {:op :call :fn fid :args (:args e) :ty (:ty e) :cat (:cat e) :cx-at (:cx-at e)})
@@ -9946,7 +9952,9 @@
   ;; const-local!)
   (let [ga (atom false)]
   (try (binding [*ce-steps* (atom 0) *ce-const* (or *ce-const* (atom #{})) *ce-pos* (or *ce-pos* (atom nil)) *ce-dead* (or *ce-dead* (atom #{}))
-                 *ce-temps* (or *ce-temps* (atom [])) *ce-manifest* *ce-object-manifest* *ce-gaddr* ga *ce-unknown* (or *ce-unknown* (atom {}))]
+                 *ce-temps* (or *ce-temps* (atom [])) *ce-manifest* *ce-object-manifest* *ce-gaddr* ga *ce-unknown* (or *ce-unknown* (atom {}))
+                 ;; (cpp-headers-5-1224: with the addresses of functions, a table of them -- std::visit's -- a constant)
+                 *ce-fnptr* (or *ce-fnptr* (not (checking?)))]
          (let [v (ce-init t i {})] (when (map? v) v)))
        (catch arbace.lang.ExceptionInfo x (when-not (or (:codegen/not-constant (ex-data x)) (:codegen/refused (ex-data x))) (throw x)) nil)
        (catch RuntimeException x (if @ga nil (throw x))))))
