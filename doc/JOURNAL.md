@@ -3842,3 +3842,18 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Left, refused by name:** such a loop whose test calls a method or reads a field, when its variable is used afterwards; before java-layout-1224 it gave forms with an unbound name. In jdk26u's sources one loop of the kind was found by text (XWindow.java 309, a local), the others are javac's own tests. Its cure is in java-refs-1224.
 - Not run: `bin/repr-java check` and test/repr/java/layout.bash; the final proofs' rows 4.17 and 4.26 hold java-layout-1224's other refusals to the larger corpora.
 - Read by the main session.
+
+## 2026-12-24 11:24 UTC: A planted fault for each kind of table, reference and segment operation of Wasm on the core (wasm-flat-faults-1224)
+
+- **The gap:** the flat lowering of Wasm (arbace/kernel/wasmflat.ae) had mutants for its arithmetic, memory, calls and exceptions, none for references, tables and segments. Fifteen are planted now, a kind each: null references, table get, set, size, grow, fill, copy and init, element and data drops, memory fill, copy and init. **Ten of the fifteen passed every row there was;** sixteen new rows (60 to 75 of test/core/kernel/wasm-flat-more.wast, its module $B) fail on them, each drop told by a later trap. No fault of the lowering itself was found by it.
+- On arm64 the whole `bin/core-kernel wasm-flat --controls` ran once at the branch's tip, 29 minutes: 295 verdicts equal both ways, nine floors held, every mutant old and new caught.
+- **On amd64 not run:** the floor's line for the file is written as arm64's (653 native, 72 entered, 335 steps), the two having been identical before; a run here confirms it or fails on that line.
+- Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 11:28 UTC: Exceptions on the native roads, by fixtures; and the link with a runtime mended (unwind-arm64-1224, a line of arm64-random-1224)
+
+- **The question:** do values survive a throw on arm64's native road: callee-saved registers, a loop's registers across an invoke, the C stack after a dynamic allocation, frames past 4 and 32 KiB? **Nothing was found wrong.** The core's throw is a flag and ordinary returns, no machine unwinding. Two fixtures hold it: test/core/kernel/llvm-eh-frames.ll (its own small ABI) and llvm-rt-cxx-frames (C++ source, our front end's IR, linked with the lowered libsupc++), in llvm-native's sample and its runtime list. On arm64 both agree with the evaluator, registers off and in loops, and as static executables. Rust's std:eval/unwind and eval/panics passed there with the line below.
+- **Red on main since llvm-composed-1223, for both processors:** a native link with a runtime of which a function is absent called emit/c-name with one argument where it takes three, and threw: every Rust program with its std, every C++ one under `llvm-native --runtime`. No step of any tier runs that road; the Mac's random programs met it. The cure, one line of arm64-random-1224, is taken early, word for word; its control comes with that branch.
+- **Found beside it, loud:** a native executable for arm64 refuses a call whose float arguments lie past 32,760 bytes of its frame ("the encoder refused"); given to sizes-1224's follow-up.
+- Not run on amd64: the two fixtures. They stand in the lists the final proofs run.
+- Read by the main session.
