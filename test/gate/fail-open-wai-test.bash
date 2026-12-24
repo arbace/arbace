@@ -10,6 +10,7 @@
 #  - a control whose subject (go) or other script (check) the run planned but did not run fails; one the list leaves out is left
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}

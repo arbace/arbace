@@ -9,7 +9,11 @@
 # (bin/lib/gate-run.bash), or gate-reads-test's strace does (--nested); a 77 without either, under some other
 # tracer, fails. --nested: this run is gate-reads-test's own, under its strace, which
 # it is not run again in (the variable GATE_TESTS_NESTED of the caller's environment is dropped).
-# Usage: bin/gate-tests [--nested] [--no-exe] [DIR]    DIR: another directory of *-test.bash (the tests' own test)
+# --light: only the tests marked "# gate-tests: light", the quick ones of the crops' and the core's judges, which the essential
+# step gate-tests-light runs; --but-light: all but those, the full tier's step gate-tests (gate-light-1223: each runs in one step).
+# Without either, all of them.
+# Usage: bin/gate-tests [--nested] [--no-exe] [--light|--but-light] [DIR] [TEST...]    DIR: another directory of *-test.bash (the tests'
+# own test); TEST: a test outside it, a file, run beside them whatever its marks
 # GATE_TESTS_JOBS: how many tests at once (default 1), each with its own TMPDIR; the report in the directory's order, but the tests
 # marked "# gate-tests: alone" last, in the order they ran (after the others, one at a time).
 # A test marked "# needs: exe" takes the executable ARBACE_HOST_EXE names, else stage 0 when target/seed has it;
@@ -25,7 +29,11 @@ nested=
 [ "${1:-}" = --nested ] && { nested=1; shift; }
 noexe=
 [ "${1:-}" = --no-exe ] && { noexe=1; shift; }
-dir=${1:-$root/test/gate}
+light=
+case ${1:-} in --light|--but-light) light=${1#--}; shift ;; -*) echo "gate-tests: no option $1" >&2; exit 2 ;; esac
+dir=$root/test/gate
+[ $# -gt 0 ] && [ ! -f "$1" ] && { dir=$1; shift; }
+for t; do [ -f "$t" ] || { echo "gate-tests: no test $t" >&2; exit 2; }; done
 if [ -z "$noexe" ]; then
   if [ -n "${ARBACE_HOST_EXE:-}" ] || [ -x "$root/target/seed/$(arbace_host_arch)/arbace" ]; then
     ARBACE_HOST_EXE=$(arbace_host_exe) || exit 1
@@ -94,8 +102,13 @@ lg=; [ -n "$nested" ] && lg=.nested
 jobs=${GATE_TESTS_JOBS:-1}
 case $jobs in ''|*[!0-9]*|0) echo "gate-tests: GATE_TESTS_JOBS must be a positive number, not '$jobs'"; exit 2 ;; esac
 torun=() alone=()
-for t in "$dir"/*-test.bash; do
+for t in "$dir"/*-test.bash "$@"; do
   [ -f "$t" ] || continue
+  # (the marks choose among DIR's own; a TEST named is run)
+  if [ -n "$light" ] && [ "${t%/*}" = "$dir" ]; then
+    if grep -q '^# gate-tests: light' "$t"; then [ "$light" = light ] || continue; else [ "$light" = but-light ] || continue; fi
+  fi
+  case $t in /*) ;; *) t=$PWD/$t ;; esac
   n=$((n + 1))
   b=$(basename "$t")
   # gate-reads-test runs this script under strace: not again inside itself

@@ -6,6 +6,7 @@
 # driver's with programs.edn and scheme/lib, and the ids), and --aot takes them only when si_runs_of finds them of this key and
 # holding its programs; else it makes the interpreted runs itself. Planted cases on a stamped directory, no run, no build.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}

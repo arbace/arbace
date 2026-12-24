@@ -8,6 +8,7 @@
 #   the std read's failure; now reused only under its key, else read again, a failure fatal (annotations_forms).
 # The blocks of bin/goi, as written, on planted lists and a stub reader; only-unheld on stage 0.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}

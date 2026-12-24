@@ -55,7 +55,8 @@
     (swap! *choices* assoc [(.-cnum (first (:loc llid))) (.-cnum (second (:loc llid)))]
            {:ext (= :Cstr_extension (first (:tag c)))})))
 
-(def ^:dynamic *self-coercion* "Typecore.self_coercion: the paths of the classes being defined (self coerced to them)" #{})
+(def ^:dynamic *self-coercion*
+  "Typecore.self_coercion: [path of the class being defined, an atom set when self is coerced to it], checked with the class" nil)
 
 (defn unify! [t1 t2 what]
   (env/unify-else! t1 t2 #(str "This " what " has type " (ty/type-scheme-text t1) " but an expression was expected of type "
@@ -292,12 +293,13 @@
         [args res]))))
 
 (defn instance-label
-  "[res arg all-args] of a label: the record type, the field's type and every field's, sharing one instance"
+  "[res arg all-args polys] of a label: the record type, the field's type and every field's, sharing one instance, a polymorphic field's
+  an instance of its polytype; polys: every field's type, the polytypes themselves (for type-label-exp)"
   [l]
   (let [res (ty/newgenty [:Tconstr (:res-path l) (vec (:params l))])
-        all (ty/label-all l)
-        ts (ty/instance-list (concat [res] (map :arg all)))]
-    [(first ts) (nth ts (inc (:pos l))) (vec (rest ts))]))
+        [res & polys] (ty/instance-list (cons res (map :arg (ty/label-all l))))
+        args (mapv ty/instance-poly polys)]
+    [res (nth args (:pos l)) args (vec polys)]))
 
 (defn mkexp [d t loc] {:desc d :type t :loc loc})
 
@@ -815,7 +817,7 @@
                     {:pexp_desc [:Pexp_constraint e (c 2)] :pexp_loc eloc}
                     (reverse (c 1))))))
 
-(declare type-expect type-function type-let type-cases split-effect-cases type-effect-cases type-binding-op type-andops type-moddep-fun)
+(declare type-expect type-univars type-function type-let type-cases split-effect-cases type-effect-cases type-binding-op type-andops type-moddep-fun)
 
 (defn type-exp [env sexp] (type-expect env sexp (ty/newvar)))
 
@@ -1054,6 +1056,9 @@
       :Pexp_ident (let [lid (:txt (d 1))
                         v (env/lookup env :values lid)]
                     (when-not v (type-error (str "Unbound value " (str/join "." (env/lid-parts lid)))))
+                    (when-let [why (:unbound v)]
+                      (type-error (str why " cannot be accessed from the definition of "
+                                       (if (str/starts-with? why "The instance") "another" "an") " instance variable")))
                     (case (first (:kind v))
                       ;; an instance variable, self (Typecore's Val_ivar and Val_self): through the method's self-N
                       :ivar (let [self (get-in env [:values (str "self-" (nth (:kind v) 2))])]
@@ -1086,10 +1091,7 @@
                        (ret [:Texp_override (:path sv) modifs] (:type sp)))
       :Pexp_poly (do (when-let [sty (d 2)]
                        (unify! (env/simple-poly-type env sty) expected "method"))
-                     ;; a polymorphic method's body typed against an instance of its polytype
-                     (let [e (ty/expand-head expected)
-                           t (if (= :Tpoly ((ty/desc e) 0)) (ty/instance-poly e) expected)]
-                       (assoc (type-expect env (d 1) t) :poly true)))
+                     (assoc (type-univars env (d 1) expected "method") :poly true))
       :Pexp_constant (if (and (= :Pconst_string ((:pconst_desc (d 1)) 0)) (format-type? expected))
                        ;; Typecore's "terrible hack for format strings": the literal typed as its format's constructors
                        (type-expect env (assoc (fmt/type-format ((:pconst_desc (d 1)) 1)) :pexp_loc loc) expected)
@@ -1197,7 +1199,7 @@
             l0 (lookup-label env (record-first-lid fields)
                              (if (or (nil? init) (and expected (expected-type-path expected))) expected (:type init))
                              (mapv (fn [[lid _]] (lid-name (:txt lid))) fields) (nil? init-s))
-            [res _ args] (instance-label l0)
+            [res _ _ polys] (instance-label l0)
             _ (unify! res expected "expression")
             given (into {} (map (fn [[lid e]]
                                   (let [n (lid-name (:txt lid))
@@ -1208,7 +1210,7 @@
             ;; the fields typed in the source order
             typed (into {} (map (fn [[lid e]]
                                   (let [[l _ _] (get given (:pos (first (filter #(= (:name %) (lid-name (:txt lid))) (ty/label-all l0)))))]
-                                    [(:pos l) (type-expect env e (nth args (:pos l)))]))
+                                    [(:pos l) (type-univars env e (nth polys (:pos l)) "field value")]))
                                 fields))
             ;; Typecore's unify_kept: the record copied from (`with`) has a type of its own, an instance unified with it for each
             ;; label, and a kept field's type is shared with the result's (a fresh instance per label): `{x with txt = f x.txt}`
@@ -1232,9 +1234,9 @@
                     (ret [:Texp_field e l] arg))
       :Pexp_setfield (let [e (type-exp env (d 1))
                            l (lookup-label env (:txt (d 2)) (:type e))
-                           [res arg _] (instance-label l)
+                           [res _ _ polys] (instance-label l)
                            _ (unify! (:type e) res "expression")
-                           v (type-expect env (d 3) arg)]
+                           v (type-univars env (d 3) (nth polys (:pos l)) "field value")]
                        (when-not (:mut l) (type-error (str "The record field " (:name l) " is not mutable")))
                        (ret [:Texp_setfield e l v] (ty/type-unit)))
       :Pexp_array (let [ed (ty/desc (ty/expand-head expected))
@@ -1312,8 +1314,8 @@
                                (cond
                                  ;; self coerced to the class being defined: checked with the class (check_coercions)
                                  (and (= :Texp_ident ((:desc e) 0)) (= :self (first (:kind ((:desc e) 2))))
-                                      (= :Tconstr (t2d 0)) (contains? *self-coercion* (t2d 1)))
-                                 nil
+                                      (= :Tconstr (t2d 0)) (= (first *self-coercion*) (t2d 1)))
+                                 (reset! (second *self-coercion*) true)
                                  (and (not (ty/free-vars? at)) (not (ty/free-vars? t2g)))
                                  (when-not (and (not gen) (ty/try-unify (ty/unify at (ty/enlarge-type (ty/instance t2g)))))
                                    (subtype! at (ty/instance t2g)))
@@ -1599,6 +1601,22 @@
 
 (declare nonexpansive?)
 
+(declare nonexpansive-mod?)
+(defn- nonexpansive-item?
+  "Typecore.is_nonexpansive_struct_item"
+  [it]
+  (case (it 0)
+    :Tstr_value (every? #(nonexpansive? (:expr %)) (it 2))
+    :Tstr_module (nonexpansive-mod? (it 2))
+    :Tstr_include (nonexpansive-mod? (it 1))
+    :Tstr_recmodule (every? #(nonexpansive-mod? (second %)) (it 1))
+    :Tstr_open (or (nil? (get it 1)) (nonexpansive-mod? (it 1)))
+    (:Tstr_eval :Tstr_type :Tstr_modtype :Tstr_primitive :Tstr_class_type) true
+    ;; an exception or an extension constructor declared is new at each evaluation (true would be unsound); one renamed is not
+    :Tstr_exception (boolean (get it 4))
+    :Tstr_typext (every? #(get % 2) (it 1))
+    false))
+
 (defn nonexpansive-mod?
   "Typecore.is_nonexpansive_mod"
   [m]
@@ -1607,14 +1625,7 @@
       :Tmod_ident true
       :Tmod_functor true
       :Tmod_constraint (nonexpansive-mod? (d 1))
-      :Tmod_structure (every? (fn [it]
-                                (case (it 0)
-                                  :Tstr_value (every? #(nonexpansive? (:expr %)) (it 2))
-                                  :Tstr_module (nonexpansive-mod? (it 2))
-                                  :Tstr_include (nonexpansive-mod? (it 1))
-                                  (:Tstr_type :Tstr_modtype :Tstr_open :Tstr_primitive) true
-                                  false))
-                              (d 1))
+      :Tmod_structure (every? nonexpansive-item? (d 1))
       false)))
 
 (defn nonexpansive?
@@ -1622,7 +1633,10 @@
   [e]
   (let [d (:desc e)]
     (case (d 0)
-      (:Texp_ident :Texp_constant :Texp_function) true
+      (:Texp_ident :Texp_constant :Texp_function :Texp_unreachable) true
+      :Texp_atomic_loc (nonexpansive? (d 1))
+      ;; what raises is its argument (GPR#1142): an assertion, a raise (`{ f = lazy (raise Not_found) }`, typing-poly's PR#4862)
+      :Texp_assert (nonexpansive? (d 1))
       :Texp_let (and (every? #(nonexpansive? (:expr %)) (d 2)) (nonexpansive? (d 3)))
       :Texp_tuple (every? #(nonexpansive? (second %)) (d 1))
       :Texp_construct (every? nonexpansive? (d 2))
@@ -1632,13 +1646,7 @@
       :Texp_field (nonexpansive? (d 1))
       :Texp_lazy (nonexpansive? (d 1))
       :Texp_pack (nonexpansive-mod? (d 1))
-      :Texp_struct_item (and (let [ti (d 1)]
-                               (case (ti 0)
-                                 :Tstr_open true
-                                 :Tstr_module (nonexpansive-mod? (ti 2))
-                                 :Tstr_exception true
-                                 false))
-                             (nonexpansive? (d 2)))
+      :Texp_struct_item (and (nonexpansive-item? (d 1)) (nonexpansive? (d 2)))
       :Texp_array (empty? (d 1))
       ;; an object of methods and immutable instance variables of nonexpansive definitions
       :Texp_object (let [cs (d 1)]
@@ -1659,10 +1667,32 @@
                                  (d 2))))
       :Texp_ifthenelse (and (nonexpansive? (d 2)) (or (nil? (d 3)) (nonexpansive? (d 3))))
       :Texp_sequence (nonexpansive? (d 2))
-      :Texp_apply (and (some nil? (map second (d 2))) (nonexpansive? (d 1))
-                       (every? #(or (nil? %) (nonexpansive? %)) (map second (d 2)))
-                       (= nil (second (first (d 2)))))
+      :Texp_apply (let [fd (:desc (d 1)) args (map second (d 2))]
+                    (or (and (= :Texp_ident (fd 0)) (= :prim (first (:kind (fd 2)))) (= 1 (count args)) (some? (first args))
+                             (contains? #{"%raise" "%reraise" "%raise_notrace" "%identity"} (:name (second (:kind (fd 2)))))
+                             (nonexpansive? (first args)))
+                        (and (some nil? args) (nonexpansive? (d 1))
+                             (every? #(or (nil? %) (nonexpansive? %)) args)
+                             (nil? (first args)))))
       false)))
+
+(defn- type-univars
+  "Typecore.type_label_exp's and Pexp_poly's check_univars: the expression se of a method or a field of type p; when p is a polytype, typed
+  against an instance of it one level deeper, where its variables must be variables still, of that level, each its own (a field's value is
+  computed once, so the value restriction applies: a method's body is a function of self)"
+  [env se p what]
+  (let [pd (ty/desc (ty/expand-head p))]
+    (if (not= :Tpoly (pd 0))
+      (type-expect env se p)
+      (let [lv @ty/current-level
+            [e vs] (ty/with-local-level
+                     (let [vs (vec (repeatedly (count (pd 2)) #(ty/newvar)))]
+                       [(type-expect env se (ty/instance-univars (pd 2) vs (pd 1) true)) vs]))
+            _ (when-not (or (= "method" what) (nonexpansive? e)) (ty/lower-contravariant (:type e)))
+            vs (map #(ty/repr (ty/expand-head %)) vs)]
+        (when-not (and (every? #(and (ty/tvar? %) (< lv (ty/level %))) vs) (= (count vs) (count (distinct vs))))
+          (type-error (str "This " what " has type " (ty/type-scheme-text (:type e)) " which is less general than " (ty/type-scheme-text p))))
+        e))))
 
 (defn- varify-constructors
   "Ast_helper.Typ.varify_constructors: the names of the locally abstract types as type variables"
@@ -1823,11 +1853,22 @@
                 [pats exprs]))
         [pats exprs] res]
     ;; before_generalize, at the outer level: the relaxed value restriction
-    (doseq [e exprs] (when-not (nonexpansive? e) (ty/lower-contravariant (:type e))))
+    (doseq [[e [p vs]] (map vector exprs pats) :when (not (nonexpansive? e))]
+      (ty/lower-contravariant (:type e))
+      ;; a pattern's variable that shares a type variable with the value (one a polymorphic field's pattern binds has its own alone)
+      (let [seen (ty/mark-types [(:type p)])]
+        ;; the shared ones alone: its own in a copy
+        (doseq [[_ _ t] vs :let [vars (ty/variables t) own (remove #(.containsKey ^java.util.IdentityHashMap seen (ty/repr %)) vars)] :when (not= (count own) (count vars))]
+          (ty/lower-contravariant (if (seq own) (ty/with-local-level (ty/subst own (mapv (fn [_] (ty/newvar)) own) t)) t)))))
     (doseq [e exprs] (ty/generalize (:type e)))
-    (doseq [[p _] pats] (ty/generalize (:type p)))
-    [(mapv (fn [[p _] e vb] (cond-> {:pat p :expr e :attrs (map #(:txt (:attr_name %)) (:pvb_attributes vb))}
-                              ;; Typecore.check_recursive_bindings: each binding's kind (Value_rec_check)
-                              (= rec :Recursive) (assoc :rec-kind (vr/rec-kind e))))
-           pats exprs svbs)
+    ;; the variables' types too: one that a polymorphic field's pattern binds is not in the pattern's type
+    (doseq [[p vs] pats] (ty/generalize (:type p)) (run! #(ty/generalize (nth % 2)) vs))
+    [(let [ids (mapcat (fn [[p _]] (map first (pm/bound-idents-full p))) pats)]
+       (mapv (fn [[p _] e vb]
+               (cond-> {:pat p :expr e :attrs (map #(:txt (:attr_name %)) (:pvb_attributes vb))}
+                 ;; Typecore.check_recursive_bindings: each binding's kind (Value_rec_check)
+                 (= rec :Recursive)
+                 (assoc :rec-kind (or (vr/rec-kind ids e)
+                                      (type-error "This kind of expression is not allowed as right-hand side of 'let rec'")))))
+             pats exprs svbs))
      (reduce (fn [e [_ vs]] (add-pattern-vars e vs)) env pats)]))

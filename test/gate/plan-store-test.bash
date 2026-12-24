@@ -44,7 +44,7 @@ grep -qF "the pass store $t/afile is not a directory:" "$t/p2b.out" && ok "2b. a
 # 3. a store with the check's pass at its key
 mkdir -p "$t/store/core1"; plan "$t/p3a" "$t/store"
 k=$(sha256sum < "$t/p3a/plan/core1.inputs" | cut -c1-64); cp "$t/p3a/plan/core1.inputs" "$t/store/core1/$k.inputs"
-printf '{:step "core1" :key "%s" :commit "c0ffee00" :worktree "t" :date "2026-12-20T00:00:00Z" :secs 10 :log-sha256 "0000000000000000000000000000000000000000000000000000000000000000"}\n' "$k" > "$t/store/core1/$k.edn"
+printf '{:step "core1" :key "%s" :commit "c0ffee00" :worktree "t" :date "2026-12-20T00:00:00Z" :secs 10 :log-sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}\n' "$k" > "$t/store/core1/$k.edn"; : > "$t/store/core1/$k.log"
 plan "$t/p3" "$t/store"
 if [ "$(lines "$t/p3")" = 0 ] && grep -q ' skip  *core1 ' "$t/p3.out"; then ok "3. a store with a pass: no such line, the check skipped"
 else no "3. store present: $(head -4 "$t/p3.out")"; fi

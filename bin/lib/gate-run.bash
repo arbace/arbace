@@ -299,8 +299,8 @@ mem_of() {  # mem_of NAME FIELD: a number of NAME.mem
 # keyword followed by another or by the closing brace: an odd-length map, which the reader rejects) is
 # no pass either (record_pass's values are never keywords). KEY (queue 023, report 022 finding 8): the record's
 # :key is KEY, the name it is kept under (a record copied or written by hand under another key is not its pass).
-# LOG (GTS95 (b)): the record's :log-sha256 is the digest of its log, when there is one: LOG, by default FILE's
-# KEY.log beside it (a record and a log that do not belong together, e.g. a log replaced or cut, are no pass)
+# LOG (GTS95 (b)): the record's :log-sha256 is the digest of its log: LOG, by default FILE's
+# KEY.log beside it (a record and a log that do not belong together, e.g. a log replaced or cut, are no pass; nor is a record whose log is gone)
 # OUT (2026-12-23, the seed audit's finding 2): the kept output likewise, by default FILE's KEY.out: the record's :out-sha256 is its
 # digest (out_sha); an output whose record has no digest, and a digest whose output is gone, are no pass
 pass_reads() {  # pass_reads FILE [NAME [KEY [LOG [OUT]]]]
@@ -315,7 +315,7 @@ pass_reads() {  # pass_reads FILE [NAME [KEY [LOG [OUT]]]]
   od=$(sed -n 's/.*:out-sha256 "\([0-9a-f]\{64\}\)".*/\1/p' "$1" | head -1)
   if [ -n "$od" ] || { [ -n "$out" ] && [ -e "$out" ]; }; then [ -n "$out" ] && [ "$(out_sha "$out")" = "$od" ] || return 1; fi   # MUTANT:out-read
   [ -n "$log" ] || case $1 in *.edn) log=${1%.edn}.log ;; esac
-  [ -n "$log" ] && [ -e "$log" ] || return 0
+  [ -n "$log" ] && [ -e "$log" ] || return 1   # MUTANT:log-read (its evidence gone: no pass)
   [ "$(sha256sum < "$log" | cut -c1-64)" = "$(sed -n 's/.*:log-sha256 "\([0-9a-f]\{64\}\)".*/\1/p' "$1" | head -1)" ]
 }
 # tree_find TYPE: the tree's files (f) or symbolic links (l) the plan keys, one a line: outside .git, .tmp, target and .claude

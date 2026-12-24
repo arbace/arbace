@@ -71,13 +71,13 @@ rm -f "$T/noted"; judge_note java-judge
 
 # 5. gate-run.bash's pass_reads: a keyword without its value early in a record of 250 KB is no pass. Its
 # `tr '\n' ' ' | grep -qE` holds at any size (734's finding): tr makes the record one line, which grep reads whole
-r=$T/pass/x.edn; mkdir -p "${r%/*}"
-{ echo "{:step \"x\" :key \"k\" :log-sha256 \"$(printf '0%.0s' {1..64})\""; echo " :oops :when \"v\""
+r=$T/pass/x.edn; mkdir -p "${r%/*}"; : > "${r%.edn}.log"   # (the log beside it, empty: a record without one is no pass)
+{ echo "{:step \"x\" :key \"k\" :log-sha256 \"$(sha256sum < /dev/null | cut -c1-64)\""; echo " :oops :when \"v\""
   for ((i = 0; i < 3000; i++)); do echo " :f$i \"a value long enough to make the record grow past every writer's buffer: $i\""; done
   echo " :end 1}"; } > "$r"
 pass_reads "$r"; st=$?
 [ $st = 1 ] && ok "pass_reads: a malformed record of 250 KB is no pass" || no "pass_reads: a malformed record of 250 KB read as a pass ($st)"
-{ echo "{:step \"x\" :key \"k\" :log-sha256 \"$(printf '0%.0s' {1..64})\""; echo " :when \"v\"}"; } > "$r"
+{ echo "{:step \"x\" :key \"k\" :log-sha256 \"$(sha256sum < /dev/null | cut -c1-64)\""; echo " :when \"v\"}"; } > "$r"
 pass_reads "$r" && ok "pass_reads: a well-formed record is a pass" || no "pass_reads: a well-formed record not a pass"
 
 # 6. bin/cppi runtime-inputs: every row of 5000 written for another C target

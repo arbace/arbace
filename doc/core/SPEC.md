@@ -14260,7 +14260,10 @@ coherence of reads, an atomic add from both sides, a wait on a value from both s
 test names its allowed outcomes and every other value fails it. It also names those that only bodies running at the same time can
 give, and fails when it saw too few of them: an overlap proved elsewhere proves nothing here. Go follows the delay at which the two
 bodies meet. The adds begin together, and Go goes on until C is done, at a pace that puts C's add between two of its own about every
-second time. The wait counts the times its value changed between the waiter's read and the lock, the moment a lost wake needs.
+second time. The wait counts the times its value changed between the waiter's read and the lock, the moment a lost wake needs. A test
+runs in batches of the rounds asked until its sides have met as often as it needs, a batch gives a fault (a forbidden outcome, updates
+or turns lost: the test fails there, never tries again) or its bound passes (60 seconds; then it fails naming the host's load), since
+that the sides meet is chance and a loaded host gives it seldom (shared-wait-1223).
 
 `bin/core-kernel shared run` runs them as core programs, C on CR3's evaluator and Go on corego in one process; `shared ref` runs
 the same `shared.go` compiled. On amd64, no other outcome seen in either:
@@ -14280,9 +14283,13 @@ the same `shared.go` compiled. On amd64, no other outcome seen in either:
 **The controls.** The static ones are `arbace.kernel.shared/controls` and `escape.c`, whose functions each let an address out and
 are each refused. The runs' weaken one thing and must fail: C's read-modify-write a load and a store (updates lost in all three
 adds, in `run` and in `ref`), C's store of `x` one of 8, a wait's value read before its lock (both sides wait for ever), one
-processor (each test fails by its name). An order lowered to plain is refused by the check on either side. Let through on **Go's**
-side in the compiled run, it shows store buffering's forbidden 0 0 on amd64. On **C's** side a run does not show it (3,000,000
-rounds): the evaluator's steps between two accesses outlast the store buffer, so there the check alone holds it.
+processor (each test fails by its name, held to one batch: there preemption alone met the wait test's moment, 3 times in 16,700
+rounds, 167 batches of 100 in 0.4 s, and the wait passed), and three of the batches': no wait counted as late (the wait test fails
+at its bound), C's store of `x` one of 8 from `sb`'s second batch on, and one in its second batch only, a clean third batch held
+to run (each a forbidden outcome, by name: a fault is never forgotten by a later batch). An order lowered to plain is refused by
+the check on either side. Let through on **Go's** side in the compiled run, it shows store buffering's forbidden 0 0 on amd64. On
+**C's** side a run does not show it (3,000,000 rounds): the evaluator's steps between two accesses outlast the store buffer, so
+there the check alone holds it.
 
 **The native back end** is not run: a lowered access is a call out of the image to the runtime, so a native image would test the
 same `sync/atomic` operations and not its own atomic instructions. An access in the image's own code needs templates for a place
@@ -24675,7 +24682,7 @@ a crop's machine; the crop's fragment holds none of them):
 | core-go-run-sample | `bin/core-kernel go-run-sample` | :stage0; seed/goroot-test.sha256 | 2 GiB (1.35) | 103 s |
 | core-python-run-sample | `bin/core-kernel python-run-sample` | :stage0 :go; test/python/corpora.edn | 1.5 GiB (0.76) | 264 s |
 | core-haskell-run-sample | `bin/core-kernel haskell-run-sample` | :stage0 :go; eval-corpora.edn and the STG and native-inputs packs' pins | 2 GiB (1.26) | 133 s |
-| core-run-judging | `test/core/kernel/run-judging-test.bash` | none | 1 GiB (0.01) | 1 s |
+| core-run-judging | `test/core/kernel/run-judging-test.bash`, in the essential step gate-tests-light since gate-light-1223 | none | 1 GiB (0.01) | 1 s |
 
 Measured on this host under strace (bin/gate --audit's tracing, test/gate/audit.awk's reducer), the builds kept (their keys'
 hashing read what a build reads); each trace judged by gate.audit against the step's declared inputs: no undeclared read.
@@ -27376,6 +27383,8 @@ empty list. For each route it prints a row with the operations, the milliseconds
   - It must differ on at least one text. With `--plant-status N`, only a run that ends with N counts, for a named fault rather than
     any timeout (a51b's N1).
   - `noop` alone may be caught by changing no text. Any other plant that changes none is a fault: "unexercised" (a51b's N2).
+  - `--routes` beside them runs those routes too, each to be equal on every text (the pass unplanted, §34.15). `--regress M`,
+    a control's, runs every route, the plants' too, with M broken.
 
 **The thread rule for inline (inline version 5, inline-untraced 3; PS6's (a) narrowed).**
 - (i) A unit starts threads when it reaches a thread maker (`__clone`, by name or native). Reach counts from the unit's entries, its
@@ -27468,6 +27477,86 @@ The families' runs, plants and measures (2026-12-23, arm64, a shared host):
 
 `passes-diff` draws no programs, so it draws no signaling NaN into a conversion (op-fcv-1223). Its texts are whatever their families
 drew.
+
+### 34.15 The shapes fold and sink act on, drawn (passes-diff-2-1223)
+
+§34.14's random texts caught no plant of `fold` (lost-wrap, fold-trap) and none of `sink` (store-over-load, volatile-move), so a real
+fault of those kinds would have passed them too. `bin/core-kernel passes-shapes` draws the shapes those passes act on.
+
+- **The generator.** `bin/lib/core/passes-gen SEED N OUT.c` writes a C program from a seed, defined by construction:
+  - it draws from a 64-bit LCG in the generating shell, not `$RANDOM`, which bash reseeds in each subshell;
+  - main calls N functions with `k = argc` (1, but known only at run time);
+  - each function is one of seven shapes:
+    - `phi`: constants through an if-else's two assignments, then narrowed;
+    - `when`: a constant changed on one arm, then narrowed;
+    - `narrow`: an extension of a folded narrow number;
+    - `div`: a division or remainder by a constant zero;
+    - `store`: a store moved past a load it may meet;
+    - `arm`: a load sunk into one arm;
+    - `vol`: a volatile read and write.
+  - Its texts are the program as it is (`-`) and each division alone (`dN`), each of which traps.
+  - The same seed draws the same program on both hosts: `passes-gen 1 40` gives sha256 e4c9ad04… on arm64 and on amd64, into a file
+    and into a pipe (2026-12-23).
+  - One direction only: `k` is 1 in every text, so a division's `k == 0` branch never runs, and only one arm of each `phi`,
+    `when` and `arm` is taken. A fault of a pass on the other arm is not covered.
+  - `PASSES_GEN_ONLY=I` writes the program with shape I alone, every shape still drawn, so shape I is the same text (held,
+    below). `=none` writes main and libc alone, main still printing, on `k` times constants, as the full program prints, and its
+    texts every `dN`. These programs are the ablation's (below).
+- **The run.** Each seed's program is built (`bin/core-kernel prov build`). Its texts are held to every route of §34.14, and a route
+  that differs is a fault. Then the plants still uncaught run over them, seed after seed, until each is caught (`--all` draws the
+  whole range).
+- **The plants and their routes.**
+  - `lost-wrap` and `fold-trap` run under the default list (`all`). `fold` alone sees few constants, since a C local is a frame slot
+    until `promote` and `forward` have run. That is also why no random text caught them alone.
+  - `store-over-load` runs under `sink` alone.
+  - `volatile-move` is left out: in one thread, two volatile accesses in another order give the same run. The passes' check judges
+    it by its counts (§34.6).
+- **Caught** means one rule in both modes (a073's reading of passes-diff-2, F3; abfc's B): a row of the plant's route that
+  differs, where the planted run ended as a program ends.
+  - That is the program's own exit, status 0 to 124, with no fault line. Below 128 ci's statuses are the program's `exit` or
+    main's return, so another status with the same output is another behaviour. 125 to 127 are the runner's own (timeout's and
+    sh's failures to run), and catch nothing.
+  - Or the evaluator's own trap (`flatrun: fault:`), but for ci's faults that are no trap of the program: an undefined function,
+    a deadlock (crt's two: every thread waits, and a wait for a signal nothing can send), machine code without its machine, a
+    clone of a process and a spin past its budget under CI_BACKEDGES=off (go/arbace/ci/prog.ae, mcode.ae, thread.ae,
+    go/arbace/crt/sched.ae, syscall.ae; abfc's E1). A plant that broke a call's target would otherwise be caught by a loader's
+    error.
+  - A timeout, a signal, the runner's internal fault, a panic and a refusal catch nothing. A route that changed no text has no
+    differing row, so it catches nothing either (F1; before, the kept set took passes-diff's "caught, it changed none").
+  - The rule checks itself on rows written by hand (`passes-shapes --self-check`): an exit 1 is caught and 125 and 127 are not,
+    so either loosening of the bound fails it, and so does dropping any of the faults that are no trap (each has its row).
+- **The kept set** is test/core/kernel/passes-shapes.kept, one line per plant: MUTANT PASS SEED ARG SHAPE SHA256. It holds seed 1
+  with `-` for lost-wrap (shape 11, a `narrow`) and store-over-load (shape 0, a `store`), and with `d6` for fold-trap (shape 6, a
+  `div`).
+  - The text itself is held (F2): seed 1's program must have the recorded sum, so any change of the generator fails by name, and
+    ARG must be one of its texts.
+  - The pass unplanted (abfc's C): each plant's run also runs PASS's own route (`passes-diff --plants FILE --routes PASS`), which
+    must be equal on the text. A plant whose route differs only as its pass already does is no catch.
+  - The ablation (F4): libc is in every unit. Each plant must be caught by its text, then by shape SHAPE alone (PASS unplanted
+    equal there too), and not by the program of no shape on the same ARG.
+    - Shape SHAPE alone is the full program's shape (abfc's D): its lines, function, global and call in main, must equal the full
+      program's, so a generator that writes the shape otherwise when alone fails by name.
+    - The program of no shape runs libc's code as the full program does (abfc's A): main calls printf on `k` times a constant of
+      a fixed cycle (-64, 177, 35052, -7, 5, -30001, 42: both signs and 1 to 5 digits, as the full program's values, seed 1's
+      from -64 to 35052; abfc's E2), values no shape computed, wherever the full program prints a shape's value, and strcmp on
+      each `dN`, so printf's sign and its wide numbers run there too. Its reference must print, or it fails by name. Seed 1:
+      26,670 operations in the full program, 25,104 to 25,150 for a shape alone, 25,748 for no shape, its reference 225 bytes
+      (before A's cure 5,626, and it printed nothing, so printf's code never ran there).
+    - So the catch is the shape's, not printf's or strcmp's. Removing the one shape from the whole program is not the ablation
+      used here: another shape of the same kind can still catch the plant there.
+  - The controls, test/core/kernel/passes-shapes.controls (`--controls`): kept lines that must fail, each at its step.
+    - `stale-copy all 1 - 11` must fail at libc: printf's code shows it (status 0, another output), so the program of no shape
+      catches it. The no-shape program before A's cure printed nothing, and stale-copy left it equal: that ablation passed it.
+    - `lost-wrap sink 1 - 0` with sink regressed by store-over-load's rule (`passes-diff --regress M`: every route run with M
+      broken) must fail at route: lost-wrap leaves sink unchanged, and its route differs only as sink does.
+  - `passes-sample` runs it: four programs of seed 1, one for each kept shape and the program of no shape, then the controls
+    (12 min 20 s on arm64, 2026-12-23 19:43:49-19:56:09 UTC, the run's own time, heavy-lock taken at once; another core job
+    beside it on the shared host).
+  - A drawn catch (`--seeds`) is held to the same rule, but not ablated: only the kept set says which shape caught.
+- **Signalling NaNs** wait for op-fcv-1223 on main. The generator draws no floating-point number.
+- **Measured** (2026-12-23, arm64, a shared host): seeds 1 to 8 with `--all` drew 57 texts, and every route was equal on each. Seed 1
+  alone catches all three plants. Each seed took 4 to 5 minutes for its routes, natively too.
+- **A range that draws nothing** (`--seeds 2-1`) fails, "no text judged", and so does a kept file that names no plant.
 
 ## 35. MLIR's standard dialects on the flat dialect
 
@@ -30238,7 +30327,7 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 | core-js-sample | `js-sample` (jsi built at its key) | :essential | MEASURED: 3 s (782-review); jsi's build ESTIMATED at about 40 s and 1 GB cold (792-cr10-attach-js) | 1 GB cold | 1.5 |
 | core-js | `js --essential` | :full | MEASURED: 19-20 s (782-review), 30 s (782-core-js-s1) | not measured | 2 |
 | core-wasm | `wasm`, the whole testsuite | :full | ESTIMATED about 50 s, from --step 3's 16 s (701) | 1.08 GB at --step 3 (701) | 2 |
-| core-cstruct-units-sample | `cstruct-sample --units` | :full | MEASURED: 8 s (679-cr6-encoding-unit-keys) | not measured | 2 |
+| core-cstruct-units-sample | `cstruct-sample --units` | :essential (§37.8) | MEASURED: 8 s (679-cr6-encoding-unit-keys); 21 s on arm64 under load (§37.8) | 1.24 GiB (§37.8) | 2 |
 | core-passes-sample | `passes-sample` | :full | MEASURED: about 2.5 min (core-passes-1222); about 6 min at load (core-passes2-1222) | under a 4 GiB cap, peak not measured | 4 |
 | core-native-sample | `native-sample`, the host's ISA | :full | MEASURED: 4.5 min on arm64 (891b-cr12-limit), 5 min (cr12-next-1221) | not measured | 3 |
 | core-native-decode | `native-sample --isa OTHER --decode-only` | :full | MEASURED: amd64's images on the VM in 94 s (745-amd64-review-fixes), arm64's in 72 s (756-arm64-templates); 756 s and 566 s on a loaded host (cr12-merge-1222) | not measured | 3 |
@@ -30533,6 +30622,41 @@ added after the second review (F10 to F13) fail at 89fcfba32c (the branch with m
 third reading's rows (F14: go's round trip --only of no name and of a blank, go --run --only of an empty name) fail at
 f3111176a2; its two rows of a noted line, llvm-cpp's and llvm-native's run, pass there (llvm-cpp always took a line's first
 word), and llvm-native's fails at e76bcbbb44, where its note was read as an expectation.
+
+### 37.8 The seven light core checks in the essential gate (the user, 2026-12-22 21:31 UTC)
+
+Ruled: core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-flat-sample, core-flat-compile-sample,
+core-kernel-llvm-sample and core-units-managed are :essential (gate-left-1222). CLAUDE.md's list of the essential gate's core and
+doc/LAYOUT.md's copy name them; claude-md holds both to test/gate/steps.edn.
+
+**DECISION CS6 (the coordinator's, 2026-12-24, after the measurement below): three chains beside core-samples'.** core-light-kernel
+(core-kernel), core-light-llvm (core-kernel-llvm-sample, core-units-managed) and core-light (core-kernel-cstruct-sample,
+core-flat-sample, core-flat-compile-sample, core-cstruct-units-sample); the memory lane admits each step by its :mem-gib. First built as one
+chain, which was 1110 s here and not the 7 minutes it was approved by. core-cstruct-units-sample needs core-kernel-cstruct-sample, and
+the planner requires an essential step's essential need in its own chain. The full steps that need one of the seven
+(core-kernel-cstruct, -musl, core-kernel-cgo-sample, core-kernel-c2r-sample, core-kernel-llvm and its chain, core-kernel-flat)
+keep their chains; core-kernel-cgo-sample's and core-kernel-c2r-sample's `:start-after core-kernel-cstruct-sample` are dropped, as
+core-js's and core-wasm's were with CS1: the essential phase ends before the full one starts.
+
+| step | command | time on arm64 | peak | :mem-gib |
+|---|---|---|---|---|
+| core-kernel | `bin/repr-mlir corpus src && bin/core-kernel all` | MEASURED: 272 s (98 s recorded before) | 2.96 GiB | 3.5 (2.5 before) |
+| core-kernel-cstruct-sample | `cstruct-sample` | MEASURED: 24 s | 1.15 GiB | 2 |
+| core-cstruct-units-sample | `cstruct-sample --units` | MEASURED: 21 s | 1.24 GiB | 2 |
+| core-flat-sample | `flat-sample` (tools/flatrun's build kept) | MEASURED: 47 s | 1.02 GiB | 3.5 |
+| core-flat-compile-sample | `flat-compile-sample` | MEASURED: 4.3 s | 0.76 GiB | 1.5 |
+| core-kernel-llvm-sample | `llvm-sample` | MEASURED (the VM, 2026-12-16): 26 s | 1.8 GB | 3.5 (2 before) |
+| core-units-managed | `units managed` | MEASURED (the VM, 2026-12-18): 14 s | about 3.5 GiB | 4 |
+
+The five measured on the VM (arm64, stage 0) on 2026-12-22, 21:37:27-21:43:35 UTC, one after another under heavy-lock and
+`taskset -c 0-3`, at a load of about 15 on 4 cores; peaks are GNU time's largest process. llvm-sample was not run here: it holds
+musl's forms (ci_musl_hold), whose preparation may fetch. A cold tools/flatrun build adds to flat-sample's time (not measured).
+
+All seven again on amd64 (the host, 2026-12-23, c78e02b6ad), one after another under heavy-lock, GOMAXPROCS 4, at a load of 31 to 39
+on 64 cores, each with status 0: core-kernel 408 s, core-kernel-cstruct-sample 69 s, core-cstruct-units-sample 82 s, core-flat-sample 157 s,
+core-flat-compile-sample 6 s, core-kernel-llvm-sample 318 s, core-units-managed 70 s: 1110 s. By chain: 408, 388 and 314 s, which
+assumes that the three do not slow each other: NOT ESTABLISHED (they have not run at once), nor has a quiet host been measured. The three whose
+largest process reached 2.7 GiB (core-kernel, core-kernel-llvm-sample, core-flat-sample) declare 3.5 GiB, 1.1 times that rounded up.
 
 ## 38. Provenance across the stages (core-prov-1222)
 

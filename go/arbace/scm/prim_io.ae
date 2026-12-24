@@ -236,16 +236,28 @@
     (when (or (not ok) (< n 0))
       (AssertionViolation "set-port-position!" "~s is not a valid position" pos))
     (checkOpen "set-port-position!" p)
+    ;; scheme-ports-1223 (ad027's note): a set-port-position! that raises changes nothing, its checks made before the resets
+    (switch (.-Kind p)
+      (case [pString pMem]
+        (when (or (and (== (.-Kind p) pString) (.-In p) (> n (conv int64 (len (.-runes p)))))
+                  (and (== (.-Kind p) pMem) (not (.-Out p)) (> n (conv int64 (len (.-data p))))))
+          (RaiseObj (ioCondition (lit (slice (* Record)) (MakeSimple CondIOInvalidPosition pos) (MakeSimple CondIOPort p))
+                      "set-port-position!" "failed for position ~s on ~s: ~(~a~)" (lit (slice any) pos p (Str "out of range"))))))
+      (case [pCustom]
+        (when (== (.-Sp (.-cu p)) (conv any false))
+          (AssertionViolation "set-port-position!" "~s does not support set-port-position!" p)))
+      (default (AssertionViolation "set-port-position!" "~s does not support set-port-position!" p)))
     (set! (.-ug p) nil)
     (set! (.-nch p) (conv int n))
     (set! (.-back p) nil)
+    ;; PQ7 (row si/ports-pq7; ports-q5.chez R5, Chez's buffer 1024 characters): a new position empties Chez's buffer, the next
+    ;; read fills it anew (nextRune0's chezFill)
+    (set! (.-fleft p) 0)
+    (set! (.-dwho p) "")
     (switch (.-Kind p)
       (case [pString]
         (let [lim (conv int64 (len (.-runes p)))]
           ;; an output port may go past its end (Chez: the gap is NUL runes, written when something is)
-          (when (and (.-In p) (> n lim))
-            (RaiseObj (ioCondition (lit (slice (* Record)) (MakeSimple CondIOInvalidPosition pos) (MakeSimple CondIOPort p))
-                        "set-port-position!" "failed for position ~s on ~s: ~(~a~)" (lit (slice any) pos p (Str "out of range")))))
           (cond (.-In p) (set! (.-rpos p) (conv int n))
                 :else (do (set! (.-rpos p) (conv int n))
                           ;; fresh-line looks at the character before the new position (0 at 0); other kinds keep the last one written
@@ -253,20 +265,14 @@
                                 (> n 0) (set! (.-lastc p) (lastMark (aget (.-runes p) (- (conv int n) 1))))
                                 :else (set! (.-lastc p) 0))))))
       (case [pMem]
-        (when (and (not (.-Out p)) (> n (conv int64 (len (.-data p)))))
-          (RaiseObj (ioCondition (lit (slice (* Record)) (MakeSimple CondIOInvalidPosition pos) (MakeSimple CondIOPort p))
-                      "set-port-position!" "failed for position ~s on ~s: ~(~a~)" (lit (slice any) pos p (Str "out of range")))))
         (set! (.-pos p) (conv int n)))
       (case [pCustom]
-        (when (== (.-Sp (.-cu p)) (conv any false))
-          (AssertionViolation "set-port-position!" "~s does not support set-port-position!" p))
         (flushCustom p)
         (set! (.-data p) nil)
         (set! (.-pos p) 0)
         (set! (.-runes p) nil)
         (set! (.-rpos p) 0)
-        (CallProc (.-Sp (.-cu p)) pos))
-      (default (AssertionViolation "set-port-position!" "~s does not support set-port-position!" p)))))
+        (CallProc (.-Sp (.-cu p)) pos)))))
 
 (go/func hasPosition ^bool [^any x ^bool set]
   (let [(values p ok) (assert (* Port) x)]
