@@ -640,8 +640,112 @@ trait Tr<'a> {} trait U {} trait As { type A; type B; } impl As for u8 { type A 
 // rf: bodies
 // rf: lines
 #![allow(warnings)]
-trait Tr<'a> {} fn f(x: Box<dyn Tr>, y: impl Tr) {} fn g(x: &u8) -> Box<dyn Tr> { loop {} } fn main() { }
+trait Tr<'a> {} fn f(x: Box<dyn Tr>) {} fn g(x: &u8) -> Box<dyn Tr> { loop {} } fn main() { }
 //# lt-ok-async-dyn-written
 // rf: lines
 #![allow(warnings)]
 trait Tr<'a> {} async fn f(x: Box<dyn Tr<'_>>, y: impl Tr<'_>, z: &dyn for<'b> Tr<'b>) {} trait T { async fn g(x: Box<dyn Tr>); } fn main() { }
+//# lt-x-e0106-assoc-arg-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} trait V { type A; } struct X<T>(T); impl V for u8 { type A = X<Box<dyn Tr>>; } fn main() { } //~ E0106
+//# lt-ok-fnptr-alias-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} type F = fn(Box<dyn Tr>); type G = fn(&u8) -> Box<dyn Tr>; fn main() { }
+//# lt-ok-fn-arg-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn f(x: Box<dyn Fn(Box<dyn Tr>)>) {} fn main() { }
+//# lt-ok-fnptr-field-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} struct S(fn(&dyn Tr)); fn main() { }
+//# lt-ok-const-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} const C: Option<&dyn Tr> = None; static D: Option<&'static (dyn Tr + Sync)> = None; fn main() { }
+//# lt-x-e0726-impl-self-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} impl U for Box<dyn Tr> {} fn main() { } //~ E0726
+//# lt-x-e0726-impl-arg-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} struct W<T>(T); impl W<Box<dyn Tr>> {} fn main() { } //~ E0726
+//# lt-x-e0106-where-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn f() where Box<dyn Tr>: U {} fn main() { } //~ E0106
+//# lt-ok-let-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn g() { let x: Option<Box<dyn Tr>> = None; } fn main() { }
+//# lt-x-e0106-ret-impl
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn f() -> impl Tr { struct Q; impl Tr<'_> for Q {} Q } fn main() { } //~ E0106
+//# lt-x-e0106-supertrait
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} trait Z: Tr {} fn main() { } //~ E0106
+//# lt-x-e0106-param-bound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn f<T: Tr>(t: T) {} fn main() { } //~ E0106
+//# lt-x-e0106-assoc-bound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} trait Y { type B: Tr; } fn main() { } //~ E0106
+//# lt-x-e0658-impl-arg
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn f(y: impl Tr) {} fn main() { } //~ E0658
+//# lt-ok-bounds-written
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn f<'b, T: Tr<'b> + for<'a> Tr<'a>>(t: T) where Box<dyn Tr<'b>>: U, T: Tr<'static> {} fn g(x: impl Fn(&u8), y: impl Tr<'static>) {} trait Z: for<'a> Tr<'a> {} trait Y { type B: Tr<'static>; } fn main() { }
+//# fault-rf-bound-lifetimes-param
+// rf: bodies
+// rf: lines
+// rf: fault rf-bound-lifetimes
+#![allow(warnings)]
+trait Tr<'a> {} fn f<T: Tr>(t: T) {} fn main() { }
+//# fault-rf-bound-lifetimes-e0658
+// rf: bodies
+// rf: lines
+// rf: fault rf-bound-lifetimes
+#![allow(warnings)]
+trait Tr<'a> {} fn f(y: impl Tr) {} fn main() { }
+//# fault-rf-header-lifetimes-impl-dyn
+// rf: bodies
+// rf: lines
+// rf: fault rf-header-lifetimes
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} impl U for Box<dyn Tr> {} fn main() { }
+//# fault-rf-unnamed-ret-impl
+// rf: bodies
+// rf: lines
+// rf: fault rf-unnamed
+#![allow(warnings)]
+trait Tr<'a> {} fn f() -> impl Tr { struct Q; impl Tr<'_> for Q {} Q } fn main() { }
+//# lt-ok-ret-impl-lent
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} struct Q; impl<'a> Tr<'a> for Q {} fn f(x: &u8) -> impl Tr { Q } fn main() { }
