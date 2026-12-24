@@ -3455,3 +3455,31 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Where the compilers differ:** `int M<T>::b[][2] = {1, 2, 3, 4}` of a template: g++ 32 bytes, clang++ and we 16 (the standard's); an extern variable template's later definition: g++ leaves it undefined at the link, clang++ and we define it.
 - Built as recommended, not ruled by the user.
 - Read by a non-author: fit to land. Not run: the samples of whole headers and the checker's g++.dg record (owed to the final proofs).
+
+## 2026-12-24 08:36 UTC: What a step loads lies in its :inputs (gate-inputs-1224)
+
+- test-inputs-test failed on main: gate-tests-light's judge-audit-test cuts a function from bin/rust-front (9a02bc89d8), not in the step's :inputs. Added. The landings' light checks did not run test-inputs-test (31 s).
+- core-asm-flat-arm64, -amd64 and -sample did not declare arbace/repr/asm/, which :tools excludes by name and the arm64 instruction set requires: a real gap.
+- `test/gate/load-inputs.ae` follows each step's core-kernel verb and bin/lib/core scripts to the namespaces they name, then the ns forms' requires, and names what the planner's own matching of :inputs does not hold. 34 steps lacked files; all declared.
+- What a script shared by languages or processors names and a step does not load is excepted with its reason (`test/gate/load-inputs-exceptions.edn`); `test/gate/load-inputs-test.bash` holds the checkout and three controls (19 s).
+- Not seen by the check: the scripts of bin/ other than bin/core-kernel, names a text computes, `requiring-resolve`. It over-reads a shared script: some test/core judges declared for the c2r and cgo steps may not be loaded.
+- Its key: in gate-tests-light it reruns only when that step's inputs change, not for every ns form under arbace/.
+- steps-test put stage 0 under target/seed/amd64 alone: on the arm64 Mac 50 of 106 failed at "the oracle tier's hosts ... no plan". The host's arch now. On amd64: 106 of 106 before the change; the oracle control after it.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 08:36 UTC: The core's limits in one document (core-limits-1224)
+
+- **doc/core/LIMITS.md:** what a program meets on the core's roads that its language's own compiler would not do, a table a source language, then by road: the limit, what happens (refused, stops, another answer, unchecked), the SPEC's section, the row that holds it, who ruled it. Twelve to know first; long tails by count and pointer. A pointer from doc/core/GUIDE.md and a line in doc/LAYOUT.md.
+- **By reading alone:** the SPECs, the pilot, the journal since the cut, the known and divergences files; each quoted message looked up in the code. No product was run.
+- **Stale sentences corrected:** SPEC §62 (an assignment's order), §44.10 (threads), §35.12 (24 runs refused, not 23), doc/c/SPEC.md §12.2 (`_Float128` and the decimals are in) and §14 (what `__builtin_apply` does not take).
+- **Refusals that no text named:** about 1,480 of some 2,160 messages stand word for word in no document; most are checks of a lowering's own shape. Those a program can meet are listed there.
+- **Read for the user:** a batch confirmation is marked as one, not as a ruling on the row; the questions still with the user are marked "asked".
+- Read by the main session (its opening and C). Built as recommended, not ruled by the user.
+
+## 2026-12-24 08:36 UTC: musl's aarch64 libc.a through our arm64 round trip, a weekly step (libc-arm64-roundtrip-1224)
+
+- The user agreed (2026-12-23) to Alpine's musl-dev for aarch64 by pin; it's in tools/gcc/gcc-apks.sha256 and nothing fetches it at check time. `bin/core-kernel asm-libc-arm64` takes its libc.a (SHA-256 5fcac2cb0745...) apart and holds every member to the round trip: read, lowered, printed, read and encoded again, compared section by section.
+- **Whole:** 1,350 members, 3,190 code sections (1,337 of them empty, 32 members without a code byte), 84,192 instructions, 10,052 relocations, 570 references into code from other sections, none failing. One row a member in test/core/kernel/asm-libc-arm64.tsv; the check never writes it.
+- **Ten controls,** in the process: a changed byte of a printed unit that the comparison alone must find, the member's bytes and row untouched; a member's byte (its SHA-256); an empty archive; another machine, a compressed code section, a section past the file's end, a member that is no ELF, a second total, a moved reference: each refused by name.
+- **Read by a non-author,** whose own ELF and ar reader gives the 1,350 rows exactly, and who found that no control reached the comparison and that the step didn't declare arbace/repr/asm/: both cured.
+- The step core-asm-libc-arm64: weekly, either host, 1.5 GiB, about 75 s on the arm64 host; not run on amd64 yet. Built as recommended, not ruled by the user.
