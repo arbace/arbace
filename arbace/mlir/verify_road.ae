@@ -41,14 +41,24 @@
 
 (defn- first-error [ds] (first (filter #(= :error (:severity %)) ds)))
 
+(defn threw?
+  "Whether E is the verifier's own failure (read-verified's throw): the class \"the verifier threw\", never a refusal."
+  [e]
+  (boolean (:verify-road/threw (ex-data e))))
+
 (defn failure
   "The first error of the forms FORMS read from TEXT (named NAME in the diagnostics) as mlir-opt verifies them after its parse:
-  {:line :col :msg :verify true}, or nil when they verify. PT the parse-time record (dc/*parse-time*'s atom) of their read."
+  {:line :col :msg :verify true}, or nil when they verify. PT the parse-time record (dc/*parse-time*'s atom) of their read.
+  The verifier's own throw is no refusal: it is thrown on, `the verifier threw: MSG` with :verify-road/threw (threw?), which each
+  road reports as a class of its own that fails its check wherever it is met (mliri's row :verifier-threw, mlirflat's THROW,
+  the translation's and mlir-runner's exception), never counted beside the refusals."
   [^String name ^String text forms pt]
   (if-let [{:keys [at message]} (:failure @pt)]
     (let [e (d/error-at text at message)] {:line (:line e) :col (:col e) :msg (:message e) :verify true})
     (let [r (try (v/verify-forms (v/context name text 0 text forms {:allow-unregistered true}) forms)
-                 (catch Throwable t {:diags [{:severity :error :message (str "internal: the verifier throws: " (.getMessage t))}]}))]
+                 (catch Throwable t
+                   (throw (ex-info (str "the verifier threw: " (or (.getMessage t) (.getName (class t))))
+                                   {:verify-road/threw true :name name} t))))]
       (when-let [e (first-error (:diags r))]
         {:line (:line e) :col (:col e) :msg (:message e) :verify true}))))
 
@@ -65,8 +75,13 @@
         r))))
 
 (defn passes-failure
-  "With *after-passes*, the first error of FORMS after a road's own passes (no text: no place), as {:msg :verify true}; else nil."
+  "With *after-passes*, the first error of FORMS after a road's own passes (no text: no place), as {:msg :verify true}; else nil.
+  The verifier's own throw thrown on, as failure's."
   [forms]
   (when *after-passes*
-    (when-let [e (first-error (:diags (v/verify-forms (v/context "section" nil 0 nil forms {:allow-unregistered true}) forms)))]
-      {:msg (str "after the math passes: " (:message e)) :verify true})))
+    (let [r (try (v/verify-forms (v/context "section" nil 0 nil forms {:allow-unregistered true}) forms)
+                 (catch Throwable t
+                   (throw (ex-info (str "the verifier threw: " (or (.getMessage t) (.getName (class t))))
+                                   {:verify-road/threw true :name "after the math passes"} t))))]
+      (when-let [e (first-error (:diags r))]
+        {:msg (str "after the math passes: " (:message e)) :verify true}))))

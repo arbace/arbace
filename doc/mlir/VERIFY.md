@@ -133,12 +133,24 @@ verifier's words and at its place:
 The control: `REPR_MLIR_VERIFY_OFF=1` turns the verification off on every road, `REPR_MLIR_VERIFY_OFF=mliri,runner` (a comma
 list of `mliri`, `mlirflat`, `translate`, `runner`) on those; an unknown name is an error. With it off a road is as it was.
 
+The verifier's own throw is a class of its own, "the verifier threw" (a073's note; built as recommended, not ruled by the user):
+when `verify-forms` throws, `failure` (and `passes-failure`) rethrow it as `the verifier threw: MSG` with `:verify-road/threw`
+(`arbace.mlir.verify-road/threw?`), never a refusal and never counted beside them. Where it is met it fails the check: mliri's
+row `FILE :verifier-threw "the verifier threw: ..."` (files.tsv's status `verifier-threw`), which no class of the divergences
+holds (`class-of` gives it none); mlirflat's run a `THROW` of the census (`lowered`'s `:throw`), not a refusal; the translation's
+`translate-chunk` and mlir-runner's `prepare` throw it.
+
 A stated difference: mlir-opt verifies again after each pass (MlirOptMain.cpp:586, `verifyPasses`); the roads' own passes (mliri's
 math passes, `arbace.mlir.math-approx` and `math-expand`) are not verified after by default. `REPR_MLIR_VERIFY_PASSES=1` verifies
 their result too (a pass of ours that makes a wrong module is worth finding), its refusal `after the math passes: MSG`.
 
 Its cost is the read's: div-f32.mlir (34,892 bytes) reads in 311 ms and verifies in 334 ms; sparse_binary.mlir 74 ms and 242 ms
-(best of three, stage 0, 4 threads).
+(best of three, stage 0, 4 threads). Of that, a section that defines no alias (no `#name = ...` or `!name = ...`, its forms no
+`attr-alias-def` or `type-alias-def`) is no longer walked whole for an alias by each port run through `with-ods-verify`
+(`arbace.repr.mlir.ops.common/written-through-alias?`): func.func's walk of its whole body was 117 ms of complex/mul-f32.mlir's
+verification. Best of five, before and after (a073's note, mlir-verify-road-1224): complex/mul-f32.mlir 340 and 261 ms,
+arith-int/scalar-i33.mlir 398 and 293 ms, sparse_binary.mlir 249 and 246 ms, the diagnostics the same; `diag check --verify`
+over the 574 tier sections that define an alias, where the walk stays: expects 112 pass, 0 fail, 33 left; valid 429 pass, 0 fail. Its mutant (the walk always skipped) fails 69 of them (expects 37, valid 32).
 
 The fixtures: `test/mlir/verify-road/`, 51 modules of Arbace's own (38 on func, scf, memref, arith and vector; 13 on the llvm
 dialect), each wrong in one way mlir-opt refuses but one (`30-private-decl`, valid), each with mlir-opt's verdict on its second
@@ -146,7 +158,7 @@ line, **by reading its source** at llvmorg-23.1.5 (there is no mlir-opt at the p
 `diag test` runs them through the four roads' own entries (`test/mlir/verify_road_check.ae`): each refused before its lowering
 with mlir-opt's message at its place (mlirflat's reason holds the message alone), the valid one refused by none; the controls:
 every road off (no road refuses the modules the verifier alone refuses), each road off alone (that road refuses none, the
-others each), `REPR_MLIR_VERIFY_PASSES` (a wrong module as a pass's result refused only with the option). The llvm dialect's
+others each), `REPR_MLIR_VERIFY_PASSES` (a wrong module as a pass's result refused only with the option), the verifier threw (with `verify-forms` made to throw on the first module, each road's own class as above, no refusal). The llvm dialect's
 branches came with it: BranchOpInterface's successor operands (ControlFlowInterfaces.cpp, `detail::verifyBranchSuccessorOperands`)
 for llvm.br, cond_br, switch, invoke and indirectbr (LLVMOps.td:730-732, 1106-1107, 1126-1129, 1216-1219, 1885-1886).
 

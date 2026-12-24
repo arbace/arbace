@@ -28689,8 +28689,8 @@ reaches `kind`, which refuses it as `wide`, so a scalar, an arithmetic operation
   It was a slice of its own, mlir-async-1223, and is lowered now (§35.13).
 - `verify` (7: Vector/CPU/X86/AMX, since mlir-verify-road-1224): refused at the read, in the verifier's words, as mlir-opt refuses
   them on parse: their tiles are vectors where X86.td's AnyAMXTile requires `!x86.amx.tile` (test/mlir/divergences-eval.edn's
-  `:pin-rejects`). With the read's verification off (`REPR_MLIR_VERIFY_OFF=mlirflat`) they are `amx`, refused by name: lli runs
-  that use x86's AMX tiles.
+  `:pin-rejects`). With the read's verification off (`REPR_MLIR_VERIFY_OFF=mlirflat`) they are `lli-x86` (lli's module, the
+  AMX tiles' operations named; `amx`, their class of its own until then, went with the verification, a073's note).
 - `lli-x86` (6: Vector/CPU/X86 dot, mask-compress, rsqrt, sparse-dot-product, vp2intersect-i32, inline-asm-vector-avx512):
   lli's module (mlir-translate --mlir-to-llvmir piped to lli --entry-function) and x86's own operations, neither of them
   lowered. Each reason names the x86 operations of its run.
