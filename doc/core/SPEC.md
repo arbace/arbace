@@ -34669,6 +34669,10 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
 | `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§52, class-diff's fault 1) | linkage-edges | `,arbace.lang.ExceptionInfo,` |
 | `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version and of any flags (§52, the silent limits' C1, a51b's F2) | class-attrs | `false,false,false,false,false,true,true,true,true,true,` |
+| `jvm-condy-meaning` | ConstantBootstraps' nullConstant, primitiveClass and getStaticFinal by the bootstrap's own call, which stage 0's world lacks (§52.7, D1) | bootstrap-meanings | `NoClassDefFoundError` |
+| `jvm-concat-count` | makeConcatWithConstants' constants not counted at link (§52.7, D2) | bootstrap-meanings | `x5,x5,` |
+| `jvm-condy-shape` | ConstantBootstraps' bootstrap matched by owner and name alone, its descriptor and arity unchecked (§52.7, ad027) | bootstrap-shapes-ldc | `p1=long,` |
+| `jvm-condy-protected` | getStaticFinal's protected access from a subclass in another package dropped (§52.7, ad027's s1) | bootstrap-access | `s1=java.lang.IllegalAccessError:member is protected` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -35351,6 +35355,125 @@ in Compiler.ae, and the two `:full` steps. What main did not choose was built as
   the same flags, attributes and versions under other names; no new HotSpot run was asked. A class of version 60 or more with a
   Record attribute whose superclass is not java.lang.Record is no record (Class.isRecord asks both; no row holds it, HotSpot's
   answer not asked).
+
+### 52.7 Round 2: the indy and uninit families (class-diff-2-1224)
+
+**The families.** `indy` (an invokedynamic statement a draw, weights args 9, loop 6, join 6, fail 9, rec 3, ctor 1, concat 6):
+bootstraps of the program's own with static arguments of every constant kind (int, long, float, double, String, Class,
+MethodType, MethodHandle of kinds 2, 4, 5, 6, 8, 9, dynamic constants, some to Object parameters, some varargs), a call site at a
+branch's join or a loop's head, a MutableCallSite retargeted after the first turn, ten failing bootstraps (each site run twice), a
+recursive bootstrap, a ConstantCallSite subclass's constructor as the bootstrap (REF_newInvokeSpecial) and makeConcatWithConstants
+recipes (5% given a constant the recipe has no tag for). `uninit` (feature `:uninit`: the generator's frames carry `[:uninit L]`
+and uninitializedThis): new…dup across joins and loops, in locals, live in a handler's range that ends before `<init>` (HotSpot
+checks a handler against the frame after each instruction, `<init>` included: jdk26u's verifier.cpp near line 1815, so a range
+holding `<init>` cannot give its handler the uninitialized local); constructors that branch before super(), set their own field
+before it, or have a handler in the range before it; and nine shapes the verifier refuses, each a class of its own with its frames
+stated (`MAIN$iVk`; HotSpot's VerifyError at the row of its first use). The JVM crop's runner (CF-1) is no generator's check
+here: it refuses most indy linkage and verifies every class of a program first, so HotSpot is (built as recommended, not ruled by
+the user). Round 1's bytes are unchanged by the new code (const seeds 0 and 1 written again and compared byte for byte).
+
+**The seeds** (main's check of 12-24, after a7ac's clojure-diff finding of seeds drawing one stream shifted): `seed-of` is
+`mix(salt(family) xor seed*gamma)`, a full 64-bit finaliser, and a statement's state `mix(seed xor (i+1)*gamma)`. Seeds 40 to 44 of
+each of the thirteen families: no neighbour's state is a small multiple of gamma from the next, and no draw of the first thousand
+of a statement's stream is shared with the next seed's. Nothing was cured, nothing regenerated.
+
+**HotSpot's side.** Seeds 0 to 99 of each (4f8c708f1c; the pack queued as round2.tar.xz): java 26 on the main host,
+`-Xverify:all`, status 0, 200 lines, the same with `-Xint`; 89 lines hold a VerifyError, 207 events, every one a refused class's
+first use and no other (v-arg 17, v-getfield 37, v-handler-reinit 29, v-handler-return 21, v-handler-uninit 19, v-return 22,
+v-super-field 22, v-twice 20, v-wrong-init 20).
+
+**The core's side** (stage 0 c8aea39087ca, 2026-12-24, heavy-lock at 8 GiB: a run of many indy programs exceeds 4): the first run
+found four classes in the indy family and none in uninit beyond the verifier:
+
+- **D1** (45 events): a ConstantBootstraps dynamic constant as a bootstrap's static argument (primitiveClass, nullConstant,
+  getStaticFinal) went to ConstantBootstraps itself, which stage 0's world lacks (NoClassDefFoundError). Cured: jvmeval's
+  rt-dynamic gives the three by their meaning (`cb-meaning`), as cb-invoke gives `invoke` (getStaticFinal: the field static, of
+  the type, final, else NoSuchFieldError or IncompatibleClassChangeError; the one-argument form's declaring class the type's box).
+  **ad027's review of the cure** (four faults for any class file, none in the round's shapes, its rows unchanged) and its cure:
+  the bootstrap was matched by owner and name alone, its descriptor and arity never checked (the 3-argument getStaticFinal given
+  a static argument gave `long`, the 4-argument one given none 2147483647, nullConstant of a descriptor no method has `null`);
+  access and static-ness came from Class.getField (public only); `(NoSuchFieldError. nm)` threw UnsupportedOperationException on
+  stage 0 (its constructor is not in the Go build); primitiveClass "Q"'s message. Now one resolution, `cb-meaning`, serves the
+  ldc of such a constant (condy!, which lowered them by itself before, with the same faults: `long`, 2147483647, 0 for a
+  non-final field, `null`, a NullPointerException for an instance field) and a bootstrap's static argument alike: the bootstrap
+  matched by its descriptor (none of ConstantBootstraps' NoSuchMethodError, HotSpot's message) and its arity (else
+  WrongMethodTypeException in a BootstrapMethodError); getStaticFinal's field resolved as findStaticGetter resolves it
+  (`cb-field`: by name and type through the superinterfaces and superclasses, NoSuchFieldError when absent, an instance field
+  IllegalAccessError caused by IllegalAccessException, access by the caller: public, its own class, or its package when not
+  private); the errors made by the host's Bytecode/error (`jerr`; stage 0 makes NoSuchFieldError's kind an
+  IncompatibleClassChangeError, the host-seed reading). Its rows are HotSpot's (ad027's two probes as jvm-eval's
+  bootstrap-shapes-ldc and bootstrap-shapes-indy, test/core/kernel/jvm_eval/cbs.ae; java 26 on the main host, -Xverify:all, -Xint
+  and the default, queue 2105c12e7e; row 5's message dropped, the caller's module named there by its identity hash), each failing
+  at 94788c781f's code; the control `jvm-condy-shape` (the descriptor and arity unchecked: `p1=long`).
+  **ad027's second look** (s1, d1-access.ae): getStaticFinal of a superclass's protected static final from its subclass in
+  another package was refused ("member is private") where JVMS 5.4.4 reaches it (5; no receiver's check for a static field).
+  Cured: `cb-field`'s access has the fourth case, protected and the caller a subclass of the declaring class, and each kind of
+  member its own word (MethodHandles.Lookup's accessFailedMessage: "member is private", "member is protected", "member is private
+  to package"), the member named as MemberName does (its declaring class, `getStatic` for a static field). Its rows: jvm-eval's
+  bootstrap-access and bootstrap-again (test/core/kernel/jvm_eval/cbt.ae, ad027's d1-access.ae and d1-again.ae), HotSpot's
+  lines (queue f928482ca3) with each message's " (unnamed module @HASH)" masked; bootstrap-access fails at ce2da26689, the
+  control `jvm-condy-protected` (no protected access: s1 "member is protected"). bootstrap-again passes there already: a failed
+  dynamic constant's second load keeps its cause on HotSpot (p7 BootstrapMethodError caused by IllegalArgumentException, p9 the
+  same NoSuchMethodError), as the core's `once` keeps it, unlike an invokedynamic's second execution; its row guards that.
+- **D2** (8 events): a concat recipe given more constants than its tags. Cured: the count is checked at link as jdk26u's
+  StringConcatFactory.parseRecipe checks it (`concat-mismatch`, its messages), a StringConcatException in a BootstrapMethodError at
+  the first execution and the kept error, without its cause, at every later one (`jvm-indy-concat-fail`, indy-again).
+- **D3** (4 rows, Cdindy_38, 56, 58, 76): a float static argument whose bits are a signalling NaN (ff800001) reaches the
+  bootstrap quieted (ffc00001). Round 1's rule, a NaN's payload is no difference; the round's bootstraps' floatToRawIntBits made
+  it visible. Named, not cured: test/core/kernel/class-diff-2-known.edn (`[MAIN ROW CLASS]`, read under `CLASS_DIFF_KNOWN`),
+  each such row counted as known by its class (`nan-payload`), no fault (built as recommended, not ruled by the user).
+- **C1** (19 programs): a ConstantCallSite subclass, which the Go build's Java forms cannot extend yet (interp's layout!,
+  Compiler$CFGo/canExtend). Now the whole program refused by name, `extend`, counted (main's ruling), not a crash.
+
+Each cure has its control, a program of jvm-eval's (bootstrap-meanings, test/core/kernel/jvm_eval/cb.ae, its line HotSpot's:
+`int|null|long|2147483647,java.lang.BootstrapMethodError/java.lang.invoke.StringConcatException,java.lang.BootstrapMethodError,`):
+`jvm-condy-meaning` (the constants by ConstantBootstraps' own call: NoClassDefFoundError) and `jvm-concat-count` (the count
+unchecked: `x5,x5,`). After the cures only the programs they touch were run again (36 for D1 and D2, 19 for C1); the others'
+lines are the first run's, the lowering of their statements unchanged (as CF-8).
+
+**The verifier** (main's ruling: what the core does with a class the verifier refuses is a choice; a named limit, counted, no
+verifier built): a program holding refused classes (`$NVk`) has HotSpot's VerifyError events masked, counted by name (the
+generator's fault when the VerifyErrors are not exactly the refused classes' first uses). The masked events' values on the core
+are not stable from run to run (an uninitialized object's identity hash, Cduninit_82 rows 1 and 2), which is why they are masked
+and not compared.
+
+**The judge on the 200** (judged again from the same lines after ad027's notes, no rerun): 113 pass, 0 faulty, 0 crashed, 0 the
+generator's; 19 refused whole by name (extend 19); 68 programs host-seed (133 rows); 4 rows known (nan-payload 4); 207
+VerifyError events of 89 programs, the core's not. The host-seed rows are this host's three readings, each of stage 0's older
+runtime (§52.2): NoSuchFieldError as IncompatibleClassChangeError, BootstrapMethodError as LinkageError, NoClassDefFoundError
+without its cause.
+
+**ad027's notes on the judge**, cured: (a) a known row forgave any difference in its row; now its class says what alone it
+forgives (`known-classes`; nan-payload, the **2^22 rule**: the rows' tokens pairwise equal, or integers the route's exceeding
+HotSpot's by 2^22·31^k modulo 2^32, k 0..15 (`quiet-steps`: the quiet bit, bit 22, folded into the bootstrap's hash h = 31·h +
+hash(arg) through the k static arguments after the float; the four D3 rows are k 0, 0, 4 and 3), as many tokens each side; a
+random token passes about 16 in 2^32; built as recommended, not ruled by the user), a class with no entry forgiving
+nothing; (b) a program whose only differences were known rows was counted host-seed (0 rows); it passes, its known rows noted
+(`{:known [ROW ...]}`): Cdindy_76 moved to pass (Cdindy_38, 56 and 58 have host-seed rows too); (c) "programs
+printing nothing" counted a program when either side was blank; now both (one blank side is a row that differs, faulty). The
+judge's own logic has its controls (`logic-controls`, on every kept run, ad027's synthetic cases), each failing under its
+mutant: the generator's check (VerifyErrors as many as the refused classes; ad027's mutant m1, the check dropped, had passed the
+kept run), the floor (100 programs throwing alike fail, 99 pass), a known row's narrowness (a nan-payload row with another token
+changed is a fault; the quiet bit alone passes, its program a pass) and the blank sides.
+
+**Each family's rows** (the judge's line a family, main's check of 12-24): rows equal by a value, equal only as both threw alike,
+refused, programs refused alike, host-seed, the verifier's, known, faulty, empty, and programs that printed nothing; and a floor,
+**built as recommended, not ruled by the user**: of a family's rows equal outright, at least 50% equal by a value once there are
+100 or more, else the family fails by name. 50% is below the lowest share of rows holding a value in HotSpot's own lines of both
+rounds (exc 59.8%; array 79.3%, mix 87.4%, every other family 97% or more), so a generator whose seeds collapse into throwing
+alike, or a route that throws where HotSpot does too, fails. Its control: both sides throwing at every row of the 100 indy
+programs fail under the floor.
+
+| family | rows | by a value | both threw | refused programs | host-seed | the verifier's | known | faulty |
+|---|---|---|---|---|---|---|---|---|
+| indy | 318 | 180 (99.4%) | 1 | 19 | 133 | 0 | 4 | 0 |
+| uninit | 415 | 240 (99.6%) | 1 | 0 | 0 | 174 | 0 | 0 |
+
+**Kept and planted.** Cdindy_5 (statements 0 and 2) and Cduninit_82 (all four) join the kept file, their lines HotSpot's own for
+those class files (`-Xverify:all`, `-Xint` and the default, the same; queue 8fd412e343), outcomes `{:host-seed [1]}` and
+`{:verifier [1 2]}`. Under each of jvm-eval's 48 controls: Cdindy_5 is caught by jvm-indy-target, jvm-indy-once,
+jvm-condy-meaning, jvm-concat-count and jvm-range; Cduninit_82 by jvm-stack-map, jvm-switch-default and jvm-range. The planted rows:
+indy jvm-indy-target (row 1), uninit jvm-stack-map (rows 0 and 3).
 
 ## 53. Random programs over the boundary (bound-diff-1223)
 
