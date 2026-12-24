@@ -1044,6 +1044,11 @@ is left, reading and checking the C is half, printing the Go a fifth: both are e
 checkout's sources (30 reads: 18.9 CPU s by the seed's own compiled reader, 85.8 by the checkout's), so a new seed cures more than any
 cache of them would.
 
+**A unit whose text the link changes beyond its numbers** is not named in the trace, so the program translates it, whole (its functions
+call its static ones directly): the address of a weak function nothing defines is 0 there, and a call takes the width of the function
+the link chose (`?yN`), which the unit's translation, made before any link, cannot know. Both were faults of function bodies since
+RES34, latent; the first found by reading (adfca, 2026-12-24). Eight of ci-run's programs keep every unit prebuilt.
+
 **Generic instantiations: nothing to do on the library side.** At `-O0` rustc monomorphizes into the program's own codegen unit every
 instance the program needs that the upstream crates did not export; with share-generics (`-O0`'s default) it calls the instances
 upstream already has, by their symbols (§7.1, P1). So an instance is either in std's units (prebuilt, linked by symbol like any
