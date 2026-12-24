@@ -3165,13 +3165,13 @@ which is such a mapping; but the census's programs hide the larger case, since t
   handler run: a poll's yield (while a second thread runs or a timer is armed), and the step of a load or a store whose fault
   has a handler that returns. One rule holds for all three. Before, `publish` leaves the thread as the evaluator needs it: the
   innermost frame, the C stack's pointer, the arena's top, and the depth with the chain's native frames counted. After, `again`
-  sets the windows when crt's `Mem.Gen` is not the one they were set at, and ends native calls if a thread was started. Every
-  place of crt that changes a slab moves `Gen` (Map, Reserve, MapFile, Unmap, Protect, Brk, Rodata, Seal, Unseal). Until then a
+  sets the windows when crt's `Mem.Gen` is not the one they were set at (or another entry of the thread moved them, §25.9), and ends native calls if a thread was started. Every
+  place of crt that changes a slab moves `Gen` (Map, Reserve, MapFile, Unmap, Protect, Brk, Rodata, Seal, Unseal, and since §25.9 mapNear and Join). Until then a
   yield did neither, and a load's or a store's step kept the windows: a loop went on over memory that had been unmapped,
   protected or (brk past the heap's capacity) moved, a flag set there was never seen, a store into a read-only page landed; and
   a handler's native calls and frame lay over those of the function it interrupted, a crash or its locals overwritten.
   `native-sample --only yield` (native-yield.c): 22 cases, two images each, as the evaluator, and for each part left out
-  (`--native-yield-state gen`, `sp`, `top`, `depth`, `arena`) a case that needs it.
+  (`--native-yield-state gen`, `ver`, `sp`, `top`, `depth`, `arena`) a case that needs it.
 
 Which slabs the windows cover changes only which accesses step, never what one gives. No instruction changed.
 
@@ -3254,6 +3254,32 @@ Of the older rows, those that read a report of native-sample, -agg, -fptr, -va, 
 held. c2j's check of the four changed namespaces: 0 failed. No new reference to an outside Java class.
 
 Not run here: the whole of native-sample, on either ISA; anything of arm64's code; the corpora at the tip.
+
+### 25.9 Many small slabs (native-windows-1223), as built
+
+Lua's bench (c-real-2) made 1.7 million steps with the windows on, nine in ten in 91 small `mmap` slabs: musl's malloc maps each
+group by itself, and a program's live objects lay in more slabs than there are windows. Three cures, none of which changes an
+instruction of the way through an access:
+
+- **Side by side** (crt's `mapNear`, `gap`, `Join`; doc/c/SPEC.md, "Where `mmap` maps"). Small anonymous mappings come from one
+  reservation of the host, 256 MiB, and private neighbours that agree in protection are one slab. The holes are filled first:
+  without that the holes themselves kept the slabs apart. `CI_MMAP_APART=1` maps as before.
+- **Kept windows.** `memWindows` is the thread's (`ci.Thread`'s `Windows`), not an entry's: a function entered from Go starts with
+  what the last one learned, set again when `Mem.Gen` has moved. Two entries of one thread nest (a handler's, a callback's),
+  and the inner one brings `gen` up to date, so the outer would not see the change by `gen` alone: `ver` counts what
+  moved, and an entry whose context was written at another `ver` writes it again. `--native-windows fresh` learns them at each entry.
+- **The spare windows for ranges** (`host-range!`: copies, fills, atomics, wide accesses). They are asked in the allocator's cold
+  code after the two writable ones, as §32 has it for loads and stores.
+
+| Lua's bench 1 (amd64, `--regs loop`) | steps |
+|---|---|
+| before | 1,705,132 |
+| side by side, a hole never filled | 371,839 |
+| and the windows kept | 351,658 |
+| and the holes filled | 101,095 |
+
+`native-sample --only slabs` (native-slabs.c) holds each cure by a count of steps, and its control, the same case without the cure, must
+have over 500. `--only yield` has the cases for `ver` (`--native-yield-state ver`).
 
 ## 26. LLVM IR's, C++'s and Rust's units on the native path (cr12-llvm-1222), as built
 
@@ -4176,11 +4202,12 @@ across it, whatever the order.
   cannot fold is a call of a native, ci's and an executable's alike (exe.ae's and exe_arm64.ae's templates since the review of
   ci-atomics-1222): libatomic's answer for a machine without a 16-byte instruction, 1 when the size is at most 8 and the bytes lie
   within one aligned 8-byte word, else 0; gcc 15.2's libatomic says 0 for 16 bytes and for a misaligned 8 too.
-- **Known, not cured: a generic form on an under-aligned object.** `__atomic_load`, `__atomic_store`, `__atomic_exchange` and
-  `__atomic_compare_exchange` on a 2-, 4- or 8-byte object at less than its size's alignment (a packed structure's member) become
-  `ald`, `ast`, `armw` or `acas` at its address with no alignment check, where gcc calls libatomic for an object it cannot prove
-  aligned; arm64's `ldar` and the exclusive pair need the natural alignment. Only C reaches it: the lowering writes the generic
-  forms for an `x86_fp80` alone, which is refused (the review of ci-atomics-1222).
+- **An object at less than its size's alignment** (a packed structure's member, a type of alignment 1, a structure of chars): the
+  builtins, the generic forms among them, are the machine's instruction at the address as it stands. So are gcc 15.2's, which looks at the size alone
+  (c-common.cc, `atomic_size_supported_p`: 1, 2, 4 and 8 bytes) and calls libatomic for other sizes; no alignment is asked. x86-64 makes them
+  whole, a plain load across a cache line's end apart, gcc's too. arm64's `ldar`, `stlr` and exclusive pair need the natural alignment, or
+  with LSE2 an address within 16 bytes: elsewhere the access is a SIGBUS, here and in gcc's program (a relaxed load or store, gcc's `ldr` or
+  `str`, is so here alone; by the architecture's rules, not run). test/c/run/atomic-packed.c (cpp-pack-1223; this text had said that gcc calls libatomic).
 
 ### 31.2 The machines
 
@@ -4292,7 +4319,7 @@ A replay of depth 8's 241,032 reassignments gave 3,785 with three windows in tur
 an access in line is no longer and `off` behaves as before. The steps at depth 10: **14,365**, 13,383 of them calls of ci's natives. Both checks
 now refuse an access past the context's 35 words, which nothing checked before.
 
-Copies and fills (`host-range!`) do not test the spare windows: they step, and the step gives the slab a window in turn.
+Copies and fills (`host-range!`) did not test the spare windows here: they stepped, and the step gave the slab a window in turn (since §25.9 they do).
 
 **The limit**: four writable slabs besides the stack. A program that reads a fifth in turn with them steps at each access again, about as `off` does (the review:
 six mappings read in turn, 7,200 load steps). The result is right; only the time is lost.

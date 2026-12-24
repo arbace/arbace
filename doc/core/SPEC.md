@@ -561,7 +561,7 @@ level, test/core/inventory/c.edn) exactly:
 
 | family | operations |
 |---|---|
-| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init); `flat.data` writes its static (`[[:write :default :op]]`) |
+| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `mach.framed` (framed), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init); `flat.data` writes its static (`[[:write :default :op]]`) |
 | value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.nop` |
 | place, unknown: control | `core.return` (ret and its reti retf retw retm), `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto), `core.trap` (trap) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
@@ -1726,6 +1726,36 @@ The bar (Q6):
   against the composed path's run.
 A construct the emitter does not take refuses the module with a class (`:direct/CLASS`), counted; the module stays on the
 composed path.
+
+The bar's verdict (judges-named-3-1223, built as recommended, not ruled by the user; main may object): until then a module whose
+bar was not byte for byte printed `BAR ID` and the verb passed. Now (`arbace.kernel.llvm.emit`'s `bar-list` and `bar-verdicts`)
+a mismatch fails the verb unless `test/core/kernel/llvm-direct-bar.tsv` records the module with its count and its first problem's
+class (`BAR ID: N (recorded M): ...`, `(recorded class ...)` when not); a refusal on the composed path (its lowering, its C or its
+link: no bar compared there) is no mismatch, a class of its own, and fails unless recorded refused with its class (`REFUSED ID`),
+so that a module whose bar was compared before cannot leave it unseen; a recorded module with neither now is `STALE`, and so is a
+recorded module of a corpus a run takes whole that the run did not reach (`DIRECT_BAR_WHOLE`: llvm-direct's corpora when run
+without `--only`, its fixtures always); the list is read and checked before any emission (a row with no count or class, a field
+with spaces at its ends, a second row of one module and kind: refused by its line). bin/lib/core/llvm-direct's controls hold each
+rule (the mutants `bar-weak` and `bar-weak-2` invert the direct fragment's first function's, or first two functions', `:weak` for
+the bar alone). The road builds of llvm-direct-cures (lua, minigzip, example: "the composed path: lower: the result of
+ptrtoaddr") have no in-tree caller and run under the ID `prog`, shared with other builds: no rows are recorded for them;
+their rows go in when they get an in-tree caller with distinct IDs.
+A CLASS is whole fields (a80665d's N3): a mismatch's `function "NAME"`, `object "NAME"` or `the constructors and destructors`, a
+refusal's `the composed path: WORD...` (its lowering or its C: no fragment, no bar compared) or `the composed path's link: WORD...`
+(its link: the fragment there and the bar compared beside it, so a module refused only by its link whose bar matched counts byte
+for byte), each perhaps followed by `: ` and more; it matches a problem that is it or begins with it and `: `, and a CLASS of no
+such form refuses the list by its line. A tx corpus is whole only under LLVMI_TX_ALL: else `bin/llvmi modules` takes
+tx-sample.txt's modules alone, and a recorded tx module outside the sample would be called stale.
+A refused row has no count behind it, so its CLASS is the refusal's whole text (a80665d's note, built as recommended, not ruled
+by the user): the lowering's refusal names lower's class keyword (`the composed path: ptrtoaddr: lower: the result of ptrtoaddr`),
+C's its read or check status (`the composed path: C check-error: ...`), and a coarse row such as `the composed path's link:
+builtin` no longer accepts every builtin ci lacks. Where the text holds a name the lowering or the C build makes up, which an
+unrelated change moves, the judge compares it as N (`stable-text`): LLVM's unnamed values, blocks, globals and metadata (`%12`,
+`@3`, `!7`), the digits that end a name LLVM made unique by a number (`%add12`, `%tmp.12`, `@.str.3`; never a run of digits
+inside a name) and a position in the lowered C (`ID.c:120:7`). Names whose digits mean something stay whole (ad027's glance at
+8fc3dda744, built as recommended, not ruled by the user): LLVM's intrinsics (`@llvm.powi.f64.i32`, `@llvm.ctpop.i32`), named
+types (`%struct.S1`, `%union.`, `%class.`) and the program's own names without a sigil (`cx$main`, a builtin's). What no rule
+tells apart: a source's own name that ends in digits (`%x1`) is cut as LLVM's uniquing (`%add12`) is, so `%x1` and `%x2` match.
 
 ### 13.7 The questions for the user (ruled as recommended, (a) each: the user, 2026-12-16)
 
@@ -3137,7 +3167,8 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
   VlaAlloc does (`vlaDown`, 6704a02e4). Machine: a VLA in a nested block beside ci frames, a VLA of wide values, a size over an
   unsigned name.
 - **gcc's N-bit bit-fields** are plain under a usage check (converted, stored, passed, returned, tested, an operand beside a
-  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine.
+  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine. (cgo's rule;
+  c2r computes them, §15.28.)
 - **Statement expressions** become their statements, then their last value. A jump out of one, or a label in one, is machine.
 - **effect-region** (e9e47827a) is the one helper for a value not wanted: a comma's parts before its last, every part of a void
   comma, and a void cast's expression. Its yield counts as no use.
@@ -6706,7 +6737,7 @@ Each built on its recommended option and **ruled by the user, 2026-12-21: 864-D1
 refused, the proposal (f) not built; 864-D5 with the change of item 5). The base is
 fe9457190 (864 part 1's merge 3f7ec28fd, then 875 and 883). Its census (c2r-sample's default list, te10 and the mirror, each
 program's verdict and class before any change) is the round's order: te10 150 of 154 equal to ci (left 20020412-1 `c2r-vla`, a
-VLA member, bitfld-5 not yet, an N-bit field's arithmetic, frame-address and va-arg-pack-1 `c2r-frame`), the mirror's
+VLA member, bitfld-5 not yet, an N-bit field's arithmetic (§15.28 since), frame-address and va-arg-pack-1 `c2r-frame`), the mirror's
 refusals pr51447 `c2r-unraised`, pr64242 and pr84521 `c2r-setjmp`, none of this round's list; c2r-sample's three programs
 not yet translated (864-D5) and its fixtures refused `c2r-va`, `c2r-vla` and `c2r-wide` are this round's. So the order is
 the task's, and each construct has its fixture, refused at the base and equal to ci at the tip.
@@ -6847,7 +6878,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    - *not yet:* te10's bitfld-5, the one program of the census not yet translated outside c2r-sample (not among the task's
      three): `s.b - 8` of a 40-bit `unsigned long long` field is gcc's N-bit arithmetic (it wraps at 40 bits; ci's builder
      types the operand `_BitInt(40)`, build.ae's promoted), which c2r reads under CR4b's rule (cgo's nbit-uses!) and leaves
-     not yet. Printing it needs each N-bit operation's result masked to its width; a round's item of its own.
+     not yet. Printing it needs each N-bit operation's result masked to its width: §15.28 since.
 
 ### 15.17 The K2 line's small items (queue 887; 887-D1 and D2 ruled by the user, 2026-12-21 (decision 98), each with the narrowing of 887's fix round)
 
@@ -8093,6 +8124,35 @@ The decisions, built as recommended, not ruled:
 | C2R-T-B3 | thread storage stays the named limit (d) | (b) a pthread key behind each access, (c) a C accessor | stable Rust has no thread storage in no_std (`#[thread_local]` E0658); (b) and (c) print a run time's call where C reads an object |
 
 static-literal's SL-D2 follows C2R-T-B3: a compound literal of thread storage stays refused by name.
+
+### 15.28 Function names as values, and arithmetic on wide bit-fields (c2r-left-2-1223)
+
+**A function's name as a value.** In Rust `inc` alone is of a type of its own, which becomes `unsafe extern "C" fn(i32) -> i32`
+only where the place it goes to says so. `Some(inc)` was printed at every place; rustc refuses it (E0308) as the value of a
+conditional called at once, `(c ? inc : dbl)(3)`, and wherever a `let` of no type holds it before another name joins it. Through
+`...` nothing would refuse it, and va_arg would read garbage, since the name's own type has no size. So where no type stands around
+it, each end of the form that is a name is cast (`fn-tails`, `fn-e`): both arms of `?:` (beside `None` alone rustc finds the type),
+`?:`'s short form, an assignment used as a value, an argument bound before the call, a variadic argument, a return past an alloca
+mark. An initializer, a comma, a statement expression, a comparison and a cast needed nothing. Fixture c2r-fn-values.c, all of these
+places in one program; control fn-bare.
+
+**Arithmetic on bit-fields wider than int.** gcc gives a field over 32 bits, of a 64-bit type (or an enumeration of one), a type of
+its own width. An operation of it and a narrower operand, or of two such, is computed at the greater width, unsigned if either of
+two alike is; beside a 64-bit operand it is a 64-bit one of C's usual rule. The unit types the field as declared, so c2r derives the
+other type (`arbace.kernel.cfacts/nbit-types`: of each value and each operation, through nested operations, `?:`, commas, statement
+expressions and assignments' values) and prints `+ - * & | ^ ~ <<` and unary `-` reduced to it, `/ % >>` and comparisons on operands
+so reduced and in its signedness, and a `switch`'s case constants converted to it. nbit-check!, which left these programs not yet, is
+gone (cgo keeps `nbit-uses!`). Refused by name: such a field under `?:`'s short form, and one beside an operand of no type told; one
+of a 128-bit type stays not yet. bitfld-3 and bitfld-5 give gcc's answers. Fixture c2r-nbit.c, control nbit-wide.
+
+**The nested rows.** ci's builder typed a field itself so, not the result of an operation on one, nor a switch's constants, until
+c-silent-4-1223 gave the checker the field's own type. The rows where the two differed are test/core/kernel/c2r-nbit-nested.c, in the
+sample since, with gcc's output beside it (c2r-nbit-nested.out). **Still wrong, in silence:** a variable of the type itself,
+`typeof(s.b + 0) t`, is of the declared type in c2r and cgo, whose unit holds the declared types alone (c2r-nbit-typeof.c, in no list).
+
+**The printer.** `(a ^ b as u64) < c` was printed without its parentheses, which rustc reads as the start of generic arguments: found
+in a generated program (`c-diff --family fnptr`, seeds 3004 to 3010). repr/rust's printer, as rustc_ast_pretty, looked at a cast that is
+the left operand itself; it now looks at the operand's right end too (`cast-edge?`), for `<` and `<<` and within a chain of `<<`.
 
 ## 16. CR6: the binary encoding and keys per unit
 
@@ -15116,6 +15176,19 @@ invoked fn before its arguments (46 of arbace.walk/walk).
 - (a) **`core.const {:datum "42" :type "java.lang.Integer"}`**: Clojure's reader reads `42` as a Long, so the box is named.
 - (b) A `num.conv` of a long constant.
 - *Recommended: (a).* One operation, the value c2j embeds.
+- **Inside a constant** (clj-constants-1224). A box the reader gives as another was a Long, a Double or, a java.util list, a vector on the
+  evaluators, in silence: `[#=(int 1)]`'s text `[1]` is = to it and prints the same. A constant's text is now kept only when it
+  reads back with every class in it, at each place and in metadata (`alike?`); else the constant is built by operations, as one holding a
+  pattern or a record is, each such element a `core.const` with its `:type`, a BigInteger or a java.util list from c2j's own text of
+  it (refused before when it was the whole constant). No new form: the readers of a unit and `.aeb` do not change, nor a text that was right:
+  of 59 namespaces (test/core/cljemit.edn's, 2026-12-24) three units moved, cr9.forms, cr9.records and arbace.core, whose definlines' `:inline-arities`
+  hold the Integers `count` gives.
+  A constant so built is made anew at each evaluation by the evaluators, so `identical?` of it from two calls is false there and true in a
+  build. That costs: a map of 2,000 entries with an Integer in each takes about 34 ms an evaluation on the core's evaluator (200 calls 6,794 ms, against
+  3 ms with Longs, which are one `core.const`). A list so built is a list (`PersistentList/create` of `Arrays/asList`, as c2j writes it; until
+  clj-constants-1224 `RT/arrayToList`'s, a Cons: `list?` false, `pop` thrown, for one holding a pattern too), an empty one `()` given its metadata,
+  and only a def's own `:line` and `:column` are the analyzer's: those of a map within its metadata are the program's. **Left**: `:line` and `:column`, the reader's Integers in a quoted list's metadata and a def's, are longs on the evaluators
+  (`line-a-long` in §33.15): munits moves lines in the text, where they are numbers.
 
 **DECISION CR9-22: the pilot's route.**
 - (a) **Retired:** coremanaged takes no `unit.clojure`, the `core.fn-ref {:prim ["jvm" ...]}` stopgap, its `JVMStatics`,
@@ -26598,8 +26671,8 @@ cannot read (a name bound nowhere) is a difference.
 What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N8 take away wrongly. The controls test
 the second in part. By name:
 
-- an Integer, Short, Byte or Float **inside** a constant (`[#=(int 1)]`): the unit's text gives it back as a Long or a Double, so the judge
-  takes the two for one. A build compiles the objects, not the text; the calls of §33.12 test it (`nested`);
+- a `:line` or a `:column` in a constant: an Integer from the reader, a long in the unit's text (CLJE-16), and one to the judge. Every other
+  Integer, Short, Byte, Float and BigInteger inside a constant or its metadata is told from a Long or a Double (§21.4, CR9-21);
 - a reference local's class, when it is wrong and not Object: j2g's or Go's to refuse;
 - whether two boxes are one object (`identical?` of a long's box), for a box is a value here.
 
@@ -26981,10 +27054,10 @@ c2j's run as a refusal, and hid the emitter's throw below.
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 42, by the JVM's 42 recorded rows (`--record`), 10 of them written by hand from what was found, 32 of the generator's small
-ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and ten mutants of the roads
-(`cdiff.mutants`), four of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
+**The kept programs**: 43, by the JVM's 43 recorded rows (`--record`), 11 of them written by hand from what was found, 32 of the generator's small
+ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and twelve mutants of the roads
+(`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
+road, each held there to its whole line, k8 one on the core's; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
 loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
@@ -26998,6 +27071,10 @@ loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 4. *A reify in a loop analyzed twice* (k6; c2j and emit). A recur that gives a primitive local another type has the loop's body analyzed again; the first
    analysis's reify is in the unit's events and in no code, and c2j emitted it as a deftype, its `create` calling a constructor it has not: a compile
    error of the whole build. A reify's event is none of a deftype now.
+
+5. *A box inside a constant* (k8, clj-constants-1224; core): an Integer, Short, Byte, Float or BigInteger was what the reader makes of its text
+   (§21.4, CR9-21), also as a map's key or value, in a set, a record or metadata; a constant holding a BigInteger beyond a long was refused.
+6. *A Float constant that is an infinity* (k8; emit): the emitter read `:datum "-Infinity"` by `float`, which refuses it; by Float's own parse now.
 
 The generator asks no `identical?` of numbers: a box is a value here (§33.3), and the core's evaluator gives one where the JVM makes two.
 
@@ -27013,6 +27090,7 @@ and h4) is main's at 14da86f34d, byte for byte: 1,862,696 bytes.
 - `parameter-checked` (every road): a ^long or ^double parameter under `*unchecked-math*` is converted by the checked cast; the JVM truncates.
 - `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
   test/c2j/prim_fns.ae's f5).
+- `line-a-long` (core; k8 alone): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
 - `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
 
 `char-as-number` and `parameter-checked` are cured in c2j, the core and the evaluator together on the branch clj-long-1223, after the goal and before the next seed, since c2j's text
@@ -32480,7 +32558,10 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   handler's change of it stays). At a synchronous fault there is no context: the lowered code keeps the registers in its frames, not at each
   instruction, so `mach$signal` traps by name there ("a signal at a synchronous fault, whose context the lowered code does not keep").
 - **Several at one call's end** (S1; mach-signals-1223): a signal crt hands over is a frame set up, not a handler run. ci tells crt so of a program
-  that has `mach$signal` (`Sys.Framed`), and crt's `deliver` then does what the kernel does between two frames: it
+  that has the command `(framed N)` (`mach.framed`, `Sys.Framed`), which `run.ae` alone writes: till mach-lua-1224 the name `mach$signal` said it, and a C
+  program may give a function any name by an asm label (test/c/run/asm-label-framed.c). The command is the whole program's: N counts its functions, and ci and the link of units refuse by name
+  a program with others beside them, whose C handlers would run by these rules. A unit made before the command (mach 7), with `mach$signal` and `mach$deliver` and no
+  `(framed)`, is refused by name too ("lower it again"): it would run by C's rules, in silence. crt's `deliver` then does what the kernel does between two frames: it
   gives `mach$signal` the mask before the frame (its context's), blocks the action's mask and the signal (but with `SA_NODEFER`), makes the action
   SIG_DFL under `SA_RESETHAND`, and goes on with what is pending and not blocked *then*, as get_signal: a signal a frame blocks stays in crt's queue
   until a handler's return unblocks it, and its action, a default one too, is the one that stands at that time. `mach$ecall` runs what was kept after the
@@ -32549,7 +32630,8 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   `sigmask` ends with 3 on arm64, 4 on the others), the old action's mask at the other struct's offset (`:signal-oldact`, `sigreplace` ends
   with 5), two signals of one call's end each set up alone on the mask before them (`:signal-frames-alone`, `sigtwo` ends with 5) and a
   signal noted that crt takes for a handler run (`:signal-not-framed`: `sigheld` ends with 3, `sigreset` by the signal, `sigdefault` without its line, and
-  `sigqueue`), and the old action's flags kept where signal 64's action stands, as before mach-signals-1223 (`:signal-flags-over`, `sigqueue` jumps to no function).
+  `sigqueue`), and the old action's flags kept where signal 64's action stands, as before mach-signals-1223 (`:signal-flags-over`, `sigqueue` jumps to no function); a handler with no `(framed)` (`:signal-unframed`) and
+  a `(framed)` that counts fewer functions than the program has (`:framed-others`), each refused by name.
 - **The judge**: a program of the file that its assembler or linker refuses is one failure named with build-tests' class ("not built:
   assemble-error, ..."), the others judged all the same, never the end of `check ... all`; riscv64's `mach-riscv64-noasm`,
   `[:refused "assemble-error" ...]`, holds it.
@@ -34358,11 +34440,11 @@ no case calls is not named as a gap.
 
 ### 48.4 The controls
 
-Thirty-three on amd64 and thirty-three on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+Thirty-four on amd64 and thirty-four on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
 condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
 value, a cell of the floats' state left without its value (refused by the cell's name), a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
 template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind, the read-only window's end a byte
-late, the test of a range's end left out, a branch on a float `>` taken on equal operands (these three are faults a reviewer made in the source and the check let pass, 2026-12-23,
+late, the test of a range's end left out, and that of a spare window's alone, a branch on a float `>` taken on equal operands (these three are faults a reviewer made in the source and the check let pass, 2026-12-23,
 until ranges across a window's end and every comparison in a branch were cases); on arm64 an exclusive store of another size than its load; six of a call: a caller's register its callee does not put back, an argument in the place beside its own, a callee's stack
 off by 8, a call the depth does not count, one made with no room for it, a variable not loaded again after it; on amd64 a value left on the x87's stack and its control word not put back; and the runtime's routines of the other instruction
 set, which one process that judges both once gave to an executable's copy. The atomic accesses add five on amd64 and six on arm64
@@ -34635,6 +34717,10 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
 | `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§52, class-diff's fault 1) | linkage-edges | `,arbace.lang.ExceptionInfo,` |
 | `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version and of any flags (§52, the silent limits' C1, a51b's F2) | class-attrs | `false,false,false,false,false,true,true,true,true,true,` |
+| `jvm-condy-meaning` | ConstantBootstraps' nullConstant, primitiveClass and getStaticFinal by the bootstrap's own call, which stage 0's world lacks (§52.7, D1) | bootstrap-meanings | `NoClassDefFoundError` |
+| `jvm-concat-count` | makeConcatWithConstants' constants not counted at link (§52.7, D2) | bootstrap-meanings | `x5,x5,` |
+| `jvm-condy-shape` | ConstantBootstraps' bootstrap matched by owner and name alone, its descriptor and arity unchecked (§52.7, ad027) | bootstrap-shapes-ldc | `p1=long,` |
+| `jvm-condy-protected` | getStaticFinal's protected access from a subclass in another package dropped (§52.7, ad027's s1) | bootstrap-access | `s1=java.lang.IllegalAccessError:member is protected` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -35354,6 +35440,125 @@ in Compiler.ae, and the two `:full` steps. What main did not choose was built as
   Record attribute whose superclass is not java.lang.Record is no record (Class.isRecord asks both; no row holds it, HotSpot's
   answer not asked).
 
+### 52.7 Round 2: the indy and uninit families (class-diff-2-1224)
+
+**The families.** `indy` (an invokedynamic statement a draw, weights args 9, loop 6, join 6, fail 9, rec 3, ctor 1, concat 6):
+bootstraps of the program's own with static arguments of every constant kind (int, long, float, double, String, Class,
+MethodType, MethodHandle of kinds 2, 4, 5, 6, 8, 9, dynamic constants, some to Object parameters, some varargs), a call site at a
+branch's join or a loop's head, a MutableCallSite retargeted after the first turn, ten failing bootstraps (each site run twice), a
+recursive bootstrap, a ConstantCallSite subclass's constructor as the bootstrap (REF_newInvokeSpecial) and makeConcatWithConstants
+recipes (5% given a constant the recipe has no tag for). `uninit` (feature `:uninit`: the generator's frames carry `[:uninit L]`
+and uninitializedThis): new…dup across joins and loops, in locals, live in a handler's range that ends before `<init>` (HotSpot
+checks a handler against the frame after each instruction, `<init>` included: jdk26u's verifier.cpp near line 1815, so a range
+holding `<init>` cannot give its handler the uninitialized local); constructors that branch before super(), set their own field
+before it, or have a handler in the range before it; and nine shapes the verifier refuses, each a class of its own with its frames
+stated (`MAIN$iVk`; HotSpot's VerifyError at the row of its first use). The JVM crop's runner (CF-1) is no generator's check
+here: it refuses most indy linkage and verifies every class of a program first, so HotSpot is (built as recommended, not ruled by
+the user). Round 1's bytes are unchanged by the new code (const seeds 0 and 1 written again and compared byte for byte).
+
+**The seeds** (main's check of 12-24, after a7ac's clojure-diff finding of seeds drawing one stream shifted): `seed-of` is
+`mix(salt(family) xor seed*gamma)`, a full 64-bit finaliser, and a statement's state `mix(seed xor (i+1)*gamma)`. Seeds 40 to 44 of
+each of the thirteen families: no neighbour's state is a small multiple of gamma from the next, and no draw of the first thousand
+of a statement's stream is shared with the next seed's. Nothing was cured, nothing regenerated.
+
+**HotSpot's side.** Seeds 0 to 99 of each (4f8c708f1c; the pack queued as round2.tar.xz): java 26 on the main host,
+`-Xverify:all`, status 0, 200 lines, the same with `-Xint`; 89 lines hold a VerifyError, 207 events, every one a refused class's
+first use and no other (v-arg 17, v-getfield 37, v-handler-reinit 29, v-handler-return 21, v-handler-uninit 19, v-return 22,
+v-super-field 22, v-twice 20, v-wrong-init 20).
+
+**The core's side** (stage 0 c8aea39087ca, 2026-12-24, heavy-lock at 8 GiB: a run of many indy programs exceeds 4): the first run
+found four classes in the indy family and none in uninit beyond the verifier:
+
+- **D1** (45 events): a ConstantBootstraps dynamic constant as a bootstrap's static argument (primitiveClass, nullConstant,
+  getStaticFinal) went to ConstantBootstraps itself, which stage 0's world lacks (NoClassDefFoundError). Cured: jvmeval's
+  rt-dynamic gives the three by their meaning (`cb-meaning`), as cb-invoke gives `invoke` (getStaticFinal: the field static, of
+  the type, final, else NoSuchFieldError or IncompatibleClassChangeError; the one-argument form's declaring class the type's box).
+  **ad027's review of the cure** (four faults for any class file, none in the round's shapes, its rows unchanged) and its cure:
+  the bootstrap was matched by owner and name alone, its descriptor and arity never checked (the 3-argument getStaticFinal given
+  a static argument gave `long`, the 4-argument one given none 2147483647, nullConstant of a descriptor no method has `null`);
+  access and static-ness came from Class.getField (public only); `(NoSuchFieldError. nm)` threw UnsupportedOperationException on
+  stage 0 (its constructor is not in the Go build); primitiveClass "Q"'s message. Now one resolution, `cb-meaning`, serves the
+  ldc of such a constant (condy!, which lowered them by itself before, with the same faults: `long`, 2147483647, 0 for a
+  non-final field, `null`, a NullPointerException for an instance field) and a bootstrap's static argument alike: the bootstrap
+  matched by its descriptor (none of ConstantBootstraps' NoSuchMethodError, HotSpot's message) and its arity (else
+  WrongMethodTypeException in a BootstrapMethodError); getStaticFinal's field resolved as findStaticGetter resolves it
+  (`cb-field`: by name and type through the superinterfaces and superclasses, NoSuchFieldError when absent, an instance field
+  IllegalAccessError caused by IllegalAccessException, access by the caller: public, its own class, or its package when not
+  private); the errors made by the host's Bytecode/error (`jerr`; stage 0 makes NoSuchFieldError's kind an
+  IncompatibleClassChangeError, the host-seed reading). Its rows are HotSpot's (ad027's two probes as jvm-eval's
+  bootstrap-shapes-ldc and bootstrap-shapes-indy, test/core/kernel/jvm_eval/cbs.ae; java 26 on the main host, -Xverify:all, -Xint
+  and the default, queue 2105c12e7e; row 5's message dropped, the caller's module named there by its identity hash), each failing
+  at 94788c781f's code; the control `jvm-condy-shape` (the descriptor and arity unchecked: `p1=long`).
+  **ad027's second look** (s1, d1-access.ae): getStaticFinal of a superclass's protected static final from its subclass in
+  another package was refused ("member is private") where JVMS 5.4.4 reaches it (5; no receiver's check for a static field).
+  Cured: `cb-field`'s access has the fourth case, protected and the caller a subclass of the declaring class, and each kind of
+  member its own word (MethodHandles.Lookup's accessFailedMessage: "member is private", "member is protected", "member is private
+  to package"), the member named as MemberName does (its declaring class, `getStatic` for a static field). Its rows: jvm-eval's
+  bootstrap-access and bootstrap-again (test/core/kernel/jvm_eval/cbt.ae, ad027's d1-access.ae and d1-again.ae), HotSpot's
+  lines (queue f928482ca3) with each message's " (unnamed module @HASH)" masked; bootstrap-access fails at ce2da26689, the
+  control `jvm-condy-protected` (no protected access: s1 "member is protected"). bootstrap-again passes there already: a failed
+  dynamic constant's second load keeps its cause on HotSpot (p7 BootstrapMethodError caused by IllegalArgumentException, p9 the
+  same NoSuchMethodError), as the core's `once` keeps it, unlike an invokedynamic's second execution; its row guards that.
+- **D2** (8 events): a concat recipe given more constants than its tags. Cured: the count is checked at link as jdk26u's
+  StringConcatFactory.parseRecipe checks it (`concat-mismatch`, its messages), a StringConcatException in a BootstrapMethodError at
+  the first execution and the kept error, without its cause, at every later one (`jvm-indy-concat-fail`, indy-again).
+- **D3** (4 rows, Cdindy_38, 56, 58, 76): a float static argument whose bits are a signalling NaN (ff800001) reaches the
+  bootstrap quieted (ffc00001). Round 1's rule, a NaN's payload is no difference; the round's bootstraps' floatToRawIntBits made
+  it visible. Named, not cured: test/core/kernel/class-diff-2-known.edn (`[MAIN ROW CLASS]`, read under `CLASS_DIFF_KNOWN`),
+  each such row counted as known by its class (`nan-payload`), no fault (built as recommended, not ruled by the user).
+- **C1** (19 programs): a ConstantCallSite subclass, which the Go build's Java forms cannot extend yet (interp's layout!,
+  Compiler$CFGo/canExtend). Now the whole program refused by name, `extend`, counted (main's ruling), not a crash.
+
+Each cure has its control, a program of jvm-eval's (bootstrap-meanings, test/core/kernel/jvm_eval/cb.ae, its line HotSpot's:
+`int|null|long|2147483647,java.lang.BootstrapMethodError/java.lang.invoke.StringConcatException,java.lang.BootstrapMethodError,`):
+`jvm-condy-meaning` (the constants by ConstantBootstraps' own call: NoClassDefFoundError) and `jvm-concat-count` (the count
+unchecked: `x5,x5,`). After the cures only the programs they touch were run again (36 for D1 and D2, 19 for C1); the others'
+lines are the first run's, the lowering of their statements unchanged (as CF-8).
+
+**The verifier** (main's ruling: what the core does with a class the verifier refuses is a choice; a named limit, counted, no
+verifier built): a program holding refused classes (`$NVk`) has HotSpot's VerifyError events masked, counted by name (the
+generator's fault when the VerifyErrors are not exactly the refused classes' first uses). The masked events' values on the core
+are not stable from run to run (an uninitialized object's identity hash, Cduninit_82 rows 1 and 2), which is why they are masked
+and not compared.
+
+**The judge on the 200** (judged again from the same lines after ad027's notes, no rerun): 113 pass, 0 faulty, 0 crashed, 0 the
+generator's; 19 refused whole by name (extend 19); 68 programs host-seed (133 rows); 4 rows known (nan-payload 4); 207
+VerifyError events of 89 programs, the core's not. The host-seed rows are this host's three readings, each of stage 0's older
+runtime (§52.2): NoSuchFieldError as IncompatibleClassChangeError, BootstrapMethodError as LinkageError, NoClassDefFoundError
+without its cause.
+
+**ad027's notes on the judge**, cured: (a) a known row forgave any difference in its row; now its class says what alone it
+forgives (`known-classes`; nan-payload, the **2^22 rule**: the rows' tokens pairwise equal, or integers the route's exceeding
+HotSpot's by 2^22·31^k modulo 2^32, k 0..15 (`quiet-steps`: the quiet bit, bit 22, folded into the bootstrap's hash h = 31·h +
+hash(arg) through the k static arguments after the float; the four D3 rows are k 0, 0, 4 and 3), as many tokens each side; a
+random token passes about 16 in 2^32; built as recommended, not ruled by the user), a class with no entry forgiving
+nothing; (b) a program whose only differences were known rows was counted host-seed (0 rows); it passes, its known rows noted
+(`{:known [ROW ...]}`): Cdindy_76 moved to pass (Cdindy_38, 56 and 58 have host-seed rows too); (c) "programs
+printing nothing" counted a program when either side was blank; now both (one blank side is a row that differs, faulty). The
+judge's own logic has its controls (`logic-controls`, on every kept run, ad027's synthetic cases), each failing under its
+mutant: the generator's check (VerifyErrors as many as the refused classes; ad027's mutant m1, the check dropped, had passed the
+kept run), the floor (100 programs throwing alike fail, 99 pass), a known row's narrowness (a nan-payload row with another token
+changed is a fault; the quiet bit alone passes, its program a pass) and the blank sides.
+
+**Each family's rows** (the judge's line a family, main's check of 12-24): rows equal by a value, equal only as both threw alike,
+refused, programs refused alike, host-seed, the verifier's, known, faulty, empty, and programs that printed nothing; and a floor,
+**built as recommended, not ruled by the user**: of a family's rows equal outright, at least 50% equal by a value once there are
+100 or more, else the family fails by name. 50% is below the lowest share of rows holding a value in HotSpot's own lines of both
+rounds (exc 59.8%; array 79.3%, mix 87.4%, every other family 97% or more), so a generator whose seeds collapse into throwing
+alike, or a route that throws where HotSpot does too, fails. Its control: both sides throwing at every row of the 100 indy
+programs fail under the floor.
+
+| family | rows | by a value | both threw | refused programs | host-seed | the verifier's | known | faulty |
+|---|---|---|---|---|---|---|---|---|
+| indy | 318 | 180 (99.4%) | 1 | 19 | 133 | 0 | 4 | 0 |
+| uninit | 415 | 240 (99.6%) | 1 | 0 | 0 | 174 | 0 | 0 |
+
+**Kept and planted.** Cdindy_5 (statements 0 and 2) and Cduninit_82 (all four) join the kept file, their lines HotSpot's own for
+those class files (`-Xverify:all`, `-Xint` and the default, the same; queue 8fd412e343), outcomes `{:host-seed [1]}` and
+`{:verifier [1 2]}`. Under each of jvm-eval's 48 controls: Cdindy_5 is caught by jvm-indy-target, jvm-indy-once,
+jvm-condy-meaning, jvm-concat-count and jvm-range; Cduninit_82 by jvm-stack-map, jvm-switch-default and jvm-range. The planted rows:
+indy jvm-indy-target (row 1), uninit jvm-stack-map (rows 0 and 3).
+
 ## 53. Random programs over the boundary (bound-diff-1223)
 
 CR8's boundary (§20, §36) was held by hand-written programs (cross, duo, trio, quartet, quintet) and their expectations.
@@ -35894,9 +36099,13 @@ never a missing row or a timeout: `native-loop+regs-share` on ctl-0 holds the lo
 It pins each seed's outcomes (`fd_pins`; a review's findings of 12-23): flatc's translation ran or was refused by its class (`outcome go
 ID ran`), each native image's functions emitted, its operations left to the evaluator as their steps and its functions refused whole
 (`native ROAD ID FNS STEPS REFUSED`: a native road sending its work to the evaluator prints ci's bytes, so the counts are what tells), and
-each plant's catching row (`caught ROAD+NAME ID STATUS SHA`). A pinned line not made, or a made one not pinned, is a fault of its road;
+each plant's catching row (`caught ROAD+NAME ID STATUS SHA`). One such row is held by its length, `caught eval+add-sub int-10 0
+bytes:26214400` (native-windows-1223): with add as sub the program writes 100 times the 256 KiB from its buffer on, its own memory, and
+the digest moved when crt's start-up vector there grew (c-silent-3-1223), which says nothing of the evaluator. Such a line asks for status
+0, an output that is not ci's, and that length; the list's header says when a line may be so marked. A pinned line not made, or a made one not pinned, is a fault of its road;
 the run writes the lines it made to its `pins.txt`, to pin again when flatc or the native emitter changes. Then the judge's thirteen
-controls (§54.3), each of which must give a fault. FD_TIMEOUT is 5 seconds a run there. At 19a57c1a62 it took 25 to 27 s on the VM at
+controls (§54.3), each of which must give a fault, and four of a line held by its length: another length, another status and ci's own
+output, each a fault, and another output of that length, none. FD_TIMEOUT is 5 seconds a run there. At 19a57c1a62 it took 25 to 27 s on the VM at
 a load of 13 to 14 on 8 cores: the seeds made 2.6 s, one process making the roads 15.4 s (the Go translation of the ten 4.0, the native
 emitter off 4.6 and by loop 3.6, the plants 0.7), the Go builds 1.5, the roads 6.1 (5 of them the timeout by which `regs-no-store` was
 then caught), the judge and its controls 2.3. With the pins, `regs-share` and the thirteen controls: 21 and 27 s at loads of 12 to 15.

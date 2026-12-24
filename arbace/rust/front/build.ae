@@ -1170,7 +1170,8 @@
     :unary (if (and (= "-" (:op x)) (= :lit (:kind (:expr x)))) (lit-const (:lit (:expr x)) true t) (unsupported "a pattern expression" (:op x)))
     ;; a path to a constant (`..MAX_ONE_B`, `u8::MAX`, `S::MIN..=0`): the value of the one it names, whatever its name
     (:path :type-relative :qpath)
-    (or (:named (named-const-of x t))
+    (or (when (= tc/*fault* "rf-own-max") (when (= "MAX" (str (or (:ident (:seg x)) (:ident (peek (:segs (:path x))))))) (int-const (dec (pow2 (dec (int-bits (second t))))) t)))
+        (:named (named-const-of x t))
         (let [[d args] (or (path-const x) (unsupported "a pattern path constant" :path)) c (const-pattern d args t)]
           (if (= :constant (:k c)) (:value c) (unsupported "a pattern path constant" (:k c)))))
     (unsupported "a pattern expression" (:kind x))))
@@ -1207,6 +1208,9 @@
       (walk (first alts) #(when (= :binding (:k %)) (swap! vars assoc (:name %) (:var %))))
       (into [(first alts)] (map rename (rest alts))))))
 
+;; (rust-front-diff-3-1223: its allocation is none of the body's text)
+(def ^:dynamic *pattern-literal* "Whether a constant being written is a pattern's: a string there is a type system constant (a valtree)" false)
+
 (defn- literal-pattern
   "A literal X as a pattern of type TY (lower_lit, const_to_pat)"
   [x ty]
@@ -1223,7 +1227,7 @@
                                 {:k :array :ty pt :len (count elts) :prefix elts :slice nil :suffix []}
                                 {:k :slice :ty pt :prefix elts :slice nil :suffix []})
                        (= :ref (first ty)) (hash-map :k :deref :ty ty :sub)))
-                   (let [c (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty))]
+                   (let [c (binding [*pattern-literal* (not= tc/*fault* "rf-pattern-alloc")] (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty)))]
                      ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
                      (if (= :ref (first ty))
                        {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
@@ -1312,6 +1316,10 @@
           (and (integer? std-value) bits) {:k :constant :ty t :value (int-const std-value t)}
           (and prim? bits (= "MIN" nm)) {:k :constant :ty t :value (int-const (if (= :int (first t)) (- (pow2 (dec bits))) 0) t)}
           (and prim? bits (= "MAX" nm)) {:k :constant :ty t :value (int-const (dec (pow2 (if (= :int (first t)) (dec bits) bits))) t)}
+          ;; (`u32::BITS =>`: a u32 whatever the type it belongs to)
+          (and (= "BITS" nm) (string? d) bits (re-find #"^core::num::" d))
+          (let [[_ p] (re-find #"<impl ([iu](?:8|16|32|64|128|size))>" (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d (vec args))))]
+            {:k :constant :ty t :value (int-const (if p (int-bits p) (unsupported "a pattern path constant" d)) t)})
           (and (string? d) (= :char (first t)) (= "MAX" nm)) {:k :constant :ty t :value (char-const 0x10FFFF t)}
           (or (string? d) (> (count *const-pats*) 32) (some #{[d args]} *const-pats*)) (unsupported "a pattern path constant" (str (if (string? d) d nm)))
           :else (let [df (c/def-of d) x (:expr (:node df))]
@@ -1653,7 +1661,7 @@
     (let [k (vec bytes)
           id (or (get-in @*allocs* [:ids k])
                  (let [i (:next @*allocs*)] (swap! *allocs* #(-> % (assoc-in [:ids k] i) (update :next inc))) i))]
-      (upd! update :allocs-used (fnil conj #{}) id)
+      (upd! update (if *pattern-literal* :allocs-pattern :allocs-used) (fnil conj #{}) id)
       id)))
 
 (declare static-bytes)
@@ -1803,7 +1811,7 @@
                  c (long (if (str/starts-with? sym "\\") (.codePointAt ^String (unesc-char sym) 0) (.codePointAt sym 0)))]
              (int-const c t))
     ("Str" "StrRaw") (let [v (or (:value lit) (if (= "Str" (str (:lit-kind lit))) (str-unescape (str (:symbol lit))) (str (:symbol lit))))]
-                       [:const (str "const " (str-debug v)) t (list 'raw-str (intern-alloc! (map #(bit-and (long %) 0xff) (.getBytes ^String v "UTF-8"))))])
+                       [:const (str "const " (str-debug v)) t (list* 'raw-str (intern-alloc! (map #(bit-and (long %) 0xff) (.getBytes ^String v "UTF-8"))) (when *pattern-literal* '(pattern)))])
     ("ByteStr" "ByteStrRaw")
     (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))]
       [:const (str "const b\"" (apply str (map escape-ascii bs)) "\"") t (list 'raw-bytes (intern-alloc! bs))])
@@ -3913,8 +3921,8 @@
                        (and (map? (:node d)) (= :const (get-in (:node d) [:header :constness]))) :const-fn
                        :else nil)
      ;; the allocations' texts and their pointers (a body's are its constants' allocations, transitively)
-     :alloc-texts (when *allocs* (into {} (for [id (:allocs-used s)] [id (alloc-text-of id)])))
-     :alloc-deps (when *allocs* (into {} (for [id (:allocs-used s)] [id (vec (keep :ptr (filter map? (let [b (get-in @*allocs* [:static-bytes id])] (when (sequential? b) b)))))])))
+     :alloc-texts (when *allocs* (into {} (for [id (into (set (:allocs-used s)) (:allocs-pattern s))] [id (alloc-text-of id)])))
+     :alloc-deps (when *allocs* (into {} (for [id (into (set (:allocs-used s)) (:allocs-pattern s))] [id (vec (keep :ptr (filter map? (let [b (get-in @*allocs* [:static-bytes id])] (when (sequential? b) b)))))])))
      ;; queue 828 (after-tag 52): each static allocation's static by its def path (def_path_str, `tu::tu_x`), the text naming an
      ;; evaluated one by its name alone: build-run finds the static by it (two modules' statics of one name, c2r's STR_0)
      :alloc-statics (when *allocs* (let [used (set (:allocs-used s))]
