@@ -35663,7 +35663,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
 | `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
 | `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
-| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `the operands are a vector of value names: [nil]` |
+| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `core-refused: method: a lambda of arity 1 for (II)I` |
 | `jvm-lambda-number` | a reference no box returned as a primitive unboxed with no cast to Number (§49.11) | silent-lambda | `retObjToIntBad=java.lang.ClassCastException: class java.lang.String cannot be unboxed to a primitive` |
 | `jvm-lambda-alt-args` | altMetafactory's arguments read as before: a negative count none, past the bridges refused by name (§49.11) | silent-lambda | `core-refused: method: altMetafactory's arguments past its bridges` |
 | `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
@@ -35697,11 +35697,11 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-site-again` | a lambda site's absent class asked again at every execution, its cause each time (§49.12, G5) | silent-lambda | `absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException` |
 | `jvm-k7-named` | kind 7's class the declaring one from the reference, the caller's own whenever the reference names it (§49.13) | silent-kind7 | `Kh=G1.m` |
 | `jvm-handle-link` | a LambdaMetafactory site's handle linked by no check, as before (§49.14) | silent-handle | `corejrt: no method HlC.nope()` |
-| `jvm-iface-statics` | an interface's static or private method found through a subinterface or a class, as before (§49.15, H1) | silent-link | `Sl06=I.is` |
+| `jvm-iface-statics` | an interface's static or private method found through a subinterface or a class, as before (§49.15, H1) | silent-link | `corejrt: no method SlJ.is()Ljava/lang/String;` |
 | `jvm-class-ref` | a handle's and a class constant's class not checked for its access, as before (§49.15, H2) | silent-link | `SlQ30=class sp.SlH` |
 | `jvm-protected-ref` | a protected member's access without its reference's class, as before (§49.15, H3) | silent-link | `SlC01=A1.pr` |
 | `jvm-ctor-access` | a constructor's access not checked at invokespecial `<init>`, as before (§49.15, H3) | silent-link | `SlPb=P0` |
-| `jvm-default-conflict` | invokespecial's selection of conflicting or re-abstracted defaults not asked, as before (§49.15) | silent-link | `SlQs=Ia.dm` |
+| `jvm-default-conflict` | invokespecial's selection of conflicting or re-abstracted defaults not asked, as before (§49.15) | silent-select | `9a java.lang.AbstractMethodError: 'java.lang.String Zsel$Mo.b()'` |
 | `jvm-site-order` | a site's absent classes all asked before its handle's own linkage, as before (§49.15, H4) | silent-link | `SlX1=java.lang.NoClassDefFoundError: Nope` |
 | `jvm-field-handle` | a field's handle not resolved as a field before the metafactory, as before (§49.15, H5) | silent-link | `SlF1=java.lang.LinkageError` |
 | `klass:world-first` | javaklass: an interface's default in place of a world superclass's method, as before (§49.15) | silent-link | `SlL1=42` |
