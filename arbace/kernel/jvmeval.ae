@@ -399,16 +399,28 @@
       obj.call (do (always!) (put! (zero-of (second (parse-desc (:desc a))))))
       obj.array-new (do (always!) (put! (null))))))
 
+(defn- constant-name
+  "The internal name of the class constant of operation nm (attrs a) resolving class c (dotted, op-class's): multianewarray's
+  array (its :dims, or :enc for one dimension), else c itself, an array's whole ([LNope;); jvm-array-name: the element alone."
+  ^String [nm a ^String c]
+  (let [i (.replace c "." "/")]
+    (cond
+      (ctl? "jvm-array-name") (.replace (element-name c) "." "/")
+      (and (= nm 'obj.array-new) (or (> (long (or (:dims a) 1)) 1) (:enc a)))
+      (str (apply str (repeat (:dims a) "[")) (if (str/starts-with? i "[") i (str "L" i ";")))
+      :else i)))
+
 (defn- absent!
   "Operation nm of class c absent at the lowering (class-fail!): NoClassDefFoundError at the instruction, as HotSpot's resolution
   throws it (its message the class's internal name; jvm-silent-1224's miss* rows, java 26's), asked at run time
   (jvm-class-absent: a class defined later is refused by name, never assumed), in place of corejrt's \"Class not found\"
-  (arbace.lang.ExceptionInfo), which leaked before."
+  (arbace.lang.ExceptionInfo), which leaked before. The name the instruction's constant's (a80665d's J1: multianewarray's
+  [[LNope;, anewarray's and checkcast's [LNope;, as HotSpot names it; the control jvm-array-name: the element alone, as before)."
   [nm a xs put! ^String c]
   (count! "linkage NoClassDefFoundError" :lowered)
   (class-fail! nm a xs put! c
                (fn [] (term 'dc.abort [(rt-call "jvm-class-absent" [(emit 'core.const [] :attrs {:class (:class *m*)})
-                                                                    (sconst (.replace (element-name c) "." "/"))])]
+                                                                    (sconst (constant-name nm a c))])]
                             :attrs {:tag "jvm"}))))
 
 (defn- const!
@@ -1091,13 +1103,20 @@
     e))
 
 (defn- rt-class
-  "Field descriptor d's Class, its classes by loader ld (JVMS 5.4.3.1); NoClassDefFoundError when absent."
+  "Field descriptor d's Class, its classes by loader ld (JVMS 5.4.3.1); NoClassDefFoundError when absent, naming the class as
+  the descriptor does (an array's whole name, [[LNope;, as HotSpot's resolution of the constant's name: a80665d's J1 on
+  jvm-silent-1224; the control jvm-array-name: its element alone, as before)."
   ^Class [^ClassLoader ld ^String d]
   (case d
     "I" Integer/TYPE "J" Long/TYPE "F" Float/TYPE "D" Double/TYPE "Z" Boolean/TYPE "B" Byte/TYPE "C" Character/TYPE
     "S" Short/TYPE "V" Void/TYPE
     (if (str/starts-with? d "[")
-      (.getClass (java.lang.reflect.Array/newInstance (rt-class ld (subs d 1)) 0))
+      (let [e (str/replace d #"^\[+" "")
+            k (try (rt-class ld e)
+                   (catch NoClassDefFoundError x
+                     (throw (if (ctl? "jvm-array-name") x
+                                (.initCause ^Throwable (arbace.lang.Bytecode/error (int 1) d) (or (.getCause x) x))))))]
+        (reduce (fn [^Class c _] (.getClass (java.lang.reflect.Array/newInstance c 0))) k (range (- (count d) (count e)))))
       (let [n (cname (subs d 1 (dec (count d))))]
         (try (Class/forName n false ld)
              (catch ClassNotFoundException e
@@ -1392,7 +1411,7 @@
   5.4.3.1), absent NoClassDefFoundError naming it (rt-class's, its cause the ClassNotFoundException), as HotSpot's; a class
   defined since the lowering is refused by name (the instruction was not lowered)."
   [^Class caller ^String internal-name]
-  (rt-class (.getClassLoader caller) (str "L" internal-name ";"))
+  (rt-class (.getClassLoader caller) (if (str/starts-with? internal-name "[") internal-name (str "L" internal-name ";")))
   (throw (UnsupportedOperationException.
            (str "core.jvm-eval refused class: " internal-name " absent at the lowering, defined at the run"))))
 (defn jvm-const
@@ -2983,7 +3002,9 @@
    "b2j-cv-narrow" ["silent-runner" "cvBool=1" :b2j]
    "b2j-record-names" ["silent-runner" "objectMethodsNames=Ro[a=0]" :b2j]
    ;; jvm-silent-2-1224: a handler's absent catch type not loaded at the class's linking
-   "jvm-catch-absent" ["silent-review" "catchNope=arbace.lang.ExceptionInfo"]})
+   "jvm-catch-absent" ["silent-review" "catchNope=arbace.lang.ExceptionInfo"]
+   ;; an absent array class named by its element
+   "jvm-array-name" ["silent-review" "multiNope=java.lang.NoClassDefFoundError: Nope"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected

@@ -35141,6 +35141,12 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   resolving the class, again at each (`catch-types`, `catch-error`, in `load-error` after the loading's checks; the class's
   unit not lowered). The core leaked corejrt's "Class not found" (arbace.lang.ExceptionInfo) at the throw. Row catchNope
   (HotSpot's line, queue fefe28a5d7); control `jvm-catch-absent`. Not ordered against the verifier's other checks.
+- **an absent array class's name** (a80665d's J1 on jvm-silent-1224): multianewarray of `[[LNope;`, anewarray, checkcast and ldc
+  of `[LNope;` named the element alone (`absent!`'s element name, `rt-class`'s recursion). HotSpot names the class the
+  constant names (systemDictionary.cpp's resolve_or_fail passes the name asked for): NoClassDefFoundError: `[[LNope;` and
+  `[LNope;` (`constant-name`; `rt-class` names an array descriptor's whole, its cause the element's ClassNotFoundException).
+  Rows multiNope, anewArrNope, arrCastNope, arrLdcNope (program `silent-review`, HotSpot's lines, queue fefe28a5d7); control
+  `jvm-array-name`.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
