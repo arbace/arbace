@@ -20910,8 +20910,10 @@ none, at the end of the run: no program runs).
 
 **Controls** (`java-klass controls`, on p5k and p748): 17 faults of the maker (`klass:vtable const capture implicit dispatch
 bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind`), each found, its
-first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`; and
-`klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
+first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`;
+`klass:world-default` on p738 (WorldDefault$Dm's getOrDefault: a default its world superclass AbstractMap only inherits kept
+before its own interface Di's bridge, as before java-klass-default-1224; HotSpot's defaultMethods.cpp takes a superclass's
+default slots as empty again); and `klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
 lambda of an interface with two erased descriptors, and a form between two `defclass`es. The list is held to the maker's
 `ctl?` calls both ways, with the three `jvm-eval` runs (`klass:pkg-private conflict forname`, its controls map's), each of its
 own to a result (§37.6; `java-klass --controls-list-only` alone).
@@ -31295,7 +31297,7 @@ source completes at run time) is held by any listed member and holds them.
 
 | verb | its list | the source's controls, read so | the results |
 |---|---|---|---|
-| java-klass | `klass_ctls` (17), `klass:permits`, `klass-refuse:enum`, and the `klass:` keys of `arbace.kernel.jvmeval`'s `controls` map (`pkg-private conflict forname`: jvm-eval runs them, its own list held to that map there) | `(ctl? "WHAT")` of arbace/kernel/javaklass.ae, `klass:WHAT`; java.ae's `(ctl? (str "klass-refuse:" KIND))`, the family `klass-refuse:*`: 22 with the family | `controls`: each of its own reached its verdict |
+| java-klass | `klass_ctls` (17), `klass:permits`, `klass:world-default`, `klass-refuse:enum`, and the `klass:` keys of `arbace.kernel.jvmeval`'s `controls` map (`pkg-private conflict forname`: jvm-eval runs them, its own list held to that map there) | `(ctl? "WHAT")` of arbace/kernel/javaklass.ae, `klass:WHAT`; java.ae's `(ctl? (str "klass-refuse:" KIND))`, the family `klass-refuse:*`: 22 with the family | `controls`: each of its own reached its verdict |
 | java-emit | `emit_controls` (controls' table, 12), `emit_world` (3) and `emit_world_store` (`store door store-name`), `emit_run_faults` (`late-read widen new-init`), `emit_compiled_fault`: 18 | `(ctl? "WHAT")` of javaemit.ae, `(= "WHAT" je/*control*)` of javaemit_j2g.ae, `(= je/*control* "WHAT")` of javaemit_check.ae: 18 | `controls` and `world` each theirs; `run` and `compiled` as before (a fault not found is a FAIL by name) |
 | bound-sample | `bound_ctls_PART` for cross, duo, trio, quartet, quintet and compiled; the parts' loops take their lists from them | tools/boundrun's Go: `VAR == "NAME"` and `!=` (ctl, c, s.what, the variable's `os.Getenv`), the case labels of a `switch ctl`, the families `os.Getenv(...) == "skip-"+side` and `strings.CutPrefix(ctl, "depth-")`: 23 with 2 families | each part's controls a verdict (`control NAME: ...`) |
 | managed-sample | `managed_ctls` (9) | tools/managedrun's `switch c := os.Getenv("MANAGEDRUN_CONTROL")`, its case labels: 9 | each a run (mrun, grid and the re-entrant force's write it down: they run in subshells) |
