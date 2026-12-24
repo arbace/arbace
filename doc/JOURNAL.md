@@ -2770,3 +2770,42 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** at b0c5187c04, no finding. The merge of main into the branch (one conflict, test/core/unit_stores.ae) was read by nobody else.
 - **Run at 641cb9230b:** the seven spins' forms by both routes; loop-call-stmt.c by the core's route; flat-compile-sample, 6 judged, 0 failed; the compile check of 64 sources, 0 failed.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:33 UTC: goi's checker: a program's generic instances end with it, and cgo's programs share one checked library (goi-instances-1223)
+
+- **The fault:** the instances of every generic type stood in one table of the process, so no session of goi's checker was ever freed: about 54 MB for each program that cgo-sample checks, until its memory limit; the step had no verdict since.
+- **The cure:** an instance is held by the newest type among the generic type, its arguments' named types and type parameters: an instance over a program's own type goes with the program, one over the library's types stays with the library. With that, all programs of one cgo process share one session of the library.
+- **Measured** (this host, loaded): ten programs, 7 to 12 s each once the library is checked, where a session of their own took 50 to 97 s; the live heap stays level over ten checks. The same ten programs, as they are and with two planted errors each: the same answers both ways.
+- **Read by a non-author** (on the Mac, at this head): no defect; ill-typed and invalid recursive types checked in either order leave the others as they are alone; 5 times 32 checks at once over one cold session, each its answer alone. The first commit had a second reader.
+- **Tests:** goi's checker tests, 7 tests, 76 assertions, 0 failures; two mutants of the rule fail them. Compile check of 92 sources, 0 failed.
+- **Not run:** cgo-sample whole at this head (it waits for its place under the lock; its verdict is entered when it is there), goi's records over the corpora, `annotations linux-dirtest`.
+
+## 2026-12-24 00:39 UTC: Scheme: ports, their transcoders and `parameterize` answer as Chez does (scheme-ports-1223)
+
+- **How it was found and judged:** six programs of questions about ports (ports-look, -look2, -param, -q3, -q4 and a formatter's handlers), each run once on this host by the pinned Chez 10.3.0; five goldens are Chez's own output, ports-formatter-handlers' golden is si's own. Written on the Mac, each round's questions by a reader who had not written the cure.
+- **What was wrong in silence:** `parameterize` of the current ports did not restore them as Chez does, on entry, on exit and when a swap raises; a cut-short utf-8 sequence gave another number of replacement characters; a decoding error named another procedure, and reading on after it began at another byte; `unget-char` at an end of file gave back the wrong item; `transcoded-port` left the port it wraps open.
+- **Two false passes found on the way:** in Chez's own test file 7.ms two clauses had passed only because a procedure was called with one argument too many and the error satisfied the test; they now stop at a name si does not bind, and count as not run.
+- **Kept as the user ruled (SCS4 (d)):** `(angle 1.0)` is 0.0 under `(rnrs)`.
+- **Run, on arm64:** nine port programs interpreted, ports-q4 and ports-look2 compiled, all as their goldens; si's unit tests; the essential subset without a regression; the 13 test files of Chez's that the change can reach (102 mats pass, 29 fail, 252 not run, 4 skipped, unchanged by the last commit), their records renewed.
+- **Limits, in the SPEC (§14):** the size of Chez's decoding buffer is not known (under 20,000 bytes), si's is 1,024 characters: built as recommended, not ruled by the user; an encoding error under error mode `raise` comes at the write and not at the flush.
+- **Not run:** the other files of Chez's tests, amd64. The last commit (f5bab01175) read by the same reader: holds; one small fault it found (a repositioned port in error mode `raise` keeps what it had decoded) is cured in a commit of its own, still to come.
+
+## 2026-12-24 00:43 UTC: Three checks that were red on this amd64 host, cured (hunt-amd64-1223)
+
+- **How they were found:** a run, step by step on this host, of the gate steps' tests that nothing had run since the branches of 12-22 and 12-23 landed (39 steps, cut to what those branches touch); it goes on.
+- **core-cures-test was red on main** since judges-named-3 landed: run_scheme calls a function the test did not cut out with it, and reads a record the test did not make. The test has both now: 242 checks, 0 failed.
+- **asm-arm64-decode** judged the host's own code as arm64's on a host that is not one: it is judged only where the host is an arm64 ELF.
+- **jsi-fma-check:** two products of the page world's file times could be fused into one rounding on arm64; both are converted now. Its control looked for `1000000.0`, which the printer writes `1e6` since its literals changed: it had not been able to find the fault it plants.
+- **Read** by the main session, line by line; the cures' author is the one who ran the hunt. **Not run:** 107 of the 109 tests of test/gate at today's main: they run once when the gate's light tests have landed.
+
+## 2026-12-24 00:47 UTC: C's silent answers, third round: bit-fields beside others, attributes after a body, #pragma pack as gcc reads it, processes that share memory (c-silent-3-1223)
+
+- **The C front:** a 64-bit bit-field off its unit's edge overwrote its neighbour's bits; `#pragma pack` inside a structure's body and its push with a number and a name in either order; C23's attributes after a record's brace align a variant of the type; bit-fields of over-aligned types. C++: a packed char's bit-field across its byte.
+- **crt:** the state of a vfork child is an object of its own, exchanged when the parent goes on, so signals, their queued entries and what a process ignores stay with the process they belong to; getauxval's ids, AT_PHNUM and AT_EXECFN; getresuid and getresgid.
+- **Rows:** pack-spellings, attributes-after-body, vfork-threads, auxv-ids; layouts-random stores beside ones now; bits-packed for C++; c-bits-edge for the C-to-Go and C-to-Rust roads.
+- **Refused by name, not cured:** a thread made by a vfork child; in C++, a bit-field with its own alignment or under #pragma pack.
+- **Read by non-authors:** the front, the checker and crt at 60fa533541 by two, one of whom found a fault cured in dfa6082a64; the difference up to 28f49e53ce, with the merge of c-silent-2 and mach-signals, by a third, by reading alone: can land. A small limit it named: a signal sent across a vfork child counts against the sender's RLIMIT_SIGPENDING, on Linux the target's.
+- **Run at ec02c8f750** (the landing head adds one record row): ci's run corpus whole, interpreted, 209 programs, 207 pass and 2 in their recorded classes; five programs compiled; vfork-threads three times, and without one of its cures it fails. At 28f49e53ce the compile check of 73 sources, 0 failed. At earlier heads only: seven rows on the flat route, c-bits-edge by cgo and c2r. **Not run:** the C++ samples whole (one line of the C++ generator changed; they run at the next C++ landing's head), arm64 and riscv64 (built only).
+- **The merge of main** met one conflict, the sums of c2r-idiom.edn, resolved by the main session: both sides' changes added. A whole run at the merged head (214 programs, 163 translated; fixtures, controls and mutants right) finds this branch's row, c-bits-edge, as recorded. **It fails on five rows of earlier landings:** c2r-refs-str.c is translated since c-real-2-1223 where the record says not yet; c2r-int128-ends.c has no row; and c-init-once.c, c-inits.c and cgo-inits.c were recorded by name, but a whole run never takes them, so it calls them missing. The list and the five rows are cured on c2r-bits-1224, not here.
+- **Open:** crt has no mknod (ENOSYS, loud), and a FIFO made by a child could block a program whose reader and writer are two threads: crt-fifo-1223.
+- Built as recommended, not ruled by the user.

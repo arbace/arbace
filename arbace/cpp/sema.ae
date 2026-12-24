@@ -12,6 +12,7 @@
   overriders. The result is a program of typed functions and variables that arbace.cpp.codegen writes as LLVM forms.
   Anything outside the slice is refused: (ex-info ... {:codegen/refused class})."
   (:require [arbace.cpp.abi :as abi]
+            [arbace.repr.c.pp :as pp]
             [arbace.repr.cpp.scope]
             [arbace.repr.cpp.types :as ct]
             [arbace.string :as str]))
@@ -2543,7 +2544,7 @@
 
 (defn pack-states
   "*packs* of the unit's events in the preprocessor's order, [:enter FROM OFFSET PATH] a file entered and [:pack FILE OFFSET TEXT] a
-  directive (the GCC manual's \"Structure-Layout Pragmas\": pack(n), pack(), pack(push), pack(push, n), pack(pop)); one state for them
+  directive (the GCC manual's \"Structure-Layout Pragmas\": pack-step has their rules); one state for them
   all: a header is laid out as its includer says, and what a header leaves holds after its #include."
   [evs]
   (let [note (fn [out f x] (update out f (fn [segs] (let [segs (or segs [[]])] (conj (pop segs) (conj (peek segs) x))))))
@@ -2555,15 +2556,11 @@
         (= :enter k) (let [in (back in f)]
                        (recur more (conj (assoc-in in [(dec (count in)) 1] off) [x nil]) cur st (update out x (fnil conj []) [[-1 cur]])))
         :else
-        (if-let [[_ a] (re-find #"^\s*#?\s*(?:pragma)?\s*pack\s*\(([^)]*)\)" (str x))]
-          (let [xs (vec (remove str/blank? (map str/trim (str/split a #",")))) n (some parse-long xs)
-                n (when (and n (pos? (long n))) n)
-                [cur st] (cond (= "push" (first xs)) [(or n cur) (conj st cur)]
-                               (= "pop" (first xs)) (if (seq st) [(or n (peek st)) (pop st)] [(or n cur) st])
-                               :else [n st])
-                in (back in f)]
-            (recur more in cur st (reduce (fn [out [g o]] (note out g [o cur])) (note out f [off cur]) (filter second (pop in)))))
-          (recur more in cur st out))))))
+        (let [n (pp/pack-step {:pack cur :stack st} x)]
+          (if (re-find #"^\s*#?\s*(?:pragma)?\s*pack\b" (str x))
+            (let [cur (:pack n) in (back in f)]
+              (recur more in cur (:stack n) (reduce (fn [out [g o]] (note out g [o cur])) (note out f [off cur]) (filter second (pop in)))))
+            (recur more in cur st out)))))))
 
 (defn- pack-at "The #pragma pack alignment in force at the end of class node `n`, or nil." [n]
   (when (seq *packs*)
