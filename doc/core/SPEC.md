@@ -35331,7 +35331,8 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 - **boolean narrowing**: a boolean stored (bastore into a boolean[], putfield, putstatic) or returned keeps the low bit (JVMS 6.5);
 - **ConstantValue** initializes a static field only (JVMS 4.7.2);
 - **jsr and ret in a class file of version 51 or later**: VerifyError at the load (JVMS 4.9.1), where §43 lowers the method; one
-  §43 keeps (its `:frame` item: no frame at a branch's target) is refused as `kept` (b2j's jsr-51, `:kept` in the known list);
+  §43 keeps (its `:frame` item: no frame at a branch's target) was refused as `kept` (b2j's jsr-51); since §49.14 the verifier
+  refuses each before it is lowered, at the class's linking;
 - **a serializable lambda** (altMetafactory's FLAG_SERIALIZABLE): javaklass's `:serial` declaration, its body an entry of the unit,
   its captured values its fields: writeReplace's SerializedLambda and the reading back are jrt's SerialLambdas'.
 
@@ -35395,7 +35396,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
 | `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
 | `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
-| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `core-refused: method: a lambda of arity 1 for (II)I` |
+| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `the operands are a vector of value names: [nil]` |
 | `jvm-lambda-number` | a reference no box returned as a primitive unboxed with no cast to Number (§49.11) | silent-lambda | `retObjToIntBad=java.lang.ClassCastException: class java.lang.String cannot be unboxed to a primitive` |
 | `jvm-lambda-alt-args` | altMetafactory's arguments read as before: a negative count none, past the bridges refused by name (§49.11) | silent-lambda | `core-refused: method: altMetafactory's arguments past its bridges` |
 | `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
@@ -35411,6 +35412,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-om-type` | ObjectMethods' site type unchecked and an unknown name refused by name, as before jvm-load-checks-1224 (§49.12) | silent-load | `core-refused: method: ObjectMethods' compareTo` |
 | `jvm-om-equals` | ObjectMethods' equals by getClass equality, the first getter first, no same-object test (§49.12) | silent-load | `omEqualsSub=false` |
 | `jvm-lookupswitch` | a lookupswitch's unsorted keys left to the lowering, which refuses them by name (§49.12) | silent-load | `whose cases [5 1] are not ascending` |
+| `jvm-verify` | no class verified by the loader's verifier, as before core-verify-1224 (§49.14) | silent-verify-types | `returnObject=x` |
 | `jvm-super-access` | a superclass or superinterface c may not access loaded (§49.12) | silent-load | `superAccess=sa` |
 | `jvm-circularity` | a circular hierarchy not checked at load, the run failing whole (§49.12) | silent-load | `interface conversion: interface {} is nil, not *jrt.Class` |
 | `jvm-om-component` | ObjectMethods' equals of a reference component by Objects.equals, as before (§49.12, aa590's F2) | silent-load | `omComponentSelf=true` |
@@ -35546,7 +35548,7 @@ host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTabl
 kept, 1 owed, type annotations, 1 of the host): the 5 refused and the lookup pass. The known list's three silent entries (line numbers, the lookup, type
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
 every annotation (the last carried since, its entry gone: §49.9). Since class-kept-1223 (§55) handlers and handlers-49 pass (their ov's table lowered as intervals) and leave
-the known list, whose one `:kept` entry is jsr-51's.
+the known list, whose one `:kept` entry was jsr-51's (none since §49.14).
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
@@ -35816,8 +35818,8 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   nor of the current class's package at the instruction resolving it (`class-access-error`, `inaccessible!`): IllegalAccessError
   in HotSpot's words (linkResolver.cpp's check_method_accessability and check_field_accessability, Reflection's
   verify_class_access), the member's access before its staticness, as resolve_method and resolve_field order them. Rows
-  pkgMethod, pkgField, protMethod, classAccess; control `jvm-access`. Not cured: the verifier's protected check of the receiver's
-  class (JVMS 4.10.1.8), a class outside the program asked of the host.
+  pkgMethod, pkgField, protMethod, classAccess; control `jvm-access`. The verifier's protected check of the receiver's class (JVMS
+  4.10.1.8) is §49.14's. Not cured: a class outside the program asked of the host.
 - **a final field's update** (linkResolver.cpp:1041-1071): putstatic or putfield of a final field from another class than its
   declaring one, or, the declaring class's file of version 53 or more, from a method other than `<clinit>` (putstatic) or
   `<init>` (putfield): IllegalAccessError. Rows finalPutOther, finalPutOwn; control `jvm-final-put`.
@@ -35853,7 +35855,7 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   handler names a class no class path holds fails its linking with NoClassDefFoundError naming it, at each instruction
   initializing the class, again at each (`catch-types`, `catch-error`, in `link-error` after the loading's checks; the class's
   stub defined: below). The core leaked corejrt's "Class not found" (arbace.lang.ExceptionInfo) at the throw. Row catchNope
-  (HotSpot's line, queue fefe28a5d7); control `jvm-catch-absent`. Not ordered against the verifier's other checks.
+  (HotSpot's line, queue fefe28a5d7); control `jvm-catch-absent`. Ordered against the verifier's other checks since §49.14.
 - **an absent array class's name** (a80665d's J1 on jvm-silent-1224): multianewarray of `[[LNope;`, anewarray, checkcast and ldc
   of `[LNope;` named the element alone (`absent!`'s element name, `rt-class`'s recursion). HotSpot names the class the
   constant names (systemDictionary.cpp's resolve_or_fail passes the name asked for): NoClassDefFoundError: `[[LNope;` and
@@ -36091,7 +36093,7 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
     worker does not carry (HotSpot's common-pool workers inherit no thread locals). No row checks that, nor the race
     `run-lock` closes; a wrapper carrying the giver's token was tried and taken out (§49.12). (A refusal that host code takes
     without rethrowing, a bootstrap's for one, is the slot's.)
-- **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
+- **Named here, cured by core-verify-1224 (§49.14):** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
   of the method's stack (arbace.repr.jvm.infer's, with the program's hierarchy for its join) at each such instruction; not
@@ -36264,6 +36266,46 @@ the core called ("G1.m").
     IncompatibleClassChangeError or IllegalAccessException at the linkage, the core LambdaConversionException or
     WrongMethodTypeException. A handle's linkage for every kind is jvm-handle-link-1224's question.
 - Built as aa590 proposed (on jvm-load-checks-1224's reading), not ruled by the user.
+
+### 49.14 The class verifier (core-verify-1224)
+
+The core lowered a class file with no verification (JVMS 4.10): what its lowering could not type was refused by name, and the
+rest ran. `String f(Object o)` returning o printed 7 where HotSpot and the loader throw VerifyError.
+
+- **The loader's verifier is the core's.** `verifier-errors` (arbace.kernel.jvmeval, in `load-classes!`) gives each class file's
+  bytes to the host's `arbace.lang.BytecodeVerifier` (doc/classes/BYTECODE-SURVEY.md §5) before any class is lowered, as b2j's
+  `verify!` does; no second verifier is written. It needs a class for each name whose assignability it asks: the program's
+  classes are defined in a class loader made for this and dropped after. jrt keeps such classes in its weak registry alone, so
+  `Class.forName` finds the core's class of the name, which is defined later. A class whose loading fails (`load-error`) is not
+  defined; asked for, it throws its error.
+- **Its error is a linking's** (`link-error`): the class is defined as its stub (§49.10), and each instruction that initializes
+  it, or a class below it, throws the error, again at each; one that only loads it does not. An invokeinterface's operands, an
+  invokedynamic's and a lookupswitch's keys, which `invoke-operand-error` checks in HotSpot's words, keep those words when no
+  type error comes before them (each error's place, `:at`).
+- **A class with no symbolic form** (a branch into the middle of an instruction: `symbolic-of`) is declared from its form with
+  each code a return, so that the verifier's refusal is that class's error and not the program's end.
+- **Kept units and native images**: a class file has neither on the core's road. `load-classes!` lowers the bytes in each
+  process, and no verb of managed-compile takes one. If one is made, the unit is to be made after the verification, with the
+  verifier's source in its key: the answer depends on the class's bytes and on those of the classes it asks for, so on the
+  program's class files together.
+- **Cost**: 0.8 to 13 ms a program where the load takes 0.3 to 6.4 s (t2, 14 classes: 4.3 ms of 3,422; silent-lambda, 62: 7.4 of
+  6,375; silent-verify, 67: 12.8 of 6,110; stage 0, 2026-12-24).
+- **Held by** programs `silent-verify` (65 rows: joins, uninitialized objects, returns, the stack, lying StackMapTables, version 50,
+  subroutines, handlers, the classes asked for, where the error shows), `silent-verify-types` (the 19 of them that gave a value or
+  another exception before) and `silent-verify-jump` (2 rows); HotSpot's lines, java 26. Control `jvm-verify`: no class verified
+  (`returnObject=x`). The controls that drop a check the verifier makes too (`unverified-controls`) run without it.
+- **HotSpot beyond the JVMS** (`silent-verify-init`): HotSpot holds a handler to the frame after an `<init>` in its range as well as
+  to the one before it (verifier.cpp:1818, check_code.c's merge_into_successors), so it refuses a constructor that calls super()
+  again in the handler, or a new's object initialized again there. The loader's verifier has 4.10.1.9's frame, the one before, and
+  takes them. And before super() HotSpot lets a constructor store only a field its own class declares (verifier.cpp:2377,
+  find_local_field); the loader's verifier takes any field whose reference names the class (4.10.1.9's putfield), one a superclass
+  declares too, though the prose of 4.9.2 speaks of fields declared in the class. By JVS13 (a), the user's ruling, the verifier
+  follows the JVMS: both named, not cured. class-diff knows such rows by their classes (`init-handler`, `init-putfield`):
+  Cduninit_82's row 2, and 57 rows of round 2's uninit list (59 of its 207 events; class-diff-2-known.edn). The other 148 throw.
+- Not HotSpot's: the messages, which are the loader's; a StackMapTable that does not decode, VerifyError by the JVMS (JVS13 (a)). A
+  class the host cannot define is not verified: a line on stderr, and the count line's `verifier` as refused.
+- The rows found a fault in the loader, cured: `Bytecode/link` linked the superclass and not the superinterfaces (JVMS 5.4;
+  HotSpot's InstanceKlass::link_class_impl), so a class ran whose superinterface the verifier refuses.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
@@ -36936,7 +36978,8 @@ Each cure has its control, a program of jvm-eval's (bootstrap-meanings, test/cor
 unchecked: `x5,x5,`). After the cures only the programs they touch were run again (36 for D1 and D2, 19 for C1); the others'
 lines are the first run's, the lowering of their statements unchanged (as CF-8).
 
-**The verifier** (main's ruling: what the core does with a class the verifier refuses is a choice; a named limit, counted, no
+**The verifier** (until core-verify-1224, §49.14: the loader's verifier now runs, the mask is gone, and an event that is not
+HotSpot's VerifyError is a fault, but of the classes `init-handler` and `init-putfield`; the counts below are the round's own. Main's ruling: what the core does with a class the verifier refuses is a choice; a named limit, counted, no
 verifier built): a program holding refused classes (`$NVk`) has HotSpot's VerifyError events masked, counted by name (the
 generator's fault when the VerifyErrors are not exactly the refused classes' first uses). The masked events' values on the core
 are not stable from run to run (an uninitialized object's identity hash, Cduninit_82 rows 1 and 2), which is why they are masked

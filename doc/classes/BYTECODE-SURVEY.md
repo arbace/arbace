@@ -165,6 +165,10 @@ mutants of `test/jvm/bytecode-jvms-verdicts.edn`'s `:hotspot-differs`; branch `j
   queue 660's C2, the own format corpus's `handler-empty` and `handler-past-end`, 10 cases, stated VerifyError since);
 - every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to inference on each of them
   (4.10.1: "in all cases where verification by type checking fails"; queue 660's C3);
+- a handler of a range that holds an `<init>` is held to the frame before it (4.10.1.4, 4.10.1.9), not to the one after it too as
+  HotSpot's (verifier.cpp:1818; doc/core/SPEC.md §49.14's rows): a class that initializes the object again in such a handler is taken;
+- a constructor's putfield before super() is taken when its reference names the class (4.10.1.9), where HotSpot wants the field declared
+  in it (verifier.cpp:2377): one a superclass declares, named so, is stored;
 - the switches' padding bytes are not checked (6.5 gives them no value; HotSpot refuses nonzero ones before version 51).
 
 ## 6. Stages
