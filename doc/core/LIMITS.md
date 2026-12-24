@@ -112,18 +112,22 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
 | an exception nothing catches | other: the cleanups run, then the program ends with 134; g++ runs none | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
-| requirements that answer yes though ill-formed: a private member that a function template of a friend function's name asks for, `new T[2]{1, 2, 3}`, `(D &)1` with an ambiguous base | **unchecked** inside a requirement; refused outside | §51 | none | built |
-| requirements that answer no though valid: `b ? t : 0` of an object that converts to a pointer, `new int[c]` of an object c, `static_cast<const int *>(x)` through an explicit `operator int *`, `new auto(x)`, a string literal for a `char *` (GNU's extension); and `decltype((f))` of a function f is a pointer's type | **unchecked** in the same places | §51 | none | built |
-| a requirement in a member function of a local class does not judge who asks: yes to any private member | **unchecked** in any program | §51 | none | built |
+| a variable's initializer at namespace scope that asks about a class defined after it: `struct B; constexpr int k = a((B *)0); struct B { int i; };`, `a` asking `sizeof(T)` | **unchecked**: B counts as complete (1 for g++'s 2); a static data member's is refused | §51 | none | built |
 | a virtual call in a demanded constant; a member template of a member template's partial specialization, defined outside; template arguments of a class that holds a union or a pointer to a function; a template argument that reads a scalar through a reference, `il<cr>` of `const int &cr = ci;` | refused by name | §51 | none | built |
 | `[=] { (void)k; }` of a constant k captures it: the closure's size is 4; g++ and the standard say 1, clang++ 4 | other | §51 | none | built |
 | the checker's: `int o(int); static int o(int);`, declared extern and later static | **unchecked**: taken | §51 | none | built |
 | the checker's: `void (*p)(int, char) = &f<int>;` of a function template with a parameter pack that the target extends | refused; g++ takes it, and the code generator does | §51 | none | built |
-| `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
 | bit-fields in an `ms_struct` class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | a class template's static member template: its partial or explicit specialization outside the class (`template <> template <> int X<int>::d<int> = 3;`), its definition when it is a member class's (`int X<T>::Y::d = 1;`) | refused by name | §51 | none | cpp-loud-1224 |
 | a template's static member that a default argument alone names, `int d(int x = S<int>::v)` | initialized where the first call stands, g++ before the function; the order is not specified | §51 | none | cpp-loud-1224 |
 | `decltype(auto) r((x));`, a declaration as a `switch`'s condition | refused by name | §51 | none | cpp-loud-1224 |
+| `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
+| `requires { H(); }` of a class H with a member whose destructor is private | **unchecked**: true, g++'s false; access takes no implicit member away | §51 | none | asked (to tell) |
+| a private destructor of a by-value argument, of `new T(T::mk())`, inside `noexcept(e)` or left of a comma in `decltype(e)`, asked by a requirement | **unchecked**: true, g++'s false | §51 | none | asked (to tell) |
+| requirements on two pointers: `t ? 1 : 0` of a class of several conversions to pointers; `t == nullptr` of a const and a non-const one | **unchecked**: true for the first, false for the second, g++'s the reverse | §51 | none | asked (to tell) |
+| list-initialization of a class that is no aggregate from a prvalue of itself, `R r{mk()}` | **other**: an extra move, elided by g++ and clang++ | §51 | none | asked (to tell) |
+| a static member function's pointer by a target type through an object expression, `int (*f)(int) = mk().s;` of an overloaded `s` | **unchecked**: `mk()` is not evaluated; of one `s` it is | §51 | none | asked (to tell) |
+| a defaulted `<=>` over an array member, or over a member with `<` and `==` alone | refused: "<=> of these operands" | §51 | none | asked (to tell) |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
@@ -157,7 +161,6 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 |---|---|---|---|---|
 | `StackOverflowError` | other: Go's program ends, no catch runs | §24.29 | none (not compared) | batch 12-22 |
 | a serializable lambda that captures | refused `serializable-lambda` | §24 | bin/core-kernel java-diff | batch 12-22 |
-| a reference to a method of variable arity; `try` with resources in a shape with no catch around it | refused `method-ref`, `normal-finally` | none | none | built |
 | a method declared again without a body over an older default; two unrelated defaults of one name | **unchecked**: the default runs; the JVM throws | none | none | asked |
 | `1L >>> 3L` as a constant | other: folded, as the specification says and javac does not | §24.29 | bin/core-kernel java-diff | built (CR9b-68) |
 
@@ -232,7 +235,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | flat | a flat module that a gc module links with | refused `gc-link`: the rows after the link | §22.19 | test/core/kernel/wasm-flat-gc-link.wast | user 12-23 (outside) |
 | flat | an exception | other: its memory is never freed | §22.15 | none | built (CR11-W40) |
 | flat | more than 1,024 parameters or results | refused by name | §22.13 | none | built |
-| all | one thread: `memory.atomic.wait` | `2`, timed out, at once; stops: "endless wait with no other thread" when it has no limit | §22.17 | bin/wai own | built |
+| all | one thread: `memory.atomic.wait` | `2`, timed out, once its time has passed, never woken; stops: "endless wait with no other thread" when it has no limit | §22.17 | bin/wai own | built |
 | all | a first memory past 1 GiB, a table past 10,000,000 | stops as the module is instantiated | §22.15 | none | built (CR11-W41) |
 | all | relaxed SIMD; the bits of a NaN | one fixed choice, which the standard allows | §22.15, §22.17 | the spec's scripts | built (CR11-W39) |
 | compiled | the legacy `try`, `rethrow`, `delegate` | refused by name, the unit runs on the evaluator | §32.51 | test/core/kernel/managed-wasm-refused.wast | built (CR11-W51) |
@@ -252,6 +255,11 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
 | direct | `callbr`, x86_fp80 vectors and subnormals, some vector constants and integers over 64 bits | refused by class; take the composed road | §13.9, §59 | none | built |
+| LLVM, both | the checks of LLVM's Verifier that ours does not make: debug info, the summary index, metadata and attributes no road reads | **unchecked**: taken, as no road lowers them; the reachable ones cured (llvm-verify-main-1224) | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | `!llvm.loop`'s `llvm.loop.estimated_trip_count` of the wrong form (Verifier.cpp:1000-1004) | **unchecked**: taken, no road reads the loop's metadata | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | an `!alias.scope` or `!noalias` list of the wrong form (visitAliasScopeMetadata, visitAliasScopeListMetadata) | **unchecked**: taken, no road reads the scopes | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | an `!alloc_token` of the wrong form (visitAllocTokenMetadata) | **unchecked**: taken, no road reads it | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
+| LLVM, both | a value, label or attribute group number of 2^32 or more; a plain `0x` literal past 64 bits, `0xK` past 20 digits, `0xL` or `0xM` past 32 | refused in the lexer's words, where opt sometimes takes them with a value of its own (a number wrapped, digits dropped): the eight probes verify-value-number-wrap, -label, -branch, -global, verify-attrgrp-number, verify-fp-hex-past-64, verify-fp80-hex-past-20 and verify-fp128-hex-past-32, each with its `; opt: valid` line (bin/repr-llvm probes-oracle) | llvm/SPEC §6.4 | test/llvm/probes/verify/ | built (main's ruling 12-24: ours stays a refusal) |
 
 ## 14. Machine code (amd64, arm64, riscv64)
 
@@ -316,7 +324,10 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
   "#embed in an initializer (CS75)", `__builtin_clear_padding` "of a type with over N bytes of padding", "offsetof of a variably modified type";
 - c2r: "the kernel profile has no heap" (only in K3-BRIEF.md), "a va_list stored in gcc's order", "a pointer to a variadic function";
 - executables: "read-only data beyond 64 MiB";
-- Java: "a variable arity method reference", "a closing with no catch around its body";
+- Java: "a variable arity method reference" and "a closing with no catch around its body": checks of the lowering's own shape, which no
+  source program reaches (java-refs-1224). The analyzer makes a lambda of every reference of variable arity, and its `try` with
+  resources always has a catch of Throwable around the body. Held by FxVarRef, FxWithRes and the control `variable-arity` of
+  `bin/j2g-check order-interp`;
 - MLIR: "a memref of memrefs", "an encoding of more than 16 levels" and about 40 more, each under a class the SPEC has;
 - OCaml's typer and Haskell's missing interfaces: the two rows marked asked in §9 stand in no SPEC.
 

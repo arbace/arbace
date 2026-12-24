@@ -12,6 +12,7 @@
   ci, no host unwinding. A personality other than C++'s is refused (:personality)."
   (:require [arbace.string :as str]
             [arbace.repr.llvm :as llvm]
+            [arbace.repr.llvm.verify :as verify]
             [arbace.repr.c :as rc]
             [arbace.cpp.lower :as lower]))
 
@@ -110,17 +111,39 @@
         {:refused c :message (.getMessage e)}
         {:refused :crash :message (str e)}))))
 
+(def ^:dynamic *verify*
+  "llvm-verify-1224: whether a road reads its IR through LLVM's checks before lowering it (arbace.repr.llvm.verify/checked-forms):
+  on, the text being a toolchain's and not Arbace's own (the checks cost about half a lowering's time: 46.9% on a 3.2 MB C++
+  module, 2026-12-24, so they are on for text Arbace did not make, built as recommended, not ruled by the user); a caller that
+  lowers text Arbace printed itself binds it false, and ARBACE_LLVM_VERIFY=0 turns it off for a run."
+  (not= "0" (System/getenv "ARBACE_LLVM_VERIFY")))
+
+(defn read-module
+  "The forms of the IR text at `ll`, normalized for the lowering: read through LLVM's checks when *verify* is on, so that a
+  module LLVM refuses is refused by name in LLVM's words (ex-data :llvm/refused :verify, its :llvm/rule)."
+  [^String ll]
+  (normalize (if *verify* (verify/checked-forms ll) (llvm/read-ll ll))))
+
+(defn refusal
+  "A road's refusal of a module its reading threw on: {:refused CLASS :message M}, CLASS :verify (LLVM refuses the module:
+  M its first message in LLVM's words, :rule its check) or :read (the reader's)."
+  [^Throwable e]
+  (let [d (ex-data e) c (:llvm/refused d)]
+    (if (#{:verify :verify-crash} c)
+      {:refused c :message (.getMessage e) :rule (:llvm/rule d)}
+      {:refused :read :message (str/replace (str (.getMessage e)) #"\s+" " ")})))
+
 (defn lower-modules
   "A program's modules, [[LL C-NAME] ...] in link order, each as a C text: {:cs [TEXT ...] :eh BOOL} or {:refused CLASS :message M}. LAYER the
   layer's C text, the first module's alone. When one of them unwinds, all are lowered for the link with C++'s runtime (:eh), without the layer."
   [mods ^String layer]
   (let [flat (fn [m] (str/replace (str m) #"\s+" " "))
-        fs (mapv (fn [[ll]] (try (normalize (llvm/read-ll ll)) (catch Throwable e e))) mods)
+        fs (mapv (fn [[ll]] (try (read-module ll) (catch Throwable e e))) mods)
         bad (first (filter #(instance? Throwable %) fs))
         eh (boolean (when-not bad (some unwinds? fs)))
         other (when eh (seq (remove cxx-personalities (mapcat personalities fs))))]
     (cond
-      bad {:refused :read :message (flat (.getMessage ^Throwable bad))}
+      bad (refusal bad)
       other {:refused :personality :message (str "the module unwinds with the personality " (str/join ", " (distinct other)) ": llvmi links C++'s runtime alone")}
       :else
       (let [rs (mapv (fn [f [_ n]] (lower-c f n (not eh))) fs mods)]
