@@ -44,6 +44,7 @@
     ^{:tag uint64} Base
     ^{:tag (slice byte)} B
     ^{:tag uint64} live
+    ^{:tag bool :doc "ro is a file's mapping the host made read-only, until writable asks for more.\n"} ro
     ^{:tag bool :doc "file: a file's mapping (MapFile, queue 550), its bytes the file's: Zero leaves them\n"} file))
 
 
@@ -426,6 +427,55 @@
     (inc! (.-Gen m))
     s))
 
+
+(go/method Place32 "Place32 is the address of a MAP_32BIT mapping of size bytes: hint when free and low, else the first room from 0x40000000 below 0x80000000,
+as x86-64's; 0 when there is none.\n" ^uint64 [^{:tag (* Mem)} m ^uint64 hint ^uint64 size]
+  (let [^uint64 a 0x40000000
+        ^uint64 top 0x80000000]
+    (when (> size (- top a))
+      (return 0))
+    (when (and (!= hint 0) (== (% hint PageSize) 0) (<= hint (- top size)) (not (.overlaps m hint size)))
+      (return hint))
+    (range [_ s (.-slabs m)] ; by address
+      (when (>= (.-Base s) (+ a size))
+        (break))
+      (when (> (.End s) a)
+        (set! a (pageUp (.End s)))))
+    (when (> (+ a size) top)
+      (return 0))
+    a))
+
+(go/method PlaceLarge "PlaceLarge is the address of a mapping of size bytes, 1 GiB or more: hint when free, else the highest room below MapBase, a page
+kept free above it, down to 8 GiB (the heap's end lies below that): above MapBase is 1 TiB alone; 0 when there is none.\n" ^uint64 [^{:tag (* Mem)} m ^uint64 hint ^uint64 size]
+  (when (and (!= hint 0) (== (% hint PageSize) 0) (<= hint (- userTop PageSize size)) (not (.overlaps m hint size)))
+    (return hint))
+  (let [^uint64 end MapBase
+        ^uint64 low (<< 8 30)]
+    (for [i (- (len (.-slabs m)) 1)] (>= i 0) (dec! i)
+      (let [s (aget (.-slabs m) i)]
+        (when (< (.-Base s) end)
+          (when (and (<= (.End s) end) (>= (- end (.End s)) (+ size PageSize)))
+            (break))
+          (set! end (.-Base s)))))
+    (when (< end (+ low size PageSize))
+      (return 0))
+    (- end size PageSize)))
+
+(go/method mapLarge "mapLarge maps size zero bytes at base, the host's own memory from 1 GiB on, which it may refuse (nil), where Go's would end the run.\n" ^{:tag (* Slab)} [^{:tag (* Mem)} m ^uint64 base ^uint64 size]
+  (when (>= size (<< 1 30))
+    (return (.Reserve m base size false "mmap")))
+  (.Map m base size false "mmap"))
+
+(go/method writable "writable asks the host to let the files' mappings in [base, base+size) be written, those it made read-only: a private one yes, a shared one of a
+descriptor not open for writing EACCES (crt-silent-2-1224: mprotect was 0, and the store ended the run by Go's own fault).
+" ^error [^{:tag (* Mem)} m ^uint64 base ^uint64 size]
+  (range [_ s (.-slabs m)]
+    (let [h (.-host s)]
+      (when (and (!= h nil) (.-ro h) (< (.-Base s) (+ base size)) (> (.End s) base))
+        (when [err (hostWritable (.-B h))] (!= err nil)
+          (return err))
+        (set! (.-ro h) false))))
+  nil)
 
 (go/method Place "Place is the address Mmap would map size bytes at (hint when free and page-aligned, else the next free one after the last\nmapping), not mapped yet (mmapFile, queue 550).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 hint ^uint64 size]
   (set! size (pageUp size))

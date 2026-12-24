@@ -351,14 +351,13 @@ its host descriptor's number to another file.
 " ^bool [^uint64 a ^uint64 n]
   (and (<= n (<< 1 47)) (>= (+ a n) a)))
 
-(go/method given "given is e, the errno of a bad range or length, for a read of the description, or its write: EBADF when it is not open for that, which
-Linux looks at first (ab60's reading of crt-silent-1224).\n" ^int64 [^{:tag (* sysFile)} of ^bool read ^int64 e]
+(go/method opened "opened is whether the description is open for a read, or for its write: looked at before the count, the length or the buffer, a count of 0
+too (Linux's FMODE_READ and FMODE_WRITE; crt-silent-2-1224: a read of 0 bytes from a write end was 0).\n" ^bool [^{:tag (* sysFile)} of ^bool read]
   (let [no syscall/O_RDONLY]
     (when read
       (set! no syscall/O_WRONLY))
-    (when (== (bit-and (.-flags of) syscall/O_ACCMODE) no)
-      (return (- eBADF)))
-    e))
+    (!= (bit-and (.-flags of) syscall/O_ACCMODE) no)))
+
 
 ^{:go/end 215} (go/func clampCount ^uint64 [^uint64 n]
   (when (> n 0x7ffff000)
@@ -464,20 +463,20 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
     (switch n
       (case [0] ; read
         (let [of (.getIO s (fdArg a1))]
-          (when (== of nil)
+          (when (or (== of nil) (not (.opened of true)))
             (return (- eBADF)))
 
           (when (not (userRange a2 a3))
-            (return (.given of true (- eFAULT))))
+            (return (- eFAULT)))
 
           (return (.readInto s of a2 (clampCount a3)))))
       (case [1] ; write
         (let [of (.getIO s (fdArg a1))]
-          (when (== of nil)
+          (when (or (== of nil) (not (.opened of false)))
             (return (- eBADF)))
 
           (when (not (userRange a2 a3))
-            (return (.given of false (- eFAULT))))
+            (return (- eFAULT)))
 
           (let [n (clampCount a3)
                 (values b ok) (.outOf s a2 n)]
@@ -500,6 +499,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.fstat s (fdArg a1) a2)))
       (case [262] ; newfstatat
         (let [p (.CString m a2)]
+          ;; AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT, AT_EMPTY_PATH and statx's AT_STATX_SYNC_TYPE, which change nothing here but the first and
+          ;; the third; any other EINVAL
+          (when (!= (bit-and-not (conv uint32 a4) 0x7900) 0)
+            (return (- eINVAL)))
           (when (and (== p "") (!= (bit-and a4 0x1000) 0))
             (when (== (fdArg a1) sysAtFDCWD)
               (return (.statPath s sysAtFDCWD (.-cwd s) a3 true)))
@@ -565,6 +568,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (!= (bit-and a3 (bit-not (conv uint64 0xf))) 0)
             (return (- eINVAL)))
 
+          (when (!= (bit-and a3 2) 0)
+            (when [err (.writable m a1 n)] (!= err nil)
+              (return (eno err))))
           (let [done (.Protect m a1 n (bit-and a3 7))]
             (.Join m a1 (+ a1 done))
             (when (< done n)
@@ -572,7 +578,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
         (return 0))
       (case [11] ; munmap
-        (when (or (!= (% a1 PageSize) 0) (== a2 0))
+        (when (or (!= (% a1 PageSize) 0) (== a2 0) (> a1 (- userTop PageSize)) (> a2 (- userTop PageSize a1))) ; past the address space nothing is unmapped
           (return (- eINVAL)))
 
         (.Unmap m a1 (pageUp a2))
@@ -619,6 +625,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               (return 0))))
         (return (- eNOTTY)))
       (case [17] ; pread64
+        (when (< (conv int64 a4) 0) ; a place below 0, before the descriptor
+          (return (- eINVAL)))
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
@@ -629,8 +637,13 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
             (return (- eISDIR)))
 
+          (when (not (.opened of true))
+            (when (.mayBlock of) ; no place in a pipe, whichever its end
+              (return (- eSPIPE)))
+            (return (- eBADF)))
+
           (when (not (userRange a2 a3))
-            (return (.given of true (- eFAULT))))
+            (return (- eFAULT)))
 
           (let [^int64 off (conv int64 a4)]
             (return (.fillTo s a2 (clampCount a3)
@@ -642,6 +655,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                           (return (conv int64 k))))
                       true)))))
       (case [18] ; pwrite64
+        (when (< (conv int64 a4) 0) ; a place below 0, before the descriptor
+          (return (- eINVAL)))
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
@@ -649,8 +664,13 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== (.-f of) nil)
             (return (- eSPIPE)))
 
+          (when (not (.opened of false))
+            (when (.mayBlock of) ; no place in a pipe, whichever its end
+              (return (- eSPIPE)))
+            (return (- eBADF)))
+
           (when (not (userRange a2 a3))
-            (return (.given of false (- eFAULT))))
+            (return (- eFAULT)))
 
           (let [(values b ok) (.outOf s a2 (clampCount a3))]
             (when (not ok)
@@ -668,12 +688,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return e))
 
           (return (errOrZero (sysAccess p (conv uint32 a2))))))
-      (case [269 439] ; faccessat, faccessat2
-        (let [(values p e) (.pathArg s (fdArg a1) a2)]
-          (when (!= e 0)
-            (return e))
-
-          (return (errOrZero (sysAccess p (conv uint32 a3))))))
+      (case [269] ; faccessat, which has no flags
+        (return (.access s (fdArg a1) a2 (conv uint32 a3) 0)))
+      (case [439] ; faccessat2
+        (return (.access s (fdArg a1) a2 (conv uint32 a3) (conv int (conv int32 a4)))))
       (case [22]
         (return (.pipe s a1 0)))
       (case [293]
@@ -691,7 +709,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return (- eBADF)))
 
           (return (.alloc s of 0 false))))
-      (case [33 292] ; dup2, dup3
+      (case [33 292] ; dup2, dup3 (its flags, and one number twice, EINVAL before either descriptor is looked at)
+        (when (and (== n 292) (or (!= (bit-and-not (conv uint32 a3) oCloexec) 0) (== (fdArg a1) (fdArg a2))))
+          (return (- eINVAL)))
+
         (let [of (.get s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
@@ -701,9 +722,6 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               (return (- eBADF)))
 
             (when (== nfd (fdArg a1))
-              (when (== n 292)
-                (return (- eINVAL)))
-
               (return (conv int64 nfd)))
 
             (when (not (.fdRoom s nfd))
@@ -836,10 +854,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== of nil)
             (return (- eBADF)))
 
-          (when (!= (.-f of) nil)
-            (when [err (.Sync (.-f of))] (and (!= err nil) (!= (errnoOf err) eINVAL))
+          ;; the host's answer, a pipe's or a terminal's EINVAL too; a stream in memory is such a one
+          (let [f (.hostFile s of)]
+            (when (== f nil)
+              (return (- eINVAL)))
+            (when [err (.Sync f)] (!= err nil)
               (return (eno err))))
-
 
           (return 0)))
       (case [77] ; ftruncate
@@ -1010,10 +1030,21 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (set! (.-umask s) (bit-and (conv uint32 a1) 0777))
           (hostSetUmask (.-umask s))
           (return (conv int64 old))))
+      (case [162] ; sync: the host's (musl's sync drops an ENOSYS; crt-silent-2-1224)
+        (hostSync)
+        (return 0))
+      (case [99] ; sysinfo: the host's (musl's sysconf(_SC_PHYS_PAGES) and getloadavg give what stood on the stack at an ENOSYS)
+        (let [(values b err) (hostSysinfo)]
+          (when (!= err nil)
+            (return (eno err)))
+
+          (.Put m a1 b)
+          (return 0)))
       (case [96] ; gettimeofday
         (let [now (time/Now)]
-          (.Store64 m a1 (conv uint64 (.Unix now)))
-          (.Store64 m (+ a1 8) (conv uint64 (/ (.Nanosecond now) 1000)))
+          (when (!= a1 0)
+            (.Store64 m a1 (conv uint64 (.Unix now)))
+            (.Store64 m (+ a1 8) (conv uint64 (/ (.Nanosecond now) 1000))))
           (when (!= a2 0)
             (.Fill m a2 0 8))
 
@@ -1086,7 +1117,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [98] ; getrusage
         (return (.getrusage s (conv int32 a1) a2)))
       (case [228] ; clock_gettime
-        (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
+        (let [id (.clockOf s (fdArg a1))
+              (values sec nsec ok) (.clockNow s id)]
           (when (not ok)
             (return (- eINVAL)))
 
@@ -1094,20 +1126,22 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (.Store64 m (+ a2 8) (conv uint64 nsec))
           (return 0)))
       (case [229] ; clock_getres
-        (when [(values _ _ ok) (.clockNow s (fdArg a1))] (not ok)
-          (return (- eINVAL)))
+        (let [id (.clockOf s (fdArg a1))]
+          (when [(values _ _ ok) (.clockNow s id)] (not ok)
+            (return (- eINVAL)))
 
-        (when (!= a2 0)
-          (.Store64 m a2 0)
-          (.Store64 m (+ a2 8) 1))
+          (when (!= a2 0)
+            (.Store64 m a2 0)
+            (.Store64 m (+ a2 8) (conv uint64 (hostRes id))))
 
-        (return 0))
+          (return 0)))
       (case [230] ; clock_nanosleep
-        (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
+        (let [id (.clockOf s (fdArg a1))
+              (values sec nsec ok) (.clockNow s id)]
           (when (not ok)
             (return (- eINVAL)))
 
-          (switch (fdArg a1)
+          (switch id
             (case [clockProcessCPU ; a sleep until the process has computed so long: not built
                    clockThreadCPU 4 5 6] ; Linux's own answer: a clock with no sleep (the thread's, MONOTONIC_RAW, the coarse two)
               (return (- eOPNOTSUPP))))
@@ -1129,7 +1163,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                   (return (- eINTR)))))
 
             (return 0))))
-      (case [318] ; getrandom
+      (case [318] ; getrandom: GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE, the last two not together
+        (when (or (!= (bit-and-not (conv uint32 a3) 7) 0) (== (bit-and a3 6) 6))
+          (return (- eINVAL)))
+
         (return (.fillTo s a1 (clampCount a2)
                   (fn ^int64 [^{:tag (slice byte)} b]
                     (when [(values _ err) (rand/Read b)] (!= err nil)
@@ -1164,6 +1201,18 @@ wall clocks), false for a clock crt does not know.
   (let [(values sec nsec ok) (.clockNow s id)]
     (return (+ (* sec 1000000000) nsec) ok)))
 
+
+(go/method clockOf "clockOf is the clock id names: the processor time's of the program's own process or thread by its number (clock_getcpuclockid,
+pthread_getcpuclockid: ~pid << 3 | CPUCLOCK_SCHED 2, a thread's | 4) as CLOCK_PROCESS_CPUTIME_ID or CLOCK_THREAD_CPUTIME_ID, else id itself.
+" ^int [^{:tag (* Sys)} s ^int id]
+  (when (>= id 0)
+    (return id))
+  (let [pid (bit-not (>> id 3))]
+    (when (and (== (bit-and id 7) 2) (or (== pid 0) (== pid (.Pid s))))
+      (return clockProcessCPU))
+    (when (and (== (bit-and id 7) 6) (or (== pid 0) (== pid (conv int (.Tid s)))))
+      (return clockThreadCPU)))
+  id)
 
 ^{:go/end 652} (go/method clockNow "clockNow is clock id's time: REALTIME the wall clock's, the processor time clocks the host process's
 (hostClock: as getrusage, the program is the process, a thread's own time not kept apart; crt-silent-1223: they gave the time
@@ -1685,7 +1734,7 @@ row bounds a read's peak memory by its ru_maxrss.
 
 ^{:go/end 703} (go/method vector "vector is readv (read) or writev over the struct iovec array at iov.\n" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt]
   (let [of (.getIO s fd)]
-    (when (== of nil)
+    (when (or (== of nil) (not (.opened of read)))
       (return (- eBADF)))
 
     (when (> cnt 1024)
@@ -1695,13 +1744,13 @@ row bounds a read's peak memory by its ru_maxrss.
     ;; (one iovec's length cut to MAX_RW_COUNT first: import_ubuf)
     (for [i (conv uint64 0)] (< i cnt) (inc! i)
       (when (< (conv int64 (.Load64 (.-M s) (+ iov (* 16 i) 8))) 0)
-        (return (.given of read (- eINVAL)))))
+        (return (- eINVAL))))
     (for [i (conv uint64 0)] (< i cnt) (inc! i)
       (let [n (.Load64 (.-M s) (+ iov (* 16 i) 8))]
         (when (== cnt 1)
           (set! n (clampCount n)))
         (when (not (userRange (.Load64 (.-M s) (+ iov (* 16 i))) n))
-          (return (.given of read (- eFAULT))))))
+          (return (- eFAULT)))))
 
     (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
       (return (.readOnce s of iov cnt)))
@@ -1883,7 +1932,9 @@ after the wait with several threads, as readInto), put across them in order (Mem
 ^{:go/end 748} (go/method open "open is openat with x86-64's flags as Linux 7.3 takes them (queue 309): O_PATH keeps O_DIRECTORY, O_NOFOLLOW and\nO_CLOEXEC alone and opens no host file; O_CREAT with O_DIRECTORY EINVAL; O_NOFOLLOW on a symlink ELOOP (O_DIRECTORY's ENOTDIR\nfirst, O_CREAT|O_EXCL's EEXIST, with O_PATH the link itself); O_DIRECTORY on what is not a directory ENOTDIR before the open; the\ndescription's flags without O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC and O_CLOEXEC, with O_LARGEFILE (F_GETFL's).\n" ^int64 [^{:tag (* Sys)} s ^int dirfd ^string p ^int flags ^uint32 mode]
   (if (!= (bit-and flags oPath) 0)
     (set! flags bit-and (bit-or oPath oDirectory oNofollow oCloexec))
-    (when (and (!= (bit-and flags oCreat) 0) (!= (bit-and flags oDirectory) 0))
+    ;; O_TMPFILE's own bit without O_DIRECTORY's or without a write's mode too (build_open_flags); with them EISDIR, by name
+    (when (or (and (!= (bit-and flags oCreat) 0) (!= (bit-and flags oDirectory) 0))
+              (and (!= (bit-and flags 0x400000) 0) (or (== (bit-and flags oDirectory) 0) (== (bit-and flags 3) 0))))
       (return (- eINVAL))))
 
   (let [(values path e) (.resolve s dirfd p)
@@ -2060,6 +2111,9 @@ seekdir's); at 0 the directory is read again (rewinddir: a file made or removed 
     (when (== of nil)
       (return (- eBADF)))
 
+    (when (or (< whence 0) (> whence 4)) ; SEEK_HOLE the last
+      (return (- eINVAL)))
+
     (when (== (.-f of) nil)
       (return (- eSPIPE)))
 
@@ -2074,16 +2128,25 @@ seekdir's); at 0 the directory is read again (rewinddir: a file made or removed 
 
 
 ^{:go/end 780} (go/method pipe "pipe is pipe(2) and pipe2(2): the two descriptors stored at ptr; a buffer whose 8 bytes are not all writable answers\nEFAULT before anything is made, as Linux's do_pipe2 frees both descriptors and the pipe when its copy faults (row\npipe2-efault-fds).\n" ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^int flags]
+  (when (!= (bit-and-not flags (bit-or oCloexec oNonblock oDirect oExcl)) 0) ; O_EXCL's bit is O_NOTIFICATION_PIPE's
+    (return (- eINVAL)))
+  (when (!= (bit-and flags oExcl) 0) ; ENOPKG, a kernel's without watch queues
+    (return (- 65)))
   (when (< (.Writable (.-M s) ptr 8) 8)
     (return (- eFAULT)))
 
   (let [(values r w err) (os/Pipe)]
     (when (!= err nil)
       (return (eno err)))
+    (when (!= (bit-and flags oDirect) 0) ; the packets are the write end's
+      (when [err (hostSetfl w oDirect)] (!= err nil)
+        (.Close r)
+        (.Close w)
+        (return (eno err))))
 
     ^{:go/breaks [4]} (let [cx (!= (bit-and flags oCloexec) 0)
-        ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags (bit-or syscall/O_RDONLY (bit-and flags oNonblock)))) 0 cx)
-        ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags (bit-or syscall/O_WRONLY (bit-and flags oNonblock)))) 0 cx)
+        ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags (bit-or syscall/O_RDONLY (bit-and flags (bit-or oNonblock oDirect))))) 0 cx)
+        ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags (bit-or syscall/O_WRONLY (bit-and flags (bit-or oNonblock oDirect))))) 0 cx)
         ^{:line 776} b (make (slice byte) 8)]
       (when (< wfd 0) ; RLIMIT_NOFILE leaves no room for both
         (when (>= rfd 0)
@@ -2450,24 +2513,45 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
       (* 128 p))))
 
 
+(go/const "legacyMap is Linux's LEGACY_MAP_MASK (mman.h): the mapping flags MAP_SHARED_VALIDATE accepts, all the old ones.\n"
+  [^{:tag uint32 :val 4228381175} legacyMap (bit-or 0x7 0x10 0x20 0x40 0x80 0x100 0x800 0x1000 0x2000 0x4000 0x8000 0x10000 0x20000 0x40000 0x4000000 0xfc000000)])
+
 ^{:go/end 876} (go/method mmap ^int64 [^{:tag (* Sys)} s ^uint64 addr ^uint64 length ^uint64 prot ^uint64 flags ^int fd ^uint64 off]
-  (when (== length 0)
+  (when (!= (% off PageSize) 0)
     (return (- eINVAL)))
 
   (when (== (bit-and flags 0x20) 0) ; not MAP_ANONYMOUS: a file's mapping (queue 550)
     (return (.mmapFile s addr length prot flags fd off)))
 
+  (when [e (.mapRoom s addr length flags)] (!= e 0)
+    (return e))
+
+  (when (and (!= (bit-and flags 0xf) 1) (!= (bit-and flags 0xf) 2)) ; MAP_SHARED or MAP_PRIVATE (MAP_DROPPABLE is not built)
+    (return (- eINVAL)))
+
   (let [size (pageUp length)]
-    (when (!= (bit-and flags 0x10) 0) ; MAP_FIXED
-      (when (!= (% addr PageSize) 0)
-        (return (- eINVAL)))
+    (when (and (>= size (<< 1 30)) (not (hostRoom size (bit-and prot 7) flags))) ; what the host would refuse it (crt-silent-2-1224: Go's end)
+      (return (- eNOMEM)))
+
+    (when (!= (bit-and flags 0x100010) 0) ; MAP_FIXED, MAP_FIXED_NOREPLACE
 
       (.Unmap (.-M s) addr size)
-      (set! (.-shared (.Map (.-M s) addr size false "mmap")) (== (bit-and flags 1) 1))
+      (let [b (.mapLarge (.-M s) addr size)]
+        (when (== b nil)
+          (return (- eNOMEM)))
+        (set! (.-shared b) (== (bit-and flags 1) 1)))
       (.protect s addr size prot)
       (return (conv int64 addr)))
 
-    (let [a (.Mmap (.-M s) addr size)]
+    (let [^uint64 a 0]
+      (if (or (!= (bit-and flags 0x40) 0) (>= size (<< 1 30))) ; MAP_32BIT, or a mapping of the host's own
+        (do
+          (if (!= (bit-and flags 0x40) 0)
+            (set! a (.Place32 (.-M s) addr size))
+            (set! a (.PlaceLarge (.-M s) addr size)))
+          (when (or (== a 0) (== (.mapLarge (.-M s) a size) nil))
+            (return (- eNOMEM))))
+        (set! a (.Mmap (.-M s) addr size)))
       (set! (.-shared (.find (.-M s) a 1)) (== (bit-and flags 1) 1)) ; MAP_SHARED, MAP_SHARED_VALIDATE (madvise)
       (.protect s a size prot)
       (.Join (.-M s) a (+ a size))
@@ -2477,6 +2561,22 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
   (when (!= (bit-and prot 7) 3)
     (.Protect (.-M s) a size prot)))
 
+
+(go/method mapRoom "mapRoom is do_mmap's answer to a length and a fixed place before the kind is looked at: EINVAL for 0, ENOMEM past the address space,
+EINVAL inside a page, EEXIST for MAP_FIXED_NOREPLACE where something is mapped; 0 else.
+" ^int64 [^{:tag (* Sys)} s ^uint64 addr ^uint64 length ^uint64 flags]
+  (when (== length 0)
+    (return (- eINVAL)))
+  (when (> length (- userTop PageSize)) ; TASK_SIZE
+    (return (- eNOMEM)))
+  (when (!= (bit-and flags 0x100010) 0)
+    (when (> addr (- userTop PageSize (pageUp length)))
+      (return (- eNOMEM)))
+    (when (!= (% addr PageSize) 0)
+      (return (- eINVAL)))
+    (when (and (!= (bit-and flags 0x100000) 0) (.overlaps (.-M s) addr (pageUp length)))
+      (return (- eEXIST))))
+  0)
 
 (go/method mmapFile "mmapFile is mmap of the file open as fd (queue 550: SQLite's WAL index, its -shm file mapped MAP_SHARED), as Linux
 maps it: an offset not page-aligned EINVAL, a closed descriptor EBADF, no mapping type EINVAL, then the host's mapping of the file
@@ -2493,24 +2593,33 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
 
     (let [kind (bit-and flags 3)
           write (!= (bit-and prot 2) 0)
-          fixed (!= (bit-and flags 0x10) 0)
+          fixed (!= (bit-and flags 0x100010) 0)
           size (pageUp length)]
-      (when (== kind 0)
+      (when [e (.mapRoom s addr length flags)] (!= e 0)
+        (return e))
+
+      (when (or (== (bit-and flags 0xf) 0) (> (bit-and flags 0xf) 3))
         (return (- eINVAL)))
+
+      (when (and (== kind 3) (!= (bit-and-not (conv uint32 flags) legacyMap) 0)) ; MAP_SHARED_VALIDATE: a flag not known, by name
+        (return (- eOPNOTSUPP)))
 
       (when (or (== (.-f of) nil) (.-dir of))
         (return (- eNODEV)))
-
-      (when (and fixed (!= (% addr PageSize) 0))
-        (return (- eINVAL)))
 
       (let [(values b err) (hostMapFile (.-f of) (conv int64 off) size write (!= kind 2))]
         (when (== err nil)
           (let [a addr]
             (if fixed
               (.Unmap (.-M s) a size)
-              (set! a (.Place (.-M s) addr size)))
-            (.MapFile (.-M s) a b (not write) "mmap")
+              (if (!= (bit-and flags 0x40) 0)
+                (do
+                  (set! a (.Place32 (.-M s) addr size))
+                  (when (== a 0)
+                    (hostFree b)
+                    (return (- eNOMEM))))
+                (set! a (.Place (.-M s) addr size))))
+            (set! (.-ro (.-host (.MapFile (.-M s) a b (not write) "mmap"))) (not write))
             (when (== (bit-and prot 7) 0) ; PROT_NONE: no access
               (.Protect (.-M s) a size prot))
             (return (conv int64 a))))
@@ -2519,7 +2628,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
           (return (eno err))))
 
       ;; no host mapping: a copy of the file's bytes
-      (let [a (.mmap s addr length 3 (bit-or (bit-and flags 0x10) 0x22) -1 0)]
+      (let [a (.mmap s addr length 3 (bit-or (bit-and flags 0x100050) 0x22) -1 0)]
         (when (< a 0)
           (return a))
 
@@ -2744,6 +2853,24 @@ limits; a child does not get the program's (crt-silent-1223: every call answered
       (errOrZero (syscall/Link o n)))))
 
 
+(go/method access "access is faccessat2 of the name at a: a mode or a flag Linux has not EINVAL; AT_SYMLINK_NOFOLLOW asks of a symbolic link itself, which
+refuses nothing; AT_EMPTY_PATH of dirfd's own file; AT_EACCESS changes nothing, crt's real and effective ids being one (crt-silent-2-1224:
+the flags were not read).
+" ^int64 [^{:tag (* Sys)} s ^int dirfd ^uint64 a ^uint32 mode ^int flags]
+  (when (or (!= (bit-and-not mode 7) 0) (!= (bit-and-not flags (bit-or 0x200 atSymlinkNofollow atEmptyPath)) 0))
+    (return (- eINVAL)))
+  (let [(values p link e) (.atPath s dirfd a flags)]
+    (when (!= e 0)
+      (return e))
+    (when (and (not link) (!= (bit-and flags atSymlinkNofollow) 0))
+      (let [(values fi err) (os/Lstat p)]
+        (when (!= err nil)
+          (return (eno err)))
+        (set! link (!= (bit-and (.Mode fi) fs/ModeSymlink) 0))))
+    (when link
+      (return 0))
+    (errOrZero (sysAccess p mode))))
+
 (go/method atPath "atPath is the host path of an *at call's name at a relative to dirfd under its flags (queue 314): the empty name with\nAT_EMPTY_PATH dirfd's own file (AT_FDCWD's the cwd; any descriptor, an O_PATH one's too) and whether it is a symlink's own (an\nO_PATH|O_NOFOLLOW descriptor of a link, queue 309), else resolve's (the empty name ENOENT).\n" [^{:tag (* Sys)} s ^int dirfd ^uint64 a ^int flags] :results [string bool int64]
   (let [name (.CString (.-M s) a)]
     (when (or (!= name "") (== (bit-and flags atEmptyPath) 0))
@@ -2826,6 +2953,13 @@ limits; a child does not get the program's (crt-silent-1223: every call answered
           (let [of (.getIO s dirfd)]
             (when (== of nil)
               (return (- eBADF)))
+
+            (when (== (.-path of) "") ; a pipe's, a standard stream's: the host's by its descriptor
+              (when [f (.hostFile s of)] (!= f nil)
+                (range [_ ns (lit (slice int64) (aget t 1) (aget t 3))]
+                  (when (and have (!= ns utimeNow) (!= ns utimeOmit) (or (< ns 0) (> ns 999999999)))
+                    (return (- eINVAL))))
+                (return (errOrZero (hostFutimens f t have)))))
 
             (set! p (.-path of))))
         (do
@@ -2952,7 +3086,11 @@ action has SA_RESTART.
 
 (go/type altStack "altStack is a thread's alternate signal stack (sigaltstack): its base and size (0: none, SS_DISABLE's, a new thread's as
 Linux's clone with CLONE_VM gives it), and the handlers running on it.
-" (struct ^uint64 sp ^uint64 size ^int depth))
+" (struct ^uint64 sp ^uint64 size ^int depth
+  ^{:tag bool :doc "auto is SS_AUTODISARM's: a handler that enters the stack takes it from the thread until it returns.\n"} auto
+  ^{:tag (slice altUse) :doc "uses are the handlers on it, the last one last.\n"} uses))
+
+(go/type altUse "altUse is a handler's use of an alternate stack: under SS_AUTODISARM the stack it took, to be given back.\n" (struct ^uint64 sp ^uint64 size ^bool auto))
 
 (go/const "SA_ONSTACK (asm-generic/signal-defs.h): the handler runs on the thread's alternate signal stack.\n"
   [^{:val 134217728} saOnstack 0x08000000])
@@ -2964,7 +3102,7 @@ Linux's clone with CLONE_VM gives it), and the handlers running on it.
 
 (go/method sigaltstack "sigaltstack is sigaltstack(2) as Linux's do_sigaltstack answers it: the old stack_t (ss_sp, ss_flags SS_DISABLE or
 SS_ONSTACK, ss_size) written when the call succeeds; EPERM while a handler runs on the stack, EINVAL for a mode other than 0,
-SS_ONSTACK or SS_DISABLE (SS_AUTODISARM aside), ENOMEM below MINSIGSTKSZ (2048). Before crt-signals-1223 it answered 0 and kept
+SS_ONSTACK or SS_DISABLE, SS_AUTODISARM beside it (kept, and shown), ENOMEM below MINSIGSTKSZ (2048). Before crt-signals-1223 it answered 0 and kept
 nothing, ci's handlers all on the main thread's stack.
 " ^int64 [^{:tag (* Sys)} s ^uint64 ss ^uint64 old]
   (let [a (.altOf s)
@@ -2975,8 +3113,11 @@ nothing, ci's handlers all on the main thread's stack.
     (cond
       (> (.-depth a) 0) (set! ofl 1)
       (== (.-size a) 0) (set! ofl 2))
+    (when (.-auto a)
+      (set! ofl bit-or 0x80000000))
     (when (!= ss 0)
       (let [sp (.Load64 m ss)
+            auto (!= (bit-and (.Load32 m (+ ss 8)) 0x80000000) 0)
             fl (bit-and-not (.Load32 m (+ ss 8)) 0x80000000)
             size (.Load64 m (+ ss 16))]
         (when (> (.-depth a) 0)
@@ -2991,7 +3132,8 @@ nothing, ci's handlers all on the main thread's stack.
             (when (< size 2048)
               (return (- eNOMEM)))
             (set! (.-sp a) sp)
-            (set! (.-size a) size)))))
+            (set! (.-size a) size)))
+        (set! (.-auto a) auto)))
     (when (!= old 0)
       (.Store64 m old osp)
       (.Store64 m (+ old 8) (conv uint64 ofl))
@@ -3004,13 +3146,22 @@ SA_ONSTACK and the running thread has a stack it is not on already, counted as i
   (let [a (.altOf s)]
     (when (or (< sig 1) (> sig 64) (== (bit-and (aget (aget (.-actions s) sig) 1) saOnstack) 0) (== (.-size a) 0) (> (.-depth a) 0))
       (return 0 0))
-    (inc! (.-depth a))
-    (return (.-sp a) (.-size a))))
+    (let [u (lit altUse :sp (.-sp a) :size (.-size a) :auto (.-auto a))]
+      (set! (.-uses a) (append (.-uses a) u))
+      (if (.-auto u)
+        (set! (values (.-sp a) (.-size a) (.-auto a)) (values 0 0 false)) ; sas_ss_reset
+        (inc! (.-depth a)))
+      (return (.-sp u) (.-size u)))))
 
 (go/method AltLeave "AltLeave ends a handler's use of the alternate signal stack AltEnter gave.\n" [^{:tag (* Sys)} s]
-  (let [a (.altOf s)]
-    (when (> (.-depth a) 0)
-      (dec! (.-depth a)))))
+  (let [a (.altOf s)
+        n (- (len (.-uses a)) 1)]
+    (when (>= n 0)
+      (let [u (aget (.-uses a) n)]
+        (set! (.-uses a) (subslice (.-uses a) _ n))
+        (if (.-auto u)
+          (set! (values (.-sp a) (.-size a) (.-auto a)) (values (.-sp u) (.-size u) true)) ; the context's uc_stack, as rt_sigreturn puts it back
+          (dec! (.-depth a)))))))
 
 
 (go/const "ERESTARTNOHAND (include/linux/errno.h): pause's interrupted wait, EINTR once a handler ran, else made again.\n"
@@ -3316,7 +3467,10 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
     (when (!= act 0)
       (let [b (.R (.-M s) act 32)]
         (range [i (aget (.-actions s) sig)]
-          (aset (aget (.-actions s) sig) i (.Uint64 binary/LittleEndian (subslice b (* 8 i)))))))
+          (aset (aget (.-actions s) sig) i (.Uint64 binary/LittleEndian (subslice b (* 8 i)))))
+        ;; the flags Linux knows alone (UAPI_SA_FLAGS: SA_UNSUPPORTED is seen to be gone), and a mask without SIGKILL and SIGSTOP
+        (aset (aget (.-actions s) sig) 1 (bit-and (aget (aget (.-actions s) sig) 1) 0xdc000807))
+        (aset (aget (.-actions s) sig) 3 (bit-and-not (aget (aget (.-actions s) sig) 3) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))))
     (when (!= old 0)
       (let [b (make (slice byte) 32)]
         (range [i v was]
