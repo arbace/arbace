@@ -472,10 +472,14 @@
 (defn- seen-align
   "c-align16-1224 (SPEC §15.20): the alignment that an object of the entries ES and the Rust type R has from its size, the builder's
   (arbace.c.build's room-align, gcc's on x86-64; the psABI's 16 for an array of 16 bytes or more), when a function reads its
-  address as an integer (:seen, seen-objects); else 1, since nothing in the unit sees it. A static's own `aligned` puts it out
+  address as an integer (seen-names, a file-scope one's name in *p*; seen-locals, a local's entry in *f*); else 1, since nothing in
+  the unit sees it. A static's own `aligned` puts it out
   of force. C2R_FAULT seen-align: 1."
   ^long [es r]
-  (if (or (fault? "seen-align") (nil? (:seen *p*)) (not-any? #(.containsKey ^java.util.IdentityHashMap (:seen *p*) %) es)
+  (if (or (fault? "seen-align")
+          (not (if-let [nm (:name (first (filter :file-scope es)))]
+                 (get (:seen *p*) nm)
+                 (when-let [m (some-> *f* deref :seen)] (some #(.containsKey ^java.util.IdentityHashMap m %) es))))
           (not (or (vector? r) (struct-t? r))))
     1
     (let [e (first es) n (long (rsize r)) static (or (:file-scope e) (:static (:m e)))]
@@ -5652,6 +5656,7 @@
 
 (def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.cgostore): (f TRANSLATE FN DISPATCH), translate-fn's value
 
+(declare seen-locals)
 (defn translate-fn
   "A function's Rust item forms, or {:machine CAUSE :why TEXT}; dispatch: on §15.2's D (d-plan, d-body)."
   [{:keys [name t op]} & [dispatch]]
@@ -5691,7 +5696,7 @@
                               (str "the nested function " name "'s name defined twice, a file-scope object's or its owner's local's "
                                    "(one Rust item a name, rustc's E0428 or E0618): not yet, until c2r renames it"))
               nil)]
-      (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
+      (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :seen (seen-locals op) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
                                    :fname (str (get (:rname *p*) name)) :cname name
                                    :folds (fold-heads op) :ret rt :ret-bool (and (not void?) (bool-c? ret))
@@ -5828,37 +5833,45 @@
                         (not-any? #(= "core.query" (oname %)) ps))]
          (:name e))))
 
-(defn- seen-objects
-  "c-align16-1224: the declaration entries, by identity, of the objects this unit defines whose address a function of TUS casts to an
-  integer: `(uintptr_t)a`, `(long)&s.m`, `(unsigned long)(a + n)`. An address first kept in a pointer, or given to a function,
-  is not followed; an object whose address a static's initializer casts is left out (static-word's, whose name is bare)."
+(defn- cast-objs
+  "c-align16-1224: the objects whose address OPS cast to an integer, `(uintptr_t)a`, `(long)&s.m`, `(unsigned long)(a + n)`: a
+  file-scope one's name, a local's declaring operation. An address first kept in a pointer, or given to a function, is not followed."
+  [ops]
+  (let [prod (facts/producers ops)
+        root (fn root [v ptr] ; ptr: v is a pointer's value, not a place's
+               (when-let [o (.get ^HashMap prod v)]
+                 (case (oname o)
+                   ("flat.decay" "flat.addr") (root (first (operands o)) false)
+                   ("num.conv" "core.cast" "num.arith")
+                   (when (and ptr (= :ptr (:k (ct (:c.type (attrs o)))))) (some #(root % true) (operands o)))
+                   ("place.index" "place.member" "num.part") (when-not ptr (root (first (operands o)) false))
+                   "place.ref" (when-not ptr
+                                 (let [e (entry-of o)]
+                                   (cond (extern-obj? e) (:name e)
+                                         (seq (operands o)) (.get ^HashMap prod (first (operands o)))
+                                         (= :obj (:kind e)) (:name e))))
+                   nil)))]
+    (for [[o] ops :when (and (#{"num.conv" "core.cast"} (oname o)) (chk/int-type? (ct (:c.type (attrs o)))))
+          :let [x (root (first (operands o)) true)] :when x] x)))
+
+(defn- seen-names
+  "The file-scope objects this unit defines whose address a function of TUS casts to an integer (cast-objs), {NAME true}: data, asked
+  a name at a time by the units' store. One whose address a static's initializer casts is left out (static-word's, whose name is bare)."
   [tus vars]
-  (let [seen (java.util.IdentityHashMap.)
-        cast-objs (fn [ops] ; the file-scope names and the local declarations under each cast of a pointer to an integer
-                    (let [prod (facts/producers ops)
-                          root (fn root [v ptr] ; ptr: v is a pointer's value, not a place's
-                                 (when-let [o (.get ^HashMap prod v)]
-                                   (case (oname o)
-                                     ("flat.decay" "flat.addr") (root (first (operands o)) false)
-                                     ("num.conv" "core.cast" "num.arith")
-                                     (when (and ptr (= :ptr (:k (ct (:c.type (attrs o)))))) (some #(root % true) (operands o)))
-                                     ("place.index" "place.member" "num.part") (when-not ptr (root (first (operands o)) false))
-                                     "place.ref" (when-not ptr
-                                                   (let [e (entry-of o)]
-                                                     (cond (extern-obj? e) (:name e)
-                                                           (seq (operands o)) (.get ^HashMap prod (first (operands o)))
-                                                           (= :obj (:kind e)) (:name e))))
-                                     nil)))]
-                      (for [[o] ops :when (and (#{"num.conv" "core.cast"} (oname o)) (chk/int-type? (ct (:c.type (attrs o)))))
-                            :let [x (root (first (operands o)) true)] :when x] x)))
-        walks (fn [n] (for [t tus [o ps] (facts/walk t) :when (and (= n (oname o)) (empty? (filter #(= "unit.defn" (oname %)) ps)))] (facts/walk o)))
-        kept (set (filter string? (mapcat cast-objs (walks "unit.var"))))]
-    (doseq [x (mapcat cast-objs (walks "unit.defn"))]
-      (if (string? x)
-        (let [es (map #(get-in (attrs %) [:c.sub [1]]) (get vars x))]
-          (when (and (seq es) (not (kept x)) (some #(not (:extern (:m %))) es)) (doseq [e es] (.put seen e true))))
-        (when-let [e (:c.res (attrs x))] (.put seen e true))))
-    seen))
+  (let [names (fn [n] (for [t tus [o ps] (facts/walk t) :when (and (= n (oname o)) (empty? (filter #(= "unit.defn" (oname %)) ps)))
+                            x (cast-objs (facts/walk o)) :when (string? x)] x))
+        kept (set (names "unit.var"))]
+    (into {} (for [x (set (names "unit.defn"))
+                   :when (and (not (kept x)) (some #(not (:extern (:m (get-in (attrs %) [:c.sub [1]])))) (get vars x)))]
+               [x true]))))
+
+(defn- seen-locals
+  "The declaration entries, by identity, of the locals in the function OP, its nested functions' too, whose address it casts to an
+  integer (cast-objs). The function's own, kept in *f*: an entry is no data, which the units' store could not ask of *p*."
+  [op]
+  (let [m (java.util.IdentityHashMap.)]
+    (doseq [x (cast-objs (facts/walk op)) :when (not (string? x)) :let [e (:c.res (attrs x))] :when e] (.put m e true))
+    m))
 
 (defn- obj-refs
   "The file-scope objects an operation's tree names (a block-scope extern's too), none under an unevaluated operand."
@@ -7442,7 +7455,7 @@
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
                    :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :trapv trapv :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :seen (seen-objects tus vars) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
+                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :seen (seen-names tus vars) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
