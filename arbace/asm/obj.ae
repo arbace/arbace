@@ -73,6 +73,7 @@
   rule for a relocation's symbol, the Mach-O writer's: x86-objs)."
   nil)
 
+(def literal "A literal's 64 bits, or the refusal of one past them (x/literal)." x/literal)
 (def const-value "An expression's constant value (x/const-value, the shell's expressions)." x/const-value)
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -370,7 +371,7 @@
   (let [cv (fn [v] (when (and (nil? (:add v)) (nil? (:sub v))) (:c v)))
         k (fn [c] {:c c})]
     (cond
-      (integer? e) (k (long e))
+      (integer? e) (k (literal e))
       (or (symbol? e) (and (seq? e) (= 'sym (first e))))
       (let [s (symbol! ctx (sym-name e)) m @s]
         (if (and (:var m) (not (:chunk m)) (not (and *keep-var* (*keep-var* ctx s))))
@@ -386,7 +387,7 @@
           + v
           ;; MCExpr's unary minus: -(a - b + c) is b - a - c; a lone symbol negated is not relocatable (LLVM's "expected
           ;; relocatable expression" at a fixup, ARS43 (a))
-          - (cond c (k (- (long c)))
+          - (cond c (k (unchecked-negate (long c)))
                   (and (:add v) (:sub v)) {:add (:sub v) :sub (:add v) :c (- (long (:c v)))}
                   (and (:add v) (nil? (:sub v))) (unsupported :not-relocatable (pr-str e))
                   :else (unsupported :expression (pr-str e)))
@@ -398,9 +399,9 @@
           (k (long (or (const-value (list op ca cb) {}) (unsupported :expression (pr-str e)))))
           (= op '+) (cond (and (:add va) (:add vb)) (unsupported :expression (pr-str e))
                           (and (:sub va) (:sub vb)) (unsupported :expression (pr-str e))
-                          :else {:add (or (:add va) (:add vb)) :sub (or (:sub va) (:sub vb)) :c (+ (long (:c va)) (long (:c vb)))
+                          :else {:add (or (:add va) (:add vb)) :sub (or (:sub va) (:sub vb)) :c (unchecked-add (long (:c va)) (long (:c vb)))
                                  :spec (or (:spec va) (:spec vb))})
-          (= op '-) (let [r {:add (:add va) :sub (:add vb) :c (- (long (:c va)) (long (:c vb))) :spec (:spec va)}]
+          (= op '-) (let [r {:add (:add va) :sub (:add vb) :c (unchecked-subtract (long (:c va)) (long (:c vb))) :spec (:spec va)}]
                       (when (or (:sub va) (:sub vb) (and (:add vb) (nil? (:add va)) false)) (unsupported :expression (pr-str e)))
                       ;; MCExpr's Sub: a subtracted symbol with a specifier is not relocatable (`a@GOT - b@GOT`; x86-objs, for
                       ;; the formats' writers: ELF's keeps its own reading)
@@ -451,6 +452,15 @@
     (do (data-only! ctx) (line-entry! ctx))
     (do (line-entry! ctx) (data-only! ctx))))
 
+(defn- value-fits!
+  "A constant datum `c` of the expression `e` fits its `size` bytes, signed or not (isUIntN, isIntN), else LLVM's error: a folded
+  constant's is AsmParser::parseDirectiveValue's, a symbol's value MCObjectStreamer::emitValueImpl's (sizes-1224: `.byte 256` was 0)."
+  [e ^long c ^long size]
+  (when (< size 8)
+    (let [bits (* 8 size)]
+      (when-not (<= (- (bit-shift-left 1 (dec bits))) c (dec (bit-shift-left 1 bits)))
+        (fail (if (const-value e {}) "out of range literal value" (str "value evaluated as " c " is out of range.")))))))
+
 (defn emit-value! [ctx e ^long size]
   ;; (the arch's :mc-line-order, RISC-V's: RISCVELFStreamer::emitValueImpl's mapping symbol, MCStreamer::emitValueImpl's used
   ;; symbols, then MCObjectStreamer's line entry, the symbol table's order)
@@ -459,6 +469,7 @@
         _ (visit-syms! ctx e)
         _ (when (:mc-line-order *arch*) (line-entry! ctx))
         c (const-value e @(:syms ctx))]
+    (when c (value-fits! e (long c) size))
     (if c
       (bytes! ctx (for [i (range size)] (bit-shift-right (long c) (* 8 i))))
       (let [ch (cur-data! ctx) ^java.util.ArrayList b (:bytes @ch)]
@@ -970,7 +981,9 @@
                    (default-type nm))
             merge? (pos? (bit-and flags elf/SHF_MERGE))
             group? (pos? (bit-and flags elf/SHF_GROUP))
-            [entsize more] (if merge? [(cv (first more)) (rest more)] [0 more])
+            [entsize more] (if merge? [(let [n (cv (first more))] ; (sh_entsize; sizes-1224)
+                                         (when-not (pos? (long n)) (fail "entry size must be positive"))
+                                         (when (> (long n) 0xffffffff) (fail "entry size must fit in 32 bits")) n) (rest more)] [0 more])
             [link-sym more] (if (pos? (bit-and flags 0x80)) [(sym-name (first more)) (rest more)] [nil more])
             [group comdat] (if group? [(sym-name (first more)) (= 'comdat (second more))] [nil false])]
         (when (some #{'unique} (map #(when (symbol? %) %) more)) (unsupported :section-unique (pr-str f)))
@@ -1021,13 +1034,19 @@
       ("align" "balign" "p2align" "balignw" "balignl" "p2alignw" "p2alignl")
       (let [[a fl mx] args
             a (long (cv a))
+            ;; (parseDirectiveAlign's bounds, sizes-1224: a shift past 63 wrapped)
+            _ (when (and (.startsWith h "p2") (not (<= 0 a 31))) (fail "invalid alignment value"))
             a (if (.startsWith h "p2") (bit-shift-left 1 a) (if (zero? a) 1 a))
+            _ (when (and (zero? (bit-and a (unchecked-dec a))) (not (< 0 a 0x100000000))) (fail "alignment must be smaller than 2**32"))
             fsize (cond (.endsWith h "w") 2 (.endsWith h "l") 4 :else 1)]
         (if (and (code-section? (cur-sec ctx)) (nil? fl))
           (align! ctx a 0 1 (when mx (cv mx)) true)
           (align! ctx a (when fl (cv fl)) fsize (when mx (cv mx)) false)))
       ("comm" "lcomm")
       (let [[s size al] args n (sym-name s) size (long (cv size)) al (if al (long (cv al)) 1) sym (symbol! ctx n)]
+        ;; (parseDirectiveComm's checks, sizes-1224: a negative size and any alignment were taken)
+        (when (neg? size) (fail "size must be non-negative"))
+        (when-not (and (pos? al) (zero? (bit-and al (dec al)))) (fail "alignment must be a power of 2"))
         (register! ctx n)
         (when (= h "lcomm") (swap! sym assoc :bind elf/STB_LOCAL))
         (when-not (:bind @sym) (swap! sym assoc :bind elf/STB_GLOBAL))

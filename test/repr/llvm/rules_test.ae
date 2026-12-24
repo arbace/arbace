@@ -1,0 +1,76 @@
+(ns repr.llvm.rules-test
+  "The rules of llvm-verify-1224: the 73 modules of its pack, the 14 of its second, the 24 of its third, the 17 of its fourth and the 24 of its fifth (test/llvm/probes/verify/, the probes whose `; rule:` line names the
+  pack), LLVM 23.1.5's verdicts in their `; verdict:` lines (opt -passes=verify on amd64, 2026-12-24; the second's read from
+  its source, opt's record to confirm them; the third's from a656's reading and the census; the fourth's from opt 23.1.5's answers on the merged branch, ours
+  refusing by name where opt wraps a number, main's rule; the fifth's from a656's reading of 6032d04b29 and opt 23.1.5's answers
+  on its modules, the five built beside them read from the source). Each refusal is a row
+  three times: Arbace's verifier gives LLVM's first message (arbace.repr.llvm.verify/verify-file); its mutant, the rule the
+  row names turned off (arbace.repr.llvm.read/*off*, REPR_LLVM_VERIFY_OFF's binding), gives another; and llvmi's road
+  (arbace.llvm.run/lower-one) refuses the module by name, :verify with LLVM's words, where its control, the road with
+  *verify* off, does not. A module LLVM takes is taken by the verifier and not refused :verify by the road. A crash of the
+  checks (planted) is neither: the verdict crash, the road's :verify-crash, the rows failing (crash-controls). Seconds a module,
+  on stage 0, no LLVM tool."
+  (:require [arbace.repr.llvm.verify :as v]
+            [arbace.repr.llvm.read :as rd]
+            [arbace.llvm.run :as run]
+            [arbace.cpp.lower :as lower]
+            [arbace.string :as str]))
+
+(defn- probes
+  "[ID PATH VERDICT MESSAGE] of probes.list's probes of the pack."
+  [^String root]
+  (for [l (str/split-lines (slurp (str root "/test/llvm/probes.list")))
+        :let [[id p] (str/split l #"\t") f (str root "/" p)]
+        :when (and p (str/includes? (slurp f) "llvm-verify-1224's"))
+        :let [vl (first (filter #(str/starts-with? % "; verdict: ") (str/split-lines (slurp f))))
+              [_ w m] (re-matches #"; verdict: ([a-z]+) ?(.*)" vl)]]
+    [id f w m]))
+
+(defn- row
+  "[ID OK WHY] of a probe: a refusal its verifier's words, its rule's mutant caught, the road's refusal :verify and its control;
+  a module LLVM takes taken by both, the road neither :verify nor :verify-crash."
+  [layer [id f w m]]
+  (let [[vd vm r] (v/verify-file f)
+        road (fn [on] (try (binding [run/*verify* on] (run/lower-one f "rules.c" layer)) (catch Throwable e {:refused :crash :message (str e)})))
+        lr (road true)]
+    (if (= w "valid")
+      [id (and (= vd "valid") (not (#{:verify :verify-crash} (:refused lr))))
+       (str "taken: verifier " vd ", road " (if (:refused lr) (name (:refused lr)) "lowered"))]
+      (let [rule (when (str/starts-with? (str r) ":") (keyword (subs r 1)))
+            [_ mm] (binding [rd/*off* #{rule}] (v/verify-file f))
+            off (road false)
+            ok-v (and (= vd "invalid") (= vm m))
+            ok-mut (and rule (not= mm m))
+            ok-road (and (= :verify (:refused lr)) (= m (:message lr)))
+            ok-ctl (not= :verify (:refused off))]
+        [id (and ok-v ok-mut ok-road ok-ctl)
+         (str r ": verifier " (if ok-v "LLVM's words" (str vd " \"" vm "\"")) ", mutant " (if ok-mut "caught" "MISSED")
+              ", road " (if ok-road "refused :verify" (str (:refused lr) " " (:message lr)))
+              ", road off " (if ok-ctl "not :verify" "still :verify"))]))))
+
+(defn- crash-controls
+  "A crash of the checks is the verifier's fault, never LLVM's refusal: with the Verifier's phase made to throw, a refused
+  probe and a taken one each give the verdict crash and the road :verify-crash, and each one's row fails (a crash counted as
+  LLVM's refusal, or as taken, would pass it: the mutant these controls catch)."
+  [layer ps]
+  (with-redefs [v/diagnose (fn [& _] (throw (RuntimeException. "a planted crash")))]
+    (vec (for [p [(first (filter #(= "invalid" (nth % 2)) ps)) (first (filter #(= "valid" (nth % 2)) ps))]
+               :let [[id f] p
+                     [vd] (v/verify-file f)
+                     lr (try (run/lower-one f "rules.c" layer) (catch Throwable e {:refused :crash}))
+                     [_ ok] (row layer p)]]
+           [(str "_control/crash " id) (and (= vd "crash") (= :verify-crash (:refused lr)) (not ok))
+            (str "verifier " vd ", road " (:refused lr) ", row " (if ok "PASSES" "fails as it must"))]))))
+
+(defn -main [& _]
+  (let [root (System/getProperty "user.dir")
+        layer (lower/runtime-c run/layer-path)
+        ps (vec (probes root))
+        rows (mapv #(row layer %) ps)
+        ctls (crash-controls layer ps)
+        all (into rows ctls)
+        bad (remove second all)]
+    (doseq [[id ok why] all] (println (if ok "ok  " "FAIL") id (subs why 0 (min 300 (count why)))))
+    (println "rules-test:" (count rows) "modules," (count (filter #(= "invalid" (nth % 2)) ps)) "refusals," (count ctls) "crash controls,"
+             (count bad) "failing")
+    (System/exit (if (and (= 152 (count rows)) (= 2 (count ctls)) (empty? bad)) 0 1))))

@@ -9,7 +9,7 @@
 (in-ns 'go.arbace.scm)
 
 (go/file "aot.go"
-  :imports [[strconv "strconv"] [strings "strings"]])
+  :imports [[fmt "fmt"] [slices "slices"] [strconv "strconv"] [strings "strings"]])
 
 ;; ---------------------------------------------------------------------------------------
 ;; The helpers of compiled code
@@ -370,7 +370,9 @@ body that leaves no reference to its frame e (arbace.scheme.aot's frame-safe?), 
 (go/type aotUnit "aotUnit is a unit being dumped: its text, its constants (by identity for objects), why it is refused.\n"
   (struct ^{:tag (* M)} m ^{:tag strings/Builder} b ^{:tag (slice string)} consts ^{:tag (map any int)} ix ^string refused
           ^{:tag (map any int)} gix ^{:tag (slice string)} gnodes ^{:tag (slice string)} groots
-          ^string info ^{:tag (slice string)} visit))
+          ^string info ^{:tag (slice string)} visit
+          ;; the place mode's: the files named, and an entry for each application, lambda and letrec in the order written
+          ^{:tag (slice string)} files ^{:tag (slice string)} places))
 
 (go/func cljQuote "cljQuote is s as a Clojure string literal.\n" ^string [^string s]
   (let [^strings/Builder b (zero strings/Builder)]
@@ -671,8 +673,8 @@ a gensym by its name and uid; budget bounds the walk (a cyclic constant is refus
                       (.form u (nth v 2) sc)
                       (.w u ")")
                       (return))))
-                (case [symLambda] (.lambda u (lit (slice any) (.-Cdr v)) sc) (return))
-                (case [symCaseLambda] (.lambda u (ArgList "compile" (.-Cdr v)) sc) (return)))
+                (case [symLambda] (.lambda u v (lit (slice any) (.-Cdr v)) sc) (return))
+                (case [symCaseLambda] (.lambda u v (ArgList "compile" (.-Cdr v)) sc) (return)))
               (when (or (== h symLetrec) (== h symLetrecStar))
                 (.letrec u v sc)
                 (return)))))
@@ -693,6 +695,7 @@ a gensym by its name and uid; budget bounds the walk (a cyclic constant is refus
                 (.form u y sc)
                 (.w u ")")
                 (return)))))
+        (.note u v)
         (.w u "(app ")
         (.form u (.-Car v) sc)
         (range [_ a (ArgList "compile" (.-Cdr v))]
@@ -737,6 +740,30 @@ a gensym by its name and uid; budget bounds the walk (a cyclic constant is refus
         (.w u "(pp ") (.w u (cljQuote (.-Name s))) (.w u " ") (.wi u (.-Min p)) (.w u " ") (.wi u (.-Max p))
         (.w u " ") (.w u (cljQuote impl)) (.w u ")")))))
 
+(go/method note "note keeps, in the place mode, the place of the application or lambda x: [FILE LINE COL], FILE an index of the unit's files; 0 for
+one psyntax built of no list of a source (a macro's, a definition's lambda).\n"
+  [^{:tag (* aotUnit)} u ^{:tag (* Pair)} x]
+  (when (== PairPlaces nil)
+    (return))
+  (let [(values p ok) (aget PairPlaces x)]
+    (when (not ok)
+      (set! (.-places u) (append (.-places u) "0"))
+      (return))
+    (let [i (slices/Index (.-files u) (.-File p))]
+      (when (< i 0)
+        (set! i (len (.-files u)))
+        (set! (.-files u) (append (.-files u) (.-File p))))
+      (set! (.-places u) (append (.-places u) (fmt/Sprintf "[%d %d %d]" i (.-Line p) (.-Col p)))))))
+
+(go/method noteNames "noteNames keeps, in the place mode, the names a letrec binds, as the source has them.\n"
+  [^{:tag (* aotUnit)} u ^{:tag (slice (* Symbol))} vars]
+  (when (== PairPlaces nil)
+    (return))
+  (let [^{:tag (slice string)} out nil]
+    (range [_ v vars]
+      (set! out (append out (cljQuote (.-Name v)))))
+    (set! (.-places u) (append (.-places u) (+ "[" (strings/Join out " ") "]")))))
+
 (go/method body [^{:tag (* aotUnit)} u ^any body ^{:tag (* scope)} sc]
   (let [xs (ArgList "compile" body)]
     (when (== (len xs) 0)
@@ -751,7 +778,8 @@ a gensym by its name and uid; budget bounds the walk (a cyclic constant is refus
       (.form u x sc))
     (.w u ")")))
 
-(go/method lambda [^{:tag (* aotUnit)} u ^{:tag (slice any)} cs ^{:tag (* scope)} sc]
+(go/method lambda [^{:tag (* aotUnit)} u ^{:tag (* Pair)} x ^{:tag (slice any)} cs ^{:tag (* scope)} sc]
+  (.note u x)
   (.w u "(lam")
   (range [_ c cs]
     (let [p (ArgPair "compile" c)
@@ -771,6 +799,7 @@ a gensym by its name and uid; budget bounds the walk (a cyclic constant is refus
     (range [_ b bs]
       (set! vars (append vars ((inst As (* Symbol)) (nth b 0)))))
     (let [inner (addr (lit scope :vars vars :up sc :checked true))]
+      (.noteNames u vars)
       (.w u "(letrec ") (.wi u (len vars)) (.w u " (")
       (range [i b bs]
         (when (> i 0) (.w u " "))
@@ -800,7 +829,14 @@ a gensym by its name and uid; budget bounds the walk (a cyclic constant is refus
     (.WriteString (addr b) " :forms [")
     (range [_ f forms]
       (.WriteString (addr b) (+ f "\n")))
-    (.WriteString (addr b) "]}\n")
+    (.WriteString (addr b) "]")
+    (when (!= PairPlaces nil)
+      (.WriteString (addr b) "\n :files [")
+      (range [i f (.-files u)]
+        (when (> i 0) (.WriteString (addr b) " "))
+        (.WriteString (addr b) (cljQuote f)))
+      (.WriteString (addr b) (+ "]\n :places [" (strings/Join (.-places u) "\n") "]")))
+    (.WriteString (addr b) "}\n")
     (.String b)))
 
 (go/func newAotUnit ^{:tag (* aotUnit)} [^{:tag (* M)} m]
@@ -852,6 +888,40 @@ AOT's input, one program unit, without running them: their primitives resolved a
     (List (aget f 0) (aget f 1) (aget f 2) (libSpecs (aget f 3)) (libSpecs (aget f 4)) (libSpecs (aget f 5))
           (aget f 6) (aget f 7) (aget f 14))))
 
+(go/func builder "builder is the location of psyntax's exported builder name: the one whose symbol is name$N.\n"
+  ^{:tag (* Loc)} [^{:tag (* M)} m ^string name]
+  (let [^{:tag (* Loc)} l nil]
+    (range [s x (.-Store m)]
+      (when (strings/HasPrefix (.-Name s) (+ name "$"))
+        (when (!= l nil)
+          (panic (+ "scm: psyntax has two locations of " name)))
+        (set! l x)))
+    (when (== l nil)
+      (panic (+ "scm: psyntax has no location of " name)))
+    l))
+
+(go/method KeepPlaces
+  "KeepPlaces turns the place mode on (CRS13 (b), doc/core/SPEC.md §19.6), after Boot and before the program is read: the reader keeps where each list
+stands, and psyntax's builders of applications and lambdas, called with the list they expand (its annotation, which the patched builders drop:
+scheme/psyntax/patches.edn), give the core form that list's place; program is the name of the
+program's source. The forms are the ones psyntax builds without it.\n"
+  [^{:tag (* M)} m ^string program]
+  (set! placeFile program)
+  (set! PairPlaces (make (map (* Pair) SrcPlace)))
+  (range [_ name (lit (slice string) "build-application" "build-lambda" "build-case-lambda")]
+    (let [l (builder m name)
+          f (.-V l)]
+      (set! (.-V l) (addr (lit Prim :Name name :Min 3 :Max 3
+                               :F3 (fn ^any [^any ae ^any a ^any b]
+                                     (let [x (CallProc f ae a b)
+                                           (values src ok) (assert (* Pair) ae)
+                                           (values p ok2) (assert (* Pair) x)]
+                                       (when (and ok ok2)
+                                         (let [(values pl ok3) (aget PairPlaces src)]
+                                           (when ok3
+                                             (aset PairPlaces p pl))))
+                                       x))))))))
+
 (go/method DumpProgram
   "DumpProgram expands the top-level program forms by psyntax as RunProgram does and dumps, instead of
 running them, the invoke code of each library it needs from a source file (in invoke order: each
@@ -875,14 +945,18 @@ library after those it invokes) and the program's core form: one unit each.\n"
                      (let [u (newAotUnit m)
                            f (.dumpForm u (aget (.-F rec) 11))]
                        ;; SCS30 (SC94 (b)): the library as psyntax installs it, and its visit code (its macros' transformers)
-                       (let [r0 (.-refused u)]
+                       (let [r0 (.-refused u)
+                             n0 (len (.-places u))
+                             f0 (len (.-files u))]
                          (set! (.-visit u) (lit (slice string) (.dumpForm u (aget (.-F rec) 10))))
                          (set! (.-info u) (strconv/Itoa (.konst u (libInfo rec))))
                          ;; a library the install would newly refuse is compiled as before, not installed
                          (when (and (== r0 "") (!= (.-refused u) ""))
                            (set! (.-refused u) "")
                            (set! (.-info u) "")
-                           (set! (.-visit u) nil)))
+                           (set! (.-visit u) nil)
+                           (set! (.-places u) (subslice (.-places u) 0 n0))
+                           (set! (.-files u) (subslice (.-files u) 0 f0))))
                        (.WriteString (addr b) (.unitText u "library" (WriteValue (aget (.-F rec) 1) false) (lit (slice string) f))))))))
     (range [_ l libs]
       (walk l))

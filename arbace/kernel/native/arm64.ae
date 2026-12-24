@@ -17,6 +17,7 @@
                                                 *x87-mode* *x87-inexact* *wdiv-sign* *warea* *abi-mutants*
                                                 *exe* rel! rt-call! *wtys* env-tls]]
             [arbace.repr.asm.arm64.enc :as enc]
+            [arbace.repr.asm.arm64.fit :as fit]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -2774,7 +2775,13 @@
         :f (let [d (falloc!)]
              (fslot! 'ldr d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
              (when x (f32-round! d))
-             (ins! (list 'str (D d) (mem (X 27) (imm (* 8 (+ record-words NI ps))))))
+             ;; past a scaled str's reach (an executable's frame of more than 4095 integer slots: the pilot sends it through
+             ;; Go, native.ae's callee-frame) x16 the slot's address, as fmem's (llvm-far-args-1224); emit --farg-near, a
+             ;; control, writes the bare immediate, which the encoder refuses
+             (let [off (* 8 (+ record-words NI ps))]
+               (if (or (<= off 32760) (:farg-near *abi-mutants*))
+                 (ins! (list 'str (D d) (mem (X 27) (imm off))))
+                 (do (mov-imm! 16 off) (ins! (list 'add (X 16) (X 27) (X 16))) (ins! (list 'str (D d) (mem (X 16) (imm 0)))))))
              (frelease! d))
         :w (binding [n/*slow* (atom slow)] (wide-arg! a ps x t3))
         :s (binding [n/*slow* (atom slow)] (scalar-arg! a ps x t3))
@@ -2870,10 +2877,14 @@
 
 (def ^:private ^java.util.concurrent.ConcurrentHashMap enc-cache (java.util.concurrent.ConcurrentHashMap.))
 
-(defn- encode-word ^long [form]
+(defn- encode-word
+  "The form's word; a 32-bit instruction's immediate past its 32 bits refused by name (arbace.repr.asm.arm64.fit,
+  emit-imm-guard-1224), never cut to them."
+  ^long [form]
   (if-let [w (.get enc-cache form)]
     w
     (let [r (try (enc/encode form) (catch Exception x (refuse "native" nil "the encoder refused " (pr-str form) ": " (.getMessage x))))]
+      (when-let [c (fit/cut form)] (refuse "native" nil "the encoder refused " (pr-str form) ": " c))
       (when (seq (:fixups r)) (refuse "native" nil "a fixup in " (pr-str form)))
       (.put enc-cache form (long (:word r)))
       (long (:word r)))))

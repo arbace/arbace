@@ -12,12 +12,11 @@
  * (64 objects, by the receiver's identity hash code and the field's name) so that no lock is
  * allocated per object.
  *
- * Access: jdk26u checks the field against the caller's class (Reflection.getCallerClass, which jrt
- * has not). Without the caller, a field that is not public is accessible unless its class is the
- * platform's (java., javax., jdk., sun., com.sun.): a program's updaters are on its own classes,
- * and a test's private field of the platform's (AtomicInteger.value) is refused as the JDK refuses
- * it to a caller outside the package. A protected field's receivers are not narrowed to the
- * caller's class.
+ * Access: jdk26u checks the field against the caller's class (Reflection.getCallerClass); here the
+ * caller is the program's class that called newUpdater (Invokers.programCaller, since
+ * jvm-resources-1224), and the check and a protected field's receivers are the JDK's. A caller that is
+ * the run time's or the JDK's code, or not known, is null: a field that is not public is then
+ * accessible unless its class is the platform's (java., javax., jdk., sun., com.sun.).
  * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package jdk.internal.jrt;
@@ -43,12 +42,21 @@ public final class FieldUpdaters {
     }
 
     /**
-     * jdk26u's sun.reflect.misc.ReflectUtil.ensureMemberAccess(caller, tclass, null, modifiers)
-     * without the caller (above): throws IllegalAccessException for a field of the platform's
-     * that is not public.
+     * jdk26u's sun.reflect.misc.ReflectUtil.ensureMemberAccess(caller, tclass, null, modifiers), its
+     * exception's message Reflection.newIllegalAccessException's (of an exported package); without the
+     * caller (null, above) IllegalAccessException for a field of the platform's that is not public.
      */
-    public static void ensureMemberAccess(Class<?> tclass, int modifiers) throws IllegalAccessException {
+    public static void ensureMemberAccess(Class<?> caller, Class<?> tclass, int modifiers) throws IllegalAccessException {
         if (Modifier.isPublic(modifiers) && Modifier.isPublic(tclass.getModifiers())) {
+            return;
+        }
+        if (caller != null) {
+            if (!Invokers.canAccess0(caller, tclass, modifiers)) {
+                Module m = tclass.getModule();
+                boolean packageAccess = (modifiers & (Modifier.PUBLIC | Modifier.PROTECTED | Modifier.PRIVATE)) == 0;
+                throw new IllegalAccessException(caller + " cannot access a member of " + tclass
+                        + (m.isNamed() ? " (in " + m + ")" : "") + (packageAccess ? " with package access" : " with modifiers \"" + Modifier.toString(modifiers) + "\""));
+            }
             return;
         }
         String n = tclass.getName();
