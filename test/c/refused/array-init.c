@@ -29,3 +29,14 @@ void g(int p) {
   char af[4] = ({ "abc"; }); /* { dg-error "invalid initializer" } */
 }
 char f2[4] = str; /* { dg-error "invalid initializer" } */
+static int v4[4] = (int[3]){1, 2, 3}; /* { dg-error "invalid initializer" } */
+static int v5[4] = (int[]){1, 2, 3, 4};
+static int v6[] = (int[3]){1, 2, 3};
+static char v7[4] = (char[3]){1, 2}; /* { dg-error "invalid initializer" } */
+static unsigned v8[2] = (int[2]){1, 2}; /* { dg-error "invalid initializer" } */
+static char v9[4] = (char[]){"abc"};
+static const int w1[2] = (int[2]){1, 2};
+static int w2[2] = (const int[2]){1, 2};
+static char w3[4] = (signed char[4]){1}; /* { dg-error "invalid initializer" } */
+static char w4[4] = (char[3]){"ab"}; /* { dg-error "invalid initializer" } */
+static char w5[4] = (unsigned char[4]){"abc"}; /* { dg-error "invalid initializer" } */

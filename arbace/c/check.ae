@@ -2922,7 +2922,7 @@
               [bits _] (int-bits t)]
           (res t :v (when (and (integer? a) (integer? b) (<= 0 b) (< b bits))
                       (if (= op '<<) (wrap (.shiftLeft (biginteger a) (int b)) t) (wrap (.shiftRight (biginteger a) (int b)) t)))))
-        (do (when (and (not (int-type? ta)) (scalar-type? ta) (scalar-type? tb)) (err! "invalid operands to binary shift"))
+        (do (when (and (scalar-type? ta) (scalar-type? tb)) (err! "invalid operands to binary shift"))
             (res t-int)))
       (and (= op '+) (ptr-type? ta) (int-type? tb)) (res ta)
       (and (= op '+) (int-type? ta) (ptr-type? tb)) (res tb)
@@ -4712,7 +4712,8 @@
                   (cond
                     (not (and ka kb)) nil
                     (= :num ka kb)
-                    (when-not (and (#{'/ '%} h) (int-type? (unq (:t (res-of y)))) (or (nil? vb) (zero? vb)))
+                    ;; (a divisor whose value is not known here, a builtin's or two addresses' difference, is left to the load: gcc knows it)
+                    (when-not (and (#{'/ '%} h) (int-type? (unq (:t (res-of y)))) (some? vb) (zero? vb))
                       (assoc num :v (let [ra (assoc (res-of x) :v va) rb (assoc (res-of y) :v vb)]
                                       (when (and (number? va) (number? vb)) (:v (quietly #(binary h ra rb)))))))
                     (= :at ka kb)
@@ -4792,14 +4793,16 @@
               (if-not (seq xs)
                 (if sure (assoc num :v (if (= 'and h) 1 0)) num)
                 (let [x (const-class (first xs)) v (class-truth x)]
-                  (cond (= v (= 'or h)) (when sure (assoc num :v (if v 1 0)))
+                  (cond (= v (= 'or h)) (if sure (assoc num :v (if v 1 0)) num)
                         (some? v) (recur (next xs) sure)
                         (= :num (:k x)) (recur (next xs) false)
+                        ;; what an operand of unknown value may leave unread
+                        (not sure) num
                         :else nil))))
             (sampled f))
         ? (let [x (const-class a) v (class-truth x) [p q] (if (= 3 (count (rest f))) [b c] [a b])]
             (cond (some? v) (const-class (if v p q))
-                  (= :num (:k x)) (let [p (const-class p) q (const-class q)] (when (= :num (:k p) (:k q)) num))
+                  (= :num (:k x)) (let [p (const-class p) q (const-class q)] (if (= :num (:k p) (:k q)) num (or p q))) ; which is read is not known here
                   :else (or (when (and (= p q) (not= p a) (= :none (operand-effects a (res-of a)))) (const-class p)) (sampled f))))
         (arbace.core/deref aget ->) (read)
         (real imag) (when (= :num (:k (const-class a))) num)
@@ -4967,6 +4970,10 @@
                    (let [l (ex (first args)) r (ex (nth args 2))]
                      (assign-check l r)
                      (dec-mix! (decay (unq (:t l))) (decay (unq (:t r))))
+                     ;; (c-silent-4-1223: `i <<= 2.0` and `i %= 2.0` were taken)
+                     (let [tl (unq (:t l)) tr (unq (:t r))]
+                       (when (and (re-find #"^(<<|>>|%|bit-)" (str (second args))) (arith-type? tl) (arith-type? tr) (not (and (int-type? tl) (int-type? tr))))
+                         (err! (str "invalid operands to binary " (second args)))))
                      (emit! (res (value-type l) :bits (:bits l)))))
             aset (let [[a i v] args
                        ra (ex a) ri (ex i)
@@ -5818,10 +5825,19 @@
                   (err! (str "declaration of '" n "' with no linkage follows extern declaration"))))
             _ (when (and (seq? init) (= 'init (first init))) (err! "expected expression before '{' token"))
             r (binding [*auto-init* true *underspec* n] (ex init)) t (decay (value-type r))
+            _ (when (and (:c/auto-type m) (:bits r) (:lv r)) (err! "'__auto_type' used with a bit-field initializer"))
+            _ (when (and (or (file-scope?) (:static m) (:thread_local m)) (not (:constexpr m)))
+                (init-constant! t init (doto (IdentityHashMap.) (.put init r)) true))
             ;; kernel-demo K1: gcc's `const __auto_type x = ...` (:c/auto-quals): the initializer's type so qualified
-            t (reduce (fn [t q] (qual t (keyword (name q)))) t (:c/auto-quals m))]
+            t (reduce (fn [t q] (qual t (keyword (name q)))) t (:c/auto-quals m))
+            ;; C23's `const auto x = ...`: its qualifiers stand on the implicit int (they were dropped: x took an assignment, c-silent-4-1223)
+            t (reduce qual t (when (and (not (:c/auto-type m)) (:tag m)) (quals (parse-type (:tag m)))))]
         (feat! :cc-auto)
-        (record! nm (declare-object! n t m :obj nil false)))
+        (record! nm (declare-object! n t m :obj nil false))
+        ;; a const object's constant, for the reads of it, as below
+        (when (and (contains? (quals t) :const) (not (contains? (quals t) :volatile)) (not (:constexpr m)) (scalar-type? (unq t)) (lookup n))
+          (when-let [c (const-class init)]
+            (record! nm (declare! n (assoc (lookup n) :const-init {:cls (if (and (= :num (:k c)) (some? (:v c))) (assoc c :v (first (conv-res (assoc r :v (:v c)) t))) c)}))))))
       (let [_ (when (file-scope?) ; c-tails: c-decl.cc's grokdeclarator
                 (cond (:auto m) (err! (str "file-scope declaration of '" n "' specifies 'auto'"))
                       ;; a GNU global register variable: gcc's pedwarn under -pedantic only (pr51447.c's `register void *ptr asm ("rbx")`)
@@ -5908,9 +5924,9 @@
                 ;; too (`char a[4] = str;` was given str's address for its bytes)
                 _ (when (and r (= :array (:k (unq t))) (not (:str r)))
                     (let [lit? (and (seq? init) (= 'compound-lit (first init)))]
-                      (when-not (and lit? (or (file-scope?) (:static m) (:constexpr m)))
+                      (when-not (and lit? (or (file-scope?) (:static m) (:constexpr m)) (compatible? (unq* t) (unq* (:t r))))
                         (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
-                          (err! (if lit? "array initialized from non-constant array expression" "invalid initializer"))))))
+                          (err! (if (and lit? (compatible? (unq* t) (unq* (:t r)))) "array initialized from non-constant array expression" "invalid initializer"))))))
                 ;; item 382 (decision 86, gcc 15.2's answers data/885w v99, v100): a static or file-scope object's initializer
                 ;; whose value hides a side effect (:eff, `__imag__ vd` of a volatile vd: build_unary_op's omit_one_operand keeps
                 ;; a COMPOUND_EXPR) is no constant (c-typeck.cc's digest_init under require_constant: !TREE_CONSTANT)
