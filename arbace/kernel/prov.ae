@@ -279,6 +279,28 @@
     (boolean (or (re-find #"^(movs[bwlq]$|lods|cmps[bwlq]$|outs|xchg|syscall|call|jmpq|ret)" h)
                  (and (= '(reg rsi) a) (not (re-find #"^(cmp|test|push)" h))) (= '(reg esi) a)))))
 
+(defn- arm64-writes?
+  "Whether the arm64 instruction may change xN: its first operand but for a store's, a comparison's and a branch's, a pair's second, a base
+  written back; a call changes them all but the ones its callee keeps, so it counts."
+  [n [h & as]]
+  (let [h (str h) r? (fn [x] (and (seq? x) (= 'reg (first x)) (contains? #{(str "x" n) (str "w" n)} (str (second x)))))
+        base? (fn [x] (and (seq? x) (= 'mem (first x)) (r? (second x))))
+        source? (re-find #"^(st[rplu]|cmp$|cmn$|tst$|ccm|cbn?z$|tbn?z$|b$|b\.|br$|ret$|fcmp|svc$|dmb$|hlt$|msr$|yield$|udf$)" h)]
+    (boolean (or (contains? #{"bl" "blr"} h)
+                 (and (not source?) (r? (first as)))
+                 (and (re-find #"^(ldn?x?p|swp|ld(add|clr|set|eor|[su]max|[su]min))" h) (r? (second as)))
+                 ;; stxr and the like write their status
+                 (and (re-find #"^stl?xr" h) (r? (first as)))
+                 (some (fn [[x y]] (or (and (seq? x) (= 'wb (first x)) (base? (second x))) (and (base? x) (seq? y) (= 'imm (first y))))) (partition 2 1 [nil] as))))))
+
+(defn- arm64-way
+  "routine-way's of arm64: [:link UPTO] for a routine called by bl, whose return address is in x30 up to the first instruction that may change
+  it; [:record UPTO] for a native, whose call's record is below the slots x20 is at, up to the first that may change x20."
+  [name code called?]
+  (let [upto (fn [n] (loop [[{:keys [form]} & more :as cs] code pc 0] (if (or (empty? cs) (arm64-writes? n form)) pc (recur more (+ pc 4)))))]
+    (when-not (contains? #{"rt.nofunc" "rt.sigout" "rt.sigin"} name)
+      (let [u (upto (if called? 30 20))] (when (pos? (long u)) [(if called? :link :record) u])))))
+
 (defn- routine-way
   "How the call of one of Arbace's own routines is found from inside it, its code given (amd64): [:stack [[OFFSET DEPTH] ...]] for one called on the
   machine's stack, DEPTH the bytes it has pushed from OFFSET on (nil: not known), so that the return address is there; [:record UPTO] for
@@ -305,7 +327,7 @@
   "The row of one of an executable's routines of Arbace's own, f as arbace.kernel.native.exe lays it out: runtime its target's called on the stack."
   [{:keys [sym size code fid]} runtime isa]
   {:name sym :size size :at []
-   :way (when (= "amd64" isa) (cond (contains? runtime sym) (routine-way sym code true) fid (routine-way sym code false) :else nil))})
+   :way (let [way (if (= "arm64" isa) arm64-way routine-way)] (cond (contains? runtime sym) (way sym code true) fid (way sym code false) :else nil))})
 
 (defn- id-at "The operation the offset's code is of in the row, 0 for none." [{:keys [at]} off]
   (second (last (take-while (fn [[o]] (<= (long o) (long off))) at))))
@@ -454,14 +476,22 @@
            {:type (le file p 4) :flags (le file (+ p 4) 4) :off (le file (+ p 8) 8) :va (le file (+ p 16) 8) :size (le file (+ p 32) 8)}))))
 
 (defn- read-core
-  "Where the amd64 process of the core file was stopped: {:pc :rsp :rsi :word}, word a function of an address giving the word there, nil when it is not in the file."
+  "Where the process of the core file was stopped: {:isa :pc :sp :slots :link :word}: slots the register a native frame's slots are at (rsi, x20), link
+  arm64's x30 (nil on amd64), word a function of an address giving the word there, nil when it is not in the file."
   [file]
   (let [phs (segments file) note (or (first (filter #(= 4 (:type %)) phs)) (refuse file ": no core file"))
-        ;; the first note is NT_PRSTATUS, the thread that stopped; its registers 112 bytes in, rsi the 14th, rip the 17th, rsp the 20th
-        o (long (:off note)) _ (when-not (= 1 (le file (+ o 8) 4)) (refuse file ": its first note is no NT_PRSTATUS"))
+        isa (case (long (le file 18 2)) 62 "amd64" 183 "arm64" (refuse file ": a core file of neither amd64 nor arm64"))
+        ;; the first NT_PRSTATUS is of the thread that stopped (the kernel puts it before every other note, qemu's user emulator after two); its registers 112 bytes in: amd64's rsi the 14th, rip the 17th, rsp the 20th;
+        ;; arm64's x0 to x30, sp, pc
+        end (+ (long (:off note)) (long (:size note))) up (fn [x] (* 4 (quot (+ 3 (long x)) 4)))
+        o (long (loop [o (long (:off note))]
+                  (cond (>= (+ o 12) end) (refuse file ": no NT_PRSTATUS among its notes")
+                        (= 1 (le file (+ o 8) 4)) o
+                        :else (recur (+ o 12 (long (up (le file o 4))) (long (up (le file (+ o 4) 4))))))))
         regs (+ o 12 (* 4 (quot (+ 3 (long (le file o 4))) 4)) 112) reg (fn [n] (le file (+ regs (* 8 (long n))) 8))]
-    {:pc (reg 16) :rsp (reg 19) :rsi (reg 13) :segments phs
-     :word (fn [a] (some (fn [{:keys [type off va size]}] (when (and (= 1 type) (<= (long va) (long a)) (<= (+ (long a) 8) (+ (long va) (long size)))) (le file (+ (long off) (- (long a) (long va))) 8))) phs))}))
+    (merge {:isa isa} (if (= "arm64" isa) {:pc (reg 32) :sp (reg 31) :slots (reg 20) :link (reg 30)} {:pc (reg 16) :sp (reg 19) :slots (reg 13)})
+    {:segments phs
+     :word (fn [a] (some (fn [{:keys [type off va size]}] (when (and (= 1 type) (<= (long va) (long a)) (<= (+ (long a) 8) (+ (long va) (long size)))) (le file (+ (long off) (- (long a) (long va))) 8))) phs))})))
 
 (defn- hold-core
   "The core file held to the executable: what it has of the memory the executable's file fills and nothing writes (its headers' page, by Linux's
@@ -486,31 +516,44 @@
   "The address in the table's functions where the executable's core file stopped: [PC]; [CALL ROUTINE] when it stopped in a routine of Arbace's
   own that a function called, CALL an address of the call's code; or [nil WHY], never a guess."
   [pcs file]
-  (let [{:keys [pc rsp rsi word]} (read-core file) {:keys [name base way] f :fn} (row-at pcs pc)]
+  (let [{:keys [isa pc sp slots link word]} (read-core file) {:keys [name] f :fn} (row-at pcs pc)]
     (cond
+      (not= isa (:isa pcs)) (refuse file ": a core file of " isa ", beside an executable of " (:isa pcs))
       f [pc]
-      name (let [off (- (long pc) (long base)) [kind x] way
-                 ret (case kind
-                       :stack (when-let [d (second (last (take-while (fn [[o]] (<= (long o) off)) x)))] (word (+ (long rsp) (long d))))
-                       :record (when (<= off (long x)) (word (- (long rsi) (* 8 (long @(requiring-resolve 'arbace.kernel.native/record-words))))))
-                       nil)
-                 r (when (and ret (pos? (long ret))) (row-at pcs (dec (long ret))))]
+      name (let [;; the return address of the routine's call, from PC inside it: nil when its way does not say
+                 back (fn [{:keys [base way]} pc link]
+                        (let [off (- (long pc) (long base)) [kind x] way]
+                          (case kind
+                            :stack (when-let [d (second (last (take-while (fn [[o]] (<= (long o) off)) x)))] (word (+ (long sp) (long d))))
+                            :link (when (< off (long x)) link)
+                            :record (when (<= off (long x)) (word (- (long slots) (* 8 (long @(requiring-resolve 'arbace.kernel.native/record-words))))))
+                            nil)))
+                 at (fn [ret] (when (and ret (pos? (long ret))) (row-at pcs (dec (long ret)))))
+                 row (row-at pcs pc) ret (back row pc link) r (at ret)
+                 ;; arm64's division by zero of more than 64 bits: rt.fpe called by the C function of the division, which has a record of its own. A
+                 ;; routine called by bl leaves x20 as it is (exe_arm64.ae's runtime), so that record is where the slots are still, asked for at the
+                 ;; call itself, the instruction before the return address
+                 ret2 (when (and r (nil? (:fn r)) (= :link (first (:way row))) (= :record (first (:way r)))) (back r (- (long ret) 4) nil)) r2 (at ret2)]
              (cond (:fn r) [(dec (long ret)) name]
+                   (:fn r2) [(dec (long ret2)) (str name ", by its routine " (:name r))]
                    r [nil (format "stopped at 0x%x in Arbace's routine %s, called by its routine %s" pc name (:name r))]
                    :else [nil (format "stopped at 0x%x in Arbace's routine %s, and what called it is not kept there" pc name)]))
       :else [nil (format "stopped at 0x%x, where the executable has no code: a call through a pointer is a jump, so nothing says where from" pc)])))
 
 (defn- run-to-core
-  "The executable run with the argument in the directory, its core file left there with the code in it (coredump_filter's bit 4): the file."
-  [^String exe ^String arg ^String dir]
+  "The executable run with the argument in the directory (by RUNNER, an emulator, when given), its core file left there with the code in it
+  (coredump_filter's bit 4): the file."
+  [^String exe ^String arg ^String dir & [runner]]
   (let [d (java.io.File. dir) core (java.io.File. d "core")]
     (.mkdirs d)
-    (.delete core)
-    (let [^java.util.List cmd ["/bin/sh" "-c" "echo 0x37 > /proc/self/coredump_filter; ulimit -c unlimited; \"$0\" \"$1\" > out 2> err"
-                               (.getAbsolutePath (java.io.File. exe)) arg]
+    (doseq [^java.io.File f (cons core (when runner (.listFiles d)))] (.delete f))
+    (let [^java.util.List cmd ["/bin/sh" "-c" "echo 0x37 > /proc/self/coredump_filter; ulimit -c unlimited; $2 \"$0\" \"$1\" > out 2> err"
+                               (.getAbsolutePath (java.io.File. exe)) arg (or runner "")]
           p (.start (doto (ProcessBuilder. cmd)
                       (.directory d)))]
       (.waitFor p))
+    ;; qemu's user emulator names the program's core itself
+    (when runner (when-let [^java.io.File c (first (filter (fn [^java.io.File f] (str/ends-with? (.getName f) ".core")) (.listFiles d)))] (.renameTo c core)))
     (when-not (.exists core)
       (refuse "no core file of " exe " " arg ": it did not fault, or this host's kernel.core_pattern leaves none in the working directory"))
     (.getPath core)))
@@ -573,6 +616,24 @@
 
 (defn- op-kind [op] (let [nm (str (k/op-name op))] (if (= "num.int" nm) [nm (keyword (name-of (:op (attrs op))))] [nm])))
 
+(defn- fault-row
+  "The rows of one fault of a program's executable: run, its core file held to it, the operation it stopped at, and the control, its table moved."
+  [row {:keys [u name mode exe pcs arg fname line gcc? dir runner]}]
+  (let [core (run-to-core exe arg dir runner) _ (hold-core core exe) [pc why] (stopped-at pcs core)
+        what (str "the fault of " name " " arg (when (= "loop" mode) " (--regs loop)") " is at line " line " of " fname (when gcc? ", as gcc's"))]
+    (if (and (nil? pc) (unplaced [name arg]))
+      (println (str "   not judged: the fault of " name " " arg " (gcc's: line " line " of " fname "): " why))
+      (let [[r off] (when pc (find-pc pcs (str pc)))
+            ;; a table's answer: the operation, its place and whether it is the one that stops so
+            asked (fn [r] (let [id (if r (or (id-at r off) 0) 0) [op] (.get ^HashMap (:ops u) id) o (when op (origin u id))]
+                            [(boolean (and op (= [line fname] [(:line o) (:in o)]) (= (stops [name arg]) (op-kind op))))
+                             (str "operation " id (when op (str " (" (k/op-name op) " " (pr-str (attrs op)) ")")) ", " (pr-str o))]))
+            [ok got] (asked r)]
+        (row ok (str what ", its operation the " (str/join " " (stops [name arg])) (when why (str " that called " why))) (if pc got why))
+        (when ok
+          (row (not (first (asked (update r :at (fn [at] (mapv (fn [[o] [_ i]] [o i]) at (concat (rest at) [[0 0]])))))))
+               (str "control: the address table moved by one range, " name " " arg "'s fault elsewhere")))))))
+
 (defn- check
   "The judge: prints a row each, gives the number that failed."
   [root ^String work]
@@ -630,20 +691,7 @@
                                        (tool exe-main "build" l (str l ".exe") "--regs" "loop" "--pc")
                                        [["loop" l (read-pc (str l ".exe"))]])))
                 [arg fname line] (if (= "prov-sample" name) (marked-faults (str root "/" file)) faults)]
-          (let [core (run-to-core (str p ".exe") arg (str work "/run")) _ (hold-core core (str p ".exe")) [pc why] (stopped-at pcs core)
-                what (str "the fault of " name " " arg (when (= "loop" mode) " (--regs loop)") " is at line " line " of " fname (when (some #{[arg fname line]} faults) ", as gcc's"))]
-            (if (and (nil? pc) (unplaced [name arg]))
-              (println (str "   not judged: the fault of " name " " arg " (gcc's: line " line " of " fname "): " why))
-              (let [[r off] (when pc (find-pc pcs (str pc)))
-                    ;; a table's answer: the operation, its place and whether it is the one that stops so
-                    asked (fn [r] (let [id (if r (or (id-at r off) 0) 0) [op] (.get ^HashMap (:ops u) id) o (when op (origin u id))]
-                                    [(boolean (and op (= [line fname] [(:line o) (:in o)]) (= (stops [name arg]) (op-kind op))))
-                                     (str "operation " id (when op (str " (" (k/op-name op) " " (pr-str (attrs op)) ")")) ", " (pr-str o))]))
-                    [ok got] (asked r)]
-                (row ok (str what ", its operation the " (str/join " " (stops [name arg])) (when why (str " that called " why))) (if pc got why))
-                (when ok
-                  (row (not (first (asked (update r :at (fn [at] (mapv (fn [[o] [_ i]] [o i]) at (concat (rest at) [[0 0]])))))))
-                       (str "control: the address table moved by one range, " name " " arg "'s fault elsewhere")))))))
+          (fault-row row {:u u :name name :mode mode :exe (str p ".exe") :pcs pcs :arg arg :fname fname :line line :gcc? (some #{[arg fname line]} faults) :dir (str work "/run")}))
         (when (= name "prov-sample")
           (row (= (key-of (slurp (str root "/" file))) (:sha passed-record)) "prov-passed.edn is of this source" "read the lines again (arbace.kernel.prov lines)")
           (row (= (:lines passed-record) (passed-lines u)) "the passed operations' lines are the ones read off the source"
@@ -679,6 +727,53 @@
         (row (caught #(do (spit (str work "/plain.core.log") (slurp (str p ".log"))) (spit (str work "/plain.core") (:text (load-unit f))) (load-unit (str work "/plain.core"))))
              "control: a log beside a unit it is not of is refused")))
     (println (str "core.kernel prov: " @n " rows, " @bad " failed"))
+    @bad))
+
+(defn- arm64-check
+  "The judge of arm64's (bin/core-kernel prov arm64; §38.5): the four programs passed with a log and built for arm64 with their tables, each routine
+  that a function calls found from inside it by its WAY, and the faults that prov sample judges on amd64, on the same operations; run on an arm64
+  Linux as they are, elsewhere by RUNNER (qemu-aarch64). The number that failed."
+  [root ^String work runner]
+  (let [n (volatile! 0) bad (volatile! 0)
+        row (fn [ok what & why] (vswap! n inc) (when-not ok (vswap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") what (when (and (not ok) (seq why)) (str ": " (apply str why))))) (flush))
+        pass-file @(requiring-resolve 'arbace.kernel.passes/pass-file) pipeline @(requiring-resolve 'arbace.kernel.passes/pipeline)
+        defs (@(requiring-resolve 'arbace.kernel.passes/read-defs) root)
+        exe-main @(requiring-resolve 'arbace.kernel.native.exe/-main)
+        ;; what may have no way: jumped to by a function, or the kernel's
+        jumped #{"rt.nofunc" "rt.sigout" "rt.sigin"}]
+    (.mkdirs (java.io.File. work))
+    ;; the ways rest on which instructions change x20 or x30
+    (let [forms '[[(ldr (reg x20) (mem (reg x27) (imm 8))) true] [(ldp (reg x19) (reg x20) (mem (reg sp))) true] [(ldadd (reg x1) (reg x20) (mem (reg x5))) true]
+                                     [(add (reg x20) (reg x27) (imm 56)) true] [(mov (reg w20) (reg w0)) true] [(str (reg x0) (mem (reg x20)) (imm 8)) true]
+                                     [(ldr (reg x0) (wb (mem (reg x20) (imm -8)))) true] [(stxr (reg w20) (reg x1) (mem (reg x5))) true] [(bl (imm 0)) true] [(blr (reg x16)) true]
+                                     [(str (reg x20) (mem (reg x27) (imm 8))) false] [(stp (reg x20) (reg x21) (mem (reg sp))) false] [(ldr (reg x0) (mem (reg x20) (imm 8))) false]
+                                     [(add (reg x0) (reg x20) (imm 8)) false] [(cmp (reg x20) (reg x0)) false] [(cbz (reg x20) (imm 8)) false] [(svc (imm 0)) false] [(b.lo (imm 8)) false]]
+          wrong (remove (fn [[f w]] (= w (arm64-writes? 20 f))) forms)]
+      (row (empty? wrong) (str (count forms) " instructions, those that may change x20 told from the others") (pr-str (vec wrong))))
+    (doseq [{:keys [name file faults]} (forms-of (str root "/test/core/kernel/prov-lines.edn"))
+            :let [f (str work "/" name ".core") p (str work "/" name ".passed.core")]]
+      (println name)
+      (let [r (build-c root name [] [file] true)] (spit f (:text r)) (spit (str f ".from") (:from r)))
+      (with-bindings {(requiring-resolve 'arbace.kernel.passes/*defs*) defs} (pass-file f p pipeline true identity))
+      (doseq [mode (if (= "prov-sample" name) ["off" "loop"] ["off"])]
+        (let [exe (str p "." mode ".exe") _ (with-out-str (exe-main "build" p exe "--isa" "arm64" "--regs" mode "--pc"))
+              pcs (read-pc exe) u (load-unit p) rts (filter #(and (nil? (:fn %)) (:name %)) (:rows pcs))
+              none (sort (for [r rts :when (nil? (:way r))] (:name r)))]
+          (row (and (= "arm64" (:isa pcs)) (seq rts) (some #(= :link (first (:way %))) rts) (every? (fn [x] (or (jumped x) (str/starts-with? x "sig.") (= "_start" x))) none))
+               (str name " (--regs " mode "): " (count rts) " routines, a way for each a function calls; none for " (pr-str (vec none))) (pr-str (vec (take 4 rts))))
+          (doseq [[arg fname line] (if (= "prov-sample" name) (marked-faults (str root "/" file)) faults)]
+            (fault-row row {:u u :name name :mode mode :exe exe :pcs pcs :arg arg :fname fname :line line :gcc? (some #{[arg fname line]} faults) :dir (str work "/run") :runner runner}))
+          ;; the ways and the core's registers, each needed: without its way a routine's fault is refused by name; a table said to be amd64's too
+          (when (= "prov-sample" name)
+            (let [core (run-to-core exe "d" (str work "/run") runner)
+                  [pc why] (stopped-at (update pcs :rows (fn [rs] (mapv #(dissoc % :way) rs))) core)]
+              (row (and (nil? pc) (str/includes? (str why) "is not kept there")) (str "control: the routines' ways dropped, d's fault is refused: " why) (pr-str [pc why]))
+              (row (some-> (try (stopped-at (assoc pcs :isa "amd64") core) nil (catch arbace.lang.ExceptionInfo e (.getMessage e))) (str/includes? "a core file of arm64")) "control: the core file beside an amd64 table is refused")
+              (let [w (run-to-core exe "w" (str work "/run") runner)
+                    [pc why] (stopped-at (update pcs :rows (fn [rs] (mapv #(if (str/starts-with? (:name %) "sw_div") (dissoc % :way) %) rs))) w)]
+                (row (and (nil? pc) (str/includes? (str why) "called by its routine sw_div")) (str "control: sw_div's way dropped, w's fault is refused: " why) (pr-str [pc why]))))))))
+    (doseq [^java.io.File x (.listFiles (java.io.File. (str work "/run")))] (.delete x))
+    (println (str "core.kernel prov arm64: " @n " rows, " @bad " failed"))
     @bad))
 
 (defn- places
@@ -799,13 +894,14 @@
                           (run! println (where-lines u id)))))))
         "census" (let [rows (census (load-unit a))]
                    (doseq [[n ks] (concat rows [["all" (reduce (partial merge-with +) {} (map second rows))]])] (println (str n "\t" (pr-str (into (sorted-map) ks))))))
-        "core-pc" (let [{:keys [pc rsp word]} (read-core a) w (word rsp)] (println (format "0x%x" pc) (if w (format "0x%x" w) "-")))
+        "core-pc" (let [{:keys [pc sp link word]} (read-core a) w (or link (word sp))] (println (format "0x%x" pc) (if w (format "0x%x" w) "-")))
         "lines" (doseq [[f ls] (passed-lines (load-unit a))] (println f (pr-str ls)))
         "record" (print (record a))
         "check" (when (pos? (long (check a (or b ".tmp/core-kernel/prov")))) (flush) (System/exit 1))
+        "arm64" (when (pos? (long (arm64-check a (or b ".tmp/core-kernel/prov-arm64") (first more)))) (flush) (System/exit 1))
         "places" (when (pos? (long (places-check a (or b ".tmp/core-kernel/prov-places")))) (flush) (System/exit 1))
         "origins" (when (pos? (long (origins-check a (or b ".tmp/core-kernel/prov-origins")))) (flush) (System/exit 1))
-        (do (println "usage: arbace.kernel.prov build ROOT NAME OUT [--structured] FILE.c... | where UNIT WHAT... [--image FILE] [--core CORE] | census UNIT | check ROOT [WORK] | origins ROOT [WORK] | places ROOT [WORK]") (flush) (System/exit 2)))
+        (do (println "usage: arbace.kernel.prov build ROOT NAME OUT [--structured] FILE.c... | where UNIT WHAT... [--image FILE] [--core CORE] | census UNIT | check ROOT [WORK] | origins ROOT [WORK] | places ROOT [WORK] | arm64 ROOT WORK [RUNNER]") (flush) (System/exit 2)))
       (flush)
       (catch arbace.lang.ExceptionInfo e
         (println (str "core.kernel prov: " (.getMessage e))) (flush) (System/exit 1)))))
