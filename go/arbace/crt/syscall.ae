@@ -82,6 +82,7 @@
     ^{:line 57 :tag int} refs
     ^{:line 58 :tag int} flags ; O_* status flags and the access mode
     ^{:line 59 :tag bool} dir
+    ^{:tag (* os/File) :doc "pf is an O_PATH descriptor's own host file, for a child process alone (childFiles).\n"} pf
     ^{:tag bool :doc "opath is an O_PATH descriptor's (queue 309): no host file, its I/O EBADF; link when it is a symlink's own (O_NOFOLLOW).\n"} opath
     ^{:tag bool} link
     ^{:line 60 :tag string} path
@@ -302,8 +303,11 @@ no descriptor has then closed.
       (inc! fd))
 
     (when (not (.fdRoom s fd))
-      (when (and (== (.-refs of) 0) (!= (.-f of) nil))
-        (.Close (.-f of)))
+      (when (== (.-refs of) 0)
+        (when (!= (.-f of) nil)
+          (.Close (.-f of)))
+        (when (!= (.-pf of) nil)
+          (.Close (.-pf of))))
       (return (- eMFILE)))
 
     (inc! (.-refs of))
@@ -331,6 +335,8 @@ one for its length (Linux's fget: crt-wait-1224), so that another thread's close
 its host descriptor's number to another file.
 " ^int64 [^{:tag (* sysFile)} of]
   (dec! (.-refs of))
+  (when (and (== (.-refs of) 0) (!= (.-pf of) nil))
+    (.Close (.-pf of)))
   (when (and (== (.-refs of) 0) (!= (.-f of) nil))
     (when [err (.Close (.-f of))] (!= err nil)
       (return (eno err))))
@@ -2161,7 +2167,10 @@ after the wait with several threads, as readInto), put across them in order (Mem
           (case [(!= (bit-and flags oDirectory) 0)]
             (return (- eNOTDIR)))
           (case [(!= (bit-and flags oPath) 0)]
-            (return (.alloc s (addr (lit sysFile :opath true :link true :flags (bit-and-not flags oCloexec) :path (filepath/Clean path))) 0 cx)))
+            (let [(values pf err) (hostOpenPath path true)]
+              (when (!= err nil)
+                (return (eno err)))
+              (return (.alloc s (addr (lit sysFile :opath true :link true :pf pf :flags (bit-and-not flags oCloexec) :path (filepath/Clean path))) 0 cx))))
           (case [(== (bit-and flags (bit-or oCreat oExcl)) (bit-or oCreat oExcl))]
             (return (- eEXIST))))
 
@@ -2175,7 +2184,10 @@ after the wait with several threads, as readInto), put across them in order (Mem
         (when (and (!= (bit-and flags oDirectory) 0) (not (.IsDir fi)))
           (return (- eNOTDIR)))
 
-        (return (.alloc s (addr (lit sysFile :opath true :flags (bit-and-not flags oCloexec) :dir (.IsDir fi) :path (filepath/Clean path))) 0 cx))))
+        (let [(values pf err) (hostOpenPath path false)]
+          (when (!= err nil)
+            (return (eno err)))
+          (return (.alloc s (addr (lit sysFile :opath true :pf pf :flags (bit-and-not flags oCloexec) :dir (.IsDir fi) :path (filepath/Clean path))) 0 cx)))))
 
     (when (!= (bit-and flags oTmpfile) 0) ; a file with no name in the directory path, as the host makes it (crt-diff-1224: EISDIR)
       (when (not (.room s))
@@ -3361,6 +3373,21 @@ signal it does not block is pending for it: one delivered already interrupts not
   0)
 
 
+(go/method SyscallFramed "SyscallFramed is SyscallSig for a machine that sets the handlers' frames up itself (Framed: x86i): no handler has run when it
+returns, so a wait to be made again once they have (SA_RESTART) answers -ERestartSys, and the machine takes its instruction back, as
+handle_signal does, before the frames.
+" ^int64 [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6]
+  (while true
+    (let [(values r c) (.syscallIn s n a1 a2 a3 a4 a5 a6)]
+      (when (and (!= r (- ERestartSys)) (!= r (- eRestartNoHand)))
+        (return r))
+      (when (.-ran c)
+        (when (or (.-norestart c) (== r (- eRestartNoHand)))
+          (return (- eINTR)))
+        (return r))))
+  0)
+
+
 (go/method syscallIn "syscallIn is one try of SyscallSig's: the call made with the thread's call state in (its old one back, a panic's
 too: exit, a longjmp out of a handler), the pending signals delivered at its end, and that state. A handler's panic there goes on
 unwinding as itself (deliver's passthru unwrapped, as Syscall does for one in the call: crt-fifo-1223).
@@ -3835,6 +3862,10 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
 
 
   0)
+
+
+(go/method Action "Action is the action of sig (1 to 64) as rt_sigaction left it: handler, flags, restorer, mask (x86i's frames).\n" ^{:tag (array 4 uint64)} [^{:tag (* Sys)} s ^int sig]
+  (aget (.-actions s) sig))
 
 
 (go/method curTask "curTask is the running thread's task, nil before the first clone.

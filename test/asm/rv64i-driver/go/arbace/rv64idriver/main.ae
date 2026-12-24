@@ -20,6 +20,10 @@
     ^{:line 18} [rv64i "arbace/rv64i"]])
 
 
+(go/var ^{:tag uint64 :doc "startMask and startPend are the signal mask and the pending signals an execve left its new image (--sigmask, --sigpend).\n"} startMask)
+(go/var ^{:tag (slice emu/Pending)} startPend)
+
+
 ^{:go/end 24} (go/func usage []
   (fmt/Fprintln os/Stderr "usage: rv64i run [--stats] [--coverage FILE] [--forms FORMS] EXE [ARG...] | rv64i decode-text EXE | rv64i decode-hex WORD... | rv64i decode-list FILE | rv64i forms-check EXE FORMS | rv64i claimed")
   (os/Exit 2))
@@ -38,7 +42,7 @@
       (let [args (subslice os/Args 2)
           (values stats cover forms) (values false "" "")
           ;; RV9+: an execve's new image (emu's Procs.Exec): --exec PATH (the executable; the arguments that follow are its whole
-          ;; argv), --tmpdir DIR (the /tmp confinement kept), --sigign MASK (the signals it starts ignoring)
+          ;; argv), --tmpdir DIR (the /tmp confinement kept), --sigign MASK (the signals it starts ignoring), --sigmask MASK, --sigpend LIST
           exec ""]
         (while (and (> (len args) 0) (strings/HasPrefix (aget args 0) "--"))
           (switch
@@ -52,6 +56,19 @@
               (set! (values exec args) (values (aget args 1) (subslice args 2))))
             (case [(and (== (aget args 0) "--tmpdir") (> (len args) 1))]
               (rv64i/SetTmpDir (aget args 1))
+              (set! args (subslice args 2)))
+            (case [(and (== (aget args 0) "--sigmask") (> (len args) 1))]
+              (let [(values v err) (strconv/ParseUint (aget args 1) 0 64)]
+                (when (!= err nil)
+                  (usage))
+                (set! startMask v))
+              (set! args (subslice args 2)))
+            (case [(and (== (aget args 0) "--sigpend") (> (len args) 1))]
+              (let [(values v err) (emu/ReadPend (aget args 1))]
+                (when (!= err nil)
+                  (fmt/Fprintln os/Stderr err)
+                  (usage))
+                (set! startPend v))
               (set! args (subslice args 2)))
             (case [(and (== (aget args 0) "--sigign") (> (len args) 1))]
               (let [(values m err) (strconv/ParseUint (aget args 1) 0 64)]
@@ -176,6 +193,7 @@
             ;; an execve's new image: its own pid (the host process's, which its parent's wait4 names), the host signals its guest's
             (when (!= exec "")
               (set! (.-Pid c) (os/Getpid))
+              (.StartWith c startMask startPend)
               (set! (.-Wake sys) (make (chan bool) 1))
               (emu/WatchSignals (.-Wake sys)))
             (when (!= forms "")
