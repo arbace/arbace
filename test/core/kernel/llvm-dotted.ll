@@ -16,10 +16,10 @@ target triple = "x86_64-unknown-linux-gnu"
 @ext.B = global i32 5
 @tab = constant [2 x ptr] [ptr @ti.A, ptr @ext.B]
 @fp = global ptr @f.dot
-@.a = private constant [19 x i8] c"ti.A %d vt %d %d\0A\00"
+@.a = private constant [18 x i8] c"ti.A %d vt %d %d\0A\00"
 @.b = private constant [10 x i8] c"ext.B %d\0A\00"
 @.c = private constant [10 x i8] c"f.dot %d\0A\00"
-@.d = private constant [12 x i8] c"tab %d %d\0A\00"
+@.d = private constant [11 x i8] c"tab %d %d\0A\00"
 
 declare i32 @printf(ptr, ...)
 

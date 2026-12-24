@@ -1470,6 +1470,91 @@
            (and (contains? (heads rw) ".Ctor") (contains? (heads rw) ".GetOwner__Thread"))
            (pr-str (heads rw))))))
 
+;; jvm-resources-1224: one lookup for a class loader's and a class's resources. A class of a class file found by getResource what its
+;; getResourceAsStream did not; an interpreted loader's findResource was never asked by its getResource; super.getResource of an
+;; override called the override again. Over the fixture test/j2g/unit/resources, whose ClassPathResources has the statics alone:
+;; j2g's text (what the program does beside java 26 is run with an executable, test/jrt/resources.ae).
+(defn test-resources []
+  (when-let [srcs (outside-sources)]
+    (let [e (edge/read-edge "jdk/edge.edn")
+          d (outside/declared (:classes e) srcs)
+          world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                  (w/load-world [{:root "test/j2g/unit/resources" :tree true}] :variant-files []))
+          scan (jrt/scan "go/arbace/jrt")
+          jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+          own (set (keys @(:compile-set world)))
+          mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+               (assoc mw :subclass-index (m/make-subclass-index mw)))
+          in (fn [f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* d
+                                 code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                                 decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                         (try (doall (f)) (catch Throwable t [(str "threw: " t)])))))
+          class-of (fn [n] (in #(decls/class-forms n)))
+          calls (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
+          support (in #(out/support-forms))
+          all? (fn [names have] (every? have names))
+          func (fn [nme] (first (filter #(and (seq? %) (= 'go/func (first %)) (= nme (str (second %)))) support)))
+          of-type (fn [nme type] (first (filter #(and (seq? %) (= 'go/method (first %)) (= nme (str (second %)))
+                                                      (= (list '* type) (:tag (meta (first (nth % 3))))))
+                                                support)))
+          sub (fn [cls] (in #(#'dyn/sub-forms cls [] dyn/object-slots)))
+          slot (fn [cls nme] (first (filter #(and (seq? %) (= 'go/method (first %)) (= nme (str (second %)))) (sub cls))))
+          supers (fn [cls] (let [v (first (filter #(and (seq? %) (= 'go/var (first %)) (str/starts-with? (name (second %)) "dynCfSupers_"))
+                                                  (in #(#'dyncf/sub-forms cls))))]
+                             (into {} (filter #(and (vector? %) (= 2 (count %)) (string? (first %))) (tree-seq seq? seq v)))))
+          str-in "(Ljava/lang/String;)"
+          kinds [["getResource" "Ljava/net/URL;" "GetResource" "GetResource_String__URL"]
+                 ["getResources" "Ljava/util/Enumeration;" "GetResources" "GetResources_String__Enumeration"]
+                 ["getResourceAsStream" "Ljava/io/InputStream;" "GetResourceAsStream" "GetResourceAsStream_String__InputStream"]
+                 ["resources" "Ljava/util/stream/Stream;" "Resources" "Resources_String__Stream"]]
+          finders [["findResource" "Ljava/net/URL;" "FindResource" "FindResource_String__URL"]
+                   ["findResources" "Ljava/util/Enumeration;" "FindResources" "FindResources_String__Enumeration"]]
+          sup (fn [g] (str "J2g_ClassLoader" g "Super"))]
+      (when (System/getenv "J2G_UNIT_SHOW") (run! prn support) (run! prn (class-of "g/Deep")) (run! prn (sub "g/Plain")) (prn (supers "g/Plain")))
+      (check "resources: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+      (check "resources: no call of the fixture is J2g_Missing, none threw"
+             (empty? (filter #(and (string? %) (or (str/includes? % "jrt lacks") (str/includes? % "closed world") (str/starts-with? % "threw:")))
+                             (tree-seq coll? seq [support (map class-of ["g/Plain" "g/Deep" "g/Asks"]) (sub "g/Plain") (sub "g/Deep")]))))
+      (doseq [[nme r g] kinds]
+        (check (str "resources: a loader's super." nme " is ClassLoader's body, not the dispatching helper")
+               (let [h (calls (class-of "g/Deep"))]
+                 (and (some #(str/ends-with? % (sup g)) h) (not-any? #(str/ends-with? % (str "J2g_ClassLoader" g)) h))))
+        (check (str "resources: " nme " of a loader is its override's, else ClassLoader's body")
+               (contains? (calls (func (str "J2g_ClassLoader" g))) (sup g)) (pr-str (func (str "J2g_ClassLoader" g)))))
+      (check "resources: ClassLoader.getResource's body asks ClassPathResources (the parent), then findResource"
+             (all? ["ClassPathResources_GetResource_ClassLoader_String__URL" "J2g_ClassLoaderFindResource"] (calls (func (sup "GetResource"))))
+             (pr-str (func (sup "GetResource"))))
+      (check "resources: ClassLoader.getResources' body gives the parent's, then findResources'"
+             (all? ["ClassPathResources_GetResources_ClassLoader_String__Enumeration" "J2g_ClassLoaderFindResources"
+                            "ClassPathResources_Both_Enumeration_Enumeration__Enumeration"]
+                          (calls (func (sup "GetResources"))))
+             (pr-str (func (sup "GetResources"))))
+      ;; Class's two and an unnamed module's one ask the loader, by the same functions
+      (check "resources: Class.getResourceAsStream asks the class's loader"
+             (all? [".GetClassLoader__ClassLoader" "J2g_ClassLoaderGetResourceAsStream" "ResourceOrPath" ".IsPrimitive__Z"]
+                          (calls (of-type "GetResourceAsStream_String__InputStream" 'Class))))
+      (check "resources: Class.getResource asks the class's loader, of a JDK class the runtime's own"
+             (let [h (calls (of-type "GetResource_String__URL" 'Class))]
+               (and (all? [".GetClassLoader__ClassLoader" "J2g_ClassLoaderGetResource" "ClassPathResources_BootResource_String__URL"
+                                   ".IsPrimitive__Z"] h)
+                    (not (contains? h "ClassLoader_GetSystemClassLoader__ClassLoader")))))
+      (check "resources: an unnamed module's getResourceAsStream asks its loader"
+             (all? [".IsNamed__Z" "J2g_ClassLoaderGetResourceAsStream" "ResourceOrPath"]
+                          (calls (of-type "GetResourceAsStream_String__InputStream" 'Module))))
+      ;; an interpreted class extending a loader: a slot for each, filled by its override, else ClassLoader's body
+      (doseq [[nme r g go] (concat kinds finders)]
+        (check (str "resources: a proxy of a loader has " nme " in its slots, ClassLoader's body without an override")
+               (contains? (calls (slot "g/Plain" go)) (str "jrt/" (sup g))) (pr-str (slot "g/Plain" go)))
+        (check (str "resources: the interpreter's super." nme " is ClassLoader's body")
+               (contains? (calls (get (supers "g/Plain") (str nme str-in r))) (str "jrt/" (sup g)))
+               (pr-str (get (supers "g/Plain") (str nme str-in r)))))
+      (check "resources: a proxy of a loader with its own getResource calls that one, compiled"
+             (not (contains? (calls (slot "g/Deep" "GetResource_String__URL")) (str "jrt/" (sup "GetResource"))))
+             (pr-str (slot "g/Deep" "GetResource_String__URL")))
+      (check "resources: a proxy of a class that is no loader has none of them"
+             (empty? (filter #(str/includes? % "J2g_ClassLoader") (calls (sub "g/Asks"))))))))
+
 ;; jrt-lacks-1206 (the Ghidra demo's G2: j2g's report of three sites into classes outside the closed world, each a J2g_Missing
 ;; that throws if reached): the JDK's own forms of each site translated in a world of their own (with the platform's declarations,
 ;; as test-jrt-gaps), with and without the change:
@@ -4239,6 +4324,12 @@
            (and (not-any? #(= "KindEnum" (name %)) (filter symbol? (tree-seq coll? seq (reg "bf/Shade"))))
                 (empty? (sets "bf/Shade" '.-Enum)))
            (pr-str (reg "bf/Shade")))
+    ;; ^:jvm/gained and ^{:jvm/name NAME}
+    (let [lines (fn [n] (in #(sort (map :line (:methods (out/member-tables (w/with-world world (binding [m/*w* mw] (m/pkg n))) n))))))]
+      (check "b2j-forms: the member table lists Lines' methods as its class file has them: no gained one, a renamed one by its own name"
+             (= ["M1 own ()I" "M1 pk ()I"] (lines "bf/Lines")) (pr-str (lines "bf/Lines")))
+      (check "b2j-forms: control: Unmarked's as the forms have them"
+             (= ["M1 own ()I" "M1 pk$b2j$0 ()I" "M1 size ()I"] (lines "bf/Unmarked")) (pr-str (lines "bf/Unmarked"))))
     ;; :class-data
     (check "b2j-forms: Tagged's Annots the option's data as given"
            (= ["K 8 m bf.Host Tagged"] (kws "bf/Host$Tagged" :Annots)) (pr-str (kws "bf/Host$Tagged" :Annots)))
@@ -4517,6 +4608,7 @@
   (test-cut-world)
   (test-cut-iface)
   (test-jrt-gaps)
+  (test-resources)
   (test-jrt-lacks-1206)
   (test-outside-receiver)
   (test-outside-method-ref)

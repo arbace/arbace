@@ -1607,8 +1607,11 @@ A bit-field stored through a volatile pointer (`p->b = 5`) has its place bound f
 **A packed struct's member** may stand under its type's alignment, and read_volatile of a misaligned pointer is undefined (rustc's debug
 build stops, 134). Where a packed struct on the way to the place leaves it less than its type needs (`:cap` in c2r's place), the access goes
 through `c2r_rt::Unaligned<T>`, a `#[repr(C, packed)]` struct of the one field: `read_volatile(&raw const p.v as *const Unaligned<i32>).0`, once
-and in order. **A named limit:** its alignment is 1, so the machine may make the access in parts; Rust has no stable unaligned volatile
-access. A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
+and in order. **A named limit:** its alignment is 1, so Rust does not promise one access of the machine; it has no stable unaligned volatile
+access. The pinned rustc makes one on x86-64, by the mnemonic gcc has (limits-five-1224): the oracle tier's `c2r-objects-judge volatile-packed`
+reads both assemblies, five functions of one access and one, its control, that reads by bytes. For arm64 LLVM 23 gives one `ldr` too; for
+riscv64 gcc's own code reads by bytes, as rustc's.
+A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
 (`int *q = &p.v; *q`, READ_ONCE(p.v)'s cast) is neither refused nor split, volatile or plain: its type says it is aligned. C leaves the
 pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). **A gap, older than this:** a pointer to a type GNU's `aligned`
 lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C, and c2r prints it as an aligned one's access, plain or volatile.
@@ -13471,12 +13474,15 @@ A build costs a base and then about an hour at up to 41 GiB (the Rust front's, b
 **Cured.** `attach_lazy` (bin/lib/attach/program.bash) lists what a reader resolves at a read, and the program holds it;
 `attach_named` reads every loaded file for quoted names and refuses a program when one of no base is neither held nor in
 `attach_left`, which gives the reason. The Haddock pass and MLIR's printers throw when their namespace is missing. MLIR's and
-the assemblers' tables are found under `ARBACE_ROOT`, which the client sets, before the working directory. Every such table is in
-`arbace.attach/crop-sources`, so an edit moves the crop's key.
+the assemblers' tables are found under `ARBACE_ATTACH_TABLES`, the client's checkout, alone when it is set (a table missing there is
+refused by name, never read from another checkout under this one's key), else in the working directory: a variable that the
+client gives its server alone (and `attach build` c2j), so that no other process reads another checkout's tables because its shell
+still names one in `ARBACE_ROOT`. Every such table is in
+`arbace.attach/crop-sources`, so an edit moves the crop's key. C's, C++'s and Python's readers do the same with theirs
+(cr10-data-root-1224): the fifteen stand-ins run from the empty directory. The keys of what C's reader makes outside the attached
+server (musl's forms, the runtimes read by it) name gcc's option and macro tables too, which they did not.
 
 **Left:**
-- C's, C++'s and Python's readers still take their tables from the working directory (CR10-A25): started elsewhere they refuse by
-  name; started in another checkout they take that one's. The cure edits arbace/repr/c, which moves the key of musl's forms.
 - That j2g and Go accept the programs, their speed, and the bytes of a whole corpus read by one: the first build's.
 
 ## 18. The managed dialect (CR7)
@@ -17800,8 +17806,13 @@ and never linked:
 | wait-ends | a wait with no end timed out | atomics#29, 32, 33 |
 
 **A wait with no end** (mach-silent-1224): `memory.atomic.wait32` and `wait64` whose value is the expected one and whose timeout is below 0
-trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there. A finite timeout still
-answers 2 at once.
+trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there.
+
+**A wait with a timeout** (wasm-wait-timeout-1224) passes its nanoseconds, then answers 2: `wf$wait_out` (`nanosleep`; `wasmflat/wait.c.ae`, linked only with a script that waits) here, `waitOut` in wai, whose
+text the managed evaluator, its compiled units and w2g run. It answered 2 at once, on every road. Nothing can notify it: a module has one thread on
+each road. `wasm-flat-wait.wast` waits 200 ms in all, and the controls ask that of its run on each side; `bin/wai own` the same of
+`atomic-wait-time.wast`. A floor alone, so that a loaded host fails neither. The mutant wait-at-once changes no verdict, only the time, so no
+control runs it.
 
 **Two stale rows** of wasm-flat-controls.txt, found by this step's controls run and the same at main 84344c22b0 (a clean checkout,
 the two mutants alone): chain-frames no longer fails deep#1, whose line a program that then dies keeps since the harness flushes a
@@ -19064,7 +19075,7 @@ stage 0 (`ARBACE_HOST_EXE`, the seed's), light runs only.
 | `switch`, `if-instance` | `scf.switch {:cases :default}` on an i32 (CR9b-9 (a); `:default` true or a case's index since scf 7, §24.6): an int switch's labels, a string's (hashCode called for the NPE, then `equals`) and an enum's (`name()` then `equals`, interp's) the matching case's index; a pattern switch an `obj.is` chain with record accessors (an exception wrapped in MatchException), guards, the null label or an NPE |
 | `java-str` | a StringBuilder's `append(Object)` per part in order, an eager part `String.valueOf`'d first (CR9b-19) |
 | `lambda`, `method-ref` | `obj.closure {:iface :lambda}` (CR9b-12 (a)): its class interp's `new-lambda-klass`, made at lowering, its SAM's Meth a `CF$VarInvoke` calling the closure; the closure's captures a copy of the frame (CR9b-18); a bound receiver checked once before capture |
-| derived bodies | bridges (`value-convert`'d arguments and result), record accessors and `equals`/`hashCode`/`toString` (ObjectMethods' rules), `values`/`valueOf`/`$values` |
+| derived bodies | bridges (`value-convert`'d arguments and result), record accessors and `equals`/`hashCode`/`toString` (ObjectMethods' rules: `equals` true of the same object, else by each component, the last first, a null equal to a null alone and another's `equals` called, on itself too; the control `record-equals`, java-records-1224), `values`/`valueOf`/`$values` |
 | `fi-adapter`, `assert`, `var-deref`/`var-invoke` | interp's FiAdapter: `obj.is`, the host's `adaptFn` for an IFn, else `obj.cast` (A10, CR9b-49, §24.21); javac's `$assertionsDisabled` test (queue 718, CR9b-25, §24.8); `unit.global-get :dynamic`, then `core.call-indirect` for a call (A10's probe a10var, §24.21); a Clojure constant's `get-static` `core.const {:datum}` of its printed text (CR9b-50, §24.21) |
 
 The tables (test/core/managed.edn, control.edn) gain `scf.block`, `scf.break` and `scf.switch` in managed (cstruct's names,
@@ -19604,7 +19615,7 @@ output on the core and fails under its control):
 | gap | tests | the change | control: verdicts moved | probe |
 |---|---|---|---|---|
 | serializable lambdas and method references written by serialization | 9: t04763 t04769 t04775 t05964 t06159 t06200 t06256 t06257 t06258 | made as interp makes them (CR9b-24 (b), recommended by phase 2 "when a program of the record serializes one"): the lambda class's fields are the captured values (the receiver first), its SAM's method takes them into its frame and calls the implementation, a region of the unit whose block arguments are the captured values and the SAM's arguments (javac's `lambda$m$N`); the object `obj.new {:class}` of a class the world knows by a name of its own (`C$$SerialLambdaN`), its fields set by `obj.set` (`C/#I`); interp's `serial-lambda!` registers it with SerialLambdas and gives it the SerializedLambda's `writeReplace` | `serial-refuse` (phase 2's making): the nine core-refused at run time; `serializable` (the pilot's): those and t04764 t06199 refused at lowering | Serial |
-| a protected method of the world, called on a program's subclass | 6: t04334 t04341 t04383 t04418 t04436 t04437 (AbstractMethodError) | interp's CallV order when no method of the receiver's class is found: the world superclass's `superCall`, then the receiver's method, then a Proxy's handler, then AbstractMethodError (`world-method-of`) | `world-super`: the six fail | Protected |
+| a protected method of the world, called on a program's subclass | 6: t04334 t04341 t04383 t04418 t04436 t04437 (AbstractMethodError) | interp's CallV order when no method of the receiver's class is found: the world superclass's `superCall`, then the receiver's method, then a Proxy's handler, then AbstractMethodError (`world-method-of`). Whether the superclass has the method is asked before the call (`world-super-has?`: the host's `superHas`, a probe on an executable older than it), so that an UnsupportedOperationException of the method's own is the call's (jvm-super-unsupported-1224) | `world-super`: the six fail; `super-unsupported`: Unsup and b2j's fixture protected-world | Protected, Unsup |
 | `super.clone()` of Object | 2: t03253 t03255 | `:special` Object.clone as interp's ObjectCall: Rt's `cloneOf` (an interpreted object's fields copied), else the world's superCall | `super-clone`: both fail | Clone |
 | a lambda reading a pattern binding of the method it is made in | 2: t06349 t06357 (core-refused `local`) | the function's pattern bindings are an outer chain a lambda's body looks up (`pat-of`, `:outer-pats`) | `outer-pats`: both core-refused | PatLambda |
 | a captured field no name finds | 1: t05950 (core-refused `local`) | the field read and written by its index, `C/#I` (`field-at`), interp's own address of it | `field-by-name`: core-refused | Multi |
@@ -20885,7 +20896,9 @@ reference 7, record 8, top-level 31), none interp's.
 not compared (interp sets them with the body, stubbed here); the lowering's check covers them. Nor are annotations' element
 values, but as the text of the declaration, which jrt decodes. A sealed class's list (`isSealed`, `getPermittedSubclasses`) is
 compared on a host that has `permits`; stage 0's has not, and the judge's last line says so. Of the whole Java set only these
-packages were judged.
+packages were judged. The core's overpasses (§49.15: a conflict's or a re-abstraction's error in the vtable, bit 30) are
+not compared, for interp does no default methods' processing: each is a line "overpass KIND NAME: KEYS", and each slot must be
+interp's too (p5k.Dm's Cd, Cs and Ce, since aa590's reading of 20512795f8).
 
 **Since the review of 2026-12-22** the judge also compares what a serializable lambda's object writes in its place (the eight
 fields of its SerializedLambda), reads the oracle's back before the core has made the lambda's class and asks that the object be
@@ -20905,9 +20918,12 @@ own to a result (§37.6; `java-klass --controls-list-only` alone).
 p5k.Kinds (Java text read natively) holds one class of each kind with the constants, bridges, defaults, generic signatures,
 annotations and default serialVersionUIDs that tell a wrong class from a right one, printed through reflection; p5k.Sib (forms
 by hand) a `do` of siblings and item 467. Their `.out` files are the core's with `ARBACE_CORE_KLASS=interp`, not a JVM's.
+p5k.Dm (forms by hand, jvm-handle-link-1224) holds conflicting defaults, two of them through an intermediate interface, which
+javac refuses. Its `.out` follows JVMS 5.4.6: interp calls one of the defaults, the core throws. Controls `klass:conflict` and
+`klass:conflict-via` (§49.15).
 
 - At `core` on stage 0, the output equal to the probe's `.out`: p5k.Kinds, p5k.Sib, p738.Clone, Serial, Multi, PatLambda,
-  Protected, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
+  Protected, Unsup, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
 - p802.Frames and Refl differ from their `.out` (interp's level) on stage 0, whose jrt predates CR9b-45; their output is the
   one interp's classes give, line for line. At first Frames was not: an entry fn made in arbace.kernel.javaklass is a frame
   of a namespace jrt does not drop, so those fns are made in arbace.kernel.java.
@@ -20915,7 +20931,7 @@ by hand) a `do` of siblings and item 467. Their `.out` files are the core's with
   reference's site has run, and after; and a constructor called by a deserialization, which looks for frames of
   `arbace.kernel.javaklass` in its stack trace. It failed on both at first (an InvalidObjectException; one frame). The functions
   the host calls (`:serial-new`, `:factory`, `:replace`, `:stub`) are made in arbace.kernel.java (`host-fns`), as `:apply` was.
-- **From the units alone** (`java-klass units`): p5k.Kinds, p5k.Sib and p748.Des run at `core` with `ARBACE_CORE_UNITS`, then again in a new
+- **From the units alone** (`java-klass units`): p5k.Kinds, p5k.Sib, p5k.Dm and p748.Des run at `core` with `ARBACE_CORE_UNITS`, then again in a new
   process from the units written (4, the package's), `define!` and `analyze-forms` made to throw: the same output. This is what a
   compiled level (CR9b-15) starts from.
 
@@ -21410,12 +21426,25 @@ The forms are repr/java's without javac: a program its native reader leaves to j
 to four rules: a road that threw (an exception that is no refusal, a process that ended, a build that failed) is a fault, and only what
 the product refuses by a class of its own is a refusal; a program missing from a road is a fault; each road says how many programs
 it judged, and one that judged none fails the run; a body the core's emitter left to j2g by an exception of its own is a fault, though
-j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 18 (17 before
+j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 24 (19 before
+jvm-load-checks-1224, 17 before
 jvm-lambda-1224). A run whose last line is a refusal is refused, whatever it printed before (jvm-lambda-1224, aa590's reading of
 jvm-silent-3-1224: a thread refused while main printed on read as differing, a loud false fault; the mutant "a wrong line, then
 refused" so a refusal now, "refused, then a line" a fault). On the class road a refusal a thread meets after its program's run
 (a daemon's, jvm-eval's late-refusals) is said as that program's last line, `refused: late, of OWNER: LINE`, the threads the run
 started waited for within 1 s first (`late-after`); before, it went unsaid.
+A thread the programs started still alive past the class road's wait after its last program (a daemon, which java 26 ends with
+the JVM) is said as that program's last lines, `left over: THREAD, of OWNER`, OWNER the run that started it (jvm-eval's
+`left-over`, its `thread-owners`); before, its later refusals went unsaid (item 5 of jvm-load-checks-1224, aa590's reading).
+judge.py takes it as its own class, "left over", never equal and never a fault, counted in the summary beside equal and refused,
+the lines before it judged as any run's, but only in a program marked as leaving one on purpose: its family is in
+`families.LEAVES` (none today, gen.py's programs start no thread), gen.py writing a file `leaves` beside its Main.java, a
+`--dir` program's its own, which java-diff lists for the judge. A thread left over in a program not marked, or whose OWNER is
+not marked, is a fault, "left over unmarked", so a real hang cannot hide in the class. Mutants: a thread left over, marked (no
+fault); not marked (a fault, the mark ignored); a wrong line then a thread left over, marked (a fault); a thread of another
+program, the last one marked (a fault); and a marked left-over run must be "left over" in its row and the summary, never "equal"
+(aa590's control on 7245ae051c). A left-over run counts as judged, so a run of marked programs alone judges them (its G3).
+Built as recommended (main's ruling on item 5), not ruled by the user.
 
 `--small` runs the roads j2g and emit without the JDK: the programs as classes of `bin/j2g-check order`'s fixtures
 (`gen.py --fixture`), in its small world: 80 programs in 5 minutes a road, under 4 GiB. The full route (`--roads j2g,emit`) takes
@@ -28055,6 +28084,9 @@ dialect's to change, not the pass's: there is no wide slot, and no operation fro
   be in the frame at every call. Every label of a function with a `goto *` may follow any of them.
 - Control does not come back after a fault, so no slot has to be in the frame for one, except as an operation run as its evaluator step
   reads it (arbace.kernel.native's own rule).
+  - An executable's division by zero whose SIGFPE handler returns is undefined in C, and there the two processors differ
+    (unwind-loops-1224, no cure): arm64 raises the signal by a call (`rt.fpe`) and goes on past the division with the region's
+    registers not stored (arbace.kernel.native's finish-op! stores none for an executable's trap); amd64's `divl` traps again.
 - A slot is 64 bits, its value's range not recorded; frame memory that is left was refused for one of §34.9's reasons, and may be kept in a
   register only under the same rules.
 
@@ -28687,7 +28719,10 @@ reaches `kind`, which refuses it as `wide`, so a scalar, an arithmetic operation
 **The classes of the rest** (24 runs, 19 since §35.13; `run-refusal` and the lowering):
 - `async` (5: mlir-runner/async*.mlir): async's runtime (its tokens, values, groups and worker threads) is not on the core.
   It was a slice of its own, mlir-async-1223, and is lowered now (§35.13).
-- `amx` (7: Vector/CPU/X86/AMX): lli runs that use x86's AMX tiles. mliri does not run them either (its records fail them).
+- `verify` (7: Vector/CPU/X86/AMX, since mlir-verify-road-1224): refused at the read, in the verifier's words, as mlir-opt refuses
+  them on parse: their tiles are vectors where X86.td's AnyAMXTile requires `!x86.amx.tile` (test/mlir/divergences-eval.edn's
+  `:pin-rejects`). With the read's verification off (`REPR_MLIR_VERIFY_OFF=mlirflat`) they are `lli-x86` (lli's module, the
+  AMX tiles' operations named; `amx`, their class of its own until then, went with the verification, a073's note).
 - `lli-x86` (6: Vector/CPU/X86 dot, mask-compress, rsqrt, sparse-dot-product, vp2intersect-i32, inline-asm-vector-avx512):
   lli's module (mlir-translate --mlir-to-llvmir piped to lli --entry-function) and x86's own operations, neither of them
   lowered. Each reason names the x86 operations of its run.
@@ -33409,6 +33444,25 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   read. The judge's clone is marked `(fence "threads")`, which ci takes as a fence and the native executable refuses by name ("a thread of machine code:
   its store-conditional needs a compare-and-swap here, which the native executable has not"; a probe, an arm64 unit with a clone and the hints, by `arbace.kernel.native.exe build UNIT OUT --isa arm64`, 2026-12-23).
   A lowered program reaches no native executable yet besides: its traps (`core.trap`) are outside the templates too.
+- **What x86's order would cost on arm64** (measured on the arm64 host, 2026-12-24, 15:41 to 16:10 UTC; no committed check repeats it, the files are in
+  the mac queue's data/arm64-order-1224/for-main/). The native road refuses threaded machine code, so the same flat accesses were measured through C's volatile, by a scratch
+  edit of arm64.ae's `access-window!`. In 25,000,000 rounds a test, plain `ldr` and `str` gave outcomes x86 forbids: 20 of message passing, 2,332 of it with the data's
+  line read first, 2,536 of independent reads of independent writes; none of load buffering or 2+2W. Store buffering, which x86 allows: 16,849 of 5,000,000. With
+  `ldapr` and `stlr`, with `ldar` and `stlr`, or with `dmb ishld` after a load and `dmb ishst` before a store there was none of the forbidden ones; store buffering stays with the first and
+  the third and goes with the second, which is stronger than x86. Time as a ratio to plain, the best of 5, in that order:
+
+  | | `ldapr`, `stlr` | `ldar`, `stlr` | `dmb` |
+  |---|---|---|---|
+  | nine random programs | 1.018 | 1.020 | 1.136 |
+  | n-body | 1.065 | 1.065 | 1.034 |
+  | fft | 1.014 | 1.014 | 1.009 |
+  | matmul | 1.017 | 1.010 | 1.012 |
+  | sieve | 1.029 | 1.029 | 1.005 |
+  | spectral norm | 1.000 | 1.000 | 1.000 |
+
+  These are a floor: lowered code has every access of its stack as a plain load or store too. The rule for the day such code runs natively on arm64 with
+  threads: every plain flat load and store as `ldapr` and `stlr` where the processor has LRCPC, else with the two `dmb`; floats with `dmb`; no exemption for
+  an address from rsp without an analysis of what escapes; locked instructions and `mfence` as now; `lfence`, `sfence` and `movnt` nothing. Not built.
 - **Rows**: rv64i's `linux-clone` and `thread-atomic` pass (they trapped as calls not passed on). `mach-riscv64-threads`, `mach-arm64-threads` and
   `mach-amd64-threads` each make a thread as `pthread_create` does. The child checks its thread pointer and stack, then waits for the parent by a loop of
   no system call, at most 100,000,000 times. The parent yields by `sched_yield` and then lets it go. Both count to 30,000 through a call of their own and
@@ -33811,7 +33865,9 @@ integers, the floating-point instructions of SSE2 that compilers write with MXCS
   `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers of 32 bits (§46.3) and `cmpxchg16b`; `shld` and `bt` by a register
   of 16 bits; `maskmovdqu`; `mov` with an absolute address of 64 bits; an address from EIP; a call through `notrack`.
 - **Of several threads the table says less than the processor does**: a plain load or store is a plain one (CRS23-A7-B5), without x86's order and
-  without a refusal, so code that relies on that order is given a weaker meaning.
+  without a refusal here. No road shows it today: the evaluator and an image run one thread at a time, each change of thread through a channel of
+  Go's, and the native executable, where threads run side by side, refuses a unit with machine code's clone by name (§44.11). That refusal is
+  what holds the order: who lifts it owes acquire loads and release stores, or a refusal of its own (limits-five-1224, by reading).
 
 ### 46.2 What the form needed
 
@@ -33981,7 +34037,7 @@ of the top; a switch and a jump to a place held in memory with a number on the s
 | CRS23-A7-B1 | a flag the manual calls undefined has no value | the value this processor gives | two processors differ, and a compiler that reads one is wrong; x86i and the judge mask the same |
 | CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register as it was, AMD's manual | undefined, as Intel's Volume 2 has it and this table had it at first | musl's `qsort` reads the register after a `bsf` that may be of 0 (`pntz`), and was refused; the processor and x86i keep it |
 | CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
-| CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
+| CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table, but by §44.11's one thread at a time and the executable's refusal |
 | CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
 | CRS23-A7-X1 | **TOP is a cell**, the registers an array of cells indexed by it | known when the unit is made (b), or both (c) | it refuses nothing, `fnstsw` and `fnsave` read it as it is, and it is what the judge can compare; (b) may come as a pass over the same rows |
 | CRS23-A7-X2 | a register is a `u128` cell, `f80` a float type of 128 bits | two cells of 64 and 16 bits; a cell type of 80 | every word, view and check of 128 bits serves as it is; the narrower rule, that no width is taken for another, holds it apart from 64 |
@@ -35426,7 +35482,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 
 - **resolution before selection** (JVMS 5.4.3.3, 5.4.3.4): a call whose owner is one of the program's classes is resolved from that
   owner (its superclasses and superinterfaces; an interface's, Object's; a class of the world's by reflection, or, for a method its
-  reflection does not list, the host's `superCall` as the JVM crop's runner asks); unresolved, NoSuchMethodError at the call with
+  reflection does not list, the host's `superHas` as the JVM crop's runner asks, arbace.kernel.java's `world-super-has?`); unresolved, NoSuchMethodError at the call with
   HotSpot's message (`'void Prot.nope()'`), never a subclass's method selected;
 - **invokespecial of a superclass's method** selects from the current class's direct superclass (ACC_SUPER, taken as set since SE 8);
 - **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);
@@ -35504,7 +35560,8 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 - **boolean narrowing**: a boolean stored (bastore into a boolean[], putfield, putstatic) or returned keeps the low bit (JVMS 6.5);
 - **ConstantValue** initializes a static field only (JVMS 4.7.2);
 - **jsr and ret in a class file of version 51 or later**: VerifyError at the load (JVMS 4.9.1), where §43 lowers the method; one
-  §43 keeps (its `:frame` item: no frame at a branch's target) is refused as `kept` (b2j's jsr-51, `:kept` in the known list);
+  §43 keeps (its `:frame` item: no frame at a branch's target) was refused as `kept` (b2j's jsr-51); since §49.16 the verifier
+  refuses each before it is lowered, at the class's linking;
 - **a serializable lambda** (altMetafactory's FLAG_SERIALIZABLE): javaklass's `:serial` declaration, its body an entry of the unit,
   its captured values its fields: writeReplace's SerializedLambda and the reading back are jrt's SerialLambdas'.
 
@@ -35568,7 +35625,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
 | `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
 | `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
-| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `core-refused: method: a lambda of arity 1 for (II)I` |
+| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `the operands are a vector of value names: [nil]` |
 | `jvm-lambda-number` | a reference no box returned as a primitive unboxed with no cast to Number (§49.11) | silent-lambda | `retObjToIntBad=java.lang.ClassCastException: class java.lang.String cannot be unboxed to a primitive` |
 | `jvm-lambda-alt-args` | altMetafactory's arguments read as before: a negative count none, past the bridges refused by name (§49.11) | silent-lambda | `core-refused: method: altMetafactory's arguments past its bridges` |
 | `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
@@ -35581,6 +35638,41 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-concat-count` | makeConcatWithConstants' constants not counted at link (§52.7, D2) | bootstrap-meanings | `x5,x5,` |
 | `jvm-condy-shape` | ConstantBootstraps' bootstrap matched by owner and name alone, its descriptor and arity unchecked (§52.7, ad027) | bootstrap-shapes-ldc | `p1=long,` |
 | `jvm-condy-protected` | getStaticFinal's protected access from a subclass in another package dropped (§52.7, ad027's s1) | bootstrap-access | `s1=java.lang.IllegalAccessError:member is protected` |
+| `jvm-om-type` | ObjectMethods' site type unchecked and an unknown name refused by name, as before jvm-load-checks-1224 (§49.12) | silent-load | `core-refused: method: ObjectMethods' compareTo` |
+| `jvm-om-equals` | ObjectMethods' equals by getClass equality, the first getter first, no same-object test (§49.12) | silent-load | `omEqualsSub=false` |
+| `jvm-lookupswitch` | a lookupswitch's unsorted keys left to the lowering, which refuses them by name (§49.12) | silent-load | `whose cases [5 1] are not ascending` |
+| `jvm-verify` | no class verified by the loader's verifier, as before core-verify-1224 (§49.16) | silent-verify-types | `returnObject=x` |
+| `jvm-verify-init` | the same, a handler over super() run (§49.16) | silent-verify-init | `ctorAgain52=caught` |
+| `jvm-verify-gap` | a question the host's JDK does not answer is the class's error (§49.16) | silent-verify-jdk | `saxUp52=java.lang.VerifyError` |
+| `jvm-super-access` | a superclass or superinterface c may not access loaded (§49.12) | silent-load | `superAccess=sa` |
+| `jvm-circularity` | a circular hierarchy not checked at load, the run failing whole (§49.12) | silent-load | `interface conversion: interface {} is nil, not *jrt.Class` |
+| `jvm-om-component` | ObjectMethods' equals of a reference component by Objects.equals, as before (§49.12, aa590's F2) | silent-load | `omComponentSelf=true` |
+| `jvm-simple-name` | a type's simple name its binary name's tail, as before (§49.12, F1) | silent-load | `Bad method type: (Lmk$R,Lmk$R)boolean` |
+| `jvm-sealed-load` | a sealed superclass's or superinterface's permits not checked at load (§49.12, F3) | silent-load | `sealedListed=x` |
+| `jvm-sealed-version` | the permits checked whatever the subclass's version, not by the sealed class's alone (§49.12) | silent-load | `sealedOld=x` |
+| `jvm-world-access` | a superinterface of the world loaded though not public (§49.12, F5) | silent-load | `worldIfaceAccess=x` |
+| `jvm-lambda-decl` | a lambda's handle named by the class the instruction names, not the method's declaring class (§49.12) | silent-lambda | `Invalid receiver type class java.util.AbstractCollection` |
+| `jvm-lambda-absent` | a lambda site's absent class left to the lowering, which fails the program whole (§49.12) | silent-lambda | `Class not found: Nope` |
+| `jvm-lambda-serializable` | altMetafactory's Serializable added though an interface already is one (§49.12) | silent-lambda | `serialPresent=2` |
+| `jvm-thread-owner` | a thread owned by the run at whose end it is first seen alive, not its starter's (§49.12, item 6) | silent-starter | `left over: ["silent-starter-next"]` |
+| `jvm-decl-class-ifaces` | a class's handle's declaring class looked for in its interfaces too, as on 7245ae051c (§49.12, aa590's G2) | silent-lambda | `invokeVirtual java.util.Collection.stream` |
+| `jvm-site-again` | a lambda site's absent class asked again at every execution, its cause each time (§49.12, G5) | silent-lambda | `absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException` |
+| `jvm-k7-named` | kind 7's class the declaring one from the reference, the caller's own whenever the reference names it (§49.13) | silent-kind7 | `Kh=G1.m` |
+| `jvm-handle-link` | a LambdaMetafactory site's handle linked by no check, as before (§49.14) | silent-handle | `corejrt: no method HlC.nope()` |
+| `jvm-iface-statics` | an interface's static or private method found through a subinterface or a class, as before (§49.15, H1) | silent-link | `Sl06=I.is` |
+| `jvm-class-ref` | a handle's and a class constant's class not checked for its access, as before (§49.15, H2) | silent-link | `SlQ30=class sp.SlH` |
+| `jvm-protected-ref` | a protected member's access without its reference's class, as before (§49.15, H3) | silent-link | `SlC01=A1.pr` |
+| `jvm-ctor-access` | a constructor's access not checked at invokespecial `<init>`, as before (§49.15, H3) | silent-link | `SlPb=P0` |
+| `jvm-default-conflict` | invokespecial's selection of conflicting or re-abstracted defaults not asked, as before (§49.15) | silent-link | `SlQs=Ia.dm` |
+| `jvm-site-order` | a site's absent classes all asked before its handle's own linkage, as before (§49.15, H4) | silent-link | `SlX1=java.lang.NoClassDefFoundError: Nope` |
+| `jvm-field-handle` | a field's handle not resolved as a field before the metafactory, as before (§49.15, H5) | silent-link | `SlF1=java.lang.LinkageError` |
+| `klass:world-first` | javaklass: an interface's default in place of a world superclass's method, as before (§49.15) | silent-link | `SlL1=42` |
+| `klass:conflict-via` | javaklass: the defaults' walk through the class's direct interfaces alone (§49.15) | silent-link | `SlQ16=Ia.dm` |
+| `klass:reabstract` | javaklass: no AbstractMethodError of an interface that makes a default abstract again (§49.15) | silent-link | `SlQ62=Iq.dq` |
+| `klass:abstract-super` | javaklass: a superclass's abstract method gives way to an interface's default (§49.15) | silent-link | `SlH5=Ia.dm` |
+| `jvm-get-method` | Class.getMethod of a program class the host's alone: of two unrelated defaults the last (§49.15) | silent-link | `SlR4=public default java.lang.String SlIb.dm()` |
+| `jvm-site-type` | the method type of a call of MethodHandle's or VarHandle's signature-polymorphic methods not looked at for an absent class | absent-types | `null=java.lang.TypeNotPresentException: Type Gone not present` |
+| `jvm-site-handle` | a lambda site's handle linked after all its classes, as `jvm-site-order` (jvm-resources-1224's name; §49.15) | site-order | `0 java.lang.NoClassDefFoundError: Nope` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -35701,7 +35793,7 @@ host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTabl
 kept, 1 owed, type annotations, 1 of the host): the 5 refused and the lookup pass. The known list's three silent entries (line numbers, the lookup, type
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
 every annotation (the last carried since, its entry gone: §49.9). Since class-kept-1223 (§55) handlers and handlers-49 pass (their ov's table lowered as intervals) and leave
-the known list, whose one `:kept` entry is jsr-51's.
+the known list, whose one `:kept` entry was jsr-51's (none since §49.16).
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
@@ -35772,6 +35864,21 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   full privilege on it, as the analyzer writes it and the JVM crop's runner takes it), where jrt's own answered the public
   lookup: b2j's `lookup` fixture passes and leaves the known list; the other caller-sensitive calls (StackWalker's caller,
   reflection's access checks) stay as §49.7 states them, in silence, stated here since their entry is gone.
+  MethodHandles::lookup as a lambda is the same call, of the class the lambda is made in, and a varargs method's handle takes
+  an Object[] the call site has as it is, `asFixedArity` before invokeWithArguments (jvm-lookup-1224; b2j's fixtures
+  `lookup-lambda` and `invoke-types`, java 26's answers). The call site's method type is resolved before the receiver is looked
+  at (JVMS 5.4.3.5): a class of it absent at the lowering is NoClassDefFoundError at every execution, its cause the
+  ClassNotFoundException, an array's name whole ([LGone;), as absent! gives an instruction's class (absent-class; VarHandle's
+  access modes too). Program absent-types (the loader's fixture test/jvm/fixtures/b2j/absent-types.ae, java 26's lines),
+  control jvm-site-type.
+  LambdaMetafactory's static arguments are resolved in java 26's order (site-fault, jvm-resources-1224): the handle's method
+  after its class and before its types, a method lacking NoSuchMethodError, a static one for an instance's handle (or the
+  other way) IncompatibleClassChangeError, one out of reach IllegalAccessError, again as a new error without its cause
+  (jvm-site-fault; since the merge with jvm-handle-link-1224 the handle's error is handle-link's, §49.14 and §49.15, which
+  stood in for this branch's handle-fault, and its later executions this branch's way). Program site-order (b2j's fixture, java 26's lines, b2j's route judged), control
+  jvm-site-handle, b2j's b2j-site-order and b2j-record-getter. An invokeinterface of an interface's static method reads
+  "Expected instance not static method", HotSpot's text. Owed: a world class's method by its result's type (b2j-known.edn's
+  world-result).
   The host: stage 0's VarHandles predate JB4 (a handle of its own, not a java.lang.invoke.VarHandle): it neither checks the
   call site's type against the mode's (a getAndAdd of a long on an int field answers, where java 26 throws
   WrongMethodTypeException) nor a field's access (another class's private field is found); the program asks neither, and on a
@@ -35899,7 +36006,8 @@ isAnnotationPresent, getParameterAnnotations, Method.getDefaultValue, @Inherited
 hashCode, IncompleteAnnotationException) are unchanged; what is new is the data of a class file the core lowers.
 
 - **Row 9, the core** (`arbace.kernel.jvmeval`'s `annotation-lines`, under reflect-data's lines): a class file's
-  RuntimeVisibleAnnotations of the class, its methods, constructors and fields (T, M, C, F), RuntimeVisibleParameterAnnotations
+  RuntimeVisibleAnnotations of the class, its methods, constructors, fields and record components (T, M, C, F, A; A and the
+  components themselves, R, since jvm-record-annotations-1224: b2j's fixture `record-annotations`), RuntimeVisibleParameterAnnotations
   (P), AnnotationDefault (D) and RuntimeVisibleTypeAnnotations outside Code (Y, their constants N) are built, b2j's encoding
   written again (the core loads no crop namespace; a supertype's and a throws clause's index, which arbace.kernel.jvm's unit
   writes as the class's name, is the name's index again among the class's interfaces and the method's Exceptions). Element values of every kind: the primitives, String, Class (a primitive's,
@@ -35949,7 +36057,7 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   the shorter list): jdk26u's ObjectMethods.java:546 throws IllegalArgumentException ("Name list and accessor list do not
   match"), so a BootstrapMethodError at the site's first execution and the kept error at every later one
   (`jvm-indy-arg-fail`). The core printed `Zo[a=0]`. On stage 0 the error is its LinkageError (host-seed, the reading the other
-  BootstrapMethodErrors have). Row objectMethodsNames; control `jvm-record-names`. Not cured, by reading: the `Bad method type`
+  BootstrapMethodErrors have). Row objectMethodsNames; control `jvm-record-names`. Cured since (§49.12): the `Bad method type`
   checks of each name's descriptor, and equals, which tests getClass equality where ObjectMethods tests `isInstance`, after a
   same-object shortcut that calls no getter.
 - **an instruction of a class absent at the lowering** (checkcast, instanceof, new, anewarray, a field's or a method's owner:
@@ -35964,8 +36072,8 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   nor of the current class's package at the instruction resolving it (`class-access-error`, `inaccessible!`): IllegalAccessError
   in HotSpot's words (linkResolver.cpp's check_method_accessability and check_field_accessability, Reflection's
   verify_class_access), the member's access before its staticness, as resolve_method and resolve_field order them. Rows
-  pkgMethod, pkgField, protMethod, classAccess; control `jvm-access`. Not cured: the verifier's protected check of the receiver's
-  class (JVMS 4.10.1.8), a class outside the program asked of the host.
+  pkgMethod, pkgField, protMethod, classAccess; control `jvm-access`. The verifier's protected check of the receiver's class (JVMS
+  4.10.1.8) is §49.16's. Not cured: a class outside the program asked of the host.
 - **a final field's update** (linkResolver.cpp:1041-1071): putstatic or putfield of a final field from another class than its
   declaring one, or, the declaring class's file of version 53 or more, from a method other than `<clinit>` (putstatic) or
   `<init>` (putfield): IllegalAccessError. Rows finalPutOther, finalPutOwn; control `jvm-final-put`.
@@ -36001,7 +36109,7 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   handler names a class no class path holds fails its linking with NoClassDefFoundError naming it, at each instruction
   initializing the class, again at each (`catch-types`, `catch-error`, in `link-error` after the loading's checks; the class's
   stub defined: below). The core leaked corejrt's "Class not found" (arbace.lang.ExceptionInfo) at the throw. Row catchNope
-  (HotSpot's line, queue fefe28a5d7); control `jvm-catch-absent`. Not ordered against the verifier's other checks.
+  (HotSpot's line, queue fefe28a5d7); control `jvm-catch-absent`. Ordered against the verifier's other checks since §49.16.
 - **an absent array class's name** (a80665d's J1 on jvm-silent-1224): multianewarray of `[[LNope;`, anewarray, checkcast and ldc
   of `[LNope;` named the element alone (`absent!`'s element name, `rt-class`'s recursion). HotSpot names the class the
   constant names (systemDictionary.cpp's resolve_or_fail passes the name asked for): NoClassDefFoundError: `[[LNope;` and
@@ -36160,10 +36268,10 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
             "(none)". Its later refusals go unread, so the judge fails it by that name, unless the program records one
             (`:leaves`): a non-pass of the refused class, stale when no thread is left over. a80665d's G1 on d578b9eee3:
             a thread that refused past the wait passed, the left-over thread a note alone. A thread one run's leftover
-            starts during a later run is that later run's (a80665d's note 1 on 937bb04793, a known edge: hidden under that
-            run's `:leaves` if it records one, else failed under its name, not the starter's; no row has it, silent-leaves the
-            only `:leaves` program and the last). Owning a thread by its starter's token would close it, but the host gives no
-            way to read another thread's InheritableThreadLocal, nor the child at `childValue`.
+            starts during a later run was that later run's (a80665d's note 1 on 937bb04793, a known edge: hidden under that
+            run's `:leaves` if it recorded one, else failed under its name, not the starter's). Since jvm-load-checks-1224 the
+            lowered Thread.start owns it by its starter's token, read in the starting thread (`jvm-thread-start`; rows
+            silent-starter and silent-starter-next, §49.12).
           - Programs silent-leak, silent-after, silent-async and silent-after-2 run Yvz's pLeak, pAfter, pAsync and pAfter
             in that order in one process. pLeak is refused under its own name (`:refused`) and pAfter gives "after" both
             times.
@@ -36237,12 +36345,13 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
     case while the giving run is under way. A task that refuses after the giving run's end, during a third run or in the
     route's wait, is blamed on that third run, or on the run that started the worker; never on the giver, whose token the
     worker does not carry (HotSpot's common-pool workers inherit no thread locals). No row checks that, nor the race
-    `run-lock` closes. (A refusal that host code takes without rethrowing, a bootstrap's for one, is the slot's.)
-- **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
+    `run-lock` closes; a wrapper carrying the giver's token was tried and taken out (§49.12). (A refusal that host code takes
+    without rethrowing, a bootstrap's for one, is the slot's.)
+- **Named here, cured by core-verify-1224 (§49.16):** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
   of the method's stack (arbace.repr.jvm.infer's, with the program's hierarchy for its join) at each such instruction; not
-  small, left for its own slice. Also a lookupswitch's unsorted keys (the verifier's "Bad lookupswitch instruction").
+  small, left for its own slice. (A lookupswitch's unsorted keys, named here before, are cured: §49.12.)
 
 ### 49.11 LambdaMetafactory's validation (jvm-lambda-1224)
 
@@ -36274,6 +36383,332 @@ cause, indy-again's). Three causes, each a control:
 On stage 0 the BootstrapMethodError is a LinkageError, so silent-lambda is host-seed; samForeign prints only its error's class,
 the lambda class's name being HotSpot's hidden class's address.
 
+### 49.12 The checks at a class's load and at ObjectMethods' bootstrap (jvm-load-checks-1224)
+
+The program `silent-load` (test/core/kernel/jvm_eval/sil-load.ae, class Zk) holds 36 rows. Its expected lines are HotSpot's: main
+ran the packs hotspot-load and hotspot-load-b on 12-24, under -Xverify:all, under -Xint and compiled, and all three gave the same
+lines; the ten rows of aa590's F1 to F5 (pack hotspot-load-d, the same day) under -Xverify:all. On stage 0 the row is host-seed,
+because stage 0 reads BootstrapMethodError and ClassCircularityError as LinkageError (`host-readings`).
+
+- **A lookupswitch's keys** that are not strictly ascending, or that repeat a key, now give the verifier's VerifyError at the
+  class's linking (`invoke-operand-error`'s lookupswitch case). Before version 50 the words are the old verifier's ("Unsorted
+  lookup switch", with no details). From version 50 they are "Bad lookupswitch instruction" with the Exception Details. Its
+  StackMapTable, when its frames are all same_frame, is printed too, as `ErrorContext::stackmap_details` prints it. A table holding
+  any other kind of frame is still refused by name, and so is the invoke operands' error with any StackMapTable (silent-refuse's
+  Ysm, whose refusal its family's programs are made of). Rows lsw*. Control `jvm-lookupswitch`: the lowering refuses the switch by
+  name, as before.
+- **ObjectMethods.bootstrap's own checks** (`object-method!`): a name other than equals, hashCode and toString, or a site whose
+  type is not the one its name wants, gives the bootstrap's IllegalArgumentException (the name, or "Bad method type: " and the
+  type) inside a BootstrapMethodError at the site, through `jvm-indy-arg-fail`. The type wanted is (R,Object)boolean,
+  (R)int or (R)String. Rows om*BadType, omUnknownName. Control `jvm-om-type`.
+- **ObjectMethods' equals** follows makeEquals' guards: the same object is true and calls no getter; another instance of the
+  record class (`isInstance`, which a subclass's instance passes and null does not) is compared component by component, the
+  last getter first, because the guards nest from the first outward; anything else is false. hashCode and toString call the
+  first getter first, as before. Rows omEqualsSub, omEqualsSame, omEqualsNull, omHashBoom and the om*Order rows. Control
+  `jvm-om-equals`: getClass equality, the first getter first, as before.
+- **At the load** (`load-error`, after the final-superclass check, in classFileParser.cpp's order of check_super_class_access
+  and check_super_interface_access): a superclass of the program that is neither public nor of the class's package gives
+  IllegalAccessError "class C cannot access its [abstract ]superclass S", plus the module text. A superinterface like it gives
+  "... cannot access its superinterface I", the interfaces checked from the last. Rows superAccess*, ifaceAccess. Control
+  `jvm-super-access`.
+- **A circular hierarchy**: a class met again on its own chain of superclasses and superinterfaces gives ClassCircularityError
+  naming the class met again (rows superCircular*, ifaceCircular, superSelf). Bytecode/error's kind 11 is the class. Before
+  this, the lowering's hierarchy walk failed the whole run with a Go nil conversion. Control `jvm-circularity`.
+- superIsIface and implementsClass are HotSpot's lines, which the core already gave.
+- b2j's route, a judge, walked a circular superclass chain without end (`world-check`). It now refuses the class by name
+  ("its superclass chain is circular at C"); its line for silent-load is its own failure, like the JVM crop runner's
+  NoClassDefFoundError: Crb.
+- **aa590's reading of fd2f5324ed** (F1 to F5; F6 and F7 for the record only). Rows omComponentSelf on, pack hotspot-load-d.
+  - *F2, a reference component's equals* (`object-method!`): equalator's guards, `a == null ? b == null : a.equals(b)`, so the
+    component's own equals is called on the same object too (Lmj's equals false on itself: omComponentSelf=false) and a null
+    equals a null. It was Objects.equals, which tests the same object first. Rows omComponentSelf, omRecordSame,
+    omComponentNull. Control `jvm-om-component`.
+  - *F1, a simple name* (`simple-type`): MethodType's toString names a class by getSimpleName, so a member class by its
+    InnerClasses entry's simple name (`:simple-entry`, "" for an anonymous one) and a world class by the host's. It was the
+    binary name's tail after the last "/" ("Lmk$R"). Row omBadNested ("Bad method type: (R,R)boolean"). Control
+    `jvm-simple-name`.
+  - *F3, sealed classes* (`load-error`): a superclass or superinterface whose PermittedSubclasses does not list the class gives
+    IncompatibleClassChangeError "Failed listed permitted subclass check: class C is not a permitted subclass of S"; a
+    non-public subclass of another package, "Failed same package check: non-public subclass C is in package 'P' with
+    classloader 'app', and sealed class S is in package 'Q' with classloader 'app'" (classFileParser.cpp and
+    InstanceKlass::has_as_permitted_subclass's texts). Each before that super's access check: sealedBeforeAccess. The
+    attribute is read by the sealed class's own version alone, from 61, as HotSpot reads it (`:permits`): sealedOld, a subclass
+    of version 52, is refused too. Rows sealedListed, sealedPackage, sealedIface, sealedBeforeAccess, sealedOld. Controls
+    `jvm-sealed-load`, `jvm-sealed-version`.
+  - *F5, a world superinterface* not public (one of java.base's) gives the IllegalAccessError with the module text "(C is in
+    unnamed module of loader 'app'; I is in module java.base of loader 'bootstrap')". Row worldIfaceAccess. Control
+    `jvm-world-access`.
+  - *F4*: `load-error`'s docstring names the checks it makes now.
+- **The lambda edges** (silent-lambda's rows declInherited on, classes Lda to Ldh, pack hotspot-lambda-c and -c2, 12-24, and
+  declDefault on, classes Lea to Lef, aa590's run of its Lam.java, the classes renamed;
+  silent-lambda now 55 rows):
+  - The factory's texts name the handle's declaring class, as HotSpot's MethodHandleInfo does: an inherited method is its
+    declarer's, `Lda$B.nm:()String` (`declaring-of`). For a class owner its superclasses alone, the program's then the
+    world's declared methods, so a default method is the owner's (declDefault: `java.util.ArrayList.stream`); for an interface
+    owner its superinterfaces breadth first, the program's too (declSuperIface: `Leb$I.dm` for Leb$J extends Leb$I; aa590's
+    G2 on 7245ae051c, which walked a class's interfaces and named Collection). Kind 7's WrongMethodTypeException names the
+    receiver as the site types it, "found (AbstractCollection)String" (kind7World). Controls `jvm-lambda-decl`,
+    `jvm-decl-class-ifaces`.
+  - MethodType's names are getSimpleName's (F1's `simple-type`): nestedOwn "(In)Object", nestedNone "(Ldc$Nx)Object" (no
+    InnerClasses entry), nestedWorld "(Entry)Object". Control `jvm-simple-name`.
+  - A site whose types name a class no loader has throws NoClassDefFoundError at the site (`site-absent`,
+    `jvm-site-absent`), in the resolution's order: the call site's type, the SAM's, the handle's owner and its own
+    descriptor, the dynamic type, altMetafactory's markers and bridges; an array named by its text, `[LNope;`, its cause
+    the element's ClassNotFoundException. At the second execution the error comes again without its cause (indy-again).
+    Rows unknownParam, absentHandleDesc, absentHandleDescAgain, absentMarker, absentBridge, absentArray (aa590's G5 on
+    7245ae051c: the handle's descriptor, a marker, a bridge and the array's text were missed, the cause given each time).
+    Before, the lowering failed the program whole. Controls `jvm-lambda-absent`, `jvm-site-again`.
+  - altMetafactory's FLAG_SERIALIZABLE adds Serializable only when neither the interface nor a marker is one (serialPresent=1).
+    Control `jvm-lambda-serializable`.
+- **The judge's two named edges** (§49.10; item 6 of jvm-load-checks-1224): the first a row and a cure, the second named:
+  - *A thread a left-over thread starts* during a later run is its starter's run's: the lowered Thread.start of a Thread (a
+    subclass's too) records the starting thread's token's run as the thread's owner (`jvm-thread-start`), and `end-run!`'s
+    owner is the fallback. Programs silent-starter and silent-starter-next (sil-starter.ae, Yst): pStart's daemon A, alive at
+    the run's end, starts the daemon B during pNext's run; B is left over, silent-starter's, which records it (`:leaves`). Before,
+    "left-over thread silent-starter-next", which failed by that name. Control `jvm-thread-owner`, its run the two programs.
+  - *A task given to a worker another run started* that refuses after its giver's run, during a third run, stays blamed on
+    that run and the worker's, never the giver (§49.10, a known edge, named). Handing the executor a wrapper that carries the
+    giver's token, tried on 7245ae051c, was taken out (aa590's G1: the wrapper is not the task, so a ThreadPoolExecutor over a
+    PriorityBlockingQueue threw ClassCastException, `remove(task)` was false and the task still ran, `==` and instanceof were
+    false, shutdownNow's list held wrappers): the judge's naming is not worth a wrong answer.
+  - A control's third element may be a vector of programs, run in that order by the core, its result naming the left-over
+    threads' owners and the late refusals' [PROGRAM DURING].
+  - These rows' lines are by reading, no HotSpot run: each entry's value its own, the daemons ending with the JVM.
+- **Not cured, named** (aa590's reading of 7245ae051c, java's lines in its run, no row):
+  - a program class implementing a sealed interface of java.base (ConstantDesc) loads; java 26 gives
+    IncompatibleClassChangeError "Failed same module check: subclass C is in module 'unnamed module' with loader 'app', and
+    sealed class java.lang.constant.ConstantDesc is in module 'java.base' with loader 'bootstrap'" (the world's sealed
+    classes' permits are not read: stage 0's Class.isSealed answers false);
+  - a superinterface in a package java.base does not export (jdk.internal.access.JavaLangAccess) loads; java 26 gives
+    IllegalAccessError "superinterface check failed: class C (in unnamed module @...) cannot access class ... because module
+    java.base does not export ... to unnamed module @..." (only a non-public world superinterface is checked);
+  - altMetafactory's interfaces: java puts Serializable last and drops duplicates in its own order, which the lambda class's
+    getInterfaces shows; the core's order and duplicates are its own;
+  - a handle on a method that does not exist refuses the program by name; java 26 gives NoSuchMethodError at the site
+    ("'java.lang.String C.gone()'", its cause null).
+
+### 49.13 Kind 7's selected class (jvm-kind7-1224)
+
+A LambdaMetafactory site of kind 7 (REF_invokeSpecial) is called by the metafactory's class through invokespecial, so the
+method it reaches is the one invokespecial selects from the caller (JVMS 6.5, 5.4.3.3), whatever class the reference names.
+The lowering asked whether the reference named the caller, and named the method's declaring class from the reference
+(`declaring-of`). Main's k7 programs (19 sites over a small hierarchy, java 26's lines) found six differences, one silent:
+Kh named itself and only inherited m, which java 26 refuses (WrongMethodTypeException "(Kh)String but found (G1)String") and
+the core called ("G1.m").
+
+- `special-target`: for a class reference, the lookup starts at the caller when the reference names it, else at the caller's
+  direct superclass. It takes the first class up from there that declares the method, else the most specific default
+  method of those classes' superinterfaces, one that no subinterface's default overrides. An interface's reference is
+  `declaring-of`'s, its superinterfaces; an array's too.
+- The caller's own method is called as invokespecial (Kg). Another class's gives WrongMethodTypeException at the call, its
+  "found" type that class's: K3's G3 for a reference naming G1, Kc's A2 for A's abstract am, K6's I and K7's J for a default
+  through a class, Ke's Collection for ArrayList.stream, Kh's G1.
+- Program silent-kind7 (test/core/kernel/jvm_eval/sil-kind7.ae, class Zq7, 19 rows K1 to Kj): main's programs renamed (Main$X
+  as Q7X, Kn as Q7Kn), each line as the row prints it. On stage 0 it is host-seed, for Kj's BootstrapMethodError. Control
+  `jvm-k7-named`: the declaring class from the reference, the caller's own whenever the reference names it, as before (K3,
+  K6, K7, Kc, Ke differ, and Kh answers G1.m).
+- **Not cured, named** (main's 27 further k8 programs, aa590's run on b89c684dd5: 17 equal; in the other ten both
+  sides throw, the error or its text differing):
+  - *No single default to choose* (two of equal rank, or one that a subinterface declares abstract again): java 26's "found"
+    names the class that inherits the conflict, `special-target` one of the interfaces. The rule, if wanted: when the
+    candidates left are not exactly one, or an abstract redeclaration overrides the default, the first class of the chain
+    that has the conflict.
+  - *The selected method is abstract*: java 26 gives AbstractMethodError ("'java.lang.String A.am()'"), the core
+    WrongMethodTypeException.
+  - *The handle does not link* (a package-private method of another package, a superclass's private one, a static method, an
+    interface that is not a direct superinterface, a class that is no superclass): java 26 gives IllegalAccessError,
+    IncompatibleClassChangeError or IllegalAccessException at the linkage, the core LambdaConversionException or
+    WrongMethodTypeException. A handle's linkage for every kind is jvm-handle-link-1224's question.
+- Built as aa590 proposed (on jvm-load-checks-1224's reading), not ruled by the user.
+
+### 49.14 A handle's own linkage (jvm-handle-link-1224)
+
+A LambdaMetafactory site's implementation handle is a MethodHandle constant, and HotSpot resolves it before the bootstrap
+runs: the class, then the constant's tag against the class's kind (jdk26u's constantPool.cpp:1229), then the method as the
+kind's instruction resolves it (linkResolver.cpp, by way of MethodHandleNatives.linkMethodHandleConstant). The core asked
+none of this, and the metafactory took the method. jvm-handle-link-1224's table (27 sites, kinds 5 to 9, each on a method that
+is missing, of the other staticness, inaccessible, or of an interface where a class is asked and the reverse; main's HotSpot
+run, -Xverify:all and -Xint equal) found eleven silent answers: 5static, 5private, 5package, 5protected, 5iface, 6instance,
+6private, 6package, 6ifaceTag, 9private and 9class gave a value where java throws. 6none refused the whole program. Plain call
+sites already ask the same questions (method-link, field-link: an eight-row probe of invokestatic, invokevirtual,
+invokeinterface, getstatic and getfield of the wrong kind or an inaccessible member gave HotSpot's texts), so only the handles
+were silent.
+
+- `handle-link` (main's ruling: one place, the handle's resolution before the metafactory), in HotSpot's order:
+  1. the constant's tag: IncompatibleClassChangeError "Inconsistent constant pool data in classfile for class C. Method '...'
+     at index N is CONSTANT_MethodRef and should be CONSTANT_InterfaceMethodRef", or the reverse; N the MethodHandle
+     constant's index, read from the class file (`:mh-index`);
+  2. the method found (JVMS 5.4.3.3, 5.4.3.4; a constructor its class's own): NoSuchMethodError;
+  3. the access (5.4.4, `member-access`): IllegalAccessError, with the module text;
+  4. the kind's staticness: "Expected static method" (6), "Expecting non-static method" (5, 7), "Expected instance not static
+     method" (9);
+  5. kind 7's own (linktime_ and runtime_resolve_special_method): an interface that is not the caller's direct superinterface,
+     IncompatibleClassChangeError "Interface method reference: '...', is not in a direct superinterface of C"; the method
+     selected from the caller's superclass abstract, or none selected (an interface's abstract method alone),
+     AbstractMethodError. This is the second of §49.13's names, cured.
+- The error is thrown at the site, each time it runs. A world class's handle asks none of this, nor a selection that reaches
+  a world class other than Object.
+- Program silent-handle (test/core/kernel/jvm_eval/sil-handle.ae, class Zhl, 30 rows): the table's 27 sites, HotSpot's lines,
+  and three of kind 7 (k7abstract, k7miranda, k7indirect), their lines predicted from jdk26u's source and HotSpot's to the letter
+  (main's run of pack 2). Control `jvm-handle-link`: no check, as before (6none refuses the program again).
+- **Not cured, named**:
+  - *No single default to choose* (§49.13's first): the "found" type of k8's L5, L7, L8 and Lo. java 26 names the reference's
+    class (Q, Amb), `special-target` an interface. HotSpot's MemberName takes the selected method's holder
+    (methodHandles.cpp, init_method_MemberName), so L5's class is an overpass's (an abstract redeclaration over a default).
+    L7's Amb is not explained by that: X.dn is Amb's only default, as I.dm is D's in k7's K6, where java names I. Left open.
+  - *An IllegalAccessException of the Lookup* (k8's Lg: a kind 7 handle on a class that is no superclass of the caller): the
+    Lookup's own check after the VM's, its text naming a module by hash.
+- Built as main ruled the order and the one function; the kind-7 checks built as recommended (§49.13's names), not ruled by
+  the user.
+
+### 49.15 One resolution, its second round (jvm-handle-link-1224)
+
+aa590's reading of c8250f6242 (H1 to H6, about 100 sites and their ldc twins) and main's linkage table (jvm-link-loader-1224:
+222 rows, then 243, each a site, a handle, a plain call, new, a class instruction or a field, run twice beside java 26) found
+the core silent on program classes in 34 rows. Main's ruling: the silent ones first, on program classes, by one resolution
+for calls, fields, constructors, class constants and handles rather than a check at each place; cure what is cheap and
+name the rest. The resolution's parts, each asked by every instruction and handle that reaches it:
+
+- `resolves?` and `world-declares?` (JVMS 5.4.3.3 step 3, 5.4.3.4 step 4): a superinterface's method counts only when it is
+  neither static nor private, so an interface's static `I.is` named through a subinterface `J` or a class `C` is
+  NoSuchMethodError, by invokestatic and by a handle (H1). Control `jvm-iface-statics`.
+- `class-access-error` of the class a handle's reference or a class constant names, before the tag, the method and the
+  member's access (H2: a package-private class of another package; plain calls had it). Control `jvm-class-ref`.
+- `member-access` with the reference's class (reflection.cpp's verify_member_access): a protected member of another package
+  from a subclass of its declaring class is accessible only when static or when the reference's class is the caller, the
+  declaring class, a superclass or a subclass of the caller (H3: through a sibling class answered the method). Control
+  `jvm-protected-ref`. A constructor's access is asked at invokespecial `<init>` too, by plain new (protected from another
+  package's non-subclass, private outside the nest). Control `jvm-ctor-access`.
+- `default-conflicts` (defaultMethods.cpp's MethodFamily): for a class or an interface whose superinterfaces declare a default,
+  each interface method that no class of its superclass chain declares (neither static nor private), and that method's
+  maximally specific declarations. Two or more defaults: IncompatibleClassChangeError "Conflicting default methods: I.m J.m
+  ..." (every declaring interface in the walk's order). For a class, an abstract one alone (an interface that makes a default
+  abstract again): AbstractMethodError "Method C.KEY is abstract". invokespecial selects from the class it names, so it asks
+  these at the call. Control `jvm-default-conflict`.
+- No overpass is written into the class file (aa590's reading of 29e0f60f8b: HotSpot leaves overpasses out of reflection,
+  jvm.cpp's getDeclaredMethods0, so getDeclaredMethods and getMethod answered the overpass). javaklass does the processing
+  instead, on both roads, the class files' and the Java forms' (`conflicts!`, its third form after aa590's reading of
+  20512795f8):
+  - It runs for each class once its table is made, its superclass's first, and for a lambda's class once its own method is
+    in the table. Before that, a lambda of an interface that makes a default abstract again answered AbstractMethodError
+    (java 26: the lambda's value).
+  - Its walk is HotSpot's: the class, its superclass, then its interfaces, depth first, every superinterface once. Before,
+    it read the direct interfaces' tables, which missed a re-abstraction where the default came first (C extends S
+    implements J, S implements I) and a conflict below a more specific default (I, L and N2.m, N2 extending I).
+  - For each key that a superinterface declares and no class of the superclass chain implements, the family's maximally
+    specific declarations decide. One default: the class's entry, where a superclass's overpass held it. Two or more:
+    IncompatibleClassChangeError "Conflicting default methods:", naming every declaring interface in the walk's order.
+    None: AbstractMethodError "Method C.KEY is abstract".
+  - Each error is an overpass in the class's table alone: a method with bit 30, which reflection's tables do not list.
+    So Method.invoke meets it too (java 26: InvocationTargetException caused by the error), and select asks the same
+    notes.
+  - A conflict through an intermediate interface (I3 extends I1 and I2, C implements I3) is reached on the Java forms'
+    road too: their analyzer takes it, javac does not. java-klass's units p5k.Dm holds that road, with a lambda of a
+    re-abstracting interface.
+  - Controls: `klass:conflict` (none), `klass:conflict-via` (the direct interfaces alone) and `klass:reabstract` (no
+    AbstractMethodError).
+- `vtable!`: an interface's abstract method gives way to an interface's default, but a superclass's abstract method does
+  not. JVMS 5.4.6 selects from the superclass chain first, so an abstract method there is AbstractMethodError (aa590's ABC:
+  AB's abstract m, compiled apart, beside I's default, answered I). Control `klass:abstract-super`.
+- `jvm-get-method` (PublicMethods.MethodList.getMostSpecific): Class.getMethod on a program class asks the host first, which
+  keeps its NoSuchMethodException and a null receiver's NullPointerException. Then it takes the first of the class's public
+  methods of that name and those parameters whose return type no later one's is more specific. Of two unrelated
+  interfaces' defaults that is the first (SlR4: java 26 SlIa.dm, where the host's jrt kept the last, SlIb.dm: jrt's
+  GetMethod replaces on an equal return type too; window-getmethod-1224 cures jrt). Control `jvm-get-method`.
+- javaklass's `vtable!` (JVMS 5.4.6, the superclass chain first): a world superclass's method that is not abstract keeps its
+  slot from an interface's default, not only from an abstract method (aa590's find on jvm-link-loader-1224: `class L extends
+  ArrayList implements I`, I's default size(), answered the default). Control `klass:world-first`.
+- `lambda!`'s order (H4): the classes before the handle (the site's type, the interface method's, the handle's owner), then the
+  handle's own linkage, then the handle's descriptor's, the dynamic type's and the rest; an absent class in the third argument no
+  longer hides the handle's NoSuchMethodError. Control `jvm-site-order` (and `jvm-site-handle`, jvm-resources-1224's name of the
+  same order). Since the merge with jvm-resources-1224 this is `site-fault`, and the handle's error is thrown by `jvm-site-fault`:
+  at the first execution with its cause, at every later one again as a new error of its class without it (site-order's rows).
+- A field's handle (kinds 1 to 4, H5): its field's resolution first (`field-link`: NoSuchFieldError, its access), then
+  MethodHandles' own checks, IllegalAccessError with an IllegalAccessException of the same text as its cause: "expected a
+  (non-)static field: C.f/TYPE/KIND, from class D" (KIND the field's own) and "unexpected set of a final field". java's text
+  ends in the caller's module and its hash ("(unnamed module @...)"), which no row can hold: the row SlF2 cuts it, as the
+  condy's texts leave it out. Control `jvm-field-handle`. An ldc of a MethodHandle asks `handle-link` too.
+- Program silent-link (test/core/kernel/jvm_eval/sil-link.ae, class Zsl, 47 rows, the table's rows renamed Sl...): java 26's
+  lines (main's run of the pack hotspot-link, -Xint equal; SlF1's NoSuchFieldError stage 0's IncompatibleClassChangeError, the
+  host's reading; SlR1 to SlR4 the reflection of SlCq and SlCd, SlR3 and SlR4 the core's until java answers hotspot-link-3).
+  Main's 243 rows on the cured core: 14 silent where there were 34.
+- **Not cured, named**:
+  - *The Lookup's own checks after the VM's* (A23, B03, C02): a handle on a public static method of a public class declared in
+    a package-private superclass ("is not direct or cannot be cracked"), a protected constructor by kind 8 and a protected
+    static through a sibling by kind 6 ("member is protected: ..., from class C (unnamed module @...)"). The texts hold a module's
+    hash.
+  - *World classes* (A55, B04, B21, B22, P8, Q46, Q50, Q51, F30): List.of by a Methodref, ArrayList.of, ArrayList.size by an
+    InterfaceMethodref, Object.clone on a Cloneable program class from another class, and their plain twins. The core asks a
+    world class's members by reflection only where it must; a missing world method ends in core-refused (A49, Q47), a static
+    handle on String.length in NullPointerException (A50, Q48).
+  - *A package-private method behind invokeinterface* (Q63: java's IllegalAccessError at the selection; the core calls it).
+  - *Selection's receiver check of kind 7* (X8: java's ClassCastException at the invocation, the core's
+    WrongMethodTypeException).
+  - *An overpass's frame* (the pack hotspot-link-3's SlT1 and SlT2, not in the fixture): java 26's first frame of the
+    AbstractMethodError and of the IncompatibleClassChangeError is the overpass's own, `SlCq.dq:-1` and `SlCd.dm:-1`, since
+    classFileParser.cpp marks a method hidden only for @Hidden. On the core every throw's frames are the host's.
+  - *The verifier's invokespecial of an interface that is no direct superinterface* (Q68: VerifyError; the core answers).
+  - *AbstractMethodError's texts* (Q36, Q37, Q65): the core's runtime names `C.KEY`; java names the method or the receiver.
+  - *A world interface's default beside a program's*: not asked by `default-conflicts`.
+
+
+### 49.16 The class verifier (core-verify-1224)
+
+The core lowered a class file with no verification (JVMS 4.10): what its lowering could not type was refused by name, and the
+rest ran. `String f(Object o)` returning o printed 7 where HotSpot and the loader throw VerifyError.
+
+- **The loader's verifier is the core's.** `verifier-errors` (arbace.kernel.jvmeval, in `load-classes!`) gives each class file's
+  bytes to the host's `arbace.lang.BytecodeVerifier` (doc/classes/BYTECODE-SURVEY.md §5) before any class is lowered, as b2j's
+  `verify!` does; no second verifier is written. It needs a class for each name whose assignability it asks: the program's
+  classes are defined in a class loader made for this and dropped after. jrt keeps such classes in its weak registry alone, so
+  `Class.forName` finds the core's class of the name, which is defined later. A class whose loading fails (`load-error`) is not
+  defined; asked for, it throws its error.
+- **Its error is a linking's** (`link-error`): the class is defined as its stub (§49.10), and each instruction that initializes
+  it, or a class below it, throws the error, again at each; one that only loads it does not. An invokeinterface's operands, an
+  invokedynamic's and a lookupswitch's keys, which `invoke-operand-error` checks in HotSpot's words, keep those words when no
+  type error comes before them (each error's place, `:at`).
+- **A class with no symbolic form** (a branch into the middle of an instruction: `symbolic-of`) is declared from its form with
+  each code a return, so that the verifier's refusal is that class's error and not the program's end.
+- **Kept units and native images**: a class file has neither on the core's road. `load-classes!` lowers the bytes in each
+  process, and no verb of managed-compile takes one. If one is made, the unit is to be made after the verification, with the
+  verifier's source in its key: the answer depends on the class's bytes and on those of the classes it asks for, so on the
+  program's class files together.
+- **Cost**: 0.8 to 13 ms a program where the load takes 0.3 to 6.4 s (t2, 14 classes: 4.3 ms of 3,422; silent-lambda, 62: 7.4 of
+  6,375; silent-verify, 67: 12.8 of 6,110; stage 0, 2026-12-24).
+- **Held by** programs `silent-verify` (65 rows: joins, uninitialized objects, returns, the stack, lying StackMapTables, version 50,
+  subroutines, handlers, the classes asked for, where the error shows), `silent-verify-types` (the 19 of them that gave a value or
+  another exception before) and `silent-verify-jump` (2 rows); HotSpot's lines, java 26. Control `jvm-verify`: no class verified
+  (`returnObject=x`). The controls that drop a check the verifier makes too (`unverified-controls`) run without it.
+- **HotSpot beyond the JVMS, refused as java 26 does** (`silent-verify-init`; the user's decision of 2026-12-24, about 16:05 UTC;
+  JVS13 (a) keeps the rest, doc/classes/BYTECODE-SURVEY.md §5). HotSpot holds a handler to the frame after an `<init>` in its range
+  as well as to the one before it (verifier.cpp:1818, 2478, check_code.c's merge_into_successors); 4.10.1.4 and 4.10.1.9 have the
+  one before alone. So a handler over a constructor's own `super()` or `this()` is never type safe from version 50 on, and in an
+  older class file the constructor may not return from it; and a new's object cannot be initialized again there. And before
+  super() a constructor stores only a field its own class declares (verifier.cpp:2377, find_local_field; 4.9.2's prose), where
+  4.10.1.9's putfield asks only that the reference name the class. The core and the loader took both until then: 57 rows of
+  class-diff's round 2 (59 of its 207 events, 48 the handler's and 11 the putfield's), known rows no longer.
+  Control `jvm-verify-init`: no class verified (`ctorAgain52=caught`).
+- **The host's gaps are no class's error** (`silent-verify-jdk`; abf570's reading, on Ghidra's jars). The Go build's JDK has 7,797
+  of java 26's 27,546 classes, and of 55 of them a copy with another superclass (JComponent's is Object). A cut superclass is the
+  verifier's own table's (`CUTS`; `tools/jdkcuts` derives and compares it), so such a question has java 26's answer, a VerifyError
+  too. A class of the JDK's packages that the host lacks answers nothing: the question is taken for a yes and the rest verified; an
+  error whatever the answer stays the class's, and without one the class is not verified (a line on stderr, counted as refused).
+  The same of a program's class that needs one the host lacks. A lacking class outside the JDK's packages is
+  NoClassDefFoundError's, as HotSpot's. Control `jvm-verify-gap`: a gap the class's error (`saxUp52=java.lang.VerifyError`).
+- **Arrays** (the same rows): Object's clone may be called on an array (4.10.1.8; old compilers do); from version 50 on an array
+  goes for an interface only when that is Cloneable or Serializable (4.10.1.2), an invokeinterface's receiver too; an interface
+  may not call Object's protected clone on an Object. The loader had each otherwise.
+- **An older executable's verifier.** An executable built before this branch (stage 0 until the next seed) holds the older
+  verifier: `host-verifier` asks whether verifyMethod gives a String, and if not loads the checkout's
+  arbace/lang/BytecodeVerifier.ae under another name, interpreted (1 s a process; 0.5 to 16 ms a class). b2j's and the JVM crop's
+  routes have it at their build.
+- **Beside java 26 on Ghidra's jars** (8 of the reader's 10 groups, 12,663 classes, stage 0, 2026-12-24): 48 refused, each for a
+  class absent from the group's jars, java 26 failing on each too; no VerifyError on either side (before: 202 refused in the 10).
+- Not HotSpot's: the messages, which are the loader's; a StackMapTable that does not decode, VerifyError by the JVMS (JVS13 (a)). A
+  class the host cannot define is not verified: a line on stderr, and the count line's `verifier` as refused.
+- The rows found a fault in the loader, cured: `Bytecode/link` linked the superclass and not the superinterfaces (JVMS 5.4;
+  HotSpot's InstanceKlass::link_class_impl), so a class ran whose superinterface the verifier refuses.
+
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
 One C program has many roads through the core: ci's node program, the flat unit on its evaluator, the native emitter's image and
@@ -36290,7 +36725,8 @@ random programs ask what nobody did. The core gives one answer or the roads diff
 - **The wide run, by hand** (`bin/core-kernel c-diff --seeds LO-HI --roads ...`): Python, and gcc, rustc 1.99.1 and clang at their
   pins. gcc at -O0, at -O2 and under `-fsanitize=undefined` must agree, else the program is the generator's fault, dropped and
   counted. A road's refusal by name is no fault, counted by its reason. What a road leaves to a slower tier is counted beside its rows
-  (`tiers`, enum-bool-1224): cgo's functions left to cf2g with each reason, the native images' functions and steps left to the evaluator (native-floor's count); the other
+  (`tiers`, enum-bool-1224): cgo's functions left to cf2g with each reason, the native images' functions and steps left to the evaluator (native-floor's count) and how
+  many of its runs wrote a report, a run without one a fault (cpp-enum-bool-2-1224: it had left the count without a word); the other
   roads take a program whole or refuse it. A function on which cgo's raiser threw is a fault, though cf2g's code answers right (the control `threw`). A refusal is only what the product refuses by a class of its
   own: a throw, a tool's failure, an exit status, a file a road has no row of are faults, and a road that judged no program fails
   the run. `c-diff --controls` proves the judge: a row made a crash and a road's rows all made refusals each fail it. `test/core/diff/reduce.py` makes a program that differs
@@ -36298,8 +36734,10 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   100 on the dear ones (rustc, the native emitter).
 - **The kept check** (`bin/core-kernel c-diff --kept`, the step `core-kernel-c-diff`): `test/core/kernel/c-diff-kept.c`, nine
   seeds that each found a fault, against `c-diff-kept.gcc` on ci, the evaluator and the native emitter, then a control a road that
-  must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults). No Python and no compiler of C: a step of the
-  gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
+  must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults,
+  run with the loader's rule of two slots in one register left out, `flatrun --native-two-slots off`; with it in, the loader
+  refuses the functions the mutant changed and the floor rises, native-check-share-1224). No Python and no compiler of C: a step
+  of the gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once
@@ -36450,18 +36888,26 @@ whose value has another type than its parameter fails ([temp.deduct.type]/20). `
 A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
 template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
 
-**Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
-ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
-`int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a member function's `&` or `&&` against the object's category; `&A::b` of a
-bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
-that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
-`int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
-literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's.
+**One limit is silent**: the initializer of a variable at namespace scope, and of a static data member, is analyzed after the whole file, so
+that a class defined after the variable counts as complete in it. `struct B; constexpr int k = a((B *)0); struct B { int i; };` with an `a` that
+asks `sizeof(T)` in a default template argument gives the answer of a complete B (1 for g++'s 2); the member is refused by name. To analyze
+each at its declaration changes the order of instantiation in every module.
 
-Silent in any program, for the next branch: a partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a
-closure's or a local class's body, which does not judge who asks: it says yes to any private member.
+**Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `requirements-answered-3.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
+function template of a friend function's name, or in a local class; too many initializers for `new T[n]{...}`, and its bound's conversion; a prvalue cast to
+an lvalue reference; `?:` of an object beside `0`; an explicit conversion function with a qualification conversion after it; `new auto(x)`; a string
+literal for a `char *`; `decltype((f))` of a function. A template-id's call takes no function that is no template. A member's `noexcept(e)` is judged
+when its class is finished, and a special member's or a destructor's own specification is derived ([except.spec]/7 to 11): before, a growing
+`std::vector` moved objects whose move may throw, where g++ copies. A compound requirement's `noexcept` asks the same, had been
+taken for true, and `throw`, `dynamic_cast` to a reference, `typeid(*p)` of a polymorphic class, `delete` and the destructors of an
+expression's temporaries count. A subobject's constructor counts without its default arguments, as in g++ and clang++, though [except.spec]/7.2 has
+them. Those destructors are accessible to who asks, or the requirement is false. The object expression before a static member or an enumerator is
+evaluated (`static-member-object.cpp`): `mk().s(1)` had never called `mk`. A range-for binds an array's range once
+(`range-for-once.cpp`): `for (int x : f())` had called `f` twice. What is
+resolved with a template's parameters unbound, a constraint's types for a function's name or a base to see whether it is dependent, fails no
+requirement (`constraint-alias-decltype.cpp`, `dependent-base-decltype.cpp`): `std::permutable<int *>` had been false. A defaulted `<=>` asks each subobject
+once (`spaceship-once.cpp`). A built-in relational operator goes before a rewritten `<=>`
+([over.match.best.general]/2.8).
 
 **Members that differ in their requires-clauses alone** (cpp-diff-4-1224) are functions of their own: a call takes the more constrained
 ([over.match.best.general]/2.6), its name the one clang 23 gives, and a definition outside the class is the member's whose clause it repeats; one whose
@@ -36477,6 +36923,27 @@ outside a requirement what g++ builds is built (the sample new-undeletable). g++
 - `requires(X *p) { delete p; }` where X's destructor is virtual and its operator delete private ([class.free]: the access is checked statically);
 - `requires(void *p) { delete p; }` ([expr.delete]/1: a pointer to an object type);
 - a concept that names a private member, asked for first inside the member's class or by its friend: a concept's answer is one ([temp.constr.atomic]/3).
+
+**An implicit copy or move calls its members' own** (cpp-implicit-copies-1224). The implicit move constructor is trivial when the bases' and the
+members' moves are ([class.copy.ctor]/11). It had taken the copy constructor's triviality, and a class that declares a move constructor and no copy
+counts as copied by its bytes there, its copy deleted only in the checker: the members of such a class were moved by their bytes, their constructor
+never called, and an owning pointer was freed twice. (`std::unique_ptr` deletes its copy by name and was right.) A constant evaluation's implicit
+copy, move or assignment runs the members' own constructors and assignments (ce-memberwise), where it had taken the object's value; the code
+generator evaluates an implicit assignment too, refused before. `is_trivially_copyable` asks all four copy and move members and the destructor
+(trivially-copyable?), `is_trivially_constructible` and `is_trivially_assignable` the member the argument takes (nontrivial-member?): the copy
+constructor had answered for all of them, so std::vector moved such elements by memmove. Where g++ 15.2 and clang++ 23 differ, a class whose copy
+is defaulted and so deleted by a member, `struct { U u; CP(const CP &) = default; }`, is trivially copyable as clang++ has it. In the checker a member
+array of more than 256 elements whose class is not copied trivially is no constant. Rows: silent/implicit-move and silent/implicit-copy-constant.
+
+**A cast to a reference binds as a declaration does** (cpp-implicit-copies-1224; [expr.static.cast]/4, [expr.cast]/4). A static_cast or
+a C-style cast to a const lvalue or an rvalue reference, `(const unsigned &)i` of an int i, binds what `const unsigned &r(i);` binds: a
+temporary of the converted value for another scalar type or a class with a converting constructor, what a conversion function returns
+for a class that has one (cast-ref-operand). It had been the operand's own bytes: a later change of i showed, and `(const long &)i` read
+past it. The temporary lives as long as the reference it initializes, in constant evaluation too. The operand itself, as before: the
+same type but for qualifiers, a base or a derived class, a reference that is not const, and in a C-style cast whatever no declaration
+converts (an explicit constructor, an int as an enumeration, a pointer to another type). Row: silent/cast-ref-temporary (g++ 15.2's
+output, clang++ 23's too). Not judged: the checker takes a static_cast to a reference that no declaration makes,
+`static_cast<unsigned &>(i)`, which both compilers refuse.
 
 **A friend is an entity** (cpp-friends-1224), the same for the checker and the code generator, which had matched a friend function by its name alone
 (`n::is` counted as the befriended `::is`) and a friend class by its name. A friend function is known by its scope, the namespace or the class whose
@@ -36606,8 +37073,7 @@ exception that g++ and clang++ share: a class's field cast to a reference to its
 base, is the field itself (`const Q &r = static_cast<const Q &>(s.q);` binds it), while a cast to an lvalue reference to its base
 binds as a declaration does. A C-style cast of a class takes static_cast's rule (g++'s `(const Q &)s.d` a temporary, `(Q &)s.d`
 refused); `reinterpret_cast` takes the field, as g++ does, and so does a C-style cast of a scalar to a reference to its own
-type; to another scalar type, `(const unsigned &)s.d.i`, g++ makes a temporary of the converted value, where ours still binds
-the field (a99929's c05.cpp, its cure on cpp-implicit-copies-1224). A `?:` operand converted to its own class more qualified is
+type; to another scalar type it binds a temporary (above, cpp-implicit-copies-1224). A `?:` operand converted to its own class more qualified is
 bound directly (`y ? static_cast<const M &>(a.m) : a.m`, both compilers), while two packed lvalues of one type make a packed
 one. It also covers the
 range-based for's `auto &&__range`, a by-reference init-capture, and the parameter of `std::move`, `forward`, `as_const` and
@@ -36621,6 +37087,14 @@ values; main's bound the field in silence) or refuses them (-copy, -copy-local).
 refuses ("a member less aligned than its type", silent/packed-ref-temp.refused, g++'s run in its header). `decltype(take(s.i))`
 is taken still, the operand's binding not judged. diag.ae's earlier walk stays for the class copies sema does not make
 (ext/packed8.C, other/crash-4.C); a line both report counts once.
+
+**An implicit copy is judged alike by the checker and the code generator** (cpp-implicit-copies-1224; built as recommended, not ruled
+by the user). [class.copy.ctor]/14 copies each member as a declaration initializes it, so an implicit member that would bind a packed
+field to a constructor's parameter is marked in both modes (packed-bind's :packed-bad). The checker reports it at the class, once, where
+the member is used, as g++ does (cx-packed-bad!); it had called the copy deleted, at each use. Neither an unused one nor one a trait or a
+requirement asks about (`*cx-requirement*`, bound by template.ae's works?) is an error. A class whose members copy from `X(X &)` alone has
+the implicit copy `C(C &)`: unused it is no error, from a const object it is refused, and it runs each member's own constructor. Rows:
+checker-right/packed-copy-unused with wrong/packed-copy-used, -copy-of-member and copy-nonconst-from-const; silent/implicit-copy-nonconst.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
@@ -37042,7 +37516,8 @@ Each cure has its control, a program of jvm-eval's (bootstrap-meanings, test/cor
 unchecked: `x5,x5,`). After the cures only the programs they touch were run again (36 for D1 and D2, 19 for C1); the others'
 lines are the first run's, the lowering of their statements unchanged (as CF-8).
 
-**The verifier** (main's ruling: what the core does with a class the verifier refuses is a choice; a named limit, counted, no
+**The verifier** (until core-verify-1224, §49.16: the loader's verifier now runs, the mask is gone, and an event that is not
+HotSpot's VerifyError is a fault; the counts below are the round's own. Main's ruling: what the core does with a class the verifier refuses is a choice; a named limit, counted, no
 verifier built): a program holding refused classes (`$NVk`) has HotSpot's VerifyError events masked, counted by name (the
 generator's fault when the VerifyErrors are not exactly the refused classes' first uses). The masked events' values on the core
 are not stable from run to run (an uninitialized object's identity hash, Cduninit_82 rows 1 and 2), which is why they are masked
@@ -38219,6 +38694,11 @@ Renewed at native-wasm-arm64-1224 (arm64, 2026-12-24), on native-windows-1223's 
 (72,999 lines, 9.1 s; arbace/kernel/asm/run.ae moved since, and some of the lowering's constants with it), its image 91 units native and none refused, the
 floor `91 native, 83 entered; 313 steps (core.call 108, core.call-indirect 6, core.return(ret) 4, flat.atomic-load 3, flat.atomic-store 3, flat.copy 5, flat.load 101, flat.store 83)`,
 held by two runs; the emptied table raises it to 54,310 steps, the image without bin by num.int alone (5,182; 5,495 steps).
+amd64's lines (mach-spin-floor-1224, amd64, 2026-12-24): `spin-leaf.amd64`, lowered whole in the same way and its image by
+`arbace.kernel.native emit UNIT IMAGE --isa amd64`, gives `88 native, 78 entered; 348 steps (core.call 102, core.call-indirect 6, core.return(ret) 4, flat.atomic-rmw 4, flat.copy 5, flat.load 122, flat.store 105)`;
+zlib-example's two cases (6,687 and 6,669 steps) and minigzip's twelve (244 to 12,142) have theirs too, each held by a second run with its controls. The images are made
+without `--regs`: with `--regs loop` spin-leaf's floor is another, 132 steps, and the control without bin fails. spin-load and
+spin-lock have no line: of the three the smallest alone is held, as on arm64. Built as recommended, not ruled by the user.
 A case that is not equal has no floor line: its row says "no floor (the case not equal: a floor is held on an equal case alone)".
 The floor's controls run on the first case equal natively, its floor held; when none is, the run says "control skipped: no case
 equal natively (the floor's controls)" (a300's NF5; the run already fails by its rows). A first record is appended by renew
@@ -38254,6 +38734,113 @@ What the templates leave here is a measure for whoever writes them, not a cure o
 (ctl-0's in a loop, 24 at run time against the 5 its pin counts in the table), and mem-2's narrow loads and stores (flat.load-bits
 and flat.store-bits). Failing first: the 20 lines "no record" and both controls (18:19 UTC); after, passed (18:20-18:21), and the
 mutant holding without bin's control to another rise's words (refused-load) fails by that control.
+
+### 58.7 The random roads on this host's processor (arm64-random-1224)
+
+The random checks with a native road emitted amd64's images on every host (`--isa amd64`), and judged them by the output alone,
+which an image of an emptied template set passes (above). Each now emits for this host's instruction set (`uname -m`) and holds
+its floor, a family's kinds (`nf_allow`), with the image of the emptied set as its control (its output the evaluator's, equal,
+and the run failing by a kind not recorded):
+
+| check | the key | its control |
+|---|---|---|
+| c-diff | `random c-diff ROAD`, ROAD native, native-loop, llvm0-native, llvm2-native | `--controls`: floor, floor-empty (CDIFF_NATIVE_WITHOUT) |
+| cpp-diff | `random cpp-diff ROAD`, every `*-native` road | `--controls` under CPPDIFF_FROM: floor, floor-empty |
+| crt-diff | `random crt-diff native` | `--controls`: floor, floor-empty (CRTDIFF_NATIVE_WITHOUT) |
+| flat-diff (random seeds) | `random flat-diff FAMILY` (`fd_random_floor`) | on the first seed natively, each family's run |
+| mlir-flat diff | `random mlir-flat diff FAMILY` (`diff_floor`) | on the first report's unit, each run |
+| passes-diff `--floor NAME` | `random passes-diff NAME` | on the first text, each run |
+| llvm-native `--runtime --from` | `random llvm-native rust-pack` | on the first program emitted |
+
+A family with no record fails by "no record" and writes the line it would record (`nf_observed`, nf_allow's own form: a call's
+cuts as `cut past T`), read before it is recorded (`bin/core-kernel native-floor renew --rise FILE KEY`).
+
+**Another host's programs, held by their list alone.** A host that runs no Python and compiles no C or C++ (arm64's VM) runs the
+programs another host generated and judged: CDIFF_FROM, CPPDIFF_FROM, MANAGED_DIFF_FROM and llvm-native's `--from` take a
+directory of the parts (the programs, the oracle's answers, the IRs) and its `lawful.sha256` (sha256sum's form), which alone holds
+them (`bin/lib/core/pack-held.bash`): its line of the generator (gen.py, gen_cpp.py) the checkout's own, every file listed and as
+listed, every listed file there; else nothing runs. A program is named by its file and its digest, never by drawing its seed
+again: no python3 is called (each run's controls put one first on PATH that marks any call; none was). A pack whose generator
+moved is refused whole (the Rust pack after rust-front-diff-4-1224, the C and C++ packs after gen-seeds-1224's second drawing).
+
+**Figures, arm64** (main's packs; each line read before it was recorded):
+
+- C (100 programs, 20 families, gen.py's 5001-5005), at 9f6b3b89f3's tree with these cures: ci and native-loop 100 of 100
+  equal (7261 native, 81 entered, 286 steps: core.call 169, core.call-indirect 60, core.return(ret) 40, flat.zero 17, the last
+  inits' and mix's); exe 100 of 100; llvm2-native 95 equal, 1 refused by name (floats.5001_5005: direct/vector:
+  llvm.fmuladd.v2f64; 10544 native, 90 entered, 282 steps). native-loop again at 4f1f8e8847 merged: the same line.
+- C++ (100 programs, gen_cpp.py's eh, virt, mptr, life, statics, 5001-5020): own-native and own-eval 100 of 100 at
+  9f6b3b89f3's tree (own-native 10971 native, 808 entered, 18553 steps; flat.load 13784, eh's 8158 of them); own-native's
+  sample at 4f1f8e8847 merged (a file a family, 50 programs) the same kinds; clang0-native, clang0-eval, clang2-native and
+  clang2-eval 100 of 100 each at 4f1f8e8847 merged (clang2-native's kinds add flat.copy).
+- flat-diff, seeds 300-309 of its 11 families by ci and native-loop at 9f6b3b89f3's tree: 0 faults; the sample at 4f1f8e8847
+  merged (300 and 305) within each family's kinds.
+- wasm-diff, seeds 300-319 of ctl, mem, num, flow, exn on the flat route: 623 verdicts equal, `random wasm` :arm64 held in all
+  five; the sample (300, 305, 310, 315) held.
+- mlir-flat diff, seeds 301-315 of int, scf, cf, memref, vector, linalg, float: all equal, 0 refused; int, scf and cf 11 to 14
+  steps of core.*; float 692 (core.call 614, num.conv 32, num.float 44); memref, vector and linalg flat.load 1307, 1351 and 2679
+  beside flat.store and flat.load-bits.
+- crt-diff (main's gen_crt.py 53e1f560 list: all.1_15; its controls maps.1_15) natively at 0d8f2781f2 (083f700143
+  merged): 14 equal, 1 by a named limit (user-space-top), 0 differ; 15240 native, 38623 entered, 79713 steps (core.call 47723,
+  core.return(ret) 29230, core.call-indirect 589, flat.load 1453, flat.store 539, flat.load-bits 178, flat.copy 1). Its
+  controls: held; the emptied table's image equal (13, and 2 by a named limit) and caught by a kind not recorded (7,046,554
+  steps); the judge's eight and the list's five as before; python3 never called.
+- The managed packs (Scheme, Haskell, JS: own, eval, compiled), 100 of 100 each road, at 9f6b3b89f3's tree.
+- Rust: the pack's 20 programs threw at c-name, all, before its cure (BACKEND-PILOT.md §34.10); after it, main's small pack
+  (5 programs, rd7301 to rd7333 by 8, gen.py efcc4243) at 0d8f2781f2: the runtime 120 units emitted (21326 external names, 358
+  absent, 337 s), the 5 modules ok and run, each status 0 and the pack's output, natively 27366 functions (own or, of a unit,
+  all), 0 refused; its floor: 598 entered, 6675 steps (core.call 972, core.return(ret) 534, flat.load 3917, flat.store 464,
+  flat.load-bits 193, core.call-indirect 6 in line and 587 cut, every cut past 64), recorded as observed; the list's five
+  controls ok (2140 s). Then, by llvm-native-from alone on that run's nodes, recorded: the floor held; floor-empty, rd7301's
+  unit emitted without every kind, its output the pack's and its floor caught by a kind not recorded (12 min, its emit most).
+
+**arm64's loads and stores in the allocator.** memref's, vector's and linalg's flat.load and flat.store steps, and C++'s, sit in
+musl's malloc (alloc_group, queue, enframe, get_meta, calloc). By reading: access-window! (arbace/kernel/native/arm64.ae) tests
+in line the three windows held in registers, the stack's, the data's and the heap's, and the two spare windows (n/spare-windows,
+the context's words 29 to 34) only in the allocator's cold code (n/*cold*, set by `--regs block` or `loop`); these roads emit
+with `--regs off` (native.ae's default unless CORE_KERNEL_REGS), so an access to a fourth writable slab, malloc's mapped groups,
+takes the slow exit: an evaluator step. Not reduced here. Why amd64's runs show none is not known: the run under
+CORE_KERNEL_REGS=loop that would tell was not made.
+
+Built as recommended, not ruled by the user.
+
+**amd64's lines (2026-12-24, at fbd9a055a7's tree; recorded from the runs' observed lines, no run repeated after the record).**
+Recorded: `random c-diff native-loop` and `llvm2-native`, `random flat-diff` of the 11 families, `random mlir-flat diff` int,
+scf and cf. No amd64 line yet, so these roads fail there by "no record" (there is no older line, and no step of the gate runs
+them): cpp-diff's three, mlir-flat diff's memref, vector, linalg and float, crt-diff, the Rust pack; the final proofs renew them,
+each run followed by `bin/core-kernel native-floor renew --rise FILE KEY` (all under bin/heavy-lock):
+
+- `bin/core-kernel cpp-diff --roads own-native,own-eval --family eh,virt,mptr,life,statics --seeds 5001-5020 --bundle 10`, then
+  the roads `clang0-native,clang0-eval,clang2-native,clang2-eval`; FILE `.tmp/core-kernel/cpp-diff/native-floor.observed` (keep the
+  first run's before the second), KEY `random cpp-diff own-native`, `... clang0-native`, `... clang2-native`.
+- `bin/core-kernel mlir-flat diff FAM 301 15 15`; FILE `.tmp/core-mlirflat/diff/FAM-301/native-floor.observed`, KEY `random
+  mlir-flat diff FAM`, FAM memref, vector, linalg, float.
+- `bin/core-kernel crt-diff --roads native --seeds 1-15 --jobs 3`; FILE `.tmp/core-kernel/crt-diff/native-floor.observed`, KEY
+  `random crt-diff native`.
+- `CORE_KERNEL_WORK=.tmp/core-kernel/llvm-native-rspack bin/core-kernel llvm-native --runtime --from .tmp/a64pack/rust-small`
+  (the main checkout's pack); FILE `native-floor.observed` of that work directory, KEY `random llvm-native rust-pack`.
+
+Not run on amd64 either: the floor controls after the records (c-diff, cpp-diff, flat-diff, crt-diff `--controls`).
+
+### 58.8 The functions left to the evaluator, by name (native-refused-count-1224)
+
+A function the emitter refuses (`refused`), the loader refuses (`refused-load`) or an entry turns away (`refused-entry`) runs
+whole on the evaluator, and its output is the evaluator's, so the comparison of outputs does not see it. `nf_not_native REPORT`
+says a report's such functions, a word per verdict with each function by name and its reason, `not-native:VERDICT N (NAME: WHY;
+...)` (a reason's `;` written `,`, its parentheses `[]`), and nothing when all are native; `nf_stated REPORT STATED` holds that
+to a statement, the names and reasons compared, not the count alone, so that a count that stays 1 while the function changes
+fails. The holds, each failing on one function refused whole (`emit --refuse`, the evaluator's output all the same) before it:
+
+- llvm-native's rows and --runtime's: none, unless the list's line `ID not-native:...` states them (no row states any today);
+  the control, llvm-bits's image again with the first function its run entered refused (`__libc_start_main`, 2026-12-24);
+- native-sample's eleven judged rows: none; the control, native-sample's image again with `main` refused;
+- mlir-flat's `run LIST native`: none, a random program stating nothing; the control, the first program's image with `main`
+  refused;
+- managed-wasm's run of managed-wasm.txt (and its sample): no unit refused, each named by its module (`mw_left`; its census, 78
+  units compiled of 78); the control, managed-wasm-call.wast's first unit marked refused (`MW_REFUSE=1`), every row the
+  evaluator's. An `--only` list's run (wasm-diff's random scripts) is not held.
+
+Built as recommended, not ruled by the user: the managed-wasm hold, by unit and not by function, the compiler refusing units.
 
 ## 59. Real programs' IR through the direct emission (llvm-direct-real-1223)
 
@@ -38616,3 +39203,26 @@ a compound literal nothing uses is a value, evaluated for its effects (rustc's E
 
 The order of an assignment's place and value (`arr[ix] = fi () + 1`), left here, is c-assign-order-1224's (doc/c/SPEC.md §13.3). Built as
 recommended, not ruled: `__atomic_test_and_set` of a char holding neither 0 nor 1 answers 1, where gcc gives the byte.
+
+## 63. The options a driver takes (options-silent-1224)
+
+An option that changes what a program means is modelled, or refused by its name; none is dropped (the coordinator's class, after
+-traditional-cpp; built as recommended, not ruled by the user). C had this since its allow-list (arbace.repr.c.host/option-rules).
+
+- **C++**: `unread-options` of arbace.repr.cpp.host names the options C's list calls modelled that C++'s own readers did nothing with, each
+  by route (`:pp`, `:read`, `:run`) and by the standards at which it is not the default: -funsigned-char, -f[no-]char8_t, -faligned-new and
+  -fsized-deallocation in every spelling, -fconcepts below C++20, -isystem and -idirafter, -fno-elide-constructors, -ftrapv, ...
+  `read-options` reads a line as gcc's driver does (aliases, separate arguments, the last of a family) and gives the refusals; the
+  preprocessor, the native read and the code generator ask it. -Os and -Oz define __OPTIMIZE_SIZE__. The run lists keep these options.
+- **The standard decides the allocation functions**: the sized forms of operator delete are usual ones from C++14, the aligned forms
+  of new and delete from C++17. Each standard had called both (rows silent/std-alloc-11, -14, -17).
+- **Haskell**: `assert` is `assertError` where GHC checks it (header.ae's `asserts-checked?`: -O and -fignore-asserts not), as
+  GHC.Tc.Gen.Head's tcInferId replaces it (typecheck.ae's checked-assert; the call stack's entry stays named assert): `assert False x` was `x`.
+  The own libraries above base are compiled with their asserts ignored, as GHC's installed ones (libcheck.ae's unit-flags); ghc-internal and
+  base check them, as GHC's -O0 reference does. A do block of more than one statement under ApplicativeDo is refused, and so are -F, -pgmF, -fplugin,
+  -prof, -fhpc, -forig-thunk-info, -finfo-table-map and -fcheck-prim-bounds, on the command line or in OPTIONS_GHC.
+- **Readers**: `repr-rust read` (--cfg, -Z, -C), `rsi run --front mir` (any option of rustc, any edition but 2024), `repr-ocaml read` and
+  `repr-mlir read|print` refuse an option they do not have.
+
+test/gate/options-silent-test.bash holds each, with a control. Limits: Python's -S is taken and does nothing (sys.flags.no_site stays 0,
+the site's builtins stay), and goi runs a program of $GOROOT/test as written whatever -gcflags or -tags its action gives (GOI-SPEC.md says so).
