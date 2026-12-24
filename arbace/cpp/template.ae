@@ -3689,6 +3689,11 @@
                             ;; non-type parameter ([temp.deduct.type]'s array bound deduces a value), as ext/vla2.C states GCC's
                             ;; behaviour: "no matching function", sure; a constant bound against it the slice's unknown)
                             (:vla A) (if (and (map? n) (= :tparam-v (:k n)) (= tid (:tid n))) (sure!) (unsure!))
+                          ;; (cpp-concepts-table-1223, the code generator: an array of unknown bound has no bound to deduce, so
+                          ;; `_Tp[_Size]` does not match `T[]` ([temp.deduct.type]/8's type[i]): barrier.use's extent-like partial
+                          ;; specialization had been matched with N nil, a NullPointerException at value-arg)
+                          (and (map? n) (= :tparam-v (:k n)) (= tid (:tid n)) (nil? (:n A)) (not (sema/checking?)))
+                            false
                           ;; a dependent bound: the array's size deduces the non-type parameter (DeducedFromArrayBound)
                           ;; (cpp-shared-ptr-1223: an array of unknown bound has none to deduce, `T[N]` no match for `int[]`; the bound had
                           ;; been deduced with no value, <memory>'s __sp_is_constructible<_Up[_Nm], _Yp> for shared_ptr<int[]>)
@@ -3909,6 +3914,9 @@
   the call's typed arguments after the explicit ones, each parameter's P and A adjusted (adjust-for-deduction) and
   matched (deduce-by-type-match); nil when deduction fails."
   [t explicit args]
+  ;; (cpp-concepts-table-1223, the code generator: a candidate's deduction, its symbolic signature among it, is no decltype's own
+  ;; operand: its decltypes' failures not the decltype's whose operand calls it, sema/*dt-own*)
+  (binding [sema/*dt-own* nil]
   (let [sig (sym-sig t)
         all (:ps sig)
         pk (when (= :pack-exp (:k (last all))) (last all))
@@ -4186,7 +4194,7 @@
                                          (= 1 (count (filter #(= i (bare-tparam %)) all)))))
                             @nondeduced)
                   (sure!))))
-            r)))))))
+            r))))))))
 
 (declare instantiate-fn)
 
@@ -4539,6 +4547,16 @@
                                                      (more-specialized-fn? (:tid ta) (:tid tb) n))
                                                    (and (:guide a) (:guide b) (not (more-specialized-fn? (:tid tb) (:tid ta) n)) (guide-better))))
       (and ta (not tb)) false
+      ;; (cpp-concepts-table-1223: [over.match.best.general]/2.6, two non-template functions with the same parameter types,
+      ;; the one with a trailing requires-clause (satisfied, since declared) more constrained than the one without
+      ;; ([temp.constr.order]/3): iota_view's iterator's `_Iterator operator++(int) requires incrementable<_Winc>` over its
+      ;; `void operator++(int)`, whose choice had made incrementable, forward_iterator and forward_range false for
+      ;; iota_view<int, int>; two constrained ones stay unordered here)
+      (and (not (:guide a)) (not (:guide b)) (= (:cls a) (:cls b))
+           (= (map abi/unq (:ps (:ty a))) (map abi/unq (:ps (:ty b))))
+           (= (select-keys (:ty a) [:cq :vq :refq]) (select-keys (:ty b) [:cq :vq :refq]))
+           (some? (:trailingRequiresClause (:node a))) (nil? (:trailingRequiresClause (:node b))))
+      true
       :else (guide-better))))
 
 ;; ---------------------------------------------------------------------------------------------

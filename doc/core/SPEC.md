@@ -35394,6 +35394,94 @@ operand not substituted when the first decides ([temp.constr.op]/3-4). In `A || 
 fails is false and the other decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++ has it; in the checker each operand is
 judged with its own explanation, told when both fail (cpp-diff-3-1223).
 
+**A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
+recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
+rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an
+integer converted to long double folds to the x87 constant itself, whose 64-bit significand holds every 64-bit integer
+(`constexpr long double ld = 9007199254740993LL`); a class with bit-fields folds byte by byte, each field's low bits at
+its bit offset (const-conv's `constexpr B b`). A constexpr variable whose initializer the code generator still does not
+fold, `constexpr long double x = 0.1L * 3`, is initialized at run time only when its dynamic initialization is ordered
+([basic.start.dynamic]/1), and then its store runs ahead of every other dynamic initialization of its unit, at priority
+100 below init_priority's lowest 101: its value depends on constants alone, so no reader sees zero, in its own unit
+(through a function an earlier initializer calls) or in another (row constexpr-ordered-early). Its destructor, when it
+has one, is registered at its declaration's place in the ordinary order, so the objects of its unit are destroyed in the
+reverse of their declarations, as g++ and clang destroy them (review CT4, row constexpr-early-dtor-order). It is refused by
+name (`:constexpr`) when its dynamic initialization would be unordered or partially ordered, a template's specialization
+or an inline variable, where a reader before its initialization had read zero (row constexpr-unfolded); and when its
+initializer reaches `__builtin_is_constant_evaluated()` or `if consteval`, in itself or in a function it calls, whose
+answer at run time is not the constant evaluation's (review CT3, row constexpr-consteval-refused). Limits: a unit's own
+`__attribute__((constructor(N)))` or init_priority at 100 or under, both reserved to the implementation, may still run
+before such a variable is initialized; a call through a pointer or a virtual call is not followed in looking for
+`if consteval`; and a constinit variable whose initializer is not folded is initialized at run time in its place in the
+order, not first.
+
+**Two more of the review's findings** (cpp-concepts-table-1223, review CT1 and CT2; built as recommended, not ruled by the
+user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code
+generator too, [temp.deduct.general]/11's "a size that is zero or negative" (`char (*)[sizeof(T) - 4]` of an int, row
+zero-bound-sfinae); elsewhere a zero bound stays GNU's zero-length array. `noexcept(e)` of a call of a lambda reads the
+lambda-declarator's own noexcept-specifier (`:lambda-nx`, `lambda-nx?`): after the parameter clause's balanced closing
+parenthesis and before a trailing return type, so a `noexcept` of a parameter's type (`void (*p)() noexcept`) counts not;
+`noexcept(e)` evaluated as a function's is (`noexcept(sizeof(int) == 4)`); a generic lambda's specializations carry it from
+their pattern (rows lambda-noexcept, g++'s 0 1 1 0 1 1, and lambda-noexcept-spec, g++'s 1 0 1 1 0 1 and 0 1 0). The call
+operator's type stays without `:nx` for the code generator, as before. And a trailing return type
+`decltype(sizeof(T) * 1.5)` is now refused at mangling ("a dependent decltype's a FloatingLiteral"), where the base had
+taken it as `size_t`, which was wrong: a limit, the dependent decltype's mangling of a floating literal not written yet.
+
+**Two limits the review found, older than this branch** (cpp-concepts-table-1223; built as recommended, not ruled by the
+user). The code generator takes a constexpr variable of a type that is not a literal type, its destructor not constexpr
+(`struct C { ...; ~C() { std::puts(n); } }; constexpr C c{...};`), which is ill-formed ([basic.types.general]/10,
+[dcl.constexpr]/6) and which g++ refuses; it is not refused yet. And a function template whose trailing return type
+`decltype(ar(t))` calls a function template with a deduced return type, its body instantiated while the signature is
+substituted (`template <class T> auto ar(T) { char c[sizeof(T) - 4]; ... }`), crashes the code generator, "PersistentArrayMap
+cannot be cast to Number" at abi/size-align from sema's analyze-node, at this branch's parent as here; g++ gives 7.
+
+**A lambda's noexcept-specifier among its clauses** (cpp-concepts-table-1223, reviews N1-N3 and N2a; built as recommended,
+not ruled by the user). `lambda-nx?` reads the specifier up to a trailing return type or a trailing requires-clause, which
+both follow it (`[](auto x) requires (noexcept(true))` and `requires Yes<noexcept(true)>` are not noexcept), and skips a
+requires-clause between the template parameters and the parameter clause, a requires-expression whole (`[]<class T>
+requires true (...)`, `requires requires (T t) { ... } (T x)`). A function type's own noexcept-specifier is the one at
+parenthesis depth 0 and before a trailing return type (`noexcept-of`): a parameter's `void (*)() noexcept` had made a
+generic lambda's specializations noexcept, through its pattern's spelling, and `auto get4() -> void (*)() noexcept` had been
+noexcept itself. The operand of a lambda-declarator's `noexcept(e)` is kept by the native parser as a function's is, by
+the source text the lambda's head spells (`f()`, not the implicit member access `this->f()`, review N2c), and analyzed
+with the lambda's parameters in scope (the call operator's, or a generic lambda's specialization's), so
+`noexcept(noexcept(...))` is judged from the analyzed expression, its implicit calls counted (review N2a): an argument's
+copy constructor, a user operator+, a conversion function, each not noexcept, make it false, their noexcept kin true; a
+member function of the enclosing class named unqualified, `[this]() noexcept(noexcept(f()))`, by its own specifier. The
+implicitly declared operator new of a new-expression, which the code generator had not counted, is potentially-throwing
+now (`noexcept(h(new int))`, functions' and lambdas' alike). An operand that cannot be analyzed is refused by name
+("noexcept operand with an implicit call not resolved"), never a guessed false. Rows lambda-noexcept-clauses (g++'s 1 0 0
+1 0 0 0 0 | 1 0 0), noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1), noexcept-spec-places (0 0 1 | 0 1 | 0),
+lambda-noexcept-member (1 0 | 1 0), lambda-noexcept-body (1 1 | 1 1: a body analyzed while the operand is, a generic
+lambda's specialization made for `noexcept(g(1))` and called after, is no part of it, review N2d) and
+lambda-noexcept-concept (1 1 | 1: nor a concept's satisfaction cached then, N2e; the strictness is the operand's own
+nodes', `*nx-strict*`'s docstring names the caches it cannot reach). Open, a call through
+a pointer or a reference to a function (reviews N2b and N2c; built as recommended, not ruled by the user): the code
+generator's function types carry no noexcept, so plain noexcept(e) counts every such call non-throwing, as at this
+branch's parent (`noexcept(gp())` of `void (*gp)()` 1 where
+the standard gives 0), and a lambda-declarator's operand counts it potentially-throwing (`noexcept(noexcept(fp()))` of
+`void (*fp)() noexcept` 0 where the standard gives 1, the parent's answer); neither specializations (`t(fp)` then
+`t(gp)`), the library's traits (`is_nothrow_invocable_v`, `noexcept(declval<F>()())`, `add_pointer_t`), a conditional's
+composite pointer type ([expr.cond]/7) nor a noexcept-specifier with a non-literal operand (`noexcept(sizeof(int) ==
+4)`, `noexcept(B)` of an alias template's `FB<true>`) tell the two types apart, nor, in a lambda-declarator,
+`std::is_nothrow_invocable_v<NxF>` of `using NxF = void (*)() noexcept(noexcept(gp()))`: true where the standard gives
+false (the parent's false only its lambdas', none noexcept with an operand). A mark in the type's metadata (N2b) was
+tried and withdrawn: the code generator's noexcept and plain function types are equal maps, so the first made lent its
+mark to the other. The cure, noexcept in the function type's value with the function pointer conversion, the composite
+pointer type, the specializations' keys and `Do` in the mangling, is cpp-noexcept-type-1224's. Limits: an operand with
+`->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument that
+calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a requires-clause,
+`[](auto x) -> int requires (...)`, refused "no operator()"; and a requires-expression or a concept-id in a
+noexcept-specifier (`noexcept(requires { x + 1; })`, `noexcept(Inc<decltype(x)>)`) false where the standard gives true,
+at this branch's parent alike.
+
+**A requires-expression in a template argument is a limit** (cpp-concepts-table-1223; built as recommended, not ruled by
+the user). `typename enable_if<requires { requires NL<T>; }, int>::type = 0` leaves the template viable whatever `NL<T>`:
+in the code generator template.ae's text evaluator of a non-type template argument gives "not a constant: requires", and
+were the argument handed to sema's evaluator, the nested `requires NL<T>` would still be "a dependent concept-id", its
+concept-id not evaluated after substitution. A requires-expression in a constraint, a requires-clause or a variable
+template's initializer is judged as the rows above show; this one is outside the table's rows and is left to a later branch.
+
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load

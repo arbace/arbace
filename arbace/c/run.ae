@@ -437,6 +437,24 @@
                :when m]
            m))))
 
+(defn cflags-refusals
+  "ci-cflags-1224: for each corpus of IDS in the manifest MAN, the lines of the record REF (test/c/ref-gcc15.edn's maps)
+  whose :cflags are not the manifest's: a file of :cflags whose line was recorded without them (or with others, or has no
+  line), and a line with :cflags the manifest no longer gives. A flag dropped from either side is named, not run past."
+  [man ref ids]
+  (let [recorded (into {} (map (juxt :id identity)) ref)]
+    (vec (for [id ids
+               :let [c (first (filter #(= (:id %) (keyword id)) (:corpora man)))
+                     own (into {} (for [[f {:keys [both ref]}] (:cflags c)]
+                                    [(str id "/" f) (str/join " " (concat both ref))]))]
+               k (sort (distinct (concat (keys own)
+                                         (for [r ref :when (and (:cflags r) (str/starts-with? (:id r) (str id "/")))] (:id r)))))
+               :let [want (get own k)
+                     got (:cflags (recorded k))]
+               :when (not= want got)]
+           (str k ": test/c/corpora.edn's :cflags are " (pr-str want) ", test/c/ref-gcc15.edn's line has " (pr-str got)
+                " (bin/ci record-ref --corpus " id " --only)")))))
+
 (defn- judge
   "judge WORK REF DIVERGENCES [--record] CORPUS...: each program's result against gcc's run and the classes, and against
   the committed record (compare-record; a recorded refusal that now passes is stale, refusal?)."
@@ -534,10 +552,13 @@
       (System/exit 0))
     "judge" (judge args)
     "corpus-counts"
-    ;; corpus-counts ROOTS ID...: each corpus's :count against its files (count-refusal), the refusals printed; exit 1 on any
+    ;; corpus-counts ROOTS ID...: each corpus's :count against its files (count-refusal) and its :cflags against the record's
+    ;; (cflags-refusals), the refusals printed; exit 1 on any
     ;; (bin/ci check and check --aot, after the lists)
     (let [[roots & ids] args
-          ms (count-refusals (read-string (slurp "test/c/corpora.edn")) (read-string roots) ids)]
+          man (read-string (slurp "test/c/corpora.edn"))
+          ms (concat (count-refusals man (read-string roots) ids)
+                     (cflags-refusals man (read-all-forms "test/c/ref-gcc15.edn") ids))]
       (doseq [m ms] (binding [*out* *err*] (println (str "ci check: " m))))
       (System/exit (if (seq ms) 1 0)))
     "divergences"
