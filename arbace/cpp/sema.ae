@@ -16373,6 +16373,8 @@
 (defn- declared-in? [nss ^String nm]
   (some (fn [s] (seq (filter #(#{:fn :tmpl} (:e %)) (binding [*cutoff* Long/MAX_VALUE] (own-names s nm))))) nss))
 
+(declare operator-lookup)
+
 (defn- no-operator!
   "CX12 (the checker): an operator expression with a class operand that no overloaded operator was found for
   ([over.match.oper]/3: no member candidate, no non-member found by unqualified lookup -- at a template's definition,
@@ -16421,7 +16423,14 @@
                  (empty? (class-lookup (first cids) nm))
                  (or (nil? (class-id (:ty (first args)))) (= (first cids) (class-id (:ty (first args)))))
                  (empty? (filter #(#{:fn :tmpl} (:e %)) (lookup (:scope ctx) nm)))
-                 (when-let [nss (sure-assoc-nss args)] (not (declared-in? nss nm))))
+                 (when-let [nss (sure-assoc-nss args)]
+                   (and (not (declared-in? nss nm))
+                        ;; (cpp-diff-6-1224: C++20's x != y with an operator== in sight, whose rewritten candidates, the reversed among
+                        ;; them, are cx-eq-reversed!'s to judge, [over.match.oper]/3.4: `3 != n` of `bool operator==(N, int)`)
+                        (or (not= o "!=") (< (long *cxx-year*) 20)
+                            (and (every? #(empty? (class-lookup % "operator==")) cids)
+                                 (empty? (filter #(#{:fn :tmpl} (:e %)) (operator-lookup (:scope ctx) o "operator==")))
+                                 (not (declared-in? nss "operator==")))))))
         (fail :nomatch "no match for '" nm "' (operand types " (pr-str (mapv #(select-keys (abi/unq (abi/non-ref (:ty %))) [:k :n :id]) args)) ")")))))
 
 (defn- cx-builtin-amb!
@@ -16989,7 +16998,7 @@
              ;; (from the expression: a namespace's declarations after it not yet declared, *cutoff* at the last node analyzed)
              (let [p (some-> *at* deref :_b)]
                (binding [*cutoff* (if (and p (pos? (long p))) (min (long *cutoff*) (long p)) *cutoff*)]
-                 (try (lookup (:scope ctx) "operator!=") (catch arbace.lang.ExceptionInfo _ nil)))))]
+                 (try (operator-lookup (:scope ctx) "!=" "operator!=") (catch arbace.lang.ExceptionInfo _ nil)))))]
     (not-any? #(cx-would-correspond? g %) es)))
 
 (defn- cx-eq-objics
@@ -17032,7 +17041,8 @@
         rtm (when rcid (vec (keep (fn [[_ x]] (when (and (= :tmpl (:e x)) (= :fn (:tk x))) (:id x))) (class-lookup rcid nm))))
         rms (when rcid (concat (second (method-set-of rcid nm)) (when (seq rtm) (specs {:op :fnset :fns [] :name nm :tmpls rtm :obj r} [l]))))
         acls (adl-classes args)
-        found (filter #(friend-visible? acls %) (try (lookup (:scope ctx) nm) (catch arbace.lang.ExceptionInfo _ nil)))
+        ;; (cpp-diff-6-1224: past a class's own operator==, [over.match.oper]/3.2)
+        found (filter #(friend-visible? acls %) (try (operator-lookup (:scope ctx) "==" nm) (catch arbace.lang.ExceptionInfo _ nil)))
         ftm (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) found))
         frees (distinct (concat (filter #(not (:cls (fnd %))) (map :id (filter #(= :fn (:e %)) found)))
                                 (adl-fns args nm)
@@ -17284,7 +17294,7 @@
                   bc (if (contains? ms best) [(objics l bg) (ics r (first bps))] [(ics l (first bps)) (ics r (second bps))])
                   ne (fn [g] (let [ps (mapv #(abi/unq (abi/non-ref %)) (:ps (:ty g)))]
                                (some #(let [h (fnd (:id %))] (and (= :fn (:e %)) h (not (:cls h)) (= ps (mapv (fn [t] (abi/unq (abi/non-ref t))) (:ps (:ty h))))))
-                                     (try (lookup (:scope ctx) "operator!=") (catch arbace.lang.ExceptionInfo _ nil)))))
+                                     (try (operator-lookup (:scope ctx) "!=" "operator!=") (catch arbace.lang.ExceptionInfo _ nil)))))
                   rcid (class-id (:ty r))
                   ;; (the reversed member candidates, y.operator==(x): the members of y's class, its operator templates'
                   ;; specializations deduced from x, as for x's)
