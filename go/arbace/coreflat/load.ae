@@ -320,6 +320,10 @@
   (when (not (or (and (== code 2) (> (+ (.-loops c) (.-switches c)) 0)) (and (== code 3) (> (.-loops c) 0))))
     (set! (.-gotos c) (append (.-gotos c) code))))
 
+(go/method labelCode "labelCode refuses a label whose code is a jump's own (below ci/CLabel): no jump would find it.\n" [^{:tag (* cmd)} c ^{:tag (* Op)} o]
+  (when (and (< (attrI o "label") (conv int64 ci/CLabel)) (!= Mutate "any-label"))
+    (fail "%s: the label %d is below 16, the codes of ends, breaks and continues" (.-Name o) (attrI o "label"))))
+
 (go/method jumpsLand "jumpsLand refuses a jump to a label the command has not: it would end the function.\n" [^{:tag (* cmd)} c ^{:tag (* Op)} o]
   (range [_ g (.-gotos c)]
     (when (and (not (aget (.-labels c) g)) (!= Mutate "any-label"))
@@ -543,13 +547,14 @@
       (case ["scf.scope"]
         (return (lit step :S (.stmts c (aget rs 0)))))
       (case ["scf.loop"]
-        (inc! (.-loops c))
         (let [^ci/I k nil
               ^ci/E st nil]
           (when (> (len (aget rs 0)) 0)
             (set! k (.valueI c (aget rs 0))))
           (when (> (len (aget rs 1)) 0)
             (set! st (runAll (.inner c (block (aget rs 1))))))
+          ;; the condition and the step stand outside the loop: a jump there is what is round the loop's
+          (inc! (.-loops c))
           (let [b (.stmts c (aget rs 2))]
             (dec! (.-loops c))
             (return (lit step :S (ci/NewLoop k st b (!= (attrI o "post") 0)))))))
@@ -580,6 +585,7 @@
               (return (lit step :S (addr (lit ci/Return :Set (ci/RetF (.rf c v))))))))
           (return (lit step :S (addr (lit ci/Return :Set (ci/RetW (.rw c v))))))))
       (case ["dc.capture"]
+        (.labelCode c o)
         (return (lit step :S (addr (lit ci/SjStmt :Code (conv ci/Ctl (attrI o "label")) :S (.stmts c (aget rs 0)))))))
       (case ["dc.prompt"]
         (return (lit step :S (addr (lit ci/SjBody :S (.stmts c (aget rs 0)))))))
@@ -613,6 +619,7 @@
       (let [code (conv ci/Ctl (attrI o "label"))]
         (when (== (.-labels c) nil)
           (set! (.-labels c) (lit (map int64 bool))))
+        (.labelCode c o)
         (aset (.-labels c) (attrI o "label") true)
         (when (== Mutate "label-skip")
           (set! code + (<< 1 20)))

@@ -255,13 +255,16 @@
                  (let [o (k/op-opts op) nm (k/op-name op) as (:attrs o) rs (:regions o)
                        kk [nm (:type o) (keys as) (when (= 'num.conv nm) (:round as)) (when (= 'num.int nm) (when (#{"neg" "bnot"} (:op as)) (:op as)))
                            (when (= 'num.float nm) (:op as)) (:volatile as) top?]
-                       in (case nm scf.loop :loop scf.switch (or in :switch) in)
+                       ;; a loop's condition and step stand outside it: a jump there is what is round the loop's
+                       in-of (fn [i] (case nm scf.loop (if (= 2 i) :loop in) scf.switch (or in :switch) in))
+                       label! (fn [l] (when-not (and (integer? l) (>= (long l) 16)) (no! op "the label " (k/pr-data l) " is below 16, the codes of ends, breaks and continues")))
                        sh (or (.get shapes kk) (let [s (op-shape nm (:type o) as top?)] (.put shapes kk s) s))]
                    (doseq [x (keys o) :when (not (op-keys x))] (no! op "the key " x))
                    (case nm
-                     cf.label (.put labels (:label as) true)
+                     cf.label (do (label! (:label as)) (.put labels (:label as) true))
+                     dc.capture (label! (:label as))
                      cf.br (jump! op (:label as) in)
-                     scf.switch (do (doseq [cs (:cases as)] (jump! op (peek cs) in)) (when (not= 0 (:default as)) (jump! op (:default as) in))) ; :default 0, none
+                     scf.switch (do (doseq [cs (:cases as)] (jump! op (peek cs) (in-of 0))) (when (not= 0 (:default as)) (jump! op (:default as) (in-of 0)))) ; :default 0, none
                      core.call (marks! op nm (:args as) (count (second (:type o))))
                      core.call-indirect (marks! op nm (:args as) (dec (count (second (:type o)))))
                      nil)
@@ -275,9 +278,9 @@
                            (doseq [b (:params as) :when (= :mem (first b)) :let [s (if (= 4 (count b)) :param :wide)]]
                              (when-not (name-ok s (nth b 2)) (no! op "a parameter's type " (k/pr-data (nth b 2)) " is no " (name s)))))
                          (when-not (some #(= (count rs) %) (:regions sh)) (no! op (count rs) " regions"))))
-                   (doseq [r rs]
+                   (doseq [[i r] (map-indexed vector rs)]
                      (when (next (rest r)) (no! op "a region of " (count (rest r)) " blocks"))
-                     (doseq [b (rest r) x (k/block-ops b)] (walk x false in))))))]
+                     (doseq [b (rest r) x (k/block-ops b)] (walk x false (in-of i)))))))]
     (doseq [op forms :while (< (.size out) mx)]
       (.clear labels) (.clear jumps)
       (if (k/op? op)

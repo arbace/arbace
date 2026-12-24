@@ -1693,11 +1693,13 @@ attributes of their own, and are lowered to this one before an engine reads them
 **What it does not see.** (1) A value carries its class (i, f, w), not its type: a wide value defined as an s128 and converted `:from
 "q128"` is known by name on both sides and is not refused. (2) The numbers an attribute holds (a static's index, a slot, an offset) are the engines' own
 to check, as before. (3) What the reader aa3f found taken in edited units, that no front writes: `core.label-addr` of a
-label its code has not; a call's `:sret [0]`; the declared classes of an operation raised by hand (`scf.switch` of an f64, `:params` that are
+label its code has not; a jump from outside into a value region, where the label stands (it ends the function;
+native refuses such a label); a call's `:sret [0]`; the declared classes of an operation raised by hand (`scf.switch` of an f64, `:params` that are
 not the block's arguments). (4) The census of a run (arbace/kernel/native/census.ae) reads its unit with `k/read-unit`: the evaluator, whose
 run it counts, has checked it. The LLVM native path and the wasm run read theirs with `c/read-flat`, and `emit-unit` refuses a unit with a problem.
 
-A jump is taken by a label of its code, or by what stands round it: 2, a break, by a loop or a switch, 3, a continue, by a loop. Any other
+A jump is taken by a label of its code, or by what stands round it: 2, a break, by a loop or a switch, 3, a continue, by a loop (its
+body: its condition and its step stand outside it, as C has it). A label is 16 or above. Any other
 code with no label is refused by both sides, since it ended the function without a word; a switch's `:default 0` is no jump, it says that
 the switch has no default. A call's `:args` has one mark an operand, nil or `[:m SIZE]`, and `:pack` beside them. An alias stands after its
 target: the loader refuses one of a static with no address yet (it gave it address 0), as the executable's link does; an undefined
@@ -1712,8 +1714,8 @@ refused by name by ci's loader and by `arbace.kernel.native.exe`, which also ref
 in Clojure, one of 3.9 MB and 2,511 forms in 4.6 s and 2.2 s, against about 40 s for its executable; in the evaluator the smaller one's
 load went from 0.03-0.05 s of user time to 0.05-0.07 s.
 
-**The checks.** `test/core/kernel/flat-names.edn`: 26 edits of c-sample.core, each refused by the name it says by both the Clojure check and
-the evaluator (`core-kernel flat-sample`); ten of them run again with the fault put back in the evaluator (`any-name`, `any-shape`, `any-label`),
+**The checks.** `test/core/kernel/flat-names.edn`: 31 edits of c-sample.core, each refused by the name it says by both the Clojure check and
+the evaluator (`core-kernel flat-sample`); fifteen of them run again with the fault put back in the evaluator (`any-name`, `any-shape`, `any-label`),
 where the unit is taken; `param-mem.c`, a parameter of each scalar type in memory, on ci and on the evaluator, since a table that lacks a name
 refuses a right program (`"f16"` was not in it at first). `flat-sample` fails when the tables and their Go text part. `native-exe-sample` holds two refusals of
 the executable's; `test/c/run/tls-alias.c` two threads that write
