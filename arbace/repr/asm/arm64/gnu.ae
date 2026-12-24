@@ -6,11 +6,11 @@
   is the Arm ARM's (destination first); AR2's table resolves the aliases and the operand classes.
 
   (MNEMONIC OPERAND ...). An operand: (reg NAME KIND? {:pred P}?) a register (`x0`, `v0.4s` (reg v0 :4s), `p0/z`
-  (reg p0 {:pred z})); (imm E) `#E`; (spec NAME E) `:NAME:E`, a relocation's specifier; (lit E) `=E`; (mem OP ...)
-  `[OP, ...]`; (wb X) `X!`, a memory operand's or a register's writeback; (rlist OP ...) `{OP, ...}`; (range A B) `A-B`
-  in a list and `A:B` in an index; (elt X OP ...) `X[OP, ...]`; (shift NAME AMOUNT?) `lsl #3`, `uxtw`, `mul vl`;
-  (cpp-call NAME TEXT) `NAME(TEXT)` in a `.S`; a bare expression (a label, an immediate written without `#`, a condition,
-  a system register's name)."
+  (reg p0 {:pred z})); (imm E) `#E` (an FP immediate's `#0x..` E = (hex N WIDTH), fp-spelling); (spec NAME E) `:NAME:E`, a
+  relocation's specifier; (lit E) `=E`; (mem OP ...) `[OP, ...]`; (wb X) `X!`, a memory operand's or a register's writeback;
+  (rlist OP ...) `{OP, ...}`; (range A B) `A-B` in a list and `A:B` in an index; (elt X OP ...) `X[OP, ...]`; (shift NAME
+  AMOUNT?) `lsl #3`, `uxtw`, `mul vl`; (cpp-call NAME TEXT) `NAME(TEXT)` in a `.S`; a bare expression (a label, an immediate
+  written without `#`, a condition, a system register's name)."
   (:require [arbace.repr.asm.lex :as lex]
             [arbace.repr.asm.gnu :as gnu]
             [arbace.string :as str]))
@@ -35,6 +35,32 @@
     (when (and (re-matches reg-re n)
                (or (nil? kind) (re-matches #"[0-9]*[a-zA-Z]" kind)))
       [(symbol (str/lower-case n)) (when kind (keyword (str/lower-case kind)))])))
+
+
+(def fp-imm-mnemonics
+  "The mnemonics whose immediate LLVM may read as a floating-point one (AArch64AsmParser's tryParseFPImm: FPImmOperand's FMOV,
+  SVE's FDUP and FCPY, SVEExactFPImm's arithmetic), where an integer's spelling is read and not its value (fp-spelling)."
+  #{"fmov" "fdup" "fcpy" "fadd" "fsub" "fsubr" "fmul" "fmax" "fmin" "fmaxnm" "fminnm"})
+
+(def ^:dynamic ^:private *fp-imm* "true while an instruction of fp-imm-mnemonics is read" false)
+
+(def ^:dynamic *fp-radix-mutant*
+  "The control of `fp-spelling` (arm64-encode-1224): true, no spelling is kept, an FP immediate's integer read as the integer
+  (#0x10 as 16, #010 as 8), the words other than LLVM's with no error, as before."
+  nil)
+
+(defn- fp-spelling
+  "An immediate's expression `e` (its tokens `i` to `j`), where an instruction of fp-imm-mnemonics writes a bare integer not in
+  decimal: LLVM's tryParseFPImm reads the token's spelling, not its value. `#0x..` is the encoded imm8 (fmov d0, #0x10 is 4.0),
+  (hex N WIDTH), the digits' count its width; another (`#010`, `#0b11`, `#0X10`) is the spelling read as a real, (float
+  \"010\") 10.0, and none when it is not one; `#-` before either negates it, (- ...). A decimal is its value (#16 is 16.0)."
+  [^String src ts ^long i ^long j e]
+  (let [neg? (lex/punct? (tok ts i) "-") k (if neg? (inc i) i) t (tok ts k)
+        s (when (and t (= :int (lex/kind t))) (subs src (lex/start t) (lex/end t)))
+        n (if neg? (cond (seq? e) (second e) (integer? e) (- e)) e)]
+    (if (and *fp-imm* (not *fp-radix-mutant*) s (= j (inc k)) (integer? n) (not (re-matches #"0|[1-9][0-9]*" s)))
+      (let [m (if (str/starts-with? s "0x") (list 'hex n (- (count s) 2)) (list 'float s))] (if neg? (list '- m) m))
+      e)))
 
 (declare parse-operand)
 
@@ -101,7 +127,7 @@
         n (tok ts (inc i))
         _ (when-not t (gnu/fail "an operand expected" {:at i}))
         [x j] (cond
-                (lex/punct? t "#") (let [[e j] (parse-value src ts (inc i) cpp?)] [(list 'imm e) j])
+                (lex/punct? t "#") (let [[e j] (parse-value src ts (inc i) cpp?)] [(list 'imm (fp-spelling src ts (inc i) j e)) j])
                 (lex/punct? t "=") (let [[e j] (parse-value src ts (inc i) cpp?)] [(list 'lit e) j])
                 (lex/punct? t "[")
                 (let [[ps j] (parse-list src ts (inc i) "]" nil cpp?)] [(apply list 'mem ps) j])
@@ -126,7 +152,7 @@
   (let [t (tok ts i)
         _ (when-not (and t (= :ident (lex/kind t))) (gnu/fail "expected a mnemonic" {:at i}))
         mn (symbol (str/lower-case (lex/value t)))
-        ops (loop [i (inc i) ops []]
+        ops (binding [*fp-imm* (contains? fp-imm-mnemonics (str mn))] (loop [i (inc i) ops []]
               (if (>= i (count ts))
                 ops
                 (let [[x j] (parse-operand src ts i cpp?)
@@ -134,7 +160,7 @@
                   (cond
                     (nil? n) (conj ops x)
                     (lex/punct? n ",") (if (>= (inc (long j)) (count ts)) (gnu/fail "an operand expected after ," {:at j}) (recur (inc (long j)) (conj ops x)))
-                    :else (gnu/fail (str "unexpected " (pr-str (lex/value n)) " after an operand") {:at j})))))]
+                    :else (gnu/fail (str "unexpected " (pr-str (lex/value n)) " after an operand") {:at j}))))))]
     (apply list mn ops)))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -142,6 +168,8 @@
 
 (defn- value-text ^String [e]
   (cond
+    ;; (- (hex N WIDTH)): an FP immediate's `#-0x..` (fp-spelling)
+    (and (seq? e) (= '- (first e)) (= 2 (count e)) (seq? (second e)) (= 'hex (first (second e)))) (str "-" (value-text (second e)))
     ;; (hex N WIDTH): an integer as LLVM's InstPrinter writes it in hexadecimal (ARS25), at least WIDTH digits
     (and (seq? e) (= 'hex (first e))) (let [[_ n w] e]
                                         (str (when (neg? n) "-") "0x" (format (str "%0" (or w 1) "x") (biginteger (if (neg? n) (- n) n)))))
