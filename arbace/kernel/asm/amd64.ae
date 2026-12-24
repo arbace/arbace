@@ -102,14 +102,21 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the decoder
 
+(def ^:private no-66
+  "The records whose opcode the processor has with no 66 form (the manual's NP), a REX.W beside it or not: #UD on this processor, every opcode of
+  the map 0F tried (mach-silent-1224); LLVM's decoder reads them all the same. The others with a row take REX.W's word before 66's.
+  Add here with a row of their own: SHA256RNDS2, SHA1NEXTE, SHA1RNDS4, FXSAVE, EMMS and XGETBV are #UD so too."
+  #{"MOVHLPSrr" "MOVLHPSrr" "MOVNTI_64mr" "LDMXCSR" "STMXCSR" "LFENCE" "MFENCE" "SFENCE"})
+
 (defn- hidden
   "The modifiers the prefixes P (before the extension E) say and the encoder's own, P2, do not. A segment other than FS and GS says nothing
-  in 64-bit mode, 3e but before an indirect branch; 66 nothing beside a REX.W and in a nop."
+  in 64-bit mode, 3e but before an indirect branch; 66 nothing beside a REX.W and in a nop, but for the records that no operand size has
+  (`no-66`)."
   [insn p e p2]
   (let [rex (peek e) w (and rex (or (rex? (first e)) (= 0xd5 (long (first e)))) (bit-test (long rex) 3))]
     (for [[m b] mod-prefix
           :when (and (some #{b} p) (not (some #{b} p2))
-                     (case m :data16 (not (or w (= insn "NOOP"))) :notrack (#{"CALL64r" "CALL64m" "JMP64r" "JMP64m"} insn) true))]
+                     (case m :data16 (not (or (and w (not (no-66 insn))) (= insn "NOOP"))) :notrack (#{"CALL64r" "CALL64m" "JMP64r" "JMP64m"} insn) true))]
       m)))
 
 (defn- choice
@@ -152,6 +159,8 @@
         [nm m] (lone inst)]
     (cond
       fail nil
+      ;; a REX right before REX2, VEX, XOP or EVEX is no prefix but #UD (Intel's manuals), which LLVM's decoder reads past (mach-silent-1224)
+      (let [[p e] (parts (at size))] (and (seq p) (seq e) (rex? (peek p)) (not (rex? (first e))))) nil
       (nil? nm) (assoc (instruction inst mi flags (at size) off) :mi mi)
       :else
       (let [a (instruction nm [] (disj flags m) (at size) off)
