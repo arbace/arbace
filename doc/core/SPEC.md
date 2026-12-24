@@ -13278,7 +13278,7 @@ A build costs a base and then about an hour at up to 41 GiB (the Rust front's, b
 - **c2j over each program's `src/`,** as `bin/arbace-go --build-program` runs it: fourteen of the fifteen compile, no source
   refused, 7 to 46 s and 1.4 to 3.9 GB each. MLIR's did not load: `arbace.repr.mlir.attrs` reads mlir/ods.edn at load from the
   working directory, which at a build is the program's own.
-- **A stand-in** (`bin/core-kernel attach standin`, the full tier's core-attach-standin): the server run by the tools' host with
+- **A stand-in** (`bin/core-kernel attach standin`, run by hand; 14 min for the fifteen at a load of 60): the server run by the tools' host with
   the program's `src/` and what a base embeds on `ARBACE_PATH`, and nothing else of the checkout, from a directory that holds no
   checkout. The stand-ins before it had the checkout on the path, which hid what follows.
   - **Haskell: every read threw.** `fileargs`, `errors` and `haddock` are resolved at a read, so the loads did not show them and the
