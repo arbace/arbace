@@ -5844,7 +5844,7 @@
                        (when-let [e (prim i)]
                          (if (#{"&&" "||" "and" "or"} (tx e)) (recur (inc e)) (subvec (mapv second ts) (inc j) e)))))
                 pos (into {} (keep-indexed (fn [i nm] (when nm [nm (str "$" i)])) names))]
-            [params (when rq (mapv #(get pos % %) rq))]))))))
+            [(mapv (fn [p] (mapv #(get pos % %) p)) params) (when rq (mapv #(get pos % %) rq))]))))))
 
 (defn- ool-head-check!
   "n-cpp-concepts (the checker), [temp.mem.func]/1 with [temp.over.link]/6-7: an out-of-line member `n` of the class template
@@ -5904,12 +5904,16 @@
                                (recur (str/trim (subs t 0 (- (count t) (count (first m))))) (cons (second m) nested))
                                [t (vec nested)]))]
             (when (str/ends-with? t ">")
-              (let [i (loop [i (dec (count t)) d 0]
+              ;; (cpp-headers-3-1224: a `>` or `<` in parentheses is no bracket, `A<(1 > 2), T *>::`)
+              (let [i (loop [i (dec (count t)) d 0 p 0]
                         (when (>= i 0)
                           (let [c (.charAt ^String t i)]
-                            (cond (= c \>) (recur (dec i) (inc d))
-                                  (= c \<) (if (= d 1) i (recur (dec i) (dec d)))
-                                  :else (recur (dec i) d)))))]
+                            (cond (= c \)) (recur (dec i) d (inc p))
+                                  (= c \() (recur (dec i) d (dec p))
+                                  (pos? p) (recur (dec i) d p)
+                                  (= c \>) (recur (dec i) (inc d) p)
+                                  (= c \<) (if (= d 1) i (recur (dec i) (dec d) p))
+                                  :else (recur (dec i) d p)))))]
                 (when i (when-let [m (re-find #"([A-Za-z_][A-Za-z_0-9]*)\s*$" (subs t 0 i))]
                           ;; the whole nested-name-specifier (S::Y<char>), outer parts plain names
                           (let [pre (re-find #"((?:[A-Za-z_][A-Za-z_0-9]*\s*::\s*)*)$" (subs t 0 (- i (count (first m)))))
@@ -5938,14 +5942,12 @@
                             [(second m) (str (str/replace (or pre-s "") #"\s" "") (second m) (subs t i)) nested])))))))))))
 
 (defn- ool-qualifier
-  "ool-qualifier* of the source's text; where that writes a name the parser's tokens of the qualifier (:_qual) have not, a macro's, of these:
-  <vector>'s `hash<_GLIBCXX_STD_C::vector<bool, _Alloc>>::operator()` named no partial specialization, and the primary template's instances
-  were given it (cpp-headers-2-1224)."
+  "ool-qualifier* of the parser's tokens of the qualifier, after macro expansion (:_qual, the code generator's), or of the source's text:
+  <vector>'s `hash<_GLIBCXX_STD_C::vector<bool, _Alloc>>::operator()` named no partial specialization by its text, and the primary template's
+  instances were given it (cpp-headers-2-1224); `int NS A<T>::f()`, `int BP::g()` of macros named none at all (cpp-headers-3-1224)."
   [n]
-  (let [q (ool-qualifier* n (sema/text-before-name n))
-        ids (fn [t] (set (re-seq #"[A-Za-z_]\w*" (str t))))]
-    (or (when (and q (:_qual n) (seq (remove (ids (:_qual n)) (ids (second q))))) (ool-qualifier* n (:_qual n)))
-        q)))
+  (or (when (and (not (sema/checking?)) (:_qual n)) (ool-qualifier* n (:_qual n)))
+      (ool-qualifier* n (sema/text-before-name n))))
 
 (defn- class-key-scope
   "The scope a class template's (or its partial or explicit specialization's) declaration names with a
@@ -7773,17 +7775,36 @@
 
 (defn- ool-args
   "The arguments `forms` of a member's qualifier, resolved with the header's names `pnames` standing for the parameters `ps` of `id`, a
-  class template or a partial specialization of `t`, as they compare, however they are written; or nil."
+  class template or a partial specialization of `t`, completed by the defaults (`A<T>` of A<T, Tag>'s partial, cpp-headers-3-1224), as they
+  compare, however they are written; or nil."
   [t ps id pnames forms]
   (when (= (count pnames) (count ps))
     (let [ss (bind-scope (:scope t) (mapv (fn [nm p] (assoc p :name nm)) pnames ps) nil id)]
-      (try (some-> (resolve-args ss t forms true) canonical unspelled) (catch arbace.lang.ExceptionInfo _ nil)))))
+      (try (some->> (resolve-args ss t forms true) (complete-args t) canonical unspelled) (catch arbace.lang.ExceptionInfo _ nil)))))
+
+(defn- ool-own-forms
+  "The template-id's arguments of the class template `t` in a header with the parameters' names `pnames`: the names, a pack's expanded."
+  [t pnames]
+  (map (fn [nm p] (if (:pack p) (list 'pack-expand (symbol (str nm))) (symbol (str nm)))) pnames (:params t)))
 
 (defn- ool-partial
   "The partial specialization of the class template `t` a member's qualifier names: its arguments `forms`, the header's names `pnames`
-  standing for the partial's parameters, are the partial's ([temp.spec.partial.member]/1); or nil."
-  [t pnames forms]
-  (first (filter #(let [qa (ool-args t (:params %) (:id %) pnames forms)] (and qa (= qa (unspelled (canonical (:args %)))))) (:partials t))))
+  standing for the partial's parameters, are the partial's ([temp.spec.partial.member]/1); or nil. Of several that differ in their
+  constraints, the primary among them, the one of the same template-head as the definition's `text`, [temp.mem.func]/1
+  (cpp-headers-3-1224: A<T> and `template <Big T> struct A<T>`, whose f was the primary's; undefined at the link)."
+  [t pnames forms text]
+  (let [ps (filter #(let [qa (ool-args t (:params %) (:id %) pnames forms)] (and qa (= qa (unspelled (canonical (:args %)))))) (:partials t))
+        own? (and (seq ps) (= (count pnames) (count (:params t)))
+                  (let [qa (ool-args t (:params t) (:id t) pnames forms)]
+                    (and qa (= qa (ool-args t (:params t) (:id t) pnames (ool-own-forms t pnames))))))]
+    (if (and (or own? (next ps)) (not (sema/checking?)))
+      (let [h (outer-head text)
+            hit (filter #(= h (outer-head (or (node-text (:node %)) ""))) ps)]
+        (cond
+          (and h (= 1 (count hit))) (first hit)
+          (and h own? (empty? hit) (= h (outer-head (or (:head-text t) "")))) nil
+          :else (fail :template "a member of no one specialization of " (:name t) " of its template-head")))
+      (first ps))))
 
 (defn- ool-unmatched!
   "cpp-headers-2-1224, the code generator: a qualifier whose arguments `forms` are not the head's parameters `pnames`, written so or
@@ -7794,7 +7815,7 @@
              (some (fn [f] (let [f (if (and (seq? f) (= 'pack-expand (first f))) (second f) f)]
                              (not (and (symbol? f) (some #{(str f)} (map str pnames))))))
                    forms)
-             (let [own (map (fn [nm p] (if (:pack p) (list 'pack-expand (symbol (str nm))) (symbol (str nm)))) pnames (:params t))
+             (let [own (ool-own-forms t pnames)
                    qa (ool-args t (:params t) (:id t) pnames forms)]
                (not (and qa (= qa (ool-args t (:params t) (:id t) pnames own))))))
     (fail :template "a member of " qt ", which is no partial specialization of " cn " declared before: " (pr-str forms))))
@@ -7829,7 +7850,7 @@
             forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
             ;; (cpp-headers-2-1224: the code generator's too; the definition had gone to the primary's instances, the partial's member
             ;; undefined)
-            pt (ool-partial t pnames forms)]
+            pt (ool-partial t pnames forms text)]
         (ool-unmatched! t pt pnames forms cn qt)
         (if pt
           (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool-tmpls (fnil conj []) o) %) ps)))
@@ -8537,7 +8558,7 @@
           (let [news (tparams n)]
             (upd-tmpl! tid update :params (fn [ps] (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))))))
         (do (swap! *tmpls* assoc tid {:id tid :tk :class :name (:name n) :scope scope :path (:path scope) :params (cx-expand-pexp scope (tparams n))
-                                      :class-constraint (:requiresClause n) :head-text (when (sema/checking?) (node-text n))
+                                      :class-constraint (:requiresClause n) :head-text (node-text n)
                                       ;; (cpp-read-tail3, the checker: a template the main file declares, incomplete-instance!'s :cx-waiting;
                                       ;; cpp-sema-inst's :main-decl the same fact, kept for its rule, cpp-int3)
                                       :cx-main (and (sema/checking?) (not (sema/header-node? n)))
@@ -9225,7 +9246,7 @@
               ;; a partial specialization's member: the qualifier's arguments, with the header's names standing for the
               ;; partial's parameters, are the partial's
               forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
-              pt (ool-partial t pnames forms)]
+              pt (ool-partial t pnames forms text)]
           (when-not bad-nested (ool-unmatched! t pt pnames forms cn qt))
           (cond
             bad-nested nil
