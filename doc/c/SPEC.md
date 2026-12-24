@@ -2849,7 +2849,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `__WALL`, `__WCLONE` (no child: every one's exit signal is `SIGCHLD`) and `__WNOTHREAD`, matches pid 0 and below -1 by process group, and gives the
   child's `struct rusage` (zeros for a vfork child that ended before its `execve`). `getpgrp` and `getpgid` are the host's. `kill` of the program's group or of a child's reaches the program
   and its children there; a child's own children, and other processes of the group, are not told, a named limit, and any other group is `ESRCH`. `F_SETLKW` is asked again
-  and again while other threads run, an interval timer is armed or a child is alive, so it gives way to both; that wait tells no deadlock (`EDEADLK`) and one there never ends, a named limit, the host's own wait does.
+  and again while other threads run, an interval timer is armed or a child's `SIGCHLD` has a handler (a signal from outside the process reaches no program, above), so it gives way to both; that wait tells no deadlock (`EDEADLK`) and one there never ends, a named limit, the host's own wait does.
   `clone` of a vfork child with a flag that would share or tell more (`CLONE_FILES`, `CLONE_FS`, `CLONE_PARENT_SETTID`, no `SIGCHLD`), and of a
   thread that would not share the descriptors, the directory and the actions, or with a flag not known, ends the program by name (it went on without: built as recommended, not ruled).
 - **Options that were read past** (crt-silent-2-1224, silent-options-run; each answered as if it were not there): a flag `fstatat`, `faccessat2`, `dup3`, `pipe2`,
