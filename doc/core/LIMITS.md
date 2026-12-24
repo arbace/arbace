@@ -243,7 +243,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | MLIR | a tensor | other: never freed | §35.7 | none | built (MLF-4) |
 | MLIR | a `transform` schedule beside the program | **unchecked**: skipped, the program runs as it stands | §35.7 | none | built (MLF-6) |
 | MLIR | the order of a sparse reduction of floats | other: the dense order | §35.10 | none | built (MLF-7) |
-| MLIR, the crop's mliri | f80 and f128: mliri holds a float as a float64 and these two not at all, so their arithmetic is not even f64's | **unchecked**: a value of either is NaN, and prints nan (1.0 + 2^-60 in f80 too); a rounding mode on either is refused `attr` (mlirflat refuses both types, `float`) | doc/mlir/MLIRI.md N2, §19 | test/mlir/mliri-own/words-f80.mlir (the mode) | built |
+| MLIR, the crop's mliri | f80 and f128: mliri holds a value in 64 bits, as a float64 | refused `float` ("the float type f80"), a module with either anywhere, as mlirflat refuses both; a rounding mode on either refused `attr` too | doc/mlir/MLIRI.md N2, §19 | test/mlir/mliri-own/words-f80.mlir, words-f128.mlir | built |
 | LLVM, both | inline and module assembly, scalable vectors, `ifunc`, an alias of a variable, operand bundles with a meaning, prefix data | refused by class | §13.9, §57 | test/core/kernel/llvm-bundle.ll and kin | batch 12-22, built |
 | LLVM, both | another target's `va_list`; pointers or indexes that are not 64 bits; a triple other than x86_64 with no data layout | refused `target`, `datalayout` | §57 | test/core/kernel/llvm-real-refused, `llvm-as270-gep.ll` | built |
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |

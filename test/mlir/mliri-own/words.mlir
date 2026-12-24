@@ -19,8 +19,8 @@
 // operand 0xA4FFFFFF, downward and toward_zero is 1 - 2^-24, 0x3F7FFFFF, where the double nearest, 1 - 2^-53, rounded again
 // would give 1.0; 1 + (2^-52 - 2^-76), 0x257FFFFF, upward is 1 + 2^-23, 0x3F800001, the double nearest being 1 + 2^-52; subf
 // of the negated operand the same; bf16's 1 - (2^-53 - 2^-61), 0xA4FF, downward 1 - 2^-8, 0x3F7F; the same in a
-// vector<2xf32>, each lane once. The bits are Arbace's expectation, by hand, awaiting gcc 15.2's (fesetround and the same
-// sums).
+// vector<2xf32>, each lane once. The bits were computed by hand, and gcc 15.2 gives the same (fesetround, -frounding-math, the
+// same sums in f32 and __bf16: all 19 rows alike); to_nearest_away, which C has not, is by hand alone.
 
 memref.global "private" constant @c : memref<2xf32> = dense<[1.0, 2.0]>
 
