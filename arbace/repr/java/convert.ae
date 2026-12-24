@@ -2149,6 +2149,17 @@
     :RETURN [:return]
     nil))
 
+(defn- yielded
+  "The form of a yield of the switch expression being converted, an integer literal (a conditional's too) as a long where long-yields?
+  asks it."
+  [env form]
+  (cond
+    (not (:yield-long env)) form
+    (integer? form) (do (note! :conv/long-yield) (list 'long form))
+    (and (seq? form) (symbol? (first form)) (= "if" (name (first form))) (= 4 (count form)))
+    (let [[i c a b] form] (with-meta (list i c (yielded env a) (yielded env b)) (meta form)))
+    :else form))
+
 (defn- jump-stmt [env ctx t]
   (let [k (jump-key t)]
     (if (and (contains? (:jumps ctx) k)
@@ -2158,7 +2169,7 @@
           (cond
             (and (tr/is? t :RETURN) (tr/f t :expr))
             (with-hoisting env (tr/f t :expr) :before (fn [env e] (coerce env (ex env e) (:ret env))))
-            (tr/is? t :YIELD) [(coerce env (ex env (tr/f t :value)) (:yield-type env))]
+            (tr/is? t :YIELD) [(yielded env (coerce env (ex env (tr/f t :value)) (:yield-type env)))]
             :else (get (:jumps ctx) k)))
       (case (tr/tag t)
         :RETURN (do (note! :form/return)
@@ -2169,7 +2180,7 @@
         :YIELD (let [y t]
                  (note! :form/yield-break)
                  [(list (h env 'break) (use-label! env (attr/jump-target y))
-                        (coerce env (ex env (tr/f y :value)) (:yield-type env)))])
+                        (yielded env (coerce env (ex env (tr/f y :value)) (:yield-type env))))])
         :BREAK (let [target (norm-target (attr/jump-target t))
                              li (loop-info env target)]
                          (note! :form/break)
@@ -3182,6 +3193,18 @@
             (r (list (h env 'let) bv (:f v)) (:t v)))))
       (switch-form-1 env t x))))
 
+(defn- long-yields?
+  "Whether the literals that switch expression `t` of type long yields must say so: a long literal's form is an int literal's, and the
+  analyzer takes a switch of integer literals alone for an int; a conditional's may be literals too, and a yield that leaves by a
+  break is typed apart from the others."
+  [t]
+  (let [lit? (fn lit? [x] (let [x (tr/skip-parens x)] (or (tr/is? x :LITERAL) (tr/is? x :CONDEXPR) (tr/is? x :SWITCH_EXPRESSION)
+                                                          (and (tr/is? x :NEG) (lit? (tr/f x :arg))))))
+        rules (keep (fn [c] (let [b (tr/f c :body)] (when (and b (tr/expression? b)) b))) (tr/f t :cases))
+        ys (map #(tr/f % :value) (jumps-to (tr/f t :cases) t #(tr/is? % :YIELD)))]
+    (and (= "LONG" (tag-name (erasure (attr/type-of t :types/expr))))
+         (or (every? lit? (concat rules ys)) (boolean (seq ys))))))
+
 (defn- switch-form-1
   [env t _]
   (label-kw! env t "switch")
@@ -3191,13 +3214,14 @@
         groups (case-groups (tr/f t :cases))
         k [:yield t]
         arm-ctx {:fall [] :jumps {k :value} :vpos k}
+        long-yields (long-yields? t)
         body-fn (fn [env' g]
-                  (let [env' (assoc env' :yield-type ty)
+                  (let [env' (assoc env' :yield-type ty :yield-long long-yields)
                         b (:rule g)]
                     (cond
                       (and b (tr/expression? b))
                       (let [x (ex env' b)]
-                        (coerce env' x ty true))
+                        (yielded env' (coerce env' x ty true)))
                       b (do-form (stmts env' arm-ctx [b]))
                       :else (do-form (stmts env' arm-ctx (:stats g))))))
         [arms default] (switch-arms env sel-type groups body-fn)
