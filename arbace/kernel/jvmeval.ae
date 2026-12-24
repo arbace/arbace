@@ -1004,6 +1004,38 @@
           h (if (= type (.returnType (.type h))) h (.asType h (.changeReturnType (.type h) type)))]
       (.invokeWithArguments h ^objects (object-array (rest args))))))
 
+(def ^:private cb-meanings
+  "ConstantBootstraps' bootstraps resolved by their meaning at run time (stage 0's world has no ConstantBootstraps): the
+  argument of a bootstrap a dynamic constant of them (class-diff-2-1224's D1: NoClassDefFoundError where HotSpot resolves it;
+  the ldc of one is lowered by condy!). jdk26u's java/lang/invoke/ConstantBootstraps.java: nullConstant (a primitive type
+  IllegalArgumentException), primitiveClass (the type Class and the name one primitive's descriptor), getStaticFinal (the
+  type's class, a primitive's its box's, or the declaring class argument: a public static final field of the type, else
+  NoSuchFieldError, IncompatibleClassChangeError when not final). The control jvm-condy-meaning: none of them."
+  #{"java/lang/invoke/ConstantBootstraps.nullConstant" "java/lang/invoke/ConstantBootstraps.primitiveClass"
+    "java/lang/invoke/ConstantBootstraps.getStaticFinal"})
+
+(defn- cb-meaning
+  "The value of ConstantBootstraps' bootstrap b (cb-meanings) for name nm, type (a Class) and the static arguments as."
+  [^String b ^String nm ^Class type as]
+  (case b
+    "java/lang/invoke/ConstantBootstraps.nullConstant"
+    (if (.isPrimitive type) (throw (IllegalArgumentException. (str "not reference: " type))) nil)
+    "java/lang/invoke/ConstantBootstraps.primitiveClass"
+    (do (when-not (= type Class) (throw (IllegalArgumentException.)))
+        (when-not (= 1 (count nm)) (throw (IllegalArgumentException. (str "not primitive: " nm))))
+        (or (get {"I" Integer/TYPE "J" Long/TYPE "F" Float/TYPE "D" Double/TYPE "Z" Boolean/TYPE "B" Byte/TYPE
+                  "C" Character/TYPE "S" Short/TYPE "V" Void/TYPE} nm)
+            (throw (IllegalArgumentException. (str "not primitive: " nm)))))
+    "java/lang/invoke/ConstantBootstraps.getStaticFinal"
+    (let [^Class owner (or (first as)
+                           (if (.isPrimitive type) (Class/forName ^String (get {Integer/TYPE "java.lang.Integer" Long/TYPE "java.lang.Long" Float/TYPE "java.lang.Float" Double/TYPE "java.lang.Double" Boolean/TYPE "java.lang.Boolean" Byte/TYPE "java.lang.Byte" Character/TYPE "java.lang.Character" Short/TYPE "java.lang.Short" Void/TYPE "java.lang.Void"} type)) type))
+          f (try (.getField owner nm) (catch NoSuchFieldException _ nil))]
+      (when-not (and f (java.lang.reflect.Modifier/isStatic (.getModifiers f)) (= type (.getType f)))
+        (throw (NoSuchFieldError. nm)))
+      (when-not (java.lang.reflect.Modifier/isFinal (.getModifiers f))
+        (throw (IncompatibleClassChangeError. (str "not a final field: " nm))))
+      (.get f nil))))
+
 (defn- condy-value
   "A dynamic constant's value v as its type d (jdk26u's BootstrapMethodInvoker: the result converted as invokeWithArguments
   converts it): a reference's checked by its class (ClassCastException), a primitive's its box, unboxed and widened."
@@ -1042,11 +1074,14 @@
         [h args] (or (get bsms n) (throw (bme (str "no bootstrap method " n) nil)))]
     (try
       (let [cb? (= "java/lang/invoke/ConstantBootstraps.invoke" (bsm-name h))
-            bh (when-not cb? (rt-handle caller h))
+            meaning? (and (cb-meanings (bsm-name h)) (not (ctl? "jvm-condy-meaning")))
+            bh (when-not (or cb? meaning?) (rt-handle caller h))
             as (mapv #(rt-arg caller bsms %) args)
             type (rt-class ld desc)
-            v (if cb?
-                (cb-invoke type as)
+            v (cond
+                cb? (cb-invoke type as)
+                meaning? (cb-meaning (bsm-name h) nm type as)
+                :else
                 (.invokeWithArguments bh ^objects (object-array (concat [(jdk.internal.jrt.Invokers/lookup caller) (jstring nm) type] as))))]
         (condy-value ld desc v))
       (catch Error e (throw e))
@@ -1133,6 +1168,14 @@
                            (if (ctl? "jvm-enum-label") (some? vs) (identical? hit o))))))))
       (catch Throwable _ false))))
 
+(defn jvm-indy-concat-fail
+  "The lowered invokedynamic of makeConcatWithConstants whose recipe and constants or arguments do not pair up (concat-mismatch):
+  its linkage's error, BootstrapMethodError caused by StringConcatException of message msg, thrown at the first execution and
+  again (indy-again, without the cause) at every later one (class-diff-2-1224's D2)."
+  [^Class caller ^String site ^String msg]
+  (once caller site #(throw (bme "bootstrap method initialization exception" (java.lang.invoke.StringConcatException. msg)))
+        indy-again))
+
 (defn jvm-indy-fail
   "The lowered invokedynamic of LambdaMetafactory's call site whose implementation is a field's handle (field-lambda!): its
   linkage's error, BootstrapMethodError caused by the metafactory's LambdaConversionException of message msg, thrown at the
@@ -1195,6 +1238,23 @@
 
 (def ^:private append-desc
   {"Z" "(Z)" "C" "(C)" "B" "(I)" "S" "(I)" "I" "(I)" "J" "(J)" "F" "(F)" "D" "(D)" "Ljava/lang/String;" "(Ljava/lang/String;)"})
+
+(defn- concat-mismatch
+  "StringConcatFactory's parseRecipe's refusal of recipe with constants consts for n arguments (jdk26u's
+  java/lang/invoke/StringConcatFactory.java: a \\2 past the constants, a \\1 past the arguments, fewer \\1 than the arguments,
+  fewer \\2 than the constants): its message, or nil. The control jvm-concat-count: never a refusal."
+  [^String recipe consts ^long n]
+  (when-not (ctl? "jvm-concat-count")
+    (let [cm (fn [c] (str "Mismatched number of concat constants: recipe wants " c " constants, but only " (count consts) " are passed"))
+          am (fn [o] (str "Mismatched number of concat arguments: recipe wants " o " arguments, but signature provides " n))]
+      (loop [i 0 c 0 o 0]
+        (if (< i (count recipe))
+          (let [ch (.charAt recipe (int i))]
+            (cond (= ch (char 2)) (if (= c (count consts)) (cm c) (recur (inc i) (inc c) o))
+                  (= ch (char 1)) (if (>= o n) (am o) (recur (inc i) c (inc o)))
+                  :else (recur (inc i) c o)))
+          (cond (not= o n) (am o)
+                (< c (count consts)) (cm c)))))))
 
 (defn- concat!
   "makeConcatWithConstants: a StringBuilder's appends of the recipe's pieces (\\1 an argument, \\2 a constant)."
@@ -1532,7 +1592,12 @@
     (case b
       "java/lang/invoke/StringConcatFactory.makeConcatWithConstants"
       (do (count! "jvm.call-site makeConcatWithConstants" :lowered)
-          (concat! (second (first bargs)) (rest bargs) ps vs))
+          (if-let [msg (concat-mismatch (second (first bargs)) (rest bargs) (count ps))]
+            ;; D2 (class-diff-2-1224): the factory's own refusal, at the site's first execution and every later one
+            (do (rt-call "jvm-indy-concat-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                                 (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst msg)])
+                (null))
+            (concat! (second (first bargs)) (rest bargs) ps vs)))
       "java/lang/invoke/StringConcatFactory.makeConcat"
       (do (count! "jvm.call-site makeConcat" :lowered)
           (concat! (apply str (repeat (count ps) (char 1))) [] ps vs))

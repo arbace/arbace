@@ -87,7 +87,13 @@
                  v
                  (str/join "|" (map-indexed (fn [i ^String row] (if-let [f (by i)] (str "!!refused " f) row))
                                             (vec (.split ^String v "\\|" -1))))))))
-         (catch Throwable e (str "!!" (one-line e))))))
+         (catch Throwable e
+           ;; class-diff-2-1224's C1: a class of the program extending a host class the Go build's Java forms cannot
+           ;; extend (interp's layout!, Compiler$CFGo/canExtend: a ConstantCallSite subclass as a bootstrap) is the whole
+           ;; program refused by name (the family extend), counted; not a crash (main's ruling, 2026-12-24)
+           (if-let [[_ c] (re-find #"The Go build's Java forms cannot extend (\S+) yet" (str (one-line e) " " (ex-message (.getCause e))))]
+             (do (println (str "refused " mainc " extend -")) (str "!!refused extend"))
+             (str "!!" (one-line e)))))))
 
 (defn a4-lines
   "A4's round trip of class files bs (arbace.kernel.jvm/judge-bytes: lowered, printed, read, lifted, assembled to the same bytes):
@@ -257,6 +263,16 @@
       (let [n (count (filter (fn [i] (and (= VE (tw i)) (not= VE (tg i)))) (range (count tw))))]
         [(str/join " " (map (fn [a b] (if (= VE a) a b)) tw tg)) n]))))
 
+(defn- known-rows
+  "The rows a round's record names, CLASS_DIFF_KNOWN's file (edn vectors [MAIN ROW CLASS], none when unset): each such row's
+  difference counted by its class, no fault. Round 2's nan-payload (class-diff-2-1224's D3): a float static argument whose
+  bits are a signalling NaN (ff800001) quieted on the core (ffc00001), kept by HotSpot; round 1's rule, a NaN's payload is no
+  difference, which the round's bootstraps' floatToRawIntBits made visible."
+  []
+  (if-let [p (System/getenv "CLASS_DIFF_KNOWN")]
+    (into {} (for [[m r c] (read-string (str "[" (slurp p) "]"))] [[(str m) (long r)] (str c)]))
+    {}))
+
 (defn judge
   "GOT's lines (the core's, or a route's) held to WANT's (HotSpot's), for the programs of the lists (MAIN CLASS... a line): [OK
   LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's or of no listed one (a route's
@@ -276,6 +292,7 @@
         listed (set order)
         main-of (into {} (for [[m cs] lists cl cs] [cl m]))
         classes-of (into {} (for [[m cs] lists] [m cs]))
+        known (known-rows)
         per (volatile! (into {} (for [p order] [p {}])))
         note (fn [p k v] (vswap! per update p merge {k v}))
         note-a4 (fn [^String cl k v] (vswap! per update-in [(get main-of cl (first (str/split cl #"\$"))) k] (fnil conj []) v))
@@ -326,7 +343,11 @@
                       ;; a row equal only when HotSpot's value is read as the host makes it (host-readings): host-seed, never equal (the
                       ;; seed's limit: stage 0 lacks NoSuchFieldError, BootstrapMethodError and Klass.init's cause, the checkout has them)
                       mapped? (fn [i] (and (get rw i) (= (host-read readings (get rw i)) (get rg i))))
-                      bad (remove mapped? differ)
+                      kn (fn [i] (get known [p i]))
+                      _ (doseq [i (filter kn (remove mapped? differ))]
+                          (cnt :known) (cnt [:known (kn i)])
+                          (say (str "known " p " row " i " " (kn i) ": hotspot " (pr-str (get rw i)) " route " (pr-str (get rg i)))))
+                      bad (remove #(or (mapped? %) (kn %)) differ)
                       refs (filter ref? (range (count rg)))]
                   (doseq [i refs] (cnt :refused-rows) (cnt [:refused-row (subs (get rg i) 10)]))
                   (when (seq refs) (note p :refused-rows (into (sorted-map) (for [i refs] [i (subs (get rg i) 10)]))))
@@ -357,6 +378,7 @@
                        " programs host-seed (" (get k :host-seed-rows 0) " rows), equal only when HotSpot's value is read as the host makes it ("
                        (if (seq readings) (str/join ", " (map first readings)) (or (:note (meta readings)) "the host has no reading: a host-seed row is a fault")) ")"
                        "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"
+                       (when (pos? (long (get k :known 0))) (str "; " (get k :known 0) " rows known by name (" (str/join ", " (fams :known)) ")"))
                        (when (pos? (long (get k :verifier 0)))
                          (str "; the core has no verifier (main's ruling): " (get k :verifier-events 0) " events of " (get k :verifier 0)
                               " programs HotSpot's VerifyError, the core's not"))))
