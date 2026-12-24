@@ -3494,7 +3494,11 @@ folds it, wrapped) and a static object's initializer. gcc 15.2's answers to the 
 test/c/ftrapv/rows.tsv names each row's source, and `~`'s imaginary part is the rule's, not measured): at `-O2` gcc folds a known
 value and does not trap (`int a = INT_MAX; a + 1` aborts at `-O0` alone); ci follows `-O0`, the judge's level. `bin/ci ftrapv`
 runs the rows (bin/lib/ci/ftrapv). Not checked yet, no answer measured: a GNU vector's lanes and `abs`. Without the option no node,
-form or text changes. Until the merge with c-pp-context-1224, arbace/repr/c/host.ae's row of `-ftrapv`
+form or text changes. C++ (repr/cpp): our route's generator (arbace/cpp/codegen.ae's `arith!`) checks the operations of the
+source the same way (`llvm.sadd.with.overflow` and its kin, a branch to `abort`), never the generator's own arithmetic; the clang
+route's IR is clang's own and ends as clang's code ends; a GNU complex integer the generator refuses with or without the option.
+The C++ rows: test/cpp/ftrapv/rows.tsv (g++ 15.2's answers, the same as C's).
+Until the merge with c-pp-context-1224, arbace/repr/c/host.ae's row of `-ftrapv`
 still calls it a named limit: that row is stale.
 
 ### 13.3 Unspecified behaviour
