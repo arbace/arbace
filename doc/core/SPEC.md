@@ -36468,6 +36468,12 @@ ruled by the user. No program of the census of headers and no sample tried meets
 constant expression (`A::B::v`, split at its first `::`), a member of a partial specialization defined outside it, a friend class template named
 with its namespace, a condition that is a type and a braced list (`if constexpr (typename A::is_always_equal{})`, [expr.type.conv]).
 
+**A cast to a reference of an unrelated type** (cpp-ref-cast-1224; `ref-cast.cpp`, `hdr-invoke.cpp`, silent/ref-cast-ambiguous): static_cast binds the
+reference as `T r(a);` does ([expr.static.cast]/4), by a conversion function, an explicit one too, or to a temporary of the converted value, and
+its result has the reference's const. It had been taken for reinterpret_cast: `static_cast<M &>(r)` of a class with `operator M &()` read r's own
+bytes, so std::invoke of a member on std::ref(x) wrote into the wrapper, and `static_cast<const long &>(i)` of an int read eight. A C-style or
+functional cast is tried as static_cast first; one that binds nothing is reinterpret_cast's still, `(int &)f` of a float. An ambiguous one is refused.
+
 **A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
 enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
 
