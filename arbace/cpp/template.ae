@@ -2785,6 +2785,9 @@
           (recur (inc i) (conj args {:pack []}))
         (when d
           (let [s (bind-scope (:scope t) (or (:dparams p) (subvec (:params t) 0 i)) args nil)
+                ;; (cpp-shared-ptr-1223: the parameter's own type in its declaration's names, not the default's: `en_t<sizeof(Q) == 1, int>`
+                ;; of the definition with the declaration's `= 0`, "unknown type Q" before)
+                ts (if (:dparams p) (bind-scope (:scope t) (subvec (:params t) 0 i) args nil) s)
                 ;; (cpp-tzdb: a type's default with the names its template's declaration sees, not only the caller's, as
                 ;; queue 392's signatures: weak_ptr's `template<typename _Yp, typename = _Constructible<const
                 ;; shared_ptr<_Yp>&>> weak_ptr(const shared_ptr<_Yp>&)`, asked from make_unique's body in <bits/unique_ptr.h>,
@@ -2814,14 +2817,14 @@
                     ;; written argument's (decl-arg) -- not a constant value, which the variable's is not: cpp0x/pr58046.C's A<int>)
                     (and (sema/checking?) (map? d) (= "DeclRefExpr" (:kind d)) (empty? (:qualifier d))
                          (re-matches #"[A-Za-z_]\w*" (str (get-in d [:referencedDecl :name])))
-                         (let [pt (try (param-type s p) (catch arbace.lang.ExceptionInfo _ nil))]
+                         (let [pt (try (param-type ts p) (catch arbace.lang.ExceptionInfo _ nil))]
                            (and (map? pt) (not (dependent? pt)) (or (abi/ptr? pt) (abi/ref? pt)))))
-                    (decl-arg s (param-type s p) (symbol (str (get-in d [:referencedDecl :name]))))
+                    (decl-arg s (param-type ts p) (symbol (str (get-in d [:referencedDecl :name]))))
                     :else
                     (value-arg (binding [sema/*cutoff* Long/MAX_VALUE]
                                  (cx-placeholder-default-check! s p d t)
                                  ;; (cpp-tpl2, the checker: an integer literal default of a pointer parameter, decl-arg's rule)
-                                 (when (and (sema/checking?) (map? d) (= "IntegerLiteral" (:kind d)) (abi/ptr? (abi/unq (param-type s p))))
+                                 (when (and (sema/checking?) (map? d) (= "IntegerLiteral" (:kind d)) (abi/ptr? (abi/unq (param-type ts p))))
                                    (throw (ex-info "codegen: could not convert an expression of type int to a pointer in a converted constant expression"
                                                    {:codegen/refused :conversion :cx/sure-drop true})))
                                  ;; (cpp-read-tail, the checker: in a substitution, a default of a class type with no conversion
@@ -2829,7 +2832,7 @@
                                  ;; ([expr.const]/12: implicit conversions alone): a substitution failure at the parameter, GCC's
                                  ;; "could not convert", cpp2a/spaceship-err2.C's `T x = (T() <=> T())` for T = int)
                                  (when (and (sema/cx-subst?) (map? d))
-                                   (let [pt (abi/unq (param-type s p))
+                                   (let [pt (abi/unq (param-type ts p))
                                          dt (try (some-> (sema/analyze {:scope s} d) :ty abi/non-ref abi/unq) (catch arbace.lang.ExceptionInfo _ nil))]
                                      (when (and (map? pt) (abi/scalar? pt) (abi/class? dt) (abi/cls (:id dt)) (:complete (abi/cls (:id dt)))
                                                 (not (:tmpl (abi/cls (:id dt))))
@@ -2850,7 +2853,7 @@
                                ;; (cpp-sema-const, the checker: a placeholder parameter's type deduced from a literal default,
                                ;; [temp.arg.nontype]/1 with [dcl.type.auto.deduct]: bool, int or char, as template-arg-of's for a
                                ;; written literal; cpp2a/concepts-template-parm2.C's `Int auto X = false`)
-                               (let [pt (param-type s p)]
+                               (let [pt (param-type ts p)]
                                  (if (and (sema/checking?) (map? pt) (= :auto (:k pt)) (map? d))
                                    (case (:kind d) "CXXBoolLiteralExpr" abi/bool* "CharacterLiteral" (if (re-find #"^'" (str (#'sema/node-text d))) abi/char* pt)
                                          "IntegerLiteral" (if (re-matches #"\s*[0-9]+\s*" (str (#'sema/node-text d))) abi/int* pt)
@@ -7209,6 +7212,69 @@
     :template))
 
 (declare norm-tparams)
+(declare norm-tparams)
+
+(def ^:private explicit-first "A declaration's text that starts with an explicit-specifier." #"(?s)^\s*(?:inline\s+|constexpr\s+)*explicit(?![A-Za-z0-9_$])")
+
+(defn- member-decl-of
+  "cpp-shared-ptr-1223: which of the member templates `cands` (of its name, with as many template parameters) the definition `n` outside
+  their class declares ([temp.over.link]/6-7), or nil. Of those whose template parameters are of its kinds, the ones with its non-type
+  parameters' types and its constraints as written (names by position, namespaces left out) go first; among them the same text, else the
+  same parameter types, resolved, and where a signature is not resolved, the same text but for namespaces. A single candidate is judged by
+  its text alone. The first of the same text had been taken, `<Big T> int h(T)` and `<class T> int h(T)` both given the last definition;
+  and where no text was the same, the first of all: <memory>'s `__shared_ptr(_Yp*)` was given auto_ptr's constructor. `outer-scope`
+  makes the definition's scope, `path` its class's; `pnames` the outer template parameters' names there, `outer-names` the class's own.
+  `strict`: a namespace's function template, which may be declared nowhere before: the one of the same kinds, constraints and text alone."
+  [cands n outer-scope path pnames outer-names & [strict]]
+  (let [params (tparams n)
+        pat (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))
+        ;; of overloaded member templates, the one declared with the same spelling (G4: basic_string's _M_construct
+        ;; for input and forward iterators)
+        qt (get-in pat [:type :qualType])
+        ;; (the spellings with the parameters' names replaced by their positions: _InIterator and _FwdIterator alike; not a member's after
+        ;; `.` or `->`, `decltype(t.t)`, which the parser writes with spaces)
+        norm (fn [x ps] (reduce (fn [t [i p]] (if (:name p) (str/replace t (re-pattern (str "(?<![\\w)\\]]\\s?\\.\\s?)(?<!->\\s?)\\b" (java.util.regex.Pattern/quote (:name p)) "\\b")) (str "#P" i)) t))
+                                (str/replace (str x) #"\s+" " ") (map-indexed vector ps)))
+        one (fn [es] (when (and (seq es) (nil? (next es))) (first es)))
+        pat-of (fn [e] (:pattern (tmpl (:id e))))
+        ty-of (fn [e] (get-in (pat-of e) [:type :qualType]))
+        ps-of (fn [e] (:params (tmpl (:id e))))
+        ;; (the names replaced: the template's parameters, then the function's, which a trailing return type or requires-clause names)
+        fnames (fn [p] (map #(hash-map :name (:name %)) (filter #(= "ParmVarDecl" (:kind %)) (kids p))))
+        all-of (fn [e] (concat (ps-of e) (fnames (pat-of e))))
+        all (concat params (fnames pat))
+        bare (fn [x ps] (if strict (norm x ps) (str/replace (norm x ps) #"(?<![\w#>])(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)+(?=[A-Za-z_])" "")))
+        kinds (fn [ps] (mapv (juxt :kind (comp boolean :pack)) ps))
+        cons-of (fn [ps0 fps outer rc trc]
+                  (let [ps (-> (vec ps0) (into fps) (into (map (fn [nm] {:name (when nm (str nm))}) outer)))
+                        tx (fn [x] (str/replace (bare (or (some-> x node-text) "") ps) #"\s+" ""))]
+                    ;; (a non-type parameter's type with them: `enable_if_t<A, bool> = true` and `enable_if_t<B, bool> = true`)
+                    [(mapv (fn [p] (str/replace (bare (or (:qt p) "") ps) #"\s+" "")) ps0)
+                     (mapv (fn [p] (when-let [tc (:tc p)] [(str (if (sequential? tc) (last tc) tc)) (str/replace (bare (pr-str (:tc-forms p)) ps) #"\s+" "")])) ps0)
+                     (tx rc) (tx trc)]))
+        choose (fn [cs]
+                 (or (one (filter #(= (norm qt all) (norm (ty-of %) (all-of %))) cs))
+                     (when (seq cs)
+                       (let [tail (fn [x] (str/replace (or (second (re-find #"(?s)\)([^()]*)$" (str/replace (str x) #"\s*->.*$" ""))) "") #"\s+" ""))
+                             sig-of (fn [t] (try (norm-tparams (unspelled (vec (:ps (sym-sig t))))) (catch arbace.lang.ExceptionInfo _ nil)))
+                             id (next-id)
+                             sig (do (swap! *tmpls* assoc id {:id id :tk :fn :name (:name n) :scope (outer-scope) :path path :params params :pattern pat :pos (:_b n)})
+                                     (try (sig-of (tmpl id)) (finally (swap! *tmpls* dissoc id))))
+                             sigs (mapv (fn [e] [e (sig-of (tmpl (:id e)))]) cs)
+                             mine (bare qt all)]
+                         (let [same (when sig (for [[e g] sigs :when (and (= sig g) (= (tail qt) (tail (ty-of e))))] e))
+                               text? #(= mine (bare (ty-of %) (all-of %)))]
+                           ;; (of one signature and two return types, the one of its text: enable_if<A, int> f(T) and enable_if<B, int> f(T))
+                           (or (one same) (one (filter text? same))
+                               (one (for [[e g] sigs :when (and (or (nil? sig) (nil? g)) (text? e))] e))))))))
+        cs (filter #(= (kinds params) (kinds (ps-of %))) cands)
+        mine (cons-of params (fnames pat) pnames (:requiresClause n) (:trailingRequiresClause pat))
+        same (filter #(= mine (cons-of (ps-of %) (fnames (pat-of %)) outer-names (:constraint (tmpl (:id %))) (:trailingRequiresClause (pat-of %)))) cs)]
+    (cond
+      strict (first (filter #(= (norm qt all) (norm (ty-of %) (all-of %))) same))
+      (nil? (next cands)) (first (filter #(= (norm qt all) (norm (ty-of %) (all-of %))) cands))
+      :else (or (choose same) (choose cs)))))
+
 (defn- attach-member-template!
   "A member template defined outside its class (o: {:node FunctionTemplateDecl :pnames outer names}) given to the
   class `cid`'s member template of its name: its pattern, parameters and a scope binding the outer names."
@@ -7233,52 +7299,11 @@
                         "CXXConstructorDecl" (for [tid (:ctor-tmpls c)] {:e :tmpl :tk :fn :id tid})
                         "CXXConversionDecl" (for [tid (:conv-tmpls c)] {:e :tmpl :tk :fn :id tid})
                         (.get ^java.util.HashMap (:names (:scope c)) (:name n))))
-        ;; of overloaded member templates, the one declared with the same spelling (G4: basic_string's _M_construct
-        ;; for input and forward iterators)
         qt (get-in pat [:type :qualType])
-        ;; (the spellings with the parameters' names replaced by their positions: _InIterator and _FwdIterator alike)
         norm (fn [x ps] (reduce (fn [t [i p]] (if (:name p) (str/replace t (re-pattern (str "\\b" (java.util.regex.Pattern/quote (:name p)) "\\b")) (str "#P" i)) t))
                                 (str/replace (str x) #"\s+" " ") (map-indexed vector ps)))
-        ;; (cpp-shared-ptr-1223: which declaration a definition is ([temp.over.link]/6-7). Of the declarations whose template parameters
-        ;; are of its kinds, those with its non-type parameters' types and its constraints as written (names by position, namespaces left out) go first; among them the same
-        ;; text, else the same parameter types, resolved, and where a signature is not resolved, the same text but for namespaces. The
-        ;; first of the same text had been taken, `<Big T> int h(T)` and `<class T> int h(T)` both given the last definition; and where
-        ;; no text was the same, the first of all: <memory>'s `__shared_ptr(_Yp*)` was given auto_ptr's constructor)
-        one (fn [es] (when (and (seq es) (nil? (next es))) (first es)))
-        pat-of (fn [e] (:pattern (tmpl (:id e))))
-        ty-of (fn [e] (get-in (pat-of e) [:type :qualType]))
-        ps-of (fn [e] (:params (tmpl (:id e))))
-        bare (fn [x ps] (str/replace (norm x ps) #"(?<![\w#>])(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)+(?=[A-Za-z_])" ""))
-        kinds (fn [ps] (mapv (juxt :kind (comp boolean :pack)) ps))
-        cons-of (fn [ps outer rc trc]
-                  (let [ps (into (vec ps) (map (fn [nm] {:name (when nm (str nm))}) outer))
-                        tx (fn [x] (str/replace (bare (or (some-> x node-text) "") ps) #"\s+" ""))]
-                    ;; (a non-type parameter's type with them: `enable_if_t<A, bool> = true` and `enable_if_t<B, bool> = true`)
-                    [(mapv (fn [p] (str/replace (bare (or (:qt p) "") ps) #"\s+" "")) ps)
-                     (mapv (fn [p] (when-let [tc (:tc p)] [(str (if (sequential? tc) (last tc) tc)) (str/replace (bare (pr-str (:tc-forms p)) ps) #"\s+" "")])) ps)
-                     (tx rc) (tx trc)]))
-        choose (fn [cs]
-                 (or (one (filter #(= (norm qt params) (norm (ty-of %) (ps-of %))) cs))
-                     (when (seq cs)
-                       (let [tail (fn [x] (str/replace (or (second (re-find #"(?s)\)([^()]*)$" (str/replace (str x) #"\s*->.*$" ""))) "") #"\s+" ""))
-                             sig-of (fn [t] (try (norm-tparams (unspelled (vec (:ps (sym-sig t))))) (catch arbace.lang.ExceptionInfo _ nil)))
-                             id (next-id)
-                             sig (do (swap! *tmpls* assoc id {:id id :tk :fn :name (:name n) :scope (outer-scope) :path (:path (:scope c)) :params params :pattern pat :pos (:_b n)})
-                                     (try (sig-of (tmpl id)) (finally (swap! *tmpls* dissoc id))))
-                             sigs (mapv (fn [e] [e (sig-of (tmpl (:id e)))]) cs)
-                             mine (bare qt params)]
-                         (let [same (when sig (for [[e g] sigs :when (and (= sig g) (= (tail qt) (tail (ty-of e))))] e))
-                               text? #(= mine (bare (ty-of %) (ps-of %)))]
-                           ;; (of one signature and two return types, the one of its text: enable_if<A, int> f(T) and enable_if<B, int> f(T))
-                           (or (one same) (one (filter text? same))
-                               (one (for [[e g] sigs :when (and (or (nil? sig) (nil? g)) (text? e))] e))))))))
         ;; (a single one taken for the definition below, and by its text here: the checker's error asks whether it is the definition's)
-        exact (if (nil? (next cands))
-                (first (filter #(= (norm qt params) (norm (ty-of %) (ps-of %))) cands))
-                (let [cs (filter #(= (kinds params) (kinds (ps-of %))) cands)
-                      mine (cons-of params (:pnames o) (:requiresClause n) (:trailingRequiresClause pat))
-                      same (filter #(= mine (cons-of (ps-of %) (map :name outer-params) (:constraint (tmpl (:id %))) (:trailingRequiresClause (pat-of %)))) cs)]
-                  (or (choose same) (choose cs))))
+        exact (member-decl-of cands n outer-scope (:path (:scope c)) (:pnames o) (map :name outer-params))
         ;; (cpp-sema-inst, the checker: [temp.mem]/1 with [dcl.meaning.general]/1 and [temp.over.link]/6-7, a member template
         ;; defined outside its main file's class redeclares one of its member templates, the same template-head and an
         ;; equivalent signature: none of the name with as many template parameters, or none whose type, its parameters' names
@@ -7313,8 +7338,10 @@
                                             ;; (cpp-sema-inst (6): and the explicit-specifier, the declaration's in its class alone
                                             ;; ([dcl.fct.spec]/4, [class.conv.fct]/2), `explicit(static_cast<U>(true))` evaluated for
                                             ;; each specialization: cpp2a/explicit16.C's conversion function template defined outside)
-                                            (and (sema/checking?) op (not= "CXXConstructorDecl" (:kind pat)) (not (sema/header-node? pat))
-                                                 (re-find #"(?s)^\s*(?:inline\s+|constexpr\s+)*explicit(?![A-Za-z0-9_$])" (str (node-text op))))
+                                            ;; (cpp-shared-ptr-1223: the code generator's too, a constructor's and a header's with it: `explicit
+                                            ;; operator T() const` defined outside had converted without a cast)
+                                            (and op (or (not (sema/checking?)) (and (not= "CXXConstructorDecl" (:kind pat)) (not (sema/header-node? pat))))
+                                                 (re-find explicit-first (str (node-text op))))
                                             (assoc :cx-explicit-text (node-text op))))
                ;; (cpp-tzdb: and the declaration's own pattern among its declarations, its default arguments the call's,
                ;; [dcl.fct.default]/4: path::string's `const _Allocator& __a = _Allocator()`, too-few-args? and instantiate-fn)
@@ -8155,21 +8182,36 @@
           ;; `template<typename _Facet> locale::locale(const locale&, _Facet*)` had been a second template beside its declaration, format.cc's
           ;; `locale loc2(loc, facetp.get())` "ambiguous call (2 viable)")
           named (concat (.get ^java.util.HashMap (:names scope) (:name n))
-                        (when (and ctor? (:cls scope)) (for [tid (:ctor-tmpls (abi/cls (:cls scope)))] {:e :tmpl :tk :fn :id tid})))
+                        (when (and ctor? (:cls scope)) (for [tid (:ctor-tmpls (abi/cls (:cls scope)))] {:e :tmpl :tk :fn :id tid}))
+                        ;; (cpp-shared-ptr-1223: and a conversion's, `operator T *` defined as `C::operator Q *`, declared and never defined before)
+                        (when (and conv? (:cls scope)) (for [tid (:conv-tmpls (abi/cls (:cls scope)))] {:e :tmpl :tk :fn :id tid})))
           ;; (cpp-read-tail3, the checker: [temp.over.link]/5, two lambda-expressions are never equivalent: a declaration whose
           ;; signature or template-head holds one declares a template of its own, never another's redeclaration; two such
           ;; functionally equivalent are ill-formed, no diagnostic required (/7), and a call naming both ambiguous, as GCC's;
           ;; cpp2a/lambda-uneval2.C's foo, spam)
           lam-sig? (cx-lambda-in-signature? qt (tparams n))
+          ;; (cpp-shared-ptr-1223: a definition outside its class that is no template: of several member templates, the choice made for a
+          ;; class template's, member-decl-of; `auto g(T t) -> decltype(t.t)` and `-> decltype(t + 0)` were one declaration)
+          ool-cands (when (and (:cls scope) (seq (#'sema/qualifier-before pattern)))
+                      (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (tparams n)) (count (:params (tmpl (:id %)))))) (distinct named)))
+          chosen (if (:cls scope)
+                   (when (next ool-cands) (:id (member-decl-of ool-cands n (fn [] scope) (:path scope) [] [])))
+                   ;; (a namespace's, its parameters named otherwise, `g(T t) -> decltype(t.v)` defined as `g(Q q) -> decltype(q.v)`, two before)
+                   (when (and body? (not (sema/checking?)) (not lam-sig?) (or (:trailingRequiresClause pattern) (re-find #"\b(?:decltype|noexcept)\b" (str qt))))
+                     (:id (member-decl-of (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (tparams n)) (count (:params (tmpl (:id %)))))) named)
+                                          n (fn [] scope) (:path scope) [] [] true))))
+          _ (when (and (next ool-cands) (nil? chosen) (not (sema/checking?)) (not (sema/header-node? n)))
+              (fail :template "no one declaration of the member template " (:name n) " to define"))
           ;; (cpp-tmpl-b: a main file's declarations whose decltype's function names find other functions, cx-decltype-lookups)
           dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt (tparams n)))
-          old (some #(when (and (not lam-sig?) (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
+          old (or chosen
+              (some #(when (and (not lam-sig?) (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                 (= (map (juxt :kind :qt :pack) (tparams n)) (map (juxt :kind :qt :pack) (:params (tmpl (:id %)))))
                                 (same-cons? (:id %))
                                 (let [ol (:cx-dlookups (tmpl (:id %)))]
                                   (or (nil? dlk) (nil? ol) (every? (fn [[nm fs]] (or (not (contains? ol nm)) (= fs (get ol nm)))) dlk))))
                        (:id %))
-                    named)
+                    named))
           lam-sig? (or lam-sig? (and dlk (some #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                                      (:cx-dlookups (tmpl (:id %))) (not= (:id %) old))
                                                named)))
@@ -8260,12 +8302,17 @@
         ;; (cpp-def2, the checker: not a deleted definition's, [dcl.fct.def.delete]/4 with [basic.def.odr]/1: the definition after
         ;; it a redefinition, GCC's error, the template staying deleted, its calls "use of deleted function"; cpp0x/defaulted10.C)
         (when (and body? (not (and (sema/checking?) (:explicitlyDeleted (:pattern (tmpl old))) (not (sema/header-node? n)))))
-          (upd-tmpl! old #(assoc % :pattern (cond-> pattern (and (= "static" (:storageClass (:pattern %))) (not (:storageClass pattern))) (assoc :storageClass "static"))
+          (upd-tmpl! old #(assoc % :pattern (cond-> pattern (and (= "static" (:storageClass (:pattern %))) (not (:storageClass pattern))) (assoc :storageClass "static")
+                                                        ;; (cpp-shared-ptr-1223: and `explicit`, as attach-member-template!'s)
+                                                        (and (not (sema/checking?)) (:cls scope) (re-find explicit-first (str (node-text (:pattern %)))))
+                                                        (assoc :cx-explicit-text (node-text (:pattern %))))
                                            ;; (cpp-tzdb: the earlier declaration's default arguments kept, [temp.param]/12:
                                            ;; filesystem::path's string<_CharT, _Traits = ..., _Allocator = ...>(), defined
                                            ;; outside its class without them, so `string<char>()` deduced nothing)
                                            :params (let [olds (:params %) news (tparams n)]
                                                      (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p)) news)))
+                                           ;; (cpp-shared-ptr-1223: the definition's requires-clause, in its own parameters' names)
+                                           :constraint (or (:requiresClause n) (:constraint %))
                                            :sig nil :decls (conj (vec (:decls %)) (:pattern %)))))
         (let [tid (next-id)]
           (swap! *tmpls* assoc tid {:id tid :tk :fn :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
@@ -10057,6 +10104,20 @@
       (when (deduce-by-type-match b tid P A tdf :none)
         (finish-deduction t @b)))))
 
+(defn- more-specialized-conv?
+  "cpp-shared-ptr-1223, [over.match.best.general]/2.5 with [temp.deduct.partial]/3.3: whether the conversion function template's
+  specialization `fg` goes before `ff`, of the same result and implicit object parameter: its template the more specialized one by the
+  return types, or as specialized and the more constrained: `operator T *()` before `operator T()` for a char *. The first declared had
+  been taken."
+  [fg ff]
+  (let [g (sema/fnd fg) f (sema/fnd ff) tg (:tid (:tinst g)) tf (:tid (:tinst f))
+        obj (fn [x] [(boolean (or (:cq x) (:cq (:ty x)))) (:vq x) (:refq x)])]
+    (boolean
+      (and tg tf (not= tg tf) (= (obj g) (obj f)) (= (abi/unq (abi/non-ref (:ret (:ty g)))) (abi/unq (abi/non-ref (:ret (:ty f)))))
+           (let [rg [(:ret (sym-sig (tmpl tg)))] rf [(:ret (sym-sig (tmpl tf)))]]
+             (and (at-least-as-specialized? tf rf rg)
+                  (or (not (at-least-as-specialized? tg rg rf)) (more-constrained-fn? tg tf))))))))
+
 (defn conv-candidates
   "The specializations of the conversion function templates of class `cid` and its bases for the target type `A`
   (deduce-conv, then instantiated: its constraints checked, a failure no candidate), memoized per program."
@@ -10078,7 +10139,11 @@
                                                 nil)
                                               (finally (when (and at (sema/checking?)) (reset! at saved))))]
                                :when fid]
-                           fid))]
+                           fid))
+                  ;; (the more specialized first, and the others dropped, but not for an explicit one, which alone may convert implicitly)
+                  over (into {} (for [f r] [f (filter #(and (not= f %) (more-specialized-conv? % f)) r)]))
+                  r (vec (remove (fn [f] (some #(or (not (:explicit (sema/fnd %))) (:explicit (sema/fnd f))) (over f)))
+                                 (sort-by #(count (over %)) r)))]
               (when m (swap! m assoc k r))
               r))))))
 

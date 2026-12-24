@@ -22,6 +22,8 @@ void packs() {
   printf("%d%d %d%d %d%d\n", (int)Can<decltype(g), char, char>, (int)Can<decltype(g), char, long>, (int)Can<decltype(h), char, char>, (int)Can<decltype(h), char, long>, (int)Can<decltype(i), int, char>, (int)Can<decltype(i), int, long>);
   printf("%d%d %d%d %d %d\n", p1(1, 2), p1(1), p2(1, 2L), p2(1, 2.5), p3(1, 2, 3), p4(3, 4)); printf("%d%d %d%d %d%d %d%d %d%d\n", k1('a', 'b'), k1('a', 2), k2('a', 'b'), k2('a', 2), k3(1, 'a'), k3(1, 2L), k4('a', 'b'), k4('a', 2), k5('a', 'b'), k5('a', 2));
   over o{[](Small auto... x) { return 1; }, [](auto... x) { return 2; }}; printf("%d%d\n", o('a', 'b'), o('a', 2.5));
+  // (a call operator template a using-declaration brings in is the derived class's for its object, as a plain one: ambiguous before)
+  over p{[](auto) { return 3; }, [](double) { return 4; }, [](auto *) { return 5; }}; over r{[](Int auto) { return 1; }, [](double) { return 4; }}; printf("%d%d%d %d%d\n", p(1), p(1.0), p("x"), r(1), r(1.0));
 }
 int main() {
   packs();
