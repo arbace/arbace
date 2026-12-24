@@ -32295,6 +32295,26 @@ samples keep short; an edit of one unit of a program makes that one again (39.12
 - **The keys' switches** (unit-stores' cure): `:known` names are qualified (`known-of`: the compiler's namespaces' vars of those names, and
   emit's `*mutant*`). The store's own `*mutant*` is a switch.
 
+### 39.13 Files the checkout did not write (reader-guard-1224)
+
+Built as main ruled, not ruled by the user. **The rule:** a file that is not the checkout's own text (what a store, a cache, a pack or
+a download holds, what another host or another run wrote into a work directory, a path an environment variable names) is read with
+`*read-eval*` false, one value and nothing after it, its name in every refusal (empty, cut short, more than one value, `#=` or a record
+literal, unreadable), by `arbace.datafile` alone; a file tracked in git is trusted as the `.ae` beside it is, and read as it was.
+**The readers it covers:** the code tables (asm/amd64/table.edn and backend.edn, asm/arm64/table.edn, asm/riscv64/table.edn; one an
+environment variable names says so in one line on stderr), ci's prebuilt fragments (the header `ci-fragment VERSION UNIT SHA-256`; one
+whose header does not hold or whose rest does not read is said, counted and built again; a value not a map refused), musl's forms
+cache (each file's header `ci-forms 1 REL SHA-256`; load-forms refuses one that does not hold by name, read-all reads its source again,
+counted), the LLVM runtime's library files (arbace.kernel.llvm.rtlib), the units' store (an entry whose parts or value do not parse is
+`:broken`, counted and made again), and the gate's store of passes and a work directory's hosts.edn (test/gate/plan.ae). The oracle
+packs' members are checked by their pinned sha256 at each unpack and stand as git's files. The binary native image is the native
+emitter's (§58): binImage checks each table word against its part, by the column's name, and a function's index twice, once per word
+at load. Left as they are: a resealed image whose exit's resume word is a well-formed lie (17: the run leaves to the evaluator,
+`--native-check` refuses the function), and a native store's entry resealed over another function's value (s6: taken;
+ARBACE_NATIVE_STORE_CHECK=1 refuses it). The rows: `bin/core-kernel reader-guard` (test/core/reader_guard.ae,
+28 rows, its mutant `arbace.datafile/*guard*` false: every row but its control fails) and core-kernel's seal row "control words"
+(its mutant flatrun's `--native-bin-guard off`).
+
 ## 40. The machine level: the assembly crops' instructions on the core (CRS23)
 
 doc/core/CRS23-DESIGN.md is the plan (approved by the user with D1 to D5 as recommended, 2026-12-22) and this section what is built. The

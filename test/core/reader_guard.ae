@@ -1,0 +1,134 @@
+;; reader-guard-1224 (doc/core/SPEC.md §39.13): the readers of files that are not the checkout's own text, each fed files made here
+;; with a planted `#=` (it would set the property arbace.planted), cut, emptied or broken. A row passes when the reader refuses by the
+;; file's name (or counts the file broken and makes it again) and the planted form never ran; with --mutant, arbace.datafile/*guard*
+;; false, every row but its controls must fail (the planted form runs, the file is not named). Usage: reader_guard.ae DIR [--mutant]
+(require '[arbace.datafile :as df] '[arbace.string :as str])
+
+(def dir (first *command-line-args*))
+(def mutant? (= "--mutant" (second *command-line-args*)))
+(def planted "#=(java.lang.System/setProperty \"arbace.planted\" \"ran\")")
+(def rows (atom []))
+
+(defn ran? [] (= "ran" (System/getProperty "arbace.planted")))
+(defn put! [^String rel ^String text] (let [f (java.io.File. ^String dir rel)] (.mkdirs (.getParentFile f)) (spit f text) (.getPath f)))
+(defn sha [^String s] (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))] (apply str (map #(format "%02x" (bit-and 0xff (long %))) d))))
+
+(defn row!
+  "NAME: (f) must throw an ex-info whose message holds WANT (the file's path among it) and the planted form must not have run."
+  [nm want f]
+  (System/clearProperty "arbace.planted")
+  (let [r (try (f) [:value] (catch Throwable x [:threw (str (.getMessage x))]))
+        ok (and (= :threw (first r)) (str/includes? (second r) want) (not (ran?)))]
+    (swap! rows conj [nm ok (str (if (ran? ) "the planted form ran; " "") (pr-str r))])))
+
+(defn counted!
+  "NAME: (f) gives [VALUE BROKEN]: the value made again and the broken files counted at least once, the planted form not run."
+  [nm f]
+  (System/clearProperty "arbace.planted")
+  (let [r (try (f) (catch Throwable x [:threw (str (.getMessage x))]))
+        ok (and (vector? r) (not= :threw (first r)) (pos? (long (second r))) (not (ran?)))]
+    (swap! rows conj [nm ok (str (if (ran?) "the planted form ran; " "") (pr-str r))])))
+
+(binding [df/*guard* (not mutant?)]
+  ;; the helper itself: a planted form, a record literal, a file cut short, an empty one, two values, a missing one
+  (let [p (put! "df/planted.edn" (str "{:a " planted "}"))] (row! "datafile #=" p #(df/read-file p)))
+  (let [p (put! "df/record.edn" "#arbace.lang.Planted{:a 1}")] (row! "datafile record literal" p #(df/read-file p)))
+  (let [p (put! "df/cut.edn" "{:a [1 2")] (row! "datafile cut" (str p ": cut short") #(df/read-file p)))
+  (let [p (put! "df/empty.edn" "")] (row! "datafile empty" (str p ": empty") #(df/read-file p)))
+  (let [p (put! "df/two.edn" "{:a 1} {:b 2}")] (row! "datafile two values" (str p ": more than one value") #(df/read-file p)))
+  (let [p (str dir "/df/none.edn")] (row! "datafile missing" (str p ": not read") #(df/read-file p)))
+
+  ;; a table the environment names: one line on stderr when it is not the checkout's, none when it is
+  (let [said (fn [p] (let [w (java.io.StringWriter.)] (binding [*err* w] (df/named "REPR_ASM_TABLE" p "asm/amd64/table.edn")) (str w)))
+        other (said (str dir "/amd64/planted/table.edn")) own (said "asm/amd64/table.edn")]
+    (swap! rows conj ["a table the environment names, said" (str/includes? other "REPR_ASM_TABLE: reading ") (pr-str other)])
+    (swap! rows conj ["the checkout's table named, not said" (= "" own) (pr-str own)]))
+
+  ;; the code tables: each assembler's table (and amd64's backend.edn) planted, cut, emptied; amd64's also in its sections' layout
+  (let [x-table (requiring-resolve 'arbace.asm.amd64.asm/table)
+        rv-table (requiring-resolve 'arbace.asm.riscv64.decode/table)]
+    (doseq [[k text] [["planted" (str "{:match [" planted "]}")] ["cut" "{:match [[1 2]"] ["empty" ""]
+                      ["sections" (str ";; a table\n{:match\n [\n  [1]\n  " planted "\n ]}\n")]]]
+      (let [p (put! (str "amd64/" k "/table.edn") text)] (row! (str "amd64 table " k) p #(x-table p)))
+      (let [p (put! (str "riscv64/" k "/table.edn") text)] (row! (str "riscv64 table " k) p #(rv-table p)))))
+  ;; arm64's (lenc's table, a delay over REPR_ASM_ARM64_TABLE) and amd64's backend.edn are read once a process: their rows are the
+  ;; bash test's, one process each
+
+  ;; ci's prebuilt fragments: a header and digest that hold over a planted body (made again, counted), a cut file and one of another
+  ;; unit (counted), a value not a map (refused by name)
+  (let [rf (requiring-resolve 'arbace.c.runtime/read-fragment)
+        ftext (requiring-resolve 'arbace.c.runtime/fragment-text)
+        broken @(requiring-resolve 'arbace.c.runtime/broken-fragments)
+        v @(requiring-resolve 'arbace.c.build/fragment-version)
+        good (ftext "abs.c" {:unit "abs.c" :items []})
+        planted-body (str "{:unit \"abs.c\" :items [" planted "]}")]
+    (let [p (put! "frag/planted.frag" (str "ci-fragment " v " abs.c " (sha planted-body) "\n" planted-body))]
+      (counted! "fragment #= (made again)" #(let [n @broken r (rf p "abs.c")] [r (- (long @broken) (long n))])))
+    (let [p (put! "frag/cut.frag" (subs good 0 (- (count good) 3)))]
+      (counted! "fragment cut (made again)" #(let [n @broken r (rf p "abs.c")] [r (- (long @broken) (long n))])))
+    (let [p (put! "frag/other.frag" good)]
+      (counted! "fragment of another unit (made again)" #(let [n @broken r (rf p "labs.c")] [r (- (long @broken) (long n))])))
+    (let [p (put! "frag/vector.frag" (str "ci-fragment " v " abs.c " (sha "[1 2 3]") "\n[1 2 3]"))]
+      (row! "fragment not a map" (str p ": not a fragment") #(rf p "abs.c"))))
+
+  ;; musl's forms cache: a file whose header holds over a planted body, and one whose header is not its own
+  (let [ft (requiring-resolve 'arbace.c.musl/forms-text)
+        lf (requiring-resolve 'arbace.c.musl/load-forms)
+        fr (str dir "/forms")
+        body (str "(in-ns 'x)\n(c/file \"a.c\")\n" planted "\n")]
+    (put! "forms/src/a.c.ae" (str "ci-forms 1 src/a.c.ae " (sha body) "\n" body))
+    (put! "forms/src/a.c.units" (str "ci-forms 1 src/a.c.units " (sha "[]") "\n[]"))
+    (row! "musl forms #=" (str fr "/src/a.c.ae") #(lf fr "src/a.c"))
+    (put! "forms/src/b.c.ae" (str "ci-forms 1 src/a.c.ae " (sha body) "\n" body))
+    (row! "musl forms another's header" (str fr "/src/b.c.ae: not the file") #(ft fr "src/b.c.ae"))
+    (let [u (str "[" planted "]")]
+      (put! "forms/src/c.c.ae" (str "ci-forms 1 src/c.c.ae " (sha "(c/file \"c.c\")") "\n(c/file \"c.c\")"))
+      (put! "forms/src/c.c.units" (str "ci-forms 1 src/c.c.units " (sha u) "\n" u))
+      (row! "musl .units #=" (str fr "/src/c.c.units") #(lf fr "src/c.c"))))
+
+  ;; the units' store: an entry whose header holds over a planted value, no empty line, a value that does not read, a part not
+  ;; LABEL TAB DIGEST: each broken, counted and made again
+  (let [open (requiring-resolve 'arbace.kernel.store/open)
+        through (requiring-resolve 'arbace.kernel.store/through)
+        sd (str dir "/store")
+        st (open "reader-guard" {:nss ['user] :dir sd})
+        _ (when-not st (throw (ex-info "no store opened (ARBACE_CODE_STAMP?)" {})))
+        _ (through st "u" [["form" "x"]] (fn [] {:v 1}))
+        ;; the entry: STAGE/KK/KEY (STAGE/code/SALT is the code's lines)
+        f (first (filter #(and (.isFile ^java.io.File %) (re-matches #"[0-9a-f]{64}" (.getName ^java.io.File %))
+                               (re-matches #"[0-9a-f]{2}" (.getName (.getParentFile ^java.io.File %))))
+                         (file-seq (java.io.File. (str sd "/reader-guard")))))
+        whole (slurp f)
+        [head & lines] (str/split-lines whole)
+        reseal (fn [^String body] (spit f (str (str/replace head #" [0-9a-f]{64}$" (str " " (sha body))) "\n" body)))
+        parts (take-while #(not= "" %) lines)]
+    (doseq [[k body] [["#=" (str (str/join "\n" parts) "\n\n" planted)]
+                      ["no empty line" (str/join "\n" (remove #(= "" %) lines))]
+                      ["a value that does not read" (str (str/join "\n" parts) "\n\n{:v (1 2")]
+                      ["a part not LABEL TAB DIGEST" (str "x\n\n{:v 1}")]]]
+      (reseal body)
+      (counted! (str "store " k " (made again)")
+                #(let [n (:broken @(:n st)) v (through st "u" [["form" "x"]] (fn [] {:v 1}))]
+                   [v (- (long (:broken @(:n st))) (long n))]))))
+
+  ;; the gate's store of passes: a pass whose record holds a planted form is no pass, the form not run
+  (let [passes @(requiring-resolve 'gate.plan/passes)
+        p (put! "gate/step/0123.edn" (str "{:key \"0123\" :at " planted "}"))]
+    (System/clearProperty "arbace.planted")
+    (let [r (passes (str dir "/gate") "step")]
+      (swap! rows conj ["gate pass #=" (and (empty? r) (not (ran?))) (str (if (ran?) "the planted form ran; " "") (count r) " passes")]))))
+
+;; the mutant (*guard* false): every row must fail but the controls, which hold either way; a row that still holds is a guard that
+;; proves nothing, and fails the mutant's run
+(def controls #{"the checkout's table named, not said"})
+(def bad
+  (vec (for [[nm ok why] @rows
+             :let [want (or (not mutant?) (contains? controls nm))]]
+         (do (println (str (cond (= ok want) (if ok "   ok   " "   killed ") :else "   FAIL ") nm
+                           (when (not= ok want) (str ": " (if mutant? "holds without its guard " "") (subs why 0 (min 300 (count why)))))))
+             (when (not= ok want) nm)))))
+(println (str "core reader-guard: " (count @rows) " rows, " (count (remove nil? bad)) " failed"
+              (when mutant? (str " (the mutant, *guard* false: " (count (remove second @rows)) " rows failing as they must)"))))
+(flush)
+(shutdown-agents)
+(System/exit (if (every? nil? bad) 0 1))

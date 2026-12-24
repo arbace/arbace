@@ -72,6 +72,14 @@ func main() {
 		coreflat.CheckA64, coreflat.CheckX86, coreflat.Checker = nil, nil, ""
 		args = args[1:]
 	}
+	// a mutant (reader-guard-1224): a binary image's table words not held to their parts, whose rows must then fail
+	if len(args) > 1 && args[0] == "--native-bin-guard" {
+		if args[1] != "off" {
+			internal("--native-bin-guard: off")
+		}
+		coreflat.BinGuard = false
+		args = args[2:]
+	}
 	// a control: the checks by another name (doc/core/BACKEND-PILOT.md §35)
 	if len(args) > 1 && args[0] == "--native-checker" {
 		coreflat.Checker = args[1]

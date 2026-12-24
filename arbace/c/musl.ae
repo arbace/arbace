@@ -16,6 +16,7 @@
             [arbace.repr.c.host :as host]
             [arbace.c.build :as build]
             [arbace.c.check :as chk]
+            [arbace.datafile :as df]
             [arbace.string :as str])
   (:import (java.io File)
            (java.util ArrayDeque HashMap HashSet)))
@@ -174,6 +175,50 @@
   (.mkdirs (.getParentFile (File. path)))
   (spit path s))
 
+;; The cache's files (reader-guard-1224): each a header `ci-forms 1 REL SHA-256` (its path in the cache and the digest of the rest), then
+;; the text read-one wrote before. The cache's key (forms/key) is the inputs'; the header holds each file to what was written: one cut,
+;; changed or copied under another name is refused by its name where it is read, and read again by read-all.
+
+(defn- sha256-hex ^String [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8")) sb (StringBuilder.)]
+    (doseq [x d] (.append sb (format "%02x" (bit-and 0xff (long x)))))
+    (str sb)))
+
+(defn- forms-file-text ^String [^String rel ^String body] (str "ci-forms 1 " rel " " (sha256-hex body) "\n" body))
+
+(defn forms-text
+  "The text of the cache's file `rel` under `fr` without its header, refused by its name when the header is not its own."
+  ^String [^String fr ^String rel]
+  (let [path (str fr "/" rel)
+        s (df/text-of path)
+        a (.indexOf s "\n")
+        body (when (pos? a) (subs s (inc a)))]
+    (cond (not df/*guard*) s ; the mutant: the file read whole, as before reader-guard-1224
+          (and body (= (subs s 0 a) (str "ci-forms 1 " rel " " (sha256-hex body))))
+          body
+          :else (df/refuse path :broken "not the file musl's read wrote (its header, its name or its digest): bin/ci musl ensure reads it again"))))
+
+(defn- intact? [^String fr ^String rel]
+  (and (.exists (File. (str fr "/" rel))) (try (forms-text fr rel) true (catch arbace.lang.ExceptionInfo _ false))))
+
+(def broken-read "The cache's files read-all found broken and read again (reader-guard-1224)." (atom 0))
+
+(defn- unit-forms
+  "The forms of the cache's unit file `rel`, read with *read-eval* false (arbace.datafile)."
+  [^String fr ^String rel]
+  (let [t (forms-text fr rel)] (df/guarded (str fr "/" rel) t #(rc/read-unit-text t))))
+
+(defn write-forms
+  "A source's read `rd` written into the cache `fr` (load-forms reads it): each unit's file and the source's .units, each with its
+  header; a header unit already there and whole is kept (shared by its includers)."
+  [^String fr ^String src rd]
+  (doseq [[p t] (rc/unit-texts rd src)]
+    (let [out (str fr "/" p)]
+      (when-not (and (.startsWith ^String p "c/h/") (intact? fr p))
+        (when (and (.startsWith ^String p "c/h/") (.exists (File. out))) (swap! broken-read inc))
+        (spit-mk out (forms-file-text p t)))))
+  (spit-mk (str fr "/" src ".units") (forms-file-text (str src ".units") (pr-str (vec (map str (keys (:units rd))))))))
+
 (defn read-one
   "One source read into the cache: :ok, or [:error msg]."
   [h ^String root ^String src]
@@ -183,20 +228,27 @@
     (cond
       (:error rd) [:error (str/join "; " (take 2 (:error rd)))]
       (:refused rd) [:error (str (:refused rd) ": " (:message rd))]
-      :else (let [fr (forms-root root)]
-              (doseq [[p t] (rc/unit-texts rd src)]
-                (let [out (str fr "/" p)]
-                  (when-not (and (.startsWith ^String p "c/h/") (.exists (File. out)))
-                    (spit-mk out t))))
-              (spit-mk (str fr "/" src ".units") (pr-str (vec (map str (keys (:units rd))))))
-              :ok))))
+      :else (do (write-forms (forms-root root) src rd) :ok))))
 
 (defn read-all
   "Every source not in the cache read (in `threads` threads); the index written. Returns the errors."
   [h ^String root threads]
   (let [srcs (sources root)
         fr (forms-root root)
-        todo (vec (remove #(.exists (File. (str fr "/" % ".ae"))) srcs))
+        ;; a source is read again when one of its files is missing or broken (its header not its own, reader-guard-1224): its unit,
+        ;; its .units, or a header unit it names; a broken one counted and said
+        heads (java.util.HashMap.)
+        whole? (fn [^String s]
+                 (and (intact? fr (str s ".ae")) (intact? fr (str s ".units"))
+                      (when-let [us (try (df/read-text (forms-text fr (str s ".units")) (str fr "/" s ".units"))
+                                         (catch arbace.lang.ExceptionInfo _ nil))]
+                        (every? (fn [^String u] (let [rel (str "c/h/" (subs u 4) ".ae") seen (.get heads rel)]
+                                                  (if (some? seen) seen (let [ok (intact? fr rel)] (.put heads rel ok) ok))))
+                                us))))
+        todo (vec (remove whole? srcs))
+        _ (when-let [b (seq (filter #(.exists (File. (str fr "/" % ".ae"))) todo))]
+            (swap! broken-read + (count b))
+            (binding [*out* *err*] (println "musl:" (count b) "sources of the cache broken (" (str/join ", " (take 3 b)) (if (> (count b) 3) ", ..." "") "): read again")))
         errs (java.util.concurrent.ConcurrentHashMap.)
         q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection todo)
         n (atom 0)
@@ -217,11 +269,11 @@
   rule of a unit read back, its directory and its pragma line, and names its errors by its file; the status of a read from C, its
   forms' :form-sys, is not kept: the file c/h/NS.ae is shared by every includer whose forms are the same)."
   [^String fr ^String src]
-  (let [[_ forms] (rc/read-unit-text (slurp (str fr "/" src ".ae")))
-        us (read-string (slurp (str fr "/" src ".units")))]
+  (let [[_ forms] (unit-forms fr (str src ".ae"))
+        us (df/read-text (forms-text fr (str src ".units")) (str fr "/" src ".units"))]
     {:forms forms
      :units (into {} (for [u us]
-                       (let [[hf hforms] (rc/read-unit-text (slurp (str fr "/c/h/" (subs u 4) ".ae")))
+                       (let [[hf hforms] (unit-forms fr (str "c/h/" (subs u 4) ".ae"))
                              path (second (drop-while #(not= % :path) hf))]
                          [(symbol u) (cond-> {:forms hforms :header (second hf)} path (assoc :path path))])))}))
 
@@ -237,7 +289,8 @@
   [^String root]
   (let [f (File. (str (forms-root root) "/index.edn"))
         cached (vec (for [s (sources root) :when (.exists (File. (str (forms-root root) "/" s ".ae")))] s))
-        old (when (.exists f) (try (read-string (slurp f)) (catch Throwable _ nil)))]
+        ;; (reader-guard-1224: read with *read-eval* false; one that does not read is said and made again)
+        old (when (.exists f) (try (df/read-file (.getPath f)) (catch arbace.lang.ExceptionInfo x (binding [*out* *err*] (println (str "musl: " (.getMessage x) ": the index made again"))) nil)))]
     (if (and old (= (set (keys old)) (set cached)))
       old
       (let [ix (into (sorted-map)

@@ -1,0 +1,82 @@
+(ns arbace.datafile
+  "Data read from a file that is not the checkout's own text (reader-guard-1224, doc/core/SPEC.md §39.13): what a store, a cache, a
+  pack or a download holds, what another host or another run wrote into a work directory, and a file an environment variable
+  names. A file tracked in git is trusted as the .ae sources beside it are and is read as it was; these are read here alone.
+
+  `read-file` and `read-text` give the one value of the file, read with *read-eval* false: `#=` and a record literal are refused,
+  never run. Every refusal names the file: one that is empty, cut short, holds more than one value, or does not read. Each is an
+  ex-info with :datafile/path and :datafile/refused (:empty, :cut, :more, :eval, :unreadable).
+
+  The readers that use it: the code tables the assemblers read (asm/amd64/table.edn and backend.edn, asm/arm64/table.edn,
+  asm/riscv64/table.edn), ci's prebuilt fragments and musl's forms cache (arbace.c.runtime, arbace.c.musl), the LLVM runtime's
+  library (arbace.kernel.llvm.rtlib), and the gate's store of passes and a work directory's hosts.edn (test/gate/plan.ae); the
+  units' store binds *read-eval* false itself (arbace.kernel.store's text-value). *guard* false is the mutant of every one of
+  them (test/core/reader_guard.ae)."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *guard*
+  "Whether the reads are guarded (*read-eval* false, the file named); false only in the mutant of the rows that prove the guard."
+  true)
+
+(defn refuse
+  "Refuses the file at `path`: an ex-info whose message starts with the path, of class `cls`."
+  [^String path cls ^String msg & [^Throwable cause]]
+  (throw (ex-info (str path ": " msg) {:datafile/path path :datafile/refused cls} cause)))
+
+(defn- reason
+  "The class and the words of a reader's exception x."
+  [^Throwable x]
+  (let [m (str (.getMessage x))]
+    (cond (str/includes? m "EOF while reading") [:cut (str "cut short (" m ")")]
+          (or (str/includes? m "EvalReader not allowed") (str/includes? m "Record construction syntax"))
+          [:eval (str "not read: data may not evaluate (" m ")")]
+          :else [:unreadable (str "does not read (" m ")")])))
+
+(defn read-text
+  "The one value of `text`, the contents of the file at `path`, read with *read-eval* false; refused by the path's name when it is
+  empty, cut short, holds more than one value or does not read."
+  [^String text ^String path]
+  (if-not *guard*
+    (read-string text)
+    (binding [*read-eval* false]
+      (let [r (java.io.PushbackReader. (java.io.StringReader. text)) eof (Object.)
+            v (try (read r false eof) (catch Exception x (let [[c m] (reason x)] (refuse path c m x))))]
+        (when (identical? v eof) (refuse path :empty "empty: no value"))
+        (let [w (try (read r false eof) (catch Exception x (let [[c m] (reason x)] (refuse path :more (str "more after its value, which " m) x))))]
+          (when-not (identical? w eof) (refuse path :more "more than one value")))
+        v))))
+
+(defn text-of
+  "The text of the file at `path`; one that cannot be read is refused by its name."
+  ^String [^String path]
+  (if-not *guard* (slurp path) (try (slurp path) (catch java.io.IOException x (refuse path :unreadable (str "not read (" (.getMessage x) ")") x)))))
+
+(defn read-file
+  "The one value of the file at `path` (read-text's): a file that cannot be read is refused by its name too."
+  [^String path]
+  (read-text (text-of path) path))
+
+(defn guarded
+  "f's value, the data it reads with *read-eval* false (a reader that cuts its text in pieces, as amd64's table's); an exception of the
+  reader refused by the path's name. `text` empty is refused before f."
+  [^String path ^String text f]
+  (if-not *guard*
+    (f)
+    (do (when (str/blank? text) (refuse path :empty "empty: no value"))
+        (binding [*read-eval* false]
+          (try (f) (catch arbace.lang.ExceptionInfo x (if (:datafile/path (ex-data x)) (throw x) (let [[c m] (reason x)] (refuse path c m x))))
+               (catch Exception x (let [[c m] (reason x)] (refuse path c m x))))))))
+
+(defn- canonical ^String [^String p] (try (.getCanonicalPath (java.io.File. p)) (catch java.io.IOException _ p)))
+
+(defn named
+  "Says on stderr that the file at `path`, the one the environment variable `var` names, is not the checkout's file `rel` (relative to
+  the checkout: a directory of ARBACE_PATH, or the working directory), when it is not (reader-guard-1224). Called once, when the
+  file is read."
+  [^String var ^String path ^String rel]
+  (let [roots (cons "." (remove str/blank? (str/split (or (System/getenv "ARBACE_PATH") "") #":")))
+        own (set (for [r roots] (canonical (str r "/" rel))))]
+    (when-not (or (not *guard*) (own (canonical path)))
+      (binding [*out* *err*] (println (str var ": reading " path ", not the checkout's " rel))))))
