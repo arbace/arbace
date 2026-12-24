@@ -2963,3 +2963,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author on the Mac** up to 40e399bfd0, which found the invisible running child; the commit that cures it read by me.
 - **Run:** at 40e399bfd0 on arm64 the 56 rows on signals, threads, waits, faults and spawns, all pass; at 54617691cf on amd64 ten rows interpreted and compiled, and three mutants, each caught. **Not run:** ci-run whole at this head.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 03:10 UTC: The JVM class files' random programs: invokedynamic and uninitialized objects (class-diff-2-1224)
+
+- **Two new families of random class files:** `indy` (invokedynamic with every kind of static argument, call sites at joins and loops, ten failing bootstraps, string concatenation) and `uninit` (objects not yet constructed across branches, loops and handlers; nine shapes the verifier refuses). 200 programs, run by the pinned Java 26 on this host and by the core's evaluator on the Mac.
+- **Found and cured:** a constant made by ConstantBootstraps as a bootstrap's static argument was asked of a class stage 0 lacks (45 events); a concatenation recipe given too many constants was taken (8). The reader's review found the first cure too narrow for class files the generator does not make: the bootstrap matched by name alone, a field found only when public. Now one resolution serves both ways to such a constant, as the JVM's: by descriptor, arity, type and access, a subclass's protected access included, with Java 26's own messages as expected values.
+- **The judge got controls of its own:** a known difference forgives only its own kind, a program printing nothing on both sides counts nowhere, a floor on rows equal by value; each rule fails under its own mutant.
+- **The 200 at the end:** 113 pass, none faulty; 19 refused by name (a ConstantCallSite subclass, which the Go build cannot extend); 68 differ only by this host's three named readings of error classes; 4 rows with a NaN's payload, named, not cured. Java's verifier refuses 207 planted uses; the core has no verifier, so those events are counted and masked.
+- **Two constructors** (NoSuchFieldError and BootstrapMethodError with a message) are missing from the running stage 0 and come with the next seed; until then the core gives their superclass, under the named reading.
+- **Built as recommended, not ruled by the user:** HotSpot, not the JVM crop's runner, checks these generated programs; the NaN payload rows are known, not faults.
+- Read by a non-author three times. Run on arm64: `class-diff --kept` and `--planted`, jvm-eval's programs with 50 controls. **Not run on amd64;** after the cures only the programs they touch ran again.
