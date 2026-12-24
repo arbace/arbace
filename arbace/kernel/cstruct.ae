@@ -63,15 +63,15 @@
     (symbol? x) (enc-meta x x)
     (seq? x) (enc-meta x (apply list (map enc x)))
     (vector? x) (enc-meta x (mapv enc x))
-    ;; (a constexpr aggregate's entry keeps its initializer and its elements' results for the checker's folds alone: no reader's here)
-    (map? x) (enc-meta x (into {} (for [[a b] (if (contains? x :cres) (dissoc x :cres :cinit) x)] [(enc a) (enc b)])))
+    ;; (a constexpr aggregate's entry and a const object's keep the initializer and its elements' results for the checker's folds alone: no reader's here)
+    (map? x) (enc-meta x (into {} (for [[a b] (if (or (contains? x :cres) (contains? x :const-init)) (dissoc x :cres :cinit :const-init) x)] [(enc a) (enc b)])))
     (set? x) (enc-meta x (into #{} (map enc x)))
     (instance? HashMap x) (list 'd/rec (rec-number x))
     (instance? java.util.TreeSet x) (apply list 'd/tree-set (map enc x))
     (instance? java.util.HashSet x) (apply list 'd/hash-set (map enc (sort-by pr-str x)))
     (instance? ArrayList x) (apply list 'd/array-list (map enc x))
     (= Object (class x)) (list 'd/obj (or (.get *objs* x) (let [n (.size *objs*)] (.put *objs* x n) n)))
-    :else (refuse "a value of no kind the unit can hold: " (.getName (class x)) " " (pr-str x))))
+    :else (refuse "a value of no kind the unit can hold: " (.getName (class x))))) ; (its text may have no end: an entry holds itself)
 
 (def ^:private tags '#{d/meta d/int d/double d/nan d/bigdec d/ratio d/biginteger d/char d/rec d/obj d/tree-set d/hash-set d/array-list})
 
@@ -408,11 +408,12 @@
 
 (defn- arith? [t] (let [t (chk/unq t)] (or (chk/int-type? t) (chk/float-type? t) (chk/complex-type? t) (= :bool (:k t)))))
 
-(defn- promoted [x t] (chk/promote t (:bits (res-of x))))
+(defn- promoted [x t] (chk/declared (chk/promote t (:bits (res-of x)))))
 
 ;; bits-type, the control of operand-of's width (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
 ;; c-small-types.c): a bit-field promoted as its type alone.
 (def ^:private bits-type-fault? (boolean (some #(= "bits-type" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+(def ^:private switch-bits-fault? (boolean (some #(= "switch-bits" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"]))) ; a switch's alone (cgo-bit-values.c)
 
 (defn- operand-of
   "Operand form x's value, a bit-field's width kept beside it: its promotion is the width's (6.3.1.1: an unsigned int's of 5 bits
@@ -420,7 +421,7 @@
   [x]
   (let [v (value-of x) b (:bits (res-of x))] (if (and v b (not bits-type-fault?)) (with-meta v {:bits b}) v)))
 
-(defn- promote-of "The promoted type of operand v (operand-of's, or a step's)." [v] (chk/promote (chk/unq (nth v 2)) (:bits (meta v))))
+(defn- promote-of "The promoted type of operand v (operand-of's, or a step's)." [v] (chk/declared (chk/promote (chk/unq (nth v 2)) (:bits (meta v)))))
 
 (def ^:private arith-heads '#{+ - * / % bit-and bit-or bit-xor})
 (def ^:private shift-heads '#{<< >>})
@@ -850,7 +851,9 @@
                       #(for [i (range 2 n)] (region (fn [] (raise-s (nth s i))))))
                nil)
           cond (do (cond! s 1) nil)
-          switch (let [c (value-of (nth s 1))]
+          switch (let [c (operand-of (nth s 1))
+                       ;; (a field of at most 32 bits of a long is an int, or of 32 an unsigned int, and the cases are converted to it; cgo-layouts-1224)
+                       c (if (and (<= (long (:bits (meta c) 64)) 32) (= 8 (chk/size-of (chk/unq (nth c 2)))) (not switch-bits-fault?)) (conv-to c (promote-of c)) c)]
                    (emit! 'scf.switch [(first c)] (form-attrs s (range 1 n)) nil #(vector (region (fn [] (raise-items (drop 2 s))))))
                    nil)
           (while do-while) (do (emit! 'scf.for [] (form-attrs s (range 1 n)) nil
@@ -937,7 +940,7 @@
       (binding [*ops* top]
         (doseq [[i {:keys [unit read]}] (map-indexed vector tus)]
           (let [rd (:rd unit)]
-            (binding [*res* (:results unit) *env* (HashMap.)
+            (binding [*res* (chk/declared-results (:results unit)) *env* (HashMap.)
                       chk/*cx* (merge {:ldouble-size 16} {:unsigned-char (:unsigned-char unit)})]
               (doseq [kk (unit-order rd) :let [u (get (:units rd) kk)]]
                 (tu-op i :header {:c.unit (enc kk) :c.unit-data (enc (dissoc u :forms))} (:forms u)
