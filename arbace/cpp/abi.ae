@@ -324,6 +324,10 @@
             ;; data size: clang's LayoutBase and LayoutField `setSize(max(getSize(), Offset + Size))`, so the class's
             ;; non-virtual size, and its size, include it while the next member and the virtual bases start at the data size)
             floor (atom 0)
+            ;; (cpp-layout-left-1224: where the empty virtual bases end for a potentially-overlapping member's data size: offset +
+            ;; the base's own non-virtual size, GCC's end_of_class in eoc_nv_or_dsize, "don't count trailing empty bases" by
+            ;; CLASSTYPE_SIZE_UNIT: 0 for an empty class of no base, 1 for one over an empty base)
+            vfloor (atom 0)
             order (if pbi (cons pbi (remove #(= % pbi) (range (count bases)))) (range (count bases)))
             [off align boffm]
             (reduce (fn [[off align m] i]
@@ -439,7 +443,7 @@
                                   (loop [o (align-up ds va)] (if (can-place? em (class-empties v o false)) o (recur (+ o (long (:nvalign vl)))))))
                               _ (place! em (class-empties v o false))
                               ;; (CP376 (a): an empty virtual base past the data size raises the size too, LayoutBase's setSize)
-                              _ (when (empty-class? v) (swap! floor max (+ (long o) (long (:size vl)))))]
+                              _ (when (empty-class? v) (swap! floor max (+ (long o) (long (:size vl)))) (swap! vfloor max (+ (long o) (long (:nvsize vl)))))]
                           (.put vbo v o)
                           (mark! v o)
                           [(if (empty-class? v) ds (+ o (long (if (:pod vl) (:size vl) (:nvsize vl))))) ; (a POD's whole size, as a base's)
@@ -447,7 +451,10 @@
                     [dsize0 nvalign]
                     (vbases id))
             size (align-up (max 1 (long dsize) nvsize (long @floor)) align) ; (an empty class of alignas(8) has 8 bytes)
-            l (assoc pre :size size :align align :full (max (long dsize) nvsize) :vbases (into {} vbo))]
+            ;; (cpp-layout-left-1224: a potentially-overlapping member's data size, :full, takes an empty virtual base placed past
+            ;; the data by its own non-virtual size, vfloor: g4's C37, whose virtual C27 (over E3) stands at 1156, the next member at
+            ;; 1157 by g++ 15.2; vtail.cpp's S, its virtual E at 9, the next at 9. clang++ 23 counts no empty base there)
+            l (assoc pre :size size :align align :full (max (long dsize) nvsize (long @vfloor)) :vbases (into {} vbo))]
         ;; (an incomplete class's layout is not kept: its definition may come, G5: basic_ios<char> named before it)
         ;; (kept when the class and every class it holds are finished: a layout computed while a member's class was
         ;; not yet is computed again, G5: basic_ostringstream's _M_stringbuf)
