@@ -13,9 +13,12 @@ extern H t[]; int e6 = t[0].k + t[1].k * 10 + t[1].bf; H t[] = {{1, &M::nc, 1}, 
 int (M::*lone)() = &L::nb;
 // a named bit-field left without a value makes the object no constant: g++ and clang++ fill it at the start, after e7
 struct N { int x = 1; unsigned c : 5; }; extern N g7; int e7 = g7.x; N g7;
+// so does one in a base, a member, an array's element, or a class with a vtable, whatever its constructor sets
+struct O { unsigned c : 5; constexpr O() {} }; struct Q : O { int y = 3; constexpr Q() {} }; extern Q g8; int e8 = g8.y; Q g8;
+struct R { O o[2]; int y = 4; constexpr R() {} }; extern R g9; int e9 = g9.y; R g9; struct T { virtual int f() { return 1; } unsigned c : 5; constexpr T() {} }; T g10;
 int main() {
   M m;
-  printf("%d %d %d %d %d %d %d\n", e1, e2, e3, e4, e5, e6, e7);
+  printf("%d %d %d %d %d %d %d %d %d %d\n", e1, e2, e3, e4, e5, e6, e7, e8, e9, g10.f());
   for (int i = 0; i < 5; i++) printf("%d %d %d\n", t[i].k, t[i].bf, t[i].f ? (m.*t[i].f)() : -1);
   printf("%d\n", (m.*lone)());
 }

@@ -4074,6 +4074,9 @@
                            (when (and bfl (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl) bfl))))))
       :else nil)))
 
+(def ^:dynamic ^:private *part*
+  "Whether const-leaves is at a part of an object, a base, a member or an array's element (cpp-diff-6-1224)." false)
+
 (defn- const-leaves
   "The initializer as constant leaves [[offset llvm-type value] ...] of an object of type `t` at `off`, or nil when it
   is not a constant (a dynamic initialization then)."
@@ -4162,7 +4165,8 @@
                       v (if (and (= :bool (abi/bn tu)) (boolean? v)) (if v 1 0) v)]
                   ;; (a null pointer to member function is zeros, no leaf)
                   (cond (nil? v) nil (= 'zeroinitializer v) [] :else [[off lt v]]))))
-      :list (if (abi/arr? tu)
+      :list (binding [*part* true]
+             (if (abi/arr? tu)
               (let [et (:of tu) sz (abi/size-of et)
                     ls (map-indexed (fn [i it] (const-leaves et it (+ off (* i sz)))) (:items init))
                     fill (:fill init)]
@@ -4196,7 +4200,7 @@
                                               [i (when-let [ls (const-leaves (:ty (fd i)) it 0)] (if (seq ls) (nth (first ls) 2) 0))]))
                                 bs (bit-leaves l (filter #(pos? (long (:bits %))) (filter :bits (:fields c))) #(get bv (:i %)) off)]
                             (when (and bs (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl) bs)))))))
-                  (when (and (not (abi/dynamic? cid)) (every? some? ls)) (vec (apply concat ls))))))
+                  (when (and (not (abi/dynamic? cid)) (every? some? ls)) (vec (apply concat ls)))))))
       :string (if-let [us (:units (:e init))]
                 (let [w (long (:w (:e init))) n (long (or (:n init) (inc (count us)))) lt (case w 2 'i16 4 'i32)]
                   (vec (map-indexed (fn [i u] [(+ off (* i w)) lt u]) (take n (concat us (repeat 0))))))
@@ -4214,25 +4218,25 @@
       ;; a polymorphic category, which clang constant-initializes (its vptr) and whose base's constructor it then never emits)
       :ctor (let [f (sema/fnd (:fn init)) cid (:cls f) ti (:tinits f)
                   body (:tbody f)]
+              ;; (cpp-diff-6-1224: a member or a base that is left without a value makes the object no constant, [expr.const]/2: `struct B { int x = 1;
+              ;; int c; }; B g;` is filled at the program's start; but the complete object whose constructor sets nothing at all, zeros)
+              (let [nothing? (and (not *part*) (not (abi/dynamic? cid)) (every? (fn [i] (= :none (:i (:init i)))) (concat (:fields ti) (:bases ti))))
+                    unset? (fn [ty] (and (not nothing?) (not (:union (abi/cls cid)))
+                                         (let [u (loop [t (abi/unq ty)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))] (not (and (abi/class? u) (abi/empty-class? (:id u)))))))]
+              (binding [*part* true]
               (or
               (when (and (or (:implicit f) (:defaulted f)
                              (and (:constexpr f) (= :block (:s body)) (empty? (:items body))))
                          (empty? (:ps (:ty f))) (empty? (:args init)) (not (vb-class? cid)) ti (not (:delegate ti)))
                 (let [l (abi/layout cid)
-                      ;; (whether the constructor sets nothing: a static object of it is zeros)
-                      nothing? (and (every? (fn [fi] (= :none (:i (:init fi)))) (:fields ti)) (every? (fn [b] (= :none (:i (:init b)))) (:bases ti)))
-                      ;; (cpp-loud-1224: a member that has no value, `struct B { int x = 1; int c; };`, the object no constant, as the
-                      ;; bit-field below; an empty class's needs none)
-                      unset? (fn [fd] (not (or nothing? (:union (abi/cls cid)) (let [u (loop [t (abi/unq (:ty fd))] (if (abi/arr? t) (recur (abi/unq (:of t))) t))]
-                                                                                (and (abi/class? u) (abi/empty-class? (:id u)))))))
-                      bl (binding [*const-top* false] (mapv (fn [b] (when-not (and (= :none (:i (:init b))) (not nothing?) (not (abi/empty-class? (:base b)))) (const-leaves {:k :class :id (:base b)} (:init b) (+ off (long (nth (:bases l) (:idx b))))))) (:bases ti)))
+                      bl (binding [*const-top* false] (mapv (fn [b] (when-not (and (= :none (:i (:init b))) (unset? {:k :class :id (:base b)})) (const-leaves {:k :class :id (:base b)} (:init b) (+ off (long (nth (:bases l) (:idx b))))))) (:bases ti)))
                       fl (binding [*const-top* true] (mapv (fn [fi] (let [fd (nth (:fields (abi/cls cid)) (:field fi))]
-                                         (if (:bits fd) [] (when-not (and (= :none (:i (:init fi))) (unset? fd)) (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi)))))))))
+                                         (if (:bits fd) [] (when-not (and (= :none (:i (:init fi))) (unset? (:ty fd))) (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi)))))))))
                               (:fields ti)))
                       ;; (a field without an initializer, zero-initialized in a static object, [basic.start.static]/2)
                       fl (into fl (for [[i fd] (map-indexed vector (:fields (abi/cls cid)))
                                         :when (not (or (:bits fd) (abi/ref? (:ty fd)) (:union (abi/cls cid)) (some #(= i (:field %)) (:fields ti))))]
-                                    (when-not (unset? fd) (with-null-slots (:ty fd) [] (+ off (long (nth (:fields l) i)))))))
+                                    (when-not (unset? (:ty fd)) (with-null-slots (:ty fd) [] (+ off (long (nth (:fields l) i)))))))
                       vl (when (and *const-top* (abi/dynamic? cid))
                            (for [{c :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [c o])]))
                       ;; (cpp-diff-6-1224: its bit-fields' bytes, `struct B { int x = 1; int bf : 3 = 2; }; B gb;`
@@ -4252,7 +4256,7 @@
               ;; (cpp-rt-own: else a constexpr constructor's object by the evaluator, its body's assignments too, when the object
               ;; is a constant: libcpp's init.cc `constexpr _cpp_trigraph_map_s _cpp_trigraph_map_d;`)
               (when (and (:constexpr f) *const-top* (not (abi/dynamic? cid)))
-                (when-let [v (sema/ce-object t init)] (object-leaves t v off)))))
+                (when-let [v (sema/ce-object t init)] (object-leaves t v off)))))))
       nil)))
 
 (defn- array-constant
