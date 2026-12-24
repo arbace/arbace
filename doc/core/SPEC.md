@@ -1715,7 +1715,9 @@ recorded module of a corpus a run takes whole that the run did not reach (`DIREC
 without `--only`, its fixtures always); the list is read and checked before any emission (a row with no count or class, a field
 with spaces at its ends, a second row of one module and kind: refused by its line). bin/lib/core/llvm-direct's controls hold each
 rule (the mutants `bar-weak` and `bar-weak-2` invert the direct fragment's first function's, or first two functions', `:weak` for
-the bar alone).
+the bar alone). The road builds of llvm-direct-cures (lua, minigzip, example: "the composed path: lower: the result of
+ptrtoaddr") have no in-tree caller and run under the ID `prog`, shared with other builds: no rows are recorded for them;
+their rows go in when they get an in-tree caller with distinct IDs.
 
 ### 13.7 The questions for the user (ruled as recommended, (a) each: the user, 2026-12-16)
 
