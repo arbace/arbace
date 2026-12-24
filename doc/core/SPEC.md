@@ -36452,8 +36452,9 @@ template of an `auto` parameter) is written by its name alone; clang 23 adds the
 they had seen every class of the file as complete: `struct B; int k = a((B *)0); struct B { int i; };` with an `a` that asks `sizeof(T)` in a
 default template argument gave 1 for 2. The order stays; the analysis carries the position it is at, abi's `*point*`, and a class whose definition
 ends after it is only declared there. An initializer's position is its own, a static member's in the class too, a body's where it is written; a
-complete-class context's (a member's body, a friend's, a default member initializer, a member's default argument) is after the outermost class; a
-template's instance has none. **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
+complete-class context's (a member's body, a friend's, a default member initializer, a member's default argument) is after the last of the classes around it,
+through functions and closures; a template's instance has none, but a constexpr or `auto` function's, which is instantiated where it is asked and
+keeps that position. A class only declared at the place has no layout there, refused as incomplete. **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
 instantiation, not at the definition: `template <class T> int g() { return a((B *)0); }` before B's definition gives 1 for 2.
 
 **Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `requirements-answered-3.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
