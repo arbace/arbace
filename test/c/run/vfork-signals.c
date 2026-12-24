@@ -100,6 +100,7 @@ static int fault(void *a) {
   if (a == (void *)SIGSEGV) *(volatile int *)8 = 1;
   if (a == (void *)SIGFPE) return 1 / zero;
   if (a == (void *)SIGILL) __builtin_trap();
+  if (!a) ((void (*)(void))16)();
   return 0;
 }
 static int ends(void *a) { signal(SIGTERM, SIG_DFL), kill(getpid(), SIGTERM), _exit(1); }
@@ -115,10 +116,10 @@ int main(void) {
   is("the child ends itself", 0, WIFSIGNALED(st) ? WTERMSIG(st) : -1, SIGTERM);
   st = 0, waitpid(clone(faults, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, 0), &st, 0);
   is("the child's fault, its handler", 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1, 6);
-  static const long f[] = {SIGSEGV, SIGFPE, SIGILL};
-  for (int i = 0; i < 3; i++) {
+  static const long f[] = {SIGSEGV, SIGFPE, SIGILL, 0};
+  for (int i = 0; i < 4; i++) {
     st = 0, waitpid(clone(fault, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, (void *)f[i]), &st, 0);
-    is("the child's fault ends it", f[i], WIFSIGNALED(st) ? WTERMSIG(st) : -1, f[i]);
+    is("the child's fault ends it", f[i], WIFSIGNALED(st) ? WTERMSIG(st) : -1, f[i] ? f[i] : SIGSEGV);
   }
   return bad;
 }

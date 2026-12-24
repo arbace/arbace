@@ -468,7 +468,8 @@ child forgotten once it ended; ECHILD when SIGCHLD's action left none to wait fo
 Without WNOHANG the host's wait4 runs on a goroutine of its own (startWait) while the thread waits as a pipe's read does (awaitIO):
 the other threads run, and a signal ends the wait, -ERESTARTSYS (EINTR after a handler without SA_RESTART, else made
 again: SyscallSig), the host's wait kept for the restarted call (the reading's F3) - but not when a child waited for is ready by
-then, its own SIGCHLD's case: Linux's do_wait looks at the children again before it looks for a signal.
+then, its own SIGCHLD's case: Linux's do_wait looks at the children again before it looks for a signal. A vfork child that runs counts as
+one not ended (running; ad027's reading of crt-wait-2-1224: ECHILD); its end makes the wait look again (reaped).
 " ^int64 [^{:tag (* Sys)} s ^int64 pid ^uint64 status ^int options]
   (let [intr false
         any (.reapedCh s)]
@@ -481,7 +482,7 @@ then, its own SIGCHLD's case: Linux's do_wait looks at the children again before
         (range [_ k (.children s)]
           (when (or (== pid -1) (== pid (conv int64 k)))
             (set! cs (append cs (aget (.-procs s) k)))))
-        (when (== (len cs) 0)
+        (when (and (== (len cs) 0) (not (.runs s pid)))
           (return (- 10))) ; ECHILD
         (let [gone false]
           (range [_ c cs]
@@ -498,11 +499,17 @@ then, its own SIGCHLD's case: Linux's do_wait looks at the children again before
         (range [_ c cs]
           (when (== (.-wait c) nil)
             (.startWait s c options)))
-        (let [op (.-wait (aget cs 0))]
-          (when (== pid -1)
-            (set! op (addr (lit ioOp :done any))))
+        (let [op (addr (lit ioOp :done any))]
+          (when (and (!= pid -1) (> (len cs) 0))
+            (set! op (.-wait (aget cs 0))))
           (set! intr (not (.awaitIO s op true)))))))
   0)
+
+(go/method runs "runs is whether a vfork child of the running thread's process that wait4's pid names runs still.\n" ^bool [^{:tag (* Sys)} s ^int64 pid]
+  (range [k c (.-running s)]
+    (when (and (or (== pid -1) (== pid (conv int64 k))) (== (.-up c) (.-proc s)))
+      (return true)))
+  false)
 
 (go/method reapedCh "reapedCh is Sys.reaped, made at its first use, and after each close (startWait).\n" ^{:tag (chan bool)} [^{:tag (* Sys)} s]
   (.Lock (.-endMu s))
