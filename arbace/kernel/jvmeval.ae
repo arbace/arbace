@@ -902,7 +902,7 @@
       ["java.lang.IllegalAccessError" (str "class " cur " tried to access " (when (pos? (bit-and f 0x0400)) "abstract ")
                                            (member-access dc f cur) "method " (method-text dc nm desc) (module-text cur dc))]
       (and (not= dsp :static) (pos? (bit-and f 0x0008)))
-      ["java.lang.IncompatibleClassChangeError" (str "Expecting non-static method " (method-text dc nm desc))]
+      ["java.lang.IncompatibleClassChangeError" (str (if (= dsp :interface) "Expected instance not static method " "Expecting non-static method ") (method-text dc nm desc))]
       (and (= dsp :static) (zero? (bit-and f 0x0008)))
       ["java.lang.IncompatibleClassChangeError" (str "Expected static method " (method-text dc nm desc))])))
 
@@ -1866,6 +1866,15 @@
   [^Class caller ^String site ^String internal-name]
   ;; the control jvm-site-again: the class asked again at every execution, its cause each time (7245ae051c's)
   (if (ctl? "jvm-site-again") (jvm-class-absent caller internal-name) (once caller site #(jvm-class-absent caller internal-name) indy-again)))
+(defn jvm-site-fault
+  "The lowered invokedynamic of LambdaMetafactory's call site whose resolution finds its implementation's method lacking, static
+  where its handle wants an instance's (or the other way) or out of reach (site-fault): error class ec of message msg at the
+  first execution, another of them at every later one (indy-again)."
+  [^Class caller ^String site ^String ec ^String msg]
+  (once caller site
+        #(throw (arbace.lang.Bytecode/error (int ({"java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchMethodError" 5
+                                                   "java.lang.IllegalAccessError" 7} ec)) msg))
+        indy-again))
 (defn jvm-const
   "The lowered ldc of a loadable constant: data the edn {:c CONSTANT :bsms {N [HANDLE ARGS]}} (read at the first resolution)."
   [^Class caller ^String data]
@@ -2376,20 +2385,35 @@
          (catch arbace.lang.ExceptionInfo e
            (if-let [m (::alt-iae (ex-data e))] {:iae m} (throw e))))))
 
-(defn- site-absent
-  "The first class a LambdaMetafactory site's resolution meets that neither the program nor the host has now (class-literal-known?,
-  its internal name, an array's its descriptor, \"[LNope;\"), or nil: the call site's type, then the static arguments in order,
-  the interface method's type, the handle's owner and its descriptor, the dynamic type, altMetafactory's markers (dotted) and
+(defn- handle-fault
+  "The error of the resolution of method handle [:mh kind [_ owner nm desc]] (JVMS 5.4.3.5), its class one of the program's,
+  [ERROR-CLASS MESSAGE], or nil: no such method (its descriptor's result too), then method-link's of the instruction its kind
+  stands for (kinds 5, 6 and 9; 7's and 8's existence alone). The control jvm-site-handle: none, as before jvm-resources-1224."
+  [[_ kind [tag owner nm desc]]]
+  (let [kind (long kind) cn (when owner (cname owner)) key (str nm desc)]
+    (when (and (<= 5 kind 9) (contains? *hier* cn) (not (ctl? "jvm-site-handle")))
+      (if (not (if (= nm "<init>") (contains? (:methods (*hier* cn)) key) (resolves? cn key)))
+        ["java.lang.NoSuchMethodError" (method-text cn nm desc)]
+        (when-let [dsp ({5 :virtual 6 :static 9 :interface} kind)]
+          (method-link cn nm desc dsp (or (= kind 9) (= tag :imethod))))))))
+
+(defn- site-fault
+  "What a LambdaMetafactory site's resolution first fails with: a class that neither the program nor the host has now
+  (class-literal-known?, its internal name, an array's its descriptor, \"[LNope;\"), or the handle's method's error
+  (handle-fault's [ERROR-CLASS MESSAGE], jvm-resources-1224), or nil: the call site's type, then the static arguments in order,
+  the interface method's type, the handle's owner, its method and its descriptor, the dynamic type, altMetafactory's markers (dotted) and
   bridges (JVMS 5.4.3.6: each resolved before the bootstrap is invoked; pack c's unknownParam and aa590's G5 on 7245ae051c,
   java 26's NoClassDefFoundError: Nope, its cause the ClassNotFoundException). The control jvm-lambda-absent: none, as before
   (the validation took a type it could not know)."
   [^String desc bargs markers bridges]
   (when-not (ctl? "jvm-lambda-absent")
-    (let [[[_ sam-desc] [_ _ [_ owner _ mdesc]] [_ inst-desc]] bargs
-          refs (fn [^String d] (for [[whole arr n] (re-seq #"(\[*)L([^;]+);" (str d))] [n (if (= "" arr) n whole)]))]
-      (some (fn [[^String n text]] (when-not (class-literal-known? (.replace n "/" ".")) text))
-            (concat (refs desc) (refs sam-desc) (when owner [[(str owner) (str owner)]]) (refs mdesc) (refs inst-desc)
-                    (for [m markers :let [i (.replace (str m) "." "/")]] [i i]) (mapcat refs bridges))))))
+    (let [[[_ sam-desc] [_ _ [_ owner _ mdesc] :as h] [_ inst-desc]] bargs
+          refs (fn [^String d] (for [[whole arr n] (re-seq #"(\[*)L([^;]+);" (str d))] [n (if (= "" arr) n whole)]))
+          absent (fn [rs] (some (fn [[^String n text]] (when-not (class-literal-known? (.replace n "/" ".")) text)) rs))]
+      (or (absent (concat (refs desc) (refs sam-desc) (when owner [[(str owner) (str owner)]])))
+          (when owner (handle-fault h))
+          (absent (concat (refs mdesc) (refs inst-desc)
+                          (for [m markers :let [i (.replace (str m) "." "/")]] [i i]) (mapcat refs bridges)))))))
 
 (defn- lambda!
   "LambdaMetafactory's call site: an obj.closure of a lambda class of the unit's (§24.22), its region calling the
@@ -2399,13 +2423,15 @@
   later one (jvm-indy-fail), its value, never reached, null (jvm-lambda-1224: as before, the lambda lowered whatever it was,
   and failing late or never)."
   [sam-name desc bargs vs & [{:keys [markers bridges serial]}]]
-  (if-let [c (site-absent desc bargs markers bridges)]
+  (if-let [c (site-fault desc bargs markers bridges)]
     ;; a class its resolution does not find: NoClassDefFoundError at the site, asked at run time (jvm-class-absent's, as an
     ;; instruction of an absent class has it), at its first execution, again without its cause at every later one (jvm-site-absent;
     ;; aa590's G5: ZbAgain's cause null); its value, never reached, null
-    (do (count! "jvm.call-site metafactory of an absent class" :lowered)
+    (do (count! (if (string? c) "jvm.call-site metafactory of an absent class" "jvm.call-site metafactory of a method that does not link") :lowered)
         (if! (emit 'core.const [] :attrs {:datum "true"})
-             #(term (quote dc.abort) [(rt-call "jvm-site-absent" [(emit (quote core.const) [] :attrs {:class (:class *m*)}) (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst c)])] :attrs {:tag "jvm"})
+             #(term (quote dc.abort) [(rt-call (if (string? c) "jvm-site-absent" "jvm-site-fault")
+                                                  (into [(emit (quote core.const) [] :attrs {:class (:class *m*)}) (sconst (str (:method *m*) " " (vswap! *n* inc)))]
+                                                        (map sconst) (if (string? c) [c] c)))] :attrs {:tag "jvm"})
              (fn [] nil))
         (null))
   (if (<= 1 (long (second (second bargs))) 4)
@@ -3409,6 +3435,8 @@
    "silent-kind7" {:fixture "sil-kind7.ae" :entry ["Zq7" "run" [] []]}
    ;; jvm-lookup-1224: a call site's method type of an absent class; the loader's fixture, its main's lines
    "absent-types" {:fixture "../../../jvm/fixtures/b2j/absent-types.ae" :entry ["AbsentTypes" "run" [] []]}
+   ;; jvm-resources-1224: what a call site first fails with, a record's getter an accessor; b2j's route judged (:b2j)
+   "site-order" {:fixture "../../../jvm/fixtures/b2j/site-order.ae" :entry ["SiteOrder" "run" [] []] :b2j true}
    "silent-starter" {:fixture "sil-starter.ae" :entry ["Yst" "pStart" [] []] :leaves true}
    "silent-starter-next" {:fixture "sil-starter.ae" :entry ["Yst" "pNext" [] []]}
    "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
@@ -4150,6 +4178,10 @@
    "jvm-array-name" ["silent-review" "multiNope=java.lang.NoClassDefFoundError: Nope"]
    ;; b2j's absent array named by its element
    "b2j-array-name" ["silent-review" "multiNope=java.lang.NoClassDefFoundError: Nope" :b2j]
+   ;; b2j's call site by its types alone, the handle's reference not looked at; a record's getter that is an accessor's handle
+   ;; read as the field of its name (jvm-resources-1224)
+   "b2j-site-order" ["site-order" "0 java.lang.NoClassDefFoundError: Nope" :b2j]
+   "b2j-record-getter" ["site-order" "true \n" :b2j]
    ;; no format check at the load (the program fails whole: javaklass's cast of Vcv's String ConstantValue); no check of
    ;; invokeinterface's count and fourth byte
    "jvm-format" ["silent-formats" "ClassCastException: class java.lang.String cannot be cast"]
@@ -4184,6 +4216,8 @@
    "jvm-lambda-serializable" ["silent-lambda" "serialPresent=2"]
    "jvm-thread-owner" ["silent-starter" "left over: [\"silent-starter-next\"]" ["silent-starter" "silent-starter-next"]]
    "jvm-decl-class-ifaces" ["silent-lambda" "invokeVirtual java.util.Collection.stream"]
+   ;; jvm-resources-1224: the reference of a call site's handle not looked at
+   "jvm-site-handle" ["site-order" "0 java.lang.NoClassDefFoundError: Nope"]
    "jvm-site-again" ["silent-lambda" "absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException"]
    ;; jvm-kind7-1224: kind 7's selected class by the declaring class from the reference, as before (Kh's silent G1.m)
    "jvm-k7-named" ["silent-kind7" "Kh=G1.m"]

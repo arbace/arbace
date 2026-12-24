@@ -203,19 +203,28 @@
           e (.get m key)]
       (if (some? e)
           (Rt/indyGive e)
-          ;; (an absent class's NoClassDefFoundError thrown again without its cause: java 26's second execution)
           (let [r (try (Rt/indyLink c desc f)
                        (catch LinkageError t
-                         (when (and (identical? (.getClass t) NoClassDefFoundError) (some? (.getCause t)))
-                           (.putIfAbsent m key (arbace.lang.Bytecode/error 1 (.getMessage t)))
-                           (throw t))
-                         t))
+                         (if (some? (.putIfAbsent m key t)) (.get m key) (throw t))))
                 p (.putIfAbsent m key r)]
             (Rt/indyGive (if (some? p) p r))))))
 
   (method ^:private ^:static ^java.lang.invoke.CallSite indyGive [e]
-    (when (instance? Throwable e) (throw (cast Throwable e)))
+    (when (instance? Throwable e) (throw (Rt/again (cast Throwable e))))
     (cast java.lang.invoke.CallSite e))
+
+  ;; the kept error t of a site as a later execution throws it: another of its class, its message, no cause (java 26's
+  ;; ResolutionErrorTable; jvm-resources-1224: the same object was thrown); one b2j cannot make, t itself
+  (method ^:private ^:static again ^Throwable [^Throwable t]
+    (let [n (.getName (.getClass t))
+          ^int k (cond (.equals n "java.lang.NoClassDefFoundError") 1 (.equals n "java.lang.IncompatibleClassChangeError") 3
+                  (.equals n "java.lang.NoSuchMethodError") 5 (.equals n "java.lang.NoSuchFieldError") 6
+                  (.equals n "java.lang.IllegalAccessError") 7 (.equals n "java.lang.InstantiationError") 8
+                  (.equals n "java.lang.BootstrapMethodError") 10 (.equals n "java.lang.LinkageError") 99 :else -1)]
+      (if (== k -1)
+          (try (cast Throwable (.newInstance (.getConstructor (.getClass t) (new Class/1 [String])) (new Object/1 [(.getMessage t)])))
+               (catch ReflectiveOperationException e t))
+          (arbace.lang.Bytecode/error k (.getMessage t)))))
 
   (method ^:private ^:static ^java.lang.invoke.CallSite indyLink [^Class c ^String desc ^java.util.function.Function f]
     (let [mt (try (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.getClassLoader c))
