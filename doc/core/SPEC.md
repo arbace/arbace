@@ -11132,8 +11132,10 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
       those lines: a block comment opened on a code line and closed lines on (real/lift, veritas, bspt, circsim, ray), a string
       gap over bird tracks (real/hpg, mkhprog). The two entries overlapped, and `space-of` took the white space between them
       as a reversed range. `arbace.repr.haskell.full/uncovered` drops an entry that begins inside an earlier one's span (the
-      token's text holds it already); the dump stays the helper's. Rows: test/haskell/attach14/Comment.lhs and Gap.lhs, read
-      in mode `:full` and printed back byte for byte. The 12 modules print back byte for byte too.
+      token's text holds it already), of a literate module's dump alone since read-print-diff-3-1224 (a656's reading: another's
+      overlap is a lexer's fault, refused loudly; attach14/Plain.hs with an overlap planted); the dump stays the helper's.
+      Rows: test/haskell/attach14/Comment.lhs and Gap.lhs, read in mode `:full` and printed back byte for byte. The 12
+      modules print back byte for byte too.
     - *T3389.hs.* Its `{-# OPTIONS_GHC -optP -C -optP -ffreestanding #-}`. Three causes: `-optP` is a hasArg flag, its option
       attached or the next argument (`driver/opt-p-args`; the empty option was read as a define: "Range [0, 2)"); every
       option -optP gave was read as a define (`driver/cpp-options`: -D and -U the defines, `-C` and `-ffreestanding` options,
@@ -11142,6 +11144,8 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
       `stdc-predef.h` preinclude, as gcc includes it when hosted only). Without `-C` the comment holding `/usr/local/*` and
       the `'b',` line under it were lost. GHC's own preprocessing of T3389.hs is asked of main (built as recommended, not
       ruled by the user: gcc's `-traditional -C` taken to keep a comment byte for byte).
+      Since read-print-diff-3-1224 a `-D` or `-U` with no name takes the next option as its name, as gcc's driver does, one
+      at the end refused in gcc's words, and a bare `-optP` at the end in GHC's ("missing argument for flag: -optP").
     - The 13 rows are gone and the bounds lowered (test/core/attach-thrown.edn: nofib 15, the testsuite 618). The attachment
       on the 14 (`list:` of their items, mode both, `--owed`): 13 the same both ways, parsing001.hs a known limit.
     - *parsing001.hs stays.* Queue 847's nesting bound had already made its stack overflow a refusal by name ("haskell: the
@@ -14583,7 +14587,7 @@ boundary's own, and every adapter has them.
   (a managed world's value) or its flat address and size, and a generation. A **handle** is one 64-bit word, the cell's index in
   the low 32 bits, its generation in the next 31 and its kind in the top bit (1: a borrow) (CR8-B4): a freed cell's next handle
   has another generation, so a handle kept past its release is told from the cell's later handle, and a stale handle's message
-  says whether it was an `own` or a `borrow` one. The table is a root of Go's heap: an object a flat world holds by
+  says whether it was an `own` or a `borrow` one; a cell whose 2^31 - 1 generations are used is not used again (sizes-1224). The table is a root of Go's heap: an object a flat world holds by
   handle stays alive until the handle is released.
 - **`own`** handles are made by `bound.handle :new` (a flat resource's `:new` function called, or a managed object entered) and
   freed by `bound.handle :drop` (its `:drop` function called): exactly once. **A second drop is a defined trap**: `OP: own

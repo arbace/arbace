@@ -215,12 +215,15 @@
 (defn opt-p-args
   "The C preprocessor's arguments the module's GHC flags give: -D and -U as written, and -optP's
   option, a hasArg flag's (GHC.Driver.Session's addOptP): attached (-optP-C) or the next argument
-  (-optP -C, T3389.hs's OPTIONS_GHC; hs-attach-14-1224)"
+  (-optP -C, T3389.hs's OPTIONS_GHC; hs-attach-14-1224); a bare -optP at the end refused in GHC's
+  words, \"missing argument for flag: -optP\" (GHC.Driver.CmdLine's processArgs, fileargs' missing;
+  read-print-diff-3-1224: it had been an empty option)"
   [flags]
   (loop [fs (seq flags) acc []]
     (if-let [f ^String (first fs)]
       (cond (or (str/starts-with? f "-D") (str/starts-with? f "-U")) (recur (next fs) (conj acc f))
             (and (= f "-optP") (next fs)) (recur (nnext fs) (conj acc (second fs)))
+            (= f "-optP") (throw (ex-info "repr-haskell: missing argument for flag: -optP" {:class :cpp-option}))
             (str/starts-with? f "-optP") (recur (next fs) (conj acc (subs f 5)))
             :else (recur (next fs) acc))
       acc)))
@@ -230,14 +233,24 @@
 (defn cpp-options
   "What the native preprocessing takes of opt-p-args's arguments: {:defines (the -D and -U, in
   order) :comments (-C: the comments kept) :freestanding (-ffreestanding: __STDC_HOSTED__ 0, no
-  preinclude)}; another option is refused by name, {:class :cpp-option} (it was read as a define)"
+  preinclude)}; a -D or -U with no name takes the next argument as its name, as gcc's driver does
+  (-optP-D -optPX is -DX), and one at the end is refused in gcc's words, \"argument to '-D' is
+  missing\" (read-print-diff-3-1224: it had been an empty define); another option is refused by
+  name, {:class :cpp-option} (it was read as a define)"
   [opt-p]
-  (doseq [o opt-p :when (not (or (cpp-define? o) (#{"-C" "-ffreestanding"} o)))]
-    (throw (ex-info (str "repr-haskell: -optP " o ": a C preprocessor option the native preprocessing does not model")
-                    {:class :cpp-option})))
-  {:defines (vec (filter cpp-define? opt-p))
-   :comments (boolean (some #{"-C"} opt-p))
-   :freestanding (boolean (some #{"-ffreestanding"} opt-p))})
+  (let [opt-p (loop [os (seq opt-p) acc []]
+                (if-let [o (first os)]
+                  (cond (and (#{"-D" "-U"} o) (next os)) (recur (nnext os) (conj acc (str o (second os))))
+                        (#{"-D" "-U"} o) (throw (ex-info (str "repr-haskell: -optP " o ": argument to '" o "' is missing")
+                                                         {:class :cpp-option}))
+                        :else (recur (next os) (conj acc o)))
+                  acc))]
+    (doseq [o opt-p :when (not (or (cpp-define? o) (#{"-C" "-ffreestanding"} o)))]
+      (throw (ex-info (str "repr-haskell: -optP " o ": a C preprocessor option the native preprocessing does not model")
+                      {:class :cpp-option})))
+    {:defines (vec (filter cpp-define? opt-p))
+     :comments (boolean (some #{"-C"} opt-p))
+     :freestanding (boolean (some #{"-ffreestanding"} opt-p))}))
 
 (defn cpp-invocation
   "GHC's Haskell CPP run of file under the module's GHC flags (the command line's, then its
