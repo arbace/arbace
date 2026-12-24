@@ -1,6 +1,6 @@
 // cpp-requires-1224, from the branch's second reading, its programs: who asks for a private destructor (f1), a befriended specialization's written
 // arguments (r2), what throws in noexcept(e): throw, dynamic_cast, typeid(*p), delete, temporaries' destructors (r3, g1), prvalues below the
-// top of an expression (r6), ?: between a class and a pointer (r1), &T::b of a bit-field or a reference (a16, e1).
+// top of an expression (r6), ?: between a class and a pointer (r1), De * and Ba * to void * (i3), &T::b of a bit-field or a reference (a16, e1).
 #include <compare>
 #include <cstdio>
 #include <new>
@@ -71,4 +71,8 @@ template <class T> concept V = requires { &T::v; }; template <class T> concept S
 template <class T, class = decltype(&T::m)> constexpr int has(int) { return 1; } template <class T> constexpr int has(...) { return 0; }
 inline void run() { printf("%d%d%d%d%d%d%d ", B<G>, M<G>, R<G>, U<G>, V<G>, S<G>, F<G>); printf("%d%d%d%d ", B<H>, M<H>, R<H>, V<H>); printf("%d%d %d%d%d\n", M<N>, M<O>, has<G>(0), has<N>(0), has<O>(0)); }
 }
-int main() { r1::run(); r2::run(); r3::run(); r6::run(); f1::run(); g1::run(); a16::run(); e1::run(); }
+namespace i3 {
+struct Ba{int i;};struct De:Ba{};struct J{operator De*(){static De d{7};return &d;}operator Ba*(){static Ba b{8};return &b;}};struct L{operator int*(){static int x=5;return &x;}operator long*(){static long y=6;return &y;}};int f(void*p){return *(int*)p;}
+inline void run(){J j;printf("%d\n",f(j));void*p=j;printf("%d\n",*(int*)p);}
+}
+int main() { i3::run(); r1::run(); r2::run(); r3::run(); r6::run(); f1::run(); g1::run(); a16::run(); e1::run(); }

@@ -116,6 +116,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
 | bit-fields in an `ms_struct` class; `va_arg` of a class aligned over 16; a member of a partial specialization of a member template defined outside its class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | `requires { H(); }` of a class H with a member whose destructor is private | **unchecked**: true, g++'s false; access takes no implicit member away | §51 | none | asked (to tell) |
+| a private destructor of a by-value argument, of `new T(T::mk())`, inside `noexcept(e)` or left of a comma in `decltype(e)`, asked by a requirement | **unchecked**: true, g++'s false | §51 | none | asked (to tell) |
+| requirements on two pointers: `t ? 1 : 0` of a class of several conversions to pointers; `t == nullptr` of a const and a non-const one | **unchecked**: true for the first, false for the second, g++'s the reverse | §51 | none | asked (to tell) |
+| list-initialization of a class that is no aggregate from a prvalue of itself, `R r{mk()}` | **other**: an extra move, elided by g++ and clang++ | §51 | none | asked (to tell) |
 | a static member function's pointer by a target type through an object expression, `int (*f)(int) = mk().s;` of an overloaded `s` | **unchecked**: `mk()` is not evaluated; of one `s` it is | §51 | none | asked (to tell) |
 | a defaulted `<=>` over an array member, or over a member with `<` and `==` alone | refused: "<=> of these operands" | §51 | none | asked (to tell) |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |

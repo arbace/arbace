@@ -10265,17 +10265,22 @@
 
 (declare materialize)
 
+(defn- idle-expr?
+  "Whether evaluating the glvalue or prvalue `x` does nothing: a name, a member, an element, a dereference or a constant."
+  [x]
+  (or (not (map? x)) (#{:null :int :var :param :this} (:op x))
+      (and (#{:load :field :cast :deref :decay :addr :base} (:op x)) (idle-expr? (or (:e x) (:obj x))))
+      (and (= :ptradd (:op x)) (idle-expr? (:p x)) (idle-expr? (:n x)))))
+
 (defn- after-object
   "cpp-requires-1224, the code generator: `r`, the use of a static member function named through the object expression `obj`, after
   `obj`'s evaluation, [expr.ref]/2: `mk().s(1)` had never called mk; `r` itself where evaluating `obj` does nothing."
   [obj r]
-  (let [idle? (fn idle? [x] (or (not (map? x)) (#{:null :int :var :param :this} (:op x))
-                                (and (#{:load :field :cast :deref :decay :addr :base} (:op x)) (idle? (or (:e x) (:obj x))))))]
-    (if (or (checking?) (idle? obj)) r
-        {:op :comma :l (cond (= :pr (:cat obj)) {:op :addr :e (materialize obj) :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr}
-                             (= :temp (:op obj)) {:op :addr :e obj :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr}
-                             :else obj)
-         :r r :ty (:ty r) :cat (:cat r)})))
+  (if (or (checking?) (idle-expr? obj)) r
+      {:op :comma :l (cond (= :pr (:cat obj)) {:op :addr :e (materialize obj) :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr}
+                           (= :temp (:op obj)) {:op :addr :e obj :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr}
+                           :else obj)
+       :r r :ty (:ty r) :cat (:cat r)}))
 
 (defn rv
   "The prvalue of a glvalue of non-class type (lvalue-to-rvalue), an array's decay, a function's."
@@ -11536,6 +11541,15 @@
     (+ (if (and rq cat (not= :lv cat) (not= "&&" rq)) 2 0)
        (if (and (not obj-c) (or (:cq f) (:cq (:ty f)))) 1 0))))
 
+(defn- void-best
+  "cpp-requires-1224, the code generator: of conversion functions' candidates `cs`, [rank fid ...] each, tied for the target `t` a pointer to
+  void, those of a pointer to a class that is derived from another's dropped, [over.ics.rank]/4.4."
+  [cs t]
+  (let [k (fn [c] (let [r (abi/unq (abi/non-ref (:ret (:ty (fnd (second c))))))] (when (abi/ptr? r) (class-id (:to r)))))]
+    (if (and (next cs) (abi/ptr? (abi/unq t)) (abi/void? (abi/unq (:to (abi/unq t)))))
+      (remove (fn [c] (some (fn [d] (let [a (k c) b (k d)] (and a b (not= a b) (abi/derived-from? a b)))) cs)) cs)
+      cs)))
+
 (defn- conv-for
   "The conversion function of class `id` that converts best to the non-class type `t` (explicit ones when
   `explicit?`), or nil."
@@ -11546,7 +11560,8 @@
       ;; (cpp-diff-1223, the code generator: the implicit object parameter's binding before the result's conversion,
       ;; [over.match.best.general]/2.1 before /2.2: `operator double()` before `operator int() const` for an int of an object that
       ;; is not const, `operator int() &&` before `operator int() const &` for an rvalue)
-      (second (first (sort-by (fn [[r fid]] [(conv-obj-rank (fnd fid) obj-c obj-cat) r]) cs))))))
+      (let [key (fn [[r fid]] [(conv-obj-rank (fnd fid) obj-c obj-cat) r]) cs (sort-by key cs)]
+        (second (first (void-best (take-while #(= (key %) (key (first cs))) cs) t)))))))
 
 (defn- conv-cands
   "conv-for's candidates, [rank fid] each."
@@ -11610,7 +11625,8 @@
                   cands
                   (let [ob (fn [[_ fid]] (conv-obj-rank (fnd fid) obj-c obj-cat)) m (reduce min (map ob cands))] (filter #(= m (ob %)) cands)))
           best (when (seq cands) (reduce min (map first cands)))
-          tied (filter #(= best (first %)) cands)]
+          tied (filter #(= best (first %)) cands)
+          tied (if (checking?) tied (void-best tied t))]
       (boolean (and best (or (not (checking?)) (<= (long best) 1)) (>= (count tied) 2) (empty? (conv-specs id t))
                     (= 1 (count (distinct (map #(nth % 2) tied)))))))))
 
@@ -19683,7 +19699,7 @@
                                            (when (or (#{:temp :temp-obj} (:op x)) (= :bind-temp (:i x))) (add! (:ty x)))
                                            (when (= :comma (:op x)) (pr! (:l x)))
                                            (when (= :cast (:op x)) (pr! (:e x)))
-                                           (when (and params? (integer? (:fn x))) (doseq [p (:ps (:ty (fnd (:fn x)))) :when (and (map? p) (not (abi/ref? p)))] (add! p)))
+                                           (when (and params? (not (:bare x)) (integer? (:fn x))) (doseq [p (:ps (:ty (fnd (:fn x)))) :when (and (map? p) (not (abi/ref? p)))] (add! p)))
                                            (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
                                 (sequential? x) (doseq [y x] (walk y))
                                 :else nil))]
@@ -19759,7 +19775,7 @@
         cmp? (fn [o m] (quiet? #(operator-call ctx o [(own m) (own m)])))
         ;; (a subobject's constructor alone, not its default arguments, though [except.spec]/7.2 has them: g++'s and clang++'s; a default
         ;; member initializer whole)
-        bare (fn bare [x] (cond (and (map? x) (= :ctor (:i x))) (dissoc x :args)
+        bare (fn bare [x] (cond (and (map? x) (= :ctor (:i x))) (assoc (dissoc x :args) :bare true)
                                 (and (map? x) (:field x) (:init (nth (:fields c) (:field x)))) x
                                 (map? x) (into {} (for [[k v] x] [k (if (#{:scope :node :def-scope :parent :names :usings :ty :at} k) v (bare v))]))
                                 (sequential? x) (mapv bare x)
@@ -21402,7 +21418,10 @@
             ;; (:of-deref, cpp-requires-1224: written `*p` or `p[i]`, null p's std::bad_typeid, [expr.typeid]/3: noexcept(e) asks)
             (cond-> {:op :typeid :e e :ty ti :cat :lv}
               (and (not (checking?))
-                   (let [bare (fn [k] (loop [k k] (if (= "ParenExpr" (:kind k)) (recur (first (kids k))) k))) k (bare (first (kids n)))]
+                   (let [bare (fn [k] (loop [k k] (cond (= "ParenExpr" (:kind k)) (recur (first (kids k)))
+                                                          (and (= "BinaryOperator" (:kind k)) (= "," (:opcode k))) (recur (second (kids k)))
+                                                          :else k)))
+                         k (bare (first (kids n)))]
                      (or (= "ArraySubscriptExpr" (:kind k))
                          (and (= "UnaryOperator" (:kind k)) (= "*" (:opcode k)) (not= "&" (:opcode (bare (first (kids k)))))))))
               (assoc :of-deref true))
@@ -23029,6 +23048,13 @@
       ;; for (T x : a) as { T* b = a; T* e = a + N; for (; b != e; ++b) { T x = *b; body } }
       (let [et (:of at)
             pt (abi/ptr et)
+            ;; (cpp-requires-1224, the code generator: [stmt.ranged]/1, `auto &&__range = init;` bound once, as a class's: `for (int x : f())`
+            ;; of an `int (&f())[2]` had called f twice, for the begin and for the end)
+            rid (when-not (or (checking?) (idle-expr? range-e)) (next-id))
+            rt (when rid (if (= :lv (:cat range-e)) (abi/lref at) (abi/rref at)))
+            _ (when rid (swap! *vars* assoc rid {:id rid :name "__range" :ty rt :storage :local :fn (:fn-id ctx)}))
+            rdecl (when rid {:s :decl :var rid :init (init-for rt range-e c :copy)})
+            range-e (if rid (var-node rid) range-e)
             bid (next-id) eid (next-id)
             _ (swap! *vars* assoc bid {:id bid :name "__begin" :ty pt :storage :local :fn (:fn-id ctx)} eid {:id eid :name "__end" :ty pt :storage :local :fn (:fn-id ctx)})
             bvar {:op :var :id bid :ty pt :cat :lv}
@@ -23044,7 +23070,7 @@
                           linit (init-for lt de ic :copy)]
                       (enter! (:scope ic) (:name loopd) {:e :var :id lid})
                       [{:s :decl :var lid :init linit}]))]
-        {:s :block :items [{:s :decl :var bid :init {:i :expr :e (rv range-e)}}
+        {:s :block :items [(or rdecl {:s :null}) {:s :decl :var bid :init {:i :expr :e (rv range-e)}}
                            {:s :decl :var eid :init {:i :expr :e {:op :ptradd :o "+" :p (rv range-e) :n {:op :int :v (:n at) :ty abi/long* :cat :pr} :ty pt :cat :pr}}}
                            {:s :for :cond {:op :cmp :o "!=" :l (rv bvar) :r (rv evar) :ct pt :ty abi/bool* :cat :pr}
                             :inc {:op :incdec :o "++" :post false :e bvar :ty pt :cat :lv}
