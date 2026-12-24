@@ -182,7 +182,7 @@ The Go build's JDK is not whole. Where its copy of a class has cut the superclas
 `tools/jdkcuts`); a question that a lacking class of the JDK's packages leaves open is taken for a yes, and verifyMethod gives the
 first such (the core says and counts it; the loader goes on without a word: the class's code meets the lacking class when it runs).
 An array: Object's clone may be called on it, and by type checking it goes for Cloneable and Serializable alone among interfaces
-(by inference for each, as check_code.c). The rows: doc/core/SPEC.md §49.14, `silent-verify-init` and `silent-verify-jdk`.
+(by inference for each, as check_code.c). The rows: doc/core/SPEC.md §49.16, `silent-verify-init` and `silent-verify-jdk`.
 
 ## 6. Stages
 

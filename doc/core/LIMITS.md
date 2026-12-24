@@ -162,11 +162,11 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| a VerifyError's message | other: the loader's text, not HotSpot's with its Exception Details | §49.14 | none | built |
-| a StackMapTable whose frame does not decode | other: VerifyError (the JVMS's), HotSpot's ClassFormatError | §49.14 | none | user (JVS13 (a)) |
-| a class the host cannot define (its superclass not in the Go build) | not verified, said on stderr and counted (`verifier`) | §49.14 | none | built |
-| a class whose verification asks a JDK class the host lacks (is a class an ErrorHandler?) | not verified, said on stderr and counted (`verifier`), but where it has an error whatever the answer | §49.14 | silent-verify-jdk; `jvm-verify-gap` | built |
-| a class file of version 50 whose StackMapTable is wrong and which inference takes | that method refused by name: "no frame at instruction ..." | §49.14 | none | built |
+| a VerifyError's message | other: the loader's text, not HotSpot's with its Exception Details | §49.16 | none | built |
+| a StackMapTable whose frame does not decode | other: VerifyError (the JVMS's), HotSpot's ClassFormatError | §49.16 | none | user (JVS13 (a)) |
+| a class the host cannot define (its superclass not in the Go build) | not verified, said on stderr and counted (`verifier`) | §49.16 | none | built |
+| a class whose verification asks a JDK class the host lacks (is a class an ErrorHandler?) | not verified, said on stderr and counted (`verifier`), but where it has an error whatever the answer | §49.16 | silent-verify-jdk; `jvm-verify-gap` | built |
+| a class file of version 50 whose StackMapTable is wrong and which inference takes | that method refused by name: "no frame at instruction ..." | §49.16 | none | built |
 | a depth of 10,000 nestings (767 Java frames on stage 0, where the core is itself interpreted) | stops: StackOverflowError, earlier than HotSpot's | §49.2 | test/core/kernel/jvm_eval/md.ae | user (§49.2) |
 | a method with `jsr` or an exception table no nesting holds, in a class of version 51 or later; a native method; some bootstrap methods | that method throws UnsupportedOperationException: "core.jvm-eval refused FAMILY: ..." | §49.2, §55 | test/core/kernel/class-kept.ae | batch 12-22, built |
 | a class absent at the lowering and defined later | stops: "absent at the lowering, defined at the run" | §49 | jvm-eval's controls | built |
