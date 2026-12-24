@@ -1,0 +1,1 @@
+template<class T> T &&fw(T &t) { return static_cast<T &&>(t); } int cn(int, int) { return 0; } template<class... As> auto f1(As &&...as) -> decltype(cn(1, fw<As>(as)...)) { return cn(1, fw<As>(as)...); } int main() { return f1(2); }

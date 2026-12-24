@@ -1,0 +1,1 @@
+struct A { int n; A(int k) : n(k) { } A(const A &o, int d = 3) : n(o.n + d) { } A(A &&o, int d = 5) : n(o.n + d) { } }; A f(A a) { return a; } int main() { A a(1); A b = a; A c = static_cast<A &&>(a); return b.n * 10 + c.n; }

@@ -1,0 +1,1 @@
+template <class T> T &&fw(T &a); template <class... T> int cn(T &&...); template <class X> struct S2 { template <class... As> auto f2(As &&...as) -> decltype(cn(fw<As>(as)...)) { return 1; } }; int main() { S2<int> s; return s.f2(1); }
