@@ -82,3 +82,39 @@
                       "opener-closed-later-modules" ["import <a/*b>;\nint x = 1; // */\n" {:ntext "[(cpp/import \"<a/*b>\") (c/var ^int x 1)]"} ["-fmodules-ts"]]
                       "header-slashes-plain" ["import <a//b>;\nint x = 1;\n" {:ntext "[(cpp/text \"import <a\") (c/var ^int x 1)]"}]
                       "import-midline" ["int import = 1;\nbool b = import < sizeof \"> /*\";\nimport <good>;\nint x = 1; /* */\n" {:ntext "[(c/var ^int import 1) (c/var ^bool b (< import (sizeof \"> /*\"))) (cpp/import \"<good>\") (c/var ^int x 1)]"} ["-fmodules-ts"]]}))
+;; read-print-diff-5b-1224 (a806's reading of read-print-diff-5-1224; main's ruling on S3, g++'s rule throughout): a file read
+;; without -fmodules-ts has no module lines (g++ 15.2 -std=c++23 reads `import k;` after `typedef int import;` as a declaration,
+;; with -fmodules-ts as an import, "failed to read compiled module"), so the thirteen pairs before whose text holds module lines
+;; are read with the flag now, as g++ -fmodules-ts reads them
+(def adapter (update adapter :pairs
+                     (fn [ps] (reduce (fn [m k] (update m k (fn [[a b o]] (when o (throw (ex-info (str k " has options") {}))) [a b ["-fmodules-ts"]]))) ps
+                                      ["module-semi" "export-semi" "header-in-comment" "quote-open" "comment-lines" "header-semi" "header-quoted"
+                                       "header-comment" "import-splice" "header-apostrophe" "bs-space-import"]))))
+;; and its findings, each pair failing before its cure (g++ 15.2 and clang++ 23.1.5 asked each, -E and -fsyntax-only):
+;; S2. a raw string followed at once by a splice keeps its own splices ([lex.pptoken]/3.1): `R"(a\` + `b)"\` + `;` is a,
+;;     backslash, new-line, b (both compilers' -E); the splice after the quote made the token joined, and all its splices went.
+;; S3. without -fmodules-ts `import x;`, `module m;`, `import k;` are declarations (g++ -fsyntax-only: status 0), with it
+;;     the first an import (s3-flagged): no module lines then (convert's module-lines). The parser declines the declarations
+;;     (a text each), which is no wrong form; before, they were cpp/import and cpp/module forms.
+;; S4. a line comment that ends in a splice inside a braced list runs on into the next line (gap-comma?), so the comma there is
+;;     the comment's: `{ A(1) // c \` + `,` + `2 }` is g++'s `{ 1, 2 }`. No pair yet: since f3df1238dc no invocation in a list has its
+;;     cpp/macro form, and exs asks gap-comma? only for one that has (its pair and mutant come with the form back).
+;; L3. a lambda whose capture list a line comment ending in `\ ` follows: the comment takes the next line
+;;     (arbace.repr.c.lex's splice-ends?, white space before the new-line: read-print-diff-5-1224's cure, with no pair before).
+;; L4. with -fmodules-ts an import line may begin inside a block comment that started on a line before (GCC's first token of
+;;     a line): `/* c` + ` */ import <a;b>;` is both compilers' import of `a;b` ("a;b: No such file or directory").
+;; and read-print-diff-5's header-slashes-plain without the flag: `import <a` and `int x = 1;` one declaration, the line comment
+;; between (no module line now: the parser's text)
+(def adapter (update adapter :pairs merge
+                     {"raw-then-splice" ["const char *r = R\"(a\\\nb)\"\\\n;\nint x = 1;\n" "const char *r = R\"(a\\\nb)\";\nint x = 1;\n"]
+                      "raw-then-ws-splice" ["const char *r = R\"(a\\ \nb)\"\\ \n;\nint x = 1;\n" "const char *r = R\"(a\\ \nb)\";\nint x = 1;\n"]
+                      "raw-macro-arg" ["#define S(x) x\nconst char *r = S(R\"(a\\\nb)\"\\\n);\nint x = 1;\n" "#define S(x) x\nconst char *r = S(R\"(a\\\nb)\");\nint x = 1;\n"]
+                      "s3-import-var" ["struct import { int v; };\nimport x;\nint y = 1;\n" {:ntext "[(cpp/struct import [] (c/var ^int v)) (cpp/text \"import x;\") (c/var ^int y 1)]"}]
+                      "s3-module-var" ["struct module { int v; };\nmodule m;\nint y = 1;\n" {:ntext "[(cpp/struct module [] (c/var ^int v)) (cpp/text \"module m;\") (c/var ^int y 1)]"}]
+                      "s3-typedef-import" ["typedef int import;\nimport k;\nint y = 1;\n" {:ntext "[(c/typedef import int) (cpp/text \"import k;\") (c/var ^int y 1)]"}]
+                      "s3-flagged" ["struct import { int v; };\nimport x;\nint y = 1;\n" {:ntext "[(cpp/struct import [] (c/var ^int v)) (cpp/import x) (c/var ^int y 1)]"} ["-fmodules-ts"]]
+                      "lambda-comment-ws" ["int k = 5;\nauto f = [k] // c \\ \n() { return 1; }\n() { return k; };\n" "int k = 5;\nauto f = [k] () { return k; };\n"]
+                      "comment-then-import" ["/* c\n */ import <a;b>;\nint x = 1;\n" "import <a;b>;\nint x = 1;\n" ["-fmodules-ts"]]
+                      "header-slashes-plain" ["import <a//b>;\nint x = 1;\n" {:ntext "[(cpp/text \"import <a int x = 1;\")]"}]}))
+;; the sample files with module lines (rows/), read as g++ -fmodules-ts reads them (the driver's :file-opts)
+(def adapter (assoc adapter :file-opts {"module-row.cpp" ["-fmodules-ts"] "module-semi.cpp" ["-fmodules-ts"]}))

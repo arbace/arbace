@@ -992,7 +992,10 @@
             (and bol (= c \#)) (recur (loop [j i] (cond (>= j e) j
                                                        (and (= (.charAt s j) \newline) (not (lex/splice-ends? s j))) j
                                                        :else (recur (inc j)))) true)
-            (and (= c \/) (< (inc i) e) (= (.charAt s (inc i)) \/)) (recur (loop [j i] (if (or (>= j e) (= (.charAt s j) \newline)) j (recur (inc j)))) bol)
+            ;; (read-print-diff-5b-1224, S4: a line comment runs on past a splice, as the directive's line above)
+            (and (= c \/) (< (inc i) e) (= (.charAt s (inc i)) \/)) (recur (loop [j i] (cond (>= j e) j
+                                                                                             (and (= (.charAt s j) \newline) (not (lex/splice-ends? s j))) j
+                                                                                             :else (recur (inc j)))) bol)
             (and (= c \/) (< (inc i) e) (= (.charAt s (inc i)) \*)) (recur (let [k (.indexOf s "*/" (int (+ i 2)))] (if (neg? k) e (+ k 2))) false)
             :else (recur (inc i) false)))))))
 
@@ -1164,8 +1167,8 @@
 
 (def ^:dynamic *modules*
   "read-print-diff-5-1224: whether the main file is read with -fmodules-ts (arbace.repr.cpp.native's :modules, the lexer's
-  F-MODULES), the import lines' header-names then the lexer's own; false without it; nil when the reader does not say (the
-  clang dump's read), their header-names masked as with the flag."
+  F-MODULES); false without it, and then the file has no module lines (module-lines, read-print-diff-5b-1224: g++'s rule); nil
+  when the reader does not say (the clang dump's read), the standard's rule: module lines, as with the flag."
   nil)
 
 (defn- decomment
@@ -1180,9 +1183,9 @@
   length, outside comments and literals, so that neither its ; nor a /* in it is read (read-print-diff-3-1224: masked in the
   text before, `import a; /* import < */ // >` masked the */ and the comment ran on); block comments before it white space
   (read-print-diff-4-1224, gap 1). Since read-print-diff-5-1224 (a806's reading of read-print-diff-4-1224) the text is phase 2's
-  (module-lines reads the file with its splices taken out), the `import` begins its line (after an `export`; `x = import < y`
-  is none: p6), and without -fmodules-ts (*modules* false) a header-name holding /* or // is none: the lexer reads no
-  header-name there, so the comment is its comment (p5: `import <a/*b>;` then `int x = 1; // */`, one comment)."
+  (module-lines reads the file with its splices taken out), and the `import` begins its line (after an `export`; `x = import < y`
+  is none: p6). (Without -fmodules-ts no header-name was read where it holds /* or //, read-print-diff-5-1224's p5; since
+  read-print-diff-5b-1224 such a file has no module lines at all, so the rule went.)"
   (^String [^String t] (decomment t false))
   (^String [^String t headers]
   (let [n (.length t) b (StringBuilder.)
@@ -1192,7 +1195,7 @@
                     ;; comments before it already white space in b): [its header-name's opener, the closer] or nil, the white
                     ;; space before the opener spaces, tabs and block comments; its name <...> or "..."
                     (when (and headers (.startsWith t "import" (int i)) (or (zero? i) (not (id-char? (.charAt t (int (dec i))))))
-                               (re-matches #"[ \t]*(?:export[ \t]+)?" (subs (str b) (inc (.lastIndexOf b "\n")))))
+                               (re-matches #"[ \t]*(?:export[ \t]+)?" (.substring b (inc (.lastIndexOf b "\n")))))
                       (let [j (loop [j (+ i 6)]
                                 (cond (>= j n) j
                                       (#{\space \tab} (.charAt t (int j))) (recur (inc j))
@@ -1201,7 +1204,7 @@
                             cl (when (< j n) (case (.charAt t (int j)) \< \> \" \" nil))]
                         (when cl
                           (let [z (loop [z (inc j)] (cond (>= z n) nil (= \newline (.charAt t (int z))) nil (= cl (.charAt t (int z))) z :else (recur (inc z))))]
-                            (when (and z (not (and (false? *modules*) (re-find #"/\*|//" (subs t (inc j) z)))))
+                            (when z
                               [j z]))))))]
     (loop [i 0 q nil]
       (if (>= i n)
@@ -3571,9 +3574,10 @@
 
 (defn- phase-2
   "read-print-diff-5-1224: the text `s` with its line splices taken out (arbace.repr.c.lex's splice-at, one rule with the
-  lexer's) and, for each of its offsets and its end, the offset in `s` (a long array), or [s nil] when it has none."
+  lexer's) and, for each of its offsets and its end, the offset in `s` (a long array), or [s nil] when it has none (the text
+  searched for one first, lex/splice-re: read-print-diff-5b-1224, a backslash elsewhere no reason to copy it)."
   [^String s]
-  (if (neg? (.indexOf s "\\"))
+  (if-not (.find (.matcher ^java.util.regex.Pattern lex/splice-re s))
     [s nil]
     (let [n (.length s) b (StringBuilder.) at (java.util.ArrayList.)]
       (loop [i 0]
@@ -3592,14 +3596,19 @@
   `export import a.b;`, `import :p;`, `import <h>;`), each a line of its own outside comments: [{:off :end :form}], placed
   between the items as the directives are. One the forms do not spell is a text form, the line's text the file's. The lines are
   read in phase 2's text (read-print-diff-5-1224, a806's reading of read-print-diff-4-1224: `im\\` + `port <a;b>;` an import,
-  `import <a\\` + `;b>;` one of `<a;b>`, as g++ 15.2 -fmodules-ts reads them), their offsets the file's."
+  `import <a\\` + `;b>;` one of `<a;b>`, as g++ 15.2 -fmodules-ts reads them), their offsets the file's. Read-print-diff-5b-1224
+  (main's ruling on a806's S3: g++'s rule throughout): with *modules* false, a file read without -fmodules-ts, there are none, as
+  g++ 15.2 reads none (`import k;`, `module m;`, `import<int> x;` are declarations); true and nil (the clang dump's read, the
+  standard's rule) read them."
   [^String s0]
-  (let [[s ^longs at] (phase-2 s0)
-        o (fn ^long [^long k] (if at (aget at k) k))]
-    (mapv (fn [{:keys [off end form] :as l}]
-            (let [b (o off) e (inc (o (dec (long end))))]
-              (assoc l :off b :end e :form (if (= 'cpp/text (first form)) (list 'cpp/text (utf8 (subs s0 (int b) (int e)))) form))))
-          (module-lines-2 s))))
+  (if (false? *modules*)
+    []
+    (let [[s ^longs at] (phase-2 s0)
+          o (fn ^long [^long k] (if at (aget at k) k))]
+      (mapv (fn [{:keys [off end form] :as l}]
+              (let [b (o off) e (inc (o (dec (long end))))]
+                (assoc l :off b :end e :form (if (= 'cpp/text (first form)) (list 'cpp/text (utf8 (subs s0 (int b) (int e)))) form))))
+            (module-lines-2 s)))))
 
 (defn- module-lines-2
   "module-lines in phase 2's text `s`, its offsets and text forms that text's."
@@ -3656,8 +3665,11 @@
               f (cond (nil? f) (list 'cpp/text (utf8 t))
                       ex (vary-meta f assoc :export true)
                       :else f)]
-          ;; (a line that begins inside a block comment, `export /* c` + `d */ import baz;`, is none, as before the comments were blanked)
-          (recur (if (or (in-cmt? b) (let [ls (inc (.lastIndexOf s "\n" (int (dec b))))] (some (fn [[cb ce]] (and (< (long cb) ls) (< ls (long ce)))) cmts)) (in-cond? b)) out (conj out {:off b :end e :form f :module true}))))
+          ;; (read-print-diff-5b-1224, a806's L4: a line that begins inside a block comment is one when nothing but comments and
+          ;; white space stands before its keyword since the last new-line outside a comment, GCC's first token of a line:
+          ;; `/* c` + ` */ import <a;b>;` with -fmodules-ts is g++'s and clang's import of `a;b`; decomment's text, its comments
+          ;; white space and their new-lines too, makes the regex's line that line. Before, such a line was none.)
+          (recur (if (or (in-cmt? b) (in-cond? b)) out (conj out {:off b :end e :form f :module true}))))
         out))))
 
 (def ^:dynamic *pragma-ops*
