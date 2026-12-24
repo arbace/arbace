@@ -297,7 +297,9 @@
                (let [f (java.io.File. (str out "/inputs.edn"))]
                  (if (.exists f) (slurp f) (do (println (str "runtime-inputs: no " out "/inputs.edn (runtime-build first)")) (System/exit 2)))))]
     (if (some #{"--record"} more)
-      (do (spit "test/cpp/runtime/inputs-linux-amd64.edn" text)
+      (do (let [f "test/cpp/runtime/inputs-linux-amd64.edn"]
+            (doseq [[u w] (inputs-lost (read-string (slurp f)) (for [[u m] (read-string text)] [u (:ir m)]) nil)] (println "runtime-inputs: recorded anew as lost:" u w))
+          (spit f text))
           (println (str "runtime-inputs: recorded test/cpp/runtime/inputs-linux-amd64.edn: "
                         (str/join ", " (for [[k v] (frequencies (map (comp #(if (= :own %) "own" (first (str/split % #":"))) :ir second) (read-string text)))]
                                          (str k " " v))))))
@@ -423,7 +425,10 @@
         ct (c-target-input)
         inf (str "test/cpp/" (if aot "aot" "eval") "-inputs-linux-amd64.edn")
         iold (if (.exists (java.io.File. inf)) (read-string (slurp inf)) [])
-        iall (sort-by first (concat (remove (comp in? first) iold) (for [[id] rows] [id {:ir (ir-input work id) :ci-target ct}])))]
+        inow (for [[id] rows] [id {:ir (ir-input work id) :ci-target ct}])
+        iall (sort-by first (concat (remove (comp in? first) iold) inow))]
+    ;; (cpp-inputs-held-1224) a loss is said by every command that records it
+    (doseq [[id w] (inputs-lost iold (for [[id m] inow] [id (:ir m)]) nil)] (println "cppi inputs: recorded anew as lost:" id w))
     (spit inf (inputs-text iall (str ";; The " (if aot "AOT" "eval") " cell's programs and their inputs (bin/cppi check" (if aot " --aot" "")
                                      " --record, arbace.cpp.check run-judge, or bin/cppi inputs; queue 324, CP356 (a); CP401 (a)):\n"
                                      ";; [ID {:ir :own|SOURCE :ci-target :own|TARGET}], :ir :own when Arbace's own front end and code generator made the program's IR\n"
@@ -496,12 +501,11 @@
                                         " in class " (some-> (nth n 3 nil) name))]))]
               (update cmp :regressions into moved))
         failing (filter #(and (not= :pass (second %)) (nil? (nth % 3 nil))) rows)
-        ;; (cpp-inputs-held-1224) whose IR each program ran on, against the inputs record; under --record said, the record then written
+        ;; (cpp-inputs-held-1224) whose IR each program ran on, against the inputs record
         inf (str "test/cpp/" (if aot "aot" "eval") "-inputs-linux-amd64.edn")
         lost (inputs-lost (or (some-> (System/getenv "CPPI_INPUTS_REF") slurp read-string) (if (.exists (java.io.File. inf)) (read-string (slurp inf)) []))
                           (for [[id] rows] [id (ir-input work id)]) (System/getenv "CPPI_ROUTE"))
-        _ (when record (doseq [[id w] lost] (println "cppi judge: recorded anew as lost:" id w)))
-        lost (if record [] lost)
+        lost (if record [] lost) ; (write-case-inputs says them)
         controls (filterv #(= :run (:level %)) (read-string (slurp "test/cpp/controls.edn")))
         cfail (vec (for [{:keys [id subject reference]} controls
                          :let [c (first (str/split subject #"/"))

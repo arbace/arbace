@@ -76,6 +76,38 @@ ru && no "runtime-judge: a unit of the pack's IR recorded as ours passed" \
   || { grep -q "failing: u/a.cc inputs: recorded as our generator's own IR, now the pack's; our route refused it: pp" "$t/r.out" && ok "runtime-judge: a unit of the pack's IR recorded as ours fails by name" \
          || no "runtime-judge: $(tail -3 "$t/r.out")"; }
 
+# a loss is said by the commands that record it: runtime-inputs --record and inputs, in a planted directory
+mkdir -p "$t/c/test/cpp/runtime"; echo '[["u/a.cc" {:ir :own}]]' > "$t/c/test/cpp/runtime/inputs-linux-amd64.edn"
+(cd "$t/c" && arbace_tool -m arbace.cpp.check runtime-inputs "$t/r" auto --record) > "$t/r.out" 2>&1
+grep -q "recorded anew as lost: u/a.cc inputs: recorded as our generator's own IR, now pack" "$t/r.out" && ok "runtime-inputs --record: a loss is said" || no "runtime-inputs --record: $(tail -3 "$t/r.out")"
+printf '[["%s" {:ir :own, :ci-target :own}]]\n' "$p" > "$t/c/test/cpp/eval-inputs-linux-amd64.edn"; echo clang > "$d/route"
+(cd "$t/c" && arbace_tool -m arbace.cpp.check inputs "$t/j" eval samples) > "$t/r.out" 2>&1
+grep -q "recorded anew as lost: $p inputs: recorded as our generator's own IR, now pack" "$t/r.out" && ok "inputs: a loss is said" || no "inputs: $(tail -3 "$t/r.out")"
+
+# ---- runtime-ci stops where runtime_build fails (cpp-inputs-held-1224's review): bin/cppi's own text of both over stubs, FAIL the step that
+# ends with 1; before, `( runtime_build "$out" ) || exit 1` went on after its judge, wrote the key and ended with 0
+b=$t/b; mkdir -p "$b/bin" "$b/test/cpp/runtime"; : > "$b/test/cpp/runtime/ir.sha256"
+{ cat <<'S'
+#!/bin/bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+arbace_tool() { [[ " $* " != *" ${FAIL:-none} "* ]]; }
+cpr_gcc() { false; }; runtime_key() { echo k; }; disk_ok() { :; }; rt_route() { echo clang; }; rt_closure() { : > "$2"; }; rt_closure_lines() { :; }
+rt_two() { [ "${FAIL:-}" != rt_two ]; }; export -f rt_two; export FAIL
+runtime_ir() { mkdir -p "$rt/units/u/a.cc"; printf 'u/a.cc\ta.cc\tc++20\t\n' > "$rt/units.tsv"; }
+runtime_key_check() { return 1; }; c_sysroot() { echo "went on"; exit 0; }
+S
+  sed -n '/^runtime_build() {/,/^}/p; /^runtime_ci() {/,/^}/p' "$here/bin/cppi"
+  printf '%s\n' 'v=$1; shift; case $v in runtime-build) runtime_build "$@" ;; runtime-ci) runtime_ci "$@" ;; held) runtime_ci "$@" || exit 1 ;; esac'
+} > "$b/bin/cppi"; chmod +x "$b/bin/cppi"
+rb() { rm -rf "$b/out"; FAIL=$2 "$b/bin/cppi" "$1" "$b/out" > "$t/b.out" 2>&1; }
+rb runtime-ci none && grep -q 'went on' "$t/b.out" && [ -s "$b/out/key.records" ] && ok "runtime-ci: a build that passes writes its key and goes on" || no "runtime-ci: passing: $(tail -3 "$t/b.out")"
+for v in runtime-ci held; do for f in runtime-judge lower-list lower-rt rt_two; do
+  if rb $v $f; then no "runtime-ci ($v): $f failed and it ended with 0"
+  elif [ -e "$b/out/key.records" ]; then no "runtime-ci ($v): $f failed and the key was written"
+  else ok "runtime-ci ($v): $f failing ends it, no key written"; fi
+done; done
+
 # ---- runtime-build --update (small-cures-1222): a unit with no oracle IR leaves the committed record
 printf 'u/a.cc\ta.cc\tc++20\t\nu/b.cc\tb.cc\tc++20\t\n' > "$t/units.tsv"
 printf '00ff  u/a.cc\n11ee  u/b.cc\n' > "$t/ir"
