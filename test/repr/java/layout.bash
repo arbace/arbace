@@ -4,7 +4,9 @@
 #      test/repr/java/expected (its once labels are decided on its tokens, not on its text);
 #   2. test/repr/java/layout/lay/Esc.java, its words and numbers in Unicode escapes, gives the forms of the text decoded;
 #   3. Num.java, Lng.java and Lit.java (constants that keep their types), Qual.java and Hide.java (a static after a statement)
-#      and Tr.java there, printed anew and read again, give the same forms.
+#      and Tr.java there, printed anew and read again, give the same forms; Box.java (operands that are boxes) and Ovl.java
+#      (what chooses an overload) too (java-layout-2-1224; their values: test/j2g/fixtures/java/Fx{BoxedOperands,OverloadChoice}),
+#      and Gen.java (constructors of generic and local classes).
 # Usage: test/repr/java/layout.bash [WORK-DIR] (default .tmp/repr-java-layout); on javac's tool executable (bin/repr-java).
 # Exit status: 0 when all hold.
 set -uo pipefail
@@ -38,13 +40,26 @@ read_forms esc "$work/esc" && read_forms dec "$work/dec" && for f in "" .native;
 if read_forms lay "$root/test/repr/java/layout"; then
   bin/repr-java print --quiet --layout lines "$work/f/lay" "$work/p" > "$work/print.log" 2>&1 ||
     { echo "layout: not printed ($work/print.log)"; status=1; }
-  read_forms again "$work/p" && for f in Hide Lit Lng Num Qual Tr; do same "anew-$f" "$work/f/lay/lay/$f.ae" "$work/f/again/lay/$f.ae"; done
+  read_forms again "$work/p" && for f in Box Gen Hide Lit Lng Num Ovl Qual Tr; do same "anew-$f" "$work/f/lay/lay/$f.ae" "$work/f/again/lay/$f.ae"; done
   # the forms themselves: m(int, int) and m(long, int), of which the bare (Lit/m 1 1) is the first
   for p in '(^[long int] Lit/m 1 1)' '(^[long int] Lit/m (if a 1 2) 1)'; do
     n=$((n + 1)); grep -qF -- "$p" "$work/f/lay/lay/Lit.ae" && grep -qF -- "$p" "$work/f/lay.native/lay/Lit.ae" ||
       { echo "layout: Lit: no $p in the forms"; status=1; }
   done
+  # a Long beside a float is a float; +B of a Byte its int; an int's shift by a Long an int distance; an Object local its tag
+  while IFS='|' read -r f p; do
+    n=$((n + 1)); grep -qF -- "$p" "$work/f/lay/lay/$f.ae" && grep -qF -- "$p" "$work/f/lay.native/lay/$f.ae" ||
+      { echo "layout: $f: no $p in the forms"; status=1; }
+  done <<'EOF'
+Box|(== (unchecked-float (.longValue L)) f)
+Box|(< f (unchecked-float (.longValue L)))
+Box|(Box/k (int (.byteValue B)))
+Box|(unchecked-int (.longValue w))
+Gen|^Object v1 "v"
+Ovl|^Object a (if y "a" "b")
+Ovl|^Object b (if y (Long/valueOf 1) (Long/valueOf 2))
+EOF
 fi
-[ "$n" = 14 ] || { echo "layout: $n of 14 comparisons made"; status=1; }
+[ "$n" = 24 ] || { echo "layout: $n of 24 comparisons made"; status=1; }
 [ $status = 0 ] && echo "layout: $n comparisons, 0 differ"
 exit $status

@@ -187,14 +187,21 @@
     (jump! 'cbnz l (W 4))
     (i! (list 'mov (X 0) (X 3)))))
 (defn- rmw! [op w] (atomic! w (fn [R] (i! (list op (R 2) (R 3) (R 1))))) (ret!))
-(defn- cas! [w]
-  (let [l (label!) out (label!) R (if (= 8 w) X W)]
+(defn- cas!
+  "musl's a_cas and a_cas_p: the old value in x0, the new one stored when it was the expected one. A failure ends with dmb ish, as
+  musl's own arch/aarch64/atomic_arch.h does (a_barrier when old != t): the unit's musl is x86-64's, whose lock cmpxchg is a full
+  barrier whether or not it stores, and its callers count on it (atomics-order-1224; the mutant cas-nobarrier leaves it out)."
+  [w]
+  (let [l (label!) fail (label!) out (label!) R (if (= 8 w) X W)]
     (arg! 5 0) (arg! 1 1) (arg! 2 2)
     (deflabel! l)
     (i! (list 'ldaxr (R 0) (m 5)) (list 'cmp (R 0) (R 1)))
-    (cc! "ne" out)
+    (cc! "ne" fail)
     (i! (list 'stlxr (W 4) (R 2) (m 5)))
     (jump! 'cbnz l (W 4))
+    (if (:cas-nobarrier *mutants*)
+      (deflabel! fail)
+      (do (jump! 'b out) (deflabel! fail) (i! '(dmb ish))))
     (deflabel! out)
     (when (= 4 w) (sext!))
     (ret! 0)))
