@@ -3037,3 +3037,31 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not cured, named in SPEC §49.10:** the verifier's rule for a protected member's receiver, an inaccessible superclass or interface, circular superclasses; both judges fail the whole program `silent-defaults` at its load-time rows.
 - **Found by the reader, HotSpot 26 agreeing, cured next** (jvm-silent-2-1224): a missing class reached through an array type is named by its element (`Nope` for `[LNope;`); a handler whose catch type is missing still gives our compile error.
 - Read by a non-author with a fixture of 21 classes; the judges' commit by the main session. **Run on arm64's host:** the two programs with their controls (60 in the list), the 40 default programs, unchanged. **Not run:** the whole class-file corpora, amd64.
+
+## 2026-12-24 04:19 UTC: arm64's native floor renewed after the mappings' new windows; mach-real's line; the planted fault wrap-64 (native-wasm-arm64-1224, with mach-real-floor-1223)
+
+- **The native floor** (for each program, what machine code still leaves to the evaluator) is renewed by name on arm64, from one run with its controls: reenter 99 to 89 steps, exn 223 to 185, diff 61 to 51, more 1,216 to 263, deep 726,300 to 21: loads and stores of memory the units had not seen as theirs, in more and deep calls and returns too. simd rises by one conversion, as on amd64.
+- **mach-real,** real machine code lowered and run native, has its first arm64 line: spin-leaf.arm64's one case, the smallest whose image builds under 8 GiB, 313 steps left (365 before native-windows).
+- **The planted fault wrap-64** (a 64-bit address checked by a wrapping sum) fails five rows now, not two, on both processors: its stray store below the memory lands in the memory's own object since the link numbers statics in its own order (by reading, fe5599b452), where padding lay before. It is caught as before; no right lowering reaches there.
+- **Run on arm64 at the merge with native-poll-1224:** native-sample's groups slabs (6 judged), spin (42) and yield (90), 0 failed. wrap-64 alone on both processors. **Not run:** wasm-flat's other planted faults on amd64.
+
+## 2026-12-24 04:23 UTC: Random WebAssembly, round two: tables of references and bulk memory (wasm-diff-2-1224)
+
+- **Two families more** in the generator that compares every road with wai, the WebAssembly crop's interpreter: `ref` (tables of functions and of host references: get, set, fill, grow, copy, init, calls through them, try_table's references) and `bulk` (fill, copy, init and data.drop, at the bound, past it, with length 0). Round one's eleven families give the same text as before, byte for byte.
+- **600 seeds, every road** (the evaluator, compiled through our compiler, lowered and native, arm64): no fault, nothing refused. The faults were the check's own, cured before it counted: the planted reversed copy ran over zeros and failed nothing; a first draw trapped in 40 of 73 calls.
+- **Whether a run says anything** is judged now: commands that gave a value are counted apart from those that trapped alike, and a run of 50 modules with fewer than 20 in 100 giving values fails (the lowest family has 36). Each family's seeds are checked to be streams of their own: 300 seeds, no shared draw. The fault this looks for was clojure-diff's.
+- **A call cut short:** the native emitter gives a call through a table a road of its own for at most 64 candidates, the rest leave to the evaluator. The record holds such a cut by its cause (64 kept, exactly the rest left out); two readers' plants, a bound of 16 and a call cut for another reason, had passed under a looser rule. Renewed by name on arm64 and amd64 (ref and bulk 0 to 49; ref held again on both).
+- **One run at a time** in the check's work directory: a second fails at once by name. Two had broken each other silently.
+- **Kept:** bulk 38 and ref 44, with a planted fault each on the evaluator and, for the copy, on the compiled road. **Open, by name:** no planted fault of the native road on these operations.
+- Built as recommended, not ruled by the user. Read by two non-authors, its last two commits by the main session. **Not run:** the families' seeds on amd64 past 0 to 49.
+
+## 2026-12-24 04:30 UTC: C's layouts and bit-fields asked of the Go printed from C (cgo-layouts-1224)
+
+- **Why:** what the C front learned of gcc's layouts and of a bit-field's own type (c-silent-3, c-silent-4) does not reach a printer that decides a width itself.
+- **Asked of cgo, beside gcc 15.2 (-O0 and -O2) and ci:** 40 attribute placements in 80 rows, packed records and enumerations, bit-fields of their own type. Layouts: no case where ci is right and cgo is not.
+- **Two silent faults, cured:** the value of an assignment to a field wider than 32 bits, used at the field's own width, was computed at 64 bits; a switch on a field of at most 32 bits of a long missed its negative cases, in c2r's Rust too.
+- **`x && x`** was printed as it stands and Go's vet refused it: an operand the chain already holds is left out, unless it reads volatile memory, calls or follows a write. The known red line of c-diff-kept.c goes with it.
+- **Two equal crashes** counted as equal runs again in c2r's judge and in cgo's planted faults: their own shells lacked a function that the comparison calls. Exported now; no corpus was run to look for a row that rests on it.
+- **Rows:** cgo-bit-values.c, equal through c2r on the merged tree; four controls. Read by a non-author, both points taken (the switch's rule for every width, a volatile operand's second read kept); the last commit by the main session.
+- **Not run:** the compile check at the merged head (it passed before the merge); cgo's and c2r's samples whole; how many functions the new question sends to the machine tier.
+- A line owed from c-silent-4-1223: its sweep for false refusals also read musl's 1,329 sources, none refused.
