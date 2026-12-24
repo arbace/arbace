@@ -21,8 +21,8 @@
 (set! *warn-on-reflection* true)
 
 (def aot-version
-  "The units' Go format: in the key."
-  2)
+  "The units' Go format: in the key (3: the items' own initializers, :evs)."
+  3)
 
 (defn aot-sources
   "The sources a unit's Go is made by, beyond the fragments' (whose key covers the checker and the builder): cf2g's, the core's
@@ -72,12 +72,13 @@
     (str (str/replace nm #"[^A-Za-z0-9_]" "_") "_" (subs (lib-key root lib) 0 16))))
 
 (defn unit-pkg
-  "A unit's Go package name: u, a digest of its name, its name's last characters made an identifier's."
-  ^String [^String src]
+  "A unit's Go package name: u, a digest of its name, its name's last characters made an identifier's, and a digest of the link's
+  decisions `own` of its text (nil: none)."
+  ^String [^String src own]
   (let [h (subs (sha256-hex src) 0 8)
         t (str/replace src #"[^A-Za-z0-9]" "_")
         t (if (> (count t) 40) (subs t (- (count t) 40)) t)]
-    (str "u" h "_" t)))
+    (cond-> (str "u" h "_" t) own (str "_" (subs (sha256-hex (pr-str (cond-> [(:weak own) (vec (:convs own))] (:narrow own) (conj (:narrow own))))) 0 16)))))
 
 (def ^:private units (ConcurrentHashMap.))   ; [dir src] -> delay of the manifest
 
@@ -88,16 +89,18 @@
     (when-not (.renameTo tmp f) (.delete tmp))))
 
 (defn- make-unit
-  "The unit's Go package in the cache, translated when missing: its manifest {:pkg :path :fns :inits :refused :functions :bytes
-  :seconds}."
-  [^String root lib ^String src]
+  "The unit's Go package in the cache, translated when missing: its manifest {:pkg :path :fns :inits :evs :refused :functions :bytes
+  :seconds}. `own`: what the program's link decided in the unit's text (arbace.c.build/decided), nil for nothing: a package of its own
+  for each, its name with their digest, so that the programs that decide alike share it (a lowered Rust std's units call musl's
+  functions with unsigned for int: the same decisions in every program)."
+  [^String root lib ^String src own]
   (let [ld (lib-dir-name root lib)
-        pkg (unit-pkg src)
+        pkg (unit-pkg src own)
         dir (File. (str (cache-root root) "/" ld "/" pkg))
         mf (File. dir "manifest.edn")]
     (or (when (.exists mf) (try (read-string (slurp mf)) (catch Exception _ nil)))
         (let [t0 (System/nanoTime)
-              frag (rtm/lib-fragment lib src)
+              frag (cond-> (rtm/lib-fragment lib src) own (build/decided own))
               path (str "arbace/cilib/" ld "/" pkg)
               [forms info] (cf2g/translate-unit frag pkg path)
               text (cf2g/go-text forms)
@@ -108,10 +111,10 @@
           m))))
 
 (defn unit
-  "A library unit's manifest, made once per process (a delay per unit)."
-  [^String root lib ^String src]
-  (let [k [(:frag-dir lib) src]
-        d (or (.get ^ConcurrentHashMap units k) (let [d (delay (make-unit root lib src))] (or (.putIfAbsent ^ConcurrentHashMap units k d) d)))]
+  "A library unit's manifest under the link's decisions `own` (make-unit), made once per process (a delay per unit)."
+  [^String root lib ^String src own]
+  (let [k [(:frag-dir lib) src own]
+        d (or (.get ^ConcurrentHashMap units k) (let [d (delay (make-unit root lib src own))] (or (.putIfAbsent ^ConcurrentHashMap units k d) d)))]
     @d))
 
 (defn program-pre
@@ -131,8 +134,8 @@
           items (into {} (for [[line [i kind j]] (:items trace)
                                :let [[lib src] (get frag-libs i)]
                                :when lib
-                               :let [m (unit root lib src)
-                                     g (get (if (= kind :f) (:fns m) (:inits m)) j)]
+                               :let [m (unit root lib src (get (:own trace) i))
+                                     g (get (case kind :f (:fns m) :o (:inits m) :i (:evs m)) j)]
                                :when g]
                            [line (symbol (alias-of i m) g)]))]
       {:items items
@@ -150,7 +153,7 @@
                     (future
                       (loop []
                         (when-let [s (.poll q)]
-                          (let [m (unit root lib s)]
+                          (let [m (unit root lib s nil)]
                             (swap! acc #(-> % (update :units inc) (update :functions + (:functions m))
                                             (update :refused + (count (:refused m))) (update :bytes + (:bytes m))))
                             (.remove ^java.util.concurrent.ConcurrentHashMap (:frags lib) s)

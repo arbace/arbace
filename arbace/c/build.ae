@@ -4070,6 +4070,55 @@
         (.replace b (int st) (int en) (str "(cv " (pr-str w) " "))))
     (str b)))
 
+;; param-width-1224: a 32-bit parameter through a pointer of another type
+(def ^:private code-head "A code command's text up to its body's `(do [`; the group: its parameters' places."
+  #"^\(code \S+ \d+ \d+ \d+ \d \d \[((?:\([^()]*\) ?)*)\] \((?:sjbody \()?do \[")
+
+(defn- narrowed
+  "The text of a C function's code command with its parameters of 32 bits (by SIG, its fn-sig) that stand in a slot read at their own
+  width at its entry, as gcc's callee reads them: for a function whose address the program takes (the user, 2026-12-24). A direct
+  call converts already (call-width), and a parameter in the frame is stored at its width. PUT, when given, gets the index
+  among the text's lists the new ones follow and their number (origins-with)."
+  ^String [^String text sig & [put]]
+  (let [m (re-matcher code-head text)]
+    (if-not (and (some #{"i32" "u32"} (second sig)) (.find m))
+      text
+      (let [places (re-seq #"\([^()]*\)" (.group m 1)) ws (second sig)
+            ;; an aggregate result's address comes first
+            places (if (= (count places) (inc (count ws))) (rest places) places)
+            _ (when-not (= (count places) (count ws)) (throw (ex-info (str "ci link: " (count places) " places of " (count ws) " parameters: " (.group m)) {})))
+            cs (for [[p w] (map vector places ws) :let [[_ k] (re-matches #"\(pi (\d+)\)" p)] :when (and k (#{"i32" "u32"} w))]
+                 (str "(x (ei (is " k " (cv " (pr-str w) " (il " k ")))))"))]
+        (when (and put (seq cs)) (put (second (first (list-places text [(.lastIndexOf (.group m) "(")]))) (* 5 (count cs))))
+        (str (.group m) (str/join " " cs) (when (and (seq cs) (not= \] (.charAt text (.end m)))) " ") (subs text (.end m)))))))
+
+(defn- origins-with
+  "origins-of's table with n lists more after the one of the pre-order index at, of its origin."
+  [table at n]
+  (loop [[r & more] (seq table) seen 0 out []]
+    (cond (nil? r) out
+          (< (long at) (+ seen (long (first r)))) (into (conj out (update r 0 + n)) more)
+          :else (recur more (+ seen (long (first r))) (conj out r)))))
+
+(defn- narrow-taken!
+  "The functions of `coded` ([LINE SIG]: their code commands' places in `out`) whose address any command takes narrowed, in place, as text
+  or as forms (build-program-direct's). FROM! is given each one's line, and narrowed's PUT; DONE!, when given, the line."
+  [^ArrayList out ^ArrayList inits coded from! done!]
+  (let [coded (filter (fn [[_ sig]] (some #{"i32" "u32"} (second sig))) coded)
+        taken (java.util.HashSet.)
+        ids! (fn [^String s] (loop [i (.indexOf s "(fa ")]
+                               (when-not (neg? i) (let [e (.indexOf s ")" i)] (.add taken (subs s (+ i 4) e)) (recur (.indexOf s "(fa " e))))))
+        forms! (fn forms! [x] (cond (and (seq? x) (= 'fa (first x))) (.add taken (str (second x)))
+                                    (coll? x) (run! forms! x)))]
+    (when (seq coded)
+      (doseq [^ArrayList l [out inits] x l] (if (string? x) (ids! x) (forms! x)))
+      (doseq [[l sig] coded :let [x (.get out (int l)) s (if (string? x) x (pr-str x))]
+              :when (.contains taken (second (re-find #"^\(\S+ (\S+)" s)))]
+        (let [t (narrowed s sig (fn [at n] (from! l at n)))]
+          (when-not (= s t)
+            (.set out (int l) (if (string? x) t (with-meta (read-string t) (meta x))))
+            (when done! (done! l))))))))
+
 (def ^:private native-classifiers
   ;; x87-inf-1224: the classification natives of ci's table (go/arbace/ci/builtins.ae), each reading its operands as doubles (an
   ;; Arg's F), and the indices of the operands each classifies
@@ -5538,6 +5587,16 @@
       (doseq [d (nested-defns body)] (walk (drop 2 d))))
     (set acc)))
 
+(defn- names-value?
+  "Whether the forms x name nm elsewhere than as a call's function or as what a definition or declaration names: a nested function's
+  address taken (param-width-1224). A local of that name counts too, which costs a conversion and no more."
+  [x ^String nm]
+  (cond (symbol? x) (= nm (name x))
+        (seq? x) (let [h (first x) xs (if ('#{c/defn c/declare c/var} h) (nnext x) (rest x))]
+                   (boolean (or (and (coll? h) (names-value? h nm)) (some #(names-value? % nm) xs))))
+        (coll? x) (boolean (some #(names-value? % nm) x))
+        :else false))
+
 (defn- nested-kept
   "The names of a body's nested functions that gcc emits with their enclosing function though nothing reaches them (queue 869's
   review): those a declaration of the body or the definition makes a constructor or a destructor of the default priority (gcc 15.2's
@@ -6288,7 +6347,7 @@
                     (when *nested-log* (.add ^ArrayList *nested-log* [(:nfn de) [(:idx *u*) un] un]))
                     (let [nf {:key [(:idx *u*) un] :name un :depth (inc (count *outer*))
                               :lost (= :lost (.get ^IdentityHashMap (:results *u*) (:nfn de)))
-                              :kept (contains? kept (:name de)) :sret (= :m (kind (:ret (unq (:t de)))))}]
+                              :kept (contains? kept (:name de)) :taken (names-value? body (:name de)) :sret (= :m (kind (:ret (unq (:t de)))))}]
                       (swap! *nested* #(cond-> (assoc % (:name de) nf) (:nfn de) (assoc (:nfn de) nf)))))))
             ;; CS321 (a): the labels its nested functions jump to: a jmp_buf each in the frame, set at entry (a longjmp to it
             ;; resumes at the setjmp statement, which jumps to the label)
@@ -6317,7 +6376,7 @@
             kr-convs (do
                        (vec (for [p ps :let [pe (ex-res p)] :when pe
                                   :let [loc (local-of pe) t (:t pe)]
-                                  :when (and (= :slot-i (:loc loc)) (if kr (not (#{"i64" "u64" "p"} (ity t))) (#{"i8" "u8" "i16" "u16"} (ity t))))]
+                                  :when (and (= :slot-i (:loc loc)) (if kr (not (#{"i64" "u64" "p"} (ity t))) ((if (:taken nf) narrow-itys #{"i8" "u8" "i16" "u16"}) (ity t))))]
                               (list 'x (list 'ei (list 'is (:k loc) (list 'cv (ity t) (list 'il (:k loc)))))))))
             ;; the parameters' array sizes evaluated at entry, in order (gcc: `int b[a++]` increments a), and the rtts of
             ;; the pointers to variably modified types (queue 165)
@@ -7234,10 +7293,32 @@
 
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
 ;; link-text puts in it which of the node program's lines are a fragment's item replayed ({:items {LINE [FRAG :f|:o J]}}: a code
-;; command of the fragment's Jth function candidate, an init of its Jth object) and each fragment's placeholders' numbers
+;; command of the fragment's Jth function candidate, an init of its Jth object; [FRAG :i [:f|:o J E]] the init that is event E of that
+;; item, a static's of a function's block: c-aot-steps-1224) and each fragment's placeholders' numbers
 ;; (:fmaps, :smaps: per fragment a vector, nil for a placeholder the link did not resolve), so that cf2g's prebuilt libraries
 ;; (arbace.c.aotlib) link a unit's code translated once instead of the code commands. The text is the same, bound or not.
+;; :own is what the link decided in a fragment's text beyond its numbers, {FRAG {:weak [N ...] :convs {N WIDTH} :narrow [J ...]}}, a
+;; fragment without any left out: its weak functions nothing defines, whose address is 0 (weak0), its calls whose width the function
+;; taken decides (?yN, not "i64"), and its function candidates whose address the program takes, narrowed (param-width-1224; the key
+;; is there only when there are some). A unit's code is translated under them (decided): adfca's reading, c-aot-steps-1224.
 (def ^:dynamic *link-trace* nil)
+
+(defn decided
+  "A fragment with the link's decisions of it (*link-trace*'s :own) made in its items' texts, as link-text's subst makes them: the
+  address of a weak function nothing defines 0, each call's width, the parameters of its functions whose
+  address the program takes (narrowed). Its functions' and statics' numbers stay placeholders."
+  [frag {:keys [weak convs narrow]}]
+  (let [w0 (set weak)
+        text (fn [^String s]
+               (when s
+                 (let [s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))]
+                   (if (neg? (.indexOf ^String s "?y")) s (conv-widths s (fn [n] (get convs (long n) "i64")))))))
+        item (fn [x] (cond-> x
+                       (:text x) (update :text text)
+                       (seq (:ev x)) (update :ev (fn [evs] (mapv (fn [e] (if (= :i (first e)) (assoc (vec e) 1 (text (second e))) e)) evs)))))
+        items (fn [cs] (mapv (fn [c] (if (:item c) (update c :item item) c)) cs))]
+    (assoc frag :fcands (reduce (fn [cs j] (update cs j (fn [c] (update-in c [:item :text] narrowed (:sig c))))) (items (:fcands frag)) narrow) :objs (items (:objs frag)))))
+
 ;; core-prov-1222: an atom the caller binds: link-text puts in it {LINE TABLE}, origins-of's table of each of the program's commands
 ;; whose fragment's unit kept origins (a line from 0). The text is the same, bound or not
 (def ^:dynamic *link-from* nil)
@@ -7264,18 +7345,14 @@
           ;; the fragment's weak functions nothing defines: their address is 0
           weak0 (mapv (fn [fr i] (delay (set (filter #(weak-undefined? (rk i (first ((:fns fr) %))) (fn [k] (.containsKey ^HashMap (:chosen *p*) k))) (:weak-fns fr)))))
                       frags (range))
+          width (fn [i n]             ; ci-call-types-1223: fragment i's ?yN, a call's width (call-width), by the function the link takes
+                  (let [fr (frags i) [l slot decl] ((:convs fr) n) [k _] ((:fns fr) (int l))]
+                    (call-width (link-sig (rk i k)) slot decl)))
           subst (fn [i ^String s & [dropped]]
                   (let [^objects fm (fmaps i) ^objects sm (smaps i)
                         w0 @(weak0 i)
                         s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))
-                        ;; ci-call-types-1223: a call's width (call-width), by the function the link takes
-                        s (if (neg? (.indexOf s "?y")) s
-                              (let [fr (frags i)]
-                                (conv-widths s (fn [n]
-                                                 (let [[l slot decl] ((:convs fr) n)
-                                                       [k _] ((:fns fr) (int l))]
-                                                   (call-width (link-sig (rk i k)) slot decl)))
-                                              dropped)))]
+                        s (if (neg? (.indexOf s "?y")) s (conv-widths s (fn [n] (width i n)) dropped))]
                     (str/replace s #"\?([fs])(\d+)"
                                  (fn [[_ k n]]
                                    (str (or (aget (if (= k "f") fm sm) (Integer/parseInt n))
@@ -7286,6 +7363,7 @@
                                   (let [ix (static-idx [:obj k] size align false)]
                                     (.add undefined (list 'at ix 0))
                                     ix))))
+          tr-inits (ArrayList.)       ; *link-trace*'s: [index-in-inits frag :o j], or [index frag :i [KIND J E]], an item's own event
           lines-from (HashMap.) inits-from (HashMap.) ; *link-from*'s: a line's table, and an initializer's by its index
           init-from! (fn [t] (when (and *link-from* t) (.put inits-from (.size inits) t)))
           ;; prov-origins-1223: the tables of a text's lines less the lists subst took out of it (conv-widths' [LINE INDEX]), so that
@@ -7299,15 +7377,17 @@
                     (vreset! quieted ps)
                     (if own (quiet-consts text ps) text)))
           item-dropped (volatile! nil) ; the lists subst took out of the text replay returned last
+          narrow (volatile! {})        ; *link-trace*'s: fragment -> its functions' J whose address the program takes, narrowed
           kept! (fn [c] (when (:kept c) [(fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c))]))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
           mine (HashMap.)             ; [UNIT KEY] -> the unit's own candidate
-          replay (fn [i item & [c]]   ; c: a kept candidate, whose definition has its own key
+          replay (fn [i item & [c at]] ; c: a kept candidate, whose definition has its own key; at: the item's [:f|:o J], for the trace
                    (when-let [x (:ex item)] (throw-ex x))
                    (let [fr (frags i) ^objects fm (fmaps i) ^objects sm (smaps i)]
-                     (doseq [ev (:ev item) :when (not= :b (first ev))]
+                     (doseq [[e ev] (map-indexed vector (:ev item)) :when (not= :b (first ev))]
                        (if (= :i (first ev))
                          (let [d (ArrayList.) t (subst i (second ev) d)]
+                           (when (and *link-trace* at) (.add tr-inits [(.size inits) i :i (conj at e)]))
                            (init-from! (first (less [(nth ev 2 nil)] d))) (.add inits t))
                          (let [l (int (second ev))]
                            (case (first ev)
@@ -7336,7 +7416,7 @@
           ^HashMap chosen (:chosen *p*)
           asks (volatile! false)      ; the program asks for the floating exceptions
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
-          tr-inits (ArrayList.)       ; [index-in-inits frag :o j]
+          coded (ArrayList.)          ; the C functions' code commands: [LINE CANDIDATE], for narrow-taken!
           kept (when (seq prune) (reached frags prune roots rk))
           keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))
           cdtors (vec (for [i (range (count frags)) [k n x top] (:cdtors (frags i))] [(rk i k) n x (when top (rk i top))]))]
@@ -7371,7 +7451,7 @@
       (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] (init-order defs)]
         (when (:init c)
-          (let [text (quiet (replay (:u c) (:item c) c) (and @asks (:own c)))]
+          (let [text (quiet (replay (:u c) (:item c) c (when-not (:kept c) [:o (:j c)])) (and @asks (:own c)))]
             (when (and *link-trace* (not (:kept c))) (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
             (init-from! (first (reduce less (less (:from (:item c)) @item-dropped) @quieted)))
             (.add inits text))))
@@ -7389,17 +7469,22 @@
                   (when-not (= a b) (.add aliases (list 'alias a b 0))))))
             (let [[id] (kept! c)
                   item (if id (update (:item c) :text #(when % (str/replace-first % #"^\((code|mcode|native) \?f\d+" (fn [[_ h]] (str "(" h " " id))))) (:item c))
-                  text (quiet (replay i item) (and @asks (:own c)))
+                  text (quiet (replay i item nil (when-not id [:f (:j c)])) (and @asks (:own c)))
                   ;; a function's nested functions' commands (CS321 (a)) on lines of their own after its code: each an entry
                   ;; of out, so that the trace's line numbers stay the program's (cf2g's prebuilt items are by line)
                   [text & extra] (str/split text #"\n")]
               ;; the line is the code's own, after the commands its replay emitted
               (when (and *link-trace* (not id)) (.put tr-items (.size out) [i :f (:j c)]))
               (when *link-from* (doseq [[j t] (map-indexed vector (reduce less (less (:from (:item c)) @item-dropped) @quieted))] (.put lines-from (+ (.size out) (long j)) t)))
+              (when (:sig c) (.add coded [(.size out) c]))
               (.add out text)
               (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
       (doseq [a aliases] (emit! a))
+      ;; param-width-1224: before the program's order, which reads the commands alone
+      (narrow-taken! out inits (map (fn [[l c]] [l (:sig c)]) coded)
+                     (fn [l at n] (when-let [t (.get lines-from l)] (.put lines-from l (origins-with t at n))))
+                     (when *link-trace* (fn [l] (when-let [[i _ j] (.get tr-items l)] (vswap! narrow update i (fnil conj (sorted-set)) (long j))))))
       (let [clear (init-flags inits @asks) order (init-schedule inits out aliases)
             base (.size out) at (zipmap order (range))]
         (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long (at k))) [i kind j]))
@@ -7408,7 +7493,14 @@
         (doseq [k order] (emit! (.get inits (int k))))
         (when clear (emit! clear)))
       (when *link-trace*
-        (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))
+        (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)
+                              ;; every call of the fragment, reached or not, so that programs that link the same functions decide alike
+                              :own (into {} (for [i (range (count frags))
+                                                  :let [weak (vec (sort (map long @(weak0 i))))
+                                                        convs (into (sorted-map) (for [n (range (count (:convs (frags i)))) :let [w (width i n)] :when (not= "i64" w)] [n w]))]
+                                                  :let [taken (vec (@narrow i))]
+                                                  :when (or (seq weak) (seq convs) (seq taken))]
+                                              [i (cond-> {:weak weak :convs convs} (seq taken) (assoc :narrow taken))]))}))
       ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (build-program-direct's the same)
       (unimplemented-builtin
        (concat (cdtor-refs cdtors)
@@ -7466,6 +7558,7 @@
           mine (HashMap.)
           asks (volatile! false)     ; the program asks for the floating exceptions (link-text's)
           ours (java.util.IdentityHashMap.)   ; the commands of the program's own units, for quiet-consts
+          coded (ArrayList.)         ; the C functions' code commands: [LINE SIG], for narrow-taken!
           taken (volatile! -1)       ; the candidates' places in the link's order (:j, link-aliases!'s; link-text's are per fragment)
           take! (fn [c]
                   (let [c (assoc c :j (vswap! taken inc))]
@@ -7574,6 +7667,7 @@
                     _ (when (:kept c) (fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c)))
                     cmd (binding [*direct-refs* rs *u* (cond-> u (:kept c) (assoc :kept {(:name e) (:k c)}))] (build-fn f))]
                 (.add dcands {:k k :refs (vec rs) :inline (boolean (:inline c))})
+                (when (and e (= :fn (:kind e))) (.add coded [(.size ^ArrayList (:out *p*)) (fn-sig (:t e))]))
                 (doseq [x (cons cmd (:ci/extra (meta cmd)))]
                   (when (:own c) (.put ours x true))
                   (emit! x)))))))
@@ -7584,6 +7678,7 @@
         (doseq [^ArrayList l [(:out *p*) (:inits *p*)] i (range (.size l)) :let [x (.get l (int i))] :when (.containsKey ours x)]
           (let [t (pr-str x) q (quiet-consts t)] (when-not (= t q) (.set l (int i) (with-meta (read-string q) (meta x))))))
         (.add ^ArrayList (:out *p*) 0 '(fpflags)))
+      (narrow-taken! (:out *p*) (:inits *p*) (map (fn [[l s]] [(if @asks (inc (long l)) l) s]) coded) (fn [_ _ _]) nil)
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))

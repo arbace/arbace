@@ -3434,14 +3434,19 @@ an object through a `const`-qualified lvalue that is not in read-only memory. Th
 `ub`; the checked mode (the REPL's default, CS9 (a)) reports the ones its block table sees: a load or
 store outside a live block, a `free` of what was not allocated, a null dereference.
 
-**A named limit: a 32-bit parameter called through a pointer of another type** (6.5.2.2p9, undefined): a function that takes an
-`int` called through a pointer to a function that takes a `long` keeps the caller's 64 bits in its parameter: given
-`0x1ffffffff`, gcc's code reads the low 32 bits (-1) and ci's 8589934591. ci narrows a prototyped parameter of 8 or 16 bits at
-the function's entry, as gcc's callee code does (crops-silent-1223, test/c/run/param-narrow.c), and a 32-bit one is not narrowed.
-Two units of this kind (`test/c/call-types/r4a.c` with `r4b.c`: an `unsigned (*)(int)` and an `int (*)(unsigned)` of functions
-defined with `int`) print `1 1` on ci, gcc `1 -1`: the result is held (below), the argument is not. Narrowing every 32-bit
-parameter at the entry of a function whose address is taken would cost the callbacks of every right program (ci-call-types-1223;
-built as recommended by main, 2026-12-23, not ruled by the user).
+**A 32-bit parameter called through a pointer of another type** (6.5.2.2p9, undefined; param-width-1224, the user's decision of
+2026-12-24): gcc's callee reads its `int` in the low 32 bits of what the caller passed, whatever the caller's pointer says, and so
+does ci's: a function whose address the program takes reads each parameter of 32 bits at its own width at its entry, `(x (ei (is K (cv
+"i32" (il K)))))`, as every function reads one of 8 or 16 bits (crops-silent-1223, test/c/run/param-narrow.c). It was a named limit: given
+`0x1ffffffff`, ci's callee held 8589934591.
+- **The link decides**, since another unit may take the address (r4's): link-text and build-program-direct look for each `(fa N)` of the
+  program's commands and add the conversions to the code of the functions so named, by the candidate's `:sig` (arbace.c.build's
+  `narrow-taken!`). The fragments are as they were. A prebuilt unit's Go package is translated under the decision (`:narrow` in the
+  link's trace, c-aot-steps-1224's `:own`), so a program that takes the address of another function of musl's may ask for a package more.
+- **Its cost**: one conversion for each such parameter at each call of such a function, direct calls too; musl's `__stdio_seek`, whose
+  address each FILE holds, is one in most programs. A function whose address nobody takes is as it was, and so is a parameter in
+  the frame, stored at its width by the call.
+- **A nested function** (GNU C) decides in its unit: narrowed where the enclosing body names it otherwise than to call it.
 
 **A call between two declarations of other integer widths** (ci-call-types-1223; built as recommended by main, 2026-12-23, not
 ruled by the user). Two units may declare one function with other integer types (6.5.2.2p9; an LLVM module's i32 is lowered as
@@ -3461,21 +3466,20 @@ to its target as the call's own id does (fn-target), so both texts agree. An ali
 - **Equal widths keep their text:** no conversion is written, so a program whose declarations agree links to the text it had
   (musl's whole text unchanged). A native's widths are not known at the link: its calls are left as they were.
 - **A call through a pointer** converts its narrow result already (LLS21 (a)); a callback's result reaches the library through
-  one (qsort's comparator, r3). Its argument is the limit above.
+  one (qsort's comparator, r3). Its argument is the callee's to narrow, above.
 - **From an LLVM module** (arbace.cpp.lower under llvmi): the module's own functions whose address it takes read their i32
   parameters at entry (`addressed-fns`), so a pointer call of another declaration reaches them at their width; and a call
   through a pointer hands an i32 argument as an `int`, sign-extended, since the library's int is signed and a C callee reads it as
   ci holds it. The IR does not say which (x86-64's clang marks no i32 `signext`), so an `unsigned` C parameter given 2^31 or more
-  through a pointer reads it sign-extended: a named limit. Measured on musl's srand and htonl (`call-ptr2.ll`): both equal to
-  lli, since their unsigned arithmetic narrows first; a C callee that compares such a parameter before any arithmetic would
-  differ.
+  through a pointer gets it sign-extended and reads it at its own width since param-width-1224: musl's `alarm (2^31)` through a
+  pointer set nothing before, and its next call gives the 2147483648 seconds left now (`call-ptr3.ll`).
 - **Rows**, each failing first, in `test/c/call-types/` (`rows.tsv`, run by `bin/lib/ci/call-types`, each output held to
-  gcc's or lli's `NAME.out`, r4's to its `NAME.limit`): r1 (a result: `0 0` before, `1 1` now), r2 (an argument: `1 -1`, now
-  `-1 -1`), r3 (a callback: passing before and now), r4 (the limit), r5 (through aliases, musl's fgetc_unlocked and a unit's
+  gcc's or lli's `NAME.out`): r1 (a result: `0 0` before, `1 1` now), r2 (an argument: `1 -1`, now
+  `-1 -1`), r3 (a callback: passing before and now), r4 (through a pointer: `1 1` before, `1 -1` now), r5 (through aliases, musl's fgetc_unlocked and a unit's
   attribute: `1 0` and `0 1` before, gcc's `1 1` and `1 -1` now), r6 (gnu89: an unprototyped and an implicit declaration, `1 1`
   before, gcc's `-1 -1` now), r7 (gnu17, the unprototyped one, `1` before, `-1` now), `call-widths.ll` on llvmi (`0 0 1 0 -1` before,
   `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
-  `call-ptr2.ll` (the limit's probe, equal to lli). Each `.out` is lli 23.1.5's on the module without its target lines.
+  `call-ptr2.ll` (srand's, equal before and now), and param-width-1224's r8 and `call-ptr3.ll`. Each `.out` is lli 23.1.5's on the module without its target lines.
 
 **A named limit: `-ftrapv`** (crops-silent-2-1223's review; a limit rather than a refusal as built as recommended, not ruled by the
 user): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's

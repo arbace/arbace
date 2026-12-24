@@ -3790,6 +3790,67 @@
       (is (= [:pass ""] (take 2 ((fu "fragment-judge") fr "o.c"))))
       (is (= fr ((fu "fragment-lower") unit))))))
 
+;; c-aot-steps-1224: the initializer of a static of a function's block, a library unit's own event, is in the link's trace and in the
+;; unit's translation, so that no program translates it again (a_ctz_32's table: eleven copies in the least program)
+(deftest linked-block-statics
+  (let [h (host/load-host "test/c/host") w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test/block-statics") b (fn [s] (resolve (symbol "arbace.c.build" s)))
+        fr (fn [f text] (put-files w {f text}) ((b "unit-fragment") (run/read-unit h ["-std=gnu23"] w f)))
+        lib (fr "l.c" (str "static inline int f (int i) { static const char t[4] = {3, 1, 2, 7}; static const short s[2] = {5, 9}; return t[i] + s[i & 1]; }\n"
+                           "static int o = 4; int g (int i) { static int n[2] = {6, 8}; return f (i) + n[i & 1] + o; }\n"))
+        main (fr "m.c" "int g (int); int main (void) { static int m[2] = {1, 2}; return g (0) - 18 + m[0] - 1; }\n")
+        tr (atom nil)
+        text (with-bindings {(b "*link-trace*") tr} ((b "link-text") [main lib]))
+        lines (vec (str/split-lines text))
+        {:keys [items fmaps smaps]} @tr
+        inits (set (keep-indexed (fn [i l] (when (str/starts-with? l "(init ") i)) lines))
+        evs (into {} (for [[l [i kind at]] items :when (= :i kind)] [l [i at]]))
+        [_ info] ((requiring-resolve 'arbace.c.cf2g/translate-unit) lib "u" "arbace/cilib/u")]
+    (is (= {0 1, 1 3} (frequencies (map first (vals evs)))) "one of the program's, three of the library's")
+    ;; each names its own event: the line is the event's text with the link's numbers
+    (doseq [[l [i [kd j e]]] evs]
+      (is (inits l))
+      (let [x (nth (:ev (:item (nth ((if (= kd :f) :fcands :objs) (nth [main lib] i)) j))) e)]
+        (is (= :i (first x)))
+        (is (= (lines l) (str/replace (second x) #"\?([fs])(\d+)" (fn [[_ k n]] (str (nth (nth (if (= k "f") fmaps smaps) i) (Long/parseLong n)))))))))
+    (is (= (set (for [[_ [i at]] evs :when (= i 1)] at)) (set (keys (:evs info)))) "the library's are translated with the unit")
+    ;; no initializer without a place in the trace
+    (is (= inits (set (filter inits (keys items)))))
+    ;; what the link decides in a library unit's text beyond the numbers (:own): a weak function's address when nothing defines it
+    ;; (0; a static's initializer, a body), a call whose width the function taken decides. The unit's text under them (decided) is
+    ;; the program's, line by line
+    (let [weak (fr "w.c" (str "extern int gone (void) __attribute__ ((weak)); int f0 (void) { static int (*const p) (void) = gone; return p != 0; }\n"
+                              "int f1 (void) { return gone != 0; }\n"))
+          call (fr "y.c" "int g1 (int); int f0 (int i) { return g1 (i); } int f1 (void) { return 1; }\n")
+          unsig (fr "z.c" "unsigned g1 (unsigned); int f0 (int i) { static int k = 1; return g1 (g1 (i)) + k; } int f1 (void) { return 1; }\n")
+          own (fn [lib text]
+                (let [tr (atom nil) t (with-bindings {(b "*link-trace*") tr} ((b "link-text") [(fr "n.c" text) lib]))
+                      lines (vec (str/split-lines t)) {:keys [items fmaps smaps own]} @tr d (get own 1) u ((b "decided") lib d)]
+                  (doseq [[l [i kind j]] items :when (= 1 i)
+                          :let [x (case kind :f (:text (:item (nth (:fcands u) j))) :o (:text (:item (nth (:objs u) j)))
+                                    :i (second (nth (:ev (:item (nth ((if (= :f (first j)) :fcands :objs) u) (second j)))) (nth j 2))))]]
+                    (is (= (lines l) (str/replace x #"\?([fs])(\d+)" (fn [[_ k n]] (str (nth (nth (if (= k "f") fmaps smaps) 1) (Long/parseLong n))))))))
+                  d))
+          m "int f0 (); int f1 (void); int main (void) { return f0 (1) + f1 (); }\n"]
+      (is (= 1 (count (:weak (own weak m)))))
+      (is (nil? (own weak (str m "int gone (void) { return 1; }\n"))))
+      (is (= ["i16" "i32"] (sort (vals (:convs (own call (str m "short g1 (short i) { return i; }\n")))))))
+      (is (nil? (own call (str m "int g1 (int i) { return i; }\n"))))
+      (is (= {"i32" 2 "u32" 2} (frequencies (vals (:convs (own unsig (str m "int g1 (int i) { return i; }\n")))))))
+      ;; a function whose address the program takes, itself or another unit's, reads its 32-bit parameters at their width (param-width-1224):
+      ;; one in a slot; not a direct call's callee, nor one without such a parameter in a slot
+      (let [cb (fr "t.c" (str "int k0 (long a, int b, unsigned c) { return b + c; }\nint k1 (int b) { return *&b; }\nint k2 (long a) { return a; }\n"
+                             "int f0 (int i) { return k0 (1, i, 2); }\nint f1 (void) { return 1; }\n"))
+            all "int k0 (long, int, unsigned); int k1 (int); int k2 (long); void *p[] = {k0, k1, k2};\n"
+            d (own cb (str m all))]
+        (is (nil? (own cb m)))
+        (is (= [0] (:narrow d)))
+        (is (= 2 (count (set (map #((requiring-resolve 'arbace.c.aotlib/unit-pkg) "t.c" %) [d (dissoc d :narrow)]))))))
+      ;; a package for each set of decisions, one for the programs that decide alike
+      (let [pkg (fn [lib text] ((requiring-resolve 'arbace.c.aotlib/unit-pkg) "z.c" (own lib (str m text))))
+            as-int "int g1 (int i) { return i; }\n"]
+        (is (= (pkg unsig as-int) (pkg unsig (str "int more (void) { return 2; }\n" as-int))))
+        (is (= 4 (count (set [(pkg call as-int) (pkg unsig as-int) (pkg unsig "short g1 (short i) { return i; }\n") (pkg weak "")]))))))))
+
 (deftest dead-code-link
   ;; queue 880 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link"): C's link counts a reference where gcc 15.2 -O0 keeps
   ;; it and only there, gcc's 145 answers (test/c/judge/dead-code/README.md); every program a fixture. Since queue 885 an object's
