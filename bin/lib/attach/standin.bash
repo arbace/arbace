@@ -1,6 +1,6 @@
 # cr10-compiled-1224's control (doc/core/SPEC.md §17.13): every crop's program directory (attach_prog) made, and its server run by
 # a stand-in for the compiled program, the tools' host given on ARBACE_PATH the program's src/ and what a base embeds, and nothing
-# else of the checkout: a namespace the program lacks, or a table looked for outside ARBACE_ROOT, fails here in minutes and not
+# else of the checkout: a namespace the program lacks, or a table looked for outside ARBACE_ATTACH_TABLES, fails here in minutes and not
 # after a build of 41 GiB. It does not show that j2g and Go take the program. Sourced with $root set.
 #
 #   attach_standin [--no-refusal] [CROP...]  all fifteen crops, or those named: the program made, its samples (test/core/attach_standin.ae)
@@ -42,7 +42,7 @@ attach_standin() {
     if ! { key=$(attach_key "$c") && attach_prog "$c" "$w/$c" "$key"; } 2> "$w/$c.log"; then
       echo "   FAIL $c: no program directory"; grep '^attach' "$w/$c.log" | tail -5; bad=$((bad + 1)); continue; fi
     printf '#!/bin/bash\nexport ARBACE_PATH=%q\nexec %q "$@"\n' "$w/$c/src:$w/base" "$exe" > "$w/$c.exe"; chmod +x "$w/$c.exe"
-    (cd "$w/empty" && ARBACE_ROOT=$root ARBACE_PATH=$root ARBACE_ATTACH_START_MS=${ARBACE_ATTACH_START_MS:-120000} \
+    (cd "$w/empty" && ARBACE_ROOT=$root ARBACE_ATTACH_TABLES=$root ARBACE_PATH=$root ARBACE_ATTACH_START_MS=${ARBACE_ATTACH_START_MS:-120000} \
        "$exe" "$root/test/core/attach_standin.ae" "$c" "$w/$c.exe" "$w/work") 2> "$w/$c.err" > "$w/$c.out"; st=$?
     cat "$w/$c.out"
     [ $st = 0 ] && grep -q '^   ok ' "$w/$c.out" || { [ $st = 0 ] || tail -3 "$w/$c.err"; echo "   FAIL $c: the stand-in's reads: status $st"; bad=$((bad + 1)); }
