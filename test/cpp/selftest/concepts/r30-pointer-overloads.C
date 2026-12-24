@@ -1,0 +1,37 @@
+// judged: all
+template <int N> struct R { static constexpr int v = N; };
+#define PICK(n, e) static_assert(decltype(e)::v == n)
+struct A { int x; int f() noexcept; }; struct B : A {}; struct C : B {}; struct D : C {};
+int *ip; const int *cp; volatile int *vp; int **ipp; int *const *ipcp; int a3[3]; int (*pa)[3]; const int (*cpa)[3]; D *dp; void *vo;
+int A::*ma; int B::*mb; const int A::*mca; int *A::*mpa;
+R<1> m1(int B::*); R<2> m1(int C::*); PICK(1, m1(ma));
+R<1> m2(int D::*); R<2> m2(int C::*); PICK(2, m2(ma)); PICK(2, m2(mb));
+R<1> r1(int *&&); R<2> r1(const int *&&); PICK(1, r1(&a3[0])); PICK(1, r1((int *)nullptr));
+R<1> r2(const int *const *const &); R<2> r2(int *const *const &); PICK(2, r2(ipp));
+R<1> r3(int *const &); R<2> r3(const int *const &); PICK(1, r3(ip)); PICK(2, r3(cp));
+R<1> v1(void *); R<2> v1(const void *); PICK(1, v1(pa)); PICK(2, v1(cpa)); PICK(1, v1(ip)); PICK(2, v1(cp));
+R<1> v2(void *); R<2> v2(...); PICK(1, v2(pa)); PICK(2, v2(cpa)); PICK(2, v2(cp)); PICK(2, v2(vp));
+R<1> q1(int *); R<2> q1(const volatile int *); PICK(1, q1(ip)); PICK(2, q1(vp)); PICK(2, q1(cp));
+R<1> q2(int *); R<2> q2(...); PICK(2, q2(vp)); PICK(2, q2(cp)); PICK(1, q2(a3));
+R<1> q3(const int *); R<2> q3(const volatile int *); PICK(1, q3(ip)); PICK(1, q3(cp)); PICK(2, q3(vp));
+R<1> q4(int *const *); R<2> q4(const int *const *); PICK(1, q4(ipp)); PICK(1, q4(ipcp));
+R<1> q5(const int *); R<2> q5(int *); PICK(2, q5(ip)); PICK(2, q5(a3)); PICK(1, q5(cp));
+R<1> n1(int A::*); R<2> n1(const int A::*); PICK(1, n1(ma)); PICK(2, n1(mca));
+R<1> n2(const int A::*); R<2> n2(const volatile int A::*); PICK(1, n2(ma));
+R<1> n3(int *const A::*); R<2> n3(const int *const A::*); PICK(1, n3(mpa));
+R<1> d1(A *); R<2> d1(B *); R<3> d1(void *); PICK(2, d1(dp));
+R<1> d2(const C *); R<2> d2(B *); PICK(1, d2(dp));
+R<1> d3(const C *); R<2> d3(C *); PICK(2, d3(dp));
+R<1> d4(const A &); R<2> d4(const B &); PICK(2, d4(*dp));
+R<1> b1(bool); R<2> b1(void *); PICK(2, b1(ip)); PICK(1, b1(cp));
+R<1> x1(const int (*)[3]); R<2> x1(int (*)[3]); PICK(2, x1(pa)); PICK(1, x1(cpa));
+R<1> x2(int (*)[]); R<2> x2(int (*)[3]); PICK(2, x2(pa));
+template <class T> R<1> t1(T *); template <class T> R<2> t1(const T *); PICK(1, t1(ip)); PICK(2, t1(cp));
+template <class T> R<1> t2(T *const *); template <class T> R<2> t2(const T *const *); PICK(1, t2(ipcp));
+template <class T> R<1> t3(T *&&); template <class T> R<2> t3(const T *&&); PICK(1, t3((int *)nullptr));
+R<1> e1(int *const &); R<2> e1(int *&&); PICK(2, e1((int *)nullptr)); PICK(1, e1(ip));
+R<1> f1(int (A::*)()); R<2> f1(int (A::*)() noexcept); PICK(2, f1(&A::f));
+template <class F, class... X> concept calls = requires(F f, X... x) { f(x...); };
+struct O1 { void operator()(int *) const; void operator()(const volatile int *, int = 0) const; };
+struct O2 { void operator()(const int *) const; void operator()(volatile int *) const; };
+static_assert(calls<O1, int *> && !calls<O2, int *> && calls<O2, const int *> && calls<O2, volatile int *>);

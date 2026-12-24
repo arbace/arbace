@@ -107,7 +107,10 @@
 (def qc-list "main's saturating forms (the records named so, scalar and vector)" #"^(SQADD|UQADD|SQSUB|UQSUB|SQXTN|SQXTUN|UQXTN|SQDMULH|SQRDMULH|SQSHL|UQSHL|SQSHLU|SQRSHRN|UQRSHRN)")
 (def row-recs "The records the table has rows for, what this harness runs (no branch, no system call)."
   (vec (sort (filter #(and (get recs %) (= :next (:kind (a/flow-of %))) (not= "SVC" %)) (keys (:rows t))))))
-(def qc-recs "Their NEON records, scalar and vector (SVE's and SME's, with an underscore, apart)" (vec (sort (filter #(and (re-find qc-list %) (not (str/includes? % "_"))) rec-names))))
+(def qc-recs
+  "Their NEON records, scalar and vector, the ones whose predicates name NEON (HasNEON): SVE's and SME's names start the same, and an
+  underscore told them apart before mach-arm64-sat-1224, which dropped NEON's own _shift and _indexed records (45) with them"
+  (vec (sort (filter #(and (re-find qc-list %) (some #{"HasNEON"} (:preds (get recs %)))) rec-names))))
 ;; a word that sets NZCV, and one that reads it
 (def setters (vec (filter #(re-find #"^(ADDS|SUBS|ADCS|SBCS|ANDS|BICS|CCMP|CCMN|FCMP|FCCMP)" %) row-recs)))
 (def readers (vec (filter #(re-find #"^(CSEL|CSINC|CSINV|CSNEG|CCMP|CCMN|ADC|SBC|FCSEL|FCCMP)" %) row-recs)))
@@ -172,15 +175,49 @@
                                                          (< p 85) [(drawn r (rand-nth* r setters)) (drawn r (rand-nth* r readers))]
                                                          (< p 95) [(filled r (rand-nth* r rec-names))]
                                                          :else [(bit-and 0xffffffff (.nextLong r))])))))))))
-(defn first-lines [n sd]
+(defn with-qc "The line L starting with QC (FPSR's bit 27) Q, 0 or 1." [l q]
+  (update-in l [:f :fpsr] #(if (zero? (long q)) (bit-and (long %) (bit-not (bit-shift-left 1 27))) (bit-or (long %) (bit-shift-left 1 27)))))
+(defn field "The word W of the record INSN with its operand NM's fields V (the table's :enc: [NAME FROM-BIT AT WIDTH] ...)." [w insn nm v]
+  (reduce (fn [w [n from at width]]
+            (if (= n nm)
+              (let [m (dec (bit-shift-left 1 (long width)))]
+                (bit-or (bit-and (long w) (bit-not (bit-shift-left m (long at)))) (bit-shift-left (bit-and (bit-shift-right (long v) (long from)) m) (long at))))
+              w))
+          w (nth (:enc (get recs insn)) 2)))
+(defn width-of "The lanes' width of a saturating record, by its name: v8i16's 16, the scalar b's 8." ^long [insn]
+  (if-let [[_ b] (re-find #"v\d+i(\d+)" insn)] (parse-long b) (case (last insn) \b 8 \h 16 \s 32 \d 64)))
+(def doubling "SQDMULH's and SQRDMULH's records, which saturate only where both lanes are the least" (vec (filter #(re-find #"^SQR?DMULH" %) qc-recs)))
+(def reg-shifts "SQSHL's and UQSHL's by a register, by the signed low byte of Rm's lane" (vec (filter #(re-find #"^[SU]QSHLv\d+i\d+$" %) qc-recs)))
+(defn counts
+  "A vector register whose W-bit lanes' low bytes are the counts past the width either way, -128, -W, W and 127, from the R-th (the scalar's
+  lane 0 takes each by R), their upper bytes 0x5a (ignored)."
+  [w r]
+  (lanes w (for [j (range (quot 128 (long w)))]
+             (bit-or (nth [0x80 (- 256 (long w)) w 0x7f] (mod (+ j (long r)) 4)) (bit-and 0x5a5a5a5a5a5a5a00 (if (= 64 (long w)) -1 (dec (bit-shift-left 1 (long w)))))))))
+(defn first-lines
+  "The fixed lines first: MRS of FPSR, ADD and SUB of an immediate with every shift, pairs; every saturating record twice, from QC clear and
+  from QC set (mach-arm64-sat-1224); the doubling pair by name, Rn and Rm the same register of least lanes (Q12's 16-bit lanes 0x8000, Q15's
+  lane 0 0x80000000), idx 0, from both QC states; each register shift with Rm Q30 set to the counts past the width, four rotations, and
+  those of 64-bit lanes to 33 and -40; then
+  lines of SEED toward the rows."
+  [n sd]
   (let [r (Random. (long (+ 7 sd)))
-        special (concat (for [i ["UQSUBv4i16" "UQSUBv8i16" "UQXTNv4i16" "UQXTNv8i16"] _ (range 12)] [(filled r i)])
-                        (for [i qc-recs _ (range 2)] [(filled r i)])
-                        (for [_ (range 8)] [(bit-or 0xd53b4420 (.nextInt r 31))])
-                        ;; ADD and SUB of an immediate, the shift field drawn: its two reserved values are no instruction (decode's `reserved`)
-                        (for [i ["ADDXri" "SUBXri" "ADDSWri" "SUBSXri"] _ (range 6)] [(bit-or (filled r i) (bit-shift-left (.nextInt r 4) 22))])
-                        (for [_ (range 24)] [(drawn r (rand-nth* r setters)) (drawn r (rand-nth* r readers))]))
-        lines (map #(line-of r %) special)]
+        fixed (concat (for [_ (range 8)] [(bit-or 0xd53b4420 (.nextInt r 31))])
+                      ;; ADD and SUB of an immediate, the shift field drawn: its two reserved values are no instruction (decode's `reserved`)
+                      (for [i ["ADDXri" "SUBXri" "ADDSWri" "SUBSXri"] _ (range 6)] [(bit-or (filled r i) (bit-shift-left (.nextInt r 4) 22))])
+                      (for [_ (range 24)] [(drawn r (rand-nth* r setters)) (drawn r (rand-nth* r readers))]))
+        sat (concat (for [i qc-recs q [0 1]] (with-qc (line-of r [(filled r i)]) q))
+                    (for [i doubling q [0 1]]
+                      (with-qc (line-of r [(-> (filled r i) (field i "Rn" (if (= 16 (width-of i)) 12 15)) (field i "Rm" (if (= 16 (width-of i)) 12 15)) (field i "idx" 0))]) q))
+                    (for [i reg-shifts k (range 4)]
+                      (assoc (with-qc (line-of r [(field (filled r i) i "Rm" 30)]) (mod k 2)) :set {'Q30 (counts (width-of i) k)}))
+                    ;; a 64-bit lane's counts between 32 and 63 either way, 33 and -40, each in lane 0 once: no other line holds one; Rn Q30 as
+                    ;; well: the lane of 33 its upper bytes 0, so that 33 moves it left without saturating, the lane of -40 its upper bytes
+                    ;; 0x5a, so that 40 to the right leaves some
+                    (for [i reg-shifts :when (= 64 (width-of i)) k (range 2)]
+                      (assoc (with-qc (line-of r [(-> (filled r i) (field i "Rn" 30) (field i "Rm" 30))]) k)
+                             :set {'Q30 (lanes 64 (for [j (range 2)] (nth [33 0x5a5a5a5a5a5a5ad8] (mod (+ j k) 2))))})))
+        lines (concat (map #(line-of r %) fixed) sat)]
     (vec (take n (concat lines (gen (- n (count lines)) sd row-recs 1))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -202,10 +239,18 @@
           (mapcat (fn [i] (enc "LDRXui" (xs i) 'X28 i)) (remove #{28} (range 31)))
           (enc "LDRXui" 'X28 'X28 28)))
 (def set-room "The bytes of a block's own registers, NOPs after them." 64)
-(defn own [sets]
-  (let [sp (get sets 'SP)
-        bs (concat (when sp (concat (mov64 'X28 sp) (enc "ADDXri" 'SP 'X28 0) (enc "MOVZXi" 'X28 (bit-shift-right S 16) 16) (enc "LDRXui" 'X28 'X28 28)))
-                   (mapcat (fn [[x v]] (mov64 x v)) (dissoc sets 'SP)))]
+(defn vreg? "Whether R names a vector register (Q0-Q31)." [r] (str/starts-with? (str r) "Q"))
+(defn own
+  "A block's own registers SETS: SP and a vector register by X28, which is loaded again after them (a Q's 128 bits by fmov of its two
+  halves: mach-arm64-sat-1224's counts of a register shift), the X registers by their moves."
+  [sets]
+  (let [sp (get sets 'SP) back (concat (enc "MOVZXi" 'X28 (bit-shift-right S 16) 16) (enc "LDRXui" 'X28 'X28 28))
+        bs (concat (when sp (concat (mov64 'X28 sp) (enc "ADDXri" 'SP 'X28 0) back))
+                   (mapcat (fn [[q v]] (let [v (biginteger v)]
+                                         (concat (mov64 'X28 (.longValue v)) (enc "FMOVXDr" (symbol (str "D" (subs (str q) 1))) 'X28)
+                                                 (mov64 'X28 (.longValue (.shiftRight v 64))) (enc "FMOVXDHighr" q 'X28 0) back)))
+                           (filter (comp vreg? key) sets))
+                   (mapcat (fn [[x v]] (mov64 x v)) (remove (comp vreg? key) (dissoc sets 'SP))))]
     (when (> (count bs) set-room) (throw (ex-info "too many registers of a line's own" {:sets sets})))
     (concat bs (mapcat (fn [_] (word-bytes NOP)) (range (quot (- set-room (count bs)) 4))))))
 (defn tail [k]
@@ -429,6 +474,10 @@
     (println (str "   unmet, never set aside either: " (str/join " " (sort (remove (set only) u)))))
     (println (str "   QC, the saturating words compared ([RECORD QC-BEFORE QC-AFTER] COUNT): " (pr-str @qc)))
     (println (str "   QC, the saturating records drawn that have no row: " (count @qc-none) " " (str/join " " @qc-none)))
+    ;; each saturating record from both QC states (mach-arm64-sat-1224): those compared from one alone, or from neither, with a row
+    (let [from (reduce (fn [m [[i b _] _]] (update m i (fnil conj #{}) b)) {} @qc)
+          one (sort (for [i qc-recs :when (contains? (:rows t) i) :when (not= #{0 1} (get from i))] (str i (pr-str (vec (sort (get from i)))))))]
+      (println (str "   QC, the saturating records with a row not compared from both QC states: " (count one) " " (str/join " " one))))
     (when (seq @runs) (println (str "   no instruction to the table, run by the processor: " (count @runs) " " (str/join " " (take 12 @runs)))))
     (println (str "core.asm arm64 words: " (str/join ", " (for [[k c] (sort-by (comp - val) @n)] (str c " " k))) "; "
                   (count @met) " of " (count row-recs) " rows' records met; " (count @kinds) " kinds that fail")))
