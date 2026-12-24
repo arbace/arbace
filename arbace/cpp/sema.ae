@@ -739,6 +739,11 @@
 ;; with every argument bound that is a substitution failure ([temp.deduct.general]/8), which a partial specialization's match
 ;; reads as no match (libstdc++'s __shared_ptr::__has_esft_base<_Yp, __void_t<__esft_base_t<_Yp>>>, whose __void_t drops it)
 (def ^:dynamic *decltype-failed* nil)
+;; (cpp-concepts-table-1223, the code generator: [flag instantiating] of the decltype whose operand is being analyzed, decltype-of's:
+;; a decltype met in that operand's own analysis -- not inside a template's instantiation it starts, *instantiating* the same --
+;; fails it)
+(def ^:dynamic *dt-own* nil)
+(declare ^:dynamic *instantiating*)
 ;; (cpp-last-e, the checker: the parameters' names of a class template's partial specialization whose arguments are being resolved at
 ;; its declaration, arbace.cpp.template's; decltype-of reports there an operand naming none of them that surely fails)
 (def ^:dynamic *cx-partial-reg* nil)
@@ -968,13 +973,19 @@
     (when-not n
       (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "decltype(" t ") not kept by the parser")))
       (fail :decltype "decltype(" t ")"))
-    (let [outer *decltype-failed*
+    (let [outer (or *decltype-failed* (let [[a i] *dt-own*] (when (and a (identical? i *instantiating*)) a)))
           ;; (the failures of the decltypes the operand's analysis meets on the way, overload candidates' signatures, are
           ;; theirs: only this decltype's own is its caller's, cpp-s2)
           ;; (fault-classes-1223, the code generator: the operand judged as a requirement's expression is, *in-requirement*: a program
           ;; sees by substitution whether it is well-formed, and `decltype(f(1.5))` of a deleted f(double), `decltype(++dv<int>())` had
           ;; been taken as well-formed)
-          x (try (let [x (binding [*decltype-failed* nil *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?))] (analyze {:scope scope :statics (atom [])} n))]
+          ;; (cpp-concepts-table-1223, the code generator: a decltype met in the operand's own analysis -- an alias's, `sizeof(Beg<T>)`,
+          ;; `dv<Beg<T> *>()` -- fails this one: its flag of its own, a failure there this decltype's (the catch below); an overload
+          ;; candidate's signature, its own *instantiating*, keeps its failures to itself (*dt-own*). With nil, Beg<SN>'s failure had been a
+          ;; dependent stand-in, and `decltype(sizeof(Beg<T>))` a valid parameter type of SN)
+          inner (when-not (checking?) (atom false))
+          x (try (let [x (binding [*decltype-failed* nil *dt-own* (when inner [inner *instantiating*]) *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?))] (analyze {:scope scope :statics (atom [])} n))
+                       _ (when (and inner @inner) (fail :decltype "a decltype in the operand of decltype(" t ") failed"))]
                    ;; (cpp-sema-inst (5), the checker: [temp.inst]/8 with [expr.const]/21, an immediate subexpression of a
                    ;; braced-init-list is potentially constant evaluated, unevaluated operand or not: a constexpr function
                    ;; template's specialization it names is needed for constant evaluation, its definition instantiated (an
@@ -1751,6 +1762,12 @@
       ;; size_t;): the others wait for decltype proper
       decltype (let [x (second f) t (str/trim (if (and (seq? x) (= 'cpp/text (first x))) (second x) (str x)))]
                  (cond (= t "nullptr") abi/nullptr-t
+                       ;; (cpp-concepts-table-1223, the code generator: an operand of its own still analyzed -- a substitution failure
+                       ;; in it this decltype's, `decltype(sizeof(Beg<T>))` of an SN whose Beg<SN> fails had been size_t, the parameter's
+                       ;; type well-formed; and the comma's type, `decltype(sizeof(dv<T>().begin()), char())` had been size_t, not char;
+                       ;; outside a substitution an operand that does not analyze stays size_t, as before)
+                       (and (re-find #"^(sizeof|alignof)\b" t) (not (checking?)) (not (re-find #"^sizeof\s*\(?\s*0\s*\)?$" t)))
+                       (let [r (decltype-of scope t)] (if (and (map? r) (:dependent-decltype r) (nil? *decltype-failed*)) abi/ulong* r))
                        (re-find #"^(sizeof|alignof)\b" t) abi/ulong*
                        :else (decltype-of scope t)))
       ;; (cpp-small: GNU's typeof of the forms g++.dg's tests name size_t and ptrdiff_t by, `typedef __typeof__ (sizeof 0)
