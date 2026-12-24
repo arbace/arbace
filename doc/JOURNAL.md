@@ -2864,3 +2864,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 
 - The verdict that goi-instances-1223's entry still owed, at its head 2fb8ad5cdd: 102 programs, 101 of 101 runs equal ci's (cstruct-cases.c has none), 1,024 of 1,078 functions plain, goi errors 0, gofmt 0; 3,071 s, peak 3.4 GB. Before, the run could not end.
 - **It fails on one line:** in c-diff-kept.c, a random program, the C says `x && x`, cgo's Go says it too, and go vet refuses "redundant and". Cured on cgo-layouts-1224.
+
+## 2026-12-24 01:38 UTC: OCaml's typer: classes, object types, polymorphic methods and fields judged as ocamlc does (oi-class-1223)
+
+- **What it cures:** class types and their constraints, `#c` types, self types, coercions, polymorphic methods and record fields with the value restriction and an instance at each use, recursive values; a universal variable that leaves its scope is refused, universal variables pair as they are met. A type too deep for the typer is "Limit of the typer", no crash.
+- **How it was read:** a non-author ran 175 small programs in four rounds against ocamlc 5.5.0 and main. Each of the first rounds found right programs that main took and the branch refused; one cure broke 44 right prefixes of OCaml's own typing-poly tests, which the author's proof caught. At the landing head 168 of the 175 verdicts are ocamlc's, and in the other seven main judges the same.
+- **Run at c7ef8db006:** the typer's rows, 270 of 270; the object programs, 131 of 133 as ocamlc, two recorded differences; the 95 phrases of typing-poly that main takes; the 143 files of the standard library, all typed, four signatures printed otherwise (a polytype's variables by name); the compile check, 64 sources, 0 failed. **Not run:** OCaml's corpora beyond these, the gate.
+- **Unsound and open, main the same, named in doc/ocaml/TYPER.md §35:** the inclusion of a signature's type declarations is never checked (`sig type t = int … end` over `struct type t = string … end` passes), variance annotations are not checked, private rows unify through their manifest, an existential can leave its match. They are the crop's own, outside the core plan: the user is asked whether to go on.
+- Two later findings of the reader are on oi-class-2-1224.
