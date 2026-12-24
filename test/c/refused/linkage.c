@@ -28,3 +28,7 @@ int e1(void) { return 1; } int e1(void); int e2(void) { return e1(); }
 int e2(void) { return 2; } /* { dg-error "redefinition of .e2." } */
 extern inline __attribute__((gnu_inline)) int e3(void) { return 1; } int e3(void) { return 2; }
 inline int e4(void) { return 1; } extern int e4(void);
+extern int f1[3]; int f2(void) { extern int f1[]; static_assert(sizeof f1 == 12); { extern int f1[]; return sizeof f1; } }
+int f3(void) { extern int f4[3]; { extern int f4[]; static_assert(sizeof f4 == 12); } { int f4 = 1; { extern int f4[]; return f4[0]; } } }
+int f5(void) { extern int f1[4]; return 0; } /* { dg-error "conflicting types for .f1." } */
+int f6(void) { int f1 = 1; { extern int f1[]; return sizeof f1; } } /* { dg-error "incomplete type" } */
