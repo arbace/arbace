@@ -1496,18 +1496,21 @@
         (let [tgt (some-> tgt deep)] (rollback! s) tgt))
       (do (rollback! s) nil)))))
 
-(defn- autoderef
-  "Autoderef's steps of T: references, then Deref impls, at most rustc's recursion limit (rust-silent-1224: 8 were too few for `r.1`
-  through twelve references, a place of another type); beyond it rustc's E0055"
-  [t]
-  (loop [t (shallow t) acc [t] n 0]
-    (let [nx (cond (= :ref (first t)) (shallow (nth t 3))
-                   (or (= :adt (first t)) (rigid? t)) (some-> (deref-target t) shallow)
-                   :else nil)]
-      (cond (nil? nx) acc
-            (< n (if (= *fault* "rf-depth-8") 8 recursion-limit)) (recur nx (conj acc nx) (inc n))
-            (and *refuse-calls* (not= *fault* "rf-depth-8")) (refuse-call! (str "E0055: reached the recursion limit while auto-dereferencing `" (c/print-ty (deep (first acc))) "`"))
-            :else acc))))
+(defn- autoderef-seq
+  "Autoderef's steps of T, each made when it is asked for: references, then Deref impls, at most rustc's recursion limit (rust-silent-1224:
+  8 were too few for `r.1` through twelve references, a place of another type); beyond it rustc's E0055"
+  [t0]
+  ((fn step [t n]
+     (cons t (lazy-seq
+               (let [nx (cond (= :ref (first t)) (shallow (nth t 3))
+                              (or (= :adt (first t)) (rigid? t)) (some-> (deref-target t) shallow)
+                              :else nil)]
+                 (cond (nil? nx) nil
+                       (< (long n) (if (= *fault* "rf-depth-8") 8 (long recursion-limit))) (step nx (inc (long n)))
+                       (and *refuse-calls* (not= *fault* "rf-depth-8")) (refuse-call! (str "E0055: reached the recursion limit while auto-dereferencing `" (c/print-ty (deep (shallow t0))) "`"))
+                       :else nil)))))
+   (shallow t0) 0))
+(defn- autoderef "All of autoderef-seq's steps" [t] (vec (autoderef-seq t)))
 
 (def ^:dynamic *scope-traits* nil)   ; std's traits in scope: the edition's prelude's and those the crate imports
 
@@ -2869,7 +2872,8 @@
   "check_field: the base's autoderef steps until one has the field (a struct's named or positional field, a tuple's), one that is
   private here passed over (rust-silent-1224: `b.0` of a Box<(A, B)> was the Box's own pointer), E0616 where no step has another"
   [e base-ty nm]
-  (loop [steps (autoderef base-ty) i 0 private nil]
+  ;; (a step is made when the one before has no such field: `x.0` of a type that is its own Deref target is its field)
+  (loop [steps ((if (= *fault* "rf-deref-ahead") autoderef autoderef-seq) base-ty) i 0 private nil]
     (if-let [t (first steps)]
       (let [found (case (first t)
                     :adt (let [d (if (number? (second t)) (c/def-of (second t)) {:kind (:kind (get (:adts c/*si*) (second t)))})]
@@ -2879,7 +2883,7 @@
                     nil)]
         (cond (nil? found) (recur (rest steps) (inc i) private)
               (and (= :adt (first t)) (not (seen-field? (second t) nm))) (recur (rest steps) (inc i) (or private t))
-              :else (do (when (pos? i) (adjust! (:expr e) (vec (for [s (rest (take (inc i) (autoderef base-ty)))] ["Deref" s])))) found)))
+              :else (do (when (pos? i) (adjust! (:expr e) (vec (for [s (rest (take (inc i) (autoderef-seq base-ty)))] ["Deref" s])))) found)))
       (if (and private *refuse-calls*)
         (refuse-call! (str "E0616: field `" nm "` of `" (c/print-ty (deep private)) "` is private"))
         [:unknown]))))

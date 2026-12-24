@@ -9500,11 +9500,13 @@ rustc. The cures, each with a row that failed first and a planted fault that mus
 | a constant struct of one field kept its field's size: an array of them was read past the global | padded to its own layout; refused without one | b143; rf-one-field |
 | a private field of an autoderef step hid the field meant (`b.0` of a `Box<(A, B)>`) | passed over (check_field); E0616 where no step has another | b145, `quiet::h1`; rf-private-fields |
 | `align(0x10)`, `packed(0x2)`, `align(1_6)` read as no attribute; of two aligns the first | the integer as Rust writes it; the greatest (`packed`: the least) | b141; rf-repr-decimal, rf-repr-first |
+| a union's `repr(align(N))` was not read: size and place its fields' own | layout_of_union's `align.max(repr_align)`, after the packed `min` | b148; rf-union-align |
 | a packed struct's field dropped where it lies, its destructor given an unaligned `&mut` | AddMovesForPackedDrops, a port | b142, `quiet::p2`; rf-packed-drops |
 | a closure captured an unaligned field of a packed struct | restrict_repr_packed sees the attribute | `quiet::r1`; rf-packed-capture |
 | a derive on a packed struct took a reference to the field | `&{ self.0 }`, as rustc's derives | `quiet::<impl ..>`; rf-derive-packed |
 | the crate's own `size_of` in a length was core's | asked of the resolution; an own const fn of one expression in a length has its value, another is refused by name | b147, `quiet::c5`; rf-any-size-of |
 | a bound nested deeper than 8, and autoderef past 8 steps, answered "no" | rustc's recursion limit, 128; a question within itself is the cycle; past the limit E0055, a search given up refused | `quiet::d1`; rf-depth-8 |
+| (these 128 steps made before the first was looked at refused `x.0` of a type that is its own Deref target) | a field's steps made one at a time | b149; rf-deref-ahead |
 | a closure under `F: Cb`, `trait Cb: Fn(..)`, called as a value of unknown type | its signature by the supertraits | b146, `quiet::b1`; rf-fn-supertrait |
 | a C string's `\u{..}` and its characters past U+FFFF | their UTF-8 | `quiet::c1`; rf-c-units |
 | `b'7'` in a length was 7 | a byte's or a character's value | `quiet::c3`; rf-digit-byte |
@@ -9521,6 +9523,10 @@ Their judge: test/rust/front/dup/silent.rs, each line as the pinned rustc has it
 **Left, each with its reason.** An operand without a value is written as undefined bits (codegen `ret`, `aggregate-into!`): right for a
 `MaybeUninit` never written, and the two are not told apart there. The 8 rounds of `solve-obligations!`: no program shows a ninth. A library's
 inline const that only asserts is not evaluated.
+
+Found by the branch's review, left: a value of `&dyn Cb`, `Box<dyn Cb>` or `impl Cb` called (`trait Cb: Fn(..)`), before without a type and
+now refused so by name; the closure's kind under `F: Cm`, `trait Cm: FnMut(..)`, is Fn's; two `packed` of different N (E0634), an N no power of
+two and an align past 2^29 (E0589), and E0053 of an `extern "C"` or of a parameter's `unsafe fn()` are not refused; E0275 has the gap's words.
 
 DECISION (not ruled): where rustc has an error's code and the front meets the same program by another road, the front's words may be its
 own gap's (`an expression without a type`), not rustc's code.

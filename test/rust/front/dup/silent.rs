@@ -8,6 +8,7 @@ use std::fmt::Debug; use std::convert::Infallible;
 fn u1(u: usize) -> i32 { match u { 0..=18446744073709551615 => 1, usize::MAX.. => 2 } } fn u2(u: isize) -> i32 { match u { ..0 => 1, 0 => 2, 1.. => 3 } } fn u3(u: usize) -> i32 { match u { 0 => 1, 1..=9 => 2, 10.. => 3 } }
 fn n1(x: Result<u8, Infallible>) -> u8 { match x { Ok(v) => v } } fn n2(x: &Result<u8, Infallible>) -> u8 { match x { Ok(v) => *v, Err(_) => 1 } } fn n3(x: &Infallible) -> u8 { match *x {} } struct In { r: Result<u8, Infallible> } fn n4(x: In) -> u8 { let Ok(v) = x.r; v }
 trait Uf { unsafe fn u(&self) -> u8; fn s(&self) {} } impl Uf for u8 { unsafe fn u(&self) -> u8 { *self } }
+struct Se(u8); impl std::ops::Deref for Se { type Target = Se; fn deref(&self) -> &Se { self } } fn own(x: Se) -> u8 { x.0 }
 fn deep(b: Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Pu>>>>>>>>>>) -> u8 { b.0 }
 fn main() {}
 //# silent-refused
