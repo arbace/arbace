@@ -1241,23 +1241,33 @@ program without the mark has its text, its keys and its speed as before. With it
 - musl's functions are the program's own on these roads (translated with it), so `sin(1.0)`, `strtod("0.1")` and
   `printf("%.1f", 0.25)` leave gcc's flags.
 
+- a thread's flags are its own, as its MXCSR is on Linux: a new thread starts from its creator's, a signal handler from none, and the
+  interrupted code has its own back at the handler's return.
+- a constant's conversion or comparison in the program's own code is its value, as gcc's front end folds it without a flag, the pragma
+  FENV_ACCESS on or off (`float f = 0.1;`): the link does it in the text of a program that asks (`quiet-consts`, arbace/c/build.ae).
+  A value out of the integer's range stays an operation, as gcc leaves it; so do musl's, whose own build has -frounding-math.
+- a road whose arithmetic keeps no flag refuses the program by name: cgo's Go, and c2r's Rust, whose unit is refused where it names one
+  of the four functions. A program compiled ahead of time (`--aot`) by either route has crt's operations and its musl translated with it, not the
+  prebuilt library; a module of LLVM IR that names one is marked by the same link (`test/core/kernel/llvm-fp-flags.ll`).
+
 `bin/core-kernel fp-flags` judges it: every operation, conversion and comparison over an edge list's pairs and random operands
 (`test/core/fpflags/ops.c`, 92 digests) and 52 lines of musl's functions (`lib.c`), gcc 15.2's answers at -O0 -frounding-math, the same
-at -O2 -frounding-math -ftrapping-math. Named limits: the flags are one word for all of a program's threads; arm64's processor detects
-tininess before rounding, so an image there may raise FE_UNDERFLOW for a result that rounds up to the least normal number; an
+at -O2 -frounding-math -ftrapping-math; `consts.c` and `own.c`, gcc's at -O0. Named limits: a call of a function of the library
+gcc folds with its constant operand (`sqrt(2.0)`, `sin(1.0)`) is made, and raises what the function raises; arm64's processor detects
+tininess before rounding, so an image or an executable there raises FE_UNDERFLOW too for a result that rounds up to the least normal
+number (`test/core/fpflags/ops.arm64`); an
 image's copy of a `float` that is a signaling NaN raises FE_INVALID, as an executable's; a `float` of 2^87 or more converted to an
 unsigned 64-bit integer (undefined in C) raises FE_INVALID as gcc's, without the FE_INEXACT of the float subtraction gcc's code makes;
 a signaling NaN of `long double` tested for truth raises nothing, where x87's `fucomip` raises FE_INVALID; `double` and `float`
 converted to a 128-bit integer raise FE_INEXACT for a fraction dropped alone, where libgcc's `__fixdfti` raises it for exact values
-such as 1.0 too (C allows both). The printed Go and Rust (cgo, c2r), cf2g's
-and `flatc`'s with a prebuilt library, and LLVM's direct road do not read the mark yet: FE_INVALID alone, as before.
+such as 1.0 too (C allows both).
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
 rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
 optimization level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N
 not 8, 16, 32 or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the
-evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`), where
-ci does: they are Go's own operators, which leave crt's flags alone; the values are ci's.
+evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`): they are Go's own
+operators, which leave crt's flags alone, so a program that asks for the flags is refused there; the values are ci's.
 
 *A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
 their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
