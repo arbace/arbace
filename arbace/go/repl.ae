@@ -549,6 +549,7 @@
 (defn build-context
   "The builder's context for the package of state st."
   [st]
+  (swap! b/main-paths (if (= "main" (:name @st)) conj disj) (:path @st))
   {:path (:path @st) :name (:name @st)
    ;; the directory of the package's Go files as its frames name them (the package file's, the
    ;; forms' mirror of the Go tree: GOI-SPEC.md, "Since v1: frames")
@@ -1115,6 +1116,47 @@
           (swap! st assoc :files (:files old))
           (swap! st update :funcs dissoc nm))))))
 
+(defn- godebug-settings
+  "The GODEBUG settings a main package's source asks for, {NAME VALUE}: its files' //go:debug lines over its module's
+  godebug lines (its :config's :godebug). An ex-info with gc's text for a line gc's build refuses."
+  [files config]
+  (let [bad (fn [fi msg] (throw (ex-info (str (when fi (str (:name fi) ": ")) msg) {:go/godebug :error})))
+        parse (fn [fi s]
+                (let [[_ k v] (re-matches #"(?s)([^=]*)=(.*)" (str/trim s))]
+                  (when-not k (bad fi "invalid //go:debug: missing key=value"))
+                  (when (or (re-find #"\s" k) (re-find #"\s" v)) (bad fi (str "invalid //go:debug: " s)))
+                  [k v]))
+        lines (for [fi files d (:directives (:opts fi)) :let [[_ s] (re-matches #"(?s)//go:debug(?:[ \t](.*))?" (str d))]
+                    :when (re-find #"^//go:debug([ \t]|$)" (str d))]
+                [fi (parse fi (or s ""))])]
+    (reduce (fn [seen [fi [k _]]]
+              (when (seen k) (bad fi (str "repeated //go:debug for " k)))
+              (conj seen k))
+            #{} lines)
+    (into (into {} (map #(parse nil %)) (:godebug config)) (map second) lines)))
+
+(defn godebug!
+  "Carries out the GODEBUG defaults of the main package of files and config, before it runs: panicnil (the back end's
+  SetPanicNil), by its settings (godebug-settings), else 1 below go1.21 (default=go1.N's version, else the package's).
+  Any other setting is refused by name: an ex-info whose :go/godebug is :unsupported. The other defaults of an older
+  version stay the toolchain's."
+  [files config]
+  (let [s (godebug-settings files config)
+        refuse (fn [msg] (throw (ex-info msg {:go/godebug :unsupported})))
+        version (if-let [v (get s "default")]
+                  (or (second (re-matches #"go1\.([0-9]+)(\..*)?" v))
+                      (throw (ex-info (str "invalid //go:debug: value for default= must be goVERSION") {:go/godebug :error})))
+                  (second (re-find #"^go1\.([0-9]+)" (str (:lang config)))))
+        on (if-let [v (get s "panicnil")] (= "1" v) (< (Long/parseLong (or version "27")) 21))]
+    (when-let [[k v] (first (sort (dissoc s "default" "panicnil")))]
+      (refuse (str "GODEBUG's " k "=" v " (a //go:debug line, or go.mod's godebug)")))
+    (try (b/op "SetPanicNil" on)
+         ;; an executable whose back end predates SetPanicNil: its (panic nil) is the toolchain's
+         (catch Throwable _
+           (when (and on (or (get s "panicnil") (get s "default")))
+             (refuse "GODEBUG's panicnil=1: the executable's back end has no SetPanicNil"))))
+    nil))
+
 (defn run-main!
   "go/run-main: package ns-sym's main (program mode's exit semantics in the REPL's process: §2.6)."
   [ns-sym]
@@ -1122,6 +1164,7 @@
         cell (get-in @st [:funcs "main" :cell])]
     (when-not cell
       (throw (ex-info (str ns-sym " has no main") {})))
+    (godebug! (:files @st) (:config @st))
     (call0 cell "main")
     nil))
 
@@ -1211,11 +1254,26 @@
 
 ;;; go/run-compiled (G15)
 
+(defn- readable-tags
+  "Form f with each metadata of a :tag alone, a list or a vector, given a :column beside it: the printer writes such a tag as
+  ^(* T), which the reader refuses, a map as it is."
+  [f]
+  (let [x (cond
+            (seq? f) (apply list (map readable-tags f))
+            (vector? f) (mapv readable-tags f)
+            (map? f) (into {} (map (fn [[k v]] [(readable-tags k) (readable-tags v)])) f)
+            :else f)
+        m (when (instance? arbace.lang.IObj f) (meta f))]
+    (if (nil? m)
+      x
+      (let [m (into {} (map (fn [[k v]] [k (readable-tags v)])) m)]
+        (with-meta x (if (and (= 1 (count m)) (coll? (:tag m))) (assoc m :column 0) m))))))
+
 (defn- form-text
   "Form f as readable text with its metadata (the forms root build/go reads)."
   [f]
   (binding [*print-meta* true *print-length* nil *print-level* nil *print-namespace-maps* false]
-    (pr-str f)))
+    (pr-str (readable-tags f))))
 
 (defn- write-package!
   "Writes package state st as a forms root's package file and its files under dir (SPEC.md §4.1)."
@@ -1273,7 +1331,10 @@
       (try
         (doseq [s (interpreted-closure st)]
           (write-package! src s))
-        (let [status (build src (:goarch @host-config "amd64") out {:goroot goroot :work (File. tmp "work")})]
+        (let [status (build src (:goarch @host-config "amd64") out
+                            {:goroot goroot :work (File. tmp "work")
+                             ;; go.mod's go line: the main package's language version
+                             :go (second (re-matches #"go(.*)" (str (get-in @st [:config :lang]))))})]
           (when-not (= 0 status)
             (throw (ex-info (str "go/run-compiled: go build of " ns-sym " failed (status " status ")") {:go/status status})))
           (let [r (apply sh (.getPath out) (map str args))]
