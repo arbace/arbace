@@ -283,7 +283,7 @@
   dependent condition kept typed, {:k :elit}."
   nil)
 
-(declare cx-class-targ)
+(declare cx-class-targ call-candidates)
 ;; (cpp-sema-inst (6), the checker) [expr.const]/4-5: a const integral variable is usable in constant expressions only when its
 ;; initializer is a constant expression; an initializer that reads -- an lvalue-to-rvalue conversion, [expr.const]/5.9 -- a
 ;; variable not usable in constant expressions (neither const nor constexpr, not a reference, or a function parameter; or a
@@ -1607,6 +1607,25 @@
                                                (catch Exception _ (fail :template "a character literal " t)))
                                    v (long v)]
                                (if (and (#{"char" "int"} ct) (>= v 2147483648)) (- v 4294967296) v))
+                  ;; (cpp-checker-right-2-1224, the checker: a call of a constexpr function template's specialization deduced from
+                  ;; the constant arguments, [temp.deduct.call], an array bound `static int s[sq(2)]` of a class template's member:
+                  ;; the member had been dropped, "not a constant: sq", then "no member" at `sizeof(A<int>::s)`; constant-tables.cpp)
+                  (and (sema/checking?) (= k :id) (= "(" (peek)) (not= "<" (nth (get ts (inc @pos)) 1 nil))
+                       (let [es (sema/lookup scope t)] (and (some #(and (= :tmpl (:e %)) (= :fn (:tk %))) es) (every? #(#{:tmpl :fn} (:e %)) es))))
+                  (let [_ (next!)
+                        ats (atom [])
+                        args (if (= ")" (peek)) (do (next!) [])
+                               (loop [as []] (let [i @pos a (expr 0) _ (swap! ats conj (binding [sema/*on-refusal* nil] (const-arg-type scope (subvec ts i @pos) @ty))) [_ x] (next!)]
+                                               (if (= x ",") (recur (conj as a)) (conj as a)))))
+                        _ (when-not (and (every? number? args) (every? some? @ats)) (fail :template "constant call " s))
+                        es (sema/lookup scope t)
+                        avs (mapv (fn [v ty] {:op :int :v v :ty ty :cat :pr}) args @ats)
+                        callee {:op :fnset :name t :fns (vec (distinct (keep #(when (= :fn (:e %)) (:id %)) es)))
+                                :tmpls (vec (distinct (keep #(when (= :tmpl (:e %)) (:id %)) es)))}
+                        fids (distinct (concat (:fns callee) (call-candidates {:scope scope} callee avs)))
+                        _ (when (empty? fids) (fail :template "constant call " s))
+                        id (sema/resolve-overload fids avs nil)]
+                    (sema/ce-call-fn id args))
                   ;; a call of a constexpr function (an array bound `int[sq(3)]`) on constant arguments
                   (and (= k :id) (= "(" (peek)) (not (template-name? scope t))
                        (some #(= :fn (:e %)) (sema/lookup scope t)))
@@ -5128,7 +5147,7 @@
                 failed (atom false)
                 sfail (atom false)
                 sub (when-not (dependent? ded)
-                      (try (binding [sema/*decltype-failed* failed]
+                      (try (binding [sema/*decltype-failed* failed sema/*cx-partial-asked* (sema/checking?)]
                              (partial-args (bind-scope (:scope pt) (:params pt) ded nil) (:tmpl pt) (:forms pt)))
                            (catch arbace.lang.ExceptionInfo e
                              (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "partial sure-miss? substitution:" (ex-message e))))
@@ -6318,12 +6337,20 @@
                                 pre-s (if (and (str/includes? (str pre2) "<") (> (count (str pre2)) (count (str (second pre))))) pre2 (second pre))]
                             [(second m) (str (if (sema/checking?) (str/replace (or pre-s "") #"\s" "") (str/triml (str/replace (or pre-s "") #"\s*::\s*" "::"))) (second m) (subs t i)) nested])))))))))))
 
+(defn- macro-qualifier?
+  "cpp-checker-right-2-1224, the checker: whether a member's qualifier after preprocessing (:_qual) names a word the source's text before
+  its name lacks, a macro written there: partial-members.cpp's `H<NSM Ve<bool, A>>::operator()` of `#define NSM N1::`, whose
+  definition the primary template's instances had been given, `Ve<bool, Ve<int>>` then instantiated for H<Ve<int>>."
+  [n]
+  (let [ws #(set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str %)))]
+    (boolean (seq (remove (ws (sema/text-before-name n)) (ws (:_qual n)))))))
+
 (defn- ool-qualifier
   "ool-qualifier* of the parser's tokens of the qualifier, after macro expansion (:_qual, the code generator's), or of the source's text:
   <vector>'s `hash<_GLIBCXX_STD_C::vector<bool, _Alloc>>::operator()` named no partial specialization by its text, and the primary template's
   instances were given it (cpp-headers-2-1224); `int NS A<T>::f()`, `int BP::g()` of macros named none at all (cpp-headers-3-1224)."
   [n]
-  (or (when (and (not (sema/checking?)) (:_qual n)) (ool-qualifier* n (:_qual n)))
+  (or (when (and (or (not (sema/checking?)) (macro-qualifier? n)) (:_qual n)) (ool-qualifier* n (:_qual n)))
       (ool-qualifier* n (sema/text-before-name n))))
 
 (defn- class-key-scope
