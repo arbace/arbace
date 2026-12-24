@@ -117,7 +117,8 @@
     :enum (size-align (underlying t))
     ;; (cpp-rt-own4: a VLA, the code generator's sema's vla-local, has no size the layout knows: sizeof of one refused)
     :arr (if (:vla t) (fail :type "the size of a variable-length array") (let [[s a] (size-align (:of t))] [(* (long s) (long (or (:n t) 0))) a]))
-    :class (let [l (layout (:id t))] [(:size l) (:align l)])
+    ;; (sizes-1224: a class template's specialization whose alignment no class has, judged where its size is asked, sema's *align-late*)
+    :class (let [_ (when-let [e (:layout-refusal (cls (:id t)))] (throw e)) l (layout (:id t))] [(:size l) (:align l)])
     :fn [1 1]
     :mptr (if (= :fn (:k (:to t))) [16 8] [8 8])
     ;; GNU's complex types (cpp-s3): {T, T}, the element's alignment (the psABI's complex T, §3.1.2)
@@ -849,6 +850,8 @@
     :fail (fail :mangle "a dependent decltype's " (:what x))
     :fp (str "fp" (when (:v x) "V") (when (:c x) "K") (when (pos? (long (:i x))) (dec (long (:i x)))) "_")
     :tpv (template-param (:i x))
+    ;; (a namespace-scope or static member variable: L <mangled-name> E, clang's mangleDeclRefExpr, `_Z` before a global's plain name)
+    :var (let [m (mangle-var (:v x))] (str "L" (if (str/starts-with? m "_Z") m (str "_Z" (source-name m))) "E"))
     :sz (str "sZ" (template-param (:i x)))
     :raw (:s x)
     :name (dt-unresolved x)
@@ -1041,9 +1044,16 @@
                                                 (if (= :fn (:k (:to bare))) (str (when (:vq (:to bare)) "V") (when (:cq (:to bare)) "K") (mangle-type* (dissoc (:to bare) :cq :vq))) (mangle-type* (:to bare)))))
                   ;; (cpp-rt-own4: a non-throwing function type's Do, <exception-spec> of Itanium 5.1.5.3: sema's mptr-fn-node of a
                   ;; noexcept member function since C++17, tzdb.cc's &ZoneInfo::until as ranges' projection, MS1_KDoFSD_vE)
-                  :fn (sub-or [:t sk] #(str (when (:nx bare) "Do") "F" (mangle-type* (:ret bare))
+                  ;; (cpp-noexcept-type-1224: an instantiation-dependent noexcept-specifier, DO <expression> E -- a template's
+                  ;; non-type parameter's, `void (*)() noexcept(B)`, DOT_E as g++ and clang write it; any other dependent operand
+                  ;; refused by name, never Do)
+                  :fn (sub-or [:t sk] #(str (let [x (:nx bare)]
+                                              (cond (and (map? x) (= :tparam-v (:k x)) (:i x) (not (:pack x))) (str "DO" (template-param (:i x)) "E")
+                                                    (map? x) (fail :mangle "an instantiation-dependent noexcept-specifier's expression (DO <expression> E)")
+                                                    x "Do"))
+                                            "F" (mangle-type* (:ret bare))
                                               (if (and (empty? (:ps bare)) (not (:va bare))) "v" (apply str (map mangle-type* (:ps bare))))
-                                              (when (:va bare) "z") "E"))
+                                              (when (:va bare) "z") (case (:refq bare) "&" "R" "&&" "O" nil) "E"))
                   ;; a template's own parameter and a dependent template-id, in a function template's signature (§G3)
                   ;; (cpp-rt-own3: a constraint's parameter of a depth beyond 0, sema's constraint scope, TL<d-1>_<i-1>_ as q-param)
                   :tparam (let [d (long (or (:depth bare) 0)) i (long (:i bare))]
@@ -1446,9 +1456,11 @@
 ;; X86_64ABIInfo::classify, its Lo/Hi eightbytes, merge and postMerge; written from the psABI's text, clang's output
 ;; the oracle: CODEGEN.md's P3)
 
+;; (cpp-abi-2-1224: X87UP and SSEUP too, the second eightbyte of a long double and of a __float128 (§3.2.3's classification of
+;; the types: X87 with X87UP, SSE with SSEUP); X87UP merged with another class MEMORY as X87's is, SSEUP with SSE SSE, rule (f))
 (defn- merge-class [a b]
   (cond (= a b) a (= a :none) b (= b :none) a (or (= a :memory) (= b :memory)) :memory
-        (or (= a :integer) (= b :integer)) :integer (or (= a :x87) (= b :x87)) :memory :else :sse))
+        (or (= a :integer) (= b :integer)) :integer (or (#{:x87 :x87up} a) (#{:x87 :x87up} b)) :memory :else :sse))
 
 (defn- scalar-class [t]
   (let [t (unq t)]
@@ -1459,23 +1471,45 @@
 (defn- mark! [acc ^long e cls ^long end]
   (when (< e 2) (swap! acc #(-> % (update e merge-class cls) (update (+ 2 e) max end)))))
 
+(declare classify-into!)
+
+(defn- classify-sub!
+  "cpp-abi-2-1224 (a7ac's review of b91a39bce2): a member, base or element of type `t` at byte `off` merged into `acc` as clang's
+  X86_64ABIInfo::classify merges a field's classes: a class or an array classified alone first and post-merged there --
+  MEMORY in either eightbyte, or X87UP not after X87, the whole of it MEMORY; SSEUP not after SSE or SSEUP, SSE -- so that
+  `union { union { long double a; int b; } u; long p[2]; }` is MEMORY, where the outer merge had made it {i64, i64}."
+  [acc t ^long off]
+  (if (#{:arr :class} (:k (unq t)))
+    (let [sub (atom [:none :none 0 0])
+          _ (classify-into! sub t off)
+          [lo hi e0 e1] @sub]
+      (if (or (= lo :memory) (= hi :memory) (and (= hi :x87up) (not= lo :x87)))
+        (do (mark! acc 0 :memory 8) (mark! acc 1 :memory 8))
+        (let [hi (if (and (= hi :sseup) (not (#{:sse :sseup} lo))) :sse hi)]
+          (when (not= lo :none) (mark! acc 0 lo e0))
+          (when (not= hi :none) (mark! acc 1 hi e1)))))
+    (classify-into! acc t off)))
+
 (defn- classify-into!
   "Merges the classes of the object of type `t` at byte `off` into the eightbytes (`acc`, an atom of [lo hi lo-end
   hi-end])."
   [acc t ^long off]
   (let [t (unq t)]
     (cond
+      ;; a flexible array member (`int d[];`, no bound; `int d[0]` has one): the class is MEMORY, as clang's
+      ;; hasFlexibleArrayMember and g++'s have it (gcc's C passes such a struct in registers)
+      (and (= :arr (:k t)) (nil? (:n t))) (do (mark! acc 0 :memory 8) (mark! acc 1 :memory 8))
       (= :arr (:k t))
-      (let [et (:of t) es (size-of et)] (dotimes [i (long (or (:n t) 0))] (classify-into! acc et (+ off (* i es)))))
+      (let [et (:of t) es (size-of et)] (dotimes [i (long (or (:n t) 0))] (classify-sub! acc et (+ off (* i es)))))
       (= :class (:k t))
       (let [id (:id t) c (cls id) l (layout id)]
         (when (:vptr l) (mark! acc (quot off 8) :integer (+ (rem off 8) 8)))
         (doseq [[i b] (map-indexed vector (:bases c))]
-          (classify-into! acc {:k :class :id (:cls b)} (+ off (long (nth (:bases l) i)))))
+          (classify-sub! acc {:k :class :id (:cls b)} (+ off (long (nth (:bases l) i)))))
         (doseq [[i f] (map-indexed vector (:fields c))]
           (let [bo (nth (:bitoffs l) i)]
             (cond
-              (nil? bo) (classify-into! acc (:ty f) (+ off (long (nth (:fields l) i))))
+              (nil? bo) (classify-sub! acc (:ty f) (+ off (long (nth (:fields l) i))))
               (pos? (long (:bits f)))
               (let [b0 (+ (* 8 off) (long bo)) b1 (+ b0 (long (:bits f)) -1)]
                 (doseq [e (range (quot b0 64) (inc (quot b1 64)))]
@@ -1493,31 +1527,70 @@
       (and (= 16 (size-of t)) (integral? t))
       (let [e (quot off 8)] (mark! acc e :integer 8) (mark! acc (inc e) :integer 8))
       :else
-      (let [e (quot off 8)] (mark! acc e (scalar-class t) (- (+ off (size-of t)) (* 8 e)))))))
+      ;; (cpp-abi-2-1224: a long double X87 and X87UP, a __float128 SSE and SSEUP, its two eightbytes; before, the first alone,
+      ;; `union { long double a; int b; }` had been INTEGER with an empty second eightbyte, passed in registers)
+      (let [e (quot off 8)]
+        (case (fp-format (bn t))
+          :x87 (do (mark! acc e :x87 8) (mark! acc (inc e) :x87up 8))
+          :quad (do (mark! acc e :sse 8) (mark! acc (inc e) :sseup 8))
+          (mark! acc e (scalar-class t) (- (+ off (size-of t)) (* 8 e))))))))
+
+(defn- eightbytes
+  "The eightbytes' parts of an object of `sz` bytes whose classes are `lo` and `hi` (ends `e0`, `e1`), after §3.2.3's post
+  merger (clang's X86_64ABIInfo::postMerge): :memory, or [[class bytes] ...]. `ret?`: as a return value, where X87 with X87UP
+  is returned in %st0, [:x87 16] (cpp-abi-2-1224)."
+  [sz lo hi e0 e1 ret?]
+  (let [n (if (> (long sz) 8) 2 1)]
+    (cond
+      (or (= lo :memory) (= hi :memory)) :memory
+      ;; (cpp-abi-2-1224: X87UP not preceded by X87, the whole argument in memory, rule (b): `union { long double a; int b; }`)
+      (and (= hi :x87up) (not= lo :x87)) :memory
+      ;; (an X87 class -- `struct { long double v; }` -- in memory as an argument, in %st0 as a result: §3.2.3's returning, clang's
+      ;; classifyReturnType; before, by sret)
+      (and (= lo :x87) (= hi :x87up)) (if ret? [[:x87 16]] :memory)
+      (or (#{:x87 :x87up} lo) (#{:x87 :x87up} hi)) :memory
+      ;; (cpp-abi-2-1224: SSE with SSEUP, one vector register: `struct { __float128 v; }`, an fp128 in %xmm0; before, two
+      ;; eightbytes, a double and a float)
+      (and (= lo :sse) (= hi :sseup)) [[:sseup 16]]
+      :else
+      ;; (SSEUP not preceded by SSE is SSE, rule (d). An eightbyte of padding alone, NO_CLASS, takes no register, as clang's
+      ;; classifyArgumentType's NoClass part, and both cpp-abi-2-1224 and cpp-silent-1224 have this rule. A second one is dropped:
+      ;; `struct { alignas(16) int v; }` is an i32 alone, where it had been beside a float. A first one leaves the second
+      ;; eightbyte passed alone at offset 8, [class bytes 8], clang's getDirect(HighPart, 8): `struct D { Less c; double d; }`
+      ;; passes a double (cpp-silent-1224, a32a3ed's review, h/pd1). Padding alone is ignored.)
+      (let [hi (cond (= n 1) :none (= hi :sseup) :sse :else hi)]
+        (cond
+          (and (= lo :none) (= hi :none)) :ignore
+          (= lo :none) [[hi (max 1 (long e1)) 8]]
+          :else (vec (for [[c b] [[lo e0] [hi e1]] :when (not= c :none)] [c (max 1 (long b))])))))))
 
 (defn classify-class
-  "How a class of trivially copyable type passes by value: :ignore (an empty class), :memory, or the eightbytes'
-  [[:integer|:sse|:x87 bytes] ...]. (cpp-silent-1224, the psABI §3.2.3 as clang's X86_64ABIInfo::classifyReturnType and
-  classifyArgumentType read it: returned (`ret?`), a class of one long double -- X87 then X87UP -- comes back in %st0, [[:x87 10]],
-  where it had been MEMORY (sret) as an argument is; an eightbyte of padding alone (NO_CLASS) is not passed, where it had been an
-  SSE one (`struct {alignas(16) int x;}` returned `{i32, float}`, clang's i32), and a class of padding alone is ignored; the
-  first eightbyte padding: the second passed alone, its part [class bytes 8])"
-  [id & [ret?]]
-  (let [sz (size-of {:k :class :id id})]
+  "How a class of trivially copyable type passes by value (`ret?`: is returned): :ignore (an empty class), :memory, or the
+  eightbytes' [[:integer|:sse|:sseup|:x87 bytes] ...], a part's third element its offset when it is not the eightbyte's
+  (eightbytes). Returned, a class of one long double, X87 then X87UP, comes back in %st0, [[:x87 16]]. It had been MEMORY,
+  by sret, as it is as an argument (cpp-silent-1224 and cpp-abi-2-1224 alike, the psABI §3.2.3 as clang's
+  X86_64ABIInfo::classifyReturnType reads it)."
+  ([id] (classify-class id false))
+  ([id ret?]
+   (let [sz (size-of {:k :class :id id})]
+     (cond
+       (and (empty-class? id) (= 1 sz)) :ignore
+       (> sz 16) :memory
+       :else
+       (let [acc (atom [:none :none 0 0])]
+         (classify-into! acc {:k :class :id id} 0)
+         (let [[lo hi e0 e1] @acc] (eightbytes sz lo hi e0 e1 ret?)))))))
+
+(defn classify-complex
+  "cpp-abi-2-1224: how a GNU complex value of type `t` passes (`ret?`: is returned) by the SysV psABI (§3.2.3): its parts as a
+  class of two members of its element type has them -- _Complex float one SSE eightbyte, _Complex double two -- but
+  _Complex long double, COMPLEX_X87, in memory as an argument and in %st0 and %st1 as a result, [[:x87 16] [:x87 16]]; one
+  of more than 16 bytes (_Complex __float128) in memory. Before, an array of bytes, its parts in integer registers."
+  [t ret?]
+  (let [t (unq t) sz (size-of t)]
     (cond
-      (and (empty-class? id) (= 1 sz)) :ignore
+      (= :x87 (fp-format (bn (unq (:of t))))) (if ret? [[:x87 16] [:x87 16]] :memory)
       (> sz 16) :memory
-      :else
-      (let [acc (atom [:none :none 0 0])]
-        (classify-into! acc {:k :class :id id} 0)
-        (let [[lo hi e0 e1] @acc
-              n (if (> sz 8) 2 1)
-              hi (if (= n 1) :none hi)]
-          (cond
-            (and ret? (= lo :x87) (= hi :none) (= n 2)) [[:x87 10]]
-            (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87)) :memory
-            (and (= lo :none) (= hi :none)) :ignore
-            ;; (a32a3ed's review, h/pd1: the second eightbyte alone, at its offset, clang's ABIArgInfo::getDirect(HighPart, 8) --
-            ;; `struct D { Less c; double d; }` passes and returns a double; refused by name before)
-            (= lo :none) [[hi (max 1 (long e1)) 8]]
-            :else (vec (for [[c b] [[lo e0] [hi e1]] :when (not= c :none)] [c (max 1 (long b))]))))))))
+      :else (let [acc (atom [:none :none 0 0])]
+              (classify-into! acc t 0)
+              (let [[lo hi e0 e1] @acc] (eightbytes sz lo hi e0 e1 ret?))))))

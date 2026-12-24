@@ -5333,7 +5333,14 @@
                              e (ix p)]
                          (expect! p "]")
                          (aset lastx 0 (last-ix p))
-                         (recur (conj out (cond-> {:a true :n (when x (tok-text p (nb x) (ne x))) :x x} sn (assoc :sn sn)))))))
+                         (let [n (when x (tok-text p (nb x) (ne x)))]
+                           ;; (cpp-diff-5-1224: a bound that is an expression kept by the form its text is read as, as a template argument is,
+                           ;; "ntt:", for one the text's reader refuses: `int a[sq(3)]` of a function template sq)
+                           (when (and n *full-headers* (map? x) (not (skim? p)) (main-tok? p (long (nb x))) (not= "IntegerLiteral" (:kind x)))
+                             (when-let [f (try (let [t (ct/parse-type (str "int[" n "]"))] (when (and (seq? t) (= 'array (first t)) (= 3 (count t))) (second t)))
+                                               (catch arbace.lang.ExceptionInfo _ nil))]
+                               (.put ^HashMap (stv p DECLTYPES) (str "ntt:" (pr-str f)) x)))
+                           (recur (conj out (cond-> {:a true :n n :x x} sn (assoc :sn sn))))))))
                  (and (is? p "(") (or (not= mode :named) (nil? name) (special-name? name)
                                       ;; a qualified declarator-id naming a member function (Sema::isDeclaratorFunctionLike)
                                       (and qcls (= :fn (:k (sc/find-in (:scope qcls) (:s (peek (:parts name)))))))
@@ -8370,17 +8377,29 @@
                   ;; `FIC f;` in a class a member function, at namespace scope a function, cv on the function type ignored ([dcl.fct]/9);
                   ;; its node the function's declaration, the qualifiers in its type -- cpp0x/ref-qual7.C's `F f;` of `typedef void F()
                   ;; &;`, other/cv_func.C, cv_func4.C)
-                  fnty (when (and nm (nil? x) (nil? bits) (not (:typedef ds)) (not (:friend ds)) (nil? (:args lp)) (#{:member :top :block} ctx)
+                  ;; (cpp-decltype-function-1224: so does a member's declarator a friend or a virtual specifier makes a function's, its type a
+                  ;; typedef's of a function type or a decltype the parser does not see through ([dcl.fct]/16 with [class.friend]/1 and
+                  ;; [class.virtual]/1, the pure-specifier [class.abstract]/2):
+                  ;; `friend F fr;`, `friend decltype(nf) fr2;`, `virtual F q;` -- and `virtual F p = 0;`, the pure-specifier -- each a
+                  ;; function's declaration, the friend's in a FriendDecl, as clang's tree has them; before, a variable of the class, the
+                  ;; friend and virtual specifiers dropped)
+                  pure0 (and (= ctx :member) (:virtual ds) (= init "c") (= "IntegerLiteral" (:kind x)) (= "0" (str (:value x))))
+                  fnty (when (and nm (or (nil? x) pure0) (nil? bits) (not (:typedef ds)) (nil? (:args lp)) (#{:member :top :block} ctx)
+                                  (or (not (:friend ds)) (= ctx :member))
                                   (empty? (mapcat :ptrs (name-chain d))) (empty? (mapcat :sufs (name-chain d))) (= 1 (count (:parts qn))))
                          (let [tt (if (= :n (:t ty)) (or (:ty (:ent ty)) ty) ty)]
-                           (when (and (map? tt) (= :f (:t tt))) tt)))
+                           (cond (and (map? tt) (= :f (:t tt))) tt
+                                 (and (= ctx :member) (or (:friend ds) (:virtual ds)) (map? tt) (= :dt (:t tt))) tt)))
                   n (cond
                       fnty
-                      (node p (if (= ctx :member) "CXXMethodDecl" "FunctionDecl") (:b ds) e
-                            (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt (dissoc fnty :c :v))} :inner (vec (concat (:attrs ds) (:attrs d) as1))
-                                     :_qtmpl (qtmpl-count p qn)}
-                              (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
-                              (:inline ds) (assoc :inline true)))
+                      (let [f (node p (if (and (= ctx :member) (not (:friend ds))) "CXXMethodDecl" "FunctionDecl") (:b ds) e
+                                    (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt (dissoc fnty :c :v))} :inner (vec (concat (:attrs ds) (:attrs d) as1))
+                                             :_qtmpl (qtmpl-count p qn)}
+                                      (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
+                                      (:inline ds) (assoc :inline true)
+                                      (and (:virtual ds) (not (:friend ds))) (assoc :virtual true)
+                                      pure0 (assoc :pure true)))]
+                        (if (:friend ds) (node p "FriendDecl" (:b ds) e {:loc (loc p ni) :inner [f]}) f))
                       field
                       (node p "FieldDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
@@ -8418,7 +8437,7 @@
                               (and *full-headers* (:q qn) (> (count (:parts qn)) 1) (:i (first (:parts qn))))
                               (assoc :_qual (tok-text p (long (:i (first (:parts qn)))) (dec (long ni))))
                               (seq ga) (assoc :_gattrs ga))))]
-              (when fnty (declare! p (cond-> {:k :fn :name nm :ptys (:ps fnty) :qt (qt fnty)} (= "static" (:storage ds)) (assoc :static true))))
+              (when (and fnty (not (:friend ds))) (declare! p (cond-> {:k :fn :name nm :ptys (:ps fnty) :qt (qt fnty)} (= "static" (:storage ds)) (assoc :static true))))
               (when (and nm (nil? (:args lp)) (not fnty) (not (and (:undeclared-type ds) (= ctx :block)))) (declare! p (cond-> {:k :var :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ty ty :vat ni}
                                                              ;; (cpp-indep3: a variable template's parameters, for parse-template-args' count)
                                                              (and tmpl (pos? (long (:n tmpl))) (seq (:params tmpl))) (assoc :tps (:params tmpl))
@@ -10032,7 +10051,7 @@
                                         (skip-until! p #{";"})
                                         (keep-decltypes! p (inc rb) (ix p))
                                         ;; (cpp-diff-3-1223: and its template arguments that are expressions, "ntt:", `typename A<T{}>`)
-                                        (when (and *full-headers* (main-tok? p rb) (some #(contains? #{"{" "(" "&" "-"} (.-s ^T (tok-at p %))) (range rb (ix p))))
+                                        (when (and *full-headers* (main-tok? p rb) (some #(contains? #{"{" "(" "&" "-" "["} (.-s ^T (tok-at p %))) (range rb (ix p))))
                                           (let [end (ix p)] (seek! p (inc rb)) (tentatively p (fn [p] (parse-type-id p :targ) nil)) (seek! p end)))
                                         (let [e (last-ix p)] (expect! p ";")
                                                                                   (recur (conj out {:kind "TypeRequirement" :type {:qualType (tok-text p (inc rb) e)}}))))

@@ -1,0 +1,60 @@
+;; cr10-compiled-1224 (doc/core/SPEC.md §17.13): one crop's samples read in process and by the server EXE, a stand-in for the
+;; compiled program (bin/lib/attach/standin.bash), the values equal. Arguments: CROP EXE WORK. Each sample is there for a namespace
+;; resolved at the read or a table of the checkout: Haskell's command line, messages and Haddock pass; MLIR's predicates, invariants,
+;; named ops, type messages; the assemblers' tables; Python's names; C's options.
+(require 'arbace.attach)
+(let [[crop exe work] *command-line-args*
+      crop (keyword crop)
+      root (System/getenv "ARBACE_ROOT")
+      in (fn [f text] (let [p (str work "/" f)] (spit p text) p))
+      at (fn [f] (str root "/" f))
+      reads
+      (case crop
+        :c [{:path (at "test/core/kernel/c-sample.c") :full true}
+            {:path (at "test/core/kernel/c-sample.c") :opts ["-O2" "-Wall" "-fsigned-char"]}]
+        :cpp [{:path (at "test/cpp/samples/classes.cpp") :full true} {:path (at "test/cpp/samples/classes.cpp") :args ["-DX=1"]}]
+        :mlir (mapv #(hash-map :text %)
+                    ["func.func @g(%a: i32) {\n  %0 = arith.addf %a, %a : i32\n  vector.print %a : i32\n  return\n}\n"
+                     "func.func @k(%A: memref<?x?xf32>, %x: memref<?xf32>, %y: memref<?xf32>) {\n  linalg.matvec ins(%A, %x : memref<?x?xf32>, memref<?xf32>) outs(%y : memref<?xf32>)\n  return\n}\n"
+                     "func.func @t(%a: tensor<4xf32>) -> tensor<4xf32> {\n  %0 = arith.addf %a, %a : tensor<4xf32>\n  \"x.y\"(%0) : (tensor<5xf32>) -> ()\n  return %0 : tensor<4xf32>\n}\n"
+                     "func.func @q(%a: !quant.uniform<i8:f32, 2.0>) {\n  \"x.y\"(%a) : (i8) -> ()\n  return\n}\n"
+                     "func.func private @s(memref<4xf32, strided<[1, 2]>>)\n"
+                     "%f = transform.structured.match ops{[\"a\"]} in %x : (!transform.any_op) -> !transform.any_op\n"])
+        :scheme [{:text "(define (f x) (+ x 1)) ; c\n" :full true}]
+        :asm [{:text "  .text\n  movq $1, (%rax)\n  ret\n" :full true}
+              {:text "  add x0, x1, #1\n  ret\n" :arch :aarch64 :full true}
+              {:text "  addi a0, a1, 1\n  csrr a0, mstatus\n  ret\n" :arch :riscv64 :full true}]
+        :wasm [{:verb :read-text :text "(module (func (result i32) (i32.const 1)))"}]
+        :llvm [{:text "define i32 @f(i32 %x) {\n  ret i32 %x\n}\n" :full true}]
+        :jvm (let [p (str work "/J.class")]
+               (java.nio.file.Files/write (.toPath (java.io.File. p))
+                                          ^bytes ((requiring-resolve 'arbace.repr.jvm.full/encode)
+                                                  ((requiring-resolve 'arbace.repr.jvm/parse) (slurp (at "test/jvm/fixtures/J.ae"))))
+                                          (make-array java.nio.file.OpenOption 0))
+               [{:path p} {:path p :mode :symbolic}])
+        :python [{:path (in "a.py" "def f(x):\n    return x + 1  # c\n\ns = '\\N{BULLET}'\n") :full true}]
+        :haskell [{:path (in "M.hs" "module M (f) where\n\n-- | Doc of f.\nf :: Int -> Int\nf x = x + 1 -- plus\n") :flags ["-haddock"]}
+                  {:path (in "M.hs" "module M (f) where\n\n-- | Doc of f.\nf :: Int -> Int\nf x = x + 1 -- plus\n") :full true}
+                  {:path (at "test/haskell/errors/ExtLambdaCase.hs")}]
+        :ocaml [{:path (in "a.ml" "(** Doc. *)\nlet f x = x + 1 (* c *)\n") :full true}]
+        :go [{:path (in "a.go" "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(1) }\n") :full true}]
+        :rust [{:path (in "a.rs" "/// Doc.\nfn f(x: i32) -> i32 { x + 1 } // c\n") :full true}]
+        :java [(do (in "A.java" "/** Doc. */\nclass A { int f(int x) { return x + 1; } }\n") {:root work :paths ["A.java"] :full true})]
+        :js [(do (in "a.js" "const f = (x) => x + 1; // c\n") {:root work :path "a.js"})])
+      out (fn [f] (try [(f)] (catch Throwable e [:thrown (.getMessage e)])))
+      show (fn [v] (let [s (pr-str v)] (subs s 0 (min 300 (count s)))))
+      a (out #(do (arbace.attach/attach crop {:exe exe}) nil))
+      rows (if (not= a [nil])
+             [[false (str "the server does not start: " (show a))]]
+             (vec (for [[i r] (map-indexed vector reads)]
+                    (let [l (out #(arbace.attach/read-local crop r)) v (out #(arbace.attach/read crop r))]
+                      (if (= l v)
+                        [true (str "sample " (inc i) (when (= :thrown (first v)) (str " (both threw " (show (second v)) ")")))]
+                        [false (str "sample " (inc i) ": in process " (show l) "; the program's " (show v))])))))]
+  (arbace.attach/detach crop)
+  (if (every? first rows)
+    (println (str "   ok   " (name crop) ": " (count rows) " of " (count rows) " samples the same from the program's own files"
+                  (let [t (filter #(re-find #"both threw" (second %)) rows)] (when (seq t) (str "; " (apply str (interpose "; " (map second t))))))))
+    (doseq [[ok s] rows :when (not ok)] (println (str "   FAIL " (name crop) " " s))))
+  (flush) (shutdown-agents)
+  (System/exit (if (every? first rows) 0 1)))

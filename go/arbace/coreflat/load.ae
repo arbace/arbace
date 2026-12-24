@@ -9,6 +9,7 @@
 (in-ns 'go.arbace.coreflat) (go/file "load.go" :doc "coreflat: a flat-dialect unit loaded into ci's program and evaluated (doc/core/SPEC.md §12): the definitions\ngiven to ci's Loader as data, the code and the static initializers evaluated operation by operation, the values in registers.\n" :imports [
     [sha256 "crypto/sha256"]
     [fmt "fmt"]
+    [slices "slices"]
     [sort "sort"]
     [strconv "strconv"]
     [strings "strings"]
@@ -16,7 +17,7 @@
     [ci "arbace/ci"]
     [crt "arbace/crt"]])
 
-(go/var ^{:tag string :doc "Mutate names a negative control's mutation of the evaluator's definitions (the judge must catch it): add-sub (num.int's\nadd evaluated as sub), if-swap (a branch's arms swapped), label-skip (a label's re-entry not found), and of the\noperations' reading (ops.ae): read-twice (a key given twice taken), read-type (a type known by its first bytes), and of the reference it is held to: read-ref (ToOp loses an operation's last\nattribute); empty: none.\n"} Mutate)
+(go/var ^{:tag string :doc "Mutate names a negative control's mutation of the evaluator's definitions (the judge must catch it): add-sub (num.int's\nadd evaluated as sub), if-swap (a branch's arms swapped), label-skip (a label's re-entry not found), and of the\noperations' reading (ops.ae): read-twice (a key given twice taken), read-type (a type known by its first bytes), and of the reference it is held to: read-ref (ToOp loses an operation's last\nattribute), and of the tables' check: any-name (a name no set holds taken), any-shape (an operation raised by hand taken whatever it\nsays), any-label (a jump to no label taken); empty: none.\n"} Mutate)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit's operations
@@ -80,7 +81,10 @@
           (case [(conv any (conv Kw "type"))]
             (let [(values ops cls) (classes (aget l (+ i 1)))]
               (set! (.-Ops o) + ops)
-              (set! (.-Cls o) + cls)))))
+              (set! (.-Cls o) + cls)))
+          (case [(conv any (conv Kw "id")) (conv any (conv Kw "from")) (conv any (conv Kw "loc"))])
+          (default
+            (fail "%s: the key :%v" (.-Name o) (aget l i)))))
       (return o))))
 
 (go/func classes "classes are the classes of the type x, (fn [OPERANDS] [RESULT]): its operands' in order, its result's.\n" [^any x] :results [^string ops ^string cls]
@@ -140,7 +144,62 @@
     ^{:tag string} Name
     ^{:tag string} Ops
     ^{:tag string} Keys
-    ^{:tag (map string string)} Fixed))
+    ^{:tag (map string string)} Fixed
+    ^{:tag (slice nameRule)} Names))
+
+;; what an operation may say (engine-silent-1224, doc/core/SPEC.md §12.19): the tables shapes, nameSets and the signatures' Names,
+;; arbace.kernel.c's by the generator, which its flat-problems reads for the other engines
+
+(go/type nameRule "nameRule says that the attribute K holds a name of the set In.\n" (struct
+    ^{:tag string} K
+    ^{:tag string} In))
+
+(go/type nameSet "nameSet is the names an attribute may have.\n" (struct
+    ^{:tag (map string bool)} Names
+    ^{:tag (map int64 bool)} Ints
+    ^{:tag int} Lo
+    ^{:tag int} Hi))
+
+(go/type shape "shape is what an operation raised by hand may have.\n" (struct
+    ^{:tag (slice string)} Keys
+    ^{:tag (slice int)} Regions
+    ^{:tag bool} Command
+    ^{:tag (slice nameRule)} Names))
+
+(go/func nameOk "nameOk is whether the value v is of the set.\n" ^bool [^string set ^any v]
+  (let [(values s ok) (aget nameSets set)]
+    (when (not ok)
+      (fail "no set of names %s" set))
+    (type-switch [x v]
+      (case [int64]
+        (return (aget (.-Ints s) x)))
+      (case [string]
+        (when (aget (.-Names s) x)
+          (return true))
+        ;; sN or uN, N with no sign and no leading 0
+        (when (and (> (.-Hi s) 0) (> (len x) 1) (or (== (aget x 0) \s) (== (aget x 0) \u)) (>= (aget x 1) \1) (<= (aget x 1) \9))
+          (let [(values n err) (strconv/Atoi (subslice x 1))]
+            (return (and (== err nil) (>= n (.-Lo s)) (<= n (.-Hi s))))))))
+    (return false)))
+
+(go/func checkNames "checkNames refuses an attribute whose name its set does not hold.\n" [^{:tag (* Op)} o ^{:tag (slice nameRule)} rs]
+  (range [_ r rs]
+    (let [(values v _) (.attr o (.-K r))]
+      (when (and (not (nameOk (.-In r) v)) (!= Mutate "any-name"))
+        (fail "%s: :%s %#v is no %s" (.-Name o) (.-K r) v (.-In r))))))
+
+(go/func checkShape "checkShape refuses an operation raised by hand (one of shapes) that says what its row does not hold, or stands where it cannot.\n" [^{:tag (* Op)} o ^bool top]
+  (let [(values s ok) (aget shapes (.-Name o))]
+    (when (or (not ok) (== Mutate "any-shape"))
+      (return))
+    (when (!= (.-Command s) top)
+      (fail "%s: it stands %s" (.-Name o) (aget (lit (map bool string) [true "at the unit's top"] [false "inside a region"]) top)))
+    (let [ks (strings/Join (keysOf o) ",")]
+      (when (not (slices/Contains (.-Keys s) ks))
+        (fail "%s: the attributes [%s], not [%s]" (.-Name o) ks (strings/Join (.-Keys s) "] or ["))))
+    (when (not (slices/Contains (.-Regions s) (len (.-Regions o))))
+      (fail "%s: %d regions" (.-Name o) (len (.-Regions o))))
+    (checkNames o (.-Names s))))
 
 (go/var ^{:doc "sigIndex is the signatures by NAME|OPERANDS|RESULT|KEYS.\n"} sigIndex (indexSigs))
 
@@ -183,6 +242,7 @@
             (inc! n))))
       (when (!= n 1)
         (fail "%s: no node kind has this operation's name, classes and attributes (%s, %s, %v)" (.-Name o) (.-Ops o) (.-Cls o) (keysOf o)))
+      (checkNames o (.-Names found))
       (return found))))
 
 (go/func keysOf "keysOf is the operation's attributes' keys, sorted, :volatile 1 left out of a volatile access.\n" ^{:tag (slice string)} [^{:tag (* Op)} o]
@@ -250,7 +310,24 @@
     ^{:tag int} nW
     ^{:tag (map (* Op) step) :doc "rec, when set (a command the native image has), records each operation's step (native.go).\n"} rec
     ^{:tag int :doc "jumps counts the jumps (cf.br, cf.indirect-br, core.return) loaded so far; sx says that the operation being loaded holds,\nin a value region of its own, a statement that may jump (ci's Loader has the two, queue 680).\n"} jumps
-    ^{:tag bool} sx))
+    ^{:tag bool} sx
+    ^{:tag (map int64 bool) :doc "labels is the labels loaded so far, gotos the jumps that name one.\n"} labels
+    ^{:tag (slice int64)} gotos
+    ^{:tag int :doc "loops and switches are how many of them stand round the operation being loaded.\n"} loops
+    ^{:tag int} switches))
+
+(go/method jumpTo "jumpTo notes a jump to a code that no loop (2, a break, and 3, a continue) nor switch (2) round it takes: it must be a label's.\n" [^{:tag (* cmd)} c ^int64 code]
+  (when (not (or (and (== code 2) (> (+ (.-loops c) (.-switches c)) 0)) (and (== code 3) (> (.-loops c) 0))))
+    (set! (.-gotos c) (append (.-gotos c) code))))
+
+(go/method labelCode "labelCode refuses a label whose code is a jump's own (below ci/CLabel): no jump would find it.\n" [^{:tag (* cmd)} c ^{:tag (* Op)} o]
+  (when (and (< (attrI o "label") (conv int64 ci/CLabel)) (!= Mutate "any-label"))
+    (fail "%s: the label %d is below 16, the codes of ends, breaks and continues" (.-Name o) (attrI o "label"))))
+
+(go/method jumpsLand "jumpsLand refuses a jump to a label the command has not: it would end the function.\n" [^{:tag (* cmd)} c ^{:tag (* Op)} o]
+  (range [_ g (.-gotos c)]
+    (when (and (not (aget (.-labels c) g)) (!= Mutate "any-label"))
+      (fail "%s: a jump to %d, no label of its code" (.-Name o) g))))
 
 (go/method assign "assign gives each value the regions define a register of its class.\n" [^{:tag (* cmd)} c ^{:tag (slice Region)} rs]
   (range [_ r rs]
@@ -396,6 +473,7 @@
   (let [ops (block r)]
     (when (or (== (len ops) 0) (!= (.-Name (aget ops (- (len ops) 1))) "scf.yield") (!= (len (.-Args (aget ops (- (len ops) 1)))) 1))
       (fail "a value region without scf.yield"))
+    (checkShape (aget ops (- (len ops) 1)) false)
     (return (.inner c (subslice ops 0 (- (len ops) 1))) (aget (.-Args (aget ops (- (len ops) 1))) 0))))
 
 (go/method valueI ^ci/I [^{:tag (* cmd)} c ^Region r]
@@ -430,6 +508,7 @@
 ;; the operations
 
 (go/method op "op is the operation o where it stands.\n" ^step [^{:tag (* cmd)} c ^{:tag (* Op)} o]
+  (checkShape o false)
   (let [rs (.-Regions o)]
     (switch (.-Name o)
       (case ["scf.and" "scf.or" "scf.elvis"]
@@ -474,13 +553,23 @@
             (set! k (.valueI c (aget rs 0))))
           (when (> (len (aget rs 1)) 0)
             (set! st (runAll (.inner c (block (aget rs 1))))))
-          (return (lit step :S (ci/NewLoop k st (.stmts c (aget rs 2)) (!= (attrI o "post") 0))))))
+          ;; the condition and the step stand outside the loop: a jump there is what is round the loop's
+          (inc! (.-loops c))
+          (let [b (.stmts c (aget rs 2))]
+            (dec! (.-loops c))
+            (return (lit step :S (ci/NewLoop k st b (!= (attrI o "post") 0)))))))
       (case ["scf.switch"]
+        (inc! (.-switches c))
         (let [cases (lit (slice ci/Case))]
           (range [_ q (assert Vec (.val o "cases"))]
             (let [v (assert Vec q)]
+              (.jumpTo c (assert int64 (aget v 2)))
               (set! cases (append cases (lit ci/Case :Lo (assert int64 (aget v 0)) :Hi (assert int64 (aget v 1)) :Code (conv ci/Ctl (assert int64 (aget v 2))))))))
-          (return (lit step :S (ci/NewSwitch (.ri c (aget (.-Args o) 0)) (!= (attrI o "unsigned") 0) cases (conv ci/Ctl (attrI o "default")) (.stmts c (aget rs 0)))))))
+          (when (!= (attrI o "default") 0) ; 0: none
+            (.jumpTo c (attrI o "default")))
+          (let [b (.stmts c (aget rs 0))]
+            (dec! (.-switches c))
+            (return (lit step :S (ci/NewSwitch (.ri c (aget (.-Args o) 0)) (!= (attrI o "unsigned") 0) cases (conv ci/Ctl (attrI o "default")) b))))))
       (case ["core.call" "core.call-indirect"]
         (return (.call c o)))
       (case ["core.return"]
@@ -496,6 +585,7 @@
               (return (lit step :S (addr (lit ci/Return :Set (ci/RetF (.rf c v))))))))
           (return (lit step :S (addr (lit ci/Return :Set (ci/RetW (.rw c v))))))))
       (case ["dc.capture"]
+        (.labelCode c o)
         (return (lit step :S (addr (lit ci/SjStmt :Code (conv ci/Ctl (attrI o "label")) :S (.stmts c (aget rs 0)))))))
       (case ["dc.prompt"]
         (return (lit step :S (addr (lit ci/SjBody :S (.stmts c (aget rs 0)))))))
@@ -527,10 +617,15 @@
   (switch kind
     (case ["lab"]
       (let [code (conv ci/Ctl (attrI o "label"))]
+        (when (== (.-labels c) nil)
+          (set! (.-labels c) (lit (map int64 bool))))
+        (.labelCode c o)
+        (aset (.-labels c) (attrI o "label") true)
         (when (== Mutate "label-skip")
           (set! code + (<< 1 20)))
         (return (lit step :S (addr (lit ci/Label :Code code))))))
     (case ["jmp"]
+      (.jumpTo c (attrI o "label"))
       (return (lit step :S (addr (lit ci/Jump :C (conv ci/Ctl (attrI o "label"))))))))
   (return (lit step :S (addr (lit ci/IGoto :E (.ri c (aget (.-Args o) 0)))))))
 
@@ -554,11 +649,15 @@
           (let [^any m nil]
             (when (!= marks nil)
               (set! m (aget marks i)))
+            (when (and (== j (len args)) (!= m (conv any (conv Kw "pack"))))
+              (fail "%s: %d operands, %d arguments" (.-Name o) (len args) n))
             (switch
               (case [(== m (conv any (conv Kw "pack")))]
                 (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \p))))
               (case [(!= m nil)]
-                (let [v (assert Vec m)]
+                (let [(values v ok) (assert Vec m)]
+                  (when (or (not ok) (!= (len v) 2) (!= (aget v 0) (conv any (conv Kw "m"))))
+                    (fail "%s: an argument's mark of no kind %v" (.-Name o) m))
                   (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \m :I (.ri c (aget args j)) :Size (conv uint64 (assert int64 (aget v 1))))))
                   (inc! j)))
               (default
@@ -719,6 +818,7 @@
 (go/func Header "Header is the header of the unit's text: (core/unit {...}).\n" ^List [^string text] (return (.header (newOpReader text))))
 
 (go/method Top "Top loads one top-level operation, a command.\n" [^{:tag (* Loader)} fl ^{:tag (* Op)} o ^int i]
+  (checkShape o true)
   (switch (.-Name o)
     (case ["core.func"]
       (if (has o "native")
@@ -757,6 +857,7 @@
           (set! (.-nf c) (conv int (attrI o "nf"))))
         (.assign c (.-Regions o))
         (let [s (.wrap c (.stmts c (aget (.-Regions o) 0)))]
+          (.jumpsLand c o)
           (set! (.-Inits (.-P fl)) (append (.-Inits (.-P fl)) (lit ci/Init :NI (+ (.-ni c) (.-nI c)) :NF (+ (.-nf c) (.-nF c)) :S s))))))
     (default
       (fail "a top-level operation of no command: %s (form %d)" (.-Name o) i))))
@@ -771,8 +872,12 @@
           (case [(and (== (aget q 0) (conv any (conv Kw "slot"))) (== (len q) 3))]
             (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \f :Slot (conv int (assert int64 (aget q 1))) :F32 (!= (assert int64 (aget q 2)) 0)))))
           (case [(and (== (aget q 0) (conv any (conv Kw "mem"))) (== (len q) 4))]
+            (when (not (nameOk "param" (aget q 2)))
+              (fail "core.code: a parameter's type %#v is no param" (aget q 2)))
             (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \m :Off (conv uint64 (assert int64 (aget q 1))) :T (assert string (aget q 2)) :Size (conv uint64 (assert int64 (aget q 3)))))))
           (case [(and (== (aget q 0) (conv any (conv Kw "mem"))) (== (len q) 3))]
+            (when (not (nameOk "wide" (aget q 2)))
+              (fail "core.code: a parameter's type %#v is no wide" (aget q 2)))
             (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \m :Off (conv uint64 (assert int64 (aget q 1))) :Wide true :WT (wtype (assert string (aget q 2)))))))
           (default
             (fail "core.code: a parameter's binding %v" q)))))
@@ -788,6 +893,7 @@
     (when (!= (nativeOf o) nil)
       (set! (.-rec c) (lit (map (* Op) step))))
     (set! (.-Body code) (.wrap c (.stmts c (aget (.-Regions o) 0))))
+    (.jumpsLand c o)
     (when [nf (nativeOf o)] (!= nf nil)
       (set! (.-Body code) (.attach Native c o nf (.-Body code))))
     (set! (.-NI code) (+ (.-ni c) (.-nI c)))
@@ -829,7 +935,8 @@
   (defer ((fn []
             (when [r (recover)] (!= r nil)
               (let [(values s ok) (assert string r)]
-                (when (and ok (strings/HasPrefix s "coreflat: "))
+                ;; the loader's own refusals, and those of ci's, which takes the commands
+                (when (and ok (or (strings/HasPrefix s "coreflat: ") (strings/HasPrefix s "ci: ")))
                   (set! (values out err) (values nil (fmt/Errorf "%s" s)))
                   (return))
                 (panic r))))))

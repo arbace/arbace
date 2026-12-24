@@ -1221,6 +1221,14 @@
                 (loop [d 1]
                   (let [[_ x] (next!)]
                     (cond (nil? x) (fail :template "constant expression " s)
+                          ;; (cpp-diff-5-1224, the code generator: a bracketed group in a template argument list is passed over whole, its
+                          ;; `>` an operator, [temp.names]/4: `il<(N > 4)...>::s`)
+                          (and (= open "<") (#{"(" "[" "{"} x) (not (sema/checking?)))
+                          (do (loop [k 1] (let [[_ y] (next!)] (cond (nil? y) (fail :template "constant expression " s)
+                                                                     (#{"(" "[" "{"} y) (recur (inc k))
+                                                                     (#{")" "]" "}"} y) (when (> k 1) (recur (dec k)))
+                                                                     :else (recur k))))
+                              (recur d))
                           (= x open) (recur (inc d))
                           (= x close) (if (= 1 d) (str/join " " (map second (subvec ts start (dec @pos)))) (recur (dec d)))
                           :else (recur d))))))]
@@ -1903,17 +1911,21 @@
 ;; attribute (sema's :gnu-noreturn): the GCC 15.2 manual's "Attribute Syntax", an attribute before the declaration's `;`
 ;; applies to the declared entity, one that applies to function types alone given to a pointer to function type applies to
 ;; its target type -- `typedef void (*fptr)() __attribute((noreturn));` is a pointer to a non-returning function -- so the
-;; argument's function must be one: a converted constant expression ([temp.arg.nontype]/1, [expr.const]/12) makes no
+;; argument's function must be one (and g++ 15.2 takes none, noret-check!): a converted constant expression ([temp.arg.nontype]/1, [expr.const]/12) makes no
 ;; conversion but [conv.fctptr]'s, which adds nothing to a function type. Bound by resolve-arg around decl-arg.
 (def ^:dynamic *noret-param* nil)
 
 (defn- noret-check!
-  "cpp-tmpl-c (the checker): the function `fid` named as the argument `text` of a parameter *noret-param* (above) declared
-  without noreturn: GCC's \"could not convert template argument 'foo<0>' to 'fptr' {aka 'void (*)() __attribute__((noreturn))'}\"."
+  "cpp-tmpl-c (the checker): the function `fid` named as the argument `text` of a parameter *noret-param* (above), refused
+  whatever it says (cpp-dead-case-1224, main's review of fd51800e90: g++ 15.2 refuses every function there, a specialization, GNU's
+  noreturn, the standard one and a plain function alike, test/cpp/selftest/noreturn/; it had taken one declared with GNU's
+  noreturn). Its words are those the checker reports at a variable's type too (\"could not convert an expression of type ... in a
+  converted constant expression\"): GCC's \"is not a valid template argument for type\" at S<g>, \"no matches converting function\" at bar<g>."
   [fid want text]
-  (when (and *noret-param* (sema/checking?) (abi/fn? want) fid (not (:noreturn (sema/fnd fid))))
+  (when (and *noret-param* (sema/checking?) (abi/fn? want) fid)
     (let [to (str "'" *noret-param* "' {aka '" (sema/gcc-type-str (abi/ptr want)) " __attribute__((noreturn))'}")]
-      (throw (ex-info (str "codegen: could not convert template argument '" (str/replace text #"\s+" "") "' to " to " (a function declared without noreturn)")
+      (throw (ex-info (str "codegen: could not convert an expression of type function to " to " in a converted constant expression (g++ takes no function there: "
+                           (str/replace text #"\s+" "") ")")
                       {:codegen/refused :conversion :cx/sure-drop true :cx/target to})))))
 
 (defn- decl-arg
@@ -2581,6 +2593,21 @@
             (and (symbol? f) (nil? (namespace f)) (re-matches #"[A-Za-z_]\w*" (name f))) {:kind "DeclRefExpr" :referencedDecl {:name (name f)}}
             :else nil)))
 
+(defn- const-arg
+  "const-form's value of a non-type template argument's form `f`; in the code generator, one its text's reader refuses is evaluated from the
+  expression as the parser kept it (cpp-diff-5-1224: `il<sizeof((N + ...))>`, a call of a function template)."
+  [scope f]
+  (if (sema/checking?) (const-form scope f)
+    (try (const-form scope f)
+         (catch arbace.lang.ExceptionInfo x
+           (let [n (get sema/*decltypes* (str "ntt:" (pr-str f)))]
+             (or (when (and n (not (:cx/sure-drop (ex-data x))))
+                   (or (try (sema/const-int scope n) (catch arbace.lang.ExceptionInfo _ nil))
+                       ;; (an element of a constexpr array, `k[2]`: the constant evaluator's)
+                       (try (let [r (sema/ce-try (sema/rv (sema/analyze {:scope scope :statics (atom [])} n)) true)] (when (= :int (:op r)) (:v r)))
+                            (catch arbace.lang.ExceptionInfo _ nil))))
+                 (throw x)))))))
+
 (defn- var-mangled [id] (let [v (sema/var* id) m (abi/mangle-var v)] (if (str/starts-with? m "_Z") m (str "_Z" (abi/source-name m)))))
 
 (defn- constrained!
@@ -2614,7 +2641,7 @@
   [t x]
   (case (:op x)
     :null {:decl [:null] :null true :ty t}
-    :mptr-data (let [[c i] (:member x) k (abi/cls c) t (or t (:ty x))]
+    :mptr-data (let [[c i] (or (:member x) (fail :template "a pointer to a member of an anonymous union as an argument")) k (abi/cls c) t (or t (:ty x))]
                  (when-not (= (abi/unq (:to t)) (abi/unq (:to (:ty x)))) (fail :template "a pointer to member of another type as an argument"))
                  (with-meta {:decl [:mdata [c i]] :ty t
                              :mangled (abi/mangle-var {:name (:name (nth (:fields k) i)) :path (conj (vec (:path k)) [:cls c])})}
@@ -2942,7 +2969,7 @@
             (cx-class-object-arg scope f pt)
             (cx-member-pointer-arg scope f pt)
             (do (cx-value-arg-text! f pt)
-                (value-arg (if-some [c (cx-class-targ scope f pt)] c (const-form scope f)) (:name p) pt)))))))
+                (value-arg (if-some [c (cx-class-targ scope f pt)] c (const-arg scope f)) (:name p) pt)))))))
 
 (defn- node-arg
   "A TemplateArgument node's argument for the parameter `p` (an explicit specialization's)."
@@ -3235,7 +3262,7 @@
                                                                   (catch arbace.lang.ExceptionInfo _ nil))
                                                              scope))
                                                        p)]
-                                    (mapv #(if (typed-param? pt) (nttp-arg % pt pat) (value-arg (const-form % pat) nil pt)) (elementwise scope epacks)))
+                                    (mapv #(if (typed-param? pt) (nttp-arg % pt pat) (value-arg (const-arg % pat) nil pt)) (elementwise scope epacks)))
                                   (seq packs) (vec (:elems (second (first packs))))
                                   :else
                                   ;; (CP338 (a): the parameter's type in the template's own scope, as resolve-arg's: IT's
@@ -3464,6 +3491,14 @@
   [p tid]
   (and (map? p) (or (and (:pack p) (#{:tparam :tparam-v :ttp} (:k p)) (= tid (:tid p)) (not (::abi/element (meta p)))) (= :pack-exp (:k p)))))
 
+(defn- keep-deduced!
+  "cpp-diff-5-1224 (the code generator): the arguments `m` deduced for one element of a pack expansion, those of the parameters that are none
+  of its `packs` kept in `b`: the A of `k(w<A, T>...)`, deduced from every element alike ([temp.deduct.type]/2, /9); it had been
+  lost, and the template dropped out beside `k(...)`."
+  [b m packs]
+  (when-not (sema/checking?) (swap! b merge (apply dissoc m packs)))
+  m)
+
 (def ^:dynamic *partial-ordering*
   "cpp-last-e (the checker): true while two partial specializations' arguments are deduced from each other, more-specialized-partial?
   ([temp.spec.partial.order]/1 with [temp.deduct.type]/9)."
@@ -3491,7 +3526,7 @@
              (if (= :pack-exp (:k lastp))
                (let [pat (:of lastp)
                      packs (distinct (keep #(when (and (map? %) (:pack %) (= tid (:tid %))) (:i %)) (tree-seq coll? seq pat)))
-                     elems (for [a (subvec as n)] (let [b2 (atom (apply dissoc @b packs))] (when (match-arg b2 tid pat a) @b2)))]
+                     elems (for [a (subvec as n)] (let [b2 (atom (apply dissoc @b packs))] (when (match-arg b2 tid pat a) (keep-deduced! b @b2 packs))))]
                  (and (every? some? elems)
                       (every? true? (for [i packs] (bind-arg! b i {:pack (mapv #(get % i) elems)})))))
                ;; (cpp-sema-misc, the checker: a type parameter pack's elements types, a non-type one's no template, match-arg's)
@@ -3726,8 +3761,20 @@
               :fn (and (abi/fn? A) (= (boolean (:va P)) (boolean (:va A)))
                        ;; (CX12, the checker: a member function's qualifiers match exactly, FunctionProto's getMethodQuals)
                        (or (not (sema/checking?)) (and (= (boolean (:cq P)) (boolean (:cq A))) (= (boolean (:vq P)) (boolean (:vq A)))) (sure!))
+                       ;; (cpp-diff-5-1224, the code generator's too, and its ref-qualifier, [dcl.fct]/8: the type of a non-type parameter,
+                       ;; `R (C::*M)()` beside `R (C::*M)() const`, is compared nowhere after)
+                       (or (sema/checking?) (and (= (boolean (:cq P)) (boolean (:cq A))) (= (boolean (:vq P)) (boolean (:vq A))) (= (:refq P) (:refq A))))
                        ;; (cpp-sema-ovl, the checker: a noexcept P takes no A without noexcept, no conversion adding it, [conv.fctptr])
                        (or (not (sema/checking?)) (not (:nx P)) (:nx A) (sure!))
+                       ;; (cpp-noexcept-type-1224, the code generator: noexcept(B) a deduced context, [temp.deduct.type]/8 (P0012R1):
+                       ;; `R (C::*)(A...) noexcept(NX)` binds NX to whether A is noexcept, <functional>'s guide helpers; a noexcept P
+                       ;; takes no A without it, [conv.fctptr] adding none)
+                       (or (sema/checking?) (< (long sema/*cxx-year*) 17)
+                           (let [x (:nx P)]
+                             (cond (and (map? x) (= :tparam-v (:k x)) (= tid (:tid x)) (not (:pack x)))
+                                   (bind-arg! b (:i x) {:val (if (:nx A) 1 0) :ty abi/bool*})
+                                   (true? x) (boolean (:nx A))
+                                   :else true)))
                        (deduce-by-type-match b tid (:ret P) (:ret A) #{} down)
                        (if (= :pack-exp (:k (peek (vec (:ps P)))))
                          (match-args b tid (:ps P) (:ps A)) ; R(Args...): the trailing pack takes the rest
@@ -3811,8 +3858,12 @@
   (when text
     (let [f (ct/parse-name (str/trim text))
           f (if (and (seq? f) (= 'cpp/scope (first f))) (last f) f)
-          forms (when (and (seq? f) (= '<> (first f))) (nnext f))]
-      (resolve-args scope t forms false))))
+          forms (when (and (seq? f) (= '<> (first f))) (nnext f))
+          ;; (cpp-diff-5-1224, the code generator: a parameter pack before other parameters, `template <class... Ts, class T> f(T &&)` of
+          ;; `f<Us...>(x)`, takes every argument from its own on, [temp.arg.explicit]/4 and /9, the others deduced: <variant>'s
+          ;; `__variant_cast<_Types...>(*this)`, "no viable function" before)
+          k (when-not (sema/checking?) (first (keep-indexed (fn [i p] (when (:pack p) i)) (:params t))))]
+      (resolve-args scope (if (and k (= :fn (:tk t))) (update t :params #(vec (take (inc (long k)) %))) t) forms false))))
 
 ;; (cpp-tmpl-a, the checker) Whether the template arguments written after a function template's name, `forward<S>`, name
 ;; one for each of its parameters, none a pack, so that they determine one specialization ([temp.arg.explicit]/2-/4; the
@@ -4190,7 +4241,7 @@
                                   (when-let [[P A tdf] (when-not many? (adjust-for-deduction (:of pk) e tid))]
                                     ;; (queue 492: no sure kind mismatch for a pack's pattern, whose parameter types the slice
                                     ;; may leave unadjusted: `T... ptr[1]`, cpp26/pack-indexing11.C)
-                                    (when (binding [*sure* nil] (deduce-by-type-match b2 tid P A tdf :none)) @b2))))]
+                                    (when (binding [*sure* nil] (deduce-by-type-match b2 tid P A tdf :none)) (keep-deduced! b @b2 packs)))))]
                     (when (every? some? elems)
                       (if explicit-k
                         (when (seq elems) (doseq [i packs] (swap! b update-in [i :pack] (fn [ys] (into (vec ys) (map #(get % i) elems))))))
@@ -10773,7 +10824,7 @@
                                                  ;; std::size_t, [dcl.array]/1, [expr.const]/12: a variable of class type converted by
                                                  ;; its conversion function, cx-class-targ's, init/new43.C's `new char [2][s3]`)
                                                  (when (sema/checking?) (cx-class-targ scope f abi/ulong*))
-                                                 (const-form scope f))] (if (map? v) v (long v))))
+                                                 (const-arg scope f))] (if (map? v) v (long v))))
          ;; (cpp-last-f: a placement deallocation function template's specialization for the allocation function's parameter
          ;; types `ptys`, deduced as [temp.deduct.decl]/1 asks (the types as the arguments' types, deduce-call), or nil: sema's
          ;; find-allocation, [expr.new]/30.1)

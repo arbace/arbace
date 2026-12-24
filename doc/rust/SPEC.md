@@ -630,6 +630,9 @@ rust-lisp D4 with the respellings of §3.5:
 
 With two or more operands a head is binary; `-`, `*`, `!`, `&`, `&mut` with one operand are prefix
 operators. Measured (E2, outside token trees): `^` 17, `^=` 17, `/=` 13 occurrences in std.
+A chain is one form only where its inner operators stand where the printer puts them: an inner operator whose head carries
+its line (§9.1: a line comment before it moves it to a line of its own) keeps its own form, so `(* (* a b) c)` and
+`(* a b c)` read the same tree from texts that differ only in their comments (read-print-diff-1224, L3).
 
 **Implicit parentheses** (rust-lisp I5, its §10): Rust's parser keeps every pair of parentheses as
 a node (`ExprKind::Paren`, `PatKind::Paren`, `TyKind::Paren`). Lisp nesting shows the structure, so
@@ -798,6 +801,10 @@ compares their spans' lines as it compares every span's (§11.2). Hand-written o
 hold any text that lexes to the tokens they mean. `(:tt ...)` occurs where rust-lisp writes `#tt`:
 macro arguments, attribute arguments (§8.1), macro definitions (§7.3), `builtin #` arguments
 (§5.8).
+Since the text is the source's, comments and white space included, a `(:tt ...)` of two texts that differ only in their
+comments or white space differs too, and a call whose arguments hold a comment is `(:tt ...)` where the same call without
+it has forms (§7.1: its tokens are not the printer's); the property of mode `:lines` is the tokens', not the forms'
+(read-print-diff-1224, L2).
 
 ### 7.3 `macro_rules!` and declarative macros 2.0
 

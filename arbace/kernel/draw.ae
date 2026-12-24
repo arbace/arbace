@@ -1,0 +1,89 @@
+(ns arbace.kernel.draw
+  "The draws of the core's random program generators (arbace.kernel.llvmdiff, mlirdiff, bounddiff): splitmix64, whose state moves on
+  by one constant, its step, at every draw, and the check that a generator's seeds are apart (faults, held by each generator's verb
+  `draws`; doc/core/SPEC.md §56.1).
+
+  The first state is the generator's name, the family's and the seed mixed (state). It must not be the seed times the step, nor that
+  under an xor (llvm-diff's until gen-seeds-1224): seed S+1 then draws seed S's numbers one place on, and a round of hundreds of
+  seeds is largely one stream.
+
+  Each of the three has two drawings of a seed. The first is what it drew until gen-seeds-1224 (2026-12-24): the kept programs and
+  their records are of it, and the option --first-drawing asks for it. The second, this file's state, is every other run's.")
+
+(set! *warn-on-reflection* true)
+
+(def ^:private STEP -7046029254386353131)
+(defn- mix ^long [^long z]
+  (let [z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 30)) -4658895280553007687)
+        z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)]
+    (bit-xor z (unsigned-bit-shift-right z 31))))
+(defn next! "The next 64 bits of the state RNG, an atom of a long." ^long [rng]
+  (let [s (unchecked-add (long @rng) (long STEP))] (reset! rng s) (mix s)))
+(defn rint "0 <= r < N, drawn from RNG." ^long [rng ^long n] (Long/remainderUnsigned (next! rng) n))
+(defn- text-hash ^long [^String t] (reduce (fn [^long h c] (unchecked-add (unchecked-multiply h 31) (long (int c)))) 7 t))
+(defn state "The first state of SEED of GENERATOR's FAMILY." ^long [generator family ^long seed]
+  (mix (unchecked-add (mix (text-hash (str generator "/" family))) (mix (unchecked-add seed (long STEP))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the option --first-drawing
+
+(def first? "Whether this process draws the first drawing (options)." (atom false))
+(defn options "ARGS without --first-drawing, which it sets." [args]
+  (reset! first? (boolean (some #{"--first-drawing"} args)))
+  (remove #{"--first-drawing"} args))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the check: DRAWER is a function of a family and a seed, its value a function of N, the next number below N of that seed's stream
+
+(def ^:private SEEDS 60)
+(def ^:private DRAWS 120)
+(def ^:private WINDOW 6)
+(defn- draws [drawer family seed n k] (let [d (drawer family seed)] (vec (repeatedly k #(long (d n))))))
+(defn- windows "The runs of WINDOW numbers below 1000 of V, each one long." [v]
+  (map (fn [w] (reduce (fn [^long a x] (+ (* a 1000) (long x))) 0 w)) (partition WINDOW 1 v)))
+(defn- period "The least P up to half of V's length with every V[I] = V[I+P], or nil." [v]
+  (first (filter (fn [p] (= (subvec v p) (subvec v 0 (- (count v) (long p))))) (range 1 (inc (quot (count v) 2))))))
+
+(defn faults
+  "What is wrong with DRAWER's streams, each [KIND LINE]; none when the seeds 1 to SEEDS of FAMILIES are apart: no six draws of a
+  seed's first DRAWS are another seed's or family's at any place (:shared, a stream moved on or used twice); at no place K
+  is a fourth of the seeds' K-th draws the neighbour's plus one number (:near, seeds in a line; by chance two or three of them
+  are); no draw of two, four or eight repeats itself with a period up to DRAWS (:period, a power of two's low bits)."
+  [drawer families]
+  (let [vs (vec (for [f families s (range 1 (inc (long SEEDS)))] [f s (draws drawer f s 1000 DRAWS)]))
+        seen (java.util.HashMap.)
+        shared (vec (keep (fn [[f s v]]
+                            (let [o (first (keep (fn [w] (let [o (.get seen w)] (when (and o (not= o [f s])) o))) (windows v)))]
+                              (doseq [w (windows v)] (.put seen w [f s]))
+                              (when o [f s o])))
+                          vs))
+        near (vec (for [f families
+                        :let [by (mapv #(nth % 2) (filter #(= f (first %)) vs))
+                              ;; a place, the difference of neighbours there met most, how often
+                              [n k d] (reduce (fn [a b] (if (> (long (first b)) (long (first a))) b a))
+                                              (for [k (range DRAWS)
+                                                    :let [[d n] (apply max-key val (frequencies (map (fn [a b] (mod (- (long (nth b k)) (long (nth a k))) 1000)) by (rest by))))]]
+                                                [n k d]))]
+                        :when (> (* 4 (long n)) (dec (count by)))]
+                    [f k d n (dec (count by))]))
+        short (vec (for [f families n [2 4 8] :let [p (period (draws drawer f 1 n 240))] :when p] [f n p]))]
+    (concat
+     (when-let [[f s [g o]] (first shared)]
+       [[:shared (str (count shared) " of " (count vs) " seeds share a run of draws with an earlier one: the first, " f " " s " with " g " " o)]])
+     (for [[f k d n m] near] [:near (str f ": draw " k " of a seed is its neighbour's plus " d " (of 1000) for " n " of " m " neighbours")])
+     (for [[f n p] short] [:period (str f ": the draws of " n " repeat after " p)]))))
+
+(defn check
+  "GENERATOR's streams said and judged: DRAWER's without a fault, and the control, FIRST-DRAWER's (its first drawing), with faults
+  of KINDS and no other. Whether both are so."
+  [generator families drawer first-drawer kinds]
+  (let [now (faults drawer families) old (faults first-drawer families)]
+    (if (empty? now)
+      (println (str "   ok   draws " generator ": " SEEDS " seeds of " (count families) " families apart, " DRAWS " draws each"))
+      (doseq [[_ x] now] (println (str "   FAIL draws " generator ": " x))))
+    ;; a kind's first line stands for the kind
+    (doseq [k kinds :let [xs (map second (filter (fn [x] (= k (first x))) old))]]
+      (println (if (seq xs) (str "   ok   control draws " generator ", the first drawing: " (name k) ": " (first xs) (when (next xs) (str " (and " (dec (count xs)) " more)")))
+                   (str "   FAIL control draws " generator ", the first drawing: " (name k) ": not found"))))
+    (doseq [[k x] old :when (not (some #{k} kinds))] (println (str "   FAIL control draws " generator ", the first drawing: " (name k) ": " x)))
+    (and (empty? now) (= (set (map first old)) (set kinds)))))
