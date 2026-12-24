@@ -88,6 +88,10 @@
   "cpp-diff-3-1223, the code generator: the function template whose signature is substituted, {:name}, for the friends that name it; {} the
   arguments of a partial specialization or a trait, no function; nil not known."
   nil)
+(def ^:dynamic *cx-sig-fn*
+  "cpp-checker-share-1224 (the checker): the function template whose signature is substituted, {:name :tid}, *asker-fn*'s of the code
+  generator, for cx-context's friend."
+  nil)
 (def ^:dynamic *cx-uneval-operand*
   "cpp-sema-rest3 (the checker): true inside a decltype's, sizeof's or noexcept's operand, an unevaluated operand
   ([expr.context]/1) as the program writes it (not the analysis' own probes that bind *unevaluated*)."
@@ -1796,7 +1800,9 @@
              ;; (P0012R1): `noexcept`, `noexcept(true)` and `throw()` ([except.spec]/2 of C++17), :nx as the code generator's
              ;; member function pointers have it; cpp1z/noexcept-type3.C's two f overloads)
              (and (checking?) (>= (long *cxx-year*) 17)
-                  (let [m (meta f)] (or (true? (:noexcept m)) (and (nil? (:noexcept m)) (= "" (some-> (:cpp/throw m) str str/trim))))))
+                  (let [m (meta f)] (or (true? (:noexcept m)) (and (nil? (:noexcept m)) (= "" (some-> (:cpp/throw m) str str/trim)))
+                                       ;; (cpp-checker-share-1224: `noexcept(B)` in a specialization for B = true)
+                                       (and (sequential? (:noexcept m)) *instantiating* (true? (try (fn-type-nx scope m) (catch arbace.lang.ExceptionInfo _ nil)))))))
              (assoc :nx true)
              ;; (cpp-noexcept-type-1224, the code generator: and its own since C++17 -- `void (*)() noexcept` and `void (*)()` two
              ;; types, their overloads, specializations and symbols two (`Do`, abi's <exception-spec>) -- `noexcept(e)` of a constant
@@ -3580,7 +3586,7 @@
   [rs n & [always?]]
   (let [qt (get-in n [:type :qualType])]
     (if (and qt (or always? (str/includes? qt "decltype") (str/includes? qt "noexcept(")))
-      (let [ps (new-scope :block rs :fn-type true)
+      (let [ps (new-scope :block rs :fn-type true :sig-name (:name n))
             pns (vec (param-nodes n))
             packed (mapv #(boolean (re-find #"\.\.\.\s*$" (or (get-in % [:type :qualType]) ""))) pns)
             ;; (cpp-rt-own2: a function parameter pack, `_Args&&... __args`, its parameters from the function type's (the pack
@@ -6541,7 +6547,7 @@
                                                 (.get ^java.util.HashMap (:names scope) (last parts)))))]
                     (enter! scope (if (and cpk (= :fn (:e e))) (:name (fnd (:id e))) (last parts)) (cond-> (assoc e :pos (long (or (:_b n) 0)))
                                                              ;; (cpp-diff-3-1223: the code generator's too, for an access asked, with a static data member's)
-                                                             (and (:cls scope) ((if (checking?) #{:enumerator :type :field} #{:enumerator :field :var :indirect}) (:e e)))
+                                                             (and (:cls scope) ((if (checking?) #{:enumerator :type :field :indirect} #{:enumerator :field :var :indirect}) (:e e)))
                                                              (assoc :ucls (:cls scope) :uaccess (or *member-access* :public))
                                                              ;; (CP324 (a): a member function's synonym has the using-declaration's
                                                              ;; access as a member of its class, [namespace.udecl]/19)
@@ -12883,6 +12889,15 @@
       {:records #{} :fn f})))
 
 (defn cx-context
+(defn- cx-sig-context
+  "cpp-checker-share-1224 (the checker): the context of a name in a namespace's function declaration's type, `friend auto get(const Box<U>
+  &o) -> decltype(o.v)`: that function's ([class.access.general]/8, its access judged with the function's), by its name, with the
+  template substituted when it is that one; nil for another scope."
+  [scope]
+  (let [ty (loop [s scope] (cond (nil? s) nil (:fn-type s) s (#{:ns :class} (:kind s)) nil :else (recur (:parent s))))]
+    (when (and ty (:sig-name ty) (loop [s (:parent ty)] (cond (nil? s) true (= :ns (:kind s)) true (= :class (:kind s)) false :else (recur (:parent s)))))
+      {:records #{} :fn (if (= (:sig-name ty) (:name *cx-sig-fn*)) *cx-sig-fn* {:name (:sig-name ty)})})))
+
   "EffectiveContext of the analysis context `ctx`: {:records :fn}, the classes the use is a member of (the function's
   class, or the class a member's initializer is analyzed in, with their enclosing classes) and the function; nil when
   the slice does not judge it."
@@ -12895,7 +12910,8 @@
       (:lambda ctx) (when-let [e (:encl (:lambda ctx))] (cx-context e))
       (and f (:tinst f)) (cx-tinst-context f)
       f (if-let [cid (:cls f)] (when-let [rs (cx-enclosing-classes cid)] {:records rs :fn f}) {:records #{} :fn f})
-      :else (if-let [cid (or (:cx-member-of ctx) (:cls (:scope ctx)))] (when-let [rs (cx-enclosing-classes cid)] {:records rs}) {:records #{}}))))
+      :else (if-let [cid (or (:cx-member-of ctx) (:cls (:scope ctx)))] (when-let [rs (cx-enclosing-classes cid)] {:records rs})
+                     (or (when (checking?) (cx-sig-context (:scope ctx))) {:records #{}})))))
 
 (defn- cx-ns-by-path
   "Queue 502: the namespace scope of the path `p` ([:ns NAME] and [:anon] steps from the global scope), or nil."
@@ -16405,7 +16421,7 @@
   [ctx e nm nc obj]
   (when (judging?)
     (let [[[c0 i0] & more] (:chain e)]
-     (if (:ucls e) ; (the code generator: named by a using-declaration, its access, [namespace.udecl]/19)
+     (if (:ucls e) ; (named by a using-declaration, its access, [namespace.udecl]/19; cpp-checker-share-1224: the checker too)
       (check-access! ctx (:ucls e) nm (:uaccess e) nc obj)
       (when (and c0 (every? (fn [[c _]] (or (:union (abi/cls c)) (not (checking?)))) more) (seq more))
         (check-access! ctx c0 nm (:access (nth (:fields (abi/cls c0)) i0 nil)) nc obj))))))

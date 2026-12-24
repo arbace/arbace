@@ -1,0 +1,1 @@
+class Q { int v = 4; template <class U> friend auto g(const U &o) -> decltype(o.v); }; template <class U> auto g(const U &o, int) -> decltype(o.v) { return 1; } int main() { return g(Q(), 1); } // error: private member
