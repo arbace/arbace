@@ -2854,8 +2854,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   start. A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
   (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
-  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
-  grows a file's mapping (mremap-file-run; it gave a private copy, zeros past its end),
+  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
   `prlimit64`. The limits: a child process does not get the program's resource limits; `tcgetattr` is `ENOTTY`.
 - **Answers that were a default** (crt-silent-1224; silent-answers-run, setlkw-wait-run, kill-group-run, clone-flags-run): `unlinkat` with a flag but
@@ -2888,9 +2887,22 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   64 KiB between, so a reader of a pipe saw nothing before the program's end, and two programs that ask and answer waited for good. What musl's stdio holds back it holds
   back as under gcc. The standard output and error are copies of the runner's descriptors, since Go ends a process whose write of 1 or 2 is an `EPIPE`, whatever its `SIGPIPE`;
   the runner's own 0 and 1 are `/dev/null` from the start on, so a program's close of its is seen at the other end. The limits: the signals ignored or blocked at the start (`trap '' PIPE`) are not the program's, each has its default action and none is
-  blocked (Go has put its own handlers in and unblocked what it needs before crt runs, and a harness started by `nohup` would change a row's answers), nor does its child start with those it ignores
-  or blocks; a program that closes 2 does not end that pipe (the runner's fault line goes there); a 0, 1 or 2 closed at the start is `/dev/null`;
+  blocked (Go has put its own handlers in and unblocked what it needs before crt runs, and a harness started by `nohup` would change a row's answers), nor does another
+  program that it execs start with those it ignores or blocks (itself run again does: the runner's `--start-signals`, wait-masks-run); a program that closes 2 does not end that pipe (the runner's fault line goes there); a 0, 1 or 2 closed at the start is `/dev/null`;
   an inherited `O_PATH` descriptor stays a child's though the program closed it; the REPL's C program has the standard three alone, as streams without places.
+- **What random programs found** (crt-diff-1224, doc/core/SPEC.md §50.1; each answered differently from gcc's program on Linux 7.3.9). `RLIMIT_NOFILE` starts as the
+  host process's (it was unlimited, and `dup2(fd, 1 << 30)` succeeded; first-limits-run); its soft limit is the hard one, since Go's runtime raised it: a named limit. A
+  `read` or `write` of 0 bytes at an address no program has is `EFAULT`. `preadv`, `pwritev`, `preadv2` and `pwritev2` are the host's, flags too (placed-io-run): musl's `pwrite` is
+  `pwritev2` with `RWF_NOAPPEND`, and without that call one to an `O_APPEND` file or a closed descriptor was `EOPNOTSUPP`; a pipe's with a flag still is, by name.
+  A page of a file's mapping past the file's end is a `SIGBUS`, `BUS_ADRERR` with the byte's address, by the way a `SIGSEGV` takes, so on ci, the evaluator, the native emitter and in `--aot` alike
+  (map-past-end-run; it was Go's own fault and the run's end), after the protection's `SEGV_ACCERR`, `EFAULT` in a system call; the mapping sees the program's own `ftruncate`,
+  `truncate` and `O_TRUNC` at once and the file's growth, by whomever, at the next access. A file that another process makes shorter under a mapping still ends the run by Go's
+  fault, and an emulated machine's code gets a `SIGSEGV` there: named limits. A growing `mremap` of a file's mapping is the host's, the file's next pages, a private page's own bytes kept (mremap-file-run);
+  a shared anonymous one's pages past the object that it was made with are a `SIGBUS` (they were zeros), also after an `mremap` that made it shorter, where Linux has the old bytes: a named
+  limit, as is a hint of `madvise`'s for a part of a mapping, which makes two of it for Linux and so `EFAULT` of an `mremap` over both. `msync` is the host's. `waitid` is over `wait4`'s wait (waitid-kinds-run); `EOPNOTSUPP`, by name: a wait without `WEXITED` when there is a child, and `WNOWAIT` for a stop without `WNOHANG`.
+  `renameat2` has `RENAME_NOREPLACE` and `RENAME_EXCHANGE` (rename-flags-run), `RENAME_WHITEOUT` `EOPNOTSUPP`, by name. `O_TMPFILE` is the host's; a link made from such a file is `EOPNOTSUPP`, by name.
+  `sigsuspend`, `ppoll` and `pselect6` give the caller's mask back at the first handler's return, as Linux's saved mask is the frame's, so of three signals queued one is handled; they tell a ready descriptor
+  before a signal, and an interrupted `select` leaves its sets (wait-masks-run). `linkat`, `renameat2`, `flock` and `ftruncate` give the first of two errors that Linux gives.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.

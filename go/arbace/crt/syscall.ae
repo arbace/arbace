@@ -63,6 +63,7 @@
   [^{:val 16384} oDirect 040000]
   [^{:val 262144} oNoatime 01000000]
   [^{:val 2097152} oPath 010000000]
+  [^{:val 4194304} oTmpfile 020000000]
   ;; queue 314: the *at calls' AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH, utimensat's UTIME_NOW and UTIME_OMIT
   [^{:val 256} atSymlinkNofollow 0x100]
   [^{:val 4096} atEmptyPath 0x1000]
@@ -146,6 +147,7 @@ thread stopped): its bytes, the count done and the error, done closed at its end
     ^{:tag string :doc "SelfExe is the host's path of the executable that runs the program (its /proc/self/exe), Self the command\nthat runs the program again (spawn.go), Argv0 the program's argv[0], StdFiles the host files of the standard streams.\n"} SelfExe
     ^{:tag (slice string)} Self
     ^{:tag string} Argv0
+    ^{:tag int :doc "SelfOpt is where in Self an option of the runner's goes (startArgs), 0: nowhere.\n"} SelfOpt
     ^{:tag (array 3 (* os/File))} StdFiles
     ^{:tag string :doc "Machine is uname's machine field (queue 311, review 306 F5: the emulated machine's, a64i's \"aarch64\"); empty, \"x86_64\".\n"} Machine
     ^{:tag bool :doc "SyncIO makes every host read and write synchronous again, holding the baton (an injected fault: rv64i's control of\nRV7's fix, review 612 F1).\n"} SyncIO
@@ -184,6 +186,9 @@ ci, of a program with the command (framed), which arbace.kernel.asm.run alone wr
 program's rt_sigreturn (its rt_sigprocmask) sets it back.
 "} Framed
     ^uint64 FrameMask
+    ^{:tag uint64 :doc "waitOld is the mask that the next handler's return brings back when waitOn: sigsuspend's, ppoll's and pselect6's caller's
+(Linux's saved_sigmask), taken by the first handler set up (deliver).\n"} waitOld
+    ^{:tag bool} waitOn
     ^{:tag int32 :doc "SigCode is the si_code of the signal whose handler Handler is about to run (deliver), for its siginfo.\n"} SigCode
     ^{:tag (array 4 uint64) :doc "SigInfo is that signal's siginfo from byte 16 on (sender): si_pid and si_uid, and SIGCHLD's si_status, si_utime, si_stime.\n"} SigInfo
     ^{:tag sync/Mutex :doc "endMu guards ended, the children whose end no look has seen (childEnded, childSignals), nended their count;
@@ -231,6 +236,8 @@ chldInfo is the pending SIGCHLD's SigInfo.
       (range [i (.-rlims s)]
         (aset (.-rlims s) i (lit (array 2 uint64) (bit-not (conv uint64 0)) (bit-not (conv uint64 0)))))
       (aset (aget (.-rlims s) rlimitStack) 0 StackSize)
+      ;; what the host's process has: no Linux process is without one (crt-diff-1224: dup2(fd, 1 << 30) was 1 << 30)
+      (set! (values (aget (aget (.-rlims s) rlimitNofile) 0) (aget (aget (.-rlims s) rlimitNofile) 1)) (hostNofile))
       ^{:line 123} s)))
 
 
@@ -347,9 +354,10 @@ its host descriptor's number to another file.
 
 ;; no user address space is larger than 2^48 bytes (arm64's and riscv64's sv48's), and crt places nothing above x86-64's 2^47
 (go/func userRange "userRange is whether a count n of bytes at a can be the program's: not one that wraps, nor larger than any address space
-(access_ok, looked at before the count is cut to MAX_RW_COUNT: crt-silent-1224: write(fd, b, -1) wrote all that was mapped after b).
+(access_ok, looked at before the count is cut to MAX_RW_COUNT: crt-silent-1224: write(fd, b, -1) wrote all that was mapped after b), nor one
+that ends past the program's address space, 0 bytes too (crt-diff-1224: write(fd, (void *)-4096, 0) was 0).
 " ^bool [^uint64 a ^uint64 n]
-  (and (<= n (<< 1 47)) (>= (+ a n) a)))
+  (and (<= n userTop) (>= (+ a n) a) (<= (+ a n) userTop)))
 
 (go/method unplaced "unplaced is whether the description has no places to read or write at (a pipe, a terminal, a stream in memory; /dev/zero has).\n" ^bool [^{:tag (* sysFile)} of]
   (when (== (.-f of) nil)
@@ -546,10 +554,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (when (!= a5 8)
               (return (- eINVAL)))
 
-            (let [(values old sig) (.waitMask s (.Load64 m a4))]
-              (defer (.restoreMask s old))
-              (when sig
-                (return (- eINTR)))))
+            (return (.underMask s (.Load64 m a4) (fn ^int64 [^bool wait]
+                                                   (when (not wait)
+                                                     (return (.poll s a1 a2 0)))
+                                                   (.poll s a1 a2 d)))))
 
           (return (.poll s a1 a2 d))))
       (case [270] ; pselect6
@@ -691,6 +699,19 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               (return (conv int64 k))))))
       (case [19 20] ; readv, writev
         (return (.sigpipe s (.vector s (== n 19) (fdArg a1) a2 a3))))
+      (case [295 296] ; preadv, pwritev (a5, the place's high half, is no part of it on a 64-bit kernel)
+        (return (.placed s (== n 295) (fdArg a1) a2 a3 (conv int64 a4) 0)))
+      (case [327 328] ; preadv2, pwritev2: at -1 the description's own place
+        (when (and (== (conv int64 a4) -1) (== (conv uint32 a6) 0))
+          (return (.sigpipe s (.vector s (== n 327) (fdArg a1) a2 a3))))
+        (return (.placed s (== n 327) (fdArg a1) a2 a3 (conv int64 a4) (conv int (conv uint32 a6)))))
+      (case [26] ; msync, its checks in Linux's order
+        (when (or (!= (bit-and-not (conv uint32 a3) 7) 0) (!= (% a1 PageSize) 0) (== (bit-and a3 5) 5)) ; MS_ASYNC with MS_SYNC
+          (return (- eINVAL)))
+        (let [end (+ a1 (pageUp a2))]
+          (when (< end a1)
+            (return (- eNOMEM)))
+          (return (.Msync m a1 end (!= (bit-and a3 4) 0)))))
       (case [21] ; access
         (let [(values p e) (.resolve s sysAtFDCWD (.CString m a1))]
           (when (!= e 0)
@@ -774,6 +795,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.execve s a1 a2 a3)))
       (case [61] ; wait4
         (return (.wait4 s (conv int64 (conv int32 a1)) a2 (conv int (conv uint32 a3)) a4)))
+      (case [247] ; waitid
+        (return (.waitid s (conv int (conv int32 a1)) (conv int32 a2) a3 (conv int (conv uint32 a4)) a5)))
       (case [62] ; kill
         (when (or (== (conv int32 a1) 0) (< (conv int32 a1) -1))
           (return (.killGroup s (conv int (conv int32 a1)) (conv int (conv int32 a2)))))
@@ -833,7 +856,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [72]
         (return (.fcntl s (fdArg a1) (conv int (conv int32 a2)) a3)))
       (case [73] ; flock (RV9+: the go command's cache locks its files): the host's flock on the file; a blocking lock tried without
-        ;; blocking, the other threads running and a short wait between tries, a signal ending the wait (-ERESTARTSYS)
+        ;; blocking, the other threads running and a short wait between tries, a signal ending the wait (-ERESTARTSYS); an operation
+        ;; Linux has not EINVAL before the descriptor (crt-diff-1224)
+        (switch (bit-and-not (conv uint32 a2) 4) ; LOCK_NB
+          (case [1 2 8]) ; LOCK_SH, LOCK_EX, LOCK_UN
+          (default
+            (when (!= (bit-and a2 32) 0) ; LOCK_MAND: nothing, as Linux since 5.18
+              (return 0))
+            (return (- eINVAL))))
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
@@ -871,7 +901,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               (return (eno err))))
 
           (return 0)))
-      (case [77] ; ftruncate
+      (case [77] ; ftruncate: a length below 0 before the descriptor
+        (when (< (conv int64 a2) 0)
+          (return (- eINVAL)))
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
@@ -879,7 +911,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== (.-f of) nil)
             (return (- eINVAL)))
 
-          (return (errOrZero (.Truncate (.-f of) (conv int64 a2))))))
+          (let [r (errOrZero (.Truncate (.-f of) (conv int64 a2)))]
+            (.shrunk s (.-f of) r)
+            (return r))))
       ;; RV7 (review 612 F3): fchmod, fchown, fchdir, truncate, statfs and fstatfs (Go's os and syscall on riscv64 and arm64; emu's
       ;; table gives them their generic numbers)
       (case [91 93] ; fchmod, fchown: the description's host file (an O_PATH descriptor EBADF); a stream crt keeps in memory has none
@@ -914,7 +948,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when [(values fi err) (os/Stat p)] (and (== err nil) (.IsDir fi))
             (return (- eISDIR)))
 
-          (return (errOrZero (os/Truncate p (conv int64 a2))))))
+          (let [r (errOrZero (os/Truncate p (conv int64 a2)))]
+            (when (and (== r 0) (.Files m))
+              (when [(values fi err) (os/Stat p)] (== err nil)
+                (when [(values dev ino size ok) (hostIdent fi)] ok
+                  (.Shrunk m dev ino size))))
+            (return r))))
       (case [137 138] ; statfs, fstatfs: the host's struct statfs (120 bytes, x86-64's and the generic 64-bit layout alike)
         (let [^string p ""
               ^{:tag (* os/File)} f nil]
@@ -960,12 +999,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (set! (.-cwd s) (filepath/Clean p))
             (return 0))))
       (case [82] ; rename
-        (return (.rename s sysAtFDCWD a1 sysAtFDCWD a2)))
+        (return (.rename s sysAtFDCWD a1 sysAtFDCWD a2 0)))
       (case [264 316] ; renameat, renameat2
-        (when (and (== n 316) (!= a5 0))
-          (return (- eINVAL)))
-
-        (return (.rename s (fdArg a1) a2 (fdArg a3) a4)))
+        (let [flags 0]
+          (when (== n 316)
+            (set! flags (conv int (conv uint32 a5))))
+          (return (.rename s (fdArg a1) a2 (fdArg a3) a4 flags))))
       (case [83] ; mkdir
         (let [(values p e) (.resolve s sysAtFDCWD (.CString m a1))]
           (when (!= e 0)
@@ -1741,29 +1780,83 @@ row bounds a read's peak memory by its ru_maxrss.
     (sysPutStat b fi)
     (.Put (.-M s) buf b)))
 
-^{:go/end 703} (go/method vector "vector is readv (read) or writev over the struct iovec array at iov.\n" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt]
-  (let [of (.getIO s fd)
-        ^uint64 all 0]
-    (when (or (== of nil) (not (.opened of read)))
-      (return (- eBADF)))
+^{:go/end 703} (go/method shrunk "shrunk tells the file mappings the size of f, whose truncation gave r (Mem.Shrunk).\n" [^{:tag (* Sys)} s ^{:tag (* os/File)} f ^int64 r]
+  (when (and (== r 0) (.Files (.-M s)))
+    (when [(values fi err) (.Stat f)] (== err nil)
+      (when [(values dev ino size ok) (hostIdent fi)] ok
+        (.Shrunk (.-M s) dev ino size)))))
 
+(go/method iovecs "iovecs is import_iovec's look at the cnt struct iovecs at iov before any byte moves: 0, or -errno, and whether any asks for a byte. A length below 0
+EINVAL, a range no program has EFAULT (one iovec's length cut to MAX_RW_COUNT first: import_ubuf).\n" [^{:tag (* Sys)} s ^uint64 iov ^uint64 cnt] :results [^bool some ^int64 e]
+  (let [^uint64 all 0]
     (when (> cnt 1024)
-      (return (- eINVAL)))
-
-    ;; every length and every range looked at before any byte moves (import_iovec): a length below 0 EINVAL, a range no program has EFAULT
-    ;; (one iovec's length cut to MAX_RW_COUNT first: import_ubuf)
+      (return false (- eINVAL)))
     (for [i (conv uint64 0)] (< i cnt) (inc! i)
       (when (< (conv int64 (.Load64 (.-M s) (+ iov (* 16 i) 8))) 0)
-        (return (- eINVAL))))
+        (return false (- eINVAL))))
     (for [i (conv uint64 0)] (< i cnt) (inc! i)
       (let [n (.Load64 (.-M s) (+ iov (* 16 i) 8))]
         (when (== cnt 1)
           (set! n (clampCount n)))
         (set! all bit-or n)
         (when (not (userRange (.Load64 (.-M s) (+ iov (* 16 i))) n))
-          (return (- eFAULT)))))
-    (when (== all 0) ; nothing asked: 0, a directory's too
-      (return 0))
+          (return false (- eFAULT)))))
+    (return (!= all 0) 0)))
+
+(go/method placed "placed is preadv, pwritev, preadv2 and pwritev2 at off with the RWF_ flags, in Linux's order; musl's pwrite is pwritev2 with RWF_NOAPPEND, and
+without the call one of a closed descriptor was EOPNOTSUPP and one of an O_APPEND file failed (crt-diff-1224). The flags are the host's to
+judge; a pipe's or a terminal's with any is EOPNOTSUPP, by name.
+" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt ^int64 off ^int flags]
+  (when (and (< off 0) (or (!= off -1) (== flags 0)))
+    (return (- eINVAL)))
+  (let [of (.getIO s fd)]
+    (when (== of nil)
+      (return (- eBADF)))
+    (when (.unplaced of)
+      (when (== off -1)
+        (return (- eOPNOTSUPP)))
+      (return (- eSPIPE)))
+    (when (not (.opened of read))
+      (return (- eBADF)))
+    (when [(values some e) (.iovecs s iov cnt)] (or (!= e 0) (not some))
+      (return e))
+    (when (.-dir of)
+      (return (- eISDIR)))
+    (let [^int64 total 0]
+      (for [i (conv uint64 0)] (< i cnt) (inc! i)
+        (let [(values base n) (values (.Load64 (.-M s) (+ iov (* 16 i))) (clampCount (.Load64 (.-M s) (+ iov (* 16 i) 8))))
+              ^int64 r 0
+              move (fn ^int64 [^{:tag (slice byte)} b]
+                     (let [(values k err) (hostPlaced (.-f of) read b off flags)]
+                       (when (!= err nil)
+                         (return (eno err)))
+                       (when (>= off 0)
+                         (set! off + (conv int64 k)))
+                       (conv int64 k)))]
+          (when (== n 0)
+            (continue))
+          (if read
+            (set! r (.fillTo s base n move true))
+            (let [(values b ok) (.outOf s base n)]
+              (if ok
+                (set! r (move b))
+                (set! r (- eFAULT)))))
+          (when (< r 0)
+            (when (> total 0)
+              (return total))
+            (return r))
+          (set! total + r)
+          (when (< (conv uint64 r) n)
+            (break))))
+      total)))
+
+(go/method vector "vector is readv (read) or writev over the struct iovec array at iov.\n" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt]
+  (let [of (.getIO s fd)]
+    (when (or (== of nil) (not (.opened of read)))
+      (return (- eBADF)))
+
+    (when [(values some e) (.iovecs s iov cnt)] (or (!= e 0) (not some)) ; nothing asked: 0, a directory's too
+      (return e))
 
     (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
       (return (.readOnce s of iov cnt)))
@@ -1945,7 +2038,7 @@ after the wait with several threads, as readInto), put across them in order (Mem
 ^{:go/end 748} (go/method open "open is openat with x86-64's flags as Linux 7.3 takes them (queue 309): O_PATH keeps O_DIRECTORY, O_NOFOLLOW and\nO_CLOEXEC alone and opens no host file; O_CREAT with O_DIRECTORY EINVAL; O_NOFOLLOW on a symlink ELOOP (O_DIRECTORY's ENOTDIR\nfirst, O_CREAT|O_EXCL's EEXIST, with O_PATH the link itself); O_DIRECTORY on what is not a directory ENOTDIR before the open; the\ndescription's flags without O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC and O_CLOEXEC, with O_LARGEFILE (F_GETFL's).\n" ^int64 [^{:tag (* Sys)} s ^int dirfd ^string p ^int flags ^uint32 mode]
   (if (!= (bit-and flags oPath) 0)
     (set! flags bit-and (bit-or oPath oDirectory oNofollow oCloexec))
-    ;; O_TMPFILE's own bit without O_DIRECTORY's or without a write's mode too (build_open_flags); with them EISDIR, by name
+    ;; O_TMPFILE's own bit without O_DIRECTORY's or without a write's mode too (build_open_flags)
     (when (or (and (!= (bit-and flags oCreat) 0) (!= (bit-and flags oDirectory) 0))
               (and (!= (bit-and flags 0x400000) 0) (or (== (bit-and flags oDirectory) 0) (== (bit-and flags 3) 0))))
       (return (- eINVAL))))
@@ -1976,6 +2069,14 @@ after the wait with several threads, as readInto), put across them in order (Mem
           (return (- eNOTDIR)))
 
         (return (.alloc s (addr (lit sysFile :opath true :flags (bit-and-not flags oCloexec) :dir (.IsDir fi) :path (filepath/Clean path))) 0 cx))))
+
+    (when (!= (bit-and flags oTmpfile) 0) ; a file with no name in the directory path, as the host makes it (crt-diff-1224: EISDIR)
+      (when (not (.room s))
+        (return (- eMFILE)))
+      (let [(values f err) (hostOpen path (bit-or (bit-and flags 3) (bit-and flags oExcl)) flags mode (.-umask s))]
+        (when (!= err nil)
+          (return (eno err)))
+        (return (.alloc s (addr (lit sysFile :f f :flags (bit-or (bit-and-not flags (bit-or oCreat oExcl oNoctty oTrunc oCloexec)) oLargefile))) 0 cx))))
 
     (when (!= (bit-and flags oDirectory) 0)
       (when [(values fi err) (os/Stat path)] (and (== err nil) (not (.IsDir fi)))
@@ -2027,6 +2128,9 @@ after the wait with several threads, as readInto), put across them in order (Mem
           (when (and (!= (bit-and flags oDirectory) 0) (not (.IsDir fi)))
             (.Close f)
             (return (- eNOTDIR)))
+
+          (when (!= (bit-and flags oTrunc) 0)
+            (.shrunk s f 0))
 
           (let [of (addr (lit sysFile :f f :flags (bit-or (bit-and-not flags (bit-or oCreat oExcl oNoctty oTrunc oCloexec)) oLargefile) :dir (.IsDir fi) :path (filepath/Clean path)))]
             (.alloc s of 0 cx)))))))
@@ -2362,9 +2466,9 @@ ready, a timeout's wait is nanosleep's (sleep).
 
 (go/method poll "poll is poll(2) and ppoll(2) of n struct pollfd at ptr: each descriptor's events ready (pollReady), waited for up to d
 (pollWait; below 0: no timeout); -EINTR when a signal interrupts the wait (Linux never restarts poll after a handler, SA_RESTART or
-not). n past RLIMIT_NOFILE's 65536 is EINVAL.
+not). n past RLIMIT_NOFILE is EINVAL.
 " ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^uint64 n ^time/Duration d]
-  (when (or (> n (<< 1 16)) (> n (aget (aget (.-rlims s) rlimitNofile) 0)))
+  (when (> n (aget (aget (.-rlims s) rlimitNofile) 0))
     (return (- eINVAL)))
 
   (let [m (.-M s)
@@ -2437,74 +2541,77 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
           (when (and (!= (bit-and (bit-or (aget (aget in 0) (/ i 64)) (aget (aget in 1) (/ i 64)) (aget (aget in 2) (/ i 64))) bit) 0) (== (.get s i) nil))
             (return (- eBADF)))))
 
-      ;; pselect6's mask for the wait (ppoll's way: waitMask)
-      (when (and (!= smask 0) (!= (.Load64 m smask) 0))
-        (let [(values old sig) (.waitMask s (.Load64 m (.Load64 m smask)))]
-          (defer (.restoreMask s old))
-          (when sig
-            (return (- eINTR)))))
+      (let [try (fn ^int64 [^bool wait]
+                  (let [dd d]
+                    (when (not wait)
+                      (set! dd 0))
+        ;; each descriptor of the three sets as poll sees it (pollReady): Linux's POLLIN_SET (POLLIN, POLLRDNORM, POLLRDBAND, POLLHUP,
+        ;; POLLERR) readable, POLLOUT_SET (POLLOUT, POLLWRNORM, POLLWRBAND, POLLERR) writable, none exceptional; an O_PATH
+        ;; descriptor in every set it is in (gcc 15.2 on Linux 7.3.9: 3 for one in all three)
+        (let [^{:tag (array 3 (slice uint64))} out (zero (array 3 (slice uint64)))
+            (values c intr) (.pollWait s dd (fn [] :results [int64 bool]
+                                              (let [^int64 c 0
+                                                  ^bool waitable false]
+                                                (for [k 0] (< k 3) (inc! k)
+                                                  (aset out k (make (slice uint64) words)))
 
-      ;; each descriptor of the three sets as poll sees it (pollReady): Linux's POLLIN_SET (POLLIN, POLLRDNORM, POLLRDBAND, POLLHUP,
-      ;; POLLERR) readable, POLLOUT_SET (POLLOUT, POLLWRNORM, POLLWRBAND, POLLERR) writable, none exceptional; an O_PATH
-      ;; descriptor in every set it is in (gcc 15.2 on Linux 7.3.9: 3 for one in all three)
-      (let [^{:tag (array 3 (slice uint64))} out (zero (array 3 (slice uint64)))
-          (values c intr) (.pollWait s d (fn [] :results [int64 bool]
-                                            (let [^int64 c 0
-                                                ^bool waitable false]
-                                              (for [k 0] (< k 3) (inc! k)
-                                                (aset out k (make (slice uint64) words)))
+                                                (for [i 0] (< i n) (inc! i)
+                                                  (let [w (/ i 64)
+                                                      bit (<< (conv uint64 1) (% i 64))
+                                                      r (!= (bit-and (aget (aget in 0) w) bit) 0)
+                                                      wr (!= (bit-and (aget (aget in 1) w) bit) 0)]
+                                                    (if (and (== (.getIO s i) nil) (!= (.get s i) nil)) ; O_PATH
+                                                      (for [k 0] (< k 3) (inc! k)
+                                                        (when (!= (bit-and (aget (aget in k) w) bit) 0)
+                                                          (aset (aget out k) w (bit-or (aget (aget out k) w) bit))
+                                                          (inc! c)))
 
-                                              (for [i 0] (< i n) (inc! i)
-                                                (let [w (/ i 64)
-                                                    bit (<< (conv uint64 1) (% i 64))
-                                                    r (!= (bit-and (aget (aget in 0) w) bit) 0)
-                                                    wr (!= (bit-and (aget (aget in 1) w) bit) 0)]
-                                                  (if (and (== (.getIO s i) nil) (!= (.get s i) nil)) ; O_PATH
-                                                    (for [k 0] (< k 3) (inc! k)
-                                                      (when (!= (bit-and (aget (aget in k) w) bit) 0)
-                                                        (aset (aget out k) w (bit-or (aget (aget out k) w) bit))
-                                                        (inc! c)))
+                                                      (when (or r wr)
+                                                        (let [^uint16 ev 0]
+                                                          (when r
+                                                            (set! ev 1))
 
-                                                    (when (or r wr)
-                                                      (let [^uint16 ev 0]
-                                                        (when r
-                                                          (set! ev 1))
+                                                          (when wr
+                                                            (set! ev (bit-or ev 4)))
 
-                                                        (when wr
-                                                          (set! ev (bit-or ev 4)))
+                                                          (let [(values rev may) (.pollReady s i ev)]
+                                                            (when may
+                                                              (set! waitable true))
 
-                                                        (let [(values rev may) (.pollReady s i ev)]
-                                                          (when may
-                                                            (set! waitable true))
+                                                            (when (and r (!= (bit-and rev 0xd9) 0))
+                                                              (aset (aget out 0) w (bit-or (aget (aget out 0) w) bit))
+                                                              (inc! c))
 
-                                                          (when (and r (!= (bit-and rev 0xd9) 0))
-                                                            (aset (aget out 0) w (bit-or (aget (aget out 0) w) bit))
-                                                            (inc! c))
+                                                            (when (and wr (!= (bit-and rev 0x30c) 0))
+                                                              (aset (aget out 1) w (bit-or (aget (aget out 1) w) bit))
+                                                              (inc! c))))))))
 
-                                                          (when (and wr (!= (bit-and rev 0x30c) 0))
-                                                            (aset (aget out 1) w (bit-or (aget (aget out 1) w) bit))
-                                                            (inc! c))))))))
+                                                (return c waitable))))]
+          (when (and (not wait) (== c 0))
+            (return 0))
+          (range [k p sets]
+            (when (and (!= p 0) (not intr)) ; an interrupted call leaves them (core_sys_select)
+              (for [w 0] (< w words) (inc! w)
+                (.Store64 m (+ p (conv uint64 (* 8 w))) (aget (aget out k) w)))))
 
-                                              (return c waitable))))]
-        (set! cnt c)
-        (range [k p sets]
-          (when (!= p 0)
-            (for [w 0] (< w words) (inc! w)
-              (.Store64 m (+ p (conv uint64 (* 8 w))) (aget (aget out k) w)))))
+          (when (> d 0)
+            (let [left (- d (time/Since start))]
+              (when (< left 0)
+                (set! left 0))
 
-        (when (> d 0)
-          (let [left (- d (time/Since start))]
-            (when (< left 0)
-              (set! left 0))
+              (.Store64 m tp (conv uint64 (/ left time/Second)))
+              (if tv
+                (.Store64 m (+ tp 8) (conv uint64 (/ (% left time/Second) time/Microsecond)))
+                (.Store64 m (+ tp 8) (conv uint64 (% left time/Second))))))
 
-            (.Store64 m tp (conv uint64 (/ left time/Second)))
-            (if tv
-              (.Store64 m (+ tp 8) (conv uint64 (/ (% left time/Second) time/Microsecond)))
-              (.Store64 m (+ tp 8) (conv uint64 (% left time/Second))))))
-
-        ;; RV7 (review 612 F2): a signal that interrupted the wait: EINTR (ERESTARTNOHAND: no restart after a handler)
-        (when intr
-          (return (- eINTR))))
+          ;; RV7 (review 612 F2): a signal that interrupted the wait: EINTR (ERESTARTNOHAND: no restart after a handler)
+          (when intr
+            (return (- eINTR)))
+          c)))]
+        ;; pselect6's mask for the wait (ppoll's way: underMask)
+        (if (and (!= smask 0) (!= (.Load64 m smask) 0))
+          (set! cnt (.underMask s (.Load64 m (.Load64 m smask)) try))
+          (set! cnt (try true))))
 
       cnt)))
 
@@ -2635,7 +2742,12 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
                     (hostFree b)
                     (return (- eNOMEM))))
                 (set! a (.Place (.-M s) addr size))))
-            (set! (.-ro (.-host (.MapFile (.-M s) a b (not write) "mmap"))) (not write))
+            (let [h (.-host (.MapFile (.-M s) a b (not write) "mmap"))]
+              (set! (values (.-ro h) (.-off h)) (values (not write) off))
+              (when [(values fi err) (.Stat (.-f of))] (== err nil)
+                (when [(values dev ino len ok) (hostIdent fi)] ok
+                  (set! (values (.-dev h) (.-ino h)) (values dev ino))
+                  (.Shrunk (.-M s) dev ino len))))
             (when (== (bit-and prot 7) 0) ; PROT_NONE: no access
               (.Protect (.-M s) a size prot))
             (return (conv int64 a))))
@@ -2694,7 +2806,7 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
   ;; the lengths' edges, as Linux's raw mremap answers them (main's mremap-raw.c, Linux 7.3.9): a length that rounds to 0 (an old
   ;; one of 0: only a shared mapping's, which crt has not) or past the user address space (x86-64's 47 bits), EINVAL, nothing
   ;; unmapped (the review of 2dc6514e3e: old + oldsz wrapped)
-  (when (or (== newsz 0) (== oldsz 0) (> newsz userTop) (> oldsz userTop) (> (+ old oldsz) userTop))
+  (when (or (== newsz 0) (== oldsz 0) (> newsz (- userTop PageSize)) (> oldsz (- userTop PageSize)) (> (+ old oldsz) (- userTop PageSize)))
     (return (- eINVAL)))
 
   (when (<= newsz oldsz)
@@ -2717,24 +2829,23 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
 
     (while (< p e)
       (let [b (.Slab m p)]
-        (when (or (== b nil) (!= (.-RO b) (.-RO f)) (!= (.-NA b) (.-NA f)))
+        (when (or (== b nil) (!= (.protOf b) (.protOf f)) (and (!= (.-host b) (.-host f)) (or (.mapsFile b) (.mapsFile f))))
           (return (- eFAULT)))
 
-        ;; a file's mapping grows into the file's next bytes and stays the file's: not built (c-silent-2-1223: a private copy, zeros
-        ;; past its end, in silence)
-        (when [h (.-host b)] (or (and (!= h nil) (.-file h)) (== (.-Name b) "copy"))
+        ;; a file's bytes copied in (no host mapping) do not grow into the file's next ones, by name (c-silent-2-1223: zeros past its
+        ;; end, in silence)
+        (when (== (.-Name b) "copy")
           (return (- eOPNOTSUPP)))
 
         (set! p (.End b))))
 
-    (let [^uint64 prot 3
+    (when (.mapsFile f)
+      (return (.growFile s f old oldsz newsz)))
+
+    (let [prot (.protOf f)
           ^uint64 a 0
+          held oldsz ; the bytes a shared mapping's object has: Linux makes it no longer, and a page past it is a SIGBUS
           large (>= newsz (<< 1 30))]
-      (cond
-        (.-NA f) (set! prot 0)
-        (.-RO f) (set! prot 1))
-      (when (and (.-X f) (not (.-NA f)))
-        (set! prot bit-or 4))
       (if (not large)
         (set! a (.Mmap m 0 newsz))
         ;; as mmap from 1 GiB on: the host asked about the growth (Linux accounts what is added), ENOMEM with the old bytes kept
@@ -2754,16 +2865,41 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
           (let [b (.Slab m p)
                 q (min (.End b) e)
                 src (subslice (.-B b) (- p (.-Base b)) (- q (.-Base b)))]
+            (when (and (.-Bus b) (< (- p old) held))
+              (set! held (- p old)))
             ;; the host moves its own pages: a copy would touch every page of a mapping that is mostly holes
             (when (not (and large (!= (.-host b) nil) (hostMove (subslice (.-B g) (- p old) (- q old)) src)))
               (.Put m (+ a (- p old)) src))
             (set! p q))))
 
+      (when (.-shared f)
+        (.PastEnd m a (+ a held)))
       (.Unmap m old oldsz)
       (when (!= prot 3)
         (.Protect m a newsz prot))
 
       (.Join m a (+ a newsz))
+      (conv int64 a))))
+
+(go/method mapsFile "mapsFile is whether the slab is a file's mapping of the host's.\n" ^bool [^{:tag (* Slab)} b]
+  (and (!= (.-host b) nil) (.-file (.-host b))))
+
+(go/method growFile "growFile is mremap's growth of oldsz bytes at old, in the file's mapping f is of, to newsz: the file's next bytes, SIGBUS past its end (crt-diff-1224:
+EOPNOTSUPP).\n" ^int64 [^{:tag (* Sys)} s ^{:tag (* Slab)} f ^uint64 old ^uint64 oldsz ^uint64 newsz]
+  (let [m (.-M s)
+        h (.-host f)
+        prot (.protOf f)
+        o (- old (.-Base h))
+        (values b err) (hostGrow (subslice (.-B h) o (+ o oldsz)) newsz)]
+    (when (!= err nil)
+      (return (eno err)))
+    (let [a (.Place m 0 newsz)
+          g (.-host (.MapFile m a b (.-ro h) "mmap"))]
+      (set! (values (.-ro g) (.-off g) (.-dev g) (.-ino g)) (values (.-ro h) (+ (.-off h) o) (.-dev h) (.-ino h)))
+      (.Protect m a newsz prot)
+      (when (!= (.-ino g) 0)
+        (.PastEnd m a a)) ; grown finds those the file has
+      (.Unmap m old oldsz)
       (conv int64 a))))
 
 
@@ -2822,14 +2958,27 @@ limits; a child does not get the program's (crt-silent-1223: every call answered
   (< (conv uint64 fd) (aget (aget (.-rlims s) rlimitNofile) 0)))
 
 
-^{:go/end 922} (go/method rename ^int64 [^{:tag (* Sys)} s ^int od ^uint64 op ^int nd ^uint64 np]
+^{:go/end 922} (go/method rename "rename is renameat2: RENAME_NOREPLACE and RENAME_EXCHANGE the host's (hostRename); RENAME_WHITEOUT EOPNOTSUPP, by name.\n" ^int64 [^{:tag (* Sys)} s ^int od ^uint64 op ^int nd ^uint64 np ^int flags]
+  (when (or (!= (bit-and-not flags 7) 0) (and (!= (bit-and flags 5) 0) (!= (bit-and flags 2) 0)))
+    (return (- eINVAL)))
+  (when (!= (bit-and flags 4) 0)
+    (return (- eOPNOTSUPP)))
   (let [(values o e) (.pathArg s od op)]
     (when (!= e 0)
       (return e))
 
+    (let [(values fi err) (os/Stat (filepath/Dir o))] ; the old name's directory before the new name's (filename_parentat)
+      (when (!= err nil)
+        (return (eno err)))
+      (when (not (.IsDir fi))
+        (return (- eNOTDIR))))
+
     (let [(values n ^:assign e) (.pathArg s nd np)]
       (when (!= e 0)
         (return e))
+
+      (when (!= flags 0)
+        (return (errOrZero (hostRename o n flags))))
 
       (errOrZero (syscall/Rename o n)))))
 
@@ -2864,6 +3013,9 @@ limits; a child does not get the program's (crt-silent-1223: every call answered
         (when (.-dir of)
           (return (- ePERM)))
 
+        (when (== (.-path of) "") ; O_TMPFILE's: no name to link by, by name
+          (return (- eOPNOTSUPP)))
+
         (set! o (.-path of)))
 
       (set! (values o e) (.resolve s od name)))
@@ -2877,6 +3029,9 @@ limits; a child does not get the program's (crt-silent-1223: every call answered
           (return (eno err)))
 
         (set! o r)))
+
+    (when [(values _ err) (os/Lstat o)] (!= err nil) ; the old name is looked at before the new one's directory (do_linkat)
+      (return (eno err)))
 
     (let [(values n ^:assign e) (.pathArg s nd np)]
       (when (!= e 0)
@@ -3433,10 +3588,44 @@ run within the call, once they ran): -ERESTARTNOHAND, EINTR (SyscallSig). EINVAL
     (while true
       (.look s)
       (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
-        (.deliverPending s)
-        (set! (.-mask s) old)
+        (.deliverWait s old)
         (return (- eRestartNoHand)))
       (.waitRound s false never)))
+  0)
+
+(go/method deliverWait "deliverWait delivers the signals pending at the end of a wait under a mask of its own, the caller's old (sigsuspend, ppoll, pselect6): the first
+handler's return brings old back (waitOld), so of the signals old blocks those stay pending that this handler's frame blocked
+(crt-diff-1224: three queued were all handled); with no handler old is back at once. Whether a handler was set up.
+" ^bool [^{:tag (* Sys)} s ^uint64 old]
+  (set! (values (.-waitOld s) (.-waitOn s)) (values old true))
+  (.deliverPending s)
+  (when (not (.-waitOn s))
+    (return true))
+  (set! (.-waitOn s) false)
+  (set! (.-mask s) old)
+  false)
+
+(go/method underMask "underMask is a wait under the signal mask v (ppoll's and pselect6's sigmask): try, given whether it may wait, answers the call's result. What is
+ready is told before any signal (Linux's do_poll and do_select look at the descriptors first); then the signals v lets come, pending or
+in the wait, -EINTR once a handler was set up, the caller's mask back.
+" ^int64 [^{:tag (* Sys)} s ^uint64 v ^{:tag (func [bool] [int64])} try]
+  (when [r (try false)] (!= r 0)
+    (return r))
+  (let [old (.-mask s)]
+    (while true
+      (set! (.-mask s) (bit-and-not v (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
+      (.look s)
+      (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+        (when (.deliverWait s old)
+          (return (- eINTR)))
+        (continue)) ; one ignored: the call made again (ERESTARTNOHAND)
+      (let [r (try true)]
+        (when (and (== r (- eINTR)) (!= (bit-and-not (.pendingHere s) (.-mask s)) 0))
+          (when (.deliverWait s old)
+            (return r))
+          (continue))
+        (set! (.-mask s) old)
+        (return r))))
   0)
 
 (go/method dequeue "dequeue takes the signal of set pending for the running thread that Linux's dequeue_signal does (takeNext), its siginfo written at info when not 0 (128 bytes: si_signo, si_code, and for kill's and tkill's si_pid and
@@ -3528,15 +3717,6 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
 
 
   0)
-
-
-(go/method waitMask "waitMask installs v as the signal mask for a wait (ppoll's and pselect6's sigmask, as sigprocmask's SIG_SETMASK, a pending
-signal it unblocks delivered): the mask it replaced, and whether a signal was delivered (the wait then -EINTR at once).
-" [^{:tag (* Sys)} s ^uint64 v] :results [uint64 bool]
-  (let [old (.-mask s)
-      pend (.pendingHere s)]
-    (.restoreMask s v)
-    (return old (!= (.pendingHere s) pend))))
 
 
 (go/method curTask "curTask is the running thread's task, nil before the first clone.
@@ -3825,15 +4005,18 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
         (when (!= (.-Handler s) nil)
           (let [ran false
                 old (.-mask s)
+                back old
                 flags (aget (aget (.-actions s) sig) 1)
                 add (aget (aget (.-actions s) sig) 3)]
             (when (== (bit-and flags saNoDefer) 0)
               (set! add bit-or (<< (conv uint64 1) (- sig 1))))
+            (when (.-waitOn s)
+              (set! (values back (.-waitOn s)) (values (.-waitOld s) false)))
             (when (!= (bit-and flags saResetHand) 0) ; the handler alone, its flags kept, as get_signal (resethand-flags-run)
               (aset (aget (.-actions s) sig) 0 0))
             (set! (.-mask s) (bit-and-not (bit-or old add) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
             (when (.-Framed s)
-              (set! (values (.-SigCode s) (.-SigInfo s) (.-FrameMask s)) (values code info old))
+              (set! (values (.-SigCode s) (.-SigInfo s) (.-FrameMask s)) (values code info back))
               (when ((.-Handler s) sig h)
                 (.handled s sig)
                 (return)))
@@ -3849,10 +4032,10 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
                 (set! (.-SigInfo s) info)
                 (set! ran ((.-Handler s) sig h))))
 
-            (set! (.-mask s) old)
+            (set! (.-mask s) back)
             (when ran
               (.handled s sig))
-            (when (!= (bit-and-not (.pendingHere s) old) 0)
+            (when (!= (bit-and-not (.pendingHere s) back) 0)
               (.deliverPending s))
             (when ran
               (return)))))

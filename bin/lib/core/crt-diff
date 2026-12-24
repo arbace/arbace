@@ -3,8 +3,10 @@
 # program on the host and on crt, line by line. The roads:
 #   ci       ci's interpreter of the node program (tools/cirun)
 #   eval     the flat dialect's evaluator of its unit (tools/flatrun)
+#   native   the native emitter's image of the unit (flatrun --native)
 #   aot      ci's --aot: cf2g's Go of the node program, built
 # Usage: bin/core-kernel crt-diff [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N]
+#        bin/core-kernel crt-diff --again [--roads R,...]    the last run's programs, gcc's lines and units over the roads once more (crt changed, no program)
 #        bin/core-kernel crt-diff --controls    the judge's own mutants: an answer changed, a road that stops, a road that refuses all
 #        the seeds LO..HI (default 1-45), N to a C file (default 15), over the roads (default ci), J programs at a time (default 2)
 # A program is gcc's as root on this host, so: the text is held to gen_crt.py's rules before it is compiled (paths, calls); it runs in a directory
@@ -24,7 +26,7 @@ ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
 gen=$root/test/core/diff/gen_crt.py known=$root/test/core/diff/crt-known.tsv cw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/crt-diff}
 flat_exe=$root/.tmp/core-flat/flatrun cirun=${CIRUN:-$root/.tmp/ci/cirun}
-roads=ci fams=all seeds=1-45 bundle=15 jobs=2 threads=2
+roads=ci fams=all seeds=1-45 bundle=15 jobs=2 threads=2 again=
 while [ $# -gt 0 ]; do
   case $1 in
     --roads) roads=$2; shift 2 ;;
@@ -32,8 +34,9 @@ while [ $# -gt 0 ]; do
     --seeds) seeds=$2; shift 2 ;;
     --bundle) bundle=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
+    --again) again=1; shift ;;
     --controls) fams=controls; shift ;;
-    *) echo "core-kernel crt-diff: [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] | --controls" >&2; exit 2 ;;
+    *) echo "core-kernel crt-diff: [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] | --again [--roads R,...] | --controls" >&2; exit 2 ;;
   esac
 done
 if [ "$fams" = controls ]; then
@@ -52,7 +55,8 @@ case $cw in *..*) cw= ;; "$root"/.tmp/?*) ;; *) cw= ;; esac
 t0=$(date +%s)
 say() { echo "core.kernel crt-diff: $* ($(( $(date +%s) - t0 )) s)"; }
 want_road() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
-rm -rf "${cw:?}"; mkdir -p "$cw"/{c,exe,want,out,log,run,nodes}
+if [ -n "$again" ]; then [ -s "$cw/judged" ] && [ -s "$cw/units.tsv" ] || { echo "core-kernel crt-diff: --again: no run in $cw" >&2; exit 2; }; else rm -rf "${cw:?}"; fi
+mkdir -p "$cw"/{c,exe,want,out,log,run,nodes}
 . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
 [ -x "$ARBACE_GCC" ] || { echo "core-kernel crt-diff: no gcc at its pin (bin/repr-c gcc take)" >&2; exit 2; }
 
@@ -76,12 +80,13 @@ go() {
 }
 export -f go ci_close; export cw cirun flat_exe
 : > "$cw/empty"
-
+lost=0
+if [ -z "$again" ]; then
 : > "$cw/ids"
 for f in ${fams//,/ }; do for ((s = ${seeds%-*}; s <= ${seeds#*-}; s += bundle)); do
   e=$((s + bundle - 1)); [ $e -le "${seeds#*-}" ] || e=${seeds#*-}
   echo "$f.${s}_$e" >> "$cw/ids"; done; done
-lost=0; : > "$cw/progs"; : > "$cw/dropped"; : > "$cw/list.tsv"
+: > "$cw/progs"; : > "$cw/dropped"; : > "$cw/list.tsv"
 while read -r id; do
   s=${id##*.}
   if ! python3 -I "$gen" --family "${id%.*}" --out "$cw/c/$id.c" "${s//_/-}" 2> "$cw/log/$id.gen"; then echo "   FAIL $id: the generator: $(tail -1 "$cw/log/$id.gen")"; lost=$((lost + 1)); continue; fi
@@ -96,6 +101,7 @@ while read -r id s f; do
   if cmp -s "$w" "$w.again" && ! grep -qE '^status (98|99|124|137)$' "$w" && [ "$(wc -l < "$w")" -gt 1 ]; then echo "$id $s $f"
   else printf '   dropped %s %s: %s\n' "$s" "$f" "$(diff "$w" "$w.again" | sed -n 2,3p | tr '\n' ' ' | cut -c1-160)$(tail -1 "$w")" >> "$cw/dropped"; fi
 done < "$cw/progs" > "$cw/judged"
+fi
 cat "$cw/dropped"
 kept=$(wc -l < "$cw/judged") drops=$(wc -l < "$cw/dropped")
 say "$kept programs, $(cat "$cw"/want/*[0-9] 2> /dev/null | wc -l) lines of gcc's, $drops dropped as the generator's faults, $lost files lost"
@@ -104,11 +110,15 @@ if [ $((drops * 10)) -gt $((drops + kept)) ]; then echo "   FAIL crt-diff: $drop
 . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
 . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
 [ -n "${CIRUN:-}" ] || "$root/bin/ci" cirun-build --ensure > "$cw/log/cirun-build" 2>&1 || { cat "$cw/log/cirun-build" >&2; exit 1; }
-! want_road eval || "$root/bin/lib/core/flat-build" --ensure > "$cw/log/flat-build" 2>&1 || { cat "$cw/log/flat-build" >&2; exit 1; }
-arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$cw" "$cw/list.tsv" "$threads" > "$cw/log/units" 2>&1 < /dev/null
+! want_road eval && ! want_road native || "$root/bin/lib/core/flat-build" --ensure > "$cw/log/flat-build" 2>&1 || { cat "$cw/log/flat-build" >&2; exit 1; }
+[ -n "$again" ] || arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$cw" "$cw/list.tsv" "$threads" > "$cw/log/units" 2>&1 < /dev/null
 [ -f "$cw/units.tsv" ] || { echo "   FAIL crt-diff: no units: $(tail -1 "$cw/log/units")"; exit 1; }
+if want_road native; then
+  awk -F'\t' '$2 == "ok" { print $1 }' "$cw/units.tsv" > "$cw/ok"; rm -f "$cw"/nodes/*.img
+  arbace_tool -p "$root/test" -m arbace.kernel.native emit-list "$cw/nodes" "$cw/ok" --isa amd64 --regs off > "$cw/log/native" 2>&1 < /dev/null
+fi
 if want_road aot; then
-  g=$cw/aot; mkdir -p "$g/mod/progs" "$g/s"
+  g=$cw/aot; rm -rf "${g:?}"; mkdir -p "$g/mod/progs" "$g/s"
   CGO_GOI=0 arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$g/s" "$cw/list.tsv" "$threads" > "$cw/log/aot" 2>&1 < /dev/null
   for p in ci crt emu x86i cix86; do ln -s "$root/.tmp/ci/go/$p" "$g/mod/$p"; done
   printf 'module arbace\n\ngo 1.27\n' > "$g/mod/go.mod"
@@ -133,13 +143,14 @@ judge() {
 }
 : > "$cw/rows.tsv"; none=
 for r in ${roads//,/ }; do
-  mkdir -p "$cw/out/$r"
+  rm -rf "${cw:?}/out/$r"; mkdir -p "$cw/out/$r"
   while read -r id s f; do
     st=$(awk -F'\t' -v i="$id" '$1 == i { print $2 " " $3 }' "$cw/units.tsv")
     [ "${CRTDIFF_FAULT:-}" != refuse ] || st="refused planted"
-    case $r in ci) c="$cirun $cw/nodes/$id.nodes" ;; eval) c="$flat_exe $cw/nodes/$id.core" ;; aot) c=$cw/exe/$id.aot ;; *) echo "core-kernel crt-diff: no road $r" >&2; exit 2 ;; esac
+    case $r in ci) c="$cirun --signals $cw/nodes/$id.nodes" ;; eval) c="$flat_exe --signals $cw/nodes/$id.core" ;; native) c="$flat_exe --signals --native $cw/nodes/$id.img $cw/nodes/$id.core" ;; aot) c="$cw/exe/$id.aot --signals" ;; *) echo "core-kernel crt-diff: no road $r" >&2; exit 2 ;; esac
     if [ "$r" != aot ] && [ "${st%% *}" != ok ]; then case $st in "refused "*|"not-yet "*|"unresolved "*) v=refused ;; *) v=differs st="fault: ${st:-no row}" ;; esac; printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$s" "$f" "$v" "$st" >> "$cw/rows.tsv"
-    elif [ "$r" = aot ] && [ ! -x "$c" ]; then printf '%s\t%s\t%s\tdiffers\tfault: no build\n' "$r" "$s" "$f" >> "$cw/rows.tsv"
+    elif [ "$r" = native ] && [ ! -s "$cw/nodes/$id.img" ]; then printf '%s\t%s\t%s\tdiffers\tfault: no image\n' "$r" "$s" "$f" >> "$cw/rows.tsv"
+    elif [ "$r" = aot ] && [ ! -x "${c%% *}" ]; then printf '%s\t%s\t%s\tdiffers\tfault: no build\n' "$r" "$s" "$f" >> "$cw/rows.tsv"
     else echo "$cw/out/$r/$id.$s $c $s"; fi
   done < "$cw/judged" > "$cw/log/runs.$r"
   xargs -r -P "$jobs" -L1 bash -c 'go "$@"' _ < "$cw/log/runs.$r"

@@ -65,7 +65,7 @@ func main() {
 	// 1.8 KB a frame to coreflat.MaxDepth (1<<18). The runtime's ceiling is twice the default (maxstackceiling), so 1 GiB is usable.
 	debug.SetMaxStack(2000000000)
 	args := os.Args[1:]
-	nodes, env := false, false
+	nodes, env, sigs, quiet := false, false, false, false
 	native, report, census, checks := "", "", "", ""
 	gcProbe := false
 	if len(args) > 0 && args[0] == "--native-unlinked" {
@@ -105,8 +105,12 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	for len(args) > 0 && (args[0] == "--read-check" || args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
+	for len(args) > 0 && (args[0] == "--read-check" || args[0] == "--nodes" || args[0] == "--env" || args[0] == "--signals" || args[0] == "--quiet-faults" || crt.StartSignals(args[0]) || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
 		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-yield-state" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-arena" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only") {
+		if crt.StartSignals(args[0]) {
+			args = args[1:]
+			continue
+		}
 		switch args[0] {
 		case "--read-check":
 			readCheck(args[1:])
@@ -213,6 +217,10 @@ func main() {
 			nodes = true
 		case "--env":
 			env = true
+		case "--signals": // a run a signal ended ends by it, as tools/cirun's
+			sigs = true
+		case "--quiet-faults":
+			quiet = true
 		case "--native", "--native-report", "--native-census", "--native-checks":
 			if len(args) < 2 {
 				internal("%s: no file", args[0])
@@ -253,6 +261,7 @@ func main() {
 	// the streams themselves, no buffer, and the descriptors flatrun was started with, as tools/cirun (crt-spawn-1224)
 	sys := crt.NewSys(m, os.Stdin, os.Stdout, os.Stderr)
 	sys.Inherit()
+	sys.StartWith()
 	p := ci.NewProg(sys)
 	if env {
 		p.Env = os.Environ()
@@ -264,12 +273,15 @@ func main() {
 		}
 		file, _ := filepath.Abs(args[0])
 		sys.SelfExe, sys.Argv0 = exe, "a.out"
-		sys.Self = []string{exe}
+		sys.Self, sys.SelfOpt = []string{exe}, 1
 		if nodes {
 			sys.Self = append(sys.Self, "--nodes")
 		}
 		if env {
 			sys.Self = append(sys.Self, "--env")
+		}
+		if sigs {
+			sys.Self = append(sys.Self, "--signals", "--quiet-faults")
 		}
 		if coreflat.Mutate != "" {
 			sys.Self = append(sys.Self, "--mutate", coreflat.Mutate)
@@ -328,8 +340,11 @@ func main() {
 	if checks != "" && coreflat.Native != nil {
 		os.WriteFile(checks, []byte(coreflat.Native.ChecksText()), 0o644)
 	}
-	if fault != nil {
+	if fault != nil && !quiet {
 		fmt.Fprintln(os.Stderr, "flatrun: fault:", fault)
+	}
+	if sigs && p.Signal != 0 {
+		crt.DieBy(p.Signal)
 	}
 	os.Exit(status)
 }

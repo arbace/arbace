@@ -30,13 +30,13 @@ func internal(format string, a ...any) {
 func main() {
 	args := os.Args[1:]
 	env, sigs, quiet := false, false, false
-	for len(args) > 0 && (args[0] == "--env" || args[0] == "--signals" || args[0] == "--quiet-faults") {
+	for len(args) > 0 && (args[0] == "--env" || args[0] == "--signals" || args[0] == "--quiet-faults" || crt.StartSignals(args[0])) {
 		switch args[0] {
 		case "--env":
 			env = true
 		case "--signals":
 			sigs = true
-		default:
+		case "--quiet-faults":
 			quiet = true
 		}
 		args = args[1:]
@@ -62,6 +62,7 @@ func main() {
 	// that wrote a pipe and waited for the answer waited for good)
 	sys := crt.NewSys(m, os.Stdin, os.Stdout, os.Stderr)
 	sys.Inherit()
+	sys.StartWith()
 	p := ci.NewProg(sys)
 	if env {
 		p.Env = os.Environ()
@@ -73,7 +74,7 @@ func main() {
 		}
 		nodes, _ := filepath.Abs(args[0])
 		sys.SelfExe, sys.Argv0 = exe, "a.out"
-		sys.Self = []string{exe}
+		sys.Self, sys.SelfOpt = []string{exe}, 1
 		if env {
 			sys.Self = append(sys.Self, "--env")
 		}

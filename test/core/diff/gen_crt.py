@@ -4,6 +4,7 @@ directories, pipes, mappings, signals, children, threads), right ones and wrong 
 
   gen_crt.py --out FILE.c [--family F] LO-HI | S...     one C file, a program a seed, chosen by argv[1]
   gen_crt.py --families
+  gen_crt.py --check N                                  the seeds 1 to N of each family are programs of their own (below)
 
 What a program may do, by construction (it runs as root beside gcc's): every path is relative, of the names below, with no "..", so nothing
 leaves the directory it starts in, which must hold the file .crt-diff (else status 99, nothing done); no chmod, chown, mknod or mount; no kill
@@ -182,6 +183,10 @@ static void poke(int k, size_t o, int v) {
   if ((s = sigsetjmp(jb, 1))) out("poke %d %zu: %s", k, o, s == SIGBUS ? "SIGBUS" : "SIGSEGV");
   else ((volatile char *)m[k])[o] = v, out("poke %d %zu", k, o);
   guard(0);
+}
+static void prot(int k, size_t o, size_t n, int p) {
+  if (!m[k] || o + ((n + 4095) & ~4095UL) > ml[k]) return;
+  out("mprotect %zu %zu %d = %s", o, n, p, mprotect(m[k] + o, n, p) ? en(errno) : "0");
 }
 static void grow(const char *w, int k, size_t n, int fl) {
   if (!m[k]) return;
@@ -546,7 +551,8 @@ class Gen:
             return "peek(%d, %s);" % (k, self.place())
         g = lambda t: "if (m[%d]) %s" % (k, t)
         if a == 6:
-            return g("out(\"mprotect = %%s\", mprotect(m[%d]%s, %s, %s) ? en(errno) : \"0\");" % (k, self.of("", "", " + 4096", " + 1"), self.of("4096", "4096", "8192", "1", "0", "ml[%d]" % k), self.of("PROT_READ", "PROT_NONE", "PROT_READ | PROT_WRITE", "PROT_READ | PROT_WRITE", "PROT_READ | PROT_EXEC", "0x10")))
+            # inside the mapping alone: what lies after it is another program's business
+            return "prot(%d, %s, %s, %s);" % (k, self.of("0", "0", "4096", "1"), self.of("4096", "4096", "8192", "1", "0", "ml[%d]" % k), self.of("PROT_READ", "PROT_NONE", "PROT_READ | PROT_WRITE", "PROT_READ | PROT_WRITE", "PROT_READ | PROT_EXEC", "0x10"))
         if a == 7:
             return g("out(\"msync = %%s\", msync(m[%d]%s, %s, %s) ? en(errno) : \"0\");" % (k, self.of("", "", " + 1"), self.of("4096", "0", "ml[%d]" % k), self.of("MS_SYNC", "MS_ASYNC", "MS_SYNC | MS_ASYNC", "MS_INVALIDATE", "64")))
         return g("out(\"madvise = %%s\", madvise(m[%d]%s, %s, %s) ? en(errno) : \"0\");" % (k, self.of("", "", " + 1"), self.of("4096", "0", "ml[%d]" % k), self.of("MADV_DONTNEED", "MADV_DONTNEED", "MADV_NORMAL", "MADV_WILLNEED", "MADV_SEQUENTIAL", "999")))
@@ -583,8 +589,8 @@ class Gen:
         return self.call("altstack", [self.of("sizeof alt", "sizeof alt", "16384", "100", "0"), self.of("0", "0", "SS_DISABLE", "SS_ONSTACK", "4")])
 
     def s_timer(self):
-        return self.of("{ struct itimerval t = {{0, 0}, {%s, %s}}, o; T(setitimer(ITIMER_REAL, &t, &o)); out(\"  %%d\", o.it_value.tv_sec || o.it_value.tv_usec); memset(&t, 0, sizeof t), setitimer(ITIMER_REAL, &t, 0); }" % (self.of("0", "900", "-1"), self.of("0", "0", "1000000", "-1")),
-                       "T(alarm(0));", "{ struct itimerval t; T(getitimer(%s, &t)); out(\"  %%d\", t.it_value.tv_sec != 0); }" % self.of("ITIMER_REAL", "9"), "T(alarm(500) + (long)alarm(0));")
+        return self.of("{ struct itimerval t = {{0, 0}, {%s, %s}}, o = {0}; T(setitimer(ITIMER_REAL, &t, &o)); out(\"  %%d\", o.it_value.tv_sec || o.it_value.tv_usec); memset(&t, 0, sizeof t), setitimer(ITIMER_REAL, &t, 0); }" % (self.of("0", "900", "-1"), self.of("0", "0", "1000000", "-1")),
+                       "T(alarm(0));", "{ struct itimerval t = {0}; T(getitimer(%s, &t)); out(\"  %%d\", t.it_value.tv_sec != 0); }" % self.of("ITIMER_REAL", "9"), "T(alarm(500) + (long)alarm(0));")
 
     def s_spawn(self):
         w = self.of("exit", "raise", "fd", "write", "read", "mask")
@@ -635,6 +641,23 @@ class Gen:
         return "static void p%d(void) {\n%s}\n" % (self.seed, "".join("  stepno = %d; %s\n" % (i + 1, s) for i, s in enumerate(self.steps)))
 
 
+def check(n):
+    """No two seeds or families share six steps in a row (a seed that is another's shifted, as seed + k makes them), and the first draw's low
+    bits are as many ones as zeros, by three in a hundred at most."""
+    seen, bad, ones = {}, 0, 0
+    for f in FAMILIES + APART:
+        for s in range(1, n + 1):
+            g = Gen(f, s)
+            ones += random.Random("crt-diff-1:%s:%d" % (f, s)).getrandbits(1)
+            g.make()
+            for i in range(len(g.steps) - 5):
+                k = tuple(g.steps[i:i + 6])
+                bad += seen.setdefault(k, (f, s)) != (f, s)
+    m = n * len(FAMILIES + APART)
+    print("gen_crt: %d programs, %d runs of six steps, %d shared, %d of the first bits 1" % (m, len(seen), bad, ones))
+    return bad == 0 and abs(ones - m / 2) < 0.03 * m + 10
+
+
 def main():
     a, fam, path, seeds = sys.argv[1:], "all", None, []
     while a:
@@ -642,6 +665,8 @@ def main():
         if x == "--families":
             print(" ".join(FAMILIES + APART))
             return
+        if x == "--check":
+            sys.exit(0 if check(int(a.pop(0))) else 1)
         if x == "--family":
             fam = a.pop(0)
         elif x == "--out":

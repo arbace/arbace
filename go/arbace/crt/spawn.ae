@@ -399,7 +399,7 @@ and 1 up then (hostStd).
           (set! self true))
         (when self
           (set! exe (aget (.-Self s) 0))
-          (set! args (append (append (lit (slice string)) (spread (.-Self s))) (spread (subslice argv (min 1 (len argv)))))))))
+          (set! args (append (append (lit (slice string)) (spread (.startArgs s))) (spread (subslice argv (min 1 (len argv)))))))))
     (when (== exe path)
       (let [(values fi err) (os/Stat (.resolveHost s path))]
         (when (!= err nil)
@@ -447,6 +447,35 @@ with no host file), for a child process's execve (RV9+: rv64i's and a64i's, emu'
       (when [(values f ok) (assert flusher (.-Stderr s))] ok
         (.Flush f))
       (return files))))
+
+(go/const startSignals "--start-signals=")
+
+(go/var ^{:tag (array 2 uint64) :doc "started is the signals blocked and those ignored that a program is started with (StartSignals): by number, bit n - 1.\n"} started)
+
+(go/func StartSignals "StartSignals takes a runner's option --start-signals=BLOCKED,IGNORED (two hexadecimal sets), which exec's startArgs writes, for StartWith: false for another
+argument.\n" ^bool [^string arg]
+  (when (not (strings/HasPrefix arg startSignals))
+    (return false))
+  (fmt/Sscanf (subslice arg (len startSignals)) "%x,%x" (addr (aget started 0)) (addr (aget started 1)))
+  true)
+
+(go/method StartWith "StartWith gives the program the signals it is started with (StartSignals), before it runs.\n" [^{:tag (* Sys)} s]
+  (set! (.-mask s) (aget started 0))
+  (for [i 1] (<= i 64) (inc! i)
+    (when (!= (bit-and (>> (aget started 1) (- i 1)) 1) 0)
+      (aset (aget (.-actions s) i) 0 1))))
+
+(go/method startArgs "startArgs is the command that runs the program again (Self) with the signals the running process blocks and ignores, which an execve keeps, as an option
+at SelfOpt (0: the runner takes none). Another program starts with none blocked, Go having unblocked them: a named limit (crt-diff-1224).
+" ^{:tag (slice string)} [^{:tag (* Sys)} s]
+  (let [^uint64 ign 0]
+    (for [i 1] (<= i 64) (inc! i)
+      (when (== (aget (aget (.-actions s) i) 0) 1)
+        (set! ign bit-or (<< (conv uint64 1) (- i 1)))))
+    (when (or (== (.-SelfOpt s) 0) (== (bit-or ign (.-mask s)) 0))
+      (return (.-Self s)))
+    (let [opt (fmt/Sprintf "%s%x,%x" startSignals (.-mask s) ign)]
+      (append (append (append (lit (slice string)) (spread (subslice (.-Self s) _ (.-SelfOpt s)))) opt) (spread (subslice (.-Self s) (.-SelfOpt s)))))))
 
 (go/method Dir "Dir is the program's working directory as the host names it (chdir's, fchdir's).\n" ^string [^{:tag (* Sys)} s]
   (.-cwd s))
@@ -566,6 +595,10 @@ refuses others); __WNOTHREAD leaves the other threads' children out; __WALL adds
     (return (- eSRCH)))
   (when (== (bit-and options (bit-or wClone wAll)) wClone)
     (return (- 10))) ; ECHILD
+  (.waitChild s pid options (fn ^int64 [^{:tag (* childProc)} c ^int options] (.reap s c status options usage))))
+
+(go/method waitChild "waitChild is wait4's and waitid's wait: take is given the child found and its options, and answers for the call, or -ECHILD to look
+again.\n" ^int64 [^{:tag (* Sys)} s ^int64 pid ^int options ^{:tag (func [(* childProc) int] [int64])} take]
   (let [own (!= (bit-and options wNothread) 0)
         options (bit-and-not options (bit-or wNothread wAll wClone))
         intr false
@@ -584,7 +617,7 @@ refuses others); __WNOTHREAD leaves the other threads' children out; __WALL adds
         (let [gone false]
           (range [_ c cs]
             (when (.ready s c options)
-              (when [r (.reap s c status options usage)] (!= r -10)
+              (when [r (take c options)] (!= r -10)
                 (return r))
               (set! gone true)))
           (when gone
@@ -601,6 +634,101 @@ refuses others); __WNOTHREAD leaves the other threads' children out; __WALL adds
             (set! op (.-wait (aget cs 0))))
           (set! intr (not (.awaitIO s op true)))))))
   0)
+
+(go/const "waitid's options and si_codes (linux/wait.h, asm-generic/siginfo.h).\n"
+  [^{:val 4} wExited 4]
+  [^{:val 16777216} wNowait 0x01000000]
+  [^{:val 1} cldExited 1]
+  [^{:val 2} cldKilled 2]
+  [^{:val 3} cldDumped 3]
+  [^{:val 5} cldStopped 5]
+  [^{:val 6} cldContinued 6])
+
+(go/func cldCode "cldCode is a wait's status as waitid spells it: si_code and si_status.\n" [^syscall/WaitStatus ws] :results [^int32 code ^int32 status]
+  (cond
+    (.Exited ws) (return cldExited (conv int32 (.ExitStatus ws)))
+    (.CoreDump ws) (return cldDumped (conv int32 (.Signal ws)))
+    (.Signaled ws) (return cldKilled (conv int32 (.Signal ws)))
+    (.Stopped ws) (return cldStopped (conv int32 (.StopSignal ws))))
+  (return cldContinued 18)) ; SIGCONT
+
+(go/method waitid "waitid is waitid(2) of a child (P_PID), any (P_ALL) or a process group's (P_PGID), over wait4's wait: the siginfo's si_signo, si_errno, si_code, si_pid,
+si_uid and si_status stored, zeros when none is ready under WNOHANG and for an error (do_waitid; crt-diff-1224: ENOSYS). WNOWAIT leaves the child
+to be waited for. EOPNOTSUPP, by name: a wait without WEXITED where there is a child, a stop waited for with WNOWAIT and no WNOHANG, and
+WNOWAIT's usage; P_PIDFD's descriptor is EBADF, crt having no pidfd.
+" ^int64 [^{:tag (* Sys)} s ^int idtype ^int32 id ^uint64 info ^int options ^uint64 usage]
+  (when (or (!= (bit-and-not options (bit-or syscall/WNOHANG wUntraced wExited wContinued wNowait wNothread wAll wClone)) 0)
+            (== (bit-and options (bit-or wExited wUntraced wContinued)) 0))
+    (return (- eINVAL)))
+  (let [pid (conv int64 id)
+        keep (!= (bit-and options wNowait) 0)
+        ^int64 r -10
+        ^int64 who 0
+        ^int32 code 0
+        ^int32 status 0]
+    (switch idtype
+      (case [0] (set! pid -1))
+      (case [1]
+        (when (<= pid 0)
+          (return (- eINVAL))))
+      (case [2]
+        (when (< pid 0)
+          (return (- eINVAL)))
+        (when (== pid 1) ; init's group: -1 is any child's to wait4
+          (set! pid -2147483647))
+        (set! pid (- pid)))
+      (case [3]
+        (when (< pid 0)
+          (return (- eINVAL)))
+        (return (- eBADF)))
+      (default
+        (return (- eINVAL))))
+    (when (!= (bit-and options (bit-or wClone wAll)) wClone)
+      (set! r (.waitChild s pid (bit-and-not options (bit-or wExited wNowait))
+                (fn ^int64 [^{:tag (* childProc)} c ^int opts]
+                  (when (or (== (bit-and options wExited) 0) (and keep (or (!= usage 0) (and (!= (bit-and options (bit-or wUntraced wContinued)) 0) (== (bit-and options syscall/WNOHANG) 0)))))
+                    (return (- eOPNOTSUPP)))
+                  (when (not keep)
+                    (when [r (.reap s c 0 opts usage)] (<= r 0)
+                      (return r))
+                    (set! (values code status) (cldCode (.-ws c)))
+                    (set! who (conv int64 (.-pid c)))
+                    (return who))
+                  (.look s) ; as reap: its SIGCHLD first, and SIG_IGN's children gone with it
+                  (when (!= (aget (.-procs s) (.-pid c)) c)
+                    (return -10))
+                  (cond
+                    (.-done c)
+                    (set! (values code status) (cldCode (conv syscall/WaitStatus (.-status c))))
+                    (!= (.-wait c) nil) ; the host's wait has it: what wait4 will take
+                    (do (<! (.-done (.-wait c)))
+                        (when (!= (.-err (.-wait c)) nil)
+                          (return (.reap s c 0 opts 0)))
+                        (set! (values code status) (cldCode (.-ws c))))
+                    :else
+                    (let [(values k i err) (hostWaitid (.-pid c) (bit-or opts syscall/WNOHANG))]
+                      (when (!= err nil)
+                        (return (eno err)))
+                      (when (== k 0)
+                        (return -10))
+                      (set! (values code status) (values k (conv int32 (conv uint32 (aget i 1)))))))
+                  (set! who (conv int64 (.-pid c)))
+                  who))))
+    (when (!= info 0)
+      (let [m (.-M s)
+            ^uint32 sig 0
+            ^uint32 uid 0]
+        (when (!= who 0)
+          (set! (values sig uid) (values SIGCHLD (conv uint32 (os/Getuid)))))
+        (.Store32 m info sig)
+        (.Store32 m (+ info 4) 0)
+        (.Store32 m (+ info 8) (conv uint32 code))
+        (.Store32 m (+ info 16) (conv uint32 who))
+        (.Store32 m (+ info 20) uid)
+        (.Store32 m (+ info 24) (conv uint32 status))))
+    (when (> r 0)
+      (return 0))
+    r))
 
 (go/method runs "runs is whether a vfork child of the running thread's process that wait4's pid names runs still (own: one the running
 thread made).\n" ^bool [^{:tag (* Sys)} s ^int64 pid ^bool own]

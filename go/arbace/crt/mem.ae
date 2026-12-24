@@ -38,7 +38,9 @@
     ^{:line 34 :tag string} Name
     ^{:tag (* hostMem) :doc "host, when set, is the host's mapping the bytes lie in (Reserve, queue 311)\n"} host
     ^{:tag bool :doc "shared is a MAP_SHARED anonymous mapping's: madvise's MADV_DONTNEED keeps its bytes (advise)\n"} shared
-    ^{:tag bool :doc "nores is MAP_NORESERVE's: a growth of it is not held to the host's overcommit (mremap)\n"} nores))
+    ^{:tag bool :doc "nores is MAP_NORESERVE's: a growth of it is not held to the host's overcommit (mremap)\n"} nores
+    ^{:tag bool :doc "Bus is a file's mapping past the file's last page (a shared anonymous one's past its object's): an access the protection prot\nallows is a SIGBUS there (grown, which looks at the file again); NA and RO are set with it, so that every reader's slow way comes by\n"} Bus
+    ^{:tag uint64 :doc "prot is a Bus slab's own protection (Protect's prot)\n"} prot))
 
 
 (go/type hostMem "hostMem is a host's mapping that backs a reservation's slabs (Reserve, queue 311): its bytes B from the guest's address Base,\nlive the bytes of it still mapped in the guest; the host's mapping is returned when none is.\n" (struct
@@ -46,7 +48,10 @@
     ^{:tag (slice byte)} B
     ^{:tag uint64} live
     ^{:tag bool :doc "ro is a file's mapping the host made read-only, until writable asks for more.\n"} ro
-    ^{:tag bool :doc "file: a file's mapping (MapFile, queue 550), its bytes the file's: Zero leaves them\n"} file))
+    ^{:tag bool :doc "file: a file's mapping (MapFile, queue 550), its bytes the file's: Zero leaves them\n"} file
+    ^{:tag uint64 :doc "off is where B begins in the file, dev and ino the file's (Shrunk)\n"} off
+    ^{:tag uint64} dev
+    ^{:tag uint64} ino))
 
 
 (go/const ^{:tag uint64 :val 65536 :doc "hostMin is the size from which Reserve takes the host's mapping, below it Go's memory.\n"} hostMin 65536)
@@ -220,12 +225,18 @@
           e (+ a n)
           ^uint64 p a
           ^uint64 bad e
-          ^int code 0]
+          ^int code 0
+          sig SIGSEGV]
       (while (< p e)
         (let [s (.find m p 1)]
           (when (or (== s nil) (.-NA s) (and w (.-RO s)))
+            (let [(values again bus) (.reach m s p w)]
+              (when again
+                (continue))
+              (set! code (faultCode s))
+              (when bus
+                (set! (values sig code) (values SIGBUS busAdrerr))))
             (set! bad p)
-            (set! code (faultCode s))
             (break))
 
           (let [nx (min e (.End s))]
@@ -235,7 +246,7 @@
       (when (== bad e)
         (return out))
 
-      (.segvCode m bad code)))
+      (.fault m bad sig code)))
 
   nil)
 
@@ -249,8 +260,15 @@
     (return 0))
   segvAccerr)
 
+(go/const ^{:val 2 :doc "busAdrerr is BUS_ADRERR, si_code of an access to a page past the end of the file mapped there.\n"} busAdrerr 2)
+
 (go/method segvCode "segvCode is segv with the fault's si_code code (Fault.Code).\n" [^{:tag (* Mem)} m ^uint64 a ^int code]
-  (let [f (addr (lit Fault :Sig SIGSEGV :Addr a :Msg "segmentation fault" :Code code :Own true))]
+  (.fault m a SIGSEGV code))
+
+(go/method fault "fault raises the signal sig of an access at a, SIGSEGV or SIGBUS, with its si_code (segv).\n" [^{:tag (* Mem)} m ^uint64 a ^int sig ^int code]
+  (let [f (addr (lit Fault :Sig sig :Addr a :Msg "segmentation fault" :Code code :Own true))]
+    (when (== sig SIGBUS)
+      (set! (.-Msg f) "bus error"))
     (when (or (.-Kernel m) (== SyncHook nil) (not (SyncHook f)))
       (panic f))))
 
@@ -268,6 +286,8 @@
     (while (< p e)
       (let [s (.find m p 1)]
         (when (or (== s nil) (.-NA s) (and w (.-RO s)))
+          (when [(values again _) (.reach m s p w)] again
+            (continue))
           (break))
         (set! p (min e (.End s)))))
     (- p a)))
@@ -591,10 +611,10 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
 
       (set! hit true)
       (when (< (.-Base s) base)
-        (set! out (append out (addr (lit Slab :Base (.-Base s) :B (subslice (.-B s) _ (- base (.-Base s)) (- base (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s) :shared (.-shared s) :nores (.-nores s))))))
+        (set! out (append out (.piece s (.-Base s) base (.-RO s) (.-NA s) (.-X s)))))
 
       (when (> (.End s) end)
-        (set! out (append out (addr (lit Slab :Base end :B (subslice (.-B s) (- end (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s) :shared (.-shared s) :nores (.-nores s))))))
+        (set! out (append out (.piece s end (.End s) (.-RO s) (.-NA s) (.-X s)))))
 
       (.release m s (max base (.-Base s)) (min end (.End s)))
 
@@ -611,7 +631,93 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
   (let [b (subslice (.-B s) (- lo (.-Base s)))]
     (when (< hi (.End s))
       (set! b (subslice (.-B s) (- lo (.-Base s)) (- hi (.-Base s)) (- hi (.-Base s)))))
-    (addr (lit Slab :Base lo :B b :RO ro :NA na :X x :Name (.-Name s) :host (.-host s) :shared (.-shared s) :nores (.-nores s)))))
+    (addr (lit Slab :Base lo :B b :RO ro :NA na :X x :Name (.-Name s) :host (.-host s) :shared (.-shared s) :nores (.-nores s) :Bus (.-Bus s) :prot (.-prot s)))))
+
+(go/method protOf "protOf is the slab's protection as mmap spells it, a Bus slab's own.\n" ^uint64 [^{:tag (* Slab)} s]
+  (when (.-Bus s)
+    (return (.-prot s)))
+  (let [^uint64 prot 3]
+    (cond
+      (.-NA s) (return 0)
+      (.-RO s) (set! prot 1))
+    (when (.-X s)
+      (set! prot bit-or 4))
+    prot))
+
+(go/method split "split puts the slab s's bytes [lo, hi) in a slab of their own, past the file's end (bus) or not, the protection s has kept, between
+what is left of s on either side.\n" [^{:tag (* Mem)} m ^{:tag (* Slab)} s ^uint64 lo ^uint64 hi ^bool bus]
+  (let [prot (.protOf s)
+        na (== (bit-and prot 3) 0)
+        ps (make (slice (* Slab)) 0 3)
+        i (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (>= (.-Base (aget (.-slabs m) i)) (.-Base s))))
+        mid (.piece s lo hi (or bus na (== (bit-and prot 2) 0)) (or bus (and na (== (bit-and prot 4) 0))) (and (not bus) (!= (bit-and prot 4) 0)))]
+    (set! (values (.-Bus mid) (.-prot mid)) (values bus prot))
+    (when (< (.-Base s) lo)
+      (set! ps (append ps (.piece s (.-Base s) lo (.-RO s) (.-NA s) (.-X s)))))
+    (set! ps (append ps mid))
+    (when (< hi (.End s))
+      (set! ps (append ps (.piece s hi (.End s) (.-RO s) (.-NA s) (.-X s)))))
+    (set! (.-slabs m) (append (append (append (make (slice (* Slab)) 0 (+ (len (.-slabs m)) 2)) (spread (subslice (.-slabs m) _ i))) (spread ps)) (spread (subslice (.-slabs m) (+ i 1)))))
+    (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))))
+
+(go/method PastEnd "PastEnd makes the pages of the mapping at base from at on ones past the file's end (Slab.Bus).\n" [^{:tag (* Mem)} m ^uint64 base ^uint64 at]
+  (when [s (.find m base 1)] (and (!= s nil) (not (.-Bus s)) (< at (.End s)))
+    (.split m s (max at (.-Base s)) (.End s) true)))
+
+(go/method Shrunk "Shrunk is the word that the file dev, ino has size bytes now (truncate, ftruncate, O_TRUNC): its mappings' pages past them raise SIGBUS from
+now on (crt-diff-1224: the access was Go's own fault, the run's end). A file that grows is seen by grown.\n" [^{:tag (* Mem)} m ^uint64 dev ^uint64 ino ^uint64 size]
+  (range [_ s (append (lit (slice (* Slab))) (spread (.-slabs m)))]
+    (when [h (.-host s)] (and (!= h nil) (.-file h) (== (.-dev h) dev) (== (.-ino h) ino) (not (.-Bus s)))
+      (let [^uint64 at (.-Base s)]
+        (when (> (pageUp size) (.-off h))
+          (set! at (max at (+ (.-Base h) (- (pageUp size) (.-off h))))))
+        (when (< at (.End s))
+          (.split m s at (.End s) true))))))
+
+(go/method Files "Files is whether a file is mapped (Shrunk is asked for one alone).\n" ^bool [^{:tag (* Mem)} m]
+  (range [_ s (.-slabs m)]
+    (when (and (!= (.-host s) nil) (.-file (.-host s)))
+      (return true)))
+  false)
+
+(go/method grown "grown is whether the file has the page of a in the Bus slab s by now (a write or an ftruncate made it longer, another process's too): that
+page and those after it the file has are the program's again.\n" ^bool [^{:tag (* Mem)} m ^{:tag (* Slab)} s ^uint64 a]
+  (let [h (.-host s)
+        lo (bit-and-not a (- PageSize 1))
+        ^uint64 hi lo]
+    (when (or (== h nil) (not (.-file h)))
+      (return false))
+    (while (and (< hi (.End s)) (hostPresent (subslice (.-B h) (- hi (.-Base h)) (+ (- hi (.-Base h)) PageSize))))
+      (set! hi + PageSize))
+    (when (== hi lo)
+      (return false))
+    (.split m s lo hi false)
+    true))
+
+(go/method reach "reach looks again at a Bus slab an access at p comes to: again, the file has the page by now; bus, it has not and the protection lets the
+access reach it (Linux looks at the mapping's protection first: SEGV_ACCERR).\n" [^{:tag (* Mem)} m ^{:tag (* Slab)} s ^uint64 p ^bool w] :results [^bool again ^bool bus]
+  (when (or (== s nil) (not (.-Bus s)) (== (bit-and (.-prot s) 3) 0) (and w (== (bit-and (.-prot s) 2) 0)))
+    (return false false))
+  (when (.grown m s p)
+    (return true false))
+  (return false true))
+
+(go/method Msync "Msync is msync's walk of the mapped pages of [a, end): with sync a file's shared pages written to the file (the host's msync); -ENOMEM when the
+range has a hole, once the rest is done.\n" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool sync]
+  (let [^uint64 mapped 0]
+    (range [_ s (.-slabs m)]
+      (let [lo (max a (.-Base s))
+            hi (min end (.End s))
+            h (.-host s)]
+        (when (< lo hi)
+          (set! mapped + (- hi lo))
+          (when (and sync (!= h nil) (.-file h) (not (.-Bus s)))
+            (when [err (hostMsync (subslice (.-B h) (- lo (.-Base h)) (- hi (.-Base h))))] (!= err nil)
+              (return (eno err)))))))
+    (when (< mapped (- end a))
+      (return (- eNOMEM)))
+    0))
 
 (go/method Protect "Protect gives the pages [base, base+size) the protection prot (mmap's and mprotect's PROT_READ 1, PROT_WRITE 2, PROT_EXEC 4,\nas x86 keeps them: none of the three no access, no PROT_WRITE read-only, else readable and writable; leftovers row 53; PROT_EXEC\nkept beside them as X, which the emulators' fetch asks and no access of crt's does, emu-protect-1223) from base\nup to the first byte no slab holds, and answers how many bytes that is (mprotect's ENOMEM when short of size: Linux too changes\nthe pages before the hole). A slab it covers in part is split; a slab whose protection changes is a new one, so that a window\nkept on the old one is dropped (coreflat's native windows), and the stack, the heap, the data and the read-only data follow\ntheir pieces (the stack's, the heap's and the data's last, the read-only data's first).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 base ^uint64 size ^uint64 prot]
   (let [na (== (bit-and prot 7) 0)
@@ -629,7 +735,7 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
     (let [end p
           ^{:tag (slice (* Slab))} out (zero (slice (* Slab)))]
       (range [_ s (.-slabs m)]
-        (when (or (<= end (.-Base s)) (>= base (.End s)) (and (== (.-RO s) ro) (== (.-NA s) na) (== (.-X s) x)))
+        (when (or (<= end (.-Base s)) (>= base (.End s)) (and (not (.-Bus s)) (== (.-RO s) ro) (== (.-NA s) na) (== (.-X s) x)))
           (set! out (append out s))
           (continue))
         (let [lo (max base (.-Base s))
@@ -637,7 +743,11 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
               ^{:tag (slice (* Slab))} ps (zero (slice (* Slab)))]
           (when (< (.-Base s) lo)
             (set! ps (append ps (.piece s (.-Base s) lo (.-RO s) (.-NA s) (.-X s)))))
-          (set! ps (append ps (.piece s lo hi ro na x)))
+          (if (.-Bus s) ; still past the file's end: its protection for when it is not
+            (let [b (.piece s lo hi true true false)]
+              (set! (.-prot b) (bit-and prot 7))
+              (set! ps (append ps b)))
+            (set! ps (append ps (.piece s lo hi ro na x))))
           (when (< hi (.End s))
             (set! ps (append ps (.piece s hi (.End s) (.-RO s) (.-NA s) (.-X s)))))
           (set! out (append out (spread ps)))
