@@ -925,6 +925,106 @@
 
 (defmacro ^:private with-rib [rib & body] `(binding [*ribs* (conj *ribs* ~rib)] ~@body))
 
+;; ---------------------------------------------------------------------------------------------
+;; Lifetimes' names (rust-lifetime-names-1224): late.rs' resolve_lifetime and resolve_anonymous_lifetime over the lifetime ribs (an
+;; item's generics, an impl's or a trait's around its items, a `for<..>`'s, a closure's binder), and with_generic_param_rib's own
+;; checks of a parameter's name; the binders' checks of resolve_bound_vars.rs and hir_ty_lowering (E0316, E0581, E0582, E0226). A
+;; lifetime of the dump has no span: it is told at the place of the innermost type, bound or predicate around it. Only in a run
+;; that records the errors (*dups*), and only what the root file writes. The planted faults (*fault*): rf-lifetime-names (E0261,
+;; E0401, E0770 left out), rf-lifetime-params (E0637 of a parameter), rf-anon-report (E0637 of a use), rf-binder-lifetimes
+;; (E0316, E0581, E0582, E0226)
+
+(def ^:private ^:dynamic *lt-at* nil)          ; the place [l c] of the innermost type, bound or predicate being walked; nil: none in the root file
+(def ^:private ^:dynamic *outer-lts* #{})      ; the lifetimes the items around this one declare (E0401, not E0261)
+(def ^:private ^:dynamic *anon-report* false)  ; within a generic parameter's bounds or a where predicate (AnonymousReportError)
+(def ^:private ^:dynamic *const-ty* false)     ; within a const parameter's type (ConstParamTy)
+(def ^:private ^:dynamic *pred-binder* nil)    ; a where predicate's `for<..>`: {:lts NAMES :self NAMES its bounded type names}
+
+(defmacro ^:private at-place [sp & body] `(binding [*lt-at* (let [s# ~sp] (if (nil? s#) *lt-at* (place s#)))] ~@body))
+
+(defn- lt-name [k] (if (vector? k) (first k) k))
+(defn- lts-in-scope "The lifetimes the ribs of this item declare, by name (normalize_to_macros_2_0: a macro_rules! mark is nothing to them)" []
+  (into #{} (comp (mapcat :lifetimes) (map lt-name)) *ribs*))
+
+(defn- lt-say!
+  "The error CODE of the lifetime NM's use, at its place after *lt-at*'s start, of the PHASE"
+  [phase code nm words]
+  (when-let [at *lt-at*]
+    (dup! phase code nm (or (when (and nm *src*) (find-ident at nm)) at) words)))
+
+(defn- lifetime-use!
+  "resolve_lifetime: a named lifetime the ribs of this item declare, or 'static; another an outer item's (E0401) or none's (E0261); in a const
+  parameter's type none but 'static (E0770). resolve_anonymous_lifetime: `'_` in a bound or a where predicate (E0637)"
+  [nm]
+  (when (and *dups* (not *crate-path*) (string? nm) *lt-at*)
+    (cond (= "'static" nm) nil
+          (= "'_" nm) (when (and *anon-report* (not= *fault* "rf-anon-report")) (lt-say! 1 "E0637" nm "`'_` cannot be used here"))
+          (= *fault* "rf-lifetime-names") nil
+          *const-ty* (lt-say! 1 "E0770" nm "the type of const parameters must not depend on other generic parameters")
+          (contains? (lts-in-scope) nm) nil
+          (contains? *outer-lts* nm) (lt-say! 1 "E0401" nm (str "can't use generic parameters from outer item: `" nm "`"))
+          :else (lt-say! 1 "E0261" nm (str "use of undeclared lifetime name `" nm "`")))))
+
+(defn- lifetime-params!
+  "with_generic_param_rib: a lifetime parameter of LTS (lifetimes-of's) named `'_` (E0637); one named 'static is items.ae's E0262, which
+  leaves the other checks of the items their say"
+  [lts]
+  (when (and *dups* (not *crate-path*) (not= *fault* "rf-lifetime-params"))
+    ;; (a name given twice is E0403 at the second, not this: the first alone)
+    (doseq [[i sp] (vals (reduce (fn [m [i _ :as e]] (if (contains? m (id-name i)) m (assoc m (id-name i) e))) {} lts)) :let [nm (id-name i)]]
+      (case nm
+        "'_" (dup! 1 "E0637" i sp "`'_` cannot be used here")
+        nil))))
+
+(defn- lts-of
+  "The lifetimes named within the form X, by name; the parameters of a `for<..>` inside it left out"
+  [x]
+  (cond (and (seq? x) (= 'lifetime (first x))) #{(second x)}
+        (and (seq? x) (#{'Attribute 'TokenStream 'MacCall} (first x))) #{}
+        (seq? x) (let [own (set (map (comp id-name #(fv % :ident)) (concat (fv x :bound_generic_params) (fv x :generic_params))))]
+                   (apply disj (reduce into #{} (map lts-of (rest x))) own))
+        (vector? x) (reduce into #{} (map lts-of x))
+        :else #{}))
+
+(defn- binder-errors!
+  "E0582 (hir_ty_lowering): a `for<..>` lifetime of the bound X (a PolyTraitRef), its own or its where predicate's, that an associated
+  type's binding or Fn sugar's output names and the trait's inputs do not (the bounded type, the arguments)"
+  [x]
+  (when (and *dups* (not *crate-path*) (not= *fault* "rf-binder-lifetimes"))
+    (let [own (set (keep (fn [p] (when (= 'Lifetime (fv p :kind)) (id-name (fv p :ident)))) (fv x :bound_generic_params)))
+          bound (into own (:lts *pred-binder*))]
+      (when (seq bound)
+        (let [ss (segs (fv (fv x :trait_ref) :path))
+              ins (atom (set (:self *pred-binder*))) outs (atom [])]
+          (doseq [s ss :let [a (some-val (fv s :args))] :when a]
+            (case (head a)
+              AngleBracketed (doseq [g (fv (second a) :args)]
+                               (case (head g)
+                                 Arg (swap! ins into (lts-of (second g)))
+                                 Constraint (let [c (second g) k (fv c :kind)]
+                                              (when (= 'Equality (head k)) (swap! outs conj [(id-name (fv c :ident)) (lts-of k)])))
+                                 nil))
+              Parenthesized (let [p (second a)] (swap! ins into (lts-of (fv p :inputs))) (swap! outs conj ["Output" (lts-of (fv p :output))]))
+              nil))
+          (doseq [[assoc names] @outs nm (sort names) :when (and (contains? bound nm) (not (contains? @ins nm)))]
+            (lt-say! 2 "E0582" nm (str "binding for associated type `" assoc "` references lifetime `" nm "`, which does not appear in the trait input types"))))))))
+
+(defn- fn-ptr-errors!
+  "E0581: a fn pointer's `for<..>` lifetime its output names and its inputs do not"
+  [fp]
+  (when (and *dups* (not *crate-path*) (not= *fault* "rf-binder-lifetimes"))
+    (let [own (set (keep (fn [p] (when (= 'Lifetime (fv p :kind)) (id-name (fv p :ident)))) (fv fp :generic_params)))
+          d (fv fp :decl) ins (lts-of (mapv #(fv % :ty) (fv d :inputs)))]
+      (doseq [nm (sort (lts-of (fv d :output))) :when (and (contains? own nm) (not (contains? ins nm)))]
+        (lt-say! 2 "E0581" nm (str "return type references lifetime `" nm "`, which is not constrained by the fn input types"))))))
+
+(defn- object-errors!
+  "E0226: a trait object of two lifetime bounds or more"
+  [bounds]
+  (when (and *dups* (not *crate-path*) (not= *fault* "rf-binder-lifetimes"))
+    (when-let [[_ l] (next (filter #(= 'Outlives (head %)) bounds))]
+      (lt-say! 2 "E0226" (second l) "only a single explicit lifetime bound is permitted"))))
+
 (declare import-name binder-rib walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use settle-imports! declare-imports! check-imports! check-macro-calls! all-modules)
 
 ;; The traits in scope of a method call and of a path by its type (rust-traits-1223): rustc_resolve's traits_in_scope: the module's and
@@ -1034,13 +1134,16 @@
                          (report-path (nth k 2) :value)
                          (walk-ty t)))
                 Const (walk-expr (fv (second g) :value))
+                Lifetime (lifetime-use! (second (second g)))
                 nil))
         Constraint (walk x)
         nil))
-    Parenthesized (let [p (second a)] (doseq [t (fv p :inputs)] (walk-ty (if (= 'Param (head t)) (fv t :ty) t))) (walk (fv p :output)))
+    ;; (Fn sugar's own anonymous lifetimes: no bound's E0637 within it)
+    Parenthesized (let [p (second a)] (binding [*anon-report* false] (doseq [t (fv p :inputs)] (walk-ty (if (= 'Param (head t)) (fv t :ty) t))) (walk (fv p :output))))
     nil))
 
 (defn walk-ty [t]
+  (at-place (fv t :span)
   (let [k (fv t :kind)]
     (case (if (seq? k) (head k) k)
       Path (do (when-let [q (some-val (second k))] (walk-ty (fv q :ty)))
@@ -1050,13 +1153,22 @@
       ;; the signature's types alone, resolve_fn_signature): `fn(s: S)` in a parameter's type is not a local `s` of the
       ;; function (abi-sysv64-arg-passing.rs's indirect_call)
       FnPtr (let [d (fv (second k) :decl)]
-              (with-rib (binder-rib (fv (second k) :generic_params) (fv t :span))
-                (doseq [prm (fv d :inputs)] (walk-ty (fv prm :ty)))
-                (walk (fv d :output))))
-      (walk k))))
+              (fn-ptr-errors! (second k))
+              (binding [*anon-report* false]
+                (with-rib (binder-rib (fv (second k) :generic_params) (fv t :span))
+                  (doseq [prm (fv d :inputs)] (walk-ty (fv prm :ty)))
+                  (walk (fv d :output)))))
+      ;; (rust-lifetime-names-1224: `&` with no lifetime in a bound or a where predicate)
+      Ref (do (when (and *anon-report* (= 'None (second k)) *dups* (not *crate-path*) (not= *fault* "rf-anon-report"))
+                (lt-say! 1 "E0637" nil "`&` without an explicit lifetime name cannot be used here"))
+              (walk k))
+      TraitObject (do (object-errors! (second k)) (walk k))
+      (walk k)))))
 
 (defn- walk-poly-trait-ref [x]
-  (with-rib (binder-rib (fv x :bound_generic_params) (fv x :span)) (report-path (fv (fv x :trait_ref) :path) :type)))
+  (at-place (fv x :span)
+    (binder-errors! x)
+    (with-rib (binder-rib (fv x :bound_generic_params) (fv x :span)) (binding [*pred-binder* nil] (report-path (fv (fv x :trait_ref) :path) :type)))))
 
 (defn- bound-trait [b]
   (when (= 'Trait (head b)) (walk-poly-trait-ref (second b)) true))
@@ -1066,6 +1178,7 @@
 ;; Generic walk: every subform but attributes and token streams
 (defn walk [x]
   (cond
+    (and (seq? x) (= 'lifetime (first x))) (lifetime-use! (second x))
     (seq? x)
     (case (if (keyword? (second x)) (first x) ::variant)
       Expr (walk-expr x)
@@ -1075,8 +1188,18 @@
       Item (walk-item x)
       (Attribute TokenStream DelimArgs Visibility MacCall) nil
       PolyTraitRef (walk-poly-trait-ref x)
-      WherePredicate (binding [*predicate-span* (fv x :span)] (walk (fv x :kind)))
-      WhereBoundPredicate (with-rib (binder-rib (fv x :bound_generic_params) *predicate-span*) (walk (fv x :bounded_ty)) (walk (fv x :bounds)))
+      WherePredicate (binding [*predicate-span* (fv x :span) *anon-report* true] (at-place (fv x :span) (walk (fv x :kind))))
+      WhereBoundPredicate (let [own (keep (fn [p] (when (= 'Lifetime (fv p :kind)) (id-name (fv p :ident)))) (fv x :bound_generic_params))]
+                            ;; (rust-lifetime-names-1224: E0316, a `for<..>` of the predicate's and one of its bound's)
+                            (when (and (seq (fv x :bound_generic_params)) *dups* (not *crate-path*) (not= *fault* "rf-binder-lifetimes"))
+                              ;; (one of the same name is E0496 alone, as the files judged by rustc have it)
+                              (when-let [b (first (filter #(and (= 'Trait (head %)) (seq (fv (second %) :bound_generic_params))
+                                                                (not-any? (set own) (keep (fn [p] (id-name (fv p :ident))) (fv (second %) :bound_generic_params))))
+                                                          (fv x :bounds)))]
+                                (binding [*lt-at* (or (place (fv (second b) :span)) *lt-at*)] (lt-say! 2 "E0316" nil "nested quantification of lifetimes"))))
+                            (with-rib (binder-rib (fv x :bound_generic_params) *predicate-span*)
+                              (walk (fv x :bounded_ty))
+                              (binding [*pred-binder* (when (seq own) {:lts (set own) :self (lts-of (fv x :bounded_ty))})] (walk (fv x :bounds)))))
       (loop [s (rest x)]
         (when (seq s)
           (if (= :attrs (first s))
@@ -1207,6 +1330,7 @@
       (do (walk-expr e) {:locals {}}))))
 
 (defn walk-expr [e]
+  (at-place (fv e :span)
   (let [k (fv e :kind)]
     (case (head k)
       Path (do (when-let [q (some-val (second k))] (walk-ty (fv q :ty)))
@@ -1236,13 +1360,16 @@
                           grib (if g (walk-cond (if (= 'Guard (head g)) (fv g :cond) g)) {:locals {}})]
                       (with-rib grib
                         (when-let [b (some-val (fv a :body))] (walk-expr b))))))))
+      ;; (rust-lifetime-names-1224: a closure's `for<..>` binds its lifetimes in its signature and body)
       Closure (let [c (second k)
-                    d (fv c :fn_decl)
-                    rib (binding [*bindings* (atom {}) *pat-ctx* (atom [[:product {}]]) *pat-src* "function parameter"]
-                          (doseq [prm (fv d :inputs)] (walk-ty (fv prm :ty)) (walk-pat (fv prm :pat)))
-                          {:locals @*bindings*})]
-                (walk (fv d :output))
-                (with-rib rib (walk-expr (fv c :body))))
+                    d (fv c :fn_decl) b (fv c :binder)
+                    go (fn []
+                         (let [rib (binding [*bindings* (atom {}) *pat-ctx* (atom [[:product {}]]) *pat-src* "function parameter"]
+                                     (doseq [prm (fv d :inputs)] (walk-ty (fv prm :ty)) (walk-pat (fv prm :pat)))
+                                     {:locals @*bindings*})]
+                           (walk (fv d :output))
+                           (with-rib rib (walk-expr (fv c :body)))))]
+                (if (= 'For (head b)) (with-rib (binder-rib (fv b :generic_params) (fv b :span)) (go)) (go)))
       Let (let [[_ pat init] k] (walk-expr init) (walk-pat pat))
       MethodCall (let [mc (second k)]
                    (note-traits! mc (fv (fv mc :seg) :ident))
@@ -1251,7 +1378,7 @@
                    (doseq [x (fv mc :args)] (walk-expr x)))
       Field (walk-expr (second k))
       Try (do (walk-expr (second k)) (emit! (fv e :span) {:t :local :span nil}))
-      (walk k))))
+      (walk k)))))
 
 (defn walk-block [b]
   (let [stmts (fv b :stmts)
@@ -1312,6 +1439,7 @@
   (let [lts (when *dups* (lifetimes-of ps (lo-of span)))]
     (dup-names! 1 "E0403" #(str "the name `" % "` is already used for a generic parameter in this item's generic parameters") lts)
     (shadowed-lifetimes! lts)
+    (lifetime-params! lts)
     {:lifetimes (mapv (comp item-key first) lts)}))
 
 (defn- dup-generics!
@@ -1334,6 +1462,7 @@
   (dup-generics! g)
   (let [lts (when *dups* (lifetimes-of (fv g :params) (lo-of (fv g :span))))]
     (shadowed-lifetimes! lts)
+    (lifetime-params! lts)
     (assoc (with-const-params (generics-rib* g)) :lifetimes (mapv (comp item-key first) lts))))
 
 (defn- walk-generics [g]
@@ -1341,11 +1470,11 @@
     ;; a param's inline bounds are lowered to a where predicate whose bounded type is a path to the param
     (when (and (seq (fv p :bounds)) (= 'Type (head (fv p :kind))))
       (let [nm (id-name (fv p :ident))] (emit! (:span (lexical :type nm 0)) (lexical :type nm 0))))
-    (doseq [b (fv p :bounds)] (or (bound-trait b) (walk b)))
+    (binding [*anon-report* true] (at-place (fv g :span) (doseq [b (fv p :bounds)] (or (bound-trait b) (walk b)))))
     (let [k (fv p :kind)]
       (case (head k)
         Type (when-let [d (some-val (fv k :default))] (walk-ty d))
-        Const (walk-ty (fv k :ty))
+        Const (binding [*const-ty* true] (walk-ty (fv k :ty)))
         nil)))
   (walk (fv (fv g :where_clause) :predicates)))
 
@@ -1397,7 +1526,8 @@
 
 (defn walk-item [item]
   (let [k (fv item :kind) sp (fv item :span)]
-    (binding [*ribs* (item-ribs)]
+    ;; (rust-lifetime-names-1224: an outer item's lifetimes are no item's own: E0401)
+    (binding [*outer-lts* (into *outer-lts* (lts-in-scope)) *anon-report* false *const-ty* false *pred-binder* nil *lt-at* nil *ribs* (item-ribs)]
       (case (head k)
         Fn (walk-fn (second k))
         (Struct Union) (let [[_ _ g data] k]
@@ -1421,7 +1551,7 @@
                  ;; so `Self` in `impl PartialEq<Cow<'_, Self>> for CStr` is the self type
                  (with-rib self
                    (walk-generics g)
-                   (when-let [h (some-val (fv im :of_trait))] (let [p (fv (fv h :trait_ref) :path)] (report-path p :type) (check-members! im p)))
+                   (when-let [h (some-val (fv im :of_trait))] (let [p (fv (fv h :trait_ref) :path)] (at-place (fv p :span) (report-path p :type)) (check-members! im p)))
                    (walk-ty (fv im :self_ty))
                    (doseq [it (fv im :items)] (walk-assoc it))))))
         Trait (let [t (second k) g (fv t :generics)]

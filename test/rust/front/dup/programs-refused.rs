@@ -181,7 +181,7 @@ macro_rules! m { ($a:ident) => { struct M { x: u8, pub $a: u8 } struct N { $a: u
 //# x_f13_regained_block
 mod c { pub struct T { pub a: u8 } } mod a { pub use super::c::T; pub fn T() {} } fn main() { use a::T; struct T { b: u8 } } //~ E0255
 //# x_f14_placeholder_lifetimes
-fn u<'_, '_, T, T>(a: T) {} fn main() {} //~ E0403 E0403
+fn u<'_, '_, T, T>(a: T) {} fn main() {} //~ E0403 E0403 E0637
 //# x_f15_static_lifetimes
 fn u<'static, 'static>() {} fn main() {} //~ E0403
 //# y_g02_ref_static_then_fn
