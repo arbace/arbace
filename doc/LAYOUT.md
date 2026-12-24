@@ -767,7 +767,9 @@ Direction:
   picks slice K of N (the one whose latest run failed, else one that never ran, else the least recently run; an empty store: by the
   key), names it in the key (a line `spread K/N`: a pass holds for what ran) and in the plan, gives it to the command
   (`"$GATE_SLICE"`; the scripts' `--slice K/N`, `bin/lib/slice.bash`), and the runner notes it in the store's `_rotation/`, so that N
-  keys that pass are the whole; the whole is also a full-tier step's (`test/gate/spread-test.bash`). `bin/gate-unit-keys`
+  keys that pass are the whole; the whole is also a full-tier step's (`test/gate/spread-test.bash`). Two limits: when a step's N
+  changes, a failure still open under the old N is forgotten, so whoever changes an N looks at the step's open failures first; and a
+  failure on a commit later amended or rebased, or on a dirty tree, does not count for the next choice. `bin/gate-unit-keys`
   measures which checks of a finished gate unit-level keys would have rerun (`test/gate/unitkeys.ae`, GDS26, GDS27). `bin/gate --full` adds, one after another (concurrently by chain with
   `GATE_FULL_PARALLEL=1`): javac's tool (`bin/javac-vendor tool`, built once per `arbace_javac_key`
   and kept by that key in `ARBACE_GATE_EXES/javac-KEY`, j2g on the gate's executable) and javac on Arbace (`bin/javac-vendor
