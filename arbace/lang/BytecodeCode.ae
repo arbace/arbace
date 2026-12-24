@@ -1206,9 +1206,14 @@
           (set! (.-c mr) wc)
           (set! (.-site mr) (Bytecode/methodType (.-loader bc) desc))
           (return mr))
+        ;; a parameter's class that is absent: no method of the world's has it, and the JVM, which compares descriptors, says so
+        ;; (NoSuchMethodError; jvm-resources-1224). A class of the JDK's this build lacks is named as it is
         (loop [^int j 0]
           (when (< j (alength ps))
-            (aset pcs j (Bytecode/descClass (.-loader bc) (aget ps j)))
+            (try
+              (aset pcs j (Bytecode/descClass (.-loader bc) (aget ps j)))
+              (catch NoClassDefFoundError t
+                (throw (if (BytecodeCode/jdkName (aget ps j)) t (.noMethod this c name desc kind)))))
             (recur (unchecked-inc-int j))))
         (if init
             (let [rc (try (.getDeclaredConstructor wc pcs) (catch Throwable _ nil))]
@@ -1221,16 +1226,20 @@
               mr)
             (let [rm (let [r (BytecodeCode/worldMethod wc name pcs)]
                        ;; an interface has Object's public methods alone (JVMS 5.4.3.4)
-                       (if (and (some? r) (.isInterface c) (identical? (.getDeclaringClass r) Object)
-                                (not (Modifier/isPublic (.getModifiers r))))
-                           nil
-                           r))]
+                       (cond
+                         (nil? r) nil
+                         (and (.isInterface c) (identical? (.getDeclaringClass r) Object) (not (Modifier/isPublic (.getModifiers r)))) nil
+                         ;; the descriptor's result is the method's too (JVMS 5.4.3.3: Math.abs(int) as a long's was answered,
+                         ;; jvm-resources-1224): another than r's is a method r overrides, or none
+                         (.gives this r c name pcs (Bytecode/ret desc)) r
+                         (and (not (identical? wc Object)) (not (.isInterface wc)) (BytecodeCode/worldSuperHas wc key)) nil
+                         :else (throw (.noMethod this c name desc kind))))]
               (set! (.-rm mr) rm)
               (when (some? rm) (.checkMember this mr (.getDeclaringClass rm) (.getModifiers rm) op kind))
               ;; invokespecial of a method neither an interpreted superclass nor the world's has
               (when (and (nil? rm) (== op 183) (not (.isInterface wc))
                          (or (identical? wc Object) (not (BytecodeCode/worldSuperHas wc key)))
-                         (not (BytecodeCode/worldIfaceDeclares c name pcs)))
+                         (not (.worldIfaceDeclares this c name pcs (Bytecode/ret desc))))
                 (throw (Bytecode/error 5 (BytecodeCode/external c name desc))))
               (cond
                 (and (some? rm) (Modifier/isStatic (.getModifiers rm))) (do (set! (.-kind mr) 2) mr)
@@ -1246,7 +1255,7 @@
                 ;; 5.4.3.4: NoSuchMethodError, not an AbstractMethodError at the call)
                 (and (nil? rm) (some? k))
                   (cond
-                    (BytecodeCode/worldIfaceDeclares c name pcs) (do (set! (.-kind mr) 1) mr)
+                    (.worldIfaceDeclares this c name pcs (Bytecode/ret desc)) (do (set! (.-kind mr) 1) mr)
                     ;; a method of the nearest superclass of the world (not Object, whose members reflection lists) that
                     ;; jrt's reflection does not list, a protected one (Observable.setChanged, ClassLoader.definePackage,
                     ;; AbstractQueuedSynchronizer.getState): a virtual call, selected at the call from the receiver's classes,
@@ -1378,8 +1387,9 @@
       (catch Throwable _ true)))
 
   ;; does a world interface of interpreted class or interface c (its own, its interpreted superclasses' and superinterfaces',
-  ;; transitively) declare or inherit the method name of parameter classes pcs (JVMS 5.4.3.3 step 3, 5.4.3.4 step 3)
-  (method ^:private ^:static worldIfaceDeclares ^boolean [^Class c ^String name ^Class/1 pcs]
+  ;; transitively) declare or inherit the method name of parameter classes pcs and result ret (JVMS 5.4.3.3 step 3, 5.4.3.4
+  ;; step 3)
+  (method ^:private worldIfaceDeclares ^boolean [this ^Class c ^String name ^Class/1 pcs ^String ret]
     (if (nil? c)
         false
         (let [is (.getInterfaces c)
@@ -1387,15 +1397,58 @@
                     (if (< i (alength is))
                         (let [ic (aget is i)]
                           (if (if (nil? (Bytecode/klassOf ic))
-                                  (some? (BytecodeCode/worldMethod ic name pcs))
-                                  (BytecodeCode/worldIfaceDeclares ic name pcs))
+                                  (let [m (BytecodeCode/worldMethod ic name pcs)]
+                                    (and (some? m) (.gives this m ic name pcs ret)))
+                                  (.worldIfaceDeclares this ic name pcs ret))
                               true
                               (recur (unchecked-inc-int i))))
                         false))]
           (if hit
               true
               (let [sc (.getSuperclass c)]
-                (and (some? sc) (some? (Bytecode/klassOf sc)) (BytecodeCode/worldIfaceDeclares sc name pcs)))))))
+                (and (some? sc) (some? (Bytecode/klassOf sc)) (.worldIfaceDeclares this sc name pcs ret)))))))
+
+  ;; does method m of the world, found by class c, name and parameter classes pcs, stand for one of result ret: its own result,
+  ;; or that of a method it overrides (worldDeclares), or, where the overridden one is a class's that jrt's reflection does
+  ;; not show (AbstractStringBuilder's; ReentrantReadWriteLock's readLock as ReadWriteLock's), a wider class than its own:
+  ;; the JDK has a bridge there, or no such method, and which is not known here, so the call is made. Object is not taken so
+  (method ^:private gives ^boolean [this ^Method m ^Class c ^String name ^Class/1 pcs ^String ret]
+    (or (.equals ret (.descriptorString (.getReturnType m)))
+        (BytecodeCode/worldDeclares c name pcs ret)
+        (let [r (try (Bytecode/descClass (.-loader bc) ret) (catch LinkageError _ nil))]
+          (and (some? r) (not (identical? r Object)) (.isAssignableFrom r (.getReturnType m))))))
+
+  ;; does a class or interface of the world among x, its superclasses and its superinterfaces declare the method name of
+  ;; parameter classes pcs and result ret: what a method that overrides it with a narrower result answers in the JDK by a
+  ;; bridge (StringBuffer.append's AbstractStringBuilder), which jrt's reflection does not list. Asked only when the method
+  ;; found has another result
+  (method ^:private ^:static worldDeclares ^boolean [^Class x ^String name ^Class/1 pcs ^String ret]
+    (when (nil? x) (return false))
+    (when (nil? (Bytecode/klassOf x))
+      (let [ms (try (.getDeclaredMethods x) (catch Throwable _ (new Method/1 0)))]
+        (loop [^int i 0]
+          (when (< i (alength ms))
+            (let [m (aget ms i)]
+              (when (and (.equals name (.getName m)) (.equals ret (.descriptorString (.getReturnType m)))
+                         (java.util.Arrays/equals ^Object/1 pcs ^Object/1 (.getParameterTypes m)))
+                (return true)))
+            (recur (unchecked-inc-int i))))))
+    (when (BytecodeCode/worldDeclares (.getSuperclass x) name pcs ret) (return true))
+    (let [is (.getInterfaces x)]
+      (loop [^int i 0]
+        (if (< i (alength is))
+            (if (BytecodeCode/worldDeclares (aget is i) name pcs ret) true (recur (unchecked-inc-int i)))
+            false))))
+
+  ;; NoSuchMethodError of method name of class c; a handle's array class stands for Object (linkMethodHandleConstant)
+  (method ^:private noMethod ^Throwable [this ^Class c ^String name ^String desc ^int kind]
+    (Bytecode/error 5 (BytecodeCode/external (if (and (> kind 0) (.isArray c)) Object c) name desc)))
+
+  ;; is d the descriptor of a class (or of an array of it) with a name of the JDK's
+  (method ^:private ^:static jdkName ^boolean [^String d]
+    (let [n (.substring d (unchecked-inc-int (.lastIndexOf d "[")))]
+      (or (.startsWith n "Ljava/") (.startsWith n "Ljavax/") (.startsWith n "Ljdk/") (.startsWith n "Lsun/") (.startsWith n "Lcom/sun/")
+          (.startsWith n "Lorg/w3c/dom/") (.startsWith n "Lorg/xml/sax/"))))
 
   ;; a method of a class of the world by reflection: public ones (with the interfaces'), then the declared ones up
   ;; the superclasses; for an interface then Object's public ones (JVMS 5.4.3.4: an interface method's resolution looks
