@@ -239,6 +239,8 @@
 #                                         its own object's Rust crate, with its C shim and its functions' causes
 #        bin/core-kernel c2r-objects-judge [ID...]
 #                                         the oracle tier's judge of that shape over test/core/kernel/object-*.c
+#        bin/core-kernel c2r-list         test/core/kernel/c2r-list.txt with cgo-sample.txt: the programs of c2r-sample and c2r-idiom,
+#                                         checked against the tree and c2r-idiom.edn, nothing run
 #        bin/core-kernel c2r-idiom [--record [--accept ID]...] [--only LIST] [--jobs N]
 #                                         K2-Q10 (a)'s check-time part (SPEC.md §15.6.1-§15.6.5; bin/lib/core/c2r-idiom, its
 #                                         header): the fixtures test/core/k2/idiom/ (counts by hand, mutants), then c2r's own
@@ -854,6 +856,23 @@ run_mlir() {
   arbace_tool -m arbace.repr.mlir sections "$work/samples.files" "$root/test/mlir" "$work/samples.raw" || return 1
   awk -F'\t' '{ printf "samples/%s\t%s\t%s\t%s\tn\n", $1, $2, $3, $4 }' "$work/samples.raw" > "$work/samples.tsv"
   arbace_tool -m arbace.kernel.mlir mlir "$root" "$work/mlir.tsv" "$@" "$work/core-tier.tsv" "$work/core-conversion.tsv" "$work/samples.tsv"
+}
+
+# c2r_list sample|idiom: the programs c2r-sample and c2r-idiom take when no --only names others: test/core/kernel/c2r-list.txt's fixtures
+# (its `idiom PATH` lines idiom's alone) and cgo-sample.txt's programs
+c2r_list() {
+  awk -v w="$1" '/^#/ || !NF { next } $1 == "idiom" { if (w == "idiom") { sub(/^idiom /, ""); print }; next } { print }' "$root/test/core/kernel/c2r-list.txt" "$root/test/core/kernel/cgo-sample.txt"
+}
+
+# c2r_list_check: the list against the tree and the record, nothing run: a line of no file or named twice, a c2r-*.c of the directory no line
+# names, and a program recorded in c2r-idiom.edn that no whole run takes (a recorded row nothing judges) fail by name: 1
+c2r_list_check() {
+  local k=$root/test/core/kernel bad
+  bad=$( { c2r_list idiom | sort | uniq -d | sed 's/^/named twice: /'
+    sed '/^#/d;s/^idiom //' "$k/c2r-list.txt" | while IFS= read -r f; do [ -f "$root/$f" ] || echo "no such file: $f"; done
+    for f in "$k"/c2r-*.c; do case $f in *.main.c) ;; *) echo "${f#"$root"/}" ;; esac; done | sort | comm -23 - <(c2r_list idiom | sort) | sed 's/^/in no line: /'
+    grep -o '^  "[^"]*[/][^"]*" {' "$k/c2r-idiom.edn" | cut -d'"' -f2 | sort | comm -23 - <(c2r_list idiom | sort) | sed 's/^/recorded in c2r-idiom.edn, taken by no whole run: /'; } )
+  [ -z "$bad" ] || { sed 's/^/   FAIL c2r-list.txt: /' <<< "$bad"; return 1; }
 }
 
 # run_c [--record] [--only LIST] [--corpus C,...]: C's run corpora's programs, as bin/lib/ci/check enumerates them (its list.tsv:
@@ -1900,6 +1919,11 @@ nat_seal_rows() {
   for x in "$nw/seal-self.img" "$nw/seal-self.bin"; do nat_seal_refused 'would replace what it is made from' --native-seal "$nw/seal-self.img" "$x" "$core"; done
   cmp -s "$img" "$nw/seal-self.img" || why="$why; the text image written over"
   nat_seal_say "control cut: a file a byte short or a byte long refused by name; an image sealed into its own text refused, the text kept"
+  # the tables' words (emit-reloc-guard-1224): a function's code offset past a signed word refused by its column's name, never cut;
+  # the edges written
+  why=; for x in 2147483648 -2147483649 4294967296; do nat_seal_refused "native: column fns.code-offset of $x past a word" --native-column $x; done
+  for x in 2147483647 -2147483648 -1; do "$flat_exe" --native-column $x > "$nw/seal.out" 2>&1 || why="$why; $x refused: $(head -1 "$nw/seal.out")"; done
+  nat_seal_say "control column: a table's word past a signed word refused by its column's name (fns.code-offset), its edges written"
   sed 's/^\(\] :attrs {:fn 1 :frame \)0 /\164 /' "$core" > "$nw/seal-edited.core"; why=
   cmp -s "$core" "$nw/seal-edited.core" && why="the edited unit is the unit"
   nat_seal_refused 'the image was sealed with another unit' --native "$b" "$nw/seal-edited.core"
@@ -2202,6 +2226,13 @@ nat_templates_rows() {
   got=$(tpl_own "$nw/own-reg.ae"); nat_tpl_n=$((nat_tpl_n + 1))
   if [ "$got" != "$own" ] && grep -qF -- "$f" <<< "$got"; then echo "   ok   control own-reg: an executable's own form of a register it keeps is not a recorded one: $f..."
   else echo "   FAIL control own-reg: $got"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
+  # amd64's layout patches a branch's rel32 through arbace.kernel.native.amd64/rel32 (emit-reloc-guard-1224): a displacement past a
+  # signed word refused by name, never cut; each edge's value kept (on either ISA's run: the emitter's code, not the host's)
+  r=$(arbace_tool -e "(let [f (requiring-resolve 'arbace.kernel.native.amd64/rel32)] (prn (mapv f [2147483647 -2147483648 0])) (f 2147483648))" 2>&1)
+  nat_tpl_n=$((nat_tpl_n + 1)); f=$(arbace_tool -e "((requiring-resolve 'arbace.kernel.native.amd64/rel32) -2147483649)" 2>&1)
+  if grep -qxF '[2147483647 -2147483648 0]' <<< "$r" && grep -qF 'a branch of 2147483648 bytes past rel32' <<< "$r" && grep -qF 'a branch of -2147483649 bytes past rel32' <<< "$f"
+  then echo "   ok   control rel32: amd64's branch displacements at a signed word's edges kept, one past either refused by name"
+  else echo "   FAIL control rel32: $(tail -1 <<< "$r" | cut -c1-200); $(tail -1 <<< "$f" | cut -c1-200)"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
   nat_atomic_controls "$nw" $isa
 }
 
@@ -3512,6 +3543,7 @@ case ${1:-} in
   c2r-sample) shift; . "$root/bin/lib/core/c2r"; run_c2r_sample "$@" ;;
   c2r-controls) . "$root/bin/lib/core/c2r"; run_c2r_controls ;;
   c2r) shift; . "$root/bin/lib/core/c2r"; run_c2r "$@" ;;
+  c2r-list) c2r_list idiom; c2r_list_check ;;
   c2r-idiom) shift; . "$root/bin/lib/core/c2r-idiom"; run_c2r_idiom "$@" ;;
   c2r-rustc) shift; . "$root/bin/lib/core/c2r-rustc"; run_c2r_rustc "$@" ;;
   c2r-tools) shift; . "$root/bin/lib/core/c2r-tools"; run_c2r_tools "$@" ;;
@@ -3523,5 +3555,5 @@ case ${1:-} in
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
   *) [ -n "${1:-}" ] || set -- given
-     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-diff, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, java-diff, clojure-emit, clojure-diff, flat-sample, flat, passes, passes-sample, passes-diff, passes-shapes, native-sample, native-template-meaning, native, native-exe, native-exe-sample, native-floor, fp-flags, flat-compile-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-direct-census, llvm-composed, llvm-native, llvm-sample, asm-sample, asm-words, asm-flat-sample, asm-flat, asm-flat-amd64, asm-flat-arm64, asm-flat-diff, flat-diff, asm-flat-real, asm-fp-sample, asm-amd64-meaning, asm-arm64-meaning, asm-libc-arm64, asm, jvm-sample, jvm, jvm-eval, class-diff, jvm-jar, wasm-sample, wasm, wasm-run-sample, wasm-flat, wasm-diff, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-diff, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c-diff, cpp-diff, crt-diff, c-real, llvm-diff, c2r-refs, c2r-sample, c2r-controls, c2r, c2r-idiom, c2r-tools, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, go-diff, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
+     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-diff, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, java-diff, clojure-emit, clojure-diff, flat-sample, flat, passes, passes-sample, passes-diff, passes-shapes, native-sample, native-template-meaning, native, native-exe, native-exe-sample, native-floor, fp-flags, flat-compile-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-direct-census, llvm-composed, llvm-native, llvm-sample, asm-sample, asm-words, asm-flat-sample, asm-flat, asm-flat-amd64, asm-flat-arm64, asm-flat-diff, flat-diff, asm-flat-real, asm-fp-sample, asm-amd64-meaning, asm-arm64-meaning, asm-libc-arm64, asm, jvm-sample, jvm, jvm-eval, class-diff, jvm-jar, wasm-sample, wasm, wasm-run-sample, wasm-flat, wasm-diff, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-diff, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c-diff, cpp-diff, crt-diff, c-real, llvm-diff, c2r-refs, c2r-sample, c2r-controls, c2r, c2r-idiom, c2r-list, c2r-tools, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, go-diff, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
 esac

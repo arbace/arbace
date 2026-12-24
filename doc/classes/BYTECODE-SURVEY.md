@@ -36,7 +36,9 @@ translated code), its fields are the object's slots and the Klass's statics, its
 `CF$Klass.init` (JLS 12.4.2), its frames show in stack traces (queue 416's shadow stack). A bytecode method calls an
 interpreted method (Java forms or bytecode) by its `Meth`, a method of the world by reflection (`java.lang.reflect`,
 jrt's member tables: public members) or by the host's super calls (`superCall`, `superCtor`, `superField`: protected
-members of a superclass of the world), as the Java forms' interpreter does (`CF$CallV`, `CF$CallR`, `CF$SuperCall`).
+members of a superclass of the world), as the Java forms' interpreter does (`CF$CallV`, `CF$CallR`, `CF$SuperCall`). Whether the
+superclass has such a method is `superHas`'s answer, asked before the call: an UnsupportedOperationException of the method's own
+(`AbstractQueuedSynchronizer.tryAcquire`'s) is the call's (the fixture `protected-world`, jvm-super-unsupported-1224).
 
 The loader, the interpreter and the verifier are **Java forms** in `arbace/lang/Bytecode.ae` (package `arbace.lang`,
 translated by j2g into the executable and into every program, as `Compiler.ae`'s interpreter is): the class model they
@@ -96,13 +98,16 @@ the `CF$Frame`'s slots by local index. Every instruction of JVMS 6.5 (202 opcode
   `AbstractMethodError`, `IncompatibleClassChangeError`. Since jvm-link-loader-1224 one resolution serves the instructions,
   the method handles and the metafactories (`resolveMethod`, `resolveField`, each with the instruction or the handle's kind),
   in the order and with the texts of jdk26u's `linkResolver.cpp`, for a handle `MethodHandles.Lookup`'s: the class and its
-  access; the entry's tag against class or interface; the member; its access (a private one by the nest, a protected one of
+  access; the entry's tag against class or interface; the member (a world class's method by its result's type too,
+  jvm-resources-1224: `gives`); its access (a private one by the nest, a protected one of
   another package by the reference's class); static or not; a final field's store; `invokespecial`'s direct superinterface. A
   package-private method is overridden within its package alone (5.4.5: `select`). In a class's vtable a class's method hides
   the interfaces', the nearest superclass of the world's public ones too (`Bytecode/worldImplements`), and where two
   interfaces give a default the maximally specific one is taken, or the entry throws (`Bytecode/defaultMethod`, 5.4.6). Not
   done: a member of a world class that jrt's reflection does not list is missing (`NoSuchMethodError`, `NoSuchFieldError`)
-  where HotSpot says `IllegalAccessError`; a module's exports are not asked; a world interface's default is not weighed
+  where HotSpot says `IllegalAccessError`; a world method named with a wider result than its own, no bridge of the JDK's, is
+  called and its value given in silence, where HotSpot has `NoSuchMethodError` (`gives`: jrt's reflection lists no bridges, so
+  the two are not told apart; `String.trim()` as a `CharSequence`'s); a module's exports are not asked; a world interface's default is not weighed
   against an interpreted one's;
 - `invokedynamic` and dynamic constants by their bootstrap methods: `LambdaMetafactory.metafactory` and
   `altMetafactory` (a class made at run time implementing the interface, its method calling the implementation method,

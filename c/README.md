@@ -13,9 +13,9 @@ target"; doc/CROPS-SCORE.md, the independence of the C crop). Before it, the rea
   `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `stdint.h` (musl's, then C23's widths), `stdatomic.h`, `stdbit.h`,
   `stdckdint.h`, `varargs.h` (an error); `omp.h` (the OpenMP 5.2 API's runtime routines, declarations only: Arbace's C has
   no OpenMP); the x86 intrinsics headers `mmintrin.h`, `xmmintrin.h`, `emmintrin.h`, `pmmintrin.h`, `tmmintrin.h`,
-  `smmintrin.h`, `immintrin.h`, `x86intrin.h` and `mm_malloc.h` (Intel's names and signatures as the Intel Intrinsics
-  Guide gives them, declared only: Arbace's C has no SIMD, doc/c/SPEC.md §14, so a call does not link; the subset the
-  corpora use, the rest left out). Arbace's own, under the EPL-1.0 (LICENSE.md).
+  `smmintrin.h`, `nmmintrin.h`, `immintrin.h`, `x86intrin.h` and `mm_malloc.h` (Intel's names and signatures as the Intel
+  Intrinsics Guide gives them, their bodies C over GNU vector types written from its descriptions, doc/c/SPEC.md §14; the subset
+  the corpora use, the rest left out). Arbace's own, under the EPL-1.0 (LICENSE.md).
 - musl 1.2.6's headers, installed at `/usr/include`: its release tarball (test/c/corpora.edn's `:musl-1.2.6`, pinned by
   SHA-256, MIT) as `make install-headers` lays them out (`include/`, `arch/generic/bits` with `arch/x86_64/bits` over it,
   the generated `bits/alltypes.h` and `bits/syscall.h`), not Alpine's musl-dev (which patches `libintl.h` and

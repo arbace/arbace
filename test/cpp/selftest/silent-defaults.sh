@@ -15,6 +15,10 @@
 # inherit-virtual-va (refused by name), constructors inherited through a virtual base; inherit-virtual-2 (the branch's probe), -byvalue (a
 # class parameter by value handed on as the same object, N's without a virtual base too), -dropped (the arguments a base's call drops),
 # -vbvb, -vbvb-nodef and -two (a58e's reading: a virtual base's virtual base, a double diamond).
+# NAME.std: the standard the program is generated at (default c++23); one that defines operator new itself runs without the stub's
+# (options-silent-1224: std-alloc-*, the allocation functions a standard has).
+# cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
+# bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
@@ -23,7 +27,9 @@ cd "$root" || exit 1
 names=${SILENT_ONLY:-$(cd "$d" && ls *.cpp | sed 's/\.cpp$//')}
 for n in $names; do
   w=$t/$n; mkdir -p "$w"
-  arbace_tool -m arbace.cpp.codegen gen "$d/$n.cpp" "$w/gen" --std c++23 > "$w/gen.log" 2>&1; gst=$?
+  std=c++23; [ -f "$d/$n.std" ] && std=$(cat "$d/$n.std")
+  own=(); grep -q '^void \*operator new' "$d/$n.cpp" && own=(-DOWN_ALLOC=1)
+  arbace_tool -m arbace.cpp.codegen gen "$d/$n.cpp" "$w/gen" --std "$std" > "$w/gen.log" 2>&1; gst=$?
   if [ -f "$d/$n.refused" ]; then
     if [ "$gst" != 0 ] && grep -qF "$(cat "$d/$n.refused")" "$w/gen.log"; then ok "$n: refused by name ($(cat "$d/$n.refused"))"
     else bad "$n: not refused as $(cat "$d/$n.refused") (gen exits $gst)"; fi
@@ -53,7 +59,7 @@ for n in $names; do
     else bad "$n: the inheriting constructors' calls differ from clang's: $(diff <(calls_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.calls" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
-  "$root/bin/ci" run "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
+  "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
   if [ "$st" = 0 ] && cmp -s "$w/out" "$d/$n.out"; then ok "$n: status 0, the references' output"
   else bad "$n: status $st, $(diff "$w/out" "$d/$n.out" | grep '^[<>]' | head -4 | tr '\n' ' ') $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/err" | tail -1)"; fi
 done
