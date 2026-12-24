@@ -4239,3 +4239,74 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged** by opt 23.1.5 on this host: 627 probes stated, 619 agree in verdict and message, the eight above by our own rule, both planted controls caught. rules-test: 152 modules, each rule's mutant (`REPR_LLVM_VERIFY_OFF`) caught. The round trip's 905 and llvm's own 746 modules keep their records; the kernel's 96 fixtures keep their verdicts.
 - **Read twice** by a non-author, whose modules found three silent groups in the first form, all cured in general form.
 - **Built as recommended, not ruled by the user:** the verifier on by default for foreign text; the eight refusals.
+
+## 2026-12-24 15:47 UTC: Class files: what is checked at a class's load, the lambda lowering's edges, kind 7's selected method (jvm-load-checks-1224, jvm-kind7-1224)
+
+- **Why:** two readings (aa590's and the coordinator's) found silent answers at a class's load and in the lambda lowering. Each cure has its row with java 26's lines (the main host's packs) and a control.
+- **At load:** a superclass or superinterface the class may not access is an IllegalAccessError, a circular hierarchy a ClassCircularityError, a sealed class's permits are checked by its version, a lookupswitch's unsorted or repeated keys the verifier's VerifyError; b2j's world check refuses a circular chain by name. ObjectMethods.bootstrap follows makeEquals' guard order and compares by the equalator; its simple names are getSimpleName's.
+- **Lambda sites:** the declaring class in the factory's texts, an absent class a NoClassDefFoundError at the site and again without a cause at its second execution, altMetafactory's Serializable only when no interface is one.
+- **Threads:** one started by a left-over thread belongs to its starter's run; java-diff's judge has the class "left over", only in programs marked as leaving a thread, a fault elsewhere.
+- **Kind 7** (REF_invokeSpecial): the method reached is the one invokespecial selects from the caller, whatever class the reference names; the old rule silently called an inherited method where java 26 throws WrongMethodTypeException. Program silent-kind7, 19 rows, control jvm-k7-named (SPEC §49.13).
+- **Tried and taken out:** a wrapper round an Executor's tasks to blame the right run broke ordinary Java (PriorityBlockingQueue's CCE, remove, ==, shutdownNow); the task's blame stays a named edge.
+- **Named, not cured:** a sealed interface of java.base implemented; a superinterface in a package java.base does not export; altMetafactory's interface order and duplicates; the "found" class where two defaults conflict; a handle that does not link (jvm-handle-link-1224's question).
+- **Checked** on the Mac at 664c8cb7e2: jvm-eval's five proofs (defaults, full with its 94 controls, the kept classes, the planted faults, b2j's fixtures), rc 0 each. Here at the merged head: judge.py's 24 controls, the compile check, silent-kind7 and silent-lambda. The full proof on the merged head is the final proofs'.
+- **Built as recommended, not ruled by the user:** the class "left over"; kind 7's selection.
+
+## 2026-12-24 15:55 UTC: what C's reader still took for something else (c-pp-dg-1224)
+
+- **What was asked:** the reader facts c-constraints-1224 needs (27), two throws, the preprocessor's items c-front-silent-1224's reader left, and what gcc 15.2's own tests of the preprocessor and lexer still showed (2,216 files; 96 differed in their error lines at the start, 24 of them now agree). The table of each: .tmp/gg3/burst-1222/reports/c-pp-dg-1224.md.
+- **Silent and wrong on main, cured:** a program's own `__COUNTER__`; empty arguments pasted to the token before them; push_macro by a name's other spelling; a poisoned macro still expanded; `//` before `*` in strict C90 (`8 //* x */ 2` is 4); `1w`, `1.0dff` and other suffixes that are none, read as the constant alone; `u'\U0001F600'`; `short float x` and `long struct S x`, read as one of the types.
+- **Printed wrong on main, cured:** a macro's call kept as text lost the blank at a line's end (`unsigned` NEWLINE `int` became `unsignedint`); `#define é 7` printed `Ã©`; `#define \u00e9 7` did not print; in strict C90 `#define P 8 //* x */ 2` was kept as `#define P 8`; `#define C ??/` over a line's end lost the next line; an `#embed` in a case's expression was printed a second time after the colon.
+- **Refused though right, cured:** `"\x"` in a skipped group or an unused macro; compound literals with `alignas`; `__builtin_convertvector`, read by the parser now, no macro of the prelude's; a splice with blanks after its backslash.
+- **Taken with no word, refused by name now:** `bin/repr-c pp` took every option `read` refuses (-traditional-cpp was preprocessed as ISO C).
+- **A stale read, cured:** a file rewritten between two reads of one process, of the same length and 32-bit hash (`Aa`, `BB`), gave the first one's forms; the bytes are compared at the hit (memo-sweep-1224's patch and test, test/repr/c/pp_file_cache_test.ae).
+- **The forms:** `:c/bad-specs` (a contradictory specifier list, the words as written), `(c/bad-lit T TEXT MESSAGE)`, `:typedef` on a parameter and a definition's name, a string as the name in `c/define` when it holds a universal character name (doc/c/SPEC.md). The checker's words for bad-specs beyond declared names are c-constraints-1224's author's, on the merged tree.
+- **Asked of gcc 15.2 and equal:** 7,218 suffixes, 3,115 specifier lists, 610 literals and 427 values. By the non-author who read it whole: 2,933 random macro programs, 1,200 random `#if`s. They found two false refusals in strict C90 (the prelude's own `//`; a system header's), cured with rows, test/c/c90-read.c; later the prints of some thirty shapes compiled by gcc beside their sources: the same assembler.
+- **Left, refused or reported by name:** `[0] 1` as a designator, `\N{...}`, `#include <foo` whose `>` a macro brings, `#assert`.
+- **Run:** the bundle's, at 9e942f75e6 (main b891f98546 in it): the judge's own test 198 tests, 3,872 assertions, 0 failed (52 minutes); std-alloc-11, -14, -17, std-alloc-some-17 and ovf through ci, right; the one read of musl. At 6240b80330 (main 1114ec1acd): the 36 refused files 36 pass, options-silent-test 64. At the head fdd4306318: the gate's plan rc 0, audited-test 19, crops-test. Compile check of the changed namespaces: 0 failed, on the landing's merge
+- **Not run:** the C corpora, dg and compiled programs whole; the mutants; arm64; C++'s samples (the tokens of `<bits/stdc++.h>` in three standards were main's at bc2a225cfe).
+- Built as recommended, not ruled by the user: a compound literal's `alignas` places the object, `alignof` of it stays its type's, as gcc 15.2 answers. musl's forms key moves once more (8a73d26a6a); read anew from the bundle's sources, all 1,329 files' forms are byte for byte those of the key before (255ff289cf).
+- **Landed as one bundle** with c-names, options-silent, cr10-data-root, c-read-marks and C++'s new and delete (the entries that follow), so that musl was read once for all.
+
+## 2026-12-24 15:55 UTC: names and digraphs C's reader took and gcc refuses (c-names-1224)
+
+- **What:** refused now as gcc refuses them: `#define é 7` and every name with a character past ASCII in C90, C94 and gnu90; the digraphs in strict C90 (two tokens each); gcc's `__builtin_` keywords (30 in C23) declared as an object, function, typedef, member, enumerator, parameter, tag or label (`int __builtin_convertvector = v;`). Rows: test/c/refused/c90-digraphs.c, c90-names.c, keyword-names.c.
+- **Also:** `bin/repr-c reprint` without `-o DIR` wrote its prints into the working directory with no word, and two of them were committed at the top of the tree (taken out): it is refused. A row holds it (test/c/float-huge-read.bash, with test/c/atomic-read.c's).
+- **Found by the judge's own test before landing:** a file that ends in a backslash with no new-line was taken in silence, this branch's own fault (the splice with blanks after its backslash, by the new-line the reader appends); a stray token again, as gcc's, blanks after it too.
+- **Read by:** the main session (849015bbf6, 84e0bf6db1, 5ad9f7b0e3 and 81631fab90, against the pinned gcc: of 5,136 `__builtin_*` names in cc1 exactly these are keywords; tags and labels were its finding).
+- **At the merge with main:** both sides had raised C's run corpus from 255 programs to 257, so git kept 257 with no conflict; there were 259. With c-composite and enum-bool it is 263, and ci-refused 36, both counted from the files (test/c/corpora.edn).
+- **Run:** with the bundle (c-pp-dg-1224).
+
+## 2026-12-24 15:55 UTC: a size nullptr, and _Atomic(T) beside _Atomic T (c-read-marks-1224)
+
+- **What:** `int a[nullptr]` was read as `int a[]`; `_Atomic(T)` of a T with qualifiers now says so in its form (`:c/of`), for the checker; `int f(int p[static _Atomic 3])` was printed with `atomic`, which no compiler reads. Rows: test/c/refused/read-marks.c, test/c/atomic-read.c.
+- **By:** a7ac022d4b38c86b0, read by a1dc4b29c3f73cd8e; the print of `[static _Atomic 3]` the other way round.
+
+## 2026-12-24 15:55 UTC: options a driver took and did not read (options-silent-1224)
+
+- **What:** an option that changes a program's meaning is modelled now, or refused by its name (doc/core/SPEC.md, the rule). Dropped in silence before: some twenty of C++'s (-funsigned-char, -fno-char8_t, -fno-aligned-new, -fno-elide-constructors, -ftrapv, an unknown -std=); with no option at all, C++'s aligned `new` below C++17 and sized `delete` below C++14; Haskell's -fignore-asserts and `assert` itself (`assert False x` gave x, GHC raises), ApplicativeDo, -F, -prof and others; rsi's --cfg, -C, -Z and every edition but 2024; every unknown option of `repr-ocaml read` and `repr-mlir read`, `print`. The table: .tmp/gg3/burst-1222/reports/options-silent-1224.md.
+- **Haskell's assert:** replaced in the type checker, as GHC does (GHC.Tc.Gen.Head), so its call stack says assert; the libraries above base ignore theirs, as GHC's installed ones; lib-check adds GHC.Internal.IO.Exception to the closure of a module that names assert.
+- **Checks:** test/gate/options-silent-test.bash (64 checks, with a control); std-alloc-11, -14, -17 by g++ and clang++. **Read by** a1dc4b29c3f73cd8e (C++) and a7ac022d4b38c86b0 (Haskell).
+- **Left:** Python's -S does nothing, and -I leaves sys.flags.isolated 0; `hsi check`'s plan leaves out -O (44 programs), -prof, -fhpc and -fcheck-prim-bounds before the front sees them.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 15:55 UTC: C++'s new and delete call the operator the type asks for (the reading of options-silent-1224)
+
+- **What:** a program that declares some of the global operators had the nearest declared one called and not the implicit one its type asks for (only `operator delete(void*, std::align_val_t)` declared: `delete new int` called it; its own plain `operator new`: an over-aligned class was allocated by it in C++17); a throwing constructor's delete was the sized form in C++11. g++ 15.2's and clang++ 23's answers now; row std-alloc-some-17.
+- **Read by** a99929d97b3e0e0e0: ten programs in four standards, right.
+- **Left:** `delete` of a class incomplete there and completed later calls the sized form (g++, clang++: the plain one); `repr-cpp pp -fmodules` in C++17 leaves `__cpp_modules` undefined; loud, `new (std::nothrow) O` of an over-aligned O with a program's own nothrow new is refused; in C++11 a program's own plain delete beside a class's own and a virtual destructor gives IR that defines `_ZdlPv` twice (the last two are the reader's findings).
+
+## 2026-12-24 15:55 UTC: an attached server reads the tables of its client's checkout (cr10-data-root-1224)
+
+- **What:** the servers of C, C++, Python, the assemblers and MLIR found their tables (gcc's options and macros, Python's names of characters and others) from the working directory: a client started elsewhere was refused, and one started in another checkout read that checkout's. The client names its checkout to its server now, by ARBACE_ATTACH_TABLES, and a server looks there alone: a table missing there is refused by name (doc/core/SPEC.md 17.13).
+- **Why a variable of its own:** ARBACE_ROOT is exported by scripts and by hand; a reader outside a server, started from such a shell, would have read another checkout's tables with no word.
+- **Keys:** gcc's option and macro tables decide what C's reader takes, and five keys (ci's musl, cppi's and rsi's runtime, pyi-clib, Haskell's target) and 21 steps' inputs named test/c/host alone: added, in arbace.c.runtime's second computation of musl's key too (a7ac022d4b38c86b0's finding: every freshly read cache would have been refused).
+- **Checks:** six tables read from the checkout and refused from an absent one; the stand-ins of C, C++, Python, assembly, MLIR and Java. **Read by** a7ac022d4b38c86b0.
+
+## 2026-12-24 15:55 UTC: Haskell's names: what GHC refuses and the renamer took in silence is refused (hs-names-1224)
+
+- **Refused now, as GHC 9.14.1:** an import of a name the module does not export, or of a constructor without its type; an export of a module never imported; a name declared twice, a field twice in one constructor; a variable bound twice by one match's patterns, a let, a where, an instance, a pun or a wildcard beside another pattern, n+k, two statements of a rec or an mdo, or a parallel comprehension's branches; an instance's definition that is no method of its class. Before, the last definition won, or the item was passed over.
+- **A module exposed under its own name without a recorded interface** was a stack overflow; now "no interface".
+- **Rows** r12 to r30 of managed-diff's host haskell. The renamer went over 1,477 of GHC's own sources: 1,451 read, 26 not reached in that run; one new refusal, time's ISO8601.hs, refused before too for want of Text.Read's interface.
+- **Read by a99929d97b3e0e0e0** at 370c672275: `import Data.Maybe (data Just)`, which GHC takes, was refused: cured at 53ab5a553e, whose other half (puns, wildcards, n+k, rec, mdo, parallel branches) the coordinator read. **Left, silent,** about twenty programs GHC refuses and we take, none new: named in FRONTEND-SURVEY.md, "Left".
+- It stands on options-silent-1224, so it lands behind c-names-1224, which carries that branch's musl read.
