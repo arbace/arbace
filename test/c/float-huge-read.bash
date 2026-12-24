@@ -4,7 +4,8 @@
 # (lit T ...), the same infinity or zero gcc 15.2 gives with its -Woverflow warning, a zero mantissa 0.0, one within the range
 # exact and unchanged -- and its reprint (bin/repr-c reprint --reread) the source byte for byte in mode :full, the :lines print
 # read again into the same forms. Before, 0x1p4294967297 and 0x0p99999999999L threw (their exponents read into an int),
-# 0x1p-1000000000L ran out of memory and 1e3000000000 threw in BigDecimal's reading. Run under ulimit -v 4 GiB.
+# 0x1p-1000000000L ran out of memory and 1e3000000000 threw in BigDecimal's reading, as 1e3000000000DD did (a decimal type's
+# constant past _Decimal128's range now 1E+6200M or 1E-6250M). Run under ulimit -v 4 GiB.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"

@@ -394,14 +394,16 @@
     (java.math.BigDecimal. s)))
 
 (defn- clamp-place
-  "A floating constant's body (no suffix, no separators) whose place lies past every floating type's range read as 1e5100 or
-  1e-5100, the same infinity or zero in each (_Float128's places 2^16384 and its least denormal's 2^-16494, near 1.19e4932 and
-  6.5e-4966; _Decimal128's exponents to 6144 within 5100 of its digits' 34), and a hexadecimal one of a zero mantissa as 0x0p0
-  whatever its exponent. The place is the mantissa's first nonzero digit's (a hexadecimal digit 4 bits, a decimal one a power of
-  ten) plus the exponent, read as a BigInteger, so that exact-decimal builds no power of two or ten past the range and no
-  exponent is read into an int. (c-float-huge-1224: 0x1p1000000000 had built 2^1000000000 exactly, 0x1p4294967297's exponent
-  overflowed an int, 1e3000000000 threw in BigDecimal's reading.)"
-  ^String [^String body]
+  "A floating constant's body (no suffix, no separators) whose place lies past every binary floating type's range read as 1e5100
+  or 1e-5100, the same infinity or zero in each (_Float128's places 2^16384 and its least denormal's 2^-16494, near 1.19e4932 and
+  6.5e-4966); a decimal floating type's (`dec?`) past _Decimal128's range, its largest 9.99e6144 and its least subnormal 1e-6176,
+  read as 1e6200 or 1e-6250, its infinity or zero. The place is the mantissa's first nonzero digit's (a hexadecimal digit 4 bits,
+  a decimal one a power of ten) plus the exponent, read as a BigInteger, so that exact-decimal builds no power of two or ten past
+  the range and no exponent is read into an int. A zero mantissa whose exponent has more than 6 characters is read as 0x0p0 or
+  0.0 (its value 0 either way, its exponent not read); a body with no exponent, or one the patterns do not match, is returned as
+  it is. (c-float-huge-1224: 0x1p1000000000 had built 2^1000000000 exactly, 0x1p4294967297's exponent overflowed an int,
+  1e3000000000 and 1e3000000000DD threw in BigDecimal's reading.)"
+  ^String [^String body & [dec?]]
   (let [hex (or (.startsWith body "0x") (.startsWith body "0X"))
         [_ ip fp e] (if hex
                       (re-matches #"(?i)0x([0-9a-f]*)\.?([0-9a-f]*)p([+-]?[0-9]+)" body)
@@ -409,14 +411,14 @@
         ds (str ip fp)
         k (count (take-while #(= \0 %) ds))]
     (cond
-      (nil? ds) body
-      (= k (count ds)) (if (and e (> (count e) 6)) (if hex "0x0p0" "0.0") body)
+      (nil? e) body
+      (= k (count ds)) (if (> (count e) 6) (if hex "0x0p0" "0.0") body)
       :else
       (let [pl (.add (BigInteger. (str/replace (or e "0") "+" ""))
                      (BigInteger/valueOf (if hex (* 4 (- (count ip) k)) (- (count ip) k 1))))
-            [hi lo] (if hex [16500 -16600] [5100 -5100])]
-        (cond (pos? (.compareTo pl (BigInteger/valueOf hi))) "1e5100"
-              (neg? (.compareTo pl (BigInteger/valueOf lo))) "1e-5100"
+            [hi lo] (cond hex [16500 -16600] dec? [6200 -6250] :else [5100 -5100])]
+        (cond (pos? (.compareTo pl (BigInteger/valueOf hi))) (if dec? "1e6200" "1e5100")
+              (neg? (.compareTo pl (BigInteger/valueOf lo))) (if dec? "1e-6250" "1e-5100")
               :else body)))))
 
 (def ^:private float-types
@@ -445,8 +447,8 @@
         suffix (str/replace suffix #"[ij]" "")
         t (when (seq suffix) (or (float-types suffix) (refuse :literal (str "floating suffix " suffix))))
         dec? (#{'_Decimal32 '_Decimal64 '_Decimal128 '_Decimal64x} t)
-        ;; (c-float-huge-1224: a binary type's constant past every range, clamp-place; a decimal one keeps its quantum)
-        body (if dec? body (clamp-place body))
+        ;; (c-float-huge-1224: a constant past every range of its kind, clamp-place: a decimal type's past _Decimal128's)
+        body (clamp-place body dec?)
         hex (or (.startsWith ^String body "0x") (.startsWith ^String body "0X"))
         exact (exact-decimal body)
         v (cond

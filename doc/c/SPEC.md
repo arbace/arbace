@@ -2117,7 +2117,9 @@ line (the value is 0 of type T); the printer writes the spelling back.
   power exactly or read the exponent into an int: `0x1p4294967297` and `0x0p99999999999L` threw (toIntExact),
   `0x1p-1000000000L` ran out of memory, `1e3000000000` threw in BigDecimal's reading, `0x1p100000` was a form of 30,103 digits.
   The round trip: mode `:full` prints the constant as written, byte for byte; mode `:lines` prints `1E+5100L`, whose reading is
-  the same form (level 1). A decimal floating type's constant keeps its quantum and is not clamped. The row:
+  the same form (level 1). A decimal floating type's constant is clamped by its own range: past _Decimal128's (its largest
+  9.99e6144, its least subnormal 1e-6176) written `1E+6200` or `1E-6250`, the type's infinity or zero (`1e3000000000DD` had thrown
+  in BigDecimal's reading); within it the constant and its quantum are kept. The row:
   test/c/float-huge-read.bash, the forms and the reprint of test/c/float-huge-read.c.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
