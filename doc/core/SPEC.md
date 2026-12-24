@@ -37014,6 +37014,17 @@ list's array likewise. clang++ does the same; g++ 15.2 ends some of them with th
 **A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
 enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
 
+**An explicit object parameter** (`this S &s`, cpp-this-param-1224; `this-param.cpp`, `this-param-lambda.cpp`, `this-param-names.cpp`): the function
+keeps all its parameters and is called as a static one on its object as the first argument, matched by an ordinary implicit conversion and
+deduced as any argument; `&C::f` is a pointer to function; the name has `H` in place of the qualifiers. An `operator=` so written is the
+class's copy or move assignment, a conversion function is chosen by its object parameter's constness and category, and a lambda's captures
+are reached through the parameter, as the closure's subobject when it is a derived class. A defaulted comparison or assignment stays as one
+with the implicit object. Beside it: an `int operator<=>`'s result is compared with 0 by the built-in operator.
+An entity local to a function carries that function's qualifiers and `H` in its name, and a closure that its own operator() takes is a substitution
+there (silent/local-names, -2, NAME.names). A prvalue object is the by-value parameter itself, no move (silent/this-param-object); the qualifiers of a
+conversion function defined outside its class are its object parameter's (silent/this-param-conversion). A class template's explicit instantiation in
+the program itself that fails is refused by name.
+
 **An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
 first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.
 

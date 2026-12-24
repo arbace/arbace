@@ -1,0 +1,7 @@
+// cpp-explicit-inst-1224: a function's static whose constructor is trivial and whose destructor is not is destroyed at exit: g++ 15.2's and clang++ 23's output
+extern "C" int printf(const char*,...);
+struct F{int k;~F(){printf("~F%d ",k);}};struct G{F f;int j;};struct H:F{};struct D{int k=5;~D(){printf("~D%d ",k);}};struct C{int k;constexpr C(int k):k(k){}~C(){printf("~C%d ",k);}};struct O{F a[2];C c{7};};
+namespace{struct A{int k;~A(){printf("~A%d ",k);}};A&ga(){static A a;return a;}}
+F&g1(){static F f;return f;}F&g2(){static F f{};return f;}F&g3(){static F f{3};return f;}G&g4(){static G g;return g;}H&g5(){static H h;return h;}F*g6(){static F a[2];return a;}D&g7(){static D d;return d;}inline F&g8(){static F f;return f;}template<class T>T&g9(){static T t;return t;}F&never(){static F f;return f;}
+const C&h1(){static const C c(21);return c;}C&h2(){static constinit C c(22);return c;}F&h3(){static F f;return f;}const F&h4(){static const F f{24};return f;}F(&h5())[2][2]{static F f[2][2];return f;}O&h6(){static O o;return o;}template<class T>struct Q{static T&at(){static T t[2];return t[1];}T&m(){static T t;return t;}};int cnt(){static int n;return ++n;}F&r(int n){if(n)goto x;{static F f;return f;}x:return h3();}
+int main(){auto l=[]()->F&{static F f;return f;};ga().k=1;g1().k=2;g2().k=4;g3();g4().f.k=6;g5().k=7;g6()[0].k=8;g6()[1].k=9;g7();g8().k=10;g9<F>().k=11;l().k=12;h1();h2();h3().k=23;h4();h5()[1][0].k=25;h6().a[1].k=26;Q<F>::at().k=27;Q<G>().m().f.k=28;for(int i=0;i<3;i++)r(0).k++;cnt();printf("main %d\n",cnt());}
