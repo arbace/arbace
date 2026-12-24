@@ -3528,3 +3528,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Read by adb464f6cbd0510b6: fit to land; all 168 rows against a model of their own from the ARM ARM (13,728 cases), none differs. Two of its small findings closed at the landing: `narrow` judged an empty fixture as right, and the sweep left out the scaled signed immediates.
 - `asm-words check` after the merge of main: 552 compared, no kind failing. Owed to the final proofs: the whole meaning judge on arm64 at the final head.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 09:08 UTC: C++: what is a null pointer constant, and what is not (cpp-null-const-1224)
+
+- **Wrong in silence, cured:** since C++11 an integer literal alone is a null pointer constant ([conv.ptr]/1, CWG 903). The checker had this for a constant variable; the code generator took `constexpr int N = 0` and a template parameter's zero for null pointers, so `f(M)` called `f(int *)` beside `f(...)` and `requires (T p) { p == N; }` was satisfied for `int *`.
+- **As g++ 15.2 has it, the crop's judge:** an integer template parameter's zero still converts to a pointer where nothing better is viable (`int *q = M;`, `return M;`, `g(M)` of a `g(int *)` alone), ranked behind the ellipsis, in requirements and substitutions too; clang++ 23 refuses each of them. Before C++11 every integral constant expression of value zero is a null pointer constant.
+- **Refused before, taken now:** a namespace-scope or static member variable in a dependent decltype, mangled as both compilers mangle it. **Taken before, refused now:** a linkage specification at block scope.
+- Named in SPEC §51: `decltype(nullptr) q = M;` and one ambiguous call are refused where g++ takes them; `f(A)` of `template <auto A>` with 0 and `f(int())` follow the standard and clang++, where g++ calls `f(int *)`.
+- Rows: five silent programs, three for the checker, each failing before. On the Mac at 6103b9eac5: the whole silent-defaults run, concepts-diag, the compile check of sema (0 failed); 64 dg cases at C++98 unmoved. g++'s and clang++'s answers from this host.
+- Read twice by ab0c8cab807e0e6bb; its findings cured. Owed to the final proofs: codegen-gen whole.
+- Built as recommended, not ruled by the user.
