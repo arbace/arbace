@@ -353,13 +353,23 @@
 (def ^:dynamic *whole* "Whether a program's definitions stay in one unit (CR6-P20 (a)): a control's." false)
 
 (defn definitions
-  "defs/cut's of op when what it gives puts op back as it stands (its values, its ids in the text's order), else nil: the unit stays whole."
+  "defs/cut's of op when what it gives puts op back as it stands (its values, its ids in the text's order); else {:whole REASON}, a key of
+  defs/whole-reasons: the unit stays whole, and the link names why. nil when op is no program of defs/crops (or *whole*)."
   [op]
   (when-not *whole*
     (when-let [d (defs/cut op)]
-      (let [o (try (defs/join (:shell d) (:shell-base d) (:defs d)) (catch arbace.lang.ExceptionInfo e (if (:core/munits (ex-data e)) nil (throw e))))
-            i0 (:id (k/op-opts op))]
-        (when (and o (= op (walk-op (in-preorder o) #(+ (long i0) (long %) -1)))) d)))))
+      (if (:whole d)
+        d
+        (let [o (try (defs/join (:shell d) (:shell-base d) (:defs d)) (catch arbace.lang.ExceptionInfo e (if (:core/munits (ex-data e)) nil (throw e))))
+              i0 (:id (k/op-opts op))]
+          (if (and o (= op (walk-op (in-preorder o) #(+ (long i0) (long %) -1)))) d {:whole :not-joined}))))))
+
+(defn wholes "The programs a link LU names as whole that have definitions to part: [[NAME REASON] ...]." [lu]
+  (vec (remove (comp defs/nothing-to-part second) (:whole (attrs-of (peek (vec (:forms lu))))))))
+
+(defn- say-wholes! "A line on stderr for each of wholes' WS of the program ID." [id ws]
+  (binding [*out* *err*]
+    (doseq [[nm why] ws] (println (str "munits: " id ": " (k/pr-data nm) " is one unit, its definitions not parted: " (defs/whole-reasons why))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; split and link
@@ -419,7 +429,8 @@
   none, a Python code object's path of constants' indices, path-out's), [NAME BASE
   [[RNAME RBASE] ...]] (a shell, the operation without its :regions, and its regions' units; an operation of region-ops
   without :regions is a unit, [NAME BASE]) or [NAME BASE [[SNAME SBASE] ...] :slices], or [NAME BASE [[DNAME DBASE] ...] :defs] (a program cut at its
-  definitions, arbace.kernel.defs: a BASE then has cut's :stamps, :labels, :uids and :consts too); and, when a unit of a crop of
+  definitions, arbace.kernel.defs: a BASE then has cut's :own, :stamps, :labels, :uids and :consts too); :whole [[NAME REASON] ...], the programs of defs/crops
+  left one unit and why (defs/whole-reasons); and, when a unit of a crop of
   counter-crops holds a process counter, :counters counters-name, the unit (the units' last) of one (op [] unit.link []
   :attrs {:classes [[NAME [N ...]] ...] :gensyms [[NAME [N ...]] ...]} :id 1), each such unit's counters of each family (counters,
   CR6-P17, CR6-P25; review 806 M2)."
@@ -437,8 +448,9 @@
                [(cond-> {} (pos? vb) (assoc :values vb) cb (merge cb) lb (assoc :lines lb) pb (assoc :path pb))
                 {:header {:next-id nid :source {:crop crop :unit nm}} :forms (conj (aliases-for defs op2) op2)}]))
         shell-of (fn [op] (apply list (concat (take 4 op) (mapcat identity (remove #(= :regions (first %)) (k/op-pairs op))))))
+        whole (volatile! [])
         made (mapv (fn [nm op]
-                     (if-let [d (definitions op)]
+                     (if-let [d (let [d (definitions op)] (if-let [why (:whole d)] (do (vswap! whole conj [nm why]) nil) d))]
                        (let [[sb su] (mk nm (:shell d))
                              names (mapv #(into (conj nm :def) (:name %)) (:defs d))
                              dus (mapv (fn [dn {:keys [op]}] (mk dn op)) names (:defs d))]
@@ -477,7 +489,7 @@
               (or (seq cbs) (seq gbs)) (conj {:header {:next-id 2 :source {:crop crop :unit counters-name}}
                                               :forms [(kc/mk-op [] 'unit.link [] :attrs (cond-> {:classes cbs} (seq gbs) (assoc :gensyms gbs)) :id 1)]}))
      :link {:header {:next-id 2 :source {:crop crop :link (source-label header)}}
-            :forms (conj defs (kc/mk-op [] 'unit.link [] :attrs (cond-> {:header (dissoc header :next-id) :units entries} (or (seq cbs) (seq gbs)) (assoc :counters counters-name)) :id 1))}}))
+            :forms (conj defs (kc/mk-op [] 'unit.link [] :attrs (cond-> {:header (dissoc header :next-id) :units entries} (or (seq cbs) (seq gbs)) (assoc :counters counters-name) (seq @whole) (assoc :whole @whole)) :id 1))}}))
 
 (defn- body-op "A unit's operation: its last form, after the alias definitions it uses." [u]
   (let [op (peek (vec (:forms u)))] (when-not (k/op? op) (refuse "link: unit " (k/pr-data (:unit (:source (:header u)))) " holds no operation")) op))
@@ -666,7 +678,7 @@
         d [:fail (str "aeb: decoded, other forms at " (pr-str d))]
         (not= (k/print-unit back) (k/print-unit u)) [:fail "link: the decoded units linked, printed, other bytes"]
         :else [:pass "split, read back, encoded, decoded and linked: byte for byte"
-               {:units (count units) :aeb (alength b) :text (count txt)
+               {:units (count units) :aeb (alength b) :text (count txt) :whole (wholes lu)
                 :keys (mapv (fn [x e] [(unit-name x) (enc/hex (:key e)) (forms-key x)]) all (:entries a))}]))
     (catch arbace.lang.ExceptionInfo e [:fail (.getMessage e)])))
 
@@ -885,6 +897,24 @@
             blind (with-redefs [map-lines (fn [_ forms _] forms)] (count (mv)))]
         (add! [:control "scheme-line-inserted" (and (> n 100) (not= u1 u2) (empty? m) (>= (long blind) 2))
                (str n " places a line down: " (count m) " units moved " (pr-str (vec m)) " of " (pr-str with-link) "; with their lines as they are " blind)]))
+      ;; a program left whole is said (CR6-P20 (b)): none of the samples', each planted one named in the link with its reason and on stderr, and
+      ;; judged as it stands
+      (let [seen (for [crop ["scheme" "ocaml"] [_ u] (apply lower-input root (take 4 (first (filter #(= crop (first %)) (samples root)))))
+                       :let [us (split (canonical u))]] [(count (filter #(some #{:def} (unit-name %)) (:units us))) (wholes (:link us))])
+            ds (reduce + (map first seen)) ws (vec (mapcat second seen))]
+        (add! [:whole "samples" (and (= 2 (count seen)) (every? (comp pos? first) seen) (empty? ws)) (str (count seen) " inputs, " ds " definitions' units; " (count ws) " programs with definitions left whole " (pr-str ws))]))
+      (let [kd (str root "/test/core/kernel/") low #(canonical (second (first (lower-input root %1 "x" (str kd %2) nil))))
+            oc (low "ocaml" "ocaml_sample.ae") sc (low "scheme" "scheme-sample.dump")
+            retext (fn [u a b] (canonical (k/read-unit (swap1 (k/print-unit u) a b))))
+            late (fn [u] (let [t (k/print-unit u) i (.lastIndexOf t "obj.new [%") j (.indexOf t " " (+ i 9)) at (subs t (+ i 9) j)]
+                           (canonical (k/read-unit (str (subs t 0 (+ i 9)) (str/replace at #"^%[0-9]+" "%0") (subs t j))))))]
+        (doseq [[nm crop why mk plant] [["whole-not-joined" "ocaml" :not-joined identity (fn [f] (with-redefs [defs/join (fn [shell _ _] shell)] (f)))]
+                                  ["whole-crossing" "ocaml" :crossing late]
+                                  ["whole-unnamed" "scheme" :unnamed #(retext % ":loc (binding-loc \"show\")" "")]]]
+          (let [u (try (mk (case crop "ocaml" oc sc)) (catch arbace.lang.ExceptionInfo e (if (:core/munits (ex-data e)) nil (throw e))))
+                [v w st] (when u ((or plant #(%)) #(judge reg u))) got (mapv second (:whole st))
+                err (java.io.StringWriter.) _ (binding [*err* err] (say-wholes! nm (:whole st)))]
+            (add! [:control nm (and (= :pass v) (= [why] got) (str/includes? (str err) (defs/whole-reasons why))) (str (when v (name v)) " " w ", the link's " (pr-str (:whole st)) "; said: " (str/trim (str err)))]))))
       ;; a program's definitions (CR6-P20 (b)): each edit of the samples' sources, typed or expanded again by the crop's own front end
       ;; (test/core/kernel/munits/defs), moves the units it names and no other; the same with a definition's numbers left as the front
       ;; counted them, and with the program one unit; a program's link with two definitions swapped, a stamp, a constant or a value of
@@ -1041,8 +1071,10 @@
           (let [t1 (System/nanoTime)
                 [v why st] (if (vector? u) [:refused (str (second u)) nil] (judge reg u))
                 why (str/replace (str why) #"[\t\n]" " ")]
+            (say-wholes! (str crop " " mid) (:whole st))
             (vswap! tot update crop (fn [m] (let [m (or m {})]
                                               (-> m (update v (fnil inc 0))
+                                                  (update :whole (fnil + 0) (count (:whole st)))
                                                   (update :units (fnil + 0) (or (:units st) 0))
                                                   (update :aeb (fnil + 0) (or (:aeb st) 0))
                                                   (update :text (fnil + 0) (or (:text st) 0))
@@ -1056,8 +1088,9 @@
     (doseq [[crop m] @tot]
       (*say* (str "munits judge " crop ": " (+ (long (m :pass 0)) (long (m :fail 0)) (long (m :refused 0))) " programs, " (m :pass 0) " pass, "
                   (m :fail 0) " fail, " (m :refused 0) " not lowered; " (:units m) " units, " (count (:keys m)) " distinct by key, "
-                  (count (:forms m)) " by forms; units' text " (:text m) " bytes, .aeb " (:aeb m) " bytes")))
-    (every? #(zero? (long (get (val %) :fail 0))) @tot)))
+                  (count (:forms m)) " by forms; units' text " (:text m) " bytes, .aeb " (:aeb m) " bytes"
+                  (when (or (#{"scheme" "ocaml"} crop) (pos? (long (:whole m)))) (str "; " (:whole m) " with definitions left whole")))))
+    (every? #(and (zero? (long (get (val %) :fail 0))) (zero? (long (:whole (val %) 0)))) @tot)))
 
 (defn -main [& args]
   (let [[cmd root] args
@@ -1078,6 +1111,7 @@
                       (if-let [bad (first (filter (comp vector? second) (concat la lb)))]
                         (do (println "munits edit: not lowered:" (pr-str bad)) false)
                         (let [m (moved (program-keys reg la) (program-keys reg lb))]
+                          (doseq [[side l] [["A" la] ["B" lb]] [mid u] l] (say-wholes! (str crop " " mid " " side) (wholes (:link (split (canonical u))))))
                           (println (str "munits edit " crop " " id ": " (moved-text m)))
                           (doseq [[kind xs] [["moved" (:moved m)] ["new" (:new m)] ["gone" (:gone m)]] x xs]
                             (println (str "   " kind " " (k/pr-data x))))

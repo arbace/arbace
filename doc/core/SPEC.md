@@ -10002,8 +10002,17 @@ core text, and so its judge, its compiled package, its result and its speed, are
 | Scheme's gensyms `#{x g26}` | ranks | `:uids` |
 | a Scheme definition's place in the letrec (`:init I`) | 0 | its place in `:defs` |
 
-Split takes the cut only when joining it again gives the operation it was cut from (`munits/definitions`); otherwise the program stays whole, as before.
-A definition using a value that no name exports leaves it whole too. `unit` is version 22 (`:uses`, `:consts`, the link's `:defs`).
+Split takes the cut only when joining it again gives the operation it was cut from (`munits/definitions`); otherwise the program stays one unit, a right answer
+that is never silent: the link names it, `:whole [[NAME REASON] ...]`.
+
+| reason | what | said |
+|---|---|---|
+| `:no-block`, `:one-definition` | nothing to part | in the link |
+| `:unnamed` | a Scheme dump without places: its cells have no names | in the link, and on stderr by `units managed judge` and `edit` |
+| `:crossing` | a definition uses a value that no name gives | the same |
+| `:not-joined` | the cut put together again is not the program: a fault of `defs` | the same |
+
+`units managed judge` counts the last three for each crop and fails when there is one. `unit` is version 22 (`:uses`, `:consts`, the link's `:defs` and `:whole`).
 
 **An edit moves what it names.** Each edited source was typed or expanded again by the crop's own front end (`test/core/kernel/munits/defs`; bin/si's light
 driver with `--places`, and `arbace.repr.ocaml.typer lambda --simplify`, whose dump of the unedited sample is the committed one byte for byte):
@@ -10026,9 +10035,10 @@ The link moves in each. A blank line inserted moves the link alone (Scheme; OCam
 | Scheme: test/scheme/srfi's 11, managed-sample, managed-compile, oneshot's gen, with places | 14 | 31 | 0 | 2,415 |
 | OCaml: the stdlib's and `Testing`'s Lambda (the oracle pack's) | 72 | 61 | 11 | 2,037 |
 
-The 11 have one definition or none to part (`Map`, `Set` and the `Labels` modules among them). The crops' whole corpora (§16.14's 39 and 94) were not judged again.
+The 11 have one definition or none to part (`Map`, `Set` and the `Labels` modules among them); none was left whole for another reason. The crops' whole corpora (§16.14's 39 and 94) were not judged again.
 
-**Controls** (`units managed`, 58 rows): the fronts' numbers left in the units (16 units move for 2 in OCaml, 5 for 1 in Scheme); a program one unit (the edit
+**Controls** (`units managed`, 62 rows, one of them that neither sample is left whole): a join that gives another program, a value crossing two definitions, a cell without a name
+(each program judged as one unit, named in its link and on stderr with its reason); the fronts' numbers left in the units (16 units move for 2 in OCaml, 5 for 1 in Scheme); a program one unit (the edit
 moves the program); two definitions swapped, or their names swapped, in the link; a stamp, a constant's place or a value's number changed; a definition left out.
 
 **The compilers still take a program whole (CR6-S27 (a), §39.12).** So for these two crops "a unit's change rebuilds that unit alone" holds for the units, their

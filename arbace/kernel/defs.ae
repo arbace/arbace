@@ -28,6 +28,16 @@
 
 (def ^:dynamic *mutant* "A control's: :no-ranks (the fronts' numbers left)." nil)
 
+(def whole-reasons
+  "Why a unit of crops stands whole, by cut and by arbace.kernel.munits: the first two have nothing to part; any other is a program that has definitions
+  and is not cut, which is said."
+  {:no-block "no block of definitions"
+   :one-definition "one definition or none"
+   :unnamed "its definitions' cells have no names (a dump without places)"
+   :crossing "a definition uses a value that no definition's name gives"
+   :not-joined "its definitions put together again are not the program"})
+(def nothing-to-part #{:no-block :one-definition})
+
 (def crops "The operations whose definitions are cut, and their crop." '{unit.scheme :scheme unit.ocaml :ocaml})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -213,21 +223,23 @@
 
 (defn cut
   "Operation op's definitions apart: {:shell OP :shell-base BASE :defs [{:name NAME :op UNIT.REGION :base BASE} ...]}, the shell op without them, its
-  own constants and ranks; nil when op is no operation of crops, has no such block or fewer than two definitions with the program's part, or a value
-  that is no definition's crosses two of them (the unit then stands whole)."
+  own constants and ranks; or {:whole REASON}, a key of whole-reasons, when the unit stands whole; nil when op is no operation of crops."
   [op]
   (when-let [crop (crops (nm-of op))]
-    (when-let [at (scope-at op)]
+    (if-let [at (scope-at op)]
       (let [scope (nth (k/block-ops (second (nth (opt op :regions) (first at)))) (second at))
             ops (vec (k/block-ops (second (first (opt scope :regions)))))
             gs (groups crop (:letrec (attrs scope)) ops)]
-        (when (> (count gs) 2)
+        (case (min 3 (count gs))
+          0 {:whole :unnamed}
+          (1 2) {:whole :one-definition}
           (let [gs (named gs)
                 defs (mapv #(results (:ops %)) gs)
                 owner (HashMap.) _ (doseq [g gs [nm v] (:exports g)] (.put owner (first (vparse v)) nm))
                 all (reduce into #{} defs)
                 uses (mapv (fn [g own] (filterv #(and (contains? all %) (not (contains? own %))) (values-in (:ops g)))) gs defs)]
-            (when (and (every? #(.containsKey owner %) (apply concat uses)) (every? #(every? all (values-in (:ops %))) gs))
+            (if-not (and (every? #(.containsKey owner %) (apply concat uses)) (every? #(every? all (values-in (:ops %))) gs))
+              {:whole :crossing}
               (let [consts (when (= crop :scheme) (:consts (attrs op)))
                     shell (in-scope op at (constantly []))
                     sown (vec (sort (results [shell]))) srank (into {} (map-indexed (fn [j v] [v j]) sown))
@@ -257,7 +269,8 @@
                                       o (if consts (map-consts #(or (ci %) (nth snames (shared %))) o) o)
                                       [o rb] (ranked crop o)]
                                   {:name name :op o :base (cond-> (assoc rb :own (runs own)) (seq mine) (assoc :consts (runs mine)))}))
-                              gs))}))))))))
+                              gs))})))))
+      {:whole :no-block})))
 
 (defn- block-of [o] (second (first (opt o :regions))))
 
