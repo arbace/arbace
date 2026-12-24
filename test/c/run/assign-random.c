@@ -1,6 +1,6 @@
 /* ci-run verdict: exit 0. Five of the 200 random programs of assignments (order-random-1224: test/core/diff/order.py, seeds 1, 42,
-   99, 143 and 185; the text is kept, not the seeds), a line each: the letters of the calls in the order they ran and every object,
-   gcc 15.2's, -O0 and -O2 alike. Place and value see each other's effects; doc/c/SPEC.md §13.3 has the order and its limits. */
+   99, 143 and 185; the text is kept, not the seeds; without 1.3, whose Rust rustc takes and Arbace's front refuses, E0382), a line
+   each: the letters of the calls in the order they ran and every object, gcc 15.2's, -O0 and -O2 alike. Place and value see each other's effects; doc/c/SPEC.md §13.3 has the order and its limits. */
 #include <stdio.h>
 #include <string.h>
 struct s { int x, y; };
@@ -60,7 +60,6 @@ static void out(int seed, int n) {
 /* seed 1, family order */
 static void p1_l1(void) { z0(); vg = ((((bp->i, B0.f) ? id : inc)((l[P()] |= 7)) ^ W()) * (a[id(0)] = C(3))); out(1, 1); }
 static void p1_l2(void) { z0(); S[P()] = mk(C(3)); out(1, 2); }
-static void p1_l3(void) { z0(); sh[V() - 4] = (((bp->w > V()) ? ((uc, gp))[1] : 5) ? ((B0.o && u) + (7 || gs->y)) : ((bp->i ? id : fnp)(5) % 3)); out(1, 3); }
 static void p1_l4(void) { z0(); l[C(0)] = ((sh[P()])--); out(1, 4); }
 static void p1_l5(void) { z0(); ip[vg & 1] = &b[(P() + 1) % 2]; out(1, 5); }
 static void p1_l6(void) { z0(); *gs = mk(bp->i); out(1, 6); }
@@ -263,7 +262,7 @@ static void p185_l38(void) { z0(); ps[(V(), 1)] = Vsp(); out(185, 38); }
 static void p185_l39(void) { z0(); l[P()] -= ((bp->i, (++(sh[P() + 1]))) / V()); out(185, 39); }
 static void p185_l40(void) { z0(); sh[V() - 4] = gs->y; out(185, 40); }
 int main(void) {
-  p1_l1(); p1_l2(); p1_l3(); p1_l4(); p1_l5(); p1_l6(); p1_l7(); p1_l8(); p1_l9(); p1_l10(); p1_l11(); p1_l12(); p1_l13(); p1_l14(); p1_l15(); p1_l16(); p1_l17(); p1_l18(); p1_l19(); p1_l20(); p1_l21(); p1_l22(); p1_l23(); p1_l24(); p1_l25(); p1_l26(); p1_l27(); p1_l28(); p1_l29(); p1_l30(); p1_l31(); p1_l32(); p1_l33(); p1_l34(); p1_l35(); p1_l36(); p1_l37(); p1_l38(); p1_l39(); p1_l40();
+  p1_l1(); p1_l2(); p1_l4(); p1_l5(); p1_l6(); p1_l7(); p1_l8(); p1_l9(); p1_l10(); p1_l11(); p1_l12(); p1_l13(); p1_l14(); p1_l15(); p1_l16(); p1_l17(); p1_l18(); p1_l19(); p1_l20(); p1_l21(); p1_l22(); p1_l23(); p1_l24(); p1_l25(); p1_l26(); p1_l27(); p1_l28(); p1_l29(); p1_l30(); p1_l31(); p1_l32(); p1_l33(); p1_l34(); p1_l35(); p1_l36(); p1_l37(); p1_l38(); p1_l39(); p1_l40();
   p42_l1(); p42_l2(); p42_l3(); p42_l4(); p42_l5(); p42_l6(); p42_l7(); p42_l8(); p42_l9(); p42_l10(); p42_l11(); p42_l12(); p42_l13(); p42_l14(); p42_l15(); p42_l16(); p42_l17(); p42_l18(); p42_l19(); p42_l20(); p42_l21(); p42_l22(); p42_l23(); p42_l24(); p42_l25(); p42_l26(); p42_l27(); p42_l28(); p42_l29(); p42_l30(); p42_l31(); p42_l32(); p42_l33(); p42_l34(); p42_l35(); p42_l36(); p42_l37(); p42_l38(); p42_l39(); p42_l40();
   p99_l1(); p99_l2(); p99_l3(); p99_l4(); p99_l5(); p99_l6(); p99_l7(); p99_l8(); p99_l9(); p99_l10(); p99_l11(); p99_l12(); p99_l13(); p99_l14(); p99_l15(); p99_l16(); p99_l17(); p99_l18(); p99_l19(); p99_l20(); p99_l21(); p99_l22(); p99_l23(); p99_l24(); p99_l25(); p99_l26(); p99_l27(); p99_l28(); p99_l29(); p99_l30(); p99_l31(); p99_l32(); p99_l33(); p99_l34(); p99_l35(); p99_l36(); p99_l37(); p99_l38(); p99_l39(); p99_l40();
   p143_l1(); p143_l2(); p143_l3(); p143_l4(); p143_l5(); p143_l6(); p143_l7(); p143_l8(); p143_l9(); p143_l10(); p143_l11(); p143_l12(); p143_l13(); p143_l14(); p143_l15(); p143_l16(); p143_l17(); p143_l18(); p143_l19(); p143_l20(); p143_l21(); p143_l22(); p143_l23(); p143_l24(); p143_l25(); p143_l26(); p143_l27(); p143_l28(); p143_l29(); p143_l30(); p143_l31(); p143_l32(); p143_l33(); p143_l34(); p143_l35(); p143_l36(); p143_l37(); p143_l38(); p143_l39(); p143_l40();

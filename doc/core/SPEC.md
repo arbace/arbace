@@ -35557,7 +35557,8 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   §13.3, whose named limits the generator leaves out), so the oracle is -O0 and -O2; the sanitizer's build orders otherwise and need
   only end with 0. The unit of judgement is an assignment: one the two disagree on, or a road refuses by name, is left out and
   counted, and a run lists each that differs with gcc's line and the road's. No part of `all`. Five programs are kept:
-  test/c/run/assign-random.c, on ci, cf2g, cgo and c2r, `store-mark` its planted fault.
+  test/c/run/assign-random.c, on ci, cf2g, cgo and c2r, `store-mark` its planted fault. One of their 200 lines is left out, 1.3: rustc
+  1.99.1 takes its Rust and answers as gcc, and Arbace's own front refuses it (E0382), a fault of the front's.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once
