@@ -32205,8 +32205,8 @@ and the 18 scalar ones, b h s, at their least, middle and greatest count) whose 
 each decoded to its record, operands and text and encoded to its word again; the decoder as it was fails its 144 vector lines (the
 control). Four pinned words hold one of each width (11, 19, 35 and 14 before), and a control drops vecshiftR32Narrow's entry. The sweep
 (`decode-check sweep`): every record with an immediate operand whose LLVM class has a DecoderMethod of its own (vecshiftR<N> and its
-Narrow, vecshiftL<N>, the fixed-point scales, simm9, simm9s16, simm8, simm7s4/s8/s16, the logical immediates; 32 types, 631 records),
-at each value of its field (168,320), against the method as AArch64Disassembler.cpp writes it, and encoded back: none differs; its
+Narrow, vecshiftL<N>, the fixed-point scales, the logical immediates) and every signed or scaled one beside them (simm*, uimm0*): 45 types, 837 records,
+at each value of its field (176,832), against the method as AArch64Disassembler.cpp writes it, and encoded back: none differs; its
 control, the narrowing classes by the decoder as it was, differs at all 896 of their values. The two take about 20 s of the step.
 
 ### 42.2 On the core
