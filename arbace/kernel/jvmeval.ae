@@ -306,10 +306,9 @@
 (declare linked-const!)
 
 (defn- condy!
-  "A dynamic constant [:dynamic BSM NAME DESC] by ConstantBootstraps' meaning (jdk26u's java/lang/invoke/ConstantBootstraps.java),
-  each the same value at every load as the JVM's resolved one: nullConstant null, primitiveClass the primitive's class (its
-  box's TYPE), enumConstant the enum's constant (its static field), getStaticFinal the static final field of the owner (the
-  argument, else the type's class, a primitive's box's); ConstantBootstraps.invoke and a bootstrap of the program's own
+  "A dynamic constant [:dynamic BSM NAME DESC]: ConstantBootstraps' nullConstant, primitiveClass and getStaticFinal resolved at
+  the first load by cb-meaning (one resolution with a bootstrap's static argument's, ad027's review of D1); enumConstant the
+  enum's constant (its static field), the same value at every load as the JVM's; ConstantBootstraps.invoke and a bootstrap of the program's own
   resolved at the first load (linked-const!, CRS23-A10b-B1, B2); another bootstrap of the world refused by name."
   [[_ i nm desc]]
   (let [[[_ _ [_ bowner bname]] bargs] (bsm i)
@@ -320,24 +319,22 @@
                (from-box (emit 'obj.get [] :attrs {:member (str owner "/" nm) :desc desc :static true}) desc))
         cls-of (fn [^String d] (if (str/starts-with? d "L") (cname (subs d 1 (dec (count d)))) (refuse :condy "the type " d)))]
     (case b
-      "java/lang/invoke/ConstantBootstraps.nullConstant"
-      (do (when (#{"I" "J" "F" "D" "Z" "C" "B" "S"} desc) (refuse fam "nullConstant of a primitive"))
-          (count! fam :lowered) (null))
-      "java/lang/invoke/ConstantBootstraps.primitiveClass"
-      (do (when-not (and (prim-box nm) (= desc "Ljava/lang/Class;")) (refuse fam "primitiveClass " nm))
-          (count! fam :lowered)
-          (emit 'obj.get [] :attrs {:member (str (prim-box nm) "/TYPE") :desc "Ljava/lang/Class;" :static true}))
+      ;; nullConstant, primitiveClass and getStaticFinal: resolved at the first load by their meaning (cb-meaning), the same
+      ;; resolution as a bootstrap's static argument's (ad027's review of D1: matched by descriptor and arity, access as
+      ;; findStaticGetter's)
+      ("java/lang/invoke/ConstantBootstraps.nullConstant" "java/lang/invoke/ConstantBootstraps.primitiveClass"
+       "java/lang/invoke/ConstantBootstraps.getStaticFinal")
+      (linked-const! [:dynamic i nm desc] desc fam)
       "java/lang/invoke/ConstantBootstraps.enumConstant" (sget (cls-of desc))
-      "java/lang/invoke/ConstantBootstraps.getStaticFinal"
-      (let [[[h o]] bargs]
-        (cond (= h :class) (sget (cname o))
-              (seq bargs) (refuse fam "getStaticFinal of the owner " (pr-str h))
-              (prim-box desc) (sget (prim-box desc))
-              :else (sget (cls-of desc))))
       ;; ConstantBootstraps.invoke and a bootstrap of the program's own: resolved at the first load (CRS23-A10b-B1, B2)
       (if (or (= b "java/lang/invoke/ConstantBootstraps.invoke") ((:crop *m*) (cname bowner)))
         (linked-const! [:dynamic i nm desc] desc fam)
         (refuse fam "a dynamic constant of the bootstrap " b)))))
+
+(defonce ^:private host-found
+  ;; the class names the host has found (class-literal-known?, asked at each instruction naming a class: absent-class); only a
+  ;; class found is kept, an absent one asked again (a loader may define it later)
+  (atom #{}))
 
 (defn- class-literal-known?
   "Whether class literal n (Class.getName's: a.b.C, [I, [La.b.C;) names a class the lowering knows exists: a primitive's array,
@@ -349,7 +346,70 @@
         e (if (and (not= e n) (str/starts-with? e "L") (str/ends-with? e ";")) (subs e 1 (dec (count e))) e)]
     (or (and (not= e n) (= 1 (count e)))
         (contains? (:crop *m*) e)
-        (boolean (try (arbace.lang.RT/classForNameNonLoading e) (catch Throwable _ nil))))))
+        (contains? @host-found e)
+        (when (try (arbace.lang.RT/classForNameNonLoading e) (catch Throwable _ nil)) (swap! host-found conj e) true))))
+
+
+(declare rt-call)
+
+(defn- element-name
+  "Class name n (Class.getName's) without its array dimensions: a.b.C of [[La.b.C;, I of [I."
+  ^String [^String n]
+  (let [e (str/replace n #"^\[+" "")]
+    (if (and (not= e n) (str/starts-with? e "L") (str/ends-with? e ";")) (subs e 1 (dec (count e))) e)))
+
+(defn- op-class
+  "The class operation nm (attrs a) resolves (JVMS 5.4.3.1): new's, checkcast's, instanceof's and anewarray's class, a field's or
+  a method's owner (not an <init>'s: new's class was resolved first); nil for any other operation."
+  [nm a]
+  (case nm
+    (obj.new obj.cast obj.is obj.array-new) (some-> (:class a) str)
+    (obj.get obj.set) (owner-of (:member a))
+    obj.call (when-not (= "<init>" (name-of (:member a))) (owner-of (:member a)))
+    nil))
+
+(defn- absent-class
+  "The class operation nm (attrs a) resolves (op-class) when neither the program nor the host has it now (class-literal-known?),
+  else nil. The control jvm-class-absent: none."
+  [nm a]
+  (when-not (ctl? "jvm-class-absent")
+    (let [c (op-class nm a)]
+      (when (and c (not (class-literal-known? c))) c))))
+
+(defn- zero-of
+  "A value of descriptor ret for the operations after an instruction that throws (never reached); nil for V."
+  [^String ret]
+  (when-not (= ret "V")
+    (if (#{"I" "Z" "B" "C" "S"} ret) (iconst 0)
+        (case ret "J" (lconst 0) "F" (emit 'core.const [] :attrs {:type "java.lang.Float" :datum "0.0"}) "D" (emit 'core.const [] :attrs {:datum "0.0"}) (null)))))
+
+(defn- class-fail!
+  "Operation nm (attrs a, operands xs) whose class c cannot be resolved: abort! (a dc.abort's thunk) at the instruction, in place
+  of the operation, so no operation names the class; checkcast and instanceof of null resolve nothing (HotSpot's interpreter
+  tests null first): null and 0. put! binds the result."
+  [nm a xs put! ^String c abort!]
+  (let [always! (fn [] (if! (emit 'core.const [] :attrs {:datum "true"}) abort! (fn [] nil)))]
+    (case nm
+      (obj.cast obj.is) (let [x (v! (first xs))]
+                          (if! (emit 'obj.eq [x (null)]) (fn [] nil) abort!)
+                          (put! (if (= nm 'obj.cast) x (iconst 0))))
+      obj.new (do (always!) (put! {:uninit (or (:label a) (some-> (:loc a) second) (gensym "absent")) :class c :absent true}))
+      obj.get (do (always!) (put! (zero-of (:desc a))))
+      obj.set (always!)
+      obj.call (do (always!) (put! (zero-of (second (parse-desc (:desc a))))))
+      obj.array-new (do (always!) (put! (null))))))
+
+(defn- absent!
+  "Operation nm of class c absent at the lowering (class-fail!): NoClassDefFoundError at the instruction, as HotSpot's resolution
+  throws it (its message the class's internal name; jvm-silent-1224's miss* rows, java 26's), asked at run time
+  (jvm-class-absent: a class defined later is refused by name, never assumed), in place of corejrt's \"Class not found\"
+  (arbace.lang.ExceptionInfo), which leaked before."
+  [nm a xs put! ^String c]
+  (count! "linkage NoClassDefFoundError" :lowered)
+  (class-fail! nm a xs put! c
+               (fn [] (term 'dc.abort [(rt-call "jvm-class-absent" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                                                    (sconst (.replace (element-name c) "." "/"))])]
+                            :attrs {:tag "jvm"}))))
 
 (defn- const!
   "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null, :dynamic, :method-type, :handle): its value."
@@ -384,7 +444,8 @@
   (let [v (val-of x)]
     (if (map? v)
       ;; an object of the world: made now; every copy of the uninitialized value the object
-      (let [o (emit 'obj.new (vec as) :attrs {:member m :desc d})]
+      ;; (a class absent at the lowering, absent!'s: its new threw, the object never made, no operation naming the class)
+      (let [o (if (:absent v) (null) (emit 'obj.new (vec as) :attrs {:member m :desc d}))]
         ;; a local that holds the uninitialized value (astore before the <init>, JVMS 4.10.2.4): stored the object now
         (doseq [[kx kv] @*vals* :when (and (vector? kx) (= :local (first kx)) (= kv v))]
           (emit 'place.set [(local (second kx)) o]))
@@ -541,6 +602,16 @@
        (fn [] nil))
   (when-not (= ret "V") (if (#{"I" "Z" "B" "C" "S"} ret) (iconst 0) (case ret "J" (lconst 0) "F" (emit 'core.const [] :attrs {:type "java.lang.Float" :datum "0.0"}) "D" (emit 'core.const [] :attrs {:datum "0.0"}) (null)))))
 
+(defn- inaccessible!
+  "Operation nm of a program class c the current class cannot resolve, [ec msg]: its loading's error (load-error) or its access's
+  (class-access-error), thrown at the instruction (class-fail!)."
+  [nm a xs put! ^String c [ec msg]]
+  (count! (str "linkage " (last (str/split ec #"\."))) :lowered)
+  (class-fail! nm a xs put! c
+               (fn [] (term 'dc.abort [(call [(iconst (error-kinds ec)) (sconst msg)] "arbace.lang.Bytecode/error"
+                                             "(ILjava/lang/String;)Ljava/lang/Throwable;" :static)]
+                            :attrs {:tag "jvm"}))))
+
 (defn- method-decl
   "The declaration a call of key from class cn resolves to among the program's classes, [CLASS FLAGS]: cn's or a superclass's
   (JVMS 5.4.3.3), an interface's own (5.4.3.4); nil when the world's or a superinterface's."
@@ -554,25 +625,104 @@
 (defn- method-text [owner nm desc]
   (let [[ps r] (parse-desc desc)] (str "'" (external-name r) " " owner "." nm "(" (str/join ", " (map external-name ps)) ")'")))
 
+(defn- package-of ^String [^String cn] (let [i (.lastIndexOf cn ".")] (if (neg? i) "" (subs cn 0 i))))
+
+(defn- subclass-of?
+  "Whether program class c is d or a subclass of it (its superclasses among the program's: a class of the world extends none of
+  them)."
+  [c d]
+  (loop [c c] (cond (nil? c) false (= c d) true :else (recur (:super (get *hier* c))))))
+
+(defn- member-access
+  "JVMS 5.4.4's access of a member of flags f declared by program class dc to the current class cur: nil when accessible, else
+  the words HotSpot names its kind with (\"private \", \"protected \", \"\": linkResolver.cpp's check_method_accessability and
+  check_field_accessability). Public; private to its class and its nest; protected to a subclass of dc and dc's package;
+  package-private to dc's run-time package (one loader: its package). The control jvm-access: the private check alone, as
+  before jvm-silent-1224."
+  [dc f cur]
+  (let [private? (pos? (bit-and f 0x0002)) protected? (pos? (bit-and f 0x0004)) public? (pos? (bit-and f 0x0001))
+        same-pkg (= (package-of dc) (package-of cur))]
+    (cond
+      private? (when-not (or (= dc cur) (same-nest? dc cur)) "private ")
+      (ctl? "jvm-access") nil
+      public? nil
+      protected? (when-not (or same-pkg (subclass-of? cur dc)) "protected ")
+      :else (when-not same-pkg ""))))
+
+(defn- module-text [a b] (str " (" a " and " b " are in unnamed module of loader 'app')"))
+
+(defn class-access-error
+  "A program class c (dotted) not accessible from the current class (JVMS 5.4.4: neither public nor of its package), as HotSpot's
+  IllegalAccessError at the instruction resolving it (Reflection::verify_class_access's text), [ERROR-CLASS MESSAGE], or nil.
+  The control jvm-access: none."
+  [c]
+  (let [cur (:class *m*) h (get *hier* c)]
+    (when (and h *hier* (not (ctl? "jvm-access")) (not (ctl? "jvm-link")) (zero? (bit-and (long (:access h)) 0x0001))
+               (not= (package-of c) (package-of cur)))
+      ["java.lang.IllegalAccessError" (str "failed to access class " c " from class " cur (module-text c cur))])))
+
+(defn- load-error
+  "The error loading program class c (dotted) throws (JVMS 5.3.5; HotSpot's classFileParser.cpp, in its order), [ERROR-CLASS
+  MESSAGE], or nil: an interface's loading's own error, or the interface a class (:831); the superclass's loading's error, or the
+  superclass an interface (:5770), or final (check_super_class_access, :4075); a method of c, neither private nor static nor
+  <init>, overriding a final method of a superclass it may access (check_final_method_override, :4212). Bound *hier*. The
+  control jvm-load-link: none, as before jvm-silent-1224. Not checked: a superclass or superinterface c may not access, a sealed
+  one's permits (refused elsewhere), a circularity."
+  ([c] (when-not (ctl? "jvm-load-link") (load-error c #{})))
+  ([c seen]
+   (when-let [{:keys [super interfaces mflags]} (when-not (seen c) (get *hier* c))]
+     (let [seen (conj seen c)
+           icce (fn [& s] ["java.lang.IncompatibleClassChangeError" (apply str s)])
+           sh (get *hier* super)]
+       (or (some (fn [i] (or (load-error i seen)
+                             (when (and (get *hier* i) (not (:iface (get *hier* i))))
+                               (icce "class " c " can not implement " i ", because it is not an interface (" i
+                                     " is in unnamed module of loader 'app')"))))
+                 interfaces)
+           (when sh (load-error super seen))
+           (when (:iface sh) (icce "class " c " has interface " super " as super class"))
+           (when (and sh (pos? (bit-and (long (:access sh)) 0x0010))) (icce "class " c " cannot inherit from final class " super))
+           (some (fn [[k f]]
+                   (when-not (or (pos? (bit-and (long f) 0x000A)) (str/starts-with? k "<init>"))
+                     (loop [s super]
+                       (when-let [{sf :mflags ss :super} (get *hier* s)]
+                         (let [g (get sf k)]
+                           (if (and g (pos? (bit-and (long g) 0x0010)) (zero? (bit-and (long g) 0x000A))
+                                    (nil? (member-access s g c)))
+                             (let [i (.indexOf ^String k "(")]
+                               (icce "class " c " overrides final method " s "." (subs k 0 i) (subs k i)))
+                             (recur ss)))))))
+                 (sort-by key mflags)))))))
+
 (defn- method-link
-  "A linkage error of a call (dispatch dsp) of owner's nm desc, [ERROR-CLASS MESSAGE], or nil."
-  [owner nm desc dsp]
+  "A linkage error of a call (dispatch dsp; itf, its constant an InterfaceMethodref) of owner's nm desc, [ERROR-CLASS MESSAGE],
+  or nil: what HotSpot's LinkResolver checks before it selects, in its order (linkResolver.cpp: resolve_method and
+  resolve_interface_method, by the instruction for invokevirtual and invokeinterface, by the owner's kind for invokestatic and
+  invokespecial; then the method's staticness, then its access)."
+  [owner nm desc dsp itf]
   (let [{:keys [iface]} (get *hier* owner)
         [dc f] (method-decl owner (str nm desc))
-        cur (:class *m*)]
+        cur (:class *m*)
+        ;; the constant's kind (JVMS 5.4.3.3, 5.4.3.4; linkResolver.cpp:766, 877): a Methodref resolves in a class, an
+        ;; InterfaceMethodref in an interface; the control jvm-ref-kind: the constant's kind dropped, as before jvm-silent-1224
+        kind-error (fn [want] ["java.lang.IncompatibleClassChangeError" (str "Method " (method-text owner nm desc) " must be " want " constant")])
+        kind? (not (ctl? "jvm-ref-kind"))]
     (cond
       (and (get *hier* owner) iface (= dsp :virtual))
       ["java.lang.IncompatibleClassChangeError" (str "Found interface " owner ", but class was expected")]
       (and (get *hier* owner) (not iface) (= dsp :interface))
       ["java.lang.IncompatibleClassChangeError" (str "Found class " owner ", but interface was expected")]
+      (and kind? (get *hier* owner) iface (not itf)) (kind-error "InterfaceMethodref")
+      (and kind? (get *hier* owner) (not iface) itf) (kind-error "Methodref")
       (nil? dc) nil
+      ;; the access, resolve_method's last step, before the instruction's own check of the staticness
+      (member-access dc f cur)
+      ["java.lang.IllegalAccessError" (str "class " cur " tried to access " (when (pos? (bit-and f 0x0400)) "abstract ")
+                                           (member-access dc f cur) "method " (method-text dc nm desc) (module-text cur dc))]
       (and (not= dsp :static) (pos? (bit-and f 0x0008)))
       ["java.lang.IncompatibleClassChangeError" (str "Expecting non-static method " (method-text dc nm desc))]
       (and (= dsp :static) (zero? (bit-and f 0x0008)))
-      ["java.lang.IncompatibleClassChangeError" (str "Expected static method " (method-text dc nm desc))]
-      (and (pos? (bit-and f 0x0002)) (not= dc cur) (not (same-nest? dc cur)))
-      ["java.lang.IllegalAccessError" (str "class " cur " tried to access private method " (method-text dc nm desc)
-                                           " (" cur " and " dc " are in unnamed module of loader 'app')")])))
+      ["java.lang.IncompatibleClassChangeError" (str "Expected static method " (method-text dc nm desc))])))
 
 (defn- world-field
   "World class cn's field name of descriptor d, its own, a superinterface's or a superclass's (JVMS 5.4.3.2), [CLASS FLAGS];
@@ -604,25 +754,36 @@
     (world-field cn nm d)))
 
 (defn- field-link
-  "A linkage error of a field access (static?) of owner's nm d, [ERROR-CLASS MESSAGE], or nil; only for an owner of the
-  program's."
-  [owner nm d static?]
+  "A linkage error of a field access (static?; put?, a putfield's or putstatic's) of owner's nm d, [ERROR-CLASS MESSAGE], or nil;
+  only for an owner of the program's: as linkResolver.cpp's resolve_field, in its order: no such field, the
+  access (check_field_accessability), the staticness, then a final field's update (linkResolver.cpp:1041-1071: from another class than its
+  declaring one; from version 53 of the declaring class's file, a putstatic outside <clinit> or a putfield outside <init>)."
+  [owner nm d static? put?]
   (when (get *hier* owner)
-    (let [r (field-resolved owner nm d) cur (:class *m*)]
+    (let [r (field-resolved owner nm d) cur (:class *m*)
+          kind (if static? "static" "non-static")]
       (cond
         (nil? r) ["java.lang.NoSuchFieldError" (str "Class " owner " does not have member field '" (external-name d) " " nm "'")]
         (= :unknown r) nil
-        :else (let [[dc f] r]
+        :else (let [[dc f] r f (long f)
+                    method (let [k (str (:method *m*))] (subs k 0 (max 0 (.indexOf k "("))))]
                 (cond
+                  (and (get *hier* dc) (member-access dc f cur))
+                  ["java.lang.IllegalAccessError" (str "class " cur " tried to access " (member-access dc f cur) "field " dc "." nm (module-text cur dc))]
                   (and static? (zero? (bit-and f 0x0008))) ["java.lang.IncompatibleClassChangeError" (str "Expected static field " dc "." nm)]
                   (and (not static?) (pos? (bit-and f 0x0008))) ["java.lang.IncompatibleClassChangeError" (str "Expected non-static field " dc "." nm)]
-                  (and (pos? (bit-and f 0x0002)) (not= dc cur) (not (same-nest? dc cur)))
-                  ["java.lang.IllegalAccessError" (str "class " cur " tried to access private field " dc "." nm
-                                                       " (" cur " and " dc " are in unnamed module of loader 'app')")]))))))
+                  ;; the control jvm-final-put: a final field updated from anywhere, as before jvm-silent-1224
+                  (or (not put?) (zero? (bit-and f 0x0010)) (ctl? "jvm-final-put")) nil
+                  (not= dc cur)
+                  ["java.lang.IllegalAccessError" (str "Update to " kind " final field " owner "." nm " attempted from a different class ("
+                                                       cur ") than the field's declaring class")]
+                  (and (>= (long (:major (get *hier* dc) 0)) 53) (not= method (if static? "<clinit>" "<init>")))
+                  ["java.lang.IllegalAccessError" (str "Update to " kind " final field " owner "." nm " attempted from a different method ("
+                                                       method ") than the initializer method " (if static? "<clinit>" "<init>") " ")]))))))
 
-(defn- field-error [a]
+(defn- field-error [a put?]
   (when (and *hier* (not (ctl? "jvm-link")))
-    (field-link (owner-of (:member a)) (name-of (:member a)) (:desc a) (boolean (:static a)))))
+    (field-link (owner-of (:member a)) (name-of (:member a)) (:desc a) (boolean (:static a)) put?)))
 
 (defn- simple-type ^String [^String d]
   (cond (contains? kind-ty d) (external-name d)
@@ -721,6 +882,13 @@
   (let [nm (k/op-name o) a (attrs-of o) xs (operands o) rs (results o) r (first rs)
         put! (fn [v] (when r (bind! r v)))]
     (count! nm :lowered)
+    (if-let [c (absent-class nm a)]
+      (absent! nm a xs put! c)
+    ;; the class's loading first (JVMS 5.4.3.1: its creation, then its access)
+    (if-let [e (some->> (op-class nm a) (get *hier*) :load-error)]
+      (inaccessible! nm a xs put! (op-class nm a) e)
+    (if-let [e (some-> (op-class nm a) class-access-error)]
+      (inaccessible! nm a xs put! (op-class nm a) e)
     (case nm
       core.nop (cond
                  (:copy a) (let [n (- (count xs) (count rs))] (doseq [[rr x] (map vector rs (drop n xs))] (bind! rr (val-of x))))
@@ -744,11 +912,11 @@
       num.cmp (if (= "three-way" (:op a))
                 (put! (cmp3 (v! (first xs)) (v! (second xs)) (:ty a) (:nan a)))
                 (refuse :num "num.cmp " (pr-str a)))
-      obj.get (if-let [[ec msg] (field-error a)]
+      obj.get (if-let [[ec msg] (field-error a false)]
                 (put! (link-error! ec msg (:desc a)))
                 (let [o (when-not (:static a) (v! (first xs)))]
                   (put! (from-box (emit 'obj.get (if o [o] []) :attrs (select-keys a [:member :desc :static])) (:desc a)))))
-      obj.set (if-let [[ec msg] (field-error a)]
+      obj.set (if-let [[ec msg] (field-error a true)]
                 (link-error! ec msg "V")
                 (let [[o x] (if (:static a) [nil (first xs)] xs)
                       vx (to-box (v! x) (:desc a))]
@@ -782,8 +950,8 @@
                    (and *hier* (contains? *hier* (owner-of member)) (not (resolves? (owner-of member) (str (name-of member) desc))))
                    (when-let [v (no-such-method! (owner-of member) (name-of member) desc)] (put! v))
                    ;; the linking the instruction does (JVMS 6.5: the resolved method's static or not; 5.4.4: a private one's access)
-                   (and *hier* (not (ctl? "jvm-link")) (method-link (owner-of member) (name-of member) desc dispatch))
-                   (let [[ec msg] (method-link (owner-of member) (name-of member) desc dispatch)]
+                   (and *hier* (not (ctl? "jvm-link")) (method-link (owner-of member) (name-of member) desc dispatch (get a :itf (= dispatch :interface))))
+                   (let [[ec msg] (method-link (owner-of member) (name-of member) desc dispatch (get a :itf (= dispatch :interface)))]
                      (when-let [v (link-error! ec msg ret)] (put! v)))
                    :else
                    (let [arr (.startsWith ^String (owner-of member) "[")
@@ -836,7 +1004,7 @@
                          (held-exit! o)
                          (emit 'place.set [p (emit 'num.int [(emit 'place.get [p]) (iconst 1)] :attrs {:op "sub" :ty "i32" :overflow "wrap"})])))
       jvm.call-site (put! (call-site! a (mapv v! xs)))
-      (refuse nm "the operation " nm))))
+      (refuse nm "the operation " nm)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the linkage at run time (CRS23-A10b-B1): what the JVM resolves at a call site's or a loadable constant's first execution,
@@ -1004,6 +1172,130 @@
           h (if (= type (.returnType (.type h))) h (.asType h (.changeReturnType (.type h) type)))]
       (.invokeWithArguments h ^objects (object-array (rest args))))))
 
+(def ^:private cb-meanings
+  "ConstantBootstraps' bootstraps resolved by their meaning at run time, for an ldc of a dynamic constant (condy!) and for one a
+  bootstrap's static argument alike (rt-dynamic; stage 0's world has no ConstantBootstraps; class-diff-2-1224's D1 and ad027's
+  review of it): each by its name and its descriptor, the bootstrap's own (jdk26u's java/lang/invoke/ConstantBootstraps.java),
+  the static arguments it takes beyond (Lookup, String, Class). The control jvm-condy-meaning: none of them."
+  (let [l "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;"]
+    {"java/lang/invoke/ConstantBootstraps.nullConstant" {(str l ")Ljava/lang/Object;") 0}
+     "java/lang/invoke/ConstantBootstraps.primitiveClass" {(str l ")Ljava/lang/Class;") 0}
+     "java/lang/invoke/ConstantBootstraps.getStaticFinal" {(str l ")Ljava/lang/Object;") 0 (str l "Ljava/lang/Class;)Ljava/lang/Object;") 1}}))
+
+(defn- cb-meaning?
+  "Whether bootstrap handle h ([:mh KIND [:method OWNER NAME DESC]]) is one of cb-meanings' by its owner and name."
+  [h]
+  (and (contains? cb-meanings (bsm-name h)) (not (ctl? "jvm-condy-meaning"))))
+
+(defn- jerr
+  "Error class cn (dotted, one of indy-again's kinds) of message msg, as the host's Bytecode/error makes it (jrt's stand-ins have
+  no reflected constructors: stage 0 lacks NoSuchFieldError(String), whose kind it makes an IncompatibleClassChangeError, the
+  host's reading NoSuchFieldError as IncompatibleClassChangeError, host-seed)."
+  ^Throwable [^String cn ^String msg]
+  (arbace.lang.Bytecode/error (int ({"java.lang.NoClassDefFoundError" 1 "java.lang.IncompatibleClassChangeError" 3
+                                     "java.lang.NoSuchMethodError" 5 "java.lang.NoSuchFieldError" 6
+                                     "java.lang.IllegalAccessError" 7} cn))
+                              msg))
+
+(defn- java-type-name
+  "Field descriptor d as Java source names it (int, java.lang.String, int[])."
+  ^String [^String d]
+  (case (first d)
+    \[ (str (java-type-name (subs d 1)) "[]")
+    \L (cname (subs d 1 (dec (count d))))
+    ({"I" "int" "J" "long" "F" "float" "D" "double" "Z" "boolean" "B" "byte" "C" "char" "S" "short" "V" "void"} d)))
+
+(defn- desc-types
+  "Method descriptor d's parameter descriptors and its return's: [[PARAM ...] RETURN]."
+  [^String d]
+  (let [close (.indexOf d ")")
+        params (loop [s (subs d 1 close) out []]
+                 (if (empty? s) out
+                   (let [n (loop [i 0] (if (= \[ (.charAt s i)) (recur (inc i)) i))
+                         e (if (= \L (.charAt s n)) (inc (.indexOf s ";" n)) (inc n))]
+                     (recur (subs s e) (conj out (subs s 0 e))))))]
+    [params (subs d (inc close))]))
+
+(defn- cb-field
+  "getStaticFinal's field: name nm of type in class owner, as MethodHandles.Lookup.findStaticGetter resolves it for the caller
+  (jdk26u's MemberName resolution: the field by name and type in owner, its superinterfaces and superclasses; a missing one
+  NoSuchFieldError, an instance field IllegalAccessError \"expected a static field\", one the caller may not access
+  IllegalAccessError, each with its IllegalAccessException or none as ConstantBootstraps' mapLookupExceptionToError gives it)."
+  ^java.lang.reflect.Field [^Class caller ^Class owner ^String nm ^Class type]
+  (let [find (fn find [^Class c]
+               (when c
+                 (or (first (filter #(and (= nm (.getName ^java.lang.reflect.Field %)) (= type (.getType ^java.lang.reflect.Field %)))
+                                    (.getDeclaredFields c)))
+                     (some find (.getInterfaces c))
+                     (find (.getSuperclass c)))))
+        f ^java.lang.reflect.Field (find owner)
+        tn (.getName type)
+        mods (when f (.getModifiers f))
+        pkg (fn [^Class c] (let [n (.getName c) i (.lastIndexOf n ".")] (if (neg? i) "" (subs n 0 i))))
+        ;; MemberName's text: the declaring class, name, type and its reference kind (getStatic, an instance field getField)
+        member (fn [] (str (.getName (.getDeclaringClass f)) "." nm "/" tn (if (java.lang.reflect.Modifier/isStatic mods) "/getStatic" "/getField")))]
+    (when-not f
+      (throw (jerr "java.lang.NoSuchFieldError" (str "Class " (.getName owner) " does not have member field '" tn " " nm "'"))))
+    (when-not (java.lang.reflect.Modifier/isStatic mods)
+      (throw (.initCause (jerr "java.lang.IllegalAccessError" (str "expected a static field: " (member) ", from class " (.getName caller)))
+                         (IllegalAccessException. (str "expected a static field: " (member) ", from class " (.getName caller))))))
+    (let [dc (.getDeclaringClass f)
+          ok (or (java.lang.reflect.Modifier/isPublic mods)
+                 (= dc caller)
+                 (and (not (java.lang.reflect.Modifier/isPrivate mods)) (= (pkg dc) (pkg caller)))
+                 ;; protected, the caller a subclass of the declaring class (JVMS 5.4.4; a static field: no receiver's check
+                 ;; follows; ad027's s1)
+                 ;; the control jvm-condy-protected: no protected access from a subclass
+                 (and (java.lang.reflect.Modifier/isProtected mods) (.isAssignableFrom dc caller) (not (ctl? "jvm-condy-protected"))))
+          ;; MethodHandles.Lookup's accessFailedMessage: each kind of member its own word
+          why (cond (java.lang.reflect.Modifier/isPrivate mods) "member is private"
+                    (java.lang.reflect.Modifier/isProtected mods) "member is protected"
+                    :else "member is private to package")]
+      (when-not ok
+        (throw (.initCause (jerr "java.lang.IllegalAccessError" (str why ": " (member) ", from class " (.getName caller)))
+                           (IllegalAccessException. (str why ": " (member) ", from class " (.getName caller)))))))
+    f))
+
+(defn- cb-meaning
+  "The value of ConstantBootstraps' bootstrap h (cb-meanings) for the caller, name nm, type (a Class) and the static arguments as:
+  a descriptor ConstantBootstraps has no method of NoSuchMethodError (the bootstrap's handle unresolved, an Error as it is);
+  static arguments other than its own count WrongMethodTypeException (invokeWithArguments's, the caller wraps it); then jdk26u's
+  ConstantBootstraps: nullConstant (a primitive type IllegalArgumentException), primitiveClass (the type Class, the name one
+  primitive's descriptor, else IllegalArgumentException), getStaticFinal (the declaring class the argument, else the type's
+  class, a primitive's its box's: cb-field's resolution; a field not final IncompatibleClassChangeError)."
+  [^Class caller h ^String nm ^Class type as]
+  (let [[_ _ [_ owner bname bdesc]] h b (bsm-name h)
+        extra (get (cb-meanings b) bdesc)]
+    ;; the control jvm-condy-shape: the bootstrap by its owner and name alone, its descriptor and arity unchecked (ad027's D1 note 1)
+    (when (and (nil? extra) (not (ctl? "jvm-condy-shape")))
+      (let [[ps r] (desc-types bdesc)]
+        (throw (jerr "java.lang.NoSuchMethodError"
+                     (str "'" (java-type-name r) " " (cname owner) "." bname "(" (str/join ", " (map java-type-name ps)) ")'")))))
+    (when-not (or (ctl? "jvm-condy-shape") (= (long extra) (count as)))
+      (throw (java.lang.invoke.WrongMethodTypeException.
+               (str "cannot convert MethodHandle for " b " to a call of " (+ 3 (count as)) " arguments"))))
+    (case b
+      "java/lang/invoke/ConstantBootstraps.nullConstant"
+      (if (.isPrimitive type) (throw (IllegalArgumentException. (str "not reference: " type))) nil)
+      "java/lang/invoke/ConstantBootstraps.primitiveClass"
+      (do (when-not (= type Class) (throw (IllegalArgumentException.)))
+          (or (and (= 1 (count nm))
+                   (get {"I" Integer/TYPE "J" Long/TYPE "F" Float/TYPE "D" Double/TYPE "Z" Boolean/TYPE "B" Byte/TYPE
+                         "C" Character/TYPE "S" Short/TYPE "V" Void/TYPE} nm))
+              (throw (IllegalArgumentException. (str "Bad method descriptor: " nm)))))
+      "java/lang/invoke/ConstantBootstraps.getStaticFinal"
+      (let [a (first as)
+            _ (when (and (= 1 (long extra)) (not (instance? Class a)))
+                (throw (ClassCastException. (str "Cannot cast " (if (nil? a) "null" (.getName (class a))) " to java.lang.Class"))))
+            ^Class dc (or a (if (.isPrimitive type)
+                              (Class/forName ^String (get {Integer/TYPE "java.lang.Integer" Long/TYPE "java.lang.Long" Float/TYPE "java.lang.Float" Double/TYPE "java.lang.Double" Boolean/TYPE "java.lang.Boolean" Byte/TYPE "java.lang.Byte" Character/TYPE "java.lang.Character" Short/TYPE "java.lang.Short" Void/TYPE "java.lang.Void"} type))
+                              type))
+            f (cb-field caller dc nm type)]
+        (when-not (java.lang.reflect.Modifier/isFinal (.getModifiers f))
+          (throw (IncompatibleClassChangeError. (str "not a final field: " nm))))
+        (.setAccessible f true)
+        (.get f nil)))))
+
 (defn- condy-value
   "A dynamic constant's value v as its type d (jdk26u's BootstrapMethodInvoker: the result converted as invokeWithArguments
   converts it): a reference's checked by its class (ClassCastException), a primitive's its box, unboxed and widened."
@@ -1042,11 +1334,14 @@
         [h args] (or (get bsms n) (throw (bme (str "no bootstrap method " n) nil)))]
     (try
       (let [cb? (= "java/lang/invoke/ConstantBootstraps.invoke" (bsm-name h))
-            bh (when-not cb? (rt-handle caller h))
+            meaning? (cb-meaning? h)
+            bh (when-not (or cb? meaning?) (rt-handle caller h))
             as (mapv #(rt-arg caller bsms %) args)
             type (rt-class ld desc)
-            v (if cb?
-                (cb-invoke type as)
+            v (cond
+                cb? (cb-invoke type as)
+                meaning? (cb-meaning caller h nm type as)
+                :else
                 (.invokeWithArguments bh ^objects (object-array (concat [(jdk.internal.jrt.Invokers/lookup caller) (jstring nm) type] as))))]
         (condy-value ld desc v))
       (catch Error e (throw e))
@@ -1066,6 +1361,15 @@
       (f)
       (once caller (pr-str c) f))))
 
+
+(defn jvm-class-absent
+  "The lowered instruction of a class absent at the lowering (absent!): its resolution at run time by the caller's loader (JVMS
+  5.4.3.1), absent NoClassDefFoundError naming it (rt-class's, its cause the ClassNotFoundException), as HotSpot's; a class
+  defined since the lowering is refused by name (the instruction was not lowered)."
+  [^Class caller ^String internal-name]
+  (rt-class (.getClassLoader caller) (str "L" internal-name ";"))
+  (throw (UnsupportedOperationException.
+           (str "core.jvm-eval refused class: " internal-name " absent at the lowering, defined at the run"))))
 (defn jvm-const
   "The lowered ldc of a loadable constant: data the edn {:c CONSTANT :bsms {N [HANDLE ARGS]}} (read at the first resolution)."
   [^Class caller ^String data]
@@ -1133,6 +1437,14 @@
                            (if (ctl? "jvm-enum-label") (some? vs) (identical? hit o))))))))
       (catch Throwable _ false))))
 
+(defn jvm-indy-concat-fail
+  "The lowered invokedynamic of makeConcatWithConstants whose recipe and constants or arguments do not pair up (concat-mismatch):
+  its linkage's error, BootstrapMethodError caused by StringConcatException of message msg, thrown at the first execution and
+  again (indy-again, without the cause) at every later one (class-diff-2-1224's D2)."
+  [^Class caller ^String site ^String msg]
+  (once caller site #(throw (bme "bootstrap method initialization exception" (java.lang.invoke.StringConcatException. msg)))
+        indy-again))
+
 (defn jvm-indy-fail
   "The lowered invokedynamic of LambdaMetafactory's call site whose implementation is a field's handle (field-lambda!): its
   linkage's error, BootstrapMethodError caused by the metafactory's LambdaConversionException of message msg, thrown at the
@@ -1140,6 +1452,14 @@
   [^Class caller ^String site ^String msg]
   (once caller site #(throw (bme "bootstrap method initialization exception" (java.lang.invoke.LambdaConversionException. msg)))
         indy-again))
+
+(defn jvm-indy-arg-fail
+  "The lowered invokedynamic of a bootstrap of the JDK's that refuses its static arguments by IllegalArgumentException
+  (ObjectMethods.bootstrap's toString whose names and getters do not pair up, jvm-silent-1224): its linkage's error,
+  BootstrapMethodError caused by IllegalArgumentException of message msg, thrown at the first execution and again
+  (indy-again, without the cause) at every later one."
+  [^Class caller ^String site ^String msg]
+  (once caller site #(throw (bme "bootstrap method initialization exception" (IllegalArgumentException. msg))) indy-again))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; invokedynamic (CRS23-A10-B6)
@@ -1196,6 +1516,23 @@
 (def ^:private append-desc
   {"Z" "(Z)" "C" "(C)" "B" "(I)" "S" "(I)" "I" "(I)" "J" "(J)" "F" "(F)" "D" "(D)" "Ljava/lang/String;" "(Ljava/lang/String;)"})
 
+(defn- concat-mismatch
+  "StringConcatFactory's parseRecipe's refusal of recipe with constants consts for n arguments (jdk26u's
+  java/lang/invoke/StringConcatFactory.java: a \\2 past the constants, a \\1 past the arguments, fewer \\1 than the arguments,
+  fewer \\2 than the constants): its message, or nil. The control jvm-concat-count: never a refusal."
+  [^String recipe consts ^long n]
+  (when-not (ctl? "jvm-concat-count")
+    (let [cm (fn [c] (str "Mismatched number of concat constants: recipe wants " c " constants, but only " (count consts) " are passed"))
+          am (fn [o] (str "Mismatched number of concat arguments: recipe wants " o " arguments, but signature provides " n))]
+      (loop [i 0 c 0 o 0]
+        (if (< i (count recipe))
+          (let [ch (.charAt recipe (int i))]
+            (cond (= ch (char 2)) (if (= c (count consts)) (cm c) (recur (inc i) (inc c) o))
+                  (= ch (char 1)) (if (>= o n) (am o) (recur (inc i) c (inc o)))
+                  :else (recur (inc i) c o)))
+          (cond (not= o n) (am o)
+                (< c (count consts)) (cm c)))))))
+
 (defn- concat!
   "makeConcatWithConstants: a StringBuilder's appends of the recipe's pieces (\\1 an argument, \\2 a constant)."
   [^String recipe consts ps vs]
@@ -1209,9 +1546,12 @@
         (let [c (.charAt recipe (int i))]
           (cond (= c (char 1)) (do (flush!) (app (nth vs ai) (nth ps ai)) (recur (inc i) (inc ai) ci))
                 (= c (char 2)) (let [k (nth consts ci)]
-                                 ;; a dynamic constant: its value, as String.valueOf gives it at the link
+                                 ;; a dynamic constant: its value, as String.valueOf gives it at the link: a static argument
+                                 ;; is its box, so a char's and a boolean's are a Character's and a Boolean's (\"A\", \"true\"),
+                                 ;; never the stack's Integer (jvm-silent-1224's concatCondy; the control jvm-concat-condy: the
+                                 ;; stack's value as an Object, \"65|1\")
                                  (if (= :dynamic (first k))
-                                   (do (flush!) (app (condy! k) "Ljava/lang/Object;"))
+                                   (do (flush!) (app (condy! k) (if (ctl? "jvm-concat-condy") "Ljava/lang/Object;" (nth k 3))))
                                    (.append text ^String (const-string k)))
                                  (recur (inc i) ai (inc ci)))
                 :else (do (.append text c) (recur (inc i) ai ci))))))
@@ -1389,7 +1729,15 @@
                  :static (call [o] m md :static)
                  (call [o] m md how)))]
     (case nm
-      "toString" (let [sb (emit 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
+      ;; toString's names and getters not paired (jdk26u's ObjectMethods.java:546, "Name list and accessor list do not match"):
+      ;; the bootstrap's IllegalArgumentException in a BootstrapMethodError at the site's first execution, never the components
+      ;; the shorter list names (jvm-silent-1224's objectMethodsNames); the control jvm-record-names: so named
+      "toString" (if (and (not= (count names) (count fields)) (not (ctl? "jvm-record-names")))
+                   (do (rt-call "jvm-indy-arg-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                                     (sconst (str (:method *m*) " " (vswap! *n* inc)))
+                                                     (sconst "Name list and accessor list do not match")])
+                       (null))
+                 (let [sb (emit 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
                        app (fn [v d] (call [sb v] "java.lang.StringBuilder/append"
                                            (str (if (box-of d) (str "(Ljava/lang/Object;)") "(Ljava/lang/Object;)") "Ljava/lang/StringBuilder;") :virtual))]
                    (app (call [(emit 'core.const [] :attrs {:class rc})] "java.lang.Class/getSimpleName" "()Ljava/lang/String;" :virtual) "L")
@@ -1398,7 +1746,7 @@
                      (app (sconst (str (when (pos? i) ", ") n "=")) "L")
                      (app (read (first vs) f) (second f)))
                    (app (sconst "]") "L")
-                   (call [sb] "java.lang.StringBuilder/toString" "()Ljava/lang/String;" :virtual))
+                   (call [sb] "java.lang.StringBuilder/toString" "()Ljava/lang/String;" :virtual)))
       "hashCode" (reduce (fn [acc [_ d :as f]]
                            (let [v (read (first vs) f)
                                  h (if (hash-desc d)
@@ -1532,7 +1880,12 @@
     (case b
       "java/lang/invoke/StringConcatFactory.makeConcatWithConstants"
       (do (count! "jvm.call-site makeConcatWithConstants" :lowered)
-          (concat! (second (first bargs)) (rest bargs) ps vs))
+          (if-let [msg (concat-mismatch (second (first bargs)) (rest bargs) (count ps))]
+            ;; D2 (class-diff-2-1224): the factory's own refusal, at the site's first execution and every later one
+            (do (rt-call "jvm-indy-concat-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                                 (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst msg)])
+                (null))
+            (concat! (second (first bargs)) (rest bargs) ps vs)))
       "java/lang/invoke/StringConcatFactory.makeConcat"
       (do (count! "jvm.call-site makeConcat" :lowered)
           (concat! (apply str (repeat (count ps) (char 1))) [] ps vs))
@@ -1789,7 +2142,11 @@
     (cond-> {:name name :desc desc :flags (synthetic flags attrs)}
       (and cv (pos? (bit-and (long flags) 8))) (assoc :const (let [[h x] cv]
                          (case h
-                           (:int :long) (long x)
+                           ;; a boolean field's the value's low bit, as HotSpot stores it (javaClasses.cpp's
+                           ;; initialize_static_primitive_field: bool_field_put, jboolean(value & 1); jvm-silent-1224's
+                           ;; cvBool, a ConstantValue 2 false), a byte's, char's and short's narrowed by javaklass; the control
+                           ;; jvm-cv-bool: any bit true
+                           (:int :long) (if (and (= desc "Z") (not (ctl? "jvm-cv-bool"))) (bit-and (long x) 1) (long x))
                            :float (str (Float/intBitsToFloat (unchecked-int (Long/parseLong (str x) 16))))
                            :double (str (Double/longBitsToDouble (.longValue (BigInteger. (str x) 16))))
                            ;; a string with a surrogate alone as its chars, never the unit's (mutf8 HEX) (the review's M8)
@@ -2143,7 +2500,21 @@
    "class-attrs" {:fixture "ca.ae" :entry ["Ca" "run" [] []]}
    ;; A10c (§49.9): b2j's route judged too (:b2j), the rows' b2j part (annotations' retention and empty arrays, forName)
    "annotations" {:fixture "an.ae" :entry ["Kr" "run" [] []] :b2j true}
-   "forname-own" {:fixture "fo.ae" :entry ["Fo" "run" [] []] :b2j true}})
+   "forname-own" {:fixture "fo.ae" :entry ["Fo" "run" [] []] :b2j true}
+   ;; class-diff-2-1224 (§52): ConstantBootstraps by its meaning as a bootstrap's static arguments, concat's constants counted
+   "bootstrap-meanings" {:fixture "cb.ae" :entry ["Cbr" "run" [] []]}
+   ;; ad027's review of D1: ConstantBootstraps' three in other shapes, as an ldc and as a bootstrap's static argument
+   "bootstrap-shapes-ldc" {:fixture "cbs.ae" :entry ["Dlr" "run" [] []]}
+   "bootstrap-shapes-indy" {:fixture "cbs.ae" :entry ["Dar" "run" [] []]}
+   ;; ad027's second look: getStaticFinal's access from a subclass in another package; failed constants loaded twice
+   "bootstrap-access" {:fixture "cbt.ae" :entry ["Ear" "run" [] []]}
+   "bootstrap-again" {:fixture "cbt.ae" :entry ["Egr" "run" [] []]}
+   ;; jvm-silent-1224 (ad027's reading of the lowering's silent defaults): sil.ae's rows, each a default the lowering took where
+   ;; the JVM answers otherwise
+   "silent-defaults" {:fixture "sil.ae" :entry ["Zs" "run" [] []]}
+   ;; the rows of silent-defaults the JVM crop's runner and b2j gave wrong, alone: b2j's route judged (:b2j), the jvm
+   ;; judge's line equal after the re-seed (the runner's cure in arbace/lang/Bytecode.ae and BytecodeCode.ae)
+   "silent-runner" {:fixture "sil-runner.ae" :entry ["Zr" "run" [] []] :b2j true}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2186,13 +2557,17 @@
                                   nh (some (fn [x] (when (and (seq? x) (= 'NestHost (first x))) (second x))) (sect 'attrs))]]
                         [(cname (str (:this h)))
                          {:super (some-> (:super h) str cname) :interfaces (mapv cname (:interfaces h))
-                          :iface (pos? (bit-and (long (:access h)) 0x200))
+                          :iface (pos? (bit-and (long (:access h)) 0x200)) :access (long (:access h)) :major (long (or (:major h) 0))
                           :methods (set (map (fn [[_ {:keys [name desc]}]] (str name desc)) ms))
                           :mflags (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name desc) (long access)]) ms))
                           :fields (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name ":" desc) (long access)]) fs))
                           :nest (cname (str (or nh (:this h))))
                           :retention (retention-of (sect 'attrs))}]))
-        us (binding [*enums* enums *hier* hier] (mapv (fn [[_ b]] (class-unit b crop)) bs))]
+        ;; each class's loading's error (load-error), asked by each instruction naming the class
+        hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c))])) hier))
+        ;; a class whose loading fails is never defined: its unit not lowered (no instruction reaches it: inaccessible!)
+        us (binding [*enums* enums *hier* hier]
+             (mapv (fn [[_ b]] (class-unit b crop)) (remove (fn [[n _]] (:load-error (get hier (cname n)))) bs)))]
     (alter-var-root #'j/*root* (constantly root))
     (jk/republish! (:ks (j/load-units! (mapv :text us) resolver)))
     {:units (mapv :text us) :refused (vec (mapcat :refused us))}))
@@ -2546,13 +2921,39 @@
    "jvm-class-missing" ["linkage-edges" ",arbace.lang.ExceptionInfo,"]
    ;; the silent limits' C1 (§49.3): the Synthetic attribute dropped, a Record attribute read at any version
    "jvm-attrs" ["class-attrs" "false,false,false,false,false,true,true,true,true,true,"]
+   ;; class-diff-2-1224: ConstantBootstraps' constants by the bootstrap's own call (stage 0 lacks the class), concat's count unchecked
+   "jvm-condy-meaning" ["bootstrap-meanings" "NoClassDefFoundError"]
+   "jvm-concat-count" ["bootstrap-meanings" "x5,x5,"]
+   ;; ad027's review of D1: the 3-argument getStaticFinal given a static argument answers as the 4-argument one
+   "jvm-condy-shape" ["bootstrap-shapes-ldc" "p1=long,"]
+   ;; ad027's second look: a superclass's protected static final refused to its subclass in another package
+   "jvm-condy-protected" ["bootstrap-access" "s1=java.lang.IllegalAccessError:member is protected"]
+   ;; jvm-silent-1224 (sil.ae): a dynamic constant concatenated as the stack's value, a char's and a boolean's Integer
+   "jvm-concat-condy" ["silent-defaults" "concatCondy=65|1"]
+   ;; a boolean field's ConstantValue true by any bit, not its low bit
+   "jvm-cv-bool" ["silent-defaults" "cvBool=1"]
+   ;; ObjectMethods' toString of names and getters not paired: the shorter list's components
+   "jvm-record-names" ["silent-defaults" "objectMethodsNames=Zo[a=0]"]
+   ;; an instruction of a class absent at the lowering lowered as it is: corejrt's "Class not found"
+   "jvm-class-absent" ["silent-defaults" "missNew=arbace.lang.ExceptionInfo"]
+   ;; the member access checked for a private member alone, a class's access not at all (JVMS 5.4.4)
+   "jvm-access" ["silent-defaults" "pkgMethod=Q.m"]
+   ;; a final field updated from any class and any method (JVMS 6.5 putstatic, putfield)
+   "jvm-final-put" ["silent-defaults" "finalPutOther=x"]
+   ;; the method constant's kind, Methodref or InterfaceMethodref, dropped (JVMS 5.4.3.3, 5.4.3.4)
+   "jvm-ref-kind" ["silent-defaults" "staticMethodrefIface=Ii.sf"]
+   ;; no class's loading fails: a final superclass, a superclass an interface, an interface a class, a final method overridden
+   "jvm-load-link" ["silent-defaults" "a class extending Lsi is not in the Go build"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
    ;; b2j's route (a third element :b2j, the control read by b2j's own code): a CLASS-retained annotation kept; Class.forName
    ;; lifted as it is, jrt's registry alone
    "b2j-retention" ["annotations" ",true/true/true/3/3," :b2j]
-   "b2j-forname" ["forname-own" "java.lang.ClassNotFoundException: FoX" :b2j]})
+   "b2j-forname" ["forname-own" "java.lang.ClassNotFoundException: FoX" :b2j]
+   ;; jvm-silent-1224: b2j's boolean ConstantValue of any bit; its ObjectMethods toString of unpaired names and getters
+   "b2j-cv-narrow" ["silent-runner" "cvBool=1" :b2j]
+   "b2j-record-names" ["silent-runner" "objectMethodsNames=Ro[a=0]" :b2j]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected
