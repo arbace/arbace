@@ -35218,10 +35218,40 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
     refused by `format-error` or `invoke-operand-error`, the checks about 9 s a thousand classes (5.6 ms a class for the
     format, 3.3 for the second decode and the operands' check, against the hierarchy step's own 12.9: about 35% more), of which
     the shared decode saves the second decode's 3.1 ms.
-  - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode, loaded and thrown as
-    a loading error at the ldc (its stub cannot be made); the exception table's range in its place among the parser's checks
-    (the checks make it at :link, after every check of :load; HotSpot in parse_methods, before the later methods' and the
-    attributes').
+  - *the third review* (a80665d's K1 to K7 on 53912664de; HotSpot's lines, queues 2b8b591f2e and 649bd509c4, the probes'
+    names kept; rows superNew to newUlx):
+    - K1, *the class initialized*: get/putstatic initialize the field's declaring class (linkResolver.cpp:1075-1082,
+      sel_klass), invokestatic the method's holder (:1114-1120), not the class named (`init-error`, over `field-resolved` and
+      `method-decl`). Cinh extends the fine Sok, so "Sok.sm" and 7; the core gave the NoClassDefFoundError of Cinh's linking.
+      Rows inhStatic, inhField; control `jvm-init-holder`. A static field of a fine interface read through a failing class is
+      the same road, but no row checks it.
+    - K2 and K3, *reflection*: Class.forName lowered to `jvm-for-name`. A class whose loading failed throws that error,
+      with or without initialize; HotSpot's Yf3 gives the IncompatibleClassChangeError where the core gave
+      ClassNotFoundException. A class whose linking failed, asked to initialize, throws its linking's error each time; Yc2
+      gives NoClassDefFoundError: Nope where the core gave the class. The members' lists and lookups of java.lang.Class
+      (`reflect-linking`) link the class first (`jvm-class-link`; jvm.cpp:1679 and :1581); the core gave the stub's 2. Rows
+      forNameInit, forNameNoInit, forNameLoad, forNameLoadNoInit, declMethods; control `jvm-reflect-link`. The errors come
+      from `class-errors`, which load-classes! fills.
+    - K4, *a refusal's stub*: a linking error refused by name (`invoke-operand-error`'s, with a StackMapTable) made its stub
+      throw a class named by a keyword, which failed the whole program. The stub now throws UnsupportedOperationException
+      with the refusal's words, and the ldc gives the class. HotSpot's line is the VerifyError with its details and the
+      Stackmap Table (`same_frame(@4)`), still refused by name. Rows refuse52, refuseLdc, refuse50; control
+      `jvm-refuse-stub`.
+    - K5, *the locals*: :code-locals is the parser's ClassFormatError at the load (classFileParser.cpp:2273, "Arguments can't
+      fit into locals"), added to `parser-checks`. A parser check fails before the class's attributes and the bytes past the
+      end (`after-methods-checks`): `parser-first` checks the class again without them. The core gave the class at the
+      ldc, then the VerifyError, and "Extra bytes" for Ulx. Rows clLdc, clCall, newUlx.
+    - K6, *the handler*: handler_pc past the code is the parser's own check (classFileParser.cpp:1562, right after the
+      range's), with its own words, "Illegal exception table handler", at every major (`handler-words`). This refutes
+      a80665d's reading of it as the verifier's. Rows hpLdc, hpCall, hp49Call.
+    - K7, *the interfaces*: parse_interfaces (:800-856) checks and resolves each index in turn, and the duplicates after the
+      loop. So :interface-index is no longer :pre. A bad index is the error after the earlier interfaces' resolution
+      (`header-names`' :bad-index, its :interfaces the prefix), and before a duplicate. Rows newUk1 to newUk4; K5 to K7's
+      control is `jvm-format-order`.
+  - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode, which is loaded and
+    thrown as a loading error at the ldc (its stub cannot be made). Also the parser's checks of a method (`parser-checks`)
+    against those of :load that HotSpot makes later in parse_methods or among the fields: the checks make them at :link, and
+    `parser-first` orders them only before the class's attributes and the bytes past the end.
 - **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference

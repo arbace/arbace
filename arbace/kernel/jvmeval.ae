@@ -974,6 +974,29 @@
                r)
       :else (refuse :var-handle "the static VarHandle." nm))))
 
+(def ^:private reflect-linking
+  "java.lang.Class's methods whose members' lists link the class first (jvm.cpp: JVM_GetClassDeclaredMethods,
+  JVM_GetClassDeclaredFields, JVM_GetClassDeclaredConstructors, which the public lists and the single lookups reach)."
+  #{"getDeclaredMethods" "getDeclaredFields" "getDeclaredConstructors" "getMethods" "getFields" "getConstructors"
+    "getDeclaredMethod" "getDeclaredField" "getDeclaredConstructor" "getMethod" "getField" "getConstructor"})
+
+(defn- init-error
+  "The error of initializing operation nm (attrs a) whose class's entry is h: the class's loading's (the resolution loads the
+  class the instruction names), then the linking's of the class it initializes (JVMS 5.5): new's class; a static field's or
+  method's declaring class (linkResolver.cpp:1075-1082, sel_klass; :1114-1120, resolved_method's method_holder: a80665d's K1
+  on 53912664de, Cinh's inherited Sok.sm and Sok.sf), the class named when the member is not the program's. The control
+  jvm-init-holder: the class named, as before."
+  [nm a h]
+  (or (:load-error h)
+      (let [owner (some-> (:member a) str owner-of)
+            dc (when-not (ctl? "jvm-init-holder")
+                 (case nm
+                   (obj.get obj.set) (let [r (field-resolved owner (name-of (:member a)) (:desc a))]
+                                       (when (vector? r) (first r)))
+                   obj.call (first (method-decl owner (str (name-of (:member a)) (:desc a))))
+                   nil))]
+        (:link-error (if dc (get *hier* dc) h)))))
+
 (defn- lower-op!
   "One operation of a block, not its terminator."
   [o]
@@ -986,7 +1009,7 @@
     ;; initializes it (link-error); an array class's its element's
     (if-let [e (when-let [c (op-class nm a)]
                  (let [h (get *hier* (element-name c))]
-                   (if (or (init-op? nm a) (ctl? "jvm-load-only")) (:link-error h) (:load-error h))))]
+                   (if (or (init-op? nm a) (ctl? "jvm-load-only")) (init-error nm a h) (:load-error h))))]
       (inaccessible! nm a xs put! (op-class nm a) e)
     (if-let [e (some-> (op-class nm a) class-access-error)]
       (inaccessible! nm a xs put! (op-class nm a) e)
@@ -1026,8 +1049,16 @@
                      [ps ret] (parse-desc desc)
                      static (= dispatch :static)
                      [recv args] (if static [nil xs] [(first xs) (rest xs)])
-                     as (mapv (fn [x d] (to-box (v! x) d)) args ps)]
+                     as (mapv (fn [x d] (to-box (v! x) d)) args ps)
+                     ;; reflection that links the class first (jvm-class-link; the control jvm-reflect-link: none, as before)
+                     _ (when (and (not static) (= "java.lang.Class" (owner-of member)) (reflect-linking (name-of member))
+                                  (not (ctl? "jvm-reflect-link")))
+                         (rt-call "jvm-class-link" [(v! recv)]))]
                  (cond
+                   ;; Class.forName of a program class: its loading's and linking's errors (jvm-for-name)
+                   (and static (= member "java.lang.Class/forName") (not (ctl? "jvm-reflect-link"))
+                        (#{"(Ljava/lang/String;)Ljava/lang/Class;" "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"} desc))
+                   (put! (as-desc (rt-call "jvm-for-name" (into [(emit 'core.const [] :attrs {:class (:class *m*)})] as)) "Ljava/lang/Class;"))
                    (= "<init>" (name-of member))
                    (init! recv member (enum-desc (owner-of member) desc) as)
                    ;; the signature-polymorphic methods (JVMS 2.9.3): MethodHandle's invoke and invokeExact lowered (mh-invoke!),
@@ -1469,6 +1500,35 @@
       (f)
       (once caller (pr-str c) f))))
 
+
+(defonce ^:private class-errors
+  ;; the program classes' loading and linking errors, dotted name -> {:load-error :link-error} (load-classes!'s), asked by
+  ;; reflection at run time (jvm-for-name, jvm-class-link)
+  (atom {}))
+
+(defn- throw-class-error [[ec msg]]
+  (throw (if (= :refuse ec) (UnsupportedOperationException. ^String msg) (arbace.lang.Bytecode/error (int (error-kinds ec)) msg))))
+
+(defn jvm-for-name
+  "The lowered Class.forName of a program's call (caller, the calling class; the one-argument form initializes, by the caller's
+  loader): a program class whose loading failed throws its loading's error (a80665d's K3 on 53912664de: the core threw
+  ClassNotFoundException; HotSpot's Yf3: the IncompatibleClassChangeError, with or without initialize), one whose linking
+  failed, asked to initialize, its linking's error, again at each (K2: HotSpot links before it initializes; the core gave the
+  class); else the host's Class.forName."
+  ([^Class caller ^String n] (jvm-for-name caller n true (.getClassLoader caller)))
+  ([^Class caller ^String n init ^ClassLoader ld]
+   (let [e (get @class-errors (element-name n))]
+     (cond (:load-error e) (throw-class-error (:load-error e))
+           (and init (not (str/starts-with? n "[")) (:link-error e)) (throw-class-error (:link-error e))
+           :else (Class/forName n (boolean init) ld)))))
+
+(defn jvm-class-link
+  "The lowered reflection of a program's call that links class c first (jvm.cpp's JVM_GetClassDeclaredMethods, :1679, and
+  JVM_GetClassDeclaredFields, :1581, and the like: reflect-linking's): a class whose linking failed throws its error (a80665d's
+  K2 on 53912664de: getDeclaredMethods gave the stub's)."
+  [^Class c]
+  (when-let [e (:link-error (get @class-errors (.getName c)))] (throw-class-error e))
+  nil)
 
 (defn jvm-class-absent
   "The lowered instruction of a class absent at the lowering (absent!): its resolution at run time by the caller's loader (JVMS
@@ -2679,40 +2739,33 @@
    "NoClassDefFoundError" "java.lang.NoClassDefFoundError" "VerifyError" "java.lang.VerifyError"})
 
 (def ^:private pre-interface-checks
-  "The checks of repr/jvm/checks HotSpot's parser makes before it resolves the interfaces (classFileParser.cpp's parse_stream:
-  the stream's header and the constant pool, the class's flags, this_class, super_class's index, :5600-5634; an interface's
-  index, made in parse_interfaces's loop, taken before all of them: a bad one leaves the interfaces unread). The others come
-  after the interfaces' resolution (:5635), the fields', the methods' and the attributes' (:5644-5669), and before the
-  superclass's (:5756)."
+  "The checks of repr/jvm/checks HotSpot's parser makes before it reads the interfaces (classFileParser.cpp's parse_stream: the
+  stream's header and the constant pool, the class's flags, this_class, super_class's index, :5600-5634). The interfaces'
+  own (an index, a duplicate) are ordered by format-error (parse_interfaces, :800-856: each index checked and resolved in
+  turn, the duplicates after the loop); the others come after the interfaces' resolution, with the fields', the methods' and
+  the attributes' (:5644-5669), and before the superclass's (:5756)."
   #{:truncated :magic :version-old :version-new :version-minor :version-preview :version-preview-old :pool-size :bad-utf8
     :pool-entry :bad-tag :tag-version :pool-ref :method-handle-kind :method-handle-ref :module-flag :class-modifiers :this-class
-    :class-name :wrong-name :super-zero :super-class :super-array :interface-index})
+    :class-name :wrong-name :super-zero :super-class :super-array})
 
 (def ^:private parser-checks
   "The checks repr/jvm/checks states at :link as the JVMS's VerifyError (JVS13 (a)) that HotSpot's parser makes as a
   ClassFormatError at the load: the exception table's range (classFileParser.cpp:1560's guarantee_property, start_pc before
-  end_pc, end_pc at most code_length; HotSpot's UmHandlerPastEnd, queue 3613239bf8)."
-  #{:exception-range})
+  end_pc, end_pc at most code_length; HotSpot's UmHandlerPastEnd, queue 3613239bf8) and the arguments past max_locals
+  (:2273, \"Arguments can't fit into locals\"; a80665d's K5 on 53912664de)."
+  #{:exception-range :code-locals})
 
-(defn- format-error
-  "Class file b's (named n, internal form) first failing check of repr/jvm/checks at :link (JVMS 4.8 and 5.3.5's ClassFormatError,
-  the verifier's checks before its type checking: HotSpot's texts), [ERROR-CLASS MESSAGE PHASE], or nil. PHASE :pre, a check
-  HotSpot's parser makes before it resolves the interfaces (pre-interface-checks), else :post (load-error orders the
-  resolutions between them); a check of parser-checks HotSpot's ClassFormatError. The control jvm-format: none; the control
-  jvm-format-order: every check :pre, as before jvm-silent-3-1224's second look."
-  [^bytes b ^String n]
-  (when-not (ctl? "jvm-format")
-    (let [v (checks/check b :link n)]
-      (when-not (= "ok" (:verdict v))
-        [(if (and (parser-checks (:check v)) (not (ctl? "jvm-format-order")))
-           "java.lang.ClassFormatError"
-           (get check-errors (:verdict v) (str "java.lang." (:verdict v))))
-         (:message v)
-         (if (or (pre-interface-checks (:check v)) (ctl? "jvm-format-order")) :pre :post)]))))
+(def ^:private after-methods-checks
+  "The checks of repr/jvm/checks at :load that HotSpot's parser makes after the methods (the class's attributes, the bytes past
+  the end, :5669-5680): a method's parser-checks come before them in HotSpot, after them in the checks (their :link)."
+  #{:extra-bytes :attr-overrun :bootstrap-method :enclosing-method :inner-class-index :inner-classes-multiple
+    :inner-classes-length :enclosing-method-length :nest-host-length :source-file-length :source-file-index :nest-host-index
+    :nest-member-index :permitted-index :signature-index :signature-length})
 
 (defn- header-names
-  "Class file b's superclass and interfaces (dotted), {:super :interfaces}, read from its constant pool and header alone (a class
-  file whose format fails after them: its decode may not reach them), or nil."
+  "Class file b's superclass and interfaces (dotted), read from its constant pool and header alone (a class file whose format
+  fails after them: its decode may not reach them): {:super :interfaces :bad-index}, :interfaces those before the first whose
+  index is no Class (parse_interfaces's valid_klass_reference_at, :808), :bad-index that index; or nil."
   [^bytes b]
   (try
     (let [p (long-array [8])
@@ -2721,10 +2774,66 @@
           i (aget p 0)
           u2 (fn [^long k] (bit-or (bit-shift-left (bit-and (long (aget b (int k))) 0xff) 8) (bit-and (long (aget b (int (inc k)))) 0xff)))
           cls (fn [k] (let [[h ni] (get pool k)] (when (= 'Class h) (cname (aget ^objects names (int ni))))))
-          n (u2 (+ i 6))]
+          ks (mapv (fn [j] (u2 (+ i 8 (* 2 j)))) (range (u2 (+ i 6))))
+          ok (vec (take-while cls ks))]
       {:super (let [s (u2 (+ i 4))] (when-not (zero? s) (cls s)))
-       :interfaces (vec (keep (fn [j] (cls (u2 (+ i 8 (* 2 j))))) (range n)))})
+       :interfaces (mapv cls ok)
+       :bad-index (get ks (count ok))})
     (catch Throwable _ nil)))
+
+(defn- handler-words
+  "The words of HotSpot's parser for the first exception table entry of class file b that fails (classFileParser.cpp:1559-1564,
+  in the methods' and the entries' order): the range's (start_pc before end_pc, end_pc at most code_length) or the handler's
+  (handler_pc within the code: \"Illegal exception table handler\"), :range or :handler; nil when b does not decode (the
+  checks' words kept). repr/jvm/checks gives both the range's words (a80665d's K6, HotSpot's Yhp, queue 2b8b591f2e)."
+  [^bytes b]
+  (try
+    (let [f (full/decode b)]
+      (some (fn [[_ _ & items]]
+              (some (fn [it]
+                      (when (and (seq? it) (= 'Code (first it)))
+                        (let [[_ _ _ ins hs] it
+                              n (alength ^bytes (#'full/encode-code (vec (rest ins))))]
+                          (some (fn [[s e h]] (cond (not (and (< s e) (<= e n))) :range (>= h n) :handler)) (rest hs)))))
+                    items))
+            (rest (nth f 5))))
+    (catch Throwable _ nil)))
+
+(defn- parser-first
+  "HotSpot's parser's check of a method (parser-checks) that fails before verdict v of after-methods-checks: class file b
+  checked again with no class attributes and no bytes past the end (its methods as they are), its verdict when one of
+  parser-checks, else v (a80665d's K5 on 53912664de: a bad range or locals with bytes past the end gave \"Extra bytes\")."
+  [^bytes b ^String n v]
+  (or (when (after-methods-checks (:check v))
+        (when-let [f (try (full/decode b) (catch Throwable _ nil))]
+          (let [w (try (checks/check (full/encode (apply list (concat (take 6 f) ['(attrs)]))) :link n) (catch Throwable _ nil))]
+            (when (parser-checks (:check w)) w))))
+      v))
+
+(defn- format-error
+  "Class file b's (named n, internal form) first failing check of repr/jvm/checks at :link (JVMS 4.8 and 5.3.5's ClassFormatError,
+  the verifier's checks before its type checking: HotSpot's texts), [ERROR-CLASS MESSAGE PHASE], or nil. PHASE :pre, a check
+  HotSpot's parser makes before it reads the interfaces (pre-interface-checks), else :post (load-error orders the
+  resolutions between them: the interfaces before the post's, those before a bad index alone, header-names'). An interface's
+  bad index is HotSpot's error before a duplicate (the checks' order is the other: a80665d's K7 on 53912664de); a check of
+  parser-checks HotSpot's ClassFormatError (the range's or the handler's words: handler-words), before the class's attributes
+  (parser-first). The control jvm-format: none; the
+  control jvm-format-order: every check :pre, and the checks' errors and order, as at e4a24344ec."
+  [^bytes b ^String n]
+  (when-not (ctl? "jvm-format")
+    (let [v (checks/check b :link n)
+          old? (ctl? "jvm-format-order")
+          v (if old? v (parser-first b n v))
+          bad (when (and (not old?) (#{:interface-index :interface-dup} (:check v))) (:bad-index (header-names b)))]
+      (when-not (= "ok" (:verdict v))
+        [(if (or bad (and (parser-checks (:check v)) (not old?)))
+           "java.lang.ClassFormatError"
+           (get check-errors (:verdict v) (str "java.lang." (:verdict v))))
+         (cond bad (str "Interface name has bad constant pool index " bad " in class file " n)
+               (and (= :exception-range (:check v)) (not old?) (= :handler (handler-words b)))
+               (str/replace (:message v) "Illegal exception table range" "Illegal exception table handler")
+               :else (:message v))
+         (if (or old? (pre-interface-checks (:check v))) :pre :post)]))))
 
 (defn- hex-dump
   "HotSpot's outputStream::print_data of bytes bs (relative addresses, no ASCII; ostream.cpp:301), each line indented by ind."
@@ -2793,9 +2902,13 @@
   "Class file b (symbolic form x) whose linking fails with [ec msg] (link-error), as the class the lowering defines: its
   methods' code each throwing the error, never reached (no instruction initializes the class: lower-op!), the class itself
   loaded, so an instruction that only loads it finds it (ldc's mirror, anewarray's array, checkcast's and instanceof's test:
-  a80665d's J4 and J4b on jvm-silent-3-1224, HotSpot's Yc and Yv)."
+  a80665d's J4 and J4b on jvm-silent-3-1224, HotSpot's Yc and Yv). A refusal by name ([:refuse WHY], invoke-operand-error's
+  with a StackMapTable) throws UnsupportedOperationException with its words (a80665d's K4 on 53912664de: the stub's class
+  name taken from the keyword failed the whole program; the control jvm-refuse-stub: as then)."
   ^bytes [x [ec msg]]
-  (let [e (.replace ^String ec "." "/")
+  (let [e (if (and (= :refuse ec) (not (ctl? "jvm-refuse-stub")))
+            "java/lang/UnsupportedOperationException"
+            (.replace ^String ec "." "/"))
         stub (fn [[h at & r :as code]]
                (if (and (seq? code) (= 'Code h))
                  (list 'Code (assoc at :max-stack 3)
@@ -2860,6 +2973,7 @@
         ;; each class's loading's error (load-error), asked by each instruction naming the class, and its linking's (link-error),
         ;; asked by each instruction initializing it
         hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c) :link-error (link-error c))])) hier))
+        _ (swap! class-errors into (keep (fn [[c h]] (when (or (:load-error h) (:link-error h)) [c (select-keys h [:load-error :link-error])]))) hier)
         ;; a class whose loading fails is never defined: its unit not lowered (no instruction reaches it: inaccessible!); one whose
         ;; linking alone fails defined as its stub (link-stub)
         us (binding [*enums* enums *hier* hier]
@@ -3269,7 +3383,12 @@
    "jvm-old-verifier" ["silent-loads" "old49=java.lang.VerifyError: Inconsistent args count operand"]
    "jvm-super-absent" ["silent-loads" "Class not found: Nope"]
    "jvm-decode-first" ["silent-loads" "repr/jvm: an attribute past the end"]
-   "jvm-format-order" ["silent-loads" "newFieldNameClass=java.lang.ClassFormatError"]})
+   "jvm-format-order" ["silent-loads" "newFieldNameClass=java.lang.ClassFormatError"]
+   ;; a80665d's third review (K1 to K4 on 53912664de; K5 to K7 jvm-format-order's): a refusal's stub of the keyword's class, the
+   ;; class named initialized, reflection's Class.forName and member lists the host's alone
+   "jvm-refuse-stub" ["silent-loads" "arbace.lang.Keyword cannot be cast"]
+   "jvm-init-holder" ["silent-loads" "inhStatic=java.lang.NoClassDefFoundError: Nope"]
+   "jvm-reflect-link" ["silent-loads" "declMethods=2"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected
