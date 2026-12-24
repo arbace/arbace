@@ -3194,3 +3194,24 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Run at a3e099536f, the branch's head with round 1 merged: 48 ci-run rows at both levels (those that meet what the cures changed), all pass; 24 machine programs of riscv64, 0 failed. Before the cures, at aa9d6cf20b: 87 rows at both levels, all pass.
 - Did not run: the whole of ci-run, the machine rows on arm64 and amd64, a build of Arbace's own, TamaGo's configurations (sys_other: read only).
 - The last merge of main (4300c287ae) changed no Go source of crt, ci or cirun; the rows were not run again on it. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:20 UTC: The native emitter's kept units renewed; an alias's trace on a fixture of its own (kernel-records-1223)
+
+- **23 kept units of test/core/kernel written anew** from today's C front and link: the class of va_start (its store at the frame's start, a larger area), a static's order, temporaries' places. No meaning moved: each unit's rows run as before.
+- **arm64's wrong-word control** of va_start's area is pinned at the offset the renewed units have (32, before 16); the control itself is unchanged. amd64's heads are opcodes and none is va_start's; only an amd64 run proves it.
+- **CR12-P52's alias:** the link resolves native-entry's alias since c-static-order-1223, so its row and its control could no longer differ. That row expects the function's own name now; the alias's trace and its control stand on a fixture written by hand (native-alias.nodes, nine lines), since kept units still hold `fnalias`.
+- **Checked on arm64:** native-sample whole before the last commit, 572 judged, the alias pair alone failed, all 38 record rows passed; `native-sample --only entry` after it, 16 judged, 0 failed. **Not run on amd64**, nor native-exe-sample and passes-sample: the final proofs'. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:24 UTC: crt-spawn-1224: a ci program has the descriptors it was started with, and what it writes is written
+
+- Two silent faults of the runners (cirun, AotMain, flatrun, cinterp), found by crt-silent-1224's rows, not in crt's system calls.
+- The buffer was the runner's: 64 KiB after the program's own write(2), given to the host at its end alone. A parent reading a pipe from a living child got nothing, and two programs that ask and answer waited for good. There is none now; what musl's stdio holds back it holds back as under gcc.
+- A program had no descriptor above 2: a child's write to 9 was EBADF, its bytes lost. It has those its runner was given and that are not close-on-exec, by number, place and flags; on the host they are close-on-exec, so a child gets what the program leaves open and no more.
+- A third, met by the row: 0, 1 and 2 were character devices of size 0 without places, whatever they were, so fstat, lseek, pread and mmap of a redirected file were wrong. They are host files now; the runner's own 0 and 1 become /dev/null, so a program's close of its stdout is the end for the reader.
+- The standard output and error are copies of the runner's descriptors: Go ends a process at an EPIPE of 1 or 2 whatever its SIGPIPE.
+- Met on the way: a program under bin/ci then saw the harness's own locks (musl's forms lock, open for writing); `ci_close` closes them before a program starts.
+- Row: descriptors-kept.c, failing first; its mutant differs; gcc 15.2 passes it. A non-author compared 32 descriptors in ten starts with gcc: equal but for the limits.
+- Named limits: the signals ignored or blocked at the start (`trap '' PIPE`) are not the program's, nor its child's (built and taken out: a harness under `nohup` would change a row's answers); a program that closes 2 does not end that pipe; an inherited O_PATH descriptor stays a child's though the program closed it; the REPL's C program has the standard three alone; a runner started with 0, 1 or 2 closed shows /dev/null.
+- Run at 79d2f2dc17: 103 ci-run rows at both levels, all pass; 24 machine programs of riscv64, 0 failed; cinterp-check at 2837cec7fd. After it ci_close and SPEC alone, and main merged in.
+- Did not run: the whole of ci-run, a build of Arbace's own, the seed's embedded ci (it has the buffer until the next seed), TamaGo's configurations.
+- **To know:** a ci program sees what its runner was given, so a harness that keeps a lock open for writing hands it on: ci's own close theirs; bin/lib/core's, Rust's and C++'s were read, and nothing that breaks was found. Built as recommended, not ruled by the user.
