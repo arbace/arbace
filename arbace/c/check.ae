@@ -263,9 +263,16 @@
     :enum (size-of (enum-under t))
     :array (when (and (:n t) (not (:vla t)))
              (when-let [s (size-of (:of t))]
-               (let [n (*' s (:n t))] (when (< n Long/MAX_VALUE) (long n)))))
+               (let [n (*' s (:n t))] (when (<= n Long/MAX_VALUE) (long n)))))
     (:struct :union) (let [^HashMap r (:rec t)] (when (.get r :complete) (.get r :size)))
     nil))
+
+(defn- too-large?
+  "Whether an array type's size is past the largest object's, 2^63 - 1 bytes, where size-of has none."
+  [t]
+  (and (= :array (:k t)) (:n t) (not (:vla t))
+       (or (too-large? (:of t))
+           (when-let [s (size-of (:of t))] (> (*' s (:n t)) Long/MAX_VALUE)))))
 
 (declare align-of*)
 
@@ -1224,6 +1231,10 @@
               al (if-let [ra (.get r :min-align)] (max al (long ra)) al)]
           (.put r :size (align-up (quot (+' @off 7) 8) al))
           (.put r :align al))))
+    ;; sizes-1224: gcc's finish_struct; a size past 64 bits was cut to them, or an oversized member counted as none
+    (when (or (> (.get r :size) Long/MAX_VALUE) (some #(too-large? (:t %)) members))
+      (err! (str "type '" (tstr {:k kind :rec r}) "' is too large"))
+      (.put r :size (long (.get r :align))))
     (.put r :members (vec out))
     ;; GNU's structures of variable size (CS106): a member of variable size makes the record's size the run time's;
     ;; the builder lays it out again at run time with the members' alignments (member-align: packed, #pragma pack)
@@ -1768,6 +1779,10 @@
                           (and (integer? n) (neg? n))
                           (do (err! (if *decl-name* (str "size of array '" *decl-name* "' is negative") "size of unnamed array is negative"))
                               (arr el 1))
+                          ;; sizes-1224: gcc's word for a count that is itself past 2^63 - 1
+                          (and (integer? n) (> n Long/MAX_VALUE))
+                          (do (err! (if *decl-name* (str "size of array '" *decl-name* "' is too large") "size of unnamed array is too large"))
+                              (arr el 1))
                           ;; an array of a variably modified element is itself a VLA (6.7.7.3)
                           (and (integer? n) (not (:vla-expr r)) (not (vla? el)))
                           (do ;; queue 838's fix round (H1): a size folded from an address constant (:nice, no integer constant
@@ -2089,7 +2104,7 @@
           (doseq [m (.get r :members)]
             (cond
               (and (:bits m) (zero? (long (:bits m)))) nil ; no place of its own
-              (:bits m) (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " @" (+ (* 8 (long (:off m))) (long (:bitoff m))) " " (:bits m) " " (tstr (:t m))))
+              (:bits m) (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " @" (+' (*' 8 (long (:off m))) (long (:bitoff m))) " " (:bits m) " " (tstr (:t m))))
               :else (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " " (:off m) " - " (tstr (:t m))))))
           (if tal (assoc t :talign tal) t))))))
 
