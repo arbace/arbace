@@ -372,13 +372,19 @@
       (let [os (set (map first leaves))]
         (vec (concat leaves (for [z zs :let [o (+ off (long z))] :when (not-any? os (range o (+ o 8)))] [o 'i64 -1])))))))
 
+(declare zero-constant add-top! gsym)
+
 (defn- zero-object!
   "Zero-initializes the object of type `t` at `dst`."
   [dst t]
   (let [zs (null-slots t) n (long (abi/size-of t))]
     (cond (empty? zs) (memset! dst n)
           (= n (* 8 (count zs))) (memset! dst n -1)
-          (> (count zs) 64) (fail :init "a zero-initialized object of " (count zs) " pointers to data members among other members")
+          (> (count zs) 16) (let [nm (loop [i 0] (let [n (str "__null." i)] (if (contains? (:const-locals @*top*) n) (recur (inc i)) n))) ; (copied from a constant)
+                                  [ct cv] (zero-constant t n)]
+                              (swap! *top* update :const-locals (fnil conj #{}) nm)
+                              (add-top! (list 'llvm/global (gsym nm) ct cv :linkage :private :unnamed-addr :unnamed_addr :constant true :align (abi/align-of t)))
+                              (memcpy! dst (gsym nm) n))
           :else (do (memset! dst n)
                     (doseq [z zs] (emit! (list 'store ['i64 -1] ['ptr (offset! dst (long z))] :align 8)))))))
 
@@ -3831,6 +3837,9 @@
                                     :float (fp-const (:ty e) (:v e) (:lit e))
                                     ;; (cpp-diff-5-1224: a pointer to member's is -1, or two zeros, Itanium 2.3: `int K::*p = 0;` refused by the linker's reader)
                                     :null (if (abi/mptr? (abi/unq (:ty e))) (zero-of (:ty e)) 'null)
+                                    ;; (a member's address, its offset, [basic.start.static]/2: `int K::*p = &K::n;` had been null until the
+                                    ;; program's dynamic initialization)
+                                    :mptr-data (:off e)
                                     :decay (when (= :str (:op (:e e))) (gsym (str-global (:e e))))
                                     :addr (when (= :var (:op (:e e))) (let [v (sema/var* (:id (:e e)))]
                                                                     (when (#{:global :member-static} (:storage v))
@@ -3880,7 +3889,8 @@
                                           (when-not (or (:internal v) (:tls v))
                                             (if (zero? (long o)) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 o]))))))))))
                       v (if (and (= :bool (abi/bn tu)) (boolean? v)) (if v 1 0) v)]
-                  (when (some? v) [[off lt v]]))))
+                  ;; (a null pointer to member function is zeros, no leaf)
+                  (cond (nil? v) nil (= 'zeroinitializer v) [] :else [[off lt v]]))))
       :list (if (abi/arr? tu)
               (let [et (:of tu) sz (abi/size-of et)
                     ls (map-indexed (fn [i it] (const-leaves et it (+ off (* i sz)))) (:items init))

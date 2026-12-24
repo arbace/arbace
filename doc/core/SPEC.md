@@ -35577,11 +35577,12 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 - **A pack's name inside an expansion around it is one element** (`T` in `f(box<T>...)`), at any place of an argument list, and a
   fold-expression is evaluated in a template argument (`eif_t<(same<T, U> && ...), int>`; `pack-elements-and-folds.cpp`).
 - **A pointer to member keeps its class, its qualifiers and its null** (cpp-diff-5-1224): `R C::*`, `R (C::*)(X...) const` and `&` or `&&` are patterns of their
-  own; `&D::b` of an inherited b is a `B::*`, [expr.unary.op]/3 (`member-pointer-classes.cpp`). A null pointer to data member is -1, so what is zero-initialized
+  own, `decltype(&K::f)` too; `&D::b` of an inherited b is a `B::*`, [expr.unary.op]/3 (`member-pointer-classes.cpp`, `member-pointer-decltype.cpp`). `int K::*p = &K::n;`
+  is a static object's constant. A null pointer to data member is -1, so what is zero-initialized
   is not all zero bits: `S s;` of static storage, `S s = {1};`, `new S()` and `DP a[3] = {0}` had compared unequal to null (`member-pointer-zero.cpp`,
   `member-pointer-zero-classes.cpp`). Of a virtual base's member g++ 15.2 leaves 0 there; clang++ and we write -1.
 - **A constant expression reads constexpr arrays, objects and pointers** (cpp-diff-5-1224), a function's own too: `f<k[2]>()`, `int a[s.g()]`, `constexpr int n = sum(k, k + 3);`
-  (`constant-tables.cpp`). The rule is asked where the language demands a constant, not where code that runs would be folded. An argument or a bound that calls a
+  (`constant-tables.cpp`). The objects are read alone: an evaluation that writes one, or reads a mutable member of it, is no constant (`constant-objects-kept.cpp`). The rule is asked where the language demands a constant, not where code that runs would be folded. An argument or a bound that calls a
   function template is evaluated from its expression, `int a[sq(3)]`.
 - **A pack before other parameters** takes every explicit argument, the rest deduced: `cnt<Ts...>(x)` of `template <class... Ts, class T> int cnt(T &&)`, <variant>'s cast
   (`pack-patterns.cpp`; two patterns that share a pack, `pack-common-parameters.cpp`).

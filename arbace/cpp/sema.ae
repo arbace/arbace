@@ -942,7 +942,7 @@
   ([temp.res.general]/6), no substitution failure."
   false)
 
-(declare var*)
+(declare rv var*)
 (defn- cx-decltype-closure-type
   "cpp-sema-rest5 (the checker): C++11's [expr.prim.lambda]/18 (C++23 [expr.prim.id.unqual]/3): decltype((x)), x an
   id-expression naming a local entity of an enclosing scope that naming it outside an unevaluated operand would make an
@@ -994,7 +994,11 @@
           ;; dependent stand-in, and `decltype(sizeof(Beg<T>))` a valid parameter type of SN)
           inner (when-not (checking?) (atom false))
           x (try (let [x (binding [*decltype-failed* nil *dt-own* (when inner [inner *instantiating*]) *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?)) *asker* {:scope scope}] (analyze {:scope scope :statics (atom [])} n))
-                       _ (when (and inner @inner) (fail :decltype "a decltype in the operand of decltype(" t ") failed"))]
+                       _ (when (and inner @inner) (fail :decltype "a decltype in the operand of decltype(" t ") failed"))
+                       ;; (cpp-diff-5-1224, the code generator: &C::f of one member function is its pointer, [over.over]/1; the set's own
+                       ;; type had been no `R (C::*)(X...)`. Of several none is chosen, [dcl.type.decltype]/1)
+                       x (if (and (not (checking?)) (= :mptr-fnset (:op x))) (rv x) x)
+                       _ (when (and (not (checking?)) (= :mptr-fnset (:op x))) (fail :decltype "decltype(" t "), the address of several member functions"))]
                    ;; (cpp-sema-inst (5), the checker: [temp.inst]/8 with [expr.const]/21, an immediate subexpression of a
                    ;; braced-init-list is potentially constant evaluated, unevaluated operand or not: a constexpr function
                    ;; template's specialization it names is needed for constant evaluation, its definition instantiated (an
@@ -2556,11 +2560,17 @@
     t))
 
 (declare typedef-align)
+(defn- literals-out
+  "The expression's text `t` with a 0 for each string and character literal; a number's digit separators are none (1'000)."
+  [t]
+  (str/replace t #"(?s)(?:u8|[uUL])?R\"([^(\s]*)\(.*?\)\1\"|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)+'|\d(?:'?[\w.])*|[A-Za-z_]\w*"
+               (fn [[^String m]] (if (or (str/ends-with? m "\"") (str/ends-with? m "'")) "0" m))))
+
 (defn outer-pattern
   "cpp-diff-3-1223: the text `t` of a pack expansion's pattern with the expansions inside it left out, `args...` of `Bs(args...)` and
   sizeof...(Bs): the packs it still names are the ones the outer ... expands ([temp.variadic]/5)."
   ^String [^String t]
-  (loop [t (-> (if (re-find #"[\"']" t) (str/replace t #"\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)+'" "0") t) ; (no name or ellipsis in a literal)
+  (loop [t (-> (if (re-find #"[\"']" t) (literals-out t) t) ; (no name or ellipsis in a literal)
                (str/replace #"\bsizeof\s*\.\.\.\s*\([^()]*\)" "0"))]
     (let [e (.indexOf ^String t "...")
           ;; (cpp-diff-4-1224: a fold-expression, `(0 + ... + N)`, an operator on its ellipsis's right, left out whole)
@@ -7485,6 +7495,8 @@
 
 (defn- ce-union-active [x] (first (filter integer? (keys x))))
 
+(declare ce-mutable-member)
+
 (defn- ce-get
   "The value at location `l` (an uninitialized subobject, nil there, is not a constant: [expr.const]/5.9).
   h-cpp-consteval (the checker, sure): a union's member other than its active one ([class.union.general]/2, [expr.const]/5.10),
@@ -7504,10 +7516,13 @@
   (when (and (= ::unknown @(::cell l)) (checking?) (::utemp l))
     (ce-sure! "the value of '<temporary>' that '" (:name (var* (::utemp l))) "' binds is not usable in a constant expression"))
   (when (= ::unknown @(::cell l)) (not-constant "a read of an object of unknown value"))
-  (let [p (::path l) v @(::cell l)
+  (let [p (::path l) v @(::cell l) shared? (::shared (meta (::cell l)))
         x (loop [x v ks (seq p)]
             (if-let [[k & more] ks]
-              (do (when (and (vector? x) (integer? k) (not (< -1 (long k) (count x))))
+              (do ;; (cpp-diff-5-1224: [expr.const]/5.9, a mutable member of a constexpr object, whose lifetime began outside the evaluation)
+                  (when (and shared? (integer? k) (map? x) (::cls x) (:mutable (nth (:fields (abi/cls (::cls x))) k nil)))
+                    (not-constant "a read of a constexpr object's mutable member"))
+                  (when (and (vector? x) (integer? k) (not (< -1 (long k) (count x))))
                     (ce-sure! "array subscript value '" k "' is outside the bounds of array"))
                   (when (and (integer? k) (ce-union? x) (not (contains? x k)))
                     (if-let [a (ce-union-active x)]
@@ -7515,6 +7530,8 @@
                       (ce-sure! "accessing uninitialized member '" (ce-member-name (::cls x) k) "'")))
                   (recur (get x k) more))
               x))]
+    (when (and shared? (some #(and (map? %) (::cls %) (ce-mutable-member (::cls %) 0)) (tree-seq vector? seq x)))
+      (not-constant "a copy of a constexpr object with a mutable member"))
     (when (nil? x)
       (when (System/getenv "CPP_CE_TRACE") (binding [*out* *err*] (println "ce-get" (pr-str p) (pr-str v))))
       (cond (and (seq p) (::cls v)) (ce-sure! "accessing uninitialized member")
@@ -7576,6 +7593,7 @@
                           (and named (or create? (ce-implicit-lifetime? (:ty fl)))) nil
                           a (ub! e "accessing '" (ce-member-name (::cls v) k) "' member instead of initialized '" (ce-member-name (::cls v) a) "' member")
                           :else (ub! e "accessing uninitialized member '" (ce-member-name (::cls v) k) "'"))))
+                (when (::shared (meta (::cell l))) (not-constant "a write to a constexpr object"))
                 (let [u (assoc (if (:union c) (select-keys v [::cls]) v) k (ce-fresh-of (:ty fl)))]
                   (if (seq pre) (swap! (::cell l) assoc-in pre u) (reset! (::cell l) u))))))
           (recur (inc j))))))))
@@ -7592,6 +7610,7 @@
 (defn- ce-put! [l x]
   (let [l (ce-res l)]
   (when (= ::unknown @(::cell l)) (not-constant "a write to an object of unknown value"))
+  (when (::shared (meta (::cell l))) (not-constant "a write to a constexpr object"))
   (let [p (::path l)] (if (seq p) (swap! (::cell l) assoc-in p x) (reset! (::cell l) x)) x)))
 
 ;; cpp-rt-own3 (DECISION cpp-rt-own2-1 (a)): the objects an evaluation names but never reads, clang's ExprConstant: an automatic or
@@ -9099,7 +9118,7 @@
 
 (defn- ce-const-object
   "cpp-diff-5-1224 (the code generator, a manifestly constant-evaluated expression): the cell of the constexpr array or class object `id` ([expr.const]/4: usable in constant expressions), its initializer's value, or nil. One cell a variable, so
-  that two pointers into it are into one object."
+  that two pointers into it are into one object; it is ::shared: never written, nor a mutable member of it read (ce-put!, ce-get)."
   [id]
   (when (and *ce-manifest* (not *ce-gaddr*) (not (checking?)))
     (let [v (var* id)]
@@ -9109,7 +9128,7 @@
                  (let [u (abi/unq (:ty v))] (or (and (abi/arr? u) (:n u)) (abi/class? u))) (not (contains? *vci-active* id)))
         (let [c (or (:ce-cell v)
                     (let [i (binding [*vci-active* (conj *vci-active* id)] (or (:ce-linit v) (:sinit v) (:ginit v) (global-init id)))
-                          c (atom (binding [*ce-in-call* true *vci-active* (conj *vci-active* id)] (ce-init (:ty (var* id)) i {})))]
+                          c (atom (binding [*ce-in-call* true *vci-active* (conj *vci-active* id)] (ce-init (:ty (var* id)) i {})) :meta {::shared true})]
                       (upd-var! id assoc :ce-cell c)
                       c))]
           (when *ce-const* (swap! *ce-const* conj c))
