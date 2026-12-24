@@ -1,0 +1,88 @@
+#!/bin/bash
+# ftrapv-1224's C++ rows (the user's decision of 16:05 UTC, relayed by main; doc/c/SPEC.md §13.2; the cure round's, after a1385's
+# reading): test/cpp/ftrapv/rows.tsv's programs by our route alone, as bin/ci ftrapv runs C's. Each row's program generated with
+# its options by arbace.cpp.codegen's gen-batch (one process for all, at gnu++17: its IR, never clang's, whose -ftrapv code ends
+# otherwise), lowered, read and built with the lowered C++ runtime (bin/cppi runtime-ci) and musl by arbace.cpp.run's nodes-list,
+# run by tools/cirun (bin/lib/cppi/runprog.bash's limits, 30 s), its status and output held to the row's (g++ 15.2's at -O0). A
+# program the generator refuses is a failing row ("refused: CLASS"). Prints a line a row and a total; status 1 when any row
+# differs, 2 when it cannot run.
+#   bin/cppi ftrapv [--list]
+#   --list   the plan alone: a line a row (ID, the options, the program, the status and output wanted), nothing generated or run
+#   FTRAPV_ONLY=NAME,...: those programs' rows alone. FTRAPV_THREADS (default 2): nodes-list's threads.
+#   CPPI_RUNTIME (default .tmp/cppi/runtime): the built runtime (bin/cppi runtime-build); without its rt.c and units.tsv the run is
+#   refused before anything is made (status 2), never built here (runtime-ci would build it, for hours on a host without it).
+# Writes only under TMPDIR.
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+d=$root/test/cpp/ftrapv
+list=
+case ${1:-} in
+  --list) list=1 ;;
+  '') ;;
+  *) echo "cppi ftrapv: [--list]" >&2; exit 2 ;;
+esac
+only=",${FTRAPV_ONLY:-},"
+opts_of() { case $1 in t) echo "-ftrapv" ;; wt) echo "-fwrapv -ftrapv" ;; tw) echo "-ftrapv -fwrapv" ;; n) echo "" ;; *) return 1 ;; esac; }
+# rows NAME K STATUS OUTPUT SOURCE (# a comment), the ones FTRAPV_ONLY names; a row whose options or program are unknown fails the
+# reading: rows FILE > PLAN (ID PATH OPTIONS STATUS OUTPUT SOURCE)
+rows() {
+  local name k st out src o n=0
+  while IFS=$'\t' read -r name k st out src; do
+    case $name in ''|'#'*) continue ;; esac
+    [ "$only" = ",," ] || case $only in *",$name,"*) ;; *) continue ;; esac
+    o=$(opts_of "$k") || { echo "cppi ftrapv: row $name: options $k unknown" >&2; return 1; }
+    [ -f "$d/$name.cpp" ] || { echo "cppi ftrapv: row $name: no $d/$name.cpp" >&2; return 1; }
+    [ -n "$st" ] && [ -n "$src" ] || { echo "cppi ftrapv: row $name.$k: a field missing" >&2; return 1; }
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name.$k" "$d/$name.cpp" "$o" "$st" "$out" "$src"; n=$((n + 1))
+  done < "$1"
+  [ "$n" -gt 0 ] || { echo "cppi ftrapv: no row in $1${FTRAPV_ONLY:+ for $FTRAPV_ONLY}" >&2; return 1; }
+}
+work=$(mktemp -d "${TMPDIR:-/tmp}/cppi-ftrapv.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+rows "$d/rows.tsv" > "$work/plan" || exit 2
+if [ -n "$list" ]; then
+  awk -F'\t' '{ p = $2; sub(/.*\//, "", p); print $1 "\t" ($3 == "" ? "-" : $3) "\t" p "\t" $4 "\t" $5 "\t" $6 }' "$work/plan"
+  echo "cppi ftrapv: $(wc -l < "$work/plan") rows"
+  exit 0
+fi
+rt=${CPPI_RUNTIME:-$root/.tmp/cppi/runtime}
+if [ ! -f "$rt/rt.c" ] || [ ! -f "$rt/units.tsv" ]; then
+  echo "cppi ftrapv: refused: no built C++ runtime in $rt (bin/cppi runtime-build first, or CPPI_RUNTIME)" >&2
+  exit 2
+fi
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/cppi/runprog.bash"
+cirun=${CIRUN:-$root/.tmp/ci/cirun}
+{ [ -n "${CIRUN:-}" ] && [ -x "$cirun" ]; } || "$root/bin/ci" cirun-build --ensure > "$work/cirun-build.log" 2>&1 || { cat "$work/cirun-build.log" >&2; exit 2; }
+. "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 2
+rtlib=$("$root/bin/cppi" runtime-ci "$rt") || exit 2
+. "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_sysroot || exit 2
+# the IR, our route's: gen-batch's PATH STD OUT ARGS
+mkdir -p "$work/files" "$work/nodes"
+awk -F'\t' -v w="$work/files" '{ print $2 "\tgnu++17\t" w "/" $1 "\t" $3 }' "$work/plan" > "$work/gen.tsv"
+cut -f1 "$work/plan" | while IFS= read -r i; do mkdir -p "$work/files/$i"; done
+GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.cpp.codegen gen-batch "$work/gen.tsv" > "$work/gen.log" 2>&1 \
+  || { tail -5 "$work/gen.log" >&2; exit 2; }
+# built: nodes-list's ID IR EXTRA-LIB, a refused program's IR "-"
+awk -F'\t' -v w="$work/files" '{ f = w "/" $1 "/gen.ll"; r = w "/" $1 "/gen.refused"
+  print $1 "\t" (((getline l < f) > 0 && (getline l < r) <= 0) ? f : "-") "\t"; close(f); close(r) }' "$work/plan" > "$work/build.tsv"
+GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.cpp.run nodes-list "$work/nodes" "$work/build.tsv" "$rtlib" "${FTRAPV_THREADS:-2}" \
+  > "$work/nodes.log" 2>&1 || { tail -5 "$work/nodes.log" >&2; exit 2; }
+: > "$work/empty-stdin"
+n=0 bad=0
+while IFS=$'\t' read -r id p o st out src; do
+  n=$((n + 1))
+  if [ -f "$work/nodes/$id.nodes" ]; then
+    (cd "$work" && cppi_run_prog 30 30 "$work/$id.st" "$cirun" "$work/nodes/$id.nodes" < "$work/empty-stdin" > "$work/$id.out" 2> "$work/$id.err")
+    gst=$(cat "$work/$id.st"); got=$(tr '\n' '|' < "$work/$id.out"); got=${got%|}
+  elif [ -f "$work/files/$id/gen.refused" ]; then
+    gst=refused; got=$(head -1 "$work/files/$id/gen.refused")
+  else
+    gst=build; got=$(awk -F'\t' -v i="$id" '$1 == i { print $2 ": " $4 }' "$work/nodes/nodes.tsv")
+  fi
+  if [ "$gst" = "$st" ] && [ "$got" = "$out" ]; then echo "pass $id"
+  else bad=$((bad + 1)); echo "FAIL $id: got $gst $(printf '%s' "$got" | cut -c1-160), want $st $out ($src)"; fi
+done < "$work/plan"
+echo "cppi ftrapv: $((n - bad)) of $n rows hold"
+[ "$bad" = 0 ]
