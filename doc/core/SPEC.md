@@ -35138,16 +35138,19 @@ analyzed with the lambda's parameters in scope (the call operator's, or a generi
 `noexcept(noexcept(...))` is judged from the analyzed expression, its implicit calls counted (review N2a): an argument's
 copy constructor, a user operator+, a conversion function, each not noexcept, make it false, their noexcept kin true. Two
 calls the code generator had not counted are potentially-throwing now: the implicitly declared operator new of a
-new-expression (`noexcept(h(new int))`, functions' and lambdas' alike), and a call through a pointer to function whose
-type is not seen non-throwing (`void (*gp)()`). An operand that cannot be analyzed is refused by name ("noexcept operand
-with an implicit call not resolved"), never a guessed false. Rows lambda-noexcept-clauses (g++'s 1 0 0 1 0 0 0 0 | 1 0 0),
+new-expression (`noexcept(h(new int))`, functions' and lambdas' alike), and a call through a pointer or a reference to a
+function type that is not non-throwing (`void (*gp)()`); one that is, `void (*fp)() noexcept`, is non-throwing, read through
+aliases, typedefs, references, `*`, parameters and a lambda's `+` conversion from a mark in the function type's metadata
+(`::nx-hint`, review N2b) that no equality, conversion or mangling reads, the code generator's function types carrying no
+`:nx` but a member function pointer's (row noexcept-indirect-calls, 1 1 1 1 1 0 | 1 1 | 1 0). An operand that cannot be
+analyzed is refused by name ("noexcept operand with an implicit call not resolved"), never a guessed false. Rows
+lambda-noexcept-clauses (g++'s 1 0 0 1 0 0 0 0 | 1 0 0),
 noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1) and noexcept-spec-places (0 0 1 | 0 1 | 0). Limits: an operand
 with `->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument
 that calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a
-requires-clause, `[](auto x) -> int requires (...)`, refused "no operator()"; a call through a noexcept pointer to function
-counted potentially-throwing all the same, the code generator's pointer types carrying no noexcept (`noexcept(fp())` 0
-where the standard gives 1); and a requires-expression or a concept-id in a noexcept-specifier (`noexcept(requires { x +
-1; })`, `noexcept(Inc<decltype(x)>)`) false where the standard gives true. All of these at this branch's parent alike.
+requires-clause, `[](auto x) -> int requires (...)`, refused "no operator()"; and a requires-expression or a concept-id in a
+noexcept-specifier (`noexcept(requires { x + 1; })`, `noexcept(Inc<decltype(x)>)`) false where the standard gives true,
+at this branch's parent alike.
 
 **A requires-expression in a template argument is a limit** (cpp-concepts-table-1223; built as recommended, not ruled by
 the user). `typename enable_if<requires { requires NL<T>; }, int>::type = 0` leaves the template viable whatever `NL<T>`:

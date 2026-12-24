@@ -1724,7 +1724,14 @@
              ;; type outside a member function's declaration (typeid's operand, a pointer or a reference to it formed))
              (and (checking?) (:const (meta f))) (assoc :cq true)
              (:volatile (meta f)) (assoc :vq true)
-             (and (checking?) (:cpp/ref (meta f))) (assoc :refq (if (= :&& (:cpp/ref (meta f))) "&&" "&")))))
+             (and (checking?) (:cpp/ref (meta f))) (assoc :refq (if (= :&& (:cpp/ref (meta f))) "&&" "&"))
+             ;; (review N2b, the code generator: a non-throwing function type marked in its metadata, ::nx-hint, which no
+             ;; equality, conversion or mangling reads -- the code generator's function types carry no :nx but a member
+             ;; function pointer's -- for noexcept(e)'s call through a pointer or a reference to it: `noexcept(fp())` of `void
+             ;; (*fp)() noexcept`, through typedefs, aliases and parameters alike)
+             (and (not (checking?)) (>= (long *cxx-year*) 17)
+                  (let [m (meta f)] (or (true? (:noexcept m)) (and (nil? (:noexcept m)) (= "" (some-> (:cpp/throw m) str str/trim))))))
+             (vary-meta assoc ::nx-hint true))))
       ;; (cpp-rt-own: an elaborated-type-specifier's name is looked up ignoring the names that are no types, [basic.lookup.elab]/1:
       ;; libcpp's traditional.cc, `struct block *block;` then `block = (struct block *) (exp + macro->count);`, the variable had
       ;; hidden the class, "unknown type block")
@@ -17797,7 +17804,9 @@
       ;; the conversion to a pointer to function and the static __invoke it returns
       ;; (cpp-sema-ovl, the checker: the function type of a noexcept call operator's conversion noexcept too,
       ;; [expr.prim.lambda.closure]/9 with [except.spec]/1: cpp1z/noexcept-type6.C)
-      (let [ivid (next-id) cvid (next-id) ft (cond-> {:k :fn :ret ret :ps ps :va false} (and (checking?) (>= (long *cxx-year*) 17) (or (:nx (:ty (fnd fid))) (:noexcept (fnd fid)))) (assoc :nx true))
+      (let [ivid (next-id) cvid (next-id) ft (cond-> {:k :fn :ret ret :ps ps :va false} (and (checking?) (>= (long *cxx-year*) 17) (or (:nx (:ty (fnd fid))) (:noexcept (fnd fid)))) (assoc :nx true)
+                                                                    ;; (review N2b: a noexcept lambda's conversion's function type marked for noexcept(lp()) of `+[]() noexcept {}`)
+                                                                    (and (not (checking?)) (>= (long *cxx-year*) 17) (:lambda-nx (fnd fid))) (vary-meta assoc ::nx-hint true))
             ipids (vec (for [pt ps] (let [pid (next-id)] (swap! *vars* assoc pid {:id pid :name nil :ty pt :storage :param :fn ivid}) pid)))
             lv (next-id)
             _ (swap! *vars* assoc lv {:id lv :name nil :ty t :storage :local :fn ivid})
@@ -18960,8 +18969,9 @@
                                                                            (not (str/includes? (str (:sym (:alloc x))) "nothrow_t")))
                                                                   (reset! thr true))
                                                                 ;; (review N2a, the code generator: a call through a pointer to function whose type is not seen
-                                                                ;; non-throwing may throw, as a pointer to member function's below: `noexcept(gp())` of `void (*gp)()`)
-                                                                (when (and (= :icall (:op x)) (not (checking?)) (not (:nx (:fty x))))
+                                                                ;; non-throwing (:nx, review N2b's ::nx-hint) may throw, as a pointer to member function's below:
+                                                                ;; `noexcept(gp())` of `void (*gp)()`)
+                                                                (when (and (= :icall (:op x)) (not (checking?)) (not (:nx (:fty x))) (not (::nx-hint (meta (:fty x)))))
                                                                   (reset! thr true))
                                                                 (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
                                                                   (reset! thr true))
