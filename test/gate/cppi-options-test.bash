@@ -242,8 +242,11 @@ refusal "-fprofile-arcs -ftest-coverage " "$t/plain.C" '^-fprofile-arcs: '
 refusal "-ftest-coverage " "$t/plain.C" '^-ftest-coverage: '
 refusal "-fprofile-generate=dir " "$t/plain.C" '^-fprofile-generate=dir: '
 refusal "--coverage " "$t/plain.C" '^--coverage: '
-for o in -fpack-struct -fshort-enums -ffast-math -Ofast -fexcess-precision=standard "-include string" -fconcepts -fnon-call-exceptions -ftrapv \
+for o in -fpack-struct -fshort-enums -ffast-math -Ofast -fexcess-precision=standard "-include string" -fconcepts -fnon-call-exceptions \
   -funsigned-char -fcontracts -fopenmp -ftrivial-auto-var-init=zero -fexec-charset=ISO-8859-2; do refusal "-DX $o " "$t/plain.C" "^${o%% *}: "; done
+# ftrapv-1224: -ftrapv taken, not refused (our route's generator checks the program's signed arithmetic): cppi_opts keeps it, no refusal
+tv=$(echo '-DX -ftrapv' | cppi_opts "$t/plain.C" gnu++17); tr=$(cppi_run_refusal "-DX -ftrapv " "$t/plain.C" 2>&1)
+[ "$tv" = "-DX -ftrapv " ] && [ -z "$tr" ] && ok "-ftrapv taken: [$tv], no refusal" || no "-ftrapv taken: cppi_opts [$tv], want [-DX -ftrapv ]; refusal [$tr], want none"
 refusal "-DX=-ftrapv " "$t/plain.C" ''
 printf '// pthread and std::thread named in a comment alone\nconst char *s = "<thread>";\nint main () {}\n' > "$t/tsthr.C"
 refusal "-fno-threadsafe-statics " "$t/tsthr.C" ''

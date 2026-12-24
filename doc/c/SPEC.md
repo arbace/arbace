@@ -3503,7 +3503,8 @@ runs the rows (bin/lib/ci/ftrapv). Not checked yet, no answer measured: a GNU ve
 form or text changes. C++ (repr/cpp): our route's generator (arbace/cpp/codegen.ae's `arith!`) checks the operations of the
 source the same way (`llvm.sadd.with.overflow` and its kin, a branch to `abort`), never the generator's own arithmetic; the clang
 route's IR is clang's own and ends as clang's code ends; a GNU complex integer the generator refuses with or without the option.
-The C++ rows: test/cpp/ftrapv/rows.tsv (g++ 15.2's answers, the same as C's), run by `bin/cppi ftrapv` (bin/lib/cppi/ftrapv).
+The C++ rows: test/cpp/ftrapv/rows.tsv (g++ 15.2's answers, the same as C's), run by `bin/cppi ftrapv` (bin/lib/cppi/ftrapv;
+the programs the generator refuses named with their refusal's line in test/cpp/ftrapv/refused.tsv, `--controls` the judge's).
 Until the merge with c-pp-context-1224, arbace/repr/c/host.ae's row of `-ftrapv`
 still calls it a named limit: that row is stale.
 
