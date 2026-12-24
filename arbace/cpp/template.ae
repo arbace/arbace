@@ -757,14 +757,15 @@
     (abi/void? (abi/unq t)) false
     (abi/fn? t) false
     (and (abi/arr? t) (nil? (:n t))) false
-    (and (abi/arr? t) (seq args)) false
+    ;; (cpp-small-1224: C++20's parenthesized array, [dcl.init.general]/16.5; false in every dialect before)
+    (and (abi/arr? t) (seq args) (or (sema/checking?) (< (long sema/*cxx-year*) 20))) false
     (and (abi/ref? t) (empty? args)) false
     ;; (fault-classes-1223: no object of an abstract class, [class.abstract]/3)
     (and (not (sema/checking?)) (sema/cx-abstract-type t)) false
     (not (dtor-usable? t)) false
     :else (binding [*constructing* (conj *constructing* [t args])]
            (works? #(sema/init-for t (cond (empty? args) nil
-                                         (= 1 (count args)) (if (abi/class? (abi/unq t)) [(declval-node (first args))] (declval-node (first args)))
+                                         (= 1 (count args)) (if (or (abi/class? (abi/unq t)) (abi/arr? t)) [(declval-node (first args))] (declval-node (first args)))
                                          :else (mapv declval-node args))
                                   {:scope scope :statics (atom [])} (cond (empty? args) :value (= 1 (count args)) :direct :else :direct))))))
 
@@ -792,7 +793,7 @@
   (and (trait-constructible? scope t args)
        (dtor-quiet? t) ; ([meta.unary.prop]: is_nothrow_constructible's variable definition destroys it too)
        (try (calls-nothrow? (sema/init-for t (cond (empty? args) nil
-                                                   (= 1 (count args)) (if (abi/class? (abi/unq t)) [(declval-node (first args))] (declval-node (first args)))
+                                                   (= 1 (count args)) (if (or (abi/class? (abi/unq t)) (abi/arr? t)) [(declval-node (first args))] (declval-node (first args)))
                                                    :else (mapv declval-node args))
                                            {:scope scope :statics (atom [])} (if (empty? args) :value :direct)))
             (catch arbace.lang.ExceptionInfo _ false))))
@@ -822,6 +823,11 @@
 
 (defn- trivially-default? [id]
   (let [c (abi/cls id)]
+    ;; (cpp-small-1224, the code generator: the default constructor's own :trivial. Below, one already analyzed is none, so the
+    ;; answer changed with the time it was asked at: `__is_trivial` of `struct A { int x; }` was 0 in a function's body)
+    (if (not (sema/checking?))
+      (boolean (some #(let [f (sema/fnd %)] (and (empty? (:ps (:ty f))) (or (:implicit f) (and (:defaulted f) (not (:ool-defaulted f)) (not (:out-of-line-default f)))) (:trivial f)))
+                     (:ctors c)))
     (and (not (abi/dynamic? id))
          (every? #(let [f (sema/fnd %)] (or (seq (:ps (:ty f))) (and (or (:implicit f) (:defaulted f)) (not (:tinits f)) true))) (:ctors c))
          ;; (cpp-tzdb: and one at all, not deleted, [class.prop]/2's eligible default constructor: <chrono>'s leap_second,
@@ -830,7 +836,35 @@
          (or (sema/checking?)
              (some #(let [f (sema/fnd %)] (and (empty? (:ps (:ty f))) (not (:deleted f)))) (:ctors c)))
          (every? (fn [fl] (and (nil? (:init fl)) (trivial-class? (loop [t (:ty fl)] (if (abi/arr? t) (recur (:of t)) t)) trivially-default?))) (:fields c))
-         (every? #(trivially-default? (:cls %)) (:bases c)))))
+         (every? #(trivially-default? (:cls %)) (:bases c))))))
+
+(defn- default-usable?
+  "Whether the class `id` has a default constructor that is not deleted ([class.prop]/2: a trivial class's)."
+  [id]
+  (or (sema/checking?)
+      (boolean (some #(let [f (sema/fnd %)] (and (<= (count (:ps (:ty f))) (count (filter some? (:defaults f)))) (not (#'sema/gone? f)))) (:ctors (abi/cls id))))))
+
+(defn- standard-layout?
+  "[class.prop]/3 (cpp-small-1224: only a class without virtual functions and bases had been asked)."
+  [id]
+  (let [elem (fn [t] (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))
+        flds (fn [id] (remove :static (:fields (abi/cls id))))
+        above (fn above [id] (mapcat #(cons (:cls %) (above (:cls %))) (:bases (abi/cls id))))
+        types (fn types [id] ; the classes of the members at the object's start (an array's and a union's not, as g++ and clang++ answer)
+                (when-not (:union (abi/cls id))
+                  (let [t (some-> (first (some #(seq (flds %)) (cons id (above id)))) :ty abi/unq)]
+                    (when (abi/class? t) (cons (:id t) (types (:id t)))))))
+        bs (above id)]
+    (boolean
+      (or (and (sema/checking?) (not (abi/dynamic? id)))
+          (and (not (abi/dynamic? id))
+               (every? #(not (abi/ref? (:ty %))) (flds id))
+               (every? (fn [fl] (let [t (abi/unq (elem (:ty fl)))] (or (not (abi/class? t)) (standard-layout? (:id t))))) (flds id))
+               (<= (count (distinct (map #(or (:access %) :public) (flds id)))) 1)
+               (every? standard-layout? (map :cls (:bases (abi/cls id))))
+               (<= (count (filter #(seq (flds %)) (cons id bs))) 1)
+               (or (empty? bs) (apply distinct? bs))
+               (not-any? (set bs) (types id)))))))
 
 ;; queue 439: __is_aggregate's class by the dialect, as clang's CXXRecordDecl::isAggregate ([dcl.init.aggr]/1): C++20 no
 ;; user-declared or inherited constructor; C++17 no user-provided, explicit or inherited one; before C++17 no user-provided one
@@ -931,14 +965,14 @@
    "__is_trivially_copyable" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
                                            (or (abi/scalar? u) (and (abi/class? u) (sema/trivially-copyable? (:id u))))))
    "__is_trivial" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
-                                (or (abi/scalar? u) (and (abi/class? u) (sema/trivially-copyable? (:id u)) (trivially-default? (:id u))))))
+                                (or (abi/scalar? u) (and (abi/class? u) (sema/trivially-copyable? (:id u)) (trivially-default? (:id u)) (default-usable? (:id u))))))
    "__is_standard_layout" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
-                                        (or (abi/scalar? u) (and (abi/class? u) (not (abi/dynamic? (:id u)))))))
+                                        (or (abi/scalar? u) (and (abi/class? u) (standard-layout? (:id u))))))
    ;; (cpp-rt-own2: a POD class is trivial, [class.prop]/9, so its default constructor too, as __is_trivial's: memory_resource.cc's
    ;; __pool_resource::_BigBlock, whose base big_block has a default member initializer, is no POD, std::__rotate's
    ;; `if (__is_pod(_ValueType) && __k == 1)` folded false as clang folds it, its move_backward and advance never emitted)
    "__is_pod" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
-                            (or (abi/scalar? u) (and (abi/class? u) (not (abi/dynamic? (:id u))) (sema/trivially-copyable? (:id u))
+                            (or (abi/scalar? u) (and (abi/class? u) (standard-layout? (:id u)) (default-usable? (:id u)) (sema/trivially-copyable? (:id u))
                                                      (trivially-default? (:id u))))))
    "__is_literal_type" (fn [_ [a]] (let [u (abi/unq a)] (or (abi/scalar? u) (abi/ref? a) (abi/void? u) (and (abi/class? u) (sema/trivial-dtor? (:id u))))))
    "__has_unique_object_representations" (fn [_ [a]] (let [u (abi/unq a)] (or (contains? abi/int-ranks (abi/bn u)) (abi/ptr? u) (abi/enum? u))))
