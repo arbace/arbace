@@ -1953,8 +1953,11 @@ name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"
 undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's, and one only called links too since
 c-static-init-1223, the call ending the run by its name (gcc's: SIGSEGV) (before, `if (f)` took it for one, and only a
 corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
-defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
-`__stop_SEC` (the link names them). Refused by name since
+defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Built since c-words-1224: `__start_SEC` and
+`__stop_SEC` of a section the program has (test/c/run/sections.c). Those of a section it has not, and any object no unit defines
+(`extern int nowhere;`), are refused by the link by name (`link-unresolved`), where gcc's ld has its `undefined reference`; `bin/ci
+run` too since c-words-1224: before, it linked with no id, the link did not ask, and such an object lay at address 0 (a read of it a
+fault, the difference of two bounds 0 in silence, as this section wrongly called loud). Refused by name since
 main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
 `hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
 `.init_array`, `.fini_array` or `.preinit_array` (or a numbered one, `.init_array.NNNNN`) by `section` ("the attribute section
@@ -3747,13 +3750,15 @@ bit for bit. What stays apart:
   string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). So are an address through an integer of its
   size and a comma's last operand. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
   object stays unknown: ci follows -O0, where gcc -O2 may know it.
+  An argument with a side effect anywhere (`effects?`, a volatile read too: `(row++, buf)`, `&buf[row++]`) has the unknown, and nothing of it is
+  evaluated, as gcc's (ab9aa's a.c).
 - The checker refuses, in gcc's words, a mode on a pointer (other than its own), on a function or on an array; an asm operand's or goto
   label's name used twice; an input's matching constraint that is not an output's; an array in a block whose size is a comma's (no
   constant expression: a VLA, so an extern one has linkage); and aligned on a parameter.
 - The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c, object-size-back.c (each checking itself), ci-refused/words.c, and
   c.judge-test's words-link-run, words-refused-run, words-section-weak-run and words-fragment-unit (the fragment unit's key lists,
   arbace.kernel.llvm's). Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `sectorder`, `sectdecl`, `sectweak`, `mode`,
-  `retaddr`, `objsize`, `osflex`, `osrow`, `osback`, `alignlate`, `linksyms`, `linkid`, `refusals`, `llvmkeys`).
+  `retaddr`, `objsize`, `osflex`, `osrow`, `osback`, `oseffect`, `alignlate`, `linksyms`, `linkid`, `refusals`, `llvmkeys`).
 - The other roads, run (c-words-roads-1224; built as main ruled, not ruled by the user). The core's evaluator and native code
   (`bin/core-kernel flat` and `native`) raise ci's node program, linked under the program's id, so they carry every word of the
   link and the builder: fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c and link-syms.c give gcc -O0's
