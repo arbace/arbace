@@ -361,10 +361,13 @@
            paths (transient #{})]
       (if-not roots
         (persistent! paths)
-        (let [{ps :paths us :unread} (get @reach p)]
+        (let [{ps :paths us :unread ms :missing} (get @reach p)]
           (when (seq us)
             (swap! cache update ::unread (fnil into (sorted-map)) (for [u us] [u (str (:name step))])))
-          (recur more (reduce (fn [t q] (if (keyed-by-epoch q) t (conj! t q))) paths ps)))))))
+          (when (seq ms)
+            (swap! cache update ::missing (fnil into (sorted-map)) (for [m ms] [m (str (:name step))])))
+          ;; (a missing one is the step's input too: its line says so, and its appearing moves the key)
+          (recur more (reduce (fn [t q] (if (keyed-by-epoch q) t (conj! t q))) paths (concat ps (map peek ms)))))))))
 
 (defn- material
   "the lines a step's key is the hash of (but its :uses lines, use-lines'); a host whose identity is
@@ -395,7 +398,7 @@
        [(str "pin " (get files "bin/lib/jdk26u.bash" "missing") " bin/lib/jdk26u.bash")])
      (for [e (:env step)] (let [v (System/getenv (str e))] (str "env " e (if v (str "=" v) " unset"))))
      (when-let [l (:list step)] [(str "list " (list-sha l) " " (count l))])
-     (for [f sel] (str "file " (get files f) " " f)))))
+     (for [f sel] (str "file " (get files f "missing") " " f)))))
 
 ;; 2026-12-23 (the seed audit's finding 1): the rules material's files are chosen by, for the runner, which looks after a step for a file
 ;; the plan did not see (bin/lib/gate-run.bash's inputs_unchanged): GROUP <TAB> + or - <TAB> dir, name or re <TAB> TEXT, one a line, in
@@ -1362,6 +1365,9 @@
                     " test/gate/source-judged.edn does not list (SCRIPT ARGUMENT, a step that holds the script):"))
       (doseq [[[script a] step] us] (println (str "   REFUSED  " script "  " a "  " step)))
       (System/exit 1))
+    ;; (said, not refused: the step that holds the script is keyed with the file missing, and fails where it sources it unguarded)
+    (doseq [[[script _ q] step] (::missing @cache)]
+      (println (str "gate plan: MISSING: " q ", sourced by " script ", an input of " step ": no such file")))
     (let [budget (mem-budget)
           over (over-budget decided budget)]
       (when (seq over)

@@ -63,6 +63,13 @@ miss=; for f in dir var la lb; do held "$t/p3" $f.bash || miss="$miss $f"; done
 /bin/grep -q '^file [0-9a-f]* bin/beside.bash$' "$t/p3/plan/s1.inputs" || miss="$miss beside"
 [ -z "$miss" ] && ok "beside the script, \$(dirname), a variable and a loop over names are read" || no "not read:$miss"
 
+# a library written out that is no file: said, with the step, and a line of its key; no plan is refused for it
+printf '%s\n' '. "$root/bin/lib/gone.bash"' >> "$r/bin/lib/two.bash"
+plan "$t/p6" && /bin/grep -q 'MISSING: bin/lib/gone.bash, sourced by bin/lib/two.bash, an input of s1: no such file' "$t/p6.out" \
+  && /bin/grep -q '^file missing bin/lib/gone.bash$' "$t/p6/plan/s1.inputs" \
+  && ok "a missing library is said with the step and keyed, not refused" || no "missing: $(head -5 "$t/p6.out")"
+sed -i '/gone.bash/d' "$r/bin/lib/two.bash"
+
 # 3
 echo '. "$1"' >> "$r/bin/lib/two.bash"
 if plan "$t/p4"; then no "an unreadable source planned"; else
