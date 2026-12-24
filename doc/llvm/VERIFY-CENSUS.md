@@ -25,12 +25,10 @@ index, statepoints, the debug-info nodes, and the attributes and metadata the lo
 | syntax | 111 | the grammar: our reader refuses the text in its own words |
 | group: statepoint and gc | 32 | statepoints, gc.relocate and gc.result: both roads refuse them by name |
 | in memory | 31 | only a module built through the API can fail it (no text spells it) |
-| ours (by module) | 30 | the words are built by pieces in ours, or another check answers first in both; a tiny module showed ours refuses |
+| ours (by module) | 29 | the words are built by pieces in ours, or another check answers first in both; a tiny module showed ours refuses |
 | group: metadata not lowered | 29 | !tbaa, !alias.scope, !alloc_token, !llvm.loop's fields: no road reads them |
 | group: attributes not lowered | 21 | preallocated, initializes, nofpclass and string attributes: no road reads them |
-| cured | 11 | missing, reachable and run by a road: cured here, a probe in test/llvm/probes/verify/ |
-| reachable, listed | 4 | missing and reachable: left for llvm-verify-2 (below) |
-| reachable, opt to answer | 2 | a LexError that may not fail the parse; opt's answer decides (below) |
+| cured | 18 | missing, reachable and run by a road: cured here, a probe in test/llvm/probes/verify/ |
 | group: target-specific | 1 | RISC-V's vector calling convention |
 | not checked by default | 1 | behind an option opt's verify pass does not set |
 
@@ -54,15 +52,19 @@ The first kind, cured here, each with a probe that fails at the base and a mutan
 With them, from the same branch: `c"..."` of another length than its type (`LLParser.cpp:6944`), a plain `0x` double that a
 smaller type does not hold exactly (`6873`), and the decimal ranges of half, bfloat, x86_fp80 and fp128 (`4228`, `4230`).
 
+On llvm-verify-main-1224, after opt 23.1.5's answers: the lexer's overflows and the value numbers (`LLLexer.cpp:64`, `79`, `102`,
+`121`, `386`, `1225`). opt takes some of them with a value of its own (a number wrapped, a literal's high digits dropped);
+ours refuses each in the lexer's words, main's rule of 2026-12-24 (the same value as opt or a refusal by name, never a third
+value). With them: `Verifier.cpp:5729`, visitInstruction's own check of an intrinsic as an operand, which hasAddressTaken's skip
+of an assume-like call does not lift; parseUInt64's alignment past 64 bits (2^64-1, no power of two; ours crashed),
+parseArrayVectorType's count past 64 bits and parseUInt32's address space past 32 bits in their words; a cast against a named
+type not defined yet (the parser's opaque placeholder, `LLParser.cpp:6942`).
+
 ## Left for llvm-verify-2
 
-- `LLLexer.cpp:64`, `79`, `102`, `121`: the lexer's overflow of a 64-bit decimal, a plain `0x` past 16 digits, `0xL`/`0xM` past
-  32 and `0xK` past 20.
-- `LLLexer.cpp:386`, `1225`: a value or label number of 2^32 or more. Both roads lowered `%4294967296`; LexError alone does not
-  fail the parse, so opt's answer decides.
 - Ours takes, both roads refuse by name (loud, by the lowering), so only the words differ: `LLParser.cpp:1280`, `1287`, `1353`
   (aliases), `6830`, `6845`, `7115`, `8117`, `8431`, `8610`, `8823`.
-- Taken silently, metadata no road reads: `Verifier.cpp:1000` (`!llvm.loop`'s estimated trip count), `visitAliasScopeMetadata`
+- Taken silently, metadata no road reads (doc/core/LIMITS.md §13): `Verifier.cpp:1000` (`!llvm.loop`'s estimated trip count), `visitAliasScopeMetadata`
   (`!alias.scope`), `visitAllocTokenMetadata`.
 
 ## The table
@@ -72,23 +74,23 @@ The verdict for each site; "why" names the module or the parser check that settl
 
 | file:line | function | text | verdict | why |
 |---|---|---|---|---|
-| LLLexer.cpp:64 | atoull | constant bigger than 64 bits detected | reachable, listed | a decimal integer past 64 bits in an integer field (atoull) |
-| LLLexer.cpp:79 | HexIntToVal | constant bigger than 64 bits detected | reachable, listed | a plain 0x double past 16 hex digits (HexIntToVal's overflow test) |
-| LLLexer.cpp:102 | HexToIntPair | constant bigger than 128 bits detected | reachable, listed | 0xL/0xM past 32 hex digits |
-| LLLexer.cpp:121 | FP80HexToIntPair | constant bigger than 128 bits detected | reachable, listed | 0xK past 20 hex digits |
+| LLLexer.cpp:64 | atoull | constant bigger than 64 bits detected | cured | a value number past 64 bits (llvm-verify-main-1224; probe verify-value-number-64); a type width past 64 bits meets the later "bitwidth" LexError, which overwrites it, ours |
+| LLLexer.cpp:79 | HexIntToVal | constant bigger than 64 bits detected | cured | opt takes a plain 0x past 64 bits (its low bits, or 0); ours refuses it by these words, main's rule (probe verify-fp-hex-past-64) |
+| LLLexer.cpp:102 | HexToIntPair | constant bigger than 128 bits detected | cured | 0xL/0xM past 32 digits keep their first 32 where opt takes them; ours refuses, main's rule (probe verify-fp128-hex-past-32) |
+| LLLexer.cpp:121 | FP80HexToIntPair | constant bigger than 128 bits detected | cured | 0xK past 20 digits keeps its first 20; ours refuses, main's rule (probe verify-fp80-hex-past-20) |
 | LLLexer.cpp:279 | SkipCComment | unterminated comment | ours |  |
 | LLLexer.cpp:287 | SkipCComment | unterminated comment | ours |  |
 | LLLexer.cpp:317 | LexDollar | end of file in COMDAT variable name | syntax | the reader refuses an unterminated name |
 | LLLexer.cpp:324 | LexDollar | NUL character is not allowed in names | ours |  |
 | LLLexer.cpp:346 | ReadString | end of file in string constant | syntax | the reader refuses an unterminated string |
-| LLLexer.cpp:386 | LexUIntID | invalid value number (too large) | reachable, opt to answer | %4294967296 (p386-bignum): both roads lowered it, ours takes it; LexError does not fail the parse by itself, so opt's answer decides |
+| LLLexer.cpp:386 | LexUIntID | invalid value number (too large) | cured | opt refuses %4294967296 where the wrapped number fails the parse and takes %4294967298 as %2, @4294967296 as @0; ours refuses each, main's rule (probes verify-value-number-*, verify-attrgrp-number) |
 | LLLexer.cpp:400 | LexVar | end of file in global variable name | syntax | the reader refuses an unterminated name |
 | LLLexer.cpp:407 | LexVar | NUL character is not allowed in names | ours |  |
 | LLLexer.cpp:442 | LexQuote | NUL character is not allowed in names | ours |  |
 | LLLexer.cpp:532 | LexIdentifier | bitwidth for integer or byte type out of range | ours |  |
 | LLLexer.cpp:1169 | Lex0x | hexadecimal constant too large for half (16-bit) | ours |  |
 | LLLexer.cpp:1179 | Lex0x | hexadecimal constant too large for bfloat (16-bit) | ours |  |
-| LLLexer.cpp:1225 | LexDigitOrNegative | invalid value number (too large) | reachable, opt to answer | the same as 386 for a label number |
+| LLLexer.cpp:1225 | LexDigitOrNegative | invalid value number (too large) | cured | opt takes the label 4294967297: as 1; ours refuses it, main's rule (probe verify-value-number-label) |
 | LLLexer.cpp:1354 | LexFloatStr | unclosed nan literal | syntax | the reader's nan literal is its grammar's |
 | LLLexer.cpp:1371 | LexFloatStr | bad payload format for nan literal | syntax | the reader's nan literal is its grammar's |
 | LLParser.cpp:82 | Run | Can't read textual IR with a Context that discards named Values | in memory | an LLVMContext that discards names, the API's |
@@ -1527,7 +1529,7 @@ The verdict for each site; "why" names the module or the parser check that settl
 | Verifier.cpp:5698 | visitInstruction | Use of instruction is not an instruction! | in memory | parents, other modules and functions, null operands: only the API builds them |
 | Verifier.cpp:5708 | visitInstruction | Instruction has null operand! | in memory | parents, other modules and functions, null operands: only the API builds them |
 | Verifier.cpp:5713 | visitInstruction | Instruction operands must be first-class values! | shadowed | LLParser's operand types |
-| Verifier.cpp:5729 | visitInstruction | Cannot take the address of an intrinsic! | ours (by module) | v5729 |
+| Verifier.cpp:5729 | visitInstruction | Cannot take the address of an intrinsic! | cured | the census took hasAddressTaken's refusal of v5729 for this one; visitInstruction's own check, an assume-like call's bundle and a definition before the declaration (opt 23.1.5; probes verify-intrinsic-assume-bundle, verify-intrinsic-address-define-first) |
 | Verifier.cpp:5733 | visitInstruction | Cannot invoke an intrinsic other than donothing, patchpoint, statepoint, coro_resume, coro_destroy, clang.arc.attachedcall or wasm.(re)throw | ours |  |
 | Verifier.cpp:5756 | visitInstruction | Referencing function in another module! | in memory | parents, other modules and functions, null operands: only the API builds them |
 | Verifier.cpp:5759 | visitInstruction | Referring to a basic block in another function! | in memory | parents, other modules and functions, null operands: only the API builds them |

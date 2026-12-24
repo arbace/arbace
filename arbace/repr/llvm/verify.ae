@@ -184,7 +184,8 @@
 (defn- global? [x] (or (and (symbol? x) (= (namespace x) "g")) (and (seq? x) (= (first x) 'g) (= 2 (count x)))))
 (defn- local-key ^String [x] (if (symbol? x) (subs (name x) 1) (second x)))
 (defn- global-key ^String [x] (if (symbol? x) (name x) (str (second x))))
-(defn- numbered? [^String k] (boolean (re-matches #"[0-9]+" k)))
+;; a number past 18 digits is the reader's :parser/value-number note (LexUIntID's), so no long is read of it here (llvm-verify-main-1224)
+(defn- numbered? [^String k] (boolean (re-matches #"[0-9]{1,18}" k)))
 (defn- md-ref? [x] (and (symbol? x) (nil? (namespace x)) (boolean (re-matches #"![0-9]+" (name x)))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -427,7 +428,7 @@
         (when-let [k (and (string? v) (re-matches #"[0-9]{1,18}" v) (Long/parseLong v))]
           (when-not (and (pos? k) (zero? (bit-and k (dec k)))) (verr :parser/attr-value "stack alignment is not a power of two" {:at [:attr-val n]})))
         "align"
-        (do (when (and (integer? v) (pos? v) (not (zero? (bit-and (long v) (dec (long v)))))) (verr :parser/align "alignment is not a power of two" {:at [:attr-val-of n (str v)]}))
+        (do (when (and (integer? v) (pos? v) (not (let [b (biginteger v)] (and (< (.bitLength b) 65) (= 1 (.bitCount b)))))) (verr :parser/align "alignment is not a power of two" {:at [:attr-val-of n (str v)]}))
             (when (and (integer? v) (> v 4294967296)) (verr :parser/align "huge alignments are not supported yet" {:at [:attr-val-of n (str v)]})))
         "allocsize"
         (let [ns (re-seq #"[0-9]+" (str v))]
@@ -561,7 +562,9 @@
         (and (seq? t) (= 'target (first t))
              (let [nm (second t)] (or (and (str/starts-with? nm "dx.") (not= nm "dx.Padding")) (= nm "amdgpu.stridemark")))))))
 
-(defn- pow2? [k] (and (pos? k) (zero? (bit-and (long k) (dec (long k))))))
+(defn- pow2?
+  "A power of two, as isPowerOf2_64 asks of parseUInt64's value: one past 64 bits taken as 2^64-1 (getLimitedValue; llvm-verify-main-1224)."
+  [k] (and (integer? k) (pos? k) (let [b (biginteger k)] (and (< (.bitLength b) 65) (= 1 (.bitCount b))))))
 
 (defn- check-param-attrs
   "Verifier::verifyParameterAttrs: attributes `attrs` of a value of type `t` (a parameter, an argument or a return value)."
@@ -808,9 +811,9 @@
 
 (defn- check-align [a]
   (when (some? a)
-    (when-not (and (integer? a) (pos? a) (zero? (bit-and (long a) (dec (long a)))))
+    (when-not (pow2? a)
       (verr :parser/align "alignment is not a power of two" {:at [:attr-val-of "align" (str a)]}))
-    (when (> (long a) 4294967296) (verr :parser/align "huge alignments are not supported yet" {:at [:attr-val-of "align" (str a)]}))))
+    (when (> a 4294967296) (verr :parser/align "huge alignments are not supported yet" {:at [:attr-val-of "align" (str a)]}))))
 
 (declare use-value check-di-parse node-of di-kind callee-of phase-parser* check-uselistorder fp-class-compatible? resolve-type gep-indexed-type sized? token-like? check-fn-attr-pairs check-target-features alloc-bytes call-fty strip-casts scalable?)
 
@@ -917,6 +920,13 @@
                  (re-matches #"0x[HR][0-9A-Fa-f]+" s) 16
                  (re-matches #"f0x[0-9A-Fa-f]+" s) (* 4 (- (count s) 3)))]
     (cond
+      ;; llvm-verify-main-1224: the lexer's overflows (LLLexer.cpp:71-121). 0xK past 20 digits and 0xL or 0xM past
+      ;; 32 keep their first digits, a plain 0x past 64 bits its low bits or 0, where opt takes them: ours refuses by
+      ;; LexError's words (main's rule, 2026-12-24: the same value as opt or a refusal by name)
+      (or (re-matches #"0xK[0-9A-Fa-f]{21,}" s) (re-matches #"0x[LM][0-9A-Fa-f]{33,}" s))
+      (verr :parser/fp-hex-wide "constant bigger than 128 bits detected" at)
+      (and (re-matches #"0x[0-9A-Fa-f]{17,}" s) (>= (bigint (BigInteger. (subs s 2) 16)) 18446744073709551616))
+      (verr :parser/fp-hex-wide "constant bigger than 64 bits detected" at)
       hb (when (and w (not= (long hb) (long w)))
            (verr :parser/fp-hex-bits "float hex literal has incorrect number of bits" at))
       (re-matches #"0x[0-9A-Fa-f]{1,16}" s)
@@ -3992,6 +4002,25 @@
                  (.put m k (conj (vec (.get m k)) x)))))
            (into {} m))))
 
+(defn- intrinsic-operand?
+  "llvm-verify-main-1224: whether the instruction `b` has an intrinsic (a function llvm.*) as an operand of its own, other than
+  as its callee or in a clang.arc.attachedcall bundle (visitInstruction, Verifier.cpp:5717-5732): a use inside a constant
+  expression or a metadata argument is no operand of the instruction's."
+  [b]
+  (let [c (callee-of b) n (volatile! 0)
+        intr? #(and (global? %) (str/starts-with? (global-key %) "llvm.")
+                    (let [d (.get *gdefs* (global-key %))] (or (nil? d) (= :function (:kind d)))))]
+    (letfn [(walk [y]
+              (cond (intr? y) (vswap! n inc)
+                    (vector? y) (when-not (or (= "clang.arc.attachedcall" (first y)) (= 'metadata (first y)))
+                                  (doseq [z y] (walk z)))
+                    :else nil))]
+      (loop [s (seq b)]
+        (cond (empty? s) nil
+              (= :md (first s)) (recur (nnext s))
+              :else (do (walk (first s)) (recur (next s))))))
+    (> (long @n) (if (intr? c) 1 0))))
+
 (defn- check-inst-1224
   "visitCallBrInst's asm that unwinds, visitAtomicCmpXchgInst's operand type, visitAllocaInst's swifterror rules."
   [hd b x blocks]
@@ -4148,6 +4177,10 @@
                             (when-not (= @lp-type t)
                               (verr :verifier/resume-type "The resume instruction should have a consistent result type inside a function." :inst))
                             (vreset! lp-type t))))
+                      ;; llvm-verify-main-1224: visitInstruction's own check of an intrinsic as an operand, which stays for an
+                      ;; assume-like call's bundle that hasAddressTaken skips (opt 23.1.5 on verify-intrinsic-assume-bundle)
+                      (when (intrinsic-operand? b)
+                        (verr :verifier/intrinsic-address "Cannot take the address of an intrinsic!" :inst))
                       (when (= hd 'getelementptr) (check-gep b))
                       ;; llvm-compl2: the module flag require-logical-pointer (nonzero) takes plain getelementptr and alloca out
                       ;; (llvm.structured.gep and llvm.structured.alloca instead); AMDGPU's allocas are in the private address space 5

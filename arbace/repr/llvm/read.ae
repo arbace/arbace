@@ -36,7 +36,16 @@
         "|(\\.\\.\\.)"                                          ; 21
         "|([=,*()\\[\\]{}<>|!:])")))                            ; 22 punctuation
 
-(declare unescape)
+(declare unescape note!)
+
+(defn- big-number!
+  "llvm-verify-main-1224: LexUIntID's and the numeric label's check (LLLexer.cpp:384-386, 1221-1224): a value, label or attribute
+  group number of 2^32 or more is LexError's \"invalid value number (too large)\". opt wraps it where the parse goes on (%4294967298 taken
+  as %2): ours refuses it always, in LLVM's words, past 64 bits atoull's (LLLexer.cpp:57-66) (main's rule, 2026-12-24: a refusal by name,
+  never a third value; doc/core/LIMITS.md)."
+  [^String s ^long i0]
+  (when (and (re-matches #"[0-9]+" s) (>= (count s) 10) (>= (bigint s) 4294967296))
+    (note! i0 (if (>= (bigint s) 18446744073709551616) "constant bigger than 64 bits detected" "invalid value number (too large)") :parser/value-number)))
 
 ;; The tokens, lexed as the parse asks for them (after-tag 158, queue 853): the lexer held every token of the text before
 ;; the parse began, about 400 B a token, so a module tens of MB deep ran out of memory before the nesting bound saw it (a
@@ -105,11 +114,11 @@
                         (.group m 7) (add :cstr (.group m 7) i0 e)
                         (.group m 8) (add :qlabel (.group m 8) i0 e)
                         (.group m 9) (add :str (.group m 9) i0 e)
-                        (.group m 10) (add (if (= (.group m 10) "%") :lname :gname) (.group m 11) i0 e)
+                        (.group m 10) (do (big-number! (.group m 11) i0) (add (if (= (.group m 10) "%") :lname :gname) (.group m 11) i0 e))
                         (.group m 12) (add :comdat (.group m 12) i0 e)
                         (.group m 13) (add :meta (.group m 13) i0 e)
-                        (.group m 14) (add :attrgrp (.group m 14) i0 e)
-                        (.group m 15) (add :label (.group m 15) i0 e)
+                        (.group m 14) (do (big-number! (.group m 14) i0) (add :attrgrp (.group m 14) i0 e))
+                        (.group m 15) (do (big-number! (.group m 15) i0) (add :label (.group m 15) i0 e))
                         (.group m 16) (add :hexfp (.group m 16) i0 e)
                         (.group m 17) (add :hexint (.group m 17) i0 e)
                         (.group m 18) (add :float (.group m 18) i0 e)
@@ -289,6 +298,10 @@
 (defn- take-int! [] (if (= (kind) :int) (let [w (text)] (adv!) (bigint w)) (refuse "expected an integer")))
 (defn- as-num [x] (if (<= -9223372036854775808 x 9223372036854775807) (long x) x))
 (defn- take-num! [] (as-num (take-int!)))
+(defn- count-u64!
+  "llvm-verify-main-1224: parseArrayVectorType's element count, an integer of at most 64 bits (LLParser.cpp:3832-3834, its words)."
+  []
+  (when (and (= (kind) :int) (>= (bigint (text)) 18446744073709551616)) (note! (tok-start) "expected number in address space" :parser/count-64)))
 
 (defn- comma-list
   "`f`'s items separated by commas (at least one)."
@@ -378,7 +391,9 @@
   []
   (expect! "addrspace") (expect! "(")
   (when-not (#{:str :int} (kind)) (llerr "expected integer or string constant"))
-  (when (and (= (kind) :int) (>= (bigint (text)) 16777216)) (llerr "invalid address space, must be a 24-bit integer"))
+  ;; llvm-verify-main-1224: parseUInt32 first (LLParser.cpp:1971-1976; opt 23.1.5 on 2^32+1)
+  (when (and (= (kind) :int) (>= (bigint (text)) 4294967296)) (note! (tok-start) "expected 32-bit integer (too large)" :parser/addrspace-32))
+  (when (and (= (kind) :int) (<= 16777216 (bigint (text)) 4294967295)) (llerr "invalid address space, must be a 24-bit integer"))
   (let [off (tok-start)
         n (if (= (kind) :str) (take-str!) (take-num!))]
     (when (and (string? n) *dl* (not (#{"A" "G" "P"} n)) (not (dl-named-as? @*dl* n)))
@@ -418,7 +433,7 @@
               :else (symbol w)))
     :lname (let [s (text) o (tok-start) n (local-name s)] (adv!) (type-use! s o) n)
     :punct (case (text)
-             "[" (do (adv!) (let [n (take-num!)] (expect! "x")
+             "[" (do (adv!) (count-u64!) (let [n (take-num!)] (expect! "x")
                               (let [t0 (tok-start) t (parse-type)]
                                 ;; ArrayType::isValidElementType
                                 (when (or ('#{void label metadata token x86_amx} t) (and (seq? t) (= 'fn (first t))))
@@ -436,7 +451,7 @@
                              (do (expect! ">") (list 'packed))
                              (let [ts (comma-list elem-type)]
                                (expect! "}") (expect! ">") (apply list 'packed ts))))
-                       (let [sc (accept! "vscale") _ (when sc (expect! "x")) no (tok-start) n (take-num!) _ (when (zero? (long n)) (note! no "zero element vector is illegal" :parser/zero-vector))]
+                       (let [sc (accept! "vscale") _ (when sc (expect! "x")) no (tok-start) _ (count-u64!) n (take-num!) _ (when (zero? (long n)) (note! no "zero element vector is illegal" :parser/zero-vector))]
                          (expect! "x")
                          (let [t0 (tok-start) t (parse-type)]
                            ;; VectorType::isValidElementType: integers, bytes, floating point, pointers
@@ -790,10 +805,18 @@
             (parse-const-expr))
     (refuse "expected a value"))))
 
+
 (defn parse-typed
-  "T v as [T v]."
+  "T v as [T v]. llvm-verify-main-1224: a named type not defined yet is LLParser's opaque placeholder here, so a cast whose
+  type is another is \"constant expression type mismatch\" against it (LLParser.cpp:6942-6946; opt 23.1.5 on
+  verify-constexpr-type-alias-forward), noted."
   []
-  (let [t (parse-type)] [t (parse-value t)]))
+  (let [t (parse-type) vo (tok-start) v (parse-value t)]
+    (when (and *tydefs* (symbol? t) (str/starts-with? (name t) "%") (seq? v) (symbol? (first v)) (cast-ops (name (first v))))
+      (let [st (.get *tydefs* (subs (name t) 1)) ct (last v)]
+        (when (and (vector? st) (symbol? ct) (not= ct t))
+          (note! vo (str "constant expression type mismatch: got type '" ct "' but expected '" t " = type opaque'") :parser/constexpr-forward))))
+    [t v]))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Metadata
