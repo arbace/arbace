@@ -3523,7 +3523,10 @@
   between the items as the directives are. One the forms do not spell is a text form."
   [^String s]
   ;; a line whose ; a macro writes (`module :private SEMI`, pmp-6.C) is matched to its end and kept as a text form
-  (let [m (re-matcher #"(?m)^[ \t]*((export(?:[ \t]|/\*[^\n]*?\*/)+)?(module|import)\b[^;\n{}]*;|(export[ \t]+)?(?:module|import)[ \t]+[:A-Za-z_<\"][^;\n{}()=,/]*?(?=[ \t]*(?://[^\n]*)?$))" s)
+  (let [;; (read-print-diff-1224: the lines found in the text with its comments as white space (decomment, header-names kept from it:
+        ;; `import <a/*b>;`), so a comment holding `;` -- `module /* ; */ foo;` -- does not end the line; each line's text is the file's)
+        dm (decomment (str/replace s #"(\bimport\s*<)([^>\n]*)(>)" (fn [[_ a h z]] (str a (apply str (repeat (count h) \x)) z))))
+        m (re-matcher #"(?m)^[ \t]*((export(?:[ \t]|/\*[^\n]*?\*/)+)?(module|import)\b[^;\n{}]*;|(export[ \t]+)?(?:module|import)[ \t]+[:A-Za-z_<\"][^;\n{}()=,/]*?(?=[ \t]*(?://[^\n]*)?$))" dm)
         cmts (let [v (java.util.ArrayList.)]
                (loop [i 0]
                  (when (< i (.length s))
@@ -3547,7 +3550,7 @@
         continued? (fn [o] (let [i (.lastIndexOf s "\n" (int (dec (long o))))] (and (pos? i) (= \\ (.charAt s (dec i))))))]
     (loop [out []]
       (if (.find m)
-        (let [b (.start m 1) e (.end m 1) t (.group m 1)
+        (let [b (.start m 1) e (.end m 1) t (subs s b e)
               ex (boolean (.group m 2))
               ;; a block comment on the line is white space (read-print-diff-1224, L5: `export /* c */ module /* c */ a;`)
               body (str/trim (str/replace (subs t (+ (if ex (.length (.group m 2)) 0) (count (.group m 3))) (dec (count t)))
@@ -3568,7 +3571,8 @@
               f (cond (nil? f) (list 'cpp/text (utf8 t))
                       ex (vary-meta f assoc :export true)
                       :else f)]
-          (recur (if (or (in-cmt? b) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
+          ;; (a line that begins inside a block comment, `export /* c` + `d */ import baz;`, is none, as before the comments were blanked)
+          (recur (if (or (in-cmt? b) (let [ls (inc (.lastIndexOf s "\n" (int (dec b))))] (some (fn [[cb ce]] (and (< (long cb) ls) (< ls (long ce)))) cmts)) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
         out))))
 
 (def ^:dynamic *pragma-ops*
