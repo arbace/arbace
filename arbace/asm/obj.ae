@@ -340,6 +340,23 @@
     (map? e) (into {} (map (fn [[k v]] [k (resolve-expr ctx v)]) e))
     :else e))
 
+(defn- uses-sym?
+  "Whether the expression `e` names the symbol `n`, directly or through a variable's value (MCExpr's isSymbolUsedInExpression, for
+  parseAssignmentExpression's \"Recursive use\")."
+  [ctx e ^String n]
+  (let [n (canon-name ctx n)
+        walk (fn walk [e seen]
+               (let [s (cond (symbol? e) (name e) (and (seq? e) (= 'sym (first e))) (str (second e)))]
+                 (cond s (let [c (canon-name ctx s)]
+                           (or (= c n)
+                               (and (not (seen c))
+                                    (when-let [a (.get ^java.util.LinkedHashMap (:symbols ctx) c)]
+                                      (some-> (:var @a) (walk (conj seen c)))))))
+                       (and (seq? e) (= 'at (first e))) (walk (second e) seen)
+                       (seq? e) (some #(walk % seen) (rest e))
+                       :else false)))]
+    (boolean (walk e #{}))))
+
 (defn visit-syms!
   "Registers the symbols an expression names, left to right (MCStreamer::visitUsedExpr)."
   [ctx e]
@@ -1061,12 +1078,22 @@
             ;; (RV9: popSection's changeSection back, a new fragment)
             (when (and cur (:subsections *arch*)) (new-fragment! cur 1)))
           (swap! sym assoc :common [size al])))
-      ("set" "equ" "=")
-      (let [[s e] args n (sym-name s) e (resolve-expr ctx e) sym (symbol! ctx n)]
+      ;; (dropped-words-2-1224: `.equiv` is `.equ` of a symbol not defined before, an error when it is, a label or a
+      ;; variable (AsmParser's parseDirectiveSet with allow_redef false, MCParserUtils::parseAssignmentExpression's "redefinition
+      ;; of 'NAME'"; gas's `.equiv` likewise): it had been refused by name, `directive: .equiv`. Main's word of 2026-12-24, against
+      ;; gas 2.45.1 and llvm-mc 23: a symbol `.equiv` defined is not defined again by `.set`, `.equ` or `=` (both refuse; ours
+      ;; had taken the new value), a missing value is parseComma's "expected comma", and a value that uses the symbol, directly or
+      ;; through a variable, by a symbol with no value yet, is parseAssignmentExpression's "Recursive use of 'NAME'" (it had
+      ;; overflowed the stack; a variable defined again from its own value, `.set i, i+1`, left as it was)
+      ("set" "equ" "=" "equiv")
+      (let [_ (when (< (count args) 2) (fail "expected comma"))
+            [s e] args n (sym-name s) e (resolve-expr ctx e) sym (symbol! ctx n)]
+        (when (and (nil? (:var @sym)) (uses-sym? ctx e n)) (fail (str "Recursive use of '" n "'")))
+        (when (or (:equiv @sym) (and (= "equiv" h) (or (:chunk @sym) (some? (:var @sym))))) (fail (str "redefinition of '" n "'")))
         (when (:chunk @sym) (fail "redefinition of a label"))
         (visit-syms! ctx e)
         (register! ctx n)
-        (swap! sym assoc :var e :var-pos @(:pos ctx))
+        (swap! sym assoc :var e :var-pos @(:pos ctx) :equiv (= "equiv" h))
         (vswap! (:syms ctx) assoc n e))
       "file" (cond (and (= 1 (count args)) (string? (first args)))
                    (.add ^java.util.ArrayList (:files ctx) [(first args) (.size ^java.util.ArrayList (:order ctx))])

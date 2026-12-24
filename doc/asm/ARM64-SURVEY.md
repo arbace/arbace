@@ -2917,6 +2917,27 @@ integrity changed (emu, so x86i's kernel too).
   O_APPEND): eval, AOT, the CPU, lockstep sys and step (49 system calls, 3,722 instructions) and the loader agree; before, eval, AOT
   and the CPU differ in 6 of 22 lines. x86i's twin `test/asm/x86i/linux-msync-wb.s` (control cpu-msyncwb-vs-misc), its rows the
   main host's `bin/repr-asm x86i-check --record`.
+## As built: emu-shared-map-1224 (2026-12-24; branch `emu-shared-map-1224`, from `f9fe4d712d`): the mapping's file, and no failure dropped
+
+Since crt-diff-1224 (58c4bd1066) crt holds a program to RLIMIT_NOFILE from its start, so the descriptor from 0x40000000 up that emu kept a
+shared mapping's file by was refused (EINVAL). `share` dropped the refusal and `writeBack` took a negative descriptor for one not open for
+writing: x86i, a64i and rv64i wrote nothing back, and said nothing. ARS93 (a) stays: the mapping is a copy.
+
+- **The file** is crt's `Held` (`Sys.Hold`): one more reference to the open file description, as Linux's mapping keeps its struct file.
+  It is no descriptor: no limit counts it, dup's numbers do not show it, no execve or vfork child has it, and the program's close does
+  not end it. The two parts of a mapping cut in the middle have one each (`Again`).
+- **Failures**: a mapping whose file or first bytes cannot be kept is refused with the errno; a page that cannot be read is EIO; O_APPEND that
+  cannot be cleared (an append-only file) is its errno, where the bytes went to the file's end; fallocate gives ftruncate's end of the
+  process. Bytes that never reached their file, a mapping's unmapped before too, end the process by SIGBUS (`Kernel.End`; the drivers print
+  why), where queue 310 let the end say nothing: Linux raises SIGBUS at the store itself when a file has no room for it.
+- **execve** writes the shared mappings back before the new image starts (`Flush`): it read the old bytes, and the old image's end then wrote
+  over its own.
+- `test/asm/x86i/linux-shared-map.s` (control cpu-sharedmap-vs-msyncwb), `test/asm/rv64i/linux-shared-end.s` (its control EMU_INJECT=eio)
+  and, for crt's own mapping, which is the host's and was right, `test/c/run/shared-map-file.c`.
+- **Left**, ARS93 (a)'s: two live mappings of a file do not show each other's stores, nor a read(2) one not yet written back, and a run
+  killed from outside loses those since the last write-back. Since queue 550 crt has a road that would end all three: the host's own mapping
+  of the file (`Mem.MapFile`, C's roads), which was no option when ARS93 was ruled. Not taken here: it is the user's to reopen.
+
 ## As built: queue 311 (2026-11-15; branch `311-asm-emu-uname-mmap-signals`, from eb933b551; review 306's findings 5-7, the Mac VM)
 
 - **uname** (F5): crt's Sys has a `Machine` (uname's machine field; empty: `x86_64`), which `emu.NewKernelA64` sets to `aarch64`.
