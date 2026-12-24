@@ -873,6 +873,7 @@ carry the notice where they port code):
   - `arbace/rust/front/mutability.ae` (items 312 and 424): `rustc_borrowck/src/{lib,borrowck_errors}.rs`,
     `rustc_borrowck/src/diagnostics/{mutability_errors,mod,conflict_errors}.rs`,
     `rustc_mir_build/src/builder/{expr/as_operand,matches/mod}.rs`.
+  - `arbace/rust/front/borrowck.ae` (rust-refuse-2-1223): `rustc_borrowck/src/lib.rs`, `rustc_mir_dataflow/src/move_paths/builder.rs`.
   - `arbace/rust/front/build.ae`, `arbace/rust/front/build_run.ae`, `arbace/rust/front/passes.ae`,
     `arbace/rust/front/capture_check.ae` and the helper's `--captures`: `rustc_hir_analysis/src/check/region.rs`,
     `rustc_middle/src/middle/region.rs`, `rustc_mir_build/src/{thir/cx,thir/pattern,builder}/`,
