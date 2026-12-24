@@ -13,7 +13,8 @@
 # Usage: bin/core-kernel c-diff [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] [--threads N]
 #                               [--files LIST] [--trace] [--keep]
 #        bin/core-kernel c-diff --controls    the judge's own two mutants on two programs on ci and the evaluator: a row made a
-#          crash, a road's rows all made refusals; each must fail the run, and the run as it is must not
+#          crash, a road's rows all made refusals; each must fail the run, and the run as it is must not; a function cgo's raiser throws
+#          on; a native run's report removed or emptied (CDIFF_REPORT_FAULT)
 #          the programs LO..HI of each family F (default "all", every family in turn; "each": every family by itself), N a file
 #          (default 20), over the roads (default all)
 #          --family order: test/core/diff/order.py's assignments, whose place and value see each other's effects (order-random-1224), a
@@ -26,6 +27,15 @@
 #        (counted, no fault); a c2r refusal of a file drops the programs it names and raises the rest again. A refusal is only
 #        what the product refuses by a class of its own (refused, not-yet, unresolved): a throw, a tool's failure, a run's exit
 #        status, a program one road has no row of are faults, and a road that judged no program fails the run.
+#        CDIFF_FROM=DIR: the programs another host wrote and judged (doc/core/SPEC.md §50), for a host that runs no Python and
+#          compiles no C (arm64's VM): DIR/c/ID.c, DIR/want/ID.out (gcc's three agreeing answers there), DIR/ir/clang0/ID.ll and
+#          DIR/ir/clang2/ID.ll (clang's x86_64 IR, for the llvm roads), held by DIR/lawful.sha256 alone (sha256sum's form: gen.py's
+#          line, then every file's by its path in DIR): gen.py's line the checkout's, every file listed and as listed, else nothing
+#          runs. No python3, gcc, clang or rustc is called (c2r's roads are refused); a file a road refuses is refused whole.
+#        The native roads (native, native-loop, llvm0-native, llvm2-native) are this host's instruction set's, and each holds its
+#        native floor (bin/lib/core/native-floor, SPEC §58): the runs' reports summed, held to `["random c-diff ROAD" :ISA ...]`
+#        of test/core/native-floor.edn, a kind not recorded or a function not native a fault (an equal output alone says nothing:
+#        an image of an emptied table prints the evaluator's answer); the run's own line in $CORE_KERNEL_WORK/native-floor.observed.
 # Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/c-diff): c/ID.c, want/ID.out, out/ROAD/ID.out, rows.tsv (ROAD ID VERDICT
 # DETAIL PROGRAMS), differs.tsv, refused.tsv, toread.tsv. Exit 1 when a run differs, 3 when none does and a row is to be read (gospill).
 set -uo pipefail
@@ -55,44 +65,95 @@ while [ $# -gt 0 ]; do
     *) echo "core-kernel c-diff: [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] [--threads N] [--files LIST] [--trace] [--keep]" >&2; exit 2 ;;
   esac
 done
+# the native roads' instruction set: this host's (an image of another's is no run of this processor)
+case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
+. "$root/bin/lib/core/native-floor"   # nf_count, nf_allow, nf_kinds, nf_all_kinds (SPEC.md §58)
+from=${CDIFF_FROM:-}
+[ -z "$from" ] || [ -d "$from" ] || { echo "core-kernel c-diff: CDIFF_FROM names no directory: $from" >&2; exit 2; }
+if [ -n "$from" ]; then
+  from=$(cd "$from" && pwd)
+  # another host's programs: no road that needs a compiler of this host's (c2r's rustc)
+  case ,$roads, in *,c2r,*|*,c2r-opt,*) [ "$roads" = ci,eval,native,native-loop,exe,aot,cgo,c2r,c2r-opt,llvm0,llvm0-native,llvm2,llvm2-native ] ||
+    { echo "core-kernel c-diff: CDIFF_FROM's run has no road c2r or c2r-opt (rustc is not called)" >&2; exit 2; }
+    roads=ci,eval,native,native-loop,exe,aot,cgo,llvm0,llvm0-native,llvm2,llvm2-native ;; esac
+fi
+. "$root/bin/lib/core/pack-held.bash" || exit 1   # pack_held, pack_controls: CDIFF_FROM's list
 if [ "$fams" = controls ]; then
   # the controls' work directory and their log beside it are one run's at a time; each child passes the hold (workdir-lock-1224)
   cc=$root/.tmp/core-kernel/c-diff-controls
   . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$cc" c-diff || exit 1
-  bad=0; mkdir -p "$root/.tmp/core-kernel"
-  for c in none crash refuse drop; do
-    CDIFF_JUDGE_FAULT=$c CORE_KERNEL_WORK=$root/.tmp/core-kernel/c-diff-controls "$0" --roads ci,eval --seeds 1-2 --bundle 1 > "$root/.tmp/core-kernel/c-diff-controls.log" 2>&1; st=$?
-    if [ $st = "$([ $c = none ] && echo 0 || echo 1)" ] && grep -q "$(case $c in none) echo 'no run differs' ;; crash) echo 'DIFFERS ci.*fault: threw: planted' ;; refuse) echo 'FAIL ci: no program judged' ;; drop) echo 'FAIL c-diff: .* programs dropped' ;; esac)" "$root/.tmp/core-kernel/c-diff-controls.log" && { [ $c != refuse ] || ! grep -q 'FAIL eval' "$root/.tmp/core-kernel/c-diff-controls.log"; }; then echo "   ok   control judge $c: status $st"
-    else echo "   FAIL control judge $c: status $st, $(tail -1 "$root/.tmp/core-kernel/c-diff-controls.log")"; bad=1; fi
+  bad=0; mkdir -p "$root/.tmp/core-kernel"; log=$root/.tmp/core-kernel/c-diff-controls.log
+  # the programs: two of the generator's, or CDIFF_FROM's first file (CDIFF_ONLY)
+  progs=(--seeds 1-2 --bundle 1) one=
+  if [ -n "$from" ]; then one=$(cd "$from/c" && ls | sed -n 's/\.c$//p' | head -1); progs=(); fi
+  # under CDIFF_FROM no python3 is called: one first on PATH that marks its call and fails loudly, which these runs must never reach
+  trap_d=$root/.tmp/core-kernel/c-diff-controls-trap; path=$PATH
+  if [ -n "$from" ]; then
+    rm -rf "${trap_d:?}"; mkdir -p "$trap_d"
+    printf '#!/bin/sh\necho "python3 $*" >> "%s/called"\necho "c-diff control: python3 called under CDIFF_FROM: $*" >&2\nexit 99\n' "$trap_d" > "$trap_d/python3"
+    chmod +x "$trap_d/python3"; path=$trap_d:$PATH
+    # the trap's own control: a call of python3 on that PATH is marked and fails
+    if [ "$(PATH=$path command -v python3)" = "$trap_d/python3" ] && { PATH=$path python3 -I probe 2> "$trap_d/probe.err"; [ $? = 99 ]; } &&
+       [ -e "$trap_d/called" ]; then rm -f "$trap_d/called"; echo "   ok   control no-python3: the trap marks a call"
+    else echo "   FAIL control no-python3: the trap marks no call"; bad=1; fi
+  fi
+  # the judge's: none, a row made a crash, a road's rows all refusals, more than one in ten dropped (drop-floor.bash); the
+  # floor's: the native road's floor held, and an image of
+  # an emptied template set (its output the evaluator's, equal) failing by a kind not recorded
+  for c in none crash refuse drop floor floor-empty; do
+    case $c in floor*) rs=native-loop ;; *) rs=ci,eval ;; esac
+    PATH=$path CDIFF_ONLY=$one CDIFF_JUDGE_FAULT=$c CDIFF_NATIVE_WITHOUT=$([ $c = floor-empty ] && nf_all_kinds) CORE_KERNEL_WORK=$cc "$0" --roads $rs "${progs[@]}" > "$log" 2>&1; st=$?
+    if [ $st = "$(case $c in none|floor) echo 0 ;; *) echo 1 ;; esac)" ] && grep -q "$(case $c in none|floor-empty) echo 'no run differs' ;; floor) echo 'ok   floor native-loop: ' ;; crash) echo 'DIFFERS ci.*fault: threw: planted' ;; refuse) echo 'FAIL ci: no program judged' ;; drop) echo 'FAIL c-diff: .* programs dropped' ;; esac)" "$log" &&
+       { [ $c != refuse ] || ! grep -q 'FAIL eval' "$log"; } && { [ $c != floor-empty ] || grep -q 'FAIL floor native-loop: .*a kind not recorded' "$log"; }; then echo "   ok   control $c: status $st"
+    else echo "   FAIL control $c: status $st, $(grep -m1 'FAIL\|DIFFERS' "$log" | cut -c1-200)"; bad=1; fi
   done
-  # Go's narrow spill (gospill): a right program that gc compiles wrong has the row "read" and the run ends with 3 (none); once read (known) the
-  # row passes, but not by a line of another place (elsewhere). The difference stays one, and the run ends with 1, where the unoptimized
-  # build answers otherwise than is wanted (want); a scan finds nothing (scan); a fault of ours stands in another seed that shows in
-  # optimized code only (ours: stale-stack.go.txt); functions carry no seed (unseeded). By amd64's gc alone: elsewhere no row of it
-  if [ "$(uname -m)" = x86_64 ]; then
-    for c in none known elsewhere want scan ours unseeded; do
-      f=$root/test/core/diff/narrow-spill.c w=$'^   DIFFERS cgo\t[a-z.-]*narrow-spill\tdiffers\tstatus 0' wst=1
-      case $c in
-        none|elsewhere) wst=3 w=$'^   cgo\tnarrow-spill\tread\tto be read: a narrow spill in main\\.p1_main, unoptimized as gcc is' ;;
-        known) wst=0 w=$'^   cgo\tnarrow-spill\tknown\t' ;;
-        unseeded) sed 's/p1_/q_/g' "$f" > "$cc.narrow-spill.c"; f=$cc.narrow-spill.c ;;
-      esac
-      echo "$f" > "$cc.list"
-      printf 'cgo\tnarrow-spill\t1\t%s\t1.1 1 1\tthe control\n' "$([ $c = elsewhere ] && echo main.p1_show || echo main.p1_main)" > "$cc.read.tsv"
-      CDIFF_SPILLS_READ=$(case $c in known|elsewhere) echo "$cc.read.tsv" ;; *) echo /dev/null ;; esac) CDIFF_SPILL_FAULT=$c CORE_KERNEL_WORK=$cc "$0" --roads cgo --files "$cc.list" --jobs 1 > "$cc.log" 2>&1; st=$?
-      if [ $st = $wst ] && grep -q "$w" "$cc.log" && { [ $c != none ] || tail -1 "$cc.log" | grep -q 'no run differs, 1 to be read: cgo narrow-spill 1 ('; } &&
-        { [ $c != ours ] || grep -q '< 2\.1 5 > 2\.1 7' "$cc.log"; } && { [ $c != want ] || grep -qx '1\.1 0 1' "$cc"/log/spill.*.out; }; then echo "   ok   control spill $c: status $st"
-      else echo "   FAIL control spill $c: status $st, $(tail -1 "$cc.log")"; bad=1; fi
+  if [ -n "$from" ]; then
+    if [ -e "$trap_d/called" ]; then echo "   FAIL control no-python3: python3 was called: $(head -1 "$trap_d/called")"; bad=1
+    else echo "   ok   control no-python3: python3 never called"; fi
+    # the list's own (bin/lib/core/pack-held.bash): copies of one program and its answer, held as listed, each fault not held
+    PACK_CONTROL_DIR=$cc/list pack_controls "$from" "$gen" "c/$one.c" "want/$one.out" -- c want ir || bad=1
+  else
+    # Go's narrow spill (gospill): a right program that gc compiles wrong has the row "read" and the run ends with 3 (none); once read (known) the
+    # row passes, but not by a line of another place (elsewhere). The difference stays one, and the run ends with 1, where the unoptimized
+    # build answers otherwise than is wanted (want); a scan finds nothing (scan); a fault of ours stands in another seed that shows in
+    # optimized code only (ours: stale-stack.go.txt); functions carry no seed (unseeded). By amd64's gc alone: elsewhere no row of it
+    if [ "$(uname -m)" = x86_64 ]; then
+      for c in none known elsewhere want scan ours unseeded; do
+        f=$root/test/core/diff/narrow-spill.c w=$'^   DIFFERS cgo\t[a-z.-]*narrow-spill\tdiffers\tstatus 0' wst=1
+        case $c in
+          none|elsewhere) wst=3 w=$'^   cgo\tnarrow-spill\tread\tto be read: a narrow spill in main\\.p1_main, unoptimized as gcc is' ;;
+          known) wst=0 w=$'^   cgo\tnarrow-spill\tknown\t' ;;
+          unseeded) sed 's/p1_/q_/g' "$f" > "$cc.narrow-spill.c"; f=$cc.narrow-spill.c ;;
+        esac
+        echo "$f" > "$cc.list"
+        printf 'cgo\tnarrow-spill\t1\t%s\t1.1 1 1\tthe control\n' "$([ $c = elsewhere ] && echo main.p1_show || echo main.p1_main)" > "$cc.read.tsv"
+        CDIFF_SPILLS_READ=$(case $c in known|elsewhere) echo "$cc.read.tsv" ;; *) echo /dev/null ;; esac) CDIFF_SPILL_FAULT=$c CORE_KERNEL_WORK=$cc "$0" --roads cgo --files "$cc.list" --jobs 1 > "$cc.log" 2>&1; st=$?
+        if [ $st = $wst ] && grep -q "$w" "$cc.log" && { [ $c != none ] || tail -1 "$cc.log" | grep -q 'no run differs, 1 to be read: cgo narrow-spill 1 ('; } &&
+          { [ $c != ours ] || grep -q '< 2\.1 5 > 2\.1 7' "$cc.log"; } && { [ $c != want ] || grep -qx '1\.1 0 1' "$cc"/log/spill.*.out; }; then echo "   ok   control spill $c: status $st"
+        else echo "   FAIL control spill $c: status $st, $(tail -1 "$cc.log")"; bad=1; fi
+      done
+    fi
+    # a function that cgo's raiser throws on (arbace.kernel.cgo's fault raise-throw: a fall off the end of a function returning a struct;
+    # cpp-enum-bool-2-1224: the text had been planted in its rows), its program's answer right by cf2g's tier
+    printf '%s\n' 'int printf(const char *, ...); struct p { int a, b; };' 'static struct p fall(int n) { struct p r = {n, n + 1}; if (n) return r; }' \
+      'int main(void) { struct p r = fall(3); printf("%d %d\n", r.a, r.b); return 0; }' > "$cc.fall.c"
+    echo "$cc.fall.c" > "$cc.list"
+    CGO_FAULT=raise-throw CORE_KERNEL_WORK=$cc "$0" --roads cgo --files "$cc.list" --jobs 1 > "$cc.log" 2>&1; st=$?
+    if [ $st = 1 ] && grep -q '^   DIFFERS cgo.*fault: threw: .*"fall" "the raiser failed: ' "$cc.log" && grep -q '^   tiers cgo: 1 the raiser failed: ' "$cc.log" && ! grep -q '^   DIFFERS cgo.*status ' "$cc.log" &&
+      grep -q 'cgo  *1 programs judged; 1 files equal, 1 differ, 0 refused' "$cc.log"; then echo "   ok   control judge threw: status $st"
+    else echo "   FAIL control judge threw: status $st, $(tail -1 "$cc.log")"; bad=1; fi
+    # a native run, its answer right, whose report is missing or empty: its functions are in no count
+    for c in none no-report empty-report; do
+      CDIFF_REPORT_FAULT=$c CORE_KERNEL_WORK=$cc "$0" --roads native --seeds 1-2 --bundle 1 > "$cc.log" 2>&1; st=$?
+      if [ $st = "$([ $c = none ] && echo 0 || echo 1)" ] && if [ $c = none ]; then grep -q 'no run differs' "$cc.log"; else grep -q '^   DIFFERS native.*fault: threw: a run with no native report' "$cc.log"; fi &&
+        grep -q "^   tiers native: [1-9][0-9]* reports of [0-9]* runs$([ $c = none ] || echo ', 1 without')\$" "$cc.log"; then echo "   ok   control report $c: status $st"
+      else echo "   FAIL control report $c: status $st, $(tail -1 "$cc.log")"; bad=1; fi
     done
   fi
-  # a function that cgo's raiser threw on, its program's answer right by cf2g's tier
-  CDIFF_JUDGE_FAULT=threw CORE_KERNEL_WORK=$cc "$0" --roads cgo --seeds 1-1 --bundle 1 > "$cc.log" 2>&1; st=$?
-  if [ $st = 1 ] && grep -q '^   DIFFERS cgo.*fault: threw: .*the raiser failed: planted' "$cc.log" && grep -q '^   tiers cgo: 1 the raiser failed: planted' "$cc.log"; then echo "   ok   control judge threw: status $st"
-  else echo "   FAIL control judge threw: status $st, $(tail -1 "$cc.log")"; bad=1; fi
   exit $bad
 fi
 [[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel c-diff: --seeds LO-HI and --bundle N are numbers" >&2; exit 2; }
-[ "$fams" != each ] || fams=$(python3 -I "$gen" --families | tr ' ' ',')
+[ -n "$from" ] || [ "$fams" != each ] || fams=$(python3 -I "$gen" --families | tr ' ' ',')
 want_road() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
 any_road() { local r; for r in "$@"; do want_road "$r" && return 0; done; return 1; }
 say() { echo "core.kernel c-diff: $* ($(( $(date +%s) - t0 )) s)"; }
@@ -102,8 +163,15 @@ case $cw in *..*) cw= ;; "$root"/.tmp/?*) ;; *) cw= ;; esac
 [ -n "$cw" ] || { echo "core-kernel c-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
 . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$cw" c-diff || exit 1   # one run at a time in its work directory (workdir-lock-1224)
 rm -rf "${cw:?}"; mkdir -p "$cw"/{c,want,out,log}
-. "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
-[ -x "$ARBACE_GCC" ] || { echo "core-kernel c-diff: no gcc at its pin (bin/repr-c gcc take)" >&2; exit 2; }
+if [ -n "$from" ]; then
+  # the pack copied, then held by its list: what runs is what was held
+  mkdir -p "$cw/pack"; cp "$from/lawful.sha256" "$cw/pack/" 2> "$cw/log/pack" || { echo "   FAIL c-diff: CDIFF_FROM's files are not held: no list $from/lawful.sha256: nothing run"; exit 1; }
+  for p in c want ir; do [ ! -d "$from/$p" ] || cp -r "$from/$p" "$cw/pack/"; done
+  why=$(pack_held "$cw/pack" "$gen" c want ir) || { echo "   FAIL c-diff: CDIFF_FROM's files are not held: $why: nothing run"; exit 1; }
+else
+  . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
+  [ -x "$ARBACE_GCC" ] || { echo "core-kernel c-diff: no gcc at its pin (bin/repr-c gcc take)" >&2; exit 2; }
+fi
 
 gen_of() { case $1 in order) echo "$root/test/core/diff/order.py" ;; *) echo "$gen" ;; esac; }
 # generate FAMILY OUT ARG...: the family's generator; an order file's assignments left out are OUT with .lines in .c's place
@@ -164,7 +232,11 @@ oracle() {
 
 # the programs, ID FAMILY.LO_HI
 export gen cw trace files ARBACE_GCC TMPDIR root; export -f gen_of generate of_order order_oracle
-if [ -n "$files" ]; then
+if [ -n "$from" ]; then
+  # the pack's files (CDIFF_ONLY: those ids alone), gcc's answers its own: no generator, no oracle here
+  (cd "$cw/pack/c" && ls | sed -n 's/\.c$//p') | { if [ -n "${CDIFF_ONLY:-}" ]; then grep -xF "$(tr ',' '\n' <<< "$CDIFF_ONLY")"; else cat; fi; } > "$cw/ids"
+  while read -r i; do cp "$cw/pack/c/$i.c" "$cw/c/"; [ ! -f "$cw/pack/want/$i.out" ] || cp "$cw/pack/want/$i.out" "$cw/want/"; done < "$cw/ids"
+elif [ -n "$files" ]; then
   while read -r f; do cp "$f" "$cw/c/$(basename "$f" .c).c"; basename "$f" .c; done < "$files" > "$cw/ids"
 else
   for f in ${fams//,/ }; do for ((s = ${seeds%-*}; s <= ${seeds#*-}; s += bundle)); do
@@ -179,7 +251,7 @@ else
 fi
 export -f oracle seeds_of
 : > "$cw/dropped.tsv"; : > "$cw/order-lines.tsv"
-xargs -r -P 6 -I{} bash -c '[ -f "$cw/c/$1.c" ] && oracle "$1"' _ {} < "$cw/ids"
+[ -n "$from" ] || xargs -r -P 6 -I{} bash -c '[ -f "$cw/c/$1.c" ] && oracle "$1"' _ {} < "$cw/ids"
 while read -r i; do [ -f "$cw/want/$i.out" ] && printf '%s\t%s\tgnu23\t\t%s\n' "$i" "$cw/c" "$i.c"; done < "$cw/ids" > "$cw/list.tsv"
 progs() { cut -f1 "$1" | while read -r i; do grep '^/\* seed ' "$cw/c/$i.c"; done | wc -l; }
 [ "${CDIFF_JUDGE_FAULT:-}" != drop ] || seq "$(progs "$cw/list.tsv")" | sed 's/^/planted\t/; s/$/\tplanted/' >> "$cw/dropped.tsv"
@@ -227,7 +299,7 @@ group() { export gd=$1; mkdir -p "$gd"; cp -r "$cw/c" "$cw/want" "$gd/"; awk -F'
 # file's row in $gd/next.tsv; the refused seeds counted in refused-programs.tsv
 without() {
   local id=$1 bad l
-  if [ "${id%.*}" = order ] && [ -z "$files" ]; then
+  if [ "${id%.*}" = order ] && [ -z "$files$from" ]; then
     l=$(grep -o '\bp[0-9]*_l[0-9]*' <<< "$2" | sed 's/^p\([0-9]*\)_l/\1./' | sort -u)
     [ -n "$l" ] || return
     echo "$l" >> "$gd/c/$id.lines"; sed "s/$/\t$(basename "$gd") refuses/" <<< "$l" >> "$cw/order-lines.tsv"
@@ -236,7 +308,7 @@ without() {
     return
   fi
   bad=$(grep -o '\bp[0-9]*_[A-Za-z0-9]*' <<< "$2" | sed 's/^p\([0-9]*\)_.*/\1/' | sort -un)
-  { [ -n "$files" ] || [ -z "$bad" ]; } && return
+  { [ -n "$files" ] || [ -n "$from" ] || [ -z "$bad" ]; } && return
   sed "s/^/$(basename "$gd")\t${id%.*}\t/" <<< "$bad" >> "$cw/refused-programs.tsv"
   l=$(sed -n 's/^\/\* seed \([0-9]*\),.*/\1/p' "$gd/c/$id.c" | grep -vxF "$bad" | tr '\n' ' ')
   [ -n "$l" ] || return
@@ -264,13 +336,16 @@ do_flat() {
   for m in off loop; do
     r=native; [ $m = loop ] && r=native-loop
     want_road $r || continue
-    tool -m arbace.kernel.native emit-list "$f/nodes" "$f/ok" --isa amd64 --regs $m > "$cw/log/$r" < /dev/null
+    # (CDIFF_NATIVE_WITHOUT=KIND,...: each image emitted without those kinds, the floor's control)
+    if [ -n "${CDIFF_NATIVE_WITHOUT:-}" ]; then
+      while read -r i; do tool -m arbace.kernel.native emit "$f/nodes/$i.core" "$f/nodes/$i.img" --isa "$isa" --regs $m --without "$CDIFF_NATIVE_WITHOUT" < /dev/null; done < "$f/ok" > "$cw/log/$r"
+    else tool -m arbace.kernel.native emit-list "$f/nodes" "$f/ok" --isa "$isa" --regs $m > "$cw/log/$r" < /dev/null; fi
     r=$r xargs -r -P "$jobs" -I{} bash -c 'run "$r" "$1" "$flat_exe" --native "$cw/flat/nodes/$1.img" --native-report "$cw/log/$1.$r.report" "$cw/flat/nodes/$1.core"' _ {} < "$f/ok"
   done
   if want_road exe; then
     mkdir -p "$f/exe"
     while read -r i; do
-      if tool -m arbace.kernel.native.exe build "$f/nodes/$i.core" "$f/exe/$i" --isa amd64 --regs loop > "$cw/log/exe.$i" < /dev/null; [ -x "$f/exe/$i" ]; then run exe "$i" "$f/exe/$i"
+      if tool -m arbace.kernel.native.exe build "$f/nodes/$i.core" "$f/exe/$i" --isa "$isa" --regs loop > "$cw/log/exe.$i" < /dev/null; [ -x "$f/exe/$i" ]; then run exe "$i" "$f/exe/$i"
       else refused exe "$i" "$({ grep -m1 -o 'refused[: ].*' "$cw/log/exe.$i" || tail -1 "$cw/log/exe.$i"; } | cut -c1-200)"; fi
     done < "$f/ok"
   fi
@@ -328,11 +403,10 @@ do_go() {
     mkdir -p "$g/$k"; : > "$g/next.tsv"
     CGO_GOI=0 tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$g/$k" "$g/list.tsv" "$threads" > "$cw/log/cgo" < /dev/null
     [ -f "$g/$k/cgo.tsv" ] || { echo "   FAIL cgo: the raiser wrote no rows: $(tail -1 "$cw/log/cgo")"; return 1; }
-    [ "${CDIFF_JUDGE_FAULT:-}" != threw ] || sed -i '1s/machine: {/machine: {"planted" "the raiser failed: planted"/' "$g/$k/cgo.tsv"
     while IFS=$'\t' read -r id n st rest; do
       [ "$st" = ok ] || { refused_all "$id" "$st $rest" cgo aot; without "$id" "$rest"; continue; }
       # a raiser that threw on a function left it to cf2g's tier, whose answer is right: a fault all the same (c-member-line-1224)
-      case $rest in *"the raiser failed: "*) want_road cgo && refused cgo "$id" "threw: ${rest##*machine: }" ;; esac
+      case $rest in *"the raiser failed: "*) st=${rest##*machine: }; want_road cgo && refused cgo "$id" "threw: ${st%%$'\t'*}" ;; esac
       want_road cgo && { mkdir -p "$g/mod/progs/$n.$k"; cp "$g/$k/$n/prog.go" "$g/mod/progs/$n.$k/"; echo "cgo $id $n.$k"; }
       want_road aot && { mkdir -p "$g/mod/progs/$n.$k.aot"; cp "$g/$k/$n/cf2g/prog.go" "$g/mod/progs/$n.$k.aot/"; echo "aot $id $n.$k.aot"; }
     done < "$g/$k/cgo.tsv" >> "$g/runs"
@@ -387,20 +461,25 @@ do_c2r() {
   return 0
 }
 
-# LLVM's: clang's IR emitted directly as units with their images
+# LLVM's: clang's IR emitted directly as units with their images (CDIFF_FROM: the pack's IR, clang not called)
 do_llvm() {
   local l o i st why r
-  . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_env
-  [ -x "${ARBACE_CLANG:-}" ] || { echo "core-kernel c-diff: no clang at its pin" >&2; return 1; }
+  if [ -z "$from" ]; then
+    . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_env
+    [ -x "${ARBACE_CLANG:-}" ] || { echo "core-kernel c-diff: no clang at its pin" >&2; return 1; }
+  fi
   export gd=$cw; l=$cw/llvm; mkdir -p "$l/nodes" "$l/ll"
   for o in 0 2; do
     any_road llvm$o llvm$o-native || continue
     while IFS=$'\t' read -r i why; do
-      if "$ARBACE_CLANG" -O$o -S -emit-llvm -std=gnu23 -w -Wno-parentheses "$cw/c/$i.c" -o "$l/ll/$i.O$o.ll" 2> "$cw/log/clang"; then printf '%s\t%s\n' "$i.O$o" "$l/ll/$i.O$o.ll"
+      if [ -n "$from" ]; then
+        if [ -f "$cw/pack/ir/clang$o/$i.ll" ]; then cp "$cw/pack/ir/clang$o/$i.ll" "$l/ll/$i.O$o.ll"; printf '%s\t%s\n' "$i.O$o" "$l/ll/$i.O$o.ll"
+        else refused llvm$o "$i" "no IR of clang's at -O$o in CDIFF_FROM"; fi
+      elif "$ARBACE_CLANG" -O$o -S -emit-llvm -std=gnu23 -w -Wno-parentheses "$cw/c/$i.c" -o "$l/ll/$i.O$o.ll" 2> "$cw/log/clang"; then printf '%s\t%s\n' "$i.O$o" "$l/ll/$i.O$o.ll"
       else refused llvm$o "$i" "clang: $(grep -m1 error "$cw/log/clang" | cut -c1-200)"; fi
     done < "$cw/list.tsv"
   done > "$l/modules.tsv"
-  tool -p "$root/test" -m arbace.kernel.llvm.native units "$root" "$l" "$l/modules.tsv" "$threads" amd64 > "$cw/log/llvm" < /dev/null
+  tool -p "$root/test" -m arbace.kernel.llvm.native units "$root" "$l" "$l/modules.tsv" "$threads" "$isa" > "$cw/log/llvm" < /dev/null
   [ -f "$l/units.tsv" ] || { echo "   FAIL llvm: no units: $(tail -1 "$cw/log/llvm")"; return 1; }
   while IFS=$'\t' read -r i st why; do
     o=${i##*.O} i=${i%.O*}
@@ -415,7 +494,7 @@ do_llvm() {
 # tier ran. cgo leaves a function to cf2g's code, the native images one to the evaluator (native-floor's count of flatrun's reports);
 # the other roads take a program whole or refuse it
 tiers() {
-  local r l
+  local r l i runs lost
   want_road cgo && [ -s "$cw/log/cgo.tsv" ] && awk -F'\t' '
     $3 == "ok" { p += $4; t += $5; w = $0; if (sub(/.*machine: \{/, "", w) && w !~ /^\}/) { sub(/\}[^}]*$/, "", w); n = split(w, a, /", "/)
       for (i = 1; i <= n; i++) { y = a[i]; sub(/^"?[^"]*" "/, "", y); sub(/"$/, "", y); y = substr(y, 1, 80); if (!(y in by)) o[++m] = y; by[y]++ } } }
@@ -424,6 +503,12 @@ tiers() {
   . "$root/bin/lib/core/native-floor"
   for r in native native-loop llvm0-native llvm2-native; do
     want_road $r || continue
+    # (cpp-enum-bool-2-1224: every run's report is counted, or the run is a fault: one missing or empty had left the count without a word)
+    awk -F'\t' -v r="$r" '$1 == r && ($3 == "equal" || $4 ~ /^status /) { print $2 }' "$cw/rows.tsv" > "$cw/log/$r.runs"
+    if [ -s "$cw/log/$r.runs" ]; then i=$(head -1 "$cw/log/$r.runs"); case ${CDIFF_REPORT_FAULT:-} in no-report) rm -f "${cw:?}/log/$i.$r.report" ;; empty-report) : > "$cw/log/$i.$r.report" ;; esac; fi
+    runs=0 lost=0
+    while read -r i; do runs=$((runs + 1)); [ -s "$cw/log/$i.$r.report" ] || { lost=$((lost + 1)); refused "$r" "$i" "threw: a run with no native report"; }; done < "$cw/log/$r.runs"
+    echo "   tiers $r: $((runs - lost)) reports of $runs runs$([ $lost = 0 ] || echo ", $lost without")"
     l=$(find "$cw/log" -name "*.$r.report" -size +0 -exec cat {} + > "$cw/log/$r.reports"; nf_count "$cw/log/$r.reports")
     echo "   tiers $r: $l"
   done
@@ -443,14 +528,14 @@ tiers
 [ ! -s "$cw/spills.tsv" ] || { awk -F'\t' -v OFS='\t' 'NR == FNR { v[$1, $2] = $3; h[$1, $2] = $4; next } $3 == "differs" && ($1, $2) in h { $4 = h[$1, $2] "; " $4; $3 = v[$1, $2] } { print }' "$cw/spills.tsv" "$cw/rows.tsv" > "$cw/rows.new" && mv "$cw/rows.new" "$cw/rows.tsv"; }
 
 # the judge's own mutants (--controls): the first row a crash; ci's rows all refusals
-if [ -n "${CDIFF_JUDGE_FAULT:-}" ] && [ "$CDIFF_JUDGE_FAULT" != none ]; then
+case ${CDIFF_JUDGE_FAULT:-} in crash|refuse)
   mv "$cw/rows.tsv" "$cw/rows.all"; : > "$cw/rows.tsv"; k=0
   while IFS=$'\t' read -r r i v d n; do
     if [ "$r" = ci ] && { [ "$CDIFF_JUDGE_FAULT" = refuse ] || [ $k = 0 ]; }; then k=1
       refused ci "$i" "$([ "$CDIFF_JUDGE_FAULT" = refuse ] && echo 'refused: planted' || echo 'threw: planted')"
     else printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$i" "$v" "$d" "$n" >> "$cw/rows.tsv"; fi
   done < "$cw/rows.all"
-fi
+  ;; esac
 # every road asked for has a row of every file, and has judged a program
 none=
 for r in ${roads//,/ }; do
@@ -458,6 +543,19 @@ for r in ${roads//,/ }; do
     awk -F'\t' -v r="$r" -v i="$i" '$1 == r && $2 == i { f = 1 } END { exit !f }' "$cw/rows.tsv" || printf '%s\t%s\tdiffers\tfault: no row of this file\t0\n' "$r" "$i" >> "$cw/rows.tsv"
   done < "$cw/ids.tsv"
   [ "$(awk -F'\t' -v r="$r" '$1 == r { n += $5 } END { print n + 0 }' "$cw/rows.tsv")" -gt 0 ] || none="$none $r"
+done
+# the native floor of each native road (SPEC §58): its runs' reports summed, held to the road's kinds line on this host's ISA; a
+# road with no record says the line it would record ($cw/native-floor.observed), read before it is recorded (native-floor renew)
+floorbad=
+for r in native native-loop llvm0-native llvm2-native; do
+  want_road $r || continue
+  reps=(); for p in "$cw"/log/*."$r".report; do [ -f "$p" ] && reps+=("$p"); done
+  [ ${#reps[@]} -gt 0 ] || { echo "   FAIL floor $r: no report of any run"; floorbad=1; continue; }
+  l=$(nf_count "${reps[@]}") || { echo "   FAIL floor $r: $l"; floorbad=1; continue; }
+  if v=$(nf_allow "c-diff $r" "$l" "$cw/native-floor.observed"); then echo "   ok   floor $r: $l: $v"
+  else echo "   FAIL floor $r: $l: $v"; floorbad=1
+    case $v in "no record"*) nf_observed "c-diff $r" "$l" >> "$cw/native-floor.observed" ;; esac
+  fi
 done
 grep $'\tdiffers\t' "$cw/rows.tsv" | sort > "$cw/differs.tsv"
 grep $'\trefused\t' "$cw/rows.tsv" | sort > "$cw/refused.tsv"
@@ -479,5 +577,5 @@ for r in $none; do echo "   FAIL $r: no program judged"; done
 [ ! -s "$cw/toread.tsv" ] || sed 's/^/   to be read; once read, for spills-read.tsv: /' "$cw/toread.tsv"
 say "$([ -s "$cw/differs.tsv" ] && echo "$(wc -l < "$cw/differs.tsv") runs differ" || echo "no run differs")$([ ! -s "$cw/toread.tsv" ] || echo ", $(wc -l < "$cw/toread.tsv") to be read: $(cut -f1-3 "$cw/toread.tsv" | tr '\t' ' ' | sort | paste -sd, - | sed 's/,/, /g')")"
 # (nothing wrong but what is still to be read: 3, neither a pass nor a failure)
-[ -s "$cw/toread.tsv" ] && [ ! -s "$cw/differs.tsv" ] && [ -z "$none" ] && [ "$lost" = 0 ] && exit 3
-[ ! -s "$cw/differs.tsv" ] && [ -z "$none" ] && [ "$lost" = 0 ]
+[ -s "$cw/toread.tsv" ] && [ ! -s "$cw/differs.tsv" ] && [ -z "$none" ] && [ "$lost" = 0 ] && [ -z "${floorbad:-}" ] && exit 3
+[ ! -s "$cw/differs.tsv" ] && [ -z "$none" ] && [ "$lost" = 0 ] && [ -z "${floorbad:-}" ]

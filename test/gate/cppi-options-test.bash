@@ -96,6 +96,19 @@ c optblock.C '// { dg-options "-Os" }' '/* #if __OPTIMIZE__' '   #endif */' "int
 c optcode.C '// { dg-options "-O2" }' 'const char *s = "x"; int f () { return __OPTIMIZE__; }'
 # the reader's CP3: one full match on both sides; -faligned-new=N kept
 c alnew.C '// { dg-additional-options -faligned-new=2 }'
+# options-silent-1224: the options that change the meaning and were dropped in silence; the last -O decides -Ofast; the defaults left out
+c mpack.C '// { dg-options "-O2 -fpack-struct -fshort-enums" }'
+c mfast.C '// { dg-options "-O2 -ffast-math" }'
+c mofast.C '// { dg-options "-O2 -Ofast" }'
+c mofastlost.C '// { dg-options "-Ofast -O2" }'
+c mfep.C '// { dg-options "-fexcess-precision=fast" }'
+c mfepstd.C '// { dg-options "-fexcess-precision=standard" }'
+c mfepiso.C '// { dg-options "-std=c++20 -fexcess-precision=fast" }'
+c minc.C '// { dg-options "-include string -DX" }'
+c mcon17.C '// { dg-options "-fconcepts" }'
+c mcon20.C '// { dg-options "-std=c++20 -fconcepts" }'
+c mnce.C '// { dg-options "-fnon-call-exceptions -fnothrow-opt -fcheck-new" }'
+c mchar.C '// { dg-options "-funsigned-char -ftrapv -fsigned-char" }'
 want() { # NAME STD ARGS
   local got; got=$(awk -F'\t' -v i="gxx-dg-run/$1" '$1 == i { print $2 "|" $3 }' "$t/gxx.tsv")
   [ "$got" = "$2|$3" ] && ok "run list: $1: $2 [$3]" || no "run list: $1: [$got], want [$2|$3]"
@@ -164,6 +177,18 @@ if ( run_list_gxxdg ) > "$t/gxx.tsv" 2> "$t/gxx.err"; then
   want optblock.C gnu++17 ""
   want optcode.C gnu++17 "-O2 "
   want alnew.C gnu++17 "-faligned-new=2 "
+  want mpack.C gnu++17 "-fpack-struct -fshort-enums "
+  want mfast.C gnu++17 "-ffast-math "
+  want mofast.C gnu++17 "-Ofast "
+  want mofastlost.C gnu++17 ""
+  want mfep.C gnu++17 ""
+  want mfepstd.C gnu++17 "-fexcess-precision=standard "
+  want mfepiso.C c++20 "-fexcess-precision=fast "
+  want minc.C gnu++17 "-include string -DX "
+  want mcon17.C gnu++17 "-fconcepts "
+  want mcon20.C c++20 ""
+  want mnce.C gnu++17 "-fnon-call-exceptions -fnothrow-opt -fcheck-new "
+  want mchar.C gnu++17 "-funsigned-char -ftrapv "
 else
   no "run list: the planted tree failed: $(cat "$t/gxx.err")"
 fi
@@ -217,6 +242,9 @@ refusal "-fprofile-arcs -ftest-coverage " "$t/plain.C" '^-fprofile-arcs: '
 refusal "-ftest-coverage " "$t/plain.C" '^-ftest-coverage: '
 refusal "-fprofile-generate=dir " "$t/plain.C" '^-fprofile-generate=dir: '
 refusal "--coverage " "$t/plain.C" '^--coverage: '
+for o in -fpack-struct -fshort-enums -ffast-math -Ofast -fexcess-precision=standard "-include string" -fconcepts -fnon-call-exceptions -ftrapv \
+  -funsigned-char -fcontracts -fopenmp -ftrivial-auto-var-init=zero -fexec-charset=ISO-8859-2; do refusal "-DX $o " "$t/plain.C" "^${o%% *}: "; done
+refusal "-DX=-ftrapv " "$t/plain.C" ''
 printf '// pthread and std::thread named in a comment alone\nconst char *s = "<thread>";\nint main () {}\n' > "$t/tsthr.C"
 refusal "-fno-threadsafe-statics " "$t/tsthr.C" ''
 printf '#include "pthread.h"\nint main () {}\n' > "$t/tsinc.C"

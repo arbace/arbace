@@ -13473,12 +13473,15 @@ A build costs a base and then about an hour at up to 41 GiB (the Rust front's, b
 **Cured.** `attach_lazy` (bin/lib/attach/program.bash) lists what a reader resolves at a read, and the program holds it;
 `attach_named` reads every loaded file for quoted names and refuses a program when one of no base is neither held nor in
 `attach_left`, which gives the reason. The Haddock pass and MLIR's printers throw when their namespace is missing. MLIR's and
-the assemblers' tables are found under `ARBACE_ROOT`, which the client sets, before the working directory. Every such table is in
-`arbace.attach/crop-sources`, so an edit moves the crop's key.
+the assemblers' tables are found under `ARBACE_ATTACH_TABLES`, the client's checkout, alone when it is set (a table missing there is
+refused by name, never read from another checkout under this one's key), else in the working directory: a variable that the
+client gives its server alone (and `attach build` c2j), so that no other process reads another checkout's tables because its shell
+still names one in `ARBACE_ROOT`. Every such table is in
+`arbace.attach/crop-sources`, so an edit moves the crop's key. C's, C++'s and Python's readers do the same with theirs
+(cr10-data-root-1224): the fifteen stand-ins run from the empty directory. The keys of what C's reader makes outside the attached
+server (musl's forms, the runtimes read by it) name gcc's option and macro tables too, which they did not.
 
 **Left:**
-- C's, C++'s and Python's readers still take their tables from the working directory (CR10-A25): started elsewhere they refuse by
-  name; started in another checkout they take that one's. The cure edits arbace/repr/c, which moves the key of musl's forms.
 - That j2g and Go accept the programs, their speed, and the bytes of a whole corpus read by one: the first build's.
 
 ## 18. The managed dialect (CR7)
@@ -17802,8 +17805,13 @@ and never linked:
 | wait-ends | a wait with no end timed out | atomics#29, 32, 33 |
 
 **A wait with no end** (mach-silent-1224): `memory.atomic.wait32` and `wait64` whose value is the expected one and whose timeout is below 0
-trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there. A finite timeout still
-answers 2 at once.
+trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there.
+
+**A wait with a timeout** (wasm-wait-timeout-1224) passes its nanoseconds, then answers 2: `wf$wait_out` (`nanosleep`; `wasmflat/wait.c.ae`, linked only with a script that waits) here, `waitOut` in wai, whose
+text the managed evaluator, its compiled units and w2g run. It answered 2 at once, on every road. Nothing can notify it: a module has one thread on
+each road. `wasm-flat-wait.wast` waits 200 ms in all, and the controls ask that of its run on each side; `bin/wai own` the same of
+`atomic-wait-time.wast`. A floor alone, so that a loaded host fails neither. The mutant wait-at-once changes no verdict, only the time, so no
+control runs it.
 
 **Two stale rows** of wasm-flat-controls.txt, found by this step's controls run and the same at main 84344c22b0 (a clean checkout,
 the two mutants alone): chain-frames no longer fails deep#1, whose line a program that then dies keeps since the harness flushes a
@@ -36464,7 +36472,8 @@ random programs ask what nobody did. The core gives one answer or the roads diff
 - **The wide run, by hand** (`bin/core-kernel c-diff --seeds LO-HI --roads ...`): Python, and gcc, rustc 1.99.1 and clang at their
   pins. gcc at -O0, at -O2 and under `-fsanitize=undefined` must agree, else the program is the generator's fault, dropped and
   counted. A road's refusal by name is no fault, counted by its reason. What a road leaves to a slower tier is counted beside its rows
-  (`tiers`, enum-bool-1224): cgo's functions left to cf2g with each reason, the native images' functions and steps left to the evaluator (native-floor's count); the other
+  (`tiers`, enum-bool-1224): cgo's functions left to cf2g with each reason, the native images' functions and steps left to the evaluator (native-floor's count) and how
+  many of its runs wrote a report, a run without one a fault (cpp-enum-bool-2-1224: it had left the count without a word); the other
   roads take a program whole or refuse it. A function on which cgo's raiser threw is a fault, though cf2g's code answers right (the control `threw`). A refusal is only what the product refuses by a class of its
   own: a throw, a tool's failure, an exit status, a file a road has no row of are faults, and a road that judged no program fails
   the run. `c-diff --controls` proves the judge: a row made a crash and a road's rows all made refusals each fail it. `test/core/diff/reduce.py` makes a program that differs
@@ -36633,18 +36642,26 @@ whose value has another type than its parameter fails ([temp.deduct.type]/20). `
 A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
 template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
 
-**Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
-ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
-`int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a member function's `&` or `&&` against the object's category; `&A::b` of a
-bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
-that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
-`int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
-literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's.
+**One limit is silent**: the initializer of a variable at namespace scope, and of a static data member, is analyzed after the whole file, so
+that a class defined after the variable counts as complete in it. `struct B; constexpr int k = a((B *)0); struct B { int i; };` with an `a` that
+asks `sizeof(T)` in a default template argument gives the answer of a complete B (1 for g++'s 2); the member is refused by name. To analyze
+each at its declaration changes the order of instantiation in every module.
 
-Silent in any program, for the next branch: a partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a
-closure's or a local class's body, which does not judge who asks: it says yes to any private member.
+**Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `requirements-answered-3.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
+function template of a friend function's name, or in a local class; too many initializers for `new T[n]{...}`, and its bound's conversion; a prvalue cast to
+an lvalue reference; `?:` of an object beside `0`; an explicit conversion function with a qualification conversion after it; `new auto(x)`; a string
+literal for a `char *`; `decltype((f))` of a function. A template-id's call takes no function that is no template. A member's `noexcept(e)` is judged
+when its class is finished, and a special member's or a destructor's own specification is derived ([except.spec]/7 to 11): before, a growing
+`std::vector` moved objects whose move may throw, where g++ copies. A compound requirement's `noexcept` asks the same, had been
+taken for true, and `throw`, `dynamic_cast` to a reference, `typeid(*p)` of a polymorphic class, `delete` and the destructors of an
+expression's temporaries count. A subobject's constructor counts without its default arguments, as in g++ and clang++, though [except.spec]/7.2 has
+them. Those destructors are accessible to who asks, or the requirement is false. The object expression before a static member or an enumerator is
+evaluated (`static-member-object.cpp`): `mk().s(1)` had never called `mk`. A range-for binds an array's range once
+(`range-for-once.cpp`): `for (int x : f())` had called `f` twice. What is
+resolved with a template's parameters unbound, a constraint's types for a function's name or a base to see whether it is dependent, fails no
+requirement (`constraint-alias-decltype.cpp`, `dependent-base-decltype.cpp`): `std::permutable<int *>` had been false. A defaulted `<=>` asks each subobject
+once (`spaceship-once.cpp`). A built-in relational operator goes before a rewritten `<=>`
+([over.match.best.general]/2.8).
 
 **Members that differ in their requires-clauses alone** (cpp-diff-4-1224) are functions of their own: a call takes the more constrained
 ([over.match.best.general]/2.6), its name the one clang 23 gives, and a definition outside the class is the member's whose clause it repeats; one whose
@@ -38438,6 +38455,93 @@ What the templates leave here is a measure for whoever writes them, not a cure o
 and flat.store-bits). Failing first: the 20 lines "no record" and both controls (18:19 UTC); after, passed (18:20-18:21), and the
 mutant holding without bin's control to another rise's words (refused-load) fails by that control.
 
+### 58.7 The random roads on this host's processor (arm64-random-1224)
+
+The random checks with a native road emitted amd64's images on every host (`--isa amd64`), and judged them by the output alone,
+which an image of an emptied template set passes (above). Each now emits for this host's instruction set (`uname -m`) and holds
+its floor, a family's kinds (`nf_allow`), with the image of the emptied set as its control (its output the evaluator's, equal,
+and the run failing by a kind not recorded):
+
+| check | the key | its control |
+|---|---|---|
+| c-diff | `random c-diff ROAD`, ROAD native, native-loop, llvm0-native, llvm2-native | `--controls`: floor, floor-empty (CDIFF_NATIVE_WITHOUT) |
+| cpp-diff | `random cpp-diff ROAD`, every `*-native` road | `--controls` under CPPDIFF_FROM: floor, floor-empty |
+| crt-diff | `random crt-diff native` | `--controls`: floor, floor-empty (CRTDIFF_NATIVE_WITHOUT) |
+| flat-diff (random seeds) | `random flat-diff FAMILY` (`fd_random_floor`) | on the first seed natively, each family's run |
+| mlir-flat diff | `random mlir-flat diff FAMILY` (`diff_floor`) | on the first report's unit, each run |
+| passes-diff `--floor NAME` | `random passes-diff NAME` | on the first text, each run |
+| llvm-native `--runtime --from` | `random llvm-native rust-pack` | on the first program emitted |
+
+A family with no record fails by "no record" and writes the line it would record (`nf_observed`, nf_allow's own form: a call's
+cuts as `cut past T`), read before it is recorded (`bin/core-kernel native-floor renew --rise FILE KEY`).
+
+**Another host's programs, held by their list alone.** A host that runs no Python and compiles no C or C++ (arm64's VM) runs the
+programs another host generated and judged: CDIFF_FROM, CPPDIFF_FROM, MANAGED_DIFF_FROM and llvm-native's `--from` take a
+directory of the parts (the programs, the oracle's answers, the IRs) and its `lawful.sha256` (sha256sum's form), which alone holds
+them (`bin/lib/core/pack-held.bash`): its line of the generator (gen.py, gen_cpp.py) the checkout's own, every file listed and as
+listed, every listed file there; else nothing runs. A program is named by its file and its digest, never by drawing its seed
+again: no python3 is called (each run's controls put one first on PATH that marks any call; none was). A pack whose generator
+moved is refused whole (the Rust pack after rust-front-diff-4-1224, the C and C++ packs after gen-seeds-1224's second drawing).
+
+**Figures, arm64** (main's packs; each line read before it was recorded):
+
+- C (100 programs, 20 families, gen.py's 5001-5005), at 9f6b3b89f3's tree with these cures: ci and native-loop 100 of 100
+  equal (7261 native, 81 entered, 286 steps: core.call 169, core.call-indirect 60, core.return(ret) 40, flat.zero 17, the last
+  inits' and mix's); exe 100 of 100; llvm2-native 95 equal, 1 refused by name (floats.5001_5005: direct/vector:
+  llvm.fmuladd.v2f64; 10544 native, 90 entered, 282 steps). native-loop again at 4f1f8e8847 merged: the same line.
+- C++ (100 programs, gen_cpp.py's eh, virt, mptr, life, statics, 5001-5020): own-native and own-eval 100 of 100 at
+  9f6b3b89f3's tree (own-native 10971 native, 808 entered, 18553 steps; flat.load 13784, eh's 8158 of them); own-native's
+  sample at 4f1f8e8847 merged (a file a family, 50 programs) the same kinds; clang0-native, clang0-eval, clang2-native and
+  clang2-eval 100 of 100 each at 4f1f8e8847 merged (clang2-native's kinds add flat.copy).
+- flat-diff, seeds 300-309 of its 11 families by ci and native-loop at 9f6b3b89f3's tree: 0 faults; the sample at 4f1f8e8847
+  merged (300 and 305) within each family's kinds.
+- wasm-diff, seeds 300-319 of ctl, mem, num, flow, exn on the flat route: 623 verdicts equal, `random wasm` :arm64 held in all
+  five; the sample (300, 305, 310, 315) held.
+- mlir-flat diff, seeds 301-315 of int, scf, cf, memref, vector, linalg, float: all equal, 0 refused; int, scf and cf 11 to 14
+  steps of core.*; float 692 (core.call 614, num.conv 32, num.float 44); memref, vector and linalg flat.load 1307, 1351 and 2679
+  beside flat.store and flat.load-bits.
+- crt-diff (main's gen_crt.py 53e1f560 list: all.1_15; its controls maps.1_15) natively at 0d8f2781f2 (083f700143
+  merged): 14 equal, 1 by a named limit (user-space-top), 0 differ; 15240 native, 38623 entered, 79713 steps (core.call 47723,
+  core.return(ret) 29230, core.call-indirect 589, flat.load 1453, flat.store 539, flat.load-bits 178, flat.copy 1). Its
+  controls: held; the emptied table's image equal (13, and 2 by a named limit) and caught by a kind not recorded (7,046,554
+  steps); the judge's eight and the list's five as before; python3 never called.
+- The managed packs (Scheme, Haskell, JS: own, eval, compiled), 100 of 100 each road, at 9f6b3b89f3's tree.
+- Rust: the pack's 20 programs threw at c-name, all, before its cure (BACKEND-PILOT.md §34.10); after it, main's small pack
+  (5 programs, rd7301 to rd7333 by 8, gen.py efcc4243) at 0d8f2781f2: the runtime 120 units emitted (21326 external names, 358
+  absent, 337 s), the 5 modules ok and run, each status 0 and the pack's output, natively 27366 functions (own or, of a unit,
+  all), 0 refused; its floor: 598 entered, 6675 steps (core.call 972, core.return(ret) 534, flat.load 3917, flat.store 464,
+  flat.load-bits 193, core.call-indirect 6 in line and 587 cut, every cut past 64), recorded as observed; the list's five
+  controls ok (2140 s). Then, by llvm-native-from alone on that run's nodes, recorded: the floor held; floor-empty, rd7301's
+  unit emitted without every kind, its output the pack's and its floor caught by a kind not recorded (12 min, its emit most).
+
+**arm64's loads and stores in the allocator.** memref's, vector's and linalg's flat.load and flat.store steps, and C++'s, sit in
+musl's malloc (alloc_group, queue, enframe, get_meta, calloc). By reading: access-window! (arbace/kernel/native/arm64.ae) tests
+in line the three windows held in registers, the stack's, the data's and the heap's, and the two spare windows (n/spare-windows,
+the context's words 29 to 34) only in the allocator's cold code (n/*cold*, set by `--regs block` or `loop`); these roads emit
+with `--regs off` (native.ae's default unless CORE_KERNEL_REGS), so an access to a fourth writable slab, malloc's mapped groups,
+takes the slow exit: an evaluator step. Not reduced here. Why amd64's runs show none is not known: the run under
+CORE_KERNEL_REGS=loop that would tell was not made.
+
+Built as recommended, not ruled by the user.
+
+**amd64's lines (2026-12-24, at fbd9a055a7's tree; recorded from the runs' observed lines, no run repeated after the record).**
+Recorded: `random c-diff native-loop` and `llvm2-native`, `random flat-diff` of the 11 families, `random mlir-flat diff` int,
+scf and cf. No amd64 line yet, so these roads fail there by "no record" (there is no older line, and no step of the gate runs
+them): cpp-diff's three, mlir-flat diff's memref, vector, linalg and float, crt-diff, the Rust pack; the final proofs renew them,
+each run followed by `bin/core-kernel native-floor renew --rise FILE KEY` (all under bin/heavy-lock):
+
+- `bin/core-kernel cpp-diff --roads own-native,own-eval --family eh,virt,mptr,life,statics --seeds 5001-5020 --bundle 10`, then
+  the roads `clang0-native,clang0-eval,clang2-native,clang2-eval`; FILE `.tmp/core-kernel/cpp-diff/native-floor.observed` (keep the
+  first run's before the second), KEY `random cpp-diff own-native`, `... clang0-native`, `... clang2-native`.
+- `bin/core-kernel mlir-flat diff FAM 301 15 15`; FILE `.tmp/core-mlirflat/diff/FAM-301/native-floor.observed`, KEY `random
+  mlir-flat diff FAM`, FAM memref, vector, linalg, float.
+- `bin/core-kernel crt-diff --roads native --seeds 1-15 --jobs 3`; FILE `.tmp/core-kernel/crt-diff/native-floor.observed`, KEY
+  `random crt-diff native`.
+- `CORE_KERNEL_WORK=.tmp/core-kernel/llvm-native-rspack bin/core-kernel llvm-native --runtime --from .tmp/a64pack/rust-small`
+  (the main checkout's pack); FILE `native-floor.observed` of that work directory, KEY `random llvm-native rust-pack`.
+
+Not run on amd64 either: the floor controls after the records (c-diff, cpp-diff, flat-diff, crt-diff `--controls`).
+
 ## 59. Real programs' IR through the direct emission (llvm-direct-real-1223)
 
 §57's IR (clang 23.1.5 at the pin, mach-real-clang's flags; floats.c, the three spins, zlib 1.2.11 and Lua 5.4.4) taken by the
@@ -38799,3 +38903,26 @@ a compound literal nothing uses is a value, evaluated for its effects (rustc's E
 
 The order of an assignment's place and value (`arr[ix] = fi () + 1`), left here, is c-assign-order-1224's (doc/c/SPEC.md §13.3). Built as
 recommended, not ruled: `__atomic_test_and_set` of a char holding neither 0 nor 1 answers 1, where gcc gives the byte.
+
+## 63. The options a driver takes (options-silent-1224)
+
+An option that changes what a program means is modelled, or refused by its name; none is dropped (the coordinator's class, after
+-traditional-cpp; built as recommended, not ruled by the user). C had this since its allow-list (arbace.repr.c.host/option-rules).
+
+- **C++**: `unread-options` of arbace.repr.cpp.host names the options C's list calls modelled that C++'s own readers did nothing with, each
+  by route (`:pp`, `:read`, `:run`) and by the standards at which it is not the default: -funsigned-char, -f[no-]char8_t, -faligned-new and
+  -fsized-deallocation in every spelling, -fconcepts below C++20, -isystem and -idirafter, -fno-elide-constructors, -ftrapv, ...
+  `read-options` reads a line as gcc's driver does (aliases, separate arguments, the last of a family) and gives the refusals; the
+  preprocessor, the native read and the code generator ask it. -Os and -Oz define __OPTIMIZE_SIZE__. The run lists keep these options.
+- **The standard decides the allocation functions**: the sized forms of operator delete are usual ones from C++14, the aligned forms
+  of new and delete from C++17. Each standard had called both (rows silent/std-alloc-11, -14, -17).
+- **Haskell**: `assert` is `assertError` where GHC checks it (header.ae's `asserts-checked?`: -O and -fignore-asserts not), as
+  GHC.Tc.Gen.Head's tcInferId replaces it (typecheck.ae's checked-assert; the call stack's entry stays named assert): `assert False x` was `x`.
+  The own libraries above base are compiled with their asserts ignored, as GHC's installed ones (libcheck.ae's unit-flags); ghc-internal and
+  base check them, as GHC's -O0 reference does. A do block of more than one statement under ApplicativeDo is refused, and so are -F, -pgmF, -fplugin,
+  -prof, -fhpc, -forig-thunk-info, -finfo-table-map and -fcheck-prim-bounds, on the command line or in OPTIONS_GHC.
+- **Readers**: `repr-rust read` (--cfg, -Z, -C), `rsi run --front mir` (any option of rustc, any edition but 2024), `repr-ocaml read` and
+  `repr-mlir read|print` refuse an option they do not have.
+
+test/gate/options-silent-test.bash holds each, with a control. Limits: Python's -S is taken and does nothing (sys.flags.no_site stays 0,
+the site's builtins stay), and goi runs a program of $GOROOT/test as written whatever -gcflags or -tags its action gives (GOI-SPEC.md says so).

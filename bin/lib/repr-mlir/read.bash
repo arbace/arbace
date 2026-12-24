@@ -123,7 +123,18 @@ read_run() { # LEVEL RESULTS WORK MODES args...
 }
 
 case $read_verb in
-  read|print) arbace_tool -m arbace.repr.mlir "$read_verb" "$@" ;;
+  read|print)
+    # options-silent-1224: an option neither verb has (mlir-opt's, a pass) was dropped in silence
+    read_skip=
+    for a in "$@"; do
+      [ -z "$read_skip" ] || { read_skip=; continue; }
+      case $read_verb:$a in
+        *:-o|*:--marker) read_skip=1 ;;
+        *:--full|read:--whole|print:--generic|print:--canonical) ;;
+        *:-*) echo "repr-mlir $read_verb: option $a: not modelled" >&2; exit 2 ;;
+      esac
+    done
+    arbace_tool -m arbace.repr.mlir "$read_verb" "$@" ;;
   roundtrip) read_run roundtrip "$root/test/mlir/read-results.edn" "$root/.tmp/repr-mlir/rt" "full attr" "$@" ;;
   check) read_run lex "$root/test/mlir/lex-results.edn" "$root/.tmp/repr-mlir/lex" "lex" "$@" ;;
 esac
