@@ -617,20 +617,23 @@
 (def ^:dynamic *this-val* nil) ; an aggregate's default member initializer: [*f* the aggregate's address], its `this` in that function
 (def ^:dynamic *opaque* {})  ; GNU's x ?: y: the opaque values bound ({id operand}: a glvalue's address or a scalar's value)
 
-(defn- extend-root
-  "The expression whose temporary a reference bound to the glvalue `e` extends: `e` itself, or the object whose
-  subobject (a member, a base, an element of an array member) `e` designates."
+(defn- extend-roots
+  "The expressions whose temporaries a reference bound to the glvalue `e` extends: `e` itself, or the object whose
+  subobject (a member, a base, an element of an array member) `e` designates; of ?: each arm's (cpp-cond-temporary-1224)."
   [e]
   (loop [e e]
     (case (:op e)
+      ;; ([class.temporary]/6.8, `const T &k = n ? static_cast<const T &>(mk()) : c;`: the arm that ran left a temporary, which had
+      ;; ended with the declaration)
+      :cond (into (extend-roots (:then e)) (extend-roots (:else e)))
       :field (recur (:obj e))
       ;; a cast without a user-defined conversion to a glvalue of the operand's object ([class.temporary]/6.6, CWG1376: g++.dg's
       ;; cpp0x/rv-life.C, static_cast<T&&>(T()) extends the temporary; cpp-90)
       (:base-lv :derived-lv :reinterpret-lv) (recur (:e e))
-      :deref (let [p (:e e)] (if (= :ptradd (:op p)) (recur (:p p)) e))
+      :deref (let [p (:e e)] (if (= :ptradd (:op p)) (recur (:p p)) [e]))
       :decay (recur (:e e))
       :comma (recur (:r e))
-      e)))
+      [e])))
 
 ;; cpp-diff-1223: the temporaries a declaration extends ([class.temporary]/6, [dcl.init.list]/6: a reference's, those bound by the
 ;; reference members of an aggregate initialized from a list, an initializer_list's array, and theirs), the initializer's and
@@ -645,12 +648,13 @@
               (case (:op e)
                 (:temp-obj :temp) (walk (:init e))
                 :comma (object (:r e))
+                :cond (do (object (:then e)) (object (:else e)))
                 :std-init-list (do (add! e) (run! walk (:items e)))
                 nil))
             (walk [i]
               (when (map? i)
                 (case (:i i)
-                  :bind (let [e (extend-root (:e i))] (add! e) (object e))
+                  :bind (doseq [e (extend-roots (:e i))] (add! e) (object e))
                   :bind-temp (do (add! i) (walk (:init i)))
                   :list (when-not (:parens i) (run! walk (:items i)))
                   :zero-then (walk (:then i))
@@ -733,6 +737,24 @@
         (doseq [i (range (dec n) -1 -1)] (call-dtor! cid (offset! (:array c) (* i sz)))))
       (call-dtor! (:cls c) (:addr c) (:vtt c)))))))
 
+(defn- flagged!
+  "The cleanup `c` of a temporary that a conditional branch makes, run only where the branch ran."
+  [c]
+  (let [fl (alloca! 'i8 1)]
+    (swap! *f* update :entry-stores conj (list 'store ['i8 0] ['ptr fl] :align 1))
+    (emit! (list 'store ['i8 1] ['ptr fl] :align 1))
+    (assoc c :flag fl)))
+
+(declare at-exit!)
+
+(defn- extend-cleanup!
+  "The cleanup `c` of a temporary extended to its reference's life; one that an arm of ?: makes under its flag, or, a static reference's,
+  registered in the arm (cpp-cond-temporary-1224)."
+  [c]
+  (cond (zero? (long *cond*)) (swap! *extend* conj c)
+        *static* (at-exit! c)
+        :else (swap! *extend* conj (flagged! c))))
+
 (defn- push-temp-cleanup!
   "A temporary's destruction at the full-expression's end (a lifetime-extended one's at its reference's, a conditional one's under
   its flag): `cid` a class id, or (cpp-headers-6-1224) an array type, whose innermost elements of a class with a destructor that does
@@ -744,12 +766,8 @@
                  (when-let [k (elem-class cid)] {:array addr :n (quot (long (abi/size-of cid)) (long (abi/size-of {:k :class :id k}))) :cls k})
                  (when (nontrivial-dtor? cid) {:addr addr :cls cid}))]
     (cond
-      (and x (extended? x)) (swap! *extend* conj c)
-      (pos? (long *cond*))
-      (let [fl (alloca! 'i8 1)]
-        (swap! *f* update :entry-stores conj (list 'store ['i8 0] ['ptr fl] :align 1))
-        (emit! (list 'store ['i8 1] ['ptr fl] :align 1))
-        (swap! *temps* conj (assoc c :flag fl)))
+      (and x (extended? x)) (extend-cleanup! c)
+      (pos? (long *cond*)) (swap! *temps* conj (flagged! c))
       :else (swap! *temps* conj c))))
 
 (defn- temp-key
@@ -2510,7 +2528,10 @@
         (when (and (pos? n) (nontrivial-dtor? cid))
           (let [c {:array arr :n n :cls cid}]
             ;; a declared std::initializer_list's array lives as long as it ([dcl.init.list]/6)
-            (if (extended? e) (swap! *extend* conj c) (swap! *temps* conj c)))))
+            (cond (extended? e) (extend-cleanup! c)
+                  ;; (cpp-cond-temporary-1224: an arm's array, under its flag; before, destroyed though the arm had not run)
+                  (pos? (long *cond*)) (swap! *temps* conj (flagged! c))
+                  :else (swap! *temps* conj c)))))
       (emit! (list 'store ['ptr arr] ['ptr addr] :align 8))
       (emit! (list 'store ['i64 n] ['ptr (offset! addr 8)] :align 8)))
     (if (#{:lv :xv} (:cat e))
