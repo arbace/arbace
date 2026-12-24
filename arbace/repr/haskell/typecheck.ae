@@ -2673,6 +2673,9 @@
 (defn- ovl-lists?
   "HF10-P54 (a): OverloadedLists on, and IsList's interface loaded (a module that never imports it keeps its lists)"
   []
+  ;; (haskell-words-1224: under both, the fromListN and toList in scope; they were plain lists in silence)
+  (when (and (contains? *exts* "OverloadedLists") (contains? *exts* "RebindableSyntax"))
+    (error! "OverloadedLists under RebindableSyntax: the fromListN in scope: not modelled"))
   (and (contains? *exts* "OverloadedLists") (not (contains? *exts* "RebindableSyntax"))
        (contains? @*genv* (ext-name "var" is-list-m "fromListN"))))
 
@@ -2696,22 +2699,49 @@
   (FMA_ConstantFold's `fmadd @Float 1 0 -0`: GHC's negOp leaves negateFloat# 0.0# unfolded, so fmaOne's 0.0 + z is z,
   -0.0; read as the literal 0 it folded to +0.0); the positive literal, which the caller negates, else nil"
   [e v]
-  (let [ol (arg v 2) val (when (seq? ol) (arg ol 2)) x (when (seq? val) (arg val 1))
-        zero? (fn [n] (and (number? n) (== 0 n)))]
-    (when (and (seq? x) (true? (nth x 2 nil))
-               (case (con val)
-                 HsIntegral (let [n (nth x 3 nil)] (or (zero? n) (and (string? n) (re-matches #"-?0+" n))))
-                 HsFractional (let [r (nth x 3 nil)] (and (seq? r) (zero? (nth r 1 nil))))
-                 false))
-      (let [x2 (apply list (assoc (vec x) 2 false))
+  (let [ol (arg v 2) val (when (seq? ol) (arg ol 2)) x (when (seq? val) (arg val 1))]
+    (when (rename/neg-zero-lit? val)
+      ;; (haskell-words-1224: the text's sign too, which lit-core took a fractional's value from: -0.0 was negated twice)
+      (let [src (nth x 1) txt (when (seq? src) (str (second src)))
+            x2 (apply list (assoc (vec x) 2 false 1 (if (and txt (str/starts-with? txt "-")) (list 'src (subs txt 1)) src)))
             val2 (apply list (assoc (vec val) 1 x2))
             ol2 (apply list (assoc (vec ol) 2 val2))
             sp (when (L? e) (lsp e))]
         (list 'L sp (apply list (assoc (vec v) 2 ol2)))))))
 
+(declare integer-lit-core fl-ratio)
+
+(defn- rebound-lit
+  "haskell-words-1224: RebindableSyntax's literal whose conversion F in scope is not the standard one (ol_rebindable): F applied
+  to the literal's core C of type T (GHC.Tc.Utils.Instantiate's newNonTrivialOverloadedLit); [type core]"
+  [env f t c]
+  (let [[tf cf] (var-occ env f) a (fresh-meta)]
+    (unify tf (fn-ty t a))
+    [a (app* cf [c])]))
+
+(defn- lit-conversion
+  "The conversion's name the renamer put on a literal's node (the first of NODES with it) when it is not MODULE's OCC, else nil"
+  [nodes module occ]
+  (let [std (ext-name "var" module occ) n (some #(implicit-name % occ nil) (filter seq? nodes))]
+    (when (and n (not= n std)) n)))
+
+(defn- rebound-overlit
+  "The literal val as its rebound conversion gives it, [type core], or nil: the standard one's"
+  [env val nodes]
+  (when (contains? *exts* "RebindableSyntax")
+    (let [ival (when (= 'HsFractional (con val)) (when (contains? *exts* "NumDecimals") (rename/integral-fl (arg val 1))))
+          integer (con-ty tc-integer)]
+      (if (or ival (= 'HsIntegral (con val)))
+        (when-let [f (lit-conversion nodes "GHC.Internal.Num" "fromInteger")]
+          (rebound-lit env f integer (integer-lit-core (if ival (str ival) (nth (arg val 1) 3)))))
+        (when-let [f (lit-conversion nodes "GHC.Internal.Real" "fromRational")]
+          (rebound-lit env f [:tc (ext-name "tc" "GHC.Internal.Real" "Ratio") [integer]] (fl-ratio (arg val 1))))))))
+
 (defn- overlit
-  "An overloaded literal: its type a fresh meta constrained by Num (Fractional), the core resolved at the end"
-  [v]
+  "An overloaded literal: its type a fresh meta constrained by Num (Fractional), the core resolved at the end; node: a pattern's,
+  which holds the names the renamer gave the literal"
+  [env v & [node]]
+  (or (rebound-overlit env (arg (arg v 2) 2) [(arg v 2) node])
   (let [ol (arg v 2) val (arg ol 2) a (fresh-meta)
         ;; NumDecimals: an integral fractional literal is an integral one (rnOverLit's generalizeOverLitVal)
         ival (when (and (= 'HsFractional (con val)) (contains? *exts* "NumDecimals")) (rename/integral-fl (arg val 1)))]
@@ -2727,7 +2757,7 @@
                          fr (implicit-name ol "fromRational" (ext-name "var" "GHC.Internal.Real" "fromRational"))
                          ev (want! [cls-fractional [a]])]
                      [a (list 'olit :frac fl a ev fr)])
-      [(fresh-meta) (list 'lit "?")])))
+      [(fresh-meta) (list 'lit "?")]))))
 
 (defn- prim-ty [o] [:tc (ext-name "tc" "GHC.Internal.Prim" o) []])
 
@@ -2747,17 +2777,18 @@
   "HF10-P54 (a): a string literal under OverloadedStrings (GHC.Rename.Expr's rnExpr and GHC.Rename.Pat's rnPatAndThen
   make it an HsOverLit's HsIsString, a pattern's an NPat)"
   [v]
-  (and (contains? *exts* "OverloadedStrings") (seq? (arg v 2)) (= 'HsString (con (arg v 2)))
-       (not (contains? *exts* "RebindableSyntax"))))
+  (and (contains? *exts* "OverloadedStrings") (seq? (arg v 2)) (= 'HsString (con (arg v 2)))))
 
 (defn- ovl-string
   "HF10-P54 (a): an overloaded string literal (GHC.Tc.Utils.Instantiate's newOverloadedLit of HsIsString): its type a
   fresh meta constrained by IsString, the core fromString of the String literal, resolved at the end (lit-core :str)"
-  [v]
+  [env v]
+  (if-let [f (lit-conversion [v] "GHC.Internal.Data.String" "fromString")]
+    (rebound-lit env f (list-ty (con-ty tc-char)) (second (hslit v)))
   (let [a (fresh-meta)
         fs (implicit-name v "fromString" (ext-name "var" "GHC.Internal.Data.String" "fromString"))
         ev (want! [(ext-name "tc" "GHC.Internal.Data.String" "IsString") [a]])]
-    [a (list 'olit :str (arg (arg v 2) 2) a ev fs)]))
+    [a (list 'olit :str (arg (arg v 2) 2) a ev fs)])))
 
 (defn- hslit [v]
   (let [l (arg v 2)]
@@ -4008,6 +4039,18 @@
 
 (declare infer*)
 
+(defn- negate-of
+  "The implicit names of a negative zero's NegApp: the negate in scope the renamer put on the literal (RebindableSyntax), or nil"
+  [v]
+  (when-let [n (implicit-name (arg v 2) "negate" nil)] (list 'rn/implicit [n] [nil])))
+
+(defn- rebound-if
+  "haskell-words-1224: if under RebindableSyntax with an ifThenElse in scope: ifThenElse applied to the three (GHC.Rename.Expr's
+  rnExpr of HsIf); [type core], checked against expected when given"
+  [env e v ite expected]
+  (let [sp (when (L? e) (lsp e))]
+    (tc-app env (list 'L sp (list 'HsVar nil (list 'L sp (list 'rn/name ite)))) [(arg v 2) (arg v 3) (arg v 4)] expected)))
+
 (defn infer
   "An expression's type and core"
   [env e]
@@ -4041,14 +4084,14 @@
       HsApp (let [[h args] (app-spine v)] (tc-app env h args nil))
       OpApp (tc-app env (arg v 3) [(arg v 2) (arg v 4)] nil)
       NegApp (let [[t c] (infer env (arg v 2))
-                   [tn cn] (var-occ env (ext-name "var" "GHC.Internal.Num" "negate"))
+                   [tn cn] (var-occ env (implicit-name v "negate" (ext-name "var" "GHC.Internal.Num" "negate")))
                    r (fresh-meta)]
                (unify tn (fn-ty t r))
                [r (app* cn [c])])
       HsPar (infer env (arg v 2))
       HsPragE (infer env (arg v 3))
-      HsOverLit (if-let [pz (neg-zero-overlit e v)] (infer env (list 'L (when (L? e) (lsp e)) (list 'NegApp nil pz))) (overlit v))
-      HsLit (if (ovl-string? v) (ovl-string v) (hslit v))
+      HsOverLit (if-let [pz (neg-zero-overlit e v)] (infer env (list 'L (when (L? e) (lsp e)) (list 'NegApp (negate-of v) pz))) (overlit env v))
+      HsLit (if (ovl-string? v) (ovl-string env v) (hslit v))
       ;; HF10-P54 (a): PostfixOperators' left section (e op) is op e (GHC.Tc.Gen.Expr's SectionL, its postfix_ops)
       SectionL (if (contains? *exts* "PostfixOperators")
                  (tc-app env (arg v 3) [(arg v 2)] nil)
@@ -4072,10 +4115,11 @@
                    r (fresh-meta)
                    [t c] (binding [*match-span* (lsp e)] (infer-matches env (arg v 3) {:scrut [ts cs] :res r}))]
                [t c])
-      HsIf (let [[tc cc] (infer env (arg v 2)) [tt ct] (infer env (arg v 3)) [te ce] (infer env (arg v 4))]
+      HsIf (if-let [ite (implicit-name v "ifThenElse" nil)] (rebound-if env e v ite nil)
+           (let [[tc cc] (infer env (arg v 2)) [tt ct] (infer env (arg v 3)) [te ce] (infer env (arg v 4))]
              (unify tc (con-ty tc-bool)) (unify tt te)
              [tt (list 'case cc (fresh-lv "wild") [(list 'alt (ext-name "data" "GHC.Internal.Types" "False") [] ce)
-                                                   (list 'alt (ext-name "data" "GHC.Internal.Types" "True") [] ct)])])
+                                                   (list 'alt (ext-name "data" "GHC.Internal.Types" "True") [] ct)])]))
       HsLet (let [sb (atom [])
                   [env1 binds] (binding [*strict-binds* {:atom sb :level (inc *level*)}] (tc-local-binds env (arg v 2)))
                   [t c] (with-ips env1 (infer env1 (arg v 3)))
@@ -4335,15 +4379,17 @@
       ;; GHC.Internal.Num defines above it)
       HsOverLit (if-let [pz (neg-zero-overlit e v)]
                   ;; (negate checked against t: its argument the positive literal checked against t, so the short cut applies)
-                  (let [[tn cn] (var-occ env (ext-name "var" "GHC.Internal.Num" "negate"))]
-                    (unify tn (fn-ty t t))
-                    (app* cn [(check-expr env pz t)]))
+                  (let [std (ext-name "var" "GHC.Internal.Num" "negate") nn (implicit-name (arg v 2) "negate" std) [tn cn] (var-occ env nn)]
+                    (if (= nn std)
+                      (do (unify tn (fn-ty t t)) (app* cn [(check-expr env pz t)]))
+                      (let [[ta ca] (infer env pz)] (unify tn (fn-ty ta t)) (app* cn [ca]))))
                  (let [ol (arg v 2) val (arg ol 2)
                       tn (let [x (expand (zonk tp))] (when (= :tc (first x)) (second x)))
                       ;; (RebindableSyntax's literal is its fromInteger's: the renamer's implicit name of any literal, the
                       ;; standard fromInteger too, made every literal look rebindable, so the short cut never applied: Data.Char's
                       ;; 9 :: Word was fromInteger's, GHC.Internal.Bignum.Integer's literals wanted the Num Integer it cannot have)
-                      rebindable? (contains? *exts* "RebindableSyntax")
+                      ;; (haskell-words-1224: GHC's ol_rebindable, the name in scope another than the standard one)
+                      rebindable? (or (lit-conversion [ol] "GHC.Internal.Num" "fromInteger") (lit-conversion [ol] "GHC.Internal.Real" "fromRational"))
                       int? (= 'HsIntegral (con val))
                       tc-word (ext-name "tc" "GHC.Internal.Types" "Word")
                       ;; (lane 2, 2026-11-20: shortCutLit's go_integral takes Int only in platformInIntRange and Word only in
@@ -4356,7 +4402,7 @@
                       int-range? (fn [] (in-range? Long/MIN_VALUE Long/MAX_VALUE))
                       word-range? (fn [] (in-range? 0 (.subtract (.shiftLeft java.math.BigInteger/ONE 64) java.math.BigInteger/ONE)))]
                   (cond
-                    (or rebindable? (nil? tn)) (let [[t1 c] (overlit v)] (unify t1 t) c)
+                    (or rebindable? (nil? tn)) (let [[t1 c] (overlit env v)] (unify t1 t) c)
                     (and int? (= tn tc-word) (word-range?))
                     (list 'app (list 'v (ext-name "var" "GHC.Internal.Types" "W#")) [(list 'lit (str (nth (arg val 1) 3) "##"))])
                     (and int? (or (contains? #{tc-integer tc-float tc-double} tn) (and (= tn tc-int) (int-range?))))
@@ -4364,17 +4410,18 @@
                     (and (not int?) (contains? #{tc-float tc-double} tn) (= 'HsFractional (con val))
                          (let [e (nth (arg val 1) 4 0)] (and (number? e) (<= -100 e 100))))
                     (lit-core :frac (arg val 1) tp nil nil)
-                    :else (let [[t1 c] (overlit v)] (unify t1 t) c))))
+                    :else (let [[t1 c] (overlit env v)] (unify t1 t) c))))
       HsApp (let [[h args] (app-spine v)] (second (tc-app env h args t)))
       OpApp (second (tc-app env (arg v 3) [(arg v 2) (arg v 4)] t))
       HsCase (let [[ts cs] (infer env (arg v 2))]
                (second (binding [*match-span* (lsp e)] (infer-matches env (arg v 3) {:scrut [ts cs] :res t}))))
-      HsIf (let [[tc cc] (infer env (arg v 2))
+      HsIf (if-let [ite (implicit-name v "ifThenElse" nil)] (second (rebound-if env e v ite t))
+           (let [[tc cc] (infer env (arg v 2))
                  _ (unify tc (con-ty tc-bool))
                  ct (check-expr env (arg v 3) t)
                  ce (check-expr env (arg v 4) t)]
              (list 'case cc (fresh-lv "wild") [(list 'alt (ext-name "data" "GHC.Internal.Types" "False") [] ce)
-                                                (list 'alt (ext-name "data" "GHC.Internal.Types" "True") [] ct)]))
+                                                (list 'alt (ext-name "data" "GHC.Internal.Types" "True") [] ct)])))
       HsLet (let [sb (atom [])
                   [env1 binds] (binding [*strict-binds* {:atom sb :level (inc *level*)}] (tc-local-binds env (arg v 2)))
                   c (with-ips env1 (check-expr env1 (arg v 3) t))
@@ -4867,7 +4914,7 @@
       ;; negate applied to it (tcNPat's neg_lit) for the equality
       NPat (let [eqn (implicit-name v "==" (ext-name "var" "GHC.Internal.Classes" "=="))
                  [te ce] (var-occ env eqn)
-                 [lt lc] (overlit (list 'HsOverLit nil (lval (arg v 2))))
+                 [lt lc] (overlit env (list 'HsOverLit nil (lval (arg v 2))) v)
                  neg? (and (seq? (arg v 3)) (= 'Just (first (arg v 3))))
                  lc (if neg?
                       (let [[tn cn] (var-occ env (implicit-name v "negate" (ext-name "var" "GHC.Internal.Num" "negate")))]
@@ -4881,7 +4928,7 @@
       ;; (==) at the scrutinee's type and the literal fromString's
       LitPat (if (ovl-string? v)
                (let [[te ce] (var-occ env (implicit-name v "==" (ext-name "var" "GHC.Internal.Classes" "==")))
-                     [lt lc] (ovl-string v)]
+                     [lt lc] (ovl-string env v)]
                  (unify lt t)
                  (unify te (fn-ty t (fn-ty t (con-ty tc-bool))))
                  [env (list 'plit ce lc t)])
@@ -4890,7 +4937,7 @@
       ;; as instStupidTheta, its evidence unused; GHC.HsToCore.Match's matchNPlusK: x >= k, then n = x - k) as the view
       ;; pattern ((\x -> (x >= k, x - k)) -> (True, n))
       NPlusKPat (let [n (nm (arg v 2))
-                      [lt lc] (overlit (list 'HsOverLit nil (lval (arg v 3))))
+                      [lt lc] (overlit env (list 'HsOverLit nil (lval (arg v 3))) v)
                       [tg cg] (var-occ env (implicit-name v ">=" (ext-name "var" "GHC.Internal.Classes" ">=")))
                       [tm cm] (var-occ env (implicit-name v "-" (ext-name "var" "GHC.Internal.Num" "-")))
                       x (fresh-lv "nk")]
@@ -5208,14 +5255,15 @@
 
 (defn- restricted?
   "The monomorphism restriction's rule 1 applies to a group without signatures: a pattern binding, or a
-  function binding without arguments"
+  function binding without arguments; not under NoMonomorphismRestriction (haskell-words-1224: nothing read it)"
   [binds]
+  (when-not (contains? *exts* "NoMonomorphismRestriction")
   (some (fn [b] (let [v (lval b)]
                   (case (con v)
                     PatBind true
                     FunBind (zero? (count (lval (arg (lval (first (lval (arg (arg v 3) 2)))) 3))))
                     false)))
-        binds))
+        binds)))
 
 (defn- dict-param
   "A dictionary parameter for a predicate; hs-own-stg-2 (a): its type the class applied ([:tc CLASS ARGS]), so the Simplifier
@@ -5393,8 +5441,9 @@
       ListPat (when-let [es (all (arg v 2))] (L* (list 'ExplicitList nil es)))
       SumPat (when-let [e (pat->expr (arg v 2))] (L* (list 'ExplicitSum nil (arg v 3) (arg v 4) e)))
       LitPat (L* (list 'HsLit nil (arg v 2)))
-      NPat (let [e (L* (list 'HsOverLit nil (lval (arg v 2))))]
-             (if (and (seq? (arg v 3)) (= 'Just (first (arg v 3)))) (L* (list 'NegApp nil e)) e))
+      NPat (let [names (first (filter #(and (seq? %) (= 'rn/implicit (first %))) v)) ; (the literal's and negate's, on the pattern)
+                 e (L* (list 'HsOverLit nil (cond-> (lval (arg v 2)) names (concat [names]))))]
+             (if (and (seq? (arg v 3)) (= 'Just (first (arg v 3)))) (L* (list 'NegApp names e)) e))
       nil)))
 
 (def ^:dynamic *patsyn-builders* nil) ; atom [(fn [env] binding)...]: the builders to check after the module's bindings
@@ -7396,7 +7445,9 @@
       ;; (an overloaded string at another type keeps its (==): T3382's "hello" at Int, its IsString Int's fromString)
       (if (and (= :tc (first t)) (contains? #{"Int" "Word" "Char" "Double" "Float"} (occ (second t)))
                (contains? #{"GHC.Internal.Types"} (nmod (second t)))
-               (not (and (seq? (nth c 2)) (= 'olit (first (nth c 2))) (= :str (second (nth c 2))))))
+               (not (and (seq? (nth c 2)) (= 'olit (first (nth c 2))) (= :str (second (nth c 2)))))
+               ;; (haskell-words-1224: a rebound literal is compared by its (==): tidyNPat asks OverLitTc False)
+               (let [l (nth c 2) l (if (and (seq? l) (= 'nolit (first l))) (nth l 2) l)] (and (seq? l) (= 'olit (first l)))))
         (let [l (nth c 2)
               ;; queue 352: a negative literal pattern's literal (nolit NEGATE LIT) negated here, as tidyNPat's mb_int_lit
               ;; and mb_rat_lit negate the value

@@ -426,7 +426,7 @@
              (if (and (not nofix) assoc-r)
                (let [new (mk-opapp (:arg e1) op fix2 e2)
                      loc' (combine (:sp (:arg e1)) (:sp e2))]
-                 {:t :neg :arg (assoc new :sp loc')})
+                 {:t :neg :arg (assoc new :sp loc') :neg (:neg e1)})
                default))
       (do (when (= :neg (:t e2))
             (when-not (second (compare-fixity fix2 negate-fixity))
@@ -588,16 +588,37 @@
         (when (zero? (.signum ^java.math.BigInteger r))
           (if (or (true? neg) (= 'True neg)) (.negate ^java.math.BigInteger q) q))))))
 
-(defn- lit-name [env val]
-  (when-not (contains? *exts* "RebindableSyntax")
-    (case (con val)
-      HsIntegral (ext-name "var" "GHC.Internal.Num" "fromInteger")
-      ;; NumDecimals: an integral fractional literal is an integral one (generalizeOverLitVal)
-      HsFractional (if (and (contains? *exts* "NumDecimals") (integral-fl (arg val 1)))
-                     (ext-name "var" "GHC.Internal.Num" "fromInteger")
-                     (ext-name "var" "GHC.Internal.Real" "fromRational"))
-      HsIsString (ext-name "var" "GHC.Internal.Data.String" "fromString")
-      nil)))
+(defn- syntax-name!
+  "haskell-words-1224: the name node v's syntax stands for, emitted on it: MODULE's OCC, or under RebindableSyntax the unqualified
+  OCC in scope (GHC.Rename.Env's lookupSyntaxName), a use of it; not in scope, an error"
+  [env v sp module occ]
+  (if (contains? *exts* "RebindableSyntax")
+    (when-let [n (resolve-rdr env (list 'unqual 'var occ))] (use! n) (emit-on! v sp n) n)
+    (let [n (ext-name "var" module occ)] (emit-on! v sp n) n)))
+
+(defn neg-zero-lit?
+  "Whether an overloaded literal's value (HsIntegral IL, HsFractional FL) is a negative zero, lexed as one literal under
+  NegativeLiterals or LexicalNegation (isNegativeZeroOverLit: its value 0 and its neg flag set)"
+  [val]
+  (let [x (when (seq? val) (arg val 1)) zero? (fn [n] (and (number? n) (== 0 n)))]
+    (boolean (and (seq? x) (true? (nth x 2 nil))
+                  (case (con val)
+                    HsIntegral (let [n (nth x 3 nil)] (or (zero? n) (and (string? n) (re-matches #"-?0+" n))))
+                    HsFractional (let [r (nth x 3 nil)] (and (seq? r) (zero? (nth r 1 nil))))
+                    false)))))
+
+(defn- lit-name!
+  "The conversion of an overloaded literal's value val, emitted on node v (rnOverLit); a rebound negative zero's negate too"
+  [env v sp val]
+  (case (con val)
+    HsIntegral (syntax-name! env v sp "GHC.Internal.Num" "fromInteger")
+    ;; NumDecimals: an integral fractional literal is an integral one (generalizeOverLitVal)
+    HsFractional (if (and (contains? *exts* "NumDecimals") (integral-fl (arg val 1)))
+                   (syntax-name! env v sp "GHC.Internal.Num" "fromInteger")
+                   (syntax-name! env v sp "GHC.Internal.Real" "fromRational"))
+    HsIsString (syntax-name! env v sp "GHC.Internal.Data.String" "fromString")
+    nil)
+  (when (and (contains? *exts* "RebindableSyntax") (neg-zero-lit? val)) (syntax-name! env v nil nil "negate")))
 
 (declare rn-pat-shape rn-expr-shape)
 
@@ -712,21 +733,19 @@
                  (rn env2 body)
                  [env2 (leaf sp)])
       LitPat (do (when (and (contains? *exts* "OverloadedStrings") (= 'HsString (con (arg v 2))))
-                   (emit-on! v sp (ext-name "var" "GHC.Internal.Data.String" "fromString"))
-                   (emit-on! v nil (ext-name "var" "GHC.Internal.Classes" "==")))
+                   (syntax-name! env v sp "GHC.Internal.Data.String" "fromString")
+                   (syntax-name! env v nil "GHC.Internal.Classes" "=="))
                  [env (leaf sp)])
-      NPat (do (when-let [n (lit-name env (arg (lval (arg v 2)) 2))] (emit-on! v sp n))
-               (when-not (contains? *exts* "RebindableSyntax")
-                 (emit-on! v nil (ext-name "var" "GHC.Internal.Classes" "=="))
-                 (when (just? (arg v 3)) (emit-on! v nil (ext-name "var" "GHC.Internal.Num" "negate"))))
+      NPat (do (lit-name! env v sp (arg (lval (arg v 2)) 2))
+               (syntax-name! env v nil "GHC.Internal.Classes" "==")
+               (when (just? (arg v 3)) (syntax-name! env v nil "GHC.Internal.Num" "negate"))
                [env (leaf sp)])
       ;; HF10-P50 (a): NPlusKPatterns' n+k (GHC.Rename.Pat's NPlusKPat): n bound, the literal's fromInteger, (>=) and (-)
       NPlusKPat (let [nl (arg v 2) nsp (lsp nl) occ (rdr-occ (lval nl))]
                   (when-not (:patmode env) (pat-binds! occ))
-                  (when-let [n (lit-name env (arg (lval (arg v 3)) 2))] (emit-on! v sp n))
-                  (when-not (contains? *exts* "RebindableSyntax")
-                    (emit-on! v nil (ext-name "var" "GHC.Internal.Classes" ">="))
-                    (emit-on! v nil (ext-name "var" "GHC.Internal.Num" "-")))
+                  (lit-name! env v sp (arg (lval (arg v 3)) 2))
+                  (syntax-name! env v nil "GHC.Internal.Classes" ">=")
+                  (syntax-name! env v nil "GHC.Internal.Num" "-")
                   (case (:patmode env)
                     :lookup (let [n (get (:l env) [:v occ])] (when n (emit-l! nl n)) [env (leaf sp)])
                     :top (let [n (lookup-binder "var" occ)] (when n (emit-l! nl n)) [env (leaf sp)])
@@ -832,8 +851,7 @@
                   opl (arg v 3)]
               (assoc (mk-opapp s1 (assoc (leaf (lsp opl)) :x opl :name n) fix s2) :sp sp))
       NegApp (let [s (rn-expr-shape env (arg v 2))]
-               (when-not (contains? *exts* "RebindableSyntax") (emit-on! v nil (ext-name "var" "GHC.Internal.Num" "negate")))
-               {:t :neg :sp sp :arg s})
+               {:t :neg :sp sp :arg s :neg (syntax-name! env v nil "GHC.Internal.Num" "negate")})
       (do (rn-node env sp v) (leaf sp)))))
 
 (defn rn-expr
@@ -959,7 +977,10 @@
   [env sp v]
   (case (con v)
     (OpApp NegApp) (rn-expr (assoc env :sp sp) (list 'L sp v))
-    OverLit (when-let [n (lit-name env (arg v 2))] (emit-on! v (:sp env) n))
+    OverLit (lit-name! env v (:sp env) (arg v 2))
+    ;; haskell-words-1224: an if under RebindableSyntax is the ifThenElse in scope; without one, GHC-76037 (GHC 9.14.1's run)
+    HsIf (do (when (contains? *exts* "RebindableSyntax") (syntax-name! env v nil nil "ifThenElse"))
+             (doseq [c (rest v)] (rn env c)))
     SectionL (let [e (arg v 2) op (arg v 3)
                    es (rn-expr env e)]
                (check-section! (op-name env op) "l" es)
@@ -1083,7 +1104,7 @@
                                      (let [g (lookup-binder ns occ)] (when (and g (= (name-mod g) *mod*)) g)))]
                       (emit-l! nl n)))))
     HsLit (when (and (contains? *exts* "OverloadedStrings") (= 'HsString (con (arg v 2))))
-            (emit-on! v sp (ext-name "var" "GHC.Internal.Data.String" "fromString")))
+            (syntax-name! env v sp "GHC.Internal.Data.String" "fromString"))
     ;; a field binding outside patterns
     HsFieldBind (rn-fieldbind env v)
     ;; default: the children
@@ -1689,9 +1710,7 @@
     :leaf (rtree (:x s))
     :opapp (list 'L (:sp s) (list 'OpApp (list 'rn/fixity (first (:fix s)) (second (:fix s)))
                                   (build-shape (:l s)) (rtree (:x (:op s))) (build-shape (:r s))))
-    :neg (list 'L (:sp s) (list 'NegApp (if (contains? *exts* "RebindableSyntax")
-                                          (list 'rn/implicit [] [])
-                                          (list 'rn/implicit [(ext-name "var" "GHC.Internal.Num" "negate")] [nil]))
+    :neg (list 'L (:sp s) (list 'NegApp (if-let [n (:neg s)] (list 'rn/implicit [n] [nil]) (list 'rn/implicit [] []))
                                 (build-shape (:arg s))))
     :conop (list 'L (:sp s) (list 'ConPat (list 'rn/fixity (first (:cfix s)) (second (:cfix s)))
                                   (list 'L (:con s) (:con-name s))
@@ -2059,6 +2078,17 @@
                   (coll? x) (doseq [y x] (walk y))))]
         (walk decls)))))
 
+(defn- module-exts
+  "haskell-words-1224: the extensions named in the module (GIVEN), with the two the elaborator asks for as GHC's flags have them
+  (ON, else GIVEN's names alone): StrictData, which Strict implies, and NoMonomorphismRestriction"
+  [given on]
+  (let [on (or on (cond-> (disj given "MonomorphismRestriction")
+                    (not (contains? given "NoMonomorphismRestriction")) (conj "MonomorphismRestriction")
+                    (and (contains? given "Strict") (not (contains? given "NoStrictData"))) (conj "StrictData")))]
+    (cond-> (disj given "StrictData" "NoMonomorphismRestriction")
+      (contains? on "StrictData") (conj "StrictData")
+      (not (contains? on "MonomorphismRestriction")) (conj "NoMonomorphismRestriction"))))
+
 (def ^:private unsafe-modules
   #{"System.IO.Unsafe" "Unsafe.Coerce" "GHC.Base" "GHC.Exts" "GHC.Prim" "GHC.IO" "GHC.IO.Unsafe"})
 
@@ -2168,7 +2198,7 @@
                       :export-list (when export-l (rtree export-l))
                       :exports avails
                       :imports (mapv #(dissoc % :names) imp-infos)
-                      :exts (vec (sort exts))
+                      :exts (vec (sort (module-exts exts *extensions*)))
                       ;; (the data constructors in scope: coerce opens only a newtype whose constructor is)
                       :datacons (set (for [[_ es] @*genv* e es :when (= "data" (name-ns (:name e)))] (:name e)))
                       ;; queue 369: the -f flags of the command line and of the OPTIONS_GHC pragmas, in order (the elaborator's
