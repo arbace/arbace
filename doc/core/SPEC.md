@@ -35147,6 +35147,29 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   `[LNope;` (`constant-name`; `rt-class` names an array descriptor's whole, its cause the element's ClassNotFoundException).
   Rows multiNope, anewArrNope, arrCastNope, arrLdcNope (program `silent-review`, HotSpot's lines, queue fefe28a5d7); control
   `jvm-array-name`.
+  The judges' own lines of `silent-review`, not cured: b2j names the four arrays by their element alone (`Nope`); the JVM
+  crop's runner links Wc when it defines the program's classes, so the program fails whole ("error: NoClassDefFoundError:
+  Nope"), where HotSpot fails at each call.
+- **the format checks at the load** (program `silent-formats`, sil-formats.ae): `load-classes!` ran no format check, so a class
+  file a loader refuses was lowered as it came: flags 0x411 gave InstantiationError, a String ConstantValue on an int field
+  failed the whole program (javaklass's ClassCastException), a method declared twice ran its last. Each class file now passes
+  repr/jvm/checks at :link (`format-error`: JVMS 4.8 and 5.3.5's ClassFormatError, UnsupportedClassVersionError and
+  NoClassDefFoundError, the verifier's format checks' VerifyError, all in HotSpot's texts, arbace.repr.jvm.checks' table), and
+  a class that fails is never lowered, its error thrown at each instruction resolving it (`load-error`'s first step, before
+  the loading's linkage checks). Rows badFlags, cvType, dupMethod (HotSpot's lines, queue 516af5b137, the classes renamed);
+  control `jvm-format` (the program's whole failure).
+- **invokeinterface's count and fourth byte, invokedynamic's third and fourth** (verifier.cpp:2633-2655, at the type checking
+  of the instruction): `invoke-operand-error`, at the class's linking after its catch types, VerifyError with HotSpot's
+  Exception Details (ErrorContext::details: the Location, the Reason, the Bytecode in outputStream::print_data's hex dump, the
+  Exception Handler Table); a method with a StackMapTable is refused by name, its details printing the frames, which the
+  lowering does not (`[:refuse WHY]`, an UnsupportedOperationException at each instruction resolving the class). The type
+  checking before the instruction is not made: a method failing one of its checks first gets this error in its place. Rows
+  iiCount, iiZero; control `jvm-invoke-operands`.
+- **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
+  pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
+  data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
+  of the method's stack (arbace.repr.jvm.infer's, with the program's hierarchy for its join) at each such instruction; not
+  small, left for its own slice. Also a lookupswitch's unsorted keys (the verifier's "Bad lookupswitch instruction").
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 

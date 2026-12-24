@@ -46,6 +46,7 @@
             [arbace.classes.annot :as annot]
             [arbace.repr.jvm :as jvm]
             [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.checks :as checks]
             [arbace.repr.jvm.symbolic :as sym]
             [arbace.string :as str]))
 
@@ -548,7 +549,8 @@
 (def ^:private error-kinds
   "Bytecode/error's kinds."
   {"java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchFieldError" 6 "java.lang.IllegalAccessError" 7
-   "java.lang.BootstrapMethodError" 10 "java.lang.NoClassDefFoundError" 1})
+   "java.lang.BootstrapMethodError" 10 "java.lang.ClassFormatError" 0 "java.lang.NoClassDefFoundError" 1 "java.lang.VerifyError" 4
+   "java.lang.UnsupportedClassVersionError" 12})
 
 (defn host-error
   "The class name the host's Bytecode/error makes for error class cn (dotted): its own, or a superclass standing in for it."
@@ -616,13 +618,20 @@
 
 (defn- inaccessible!
   "Operation nm of a program class c the current class cannot resolve, [ec msg]: its loading's error (load-error) or its access's
-  (class-access-error), thrown at the instruction (class-fail!)."
+  (class-access-error), thrown at the instruction (class-fail!); ec :refuse, the lowering's refusal by name, msg its words
+  (UnsupportedOperationException, as a refused method's)."
   [nm a xs put! ^String c [ec msg]]
-  (count! (str "linkage " (last (str/split ec #"\."))) :lowered)
-  (class-fail! nm a xs put! c
-               (fn [] (term 'dc.abort [(call [(iconst (error-kinds ec)) (sconst msg)] "arbace.lang.Bytecode/error"
-                                             "(ILjava/lang/String;)Ljava/lang/Throwable;" :static)]
-                            :attrs {:tag "jvm"}))))
+  (if (= ec :refuse)
+    (do (count! "refused class" :refused)
+        (class-fail! nm a xs put! c
+                     (fn [] (term (quote dc.abort) [(emit (quote obj.new) [(sconst msg)] :attrs {:member "java.lang.UnsupportedOperationException/<init>"
+                                                                                       :desc "(Ljava/lang/String;)V"})]
+                                  :attrs {:tag "jvm"}))))
+    (do (count! (str "linkage " (last (str/split ec #"\."))) :lowered)
+        (class-fail! nm a xs put! c
+                     (fn [] (term (quote dc.abort) [(call [(iconst (error-kinds ec)) (sconst msg)] "arbace.lang.Bytecode/error"
+                                                          "(ILjava/lang/String;)Ljava/lang/Throwable;" :static)]
+                                  :attrs {:tag "jvm"}))))))
 
 (defn- method-decl
   "The declaration a call of key from class cn resolves to among the program's classes, [CLASS FLAGS]: cn's or a superclass's
@@ -701,15 +710,17 @@
   superclass an interface (:5770), or final (check_super_class_access, :4075); a method of c, neither private nor static nor
   <init>, overriding a final method of a superclass it may access (check_final_method_override, :4212). Bound *hier*. The
   control jvm-load-link: none, as before jvm-silent-1224. Not checked: a superclass or superinterface c may not access, a sealed
-  one's permits (refused elsewhere), a circularity. After them, the class's linking's: its verifier's load of a catch type
-  (catch-error)."
+  one's permits (refused elsewhere), a circularity. Before all of them c's format (:format-error, format-error's: the class file
+  parsed); after them the class's linking's, its verification's: the load of a catch type (catch-error), then the instruction
+  operands' checks (:verify-error, invoke-operand-error's), computed by load-classes!."
   ([c] (load-error c #{}))
   ([c seen]
-   (when-let [{:keys [super interfaces mflags catches]} (when-not (seen c) (get *hier* c))]
+   (when-let [{:keys [super interfaces mflags catches format-error verify-error]} (when-not (seen c) (get *hier* c))]
      (let [seen (conj seen c)
            icce (fn [& s] ["java.lang.IncompatibleClassChangeError" (apply str s)])
            sh (get *hier* super)]
-       (or (when-not (ctl? "jvm-load-link")
+       (or format-error
+           (when-not (ctl? "jvm-load-link")
              (or (some (fn [i] (or (load-error i seen)
                                    (when (and (get *hier* i) (not (:iface (get *hier* i))))
                                      (icce "class " c " can not implement " i ", because it is not an interface (" i
@@ -729,7 +740,8 @@
                                      (icce "class " c " overrides final method " s "." (subs k 0 i) (subs k i)))
                                    (recur ss)))))))
                        (sort-by key mflags))))
-           (catch-error catches))))))
+           (catch-error catches)
+           verify-error)))))
 
 (defn- method-link
   "A linkage error of a call (dispatch dsp; itf, its constant an InterfaceMethodref) of owner's nm desc, [ERROR-CLASS MESSAGE],
@@ -2560,7 +2572,9 @@
    ;; judge's line equal after the re-seed (the runner's cure in arbace/lang/Bytecode.ae and BytecodeCode.ae)
    "silent-runner" {:fixture "sil-runner.ae" :entry ["Zr" "run" [] []] :b2j true}
    ;; jvm-silent-2-1224: a80665d's review's rows of jvm-silent-1224 (J1, J2)
-   "silent-review" {:fixture "sil-review.ae" :entry ["Zw" "run" [] []]}})
+   "silent-review" {:fixture "sil-review.ae" :entry ["Zw" "run" [] []]}
+   ;; the class files a loader refuses (repr/jvm/checks at load-classes!, the invokeinterface operands)
+   "silent-formats" {:fixture "sil-formats.ae" :entry ["Zv" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2591,6 +2605,73 @@
     (try (str (.invoke m nil (object-array args)))
          (catch java.lang.reflect.InvocationTargetException e (str "error: " (.getCause e))))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the format checks at the load (jvm-silent-2-1224)
+
+(def ^:private check-errors
+  "repr/jvm/checks' verdicts as their classes (dotted)."
+  {"ClassFormatError" "java.lang.ClassFormatError" "UnsupportedClassVersionError" "java.lang.UnsupportedClassVersionError"
+   "NoClassDefFoundError" "java.lang.NoClassDefFoundError" "VerifyError" "java.lang.VerifyError"})
+
+(defn- format-error
+  "Class file b's (named n, internal form) first failing check of repr/jvm/checks at :link (JVMS 4.8 and 5.3.5's ClassFormatError,
+  the verifier's checks before its type checking: HotSpot's texts), [ERROR-CLASS MESSAGE], or nil. The control jvm-format: none."
+  [^bytes b ^String n]
+  (when-not (ctl? "jvm-format")
+    (let [v (checks/check b :link n)]
+      (when-not (= "ok" (:verdict v))
+        [(get check-errors (:verdict v) (str "java.lang." (:verdict v))) (:message v)]))))
+
+(defn- hex-dump
+  "HotSpot's outputStream::print_data of bytes bs (relative addresses, no ASCII; ostream.cpp:301), each line indented by ind."
+  ^String [^bytes bs ^String ind]
+  (let [n (alength bs) limit (* 16 (quot (+ n 16) 16)) sb (StringBuilder.)]
+    (dotimes [i limit]
+      (when (zero? (mod i 16)) (.append sb ind) (.append sb (format "%07x:" i)))
+      (when (even? i) (.append sb " "))
+      (.append sb (if (< i n) (format "%02x" (bit-and (long (aget bs i)) 0xff)) "  "))
+      (when (zero? (mod (inc i) 16)) (.append sb "\n")))
+    (str sb)))
+
+(defn- invoke-operand-error
+  "The verifier's check of an invokeinterface's count and fourth byte, an invokedynamic's third and fourth (HotSpot's
+  verifier.cpp:2633-2655, at the instruction's type checking; JVMS 4.9.1 and 4.10.1.9): of class file b's full form f, named
+  n, the first failing instruction in the methods' order, [ERROR-CLASS MESSAGE] with HotSpot's Exception Details (verifier.cpp's
+  ErrorContext::details: Location, Reason, Bytecode, the Exception Handler Table), or nil. A method with a StackMapTable is
+  refused by name ([:refuse WHY]: HotSpot's details then print its frames, which the lowering does not). The checks of the type
+  checking before the instruction are not made: a method that fails one of them first gets this error in its place. The
+  control jvm-invoke-operands: none."
+  [f ^String n]
+  (when-not (ctl? "jvm-invoke-operands")
+    (let [pool (into {} (map (fn [[i e]] [i e])) (rest (nth f 2)))
+          utf (fn [i] (second (get pool i)))
+          sect (fn [s] (rest (first (filter #(and (seq? %) (= s (first %))) f))))
+          slots (fn [^String d] (reduce + 0 (map #(if (#{"J" "D"} %) 2 1) (first (parse-desc d)))))]
+      (some (fn [[_ {:keys [name desc]} & items]]
+              (when-let [[_ _ _ ins hs as] (some #(when (and (seq? %) (= 'Code (first %))) %) items)]
+                (when (and (seq? ins) (= 'insns (first ins)))
+                  (when-let [[pc why op]
+                             (some (fn [[pc op x c z :as insn]]
+                                     (case op
+                                       invokeinterface
+                                       (let [[_ _ nt] (get pool x) [_ _ d] (get pool nt)]
+                                         (cond (not= (long c) (inc (slots (utf d)))) [pc "Inconsistent args count operand in invokeinterface" op]
+                                               (and z (not (zero? (long z)))) [pc "Fourth operand byte of invokeinterface must be zero" op]))
+                                       invokedynamic
+                                       (when (> (count insn) 3) [pc "Third and fourth operand bytes of invokedynamic must be zero" op])
+                                       nil))
+                                   (rest ins))]
+                    (if (some #(and (seq? %) (= (quote StackMapTable) (first %))) (rest as))
+                      [:refuse (str "core.jvm-eval refused class: " n "'s VerifyError (" why ") with a StackMapTable's details")]
+                      ["java.lang.VerifyError"
+                       (str why "\nException Details:\n  Location:\n    " n "." (utf name) (utf desc) " @" pc ": " op
+                            "\n  Reason:\n    Error exists in the bytecode\n  Bytecode:\n"
+                            (hex-dump (#'full/encode-code (vec (rest ins))) "    ")
+                            (when-let [hs (seq (rest hs))]
+                              (apply str "  Exception Handler Table:\n"
+                                     (map (fn [[s e h]] (str "    bci [" s ", " e "] => handler: " h "\n")) hs))))])))))
+            (sect 'methods)))))
+
 (defn load-classes!
   "Class files bs ([[NAME BYTES] ...]) lowered and loaded as one compilation: {:units [TEXT ...] :refused [...]}."
   [root bs]
@@ -2610,6 +2691,12 @@
                           :nest (cname (str (or nh (:this h))))
                           :retention (retention-of (sect 'attrs))
                           :catches (catch-types f)}]))
+        ;; each class's format (format-error) and its verification's instruction checks (invoke-operand-error)
+        hier (reduce (fn [hier [n b]]
+                       (let [c (cname n) fe (format-error b n)]
+                         (cond-> (assoc-in hier [c :format-error] fe)
+                           (nil? fe) (assoc-in [c :verify-error] (binding [*hier* hier] (invoke-operand-error (full/decode b) n))))))
+                     hier bs)
         ;; each class's loading's error (load-error), asked by each instruction naming the class
         hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c))])) hier))
         ;; a class whose loading fails is never defined: its unit not lowered (no instruction reaches it: inaccessible!)
@@ -3004,7 +3091,11 @@
    ;; jvm-silent-2-1224: a handler's absent catch type not loaded at the class's linking
    "jvm-catch-absent" ["silent-review" "catchNope=arbace.lang.ExceptionInfo"]
    ;; an absent array class named by its element
-   "jvm-array-name" ["silent-review" "multiNope=java.lang.NoClassDefFoundError: Nope"]})
+   "jvm-array-name" ["silent-review" "multiNope=java.lang.NoClassDefFoundError: Nope"]
+   ;; no format check at the load (the program fails whole: javaklass's cast of Vcv's String ConstantValue); no check of
+   ;; invokeinterface's count and fourth byte
+   "jvm-format" ["silent-formats" "ClassCastException: class java.lang.String cannot be cast"]
+   "jvm-invoke-operands" ["silent-formats" "iiCount=abc"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected
