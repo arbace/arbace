@@ -3827,3 +3827,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The checker stays as it was,** blind to the standard spelling: seeing it would accept a `[[noreturn]]` function as the argument of a template parameter that points to a non-returning function, which g++ refuses. **One of the new rows is wrong by g++:** test/cpp/selftest/noreturn/n02 takes GNU's spelling there, as the checker's rule did before this branch; g++ 15.2 refuses every function in that place, clang++ 23 takes GNU's and refuses the standard one (asked by the main session just before the landing). The rule and the row are to follow g++ in the next C++ branch.
 - Read by a99929 (20 programs of its own beside both compilers, 17 alike at the first reading, the others the virtual call), the last commit by the main session, which also ran the new rows by both compilers: alike, but for GNU's attribute on a virtual function, where clang++'s own program dies.
 - On the branch: the silent rows, the ten g++.dg files that mention noreturn, five samples and the compile check; not run again after the merge.
+
+## 2026-12-24 11:17 UTC: C++: a class with a flexible array member is passed in memory (cpp-abi-flex-1224)
+
+- **Silent:** `struct T { int n; int d[]; }` by value, nested ones too, went in registers, where g++ and clang++ pass it in memory; linked with their objects it gave wrong values one way and a segfault the other. Three lines in arbace/cpp/abi.ae's classifier; `int d[0]` stays in registers, as both have it. Found by a7ac in the reading of cpp-abi-2-1224, older than that branch.
+- The row test/cpp/codegen/sysvabi-flexible-array, crossed with clang++'s object both ways: right with the cure, wrong without. The sixteen sysvabi samples pass on the merged tree, the other fifteen digests unmoved.
+- **C needs nothing:** gcc 15.2's C, unlike g++, passes such a structure in registers. The one road of C that meets gcc's objects is c2r's object shape, and rustc has it as gcc's C does: a fixture of the oracle tier, test/core/kernel/object-flexible, linked with a harness of gcc's and equal.
+- Read by the main session.
