@@ -2781,6 +2781,19 @@
     (doseq [i (if callee? (cons 0 (reverse (range 1 n))) (reverse (range n)))] (hold i))
     [(vec out) (vec xs)]))
 
+(defn- arg-writes? "Whether the value v has an effect a structure read after it could show." [v]
+  (boolean (or (:fx v) (some #(and (seq? %) (= '= (first %))) (tree-seq coll? seq (:e v))))))
+
+(defn- struct-late?
+  "Whether a structure read from its place stands right of an argument (or the callee) with an effect: gcc evaluates the arguments right
+  to left and reads a structure at the call, after them all (c-volatile-struct-1224; build.ae's volatile-late?). C2R_FAULT struct-turn
+  (test/c/run/volatile-struct.c): read in its own turn."
+  [args]
+  (and (not (fault? "struct-turn"))
+       (loop [xs (seq args) w? false]
+         (when xs
+           (let [v (first xs)] (if (and w? (struct-t? (:t v)) (:from v)) true (recur (next xs) (or w? (arg-writes? v)))))))))
+
 (defn- assign-first
   "The assignment op (a store, an update) made as statements, its place computed once: [statements place], the place read again after."
   [op args]
@@ -3868,7 +3881,7 @@
                         (if (and (:lstate x) (:lstate y))
                           (lit (quot (- (long (:lstate x)) (long (:lstate y))) sz) t)
                           {:e (let [q (if (= 1 sz) d (list '/ d sz))] (if (= t 'i64) q (list 'as q t))) :t t :fx (fx x y)}))
-      "core.call-indirect" (call-indirect op args)
+      "core.call-indirect" (if (struct-late? args) (let [[ls xs] (hold-args op args true)] (block-expr ls (call-indirect op xs))) (call-indirect op args))
       "place.compound-lit" (compound-lit op args)
       "flat.string" (string-value op)
       "flat.load" (let [p (first args)]
@@ -4028,7 +4041,7 @@
                                     (read-place v) v)]
                             (block-expr (into stmts s) v))
                           {:stmts (enclose (into stmts (effect-region (last rs)))) :void true}))
-      "core.call" (call-value op args)
+      "core.call" (if (struct-late? args) (let [[ls xs] (hold-args op args false)] (block-expr ls (call-value op xs))) (call-value op args))
       "core.builtin" (builtin-value op args)
       "core.va-arg" (va-arg-place op (first args))
       "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place"))
