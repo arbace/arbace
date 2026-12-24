@@ -208,3 +208,10 @@ static int r199 = "ab" - "cd"; /* { dg-error "constant|computable at load time" 
 void b200 (void) { static int r200 = "bcd" - &"abcd"[1]; } /* { dg-error "constant|computable at load time" } */
 static int r201 = "ab" - "ab\0"; /* { dg-error "constant|computable at load time" } */
 void b202 (void) { static int r202 = "ab" < "cd"; } /* { dg-error "constant|computable at load time" } */
+static auto r203 = f(1); /* { dg-error "constant" } */
+static __auto_type r204 = gi; /* { dg-error "constant" } */
+void b205 (void) { static auto r205 = f(2); } /* { dg-error "constant" } */
+void b206 (void) { static const auto r206 = gi + 1; } /* { dg-error "constant" } */
+void b207 (void) { const auto x = gi; static int r207 = x; } /* { dg-error "constant" } */
+void b208 (void) { auto x = 3; static int r208 = x; } /* { dg-error "constant" } */
+static const auto ck = 5; static int cz = ck; void bk (void) { const auto x = 3; static int z = x + 100 / ck; }
