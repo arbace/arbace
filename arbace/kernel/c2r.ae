@@ -2334,7 +2334,7 @@
                          um? (= :union (c-union-member (:t v) (get-in (attrs op) [:c.res :name] (get-in (attrs op) [:c.res :member :name]))))
                          _ (when um? (swap! *f* update :union-member (fnil conj []) (dot '_ f)))
                          ;; a structure's member of what a comma or an assignment gives, `(f (), t).in`: taken apart by a held call (hold-args)
-                         after (when (and (seq (:chains @*f*)) (or (:after v) (:stored v)) (struct-t? (place-r {:r mr :t t})) (not (fault? "block-from")))
+                         after (when (and (seq (:chains @*f*)) (or (:after v) (:stored v)) (struct-t? (place-r {:r mr :t t})))
                                  (when-let [[ls w] (or (:after v) (when-let [p (:stored v)] [[(list 'let '_ (untyped-e v))] (assoc (read-place p) :from p)]))]
                                    (let [w (op-value* op [w])] [ls (if (:e w) w (let [p (or (:from w) w)] (cond-> (read-place p) (not (:rvalue p)) (assoc :from p))))])))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
@@ -2507,8 +2507,8 @@
       {:p (apply list 'do (concat stmts [(:e r)])) :e (apply list 'do (concat stmts [nil])) :t (:t v) :r (place-r v) :fx true
        :rvalue true})
     :else
-    ;; (the block's value is no object to read again: a statement may stand between. C2R_FAULT block-from: it is, the statements lost)
-    (let [v (if (fault? "block-from") v (dissoc v :from :stored :after))
+    ;; (the block's value is no object to read again: a statement may stand between)
+    (let [v (dissoc v :from :stored :after)
           v (if (and (:str v) (nil? (:e v))) (str-ptr v (str-type v)) v)
           e (if (and (some? (:c v)) (or (int-t? (:t v)) (float-t? (:t v)))) (typed-lit v) (:e v))]
       ;; no constant of any kind: a fold would lose the statements. C2R_FAULT (test/core/kernel/c2r-effects.c) const-effect: a long
@@ -2738,7 +2738,7 @@
   [op args callee?]
   (let [n (count args) out (java.util.ArrayList.) xs (object-array args)
         hold (fn [i]
-               (let [x (loop [x (nth args i)] (if-let [[ls v] (when-not (fault? "block-from") (:after x))] (do (doseq [l ls] (.add out l)) (recur v)) x))]
+               (let [x (loop [x (nth args i)] (if-let [[ls v] (:after x)] (do (doseq [l ls] (.add out l)) (recur v)) x))]
                  (aset xs i x)
                  (cond (or (some? (:c x)) (:str x) (:caddr x)) nil
                        ;; a function a pointer names (`(*fp) ()`): the pointer's value
@@ -3950,8 +3950,9 @@
                       (let [sid (chain-of op) _ (when sid (pend! sid effs))
                             [s v] (value-of-region (last rs))
                             pre (into effs s)]
-                        ;; (:after: a structure's, taken apart by a held call it is an argument of, hold-args)
-                        (if sid (do (pend! sid s) v) (cond-> (block-expr pre v) (and (seq pre) (struct-t? (:t v))) (assoc :after [pre v]))))
+                        ;; (:after: a structure's, taken apart by a held call it is an argument of, hold-args. C2R_FAULT block-from: the
+                        ;; object alone, read again without what stands before it)
+                        (if sid (do (pend! sid s) v) (cond-> (block-expr pre v) (and (seq pre) (struct-t? (:t v))) (merge (if (fault? "block-from") (select-keys v [:from]) {:after [pre v]})))))
                       {:stmts (into effs (effect-region (last rs))) :void true}))
       ;; _Generic: the association the checker chose, the others never evaluated (SPEC §15.20)
       "core.generic" (let [rs (regions op) as (:c.assoc a)
