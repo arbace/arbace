@@ -19,6 +19,10 @@ static int bad;
 #define ROW(T, std, gnu) do { if (_Alignof (T) != std || alignof (T) != std || __alignof__ (T) != gnu || __alignof (T) != gnu) { \
     printf ("%s: %zu %zu, not %d %d\n", #T, _Alignof (T), __alignof__ (T), std, gnu); bad = 1; } } while (0)
 _Static_assert (_Alignof (V8) == 16 && __alignof__ (V8) == 32);
+/* a member declaration without a declarator declares nothing but for a structure or union without a tag; ci laid each out as a member */
+typedef int I;
+struct M { int; I; long double; const long; struct Q { int z; }; char c, d; int; };
+_Static_assert (sizeof (struct M) == 2 && sizeof (struct { int; struct { char x, y; }; char z; }) == 3);
 
 int main (void) {
   ROW (V8, 16, 32); ROW (V16, 16, 64); ROW (V2, 2, 2); ROW (AV, 32, 32); ROW (struct D, 16, 32); ROW (struct N, 16, 32);
