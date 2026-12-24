@@ -1,0 +1,126 @@
+// rf: overflow-checks
+// A std program whose own bodies must be rustc's (bin/rust-front std-rows; rustc's MIR of them beside it, stdrows.mir). Each function
+// one difference of the random programs, named by what was wrong.
+#![allow(warnings)]
+use std::collections::{BTreeMap, HashMap};
+
+// a clone of a type no impl names was `impl Clone for &T`'s, through a reference, and none by value
+struct NotClone;
+fn pair(s: &(i32, String)) -> (i32, String) { s.clone() }
+fn unit(s: &()) { s.clone() }
+fn pointer(s: &fn(i32) -> i32) -> fn(i32) -> i32 { s.clone() }
+fn closure() -> i32 { let c = |x: i32| x + 1; let r = &c; r.clone()(1) }
+fn by_value(x: i32) -> (i32, u8) { (x, 1).clone() }
+fn by_path(s: &(i32, u8)) -> (i32, u8) { <(i32, u8)>::clone(s) }
+fn bounded<T: Clone>(s: &(T, u8)) -> (T, u8) { s.clone() }
+// (the reference's, here)
+fn unbounded<T>(s: &(T, u8)) { let t = s.clone(); }
+fn not_clone(s: &(NotClone, i32)) { let t = s.clone(); }
+
+// an index of a reference was not reborrowed
+fn index(m: &BTreeMap<i32, String>, h: &HashMap<String, i32>) -> i32 { println!("{}", m[&12]); h["a"] + h[&String::new()] }
+
+// the closures in macros' arguments and in macros' text had the numbers of the text's order
+macro_rules! both { ($e:expr) => { ($e, |y: i32| y + 1) } }
+fn numbers() {
+    let v: Vec<Box<dyn Fn(i64) -> i64>> = vec![Box::new(|x| x + 1), Box::new(|x| x * 2)];
+    let a = |x: i64| x - 1;
+    println!("{} {}", v[0](1), (|| 5)());
+    let (b, c) = both!(|z: i32| z);
+    both!(|a: i32| a);
+    println!("{}", vec![1].iter().map(|x| x + 1).count() + (|| assert!((|| true)(), "{}", (|| 3)()))().eq(&()) as usize);
+    let last = |x: i64| a(x);
+    if let 3 = last(b(c(1)) as i64) { fn inner() { let c = |x: i32| x; } }
+    assert_eq!((|| 1)(), 1, "{:?}", (|x: i32| x)(1))
+}
+
+// the derives of an enum of one variant wrote a discriminant (Hash's in silence), a raw name was printed with its r#
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)] enum One { V { r#type: i32, b: String } }
+#[derive(Debug, Clone, PartialEq, Hash)] enum Alone { r#fn }
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)] enum Never { }
+
+// a name's type was its last binding's of that name, a macro's own too
+macro_rules! one { ($e:expr) => { { let x = 1u8; let p = $e; p } } }
+fn hygiene(x: i32) -> i32 { one!(x + 1) }
+fn hygiene_closure(mut x: i32) -> i32 { one!((|| { x += 1; })()); x }
+
+// of two functions or closures in one place the first was called
+fn id(x: i32) -> i32 { x }
+fn id3(x: i32) -> i32 { x + 3 }
+fn either(b: bool) -> i32 { let f = if b { id } else { id3 }; f(1) }
+fn arms(b: u8) -> i32 { let f = match b { 0 => id, 1 => id3, _ => |x: i32| x }; f(1) + [id3, id][b as usize](2) }
+fn behind(b: bool) -> i32 { let c = |x: i32| x * 2; let g = &&c; let f = &id; f(1) + g(2) + (&&id)(3) }
+
+// the text of tokens and of a condition is rustc's pretty printer's (compiler/rustc_ast_pretty)
+macro_rules! toks { ($($t:tt)*) => { stringify!($($t)*) } }
+macro_rules! frag { ($e:expr) => { stringify!($e) } }
+macro_rules! call { ($e:expr, $f:ident, $t:ty, $p:pat, $l:literal, $q:path) => { stringify!($f($e) + $l, $e.$f, let $p : $t = $q($l);) } }
+macro_rules! own { ($e:expr) => { stringify!($crate::h::f($e) == 1 && !x.y[0], #[a] fn g<T>(self) -> &'a T { return $e; } if (a) { }) } }
+macro_rules! st { ($s:stmt; $b:block $i:item $v:vis, $m:meta $w:lifetime) => { stringify!($s; $b $i $v $m $w) } }
+macro_rules! at_crate { ($e:expr) => { assert!($crate::h::f($e) == 1) } }
+macro_rules! product { ($e:expr, $m:expr) => { assert!($e * $m == 6) } }
+mod h { pub fn f(x: i32) -> i32 { x } }
+struct P { x: i32, y: i32 }
+enum E { A(i32), B { q: i32 }, C }
+fn texts() -> Vec<&'static str> {
+    vec![stringify!(a  +b), stringify!(f (x) , y ;z), stringify!({ a }), stringify!({a}), stringify!({}), stringify!(a :: < T >), toks!(a+b * c), toks!(f (x)), toks!(vec ! [1 , 2]),
+         frag!(1+2), frag!(h::f( 3 )), frag!({ let x = 1; x+1 }), call!(1+2, f, Vec< i32 >, Some( x ), "a", E::A), call!(a, r#fn, &str, _, -1, E :: A), own!(1 -2),
+         st!(let x = 1; { 2 } fn f(){ } pub(crate), a = "b" 'a), stringify!(#[doc] /// x
+             struct S;), stringify!('a' b"c" r#"d"# 1.5f32 0xFFu8 'l: loop{}), toks!(if !x{ y }else{z}), toks!($crate $ x), stringify!(a.0.1 ..= b, -> => |x| x&&y)]
+}
+fn assertions(n: i32) {
+    let a = [1, 2, 3]; let p = P { x: 1, y: 2 }; let e = E::B { q: 1 }; let mut m = 1; let o = Some(1); let t = (1, (2, 3)); let s = "é";
+    match n {
+        0 => at_crate!(2),
+        1 => product!(1 + 1, 2 + 3),
+        2 => assert!(match e { E::A(x) if x > 1 => true, E::A(_) | E::C => { let z = 2; z == 3 } E::B { q, .. } => { q == 7 } }),
+        3 => assert!( a.iter().map( |x|x+1 ).filter(|&x: &i32| -> bool { x > 2 }).collect::<Vec<_>>().len() == size_of::<[u8 ; 4]>() ),
+        4 => assert!((P { x: 1, .. p }).x == p.y && ! ( m > 1 ) || (1..=3).contains(&(m as i64 as i32 + 40))),
+        5 => assert!(if let Some(ref x @ 2..=5) = o { *x == 1 } else if m == 2 { false } else { unsafe { *(&raw const m) == 9 } }),
+        6 => assert!({ m += 1; m = m * (2 + 3); let P { x, y: ref z } = p else { return }; for i in 0..3 { if i == 2 { break } } 'l: while m < 100 { m <<= 1; continue 'l; } m == *z }),
+        7 => assert!(<i32 as Into<i64>>::into(t.1.0) == -(-1_i64) && matches!(o, Some(2)) && [0u8; 2] == [1, 2] && "a\n" == r"b" && 'c' == '\''),
+        8 => assert!(std::mem::size_of::<fn(i32, &'static str) -> Box<dyn Fn(i32) -> i32 + Send>>() == 0 && std::any::type_name::<(i32,)>() == "very long, so that the line is broken here"),
+        9 => assert!((|| -> Result<i32, std::num::ParseIntError> { Ok("4".parse::<i32>()? + 1) })().unwrap() == 4, ),
+        10 => assert!(P { x: 1, y: 2 }.x == 2),
+        11 => assert!(s == "ééééééééééééééééééééééééééééé" && s != "ééééééééééééééééééééééé"),
+        12 => assert!((m, ).0 == 2 && &mut m == &mut 2 && !!false && (loop { break m; }) == 1),
+        _ => assert!(m == 0 && vec![1 , 2].len() == 1 && format!("{:>4}" , m) == ""),
+    }
+}
+
+// a path a macro was given stood for no expression, pattern or bound, and `<$t>::v()` was refused
+mod paths {
+mod a { pub mod b { pub struct S; impl S { pub fn v() -> i32 { 7 } } } }
+struct S; impl S { fn v() -> i32 { 3 } }
+fn id(x: i32) -> i32 { x }
+struct T3(i32); enum En { A(i32), B { q: i32 } }
+macro_rules! mf { ($t:path) => { <$t>::v() } }
+macro_rules! cp { ($p:path) => { $p(3) } }
+macro_rules! pp { ($p:path, $e:expr) => { match $e { $p(n) => n, _ => 0 } } }
+macro_rules! vp { ($p:path) => { { let f = $p; f(5) } } }
+macro_rules! tt { ($t:ty) => { <$t>::v() } }
+fn q9() -> i32 { mf!(S) + { use a::b::S; mf!(S) } }
+fn q9t() -> i32 { tt!(S) + { use a::b::S; tt!(S) } }
+fn c1() -> i32 { cp!(id) + cp!(T3).0 + cp!(self::id) }
+fn c2() -> i32 { pp!(En::A, cp!(En::A)) }
+fn c3() -> i32 { vp!(id) }
+fn c4() -> Option<Vec<i32>> { let v = cp!(Some); cp!(Vec<i32>::with_capacity); cp!(Vec::<Vec<i32>>::with_capacity); v.map(|x| vec![x]) }
+trait Tr { const K: i32; fn g(&self) -> i32 { Self::K } } impl Tr for S { const K: i32 = 8; }
+macro_rules! bd { ($b:path, $t:path) => { fn bd<T: $b>(t: T) -> i32 { t.g() + <T as $b>::K } fn mk(x: $t) -> i32 { bd(x) } } }
+bd!(self::Tr, S);
+macro_rules! two { ($q:ident) => { 1 }; ($q:path) => { 2 } } macro_rules! one1 { ($p:path) => { two!($p) } } fn c5() -> i32 { one1!(S) + two!(S) }
+macro_rules! tx { ($p:path) => { (stringify!($p), stringify!($p::<u8> x)) } } fn c6() -> (&'static str, &'static str) { tx!(Vec<i32>) }
+mod k { pub const K: i32 = 5; pub mod z { pub fn w() -> i32 { 9 } } } macro_rules! im { ($p:path, $q:path) => { { use $p; use $q as qq; w() + qq } } } fn c7() -> i32 { im!(k::z::w, crate::paths::k::K) }
+macro_rules! pc { ($p:path, $e:expr) => { match $e { $p => 1, _ => 0 } } } fn c8(x: i32) -> i32 { pc!(k::K, x) + pc!(k::K, 5) }
+macro_rules! ar { ($p:path) => { 1 }; ($($t:tt)*) => { 2 } } fn c9() -> i32 { ar!(<S as Tr>::K) + ar!(S) * 10 }
+macro_rules! ex { ($e:expr) => { $e } } macro_rules! ey2 { ($p:path) => { ex!($p) + ex!(-$p) } } fn c10() -> i32 { T3(4).0 + { let k = k::K; ey2!(k::K) } }
+pub fn run() { println!("{} {} {}", mk(S), c5(), c6().0); println!("{} {} {} {}", c7(), c8(5), c9(), c10());
+    println!("{} {} {} {} {} {:?}", q9(), q9t(), c1(), c2(), c3(), c4()); }
+}
+
+// `$crate` of a std macro was core's: println!, vec! had no meaning
+fn main() {
+    let v = vec![1, 2];
+    println!("{v:?} {:?}", vec![0; 2]);
+    eprint!("{}", format!("{:>4}", v.len()));
+}

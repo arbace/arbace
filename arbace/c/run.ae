@@ -63,12 +63,30 @@
                      [f]))
                  forms))))
 
+;; c-silent-2-1223: feupdateenv's answer. musl's (src/fenv/feupdateenv.c) gives 0 whatever fesetenv answered, which on its machines
+;; never refuses; ci's fesetenv refuses an environment of another rounding (doc/c/SPEC.md §12.2), and C's feupdateenv gives 0 only
+;; when all it does was done (7.6.5.4).
+
+(defn patch-feupdateenv
+  "The forms with musl's feupdateenv (its exact body) answering fesetenv's answer; other forms are kept identical."
+  [forms]
+  (let [musl? (fn [f] (and (seq? f) (= 'c/defn (first f)) (= 'feupdateenv (second f))
+                           (= '(let [ex (fetestexcept 63)] (fesetenv envp) (feraiseexcept ex) (return 0)) (nth f 3 nil))))]
+    (if-not (some musl? forms)
+      forms
+      (mapv (fn [f]
+              (if (musl? f)
+                (let [[d nm ps [l bs _ raise ret :as body]] f]
+                  (with-meta (list d nm ps (with-meta (list l (into bs '[^int ci_r (fesetenv envp)]) raise '(return ci_r)) (meta body))) (meta f)))
+                f))
+            forms))))
+
 (defn check-read
   "A read checked for ci: {:rd :results :std :unsigned-char :errors}."
   [h fc rd]
   (let [;; the empty asm templates' operands as C forms (arbace.c.build/lower-asms), checked and built as the program's own
         rd (-> rd
-               (update :forms (comp chk/scope-labels patch-fmt-fp build/lower-asms))
+               (update :forms (comp chk/scope-labels patch-fmt-fp patch-feupdateenv build/lower-asms))
                (update :units (fn [us] (when us (into (empty us) (for [[k u] us] [k (update u :forms (comp chk/scope-labels build/lower-asms))]))))))
         uc (boolean (some #{"-funsigned-char"} (:args fc)))
         r (chk/check-unit rd (keyword (:std fc)) (annot/builtin-forms h fc) :results true :ldouble-size 16 :unsigned-char uc

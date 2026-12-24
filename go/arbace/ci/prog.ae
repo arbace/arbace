@@ -178,7 +178,7 @@
   (let [p (addr (lit Prog :M (.-M sys) :Sys sys :ByName (lit (map string (* Func))) :MaxDepth (<< 1 20) :jmps (lit (map uint64 (* jmpTarget)))))]
     (set! (.-Main p) (addr (lit Thread :P p :M (.-M p) :SP crt/StackTop :Lo (- crt/StackTop crt/StackSize))))
     ;; queue 600g (45g, decision 600-11): the handler gets the signal's siginfo_t as an SA_SIGINFO handler takes it (its
-    ;; second argument; the third, the ucontext, null): si_signo, si_code (a fault's SEGV_MAPERR or FPE_INTDIV, 1; a kill's
+    ;; second argument; the third, the ucontext, null, a machine program's the mask its frame holds, Sys.Framed): si_signo, si_code (a fault's SEGV_MAPERR or FPE_INTDIV, 1; a kill's
     ;; SI_USER, 0) and a fault's si_addr at offset 16, 128 bytes below the running thread's stack pointer (the main thread's
     ;; before crt-signals-1223: another thread's signal ran its handler on the main thread's stack, leftovers-1223 row 3). A handler of one
     ;; parameter ignores the rest. Before, it got no siginfo, and std's stack_overflow handler read si_addr through a null
@@ -223,7 +223,7 @@
             ;; delivered while the thread is in a system call), the call's state back when it returns
             (let [k (.-Kernel m)]
               (set! (.-Kernel m) false)
-              (.CallAddr p t h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig)) (lit _ :K \i :I (conv int64 info)) (lit _ :K \i :I 0)))
+              (.CallAddr p t h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig)) (lit _ :K \i :I (conv int64 info)) (lit _ :K \i :I (conv int64 (.-FrameMask sys)))))
               (set! (.-Kernel m) k))
             (set! (.-SP t) sp)))
           true))
@@ -250,7 +250,10 @@
       (set! f (addr (lit Func :ID id :Name name)))
       (aset (.-Funcs p) id f)
       (when (!= name "")
-        (aset (.-ByName p) name f)))
+        (aset (.-ByName p) name f))
+      ;; a machine program's: its handlers only note the signal (crt's Sys.Framed; mach-signals-1223)
+      (when (== name "mach$signal")
+        (set! (.-Framed (.-Sys p)) true)))
 
 
     ^{:line 167} f))
@@ -514,8 +517,22 @@
         (set! envs (append envs at))))
 
     (let [rnd (.Static m 16 16)
-        ^{:line 359} vec (append (append (append (append (lit (slice uint64)) (spread ptrs)) 0) (spread envs)) 0 6 crt/PageSize 25 rnd 0 0)
-        ^{:line 360} av (.Static m (conv uint64 (* 8 (len vec))) 16)]
+        ^{:line 359} vec (append (append (append (append (lit (slice uint64)) (spread ptrs)) 0) (spread envs)) 0)
+        ;; one program header, PT_GNU_STACK's (the stack not executable): the image has no other, and Linux's AT_PHNUM is never 0
+        ph (.Static m 56 8)
+        ids (lit (slice uint64) (conv uint64 (os/Getuid)) (conv uint64 (os/Geteuid)) (conv uint64 (os/Getgid)) (conv uint64 (os/Getegid)))
+        ^uint64 secure 0]
+      (.Store32 m ph 0x6474e551)
+      (.Store32 m (+ ph 4) 6)
+      (when (or (!= (aget ids 0) (aget ids 1)) (!= (aget ids 2) (aget ids 3)))
+        (set! secure 1))
+      ;; the auxiliary vector (include/uapi/linux/auxvec.h): AT_PHDR, PHENT, PHNUM, PAGESZ, UID, EUID, GID, EGID, SECURE, RANDOM
+      ;; and EXECFN (the name run, argv[0] here)
+      (set! vec (append vec 3 ph 4 56 5 1 6 crt/PageSize 11 (aget ids 0) 12 (aget ids 1) 13 (aget ids 2) 14 (aget ids 3) 23 secure 25 rnd))
+      (when (> (len ptrs) 0)
+        (set! vec (append vec 31 (aget ptrs 0))))
+      (set! vec (append vec 0 0))
+      (let [av (.Static m (conv uint64 (* 8 (len vec))) 16)]
       (range [i v vec]
         (.Store64 m (+ av (conv uint64 (* 8 i))) v))
 
@@ -525,7 +542,7 @@
           (return (.Run p start (lit (slice Arg) (lit _ :K \i :I (conv int64 (.Addr main))) argc argvA (lit _ :K \i) (lit _ :K \i) (lit _ :K \i)))))
 
         (let [envp (lit Arg :K \i :I (conv int64 (+ av (conv uint64 (* 8 (+ (len argv) 1))))))]
-          (.Run p main (lit (slice Arg) argc argvA envp)))))))
+          (.Run p main (lit (slice Arg) argc argvA envp))))))))
 
 
 

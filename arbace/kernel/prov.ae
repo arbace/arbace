@@ -155,6 +155,78 @@
       ;; :within. Any other form without a line has its origin all the same, of no line: a header's is never said to be within the program's
       (when (or line (and form? (not v))) [file line sid]))))
 
+(defn- link-c
+  "The node program of C's units (arbace.c.run/nodes, with musl's library unless CI_NO_MUSL), arbace.c.build/*link-from* bound to the
+  atom tables: {:status :ok :text ...}; a refusal refused."
+  [root h units tables]
+  (let [rv (fn [s] @(requiring-resolve s))
+        lib (when-not (System/getenv "CI_NO_MUSL") ((rv 'arbace.c.runtime/library) h (str root)))
+        r (with-bindings {(requiring-resolve 'arbace.c.build/*link-from*) tables (requiring-resolve 'arbace.c.run/*musl*) lib}
+            ((rv 'arbace.c.run/nodes) units))]
+    (when-not (= :ok (:status r)) (refuse "refused (" (:class r) "): " (:message r)))
+    r))
+
+(defn- list-count "The lists of a command read back, as origins-of counts them (vectors' elements walked)." [x]
+  (cond (seq? x) (inc (long (reduce + 0 (map list-count x)))) (vector? x) (reduce + 0 (map list-count x)) :else 0))
+
+(defn origin-counts
+  "prov-origins-1223 (§38.2's rule: a line's origins' table counts the lists the line reads back with, by construction): the C files'
+  node program linked with its origins, each line with a table compared both ways, origins-of's count against the command read back
+  from the text. [{:line I :table N :read M :head H} ...] for those that differ, with the program's {:lines :tables :lists}."
+  [root opts files]
+  (let [rv (fn [s] @(requiring-resolve s))
+        h ((rv 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+        opts (if (some #(str/starts-with? % "-std=") opts) opts (cons "-std=gnu23" opts))
+        tus (mapv #((rv 'arbace.kernel.cstruct/read-tu) h (vec opts) (str root) %) files)
+        _ (doseq [t tus] (when-not (= :ok (:status t)) (refuse (name (:status t)) ": " (:message t))))
+        units (mapv (fn [t f] (assoc (:unit t) :origin (origin-of f nil))) tus files)
+        tables (atom nil)
+        r (link-c root h units tables)
+        cmds (vec ((rv 'arbace.c.build/read-program) (:text r)))
+        rows (for [[i t] (sort-by key @tables) :let [c (get cmds i) a (reduce + 0 (map first t)) b (list-count c)]]
+               {:line i :table a :read b :head (when (seq? c) (first c))})]
+    {:text (:text r) :bad (vec (remove #(= (:table %) (:read %)) rows)) :lines (count cmds) :tables (count rows) :lists (reduce + 0 (map :read rows))}))
+
+(declare build-c)
+
+(defn- origins-check
+  "The judge of the two counts (bin/core-kernel prov origins): prov-libc.c with prov-libc2.c, whose calls' widths the link decides
+  (taken out of the text and kept), and the provenance sample's programs, each line's two counts equal; the control: the link's tables
+  kept whole (arbace.c.build/*origins-whole*, ci-call-types-1223's fault) must make prov-libc's differ; and prov build of the programs,
+  the libc one too (attach-origins over every line). The number that failed."
+  [root ^String work]
+  (let [n (volatile! 0) bad (volatile! 0)
+        row (fn [ok what & why] (vswap! n inc) (when-not ok (vswap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") what (when (and (not ok) (seq why)) (str ": " (apply str why))))) (flush))
+        k "test/core/kernel/" libc [(str k "prov-libc.c") (str k "prov-libc2.c")]
+        progs [["prov-libc" libc] ["prov-sample" [(str k "prov-sample.c")]] ["c-sample" [(str k "c-sample.c")]]
+               ["pass-sample" [(str k "pass-sample.c")]] ["ops" ["test/core/exe/ops.c"]]]
+        try* (fn [f] (try (f) (catch Exception e {:error (.getMessage e)})))
+        whole (requiring-resolve 'arbace.c.build/*origins-whole*)]
+    (.mkdirs (java.io.File. work))
+    (doseq [[nm fs] progs]
+      (let [{:keys [bad tables lists error text]} (try* #(origin-counts root [] fs))]
+        ;; prov-libc holds both of the link's decisions: narrow's call converted (kept), puts' and the others' not (taken out)
+        (when (= nm "prov-libc")
+          (row (and (nil? error) (str/includes? (str text) "(cv \"u32\" (call") (not (str/includes? (str text) "?y")))
+               "prov-libc: a call's conversion kept (narrow, a short read at unsigned: no other u32 in the program), none left undecided"
+               (or error "no (cv \"u32\" (call ...)) in the program, or a ?y left")))
+        (row (and (nil? error) (empty? bad) (pos? (long tables)))
+             (str "two counts " nm ": " tables " lines with origins, " lists " lists, each line's table as long as its command")
+             (or error (when (zero? (long (or tables 0))) "no line kept origins")
+                 (str (count bad) " lines differ, the first " (pr-str (first bad)))))))
+    ;; the control: ci-call-types' fault again, the tables kept whole where the link took a call's conversion out of the text
+    (let [{:keys [bad error]} (with-bindings {whole true} (try* #(origin-counts root [] libc)))]
+      (row (and (nil? error) (seq bad) (every? #(< (long (:read %)) (long (:table %))) bad))
+           (str "control origins-whole: prov-libc's tables kept whole differ on " (count bad) " lines, each longer than its command")
+           (or error "no line differs: the check does not see a table longer than its command")))
+    ;; prov build: attach-origins over every line (the table longer or shorter than its command refused)
+    (doseq [[nm fs] [["puts" nil] ["prov-libc" libc]]]
+      (let [fs (or fs (let [f (str work "/puts.c")] (spit f "int puts(const char*); int main(void){ puts(\"a\"); return 0; }\n") [f]))
+            r (try* #(build-c root nm [] fs false))]
+        (row (and (nil? (:error r)) (seq (:from r))) (str "prov build " nm ": built with its origins") (:error r))))
+    (println (str "core.kernel prov origins: " @n " judged, " @bad " failed"))
+    @bad))
+
 (defn build-c
   "The C program of the files, named nm: {:nodes TEXT :unit UNIT :text ITS-TEXT :from TABLE-TEXT :structured UNIT-or-nil}. The node program and
   the unit are those of a build that keeps nothing, byte for byte."
@@ -171,10 +243,7 @@
                 (map :unit tus))
         units (mapv (fn [u f] (assoc u :origin (origin-of f ids))) units files)
         tables (atom nil)
-        lib (when-not (System/getenv "CI_NO_MUSL") ((rv 'arbace.c.runtime/library) h (str root)))
-        r (with-bindings {(requiring-resolve 'arbace.c.build/*link-from*) tables (requiring-resolve 'arbace.c.run/*musl*) lib}
-            ((rv 'arbace.c.run/nodes) units))
-        _ (when-not (= :ok (:status r)) (refuse "refused (" (:class r) "): " (:message r)))
+        r (link-c root h units tables)
         attach (rv 'arbace.c.build/attach-origins)
         cmds (vec (map-indexed (fn [i c] (if-let [t (get @tables i)] (attach c t) c)) ((rv 'arbace.c.build/read-program) (:text r))))
         from (HashMap.)
@@ -626,7 +695,8 @@
         "lines" (doseq [[f ls] (passed-lines (load-unit a))] (println f (pr-str ls)))
         "record" (print (record a))
         "check" (when (pos? (long (check a (or b ".tmp/core-kernel/prov")))) (flush) (System/exit 1))
-        (do (println "usage: arbace.kernel.prov build ROOT NAME OUT [--structured] FILE.c... | where UNIT WHAT... [--image FILE] [--core CORE] | census UNIT | check ROOT [WORK]") (flush) (System/exit 2)))
+        "origins" (when (pos? (long (origins-check a (or b ".tmp/core-kernel/prov-origins")))) (flush) (System/exit 1))
+        (do (println "usage: arbace.kernel.prov build ROOT NAME OUT [--structured] FILE.c... | where UNIT WHAT... [--image FILE] [--core CORE] | census UNIT | check ROOT [WORK] | origins ROOT [WORK]") (flush) (System/exit 2)))
       (flush)
       (catch arbace.lang.ExceptionInfo e
         (println (str "core.kernel prov: " (.getMessage e))) (flush) (System/exit 1)))))

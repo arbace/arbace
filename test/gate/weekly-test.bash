@@ -61,7 +61,7 @@ col() { awk -F'\t' -v n="$2" -v c="$3" '$1 == n {print $c}' "$1/plan.tsv"; }
 key() { col "$1" "$2" 3; }
 pass() { # pass DIR NAME: a pass of NAME at its key in DIR's plan, its material beside it (as bin/gate records them)
   local k; k=$(key "$1" "$2"); mkdir -p "$store/$2"
-  printf '{:key "%s" :commit "c0ffee" :worktree "t" :date "2026-11-13T00:00:00Z" :secs 1}\n' "$k" > "$store/$2/$k.edn"
+  printf '{:key "%s" :commit "c0ffee" :worktree "t" :date "2026-11-13T00:00:00Z" :secs 1 :log-sha256 "0000000000000000000000000000000000000000000000000000000000000000"}\n' "$k" > "$store/$2/$k.edn"
   cp "$1/plan/$2.inputs" "$store/$2/$k.inputs"
 }
 

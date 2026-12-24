@@ -2590,3 +2590,222 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged at the merged head on amd64, each once:** c-diff 75 lines and cpp-diff 60 lines equal the compilers', flat-diff's kept programs, wasm-diff simd and num, mlir-flat's sample but for the two lines cured after it. wasm-flat's 48 minutes of mutants were not repeated: owed to the proofs.
 - **Found by the landing's own check:** a run of Wasm scripts whose native functions were never entered leaves no step, so the floor called it held, where wasm-flat's rule before it failed. The family's rule fails it again; test/gate/judge-audit-test.bash plants that, a kind no record allows and a function the loader refused.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:52 UTC: The big lock gives its command the caller's environment (heavy-lock-env-1223)
+
+- **What:** `bin/heavy-lock` assigns names of its own (`root`, `lock`, `q`, `all`, `fd`, ...). When the caller had exported one, the locked command got the script's value: with `export root=WORKTREE` and the main checkout's lock, a command that reads "$root" ran the main checkout's code, without a word. Seen on the Mac: 42 C++ programs of the headers' census ran an older tree; their packs are void and are being made again.
+- **Who else:** the Mac's seven other agents each answered none, by their own scripts and logs. On this host the kept scripts were searched, not the agents asked: two of them export root and take the lock, and both run commands that set root themselves.
+- **Cure:** the caller's values are read from /proc/self/environ before the first assignment and exported again just before the command, but for the lock's own three variables. A command run while the lock is already held gets the same.
+- **Tried first:** `env -i` with the values as arguments. A non-author read that version and said it could land with two cures; it also listed what `env` costs (the environment counted twice at the exec, an entry that begins with a dash taken for an option, scripts with no first line refused), which is why it was replaced. The version that lands was not read again: it was compared, name by name, with the environment of the same command run without the lock.
+- **Check:** case 17 of test/gate/heavy-lock-test.bash; main's version fails it. The whole test passes (69 cases, those on real cgroups included).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:59 UTC: The Rust front's traits, second round (rust-traits-2-1223)
+
+- **Silent before, cured:** a constant in a pattern was taken by its last name alone: `S::MIN..=0` was read as i32::MIN; of a returned `impl` with two bounds of one trait, one was ignored; a constant pattern matched against a reference to its type was accepted (E0308 now).
+- **Refused before, taken now, each as rustc does it:** autoderef through a type parameter's Deref bound, an opaque type's and a projection's; `A::Output: Add<B, Output = A::Output>` (a stack overflow: a projection in progress is known as such now); constant expressions as generic arguments; lengths from a discriminant.
+- **A check that could not fail:** core's probe runner left exit 0 when a program that must print never ran; a stale cache had hidden 15 so. It fails now.
+- **Read by a non-author:** one finding (the pattern against a reference), cured; none open at 3e5841a715.
+- **Run at that head:** core's five files as before (501 equal, 38 differ, 23 equal but for allocation ids, 2 refused); 65 of 91 callee programs as rustc's, none worse; 27 probes; 58 rows of const evaluation; the compile check. Eleven planted faults and seven probes ran on earlier heads of the branch only.
+- **Not run:** c2r's steps, the front beyond the five files, and whether normalizing costs more time since it no longer caches inside another normalization.
+- **Left, refused by name:** a const fn's call in a pattern, `const D: Self = Self::C` in a pattern, a discriminant through a type alias as a length, a trait method that returns `impl N`, a macro's `$t:path` under two imports. **Left, accepted though rustc refuses:** a qualified path before a struct pattern's fields (E0658), a constant pattern of a struct whose PartialEq is not derived.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 22:45 UTC: The Rust front takes std's macros again; the gate's steps plan again (rust-front-diff-1223)
+
+- **A red of main cured:** since rust-diff-1223 every std program with `println!`, `print!` or `vec!` was refused on our front's road: `$crate` in std's macros was taken for core.
+- **Silent before, cured:** `x.clone()` of an `x: &(A, B)` (also of `&()`, `&fn(..)` and a reference to a closure) resolved to the clone of the reference, so the reference was copied where the value belongs. Closures in macros' arguments have rustc's numbers.
+- **Kept:** `bin/rust-front std-rows`, in the essential step: 37 bodies of a std program against rustc's MIR, committed beside it, with 3 planted faults. `bin/rust-front mir-diff` compares MIR with rustc's body by body and runs nothing: a quick search, and it says so.
+- **Read by a non-author** at 5be5c03384, over ten programs of about 550 bodies: nothing wrong that the branch brings. Two silent faults that main has were found beside it (a macro's own binding gives its type to an argument of the same name; two function items in the arms of an `if` always call the first): cured on rust-front-diff-2-1223, not here.
+- **Run at 5be5c03384:** the compile check (60 sources, 0 failed); rust-front essential passed, 974 s at a load of 35, 131 s of them the new rows. Not run again after the merge.
+- **The gate:** rehearsal-1223's measured memory had left test/gate/steps.edn refused by the planner (repr-java at 17 GiB without :heavy; Python's two essential checks above the crops' 3 GiB). A `bin/gate` started between 21:42 and now would have stopped at planning. test/gate/audited-test and crops-test see it, and no landing ran them: a landing that changes the gate's tables does from now on. Both pass here.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 22:48 UTC: Real programs' LLVM IR through the direct emission (llvm-direct-real-1223)
+
+- **What:** §57's modules (clang 23.1.5: floats, three spins, zlib 1.2.11, Lua 5.4.4, at -O0 and -O2) taken by `arbace.kernel.llvm.emit` with no C in between. Before, six modules at -O2 were refused by four names; after it the branch's census has all 54 x86_64 modules emitted whole (1251 functions at -O0, 788 at -O2): `bin/core-kernel llvm-direct-census` keeps the count and every refusal by name.
+- **Cured, failing first:** saturating add and subtract of vectors lane by lane; ptrtoaddr; a getelementptr with a vector base or index; the inverse, hyperbolic and exp10 functions; a call of setjmp taken as ci's setjmp statement, directly, through a global that holds it, and by an invoke.
+- **Run on arm64:** example 2 of 2 and minigzip 12 of 12 equal, Lua 17 of 17 (`files` and `data-stdin` too, also on llvmi since ci-call-types), floats equal but for the recorded classes (3 poison conversions, 5 of the floating environment).
+- **Refused by name now, wrong before:** a data layout whose index width isn't 64 bits: LLVM wraps a getelementptr's offset at that width, ci counted at 64.
+- **Readings, by two non-authors on the Mac:** a300 read 8e8f67d4dd and found D1 (whose sign a made NaN has) and D2 (the index width); a80665d read the setjmp change at 55b1efde36 and its cure 959a1f9487 and found SJ1 (C's road too: ci-setjmp-plain-1223), SJ2 and SJ3; all cured. a80665d then read 06bfd2a6b2, bcdda32773 and fccb6fe472 and found D2a to D2c (a layout's spec repeated, and address spaces beside 0) and C1, C2 (the census stops at a function's first refusal, and its text said more); D2a to D2c are cured at dd114891f1, for C1 and C2 the text now names the limit. a80665d read dd114891f1 as well.
+- **Open, found by that last reading, cured next on its own branch:** AS1: clang's own x86-64 layout names the address spaces 270 and 271 with 32-bit pointers, and a pointer of such a space is still counted at 64 bits (by reading, not run; clang makes them only for `__ptr32` and `__ptr64` under -fms-extensions); D2d: a getelementptr of a 64-bit space is refused when its element type names another space; C3: a sentence on the data layout's refusal.
+- **Not run at this head:** the composed path whole and llvm-direct's whole list: owed to the proofs. At dd114891f1 a scoped llvm-direct run had 124 checks ok, 0 failed, and the compile check 54 sources, 0 failed (the Mac's report). At the merge with main: main's light checks only.
+- Built as recommended, not ruled by the user. SPEC §59.
+
+## 2026-12-23 22:57 UTC: Signals of machine programs taken as Linux takes them, and queued signals (mach-signals-1223)
+
+- **Two silent faults of main, found by a reader of c-silent-2-1223:** crt handed a signal to the machine program's dispatcher and took that call's return for the handler's. So the old mask came back before the handler had run: a held signal whose action is the default ended the program first, and an action with SA_RESETHAND raised again gave 140. And crt kept one bit a signal: a real-time signal sent three times ran once, without its value.
+- **Now:** the frame's mask stays until rt_sigreturn, what waits is delivered then by get_signal's rules; a queue for the process and one for each thread (go/arbace/crt/sigqueue.ae), with siginfo and RLIMIT_SIGPENDING, for ci's C programs too. rt_sigaction and rt_sigprocmask refuse a size that is not 8.
+- **Rows:** sigqueue, siglimit, sigreset, sigdefault on amd64, riscv64 and arm64, with controls; all four fail on main's sources. In C: test/c/run/sigqueue-rt.c, interpreted and compiled.
+- **Read by a non-author** at 59168661c5: three findings, one of them a private size that a C program could pass; the cures (22ae0263b5) read again by the same reader: can land; 80 random machine programs with signal 64 equal to the processor, 200 random C programs equal. The merges of main on the branch were not read again.
+- **Run:** the whole tables at 8ce5d409df: amd64 329, riscv64 206, arm64 236 judged, 0 failed; the compile check of flat and run. Not run again after main's last merge (65454ff40c). **Not run:** the arm64 processor's side, ci's whole run corpus (owed once, at the head with c-silent-2-1223).
+- **Open:** a C program that names a function of its own `mach$signal` (gcc accepts it) switches the machine mode on.
+- **Named limits:** the count for RLIMIT_SIGPENDING is this program's, not the user's; rt_sigqueueinfo to a child of a C program is ENOSYS; frames of one batch stand at the same stack pointer.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:04 UTC: Calls between native functions no longer fall back on the evaluator (native-calls-1223)
+
+- **What the native floor had shown:** calls stay steps of the evaluator even where both functions are native. Two causes, cured: a NaN given to a float parameter in memory sent the whole call to the evaluator (add-f32: 73 steps); and the arena of the native frames held about 19,000 frames, past which every call and return was a step.
+- **Now:** the NaN is narrowed by crt's own rule, as an executable always did; the arena holds 128 MiB, enough for a recursion to ci's MaxDepth, mapped outside Go's heap (as a slice of it, it doubled the collector's goal: the review's NC1). wasm-flat-deep: 726,300 steps become 88; native-deep: 679,930 become 6, 0.30 s become 0.01 s (arm64, by the author's runs).
+- **Left, each named with its cost** in SPEC §60: the first entry of each indirect target (two steps a target, once a run), wide parameters over the registers, large aggregates, va packs, prompts.
+- **Rows:** native-calls, native-deep, native-churn (peak resident memory under 80 MB, failing first), a call plan with two registers swapped, and a refused arena.
+- **Read by a non-author** on the Mac up to 020ffb1b3f, its findings NC1 to NC3 cured in 48a4c05b32 and closed by the reader. **Read by nobody but the author:** the merge of main and the three commits after it (records and SPEC).
+- **Run on arm64 at the merged head** (the Mac's report): native-template-meaning 121,252 judged, 0 wrong, 33 of 33 controls; cpp-diff --kept; mlir-flat's emit-sample; the compile check, 77 sources, 0 failed. Two arm64 floor lines renewed by name: complex_add-f32 (a NaN's conversion is a step since op-fcv-1223) and cpp-diff-kept (its unit grew from 152 to 219 lines: calls and returns only).
+- **Not run on amd64 at this head:** native-sample whole, and the floors that this lowers (deep, more): owed once, with native-windows-1223 in.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:08 UTC: Scheme's conditions, reports and number limits written as Chez writes them (scheme-format-1223)
+
+- **What:** si's format has `~?`, `~@?`, `~( ~)` and their flags; errorf and warningf make &format conditions as Chez lists them; read's errors name who, the port and Chez's position; a report runs under the print limits Chez sets; errorf checks its arguments; the library's formatter guards every raise.
+- **Silent or a crash before, cured with rows that fail first:** a formatter that raises (the report's winds were left), an after thunk that raises while the report winds back (a Go panic), a report inside a report (the outer one no longer cut), the report under print-radix and print-vector-length (a Go panic).
+- **Compared** with Chez 10.3.0's own answers on programs the Mac wrote and this host ran (rows sfmt-*.sps, format-indirect, fmt-edges, scheme-exports); a source file with a read error is reported.
+- **Read by a non-author** on the Mac over several rounds (SFF1, SFF2, SFR1, SFW1, SFW2, cured or named), the last at 62ea61b685: it holds.
+- **Open, cured next on scheme-ports-1223:** SFX1: a continuation captured inside a formatter and entered again leaves the rest of that report without handlers; reached only through the private name `$condition-formatter!`. A continuation captured there is one-shot in what the report's text keeps: named.
+- **Run at 62ea61b685** (the Mac's report): ten rows, and three of them compiled ahead of time. **Not run at the merge:** si's whole check, the mats and the compiled rows (owed to the proofs).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:22 UTC: Self-tests that work on a copy of the checkout run again; two reds of main cured (selftests-copy-1223, one commit of hunt-amd64-1223)
+
+- **The fault class:** 81 self-tests that copy the checkout, or hold an old expectation, were run one at a time; four failed for their own reasons: cppi's runtime-key and pp-shrink (the copy lacked what the root guard and the key read), python-units-key-test (the copy lacked bin/lib's named.bash, so every key was empty: the step core-python-run-sample was red by it), core-cures-test (made-up checkouts without the native floor). fake_runtime wrote a key that was always stale.
+- **core-inventory was red on main:** cx$cxa_thread_atexit, a runtime head since llvm-composed-1223, had no row; the step had never run since.
+- **Read by a non-author** at d84e309bfa: can land; nine mutants over the four tests, each caught; a copy's key equals the checkout's; no expectation bent. One remark: the row of clang's route uses a written list of loaded files, so it proves no real build. The inventory's commit (44d1fa9fae, two lines) was read by the main session.
+- **Not run:** four self-tests that need a compiler (ir-failure, odd-width, stale-levels, stderr-cap), heavy-lock-test, the real copies (the clean run, the seed's), gate-reads-test.
+- **Open:** gate-tests' inputs don't name most drivers that core-cures-test runs, so a change of them leaves an old pass standing: cured next on gate-light-1223.
+
+## 2026-12-23 23:26 UTC: Real C programs over the core's roads: Lua 5.4.4 and zlib 1.2.11 equal gcc's on every road that takes them (c-real-1223, second part)
+
+- **Judged by exit status, output, errors and files** against gcc 15.2's build: ci, ci's compiled Go, the amd64 executable, the evaluator, the emitter's native code and cgo's readable Go give Lua's and zlib's answers; c2r's Rust gives zlib's, and refuses Lua by name (setjmp). By hand (`bin/core-kernel c-real`), no step of a gate: translation alone takes minutes. Times and sizes: SPEC §61.
+- **Silent before, cured with a fixture each:** cgo kept an operand's C type for its operation's value, so an arrow after the address of a first member looked in the wrong structure; cgo dropped a NaN's payload, and a long double's sign was taken by comparisons (`fabsl` of -0 and of a NaN); c2r dropped the effects before a NaN constant with a payload (new on the branch, found by the reader).
+- **Refused before, taken now** (c2r): a string literal dereferenced or stepped, `__builtin_nans` and payloads, `_Float32`, `_Float64` and `_Float32x`.
+- **Read by a non-author** at f05f8ade1c (five faults to cure) and the change of cgo.ae and c2r.ae up to 45a4d0a6d7: cured. The one line of c2r.ae after it was read by the main session. **Read by nobody but the author:** bin/lib/core/c-real, test/core/real, c-nan-cast.c, SPEC §61.
+- **Run at the merged head** (9b88bbc26f): c-snan-conv, c-nan-payload and c-nan-cast by rustc at -O0 and -O2 against gcc; the compile check of cgo and c2r. c2r-sample's 37 before that merge: 34 translated and equal, 3 pinned as not yet or refused.
+- **cgo-sample has no verdict at this head:** stopped after 43 of 102 programs, each slower than the one before (35 s to 160 s); its author measures why (the suspect, by reading: goi's check keeps every program's generic instances). Owed.
+- **Limits named:** the arithmetic of two NaN constants (ci's too), `?:` of pointers to variable length arrays (ci), of two functions (c2r).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:30 UTC: Statics and aliases numbered in one order by both of C's links, the same at every run (c-static-order-1223)
+
+- **The fault:** the link took a program's objects from a HashMap, so the numbers of statics and of aliases, and the kernel's records made from them, could differ from one build of the tools to another; the two links (with the units linked and built directly) could differ from each other.
+- **Now** both number in the link's order, aliases by their candidate's unit and place; the aliases' own statics stay in the order chosen takes them, which is deterministic (doc/c/SPEC.md). Two rows hold it (statics-order, statics-alias), and the sources part compares both links with musl (CI_LINK_CHECK).
+- **Records renewed:** the kernel's that differ only by numbering, order and names. 23 others are still stale for reasons of other branches; bin/core-kernel's comment names them in seven groups, and kernel-records-1223 renews them together.
+- **Read by a non-author, every commit, up to 896ba37d9c:** no open finding. Three mutants, each caught by the row meant for it.
+- **Run at that head, on arm64:** the sources part; 15 records judged, 0 failed; both links on the ten musl programs; the compile check of 37 sources, 0 failed. Not run there: amd64, ci's run corpus.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:41 UTC: Named steps of the gate with recorded passes; every step from an empty environment; every test has a step (gate-steps-1223)
+
+- **`bin/gate --steps NAME,...`** runs the named steps under a tree without any change, and records each pass at its key as a whole gate does; it refuses a switch that no selected step declares, and an input that changed or appeared while a step ran.
+- **Each step starts from an empty environment** (`env -i`) with what it declares, the same locale and zone; a switch that our code reads is dropped at the gate's start and named. Stage 0 and Go's tools are held by the digest of their bytes. One gate at a time in a checkout. A pass needs its log's digest, its kept output's, and a line for its summary.
+- **Every `*-test.bash` has what runs it:** a step's command or a row of test/gate/elsewhere.txt, checked with controls. 29 tests had none; six of them failed when run: five by faults of their own, cured, the sixth (java/runner) on stage 0 only, where some fixtures can't run. The branch adds seven weekly steps (the user, 2026-12-23: weekly, all seven as built).
+- **Read by a non-author** at 2f41c9b8c1: the review's eight findings are cured, each with a mutant; one older hole is left: a pass whose log is gone from the store still counts (a patch is written, not applied).
+- **The held command:** on 2026-12-23 at 15:22 UTC the harness's permission check denied the branch's agent one command in its own worktree (delete its scratch file test/mlir/x-tmp.bash, commit a one-line cure of test/mlir/aot-cache-test.bash, merge main, three light checks). Nothing was retried; the user allowed it as written the same evening, and the main session ran it then.
+- **At the merge:** steps.edn's lists joined as sets (main's plus what the branch added); test/c/gcc-tarball-test.bash, new on main, has its row; elsewhere-test's list, switches-test and aot-cache-test (six cases in one run, 11 minutes) pass there. The merge of main was read by nobody else.
+- **Not run:** steps-test whole at the last head (103 checks passed at fbd0fae189); the light essential steps once through `--steps`; bin/gate-tests whole; core-resume and java-runner (weekly). Owed to the proofs. What a step sees has changed, so passes recorded before are of another environment: the epoch moves with gate-steps-keys-1223.
+
+## 2026-12-23 23:44 UTC: prov build of a C program that calls libc works again: a conversion the link takes out leaves the origins table too (prov-origins-1223)
+
+- **The red** came with ci-call-types (6560e17b40): a call into another unit carries a conversion that the link takes out of the text when both sides agree in width; the fragment's table of origins still counted it, so a line with such a call no longer matched its table and attach-origins refused it (loud; no wrong origin was given).
+- **Cure** (arbace/c/build.ae): conv-widths says which lists it took out, link-text takes the same out of the line's origins. The text of no program changes, so no record moves.
+- **A new step,** core-prov-origins (--full, 27 s on arm64 with its forms cached): counts on every line of two programs with libc and four of the kernel's; its control fails as it must.
+- **Read by a non-author at d5ffe01ac4:** no finding. The reader aligned each line's origins with a build that keeps every conversion, over 30 to 48 of them on one line and in every place C allows one. The merge with c-static-order-1223 (two neighbouring lines of the link) was made by the main session and read by nobody else.
+- **Run at that head, on arm64:** the step (9 judged), the compile check of 41 sources, 0 failed. Not run after the merge: the step itself.
+- **Seen beside it, open:** ci takes `static unsigned v = f (1);`, which gcc refuses: c-silent-4.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:44 UTC: C's silent answers, second round: what gcc and Linux do where ci said something else without a word (c-silent-2-1223)
+
+- **System calls (crt):** CLOCK_REALTIME_ALARM, CLOCK_TAI and kind 10 gave the time since the program's start; uid and gid were 0 whoever ran it; open's O_SYNC, O_DIRECT, O_NOATIME, the set-id bits and F_SETFL's flags never reached the host; the umask was crt's own beside the host's; a file's mapping grown by mremap was a private copy with zeros past the end (refused now); a lowered break kept its pages. Now the host's answers, each with a row.
+- **Layouts (the C front):** `aligned` on a type name, on a nameless bit-field, on a union; an attribute after an enumeration's brace, in both spellings, belongs to the type of the specifiers; bit-fields under #pragma pack and where a type's alignment passes its size. Held against gcc 15.2 on 903 random bit-field structures, 600 random records and three grids of 2,411 and 1,414 declarations.
+- **Also:** feupdateenv answers what fesetenv did; three pragmas that a macro would lose are refused by name; a c2r rule that decided nothing is gone; a signal's action is taken when its frame is set up, as Linux.
+- **Read by a non-author in five rounds** (0803ad3fca, 01433cf327, 5a35458be6, 960e26b1f9, 75fe56ca03): three of them stopped the landing (files more open than the user's umask asked; 17 declarations of 2,411 right before and wrong after; one bit-field exception tested at the wrong place). The merge with mach-signals-1223 (267450b562, by the two authors' written list) was made by the main session and read by the branch's author.
+- **Run at the merge 267450b562:** the signal rows with their controls, amd64 92, arm64 70, riscv64 54 judged, 0 failed; the compile check, 86 sources, 0 failed. At 75fe56ca03, which adds one bit-field rule and its row: a cut of ci's run corpus, 110 programs with every signal, wait, umask, id, vfork and layout row, interpreted, 108 pass and 2 in their recorded classes; the checker's compile check, 36 sources, 0 failed. The same cut compiled was still running at the landing.
+- **Known and open, silent, for the next rounds:** C23's attribute after a pointer's star is dropped (`int * [[gnu::aligned(16)]] p;`) and after a structure's brace; a bit-field wider than int loses its own width in a result (`~s.b`); mkfifo made no file in ci in the reader's program, not looked into. A break lowered and raised in machine code keeps the mark of bytes without a value: a trap by name.
+- **Not run:** ci's whole run corpus at this head (interpreted, it passed at 4f3d4574ad), arm64's processor side.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:44 UTC: C and C++ read the library headers they need at their pins, never the host's (sysroot-libraries-1223)
+
+- **The fault:** the sysroots took gmp.h, pcre2.h, fortify's headers and three kernel headers from the host's /usr/include when it had them, and left them out without a word when it did not: another host, or an `apk upgrade`, could change what a program means.
+- **Now:** 28 headers, each by its SHA-256, taken from the main checkout's store `.tmp/library-headers/`, the pinned packages or the oracle pack library-headers (7bb7b290dc). A header that is not there leaves a file in its place that says `#error` with its name, so a program that reaches it is refused by name. Under the route auto clang's recorded IR no longer stands in for such a source (status 98).
+- **Three kernel headers** of the record were no longer in any package at hand; they were made again from 7.3.10's sources and have the recorded digests.
+- **Costs once:** the C++ runtime builds again and musl's forms are read again (their keys hold the sysroot's name).
+- **Read by a non-author** twice: at 2fb1a3db14 (four silences found: a list cut short, a copy not checked, clang's IR in place of a hole, musl's copies), then the cures 743189e3f3 and cdae4f09f0: can land. 15 of 17 mutants fail the branch's test; one of the two is equal by design, the other (C's list taken out of the runtime key's hole lines) passes unseen: a row is owed.
+- **Not read by a non-author:** ce8c31fb30, which moves one line of the test. **Not run:** the C++ runtime's build, cppi check, the gate's rows.
+- The pack is on the Mac's branch oracle-packs since 22:29 (the user, 2026-12-23). Not on GitHub.
+- Licenses: no header's text is in git, only its digest and size, so LICENSE.md has no new entry; the packages, versions and licenses are in the first lines of test/c/records/library-headers.tsv (gmp-dev 6.3.0-r4, pcre2-dev 10.49-r0, fortify-headers 3.0.2-r0, linux-headers).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:51 UTC: Judges that hold a reason, not any failure, third round: refusals, crashes and missing dumps by name (judges-named-3-1223)
+
+- **The fault class:** a check that counts a planted fault as caught, or a program as equal, whenever something went wrong. Found by reading all judges; each cure has rows in judge-audit-test.bash that fail with the old script.
+- **Cured:** two equal crashes no longer count as equal (cgo's run comparison); a crash of Python's reader or compiler is its own class and not "no IR"; a Scheme program without a dump is held to si's record; print-oracle holds each file's odd lines to a known list, by id; llvm-native's controls are not caught by flatrun's own crash, a kill or a machine signal; flat-diff's plant regs-no-reload is caught by the check's refusal with its reason (`register:`), only where the clean road doesn't refuse the same function, and a clean road's refusal is a fault.
+- **The native check itself:** corecheck took the leaf register added into itself for an address; it is a value read now, so a missing reload there is refused. The same sum into another register still passes: narrowed, not closed (SPEC §54.8).
+- **Read by non-authors:** the branch up to 557268f1c0 (two readers on the Mac, one here for the native part); the last cure eb25a62aec, 14 lines, by the main session.
+- **Run:** judge-audit 130 of 130 at eb25a62aec; on arm64 flat-diff's kept seeds at 557268f1c0, all plants caught; on amd64 the same kept seeds at 557268f1c0, passed, regs-1's plant refused with `register`. Owed: native-sample whole on both processors (the stricter check must refuse no good image), llvm-native's four real controls at the last head.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:00 UTC: The Rust front's bodies beside rustc's, second round: fifteen more differences cured, eight of them silent (rust-front-diff-2-1223)
+
+- **How:** programs over std's families (closures, derives, macros, paths, function items) through `bin/rust-front`'s MIR against rustc 1.99.1's at the pin, body by body. The gate row std-rows holds 104 bodies and 9 planted faults.
+- **Silent before:** a builtin type's Clone through a reference; the order of closures' numbers; the derived Hash of an enumeration with one variant wrote a word too many; derived Debug printed `r#type`; the text of `stringify!`, `dbg!` and `assert!` (rustc's own printer ported: arbace/rust/front/ast_pretty.ae, its origin and licence noted there, in LICENSE.md and in doc/ARBACE.md); a macro's `let` hid its argument's type; of two functions in one place the first was always called; a `$p:path` arm took a call that begins with `<`.
+- **Loud before, taken now:** `$p:path` in calls, types, bounds, patterns and `use`; calls through `&&f`; types with raw names; the clone of `(u8, u8)`; a function made a pointer out of a local. The last three have no row yet.
+- **Read by a non-author** at the landing head 40461d6179: can land. It ran 17 programs of its own against rustc. **Silent faults it found, as wrong before this branch, open for the next round:** one generic function at two arguments typed as the first; an array of functions as an argument of a generic call; calling a `Box<F>` of a function pointer calls the box.
+- **Run at that head:** std-rows; eight programs on the running road, seven with rustc's output and one refused by name; mir-diff's seeds 16 to 43, 416 of 418 bodies equal (two differ in an unwind edge, cause not known); two compile checks. **Not run:** `bin/rust-front essential`; an audited run of the five hand-edited rows of test/gate/loads.edn.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:16 UTC: C++: a constraint's atoms answer one by one, as the standard has it (cpp-iter-concepts-1223)
+
+- **Silent before:** a `decltype` that failed inside a constraint made the function around it not viable, or the whole constraint false, where only its own atom is ([temp.constr.atomic]/3): `requires (T::v > 0) || (sizeof(T) == 4)` was false for `int`, true in g++. Found by the census of libstdc++'s headers (iterator concepts).
+- **Now** the code generator judges each atom with its own substitution, and `&&` and `||` stop at the operand that decides. The checker still counts a failed first operand for the whole constraint: the other half, on cpp-diff-3-1223, which waited for this.
+- **Rows:** iterator-concepts, constraint-own-answer, constraint-atoms (samples of codegen-gen beside g++), and a selftest that counts the atoms evaluated, since no output shows a needless evaluation. C++'s essential subset gains the generator's five light samples (cpp-essential, 30 s with the others on arm64).
+- **Read by non-authors** (two, both on the Mac): the first round found three faults, two cured here, the third (CIC3) open for a later branch; the cures hold on about 20 probes of their own; the last commit holds, with two mutants of the reader's own caught (`&&` that evaluates both, a counter that never counts)
+- **Run at 2b505f45ad, on arm64:** the selftest with its two mutants, both caught; the gate's plan and its two table tests; the compile check of 68 sources, 0 failed. codegen-gen whole ran at a22d5a5575: 204 of 204. **Not run:** the C++ runtime's build with it (its key moves; three more C++ branches move it too), anything on amd64.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:19 UTC: Loops of the core's flat route count against the preemption budget: a compiled spin that a handler or a thread ends does end (c-flat-watch-1223)
+
+- **The gap:** C's old compiled route (cf2g) has counted its loops since crt-signals-1223; the core's route, which is to replace it, did not. Six of the seven signal and thread spins of ci's run corpus never ended when built by it. Found while preparing the old route's removal.
+- **Now** flatc counts by the same rule, said of the operations: a loop is spared only where every turn surely passes a call. The seven have the old route's forms and pass; loop-call-count is a row of flat-aot-sample; a mutant that takes a call in one branch for a sure one is caught by it.
+- **Where the two routes now differ on purpose, the old one wrong:** a call anywhere in a statement expression counted as one of every turn, so such a spin never ends compiled by cf2g, as a user's program would be on main today. cf2g is left alone, being retired; the row lands with the retirement.
+- **Read by a non-author** at b0c5187c04, no finding. The merge of main into the branch (one conflict, test/core/unit_stores.ae) was read by nobody else.
+- **Run at 641cb9230b:** the seven spins' forms by both routes; loop-call-stmt.c by the core's route; flat-compile-sample, 6 judged, 0 failed; the compile check of 64 sources, 0 failed.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:33 UTC: goi's checker: a program's generic instances end with it, and cgo's programs share one checked library (goi-instances-1223)
+
+- **The fault:** the instances of every generic type stood in one table of the process, so no session of goi's checker was ever freed: about 54 MB for each program that cgo-sample checks, until its memory limit; the step had no verdict since.
+- **The cure:** an instance is held by the newest type among the generic type, its arguments' named types and type parameters: an instance over a program's own type goes with the program, one over the library's types stays with the library. With that, all programs of one cgo process share one session of the library.
+- **Measured** (this host, loaded): ten programs, 7 to 12 s each once the library is checked, where a session of their own took 50 to 97 s; the live heap stays level over ten checks. The same ten programs, as they are and with two planted errors each: the same answers both ways.
+- **Read by a non-author** (on the Mac, at this head): no defect; ill-typed and invalid recursive types checked in either order leave the others as they are alone; 5 times 32 checks at once over one cold session, each its answer alone. The first commit had a second reader.
+- **Tests:** goi's checker tests, 7 tests, 76 assertions, 0 failures; two mutants of the rule fail them. Compile check of 92 sources, 0 failed.
+- **Not run:** cgo-sample whole at this head (it waits for its place under the lock; its verdict is entered when it is there), goi's records over the corpora, `annotations linux-dirtest`.
+
+## 2026-12-24 00:39 UTC: Scheme: ports, their transcoders and `parameterize` answer as Chez does (scheme-ports-1223)
+
+- **How it was found and judged:** six programs of questions about ports (ports-look, -look2, -param, -q3, -q4 and a formatter's handlers), each run once on this host by the pinned Chez 10.3.0; five goldens are Chez's own output, ports-formatter-handlers' golden is si's own. Written on the Mac, each round's questions by a reader who had not written the cure.
+- **What was wrong in silence:** `parameterize` of the current ports did not restore them as Chez does, on entry, on exit and when a swap raises; a cut-short utf-8 sequence gave another number of replacement characters; a decoding error named another procedure, and reading on after it began at another byte; `unget-char` at an end of file gave back the wrong item; `transcoded-port` left the port it wraps open.
+- **Two false passes found on the way:** in Chez's own test file 7.ms two clauses had passed only because a procedure was called with one argument too many and the error satisfied the test; they now stop at a name si does not bind, and count as not run.
+- **Kept as the user ruled (SCS4 (d)):** `(angle 1.0)` is 0.0 under `(rnrs)`.
+- **Run, on arm64:** nine port programs interpreted, ports-q4 and ports-look2 compiled, all as their goldens; si's unit tests; the essential subset without a regression; the 13 test files of Chez's that the change can reach (102 mats pass, 29 fail, 252 not run, 4 skipped, unchanged by the last commit), their records renewed.
+- **Limits, in the SPEC (§14):** the size of Chez's decoding buffer is not known (under 20,000 bytes), si's is 1,024 characters: built as recommended, not ruled by the user; an encoding error under error mode `raise` comes at the write and not at the flush.
+- **Not run:** the other files of Chez's tests, amd64. The last commit (f5bab01175) read by the same reader: holds; one small fault it found (a repositioned port in error mode `raise` keeps what it had decoded) is cured in a commit of its own, still to come.
+
+## 2026-12-24 00:43 UTC: Three checks that were red on this amd64 host, cured (hunt-amd64-1223)
+
+- **How they were found:** a run, step by step on this host, of the gate steps' tests that nothing had run since the branches of 12-22 and 12-23 landed (39 steps, cut to what those branches touch); it goes on.
+- **core-cures-test was red on main** since judges-named-3 landed: run_scheme calls a function the test did not cut out with it, and reads a record the test did not make. The test has both now: 242 checks, 0 failed.
+- **asm-arm64-decode** judged the host's own code as arm64's on a host that is not one: it is judged only where the host is an arm64 ELF.
+- **jsi-fma-check:** two products of the page world's file times could be fused into one rounding on arm64; both are converted now. Its control looked for `1000000.0`, which the printer writes `1e6` since its literals changed: it had not been able to find the fault it plants.
+- **Read** by the main session, line by line; the cures' author is the one who ran the hunt. **Not run:** 107 of the 109 tests of test/gate at today's main: they run once when the gate's light tests have landed.
+
+## 2026-12-24 00:47 UTC: C's silent answers, third round: bit-fields beside others, attributes after a body, #pragma pack as gcc reads it, processes that share memory (c-silent-3-1223)
+
+- **The C front:** a 64-bit bit-field off its unit's edge overwrote its neighbour's bits; `#pragma pack` inside a structure's body and its push with a number and a name in either order; C23's attributes after a record's brace align a variant of the type; bit-fields of over-aligned types. C++: a packed char's bit-field across its byte.
+- **crt:** the state of a vfork child is an object of its own, exchanged when the parent goes on, so signals, their queued entries and what a process ignores stay with the process they belong to; getauxval's ids, AT_PHNUM and AT_EXECFN; getresuid and getresgid.
+- **Rows:** pack-spellings, attributes-after-body, vfork-threads, auxv-ids; layouts-random stores beside ones now; bits-packed for C++; c-bits-edge for the C-to-Go and C-to-Rust roads.
+- **Refused by name, not cured:** a thread made by a vfork child; in C++, a bit-field with its own alignment or under #pragma pack.
+- **Read by non-authors:** the front, the checker and crt at 60fa533541 by two, one of whom found a fault cured in dfa6082a64; the difference up to 28f49e53ce, with the merge of c-silent-2 and mach-signals, by a third, by reading alone: can land. A small limit it named: a signal sent across a vfork child counts against the sender's RLIMIT_SIGPENDING, on Linux the target's.
+- **Run at ec02c8f750** (the landing head adds one record row): ci's run corpus whole, interpreted, 209 programs, 207 pass and 2 in their recorded classes; five programs compiled; vfork-threads three times, and without one of its cures it fails. At 28f49e53ce the compile check of 73 sources, 0 failed. At earlier heads only: seven rows on the flat route, c-bits-edge by cgo and c2r. **Not run:** the C++ samples whole (one line of the C++ generator changed; they run at the next C++ landing's head), arm64 and riscv64 (built only).
+- **The merge of main** met one conflict, the sums of c2r-idiom.edn, resolved by the main session: both sides' changes added. A whole run at the merged head (214 programs, 163 translated; fixtures, controls and mutants right) finds this branch's row, c-bits-edge, as recorded. **It fails on five rows of earlier landings:** c2r-refs-str.c is translated since c-real-2-1223 where the record says not yet; c2r-int128-ends.c has no row; and c-init-once.c, c-inits.c and cgo-inits.c were recorded by name, but a whole run never takes them, so it calls them missing. The list and the five rows are cured on c2r-bits-1224, not here.
+- **Open:** crt has no mknod (ENOSYS, loud), and a FIFO made by a child could block a program whose reader and writer are two threads: crt-fifo-1223.
+- Built as recommended, not ruled by the user.

@@ -589,7 +589,7 @@
         compile-module (requiring-resolve 'arbace.python.compile/compile-module)
         ir-text (requiring-resolve 'arbace.python/ir-text)
         d (convert (run-dump {"--file" file}))]
-    (when (error? d) (throw (ex-info (str "not read: " (subs (pr-str d) 0 (min 160 (count (pr-str d))))) {})))
+    (when (error? d) (throw (ex-info (str "not read: " (subs (pr-str d) 0 (min 160 (count (pr-str d))))) {:core/python-refused :read})))
     (ir-text (compile-module d))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -645,6 +645,19 @@
     (persistent! out)))
 
 (defn- msg [^Throwable e] (str/replace (or (.getMessage e) (str (class e))) #"[\t\n\r]" " "))
+
+(defn ir-row
+  "ir's row of one source (ID TAB OUT TAB CLASS TAB WHY), its IR text (ir, ID's source -> the text) written to OUT: ok; no-ir where the
+  reader refuses the source (its error form) or the compiler does (a SyntaxError, CPython's); crash for any other throw and for a
+  text that is no IR (judges-named-3-1223: every throw was no-ir, a refusal, so a crash of the reader or the compiler passed)."
+  [id src out ir]
+  (let [t (try (ir src) (catch Throwable e e))
+        cut (fn [^String s] (str/replace (subs s 0 (min 200 (count s))) #"[\t\n\r]" " "))]
+    (cond
+      (and (string? t) (str/starts-with? t "{")) (do (spit out t) (str id "\t" out "\tok\t\n"))
+      (string? t) (str id "\t-\tcrash\tno IR: " (cut t) "\n")
+      (let [d (ex-data t)] (or (= :read (:core/python-refused d)) (= 'SyntaxError (:class d)))) (str id "\t-\tno-ir\t" (cut (msg t)) "\n")
+      :else (str id "\t-\tcrash\t" (cut (str (.getName (class t)) ": " (msg t))) "\n"))))
 
 (defn judge-text
   "A unit's text judged against its module (FORM, the input's TEXT): nil, or the first reason it fails."
@@ -758,7 +771,14 @@
          ["raise-tag" "a raise's abort to another prompt (:tag \"ocaml\")" #(jt (swap1 t ":raise :raise :tag \"python\"" ":raise :raise :tag \"ocaml\"")) "no instruction of the table"]
          ["fall-dropped" "a fall into the next block removed" #(jt (drop-line t ":attrs {:fall true}")) "no terminator"]
          ["spacing" "a space added" #(jt (swap1 t "(op " "(op  ")) "printed again"]
-         ["bytes" "the IR's text with a space more (its forms equal)" #(judge-text ds t form (str/replace-first input ", " ",  ") id) "bytes: other bytes"]]]
+         ["bytes" "the IR's text with a space more (its forms equal)" #(judge-text ds t form (str/replace-first input ", " ",  ") id) "bytes: other bytes"]
+         ;; ir's rows (judges-named-3-1223): a crash of the compiler, a text of no IR, and the refusals by name
+         ["ir-crash" "the compiler's NullPointerException" #(ir-row "x" "x.py" "-" (fn [_] (throw (NullPointerException. "planted")))) "\tcrash\tjava.lang.NullPointerException"]
+         ["ir-text" "a compiler's text of no IR" #(ir-row "x" "x.py" "-" (fn [_] "no")) "\tcrash\tno IR"]
+         ["ir-syntax" "the compiler's SyntaxError" #(ir-row "x" "x.py" "-" (fn [_] (throw (ex-info "invalid syntax" {:class 'SyntaxError})))) "\tno-ir\tinvalid syntax"]
+         ["ir-unread" "the reader's refusal" #(ir-row "x" (str root "/test/core/kernel/python_sample.py") "-"
+                                                    (fn [_] (throw (ex-info "not read: (python/error)" {:core/python-refused :read})))) "\tno-ir\tnot read"]
+         ["ir-other" "an ex-info of the compiler's own, no SyntaxError" #(ir-row "x" "x.py" "-" (fn [_] (throw (ex-info "compile: unknown expression x" {})))) "\tcrash\t"]]]
     (vec (concat
            [[:sample "python_sample.ir" (= fresh-ir input) (if (= fresh-ir input) "the compiler's IR of python_sample.py byte for byte" (str "python_sample.py compiles to other IR: " (subs (str fresh-ir) 0 (min 120 (count (str fresh-ir))))))]
            [:sample "python_sample.core" (= t want) (if (= t want) "the sample's lowering byte for byte" "the lowering gives other bytes than python_sample.core")]
@@ -877,14 +897,14 @@
                rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
                sb (StringBuilder.) tot (atom {})]
            ;; each source of LIST (ID TAB SOURCE TAB OUT) compiled to its IR text in OUT; RAW a row a source: ID OUT ok, or
-           ;; ID - no-ir WHY (the reader or the compiler refused it: no unit exists)
+           ;; ID - no-ir WHY (the reader or the compiler refused it: no unit exists), or ID - crash WHY (ir-row)
            (doseq [[id src out] rows]
-             (let [t (try (ir-of src) (catch Throwable e (msg e)))]
-               (if (and (string? t) (str/starts-with? t "{"))
-                 (do (spit out t) (swap! tot update :ok (fnil inc 0)) (.append sb (str id "\t" out "\tok\t\n")))
-                 (do (swap! tot update :no-ir (fnil inc 0)) (.append sb (str id "\t-\tno-ir\t" (subs t 0 (min 200 (count t))) "\n"))))))
+             (let [row (ir-row id src out ir-of)]
+               (swap! tot update (keyword (nth (str/split row #"\t") 2)) (fnil inc 0))
+               (.append sb row)))
            (spit raw (str sb))
-           (println (str "core.python ir: " (count rows) " sources: " (:ok @tot 0) " compiled, " (:no-ir @tot 0) " refused no-ir")))
+           (println (str "core.python ir: " (count rows) " sources: " (:ok @tot 0) " compiled, " (:no-ir @tot 0) " refused no-ir, "
+                         (:crash @tot 0) " crashed")))
     "lower" (do (print (k/print-unit (lower-module (read-string (slurp (second args))) (or (nth args 2 nil) (second args))))) (flush))
     "units" (let [[_ lst fault] args
                   rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
