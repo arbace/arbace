@@ -227,9 +227,11 @@
                 owner (HashMap.) _ (doseq [g gs [nm v] (:exports g)] (.put owner (first (vparse v)) nm))
                 all (reduce into #{} defs)
                 uses (mapv (fn [g own] (filterv #(and (contains? all %) (not (contains? own %))) (values-in (:ops g)))) gs defs)]
-            (when (every? #(.containsKey owner %) (apply concat uses))
+            (when (and (every? #(.containsKey owner %) (apply concat uses)) (every? #(every? all (values-in (:ops %))) gs))
               (let [consts (when (= crop :scheme) (:consts (attrs op)))
                     shell (in-scope op at (constantly []))
+                    sown (vec (sort (results [shell]))) srank (into {} (map-indexed (fn [j v] [v j]) sown))
+                    shell (with-values srank shell)
                     ;; who refers to each constant: one definition, or the program
                     refs (HashMap.)
                     _ (when consts
@@ -241,7 +243,7 @@
                     [shell sb] (ranked crop (if consts
                                               (let [s (map-consts shared shell)] (with-pairs s :attrs (assoc (attrs s) :consts (mapv #(nth consts %) kept))))
                                               shell))]
-                {:shell shell :shell-base sb :at at
+                {:shell shell :shell-base (assoc sb :own (runs sown)) :at at
                  :defs (vec (map-indexed
                               (fn [i {:keys [name ops]}]
                                 (let [us (nth uses i) n (count us) own (vec (sort (nth defs i))) rank (into {} (map-indexed (fn [j v] [v (+ n (long j))]) own))
@@ -284,7 +286,8 @@
         whole (walk (fn [y] (if-let [u (when (symbol? y) (:use (meta y)))]
                               (symbol (str (or (by u) (refuse "link: a unit uses " (k/pr-data u) ", which no definition is")) (:rest (meta y)))) y))
                     (order back))
-        shell (unranked crop shell shell-base)]
+        shell (let [own (unruns (:own shell-base))]
+                (with-values #(or (get own %) (refuse "link: the program's value %" % " has no number")) (unranked crop shell shell-base)))]
     (if (= crop :ocaml)
       (in-scope shell at (constantly whole))
       (let [n (reduce + (count (:consts (attrs shell))) (map #(reduce + 0 (map second (:consts (:base %)))) defs))
