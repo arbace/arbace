@@ -14,6 +14,7 @@ const char *b1[IN] = {[I0] = "a", [I1] = "b"}; int b2[] = {[IN] = 1, [I0 ... I1]
 int b3[2][3] = {[1][2] = 4, [0] = {[2] = 1}, [0 ... 1] = {1}, {2}}; int b4[2][3] = {1, 2, 3, {[2] = 1}};
 struct T b5 = {.b[1].v[1] = 3, .b[1].w[3] = 2, .b[0] = {.v = {1}}}; struct { int n; int a[]; } b6 = {1, {[3] = 1}};
 struct { int v[2]; int w[4]; } b7 = {1, 2, {[3] = 1}}; struct { struct { int a; int v[2]; }; int w; } b8 = {.v[1] = 1, .w = 2};
+struct { int v[2]; int w[2]; int u[4]; } c9 = {.w = {1}, {[3] = 1}};
 int b9[] = {}; int c0(void) { int y[] = {}; return sizeof b9 + sizeof y; }
 constexpr int *c1 = &gi; /* { dg-error ".constexpr. pointer initializer is not null" } */
 constexpr const char *c2 = "abc"; /* { dg-error ".constexpr. pointer initializer is not null" } */
