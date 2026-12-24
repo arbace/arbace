@@ -3399,3 +3399,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **read-print-diff-1224** (the Mac, in work) puts each crop's texts through 11 layouts (line ends, a byte-order mark, tabs, blanks, comments in every gap, no final newline): of some 5,000 prints with the text's own layout kept, each that succeeded gave the text back byte for byte. What it found is cured on its own branches, this one first.
 - **memory(...), captures(...), initializes(...), inrange(...), thread_local(...)** and the like kept the source text between the parens, so a tab or a comment gave another form for the same module. They are read as tokens and joined as LLVM prints them (none around `|`, `0,1` in allocsize and vscale_range). Over 53 files of LLVM's own attribute tests 51 have the forms they had, and 2 now have LLVM's printed text.
 - **Row:** test/repr/llvm/layout-test.bash, at the end of the gate's llvm-essential and as a part of llvmi-check. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:46 UTC: Random amd64 words beside the processor, without gcc or Python, in the gate's full tier (asm-words-amd64-1224)
+
+- mach-silent-1224's harness for amd64 was a C program and a Python script run by hand, since no check may use the host's compiler. It is one file now, test/core/diff/words-amd64.ae, as arm64's twin: it writes the processor's static executable itself (a few dozen forms encoded by hand, each checked once by our decoder), whose signal handler gives the state after the instruction, RIP included; a word that loops is stopped by a timer, run once more alone and then lost by name.
+- **Parity on this host:** the old harness's 3,000 strings through both gave the same lines and the same counts (433 compared, none that fails), both controls found; `ebfe` and `7afe` were lost to the timer by name. The C program, the script and the old table side are removed.
+- **The step asm-words-amd64** (full tier, amd64 alone): 1,000 lines of seed 1 and the two controls, 60 s at a load of 37, 2.0 GiB a process, two at once.
+- Read by the main session. Built as recommended, not ruled by the user.
