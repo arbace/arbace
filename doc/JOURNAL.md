@@ -3311,3 +3311,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Run at 41ddee8c5f:** the compile check of sema and template, 0 failed; the digests of 207 samples (205 unmoved, two refused by name as `refusals.edn` has them); concepts-diag, 27 cases, 0 not behaving. The eight new samples print what g++ prints.
 - **Not run:** ci, the evaluator and native on the new samples; the C++ corpora and dg lists; core-kept; arm64.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:55 UTC: arm64's meaning table held to the processor, word by word (mach-arm64-hw-1224)
+
+- **What it is:** `bin/core-kernel asm-words` on an arm64 host (test/core/diff/words-arm64.ae, with no compiler and no Python): random words of the table's rows, one or a pair at a time, run by the processor and by the meaning table from the same state; registers, flags, the saturation flag and memory compared.
+- **What it found:** two batches of 3,000 lines met each of the 762 records that have a row; 2,365 and 2,416 lines compared, no difference in a meaning. One fault of ours: an address within its width of 2^63 threw Java's overflow in the table's evaluator; it wraps now as the processor's does, four runs in mach-meaning-forms.edn.
+- **Known gap, named in SPEC §46.10:** twelve saturating forms (SQADD to UQRSHRN) have no row, UQSUB and UQXTN none but of 16-bit elements: a branch of its own (mach-arm64-sat-1224). FPCR's controls other than the rounding mode stay a trap by name.
+- **Step:** asm-words-arm64, full tier, on an arm64 host alone (absent on this one): the fixed seed, 400 lines and two controls, the saturation flag cleared and an ADD made a subtraction, each found; 16 s, 1.0 GiB.
+- **Checked:** the verb on the merge of main; audited-test, crops-test, costs-test. The table's change and the step read by the main session; the harness by its author alone. Built as recommended, not ruled by the user.
