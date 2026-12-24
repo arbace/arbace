@@ -2209,6 +2209,25 @@
     (let [x (peek (vec (adt-fields (second a) (nth a 2)))) y (peek (vec (adt-fields (second b) (nth b 2))))]
       (when (and x y) [(second x) (second y)]))))
 
+(defn- unsizing-args
+  "The places among struct ID's arguments ARGS that its unsizing may change (unsizing_params_for_adt): the types and constants its last field
+  names and no other field does"
+  [id args]
+  (let [marks (vec (map-indexed (fn [i a] (cond (c/region? a) a (and (vector? a) (#{:cval :cparam :cexpr :cpath} (first a))) [:cparam i (str "#" i)] :else [:param i (str "#" i)])) args))
+        in (fn [t] (set (for [x (tree-seq coll? seq t) :when (and (vector? x) (#{:param :cparam} (first x)) (= (str "#" (second x)) (nth x 2 nil)))] (second x))))
+        fs (mapv second (adt-fields id marks))]
+    (if (seq fs) (reduce disj (in (peek fs)) (mapcat in (pop fs))) #{})))
+
+(defn- same-but-unsized!
+  "Whether structs A and B, one definition, are one type but for the arguments its unsizing may change, their variables made one; false
+  where none may (E0308: `Two<i32, i32>` is no `Two<u8, dyn Tr>`, nor `P<i32>` a `P<dyn Tr>` whose PhantomData<T> names T too)"
+  [a b]
+  (let [may (unsizing-args (second a) (nth a 2)) sn (snapshot)]
+    (or (= *fault* "rf-unsize-others")
+        (and (boolean (seq may))
+             (or (every? (fn [[i x y]] (or (may i) (c/region? x) (unify x y))) (map vector (range) (nth a 2) (nth b 2)))
+                 (do (rollback! sn) false))))))
+
 (defn- unsizes?
   "A: Unsize<B>: to a trait object, an array to its slice, a struct by its last field"
   [a b]
@@ -2217,16 +2236,23 @@
          (case (first b)
            :dyn (and (not (open-ty? a)) (or (not= :dyn (first a)) (boolean (dyn-upcast? a b))))
            :slice (= :array (first a))
-           :adt (if-let [[x y] (tail-types a b)] (unsizes? x y) false)
+           :adt (if-let [[x y] (tail-types a b)] (and (unsizes? x y) (let [sn (snapshot) ok (same-but-unsized! a b)] (rollback! sn) ok)) false)
            false))))
+
+(defn- struct-tail
+  "T, or the last field's type of the struct T, of the struct that is, and so on (struct_tail)"
+  [t]
+  (loop [t (shallow t) n 0]
+    (if (and (vector? t) (= :adt (first t)) (not (enum? (second t))) (< n 16))
+      (if-let [x (some-> (peek (vec (adt-fields (second t) (nth t 2)))) second shallow)] (recur x (inc n)) t)
+      t)))
+
+(defn object-tail? "Whether T is a trait object or a struct with one last" [t] (= :dyn (first (struct-tail t))))
 
 (defn- unsized-struct?
   "Whether T is a struct whose last field is unsized: an expression of it is of a sized type first (Expectation::rvalue_hint)"
   [t]
-  (loop [t (shallow t) n 0]
-    (if (and (vector? t) (= :adt (first t)) (not (enum? (second t))) (< n 16))
-      (let [x (some-> (peek (vec (adt-fields (second t) (nth t 2)))) second shallow)] (if (#{:slice :str :dyn} (first x)) true (recur x (inc n))))
-      false)))
+  (let [t (shallow t)] (and (vector? t) (= :adt (first t)) (boolean (#{:slice :str :dyn} (first (struct-tail t)))))))
 
 (defn- unsize!
   "What A: Unsize<B> (unsizes?) says of their variables: the elements' types one, the trait's obligations, a struct's other arguments one"
@@ -2235,9 +2261,7 @@
     (case (first b)
       :dyn (unsize-obligations! a b)
       :slice (unify (second a) (second b))
-      :adt (do (when-let [[x y] (tail-types a b)] (unsize! x y))
-               (doseq [[x y] (map vector (nth a 2) (nth b 2)) :when (and (vector? x) (vector? y) (not (c/region? x)) (not (unsizes? x y)))]
-                 (try-unify x y)))
+      :adt (do (same-but-unsized! a b) (when-let [[x y] (tail-types a b)] (unsize! x y)))
       nil)))
 
 (defn- type-args "An ADT's arguments but its regions" [t] (vec (remove c/region? (nth t 2))))
@@ -2327,6 +2351,9 @@
       (do (adjust! e [["Pointer" to]])
           (unsize-obligations! (nth f 2) (nth t 2))   ; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
           true)
+      ;; (rust-front-diff-4-1224: and a struct's by its tail, before `*mut T` as `*const T`: `*mut W<[i32; 2]>` as `*const W<[i32]>` was a copy)
+      (and (= :ptr (first f)) (= :ptr (first t)) (or (second f) (not (second t))) (= :adt (first (shallow (nth t 2)))) (not= *fault* "rf-unsize-raw") (unsizes? (nth f 2) (nth t 2)))
+      (do (adjust! e [["Pointer" to]]) (unsize! (nth f 2) (nth t 2)) true)
       ;; RF12: *mut T to *const T: Pointer(MutToConstPointer) (coerce_raw_ptr)
       (and (= :ptr (first f)) (= :ptr (first t)) (second f) (not (second t)))
       (let [ok (unify (nth f 2) (nth t 2))]
@@ -2338,8 +2365,6 @@
       ;; (rust-front-diff-4-1224: any Unsize, `let p: *const [i32] = &[1, 2];`)
       (and (= :ref (first f)) (= :ptr (first t)) (or (nth f 2) (not (second t))) (unsizes? (nth f 3) (nth t 2)))
       (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ptr (boolean (second t)) (nth f 3)]] ["Pointer" to]]) (unsize! (nth f 3) (nth t 2)) true)
-      (and (= :ptr (first f)) (= :ptr (first t)) (or (second f) (not (second t))) (= :adt (first (shallow (nth t 2)))) (unsizes? (nth f 2) (nth t 2)))
-      (do (adjust! e [["Pointer" to]]) (unsize! (nth f 2) (nth t 2)) true)
       ;; &T (&mut T) to *const T (*mut T): Deref, Borrow(RawPtr)
       (and (= :ref (first f)) (= :ptr (first t)) (or (nth f 2) (not (second t))))
       (let [ok (unify (nth f 3) (nth t 2))]
