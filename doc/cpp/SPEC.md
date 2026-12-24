@@ -1321,6 +1321,12 @@ so dropped as a header's refused declaration is; an explicit specialization's me
 S<int>::g;`, what `template<> int S<int>::g(int);` declares, which we take; g++ and clang++ take both, main's run) is taken for a static
 data member's and refused, "no static member g"; the checker is unchanged. Built as recommended, not ruled by the user.
 
+**Enumerations over bool** (cpp-enum-bool-1224). A value cast to `enum E : bool` is first converted to bool ([expr.static.cast]/10, CWG 2338): `(E)2` and
+`(E)256` are true, as clang++ 23.1.5 has them. g++ 15.2 keeps the low bit, and the code generator had done so too, while its constant evaluation said 1. A floating
+value is truncated, as in both compilers: `(E)0.5` is false, and from 2 on no constant. The checker refuses for every enumeration what both compilers refuse and it
+took in silence: a cast from a pointer or `nullptr`, `op=` and `++` or `--` without an operator of the program's; and `enum E : bool { A = 2 }`. Rows:
+`test/cpp/selftest/silent/enum-bool.cpp`, `test/cpp/selftest/enum-bool/` (by `enum-bool-diag.sh`).
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of

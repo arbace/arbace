@@ -5101,8 +5101,8 @@
             ;; represent is ill-formed ([expr.const]/12's narrowing): GCC's "enumerator value 500 is outside the range of
             ;; underlying type 'char'", at the enumerator; cpp0x/enum_base.C, enum27.C)
             (when (and (checking?) x (integer? v) (not @wide) (or scoped (get-in n [:fixedUnderlyingType :qualType]))
-                       (abi/integral? (abi/unq under)) (not= :bool (abi/bn (abi/underlying (abi/unq under)))))
-              (let [bits (* 8 (abi/size-of under))
+                       (abi/integral? (abi/unq under)))
+              (let [bits (if (= :bool (abi/bn (abi/underlying (abi/unq under)))) 1 (* 8 (abi/size-of under))) ; (cpp-enum-bool-1224: `enum E : bool { A = 2 }`)
                     sg (abi/signed? under)
                     xv (if (and (neg? (long v)) (re-find #"^unsigned long( long)?( int)?$" (str/trim (str (get-in x [:type :qualType])))))
                          (+ (bigint v) (bigint (.shiftLeft java.math.BigInteger/ONE 64)))
@@ -7368,6 +7368,7 @@
 
 (declare wide?)
 
+(declare fp->long)
 (defn- from-src
   "cpp-s13: an integral value of the type `src` as the value it stands for when converted to a 128-bit type: a 64-bit unsigned
   one held as a negative long is 2^64 more ([conv.integral]/2's zero extension)."
@@ -7541,7 +7542,7 @@
                 :int (if (:ice e) 1 (if (and (:ty e) (wide? (:ty e))) (ce-wrap (:ty e) (:v e)) (:v e)))
                 ;; G5c: the value converted to the cast's type ([conv.integral]/3: modulo 2^N for an unsigned one), so that
                 ;; libstdc++'s __numeric_traits_integer<unsigned>::__is_signed, (_Value)(-1) < 0, is false
-                :cast (let [v (ev (:e e))] (if (abi/integral? (:ty e)) (ce-wrap (:ty e) (from-src (:ty (:e e)) (:ty e) v)) (fail :const "constant cast")))
+                :cast (let [v (ev (:e e))] (if (abi/integral? (:ty e)) (ce-wrap (:ty e) (if (and (= :fp->int (:ck e)) (float? v)) (fp->long v) (from-src (:ty (:e e)) (:ty e) v))) (fail :const "constant cast")))
                 ;; (CP325 (a): 64-bit arithmetic wraps, as the unsigned types' modulo 2^N does; a signed overflow is the
                 ;; program's error, which this evaluation does not judge -- parse/enum4.C's 9223372036854775807ULL * 2 + 1 had
                 ;; thrown Java's ArithmeticException, a crash of the analysis)
@@ -8264,7 +8265,7 @@
                                                       ;; fn11(__builtin_inf ()))
                                                       (when (and (checking?) (= :fp->int (:ck e)) (number? v) (abi/integral? t))
                                                         (let [d (double v)
-                                                              bits (* 8 (long (abi/size-of (abi/underlying (abi/unq t)))))
+                                                              bits (if (= :bool (abi/bn (abi/underlying (abi/unq t)))) 1 (* 8 (long (abi/size-of (abi/underlying (abi/unq t))))))
                                                               u (not (abi/signed? t))
                                                               half (.shiftLeft java.math.BigInteger/ONE (int (dec bits)))
                                                               lo (if u 0N (- (bigint half))) hi (if u (dec (* 2 (bigint half))) (dec (bigint half)))]
@@ -11055,6 +11056,9 @@
       (abi/void? to) (cast-node e :void to)
       (and (not (checking?)) (abi/void? from)) (fail :conversion "void value not ignored as it ought to be")
       (= :bool (abi/bn to)) (cast-node e :to-bool to)
+      ;; (cpp-enum-bool-1224: `enum E : bool`: the value is first converted to bool, [expr.static.cast]/10 (CWG 2338), so (E)2 and (E)256
+      ;; are true, clang++'s answer; g++ 15.2 keeps the low bit, as this did. A floating one is truncated, out of range from 2 on, as both do)
+      (and (abi/enum? to) (= :bool (abi/bn (abi/underlying to))) (abi/integral? from)) (cast-node e :to-bool to)
       (and (abi/integral? from) (abi/integral? to)) (if (= (abi/llvm-type from true) (abi/llvm-type to true)) (cast-node e :noop to) (cast-node e :int to))
       (and (abi/integral? from) (abi/floating? to)) (cast-node e :int->fp to)
       (and (abi/floating? from) (abi/integral? to)) (cast-node e :fp->int to)
@@ -11108,6 +11112,10 @@
           (and fc tc explicit? (abi/derived-from? tc fc)) (cast-node e :derived to)
           :else (cast-node e :noop to)))
       (and (abi/ptr? to) (abi/integral? from) explicit?) (cast-node e :int->ptr to)
+      ;; (cpp-enum-bool-1224: [expr.static.cast], [expr.reinterpret.cast]/4: a pointer or nullptr converts to an integral type, never to an
+      ;; enumeration: g++'s "invalid cast from type 'int*' to type 'E'")
+      (and (abi/enum? to) explicit? (or (abi/ptr? from) (= :nullptr (abi/bn from))))
+      (fail :named-cast "invalid cast from type " (cx-tyname from) " to type " (cx-tyname to) " (an enumeration)")
       (and (abi/integral? to) (abi/ptr? from) explicit?) (cast-node e :ptr->int to)
       ;; (cpp-diff-1223, the code generator: [expr.reinterpret.cast]/4, std::nullptr_t to an integer as (void *)0 is)
       (and (not (checking?)) explicit? (abi/integral? to) (= :nullptr (abi/bn from)))
@@ -16004,6 +16012,9 @@
     (fail :assign "assignment to an rvalue (a compound assignment's)"))
   (cx-read-only! l nil ctx)
   (gen-operands! o l r true)
+  ;; (cpp-enum-bool-1224: `e |= T` without an operator of the program's: the arithmetic result converts to no enumeration, g++'s "invalid conversion from 'int' to 'E'")
+  (when (abi/enum? (abi/unq (:ty l)))
+    (fail :conversion "cannot convert " (cx-tyname abi/int*) " to " (cx-tyname (abi/unq (:ty l))) " implicitly (the result of '" o "=')"))
   (let [lt (abi/unq (:ty l)) r (rv (bf-operand r))]
     (if (abi/ptr? lt)
       {:op :cassign :o o :l l :r (convert-scalar r abi/long* false) :ct lt :ty (:ty l) :cat :lv :ptr true}
@@ -20385,6 +20396,9 @@
                             ;; completely-defined object type: a pointer to member none, GCC's "wrong type argument to increment")
                             (when (and (checking?) (abi/mptr? (abi/unq (:ty e))))
                               (fail :type "wrong type argument to " (if (= o "++") "increment" "decrement") " (a pointer to member)"))
+                            ;; (cpp-enum-bool-1224, the checker: an enumeration's, no operator++ of the program's found)
+                            (when (and (checking?) (abi/enum? (abi/unq (:ty e))))
+                              (fail :nomatch "no match for 'operator" o "' (an operand of enumeration type)"))
                             (when-not (checking?)
                               (let [t (abi/unq (:ty e))]
                                 (when (or (abi/enum? t) (abi/class? t) (= :nullptr (abi/bn t)) (and (= :bool (abi/bn t)) (or (= o "--") (>= (long *cxx-year*) 17)))
