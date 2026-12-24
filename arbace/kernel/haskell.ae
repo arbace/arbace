@@ -263,10 +263,22 @@
 (defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
 (defn- fresh-n [n] (vec (repeatedly n fresh)))
 
-(defn- mk-op [results nm operands & {:keys [regions attrs]}]
+(def ^:private ^:dynamic *here*
+  "The place of an operation with none of its own: the binding's whose right-hand side it is made for, before that side's own operation in
+  the region; nil in a region, whose operation has one." nil)
+
+(defn- mk-op [results nm operands & {:keys [regions attrs loc]}]
   (apply list (concat ['op (vec results) nm (vec operands)]
                       (when (seq regions) [:regions (vec regions)])
-                      (when (seq attrs) [:attrs attrs]))))
+                      (when (seq attrs) [:attrs attrs])
+                      (when-let [l (or loc *here*)] [:loc l]))))
+
+;; The places (CRS13 (b), §27.2 "The places"): GHC's STG keeps a source place only where it was compiled with -g, a tick (src FILE L1 C1 L2 C2
+;; NAME); the libraries' and the programs' packs are not. So a binding's right-hand side answers by the binding's name, STG's own, and an
+;; expression under such a tick by the tick.
+(defn- tick-loc "A source tick's place; nil for another tick." [t]
+  (when (and (seq? t) (= 'src (first t)) (= 7 (count t))) (let [[_ f l c] t] (list 'file-loc f l c))))
+(defn- rhs-loc "The place of the right-hand side of binder B, whose own ticks are TS." [b ts] (or (some tick-loc ts) (list 'binding-loc (first b))))
 
 (defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [a] [a any-t]) args)] ops))))
 
@@ -560,7 +572,7 @@
         _ (when (seq more) (refuse :shape "a tick's shape"))
         rmode (if (= mode :tail) :tail [:value (n-of mode)])
         rs (if (= mode :tail) [] (fresh-n (n-of mode)))]
-    [[(mk-op rs 'scf.scope [] :regions [(mk-region [] (lower-expr env e rmode))] :attrs (cond-> {:tick t} (= mode :tail) (assoc :tail true)))] rs]))
+    [[(mk-op rs 'scf.scope [] :regions [(mk-region [] (binding [*here* nil] (lower-expr env e rmode)))] :attrs (cond-> {:tick t} (= mode :tail) (assoc :tail true)) :loc (tick-loc t))] rs]))
 
 (defn- wrap
   "x in a scrutinee's place as a region of its own: an scf.scope yielding N values."
@@ -603,9 +615,9 @@
               cs (fresh-n n)
               env2 (into env (map (fn [[_ b] c] [(first (check-binder b)) {:cell c}]) bs cs))
               knot (set (map #(first (second %)) bs))
-              cops (vec (map-indexed (fn [i [[_ [nm reps]] c]] (mk-op [c] 'place.cell [] :attrs (cond-> {:unassigned true :rec true :name nm :reps reps} (zero? i) (assoc :letrec n))))
+              cops (vec (map-indexed (fn [i [[_ [nm reps]] c]] (mk-op [c] 'place.cell [] :attrs (cond-> {:unassigned true :rec true :name nm :reps reps} (zero? i) (assoc :letrec n)) :loc (rhs-loc [nm] nil)))
                                      (map vector bs cs)))
-              iops (vec (mapcat (fn [i [_ b rhs] c] (let [[o v] (lower-rhs env2 b rhs nil knot)] (conj o (mk-op [] 'place.cell-set [c v] :attrs {:init i}))))
+              iops (vec (mapcat (fn [i [_ b rhs] c] (let [[o v] (lower-rhs env2 b rhs nil knot)] (conj o (mk-op [] 'place.cell-set [c v] :attrs {:init i} :loc (rhs-loc b nil)))))
                                 (range) bs cs))]
           [(into cops iops) env2])
     (refuse :shape "a let's binding: " (k/pr-data bind))))
@@ -647,20 +659,21 @@
 (defn lower-rhs
   "A right-hand side (closure or rcon): [OPS VALUE], the last operation making it, ATTRS (a let's :bind) on it."
   [env b rhs attrs & [knot]]
-  (case (head-of rhs)
+  (binding [*here* (rhs-loc b nil)]
+   (case (head-of rhs)
     closure (let [[_ upd free params body & more] rhs
                   _ (when-not (and (empty? more) (vector? free) (vector? params) (#{:u :r :s} upd))
                       (refuse :shape "a closure's shape: " (k/pr-data (take 4 rhs))))
                   r (fresh)]
               (if (empty? params)
                 (if (and (= upd :u) (fault? :strict))
-                  [[(mk-op [r] 'scf.scope [] :regions [(mk-region [] (lower-expr env body [:value 1]))] :attrs (merge {:free free} attrs))] r]
-                  [[(mk-op [r] 'lazy.thunk [] :regions [(mk-region [] (lower-expr env body :tail))]
-                           :attrs (merge (cond-> {:update (= upd :u) :free free} (= upd :s) (assoc :single true)) attrs))]
+                  [[(mk-op [r] 'scf.scope [] :regions [(mk-region [] (binding [*here* nil] (lower-expr env body [:value 1])))] :attrs (merge {:free free} attrs) :loc (rhs-loc b nil))] r]
+                  [[(mk-op [r] 'lazy.thunk [] :regions [(mk-region [] (binding [*here* nil] (lower-expr env body :tail)))]
+                           :attrs (merge (cond-> {:update (= upd :u) :free free} (= upd :s) (assoc :single true)) attrs) :loc (rhs-loc b nil))]
                    r])
                 (let [as (fresh-n (count params))]
-                  [[(mk-op [r] 'obj.closure [] :regions [(mk-region as (lower-expr (bind-vals env params as) body :tail))]
-                           :attrs (merge (cond-> {:apply :eval-apply :clauses [[(count params) false]] :params params :free free} (= upd :s) (assoc :single true)) attrs))]
+                  [[(mk-op [r] 'obj.closure [] :regions [(mk-region as (binding [*here* nil] (lower-expr (bind-vals env params as) body :tail)))]
+                           :attrs (merge (cond-> {:apply :eval-apply :clauses [[(count params) false]] :params params :free free} (= upd :s) (assoc :single true)) attrs) :loc (rhs-loc b nil))]
                    r])))
     rcon (let [[_ dc as & more] rhs
                num (first (filter map? more)) ticks (first (filter vector? more))
@@ -669,8 +682,8 @@
                _ (map-opt num [:number] "an rcon")
                [oa va] (lower-atoms env as knot) r (fresh)
                dc (if (fault? :tag) (str dc "'") dc)]
-           [(conj oa (let [[nm a] (con-op dc va)] (mk-op [r] nm va :attrs (merge (cond-> a num (assoc :number (:number num)) ticks (assoc :ticks ticks)) attrs)))) r])
-    (refuse :shape "no right-hand side is " (k/pr-data (if (seq? rhs) (first rhs) rhs)))))
+           [(conj oa (let [[nm a] (con-op dc va)] (mk-op [r] nm va :attrs (merge (cond-> a num (assoc :number (:number num)) ticks (assoc :ticks ticks)) attrs) :loc (rhs-loc b ticks)))) r])
+    (refuse :shape "no right-hand side is " (k/pr-data (if (seq? rhs) (first rhs) rhs))))))
 
 (defn- lower-top
   "A top-level form's operations: string, bind, rec."
@@ -679,17 +692,18 @@
     string (let [[_ b s & more] f]
              (when (or (seq more) (not (string? s))) (refuse :shape "a string's shape"))
              (check-binder b)
-             (let [r (fresh)] [(mk-op [r] 'flat.global [] :attrs {:bytes s}) (mk-op [] 'unit.global-set [r] :attrs {:name (first b) :reps (second b) :string true})]))
+             (let [r (fresh)] [(mk-op [r] 'flat.global [] :attrs {:bytes s} :loc (rhs-loc b nil))
+                              (mk-op [] 'unit.global-set [r] :attrs {:name (first b) :reps (second b) :string true} :loc (rhs-loc b nil))]))
     bind (let [[_ b rhs & more] f
                _ (when (seq more) (refuse :shape "a binding's shape"))
                [o v] (lower-rhs {} (check-binder b) rhs nil)]
-           (conj o (mk-op [] 'unit.global-set [v] :attrs {:name (first b) :reps (second b)})))
+           (conj o (mk-op [] 'unit.global-set [v] :attrs {:name (first b) :reps (second b)} :loc (rhs-loc b nil))))
     rec (let [bs (vec (rest f))]
           (when (empty? bs) (refuse :shape "an empty rec"))
           (vec (mapcat (fn [i bb]
                          (when-not (and (= 'bind (head-of bb)) (= 3 (count bb))) (refuse :shape "a rec's binding"))
                          (let [[_ b rhs] bb [o v] (lower-rhs {} (check-binder b) rhs nil)]
-                           (conj o (mk-op [] 'unit.global-set [v] :attrs (cond-> {:name (first b) :reps (second b)} (zero? i) (assoc :rec (count bs)))))))
+                           (conj o (mk-op [] 'unit.global-set [v] :attrs (cond-> {:name (first b) :reps (second b)} (zero? i) (assoc :rec (count bs))) :loc (rhs-loc b nil)))))
                        (range) bs)))
     (refuse :shape "no top-level form is " (k/pr-data (head-of f)))))
 
@@ -710,7 +724,8 @@
       (binding [*n* (volatile! -1) *faulted* (or *faulted* (volatile! false))]
         (let [ops (vec (mapcat lower-top tops))
               u (mk-op [] 'unit.haskell [] :regions [(mk-region [] ops)]
-                       :attrs (cond-> {:header (second hd)} (seq ds) (assoc :data (mapv data-of ds))))
+                       :attrs (cond-> {:header (second hd)} (seq ds) (assoc :data (mapv data-of ds)))
+                       :loc (apply list 'unit-loc (when-let [f (:file (second hd))] [f])))
               [fs nid] (k/assign-ids [any-alias u] 1)]
           {:header {:next-id nid :source {:crop :haskell :unit id}} :forms (vec fs)})))))
 

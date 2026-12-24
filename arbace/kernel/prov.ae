@@ -381,9 +381,28 @@
           :else (some-> (nth (str/split-lines (slurp file)) (dec (long line)) nil) str/trim))))
 
 (defn- own-place
-  "A managed crop's location: the operation's own :loc, else the nearest around it that has one, and how it is written."
+  "A managed crop's location: the operation's own :loc, else the nearest around it that has one, and how it is written. A (binding-loc NAME)
+  (Scheme's and Haskell's, where the front has no place) goes on to the place around it: {:in NAME} beside that place, a (unit-loc FILE) at last."
   [[op _ anc]]
-  (some (fn [o] (when-let [l (:loc (k/op-opts o))] (when-not (and (seq? l) (= 'file-loc (first l)) (str/ends-with? (str (second l)) ".nodes")) [o l]))) (cons op anc)))
+  (let [locs (for [o (cons op anc) :let [l (:loc (k/op-opts o))]
+                   :when (and l (not (and (seq? l) (= 'file-loc (first l)) (str/ends-with? (str (second l)) ".nodes"))))] [o l])
+        head (fn [[_ l]] (when (seq? l) (first l)))
+        [ins more] (split-with #(= 'binding-loc (head %)) locs)]
+    (when-let [[o l] (or (first more) (first ins))]
+      {:op o :loc l :names (mapv #(second (second %)) ins)})))
+
+(defn- place-text "A place as `where` writes it." [{:keys [op loc names]} own]
+  (let [h (when (seq? loc) (first loc))
+        [_ f l c] (when h loc)]
+    (str (when (seq names) (str "the binding " (first names) (when (next names) (str " (in " (str/join ", in " (rest names)) ")"))))
+         (when (and (seq names) (not= 'binding-loc h)) ", in ")
+         (case h
+           binding-loc ""
+           unit-loc (or f "a unit of no file")
+           file-loc (str f ":" l (when c (str ":" c)))
+           within-loc (str "within " f ":" l ":" c)
+           (pr-str loc))
+         (when-not (or (identical? op own) (#{'binding-loc 'unit-loc} h)) (str ", the place of the operation " (id-of op) " around it (" (k/op-name op) ")")))))
 
 (defn where-lines
   "The way back of the operation id of the loaded unit, a line a stage."
@@ -407,8 +426,8 @@
            :yield (str "  a region's end in " (:in o) ": no node of its own")
            :made "  no form: a pass's own"
            :lost "  no version of the log gives its id"
-           :none (if-let [[l p] (own-place e)]
-                   (str "  from " (pr-str p) (when-not (identical? l op) (str ", the place of the operation " (id-of l) " around it (" (k/op-name l) ")")))
+           :none (if-let [p (own-place e)]
+                   (str "  from " (place-text p op))
                    (str "  no origin kept: " (if from (str nm " was built without (a library's, or a command of no form)") "no table beside the unit"))))]))))
 
 (defn census
@@ -662,6 +681,95 @@
     (println (str "core.kernel prov: " @n " rows, " @bad " failed"))
     @bad))
 
+(defn- places
+  "A managed unit's operations and their answers: [[OP ANCESTORS NAME PLACE] ...], PLACE own-place's."
+  [{:keys [^HashMap ops]}]
+  (vec (for [id (sort (keys ops)) :let [[o nm anc :as e] (.get ops id)]] [o anc nm (own-place e)])))
+
+(defn- source-problems
+  "What of a Scheme unit's places its sources (NAME -> text) contradict: a place where no list begins; a call of a primitive that stands at no
+  list headed by the primitive's name, but for MACROS' own calls (the head a macro's the source names); a closure of a binding whose name the
+  sources do not bind. [PROBLEMS COUNTS]."
+  [rows sources macros]
+  (let [at (fn [[_ f l c]] (when-let [ln (some-> (get sources f) str/split-lines (nth (dec (long l)) nil))] (when (<= (long c) (count ln)) (subs ln (dec (long c))))))
+        head (fn [^String s] (second (re-find #"^[(\[]\s*([^\s()\[\]]*)" s)))
+        prim-of (into {} (for [[o] rows :when (= 'core.fn-ref (k/op-name o))] [(first (nth o 1)) (second (:prim (attrs o)))]))
+        n (volatile! {}) bad (volatile! [])
+        note (fn [kind ok why] (vswap! n update kind (fnil inc 0)) (when-not ok (vswap! bad conj why)))]
+    (doseq [[o _ _ _] rows :let [l (:loc (k/op-opts o))] :when (seq? l)]
+      (case (first l)
+        within-loc (note :lists (boolean (some-> (at l) head)) (str "operation " (id-of o) ": no list begins at " (pr-str (rest l))))
+        file-loc (let [s (at l) h (some-> s head) p (when (= 'core.call-indirect (k/op-name o)) (prim-of (first (nth o 3))))]
+                   (note :lists (boolean h) (str "operation " (id-of o) ": no list begins at " (pr-str (rest l))))
+                   (when p (note :primitives (or (= p h) (contains? macros h)) (str "operation " (id-of o) ": a call of " p " at " (pr-str (rest l)) ", where the source has (" h))))
+        binding-loc (when (= 'obj.closure (k/op-name o))
+                      (note :bindings (some (fn [[_ t]] (re-find (re-pattern (str "[(\\[]" (java.util.regex.Pattern/quote (second l)) "[ )]|\\(define " (java.util.regex.Pattern/quote (second l)) "[ )]")) t)) sources)
+                            (str "operation " (id-of o) ": no source binds " (second l))))
+        nil))
+    [@bad @n]))
+
+(defn- places-check
+  "The judge of the places in Scheme's and Haskell's units (bin/core-kernel prov places; §38.4, §38.5): scheme-sample.core against its two sources,
+  the fault its last form has, and haskell_sample.core's bindings, an expression under a source tick; the controls. The number that failed."
+  [root ^String work]
+  (let [n (volatile! 0) bad (volatile! 0)
+        row (fn [ok what & why] (vswap! n inc) (when-not ok (vswap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") what (when (and (not ok) (seq why)) (str ": " (apply str why))))) (flush))
+        kd (str root "/test/core/kernel/")
+        unit-of (fn [nm text] (let [f (str work "/" nm ".core")] (spit f text) (load-unit f)))
+        lower (requiring-resolve 'arbace.kernel.scheme/lower-dump) read-dump (requiring-resolve 'arbace.kernel.scheme/read-dump)
+        lower-hs (requiring-resolve 'arbace.kernel.haskell/lower-module)
+        sources {"scheme-sample.sps" (slurp (str kd "scheme-sample.sps")) "cr7/gen.sls" (slurp (str kd "scheme-lib/cr7/gen.sls"))}
+        macros #{"define" "delay" "guard" "make-gen"}
+        counts (fn [rows] (frequencies (for [[_ _ _ p] rows] (cond (nil? p) :none (:names p) (if (seq (:names p)) :binding (first (:loc p))) :else :other))))
+        ;; the fault: the sample's last form reads the letrec's b before its init, in the lambda a is bound to
+        fault (fn [u] (let [[o] (last (filter (fn [[o anc]] (when-let [i (and (= 'place.cell-get (k/op-name o)) (:checked (attrs o)))]
+                                                             (str/starts-with? (nth (:consts (attrs (last anc))) i) "#{b "))) (places u)))]
+                        (last (where-lines u (id-of o)))))
+        want "  from scheme-sample.sps:18:57, the place of the operation"]
+    (.mkdirs (java.io.File. work))
+    (let [u (load-unit (str kd "scheme-sample.core")) rows (places u) [ps ns] (source-problems rows sources macros)
+          d (read-dump (slurp (str kd "scheme-sample.dump")))
+          text (fn [d] (k/print-unit (lower d "scheme-sample")))
+          shift (fn [d] (update d :units (fn [us] (mapv (fn [x] (let [es (:places x) at (vec (keep-indexed (fn [i e] (when-not (and (vector? e) (string? (first e))) i)) es)) vs (mapv (vec es) at)]
+                                                                 (assoc x :places (reduce (fn [a [i v]] (assoc a i v)) (vec es) (map vector at (cons (peek vs) vs)))))) us))))]
+      (row (and (seq rows) (zero? (long (:none (counts rows) 0)))) (str "scheme-sample.core: every one of " (count rows) " operations answers with a place " (pr-str (into (sorted-map-by #(compare (str %1) (str %2))) (counts rows))))
+           (:none (counts rows)) " with none")
+      (row (and (empty? ps) (every? #(pos? (long (get ns % 0))) [:lists :primitives :bindings]))
+           (str "scheme-sample.core: at each place its source has the list: " (pr-str (into (sorted-map) ns))) (first ps))
+      (row (str/starts-with? (fault u) want) (str "scheme-sample.core: the read of b before its init:" (fault u)) "expected " want)
+      ;; an operand has the place of the call it is of, which stands beside it and not around it
+      (let [[o] (first (filter (fn [[o]] (= "\"n=\"" (:datum (attrs o)))) rows)) t (when o (last (where-lines u (id-of o))))]
+        (row (= "  from within scheme-sample.sps:9:65" t) (str "scheme-sample.core: the operand \"n=\":" t) "expected within scheme-sample.sps:9:65"))
+      ;; the controls
+      (let [c (unit-of "shifted" (text (shift d))) [cs _] (source-problems (places c) sources macros)]
+        (row (and (seq cs) (not (str/starts-with? (fault c) want))) (str "control: each place its neighbour's: " (count cs) " contradicted, the first " (first cs)) "not seen"))
+      (let [c (unit-of "none" (text (update d :units (fn [us] (mapv #(dissoc % :files :places) us)))))]
+        (row (and (= [:none] (keys (counts (places c)))) (str/includes? (fault c) "no origin kept")) "control: a dump without places: no origin kept" (pr-str (counts (places c))))))
+    (let [u (load-unit (str kd "haskell_sample.core")) rows (places u)
+          fs (vec (k/read-forms (slurp (str kd "haskell_sample.stg.ae"))))
+          text (fn [fs] (k/print-unit (lower-hs fs "haskell_sample")))
+          ;; read from the structure alone: the outermost name an operation answers by is its top-level binding's, a let's own operation's the
+          ;; innermost its binder's
+          top (fn [u] (into {} (for [[o anc _ _] (places u) :when (= 'unit.global-set (k/op-name o))] [(first (nth o 3)) (:name (attrs o))])))
+          off (fn [u] (let [tops (top u)]
+                        (for [[o anc _ p] (places u) :let [w (some (fn [x] (when-let [r (first (nth x 1))] (tops r))) (cons o anc)) b (first (:bind (attrs o)))]
+                              :when (or (and w (not= w (peek (:names p)))) (and b (not= b (first (:names p)))))]
+                          (str "operation " (id-of o) ": " (pr-str (:names p)) ", in " w (when b (str ", " b "'s"))))))
+          ;; a function's body under a source tick, as GHC gives it at -g
+          i (first (keep-indexed (fn [i f] (when (and (= 'bind (first f)) (= 'closure (first (nth f 2))) (seq (nth (nth f 2) 3))) i)) fs))
+          tick-in (fn [[b nm [c u fr ps body]]] (list b nm (list c u fr ps (list 'tick '(src "Sample.hs" 41 7 43 20 "f") body))))
+          tu (unit-of "ticked" (text (update fs i tick-in)))
+          tl (first (filter (fn [[o anc]] (and (contains? (attrs o) :tick))) (places tu)))
+          inside (when-let [[o] tl] (let [x (first (filter #(not= 'core.return (k/op-name %)) (k/block-ops (second (first (:regions (k/op-opts o)))))))] (last (where-lines tu (id-of x)))))]
+      (row (and (seq rows) (zero? (long (:none (counts rows) 0))) (pos? (long (:binding (counts rows) 0))))
+           (str "haskell_sample.core: every one of " (count rows) " operations answers with a place " (pr-str (into (sorted-map-by #(compare (str %1) (str %2))) (counts rows)))) (:none (counts rows)) " with none")
+      (row (empty? (off u)) "haskell_sample.core: an operation's binding is the one it stands in" (first (off u)))
+      (row (and inside (str/includes? inside "Sample.hs:41:7")) (str "a body under a source tick:" inside) "expected Sample.hs:41:7")
+      (let [t (str/replace-first (slurp (str kd "haskell_sample.core")) #"\(binding-loc \"[^\"]*\"\)" "(binding-loc \"another\")") c (unit-of "another" t)]
+        (row (seq (off c)) (str "control: a binding's name changed: " (first (off c))) "not seen")))
+    (println (str "core.kernel prov places: " @n " judged, " @bad " failed"))
+    @bad))
+
 (defn -main [& args]
   (let [[cmd a b & more] args opt (fn [k] (second (drop-while #(not= k %) args)))]
     (try
@@ -695,8 +803,9 @@
         "lines" (doseq [[f ls] (passed-lines (load-unit a))] (println f (pr-str ls)))
         "record" (print (record a))
         "check" (when (pos? (long (check a (or b ".tmp/core-kernel/prov")))) (flush) (System/exit 1))
+        "places" (when (pos? (long (places-check a (or b ".tmp/core-kernel/prov-places")))) (flush) (System/exit 1))
         "origins" (when (pos? (long (origins-check a (or b ".tmp/core-kernel/prov-origins")))) (flush) (System/exit 1))
-        (do (println "usage: arbace.kernel.prov build ROOT NAME OUT [--structured] FILE.c... | where UNIT WHAT... [--image FILE] [--core CORE] | census UNIT | check ROOT [WORK] | origins ROOT [WORK]") (flush) (System/exit 2)))
+        (do (println "usage: arbace.kernel.prov build ROOT NAME OUT [--structured] FILE.c... | where UNIT WHAT... [--image FILE] [--core CORE] | census UNIT | check ROOT [WORK] | origins ROOT [WORK] | places ROOT [WORK]") (flush) (System/exit 2)))
       (flush)
       (catch arbace.lang.ExceptionInfo e
         (println (str "core.kernel prov: " (.getMessage e))) (flush) (System/exit 1)))))
