@@ -119,6 +119,7 @@ public class FxDiffFound {
       s += of(switch (k) { case 1 -> { if (YES) yield 1; else yield g; } default -> 3; });
       s += of(switch (k) { case 1 -> { if (s.length() > 90) { s += "!"; yield g; } yield 1; } default -> -3; });
       var v = switch (k) { case 1 -> 2147483647; default -> 2L; };
+      s += of(switch (k) { case 1 -> 1; default -> +2L; });
       s += v + 1;
     }
     return s;
