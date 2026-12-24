@@ -10203,6 +10203,12 @@
       ds
       (vec (remove (fn [d] (some (fn [[a z]] (< (long a) (long (:line d)) (inc (long z)))) spans)) ds)))))
 
+(def ^:dynamic *only-checks*
+  "cpp-checker-road-1224: the checks to make beside Sema's, or nil for all of `checks`: a build asks for its list's alone (road-error).
+  The unit's tree is not indexed for so few, *walk-cache* (over <functional> the index took a fifth of the checker's time), and what
+  GCC leaves unsaid after a declined declaration or a first undeclared name, no diagnosis of the list's, is not looked for."
+  nil)
+
 (defn diagnose
   "The diagnostics of the C++ file at `path` (named `main`, as the oracle names it), read at the standard `std` with the
   options `args`: {:diags [...] :other n (errors outside the main file) :declines n :unjudged [{:line :col :msg} ...]} or
@@ -10212,7 +10218,7 @@
   ([path main std args] (diagnose path main std args nil))
   ([^String path ^String main ^String std args parsed]
   (try
-    (binding [*walk-cache* (atom nil) *unjudged* (atom []) *unmatched* (atom [])]
+    (binding [*walk-cache* (when-not *only-checks* (atom nil)) *unjudged* (atom []) *unmatched* (atom [])]
     (let [sema? (not= "0" (System/getenv "REPR_CPP_DIAG_SEMA"))
           u (assoc (or parsed (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
                              ;; (queue 577: the tokens' spellings, for atomic-builtin-args, in a file that calls an __atomic built-in)
@@ -10221,7 +10227,7 @@
                        (when (System/getenv "CPP_DIAG_PROF") (binding [*out* *err*] (println "DPROF parse" (quot (- (System/nanoTime) t0) 1000000))))
                        r)))
                    :dir (.getParent (.getAbsoluteFile (java.io.File. path))) :std std :args (vec args))
-          _ (reset! *walk-cache* {:root (:nodes u)})
+          _ (when *walk-cache* (reset! *walk-cache* {:root (:nodes u)}))
           src (latin1 path)
           starts (line-starts src)
           pps (keep #(pp-diag main (str %)) (:pp-errors u))
@@ -10252,7 +10258,7 @@
           sema (concat lms (mapcat (fn [f] (if (System/getenv "CPP_DIAG_PROF")
                                              (let [t0 (System/nanoTime) r (vec (f u starts src main)) ms (quot (- (System/nanoTime) t0) 1000000)]
                                                (when (> ms 200) (binding [*out* *err*] (println "DPROF check" ms f))) r)
-                                             (f u starts src main))) @checks)
+                                             (f u starts src main))) (or *only-checks* @checks))
                        ;; (cpp-def2: a unit the parser declined a construct of is analyzed too, as GCC goes on past a syntax error
                        ;; (the GCC manual's error recovery: the rest of the file checked, a declaration that failed to parse left
                        ;; out), the declined declarations' names dropped from the start, sema-errors' *cx-dropped-seed*; before,
@@ -10306,12 +10312,12 @@
           ;; cpp-read (2026-11-22): an undeclared name is GCC's error once in a block: unqualified_name_lookup_error declares it in
           ;; the innermost local scope, error_mark_node its type, so its later uses there and in the blocks nested in it are silent
           ;; (cp/lex.cc); the parser's and Sema's errors for such a later use on another line dropped (conversion/const3.C)
-          blocks (let [out (java.util.ArrayList.)]
+          blocks (if *only-checks* [] (let [out (java.util.ArrayList.)]
                    (walk-kinds #{"CompoundStmt"} (fn [x _] (when (= "CompoundStmt" (:kind x))
                                            (let [b (get-in x [:range :begin :offset]) e (get-in x [:range :end :offset])]
                                              (when (and b e (= main (or (get-in x [:range :begin :file]) main))) (.add out [(long b) (long e)])))))
                                (:nodes u) nil)
-                   (vec out))
+                   (vec out)))
           given (java.util.ArrayList.)
           ds (vec (remove (fn [d]
                             (when-let [[_ nm] (and (#{:undeclared :sema} (:rule d))
@@ -10334,7 +10340,7 @@
                                     (do (.add given [nm (:line d) inner]) false))))))
                           ds))]
       ;; (cpp-gnu: a check's error with no line, :line 0, an implicit declaration's, counted with those outside the main file)
-      (let [ds (incomplete-qualifier-bodies-silent (declined-names-silent ds u src starts main) src starts)]
+      (let [ds (incomplete-qualifier-bodies-silent (if *only-checks* ds (declined-names-silent ds u src starts main)) src starts)]
       {:diags (vec (remove #(= 0 (:line %)) ds))
        :other (+ (long other) (count (driver-errors *driver-args*)) (count (filter #(= 0 (:line %)) ds))) :declines (:declines u)
        :unjudged (vec (distinct (for [[n why] @*unjudged* :let [o (get-in n [:range :begin :offset])] :when (and o (= main (or (get-in n [:range :begin :file]) main)))
@@ -10368,6 +10374,10 @@
    [:default-arg #"^redefinition of default argument of "]                  ; [dcl.fct.default]/4
    [:sema #"^static assertion failed \("]])                                 ; [dcl.pre]/10
 
+;; The checks that make the list's diagnoses of a rule other than :sema. The others, about 130, took two fifths of the checker's time over
+;; <functional> and could name nothing a build refuses.
+(def road-checks {:covariant covariant-returns, :default-arg default-arg-order})
+
 (defn road-error
   "The first error of the C++ file at `path`, read as `parsed`, that road-diagnoses holds, as a line for the user, or nil. A
   refusal of the checker's (a construct it does not judge) is no error."
@@ -10375,7 +10385,7 @@
   (some (fn [{:keys [line col kind rule msg]}]
           (when (and (= :error kind) (some (fn [[r re]] (and (= r rule) (re-find re (str msg)))) road-diagnoses))
             (str main ":" line ":" col ": error: " msg)))
-        (:diags (diagnose path main std args parsed))))
+        (:diags (binding [*only-checks* (vec (vals road-checks))] (diagnose path main std args parsed)))))
 
 (defn format-diag ^String [^String main {:keys [line col kind msg rule]}]
   (str main ":" line ":" col ": " (name kind) ": " msg " [" (name rule) "]"))
