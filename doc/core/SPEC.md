@@ -32834,6 +32834,7 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   evaluator end with 6, the last thread's status) with the control `:start-first` (`mach$thread` always at the first place: ended with 5), and
   `mach-arm64-threads-notls` (a clone without `CLONE_SETTLS` keeps the parent's `TPIDR_EL0`) with `:tls-always` (ended with 5);
   `mach-amd64-threads-einval` (F2 in x86-64's order: 9 before it; amd64's processor run is the landing's).
+  `mach-riscv64-threads-nofiles` (crt-silent-1224): a thread without `CLONE_FILES` is refused by name (the run ends as by SIGSEGV, 139), the evaluator's threads sharing the descriptors (it made one: 8 or 9).
 - **The floats' mode and flags** (§46.9) are cells of the state, so each thread's own and at its start its parent's, as Linux's `fpu_clone` copies them. `mach-amd64-threads-fp`: the parent rounds up in MXCSR and in
   x87's control word with the inexact flag raised, the child finds both, then rounds down in both; the parent's stay, its flag too; and a word that x87's environment left with no value,
   written by the child, is read by the parent. 0 on this processor (AMD) and on the evaluator. Controls: `:thread-mode-fresh` (the child starts with a program's first MXCSR: ended with 2), `:state-shared` (never ends: 124),
@@ -32952,7 +32953,7 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
 - **What it found**, two classes, both of the judge's harness and none of an instruction's meaning:
   - *a wrong value, silently*: the auxiliary vector was empty, so musl's page size was 0, `malloc` asked `mmap` for 0 bytes and returned NULL. mach-auxv-1223 found it at
     the same time from another program; its vector (§44.12) is the one here.
-  - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`), `mknodat` (`mach-riscv64-mknodat`, `mach-arm64-mknodat`: crt-wait-1224); and, for the program below, `mremap`, `fcntl` and
+  - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`), `mknodat` (`mach-riscv64-mknodat`, `mach-arm64-mknodat`: crt-wait-1224), and what crt answers of a flag or a count Linux refuses (`mach-riscv64-answers`: crt-silent-1224); and, for the program below, `mremap`, `fcntl` and
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's; `MREMAP_FIXED` and `MREMAP_DONTUNMAP`, which Linux does and crt refuses with EINVAL, trap by name,
     `mach-riscv64-remapfixed`, `mach-amd64-remapfixed` and `mach-arm64-remapfixed`, control `:remap-fixed`). `readv`'s buffers are each held off what
     the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls, and arm64 since mach-real-clang-1223 (`mach-arm64-files`: clang's -Os `example` opened its file). arm64's open flags are not x86-64's, which crt takes: O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE (musl's open adds it to every call) sit on other bits, so the machine's `:flags` pairs move `openat`'s flags and `fcntl`'s `F_SETFL` to crt's bits and `F_GETFL`'s result back; the row holds O_DIRECTORY on a file to ENOTDIR, `F_GETFL` to O_LARGEFILE, and `F_SETFL` of arm64's O_DIRECT to what `F_GETFL` gives back, and runs `clock_gettime` of CLOCK_REALTIME, its seconds above 10^9 and below 2^32, and a growing `mremap`; controls `:flags-as-is` (neither way), `:getfl-unmoved` and `:setfl-unmoved` (one way each), `:clock-unwritten` (`clock_gettime` answered with no write: its words are all ones, set before the call).
@@ -35324,26 +35325,61 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   subobject, `m.A2::v` of a base held twice (`naming-class.cpp`); a lambda's pointer to function hands its by-value parameters on, no
   second copy (`lambda-pointers.cpp`); an expression of
   type `std::nullptr_t` is evaluated before it is a null pointer (`null-pointer-values.cpp`); an ill-formed operand of `decltype` takes a
-  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`).
+  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`);
+  a private or protected member, base or member type is ill-formed where the program asks, though not in the class, its friends and
+  derived classes (`access-requirements.cpp`, `access-friends.cpp`); an array's qualifiers are its elements', a const reference to a
+  bit-field binds a temporary (`array-qualifiers.cpp`); `Bs(k)...` initializes each base (`pack-mem-initializers.cpp`); a partial
+  specialization's members defined outside it are never the primary's (`partial-members.cpp`); `#__VA_ARGS__` keeps the spaces around
+  its commas (`variadic-strings.cpp`); a member that a using-declaration names is judged by the using-declaration's
+  access in its class (`access-using-declarations.cpp`); a non-static member is named with no object where nothing is evaluated, `decltype(S::m)`, and a member
+  typedef names the next specialization without making it (`unevaluated-members.cpp`).
+- **A non-type template argument has a type** (CPD-5): of a placeholder parameter (`auto`, `auto *`, `auto &`, `decltype(auto)`, `C auto`) the one
+  its expression gives, so `A<1>`, `A<1u>` and `A<true>` are three classes; deduced with the value and equal to the parameter's
+  ([temp.deduct.type]/13, /20); a constrained placeholder that it does not satisfy takes the candidate out (`nttp-auto-values.cpp`,
+  `nttp-auto-addresses.cpp`, `nttp-auto-deduction.cpp`, `nttp-auto-constrained.cpp`). A value is a number, a function, a member, or an address in a static object
+  with its offset; of a class type it is one const object a value, `_ZTAX...E` (`nttp-class-values.cpp`). A parameter's type is also a class deduced from the
+  argument, `template <std::array A>`, and an argument deduces the parts of its parameter's type, `template <class C, class T, T C::*M> struct
+  X<M>` (`nttp-deduced-types.cpp`). The names are clang 23's, `TnDa` among them.
+  An explicit specialization's literal is found as written, `K<5l>`, `K<0xAlu>`, `K<unsigned(3)>` (`nttp-literal-specializations.cpp`).
+- **A pack's name inside an expansion around it is one element** (`T` in `f(box<T>...)`), at any place of an argument list, and a
+  fold-expression is evaluated in a template argument (`eif_t<(same<T, U> && ...), int>`; `pack-elements-and-folds.cpp`).
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
-constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
-ones; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+constexpr object of a class read as a constant; a goto out of a scope with destructors; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
 
+Two questions on a placeholder that the compilers answer differently, and the text that decides. `template <int X> struct A<X>` of
+`template <auto X> struct A` does not take `A<'c'>`: the argument's type is the one its expression gives, char ([temp.arg.nontype]/1), and a deduction
+whose value has another type than its parameter fails ([temp.deduct.type]/20). `template <auto N> void f(int (&)[N])` gives N the type
+`std::size_t`, the type of an array's bound in a deduction ([temp.deduct.type]/18).
+
+A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
+template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
+
 **Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
 ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
 `int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: what a private base forbids
-(`A *a = p`, `p.x`, `std::is_convertible_v<P *, A *>`), and a private member named, `decltype(std::declval<Y &>().x)` or `&Y::x`; a member function's `&` or `&&` against the object's category; `&A::b` of a
+and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a private member asked for by a
+function template that shares its name with a friend function of the class; a member function's `&` or `&&` against the object's category; `&A::b` of a
 bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
 that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
 `int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
-literal for a `char *`, GNU's extension, which outside a requirement is refused by name; a pointer to an
-array converted to one of volatile elements (`f(volatile int (*)[3])` of `&a`: refused, and beside `f(...)` the wrong one is chosen); `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's.
+literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
+`decltype((f))` of a function f is a pointer's type, not a reference's. Said accessible though not: an enumerator through a private base, a private
+`operator new`, a private destructor in a delete-expression, and a private member of a class with a friend function, asked for by a concept or a variable template.
+
+Silent in any program, for the next branch: an expansion inside another of the same pack, `il<(N + il<N...>::s)...>`, whose inner `N...` is taken
+for the one element; `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a partial
+specialization for `R(X...) noexcept`, taken for `int(int)` too; and a constrained member function beside an unconstrained one declared after it, which
+is then called.
+
+**One rule where g++ and clang++ differ.** `f({b})` with b an object of an aggregate B that has `operator int`, for `f(B)` beside
+`f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++
+15.2 takes the initializer_list. `q({1})` for `q(int)` beside a `std::initializer_list` of a class made from an int is the same question, and
+there ours is g++'s, the initializer_list, clang++'s q(int). The random programs' judge drops such a program, its compilers disagreeing.
 
 **Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
 and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
@@ -35354,14 +35390,15 @@ taken by `int *`, then refused. One rule for both is a later branch's, with the 
 
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second
-operand not substituted when the first decides ([temp.constr.op]/3-4). One asymmetry stays: in the code generator a disjunction's first
-operand whose substitution fails is false and the second decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++
-has it; the checker still takes that failure for the whole constraint's, not satisfied, its explanation kept, until a branch renews its records.
+operand not substituted when the first decides ([temp.constr.op]/3-4). In `A || B` an operand whose substitution
+fails is false and the other decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++ has it; in the checker each operand is
+judged with its own explanation, told when both fail (cpp-diff-3-1223).
 
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
-than the three roads to run; **CPD-4** the wide run is no step of any tier.
+than the three roads to run; **CPD-4** the wide run is no step of any tier; **CPD-5** a template argument's type is the code generator's
+alone (the checker keeps its values, its records unchanged), and where clang's and g++'s names of an argument differ ours are clang's.
 
 ## 52. Random class files against HotSpot (class-diff-1223)
 
@@ -36914,6 +36951,30 @@ are built as recommended, not ruled by the user.
   `llvm-fp-float-dec.ll` (0.8, 0.1 by its hex form, and 1.000000059604644785390625, above a tie, 0x3f800001) runs on all three
   roads to llubi's output, `llvm-fp-float-over.ll` (3.5e+38) and `llvm-fp-float-under.ll` (1.0e-46) required refused by both.
   Built as recommended, not ruled by the user.
+- **An exponent of any size** (x87-inf-1224): a decimal's power of ten is read from its text (arbace.cpp.lower's dec-scale, the
+  first digit that is not 0 and the exponent as a BigInteger) before any parse, as BigDecimal threw "Exponent overflow." on an
+  exponent outside an int (`float 1.0e-2147483649`: the direct road's emission threw, the composed path's lowering crashed). A
+  float's or a double's decimal past 10^400 either way overflows or underflows without a parse; one inside is rounded once at
+  its type and refused when it gives an infinity or 0 (decimal-value, both roads'); a significand of zeros is 0 whatever its
+  exponent, as LLVM's. A double's overflow and underflow are refused now too (LLVM 23 refuses `double 1.0e400`, which both roads
+  took as an infinity). An x86_fp80's decimal past its range (a power of ten above 4932 or below -4951) is refused the same way,
+  before BigDecimal; inside those powers (a9a3's X1: the powers alone passed 1.2e4932 and 1.0e-4951, which LLVM refuses, the
+  composed path ran them as an infinity and 0 and the direct road refused them as direct/wide) by the value after rounding
+  (arbace.cpp.lower/fp80-range, both roads'): at least the largest value plus half its unit, (2^65 - 1) * 2^16319, overflows
+  (1.18973149535723176506e4932 does, ...505e4932 rounds to the largest, as llvm-as 23.1.5 has them), at most half the least
+  subnormal, 2^-16446, underflows (1.8225e-4951 does, 1.8226e-4951 rounds to the least subnormal). A subnormal one is still refused by
+  the direct road as direct/wide, as before. Each refusal names its overflow or underflow, and the check reads the word:
+  `llvm-fp-huge-over.ll`, `llvm-fp-huge-under.ll`, `llvm-fp-double-over.ll`, `llvm-fp80-huge.ll`, `llvm-fp80-over.ll` (1.2e4932)
+  and `llvm-fp80-under.ll` (1.0e-4951), required refused by both (direct/float, float-format), like `llvm-fp-float-over.ll` and
+  `-under.ll`; `llvm-fp80-edge.ll` (...505e4932) runs on all three roads to llubi's output. Built as recommended, not ruled by
+  the user.
+- **A classification native given an x86_fp80** (x87-inf-1224): clang's call of a builtin it does not know, declared implicitly,
+  `call i32 (x86_fp80, ...) @__builtin_isinfl` (tx-O0.pr39228, which aborted on every road: ci's native read the double the
+  argument does not have, 0.0). The direct emission classifies the operand by is.fpclass's reading of its bits (`wide-native-call`:
+  isnan, isinf, isinf_sign, isfinite, isnormal, signbit, fpclassify and isunordered, and the float and long double spellings of
+  ci's table); the composed path's C builder by the value as passed (doc/c/SPEC.md, "The classifications of a wide operand").
+  `llvm-fp80-classify.ll` (nine values, eight classifiers) runs on all three roads; its control `wide-native-as-is` (the call left
+  to the native) fails it on ci and on the evaluator. Built as recommended, not ruled by the user.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.

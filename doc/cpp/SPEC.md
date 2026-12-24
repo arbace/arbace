@@ -1149,7 +1149,11 @@ had not been generated after 500 s on a loaded host.
 A member template defined outside its class is the declaration with its template parameters, constraints and signature, and a definition
 that fits none or several is refused by name (`member-template-definitions.cpp`, `template-definitions.cpp`); of two conversion function
 templates the more specialized one converts (`conversion-templates.cpp`); a constrained pack holds each argument to its concept,
-in templates and lambdas (`lambda-constraint.cpp`). Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
+in templates and lambdas (`lambda-constraint.cpp`). A declaration's default arguments and `explicit(...)` are judged in its own
+parameters' names, whatever the definition calls them (`declaration-names.cpp`). A member outside a partial specialization is found by its
+qualifier after preprocessing; one that names no specialization declared before is refused, never the primary template's
+(`partial-outside.cpp`). A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
+Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
 The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
