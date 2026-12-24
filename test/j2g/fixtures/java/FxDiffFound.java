@@ -150,7 +150,7 @@ public class FxDiffFound {
     String s = "";
     for (int i = 4; i < 8; i++)
       switch (i) { case ("k" == "k" ? 5 : 6): s += "five "; break; case "k" != "k" ? 5 : 7: s += "seven "; break; default: s += i + " "; }
-    return s;
+    return s + "end";
   }
 
   /** A switch of null over an enum no constant of which is ever made: a NullPointerException, as over any other. */
