@@ -1695,6 +1695,17 @@ Decisions, not ruled:
   the checkout (built; `arbace.c.repl` does so for the attach layer): the kernel is evaluated, so the AOT's own translation takes about three
   times cf2g's (§12.10); (b) embed the kernel's three namespaces: compiled, and in every executable's key; (c) leave cf2g out of the
   executables too: one rule for both, cf2g then evaluated as well. Recommended: (a) to land, then (b) if the compiled tier's time shows it.
+  Measured (aot-mem-1224, 2026-12-24; stage 0, one library's node program translated, the Go the same byte for byte in the three; CPU
+  seconds, the load of the sources included), and (a) kept, decided by the main agent, not ruled: (b) can win at most a factor of 1.8 on xz (2.2 on
+  bzip2, a small program, where the load weighs) of the
+  translation, and the kernel's files change nearly every day, each change then moving every executable's key.
+
+  | `cf2g translate` | bzip2 | xz |
+  |---|---|---|
+  | the seed's cf2g, compiled (the old route) | 6.5 to 7.0 | 42.1 |
+  | the same source evaluated | 8.0 | 43.6 |
+  | today's cf2g and the kernel, evaluated | 15.2 | 74.3 |
+
 - **FL16. The oracle after the retirement.** (a) The sample's recorded text and `check --aot`'s runs (built); (b) a digest of each corpus
   program's Go recorded before the retirement (stronger, and moved by every intended change of a body). Recommended: (a).
 
