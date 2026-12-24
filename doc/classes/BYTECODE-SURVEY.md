@@ -96,7 +96,8 @@ the `CF$Frame`'s slots by local index. Every instruction of JVMS 6.5 (202 opcode
   `AbstractMethodError`, `IncompatibleClassChangeError`. Since jvm-link-loader-1224 one resolution serves the instructions,
   the method handles and the metafactories (`resolveMethod`, `resolveField`, each with the instruction or the handle's kind),
   in the order and with the texts of jdk26u's `linkResolver.cpp`, for a handle `MethodHandles.Lookup`'s: the class and its
-  access; the entry's tag against class or interface; the member; its access (a private one by the nest, a protected one of
+  access; the entry's tag against class or interface; the member (a world class's method by its result's type too,
+  jvm-resources-1224: `gives`); its access (a private one by the nest, a protected one of
   another package by the reference's class); static or not; a final field's store; `invokespecial`'s direct superinterface. A
   package-private method is overridden within its package alone (5.4.5: `select`). In a class's vtable a class's method hides
   the interfaces', the nearest superclass of the world's public ones too (`Bytecode/worldImplements`), and where two
