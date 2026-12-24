@@ -34914,12 +34914,21 @@ of two derived classes, two references to pointers that differ in qualifiers (bo
 *const *const &` beside `int *const *const &`), refused as ambiguous; a pointer to a const array taken by `void *`; and a pointer to volatile
 taken by `int *`, then refused. One rule for both is a later branch's, with the checker's records renewed.
 
-**A constexpr variable is constant-initialized or refused** (cpp-concepts-table-1223). A long double literal converted to
-`double` or `float` folds as clang folds it, rounded to x87's 64 bits and then to the target's ([conv.double]), so
-<numbers>' `pi = pi_v<double>` is a constant; a constexpr variable whose initializer the code generator still does not fold,
-`constexpr long double x = 0.1L * 3`, is refused by name (`:constexpr`), never initialized at run time
-([basic.start.static]/2), where a reader before its initialization had read zero. Not refused yet: a constinit variable
-whose initializer is not folded, which is initialized at run time.
+**A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
+recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
+rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an
+integer converted to long double folds to the x87 constant itself, whose 64-bit significand holds every 64-bit integer
+(`constexpr long double ld = 9007199254740993LL`); a class with bit-fields folds byte by byte, each field's low bits at
+its bit offset (const-conv's `constexpr B b`). A constexpr variable whose initializer the code generator still does not
+fold, `constexpr long double x = 0.1L * 3`, is initialized at run time only when its dynamic initialization is ordered
+([basic.start.dynamic]/1), and then ahead of every other dynamic initialization of its unit, at priority 100 below
+init_priority's lowest 101: its value depends on constants alone, so no reader sees zero, in its own unit (through a
+function an earlier initializer calls) or in another (row constexpr-ordered-early). One whose dynamic initialization
+would be unordered or partially ordered, a template's specialization or an inline variable, is refused by name
+(`:constexpr`), where a reader before its initialization had read zero (row constexpr-unfolded). Limits: a unit's own
+`__attribute__((constructor(N)))` or init_priority at 100 or under, both reserved to the implementation, may still run
+before such a variable is initialized; and a constinit variable whose initializer is not folded is initialized at run time
+in its place in the order, not first.
 
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
