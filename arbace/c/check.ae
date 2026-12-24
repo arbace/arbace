@@ -4552,13 +4552,28 @@
 
 (declare const-class)
 
+(defn- string-bytes
+  "The bytes of a string form's value and whether it is a u8 literal: [bytes u8?], or nil for another form."
+  [init]
+  (let [bs (fn [parts] (vec (mapcat (fn [p] (cond (string? p) (map #(bit-and (long %) 255) (.getBytes ^String p "UTF-8"))
+                                                  (integer? p) [(bit-and (long p) 255)]))
+                                    parts)))]
+    (cond
+      (and (seq? init) (= 'byte-string (first init))) [(bs (rest init)) false]
+      (and (seq? init) (= 'lit (first init)) (= 'unsigned-char (second init))
+           (seq? (nth init 2 nil)) (= 'byte-string (first (nth init 2)))) [(bs (rest (nth init 2))) true]
+      (and (seq? init) (= 'lit (first init)) (= 'unsigned-char (second init)) (string? (nth init 2 nil))) [(bs [(nth init 2)]) true]
+      (string? init) [(bs [init]) false]
+      :else nil)))
+
 (defn- const-lval
   "What the lvalue (or the function) f is to a constant expression: {:at A :rd R}: A its address, {:base KEY :al ALIGNMENT :weak W :str S} of an
   object of static storage, a function or a string, {:num true} of a number's; R what a read of it is, :any a constant, {:cls C} of the
   class C, {:ini FORM :t TYPE :rs RESULTS} the initializer of a const object or a part of it; nil what is no constant."
   [f]
   (let [nm (cond (symbol? f) (name f) (and (seq? f) (= 'c/id (first f))) (second f))
-        str-at (fn [] {:at {:base (Object.) :al 1 :str true} :rd :any})
+        ;; equal strings are one object to a constant's difference and comparison (gcc's operand_equal_p), as they are when they run
+        str-at (fn [] {:at {:base (if-let [[bs] (string-bytes f)] [:string bs] (if (seq? f) [:string (rest f)] [:string nm])) :al 1 :str true} :rd :any})
         through (fn [p] ; the object the pointer p points to
                   (let [p (if (and (seq? p) (= 'c/expr (first p))) (second p) p)]
                     (if (and (seq? p) (= 'addr (first p)))
@@ -5334,20 +5349,6 @@
 (defn- auto-type? [m]
   (or (:c/auto-type m) (and (:auto m) (:c/implicit-int m) (c23?))))
 
-(defn- string-bytes
-  "The bytes of a string form's value and whether it is a u8 literal: [bytes u8?], or nil for another form."
-  [init]
-  (let [bs (fn [parts] (vec (mapcat (fn [p] (cond (string? p) (map #(bit-and (long %) 255) (.getBytes ^String p "UTF-8"))
-                                                  (integer? p) [(bit-and (long p) 255)]))
-                                    parts)))]
-    (cond
-      (and (seq? init) (= 'byte-string (first init))) [(bs (rest init)) false]
-      (and (seq? init) (= 'lit (first init)) (= 'unsigned-char (second init))
-           (seq? (nth init 2 nil)) (= 'byte-string (first (nth init 2)))) [(bs (rest (nth init 2))) true]
-      (and (seq? init) (= 'lit (first init)) (= 'unsigned-char (second init)) (string? (nth init 2 nil))) [(bs [(nth init 2)]) true]
-      (string? init) [(bs [init]) false]
-      :else nil)))
-
 (defn- round-dec
   "The decimal `x` rounded (half to even) to the digits of the decimal format `k`; `x` itself for a kind the table lacks."
   [^java.math.BigDecimal x k]
@@ -5903,6 +5904,13 @@
                             *static-init* (boolean (or (file-scope?) (:static m) (:thread_local m) (:constexpr m)))]
                     (if (and (seq? init) (= 'init (first init))) (do (check-init init) (list-conv! t init rs) nil) (ex init)))
                 _ (when r (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
+                ;; c-silent-4-1223: an array is initialized by a list or a string, an object of static storage by an array compound literal
+                ;; too (`char a[4] = str;` was given str's address for its bytes)
+                _ (when (and r (= :array (:k (unq t))) (not (:str r)))
+                    (let [lit? (and (seq? init) (= 'compound-lit (first init)))]
+                      (when-not (and lit? (or (file-scope?) (:static m) (:constexpr m)))
+                        (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                          (err! (if lit? "array initialized from non-constant array expression" "invalid initializer"))))))
                 ;; item 382 (decision 86, gcc 15.2's answers data/885w v99, v100): a static or file-scope object's initializer
                 ;; whose value hides a side effect (:eff, `__imag__ vd` of a volatile vd: build_unary_op's omit_one_operand keeps
                 ;; a COMPOUND_EXPR) is no constant (c-typeck.cc's digest_init under require_constant: !TREE_CONSTANT)

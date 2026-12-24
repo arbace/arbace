@@ -204,3 +204,7 @@ void b195 (void) { static struct S r195[] = {(struct S){gi}, {2}}; } /* { dg-err
 static int* r196[] = {&gi, gp}; /* { dg-error "constant" } */
 void b197 (void) { static int* r197[] = {(int[]){1, 2}, &gi}; } /* { dg-error "constant" } */
 static int r198[] = {(long)&gi}; /* { dg-error "computable at load time" } */
+static int r199 = "ab" - "cd"; /* { dg-error "constant|computable at load time" } */
+void b200 (void) { static int r200 = "bcd" - &"abcd"[1]; } /* { dg-error "constant|computable at load time" } */
+static int r201 = "ab" - "ab\0"; /* { dg-error "constant|computable at load time" } */
+void b202 (void) { static int r202 = "ab" < "cd"; } /* { dg-error "constant|computable at load time" } */
