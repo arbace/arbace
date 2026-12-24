@@ -1675,6 +1675,11 @@
                 ;; and outside one an ill-formed program, refused by name)
                 (when (and (number? n) (neg? (long n)) (not (checking?)))
                   (throw (ex-info "codegen: size of array is negative" {:codegen/refused :subst :cx/sure-drop true})))
+                ;; (and a zero one while a signature is substituted, review CT1: [temp.deduct.general]/11's "a size that is zero
+                ;; or negative" -- `char (*)[sizeof(T) - 4]` of an int; *decltype-failed*, instantiate-fn*'s sig-failed, bound
+                ;; then and nil in a body; GNU's zero-length array elsewhere)
+                (when (and (number? n) (zero? (long n)) (not (checking?)) *decltype-failed* *instantiating*)
+                  (throw (ex-info "codegen: zero-size array (a signature substituted)" {:codegen/refused :subst :cx/sure-drop true})))
                 ;; (cpp-sema-inst (5), the checker: [dcl.array]/1's bound greater than zero, a bound no literal that a main-file class
                 ;; template's specialization's member makes zero -- `A<char[A<B>::i]>` in a typedef, a template argument's type -- under
                 ;; -pedantic-errors "ISO C++ forbids zero-size array" (GNU's zero-length array otherwise), at the member, the
@@ -17577,8 +17582,11 @@
                                           ul? (assoc :ul [ps k])))
         fid (next-id)
         base-f {:cls id :inline inline? :internal (not inline?) :path (conj path [:cls id]) :scope cs :def-scope cs :linkage :cpp :defaults [] :pos -1}
+        ;; (review CT2: the lambda-declarator's noexcept for the code generator's noexcept(e) too, :lambda-nx -- `noexcept(nl())`
+        ;; of `nl = []() noexcept {...}` had been false; the type's :nx stays the checker's)
+        lnx (boolean (re-find #"\)[^(){}\[\]]*\bnoexcept\b(?!\s*\()|\)[^(){}\[\]]*\bnoexcept\s*\(\s*true\s*\)" (str/replace head #"/\*.*?\*/|//[^\n]*" "")))
         ;; (cpp-sema-ovl, the checker: a noexcept call operator's type noexcept since C++17, [except.spec]/1; its conversion's too)
-        _ (swap! *fns* assoc fid (merge base-f {:id fid :name "operator()" :kind :method :op "()"
+        _ (swap! *fns* assoc fid (merge base-f {:id fid :name "operator()" :kind :method :op "()" :lambda-nx lnx
                                                 :ty (cond-> {:k :fn :ret ret :ps ps :va false}
                                                       ;; (the lambda-declarator's `noexcept` or `noexcept(true)`, its text before the body)
                                                       (and (checking?) (>= (long *cxx-year*) 17)
@@ -18810,7 +18818,7 @@
                                                     (sequential? x) (doseq [y x] (walk y))
                                                     :else nil))]
                         (walk x)
-                        {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:implicit f) (:defaulted f))) @fns)) 1 0) :ty abi/bool* :cat :pr})
+                        {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:lambda-nx f) (:implicit f) (:defaulted f))) @fns)) 1 0) :ty abi/bool* :cat :pr})
     "CXXNullPtrLiteralExpr" {:op :null :ty abi/nullptr-t :cat :pr}
     ;; (cpp-sema-rest3, the checker: GCC's extensions typed for its rules, their values the code generator's refusal as before: `&&label`
     ;; a void* prvalue (the GCC manual's "Labels as Values"), an imaginary constant `2i` a _Complex double prvalue ("Complex Numbers");

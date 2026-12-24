@@ -34921,14 +34921,28 @@ integer converted to long double folds to the x87 constant itself, whose 64-bit 
 (`constexpr long double ld = 9007199254740993LL`); a class with bit-fields folds byte by byte, each field's low bits at
 its bit offset (const-conv's `constexpr B b`). A constexpr variable whose initializer the code generator still does not
 fold, `constexpr long double x = 0.1L * 3`, is initialized at run time only when its dynamic initialization is ordered
-([basic.start.dynamic]/1), and then ahead of every other dynamic initialization of its unit, at priority 100 below
-init_priority's lowest 101: its value depends on constants alone, so no reader sees zero, in its own unit (through a
-function an earlier initializer calls) or in another (row constexpr-ordered-early). One whose dynamic initialization
-would be unordered or partially ordered, a template's specialization or an inline variable, is refused by name
-(`:constexpr`), where a reader before its initialization had read zero (row constexpr-unfolded). Limits: a unit's own
+([basic.start.dynamic]/1), and then its store runs ahead of every other dynamic initialization of its unit, at priority
+100 below init_priority's lowest 101: its value depends on constants alone, so no reader sees zero, in its own unit
+(through a function an earlier initializer calls) or in another (row constexpr-ordered-early). Its destructor, when it
+has one, is registered at its declaration's place in the ordinary order, so the objects of its unit are destroyed in the
+reverse of their declarations, as g++ and clang destroy them (review CT4, row constexpr-early-dtor-order). It is refused by
+name (`:constexpr`) when its dynamic initialization would be unordered or partially ordered, a template's specialization
+or an inline variable, where a reader before its initialization had read zero (row constexpr-unfolded); and when its
+initializer reaches `__builtin_is_constant_evaluated()` or `if consteval`, in itself or in a function it calls, whose
+answer at run time is not the constant evaluation's (review CT3, row constexpr-consteval-refused). Limits: a unit's own
 `__attribute__((constructor(N)))` or init_priority at 100 or under, both reserved to the implementation, may still run
-before such a variable is initialized; and a constinit variable whose initializer is not folded is initialized at run time
-in its place in the order, not first.
+before such a variable is initialized; a call through a pointer or a virtual call is not followed in looking for
+`if consteval`; and a constinit variable whose initializer is not folded is initialized at run time in its place in the
+order, not first.
+
+**Two more of the review's findings** (cpp-concepts-table-1223, review CT1 and CT2; built as recommended, not ruled by the
+user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code
+generator too, [temp.deduct.general]/11's "a size that is zero or negative" (`char (*)[sizeof(T) - 4]` of an int, row
+zero-bound-sfinae); elsewhere a zero bound stays GNU's zero-length array. `noexcept(e)` of a call of a lambda reads the
+lambda-declarator's `noexcept` (`:lambda-nx`; row lambda-noexcept, g++'s 0 1 1 0 1 1); the call operator's type stays
+without `:nx` for the code generator, as before. And a trailing return type `decltype(sizeof(T) * 1.5)` is now refused at
+mangling ("a dependent decltype's a FloatingLiteral"), where the base had taken it as `size_t`, which was wrong: a limit,
+the dependent decltype's mangling of a floating literal not written yet.
 
 **A requires-expression in a template argument is a limit** (cpp-concepts-table-1223; built as recommended, not ruled by
 the user). `typename enable_if<requires { requires NL<T>; }, int>::type = 0` leaves the template viable whatever `NL<T>`:

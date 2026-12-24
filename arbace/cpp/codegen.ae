@@ -3904,6 +3904,26 @@
             sz (case t i8 1 i16 2 i32 4 i64 8 float 4 double 8 ptr 8 x86_fp80 10)]
         (recur (rest ls) (+ (long o) sz) (conj ts t) (conj vs [t v]))))))
 
+(defn- reaches-consteval?
+  "Review CT3 (cpp-concepts-table-1223): whether an initializer run at run time reaches `__builtin_is_constant_evaluated()`
+  (sema's :int marked :ice) or `if consteval` (a statement with its constant evaluation's branch, ::ce-alt), in itself or in
+  the bodies of the functions it calls, by their ids (:fn): a constexpr variable's answer there would be the run time's, not
+  the constant evaluation's [basic.start.static]/2 gives it."
+  [x]
+  (let [seen (atom #{})]
+    (letfn [(walk [x]
+              (cond
+                (map? x) (or (and (= :int (:op x)) (:ice x))
+                             (some? (::sema/ce-alt (meta x)))
+                             (when-let [f (:fn x)]
+                               (when (and (integer? f) (not (@seen f)))
+                                 (swap! seen conj f)
+                                 (let [d (sema/fnd f)] (or (walk (:tbody d)) (walk (:tinits d))))))
+                             (some walk (vals x)))
+                (or (vector? x) (seq? x) (set? x)) (some walk x)
+                :else false))]
+      (boolean (walk x)))))
+
 (defn- emit-globals!
   "Each defined namespace-scope variable: a constant initializer, or zero and a dynamic initialization in
   _GLOBAL__sub_I_FILE (llvm.global_ctors)."
@@ -3941,8 +3961,11 @@
                   ;; specialization, an inline variable: <numbers>' `pi = pi_v<double>` had read pi_v<double> before its
                   ;; initialization ran. An ordered one is initialized ahead of every other dynamic initialization of its unit,
                   ;; at priority 100 below init_priority's 101 (its value depends on constants alone), so no reader in the unit
-                  ;; sees zero, not one through a function an earlier initializer calls)
-                  (when (and early (or (:linkonce v) (:explicit-inst v)))
+                  ;; sees zero, not one through a function an earlier initializer calls. Review CT3: refused too when the initializer
+                  ;; reaches __builtin_is_constant_evaluated() or `if consteval` (reaches-consteval?), whose run-time answer is not
+                  ;; the constant evaluation's. Review CT4: only its store runs early, :init-early; its destructor is registered at
+                  ;; its declaration's place, [:dtor id], so it is destroyed in the reverse order of the unit's other objects)
+                  (when (and early (or (:linkonce v) (:explicit-inst v) (reaches-consteval? (:ginit v))))
                     (fail :constexpr "a constexpr variable's initializer not folded (" (:name v) ")"))
                   (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (list 'array s 'i8)) (if (abi/ref? t) 'null 'zeroinitializer) (concat link [:align a])))
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
@@ -3951,7 +3974,7 @@
                     (do (when (static-cleanup t (gsym nm))
                           (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
                         (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
-                    (swap! dyn conj (if early [:init id :early] [:init id]))))))))))
+                    (if early (swap! dyn conj [:init-early id :early] [:dtor id]) (swap! dyn conj [:init id]))))))))))
     ;; the dynamic initializations by priority (init_priority(N): a function _GLOBAL__I_00000N of its own, clang's), then
     ;; the functions __attribute__((constructor(N))) names, all in llvm.global_ctors
     (let [groups (group-by (fn [[_ id e]] (if e 100 (long (or (:init-priority (sema/var* id)) 65535)))) @dyn)
@@ -3984,9 +4007,9 @@
                            (begin! l1)
                            (emit! (list 'store ['i8 1] ['ptr (gsym guard)] :align 8))
                            l2))]
-              (when (= k :init) (static-init! (abi/mangle-var v) t (:ginit v) (if (:linkonce v) :linkonce_odr :internal)))
+              (when (#{:init :init-early} k) (static-init! (abi/mangle-var v) t (:ginit v) (if (:linkonce v) :linkonce_odr :internal)))
               (when done (begin! done))
-              (some-> (static-cleanup t addr) at-exit!))))
+              (when-not (= k :init-early) (some-> (static-cleanup t addr) at-exit!)))))
           (emit! '(ret void))
           (close-block!))
         (let [s @state blocks (:blocks s) entry (first blocks)
