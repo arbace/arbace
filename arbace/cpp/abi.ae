@@ -1350,8 +1350,12 @@
 
 (defn classify-class
   "How a class of trivially copyable type passes by value: :ignore (an empty class), :memory, or the eightbytes'
-  [[:integer|:sse bytes] ...]."
-  [id]
+  [[:integer|:sse|:x87 bytes] ...]. (cpp-silent-1224, the psABI §3.2.3 as clang's X86_64ABIInfo::classifyReturnType and
+  classifyArgumentType read it: returned (`ret?`), a class of one long double -- X87 then X87UP -- comes back in %st0, [[:x87 10]],
+  where it had been MEMORY (sret) as an argument is; an eightbyte of padding alone (NO_CLASS) is not passed, where it had been an
+  SSE one (`struct {alignas(16) int x;}` returned `{i32, float}`, clang's i32), and a class of padding alone is ignored; the
+  first eightbyte padding and the second not refused by name)"
+  [id & [ret?]]
   (let [sz (size-of {:k :class :id id})]
     (cond
       (and (empty-class? id) (= 1 sz)) :ignore
@@ -1360,8 +1364,11 @@
       (let [acc (atom [:none :none 0 0])]
         (classify-into! acc {:k :class :id id} 0)
         (let [[lo hi e0 e1] @acc
-              n (if (> sz 8) 2 1)]
-          (if (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87))
-            :memory
-            (vec (for [e (range n) :let [c (nth [lo hi] e) c (if (= c :none) :sse c)]]
-                   [c (max 1 (long (nth [e0 e1] e)))]))))))))
+              n (if (> sz 8) 2 1)
+              hi (if (= n 1) :none hi)]
+          (cond
+            (and ret? (= lo :x87) (= hi :none) (= n 2)) [[:x87 10]]
+            (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87)) :memory
+            (and (= lo :none) (= hi :none)) :ignore
+            (= lo :none) (fail :type "a class passed by value whose first eightbyte is padding alone (" (:name (cls id)) ")")
+            :else (vec (for [[c b] [[lo e0] [hi e1]] :when (not= c :none)] [c (max 1 (long b))]))))))))

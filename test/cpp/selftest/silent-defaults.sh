@@ -21,6 +21,13 @@ for n in $names; do
     else bad "$n: not refused as $(cat "$d/$n.refused") (gen exits $gst)"; fi
     continue
   fi
+  # NAME.sig: the program's definitions but main's, as clang++ -O0 -S -emit-llvm writes them (the queue's), their names, linkage
+  # words, parameter names and attribute groups dropped: the psABI's calling convention of each
+  if [ -f "$d/$n.sig" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(grep '^define' "$w/gen/gen.ll" | grep -v '@main(' | sed -E 's/dso_local //; s/noundef //g; s/ (internal|linkonce_odr|weak_odr) / /; s/ \{$//; s/ #[0-9]+$//; s/ %[0-9A-Za-z._]+//g') "$d/$n.sig"
+    then ok "$n: clang's signatures"
+    else bad "$n: the signatures differ from clang's: $(grep '^define' "$w/gen/gen.ll" 2>/dev/null | grep -v '@main(' | head -3 | tr '\n' ' ')"; fi
+  fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
   "$root/bin/ci" run "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
   if [ "$st" = 0 ] && cmp -s "$w/out" "$d/$n.out"; then ok "$n: status 0, the references' output"

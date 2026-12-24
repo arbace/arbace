@@ -378,17 +378,17 @@
 ;; non-trivial copy or destructor by the address of the caller's copy, its result by sret
 
 (defn- part-ltype [[c ^long b]]
-  (if (= c :sse) (if (<= b 4) 'float 'double) (case b 1 'i8 2 'i16 (3 4) 'i32 'i64)))
+  (case c :sse (if (<= b 4) 'float 'double) :x87 'x86_fp80 (case b 1 'i8 2 'i16 (3 4) 'i32 'i64)))
 
 (defn- class-pass
   "How a class type passes by value: :ignore, :ind (by address) or the eightbytes' parts."
-  [t]
+  [t & [ret?]]
   (let [id (:id (abi/unq t))]
     ;; (queue 378: the Itanium ABI's "non-trivial for the purposes of calls", the copy and move constructors and the destructor,
     ;; sema/trivial-for-call?; before, the copy constructors and the destructor alone)
     (if (sema/trivial-for-call? id)
       ;; (and a base's or member's not trivial for calls, the psABI's MEMORY: byval, as clang's x86-64 classification gives it)
-      (let [c (if (sema/call-memory? id) :memory (abi/classify-class id))] (if (= :memory c) :ind c))
+      (let [c (if (sema/call-memory? id) :memory (abi/classify-class id ret?))] (if (= :memory c) :ind c))
       :ind)))
 
 (defn- byval-class? [t] (let [id (:id (abi/unq t))] (sema/trivial-for-call? id)))
@@ -397,7 +397,7 @@
   "{:ret llvm-type :ret-k :sret|:regs|:ignore|:direct :ret-parts :ps [llvm-types] :params [{:k :direct|:regs|:ind|:ignore
   :parts}]} of a function type (`this?`: a method's object first; `vtt?`: a VTT after it)."
   [ret-t ps-t this? & [vtt?]]
-  (let [rc (when (abi/class? (abi/unq ret-t)) (class-pass ret-t))
+  (let [rc (when (abi/class? (abi/unq ret-t)) (class-pass ret-t true))
         ret-k (cond (nil? rc) :direct (= :ind rc) :sret (= :ignore rc) :ignore :else :regs)
         ints (atom (- 6 (if (= ret-k :sret) 1 0) (if this? 1 0) (if vtt? 1 0)))
         sses (atom 8)
@@ -418,8 +418,15 @@
                                     (if (and (<= ni (max 0 (long @ints))) (<= ns (max 0 (long @sses))))
                                       (do (swap! ints - ni) (swap! sses - ns) {:k :regs :parts c})
                                       {:k :ind :t 'ptr :attrs [(list :byval (list 'array (abi/size-of t) 'i8)) (list :align (max 8 (abi/align-of t)))]}))))
+                        ;; (cpp-silent-1224: each scalar's registers as the psABI classifies it, §3.2.3: a long double X87, in memory,
+                        ;; none; half, bfloat and __float128 one SSE register; __int128 and a member function pointer two integer
+                        ;; ones, or none when two are not left (the whole argument on the stack); before, every one but float and
+                        ;; double took one integer register, so a class after six long doubles went byval, clang's in registers)
                         :else (let [lt (abi/llvm-type t true)]
-                                (if (#{'float 'double} lt) (swap! sses dec) (swap! ints dec))
+                                (cond (#{'float 'double 'half 'bfloat 'fp128} lt) (swap! sses dec)
+                                      (= 'x86_fp80 lt) nil
+                                      (#{'i128 '(struct i64 i64)} lt) (when (>= (long @ints) 2) (swap! ints - 2))
+                                      :else (swap! ints dec))
                                 {:k :direct :t lt}))))]
     {:ret (case ret-k :direct (if (abi/ref? ret-t) 'ptr (abi/llvm-type ret-t true)) (:sret :ignore) 'void
                 :regs (if (= 1 (count rc)) (part-ltype (first rc)) (apply list 'struct (map part-ltype rc))))
