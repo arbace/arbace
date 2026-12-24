@@ -36,6 +36,12 @@ int main(void) {
   IS(z == -1.0, 1);
   TYPE(a < b, int); TYPE(c < d, signed char); TYPE(e < f, short); TYPE(g < h, long); TYPE(q < r, __int128); TYPE(x < y, int);
   TYPE((a < b) & a, int); TYPE(a & (a < b), unsigned); TYPE((a < b) >> 1, int); TYPE(~(a < b), int); TYPE((a < b) & 1u, int);
+  /* __builtin_shufflevector counts the second vector's lanes from the end of the first's, which may have fewer */
+  typedef int i2 __attribute__((vector_size(8)));
+  typedef int i8 __attribute__((vector_size(32)));
+  i2 s = {1, 2};
+  i8 l = {10, 11, 12, 13, 14, 15, 16, 17};
+  IS(__builtin_shufflevector(s, l, 0, 9)[1], 17); IS(__builtin_shufflevector(s, l, 2, 1)[0], 10); IS(__builtin_shufflevector(l, s, 8, 9)[1], 2);
   if (n) abort();
   return 0;
 }

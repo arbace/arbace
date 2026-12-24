@@ -74,3 +74,6 @@ int ec1(int x) { return __builtin_choose_expr(1, x, (void)0) + __builtin_choose_
 void ec2(int x) { return __builtin_choose_expr(0, x, (void)0); }
 void ec3(int x) { __builtin_choose_expr((void)0, x, x); } /* { dg-error "invalid use of void expression|not a constant" } */
 int ec4(void) { return *__builtin_FILE() + *__builtin_FUNCTION(); }
+typedef int w2 __attribute__((vector_size(8))); typedef int w8 __attribute__((vector_size(32))); _BitInt(607) wide;
+w2 f300(w2 a, w8 b) { __builtin_shufflevector(a, b, 0, 9); return __builtin_shufflevector(a, b, 0, 10); } /* { dg-error "invalid element index .10. to .__builtin_shufflevector." } */
+void f301(void) { __atomic_fetch_or(&wide, 1, 0); __atomic_load_n(&wide, 0); } /* { dg-error "is incompatible with argument 1 of .__atomic_load_n." } */

@@ -3780,7 +3780,8 @@
             (re-matches #"__atomic_(load_n|store_n|exchange_n|compare_exchange_n|(fetch|add|sub|and|or|xor|nand)_.*)" b))
         (let [t (first ts) to (when (ptr-type? t) (unq (:to t)))]
           (when-not (or (re-matches #".*_(1|2|4|8|16)" b)
-                        (and to (or (whole? to) (ptr-type? to)) (#{1 2 4 8 16} (size-of to))
+                        ;; (the __atomic fetches take a _BitInt of any width: c-common.cc's atomic_bitint_fetch_using_cas_loop)
+                        (and to (or (whole? to) (ptr-type? to)) (or (#{1 2 4 8 16} (size-of to)) (and (= :bitint (:k to)) (re-find #"^__atomic_.*fetch" b)))
                              (not (and (= :bool (:k to)) (re-find #"fetch" b)))))
             (err! (str "operand type '" (tstr t) "' is incompatible with argument 1 of '" b "'"))))))))
 
@@ -3814,8 +3815,10 @@
     "__builtin_shufflevector" (let [a (unq (:t (first ras)))]
                                 (when (= :vector (:k a))
                                   ;; (c-front-silent-1224: an index not constant was lane 0, one past the lanes its remainder)
-                                  (doseq [{v :v} (drop 2 ras)]
-                                    (when-not (and (integer? v) (<= -1 (long v)) (< (long v) (* 2 (quot (long (:n a)) (long (size-of (:of a)))))))
+                                  ;; (the two vectors' lanes together, which may be of two numbers)
+                                  (doseq [{v :v} (drop 2 ras)
+                                          :let [b (unq (:t (second ras))) lanes (fn [t] (quot (long (:n t)) (long (size-of (:of t)))))]]
+                                    (when-not (and (integer? v) (<= -1 (long v)) (< (long v) (+ (long (lanes a)) (long (if (= :vector (:k b)) (lanes b) 0)))))
                                       (err! (str "invalid element index" (if v (str " '" v "'") "") " to '__builtin_shufflevector'"))))
                                   (res {:k :vector :of (:of a) :n (* (size-of (:of a)) (- (count ras) 2))})))
     "__builtin_complex" (when (= 2 (count ras))
@@ -6890,10 +6893,11 @@
     (cond
       (= n "fallthrough")
       (case where
-        :top (err! "'fallthrough' attribute at top level")
-        :block (cond (not *in-switch*) (err! "invalid use of attribute 'fallthrough'")
+        :top (pedwarn! "'fallthrough' attribute at top level")
+        ;; (pedwarns of gcc's: errors under -pedantic-errors alone)
+        :block (cond (not *in-switch*) (pedwarn! "invalid use of attribute 'fallthrough'")
                      (not (and (seq? next) (#{'case 'default} (first next))))
-                     (err! "attribute 'fallthrough' not preceding a case label or default label")))
+                     (pedwarn! "attribute 'fallthrough' not preceding a case label or default label")))
       (or (contains? std-no-arg-attrs n) (contains? std-string-attrs n))
       (ignored! n))))
 
