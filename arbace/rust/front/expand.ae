@@ -95,7 +95,7 @@
                      ;; round 52: an item with a tool attribute (`#[rustfmt::skip]`) is an attribute invocation: its DefId
                      ;; when the invocation is expanded, after the fragment's (expand-item numbers it)
                      (not (tool-attr-item? it)))
-              (apply list (concat it [:rf-order (swap! *def-order* inc)]))
+              (with-meta (apply list (concat it [:rf-order (swap! *def-order* inc)])) (meta it))
               it))
           items)))   ; RF12: the crate the injected prelude names (core's own modules: "core")
 (defn- fresh-mark [] (let [m (swap! mark-counter inc)] (when (and *sites* *site*) (swap! *sites* assoc m *site*)) m))
@@ -1794,15 +1794,39 @@
 
 (def ^:private fragment-counter (atom 0))
 
+(defn- tell-fragment "The form X told the fragment N it is of (metadata :rf-fragment), when it is told none yet" [n x]
+  (if (and n (seq? x) (not (:rf-fragment (meta x)))) (vary-meta x assoc :rf-fragment n) x))
+
 (defn- of-fragment
   "(F) with what it gives, a macro call's output expanded, told the call's number among the calls expanded (metadata :rf-fragment, on a
-  form or on each of a vector's statements; a call's within it keeps its own): the def collector numbers a fragment's closures when it is
-  collected, after those of the text around it (collect's body-children)"
+  form or on each of a vector's statements or items; a call's within it keeps its own): the def collector numbers a fragment's
+  definitions when it is collected, after those of the text around it (collect's number-defs!)"
   [f]
   (let [n (swap! fragment-counter inc)
-        tell (fn [x] (if (and (seq? x) (not (:rf-fragment (meta x)))) (vary-meta x assoc :rf-fragment n) x))
         r (f)]
-    (cond (= *fault* "rf-no-fragments") r (vector? r) (mapv tell r) :else (tell r))))
+    (cond (= *fault* "rf-no-fragments") r (vector? r) (mapv #(tell-fragment n %) r) :else (tell-fragment n r))))
+
+(declare derive-attr-name derive-attr? derive-names)   ; (expand_derive's)
+
+(defn- item-fragments
+  "rust-numbering-1224: [N {TRAIT M}] for the item, statement or match arm IT, its cfgs evaluated: an attribute that is a macro's (a derive, a tool's) is an
+  invocation, the item no part of the fragment it stands in but of the one the attribute's expansion makes, of the last attribute's
+  where there are several (each gives the item back, a placeholder while another is left); a derive's traits are invocations of their
+  own right after it, before the calls within the item (rustc_expand/src/expand.rs, fully_expand_fragment). [nil {}]: it stays"
+  [it]
+  (if (= *fault* "rf-derive-order")
+    [nil {}]
+    (reduce (fn [[n ts] a]
+              (let [k (fget a :kind) derive? (derive-attr? (derive-attr-name a))]
+                (if (or derive? (and (seq? k) (= 'Normal (first k))
+                                     (> (count (:segments (apply hash-map (rest (fget (fget (second k) :item) :path))))) 1)))
+                  (let [n (swap! fragment-counter inc)]
+                    [n (if derive? (reduce (fn [ts t] (assoc ts t (swap! fragment-counter inc))) ts (derive-names [a])) ts)])
+                  [n ts])))
+            [nil {}] (let [as (fget it :attrs)] (when (sequential? as) as)))))
+
+(defn- of-derives "The impls DERIVED told their fragments, by their traits' numbers TS" [ts derived]
+  (map (fn [d] (tell-fragment (get ts (:derive-trait (meta d))) d)) derived))
 
 (declare attr-name expand-item number-items)
 
@@ -1827,13 +1851,14 @@
             (let [idf (second ik)] (define-macro! it {:def-ctxt (if (and (seq? idf) (= 'id (first idf))) (nth idf 2 0) 0)}))))
         ;; (rust-front-diff-4-1224: the impls of an item's derives are statements after it, an Annotatable::Stmt's; they were not made, and
         ;; `fn f() { #[derive(Clone, Copy)] struct A(i32); .. }` had neither Clone nor Copy)
-        (let [[it' derived] (if (and it (not= *fault* "rf-block-derives")) (expand-derives it) [it nil]) st (if (identical? it it') st (fset st :kind (list 'Item it')))]
-          (into [(if it (in-item it' #(apply list (map expand-form st))) (apply list (map expand-form st)))]
-                (map (fn [i] (list 'Stmt :kind (list 'Item i) :span (fget it :span))) (mapcat expand-item (number-items derived)))))))))
+        (let [[it' derived] (if (and it (not= *fault* "rf-block-derives")) (expand-derives it) [it nil]) st (if (identical? it it') st (fset st :kind (list 'Item it')))
+              ;; (a statement of another kind has its attributes in its local or expression: `#[rustfmt::skip] let ..`)
+              [n ts] (when (and (seq? k) ('#{Item Let Expr Semi} (first k))) (item-fragments (second k)))]
+          (into [(tell-fragment n (if it (in-item it' #(apply list (map expand-form st))) (apply list (map expand-form st))))]
+                (map (fn [i] (tell-fragment (:rf-fragment (meta i)) (list 'Stmt :kind (list 'Item i) :span (fget it :span))))
+                     (mapcat expand-item (number-items (of-derives ts derived))))))))))
 
 (defn- item-kind-mac? [it] (let [k (fget it :kind)] (and (seq? k) (= 'MacCall (first k)))))
-
-(declare derive-attr-name derive-attr? derive-names)   ; (queue 600, slice 17: expand_derive's, for the second wave)
 
 (defn- alloc-error-handler-items
   "queue 600g (slice 21g): rustc_builtin_macros/src/alloc_error_handler.rs' expansion of `#[alloc_error_handler] fn NAME`
@@ -1859,8 +1884,9 @@
     (nil? (cfg-item it)) []
     (not (identical? it (cfg-item it))) (expand-item (cfg-item it))
     (not= it (strip-cfg it)) (expand-item (strip-cfg it))
-    (item-kind-mac? it) (reduce (fn [acc [i it]] (into acc (binding [*pos* (conj *pos* i)] (expand-item it)))) []
-                                (map-indexed vector (number-items (run-call! *mod* *pos* (second (fget it :kind)) :items))))
+    (item-kind-mac? it) (let [items (number-items (run-call! *mod* *pos* (second (fget it :kind)) :items))
+                              f #(reduce (fn [acc [i it]] (into acc (binding [*pos* (conj *pos* i)] (expand-item it)))) [] (map-indexed vector items))]
+                          (if (= *fault* "rf-macro-items") (f) (of-fragment f)))
     :else (let [k (fget it :kind)
                 ;; C4: not a builtin's placeholder definition (collect-user-macros' rule)
                 _ (when (and (seq? k) (= 'MacroDef (first k))
@@ -1870,7 +1896,10 @@
                 it (if (and *def-order* (tool-attr-item? it) (not (some #{:rf-order} it)))
                      (apply list (concat it [:rf-order (swap! *def-order* inc)]))
                      it)
+                fragment (:rf-fragment (meta it))
+                [n ts] (if fragment [fragment {}] (item-fragments it))
                 [it' derived] (expand-derives it)
+                derived (of-derives ts derived)
                 ;; (queue 600, slice 17: the traits of the derive attributes resolved only in the second wave, libc's)
                 later-traits (when (and *wave2* *def-order* (seq derived))
                                (set (mapcat (fn [a] (when (and (derive-attr? (derive-attr-name a))
@@ -1884,7 +1913,7 @@
                             (concat (number-items (remove #(contains? later-traits (:derive-trait (meta %))) derived))
                                     (map-indexed (fn [i d] (apply list (concat d [:rf-order [::wave2 g i]]))) later)))
                           (number-items derived))]
-            (into [(in-item it' #(expand-form it'))] (mapcat expand-item (concat derived (some-> (alloc-error-handler-items it') number-items)))))))
+            (into [(tell-fragment n (in-item it' #(expand-form it')))] (mapcat expand-item (concat derived (some-> (alloc-error-handler-items it') number-items)))))))
 
 (defn- fill-wave2
   "queue 600 (slice 17): X with each second-wave placeholder replaced by its number in M"
@@ -1906,7 +1935,7 @@
                                                                                                           (binding [*loose* true] (vec (mapcat expand-item (number-items x)))))
           :else (mapv expand-form x))
     (and (seq? x) (not= :kind (second x)))
-    (apply list (map expand-form x))
+    (let [[n _] (when (= 'Arm (first x)) (item-fragments x))] (tell-fragment n (apply list (map expand-form x))))
     (seq? x)
     (case (first x)
       Expr (let [k (fget x :kind)]
@@ -1915,9 +1944,9 @@
                  (of-fragment #(expand-form (if (seq (fget x :attrs)) (fset e :attrs (into (fget x :attrs) (fget e :attrs))) e))))
                (apply list (map expand-form x))))
       Pat (let [k (fget x :kind)]
-            (if (and (seq? k) (= 'MacCall (first k))) (expand-form (expand-mac (second k) :pat)) (apply list (map expand-form x))))
+            (if (and (seq? k) (= 'MacCall (first k))) (let [p (expand-mac (second k) :pat)] (of-fragment #(expand-form p))) (apply list (map expand-form x))))
       Ty (let [k (fget x :kind)]
-           (if (and (seq? k) (= 'MacCall (first k))) (expand-form (expand-mac (second k) :ty)) (apply list (map expand-form x))))
+           (if (and (seq? k) (= 'MacCall (first k))) (let [t (expand-mac (second k) :ty)] (of-fragment #(expand-form t))) (apply list (map expand-form x))))
       Stmt (let [r (expand-stmt x)] (if (= 1 (count r)) (first r) (throw (ex-info "expand: statements in a single place" {}))))
       (apply list (map expand-form x)))
     :else x))
