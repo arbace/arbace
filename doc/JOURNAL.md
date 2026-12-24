@@ -4239,3 +4239,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged** by opt 23.1.5 on this host: 627 probes stated, 619 agree in verdict and message, the eight above by our own rule, both planted controls caught. rules-test: 152 modules, each rule's mutant (`REPR_LLVM_VERIFY_OFF`) caught. The round trip's 905 and llvm's own 746 modules keep their records; the kernel's 96 fixtures keep their verdicts.
 - **Read twice** by a non-author, whose modules found three silent groups in the first form, all cured in general form.
 - **Built as recommended, not ruled by the user:** the verifier on by default for foreign text; the eight refusals.
+
+## 2026-12-24 15:47 UTC: Class files: what is checked at a class's load, the lambda lowering's edges, kind 7's selected method (jvm-load-checks-1224, jvm-kind7-1224)
+
+- **Why:** two readings (aa590's and the coordinator's) found silent answers at a class's load and in the lambda lowering. Each cure has its row with java 26's lines (the main host's packs) and a control.
+- **At load:** a superclass or superinterface the class may not access is an IllegalAccessError, a circular hierarchy a ClassCircularityError, a sealed class's permits are checked by its version, a lookupswitch's unsorted or repeated keys the verifier's VerifyError; b2j's world check refuses a circular chain by name. ObjectMethods.bootstrap follows makeEquals' guard order and compares by the equalator; its simple names are getSimpleName's.
+- **Lambda sites:** the declaring class in the factory's texts, an absent class a NoClassDefFoundError at the site and again without a cause at its second execution, altMetafactory's Serializable only when no interface is one.
+- **Threads:** one started by a left-over thread belongs to its starter's run; java-diff's judge has the class "left over", only in programs marked as leaving a thread, a fault elsewhere.
+- **Kind 7** (REF_invokeSpecial): the method reached is the one invokespecial selects from the caller, whatever class the reference names; the old rule silently called an inherited method where java 26 throws WrongMethodTypeException. Program silent-kind7, 19 rows, control jvm-k7-named (SPEC §49.13).
+- **Tried and taken out:** a wrapper round an Executor's tasks to blame the right run broke ordinary Java (PriorityBlockingQueue's CCE, remove, ==, shutdownNow); the task's blame stays a named edge.
+- **Named, not cured:** a sealed interface of java.base implemented; a superinterface in a package java.base does not export; altMetafactory's interface order and duplicates; the "found" class where two defaults conflict; a handle that does not link (jvm-handle-link-1224's question).
+- **Checked** on the Mac at 664c8cb7e2: jvm-eval's five proofs (defaults, full with its 94 controls, the kept classes, the planted faults, b2j's fixtures), rc 0 each. Here at the merged head: judge.py's 24 controls, the compile check, silent-kind7 and silent-lambda. The full proof on the merged head is the final proofs'.
+- **Built as recommended, not ruled by the user:** the class "left over"; kind 7's selection.
