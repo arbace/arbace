@@ -38346,7 +38346,9 @@ An option that changes what a program means is modelled, or refused by its name;
 - **The standard decides the allocation functions**: the sized forms of operator delete are usual ones from C++14, the aligned forms
   of new and delete from C++17. Each standard had called both (rows silent/std-alloc-11, -14, -17).
 - **Haskell**: `assert` is `assertError` where GHC checks it (header.ae's `asserts-checked?`: -O and -fignore-asserts not), as
-  GHC.Rename.Expr renames it: `assert False x` was `x`. A do block of more than one statement under ApplicativeDo is refused, and so are -F, -pgmF, -fplugin,
+  GHC.Tc.Gen.Head's tcInferId replaces it (typecheck.ae's checked-assert; the call stack's entry stays named assert): `assert False x` was `x`.
+  The own libraries above base are compiled with their asserts ignored, as GHC's installed ones (libcheck.ae's unit-flags); ghc-internal and
+  base check them, as GHC's -O0 reference does. A do block of more than one statement under ApplicativeDo is refused, and so are -F, -pgmF, -fplugin,
   -prof, -fhpc, -forig-thunk-info, -finfo-table-map and -fcheck-prim-bounds, on the command line or in OPTIONS_GHC.
 - **Readers**: `repr-rust read` (--cfg, -Z, -C), `rsi run --front mir` (any option of rustc, any edition but 2024), `repr-ocaml read` and
   `repr-mlir read|print` refuse an option they do not have.
