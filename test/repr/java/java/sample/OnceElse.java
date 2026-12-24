@@ -2,7 +2,7 @@ package sample;
 
 // An else branch emitted once (doc/classes/SPEC.md §5.8, "An else branch emitted once"; JV5, 2026-12-09): the
 // else of o instanceof T t && c, repeated by the converter once per test that leads to it, nested in the
-// else branches six deep. Its copies multiply (each level doubles the levels below it): past 20,000
+// else branches six deep. Its copies multiply (each level doubles the levels below it): past 12,000
 // characters of repeated Java the outermost if emits its else once, after a label its then branch leaves,
 // in a method that returns a value (each then branch returns) and in a loop's body (the then branches fall to
 // the loop's next turn). The printer folds both back into these ifs.
