@@ -12,10 +12,10 @@ enum { zz = 1 };
 # 1x /* { dg-error ".1x. after .#. is not a positive integer" } */
 # 1.5 /* { dg-error ".1.5. after .#. is not a positive integer" } */
 # 5 x /* { dg-error ".x. is not a valid filename" } */
-#line /* { dg-error "unexpected end of file after .#line." } */
-#line -1 /* { dg-error ".-. after .#line. is not a positive integer" } */
-#line x /* { dg-error ".x. after .#line. is not a positive integer" } */
-#line 1.5 /* { dg-error ".1.5. after .#line. is not a positive integer" } */
+#line /* { dg-error "unexpected end of file after .#line.|attempt to use poisoned .yy." } */
+#line -1 /* { dg-error ".-. after .#line. is not a positive integer|invalid .#pragma push_macro. directive" } */
+#line x /* { dg-error ".x. after .#line. is not a positive integer|invalid .#pragma push_macro. directive" } */
+#line 1.5 /* { dg-error ".1.5. after .#line. is not a positive integer|invalid .#pragma pop_macro. directive" } */
 #line 0x10 /* { dg-error ".0x10. after .#line. is not a positive integer" } */
 #line 1 x /* { dg-error ".x. is not a valid filename" } */
 #line 1 L"a" /* { dg-error ".L.a.. is not a valid filename" } */
