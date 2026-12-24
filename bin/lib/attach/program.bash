@@ -300,8 +300,8 @@ attach_build() {
   t0=$(date +%s)
   echo "attach: build: bin/arbace-go --build-program $prog (crop $crop, key $k; log $log)" >&2
   mkdir -p "$d"
-  # ARBACE_ROOT: c2j loads the namespaces in the program's directory, and MLIR's read their tables at load (§17.13)
-  (cd "$root" && ARBACE_ROOT=$root bin/arbace-go --build-program "$prog" -o "$d/attach-$crop.new") > "$log" 2>&1; st=$?
+  # ARBACE_ATTACH_TABLES: c2j loads the namespaces in the program's directory, and MLIR's read their tables at load (§17.13)
+  (cd "$root" && ARBACE_ATTACH_TABLES=$root bin/arbace-go --build-program "$prog" -o "$d/attach-$crop.new") > "$log" 2>&1; st=$?
   echo "attach: build: exit $st in $(( $(date +%s) - t0 )) s" >> "$log"
   [ $st = 0 ] && [ -x "$d/attach-$crop.new" ] || { tail -20 "$log" >&2; echo "attach: build failed ($log)" >&2; return 1; }
   # review 813's L3: the key read again after the build; a checkout that moved during it is not stored under the first key

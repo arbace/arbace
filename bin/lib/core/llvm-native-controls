@@ -1,6 +1,6 @@
 # The controls of bin/core-kernel llvm-native (sourced by bin/lib/core/llvm-native; doc/core/BACKEND-PILOT.md §26): each is a run
 # that must be told from the evaluator's. They use the units and images of this run's fixtures
-# llvm-tls, llvm-maps, llvm-bits and llvm-rust-intrin (no emission of their own, but one function refused's, llvm-bits's unit again).
+# llvm-tls, llvm-maps, llvm-bits and llvm-rust-intrin (no emission of their own, but one function refused's, llvm-bits's unit again), and the stub runtime's own emission (at the end).
 if [ "$(grep -cxF -e fixture:llvm-tls -e fixture:llvm-maps -e fixture:llvm-bits -e fixture:llvm-rust-intrin "$lw/ok.txt")" != 4 ]; then
   echo "   the controls need the fixtures llvm-tls, llvm-maps, llvm-bits and llvm-rust-intrin in the list: not run"; [ -n "$only$corpora" ] || rc=1
 else
@@ -59,3 +59,24 @@ else
   if [ "$got" = "bitreverse 5, fptosi 10, ssub 2, " ]; then echo "   ok   controls bitrev-pairs, fpsat-max, wide-ssub: caught in $got each its own lines"
   else echo "   FAIL controls bitrev-pairs, fpsat-max, wide-ssub: the lines changed: $got"; rc=1; fi
 fi
+
+# arm64-random-1224: a runtime of one unit of our own (llvm-rt-stub-lib.ll, as C++'s kind: its names Itanium's), one of whose
+# functions the emission does not take (absent) and the program does not reach: the link asks the absent functions by their C
+# names (arbace.kernel.llvm.native's runtime-link), the road every program linked with Rust's runtime takes and the list above
+# none of; the program returns the runtime's 7, natively and on the evaluator. Its control: link:c-name-1, the call of one
+# argument before c-name's two flags (c2ecc70205), which threw for every such program; it must throw here.
+mkdir -p "$lw/stub/nodes"
+printf 'stub/lib\t%s\n' "$root/test/core/kernel/llvm-rt-stub-lib.ll" > "$lw/stub/stub.units"
+printf '%s\t%s\t%s\n' stub "$root/test/core/kernel/llvm-rt-stub.ll" "" stub-old "$root/test/core/kernel/llvm-rt-stub.ll" link:c-name-1 > "$lw/stub/modules.tsv"
+nat units "$root" "$lw/stub" "$lw/stub/modules.tsv" 1 "$isa" "cxx=$lw/stub/stub.units" < /dev/null > "$lw/stub/log" 2>&1
+s=$(awk -F'\t' '$1 == "stub" { print $2 }' "$lw/stub/units.tsv" 2> "$lw/stub/err")
+if [ "$s" = ok ]; then   # (that the unit has an absent function the link asks: the control's throw says it)
+  for m in eval native; do
+    timeout 40 "$flat_exe" $([ $m = native ] && echo "--native $lw/stub/nodes/stub.img") "$lw/stub/nodes/stub.core" < /dev/null > "$lw/stub/$m.out" 2> "$lw/stub/$m.err"; st=$?
+    if [ $st = 7 ] && [ ! -s "$lw/stub/$m.out" ]; then echo "   ok   the stub runtime, $m: status 7, its absent function asked by its C name"
+    else echo "   FAIL the stub runtime, $m: status $st, $(head -1 "$lw/stub/$m.err" | cut -c1-160)"; rc=1; fi
+  done
+else echo "   FAIL the stub runtime: not emitted: $s $(awk -F'\t' '$1 == "stub" { print $3 }' "$lw/stub/units.tsv" | cut -c1-200)"; rc=1; fi
+w=$(awk -F'\t' '$1 == "stub-old" { print $2 ": " $3 }' "$lw/stub/units.tsv" 2> "$lw/stub/err")
+case $w in "throw: "*ArityException*) echo "   ok   control c-name-1: the call of one argument throws: ${w:0:120}" ;;
+  *) echo "   FAIL control c-name-1: the call of one argument does not throw: ${w:-no row}"; rc=1 ;; esac

@@ -761,3 +761,9 @@ crop's paths change. 871-LL1 and LL2 below are the crop's part of (a)-(f).
 - **871-LL2:** a recorded non-pass holds to its status.
 
 The planted cases are in `test/judges/llvm.bash`.
+
+### 6.4 The verifier's census (llvm-verify-1224)
+
+[VERIFY-CENSUS.md](VERIFY-CENSUS.md) holds every check of LLVM 23.1.5's Verifier, parser and lexer (1,741 sites) with its
+verdict against ours: ours, cured, shadowed by a parser check, loud by the lowering, syntax, in memory, a named group out of
+scope, or left for llvm-verify-2. A missing check is cured when a road would go on and run the module.
