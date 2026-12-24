@@ -3708,3 +3708,24 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **What it says:** every evaluator is inside CR11-16's factor 3 on the means and the speed programs; Haskell's worst program is at 3.00, and its Loop runs out of memory at 7.08 GB where hsi passes at 6.69 GB. The dearest builds are the Java twin (22.4 GiB) and C++'s and Rust's native runtimes (14.0 GB). Peaks are the main gap, above all for the managed crops.
 - SPEC §16.16.1 says what of M3 the definition-hash survey measured. Stale texts cured: SPEC §10.5, §58 and the sentence on Wasm's imports; BACKEND-PILOT §34.8. The second native-call gap of §58 is explained and left (§60.3), not cured.
 - claude-md-test and core-kernel-help-test passed; documents only. Read by the main session.
+
+## 2026-12-24 10:17 UTC: C: the constraints the checker passed over (c-constraints-1224)
+
+- **Asked:** a small wrong program and a right neighbour for each Constraints paragraph of C23 (N3220 6.4 to 6.10, from knowledge and our own specs, nothing fetched): 1,161 programs, gcc 15.2 beside ci's checker. 1,010 alike; 141 taken in silence where gcc refuses; 8 right programs refused, 2 thrown.
+- **Cured, right programs first:** `p <= nullptr` and `int x[] = {};` were refused, three more under "also" below.
+- **Refused now, in gcc's words:** case, default, break and continue outside their statement, a switch into a variable length array's scope; static after non-static and the reverse, a function defined twice, storage classes a block or a file does not allow; members and parameters declared twice, one tag for two kinds, incomplete parameters and results, a declaration without a type; alignment specifiers that are no power of 2 or weaker than the type; designators outside their arrays; constexpr pointers and values out of range; a register object's address, `f().a = 1`, an assignment to a constexpr object.
+- **Not refused by `ci run`:** 18 errors the reader recovers from (two storage classes, `auto x;`), and gcc's permerrors, since the references are built with -fpermissive; the dg route has both.
+- **Left:** 22 facts the forms lose (`long char x`, `int f(void) = 1`), two throws and two right programs the reader refuses go to c-pp-dg-1224, which moves musl's forms key anyway; about 20 constraints no program is known to break stay silent, listed in the report and doc/c/SPEC.md §11.2.
+- **Also refused before, right programs:** `sizeof` of an array a block declares again without its size, `(int[]){}`, and `&k` of a constexpr int was no `const int *`.
+- **A break or continue in a loop's condition or step, or a switch's operand,** belongs to the enclosing statement in gcc; ci's interpreter and its compiled programs do the same (jump-targets.c).
+- **Proofs:** 94 lines in six new files of test/c/refused, each as gcc has it, the first 84 all taken before; 26 mutants caught; no right program refused in musl's 1,329 sources, 183 lowered C++ and Rust units and 5,242 files of the C corpora, but one that main refuses too (20060109-1.c, a definition without a type after `static void`). The new head's 1,161 programs: 1,095 alike.
+- Built as recommended, not ruled by the user. arbace/repr/c is untouched: musl's forms key does not move.
+- Read by a7ac: its one finding (a static assertion's constant) is cured with four neighbours as rows; on the merged head the six fixtures' 105 error lines are as gcc has them.
+
+## 2026-12-24 10:19 UTC: The list of known limits read against the code and by programs (limits-census-1224)
+
+- **What:** doc/core/LIMITS.md, written the same day, read again after some thirty landings: 32 refusal texts searched in the code (all stand), the rows of C and C++ tried by programs beside gcc, g++ and clang++; the other languages' rows by the text alone or not at all.
+- **Gone from it:** `noexcept` not part of a function's type, the `R C::*` patterns, a requirement in a closure or a default argument, `if constexpr` on a static constexpr object, arm64's saturating family.
+- **New in it:** crt has no sockets, epoll, eventfd or memfd (the call answers ENOSYS); ten kinds of C++ requirement that answer yes or no wrongly in silence, each named; an `_mm_*` without a body stops at the call, not at the link.
+- **For the order of work:** the ten refusals to lift next by use per cost, counted over 20 C projects, java.base, the Haskell packages and Bun's bindings, in the report. What needs the user's word (sockets, inline assembly with a template, Haskell's interfaces) is on the user's list; the others were given out as branches.
+- One document only. Read by the main session.
