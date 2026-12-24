@@ -5111,3 +5111,23 @@ this run (`libcheck record`, the same headers). ghc-internal's own pass took 19 
 - **54-3 roles**. (a) Only the module's `type role` annotations for Coercible's improvement; (b) infer roles as GHC does and read
   them from the interfaces (the own interfaces write `representational` everywhere). *Recommended and taken (round 54): (a)* for
   now; (b) when a module needs an imported nominal role.
+
+## A module with errors makes no program (managed-left-1224, 2026-12-24)
+
+**What was wrong.** `import Text.Read (readMaybe)` over the pack haskell-ifaces: the pack has no interface of `Text.Read`. The renamer counted
+"no interface for Text.Read" among its errors, and nothing printed them; the elaborator put a hole for the unknown name, `tostg` wrote the
+hole as the literal 0 with a line on stderr, and `front build` wrote the module's STG beside its line `typecheck-errors`. `bin/hsi check` runs
+only what the line calls ok, after a scan of the imports; `managed-diff` ran the file: "applying int64(0) to 1 arguments".
+
+**What is right now** (`front.ae`, `tostg.ae`):
+- an import without an interface stops the module by name, `rename no interface for Text.Read`;
+- a module with errors of the elaborator gives its line `typecheck-errors` and no STG;
+- a literal, an expression or an alternative without a rule in `tostg` (`tostg/holes`) stops the module: `stg ... literal not handled: x`.
+  `lib-stg` and `lib-check`, which judge binding by binding, go on as before;
+- `managed-diff` takes a program only when its line says ok.
+
+**Rows**: `bin/core-kernel managed-diff host haskell` (three modules refused, a sound one taken; a program is made of the last alone),
+`managed-diff judge-test` (`front-ok`, `front-errors`).
+
+**Left**: 128 of base's 241 modules have no interface in the pack (`Data.Bool`, `Data.Tuple`, `Data.Void`, ...), which only GHC can record;
+a program that imports one is refused.
