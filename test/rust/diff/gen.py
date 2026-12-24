@@ -1710,7 +1710,7 @@ PTR = [("&'static {}", "&{}", "{}"), ("Box<{}>", "Box::new({})", "{}"), ("Rc<{}>
 def f_unsz(g):
     """Every pointer to something unsized, from a value of a sized one, where a coercion is made."""
     g.items.append("use std::{rc::Rc, sync::{Arc, Mutex, RwLock}, cell::RefCell, pin::Pin}; trait Tr { fn n(&self) -> i32; } #[derive(Debug, Clone, Copy)] struct S(i32); impl Tr for S { fn n(&self) -> i32 { self.0 } } impl Tr for u8 { fn n(&self) -> i32 { *self as i32 + 100 } }\n"
-                   "struct T3<T: ?Sized> { k: u8, t: T } struct Hl<T>(u8, T); fn gen<T>(x: T) -> T { x }")
+                   "struct T3<T: ?Sized> { k: u8, t: T } struct Hl<T>(u8, T); fn gn<T>(x: T) -> T { x }")
     out = []
     for _ in range(g.n(3, 6)):
         dst, vals, use = g.pick(*UNS)
@@ -1758,7 +1758,7 @@ def f_unsz(g):
             out.append(f"let {x} = {c};")
         else:
             out.append(f"let {x}: {ty} = {ev()};")
-        out.append(f"println!(\"{{}}\", {show(x)});" if g.p(0.7) else f"let {x}g = gen::<{ty}>({x}); println!(\"{{}}\", {show(x + 'g')});")
+        out.append(f"println!(\"{{}}\", {show(x)});" if g.p(0.7) else f"let {x}g = gn::<{ty}>({x}); println!(\"{{}}\", {show(x + 'g')});")
     return out
 
 
@@ -1793,7 +1793,7 @@ def f_late(g):
             "let {x}v: (Vec<_>, Vec<_>) = (1..{a}{ty} + 3).partition(|a| a % 2 == 0); println!(\"{{:?}}\", {x}v);",
             "let {x} = |v: &Vec<_>| v.len(); println!(\"{{:?}}\", {x}(&vec![{a}{ty}; {c}]));",
             "let {x}o = &Some({a}{ty}); let {x} = match {x}o {{ Some(a @ 1..=5) => a + 1, Some(a) => *a, None => 0 }}; println!(\"{{:?}}\", {x});",
-            "let {x} = {{ let k = {b}; move |a| a + k }}; let {x}c: {ty} = {x}({a}); println!(\"{{:?}}\", {x}c);",
+            "let {x} = {{ let k = {b}{ty}; move |a| a + k }}; let {x}c: {ty} = {x}({a}); println!(\"{{:?}}\", {x}c);",
             "let {x} = |a| move |b| a * b; println!(\"{{:?}}\", {x}({a}{ty})({b}));",
             "let {x} = std::iter::successors(Some({a}{ty}), |&a| if a < 60 {{ Some(a * 2) }} else {{ None }}).last(); println!(\"{{:?}}\", {x});",
             "let {x} = if bb({c}) > 2 {{ Ok({a}) }} else {{ Err(\"e\") }}; let {x}c: Result<{ty}, _> = {x}; println!(\"{{:?}}\", {x}c.map(|a| a + 1).unwrap_or(0));",

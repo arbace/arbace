@@ -1,7 +1,7 @@
 // rf: overflow-checks
 // A std program whose own bodies must be rustc's (bin/rust-front std-rows; rustc's MIR of them beside it, stdrows.mir). Each function
 // one difference of the random programs, named by what was wrong.
-#![allow(warnings)]
+#![feature(coerce_unsized, unsize)] #![allow(warnings)]
 use std::collections::{BTreeMap, HashMap};
 
 // a clone of a type no impl names was `impl Clone for &T`'s, through a reference, and none by value
@@ -438,6 +438,24 @@ fn m2(n: i32) { assert!({ #[allow(dead_code)] macro_rules! k [ ($x:ident) => { $
 fn m3(n: u8) -> &'static str { macro_rules! s { () => { 1 } } stringify!({ macro_rules! m { () => { u8 } } n }) }
 }
 
+// (a program's own CoerceUnsized pointer)
+mod own {
+use std::ops::{CoerceUnsized, Deref}; use std::marker::{Unsize, PhantomData}; use std::ptr::NonNull; use std::pin::Pin;
+trait Tr { fn n(&self) -> i32; } struct S(i32); impl Tr for S { fn n(&self) -> i32 { self.0 } }
+struct Mb<T: ?Sized>(Box<T>); impl<T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<Mb<U>> for Mb<T> {}
+struct Ar<T: ?Sized> { p: NonNull<T>, k: PhantomData<T> } impl<T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<Ar<U>> for Ar<T> {}
+struct Wr<P>(u8, P); impl<P: CoerceUnsized<Q>, Q> CoerceUnsized<Wr<Q>> for Wr<P> {}
+struct Rr<'a, T: ?Sized>(&'a T); impl<'a, 'b: 'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<Rr<'a, U>> for Rr<'b, T> {}
+struct No<T: ?Sized>(Box<T>);
+impl<T: ?Sized> Deref for Mb<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+fn r1(x: Mb<S>) -> Mb<dyn Tr> { x }
+fn r2(x: Mb<[u8; 3]>, b: bool) -> Mb<[u8]> { if b { return x; } let y: Mb<[u8]> = x; y }
+fn r3(x: Ar<S>) -> Ar<dyn Tr> { let y: Ar<dyn Tr> = x; y }
+fn r4(x: Wr<Mb<S>>, y: Wr<Box<S>>, z: Wr<&S>) { let a: Wr<Mb<dyn Tr>> = x; let b: Wr<Box<dyn Tr>> = y; let c: Wr<&dyn Tr> = z; }
+fn r5<'a>(x: Rr<'a, S>) -> Rr<'a, dyn Tr> { x }
+fn r7(x: No<dyn Tr>, y: Mb<dyn Tr>) -> (No<dyn Tr>, Mb<dyn Tr>) { let z: No<dyn Tr> = x; let w: Mb<dyn Tr> = y; (z, w) }
+fn r8() -> i32 { let v: Vec<Mb<dyn Tr>> = vec![Mb(Box::new(S(1))), Mb(Box::new(S(2)))]; let m: Mb<dyn Tr> = Mb(Box::new(S(3))); let n = Mb(Box::new(S(4))); let o: Mb<dyn Tr> = n; o.n() + m.n() }
+}
 fn main() {
     let v = vec![1, 2];
     println!("{v:?} {:?}", vec![0; 2]);
