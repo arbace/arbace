@@ -269,6 +269,44 @@
              (= 2 (count (filter #(str/starts-with? % "E ") ls))))
            (pr-str (data "q/Impl" :members true :throws true)))))
 
+(defn test-ctor-signatures
+  "java-probes-1224 (p5k.Kinds on java 26): a constructor's Signature (G C) where javac's type differs from the erasure Lower
+  gives it (jdk26u's ClassWriter.writeMemberAttrs: Lower prepends an enum's name and ordinal and appends a local or
+  anonymous class's captured values, the outer instance is the class file's alone), the declared parameters, so that
+  Constructor.toGenericString leaves those out: an enum's own constructors, the implicit one too, and a local or anonymous
+  class's that captures; none for an inner class's outer instance or a local class without captures (nor for an enum
+  constant's body, java 26's lines, which the fixture cannot hold: p5k.Kinds's Op$1 is the probe's). And a bridge's throws
+  clause, the overridden method's, its E record with the members' data (javac's Exceptions attribute of the bridge),
+  which jrt's Method.toGenericString prints."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        ;; load-fixture's binding without its advance-ids! (as test-throws)
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/ctorsig" :tree true}] :variant-files []))
+        data (fn [n & opts] (w/with-world world (some-> (apply annot/class-data n opts) str/split-lines)))
+        gcs (fn [n] (set (filter #(str/starts-with? % "G C ") (data n :members true))))
+        es (fn [n & opts] (set (filter #(str/starts-with? % "E ") (apply data n opts))))]
+    (check "ctor signatures: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "ctor signatures: an enum's constructors, without the name and ordinal"
+           (= #{"G C (Ljava.lang.String;I)V ()V" "G C (Ljava.lang.String;ILjava.lang.String;)V (Ljava/lang/String;)V"}
+              (gcs "q/Nest$Op"))
+           (pr-str (gcs "q/Nest$Op")))
+    (check "ctor signatures: an enum's implicit constructor"
+           (= #{"G C (Ljava.lang.String;I)V ()V"} (gcs "q/Nest$Plain")) (pr-str (gcs "q/Nest$Plain")))
+    (check "ctor signatures: a local class's and an anonymous class's that capture, without the captured values"
+           (= [#{"G C (Ljava.lang.String;I)V ()V"} #{"G C (Ljava.lang.String;I)V ()V"}] [(gcs "q/Nest$1Local") (gcs "q/Nest$1")])
+           (pr-str [(gcs "q/Nest$1Local") (gcs "q/Nest$1")]))
+    (check "ctor signatures: none for an outer instance or a local class without captures"
+           (every? empty? [(gcs "q/Nest$Inner") (gcs "q/Nest$1Alone")])
+           (pr-str [(gcs "q/Nest$Inner") (gcs "q/Nest$1Alone")]))
+    (check "bridge throws: the bridge's E record with the members' data, the overridden method's exception"
+           (= #{"E M pick ()Ljava.lang.String; java.lang.Exception" "E M pick ()Ljava.lang.Comparable; java.lang.Exception"}
+              (es "q/Nest$Sub" :members true))
+           (pr-str (es "q/Nest$Sub" :members true)))
+    (check "bridge throws: with :throws alone (j2g's call for a class without its members' data) the declared method's"
+           (= #{"E M pick ()Ljava.lang.String; java.lang.Exception"} (es "q/Nest$Sub" :throws true))
+           (pr-str (es "q/Nest$Sub" :throws true)))))
+
 (defn test-annotation-gaps
   "java-reflect-1224 (doc/classes/JAVA-FRONTEND-SURVEY.md, \"An annotation that could not be made is refused by name\"): an
   annotation that names a class outside the world is written as a gap, !NAME MISSING, in its place, the sound ones beside
@@ -2462,7 +2500,7 @@
 ;; rmic stubs' super(ref)), the interpreter's "No accessible constructor of java.rmi.server.RemoteStub"
 (def ^:private r54-supers
   ["com/sun/security/auth/callback/TextCallbackHandler" "java/util/concurrent/CyclicBarrier"
-   "java/util/concurrent/ConcurrentHashMap" "java/io/FileOutputStream" "java/io/IOException" "java/math/BigDecimal"
+   "java/util/concurrent/ConcurrentHashMap" "java/io/FileOutputStream" "java.lang.Exception" "java/math/BigDecimal"
    "java/util/Hashtable" "java/net/SocketAddress" "java/net/ResponseCache" "java/util/ResourceBundle"
    "java/lang/ExceptionInInitializerError" "javax/management/QueryEval" "javax/rmi/ssl/SslRMIClientSocketFactory"
    "java/util/concurrent/ConcurrentLinkedDeque" "java/util/concurrent/ConcurrentLinkedQueue"
@@ -4588,6 +4626,7 @@
   (test-unresolved-related)
   (test-analyze-only)
   (test-throws)
+  (test-ctor-signatures)
   (test-mxbean-signatures)
   (test-annotation-gaps)
   (test-type-annotations)
