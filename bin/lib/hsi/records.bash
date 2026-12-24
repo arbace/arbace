@@ -91,6 +91,8 @@ hsi_record_libs() {
   rm -rf "$stage"; mkdir -p "$stage/$name"; : > "$stage/ids"
   if [ -f "$man" ] && [ -f "$pin" ] && d=$(oracle_unpack "$pin" 2>"$TMPDIR/hsi-records.err"); then
     cp -a "$d/$name/." "$stage/$name/"; awk -F'\t' '!/^#/ && NF {print $1 "\t" $2}' "$man" > "$stage/ids"
+  elif [ -f "$man" ] && [ -n "$only" ]; then # (checks-left-1224) the pack made anew would hold the named packages alone
+    cat "$TMPDIR/hsi-records.err" >&2 2>/dev/null; echo "hsi record: the pack recorded cannot be unpacked: not rewritten from $only alone" >&2; return 1
   fi
   keys=$stage/keys; hsi_lib_keys > "$keys"
   for pk in $(ls "$dd/stg"); do
