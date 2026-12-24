@@ -326,13 +326,17 @@
                   (dotimes [_ (inc n)] (.add marks (Long/valueOf (long mark))) (.add origs orig) (.add fspans fspan) (.add mvspans mv))
                   (aset pos 0 (+ lo n 1))
                   (lx/tok kind lo (+ lo n) sym x y z sp)))
+        need (atom nil)   ; the statement last laid, :let or :value, where its `;` is not seen yet
         add-item (fn add-item [it]
                    (cond
                      ;; (rust-takes-1224: and in a program where the grammar wants a block, which an identifier is not: `fn f() $b`,
                      ;; `loop $b`, `'a: $b`, after any token an operand can't follow)
                      ;; (and a `$s:stmt`, a statement of its own: a `let`'s, an item's or a macro call's tokens with the `;` after them; an
-                     ;; expression's keeps its name, the statement put back whole by cout, the `;` after it an empty one: `$s;`, $s `x + 1`, E0308)
-                     (and (= :stmt (:frag it)) (seq (:items it)) (not (stmt-expr? (:ast it)))) (doseq [x (flat (:items it) (java.util.ArrayList.))] (add-item x))
+                     ;; expression's keeps its name, the statement put back whole by cout, the `;` after it an empty one: `$s;`, $s `x + 1`, E0308; rustc wants no `;`
+                     ;; after a `$s`, parse_full_stmt: settle! lays the one that is missing)
+                     (and (= :stmt (:frag it)) (seq (:items it)) (not (stmt-expr? (:ast it))))
+                     (do (doseq [x (flat (:items it) (java.util.ArrayList.))] (add-item x))
+                         (reset! need (let [k (nth (:ast it) 2 nil)] (case (if (seq? k) (first k) k) Let :let MacCall :value nil))))
                      (and (= :block (:frag it)) (seq (:items it))
                           (or *raw-block-frags*
                               (when-let [^Tok t (when (pos? (.size out)) (.get out (dec (.size out))))]
@@ -343,18 +347,38 @@
                      (doseq [x (flat (:items it) (java.util.ArrayList.))] (add-item x))
                      (:frag it) (let [nm (str "__rf_g" (count @*frags*))]
                                   (swap! *frags* assoc nm it)
-                                  (.add out (place nm :Ident nm false nil 0 :Alone (long (or (:mv-mark it) 0)) (:mv-orig it) (:mv-fspan it))))
+                                  (.add out (place nm :Ident nm false nil 0 :Alone (long (or (:mv-mark it) 0)) (:mv-orig it) (:mv-fspan it)))
+                                  (when (= :stmt (:frag it)) (reset! need :value)))
                      :else (let [^Tok t (:t it)]
                              ;; RF12: in the virtual file a root token too has a place of its own in each expansion (rustc's
                              ;; NodeIds: `$arg` used twice is two nodes), its origin kept
                              (if (and (>= (.-lo t) 0) (zero? (long (:mark it))) (not *virtual*))
                                (.add out t)
                                (.add out (place (tok-text t) (.-kind t) (.-sym t) (.-x t) (.-y t) (.-z t) (.-sp t) (:mark it)
-                                                 (if (>= (.-lo t) 0) t (:orig it)) (:fspan it) (:mv-span it)))))))]
+                                                 (if (>= (.-lo t) 0) t (:orig it)) (:fspan it) (:mv-span it)))))))
+        ;; whether the `}` that comes ends a macro call's arguments, `m!{$s}`
+        mac-brace? (fn [] (loop [i (dec (.size out)) d 0]
+                            (when (pos? i)
+                              (let [k (.-kind ^Tok (.get out (int i)))]
+                                (cond (= :CloseBrace k) (recur (dec i) (inc d))
+                                      (not= :OpenBrace k) (recur (dec i) d)
+                                      (pos? d) (recur (dec i) (dec d))
+                                      :else (= :Bang (.-kind ^Tok (.get out (int (dec i))))))))))
+        ;; NEXT the item that comes, nil at the end: an expression or a call that ends its block keeps its value, and what is handed to
+        ;; another macro stays as it is
+        settle! (fn [next]
+                  (when-let [n @need]
+                    (reset! need nil)
+                    (let [^Tok t (:t next) k (when t (.-kind t))]
+                      (when-not (or (#{:Semi :Comma :FatArrow :CloseParen :CloseBracket} k) (and (= :value n) (or (nil? next) (= :CloseBrace k)))
+                                    (and (= :CloseBrace k) (mac-brace?)))
+                        (add-item (titem (ftok :Semi nil nil nil 0 :Alone) 0))))))]
     (doseq [it items]
-      (.add starts (Long/valueOf (.size out)))
       (let [fl (flat [it] (java.util.ArrayList.))]
-        (doseq [x fl] (add-item x))))
+        (when (seq fl) (settle! (first fl)))
+        (.add starts (Long/valueOf (.size out)))
+        (doseq [x fl] (settle! x) (add-item x))))
+    (settle! nil)
     (.add starts (Long/valueOf (.size out)))
     (let [eof (lx/tok :Eof (aget pos 0) (aget pos 0) nil nil nil 0 nil)
           _ (.add out eof)

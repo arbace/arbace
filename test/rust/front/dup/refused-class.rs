@@ -240,3 +240,4 @@ mod e0308_after { fn f(c: bool) -> i32 { while { if c { return 3; } true } {} } 
 mod e0308_stmt { macro_rules! st { ($($s:stmt;)*) => { $($s;)* }; } fn f(x: i32) -> i32 { st! { x + 1; } 1 } pub fn main_() -> i32 { { f(1) } } } //~ E0308
 mod e0277_never { fn f() -> i32 { let a = 1 + return 2; } pub fn main_() -> i32 { { f() } } } //~ E0277
 mod e0277_add { use core::ops::Add; fn f(a: u32, b: u16) -> u32 { a.add(b) } pub fn main_() -> i32 { { f(1, 2) as i32 } } } //~ E0277
+mod e0308_stmts { macro_rules! two { ($a:stmt, $b:stmt) => { $a $b } } fn f() -> i32 { two!(1 + 1, let b = 2); b } pub fn main_() -> i32 { { f() } } } //~ E0308

@@ -4943,7 +4943,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   compared with a `*const` of a number whose type is told later; a needless drop
   of a std type whose private field's type the interface lacks (`Split<'_, F>`, hash_map's `Entry`); a lint's scope; the texts `kore::` of a renamed crate and
   `<&A as PartialEq<&A>>`.
-  The judge: accepted-class.rs's accepted-takes, refused-class.rs, probes b150 and b151.
+  The judge: accepted-class.rs's accepted-takes, refused-class.rs, probes b150 and b151; dup-check's control of a format macro's argument where no
+  virtual file has a place for it (by its place, by its form, each left out).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

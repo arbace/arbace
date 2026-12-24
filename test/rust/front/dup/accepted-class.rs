@@ -91,3 +91,13 @@ fn c7(c: bool) -> i32 { if c && { return 1; true } { return 2; } let x = 'a: { i
 fn c8(o: Option<i32>) -> i32 { let Some(x) = o else { return 2 }; let Some(y) = o else { if x > 1 { return 1; } else { panic!() } }; let Some(w) = o else { { return 1; 2 }; }; x }
 use std::ops::{Add, AddAssign, Deref, Index, Neg}; fn d1(a: u32, b: u32) -> u32 { a.add(b) + [1u32].iter().copied().fold(0, |a: u32, b: u32| a.add(b)) }
 fn d2(mut a: i32) -> i32 { a.add_assign(1); a.neg() + Add::add(1, 2) + (&a).add(&2) + [1, 2].into_iter().fold(0, Add::add) } fn d3(a: Vec<i32>) -> i32 { *a.index(0) + a.deref().len() as i32 }
+macro_rules! stm_sa { ($s:stmt) => { $s } } macro_rules! stm_sb { ($($s:stmt);*) => { $($s);* } } macro_rules! stm_sc { ($a:stmt, $b:stmt) => { $a; $b } }
+macro_rules! stm_sd { ($a:stmt, $b:stmt) => { $a $b } } macro_rules! stm_se { ($($s:stmt),*) => { { $($s)* } } } macro_rules! stm_sf { ($a:stmt) => { { $a; 7 } } }
+macro_rules! stm_ia { ($s:stmt) => { $s; } } macro_rules! stm_ib { ($a:stmt, $b:stmt) => { $a; $b; } } macro_rules! stm_oa { ($s:stmt) => { stm_ia!($s); } }
+macro_rules! stm_ob { ($a:stmt, $b:stmt) => { stm_ib!($a, $b); } } macro_rules! stm_oc { ($s:stmt) => { stm_ia!{$s} } } macro_rules! stm_od { ($a:stmt, $b:stmt) => { stm_ib![$a, $b]; } }
+fn se1() -> i32 { let x = 5; stm_sa!(let x = x + 1); x } fn se2() -> i32 { stm_sb!(let a = 1; let b = a + 1); b }
+fn se3() -> i32 { stm_sc!(let a = 1, let b = a + 1); stm_sc!(println!("k"), println!("l")); b } fn se4() -> i32 { stm_sd!(let a = 1, let b = a + 1); stm_sd!(println!("m"), println!("n")); b }
+fn se5() -> i32 { stm_se!(let a = 1, println!("{a}"), fn g() -> i32 { 4 }, g()) } fn se6() -> usize { stm_sa!(println!("p")); let v = [1, 2, 3]; let mut x = 1; stm_sa!(x += 1); stm_sa!(fn h() -> usize { 2 }); v.len() + x + h() }
+fn se7() -> i32 { stm_sf!(let a = 1) + stm_sf!(println!("o")) } fn sf1() -> i32 { stm_oa!(let x = 4); x }
+fn sf2() -> i32 { stm_ob!(let x = 4, println!("{}", x)); x } fn sf3() -> i32 { stm_oc!(let x = 5); stm_oc!(println!("q")); x }
+fn sf4() -> i32 { stm_od!(let mut x = 5, x += 1); x }
