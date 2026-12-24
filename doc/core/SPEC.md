@@ -1231,7 +1231,8 @@ program without the mark has its text, its keys and its speed as before. With it
 - ci and the evaluator take crt's `XAdd` and its kin (`go/arbace/crt/fpflags.ae`) for `fbin`, `fcmp`, `ftest`, `r32`, `r16`, `i2f` and
   `f2i`, and `XSqrt` for `sqrt`: the plain operation's value, and x86-64's SSE's flags to nearest, tininess detected after
   rounding. An operation is inexact when its residual is not 0 (a sum's by Fast2Sum, a product's, a quotient's and a root's by one
-  fused multiply-add). In flat.ae a body says both readings, `(flagged PLAIN ASKED)`: the evaluator's table asks the unit
+  fused multiply-add). A `long double`'s conversion to an integer raises FE_INEXACT too (`X87FixFlags`), and to an unsigned 64-bit
+  one the flag of gcc's subtraction of 2^63. In flat.ae a body says both readings, `(flagged PLAIN ASKED)`: the evaluator's table asks the unit
   (`$flags`), the passes and `flatc` bind the unit's (`*fp-flags*`), the native templates keep the plain one, for the processor raises.
 - the passes fold no such operation and drop none: each carries `:fenv`.
 - an image's code is entered through a stub that clears MXCSR or FPSR, calls it and leaves the word in the context before Go runs
@@ -1241,10 +1242,12 @@ program without the mark has its text, its keys and its speed as before. With it
   `printf("%.1f", 0.25)` leave gcc's flags.
 
 `bin/core-kernel fp-flags` judges it: every operation, conversion and comparison over an edge list's pairs and random operands
-(`test/core/fpflags/ops.c`, 76 digests) and 52 lines of musl's functions (`lib.c`), gcc 15.2's answers at -O0 -frounding-math, the same
+(`test/core/fpflags/ops.c`, 92 digests) and 52 lines of musl's functions (`lib.c`), gcc 15.2's answers at -O0 -frounding-math, the same
 at -O2 -frounding-math -ftrapping-math. Named limits: the flags are one word for all of a program's threads; arm64's processor detects
 tininess before rounding, so an image there may raise FE_UNDERFLOW for a result that rounds up to the least normal number; an
-image's copy of a `float` that is a signaling NaN raises FE_INVALID, as an executable's. The printed Go and Rust (cgo, c2r), cf2g's
+image's copy of a `float` that is a signaling NaN raises FE_INVALID, as an executable's; a `float` of 2^87 or more converted to an
+unsigned 64-bit integer (undefined in C) raises FE_INVALID as gcc's, without the FE_INEXACT of the float subtraction gcc's code makes;
+a signaling NaN of `long double` tested for truth raises nothing, where x87's `fucomip` raises FE_INVALID. The printed Go and Rust (cgo, c2r), cf2g's
 and `flatc`'s with a prebuilt library, and LLVM's direct road do not read the mark yet: FE_INVALID alone, as before.
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
