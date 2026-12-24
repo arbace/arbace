@@ -1,0 +1,316 @@
+;; The native emitter's arm64 forms at their edges (arm64-encode-1224): every instruction form arbace.kernel.native.arm64 and
+;; exe_arm64 write (the census of their images and the forms they build), each at its fields' least and greatest value, one past
+;; each, negative and unaligned, its registers 0, 30 and 31 as SP and as XZR, its shifts at width-1, the bitfields to lsb+width =
+;; 64, every logical immediate (5,334 of 64 bits, 1,302 of 32) and a sample of values that are none, every FP immediate (256) and
+;; some that are none, the branches and ADR at their range's ends. Each encoded as the emitter encodes (arbace.repr.asm.arm64.enc,
+;; native.ae's encode-word), and held to what the architecture gives (the Arm ARM's field widths; `:either` where LLVM takes an
+;; alias, a negative add as a sub, an unscaled offset as LDUR): a word, or a refusal by name.
+;;
+;; Usage: encode-edges-arm64.ae OUT   writes OUT/table.tsv (FAMILY, EXPECTED, OURS, TEXT, FORM; OURS the word or `refused: ...`),
+;;        OUT/words.tsv (0, the word and the form of each encoded row: a64i's words-check), OUT/pack/FAMILY.s (each row's text,
+;;        `// VERDICT ours: [BYTES]` or `ours: refused`, for llvm-mc: test/asm/encode-edges-arm64/) and prints the counts; exit 1
+;;        when a row the architecture refuses is encoded, or one it gives is refused, or when the control is not caught: the
+;;        radix rows (an FP immediate's spelling) read again under gnu/*fp-radix-mutant*, each must give another word or none.
+(require '[arbace.repr.asm :as asm] '[arbace.repr.asm.arm64.enc :as enc] '[arbace.repr.asm.arm64.lenc :as lenc] '[arbace.repr.asm.arm64.gnu :as gnu]
+         '[arbace.string :as str])
+
+(defn r [s] (list 'reg (symbol s)))
+(defn X [n] (r (case n 31 "xzr" (str "x" n))))
+(defn W [n] (r (case n 31 "wzr" (str "w" n))))
+(def SP (r "sp")) (def WSP (r "wsp"))
+(defn D [n] (r (str "d" n))) (defn S [n] (r (str "s" n)))
+(defn imm [n] (list 'imm n))
+(defn mem [& xs] (apply list 'mem xs))
+(defn sh [k n] (list 'shift (symbol k) (imm n)))
+(defn fimm "A float immediate as repr/asm reads `#1.5` and `#-31.0`." [^double v]
+  (let [a (list 'float (str (Math/abs v)))] (imm (if (or (neg? v) (= (Double/doubleToRawLongBits v) Long/MIN_VALUE)) (list '- a) a))))
+
+(def rows (atom []))
+(defn row!
+  "A row: its family, the architecture's verdict, the form, a note, its encoder (nil enc, :lenc), a form whose word it must give
+  (`as`) and the text it was read from (`src`, read again under the control)."
+  [fam expect form & [note by as src]] (swap! rows conj [fam expect form note by as src]))
+(def gnu-d {:arch :arm64 :syntax :gnu})
+(defn read1 [^String t] (first (asm/read-text (str t "\n") gnu-d)))
+(defn txt! "A row read from its text; `as`, a text too." [fam expect t & [note by as]] (row! fam expect (read1 t) note by (some-> as read1) t))
+(defn word-of "The form's word by enc (the emitter's) or, :lenc, by lenc (beyond Go's table: FP16, SVE)." [by form]
+  (long (:word (if (= by :lenc) (lenc/encode form) (enc/encode form)))))
+
+;; the architecture's sets, from its definitions (not from the encoder)
+(defn ones ^long [^long k] (if (= k 64) -1 (unchecked-dec (bit-shift-left 1 k))))
+(defn ror ^long [^long v ^long r ^long e] (let [m (ones e) v (bit-and v m)] (if (zero? r) v (bit-and m (bit-or (unsigned-bit-shift-right v r) (bit-shift-left v (- e r)))))))
+(defn repl ^long [^long v ^long e ^long size] (reduce (fn [^long a ^long i] (bit-or a (bit-shift-left v (* i e)))) 0 (range (quot size e))))
+(defn bitmasks
+  "DecodeBitMasks's every value of SIZE bits (64 or 32): an element of e bits (2 to SIZE) holding s+1 ones rotated by r."
+  [size]
+  (into (sorted-set) (for [e [2 4 8 16 32 64] :when (<= e size), s (range 1 e), rr (range e)] (repl (ror (ones s) rr e) e size))))
+(defn fp-imms "VFPExpandImm's 256 values: ±(16+m)/16 × 2^x, m 0..15, x -3..4." []
+  (for [sg [1.0 -1.0], x (range -3 5), m (range 16)] (* sg (/ (+ 16.0 m) 16.0) (Math/pow 2.0 x))))
+
+;; ---- the families -------------------------------------------------------------------------------------------------------------
+(let [f "addsub-imm"]
+  (doseq [op ['add 'sub 'adds 'subs], [R w] [[X 64] [W 32]]]
+    (doseq [[v e] [[0 :ok] [1 :ok] [4095 :ok] [4096 :either] [4097 :refuse] [-1 :either] [-4095 :either] [-4096 :either]
+                   [(* 4095 4096) :either] [(* 4096 4096) :refuse] [0x1001 :refuse]]]
+      (row! f e (list op (R 0) (R 1) (imm v))))
+    (doseq [[v k e] [[0 12 :ok] [4095 12 :ok] [4096 12 :refuse] [1 0 :ok] [1 24 :refuse] [1 6 :refuse]]]
+      (row! f e (list op (R 0) (R 1) (imm v) (sh "lsl" k))))
+    ;; 31: SP for add and sub's Rd and Rn; adds' and subs' Rd is XZR
+    (row! f :ok (list op (R 30) (R 30) (imm 7)))
+    (row! f (if (#{'add 'sub} op) :ok :refuse) (list op (if (= w 64) SP WSP) (R 1) (imm 16)))
+    (row! f :ok (list op (R 2) (if (= w 64) SP WSP) (imm 16)))
+    (row! f (if (#{'add 'sub} op) :refuse :ok) (list op (R 31) (R 1) (imm 16)))
+    (row! f :refuse (list op (R 2) (R 31) (imm 16))))
+  (doseq [op ['cmp 'cmn], [R w] [[X 64] [W 32]]]
+    (doseq [[v e] [[0 :ok] [4095 :ok] [4096 :either] [4097 :refuse] [-1 :either] [-4096 :either]]] (row! f e (list op (R 1) (imm v))))
+    (row! f :ok (list op (if (= w 64) SP WSP) (imm 1)))
+    (row! f :refuse (list op (R 31) (imm 1))))
+  (row! f :ok (list 'mov SP (X 0))) (row! f :ok (list 'mov (X 0) SP)) (row! f :ok (list 'mov WSP (W 0)))
+  (row! f :ok (list 'add (X 1) SP (imm 0)) "exe_arm64's argv"))
+
+(let [f "addsub-reg"]
+  (doseq [op ['add 'sub 'adds 'subs 'and 'orr 'eor 'ands 'bic 'orn 'eon 'bics], [R w] [[X 64] [W 32]]]
+    (row! f :ok (list op (R 0) (R 1) (R 2)))
+    (row! f :ok (list op (R 30) (R 30) (R 30)))
+    (row! f :ok (list op (R 31) (R 31) (R 31)) "31: XZR in a shifted register's every field")
+    (doseq [k ["lsl" "lsr" "asr"]]
+      (row! f :ok (list op (R 0) (R 1) (R 2) (sh k 0)))
+      (row! f :ok (list op (R 0) (R 1) (R 2) (sh k (dec w))))
+      (row! f :refuse (list op (R 0) (R 1) (R 2) (sh k w)))
+      (row! f :refuse (list op (R 0) (R 1) (R 2) (sh k -1))))
+    (row! f (if (#{'add 'sub 'adds 'subs} op) :refuse :ok) (list op (R 0) (R 1) (R 2) (sh "ror" 1)))
+    ;; SP: an add's, sub's, adds' or subs' Rn by the extended register (LLVM: uxtx), add's or sub's Rd too; no logical's
+    (row! f (if (#{'add 'sub 'adds 'subs} op) :either :refuse) (list op (R 0) (if (= w 64) SP WSP) (R 2)))
+    (row! f (if (#{'add 'sub} op) :either :refuse) (list op (if (= w 64) SP WSP) (R 1) (R 2))))
+  (doseq [op ['cmp 'cmn 'tst], [R w] [[X 64] [W 32]]]
+    (row! f :ok (list op (R 1) (R 2))) (row! f :ok (list op (R 31) (R 30)))
+    (row! f :ok (list op (R 1) (R 2) (sh "lsl" (dec w)))) (row! f :refuse (list op (R 1) (R 2) (sh "lsl" w))))
+  (doseq [op ['neg 'negs 'mvn], [R w] [[X 64] [W 32]]]
+    (row! f :ok (list op (R 0) (R 1))) (row! f :ok (list op (R 30) (R 31)))
+    (row! f :ok (list op (R 0) (R 1) (sh "lsl" (dec w)))) (row! f :refuse (list op (R 0) (R 1) (sh "lsl" w))))
+  (doseq [[R w] [[X 64] [W 32]]]
+    (row! f :ok (list 'mov (R 0) (R 1))) (row! f :ok (list 'mov (R 30) (R 31))) (row! f :ok (list 'mov (R 31) (R 30))))
+  (row! f :refuse (list 'add (X 0) (X 1) (W 2)) "a W register where an X is wanted, no extension")
+  (row! f :ok (list 'add (X 0) (X 1) (X 2) (sh "lsl" 3)) "the emitter's scaled index"))
+
+(let [f "logical-imm" m64 (bitmasks 64) m32 (bitmasks 32)]
+  (println "logical immediates by the Arm ARM's DecodeBitMasks:" (count m64) "of 64 bits," (count m32) "of 32")
+  (doseq [v m64] (row! f :ok (list 'and (X 0) (X 1) (imm v))))
+  (doseq [v m32] (row! f :ok (list 'and (W 0) (W 1) (imm v))))
+  ;; none: 0, all ones, and a fixed sample (an LCG from 1224) of 64- and 32-bit values that DecodeBitMasks never gives
+  (let [lcg (iterate (fn [^long x] (unchecked-add (unchecked-multiply x 6364136223846793005) 1442695040888963407)) 1224)
+        no64 (take 300 (remove m64 (rest lcg)))
+        no32 (take 200 (remove m32 (map (fn [^long x] (bit-and (unsigned-bit-shift-right x 17) 0xffffffff)) (rest lcg))))]
+    (doseq [v (concat [0 -1 0x5555555555555554 0x0000000100000002] no64)] (row! f :refuse (list 'and (X 0) (X 1) (imm v))))
+    (doseq [v (concat [0 0xffffffff 0x100000000 0x100000001 0x1000000ff 0x7fffffff00000001] no32)] (row! f :refuse (list 'and (W 0) (W 1) (imm v)))))
+  ;; the same values as the emitter writes them: a negative long for a 64-bit one with its top bit set; 32 bits from a negative
+  (doseq [v [-2 -2147483648 -4294967296 Long/MIN_VALUE 2147483647]] (row! f :ok (list 'and (X 0) (X 1) (imm v))))
+  ;; of 32 bits: the bits above all zeros or all ones, the low 32 the value (LLVM's AArch64Operand::isLogicalImm, a bitwise NOT's)
+  (doseq [[v e] [[-2 :either] [-2147483648 :either] [-2147483649 :either] [-1 :refuse]]] (row! f e (list 'and (W 0) (W 1) (imm v))))
+  (doseq [op ['orr 'eor 'ands], [R w] [[X 64] [W 32]]]
+    (row! f :ok (list op (R 0) (R 1) (imm 1))) (row! f :ok (list op (R 30) (R 30) (imm (if (= w 64) Long/MIN_VALUE 0x80000000))))
+    (row! f :refuse (list op (R 0) (R 1) (imm 0))))
+  ;; 31: SP for and, orr and eor's Rd (not ands'), XZR for every Rn
+  (doseq [op ['and 'orr 'eor]] (row! f :ok (list op SP (X 1) (imm 0xff))) (row! f :refuse (list op (X 31) (X 1) (imm 0xff))))
+  (row! f :refuse (list 'ands SP (X 1) (imm 0xff))) (row! f :ok (list 'ands (X 31) (X 1) (imm 0xff)))
+  (row! f :ok (list 'orr (X 0) (X 31) (imm 0xff))) (row! f :refuse (list 'orr (X 0) SP (imm 0xff)))
+  (doseq [[R w] [[X 64] [W 32]]] (row! f :ok (list 'tst (R 1) (imm 1))) (row! f :refuse (list 'tst (R 1) (imm 0))))
+  (row! f :ok (list 'tst (X 1) (imm 64)) "the emitter's") (row! f :ok (list 'mov (X 0) (imm 0x5555555555555555)) "mov's bitmask alias"))
+
+(let [f "move-wide"]
+  (doseq [op ['movz 'movn 'movk]]
+    (doseq [[v e] [[0 :ok] [1 :ok] [65535 :ok] [65536 :refuse] [-1 :refuse]]]
+      (row! f e (list op (X 0) (imm v))) (row! f e (list op (W 0) (imm v))))
+    (doseq [[k e] [[0 :ok] [16 :ok] [32 :ok] [48 :ok] [64 :refuse] [8 :refuse] [-16 :refuse]]] (row! f e (list op (X 0) (imm 65535) (sh "lsl" k))))
+    (doseq [[k e] [[16 :ok] [32 :refuse]]] (row! f e (list op (W 0) (imm 65535) (sh "lsl" k))))
+    (row! f :ok (list op (X 30) (imm 7))) (row! f :ok (list op (X 31) (imm 7))) (row! f :refuse (list op SP (imm 7)))))
+
+(let [f "shift-imm"]
+  (doseq [op ['lsl 'lsr 'asr 'ror], [R w] [[X 64] [W 32]]]
+    (doseq [[v e] [[0 :ok] [1 :ok] [(dec w) :ok] [w :refuse] [-1 :refuse]]] (row! f e (list op (R 0) (R 1) (imm v))))
+    (row! f :ok (list op (R 30) (R 31) (imm 1))))
+  (doseq [op ['lsl 'lsr 'asr 'ror], [R w] [[X 64] [W 32]]] (row! f :ok (list op (R 0) (R 1) (R 2))) (row! f :ok (list op (R 31) (R 30) (R 31)))))
+
+(let [f "bitfield"]
+  (doseq [op ['ubfx 'sbfx 'bfi 'bfxil 'ubfiz 'sbfiz], [R w] [[X 64] [W 32]]]
+    (doseq [[lsb wd e] [[0 1 :ok] [0 w :ok] [(dec w) 1 :ok] [1 (dec w) :ok] [(quot w 2) (quot w 2) :ok] [(- w 12) 12 :ok]
+                        [0 0 :refuse] [(dec w) 2 :refuse] [w 1 :refuse] [1 w :refuse] [-1 2 :refuse]]]
+      (row! f e (list op (R 0) (R 1) (imm lsb) (imm wd))))
+    (row! f :ok (list op (R 30) (R 31) (imm 3) (imm 5))))
+  (doseq [[op e] [['sxtw :ok] ['sxtb :ok] ['sxth :ok]]] (row! f e (list op (X 0) (W 1)))
+    (row! f :either (list op (X 0) (X 1)) "LLVM takes an X source; refused by name here"))
+  (doseq [op ['sxtb 'sxth 'uxtb 'uxth]] (row! f :ok (list op (W 0) (W 1))) (row! f :ok (list op (W 30) (W 31))))
+  (doseq [op ['uxtb 'uxth]] (row! f :either (list op (X 0) (W 1)) "LLVM's alias of a 64-bit UXTB/H (ubfx)")))
+
+(let [f "ldst-imm"]
+  (doseq [[op R sc] [['ldr X 8] ['str X 8] ['ldr W 4] ['str W 4] ['ldrh W 2] ['strh W 2] ['ldrb W 1] ['strb W 1]
+                     ['ldr D 8] ['str D 8] ['ldr S 4] ['str S 4] ['ldrsw X 4] ['ldrsb X 1] ['ldrsh X 2]]]
+    (doseq [[v e] [[0 :ok] [sc :ok] [(* 4095 sc) :ok] [(* 4096 sc) :refuse] [(if (> sc 1) (dec sc) 4096) (if (> sc 1) :either :refuse)]
+                   [-1 :either] [-256 :either] [-257 :refuse] [255 :either] [(+ (* 4095 sc) 1) :refuse]]]
+      (row! f e (list op (R 0) (mem (X 1) (imm v)))))
+    (row! f :ok (list op (R 30) (mem SP (imm sc))))
+    (row! f :refuse (list op (R 0) (mem (X 31) (imm 0))) "XZR is no base")
+    (when (= R X) (row! f :ok (list op (X 31) (mem (X 1) (imm 0))) "XZR as the data register")))
+  (doseq [op ['ldur 'stur]] (doseq [[v e] [[-256 :ok] [255 :ok] [256 :refuse] [-257 :refuse] [0 :ok]]] (row! f e (list op (X 0) (mem (X 1) (imm v))))))
+  ;; the pre- and post-indexed (exe_arm64's copy loops): simm9
+  (doseq [op ['ldr 'str], [R] [[X] [W]]]
+    (doseq [[v e] [[-256 :ok] [255 :ok] [256 :refuse] [-257 :refuse] [-8 :ok]]]
+      (row! f e (list op (R 28) (list 'wb (mem (X 17) (imm v)))))
+      (row! f e (list op (R 28) (mem (X 17)) (imm v))))
+    (row! f :ok (list op (R 0) (list 'wb (mem SP (imm -16)))))))
+
+(let [f "ldst-pair"]
+  (doseq [op ['ldp 'stp], [R sc] [[X 8] [W 4] [D 8]]]
+    (doseq [[v e] [[0 :ok] [sc :ok] [(* 63 sc) :ok] [(* 64 sc) :refuse] [(* -64 sc) :ok] [(* -65 sc) :refuse] [(quot sc 2) :refuse]]]
+      (row! f e (list op (R 0) (R 1) (mem (X 2) (imm v)))))
+    (row! f :ok (list op (R 29) (R 30) (list 'wb (mem SP (imm (* -2 sc))))))
+    (row! f :ok (list op (R 29) (R 30) (mem SP) (imm (* 2 sc)))))
+  (row! f :ok (list 'stp (X 31) (X 31) (mem (X 2) (imm 0))))
+  (row! f :either (list 'ldp (X 0) (X 0) (mem (X 2) (imm 0))) "UNPREDICTABLE (Rt = Rt2): LLVM warns or refuses"))
+
+(let [f "ldst-reg"]
+  (doseq [[op R sc] [['ldr X 3] ['str X 3] ['ldr W 2] ['str W 2] ['ldrh W 1] ['strh W 1] ['ldrb W 0] ['strb W 0] ['ldr D 3] ['str D 3] ['ldr S 2] ['str S 2]]]
+    (row! f :ok (list op (R 0) (mem (X 1) (X 2))))
+    (row! f :ok (list op (R 30) (mem SP (X 31))) "XZR as the index")
+    (row! f (if (pos? sc) :ok :either) (list op (R 0) (mem (X 1) (X 2) (sh "lsl" sc))))
+    (when (pos? sc) (row! f :either (list op (R 0) (mem (X 1) (X 2) (sh "lsl" 0))) "S=0 spelled: LLVM takes #0"))
+    (when (> sc 1) (row! f :refuse (list op (R 0) (mem (X 1) (X 2) (sh "lsl" (dec sc))))))
+    (row! f :refuse (list op (R 0) (mem (X 1) (X 2) (sh "lsl" (inc sc)))))))
+
+(let [f "exclusive"]
+  (doseq [[op R] [['ldar X] ['ldar W] ['ldarb W] ['ldarh W] ['ldaxr X] ['ldaxr W] ['ldaxrb W] ['ldaxrh W] ['stlr X] ['stlr W] ['stlrb W] ['stlrh W]]]
+    (row! f :ok (list op (R 0) (mem (X 1)))) (row! f :ok (list op (R 30) (mem SP)))
+    (row! f :refuse (list op (R 0) (mem (X 31)))) (row! f (if (= R X) :ok :ok) (list op (R 31) (mem (X 1))))
+    (row! f :either (list op (R 0) (mem (X 1) (imm 0))) "the offset #0 LLVM's syntax allows"))
+  (doseq [[op R] [['stlxr X] ['stlxr W] ['stlxrb W] ['stlxrh W]]]
+    (row! f :ok (list op (W 2) (R 0) (mem (X 1)))) (row! f :ok (list op (W 30) (R 29) (mem SP)))
+    (row! f :refuse (list op (X 2) (R 0) (mem (X 1))) "the status is a W register")
+    (row! f :either (list op (W 0) (R 0) (mem (X 1))) "UNPREDICTABLE (Ws = Rt)")
+    (row! f :either (list op (W 1) (R 0) (mem (X 1))) "UNPREDICTABLE (Ws = Rn)"))
+  (doseq [o ['ish 'ishld 'sy 'ld 'st]] (row! f :ok (list 'dmb o))))
+
+(let [f "branch"]
+  (doseq [op ['b 'bl]]
+    (doseq [[v e] [[0 :ok] [4 :ok] [-4 :ok] [134217724 :ok] [-134217728 :ok] [134217728 :refuse] [-134217732 :refuse] [2 :refuse] [-2 :refuse]]]
+      (row! f e (list op (imm v)))))
+  (doseq [c ["eq" "ne" "hs" "lo" "mi" "pl" "vs" "vc" "hi" "ls" "ge" "lt" "gt" "le" "al" "nv" "cs" "cc"]]
+    (row! f :ok (list (symbol (str "b." c)) (imm 8))))
+  (doseq [[v e] [[1048572 :ok] [-1048576 :ok] [1048576 :refuse] [-1048580 :refuse] [6 :refuse]]]
+    (row! f e (list 'b.ne (imm v)))
+    (doseq [op ['cbz 'cbnz]] (row! f e (list op (X 0) (imm v))) (row! f e (list op (W 30) (imm v)))))
+  (doseq [op ['cbz 'cbnz]] (row! f :ok (list op (X 31) (imm 8))) (row! f :refuse (list op SP (imm 8))))
+  (doseq [op ['tbz 'tbnz]]
+    (doseq [[R b e] [[X 0 :ok] [X 31 :ok] [X 32 :ok] [X 63 :ok] [X 64 :refuse] [X -1 :refuse] [W 31 :ok] [W 32 :refuse]]]
+      (row! f e (list op (R 1) (imm b) (imm 8))))
+    (doseq [[v e] [[32764 :ok] [-32768 :ok] [32768 :refuse] [-32772 :refuse] [2 :refuse]]] (row! f e (list op (X 1) (imm 63) (imm v))))
+    (row! f :ok (list op (X 31) (imm 5) (imm 8))))
+  (doseq [[v e] [[0 :ok] [1 :ok] [-1 :ok] [1048575 :ok] [-1048576 :ok] [1048576 :refuse] [-1048577 :refuse]]] (row! f e (list 'adr (X 0) (imm v))))
+  (row! f :ok (list 'adr (X 30) (imm 4))) (row! f :ok (list 'adr (X 31) (imm 4))) (row! f :refuse (list 'adr SP (imm 4)))
+  (doseq [[v e] [[0 :ok] [4096 :ok] [-4096 :ok] [4294963200 :ok] [-4294967296 :ok] [4294967296 :refuse] [100 :refuse]]] (row! f e (list 'adrp (X 0) (imm v))))
+  (row! f :ok (list 'br (X 16))) (row! f :ok (list 'br (X 30))) (row! f :refuse (list 'br SP))
+  (row! f :ok (list 'blr (X 16))) (row! f :ok '(ret)) (row! f :ok (list 'ret (X 1))))
+
+(let [f "condsel"]
+  (doseq [c ['eq 'ne 'hs 'lo 'mi 'pl 'vs 'vc 'hi 'ls 'ge 'lt 'gt 'le 'al 'nv], [R] [[X] [W]]]
+    (row! f :ok (list 'csel (R 0) (R 1) (R 2) c))
+    (row! f :ok (list 'csinc (R 0) (R 31) (R 30) c))
+    (row! f (if (#{'al 'nv} c) :refuse :ok) (list 'cset (R 0) c))
+    (row! f (if (#{'al 'nv} c) :refuse :ok) (list 'cneg (R 0) (R 1) c))
+    (row! f (if (#{'al 'nv} c) :refuse :ok) (list 'csetm (R 30) c)))
+  (row! f :refuse (list 'csel (X 0) SP (X 2) 'eq)))
+
+(let [f "dataproc"]
+  (doseq [op ['mul 'udiv 'sdiv 'lsl 'lsr 'asr 'adc 'adcs 'sbc 'sbcs 'umulh 'smulh], [R w] [[X 64] [W 32]]
+          :when (or (= w 64) (not (#{'umulh 'smulh} op)))]
+    (row! f :ok (list op (R 0) (R 1) (R 2))) (row! f :ok (list op (R 30) (R 31) (R 30))) (row! f :refuse (list op (R 0) (if (= w 64) SP WSP) (R 2))))
+  (doseq [op ['umulh 'smulh]] (row! f :refuse (list op (W 0) (W 1) (W 2))))
+  (doseq [op ['madd 'msub], [R] [[X] [W]]] (row! f :ok (list op (R 0) (R 1) (R 2) (R 3))) (row! f :ok (list op (R 31) (R 30) (R 31) (R 30))))
+  (doseq [op ['ngc 'ngcs 'clz 'cls 'rbit 'rev], [R] [[X] [W]]] (row! f :ok (list op (R 0) (R 1))) (row! f :ok (list op (R 30) (R 31))))
+  (row! f :ok (list 'rev16 (X 0) (X 1))) (row! f :ok (list 'rev32 (X 0) (X 1))) (row! f :refuse (list 'rev32 (W 0) (W 1))))
+
+(let [f "fp"]
+  (doseq [op ['fadd 'fsub 'fmul 'fdiv 'fmax 'fmin 'fnmul], [R] [[D] [S]]] (row! f :ok (list op (R 0) (R 1) (R 2))) (row! f :ok (list op (R 31) (R 30) (R 31))))
+  (doseq [op ['fneg 'fabs 'fsqrt 'fmov 'frintz 'frintm 'frintp 'frintn 'frinta 'frintx], [R] [[D] [S]]] (row! f :ok (list op (R 0) (R 31))))
+  (doseq [[R] [[D] [S]]]
+    (row! f :ok (list 'fcmp (R 0) (R 31))) (row! f :ok (list 'fcmpe (R 0) (R 1)))
+    (row! f :either (list 'fcmp (R 0) (imm 0)) "the emitter's zero: LLVM wants #0.0 (too few operands for instruction), GNU as takes #0")
+    (row! f :ok (list 'fcmp (R 0) (fimm 0.0)))
+    (row! f :refuse (list 'fcmp (R 0) (fimm 1.0))) (row! f :refuse (list 'fcmp (R 0) (imm 1))))
+  (row! f :ok (list 'fcvt (S 0) (D 31))) (row! f :ok (list 'fcvt (D 31) (S 0))) (row! f :refuse (list 'fcvt (D 0) (D 1)))
+  (doseq [op ['fcvtzs 'fcvtzu 'fcvtms 'fcvtps 'fcvtns 'fcvtas]]
+    (row! f :ok (list op (X 0) (D 31))) (row! f :ok (list op (W 30) (S 0))) (row! f :ok (list op (X 31) (S 1))) (row! f :ok (list op (W 0) (D 1))))
+  (doseq [op ['scvtf 'ucvtf]]
+    (row! f :ok (list op (D 0) (X 31))) (row! f :ok (list op (S 31) (W 30))) (row! f :ok (list op (D 1) (W 1))) (row! f :ok (list op (S 1) (X 1))))
+  (row! f :ok (list 'fmov (X 0) (D 31))) (row! f :ok (list 'fmov (D 0) (X 31))) (row! f :ok (list 'fmov (S 0) (W 31)))
+  (row! f :ok (list 'fmov (W 30) (S 1))) (row! f :refuse (list 'fmov (W 0) (D 1))) (row! f :refuse (list 'fmov (X 0) (S 1)))
+  (doseq [v (fp-imms)] (row! f :ok (list 'fmov (D 0) (fimm v))) (row! f :ok (list 'fmov (S 31) (fimm v))))
+  (doseq [[v e] [[0.0 :either] [32.0 :refuse] [0.0625 :refuse] [0.1 :refuse] [33.0 :refuse] [-0.0 :refuse] [1.03125 :refuse] [0.12 :refuse] [-32.0 :refuse]]]
+    (row! f e (list 'fmov (D 0) (fimm v)) "none of VFPExpandImm's") (row! f e (list 'fmov (S 0) (fimm v)) "none of VFPExpandImm's"))
+  (row! f :ok (list 'fmov (D 0) (imm 1)) "a decimal integer: its value" nil (list 'fmov (D 0) (fimm 1.0))))
+
+;; an FP immediate's spelling (arm64-encode-1224): LLVM's tryParseFPImm reads `#0x..` as the encoded imm8 (fmov d0, #0x10 is
+;; 4.0), another integer's spelling as a real (#010 is 10.0, #0b11 and #0X10 none) and a decimal as its value (#16 is 16.0); the
+;; reader keeps the spelling (arbace.repr.asm.arm64.gnu's fp-spelling). Each row read from its text, its word its float's; under
+;; gnu/*fp-radix-mutant* (no spelling kept) each of the control's rows gives another word, or one where LLVM has none.
+(let [f "radix"]
+  (doseq [R ["d0" "s31" "v0.2d" "v0.4s" "v0.2s"]]
+    (doseq [[s v] [["1" 1.0] ["16" 16.0] ["31" 31.0] ["-16" -16.0]]] (txt! f :ok (str "fmov " R ", #" s) nil nil (str "fmov " R ", #" v)))
+    (doseq [[s v] [["0x10" 4.0] ["0x70" 1.0] ["0x40" 0.125] ["0x0" 2.0] ["0xff" -1.9375] ["010" 10.0] ["-010" -10.0]]]
+      (txt! f :ok (str "fmov " R ", #" s) "the control's: its spelling's" nil (str "fmov " R ", #" v)))
+    (doseq [s ["-0x10" "0b11" "0X10"]] (txt! f :refuse (str "fmov " R ", #" s) "the control's: LLVM has none"))
+    (doseq [s ["-0x0" "0x100" "64"]] (txt! f :refuse (str "fmov " R ", #" s))))
+  (doseq [[s v] [["0x10" 4.0] ["0x40" 0.125] ["010" 10.0]]] (txt! f :ok (str "fmov h0, #" s) "the control's: its spelling's" :lenc (str "fmov h0, #" v)))
+  (txt! f :ok "fmov h0, #16" nil :lenc "fmov h0, #16.0")
+  (txt! f :refuse "fmov h0, #-0x10" "the control's: LLVM has none" :lenc)
+  (txt! f :either "fmov d0, #0" "LLVM: fmov d0, xzr (#0 for #0.0); enc refuses it")
+  (txt! f :ok "fcmeq v0.4s, v1.4s, #0" "#0 for #0.0" :lenc))
+
+(let [f "system"]
+  (doseq [[v e] [[0 :ok] [1 :ok] [65535 :ok] [65536 :refuse] [-1 :refuse]]] (row! f e (list 'svc (imm v))))
+  (doseq [s ['nzcv 'fpcr 'fpsr 'tpidr_el0]] (row! f :ok (list 'mrs (X 7) s)) (row! f :ok (list 'msr s (X 7))) (row! f :ok (list 'msr s (X 31))))
+  (row! f :refuse (list 'mrs (W 7) 'fpcr)) (row! f :ok '(nop)) (row! f :ok '(isb)) (row! f :ok (list 'brk (imm 65535))))
+
+;; ---- encoded, judged, written ---------------------------------------------------------------------------------------------
+(let [out (first *command-line-args*)
+      enc1 (fn [by form] (try {:word (word-of by form)} (catch Exception x {:refused (str/replace (str (.getMessage x)) #"\s+" " ")})))
+      res (vec (pmap (fn [[fam e form note by as src]]
+                       (let [r (enc1 by form) r (if (and as (:word r)) (assoc r :as-word (:word (enc1 by as)) :as as) r)]
+                         (assoc r :fam fam :e e :form form :note note :by by :src src :text (try (gnu/insn-text form) (catch Exception x (str "?" (pr-str form)))))))
+                     @rows))
+      bad (fn [{:keys [e word refused as as-word]}] (cond (and (= e :refuse) word) "encoded what the architecture refuses"
+                                                         (and as (not= word as-word)) (str "not the word of " (gnu/insn-text as))
+                                               (and (= e :ok) refused) "refused what the architecture gives"))
+      ours (fn [{:keys [word refused]}] (if word (format "%08x" word) (str "refused: " refused)))]
+  (.mkdirs (java.io.File. (str out "/pack")))
+  (spit (str out "/table.tsv")
+        (str "family\texpected\tours\ttext\tform\tnote\n"
+             (str/join (map (fn [x] (str (:fam x) "\t" (name (:e x)) "\t" (ours x) "\t" (str/replace (:text x) "\t" " ") "\t" (pr-str (:form x)) "\t" (or (:note x) "") "\n")) res))))
+  ;; a row with `as` by its float's form (the same word, judged above): a64i's lowering takes a float, not (hex N WIDTH)
+  (spit (str out "/words.tsv") (str/join (map (fn [x] (str "0\t" (format "%08x" (:word x)) "\t" (pr-str (or (:as x) (:form x))) "\n")) (filter :word res))))
+  (doseq [[fam xs] (group-by :fam res)]
+    (spit (str out "/pack/" fam ".s")
+          (str "// " fam ": the native emitter's arm64 forms at their edges (test/asm/encode-edges-arm64.ae); each line's text, the\n"
+               "// architecture's verdict (ok, refuse, either) and Arbace's: its word (little-endian bytes as llvm-mc -show-encoding prints\n"
+               "// them) or its refusal, judged by judge.sh (llvm-mc -triple=aarch64 -mattr=+fullfp16 -show-encoding, a line at a time;\n"
+               "// README.md): the same word, or both refusing; Arbace refusing alone is a refusal by name, never a fault.\n"
+               (str/join (map (fn [x] (str (:text x) "\t// " (name (:e x)) " ours: "
+                                           (if (:word x) (let [w (long (:word x))] (format "[0x%02x,0x%02x,0x%02x,0x%02x]" (bit-and w 0xff) (bit-and (bit-shift-right w 8) 0xff) (bit-and (bit-shift-right w 16) 0xff) (bit-and (bit-shift-right w 24) 0xff)))
+                                               "refused")
+                                           "\n"))
+                              xs)))))
+  (let [bads (keep (fn [x] (when-let [b (bad x)] [b x])) res)]
+    (doseq [[fam xs] (sort-by key (group-by :fam res))]
+      (println (format "%-12s %5d rows: %5d encoded, %5d refused; expected ok %d, refuse %d, either %d" fam (count xs) (count (filter :word xs)) (count (filter :refused xs))
+                       (count (filter #(= :ok (:e %)) xs)) (count (filter #(= :refuse (:e %)) xs)) (count (filter #(= :either (:e %)) xs)))))
+    (doseq [[b x] bads] (println (str "BAD " (:fam x) ": " b ": " (:text x) " -> " (ours x))))
+    (println (str "encode-edges: " (count res) " rows, " (count (filter :word res)) " encoded, " (count bads) " against the architecture"))
+    ;; the control: the control's radix rows read again with no spelling kept (gnu/*fp-radix-mutant*, an integer as the integer),
+    ;; each must give another word than its float's, or one where the architecture refuses, or none where it gives one
+    (let [cs (filter #(some-> ^String (:note %) (.startsWith "the control's")) res)
+          caught (doall (filter (fn [x] (let [m (binding [gnu/*fp-radix-mutant* true] (read1 (:src x))) w (:word (enc1 (:by x) m))]
+                                          (if (= :refuse (:e x)) w (or (nil? w) (not= w (:as-word x))))))
+                                cs))
+          ok? (and (seq cs) (= (count cs) (count caught)))]
+      (println (str (if ok? "   ok   " "   FAIL ") "control fp-radix-mutant: " (count caught) " of " (count cs) " radix rows caught under gnu/*fp-radix-mutant*"))
+      (shutdown-agents)
+      (System/exit (if (or (seq bads) (not ok?)) 1 0)))))

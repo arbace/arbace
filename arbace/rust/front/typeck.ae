@@ -2276,31 +2276,42 @@
 
 (def ^:dynamic *use-lub* false)   ; coercing within CoerceMany's LUB (a later arm to the previous arms' type)
 
+(defn- object-supers
+  "The trait refs a trait object's principal P is elaborated to through the supertraits at their arguments, P itself first"
+  [p]
+  (loop [queue [[(first p) (vec (second p))]] acc []]
+    (if-let [[d args :as r] (first queue)]
+      (if (some #(= r %) acc)
+        (recur (subvec queue 1) acc)
+        (let [sups (try (vec (for [[sd sa] (#'c/supertraits [d (into [[:param 0 "Self"]] args)])] [sd (vec (rest sa))])) (catch Throwable _ []))]
+          (recur (into (subvec queue 1) sups) (conj acc r))))
+      acc)))
+
 (defn- upcast-principal!
   "queue 600 H6: trait upcasting (assemble_candidates_for_unsizing's TraitUpcasting, the builtin upcast's supertrait): the
   target principal PB a supertrait of the source principal PA, elaborated through the supertraits at their arguments
   (`Foo<bool>: Bar<i32> + Bar<bool>`); the first supertrait of PB's trait whose arguments unify with PB's (kept), else false"
   [pa pb]
-  (let [self [:param 0 "Self"]
-        refs (loop [queue [[(first pa) (vec (second pa))]] seen #{} acc []]
-               (if-let [[d args :as r] (first queue)]
-                 (if (contains? seen r)
-                   (recur (subvec queue 1) seen acc)
-                   (let [sups (try (vec (for [[sd sa] (#'c/supertraits [d (into [self] args)])] [sd (vec (rest sa))])) (catch Throwable _ []))]
-                     (recur (into (subvec queue 1) sups) (conj seen r) (if (= r [(first pa) (vec (second pa))]) acc (conj acc r)))))
-                 acc))]
-    (boolean (some (fn [[d args]]
-                     (when (= d (first pb))
-                       (let [sn (snapshot)]
-                         (if (unify-all args (vec (second pb))) true (do (rollback! sn) false)))))
-                   refs))))
+  (boolean (some (fn [[d args]]
+                   (when (= d (first pb))
+                     (let [sn (snapshot)]
+                       (if (unify-all args (vec (second pb))) true (do (rollback! sn) false)))))
+                 (rest (object-supers pa)))))
+
+(defn object-autos
+  "The auto traits a trait object's DATA has, by path: those written, and (rust-silent-4-1224) those its principal's supertraits give
+  (`dyn S` of `trait S: T + Send` is a `dyn T + Send` too), with every other supertrait: no target's auto trait is one of these"
+  [data]
+  (let [path (fn [d] (or (when (number? d) (c/ext-of-local d)) d))]
+    (into (set (map path (:autos data)))
+          (when (and (:principal data) (not= *fault* "rf-super-autos")) (map (comp path first) (rest (object-supers (:principal data))))))))
 
 (defn- dyn-upcast?
   "Unsize between trait objects (the builtin upcast candidate): the same principal (or none in the target), the target's
   auto traits among the source's; queue 600 H6: or the target's principal a supertrait of the source's (trait upcasting)"
   [a b]
   (let [pa (first (:principal (second a))) pb (first (:principal (second b)))]
-    (and (every? (set (:autos (second a))) (:autos (second b)))
+    (and (every? (object-autos (second a)) (object-autos {:autos (:autos (second b))}))
          (or (nil? pb)
              ;; (queue 600l, the host's review batch A5: the same principal's arguments unified, as the upcast relates the two
              ;; principals: a target `dyn Bar<_>` of a `dyn Bar<u32>` is `dyn Bar<u32>`; it was left open, compared by def)
@@ -2395,7 +2406,7 @@
            :adt (if-let [[x y] (tail-types a b)] (and (unsizes? x y) (let [sn (snapshot) ok (same-but-unsized! a b)] (rollback! sn) ok)) false)
            false))))
 
-(defn- struct-tail
+(defn struct-tail
   "T, or the last field's type of the struct T, of the struct that is, and so on (struct_tail)"
   [t]
   (loop [t (shallow t) n 0]
@@ -2562,7 +2573,7 @@
                (not (and (= (first p) (first n)) (= (second p) (second n))
                          (or (= *fault* "rf-one-definition") (let [sn (snapshot)] (or (unify p n) (do (rollback! sn) false)))))))
       (let [a (sig p) b (sig n) sn (snapshot)
-            flags (fn [t] (when (= :fndef (first t)) (select-keys (c/fndef-sig (second t)) [:safety :abi :variadic])))
+            flags (fn [t] (when (= :fndef (first t)) (let [s (c/fndef-sig (second t))] (assoc (select-keys s [:safety :abi]) :c-variadic (:variadic s)))))
             [fp fn'] [(flags p) (flags n)]
             t [:fnptr (merge (into {} (filter val fp)) {:inputs (:inputs a) :output (:output a)}
                              (when (or (= :unsafe (:safety fp)) (= :unsafe (:safety fn'))) {:safety :unsafe}))]]
@@ -3210,7 +3221,11 @@
     ;; (a left operand that is a variable (`|x: _, y: u8| x + y`, `3.14 * r`): the obligation `L: Op<R>` registered, the
     ;; output `<L as Op<R>>::Output` a fresh variable with its projection obligation, as normalizing an unresolved
     ;; projection makes it)
-    (if (and tr (or (has-num-var? lt) (has-num-var? rt) (tvar? (shallow lt))))
+    ;; (rust-silent-4-1224: and a right one that several impls take, `n * s(n - 1)` of a result not known yet: `u32: Mul<?R>` and its
+    ;; output wait, so that the other branch's literal, once it is ?R too, is a u32 before it falls to i32)
+    (if (and tr (or (has-num-var? lt) (has-num-var? rt) (tvar? (shallow lt))
+                    (and (tvar? (shallow rt)) (not= *fault* "rf-operand-open")
+                         (let [sn (snapshot) r (impls-for (shallow lt) tr [rt])] (rollback! sn) (= :ambiguous r)))))
       (do (when *obligations* (swap! *obligations* conj [:trait [tr [lt rt]]]))
           (when cmp?
             (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] false lt]]])
@@ -5073,6 +5088,30 @@
   (cond (string? adt) (or (std-variants adt) [adt])
         (enum? adt) (variants-of adt)
         :else [adt]))
+
+(defn- uninhabited*
+  [t n]
+  (let [none? #(uninhabited* % (inc (long n)))]
+    (case (when (and (vector? t) (< (long n) 8)) (first t))
+      :never true
+      :tuple (boolean (some none? (second t)))
+      :array (let [l (nth t 2) k (if (and (vector? l) (= :cval (first l))) (parse-long (str (second l))) l)] (boolean (and (number? k) (pos? (long k)) (none? (second t)))))
+      :proj (let [r (when *vars* (normalize t))] (and (some? r) (not= r t) (none? r)))
+      :adt (let [adt (second t) args (nth t 2 [])
+                 ;; (a private field that is not seen from here says nothing: NotInModule)
+                 empty-of? (fn [vid own]
+                             (boolean (some (fn [[nm ty]] (and (none? ty) (or (not own) (seen-field? adt nm)))) (variant-fields vid args))))]
+             (cond (= *fault* "rf-uninhabited-shallow") (and (enum? adt) (empty? (variants-any adt)))
+                   (enum? adt) (every? #(empty-of? (if (string? adt) (:path %) (:id %)) false) (if (string? adt) (std-variants adt) (variants-of adt)))
+                   (= "Union" (:kind (if (string? adt) (get (:adts c/*si*) adt) (c/def-of adt)))) false
+                   :else (empty-of? adt true)))
+      false)))
+
+(defn uninhabited?
+  "rust-silent-4-1224: Ty::is_inhabited_from's negation, whether the module of the body being checked sees that the type T has no
+  value: `!`; a tuple, an array of a known length but 0, a struct with a field it sees of one; an enum with none but such variants. One answer
+  for the return edge of a call (LintAndRemoveUninhabited), E0381, E0382 and the patterns' E0004 and E0005; three partial ones before"
+  [t] (uninhabited* t 0))
 
 (defn variant-index [vid]
   (if (string? vid)

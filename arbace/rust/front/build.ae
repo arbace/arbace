@@ -136,7 +136,8 @@
                      (vec (for [a (nth t 2)] (arg-form a))))
           :fndef (list 'fndef (binding [c/*in-value* true] (c/print-def-path (second t) (nth t 2)))
                        (vec (for [a (nth t 2)] (arg-form a))))
-          :fnptr '(fnptr)
+          ;; (rust-silent-4-1224: a C-variadic one with the number of its fixed inputs, which codegen's call type needs)
+          :fnptr (if (:c-variadic (second t)) (list 'fnptr (count (:inputs (second t)))) '(fnptr))
           :param (list 'param (nth t 2))
           ;; queue n-rust-dyn (448-4 (a) 2): a trait object as the helper writes it, `(dyn)` (its principal, projections and
           ;; auto traits in the text alone; the metadata keeps the type)
@@ -1575,17 +1576,25 @@
               :downcast t))
           (if (:upvar p) (:base-ty (first (filter #(= (:upvar p) (:var %)) *captures*))) (local-ty (:local p))) (:proj p)))
 
+(defn- uncaptured?
+  "rust-silent-4-1224 (PlaceBuilder::try_to_place): whether place P is within a variable of the function around that this closure does not
+  capture, as its only patterns bind and read nothing of it (`|| { let _ = z; }`): it is neither mentioned nor read"
+  [p]
+  (and (some? (:upvar (resolve-upvar p))) (not= tc/*fault* "rf-upvar-mentioned")))
+
 (defn- place-form [p]
-  (when (:upvar p) (unsupported "an unresolved upvar place" (:upvar p)))
-  (apply list 'place (:local p)
-         (for [e (:proj p)]
-           (case (first e)
-             :deref '(deref)
-             :field (list 'field (second e) (ty-form (nth e 2)))
-             :index (list 'index (second e))
-             :cindex (list 'cindex (nth e 1) (nth e 2) (nth e 3))
-             :subslice (list 'subslice (nth e 1) (nth e 2) (nth e 3))
-             :downcast (list 'downcast (second e) (nth e 2))))))
+  ;; (a pattern's place within a variable captured in part, `|| { let (_, n) = z; n }`, is resolved here, where all of it is known)
+  (let [p (resolve-upvar p)]
+    (when (:upvar p) (unsupported "an unresolved upvar place" (:upvar p)))
+    (apply list 'place (:local p)
+           (for [e (:proj p)]
+             (case (first e)
+               :deref '(deref)
+               :field (list 'field (second e) (ty-form (nth e 2)))
+               :index (list 'index (second e))
+               :cindex (list 'cindex (nth e 1) (nth e 2) (nth e 3))
+               :subslice (list 'subslice (nth e 1) (nth e 2) (nth e 3))
+               :downcast (list 'downcast (second e) (nth e 2)))))))
 
 (defn- new-local! [ty & {:keys [mut scope user] :or {mut true scope 0}}]
   (let [n (count (:locals (st)))] (upd! update :locals conj (cond-> {:ty ty :mut mut :scope scope} user (assoc :user true))) n))
@@ -2550,7 +2559,7 @@
              [bb (list 'aggregate '(tuple) (mapv op-form os))])
     :closure (let [info (:info x)
                    ;; as_rvalue: the closure's fake reads pushed before its operands are made
-                   bb (reduce (fn [bb [px cause]] (let [[bb p] (as-place bb px)] (push! bb (list 'fake-read cause (place-form p))) bb))
+                   bb (reduce (fn [bb [px cause]] (let [[bb p] (as-place bb px)] (when-not (uncaptured? p) (push! bb (list 'fake-read cause (place-form p)))) bb))
                               bb (:fake-reads x))
                    [bb os] (reduce (fn [[bb os] u]
                                      (cond (= :place (category u)) (let [[bb p] (as-place bb u)] [bb (conj os (consume p))])
@@ -3326,7 +3335,7 @@
                   (swap! l assoc :otherwise no)))))
           (reset! next (:fe-start @l)))))
     (when exhaustive?
-      (push! otherwise (list 'fake-read "ForMatchedPlace(None)" (place-form pb)))
+      (when-not (uncaptured? pb) (push! otherwise (list 'fake-read "ForMatchedPlace(None)" (place-form pb))))
       (terminate! otherwise '(unreachable)))
     {:branches (mapv (fn [c] {:sub-branches (sub-branches c)}) cands) :otherwise otherwise :fake-borrows fbs}))
 
@@ -3389,7 +3398,7 @@
 
 (defn- push-ascription! [bb pb ascription]
   ;; ascribe_types: a let's annotation pushed again, ascribed to the matched place before the bindings
-  (when ascription
+  (when (and ascription (not (uncaptured? pb)))
     (let [i (count (:user-types (st)))]
       (upd! update :user-types conj (nth (:user-types (st)) ascription))
       (push! bb (list 'raw (str "AscribeUserType(" (mir/place (place-form pb)) ", +, UserTypeProjection { base: UserType(" i "), projs: [] })"))))))
@@ -3401,7 +3410,7 @@
 
 (defn- lower-scrutinee [bb x]
   (let [[bb p] (as-place bb x)]
-    (push! bb (list 'place-mention (place-form p)))
+    (when-not (uncaptured? p) (push! bb (list 'place-mention (place-form p))))
     [bb p]))
 
 
@@ -4091,12 +4100,6 @@
                         (let [t (ty-text ty)]
                           (str "user_ty: Canonical { value: Ty(" t "), max_universe: U0, var_kinds: [] }, span: " (span-text span) ", inferred_ty: " t)))))}))
 
-(defn uninhabited-adt?
-  "An ADT with no variant (the crate's enums, std's Infallible), the slice's uninhabited ADTs"
-  [t]
-  (let [d (second t)]
-    (and (tc/enum? d) (if (number? d) (empty? (tc/variants-of d)) (empty? (tc/variants-any d))))))
-
 (defn print-built
   "A built body's text as -Zdump-mir prints it after the header line: the user type annotations, then the body"
   [b]
@@ -4387,7 +4390,7 @@
     (let [at (fn [e] (root-place (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e))))
           es (concat (mutability/check thir params)
                      (mutability/check-init thir {:overflow (boolean (:check-overflow (st)))
-                                                  :uninhabited-adt? uninhabited-adt? :needs-drop? needs-drop?}))
+                                                  :needs-drop? needs-drop?}))
           k (fn [e] (let [sp (at e)]
                       (cond (and (vector? sp) (= 4 (count sp))) (into [0 ""] sp)
                             (and (vector? sp) (= 5 (count sp))) (into [0 (str (first sp))] (subvec sp 1))

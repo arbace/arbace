@@ -3146,9 +3146,8 @@
                                      sret-tmp (when (and (indirect? dl0) (or (= :pair (:kind dl0)) (vec-ty dl0)) (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
                                                 (let [tmp (scratch! (:size dl0) (:align dl0))] {:ptr tmp :align (:align dl0) :ly dl0}))
                                      sret-pl (when (indirect? dl0) (or sret-tmp (place-of! bb dest)))
-                                     argfs (if virt
-                                             (vec (cons ['ptr (:v (:data virt))] (mapcat #(arg-forms bb %) (rest args))))
-                                             (vec (mapcat #(arg-forms bb %) args)))
+                                     argls (mapv #(vec (arg-forms bb %)) (if virt (rest args) args))
+                                     argfs (vec (cond->> (apply concat argls) virt (cons ['ptr (:v (:data virt))])))
                                      argfs (if sret-pl (into [['ptr (list :sret (list 'array (:size dl0) 'i8)) (list :align (:align dl0)) (:ptr sret-pl)]] argfs) argfs)
                                      argfs (if (and (seq? callee-info) (map? (second callee-info)) (:track-caller (second callee-info)))
                                              (conj argfs ['ptr (list :align 8) (caller-location! fn-loc scope)])
@@ -3175,7 +3174,12 @@
                                      ;; an invoke continues in its normal destination: the result is handled there
                                      ;; queue 542 (C6): a C-variadic callee is called at its function type (`i64 (i64, ...)`), its fixed
                                      ;; parameters the first arguments' types
-                                     nfix (when (and (seq? callee-info) (map? (second callee-info))) (:variadic (second callee-info)))
+                                     ;; (rust-silent-4-1224: and one called through a pointer, whose type says it; the hidden pointer of a
+                                     ;; returned struct is one of the fixed)
+                                     nfix (or (when (and (seq? callee-info) (map? (second callee-info))) (:variadic (second callee-info)))
+                                              (let [ft (when-not virt (if (= "const" (name (first f))) (nth f 2 nil) (place-type body (second f))))]
+                                                (when (and (seq? ft) (= "fnptr" (ty-kind ft))) (second (ty-struct ft)))))
+                                     nfix (when nfix (reduce + (if sret-pl 1 0) (map count (take nfix argls))))
                                      cty (if nfix (list 'fn ret (conj (mapv first (take nfix argfs)) '&)) ret)
                                      callf (if unw
                                              (concat (list 'invoke cty callee argfs :to (if target (llbb-wc! b target) (unreachable-block!)) :unwind unw) ret-attrs)

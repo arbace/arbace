@@ -6,7 +6,9 @@
 #   3. Num.java, Lng.java and Lit.java (constants that keep their types), Qual.java and Hide.java (a static after a statement)
 #      and Tr.java there, printed anew and read again, give the same forms; Box.java (operands that are boxes) and Ovl.java
 #      (what chooses an overload) too (java-layout-2-1224; their values: test/j2g/fixtures/java/Fx{BoxedOperands,OverloadChoice}),
-#      and Gen.java (constructors of generic and local classes).
+#      and Gen.java (constructors of generic and local classes); Cast.java and VarArity.java (casts to a supertype), and
+#      test/j2g/fixtures/java/FxFlowScope.java (pattern variables in scope past a loop or in a case's body, whose holders the
+#      printed text must not show) and FxEmptyBody.java (java-refs-1224).
 # Usage: test/repr/java/layout.bash [WORK-DIR] (default .tmp/repr-java-layout); on javac's tool executable (bin/repr-java).
 # Exit status: 0 when all hold.
 set -uo pipefail
@@ -40,7 +42,7 @@ read_forms esc "$work/esc" && read_forms dec "$work/dec" && for f in "" .native;
 if read_forms lay "$root/test/repr/java/layout"; then
   bin/repr-java print --quiet --layout lines "$work/f/lay" "$work/p" > "$work/print.log" 2>&1 ||
     { echo "layout: not printed ($work/print.log)"; status=1; }
-  read_forms again "$work/p" && for f in Box Gen Hide Lit Lng Num Ovl Qual Tr; do same "anew-$f" "$work/f/lay/lay/$f.ae" "$work/f/again/lay/$f.ae"; done
+  read_forms again "$work/p" && for f in Box Cast Gen Hide Lit Lng Num Ovl Qual Tr VarArity; do same "anew-$f" "$work/f/lay/lay/$f.ae" "$work/f/again/lay/$f.ae"; done
   # the forms themselves: m(int, int) and m(long, int), of which the bare (Lit/m 1 1) is the first
   for p in '(^[long int] Lit/m 1 1)' '(^[long int] Lit/m (if a 1 2) 1)'; do
     n=$((n + 1)); grep -qF -- "$p" "$work/f/lay/lay/Lit.ae" && grep -qF -- "$p" "$work/f/lay.native/lay/Lit.ae" ||
@@ -55,11 +57,24 @@ Box|(== (unchecked-float (.longValue L)) f)
 Box|(< f (unchecked-float (.longValue L)))
 Box|(Box/k (int (.byteValue B)))
 Box|(unchecked-int (.longValue w))
+Cast|^CharSequence w "v"
+Cast|l6 ^Collection l
 Gen|^Object v1 "v"
+VarArity|^{:varargs String}
+VarArity|^{:varargs CharSequence} ^{:type-args [CharSequence]} VarArity/arr
 Ovl|^Object a (if y "a" "b")
 Ovl|^Object b (if y (Long/valueOf 1) (Long/valueOf 2))
 EOF
 fi
-[ "$n" = 24 ] || { echo "layout: $n of 24 comparisons made"; status=1; }
+mkdir -p "$work/fx/j2g/fixtures"; cp test/j2g/fixtures/java/Fx{FlowScope,EmptyBody}.java "$work/fx/j2g/fixtures/"
+if read_forms fx "$work/fx"; then
+  bin/repr-java print --quiet --layout lines "$work/f/fx" "$work/fxp" > "$work/fxprint.log" 2>&1 ||
+    { echo "layout: not printed ($work/fxprint.log)"; status=1; }
+  read_forms fxagain "$work/fxp" && for f in FxFlowScope FxEmptyBody; do
+    same "anew-$f" "$work/f/fx/j2g/fixtures/$f.ae" "$work/f/fxagain/j2g/fixtures/$f.ae"; done
+  n=$((n + 1)); grep -q '(set! held-' "$work/f/fx/j2g/fixtures/FxFlowScope.ae" && ! grep -q 'held\|MatchException' "$work/fxp/j2g/fixtures/FxFlowScope.java" ||
+    { echo "layout: FxFlowScope: no holder in the forms, or one in the printed text"; status=1; }
+fi
+[ "$n" = 33 ] || { echo "layout: $n of 33 comparisons made"; status=1; }
 [ $status = 0 ] && echo "layout: $n comparisons, 0 differ"
 exit $status
