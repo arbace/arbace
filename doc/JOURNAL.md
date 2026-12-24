@@ -3659,3 +3659,65 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Now** the hook names its arguments, and only those are cut. arm64 and riscv64 have nothing after the arguments there; their lowering is the same as before (read in the code, not run).
 - **Rows:** mach-amd64-threads-segs asks the kernel for both bases after the clone (7: FS another, 8: GS); the mutant :arity-cuts-all, the cut as it was, ends with 7. asm-flat-amd64 whole: 344 judged, 0 failed. The three spins at the fix equal the processor (7, 42, 200000, status 0) on the evaluator and natively; their native floors (132, 137 and 234 steps) have no amd64 record yet, so mach-real --native still ends with 1 there.
 - Read by another agent, no findings. Built as recommended, not ruled by the user.
+
+## 2026-12-24 09:57 UTC: The random generators: neighbouring seeds apart, unread values shown (gen-seeds-1224)
+
+- Read: every random generator of the checks and its judge, for three things: are the programs of neighbouring seeds independent, what does the judge count as equal, is every drawn value printed.
+- **Seeds:** four generators drew nearly alike for neighbours. llvm-diff multiplied the seed by its generator's own step (264 of int's seeds 1 to 400 shared a run of draws with an earlier seed); bound-diff was a 31-bit linear generator; mlir-diff did not have the family in its seed; passes-shapes took seeds in a line. All draw by `arbace.kernel.draw`'s mixed seed now (splitmix64 over seed and family), passes-shapes by the same mixing in its script.
+- **Unread values:** the C, x87, Java and C++ generators left variables that nothing read (243 of 815 locals in Java's). They go into a sum that the program prints. One more unread local planted in 99 Java programs: 18 ran the line, 0 showed it before, 16 with the sum.
+- **Dropped programs:** a program that the generator's own reference refuses was dropped without a limit; more than one in ten fails c-diff, cpp-diff, java-diff, llvm-diff and rust-diff now. It found that cpp-diff's family inits lost 7 of 20 programs, an aggregate with inherited constructors: cured.
+- Kept programs and records are not made anew: the first drawing stays for them, the second is for every other run (doc/core/SPEC.md §56.1).
+- The new programs found a fault in a judge: passes-diff compared stderr's size on inline-untraced, whose fault lines lose a name by design. And Java's seed 91, a recursion of 500 constructors that the evaluator's stack does not hold: the known class core recursion depth, named (§24.29), not cured.
+- Proof: small runs from new seeds, each beside its reference: llvm-diff 96 of 100 (4 refused by name), c-diff 100, cpp-diff 120, bound-diff 98 programs in 196 runs, mlir-diff's seven families (7 or 15 seeds each), passes-shapes 3 seeds and the kept set, all equal; java-diff 99 of 100 on core (seed 91), its interpreter 87, the others stage 0's known faults. `--controls` of c-diff and cpp-diff, judge-audit 140, the draws' check with the first drawing as its control, the compile check of 4 namespaces.
+- Left: Rust's generator, 24 of 256 names used once; `arbace/repr/llvm/mutate.ae`'s first draws of neighbours nearly alike, its mutants have records.
+- Read by a7ac. Built as recommended, not ruled by the user.
+
+## 2026-12-24 10:02 UTC: A failed step in a function that bash runs without errexit stops its writer (fail-open-3-1224)
+
+- **The fault:** a function (or a subshell) that relies on `set -e` and is called as `f || ...`, `if f` or `x=$(f)` runs with errexit switched off, so a step that failed was passed over and the key, the marker or the record after it was still written. The first of the kind was bin/cppi's runtime build (cpp-inputs-held-1224, not in this branch).
+- **The hunt:** 691 scripts of bin/, bin/lib/ and test/ listed (690 parsed), 3053 calls of a script's own function in such a place, about 230 callees that write; those that write a key, a marker or a record, or publish by a rename, were judged by reading.
+- **The worst, cured:** bin/rsi runtime_ci wrote lowered.key after a failed lowering (it and aot-lib's runtime-ci are processes of their own now); bin/repr-haskell corpus_fetch passed a tarball whose SHA-256 is not the pin's; test/oracle-records/oracle.bash oracle_make moved a pack's pin and said "packed" with no manifest written.
+- **Also cured:** the record writers of repr-ocaml's floors and of hsi's programs and libraries; the markers of libffi's and the target's sources, rv64i-torture's sysroot and packs and ppref's sources; the keys of hsi's, pyi's, wai's, jsi's, the page's, oi's and java-project's builds; the go-tool record trees of rv64i and a64i.
+- **Held by** test/gate/fail-open-errexit-test.bash (light, planted commands, no toolchain): 10 checks, all fail on the tree before.
+- **Not run:** no real build, record or gate with the changed scripts. **Not swept:** a bare call that returns 1 in the middle of such a function, pipelines without pipefail, the scripts of test/ themselves.
+- oracle.bash is an input of many steps, so they run again at the next gate.
+
+## 2026-12-24 10:06 UTC: A C++ program or runtime unit that our generator no longer makes fails by name (cpp-inputs-held-1224)
+
+- **The fault:** a C++ program whose IR our own generator refuses runs on the pack's IR (route auto), so its verdict stays a pass and a loss of our route went unseen (runtime/library.cpp was one). And bin/cppi's runtime-ci called runtime_build at the left of `||`, where bash drops errexit: a failed judge went on to write the key and ended with 0. The runtime's judge had failed so since 641cb9230b (six units at the names' level) without a word.
+- **The cure:** arbace.cpp.check holds each program and unit to the inputs record (test/cpp/eval-, aot- and runtime/inputs-linux-amd64.edn): recorded as our own IR and made of the pack's now is a failure that names our route's refusal. Under CPPI_ROUTE=clang nothing is held, and it says so. The commands that record say each loss. runtime-ci runs runtime-build as a process of its own, and each of its steps ends it.
+- **Held by** test/gate/fail-open-cppi-test.bash: 29 checks, among them four planted failing steps on both ways of calling; the compile check of arbace.cpp.check.
+- **Known on main:** the runtime's unit c++23/print.cc is refused by our generator ("no viable function operator= of class span"), so cpp-runtime fails by name with this branch until its cure lands (cpp-span-assign-1224, begun). The other units of the names' level are being compared.
+- **Not run:** a real build of the C++ runtime with it.
+- Read by adb464 (the first version whole, one point of the second) and by the main session (whole). Built as recommended, not ruled by the user.
+
+## 2026-12-24 10:10 UTC: C has one compile route: cf2g's own expression cases are deleted (c-flat-retire-1223)
+
+- **What:** arbace.c.cf2g compiles a function's body through the core (arbace.kernel.flatc) alone; its own expression cases, the switch between the two routes, arbace/kernel/flataot.ae and the comparing verbs are gone (doc/core/SPEC.md §12.12). Its driver stays under its name, and its callers call what they called.
+- **Why now:** the user's ruling 5: the old route goes when no difference matters. Both routes' forms were compared over whole corpora, on the trees 641cb9230b and 174004845f (C): Rust 1,353 units, C 2,468 programs, LLVM IR 561 modules, C++ 15 programs with their runtime's linked part: the same forms every time. Not built, each its recorded refusal: 10 of C, 1 of LLVM. Known and in favour of the core: loop-call-stmt.c, where cf2g spared a loop its count and the program never ended.
+- **Not compared:** Rust's std itself with its threads, the 6 Rust programs, and the code of programs that ask for the floating exceptions (fp-flags-1224 is newer than the comparison).
+- **On the merged tree:** flat-compile-sample 8 judged, 0 failed; the compile check 0 failed; ci check --aot over 12 programs, 12 pass. Whole corpora through check --aot were not run there: they are the gate's.
+- FL15 and FL16 (SPEC §12.12) built as recommended, not ruled by the user. The report: c-flat-retire-1223.md of the burst's reports.
+- **Read by** adfca at a659c30f58: nothing calls what is gone; each deleted check's rows have a kept one, but for the whole corpora's comparison of generated Go, which has no other route to be compared with now (FL16 (a)); an edit of arbace/kernel/flatc.ae moves a compiled library's key (measured). In the landing: the guard class :aot-node takes the core compiler's names of the same refusals (aot-flatc-node, aot-raise).
+- **Known:** compiling through the core with an evaluated kernel is slower (C++'s 15 programs 687 s for 191 s); c-aot-essential's declared memory (2 GiB, peak 2.0 GB before) is to be measured on this route.
+
+## 2026-12-24 10:14 UTC: Each stage's time and memory against the crops' machines, in one table (core-bounds-1224)
+
+- **What:** doc/core/BOUNDS.md is new: the baselines from the milestone's clean record, one table of the stages CR0 to CR12, CR4b, CR9b, K2, K3 and CRS23 with time, peak and the crop's present machine on the same input, and the commands that give the numbers still missing. PLAN's rule 4 and M4 asked for it.
+- **How:** by reading the SPECs, the clean record, the steps' table and the reports; nothing was run for it. A cell with no record says "not measured".
+- **What it says:** every evaluator is inside CR11-16's factor 3 on the means and the speed programs; Haskell's worst program is at 3.00, and its Loop runs out of memory at 7.08 GB where hsi passes at 6.69 GB. The dearest builds are the Java twin (22.4 GiB) and C++'s and Rust's native runtimes (14.0 GB). Peaks are the main gap, above all for the managed crops.
+- SPEC §16.16.1 says what of M3 the definition-hash survey measured. Stale texts cured: SPEC §10.5, §58 and the sentence on Wasm's imports; BACKEND-PILOT §34.8. The second native-call gap of §58 is explained and left (§60.3), not cured.
+- claude-md-test and core-kernel-help-test passed; documents only. Read by the main session.
+
+## 2026-12-24 10:17 UTC: C: the constraints the checker passed over (c-constraints-1224)
+
+- **Asked:** a small wrong program and a right neighbour for each Constraints paragraph of C23 (N3220 6.4 to 6.10, from knowledge and our own specs, nothing fetched): 1,161 programs, gcc 15.2 beside ci's checker. 1,010 alike; 141 taken in silence where gcc refuses; 8 right programs refused, 2 thrown.
+- **Cured, right programs first:** `p <= nullptr` and `int x[] = {};` were refused, three more under "also" below.
+- **Refused now, in gcc's words:** case, default, break and continue outside their statement, a switch into a variable length array's scope; static after non-static and the reverse, a function defined twice, storage classes a block or a file does not allow; members and parameters declared twice, one tag for two kinds, incomplete parameters and results, a declaration without a type; alignment specifiers that are no power of 2 or weaker than the type; designators outside their arrays; constexpr pointers and values out of range; a register object's address, `f().a = 1`, an assignment to a constexpr object.
+- **Not refused by `ci run`:** 18 errors the reader recovers from (two storage classes, `auto x;`), and gcc's permerrors, since the references are built with -fpermissive; the dg route has both.
+- **Left:** 22 facts the forms lose (`long char x`, `int f(void) = 1`), two throws and two right programs the reader refuses go to c-pp-dg-1224, which moves musl's forms key anyway; about 20 constraints no program is known to break stay silent, listed in the report and doc/c/SPEC.md §11.2.
+- **Also refused before, right programs:** `sizeof` of an array a block declares again without its size, `(int[]){}`, and `&k` of a constexpr int was no `const int *`.
+- **A break or continue in a loop's condition or step, or a switch's operand,** belongs to the enclosing statement in gcc; ci's interpreter and its compiled programs do the same (jump-targets.c).
+- **Proofs:** 94 lines in six new files of test/c/refused, each as gcc has it, the first 84 all taken before; 26 mutants caught; no right program refused in musl's 1,329 sources, 183 lowered C++ and Rust units and 5,242 files of the C corpora, but one that main refuses too (20060109-1.c, a definition without a type after `static void`). The new head's 1,161 programs: 1,095 alike.
+- Built as recommended, not ruled by the user. arbace/repr/c is untouched: musl's forms key does not move.
+- Read by a7ac: its one finding (a static assertion's constant) is cured with four neighbours as rows; on the merged head the six fixtures' 105 error lines are as gcc has them.

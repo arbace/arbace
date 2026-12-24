@@ -17,9 +17,9 @@ aot_exe() {
   [ -x "$aexe" ] && return 0
   out=$dir/$key.tmp.$$
   mkdir -p "$out"
-  cp -R "$wai_dir/print/mod" "$out/mod"
+  cp -R "$wai_dir/print/mod" "$out/mod" || return 1
   mkdir -p "$out/mod/w2gout"
-  cp -R "$gen"/. "$out/mod/w2gout/"
+  cp -R "$gen"/. "$out/mod/w2gout/" || return 1
   mv "$out/mod/w2gout/imports.go" "$out/mod/waidriver/zz_w2g_imports.go"
   if ! (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
           GOCACHE="${WAI_GOCACHE:-$wai_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${WAI_AOT_GOMEMLIMIT:-1500MiB} GOGC=${WAI_AOT_GOGC:-50} &&
