@@ -91,6 +91,7 @@
     (Objects/requireNonNull baseName)
     (Objects/requireNonNull locale)
     (let [control Control/INSTANCE
+          cause (new Throwable/1 1)
           ^:mutable ^ResourceBundle baseBundle nil]
       (loop [target locale]
         (when (some? target)
@@ -99,7 +100,7 @@
                 ^:mutable ^ResourceBundle last nil
                 ^:mutable ^Locale found nil]
             (for-each [^Locale l candidates]
-              (let [b (ResourceBundle/newBundle (.toBundleName control baseName l) loader)]
+              (let [b (ResourceBundle/newBundle (.toBundleName control baseName l) loader cause)]
                 (when (some? b)
                   (set! (.-name b) baseName)
                   (set! (.-locale b) l)
@@ -117,21 +118,18 @@
                       (recur (.getFallbackLocale control baseName target))))
                 (recur (.getFallbackLocale control baseName target))))))
       (when (nil? baseBundle)
-        (throw (MissingResourceException.
-                 (java-str "Can't find bundle for base name " baseName ", locale " locale)
-                 (java-str baseName "_" locale)
-                 "")))
+        (ResourceBundle/throwMissingResourceException baseName locale (aget cause 0)))
       baseBundle))
 
   (method ^:public ^:static ^:final getBundle ^ResourceBundle [^String baseName ^Control control]
     (ResourceBundle/getBundleImpl baseName
                                   (Locale/getDefault)
-                                  (ClassLoader/getSystemClassLoader)
+                                  (ResourceBundle/callerLoader)
                                   control))
 
   (method ^:public ^:static ^:final getBundle ^ResourceBundle [^String baseName ^Locale targetLocale
                                                                ^Control control]
-    (ResourceBundle/getBundleImpl baseName targetLocale (ClassLoader/getSystemClassLoader) control))
+    (ResourceBundle/getBundleImpl baseName targetLocale (ResourceBundle/callerLoader) control))
 
   (method ^:public ^:static getBundle ^ResourceBundle [^String baseName ^Locale targetLocale
                                                        ^ClassLoader loader ^Control control]
@@ -230,9 +228,7 @@
       (for-each [^String format formats]
         (try
           (set! bundle (.newBundle control baseName targetLocale format loader false))
-          (catch [LinkageError Exception] error
-            (when (or (nil? (aget cause 0)) (instance? ClassNotFoundException (aget cause 0)))
-              (aset cause 0 error))))
+          (catch [LinkageError Exception] error (ResourceBundle/keepCause cause error)))
         (when (some? bundle)
           (set! (.-name bundle) baseName)
           (set! (.-locale bundle) targetLocale)
@@ -258,26 +254,31 @@
   (method ^:public ^:static ^:final clearCache ^void [^ClassLoader loader]
     (Objects/requireNonNull loader))
 
-  (method ^:private ^:static newBundle ^ResourceBundle [^String name ^ClassLoader loader]
-    (let [^:mutable ^{:tag (Class ?)} c nil]
+  (method ^:private ^:static newBundle ^ResourceBundle [^String name ^ClassLoader loader
+                                                        ^Throwable/1 cause]
+    (for-each [^String format Control/FORMAT_DEFAULT]
       (try
-        (set! c (Class/forName name false nil))
-        (catch [ClassNotFoundException LinkageError] e
-          (try (set! c (.loadClass loader name)) (catch [ClassNotFoundException LinkageError] e2))))
-      (when (and (some? c) (.isAssignableFrom ResourceBundle c))
+        (let [bundle (.newBundle0 Control/INSTANCE name format loader false)]
+          (when (some? bundle) (return bundle)))
+        (catch [LinkageError Exception] e (ResourceBundle/keepCause cause e))))
+    (try
+      (let [^{:tag (Class ?)} c (Class/forName name false nil)]
+        (when (and (nil? (.getClassLoader c)) (.isAssignableFrom ResourceBundle c))
+          (return (cast ResourceBundle (.newInstance (.getConstructor c))))))
+      (catch ClassNotFoundException e)
+      (catch [LinkageError Exception] e (ResourceBundle/keepCause cause e)))
+    (let [resourceName (.toResourceName0 Control/INSTANCE name "properties")]
+      (when (some? resourceName)
         (try
-          (return (cast ResourceBundle (.newInstance (.getConstructor c))))
-          (catch ReflectiveOperationException e)))
-      (when-not (.contains name "://")
-        (let [resourceName (.toResourceName Control/INSTANCE name "properties")
-              ^:mutable stream (.getResourceAsStream ResourceBundle (java-str "/" resourceName))]
-          (try
-            (when (nil? stream)
-              (let [url (.getResource loader resourceName)]
-                (when (nil? url) (return nil))
-                (set! stream (.openStream url))))
-            (try (PropertyResourceBundle. stream) (finally (.close stream)))
-            (catch [IOException IllegalArgumentException] e nil))))))
+          (with-resources [^:final stream (.getResourceAsStream
+                                            ResourceBundle
+                                            (java-str "/" resourceName))]
+            (when (some? stream) ^ResourceBundle (PropertyResourceBundle. stream)))
+          (catch [IOException IllegalArgumentException] e (ResourceBundle/keepCause cause e) nil)))))
+
+  (method ^:private ^:static keepCause ^void [^Throwable/1 cause ^Throwable error]
+    (when (or (nil? (aget cause 0)) (instance? ClassNotFoundException (aget cause 0)))
+      (aset cause 0 error)))
 
   (method ^:protected ^:abstract handleGetObject [this ^String key])
 

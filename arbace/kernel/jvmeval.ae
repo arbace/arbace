@@ -379,13 +379,37 @@
     obj.call (= :static (:dispatch a))
     false))
 
+(def ^:private vh-modes
+  "VarHandle's access modes, its signature-polymorphic methods (java.lang.invoke.VarHandle.AccessMode's method names)."
+  #{"get" "set" "getVolatile" "setVolatile" "getAcquire" "setRelease" "getOpaque" "setOpaque" "compareAndSet"
+    "compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease" "weakCompareAndSetPlain" "weakCompareAndSet"
+    "weakCompareAndSetAcquire" "weakCompareAndSetRelease" "getAndSet" "getAndSetAcquire" "getAndSetRelease" "getAndAdd"
+    "getAndAddAcquire" "getAndAddRelease" "getAndBitwiseOr" "getAndBitwiseOrRelease" "getAndBitwiseOrAcquire"
+    "getAndBitwiseAnd" "getAndBitwiseAndRelease" "getAndBitwiseAndAcquire" "getAndBitwiseXor" "getAndBitwiseXorRelease"
+    "getAndBitwiseXorAcquire"})
+
+(defn- poly-call?
+  "Whether member names a signature-polymorphic method (JVMS 2.9.3) of class c, its owner."
+  [c ^String member]
+  (case c
+    "java.lang.invoke.MethodHandle" (contains? #{"invoke" "invokeExact"} (name-of member))
+    "java.lang.invoke.VarHandle" (contains? vh-modes (name-of member))
+    false))
+
 (defn- absent-class
   "The class operation nm (attrs a) resolves (op-class) when neither the program nor the host has it now (class-literal-known?),
-  else nil. The control jvm-class-absent: none."
+  else nil; and the first such class of the call site's method type of a signature-polymorphic call (MethodHandle's invoke and
+  invokeExact, VarHandle's access modes: JVMS 5.4.3.5, the type resolved before the receiver is looked at; aa590's G3 on
+  jvm-lookup-1224: TypeNotPresentException, or the type never resolved), an array's name whole ([LGone;), as HotSpot names it;
+  the control jvm-site-type: the type not looked at, as before. The control jvm-class-absent: none."
   [nm a]
   (when-not (ctl? "jvm-class-absent")
-    (let [c (op-class nm a)]
-      (when (and c (not (class-literal-known? c))) c))))
+    (let [c (op-class nm a) unknown (fn [n] (when (and n (not (class-literal-known? n))) n))]
+      (or (unknown c)
+          (when (and (= 'obj.call nm) (not (ctl? "jvm-site-type")))
+            (when (poly-call? c (str (:member a)))
+              (some unknown (for [[whole arr n] (re-seq #"(\[*)L([^;]+);" (str (:desc a)))]
+                              (.replace ^String (if (= "" arr) n whole) "/" ".")))))))))
 
 (defn- zero-of
   "A value of descriptor ret for the operations after an instruction that throws (never reached); nil for V."
@@ -1002,15 +1026,6 @@
           (contains? kind-ty r) (from-box (emit 'obj.cast [v] :attrs {:class (box-of r)}) r)
           (= r "Ljava/lang/Object;") v
           :else (emit 'obj.cast [v] :attrs {:class (if (str/starts-with? r "[") (cname r) (cname (subs r 1 (dec (count r)))))}))))
-
-(def ^:private vh-modes
-  "VarHandle's access modes, its signature-polymorphic methods (java.lang.invoke.VarHandle.AccessMode's method names)."
-  #{"get" "set" "getVolatile" "setVolatile" "getAcquire" "setRelease" "getOpaque" "setOpaque" "compareAndSet"
-    "compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease" "weakCompareAndSetPlain" "weakCompareAndSet"
-    "weakCompareAndSetAcquire" "weakCompareAndSetRelease" "getAndSet" "getAndSetAcquire" "getAndSetRelease" "getAndAdd"
-    "getAndAddAcquire" "getAndAddRelease" "getAndBitwiseOr" "getAndBitwiseOrRelease" "getAndBitwiseOrAcquire"
-    "getAndBitwiseAnd" "getAndBitwiseAndRelease" "getAndBitwiseAndAcquire" "getAndBitwiseXor" "getAndBitwiseXorRelease"
-    "getAndBitwiseXorAcquire"})
 
 (def ^:private vh-makers
   "The makers of VarHandles, as jrt's VarHandles' static methods (the Lookup first)."
@@ -3392,6 +3407,8 @@
    "silent-late" {:fixture "sil-worker.ae" :entry ["Yxd" "pLate" [] []] :late "class"}
    ;; a80665d's G1 on d578b9eee3: a thread alive past the route's wait, its run's (thread-owners), the default list's last
    "silent-kind7" {:fixture "sil-kind7.ae" :entry ["Zq7" "run" [] []]}
+   ;; jvm-lookup-1224: a call site's method type of an absent class; the loader's fixture, its main's lines
+   "absent-types" {:fixture "../../../jvm/fixtures/b2j/absent-types.ae" :entry ["AbsentTypes" "run" [] []]}
    "silent-starter" {:fixture "sil-starter.ae" :entry ["Yst" "pStart" [] []] :leaves true}
    "silent-starter-next" {:fixture "sil-starter.ae" :entry ["Yst" "pNext" [] []]}
    "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
@@ -4169,7 +4186,9 @@
    "jvm-decl-class-ifaces" ["silent-lambda" "invokeVirtual java.util.Collection.stream"]
    "jvm-site-again" ["silent-lambda" "absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException"]
    ;; jvm-kind7-1224: kind 7's selected class by the declaring class from the reference, as before (Kh's silent G1.m)
-   "jvm-k7-named" ["silent-kind7" "Kh=G1.m"]})
+   "jvm-k7-named" ["silent-kind7" "Kh=G1.m"]
+   ;; a signature-polymorphic call's method type not looked at (TypeNotPresentException, or the call made)
+   "jvm-site-type" ["absent-types" "null=java.lang.TypeNotPresentException: Type Gone not present"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected

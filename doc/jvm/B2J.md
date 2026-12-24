@@ -279,7 +279,13 @@ path's, through the loader) nor the world has to the JVM's error, thrown where t
 - **Classes** (`missing-class`): `new`, `checkcast`, `instanceof`, `anewarray`, `multianewarray`, `ldc` of a class and the
   owner of a field or method instruction naming a class neither the class path nor the world has: `NoClassDefFoundError`
   naming it (HotSpot's internal name, `Rt/link`); `checkcast` and `instanceof` of null resolve nothing (HotSpot's interpreter
-  tests null first). A handler's catch type that is missing throws the error when the handler is chosen.
+  tests null first). A handler's catch type that is missing throws the error when the handler is chosen. The error's cause is
+  the `ClassNotFoundException` of the class (an array's its element's).
+- **A call site's method type** (`site-classes`; jvm-lookup-1224). An `invokedynamic`'s descriptor, the types
+  LambdaMetafactory's static arguments name, and the descriptor of a signature-polymorphic call (MethodHandle's invoke and
+  invokeExact, VarHandle's access modes) are resolved at the instruction (JVMS 5.4.3.5, 5.4.3.6): a missing class of them is
+  the same `NoClassDefFoundError`, a call site's kept (`Rt/indy`) and thrown again without its cause, as java 26 has it. The
+  fixture `absent-types`; before, the lambda linked and the call was made, `Object` in the class's place.
 - **Descriptors.** A missing class in a field's, a method's or a local's type is never named: its variables and members are
   typed `Object` (`types/*absent?*`), and a missing class is dropped from `throws` and `permits` (reflection's
   `getPermittedSubclasses` omits a class it cannot load, as HotSpot's).

@@ -1056,7 +1056,7 @@
                    (or (.equals name "invokeExact") (.equals name "invoke")))
           (set! (.-kind mr) 5)
           (set! (.-c mr) wc)
-          (set! (.-site mr) (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.-loader bc)))
+          (set! (.-site mr) (Bytecode/methodType (.-loader bc) desc))
           (return mr))
         (loop [^int j 0]
           (when (< j (alength ps))
@@ -1411,11 +1411,21 @@
 
   ;; the invokedynamic at pc linked once (JVMS 5.4.3, 5.4.3.6; HotSpot's save_and_throw_indy_exc): a LinkageError kept for
   ;; the site (kind -1, value the error, thrown again at every execution), any other throwable not kept; two threads at once:
-  ;; the first to finish gives every one its call site (or its error), as condyInvoke does
+  ;; the first to finish gives every one its call site (or its error), as condyInvoke does. An absent class's
+  ;; NoClassDefFoundError is thrown again without its cause (java 26's second execution)
   (method ^:private linkIndy ^BytecodeIndy [this ^int pc]
-    (let [y (try (.resolveIndy this (.u2 this (unchecked-inc-int pc)))
+    (let [^:mutable ^Throwable gone nil
+          y (try (.resolveIndy this (.u2 this (unchecked-inc-int pc)))
                  (catch LinkageError t
-                   (let [z (BytecodeIndy.)] (set! (.-kind z) -1) (set! (.-value z) t) z)))]
+                   (let [z (BytecodeIndy.)]
+                     (set! (.-kind z) -1)
+                     (set! (.-value z) (if (identical? (.getClass t) NoClassDefFoundError)
+                                           (do (set! gone t) (Bytecode/error 1 (.getMessage t)))
+                                           t))
+                     z)))]
+      (when (some? gone)
+        (locking Bytecode/LOCK (when (nil? (aget sites pc)) (aset sites pc y)))
+        (throw gone))
       (cast BytecodeIndy (locking Bytecode/LOCK
                            (let [c (aget sites pc)] (if (some? c) c (do (aset sites pc y) y)))))))
 
@@ -1467,10 +1477,17 @@
       (set! (.-ptypes d) pt)
       (set! (.-slots d) n)
       (set! (.-ret d) (Bytecode/tc (Bytecode/ret desc)))
+      ;; the site's method type is resolved whatever the bootstrap method, a class of it that is absent NoClassDefFoundError
+      ;; (JVMS 5.4.3.6; jvm-lookup-1224: a lambda capturing one, or a string made of one, linked)
+      (Bytecode/methodType (.-loader bc) desc)
       (cond
         (or (.equals bsm "java/lang/invoke/LambdaMetafactory.metafactory")
             (.equals bsm "java/lang/invoke/LambdaMetafactory.altMetafactory"))
           (do (set! (.-kind d) 0)
+              ;; and the static arguments' types in their order: the interface method's, the handle's, the instantiated one
+              (Bytecode/methodType (.-loader bc) (cast String (.bsmArg this (aget e 1))))
+              (Bytecode/methodType (.-loader bc) (.refDesc cf (aget (cast int/1 (.bsmArg this (aget e 2))) 1)))
+              (Bytecode/methodType (.-loader bc) (cast String (.bsmArg this (aget e 3))))
               (set! (.-k d) (BytecodeCode/lambdaKlass this name desc e (.equals bsm "java/lang/invoke/LambdaMetafactory.altMetafactory")))
               d)
         (.equals bsm "java/lang/invoke/StringConcatFactory.makeConcatWithConstants")
@@ -1548,10 +1565,10 @@
   ;; exception, or a value that is not a CallSite ("Cannot cast X to java.lang.invoke.CallSite", the invoker's cast), in a
   ;; BootstrapMethodError "bootstrap method initialization exception" (BootstrapMethodInvoker.java:187); a null value or a
   ;; CallSite of another type, makeSite's checks, in "CallSite bootstrap method initialization exception" (CallSite.java:339).
-  ;; The descriptor's MethodType is resolved first and its failure wrapped likewise (HotSpot resolves the handle first and
-  ;; gives a missing class NoClassDefFoundError: doc/classes/BYTECODE-SURVEY.md §4, the order)
+  ;; The descriptor's MethodType is resolved first, a missing class NoClassDefFoundError as it is (HotSpot resolves the
+  ;; handle first: doc/classes/BYTECODE-SURVEY.md §4, the order)
   (method ^:private indyBootstrap [this ^int/1 e ^String name ^String desc]
-    (let [mt (try (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.-loader bc))
+    (let [mt (try (Bytecode/methodType (.-loader bc) desc)
                   (catch Throwable t
                     (if (instance? Error t)
                         (throw t)
@@ -1588,8 +1605,8 @@
         (when (< j (alength e))
           (aset args (unchecked-add-int j 2)
                 (switch (.tag cf (aget e j))
-                  16 (java.lang.invoke.MethodType/fromMethodDescriptorString
-                       (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
+                  16 (Bytecode/methodType (.-loader bc)
+                       (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))))
                   15 (throw (Bytecode/error 2 "a method handle as a bootstrap method's static argument is not in the Go build"))
                   (.bsmArg this (aget e j))))
           (recur (unchecked-inc-int j))))
@@ -1614,8 +1631,8 @@
                             (.equals b "java/lang/invoke/ConstantBootstraps.getStaticFinal")))))
         (return (.condyInvoke this i)))
       (let [v (switch (.tag cf i)
-                16 (java.lang.invoke.MethodType/fromMethodDescriptorString
-                     (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) i)))) (.-loader bc))
+                16 (Bytecode/methodType (.-loader bc)
+                     (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) i)))))
                 17 (let [e (aget (.-bootstraps cf) (aget (.-ia cf) i))
                          bsm (.handleName this (aget e 0))
                          name (.natName cf (aget (.-ib cf) i))
@@ -1695,8 +1712,8 @@
           (when (< j (alength e))
             (aset args (unchecked-subtract-int j 2)
                   (switch (.tag cf (aget e j))
-                    16 (java.lang.invoke.MethodType/fromMethodDescriptorString
-                         (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
+                    16 (Bytecode/methodType (.-loader bc)
+                         (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))))
                     15 (throw (Bytecode/error 2 "ConstantBootstraps.invoke of a method handle argument is not in the Go build (queue 641)"))
                     (.bsmArg this (aget e j))))
             (recur (unchecked-inc-int j))))
@@ -2275,7 +2292,7 @@
 
   ;; what the call of a lambda whose implementation is an invokespecial handle mr of another class throws (BytecodeLambda's special)
   (method ^:private specialType ^Throwable [this ^BytecodeMethodRef mr]
-    (let [mt (java.lang.invoke.MethodType/fromMethodDescriptorString (.-desc mr) (.-loader bc))
+    (let [mt (Bytecode/methodType (.-loader bc) (.-desc mr))
           a (new Class/1 [(.-cls bc)])
           b (new Class/1 [(.-c mr)])]
       (java.lang.invoke.WrongMethodTypeException.

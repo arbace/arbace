@@ -90,10 +90,16 @@
   (method ^:public ^:static link ^void [^String kind ^String msg]
     ;; made by the loader's own Bytecode.error, whose errors the executable holds (the interpreted forms cannot construct a
     ;; class the build left out)
-    (throw (arbace.lang.Bytecode/error (cond (.equals kind "NoSuchMethodError") 5 (.equals kind "NoSuchFieldError") 6
-                                             (.equals kind "IllegalAccessError") 7
-                                             (.equals kind "IncompatibleClassChangeError") 3 :else 1)
-                                       msg)))
+    (let [t (arbace.lang.Bytecode/error (cond (.equals kind "NoSuchMethodError") 5 (.equals kind "NoSuchFieldError") 6
+                                              (.equals kind "IllegalAccessError") 7
+                                              (.equals kind "IncompatibleClassChangeError") 3 :else 1)
+                                        msg)]
+      ;; an absent class's cause, the loader's ClassNotFoundException of the class (an array's element's; jvm-lookup-1224)
+      (when (and (.equals kind "NoClassDefFoundError") (< (.indexOf msg " ") 0))
+        (let [i (unchecked-inc-int (.lastIndexOf msg "["))]
+          (.initCause t (ClassNotFoundException.
+                          (.replace (if (== i 0) msg (.substring msg (unchecked-inc-int i) (unchecked-dec-int (.length msg)))) "/" ".")))))
+      (throw t)))
 
   ;; a class of the class path b2j does not lift, named by an instruction: loaded there (b2j's loader then refuses it, its
   ;; line and status 3), as the JVM loads a class where an instruction first names it
@@ -197,7 +203,13 @@
           e (.get m key)]
       (if (some? e)
           (Rt/indyGive e)
-          (let [r (try (Rt/indyLink c desc f) (catch LinkageError t t))
+          ;; (an absent class's NoClassDefFoundError thrown again without its cause: java 26's second execution)
+          (let [r (try (Rt/indyLink c desc f)
+                       (catch LinkageError t
+                         (when (and (identical? (.getClass t) NoClassDefFoundError) (some? (.getCause t)))
+                           (.putIfAbsent m key (arbace.lang.Bytecode/error 1 (.getMessage t)))
+                           (throw t))
+                         t))
                 p (.putIfAbsent m key r)]
             (Rt/indyGive (if (some? p) p r))))))
 

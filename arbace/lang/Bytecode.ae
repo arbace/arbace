@@ -124,7 +124,8 @@
   ;; ---------------------------------------------------------------------------------------------
   ;; descriptors
 
-  ;; the Class of field descriptor d, its classes loaded through l (ClassNotFoundException as NoClassDefFoundError)
+  ;; the Class of field descriptor d, its classes loaded through l (ClassNotFoundException as NoClassDefFoundError, an
+  ;; array's naming the array, [LGone;, as HotSpot's)
   (method ^:public ^:static descClass ^Class [^ClassLoader l ^String d]
     (switch (.charAt d 0)
       \I Integer/TYPE
@@ -136,7 +137,16 @@
       \C Character/TYPE
       \S Short/TYPE
       \V Void/TYPE
-      \[ (.arrayType (Bytecode/descClass l (.substring d 1)))
+      \[ (let [n (unchecked-inc-int (.lastIndexOf d 91))
+               e (.substring d n)
+               ^:mutable c (if (== (.charAt e 0) \L)
+                               (Bytecode/namedClass l (.substring e 1 (unchecked-dec-int (.length e))) d)
+                               (Bytecode/descClass l e))]
+           (loop [^int i 0]
+             (when (< i n)
+               (set! c (.arrayType c))
+               (recur (unchecked-inc-int i))))
+           c)
       (Bytecode/loadClass l (.substring d 1 (unchecked-dec-int (.length d))))))
 
   ;; the class of internal name (or array descriptor) n through loader l: NoClassDefFoundError when it cannot be
@@ -144,12 +154,28 @@
   (method ^:public ^:static loadClass ^Class [^ClassLoader l ^String n]
     (if (== (.charAt n 0) \[)
         (Bytecode/descClass l n)
-        (try
-          (Class/forName (.replace n \/ \.) false l)
-          (catch ClassNotFoundException e
-            (let [t (Bytecode/error 1 n)]
-              (.initCause t e)
-              (throw t))))))
+        (Bytecode/namedClass l n n)))
+
+  ;; the class of internal name n through l, its absence the NoClassDefFoundError of message what
+  (method ^:private ^:static namedClass ^Class [^ClassLoader l ^String n ^String what]
+    (try
+      (Class/forName (.replace n \/ \.) false l)
+      (catch ClassNotFoundException e
+        (let [t (Bytecode/error 1 what)]
+          (.initCause t e)
+          (throw t)))))
+
+  ;; the MethodType of method descriptor desc, its classes loaded through l in the descriptor's order, the return type last:
+  ;; one that cannot be loaded is descClass's NoClassDefFoundError, as the JVM's resolution of a call site's or a constant's
+  ;; method type has it (JVMS 5.4.3.5; fromMethodDescriptorString throws TypeNotPresentException, aa590's G3, jvm-lookup-1224)
+  (method ^:public ^:static methodType ^java.lang.invoke.MethodType [^ClassLoader l ^String desc]
+    (let [ps (Bytecode/params desc)
+          cs (new Class/1 (alength ps))]
+      (loop [^int i 0]
+        (when (< i (alength ps))
+          (aset cs i (Bytecode/descClass l (aget ps i)))
+          (recur (unchecked-inc-int i))))
+      (java.lang.invoke.MethodType/methodType (Bytecode/descClass l (Bytecode/ret desc)) cs)))
 
   ;; the Class of descriptor d when it can be had without loading a class (a primitive, a class of the world or one
   ;; l defined already), else nil

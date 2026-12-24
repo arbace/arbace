@@ -4757,6 +4757,16 @@ sets another, and `bin/jrt rbprops` runs the cases under fr_FR as a third negati
 locale's case). The form is the overlay read alone as before (`read-jdk --check --no-javac --origins`; HEAD's overlay so read gives HEAD's
 form byte for byte); the only change is `(Class/forName name false nil)`.
 
+**jvm-lookup-1224 (2026-12-24).** The loader first. `newBundle(name, loader, cause)` is the default Control's `newBundle0` of the two formats
+through the loader given, else the caller's (`callerLoader`, by `StackWalker`; the overloads with a Control too, which passed the system
+loader); what it fails with is kept and is the `MissingResourceException`'s cause, as the JDK's (`CacheKey.setCause`). Only what the loader
+does not find is asked of the runtime: a class of the registry whose loader is the bootstrap one, then `Class.getResourceAsStream`'s resource.
+The registry was asked first, so of two loaders each with a class `Msg` the second got the first one's bundle, in silence. Four cases more in
+`test/jrt/rbprops.ae`: a loader's own class of a name another has defined, another loader's class asked of one that does not find it (both fail on an
+executable built before), and, `--copy` alone, the two overloads with a Control by their caller's loader. `--copy` now takes `getBundle0`,
+`newBundle`, `keepCause` and `throwMissingResourceException` from the forms, and passes 13 of 13. javac's tool world has `StackWalker` (its executable holds the class: `com.sun.org.slf4j.internal.Logger`
+uses it); its variant of `newBundle` takes the cause and still asks the registry.
+
 # The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)
 
 The G2 program's j2g runs (rounds 2 and 3 of n2-1205's night, `.tmp/night/junitg2-3/jrt-lacks.txt`) listed three methods whose
