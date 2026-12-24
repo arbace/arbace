@@ -1116,6 +1116,23 @@ Read and printed (the whole language but named-module interfaces, CP1) and not e
 
 ### 15.1 Answered wrongly in compiled C++, without a word
 
+**The checker's part in a build** (cpp-checker-road-1224). The code generator does not make every diagnosis: of 24 small wrong programs (g++ 15.2
+refuses all) it built 16 without a word. Before it generates, a build now asks Arbace's checker (`arbace.repr.cpp.diag`), over the same
+parse, for the diagnoses of one list, `road-diagnoses`, and an error among them refuses the program, class `:checker`, with its place:
+a private or protected member or destructor, an explicit constructor in copy-initialization, a final base, `override` and `final` that do
+not hold, an overrider's other return type, a const or reference member left without an initializer, functions that differ in their return
+type alone, a default argument given twice, a static assertion that fails.
+
+The list is short because the checker also refuses right programs. Of 139 samples without a header it refuses 37, of 211 with headers 21
+(2026-12-24, main `feb96a3116`); most of the causes are judgements the code generator has and the checker does not get. So a diagnosis enters the
+list only when it was wrong for none of the right programs measured; the others, "cannot convert", "call is ambiguous", an abstract
+class's object, a private base among them, remain `bin/repr-cpp check`'s alone, and a program wrong in that way alone may still be built.
+The check is on by default, for every verb that generates: programs, the corpora and the runtime's own units (the user, 2026-12-24). A
+false refusal is therefore a build that fails, and the list's bar is none over the right programs measured. It costs 18 % of the time to
+generate a program (14 samples: 60.7 s with it, 51.2 s without, the same code byte for byte); the file is read once for both.
+`CPP_GEN_CHECK=0` (`bin/cppi codegen --no-check`) leaves the checker out; the output then says `NOT CHECKED` for each file. Held by
+`test/cpp/selftest/road-check.sh`. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
+
 **Access in a substitution** ([temp.deduct.general]/8, [class.access.general]/4). A private or protected member that a substitution names
 counts as not usable, in the checker and in the code generator, by the friends and members of whoever asks
 (`test/cpp/codegen/access-askers.cpp`, `test/cpp/selftest/silent/friend-*`). So this program prints 8, as g++ 15.2's; before, 1:
