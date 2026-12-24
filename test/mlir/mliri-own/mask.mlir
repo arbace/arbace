@@ -6,7 +6,7 @@
 // with the masked-off ones made the mask's neutral value, lowerMaskedReductionWithRegular), multi_reduction (masked-off lanes
 // add nothing), contract (masked-off points of the iteration space add nothing), outerproduct (masked-off lanes the
 // accumulator's, without one the product: LowerVectorContract.cpp's OuterProductOpLowering), gather (the vector.mask's mask
-// and passthru, LowerVectorMask.cpp's MaskedGatherOpPattern), and an empty vector.mask. The CHECK lines are computed by hand
+// and zeros, LowerVectorMask.cpp's MaskedGatherOpPattern), and an empty vector.mask. The CHECK lines are computed by hand
 // (Arbace's own, LICENSE.md):
 //   %buf after the write of 1..8: the read under the mask of 5 lanes is 1..5, then the padding -1;
 //   the write of 10, 20, ..., 80 under the mask of 3 lanes: 10, 20, 30, then 4..8 as they were;
@@ -19,8 +19,8 @@
 //   20 + 3 = 23;
 //   outerproduct of (1, 2) and (1, 2, 3) with the accumulator 10 under the mask 1x2: row 0 10 + 1, 10 + 2, then 10;
 //   row 1 all 10; without an accumulator the product in every lane: (1, 2, 3), (2, 4, 6);
-//   gather of %buf (10, 20, 30, 4, 5, 6, 7, 8) at 7, 6, 5, 4 under the mask of 2 lanes, the passthru -1, -2, -3, -4:
-//   8, 7, -3, -4;
+//   gather of %buf (10, 20, 30, 4, 5, 6, 7, 8) at 7, 6, 5, 4 under the mask of 2 lanes: 8, 7, 0, 0 (no passthru: mlir-opt's
+//   MaskOp::verify, VectorOps.cpp:7983-7985, refuses the one on a gather this file held until mlir-verify-road-1224);
 //   an empty vector.mask yields its value: 1..8.
 // RUN: mlir-opt %s -lower-vector-mask -test-lower-to-llvm | \
 // RUN: mlir-runner -e entry -entry-point-result=void \
@@ -114,13 +114,12 @@ func.func @entry() {
   %r6 = vector.mask %mo { vector.outerproduct %p2, %p3 : vector<2xf32>, vector<3xf32> } : vector<2x3xi1> -> vector<2x3xf32>
   vector.print %r6 : vector<2x3xf32>
 
-  // CHECK-NEXT: ( 8, 7, -3, -4 )
+  // CHECK-NEXT: ( 8, 7, 0, 0 )
   %idx = arith.constant dense<[7, 6, 5, 4]> : vector<4xi32>
   %t4 = arith.constant dense<true> : vector<4xi1>
-  %z4 = arith.constant dense<0.0> : vector<4xf32>
   %pt = arith.constant dense<[-1.0, -2.0, -3.0, -4.0]> : vector<4xf32>
   %mg = vector.create_mask %c2 : vector<4xi1>
-  %r7 = vector.mask %mg, %pt { vector.gather %buf[%c0] [%idx], %t4, %z4 : memref<8xf32>, vector<4xi32>, vector<4xi1>, vector<4xf32> into vector<4xf32> } : vector<4xi1> -> vector<4xf32>
+  %r7 = vector.mask %mg { vector.gather %buf[%c0] [%idx], %t4, %pt : memref<8xf32>, vector<4xi32>, vector<4xi1>, vector<4xf32> into vector<4xf32> } : vector<4xi1> -> vector<4xf32>
   vector.print %r7 : vector<4xf32>
 
   // CHECK-NEXT: ( 1, 2, 3, 4, 5, 6, 7, 8 )

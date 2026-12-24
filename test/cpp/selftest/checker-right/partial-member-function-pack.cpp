@@ -1,0 +1,1 @@
+template <auto M> struct C { static constexpr int k = 0; }; template <class R, class K, class... A, R (K::*M)(A...) const> struct C<M> { static constexpr int k = sizeof...(A); }; struct S { int f(int, long) const { return 0; } }; int main() { return C<&S::f>::k; }

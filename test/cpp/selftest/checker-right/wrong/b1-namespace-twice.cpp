@@ -1,0 +1,1 @@
+namespace n { template <class T> struct E { int f(); }; } template <class T> int n::E<T>::f() { return 1; } template <class T> int n::E<T>::f() { return 2; } int main() { } // error: redefinition of 'f'

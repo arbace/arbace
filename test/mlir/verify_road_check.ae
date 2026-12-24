@@ -1,0 +1,151 @@
+(ns mlir.verify-road-check
+  "bin/repr-mlir diag test's check of the roads' verification (mlir-verify-road-1224; doc/mlir/VERIFY.md, \"The roads\";
+  arbace.mlir.verify-road): each module of test/mlir/verify-road/ (51, Arbace's own) through each road's own entry, mliri's
+  harness (arbace.mlir.mliri/prepare: its files.tsv row), MLIR on the core (arbace.kernel.mlirflat/runs-of), the translation
+  (arbace.mlir.llvm.tool/translate-chunk) and mlir-runner (arbace.mlir.runner/prepare). A module's second line states
+  mlir-opt's verdict, by reading its source at llvmorg-23.1.5 (there is no mlir-opt here): `error L:C: MSG (SOURCE)`, which each
+  road must give, refused before its lowering (the verifier's or the reader's error at that place, in those words), or
+  `valid: ...`, which no road may refuse by the verifier. The controls, each of which must fail as stated: with
+  REPR_MLIR_VERIFY_OFF's control (every road off) no road refuses a module the verifier alone refuses; with one road off (the
+  mutant of that road's call) that road alone refuses none of them, the others as before; and the option of verifying after
+  the roads' own passes (REPR_MLIR_VERIFY_PASSES) refuses a wrong module given as a pass's result, which the default lets by."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.mlir.verify-road :as vr]
+            [arbace.mlir.mliri :as mliri]
+            [arbace.kernel.mlirflat :as flat]
+            [arbace.mlir.llvm.tool :as tool]
+            [arbace.mlir.runner :as runner]
+            [arbace.string :as str])
+  (:import (java.io File)))
+
+(def dir "test/mlir/verify-road")
+
+(def verdict-re #"^// mlir-opt, by reading its source at llvmorg-23\.1\.5 \(no mlir-opt here\): (?:error (\d+):(\d+): (.*) \((mlir/[^()]*)\)|(valid: .*))$")
+
+(defn fixtures
+  "The modules: [{:name :path :text :want}], :want {:line :col :msg} or :valid."
+  []
+  (vec (for [f (sort (.list (File. dir))) :when (.endsWith ^String f ".mlir")
+             :let [p (.getAbsolutePath (File. (str dir "/" f))) text (m/slurp-latin1 p)
+                   [_ l c msg _ ok] (re-matches verdict-re (second (str/split-lines text)))]]
+         {:name (subs f 0 (- (count f) 5)) :path p :text text
+          :want (cond ok :valid msg {:line (Long/parseLong l) :col (Long/parseLong c) :msg msg}
+                      :else (throw (ex-info (str f ": no verdict line") {})))})))
+
+;; each road's answer for a module: nil (not refused before the lowering), or {:line :col :msg :verify}
+
+(defn- mliri-answers
+  "mliri's prepare over every module: {name answer}, from its files.tsv's rows (read, or error with the reason's map)."
+  [fxs ^String work]
+  (.mkdirs (File. (str work "/gen")))
+  (spit (str work "/files") (apply str (map #(str "@" (:path %) "\n") fxs)))
+  (mliri/prepare (str work "/files") (str work "/no-src") work (str work "/no-controls.edn"))
+  (let [rows (into {} (for [l (str/split-lines (slurp (str work "/files.tsv"))) :let [[nm _ st why] (str/split l #"\t")]]
+                        [nm [st why]]))]
+    (into {} (for [x fxs :let [[st why] (rows (mliri/slug (str "@" (:path x))))]]
+               [(:name x) (cond (= "read" st) nil
+                                (= "error" st) (let [e (read-string why)] (select-keys e [:line :col :msg :verify]))
+                                :else {:msg (str "mliri: " st " " why)})]))))
+
+(defn- flat-answer [x]
+  (let [r (flat/runs-of "own" (str "@" (:path x)) (:path x))]
+    (when (map? r) {:msg (:unread r) :verify (:verify r)})))
+
+(defn- translate-answer [x]
+  (let [r (tool/translate-chunk (:text x))]
+    (when-let [e (:error r)] (when (:line e) e))))
+
+(defn- runner-answer [x ^String work]
+  (let [r (runner/prepare (:text x) (:path x) ["-e" "main" "-entry-point-result=void"] (str work "/" (:name x) ".ll"))
+        err (get-in r [:result :stderr])]
+    (when-let [[_ l c msg] (and err (re-find #"^[^\n]*?:(\d+):(\d+): error: ([^\n]*)\n" err))]
+      {:line (Long/parseLong l) :col (Long/parseLong c) :msg msg})))
+
+(defn answers
+  "Every road's answers for the modules FXS: {[road name] answer}."
+  [fxs ^String work roads]
+  (merge (when (roads :mliri) (into {} (for [[n a] (mliri-answers fxs (str work "/mliri"))] [[:mliri n] a])))
+         (into {} (for [x fxs road (disj roads :mliri)]
+                    [[road (:name x)] (try (case road
+                                             :mlirflat (flat-answer x)
+                                             :translate (translate-answer x)
+                                             :runner (runner-answer x (doto (str work "/runner") (-> File. .mkdirs))))
+                                           ;; a road's own failure after the read (the controls: a module let by) is no refusal
+                                           (catch Throwable e {:msg (str "throws: " (.getMessage e))}))]))))
+
+(defn- same? [want a road]
+  ;; mlirflat's refusal holds the message alone (its row's class and reason); the others its place too
+  (and a (= (:msg want) (:msg a)) (or (= road :mlirflat) (and (= (:line want) (:line a)) (= (:col want) (:col a))))))
+
+(defn judge
+  "The rows that differ from the verdicts: [[road name WHY] ...]."
+  [fxs ans roads]
+  (vec (for [x fxs road (sort roads) :let [a (get ans [road (:name x)]) w (:want x)]
+             :let [why (cond (= :valid w) (when (:verify a) (str "refused a valid module: " (:msg a)))
+                             (same? w a road) nil
+                             :else (str "wants error " (:line w) ":" (:col w) ": " (:msg w) "; gives "
+                                        (if a (str (:line a) ":" (:col a) ": " (:msg a)) "nothing")))]
+             :when why]
+         [road (:name x) why])))
+
+(defn- verifier-only [fxs] (filterv #(and (map? (:want %)) (not (re-find #"the parser\)$" (second (str/split-lines (:text %)))))) fxs))
+
+(defn threw-control
+  "The class \"the verifier threw\" (arbace.mlir.verify-road/failure): with the verifier made to throw, module X on each road is
+  no refusal but its own failure: mliri's files.tsv row verifier-threw, which no class of eval's holds (its row fails the check);
+  mlirflat's run a THROW; the translation's and mlir-runner's an exception with :verify-road/threw. {road outcome}, :ok each when
+  it is so."
+  [x ^String work]
+  (with-redefs [arbace.mlir.verify/verify-forms (fn [& _] (throw (RuntimeException. "planted by verify_road_check")))]
+    (let [thrown (fn [f] (try (f) :not-thrown (catch Throwable e (if (vr/threw? e) :ok (str "another exception: " (.getMessage e))))))
+          mdir (doto (str work "/mliri") (-> File. .mkdirs))
+          _ (spit (str mdir "/files") (str "@" (:path x) "\n"))
+          _ (mliri/prepare (str mdir "/files") (str mdir "/no-src") mdir (str mdir "/no-controls.edn"))
+          [_ _ st why] (str/split (first (str/split-lines (slurp (str mdir "/files.tsv")))) #"\t")
+          classes (read-string (slurp "test/mlir/divergences-eval.edn"))
+          cls (#'mliri/class-of classes [(:path x) (keyword st) (str why)])
+          low (#'flat/lowered (first (#'flat/list-runs (str "own\t@" (:path x) "\t" (:path x)))))]
+      {:mliri (if (and (= "verifier-threw" st) (nil? cls) (str/starts-with? (str why) "the verifier threw: ")) :ok (str st " " (pr-str cls) " " why))
+       :mlirflat (if (and (:throw low) (str/starts-with? (str (:throw low)) "the verifier threw: ")) :ok (pr-str low))
+       :translate (thrown #(tool/translate-chunk (:text x)))
+       :runner (thrown #(runner/prepare (:text x) (:path x) ["-e" "main" "-entry-point-result=void"] (str work "/threw.ll")))})))
+
+(defn main []
+  (let [work (str (or (System/getenv "TMPDIR") ".tmp/tmp") "/verify-road-check")
+        _ (doseq [^File f (reverse (file-seq (File. work)))] (.delete f))
+        fxs (fixtures)
+        t0 (System/currentTimeMillis)
+        bad (judge fxs (answers fxs (str work "/on") vr/roads) vr/roads)
+        vo (verifier-only fxs)
+        ;; the control: every road off; no road may refuse a module the verifier alone refuses
+        off (binding [vr/*off* vr/roads] (answers vo (str work "/off") vr/roads))
+        off-refused (vec (for [[k a] off :when (:verify a)] k))
+        ;; the mutants: one road off; that road refuses none of them, the others every one as stated
+        mut (vec (for [road (sort vr/roads)]
+                   (let [ans (binding [vr/*off* #{road}] (answers vo (str work "/mut-" (name road)) vr/roads))
+                         rows (judge vo ans vr/roads)
+                         own (filter #(= road (first %)) rows)]
+                     [road (and (= (count own) (count vo)) (= (count rows) (count own))) (count own) (- (count rows) (count own))])))
+        ;; the option after the passes: a wrong module given as a pass's result
+        wrong (:forms (m/read-section (:text (first vo))))
+        opt-default (vr/passes-failure wrong)
+        opt-on (binding [vr/*after-passes* true] (vr/passes-failure wrong))
+        ;; the verifier's own throw, on each road its own class (the first module, 01)
+        thr (threw-control (first fxs) (str work "/threw"))
+        ms (- (System/currentTimeMillis) t0)]
+    (doseq [[road n why] bad] (println (str "FAIL diag verify-road " (name road) " " n ": " why)))
+    (println (str "diag verify-road: " (count fxs) " modules on " (count vr/roads) " roads, " (- (* (count fxs) (count vr/roads)) (count bad))
+                  " as mlir-opt's verdict, " (count bad) " not (" ms " ms)"))
+    (println (str (if (empty? off-refused) "ok   control" "FAIL control") " diag verify-road REPR_MLIR_VERIFY_OFF=1: "
+                  (if (empty? off-refused) (str "no road refuses the " (count vo) " modules the verifier alone refuses")
+                      (str "refused still " (pr-str off-refused)))))
+    (doseq [[road ok own others] mut]
+      (println (str (if ok "ok   control" "FAIL control") " diag verify-road REPR_MLIR_VERIFY_OFF=" (name road) ": " own " of " (count vo)
+                    " modules not refused on " (name road) ", " others " on the other roads")))
+    (println (str (if (and (nil? opt-default) (:msg opt-on)) "ok   control" "FAIL control") " diag verify-road REPR_MLIR_VERIFY_PASSES: "
+                  (pr-str (:msg opt-on)) " only with the option"))
+    (doseq [[road o] (sort thr)]
+      (println (str (if (= :ok o) "ok   control" "FAIL control") " diag verify-road the verifier threw, " (name road) ": "
+                    (if (= :ok o) "its own class, no refusal" o))))
+    (when (or (seq bad) (seq off-refused) (some #(not (second %)) mut) (some? opt-default) (nil? opt-on) (some #(not= :ok %) (vals thr)))
+      (throw (ex-info "diag verify-road failed" {})))))

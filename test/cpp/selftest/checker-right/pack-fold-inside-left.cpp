@@ -1,0 +1,1 @@
+template<int... N> struct il { static const int s = 0; }; template<class... T> struct O { template<int... N> static constexpr int r = il<(N + (sizeof(T) + ...))...>::s; }; int main() { return O<char, int>::r<1, 2, 3>; }

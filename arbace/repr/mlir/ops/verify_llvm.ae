@@ -15,6 +15,7 @@
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.ops.common :as c]
             [arbace.repr.mlir.ops.llvm :as llvm]
+            [arbace.repr.mlir.ops.verify-scf :as vscf]
             [arbace.repr.mlir.ops.verify-util :as vu]))
 
 (set! *warn-on-reflection* true)
@@ -216,6 +217,24 @@
       (not= (count weights) n)
       (str "expects number of branch weights to match number of successors: " (count weights) " vs " n)
       (every? zero? weights) "branch weights cannot all be zero")))
+
+(defn- successor-operand-types
+  "BranchOpInterface::getSuccessorOperands of the llvm dialect's branches (LLVMDialect.cpp: BrOp, CondBrOp, SwitchOp, InvokeOp,
+  IndirectBrOp::getSuccessorOperands, none producing operands): the types of successor i's operands."
+  [op i]
+  (let [g (fn [nm] (mapv second (get (vu/operand-groups op) nm)))]
+    (case (asm/op-name op)
+      "llvm.br" (vec (asm/op-operand-types op))
+      "llvm.cond_br" (g (if (zero? i) "trueDestOperands" "falseDestOperands"))
+      "llvm.switch" (if (zero? i) (g "defaultOperands") (vscf/segment-types op "caseOperands" "case_operand_segments" (dec i)))
+      "llvm.invoke" (g (if (zero? i) "normalDestOperands" "unwindDestOperands"))
+      "llvm.indirectbr" (vscf/segment-types op "succOperands" "indbr_operand_segments" i))))
+
+(defn- verify-successors
+  ;; mlir-verify-road-1224 (V1): BranchOpInterface's verify (LLVMOps.td:730-732, 1106-1107, 1126-1129, 1216-1219, 1885-1886:
+  ;; DeclareOpInterfaceMethods<BranchOpInterface>), before WeightedBranchOpInterface's and the op's verify(), as the traits run
+  [op]
+  (vscf/verify-successor-operands op #(successor-operand-types op %)))
 
 ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: SwitchOp::verify
 (defn- verify-switch [op]
@@ -436,9 +455,11 @@
                         (and (seq results) (not (same-type? (first results) ret)))
                         (c/op-error op (str "result type mismatch: " (q (first results)) " != " (q ret))))))))))))))
 
-;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: InvokeOp::verify (WeightedBranchOpInterface's verify first, a trait)
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: InvokeOp::verify (BranchOpInterface's and WeightedBranchOpInterface's verify
+;; first, traits, in LLVMOps.td's order)
 (defn- verify-invoke [op]
-  (or (verify-branch-weights op)
+  (or (verify-successors op)
+      (verify-branch-weights op)
       (verify-var-callee-type op)
       (when (vu/known?)
         (when-let [unwind (successor-block op (second (asm/op-successors op)))]
@@ -1205,7 +1226,10 @@
 (reg "llvm.intr.masked.gather" verify-masked-gather "masked_gather::verify")
 (reg "llvm.intr.masked.scatter" verify-masked-scatter "masked_scatter::verify")
 (reg "llvm.intr.sincos" verify-sincos "SincosOp::verify")
-(reg "llvm.invoke" verify-invoke "InvokeOp::verify")
+(vu/port! "llvm.invoke" {:verify verify-invoke :by "E1e"
+                         :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"
+                               "mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights"
+                               (str dialect-cpp "InvokeOp::verify")]})
 (reg "llvm.landingpad" verify-landingpad "LandingpadOp::verify")
 (reg "llvm.linker_options" verify-linker-options "LinkerOptionsOp::verify")
 (reg "llvm.load" verify-load "LoadOp::verify")
@@ -1225,11 +1249,17 @@
 (reg "llvm.sext" verify-ext "SExtOp::verify (verifyExtOp)")
 (reg "llvm.shufflevector" verify-shufflevector "ShuffleVectorOp::verify")
 (reg "llvm.store" verify-store "StoreOp::verify")
-(vu/port! "llvm.switch" {:verify (fn [op] (or (verify-branch-weights op) (verify-switch op)))
-                         :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights"
+(vu/port! "llvm.switch" {:verify (fn [op] (or (verify-successors op) (verify-branch-weights op) (verify-switch op)))
+                         :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"
+                               "mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights"
                                (str dialect-cpp "SwitchOp::verify")] :by "E1e"})
-(vu/port! "llvm.cond_br" {:verify verify-branch-weights
-                          :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights"] :by "E1e"})
+(vu/port! "llvm.cond_br" {:verify (fn [op] (or (verify-successors op) (verify-branch-weights op)))
+                          :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"
+                                "mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights"] :by "E1e"})
+(vu/port! "llvm.br" {:verify verify-successors :by "E1e"
+                     :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"]})
+(vu/port! "llvm.indirectbr" {:verify verify-successors :by "E1e"
+                             :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"]})
 (reg "llvm.zext" verify-ext "ZExtOp::verify (verifyExtOp)")
 (vu/port! "llvm.mlir.addressof" {:verify-symbol-uses verify-addressof-symbol-uses
                                  :cpp [(str dialect-cpp "AddressOfOp::verifySymbolUses")] :by "E1e"})

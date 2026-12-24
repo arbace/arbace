@@ -1,4 +1,6 @@
-// linalg's payload casts on the core (doc/core/SPEC.md §35): cast_unsigned read, a fill's and a copy's operand widened by its sign
+// linalg's payload casts on the core (doc/core/SPEC.md §35): cast_unsigned read, a copy's operand widened by its sign (a fill's value
+// is of the output's element type, LinalgInterfaces.cpp:1146-1149, 1166: mlir-opt refuses the widening fill this file held until
+// mlir-verify-road-1224)
 // RUN: mlir-opt %s -test-lower-to-llvm | mlir-runner -e main -entry-point-result=void -shared-libs=%mlir_c_runner_utils,%mlir_runner_utils | FileCheck %s
 func.func @main() {
   %c0 = arith.constant 0 : index
@@ -24,7 +26,9 @@ func.func @main() {
   // CHECK-NEXT: ( -1, -1 )
   %m1 = arith.constant -1 : i32
   %d = memref.alloc() : memref<2xi64>
-  linalg.fill ins(%m1 : i32) outs(%d : memref<2xi64>)
+  // linalg.fill takes its value of the output's element type (LinalgInterfaces.cpp:1146-1149, 1166): widened first
+  %m1w = arith.extsi %m1 : i32 to i64
+  linalg.fill ins(%m1w : i64) outs(%d : memref<2xi64>)
   %2 = vector.load %d[%c0] : memref<2xi64>, vector<2xi64>
   vector.print %2 : vector<2xi64>
   %s = memref.alloc() : memref<2xi32>
@@ -41,7 +45,8 @@ func.func @main() {
   vector.print %4 : vector<2xi64>
   // CHECK-NEXT: ( 7, 7 )
   %f = memref.alloc() : memref<2xf32>
-  linalg.fill ins(%c7 : i32) outs(%f : memref<2xf32>)
+  %c7f = arith.sitofp %c7 : i32 to f32
+  linalg.fill ins(%c7f : f32) outs(%f : memref<2xf32>)
   %5 = vector.load %f[%c0] : memref<2xf32>, vector<2xf32>
   vector.print %5 : vector<2xf32>
   // on i1 the sum is an or: true or (true and true)
