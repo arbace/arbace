@@ -209,11 +209,14 @@
    "MSRpstateImm1" (fn [vs] (pstate? :pstate1 (long (vs "pstatefield"))))})
 
 (defn- reserved
-  "The shifted and extended register records' reserved operands, which LLVM's DecodeThreeAddrSRegInstruction and
-  DecodeAddSubERegInstruction refuse (the Arm ARM's UNDEFINED and reserved values): an add or subtract shifted by ROR, a W
-  record's shift of 32 or more, an extension's shift above 4. A test as `incomplete`'s, or nil (CRS23-A3-B4)."
+  "The immediate, shifted and extended register records' reserved operands, which LLVM's DecodeAddSubImmShift,
+  DecodeThreeAddrSRegInstruction and DecodeAddSubERegInstruction refuse (the Arm ARM's UNDEFINED and reserved values): an add or
+  subtract of an immediate shifted by 24 or 36 (mach-silent-1224: some of the words are ADDG's and SUBG's) or of a register shifted by
+  ROR, a W record's shift of 32 or more, an extension's shift above 4. A test as `incomplete`'s, or nil (CRS23-A3-B4)."
   [insn]
   (cond
+    (re-matches #"(ADD|ADDS|SUB|SUBS)[WX]ri" insn)
+    (fn [vs] (< (bit-shift-right (long (vs "imm")) 12) 2))
     (re-matches #"(ADD|ADDS|SUB|SUBS)[WX]rs" insn)
     (let [w? (= \W (nth insn (- (count insn) 3)))]
       (fn [vs] (let [k (long (vs "shift"))] (and (not= 3 (bit-shift-right k 6)) (not (and w? (>= (bit-and k 0x3f) 32)))))))
@@ -318,6 +321,7 @@
                            (:implicit s) (do (when-not (= v 0) (refuse :operand insn "'s " (:name s) " is implicit, 0, not " (pr-str v))) m)
                            :else (assoc m (:field s) (slot-field insn rec s v))))
                        {} (map vector ss ops))
+        _ (when-let [ok? (reserved insn)] (when-not (ok? vals) (refuse :operand insn "'s operands " (pr-str ops) " are a reserved encoding")))
         w (reduce (fn [^long acc [f flo ilo wd]]
                     (bit-or acc (bit-shift-left (bit-and (bit-shift-right (long (fields f)) (long flo)) (dec (bit-shift-left 1 (long wd))))
                                                 (long ilo))))

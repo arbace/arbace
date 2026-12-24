@@ -17197,7 +17197,7 @@ already make.
 - **Sub-word operations.** A sub-word rmw or cmpxchg works at its own width (`u8`, `u16`, `u32`), and its old value comes back
   zero-extended. cmpxchg compares its expected value cut to the access's size.
 - **wait and notify.** One thread runs, as in wai. notify wakes nobody and gives 0. wait gives 1 when the value is not the one
-  expected, and 2 (timed out) when it is, because no other thread can wake it. wait on a memory that is not shared traps with
+  expected, and 2 (timed out) when it is, because no other thread can wake it; with a timeout below 0 it traps (below). wait on a memory that is not shared traps with
   "expected shared memory".
 - **Shared memories.** A shared memory is that module's ordinary memory: with one thread nothing else can see it move.
   §22.15's guess that a shared memory must be reserved at its largest size held only for several threads. An import's
@@ -17358,12 +17358,17 @@ and never linked:
   for the link's own checks.
 - **After, on the evaluator and natively.** 511 equal on each side, 0 different, 41 refused. All 41 are `imports.wast`'s link
   checks. The two unlinkable imports of another sharing are now judged and pass.
-- **Controls.** `test/core/kernel/wasm-flat-atomics.wast`: 35 verdicts on each side, and two mutants:
+- **Controls.** `test/core/kernel/wasm-flat-atomics.wast`: 45 verdicts on each side (35 before the waits below), and three mutants:
 
 | Mutant | Rule | Fails |
 |---|---|---|
 | no-align | an atomic access's alignment check left out | atomics#12 to 15, 19, 21, 26 |
 | cas-always | cmpxchg storing whatever value it found | atomics#6, 7 |
+| wait-ends | a wait with no end timed out | atomics#29, 32, 33 |
+
+**A wait with no end** (mach-silent-1224): `memory.atomic.wait32` and `wait64` whose value is the expected one and whose timeout is below 0
+trap, "endless wait with no other thread". They answered 2, timed out, which the specification never does there. A finite timeout still
+answers 2 at once.
 
 **Two stale rows** of wasm-flat-controls.txt, found by this step's controls run and the same at main 84344c22b0 (a clean checkout,
 the two mutants alone): chain-frames no longer fails deep#1, whose line a program that then dies keeps since the harness flushes a
@@ -32336,6 +32341,7 @@ so the lowering to that dialect is a renaming and the evaluator, the compiler an
 | key | holds |
 |---|---|
 | `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `u128` a vector register's, `flag` a bit, 0 or 1 |
+| `:zeros` | `{NAME BITS}`: a view `:zero` that still has a width, which `(width r)` gives (x86-64's EIZ, §46; mach-silent-1224) |
 | `:arrays` | `{NAME [CELL ...]}`: cells taken by a number, `(nth NAME n)`, an expression and a place (§46.4) |
 | `:stack` | `{:of ARRAY :top CELL :full CELL}`: an array that is a stack: the number of the one on top, and a bit for each that holds something (§46.4) |
 | `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`). `[:number N]`: a register's name that is the number N to a row (x87's `ST3`) |
@@ -32376,7 +32382,7 @@ them is refused.
 | `(atomic-load T O p)` `(rmw OP T O p x)` `(cas T O p old new)` | `flat.atomic-*`, `O` C's order; the value found |
 | `(reserve-load T O p)` `(reserve-store T O p x)` | the store's value is 0 when it is done and 1 when it is not, no other number, whatever the instruction set leaves open. A pair (`ldxp`, `stxp`) is one access of `u128` |
 | `pc`, `next` | the instruction's address, and the one after it |
-| `(case n K e ...)`, `(bits T)`, `(width r)`, `(same r s)`, `(bitmask T n)` | known when the instruction is known. `n` is a number by then. `width` is a register operand's own, 0 for none; `same` is 1 when two operands are parts of one cell; `bitmask` is arm64's logical immediate N:immr:imms, its reserved encodings refused |
+| `(case n K e ...)`, `(bits T)`, `(width r)`, `(same r s)`, `(bitmask T n)` | known when the instruction is known. `n` is a number by then. `width` is a register operand's own, 0 for none, `:zeros`' number for a register that is always 0; `same` is 1 when two operands are parts of one cell; `bitmask` is arm64's logical immediate N:immr:imms, its reserved encodings refused |
 
 A word whose operands are all numbers is a number: an immediate costs nothing.
 
@@ -33709,6 +33715,39 @@ unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processo
 `fesetround`, which sets both units, then divides in `float`, `double` and `long double`, converts by `cvtsd2si`, `cvttsd2si` and `fistp`, prints with `%.0f`, `%.3g`, `%.0Lf` and `%.25Lf`, and
 saves, resets and raises by the rest of `fenv`: 575 bytes, the processor's.
 
+### 46.10 What was read and not said (mach-silent-1224)
+
+The lifting of the three machines was read for silent defaults: an answer given where the bytes, the object or the kernel say something
+else. Twelve were cured. `arbace.kernel.asm.silent`'s rows hold them, the `:file` rows of `bin/core-kernel asm-sample`; 38 of the first
+51 fail on the code before, and seven came from the review. The others are the
+neighbours that must stay as they are.
+
+| Where | It was | It is |
+|---|---|---|
+| arm64 ADD, SUB (immediate), bits 23:22 of 10 or 11 | a shift by 24 or 36 | no instruction (llvm-mc: invalid); the encoder refuses it too |
+| amd64, `67` with no base and EIZ | a sum not cut | cut to 32 bits (`:zeros`, §44.1) |
+| amd64, `67` on BT, BTS, BTR, BTC of a register in memory | the bit's place added after the cut | added before it; the segment's base after |
+| arm64 UQSUB, UQXTN of 16-bit elements | QC as it was | set when one saturates (§47.12) |
+| amd64, `66` beside REX.W on MOVHLPS, MOVLHPS, MOVNTI, LDMXCSR, STMXCSR, LFENCE, MFENCE, SFENCE | the prefix dropped | the modifier `:data16`, which no row has: refused by name. The processor: SIGILL |
+| amd64, REX before REX2 | the REX dropped | no instruction (Intel's APX: #UD; this processor has no APX, llvm-mc takes it) |
+| an ELF32 object of the same machine (x32, ILP32, rv32), and SHT_REL | read as 64-bit, and with addends of 0 | refused by the linker and by the lifting; not `.llvm.call-graph-profile`'s SHT_REL, whose `R_*_NONE`s have no addend (clang's object with a profile) |
+| arm64 `MOVW_UABS_G0`, `G1`, `G2` | cut | held to 16, 32 and 48 bits, in ld.lld 23.1.5's words |
+| arm64 `TLSLE_LDST*_TPREL_LO12` without `_NC` | cut to 12 bits | held to them (AAELF64); our own words, as ld.lld 23 has no such type |
+| arm64, a weak symbol nobody defines, relative to the place | address 0, or out of range | BL, B, CBZ, TBZ and MOVW_PREL count from the next instruction; ADR, LDR (literal), PREL and ADRP give the place, but ADRP of a hidden or internal one address 0's page: ld.lld's bytes |
+| the system call's number (amd64, arm64), rt_sigaction's signal | 64 bits looked at | 32, as Linux does; riscv64's a7 stays whole (`mach-{amd64,arm64}-number-high.s`) |
+| an executable that is ELF32, another machine's, not ET_EXEC, with PT_INTERP or program headers of another size | loaded | refused by name, `:executable` |
+
+A table's key that nothing reads is refused as well. The decoder of amd64 (arbace.asm.amd64.decode) is unchanged: it follows llvm-mc, which
+takes the two amd64 encodings above; the lifting's front (`arbace.kernel.asm.amd64`) is where the processor's answer stands.
+
+**Compared, no difference left but those above**: 26,639 riscv64 words and 68,318 arm64 words round every row's record beside llvm-mc 23.1.5;
+13,488 random amd64 strings run on this processor (AMD EPYC 7763) and by the rows, in registers, flags, xmm, memory and PC.
+
+`bin/core-kernel asm-words [COUNT [SEED]]` is that last comparison, by hand (Python and the host's gcc; no step of the gate): COUNT strings of a
+seed (3,000 of seed 1), each one instruction run by this processor between two signals and by its row from the same state, and a wrong meaning
+put in the table (AL's write clearing RAX), which it must find. What it sets aside it counts by name: no row, a trap by name, an address
+outside its pages, a jump into the string itself.
+
 ## 47. What arm64's instructions do (CRS23 A8)
 
 `test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, and the scalar floats of S and D
@@ -34367,8 +34406,9 @@ nothing.
   - frintx: IOC on a signalling NaN, IXC when the result is not its operand;
   - fcvtzs, fcvtzu, fcvtas, fcvtms, fcvtps and their unsigned forms (`cvt-exc`): IOC for a NaN or an integral part out of range, else IXC
     when inexact (FPToFixed). The fixed-point forms scale exactly, and their own multiply raises nothing.
-- **IDC** is never set: FPCR.FZ is 0, and an MSR that sets FZ traps by name (§47.13). **QC** is held as a cell. No saturating row on main sets it yet;
-  mach-real-arm64's uqsub and uqxtn will. **FPCR's trap enables** (IOE and the rest) stay refused: an MSR of FPCR that sets one traps by
+- **IDC** is never set: FPCR.FZ is 0, and an MSR that sets FZ traps by name (§47.13). **QC** is held as a cell. UQSUB and UQXTN of 16-bit elements
+  (`v4i16`, `v8i16`: zlib's) set it when an element saturates and leave it otherwise (mach-silent-1224: they left it as it was); the other
+  saturating records have no row. **FPCR's trap enables** (IOE and the rest) stay refused: an MSR of FPCR that sets one traps by
   name.
 - **MRS and MSR of FPSR** read and write the cells (`fpsr`, `fpsr!`). Any other bit reads 0, and a write of one is lost. The judge holds
   this to the processor: its `:fpsr-rest`, FPSR's bits that no cell holds, must read 0 after every state, MSR's random operands
