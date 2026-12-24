@@ -2,7 +2,7 @@
    fewer of a 64-bit type, whose constants are converted to 32 bits (cgo-layouts-1224): cgo computed both at the declared type, against ci's and
    gcc's. And `x && x`, which Go's vet refuses in a plain function. Each row a function of its own, so that one the machine takes leaves
    the others plain. A volatile object's second read stays (twice). Controls
-   nbit-stored, switch-bits, and-or-twice and and-or-volatile. Arbace's own, EPL-1.0. */
+   nbit-wide, switch-bits, and-or-twice and and-or-volatile. Arbace's own, EPL-1.0. */
 #include <stdio.h>
 typedef unsigned long long U;
 struct s { U u33 : 33; long long i40 : 40; unsigned long u32 : 32; long i32 : 32; U u20 : 20; long long i20 : 20; long i31 : 31; U u31 : 31; };

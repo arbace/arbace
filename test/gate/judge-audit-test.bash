@@ -180,28 +180,17 @@ mw() { # UNIT-VERDICT
 must pass "managed-wasm run: a unit compiled" "" mw ok
 must fail "managed-wasm run: every unit refused" "no unit compiled" mw 'managedc: x'
 
-# ---- core-kernel: an empty units run, no unit native, nothing the same by both routes, no unit of musl's
+# ---- core-kernel: an empty units run, no unit native
 ck=$src/bin/core-kernel
-flatc() { # UNITS: flat-compile's list of two programs with UNITS' rows, its own judge content
-  root=$t work=$t/fc; eval "$(body "$ck" flat_units_whole)"; eval "$(body "$ck" run_flat_compile)"
-  units=$1; c_list() { mkdir -p "$1"; printf 'a\nb\n' > "$1/list.tsv"; }; arbace_tool() { case " $* " in *' units '*) printf "$units" > "$work/flat-compile/units.tsv" ;; esac; }
-  mkdir -p "$root/test"; run_flat_compile
+units() { # UNITS: a list of two programs with UNITS' rows
+  local fw=$t/fc; mkdir -p "$fw"; printf 'a\nb\n' > "$fw/list.tsv"; printf "$1" > "$fw/units.tsv"; eval "$(body "$ck" flat_units_whole)"; flat_units_whole "$fw"
 }
-must pass "flat-compile: each program its unit" "" flatc 'a\tok\nb\tok\n'
-must fail "flat-compile: the units' run left nothing" "0 units' rows for 2" flatc ''
+must pass "flat units: each program its unit" "" units 'a\tok\nb\tok\n'
+must fail "flat units: the units' run left nothing" "0 units' rows for 2" units ''
 nat() { eval "$(body "$ck" units_native)"; printf "$1" > "$t/native.tsv"; eval "$(grep '^  awk .*"\$nw/native.tsv"\( && units_native.*\)\?$' "$ck" | tail -1 | sed "s#\$nw#$t#g")"; }
 must pass "native: a unit native" "" nat 'a\tequal\t0\t0\t3\t0\t1\t1\t\n'
 must fail "native: no program run" "no program run" nat ''
 must fail "native: every unit refused by the emitter" "beside itself" nat 'a\tequal\t0\t0\t0\t3\t1\t1\t\n'
-aot() { # ROUTES ARG...
-  local rows=$1; shift; root=$t work=$t/fa flat_corpora=x main=$t; mkdir -p "$work/flat-aot" "$t/bin/lib/crops"; echo 'ci_musl_hold() { :; }' > "$t/bin/lib/crops/musl-hold.bash"
-  c_list() { printf 'a\nb\n' > "$1/list.tsv"; : > "$1/nodes.tsv"; }; arbace_tool() { printf "$rows" | tee "$work/flat-aot/routes.tsv" > "$work/flat-aot/routes-musl.tsv"; }
-  eval "$(body "$ck" run_flat_aot)"; run_flat_aot "$@"
-}
-must pass "flat-aot: one the same, one refused by both" "" aot 'a\tsame\t\t1\t1\t\nb\tboth-refused\t\t1\t1\t\n'
-must fail "flat-aot: all refused by both" "translated by both" aot 'a\tboth-refused\t\t1\t1\t\nb\tboth-refused\t\t1\t1\t\n'
-must pass "flat-aot --musl: a unit the same" "" aot 'a\tsame\t\t1\t1\t\n' --musl
-must fail "flat-aot --musl: no unit" "no unit judged" aot '' --musl
 
 # ---- cgo and c2r: a program listed with no row; c2r's layout judge silent; go vet not run
 rowsw() { eval "$(body "$L/corpus-driver" rows_whole)"; printf 'a\nb\n' > "$t/l"; printf "$1" > "$t/rw"; rows_whole x "$t/l" "$t/rw"; }

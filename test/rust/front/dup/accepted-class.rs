@@ -65,3 +65,63 @@ fn g12() { let s = String::from("a"); let v = vec![s.clone(), s]; for x in v { d
 fn h1(a: i32) -> i32 { let x; if a > 1 { x = 1; } else { x = 2; } let y = loop { let z = a; if z > 1 { break z; } let w; w = z; }; for i in 0..3 { let q = i; } match Some(a) { Some(n) if n > 3 => n, Some(n) | Some(n) => n + x, None => y } }
 fn h2((a, b): (i32, N), c: N) -> i32 { let (p, q); (p, q) = (a, 2); let r = &b; let N(ref s) = c; p + q + r.0 + s }
 fn h3(mut a: i32, (mut b, c): (i32, i32)) -> i32 { a = 3; b = 2; let mut d = c; d = 1; a + b + d } struct Q9 { x: i32 } impl Q9 { fn k(mut self) -> Self { self = Q9 { x: 1 }; self } }
+//# accepted-takes
+// rf: bodies
+#![allow(warnings)]
+use std::{cell::RefCell, cmp::Reverse, fmt::Display, rc::Rc};
+struct N(i32); struct Nd; fn t(_: N) {} fn r(_: &N) {} fn u(_: u32) {}
+fn main() {}
+fn a1() { let (.., z) = (1, "a", N(1)); t(z); let (x, .., y) = (N(1), 2, N(3)); t(x); t(y); for (.., w) in [(1, N(1))] { t(w); } }
+macro_rules! sw { () => { let t = Nd; }; } fn a2() { let t = 9; sw!(); println!("{t}"); let w = 3; println!("{t:>w$} {0:.w$}", 1.5); }
+macro_rules! pr { ($e:expr) => { { let t = 1; println!("{t} {}", $e); } }; } fn a3() { let t = 9; pr!(t); }
+#[derive(PartialEq, Eq)] struct Q(i32); const QA: Q = Q(1); fn a4() { let s = Q(2); println!("{}", match s { QA => 1, _ => 0 }); let z = &s; }
+mod m { const A: u32 = 81; pub fn a5() { println!("{} {}", match 81 { A => 1, _ => 0 }, size_of::<u8>() + align_of::<u16>()); assert_eq!(size_of_val(&1u8), 1); } }
+fn a6(x: impl Display, y: Option<impl Display>) {} fn a7() { a6("a", None::<u8>); a6(1, Some('c')); }
+fn a8() { let v = [vec![1], vec![2]].join(&0); let w = [[1], [2]].join(&[0, 0][..]); let a = [1u8, 2, 3]; let b = <&[u8; 3]>::try_from(&a[..]); }
+fn b1() { println!("{} {:?}", Into::<i64>::into(2i32), TryInto::<u8>::try_into(2i32).is_ok()); println!("{:?}", Reverse(1) < Reverse(2)); }
+fn b2() { let c = RefCell::new(Some(3)); let x = c.borrow().map(|x| x + 1); let y = c.borrow_mut().take(); let z = Rc::new(Some(1)).map(|x| x); }
+fn go<const K: usize>() -> [usize; K] { [K; K] } fn b3() { let [a, b, c] = go(); let [d] = go(); }
+macro_rules! bl { ($n:ident, $b:block) => { fn $n() -> i32 $b }; } bl!(b4, { 4 }); macro_rules! lb { ($l:lifetime, $b:block) => { $l: loop $b }; } fn b5() { lb!('a, { break 'a; }); }
+macro_rules! st { ($($s:stmt;)*) => { $($s;)* }; } fn b6() { st! { let a = 5; let b = a + 1; println!("{b}"); drop(a); } }
+fn b7() { let p = module_path!(); let o: Option<&str> = option_env!("ARBACE_NOT_SET_ANYWHERE"); println!("{:?}", Fd { a: 1, #[cfg(any())] b: 2 }); } #[derive(Debug)] struct Fd { a: i32 }
+fn b8() -> u8 { let x: core::primitive::u8 = std::primitive::u8::MAX; core::primitive::u8::MIN }
+fn c1() -> i32 { { return 1; 2 }; } fn c2() -> i32 { drop(return 1); } fn c3() -> i32 { let x: i32 = { loop {} }; } fn c4() -> i32 { let x = [1, return 3]; }
+fn c5(c: bool) -> i32 { let x = if c { return 1; 3 } else { return 2; 4 }; } fn c6(c: Option<i32>) -> i32 { match c { Some(x) => { return x; "a" } None => { panic!(); "b" } }; }
+fn c7(c: bool) -> i32 { if c && { return 1; true } { return 2; } let x = 'a: { if c { break 'a 1; } return 2; }; loop { if c { break; } return 1; }; let f = || -> i32 { { return 1; 2 }; }; x }
+fn c8(o: Option<i32>) -> i32 { let Some(x) = o else { return 2 }; let Some(y) = o else { if x > 1 { return 1; } else { panic!() } }; let Some(w) = o else { { return 1; 2 }; }; x }
+use std::ops::{Add, AddAssign, Deref, Index, Neg}; fn d1(a: u32, b: u32) -> u32 { a.add(b) + [1u32].iter().copied().fold(0, |a: u32, b: u32| a.add(b)) }
+fn d2(mut a: i32) -> i32 { a.add_assign(1); a.neg() + Add::add(1, 2) + (&a).add(&2) + [1, 2].into_iter().fold(0, Add::add) } fn d3(a: Vec<i32>) -> i32 { *a.index(0) + a.deref().len() as i32 }
+macro_rules! stm_sa { ($s:stmt) => { $s } } macro_rules! stm_sb { ($($s:stmt);*) => { $($s);* } } macro_rules! stm_sc { ($a:stmt, $b:stmt) => { $a; $b } }
+macro_rules! stm_sd { ($a:stmt, $b:stmt) => { $a $b } } macro_rules! stm_se { ($($s:stmt),*) => { { $($s)* } } } macro_rules! stm_sf { ($a:stmt) => { { $a; 7 } } }
+macro_rules! stm_ia { ($s:stmt) => { $s; } } macro_rules! stm_ib { ($a:stmt, $b:stmt) => { $a; $b; } } macro_rules! stm_oa { ($s:stmt) => { stm_ia!($s); } }
+macro_rules! stm_ob { ($a:stmt, $b:stmt) => { stm_ib!($a, $b); } } macro_rules! stm_oc { ($s:stmt) => { stm_ia!{$s} } } macro_rules! stm_od { ($a:stmt, $b:stmt) => { stm_ib![$a, $b]; } }
+fn se1() -> i32 { let x = 5; stm_sa!(let x = x + 1); x } fn se2() -> i32 { stm_sb!(let a = 1; let b = a + 1); b }
+fn se3() -> i32 { stm_sc!(let a = 1, let b = a + 1); stm_sc!(println!("k"), println!("l")); b } fn se4() -> i32 { stm_sd!(let a = 1, let b = a + 1); stm_sd!(println!("m"), println!("n")); b }
+fn se5() -> i32 { stm_se!(let a = 1, println!("{a}"), fn g() -> i32 { 4 }, g()) } fn se6() -> usize { stm_sa!(println!("p")); let v = [1, 2, 3]; let mut x = 1; stm_sa!(x += 1); stm_sa!(fn h() -> usize { 2 }); v.len() + x + h() }
+fn se7() -> i32 { stm_sf!(let a = 1) + stm_sf!(println!("o")) } fn sf1() -> i32 { stm_oa!(let x = 4); x }
+fn sf2() -> i32 { stm_ob!(let x = 4, println!("{}", x)); x } fn sf3() -> i32 { stm_oc!(let x = 5); stm_oc!(println!("q")); x }
+fn sf4() -> i32 { stm_od!(let mut x = 5, x += 1); x }
+//# accepted-merged
+// rf: bodies
+// where rust-takes-1224 and rust-silent-2-1224 meet: an `impl Trait` return's bounds beside `impl Trait` parameters, code after which nothing runs, fields after `..`
+#![allow(warnings)]
+use std::fmt::{Debug, Display}; use std::ops::Add; use std::collections::HashMap;
+fn m1(a: impl Display + Copy, b: impl Display + Debug) -> impl Iterator<Item = impl Display> { let _ = format!("{a}{b}"); [format!("{a}"), format!("{b}")].into_iter() }
+fn m2(a: impl Add<Output = i64> + Copy) -> impl Add<i64, Output = i64> { a + a }
+fn m2b(a: i64) -> impl Add<Output = i64> { a.add(1) }
+fn m3(x: u32) -> impl Fn(u32) -> u32 { if x == 0 { return Box::new(|a: u32| a) as Box<dyn Fn(u32) -> u32>; } Box::new(move |a: u32| a + x) }
+fn m4(b: bool) -> impl Debug + PartialEq<i32> { if b { return 1 } 2.add(1) }
+fn m5() -> Result<impl Display, Box<dyn std::error::Error>> { let n: i32 = "3".parse()?; Ok(n) }
+fn m6(v: &[u8]) -> impl Iterator<Item = (usize, &u8)> + '_ { v.iter().enumerate().filter(|(_, b)| **b != 0) }
+fn m7() -> impl IntoIterator<Item = String, IntoIter = impl Iterator<Item = String>> { vec!["a".to_string()] }
+fn m8(p: (u8, String, i32)) -> impl Into<i64> { let (.., z) = p; z }
+fn m9() -> impl Fn() -> i32 { loop { break || panic!("x") } }
+fn n1(x: Option<u8>) -> impl Copy { let Some(y) = x else { panic!() }; match y { 0 => return 3u8, _ => {} } y }
+fn n2() -> [impl Fn(i32) -> i32; 2] { fn k(a: i32) -> i32 { a } [k, k] }
+fn n3() -> impl for<'a> Fn(&'a str) -> &'a str { |s: &str| s.trim() }
+fn n4<T: Clone + 'static>(t: T) -> impl Fn() -> T { move || t.clone() }
+const fn sq(n: usize) -> usize { let mut i = 0; let mut s = 0; while i < n { s += n; i += 1; } s }
+fn n5() -> [u8; sq(3) + 2usize.pow(2)] { [0; sq(3) + 2usize.pow(2)] }
+fn n6(m: HashMap<String, (u8, i32)>) -> impl Iterator<Item = i32> { m.into_values().map(|(.., b)| b) }
+fn n7() -> i32 { let v = match 3 { 1 => "a", _ => return 5 }; v.len() as i32 }
+fn main() {}
