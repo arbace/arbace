@@ -16972,6 +16972,17 @@
            :when (and (= :tmpl (:e e)) (= :fn (:tk e)) (friend-visible? acls e))]
        (:id e)))))
 
+(defn- operator-lookup
+  "The unqualified lookup of an operator's non-member candidates: all member functions ignored ([over.match.oper]/3.2), so past every class
+  scope; none for a call, a subscript, `->` and `=`, whose candidates are the object's class's members alone ([over.call.object],
+  [over.sub], [over.ref], [over.match.oper]/3.2). (cpp-headers-4-1224: `M()(1)` in a member of B had B's own `operator()(A &&...)` as a
+  candidate, the M its first argument, and called it; std::bind's _Bind instantiated without end.)"
+  [scope ^String o ^String nm]
+  (when-not (#{"()" "[]" "->" "="} o)
+    (or (loop [s scope] (when s (or (when-not (= :class (:kind s)) (find-here s nm true)) (recur (:parent s)))))
+        (header-entities [nm])
+        (builtin-entities nm))))
+
 (defn operator-call
   "An overloaded operator's call ([over.match.oper]): the members of the first operand's class and the non-members found
   by unqualified lookup and ADL; nil when none is viable (the built-in operator then)."
@@ -16994,19 +17005,9 @@
         _ (when (and (checking?) (#{"<" ">" "<=" ">="} o) (= 2 (count args)) (>= (long *cxx-year*) 20))
             (doseq [a args :let [cid (class-id (:ty a))] :when (and cid (some-> (abi/cls cid) :complete))]
               (class-lookup cid "operator<=>")))
-        found (let [acls (adl-classes args)]
-                (filter #(friend-visible? acls %)
-                        ;; (cpp-sema-inst (6): [over.match.oper]/3.2, the non-member candidates' unqualified lookup ignores all member
-                        ;; functions, so a class scope's ambiguity among its bases' members ([class.member.lookup]/6) is none of it:
-                        ;; the lookup goes on outside the classes; cpp0x/lambda/lambda-template17.C's `+x` in C3 : C1, C2)
-                        (try (lookup (:scope ctx) nm)
-                             (catch arbace.lang.ExceptionInfo x
-                               (if (and (checking?) (= :ambiguous (:codegen/refused (ex-data x))) (re-find #"found in several base classes" (str (ex-message x))))
-                                 (let [chain (vec (take-while some? (iterate :parent (:scope ctx))))
-                                       i (last (keep-indexed (fn [i sc] (when (= :class (:kind sc)) i)) chain))
-                                       outer (when i (get chain (inc (long i))))]
-                                   (if outer (lookup outer nm) []))
-                                 (throw x))))))
+        ;; (cpp-sema-inst (6): a class scope's ambiguity among its bases' members ([class.member.lookup]/6) is none of it:
+        ;; cpp0x/lambda/lambda-template17.C's `+x` in C3 : C1, C2)
+        found (let [acls (adl-classes args)] (filter #(friend-visible? acls %) (operator-lookup (:scope ctx) o nm)))
         ;; the operator function templates found by lookup and ADL, their specializations deduced from the operands
         ;; (G4: <bits/stl_iterator.h>'s operator- of two __normal_iterators)
         tspecs (when-let [h (:call-candidates @hooks)]
@@ -17015,13 +17016,6 @@
                                                             (when (and *op-adl-enum-tmpls* (checking?)) (adl-enum-templates args nm)))))}
                          args)
                       (catch arbace.lang.ExceptionInfo _ nil)))
-        ;; (cpp-read-tail2: [over.match.oper]/3.2, the non-member candidates' unqualified lookup ignores all member functions, a
-        ;; member function template's specializations too: in a generic lambda's body, whose scope is inside its closure's, `m1()`
-        ;; of another closure had found the lambda's own call operator template, cpp1z/constexpr-lambda6.C)
-        tspecs (if (and (checking?) (some #(:cls (fnd %)) tspecs))
-                 ;; (call-candidates' metadata, its :explain, kept)
-                 (with-meta (vec (remove #(:cls (fnd %)) tspecs)) (meta tspecs))
-                 tspecs)
         frees (concat (filter #(not (:cls (fnd %))) (map :id (filter #(= :fn (:e %)) found))) (adl-fns args nm) tspecs)
         ;; (cpp-sema-ovl, the checker: [over.match.oper]/3.2, no operand of class type: a non-member function is a candidate only
         ;; when an operand of enumeration type T has a parameter of type T or reference to cv T at its position, so that no
