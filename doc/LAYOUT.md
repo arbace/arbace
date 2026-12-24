@@ -610,6 +610,7 @@ Direction:
   printed back byte for byte, its class files against the original's (`test/java/check-print.edn`; since JCV11 (b), 2026-11-08, a sub-level reported beside the pass, not counted: a test whose class files differ only by what the forms do not record passes, the difference its row's note).
 - `doc/core/GUIDE.md`: a first reading of the core (the common representation, `arbace/kernel/`, `bin/core-kernel`): what it
   is, a map of doc/core/SPEC.md, where the code lies, ten commands to run by hand, its words.
+- `doc/core/LIMITS.md`: what the core refuses by name, answers otherwise or leaves unchecked, a table a source language.
 - `doc/ALPINE.md`: the host's Alpine packages as one minimal `apk add` line (`bin/alpine-env
   world`, `check`, `simulate`), the subset Arbace uses, and what apk does not provide (jdk26u,
   TamaGo's Go, Go's module cache: only `bin/gate --full`'s vendoring checks need it). jdk26u's sources and tests by its pin
