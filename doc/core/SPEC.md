@@ -36998,6 +36998,9 @@ none, so `(const Q &)i` reads i's bytes and `static_cast<const Q &>(i)` is refus
 function binds too, and the object's volatile counts in the choice: `operator int() const` before `const volatile`'s, std::atomic's two.
 A conversion function's object of a class derived from the reference's is bound as its base ([dcl.init.ref]/5.3.2, `ref-cast-derived.cpp`), in declarations and calls too.
 
+**An element of an array that is no lvalue is an xvalue** (cpp-subscript-xvalue-1224, `subscript-xvalue.cpp`; [expr.sub]/2, CWG 1213, from C++17 on, as g++ and clang++): of a prvalue's member
+array, a moved one's, an array prvalue. The checker knew it; the code generator had an lvalue, so `f(mk().a[1])` chose f(T &) over f(T &&) and `T v = mk().a[0];` copied, in silence.
+
 **A temporary bound through `?:`** (cpp-cond-temporary-1224; silent/cond-temporary, -2, -list, -const, `cond-temporary-throw.cpp`): each arm whose value can become the
 result gives its temporary the life of the reference ([class.temporary]/6), through parentheses, casts, a comma's right side, members, `.*` and
 nested `?:`. Only one arm runs, so its destructor stands under a flag that the arm sets; a static reference's is registered in the arm. A braced
