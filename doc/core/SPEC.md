@@ -13503,7 +13503,9 @@ the library path. In the unit:
 | `(unit-loc FILE)` | `unit.scheme`, `unit.scheme-dump` |
 
 An operation in a region without one answers by the operation around it (§38.4). `if`, `set!`, a reference and a constant have none of their own: psyntax gives
-their builders no source. The lifting makes both tables again from the operations, so the judge's bytes hold the places too. A dump without the tables lowers as
+their builders no source. A part of a macro's template that holds no
+pattern variable has the template's own place, where its text stands: a fault there names the macro's definition, not its use. What a program's `(include FILE)`
+brings in has none (a library's has). The lifting makes both tables again from the operations, so the judge's bytes hold the places too. A dump without the tables lowers as
 before, into a unit without places. In 14 programs (managed-sample, managed-compile, tools/oneshot's gen, test/scheme/srfi's 11) the dump without its two tables
 is the plain dump, byte for byte; 18,060 applications and lambdas have a place, 28,047 none (libraries' macros mostly).
 
