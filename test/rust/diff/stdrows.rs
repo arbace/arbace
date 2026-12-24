@@ -231,6 +231,51 @@ fn sp_b(x: &str) -> i32 { const A: &str = "aa"; match x { A => 1, "b" => 2, _ =>
 fn sp_c(x: (u8, &str)) -> i32 { const A: (u8, &str) = (1, "aa"); match x { A => 1, (2, "zz") => 2, _ => 3 } }
 }
 
+// std's functions have Fn too (their ABI is written), `|x| n += x` with x an integer only later is builtin (gen.py's calls)
+mod items {
+use std::rc::Rc;
+fn id(x: i32) -> i32 { x }
+fn a1() -> i32 { let f = Box::new(id); (&f)(1) }
+fn a2() -> i32 { let f = &&id; f(1) + (&&f)(2) }
+fn a3() -> i32 { let f = &&&(id as fn(i32) -> i32); f(1) }
+fn a4() -> i32 { let f = Rc::new(Rc::new(id)); f(1) + (&f)(2) + (&&f)(3) }
+fn a5() -> i32 { let f = &&&|x: i32| x + 1; f(1) + (&f)(2) }
+fn a6() -> i32 { let f = Rc::new(&&id); f(1) }
+fn a7() -> i32 { let mut n = 3; let mut f: Box<dyn FnMut(i32) -> i32> = Box::new(|x| { n += x; n }); f(1); f(1) }
+fn a8() -> i64 { let mut n = 3; let mut g = |x| { n += x; n = n + x; n -= x * 2; n }; g(1i64); let mut m = 0; m += 1; m = m << 2; g(m) }
+fn a9() { let mut v = vec![1, 2]; let mut s = 0; v.iter().for_each(|x| s += x); v.iter_mut().for_each(|x| *x += 1); let t: u8 = (0..3).fold(0, |mut a, b| { a += b; a }); let u = [1u8, 2].iter().fold(0u8, |mut a, b| { a += *b; a }); let mut k = 7; let mut fs: Vec<Box<dyn FnMut(u16)>> = vec![]; fs.push(Box::new(|q| k ^= q)); }
+fn b1(b: bool) -> i64 { let f = Box::new(i64::from); let g = &&i32::wrapping_abs; let h: i32 = (&&g)(-3); let k = if b { id } else { i32::wrapping_abs }; let l = [id, i32::wrapping_neg]; f(2i32) + (&f)(k(l[1](h))) as i64 }
+}
+
+// a literal's Box is unsized (its integer variable is no unknown type), a merged return reference's region (gen.py's breaks)
+mod lits {
+use std::fmt::Debug;
+fn bb<T>(t: T) -> T { t }
+fn g1(x: i32) -> i32 { x } fn g2(x: i32) -> i32 { x - 5 }
+fn d1(c: i32) -> Box<dyn Fn(i32) -> i32> { if c > 1 { return Box::new(g2); } Box::new(move |x| x * c) }
+fn d2(c: i32) -> Box<dyn Debug> { { if c > 1 { return Box::new(1); } Box::new('c') } }
+fn d3(c: i32) -> Vec<Box<dyn Debug>> { if c == 1 { return vec![Box::new(1), Box::new('x')]; } vec![] }
+fn d4(c: i32) -> Vec<Box<dyn Debug>> { vec![Box::new(1), Box::new('x')] }
+fn d5(s: &String) { let f = || -> &dyn Debug { s }; f(); }
+fn d6(c: i32) { let f = || -> &i32 { &c }; f(); }
+fn d7(c: i32) { let f = || -> &[i32] { &[1, 2] }; f(); let g = || -> &[i32] { if c > 2 { &[1, 2] } else { &[] } }; g(); }
+fn d8<'a>(v: &'a Vec<i32>, c: i32) -> &'a [i32] { if c > 1 { return &[7, 8, 9][1..]; } if c > 0 { return &[1, 2]; } v }
+fn d9<'a>(v: &'a Vec<i32>, c: i32) -> &'a [i32] { if c > 1 { return &[7, 8, 9][1..]; } if c > 0 { v } else { v.as_slice() } }
+fn e1(c: i32) { let r: fn(i32) -> i32 = if c == 1 { 'l1: loop { if c > 2 { break 'l1 ('l2: loop { if c > 3 { break 'l2 (i32::wrapping_neg); } break (g1); }); } break (g2); } } else { g2 }; }
+fn e2(c: i32) { let r: Vec<Box<dyn Debug>> = loop { if c > 1 { break vec![Box::new(1), Box::new('x')]; } break vec![]; }; }
+fn e3(c: i32) { let r: Vec<Box<dyn Debug>> = match c { 0 => vec![Box::new(1), Box::new('x')], 1 => { vec![] } _ => vec![Box::new(3)] }; }
+fn e4(v: &Vec<i32>, s: &String, c: i32) { let r: &[i32] = loop { if c > 1 { break &[7, 8, 9][1..]; } if c > 0 { break &[]; } break v; }; let q: &dyn Debug = loop { if c > 1 { break s; } if c > 0 { break &1; } break v; }; }
+fn e5(v: &Vec<i32>, s: &String, c: i32) { let q: &dyn Debug = 'a: { if c > 1 { break 'a s; } if c > 0 { break 'a &c; } v }; let z: &dyn Debug = if c > 3 { s } else { v }; let y: &dyn Debug = match c { 0 => s, 1 => &c, _ => v }; }
+fn e6(s: &String, c: i32) { let f = || -> &dyn Debug { if c > 1 { return s; } if c > 2 { return &1; } &c }; f(); }
+fn e7(s: &String, c: i32) { let f = || -> &str { if c > 1 { return s; } 'a: { if c > 2 { break 'a "x"; } s } }; f(); }
+fn e8(c: i32) { let f = || -> Box<dyn Fn(i32) -> i32> { if c > 1 { return Box::new(g2); } Box::new(move |x| x * c) }; f(); }
+trait One { fn sz(&self) -> usize; } impl One for u8 { fn sz(&self) -> usize { std::mem::size_of_val(self) } }
+trait Two<T> { fn two(&self, t: T); } impl Two<u8> for i64 { fn two(&self, t: u8) {} } impl Two<u16> for i64 { fn two(&self, t: u16) {} }
+fn h1() { let b: Box<dyn One> = Box::new(1); b.sz(); let r: &dyn One = &2; r.sz(); let v: Vec<Box<dyn One>> = vec![Box::new(1), Box::new(3)]; }
+fn h2() { let b: std::rc::Rc<dyn Debug> = std::rc::Rc::new(1.5); let x: Box<dyn Two<u8>> = Box::new(5); x.two(3); let p: *const dyn Debug = &1 as *const i32; let q: Box<dyn Debug> = Box::new(None::<u8>.map_or(1, |x| 2)); }
+fn h3() { let x = 7; let b: Box<dyn Debug> = Box::new(x); let y: u8 = x; let z = 9; let r: &dyn Debug = &z; let w: i64 = z; let m: Option<Box<dyn Debug>> = Some(Box::new(4)); }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 fn main() {
     let v = vec![1, 2];
