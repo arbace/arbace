@@ -2068,7 +2068,8 @@
       ;; in CoerceMany's LUB (use_lub) the autoref'd type's region is the GLB of the previous type's and the new one's: a
       ;; no-op when the previous type's is 'static or the new one's own
       (and (= :ref (first f)) (= :ref (first t)) (= (nth f 2) (nth t 2)) (not (nth f 2))
-           (or (and (= (second f) (second t)) (not= [:re-erased] (second f)))
+           (or (some-> (:exact (meta from)) (identical? to))
+               (and (= (second f) (second t)) (not= [:re-erased] (second f)))
                (and *use-lub* (= [:re-static] (second t))))
            ;; RF13b: only when the types are the same (`self` of type &&T returned as &T, the elided region its own, is
            ;; deref-coerced: `&(*(*_1))`)
@@ -2178,8 +2179,8 @@
   the first was taken for both"
   [prev ty]
   (let [p (shallow prev) t (shallow ty)]
-    (when (and (vector? p) (vector? t) (#{:fndef :closure} (first p)) (#{:fndef :closure} (first t)) (not= [(first p) (second p)] [(first t) (second t)])
-               (not= *fault* "rf-one-function"))
+    (when (and (vector? p) (vector? t) (#{:fndef :closure} (first p)) (#{:fndef :closure} (first t)) (not= *fault* "rf-one-function")
+               (not (and (= [(first p) (second p)] [(first t) (second t)]) (try-unify p t))))
       (refuse-call! "E0308: mismatched types: two functions or closures where one type was inferred"))))
 
 (defn- break-target
@@ -2187,6 +2188,28 @@
   so that `let f: fn(i32) -> i32 = loop { if b { break g } break h }` gives either function; else nil, the first one's type"
   [expected]
   (when (and expected (not (tvar? (shallow expected))) (not= *fault* "rf-break-first")) expected))
+
+(defn- break-region!
+  "The breaks' merged type after one more value of type T, TO their target, EXACT an atom on it: true while its region is TO's own (coerce_to_ref's
+  value: the first is coerced to TO; in LUB mode the GLB of the two regions, TO's for a 'static one and for TO's own, a new one else)"
+  [exact t to]
+  (let [t (shallow t) o (shallow to)]
+    (swap! exact #(cond (or (nil? %) (= *fault* "rf-break-region")) true
+                        (not %) false
+                        ;; (one unsized, or dereferenced further, `&String` to `&str`, has a region of its own)
+                        :else (or (not= :ref (first o)) (not= :ref (first t))
+                                  (and (= (deep (nth t 3)) (deep (nth o 3)))
+                                       (or (= [:re-static] (second t)) (and (= (second t) (second o)) (not= [:re-erased] (second o))))))))))
+
+(defn- broken-type
+  "The type of a loop or a labeled block whose breaks' target is TO: TO itself while EXACT, which coerced to TO is left alone (coerce! knows it by
+  the metadata), a shared reference of a new region else, reborrowed there; a mutable one is always"
+  [exact to]
+  (let [o (shallow to)]
+    (cond (not= :ref (first o)) to
+          (and @exact (not (nth o 2))) (with-meta o {:exact to})
+          (= [:re-static] (second o)) to
+          :else (assoc o 1 [:re-erased]))))
 
 (defn- ret-coerce!
   "RF13e: the return coercion (ret_coercion, a CoerceMany): the first expression (a `return`'s or the body's) coerced to
@@ -2794,36 +2817,48 @@
 (defn- box-ty? [t] (and (= :adt (first t)) (= "alloc::boxed::Box" (second t))))
 
 (declare param-fn-bound)
-(defn- boxed-call
-  "What a call of a Box of T is, `impl<Args, F: Fn<Args> + ?Sized> Fn<Args> for Box<F>` and its FnMut and FnOnce kin: [TRAIT ARGS OUTPUT]"
+(defn- fn-impl
+  "try_overloaded_call_traits: the Fn trait a value of type T is called through, Fn before FnMut before FnOnce, as [TRAIT ARGS OUTPUT]; nil when it
+  has none: a safe Rust function item or pointer and a closure (its kind taken as Fn), a trait object, a parameter and an opaque type by
+  their bounds, a Box by what it holds (`impl Fn for Box<F>`), a reference by what it is to (`impl Fn for &F`, `impl FnMut for &mut F`)"
   [t]
-  (let [t (shallow t)]
+  (let [t (shallow t) output "core::ops::function::FnOnce::Output"
+        sig (fn [{:keys [inputs output]}] ["core::ops::function::Fn" [:tuple (vec inputs)] output])
+        plain (fn [s] (or (= *fault* "rf-fn-any") (and (not= :unsafe (:safety s)) (nil? (:abi s)))))]
     (case (first t)
-      (:fndef :fnptr :closure) (let [{:keys [inputs output]} (case (first t) :fndef (sig-of t) :fnptr (erase (second t)) (closure-sig t))]
-                                 ["core::ops::function::Fn" [:tuple (vec inputs)] output])
+      :closure (sig (closure-sig t))
+      :fndef (when (plain (c/fndef-sig (second t))) (sig (sig-of t)))
+      :fnptr (when (plain (second t)) (sig (erase (second t))))
       :dyn (let [{:keys [principal projections]} (second t)]
              (when (and principal (fn-traits (first principal)))
-               [(first principal) (shallow (first (second principal)))
-                (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
+               [(first principal) (shallow (first (second principal))) (some (fn [[ad _ term]] (when (= output ad) term)) projections)]))
       :param (some (fn [[tr out]] [(first tr) (first (second tr)) out]) (param-fn-bound t))
-      :adt (when (box-ty? t) (boxed-call (first (nth t 2))))
+      (:opaque :ext-opaque) (let [cs (opaque-clauses t)
+                                  tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
+                                  out (some (fn [c] (when (and (= :proj (first c)) (= output (second c))) (nth c 3))) cs)]
+                              (when tr [(first tr) (second (second tr)) out]))
+      :adt (when (box-ty? t) (fn-impl (first (nth t 2))))
+      :ref (when-let [[tr targs out] (fn-impl (nth t 3))]
+             (cond (not (nth t 2)) (when (= tr "core::ops::function::Fn") [tr targs out])
+                   (#{"core::ops::function::Fn" "core::ops::function::FnMut"} tr) ["core::ops::function::FnMut" targs out]))
       nil)))
 
 (defn- check-call [e expected]
   (let [callee (:func e)
         ft (shallow (check-expr callee nil))
-        ;; try_overloaded_call_step: a function item, a pointer or a closure behind one reference is called itself
-        ;; (rust-front-diff-3-1223: and behind an overloaded deref, `Rc<fn(i32) -> i32>`; a Box, a reference after the first step, a trait
-        ;; object and a parameter on the way have an `Fn` of their own, below)
-        steps (when (and (#{:ref :adt} (first ft)) (not= *fault* "rf-box-called")) (vec (rest (autoderef ft))))
-        ways (loop [ts steps acc (if (box-ty? ft) nil [])]
-               (when (and acc (seq ts))
-                 (let [t (shallow (first ts))]
-                   (cond (#{:fndef :fnptr :closure} (first t)) (conj acc t)
-                         (and (= :adt (first t)) (not (box-ty? t))) (recur (rest ts) (conj acc t))
-                         :else nil))))
-        through (peek (or ways []))
-        _ (when through (adjust! callee (mapv (fn [t] ["Deref" t]) ways)))
+        ;; try_overloaded_call_step, along autoderef's steps: a function item, a pointer or a closure is called itself (after its
+        ;; dereferences: `&f`, `Rc<fn(i32) -> i32>`, `Box<Rc<fn(i32) -> i32>>`), a reference at the first step is passed over, and any
+        ;; other step is called through its Fn trait where it has one (`impl FnMut for &mut F`: trace_fn's `cb(&cx)`, cb `&mut &mut dyn FnMut`)
+        steps (when-not (#{:fndef :fnptr :closure} (first ft)) (vec (autoderef ft)))
+        hit (when-not (and (= *fault* "rf-box-called") (box-ty? ft))
+              (first (keep-indexed (fn [i st]
+                                     (let [st (shallow st)]
+                                       (cond (and (pos? i) (#{:fndef :fnptr :closure} (first st))) [i st nil]
+                                             (and (zero? i) (= :ref (first st))) nil
+                                             :else (when-let [im (fn-impl st)] [i st im]))))
+                                   (if (= *fault* "rf-fn-behind") (take 2 steps) steps))))
+        through (when (and hit (nil? (nth hit 2))) (second hit))
+        _ (when through (adjust! callee (mapv (fn [t] ["Deref" t]) (take (first hit) (rest steps)))))
         ft (or through ft)]
     (case (first ft)
       :fndef (let [{:keys [inputs output]} (sig-of ft)
@@ -2858,60 +2893,10 @@
       :fnptr (let [{:keys [inputs output]} (second ft)]
                (check-args! (map vector (:args e) (concat inputs (repeat nil))))
                (erase output))
-      ;; try_overloaded_call_traits: a parameter with a Fn bound, a trait object of one, through its reference (the callee
-      ;; autoref'd for Fn and FnMut)
-      (let [steps (autoderef ft)
-            hit (some (fn [[i st]] (let [st (shallow st)]
-                                     (cond ;; a Box of a Fn trait object: the Box's own Fn impl (`impl<F: Fn<A> + ?Sized> Fn<A> for Box<F>`)
-                                           (and (= :adt (first st)) (= "alloc::boxed::Box" (second st)) (= :dyn (first (shallow (first (nth st 2))))))
-                                           (let [d (shallow (first (nth st 2))) {:keys [principal projections]} (second d)]
-                                             (when (and principal (fn-traits (first principal)))
-                                               [i st (first principal) (shallow (first (second principal)))
-                                                (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
-                                           (= :dyn (first st)) (let [{:keys [principal projections]} (second st)]
-                                                                 (when (and principal (fn-traits (first principal)))
-                                                                   [i st (first principal) (shallow (first (second principal)))
-                                                                    (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
-                                           ;; rust-front-diff-3-1223: a Box of a function item, a pointer or a closure: the same impl (the box
-                                           ;; itself was called as the function, and moved)
-                                           ;; (a parameter with its bound's trait, a Box again by what is in it)
-                                           (and (box-ty? st) (not= *fault* "rf-box-called") (boxed-call (first (nth st 2))))
-                                           (into [i st] (boxed-call (first (nth st 2))))
-                                           (= :param (first st)) (some (fn [[tr out]] [i st tr (first (second tr)) out]) (param-fn-bound st))
-                                           ;; an opaque type's Fn bound
-                                           (#{:opaque :ext-opaque} (first st))
-                                           (let [cs (opaque-clauses st)
-                                                 tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
-                                                 out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)]
-                                             (when tr [i st (first tr) (second (second tr)) out]))
-                                           ;; queue 600e: a reference after the first step (try_overloaded_call_step skips one only at
-                                           ;; step 0) to a Fn trait object or parameter: the reference's own impl, `impl FnMut for &mut F`
-                                           ;; (F: FnMut) or `impl Fn for &F` (F: Fn): trace_fn's `cb(&cx)`, cb `&mut &mut dyn FnMut`,
-                                           ;; calls `<&mut dyn FnMut as FnMut>::call_mut`, not the vtable
-                                           (and (pos? i) (= :ref (first st)))
-                                           (let [mut? (nth st 2)
-                                                 ;; (`&&f`: `impl Fn for &F` again, down to what is called)
-                                                 inner (loop [t (shallow (nth st 3))] (if (and (= :ref (first t)) (not (nth t 2))) (recur (shallow (nth t 3))) t))
-                                                 [t targs out] (cond (box-ty? inner) (boxed-call inner)
-                                                                     (= :dyn (first inner))
-                                                                     (let [{:keys [principal projections]} (second inner)]
-                                                                       (when (and principal (fn-traits (first principal)))
-                                                                         [(first principal) (shallow (first (second principal)))
-                                                                          (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
-                                                                     (= :param (first inner))
-                                                                     (some (fn [[tr out]] [(first tr) (first (second tr)) out]) (param-fn-bound inner))
-                                                                     (#{:fndef :fnptr :closure} (first inner))
-                                                                     (let [{:keys [inputs output]} (case (first inner) :fndef (sig-of inner) :fnptr (erase (second inner)) (closure-sig inner))]
-                                                                       ["core::ops::function::Fn" [:tuple (vec inputs)] output]))
-                                                 trn (cond (nil? t) nil
-                                                           (not mut?) (when (= t "core::ops::function::Fn") t)
-                                                           (#{"core::ops::function::Fn" "core::ops::function::FnMut"} t) "core::ops::function::FnMut")]
-                                             (when trn [i st trn targs out]))
-                                           :else nil)))
-                      (map-indexed vector steps))]
-        (if-let [[i st tr targs out] hit]
-          (let [ins (if (= :tuple (first (shallow targs))) (second (shallow targs)) [])
-                trn (if (vector? tr) (first tr) tr)]
+      ;; try_overloaded_call_traits: a step with a Fn trait, the callee autoref'd for Fn and FnMut
+      (do
+        (if-let [[i st [trn targs out]] hit]
+          (let [ins (if (= :tuple (first (shallow targs))) (second (shallow targs)) [])]
             ;; RF10: the overloaded call's trait method (THIR's method_callee: `<F as FnOnce<(A,)>>::call_once`)
             (note! e :fn-call [trn st targs])
             (adjust! (:func e) (vec (concat (for [x (rest (take (inc i) steps))] ["Deref" x])
@@ -3802,12 +3787,15 @@
                        unit)
           :block (if (:label e)
                    ;; a labeled block: its tail and its breaks' values coerced to one type
-                   (let [brk (atom nil)
+                   (let [brk (atom nil) exact (atom nil)
                          to (break-target expected)
-                         t (binding [*loops* (cons {:label (:label e) :brk brk :to to :block? true} *loops*)] (check-block (:block e) expected))]
+                         t (binding [*loops* (cons {:label (:label e) :brk brk :to to :exact exact :block? true} *loops*)] (check-block (:block e) expected))
+                         tail (:expr (:block e))]
+                     (when (and to @brk tail) (break-region! exact (or (get-in (some-> *extra* deref) [(:hir-id tail) :ty]) t) to))
                      (cond (nil? @brk) t
+                           (and to @brk) (broken-type exact to)
                            (= [:never] (shallow t)) @brk
-                           :else (do (unify t @brk) (if to @brk t))))
+                           :else (do (one-function! @brk t) (unify t @brk) t)))
                    (check-block (:block e) expected))
           ;; queue 600d: the branches checked with try_structurally_resolve_and_adjust_for_branches' expectation (resolved before
           ;; the then branch; an unresolved variable none), so `let x = if .. { &a } else if .. { &b } ..`'s inner `if` has a type
@@ -3824,16 +3812,17 @@
                     (lub! [[(:then e) tt] [(:else e) et]] bx))
                   (do (coerce! (:then e) tt unit) unit)))
           ;; the enclosing breakable scopes (loops, labeled blocks) by label: a `break` without one leaves the innermost loop
-          :loop (let [brk (atom nil)]
-                  (binding [*loops* (cons {:label (:label e) :brk brk :to (break-target expected)} *loops*)]
+          :loop (let [brk (atom nil) exact (atom nil) to (break-target expected)]
+                  (binding [*loops* (cons {:label (:label e) :brk brk :to to :exact exact} *loops*)]
                     (check-block (:block e) unit))
-                  (or @brk (if (= :while (:source e)) unit [:never])))
+                  (or (when (and @brk to) (if (some? @exact) (broken-type exact to) @brk)) @brk (if (= :while (:source e)) unit [:never])))
           :break (let [target (if-let [l (:label e)] (some #(when (= l (:label %)) %) *loops*) (some #(when-not (:block? %) %) *loops*))
                        b (:brk target)]
                    (when-let [x (:expr e)]
                      (let [t (check-expr x (or (:to target) (some-> b deref)))] (when b
                                                                                 (if-let [to (:to target)]
-                                                                                  (do (coerce! x t to) (reset! b (let [s (shallow to)] (if (and (= :ref (first s)) (not= [:re-static] (second s))) (assoc s 1 [:re-erased]) to))))
+                                                                                  (do (binding [*use-lub* (boolean @(:exact target))] (coerce! x t to))
+                                                                                      (break-region! (:exact target) t to) (reset! b to))
                                                                                   (if @b (do (one-function! @b t) (coerce! x t @b)) (reset! b t))))))
                    (when (and b (not @b)) (reset! b unit))
                    [:never])

@@ -1140,6 +1140,7 @@
   expression where that is a literal or a negated one, {:scalar [BITS SIZE]} by const evaluation of its body; nil else"
   nil)
 
+(def ^:dynamic *pattern-literal* false)   ; a pattern's string is a type system constant (a valtree): its allocation is none of the body's text
 (declare pat-expr-const)
 (defn- literal-pattern
   "The pattern of the literal expression X (negated too) of type TY; M the metadata of a constant's node"
@@ -1157,7 +1158,7 @@
                    {:k :array :ty pt :len (count elts) :prefix elts :slice nil :suffix []}
                    {:k :slice :ty pt :prefix elts :slice nil :suffix []})
           (= :ref (first ty)) (hash-map :k :deref :ty ty :sub)))
-      (let [c (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty))]
+      (let [c (binding [*pattern-literal* (not= tc/*fault* "rf-pattern-alloc")] (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty)))]
         ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
         (if (= :ref (first ty))
           {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
@@ -1636,7 +1637,7 @@
     (let [k (vec bytes)
           id (or (get-in @*allocs* [:ids k])
                  (let [i (:next @*allocs*)] (swap! *allocs* #(-> % (assoc-in [:ids k] i) (update :next inc))) i))]
-      (upd! update :allocs-used (fnil conj #{}) id)
+      (upd! update (if *pattern-literal* :allocs-pattern :allocs-used) (fnil conj #{}) id)
       id)))
 
 (declare static-bytes)
@@ -1786,7 +1787,7 @@
                  c (long (if (str/starts-with? sym "\\") (.codePointAt ^String (unesc-char sym) 0) (.codePointAt sym 0)))]
              (int-const c t))
     ("Str" "StrRaw") (let [v (or (:value lit) (if (= "Str" (str (:lit-kind lit))) (str-unescape (str (:symbol lit))) (str (:symbol lit))))]
-                       [:const (str "const " (str-debug v)) t (list 'raw-str (intern-alloc! (map #(bit-and (long %) 0xff) (.getBytes ^String v "UTF-8"))))])
+                       [:const (str "const " (str-debug v)) t (list* 'raw-str (intern-alloc! (map #(bit-and (long %) 0xff) (.getBytes ^String v "UTF-8"))) (when *pattern-literal* '(pattern)))])
     ("ByteStr" "ByteStrRaw")
     (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))]
       [:const (str "const b\"" (apply str (map escape-ascii bs)) "\"") t (list 'raw-bytes (intern-alloc! bs))])
@@ -3896,8 +3897,8 @@
                        (and (map? (:node d)) (= :const (get-in (:node d) [:header :constness]))) :const-fn
                        :else nil)
      ;; the allocations' texts and their pointers (a body's are its constants' allocations, transitively)
-     :alloc-texts (when *allocs* (into {} (for [id (:allocs-used s)] [id (alloc-text-of id)])))
-     :alloc-deps (when *allocs* (into {} (for [id (:allocs-used s)] [id (vec (keep :ptr (filter map? (let [b (get-in @*allocs* [:static-bytes id])] (when (sequential? b) b)))))])))
+     :alloc-texts (when *allocs* (into {} (for [id (into (set (:allocs-used s)) (:allocs-pattern s))] [id (alloc-text-of id)])))
+     :alloc-deps (when *allocs* (into {} (for [id (into (set (:allocs-used s)) (:allocs-pattern s))] [id (vec (keep :ptr (filter map? (let [b (get-in @*allocs* [:static-bytes id])] (when (sequential? b) b)))))])))
      ;; queue 828 (after-tag 52): each static allocation's static by its def path (def_path_str, `tu::tu_x`), the text naming an
      ;; evaluated one by its name alone: build-run finds the static by it (two modules' statics of one name, c2r's STR_0)
      :alloc-statics (when *allocs* (let [used (set (:allocs-used s))]
