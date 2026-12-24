@@ -1220,11 +1220,29 @@
 
 (declare flex-extra int-of)
 
+(defn- room-align
+  "c-align16-1224: the alignment an array, a structure or a union has from its size, as gcc on x86-64 (1 for any other type). A
+  static one (STATIC): 32 for 32 bytes or more, 16 for 16, 8 for 8 (ix86_data_alignment), but 16 at most in a thread's storage
+  (:tls). An automatic one: 16 for 16 or more (ix86_local_alignment). The psABI promises the arrays' 16 (3.1.2). ci's one layout is
+  both hosts'. CI_ALIGN_MUTANT=room: 1."
+  ^long [t static]
+  (if (or (not (contains? #{:array :struct :union} (:k (under t)))) (= "room" (System/getenv "CI_ALIGN_MUTANT")))
+    1
+    (let [n (long (or (try (size-of t) (catch Exception _ nil)) 1))]
+      (cond (and static (not= :tls static) (>= n 32)) 32
+            (>= n 16) 16
+            (and static (>= n 8)) 8
+            :else 1))))
+
 (defn- obj-align
   "An object's alignment: its type's, raised by its alignment specifiers (the checker's :c/declared-align, 6.7.6;
-  queue 173) and its declarations' aligned attributes (the checker's :dalign, gcc's DECL_ALIGN)."
-  ^long [e t]
-  (max (long (align-of t)) (long (or (:c/declared-align (:m e)) 1)) (long (or (:dalign e) 1))))
+  queue 173), its declarations' aligned attributes (the checker's :dalign, gcc's DECL_ALIGN) and its size (room-align), which a
+  static object's own specifier or attribute puts out of force, lower ones too (gcc's DECL_USER_ALIGN)."
+  ^long [e t static]
+  (let [own [(:c/declared-align (:m e)) (:dalign e)] user (reduce max 1 (map long (remove nil? own)))]
+    (max (long (align-of t)) (long user) (if (and static (some some? own)) 1 (room-align t static)))))
+
+(defn- static-kind "room-align's STATIC of a static object's entry e." [e] (if (:thread_local (:m e)) :tls true))
 
 (defn- rounded-up
   "The address node a rounded up to the alignment al (a itself when al is nil)."
@@ -1255,7 +1273,7 @@
   "The static of a block's static object e of type t, its key the entry's own (each use finds it), its name the item's count's (queue
   885, anon-static)."
   [e t init]
-  (static-idx [:local (:id e)] (+ (size-of t) (flex-extra t init)) (obj-align e t)
+  (static-idx [:local (:id e)] (+ (size-of t) (flex-extra t init)) (obj-align e t (static-kind e))
               (let [c (contains? (chk/quals t) :const)]
                 (if (and (:thread_local (:m e)) (not c)) :tls c))
               ;; a labelled one its label's, whichever function names it first
@@ -1269,10 +1287,10 @@
               (:static (:m e)) {:loc :static :idx (local-static-idx e t init)}
               (or (and (= :array (:k (unq t))) (:vla (unq t))) (var-size? t))
               (cond-> {:loc :vla :slot (new-slot! :i) :size (new-slot! :i)}
-                (> (obj-align e t) 16) (assoc :align-up (obj-align e t))
+                (> (obj-align e t false) 16) (assoc :align-up (obj-align e t false))
                 ;; a VLA a nested function uses (CS321 (a)): its address mirrored in the frame's memory
                 (contains? (:addressed @*f*) (:name e)) (assoc :mirror (frame-alloc! 8 8)))
-              (addressed? (:name e) t) (frame-loc! (size-of t) (obj-align e t))
+              (addressed? (:name e) t) (frame-loc! (size-of t) (obj-align e t false))
               :else (case (kind t)
                       :f {:loc :slot-f :k (new-slot! :f)}
                       {:loc :slot-i :k (new-slot! :i)}))]
@@ -1333,7 +1351,7 @@
   [e]
   (let [t (:t e)
         n (max 1 (or (try (size-of t) (catch Exception _ nil)) 1))]
-    (try [n (obj-align e t)] (catch Exception x [nil nil (str (.getName (class x)) ": " (.getMessage x))]))))
+    (try [n (obj-align e t (static-kind e))] (catch Exception x [nil nil (str (.getName (class x)) ": " (.getMessage x))]))))
 
 (defn- nested-fn
   "The nested function registered for the entry e: by the checker's key of it (:nfn, its declarations' and its definition's), so
@@ -1470,7 +1488,7 @@
         (sph l))
     (or (.get ^HashMap (:statics *p*) [:obj k])
         ;; not defined by any unit: a weak reference's (address 0), or one the linker defines
-        (let [i (static-idx [:obj k] (max 1 (or (try (size-of t) (catch Exception _ nil)) 1)) (obj-align e t) false)]
+        (let [i (static-idx [:obj k] (max 1 (or (try (size-of t) (catch Exception _ nil)) 1)) (obj-align e t (static-kind e)) false)]
           (.add ^ArrayList (:undefined *p*) (undefined-at i k))
           i)))))
 
@@ -2784,7 +2802,9 @@
         ;; (thread.go's block: each thread its own bytes, a new thread's from the static initializers; c23-complit-4)
         tls? (boolean (:thread_local (meta f)))
         static? (or (:static (meta f)) tls? (nil? *f*) *static-init*)
-        al (max (long (align-of t)) (long (or (:declared-align r) 1))) ; (its type name's alignment specifiers)
+        ;; (its type name's alignment specifiers; an object's room, as obj-align's)
+        al (max (long (align-of t)) (long (or (:declared-align r) 1))
+                (if (and static? (:declared-align r)) 1 (room-align t (if tls? :tls static?))))
         a (if static?
             (let [[k nm] (anon-static :clit "clit")]
               (list 'g (static-idx k (+ (size-of t) (flex-extra t (apply list 'init els))) al (if tls? :tls false) nm)))
@@ -7345,7 +7365,7 @@
                                 t (:t e)
                                 open (and (not has-init) (open-array? t))
                                 sz (try {:size (if open (max 1 (size-of (:of (under t)))) (max 1 (+ (size-of t) (flex-extra t (when has-init (nth f 2))))))
-                                         :align (obj-align e t)
+                                         :align (obj-align e t (static-kind e))
                                          :ro (let [c (boolean (and (contains? (chk/quals t) :const) has-init))]
                                                (if (and (:thread_local (meta (second f))) (not c)) :tls c))}
                                         (catch Exception x {:ex (ex-of x)}))]
@@ -7950,7 +7970,7 @@
                            (let [t (:t e)
                                  ro (let [c (and (contains? (chk/quals t) :const) init)]
                                       (if (and (:thread_local (meta (second f))) (not c)) :tls c))]
-                             [(if open (max 1 (size-of (:of (under t)))) (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2)))))) (obj-align e t) ro]))))]
+                             [(if open (max 1 (size-of (:of (under t)))) (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2)))))) (obj-align e t (static-kind e)) ro]))))]
           (let [size (reduce max (map first places)) al (reduce max (map second places)) ro (nth (first places) 2)
                 ix (static-idx [:obj k] size al ro)]
             (section-member! (:section d) ix size al (ro-code ro) (str (if (vector? k) (last k) k))

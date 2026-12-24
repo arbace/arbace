@@ -3768,10 +3768,12 @@ bit for bit. What stays apart:
   file-scope objects, as the link meets them: 1 3 5 4 2 where gcc has 1 2 3 4 5) or an `extern` declaration comes first (gcc's place is the
   declaration's). A definition the link does not take (a weak one another unit's overrides) keeps its bytes there under no name. An object alias
   of a member is the member's place in the block. A section named on any of the unit's file-scope declarations is the definition's.
-- The limit: ci does not apply gcc's DATA_ALIGNMENT on x86-64. gcc aligns an aggregate of 16 bytes or more at 16 bytes, and one of 32 or
-  more at 32 at least, unless the user gave its alignment. A section of such objects without `aligned` is packed closer than gcc packs it
-  (adfca's s1 and s8: 24-byte structures, `char[20]`, a 40-byte structure), and a walk from `__start_` meets them where gcc's walk meets
-  padding. ci places its plain statics the same way. With `aligned (8)`, the linker-set idiom's, ci's layout is gcc's.
+- An object has an alignment from its size (c-align16-1224; built as main ruled, not ruled by the user; arbace.c.build's room-align), on both hosts
+  gcc's on x86-64. A static array, structure or union of 32 bytes or more stands at 32, one of 16 at 16, one of 8 at 8 (ix86_data_alignment;
+  at most 16 in a thread's storage), unless its own declaration gives an alignment, a lower one too. An automatic one of 16 bytes or more
+  stands at 16 (ix86_local_alignment). The x86-64 psABI promises the arrays' 16 (3.1.2), so a program may rely on it. A section of such objects
+  has gcc's padding: a walk from `__start_` needs `aligned (8)`, the linker-set idiom's, on ci as with gcc. A string literal's bytes and a
+  parameter's object have their type's alignment. The row: ci-run/align-room.c.
 - The symbols of ld's default script (`__executable_start`, `etext`, `_etext`, `__etext`, `edata`, `_edata`, `__bss_start`, `end`, `_end`) are
   placed when no unit defines them. They go at crt.Text, at crt.Rodata0 (above every function and label) and at crt.Heap (above every static;
   ci keeps no .bss apart). `bin/ci run` links under its own id (`CI_RUN_LINK_ID`, default `bin-ci-run`), so an object or a function nothing
