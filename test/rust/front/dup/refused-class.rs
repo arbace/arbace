@@ -196,6 +196,7 @@ mod e0369u { #[derive(PartialEq)] struct S(N); struct N; pub fn main_() -> i32 {
 mod e0381a { fn f() -> i32 { let x: i32; x } pub fn main_() -> i32 { { f() } } } //~ E0381
 mod e0382a { struct N(i32); fn f() -> i32 { let x = N(1); let y = x; x.0 } pub fn main_() -> i32 { { f() } } } //~ E0382
 mod e0382b { struct N(i32); fn g(n: N) -> i32 { n.0 } fn f() -> i32 { let x = N(1); g(x) + g(x) } pub fn main_() -> i32 { { f() } } } //~ E0382
+mod e0382c { struct N(i32); impl Drop for N { fn drop(&mut self) {} } fn c(x: N) { for _ in 0..2 { drop(x); } } pub fn main_() -> i32 { { c(N(1)); 1 } } } //~ E0382
 mod e0384a { fn f() -> i32 { let x = 3; x = 5; x } pub fn main_() -> i32 { { f() } } } //~ E0384
 mod e0425a { fn f() -> i32 { zork } pub fn main_() -> i32 { { f() } } } //~ E0425
 mod e0425b { fn f() -> i32 { zork(1) } pub fn main_() -> i32 { { f() } } } //~ E0425

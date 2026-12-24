@@ -89,6 +89,12 @@
     :array (align-of (second t))
     nil))
 
+(defn- derived?
+  "Whether BODY is of an impl that a derive wrote (its attribute AutomaticallyDerived)"
+  [body]
+  (let [d (:def body) d (if (map? d) d (when (number? d) (c/def-of d))) p (when (number? (:parent d)) (c/def-of (:parent d)))]
+    (boolean (some #(= "AutomaticallyDerived" (:parsed %)) (:attrs (:node p))))))
+
 (defn- packed-ref
   "check_packed_ref (E0793): a reference to a field of a packed struct less aligned than its type, its words, or nil"
   [body reach]
@@ -171,7 +177,8 @@
                                "call" (let [[_ f args dest] t] (concat (ops (cons f args)) (when (= "place" (k dest)) [[:assign dest]])))
                                [])))])))
         all (mapcat events reach)
-        named? (fn [l] (:user (nth (:locals body) l nil)))
+        ;; (a parameter is the program's too: `fn c(x: N) { for _ in 0..2 { drop(x) } }`)
+        named? (fn [l] (or (:user (nth (:locals body) l nil)) (<= 1 (long l) (long (:args body 0)))))
         moved (for [[_ & us] all [u p] us :when (= :move u)] p)
         bad (some (fn [p] (when-let [[code w] (illegal-move body p)] (str code ": " w))) moved)
         ;; a local moved from and used elsewhere (a temporary moved once is not asked)
@@ -179,7 +186,8 @@
         ls (set (for [p moved :let [l (local-of p)] :when (or (named? l) (> (long (get uses l 0)) 1))] l))]
     (or bad
         (write-forbidden body reach)
-        (packed-ref body reach)
+        ;; (a derive's text for a packed struct is not rustc's yet, `&self.b` for `&{ self.b }`: not the program's fault)
+        (when-not (derived? body) (packed-ref body reach))
         (when-let [l (assigned-twice body reach)] (str "E0384: cannot assign twice to immutable variable `" (local-name body l) "`"))
         (when (seq ls)
           (binding [passes/*path-ty?* (constantly true) passes/*path-local?* ls passes/*inactive-uninit* false]

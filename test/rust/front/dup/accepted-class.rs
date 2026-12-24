@@ -6,6 +6,7 @@ use f::g::h; use f::{S as Q, E};
 fn n1() -> i32 { h() + f::g::k() + f::C + f::T + ({ f::z(); let s = f::S(3); let q: Q = Q(4); s.0 + q.0 }) + (match E::A { E::A => 1 }) + (match f::E::A { f::E::A => 1 }) }
 fn n2(n: i32) -> i32 { let mut i = 0; let r = loop { i += 1; if i > n { break i; } }; 'o: for a in 0..3 { for b in 0..3 { if b == 1 { continue 'o; } if a == 2 { break 'o; } } } while i > 0 { i -= 1; if i == 3 { break; } } let v = 'b: { if r > 2 { break 'b 7; } loop { break; } 8 }; let c = || { loop { break; } 3 }; r + v + c() }
 fn n3(x: u8, c: char) -> i32 { (match x { 0..=0 => 1, 1..5 => 2, 5.. => 3 }) + (match c { 'a'..='z' => 1, _ => 2 }) }
+#[repr(packed)] #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Eq, Hash, Default)] struct Pd { a: u8, b: u32 }
 #[repr(C, packed)] struct P { a: u8, b: u32, c: [u8; 3], d: Al } #[derive(Clone, Copy)] #[repr(C)] struct Al(u8); #[repr(packed(4))] struct P4 { x: u32, y: u8 } #[repr(align(8))] struct A8(u8); #[repr(transparent)] struct Tr(u32);
 fn n4(p: &P, q: &P4) -> i32 { let b = p.b; let r = &p.c; let s = &q.x; let k = &raw const p.b; let d = &{ p.b }; b as i32 + r[0] as i32 + *s as i32 }
 union U { a: u32, b: &'static str, c: core::mem::ManuallyDrop<String>, d: (u8, [u16; 2]), e: Al }
