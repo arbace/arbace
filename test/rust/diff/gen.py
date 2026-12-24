@@ -1478,9 +1478,230 @@ def f_order(g):
     return out
 
 
+# ---- rust-front-diff-3-1223's families (by --families alone, so that the older seeds keep their programs)
+def f_calls(g):
+    """A call through any stack of references, boxes, counted pointers and types that deref."""
+    g.items.append("use std::{ops::Deref, rc::Rc, sync::Arc, mem::ManuallyDrop}; struct Dr<T>(T); impl<T> Deref for Dr<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\n"
+                   "fn g1(x: i32) -> i32 { x * 2 + 1 } fn g2(x: i32) -> i32 { x - 5 } unsafe fn g3(x: i32) -> i32 { x ^ 9 } extern \"C\" fn g4(x: i32) -> i32 { x + 40 } fn ge<T: Into<i64>>(x: T) -> i64 { x.into() * 3 }")
+    out = []
+    for _ in range(g.n(3, 6)):
+        k = g.pick("ptr", "ptr", "unsafe", "c", "dyn", "dyn", "param", "closure", "item", "mut", "once")
+        f, x = g.fresh("f"), g.n(-9, 99)
+        cap = g.n(1, 9)
+        clo = f"|x: i32| x * {cap} - 1"
+        ty, v = {"ptr": ("fn(i32) -> i32", g.pick("g1", "g2", clo)), "unsafe": ("unsafe fn(i32) -> i32", g.pick("g3", "g1")), "c": ('extern "C" fn(i32) -> i32', "g4"),
+                 "dyn": ("dyn Fn(i32) -> i32", None), "mut": ("dyn FnMut(i32) -> i32", None), "once": ("dyn FnOnce(i32) -> i32", None), "param": ("F", None), "closure": ("_", None), "item": ("_", None)}[k]
+        call = f"{f}({x})"
+        ws = ["&{}", "Box<{}>", "Rc<{}>", "Arc<{}>", "Dr<{}>", "ManuallyDrop<{}>"]
+        mk = ["&{}", "Box::new({})", "Rc::new({})", "Arc::new({})", "Dr({})", "ManuallyDrop::new({})"]
+        if k == "once":
+            out.append(f"let {f}: Box<dyn FnOnce(i32) -> i32> = {g.pick('Box::new(g1)', f'{{ let s = String::from(chr({cap})); Box::new(move |x| x + s.len() as i32) }}').replace(f'chr({cap})', chr(34) + 'z' * cap + chr(34))}; println!(\"{{}}\", {call});")
+            continue
+        if k == "mut":
+            w = "".join(g.pick("&mut ", "Box ") for _ in range(g.n(0, 2)))
+            t1, e1 = "Box<dyn FnMut(i32) -> i32>", f"(Box::new(|x| {{ {f}n += x; {f}n }}) as Box<dyn FnMut(i32) -> i32>)"
+            for a in w.split():
+                t1, e1 = (f"&mut {t1}", f"&mut ({e1} as {t1})") if a == "&mut" else (f"Box<{t1}>", f"Box::new({e1} as {t1})")
+            out.append(f"let mut {f}n = {cap}; match {e1} {{ mut {f} => {{ {call}; println!(\"{{}}\", {call}); }} }} println!(\"{{}}\", {f}n);")
+            continue
+        val = {"ptr": f"({v}) as fn(i32) -> i32", "unsafe": f"({v}) as unsafe fn(i32) -> i32", "c": 'g4 as extern "C" fn(i32) -> i32', "param": g.pick("g1", f"move |x: i32| x + {cap}"), "closure": f"move |x: i32| x + {f}k", "item": g.pick("g1", "ge::<i32>", "i32::wrapping_abs", "i64::from" )}.get(k)
+        n = g.n(1, 4) if k != "param" else g.n(0, 3)
+        for i in range(n):
+            j = g.n(0, 5)
+            if k == "dyn" and i == 0:
+                j = g.n(0, 3)
+                val = f"({mk[j].format(g.pick('g1', 'g2', clo))} as {ws[j].format(ty)})" if j else f"(&{g.pick('g1', 'g2')} as &dyn Fn(i32) -> i32)"
+            else:
+                val = mk[j].format(f"({val})" if i == 0 and j == 0 else val)
+            ty = ws[j].format(ty)
+        if k in ("closure", "item"):
+            pre = f"let {f}k = {cap}; " if k == "closure" else ""
+            out.append(f"{pre}match {val} {{ {f} => {{ println!(\"{{}}\", {call}); println!(\"{{}}\", {g.pick('', '(&', '(&&')}{f}{{}}({x}));".replace("(&&" + f + "{}", f"(&&{f})").replace("(&" + f + "{}", f"(&{f})").replace(f + "{}", f) + " } }")
+        elif k == "param":
+            h = g.fresh("h")
+            g.items.append(f"fn {h}<F: Fn(i32) -> i32>({f}: {ty}) -> i32 {{ {call} + 1 }}")
+            out.append(f"println!(\"{{}}\", {h}({val}));")
+        else:
+            h = g.fresh("h")
+            b = f"(unsafe {{ {call} }})" if k == "unsafe" else call
+            if g.p(0.5):
+                g.items.append(f"fn {h}({f}: {ty}) -> i32 {{ {b} + {b} }}")
+                out.append(f"println!(\"{{}}\", {h}({val}));")
+            elif g.p(0.4):
+                s = g.fresh("S")
+                g.items.append(f"struct {s}{'<' + chr(39) + 'a>' if '&' in ty else ''} {{ f: {ty.replace('&', '&' + chr(39) + 'a ')} }}")
+                out.append(f"match ({s} {{ f: {val} }}) {{ {f} => println!(\"{{}}\", {b.replace(f + '(', '(' + f + '.f)(')}) }}")
+            else:
+                out.append(f"match {val} {{ {f} => println!(\"{{}} {{}}\", {b}, {b}) }}")
+    return out
+
+
+BRK = {
+    "&str": ['"a"', "s", "t", "&s[1..]", '"b c".trim()', "s.as_str()"],
+    "&[i32]": ["&[1, 2]", "v", "&v[..1]", "&[]", "v.as_slice()", "&[7, 8, 9][1..]"],
+    "&dyn Debug": ["&1", '&"x"', "s", "v", "&t", "&(1, 'c')"],
+    "Option<&str>": ["None", 'Some("a")', "Some(s)", "Some(t)", "t.strip_prefix('h')"],
+    "Box<dyn Fn(i32) -> i32>": ["Box::new(g1)", "Box::new(|x| x + 1)", "Box::new(move |x| x * c)", "Box::new(g2)"],
+    "fn(i32) -> i32": ["g1", "g2", "|x| x * 2", "i32::wrapping_neg"],
+    "u64": ["1", "2", "c as u64", "u64::MAX"],
+    "Result<u8, String>": ["Ok(1)", "Err(s.clone())", 'Err("e".into())', 't.parse().map_err(|_| t.to_string())'],
+    "&i32": ["&1", "&c", "&v[0]", "v.last().unwrap()"],
+    "Vec<Box<dyn Debug>>": ["vec![]", "vec![Box::new(1), Box::new('x')]", "vec![Box::new(t.to_owned())]"],
+    "[Option<u8>; 2]": ["[None, Some(1)]", "[None; 2]", "[Some(c as u8), None]"],
+    "(Option<&str>, &[i32])": ["(None, &[])", "(Some(s), &v[1..])", '(Some("q"), v)'],
+}
+
+
+def brk(g, ty, d, lab, ret=None):
+    """An expression of type ty: a value, or a loop, a labeled block, an if, a match that gives one."""
+    c = g.n(0, 6) if d > 0 else 0
+    ev = lambda: brk(g, ty, d - 1, lab, ret)
+    cond = g.pick("c == 1", "c > 2", "c % 2 == 0", "t.len() > 3", "s.is_empty()", "v.len() == c as usize", "bb(true)")
+    if c == 0:
+        return g.r.choice(BRK[ty])
+    par = lambda: f"({ev()})"   # (a break's value that begins with a label must be in parentheses)
+    if c == 1:
+        return f"if {cond} {{ {ev()} }} else {{ {ev()} }}"
+    if c == 2:
+        return f"match c {{ 0 => {ev()}, 1 | 2 => {{ {ev()} }} _ if {cond} => {ev()}, _ => {ev()} }}"
+    if c == 3:
+        return f"loop {{ if {cond} {{ break {par()}; }} break {par()}; }}"
+    if c == 4:
+        l = g.fresh("'l")
+        return f"{l}: {{ if {cond} {{ break {l} {par()}; }} {ev()} }}"
+    if c == 5:
+        l = g.fresh("'l")
+        return f"{l}: loop {{ loop {{ if {cond} {{ break {l} {par()}; }} break; }} break {par()}; }}"
+    if ret:
+        return f"{{ if {cond} {{ return {g.r.choice(BRK[ty])}; }} {ev()} }}"
+    return f"{{ let z: {ty} = {ev()}; z }}"
+
+
+def f_breaks(g):
+    """What the values of breaks, arms, returns and tails coerce to."""
+    g.items.append("fn g1(x: i32) -> i32 { x * 2 + 1 } fn g2(x: i32) -> i32 { x - 5 }")
+    out = ['let (s, t, v) = (&String::from("hello"), bb("héé"), &vec![4, 5, 6]);']
+    for _ in range(g.n(2, 4)):
+        ty = g.r.choice(list(BRK))
+        show = "r(3)" if "fn" in ty.lower() else "r"
+        pv = '{:?}'
+        if g.p(0.4) and "&" not in ty or ty in ("&str", "&[i32]") and g.p(0.4):
+            f = g.fresh("f")
+            a = "'a " if "&" in ty else ""
+            rt = ty.replace("&", "&'a ") if a else ty
+            sub = brk(g, ty, 3, None, True)
+            if a:
+                sub = sub.replace("&c", "&1")
+            g.items.append(f"fn {f}<'a>(s: &{a}String, t: &{a}str, v: &{a}Vec<i32>, c: i32) -> {rt} {{ {sub} }}")
+            out.append(f"for c in 0..4 {{ let r = {f}(s, t, v, c); println!(\"{pv}\", {show}); }}")
+        elif g.p(0.3):
+            out.append(f"for c in 0..4 {{ let f = || -> {ty.replace('&', '&') } {{ {brk(g, ty, 2, None, True)} }}; let r = f(); println!(\"{pv}\", {show}); }}")
+        else:
+            out.append(f"for c in 0..4 {{ let r: {ty} = {brk(g, ty, 3, None)}; println!(\"{pv}\", {show}); }}")
+    return out
+
+
+def cval(g, t):
+    """A constant expression of a pattern type (pvalue's without the black box), some leaves arithmetic, a constant or std's."""
+    k = t[0]
+    if k == "i" and g.p(0.35):
+        return g.pick(f"{t[1]}::MAX", f"{t[1]}::MIN", "2 * 3 + 1", "(1 << 3) - 2", f"{t[1]}::MAX - 1", f"{t[1]}::MAX / 2")
+    if k in "ibcs":
+        return pvalue(g, t)[3:-1]
+    if k == "t":
+        return "(" + ", ".join(cval(g, x) for x in t[1:]) + ")"
+    if k == "o":
+        return "None" if g.p(0.3) else f"Some({cval(g, t[1])})"
+    if k == "a":
+        return "[" + ", ".join(cval(g, t[1]) for _ in range(t[2])) + "]"
+    a, b, c = g.r.choice(t[2])
+    if b == "unit":
+        return f"{t[1]}::{a}"
+    if b == "tuple":
+        return f"{t[1]}::{a}(" + ", ".join(cval(g, x) for x in c) + ")"
+    return f"{t[1]}::{a} {{ " + ", ".join(f"f{i}: {cval(g, x)}" for i, x in enumerate(c)) + " }"
+
+
+def flat(t):
+    return t[0] in "ibcs" or t[0] == "e" and all(flat(x) for v in t[2] for x in v[2]) or t[0] in "to" and all(map(flat, t[1:])) or t[0] == "a" and flat(t[1])
+
+
+def f_constpat(g):
+    """Constants of any shape as patterns and as range ends, some named MIN and MAX."""
+    t = ptype(g, g.n(0, 2), None)
+    while not flat(t):
+        t = ptype(g, g.n(0, 2), None)
+    g.items = [i.replace("PartialEq)]", "PartialEq, Eq, Clone)]").replace("Clone, PartialEq, Eq, Clone", "Clone, PartialEq, Eq") for i in g.items]
+    h, f = g.fresh("H"), g.fresh("f")
+    ns = [(n, cval(g, t)) for n in g.r.sample(["MAX", "MIN", "A", "B", "NIL"], g.n(1, 4))]
+    g.items.append(f"struct {h}; impl {h} {{ " + " ".join(f"const {n}: {tstr(t)} = {e};" for n, e in ns) + " }")
+    arms = [f"{h}::{n} => {i}" for i, (n, _) in enumerate(ns)]
+    loc = g.fresh("K")
+    if g.p(0.6):
+        g.items.append(f"const {loc}: {tstr(t)} = {cval(g, t)};")
+        arms.insert(g.n(0, len(arms)), f"{loc} => 9")
+    if g.p(0.4):
+        g.items.append(f"const {loc}X: {tstr(t)} = {h}::{ns[0][0]};")
+        arms.append(f"{loc}X => 10")
+    g.r.shuffle(arms)
+    w = g.p(0.4)
+    g.items.append(f"fn {f}(x: {'(u8, ' + tstr(t) + ')' if w else tstr(t)}) -> i32 {{ match x {{ {', '.join((f'({g.pick(0, 1, chr(95))}, ' + a.replace(' =>', ') =>')) if w else a for a in arms)}, _ => -1 }} }}")
+    out = []
+    for e in [f"{h}::{n}" for n, _ in ns] + [pvalue(g, t) for _ in range(3)]:
+        out.append(f"println!(\"{{}}\", {f}({f'(bb({g.n(0, 1)}), {e})' if w else e}));")
+    it = g.pick("u8", "i8", "i32", "u16", "i64", "char")
+    r = g.fresh("R")
+    if it == "char":
+        lo, hi = "'b'", "'x'"
+        xs = ["'a'", "'b'", "'k'", "'x'", "'y'", "char::MAX"]
+    else:
+        a, b = sorted(g.r.sample(range(1, 100), 2))
+        lo, hi = str(a), str(b)
+        xs = [str(z) for z in (a, b, b + 1, max(a - 1, 0))] + [f"{it}::MAX", f"{it}::MIN"]
+    g.items.append(f"struct {r}; trait T{r} {{ const TOP: {it}; }} impl T{r} for {r} {{ const TOP: {it} = {hi}; }} impl {r} {{ const MIN: {it} = {lo}; const MAX: {it} = {hi}; fn w(x: {it}) -> i32 {{ match x {{ Self::MAX => 0, {it}::MAX => 5, Self::MIN..=Self::MAX => 1, ..{r}::MIN => 2, {r}::MAX.. => 3 }} }} fn o(x: Option<{it}>) -> i32 {{ if let Some({r}::MIN..<{r} as T{r}>::TOP) = x {{ 1 }} else {{ 0 }} }} }}")
+    out.append(f"for x in [{', '.join(xs)}] {{ println!(\"{{}} {{}}\", {r}::w(x), {r}::o(Some(x))); }}")
+    return out
+
+
+def f_statics(g):
+    """Statics and constants whose values const fns give."""
+    g.items.append("const fn sq(a: i32) -> i32 { a * a } const fn fib(n: u32) -> u64 { let (mut a, mut b, mut i) = (0, 1, 0); while i < n { let c = a + b; a = b; b = c; i += 1; } a }\n"
+                   "const fn gcd(a: u32, b: u32) -> u32 { if b == 0 { a } else { gcd(b, a % b) } } #[derive(Debug, Clone, Copy, PartialEq)] struct Pt { x: i32, y: Option<u8>, n: &'static str }\n"
+                   "impl Pt { const fn new(x: i32) -> Pt { Pt { x, y: if x > 5 { Some(x as u8) } else { None }, n: \"pt\" } } const fn moved(self, d: i32) -> Pt { Pt { x: self.x + d, ..self } } const O: Pt = Pt::new(9); }\n"
+                   "#[derive(Debug)] enum Sh { Un, Ci(u32), Re { w: u8, h: i64 } } const fn sh(i: u32) -> Sh { match i { 0 => Sh::Un, 1..=9 => Sh::Ci(i * 2), _ => Sh::Re { w: i as u8, h: -(i as i64) } } }\n"
+                   "const fn tab<const N: usize>(k: u16) -> [u16; N] { let mut t = [0; N]; let mut i = 0; while i < N { t[i] = i as u16 * k; i += 1; } t }")
+    ex = {"i32": ["sq({a})", "sq({a}) - sq({b})", "Pt::new({a}).x", "Pt::O.moved({b}).x", "{{ const K: i32 = sq({a}); K + 1 }}"], "u64": ["fib({a})", "fib({b}) * 3 + 1", "gcd({a}, {b}) as u64"],
+          "Pt": ["Pt::new({a})", "Pt::O", "Pt::new({b}).moved({a})", "Pt {{ x: sq({a}), ..Pt::O }}"], "Sh": ["sh({a})", "sh(0)", "sh({b})", "Sh::Ci(gcd({a}, {b}))"],
+          "[u16; 4]": ["tab({a})", "tab::<4>({b})", "[1, sq({a}) as u16, 3, 4]"], "(i32, Option<Pt>)": ["(sq({a}), Some(Pt::new({b})))", "(1, None)"], "&'static [Pt]": ["&[Pt::O, Pt::new({a})]", "&[]"],
+          "[Sh; 2]": ["[sh({a}), sh({b})]", "[Sh::Un, sh({a})]"], "fn(i32) -> i32": ["sq", "Pt_x"], "&'static str": ["Pt::O.n", '"s"'], "Option<&'static Pt>": ["Some(&Pt::O)", "None"], "bool": ["sq({a}) > {b}", "gcd({a}, {b}) == 1"]}
+    g.items.append("const fn Pt_x(a: i32) -> i32 { Pt::new(a).moved(1).x }")
+    out, prev = [], []
+    for _ in range(g.n(4, 8)):
+        ty = g.r.choice(list(ex))
+        s = g.fresh("S")
+        e = g.r.choice(ex[ty]).format(a=g.n(0, 12), b=g.n(1, 20))
+        kind = g.pick("static", "static", "static", "const", "static mut")
+        g.items.append(f"{kind} {s}: {ty} = {e};")
+        v = f"unsafe {{ {s} }}" if kind == "static mut" and ty in ("i32", "u64", "bool", "Pt") else s
+        if kind == "static mut" and v == s:
+            v = f"unsafe {{ &*&raw const {s} }}"
+        if ty.startswith("fn"):
+            out.append(f"println!(\"{{}}\", {v if kind != 'static mut' else '(' + v + ')'}(bb(7)));")
+        elif kind == "static mut" and ty == "i32":
+            out.append(f"unsafe {{ {s} += 1; println!(\"{{}}\", {{ {s} }}); }}")
+        else:
+            out.append(f"println!(\"{{:?}}\", {v});")
+        if kind == "static" and g.p(0.4):
+            r = g.fresh("S")
+            g.items.append(f"static {r}: &{ty} = &{s};")
+            out.append(f"println!(\"{{}}\", std::ptr::eq({r}, &{s}));" if not ty.startswith(("fn", "&")) else f"let _ = {r};")
+    return out
+
+
 BARE = [f_written, f_names, f_assoc, f_arrays, f_drops, f_macros, f_pats, f_clos, f_flow2, f_items]
 FAMILIES = [f_int, f_float, f_pattern, f_closure, f_drop, f_generic, f_iter, f_slice, f_const, f_flow, f_fmt, f_ops, f_dyn, f_niche, f_coll, f_rc, f_text, f_opt, f_nums, f_order]
-NAMES = [f.__name__[2:] for f in FAMILIES + BARE]
+MORE = [f_calls, f_breaks, f_constpat, f_statics]
+NAMES = [f.__name__[2:] for f in FAMILIES + BARE + MORE]
 
 HEAD = """#![allow(arithmetic_overflow, unconditional_panic, warnings)]
 use std::fmt::Debug;
@@ -1531,7 +1752,7 @@ def main():
     while a and a[0].startswith("--"):
         o[a[0][2:]] = a[1]
         a = a[2:]
-    fams = [(FAMILIES + BARE)[NAMES.index(n)] for n in o["families"].split(",")] if o.get("families") else BARE if bare else FAMILIES
+    fams = [(FAMILIES + BARE + MORE)[NAMES.index(n)] for n in o["families"].split(",")] if o.get("families") else BARE if bare else FAMILIES
     lo, hi = map(int, a[0].split("-"))
     out = set(open(o["without"]).read().split()) if "without" in o else set()
     seeds = [s for s in range(lo, hi + 1) if str(s) not in out]

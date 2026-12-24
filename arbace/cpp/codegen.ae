@@ -3774,7 +3774,8 @@
                                                                       ;; declares it: locale_init.cc's locale::_S_twinned_facets, the
                                                                       ;; addresses of numpunct<char>::id and the other facets' ids, which
                                                                       ;; the lowering had refused as unknown globals)
-                                                                      (let [nm (abi/mangle-var v)] (declare-extern-var! v nm) (gsym nm)))))
+                                                                      (or (global-addr-const (:id (:e e)) 0)
+                                                                          (let [nm (abi/mangle-var v)] (declare-extern-var! v nm) (gsym nm))))))
                                     :fnaddr (want-fn! (:fn e))
                                     :cast (case (:ck e)
                                             (:int :noop) (when-let [x (cv (:e e))] (if (number? x)
@@ -3791,9 +3792,19 @@
                                     ;; (cpp-rt-own: another constant expression folded by the evaluator, as clang's ConstantEmitter
                                     ;; tries every initializer: libcpp's files.cc `static constexpr signed char base64_dec[] = {
                                     ;; base64_dec_fn (0), ... }`, initialized at run time before and base64_dec_fn written)
-                                    (when-let [r (sema/ce-try e)]
+                                    (when-let [r (or (sema/ce-try e)
+                                                     ;; (cpp-diff-3-1223: two addresses compared, `X == nullptr` of a template parameter)
+                                                     (when *const-top* (when-let [b (sema/static-truth e)] {:op :int :v b})))]
                                       (case (:op r) :int (:v r) :float (fp-const (:ty r) (:v r) nil) nil))))]
-                          (cv e))
+                          (or (cv e)
+                              ;; (cpp-diff-3-1223: an address in a static object, `&arr[1]`: its symbol, defined here and not written yet, as :addr's)
+                              (when (and *const-top* (abi/ptr? tu))
+                                (when-let [[k id o] (sema/static-address e)]
+                                  (when (= :var k)
+                                    (or (global-addr-const id o)
+                                        (let [v (sema/var* id) nm (abi/mangle-var v)]
+                                          (when-not (or (:internal v) (:tls v))
+                                            (if (zero? (long o)) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 o]))))))))))
                       v (if (and (= :bool (abi/bn tu)) (boolean? v)) (if v 1 0) v)]
                   (when (some? v) [[off lt v]]))))
       :list (if (abi/arr? tu)
@@ -4169,6 +4180,17 @@
                  (when (:va-tag @*top*) [(list 'llvm/type va-tag '(struct i32 i32 ptr ptr))])
                  (:forms @*top*))))))
 
+(defn- defines?
+  "Whether the declarations `ns` (a file's, or a namespace's or linkage specification's) define the function or variable of name `nm`."
+  [ns nm]
+  (boolean (some (fn [n]
+                   (case (:kind n)
+                     ("LinkageSpecDecl" "NamespaceDecl") (defines? (:inner n) nm)
+                     "FunctionDecl" (and (= nm (:name n)) (some #(= "CompoundStmt" (:kind %)) (:inner n)))
+                     "VarDecl" (and (= nm (:name n)) (or (:init n) (not= "extern" (:storageClass n))))
+                     false))
+                 ns)))
+
 (defn gen-file
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
@@ -4198,8 +4220,13 @@
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)
           _ (when-let [e (first (:pp-errors u))] (fail :pp "the preprocessor: " (str/replace (str (or (:message e) e)) #"\s+" " ")))
+          ;; (cpp-pack-1223: a pragma that gives a symbol another name, or one the program does not define a meaning at the link: the
+          ;; first called the old name in silence, the second was the linker's error)
+          _ (doseq [t (:link-pragmas u) :let [[_ verb nm more] (re-find #"^(\w+)\s*(\S*)\s*(.*)$" t)]]
+              (when-not (and (= verb "weak") (= more "") (defines? (:nodes u) nm))
+                (fail :pragma "#pragma " t)))
           src (llvm/latin1 path)
-          prog (binding [sema/*decltypes* (:decltypes u) sema/*packs* (some-> (:packs u) sema/pack-states)] (sema/analyze-program (:nodes u) (:root u) src))]
+          prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
       (gen-module prog (.getName (java.io.File. path)))))))
 
 (defn- write-drops

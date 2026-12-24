@@ -50,15 +50,18 @@
 (defn- lit "A literal's term: a double by its bits (0.0 is not -0.0)." [v] (if (float? v) [:lit v (str v)] [:lit v]))
 
 (defn- shape
-  "The classes in collection v, at each place, which its text does not tell (an array map, a hash map). An Integer, Short or Byte is a
-  Long here and a Float a Double: a unit's text gives one inside a constant back so (a build has the objects)."
-  [v]
-  (cond (map? v) [(.getName (class v)) (mapv (fn [[k x]] [(shape k) (shape x)]) v)]
-        (coll? v) [(.getName (class v)) (mapv shape v)]
-        (nil? v) nil
-        (or (instance? Integer v) (instance? Short v) (instance? Byte v)) "java.lang.Long"
-        (float? v) "java.lang.Double"
-        :else (.getName (class v))))
+  "The classes in value v and in its metadata, at each place, which its text does not tell (an array map, a hash map; an Integer, a
+  Long). A :line or a :column is an Integer or a Long here: a unit's text gives the reader's back as a long (CLJE-16). In metadata a seq
+  is one, whichever its class: c2j's object may hold a vector's seq, of which its pool makes a list."
+  ([v] (shape v false))
+  ([v in-meta]
+   (let [at (fn [in-meta [k x]] [(shape k in-meta) (if (and (#{:line :column} k) (instance? Integer x)) "java.lang.Long" (shape x in-meta))])
+         s (cond (map? v) [(.getName (class v)) (mapv (partial at in-meta) v)]
+                 (coll? v) [(if (and in-meta (seq? v)) "seq" (.getName (class v))) (mapv #(shape % in-meta) v)]
+                 (nil? v) nil
+                 :else (.getName (class v)))
+         m (when (instance? arbace.lang.IObj v) (not-empty (meta v)))]
+     (if m [s :meta (set (map (partial at true) m))] s))))
 
 (defn- const-term [v]
   (cond (nil? v) [:lit nil]
@@ -866,6 +869,9 @@
      (c2j/link {:var v :root (f/r) :args [(new java.lang.Object/1 []) (new java.lang.Object/1 [])]}) "arr | static f/r"]
     ["zero-division" "a division nothing uses, by what may be 0, and none" (let [^long a (f/l)] (do (unchecked-divide 1 a) 1)) (let [^long a (f/l)] 1) "op | nothing"]
     ["nested-class" "a constant holding an array map, and a hash map" const-0 const-0 "const | const" {} {} [(array-map :a 1)] [(hash-map :a 1)]]
+    ["nested-box" "a constant holding an Integer, and a Long" const-0 const-0 "const | const" {} {} [[(int 1)]] [[1]]]
+    ["nested-box-in-metadata" "a constant whose metadata holds a Float, and a Double" const-0 const-0 "const | const" {} {}
+     [(with-meta [1] {:a (float 1.5)})] [(with-meta [1] {:a 1.5})]]
     ["literal-cast" "a cast of true to String, which fails" (cast java.lang.String true) true "cast java.lang.String | nothing"]
     ["array-identity" "one array twice, and two" (let [a (new java.lang.Object/1 [])] (identical? a a))
      (identical? (new java.lang.Object/1 []) (new java.lang.Object/1 [])) "arr | nothing"]

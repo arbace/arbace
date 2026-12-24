@@ -918,8 +918,10 @@
 
 (defn- object-method
   "ObjectMethods.bootstrap's toString, hashCode or equals (java/lang/runtime/ObjectMethods.java's rules, as the loader's
-  objectMethod): the record class's components by their getters."
-  [name xs [[_ rc] [_ names] & getters]]
+  objectMethod): the record class's components by their getters; toString's names and getters not paired, the bootstrap's
+  IllegalArgumentException (ObjectMethods.java:546) in a BootstrapMethodError kept for the site (Rt/indy; instruction i),
+  jvm-silent-1224's objectMethodsNames (the shorter list's components printed before)."
+  [name xs [[_ rc] [_ names] & getters] i]
   (let [rc (t/class-sym rc)
         fields (mapv (fn [[_ _ [_ owner fname fdesc]]] [owner fname fdesc]) getters)
         names (if (= "" names) [] (str/split names #";"))
@@ -931,9 +933,17 @@
                  (list (symbol (str ".-" (t/member-name fname))) o)
                  (conv (list (quote arbace.jvm.b2j.Rt/field) o (t/class-sym owner) (t/member-name fname)) object-desc fdesc)))]
     (case name
-      "toString" (list* 'java-str (list '.getSimpleName rc) "["
-                        (concat (apply concat (interpose [", "] (map (fn [n f] [(str n "=") (read o f)]) names fields)))
-                                ["]"]))
+      ;; (core.jvm-eval's control b2j-record-names: the shorter list's components, as before)
+      "toString" (if (and (not= (count names) (count fields)) (not= "b2j-record-names" (System/getenv "ARBACE_CORE_CONTROL")))
+                   (list 'cast 'java.lang.String
+                         (list 'do (list 'arbace.jvm.b2j.Rt/indy (t/class-sym (mget :class)) (str (mget :site) " " i)
+                                         "()Ljava/lang/String;"
+                                         (list 'lambda 'java.util.function.Function (with-meta [(gensym "mt")] {:tag 'java.lang.Object})
+                                               (list 'throw (list 'IllegalArgumentException. "Name list and accessor list do not match"))))
+                               nil))
+                 (list* 'java-str (list '.getSimpleName rc) "["
+                          (concat (apply concat (interpose [", "] (map (fn [n f] [(str n "=") (read o f)]) names fields)))
+                                  ["]"])))
       "hashCode" (reduce (fn [acc [_ _ d :as f]]
                            (let [v (read o f)
                                  h (if (prim-names d)
@@ -1017,7 +1027,7 @@
       (let [[binds lam] (lambda-form name desc bargs xs (= bname "altMetafactory"))]
         (push-val sim [:A ret] (if (seq binds) (list 'let binds lam) lam)))
       "java/lang/runtime/ObjectMethods.bootstrap"
-      (push-result sim (object-method name xs bargs) (if (= name "toString") ret (if (= name "hashCode") "I" "I")))
+      (push-result sim (object-method name xs bargs i) (if (= name "toString") ret (if (= name "hashCode") "I" "I")))
       ("java/lang/runtime/SwitchBootstraps.typeSwitch" "java/lang/runtime/SwitchBootstraps.enumSwitch")
       (push-val sim :I (list (symbol "arbace.jvm.b2j.Rt" (if (= bname "typeSwitch") "typeSwitch" "enumSwitch"))
                              (:e (first xs)) (:e (second xs))

@@ -5,7 +5,8 @@
 ; alone (the mask printed as the bits that answered 1: 1 signaling NaN, 2 quiet NaN, 4 -inf, 8 -normal, 10 -subnormal, 20 -0,
 ; 40 +0, 80 +subnormal, 100 +normal, 200 +inf) and four unions (bit 0 finite, 504; 1 NaN, 3; 2 infinite, 516; 3 every class,
 ; 1023): a float's class is its own format's (2^-149 is a float's subnormal, a double's normal), x86_fp80's x87's (a subnormal,
-; a signaling NaN, the largest normal, none a double can hold). The saturating results are LangRef's; returnaddress is compared
+; a signaling NaN, the largest normal, none a double can hold), and a float's signaling NaN as a constant argument, by a load
+; and by a select (llvm-direct-cures-1223). The saturating results are LangRef's; returnaddress is compared
 ; with itself from one call site. bin/core-kernel llvm-direct runs it on ci and on CR3's evaluator, each run's status 0, its error
 ; output empty and its output
 ;   frexp 0.5 4
@@ -32,6 +33,9 @@
 ;   f 100 9
 ;   f 200 c
 ;   f 2 a
+;   f 1 a
+;   f 1 a
+;   f 1 a
 ;   x 100 9
 ;   x 20 9
 ;   x 4 c
@@ -67,6 +71,7 @@ target triple = "x86_64-unknown-linux-gnu"
 @.f = private constant [2 x i8] c"f\00"
 @.d = private constant [2 x i8] c"d\00"
 @.x = private constant [2 x i8] c"x\00"
+@fsnan = global float 0x7FF4000000000000
 
 declare i32 @printf(ptr, ...)
 declare { float, i32 } @llvm.frexp.f32.i32(float)
@@ -342,6 +347,14 @@ define i32 @main() {
   call void @cfp(ptr @.f, float 0x3810000000000000)
   call void @cfp(ptr @.f, float 0x7FF0000000000000)
   call void @cfp(ptr @.f, float 0x7FF8000000000000)
+  ; a float signaling NaN (llvm-direct-cures-1223): a constant argument, a load and a select (the control fpclass-quiets)
+  call void @cfp(ptr @.f, float 0x7FF4000000000000)
+  %sn = load volatile float, ptr @fsnan
+  call void @cfp(ptr @.f, float %sn)
+  %snb = bitcast float %sn to i32
+  %snt = icmp ne i32 %snb, 0
+  %sns = select i1 %snt, float %sn, float 1.0
+  call void @cfp(ptr @.f, float %sns)
   %t26 = bitcast i80 302222231531620438900736 to x86_fp80
   call void @cxp(ptr @.x, x86_fp80 %t26)
   %t27 = bitcast i80 -604462909807314587353088 to x86_fp80

@@ -662,7 +662,8 @@
         (let [n (+ (long tc/record-bytes) (if (:mem c) (long tc/buffer-size) 0))]
           (recur more (+ at n) (assoc! m [(:id c) p] {:i (le b at) :f (le b (+ at 8)) :base (le b (+ at 16)) :sp (le b (+ at 24)) :mem b :mem-at (+ at (long tc/record-bytes))})))))))
 
-(def ^:private spare-windows "The kinds whose templates look in the context's spare windows too, with the allocator; the others leave those to the evaluator." '#{ld st fld fst})
+(def ^:private spare-windows "The kinds whose templates look in the context's spare windows too, with the allocator; the others leave those to the evaluator."
+  '#{ld st fld fst copy zero ald ast armw acas wld wst})
 (defn judge-case
   "The case CS in the mode MODE: {:runs :asked :seen :step :refused :bad}."
   [cs mode [buffer wides answers] few]
@@ -715,13 +716,15 @@
   (fn [items] (mapv (fn [it] (if (and (= :br (first it)) (= from (first ((peek it) 0)))) (let [f (peek it)] (assoc it 2 (with-meta (fn [t] (apply list to (rest (f t)))) (meta f)))) it)) items)))
 
 (defn- untested
-  "A change of a case's items: the branch right after each instruction of the emitter's function IN that TEST holds of left out."
-  [in test]
-  (fn [items]
-    (second (reduce (fn [[after out] it]
-                      (let [hit (and (= :ins (first it)) (= in (second (::site (meta (peek it))))) (test (peek it)))]
-                        [hit (if (and after (= :br (first it))) out (conj out it))]))
-                    [false []] items))))
+  "A change of a case's items: the branch right after each instruction of the emitter's function IN that TEST holds of (and BEFORE of the
+  item's instruction before it) left out."
+  ([in test] (untested in (constantly true) test))
+  ([in before test]
+   (fn [items]
+     (peek (reduce (fn [[after prev out] it]
+                     (let [ins (when (= :ins (first it)) (peek it)) hit (and ins (= in (second (::site (meta ins)))) (test ins) (before prev))]
+                       [hit ins (if (and after (= :br (first it))) out (conj out it))]))
+                   [false nil []] items)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the machines
@@ -773,6 +776,8 @@
        ["the windows' tests failing" "ld i64" held "asks for the evaluator's step of ld" (jumping "cmpq" "mem-access!" (fn [t] (list 'jmp (list 'mem {:disp t}))))]
        ["the read-only window's end a byte late" "ld u32" held "no byte at" (changing #(and (= 'cmpq (first %)) (= 'imm (first (nth % 2)))) "ro-test!" (fn [[op a [_ k]]] [(list op a (list 'imm (inc (long k))))]))]
        ["a range's end not tested" "copy 9" held "no byte at" (untested "host-range!" #(= '[cmpq (reg rcx)] (vec (take 2 %))))]
+       ;; the context's words 30 and 33, the spare windows' limits, alone
+       ["a range's end not tested in a spare window" "zero 31" {:regs :block} "no byte at" (untested "host-range!" #(and (= '[cmpq (reg rcx)] (vec (take 2 %))) (#{240 264} (:disp (second (nth % 2))))))]
        ["a branch on a float > taken on equal operands" "fcmp gt, a branch's condition" {:regs :loop} "gives" (branching 'jbe 'jb)]
        ;; the atomic accesses (CR11-W44 (b), SPEC.md §22.17): the mutants, and the cmpxchg that fails, judged by hand once (ZF 0: the slow exit, memory as it was)
        ["an atomic add that subtracts" "armw add i32 seq_cst" held "at the buffer's byte" (changing 'xaddl "atomic!" (fn [[mn p m r]] [(list 'negl r) (list mn p m r)]))]
@@ -839,6 +844,8 @@
        ["the windows' tests failing" "ld i64" held "asks for the evaluator's step of ld" (jumping "cmp" "access-window!" (fn [off] (list 'b (list 'imm off))))]
        ["the read-only window's end a byte late" "ld u32" held "no byte at" (changing #(and (= 'cmp (first %)) (= 'imm (first (nth % 2)))) "ro-test!" (fn [[op a [_ k]]] [(list op a (list 'imm (inc (long k))))]))]
        ["a range's end not tested" "copy 9" held "no byte at" (untested "host-range!" #(= '[cmp (reg x17)] (vec (take 2 %))))]
+       ;; a fill asks no read-only window, so this compare is the spare windows' alone
+       ["a range's end not tested in a spare window" "zero 31" {:regs :block} "no byte at" (untested "host-range!" #(= '[add (reg x16) (reg x16)] (vec (take 3 %))) #(= '[cmp (reg x16) (reg x17)] (vec %)))]
        ["a branch on a float > taken on equal operands" "fcmp gt, a branch's condition" {:regs :loop} "gives" (branching 'b.le 'b.lt)]
        ["an exclusive store of another size than its load" "armw add i32 seq_cst" {:exe true} "of another size than its load-exclusive" (changing 'stlxr "atomic-op!" (fn [[_ & as]] [(cons 'stlxrh as)]))]
        ;; the atomic accesses (CR11-W44 (b), SPEC.md §22.17): the mutants, and the store-exclusive that fails, judged by hand once (its status 1: the slow

@@ -194,9 +194,9 @@ child its sender. The thread that waits there takes the signal at the child's en
     (return (send))))
 
 (go/method down "down is sig sent to the running vfork child c by a thread of another process, its parent's as a rule, which runs on beside it: c's one
-thread takes it, by c's actions and mask, SIGKILL too (it ends the child alone: ChildKilled). A stop is not built: ENOSYS.
+thread takes it, by c's actions and mask, SIGKILL too (it ends the child alone: ChildKilled). A stop is not built: ENOSYS, SIGSTOP and the terminal's three by default.
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* process)} c ^int sig ^int32 code ^{:tag (* (array 4 uint64))} info]
-  (when (== sig sigSTOP)
+  (when (or (== sig sigSTOP) (and (>= sig 20) (<= sig 22) (== (aget (aget (.-actions c) sig) 0) 0))) ; SIGTSTP, SIGTTIN, SIGTTOU
     (return (- eNOSYS)))
   (let [own (.-proc s)]
     (set! (.-sentBy s) (pidOf own))
@@ -295,11 +295,14 @@ above it.
       (.childEnded s c))
     (return pid)))
 
-(go/method child "child records the child pid, made last (kids: a pid the host reuses moves to the end).\n" [^{:tag (* Sys)} s ^int pid ^{:tag (* childProc)} c]
+(go/method child "child records the child pid, made last (kids: a pid the host reuses moves to the end). A thread that waits for any child looks again
+(reaped; crt-wait-1224: it waited for the children there were, and never saw one made after).
+" [^{:tag (* Sys)} s ^int pid ^{:tag (* childProc)} c]
   (when (== (.-procs s) nil)
     (set! (.-procs s) (make (map int (* childProc)))))
   (set! (.-by c) (.curTask s))
   (aset (.-procs s) pid c)
+  (.tellReaped s)
   (let [ks (subslice (.-kids s) _ 0)]
     (range [_ k (.-kids s)]
       (when (and (!= k pid) (!= (aget (.-procs s) k) nil))
@@ -465,7 +468,8 @@ child forgotten once it ended; ECHILD when SIGCHLD's action left none to wait fo
 Without WNOHANG the host's wait4 runs on a goroutine of its own (startWait) while the thread waits as a pipe's read does (awaitIO):
 the other threads run, and a signal ends the wait, -ERESTARTSYS (EINTR after a handler without SA_RESTART, else made
 again: SyscallSig), the host's wait kept for the restarted call (the reading's F3) - but not when a child waited for is ready by
-then, its own SIGCHLD's case: Linux's do_wait looks at the children again before it looks for a signal.
+then, its own SIGCHLD's case: Linux's do_wait looks at the children again before it looks for a signal. A vfork child that runs counts as
+one not ended (running; ad027's reading of crt-wait-2-1224: ECHILD); its end makes the wait look again (reaped).
 " ^int64 [^{:tag (* Sys)} s ^int64 pid ^uint64 status ^int options]
   (let [intr false
         any (.reapedCh s)]
@@ -478,7 +482,7 @@ then, its own SIGCHLD's case: Linux's do_wait looks at the children again before
         (range [_ k (.children s)]
           (when (or (== pid -1) (== pid (conv int64 k)))
             (set! cs (append cs (aget (.-procs s) k)))))
-        (when (== (len cs) 0)
+        (when (and (== (len cs) 0) (not (.runs s pid)))
           (return (- 10))) ; ECHILD
         (let [gone false]
           (range [_ c cs]
@@ -495,11 +499,17 @@ then, its own SIGCHLD's case: Linux's do_wait looks at the children again before
         (range [_ c cs]
           (when (== (.-wait c) nil)
             (.startWait s c options)))
-        (let [op (.-wait (aget cs 0))]
-          (when (== pid -1)
-            (set! op (addr (lit ioOp :done any))))
+        (let [op (addr (lit ioOp :done any))]
+          (when (and (!= pid -1) (> (len cs) 0))
+            (set! op (.-wait (aget cs 0))))
           (set! intr (not (.awaitIO s op true)))))))
   0)
+
+(go/method runs "runs is whether a vfork child of the running thread's process that wait4's pid names runs still.\n" ^bool [^{:tag (* Sys)} s ^int64 pid]
+  (range [k c (.-running s)]
+    (when (and (or (== pid -1) (== pid (conv int64 k))) (== (.-up c) (.-proc s)))
+      (return true)))
+  false)
 
 (go/method reapedCh "reapedCh is Sys.reaped, made at its first use, and after each close (startWait).\n" ^{:tag (chan bool)} [^{:tag (* Sys)} s]
   (.Lock (.-endMu s))
@@ -507,6 +517,13 @@ then, its own SIGCHLD's case: Linux's do_wait looks at the children again before
   (when (== (.-reaped s) nil)
     (set! (.-reaped s) (make (chan bool))))
   (.-reaped s))
+
+(go/method tellReaped "tellReaped ends the wait of every thread that waits for any child (reapedCh; any goroutine).\n" [^{:tag (* Sys)} s]
+  (.Lock (.-endMu s))
+  (when (!= (.-reaped s) nil)
+    (close (.-reaped s))
+    (set! (.-reaped s) nil))
+  (.Unlock (.-endMu s)))
 
 (go/method startWait "startWait starts the host's blocking wait4 for the child c on a goroutine of its own (childProc's wait), reaped closed at
 its end, for every thread that waits for any child (wait-any-threads: a token there woke one, and the other never ended); an ended
@@ -522,11 +539,7 @@ child is taken only once its end is noted (childEnded), so that no SIGCHLD is lo
           (set! (.-n op) r)
           (set! (.-err op) err)
           (close (.-done op))
-          (.Lock (.-endMu s))
-          (when (!= (.-reaped s) nil)
-            (close (.-reaped s))
-            (set! (.-reaped s) nil))
-          (.Unlock (.-endMu s))))))))
+          (.tellReaped s)))))))
 
 (go/method killChild "killChild is kill(2) of a child process; false when pid is none of them.\n" [^{:tag (* Sys)} s ^int pid ^int sig] :results [int64 bool]
   (when [c (aget (.-running s) pid)] (and (!= c nil) (!= (.-on c) (.curTask s)))

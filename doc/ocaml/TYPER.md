@@ -1120,8 +1120,8 @@ Named limits:
     record's (its abstract type has no scope: a case is to be typed at a level of its own);
 - wrong programs accepted that were not seen to crash (the phrases of OCaml's typing-misc tests by number, counted from 001): a `'a.` annotation
   whose variable the definition binds to a closed or a larger row (`let f : 'a. ([> `A ] as 'a) -> [ `A ] = fun x -> x`, error_messages.ml 006 to
-  009: `f `B` is then refused); a universal variable that leaves its scope in a declaration or a comparison (`type v = 'b -> < x : 'a. 'b as 'a >`,
-  002; `< a : 'a; b : 'a. 'a >` against `< a : 'a; b : 'a >`, 003); a function not yet known applied with `?x:` and then with `~x:` (labels.ml 006,
+  009: `f `B` is then refused); a universal variable that leaves its scope in a comparison (`< a : 'a; b : 'a. 'a >` against
+  `< a : 'a; b : 'a >`, 003); a function not yet known applied with `?x:` and then with `~x:` (labels.ml 006,
   007; the Lambda not looked at); a private record or constructor built (`type u = private { u : int }  let v = { u = 3 }`, records.ml 003); a polymorphic parameter taken as a monomorphic one, for its definition and its arguments alike (`let p : ('a. 'a -> 'a) -> int =
   fun id -> id 3`, `p (fun x -> x + 1)`); a private abbreviation used as its manifest without a coercion (`private int` as an `int`,
   `type t = private < x : int >  let f (x : t) = x#x`); a method whose whole type is a variable against `'a. 'a` (`(object method m = x end : < m :

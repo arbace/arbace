@@ -13,7 +13,7 @@
 #            plants among them) on this host, each seed's outcomes as pinned there (fd_pins: flatc's translation ran or refused, an
 #            image's functions emitted, steps and functions refused, a plant's catching row), then the judge's own controls (a row
 #            missing, a status, an output, a throw, a road silent, ci against the generator, a refusal, a road's functions all its
-#            steps, stderr, a plant's catching row a timeout or another output), each a fault: core-flat-sample's, at most 30 s
+#            steps, stderr, a plant's catching row a timeout or another output or length), each a fault: core-flat-sample's, at most 30 s
 #          --pack DIR: the seeds' node programs and units, their amd64 images (off and loop), flatc's Go built for amd64, a flatrun built for
 #            amd64, ci's rows (the expected), and run.sh, for an amd64 host (README, SHA256SUMS)
 #        A fault: a road's status or output other than ci's, or its stderr's fault line when it has one; ci's status other than the
@@ -217,7 +217,8 @@ fd_plant_ok() {
 # fd_pins W ROADS: the kept list's pins of the roads' outcomes, each line as the run W made it (W/pins.txt, the lines to pin again when
 # the emitter or flatc changes), one a seed and road: `outcome go ID ran|refused:CLASS|error` (flatc's translation), `native ROAD ID
 # FNS STEPS REFUSED` (an image's functions emitted, its operations left to the evaluator as their steps, its functions refused whole),
-# `caught ROAD+NAME ID STATUS SHA` (a plant's row whose status or output is not ci's, never a timeout), `caught ROAD+NAME ID
+# `caught ROAD+NAME ID STATUS SHA` (a plant's row whose status or output is not ci's, never a timeout; `caught ROAD+NAME ID 0 bytes:N`
+# where the list marks it so: status 0, an output that is not ci's, of N bytes, its digest not held), `caught ROAD+NAME ID
 # refused-load FUNCTION WORD` (a native plant's function the loader's check refused, WORD its reason's first word, which a catch needs
 # to be register: never decode, poll, exit, map or a check not linked). A pinned line of these roads
 # not made, or a made one not pinned: a fault of its road (W/faults.tsv)
@@ -225,8 +226,10 @@ fd_pins() {
   local w=$1 rs=$2 r
   for r in ${rs//,/ }; do
     case $r in
-      *+*) [ -f "$w/$r.tsv" ] && awk -F'\t' -v r="$r" 'NR == FNR { s[$2] = $3; h[$2] = $4; next }
-             $3 != "timeout" && s[$2] != "timeout" && ($3 != s[$2] || $4 != h[$2]) { print "caught " r " " $2 " " $3 " " $4 }' "$w/ci.tsv" "$w/$r.tsv"
+      *+*) [ -f "$w/$r.tsv" ] && awk -F'\t' -v r="$r" 'FILENAME == ARGV[1] { split($0, a, " "); if (a[1] == "caught" && a[2] == r && a[5] ~ /^bytes:/) by[a[3]] = 1; next }
+             FILENAME == ARGV[2] { s[$2] = $3; h[$2] = $4; next }
+             $3 != "timeout" && s[$2] != "timeout" && ($3 != s[$2] || $4 != h[$2]) {
+               print "caught " r " " $2 " " $3 " " (($2 in by) && $3 == "0" && $4 != h[$2] ? "bytes:" $5 : $4) }' "$kept_list" "$w/ci.tsv" "$w/$r.tsv"
            case $r in native-*) for f in "$w/$r"/*.report; do [ -f "$f" ] || continue
                awk -F'\t' -v r="$r" -v id="$(basename "$f" .report)" '$3 == "refused-load" { w = $4; sub(/:.*/, "", w); print "caught " r " " id " refused-load " $2 " " w }' "$f"; done ;; esac ;;
       go) [ -f "$w/$r/translate.tsv" ] && awk -F'\t' -v r="$r" '{ print "outcome " r " " $1 " " ($3 == "ok" ? "ran" : $3 == "refused" ? "refused:" $4 : "error") }' "$w/$r/translate.tsv" ;;
@@ -316,19 +319,25 @@ fd_floor() {
 
 # fd_judge_controls W ROADS: the judge's own controls over the kept run W (whose roads without a plant passed): each a copy of its rows
 # changed, judged again, which must give a fault. A road's control is a fault of that road; a plant's (plant timeout: its catching row
-# a timeout; plant output: its catching row another output, still not ci's) the plant not caught as pinned (fd_plant_ok)
+# a timeout; plant output, of the first plant pinned by a digest: its catching row another output, still not ci's) the plant not caught
+# as pinned (fd_plant_ok). A plant pinned by its length (bytes:N): another length, another status and ci's own output are faults, and
+# another output of that length none (plant memory, the one control that must give no fault)
 fd_judge_controls() {
-  local w=$1 rs=$2 c m n rc=0 id p pid d jr
+  local w=$1 rs=$2 c m n rc=0 id p pid d jr hp hpid bp bpid bc=() q csha
   id=$(head -1 "$w/raised.tsv" | cut -f1)
   # the plant the plant controls change: the list's first, on its first seed
   read -r p pid < <(awk '$1 == "plant" { print $2, $3; exit }' "$kept_list")
+  # the first plant pinned by a digest, and the first by its length
+  read -r hp hpid < <(awk '$1 == "caught" && length($5) == 64 { print $2, $3; exit }' "$kept_list")
+  read -r bp bpid < <(awk '$1 == "caught" && $5 ~ /^bytes:/ { print $2, $3; exit }' "$kept_list")
+  [ -z "$bp" ] || bc=("plant length" "plant exit" "plant as ci" "plant memory")
   for c in "eval missing" "eval status" "eval output" "native-off threw" "go silent" "ci generator" "ci broken" "ci missing" \
-           "go refused" "native-off steps" "eval stderr" "plant timeout" "plant output"; do
+           "go refused" "native-off steps" "eval stderr" "plant timeout" "plant output" "${bc[@]}"; do
     m=$w/jc/${c// /-}; rm -rf "$m"; mkdir -p "$m"
     cp -r "$w/g" "$w"/*.tsv "$m/"; for d in "$w"/*.raised "$w"/*.only; do [ -f "$d" ] && cp "$d" "$m/"; done
     # each road's own rows: native's emit.tsv and images' tables, go's translate.tsv
     for d in "$w"/native-*/ "$w"/go*/; do [ -d "$d" ] || continue; mkdir -p "$m/$(basename "$d")"; cp "$d"*.tsv "$m/$(basename "$d")/"; done
-    jr=ci,eval,go,native-off
+    jr=ci,eval,go,native-off q=$p
     case $c in
       "eval missing") sed -i "/\t$id\t/d" "$m/eval.tsv" ;;
       "eval status") sed -i "s/^\(eval\t$id\t\)[^\t]*/\170/" "$m/eval.tsv" ;;
@@ -345,14 +354,20 @@ fd_judge_controls() {
       # a status and an output as ci's, stderr an internal error
       "eval stderr") sed -i "s/^\(eval\t$id\t[^\t]*\t[^\t]*\t[^\t]*\t\)[^\t]*/\1flatrun: internal: the judge's control/" "$m/eval.tsv" ;;
       "plant timeout") sed -i "s/^\($p\t$pid\t\)[^\t]*/\1timeout/" "$m/$p.tsv"; jr=$jr,$p ;;
-      "plant output") sed -i "s/^\($p\t$pid\t[^\t]*\t\)./\1x/" "$m/$p.tsv"; jr=$jr,$p ;;
+      "plant output") q=$hp; sed -i "s/^\($hp\t$hpid\t[^\t]*\t\)./\1x/" "$m/$hp.tsv"; jr=$jr,$hp ;;
+      "plant length") q=$bp; sed -i "s/^\($bp\t$bpid\t[^\t]*\t[^\t]*\t\)\([0-9]*\)/\11\2/" "$m/$bp.tsv"; jr=$jr,$bp ;;
+      "plant exit") q=$bp; sed -i "s/^\($bp\t$bpid\t\)[^\t]*/\11/" "$m/$bp.tsv"; jr=$jr,$bp ;;
+      "plant as ci") q=$bp; csha=$(awk -F'\t' -v i="$bpid" '$2 == i { print $4 }' "$m/ci.tsv"); sed -i "s/^\($bp\t$bpid\t[^\t]*\t\)[^\t]*/\1$csha/" "$m/$bp.tsv"; jr=$jr,$bp ;;
+      "plant memory") q=$bp; sed -i "s/^\($bp\t$bpid\t[^\t]*\t\)./\1x/" "$m/$bp.tsv"; jr=$jr,$bp ;;
     esac
     (fd_judge "$m" "$jr"; fd_pins "$m" "$jr")
     case $c in
-      plant*) if fd_plant_ok "$m" "$p"; then n=0; else n=1; fi ;;
+      plant*) if fd_plant_ok "$m" "$q"; then n=0; else n=1; fi ;;
       *) n=$(awk -F'\t' -v r="${c%% *}" '$1 == r || (r == "ci" && $1 == "ci")' "$m/faults.tsv" | wc -l) ;;
     esac
-    if [ "$n" -gt 0 ]; then echo "   ok   the judge's control ($c): a fault"; else echo "   FAIL the judge's control ($c): no fault"; rc=1; fi
+    if [ "$c" = "plant memory" ]; then
+      if [ "$n" = 0 ]; then echo "   ok   the judge's control ($c): no fault, $bp held by its length"; else echo "   FAIL the judge's control ($c): a fault"; rc=1; fi
+    elif [ "$n" -gt 0 ]; then echo "   ok   the judge's control ($c): a fault"; else echo "   FAIL the judge's control ($c): no fault"; rc=1; fi
   done
   return $rc
 }

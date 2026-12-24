@@ -73,6 +73,7 @@ int main(void) {
   usleep(20000), munmap(page[!first], 4096), write(p[1], "b", 1);
   pthread_join(two[0], &w[0]), pthread_join(two[1], &w[1]);
   is("one of two readers", (long)w[first], 1), is("the other, its buffer gone", (long)w[!first], -EFAULT);
+  is("its byte is there still", read(fd, buf, 1) == 1 ? buf[0] : -1, 'b');
   unlink(x), unlink(y);
   return bad;
 }
