@@ -2779,3 +2779,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** (on the Mac, at this head): no defect; ill-typed and invalid recursive types checked in either order leave the others as they are alone; 5 times 32 checks at once over one cold session, each its answer alone. The first commit had a second reader.
 - **Tests:** goi's checker tests, 7 tests, 76 assertions, 0 failures; two mutants of the rule fail them. Compile check of 92 sources, 0 failed.
 - **Not run:** cgo-sample whole at this head (it waits for its place under the lock; its verdict is entered when it is there), goi's records over the corpora, `annotations linux-dirtest`.
+
+## 2026-12-24 00:39 UTC: Scheme: ports, their transcoders and `parameterize` answer as Chez does (scheme-ports-1223)
+
+- **How it was found and judged:** six programs of questions about ports (ports-look, -look2, -param, -q3, -q4 and a formatter's handlers), each run once on this host by the pinned Chez 10.3.0; five goldens are Chez's own output, ports-formatter-handlers' golden is si's own. Written on the Mac, each round's questions by a reader who had not written the cure.
+- **What was wrong in silence:** `parameterize` of the current ports did not restore them as Chez does, on entry, on exit and when a swap raises; a cut-short utf-8 sequence gave another number of replacement characters; a decoding error named another procedure, and reading on after it began at another byte; `unget-char` at an end of file gave back the wrong item; `transcoded-port` left the port it wraps open.
+- **Two false passes found on the way:** in Chez's own test file 7.ms two clauses had passed only because a procedure was called with one argument too many and the error satisfied the test; they now stop at a name si does not bind, and count as not run.
+- **Kept as the user ruled (SCS4 (d)):** `(angle 1.0)` is 0.0 under `(rnrs)`.
+- **Run, on arm64:** nine port programs interpreted, ports-q4 and ports-look2 compiled, all as their goldens; si's unit tests; the essential subset without a regression; the 13 test files of Chez's that the change can reach (102 mats pass, 29 fail, 252 not run, 4 skipped, unchanged by the last commit), their records renewed.
+- **Limits, in the SPEC (§14):** the size of Chez's decoding buffer is not known (under 20,000 bytes), si's is 1,024 characters: built as recommended, not ruled by the user; an encoding error under error mode `raise` comes at the write and not at the flush.
+- **Not run:** the other files of Chez's tests, amd64. The last commit (f5bab01175) read by the same reader: holds; one small fault it found (a repositioned port in error mode `raise` keeps what it had decoded) is cured in a commit of its own, still to come.
