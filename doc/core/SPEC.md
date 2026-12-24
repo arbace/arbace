@@ -36122,6 +36122,36 @@ amd64 (x86_fp80 under x87's own rules) go to the queue a round at a time; **LD-2
 disagreement the generator's; **LD-3** the kept outcomes are the default round's seeds, so a change of the generator, which changes
 the programs behind them, is recorded again with it (`--record`); **LD-4** the run is no step of any tier.
 
+### 56.1 The seeds of the random generators, and what their judges count (gen-seeds-1224)
+
+A round of N seeds says as much as N programs only if the seeds are apart. Clojure's generator (test/core/clojure/cdiff/gen.ae) was
+found with a first state of seed times splitmix64's step: seed S+1 drew seed S's numbers one place on. Every other generator was
+read, and its draws printed. Five were at fault and are cured:
+
+| generator | its first drawing | proof |
+|---|---|---|
+| llvm-diff (`arbace.kernel.llvmdiff`) | the seed times the step, then an xor with the family's hash | of the seeds 1 to 400, 264 of int, 61 of vector, 49 of fcmp and 29 of float share a run of draws with an earlier one |
+| bound-diff (`arbace.kernel.bounddiff`) | a 31-bit LCG without its low four bits | a draw of two repeats after 32, of four after 64; a seed's K-th draw is its neighbour's plus one number; every family draws one stream |
+| mlir-diff (`arbace.kernel.mlirdiff`) | the seed mixed, the family not in it | every family draws one stream |
+| passes-shapes (`bin/lib/core/passes-gen`) | a 64-bit LCG from a line of the seed | a seed's K-th draw is its neighbour's plus one number |
+| java-diff, c-diff and mach-diff (`gen.py`) | right | their seeds are apart; but values were computed that nothing read (below) |
+
+- **Two drawings.** `arbace.kernel.draw` holds the draws of the first three: splitmix64, its first state the generator's name, the
+  family and the seed, mixed. Kept programs stay as they are: a seed's first drawing is what the generator drew until 2026-12-24, and
+  the kept checks, their records and Haskell's dumps are of it. `--first-drawing` asks for it (`bound-diff`, `llvm-diff`; `mlir-flat
+  diff` by MLIR_FLAT_DRAWING, `passes-gen` by PASSES_GEN_FIRST=1); every other run draws the second. A text of the second drawing says
+  so in its first line. A known fault of llvm-diff-known.tsv names a seed of the first as `first:SEED`.
+- **The check** (`arbace.kernel.draw/check`, each generator's verb `draws`): of 60 seeds of every family, no six draws in a row are
+  another seed's; at no place is a fourth of the draws the neighbour's plus one number; no draw of two, four or eight has a short
+  period. Its control is the first drawing, which must be found at fault, by the kinds named. It runs in `bound-diff --kept`,
+  `mlir-flat diff-check`, `passes-shapes --self-check` and at the start of each `llvm-diff`.
+- **Values nothing read.** A local of Java's programs in three was computed and never read (243 of 815 over the seeds 1 to 20), and in C's
+  two or three a program (1,106 over 420): a road that got it wrong passed. Now C's are given to the checksum where they are declared,
+  and Java's are taken into a sum each test prints (`seen N`), with the lines and the trace that the caps cut.
+- **The floor on what is dropped.** A program its own reference refuses, or on which the references disagree, is judged on no road. More
+  than one in ten dropped fails the run (`bin/lib/core/drop-floor.bash`: c-diff, cpp-diff, java-diff, llvm-diff; rust-diff's judge
+  has the same), with a control each. A refusal of a road stays counted by name, with one floor: a road that judged none fails.
+
 ## 57. Real programs as LLVM IR over the core's roads (llvm-real-1223)
 
 mach-real's programs as clang writes their IR, not their machine code: floats.c, the three spins, zlib 1.2.11's `example` and

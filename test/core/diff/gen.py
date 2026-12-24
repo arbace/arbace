@@ -5,7 +5,8 @@ Usage: python3 -I gen.py --out FILE [--family F[,F...]] [--trace] [--drop N[,N..
 
 One C file holding a program a seed, each its own types, objects and functions under the prefix pSEED_, and a main that runs
 them in turn; a program prints lines "SEED.POINT HASH", the running checksum at each point, so the first line that differs is
-near its cause (--trace: every value given to the checksum on a line of its own). The same seed, family and generator give the
+near its cause (--trace: every value given to the checksum on a line of its own). A local that nothing reads is given to it whole at
+its declaration (seen; until gen-seeds-1224 most of them were computed for nothing, two or three a program). The same seed, family and generator give the
 same program. The family "all" is every family in turn, seed S the family S modulo their number (--families prints them).
 
 Defined by construction: every integer expression carries the interval of its values, and an operator is printed on operands
@@ -17,6 +18,7 @@ infinity. What gcc defines and ISO C leaves to it (conversions to a signed type,
 read) is used, both of gcc and of clang.
 """
 import random
+import re
 import sys
 
 # ------------------------------------------------------------------------------------------------------------------ types
@@ -50,6 +52,11 @@ FLIM = {FLOAT: 1 << 66, DOUBLE: 1 << 80}  # the bound of what a floating object 
 
 def canon(t):
     return getattr(t, "canon", t)
+
+
+def size(t):
+    """how many arithmetic values an object of type t holds"""
+    return t.n * size(t.el) if isinstance(t, Arr) else sum(size(m[1]) for m in t.members) if isinstance(t, Rec) else 1
 
 
 def promote(t, bw=None):
@@ -956,7 +963,22 @@ class Gen:
                 out += self.local()
             else:
                 out += self.stmt(d)
+        out = self.seen(out)
         self.scopes.pop()
+        return out
+
+    def seen(self, out):
+        """the lines OUT of the scope at hand, each of its locals that they name once, where it is declared, given to the checksum there"""
+        text = "\n".join(out)
+        for o in self.scopes[-1]:
+            n = o[3][2:]
+            if o[3].startswith("l:") and len(re.findall(r"\b%s\b" % n, text)) == 1:
+                at = next(i for i, x in enumerate(out) if re.search(r"\b%s\b" % n, x))
+                if out[at].rstrip().endswith(";"):
+                    ls = self.dump(n, o[2], 0)
+                    self.fn["w"].add("g:h")
+                    self.fn["cost"] += self.mult * size(o[2])
+                    out = out[:at + 1] + ls + out[at + 1:]
         return out
 
     def ind(self, ls):
@@ -1559,7 +1581,7 @@ class Gen:
             if conv(e, ret) is None:
                 e = self.lit()
         self.use(e)
-        body.append("return %s;" % e.x)
+        body = self.seen(body + ["return %s;" % e.x])
         self.scopes.pop()
         q = self.ch(["static ", "static ", "static __attribute__((noinline)) ", "static inline ", ""])
         out = ["%s%s %s(%s) {" % (q, ret.name, name, self.ptext(ps, names))] + self.ind(body) + ["}"]
