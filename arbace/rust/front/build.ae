@@ -3684,7 +3684,7 @@
   (when (map? e)
     (euv-walk-adjustment e)
     (case (:kind e)
-      (:path :qpath :type-relative :lit :continue) nil
+      (:path :qpath :type-relative :lit :continue :const-block) nil   ; (an inline const takes nothing of the text around it)
       :type (euv-walk-expr (:expr e))
       :unary (if (= "*" (:op e)) (euv-walk-expr (:expr e)) (euv-consume (:expr e)))
       :field (euv-walk-expr (:expr e))
@@ -4464,15 +4464,15 @@
     (sort-by #(or (:index-path %) [(:index %)]) (fn [a b] (compare (vec a) (vec b))) @acc)))
 
 (defn build-inline-const
-  "RF13d: construct_const for an inline const (`const { MaybeUninit::uninit() }`) of the fn D: its block into the return
-  place, typed by the fn's typeck root (an InlineConst shares its parent's typeck results), its region tree the parent's
+  "RF13d: construct_const for an inline const (`const { MaybeUninit::uninit() }`) of the fn D (rust-numbering-1224: or of a closure): its
+  block into the return place, typed by the fn's typeck root (an InlineConst shares its parent's typeck results), its region tree the parent's
   (region_scope_tree of the typeck root: visit_body of a non-fn body, var_parent none, a destruction scope)"
   [d e opts]
-  (let [{:keys [res closures]} (root-analysis d (or (:edition opts) 2024) (:root-cache opts))
+  (let [{:keys [res closures]} (root-analysis (if (= tc/*fault* "rf-closure-consts") d (typeck-root d)) (or (:edition opts) 2024) (:root-cache opts))
         x (:expr e)
         t (tc/erase-ty (or (:ty (get res (:hir-id e))) (unsupported "an inline const without a type")))
         name (str (mir-name d) (inline-const-suffix e))]
-    (tc/with-solver d
+    (tc/with-solver (typeck-root d)
       (fn []
         (binding [*edition* (or (:edition opts) 2024) *res* res *self-var* nil *names* {}
                   *body-def* (:id d)   ; (RF13e: its own inline consts named under the fn's path)
@@ -4564,7 +4564,7 @@
                   ;; macro's argument in a closure: std's _print_fmt's `writeln!(.., "{idx:4}: ..")`, `omitted_count`)
                   *self-var* nil *names* (do (when (and closure? (System/getenv "BUILD_CAPTURES")) (binding [*out* *err*] (println "captures" name (pr-str (map (juxt :name :var) captures)) (pr-str (:upvars info)))))
                                              (into {} (for [c captures :when (and (:name c) (:var c))] [(:name c) (:var c)])))
-                  *body-def* (when-not closure? (:id d))
+                  *body-def* (:id d)   ; (rust-numbering-1224: a closure's own, its inline consts named under it)
                   ;; queue 542: a closure's own and its enclosing closures' block items in scope for res-def (typeck's
                   ;; *closure-hirs*: thread_local!'s `__RUST_STD_INTERNAL_VAL` in its closure)
                   c/*closure-hirs* (loop [x d acc []] (if (= "Closure" (:kind x)) (recur (c/def-of (:parent x)) (conj acc (:hir-id (:node x)))) (apply list acc)))
