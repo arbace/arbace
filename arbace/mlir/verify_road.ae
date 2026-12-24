@@ -1,0 +1,72 @@
+(ns arbace.mlir.verify-road
+  "The roads that run MLIR verify what they read, once, before their lowering (mlir-verify-road-1224; doc/mlir/VERIFY.md, \"The
+  roads\"). MLIR verifies at every stage of a RUN line: mlir-opt on its parse (mlir/lib/AsmParser/Parser.cpp:969, the
+  ParserConfig's verifyAfterParse, mlir/include/mlir/IR/AsmState.h:475, set from MlirOptMain.cpp:519) and after each pass
+  (MlirOptMain.cpp:586), mlir-runner on its parse (mlir/lib/ExecutionEngine/JitRunner.cpp:148), mlir-translate after its parse
+  (mlir/lib/Tools/mlir-translate/Translation.cpp:150), all at llvmorg-23.1.5. The roads: mliri's harness (arbace.mlir.mliri's
+  prepare, :mliri, m2g's too), MLIR on the core (arbace.kernel.mlirflat's runs-of, :mlirflat), the translation to LLVM IR
+  (arbace.mlir.llvm.tool's translate-chunk, each chunk, :translate) and mlir-runner (arbace.mlir.runner, :runner). Each reads as
+  before, with K's parse-time checks recorded (arbace.mlir.diag.check/*parse-time*, the diag check's hook), then verifies the
+  forms read (arbace.mlir.verify/verify-forms: the parse's resolution, the structural verifier, the ports and the ODS half),
+  -allow-unregistered-dialect as the reader's own default (arbace.repr.mlir.builtin/*allow-unregistered-dialect*). A module
+  that does not verify is refused in the verifier's words: its first error, {:line :col :msg :verify true}.
+
+  A stated difference: mlir-opt verifies after each pass; the roads' own passes (mliri's math passes) are not verified after
+  by default (REPR_MLIR_VERIFY_PASSES=1, *after-passes*: mliri's prepare verifies their result too).
+
+  The control: REPR_MLIR_VERIFY_OFF=1 (*off*, every road) reads without verifying, as before; REPR_MLIR_VERIFY_OFF=ROAD,...
+  turns off the roads named (the mutant of one road's call; test/mlir/verify_road_check.ae)."
+  (:require [arbace.mlir.diag :as d]
+            [arbace.mlir.diag.check :as dc]
+            [arbace.mlir.verify :as v]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def roads #{:mliri :mlirflat :translate :runner})
+
+(defn off-roads
+  "REPR_MLIR_VERIFY_OFF's roads: \"1\" all of them, else the comma-separated names (an unknown name an error)."
+  [s]
+  (let [s (str/trim (str s))]
+    (cond (= "" s) #{}
+          (= "1" s) roads
+          :else (let [rs (set (map keyword (str/split s #",")))]
+                  (when-let [u (seq (remove roads rs))]
+                    (throw (ex-info (str "REPR_MLIR_VERIFY_OFF: no road " (str/join ", " (map name u))) {})))
+                  rs))))
+
+(def ^:dynamic *off* "The roads that read without verifying (the control, the mutants)." (off-roads (System/getenv "REPR_MLIR_VERIFY_OFF")))
+(def ^:dynamic *after-passes* "Whether mliri's prepare verifies its math passes' result too." (= "1" (System/getenv "REPR_MLIR_VERIFY_PASSES")))
+
+(defn- first-error [ds] (first (filter #(= :error (:severity %)) ds)))
+
+(defn failure
+  "The first error of the forms FORMS read from TEXT (named NAME in the diagnostics) as mlir-opt verifies them after its parse:
+  {:line :col :msg :verify true}, or nil when they verify. PT the parse-time record (dc/*parse-time*'s atom) of their read."
+  [^String name ^String text forms pt]
+  (if-let [{:keys [at message]} (:failure @pt)]
+    (let [e (d/error-at text at message)] {:line (:line e) :col (:col e) :msg (:message e) :verify true})
+    (let [r (try (v/verify-forms (v/context name text 0 text forms {:allow-unregistered true}) forms)
+                 (catch Throwable t {:diags [{:severity :error :message (str "internal: the verifier throws: " (.getMessage t))}]}))]
+      (when-let [e (first-error (:diags r))]
+        {:line (:line e) :col (:col e) :msg (:message e) :verify true}))))
+
+(defn read-verified
+  "ROAD's read of TEXT: (READ) with K's parse-time checks recorded, FORMS-OF of its result (nil: not read, the result as it is)
+  verified; READ's result, or (REFUSE FAILURE) when the forms do not verify (failure's map). ROAD in *off*: READ's result."
+  [road ^String name ^String text read forms-of refuse]
+  (if (contains? *off* road)
+    (read)
+    (let [pt (atom {:refusals []})
+          r (do (dc/install-parse-time-hook!) (binding [dc/*parse-time* pt] (read)))]
+      (if-let [forms (forms-of r)]
+        (if-let [f (failure name text forms pt)] (refuse f) r)
+        r))))
+
+(defn passes-failure
+  "With *after-passes*, the first error of FORMS after a road's own passes (no text: no place), as {:msg :verify true}; else nil."
+  [forms]
+  (when *after-passes*
+    (when-let [e (first-error (:diags (v/verify-forms (v/context "section" nil 0 nil forms {:allow-unregistered true}) forms)))]
+      {:msg (str "after the math passes: " (:message e)) :verify true})))

@@ -28687,7 +28687,10 @@ reaches `kind`, which refuses it as `wide`, so a scalar, an arithmetic operation
 **The classes of the rest** (24 runs, 19 since §35.13; `run-refusal` and the lowering):
 - `async` (5: mlir-runner/async*.mlir): async's runtime (its tokens, values, groups and worker threads) is not on the core.
   It was a slice of its own, mlir-async-1223, and is lowered now (§35.13).
-- `amx` (7: Vector/CPU/X86/AMX): lli runs that use x86's AMX tiles. mliri does not run them either (its records fail them).
+- `verify` (7: Vector/CPU/X86/AMX, since mlir-verify-road-1224): refused at the read, in the verifier's words, as mlir-opt refuses
+  them on parse: their tiles are vectors where X86.td's AnyAMXTile requires `!x86.amx.tile` (test/mlir/divergences-eval.edn's
+  `:pin-rejects`). With the read's verification off (`REPR_MLIR_VERIFY_OFF=mlirflat`) they are `amx`, refused by name: lli runs
+  that use x86's AMX tiles.
 - `lli-x86` (6: Vector/CPU/X86 dot, mask-compress, rsqrt, sparse-dot-product, vp2intersect-i32, inline-asm-vector-avx512):
   lli's module (mlir-translate --mlir-to-llvmir piped to lli --entry-function) and x86's own operations, neither of them
   lowered. Each reason names the x86 operations of its run.
