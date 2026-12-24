@@ -3491,13 +3491,19 @@ imaginary part, which it negates). An enumerator or a `_Bool` promoted to `int` 
 (SIGFPE, status 136, with or without), shifts, pointer arithmetic, the overflow builtins, an atomic's arithmetic, a narrower type's
 conversion back (`signed char` `+`, `short +=`, `short ++`), unsigned arithmetic (`int += 1u` among it), a constant expression (gcc
 folds it, wrapped) and a static object's initializer. gcc 15.2's answers to the branch's rows (main's runs, at -O0 and -O2;
-test/c/ftrapv/rows.tsv names each row's source, and `~`'s imaginary part is the rule's, not measured): at `-O2` gcc folds a known
-value and does not trap (`int a = INT_MAX; a + 1` aborts at `-O0` alone); ci follows `-O0`, the judge's level. `bin/ci ftrapv`
+test/c/ftrapv/rows.tsv names each row's source, `~`'s imaginary part first by the rule, then measured with the rest by main's
+third run, 112 of 112): at `-O2` gcc folds a known
+value and does not trap (`int a = INT_MAX; a + 1` aborts at `-O0` alone); ci follows `-O0`, the judge's level, as far as it goes.
+A difference, kept (a1385's reading of the branch, ftrapv-1224's cure): gcc's fold-const.cc folds at `-O0` too, and an
+expression it folds no longer holds the operation that overflows, so these do not trap in gcc's code and do in ci's: `i + one -
+one` (`i` reassociated), `-(-m)`, `-m == 5` (a comparison rewritten), `(i + one) * 0`, and an operation narrowed by its
+conversion (`(unsigned char) (i + one)`, `short s = l * two`: gcc does the arithmetic at the narrower type, wrapped). ci checks
+every such operation as the source writes it; only a program that overflows sees the difference. `bin/ci ftrapv`
 runs the rows (bin/lib/ci/ftrapv). Not checked yet, no answer measured: a GNU vector's lanes and `abs`. Without the option no node,
 form or text changes. C++ (repr/cpp): our route's generator (arbace/cpp/codegen.ae's `arith!`) checks the operations of the
 source the same way (`llvm.sadd.with.overflow` and its kin, a branch to `abort`), never the generator's own arithmetic; the clang
 route's IR is clang's own and ends as clang's code ends; a GNU complex integer the generator refuses with or without the option.
-The C++ rows: test/cpp/ftrapv/rows.tsv (g++ 15.2's answers, the same as C's).
+The C++ rows: test/cpp/ftrapv/rows.tsv (g++ 15.2's answers, the same as C's), run by `bin/cppi ftrapv` (bin/lib/cppi/ftrapv).
 Until the merge with c-pp-context-1224, arbace/repr/c/host.ae's row of `-ftrapv`
 still calls it a named limit: that row is stale.
 
