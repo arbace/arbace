@@ -137,6 +137,8 @@ thread stopped): its bytes, the count done and the error, done closed at its end
 
     ^{:line 90 :tag uint64 :doc "FS is the value arch_prctl(ARCH_SET_FS) stored (the thread pointer).\n"} FS
 
+    ^{:tag bool :doc "locked is whether the program ever asked for a record lock (setLk): a close then tells the host (release).\n"} locked
+
     ^{:tag bool :doc "HostFds (queue 547, oi's C API) makes close, lseek, dup, dup2 and dup3 act on the host process's descriptors for the\nstandard streams and any descriptor the program's table does not hold (hostDispatch).\n"} HostFds
     ^{:line 92 :tag (map int (* sysFd))} fds
     ^{:line 93 :tag string} cwd
@@ -315,7 +317,12 @@ no descriptor has then closed.
       (return (- eBADF)))
 
     (delete (.-fds s) fd)
-    (.drop (.-of e))))
+    (let [r (.drop (.-of e))]
+      ;; the close of any descriptor of a file ends the process's record locks on it (fcntl(2)): of one that shares the host's
+      ;; with another of the program's, the host sees no close, so it is given one (crt-lock-close-1224)
+      (when (and (.-locked s) (> (.-refs (.-of e)) 0) (!= (.-f (.-of e)) nil))
+        (hostEndLocks (.-f (.-of e))))
+      r)))
 
 
 (go/method drop "drop takes a reference from the description, its host file closed with the last: 0 or the close's -errno. A call that waits holds
@@ -2378,6 +2385,7 @@ processes (EDEADLK), while nothing of the program can run or be told meanwhile; 
 SIGCHLD) the lock is tried again as flock's is, the others running, a signal ending the wait, -ERESTARTSYS (crt-silent-1224: the host's
 wait held the baton, so no thread ran and no alarm came). Named limit: that wait tells no deadlock.
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk ^bool wait]
+  (set! (.-locked s) true)
   (when (or (not wait) (not (.opIO s)))
     (when [err (hostSetLk f lk wait)] (!= err nil)
       (return (eno err)))
