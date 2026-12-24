@@ -1207,6 +1207,22 @@
         (go t))
       t)))
 
+(declare split-arrow)
+(defn- enforce-syntactic-arity!
+  "Typecore.enforce_syntactic_arity: a function of these parameters' labels (and one more when its body is cases), one of them a GADT's
+  pattern, has a type t of as many arrows out of its equations' scope: one that an equation alone made a function (`type a. (a, int -> int)
+  eq -> a`, `fun Eq x -> x`) would, applied to the first, be no value of that type"
+  [t labels cases?]
+  (reduce (fn [t' l]
+            (let [t' (ty/expand-head t') d (ty/desc t')]
+              (case (d 0)
+                :Tarrow (d 3)
+                :Tfunctor (d 5)
+                :Tvar ((split-arrow t' l) 1)
+                (type-error (str "The syntactic arity of the function doesn't match the type constraint: This function has "
+                                 (+ (count labels) (if cases? 1 0)) " syntactic arguments, but its type is constrained to " (ty/type-scheme-text t) ".")))))
+          t (concat labels (when cases? [[:Nolabel]]))))
+
 (declare type-univars)
 (defn type-application
   "Typecore.type_application: the arguments in the order of the function's type, an omitted one nil (Omitted ()),
@@ -1226,7 +1242,7 @@
             ignore-labels (and (not tvar) (= (count nonopt) (count sargs)) (every? #(= :Nolabel ((first %) 0)) sargs)
                                (some #(not= :Nolabel (% 0)) nonopt))
             collected
-            (loop [tyf fty sargs sargs rev []]
+            (loop [tyf fty sargs sargs rev [] unknown false]
               (if (empty? sargs)
                 [tyf (vec (reverse rev))]
                 (let [tyf' (ty/expand-head tyf) d (ty/desc tyf')]
@@ -1242,23 +1258,31 @@
                       (cond
                         (and found (= :Pexp_pack ((:pexp_desc sarg) 0)))
                         (let [texp (type-expect env sarg (ty/newty [:Tpackage (d 3) (d 4)]))]
-                          (recur (functor-result d ((:desc texp) 1)) (nth found 3) (cons [l [:typed texp]] rev)))
+                          (recur (functor-result d ((:desc texp) 1)) (nth found 3) (cons [l [:typed texp]] rev) false))
                         ;; (queue 531: b0's B0_testing) an argument that is not a packed module: collect_apply_args' filter_arrow,
                         ;; the dependent arrow unified with an arrow (its result independent of the module, Ctype's Tfunctor
                         ;; against Tarrow), then applied as an arrow
                         found
                         (let [arr (ty/newty [:Tarrow l (ty/newvar) (ty/newvar)])]
                           (unify! tyf' arr "function")
-                          (recur arr sargs rev))
+                          (recur arr sargs rev false))
                         :else (type-error "a dependent function's module argument cannot be omitted")))
-                    (not= :Tarrow (d 0))
-                    ;; collect_unknown_apply_args
+                    (or unknown (not= :Tarrow (d 0)) (not (ty/commu-ok? d)))
+                    ;; collect_unknown_apply_args: a function whose type is not known; its arrows' order may not be told apart
+                    ;; until it is, so another use of it takes its arguments in the same one
                     (let [[l sarg] (first sargs)]
-                      (if (= :Tvar (d 0))
+                      (cond
+                        (= :Tvar (d 0))
                         (let [targ (ty/newvar) tres (ty/newvar)]
-                          (unify! tyf' (ty/newty [:Tarrow l targ tres]) "function")
-                          (recur tres (rest sargs) (cons [l [:unknown sarg targ]] rev)))
-                        (type-error "This function is applied to too many arguments")))
+                          (unify! tyf' (ty/newty [:Tarrow l targ tres (atom nil)]) "function")
+                          (recur tres (rest sargs) (cons [l [:unknown sarg targ]] rev) true))
+                        (and (= :Tarrow (d 0)) (= l (d 1))) (recur (d 3) (rest sargs) (cons [l [:unknown sarg (d 2)]] rev) true)
+                        (= :Tarrow (d 0))
+                        (type-error (if (some #{l} (first (list-labels tyf')))
+                                      "This function is applied to arguments in an order different from other calls. This is only allowed when the real type is known."
+                                      (str "The function applied to this argument has type " (ty/type-scheme-text tyf') " This argument cannot be applied "
+                                           (if (= :Nolabel (l 0)) "without label" (str "with label " (if (ty/is-optional l) "?" "~") (ty/label-name l))))))
+                        :else (type-error "This function is applied to too many arguments")))
                     :else
                     (let [l (d 1) name (ty/label-name l) optional (ty/is-optional l)
                           found (if ignore-labels
@@ -1274,7 +1298,7 @@
                                 (if (and optional (some #(= :Nolabel ((first %) 0)) sargs))
                                   [:eliminated (d 2)]
                                   [:omitted (d 2)]))]
-                      (recur (d 3) (if found (nth found 3) sargs) (cons [l arg] rev)))))))
+                      (recur (d 3) (if found (nth found 3) sargs) (cons [l arg] rev) false))))))
             [tret args] collected
             targs (mapv (fn [[l a]]
                           (case (a 0)
@@ -1390,7 +1414,9 @@
                                        (let [b (d 3) e (if (= :Pfunction_body (b 0)) (b 1) {:pexp_desc [:Pexp_function [] nil b] :pexp_loc loc})]
                                          [:Pfunction_body {:pexp_desc [:Pexp_coerce e (c 1) (c 2)] :pexp_loc (:pexp_loc e)}])))
                                    (d 3))
-                           [params body t] (type-function env (d 1) sbody expected)]
+                           [params body t] (type-function env (d 1) sbody expected)
+                           _ (when (some #(and (= :Pparam_val ((:pparam_desc %) 0)) (gadt-pattern? env ((:pparam_desc %) 3))) (d 1))
+                               (enforce-syntactic-arity! t (map :label params) (= :cases (body 0))))]
                        (assoc (mkexp [:Texp_function params body] t loc) :env env))
       :Pexp_apply (let [with-attrs (fn [f sf] (if-let [as (seq (:pexp_attributes sf))] (assoc f :attrs as) f))
                         f (with-attrs (type-exp env (d 1)) (d 1))
@@ -1850,7 +1876,7 @@
   [expected l]
   (let [t (ty/expand-head expected) d (ty/desc t)]
     (if (and (= :Tarrow (d 0)) (= (d 1) l))
-      [(d 2) (d 3)]
+      (do (ty/arrow-known! d) [(d 2) (d 3)])
       (let [a (ty/newvar) r (ty/newvar)]
         (unify! (ty/newty [:Tarrow l a r]) expected "function")
         [a r]))))
