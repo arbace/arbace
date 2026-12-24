@@ -452,12 +452,17 @@
 
 (defn- line-number
   "A #line's or linemarker's line number: a digit sequence's value (Arbace: C23's digit separators dropped; cc: ParseUint refuses
-  them, the #line ignored) below 2^31, else nil."
+  them, the #line ignored), of its low 32 bits as gcc's (libcpp's strtolinenum: it warns), else nil."
   [^Tok t]
   (when (= (ch t) :PPNUMBER)
     (let [s (.replace (src t) "'" "")]
-      (when (and (seq s) (every? #(Character/isDigit ^char %) s) (< (count s) 11))
-        (let [v (Long/parseLong s)] (when (< v 2147483648) v))))))
+      (when (and (seq s) (every? #(Character/isDigit ^char %) s))
+        (bit-and (.longValue (BigInteger. s)) 0xffffffff)))))
+
+(defn- file-literal?
+  "Whether t is a string literal with no prefix, a #line's or linemarker's file name; another operand leaves the lines as they were."
+  [^Tok t]
+  (and (= (ch t) :STRINGLITERAL) (.startsWith (src t) "\"")))
 
 (defn- put-line-info!
   "lex/add-line-info for the preprocessor's executed directives (item 414): one may come before the last info (a conditional
@@ -493,7 +498,7 @@
   [gp in-if]
   (let [n (count gp)
         ln (when (and (not in-if) (#{4 5} n)) (line-number (gp 2)))]
-    (if (and ln (or (= n 4) (= (ch (gp 3)) :STRINGLITERAL)))
+    (if (and ln (or (= n 4) (file-literal? (gp 3))))
       (line-info! ln (when (= n 5) (gp 3)) gp)
       (when-let [v *deferred*] (vreset! v true)))))
 
@@ -1085,6 +1090,9 @@
           (let [t2 (Tok. k text "" (.-pf t) (.-po t) (.-m t) (hs-cap (.-hs t) (.-hs r0)))]
             (-> (pop ls) (conj t2) (into (if (seq rs) (subvec rs 1) [])))))))))
 
+(defn- unescaped-end "The text without its last backslash when that one escapes nothing." [^String t]
+  (if (odd? (count (take-while #(= \\ %) (rseq (vec t))))) (subs t 0 (dec (count t))) t))
+
 (defn- stringize
   "cpp.stringize: the spellings of `s0` as one string literal (6.10.4.2)."
   ^Tok [^Tok t s0]
@@ -1105,11 +1113,12 @@
         (Tok. :STRINGLITERAL "\"\"" "" (.-pf r) (.-po r) (.-m r) (.-hs r))
         (Tok. :STRINGLITERAL
               (str "\""
-                   (apply str (map (fn [^Tok v]
+                   ;; (`S(\)`: libcpp's stringify_arg drops the last of an odd number of backslashes, "invalid string literal")
+                   (unescaped-end (apply str (map (fn [^Tok v]
                                      (if (#{:CHARCONST :STRINGLITERAL :LONGCHARCONST :LONGSTRINGLITERAL :UDLSTRING :UDLCHAR} (.-ch v)) ; Arbace (CX2): user-defined literals too
                                        (-> (src v) (.replace "\\" "\\\\") (.replace "\"" "\\\""))
                                        (.-src v)))
-                                   s))
+                                   s)))
                    "\"")
               "" (.-pf r) (.-po r) (.-m r) (.-hs r)))))))
 
@@ -1140,15 +1149,46 @@
                 (= c \)) (recur (inc j) (dec level))
                 :else (recur (inc j) level)))))))))
 
+(defn- expanded-arg
+  "The argument k, macro-expanded, once a call (libcpp's macro_arg.expanded; `__COUNTER__` counted again for each __VA_OPT__): m's
+  :expanded keeps it."
+  [^Cpp c eval m t aps k]
+  (let [^HashMap expanded (:expanded m)]
+    (or (.get expanded k)
+        (let [w (ArrayList.)]
+          (expand c false eval (toks (ap-select m t aps k)) w)
+          (let [v (vec w)] (.put expanded k v) v)))))
+
+(declare va-present?)
+
+(defn- expand-ahead!
+  "The arguments a list with a __VA_OPT__ expands, in the order of their places as gcc's replace_args takes them: a parameter with no #
+  before it and no ## beside it, and the variable ones after the first token of a __VA_OPT__'s own; one whose variable arguments are
+  empty expands nothing."
+  [^Cpp c eval m is aps]
+  (let [ts (vec (remove blank? is)) n (count ts) va (long (:var m))
+        plain (fn [i] (let [^Tok t (get ts i)]
+                        (when (and t (= (.-ch t) :IDENTIFIER) (not= (.-src t) "__VA_OPT__")
+                                   (not (#{\# :PPPASTE} (ch (get ts (dec (long i)) lex/eof-tok)))) (not= :PPPASTE (ch (get ts (inc (long i)) lex/eof-tok))))
+                          (let [k (long (m-is m (.-src t)))] (when (>= k 0) (expanded-arg c eval m t aps k))))))]
+    (loop [i 0]
+      (when (< i n)
+        (if (and (= (.-src ^Tok (ts i)) "__VA_OPT__") (= (ch (get ts (inc i) lex/eof-tok)) \())
+          (do (plain (+ i 2))
+              (recur (if (va-present? c eval m aps)
+                       (+ i 2)
+                       (loop [j (+ i 2) level 0]
+                         (if (>= j n) n
+                             (case (ch (ts j)) \( (recur (inc j) (inc level)) \) (if (zero? level) (inc j) (recur (inc j) (dec level))) (recur (inc j) level)))))))
+          (do (plain i) (recur (inc i))))))))
+
 (defn- va-present?
   "Arbace: whether the variable arguments have tokens once macro-expanded, for __VA_OPT__ (gcc's
   reading of 6.10.5.2)."
   [^Cpp c eval m aps]
   (let [v (long (:var m))]
     (and (>= v 0) (< v (count aps))
-         (let [w (ArrayList.)]
-           (expand c false eval (toks (var-args lex/eof-tok (subvec (vec aps) v))) w)
-           (boolean (some #(not (blank? %)) w))))))
+         (boolean (some #(not (blank? %)) (expanded-arg c eval m lex/eof-tok aps v))))))
 
 (defn- va-opt-split
   "Arbace: C23's __VA_OPT__ (6.10.5.2) as a pseudo-argument: each __VA_OPT__ ( ... ) of `is` replaced by
@@ -1157,6 +1197,7 @@
   ap-select), so that # and ## treat them as they treat a parameter."
   [^Cpp c eval m is fp aps]
   (let [n (count is)]
+    (when (some #(= (src %) "__VA_OPT__") is) (expand-ahead! c eval m is aps))
     (loop [i 0 out [] opt {} bodies []]
       (if (>= i n)
         [out (if (seq bodies) (assoc m :opt opt :opt-bodies bodies :opt-base (+ 1000000 (count aps))) m)]
@@ -1176,9 +1217,10 @@
   (expanded, stringized, pasted), the hide set `hs` added."
   [^Cpp c eval m is fp aps hs os]
   (let [aps (vec aps)
+        m (if (:expanded m) m (assoc m :expanded (HashMap.)))
         [is m] (if (>= (long (:var m)) 0) (va-opt-split c eval m (vec is) fp aps) [(vec is) m])
         n (count is)
-        expanded (HashMap.)]
+        ^HashMap expanded (:expanded m)]
     ;; a __VA_OPT__'s body is substituted already: its expansion is itself
     (doseq [[_ k] (:opt m)] (.put expanded k ((:opt-bodies m) (- (long k) (long (:opt-base m))))))
     (loop [i 0 os (vec os)]
@@ -1243,10 +1285,7 @@
                                 [i2 os]))
                             [i (into os (ap-select m t aps k))])
                           (and (or (seq fp) (>= (long (:var m)) 0)) (>= k 0))
-                          (let [v (or (.get expanded k)
-                                      (let [w (ArrayList.)]
-                                        (expand c false eval (toks (ap-select m t aps k)) w)
-                                        (let [v (vec w)] (.put expanded k v) v)))]
+                          (let [v (expanded-arg c eval m t aps k)]
                             ;; Arbace: in a __VA_OPT__'s body an empty argument is a placemarker (gcc)
                             [i (if (and (:pm m) (empty? v))
                                  (conj os (Tok. :PLACEMARKER "" "" (.-pf t) (.-po t) nil nil))
@@ -1485,6 +1524,7 @@
                   :else "floating constant in preprocessor expression"))
       (and (= radix 16) (re-find #"^[.pP]" rest))
       (fail (if (re-find #"[pP]" rest) "floating constant in preprocessor expression" "hexadecimal floating constants require an exponent"))
+      (.contains s0 "''") (fail "adjacent digit separators")
       bad (fail (str "invalid digit '" bad "' in " (if (= radix 2) "binary" "octal") " constant"))
       (re-matches #"(?:[uU]?(?:[iIjJ])|[iIjJ][uU]?)" rest) (fail "imaginary number in preprocessor expression")
       (not (re-matches #"|[uU]|[lL]|ll|LL|[uU](?:[lL]|ll|LL|wb|WB)|(?:[lL]|ll|LL|wb|WB)[uU]|wb|WB" rest))
@@ -1591,8 +1631,10 @@
                         (do (eh c (str (pos-str (token s)) ": expected ')'")) 0)))))
               ;; Arbace: true and false are 1 and 0 in C23's #if (6.10.1); nullptr is an identifier there, 0
               (and (= nm "true") (or (#{:c23 :gnu23 :c2y :gnu2y} (:std (.-cfg c))) (:cxx (.-cfg c)))) 1 ; Arbace (CX2): C++ too
+              ;; a call of what is no macro: cc takes its parenthesized tokens with no word, 0 (`#if 1 || a(1)`)
               (= (rune-of s) \()
-              (loop [] (ts-shift s) (case (ch (token s)) (\) :eof) (do (ts-shift s) 0) (recur)))
+              (do (eh c (str (pos-str (token s)) ": missing binary operator before token '('"))
+                  (loop [] (ts-shift s) (case (ch (token s)) (\) :eof) (do (ts-shift s) 0) (recur))))
               :else 0)))
       :PPNUMBER (do (ts-shift s) (int-const c t))
       \( (do (ts-shift s)
@@ -1778,7 +1820,7 @@
         (do (eh c (str (pos-str (first s0)) ": expected expression")) 0)
         (let [v (expression c p true)
               t (token p)]
-          (if (#{:eof \#} (ch t))
+          (if (= :eof (ch t)) ; (cc ends at a # too: `#if 1 # 2` was 1 with no word)
             v
             (do (eh c (str (pos-str t) ": unexpected " (lex/kind-name (ch t)))) nil)))))))
 
@@ -2283,16 +2325,19 @@
     (if-let [e (name-fault (first ln) "define")]
       (eh c (str (pos-str (if (= (ch (first ln)) \newline) def (first ln))) ": " e))
       (let [nm (ln 0)
-            ln (subvec ln 1)]
+            ln (subvec ln 1)
+            n (.size ^ArrayList (.-errs c))
+            ;; (a definition with an error defines nothing, as gcc's: a use of `#define H ####` ended the text there)
+            define-macro! (fn [& args] (when (= n (.size ^ArrayList (.-errs c))) (apply define-macro! args)))]
         (if (and (= (ch (ln 0)) \() (not (has-sep? (ln 0))))
           (let [[fp rl0 min-args va] (parse-macro-params c (pop ln) (peek ln))]
             (when (and fp (>= (long va) 0)) (va-opt-check! c rl0))
             (when-let [[t e] (when fp (replacement-fault fp va (not (or (:traditional (.-cfg c)) (some-> ^String (slot c MAIN) (.endsWith ".S")))) rl0))] (eh c (str (pos-str t) ": " e)))
+            (define-macro! c nm fp (tokens->cpp (trim rl0) true (macros-of c)) min-args va true)
             ;; Arbace (cpp-read, 2026-11-24): libcpp's pedwarn "__VA_OPT__ is not available until C++20" (cpp0x/va-opt1.C)
             (when-let [^Tok v (first (filter #(and (= (ch %) :IDENTIFIER) (= (src %) "__VA_OPT__")) rl0))]
               (when (and fp (>= (long va) 0) (cxx20-pedwarn? c v))
-                (eh c (str (pos-str v) ": __VA_OPT__ is not available until C++20"))))
-            (define-macro! c nm fp (tokens->cpp (trim rl0) true (macros-of c)) min-args va true))
+                (eh c (str (pos-str v) ": __VA_OPT__ is not available until C++20")))))
           (do (when-let [[t e] (replacement-fault nil -1 false (pop ln))] (eh c (str (pos-str t) ": " e)))
               (define-macro! c nm nil (tokens->cpp (trim (pop ln)) true (macros-of c)) -1 -1 false)))))))
 
@@ -2307,6 +2352,8 @@
 
 (defn- pragma! [^Cpp c x]
   (let [x (vec x)
+        ;; (a _Pragma's text has no place of its own: the operator's)
+        pos-str (fn [^Tok t] (pos-str (if (= "_Pragma_" (some-> ^CFile (.-pf t) .-name)) (x 0) t)))
         verb (src (x 2))
         nm (fn [] (when (and (>= (count x) 6) (= (ch (x 3)) \() (= (ch (x 4)) :STRINGLITERAL) (= (ch (x 5)) \)))
                     (let [s (src (x 4))] (subs s 1 (dec (count s))))))]
@@ -2407,14 +2454,14 @@
     (let [w (ArrayList.)
           _ (expand c false false (toks (tokens->cpp (subvec line 2) true (macros-of c))) w)
           ts (vec (remove #(or (blank? %) (= (ch %) :eof)) w))]
-      (when (seq ts)
-        (line-info! (line-number (ts 0)) (when (> (count ts) 1) (ts 1)) line)))))
+      (when (and (seq ts) (or (= 1 (count ts)) (file-literal? (ts 1))))
+        (line-info! (line-number (ts 0)) (get ts 1) line)))))
 
 (defn- linemarker-executed!
   "Item 414: an executed GNU linemarker `# N [\"FILE\" [FLAGS...]]` numbers the lines after it as #line does (libcpp's
   do_linemarker; no macro replaced): [the offset it applies from, N], or nil."
   [line]
-  (when (>= (count line) 3)
+  (when (and (>= (count line) 3) (or (= 3 (count line)) (file-literal? (line 2))))
     (line-info! (line-number (line 1)) (when (> (count line) 3) (line 2)) line)))
 
 (defn- line-check!

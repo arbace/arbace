@@ -12,6 +12,11 @@ static int n;
 #define G(a...) S(x, ##a)
 #define cat(x, y) x##########y
 
+/* an argument is expanded once, however often a __VA_OPT__ asks for it, in the order of the places */
+#define COUNTS(a, ...) { a __VA_OPT__(,) __VA_ARGS__ }
+#define TWICE(a, ...) { __VA_OPT__(a) , __VA_ARGS__ , a }
+static const int once[] = COUNTS(1, __COUNTER__), next = __COUNTER__, two[] = TWICE(__COUNTER__, __COUNTER__), last = __COUNTER__;
+
 /* the operators of an #if */
 #if 'ab' == 24930 && 'abcd' == 1633837924
 enum { chars = 1 };
@@ -55,7 +60,7 @@ enum { has_c = 0 };
 /* #line's name is a string: its escapes are read */
 #line 5 "a\"b\\c"
 static const char named[] = __FILE__; enum { line = __LINE__ };
-#line 65 "pp-answers.c"
+#line 71 "pp-answers.c"
 /* a predefined name of the program's own */
 #undef __FILE__
 #define __FILE__ "ours"
@@ -77,6 +82,9 @@ int main(void) {
   IS(chars, 1); IS(shifts, 1); IS(middle, 1); IS(digits, 1); IS(elifs, 1); IS(has, 1); IS(has_c, 1);
   IS(strcmp(file, "ours"), 0); IS(counter, 14);
   IS(strcmp(named, "a\"b\\c"), 0); IS(line, 5);
+  IS(once[1], 0); IS(next, 1); IS(two[0], 2); IS(two[1], 3); IS(two[2], 2); IS(last, 4);
+#define T(x) #x
+  IS(strcmp(T("a" \), "\"a\" "), 0);
   IS(1 P(<, <) 3, 8); IS(2 P(>, =) 1, 1); IS(1 P(!, =) 1, 0); IS(sizeof P(L, "ab"), 12);
   printf("%d answers\n", n);
   return 0;

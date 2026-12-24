@@ -56,3 +56,11 @@
 #endif
 #if 1 ? 2, 3 : 4
 #endif
+#if a(1) /* { dg-error "missing binary operator before token ...|unexpected" } */
+#endif
+#if 1 || a(1) /* { dg-error "missing binary operator before token ...|unexpected" } */
+#endif
+#if 1 # 2 /* { dg-error "missing binary operator before token .#.|unexpected .#." } */
+#endif
+#if 1''0 /* { dg-error "adjacent digit separators" } */
+#endif
