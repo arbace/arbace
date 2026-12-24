@@ -1,6 +1,6 @@
 // t56 (link-section-1224): a module that walks a section of its own by ld's bounds is refused by name; the walk found nothing,
 // in silence. rustc 1.99.1's program, its output `2 33`, ends in 233
-// expect: line in the section mysec, whose bound __start_mysec the module asks for
+// expect: line __start_mysec, the linker's bound of the section mysec
 #![no_std]
 #![no_main]
 #![allow(warnings)]

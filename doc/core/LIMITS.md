@@ -157,7 +157,7 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 | inline assembly, SIMD intrinsics, `f16` and `f128`, C-variadic definitions | refused by name | doc/rust/EVAL.md | test/rust/divergences-lower.edn | batch 12-22 |
 | `RUST_BACKTRACE=1` | other: the heading and no frames | pilot §34 | none | built |
 | weak functions of its own that nothing defines | refused by its name | pilot §34.8 | none | built |
-| `#[link_section = "S"]` and a walk of S by ld's bounds, `__start_S` and `__stop_S` | refused by name: "in the section S, whose bound __start_S the module asks for". The lowering to C carries no section; it can once C's own sections are in (c-words-1224) | core §15.22 | test/core/k2/probes/t56 | built |
+| a section's bounds, ld's `__start_S` and `__stop_S`, asked for in a module that the core lowers (Rust's `#[link_section]`, C++, LLVM's IR) | refused by name: "__start_S, the linker's bound of the section S", also where the program defines that name itself in another module. The lowering to C carries no section; it can once C's own sections are in (c-words-1224) | core §15.22 | test/core/k2/probes/t56, t58 to t60 | built |
 | `#[unsafe(naked)]`, its body `core::arch::naked_asm!` by its path | refused: "cannot find macro `naked_asm` in this scope" | none | none | built |
 | `cfg_attr` in a `cfg_attr`, or with several attributes, that gives a `repr` | refused in the reader's words: "Don't know how to create ISeq from: arbace.lang.Symbol" | none | none | built |
 | `cfg_attr(unix, derive(Clone, Copy))` | refused with another error: E0382, "borrow of moved value", the derive not seen | none | none | built |
