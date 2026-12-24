@@ -3506,12 +3506,21 @@
           (when-let [[f] (first (filter (fn [[f e2]] (and (= (:name e2) (:name e)) (tentative-or-def? f e2))) (file-objects (:forms *u*))))]
             (+ n (long (if (> (count f) 2) (flex-extra t (nth f 2)) 0)))))))))
 
+(defn- os-step
+  "c-words-1224: the bytes that K elements of ES bytes move a known pointer by, nil for a move back or past any object's size (a
+  size_t's -1): gcc -O0 knows no object there, and a size of 0 would stop a right program's checked copy (`&buf[16] - 4`)."
+  [k es]
+  (when (and k (< -1 k 0x100000000) (< (long es) 0x10000000)) (* (long es) (long k))))
+
+(defn- os-back? "Whether a move back answers 0, the cure's mutant CI_WORDS_MUTANT=osback." [] (= "osback" (System/getenv "CI_WORDS_MUTANT")))
+
 (defn- os-place
   "c-words-1224: the bytes from the lvalue f's address to the end of its declared object and of its closest subobject, gcc -O0's
   addr_object_size of an ADDR_EXPR (tree-object-size.cc): {:w BYTES :s BYTES :param BOOL}, :s nil when the closest subobject's end is
   unknown; nil for any place but a declared object, a member of one (its own bytes; a flexible array member's the rest of the object)
   and an element of an array at a constant index (the closest subobject the array the element is of: `&m[1][2]` of `int m[3][4]`
-  the row's, adfca's s6). A parameter's object (:param) is known only as a minimum (gcc's types 2 and 3). A negative index is 0.
+  the row's, adfca's s6). A parameter's object (:param) is known only as a minimum (gcc's types 2 and 3). A negative index of the
+  declared object itself is 0 (gcc's `&two[-1]`), of a member or an element unknown (gcc's `&rs[1].body[-2]` is 46 0 46 0).
   CI_WORDS_MUTANT=osrow: an element's closest subobject the array's own one's."
   [f]
   (let [r (when (or (seq? f) (symbol? f)) (ex-res f))]
@@ -3531,32 +3540,39 @@
             ta (if (string? a) {:k :array :of {:k :char} :n (inc (count (.getBytes ^String a "UTF-8")))} (unq (:t (ex-res a))))]
         (when (and (= :array (:k ta)) k)
           (when-let [{:keys [w s] :as p} (os-place a)]
-            (if (neg? (long k))
-              (assoc p :w 0 :s 0)
-              (let [es (long (size-of (:of ta))) d (* es (long k))
-                    own (if (and (:n ta) (not= "osrow" (System/getenv "CI_WORDS_MUTANT"))) (long (size-of ta)) s)]
-                (assoc p :w (- (long w) d) :s (when own (- (long own) d))))))))
+            (if (neg? k)
+              (when (or (ident-entry a) (os-back?)) (assoc p :w 0 :s 0))
+              (when-let [d (os-step k (size-of (:of ta)))]
+                (let [own (if (and (:n ta) (not= "osrow" (System/getenv "CI_WORDS_MUTANT"))) (long (size-of ta)) s)]
+                  (assoc p :w (- (long w) (long d)) :s (when own (- (long own) (long d))))))))))
       (and (seq? f) (symbol? (first f)) (= "deref" (name (first f))) (= 2 (count f)))
       (os-pointer (second f))
       :else nil)))
 
 (defn- os-pointer
   "c-words-1224: os-place's answer for the pointer value a, when gcc -O0 knows its object: the address of a place os-place knows
-  (`&x.m`, `&a[2]`, `&*p`), an array that decays, a string literal (its bytes), a pointer conversion of one, and one of these plus or
-  minus a constant (its closest subobject then unknown: gcc's `loc + 3` is 13 -1 13 0)."
+  (`&x.m`, `&a[2]`, `&*p`), an array that decays, a string literal (its bytes), a pointer conversion of one, and one of these plus
+  a constant (its closest subobject then unknown: gcc's `loc + 3` is 13 -1 13 0). One moved back is unknown, as gcc -O0 has it (of
+  `buf + 4 - 1`, folded to buf + 3, gcc knows the 13). CI_WORDS_MUTANT=osback: 0 bytes there."
   [a]
   (let [arr? (fn [x] (= :array (:k (unq (:t (ex-res x))))))]
     (cond
       (string? a) (let [n (inc (count (.getBytes ^String a "UTF-8")))] {:w n :s n})
       (and (seq? a) (= 'addr (first a)) (= 2 (count a))) (os-place (second a))
       (and (seq? a) (= 'conv (first a)) (= 3 (count a)) (= :ptr (:k (unq (:t (ex-res a)))))) (os-pointer (nth a 2))
+      ;; (an address through an integer of its size, and the comma's last operand)
+      (and (seq? a) (= 'conv (first a)) (= 3 (count a)) (chk/int-type? (unq (:t (ex-res a)))) (= 8 (long (size-of (:t (ex-res a))))))
+      (os-pointer (nth a 2))
+      (and (seq? a) (= 'comma (first a)) (> (count a) 2)) (os-pointer (last a))
       (and (seq? a) (#{'+ '-} (first a)) (= 3 (count a)) (int-value (nth a 2))
            (#{:ptr :array} (:k (unq (:t (ex-res (second a)))))))
       (let [x (second a) tx (unq (:t (ex-res x)))
             es (long (max 1 (long (try (size-of (:of tx (:to tx))) (catch Exception _ 1)))))
-            d (* es (long (int-value (nth a 2)))) d (if (= '- (first a)) (- d) d)]
+            k (int-value (nth a 2)) d (os-step (if (= '- (first a)) (-' k) k) es)]
         (when-let [p (os-pointer x)]
-          (if (neg? d) (assoc p :w 0 :s nil) (assoc p :w (- (long (:w p)) d) :s nil))))
+          (cond d (assoc p :w (- (long (:w p)) (long d)) :s nil)
+                (os-back?) (assoc p :w 0 :s nil)
+                :else nil)))
       (and (or (seq? a) (symbol? a)) (arr? a)) (os-place a)
       :else nil)))
 
@@ -3677,9 +3693,10 @@
         {:k :i :t t :n (if (empty? ms) n
                          (let [s (new-slot! :i)] (list 'seq (into [(list 'ei (list 'is s n))] ms) (list 'il s))))})
       "__builtin_constant_p" {:k :i :t chk/t-int :n '(i 0)}
-      "__builtin_object_size" {:k :i :t t :n (list 'i (or (object-size (first args) (some-> (second args) lit-res :v))
-                                                         (if (#{0 1} (some-> (second args) lit-res :v)) -1 0)))}
-      "__builtin_dynamic_object_size" {:k :i :t t :n (list 'i (or (object-size (first args) (some-> (second args) lit-res :v)) -1))}
+      ;; (gcc's unknown is the dynamic one's too: 0 for types 2 and 3)
+      ("__builtin_object_size" "__builtin_dynamic_object_size")
+      {:k :i :t t :n (list 'i (or (object-size (first args) (some-> (second args) lit-res :v))
+                                  (if (#{0 1} (some-> (second args) lit-res :v)) -1 0)))}
       ("__builtin_prefetch") {:k :v :t chk/t-void :n (seq-node-eff (mapv #(effect (ex %)) args) (list 'nop))}
       "__builtin_frame_address" {:k :i :t t :n (if *f* '(fp 0) '(i 0))}
       ;; c-words-1224: gcc's is the address the function returns to, never 0 at level 0; ci keeps no return address, so the

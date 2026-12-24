@@ -2,7 +2,7 @@
    alignment): ci numbered functions one after another, each 16 bytes after the last (go/arbace/ci's crt.Text + 16 * ID), so g1 % 256
    was 240 and g3 % 1024 272 (c-words-1224, adfca's align-fn.c and align-fn-ptr.c: gcc's answers 0 0 256 and 0 64). The alignment
    from a declaration before the definition, from a typedef'd declaration, the largest of several, and a function of none beside
-   them. Checks itself. */
+   them; one from a declaration after the definition, a function's and an object's (mutant CI_WORDS_MUTANT=alignlate). Checks itself. */
 int printf (const char *, ...);
 typedef int F (void);
 __attribute__ ((aligned (256))) int g1 (void) { return 1; }
@@ -14,6 +14,10 @@ __attribute__ ((aligned (32))) int g5 (void);
 __attribute__ ((aligned (128))) int g5 (void);
 int g5 (void) { return 5; }
 static __attribute__ ((aligned (512))) int g6 (void) { return 6; }
+int g7 (void) { return 7; }
+extern __typeof (g7) g7 __attribute__ ((aligned (2048)));
+char c1 = 1, late = 2;
+extern char late __attribute__ ((aligned (64)));
 int main (void)
 {
   int bad = 0;
@@ -24,6 +28,8 @@ int main (void)
   if ((unsigned long) g6 % 512) bad |= 16;
   if (__alignof__ (g1) != 256 || __alignof__ (g4) != 64 || __alignof__ (g5) != 128) bad |= 32;
   if (g1 () + g2 () + g3 () + g4 () + g5 () + g6 () != 21) bad |= 64;
+  if ((unsigned long) g7 % 2048 || __alignof__ (g7) != 2048 || g7 () != 7) bad |= 128;
+  if ((unsigned long) &late % 64 || c1 + late != 3) bad |= 128;
   if (bad) printf ("fn-aligned: %d\n", bad);
   return bad;
 }
