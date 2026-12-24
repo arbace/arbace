@@ -1,0 +1,24 @@
+;; repr/clojure: Clojure text read into Arbace's (a text rewrite, layout and comments kept) and printed back. The forms: Arbace's
+;; reader's data of the translated text. The programs come as Arbace text (cdiff's kept .ae): printed as Clojure first (ad-prep).
+(require '[arbace.repr.clojure :as rc])
+(def ^:private rp {:kind :clj :to-ae true :out "x.ae"})
+(def ^:private pp {:kind :clj :to-ae true :out "x.clj"})
+(defn ad-read [s] (rc/translate-text s rp "x.clj" #{}))
+(defn ad-forms [s]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. (ad-read s)))]
+    ;; #=(...) read as Clojure reads it (k8.ae: the programs are cdiff's own)
+    (binding [*read-eval* true]
+      (loop [acc []] (let [x (read {:eof ::eof :read-cond :allow} r)] (if (= x ::eof) acc (recur (conj acc x))))))))
+(def adapter
+  {:prep (fn [s] (rc/print-text s pp "x.ae" #{}))
+   :full (fn [s] (rc/print-text (ad-read s) pp "x.ae" #{}))
+   :forms ad-forms
+   ;; a regular expression is equal to itself alone (java.util.regex.Pattern): compared by its printing
+   ;; and with its metadata; #()'s and auto-gensyms' numbers renumbered in order of first use (each read makes others)
+   :eq (fn [a b] (let [norm (fn [x] (let [s (binding [*print-meta* true] (pr-str x)) m (atom {})]
+                                    (str/replace s #"__(\d+)" (fn [[_ d]] (str "__g" (or (@m d) ((swap! m assoc d (count @m)) d)))))))]
+                   (= (norm a) (norm b))))
+   :probes {"empty" "" "comment-only" ";; c\n" "nonl-comment" "; c" "discard" "#_(a b) (c)\n" "crlf-only" "\r\n\r\n"
+            "bom" "\uFEFF(a)\n" "commas" "(a,b,,c)\n" "unicode-id" "(def λé 1)\n" "string-crlf" "(str \"a\r\nb\")\n"
+            "num" "(+ 0x1F 2r101 1e3 1/2 -0.0 1N 1.5M ##Inf)\n" "regex" "#\"a\\\\b\"\n" "char" "[\\a \\space \\u00e9 \\newline]\n"
+            "clojure-ns" "(ns a (:require [clojure.string :as s]))\n(s/join [1])\n"}})
