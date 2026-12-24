@@ -473,7 +473,10 @@
       ;; (an inherent impl's too, as std's below: `T0::new(0..1)` of `impl<P: Iterator<Item = u8>> T0<P>`)
       (let [p (:parent (c/def-of d))]
         (vec (concat (when (and p (= "Impl { of_trait: false }" (:kind (c/def-of p)))) (c/explicit-clauses p)) (c/explicit-clauses d))))
-      [])
+      ;; (rust-front-diff-4-1224: a struct's or an enum's, its constructors' too: `Hold { f: |s| s.len() }` of `struct Hold<F: Fn(&str) -> usize>`
+      ;; gives the closure its signature and its kind)
+      (let [d (loop [d (c/def-of d)] (if (or (= "Variant" (:kind d)) (str/starts-with? (str (:kind d)) "Ctor(")) (recur (c/def-of (:parent d))) d))]
+        (if (and (#{"Struct" "Enum" "Union"} (:kind d)) (not= *fault* "rf-adt-bounds")) (c/explicit-clauses (:id d)) [])))
     (let [i (.lastIndexOf ^String d "::")
           im (when (pos? i) (get (:impls c/*si*) (subs d 0 i)))]
       (vec (keep (fn [c] (case (head c)
@@ -2098,7 +2101,8 @@
   again, as a trait object itself is); else nil"
   [a b]
   (when (and (= :adt (first a) (first b)) (= (second a) (second b)) (not (enum? (second a)))
-             (or (not= (deep a) (deep b)) (some #(= :dyn (first (shallow %))) (filter vector? (nth a 2)))))
+             (or (not= (deep a) (deep b)) (some #(= :dyn (first (shallow %))) (filter vector? (nth a 2)))
+                 (and (not= *fault* "rf-unsize-same") (some #(= :dyn %) (flatten (deep a))))))
     (let [x (peek (vec (adt-fields (second a) (nth a 2)))) y (peek (vec (adt-fields (second b) (nth b 2))))]
       (when (and x y) [(second x) (second y)]))))
 
@@ -2183,6 +2187,13 @@
       (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
           (unsize-obligations! (nth f 3) (nth t 3))   ; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
           true)
+      ;; queue 600g (slice 25g): a reference to a struct whose unsized tail's argument goes from an array to a slice (Unsize of
+      ;; a struct: array::IntoIter::unsize_mut's `&mut PolymorphicIter<[MaybeUninit<T>; N]>` as `&mut PolymorphicIter<[MaybeUninit<T>]>`):
+      ;; a reborrow, then Pointer(Unsize), as the array's (rust-front-diff-4-1224: before the no-op, one type of a trait object is unsized again)
+      (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2)))
+           (= :adt (first (shallow (nth t 3)))) (or (not= *fault* "rf-unsize-same") (not= (deep (nth f 3)) (deep (nth t 3)))) (unsizes? (nth f 3) (nth t 3)))
+      (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+          (unsize! (nth f 3) (nth t 3)) true)
       ;; coerce_borrowed_pointer: a reference to a reference type is reborrowed (`&*x`: the target's region is a new
       ;; one, so the no-op case `ty == a` does not arise), &mut to & included
       ;; the same 'static on both sides: `&'a *x` would be the type itself (the no-op case)
@@ -2231,13 +2242,6 @@
       (let [ok (unify (nth f 3) (nth t 2))]
         (when ok (adjust! e [["Deref" (nth f 3)] ["Borrow" to]]))
         ok)
-      ;; queue 600g (slice 25g): a reference to a struct whose unsized tail's argument goes from an array to a slice (Unsize of
-      ;; a struct: array::IntoIter::unsize_mut's `&mut PolymorphicIter<[MaybeUninit<T>; N]>` as `&mut PolymorphicIter<[MaybeUninit<T>]>`):
-      ;; a reborrow, then Pointer(Unsize), as the array's
-      (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2)))
-           (= :adt (first (shallow (nth t 3)))) (unsizes? (nth f 3) (nth t 3)))
-      (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
-          (unsize! (nth f 3) (nth t 3)) true)
       (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2))))
       ;; coerce_borrowed_pointer's autoderef: the first step of the referent (then its Deref impls) that unifies
       (let [steps (autoderef (nth f 3))
@@ -4027,7 +4031,8 @@
                           ;; bound only by `F: FnOnce(L::Output) -> T`, was left `_`: a 48-byte local laid out as 1 byte)
                           _ (let [ex (when expected (shallow expected))]
                               (when (and (vector? ex) (= :adt (first ex)) (vector? t) (= :adt (first t)) (= (second ex) (second t)))
-                                (let [sn (snapshot)] (when-not (try-unify t ex) (rollback! sn)))))]
+                                (let [sn (snapshot)] (when-not (try-unify t ex) (rollback! sn)))))
+                          _ (when (and (= :adt (first t)) (number? (second t))) (register-obligations! (second t) (nth t 2)))]
                       ;; RF13d: `Self { .. }` (check_struct_path's user type): TypeOf(the struct, the self type's arguments)
                       (when (and *extra* (not (:lang (:path e))) (= :self-alias (first (c/res-def (:path e)))))
                         (when-let [u (canonical-user-ty (second t) (nth t 2) nil)] (note! e :user-ty u)))

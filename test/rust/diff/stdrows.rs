@@ -353,6 +353,17 @@ fn a6() { let c = |x| x; let y = c(1); let f = |a: &mut Vec<_>| a.push(1); let m
 fn a7(n: usize) { let v = vec![0; n]; let s: &[u8] = &v; let i = 2; let w = &v[i..]; let x = v[i - 1] << 1; let y = v.iter().map(|x| *x as u32).sum::<u32>() + 1; let mut j = 0; while j < n { j += 1; } let z = 10 - 3 * j; let b = -(1 << 3) as i64; let c = 1 as f64 / 3.0; let d = 2.0_f32.powi(2) + 1.; let e = (1.0f64).max(2.0); let f = i32::pow(2, 3); let g = u8::from(true) + 1; }
 }
 
+// rust-front-diff-4-1224: one type of a struct's unsized tail unsized again; a closure's signature and kind by the bounds of the struct it is put in
+mod again {
+use std::sync::RwLock; trait Tr { fn n(&self) -> i32; } struct S(i32); impl Tr for S { fn n(&self) -> i32 { self.0 } } impl Tr for u8 { fn n(&self) -> i32 { 1 } } fn bb(b: bool) -> bool { b } struct T3<T: ?Sized> { k: u8, t: T }
+fn a1() { let x: &'static T3<dyn Tr> = if bb(false) { &T3 { k: 1, t: 1u8 } } else { &T3 { k: 6, t: S(6) } }; }
+fn a3() { let x: &T3<dyn Tr> = if bb(false) { &T3 { k: 1, t: 1u8 } } else { &T3 { k: 6, t: S(6) } }; }
+fn a4() { let x: Box<RwLock<T3<dyn Tr>>> = loop { if bb(false) { break Box::new(RwLock::new(T3 { k: 1, t: 2u8 })); } break Box::new(RwLock::new(T3 { k: 71, t: S(71) })); }; }
+fn a5() { let x: Box<T3<dyn Tr>> = loop { if bb(false) { break Box::new(T3 { k: 1, t: 2u8 }); } break Box::new(T3 { k: 71, t: S(71) }); }; }
+struct Hold<F: Fn(&str) -> usize> { f: F } fn i1() -> usize { let h = Hold { f: |s| s.len() }; (h.f)("x") } struct Ht<F: Fn(&str) -> usize>(F); fn i2() -> usize { let h = Ht(|s| s.len()); (h.0)("x") }
+struct Hw<A, F> where F: FnMut(A) -> A { a: A, f: F } fn i3() -> i32 { let mut h = Hw { a: 3, f: |x| x + 1 }; (h.f)(h.a) } enum En<F: Fn(u8) -> u8> { V { f: F }, W(F) } fn i4() { let e = En::V { f: |x| x }; let g = En::W(|x| x + 1); }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 // (rust-front-diff-4-1224: the merged type of blocks, arms, breaks and returns, and its region)
 mod merged {
