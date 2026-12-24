@@ -1290,6 +1290,22 @@ of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses 
 `test/cpp/selftest/silent-defaults.sh` link `silent/rt-stub.c`, whose `__cxa_throw` aborts: a throw, and a cleanup run as one
 unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 4`, `caught 5`, `end`).
 
+**Jumps and constexpr variables (cpp-goto-1224; `test/cpp/selftest/silent/jumps`, `jump-*`, `constexpr-*`, and `checker-right/` goto-*, against
+g++ 15.2).** The code generator does not ask the checker, so it refuses by itself, by sema's `jump-refusals` on the analyzed body: a goto
+or a case label past an initialized variable ([stmt.dcl]/3), into a try block or a handler ([except.pre]/2), a constexpr if's
+substatement or a statement expression, and a goto to a label that is not there. All had been taken, `goto L; S s; L: ;` destroying an s
+never constructed. An initialization is vacuous when there is none and the class has a trivial default constructor; its destructor need not be trivial
+(CWG 2256, g++.dg's init/goto4.C; clang++ 23 refuses the jump, g++ 15.2 that past an array of such a class, as both compilers and
+as is done here, `jump-dtor-array`): the object is destroyed at its scope's end (`jump-vacuous`); when the function returns that object
+in place, the flag its destruction asks is made false on entry too, the jump passing the declaration's store (`jump-returned`, `jump-returned-case`). The
+checker had its rule on the tree (diag.ae's `jumps`), which misses `S s;` and a range-for's variable: sema adds those, a template's specialization's at the label too. A
+goto out of a statement expression in a variable's own initializer may pass that variable, as both compilers have it.
+A constexpr variable whose initializer is not folded is evaluated once more for the reason (`constexpr-refusal`): refused when the
+evaluation met an operation that surely makes it no constant, a throw, a division by zero, an overflow or a wide shift, a subscript out of
+bounds, a call of a function the program wrote without constexpr, a run-time local's value; any other failure is the evaluator's own limit
+and the variable is initialized at run time, as before. Open, silent in the code generator: a `static_assert` that fails, which it never
+evaluates, and a label twice in the discarded branches of a template's constexpr if (g++ refuses, `E` in both branches).
+
 **noreturn in cpp-dead-case-1224.** The code generator reads a standard `[[noreturn]]` as it reads GNU's noreturn: a direct call of
 such a function ends its block with `unreachable`, as clang's EmitCall writes it, and ends a constant switch's case. A virtual call
 does not, whichever the spelling, since its overrider may return: g++ 15.2 prints `40` and `43` for
@@ -1515,6 +1531,13 @@ out in silence, the primary called, and `f<1, 2>` had stopped both routes (`sile
 argument in a template never instantiated (`template <class T> struct A { Z<2.5> m; };`, both compilers refuse it at the definition) is taken; the code generator refuses by
 name a constant of class type as a template argument, an array's bound or a case label (`Z<C{}>`, "not a constant"). Rows: `test/cpp/selftest/narrow-targs/`
 (`t01-refused.C`, the 153 lines both compilers refuse, `t02-taken.C`, by `narrow-targs-diag.sh`) and `silent/class-constants.cpp`.
+
+**An explicit specialization's identity** (cpp-spec-key-1224), [temp.over.link], [temp.expl.spec]. It is its template with its arguments (sema's `*specializing*`), not its type: it
+redeclares neither another specialization nor an ordinary function of its type, in either route, and name lookup finds the template, never it. Declared by a qualified name,
+`template <> int S::n<bool>() {...}` had taken the place of `S::n<int>`, in silence, and stood among the class's ordinary members, which `s.n(1)` preferred. The template is the one with
+its cv- and ref-qualifiers (`int c() const;` beside `int c();`); a constructor's, a conversion function's and a namespace's by a qualified name (`template <> int N::f<int>()`) are
+taken by the code generator too, refused or misread before; an argument's type may name the parameters before it (`template <class T, T V>`). The same one defined twice is refused by the
+checker ("redefinition"); the code generator, as elsewhere, does not look for it. Rows: `silent/spec-keys.cpp`, which the checker takes too, and `narrow-targs/t03-spec-twice.C`.
 
 **`-ftrapv`: a named limit** (limits-five-1224; C's is doc/c/SPEC.md §13.2). The option table takes it for C++ too and the code generator reads it nowhere, so signed
 overflow wraps without a word, where g++'s program aborts (134). `bin/cppi check`'s list of options kept (`cppi_opts`) leaves it out for both routes; `bin/cppi run` gives it to
