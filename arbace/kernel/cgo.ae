@@ -844,6 +844,16 @@
 
 (defn- entry-name [a] (:name (:entry (get (:c.sub a) [0]))))
 
+(defn- trapv-machine!
+  "-ftrapv (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main): the program's own + - * (h) or unary - at Go type g, of
+  a signed int, long, long long or __int128 (int32, int64, s128), none of a bit-field's own type (OWN) and not a constant's fold
+  (CONST?), refuses the plain tier, whose Go wraps: the function is the machine tier's, cf2g's of the builder's nodes, which abort
+  as gcc's code does."
+  [h g own const?]
+  (when (and (:trapv *ctx*) ('#{+ - *} h) (nil? own) (not const?)
+             (or ('#{int32 int64} g) (and (wint-g? g) (= "s128" (str (wty-of g))))))
+    (machine! "-ftrapv's checked " h)))
+
 (defn- arith-op [h g]
   (case h + '+ - '- * '* bit-and 'bit-and bit-or 'bit-or bit-xor 'bit-xor (machine! "no operator " h)))
 
@@ -1052,6 +1062,8 @@
   "C's operator h over a and b of complex Go type g, one of them perhaps real (cx-operand)."
   [h a b g]
   (let [info (cx-of g) [ca cb] (map :cc [a b])
+        ;; -ftrapv (ftrapv-1224): an integer part's checked steps are the machine tier's
+        _ (trapv-machine! h (:pg info) nil (and ca cb))
         ;; constants folded as the run time's steps give them, unless a NaN is made (its sign is the machine's); a quotient is not
         k (when (and ca cb (not (wide-g? (:pg info))) (not= h '/))
             (let [ps (cx-arith h (:pg info) (ca 0) (ca 1) (cb 0) (cb 1))]
@@ -1087,6 +1099,7 @@
 
 (defn- cx-unary "- and ~ (GNU's conjugate) of complex value x." [h x]
   (let [info (cx-of (:g x)) pg (:pg info) [re im] (:cc x)
+        _ (trapv-machine! '- pg nil re) ; (-ftrapv, ftrapv-1224: an integer part's negation)
         neg (fn [p] (if (float-g? pg) (lit-val (- (double (:c p))) pg) (lit-val (wrap-int (.negate (biginteger (:c p))) pg) pg)))]
     (cond
       (not ('#{- bit-not} h)) (machine! "a complex value's " h)
@@ -2515,17 +2528,17 @@
                     (if ('#{<< >>} h)
                       ;; a wide count read as its low 64 bits (the builder's conv to long)
                       (own-wrap (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g) (when (= '<< h) (own-op a)))
-                      (own-wrap (binary h (cx-operand x g) (cx-operand y g) g) (when-not (= '% h) (own-op a))))))))
+                      (own-wrap (do (trapv-machine! h g (own-op a) (and (contains? x :c) (contains? y :c))) (binary h (cx-operand x g) (cx-operand y g) g)) (when-not (= '% h) (own-op a))))))))
       num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (own-wrap (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D is no place's value (read-place)
                   (cond
                     (= h '+) x
                     (cx-of g) (cx-unary h x)
-                    (wide-g? g) (cond (= h '-) (assoc x :e (list '.Neg (wt-of g) (:e x)))
+                    (wide-g? g) (cond (= h '-) (do (trapv-machine! h g (own-op a) false) (assoc x :e (list '.Neg (wt-of g) (:e x))))
                                       (and (= h 'bit-not) (wint-g? g)) (assoc x :e (list '.Not (wt-of g) (:e x)))
                                       :else (machine! "a wide value's " h))
                     (and (contains? x :c) (= h '-)) (if (float-g? g) (lit-val (- (double (:c x))) g) (lit-val (wrap-int (- (biginteger (:c x))) g) g))
                     (and (contains? x :c) (= h 'bit-not)) (lit-val (wrap-int (.not (biginteger (:c x))) g) g)
-                    (= h '-) (assoc x :e (list '- (:e x)) :fmul nil)
+                    (= h '-) (do (trapv-machine! h g (own-op a) false) (assoc x :e (list '- (:e x)) :fmul nil))
                     (= h 'bit-not) (assoc x :e (list 'bit-not (:e x)))
                     :else (machine! "a unary " h))) (own-op a)))
       num.not (let [x (first vs)] (merge (dissoc x :cc) {:e (list 'not (cnd x)) :g :bool}))
@@ -2711,6 +2724,7 @@
                           old (when (and post? *used*) (bind (place-read p)))
                           cur (place-read p)
                           ;; (computed at a bit-field's own type / and % alone show it, and a _Bool's test: a store keeps the low bits of any other)
+                          _ (when-not (or ptr? bool?) (trapv-machine! op ot (own-op a :c.op-own) false))
                           new (binary op (cond-> (cx-operand cur ot) ('#{/ %} op) (own-wrap (own-op a :c.op-own))) v ot)
                           new (if bool? (own-wrap new (own-op a :c.op-own)) new)
                           new (if bool? (conv (assoc new :e (cnd new) :g :bool) g) (conv new g))
@@ -3025,7 +3039,9 @@
     (machine! "a compound literal of static storage"))
   (if-not (= :clit (:place p))
     p
-    (let [ct (:ct p) off (scratch! (csize ct) (calign ct) (not (fault? "literal-room")))
+    (let [ct (:ct p) n (csize ct) aggregate? (contains? #{:array :struct :union} (:k (chk/unq ct)))
+          ;; (an aggregate of 16 bytes or more at 16, as the builder's: c-align16-1224)
+          off (scratch! n (if (and aggregate? (>= (long n) 16)) (max 16 (long (calign ct))) (calign ct)) (not (fault? "literal-room")))
           q {:place :mem :addr {:e (frame-addr off) :g 'int64 :s [] :reads #{(base-sym)}} :ct ct :g (place-g ct)}
           init (:init p)
           st (if (#{:array :struct :union :vector} (:k (chk/unq ct)))
@@ -4716,7 +4732,7 @@
         ftypes (into {} (for [d defns] [(:name d) (:t d)]))
         own (set (for [o (:objs frag) :let [kk (:k o)]] (if (vector? kk) (last kk) kk)))
         recs (recs-of unit)
-        ctx {:recs recs :unsigned-char (boolean (:unsigned-char u)) :no-builtin (boolean (:no-builtin u)) :fn-ids fn-ids
+        ctx {:recs recs :unsigned-char (boolean (:unsigned-char u)) :no-builtin (boolean (:no-builtin u)) :trapv (boolean (:trapv u)) :fn-ids fn-ids
              :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
              :static-map (into {} (map-indexed (fn [l i] [l (when i (long i))]) smap0))
              :file-types (into {} (for [e (vals (checker-entries u)) :when (and (:file-scope e) (:name e))] [(:name e) (:t e)]))
@@ -4920,7 +4936,7 @@
         [_ fn-frames] (build/fn-frames #(build/unit-fragment (:unit tu)))
         recs (recs-of unit)
         gname (into {} (for [n names] [n (go-name n)]))
-        ctx {:recs recs :unsigned-char (boolean (:unsigned-char (:unit tu))) :fn-ids (zipmap (distinct (concat names (keys fn-frames))) (range))
+        ctx {:recs recs :unsigned-char (boolean (:unsigned-char (:unit tu))) :no-builtin (boolean (:no-builtin (:unit tu))) :trapv (boolean (:trapv (:unit tu))) :fn-ids (zipmap (distinct (concat names (keys fn-frames))) (range))
              :statics {} :strings {} :compiled #{} :tls #{} :gname gname
              :ftypes (into {} (for [d defns] [(:name d) (:t d)])) :plain (set names) :needs-t #{}
              :fn-frames fn-frames :cdtor-tops (cdtor-tops (:unit tu)) :centries (checker-entries (:unit tu)) :aggs (atom {}) :init init-hooks :asm-volatile (facts/asm-volatile-ops unit)
@@ -4998,7 +5014,11 @@
                                              (if-not (contains? defs "main")
                                                (let [r (plain-only tu)]
                                                  ["no-main" (count (:plain r)) (:total r) "-" (rung-str (:rungs r)) (rung-str (:census r)) (str "plain: " (str/join " " (:plain r)) "; machine: " (pr-str (:machine r)))])
-                                               (let [r ((:run us (fn [_ f] (f))) id #(translate-program tu lib "main" (str "arbace/progs/" n)))
+                                               (let [r ((:run us (fn [_ f] (f))) id #(with-bindings (if (= "linkid" (System/getenv "CI_WORDS_MUTANT")) {}
+                                                                                       ;; c-words-1224: linked under the program's id, as ci's road
+                                                                                       ;; is (an unresolved name refused by name, not at 0)
+                                                                                       {(requiring-resolve 'arbace.c.runtime/*link-id*) id})
+                                                                       (translate-program tu lib "main" (str "arbace/progs/" n))))
                                                      d (java.io.File. (str out "/" n))
                                                      _ (.mkdirs d)
                                                      text ((:text us cf2g/go-text) (:forms r))
@@ -5023,8 +5043,12 @@
                                                        (when (seq errs) (str "; goi: " (str/join " | " (take 3 errs)))))])))))
                                        (catch Throwable e
                                          (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
-                                         (when (System/getenv "CGO_DEBUG") (.printStackTrace e))
-                                         ["error" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))]
+                                         (if-let [c (:ci/refused (ex-data e))]
+                                           ;; the link's refusal (c-words-1224: link-unresolved), a class of its own
+                                           ["refused" "-" "-" "-" "-" "-" (str (name c) ": " (.getMessage e))]
+                                           (do
+                                             (when (System/getenv "CGO_DEBUG") (.printStackTrace e))
+                                             ["error" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))))]
                              (.put res i (str/join "\t" (concat [id n] (map clean row) [(- (System/currentTimeMillis) t0)]))))
                            (recur))))))]
       (doseq [w workers] @w)

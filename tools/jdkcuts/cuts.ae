@@ -1,0 +1,31 @@
+;; arbace.lang.BytecodeVerifier's CUTS (doc/classes/BYTECODE-SURVEY.md §5), derived and compared: java 26's classes whose
+;; superclass the host's copy has cut, and the superclasses so named that the host lacks, up to one it has whole.
+;;   java tools/jdkcuts/Supers.java > .tmp/supers.txt          (java 26, on the main host)
+;;   ARBACE tools/jdkcuts/cuts.ae .tmp/supers.txt              (from the checkout, on the executable to ask)
+;; Prints the counts, then each pair the source's table lacks (+) and each it has that is not java 26's (-); exit 1 on one. An anonymous class
+;; (its name javac's count) is left out. By hand, when the host's JDK changes.
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(let [real (into {} (for [l (.split ^String (slurp (first *command-line-args*)) "\n") :let [[n s] (.split ^String l " ")]] [n s]))
+      slash (fn [^Class c] (.replace (.getName c) "." "/"))
+      host (memoize (fn [^String n] (try (Class/forName (.replace n "/" ".") false nil) (catch Throwable _ nil))))
+      ;; (an interface's superclass is Object in its class file and none by reflection)
+      cut? (fn [n] (when-let [^Class c (host n)]
+                     (and (not (.isInterface c)) (not (re-find #"\$\d+$" n))
+                          (not= (real n) (if-let [s (.getSuperclass c)] (slash s) "-")))))
+      cuts (filter cut? (keys real))
+      pairs (loop [m (sorted-map) todo (seq cuts)]
+              (if-let [n (first todo)]
+                (if (or (m n) (= "java/lang/Object" n) (and (host n) (not (cut? n))))
+                  (recur m (rest todo))
+                  (recur (assoc m n (real n)) (cons (real n) (rest todo))))
+                m))
+      src (slurp "arbace/lang/BytecodeVerifier.ae")
+      table (let [i (.indexOf ^String src "(BytecodeVerifier/pairs") j (.indexOf ^String src "))\n" i)]
+              (apply hash-map (remove empty? (mapcat #(.split ^String (second %) " ") (re-seq #"\"([^\"]*)\"" (subs src i j))))))
+      more (remove (fn [[n s]] (= s (table n))) pairs)
+      less (remove (fn [[n s]] (= s (real n))) table)]
+  (println "jdkcuts:" (count real) "classes," (count (filter host (keys real))) "the host's," (count cuts) "with another superclass;" (count pairs) "pairs," (count table) "in the source")
+  (doseq [[n s] more] (println "+" n s))
+  (doseq [[n s] less] (println "-" n s))
+  (flush)
+  (System/exit (if (or (seq more) (seq less)) 1 0)))

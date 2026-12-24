@@ -82,20 +82,23 @@
             forms))))
 
 (defn check-read
-  "A read checked for ci: {:rd :results :std :unsigned-char :errors}."
+  "A read checked for ci: {:rd :results :std :unsigned-char :errors}, :trapv true when -ftrapv is the unit's (file-config's :args, after
+  -fwrapv and -fno-strict-overflow: ftrapv-1224)."
   [h fc rd]
   (let [;; the empty asm templates' operands as C forms (arbace.c.build/lower-asms), checked and built as the program's own
         rd (-> rd
                (update :forms (comp chk/scope-labels patch-fmt-fp patch-feupdateenv build/lower-asms))
                (update :units (fn [us] (when us (into (empty us) (for [[k u] us] [k (update u :forms (comp chk/scope-labels build/lower-asms))]))))))
         uc (boolean (some #{"-funsigned-char"} (:args fc)))
-        r (chk/check-unit rd (keyword (:std fc)) (annot/builtin-forms h fc) :results true :ldouble-size 16 :unsigned-char uc
+        ;; c-options-1223: -fgnu89-inline or -fno-gnu89-inline, the last given (file-config's :args); nil, the standard's default
+        g89 (cond (some #{"-fgnu89-inline"} (:args fc)) true (some #{"-fno-gnu89-inline"} (:args fc)) false)
+        r (chk/check-unit rd (keyword (:std fc)) (annot/builtin-forms h fc) :results true :ldouble-size 16 :unsigned-char uc :gnu89-inline g89
                           :unsigned-bitfields (host/unsigned-bitfields? (:args fc))
                           ;; the references are built with -fpermissive -w (bin/lib/ci/record-ref)
                           :permissive true)]
-    {:rd rd :results (:results r) :std (keyword (:std fc)) :unsigned-char uc :errors (:errors r)
-     ;; c-options-1223: -fgnu89-inline or -fno-gnu89-inline, the last given (file-config's :args); nil, the standard's default
-     :gnu89-inline (cond (some #{"-fgnu89-inline"} (:args fc)) true (some #{"-fno-gnu89-inline"} (:args fc)) false)}))
+    (cond-> {:rd rd :results (:results r) :std (keyword (:std fc)) :unsigned-char uc :errors (:errors r)
+             :gnu89-inline g89}
+      (some #{"-ftrapv"} (:args fc)) (assoc :trapv true))))
 
 (defn run-options
   "The options a run list's line gives its file's read on the run route (nodes-list, cf2g's compile-list): `opts` (list-opts')
@@ -106,26 +109,41 @@
   [opts]
   (into (vec opts) host/judge-tail))
 
+(defn run-refusal
+  "Why a run refuses the file of the configuration `fc` (file-config's) though its read models every option: the read's refusal
+  {:refused :option :message M} of file-config's :run-unsupported (the execution character set: the constants of characters a run
+  would print are not judged by the read, c-options-1223), or nil. Every road's (read-unit; arbace.kernel.cstruct/read-tu, c2r's and
+  cgo's: c-options-1224). The last -fexec-charset= decides, as gcc's; UTF-8 in any spelling gcc takes (UTF-8, UTF8, either case)
+  changes nothing and is taken (gcc 15.2, main's answer, c-options-1224)."
+  [fc]
+  (when-let [u (last (:run-unsupported fc))]
+    (when-not (re-matches #"(?i)-fexec-charset=utf-?8" u)
+      {:refused :option :message (str "option " u ": not modelled (an execution character set other than UTF-8)")})))
+
+(defn unit-options
+  "The checked unit's options past the checker, from file-config's :args (each family's last spelling alone there, in place), one
+  reading for every road (read-unit; arbace.kernel.cstruct/read-tu, so c2r and cgo: c-options-1224): :no-builtin, gcc's builtins
+  not expanded (queue 522: arbace.c.build's abs and its kin), by the last of -fbuiltin, -fno-builtin, -ffreestanding and -fhosted:
+  gcc's one variable, flag_no_builtin, which -ffreestanding sets and -fhosted clears too (c-opts.cc; gcc 15.2's answers, a1385's
+  reading, c-options-1224: -ffreestanding -fbuiltin expands them, -fno-builtin -fhosted too), the hosted macro still the last of
+  -ffreestanding and -fhosted alone; :common, the unit's tentative definitions common ones (the last of -fcommon and -fno-common)."
+  [fc]
+  {:no-builtin (contains? #{"-fno-builtin" "-ffreestanding"}
+                          (last (filter #{"-fbuiltin" "-fno-builtin" "-ffreestanding" "-fhosted"} (:args fc))))
+   :common (= "-fcommon" (last (filter #{"-fcommon" "-fno-common"} (:args fc))))})
+
 (defn read-unit
   "The C file `path` (absolute, or relative to `base`) read and checked: a unit, or {:error ...}/{:refused ...}. An option the
-  read models but a run does not (file-config's :run-unsupported: the execution character set) refuses the file here."
+  read models but a run does not (run-refusal) refuses the file here."
   [h opts ^String base ^String path]
   (let [fc (host/file-config opts "gnu23")
         ;; CS275 (b): a table or the main file itself included inside a declaration is the main file's (as the libc's read)
-        rd (if-let [u (seq (:run-unsupported fc))]
-             ;; c-options-1223: the constants of characters a run would print are not judged by the read
-             {:refused :option :message (str "option " (str/join " " u) ": not modelled (an execution character set other than UTF-8)")}
-             (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true] (rc/read-c (host/config h fc base) fc path false)))]
+        rd (or (run-refusal fc)
+               (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true] (rc/read-c (host/config h fc base) fc path false)))]
     (cond
       (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
       (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
-      :else (let [u (check-read h fc rd)
-                  ;; queue 522: gcc's builtins expanded (arbace.c.build: abs and its kin) unless -fno-builtin or -ffreestanding
-                  ;; (file-config's :args: the last of -fbuiltin and -fno-builtin, of -ffreestanding and -fhosted, c-options-1223)
-                  u (assoc u :no-builtin (boolean (some #(or (= % "-fno-builtin") (= % "-ffreestanding")) (:args fc)))
-                                ;; -fcommon: the unit's tentative definitions are common ones (the last of it and -fno-common counts;
-                                ;; file-config's :args keeps that one alone, so the run route's list line has it too)
-                                :common (= "-fcommon" (last (filter #{"-fcommon" "-fno-common"} (:args fc)))))
+      :else (let [u (merge (check-read h fc rd) (unit-options fc))
                   ;; the reference builds with -fpermissive (gcc 15's implicit declarations a warning there)
                   u (update u :errors (fn [es] (vec (remove #(re-find #"implicit declaration of function" %) es))))]
               (if (seq (:errors u))
@@ -501,6 +519,10 @@
     (let [h (host/load-host host-dir)
           out (second (drop-while #(not= % "-o") args))
           args (loop [as (seq args) acc []] (cond (nil? as) acc (= "-o" (first as)) (recur (nnext as) acc) :else (recur (next as) (conj acc (first as)))))
+          ;; c-words-1224: --link-id=ID links the program under that id (arbace.c.runtime/*link-id*: an unresolved function or
+          ;; object refused by name, as gcc's link refuses it); bin/ci run's, bin/ci nodes stays unbound (837's review, H1)
+          link-id (some #(when (str/starts-with? % "--link-id=") (subs % 10)) args)
+          args (remove #(str/starts-with? % "--link-id=") args)
           opts (vec (map #(if (str/starts-with? % "--std=") (str "-std=" (subs % 6)) %) (filter #(.startsWith ^String % "-") args)))
           files (remove #(.startsWith ^String % "-") args)
           us (mapv #(read-unit h opts "." %) files)
@@ -509,7 +531,9 @@
         (do (binding [*out* *err*] (println (str (name (:status bad)) ": " (:message bad)))) (System/exit 1))
         (let [r (binding [*musl* (when-not (System/getenv "CI_NO_MUSL")
                                    ((requiring-resolve 'arbace.c.runtime/library) h (System/getProperty "user.dir")))]
-                  (nodes us))]
+                  (with-bindings (if (and link-id (not= "linkid" (System/getenv "CI_WORDS_MUTANT")))
+                                   {(requiring-resolve 'arbace.c.runtime/*link-id*) link-id} {})
+                    (nodes us)))]
           (if (= :ok (:status r))
             (do (spit out (:text r)) (System/exit 0))
             (do (binding [*out* *err*] (println (str "refused (" (name (:class r)) "): " (:message r)))) (System/exit 1))))))

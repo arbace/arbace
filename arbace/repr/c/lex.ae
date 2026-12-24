@@ -19,32 +19,31 @@
   keyword named as cc's tokCh, :IDENTIFIER, :PPNUMBER, :STRINGLITERAL ..., or the character of a
   one-character token, `\\newline` for a line's end, `\\space` for a separator the preprocessor
   inserts), `src`, `sep`, `pf` and `po` the file and offset its position is computed from (cc's
-  token.Position, `#line` applied), `m` the object-like macro whose expansion made it, `hs` its
-  hide set. The preprocessor is arbace.repr.c.pp.")
+  token.Position, `#line` applied), `m` the object-like macro whose expansion made it, `hs` true for
+  a name met while its macro was off, which is never expanded (cc's hide set), false for another token of an expansion, nil for one
+  the file has (C++'s reader asks it for the invocations). The preprocessor is arbace.repr.c.pp.")
 
 (set! *warn-on-reflection* true)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Files and positions (modernc.org/token's File: the line table and the #line infos)
 
-;; nonl: whether the file has no new-line at its end (new-file appends it), which no backslash splices
-(deftype CFile [^String name ^bytes buf ^long size ^java.util.ArrayList lines ^java.util.ArrayList infos nonl])
+;; `cut`: whether the file ends in a backslash (white space after it or not) and no new-line: new-file's is not spliced to it
+(deftype CFile [^String name ^bytes buf ^long size ^java.util.ArrayList lines ^java.util.ArrayList infos cut])
+
+(defn- hspace? "White space within a line (a splice's, splice-at)." [^long c] (or (= c 32) (= c 9) (= c 12) (= c 11)))
 
 (defn new-file
   "A source file of `bytes`, a new-line appended when it does not end in one (5.1.1.2, 2). Arbace (after-tag 247): after a
-  backslash a space too, so that the new-line the file lacks is not spliced: the backslash stays, a stray token, as in gcc."
+  backslash the new-line the file lacks is not spliced (`cut`): the backslash stays, a stray token, as in gcc."
   ^CFile [^String name ^bytes bs]
   (let [n (alength bs)
-        nonl (and (pos? n) (not= (aget bs (dec n)) (byte 10)))
-        bs (if nonl
-             (let [bsl? (= (aget bs (dec n)) (byte 92)) b (java.util.Arrays/copyOf bs (if bsl? (+ n 2) (inc n)))]
-               (when bsl? (aset b n (byte 32)))
-               (aset b (dec (alength b)) (byte 10))
-               b)
-             bs)
+        bare (and (pos? n) (not= (aget bs (dec n)) (byte 10)))
+        cut (and bare (loop [i (dec n)] (and (>= i 0) (let [c (long (aget bs i))] (if (hspace? c) (recur (dec i)) (= c 92))))))
+        bs (if bare (let [b (java.util.Arrays/copyOf bs (inc n))] (aset b n (byte 10)) b) bs)
         lines (java.util.ArrayList.)]
     (.add lines (long 0))
-    (CFile. name bs (alength ^bytes bs) lines (java.util.ArrayList.) nonl)))
+    (CFile. name bs (alength ^bytes bs) lines (java.util.ArrayList.) cut)))
 
 (defn add-line
   "modernc.org/token's AddLine: a line starts at `off`, ignored unless after the last and before the
@@ -134,8 +133,9 @@
 
 (defn with-texts ^Tok [^Tok t ch src sep] (spelled (Tok. ch src sep (.-pf t) (.-po t) (.-m t) (.-hs t)) t))
 (defn with-hs ^Tok [^Tok t hs] (spelled (Tok. (.-ch t) (.-src t) (.-sep t) (.-pf t) (.-po t) (.-m t) hs) t))
-(defn with-pos ^Tok [^Tok t ^Tok at] (spelled (Tok. (.-ch t) (.-src t) (.-sep t) (.-pf at) (.-po at) (.-m t) (.-hs t)) t))
-(defn with-pos-m ^Tok [^Tok t ^Tok at m] (spelled (Tok. (.-ch t) (.-src t) (.-sep t) (.-pf at) (.-po at) m (.-hs t)) t))
+;; (a token of an expansion put at its invocation: hs false or true, never nil)
+(defn with-pos ^Tok [^Tok t ^Tok at] (spelled (Tok. (.-ch t) (.-src t) (.-sep t) (.-pf at) (.-po at) (.-m t) (boolean (.-hs t))) t))
+(defn with-pos-m ^Tok [^Tok t ^Tok at m] (spelled (Tok. (.-ch t) (.-src t) (.-sep t) (.-pf at) (.-po at) m (boolean (.-hs t))) t))
 
 (defn tok-position
   "A token's position, [filename line column], or nil for one made without a source (cc's zero
@@ -338,8 +338,65 @@
               (do (.append b c) (recur (inc i)))))
           (.toString b))))))
 
+;; Arbace (read-print-diff-5-1224, a806's reading of read-print-diff-4-1224): phase 2's line splice, one rule for the lexer and
+;; for the texts read beside its tokens (arbace.repr.cpp.convert's): a backslash, then any spaces, tabs, form feeds or vertical
+;; tabs, then LF or CRLF. GCC and clang both splice a backslash and a new-line with white space between (libcpp's _cpp_clean_line,
+;; "backslash and newline separated by space"; clang's -Wbackslash-newline-escape): g++ 15.2 and clang++ 23 -E on
+;; `// note \ ` then `int z = 1;` give no `int z = 1;`. GCC counts a NUL among that white space as well, clang does not: no NUL here.
+(def splice-re "Phase 2's line splice as a regexp (splice-rest's rule)." #"\\[ \t\f\x0B]*\r?\n")
+
+(defn- splice-rest-bytes
+  "A line splice's length after its backslash, which stands before `i` of the file `f`: its white space and its LF or
+  CRLF; 0 when no new-line ends the white space, or only the one new-file gave a file that ends in the backslash (`cut`)."
+  ^long [^CFile f ^bytes buf ^long len ^long i]
+  (loop [j i]
+    (if (>= j len)
+      0
+      (let [c (bit-and (long (aget buf j)) 0xff)]
+        (cond (hspace? c) (recur (inc j))
+              (= c 10) (if (and (= (inc j) len) (.-cut f)) 0 (- (inc j) i))
+              (and (= c 13) (< (inc j) len) (= (aget buf (inc j)) (byte 10))) (- (+ j 2) i)
+              :else 0)))))
+
+(defn splice-at
+  "Phase 2's line splice at `i` of the text `t`: its length, its backslash, white space and LF or CRLF (splice-rest-bytes'
+  rule); 0 for none."
+  ^long [^CharSequence t ^long i]
+  (let [n (.length t)]
+    (if (or (>= i n) (not= \\ (.charAt t (int i))))
+      0
+      (loop [j (inc i)]
+        (if (>= j n)
+          0
+          (let [c (long (int (.charAt t (int j))))]
+            (cond (hspace? c) (recur (inc j))
+                  (= c 10) (- (inc j) i)
+                  (and (= c 13) (< (inc j) n) (= \newline (.charAt t (int (inc j))))) (- (+ j 2) i)
+                  :else 0)))))))
+
+(defn splice-ends?
+  "Whether the LF at `e` of the text `t` ends a line splice (splice-at's rule, read backwards)."
+  [^CharSequence t ^long e]
+  (let [j (if (and (pos? e) (= \return (.charAt t (int (dec e))))) (dec e) e)]
+    (loop [j (dec j)]
+      (cond (neg? j) false
+            (hspace? (long (int (.charAt t (int j))))) (recur (dec j))
+            :else (= \\ (.charAt t (int j)))))))
+
+(defn unsplice
+  "The text `t` with its line splices taken out (phase 2)."
+  ^String [^String t]
+  (if (neg? (.indexOf t "\\")) t (.replaceAll (.matcher ^java.util.regex.Pattern splice-re t) "")))
+
+(defn- file-end?
+  "Whether only white space stands between the byte at the offset and the file's last new-line."
+  [^Scanner s]
+  (let [^bytes buf (.-buf s) e (dec (long (.-len s)))]
+    (loop [j (inc (long (st s OFF)))]
+      (cond (>= j e) true (hspace? (long (aget buf j))) (recur (inc j)) :else false))))
+
 (defn rune
-  "scanner.rune: the rune at the offset, a line splice before it skipped (and the line added), -1
+  "scanner.rune: the rune at the offset, the line splices before it skipped (and their lines added), -1
   at the end or when closed."
   ^long [^Scanner s]
   (cond
@@ -347,25 +404,21 @@
     (and (neg? (st s CH)) (>= (st s OFF) (.-len s))) (do (st! s CLOSED 1) EOF)
     :else
     (do
-      (when (= (peek-byte s 0) 92)
-        (cond
-          (= (peek-byte s 1) 10)
-          (do (st! s JOINED 1) (st! s OFF (+ (st s OFF) 2)) (add-line (.-f s) (st s OFF)))
-          (and (= (peek-byte s 1) 13) (= (peek-byte s 2) 10))
-          (do (st! s JOINED 1) (st! s OFF (+ (st s OFF) 3)) (add-line (.-f s) (st s OFF)))
-          ;; blanks between the backslash and the line's end: a splice with libcpp's warning (_cpp_clean_line; c-pp-dg-1224)
-          (contains? #{32 9 12 11} (peek-byte s 1))
-          (let [k (loop [k 2] (if (contains? #{32 9 12 11} (peek-byte s k)) (recur (inc k)) k))
-                k (long (if (and (= (peek-byte s k) 13) (= (peek-byte s (inc (long k))) 10)) (inc (long k)) k))]
-            (when (and (= (peek-byte s k) 10) (not (and (.-nonl (.-f s)) (= (+ (st s OFF) k 1) (.-len s))))) ; (new-file's own new-line)
-              (st! s JOINED 1) (st! s OFF (+ (st s OFF) k 1)) (add-line (.-f s) (st s OFF))))))
-      ;; Arbace (CS50 (a)): ??/ is a backslash in phase 1, so ??/ before a new-line is a splice
-      (when (and (= (st s TRIGRAPHS) 1) (= (peek-byte s 0) 63) (= (peek-byte s 1) 63) (= (peek-byte s 2) 47))
-        (cond
-          (= (peek-byte s 3) 10)
-          (do (st! s JOINED 1) (st! s TRI 1) (st! s OFF (+ (st s OFF) 4)) (add-line (.-f s) (st s OFF)))
-          (and (= (peek-byte s 3) 13) (= (peek-byte s 4) 10))
-          (do (st! s JOINED 1) (st! s TRI 1) (st! s OFF (+ (st s OFF) 5)) (add-line (.-f s) (st s OFF)))))
+      ;; Arbace (read-print-diff-5-1224): each splice (splice-rest-bytes' rule, white space before the new-line too), one
+      ;; after another; a backslash the file ends with, no new-line after it, is a stray token (after-tag 247, scan0's :OTHER)
+      (loop []
+        (let [off (st s OFF) buf ^bytes (.-buf s) len (.-len s)]
+          (cond
+            (= (peek-byte s 0) 92)
+            (let [k (splice-rest-bytes (.-f s) buf len (inc off))]
+              (when (pos? k)
+                (st! s JOINED 1) (st! s OFF (+ off 1 k)) (add-line (.-f s) (st s OFF)) (recur)))
+            ;; Arbace (CS50 (a)): ??/ is a backslash in phase 1, so ??/ before a new-line is a splice
+            (and (= (st s TRIGRAPHS) 1) (= (peek-byte s 0) 63) (= (peek-byte s 1) 63) (= (peek-byte s 2) 47))
+            (let [k (splice-rest-bytes (.-f s) buf len (+ off 3))]
+              (when (pos? k)
+                (st! s JOINED 1) (st! s TRI 1) (st! s OFF (+ off 3 k)) (add-line (.-f s) (st s OFF)) (recur)))
+            :else nil)))
       (if (>= (st s OFF) (.-len s)) ; Arbace (after-tag 247): a splice ended the file
       (do (st! s CLOSED 1) EOF)
       (let [off (st s OFF)
@@ -389,9 +442,9 @@
     (let [prev (st s CH)]
       (st! s OFF (+ (st s OFF) (st s CHSIZE)))
       (st! s CH EOF)
-      (let [r (rune s)]
-        (when (= prev 10) (add-line (.-f s) (st s OFF)))
-        r))))
+      ;; Arbace: before rune, which skips the splices the new line begins with (after it the line was lost: __LINE__ one less)
+      (when (= prev 10) (add-line (.-f s) (st s OFF)))
+      (rune s))))
 
 (defn- latin1 ^String [^bytes buf ^long from ^long to]
   (String. buf (int from) (int (- to from)) "ISO-8859-1"))
@@ -400,8 +453,6 @@
   "A token kind from a rune: the character (a long beyond the BMP)."
   [^long c]
   (if (< c 0x10000) (char c) c))
-
-(defn- unspliced ^String [^String t] (.replaceAll t "\\\\[ \\t\\f\\x0B]*\\r?\\n" ""))
 
 (defn new-token
   "scanner.newToken: the token from the separator's start and the source's to the offset, line
@@ -415,16 +466,16 @@
       (not (zero? (st s TRI))) ; Arbace (CS50 (a)): phase 1's trigraphs, then the splices
       (do (st! s JOINED 0) (st! s TRI 0)
           (tok ch
-               (unspliced (replace-trigraphs text))
-               (unspliced (replace-trigraphs stext))
+               (unsplice (replace-trigraphs text))
+               (unsplice (replace-trigraphs stext))
                (.-f s) src))
       (zero? (st s JOINED))
       (tok ch text stext (.-f s) src)
       :else
       (do (st! s JOINED 0)
           (tok ch
-               (unspliced text)
-               (unspliced stext)
+               (unsplice text)
+               (unsplice stext)
                (.-f s) src)))))
 
 (defn- err [^Scanner s msg] ((.-eh s) msg))
@@ -893,8 +944,16 @@
               (do (loop [j q] (when (< j end) (when (= (aget buf j) 10) (add-line (.-f s) (inc j))) (recur (inc j))))
                   (st! s OFF end) (st! s CH EOF) (st! s JOINED 0) (st! s TRI 0)
                   (rune s)
-                  (let [^Tok t (new-token s (udl-suffix s kind 34)) text ^String (.-src t)]
-                    (if (.contains text "\r\n") (tok (.-ch t) (.replace text "\r\n" "\n") (.-sep t) (.-pf t) (.-po t)) t)))))
+                  ;; (read-print-diff-5b-1224, S2: a splice after the closing quote, or in the ud-suffix, is skipped by rune and
+                  ;; makes the token joined, and new-token takes the splices out of its whole text; the raw string's own are its
+                  ;; characters, [lex.pptoken]/3.1, so only the text after the quote loses them: `R\"(a\\` + `b)\"\\` + `;` is
+                  ;; a, backslash, new-line, b, as g++ 15.2 and clang 23 read it)
+                  (let [k (udl-suffix s kind 34)
+                        tail (when-not (and (zero? (st s JOINED)) (zero? (st s TRI)))
+                               (let [x (latin1 buf end (st s OFF))] (if (zero? (st s TRI)) (unsplice x) (unsplice (replace-trigraphs x)))))
+                        ^Tok t (new-token s k)
+                        text (if tail (str (latin1 buf start end) tail) ^String (.-src t))]
+                    (if (or tail (.contains text "\r\n")) (tok (.-ch t) (.replace text "\r\n" "\n") (.-sep t) (.-pf t) (.-po t)) t)))))
           (or (< b 0) (contains? #{32 41 92 10 9 11 12 13} b)) ; (a quote is one, libcpp's lex_raw_string; c-pp-dg-1224)
           (do (err s (str (pos-str s start) ": invalid character in raw string delimiter")) (fail s))
           :else (recur (inc i)))))))
@@ -1003,9 +1062,8 @@
           ;; Arbace (queue 496): in C a universal character name of a character no identifier begins with is one token
           (and (= c 92) (pos? (ucn-length s))) (stray-ucn s)
           (and (>= c 48) (<= c 57)) (ppnumber s)
-          ;; Arbace (after-tag 247): a file's last byte (new-file's space and new-line after it), or blanks alone after it
-          (and (= c 92) (.-nonl (.-f s))
-               (loop [k 1] (cond (= (+ (st s OFF) k 1) (.-len s)) true (contains? #{32 9 11 12} (peek-byte s k)) (recur (inc k)) :else false))) (do (shift s) (new-token s :OTHER))
+          ;; Arbace (after-tag 247): a backslash the file ends with (new-file's `cut`; the lone one before white space only)
+          (and (= c 92) (.-cut ^CFile (.-f s)) (file-end? s)) (do (shift s) (new-token s :OTHER))
           :else (do (shift s) (new-token s (ch-of c))))))))
 
 (defn- header-name

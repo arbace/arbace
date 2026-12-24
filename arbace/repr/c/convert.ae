@@ -791,6 +791,47 @@
   (when-let [^java.util.TreeMap t (some-> ^HashMap (cx :fn-macros) (.get nm))]
     (when-let [e (.lowerEntry t (Long/valueOf po))] (true? (.getValue e)))))
 
+(defn- kept-key
+  "The entry of pp's :kept that names the main file's token `t`, or nil."
+  [t]
+  (when (and (main-tok? t) (instance? HashSet (cx :kept)))
+    (let [k [(cx :main-name) (long (.-po ^PTok t)) (.-src ^PTok t)]] (when (.contains ^HashSet (cx :kept) k) k))))
+
+(defn- kept-callee!
+  "Whether the callee's last name is one the preprocessor left a name before something else than its `(` (pp's :kept), noted as written."
+  [callee]
+  (let [t (case (cs callee) (:PostfixExpressionSelect :PostfixExpressionPSelect) (g callee :Token2) :PrimaryExpressionIdent (g callee :Token)
+                (first-main-tok callee))
+        k (kept-key t)]
+    (when k (.add ^HashSet (cx :kept-done) k) true)))
+
+(defn- kept-declared
+  "The metadata `m` of the function name `nt` declares, of type `t`, with :c/paren-name when it is one of pp's :kept: printed `(W)`, as a
+  source must write it (`int (W)(int x)`, or a directive between the two)."
+  [m nt t]
+  (if-let [k (when (and (seq? t) (= 'fn (first t))) (kept-key nt))]
+    (do (.add ^HashSet (cx :kept-done) k) (assoc m :c/paren-name true))
+    m))
+
+(defn- kept-left!
+  "Refuses a name of pp's :kept that a `(` of the main file follows elsewhere than in a call or as a declared function's name (an
+  attribute's, a keyword's): the forms hold no directive between the two, and the print's preprocessor would take the macro."
+  [tree]
+  (when (and (instance? HashSet (cx :kept)) (some (fn [[f]] (= f (cx :main-name))) (cx :kept)))
+    (let [toks (java.util.TreeMap.) stack (java.util.ArrayDeque.)]
+      (.push stack tree)
+      (while (not (.isEmpty stack))
+        (let [x (.pop stack)]
+          (cond (instance? PTok x) (.put toks (Long/valueOf (long (.-seq ^PTok x))) x)
+                (instance? HashMap x) (doseq [c (children x)] (when c (.push stack c))))))
+      (reduce (fn [^PTok a ^PTok t]
+                (when (and a (= "(" (.-src t)) (main-tok? t))
+                  (when-let [k (kept-key a)]
+                    (when-not (.contains ^HashSet (cx :kept-done) k)
+                      (refuse :kept-macro-name (str "the macro's name " (.-src a) " left a name by a directive before its (") nil))))
+                t)
+              nil (.values toks)))))
+
 (defn- recovered [n f]
   (let [t (group-of n) form (f)]
     (cond
@@ -1194,7 +1235,7 @@
 (defn- name-with
   "The declared name's symbol with its type as the tag and `m` merged."
   [name-tok t m]
-  (let [s (ident-tok name-tok)]
+  (let [s (ident-tok name-tok) m (kept-declared m name-tok t)]
     (if (seq? s) ; (c/id "...")
       (addm s (assoc m :tag t))
       (with-meta s (assoc m :tag t)))))
@@ -1505,10 +1546,15 @@
                         (let [f (expr callee) as (map expr args)
                               ;; CS82 (b): a callee named as a function-like macro defined where it stands came from an expansion
                               ;; that hid it from the macro (macro-skip-expand.c's `square(square)(2)`, the name painted): printed
-                              ;; parenthesized, `(square)(2)`, which no macro takes, the reread's (:c/paren) the same
-                              f (if (and (symbol? f) (not (:c/macro (meta f))) (not (:c/paren (meta f))) (has-main? callee)
-                                         (fn-macro-at? (name f) (min-po callee)))
-                                  (addm f {:c/paren true})
+                              ;; parenthesized, `(square)(2)`, which no macro takes, the reread's (:c/paren) the same; so is another
+                              ;; macro's invocation that gives the name (`G`, `#line 50`, `(4)` on three lines, G W): `(G)(4)`
+                              ;; (the names the preprocessor left names, wherever the macro is defined: pp's :kept)
+                              ;; with a member's name last the whole callee: `(a.op)(4)`
+                              f (if (and (or (symbol? f) (#{:PostfixExpressionSelect :PostfixExpressionPSelect} (cs callee)))
+                                         (instance? arbace.lang.IObj f) (has-main? callee) (let [k? (kept-callee! callee)]
+                                         (and (not (:c/paren (meta f))) (not (:c/paren-outer (meta f)))
+                                         (or k? (and (symbol? f) (not (:c/macro (meta f))) (fn-macro-at? (name f) (min-po callee)))))))
+                                  (addm f (if (:c/macro (meta f)) {:c/paren-outer true} {:c/paren true}))
                                   f)]
                           (if (and (symbol? (value f)) (reserved-heads (value f)) (not (instance? Lit f)))
                             (Lv (list* 'c/call f as))
@@ -1701,7 +1747,8 @@
   "One declarator's form: c/typedef, c/declare, c/var."
   [spec nt t m init asm]
   (let [{:keys [typedef]} spec
-        nm (ident-tok nt)]
+        nm (ident-tok nt)
+        m (kept-declared m nt t)]
     (when (and (not (= init ::none)) (not typedef) (or (fn-type? t) (typedef-fn? t))) ; (a typedef's is the parser's)
       (decl-error! nt (str "function '" (tsrc nt) "' is initialized like a variable")))
     (cond
@@ -2302,7 +2349,7 @@
                                 ps)
                  {:c/kr true}))
              ps)
-        m (cond-> (name-fn-attrs sm t) as (assoc :c/attrs as) def-attrs (assoc :c/def-attrs def-attrs)
+        m (cond-> (kept-declared (name-fn-attrs sm t) nt t) as (assoc :c/attrs as) def-attrs (assoc :c/def-attrs def-attrs)
             ;; CS160, CS172 (a): a definition's diagnostics are at the declarator's line, not the definition's first (`void` on a line of its own)
             (and (instance? PTok nt) (has-main? node)) (assoc :line (line-of (.-po ^PTok nt))))
         nm (ident-tok nt)
@@ -3003,7 +3050,7 @@
         (refuse :self-include "the main file includes itself: its tokens are the main file's twice"))
       (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :unsigned-bitfields (boolean (:unsigned-bitfields opts)) :lex-mask (:lex-mask opts)
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
-                      :fn-macros (macro-table (:layer r) main-name) :typedefs (atom {}) :signed-typedefs (atom #{}) :claimed (HashSet.)
+                      :fn-macros (macro-table (:layer r) main-name) :kept (:kept r) :kept-done (HashSet.) :typedefs (atom {}) :signed-typedefs (atom #{}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
                       :macro-spans (java.util.TreeMap.) :invocations (java.util.TreeMap.) :tree-toks (ArrayList.)
                       :span-dirs (ArrayList.)
@@ -3171,6 +3218,7 @@
                       (when (seq fs) (.add items [(min-po ed) (first fs)]))))
                   (doseq [[off df] (placed-at :top (count main-eds))] (.add out df) (.add items [off df]))
                   (macro-directives!)
+                  (kept-left! (:tree r))
                   {:forms (vec out) :units (into {} units) :items (vec items)})))))))
     (catch arbace.lang.ExceptionInfo e
       (cond

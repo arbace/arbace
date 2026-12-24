@@ -257,7 +257,19 @@
     ^{:tag (slice byte)} pool
     ^{:tag string} cstrs))
 
-(go/func binImage "binImage is the image of a binary one's bytes: b its header and hot part, cold the rest, nil when the caller has not read it (then no\nfunction has its instructions). Both parts' seals are asked first: a table is read only when its bytes are the sealed ones.\n" [^{:tag (slice byte)} b ^{:tag (slice byte)} cold] :results [(* NativeImage) error]
+(go/func binWithin "binWithin is nil when n things at at lie in a part of lim of them, else the refusal by the column's name col: a table's word is held to\nits part before anything is sliced by it (reader-guard-1224), so that a binary image whose words are not its writer's is refused, not read\npast its parts.\n" ^error [^string col ^int at ^int n ^int lim]
+  (when (or (< at 0) (< n 0) (> at (- lim n)))
+    (return (fmt/Errorf "native: column %s of %d (and %d after it) past its part of %d" col at n lim)))
+  (return nil))
+
+(go/var ^{:tag bool :doc "BinGuard: binImage holds each table word to its part (binWithin); tools/flatrun --native-bin-guard off clears it, a mutant whose rows\nmust then fail.\n"} BinGuard true)
+
+(go/func binSpan "binSpan is binWithin's answer while BinGuard holds, nil when the mutant has cleared it.\n" ^error [^string col ^int at ^int n ^int lim]
+  (when (not BinGuard)
+    (return nil))
+  (return (binWithin col at n lim)))
+
+(go/func binImage "binImage is the image of a binary one's bytes: b its header and hot part, cold the rest, nil when the caller has not read it (then no\nfunction has its instructions). Both parts' seals are asked first: a table is read only when its bytes are the sealed ones. Each word\nthat places a thing in a part is held to that part before it is sliced by (binSpan), and a function's index taken twice is refused.\n" [^{:tag (slice byte)} b ^{:tag (slice byte)} cold] :results [(* NativeImage) error]
   (let [^binTables t (zero binTables)
         pos binHeader
         sizes (binSizes b)
@@ -271,23 +283,41 @@
       (set! hot (append hot (subslice b pos (+ pos n))))
       (set! pos (+ pos n)))
     (set! (values (.-fns t) (.-exits t) (.-wide t) (.-strs t) (.-code t)) (values (aget hot 0) (aget hot 1) (aget hot 2) (conv string (aget hot 3)) (aget hot 4)))
+    ;; the tables' rows whole
+    (when (and BinGuard (or (!= (% (len (.-fns t)) (* 4 fnWords)) 0) (!= (% (len (.-exits t)) (* 4 exitWords)) 0) (!= (% (len (.-wide t)) 4) 0)))
+      (return nil (fmt/Errorf "native: a binary image whose tables are not whole rows: fns %d, exits %d, wide %d bytes" (len (.-fns t)) (len (.-exits t)) (len (.-wide t)))))
     (when (!= cold nil)
+      (when [err (binSpan "ids.length" 0 (aget sizes 5) (len cold))] (!= err nil)
+        (return nil err))
       (set! (.-ids t) (subslice cold 0 (aget sizes 5)))
-      (let [p (subslice cold (aget sizes 5))
-            n (* 20 (get32 p 0))]
-        (set! (.-pool t) (subslice p 4 (+ 4 n)))
-        (set! (.-cstrs t) (conv string (subslice p (+ 4 n))))))
+      (let [p (subslice cold (aget sizes 5))]
+        (when [err (binSpan "pool.entries" 0 4 (len p))] (!= err nil)
+          (return nil err))
+        (let [n (* 20 (get32 p 0))]
+          (when [err (binSpan "pool.entries" 4 n (len p))] (!= err nil)
+            (return nil err))
+          (when (and BinGuard (!= (% (len (.-ids t)) 4) 0))
+            (return nil (fmt/Errorf "native: a binary image whose instructions' ids are not whole words: %d bytes" (len (.-ids t)))))
+          (set! (.-pool t) (subslice p 4 (+ 4 n)))
+          (set! (.-cstrs t) (conv string (subslice p (+ 4 n)))))))
     (let [im (addr (lit NativeImage :Fns (make (map int (* nativeFn)) (/ (len (.-fns t)) (* 4 fnWords))) :callees (aget sizes 7) :ISA isa :region (.-code t) :offs (make (map int int))
                        ))
           nf (/ (len (.-fns t)) (* 4 fnWords))
           fs (make (slice nativeFn) nf)
           exits (make (slice nativeExit) (/ (len (.-exits t)) (* 4 exitWords)))
-          nexti 0]
+          nexti 0
+          nstrs (len (.-strs t))]
       (range [i _ exits]
         (let [r (subslice (.-exits t) (* 4 exitWords i))
               k (get32 r 1)
               x (addr (aget exits i))
               nw (get32 r 7)]
+          (when [err (binSpan "exits.name-place" (get32 r 4) (get32 r 5) nstrs)] (!= err nil)
+            (return nil err))
+          (when [err (binSpan "exits.cut-place" (get32 r 9) (get32 r 10) nstrs)] (!= err nil)
+            (return nil err))
+          (when [err (binSpan "exits.wide-index" (get32 r 6) nw (/ (len (.-wide t)) 4))] (!= err nil)
+            (return nil err))
           (set! (deref x) (lit nativeExit :Code (get32 r 0) :Ret (== (bit-and k 15) 1) :Yield (== (bit-and k 15) 2) :WCopy (== (bit-and k 15) 3) :Sj (== (bit-and k 15) 4) :HasW (!= (bit-and k 16) 0)
                                :Op (get32 r 2) :Resume (conv uint64 (get32 r 3)) :Name (subslice (.-strs t) (get32 r 4) (+ (get32 r 4) (get32 r 5))) :WOut (get32 r 8)
                                :Cut (subslice (.-strs t) (get32 r 9) (+ (get32 r 9) (get32 r 10)))))
@@ -297,12 +327,31 @@
       (range [i _ fs]
         (let [r (subslice (.-fns t) (* 4 fnWords i))
               f (addr (aget fs i))]
+          (when (and BinGuard (!= (get32 r 0) 0) (!= (get32 r 0) 1))
+            (return nil (fmt/Errorf "native: column fns.kind of %d: neither a function's row (0) nor a line's (1)" (get32 r 0))))
           (when (== (get32 r 0) 1)
+            (when [err (binSpan "fns.line-place" (get32 r 1) (get32 r 2) nstrs)] (!= err nil)
+              (return nil err))
             (let [line (subslice (.-strs t) (get32 r 1) (+ (get32 r 1) (get32 r 2)))]
               (.refusedLine im line)
               (when (!= cold nil)
                 (set! (.-order im) (append (.-order im) (lit imageItem :line line)))))
             (continue))
+          (when [err (binSpan "fns.first-exit" (get32 r 11) (get32 r 12) (len exits))] (!= err nil)
+            (return nil err))
+          (when [err (binSpan "fns.name-place" (get32 r 14) (get32 r 15) nstrs)] (!= err nil)
+            (return nil err))
+          (when [err (binSpan "fns.why-place" (get32 r 16) (get32 r 17) nstrs)] (!= err nil)
+            (return nil err))
+          (when [err (binSpan "fns.code-offset" (get32 r 9) (get32 r 10) (len (.-code t)))] (!= err nil)
+            (return nil err))
+          ;; where a run enters the code (reader-guard-1224, aa3f's review): the body's offset and the native entry's (-1: none), each
+          ;; inside the function's code; a wrong offset inside it stays a well-formed lie (SPEC §39.13's "left as they are")
+          (when [err (binSpan "fns.body" (get32 r 3) 1 (get32 r 10))] (!= err nil)
+            (return nil err))
+          (when (!= (get32 r 4) -1)
+            (when [err (binSpan "fns.nentry" (get32 r 4) 1 (get32 r 10))] (!= err nil)
+              (return nil err)))
           (set! (deref f) (lit nativeFn :Fn (get32 r 1) :NI (get32 r 2) :Body (get32 r 3) :NEntry (get32 r 4) :NF (get32 r 5) :WStride (get32 r 6) :NW (get32 r 7)
                                :Exits (subslice exits (get32 r 11) (+ (get32 r 11) (get32 r 12)) (+ (get32 r 11) (get32 r 12)))
                                :Name (subslice (.-strs t) (get32 r 14) (+ (get32 r 14) (get32 r 15)))
@@ -310,24 +359,50 @@
                                :n (get32 r 13)))
           (when (!= (get32 r 19) 0)
             (set! (.-place f) (lit (slice int) (get32 r 18) (get32 r 19) (get32 r 20) (get32 r 21) (get32 r 22))))
+          (when [(values _ twice) (aget (.-Fns im) (.-Fn f))] (and BinGuard twice)
+            (return nil (fmt/Errorf "native: column fns.fn of %d: a function's index twice in the functions' table" (.-Fn f))))
           (aset (.-Fns im) (.-Fn f) f)
           (aset (.-offs im) (.-Fn f) (get32 r 9))
           ;; its instructions, when the cold part is here: their bytes the region's
           (when (!= cold nil)
             (set! (.-order im) (append (.-order im) (lit imageItem :fn f :fields (get32 r 8))))
             (let [at (get32 r 9)
-                  off 0]
+                  off 0
+                  nids (/ (len (.-ids t)) 4)
+                  npool (/ (len (.-pool t)) 20)
+                  ncstrs (len (.-cstrs t))]
               (set! (.-Code f) (subslice (.-code t) at (+ at (get32 r 10))))
+              (when [err (binSpan "fns.instructions" nexti (.-n f) nids)] (!= err nil)
+                (return nil err))
               (for [j 0] (< j (.-n f)) (inc! j)
-                (let [e (subslice (.-pool t) (* 20 (get32 (.-ids t) (+ nexti j))))
-                      n (get32 e 0)
-                      form (subslice (.-cstrs t) (get32 e 1) (+ (get32 e 1) (get32 e 2)))]
-                  (if (== (.-ISA im) "amd64")
-                    (set! (.-Insts f) (append (.-Insts f) (lit x86Ins :Off off :Len n :Form form :Text (subslice (.-cstrs t) (get32 e 3) (+ (get32 e 3) (get32 e 4))))))
-                    (do
-                      (set! (.-Words f) (append (.-Words f) (.Uint32 binary/LittleEndian (subslice (.-Code f) off))))
-                      (set! (.-Forms f) (append (.-Forms f) form))))
-                  (set! off (+ off n))))
+                (let [id (get32 (.-ids t) (+ nexti j))]
+                  (when [err (binSpan "ids.entry" id 1 npool)] (!= err nil)
+                    (return nil err))
+                  (let [e (subslice (.-pool t) (* 20 id))
+                        n (get32 e 0)]
+                    (when [err (binSpan "pool.form-place" (get32 e 1) (get32 e 2) ncstrs)] (!= err nil)
+                      (return nil err))
+                    (when [err (binSpan "pool.bytes" off n (len (.-Code f)))] (!= err nil)
+                      (return nil err))
+                    ;; an arm64 instruction is one word (reader-guard-1224, aa3f's review: a length of 8 or 0 left code no word judged)
+                    (when (and BinGuard (== (.-ISA im) "arm64") (!= n 4))
+                      (return nil (fmt/Errorf "native: column pool.bytes of %d: an arm64 instruction of %d bytes, not 4" n n)))
+                    (let [form (subslice (.-cstrs t) (get32 e 1) (+ (get32 e 1) (get32 e 2)))]
+                      (if (== (.-ISA im) "amd64")
+                        (do
+                          (when [err (binSpan "pool.text-place" (get32 e 3) (get32 e 4) ncstrs)] (!= err nil)
+                            (return nil err))
+                          (set! (.-Insts f) (append (.-Insts f) (lit x86Ins :Off off :Len n :Form form :Text (subslice (.-cstrs t) (get32 e 3) (+ (get32 e 3) (get32 e 4)))))))
+                        (do
+                          (when [err (binSpan "pool.bytes" off 4 (len (.-Code f)))] (!= err nil)
+                            (return nil err))
+                          (set! (.-Words f) (append (.-Words f) (.Uint32 binary/LittleEndian (subslice (.-Code f) off))))
+                          (set! (.-Forms f) (append (.-Forms f) form)))))
+                    (set! off (+ off n)))))
+              ;; the instructions cover the function's code to its end (reader-guard-1224, aa3f's review: one fewer left a word unjudged
+              ;; but mapped)
+              (when (and BinGuard (!= off (len (.-Code f))))
+                (return nil (fmt/Errorf "native: column fns.instructions of %d: the instructions' bytes end at %d, the function's code at %d (%s)" (.-n f) off (len (.-Code f)) (.-Name f))))
               (when (== (.-ISA im) "arm64")
                 (set! (.-Code f) nil))
               (set! nexti (+ nexti (.-n f)))))))
@@ -561,6 +636,13 @@
     (range [_ f (.-Fns im)]
       (when (!= (.-place f) nil)
         (set! fs (append fs f))))
+    ;; each function's place in the unit's text held to the text (reader-guard-1224, aa3f's review): its place and length, and its head
+    ;; inside it
+    (range [_ f fs]
+      (when [err (binSpan "fns.place" (aget (.-place f) 0) (aget (.-place f) 1) (len text))] (!= err nil)
+        (return nil err))
+      (when [err (binSpan "fns.place-head" (aget (.-place f) 2) 0 (aget (.-place f) 1))] (!= err nil)
+        (return nil err)))
     (sort/Slice fs (fn ^bool [^int i ^int j] (return (< (aget (.-place (aget fs i)) 0) (aget (.-place (aget fs j)) 0)))))
     (return (.load fl (fn []
                         (let [q (newOpReader text)

@@ -246,6 +246,21 @@
 (go/func main [] (fmt/Println "hello from gc" (len os/Args)) (os/Exit 3))
 (goi.repl-test/is {:out "hello from gc 2\n" :err "" :exit 3} (go/run-compiled 'go.rt.hello "x"))
 
+;; a module of go 1.20, a pointer receiver (its tag a list), a //go:debug line: gc's build takes them as goi does
+(ns go.rt.oldhello (:require [arbace.go :as go]))
+(go/package main :config {:lang "go1.20"})
+(go/file "old.go" :directives ["//go:debug panicnil=0"] :imports [[fmt "fmt"]])
+(go/type Box (struct ^int n))
+(go/method Get ^int [^{:tag (* Box)} b] (.-n b))
+(go/func Old [] :results [^string s]
+  (let [fs (lit (slice (func [] [int])))]
+    (range [i (lit (array 2 int))] (set! fs (append fs (fn ^int [] (.Get (addr (lit Box i)))))))
+    (defer ((fn [] (set! s (fmt/Sprintln ((aget fs 0)) ((aget fs 1)) (!= (recover) nil))))))
+    (panic nil)))
+(go/func main [] (fmt/Print (Old)))
+(goi.repl-test/is "1 1 true\n" (Old))
+(goi.repl-test/is {:out "1 1 true\n" :err "" :exit 0} (go/run-compiled 'go.rt.oldhello))
+
 ;; generics (GR6, §9): a generic function and a generic type at the REPL, their instances in Go
 ;; functions called from Arbace, the generic function redefined (its instances' callers see the
 ;; new code), go/eval inferring type arguments, the interpretable package slices (§9.3)
@@ -496,6 +511,21 @@
 (is 14 (go.rt.fnconv/Call (fn [x] (+ x 2)) 10))
 (is 12 (go.rt.fnconv/Lit 10))
 (is true (go.rt.fnconv/Nil))
+
+;; ---------------------------------------------------------------------------------------
+;; GODEBUG's defaults of a main package (arbace.go.repl/godebug!): a setting goi does not carry out is refused by name, a
+;; line gc's build refuses with gc's text. //go:debug lines beat go.mod's godebug lines (:config's :godebug)
+
+(in-ns 'goi.repl-test)
+(let [dbg (fn [config & lines]
+            (try (arbace.go.repl/godebug! [{:name "m.go" :opts {:directives (vec lines)}}] config)
+                 (catch arbace.lang.ExceptionInfo e [(:go/godebug (ex-data e)) (ex-message e)])))]
+  (is nil (dbg {:lang "go1.27"} "//go:generate x" "//go:debug panicnil=0"))
+  (is nil (dbg {:lang "go1.27" :godebug ["panicnil=0"]}))
+  (is [:unsupported "GODEBUG's http2client=0 (a //go:debug line, or go.mod's godebug)"] (dbg {:lang "go1.27"} "//go:debug http2client=0"))
+  (is [:unsupported "GODEBUG's x509negativeserial=1 (a //go:debug line, or go.mod's godebug)"] (dbg {:lang "go1.27" :godebug ["x509negativeserial=1"]}))
+  (is [:error "m.go: invalid //go:debug: missing key=value"] (dbg {:lang "go1.27"} "//go:debug panicnil"))
+  (is [:error "m.go: repeated //go:debug for panicnil"] (dbg {:lang "go1.27"} "//go:debug panicnil=1" "//go:debug panicnil=0")))
 
 ;; ---------------------------------------------------------------------------------------
 
