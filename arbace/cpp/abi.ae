@@ -211,11 +211,27 @@
   "POD as C++03 defined it, which Itanium's layout uses to decide whether a base's tail padding is reused."
   [id]
   (let [c (cls id)]
-    (and (empty? (:bases c)) (not (dynamic? id)) (not (:user-ctor c)) (not (:user-dtor c)) (not (:user-copy-assign c))
+    (and (empty? (:bases c)) (not (dynamic? id)) (not (:layout-user c)) (not-any? :init (:fields c))
          (every? #(= :public (:access %)) (:fields c))
+         ;; (g++: a potentially-overlapping member makes its class none, check_field_decls; clang++ takes one; a32a's reading of cpp-pack-1223)
+         (not-any? #(or (:nua %) (:nua-scalar %)) (:fields c))
          (every? (fn [f] (let [t (loop [t (:ty f)] (if (arr? t) (recur (:of t)) t))]
                            (and (not (ref? t)) (or (not (class? t)) (pod-for-layout? (:id t))))))
                  (:fields c)))))
+
+(declare packed-class?)
+
+(defn- packable?
+  "Whether a class's packed attribute packs a member of type `t`: no reference, and a class only when POD for the layout or packed itself
+  (g++'s check_field_decls, \"ignoring packed attribute because of unpacked non-POD field\"; cpp-pack-1223)."
+  [t]
+  (let [t (loop [t (unq t)] (if (arr? t) (recur (unq (:of t))) t))]
+    (and (not (ref? t)) (or (not (class? t)) (pod-for-layout? (:id t)) (packed-class? (:id t))))))
+
+(defn- packed-class?
+  "Whether class `id` is packed by its own attribute: one member it does not pack takes it from the class (g++'s cant_pack)."
+  [id]
+  (let [c (cls id)] (boolean (and (:packed-attr c) (every? #(packable? (:ty %)) (:fields c))))))
 
 (defn- nonvirtual-subobjects
   "[[class-id offset] ...] of the non-virtual subtree of class `x` at `off` (itself first)."
@@ -287,7 +303,20 @@
             pbv (:virtual pb)
             ;; a non-virtual primary base at 0 holds the vptr; else the class's own vptr at 0 (shared with a virtual primary)
             start (if (and dyn (or (nil? pb) pbv)) 8 0)
-            init-align (if dyn 8 1)
+            ;; #pragma pack lowers a base's and the table pointer's alignment as a member's (g++'s build_base_field lays a base out as
+            ;; a field), an empty base's not; the code generator, whose loads take a type's alignment, refuses such a class (cpp-pack-1223)
+            pk (:pack c)
+            cap (fn [a what] (let [a (long a)]
+                               (if (and pk (< (long pk) a))
+                                 (if (:strict c) (fail :packed what " less aligned than its type, " (:name c) "'s (#pragma pack)") (long pk))
+                                 a)))
+            ;; (a primary base's table pointer is the class's, at the base's own alignment; the packed attribute lowers the class's own
+            ;; and no base's: g++, `struct __attribute__((packed)) { virtual void f(); char c; }` has 9 bytes)
+            init-align (cond pb (cap (:nvalign (layout (:cls pb))) "a base")
+                             (and dyn (packed-class? id))
+                             (if (:strict c) (fail :packed "a table pointer less aligned than its type, " (:name c) "'s (packed)") 1)
+                             dyn (cap 8 "a table pointer")
+                             :else 1)
             bases (vec (:bases c))
             pbi (when (and pb (not pbv)) (first (keep-indexed (fn [i b] (when (and (= (:cls b) (:cls pb)) (not (:virtual b))) i)) bases)))
             em (atom {}) ; the empty subobjects placed so far: {offset #{class-id}} (clang's EmptySubobjectMap)
@@ -301,15 +330,17 @@
                       (let [b (nth bases i)
                             bid (:cls b)
                             bl (layout bid)
-                            ba (long (:nvalign bl))
+                            ba (long (if (or (:virtual b) (empty-class? bid)) (:nvalign bl) (cap (:nvalign bl) "a base")))
                             bsz (long (if (:pod bl) (:size bl) (:nvsize bl)))]
                         (cond
                           (:virtual b) [off align m]
                           (= i pbi) (do (place! em (class-empties bid 0 false)) [(max (long off) bsz) (max (long align) ba) (assoc m i 0)])
                           (and (empty-class? bid) (can-place? em (class-empties bid 0 false)))
                           (do (place! em (class-empties bid 0 false)) (swap! floor max (long (:size bl))) [off (max (long align) ba) (assoc m i 0)])
+                          ;; (past an object of the same type by the base's own alignment, not the lowered one: g++'s
+                          ;; layout_nonempty_base_or_field adds CLASSTYPE_ALIGN; clang++ the lowered one; a32a's reading of cpp-pack-1223)
                           :else (let [o (loop [o (align-up off ba)]
-                                          (if (can-place? em (class-empties bid o false)) o (recur (+ o ba))))]
+                                          (if (can-place? em (class-empties bid o false)) o (recur (+ o (long (:nvalign bl))))))]
                                   (place! em (class-empties bid o false))
                                   (when (empty-class? bid) (swap! floor max (+ o (long (:size bl)))))
                                   [(if (empty-class? bid) off (+ o bsz)) (max (long align) ba) (assoc m i o)]))))
@@ -335,11 +366,13 @@
                             ;; bytes. As GCC's layout_decl: packed is alignment 1, an alignment written raises it, #pragma pack(N)
                             ;; lowers the result to N)
                             na (long a)
+                            f (if (and (:cpacked f) (packable? (:ty f))) (assoc f :packed true) f)
                             ;; (a typedef's aligned is its type's alignment, a lower one too: GCC's TYPE_ALIGN of the variant)
                             a (long (cond-> (cond (:packed f) 1 (:talign f) (long (:talign f)) :else na)
                                       (and (:packed f) (:talign f)) (max (long (:talign f)))
                                       (:align f) (max (long (:align f)))
-                                      (:pack f) (min (long (:pack f)))))
+                                      ;; (an empty [[no_unique_address]] member keeps its own, as an empty base)
+                                      (and (:pack f) (not (and (:nua f) (empty-member? f)))) (min (long (:pack f)))))
                             _ (when (and (:bits f) (or (:align f) (:talign f) (and (:pack f) (< (long (:pack f)) na))))
                                 (fail :layout "a bit-field with an alignment of its own or under #pragma pack (" (:name f) ")"))
                             _ (when (and (:strict f) (< a na))
@@ -365,11 +398,14 @@
                                     (loop [o o]
                                       (if (can-place? em (field-empties (:ty f) o))
                                         o
-                                        (recur (if (and (zero? o) (not (zero? dsz))) (align-up dsz a) (+ o a))))))
+                                        ;; (by the type's own alignment, as a base's step above)
+                                        (recur (if (and (zero? o) (not (zero? dsz))) (align-up dsz a) (+ o (max a na)))))))
                                 _ (when-not uni (place! em (field-empties (:ty f) o)))
                                 _ (when emp (swap! floor max (+ o s)))
                                 es (cond emp nil
-                                         ovl (let [fl (layout (:id (unq (:ty f))))] (long (if (:pod fl) (:size fl) (:nvsize fl))))
+                                         ovl (let [fl (layout (:id (unq (:ty f))))] (long (cond (:pod fl) (:size fl)
+                                                                                                         ;; (its virtual bases' bytes too: the next member stood on them)
+                                                                                                         :else (or (:full fl) (:nvsize fl)))))
                                          :else s)]
                             [(cond (nil? es) offb uni (max offb (* u (+ o (long es)))) :else (* u (+ o (long es))))
                              (max (long align) a) (conj foffs o) (conj bitoffs nil)]))))
@@ -381,7 +417,7 @@
             nvalign (max (long align) (long (or (:align-attr c) 1)))
             pre {:nvsize nvsize :nvalign nvalign :dsize dsize0 :fields foffs :bitoffs bitoffs :bases boffs :vptr dyn
                  :pod (pod-for-layout? id) :primary pb}
-            _ (update-cls! id assoc :layout (assoc pre :size (max 1 (align-up nvsize nvalign)) :align nvalign :vbases {} :partial true))
+            _ (update-cls! id assoc :layout (assoc pre :size (align-up (max 1 nvsize) nvalign) :align nvalign :vbases {} :partial true))
             ;; the virtual bases of the complete object: each indirect primary base where its class's subobject is,
             ;; the others after the non-virtual part in inheritance graph order
             ip (indirect-primaries id)
@@ -397,20 +433,21 @@
                       (if (or (.containsKey vbo v) (.contains ^java.util.HashSet ip v))
                         [ds al]
                         (let [vl (layout v)
-                              va (long (:nvalign vl))
+                              va (long (if (empty-class? v) (:nvalign vl) (cap (:nvalign vl) "a virtual base")))
                               o (if (and (empty-class? v) (can-place? em (class-empties v 0 false)))
                                   0
-                                  (loop [o (align-up ds va)] (if (can-place? em (class-empties v o false)) o (recur (+ o va)))))
+                                  (loop [o (align-up ds va)] (if (can-place? em (class-empties v o false)) o (recur (+ o (long (:nvalign vl)))))))
                               _ (place! em (class-empties v o false))
                               ;; (CP376 (a): an empty virtual base past the data size raises the size too, LayoutBase's setSize)
                               _ (when (empty-class? v) (swap! floor max (+ (long o) (long (:size vl)))))]
                           (.put vbo v o)
                           (mark! v o)
-                          [(if (empty-class? v) ds (+ o (long (:nvsize vl)))) (max (long al) (long (:nvalign vl)))])))
+                          [(if (empty-class? v) ds (+ o (long (if (:pod vl) (:size vl) (:nvsize vl))))) ; (a POD's whole size, as a base's)
+                           (max (long al) va)])))
                     [dsize0 nvalign]
                     (vbases id))
-            size (max 1 (align-up (max (long dsize) nvsize (long @floor)) align))
-            l (assoc pre :size size :align align :vbases (into {} vbo))]
+            size (align-up (max 1 (long dsize) nvsize (long @floor)) align) ; (an empty class of alignas(8) has 8 bytes)
+            l (assoc pre :size size :align align :full (max (long dsize) nvsize) :vbases (into {} vbo))]
         ;; (an incomplete class's layout is not kept: its definition may come, G5: basic_ios<char> named before it)
         ;; (kept when the class and every class it holds are finished: a layout computed while a member's class was
         ;; not yet is computed again, G5: basic_ostringstream's _M_stringbuf)

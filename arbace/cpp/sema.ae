@@ -2523,6 +2523,14 @@
 
 (defn- gnu-packed? [n] (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"packed" "__packed__"} (:_gnu %))) (:inner n))))
 
+(defn- targ-type?
+  "Whether the type written `qt` is a template's argument there, or made of one, and no pointer: g++ sees a member's own packed at the
+  template's definition, where such a type has no alignment to lower, and ignores it (`T m __attribute__((packed))`; cpp-pack-1223)."
+  [scope qt]
+  (let [s (str/trim (str/replace (str qt) #"\b(const|volatile|mutable)\b" ""))]
+    (boolean (and (not (re-find #"[*&]$" s))
+                  (some (fn [x] (some :targ (try (lookup scope x) (catch arbace.lang.ExceptionInfo _ nil)))) (distinct (re-seq #"[A-Za-z_]\w*" s)))))))
+
 (def ^:dynamic *layout-doubt* "An atom a static_assert's check binds: the first type whose size or alignment it asks and whose layout is not surely known." nil)
 
 (defn- sure-layout?
@@ -2543,53 +2551,19 @@
                              (every? #(and (:cls %) (sure-layout? {:k :class :id (:cls %)})) (:bases c)))))
       false)))
 
-(def ^:dynamic *packs*
-  "The unit's #pragma pack directives, {FILE [[[OFFSET ALIGNMENT-or-nil] ...] ...]}, a list for each time the file was entered, in order
-  (pack-states'), the main file's under nil."
-  nil)
-
-(defn pack-states
-  "*packs* of the unit's events in the preprocessor's order, [:enter FROM OFFSET PATH] a file entered and [:pack FILE OFFSET TEXT] a
-  directive (the GCC manual's \"Structure-Layout Pragmas\": pack-step has their rules); one state for them
-  all: a header is laid out as its includer says, and what a header leaves holds after its #include."
-  [evs]
-  (let [note (fn [out f x] (update out f (fn [segs] (let [segs (or segs [[]])] (conj (pop segs) (conj (peek segs) x))))))
-        ;; the files entered and not left, [FILE OFFSET-of-its-open-#include], the innermost last
-        back (fn [in f] (let [i (last (keep-indexed (fn [i [g]] (when (= g f) i)) in))] (if i (subvec in 0 (inc (long i))) (conj in [f nil]))))]
-    (loop [[[k f off x] & more :as evs] (seq evs) in [[nil nil]] cur nil st () out {nil [[]]}]
-      (cond
-        (empty? evs) out
-        (= :enter k) (let [in (back in f)]
-                       (recur more (conj (assoc-in in [(dec (count in)) 1] off) [x nil]) cur st (update out x (fnil conj []) [[-1 cur]])))
-        :else
-        (let [n (pp/pack-step {:pack cur :stack st} x)]
-          (if (re-find #"^\s*#?\s*(?:pragma)?\s*pack\b" (str x))
-            (let [cur (:pack n) in (back in f)]
-              (recur more in cur (:stack n) (reduce (fn [out [g o]] (note out g [o cur])) (note out f [off cur]) (filter second (pop in)))))
-            (recur more in cur st out)))))))
-
-(defn- pack-at "The #pragma pack alignment in force at the end of class node `n`, or nil." [n]
-  (when (seq *packs*)
-    (let [e (get-in n [:range :end]) f (or (:file e) (get-in n [:range :begin :file])) off (:offset e)
-          segs (or (get *packs* f) (when-not (header-node? n) (get *packs* nil)))]
-      (when off
-        (let [vs (distinct (for [seg segs] (second (last (take-while #(< (long (first %)) (long off)) seg)))))]
-          (if (next vs)
-            (when-not (checking?) (fail :packed "a class of a file included under two #pragma pack states"))
-            (first vs)))))))
-
 (defn- member-align
   "Member `k`'s facts for abi's layout ({} when it has none): :align its own, :talign its typedef's, :packed, :pack #pragma pack's
   (`cp` and `pk` the class's); :strict in the code generator, whose loads and stores take a type's alignment, so that a member less
   aligned than its type is refused where the class's layout is asked."
   [scope k cp pk]
-  (let [al (attr-align scope k) ta (typedef-align scope (get-in k [:type :qualType])) pa (or cp (gnu-packed? k))]
+  (let [al (attr-align scope k) ta (typedef-align scope (get-in k [:type :qualType])) pa (and (gnu-packed? k) (or (:isBitfield k) (not (targ-type? scope (get-in k [:type :qualType])))))]
     (cond-> {}
       al (assoc :align al)
       ta (assoc :talign ta)
       pa (assoc :packed true)
+      cp (assoc :cpacked true) ; the class's attribute, which abi's packable? asks of the member's type
       pk (assoc :pack pk)
-      (and (or pa pk ta) (not (checking?))) (assoc :strict true))))
+      (and (or pa cp pk ta) (not (checking?))) (assoc :strict true))))
 
 (defn- init-kid
   "A variable declaration's initializer node: its first child that is not an attribute (__attribute__((init_priority(N)))
@@ -5039,7 +5013,9 @@
                 :when (> (count lens) 1)]
           (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding an alignment-specifier" {:codegen/refused :pack :cx/node n}) n)))
       (when-let [a (attr-align scope n)] (abi/update-cls! id assoc :align-attr a))
-      (let [cls-packed (gnu-packed? n) cls-pack (pack-at n)
+      (let [cls-packed (gnu-packed? n) cls-pack (:_pack n)
+            _ (when cls-pack (abi/update-cls! id assoc :pack cls-pack :strict (not (checking?))))
+            _ (when cls-packed (abi/update-cls! id assoc :packed-attr true :strict (not (checking?))))
             access (atom (if (= "class" (:tagUsed n)) :private :public))]
         ;; (cpp-s5: the unnamed class an anonymous member's type names is this body's last one: a class the members'
         ;; declarations instantiate meanwhile declares its own unnamed ones, which took its place; <format>'s
@@ -5251,9 +5227,10 @@
                                                                      true (merge (member-align cs k cls-packed cls-pack))
                                                                      ;; [[no_unique_address]] on a member of class type: potentially
                                                                      ;; overlapping ([intro.object]/8, Itanium §1.1; cpp-gatefix)
-                                                                     (and (not bits) (abi/class? (abi/unq ft))
+                                                                     (and (not bits)
                                                                           (some #(and (= "NativeAttr" (:kind %)) (= "no_unique_address" (:_std %))) (:inner k)))
-                                                                     (assoc :nua true)))
+                                                                     ;; (another type's takes no less, but its class is no POD for the layout, abi's pod-for-layout?)
+                                                                     (assoc (if (abi/class? (abi/unq ft)) :nua :nua-scalar) true)))
                           (if (:name k)
                             (enter! cs (:name k) {:e :field :cls id :i i :pos -1})
                             ;; an anonymous union or struct member: its members named in the class ([class.union.anon])
@@ -6572,6 +6549,13 @@
       (let [g (fnd x)] (when (and (:defaulted g) (not (:ool-defaulted g)) (or (copy-assign? g id) (move-assign? g id))) (upd-fn! x assoc :trivial (trivial-assign? id)))))
     (abi/update-cls! id assoc :user-ctor (boolean (seq (filter #(not (:implicit (fnd %))) (:ctors (abi/cls id)))))
                      :user-dtor (boolean (let [d (:dtor (abi/cls id))] (and d (not (:implicit (fnd d))))))
+                     ;; (what makes the class no POD for abi's layout: a constructor declared, a template's or a defaulted one too, and a
+                     ;; destructor or a copy assignment the user provides, neither defaulted nor deleted where it is declared: g++;
+                     ;; `struct { int i; char c; ~X() = default; }` had its tail reused; cpp-pack-1223)
+                     :layout-user (let [given? (fn [g] (not (or (:implicit g) (:deleted g) (and (:defaulted g) (not (:ool-defaulted g)) (not (:out-of-line-default g))))))]
+                                    (boolean (or (some #(not (:implicit (fnd %))) (:ctors (abi/cls id))) (seq (:ctor-tmpls (abi/cls id)))
+                                                 (when-let [d (:dtor (abi/cls id))] (given? (fnd d)))
+                                                 (some #(let [g (fnd %)] (and (copy-assign? g id) (given? g))) (:methods (abi/cls id))))))
                      :user-copy-assign (boolean (some #(let [g (fnd %)] (and (copy-assign? g id) (not (:implicit g)))) (:methods (abi/cls id)))))
     ;; the vtable: the primary base's slots, overridden, then the new virtual functions (a destructor two slots)
     (when (abi/dynamic? id)
