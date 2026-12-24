@@ -29,6 +29,18 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; one class
 
+(defn- symbolic
+  "Class file bytes b, symbolic; its metadata's :mh-index the pool's indexes of its method handles of methods, {[KIND TAG OWNER
+  NAME DESC] INDEX} (the message of a reference of the wrong tag names it: arbace.jvm.b2j.link/handle-fault)."
+  [^bytes b]
+  (let [f (full/decode b)
+        pool (into {} (rest (some #(when (and (seq? %) (= 'pool (first %))) %) f)))
+        utf (fn [i] (str (second (pool i))))]
+    (vary-meta (sym/lift f) assoc :mh-index
+               (delay (into {} (for [[i [t kind r]] pool :when (= 'MethodHandle t)
+                                     :let [[rt c nt] (pool r) [_ cn] (pool c) [_ nn dn] (pool nt)]]
+                                 [[(long kind) (if (= 'InterfaceMethodref rt) :imethod :method) (utf cn) (utf nn) (utf dn)] i]))))))
+
 (defn- refusal-of [e cls]
   (if-let [r (t/refusal e)]
     {:refused (:kind r) :class cls :method (:method r) :why (:why r)}
@@ -80,7 +92,7 @@
   "Class file bytes b as its Java form (a defclass, its member classes not nested: assemble nests them), or {:refused KIND
   :class C :method M :why S}."
   [^bytes b]
-  (let [c (try (sym/lift (full/decode b)) (catch Throwable e e))]
+  (let [c (try (symbolic b) (catch Throwable e e))]
     (if (instance? Throwable c)
       {:refused :format :class nil :method nil :why (str (.getMessage ^Throwable c))}
       (let [r (lift-symbolic c)] (if (:refused r) r (:form r))))))
@@ -151,7 +163,7 @@
                    (if (contains? out n)
                      (recur todo out)
                      (if-let [b (find n)]
-                       (let [c (try (sym/lift (full/decode b)) (catch Throwable e e))]
+                       (let [c (try (symbolic b) (catch Throwable e e))]
                          (if (instance? Throwable c)
                            (recur todo (assoc out n {:refused :format :class n :why (str (.getMessage ^Throwable c))}))
                            (let [more (remove #(contains? out %) (names-in c))]
@@ -311,7 +323,7 @@
     (if (not= s ::unread)
       s
       (let [b (.find (finder-of l) (str n ".class"))
-            s (when b (try (sym/lift (full/decode b))
+            s (when b (try (symbolic b)
                            (catch Throwable e {:refused :format :class n :why (str (.getMessage e))})))]
         (swap! st assoc-in [:syms n] s)
         s))))
@@ -825,7 +837,7 @@
       (if (str/ends-with? p ".class")
         (let [b (java.nio.file.Files/readAllBytes (.toPath (File. ^String p)))
               r (lift-class b)]
-          (one (try (:this (second (sym/lift (full/decode b)))) (catch Throwable _ p)) (if (map? r) r {:form r})))
+          (one (try (:this (second (symbolic b))) (catch Throwable _ p)) (if (map? r) r {:form r})))
         (let [lifted (lift-closure (path-bytes p) (path-classes p))]
           (if-not out
             (doseq [nm (sort (keys lifted))] (one nm (lifted nm)))

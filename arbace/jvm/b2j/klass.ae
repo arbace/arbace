@@ -8,7 +8,8 @@
 (ns arbace.jvm.b2j.klass
   (:require [arbace.string :as str]
             [arbace.jvm.b2j.types :as t :refer [refuse]]
-            [arbace.jvm.b2j.code :as code]))
+            [arbace.jvm.b2j.code :as code]
+            [arbace.jvm.b2j.link :as link]))
 
 (defn- attr [items head] (some #(when (and (seq? %) (= head (first %))) (rest %)) items))
 
@@ -87,6 +88,25 @@
               [(with-meta params {:tag (t/desc-sym rd)})]
               (when body [body])))))
 
+(defn- overpass
+  "The method a class gains where its interfaces decide no method name desc (link/overpasses): one that throws the fault what, as
+  HotSpot's overpass method, or runs the one default ([:one HOLDER]) a superclass's would hide."
+  [this interfaces [name desc access what]]
+  (let [[ps rd] (t/method-desc desc)
+        as (vec (map-indexed (fn [i d] (with-meta (symbol (str "a" i)) {:tag (t/desc-sym d)})) ps))
+        end (fn [x] (if (= rd "V") (list 'do x '(return)) (list 'return x)))
+        body (if (= :one (first what))
+               (let [h (second what)]
+                 (when-not (some #{h} interfaces)
+                   (refuse :defaults "method " name desc " is " h "'s, no direct superinterface's, where a superclass has none"))
+                 (end (list* (with-meta (symbol (str "." (t/member-name name))) {:param-tags (mapv t/desc-sym ps)})
+                             (symbol (str (t/class-sym h)) "super") as)))
+               (list 'do (code/rt-link this what)
+                     (if (= rd "V") '(return) (list 'return (t/vzero (t/vkind (t/desc-kind rd)))))))]
+    (list 'method (with-meta (symbol (t/member-name name)) (assoc (flag-meta access method-bits) :synthetic true))
+          (with-meta (into ['this] as) {:tag (t/desc-sym rd)})
+          body)))
+
 (def ^:private class-bits [[0x0001 :public] [0x0010 :final] [0x0400 :abstract] [0x1000 :synthetic]])
 
 (defn class-info
@@ -115,9 +135,15 @@
                                      (tree-seq sequential? seq items))))
                         methods)))))
 
+(declare lift-class*)
+
 (defn lift-class
   "The Java form of symbolic class c (arbace.repr.jvm.symbolic/lift's), its own name as defclass's (the nest assembly
   renames member classes). Throws b2j's refusal for what b2j does not lift."
+  [c]
+  (binding [code/*views* (atom {})] (lift-class* c)))
+
+(defn- lift-class*
   [[_ {:keys [this super interfaces access major]} [_ & fields] [_ & methods] [_ & attrs] :as c]]
   (when (has? access 0x8000) (refuse :module "a module-info class"))
   (let [iface? (has? access 0x0200)
@@ -176,7 +202,8 @@
               (when-let [[k h] (some (fn [[_ h :as e]] (when (and (:copy h) (not (:form h))) e)) (sort-by (comp :name val) @helpers))]
                 (let [f (copy h)] (swap! helpers assoc-in [k :form] f))
                 (recur))))
-        members (concat members (map :form (sort-by :name (vals @helpers))))]
+        members (concat members (map :form (sort-by :name (vals @helpers)))
+                        (when-not *decl-only* (mapv #(overpass this interfaces %) (link/overpasses code/look this))))]
     {:info (assoc info :enum? enum?)
      :form (concat ['defclass (with-meta (t/class-sym this) meta)]
                    (when record? [comps])

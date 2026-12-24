@@ -86,14 +86,36 @@
 
   ;; a primitive type pattern's label (JEP 455's exactness, as SwitchBootstraps tests it): the boxed selector's own type,
   ;; or a widening that loses nothing (the integral ones, and int, short, byte and char to double)
-  ;; a member the world lacks (doc/jvm/B2J.md, "Members the world lacks"): the JVM's linkage error where the instruction runs
-  (method ^:public ^:static link ^void [^String kind ^String msg]
+  ;; an instruction whose resolution fails (doc/jvm/B2J.md §7): the JVM's linkage error where the instruction runs
+  (method ^:public ^:static link ^void [^String kind ^String msg] (Rt/link kind msg nil))
+
+  ;; loader l as HotSpot's messages name it
+  (method ^:private ^:static loaderId ^String [^ClassLoader l]
+    (cond
+      (nil? l) "'bootstrap'"
+      (identical? l (ClassLoader/getSystemClassLoader)) "'app'"
+      :else (java-str (if (nil? (.getName l)) (.getName (.getClass l)) (java-str "'" (.getName l) "'"))
+                      " @" (Integer/toHexString (System/identityHashCode l)))))
+
+  ;; the same, own the lifted class whose loader and module the message names ({loader}, {module})
+  (method ^:public ^:static link ^void [^String kind ^String text ^Class own]
     ;; made by the loader's own Bytecode.error, whose errors the executable holds (the interpreted forms cannot construct a
     ;; class the build left out)
-    (let [t (arbace.lang.Bytecode/error (cond (.equals kind "NoSuchMethodError") 5 (.equals kind "NoSuchFieldError") 6
-                                              (.equals kind "IllegalAccessError") 7
-                                              (.equals kind "IncompatibleClassChangeError") 3 :else 1)
+    (let [msg (if (nil? own)
+                  text
+                  (.replace (.replace text "{loader}" (Rt/loaderId (.getClassLoader own))) "{module}" (.toString (.getModule own))))
+          _ (when (.equals kind "LambdaConversionException") (throw (java.lang.invoke.LambdaConversionException. msg)))
+          t (arbace.lang.Bytecode/error (switch kind
+                                          "IncompatibleClassChangeError" 3
+                                          "NoSuchMethodError" 5
+                                          "NoSuchFieldError" 6
+                                          ("IllegalAccessError" "IllegalAccessException") 7
+                                          "InstantiationError" 8
+                                          "AbstractMethodError" 9
+                                          1)
                                         msg)]
+      ;; MethodHandles.Lookup's refusal: the error's cause the exception
+      (when (.equals kind "IllegalAccessException") (.initCause t (IllegalAccessException. msg)))
       ;; an absent class's cause, the loader's ClassNotFoundException of the class (an array's element's; jvm-lookup-1224)
       (when (and (.equals kind "NoClassDefFoundError") (< (.indexOf msg " ") 0))
         (let [i (unchecked-inc-int (.lastIndexOf msg "["))]
