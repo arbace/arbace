@@ -5673,7 +5673,14 @@
                       :else
                       ;; GHC's AbsBinds: each binder abstracted over the dictionaries, the group's monomorphic
                       ;; bindings inside (a letrec when recursive)
-                      (let [monos (into {} (map (fn [[n _]] [(lv n) (list 'lv (occ n) (str "mono" (fresh-id)))]) all))
+                      ;; (under NoMonomorphismRestriction a pattern binding too: its one right-hand side, bound to a name of its own,
+                      ;; is inside as the others are, and no binder of the group's)
+                      ;; A banged pattern of such a group is a function of the dictionaries, which its force does not enter (as GHC's)
+                      (let [exported? (set (map first all))
+                            _ (when *strict-binds*
+                                (swap! (:atom *strict-binds*)
+                                       (fn [bs] (let [own (set (remove exported? (map first results)))] (vec (remove #(own (first %)) bs))))))
+                            monos (into {} (map (fn [[n _]] [(lv n) (list 'lv (occ n) (str "mono" (fresh-id)))]) results))
                             _ (doseq [[n t] all] (note-type! (get monos (lv n)) t))
                             inner (mapv (fn [[n c]] [n (substitute monos c)]) results)]
                         (mapv (fn [[n c]]
@@ -5683,7 +5690,7 @@
                                               c
                                               (list 'letrec (mapv (fn [[m c2]] (list 'bind (get monos (lv m)) c2)) inner)
                                                     (get monos (lv n)))))))
-                              inner)))]
+                              (filter #(exported? (first %)) inner))))]
             ;; HF10-P32: a local binder's type for tostg's representations (an unsigned local function's result, a State#
             ;; loop's: thawSTArray's `case copy 0# s2# of s3# -> ...` was bound by a lazy let, its writes never run), the
             ;; abstracted ones' monomorphic binders too

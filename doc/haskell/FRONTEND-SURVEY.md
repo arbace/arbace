@@ -5154,5 +5154,7 @@ method of its class (GHC-54721).
 **Extensions taken and not followed** (haskell-words-1224; rows `test/haskell/eval/front/`, their answers GHC 9.14.1's, and `managed-diff host haskell`'s r84 to
 r87). RebindableSyntax: a literal, its pattern, n+k, a minus and an `if` stand for the `fromInteger`, `fromRational`, `fromString`, `negate`, `(==)`, `(>=)`, `(-)`
 and `ifThenElse` in scope, as `do`'s operators did; one not in scope is an error (GHC-76037), and a conversion that is the standard one keeps the short cuts
-(`ol_rebindable`). NoMonomorphismRestriction: a binding without arguments or signature is general. Strict implies StrictData. A `-0.0` lexed as one literal is
+(`ol_rebindable`). NoMonomorphismRestriction: a binding without arguments or signature is general, a pattern's
+variables too; a banged pattern whose group takes dictionaries is not forced, as GHC's. Not refused: a pattern binding whose one variable's constraint
+another variable leaves ambiguous, `(p, q) = (\x -> x + 1, show)` (GHC-39999). Strict implies StrictData. A `-0.0` lexed as one literal is
 `negate 0.0` (it was negated twice). OverloadedLists under RebindableSyntax is refused by name (it gave plain lists).
