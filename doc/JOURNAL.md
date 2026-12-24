@@ -2819,3 +2819,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **A pass whose log is gone is no pass,** in the planner and in the store alike.
 - **Read by non-authors:** the store's change by this branch's author, who did not write it; the rest, with the split, by the main session.
 - **Run at ebc5f11a47:** audited-test (19 of 19), crops-test, costs-test, `bin/gate --plan`. At earlier heads of the branch: steps-test whole (106 checks), gate-tests-light, eleven tests of the planner and the store. **Not run:** the gate, gate-tests whole, the seven at the final head.
+
+## 2026-12-24 01:06 UTC: The user's answers of 2026-12-23, 22:1x UTC, on the core plan
+
+- **The way to the end of the plan:** whether there is a tag is decided after the third stage of the final proofs; the new seed is made after the second, and publishing it is asked again.
+- **C's old compile route (cf2g):** the two routes are compared over the corpora first; the old one is deleted before the proofs begin, and only if no difference matters.
+- **The core's optimizing passes** are not on by default yet: they serve native images that are kept and run often. The register allocator is on. This changes the answer of 2026-12-22, 21:28 UTC.
+- **Go's compiler faults:** the scan for them goes into `bin/seed`, over each seed; the pinned toolchain stays as it is.
+- **The gate:** the seven light core checks and one step of the judges' quick tests are essential, with one edit of CLAUDE.md's gate line; gate-steps-1223's seven new steps are weekly; the heavy lock keeps six places.
+- **Outside the core plan:** machine code as a native executable of the core's own, the x87 functions without a row, the link of the flat Wasm program with the managed side, monitors held at a method's end; the fifth, a digest of the gate's kept outputs, came with gate-steps-1223 meanwhile.
+- **c2r with two threads on one structure** stays a stated limit, as built.
+- **Confirmed as built:** the choices made between the morning of 2026-12-23 and that hour, those the entries above call "built as recommended, not ruled by the user".
+- **Outside git:** Alpine's musl-dev for aarch64 may be fetched, pinned (it was already); three packs were copied to the Mac's own repository, nothing to GitHub; stray files directly under / were deleted.
