@@ -1,6 +1,6 @@
-;; scheme-format-1223 (SFF1): the report's formatter under the user's print-radix and print-vector-length, which si's printer does
-;; not carry: the report unsets them (it does not honour them, SPEC §14's named limit), and a formatter that raises falls back to
-;; the plain message; never a Go panic. display-condition's text first, then an uncaught errorf's report (status 255).
+;; scheme-format-1223 (SFF1), scheme-params-1224: the report under the user's print-radix and print-vector-length, honoured as Chez
+;; honours them. display-condition's text first, Chez 10.3.0's; then an uncaught errorf's report (status 255), si's line: Chez leaves
+;; the parameterize before it reports and prints 255 and 255 (SPEC §14, SC223 (a)).
 (import (chezscheme))
 (define (dc c) (display-condition c) (newline))
 (parameterize ((print-vector-length #t))
