@@ -24,6 +24,7 @@
 
 (go/const
   ^{:line 26} [^{:val 134217728} saOnStack 0x08000000]
+  [^{:val 4} saSigInfo 4]
   ^{:line 27} [^{:val 67108864} saRestorer 0x04000000]
   ^{:line 28} [^{:val 1073741824} saNoDefer 0x40000000]
   ^{:line 29} [^{:val 2147483648} saResetHand 0x80000000]
@@ -84,10 +85,10 @@
 
 
 
-^{:go/end 90} (go/method TakePending "TakePending makes the pending signal sig the one to deliver (a kill's: si_code SI_USER, its sender's pid and uid).\n" [^{:tag (* CPU)} c ^int sig]
+^{:go/end 90} (go/method TakePending "TakePending makes the pending signal sig the one to deliver (a kill's: its si_code, its sender's pid and uid).\n" [^{:tag (* CPU)} c ^int sig]
   (set! (.-Pending c) bit-and-not (bit sig))
   (set! (values (.-Signal c) (.-Reason c)) (values sig "kill"))
-  (set! (.-info c) (lit sigInfo :code 0 :pid (.-Pid c))))
+  (set! (.-info c) (lit sigInfo :code (aget (.-codes c) sig) :pid (.-Pid c))))
 
 
 ^{:go/end 93} (go/method w64 ^bool [^{:tag (* CPU)} c ^uint64 a ^uint64 v] (.Write (.-AS c) a 8 v))
@@ -125,6 +126,8 @@
         (defer (^{:go/end 125} (fn [] (set! (.-Log (.-AS c)) log))))
         ;; zero the frame and the fpstate
         (for [p frame] (< p (+ fp xsave)) (set! p + 8)
+          (when (and (== (bit-and (.-Flags a) saSigInfo) 0) (== p (+ frame 312))) ; the siginfo not written: the stack's old bytes stay
+            (set! p + 128))
           (.w64 c p 0))
 
         (.w64 c frame (.-Restorer a))
@@ -140,12 +143,13 @@
           (.w64 c (+ frame 232) fp)
           (.w64 c (+ frame 304) (.-Mask c))
           ^{:go/breaks [25]} (let [si (+ frame 312)]
-            (.Write (.-AS c) si 4 (conv uint64 sig))
-            (.Write (.-AS c) (+ si 8) 4 (conv uint64 (conv uint32 (.-code (.-info c)))))
-            (if (!= (.-pid (.-info c)) 0)
-              (.w64 c (+ si 16) (.-pid (.-info c)))
+            (when (!= (bit-and (.-Flags a) saSigInfo) 0) ; written for a handler that asks for it alone (emu-top-1224)
+              (.Write (.-AS c) si 4 (conv uint64 sig))
+              (.Write (.-AS c) (+ si 8) 4 (conv uint64 (conv uint32 (.-code (.-info c)))))
+              (if (!= (.-pid (.-info c)) 0)
+                (.w64 c (+ si 16) (.-pid (.-info c)))
 
-              (.w64 c (+ si 16) (.-addr (.-info c))))
+                (.w64 c (+ si 16) (.-addr (.-info c)))))
 
             ;; the fpstate: FXSAVE's control word, MXCSR, its mask, the XMM registers; the software-reserved words (FP_XSTATE_MAGIC1,
             ;; the extended size, the features x87|SSE, the XSAVE size); the header's XSTATE_BV; FP_XSTATE_MAGIC2 at the end
@@ -172,6 +176,8 @@
               (set! (.-Mask c) bit-or (bit sig)))
 
             (set! (.-Mask c) bit-and-not (bit-or (bit sigKill) (bit sigStop)))
+            (when (and (!= (.-K c) nil) (!= (.-Sys (.-K c)) nil)) ; crt's too, until the handler's rt_sigreturn: it holds what is sent meanwhile
+              (.SetMask (.-Sys (.-K c)) (.-Mask c)))
             (when (!= (bit-and (.-Flags a) saResetHand) 0)
               (aset (.-Act c) sig (lit SigAction)))
 
@@ -208,6 +214,10 @@
 
       ;; the alternate stack, as sigaltstack would set it from the frame's uc_stack (its errors ignored)
       (.setAltStack c (at 24) (bit-and (at 32) 0xffffffff) (at 40))
+      ;; crt's mask with it (the frame's uc_sigmask, SIG_SETMASK): a signal that came under the handler's mask stayed pending there for good
+      ;; (emu-top-1224); one whose action is the default ends the program here
+      (when [(values _ exit) (.Syscall (.-K c) 14 2 (+ frame 304) 0 8 0 0)] (!= exit nil)
+        (return (.ended c 15 exit)))
       ^{:line 211} stepOK)))
 
 
@@ -270,7 +280,9 @@
               (set! (.-Mask c) set)))
 
           (set! (.-Mask c) bit-and-not (bit-or (bit sigKill) (bit sigStop)))
-          (.Syscall (.-K c) 14 (aget a 0) (aget a 1) 0 8 0 0))
+          ;; crt holds the signals pending: one this unblocks may end the program (emu-top-1224: abort and raise go this way in musl, and
+          ;; their end was dropped here, the program running on)
+          (set! (values _ (.-sigEnd c)) (.Syscall (.-K c) 14 (aget a 0) (aget a 1) 0 8 0 0)))
 
         (return 0 true)))
     (case [131] ; sigaltstack(ss, old)

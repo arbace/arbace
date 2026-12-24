@@ -75,6 +75,16 @@ run > /dev/null; expect 10 "the toolchain's VERSION changed: printed again"
 rm -f "$T/work/overlay/overlay.key"
 run > /dev/null; expect 12 "no key beside the overlay (an interrupted print): printed again"
 run > /dev/null; expect 12 "and then reused"
+# seed-audit-1223: the printed files themselves: one edited, cut, removed or added under the right key was used, in every executable
+damage() { # damage WHAT N: make_overlay prints again (N runs in all), and the file is the printed one
+  run > /dev/null; expect "$2" "$1: printed again"; run > /dev/null; expect "$2" "... and then reused"
+  [ "$(cat "$T/work/overlay/runtime/x.go")" = "// $(cat "$root/overlay/go/runtime.ae")" ] || bad "$1: the overlay is not the printed one"
+}
+echo '// edited' >> "$T/work/overlay/runtime/x.go"; damage "a printed file edited" 14
+: > "$T/work/overlay/runtime/x.go"; damage "a printed file cut" 16
+rm "$T/work/overlay/reflect/x.go"; damage "a printed file removed" 18
+echo 'package runtime' > "$T/work/overlay/runtime/y.go"; damage "a file added" 20
+sed -i 's/runtime/runtimE/' "$T/work/overlay/overlay.json"; damage "the overlay file edited" 22
 grep -q '\.new$' <<< "$(ls "$T/work/overlay")" && bad "a temporary file left" || ok "no temporary file left"
 
 [ "$fail" = 0 ] && echo "PASS overlay-key-test" || echo "FAIL overlay-key-test"

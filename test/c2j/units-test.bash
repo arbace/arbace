@@ -22,6 +22,8 @@
 #               the entries restore, refuses every one of these units and no other
 #               one; the entries so refused are removed: the next run without the check keeps none of them. A third mutant, names
 #               written without marks: a symbol a macro made is kept for the two its name writes
+#               A fourth, a fn's captures in the order of their map (arbace.c2j.emit/closed-over): a definition inserted above
+#               held-twelve, whose fn holds twelve locals named by gensyms, moves its text
 #   (5) the code that runs, and a store that cannot be written (the review of DH3b, H1 and L1): a source of c2j's edited once it is
 #               loaded, no store is used; a source edited while the units are emitted, nothing is written; a file where the store's
 #               directory should be, nothing is kept: each tree the storeless one
@@ -176,6 +178,15 @@ stale=$(comm -12 <(of m1edit kept) "$W/oracle" | grep -v '^line ' | tr '\n' ' ')
 same base m1cold && ! same edit m1edit && [ "$stale" = "arbace.units-fx-held/table3 " ] \
   && ok "(4) names written without marks: one symbol and the two its name writes have one key, kept stale $stale" \
   || bad "(4) the names' mutant kept stale: $stale"
+mkdir -p "$W/mut2/arbace/c2j"
+sed 's/(or (:isDeftype n) (nil? (next lbs)))/true/' "$root/arbace/c2j/emit.ae" > "$W/mut2/arbace/c2j/emit.ae"
+cmp -s "$root/arbace/c2j/emit.ae" "$W/mut2/arbace/c2j/emit.ae" && bad "(4) the captures' mutant was not made"
+must run m2cold "$W/mut2:$W/base-src" ARBACE_C2J_UNITS="$W/m2store"
+must run m2edit "$W/mut2:$W/edit-src" ARBACE_C2J_UNITS="$W/m2store"
+moved=$(comm -13 "$W/oracle" <(of m2edit emitted) | tr '\n' ' ')
+[ "$moved" = "arbace.units-fx-shift/held-twelve " ] \
+  && ok "(4) a fn's captures in their map's order: an edit above it emits again $moved" \
+  || bad "(4) the captures' mutant emits beside the oracle's: $moved"
 must run check "$W/edit-src" ARBACE_C2J_UNITS="$st" ARBACE_C2J_UNITS_CHECK=1
 [ "$(count check kept)" = $(($(wc -l < "$W/check/units") - 1)) ] && [ "$(awk -F'\t' '$4 ~ /^never/ {print $3}' "$W/check/units")" = arbace.units-fx-twice/overloaded ] \
   && ok "(4) and passes the key's own store: $(count check kept) units emitted too, each as its entry restores it; the one never kept is overloaded" \
