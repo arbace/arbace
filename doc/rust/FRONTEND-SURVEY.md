@@ -9648,3 +9648,37 @@ library's `#[non_exhaustive]` types.
 Left: `n * f()` with n a u8, where f's result proves to be a u32 later, is E0308 here and E0277 in rustc. A const item whose body fills
 an array in a loop with calls of a const fn, and a static's array length by another constant's `len()`, are refused by name on the running
 road (found by rust-run-takes-1224, with rustc's record; not looked into).
+
+### As built: well-formed declarations, and the types of a body (rust-silent-5-1224)
+
+`trait Su: Da {}` with `trait Da<A = Self>` was taken; rustc asks Self to be Sized there (E0277). A table of its neighbours, by the pinned
+rustc, showed that the front asked a type's own clauses in fields and signatures alone, and only of the crate's own types. The programs are
+in test/rust/front/dup/silent.rs (`silent5-*`: 197 lines that rustc refuses, 2 files of right ones), the probes b192 to b199x.
+
+- **What a type written in a declaration asks** (WfPredicates, typeck's `wf-needs`): an ADT's clauses, Sized of a slice's, an array's and a
+  tuple's elements, the trait of an associated type; now in a bound, an impl's header, a supertrait, an associated type's bound, default and
+  value, a const and a static, a parameter's default, and a clause that names no parameter (`where N: Copy`). E0277, fault rf-wf-bounds. A
+  clause that names a lifetime bound around it is not asked, as rustc's is not: `impl Fn(&Q<N>)` is right, `impl Fn(Q<N>)` is not.
+- **A type of no known size** as a parameter or an output of a function with a body, a field but a struct's last, a static, a constant.
+  Fault rf-wf-sized. A struct whose last field has none has none either (`Path`, `RefCell<str>`): the solver took each struct as Sized.
+- **A library's types** were not asked at all, as std's interface leaves out what they say of their parameters. tools/rshidden writes it now,
+  from rustc's metadata, into std_hidden.ae: the parameters that need not be Sized (62 types), a bound by a trait without arguments (146),
+  and the parameter whose size is the type's (28).
+- **The types of a body**: each expression's and pattern's type and its functions' arguments, by the same rules; a name bound by value and a
+  closure's parameters and output are Sized; `*p;` of a `&str` is E0161; `Vec::<str>::new()` is E0599. Faults rf-wf-bodies, rf-wf-locals.
+- **A const argument, or default, of another type** (`C<true>` of a usize): E0308; another parameter's, an error without a code. Fault
+  rf-const-arg.
+
+Right programs that were refused, found by the table, by the reader of rust-silent-4-1224 and by std's own sources:
+
+- `S { a, .. } = v` (E0027): the `..` of a destructuring assignment was not read. `S { a: 1, .. }` as a value is E0797, not E0063.
+- `|| { let _ = z[1]; }` of an array had no place for z. An array's or a slice's own index reads its length, so it borrows it. Fault
+  rf-index-borrow.
+- `f as usize`, `puts as *const u8`: a function item is made a function pointer first. Fault rf-item-cast. To a bool E0054, to a char E0604,
+  as every scalar.
+- `impl Fn(&dyn NotAnObjects)`: E0038 is not asked there either.
+- `struct D<K, I: Iterator<Item = K>>(I)`: K is constrained by I (E0392 before).
+- `<T as Pointee>::Metadata` of a `T: ?Sized`: each type has the builtin traits. An impl that specializes another may leave its items out.
+
+The MIR of 41 of the 42 bodies of `silent5-bodies-right` is rustc's, byte for byte; the last differs in how `swap::<u8>`'s late-bound
+lifetimes are written.
