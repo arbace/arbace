@@ -185,7 +185,7 @@ run_wasm_diff() {
   # one run at a time in $w (two sharing it broke each other silently, 2026-12-24): the lock held for the run, beside $w, which the
   # run removes; a second run fails by name with the holder's PID
   mkdir -p "$work"; exec {lk}>>"$work/wasm-diff.lock"
-  flock -n "$lk" || { echo "   FAIL wasm-diff: $w is in use by PID $(cat "$work/wasm-diff.lock" 2>/dev/null) (its lock $work/wasm-diff.lock)"; return 1; }
+  flock -n "$lk" || { echo "   FAIL wasm-diff: $w is in use by PID $(cat "$work/wasm-diff.lock" 2>/dev/null) or its children (its lock $work/wasm-diff.lock)"; return 1; }
   : > "$work/wasm-diff.lock"; echo "$BASHPID" >> "$work/wasm-diff.lock"
   rm -rf "${w:?}"; mkdir -p "$w"; cd "$root" || return 1
   [ -z "$kept" ] || { run_wasm_diff_kept "$w"; return; }
@@ -212,7 +212,11 @@ wd_alike() {
   local w=$1 n=$2 floor=${WD_VALUE_FLOOR:-20} line
   line=$(cat "$w"/s/*.wast | awk '
     /^\(module/ { if (m && !cmds) empty++; m++; cmds = 0; next }
-    /^\(assert_return \(invoke "run"/ { cmds++; if ($0 ~ / 0x[0-9a-f]+\)/) rv++; else re++; next }
+    # a run: its results, what follows the closing parenthesis of its invocation (the arguments are constants too, never counted)
+    function results(l,   i, d, c) { i = index(l, "(invoke "); d = 0
+      for (; i <= length(l); i++) { c = substr(l, i, 1); if (c == "(") d++; else if (c == ")" && --d == 0) return substr(l, i + 1) }
+      return "" }
+    /^\(assert_return \(invoke "run"/ { cmds++; if (results($0) ~ /\(([if](32|64)|v128)\.const /) rv++; else re++; next }
     /^\(assert_return \(invoke "state"/ { cmds++; sv++; next }
     /^\(assert_trap/ { cmds++; if ($0 ~ /invoke "state"/) ts++; else tr++; next }
     /^\(assert_exception/ { cmds++; ex++; next }
