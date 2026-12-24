@@ -4131,3 +4131,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Alternative not taken:** only the two member cases the red row needs; the other forms were wrong in the same way, and silent.
 - **Read by a1dc4b29c3f73cd8e** (about 210 declarations beside gcc, gnu23 and gnu17): programs refused that gcc takes, cured at 98484807c3; yes. **Left, both loud or rare:** a definition in the old style whose parameters match its prototype partly as written and partly promoted is refused; `static int a[]; void f (void) { extern int a[3]; }` is taken where gcc refuses.
 - **Checks:** 650 of the record's dg files in eleven slices, ci-run whole (254 pass, 2 in their classes), test/c/run/composite.c by ci and AOT. Not run: the binary-constants files.
+
+## 2026-12-24 14:12 UTC: C++: an alignment by any constant expression (cpp-alignas-1224)
+
+- **What:** `alignas(sizeof 0) int b;` was refused: the checker dropped the member, so `{ 1, 2 }` had "too many initializers" (g++.dg's cpp2a/bit-cast12.C, recorded a pass, red on main), and the code generator refused by name. The argument was read by its text alone, whose evaluator takes sizeof's operand in parentheses only. The parser keeps the argument's expression on the attribute's node now, and both evaluate it where the text does not do. An argument that surely is no constant (`alignas(x)` of a variable) is refused; it too had dropped the declaration, in silence.
+- **Where from:** fault-classes-1223 (1227ece190) made the alignment evaluated, and with it what the evaluator cannot read a refusal.
+- **Alternative:** teach the text's evaluator sizeof without parentheses: one more form of many (`sizeof x.l`, `sizeof -1`, `sizeof T()`); the expression has them all.
+- **Checks:** test/cpp/selftest/alignas/ (five files, a control among them) and silent/alignas-expr, as both compilers; of g++.dg's 44 files with an alignment and a dg-error 40 pass, the other four fail as recorded; 205 others answer as on main. Read by the coordinator.
+
+## 2026-12-24 14:17 UTC: Python: `python -S` sets sys.flags.no_site (python-nosite-1224)
+
+- **What:** bin/pyi took `-S` and dropped it, so sys.flags.no_site was 0 where CPython 3.14.10 says 1. PYI_START_FLAGS carries it to go/arbace/py/sys.ae now. pyi imports site for no program, so the flag is all that changes. Found by silent-left-1224's sweep of options taken and not read.
+- **Read by the coordinator.** It moves the Python runtime's key. **Not run:** test_cmd_line and test_site, whose rows are owed to the next lib-test run. **Left:** PYI_START_FLAGS is lost where bin/pyi runs the interpreted runtime beside an older executable's compiled copy, which reads and unsets it first; a build of the checkout ends it.
