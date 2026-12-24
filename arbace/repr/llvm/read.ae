@@ -28,9 +28,9 @@
         "|!([-a-zA-Z$._0-9\\\\]+)"                              ; 13 a metadata name
         "|#([0-9]+)"                                            ; 14 an attribute group
         "|([-a-zA-Z$._0-9]+):(?![:=])"                          ; 15 a label (and a field's key: line: 3)
-        "|(0x[KLMHR]?[0-9A-Fa-f]+|f0x[0-9A-Fa-f]+|[-+](?:inf|qnan|snan|nan)(?:\\(0x[0-9A-Fa-f]+\\))?)" ; 16 a floating constant by its bits or a special value
+        "|(0x[KLMHR]?[0-9A-Fa-f]+(?![0-9A-Fa-f.])|f0x[0-9A-Fa-f]+|[-+](?:inf|qnan|snan|nan)(?:\\(0x[0-9A-Fa-f]+\\))?)" ; 16 a floating constant by its bits or a special value
         "|([su]0x[0-9A-Fa-f]+)"                                 ; 17 a hexadecimal integer
-        "|([-+]?[0-9]+\\.[0-9]*(?:[eE][-+]?[0-9]+)?)"           ; 18 a decimal floating constant
+        "|([-+]?[0-9]+\\.[0-9]*(?:[eE][-+]?[0-9]+)?|[-+]?0x[0-9A-Fa-f]+\\.[0-9A-Fa-f]*[pP][-+]?[0-9]*)" ; 18 a decimal floating constant, or C99's hex one (LLLexer.cpp:1133-1135, LexFloatStr)
         "|(-?[0-9]+)"                                           ; 19 an integer
         "|([a-zA-Z_][a-zA-Z0-9_.]*)"                            ; 20 a word
         "|(\\.\\.\\.)"                                          ; 21
@@ -198,7 +198,7 @@
   parser/fence): each one's check left out, its mutant (llvm-verify-1224); a test binds it."
   (set (map #(keyword (str/replace % #"^:" "")) (remove empty? (str/split (or (System/getenv "REPR_LLVM_VERIFY_OFF") "") #",")))))
 (defn off? "Whether the control turns the rule off." [rule] (contains? *off* rule))
-(defn- note! [off msg rule] (when (and *notes* (not (off? rule))) (.add *notes* [(long off) msg rule])))
+(defn- note! [off msg rule & data] (when (and *notes* (not (off? rule))) (.add *notes* (into [(long off) msg rule] data))))
 (defn- with-notes
   "The forms with the notes of their reading (the types used and never defined among them) as metadata, when there are any."
   [out]
@@ -737,10 +737,15 @@
       (bin-ops w) (let [fl (parse-flags)]
                     (expect! "(") (let [[t a] (parse-typed)] (expect! ",")
                       (let [[t2 b] (parse-typed)] (expect! ")")
-                        ;; llvm-verify-1224: parseValID's binary constant expression (LLParser.cpp:4711-4716), noted: the forms keep one type
-                        (cond (not= t t2) (note! wo "operands of constexpr must have same type" :parser/constexpr-types)
-                              (not (or (and (symbol? t) (re-matches #"i[0-9]+" (name t))) (and (seq? t) (#{'vector 'vscale} (first t)) (symbol? (nth t 2)) (re-matches #"i[0-9]+" (name (nth t 2))))))
-                              (note! wo "constexpr requires integer or integer vector operands" :parser/constexpr-int))
+                        ;; llvm-verify-1224: parseValID's binary constant expression (LLParser.cpp:4711-4716), noted: the forms keep one type.
+                        ;; LLParser compares the types resolved; a type named here may be defined later in the text, so the note carries the
+                        ;; types and the verifier resolves them (arbace.repr.llvm.verify/note-error; a656 on 366fd17e6a, item 5)
+                        (let [int-ish (fn [t] (or (and (symbol? t) (re-matches #"i[0-9]+" (name t))) (and (seq? t) (#{'vector 'vscale} (first t)) (symbol? (nth t 2)) (re-matches #"i[0-9]+" (name (nth t 2))))))
+                              named? (fn [t] (some #(and (symbol? %) (str/starts-with? (name %) "%")) (tree-seq coll? seq (if (coll? t) t [t]))))]
+                          (cond (and (not= t t2) (not (or (named? t) (named? t2)))) (note! wo "operands of constexpr must have same type" :parser/constexpr-types)
+                                (not= t t2) (note! wo "operands of constexpr must have same type" :parser/constexpr-types t t2)
+                                (and (not (int-ish t)) (not (named? t))) (note! wo "constexpr requires integer or integer vector operands" :parser/constexpr-int)
+                                (not (int-ish t)) (note! wo "constexpr requires integer or integer vector operands" :parser/constexpr-int t)))
                         (apply list (symbol w) (concat fl [t a b])))))
       (#{"extractelement" "insertelement" "shufflevector"} w)
       (do (expect! "(") (let [xs (comma-list parse-typed)] (expect! ")") (apply list (symbol w) xs)))
