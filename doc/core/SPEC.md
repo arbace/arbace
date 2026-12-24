@@ -7921,8 +7921,9 @@ that the judges refuse.
      - An entry that is null, is no function, or takes parameters is refused by name (`:init-array`).
    - `.preinit_array`, `.ctors` and `.dtors` are refused by name: musl's static start code does not run them as ld lays
      them out.
-   - Any other section changes nothing that ci runs: ci places no object by section and defines no `__start_` or `__stop_`
-     symbol, so a program that walks a section has its link refused.
+   - Any other section changes nothing that ci runs: the C text carries none. A module that asks for the bounds of a section
+     one of its globals is in, `__start_S` or `__stop_S`, is refused by name (`:section-bounds`; link-section-1224). This text
+     said that its link is refused, which was wrong: ci's link gave each bound an empty object, and a walk found nothing.
    - In the cpp crop's and Rust's IR on this host (the oracle packs' cpp-ir-samples and cpp-ir-gxx-dg-run, rsi's, llvm/test's
      ExecutionEngine), no global stands in any of these sections, so no lowered text of theirs changes.
 5. *The judge's driver* (bin/lib/core/c2r's driver.c) defines the exit-time handlers under the names the lowering gives them

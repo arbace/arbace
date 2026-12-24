@@ -902,8 +902,9 @@
   last before main, its exit .fini_array's last to first): {:dtor bool :prio P :fns [NAME ...]}, its entries in order, P the
   section's priority (65535, the default, for the plain one, as gcc writes it). Each entry a function of no parameters: a null
   one or another value is refused by name (:init-array), as are the sections musl does not run (walked-sections-re). Nil for a
-  global in another section, which ci places nowhere (no section of its own, no __start_ or __stop_ symbols): a program that
-  walks it finds no symbol and its link is refused, so the section changes nothing that runs. GLOBALS the module's."
+  global in another section, which the C text does not carry, so it changes nothing that runs, unless the module asks for the
+  section's bounds: __start_S and __stop_S, ld's, were two empty objects of their own in ci's link and a walk found nothing, in
+  silence (link-section-1224): refused by name (:section-bounds). GLOBALS the module's."
   [f globals]
   (let [[_ g t & more] f
         [init opts] (if (and (seq more) (not (keyword? (first more)))) [(first more) (rest more)] [nil more])
@@ -915,6 +916,9 @@
     (when (and (string? sec) (re-matches init-family-re sec)
                (not (when-let [[_ _ p] (re-matches init-fini-re sec)] (or (nil? p) (<= (Long/parseLong p) 65535)))))
       (refuse :init-array "the global " (gname-str g) " in " sec ", a section of .init_array's or .fini_array's family gcc never writes"))
+    (when-let [b (when (and (string? sec) (not= "rf-section-bounds" *fault*))
+                   (first (filter #(:declared (get globals %)) [(str "__start_" sec) (str "__stop_" sec)])))]
+      (refuse :section-bounds "the global " (gname-str g) " in the section " sec ", whose bound " b " the module asks for: the lowering carries no section"))
     (when-let [[_ k p] (when (string? sec) (re-matches init-fini-re sec))]
       (let [entry (fn [v et]
                     (let [info (when (and (= 'ptr et) (or (symbol? v) (and (seq? v) (= 'g (first v))))) (get globals (gname-str v)))]
@@ -942,7 +946,8 @@
   (let [special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"}
         globals (into {} (for [f forms :when (#{'llvm/global 'llvm/declare 'llvm/define 'llvm/alias} (first f))
                                :let [s (gname-str (second f))] :when (not (special s))]
-                           [s (if (#{'llvm/declare 'llvm/define} (first f)) {:kind :fn :sig (fn-sig f)} {:kind :var})]))
+                           [s (if (#{'llvm/declare 'llvm/define} (first f)) {:kind :fn :sig (fn-sig f)}
+                               {:kind :var :declared (and (= 'llvm/global (first f)) (or (nil? (nth f 3 nil)) (keyword? (nth f 3 nil))))})]))
         ;; the list of a global whose value is zeroinitializer is empty, and an entry of a null function (or a zeroinitializer) ends
         ;; it, the rest never run, as llc writes them (AsmPrinter's preprocessXXStructorList, "null terminator, skip the rest";
         ;; clang 23.1.5's programs)
