@@ -1,0 +1,86 @@
+(ns arbace.rust.front.nll-check
+  "rust-regions-1224: the judge of arbace.rust.front.nll, loan by loan. Each program's loans (where each is issued, and the points of its region)
+  against rustc's own, recorded from the pinned rustc's -Zdump-mir=nll (test/rust/front/nll/NAME.loans; made again by --rustc, the oracle tier).
+  A loan LONGER than rustc's could refuse a right program: one is a failure. A shorter one is what the check does not know yet, by name in
+  known.txt, `NAME BODY bwN`: another, or one named there that is as rustc's now, is a failure too. Then each of nll/faults, a rule left out, must
+  change a loan or an answer of these programs.
+
+    STD-DIR RECORD-DIR FILE.rs..   a line a program, a line a fault, the count; exit 1 on a failure
+    --record DUMP-DIR              the loans of one dump, as NAME.loans has them"
+  (:require [arbace.string :as str] [arbace.set :as set] [arbace.rust.front.build :as build] [arbace.rust.front.build-check :as build-check]
+            [arbace.rust.front.collect :as collect] [arbace.rust.front.nll :as nll] [arbace.rust.front.passes :as passes] [arbace.rust.front.typeck :as tc])
+  (:import [java.io File]))
+
+(set! *warn-on-reflection* true)
+
+(defn- name-of [^File f] (str/replace (.getName f) #"\.\w+$" ""))
+
+(defn- points "The points of a region as text, `{bb0[9..=15], bb1[0]}`" [t]
+  (set (for [[_ b a z] (re-seq #"bb(\d+)\[(\d+)(?:\.\.=(\d+))?\]" t) i (range (parse-long a) (inc (long (parse-long (or z a)))))] [(parse-long b) i])))
+
+(defn- dump-loans
+  "rustc's loans of a dump's directory: {BODY [LINE ..]}, in the order of their places. A path in a body's name (an impl's place) is its file's name"
+  [^File dir]
+  (into (sorted-map)
+    (for [^File f (.listFiles dir) :when (str/ends-with? (.getName f) ".nll.0.mir")
+          :let [ls (str/split-lines (slurp f)) sig (first (remove #(or (str/blank? %) (str/starts-with? % "//") (str/starts-with? % "|")) ls))
+                nm (or (second (re-find #"^fn (.*?)\((?:_1: |\) ->)" sig)) (second (re-find #"^(?:const|static mut|static) ((?:<impl at [^>]*>|.)*?): " sig)))
+                regions (into {} (keep #(let [[_ r v] (re-find #"^\| ('\?\d+) \| U\d+ \| (\{.*\})" %)] (when r [r (str/replace (str/replace v #"(, )?'\?\d+" "") "{, " "{")])) ls))]
+          :when nm]
+      [(str/replace nm #"<impl at \S*/" "<impl at ")
+       (vec (map-indexed (fn [i [bb j r]] (str "bw" i " bb" bb "[" j "] " (get regions r)))
+              (sort (keep #(let [[_ bb j r] (re-find #"^\| bw\d+: issued at bb(\d+)\[(\d+)\] in ('\?\d+)" %)] (when r [(parse-long bb) (parse-long j) r])) ls))))])))
+
+(defn- loans-text [m] (str/join "" (for [[b ls] m :when (seq ls)] (str "== " b "\n" (str/join "" (map #(str % "\n") ls))))))
+
+(defn- read-loans [f]
+  (loop [m {} b nil ls (str/split-lines (slurp f))]
+    (if-let [[l & more] (seq ls)] (if (str/starts-with? l "== ") (recur (assoc m (subs l 3) []) (subs l 3) more) (recur (update m b conj l) b more)) m)))
+
+(defn- answers
+  "Of one program, by each of FAULTS (nil first): {FAULT {BODY [LOANS ERROR]}}"
+  [std-dir ^File f faults]
+  (binding [tc/*refuse-calls* true build/*refuse-unresolved* true build-check/*file-name* (str f) build-check/*virtual-spans* true collect/*distinct-paths* (atom nil)
+            build-check/*fn-inline-consts* true tc/*fault* "rf-no-regions"]
+    (build-check/build-program std-dir (name-of f)
+      (fn [bs]
+        (let [bodies (vec (for [[n b e] bs :when (and b (:def b))
+                                [key b] (tc/with-solver (if (map? (:def b)) (:def b) (collect/def-of (:def b))) #(second (last (passes/stages b "SimplifyCfg-promote-consts"))))
+                                :when (not (or (:promoted b) (:error b)))]
+                            [(str/replace (str key) #"<impl at \S*/" "<impl at ") b]))]
+          (into {} (for [fault faults]
+                     [fault (binding [tc/*fault* fault nll/*decls* (atom {})]
+                              (into {} (for [[key b] bodies] [key (tc/with-solver (if (map? (:def b)) (:def b) (collect/def-of (:def b))) #(vector (nll/loans b) (nll/check b)))])))])))))))
+
+(defn- against "Our loans of a body against rustc's: [[bwN :longer|:shorter|:missing] ..]" [ours theirs]
+  (let [at (fn [l] (second (str/split l #" " 3))) by (into {} (map (juxt at identity)) ours)]
+    (concat (for [[i t] (map-indexed vector theirs) :let [o (get by (at t))] :when (not= (some-> o (str/split #" " 3) last) (last (str/split t #" " 3)))]
+              [(str "bw" i) (cond (nil? o) :missing (set/subset? (points (last (str/split o #" " 3))) (points (last (str/split t #" " 3)))) :shorter :else :longer)])
+            (for [o ours :when (not-any? #(= (at o) (at %)) theirs)] [(at o) :longer]))))
+
+(defn- code [e] (when e (first (str/split e #":"))))
+
+(defn -main [& args]
+  (if (= "--record" (first args))
+    (print (loans-text (dump-loans (File. ^String (second args)))))
+    (let [[std-dir record & files] args known (set (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines (slurp (str record "/known.txt")))))
+          fs (sort (keys nll/faults)) all (into {} (for [f files :let [f (File. ^String f)]] [(name-of f) (answers std-dir f (cons nil fs))]))
+          judged (doall (for [[n by] (sort all)]
+                          (let [theirs (read-loans (str record "/" n ".loans")) ours (get by nil)
+                                ds (vec (for [[b ls] (sort theirs) [w what] (if (contains? ours b) (against (first (get ours b)) ls) [["body" :missing]])] [(str n " " b " " w) what]))
+                                bad (remove (fn [[w what]] (and (not= :longer what) (contains? known w))) ds)]
+                            (println (str "   " (if (seq bad) "FAIL" "ok  ") " nll " n ": " (- (long (reduce + (map count (vals theirs)))) (count ds)) " of " (reduce + (map count (vals theirs)))
+                                          " loans as rustc's, " (count (keep (comp second val) ours)) " of " (count ours) " bodies refused"))
+                            (doseq [[w what] (take 12 bad)] (println (str "        " (name what) ": " w)))
+                            [(empty? bad) (map first ds)])))
+          stale (remove (set (mapcat second judged)) known)
+          seen (doall (for [fault fs]
+                        (let [ds (for [[n by] (sort all) [b [ls e]] (sort (get by fault)) :let [[ls0 e0] (get-in by [nil b])] :when (or (not= ls ls0) (not= (code e) (code e0)))]
+                                   [(str n " " b) (code e0) (code e) (count (filter true? (map not= ls ls0)))])
+                              ans (filter (fn [[_ a b]] (not= a b)) ds) [w a b] (first ans)]
+                          (println (str "   " (if (seq ds) "ok  " "FAIL") " " fault ", " (get nll/faults fault) ": "
+                                        (cond w (str (count ans) " answers, " w " " (or a "taken") " -> " (or b "taken")) (seq ds) (str (reduce + (map peek ds)) " loans, " (ffirst ds)) :else "NOT SEEN")))
+                          (boolean (seq ds)))))]
+      (doseq [s (sort stale)] (println (str "   FAIL known.txt names a loan that is as rustc's, or no loan: " s)))
+      (println (str "nll-check: " (count (filter first judged)) " of " (count judged) " programs, " (count (filter identity seen)) " of " (count fs) " faults seen"))
+      (System/exit (if (and (every? first judged) (every? identity seen) (empty? stale)) 0 1)))))

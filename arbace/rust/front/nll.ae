@@ -1,0 +1,765 @@
+;; Prior art: rustc 1.99.1's borrow checker, rust-lang/rust 58cf8f9c35b355199727627d07ae34a4e2846d67, compiler/rustc_borrowck/src (MIT or
+;; Apache-2.0): the shape of the constraints was written from its design before the source was on the host and is judged loan by loan by its dumps
+;; (-Zdump-mir=nll; bin/rust-front nll-check, test/rust/front/nll); the access table (lib.rs' visit_after_early_*_effect, consume_rvalue,
+;; check_access_for_conflict, check_for_invalidation_at_exit), places_conflict.rs, path_utils.rs' is_active, place_ext.rs' ignore_borrow and
+;; dataflow.rs' kills were then checked against the text and follow it. No text of it is copied.
+
+(ns arbace.rust.front.nll
+  "rust-regions-1224 (doc/core/SPEC.md §15.5): the part of rustc's borrow checker that asks regions, within one body. Every place of a type that
+  has a region gets a region of its own; assignments, borrows and calls say which outlives which, by variance; where a local is live its regions
+  are; a region is the set of points it holds. A loan is in scope from its borrow through the points of its region, until its place is assigned; an
+  access that conflicts with one in scope is an error (E0499, E0502, E0503, E0505, E0506, E0510, E0515, E0524, E0597, E0373, E0713, E0716).
+
+  What is not known gives NO constraint, never a guess: a type no interface tells, a projection no impl of ours normalizes, what a function pointer or
+  a closure gives back, a region the source writes in a body. So a wrong program may be taken there; a right one is not refused for it. *unknown*
+  counts them.
+
+    (check BODY)   the first error's words, `E0499: cannot borrow ..`, or nil; BODY after passes' SimplifyCfg-promote-consts
+    (loans BODY)   its loans, `bw0 bb0[9] {bb0[9..=15], bb1[0]}`, as rustc's dump has them"
+  (:require [arbace.rust.front.build :as build] [arbace.rust.front.collect :as c] [arbace.rust.front.passes :as passes] [arbace.rust.front.typeck :as tc]
+            [arbace.string :as str])
+  (:import [java.util BitSet]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *unknown* "An atom {WHAT COUNT} of what gave no constraint, or nil" nil)
+(defn- unknown! [what] (when *unknown* (swap! *unknown* update what (fnil inc 0))) nil)
+
+;; a rule left out for nll-check's control
+(def faults
+  {"rf-nll-variance" "what `&mut` and a cell hold is related one way alone" "rf-nll-reborrow" "a reborrow outlives nothing"
+   "rf-nll-two-phase" "a two-phase borrow is active at once" "rf-nll-drop" "a drop uses all of its type" "rf-nll-init" "a drop of a moved value uses it"
+   "rf-nll-dangle" "a std container's drop reads its elements' regions" "rf-nll-wf" "a signature's `&'a T` says nothing of T"
+   "rf-nll-predicates" "a callee's clauses say nothing" "rf-nll-kill" "an assignment ends no loan" "rf-nll-scope" "a loan's scope does not end with its region"
+   "rf-nll-opaque" "what an opaque type hides may hold any region" "rf-nll-late" "a signature's late-bound regions are one" "rf-nll-fields" "a borrow of a field is one of its base"
+   "rf-nll-captured" "a closure's own borrow is a variable's"})
+(defn- f? [n] (= n tc/*fault*))
+(defn- k [x] (when (seq? x) (name (first x))))
+(defn- local-of [p] (second p))
+(defn- proj-of [p] (vec (drop 2 p)))
+(defn- place [l proj] (apply list 'place l proj))
+(defn- place? [x] (= "place" (k x)))
+(defn- stmt [s] (if (= "dbg-stmt" (k s)) (second s) s))
+(defn- mut-ref? [t] (and (= :ref (first t)) (boolean (nth t 2))))
+(defn- box? [t] (and (= :adt (first t)) (c/box-adt? (second t))))
+
+;; ---------------------------------------------------------------------------------------------
+;; An ADT's declaration: its parameters' names, its variants' fields with their regions
+
+;; hashbrown's types that std's hold, which std's interface names and does not tell: hashbrown 0.17.1 (library/vendor of the pinned rust-src, map.rs,
+;; set.rs, raw.rs, rustc_entry.rs), their fields as what they say of the parameters (a RawTable<T, A> is PhantomData<T> and A: its Drop impl's T is
+;; #[may_dangle]); :drop, a Drop impl that may read every parameter (RawDrain's)
+(def ^:private hashbrown
+  (let [p (fn [i n] (if (= "'a" n) [:re-early i n] [:param i n])) pd (fn [t] [:adt "core::marker::PhantomData" [t]]) kv (fn [a b] (pd [:tuple [a b]]))
+        rf (fn [m t] [:ref (p 0 "'a") m t]) K (p 1 "K") V (p 2 "V")]
+    {"hashbrown::map::HashMap" {:params ["K" "V" "S" "A"] :fields [(p 2 "S") (kv (p 0 "K") (p 1 "V")) (p 3 "A")]}
+     "hashbrown::map::Iter" {:params ["'a" "K" "V"] :fields [(kv (rf false K) (rf false V))]}
+     "hashbrown::map::IterMut" {:params ["'a" "K" "V"] :fields [(kv (rf false K) (rf true V))]}
+     "hashbrown::map::IntoIter" {:params ["K" "V" "A"] :fields [(kv (p 0 "K") (p 1 "V")) (p 2 "A")]}
+     "hashbrown::map::Drain" {:params ["'a" "K" "V" "A"] :drop true :fields [(pd (rf false [:tuple [(kv K V) (p 3 "A")]]))]}
+     "hashbrown::map::ExtractIf" {:params ["'a" "K" "V" "F" "A"] :fields [(p 3 "F") (rf true [:tuple [(kv K V) (p 4 "A")]])]}
+     "hashbrown::set::HashSet" {:params ["T" "S" "A"] :fields [(p 1 "S") (pd (p 0 "T")) (p 2 "A")]}
+     "hashbrown::set::Iter" {:params ["'a" "K"] :fields [(pd (rf false K))]}
+     "hashbrown::set::IntoIter" {:params ["K" "A"] :fields [(pd (p 0 "K")) (p 1 "A")]}
+     "hashbrown::set::Drain" {:params ["'a" "K" "A"] :drop true :fields [(pd (rf false [:tuple [(pd K) (p 2 "A")]]))]}
+     "hashbrown::set::ExtractIf" {:params ["'a" "K" "F" "A"] :fields [(p 2 "F") (rf true [:tuple [(pd K) (p 3 "A")]])]}
+     "hashbrown::set::OccupiedEntry" {:params ["'a" "T" "S" "A"] :fields [(rf true [:tuple [(pd K) V (p 3 "A")]])]}
+     "hashbrown::set::VacantEntry" {:params ["'a" "T" "S" "A"] :fields [K (rf true [:tuple [(pd K) V (p 3 "A")]])]}
+     "hashbrown::rustc_entry::RustcOccupiedEntry" {:params ["'a" "K" "V" "A"] :fields [(rf true [:tuple [(kv K V) (p 3 "A")]])]}
+     "hashbrown::rustc_entry::RustcVacantEntry" {:params ["'a" "K" "V" "A"] :fields [K (rf true [:tuple [(kv K V) (p 3 "A")]])]}}))
+
+(defn- adt-params "{NAME INDEX} of an ADT's or a std impl's parameters" [d]
+  (if (number? d)
+    (into {} (map (juxt :name :index)) (c/all-params (c/generics-of d)))
+    (into {} (if-let [ps (:params (get hashbrown d))] (map-indexed (fn [i n] [n i]) ps)
+               (map-indexed (fn [i g] [(second g) i]) (:generics (or (get (:adts c/*si*) d) (get (:impls c/*si*) d))))))))
+
+(defn- by-args
+  "The declared type T at ARGS, its regions too: a parameter by its index, a region written by its name (std's interface) by NAMES; 'static is ST"
+  [t names args st]
+  (let [at (fn [i x] (if (< -1 (long i) (count args)) (nth args i) x))]
+    (cond (map? t) (into {} (for [[a b] t] [a (by-args b names args st)]))
+          (not (vector? t)) t
+          (= [:re-static] t) (or st t)
+          (#{:param :re-early :cparam} (first t)) (at (second t) t)
+          (and (= :re-bound (first t)) (= 2 (count t)) (contains? names (second t))) (at (names (second t)) t)
+          (keyword? (first t)) (into [(first t)] (map #(by-args % names args st)) (rest t))
+          :else (mapv #(by-args % names args st) t))))
+
+(defn- variants-fields
+  "An ADT's variants' fields' declared types, [[TYPE ..] ..], or nil where no interface tells"
+  [d]
+  (if (string? d)
+    (if-let [h (get hashbrown d)] [(:fields h)]
+      (when-let [a (get (:adts c/*si*) d)] (mapv (fn [v] (mapv #(c/sty->ty (second %)) (:fields v))) (:variants a))))
+    (let [fs (group-by :parent (filter #(= "Field" (:kind %)) (c/defs)))
+          own (fn [id] (mapv #(c/type-of (:id %)) (get fs id)))]
+      (if (tc/enum? d) (mapv #(own (:id %)) (tc/variants-of d)) [(own d)]))))
+
+(def ^:dynamic *decls* "An atom: what was computed of an ADT, {[WHAT D] VALUE}" nil)
+(defn- of-adt [what d f] (if *decls* (or (get @*decls* [what d]) (let [v (f)] (swap! *decls* assoc [what d] v) v)) (f)))
+(defn- fields-of [d] (of-adt :fields d #(or (variants-fields d) :none)))
+(defn- names-of [d] (of-adt :names d #(adt-params d)))
+
+;; ---------------------------------------------------------------------------------------------
+;; Variance (rustc_hir_analysis' variance): :bi, :co, :contra, :inv
+
+(defn- join-var [a b] (cond (= a b) a (= :bi a) b (= :bi b) a :else :inv))
+(defn- xform-var [amb v] (cond (or (= :bi v) (= :bi amb)) :bi (or (= :inv amb) (= :inv v)) :inv (= :co amb) v (= :co v) :contra :else :co))
+
+(defn- walk-var
+  "Each use of a parameter in the declared type T, (F INDEX VARIANCE), T at the variance AMB; OF an ADT's variances"
+  [t names amb of f]
+  (let [go (fn go [t amb]
+             (cond (map? t) (doseq [v (vals t)] (go v :inv))
+                   (not (vector? t)) nil
+                   (not (keyword? (first t))) (doseq [x t] (go x amb))
+                   :else
+                   (case (first t)
+                     (:param :re-early :cparam) (f (second t) amb)
+                     :re-bound (when (and (= 2 (count t)) (contains? names (second t))) (f (names (second t)) amb))
+                     :ref (do (go (second t) amb) (go (nth t 3) (if (mut-ref? t) (xform-var amb :inv) amb)))
+                     :ptr (go (nth t 2) (if (second t) (xform-var amb :inv) amb))
+                     :adt (let [vs (of (second t))] (doseq [[i a] (map-indexed vector (nth t 2))] (go a (xform-var amb (nth vs i :bi)))))
+                     :fnptr (let [s (second t)] (doseq [i (:inputs s)] (go i (xform-var amb :contra))) (go (:output s) amb))
+                     (:dyn :proj :opaque :ext-opaque) (doseq [x (rest t)] (go x :inv))
+                     (doseq [x (rest t)] (go x amb)))))]
+    (go t amb)))
+
+(defn- adts-in [t] (set (for [x (tree-seq coll? seq t) :when (and (vector? x) (= :adt (first x)))] (second x))))
+
+(defn- variances
+  "The variance of each of the ADT D's parameters: its fields', to the fixpoint over the ADTs they reach. One no interface tells has :bi, no
+  constraint, as every other in it that is only used there"
+  [d]
+  (of-adt :variances d
+    (fn []
+      (let [reach (loop [todo [d] seen #{}]
+                    (if-let [a (peek todo)]
+                      (if (contains? seen a) (recur (pop todo) seen)
+                          (let [fs (fields-of a)] (recur (into (pop todo) (when (vector? fs) (mapcat adts-in (apply concat fs)))) (conj seen a))))
+                      seen))
+            fixed (fn [a] (cond (= "core::cell::UnsafeCell" a) (if (f? "rf-nll-variance") [:co] [:inv]) (= "core::marker::PhantomData" a) [:co]
+                               ;; (its field is a pattern type, `*const T is !null`, which the interface has no form of)
+                               (= "core::ptr::non_null::NonNull" a) [:co] :else nil))
+            step (fn [m] (into {} (for [a reach]
+                                    [a (or (fixed a)
+                                           (let [fs (fields-of a) names (names-of a) acc (atom (vec (repeat (count names) :bi)))]
+                                             (when (vector? fs)
+                                               (doseq [vf fs t vf] (walk-var t names :co m (fn [i v] (when (< -1 (long i) (count @acc)) (swap! acc update i join-var v))))))
+                                             @acc))])))
+            m (loop [m {}] (let [n (step m)] (if (= n m) m (recur n))))]
+        (when-not (or (vector? (fields-of d)) (fixed d)) (unknown! [:type d]))
+        (when *decls* (swap! *decls* into (for [[a v] m] [[:variances a] v])))
+        (get m d)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; What a type's being well formed says: `&'a T`, T outlives 'a
+
+(defn- free-parts "T's parts whose regions a clause `T: 'a` binds: not a projection's nor an opaque type's, which their own bounds may prove" [t]
+  (cond (not (vector? t)) nil
+        (#{:proj :opaque :ext-opaque :fnptr} (first t)) nil
+        (#{:rv :param :re-early} (first t)) [t]
+        (and (= :re-bound (first t)) (= 2 (count t))) [t]
+        (= :dyn (first t)) (free-parts (nth t 2 nil))
+        :else (mapcat free-parts t)))
+
+(def ^:private explicit-outlives "An ADT's written clauses `T: 'a` and `'b: 'a`, [[TYPE REGION] ..]"
+  (fn [d] (when (number? d) (keep (fn [c] (when (#{:type-outlives :region-outlives} (first c)) [(second c) (nth c 2)])) (c/explicit-clauses d)))))
+
+(declare outlives-of)
+(defn- wf
+  "What T's being well formed says, (F PART REGION) for each part that outlives a region; OF an ADT's own pairs [[INDEX INDEX] ..]"
+  [t of f]
+  (when (vector? t)
+    (case (first t)
+      (:fnptr :dyn :proj :opaque :ext-opaque :fndef :closure) nil
+      :ref (do (doseq [p (free-parts (nth t 3))] (f p (second t))) (wf (nth t 3) of f))
+      :adt (let [args (nth t 2)]
+             (doseq [[i j] (of (second t)) :let [a (nth args i nil) b (nth args j nil)] :when (and a b) p (free-parts a)] (f p b))
+             (doseq [a args] (wf a of f)))
+      (doseq [x t] (wf x of f)))))
+
+(defn- outlives-of
+  "The pairs [I J] of the ADT D's parameters where the I-th outlives the J-th, a region: from its fields' types, to the fixpoint, and what it writes"
+  [d]
+  (of-adt :outlives d
+    (fn []
+      (let [reach (loop [todo [d] seen #{}]
+                    (if-let [a (peek todo)]
+                      (if (contains? seen a) (recur (pop todo) seen)
+                          (let [fs (fields-of a)] (recur (into (pop todo) (when (vector? fs) (mapcat adts-in (apply concat fs)))) (conj seen a))))
+                      seen))
+            index (fn [names x] (case (first x) (:param :re-early) (second x) :re-bound (get names (second x)) nil))
+            step (fn [m] (into {} (for [a reach :let [fs (fields-of a) names (names-of a) acc (atom (get m a #{}))
+                                                      add (fn [p r] (let [i (index names p) j (index names r)] (when (and i j (not= i j)) (swap! acc conj [i j]))))]]
+                                    (do (doseq [[t r] (explicit-outlives a) p (free-parts t)] (add p r))
+                                        (when (vector? fs) (doseq [vf fs t vf] (wf t m add)))
+                                        [a @acc]))))
+            m (loop [m {}] (let [n (step m)] (if (= n m) m (recur n))))]
+        (when *decls* (swap! *decls* into (for [[a v] m] [[:outlives a] v])))
+        (get m d)))))
+
+(defn- std-clause "One of the interface's clauses as data, or nil" [c]
+  (case (name (first c))
+    "trait" [:trait [(nth c 1) (mapv c/sty->ty (nth c 2))]]
+    "proj" [:proj (nth c 1) (mapv c/sty->ty (nth c 2)) (c/sty->ty (nth c 3))]
+    "type-outlives" [:type-outlives (c/sty->ty (nth c 1)) (c/sty->ty (list 'lt (nth c 2)))]
+    "region-outlives" [:region-outlives (c/sty->ty (list 'lt (nth c 1))) (c/sty->ty (list 'lt (nth c 2)))]
+    nil))
+
+(defn- fn-clauses
+  "The clauses a call of the function D proves, with their regions: [:trait [D ARGS]], [:proj AD ARGS TERM], [:type-outlives T R], [:region-outlives A B]"
+  [d]
+  (of-adt :clauses d
+    (fn []
+      (vec (if (number? d)
+             (when (#{"Fn" "AssocFn"} (:kind (c/def-of d)))
+               (let [p (:parent (c/def-of d))]
+                 (concat (when (and p (str/starts-with? (str (:kind (c/def-of p))) "Impl")) (c/explicit-clauses p)) (c/explicit-clauses d))))
+             (let [i (.lastIndexOf ^String d "::") im (when (pos? i) (get (:impls c/*si*) (subs d 0 i)))]
+               (keep (fn [c] (when-let [w (std-clause c)] (first (:inputs (#'c/early-regions {:inputs [w] :output [:tuple []]} d)))))
+                     (concat (:predicates im) (:predicates (get (:fns c/*si*) d))))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; What a drop may read (dropck_outlives)
+
+(def ^:private may-dangle
+  "The parameters #[may_dangle] in std's Drop impls (library 1.99.1: alloc's vec/mod.rs, raw_vec, vec/into_iter.rs, vec_deque, linked_list, btree/map.rs,
+  boxed.rs, rc.rs, sync.rs; std's sync/once_lock.rs)"
+  {"alloc::vec::Vec" #{0} "alloc::raw_vec::RawVec" #{0} "alloc::vec::into_iter::IntoIter" #{0} "alloc::collections::vec_deque::VecDeque" #{0}
+   "alloc::collections::linked_list::LinkedList" #{0} "alloc::collections::btree::map::BTreeMap" #{0 1} "alloc::boxed::Box" #{0}
+   "alloc::rc::Rc" #{0} "alloc::rc::Weak" #{0} "alloc::rc::UniqueRc" #{0} "alloc::sync::Arc" #{0} "alloc::sync::Weak" #{0} "alloc::sync::UniqueArc" #{0}
+   "std::sync::once_lock::OnceLock" #{0}})
+
+(defn- regions-in "The numbers of the regions in T" [t]
+  (cond (map? t) (mapcat regions-in (vals t))
+        (not (vector? t)) nil
+        (= :rv (first t)) [(second t)]
+        :else (mapcat regions-in t)))
+
+(defn- ups-of "A numbered closure type's upvars' types, or nil" [t]
+  (when (and (= :closure (first t)) (vector? (peek t)) (= :ups (first (peek t)))) (second (peek t))))
+
+(defn- plain "T without region numbers, as typeck has it" [t]
+  (cond (map? t) (into {} (for [[a b] t] [a (plain b)]))
+        (not (vector? t)) t
+        (= :rv (first t)) [:re-erased]
+        (ups-of t) (plain (pop t))
+        (keyword? (first t)) (into [(first t)] (map plain) (rest t))
+        :else (mapv plain t)))
+
+(defn- local-may-dangle? "Whether the crate writes #[may_dangle]: then what a drop of its types reads is not asked" []
+  (= :yes (of-adt :may-dangle :crate #(if (some (fn [d] (str/includes? (pr-str (:generics (:node d))) "may_dangle")) (filter (fn [d] (str/starts-with? (str (:kind d)) "Impl")) (c/defs))) :yes :no))))
+
+(defn- drop-regions
+  "The regions of T that must be live where a T is dropped; NORM normalizes a field's type. A projection left as it is gives none: the drop may be
+  one that rustc leaves out, its type known to need none"
+  [t norm]
+  (let [seen (atom #{})]
+    (letfn [(go [t]
+              (when (vector? t)
+                (case (first t)
+                  :tuple (mapcat go (second t))
+                  (:array :slice) (go (second t))
+                  :closure (mapcat go (ups-of t))
+                  :proj (when (seq (regions-in t)) (unknown! [:drop-of (second t)]))
+                  (:dyn :opaque :ext-opaque) (regions-in t)
+                  :adt (let [[_ d args] t key [d args]]
+                         (cond (contains? @seen key) nil
+                               (< 200 (count @seen)) (unknown! [:drop-depth d])
+                               (= "core::mem::manually_drop::ManuallyDrop" d) nil
+                               (= "core::marker::PhantomData" d) (go (first args))
+                               (empty? (regions-in t)) nil
+                               :else
+                               (do (swap! seen conj key)
+                                   (let [dtor? (or (contains? may-dangle d) (:drop (get hashbrown d)) (passes/adt-dtor? (plain t)))
+                                         own (when dtor?
+                                               (if (number? d) (when-not (local-may-dangle?) (mapcat regions-in args))
+                                                   (mapcat regions-in (keep-indexed (fn [i a] (when-not (and (contains? (get may-dangle d) i) (not (f? "rf-nll-dangle"))) a)) args))))
+                                         fs (fields-of d)]
+                                     (concat own (if (vector? fs) (mapcat (fn [vf] (mapcat #(go (norm (by-args % (names-of d) args [:rv 0]))) vf)) fs) (unknown! [:drop d])))))))
+                  nil)))]
+      (set (go t)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; The body's regions, and the constraints between them
+
+(defn- closure-ups [body t]
+  (or (:upvars (get (into {} (:root-closures body)) (second t))) (try (build/closure-upvar-tys t) (catch Throwable _ nil))))
+
+(defn- solver
+  "BODY's regions, and what is known of them: {:locals [TYPE ..] :loans [..] :edges #{[A B] ..} (A outlives B) :universal #{R ..} ..}"
+  [body]
+  (let [blocks (:blocks body) reach (passes/reverse-postorder blocks)
+        base (vec (reductions + 0 (map #(inc (count (:stmts %))) blocks)))
+        pt (fn [bb i] (+ (long (nth base bb)) (long i)))
+        n (atom 0) edges (atom #{}) universal (atom #{0}) now (atom nil) live-at (atom [])   ; region 0 is 'static
+        fresh (fn [] (let [r (swap! n inc)] (when @now (swap! live-at conj [r @now])) [:rv r]))
+        hides (let [r (second (fresh))] (swap! universal conj r) r)
+        num (fn num [t]
+              (cond (not (vector? t)) t
+                    (= [:re-static] t) [:rv 0]
+                    (c/region? t) (fresh)
+                    :else
+                    (case (first t)
+                      :fnptr t
+                      :dyn (if (vector? (nth t 2 nil)) (assoc t 2 (num (nth t 2))) t)
+                      :closure (if (or (ups-of t) (c/lib-closure? t)) t (conj t [:ups (mapv num (closure-ups body t))]))
+                      (:opaque :ext-opaque) (into [(first t) (second t)] (map num) (drop 2 t))
+                      (if (keyword? (first t)) (into [(first t)] (map num) (rest t)) (mapv num t)))))
+        out! (fn [a b] (when (and (= :rv (first a)) (= :rv (first b)) (not= a b)) (swap! edges conj [(second a) (second b)])))
+        relate (fn relate [a b v]    ; A a subtype of B at the variance V
+                 (when (and (vector? a) (vector? b) (not= :bi v))
+                   (cond
+                     (= :rv (first a)) (when (= :rv (first b)) (when (not= :contra v) (out! a b)) (when (not= :co v) (out! b a)))
+                     ;; (in the scope that defines it, what an opaque type hides holds none but the function's own regions and 'static)
+                     (and (= :opaque (first b)) (not= :opaque (first a))) (doseq [p (when-not (f? "rf-nll-opaque") (free-parts a)) :when (= :rv (first p))] (out! p [:rv hides]))
+                     (not= (first a) (first b)) (when (and (seq (regions-in a)) (seq (regions-in b))) (unknown! [:shape (first a) (first b)]))
+                     :else
+                     (case (first a)
+                       :ref (do (relate (second a) (second b) v) (relate (nth a 3) (nth b 3) (if (and (mut-ref? a) (not (f? "rf-nll-variance"))) :inv v)))
+                       :ptr (relate (nth a 2) (nth b 2) (if (second a) :inv v))
+                       (:slice :array) (relate (second a) (second b) v)
+                       :tuple (doseq [[x y] (map vector (second a) (second b))] (relate x y v))
+                       :adt (when (and (= (second a) (second b)) (seq (regions-in a)))
+                              (doseq [[x y w] (map vector (nth a 2) (nth b 2) (variances (second a)))] (relate x y (xform-var v w))))
+                       :closure (when (= (second a) (second b)) (doseq [[x y] (map vector (ups-of a) (ups-of b))] (relate x y :inv)))
+                       :dyn (relate (nth a 2 nil) (nth b 2 nil) v)
+                       (:proj :opaque :ext-opaque :fndef) (doseq [[x y] (map vector (regions-in a) (regions-in b))] (relate [:rv x] [:rv y] :inv))
+                       nil))))
+        ;; the impl a goal's trait selects, the impl's parameters with the goal's regions (typeck's own search has them erased): what its header names
+        ;; twice is one type
+        match! (fn match! [m pat t]
+                 (let [bind (fn [n] (if-let [o (get m n)] (do (relate o t :inv) m) (assoc m n t)))]
+                   (cond (not (and (vector? pat) (vector? t))) m
+                         (#{:param :re-early :cparam} (first pat)) (bind (nth pat 2))
+                         (and (= :re-bound (first pat)) (= 2 (count pat))) (bind (second pat))
+                         (and (= (count pat) (count t)) (or (not (keyword? (first pat))) (= (first pat) (first t)))) (reduce (fn [m [a b]] (match! m a b)) m (map vector pat t))
+                         :else m)))
+        by-impl (fn [tr args depth]
+                  (when (and (< (long depth) 12) (not (#{:param :proj :opaque :ext-opaque :dyn :closure :fndef :fnptr} (first (first args)))))
+                    (let [is (try (#'tc/concrete-impls tr (mapv plain args)) (catch Throwable _ nil))]
+                      (when (= 1 (count is))
+                        (let [[ip iargs] (first is) names (adt-params ip) ks (into {} (map (fn [[a b]] [b a])) names)
+                              [self targs] (if (number? ip) (let [[self tr] (c/impl-header ip)] [self (vec (rest (second tr)))])
+                                               (let [m (get (:impls c/*si*) ip)] [(c/sty->ty (:self m)) (mapv c/sty->ty (rest (nth (:trait m) 2)))]))
+                              m (match! (match! {} self (first args)) targs (vec (rest args)))]
+                          {:impl ip :names names :args (vec (for [i (range (count iargs))] (or (get m (get ks i)) (num (nth iargs i)))))})))))
+        norm (fn norm [t depth]
+               (cond (or (not (vector? t)) (= :fnptr (first t)) (empty? t)) t
+                     (= :proj (first t))
+                     (let [[_ ad args0] t args (mapv #(norm % depth) args0) nm (if (number? ad) (second (:data (c/def-of ad))) (c/path-name ad))
+                           {ip :impl :as hit} (by-impl (c/def-parent ad) args depth)
+                           value (when hit
+                                   (if (number? ip)
+                                     (some (fn [d] (when (and (= ip (:parent d)) (= [:type nm] (:data d))) (c/type-of (:id d)))) (c/defs))
+                                     (some (fn [[n _ _ v]] (when (= n nm) (c/sty->ty v))) (:items (get (:impls c/*si*) ip)))))]
+                       (cond value (norm (num (by-args value (:names hit) (:args hit) [:rv 0])) (inc (long depth)))
+                             (#{:param :proj} (first (first args))) [:proj ad args]
+                             :else (let [e (try (tc/normalize-deep [:proj ad (mapv plain args)]) (catch Throwable _ nil))]
+                                     (when (seq (regions-in args)) (unknown! [:projection ad (first (first args)) (let [s (peek (first args))] (when (and (vector? s) (keyword? (first s))) (first s)))]))
+                                     (if (or (nil? e) (= :proj (first e))) [:proj ad args] (num e)))))
+                     (keyword? (first t)) (into [(first t)] (map #(norm % depth)) (rest t))
+                     :else (mapv #(norm % depth) t)))
+        prove! (fn prove! [c inst depth]    ; the clause C, instantiated by INST: what its holding says of regions
+                 (when (< (long depth) 6)
+                   (case (first c)
+                     (:type-outlives :region-outlives) (let [r (inst (nth c 2))] (doseq [p (free-parts (norm (inst (second c)) 0)) :when (= :rv (first p))] (out! p r)))
+                     :proj (let [[_ ad args term] c] (relate (norm [:proj ad (inst args)] 0) (norm (inst term) 0) :inv))
+                     :trait (let [[tr args] (second c) args (mapv #(norm % 0) (inst args))]
+                              (when (seq (regions-in args))
+                                (when-let [{ip :impl :keys [names args]} (by-impl tr args depth)]
+                                  (doseq [c (if (number? ip) (c/explicit-clauses ip) (of-adt :impl-clauses ip #(vec (keep std-clause (:predicates (get (:impls c/*si*) ip))))))]
+                                    (prove! c (fn [t] (num (by-args t names args [:rv 0]))) (inc (long depth)))))))
+                     nil)))
+        locals (mapv num (:local-tys body))
+        field-ty (fn [t vi i form]
+                   (or (case (first t)
+                         :tuple (nth (second t) i nil)
+                         :closure (nth (ups-of t) i nil)
+                         :adt (let [fs (fields-of (second t))]
+                                (when (vector? fs) (some-> (get-in fs [(or vi 0) i]) (by-args (names-of (second t)) (nth t 2) [:rv 0]) num (norm 0))))
+                         nil)
+                       (do (when (seq (regions-in t)) (unknown! :field)) (some-> (:tc (meta form)) num))))
+        place-ty (fn [p] (first (reduce (fn [[t vi] e]
+                                          (if (nil? t) [nil nil]
+                                              (case (k e)
+                                                "deref" [(case (first t) :ref (nth t 3) :ptr (nth t 2) :adt (when (box? t) (first (nth t 2))) nil) nil]
+                                                "field" [(field-ty t vi (second e) (nth e 2)) nil]
+                                                ("index" "cindex") [(when (#{:slice :array} (first t)) (second t)) nil]
+                                                "downcast" [t (nth e 2)]
+                                                [t vi])))
+                                        [(nth locals (local-of p)) nil] (proj-of p))))
+        op-ty (fn [o] (when (#{"copy" "move"} (k o)) (place-ty (second o))))
+        unsize (fn unsize [a b]
+                 (cond (not (and (vector? a) (vector? b))) nil
+                       (and (#{:ref :ptr} (first a)) (#{:ref :ptr} (first b)))
+                       (let [x (peek a) y (peek b) m? (if (= :ref (first b)) (mut-ref? b) (second b))]
+                         (when (= :ref (first a) (first b)) (out! (second a) (second b)))
+                         (cond (and (= :array (first x)) (= :slice (first y))) (relate (second x) (second y) (if m? :inv :co))
+                               (= :dyn (first y)) (doseq [r (regions-in x)] (out! [:rv r] (nth y 2 nil)))
+                               :else (unsize x y)))
+                       (and (= :adt (first a) (first b)) (= (second a) (second b)))
+                       (doseq [[x y w] (map vector (nth a 2) (nth b 2) (variances (second a))) :when (and (vector? x) (vector? y))]
+                         (cond (and (= :array (first x)) (= :slice (first y))) (relate (second x) (second y) (if (= :inv w) :inv :co))
+                               (= :dyn (first y)) (doseq [r (regions-in x)] (out! [:rv r] (nth y 2 nil)))
+                               :else (relate x y w)))
+                       :else nil))
+        loans (atom [])
+        borrow! (fn [loc dest kind p two]
+                  (let [r (fresh) dt (place-ty dest)]
+                    (when (= :ref (first dt)) (out! r (second dt)) (relate (place-ty p) (nth dt 3) (if (= :shared kind) :co :inv)))
+                    ;; (a reborrow's region is outlived by each reference's it goes through, to the first `&`)
+                    (loop [ps (if (f? "rf-nll-reborrow") [] (proj-of p))]
+                      (when (seq ps)
+                        (if (= "deref" (k (peek ps)))
+                          (let [t (place-ty (place (local-of p) (pop ps)))]
+                            (case (first t)
+                              :ref (do (out! (second t) r) (when (mut-ref? t) (recur (pop ps))))
+                              :ptr nil
+                              (recur (pop ps))))
+                          (recur (pop ps)))))
+                    (swap! loans conj {:region (second r) :loc loc :place p :kind kind :dest (when (empty? (proj-of dest)) (local-of dest)) :two (and two (not (f? "rf-nll-two-phase")))})))
+        aggregate! (fn [dest a ops]
+                     (when-let [t (place-ty dest)]
+                       (doseq [[i o] (map-indexed vector ops)]
+                         (when-let [ot (op-ty o)]
+                           (when (= :opaque (first t)) (relate ot t :co))
+                           (relate ot (case (k a)
+                                        "array" (second t)
+                                        "tuple" (nth (second t) i nil)
+                                        "closure" (nth (ups-of t) i nil)
+                                        "adt" (when (= :adt (first t)) (field-ty t (nth a 5) i nil))
+                                        nil)
+                                   :co)))))
+        call! (fn [f args dest]
+                (let [ft (when (= "const" (k f)) (:tc (meta (nth f 2)))) pt (when-not ft (op-ty f))
+                      sig (cond (= :fndef (first ft)) (c/fndef-sig (second ft)) (= :fnptr (first pt)) (second pt))]
+                  (if (nil? sig)
+                    (unknown! :call)
+                    (let [d (second ft) fargs (mapv num (nth ft 2 nil))
+                          ;; (a late-bound region of the signature is one region of this call; a clause's own binder's is one of that clause)
+                          inst (fn [late]
+                                 (fn inst [t] (cond (not (vector? t)) t
+                                                    (= [:re-static] t) [:rv 0]
+                                                    (= :re-early (first t)) t
+                                                    (c/region? t) (if (#{:re-erased :rv} (first t)) (if (= :rv (first t)) t (fresh)) (let [t (if (f? "rf-nll-late") :one t)] (or (get @late t) (let [r (fresh)] (swap! late assoc t r) r))))
+                                                    (= :fnptr (first t)) t
+                                                    (= :dyn (first t)) (if (vector? (nth t 2 nil)) (assoc t 2 (inst (nth t 2))) t)
+                                                    (= :closure (first t)) t
+                                                    (#{:opaque :ext-opaque} (first t)) (into [(first t) (second t)] (map inst) (drop 2 t))
+                                                    (keyword? (first t)) (into [(first t)] (map inst) (rest t))
+                                                    :else (mapv inst t))))
+                          one (inst (atom {})) full (fn [i] (fn [t] (num (by-args (i t) {} fargs [:rv 0])))) at (fn [t] (norm ((full one) t) 0))
+                          o (at (:output sig)) is (mapv at (:inputs sig))]
+                      (when (= :err (first (:output sig))) (unknown! :signature))
+                      (doseq [[a t] (map vector args is)] (when-let [at0 (op-ty a)] (relate at0 t :co)))
+                      (doseq [t (when-not (f? "rf-nll-wf") (conj is o))] (wf t outlives-of (fn [p r] (when (= :rv (first p)) (out! p r)))))
+                      (when (and d (not (f? "rf-nll-predicates"))) (doseq [c (fn-clauses d)] (prove! c (full (inst (atom {}))) 0)))
+                      (when-let [dt (place-ty dest)] (relate o dt :co))))))]
+    (doseq [i (range 0 (inc (long (:args body 0))))] (swap! universal into (regions-in (nth locals i))))
+    (doseq [bb reach :let [{:keys [stmts term]} (nth blocks bb)]]
+      (doseq [[i s] (map-indexed vector (map stmt stmts)) :when (= "assign" (k s)) :let [[_ p r] s]]
+        (reset! now (pt bb i))
+        (case (k r)
+          ("use" "use-noretag") (when-let [t (op-ty (second r))] (relate t (place-ty p) :co))
+          "copy-for-deref" (relate (place-ty (second r)) (place-ty p) :co)
+          "repeat" (when-let [t (op-ty (second r))] (relate t (let [d (place-ty p)] (when (= :array (first d)) (second d))) :co))
+          "ref" (borrow! [bb i] p (keyword (name (second r))) (nth r 2) (boolean (:two-phase (meta r))))
+          "rawptr" (let [t (place-ty p)] (when (= :ptr (first t)) (relate (place-ty (last r)) (nth t 2) (if (second t) :inv :co))))
+          "cast" (when-let [t (op-ty (nth r 2))]
+                   (cond (str/starts-with? (str (second r)) "PointerCoercion(Unsize") (unsize t (place-ty p))
+                         (str/starts-with? (str (second r)) "PointerCoercion(MutToConst") (relate (nth t 2) (nth (place-ty p) 2) :co)
+                         :else nil))
+          "aggregate" (aggregate! p (second r) (nth r 2))
+          nil))
+      (reset! now (pt bb (count stmts)))
+      (when (= "call" (k term)) (call! (nth term 1) (nth term 2) (nth term 3))))
+    {:body body :blocks blocks :reach reach :base base :pt pt :n-points (peek base) :locals locals :loans @loans :edges @edges :universal @universal :live-at @live-at
+     :n (inc (long @n)) :norm (fn [t] (norm t 0))}))
+
+;; ---------------------------------------------------------------------------------------------
+;; Liveness, and the regions' values
+
+(defn- msg-ops "The operands of an assert's message" [m] (when (coll? m) (filter seq? m)))
+
+(defn- uses
+  "What a statement or terminator does to locals: [[L :def|:use|:drop] ..], as rustc's DefUse"
+  [x]
+  (let [of-place (fn [p ctx] (let [ps (proj-of p)] (cons [(local-of p) (if (seq ps) :use ctx)] (for [e ps :when (= "index" (k e))] [(second e) :use]))))
+        op (fn [o] (when (#{"copy" "move"} (k o)) (of-place (second o) :use)))]
+    (case (k x)
+      "assign" (let [[_ p r] x]
+                 (concat (if (= "aggregate" (k r)) (mapcat op (nth r 2)) (mapcat #(if (place? %) (of-place % :use) (op %)) (rest r)))
+                         (of-place p :def)))
+      "fake-read" (of-place (nth x 2) :use)
+      "place-mention" (of-place (second x) :use)
+      "raw" (when-let [[_ l] (re-find #"^AscribeUserType\(\(*\**_(\d+)" (str (second x)))] [[(Long/parseLong l) :use]])
+      ("storage-live" "storage-dead") [[(second x) :def]]
+      "switch" (op (second x))
+      "assert" (concat (op (second x)) (mapcat op (msg-ops (nth x 3))))
+      "drop" (of-place (second x) :drop)
+      "call" (let [[_ f args dest] x] (concat (op f) (mapcat op args) (when (place? dest) (of-place dest :def))))
+      "return" [[0 :use]]
+      nil)))
+
+(defn- before-map "The blocks before each block" [blocks reach]
+  (reduce (fn [m bb] (reduce (fn [m t] (update m t (fnil conj #{}) bb)) m (passes/successors (:term (nth blocks bb))))) {} reach))
+
+(defn- code-at [blocks [bb i]] (let [{:keys [stmts term]} (nth blocks bb)] (if (< (long i) (count stmts)) (stmt (nth stmts i)) term)))
+
+(defn- solve
+  "S with :value, each region's points (rustc's inferred region values), and :ends, the universal regions a region outlives"
+  [{:keys [body blocks reach pt n-points locals edges universal live-at n norm] :as s}]
+  (let [value (object-array (long n)) of (fn ^BitSet [r] (or (aget value (int r)) (let [b (BitSet.)] (aset value (int r) b) b)))
+        points (vec (for [bb reach i (range (inc (count (:stmts (nth blocks bb)))))] [bb i]))
+        preds (before-map blocks reach)
+        before (fn [[bb i]] (if (pos? (long i)) [[bb (dec (long i))]] (for [b (get preds bb)] [b (count (:stmts (nth blocks b)))])))
+        asked (set (for [[l t] (map-indexed vector locals) :when (some #(not (contains? universal %)) (regions-in t))] l))
+        by-local (reduce (fn [m p] (reduce (fn [m [l u]] (if (contains? asked l) (update-in m [l u] (fnil conj #{}) p) m)) m (uses (code-at blocks p)))) {} points)
+        back (fn [starts def? pass?]   ; the points from which a value reaches one of STARTS
+               (loop [todo (vec starts) seen #{}]
+                 (if-let [p (peek todo)]
+                   (if (contains? seen p) (recur (pop todo) seen)
+                       (recur (into (pop todo) (filter #(and (not (contains? def? %)) (pass? %))) (before p)) (conj seen p)))
+                   seen)))
+        drops (into {} (for [[l m] by-local :when (:drop m)
+                              ;; (a region that normalizing makes anew is no place's)
+                              :let [rs (filter #(< (long %) (long n)) (if (f? "rf-nll-drop") (regions-in (nth locals l)) (drop-regions (nth locals l) norm)))] :when (seq rs)] [l rs]))
+        md (when (seq drops) (binding [passes/*path-ty?* (constantly true) passes/*path-local?* (set (keys drops)) passes/*inactive-uninit* false] (passes/gather-moves body)))
+        entry (when md (binding [passes/*skip-unreachable-unwind* false] (passes/maybe-places body md true #{})))
+        init? (fn [l [bb i] after?]
+               (if (f? "rf-nll-init") true
+                (when-let [st (passes/state-before body md entry true [bb i])]
+                  (let [st (if after? (reduce (fn [st [p ds]] (if (= :present ds) (conj st p) (disj st p))) st (#'passes/location-effects body md [bb i])) st)]
+                    (boolean (some #(contains? st %) (passes/children md (nth (:locals md) l))))))))
+        set-live (fn [rs ps] (doseq [r rs :let [^BitSet b (of r)] [bb i] ps] (.set b (int (pt bb i)))))
+        sups (reduce (fn [m [a b]] (update m b (fnil conj []) a)) {} edges)
+        subs (reduce (fn [m [a b]] (update m a (fnil conj []) b)) {} edges)]
+    (doseq [r universal] (.set ^BitSet (of r) 0 (int n-points)))
+    (doseq [[r p] live-at] (.set ^BitSet (of r) (int p)))
+    (doseq [[l m] by-local]
+      (set-live (regions-in (nth locals l)) (back (:use m) (or (:def m) #{}) (constantly true)))
+      (when-let [rs (get drops l)]
+        (set-live rs (back (filter #(init? l % false) (:drop m)) (or (:def m) #{})
+                           (fn [[bb i :as p]] (or (< (long i) (count (:stmts (nth blocks bb)))) (init? l p true)))))))
+    ;; a region holds what each region it outlives holds
+    (loop [todo (into #{} (map second) edges)]
+      (when-let [b (first todo)]
+        (let [^BitSet vb (of b)]
+          (recur (into (disj todo b) (filter (fn [a] (let [^BitSet va (of a) c0 (.cardinality va)] (.or va vb) (not= c0 (.cardinality va)))) (get sups b)))))))
+    (assoc s :value of
+             :ends (fn [r] (loop [todo [r] seen #{} hit []]
+                             (if-let [x (first todo)]
+                               (if (contains? seen x) (recur (subvec todo 1) seen hit)
+                                   (recur (into (subvec todo 1) (get subs x)) (conj seen x) (if (contains? universal x) (conj hit x) hit)))
+                               hit))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Loans in scope, and the places that conflict
+
+(defn- conflict?
+  "places_conflict: whether an access of the place P, at DEPTH (:shallow, :deep, :drop, :array-length, :fake), meets the borrowed place B, whose
+  loan is of a match's guard (FAKE?); SURE? only where the two surely overlap (a loan killed by an assignment)"
+  [ty-at b fake? p depth sure?]
+  (when (= (local-of b) (local-of p))
+    (let [bs (proj-of b) ps (proj-of p) nb (count bs) np (count ps) ty (fn [i] (ty-at (place (local-of b) (subvec bs 0 i))))
+          amb (if sure? :disjoint :same)
+          one (fn [i x y]
+                (let [kx (k x) ky (k y)]
+                  (cond (= "deref" kx ky) :same
+                        (= "field" kx ky) (cond (or (= (second x) (second y)) (f? "rf-nll-fields")) :same (passes/union? (ty i)) :whole :else :disjoint)
+                        (= "downcast" kx ky) (if (= (nth x 2) (nth y 2)) :same :disjoint)
+                        (or (= "index" kx) (= "index" ky)) amb
+                        (= "cindex" kx ky)
+                        (let [[_ o1 m1 e1] x [_ o2 m2 e2] y]
+                          (if (= (boolean e1) (boolean e2)) (if (= o1 o2) :same :disjoint)
+                              (let [[b0 e0] (if e1 [o2 o1] [o1 o2])] (if (>= (long b0) (- (max (long m1) (long m2)) (long e0))) :same :disjoint))))
+                        (= "subslice" kx ky)
+                        (let [[_ f1 t1 e1] x [_ f2 t2 e2] y] (if (and (not e1) (not e2) (or (>= (long f2) (long t1)) (>= (long f1) (long t2)))) :disjoint :same))
+                        (and (#{"cindex" "subslice"} kx) (#{"cindex" "subslice"} ky))
+                        (let [[[_ o _ oe] [_ from to se]] (if (= "cindex" kx) [x y] [y x])]
+                          (cond (and (not oe) (not se)) (if (< (dec (long from)) (long o) (long to)) :same :disjoint)
+                                (not oe) (if (>= (long o) (long from)) :same :disjoint)
+                                se (if (> (long o) (long to)) :same :disjoint)
+                                :else :same))
+                        :else :same)))]
+      (loop [i 0]
+        (cond
+          (and (< i nb) (< i np)) (case (one i (nth bs i) (nth ps i)) :disjoint false :whole true (recur (inc i)))
+          ;; the access is of a prefix of what is borrowed: what does it reach?
+          (< i nb) (let [e (nth bs i) t (ty i)]
+                     (cond (#{:array-length :fake} depth) false
+                           (= "deref" (k e)) (if (or (= :shallow depth) (= :ptr (first t)) (and (= :ref (first t)) (or (not (mut-ref? t)) (= :drop depth)))) false (recur (inc i)))
+                           (and (= "field" (k e)) (= :drop depth) (passes/adt-dtor? t)) true
+                           :else (recur (inc i))))
+          :else (not (and fake? (< nb np))))))))
+
+(defn- accesses
+  "What a statement or a terminator reads and writes, in rustc's order: [[DEPTH RW KIND PLACE] ..], RW :read, :write or :reserve; [[:exit]] where
+  the function's own storage ends (FN?)"
+  [x fn?]
+  (let [op (fn [o] (case (k o) "copy" [[:deep :read :copy (second o)]] "move" [[:deep :write :move (second o)]] nil))]
+    (case (k x)
+      "assign" (let [[_ p r] x q (when (seq? r) (last r))]
+                 (concat (case (k r)
+                           "ref" [(let [q (nth r 2)]
+                                    (case (keyword (name (second r)))
+                                      :shared [:deep :read :shared q]
+                                      :fake-deep [:deep :read :fake q]
+                                      :fake-shallow [:fake :read :fake q]
+                                      :mut [:deep (if (:two-phase (meta r)) :reserve :write) :mut q]
+                                      [:deep :write :unique q]))]
+                           "rawptr" [(if (= "mut" (second r)) [:deep :write :mut q] [:deep :read :shared q])]
+                           "len" [[:array-length :read :copy q]]
+                           "discriminant" [[:shallow :read :copy (second r)]]
+                           "copy-for-deref" [[:deep :read :copy (second r)]]
+                           "aggregate" (mapcat op (nth r 2))
+                           (mapcat op (filter seq? (rest r))))
+                         [[:shallow :write :assign p]]))
+      "storage-dead" [[:shallow :write :dead (place (second x) [])]]
+      "switch" (op (second x))
+      "assert" (concat (op (second x)) (when (= "bounds-check" (k (nth x 3))) (mapcat op (msg-ops (nth x 3)))))
+      "drop" [[:drop :write (if (nth x 4 nil) :assign :dead) (second x)]]
+      "call" (let [[_ f args dest] x] (concat (op f) (mapcat op args) (when (place? dest) [[:deep :write :assign dest]])))
+      ("return" "resume") (when fn? [[:exit]])
+      nil)))
+
+(defn- name-of "The source's name of the place P's local, or nil" [body p]
+  (some (fn [d] (when (and (map? d) (= (list 'place (local-of p)) (:value d))) (str (:name d)))) (:debug body)))
+
+(defn- held
+  "The loans of S that an access can meet: one of a place behind a `&` or a raw pointer is none (ignore_borrow)"
+  [{:keys [body loans]}]
+  (vec (remove (fn [{p :place}]
+                 (let [ps (proj-of p)]
+                   (some (fn [i] (when (= "deref" (k (nth ps i)))
+                                   (let [t (passes/place-tc body (place (local-of p) (subvec ps 0 i)))] (or (= :ptr (first t)) (and (= :ref (first t)) (not (mut-ref? t)))))))
+                         (range (count ps)))))
+               loans)))
+
+(defn- errors
+  "The first access that conflicts with a loan in scope: its error's words, or nil"
+  [{:keys [body blocks reach pt value ends locals] :as s}]
+  (let [ls (held s) ty-at #(passes/place-tc body %) fn? (not (#{:const :static} (:const-kind body)))
+        n-stmts (fn [bb] (count (:stmts (nth blocks bb))))
+        points (vec (for [bb reach i (range (inc (long (n-stmts bb))))] [bb i]))
+        by-loc (group-by #(:loc (nth ls %)) (range (count ls)))
+        ;; a two-phase borrow is active from the first use of its temporary
+        two (into {} (for [[i l] (map-indexed vector ls) :when (and (:two l) (:dest l))]
+                       [i (first (filter (fn [p] (and (not= p (:loc l)) (some (fn [[x u]] (and (= x (:dest l)) (not= :def u))) (uses (code-at blocks p))))) points))]))
+        doms (delay (let [all (set reach) preds (before-map blocks reach)]
+                      (loop [d (into {} (for [b reach] [b (if (= 0 b) #{0} all)]))]
+                        (let [nd (into {} (for [b reach] [b (if (= 0 b) #{0} (conj (reduce (fn [a x] (if a (into #{} (filter x) a) x)) nil (map d (get preds b))) b))]))]
+                          (if (= nd d) d (recur nd))))))
+        dom? (fn [[ab aj] [bb j]] (if (= ab bb) (<= (long aj) (long j)) (contains? (get @doms bb) ab)))
+        ;; (path_utils' is_active: from its activation on, and wherever its reservation does not lead: around a loop)
+        active? (fn [i loc] (cond (not (contains? two i)) true
+                                  (nil? (get two i)) false
+                                  (dom? (get two i) loc) true
+                                  :else (let [[rb ri] (:loc (nth ls i))] (not (dom? [rb (inc (long ri))] loc)))))
+        in? (fn [i bb j] (.get ^BitSet (value (:region (nth ls i))) (int (pt bb j))))
+        killer (fn [x] (let [p (case (if (f? "rf-nll-kill") "none" (k x)) "assign" (second x) "storage-dead" (place (second x) []) nil)]
+                         (when (place? p) (fn [i] (let [b (:place (nth ls i))] (if (empty? (proj-of p)) (= (local-of p) (local-of b)) (conflict? ty-at b false p :deep true)))))))
+        step (fn [st bb j] (let [kill (killer (code-at blocks [bb j])) st (into st (get by-loc [bb j]))] (if kill (into #{} (remove kill) st) st)))
+        scope (fn [st bb j] (if (f? "rf-nll-scope") st (into #{} (filter #(in? % bb j)) st)))
+        entry (loop [en {0 #{}} todo [0]]
+                (if-let [bb (first todo)]
+                  (let [out (reduce (fn [st j] (step (scope st bb j) bb j)) (get en bb) (range (inc (long (n-stmts bb)))))
+                        [en more] (reduce (fn [[en more] t] (let [old (get en t) nw (into (or old #{}) out)] (if (= old nw) [en more] [(assoc en t nw) (conj more t)])))
+                                          [en []] (passes/successors (:term (nth blocks bb))))]
+                    (recur en (into (subvec todo 1) more)))
+                  en))
+        captured? (fn [l] (when-let [d (when-not (or (f? "rf-nll-captured") (and (:dest l) (name-of body (place (:dest l) [])))) (:dest l))]   ; (the closure's own borrow, not a variable's)
+                            (some (fn [p] (let [x (code-at blocks p) r (when (= "assign" (k x)) (nth x 2))]
+                                            (and (= "aggregate" (k r)) (= "closure" (k (second r))) (some #(and (seq? %) (= (second %) (place d []))) (nth r 2))))) points)))
+        outs (set (regions-in (nth locals 0)))
+        gone (fn [l p]   ; the borrowed place's storage ends, by a drop of P where there is one
+               (let [b (:place l) bs (proj-of b) es (ends (:region l)) nm (name-of body b) nm (when nm (str "`" nm "`"))]
+                 (cond (and p (> (count bs) (count (proj-of p)))
+                            (some (fn [i] (and (= "field" (k (nth bs i))) (passes/adt-dtor? (ty-at (place (local-of b) (subvec bs 0 i)))))) (range (count bs))))
+                       "E0713: borrow may still be in use when destructor runs"
+                       (and (seq es) (captured? l)) (str "E0373: closure may outlive the current function, but it borrows " (or nm "a value") ", which is owned by the current function")
+                       (some outs es) (str "E0515: cannot return value referencing " (if nm (str "local variable " nm) "temporary value"))
+                       nm (str "E0597: " nm " does not live long enough")
+                       :else "E0716: temporary value dropped while borrowed")))
+        said (fn [l kind p]
+               (let [bk (:kind l) nm (or (name-of body p) (name-of body (:place l))) nm (if nm (str "`" nm "`") "value")]
+                 (case kind
+                   :copy (str "E0503: cannot use " nm " because it was mutably borrowed")
+                   :shared (if (= :unique bk) (str "E0501: cannot borrow " nm " as immutable because previous closure requires unique access")
+                               (str "E0502: cannot borrow " nm " as immutable because it is also borrowed as mutable"))
+                   :mut (case bk :mut (str "E0499: cannot borrow " nm " as mutable more than once at a time")
+                              :unique (str "E0501: cannot borrow " nm " as mutable because previous closure requires unique access")
+                              :shared (str "E0502: cannot borrow " nm " as mutable because it is also borrowed as immutable")
+                              (str "E0510: cannot mutably borrow " nm " in match guard"))
+                   :unique (if (= :unique bk) "E0524: two closures require unique access to a value at the same time"
+                               (str "E0500: closure requires unique access to " nm " but it is already borrowed"))
+                   :assign (if (#{:fake-shallow :fake-deep} bk) (str "E0510: cannot assign " nm " in match guard") (str "E0506: cannot assign to " nm " because it is borrowed"))
+                   :move (str "E0505: cannot move out of " nm " because it is borrowed")
+                   :dead (gone l p))))
+        judge (fn [st loc [depth rw kind p self]]
+                (some (fn [i]
+                        (let [l (nth ls i) fake (#{:fake-shallow :fake-deep} (:kind l)) weak (or fake (= :shared (:kind l)))]
+                          (when (and (not= i self)
+                                     (case rw
+                                       :read (and (not weak) (not= :fake kind) (active? i loc))
+                                       :reserve (not weak)
+                                       (not (and (= :move kind) (= :fake-shallow (:kind l)))))
+                                     (conflict? ty-at (:place l) (= :fake-shallow (:kind l)) p depth false))
+                            (said l kind p))))
+                      (sort st)))]
+    (some (fn [bb]
+            (when-let [st0 (get entry bb)]
+              (loop [st st0 j 0]
+                (let [st (scope st bb j) x (code-at blocks [bb j])
+                      wakes (for [[i a] two :when (and (= a [bb j]) (contains? st i))] [:deep :write :mut (:place (nth ls i)) i])
+                      bad (or (some #(judge st [bb j] %) wakes)
+                              (some (fn [a]
+                                      (if (= :exit (first a))
+                                        (some (fn [i] (let [l (nth ls i)] (when (not-any? #(= "deref" (k %)) (proj-of (:place l))) (gone l nil)))) (sort st))
+                                        (judge st [bb j] a)))
+                                    (accesses x fn?)))]
+                  (cond bad bad
+                        (< j (long (n-stmts bb))) (recur (step st bb j) (inc j))
+                        :else nil)))))
+          reach)))
+
+;; ---------------------------------------------------------------------------------------------
+
+(defn- coroutine? [body] (some #(= "yield" (k (:term %))) (:blocks body)))
+
+(defn check
+  "The first error of BODY's regions, its words, or nil"
+  [body]
+  (when-not (coroutine? body)
+    (binding [*decls* (or *decls* (atom {}))]
+      (let [s (solver body)] (when (seq (:loans s)) (errors (solve s)))))))
+
+(defn error-of
+  "The first error of a body as MIR building leaves it, by the passes before the check (a promoted constant borrows for 'static), or nil"
+  [built]
+  (when-not (= "rf-no-regions" tc/*fault*)
+    (when-let [bs (second (last (passes/stages built "SimplifyCfg-promote-consts")))]
+      (some (fn [b] (if (:error b) (unknown! [:passes (:error b)]) (when-not (:promoted b) (check b)))) (vals bs)))))
+
+(defn- ranges
+  "A set of points as rustc's dump writes it"
+  [{:keys [blocks base]} ^BitSet v]
+  (str "{"
+       (str/join ", "
+         (for [bb (range (count blocks))
+               :let [b0 (long (nth base bb)) is (filterv #(.get v (int (+ b0 (long %)))) (range (inc (count (:stmts (nth blocks bb))))))]
+               [a z] (reduce (fn [acc i] (if (and (seq acc) (= (long i) (inc (long (second (peek acc)))))) (conj (pop acc) [(first (peek acc)) i]) (conj acc [i i]))) [] is)]
+           (str "bb" bb "[" (if (= a z) a (str a "..=" z)) "]")))
+       "}"))
+
+(defn loans
+  "BODY's loans in the dump's words, in the order of their places"
+  [body]
+  (when-not (coroutine? body)
+    (binding [*decls* (or *decls* (atom {}))]
+      (let [s (solve (solver body))]
+        (vec (map-indexed (fn [i l] (str "bw" i " bb" (first (:loc l)) "[" (second (:loc l)) "] " (ranges s ((:value s) (:region l)))))
+                          (sort-by :loc (held s))))))))

@@ -423,6 +423,11 @@ code. Three kinds of things live here:
   report_use_of_moved_or_uninitialized, report_use_of_uninitialized's words, is_init_reachable and ConditionVisitor, the
   places after `rustc_mir_build/src/builder/` (as_operand, expr_into_pattern, lower_scrutinee, build_binary_op), as a flow
   over THIR's structured control; doc/core/SPEC.md §15.5 (E0381) its rules.
+  `arbace/rust/front/nll.ae` (rust-regions-1224, 2026-12-24) is the part that asks regions: each place's regions numbered afresh over the MIR
+  the check reads, the constraints of assignments, borrows and calls by variance, liveness, the regions' points, the loans in scope and the
+  accesses that conflict with them. Its constraints were written from the design and are judged by rustc's `-Zdump-mir=nll`; its accesses, conflicts
+  and kills follow `rustc_borrowck/src/{lib,places_conflict,path_utils,place_ext,borrow_set,dataflow}.rs` (rust-lang/rust at
+  58cf8f9c35b355199727627d07ae34a4e2846d67). hashbrown 0.17.1's types (library/vendor) are a table in it.
   `arbace/rust/front/borrowck.ae` (rust-refuse-2-1223, 2026-12-23) ports, by hand from the same sources, what rustc's borrow checker
   asks without regions, over the MIR as built: `rustc_borrowck/src/lib.rs`' check_if_path_or_subpath_is_moved,
   check_if_assigned_path_is_moved, check_if_reassignment_to_immutable_state, check_access_permissions, is_mutable and
