@@ -3054,3 +3054,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **One run at a time** in the check's work directory: a second fails at once by name. Two had broken each other silently.
 - **Kept:** bulk 38 and ref 44, with a planted fault each on the evaluator and, for the copy, on the compiled road. **Open, by name:** no planted fault of the native road on these operations.
 - Built as recommended, not ruled by the user. Read by two non-authors, its last two commits by the main session. **Not run:** the families' seeds on amd64 past 0 to 49.
+
+## 2026-12-24 04:30 UTC: C's layouts and bit-fields asked of the Go printed from C (cgo-layouts-1224)
+
+- **Why:** what the C front learned of gcc's layouts and of a bit-field's own type (c-silent-3, c-silent-4) does not reach a printer that decides a width itself.
+- **Asked of cgo, beside gcc 15.2 (-O0 and -O2) and ci:** 40 attribute placements in 80 rows, packed records and enumerations, bit-fields of their own type. Layouts: no case where ci is right and cgo is not.
+- **Two silent faults, cured:** the value of an assignment to a field wider than 32 bits, used at the field's own width, was computed at 64 bits; a switch on a field of at most 32 bits of a long missed its negative cases, in c2r's Rust too.
+- **`x && x`** was printed as it stands and Go's vet refused it: an operand the chain already holds is left out, unless it reads volatile memory, calls or follows a write. The known red line of c-diff-kept.c goes with it.
+- **Two equal crashes** counted as equal runs again in c2r's judge and in cgo's planted faults: their own shells lacked a function that the comparison calls. Exported now; no corpus was run to look for a row that rests on it.
+- **Rows:** cgo-bit-values.c, equal through c2r on the merged tree; four controls. Read by a non-author, both points taken (the switch's rule for every width, a volatile operand's second read kept); the last commit by the main session.
+- **Not run:** the compile check at the merged head (it passed before the merge); cgo's and c2r's samples whole; how many functions the new question sends to the machine tier.
+- A line owed from c-silent-4-1223: its sweep for false refusals also read musl's 1,329 sources, none refused.
