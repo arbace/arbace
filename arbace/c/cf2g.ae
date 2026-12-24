@@ -262,6 +262,8 @@
               (nr (list '>> a (list 'conv 'uint (list 'bit-and b smask)))))
       (refuse :aot-node "no integer operator " op))))
 
+(def ^:dynamic *asks* "Whether the program asks for the floating exceptions (its first command (fpflags), fp-flags-1224): crt's operations that raise each." false)
+
 (defn- cmp-op [op]
   (case op "eq" '== "ne" '!= "lt" '< "le" '<= "gt" '> "ge" '>= (refuse :aot-node "no comparison " op)))
 
@@ -347,14 +349,17 @@
               [s (list 'ci/BitLoad 'M (nm (a 0)) (ua e) (lng (a 2)) (lng (a 3)) (not= 0 (lng (a 4))))])
       "bst" (let [[s [ad v]] (seqx [[:i (ix (a 1))] [:i (ix (a 2))]])]
               (bind :i [s (list 'ci/BitStore 'M (nm (a 0)) (ua ad) v (lng (a 3)) (lng (a 4)) (not= 0 (lng (a 5))))]))
-      "f2i" (let [[s e] (fx (a 1))] [s (list 'ci/F2IConv (nm (a 0)) e)])
+      "f2i" (let [[s e] (fx (a 1))] [s (list (if *asks* 'ci/F2IFlags 'ci/F2IConv) (nm (a 0)) e)])
       "fcmp" (let [[s [x y]] (seqx [[:f (fx (a 1))] [:f (fx (a 2))]])]
-               [s (list 'ci/B (list (cmp-op (nm (a 0))) x y))])
-      "ftest" (let [[s e] (fx (a 0))] [s (list 'ci/B (list '!= e 0))])
+               [s (list 'ci/B (list (if *asks*
+                                      (case (nm (a 0)) "eq" 'crt/XEq "ne" 'crt/XNe "lt" 'crt/XLt "le" 'crt/XLe "gt" 'crt/XGt "ge" 'crt/XGe
+                                            (refuse :aot-node "no comparison " (nm (a 0))))
+                                      (cmp-op (nm (a 0)))) x y))])
+      "ftest" (let [[s e] (fx (a 0))] [s (list 'ci/B (if *asks* (list 'crt/XNe e 0) (list '!= e 0)))])
       ;; a long double by x86-64's rule (ci's X87Fix, queue 814; the flat table's w2i, flatc's forms the same)
       "w2i" (let [[s e] (wx (a 2))]
               [s (if (= "q80" (nm (a 1)))
-                   (list 'ci/X87Fix (nm (a 0)) (wtype! (a 1)) e)
+                   (list (if *asks* 'ci/X87FixFlags 'ci/X87Fix) (nm (a 0)) (wtype! (a 1)) e)
                    ;; a _Float128 or a decimal by ci's WFix (libgcc's conversions, the 12-22 sweep's row 4)
                    (if (#{\q \d} (first (nm (a 1))))
                      (list 'ci/WFix (nm (a 0)) (wtype! (a 1)) e)
@@ -402,13 +407,17 @@
       "fbin" (let [[s [x y]] (seqx [[:f (fx (a 2))] [:f (fx (a 3))]])
                    ;; crt's FAdd and the rest: a NaN result raises FE_INVALID when invalid or of a signaling operand (queue 522)
                    op (case (nm (a 0)) "add" 'crt/FAdd "sub" 'crt/FSub "mul" 'crt/FMul "div" 'crt/FDiv (refuse :aot-node "no floating operator " (nm (a 0))))]
-               [s (fround (not= 0 (lng (a 1))) (list op x y))])
+               [s (if *asks*
+                    (list (symbol "crt" (str "X" (subs (name op) 1) (if (not= 0 (lng (a 1))) "32" ""))) x y)
+                    (fround (not= 0 (lng (a 1))) (list op x y)))])
       "fneg" (let [[s e] (fx (a 0))] [s (list '- e)])
-      "r32" (let [[s e] (fx (a 0))] [s (list 'crt/FConv32 e)])
-      "r16" (let [[s e] (fx (a 0))] [s (list 'crt/FConv16 e)])
+      "r32" (let [[s e] (fx (a 0))] [s (list (if *asks* 'crt/XConv32 'crt/FConv32) e)])
+      "r16" (let [[s e] (fx (a 0))] [s (list (if *asks* 'crt/XConv16 'crt/FConv16) e)])
       "i2f" (let [t (nm (a 0)) f32 (not= 0 (lng (a 1))) [s e] (ix (a 2))
                   e (if (#{"u64" "p"} t) (list 'conv 'uint64 e) e)]
-              [s (if f32 (list 'conv 'float64 (list 'conv 'float32 e)) (list 'conv 'float64 e))])
+              [s (cond *asks* (list (if (#{"u64" "p"} t) (if f32 'crt/XU64F32 'crt/XU64) (if f32 'crt/XI64F32 'crt/XI64)) e)
+                       f32 (list 'conv 'float64 (list 'conv 'float32 e))
+                       :else (list 'conv 'float64 e))])
       "fif" (let [[sc ec] (ix (a 0)) [sa ea] (fx (a 1)) [sb eb] (fx (a 2)) t (tmp! :f)]
               [(into (vec sc) (branch (cnd ec) (conj (vec sa) (list 'set! t ea)) (conj (vec sb) (list 'set! t eb)))) t])
       "fseq" (let [es (mapcat effect (a 0)) [s e] (fx (a 1))] [(into (vec es) s) e])
@@ -865,6 +874,7 @@
   each unit's relocation tables are bound once the program is loaded."
   [cmds pkg path & [pre]]
   (binding [*watch* (watch? cmds)
+            *asks* (= "fpflags" (some-> (first cmds) head))
             *pkg* (atom {:wtypes (sorted-map) :wconsts []
                          :tls (set (for [c cmds :when (and (= "static" (head c)) (> (count c) 4) (= 2 (lng (nth c 4))))] (lng (second c))))
                          :compiled (set (for [[i c] (map-indexed vector cmds)
