@@ -393,7 +393,7 @@
 (defn- group-items [attrs] (vec (mapcat (fn [a] (if (integer? a) (get *groups* a) [a])) attrs)))
 
 (def ^:private fn-only
-  #{"alignstack" "allocsize" "allockind" "alwaysinline" "builtin" "cold" "convergent" "coro_elide_safe" "coro_only_destroy_when_complete"
+  #{"allocsize" "allockind" "alwaysinline" "builtin" "cold" "convergent" "coro_elide_safe" "coro_only_destroy_when_complete"
     "disable_sanitizer_instrumentation" "fn_ret_thunk_extern" "hot" "inlinehint" "jumptable" "memory" "minsize" "mustprogress" "naked"
     "nobuiltin" "nocallback" "nocf_check" "nodivergencesource" "noduplicate" "noimplicitfloat" "noinline" "nomerge" "nonlazybind"
     "nooutline" "noprofile" "norecurse" "noredzone" "noreturn" "nosanitize_bounds" "nosanitize_coverage" "nosync" "nounwind"
@@ -402,6 +402,8 @@
     "sanitize_realtime_blocking" "sanitize_thread" "sanitize_type" "shadowcallstack" "speculatable" "speculative_load_hardening"
     "ssp" "sspreq" "sspstrong" "strictfp" "uwtable" "vscale_range" "willreturn"})
 (def ^:private fn-and-param #{"nofree" "readnone" "readonly" "writeonly"})
+;; (llvm-verify-3-1224: alignstack is FnAttr, ParamAttr and RetAttr, Attributes.td:311, in none of the sets: clang writes it on an
+;; arm64 `_Complex double` argument, which had been refused "this attribute does not apply to parameters")
 (def ^:private ret-ok
   #{"align" "dereferenceable" "dereferenceable_or_null" "inreg" "noalias" "noext" "nofpclass" "nonnull" "noundef" "range" "signext" "zeroext"
     "elementtype"})
@@ -1068,11 +1070,14 @@
     (let [h (first v)]
       (cond (cast-ops h) (norm-type (nth (strip-flags (rest v)) 2 nil))
             (bin-ops h) (norm-type (first (strip-flags (rest v))))
-            ;; a getelementptr's own type: its base's pointer type (the address space kept) when neither the base nor an
-            ;; index is a vector (GetElementPtrInst::getGEPReturnType; a vector GEP's left unchecked here)
+            ;; a getelementptr's own type (GetElementPtrInst::getGEPReturnType): its base's pointer type, the address space
+            ;; kept; a vector of pointers when the base is one, else of the first vector index's count and scalability
+            ;; (llvm-verify-3-1224: an alias of a vector GEP, LLParser.cpp:1287's "An alias or ifunc must have pointer type")
             (= h 'getelementptr)
-            (let [[_ base & idxs] (strip-flags (rest v)) bt (when (vector? base) (norm-type (first base)))]
-              (when (and bt (ptr-type? bt) (every? #(and (vector? %) (not (vec-type? (norm-type (first %))))) idxs)) bt))
+            (let [[_ base & idxs] (strip-flags (rest v)) bt (when (vector? base) (norm-type (first base)))
+                  iv (first (filter vec-type? (map #(when (vector? %) (norm-type (first %))) idxs)))]
+              (cond (and bt (vec-type? bt) (ptr-type? (nth bt 2))) bt
+                    (and bt (ptr-type? bt) (every? vector? idxs)) (if iv (list (first iv) (second iv) bt) bt)))
             ;; a blockaddress of a function defined already: a pointer in the function's address space (LLParser's
             ;; BlockAddress::get; a forward-referenced function takes the expected type's, left unchecked)
             (= h 'blockaddress)
@@ -1089,12 +1094,20 @@
       (verr :parser/constant-type (str "constant expression type mismatch: got type '" (tstr ct) "' but expected '" (tstr (norm-type t)) "'")
             {:at [:val {:text (name (first v))}]}))))
 
+(def ^:dynamic *asm-k* 0)
+(def ^:dynamic *asm-callee* false)   ; a call's callee, where inline assembly is taken
+
 (defn use-value
   "LLParser's resolution of `v` as a value of type `t` in the function `st` (nil at the top level)."
   [st v t]
   ;; llvm-verify-2-1224: convertValIDToValue's first question, a value of a function type (LLParser.cpp:6829-6830)
   (when (let [rt (resolve-type t)] (and (seq? rt) (= 'fn (first rt))))
     (verr :parser/fn-value "functions are not values, refer to them as pointers" {:at [:val {:text (pr/value-str v)}]}))
+  ;; llvm-verify-2-1224 and -3: inline assembly is a value only as a callee, whose function type it takes (convertValIDToValue,
+  ;; LLParser.cpp:6843-6845): here for every value, an instruction's operand, a global's initializer, an aggregate's element and a
+  ;; constant expression's operand alike; the caret at the *asm-k*-th `asm` of the item (past a call's asm callee, written first)
+  (when (and (seq? v) (= 'asm (first v)) (not *asm-callee*))
+    (verr :parser/asm-value "invalid type for inline asm constraint string" {:at [:find "asm" *asm-k*]}))
   (cond
     (local? v) (if st (use-local st v t) (verr :parser/local-outside "invalid use of function-local name" {:at [:use (pr/value-str v)]}))
     (global? v) (use-global st v t)
@@ -1105,7 +1118,8 @@
                           :else (note-md! v))
     (md-ref? v) (.add *mrefs* v)
     (and (seq? v) (symbol? (first v)) (str/starts-with? (name (first v)) "!")) (note-md! v)
-    :else (do (use-const st v t) (check-constexpr-type v t))))
+    ;; a constant expression's operands are no callee, an asm in them refused (binding off *asm-callee*)
+    :else (binding [*asm-callee* false] (use-const st v t) (check-constexpr-type v t))))
 
 (defn- define-value [^Fn st x t kind & [arg-at]]
   (let [k (when x (local-key x))]
@@ -1365,10 +1379,6 @@
 (defn- parse-call-attrs
   "LLParser's attribute checks of a call's text: return value, arguments, function attributes."
   [ps o]
-  (let [c (second ps)]
-    (when (and (seq? c) (= 'asm (first c))) (check-asm-string (nth c 2 "") (call-fty (first ps) (nth ps 2)))))
-  (when (and (seq (:fmf o)) (not (fp-class-compatible? (norm-type (second (call-fty (first ps) (nth ps 2)))))))
-    (verr :parser/call "fast-math-flags specified for call without floating-point scalar or vector return type" {:at [:find "call"]}))
   (doseq [[i a] (map-indexed vector (nth ps 2))]
     (let [t (resolve-type (norm-type (first a)))]
       (when (or (= t 'label) (= t 'void) (= t 'opaque) (named-type? t) (and (seq? t) (= 'fn (first t))))
@@ -1397,11 +1407,9 @@
       (verr :parser/fn-type-return "invalid function return type" {:at [:paren-after (name (second rt))]}))
     ;; the grammar's own: a phi without an entry, written as forms, prints as text LLParser does not read
     (when (and (= h 'phi) (< (count (strip-flags ps)) 2)) (verr :parser/syntax "expected value token"))
-    (doseq [u (if call? (butlast us) us)]
-      ;; llvm-verify-2-1224: inline assembly is a value only as a callee, whose function type it takes (LLParser.cpp:6843-6845)
-      (when (and (seq? (first u)) (= 'asm (first (first u))))
-        (verr :parser/asm-value "invalid type for inline asm constraint string" {:at [:find "asm"]}))
-      (use-value st (first u) (second u)))
+    ;; (the operands' inline assembly refused in use-value, llvm-verify-3-1224; a call's asm callee its first `asm`)
+    (binding [*asm-k* (if (and call? (seq? c) (= 'asm (first c))) 1 0)]
+      (doseq [u (if call? (butlast us) us)] (use-value st (first u) (second u))))
     ;; llvm-verify-2-1224: parseVAArg's type, after its operand (LLParser.cpp:8609-8610)
     (when (and (= h 'va_arg) (not= 'void (norm-type (second ps))) (not (first-class? (norm-type (second ps)))))
       (verr :parser/va-arg-type "va_arg requires operand with first class type" {:at [:op 1]}))
@@ -1410,7 +1418,12 @@
       ;; LLParser.cpp:8116-8117 invoke, 8430-8431 callbr, 8822-8823 call)
       (when (and (not (and (seq? rt) (= 'fn (first rt)))) (not (valid-return-type? rt)))
         (verr :parser/call-result-type "Invalid result type for LLVM function" {:at [:before-callee]}))
-      (let [u (last us)] (use-value st (first u) (second u))))
+      ;; llvm-verify-3-1224: then the callee, InlineAsm::verify for an asm one (LLParser.cpp:8829, convertValIDToValue), and after
+      ;; it the fast-math flags' return type (8871): both after resolveFunctionType's result type, no longer with the attributes
+      (when (and (seq? c) (= 'asm (first c))) (check-asm-string (nth c 2 "") (call-fty (first ps) (nth ps 2))))
+      (let [u (last us)] (binding [*asm-callee* true] (use-value st (first u) (second u))))
+      (when (and (seq (:fmf o)) (not (fp-class-compatible? (norm-type (second (call-fty (first ps) (nth ps 2)))))))
+        (verr :parser/call "fast-math-flags specified for call without floating-point scalar or vector return type" {:at [:find "call"]})))
     (note-md! (:md o))
     (note-md! (:bundles o))))
 
@@ -1450,7 +1463,11 @@
         (let [[_ [t v] idxs] u]
           (use-value st v (norm-type t))
           (check-uselistorder v idxs (when (local? v) (count (for [blk blocks x (drop 2 blk) :let [b (body x)] :when (not (dbg-record? b))
-                                                                   [u] (uses b) :when (and (local? u) (= (local-key u) (local-key v)))] u)))))))
+                                                                   [u ut] (uses b)
+                                                                   ;; (llvm-verify-3-1224: a phi's incoming block is no Use, PHINode keeps its blocks apart;
+                                                                   ;; Assembler/uselistorder.ll's `label %0`, 2 uses and a phi)
+                                                                   :when (not (and (= ut 'label) (= 'phi (first (split-inst b)))))
+                                                                   :when (and (local? u) (= (local-key u) (local-key v)))] u)))))))
     (when-not *partial*
     (let [named (sort (remove numbered? (keys (.fwd st))))
           nums (sort (map #(Long/parseLong %) (filter numbered? (keys (.fwd st)))))]
@@ -1543,6 +1560,9 @@
     (check-global-number! k "global")
     (check-linkage o :global)
     (let [rt (resolve-type (norm-type t))]
+      ;; llvm-verify-3-1224: parseGlobalValue before the global's type check (LLParser.cpp:1455-1462): an initializer of a function
+      ;; type is convertValIDToValue's "functions are not values" at the value (6830), use-value's first question
+      (when (and (some? init) (seq? rt) (= 'fn (first rt))) (use-value nil init (norm-type t)))
       (when (or (and (seq? rt) (= 'fn (first rt))) (#{'void 'label 'metadata 'token 'x86_amx} rt))
         (verr :parser/global-type "invalid type for global variable" {:at [:after (if (:constant o) "constant" "global")]})))
     ;; LLParser::parseGlobal parses the initializer before it looks the name up (h-haskell-deferred, 2026-11-17: opt's first
@@ -1889,6 +1909,7 @@
     (or (and (re-find #"^llvm\.masked\.(load|gather|store|scatter)" nm) (= n 4))
         (#{"llvm.lifetime.start.i64" "llvm.lifetime.end.i64"} nm)   ; deleted with their calls
         (and (= nm "llvm.dbg.value") (= n 4))   ; the old form with an offset
+        (and (= nm "llvm.coro.end") (= n 2))   ; (llvm-verify-3-1224) its token argument appended (AutoUpgrade.cpp:1450, 5341)
         (named-type? (second fty))   ; an identified struct returned: upgraded to the literal one
         (when-let [[_ ps] (intrinsic-entry nm)]
           (not= ps (old-form-pattern nm ps n))))))
@@ -1940,7 +1961,10 @@
   "visitFunction after its attributes: builtin, naked, the calling convention's restrictions, the parameters' and
   return type's kinds, a declaration's personality."
   [h rt ps o k blocks]
-  (let [fattrs (group-items (:attrs o)) intr? (intr/recognized? k)
+  (let [fattrs (group-items (:attrs o))
+        ;; (llvm-verify-3-1224: Function::isIntrinsic, its name's `llvm.` prefix (Function.h:251), not the table of known intrinsics:
+        ;; Assembler/metadata.ll's `@llvm.dbg.func.start(metadata)`)
+        intr? (str/starts-with? (str k) "llvm.")
         pl (vec (remove #{'&} ps)) var? (boolean (some #{'&} ps))
         pattrs (mapv #(group-items (param-attrs %)) pl)
         cc (:cconv o)]
@@ -2544,7 +2568,8 @@
       (when-not (= i (dec (count pattrs)))
         (when-not (some #(= "inalloca isn't on the last parameter!" (.getMessage ^Throwable %)) (take-last 1 *errs*))
           (verr :verifier/attr-misc "inalloca isn't on the last argument!"))))
-    (when-not direct-intr?
+    ;; (llvm-verify-3-1224: a direct call of a function named `llvm.`..., Verifier.cpp:3847's Callee->isIntrinsic(), known or not)
+    (when-not (and (global? c) (str/starts-with? (global-key c) "llvm."))
       (doseq [t ptypes]
         (when (= t 'metadata) (verr :verifier/function-type "Function has metadata parameter but isn't an intrinsic"))
         (when (token-like? t) (verr :verifier/function-type "Function has token parameter but isn't an intrinsic")))
@@ -4368,6 +4393,13 @@
                             ;; ... || !DT.isReachableFromEntry(BB): an unreachable block's instruction may use itself (LL6)
                             (when (and r (= (local-key v) (local-key r)) (not= hd 'phi) ((:reach g) bi))
                               (verr :verifier/self-reference "Only PHI nodes may reference their own value!"))))
+                        ;; llvm-verify-3-1224: visitInstruction after its operands' self-references (Verifier.cpp:5678-5686): a result
+                        ;; void or first class (a call returning an opaque struct), and no metadata but a call's or an invoke's
+                        (when-let [rt (when (or r ('#{call invoke callbr} hd)) (result-type b))]
+                          (when-not (or (= rt 'void) (first-class? rt))
+                            (verr :verifier/inst-result "Instruction returns a non-scalar type!" :inst))
+                          (when (and (= rt 'metadata) (not ('#{call invoke} hd)))
+                            (verr :verifier/inst-metadata "Invalid use of metadata!" :inst)))
                         (doseq [[v t blk] us]
                           (when (and (local? v) (not= t 'label))
                             (when-let [[dbi dii db dx] (.get defs (local-key v))]
@@ -4806,6 +4838,7 @@
               :verifier/intrinsic-signature :verifier/intrinsic-defined :verifier/md-range :verifier/md-nonnull :verifier/md-align
               :verifier/md-dereferenceable :verifier/comdat-declaration
               :verifier/attr-type :verifier/attr-pair :verifier/attr-value :verifier/attr-misc :verifier/attr-placement
+              :verifier/inst-result :verifier/inst-metadata
               :verifier/cc :verifier/naked-argument :verifier/function-type :verifier/musttail :verifier/bundle :verifier/funclet
               :verifier/md-misc :verifier/md-prof :verifier/md-flags]
    :di [:di/node :di/function :di/record :di/global :di/version]})
