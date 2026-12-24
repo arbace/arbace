@@ -1,5 +1,5 @@
-// cpp-dead-case-1224 (main's review of 765e58b391): the checker reads a standard [[noreturn]] as it reads GNU's noreturn,
-// one attribute in GCC (g++ handles both by handle_noreturn_attribute, the GCC 15.2 manual's "Common Function Attributes").
+// cpp-dead-case-1224 (main's review of 01b248d004): the checker stays blind to a standard [[noreturn]], which gives g++'s
+// verdict here by accident (sema's noreturn-node?: the code generator alone reads the native parser's node of [[noreturn]]).
 // The wrong side, refused before and after (template/pr34938-1.C): a function declared without noreturn is no argument of
 // that parameter. A [[noreturn]] declaration of another function beside it changes nothing.
 typedef void (*fptr)() __attribute((noreturn));

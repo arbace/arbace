@@ -1,6 +1,6 @@
-// cpp-dead-case-1224 (main's review of 765e58b391): the checker reads a standard [[noreturn]] as it reads GNU's noreturn,
-// one attribute in GCC (g++ handles both by handle_noreturn_attribute, the GCC 15.2 manual's "Common Function Attributes").
-// GNU's spelling, accepted before and after: the rule n01 now shares.
+// cpp-dead-case-1224 (main's review of 01b248d004): the checker stays blind to a standard [[noreturn]], which gives g++'s
+// verdict here by accident (sema's noreturn-node?: the code generator alone reads the native parser's node of [[noreturn]]).
+// GNU's spelling, accepted before and after: the checker's rule for it (CPP-SURVEY.md, cpp-tmpl-c).
 typedef void (*fptr)() __attribute((noreturn));
 template<int> __attribute__((noreturn)) void foo();
 template<fptr> void bar();
