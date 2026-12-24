@@ -36,12 +36,15 @@
 (defn gxx-dir
   "The directory of the reference's answers the token check reads (doc/cpp/CPP-SURVEY.md, \"As built: cpp-target\", CP244 (b)):
   REPR_CPP_TARGET=arbace (the default) Arbace's own C++ target, cpp/target/host (computed by test/cpp/predef.ae from the target
-  description, no compiler's record), gxx g++ 15.2's recorded answers, test/cpp/host (the oracle tier's)."
+  description, no compiler's record), gxx g++ 15.2's recorded answers, test/cpp/host (the oracle tier's). Under
+  ARBACE_ATTACH_TABLES' checkout, which an attached server's client alone names (doc/core/SPEC.md §17.13), else the working directory's."
   ^String []
-  (case (or (System/getenv "REPR_CPP_TARGET") "arbace")
-    "arbace" "cpp/target/host"
-    "gxx" "test/cpp/host"
-    (throw (IllegalArgumentException. (str "REPR_CPP_TARGET is arbace or gxx, not " (System/getenv "REPR_CPP_TARGET"))))))
+  (let [d (case (or (System/getenv "REPR_CPP_TARGET") "arbace")
+            "arbace" "cpp/target/host"
+            "gxx" "test/cpp/host"
+            (throw (IllegalArgumentException. (str "REPR_CPP_TARGET is arbace or gxx, not " (System/getenv "REPR_CPP_TARGET")))))
+        root (System/getenv "ARBACE_ATTACH_TABLES")]
+    (if (str/blank? root) d (str root "/" d))))
 
 (defn- slurp-lines [^String f] (remove str/blank? (str/split-lines (slurp f))))
 
@@ -116,7 +119,9 @@
           (.startsWith o "-I")
           (let [[v more] (arg "-I")] (recur more std pre (conj incs v) (conj args (str "-I" v)) tri modules))
           (re-matches #"-O([1-3sgz]|fast)?" o)
-          (recur more std (conj pre "#undef __NO_INLINE__" "#define __OPTIMIZE__ 1") incs (conj args o) tri modules)
+          (recur more std (cond-> (conj pre "#undef __NO_INLINE__" "#define __OPTIMIZE__ 1")
+                            ;; (options-silent-1224: cppbuiltin.cc 103, -Os's and -Oz's, as C's file-config)
+                            (#{"-Os" "-Oz"} o) (conj "#define __OPTIMIZE_SIZE__ 1")) incs (conj args o) tri modules)
           (= o "-O0") (recur more std pre incs (conj args o) tri modules)
           ;; (cpp-indep3: the options that take a feature away, where no recorded delta holds the list: SD-6's feature-test
           ;; macros of the features they disable, and GCC's own -fno-rtti and -fno-exceptions macros, as cpp/target's model
@@ -153,6 +158,56 @@
                        (contains? two-word o) (recur (nnext os) (into out (if (second os) [o (second os)] [o])))
                        :else (recur (next os) (conj out o)))
                      out))})))
+
+(def unread-options
+  "options-silent-1224: the options C's allow-list calls modelled for C++ (arbace.repr.c.host/option-rules and own-option) that this
+  crop's own readers did nothing with, in silence: [MATCH ROUTES WHEN WHY]. ROUTES where the row holds: :pp (bin/repr-cpp pp and lex),
+  :read (the native read), :run (the code generator); WHEN the years of the standard at which the spelling is not the default, a
+  predicate. bin/lib/cppi/lists.bash drops none of them from a run list."
+  [[#"-funsigned-char|-fno-signed-char" #{:pp :read :run} any? "plain char stays signed, and __CHAR_UNSIGNED__ undefined"]
+   [#"-fno-char8_t" #{:pp :read :run} #(>= (long %) 2020) "char8_t stays a keyword and u8 literals of it"]
+   ;; (the native read and the generator model -fchar8_t: arbace.repr.cpp.native/parse-file)
+   [#"-fchar8_t" #{:pp} #(< (long %) 2020) "__cpp_char8_t stays undefined"]
+   [#"-fno-aligned-new|-faligned-new=0" #{:pp :read :run} #(>= (long %) 2017) "the aligned operator new stays the one chosen, and __cpp_aligned_new defined"]
+   [#"-faligned-new(=1)?" #{:pp :read :run} #(< (long %) 2017) "the aligned operator new is not chosen before C++17"]
+   [#"-faligned-new=(?![01]$).*" #{:pp :read :run} any? "the default new's alignment stays 16"]
+   [#"-fsized-deallocation" #{:pp :read :run} #(< (long %) 2014) "the sized operator delete is not chosen before C++14"]
+   [#"-fno-sized-deallocation" #{:run} #(>= (long %) 2014) "the sized operator delete stays the one chosen"]
+   [#"-fconcepts" #{:pp :read} #(< (long %) 2020) "__cpp_concepts stays undefined"]
+   [#"-fcoroutines" #{:pp} #(< (long %) 2020) "__cpp_impl_coroutine stays undefined"]
+   [#"-isystem.*|-idirafter.*" #{:pp :read :run} any? "the directory is not searched"]
+   [#"-fno-operator-names" #{:pp :read :run} any? "and, bitor and the rest stay operators"]
+   [#"-fpreprocessed" #{:pp :read :run} any? "the file is preprocessed again"]
+   [#"-fpermissive" #{:read :run} any? "g++ makes some errors warnings, and our front end does not know which"]
+   [#"-fno-access-control" #{:run} any? "access stays checked"]
+   [#"-fno-elide-constructors" #{:run} any? "copies are elided all the same"]
+   [#"-ftrapv" #{:run} any? "a signed overflow wraps and does not trap"]])
+
+(defn read-options
+  "options-silent-1224: the options `opts` as gcc's driver reads them (arbace.repr.c.host/option-tokens, an alias as its target, each
+  family's last spelling alone) for `route` (:pp, :read or :run) at the standard `std` (nil: theirs, or g++'s default): {:std :opts, what
+  file-config is to be given, :refused [[SPELLING WHY] ...]}, each spelling C's allow-list refuses for C++ or unread-options names."
+  [opts std route]
+  (let [toks (ch/last-spellings (mapv (fn [[o a]] [(ch/alias-target o) a]) (ch/option-tokens opts)))
+        std (or std (some-> (last (keep (fn [[^String o]] (cond (= o "-ansi") "c++98" (.startsWith o "-std=") (canonical-std (subs o 5)))) toks))) default-std)
+        year (std-year (or (canonical-std std) default-std))]
+    {:std std
+     :opts (vec (mapcat (fn [[o a]] (if a [o a] [o])) toks))
+     :refused (vec (for [[^String o a] toks
+                         :let [w (or (when (and (nil? a) (#{"-D" "-U" "-I" "-iquote" "-isystem" "-idirafter" "--embed-dir" "--embed-directory"} o))
+                                       (str "its argument missing, " o))
+                                     (some (fn [[m routes when? why]]
+                                             (when (and (contains? routes route) (re-matches m o) (when? year)) why))
+                                           unread-options)
+                                     (ch/option-refusal o :cpp std))]
+                         :when w]
+                     [(if a (str o " " a) o) w]))}))
+
+(defn refusal-text
+  "read-options' refusals in the words of a read's refusal, or nil."
+  [{:keys [refused]}]
+  (when (seq refused)
+    (str "option " (str/join " " (map first refused)) ": not modelled (" (str/join "; " (distinct (map second refused))) ")")))
 
 (defn feature-mask
   "The lexer's feature mask (arbace.repr.c.lex, `F-CXX`) of the standard `std`, as libcpp's lang_defaults give

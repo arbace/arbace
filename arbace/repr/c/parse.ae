@@ -142,10 +142,6 @@ typedef __PTRDIFF_TYPE__ __predefined_ptrdiff_t;
 #define __FUNCTION__ __func__
 #define __PRETTY_FUNCTION__ __func__
 
-#ifdef __clang__
-#define __builtin_convertvector(src, type) ((type)(src))
-#endif
-
 #if 1
 #undef __builtin_huge_vall
 #endif
@@ -262,6 +258,7 @@ int __builtin_strncmp(const char *s1, const char *s2, __SIZE_TYPE__ n);
 int __builtin_tolower(int c);
 int __builtin_toupper(int c);
 int __ccgo__types_compatible_p();
+int __builtin_convertvector();
 int __builtin_vdprintf(int fd, const char *format, __builtin_va_list ap);
 int __builtin_vfprintf(void *stream, const char *format, __builtin_va_list ap);
 int __builtin_vfscanf(void *stream, const char *format, __builtin_va_list ap);
@@ -1368,7 +1365,7 @@ void __atomic_store();
                (recur s# nil))
              :else [r# u#]))))))
 
-(declare multiplicative-expression c23-va-start? c23-va-start-args cc-builtin! va-arg-star?)
+(declare multiplicative-expression c23-va-start? c23-va-start-args convertvector? convertvector-args cc-builtin! va-arg-star?)
 
 (binary-level additive-expression multiplicative-expression "AdditiveExpression" :AdditiveExpression :MultiplicativeExpression
               {\+ :AdditiveExpressionAdd \- :AdditiveExpressionSub})
@@ -1383,6 +1380,8 @@ void __atomic_store();
 (binary-level inclusive-or-expression exclusive-or-expression "InclusiveOrExpression" :InclusiveOrExpression :ExclusiveOrExpression {\| :InclusiveOrExpressionOr})
 (binary-level logical-and-expression inclusive-or-expression "LogicalAndExpression" :LogicalAndExpression :InclusiveOrExpression {:ANDAND :LogicalAndExpressionLAnd})
 (binary-level logical-or-expression logical-and-expression "LogicalOrExpression" :LogicalOrExpression :LogicalAndExpression {:OROR :LogicalOrExpressionLOr})
+
+(declare no-aligned!)
 
 (defn- scs-no-complit?
   "c-tails (*recover*): whether the `(` at lookahead `i` (storage class specifiers and a type name) closes with no `{` after it:
@@ -1422,7 +1421,7 @@ void __atomic_store();
                                         true)))
                            scs))
               scs)
-        tn (type-name p)
+        tn (type-name p true)
         rparen (must p \))]
     (if-not (= (rn p) \{)
       (unexpected p "'{'")
@@ -1442,12 +1441,13 @@ void __atomic_store();
              (s! r :CastExpression (first (cast-expression p ctn?)))
              [r nil])
            (storage-class-specifier? c) (let [u (compound-literal-storage p ctn?)] [u u]) ; go-whim
-           (or (specifier-qualifier? c true) (= c :ATTRIBUTE))
-           (let [lparen (sh p) tn (type-name p) rparen (must p \))]
+           (or (specifier-qualifier? c true) (= c :ATTRIBUTE) (= c :ALIGNAS))
+           (let [lparen (sh p) tn (type-name p true) rparen (must p \))]
              (case (rn p)
                :eof (do (unexpected-eof p) [nil nil])
                \{ (let [u (unary-expression p lparen tn rparen ctn?)] [u u])
-               (let [r (node "CastExpression" :Case :CastExpressionCast :Token lparen :TypeName tn :Token2 rparen)]
+               (let [_ (no-aligned! p tn "cast")
+                     r (node "CastExpression" :Case :CastExpressionCast :Token lparen :TypeName tn :Token2 rparen)]
                  (s! r :CastExpression (first (cast-expression p ctn?)))
                  [r nil])))
            (or (expression? c) (= c \{)) (let [r (unary-expression p nil nil nil ctn?)] [r r])
@@ -1458,10 +1458,26 @@ void __atomic_store();
 (binary-level multiplicative-expression cast-expression "MultiplicativeExpression" :MultiplicativeExpression :CastExpression
               {\* :MultiplicativeExpressionMul \/ :MultiplicativeExpressionDiv \% :MultiplicativeExpressionMod})
 
-(defn- type-name [^Parser p]
-  (let [r (node "TypeName" :SpecifierQualifierList (specifier-qualifier-list p) :AbstractDeclarator (abstract-declarator p nil true))]
-    (when (va-arg-star? p) (.put ^HashMap r :VaArgStar (sh p)))
-    r))
+(defn- aligned-name
+  "The first alignment specifier's token among a type name's specifiers, or nil."
+  [tn]
+  (loop [l (g tn :SpecifierQualifierList)]
+    (when l (if (= (g l :Case) :SpecifierQualifierListAlignSpec) (g (g l :AlignmentSpecifier) :Token) (recur (g l :SpecifierQualifierList))))))
+
+(defn- type-name
+  "A type name; with an alignment specifier, a compound literal's alone (6.7.6p2), only when `al?`."
+  ([^Parser p] (type-name p false))
+  ([^Parser p al?]
+   (let [r (node "TypeName" :SpecifierQualifierList (specifier-qualifier-list p) :AbstractDeclarator (abstract-declarator p nil true))]
+     (when (va-arg-star? p) (.put ^HashMap r :VaArgStar (sh p)))
+     (when-not al?
+       (when-let [t (aligned-name r)] (eh p (str (tpos t) ": expected specifier-qualifier-list before '" (src t) "'"))))
+     r)))
+
+(defn- no-aligned!
+  "gcc's error for an alignment specifier in the type name `tn` of `what`: a cast, sizeof or alignof that no `{` makes a compound literal."
+  [^Parser p tn ^String what]
+  (when-let [t (aligned-name tn)] (eh p (str (tpos t) ": alignment specified for type name in " what))))
 
 (defn- unary-op [^Parser p c ctn?]
   (let [r (node "UnaryExpression" :Case c :Token (sh p))]
@@ -1490,11 +1506,12 @@ void __atomic_store();
                   (let [sz (sh p) [lp tn rp] (scs-type-name p "'sizeof'")]
                     (node "UnaryExpression" :Case :UnaryExpressionSizeofType :Token sz :Token2 lp :TypeName tn :Token3 rp))
                 (node "UnaryExpression" :Case :UnaryExpressionSizeofExpr :Token (sh p) :UnaryExpression (compound-literal-storage p ctn?)))
-                (if (and (= (pkc p 1) \() (type-name-start? (pkct p 2)))
-                (let [sz (sh p) lp (sh p) tn (type-name p) rp (must p \))]
+                (if (and (= (pkc p 1) \() (or (type-name-start? (pkct p 2)) (= (pkc p 2) :ALIGNAS)))
+                (let [sz (sh p) lp (sh p) tn (type-name p true) rp (must p \))]
                   (if (= (rn p) \{)
                     (node "UnaryExpression" :Case :UnaryExpressionSizeofExpr :Token sz :UnaryExpression (unary-expression p lp tn rp ctn?))
-                    (node "UnaryExpression" :Case :UnaryExpressionSizeofType :Token sz :Token2 lp :TypeName tn :Token3 rp)))
+                    (do (no-aligned! p tn "'sizeof'")
+                    (node "UnaryExpression" :Case :UnaryExpressionSizeofType :Token sz :Token2 lp :TypeName tn :Token3 rp))))
                 (node "UnaryExpression" :Case :UnaryExpressionSizeofExpr :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?)))))
       (\( :CHARCONST :FLOATCONST :GENERIC :IDENTIFIER :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :STRINGLITERAL :TRUE :FALSE :NULLPTR)
       (postfix-expression p nil nil nil ctn?)
@@ -1507,8 +1524,12 @@ void __atomic_store();
                      (node "UnaryExpression" :Case :UnaryExpressionAlignofType :Token al :Token2 lp :TypeName tn :Token3 rp))
                    (storage-class-specifier? (pkct p 2))
                    (node "UnaryExpression" :Case :UnaryExpressionAlignofExpr :Token (sh p) :UnaryExpression (compound-literal-storage p ctn?))
-                   (type-name-start? (pkct p 2))
-                   (node "UnaryExpression" :Case :UnaryExpressionAlignofType :Token (sh p) :Token2 (sh p) :TypeName (type-name p) :Token3 (must p \)))
+                   (or (type-name-start? (pkct p 2)) (= (pkc p 2) :ALIGNAS))
+                   (let [al (sh p) lp (sh p) tn (type-name p true) rp (must p \))]
+                     (if (= (rn p) \{) ; (a compound literal, as sizeof's)
+                       (node "UnaryExpression" :Case :UnaryExpressionAlignofExpr :Token al :UnaryExpression (unary-expression p lp tn rp ctn?))
+                       (do (no-aligned! p tn "'alignof'")
+                           (node "UnaryExpression" :Case :UnaryExpressionAlignofType :Token al :Token2 lp :TypeName tn :Token3 rp))))
                    :else (node "UnaryExpression" :Case :UnaryExpressionAlignofExpr :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?)))
                  (unexpected p "unary expression or (type name)"))
       :ANDAND (node "UnaryExpression" :Case :UnaryExpressionLabelAddr :Token (sh p) :Token2 (must p :IDENTIFIER))
@@ -1558,7 +1579,8 @@ void __atomic_store();
                  (if (or (expression? c) (= c \)))
                    (recur (cc-builtin!
                            (node "PostfixExpression" :Case :PostfixExpressionCall :PostfixExpression r :Token (sh p)
-                                 :ArgumentExpressionList (if (c23-va-start? r) (c23-va-start-args p) (argument-expression-list-opt p true))
+                                 :ArgumentExpressionList (cond (c23-va-start? r) (c23-va-start-args p) (convertvector? r) (convertvector-args p)
+                                                               :else (argument-expression-list-opt p true))
                                  :Token2 (must p \)))))
                    (do (unexpected p "postfix expression") (recur r))))
             \. (recur (node "PostfixExpression" :Case :PostfixExpressionSelect :PostfixExpression r :Token (sh p) :Token2 (must p :IDENTIFIER)))
@@ -1574,6 +1596,22 @@ void __atomic_store();
        (when-let [^PTok t (.get ^HashMap r :Token)] (= (.-src t) "__builtin_c23_va_start"))))
 
 (declare argument-expression-list-opt)
+
+(defn- convertvector?
+  "r is the identifier __builtin_convertvector, a keyword of gcc's with a type's name for its second operand."
+  [r]
+  (and (instance? HashMap r) (= (.get ^HashMap r :Case) :PrimaryExpressionIdent)
+       (when-let [^PTok t (.get ^HashMap r :Token)] (= (.-src t) "__builtin_convertvector"))))
+
+(defn- convertvector-args
+  "`v, T` of __builtin_convertvector (v, T): the second argument a node of its TypeName alone. (A macro of the prelude's before, whose
+  arguments the commas of `(I4){1, 2, 3, 4}` split, c-pp-dg-1224.)"
+  [^Parser p]
+  (let [r (node "ArgumentExpressionList" :AssignmentExpression (assignment-expression p true))]
+    (link! r (node "ArgumentExpressionList" :Token (must p \,)
+                   :AssignmentExpression (node "PostfixExpression" :Case :PostfixExpressionTypeArg :TypeName (type-name p)))
+           :ArgumentExpressionList)
+    r))
 
 (defn- c23-va-start-args
   "The arguments of C23's va_start (gcc's c_parser_postfix_expression): the first, and the tokens after its comma
@@ -1836,7 +1874,8 @@ void __atomic_store();
   (let [r (node "StaticAssertDeclaration" :Token (must p :STATICASSERT) :Token2 (must p \() :ConstantExpression (constant-expression p))]
     (when (= (rn p) \,)
       (s! r :Token3 (sh p))
-      (s! r :Token4 (must p :STRINGLITERAL)))
+      ;; (of any prefix, 6.7.12: `static_assert(1, L"a")` was refused, c-pp-dg-1224)
+      (s! r :Token4 (if (= (rn p) :LONGSTRINGLITERAL) (sh p) (must p :STRINGLITERAL))))
     (s! r :Token5 (must p \)))
     r))
 

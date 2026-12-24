@@ -18034,7 +18034,10 @@
 
 (def ^:private new-align 16) ; __STDCPP_DEFAULT_NEW_ALIGNMENT__ on x86-64
 
-(defn overaligned? [t] (> (long (abi/align-of t)) (long new-align)))
+(defn overaligned?
+  "`t`'s alignment is above the default new's, so an aligned allocation function is asked for: from C++17 (P0035R4; g++'s
+  aligned_new_threshold is 0 before it. options-silent-1224: every standard had asked for one)."
+  [t] (and (>= (long *cxx-year*) 17) (> (long (abi/align-of t)) (long new-align))))
 
 (defn- align-val-t [] (some-> (try (lookup-qualified *root* ["std" "align_val_t"] true) (catch arbace.lang.ExceptionInfo _ nil)) type-entity :ty))
 
@@ -18076,11 +18079,17 @@
   {:sym (str (if array? "_ZdaPv" "_ZdlPv") (when size "m") (when align "St11align_val_t")) :size (boolean size) :align (boolean align)})
 
 (defn global-dealloc
-  "FindUsualDeallocationFunction: the global usual deallocation function for {:size :align}."
+  "FindUsualDeallocationFunction: the global usual deallocation function for {:size :align}: the declared one of that very form, else
+  the implicit declaration of it, which a program's declaring another form does not hide ([basic.stc.dynamic.general]/2; c-names-1224:
+  the nearest declared one was called, `delete` of an int by a program's aligned form where it declared no other)."
   [array? target]
   (let [nm (if array? "operator delete[]" "operator delete")
-        ids (second (alloc-lookup nil nm true))]
-    (or (resolve-dealloc ids target) (implicit-dealloc array? target))))
+        ;; (options-silent-1224: the global sized deallocation functions are usual ones from C++14, N3778, and the aligned ones from
+        ;; C++17, P0035R4: before, a program's own is a placement form, never the one a delete-expression calls)
+        sized? (>= (long *cxx-year*) 14) aligned? (>= (long *cxx-year*) 17)
+        target {:size (boolean (and sized? (:size target))) :align (boolean (and aligned? (:align target)))}
+        fid (first (filter #(= target (usual-dealloc-info %)) (second (alloc-lookup nil nm true))))]
+    (if fid (assoc target :fn fid) (implicit-dealloc array? target))))
 
 (defn dtor-dealloc
   "FindDeallocationFunctionForDestructor: the deallocation function a deleting destructor of class `cid` calls."
@@ -18117,11 +18126,13 @@
         ids (if (and (= :global scope) (empty? place) (seq ids) (nil? (try-res [size]))) [] ids)
         [fid aligned] (cond
                         (empty? ids) [nil over]
-                        (and over avt) (if-let [f (try-res (into [size {:op :int :v (abi/align-of et) :ty avt :cat :pr}] place))]
-                                         [f true]
-                                         [(try-res (into [size] place)) false])
+                        ;; (c-names-1224: the implicit aligned one, which a program's own plain one does not hide; it was called)
+                        over (let [f (when avt (try-res (into [size {:op :int :v (abi/align-of et) :ty avt :cat :pr}] place)))]
+                               (cond f [f true]
+                                     (and (= :global scope) (empty? place)) [nil true]
+                                     :else [(try-res (into [size] place)) false]))
                         :else [(try-res (into [size] place)) false])
-        _ (when (and (seq ids) (nil? fid)) (fail :new "no viable " nm " for " (count place) " placement arguments"))
+        _ (when (and (seq ids) (nil? fid) (not (and (= :global scope) (empty? place)))) (fail :new "no viable " nm " for " (count place) " placement arguments"))
         alloc (if fid
                 (let [f (fnd fid) ps (vec (:ps (:ty f))) k (if aligned 2 1)]
                   {:fn fid :align (when aligned (abi/align-of et))
@@ -18161,8 +18172,10 @@
                                             (when (and (= (count ps) (count want)) (void-ptr? (first ps)) (= (map abi/unq (rest ps)) (rest want)) (= (boolean (:va (:ty g))) (boolean (:va (:ty f)))))
                                               (cond-> {:fn id :place true} (some #{id} tspecs) (assoc :tspec true)))))
                                  (concat dids tspecs))))
-                  (let [target {:size (= :global dscope) :align over}]
-                    (or (when (seq dids) (resolve-dealloc dids target)) (when (= :global dscope) (implicit-dealloc array? target)))))]
+                  (if (= :global dscope)
+                    ;; (the aligned allocation function's: of its own parameters, [expr.new]/28, so without the size; g++'s and clang's)
+                    (global-dealloc array? {:size (not aligned) :align aligned})
+                    (when (seq dids) (resolve-dealloc dids {:size false :align over}))))]
     ;; (cpp-sema-rest (2), the checker: [expr.new]/28 (C++23 /30), a usual deallocation function that, taken as a placement one,
     ;; matches the placement allocation function makes the program ill-formed: a class's `operator delete(void*, std::size_t)`,
     ;; usual when the class declares no one-parameter operator delete ([basic.stc.dynamic.deallocation]/2 of C++11), for

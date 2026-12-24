@@ -5,6 +5,7 @@
   to C++ (arbace.repr.cpp.print, mode :lines). `read-cpp-native` reads a file without the oracle (CX11: the native
   parser's tree, arbace.repr.cpp.native, converted alike). `-main` is bin/repr-cpp read and print."
   (:require [arbace.repr.cpp.convert :as convert]
+            [arbace.repr.cpp.host :as host]
             [arbace.repr.cpp.native :as native]
             [arbace.repr.cpp.parse :as ps]
             [arbace.repr.cpp.print :as print]
@@ -145,10 +146,23 @@
                  [dump src & opts] (if native? (cons nil args) args)
                  full (boolean (some #{"--full"} opts))
                  [opts cargs] (split-with #(not= "--" %) opts)
-                 o (apply hash-map (remove #{"--full"} opts))
-                 rd (if native?
-                      (read-cpp-native src (get o "--main" src) (get o "--std" "gnu++17") (vec (rest cargs)) full)
-                      (read-cpp dump src (get o "--main" src) (get o "--std" "gnu++17") full))]
+                 opts (vec (remove #{"--full"} opts))
+                 ;; options-silent-1224: a word before `--` that is no option of this verb's (it was read over: `read --reader native
+                 ;; FILE -funsigned-char`), and an option after it that the read does not model (host/read-options), refused by name
+                 bad (or (first (remove #{"--main" "--std"} (take-nth 2 opts))) (when (odd? (count opts)) (peek opts)))
+                 _ (when bad
+                     (binding [*out* *err*] (println (str "repr/cpp: read: " bad ": not an option of read, or its argument missing (the compiler's go after --)")) (flush))
+                     (System/exit 2))
+                 o (apply hash-map opts)
+                 cargs (vec (rest cargs))
+                 std (get o "--std" "gnu++17")
+                 ro (host/read-options cargs (when-not (some #(or (= "-ansi" %) (str/starts-with? % "-std=")) cargs) std) :read)
+                 why (cond (nil? (host/canonical-std std)) (str "option --std " std ": not modelled (a standard g++ has not)")
+                           (and (seq cargs) (not native?)) "options after -- are the native reader's (--reader native); the dump holds the oracle's own"
+                           :else (host/refusal-text ro))
+                 rd (cond why {:refused :option :message why}
+                          native? (read-cpp-native src (get o "--main" src) std (:opts ro) full)
+                          :else (read-cpp dump src (get o "--main" src) std full))]
              (when-let [nv (:native rd)]
                (when (pos? (long (:declines nv)))
                  (binding [*out* *err*] (println (str src ": native: " (:declines nv) " declined " (pr-str (:reasons nv)))))))

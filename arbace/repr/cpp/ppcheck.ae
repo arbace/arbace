@@ -12,6 +12,7 @@
             [arbace.repr.c.pp :as pp]
             [arbace.repr.c.ppcheck :as cpc]
             [arbace.repr.cpp.host :as host]
+            [arbace.repr.c.host :as ch]
             [arbace.string :as str])
   (:import [arbace.repr.c.lex Tok]
            [java.util.concurrent Executors Callable]))
@@ -697,11 +698,22 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; bin/repr-cpp pp, lex
 
-(defn- cfg-of [args]
-  (let [[opts files] (split-with #(.startsWith ^String % "-") args)
-        h (if (some #{"--clang"} opts) (host/load-host (host/gxx-dir) "clang") (host/load-host (host/gxx-dir) "gxx"))
-        opts (vec (remove #{"--text" "--clang"} opts))
-        fc (host/file-config opts host/default-std)]
+(defn- cfg-of
+  "[CFG FILES TEXT?] of a command line's words, an option's separate argument with it (`-D X`, `-I DIR`); an option this reader does not
+  model refused by name (options-silent-1224: host/read-options), exit status 1."
+  [args]
+  (let [own #{"--text" "--clang"}
+        [toks more] (split-with (fn [[^String o _]] (.startsWith o "-")) (ch/option-tokens (remove own args)))
+        files (mapcat (fn [[o a]] (if a [o a] [o])) more)
+        h (if (some #{"--clang"} args) (host/load-host (host/gxx-dir) "clang") (host/load-host (host/gxx-dir) "gxx"))
+        ro (host/read-options (mapcat (fn [[o a]] (if a [o a] [o])) toks) nil :pp)
+        fc (host/file-config (:opts ro) host/default-std)]
+    (when-let [w (host/refusal-text ro)]
+      (binding [*out* *err*] (doseq [f (or (seq files) ["repr/cpp"])] (println (str f ": refused: " w))) (flush))
+      (System/exit 1))
+    (when (empty? files)
+      (binding [*out* *err*] (println "repr/cpp: no file named") (flush))
+      (System/exit 2))
     [(host/config h fc ".") files (some #{"--text"} args)]))
 
 (defn pp-main [args]
