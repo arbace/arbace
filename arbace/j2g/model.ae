@@ -1418,6 +1418,22 @@
     [(str "system" (subs nme (count "getSystem"))) desc]
     [nme (str "(Ljava/lang/ClassLoader;" (subs desc 1))]))
 
+(def class-loader-overridable
+  "ClassLoader's resource methods a loader's class may override and jrt's struct has not (their types translated): of
+  class-loader-resource-helpers the instance ones, and its protected finders, [name desc] in support-super-helpers."
+  [["getResource" "(Ljava/lang/String;)Ljava/net/URL;"]
+   ["getResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"]
+   ["getResourceAsStream" "(Ljava/lang/String;)Ljava/io/InputStream;"]
+   ["resources" "(Ljava/lang/String;)Ljava/util/stream/Stream;"]
+   ["findResource" "(Ljava/lang/String;)Ljava/net/URL;"]
+   ["findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"]
+   ["findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"]])
+
+(door/defask class-path-resources-has?
+  "Has the world's ClassPathResources the static method (name desc)?"
+  [nme desc]
+  (boolean (some #(and (= nme (:name %)) (= desc (:desc %))) (:methods (a/decl "jdk/internal/jrt/ClassPathResources")))))
+
 (door/defask class-loader-resource-ready?
   "Has the world's ClassPathResources the static a ClassLoader resource helper calls (jrt's own Java as
   converted: the helpers came with A5)?"
@@ -1563,7 +1579,12 @@ super.m() does not call itself (jrt-gaps-1202)."
   {["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceSuper"
    ;; JB5 (m/jb5-support-calls)
    ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceModuleSuper"
-   ["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderFindResourcesSuper"})
+   ["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderFindResourcesSuper"
+   ;; jvm-resources-1224: super.getResource(name) of an override of it called the override again, without end
+   ["java/lang/ClassLoader" "getResource" "(Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderGetResourceSuper"
+   ["java/lang/ClassLoader" "getResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderGetResourcesSuper"
+   ["java/lang/ClassLoader" "getResourceAsStream" "(Ljava/lang/String;)Ljava/io/InputStream;"] "J2g_ClassLoaderGetResourceAsStreamSuper"
+   ["java/lang/ClassLoader" "resources" "(Ljava/lang/String;)Ljava/util/stream/Stream;"] "J2g_ClassLoaderResourcesSuper"})
 
 (door/defask throwable-print-helper
   "The support function of a call of a member of support-call-helpers declared by its owner
@@ -1591,6 +1612,19 @@ throwable-print-helper's, or for a super call of a dispatching one its support-s
   [kind owner name desc]
   (when-let [f (throwable-print-helper owner name desc)]
     (or (when (= kind :special) (get support-super-helpers [owner name desc])) f)))
+
+(defn support-virtuals
+  "The virtual methods of class n that are j2g's support functions, {[name desc] function}: a class loader's resource
+  methods (class-loader-overridable) no class of n's chain has in Go, each to its owner's body alone (support-super-helpers).
+  A DynSub_C defines them (dyn/sub-forms, dyncf/sub-forms), so that what asks a loader, compiled or by reflection,
+  reaches an interpreted class's override, and the override's super.m() the body (jvm-resources-1224)."
+  [n]
+  (if (some #{"java/lang/ClassLoader"} (superclass-chain n))
+    (let [own (vmethods n)]
+      (into {} (for [[nme desc :as k] class-loader-overridable
+                     :when (and (not (contains? own k)) (throwable-print-helper "java/lang/ClassLoader" nme desc))]
+                 [k (get support-super-helpers ["java/lang/ClassLoader" nme desc])])))
+    {}))
 
 ;; ---------------------------------------------------------------------------------------
 ;; the questions a class's translation asks of another class's declaration, of the class environment and of jrt's Go

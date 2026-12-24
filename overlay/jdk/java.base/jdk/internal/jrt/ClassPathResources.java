@@ -50,6 +50,11 @@
  * loader's class path"; the user's ruling of 2026-12-11): the system loader's resources are also those of the application
  * class loader's class path (jrt's, go/arbace/jrt/classpath.ae; the class-file crop's runner's -cp), after the embedded
  * ones and before ARBACE_PATH's, as URLClassPath finds them: a directory's file: URL, a jar's jar: URL.
+ * Since jvm-resources-1224 every way to a resource is this lookup: Class's and ClassLoader's getResource,
+ * getResources, resources and getResourceAsStream, translated or called by reflection (j2g's J2g_ClassLoader functions,
+ * a loader's own overrides first), and Module's of an unnamed module. A loader that is none of the built-in ones asks
+ * its parent, then its findResource or findResources (ClassLoader's protocol: the statics here answer the parent's part,
+ * j2g's J2g_ClassLoaderGetResourceSuper and the rest ask the protected methods, which this package may not call).
  * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package jdk.internal.jrt;
@@ -62,7 +67,6 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.MalformedURLException;
 import java.net.URL;
-import java.net.URLClassLoader;
 import java.net.URLConnection;
 import java.net.URLStreamHandler;
 import java.util.ArrayList;
@@ -102,6 +106,12 @@ public final class ClassPathResources {
 
     /** The executable's absolute path ("" when the host cannot tell). */
     private static native String executable0();
+
+    /** Is loader the application class loader? */
+    private static native boolean isApp0(ClassLoader loader);
+
+    /** The bytes of resource name in a store entry of ARBACE_PATH, which has no URL, or null. */
+    private static native byte[] storeBytes0(String name);
 
     /**
      * The application class loader's class path: the canonical paths its appendToClassPathForInstrumentation
@@ -529,11 +539,23 @@ public final class ClassPathResources {
 
     /** The first URL of resource name on the class path, or null. */
     public static URL find(String name) {
+        return find(name, true);
+    }
+
+    /**
+     * The URL Class.getResource gives of a class of the bootstrap loader (the JDK's classes): an embedded resource
+     * or one of ARBACE_PATH's, the runtime's own, not one of the application loader's class path; else null.
+     */
+    public static URL bootResource(String name) {
+        return find(name, false);
+    }
+
+    private static URL find(String name, boolean app) {
         if (name == null)
             throw new NullPointerException();
         if (embedded0(name))
             return embeddedURL(name);
-        List<URL> cp = onClassPath(name, false);
+        List<URL> cp = app ? onClassPath(name, false) : List.of();
         if (!cp.isEmpty())
             return cp.get(0);
         for (String d : path()) {
@@ -575,29 +597,46 @@ public final class ClassPathResources {
     }
 
     /**
-     * ClassLoader.getResource of a loader: a URLClassLoader's own; the application loader's
-     * the class path's; the platform loader and the bootstrap loader (null) find none (the
-     * JDK's own resources are the embedded ones, found through the application loader).
+     * ClassLoader.getResource of a loader but its own findResource (j2g asks it when this is null): the application
+     * loader's the class path's; another's its parent's; the platform loader and the bootstrap loader (null) find none
+     * (the JDK's own resources are the embedded ones, found through the application loader).
      */
     public static URL getResource(ClassLoader loader, String name) {
-        if (loader instanceof URLClassLoader)
-            return ((URLClassLoader) loader).getResource(name);
-        if (loader == ClassLoader.getSystemClassLoader())
-            return find(name);
         if (name == null)
             throw new NullPointerException();
-        return null;
+        if (isApp0(loader))
+            return find(name);
+        ClassLoader parent = loader == null || loader == ClassLoader.getPlatformClassLoader() ? null : loader.getParent();
+        return parent == null ? null : parent.getResource(name);
     }
 
-    /** ClassLoader.getResources of a loader, as getResource finds them. */
+    /** ClassLoader.getResources of a loader but its own findResources, as getResource finds them. */
     public static Enumeration<URL> getResources(ClassLoader loader, String name) throws IOException {
-        if (loader instanceof URLClassLoader)
-            return ((URLClassLoader) loader).getResources(name);
-        if (loader == ClassLoader.getSystemClassLoader())
-            return Collections.enumeration(findAll(name));
         if (name == null)
             throw new NullPointerException();
-        return Collections.emptyEnumeration();
+        if (isApp0(loader))
+            return Collections.enumeration(findAll(name));
+        ClassLoader parent = loader == null || loader == ClassLoader.getPlatformClassLoader() ? null : loader.getParent();
+        return parent == null ? Collections.emptyEnumeration() : parent.getResources(name);
+    }
+
+    /** The URLs of first, then those of second (a null one has none), asked as the caller asks: ClassLoader's CompoundEnumeration. */
+    public static Enumeration<URL> both(Enumeration<URL> first, Enumeration<URL> second) {
+        return new Enumeration<URL>() {
+            @Override
+            public boolean hasMoreElements() {
+                return first != null && first.hasMoreElements() || second != null && second.hasMoreElements();
+            }
+
+            @Override
+            public URL nextElement() {
+                if (first != null && first.hasMoreElements())
+                    return first.nextElement();
+                if (second != null && second.hasMoreElements())
+                    return second.nextElement();
+                throw new java.util.NoSuchElementException();
+            }
+        };
     }
 
     /**
@@ -620,25 +659,36 @@ public final class ClassPathResources {
 
     /**
      * ClassLoader.getResourceAsStream of a loader, as the JDK's: getResource's URL opened, null when
-     * there is none or it cannot be opened (a class file's).
+     * there is none or it cannot be opened (a translated class's file). The application loader's embedded resources
+     * are read without a URL, and those of ARBACE_PATH's store entries, which have none, last.
      */
     public static InputStream getResourceAsStream(ClassLoader loader, String name) {
+        if (name == null)
+            throw new NullPointerException();
+        boolean app = isApp0(loader);
+        byte[] b = app ? bytes0(name) : null;
+        if (b != null)
+            return new ByteArrayInputStream(b);
         URL u = loader == null ? find(name) : loader.getResource(name);
-        try {
-            return u == null ? null : u.openStream();
-        } catch (IOException e) {
-            return null;
+        if (u != null) {
+            try {
+                return u.openStream();
+            } catch (IOException e) {
+                return null;
+            }
         }
+        b = app ? storeBytes0(name) : null;
+        return b == null ? null : new ByteArrayInputStream(b);
     }
 
     /** ClassLoader.getSystemResource: the system loader's. */
     public static URL systemResource(String name) {
-        return getResource(ClassLoader.getSystemClassLoader(), name);
+        return ClassLoader.getSystemClassLoader().getResource(name);
     }
 
     /** ClassLoader.getSystemResources: the system loader's. */
     public static Enumeration<URL> systemResources(String name) throws IOException {
-        return getResources(ClassLoader.getSystemClassLoader(), name);
+        return ClassLoader.getSystemClassLoader().getResources(name);
     }
 
     /** ClassLoader.getSystemResourceAsStream: the system loader's. */

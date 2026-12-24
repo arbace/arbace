@@ -3703,7 +3703,14 @@ rest): a loader's own override of the method first (a translated subclass's: `UR
 else `ClassPathResources`' statics `getResource(ClassLoader, String)`, `getResources`, `getResourceAsStream` (the
 JDK's: getResource's URL opened, null when it cannot be) and `systemResource`, `systemResources`,
 `systemResourceAsStream`, which `main.ae` roots. A world whose `ClassPathResources` lacks them (forms converted
-before A5) keeps the stubs (`m/class-loader-resource-ready?`). GH4 (iii)'s names-only listing: below, A17.
+before A5) keeps the stubs (`m/class-loader-resource-ready?`). Since jvm-resources-1224 `Class.getResource` and
+`Class.getResourceAsStream` ask the class's own loader by the same functions (the bootstrap loader's for a class without one),
+the name resolved as `Class.resolveName` does, and `ClassPathResources` is the one lookup behind the three methods: a loader's
+parent first, then its own; a name with `..` that leaves the directories is in none of them. A subclass's
+`super.getResource`, `super.getResources`, `super.getResourceAsStream` and `super.resources` are ClassLoader's own
+(`J2g_ClassLoaderGetResourceSuper` and the rest). Before, `getResourceAsStream` searched the embedded resources and
+`ARBACE_PATH` alone, and answered null for a class file's class path where `getResource` found the file. Deviations: a JDK
+class's own lookup finds the program's embedded resources and `ARBACE_PATH`'s, where HotSpot's boot loader answers null. GH4 (iii)'s names-only listing: below, A17.
 
 **Package listings** (A17 of the Ghidra case study's G2 plan, GH15 (a); branch `n-g2-next`, 2026-11-17, write-ahead: the
 forms of `ClassPathResources` wait for `bin/jrt-convert predict`). With `--resources`, j2g embeds a third index,
@@ -3776,7 +3783,8 @@ resource data"). Besides the sources, `--program` embeds the data that `bin/jrt-
 (the directory `data` beside the `--jdk` input: `jdk/data` beside the default `jdk/forms`, the
 committed tree since standalone S1, JRT-SOURCES.md; `.tmp/jrt/data` before: `java/lang/uniName.dat`,
 `jdk/internal/icu/impl/data/icudata/nfc.nrm` and `nfkc.nrm`), as binary files under their
-resource paths (`arbace.j2g.embed/data`). `Class.getResourceAsStream` is a method j2g writes on
+resource paths (`arbace.j2g.embed/data`). `Class.getResourceAsStream` is a method j2g writes on (since jvm-resources-1224 by the class's loader, above; what follows is
+its search of the embedded resources)
 jrt's `Class` (in `j2g_support`, when `ByteArrayInputStream` is translated; jrt cannot name the
 translated stream): the name resolved as `Class.resolveName` resolves it (absolute without its
 `/`, else in the package of the class or of an array class's element class), then searched as

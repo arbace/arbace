@@ -93,7 +93,18 @@ the `CF$Frame`'s slots by local index. Every instruction of JVMS 6.5 (202 opcode
   `Host.superCtor`;
 - `invokevirtual`, `invokeinterface`: an interpreted receiver's method by its Klass's vtable, else reflection;
   `invokespecial` (private, super, constructors) and `invokestatic` without dispatch; JVMS 5.4.6's selection rules,
-  `AbstractMethodError`, `IncompatibleClassChangeError`;
+  `AbstractMethodError`, `IncompatibleClassChangeError`. Since jvm-link-loader-1224 one resolution serves the instructions,
+  the method handles and the metafactories (`resolveMethod`, `resolveField`, each with the instruction or the handle's kind),
+  in the order and with the texts of jdk26u's `linkResolver.cpp`, for a handle `MethodHandles.Lookup`'s: the class and its
+  access; the entry's tag against class or interface; the member (a world class's method by its result's type too,
+  jvm-resources-1224: `gives`); its access (a private one by the nest, a protected one of
+  another package by the reference's class); static or not; a final field's store; `invokespecial`'s direct superinterface. A
+  package-private method is overridden within its package alone (5.4.5: `select`). In a class's vtable a class's method hides
+  the interfaces', the nearest superclass of the world's public ones too (`Bytecode/worldImplements`), and where two
+  interfaces give a default the maximally specific one is taken, or the entry throws (`Bytecode/defaultMethod`, 5.4.6). Not
+  done: a member of a world class that jrt's reflection does not list is missing (`NoSuchMethodError`, `NoSuchFieldError`)
+  where HotSpot says `IllegalAccessError`; a module's exports are not asked; a world interface's default is not weighed
+  against an interpreted one's;
 - `invokedynamic` and dynamic constants by their bootstrap methods: `LambdaMetafactory.metafactory` and
   `altMetafactory` (a class made at run time implementing the interface, its method calling the implementation method,
   serializable ones too), `StringConcatFactory.makeConcatWithConstants` and `makeConcat`, `ObjectMethods.bootstrap`
@@ -109,8 +120,8 @@ the `CF$Frame`'s slots by local index. Every instruction of JVMS 6.5 (202 opcode
   not a `CallSite` in a `BootstrapMethodError` "bootstrap method initialization exception" (`BootstrapMethodInvoker`), a
   null or a `CallSite` of another type in "CallSite bootstrap method initialization exception" (`CallSite.makeSite`; review
   659's R1); a failed linkage kept for its site, a `LinkageError` thrown again at every later execution, the first of two
-  threads linking at once giving every one its result (JVMS 5.4.3, HotSpot's `save_and_throw_indy_exc`; review 659's B2:
-  Arbace throws the kept error object itself, HotSpot a new error of its class and message, without the cause); a method
+  threads linking at once giving every one its result (JVMS 5.4.3, HotSpot's `save_and_throw_indy_exc`; review 659's B2;
+  since jvm-link-loader-1224 a new error of its class and message, without the cause, as HotSpot's); a method
   handle as a static argument, or a field's handle as the bootstrap, is still a `LinkageError` ("not in the Go build").
   The order of resolution differs from HotSpot's (review 659's R3, recorded): Arbace resolves the call site's `MethodType`
   (a dynamic constant's `Class`), then the static arguments, then the bootstrap's handle; HotSpot the handle, the name and

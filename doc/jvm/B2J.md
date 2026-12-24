@@ -279,7 +279,22 @@ path's, through the loader) nor the world has to the JVM's error, thrown where t
 - **Classes** (`missing-class`): `new`, `checkcast`, `instanceof`, `anewarray`, `multianewarray`, `ldc` of a class and the
   owner of a field or method instruction naming a class neither the class path nor the world has: `NoClassDefFoundError`
   naming it (HotSpot's internal name, `Rt/link`); `checkcast` and `instanceof` of null resolve nothing (HotSpot's interpreter
-  tests null first). A handler's catch type that is missing throws the error when the handler is chosen.
+  tests null first). A handler's catch type that is missing throws the error when the handler is chosen. The error's cause is
+  the `ClassNotFoundException` of the class (an array's its element's).
+- **A call site's method type** (`site-fault`; jvm-lookup-1224). An `invokedynamic`'s descriptor, the types
+  LambdaMetafactory's static arguments name, and the descriptor of a signature-polymorphic call (MethodHandle's invoke and
+  invokeExact, VarHandle's access modes) are resolved at the instruction (JVMS 5.4.3.5, 5.4.3.6): a missing class of them is
+  the same `NoClassDefFoundError`, a call site's kept (`Rt/indy`) and thrown again without its cause, as java 26 has it. The
+  fixture `absent-types`; before, the lambda linked and the call was made, `Object` in the class's place.
+- **What a call site first fails with** (`site-fault`; jvm-resources-1224). LambdaMetafactory's static arguments are resolved
+  in java 26's order: the site's type, the interface method's type, the handle's class, then its method (`handle-error`:
+  `NoSuchMethodError`, or `IncompatibleClassChangeError` when it is static or not as the handle does not want), then the
+  handle's types and the instantiated type. A later execution throws another error of the class and message, without the cause.
+  Not looked at: a field's handle, and access, for which the forms' analyzer refuses the class. Fixture `site-order`, controls
+  `b2j-site-order` and `b2j-record-getter` (ObjectMethods' getter that is an accessor's handle is called).
+- **A method is found by its whole descriptor** (`has-member?`; jvm-resources-1224), the result's type too, a lifted class's
+  and the world's. A world method's result wider than its own, but `Object`, is taken: the JDK's bridge, which jrt's reflection
+  does not list, or no method, not known here. Fixture `world-result`.
 - **Descriptors.** A missing class in a field's, a method's or a local's type is never named: its variables and members are
   typed `Object` (`types/*absent?*`), and a missing class is dropped from `throws` and `permits` (reflection's
   `getPermittedSubclasses` omits a class it cannot load, as HotSpot's).

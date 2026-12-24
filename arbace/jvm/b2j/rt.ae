@@ -90,10 +90,16 @@
   (method ^:public ^:static link ^void [^String kind ^String msg]
     ;; made by the loader's own Bytecode.error, whose errors the executable holds (the interpreted forms cannot construct a
     ;; class the build left out)
-    (throw (arbace.lang.Bytecode/error (cond (.equals kind "NoSuchMethodError") 5 (.equals kind "NoSuchFieldError") 6
-                                             (.equals kind "IllegalAccessError") 7
-                                             (.equals kind "IncompatibleClassChangeError") 3 :else 1)
-                                       msg)))
+    (let [t (arbace.lang.Bytecode/error (cond (.equals kind "NoSuchMethodError") 5 (.equals kind "NoSuchFieldError") 6
+                                              (.equals kind "IllegalAccessError") 7
+                                              (.equals kind "IncompatibleClassChangeError") 3 :else 1)
+                                        msg)]
+      ;; an absent class's cause, the loader's ClassNotFoundException of the class (an array's element's; jvm-lookup-1224)
+      (when (and (.equals kind "NoClassDefFoundError") (< (.indexOf msg " ") 0))
+        (let [i (unchecked-inc-int (.lastIndexOf msg "["))]
+          (.initCause t (ClassNotFoundException.
+                          (.replace (if (== i 0) msg (.substring msg (unchecked-inc-int i) (unchecked-dec-int (.length msg)))) "/" ".")))))
+      (throw t)))
 
   ;; a class of the class path b2j does not lift, named by an instruction: loaded there (b2j's loader then refuses it, its
   ;; line and status 3), as the JVM loads a class where an instruction first names it
@@ -197,13 +203,28 @@
           e (.get m key)]
       (if (some? e)
           (Rt/indyGive e)
-          (let [r (try (Rt/indyLink c desc f) (catch LinkageError t t))
+          (let [r (try (Rt/indyLink c desc f)
+                       (catch LinkageError t
+                         (if (some? (.putIfAbsent m key t)) (.get m key) (throw t))))
                 p (.putIfAbsent m key r)]
             (Rt/indyGive (if (some? p) p r))))))
 
   (method ^:private ^:static ^java.lang.invoke.CallSite indyGive [e]
-    (when (instance? Throwable e) (throw (cast Throwable e)))
+    (when (instance? Throwable e) (throw (Rt/again (cast Throwable e))))
     (cast java.lang.invoke.CallSite e))
+
+  ;; the kept error t of a site as a later execution throws it: another of its class, its message, no cause (java 26's
+  ;; ResolutionErrorTable; jvm-resources-1224: the same object was thrown); one b2j cannot make, t itself
+  (method ^:private ^:static again ^Throwable [^Throwable t]
+    (let [n (.getName (.getClass t))
+          ^int k (cond (.equals n "java.lang.NoClassDefFoundError") 1 (.equals n "java.lang.IncompatibleClassChangeError") 3
+                  (.equals n "java.lang.NoSuchMethodError") 5 (.equals n "java.lang.NoSuchFieldError") 6
+                  (.equals n "java.lang.IllegalAccessError") 7 (.equals n "java.lang.InstantiationError") 8
+                  (.equals n "java.lang.BootstrapMethodError") 10 (.equals n "java.lang.LinkageError") 99 :else -1)]
+      (if (== k -1)
+          (try (cast Throwable (.newInstance (.getConstructor (.getClass t) (new Class/1 [String])) (new Object/1 [(.getMessage t)])))
+               (catch ReflectiveOperationException e t))
+          (arbace.lang.Bytecode/error k (.getMessage t)))))
 
   (method ^:private ^:static ^java.lang.invoke.CallSite indyLink [^Class c ^String desc ^java.util.function.Function f]
     (let [mt (try (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.getClassLoader c))
