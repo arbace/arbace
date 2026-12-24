@@ -1682,6 +1682,9 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   lower-asm leaves (one with no output, `volatile` or not) evaluates its inputs that have a side effect (`effects?`: a call, an
   assignment, an increment, a volatile read, ...), in order, as gcc's gimplify_asm_expr does (queue 885, after-tag 295: r17's
   `__asm__ ("" :: "r" (f ()))` calls f, gcc 15.2 and clang 23 give 5, ci gave 0; test/c/judge/asm-inputs/, `c.judge-test/asm-input-operands`).
+  Since cgo-alias-1224 an input with an effect the reader's forms show (a call, an assignment, an increment) is a C statement beside the
+  asm (`lower-inputs`), so that the raising, cgo and c2r evaluate it too: cgo printed nothing for it (test/c/run/asm-inputs.c: 1 20 5, cgo 0 0 4);
+  `"m" (*p++)` is its address; a statement expression or a compound literal stays asm-refs!'s, and cgo leaves the function to ci's machine.
   An `asm goto` is out of eval (§14), refused as before. **Ruled by the user (2026-12-21, on the non-author review's F1:
   "inputs as gcc, outputs refused")**: an input's side effect is evaluated, in order, as gcc does (this line's rule above,
   which stays), and an output's side effect outside lower-asm's grammar is refused. The second lands with the merge of K2,
@@ -3554,11 +3557,15 @@ still calls it a named limit: that row is stale.
 
   | the value, under conversions that change nothing | the order | |
   |---|---|---|
-  | a call, `a[P ()] = h (V ())` | V P h | its callee, its arguments right to left, the place, the call; an aggregate argument is read at the call |
+  | a call, `a[P ()] = h (V ())` | V P h | its callee, its arguments right to left, the place, the call; an aggregate argument is read at the call, what a comma puts before it first (`h ((V (), s))`), but one gcc copies, a structure's `?:` or a statement expression of several statements, is copied before the place |
   | a read, `a[P ()] = b[V ()]` | V P, then the read | the object's address, the place, the read: `a[P ()] = g` stores what P left in g |
   | an assignment or `++x`, `a[P ()] = g = V ()` | V, g stored, P, g read again | `x++`, a volatile or an _Atomic object's: all of the value first |
   | a comma, `a[P ()] = (V (), W ())` | V P W | its left parts, then as its last part alone |
-  | a structure's `?:` or compound literal | the place first | assigned part by part |
+  | a volatile structure passed by value, `a[P ()] = h (v)` | P, then v read, h | read once, at the call, what a comma puts before it first; `(V (), v).x` is an access to x alone, after the place |
+  | a volatile structure right of an argument with an effect, `f (g (), v)` | g, then v read, f | the same rule in any call: every argument evaluated right to left, then the structures read (the fault volatile-turn reads it in its own turn) |
+  | a volatile structure assigned as a value, `a[P ()] = h (v = t)` | t read, v stored, P, h | v is not read again: the value is what was assigned (c-volatile-struct-1224; volatile-struct.c) |
+  | a structure's `?:` or compound literal | the place first | assigned part by part; `?:` of a constant is the arm it chooses |
+  | a member of a structure's `?:` or of a statement expression of several statements, `a[P ()] = (c ? s : t).x` | all of the value, the place | gcc copies the structure chosen; `(V (), s).x` is a read of s |
   | anything else: an operation, `&&`, `?:`, a value converted, an _Atomic read or place, a statement expression of several statements | all of the value, the place | `a[P ()] = g + 1`, `l[P ()] = V ()` (l long) |
 
   A conversion changes nothing between types of one precision and signedness, one floating format, or two pointers (gcc's
@@ -3570,7 +3577,11 @@ still calls it a named limit: that row is stale.
   see each other, an effect on one side and an effect or a read of an object other than an unaddressed local on the other.
   **Named limits**: a local that a nested function changes and whose address nothing takes is a register to gcc, read when it
   is needed, so `a[x] = nest ()` stores to the element nest chose (ci takes the place first); a structure of variable size is
-  assigned the place first.
+  assigned the place first. Those the random assignments found (order-random-1224; test/core/diff/order.py leaves them out): **a
+  compound assignment through a pointer variable that its own place changes**, `gp[P ()] += 1`, where gcc reads gp twice and stores
+  into another object than it read, and ci into the one it read (C 6.5.17.3: the place is evaluated once, so gcc's is not
+  followed); and what gcc's fold makes of an operation before it orders it: `x | x` and `c ? x : x` are x (the second after c),
+  `f () % 1` is a 0 after f's call, a comparison that its operands' types decide is a constant.
 - **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
   expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
   operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
@@ -3590,6 +3601,9 @@ still calls it a named limit: that row is stale.
   | `gl * 2 * fl ()` | 600 | 6 |
   | `-g + f ()` | -97 | 2 |
   | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
+  | `-(g - f ())` (`f () - g`) | -97 | 2 |
+
+  Not among them since c-order-narrow-1224: an operation computed in a narrower type (below).
 
   The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
   pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
@@ -3608,10 +3622,45 @@ still calls it a named limit: that row is stale.
   | `g * 2 - (f (), 0)` | 200 | 2 |
   | `__real__ (z - (f (), 1.0))` | 99 | 0 |
 
+  To gcc a comma, and so hoisted by the same rule and no more built, is also a compound assignment of a value with an effect
+  (`g + (a[1] += f ())` calls f, then reads g), an assignment of a constant that is converted (`h () < (sh[L ()] = 5)`: L first),
+  and an operation on any of them (`(f (), x) % 3`); and a comma on the left of a value with an effect, `(h (), g) | f ()`, is
+  `h (), g | f ()`, g read after f's call (order-random-1224).
+
   Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
   `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
   the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
   `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3, `(gu & 6u) & fu ()` 0).
+- **An operation gcc computes in a narrower type is ordered in that type** (c-order-narrow-1224, of the same ruling;
+  order-random-1224's seed 1189). `int i = g + fl ()`, g an int and fl a long's: convert.cc computes the sum as an int's, so g
+  has the sum's own type and is read last (103); `long l = g + fl ()` reads g first (4). The checker marks the operations a
+  conversion to a narrower integer type reaches (check.ae's `narrow!`), and `reads-after?`, the one rule ci's builder and the
+  core's raising ask, reads the marks (`order-facts`, `narrow-late?`); cgo and c2r follow the raised order. The operations are
+  `+ * & | ^`; `-`, `/`, `%`, `<<` and `>>` read a left variable first in every type. The variable counts by its width under
+  conversions that change none of its bits: `(long) g` and `(unsigned) g` are g, `(short) g` is a value of its own, read first.
+  Measured beside gcc 15.2 at -O0 and -O2, alike: 24,206 forms (an operator, a variable's type, a function's, a target's), and
+  random forms up to four conversions and operations deep; order-narrow.c has a row of each kind.
+
+  | the variable is read last where its width is | |
+  |---|---|
+  | the operation's own | `gl + fl ()` whatever takes it but a cast to a narrower type |
+  | the width of the assignment, initializer, argument or return that narrows it | `int i = g + fl ()`, `short s = sh + f ()`; a bit-field counts as the machine's type that holds it (`unsigned n : 12` is 16 wide); not `short s = g + fl ()` |
+  | the width of a cast that narrows it, each by itself | `(int) (g + fl ())` 103, `(int) (gl + fl ())` 4, `(short) (int) (g + fl ())` 103, `(short) (g + f ())` 4 |
+  | that of both operands' one type, for `&`, `\|`, `^` | `sh & fs ()`, whatever takes it; not `sh & fuc ()` |
+  | not less than the right one's, both narrower than the comparison and of one sign | `sh == fs ()`, `sh < fsc ()`; not `sh == fuc ()` |
+  | that of both operands' one type, under a mask that fits it | `(uc + fuc ()) & 63` |
+
+  The conversion reaches the operation through `+ - & | ^ ~`, a sign, a product's factor that is a product, `<<` by a constant
+  into an unsigned type (into a signed one under a sum or a sign, or of a product), `>> 0`, `%` of an unsigned value by a power
+  of 2, a `?:`'s arms (a cast: of a signed one), a comma's last operand, wider conversions, and, but for a cast, a statement
+  expression of one expression. Not through `*`'s other factors, `/`, `>>`, another `<<`, `c ?: x`, a float, a bool, a compound assignment
+  (`i += g + fl ()` reads g first) or a statement expression of several statements.
+  **Named limits**: _BitInt operations are ordered by the type's size alone, as before; and a few chains of three or more
+  steps that gcc folds first (4 of 1,600 random forms two and three steps deep: `(signed char) (((vc * fi ()) << 1) * i)`, `(short) (l - (z,
+  L * fc ()))`, where gcc reads the variable last and ci first, `(unsigned) (((g + fl ()) ^ 3) << 1)` the other way), and a sum with a
+  constant in it, `int i = g + 1 + fl ()`, which gcc reassociates (104, here 5). An _Atomic variable is read by a call, in the source's order.
+  Beside narrowing, more that gcc's match.pd turns into another operation before it orders the operands: `-g + f ()`, `~g ^ f ()`, `~g + f ()`
+  of an unsigned g, and an unsigned `f () - (h () - g)` or `f () - (g - h ())`. Each of these runs, in the source's order, silently. "Not ruled": C leaves the order open.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their

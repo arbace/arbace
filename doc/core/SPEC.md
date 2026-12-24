@@ -1015,7 +1015,9 @@ options stay below as they were put.
   place) is evaluated whole before the place. cgo binds what `:c.hold` names (`held-operands`) and follows the order in `flat.store`; what it cannot
   hold (an aggregate argument that is Go's own value) is machine. c2r, whose value is one Rust expression, leaves what comes before the
   place to the store as statements (`pend!`): a `:late` value's commas (`value-chain`) and what `:c.hold` needs, an aggregate argument's
-  address among it. An unmarked store beside a call in its place binds the place first
+  address among it. The commas are found below the members and elements of what they leave (`(V (), d).in.q[1].y`) and in the arm a constant
+  condition or _Generic chooses, whose other arm leaves nothing; a volatile structure assigned is not read again, its value what was assigned.
+  Controls: C2R_FAULT `part-element`, `part-arm`, `arm-both`. An unmarked store beside a call in its place binds the place first
   where the value reads what the call may change (`late-read?`). Controls: `store-mark` (cgo_faults and c2r_faults,
   ci-run/assign-order.c), the store raised unmarked in the source's order. cstruct-order.c holds the marks of six stores
   in the kept unit, a bit-field's among them, whose lowering builds the store again and asks the rule of the unit's results.
@@ -2898,7 +2900,8 @@ the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
 - **The escape rule (an object's fate).** An object's place (`place.local`, `place.param`, a static's `place.ref`) is followed
   through `place.ref`, `place.member` and `num.part` to its uses. It is a Go value when every use is `flat.load`, `flat.store`,
   `flat.update` or `place.init`, or a `flat.decay` whose every use is a `place.index` on it (an array indexed). Any other use lets
-  its address out: `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
+  its address out: a structure holding an array read or assigned as a value whose part is taken (`(V (), e).v[1]`: the element is read
+  after an assignment's place, and a Go variable has no address to hold; `array-part?`); `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
   `core.va-arg` or a builtin (a `va_list`), a region's yield.
 - **M, machine** (cf2g's function), when the function holds any of: `core.form` (unraised; since queue 863, CR4b-Q28, not a
   `__label__` declaration, whose labels are a cause, `:local-label`, only when a nested function jumps to one or two blocks label
@@ -3161,7 +3164,11 @@ Raised by queue 803 (the machine-only functions, §14.11), taken as recommended 
     operands of no effect. **Fixed (review 803's M1 and M2, 2026-12-18):** the rule is any call expression, whatever its
     callee's spelling (`asm-callee?`: an identifier, a `]` or a `)` before the `(`, a cast to a type of keywords aside), and
     operands `asm-operands` cannot parse (a statement expression printed over lines) count as an effect. It was fixed once on
-    the K2 line (k2-round13-799-1218, 685ef3627, with ci's judge test `asm-effects`) and taken here word for word.
+    the K2 line (k2-round13-799-1218, 685ef3627, with ci's judge test `asm-effects`) and taken here word for word. **Since cgo-alias-1224**: the
+    ruling of 2026-12-21 ("inputs as gcc") had made such a statement a barrier for `empty-asm?` while the raised unit held no
+    evaluation of its inputs, so cgo dropped the call without a word. ci's lowering makes the inputs C statements now
+    (`build/lower-inputs`), plain Go; one it leaves (`build/asm-effect-inputs?`) is M (`:asm`) and machine by name. The
+    control `asm-effect` and its fixture went; the fault `asm-inputs` (none lowered) must part `asm-inputs.c`'s run from ci's.
 
 Raised by queue 822 (review 803's L1 and L2, and the census of the torture lists, §14.12), taken as recommended until the user
 rules:
@@ -7712,8 +7719,12 @@ of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing
   - `c2r-asm-outline-by-value.c` runs `by_value`'s outlined statement: a struct parameter's members in an expression
     operand.
   - `c2r-asm-input-effect.c`: an empty template whose input has an effect. ci's builder evaluates such an input since the
-    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
-    statement from the barriers, since a barrier prints nothing, so the shim holds the function.
+    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` kept such a
+    statement from the barriers, and the shim held the function; since cgo-alias-1224 the input is a statement beside the asm
+    (ci's `lower-inputs`), plain Rust, and `barrier-asm?`'s rule is for what that lowering leaves.
+    A volatile read a cast spells (`"r" (*(volatile int *) p)`) is such a statement too, a `read_volatile`. Named limit: the read of an
+    object declared volatile, named as the operand (`"r" (g)`), is not made by c2r, where gcc and ci make it (the lowering stands before
+    the checker and knows no types); cgo leaves such a function to ci's machine (CR4b-Q17).
 
 ### 15.20 K3-S7: the files the boot runs through (k3-path-1222)
 
@@ -36770,6 +36781,15 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   run with the loader's rule of two slots in one register left out, `flatrun --native-two-slots off`; with it in, the loader
   refuses the functions the mutant changed and the floor rises, native-check-share-1224). No Python and no compiler of C: a step
   of the gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
+- **Random assignments** (`test/core/diff/order.py`, `c-diff --family order`; order-random-1224): a program is 40 assignments, each a
+  function of its own on objects set afresh, whose place and value see each other's effects: calls that change what is read, in
+  callee, arguments, subscripts and conditions, inner assignments and `++`, compound ones, members of returned structures,
+  bit-fields, volatile objects; seeds over 1000 add parts of nested structures and arrays, and arms that a constant condition or
+  `_Generic` chooses. It prints the calls in the order they ran and every object. The order is gcc's choice (doc/c/SPEC.md
+  §13.3, whose named limits the generator leaves out), so the oracle is -O0 and -O2; the sanitizer's build orders otherwise and need
+  only end with 0. The unit of judgement is an assignment: one the two disagree on, or a road refuses by name, is left out and
+  counted, and a run lists each that differs with gcc's line and the road's. No part of `all`. Five programs are kept:
+  test/c/run/assign-random.c, on ci, cf2g, cgo and c2r, `store-mark` its planted fault.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once
