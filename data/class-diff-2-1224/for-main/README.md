@@ -62,3 +62,38 @@ Stage 0 (c8aea39087ca) runs `core ROOT DIR LIST` on the same files. JVM crop's r
 reasons. It refuses most indy linkage (LinkageError) and cannot define a ConstantCallSite subclass. It also verifies every class
 of a program before running it, so one refused class stops the whole program. HotSpot is the generator's check for this round.
 This choice was built as recommended, not ruled by the user.
+
+## The kept programs (kept2.tar.xz, class-diff-2-1224 at 9b546de1e4)
+
+The kept check (test/core/kernel/class-diff-kept.ae) takes one program of each new family, cut by the generator to the
+statements that hold what round 2 found (`arbace_tool -m arbace.kernel.classdiff one FAMILY SEED DIR KEEP`), and jvm-eval's
+new fixture beside them:
+
+- `Cdindy_5`, statements 0 and 2: static arguments of every kind, three of them ConstantBootstraps' dynamic constants (D1);
+  a loop over a MutableCallSite retargeted after the first turn; a makeConcatWithConstants recipe given a constant it has no
+  tag for (D2: BootstrapMethodError, its cause a StringConcatException); bootstraps that fail, each site run twice.
+- `Cduninit_82`, all four statements: new…dup across joins and loops and stored in locals, a handler's range that ends before
+  `<init>`, constructors branching before super() and setting their own field, and three refused classes of two shapes (`$1V2` an
+  uninitialized argument, `$2V3` a handler of super()'s range calling super() again, `$2V5` an uninitialized argument).
+- `Cbr` (with `Cb`): jvm-eval's bootstrap-meanings (test/core/kernel/jvm_eval/cb.ae, assembled by
+  `bin/core-kernel jvm-eval --write-classes`): ConstantBootstraps' primitiveClass, nullConstant and getStaticFinal as a
+  bootstrap's static arguments, and the concat recipe with an extra constant run twice. Its row is expected by the JVMS and
+  jdk26u's sources alone so far. HotSpot's line replaces that expectation.
+
+No expected lines come with these files: the kept reference is to be HotSpot's line for these very class files, not a
+derivation from round 2's rows.
+
+- `kept2/classes/`: 19 class files and `Driver.class` (round 1's driver, unchanged);
+- `kept2/kept.names`: the 3 main classes, in the kept file's order;
+- `kept2/SHA256SUMS`: every file of kept2/ but itself.
+
+### The run
+
+    sha256sum -c --quiet SHA256SUMS && tar -xJf kept2.tar.xz && cd kept2 && sha256sum -c --quiet SHA256SUMS
+    java -Xverify:all -cp classes Driver kept.names > hotspot.txt 2> hotspot.err; echo $? > hotspot.status
+    java -Xverify:all -Xint -cp classes Driver kept.names > hotspot-xint.txt 2> hotspot-xint.err; echo $? >> hotspot.status
+    java -cp classes Driver kept.names > hotspot-default.txt 2> hotspot-default.err; echo $? >> hotspot.status
+
+Expected: status 0 three times, empty .err files, 3 lines each, the three outputs equal (the default run has no
+-Xverify:all; HotSpot verifies an application class by default). Please put back
+hotspot*.txt, hotspot*.err and hotspot.status.
