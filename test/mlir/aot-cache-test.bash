@@ -88,9 +88,9 @@ e=$(find "$k" -mindepth 2 -maxdepth 2 -name prog | head -1); e=${e%/prog}
 rm -f "$e/prog"
 run "$here" "$c" "$T/3.log" && [ "$(count "$T/3.log" 1)" = 1 ] && [ -x "$e/prog" ] \
   && ok "3 an entry without its program (${e##*/}) is built again, the run passes" || bad "3 the cut entry: $(tail -3 "$T/3.log" | tr '\n' ' ')"
-# 4. a builder's leftover and a cut entry holding its key alone
+# 4. a builder's leftover and a cut entry holding its key alone (never the leftover's own prog, which find may give first)
 mkdir -p "$e.new.1"; echo junk > "$e.new.1/prog"
-e2=$(find "$k" -mindepth 2 -maxdepth 2 -name prog | grep -v "/${e##*/}/" | head -1); e2=${e2%/prog}
+e2=$(find "$k" -mindepth 2 -maxdepth 2 -name prog | grep -vE "/${e##*/}(\.new\.1)?/" | head -1); e2=${e2%/prog}
 rm -f "$e2/prog" "$e2/build.log" "$e2/m2g.txt" "$e2/m2g.err"
 run "$here" "$c" "$T/4.log" && [ "$(count "$T/4.log" 1)" = 1 ] && [ -x "$e2/prog" ] \
   && ok "4 a leftover PK.new.PID and an entry holding only its key: no failure" || bad "4 the leftovers: $(tail -3 "$T/4.log" | tr '\n' ' ')"
@@ -104,7 +104,7 @@ cp "$T/prog.kept" "$e/prog"
 # 6. the run holds .lock shared: the prune's exclusive flock -n fails meanwhile
 run "$here" "$c" "$T/6.log" & pr=$!
 held=
-for _ in $(seq 1 100); do
+while kill -0 "$pr" 2>/dev/null; do   # (as long as it runs: on a loaded host it reaches the lock after more than the 20 s once waited)
   if ! flock -n -x "$c/.lock" true; then held=1; break; fi
   sleep 0.2
 done

@@ -22,6 +22,7 @@
   (:require [arbace.repr.rust.lex :as lx]
             [arbace.repr.rust.parse :as ps]
             [arbace.repr.rust.native :as nat]
+            [arbace.rust.front.ast-pretty :as ap]
             [arbace.string :as str])
   (:import [arbace.repr.rust.lex Tok Src]
            [arbace.repr.rust.parse Sp Id Lt TS TT P]
@@ -98,6 +99,7 @@
               it))
           items)))   ; RF12: the crate the injected prelude names (core's own modules: "core")
 (defn- fresh-mark [] (let [m (swap! mark-counter inc)] (when (and *sites* *site*) (swap! *sites* assoc m *site*)) m))
+(def ^:private ^:dynamic *mark-names* "Each expansion's mark -> the crate of its macro, \"crate\" the one expanded: what an assertion's text prints for `$crate`" nil)
 (def ^:dynamic *mark-crates*
   "When bound to an atom: mark -> the crate of the macro_rules! macro its expansion transcribed (std's macros: the crate
   of their path, a user's: \"crate\"), what $crate stands for in its output (RF6's lowering prints it)"
@@ -106,7 +108,7 @@
 (defn- root-src ^Src [] (:src *root*))
 
 (declare split-commas fget)
-(declare eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text pp-match-text concat-text attr-name)
+(declare eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text condition-text concat-text attr-name)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Tokens
@@ -148,6 +150,21 @@
     :DocComment "/** */"
     (or (punct-text (.-kind t)) "?")))
 
+;; a token's spacing decides what stringify! prints between it and the next (ast-pretty's print-tts), and an identifier's being a
+;; metavariable's (rustc's NtIdent), kept in its Tok's y as :nt
+(defn- with-sp [it sp & [nt?]]
+  (let [^Tok t (:t it) y (if (and nt? (= :Ident (.-kind t))) :nt (.-y t))]
+    (if (and (= sp (.-sp t)) (= y (.-y t))) it (assoc it :t (lx/tok (.-kind t) (.-lo t) (.-hi t) (.-sym t) (.-x t) y (.-z t) sp)))))
+
+(defn- alone-last
+  "transcribe.rs: what stands for `$x` ends Alone (an ident's or lifetime's token, mk_delimited's invisible group), a `tt` as it was"
+  [items]
+  (let [items (vec items) l (peek items)]
+    (cond (nil? l) items
+          (:g l) (conj (pop items) (update l :close with-sp :Alone))
+          (:t l) (conj (pop items) (with-sp l :Alone))
+          :else items)))
+
 ;; the root's tokens by span, from the dump's [l1 c1 l2 c2]
 (defn- root-at [sv]
   (when-let [i (get (:by-span *root*) sv)] (aget ^objects (:toks *root*) (int i))))
@@ -163,7 +180,7 @@
   (cond
     (symbol? k) (ftok (keyword (name k)) nil nil nil 0 sp)
     (= 'Ident (first k)) (ftok :Ident (second k) (= 'Yes (nth k 2)) nil 0 sp)
-    (= 'NtIdent (first k)) (ftok :Ident (second k) (= 'Yes (nth k 2)) nil 0 sp)
+    (= 'NtIdent (first k)) (ftok :Ident (second k) (= 'Yes (nth k 2)) :nt 0 sp)
     (= 'Lifetime (first k)) (ftok :Lifetime (second k) (= 'Yes (nth k 2)) nil 0 sp)
     (= 'Literal (first k))
     (let [lit (second k) m (apply hash-map (rest lit)) kind (:kind m)
@@ -205,7 +222,7 @@
                     (if-let [fr (let [k (:kind m)] (and *frags* (seq? k) (= 'Ident (first k)) (get @*frags* (second k))))]
                       [fr]
                     (if-let [^Tok rt (and (nil? mark) (vector? s) (= 4 (count s)) (root-at s))]
-                      [(titem rt 0)]
+                      [(with-sp (titem rt 0) sp (= 'NtIdent (let [k (:kind m)] (when (seq? k) (first k)))))]
                       [(cond-> (titem (dump-kind->tok (:kind m) sp) (or mark (span-mark s)))
                          (and (seq? s) (pos? (long (nth s 2))))
                          (assoc :orig (root-at (vec (take 4 (drop 2 s)))))
@@ -226,7 +243,7 @@
                                             (titem (root-at (:open dm)) 0))
                                        (with-vorigin (with-fspan (titem (ftok ok nil nil nil 0 (keyword (name (:open spm)))) (or mark (span-mark (:open dm)))) (:open dm)) (:open dm)))
                                 ci (or (and (nil? mark) (vector? (:close dm)) (= 4 (count (:close dm))) (root-at (:close dm))
-                                            (titem (root-at (:close dm)) 0))
+                                            (with-sp (titem (root-at (:close dm)) 0) (keyword (name (:close spm)))))
                                        (with-vorigin (with-fspan (titem (ftok (open-close ok) nil nil nil 0 (keyword (name (:close spm)))) (or mark (span-mark (:close dm)))) (:close dm)) (:close dm)))]
                             [{:g ok :open oi :close ci :kids kids}])
                           kids)))))
@@ -479,7 +496,7 @@
 
 (defn- tok-kind-out [^Tok t]
   (case (.-kind t)
-    :Ident (list 'Ident (.-sym t) (if (.-x t) 'Yes 'No))
+    :Ident (list (if (= :nt (.-y t)) 'NtIdent 'Ident) (.-sym t) (if (.-x t) 'Yes 'No))
     :Lifetime (list 'Lifetime (.-sym t) (if (.-x t) 'Yes 'No))
     :Literal (list 'Literal (list 'Lit :kind (case (.-x t)
                                                (:StrRaw :ByteStrRaw :CStrRaw) (list (symbol (name (.-x t))) (.-z t))
@@ -543,6 +560,25 @@
                 (when (and (seq? idf) (str/starts-with? (str (second idf)) "__rf_g")) (second idf)))))
       nil)))
 
+(defn- path-segs [p] (when (and (seq? p) (= 'Path (first p)) (keyword? (second p))) (:segments (apply hash-map (rest p)))))
+
+(defn- path-frag
+  "rust-front-diff-2-1223: Y with the `$p:path` fragments that stand for a path in it put back (`$p(3)`, `<$t>::v()`, `T: $b`, `$p(n) =>
+  ..`): the node replaced is the path, not the expression, type or pattern that holds it. `<T as $b>::K` is one path whose first
+  segments are the fragment's; its QSelf, in X the parser's node of Y, then counts them all"
+  [x y frags]
+  (or (when (and (= 'Path (first y)) (not= *fault* "rf-path-node"))
+        (if-let [segs (seq (path-segs y))]
+          (let [id (str (second (fget (first segs) :ident)))
+                f (when (str/starts-with? id "__rf_g") (get frags id))]
+            (when (= :path (:frag f))
+              (if (= 1 (count segs)) (:ast f) (fset y :segments (into (vec (path-segs (:ast f))) (rest segs))))))
+          (let [q (second y) n (- (count (path-segs (nth y 2 nil))) (count (path-segs (nth x 2 nil))))]
+            (when (and (seq? q) (pos? n))
+              (letfn [(fix [q] (if (= 'QSelf (first q)) (fset q :position (+ n (long (fget q :position)))) (apply list (map #(if (seq? %) (fix %) %) q))))]
+                (list* 'Path (fix q) (drop 2 y)))))))
+      y))
+
 (defn- offset-of-fields
   "RF13e: parse_floating_field_access over an expression fragment (offset_of!'s `$($fields:expr)+`): its field chain's
   idents (`Some.0`: Some, 0), as the parser takes them from the nonterminal's expression; nil when it is not one"
@@ -570,7 +606,7 @@
                                                                       (some-> (get frags (str (second f))) :ast offset-of-fields))
                                                                     [f]))
                                                         (last y)))])))
-                    (seq? x) (let [y (apply list (map o x))]
+                    (seq? x) (let [y (apply list (map o x)) y (path-frag x y frags)]
                                (if-let [nm (frag-name y)]
                                  (if-let [f (get frags nm)]
                                    ;; RF12: a type fragment keeps its placeholder's place (the metavariable's, for an impl's def_span)
@@ -582,6 +618,8 @@
                                          ;; expression itself, which the lowering took for an unknown pattern
                                          (and (= 'Pat (first y)) (= 'Expr (first (:ast f))))
                                          (fset y :kind (list 'Expr (:ast f)))
+                                         ;; (a pattern that is a path fragment alone)
+                                         (and (= 'Pat (first y)) (= :path (:frag f))) (fset y :kind (list 'Path 'None (:ast f)))
                                          :else (:ast f))
                                    y)
                                  y))
@@ -722,7 +760,7 @@
                               (:expr :expr_2021) (ps/parse-expr p)
                               :ty (ps/parse-ty p)
                               (:pat :pat_param) (if (= kind :pat) (ps/parse-pat-no-top-guard p nil nil nil nil) (ps/parse-pat-no-top-alt p nil nil))
-                              :path (ps/parse-path p 'Type)
+                              :path (ps/parse-path p :type)
                               :block (ps/parse-block p)
                               :stmt (#'ps/parse-stmt-without-recovery p false)
                               :item (ps/parse-item p :yes)
@@ -730,7 +768,7 @@
                           ci (cur-index p)
                           k (.indexOf ^java.util.List starts (Long/valueOf ci))]
                       (when (neg? k) (throw (ex-info "expand: a fragment ends inside a group" {:expand true})))
-                      [{:frag kind :uses (atom 0) :text (items-text (subvec elems i (+ i k))) :items (subvec elems i (+ i k))
+                      [{:frag kind :uses (atom 0) :items (subvec elems i (+ i k))
                         :ast (let [a (cout ctx r)]
                                           (if (= kind :block) (list 'Expr :kind (list 'Block a 'None) :span (second (drop-while #(not= :span %) a)) :attrs []) a))}
                        (+ i k)])))
@@ -757,15 +795,17 @@
         (if (and cont (> (long (second cont)) (inc i)))
           [[(second cont) (assoc env (:var pat) (first cont))]]
           [[(inc i) (assoc env (:var pat) e)]]))
+      ;; (rust-front-diff-2-1223: nonterminal_may_begin_with: a path never begins with `<`: the next arm's)
+      (and (:var pat) (= :path (:kind pat)) e (not (:frag e)) (not (ident-item? e)) (not (punct-item? e :PathSep))) nil
       (:var pat)
       (case (:kind pat)
         :tt (when e [[(inc i) (assoc env (:var pat) [e])]])
-        :ident (when (and e (ident-item? e) (not= "_" (tsym e))) [[(inc i) (assoc env (:var pat) [e])]])
-        :lifetime (when (and e (= :Lifetime (tkind e))) [[(inc i) (assoc env (:var pat) [e])]])
-        :literal (cond (and e (= :Literal (tkind e))) [[(inc i) (assoc env (:var pat) [e])]]
-                       (and e (ident-item? e) (#{"true" "false"} (tsym e))) [[(inc i) (assoc env (:var pat) [e])]]
+        :ident (when (and e (ident-item? e) (not= "_" (tsym e))) [[(inc i) (assoc env (:var pat) [(with-sp e :Alone true)])]])
+        :lifetime (when (and e (= :Lifetime (tkind e))) [[(inc i) (assoc env (:var pat) (alone-last [e]))]])
+        :literal (cond (and e (= :Literal (tkind e))) [[(inc i) (assoc env (:var pat) (alone-last [e]))]]
+                       (and e (ident-item? e) (#{"true" "false"} (tsym e))) [[(inc i) (assoc env (:var pat) (alone-last [e]))]]
                        (and e (punct-item? e :Minus) (= :Literal (tkind (nth elems (inc i) nil))))
-                       [[(+ i 2) (assoc env (:var pat) [e (nth elems (inc i))])]])
+                       [[(+ i 2) (assoc env (:var pat) (alone-last [e (nth elems (inc i))]))]])
         ;; RF12: an attribute's item (parse_attr_item: a path, then a delimited group or `= EXPR`, or `unsafe(..)`), bound as
         ;; its tokens (an attribute's place takes them as written)
         :meta (when (and e (or (ident-item? e) (punct-item? e :PathSep)))
@@ -776,15 +816,15 @@
                                 (if (and (< (inc j) n) (punct-item? (nth elems (inc j)) :PathSep)) (recur (+ j 2)) (inc j))
                                 :else j))
                       g (nth elems j nil)]
-                  (cond (:g g) [[(inc j) (assoc env (:var pat) (subvec elems i (inc j)))]]
+                  (cond (:g g) [[(inc j) (assoc env (:var pat) (alone-last (subvec elems i (inc j))))]]
                         (and g (punct-item? g :Eq))
                         (when-let [[f k] (parse-frag-at elems (inc j) :expr)]
-                          [[k (assoc env (:var pat) (into (subvec elems i (inc j)) (:items f)))]])
-                        :else [[j (assoc env (:var pat) (subvec elems i j))]])))
+                          [[k (assoc env (:var pat) (alone-last (into (subvec elems i (inc j)) (:items f))))]])
+                        :else [[j (assoc env (:var pat) (alone-last (subvec elems i j)))]])))
         :vis (cond (and e (ident-item? e) (= "pub" (tsym e)))
                    (if (and (:g (nth elems (inc i) nil)) (= :OpenParen (:g (nth elems (inc i)))))
-                     [[(+ i 2) (assoc env (:var pat) [e (nth elems (inc i))])] [(inc i) (assoc env (:var pat) [e])]]
-                     [[(inc i) (assoc env (:var pat) [e])]])
+                     [[(+ i 2) (assoc env (:var pat) (alone-last [e (nth elems (inc i))]))] [(inc i) (assoc env (:var pat) (alone-last [e]))]]
+                     [[(inc i) (assoc env (:var pat) (alone-last [e]))]])
                    :else [[i (assoc env (:var pat) [])]])
         (when (and e (< i (count elems)))
           (when-let [[f j] (parse-frag-at elems i (:kind pat))]
@@ -869,7 +909,7 @@
       f
       (let [again (fn again [it] (cond (:frag it) (frag-again (assoc it :uses (atom 1))) (:g it) (update it :kids #(mapv again %)) :else it))
             [g] (parse-frag-at (mapv again (:items f)) 0 (:frag f))]
-        (or (some-> g (assoc :uses (atom 1) :text (:text f))) (throw (ex-info "expand: a fragment's second copy" {:expand true})))))))
+        (or (some-> g (assoc :uses (atom 1))) (throw (ex-info "expand: a fragment's second copy" {:expand true})))))))
 
 (defn- transcribe [pats env mark]
   (vec (mapcat
@@ -886,7 +926,7 @@
                        (cond (= b ::none) [(titem (ftok :Dollar nil nil nil 0 :Alone) mark) (titem (ftok :Ident (:var p) false nil 0 :Alone) mark)]
                              ;; RF12: an item fragment after the transcriber's attributes (`#[$meta] $item`): its tokens, which the
                              ;; parser takes with the attributes as one item (rustc's NtItem in an invisible group)
-                             (and (map? b) (= :item (:frag b)) (:items b)) (:items b)
+                             (and (map? b) (= :item (:frag b)) (:items b)) (alone-last (:items b))
                              ;; RF12: one token for `$var` (an ident, a tt): its metavariable span, the definition's `$var`
                              (and *virtual* (vector? b) (= 1 (count b)) (:t (first b))
                                   (let [fa (:fspan (:dollar p)) fz (:fspan (:ident p))] (and fa fz (= (first fa) (first fz)))))
@@ -935,6 +975,8 @@
         (map? x) (some calls-macro? (vals x))
         (coll? x) (some calls-macro? x)))
 
+(defn- macro-crate [mac] (let [n (str (:name mac))] (if (str/includes? n "::") (first (str/split n #"::")) "crate")))
+
 (defn expand-rules
   "A macro_rules! call: the first arm whose matcher matches all of the input, transcribed with a fresh mark"
   [mac input]
@@ -945,8 +987,9 @@
     (when (and *std-marks* (str/includes? (str (:name mac)) "::") (not= "core::macros::debug_assert" (str (:name mac))))
       (swap! *std-marks* conj mark))
     (when (and (:decl mac) (:node mac)) (swap! *decl-sites* assoc mark (select-keys mac [:node :pos])))
+    (when *mark-names* (swap! *mark-names* assoc mark (macro-crate mac)))
     (when *mark-crates*
-      (swap! *mark-crates* assoc mark (let [n (str (:name mac))] (if (str/includes? n "::") (first (str/split n #"::")) "crate")))
+      (swap! *mark-crates* assoc mark (macro-crate mac))
       ;; RF12: a macro 2.0's tokens resolve at its definition (def-site hygiene)
       (when-let [m (:def-site mac)] (swap! *mark-crates* assoc [:def-site mark] m))
       ;; rust-dup-1222: a `macro` item's expansion: its items' names are hygienic (resolve's *decl-marks*); one that calls or
@@ -1035,7 +1078,6 @@
             [k c] (or (some (fn [k] (when-let [c (try-parse (if (< k (count commas)) (subvec item-vec 0 (commas k)) item-vec))] [k c]))
                             (range (inc (count commas))))
                       [0 (parse-fragment (first parts) :expr)])
-            cond-items (if (< k (count commas)) (subvec item-vec 0 (commas k)) item-vec)
             rest-parts (drop (inc k) parts)
             msg (when (seq rest-parts) (vec (apply concat (interpose [(titem (ftok :Comma nil nil nil 0 :Alone) m)] rest-parts))))]
         ;; queue 600 H5: assert.rs' panic_path: `$crate::panic::panic_2021!` from 2021 on, before it an unqualified `panic!`
@@ -1052,7 +1094,7 @@
                       :span (foreign-span m) :attrs [])
                 (list 'Expr :kind (list 'If (list 'Expr :kind (list 'Unary 'Not c) :span (foreign-span m) :attrs [])
                                         (list 'Block :stmts [(list 'Stmt :kind (list 'Expr (list 'Expr :kind (list 'Call (list 'Expr :kind (list 'Path 'None (path-form ["$crate" "panicking" "panic"] m)) :span (foreign-span m) :attrs [])
-                                                                                                                  [(list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (str "assertion failed: " (pp-match-text (items-text cond-items)))) :suffix 'None)) :span nil :attrs [])])
+                                                                                                                  [(list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (str "assertion failed: " (condition-text c))) :suffix 'None)) :span nil :attrs [])])
                                                                                                 :span (foreign-span m) :attrs []))
                                                                     :span (foreign-span m))]
                                               :rules 'Default :span (foreign-span m))
@@ -1166,55 +1208,24 @@
 (defn items->stream [items]
   (let [ctx (assemble items)] (cstream ctx 0 (:eof ctx))))
 
-(defn pp-match-text
-  "queue 600e: a `match` expression's text as rustc's pretty printer writes it (pprust's print_expr_match: the arms each on a line
-  of their own, indented 4, the block closed on its own line; std's btree `assert!(match track_edge_idx { .. })`), for arms
-  without braces; any other text as it is"
-  [^String s]
-  (if-let [[_ scrut body] (re-matches #"match (.+?) \{ (.*?),? \}" s)]
-    (let [arms (loop [i 0 depth 0 start 0 out []]
-                 (if (>= i (count body))
-                   (conj out (str/trim (subs body start)))
-                   (let [c (.charAt body i)]
-                     (cond (#{\( \[} c) (recur (inc i) (inc depth) start out)
-                           (#{\) \]} c) (recur (inc i) (dec depth) start out)
-                           (and (= c \,) (zero? depth)) (recur (inc i) depth (inc i) (conj out (str/trim (subs body start i))))
-                           :else (recur (inc i) depth start out)))))
-          arms (remove str/blank? arms)]
-      (if (or (some #(re-find #"[{}]" %) arms) (re-find #"[{}]" scrut))
-        s
-        (str "match " scrut " {\n" (apply str (map #(str "    " % ",\n") arms)) "}")))
-    s))
+(defn- items->trees
+  "Items as the dump's token trees, without places: what ast-pretty's tts-text takes"
+  [items]
+  (vec (for [it items]
+         (cond (:g it) (list 'Delimited nil (list 'DelimSpacing :open (symbol (name (.-sp ^Tok (:t (:open it))))) :close (symbol (name (.-sp ^Tok (:t (:close it))))))
+                             (open-delim-name (:g it)) (list 'TokenStream (items->trees (:kids it))))
+               (:frag it) (list 'Delimited nil (list 'DelimSpacing :open 'Alone :close 'Alone) (list 'Invisible) (list 'TokenStream (items->trees (:items it))))
+               :else (let [^Tok t (:t it)] (list 'Token (list 'Token :kind (tok-kind-out t) :span nil) (symbol (name (or (.-sp t) :Alone)))))))))
 
 (defn items-text
-  "The items' text as rustc's pretty printer joins tokens (an approximation: the root's text where the items are
-  root tokens in one run)"
+  "The items' text as `stringify!` gives it, rustc's tts_to_string: a fragment's own tokens, `$crate` as it is written"
   [items]
-  (let [fl (flat items (java.util.ArrayList.))
-        toks (map :t fl)
-        ;; RF13b: the root tokens the items came from (a fragment's own items, a transcribed token's :orig), in order
-        roots (letfn [(rts [fl] (mapcat (fn [it] (cond (and (:frag it) (:items it)) (rts (flat (:items it) (java.util.ArrayList.)))
-                                                       (:frag it) [nil]
-                                                       :else [(item-orig it)]))
-                                        fl))]
-                (vec (rts fl)))
-        root-run? (and (seq roots) (every? some? roots)
-                       (every? (fn [[^Tok a ^Tok b]] (<= (.-hi a) (.-lo b))) (partition 2 1 roots))
-                       ;; (queue 600c: and adjacent, only blanks between them: a metavariable's tokens from the call site,
-                       ;; elsewhere in the file, are no run with the macro body's: bignum's `digits < $n`, $n = 40)
-                       (every? (fn [[^Tok a ^Tok b]] (re-matches #"\s*" (lx/text-of (root-src) (.-hi a) (.-lo b)))) (partition 2 1 roots)))]
-    (cond
-      (and (= 1 (count fl)) (:frag (first fl))) (or (:text (first fl)) "")
-      ;; a run of the root's tokens passed on by a macro (`debug_assert!(is_reading(borrow))`): their text
-      (and root-run? (not (every? #(>= (.-lo ^Tok %) 0) toks)))
-      (let [^Tok a (first roots) ^Tok b (peek roots)]
-        (str/replace (lx/text-of (root-src) (.-lo a) (.-hi b)) #"\s+" " "))
-      (some :frag fl) (str/join " " (map #(if (:frag %) (or (:text %) "") (tok-text (:t %))) fl))
-      (and (seq toks) (every? #(>= (.-lo ^Tok %) 0) toks))
-      (let [^Tok a (first toks) ^Tok b (last toks)
-            s (lx/text-of (root-src) (.-lo a) (.-hi b))]
-        (str/replace s #"\s+" " "))
-      :else (str/join " " (map tok-text toks)))))
+  (binding [ap/*fault* *fault* ap/*edition* (:ed *root*)] (ap/tts-text (items->trees items))))
+
+(defn- condition-text
+  "assert.rs' text of a condition, rustc's expr_to_string of the parsed expression: `$crate` its crate"
+  [c]
+  (binding [ap/*fault* *fault* ap/*edition* (:ed *root*) ap/*crate-of* (fn [m] (get @*mark-names* m))] (ap/expr-text c)))
 
 (defn- eager-mac
   "round 54: a part `stringify!(..)` or `concat!(..)` of an eager builtin's input (rustc's expr_to_string expands its
@@ -1713,6 +1724,18 @@
   (when *mark-crates* (doseq [it items] (swap! *mark-crates* assoc [:made (fget it :span)] true)))
   items)
 
+(def ^:private fragment-counter (atom 0))
+
+(defn- of-fragment
+  "(F) with what it gives, a macro call's output expanded, told the call's number among the calls expanded (metadata :rf-fragment, on a
+  form or on each of a vector's statements; a call's within it keeps its own): the def collector numbers a fragment's closures when it is
+  collected, after those of the text around it (collect's body-children)"
+  [f]
+  (let [n (swap! fragment-counter inc)
+        tell (fn [x] (if (and (seq? x) (not (:rf-fragment (meta x)))) (vary-meta x assoc :rf-fragment n) x))
+        r (f)]
+    (cond (= *fault* "rf-no-fragments") r (vector? r) (mapv tell r) :else (tell r))))
+
 (defn- expand-stmt [st]
   (let [k (fget st :kind)]
     (if (and (seq? k) (= 'MacCall (first k)))
@@ -1722,7 +1745,7 @@
                     [(list 'Stmt :kind (list 'Expr r) :span (fget r :span))]
                     (vec r))
             stmts (if (= style 'Semicolon) (semi-last stmts) stmts)]
-        (reduce (fn [acc [i s]] (into acc (binding [*pos* (conj *pos* i)] (vec (expand-stmt s))))) [] (map-indexed vector stmts)))
+        (of-fragment #(reduce (fn [acc [i s]] (into acc (binding [*pos* (conj *pos* i)] (vec (expand-stmt s))))) [] (map-indexed vector stmts))))
       (let [it (when (and (seq? k) (= 'Item (first k))) (second k))]
         ;; RF12: a macro_rules! a statement defines (inside a block of a macro's output: num's `run_unchecked_loop!`) is in
         ;; scope from there on, as an item's is
@@ -1817,7 +1840,7 @@
       Expr (let [k (fget x :kind)]
              (if (and (seq? k) (= 'MacCall (first k)))
                (let [e (expand-mac (second k) :expr)]
-                 (expand-form (if (seq (fget x :attrs)) (fset e :attrs (into (fget x :attrs) (fget e :attrs))) e)))
+                 (of-fragment #(expand-form (if (seq (fget x :attrs)) (fset e :attrs (into (fget x :attrs) (fget e :attrs))) e))))
                (apply list (map expand-form x))))
       Pat (let [k (fget x :kind)]
             (if (and (seq? k) (= 'MacCall (first k))) (expand-form (expand-mac (second k) :pat)) (apply list (map expand-form x))))
@@ -1905,12 +1928,14 @@
     (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file :given *file-name*
                       :prelude (or *prelude-crate* (if (some #(= "no_std" (attr-name %)) (fget crate :attrs)) "core" "std"))}
               *std-marks* (atom #{})
+              *mark-names* (atom {})
               *std* std-macros
               *macros* (atom {})
               *frags* (atom {})
               ;; RFP38 (a): a caller's atom when bound (the builder's caller locations: each mark's root call site)
               *sites* (or *sites* (atom {}))]
       (reset! mark-counter 1)
+      (reset! fragment-counter 0)
       (when *virtual*
         (let [t (.-text src)] (reset! *virtual* {:sb (StringBuilder. ^String t) :lines (inc (count (filter #(= % \newline) t))) :root-src src :sites *sites*})))
       (binding [*tree* {:asked (atom []) :exports (atom {}) :memo (atom {}) :unread (atom false)} *decl-sites* (atom {})]

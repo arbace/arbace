@@ -6,6 +6,7 @@
 #  - a planned program with no line in results.edn (its job died) counts against the check, by name
 #  - a control whose subject was planned and not run fails the controls; one outside the plan is "not run", as before
 # Planted plans and results, no program run.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

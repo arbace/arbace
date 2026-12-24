@@ -2,7 +2,7 @@
 # Test of bin/diffcheck's --only FILE (GT8.4's rotation), at the level of test/diffcheck/main.ae on an existing diff
 # build and its corpora: DIFFCHECK_WORK (default: the main checkout's .tmp/diffcheck, left by a bin/diffcheck run;
 # exit 0 "skipped" without arbace-diff and gen/corpora.edn), run by stage 0 (ARBACE_HOST_EXE, default
-# target/seed/amd64/arbace). A few seconds. Not in bin/gate-tests. Prints "ok NAME"; exit status 1 when one fails.
+# target/seed/amd64/arbace). A few seconds. In gate-tests by test/gate/elsewhere.txt. Prints "ok NAME"; exit status 1 when one fails.
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 root=$here; . "$here/bin/lib/tmpdir.bash"

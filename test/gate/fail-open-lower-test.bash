@@ -4,6 +4,7 @@
 # - bin/lib/repr-js/page.bash: with no TypeScript module (an empty sc.list) the strips' control said it failed as it must; now n/a.
 # - bin/repr-wasm roundtrip: a control whose subject's .ae or reference was missing was left even when the run held both; now fails.
 # The blocks as written, on stubs.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

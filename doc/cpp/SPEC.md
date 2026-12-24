@@ -1151,6 +1151,18 @@ wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven 
 
 What only names a reference or a pointer to a class makes no object of it, and is judged so (`test/cpp/codegen/named-types.cpp`).
 
+Of the standard headers, `<memory>`, `<any>` and `<map>` are compared whole with g++ (`hdr-memory.cpp`, `hdr-any-map.cpp`). Open, refused
+by name: `std::variant<int, std::string> v = "abc"` ("no viable function among 0") and `std::visit` (an `if constexpr` condition not
+evaluated); of `<tuple>`, compared in pieces, a program of `std::make_tuple`, `std::tuple_cat` and `std::apply` ("packs of different
+lengths in one expansion"). Not yet compared: `<optional>`, run only in one program with `<variant>`, and `<functional>` and `<chrono>`, whose programs
+had not been generated after 500 s on a loaded host.
+
+A member template defined outside its class is the declaration with its template parameters, constraints and signature, and a definition
+that fits none or several is refused by name (`member-template-definitions.cpp`, `template-definitions.cpp`); of two conversion function
+templates the more specialized one converts (`conversion-templates.cpp`); a constrained pack holds each argument to its concept,
+in templates and lambdas (`lambda-constraint.cpp`). Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
+constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
+
 The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
 of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
 Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivially_copyable` is 0 for a class whose copy constructor

@@ -21,6 +21,17 @@ printf '#!/bin/bash\necho broken\nexit 1\n' > "$scratch/fail/b-test.bash"; chmod
 "$src/bin/gate-tests" "$scratch/pass" > "$scratch/o1" 2>&1 && ok "passing tests pass" || bad "pass dir: $(cat "$scratch/o1")"
 "$src/bin/gate-tests" "$scratch/fail" > "$scratch/o2" 2>&1 && bad "a failing test passed" || { grep -q "b-test.bash FAILED" "$scratch/o2" && ok "a failing test fails the run, named" || bad "failing: $(cat "$scratch/o2")"; }
 "$src/bin/gate-tests" "$scratch/none" > "$scratch/o3" 2>&1 && bad "no test passed" || ok "an empty directory fails"
+# gate-light-1223: --light runs the marked tests alone, --but-light the others alone, neither all; a test named beside the directory runs
+# in each; a file that is not there, and an option it does not take, are refused
+mkdir -p "$scratch/lit" "$scratch/away"; cp "$scratch/pass/a-test.bash" "$scratch/lit/plain-test.bash"; cp "$scratch/pass/a-test.bash" "$scratch/away/named-test.bash"
+printf '#!/bin/bash\n# gate-tests: light (quick)\nexit 0\n' > "$scratch/lit/quick-test.bash"; chmod +x "$scratch/lit/quick-test.bash"
+lit() { "$src/bin/gate-tests" "$@" 2>&1 | sed -nE 's/^gate-tests: ([a-z]+)-test\.bash passed$/\1/p' | tr '\n' ' '; }
+r="$(lit --light "$scratch/lit")/$(lit --but-light "$scratch/lit")/$(lit "$scratch/lit")/$(lit --light "$scratch/lit" "$scratch/away/named-test.bash")"
+[ "$r" = "quick /plain /plain quick /quick named " ] && ok "--light, --but-light, neither, a test named beside: each its tests" || bad "--light and --but-light: '$r'"
+"$src/bin/gate-tests" --light "$scratch/lit" "$scratch/away/gone-test.bash" > "$scratch/o4" 2>&1; st=$?
+"$src/bin/gate-tests" --ligth "$scratch/lit" > "$scratch/o5" 2>&1; st="$st $?"
+[ "$st" = "2 2" ] && ok "a test that is not there, an unknown option: status 2" || bad "a test that is not there, an unknown option: statuses $st"
+rm -rf "$scratch/lit" "$scratch/away"
 
 # report 055, finding 6: no test defaults its scratch directory to a fixed path (two runs at once would remove each other's)
 fixed=$(grep -l '^scratch=.*-test[};]' "$src"/test/gate/*-test.bash)

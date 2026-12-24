@@ -31,7 +31,7 @@ printf 'arbace/a\narbace/b\n' > "$loaded/s2.loaded"
 store=$t/store
 # pass STEP KEY COMMIT DATE LINES...: a pass and its material
 pass() { local s=$1 k=$2 c=$3 d=$4; shift 4; mkdir -p "$store/$s"; printf '%s\n' "step $s" "$@" > "$store/$s/$k.inputs"
-  printf '{:step "%s" :key "%s" :commit "%s" :worktree "t" :date "%s" :secs 60}\n' "$s" "$k" "$c" "$d" > "$store/$s/$k.edn"; }
+  printf '{:step "%s" :key "%s" :commit "%s" :worktree "t" :date "%s" :secs 60 :log-sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}\n' "$s" "$k" "$c" "$d" > "$store/$s/$k.edn"; : > "$store/$s/$k.log"; }
 old=(2026-11-16T00:00:00Z) new=(2026-11-17T00:00:00Z)
 base=("decl {:name x}" "logic e1 test/gate/epoch")
 # s1: only the gate moved, its units (arbace.a, -core) the same

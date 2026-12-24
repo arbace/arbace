@@ -111,7 +111,9 @@ into exactly this text and lowers it back byte for byte.
 
 **Checks**
 
-- §8: the kernel's own. §30: coverage accounting. §37: the verbs as gate steps. §50: random C programs over the roads. §53: random programs over CR8's boundary.
+- §8: the kernel's own. §30: coverage accounting. §37: the verbs as gate steps. §50: random C programs over the roads. §51: C++. §52: class files against
+  HotSpot. §53: random programs over CR8's boundary. §54: the flat dialect. §55: exception tables that do not nest. §56: LLVM IR.
+  §57: real programs as LLVM IR. §58: the native floor.
 
 Inside a chapter, "As built" subsections are history: each says what was true at its branch. A "(Since ...)" note marks
 what has moved. DECISION blocks say whether the user ruled them.
@@ -148,7 +150,7 @@ with `GOMEMLIMIT=2GiB`; the time is that run's. `.tmp/` is gitignored; `mkdir -p
 | 7 | `bin/core-kernel control` | what may move across what | `core.control: 13 judged, 0 failed` | 2 s |
 | 8 | `bin/core-kernel scheme-sample` | a managed crop's round trip | `core.scheme sample: 11 judged, 0 failed` | 4 s |
 | 9 | `bin/core-kernel wasm-sample` | Wasm as units and back | `core.wasm sample: 22 judged, 0 failed` | 6 s |
-| 10 | `bin/core-kernel flat-compile-sample` | a unit compiled to Go forms, equal to the C crop's own | `core.kernel flat-compile sample: 4 judged, 0 failed` | 6 s |
+| 10 | `bin/core-kernel flat-compile-sample` | a unit compiled to Go forms, equal to the C crop's own | `core.kernel flat-compile sample: 6 judged, 0 failed` | 6 s |
 
 Note that flat.core (2 to 5) is written by hand to exercise the kernel; its dialect names are not the flat dialect's as
 built. Read `c-sample.core` for the real ones.
