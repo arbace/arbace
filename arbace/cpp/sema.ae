@@ -6011,21 +6011,34 @@
     (when-let [[_ q] (re-find #"^(?:unknown type|unknown name|no member(?: function)?(?: template| class)?(?: template)?|use of undeclared identifier) '?(?:\(<> )?([^\s()'\",:]+(?:::[^\s()'\",:]+)*)" m)]
       (drop-note (last (str/split q #"/|::"))))))
 
+(def ^:dynamic *drop-choices* nil) ; atom {drop's key message}: cpp-headers-8-1224, what the analysis decided without a dropped declaration
+
+(defn- drop-choice! [k msg] (when *drop-choices* (swap! *drop-choices* (fn [m] (if (contains? m k) m (assoc m k msg))))))
+
+(defn dropped-choices
+  "cpp-headers-8-1224: the messages of *drop-choices* whose declaration is still dropped (one declared on a later round is no loss)."
+  []
+  (when (and *drop-choices* *header-drops*) (let [ds @*header-drops*] (vec (for [[k m] @*drop-choices* :when (contains? ds k)] m)))))
+
+(defn- drop-fits? "Whether the dropped function's record `x` takes `n` arguments, its object not counted." [{:keys [lo hi]} ^long n]
+  (and (<= (long (or lo 0)) n) (or (nil? hi) (<= n (long hi)))))
+
 (defn dropped-overload!
   "cpp-headers-8-1224: the function `fid` chosen among `cs` for `n0` arguments when a header's declaration of its name in the same class or
-  namespace, taking that many arguments, was dropped: it might have been the better one, so no choice, a refusal by name."
+  namespace, taking that many arguments, was dropped: it might have been the better one. No refusal here, which a requirement or a
+  substitution would take for its answer: recorded, and the program refused by name when it is analyzed (arbace.cpp.codegen/gen-file)."
   [cs fid ^long n0]
   (let [f (fnd fid) nm (:name f)]
-    (doseq [[_ kind dn msg {:keys [cls ns lo hi] :as d}] (vals @*header-drops*)
-            :when (and (= nm dn) (:fn d)
+    (doseq [[k [_ _ dn msg {:keys [cls] :as x}]] @*header-drops*
+            :when (and (= nm dn) (:fn x)
                        (if cls
-                         (and (:cls f) (or (= cls (:cls f)) (abi/derived-from? cls (:cls f)))
-                              (or (= cls (:cls f)) (some (fn [[_ _ obj]] (when-let [o (class-id (:ty obj))] (or (= o cls) (abi/derived-from? o cls)))) cs)))
-                         (nil? (:cls f))))
-            :let [m? (and cls (str/starts-with? (str nm) "operator"))]]
-      (when (or (<= (long lo) n0 (long (or hi n0))) (and m? (<= (long lo) (dec n0) (long (or hi n0)))))
-        (binding [*out* *err*]
-          (println "DROPOVL" nm (or (some-> cls abi/cls :name) (some-> ns :name)) n0 (:ty f) "|" msg "| at" (loc-of (get-in (:node f) [:range :begin]))))))))
+                         (and (:cls f) (or (= cls (:cls f))
+                                           (and (abi/derived-from? cls (:cls f))
+                                                (some (fn [[_ _ obj]] (when-let [o (class-id (:ty obj))] (or (= o cls) (abi/derived-from? o cls)))) cs))))
+                         (nil? (:cls f)))
+                       (or (drop-fits? x n0) (and cls (str/starts-with? (str nm) "operator") (drop-fits? x (dec n0)))))]
+      (drop-choice! k (str "a call of " (when cls (str (:name (abi/cls cls)) "::")) nm " with " n0 " arguments chosen without the header's declaration that was dropped: "
+                           (str/replace-first (str msg) "codegen: " ""))))))
 
 (defn declare-node!
   "Enters a declaration node of namespace or class scope. A header's declaration that the analysis refuses is dropped
@@ -12331,6 +12344,8 @@
     (let [fid (try (resolve-overload-raw cs n0)
                    (catch arbace.lang.ExceptionInfo x
                      (let [f (fnd (first (first cs))) note (drop-note (:name f) (:cls f))]
+                       ;; (asked in a requirement or a substitution, the failure is an answer: recorded as a choice made is)
+                       (when (and note (asks?)) (dropped-overload! cs (first (first cs)) n0))
                        (throw (if (and note (not (str/includes? (str (ex-message x)) "was dropped"))) (ex-info (str (ex-message x) note) (ex-data x)) x)))))]
       (dropped-overload! cs fid n0)
       fid)))
