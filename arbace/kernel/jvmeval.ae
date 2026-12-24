@@ -813,7 +813,7 @@
   table after): of catch types ts (catch-types'), the first that neither the program (bound *hier*) nor the host has, its
   NoClassDefFoundError at the class's linking, [ERROR-CLASS MESSAGE], or nil (a80665d's J2 on jvm-silent-1224: the core leaked
   corejrt's \"Class not found\" at the throw, twice; HotSpot's verifier keeps the error, thrown again at each call). The control
-  jvm-catch-absent: none. Not ordered against the verifier's other checks, which the lowering does not make."
+  jvm-catch-absent: none. The loader's verifier asks it too (verifier-errors), in its order."
   [ts]
   (when-not (ctl? "jvm-catch-absent")
     (some (fn [t] (let [c (cname t)]
@@ -928,15 +928,105 @@
   it); the control jvm-load-only: at every instruction resolving c, as before. Bound *hier*."
   ([c] (link-error c #{}))
   ([c seen]
-   (when-let [{:keys [super interfaces catches verify-error major]} (when-not (seen c) (get *hier* c))]
-     (let [seen (conj seen c)]
+   (when-let [{:keys [super interfaces catches verify-error major verifier]} (when-not (seen c) (get *hier* c))]
+     (let [seen (conj seen c)
+           before? (fn [a b] (neg? (compare (:at (meta a) [0 0]) (:at (meta b) [0 0]))))]
        (or (load-error c)
            (when-not (ctl? "jvm-load-link")
              (or (some-> super (link-error seen))
                  (some #(link-error % seen) interfaces)))
-           (if (and (< (long (or major 0)) 50) (not (ctl? "jvm-old-verifier")))
-             (or verify-error (catch-error catches))
-             (or (catch-error catches) verify-error)))))))
+           (cond
+             ;; the loader's verifier's error, but where an instruction's operands fail no later (in a class file before version
+             ;; 50 in the same method, its instructions checked before their types): invoke-operand-error's, HotSpot's text
+             verifier (if (and verify-error
+                               (if (< (long (or major 0)) 50)
+                                 (<= (long (first (:at (meta verify-error) [0 0]))) (long (first (:at (meta verifier)))))
+                                 (not (before? verifier verify-error))))
+                        verify-error verifier)
+             (and (< (long (or major 0)) 50) (not (ctl? "jvm-old-verifier"))) (or verify-error (catch-error catches))
+             :else (or (catch-error catches) verify-error)))))))
+
+(def ^:private unverified-controls
+  "The controls without the loader's verifier: its own, and those dropping a check the verifier makes too."
+  #{"jvm-verify" "jvm-verify-init" "jvm-catch-absent" "jvm-invoke-operands" "jvm-lookupswitch" "jvm-old-verifier" "jvm-load-link" "jvm-decode-first"})
+
+(def ^:private host-verifier
+  "The verifier's class name, by root (a checkout): the host's, or on an executable built before core-verify-1224 changed it (its
+  verifyMethod gives nothing: stage 0 until the next seed) the checkout's source loaded under another name, 1 s once a process."
+  (memoize
+    (fn [root]
+      (let [v "arbace.lang.BytecodeVerifier"
+            f (java.io.File. (str root "/arbace/lang/BytecodeVerifier.ae"))]
+        (if (or (not (.isFile f))
+                (some (fn [^java.lang.reflect.Method m] (and (= "verifyMethod" (.getName m)) (= String (.getReturnType m))))
+                      (.getDeclaredMethods (Class/forName v))))
+          v
+          (let [src (-> ^String (slurp (.getPath f)) (.replace "BytecodeVerifier" "BytecodeVerifierSource") (.replace "BytecodeVFrame" "BytecodeVFrameSource"))]
+            (binding [*ns* (create-ns 'arbace.lang) *out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
+              (refer 'arbace.core)
+              (let [fs (k/read-forms src)]
+                (doseq [h '[import defclass]] (eval (cons 'do (filter #(= h (first %)) fs))))))
+            (str v "Source")))))))
+
+(defn- jdk-name? [root n] (arbace.lang.Reflector/invokeStaticMethod ^String (host-verifier root) "jdkName" (object-array [n])))
+
+(defn- verifier-errors
+  "The class files cs (load-classes!'s maps) verified (JVMS 4.10) by the loader's own verifier, the host's
+  arbace.lang.BytecodeVerifier (doc/classes/BYTECODE-SURVEY.md), before any is lowered: {CLASS [ERROR-CLASS MESSAGE]}, the
+  first error of the class's methods in their order, its place (:at, [METHOD BCI], BCI -1 for a check before the
+  instructions) and method in its meta; a class right or not verified absent. The verifier asks the classes it compares of a
+  loader: each class of cs is defined in one of the verifier's own, dropped after (jrt's weakRegistry: Class.forName finds the
+  core's class of the name, defined after), so that the program's hierarchy is the loader's, not a second reading of it. A
+  class whose loading fails is not defined: asked for, it throws its error (*hier*'s :load-error). A class the host cannot
+  define, or whose verification ends in no LinkageError, is not verified: its line on stderr, counted in the family verifier
+  as refused, never silent; nor is one with a question that hangs on a JDK class the host lacks (verifyMethod's answer), unless
+  another of its methods is wrong whatever the answer. The messages are the loader's, not HotSpot's (doc/core/LIMITS.md §7). The control jvm-verify: none."
+  [root cs]
+  (when-not (unverified-controls control)
+    (let [bytes-of (into {} (for [{:keys [n b sym]} cs :when sym] [(cname n) b]))
+          v (host-verifier root)
+          defined (atom {})
+          call (fn [c m & as] (arbace.lang.Reflector/invokeStaticMethod ^String c ^String m (object-array as)))
+          define (fn [l c] (or (get @defined c)
+                               (if-let [[ec msg] (:load-error (get *hier* c))]
+                                 (throw (if-let [k (error-kinds ec)] (arbace.lang.Bytecode/error (int k) msg) (LinkageError. (str ec ": " msg))))
+                                 (let [^bytes b (bytes-of c)
+                                       k (call "arbace.lang.Bytecode" "define" l c b (int 0) (int (alength b)) nil)]
+                                   (swap! defined assoc c k) k))))
+          l (proxy [ClassLoader] []
+              (findClass [c] (if (bytes-of c) (define this c) (throw (ClassNotFoundException. c)))))
+          linkage? (fn [e] (instance? LinkageError e))
+          unverified (fn [c why]
+                       (count! "verifier" :refused)
+                       (binding [*out* *err*] (println (str "core.jvm-eval: class " c " not verified: " why)))
+                       nil)]
+      ;; every class defined before one is verified: a name the host's world has too is then the program's
+      (doseq [{:keys [n sym]} cs :let [c (cname n)] :when (and sym (not (:load-error (get *hier* c))))]
+        (try (define l c) (catch Throwable _ nil)))
+      (into {}
+            (for [{:keys [n sym check-verify]} cs
+                  :let [c (cname n)
+                        e (when (and sym (not check-verify) (not (:load-error (get *hier* c))))
+                            (try
+                              (let [bc (call "arbace.lang.Bytecode" "ofClass" (define l c))
+                                    ms (.-methods (.-cf ^arbace.lang.BytecodeClass bc))]
+                                (loop [i 0 gap nil]
+                                  (if (< i (alength ms))
+                                    (let [m (aget ms i)
+                                          e (when (.-hasCode ^arbace.lang.BytecodeMember m)
+                                              (try (call v "verifyMethod" bc m) (catch Throwable e e)))]
+                                      (if-not (instance? Throwable e) (recur (inc i) (or gap e))
+                                          (if (linkage? e)
+                                            (let [msg (or (.getMessage ^Throwable e) "")
+                                                  [_ at] (when-not (str/includes? msg "': Catch type is not") (re-find #"^Bad verification at bci (\d+) " msg))]
+                                              (with-meta [(.getName (class e)) msg] {:at [i (if at (Long/parseLong at) -1)]}))
+                                            (unverified c e))))
+                                    (if gap
+                                      (if (ctl? "jvm-verify-gap") (with-meta ["java.lang.VerifyError" gap] {:at [i -1]}) (unverified c (str "the host's JDK lacks a class it asks: " gap)))
+                                      (count! "verifier" :lowered)))))
+                              (catch Throwable e (unverified c e))))]
+                  :when (vector? e)]
+              [c e])))))
 
 (defn- method-link
   "A linkage error of a call (dispatch dsp; itf, its constant an InterfaceMethodref) of owner's nm desc, [ERROR-CLASS MESSAGE],
@@ -3723,7 +3813,16 @@
    "silent-starter-next" {:fixture "sil-starter.ae" :entry ["Yst" "pNext" [] []]}
    "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
    ;; jvm-lambda-1224: LambdaMetafactory's validation, 41 rows (sil-lambda.ae)
-   "silent-lambda" {:fixture "sil-lambda.ae" :entry ["Zl" "run" [] []]}})
+   "silent-lambda" {:fixture "sil-lambda.ae" :entry ["Zl" "run" [] []]}
+   ;; core-verify-1224: what the loader's verifier refuses, 65 rows; those that gave another answer before; a jump into an
+   ;; instruction (sil-verify.ae, sil-verify-jump.ae)
+   "silent-verify" {:fixture "sil-verify.ae" :entry ["Zve" "run" [] []]}
+   "silent-verify-types" {:fixture "sil-verify.ae" :entry ["Zve" "silent" [] []]}
+   "silent-verify-jump" {:fixture "sil-verify-jump.ae" :entry ["Zvj" "run" [] []]}
+   ;; a handler of a range with an <init>, a putfield before super() (sil-verify-init.ae): refused as HotSpot does (§49.14)
+   "silent-verify-init" {:fixture "sil-verify-init.ae" :entry ["Zvi" "run" [] []]}
+   ;; clone on an array, arrays for interfaces, the JDK's classes that the host has cut or lacks (sil-verify-jdk.ae)
+   "silent-verify-jdk" {:fixture "sil-verify-jdk.ae" :entry ["Zvk" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -3903,7 +4002,7 @@
           sect (fn [s] (rest (first (filter #(and (seq? %) (= s (first %))) f))))
           slots (fn [^String d] (reduce + 0 (map #(if (#{"J" "D"} %) 2 1) (first (parse-desc d)))))
           old? (and (< (long major) 50) (not (ctl? "jvm-old-verifier")))]
-      (some (fn [[_ {:keys [name desc]} & items]]
+      (some (fn [[mi [_ {:keys [name desc]} & items]]]
               (when-let [[_ _ _ ins hs as] (some #(when (and (seq? %) (= 'Code (first %))) %) items)]
                 (when (and (seq? ins) (= 'insns (first ins)))
                   (when-let [[pc why op old]
@@ -3929,7 +4028,8 @@
                                          [pc "Bad lookupswitch instruction" op "Unsorted lookup switch"])
                                        nil))
                                    (rest ins))]
-                    (cond
+                    ;; its place, [METHOD BCI] (link-error orders it against the verifier's)
+                    (with-meta (cond
                       old? ["java.lang.VerifyError" (str "(class: " n ", method: " (utf name) " signature: " (utf desc) ") " old)]
                       (when-let [[_ _ & frames] (some #(when (and (seq? %) (= (quote StackMapTable) (first %))) %) (rest as))]
                         ;; its details printed for the lookupswitch's error alone, its frames all same_frame; the invoke operands' error
@@ -3949,8 +4049,9 @@
                             (when-let [[_ _ & frames] (some #(when (and (seq? %) (= (quote StackMapTable) (first %))) %) (rest as))]
                               (apply str "  Stackmap Table:\n"
                                      (map (fn [o] (str "    same_frame(@" o ")\n"))
-                                          (rest (reductions (fn [at [_ d]] (if (neg? (long at)) (long d) (+ (long at) (long d) 1))) -1 frames))))))])))))
-            (sect 'methods)))))
+                                          (rest (reductions (fn [at [_ d]] (if (neg? (long at)) (long d) (+ (long at) (long d) 1))) -1 frames))))))])
+                      {:at [mi (long pc)]})))))
+            (map-indexed vector (sect 'methods))))))
 
 (defn- link-stub
   "Class file b (symbolic form x) whose linking fails with [ec msg] (link-error), as the class the lowering defines: its
@@ -3987,7 +4088,7 @@
   interface that makes a default abstract again). A call that selects by its receiver asks javaklass's conflicts (noted on
   the class, not a method of it: reflection sees none, aa590's reading of 29e0f60f8b); invokespecial selects from c itself
   and asks this. Only the program's interfaces are asked: a world interface's default beside a program's not seen (SPEC
-  §49.15). The control jvm-default-conflict: none, as before."
+  §49.16). The control jvm-default-conflict: none, as before."
   [hier c]
   (when-not (ctl? "jvm-default-conflict")
     (let [iface? (:iface (get hier c))
@@ -4020,6 +4121,22 @@
                       (apply str "Conflicting default methods:" (map #(str " " (internal %) "." (subs k 0 (.indexOf ^String k "("))) ds))]
                      ["java.lang.AbstractMethodError" (str "Method " (internal c) "." k " is abstract")])]))))))
 
+(defn- symbolic-of
+  "Full form f's symbolic one; where it has none (a branch, a frame or a row that starts at no instruction, which the verifier
+  refuses), the form with each method's code a return, for what the class declares and for its stub (link-stub): the verifier
+  reads the class file's bytes, and a class it does not refuse is lowered from them, refused by the lowering's own words."
+  [f]
+  (try (jvm/symbolic f)
+       (catch Throwable e
+         (let [bare (fn [x] (if (and (seq? x) (= 'Code (first x)))
+                              (list 'Code (second x) (nth x 2) '(insns [0 return]) '(handlers) '(attrs))
+                              x))]
+           (try (jvm/symbolic (map (fn [x] (if (and (seq? x) (= 'methods (first x)))
+                                             (cons 'methods (map (fn [m] (if (seq? m) (map bare m) m)) (rest x)))
+                                             x))
+                                   f))
+                (catch Throwable _ (throw e)))))))
+
 (defn load-classes!
   "Class files bs ([[NAME BYTES] ...]) lowered and loaded as one compilation: {:units [TEXT ...] :refused [...]}. Each class's
   format first (format-error), then its one decode, its symbolic form and its full one shared by the steps after (a80665d's
@@ -4033,7 +4150,7 @@
                          ;; a VerifyError of the checks (the verifier's before its type checking) a linking's, when the class
                          ;; decodes: its stub defined (link-stub)
                          [f s ve] (cond
-                                    (nil? fe) (let [f (full/decode b)] [f (jvm/symbolic f) nil])
+                                    (nil? fe) (let [f (full/decode b)] [f (symbolic-of f) nil])
                                     (= "java.lang.VerifyError" (first fe))
                                     (or (try (let [f (full/decode b)] [f (jvm/symbolic f) fe]) (catch Throwable _ nil)) [nil nil nil]))
                          fe (cond ve nil fe fe (ctl? "jvm-decode-first") (format-error b n))]
@@ -4070,7 +4187,8 @@
                               ;; its MethodHandle constants' indexes (handle-link's text)
                               :mh-index (when full (mh-index full))
                               :retention (retention-of (sect f 'attrs))
-                              :catches (catch-types f)
+                              ;; (a class of the JDK's that the host lacks is the host's gap, no error of c: BytecodeVerifier's jdkName)
+                              :catches (vec (remove (fn [t] (and (not (class-literal-known? (cname t))) (jdk-name? root t))) (catch-types f)))
                               :format-error format-error}]))))
         ;; each class's verification's instruction checks (invoke-operand-error), of its full form
         hier (reduce (fn [hier {:keys [n full check-verify]}]
@@ -4083,7 +4201,10 @@
                      hier cs)
         ;; each class's loading's error (load-error), asked by each instruction naming the class, and its linking's (link-error),
         ;; asked by each instruction initializing it
-        hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c) :link-error (link-error c))])) hier))
+        hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c))])) hier))
+        ;; each class verified by the loader's verifier (verifier-errors), of its bytes, before it is lowered
+        hier (reduce (fn [hier [c e]] (assoc-in hier [c :verifier] e)) hier (binding [*hier* hier] (verifier-errors root cs)))
+        hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :link-error (link-error c))])) hier))
         _ (swap! class-errors (fn [m] (into (apply dissoc m crop)
                                             (keep (fn [[c h]] (when (and (crop c) (or (:load-error h) (:link-error h)))
                                                                 [c (select-keys h [:load-error :link-error])])))
@@ -4205,8 +4326,9 @@
         rd (host-readings root)
         seed (remove #(= (host-read rd (get want %)) (get r %)) bad)]
     (cond (empty? bad) :pass
-          ;; a class file the JVM rejects: rejected at the load, by the same error
-          (:rejects want) (if (and (= 126 (:status r)) (str/includes? (str (:stderr-first-line r)) (:rejects want))) :pass (vec bad))
+          ;; a class file the JVM rejects: rejected by the same error, at the load or, since core-verify-1224, at its linking
+          ;; (its main never run: status 1 with nothing printed)
+          (:rejects want) (if (and (or (= 126 (:status r)) (and (= 1 (:status r)) (= "" (:stdout r)))) (str/includes? (str (:stderr-first-line r)) (:rejects want))) :pass (vec bad))
           (empty? seed) :host-seed
           ;; what the JVMS leaves open (expected.edn's :unspecified): not judged
           (:unspecified want) :unspecified
@@ -4538,6 +4660,12 @@
    "jvm-reflect-link" ["silent-loads" "declMethods=2"]
    "jvm-om-type" ["silent-load" "core-refused: method: ObjectMethods' compareTo"]
    "jvm-om-equals" ["silent-load" "omEqualsSub=false"]
+   ;; no class verified by the loader's verifier
+   "jvm-verify" ["silent-verify-types" "returnObject=x"]
+   ;; the same on silent-verify-init: the handler over super() runs (§49.14)
+   "jvm-verify-init" ["silent-verify-init" "ctorAgain52=caught"]
+   ;; a question the host's JDK does not answer, the class's error
+   "jvm-verify-gap" ["silent-verify-jdk" "saxUp52=java.lang.VerifyError"]
    "jvm-lookupswitch" ["silent-load" "whose cases [5 1] are not ascending"]
    "jvm-super-access" ["silent-load" "superAccess=sa"]
    "jvm-circularity" ["silent-load" "interface conversion: interface {} is nil, not *jrt.Class"]

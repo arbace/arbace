@@ -264,8 +264,6 @@
   [readings ^String v]
   (reduce (fn [^String v [_ p r]] (str/replace v p r)) v readings))
 
-(def ^:private VE "!java.lang.VerifyError")
-
 (defn- refused-classes
   "How many of a program's classes are class-diff's refused shapes (round 2's family uninit: MAIN$STATEMENT V N, each used by one
   event of its statement, a VerifyError on HotSpot where it is used)."
@@ -273,19 +271,6 @@
   (count (filter #(re-find #"\$\d+V\d+$" (str %)) cs)))
 
 (defn- verify-tokens ^long [^String w] (count (re-seq #"(?<=^|[ |])!java\.lang\.VerifyError(?=$|[ |])" w)))
-
-(defn- verifier-masked
-  "Row g with each event of it whose HotSpot event (row w's, by position) is a VerifyError taken as HotSpot's (the core has no
-  verifier: main's ruling, 2026-12-24, a named limit counted by its rows, no verifier built): [ROW MASKED-EVENTS]; g as it is
-  when the two rows' events do not pair up."
-  [^String w ^String g]
-  (let [tw (vec (.split w " " -1)) tg (vec (.split g " " -1))]
-    (if (or (not= (count tw) (count tg)) (not (some #{VE} tw)))
-      [g 0]
-      (let [n (count (filter (fn [i] (and (= VE (tw i)) (not= VE (tg i)))) (range (count tw))))]
-        [(str/join " " (map (fn [a b] (if (= VE a) a b)) tw tg)) n]))))
-
-
 
 (def ^:dynamic *known*
   "The known rows in place of CLASS_DIFF_KNOWN's (the judge's own controls bind it), nil: read the variable's file."
@@ -327,7 +312,7 @@
 (defn- family-of [p] (or (second (re-find #"^Cd([a-z]+)_" (str p))) "other"))
 
 (def value-floor
-  "Of a family's rows equal outright (neither refused, host-seed, known nor the verifier's), the share that must be equal by a
+  "Of a family's rows equal outright (neither refused, host-seed nor known), the share that must be equal by a
   value, not only because both sides threw alike (main's check of 12-24, after a7ac's clojure-diff finding), once the family
   has floor-rows of them: 50%, below the lowest share of rows with a value in HotSpot's own lines of round 1 and round 2 (exc
   59.8%; array 79.3%, mix 87.4%, every other family 97% or more), so that a generator whose seeds collapse into throwing alike,
@@ -398,10 +383,8 @@
               (if (and (str/starts-with? g "!!") (not (str/starts-with? g "!!refused ")))
                 (do (fault :crash (str p " crash: " (cut g 400))) (note p :crash true))
                 (let [rw (rows w)
-                      vm (mapv (fn [i] (if (and (get rw i) (pos? (refused-classes (classes-of p)))) (verifier-masked (get rw i) (get (rows g) i)) [(get (rows g) i) 0])) (range (count (rows g))))
-                      rg (mapv first vm)
-                      vrows (filterv #(pos? (long (second (vm %)))) (range (count vm)))
-                      _ (when (seq vrows) (note p :verifier vrows) (cnt :verifier) (vswap! c update :verifier-events (fnil + 0) (reduce + (map second vm))))
+                      ;; a VerifyError of HotSpot's is the core's too since core-verify-1224 (the loader's verifier, SPEC §49.14)
+                      rg (rows g)
                       ref? (fn [i] (str/starts-with? (str (get rg i)) "!!refused "))
                       differ (filter #(and (not (ref? %)) (not= (get rw %) (get rg %))) (range (max (count rw) (count rg))))
                       ;; a row equal only when HotSpot's value is read as the host makes it (host-readings): host-seed, never equal (the
@@ -415,11 +398,11 @@
                       bad (remove #(or (mapped? %) (kn %)) differ)
                       ;; each row's class by the program's family (main's check of 12-24, after a7ac's clojure-diff finding:
                       ;; rows equal only because both sides threw alike are counted apart from rows equal by their values)
-                      _ (let [fam (family-of p) dset (set differ) bset (set bad) vset (set vrows)]
+                      _ (let [fam (family-of p) dset (set differ) bset (set bad)]
                           (doseq [i (range (dec (count rw)))]
                             (let [ts (remove str/blank? (str/split (str (get rw i)) #" "))]
                               (cnt [:fam fam (cond (ref? i) :refused (bset i) :faulty (and (dset i) (kn i)) :known
-                                                   (dset i) :host-seed (vset i) :verifier (empty? ts) :empty
+                                                   (dset i) :host-seed (empty? ts) :empty
                                                    (every? #(str/starts-with? % "!") ts) :exception :else :value)]))))
                       refs (filter ref? (range (count rg)))]
                   (doseq [i refs] (cnt :refused-rows) (cnt [:refused-row (subs (get rg i) 10)]))
@@ -443,7 +426,7 @@
           fams (fn [kind] (sort (keep (fn [[x n]] (when (and (vector? x) (= kind (first x))) (str (second x) " " n))) k)))
           by-fam (reduce (fn [m [x n]] (if (and (vector? x) (= :fam (first x))) (assoc-in m [(second x) (nth x 2)] n) m)) (sorted-map) k)
           fam-line (fn [[fam m]]
-                     (let [rows (reduce + 0 (map #(long (get m % 0)) [:value :exception :refused :host-seed :known :verifier :faulty :empty]))
+                     (let [rows (reduce + 0 (map #(long (get m % 0)) [:value :exception :refused :host-seed :known :faulty :empty]))
                            v (long (get m :value 0)) eq (+ v (long (get m :exception 0)))
                            share (if (pos? eq) (/ (double v) eq) 0.0)
                            low? (and (>= eq (long floor-rows)) (< share (double value-floor)))]
@@ -451,7 +434,7 @@
                                   (format "%.1f" (* 100 share)) "% of the rows equal outright" (when low? (str ", under the floor " (long (* 100 (double value-floor))) "%")) "), "
                                   (get m :exception 0) " equal only as both threw alike, " (get m :refused 0) " refused rows, "
                                   (get m :refused-program 0) " programs refused alike, " (get m :host-seed 0) " host-seed, "
-                                  (get m :verifier 0) " the verifier's (named), " (get m :known 0) " known, " (get m :faulty 0) " faulty, "
+                                  (get m :known 0) " known, " (get m :faulty 0) " faulty, "
                                   (get m :empty 0) " empty rows, " (get m :nothing 0) " programs printing nothing")]))
           fam-lines (mapv fam-line by-fam)
           floor-bad (count (filter first fam-lines))
@@ -467,10 +450,7 @@
                        " programs host-seed (" (get k :host-seed-rows 0) " rows), equal only when HotSpot's value is read as the host makes it ("
                        (if (seq readings) (str/join ", " (map first readings)) (or (:note (meta readings)) "the host has no reading: a host-seed row is a fault")) ")"
                        "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"
-                       (when (pos? (long (get k :known 0))) (str "; " (get k :known 0) " rows known by name (" (str/join ", " (fams :known)) ")"))
-                       (when (pos? (long (get k :verifier 0)))
-                         (str "; the core has no verifier (main's ruling): " (get k :verifier-events 0) " events of " (get k :verifier 0)
-                              " programs HotSpot's VerifyError, the core's not"))))
+                       (when (pos? (long (get k :known 0))) (str "; " (get k :known 0) " rows known by name (" (str/join ", " (fams :known)) ")"))))
        (assoc k :programs (into (sorted-map) (for [[p m] @per] [p (if (empty? m) :pass m)])))])))
 
 (defn- judge-says
@@ -618,6 +598,13 @@
   (reduce (fn [m [_ p o]] (if (contains? m p) (update m ::twice (fnil conj []) p) (assoc m p o)))
           {} (filter #(and (seq? %) (= 'class-diff/outcome (first %))) (mapcat kept-forms paths))))
 
+(defn- kept-known
+  "The kept files' known rows, {[MAIN ROW] CLASS} from their forms (class-diff/known MAIN ROW CLASS), as known-rows gives them."
+  [paths]
+  (into {} (for [f (mapcat kept-forms paths) :when (and (seq? f) (= 'class-diff/known (first f)))
+                 :let [[_ p r c] f]]
+             [[(str p) (long r)] (str c)])))
+
 (defn kept-held
   "A kept run's programs (the judge's :programs) held to the kept file's outcomes, each by its name, so that a change either way
   (a pass turned host-seed, refused or kept; a host-seed row turned equal) fails by the program's name: [OK LINES]."
@@ -655,6 +642,7 @@
   its work. One run, so that every control has what it holds (class-kept's programs, §55, have no host-seed row). Lines; [OK LINES]."
   [root pairs ^String dir]
   (.mkdirs (java.io.File. dir))
+  (binding [*known* (kept-known (map first pairs))]
   (let [paths (mapv first pairs)
         want (if (next pairs)
                (let [w (str dir "/want.txt")] (spit w (apply str (map (comp slurp second) pairs))) w)
@@ -680,7 +668,7 @@
                    (if p (str p "'s row 0 refused by name, the judge " (if pok "passes" "fails") ", the outcomes "
                               (if rok "hold" (str "fail: " (str/trim (subs (first rlines) 8)))))
                        "the kept file passes no program"))]
-    [(and ok hok cok good) (concat [(str "class-diff kept: " n " programs of " (str/join ", " paths))] lines hlines clines [pline])]))
+    [(and ok hok cok good) (concat [(str "class-diff kept: " n " programs of " (str/join ", " paths))] lines (doall hlines) (doall clines) [pline])])))
 
 (defn planted
   "A family's planted fault (ARBACE_CORE_CONTROL, set by the caller: each namespace reads it as it loads): program main of the
@@ -689,6 +677,7 @@
   does not find at run time is a refusal: invoke's and const's faults, run-not-found). A line; [OK LINE]."
   [root path want ^String dir family main rows]
   (.mkdirs (java.io.File. dir))
+  (binding [*known* (kept-known [path])]
   (let [got (str dir "/core.txt") lst (str dir "/kept.list")
         ctl (System/getenv "ARBACE_CORE_CONTROL")
         _ (run-kept root [path] got lst #{main} false)
@@ -703,7 +692,7 @@
                (if (string? rows)
                  (str " " (pr-str outcome) ", refused whole by " rows " wanted")
                  (str " rows " (str/join "," (sort faults)) " faulty, " (str/join "," rows) " wanted"))
-               (when crash (str "; " crash)) (when (nil? ctl) "; ARBACE_CORE_CONTROL unset"))]))
+               (when crash (str "; " crash)) (when (nil? ctl) "; ARBACE_CORE_CONTROL unset"))])))
 
 (defn undone
   "The intervals' own control (class-kept-1223, SPEC §55): the programs of the kept file path, each row of which needs its table
