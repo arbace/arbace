@@ -19,7 +19,9 @@
 # (options-silent-1224: std-alloc-*, the allocation functions a standard has).
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
-# cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it.
+# cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
+# cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
+# dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

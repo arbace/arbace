@@ -36652,6 +36652,24 @@ keeps that position. A class only declared at the place has no layout there, ref
 static member's initializer in it, is incomplete too, but has its bases and the members declared before it (`point-of-evaluation-6.cpp`, `members-before.cpp`). **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
 instantiation, not at the definition: `template <class T> int g() { return a((B *)0); }` before B's definition gives 1 for 2.
 
+**A header's declaration that is lost** (cpp-headers-8-1224; `header-shapes.cpp`, `hdr-unordered.cpp`, silent/dropped-overload). A header's
+declaration that the parser declines or the analysis refuses is dropped, so that a program that does not ask for it goes through. The list of the
+dropped ones, with their reasons, is now asked: a refusal of an unknown type, name or member, or of a call with no viable function, says that a
+declaration of the name was dropped and why; a member of a class template whose definition was declined is refused where it is wanted (it had
+been an undefined reference at the link). And the silent case: a call decided among the candidates left, while a dropped one of the name in the
+same class or namespace takes that many arguments, refuses the program by name, if the declaration is still dropped at the analysis's end. In a
+requirement or a substitution a refusal would be an answer, so the choice is recorded there and refused after. The rule covers a call's choice alone;
+LIMITS.md lists the uses it does not see (a template, an enumeration's operator, an overrider, a conversion, a hidden name, a member asked for by a requirement). Built as recommended, not
+ruled by the user. No program of the census of headers and no sample tried meets it. Four causes of drops in `<unordered_map>` are cured: a name of three parts in a
+constant expression (`A::B::v`, split at its first `::`), a member of a partial specialization defined outside it, a friend class template named
+with its namespace, a condition that is a type and a braced list (`if constexpr (typename A::is_always_equal{})`, [expr.type.conv]).
+
+**A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
+enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
+
+**An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
+first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.
+
 **Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `requirements-answered-3.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
 function template of a friend function's name, or in a local class; too many initializers for `new T[n]{...}`, and its bound's conversion; a prvalue cast to
 an lvalue reference; `?:` of an object beside `0`; an explicit conversion function with a qualification conversion after it; `new auto(x)`; a string
@@ -36853,7 +36871,8 @@ variable, a static data member declared inline, and a variable a header defines 
 registration, `static inline Reg r{"name"};`, did not run, without a word. They are defined too, as clang's ASTContext::DeclMustBeEmitted has it, when
 the destructor is not trivial, when the initializer is not written as constants, and when it is a header's definition of external linkage that is not inline.
 A constexpr variable and a template's instance or a member of one stay out until used ([temp.inst]/3); an explicit specialization, of a variable template
-too, is a definition of its own. The initializer is analyzed once, and one we refuse refuses the program. A thread-local variable runs with the first use
+too, is a definition of its own. The initializer is analyzed once, and one we refuse refuses the program. So does a header's variable we cannot declare at all
+(silent/dropped-variable: `static auto [a, b] = f();`, a structured binding of namespace scope, is not built), whose initialization would be lost with it; built, not ruled. A thread-local variable runs with the first use
 of any of its unit whose initialization runs, inline ones too, each once a thread behind a thread-local guard; it is defined when the unit has such another.
 Three faults beside it are cured. A static data member was initialized where its class declares it, not where it is defined ([basic.start.dynamic]/3):
 `int S::b = f(1); int S::a = f(2);` ran in the class's order. The destructor of an inline variable or of a template's static member was registered by
