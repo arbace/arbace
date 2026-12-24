@@ -1268,6 +1268,14 @@
   (once caller site #(throw (bme "bootstrap method initialization exception" (java.lang.invoke.LambdaConversionException. msg)))
         indy-again))
 
+(defn jvm-indy-arg-fail
+  "The lowered invokedynamic of a bootstrap of the JDK's that refuses its static arguments by IllegalArgumentException
+  (ObjectMethods.bootstrap's toString whose names and getters do not pair up, jvm-silent-1224): its linkage's error,
+  BootstrapMethodError caused by IllegalArgumentException of message msg, thrown at the first execution and again
+  (indy-again, without the cause) at every later one."
+  [^Class caller ^String site ^String msg]
+  (once caller site #(throw (bme "bootstrap method initialization exception" (IllegalArgumentException. msg))) indy-again))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; invokedynamic (CRS23-A10-B6)
 
@@ -1536,7 +1544,15 @@
                  :static (call [o] m md :static)
                  (call [o] m md how)))]
     (case nm
-      "toString" (let [sb (emit 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
+      ;; toString's names and getters not paired (jdk26u's ObjectMethods.java:546, "Name list and accessor list do not match"):
+      ;; the bootstrap's IllegalArgumentException in a BootstrapMethodError at the site's first execution, never the components
+      ;; the shorter list names (jvm-silent-1224's objectMethodsNames); the control jvm-record-names: so named
+      "toString" (if (and (not= (count names) (count fields)) (not (ctl? "jvm-record-names")))
+                   (do (rt-call "jvm-indy-arg-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                                     (sconst (str (:method *m*) " " (vswap! *n* inc)))
+                                                     (sconst "Name list and accessor list do not match")])
+                       (null))
+                 (let [sb (emit 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
                        app (fn [v d] (call [sb v] "java.lang.StringBuilder/append"
                                            (str (if (box-of d) (str "(Ljava/lang/Object;)") "(Ljava/lang/Object;)") "Ljava/lang/StringBuilder;") :virtual))]
                    (app (call [(emit 'core.const [] :attrs {:class rc})] "java.lang.Class/getSimpleName" "()Ljava/lang/String;" :virtual) "L")
@@ -1545,7 +1561,7 @@
                      (app (sconst (str (when (pos? i) ", ") n "=")) "L")
                      (app (read (first vs) f) (second f)))
                    (app (sconst "]") "L")
-                   (call [sb] "java.lang.StringBuilder/toString" "()Ljava/lang/String;" :virtual))
+                   (call [sb] "java.lang.StringBuilder/toString" "()Ljava/lang/String;" :virtual)))
       "hashCode" (reduce (fn [acc [_ d :as f]]
                            (let [v (read (first vs) f)
                                  h (if (hash-desc d)
@@ -2724,6 +2740,8 @@
    "jvm-concat-condy" ["silent-defaults" "concatCondy=65|1"]
    ;; a boolean field's ConstantValue true by any bit, not its low bit
    "jvm-cv-bool" ["silent-defaults" "cvBool=1"]
+   ;; ObjectMethods' toString of names and getters not paired: the shorter list's components
+   "jvm-record-names" ["silent-defaults" "objectMethodsNames=Zo[a=0]"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
