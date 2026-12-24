@@ -13,7 +13,8 @@
   (:require [arbace.string :as str]
             [arbace.classes.env :as env]
             [arbace.repr.jvm.infer :as infer]
-            [arbace.jvm.b2j.types :as t :refer [refuse]]))
+            [arbace.jvm.b2j.types :as t :refer [refuse]]
+            [arbace.jvm.b2j.link :as link]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the method's context while it is lifted
@@ -269,6 +270,8 @@
   on another receiver\")."
   nil)
 
+(declare method-name)
+
 (defn- super-helper!
   "The name of the class's private helper method whose body is the nonvirtual call super.name(args) (an interface's
   I.super.name(args) when iface?): the JVM's invokespecial selects from the current class's superclass (JVMS 6.5, ACC_SUPER), as
@@ -279,9 +282,9 @@
         (let [hn (str "b2j$super$" (count @*super-helpers*))
               [ps rd] (t/method-desc desc)
               as (vec (map-indexed (fn [i d] (with-meta (symbol (str "a" i)) {:tag (t/desc-sym d)})) ps))
-              call (list* (with-meta (symbol (str "." (t/member-name name))) {:param-tags (mapv t/desc-sym ps)})
+              call (list* (with-meta (symbol (str "." (t/member-name (method-name owner name desc)))) {:param-tags (mapv t/desc-sym ps)})
                           (if iface? (symbol (str (t/class-sym owner)) "super") (quote super)) as)
-              form (list (quote method) (with-meta (symbol hn) {:private true})
+              form (list (quote method) (with-meta (symbol hn) {:private true :jvm/gained true})
                          (with-meta (into [(quote this)] as) {:tag (t/desc-sym rd)})
                          (if (= rd "V") (list (quote do) call (list (quote return))) (list (quote return) call)))]
           (swap! *super-helpers* assoc k {:name hn :form form})
@@ -297,7 +300,7 @@
         [_ m] (some (fn [[_ m :as x]] (when (and (= name (:name m)) (= desc (:desc m))) x)) (sym-items c (quote methods)))
         k [:own name desc]]
     (cond
-      (and m (or (pos? (bit-and (long access) 0x0010)) (pos? (bit-and (long (:access m)) 0x0012)))) (t/member-name name)
+      (and m (or (pos? (bit-and (long access) 0x0010)) (pos? (bit-and (long (:access m)) 0x0012)))) (t/member-name (method-name (mget :class) name desc))
       (nil? *super-helpers*) (refuse :invokespecial "invokespecial of the class's own method " name desc ", which a subclass may override")
       (nil? m) (super-helper! super name desc false)
       :else (or (get-in @*super-helpers* [k :name])
@@ -306,7 +309,7 @@
                   hn)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; resolution (doc/jvm/B2J.md, "Members the world lacks"): the JVM resolves a member at the instruction (JVMS 5.4.3), the Java
+;; resolution (doc/jvm/B2J.md §7, "One resolution"): the JVM resolves a member at the instruction (JVMS 5.4.3), the Java
 ;; forms' analyzer when the class is defined; a site whose member neither the classes lifted with it (*peers*) nor the world
 ;; has is lifted to the JVM's linkage error, thrown where the instruction runs
 
@@ -316,12 +319,6 @@
   nil)
 
 (defn peer "The symbolic class of n among *peers*, else nil." [n] (when *peers* (*peers* n)))
-
-(defn- java-type ^String [^String d]
-  (case (.charAt d 0)
-    \I "int" \J "long" \F "float" \D "double" \Z "boolean" \B "byte" \C "char" \S "short" \V "void"
-    \[ (str (java-type (subs d 1)) "[]")
-    (str/replace (subs d 1 (dec (count d))) "/" ".")))
 
 (defn- class-desc ^String [^Class c]
   (cond (.isArray c) (str/replace (.getName c) "." "/")
@@ -362,107 +359,132 @@
 
 (defn- params-of [^java.lang.reflect.Executable m] (mapv class-desc (.getParameterTypes m)))
 
-(defn- world-method?
-  "Whether world class c has method name of descriptor desc by reflection, its result too (JVMS 5.4.3.3; jvm-resources-1224:
+(defn- world-method
+  "World class c's method name of descriptor desc by reflection, its result too (JVMS 5.4.3.3; jvm-resources-1224:
   Math.abs(int) as a long's was called). A result wider than the method's found, but Object, is
-  taken: the JDK's bridge for a method overridden, which jrt's reflection does not list, or no method, not known here."
-  [^Class c ^String name ^String desc]
+  taken: the JDK's bridge for a method overridden, which jrt's reflection does not list, or no method, not known here; the call
+  then answers the narrower method's value, where java 26 has NoSuchMethodError if there is no such bridge."
+  ^java.lang.reflect.Method [^Class c ^String name ^String desc]
   (let [[ps ret] (t/method-desc desc)
         rc (when (str/starts-with? ret "L") (world-class (subs ret 1 (dec (count ret)))))
-        ret? (fn [^Class r]
-               (or (= ret (class-desc r))
-                   (and (class? rc) (not= rc Object) (.isAssignableFrom ^Class rc r))))
-        ok (fn [ms] (some #(and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %))
-                                (ret? (.getReturnType ^java.lang.reflect.Method %)))
-                          ms))]
-    (boolean
-      (or (ok (try (.getMethods c) (catch Throwable _ nil)))
-          (loop [^Class x c]
-            (when x (or (ok (try (.getDeclaredMethods x) (catch Throwable _ nil))) (recur (.getSuperclass x)))))
-          (when (.isInterface c) (ok (.getMethods Object)))))))
+        same? (fn [^Class r] (= ret (class-desc r)))
+        wider? (fn [^Class r] (and (class? rc) (not= rc Object) (.isAssignableFrom ^Class rc r)))
+        ms (filter #(and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %)))
+                   (concat (loop [^Class x c out []]
+                             (if x (recur (.getSuperclass x) (into out (try (.getDeclaredMethods x) (catch Throwable _ nil)))) out))
+                           (try (.getMethods c) (catch Throwable _ nil))
+                           (when (.isInterface c) (.getMethods Object))))]
+    (or (first (filter #(same? (.getReturnType ^java.lang.reflect.Method %)) ms))
+        (first (filter #(wider? (.getReturnType ^java.lang.reflect.Method %)) ms)))))
 
-(defn- env-has?
-  "Whether world class n (internal name) or a class above it declares member name (a method's or constructor's of descriptor desc) as the forms' analyzer sees
+(defn- env-member
+  "The member name of descriptor desc that world class n (internal name) or a class above it declares as the forms' analyzer sees
   the world (arbace.classes.env's class infos: the protected members jrt's reflection leaves out, Observable.setChanged,
-  ByteArrayOutputStream.buf), which the lifted call or access then names."
+  ByteArrayOutputStream.buf), which the lifted call or access then names: [HOLDER FLAGS], or nil."
   [kind ^String n ^String name ^String desc]
   (loop [todo [n] seen #{}]
-    (if-let [x (peek todo)]
+    (when-let [x (peek todo)]
       (if (contains? seen x)
         (recur (pop todo) seen)
         (let [i (try (env/info! x) (catch Throwable _ nil))
-              hit (case kind
-                    :field (some #(= name (:name %)) (:fields i))
-                    (:method :ctor) (some #(and (= (if (= kind :ctor) "<init>" name) (:name %))
-                                               (= desc (:desc %)))
-                                          (:methods i)))]
+              hit (some #(when (and (= name (:name %)) (= desc (:desc %))) %) (if (= kind :field) (:fields i) (:methods i)))]
           (cond
-            hit true
+            hit [x (:flags hit)]
             (or (nil? i) (= kind :ctor)) (recur (pop todo) (conj seen x))
             :else (recur (into (pop todo) (remove nil? (concat [(:super i)] (:interfaces i)
                                                                 (when (and (= kind :method) (:interface? i)) ["java/lang/Object"]))))
-                         (conj seen x)))))
-      false)))
+                         (conj seen x))))))))
 
-(defn- interface-peer? [^String n] (when-let [c (peer n)] (pos? (bit-and (long (or (:access (second c)) 0)) 0x0200))))
+(defn- internal ^String [^Class c] (.replace (.getName c) \. \/))
 
-(defn- has-member?
-  "Whether owner (internal name) or a class above it has method (desc a method descriptor) or field name: true when
-  unknowable (a class neither lifted nor the world's: its own failure comes first)."
-  [kind ^String owner ^String name ^String desc]
-  (let [ps (when (#{:method :ctor} kind) (first (t/method-desc desc)))
-        seen (java.util.HashSet.)
-        ;; a method of a superinterface that is static or private is not found (JVMS 5.4.3.3, 5.4.3.4)
-        found? (fn [n m] (or (= n owner) (zero? (bit-and (long (:access m)) 0x000a)) (not (interface-peer? n))))]
-    (letfn [(in [^String n]
-              (cond
-                (or (nil? n) (not (.add seen n))) false
-                (str/starts-with? n "[") true
-                :else
-                (let [w (world-class n)]
-                  (cond
-                    (= :none w) true
-                    (class? w)
-                    (case kind
-                      :method (or (world-method? w name desc) (env-has? :method n name desc))
-                      :ctor (or (boolean (some #(= ps (params-of %)) (.getDeclaredConstructors ^Class w))) (env-has? :ctor n name desc))
-                      :field (boolean (or (try (.getField ^Class w name) (catch Throwable _ nil))
-                                          (loop [^Class x w]
-                                            (when x (or (try (.getDeclaredField x name) (catch Throwable _ nil))
-                                                        (recur (.getSuperclass x)))))
-                                          (env-has? :field n name nil))))
-                    :else
-                    (let [c (peer n)
-                          {:keys [super interfaces]} (second c)]
-                      (case kind
-                        :ctor (boolean (some (fn [[_ m]] (and (= "<init>" (:name m)) (= desc (:desc m)))) (sym-items c 'methods)))
-                        ;; a lifted class's by its whole descriptor, the result's type too (JVMS 5.4.3.3; jvm-resources-1224: one of
-                        ;; another result was called)
-                        :method (or (boolean (some (fn [[_ m]] (and (= name (:name m)) (= desc (:desc m)) (found? n m)))
-                                                   (sym-items c 'methods)))
-                                    (in super) (boolean (some in interfaces))
-                                    (and (nil? super) false))
-                        :field (or (boolean (some (fn [[_ f]] (= name (:name f))) (sym-items c 'fields)))
-                                   (boolean (some in interfaces)) (in super))))))))]
-      (try (in owner) (catch Throwable _ true)))))
+(defn- world-member
+  "The member name desc of world class c (kind :method, :ctor, :field) that c or a class above it declares: [HOLDER FLAGS] or nil."
+  [^Class c kind ^String name ^String desc]
+  (let [hit (fn [^java.lang.reflect.Member m] (when m [(internal (.getDeclaringClass m)) (.getModifiers m)]))]
+    (or (case kind
+          :method (hit (world-method c name desc))
+          :ctor (let [ps (first (t/method-desc desc))]
+                  (hit (first (filter #(= ps (params-of %)) (try (.getDeclaredConstructors c) (catch Throwable _ nil))))))
+          :field (let [ok (fn [^java.lang.reflect.Field f] (when (and f (= desc (class-desc (.getType f)))) f))]
+                   (hit (or (loop [^Class x c]
+                              (when x (or (ok (try (.getDeclaredField x name) (catch Throwable _ nil))) (recur (.getSuperclass x)))))
+                            (ok (try (.getField c name) (catch Throwable _ nil)))))))
+        (env-member kind (internal c) name desc))))
+
+(defn- world-view
+  "World class c as arbace.jvm.b2j.link reads it. A class not the JDK's (one of the executable's, made from Java forms) is not
+  asked for access, as the loader (BytecodeCode's memberAccess)."
+  [^Class c]
+  (let [n (internal c)
+        jdk? (boolean (re-find #"^(java|javax|jdk|sun|com/sun)/" n))
+        md (.getModule c)]
+    {:name n
+     ;; a member class's modifiers are its InnerClasses entry's: a protected one is public in its class file
+     :access (let [m (.getModifiers c)] (if (or (not jdk?) (pos? (bit-and m 5))) (bit-or m 1) m))
+     :itf (.isInterface c)
+     :super (when-let [s (.getSuperclass c)] (internal s))
+     :interfaces (mapv internal (.getInterfaces c))
+     :module (str (if (.isNamed md) (str "module " (.getName md)) "unnamed module") " of loader "
+                  (let [l (.getClassLoader c)] (cond (nil? l) "'bootstrap'" (= "platform" (.getName l)) "'platform'" :else "'app'")))
+     :world (fn [kind name desc]
+              (when-let [[h f] (world-member c kind name desc)]
+                [h (when f (if jdk? f (bit-or 1 (bit-and (long f) (bit-not 6)))))]))}))
+
+(defn- attr-items [items head] (some #(when (and (seq? %) (= head (first %))) (rest %)) items))
+
+(defn- peer-view
+  "Lifted class c (symbolic) as arbace.jvm.b2j.link reads it."
+  [[_ {:keys [this super interfaces access major]} _ _ [_ & attrs] :as c]]
+  (let [members (fn [head] (reduce (fn [m [_ {:keys [name desc access]}]] (if (m [name desc]) m (assoc m [name desc] (long access))))
+                                   {} (sym-items c head)))
+        ms (delay (members 'methods)) fs (delay (members 'fields))
+        host (when (>= (long major) 55) (first (attr-items attrs 'NestHost)))
+        pkg (fn [^String n] (subs n 0 (max 0 (.lastIndexOf n "/"))))]
+    {:name this :access access :itf (pos? (bit-and (long access) 0x0200)) :super super :interfaces (vec interfaces)
+     :method (fn [name desc] (@ms [name desc]))
+     :field (fn [name desc] (@fs [name desc]))
+     :methods (for [[_ {:keys [name desc access]}] (sym-items c 'methods)] [name desc access])
+     ;; the host its attribute names when that class lists it and is of its package (JVMS 5.4.4), else itself
+     :host (or (when (and host (= (pkg host) (pkg this)))
+                 (when-let [[_ _ _ _ [_ & as]] (peer host)] (when (some #{this} (attr-items as 'NestMembers)) host)))
+               this)}))
+
+(def ^:dynamic *views*
+  "An atom of the views look has made ({internal-name view-or-nil}) while a class is lifted (arbace.jvm.b2j.klass/lift-class binds
+  it), or nil."
+  nil)
+
+(defn look
+  "Class n (internal name) as arbace.jvm.b2j.link reads it, nil when neither the classes lifted with this one nor the world has it."
+  [^String n]
+  (let [v (when *views* (get @*views* n ::none))]
+    (if (and *views* (not= v ::none))
+      v
+      (let [v (if-let [c (peer n)] (peer-view c) (let [w (world-class n)] (when (class? w) (world-view w))))]
+        (when *views* (swap! *views* assoc n v))
+        v))))
+
+(defn method-name
+  "The name in the forms of the method name desc resolved from owner (link/method-names of the lifted class that has it)."
+  [owner name desc]
+  (let [r (when-not (or (#{"<init>" "<clinit>"} name) (str/starts-with? owner "[")) (link/find-method look owner name desc))]
+    (if (vector? r) (first (link/method-names look (first r) name desc)) name)))
+
+(defn rt-link
+  "The form that throws fault [KIND MSG] where it runs; a message with the lifted class's loader or module in it takes them then."
+  [own [kind ^String msg]]
+  (if (or (.contains msg "{loader}") (.contains msg "{module}"))
+    (list 'arbace.jvm.b2j.Rt/link kind msg (t/class-sym own))
+    (list 'arbace.jvm.b2j.Rt/link kind msg)))
 
 (defn- link-error
-  "The lifted site of a member the world lacks: the JVM's error thrown where the instruction runs, the result a zero of its
-  kind (never reached)."
-  [sim ^String err ^String msg ^String ret]
-  (let [sim (emit sim (list 'arbace.jvm.b2j.Rt/link err msg))]
+  "The lifted site of an instruction whose resolution fails with fault [KIND MSG]: the JVM's error thrown where the
+  instruction runs, the result a zero of its kind (never reached)."
+  [sim fault ^String ret]
+  (let [sim (emit sim (rt-link (mget :class) fault))]
     (if (= ret "V")
       sim
       (let [k (t/desc-kind ret)] (push-val sim k (t/vzero (t/vkind k)))))))
-
-(defn- method-text
-  "The method as HotSpot's linkage errors name it (Method::external_name): 'RESULT OWNER.NAME(PARAMETERS)'."
-  [owner name desc]
-  (let [[ps ret] (t/method-desc desc)]
-    (str "'" (java-type ret) " " (java-type (str "L" owner ";")) "." name "(" (str/join ", " (map java-type ps)) ")'")))
-
-(defn- method-missing [op owner name desc]
-  (when-not (has-member? (if (= name "<init>") :ctor :method) owner name desc) (method-text owner name desc)))
 
 (def ^:private var-handle-modes
   "VarHandle's access mode methods (jdk26u's VarHandle.AccessMode): signature polymorphic (JVMS 2.9.3)."
@@ -480,54 +502,21 @@
   (or (and (= owner "java/lang/invoke/MethodHandle") (contains? #{"invoke" "invokeExact"} name))
       (and (= owner "java/lang/invoke/VarHandle") (contains? var-handle-modes name))))
 
-(defn- resolved-static?
-  "Whether the method resolution of owner.name desc selects (JVMS 5.4.3.3: the class and its superclasses, then its
-  superinterfaces) is static, and the class that declares it (its internal name): [true CLASS], [false CLASS], or nil when b2j
-  cannot tell (an array, a class neither lifted nor the world's, no such
-  method: another check's)."
-  [^String owner ^String name ^String desc]
-  (let [ps (first (t/method-desc desc))
-        ;; [static? declaring] of the first method named name with parameters ps, nil when none
-        mstatic (fn [ms] (some #(when (and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %)))
-                                  [(java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Method %))
-                                   (.replace (.getName (.getDeclaringClass ^java.lang.reflect.Method %)) \. \/)])
-                               ms))
-        seen (java.util.HashSet.)]
-    (letfn [(in [^String n]
-              (when (and (some? n) (not (str/starts-with? n "[")) (.add seen n))
-                (let [w (world-class n)]
-                  (cond
-                    (= :none w) nil
-                    (class? w) (or (loop [^Class x w]
-                                     (when x (or (mstatic (try (.getDeclaredMethods x) (catch Throwable _ nil))) (recur (.getSuperclass x)))))
-                                   (mstatic (try (.getMethods w) (catch Throwable _ nil))))
-                    :else (let [c (peer n)
-                                {:keys [super interfaces]} (second c)
-                                own (some (fn [[_ m]] (when (and (= name (:name m)) (= desc (:desc m)))
-                                                        [(pos? (bit-and (long (:access m)) 0x0008)) n]))
-                                          (sym-items c 'methods))]
-                            (or own (in super) (some in interfaces)))))))]
-      (try (in owner) (catch Throwable _ nil)))))
-
-(defn- static-text
-  "The IncompatibleClassChangeError's text of a method resolved ([st owner], resolved-static?'s) static or not where the
-  instruction or handle wants the other (HotSpot's LinkResolver, which names the class that declares it), nil when it is as
-  wanted, or the method is not known."
-  [static? interface? [st owner] name desc]
-  (cond (and static? (false? st)) (str "Expected static method " (method-text owner name desc))
-        (and (not static?) (true? st)) (str (if interface? "Expected instance not static method " "Expecting non-static method ")
-                                            (method-text owner name desc))))
-
 (defn- invoke [sim op [h owner name desc]]
   (let [[params ret] (t/method-desc desc)
         [xs sim] (popn sim (count params))
         args (mapv arg-expr xs params)
-        missing (when-not (or (str/starts-with? owner "[") (and (= name "<init>") (= :UT (:k (peek (:stack sim)))))
-                              (and (= op 'invokevirtual) (sig-poly? owner name)))
-                  (method-missing op owner name desc))]
-    (if missing
-      (let [[r sim] (if (= op (quote invokestatic)) [nil sim] (pop1 sim))
-            k (:k r)
+        k (when-not (= op 'invokestatic) (:k (peek (:stack sim))))
+        ctor? (= name "<init>")
+        ;; this's own constructor call has no form for its fault: the forms' analyzer's error
+        fault (when-not (or (and ctor? (= :UT k)) (and (= op 'invokevirtual) (sig-poly? owner name)))
+                (link/method-fault look (mget :class) op (= h :imethod) owner name desc))]
+    (cond
+      ;; the constructor call after a new that failed (missing-class: a reference at once): never reached
+      (and ctor? (vector? k) (= :A (first k)) (link/new-fault look (mget :class) owner)) (second (pop1 sim))
+      ;; the resolution's error where the instruction runs (JVMS 5.4.3, 6.5), its operands popped, never used
+      fault
+      (let [sim (if (= op 'invokestatic) sim (second (pop1 sim)))
             ;; a constructor's object: its copies an initialized null, never used (the error is thrown first)
             sim (if (and (vector? k) (= :U (first k)))
                   (let [nk [:A (t/internal->desc owner)]]
@@ -535,16 +524,8 @@
                         (update :stack (fn [s] (mapv #(if (= k (:k %)) {:k nk :e nil} %) s)))
                         (update :locals (fn [ls] (mapv #(if (= k %) nk %) ls)))))
                   sim)]
-        (link-error sim "NoSuchMethodError" missing ret))
-    (if-let [icce (when (and (not= name "<init>") (not (str/starts-with? owner "[")) (#{'invokestatic 'invokevirtual 'invokeinterface} op)
-                             (not (sig-poly? owner name)))
-                    (let [st (resolved-static? owner name desc)]
-                      (static-text (= op 'invokestatic) (= op 'invokeinterface) st name desc)))]
-      ;; JVMS 6.5 invokestatic, invokevirtual, invokeinterface: the resolved method's static-ness against the instruction's, an
-      ;; IncompatibleClassChangeError where it runs (the loader's BytecodeCode, HotSpot's LinkResolver messages); its operands
-      ;; popped, never used
-      (let [sim (if (= op 'invokestatic) sim (second (pop1 sim)))]
-        (link-error sim "IncompatibleClassChangeError" icce ret))
+        (link-error sim fault ret))
+      :else
     (case op
       invokestatic
       (let [[xs sim] (fold sim xs)]
@@ -568,7 +549,7 @@
         (if (str/starts-with? owner "[")
           (push-result sim (list* (symbol (str "." (t/member-name name))) (arr r owner) args) ret)
           (let [sig-poly (and (= op 'invokevirtual) (sig-poly? owner name))
-                head (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params)
+                head (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name (method-name owner name desc)))) params)
                 recv (if (and (= op (quote invokeinterface)) (not= (:e r) (quote this)) (some? (:e r)))
                        (list (quote cast) (t/class-sym owner) (list (quote arbace.jvm.b2j.Rt/iface) (:e r) (t/class-sym owner)))
                        (recv-ref r (t/internal->desc owner)))
@@ -628,14 +609,13 @@
           (push-result sim (list* (symbol (str "." (t/member-name name))) (symbol (str (t/class-sym owner)) "super") args) ret)
 
           :else
-          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret))))))))
+          (push-result sim (list* (with-tags (symbol (str "." (t/member-name (method-name owner name desc)))) params) (quote super) args) ret)))))))
 
 (defn- field-op [sim op [_ owner name desc]]
   (let [k (t/desc-kind desc)]
-    (if-not (has-member? :field owner name desc)
-      (let [msg (str "Class " (java-type (str "L" owner ";")) " does not have member field '" (java-type desc) " " name "'")
-            sim (case op getstatic sim putstatic (second (pop1 sim)) getfield (second (pop1 sim)) putfield (second (pop1 (second (pop1 sim)))))]
-        (link-error sim "NoSuchFieldError" msg (if (#{(quote getstatic) (quote getfield)} op) desc "V")))
+    (if-let [fault (link/field-fault look (mget :class) op owner name desc (mget :method) (mget :major))]
+      (link-error (second (popn sim (case op getstatic 0 (putstatic getfield) 1 putfield 2))) fault
+                  (if (#{(quote getstatic) (quote getfield)} op) desc "V"))
     (case op
       getstatic (push-val sim k (result-expr (member-sym owner name) desc))
       putstatic (let [[x sim] (pop1 sim) [[x] sim] (fold sim [x])] (emit sim (list 'set! (member-sym owner name) (store-expr x desc))))
@@ -683,17 +663,32 @@
   (for [[whole arr n] (re-seq #"(\[*)L([^;]+);" (str d))] (if (= "" arr) n whole)))
 
 (defn- handle-error
-  "The error of the resolution of a method handle's reference (JVMS 5.4.3.5) whose class is there, [KIND MESSAGE], or nil: no
-  such method, or one static where the handle's kind wants an instance's (or the other way). A field's handle, and access, are
-  not looked at (a lambda over one is refused, or the forms' analyzer's error)."
-  [[_ kind [_ owner name desc]]]
-  (let [kind (long kind)]
-    (when (and (<= 5 kind 9) (not (str/starts-with? owner "[")))
-      (if-let [m (method-missing nil owner name desc)]
-        ["NoSuchMethodError" m]
-        (when (#{5 6 9} kind)
-          (when-let [m (static-text (= kind 6) (= kind 9) (resolved-static? owner name desc) name desc)]
-            ["IncompatibleClassChangeError" m]))))))
+  "The error of the resolution of method handle constant [:mh KIND [TAG OWNER NAME DESC]] (JVMS 5.4.3.5), [KIND MESSAGE], or nil."
+  [[_ kind [tag owner name desc]]]
+  (link/handle-fault look (mget :class) kind (= tag :imethod) owner name desc
+                     (get (some-> (:mh-index (meta (peer (mget :class)))) deref) [(long kind) tag owner name desc])))
+
+(defn- metafactory-fault
+  "What LambdaMetafactory refuses of a site whose references all resolve, its type desc and implementation handle h, inst the
+  instantiated type (jdk26u's AbstractValidatingLambdaMetafactory), [\"LambdaConversionException\" MESSAGE], or nil: a field's
+  handle; a static method of a class the site's may not name, though it may the class the handle names; a receiver no subtype
+  of the class the handle names (of the site's own when the method is another package's protected one: Lookup's
+  restrictProtectedReceiver). The rest of its validation is not made here."
+  [desc [_ kind [_ ^String owner name mdesc]] inst]
+  (let [kind (long kind)
+        no (fn [& ss] ["LambdaConversionException" (apply str ss)])
+        r (if (<= kind 4) (link/find-field look owner name mdesc) (when (#{5 6 9} kind) (link/find-method look (if (str/starts-with? owner "[") "java/lang/Object" owner) name mdesc)))
+        me (mget :class)
+        owner (if (and (#{5 9} kind) (vector? r) (not (and (= name "clone") (str/starts-with? owner "["))) (link/foreign-protected? me r)) me owner)
+        d (first (concat (first (t/method-desc desc)) (first (t/method-desc inst))))]
+    (cond
+      (or (not (vector? r)) (and (< 4 kind) (link/ctl? "b2j-metafactory"))) nil
+      (<= kind 4) (no "Unsupported MethodHandle kind: " (case kind 1 "getField" 2 "getStatic" 3 "putField" 4 "putStatic") " "
+                      (link/dotted (first r)) "." name ":" (link/method-type (if (<= kind 2) (str "()" mdesc) (str "(" mdesc ")V"))))
+      (= kind 6) (when-not (link/class-ok? look (mget :class) (first r))
+                   (no "MethodHandle" (link/method-type mdesc) " is not direct or cannot be cracked"))
+      (and d (false? (link/assignable? look d (t/internal->desc owner))))
+      (no "Invalid receiver type " (link/class-text look d) "; not a subtype of implementation type " (link/class-text look (t/internal->desc owner))))))
 
 (defn- site-fault
   "What the linkage of call site [:indy BSM NAME DESC] first fails with, java 26's order: an absent class's name, of its
@@ -707,9 +702,10 @@
         (when (= owner "java/lang/invoke/LambdaMetafactory")
           (let [[[_ sam] [_ _ [_ howner _ impl] :as h] [_ inst]] bargs]
             (or (absent (desc-classes sam))
-                (when (not= "b2j-site-order" (System/getenv "ARBACE_CORE_CONTROL")) (or (absent [howner]) (handle-error h)))
+                (when (not (link/ctl? "b2j-site-order")) (or (absent [howner]) (handle-error h)))
                 (absent (desc-classes impl))
-                (absent (desc-classes inst))))))))
+                (absent (desc-classes inst))
+                (metafactory-fault desc h inst)))))))
 
 (defn- missing-class [op args]
   (when *peers*
@@ -724,7 +720,13 @@
                nil)]
       (if (= op 'invokedynamic)
         (when (vector? a) (site-fault a))
-        (some #(when (and (string? %) (absent? %)) %) ns)))))
+        (or (some #(when (and (string? %) (absent? %)) %) ns)
+            ;; a class that is there: the class's access, new's own (a member's instruction asks it with its member's)
+            (case op
+              new (link/new-fault look (mget :class) a)
+              (anewarray checkcast instanceof multianewarray) (link/class-fault look (mget :class) a)
+              ldc (when ns (link/class-fault look (mget :class) (first ns)))
+              nil))))))
 
 (defn- missing-site [sim op args n]
   (let [[kind msg] (if (vector? n) n ["NoClassDefFoundError" (ncdfe-name n)])
@@ -732,7 +734,7 @@
         ;; a class of the class path b2j does not lift (refused): its load where the instruction runs, b2j's refusal then
         link (if (= msg :refused)
                (list 'arbace.jvm.b2j.Rt/need (str/replace (elem-internal n) "/" "."))
-               (list 'arbace.jvm.b2j.Rt/link kind msg))
+               (rt-link (mget :class) [kind msg]))
         ;; a call site's error is kept for the site (Rt/indy)
         link (if (= op 'invokedynamic)
                (list 'arbace.jvm.b2j.Rt/indy (t/class-sym (mget :class)) (str (mget :site) " " (:insn @*m*)) "()Ljava/lang/Object;"
@@ -740,10 +742,10 @@
                link)
         nce (fn [sim ret] (let [sim (emit sim link)] (if (= ret "V") sim (push-val sim (t/desc-kind ret) (t/vzero (t/vkind (t/desc-kind ret)))))))]
     (case op
-      new (nce sim (t/internal->desc n))
-      anewarray (nce (second (pop1 sim)) (str "[" (t/internal->desc n)))
+      new (nce sim (t/internal->desc a))
+      anewarray (nce (second (pop1 sim)) (str "[" (t/internal->desc a)))
       multianewarray (nce (second (popn sim (second args))) a)
-      checkcast (let [[x sim] (pop1 sim)] (-> sim (emit (list 'if (list 'some? (:e x)) link)) (push [:A (t/internal->desc n)] nil)))
+      checkcast (let [[x sim] (pop1 sim)] (-> sim (emit (list 'if (list 'some? (:e x)) link)) (push [:A (t/internal->desc a)] nil)))
       instanceof (let [[x sim] (pop1 sim)] (-> sim (emit (list 'if (list 'some? (:e x)) link)) (push :I 0)))
       ldc (nce sim "Ljava/lang/Class;")
       (getstatic putstatic getfield putfield)
@@ -975,7 +977,7 @@
         cargs (map (fn [[s d] pd] (conv s d pd)) actuals mps)
         call (case (long kind)
                6 (list* (with-tags (member-sym owner mname) mps) cargs)
-               (5 9) (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps)
+               (5 9) (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name (method-name owner mname mdesc)))) mps)
                             (conv (first recv) (second recv) (t/internal->desc owner)) cargs)
                ;; an invokespecial handle's receiver is the caller's class: one naming a superclass's or an interface's method is
                ;; called by the metafactory with that class's type, WrongMethodTypeException at the call (Rt/special)
@@ -983,7 +985,10 @@
                    (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (own-special mname mdesc))) mps)
                           (conv (first recv) (second recv) (t/internal->desc owner)) cargs)
                    (list (quote arbace.jvm.b2j.Rt/special) (t/class-sym (mget :class)) (t/class-sym owner) mdesc))
-               8 (list* (with-tags (symbol (str (t/class-sym owner) ".")) mps) cargs)
+               ;; (the lambda's own new of an abstract class: its InstantiationError at the call)
+               8 (if-let [fault (link/new-fault look (mget :class) owner)]
+                   (list 'do (rt-link (mget :class) fault) nil)
+                   (list* (with-tags (symbol (str (t/class-sym owner) ".")) mps) cargs))
                (refuse :indy "a lambda's implementation of kind " kind))
         call-ret (cond (= (long kind) 8) (t/internal->desc owner)
                        (and (= (long kind) 7) (not (own? owner))) object-desc
@@ -1184,7 +1189,7 @@
     (refuse :condy "ConstantBootstraps.invoke's static argument " (pr-str h))))
 
 (defn- simple-type [^String d]
-  (let [n (java-type d) i (.lastIndexOf n ".")] (str/replace (if (neg? i) n (subs n (inc i))) "$" ".")))
+  (let [n (link/java-type d) i (.lastIndexOf n ".")] (str/replace (if (neg? i) n (subs n (inc i))) "$" ".")))
 
 (defn- as-param
   "Object expression e as the handle's parameter of descriptor d (invokeWithArguments' asType: a primitive unboxed from a
@@ -1217,14 +1222,14 @@
             recv? (#{5 7 9} kind)
             hp (vec (if recv? (cons (t/internal->desc owner) mps) mps))
             hr (if (= kind 8) (t/internal->desc owner) mret)
-            missing (method-missing nil owner mname mdesc)
+            fault (handle-error (first bargs))
             np (count hp) na (count sargs)
             lp (peek hp)
             collect? (and (varargs? owner mname mdesc) lp (str/starts-with? lp "[")
                           (or (not= na np) (not= :dynamic (first (last sargs)))))
             args (mapv invoke-arg sargs)]
         (cond
-          missing (list 'arbace.jvm.b2j.Rt/fail "NoSuchMethodError" missing)
+          fault (list 'do (rt-link (mget :class) fault) nil)
           (if collect? (< na (dec np)) (not= na np))
           (list 'arbace.jvm.b2j.Rt/fail "WrongMethodTypeException"
                 (str "cannot convert MethodHandle(" (str/join "," (map simple-type hp)) ")" (simple-type hr)
@@ -1239,7 +1244,7 @@
                 call (case kind
                        6 (list* (with-tags (member-sym owner mname) mps) cargs)
                        8 (list* (with-tags (symbol (str (t/class-sym owner) ".")) mps) cargs)
-                       (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps) cargs))
+                       (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name (method-name owner mname mdesc)))) mps) cargs))
                 v (if (= hr "V")
                     (list 'do call (when (prim-names desc) (list 'arbace.jvm.b2j.Rt/zero desc)))
                     (conv call hr object-desc))]
@@ -1398,7 +1403,7 @@
         mon-ops '#{monitorenter monitorexit}
         mon? (boolean (some #(mon-ops (:op %)) insns))
         ctx {:block-of block-of :n n :rd rd :clinit? clinit? :mon? mon?}
-        m (atom {:class own :super super :bsms bsms :this? (and (not static?) (not stores0?)) :site (str mname desc)
+        m (atom {:class own :super super :bsms bsms :method mname :major (or major 65) :this? (and (not static?) (not stores0?)) :site (str mname desc)
                  :news (into {} (keep (fn [{:keys [op args i]}] (when (= op 'new) [i (first args)]))) insns)})
         handlers-of (fn [i] (filter #(and (<= (:from %) i) (< i (:to %))) hs))
         simulate (fn [bi st]

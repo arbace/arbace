@@ -105,7 +105,9 @@ the `CF$Frame`'s slots by local index. Every instruction of JVMS 6.5 (202 opcode
   the interfaces', the nearest superclass of the world's public ones too (`Bytecode/worldImplements`), and where two
   interfaces give a default the maximally specific one is taken, or the entry throws (`Bytecode/defaultMethod`, 5.4.6). Not
   done: a member of a world class that jrt's reflection does not list is missing (`NoSuchMethodError`, `NoSuchFieldError`)
-  where HotSpot says `IllegalAccessError`; a module's exports are not asked; a world interface's default is not weighed
+  where HotSpot says `IllegalAccessError`; a world method named with a wider result than its own, no bridge of the JDK's, is
+  called and its value given in silence, where HotSpot has `NoSuchMethodError` (`gives`: jrt's reflection lists no bridges, so
+  the two are not told apart; `String.trim()` as a `CharSequence`'s); a module's exports are not asked; a world interface's default is not weighed
   against an interpreted one's;
 - `invokedynamic` and dynamic constants by their bootstrap methods: `LambdaMetafactory.metafactory` and
   `altMetafactory` (a class made at run time implementing the interface, its method calling the implementation method,
