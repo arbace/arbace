@@ -504,6 +504,40 @@
         (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
         (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
 
+;; after-tag 478, checks-left-1224: --judge --record with no run, or with a run not whole, refuses by name and writes nothing
+(deftest judge-record-without-a-run
+  (let [root (System/getProperty "user.dir")
+        work (java.io.File. (str root "/.tmp/judge-test-no-run"))
+        _ (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))
+        d (doto (java.io.File. work "judge-zz") (.mkdirs))
+        refusal (fn [] (or ((requiring-resolve 'arbace.c.run/no-run-record-refusal) (.getPath work) ["judge-zz"]) ""))
+        ;; the refusal is the judge's exit 2; check --aot's script ends with 1 on any failing judge
+        judge (fn [] [(sh-status {"CI_CHECK_WORK" (.getPath work)} "bin/ci" "check" "--judge" "--record" "--corpus" "judge-zz")
+                      (sh-status {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--record" "--corpus" "judge-zz")])
+        put (fn [n s] (spit (java.io.File. d n) s))
+        recs ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"]
+        before (mapv slurp recs)]
+    (try
+      (is (str/includes? (refusal) "no run to judge for judge-zz"))
+      (is (= [2 1] (judge)))
+      (put "list.tsv" "")
+      (is (str/includes? (refusal) "its list holds no program"))
+      (is (= [2 1] (judge)))
+      (put "list.tsv" "judge-zz/x.c\t.\tc23\t\tx.c\njudge-zz/y.c\t.\tc23\t\ty.c\n")
+      (put "nodes.tsv" "judge-zz/x.c\tok\t\t\n")
+      (is (str/includes? (refusal) "is not whole, 2 of 2"))
+      (put "nodes.tsv" "judge-zz/x.c\tok\t\t\njudge-zz/y.c\trefused\tc\tm\n")
+      (put "run.tsv" "")
+      (is (str/includes? (refusal) "is not whole, 1 of 2 programs with no result (judge-zz/x.c)"))
+      (is (= [2 1] (judge)))
+      ;; the control: a whole run is not refused
+      (put "run.tsv" "judge-zz/x.c\t0\tab\t1\t\n")
+      (is (= "" (refusal)))
+      (is (= before (mapv slurp recs)))
+      (finally
+        (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
 ;; review 027, finding 4: a recorded pass that becomes unsupported is a regression; --essential fails on it
 
 (deftest pass-to-unsupported
