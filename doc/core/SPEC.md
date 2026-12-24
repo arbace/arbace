@@ -36680,6 +36680,9 @@ reference as `T r(a);` does ([expr.static.cast]/4), by a conversion function, an
 its result has the reference's const. It had been taken for reinterpret_cast: `static_cast<M &>(r)` of a class with `operator M &()` read r's own
 bytes, so std::invoke of a member on std::ref(x) wrote into the wrapper, and `static_cast<const long &>(i)` of an int read eight. A C-style or
 functional cast is tried as static_cast first; one that binds nothing is reinterpret_cast's still, `(int &)f` of a float. An ambiguous one is refused.
+The temporary is copy-initialized ([dcl.init.ref]/5.4.1; cpp-ref-cast-2-1224, `ref-cast-2.cpp`, silent/ref-cast-unbound): an explicit constructor makes
+none, so `(const Q &)i` reads i's bytes and `static_cast<const Q &>(i)` is refused, as in both compilers. A conversion function to a reference to
+function binds too, and the object's volatile counts in the choice: `operator int() const` before `const volatile`'s, std::atomic's two.
 
 **A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
 enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
