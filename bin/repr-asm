@@ -307,6 +307,13 @@
 #                                                    gas's words (test/asm/narrow-shifts-arm64.edn) and every value of the immediates
 #                                                    whose LLVM class decodes by a method of its own, against it; --record writes the fixture again
 #   bin/repr-asm --arch arm64 decode HEX...          each 32-bit word (hexadecimal) decoded to its record and operands
+#   bin/repr-asm --arch arm64 encode-edges [--record]
+#                                                    arm64-encode-1224: the native emitter's forms at their fields' edges
+#                                                    (test/asm/encode-edges-arm64.ae: 9,708 rows, every logical and FP immediate)
+#                                                    encoded as the emitter encodes, each held to the architecture's verdict, the
+#                                                    control enc/*fp-int-mutant* caught, every word judged by a64i, the pack
+#                                                    test/asm/encode-edges-arm64/ (llvm-mc's, by its judge.sh) the run's by its
+#                                                    SHA256SUMS, and the judge's own controls on a stub llvm-mc; --record writes the pack
 #   bin/repr-asm --arch riscv64 print-check [--record]
 #                                                    RVS107 (a) (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the print level"):
 #                                                    decode-check enc's cases (MC/RISCV's stated encodings with the text the run
@@ -1029,7 +1036,7 @@ case ${1:-} in
     [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is riscv64's (--arch riscv64)" >&2; exit 2; } ;;
   print-oracle|link-oracle|decode-object|x86i|x86i-check|x86i-decode-check)
     [ "$arch" = amd64 ] || { echo "repr-asm: $1 is amd64's" >&2; exit 2; } ;;
-  a64i|a64i-check|object-roundtrip)
+  a64i|a64i-check|object-roundtrip|encode-edges)
     [ "$arch" = arm64 ] || { echo "repr-asm: $1 is arm64's (--arch arm64)" >&2; exit 2; } ;;
   rvgo|go-encode-check|go-decode-check|go-std-check|lld-check|lld-objects)
     [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is riscv64's (--arch riscv64)" >&2; exit 2; } ;;
@@ -1859,6 +1866,51 @@ WRAP
     lldd=$src/llvm-project-23.1.5.src/lld/test/ELF
     PATH=${REPR_ASM_LLVM_BIN:-${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}}:$PATH python3 -I "$root/test/asm/lld_objects.py" "$lldd" "$2"
     PATH=${REPR_ASM_LLVM_BIN:-${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}}:$PATH python3 -I "$root/test/asm/lld_objects.py" "$root/test/asm/lld-riscv64" "$2-own" ;;
+  encode-edges)
+    # arm64-encode-1224: the native emitter's forms at their edges (test/asm/encode-edges-arm64.ae), each encoded as the emitter
+    # encodes (arbace.repr.asm.arm64.enc) and held to the architecture's verdict, with its control (enc/*fp-int-mutant*: the radix
+    # rows encoded again, each caught); every word judged by a64i (words-check: a64i's decode against its own lowering of the
+    # form); the pack test/asm/encode-edges-arm64/ equal to the run's, as its SHA256SUMS lists it (--record writes both again);
+    # and the pack's judge (judge.sh: llvm-mc's, on a host that has it) on three of its files held to a stub llvm-mc that answers
+    # the pack's own words (every line the same) and to the stub's mutant (one word's first byte changed: one FAULT differ)
+    shift; work=$root/.tmp/repr-asm/encode-edges-arm64; pk=$root/test/asm/encode-edges-arm64; rec=
+    case ${1:-} in --record) rec=1 ;; '') ;; *) echo "repr-asm --arch arm64 encode-edges [--record]" >&2; exit 2 ;; esac
+    rm -rf "$work"; mkdir -p "$work"; st=0
+    arbace_tool "$root/test/asm/encode-edges-arm64.ae" "$work" || st=1
+    a64i_ensure || { echo "repr-asm: a64i's light build failed" >&2; exit 1; }
+    "$a64i_exe" words-check "$work/words.tsv" > "$work/words.out" || st=1
+    { grep -v '^words-check' "$work/words.out" || true; } | head -20; tail -1 "$work/words.out"
+    tail -1 "$work/words.out" | grep -qE '^words-check: ([0-9]+) of \1 equal, 0 differ' || { echo "FAIL encode-edges: a word a64i does not take for its form"; st=1; }
+    if [ -n "$rec" ]; then
+      rm -f "$pk"/*.s; cp "$work"/pack/*.s "$pk"/
+      (cd "$pk" && sha256sum README.md judge.sh ./*.s | sed 's|  \./|  |' > SHA256SUMS)
+      echo "repr-asm encode-edges: the pack written again, $(ls "$pk"/*.s | wc -l) files"
+    else
+      for f in "$work"/pack/*.s "$pk"/*.s; do
+        b=$(basename "$f"); cmp -s "$work/pack/$b" "$pk/$b" || { echo "FAIL encode-edges: the pack's $b is not the run's (--record)"; st=1; }
+      done
+      (cd "$pk" && sha256sum -c --quiet SHA256SUMS) || { echo "FAIL encode-edges: the pack is not as its SHA256SUMS lists it"; st=1; }
+    fi
+    # the judge's control, with no llvm-mc: a stub that answers each line's text with the pack's word (an error for a refusal)
+    sd=$work/judge; mkdir -p "$sd/pack"; cp "$work"/pack/{system,radix,move-wide}.s "$sd/pack/"
+    # (a line's text holds a tab between its mnemonic and operands: the table's fields are apart by \037)
+    awk '!/^\/\// && index($0, "\t// ") { i = index($0, "\t// "); o = $0; sub(/.* ours: /, "", o); print substr($0, 1, i - 1) "\037" o }' "$sd"/pack/*.s > "$sd/table.tsv"
+    printf '%s\n' '#!/bin/bash' '[ "${1:-}" = --version ] && { echo "stub LLVM version 0 (repr-asm encode-edges)"; exit 0; }' \
+      't=$(cat)' 'o=$(awk -F"\037" -v t="$t" '"'"'$1 == t { print $2; exit }'"'"' "$STUB_TABLE")' \
+      'case $o in ""|refused) echo "<stdin>:1:1: error: the stub refuses"; exit 1 ;; esac' \
+      '[ "$t" != "${STUB_MUTATE:-}" ] || o="[0x$(printf %02x $(( (0x${o:3:2} + 1) % 256 )))${o:5}"' \
+      'printf "\t%s\t// encoding: %s\n" "$t" "$o"' > "$sd/llvm-mc"
+    chmod +x "$sd/llvm-mc"
+    mut=$(awk -F'\037' '$2 ~ /^\[/ { print $1; exit }' "$sd/table.tsv")
+    js=0; STUB_TABLE=$sd/table.tsv bash "$pk/judge.sh" "$sd/llvm-mc" "$sd/pack" > "$sd/same.out" 2>&1 || js=$?
+    jm=0; STUB_TABLE=$sd/table.tsv STUB_MUTATE=$mut bash "$pk/judge.sh" "$sd/llvm-mc" "$sd/pack" > "$sd/mutant.out" 2>&1 || jm=$?
+    if [ $js = 0 ] && grep -q ' 0 refused by Arbace alone, 0 differ, 0 accepted' "$sd/same.out"; then echo "   ok   control judge-same: $(tail -1 "$sd/same.out")"
+    else echo "   FAIL control judge-same: status $js, $(tail -1 "$sd/same.out")"; st=1; fi
+    if [ $jm = 1 ] && [ "$(grep -c '^FAULT' "$sd/mutant.out")" = 1 ] && grep -q '^FAULT differ' "$sd/mutant.out"; then
+      echo "   ok   control judge-mutant: $(grep '^FAULT' "$sd/mutant.out")"
+    else echo "   FAIL control judge-mutant: status $jm, $(grep -c '^FAULT' "$sd/mutant.out") faults"; st=1; fi
+    [ $st = 0 ] && echo "repr-asm encode-edges: ok" || echo "repr-asm encode-edges: FAILED"
+    exit $st ;;
   decode-check-arm64)
     # CRS23 A3 (doc/core/SPEC.md §42): the table's classes (arbace.asm.arm64.decode-check check), their words and a sample of
     # the tools' host's own code (stage 0's: every STEP-th word, ARM64_DECODE_STEP, default 997) judged by a64i (words-check:

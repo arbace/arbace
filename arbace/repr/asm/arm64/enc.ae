@@ -224,6 +224,26 @@
                imms (bit-or (bit-and (bit-not (dec (* 2 e))) 0x3f) (dec ones))]
            [n r (bit-and imms 0x3f)]))))))
 
+(def ^:dynamic *fp-int-mutant*
+  "The control of `fp-value` (arm64-encode-1224): true, an integer is a floating-point immediate again, its value as if decimal."
+  nil)
+
+(defn fp-value
+  "An FP immediate's value, a double, or nil. An integer is none (arm64-encode-1224): LLVM's tryParseFPImm reads `#0x10` as the
+  encoded imm8 (4.0) and `#16` as its value, and the form holds 16 for both (the reader keeps no radix), so an integer's word
+  would be one of the two meanings and silently not the other; a float (`(float \"16.0\")`) says which. Under *fp-int-mutant*
+  the integer's decimal reading, as before."
+  [v]
+  (cond (float? v) (double v)
+        (and *fp-int-mutant* (number? v)) (double v)))
+
+(defn fp-int-note
+  "The words a refusal of an FMOV with an integer immediate adds (`fp-value`), else nil."
+  [^String op ops]
+  (when (and (= "FMOV" op) (not *fp-int-mutant*)
+             (some #(and (seq? %) (= 'imm (first %)) (integer? (try (ev (second %)) (catch Exception _ nil)))) ops))
+    ": an integer is no floating-point immediate (LLVM reads #0x.. as the encoded imm8, a decimal as its value; the form keeps no radix): write the value as a float"))
+
 (defn fp-imm8
   "VFPExpandImm inverted: the imm8 of a double, or nil."
   [^double d]
@@ -586,9 +606,9 @@
        (fn [st [op & r]] (let [v (imm-val op)] (when (and (number? v) (zero? (Double/doubleToRawLongBits (double v)))) [st r]))))
      (when (#{"immediate_exp_3_pre_4_imm8" "immediate_exp_3_pre_4_a_b_c_d_e_f_g_h"} nm)
        (fn [st [op & r]]
-         (let [v (imm-val op)]
-           (when (number? v)
-             (when-let [i (fp-imm8 (double v))]
+         (let [v (fp-value (imm-val op))]
+           (when v
+             (when-let [i (fp-imm8 v)]
                [(if (= nm "immediate_exp_3_pre_4_imm8") (put st 13 8 i) (-> st (put 16 3 (bit-shift-right i 5)) (put 5 5 (bit-and i 31)))) r])))))
      (when (= nm "immediate_8x8_a_b_c_d_e_f_g_h")
        (fn [st [op & r]]
@@ -807,7 +827,7 @@
       (when-let [u (and r (unpredictable (first (filter #(= (:syntax %) (:row r)) rows)) (:word r)))]
         (refuse :unpredictable u))
       (or r
-          (if @missing (refuse :arg-kind @missing) (refuse :operands (str "operands: " m)))))))
+          (if @missing (refuse :arg-kind @missing) (refuse :operands (str "operands: " m (fp-int-note op ops))))))))
 
 (defn encode
   "The word of an instruction form (MNEMONIC OPERAND ...) of arm64's GNU syntax (Apple's older NEON spelling too)."
