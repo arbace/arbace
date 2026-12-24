@@ -36,5 +36,10 @@ int main(void) {
   q = start("setsid", apart), CK(getpgid(q) == q), CK(!kill(0, SIGURG)), heard = 0;
   errno = 0, CK(waitpid(0, &s, WNOHANG) == -1 && errno == ECHILD), CK(!kill(-q, SIGTERM));
   CK(waitpid(-q, &s, 0) == q && WIFSIGNALED(s) && WTERMSIG(s) == SIGTERM), CK(!heard);
+  /* a wait that a signal ended, then the child's end: a zombie still, its number told nothing */
+  struct sigaction a = {.sa_handler = on};
+  sigaction(SIGALRM, &a, 0), p = start("sh", near), ualarm(100000, 0), errno = 0, CK(waitpid(p, &s, 0) == -1 && errno == EINTR), CK(!kill(p, SIGURG));
+  usleep(400000), CK(!kill(p, 0)), CK(!kill(p, SIGTERM)), CK(getpgid(p) == getpgrp()), CK(waitpid(0, &s, 0) == p && WIFEXITED(s) && WEXITSTATUS(s) == 7);
+  errno = 0, CK(kill(-2147483647, 65) == -1 && errno == ESRCH);
   return bad != 0;
 }

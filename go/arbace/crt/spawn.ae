@@ -196,10 +196,13 @@ child its sender. The thread that waits there takes the signal at the child's en
               (set! (values (.-below s) (.-sentBy s)) (values nil 0)))))
     (return (send))))
 
+(go/method stops "stops is whether sig would stop the process c.\n" ^bool [^{:tag (* process)} c ^int sig]
+  (or (== sig sigSTOP) (and (>= sig 20) (<= sig 22) (== (aget (aget (.-actions c) sig) 0) 0)))) ; SIGTSTP, SIGTTIN, SIGTTOU
+
 (go/method down "down is sig sent to the running vfork child c by a thread of another process, its parent's as a rule, which runs on beside it: c's one
 thread takes it, by c's actions and mask, SIGKILL too (it ends the child alone: ChildKilled). A stop is not built: ENOSYS, SIGSTOP and the terminal's three by default.
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* process)} c ^int sig ^int32 code ^{:tag (* (array 4 uint64))} info]
-  (when (or (== sig sigSTOP) (and (>= sig 20) (<= sig 22) (== (aget (aget (.-actions c) sig) 0) 0))) ; SIGTSTP, SIGTTIN, SIGTTOU
+  (when (.stops c sig)
     (return (- eNOSYS)))
   (let [own (.-proc s)]
     (set! (.-sentBy s) (pidOf own))
@@ -593,14 +596,24 @@ child is taken only once its end is noted (childEnded), so that no SIGCHLD is lo
         opts (bit-and-not options syscall/WNOHANG)]
     (set! (.-wait c) op)
     (go ((fn []
-        (when [(values code _ err) (hostWaitid (.-pid c) opts)] (and (== err nil) (<= code 3))
-          (<! (.-end c))
-          ;; its group, which the host forgets as it is reaped, before wait4 takes it here
-          (let [g (hostGroup (.-pid c))]
-            (.Lock (.-endMu s))
-            (set! (.-pg c) g)
-            (.Unlock (.-endMu s))))
-        (let [(values r err) (syscall/Wait4 (.-pid c) (addr (.-ws c)) opts (addr (.-ru c)))]
+        (let [r 0
+              ^error err nil]
+          (while (== r 0) ; again when a stop was gone before it was taken
+            (let [(values code _ werr) (hostWaitid (.-pid c) opts)]
+              (if (!= werr nil)
+                (set! (values r err) (syscall/Wait4 (.-pid c) (addr (.-ws c)) opts (addr (.-ru c))))
+                (do
+                  (when (<= code 3)
+                    (<! (.-end c)))
+                  ;; reaped under endMu, its group kept, so that no signal goes to its pid once the host may give that to another (tellChild)
+                  (.Lock (.-endMu s))
+                  (let [g (hostGroup (.-pid c))]
+                    (set! (values r err) (syscall/Wait4 (.-pid c) (addr (.-ws c)) (bit-or opts syscall/WNOHANG) (addr (.-ru c))))
+                    (when (and (== r (.-pid c)) (or (.Exited (.-ws c)) (.Signaled (.-ws c))))
+                      (set! (.-pg c) g)))
+                  (.Unlock (.-endMu s)))))
+            (when (!= err nil)
+              (break)))
           (set! (.-n op) r)
           (set! (.-err op) err)
           (close (.-done op))
@@ -608,19 +621,23 @@ child is taken only once its end is noted (childEnded), so that no SIGCHLD is lo
 
 (go/method killGroup "killGroup is kill(2) of a process group, the program's own (0, or its number) or a child's: its children in it (a named limit: a
 child's own children are not seen), the vfork children that run, a vfork child's parents, and last itself, whose signal is taken as the
-call ends. -ESRCH for a group with none of them: crt sends to its own processes alone.
+call ends. -ESRCH for a group with none of them, whatever the signal: crt sends to its own processes alone. A stop while a vfork child runs is ENOSYS (down).
 " ^int64 [^{:tag (* Sys)} s ^int pid ^int sig]
-  (when (or (< sig 0) (> sig 64))
-    (return (- eINVAL)))
   (let [pg (groupPid (conv int64 pid))
         own (== pg (hostGroup 0))
         ^int64 r (- eSRCH)
         ^{:tag (slice int)} vs (zero (slice int))]
+    (when own
+      (when (or (< sig 0) (> sig 64))
+        (return (- eINVAL)))
+      (range [_ c (.-running s)]
+        (when (and (!= c (.-proc s)) (!= (.-on c) (.curTask s)) (.stops c sig)) ; before any is told
+          (return (- eNOSYS)))))
     (range [_ k (.children s)]
       (let [c (aget (.-procs s) k)]
         (when (and (!= (.-p c) nil) (== (.group s c) pg))
-          (when (== (syscall/Kill k (conv syscall/Signal sig)) nil)
-            (set! r 0)))))
+          (when [e (.tellChild s c sig)] (or (== e 0) (!= r 0))
+            (set! r e)))))
     (when (not own)
       (return r))
     (range [k c (.-running s)]
@@ -635,12 +652,23 @@ call ends. -ESRCH for a group with none of them: crt sends to its own processes 
         (.upward s q (fn ^int64 [] (.raise s sig)))))
     (return (.raise s sig))))
 
+(go/method tellChild "tellChild is sig sent to the host child c. One that startWait has reaped, while no wait4 of the program's has taken it, is a zombie to
+the program: 0, and nothing sent, its pid another process's by now perhaps.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* childProc)} c ^int sig]
+  (.Lock (.-endMu s))
+  (defer (.Unlock (.-endMu s)))
+  (when (!= (.-pg c) 0)
+    (when (or (< sig 0) (> sig 64))
+      (return (- eINVAL)))
+    (return 0))
+  (when [err (syscall/Kill (.-pid c) (conv syscall/Signal sig))] (!= err nil)
+    (return (eno err)))
+  0)
+
 (go/method killChild "killChild is kill(2) of a child process; false when pid is none of them.\n" [^{:tag (* Sys)} s ^int pid ^int sig] :results [int64 bool]
   (when [c (aget (.-running s) pid)] (and (!= c nil) (!= (.-on c) (.curTask s)))
     (return (.down s c sig 0 nil) true))
   (let [c (aget (.-procs s) pid)]
     (when (or (== c nil) (== (.-p c) nil))
       (return 0 false))
-    (when [err (syscall/Kill pid (conv syscall/Signal sig))] (!= err nil)
-      (return (eno err) true))
-    (return 0 true)))
+    (return (.tellChild s c sig) true)))

@@ -38,6 +38,9 @@ static void flags(void) {
   NO(EFAULT, syscall(SYS_pread64, fd, b, -1L, 0L));
   struct iovec v[2] = {{b, 3}, {b, -1UL}};
   NO(EINVAL, writev(fd, v, 2)), NO(EINVAL, readv(fd, v, 2)), v[1].iov_base = (void *)-4096L, v[1].iov_len = 8192, NO(EFAULT, writev(fd, v, 2));
+  int rd = open(F, O_RDONLY), wr = open(F, O_WRONLY);
+  NO(EBADF, syscall(SYS_write, rd, b, -1L)), NO(EBADF, syscall(SYS_read, wr, b, -1L)), v[1].iov_len = -1UL, NO(EBADF, writev(rd, v, 2)), NO(EBADF, readv(wr, v, 2));
+  NO(EBADF, syscall(SYS_pwrite64, rd, b, -1L, 0L)), NO(EBADF, syscall(SYS_pread64, wr, b, -1L, 0L)), close(rd), close(wr);
   CK(size(fd) == 10 && lseek(fd, 0, SEEK_CUR) == 10);
   struct pollfd p = {fd, POLLRDNORM, 0}, w = {fd, POLLWRNORM | POLLPRI, 0};
   CK(poll(&p, 1, -1) == 1 && p.revents == POLLRDNORM), CK(poll(&w, 1, -1) == 1 && w.revents == POLLWRNORM);
