@@ -19,6 +19,9 @@
 #                               BUILD's or CHECK's. Call it under ab_lock: it first removes the private files of builds whose
 #                               process is gone. A builder removes its key file before ab_build and writes it after: a crash between
 #                               them leaves no key over another build's executable.
+#   ab_sweep OUT                OUT.new.PID removed for each PID whose process is gone (a build killed), and any NAME.new.PID beside
+#                               OUT a day old whose process is gone (a killed build of another key): for a builder that names
+#                               its private file itself
 # AB_MUTANT, the control's mutants (test/gate/atomic-build-test.bash): in-place, BUILD given OUT itself; no-lock, ab_lock takes
 # no lock.
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1
@@ -41,7 +44,7 @@ ab_build() {
   local ab_o=$1 ab_b=$2 ab_c=${3:-} ab_n ab_s
   ab_n=$ab_o.new.$BASHPID
   [ "${AB_MUTANT:-}" != in-place ] || ab_n=$ab_o
-  local ab_f; for ab_f in "$ab_o".new.*; do [ -e "$ab_f" ] && ! kill -0 "${ab_f##*.}" 2>/dev/null && rm -f "$ab_f"; done
+  ab_sweep "$ab_o"
   rm -f "$ab_n"
   "$ab_b" "$ab_n"; ab_s=$?
   [ $ab_s != 0 ] || [ -z "$ab_c" ] || { "$ab_c"; ab_s=$?; }
@@ -49,4 +52,9 @@ ab_build() {
   if [ $ab_s = 0 ] && [ -f "$ab_n" ]; then mv -f "$ab_n" "$ab_o" || { rm -f "$ab_n"; return 1; }
   else rm -f "$ab_n"; [ $ab_s != 0 ] || ab_s=1; fi
   return $ab_s
+}
+ab_sweep() {
+  local ab_f
+  { for ab_f in "$1".new.*; do echo "$ab_f"; done; find "${1%/*}" -maxdepth 1 -name '*.new.[0-9]*' -mmin +1440 2>/dev/null; } |
+    while IFS= read -r ab_f; do [ -e "$ab_f" ] && ! kill -0 "${ab_f##*.}" 2>/dev/null && rm -f "$ab_f"; done; return 0
 }
