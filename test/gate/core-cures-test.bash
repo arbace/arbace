@@ -46,7 +46,10 @@ t=$(mktemp -d "$TMPDIR/core-cures-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 root=$here; . "$here/bin/lib/tools.bash"
 n=0 fail=0
 ok() { n=$((n + 1)); echo "ok   $1"; }
-no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
+no() { n=$((n + 1)); fail=1; echo "FAIL $1"; planted_missing_all; }
+# (fail-open-4-1224) a made-up checkout that misses a file says so under the FAIL it makes
+. "$here/test/gate/planted.bash"
+planted_missing_all() { local d; for d in "$t"/*/bin; do [ ! -d "$d" ] || planted_missing "${d%/bin}" "$t" || :; done; }
 fn() { sed -n "/^$1() {/,/^}/p" "$2"; }  # a shell function's text, to be run alone
 
 # ---- P1: core-kernel-flat

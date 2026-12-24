@@ -2674,10 +2674,27 @@
                             :else (recur (dec i) d)))))]
           (recur (str (subs t 0 b) (subs t (+ e 3)))))))))
 
+(def ^:private ^:dynamic *align-late*
+  "While a class template's implicit specialization is defined: takes attr-align's error of the class's own alignment, [temp.inst]/2: what
+  only names the specialization (a pointer to it) doesn't define it, so g++ says it where the class is needed complete."
+  nil)
+
+(defn- late-refusal!
+  "The checker: a variable's, a member's, a base's or an operand's type `t` needs its class complete: the refusal its specialization
+  kept (*align-late*), said once."
+  [t]
+  (when (and (checking?) *on-refusal* (map? t))
+    (let [u (abi/unq (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))]
+      (when (abi/class? u)
+        (when-let [e (:late-refusal (abi/cls (:id u)))]
+          (abi/update-cls! (:id u) dissoc :late-refusal)
+          (*on-refusal* e (:cx/late-node (ex-data e))))))))
+
 (defn- attr-align
   "The alignment the attribute nodes of declaration `n` give: the strictest of its alignas ([dcl.align]: a type's or a constant's) and
   GNU's aligned (without an argument the target's largest alignment, 16 on x86-64, as GCC documents it and clang's TargetInfo's
-  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1)."
+  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1). One that is negative, no power of
+  2 or past 2^28 is GCC's error (check_user_alignment), and none's (sizes-1224: alignas(4294967304) stood as it was)."
   [scope n]
   (when-let [as (seq (mapcat (fn [a] (if-let [[_ pat] (re-find #"(?s)^(.*?)\.\.\.\s*$" a)]
                                        (if-let [ss (when-let [h (:pack-scopes @hooks)] (h scope (distinct (re-seq #"[A-Za-z_]\w*" pat))))]
@@ -2687,10 +2704,18 @@
                              (concat (keep :_arg (filter #(= "AlignedAttr" (:kind %)) (:inner n)))
                                      (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
                                        (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16"))))))]
-    (apply max (for [[scope a] as]
-                 (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
-                           (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
-                           ((:const-bound @hooks) scope (list 'cpp/text a))))))))
+    (let [v (apply max (for [[scope a] as]
+                         (let [v (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
+                                           (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
+                                           ((:const-bound @hooks) scope (list 'cpp/text a))))
+                               bad (cond (zero? v) nil
+                                         (or (neg? v) (not= 1 (Long/bitCount v))) "is not a positive power of 2"
+                                         (> v 268435456) "exceeds maximum 268435456")]
+                           (if-not bad
+                             v
+                             (let [e (ex-info (str "codegen: requested alignment '" v "' " bad) {:codegen/refused :align :cx/late-node n})]
+                               (if *align-late* (do (*align-late* e) 0) (if (checking?) (do (when-not (header-node? n) (*on-refusal* e n)) 0) (throw e))))))))]
+      (when (pos? (long v)) v))))
 
 (defn- typedef-align
   "The alignment a typedef's own aligned attribute gives the type written `qt` (GNU's: the type has none, the name does), or nil."
@@ -3394,11 +3419,18 @@
   (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"always_inline" "__always_inline__"} (:_gnu %))) (:inner n))))
 
 (defn- noreturn-node?
-  "Whether a function declaration says it does not return ([[noreturn]], __attribute__((noreturn)); [dcl.attr.noreturn])."
+  "Whether a function declaration says it does not return ([[noreturn]], __attribute__((noreturn)); [dcl.attr.noreturn]).
+  (cpp-dead-case-1224: the native parser's node of a standard attribute begins at its name, `noreturn` without the brackets:
+  [[noreturn]] had not been seen, its calls not ended by unreachable as clang's are, nor a switch's case by
+  switch-ends?. The code generator's alone: the checker keeps the old pattern, blind to the standard spelling, and that no
+  longer matters there, since template.ae's noret-check! refuses every function as a non-returning pointer's argument, as g++
+  does (test/cpp/selftest/noreturn/; main's reviews of 01b248d004 and fd51800e90)"
   [n]
   (boolean (some #(and (= "NativeAttr" (:kind %))
                        (or (#{"noreturn" "__noreturn__"} (:_gnu %))
-                           (and (nil? (:_gnu %)) (re-find #"^\s*\[\[\s*(?:std\s*::\s*)?noreturn\b" (str (node-text %))))))
+                           (and (nil? (:_gnu %))
+                                (re-find (if (checking?) #"^\s*\[\[\s*(?:std\s*::\s*)?noreturn\b" #"^\s*(?:\[\[\s*)?(?:std\s*::\s*)?noreturn\b")
+                                         (str (node-text %))))))
                  (:inner n))))
 
 
@@ -3695,6 +3727,27 @@
                           (cond-> {:codegen/refused :template :cx/sure-drop true :cx/subst true}
                             (:cx-lambda-node c) (assoc :cx/node (:cx-lambda-node c))))))))))
 
+(defn- road-nx
+  "cpp-decltype-function-1224, the code generator: whether a function declared by a type spelled `qt` that is no function
+  declarator of its own is noexcept, by the road its type takes: decltype of a function's name (one function), that function's;
+  a typedef's or an alias's name of a function type, its own (:fn-nx, kept at its declaration); nil for any other spelling,
+  which noexcept-of reads. Its type's exception specification ([except.spec]/1) had been read off the name: `decltype(nf) u2;`
+  and `using A = decltype(nf); A u4;` had declared potentially-throwing functions (a typedef the parser sees through, `typedef
+  int F(int) noexcept; F g;`, never: its own type's spelling says noexcept)."
+  [scope qt]
+  (let [qt (str/trim (str qt))
+        id "(?:::\\s*)?[A-Za-z_]\\w*(?:\\s*::\\s*[A-Za-z_]\\w*)*"
+        ents (fn [s] (let [ps (mapv str/trim (remove str/blank? (str/split s #"::")))]
+                       (try (if (or (> (count ps) 1) (str/starts-with? s "::"))
+                              (lookup-qualified scope ps (str/starts-with? s "::"))
+                              (lookup scope (first ps)))
+                            (catch arbace.lang.ExceptionInfo _ nil))))]
+    (if-let [[_ nm] (re-matches (re-pattern (str "(?:decltype|__decltype)\\s*\\(\\s*(" id ")\\s*\\)")) qt)]
+      (let [ids (distinct (keep #(when (= :fn (:e %)) (:id %)) (ents nm)))]
+        (when (= 1 (count ids)) (boolean (:noexcept (fnd (first ids))))))
+      (when (re-matches (re-pattern id) qt)
+        (some #(when (and (= :type (:e %)) (contains? % :fn-nx)) (:fn-nx %)) (ents qt))))))
+
 (defn- declare-fn!
   "A function, method, constructor or destructor declaration (or definition) in `scope`; out-of-line definitions join
   their declaration. One whose trailing requires-clause is not satisfied is not declared (nil; P14 (b), G4)."
@@ -3861,7 +3914,9 @@
             (throw (ex-info "codegen: invalid constructor: its only parameter of its own class type" {:codegen/refused :decl :cx/node n})))
         ;; (cpp-def3: the noexcept-specifier's surely failing operand, kept for cx-nx-needed!)
         nx-e (atom nil)
-        nx-v (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of tscope qt))
+        nx-v (if-some [r (when-not (checking?) (road-nx tscope qt))]
+               r
+               (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of tscope qt)))
         ;; (cpp-def3, the checker: before C++17, a dynamic exception specification's type-ids resolved with the declaration
         ;; ([except.spec] of C++14, /2: each an adjusted type, no incomplete one): one naming a member of a type that is no class --
         ;; `throw(typename T::X)` for T = void -- is GCC's "'void' is not a class, struct, or union type", at the function:
@@ -4002,6 +4057,7 @@
         ;; definition; not a function template's specialization, nor a deleted function)
         _ (when (and (checking?) body (not (:explicitlyDeleted n)) (nil? *instantiating*) (not (header-node? n))
                      (not (when cid (let [c (abi/cls cid)] (or (:tmpl c) (:targs c))))))
+            (run! late-refusal! (cons (:ret (:ty f)) (:ps (:ty f))))
             (when-let [c (some cx-incomplete-cls (:ps (:ty f)))]
               (*on-refusal* (ex-info (str "codegen: parameter has incomplete type '" (:name c) "'") {:codegen/refused :incomplete}) n)))
         ;; (queue 518, the checker: [dcl.fct]/2, a parameter of type cv void other than a lone unnamed `(void)` without a default
@@ -4300,6 +4356,7 @@
   \"invalid use of incomplete type\", parse/crash49.C."
   [p]
   (when (checking?)
+    (when (abi/ptr? (:ty p)) (late-refusal! (:to (:ty p))))
     (when-let [c (and (abi/ptr? (:ty p)) (cx-incomplete-cls (:to (:ty p))))]
       (fail :incomplete "invalid use of incomplete type '" (:name c) "'"))))
 
@@ -4358,6 +4415,7 @@
   ;; (cpp-1123: a variable of an abstract class type, or an array of it, [class.abstract]/3)
   (when (and (checking?) (not= "extern" (:storageClass n)) (not (:extern n)))
     (cx-abstract! ty n (str "variable '" (:name n) "'")))
+  (when (and (checking?) (not= "extern" (:storageClass n)) (not (:extern n))) (late-refusal! ty))
   (when (and (checking?) (not= "extern" (:storageClass n)) (not (:extern n)) (abi/class? ty))
     (let [c (abi/cls (:id ty))]
       ;; (queue 497: a variable of a class declared with GNU's unavailable attribute, GCC's "'Foo' is unavailable")
@@ -4539,6 +4597,69 @@
            (if (= :str (:op a)) (assoc ty :n (inc (count (str-units a)))) ty))
          :else ty)))
 
+(defn- in-specialization?
+  "cpp-decltype-function-1224, the code generator: whether `scope` lies in a template's specialization, by its :path: a class
+  template's (the class's own scope, a member class's, a local class's), a function template's (its body's, :tinst) or a member
+  function's of a class that does -- where a declaration's function type may come through a template argument (fn-road-node)."
+  [scope]
+  (boolean (some (fn [p] (when (vector? p)
+                           (let [[k x] p]
+                             (case k
+                               :cls (or (some? (seq (:targs (abi/cls-peek x)))) false)
+                               :local (or (some? (:tinst x))
+                                          (when-let [c (abi/cls-peek (:cls x))]
+                                            (or (some? (seq (:targs c))) (when (:scope c) (in-specialization? (:scope c))))))
+                               nil))))
+                 (:path scope))))
+
+(defn- fn-road-node
+  "cpp-decltype-function-1224, the code generator: a declaration `n` of a variable, a static data member or a non-static data
+  member (VarDecl, FieldDecl) in `scope`, without an initializer, whose type is a function type by another road than a function
+  declarator of its own -- decltype of a function's name ([dcl.type.decltype]/1.3), a typedef or an alias of it, an alias
+  template's specialization, a member typedef: what the native parser cannot see through, a typedef of a function type it can --
+  is that function's declaration, [dcl.fct]/16 (C++23): the node as FunctionDecl, or CXXMethodDecl in a class, which clang makes
+  of it; nil otherwise. Before, `decltype(pf) u1;` had been a variable of one byte, called as a function. One that acquires its
+  function type through a type dependent on a template parameter is ill-formed, [temp.spec.general]/8 (`T m;` of A<int(int)>):
+  refused by name in a class template's specialization, `inst` true (declare-var!'s guard has the rest). A qualified one
+  redeclares a namespace's function (`decltype(nf) N::g;`, g++ 15.2 and clang++ 23 take it, main's run), and a class's member
+  is refused, an out-of-line member declaration that is no definition (both refuse it, \"must be a definition\"); its type
+  resolved in the scope declare-var! resolves it in. The main file's declarations alone, whose type is spelled with no
+  declarator of a pointer, reference or array. Its type resolved as the declaration's own path resolves it (declare-var!,
+  declare-class!'s member loop, the block's), an error of that resolution its error: not swallowed, which had left a class
+  template's specialization half declared, cached, and used without its member's refusal."
+  [scope n inst]
+  (when (and (not (checking?)) (#{"VarDecl" "FieldDecl"} (:kind n)) (string? (:name n)) (seq (:name n)) (not (:isBitfield n))
+             (nil? (init-kid n)) (not (header-node? n))
+             (not (re-find #"[*&\]]\s*$" (str (get-in n [:type :qualType])))))
+    (let [q (or (qualifier-before n) (qualifier-tid-before n) (expanded-qualifier n))
+          ;; (as declare-var!'s home: the qualifier's namespace or class, and the scope its type is resolved in)
+          e (when (seq q) (first (filter #(#{:ns :type} (:e %)) (lookup-qualified scope q))))
+          home (cond (empty? q) scope
+                     (= :ns (:e e)) (:scope e)
+                     (and e (abi/class? (:ty e))) (:scope (abi/cls-of (:ty e))))]
+      (when home
+        ;; (a placeholder for a deduced class type, `D d;` of D<int = ...>, that does not resolve is declare-var!'s, ctad-var:
+        ;; resolved here alone it had been "unknown type D"; asked only of a type that does not resolve, its error else rethrown,
+        ;; since ctad-template's own resolution of a qualifier swallows an instance's member error, `O<int(int)>::I i;` then
+        ;; "no default constructor for I")
+        (let [t (try (resolve-type (if (and (seq q) (not (identical? scope home))
+                                            (not (loop [s (:parent scope)] (cond (nil? s) false (identical? (:names s) (:names home)) true :else (recur (:parent s))))))
+                                     home scope)
+                                   (get-in n [:type :qualType]))
+                     (catch arbace.lang.ExceptionInfo x
+                       (if (and (empty? q) (ctad-template scope (or (:_ctad n) (get-in n [:type :qualType])))) nil (throw x))))]
+          (when (and (map? t) (abi/fn? (abi/unq t)))
+            (when inst
+              (fail :decl (if (= "FieldDecl" (:kind n)) "field '" "variable '") (:name n) "' declared with the function type '"
+                    (gcc-type-str t) "' in a template's specialization (ill-formed when the type comes through a template"
+                    " argument, [temp.spec.general]/8; one that does not, refused here too)"))
+            (when (and (seq q) (= :class (:kind home)))
+              (fail :decl "out-of-line declaration of a member must be a definition ('" (str/join "::" (conj (vec q) (:name n)))
+                    "', declared by its function type '" (gcc-type-str t) "')"))
+            (-> n
+                (assoc :kind (if (= :class (:kind scope)) "CXXMethodDecl" "FunctionDecl"))
+                (dissoc :init :_args :_ctad :_vla :constexpr :tls :_constinit :mutable :hasInClassInitializer))))))))
+
 (defn- declare-var!
   [scope n storage]
   (let [qt (get-in n [:type :qualType])
@@ -4574,6 +4695,14 @@
                                          qt))
         _ (cx-array-size! ty n)
         ty (complete-by-init ty n scope)
+        ;; (cpp-decltype-function-1224, the code generator: no variable has a function type -- a declaration that has one by a road
+        ;; of its own type is the function's, fn-road-node, before; one that reaches here, a variable template's specialization `T vt;`
+        ;; of vt<int(int)>, acquired it through a template argument, ill-formed by [temp.spec.general]/8: refused by name, where it
+        ;; had been a variable of one byte; or a header's, which fn-road-node leaves, refused so too)
+        _ (when (and (not (checking?)) (map? ty) (abi/fn? (abi/unq ty)))
+            (fail :decl "variable '" (:name n) "' declared with the function type '" (gcc-type-str ty) "'"
+                  " (ill-formed through a template argument, [temp.spec.general]/8; a header's declarator of such a"
+                  " type the code generator does not take as the function's)"))
         ^java.util.HashMap m (:names home)
         old (some #(when (= :var (:e %)) (:id %)) (.get m (:name n)))
         ;; (cpp-arrays-picks-1224: a redeclaration without a bound has its earlier declaration's, [dcl.array]/8: `extern int a[4];
@@ -5178,7 +5307,8 @@
 (defn- declare-class! [scope0 n]
   (or (cx-lazy-member-class! scope0 n)
       (cx-ondemand-member-class! scope0 n)
-  (let [;; (cpp-rt-own: an elaborated-type-specifier's class, `struct P *p;` a member of S, is declared in the smallest namespace or
+  (let [late (volatile! nil) ; (sizes-1224: *align-late*'s refusal, the class's own)
+        ;; (cpp-rt-own: an elaborated-type-specifier's class, `struct P *p;` a member of S, is declared in the smallest namespace or
         ;; block scope holding it, [basic.scope.pdecl]/7.2 (the parser's :_elab-decl, queue 505's mark, 8c2fa2b4d): libcpp's cpp_reader
         ;; `struct cpp_savedstate *savedstate;` and pch.cc's `struct cpp_savedstate { ... }` one class, two before, "no member definedhash")
         ;; (queue 505, the checker: the same rule, cx-elab-decl-scope; the code generator's since cpp-rt-own2)
@@ -5327,6 +5457,7 @@
       ;; (round 54, the checker: [class.mi]/3, a class named twice as a direct base: reported at the class, the later one dropped)
       (when (checking?)
         (let [bs (:bases (abi/cls id))
+              _ (doseq [b bs :when (:cls b)] (late-refusal! {:k :class :id (:cls b)}))
               dup (some (fn [[i b]] (when (and (:cls b) (not (:dependent b)) (some #(= (:cls b) (:cls %)) (take i bs))) b))
                         (map-indexed vector bs))]
           (when dup
@@ -5360,7 +5491,8 @@
                                            (distinct (re-seq #"[A-Za-z_]\w*" x))))]
                 :when (> (count lens) 1)]
           (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding an alignment-specifier" {:codegen/refused :pack :cx/node n}) n)))
-      (when-let [a (attr-align scope n)] (abi/update-cls! id assoc :align-attr a))
+      (when-let [a (binding [*align-late* (let [c (abi/cls id)] (when (and (seq (:targs c)) (not (:espec c))) #(vreset! late %)))] (attr-align scope n))]
+        (abi/update-cls! id assoc :align-attr a))
       ;; (cpp-silent-1224: GNU's ms_struct, the Microsoft bit-field layout, which abi/layout does not model: marked, a class of it
       ;; with bit-fields refused there by name; before, dropped and laid out as GCC's own, `struct {char a; int b : 4; char c;}` 4
       ;; bytes, not 12)
@@ -5377,7 +5509,10 @@
         (binding [*last-anon* (atom nil)
                   ;; (cpp-last-i: the member classes this specialization defines later, cx-ondemand-member-class!)
                   *cx-later-member-defs* (if-let [m (cx-later-member-defs id (kids n))] (merge *cx-later-member-defs* m) *cx-later-member-defs*)]
-        (doseq [k (kids n)]
+        (doseq [k0 (kids n)
+                ;; (cpp-decltype-function-1224: a data member's declaration whose type is a function type by a road of its own type,
+                ;; `decltype(nf) h;`, is a member function's, fn-road-node; refused by name in a class template's specialization)
+                :let [k (or (when (= "FieldDecl" (:kind k0)) (fn-road-node cs k0 (in-specialization? cs))) k0)]]
           ;; (queue 526, 518-1 (a), the checker: a member of a main-file class that is no template's specialization, refused by
           ;; the slice or the program, is dropped and its class goes on, as GCC drops an erroneous member declaration; its name
           ;; and its class's recorded (cx-dropped!), so that the cascades it leaves are not reported. Before, the refusal left
@@ -5565,6 +5700,7 @@
                                                          {:codegen/refused :bitfield-width :cx/node k})
                                                 k))
                               init (when (:hasInClassInitializer k) (if (:isBitfield k) (second (kids k)) (first (kids k))))]
+                          (late-refusal! ft)
                           (abi/update-cls! id update :fields conj (cond-> {:name (:name k) :ty ft :init init :access @access :i i :bits bits
                                                                             :anon (boolean (and (nil? (:name k)) (not bits)))
                                                                             ;; (queue 387: `mutable`, which the parser's FieldDecl carries and
@@ -5715,7 +5851,20 @@
                           (let [o (if nm (long o) (let [i (.indexOf ^String (text-of (:file l)) "{" (int o))] (if (neg? i) (long o) i)))]
                             (assoc-in n [:range :begin] (assoc l :offset o)))
                           n))))
-      (finish-class! id)
+      ;; (sizes-1224, the checker: a class of more than 2^63 - 1 bytes is GCC's error, the layout's refusal having ended the unit without
+      ;; a word; one with bit-fields, which the layout refuses from 2^60 bytes on, is not judged)
+      ;; (none where a member is past it itself, whose own error it is: template/array30.C, array32.C)
+      (try (finish-class! id)
+           (when-let [e @late] (abi/update-cls! id assoc (if (checking?) :late-refusal :layout-refusal) e))
+           (catch arbace.lang.ExceptionInfo e
+             (let [c (abi/cls id)
+                   ;; (nor in a class template's specialization, which a pointer names and g++ then never lays out: the refusal ends the unit)
+                   x (when (and (checking?) *on-refusal* (not (header-node? n)) (or (empty? (:targs c)) (:espec c)) (not-any? :bits (:fields c))
+                                (= (ex-message e) (str "codegen: the class " (:name c) " is too large for its layout"))
+                                (every? #(try (abi/size-of (:ty %)) true (catch ArithmeticException _ false) (catch arbace.lang.ExceptionInfo _ false)) (:fields c)))
+                       (ex-info (str "codegen: size of type '" (:name c) "' is too large") {:codegen/refused :size}))]
+               (when x (*on-refusal* x n)))
+             (throw e)))
       ;; (cpp-sema-rest, the checker: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, its
       ;; operand's names looked up once the class is complete -- the class's own members among them -- and, the class no
       ;; template, its sure error the program's then, used or not: cpp0x/noexcept54.C's `noexcept(noexcept(swap(get(), get())))`
@@ -6039,7 +6188,10 @@
                       (doseq [k (kids n)] (declare-node! s k)))
     "LinkageSpecDecl" (let [s (assoc scope :extern-c (= "C" (:language n)))] (doseq [k (kids n)] (declare-node! s k)))
     ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl") (let [r (declare-fn! scope n)] (cx-default-args! scope n) r)
-    "VarDecl" (binding [*cx-decl-qt* (when (checking?) (get-in n [:type :qualType]))] (declare-var! scope n :global))
+    "VarDecl" (if-let [f (fn-road-node scope n (in-specialization? scope))]
+                ;; (cpp-decltype-function-1224: a function's declaration by its type alone, `decltype(pf) u1;`)
+                (declare-node! scope f)
+                (binding [*cx-decl-qt* (when (checking?) (get-in n [:type :qualType]))] (declare-var! scope n :global)))
     "CXXRecordDecl" (declare-class! scope n)
     "EnumDecl" (declare-enum! scope n)
     ("TypedefDecl" "TypeAliasDecl")
@@ -6109,7 +6261,12 @@
                 ;; (fault-classes-1223: the alignment GNU's aligned gives the name, a member's or variable's declared with it;
                 ;; a typedef of the name has it too)
                 (seq (:inner n)) (as-> e (if-let [a (attr-align scope n)] (assoc e :talign a) e))
-                true (as-> e (if-let [a (when-not (:talign e) (typedef-align scope qt))] (assoc e :talign a) e)))))
+                true (as-> e (if-let [a (when-not (:talign e) (typedef-align scope qt))] (assoc e :talign a) e))
+                ;; (cpp-decltype-function-1224, the code generator: a function type's name keeps whether its type is noexcept,
+                ;; [except.spec]/1, for a function declared by that name alone, `using A = decltype(nf); A g;`: road-nx)
+                (not (checking?)) (as-> e (if (and (map? (:ty e)) (abi/fn? (abi/unq (:ty e))))
+                                            (assoc e :fn-nx (boolean (if-some [r (road-nx scope qt)] r (noexcept-of scope qt))))
+                                            e)))))
       (cx-typedef-redecl! scope n))
     "NamespaceAliasDecl" (let [t (node-text n)
                                [_ target] (re-find #"=\s*([^;]+);?\s*$" (or t ""))
@@ -10739,6 +10896,11 @@
         ;; `void (*p4)(int) = &err<int>;`)
         _ (when (and (checking?) (= :fnaddr (:op e)) (nil? (:fn e)) (:tset e) (empty? (:fns (:tset e))) (:targs-text (:tset e))
                      (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
+            ;; (cpp-dead-case-1224, the checker: and its written arguments surely failing every template, as `bar<g>` without &
+            ;; above: GCC's "no matches converting function 'bar' to type 'void (*)()'" for `&bar<g>`; test/cpp/selftest/noreturn/)
+            (when-let [x (and (:fnaddr-explicit-sure-drop @hooks) ((:fnaddr-explicit-sure-drop @hooks) (:tset e)))]
+              (fail :overload "no matches converting function '" (or (:name (:tset e)) "") "' to " (or (:cx/target (ex-data x)) "the pointer's type")
+                    " (" (str/replace (.getMessage ^Exception x) #"^codegen: " "") ")"))
             (when-let [h (:fnaddr-sure-none? @hooks)]
               (when (h (:tset e) (:to (abi/unq t)))
                 (fail :overload "no matches converting function '" (or (:name (:tset e)) "") "' to the pointer's function type"))))
@@ -13341,11 +13503,26 @@
   subobject initialized by `bfid` with the parameters forwarded and the other subobjects default-initialized (as an
   implicit default constructor's, their default member initializers), analyze-implicit!'s :inh-from. Mangled as Itanium
   §5.1.4.3's inheriting constructor (CI1/CI2 and the base's name, abi/unqualified-name), as clang emits it at -O0. It is no
-  member of the class's :ctors: the base constructor stays the candidate overload resolution sees."
+  member of the class's :ctors: the base constructor stays the candidate overload resolution sees.
+  cpp-inherit-virtual-1224: inherited through a virtual base, the last on the way to the class whose constructor it is
+  ([class.inhctor.init]/1, CWG 2504), :inh-vb {:base V :fn g}: V constructed by `g`, V's constructor or V's inheriting one,
+  with the arguments, by the complete object's constructor (CI1), as clang's; the base-object one (CI2) takes no arguments
+  (clang's CodeGenTypes::inheritingCtorHasParams, Itanium's mangling the same) and a base between calls its own CI2 without
+  them, a virtual one among them named in :mid {V' g'} for the complete object to call. A variadic constructor so inherited is refused by name: clang's CodeGen does not compile it."
   [id bfid]
   (or (get-in (abi/cls id) [:inheriting bfid])
       (let [b (fnd bfid)
             c (abi/cls id)
+            ;; (the deepest such base: a virtual base's own :inh-vb first -- `W : virtual V { using V::V; }` over `V : virtual B
+            ;; { using B::B; }` constructs B by B(args) and V by its CI2, where V's constructor had been taken and B(7) dropped:
+            ;; a58e's reading of c02d77a581; the virtual bases between, :mid, each by its inheriting constructor's CI2, so that
+            ;; `Y : W { using W::W; }` over them constructs V too, as g++ does, where V has no default constructor)
+            bv (some #(and (= (:cls b) (:cls %)) (:virtual %)) (:bases c))
+            vb (if-let [in (:inh-vb b)]
+                 (cond-> in bv (assoc-in [:mid (:cls b)] bfid))
+                 (when bv {:base (:cls b) :fn bfid}))
+            _ (when (and vb (:va (:ty b)) (not (checking?)))
+                (fail :virtual "a variadic constructor of " (:name (abi/cls (:cls b))) " inherited through a virtual base (clang does not compile it)"))
             fid (next-id)
             f (merge {:id fid :name (:name c) :kind :ctor :cls id :ty (:ty b) :implicit :ctor :inline true
                       :path (conj (vec (:path c)) [:cls id]) :scope (:scope c) :def-scope (:scope c) :linkage :cpp
@@ -13354,6 +13531,7 @@
                       ;; (cpp-s4: mangled by the class whose constructor it inherits in the end, Itanium §5.1.4.3, as
                       ;; clang names _Move_assign_base's `CI2 _Variant_storage`, which calls _Copy_assign_base's of the same)
                       :inh-name (or (:inh-name b) (:cls b))}
+                     (when vb {:inh-vb vb})
                      (when (:tinst b) {:tinst (:tinst b)})
                      ;; (cpp-rt-own3: an internal class's inheriting constructor internal, as implicit-fn!'s members: format.cc's
                      ;; __uniq_ptr_data<(anonymous)::__encoding, ...>'s CI2 __uniq_ptr_impl, written linkonce_odr before)
@@ -13367,14 +13545,19 @@
 (defn- inherit-through!
   "cpp-s4: the inheriting constructor of class `id` for the base constructor `g`, `g`'s class a direct base of `id` or
   an indirect one whose constructors the bases between inherit ([class.inhctor.init]/1, each base's inheriting
-  constructor made in turn)."
+  constructor made in turn).
+  cpp-inherit-virtual-1224 (a58e's second reading of 41f4b08e29): at each step the base a using-declaration of the class names
+  (:inherits-ctors), not the first with `g`'s class above it -- `struct R : Q, W { using W::W; }` with Q and W both over B had
+  given Q the inheriting constructor and W its default one, Q() never run (older than the branch, without `virtual` too)."
   [id g]
   (let [gc (:cls (fnd g))
         below? (fn below? [c] (or (= c gc) (some #(below? (:cls %)) (:bases (abi/cls c)))))
-        bs (map :cls (:bases (abi/cls id)))]
-    (if (some #{gc} bs)
+        nms (:inherits-ctors (abi/cls id))
+        bs (map :cls (:bases (abi/cls id)))
+        named (filter #(contains? nms (:name (abi/cls %))) bs)]
+    (if (some #{gc} named)
       (inheriting-ctor! id g)
-      (let [b (or (first (filter below? bs)) (fail :overload "an inherited constructor's base"))]
+      (let [b (or (first (filter below? named)) (fail :overload "an inherited constructor's base"))]
         (inheriting-ctor! id (inherit-through! b g))))))
 
 (defn- cx-inh-report!
@@ -13488,12 +13671,13 @@
         ;; (cpp-s4: inherited transitively, a base's constructors that it inherits itself, [namespace.udecl]/3 and
         ;; [class.inhctor.init]/1: variant's _Move_assign_base, _Copy_assign_base, _Move_ctor_base and _Copy_ctor_base each
         ;; `using _Base::_Base;` down to _Variant_storage's)
+        ;; (cpp-inherit-virtual-1224: and through a virtual base, the code generator's too, inheriting-ctor!'s :inh-vb)
         inh-of (fn inh-of [cid seen]
                  (when (and (seq (:inherits-ctors (abi/cls cid))) (not (contains? seen cid)))
                    (let [nms (:inherits-ctors (abi/cls cid))]
                      (vec (for [b (:bases (abi/cls cid))
                                 :let [bc (:cls b)]
-                                :when (and (contains? nms (:name (abi/cls bc))) (or (checking?) (not (:virtual b))))
+                                :when (contains? nms (:name (abi/cls bc)))
                                 fid (concat (concat (ctor-candidates bc) (when-let [h (:ctor-candidates @hooks)] (h bc args)))
                                             (when-not (checking?)
                                               (inh-of bc (conj seen cid))))
@@ -15939,6 +16123,7 @@
                 o))
             o)
         obj (if (:isArrow n) (deref-node o) o)
+        _ (late-refusal! (abi/non-ref (:ty obj)))
         cid (class-id (:ty obj))
         nm (:name n)
         ;; (cpp-sema-rest (2), the checker: `o.operator int()` names the conversion functions of o's class and its bases whose
@@ -17701,6 +17886,7 @@
       (fail :type (if (:sizeOmitted n) "creating array of template placeholder type '" "invalid use of placeholder type '") nm "' in a new-expression")))
   (let [t (resolve-type (:scope ctx) (get-in n [:type :qualType]))
         et (:to t)
+        _ (late-refusal! et)
         ks (kids n)
         ;; (cpp-sema-types, the checker: [expr.new]/5, when the allocated object is an array -- the type-id or new-type-id denotes
         ;; an array type, a parenthesized `new (int[2])` or a typedef's `new A` -- the new-expression yields a pointer to the array's
@@ -19722,7 +19908,10 @@
                                                      (when (and (empty? (:fns e)) (cx-p2564?)) (fn-matching e nil))
                                                      ;; (cpp-sema-tmpl, the checker: [temp.arg.explicit]/4 (DR 115), the same in every
                                                      ;; standard: `&id<long>` of one template is that specialization)
-                                                     (when-let [h (and (checking?) (empty? (:fns e)) (seq (:tmpls e)) (:targs-text e) (:fnaddr-explicit-specs @hooks))]
+                                                     ;; (cpp-decltype-function-1224: the code generator's too, no object's set, a member's pointer the qualified
+                                                     ;; path's: `&g<false>` and `&h<int>` had been :fnaddr of no function, refused "codegen: lvalue")
+                                                     (when-let [h (and (or (checking?) (not (:obj e)))
+                                                                       (empty? (:fns e)) (seq (:tmpls e)) (:targs-text e) (:fnaddr-explicit-specs @hooks))]
                                                        (let [r (distinct (h e))]
                                                          ;; (a function no non-static member: `&S::f<int>` of a member template is a
                                                          ;; pointer to member, its own path)
@@ -19739,6 +19928,10 @@
                                              ;; (cpp-sema-misc, the checker: the address of templates alone, `&g`, its set kept for the
                                              ;; target type's deduction, [over.over]/2: convert-scalar's)
                                              (and (checking?) (nil? f) (seq (:tmpls e)) (nil? (:targs-text e)) (not (:obj e))) (assoc :set e)
+                                             ;; (cpp-decltype-function-1224, the code generator: a set of templates whose template-id names
+                                             ;; no one specialization, or no template-id, kept for the target type's deduction, [over.over]/2
+                                             ;; with [temp.deduct.funcaddr]: `int (*p)(int) = &h;` had been refused "codegen: lvalue")
+                                             (and (not (checking?)) (nil? f) (seq (:tmpls e)) (not (:obj e))) (assoc :set e)
                                              (and (checking?) (empty? (:tmpls e)) (= 1 (count (distinct (:fns e))))) (assoc :one true)))
                       ;; (queue 602, the checker: [expr.unary.op]/3, the operand an lvalue: an xvalue none, GCC's "taking address
                       ;; of rvalue", cpp0x/rv-lvalue-req.C's &declval<int>())
@@ -20702,6 +20895,7 @@
               (when (incomplete-type? (abi/non-ref t)) (fail :incomplete "invalid application of " (:name n) " to an incomplete type"))
               (when (and (map? x) (cx-bitfield-lv? x)) (fail :sizeof-operand "invalid application of " (:name n) " to a bit-field")))
           t (abi/non-ref t)
+          _ (late-refusal! t)
           ;; (cpp-sema-inst: such a specialization named now makes an incomplete instance marked :cx-sure-incomplete, incomplete-
           ;; instance!, judged as its refusal was, in a function template's body too)
           _ (when-let [c (and at (checking?) (not (cx-subst?)) (not (header-node? n))
@@ -21799,7 +21993,17 @@
     (enter! (:scope ctx) (:name d) {:e :var :id gid})
     {:s :null}))
 (defn- decl-stmt [ctx n]
-  (vec (mapcat #(if (vector? %) % [%]) (for [d (kids n)]
+  (vec (mapcat #(if (vector? %) % [%]) (for [d0 (kids n)
+                                             ;; (cpp-decltype-function-1224: a block-scope declaration whose type is a function type by a
+                                             ;; road of its own type, `decltype(nf) e2;`, is a function's, fn-road-node; refused by name in
+                                             ;; a template's specialization: a function template's, a class template's member's, a member
+                                             ;; class's or a local class's, in-specialization?)
+                                             :let [d (or (when (= "VarDecl" (:kind d0))
+                                                           (fn-road-node (:scope ctx) d0
+                                                                         (let [f (some-> (:fn-id ctx) fnd)]
+                                                                           (boolean (or (:tinst f) (some-> (:cls f) abi/cls :targs seq)
+                                                                                        (in-specialization? (:scope ctx)))))))
+                                                         d0)]]
          (case (if (and (not (checking?)) (block-extern? d)) :block-extern (:kind d))
            :block-extern (extern-local! ctx d)
            ;; a structured binding declaration: e's declaration and the tuple-like bindings' variables
@@ -22805,7 +23009,9 @@
        ;; the virtual bases, which the complete object's constructor initializes ([class.base.init]/7)
        :vbases (vec (for [v (abi/vbases-init cid)]
                       (let [t {:k :class :id v}]
-                        {:base v :init (if (contains? given [:base v]) (init-of t (get given [:base v])) (base-default-init t ctx f))})))
+                        {:base v :init (cond (contains? (:pre-inits f) v) (get (:pre-inits f) v)
+                                             (contains? given [:base v]) (init-of t (get given [:base v]))
+                                             :else (base-default-init t ctx f))})))
        :fields (vec (for [fl (:fields c)]
                       (let [x (get given [:field (:name fl)])]
                         {:field (:i fl) :at (get at-of [:field (:name fl)])
@@ -23387,10 +23593,25 @@
     ;; default constructor initializes them)
     (if-let [bfid (:inh-from f)]
       (let [b (fnd bfid)
-            args (mapv (fn [pid] (let [n (var-node pid)] (if (= :ref (:k (:ty (var* pid)))) n (assoc n :cat :xv)))) pids)
-            bi {:i :ctor :fn bfid :args (call-args b args ctx)}]
+            ;; (cpp-inherit-virtual-1224: a parameter of class type by value handed on as the same object, no copy or move, as
+            ;; clang's EmitDelegateCallArg and g++ pass it -- `N n(K(7), 8)` had printed K(7) Km(207) B(207,8): forwarded-param)
+            args (mapv (fn [pid] (let [n (forwarded-param pid)]
+                                   (cond (= :param-obj (:op n)) n
+                                         (= :ref (:k (:ty (var* pid)))) n
+                                         :else (assoc n :cat :xv))))
+                       pids)
+            bi {:i :ctor :fn bfid :args (call-args b args ctx)}
+            ;; (cpp-inherit-virtual-1224: through a virtual base V, :inh-vb, V by its constructor with the arguments, the
+            ;; complete object's (ctor-inits' :vbases), and a base between by its inheriting constructor's CI2, no argument)
+            vb (:inh-vb f)
+            ;; (the virtual bases between, :mid, by their CI2, no argument too)
+            pre (cond (nil? vb) {(:inh-base f) bi}
+                      (= (:base vb) (:inh-base f)) {(:inh-base f) bi}
+                      :else (merge (into {} (for [[m mf] (:mid vb)] [m {:i :ctor :fn mf :args []}]))
+                                   {(:inh-base f) {:i :ctor :fn bfid :args []}
+                                    (:base vb) {:i :ctor :fn (:fn vb) :args (call-args (fnd (:fn vb)) args ctx)}}))]
         (binding [*cutoff* Long/MAX_VALUE]
-          (upd-fn! fid assoc :tinits (ctor-inits ctx (assoc f :inits [] :pre-inits {(:inh-base f) bi})))))
+          (upd-fn! fid assoc :tinits (ctor-inits ctx (assoc f :inits [] :pre-inits pre)))))
     (do
     ;; (queue 499: a subobject's deleted or inaccessible destructor, cx-sub-dtor!)
     (cx-sub-dtor! f cls)

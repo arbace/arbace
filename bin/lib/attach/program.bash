@@ -31,6 +31,12 @@
 #                          main host's, under bin/heavy-lock), its path printed
 #   attach_path CROP       the store's program at the checkout's key, printed; 1 with the message when the store has none
 #   attach_resources CROP  the files CROP's reader opens as resources (Java's pack), copied into src/ by attach_copy
+#   attach_lazy CROP       the namespaces CROP's reader resolves at a read (requiring-resolve), which its loads do not show: loaded
+#                          with the server's by attach_copy, so that the program holds them (a compiled program finds no file of
+#                          the checkout, CR10-A30)
+#   attach_left CROP       the namespaces the server's sources name and no read of the server's needs, `NS REASON` a line
+#   attach_named CROP LOADS SRCDIR  the control: every namespace of no base that a loaded file names in quotes is in SRCDIR or in
+#                          attach_left, else named and status 1
 #   attach_built CROP DIR  the executables CROP's reader runs, built at their keys (JavaScript's jsi), into DIR/src/ as resources
 #   attach_loads LIST      the namespaces LIST's (a file, one a line) load, required in order on the tools' host as host_compile
 #                          requires the embedded ones (ARBACE_PATH_FIRST, no compiled loader, no image): `STEP NS PATH CROP`,
@@ -105,7 +111,7 @@ EOS
 attach_copy() {
   local crop=$1 d=$2 t srcs ex step ns p cp s g sb n=0 m=0 bad=0
   t=$(mktemp -d "${TMPDIR:-$root/.tmp/tmp}/attach-copy.XXXXXX") || return 1
-  printf '%s\n' arbace.main arbace.attach arbace.attach.server "arbace.attach.$crop" > "$t/nss"
+  printf '%s\n' arbace.main arbace.attach arbace.attach.server "arbace.attach.$crop" $(attach_lazy "$crop") > "$t/nss"
   # every file the loads read, namespaces and the files a namespace loads with `load` alike (RT.load's ARBACE_LOADED_LOG:
   # repr/rust's parse.ae loads parse/expr, pat and item; queue 790)
   : > "$t/loaded"
@@ -148,12 +154,62 @@ attach_copy() {
     mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
     r=$((r + 1))
   done
+  # what the loads do not show (cr10-compiled-1224): a namespace a loaded file resolves only at a read
+  attach_named "$crop" "$t/loaded" "$d/src" "$ex" || bad=1
   rm -rf "$t"
   # the executables its reader runs, built at their keys (attach_built: JavaScript's jsi, queue 792)
   local x=0
   if [ $bad = 0 ]; then x=$(attach_built "$crop" "$d") || bad=1; fi
   [ $bad = 0 ] || { echo "attach: the program of $crop refused (CR10-A28 (a))" >&2; return 1; }
   echo "attach: $crop's program: $n files of arbace_crop_paths or of no base copied into src/$( [ $m = 0 ] || echo ", and $m files they load")$( [ $r = 0 ] || echo ", and $r resource files")$( [ "${x:-0}" = 0 ] || echo ", and $x executables its reader runs")" >&2
+}
+
+# Haskell's: the command line's and the pragmas' flags, the messages, the Haddock pass. MLIR's: the ODS predicates, the defs'
+# invariants and the verifier's type printer with the canonical printer's normal forms (the messages), LLVM's data layouts
+attach_lazy() {
+  case $1 in
+    haskell) echo arbace.repr.haskell.fileargs arbace.repr.haskell.errors arbace.repr.haskell.haddock ;;
+    mlir) echo arbace.mlir.preds arbace.mlir.def-invariants arbace.mlir.verify arbace.repr.mlir.asmprinter arbace.mlir.llvm-import.datalayout ;;
+  esac
+}
+
+attach_left() {
+  # the client's and the server's own tables name every crop's adapter, and the client the check
+  echo "arbace.attach.* the other crops' adapters and the check"
+  case $1 in
+    go) echo "arbace.go.table the writer of the dumper's Go forms (arbace.repr.go.parse/layout-text), a tool's" ;;
+    java) echo "arbace.repr.java.javac-read javac's half, loaded only where javac's classes are" ;;
+    jvm) echo "arbace.repr.jvm.frames bin/repr-jvm print --frames" ;;
+    mlir) echo "arbace.mlir.diag the round trip's judge (arbace.repr.mlir/check-section)"
+          echo "arbace.repr.mlir.irdl dialects an --irdl-file gives, a tool's option"
+          echo "arbace.repr.mlir.bytecode mlir-opt's and mlir-translate's command lines"
+          echo "arbace.mlir.lit.shell the same command lines" ;;
+  esac
+}
+
+attach_named() {
+  local crop=$1 loaded=$2 src=$3 ex=$4 left sb n p l st=0
+  left=$(attach_left "$crop" | cut -d' ' -f1)
+  while read -r sb; do
+    [[ $sb == arbace/* && -f $root/$sb.ae ]] || continue
+    # the files the program copies, and the crop's own in the base (repr/go's, repr/c's ...)
+    [ -e "$src/$sb.ae" ] || [[ $sb == arbace/repr/$crop/* || $sb == arbace/repr/$crop ]] || continue
+    while read -r n; do
+      p=arbace/$(echo "${n#arbace.}" | tr . / | tr - _).ae
+      [ -f "$root/$p" ] && [ ! -e "$src/$p" ] || continue
+      attach_of_no_base "$p" "$ex" || continue
+      while read -r l; do [[ $n == $l ]] && continue 2; done <<< "$left"
+      echo "attach: $crop's server: $sb.ae names $n, which its loads do not load and no base holds: a read that resolves it would fail in the program (attach_lazy, or attach_left with the reason)" >&2; st=1
+    done < <(grep -v '^[[:space:]]*;' "$root/$sb.ae" | grep -oE "('|\(quote |\(symbol \")arbace\.[a-z0-9_.*-]+" | sed 's/^.*arbace\./arbace./; s/[.]$//' | LC_ALL=C sort -u)
+  done < <(LC_ALL=C sort -u "$loaded")
+  return $st
+}
+
+# attach_of_no_base PATH EXCLUDED: whether no base embeds PATH, a file of arbace_crop_paths or of arbace.j2g.embed/excluded
+attach_of_no_base() {
+  local g
+  for g in "${arbace_crop_paths[@]}"; do [[ $1 == $g ]] && return 0; done
+  [ "$(attach_unembedded "$1" "$2")" != - ]
 }
 
 # attach_built CROP DIR: the executables CROP's reader runs, which no base embeds and the checkout builds (queue 792, CR10-JS2),
@@ -244,7 +300,8 @@ attach_build() {
   t0=$(date +%s)
   echo "attach: build: bin/arbace-go --build-program $prog (crop $crop, key $k; log $log)" >&2
   mkdir -p "$d"
-  (cd "$root" && bin/arbace-go --build-program "$prog" -o "$d/attach-$crop.new") > "$log" 2>&1; st=$?
+  # ARBACE_ROOT: c2j loads the namespaces in the program's directory, and MLIR's read their tables at load (§17.13)
+  (cd "$root" && ARBACE_ROOT=$root bin/arbace-go --build-program "$prog" -o "$d/attach-$crop.new") > "$log" 2>&1; st=$?
   echo "attach: build: exit $st in $(( $(date +%s) - t0 )) s" >> "$log"
   [ $st = 0 ] && [ -x "$d/attach-$crop.new" ] || { tail -20 "$log" >&2; echo "attach: build failed ($log)" >&2; return 1; }
   # review 813's L3: the key read again after the build; a checkout that moved during it is not stored under the first key
