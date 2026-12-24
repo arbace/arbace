@@ -474,3 +474,13 @@ trait T {} struct F<'a, 'b, X: ?Sized + 'a + 'b> { x: &'a i32, y: &'b i32, t: Bo
 // rf: fault rf-object-lifetimes
 #![allow(warnings)]
 trait F<'f>: 'f {} trait B<'b>: 'b {} trait Z<'f, 'b>: F<'f> + B<'b> {} struct S<'f, 'b> { x: dyn Z<'f, 'b> } fn main() { }
+//# lt-x-e0316-same-name
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn f<F>(g: F) where for<'a> F: for<'a> Fn(&'a u8) {} fn main() { } //~ E0316 E0496
+//# lt-x-e0637-where-ref
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn f<T>() where &T: Copy {} fn main() { } //~ E0637
