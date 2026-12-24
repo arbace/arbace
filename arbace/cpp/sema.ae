@@ -1757,7 +1757,7 @@
              ;; type outside a member function's declaration (typeid's operand, a pointer or a reference to it formed))
              (and (checking?) (:const (meta f))) (assoc :cq true)
              (:volatile (meta f)) (assoc :vq true)
-             (and (checking?) (:cpp/ref (meta f))) (assoc :refq (if (= :&& (:cpp/ref (meta f))) "&&" "&")))))
+             (:cpp/ref (meta f)) (assoc :refq (if (= :&& (:cpp/ref (meta f))) "&&" "&")))))
       ;; (cpp-rt-own: an elaborated-type-specifier's name is looked up ignoring the names that are no types, [basic.lookup.elab]/1:
       ;; libcpp's traditional.cc, `struct block *block;` then `block = (struct block *) (exp + macro->count);`, the variable had
       ;; hidden the class, "unknown type block")
@@ -1910,7 +1910,7 @@
                        ;; (CX12, the checker: a volatile member function's type)
                        u (if (and (abi/fn? u) (or (:v u) (:volatile (meta (nth f 2))))) (-> u (dissoc :v) (assoc :vq true)) u)
                        ;; (and its ref-qualifier, [dcl.fct]/4)
-                       u (if-let [r (when (and (checking?) (abi/fn? u)) (:cpp/ref (meta (nth f 2))))] (assoc u :refq (if (= r :&&) "&&" "&")) u)
+                       u (if-let [r (when (abi/fn? u) (:cpp/ref (meta (nth f 2))))] (assoc u :refq (if (= r :&&) "&&" "&")) u)
                        ;; (cpp-rt-own4, the code generator: a non-throwing member function's type, noexcept part of the type since
                        ;; C++17 ([except.spec]/1 with [dcl.fct]/1), as mptr-fn-node's &C::f: <type_traits>' __call_is_nt over `long
                        ;; (Z::*)() const noexcept`, mangled KDoF..E, abi's)
@@ -9820,7 +9820,7 @@
 (defn mptr-fn-node [fid]
   (let [f (fnd fid)]
     {:op :mptr-fn :fn fid :ty {:k :mptr :cls (:cls f) :to (cond-> (:ty f) (:cq f) (assoc :cq true) (:vq f) (assoc :vq true)
-                                                              (and (checking?) (:refq f)) (assoc :refq (:refq f))
+                                                              (:refq f) (assoc :refq (:refq f))
                                                               ;; (cpp-rt-own4, the code generator: a noexcept member function's type is
                                                               ;; noexcept since C++17, [except.spec]/1, abi's Do)
                                                               (and (not (checking?)) (:noexcept f) (>= (long *cxx-year*) 17)) (assoc :nx true))} :cat :pr}))
@@ -10593,7 +10593,9 @@
       (cast-node e :noop to)
       (and (abi/mptr? to) (abi/mptr? from) (abi/derived-from? (:cls to) (:cls from)))
       (do (when-not explicit? (asked-bases! to from))
-      {:op :mptr-adj :e e :off (second (abi/base-path (:cls to) (:cls from))) :ty to :cat :pr})
+      (let [off (second (abi/base-path (:cls to) (:cls from)))]
+        ;; (cpp-diff-5-1224: a named member's, `int L::*p = &L::d` of K's d, a constant)
+        (if (= :mptr-data (:op e)) (assoc e :off (+ (long (:off e)) (long off)) :ty to) {:op :mptr-adj :e e :off off :ty to :cat :pr})))
       ;; (cpp-diff-1223: [expr.static.cast]/12, the inverse, D's member pointer to its base B's, B no virtual base)
       (and explicit? (abi/mptr? to) (abi/mptr? from) (abi/derived-from? (:cls from) (:cls to)))
       {:op :mptr-adj :e e :off (- (long (second (abi/base-path (:cls from) (:cls to))))) :ty to :cat :pr}
@@ -15067,7 +15069,7 @@
             mt (abi/unq (:ty m))
             ;; (CX12, the checker: [expr.mptr.oper]/6, a ref-qualified member function's pointer and the object's category;
             ;; C++20's const & taking an rvalue too)
-            _ (when (and (checking?) (abi/fn? (:to mt)))
+            _ (when (and (judging?) (abi/fn? (:to mt)))
                 (let [rq (:refq (:to mt)) lv (= :lv (:cat obj))]
                   ;; (cpp-sema-rest3: const alone, not const volatile, and only from C++20 (P0704R1): [expr.mptr.oper]/6 of C++11-C++17
                   ;; takes no rvalue for any & one; cpp2a/ptrmem1.C)
@@ -19397,12 +19399,19 @@
                         ;; create pointer to reference member 'A<0>::i'", template/ptrmem17.C)
                         (when (and (checking?) (abi/ref? (:ty f)))
                           (fail :mptr-ref "cannot create pointer to reference member '" (:name f) "'"))
-                        (cond-> {:op :mptr-data :off (+ (long (second (abi/base-path qc (:cls e)))) (abi/field-offset (:cls e) (:i e)))
-                                 :ty {:k :mptr :cls qc :to (:ty f)} :cat :pr
+                        ;; (cpp-diff-5-1224, the code generator: [expr.unary.op]/4, the class whose direct member it is, `&L::d` of an
+                        ;; inherited d a K's: `R C::*` had matched with C = L)
+                        (cond-> {:op :mptr-data :off (+ (long (if (checking?) (second (abi/base-path qc (:cls e))) 0)) (abi/field-offset (:cls e) (:i e)))
+                                 :ty {:k :mptr :cls (if (checking?) qc (:cls e)) :to (:ty f)} :cat :pr
                                  ;; (cpp-diff-3-1223: the member, for a template argument's identity, template.ae's nttp-arg)
                                  :member [(:cls e) (:i e)]}
                           ;; (cpp-ce2, the checker: the member for the constant evaluator, ce-eval's :mptr-data)
                           (checking?) (assoc :cx-cls (:cls e) :cx-i (:i e))))
+               ;; (cpp-diff-5-1224, the code generator: a member of an anonymous union, a member of the class around it, [class.union.anon]/1)
+               :indirect (when-not (checking?)
+                           (let [ch (:chain e) [k i] (peek (vec ch))]
+                             {:op :mptr-data :off (reduce + (map (fn [[c i]] (long (abi/field-offset c i))) ch))
+                              :ty {:k :mptr :cls (ffirst ch) :to (:ty (nth (:fields (abi/cls k)) i))} :cat :pr}))
                :fn (let [fs (mapv :id (filter #(= :fn (:e %)) es))
                          ms (filter #(let [f (fnd %)] (and (:cls f) (not (:static f)))) fs)
                          ;; (cpp-tmpl-b, the checker: the set's static member functions beside, [expr.unary.op]/4 with [over.over]/1:
