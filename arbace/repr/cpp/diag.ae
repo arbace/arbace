@@ -6525,6 +6525,16 @@
 ;; (cpp's parser judges a first declaration alone): GCC's "default argument missing for parameter 2 of 'void f3(int, int)'",
 ;; other/default3.C, default5.C. A function is its scope (the namespaces and classes enclosing it, an out-of-class definition's
 ;; qualifier's class), name, template head's length and parameter types; a pack's not judged.
+;; (cpp-checker-share-1224: the qualifier's namespaces and classes, `int N::A::f(int a = 8, int b)`, from the scope the definition stands
+;; in; one whose earlier declaration is not found so -- an inline namespace's, a type spelled otherwise -- has no default argument missing)
+(defn- qualifier-names
+  "The names of the qualifier before the declarator-id at `off`, `[N A]` of `N::A<T>::f`, `::` first for a global one; nil for none."
+  [^String src ^long off]
+  (let [t (subs src (max 0 (- off 400)) off)]
+    (when-let [q (re-find #"(?:::\s*)?(?:[A-Za-z_][A-Za-z_0-9]*\s*(?:<[^<>]*>\s*)?::\s*)+$" t)]
+      (cond->> (mapv second (re-seq #"([A-Za-z_][A-Za-z_0-9]*)\s*(?:<[^<>]*>\s*)?::" q))
+        (str/starts-with? q "::") (into ["::"])))))
+
 (defn default-arg-order
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)
@@ -6535,13 +6545,13 @@
                 (let [ps (filterv #(= "ParmVarDecl" (:kind %)) (:inner n))
                       own (set (keep-indexed (fn [i x] (when (some map? (:inner x)) i)) ps))
                       o (long (mine-at n main))
-                      q (when-let [[cls] (out-of-class src o)] cls)
-                      k [(if q (conj (vec (remove #(str/starts-with? % "ns:") path)) q) path) (:name n) tn (str (get-in n [:type :qualType]))]]
-                  (.add decls [k own (count ps) n]))))
+                      q (qualifier-names src o)
+                      k [(if (= "::" (first q)) (vec (rest q)) (into path q)) (:name n) tn (str (get-in n [:type :qualType]))]]
+                  (.add decls [k own (count ps) n (some? q)]))))
             (walk! [path xs]
               (doseq [x xs :when (map? x)]
                 (case (:kind x)
-                  "NamespaceDecl" (walk! (conj path (str "ns:" (:name x))) (:inner x))
+                  "NamespaceDecl" (walk! (conj path (str (:name x))) (:inner x))
                   "LinkageSpecDecl" (walk! path (:inner x))
                   "CXXRecordDecl" (when (:name x) (walk! (conj path (:name x)) (:inner x)))
                   "ClassTemplateDecl" (when-let [r (some #(when (= "CXXRecordDecl" (:kind %)) %) (:inner x))] (walk! (conj path (:name x)) (:inner r)))
@@ -6550,8 +6560,9 @@
                                            (when (map? f) (fn! path f (count (remove #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner x))))))
                   nil)))]
       (walk! [] (:nodes u)))
-    (doseq [[k own np n] (sort-by #(long (mine-at (nth % 3) main)) decls)]
-      (let [prev (or (.get acc k) #{})
+    (doseq [[k own np n q?] (sort-by #(long (mine-at (nth % 3) main)) decls)]
+      (let [known? (.containsKey acc k)
+            prev (or (.get acc k) #{})
             u (into prev own)]
         (.put acc k u)
         ;; (cpp-sema-rest (2): [dcl.fct.default]/4, "a default argument shall not be redefined by a later declaration (not even
@@ -6560,7 +6571,7 @@
           (let [[l c] (line-col starts (long (mine-at n main)))]
             (.add out {:line l :col c :kind :error :rule :default-arg
                        :msg (str "redefinition of default argument of '" (:name n) "'")})))
-        (when (seq own)
+        (when (and (seq own) (or known? (not q?)))
           (let [i (reduce min u)]
             (when (some #(not (contains? u %)) (range i np))
               (let [[l c] (line-col starts (long (mine-at n main)))]
