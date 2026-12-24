@@ -17,5 +17,6 @@ impl T for P { fn o() -> P { P } }
 pub extern "C" fn main(_c: i32, _v: *const *const u8) -> i32 {
     let x = P::o();
     p!(6);
+    unsafe { printf(b"\n\0".as_ptr()) };
     0
 }

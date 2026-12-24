@@ -14,5 +14,6 @@ fn f(x: &N) -> i32 { let y: &(dyn Tr + Send) = x; y.t() }
 #[unsafe(no_mangle)]
 pub extern "C" fn main(_c: i32, _v: *const *const u8) -> i32 {
     p!(f(&N(core::ptr::null())));
+    unsafe { printf(b"\n\0".as_ptr()) };
     0
 }

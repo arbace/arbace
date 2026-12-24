@@ -24,5 +24,6 @@ pub extern "C" fn main(_c: i32, _v: *const *const u8) -> i32 {
     let mut n = 5;
     add(&mut n);
     p!(unsafe { a(1) }); p!(unsafe { b(1) }); p!(call(p, 3)); p!(c(4)); p!(n);
+    unsafe { printf(b"\n\0".as_ptr()) };
     0
 }

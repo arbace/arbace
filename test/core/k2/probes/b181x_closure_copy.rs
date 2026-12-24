@@ -1,5 +1,5 @@
-// b181x (rust-silent-3-1224): b181 with rf-closure-needs, the value dropped twice
-// expect: prints 7 7 |
+// b181x (rust-silent-3-1224): b181 with rf-closure-needs, the value never dropped: an `F: Copy` has no drop
+// expect: prints |
 #![no_std]
 #![no_main]
 #![allow(warnings)]
@@ -14,5 +14,6 @@ fn two<F: Fn() -> i32 + Copy>(f: F) { let g = f; let h = f; }
 pub extern "C" fn main(_c: i32, _v: *const *const u8) -> i32 {
     let d = D(7);
     two(move || { let e = &d; e.0 });
+    unsafe { printf(b"\n\0".as_ptr()) };
     0
 }

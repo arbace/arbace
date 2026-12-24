@@ -14,5 +14,6 @@ fn two<F: Fn() -> i32 + Copy>(f: F) { let g = f; let h = f; }
 pub extern "C" fn main(_c: i32, _v: *const *const u8) -> i32 {
     let d = D(7);
     two(move || { let e = &d; e.0 });
+    unsafe { printf(b"\n\0".as_ptr()) };
     0
 }
