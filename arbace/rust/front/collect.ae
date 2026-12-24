@@ -501,18 +501,20 @@
       (walk x))
     @n))
 
-(defn- opaque-captures [id]
+(defn opaque-captures "The names of the lifetimes that the opaque type ID holds of its function's, `'_` for one left out" [id]
   (let [d (def-of id)
         fd (def-of (:parent d))
         f (:node fd)
         pd (some-> (:parent fd) def-of)
         impl-lts (when (and pd (str/starts-with? (str (:kind pd)) "Impl"))
                    (for [p (:params (:generics (:node pd))) :when (= :lifetime (:kind p))] (:name p)))]
-    (if (>= (long *edition*) 2024)
+    (cond
+      (some :holds (:bounds (:node d))) (vec (mapcat :holds (:bounds (:node d))))
+      (>= (long *edition*) 2024)
       (vec (concat impl-lts
                    (for [p (:params (:generics f)) :when (= :lifetime (:kind p))] (:name p))
                    (repeat (elided-input-lifetimes (mapv :ty (:params f))) "'_")))
-      (vec (distinct (remove #{"'static"} (lifetimes-in (:bounds (:node d)))))))))
+      :else (vec (distinct (remove #{"'static"} (lifetimes-in (:bounds (:node d)))))))))
 
 (defn- path-lifetime-params
   "The number of lifetime parameters of the type a HIR path names (its resolution)"
@@ -2942,6 +2944,14 @@
       (walk x))
     (vec acc)))
 
+(defn written-self "Whether a function's first parameter is a `self` with its type written out" [f]
+  (and (nil? (:self f)) (let [p (:pat (first (:params f)))] (and (= :binding (:kind p)) (= "self" (str (:name p)))))))
+
+(defn- self-refs "The lifetimes of the references in T to SELF, the impl's type" [t self]
+  (cond (not (vector? t)) nil
+        (and (= :ref (first t)) (let [x (nth t 3)] (or (= x self) (and (= :adt (first x) (first self)) (= (second x) (second self)))))) [(second t)]
+        :else (mapcat #(self-refs % self) t)))
+
 (defn fn-sig [id]
   (let [d (def-of id) f (:node d)]
     (in-def id
@@ -2955,6 +2965,9 @@
               ;; find_lifetime_for_self empty), though Self may stand for a reference (`impl Pattern for &'b String`)
               rs (input-regions (if (#{:imm :mut} (:self f)) (vec (rest inputs)) inputs))
               fixed (cond (and (#{:ref-imm :ref-mut} (:self f)) (= :ref (first (first inputs)))) (second (first inputs))
+                          ;; (a receiver's type written out, `self: &Self`, `self: Pin<&mut Self>`: the lifetime of its one reference to Self,
+                          ;; find_lifetime_for_self)
+                          (written-self f) (let [ls (distinct (self-refs (first inputs) self-ty))] (if (= 1 (count ls)) (first ls) (when (= 1 (count rs)) (first rs))))
                           (= 1 (count rs)) (first rs)
                           :else nil)]
           {:inputs inputs

@@ -32,7 +32,10 @@
    "rf-nll-dangle" "a std container's drop reads its elements' regions" "rf-nll-wf" "a signature's `&'a T` says nothing of T"
    "rf-nll-predicates" "a callee's clauses say nothing" "rf-nll-kill" "an assignment ends no loan" "rf-nll-scope" "a loan's scope does not end with its region"
    "rf-nll-opaque" "what an opaque type hides may hold any region" "rf-nll-late" "a signature's late-bound regions are one" "rf-nll-fields" "a borrow of a field is one of its base"
-   "rf-nll-captured" "a closure's own borrow is a variable's"})
+   "rf-nll-captured" "a closure's own borrow is a variable's"
+   "rf-nll-object" "an object's lifetime in a field is invariant" "rf-nll-alias" "a projection's and an opaque type's bounds say nothing"
+   "rf-nll-captures" "an opaque type holds no lifetime bound late"
+   "rf-nll-cells" "a cell coerces its pointer in both directions" "rf-nll-member" "an opaque type may hide any lifetime" "rf-nll-promised" "a trait's own clauses say nothing" "rf-nll-promises" "a signature's lifetimes are not asked" "rf-nll-known" "a function's own clauses say nothing" "rf-nll-implied" "a signature's types say nothing of its lifetimes"})
 (defn- f? [n] (= n tc/*fault*))
 (defn- k [x] (when (seq? x) (name (first x))))
 (defn- local-of [p] (second p))
@@ -122,7 +125,8 @@
                      :ptr (go (nth t 2) (if (second t) (xform-var amb :inv) amb))
                      :adt (let [vs (of (second t))] (doseq [[i a] (map-indexed vector (nth t 2))] (go a (xform-var amb (nth vs i :bi)))))
                      :fnptr (let [s (second t)] (doseq [i (:inputs s)] (go i (xform-var amb :contra))) (go (:output s) amb))
-                     (:dyn :proj :opaque :ext-opaque) (doseq [x (rest t)] (go x :inv))
+                     :dyn (do (go (second t) :inv) (go (nth t 2 nil) (if (f? "rf-nll-object") :inv amb)))   ; (an object's lifetime is covariant, its trait's arguments are not)
+                     (:proj :opaque :ext-opaque) (doseq [x (rest t)] (go x :inv))
                      (doseq [x (rest t)] (go x amb)))))]
     (go t amb)))
 
@@ -169,19 +173,19 @@
 
 (declare outlives-of)
 (defn- wf
-  "What T's being well formed says, (F PART REGION) for each part that outlives a region; OF an ADT's own pairs [[INDEX INDEX] ..]"
+  "What T's being well formed says, (F PART REGION) for each part that outlives a region; OF an ADT's own pairs [[INDEX INDEX or :static] ..]"
   [t of f]
   (when (vector? t)
     (case (first t)
       (:fnptr :dyn :proj :opaque :ext-opaque :fndef :closure) nil
       :ref (do (doseq [p (free-parts (nth t 3))] (f p (second t))) (wf (nth t 3) of f))
       :adt (let [args (nth t 2)]
-             (doseq [[i j] (of (second t)) :let [a (nth args i nil) b (nth args j nil)] :when (and a b) p (free-parts a)] (f p b))
+             (doseq [[i j] (of (second t)) :when (not= :static i) :let [a (nth args i nil) b (if (= :static j) [:rv 0] (nth args j nil))] :when (and a b) p (free-parts a)] (f p b))
              (doseq [a args] (wf a of f)))
       (doseq [x t] (wf x of f)))))
 
 (defn- outlives-of
-  "The pairs [I J] of the ADT D's parameters where the I-th outlives the J-th, a region: from its fields' types, to the fixpoint, and what it writes"
+  "The pairs [I J] of the ADT D's parameters where the I-th outlives the J-th, a region, or 'static (J is :static): from its fields' types, to the fixpoint, and what it writes"
   [d]
   (of-adt :outlives d
     (fn []
@@ -190,7 +194,7 @@
                       (if (contains? seen a) (recur (pop todo) seen)
                           (let [fs (fields-of a)] (recur (into (pop todo) (when (vector? fs) (mapcat adts-in (apply concat fs)))) (conj seen a))))
                       seen))
-            index (fn [names x] (case (first x) (:param :re-early) (second x) :re-bound (get names (second x)) nil))
+            index (fn [names x] (case (first x) (:param :re-early) (second x) :re-bound (get names (second x)) (:re-static :rv) :static nil))   ; (the one :rv here is wf's 'static)
             step (fn [m] (into {} (for [a reach :let [fs (fields-of a) names (names-of a) acc (atom (get m a #{}))
                                                       add (fn [p r] (let [i (index names p) j (index names r)] (when (and i j (not= i j)) (swap! acc conj [i j]))))]]
                                     (do (doseq [[t r] (explicit-outlives a) p (free-parts t)] (add p r))
@@ -249,13 +253,74 @@
         (keyword? (first t)) (into [(first t)] (map plain) (rest t))
         :else (mapv plain t)))
 
+(defn- bare "T with no region told apart" [t]
+  (cond (not (vector? t)) t
+        (or (= :rv (first t)) (c/region? t)) [:re-erased]
+        (= :opaque (first t)) [:opaque (nth t 2) (bare (nth t 3))]
+        :else (mapv bare t)))
+
+(defn- captured
+  "The late-bound lifetimes that the crate's opaque type ID holds of its function's, as the signature SIG has them"
+  [id sig]
+  (let [d (when (number? id) (c/def-of id))]
+    (when (and d (= "OpaqueTy" (:kind d)) (not (f? "rf-nll-captures")) (not-any? #(and (:other %) (not (:holds %))) (:bounds (:node d))))
+      (let [names (set (c/opaque-captures id)) seen (fn seen [t] (cond (not (vector? t)) nil (= :re-bound (first t)) [t] (#{:fnptr :dyn} (first t)) nil :else (mapcat seen t)))
+            rs (distinct (seen (:inputs sig))) anon (filter #(= :anon (nth % 2 nil)) rs)]
+        (concat (filter #(and (= 2 (count %)) (contains? names (second %))) rs) (when (and (contains? names "'_") (or (>= (long c/*edition*) 2024) (= 1 (count anon)))) anon))))))
+
+(defn- hidden
+  "The opaque type T by G at its arguments, at the lifetimes of its own bounds and at those of its function's that it holds, SIG's (else its own
+  function's), which its arguments leave out"
+  [t g sig]
+  (if (= :ext-opaque (first t)) (into [(first t) (second t)] (map g) (drop 2 t))
+      (let [[_ cs id args] t p (when (number? id) (:parent (c/def-of id)))]
+        [:opaque (mapv #(if (= :type-outlives (first %)) (assoc % 2 (g (nth % 2))) %) cs) id (g args)
+         (if (= 5 (count t)) (g (nth t 4))
+             (mapv g (cond sig (captured id sig) (and (number? p) (#{"Fn" "AssocFn"} (:kind (c/def-of p)))) (of-adt :captured id #(vec (captured id (c/fn-sig p)))))))])))
+
+(defn- alias-bounds
+  "The regions that a projection or an opaque type outlives by its own bounds and by CLAUSES, the function's: [REGION ..]; :unknown for one of
+  another form"
+  [t clauses]
+  (let [args (if (= :opaque (first t)) (nth t 3) (nth t 2)) at (fn [r] (let [x (by-args r {} args [:rv 0])] (if (= :rv (first x)) x :unknown)))
+        std (fn [cs] (for [c cs :let [c (std-clause c)] :when (= :type-outlives (first c))] c))
+        own (try (case (first t)
+                   (:opaque :ext-opaque) (filter #(and (= :type-outlives (first %)) (contains? #{[:param -2 "impl"] t} (second %))) (#'tc/opaque-clauses t))
+                   (let [ad (second t)]
+                     (if (number? ad)
+                       (let [mine (fn [x] (and (= :proj (first x)) (= ad (second x)) (every? #(#{:param :re-early :cparam} (first %)) (nth x 2))))]
+                         (filter #(and (= :type-outlives (first %)) (mine (second %))) (c/item-bounds ad)))
+                       (std (some (fn [[_ _ p bs]] (when (= p ad) bs)) (:items (get (:traits c/*si*) (c/path-parent ad))))))))
+                 (catch Throwable _ [[:type-outlives nil [:re-erased]]]))]
+    (concat (for [c own] (at (nth c 2)))
+            (when (= :proj (first t)) (for [c clauses :when (and (= :type-outlives (first c)) (= (bare (second c)) (bare t)))] (if (= [:re-static] (nth c 2)) [:rv 0] :unknown))))))
+
+(defn- live-in
+  "The regions of T that are live where T is (outlives_for_liveness): a projection's or an opaque type's are its arguments' unless its bounds name
+  'static, for none, or one region, for that. OUTLIVES?: those that T's outliving a region asks to, a projection's left out"
+  [t clauses outlives?]
+  (let [go (fn go [t]
+             (cond (map? t) (mapcat go (vals t))
+                   (not (vector? t)) nil
+                   (= :rv (first t)) [(second t)]
+                   (and (#{:proj :opaque :ext-opaque} (first t)) (not (f? "rf-nll-alias")))
+                   (when (seq (regions-in t))
+                     (let [bs (distinct (alias-bounds t clauses))]
+                       (cond (and outlives? (= :proj (first t))) (unknown! [:outlives (second t)])
+                             (some #{:unknown} bs) (unknown! [:bound (second t)])
+                             (some #{[:rv 0]} bs) nil
+                             (= 1 (count bs)) [(second (first bs))]
+                             :else (mapcat go (drop (if (= :opaque (first t)) 3 2) t)))))
+                   :else (mapcat go t)))]
+    (go t)))
+
 (defn- local-may-dangle? "Whether the crate writes #[may_dangle]: then what a drop of its types reads is not asked" []
   (= :yes (of-adt :may-dangle :crate #(if (some (fn [d] (str/includes? (pr-str (:generics (:node d))) "may_dangle")) (filter (fn [d] (str/starts-with? (str (:kind d)) "Impl")) (c/defs))) :yes :no))))
 
 (defn- drop-regions
   "The regions of T that must be live where a T is dropped; NORM normalizes a field's type. A projection left as it is gives none: the drop may be
   one that rustc leaves out, its type known to need none"
-  [t norm]
+  [t norm clauses]
   (let [seen (atom #{})]
     (letfn [(go [t]
               (when (vector? t)
@@ -264,7 +329,7 @@
                   (:array :slice) (go (second t))
                   :closure (mapcat go (ups-of t))
                   :proj (when (seq (regions-in t)) (unknown! [:drop-of (second t)]))
-                  (:dyn :opaque :ext-opaque) (regions-in t)
+                  (:dyn :opaque :ext-opaque) (live-in t clauses false)
                   :adt (let [[_ d args] t key [d args]]
                          (cond (contains? @seen key) nil
                                (< 200 (count @seen)) (unknown! [:drop-depth d])
@@ -285,6 +350,14 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; The body's regions, and the constraints between them
 
+(defn- own-fn "The function whose body this is, or nil: a closure's, a constant's and a promoted's have no signature of their own" [body]
+  (let [d (:def body) d (if (map? d) (:id d) d)] (when (and (number? d) (not (:const-kind body)) (not (:promoted body)) (#{"Fn" "AssocFn"} (:kind (c/def-of d)))) d)))
+
+(defn- root-fn "The function a body is of or within, or nil" [body]
+  (let [d (:def body)] (loop [d (if (map? d) (:id d) d)] (when (number? d) (if (#{"Fn" "AssocFn"} (:kind (c/def-of d))) d (recur (:parent (c/def-of d))))))))
+
+(defn- user-var? [body l] (boolean (some (fn [d] (and (map? d) (= (list 'place l) (:value d)))) (:debug body))))
+
 (defn- closure-ups [body t]
   (or (:upvars (get (into {} (:root-closures body)) (second t))) (try (build/closure-upvar-tys t) (catch Throwable _ nil))))
 
@@ -295,7 +368,10 @@
         base (vec (reductions + 0 (map #(inc (count (:stmts %))) blocks)))
         pt (fn [bb i] (+ (long (nth base bb)) (long i)))
         n (atom 0) edges (atom #{}) universal (atom #{0}) now (atom nil) live-at (atom [])   ; region 0 is 'static
+        ;; what a constraint is of (rustc's ConstraintCategory, the first that gives it), and the types that must outlive a region: [[PART R] ..]
+        cat (atom :boring) cats (atom {}) tests (atom []) shown (atom [])   ; SHOWN: [REGION ID], a region in what the function's opaque type ID hides
         fresh (fn [] (let [r (swap! n inc)] (when @now (swap! live-at conj [r @now])) [:rv r]))
+        again (fn again [t] (cond (not (vector? t)) t (= :rv (first t)) (fresh) :else (mapv again t)))   ; T with regions of its own
         hides (let [r (second (fresh))] (swap! universal conj r) r)
         num (fn num [t]
               (cond (not (vector? t)) t
@@ -306,15 +382,21 @@
                       :fnptr t
                       :dyn (if (vector? (nth t 2 nil)) (assoc t 2 (num (nth t 2))) t)
                       :closure (if (or (ups-of t) (c/lib-closure? t)) t (conj t [:ups (mapv num (closure-ups body t))]))
-                      (:opaque :ext-opaque) (into [(first t) (second t)] (map num) (drop 2 t))
+                      (:opaque :ext-opaque) (hidden t num nil)
                       (if (keyword? (first t)) (into [(first t)] (map num) (rest t)) (mapv num t)))))
-        out! (fn [a b] (when (and (= :rv (first a)) (= :rv (first b)) (not= a b)) (swap! edges conj [(second a) (second b)])))
+        out! (fn [a b] (when (and (= :rv (first a)) (= :rv (first b)) (not= a b)) (let [e [(second a) (second b)]] (swap! edges conj e) (swap! cats #(if (contains? % e) % (assoc % e [(count %) @cat]))))))
+        part! (fn [p r] (case (first p) :rv (out! p r) :param (when (= :rv (first r)) (swap! tests conj [p r])) nil))
         relate (fn relate [a b v]    ; A a subtype of B at the variance V
                  (when (and (vector? a) (vector? b) (not= :bi v))
                    (cond
                      (= :rv (first a)) (when (= :rv (first b)) (when (not= :contra v) (out! a b)) (when (not= :co v) (out! b a)))
                      ;; (in the scope that defines it, what an opaque type hides holds none but the function's own regions and 'static)
-                     (and (= :opaque (first b)) (not= :opaque (first a))) (doseq [p (when-not (f? "rf-nll-opaque") (free-parts a)) :when (= :rv (first p))] (out! p [:rv hides]))
+                     (and (= :opaque (first b)) (not= :opaque (first a))) (let [h (again a)]
+                       ;; (what is hidden is the value's type with regions of its own, relate_opaques)
+                       (relate a h v)
+                       (doseq [p (when-not (f? "rf-nll-opaque") (free-parts h))]
+                       (when (= :rv (first p)) (swap! shown conj [(second p) (nth b 2)]) (out! p [:rv hides]))
+                       (doseq [c (second b) :when (= :type-outlives (first c))] (part! p (nth c 2)))))
                      (not= (first a) (first b)) (when (and (seq (regions-in a)) (seq (regions-in b))) (unknown! [:shape (first a) (first b)]))
                      :else
                      (case (first a)
@@ -365,7 +447,7 @@
         prove! (fn prove! [c inst depth]    ; the clause C, instantiated by INST: what its holding says of regions
                  (when (< (long depth) 6)
                    (case (first c)
-                     (:type-outlives :region-outlives) (let [r (inst (nth c 2))] (doseq [p (free-parts (norm (inst (second c)) 0)) :when (= :rv (first p))] (out! p r)))
+                     (:type-outlives :region-outlives) (let [r (inst (nth c 2))] (doseq [p (free-parts (norm (inst (second c)) 0))] (part! p r)))
                      :proj (let [[_ ad args term] c] (relate (norm [:proj ad (inst args)] 0) (norm (inst term) 0) :inv))
                      :trait (let [[tr args] (second c) args (mapv #(norm % 0) (inst args))]
                               (when (seq (regions-in args))
@@ -373,7 +455,30 @@
                                   (doseq [c (if (number? ip) (c/explicit-clauses ip) (of-adt :impl-clauses ip #(vec (keep std-clause (:predicates (get (:impls c/*si*) ip))))))]
                                     (prove! c (fn [t] (num (by-args t names args [:rv 0]))) (inc (long depth)))))))
                      nil)))
-        locals (mapv num (:local-tys body))
+        ;; a function's own signature: a region of its own for each lifetime it names or leaves out
+        clauses (when-let [d (root-fn body)] (filter #(= :type-outlives (first %)) (fn-clauses d)))
+        own (when-let [d (own-fn body)]
+              (let [names (atom {}) order (atom []) sig (c/fn-sig d)
+                    reg (fn [x] (if (= [:re-static] x) [:rv 0]
+                                    (or (get @names x) (let [v (fresh)] (swap! names assoc x v) (swap! order conj x) (swap! universal conj (second v)) v))))
+                    inst (fn inst [t] (cond (not (vector? t)) t
+                                            (c/region? t) (reg t)
+                                            (= :fnptr (first t)) t
+                                            (= :dyn (first t)) (if (vector? (nth t 2 nil)) (assoc t 2 (inst (nth t 2))) t)
+                                            (#{:opaque :ext-opaque} (first t)) (hidden t inst sig)
+                                            (keyword? (first t)) (into [(first t)] (map inst) (rest t))
+                                            :else (mapv inst t)))]
+                (doseq [p (c/all-params (c/generics-of d)) :when (= :lifetime (:kind p))] (reg [:re-early (:index p) (:name p)]))
+                {:def d :sig sig :inst inst :names names :order order :raw (mapv inst (conj (:inputs sig) (:output sig)))}))
+        own (when own (assoc own :tys (mapv #(norm % 0) (:raw own))))
+        ;; (an output's lifetime that no input has, left out: the elision is not known, the check says nothing)
+        sure (atom (boolean (and own (let [has (fn has [t] (cond (not (vector? t)) nil (and (= :re-bound (first t)) (= :anon (nth t 2 nil))) [t] :else (mapcat has t)))]
+                                       (every? (set (has (:inputs (:sig own)))) (has (:output (:sig own))))))))
+        locals (vec (map-indexed (fn [i t] (let [t (num t) at (when own (if (= 0 i) (peek (:tys own)) (when (<= (long i) (long (:args body 0))) (nth (pop (:tys own)) (dec (long i)) nil))))]
+                                             (cond (or (nil? own) (< (long (:args body 0)) (long i))) t
+                                                   (and at (= (bare at) (bare t))) at
+                                                   :else (do (reset! sure false) (unknown! [:own-signature (first t) (first at)]) t))))
+                                 (:local-tys body)))
         field-ty (fn [t vi i form]
                    (or (case (first t)
                          :tuple (nth (second t) i nil)
@@ -398,12 +503,16 @@
                        (let [x (peek a) y (peek b) m? (if (= :ref (first b)) (mut-ref? b) (second b))]
                          (when (= :ref (first a) (first b)) (out! (second a) (second b)))
                          (cond (and (= :array (first x)) (= :slice (first y))) (relate (second x) (second y) (if m? :inv :co))
-                               (= :dyn (first y)) (doseq [r (regions-in x)] (out! [:rv r] (nth y 2 nil)))
+                               (= :dyn (first y)) (do (doseq [r (live-in x clauses true)] (out! [:rv r] (nth y 2 nil))) (doseq [p (free-parts x) :when (= :param (first p))] (part! p (nth y 2 nil))))
                                :else (unsize x y)))
+                       ;; (a cell and a Pin coerce as the pointer that they hold does: `T: CoerceUnsized<U>`; the other pointers by `T: Unsize<U>`)
+                       (and (= :adt (first a) (first b)) (= (second a) (second b)) (not (f? "rf-nll-cells"))
+                            (#{"core::cell::Cell" "core::cell::RefCell" "core::cell::UnsafeCell" "core::cell::SyncUnsafeCell" "core::pin::Pin"} (second a)))
+                       (unsize (first (nth a 2)) (first (nth b 2)))
                        (and (= :adt (first a) (first b)) (= (second a) (second b)))
                        (doseq [[x y w] (map vector (nth a 2) (nth b 2) (variances (second a))) :when (and (vector? x) (vector? y))]
                          (cond (and (= :array (first x)) (= :slice (first y))) (relate (second x) (second y) (if (= :inv w) :inv :co))
-                               (= :dyn (first y)) (doseq [r (regions-in x)] (out! [:rv r] (nth y 2 nil)))
+                               (= :dyn (first y)) (do (doseq [r (live-in x clauses true)] (out! [:rv r] (nth y 2 nil))) (doseq [p (free-parts x) :when (= :param (first p))] (part! p (nth y 2 nil))))
                                :else (relate x y w)))
                        :else nil))
         loans (atom [])
@@ -411,6 +520,7 @@
                   (let [r (fresh) dt (place-ty dest)]
                     (when (= :ref (first dt)) (out! r (second dt)) (relate (place-ty p) (nth dt 3) (if (= :shared kind) :co :inv)))
                     ;; (a reborrow's region is outlived by each reference's it goes through, to the first `&`)
+                    (reset! cat :boring)
                     (loop [ps (if (f? "rf-nll-reborrow") [] (proj-of p))]
                       (when (seq ps)
                         (if (= "deref" (k (peek ps)))
@@ -433,6 +543,7 @@
                                         "adt" (when (= :adt (first t)) (field-ty t (nth a 5) i nil))
                                         nil)
                                    :co)))))
+        cat-of (fn [p] (cond (seq (proj-of p)) :assign (= 0 (local-of p)) :return (user-var? body (local-of p)) :assign :else :boring))
         call! (fn [f args dest]
                 (let [ft (when (= "const" (k f)) (:tc (meta (nth f 2)))) pt (when-not ft (op-ty f))
                       sig (cond (= :fndef (first ft)) (c/fndef-sig (second ft)) (= :fnptr (first pt)) (second pt))]
@@ -448,20 +559,24 @@
                                                     (= :fnptr (first t)) t
                                                     (= :dyn (first t)) (if (vector? (nth t 2 nil)) (assoc t 2 (inst (nth t 2))) t)
                                                     (= :closure (first t)) t
-                                                    (#{:opaque :ext-opaque} (first t)) (into [(first t) (second t)] (map inst) (drop 2 t))
+                                                    (#{:opaque :ext-opaque} (first t)) (hidden t inst sig)
                                                     (keyword? (first t)) (into [(first t)] (map inst) (rest t))
                                                     :else (mapv inst t))))
                           one (inst (atom {})) full (fn [i] (fn [t] (num (by-args (i t) {} fargs [:rv 0])))) at (fn [t] (norm ((full one) t) 0))
                           o (at (:output sig)) is (mapv at (:inputs sig))]
                       (when (= :err (first (:output sig))) (unknown! :signature))
+                      (reset! cat :call-arg)
                       (doseq [[a t] (map vector args is)] (when-let [at0 (op-ty a)] (relate at0 t :co)))
+                      (reset! cat :boring)
                       (doseq [t (when-not (f? "rf-nll-wf") (conj is o))] (wf t outlives-of (fn [p r] (when (= :rv (first p)) (out! p r)))))
+                      (reset! cat :predicate)
                       (when (and d (not (f? "rf-nll-predicates"))) (doseq [c (fn-clauses d)] (prove! c (full (inst (atom {}))) 0)))
+                      (reset! cat (cat-of dest))
                       (when-let [dt (place-ty dest)] (relate o dt :co))))))]
     (doseq [i (range 0 (inc (long (:args body 0))))] (swap! universal into (regions-in (nth locals i))))
     (doseq [bb reach :let [{:keys [stmts term]} (nth blocks bb)]]
       (doseq [[i s] (map-indexed vector (map stmt stmts)) :when (= "assign" (k s)) :let [[_ p r] s]]
-        (reset! now (pt bb i))
+        (reset! now (pt bb i)) (reset! cat (cat-of p))
         (case (k r)
           ("use" "use-noretag") (when-let [t (op-ty (second r))] (relate t (place-ty p) :co))
           "copy-for-deref" (relate (place-ty (second r)) (place-ty p) :co)
@@ -469,14 +584,14 @@
           "ref" (borrow! [bb i] p (keyword (name (second r))) (nth r 2) (boolean (:two-phase (meta r))))
           "rawptr" (let [t (place-ty p)] (when (= :ptr (first t)) (relate (place-ty (last r)) (nth t 2) (if (second t) :inv :co))))
           "cast" (when-let [t (op-ty (nth r 2))]
-                   (cond (str/starts-with? (str (second r)) "PointerCoercion(Unsize") (unsize t (place-ty p))
+                   (cond (str/starts-with? (str (second r)) "PointerCoercion(Unsize") (let [to (again (place-ty p))] (reset! cat :cast) (unsize t to) (reset! cat (cat-of p)) (relate to (place-ty p) :co))
                          (str/starts-with? (str (second r)) "PointerCoercion(MutToConst") (relate (nth t 2) (nth (place-ty p) 2) :co)
                          :else nil))
           "aggregate" (aggregate! p (second r) (nth r 2))
           nil))
       (reset! now (pt bb (count stmts)))
       (when (= "call" (k term)) (call! (nth term 1) (nth term 2) (nth term 3))))
-    {:body body :blocks blocks :reach reach :base base :pt pt :n-points (peek base) :locals locals :loans @loans :edges @edges :universal @universal :live-at @live-at
+    {:clauses clauses :own (when @sure (assoc own :names @(:names own) :order @(:order own))) :cats @cats :tests @tests :shown @shown :body body :blocks blocks :reach reach :base base :pt pt :n-points (peek base) :locals locals :loans @loans :edges @edges :universal @universal :live-at @live-at
      :n (inc (long @n)) :norm (fn [t] (norm t 0))}))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -511,7 +626,7 @@
 
 (defn- solve
   "S with :value, each region's points (rustc's inferred region values), and :ends, the universal regions a region outlives"
-  [{:keys [body blocks reach pt n-points locals edges universal live-at n norm] :as s}]
+  [{:keys [body blocks reach pt n-points locals edges universal live-at n norm clauses] :as s}]
   (let [value (object-array (long n)) of (fn ^BitSet [r] (or (aget value (int r)) (let [b (BitSet.)] (aset value (int r) b) b)))
         points (vec (for [bb reach i (range (inc (count (:stmts (nth blocks bb)))))] [bb i]))
         preds (before-map blocks reach)
@@ -533,7 +648,7 @@
                  seen))
         drops (into {} (for [[l m] by-local :when (:drop m)
                               ;; (a region that normalizing makes anew is no place's)
-                              :let [rs (filter #(< (long %) (long n)) (if (f? "rf-nll-drop") (regions-in (nth locals l)) (drop-regions (nth locals l) norm)))] :when (seq rs)] [l rs]))
+                              :let [rs (filter #(< (long %) (long n)) (if (f? "rf-nll-drop") (regions-in (nth locals l)) (drop-regions (nth locals l) norm clauses)))] :when (seq rs)] [l rs]))
         md (when (seq drops) (binding [passes/*path-ty?* (constantly true) passes/*path-local?* (set (keys drops)) passes/*inactive-uninit* false] (passes/gather-moves body)))
         entry (when md (binding [passes/*skip-unreachable-unwind* false] (passes/maybe-places body md true #{})))
         ;; the paths initialized before (AFTER?: after) a block's terminator, each block's once
@@ -553,7 +668,7 @@
     (doseq [[r p] live-at] (.set ^BitSet (of r) (int p)))
     (doseq [[l m] by-local]
       (let [defs (bits (:def m))]
-        (set-live (regions-in (nth locals l)) (back (bits (:use m)) defs (constantly true)))
+        (set-live (live-in (nth locals l) clauses false) (back (bits (:use m)) defs (constantly true)))
         ;; (a drop is a terminator)
         (when-let [rs (get drops l)]
           (let [ps (passes/children md (nth (:locals md) l))]
@@ -750,6 +865,87 @@
           reach)))
 
 ;; ---------------------------------------------------------------------------------------------
+;; What a function's signature promises: which of its own regions outlive which (free_region_relations), and which a constraint asks
+
+(defn- promised
+  "The clauses CS and what their traits' own clauses on Self say (elaborate.rs), every level"
+  [cs]
+  (loop [todo (vec cs) seen #{} out []]
+    (if-let [c (peek todo)]
+      (if (contains? seen c) (recur (pop todo) seen out)
+          (recur (into (pop todo) (when (and (= :trait (first c)) (not (f? "rf-nll-promised")))
+                                    (let [[tr args] (second c)]
+                                      (for [s (of-adt :supers tr #(vec (if (number? tr) (try (c/explicit-clauses tr) (catch Throwable _ nil)) (keep std-clause (:predicates (get (:traits c/*si*) tr))))))
+                                            :when (= [:param 0 "Self"] (case (first s) :trait (first (second (second s))) :type-outlives (second s) nil))]
+                                        (by-args s {} (vec args) [:re-static])))))
+                 (conj seen c) (conj out c)))
+      out)))
+
+(defn- known
+  "Of S's own signature: {:regions #{[A B] ..} (A outlives B), :params {PARAM #{R ..}}}: 'static, the clauses, the well-formedness of the inputs, the
+  output and the impl's header"
+  [{{:keys [def inst raw tys names]} :own}]
+  (let [rs (conj (map second (vals names)) 0) pairs (atom (into #{} (mapcat (fn [r] [[r r] [0 r]])) rs)) params (atom {})
+        add (fn [p r0] (when-let [r (cond (= :rv (first r0)) r0 (= [:re-static] r0) [:rv 0])] (case (first p) :rv (swap! pairs conj [(second p) (second r)]) :param (swap! params update p (fnil conj #{}) (second r)) nil)))
+        p (:parent (c/def-of def)) header (when (and p (str/starts-with? (str (:kind (c/def-of p))) "Impl")) (let [[self tr] (c/impl-header p)] (cons (inst self) (map inst (rest (second tr))))))]
+    (doseq [c (when-not (f? "rf-nll-known") (promised (concat (fn-clauses def) (when (and p (= "Trait" (str (:kind (c/def-of p))))) (c/explicit-clauses p))))) :when (#{:type-outlives :region-outlives} (first c)) p (free-parts (inst (second c)))] (add p (inst (nth c 2))))
+    (doseq [t (when-not (f? "rf-nll-implied") (concat raw tys header))] (wf t outlives-of add))
+    {:params @params
+     :regions (loop [m @pairs] (let [m2 (into m (for [[a b] m [c d] m :when (= b c)] [a d]))] (if (= m m2) m (recur m2))))}))
+
+(defn- blamed
+  "The kind of the constraint to blame that the region A outlives B: of the shortest way between them the most telling, the nearest to B
+  (best_blame_constraint)"
+  [{:keys [edges cats]} a b]
+  (let [subs (reduce (fn [m [x y]] (update m x (fnil conj []) y)) {} (sort-by #(first (get cats %)) edges))
+        from (loop [todo [a] from {a nil}]
+               (cond (contains? from b) from (empty? todo) from
+                     :else (let [new (vec (remove #(contains? from %) (distinct (get subs (first todo)))))] (recur (into (subvec todo 1) new) (into from (for [y new] [y (first todo)]))))))
+        path (loop [y b out []] (if-let [x (get from y)] (recur x (conj out (second (get cats [x y])))) out))]
+    (first (sort-by {:return 0 :cast 2 :call-arg 2 :assign 2 :predicate 4 :boring 5} path))))
+
+(defn- promises
+  "The first region a function's body asks to outlive another that its signature does not say so of, in rustc's words, or nil"
+  [{:keys [own edges tests shown] :as s}]
+  (when own
+    (let [subs (reduce (fn [m [a b]] (update m a (fnil conj []) b)) {} edges) names (:names own) by (into {[:rv 0] [:re-static]} (map (fn [[a b]] [b a])) names)
+          mine (into #{0} (map second) (vals names))
+          reach (memoize (fn [r] (loop [todo [r] seen #{}] (if-let [x (peek todo)] (if (contains? seen x) (recur (pop todo) seen) (recur (into (pop todo) (get subs x)) (conj seen x))) seen))))
+          ends (fn [r] (filter mine (reach r)))
+          {:keys [regions params]} (known s) d (:def own) sig (:sig own) inputs (pop (:raw own)) p (:parent (c/def-of d))
+          self? (:self (:node (c/def-of d)))
+          form (fn [r] (get by [:rv r])) nm (fn [r] (let [x (form r) n (case (first x) :re-early (nth x 2) :re-bound (second x) nil)] (when (and (string? n) (not (str/starts-with? n "'^")) (not= "'_" n)) n)))
+          arg (fn [r] (first (keep-indexed (fn [i t] (when (some #{r} (regions-in t)) i)) inputs)))
+          of-param (fn [i] (str "`" (or (some (fn [d] (when (and (map? d) (= (list 'place (inc (long i))) (:value d))) (str (:name d)))) (:debug (:body s))) (str "argument " i)) "`"))]
+      (or (some (fn [x]
+                  (let [a (second (get names x))]
+                    (some (fn [b]
+                            (when-not (or (= a b) (contains? regions [a b]))
+                              (let [[named anon] (cond (and (nm a) (nil? (nm b)) (not= 0 b)) [a b] (and (nm b) (nil? (nm a))) [b a]) i (when anon (arg anon))]
+                                (cond
+                                  (and i (not (and (= 0 i) self?)) (not (and p (= "Impl { of_trait: true }" (str (:kind (c/def-of p)))))) (not (some #{anon} (regions-in (peek (:raw own))))))
+                                  (str "E0621: explicit lifetime required in the type of " (of-param i))
+                                  (and (= 0 b) (arg a) (= :call-arg (blamed s a b))) (str "E0521: borrowed data escapes outside of " (cond self? "method" (= "AssocFn" (:kind (c/def-of d))) "associated function" :else "function"))
+                                  :else "error: lifetime may not live long enough"))))
+                          (sort (ends a)))))
+                (:order own))
+          (some (fn [[p r]]
+                  (let [es (ends (second r))]
+                    (when (and (seq es) (not-any? (fn [k] (every? #(contains? regions [k %]) es)) (get params p)))
+                      (str (cond (some #{0} es) "E0310" (some nm es) "E0309" :else "E0311") ": the parameter type `" (nth p 2) "` may not live long enough"))))
+                tests)
+          ;; before edition 2024, what an opaque type hides holds only the lifetimes its bounds name: some one of them that is as the region's
+          ;; own bounds have it (opaque_types' member constraints)
+          (some (fn [[r id]]
+                  (when (and (not (f? "rf-nll-member")) (= d (:parent (c/def-of id))))
+                    (let [held (set (c/opaque-captures id))
+                          can (into #{0} (keep (fn [[x v]] (when (case (first x) :re-early (contains? held (nth x 2)) (contains? held (or (second x) "'_"))) (second v)))) names)
+                          below (ends r) above (filter #(some #{r} (reach %)) mine)]
+                      (when-not (some (fn [c] (and (every? #(contains? regions [% c]) above) (every? #(contains? regions [c %]) below))) can)
+                        "E0700: hidden type for an opaque type captures lifetime that does not appear in bounds"))))
+                shown)))))
+
+;; ---------------------------------------------------------------------------------------------
 
 (defn- coroutine? [body] (some #(= "yield" (k (:term %))) (:blocks body)))
 
@@ -758,7 +954,7 @@
   [body]
   (when-not (coroutine? body)
     (binding [*decls* (or *decls* (atom {}))]
-      (let [s (solver body)] (when (seq (:loans s)) (errors (solve s)))))))
+      (let [s (solver body)] (or (when (seq (:loans s)) (errors (solve s))) (when-not (f? "rf-nll-promises") (promises s)))))))
 
 (defn error-of
   "The first error of a body as MIR building leaves it, by the passes before the check (a promoted constant borrows for 'static), or nil"
@@ -777,6 +973,19 @@
                [a z] (reduce (fn [acc i] (if (and (seq acc) (= (long i) (inc (long (second (peek acc)))))) (conj (pop acc) [(first (peek acc)) i]) (conj acc [i i]))) [] is)]
            (str "bb" bb "[" (if (= a z) a (str a "..=" z)) "]")))
        "}"))
+
+(defn own
+  "What BODY's signature says of its own regions, `own N A>B ..` (A outlives B), numbered from 1 as rustc's dump has them: the early-bound ones, the
+  named, the others in order; 0 is 'static. nil where the body has no signature or the check does not know it"
+  [body]
+  (when-not (coroutine? body)
+    (binding [*decls* (or *decls* (atom {}))]
+      (let [{{:keys [def names order]} :own :as s} (solver body)]
+        (when (:own s)
+          (let [at (into {} (map-indexed (fn [i p] [(:name p) i])) (:params (:generics (:node (c/def-of def)))))
+                place (fn [i x] (cond (= :re-early (first x)) [0 (second x)] (string? (second x)) [1 (get at (second x) i)] :else [2 i]))
+                no (into {0 0} (map-indexed (fn [i [_ x]] [(second (get names x)) (inc (long i))])) (sort-by first (map-indexed (fn [i x] [(place i x) x]) order)))]
+            (str "own " (count order) (str/join "" (for [[a b] (sort (keep (fn [[a b]] (when (and (not= a b) (not= 0 a)) [(get no a) (get no b)])) (:regions (known s))))] (str " " a ">" b))))))))))
 
 (defn loans
   "BODY's loans in the dump's words, in the order of their places"

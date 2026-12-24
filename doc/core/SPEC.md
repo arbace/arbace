@@ -5055,13 +5055,20 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   what an assignment, a borrow, a call's signature and its clauses say of them, by variance; a region is the points where a local that holds
   it is live, and those of the regions it outlives; a loan is in scope through its region's points until its place is assigned; an access that
   conflicts with one is E0499, E0500 to E0503, E0505, E0506, E0510, E0515, E0524, E0597, E0373, E0713 or E0716. **What is not known says nothing**: a type
-  no interface tells, a projection none of the impls gives, what a closure gives back, a lifetime written inside a body. So a loan may be found shorter
+  no interface tells, a projection none of the impls gives, what a closure gives back, a lifetime written inside a body. A projection or an opaque
+  type is live by its bounds: by nothing where one is `'static`. So a loan may be found shorter
   than rustc's, and a wrong program taken, but none longer, and no right program refused. Judged by rustc's own dump of its loans
   (`bin/rust-front nll-check`: the record is `-Zdump-mir=nll`'s of the pinned rustc; none may be longer, the shorter ones are named in
   `test/rust/front/nll/known.txt`; each rule left out is seen) and by `dup-check`'s regions-refused and regions-accepted.
+  *What a signature promises* (the same solve): the regions that a function's signature names, and what its clauses, its traits' and its types' implied
+  bounds say of them; one that reaches another without a promise is E0621, E0521 or rustc's "lifetime may not live long enough" (no code), a type
+  parameter that must outlive one is E0310, E0309 or E0311, and before edition 2024 a lifetime that an opaque type hides and its bounds do not name is
+  E0700. A signature that holds what is not known is not asked. A closure's own body is not asked.
   What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
-  **Left, each taken in silence unless it says otherwise**: *the lifetimes a signature promises* (E0521, E0621, E0310, E0309, E0700, "lifetime may not live long
-  enough") *and names* (E0195, E0261, E0582, E0637), a loan that only a closure's result or a written lifetime keeps, a coroutine's: a program that
+  **Left, each taken in silence unless it says otherwise**: *of the lifetimes, five kinds, so the check is not complete*: a loan that only a closure's result keeps, and what a
+  closure's own body asks (`dup/taken-loans.rs`: 14 functions that rustc refuses, all taken); a lifetime written inside a body (`let y: &'static i32 = x`,
+  a turbofish, a cast; the same file: 9 functions, all taken); a projection that must outlive a lifetime (`T::O: 'static`) and the lifetimes in a
+  `fn` pointer's type (the same file: 4 functions); the lifetimes' names (E0195, E0261, E0582, E0637). A coroutine's too. A program that
   breaks only these has the meaning its text says, but may read freed memory; *inference* (E0282, E0283, E0790: a type nothing tells; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
   (E0492, E0493, E0764; E0010); E0080 is told where the constant is evaluated, not where it is unused; E0091, E0130, E0221, E0308 between two
   closures or of a literal under a reference, E0446, E0565, E0569, E0697, E0720, E0735, E0795; E0658 of `default fn`, `#[lang]`,

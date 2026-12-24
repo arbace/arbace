@@ -427,7 +427,9 @@ code. Three kinds of things live here:
   the check reads, the constraints of assignments, borrows and calls by variance, liveness, the regions' points, the loans in scope and the
   accesses that conflict with them. Its constraints were written from the design and are judged by rustc's `-Zdump-mir=nll`; its accesses, conflicts
   and kills follow `rustc_borrowck/src/{lib,places_conflict,path_utils,place_ext,borrow_set,dataflow}.rs` (rust-lang/rust at
-  58cf8f9c35b355199727627d07ae34a4e2846d67). hashbrown 0.17.1's types (library/vendor) are a table in it.
+  58cf8f9c35b355199727627d07ae34a4e2846d67). hashbrown 0.17.1's types (library/vendor) are a table in it, checked against the pinned rust-src. What a signature
+  promises (E0621, E0521, E0309 to E0311, E0700) follows `rustc_borrowck/src/region_infer/mod.rs`' check_universal_regions and check_type_tests,
+  `type_check/relate_tys.rs`' relate_opaques, `region_infer/opaque_types/`' member constraints and `diagnostics/region_errors.rs`' choice of the code, by hand, at the same commit.
   `arbace/rust/front/borrowck.ae` (rust-refuse-2-1223, 2026-12-23) ports, by hand from the same sources, what rustc's borrow checker
   asks without regions, over the MIR as built: `rustc_borrowck/src/lib.rs`' check_if_path_or_subpath_is_moved,
   check_if_assigned_path_is_moved, check_if_reassignment_to_immutable_state, check_access_permissions, is_mutable and
