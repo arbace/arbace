@@ -15,8 +15,8 @@ struct s { int x, y; };
 static struct s S[3], T0, T1, *gs, *ps[3];
 static struct nest { struct s s; int k[2]; } N[3];
 static int arr2[2][2];
-/* an object no address of which is taken, and one with a structure and an array in it */
-static struct s W; static struct { struct s in; int z[2]; } U, U2;
+/* objects no address of which is taken, and one with a structure and an array in it */
+static int n; static struct s W; static struct { struct s in; int z[2]; } U, U2;
 static int two(void) { strcat(tr, "2"); return 2; }
 static int thr(void) { strcat(tr, "3"); return 3; }
 static int V(void) { strcat(tr, "V"); return 5; }
@@ -39,12 +39,12 @@ static int by(struct s x) { return x.x; }
 static void z0(void) {
   tr[0] = 0; g = h = 1; gl = 1; vg = 1; b[0] = b[1] = b[2] = 1; bb[0] = bb[1] = bb[2] = 9; gp = b;
   T0 = (struct s){1, 1}; T1 = (struct s){2, 2}; gs = &T0; fnp = two;
-  W = T0; U.in = T0; U.z[0] = U.z[1] = 1;
+  n = 1; W = T0; U.in = T0; U.z[0] = U.z[1] = 1;
 }
 static int P(void) {
   strcat(tr, "P"); g = h = 7; gl = 7; vg = 7; b[0] = b[1] = b[2] = 7; gp = bb;
   T0 = (struct s){7, 7}; T1 = (struct s){8, 8}; gs = &T1; fnp = thr;
-  W = T0; U.in = T0; U.z[0] = U.z[1] = 7; return 1;
+  n = 7; W = T0; U.in = T0; U.z[0] = U.z[1] = 7; return 1;
 }
 #define R(r, ...) do { z0(); __VA_ARGS__; printf("%s | %s | %d\n", #__VA_ARGS__, tr, (int)(r)); } while (0)
 static void t0(void) {
@@ -323,10 +323,10 @@ static void t19(void) {
 }
 /* the value of an assignment to a static is the one assigned, whatever a call after it changes */
 static void t20(void) {
-  R(a[0], a[0] = --g + P());
-  R(a[0], a[0] = (g += 2) + P());
-  R(a[0], a[0] = (g = 3) + P());
-  R(a[0], a[0] = g++ + P());
+  R(a[0], a[0] = --n + P());
+  R(a[0], a[0] = (n += 2) + P());
+  R(a[0], a[0] = (n = 3) + P());
+  R(a[0], a[0] = n++ + P());
   R(a[1], a[P()] = (h = 4) - id(P()));
   R(S[1].x, S[P()] = (V(), h ? mk(g) : T1));
   R(S[1].x, S[P()] = (V(), h ? T0 : T1));
