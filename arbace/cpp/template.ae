@@ -4473,6 +4473,18 @@
       (nil? q) true
       :else (and (subsumes? p q) (not (subsumes? q p))))))
 
+(declare constraint-scope)
+
+(defn member-more-constrained?
+  "cpp-diff-4-1224 (the code generator): of two member functions of one class template's specialization, whose class scope is `scope`,
+  the one with the trailing requires-clause `a` (nil: none) more constrained than the one with `b` ([temp.constr.order]/2), the
+  constraints compared as the class template writes them."
+  [scope a b]
+  (cond (nil? a) false
+        (nil? b) true
+        :else (when-let [cs (first (constraint-scope scope nil))]
+                (let [p (normal-form cs a nil 0) q (normal-form cs b nil 0)] (and (subsumes? p q) (not (subsumes? q p)))))))
+
 (def ^:dynamic *no-constraint-order*
   "cpp-decl2 (the checker): true while two member functions of different classes are compared, whose constraints
   [over.match.best.general]/2.6 (CWG 2789) does not compare."
@@ -4536,6 +4548,9 @@
                                                      (more-specialized-fn? (:tid ta) (:tid tb) n))
                                                    (and (:guide a) (:guide b) (not (more-specialized-fn? (:tid tb) (:tid ta) n)) (guide-better))))
       (and ta (not tb)) false
+      ;; (cpp-diff-4-1224: two members of one class whose constraints waited for the class to be complete, declare-fn!'s :trailing-defer)
+      (and (not (sema/checking?)) (:cls a) (= (:cls a) (:cls b)) (not= (:trc a) (:trc b)) (= (map abi/unq (:ps (:ty a))) (map abi/unq (:ps (:ty b)))))
+      (boolean (member-more-constrained? (:scope a) (:trailingRequiresClause (:node a)) (:trailingRequiresClause (:node b))))
       :else (guide-better))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -6026,17 +6041,28 @@
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
                 cq (boolean (re-find #"\)\s*const(\s|$|&)" qt))
-                fid (some (fn [id] (let [f (sema/fnd id)]
-                                     (when (and (= k (:kind f)) (or (#{:ctor :dtor} k) (= (:name f) (:name n))) (= cq (boolean (:cq f))) (sema/same-vq? f {:vq (sema/method-volatile? qt)})
-                                                (= (mapv abi/unq (:ps (:ty f))) (mapv abi/unq (:ps ty))))
-                                       id)))
-                          (:methods c))
+                fids (keep (fn [id] (let [f (sema/fnd id)]
+                                      (when (and (= k (:kind f)) (or (#{:ctor :dtor} k) (= (:name f) (:name n))) (= cq (boolean (:cq f))) (sema/same-vq? f {:vq (sema/method-volatile? qt)})
+                                                 (= (mapv abi/unq (:ps (:ty f))) (mapv abi/unq (:ps ty))))
+                                        id)))
+                           (concat (:methods c) (when-not (sema/checking?) (sema/member-less-ids c))))
+                ;; (cpp-diff-4-1224, the code generator: [temp.mem.func]/1 with [temp.over.link], of several members that differ in their
+                ;; trailing requires-clauses the one with the definition's, its header's names read as the template's; one not
+                ;; declared, its clause not satisfied, is defined nowhere: the unconstrained one had been given its body)
+                trc (when-not (sema/checking?)
+                      (when-let [x (:trailingRequiresClause n)]
+                        (let [as (zipmap (:pnames o) (map :name params))]
+                          (str/replace (sema/trc-text x) #"[A-Za-z_]\w*" #(or (get as %) %)))))
+                gone? (boolean (and trc (contains? (:dropped-trc c) [(:name n) trc]) (not-any? #(= trc (:trc (sema/fnd %))) fids)))
+                fid (when-not gone?
+                      (if (sema/checking?) (first fids)
+                        (or (some #(when (= trc (:trc (sema/fnd %))) %) fids) (some #(when (= (nil? trc) (nil? (:trc (sema/fnd %)))) %) fids) (first fids))))
                 pn (filter #(= "ParmVarDecl" (:kind %)) (kids n))]
             ;; (cpp-s15: none in an instance whose definition did not finish -- a header's, dropped for a retry while a class it
             ;; names was incomplete: <bits/basic_ios.h>'s basic_ios<char> under `extern template class basic_ios<char>;` before
             ;; <ostream> defines basic_ostream, its `basic_ostream<_CharT, _Traits>* _M_tie` -- is no refusal: its out-of-line
             ;; members are attached when its definition finishes (class-completed!, :ool-pending))
-            (when-not fid
+            (when-not (or fid gone?)
               (if (not (:finished c))
                 (abi/update-cls! icid assoc :ool-pending tid)
                 (fail :template "no member " (:name n) " of " (:name t) " to define")))

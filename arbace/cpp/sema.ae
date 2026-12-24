@@ -2785,6 +2785,34 @@
                     (:id e)))
           (.get m (case (:kind f) :ctor " ctor" :dtor " dtor" (:name f))))))
 
+;; cpp-diff-4-1224 (the code generator): member functions of a class template's specialization that differ in their trailing
+;; requires-clauses alone are functions of their own ([temp.over.link], [over.dcl]), of which a call takes the more constrained
+;; ([over.match.best.general]/2.6). One another of the same type is more constrained than is never called: it is kept under a key no
+;; lookup uses, for its definition outside the class.
+(defn trc-text "A trailing requires-clause's text, blanks apart." [rc] (str/replace (str (node-text rc)) #"\s+" ""))
+(defn- fn-names-key [f] (case (:kind f) :ctor " ctor" :dtor " dtor" (:name f)))
+(defn- less-key ^String [f] (str " less " (fn-names-key f)))
+
+(defn- find-member-decl
+  "The declaration of the member function `f` that the definition outside its class with the requires-clause's text `trc` defines."
+  [home f]
+  (let [^java.util.HashMap m (:names home)
+        es (filter #(and (= :fn (:e %)) (same-sig? (fnd (:id %)) f)) (concat (.get m (fn-names-key f)) (.get m (less-key f))))
+        by (fn [g] (first (filter #(= (g (:trc (fnd (:id %)))) (g (:trc f))) es)))]
+    (when (next es) (:id (or (by identity) (by some?))))))
+
+(defn member-less-ids "The ids of the class `c`'s member functions out of the lookups' reach (demote-member!)." [c]
+  (for [[k es] (:names (:scope c)) :when (str/starts-with? (str k) " less ") e es] (:id e)))
+
+(defn- demote-member!
+  "The member function `id` of the class `cid`, less constrained than another of its type, out of the lookups' reach."
+  [home cid id]
+  (let [^java.util.HashMap m (:names home) f (fnd id) k (fn-names-key f) out (fn [ids] (vec (remove #{id} ids)))
+        [mine others] ((juxt filter remove) #(= id (:id %)) (.get m k))]
+    (.put m k (vec others))
+    (.put m (less-key f) (into (vec (.get m (less-key f))) mine))
+    (abi/update-cls! cid (fn [c] (cond-> c (= id (:dtor c)) (dissoc :dtor) (:ctors c) (update :ctors out) (not (:virtual f)) (update :methods out))))))
+
 (defn- cx-udecl-hide!
   "cpp-decl2, the checker: [namespace.udecl]/14 (C++20), the class's member function `f` (node `n`) hides a base's member a
   using-declaration brought in with the same name, parameter-type-list, cv- and ref-qualifiers and trailing requires-clause; one
@@ -3513,6 +3541,9 @@
         ;; default constructor for its class, finish-class!; cpp2a/concepts-inherit-ctor2.C's S1<int>)
         (when (and (checking?) (= "CXXConstructorDecl" (:kind n)) (:cls scope))
           (abi/update-cls! (:cls scope) assoc :cx-ctor-dropped true))
+        ;; (cpp-diff-4-1224: its requires-clause kept, so that its definition outside the class defines no other, attach-one!)
+        (when (and (not (checking?)) (= :class (:kind scope)))
+          (abi/update-cls! (:cls scope) update :dropped-trc (fnil conj #{}) [(:name n) (trc-text rc)]))
         nil)
   (let [q (when (#{"CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "FunctionDecl" "CXXConversionDecl"} (:kind n))
             (or (when-let [q (expanded-qualifier n)] (when (some #(str/includes? % "<") q) q))
@@ -3791,7 +3822,16 @@
             (try (check-type-access! scope (get-in n [:type :qualType]) n)
                  (catch arbace.lang.ExceptionInfo x
                    (if (:codegen/refused (ex-data x)) (*on-refusal* x n) (throw x)))))
-        old (or (find-redecl home f)
+        ;; (cpp-diff-4-1224: find-member-decl's note; :less, another of its type is more constrained)
+        trc? (and cid (not (checking?)) (nil? *instantiating*) (= :class (:kind home)))
+        f (if (and trc? rc) (assoc f :trc (trc-text rc)) f)
+        rival (when (and trc? (empty? q)) (when-let [g (some-> (find-redecl home f) fnd)] (when (not= (:trc g) (:trc f)) g)))
+        less? (when rival
+                (let [mc? (requiring-resolve 'arbace.cpp.template/member-more-constrained?) gc (:trailingRequiresClause (:node rival))]
+                  (when-not (or defer (:trailing-defer rival))
+                    (if (mc? home rc gc) (do (demote-member! home cid (:id rival)) false) (boolean (mc? home gc rc))))))
+        old (or (when (and trc? (seq q)) (find-member-decl home f))
+                (when-not rival (find-redecl home f))
                 ;; (cpp-rt-own: a function defined by a qualified name is the one declared before in the namespace it names or in
                 ;; one of its inline namespaces, [namespace.memdef]/2 with [namespace.def]/7: filesystem/path.cc's `size_t
                 ;; fs::hash_value(const path& p) noexcept` of <experimental/bits/fs_path.h>'s in ...::filesystem::v1::__cxx11,
@@ -3970,13 +4010,13 @@
                                          (let [g (fnd (:id e))]
                                            (and (same-sig? g f) (= (:tid *instantiating*) (:tid (:tinst g)))))))
                                (.get ^java.util.HashMap (:names home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm)))))
-            (enter! (if bns scope home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm)) {:e :fn :id id :pos (:pos f)}))
+            (enter! (if bns scope home) (if less? (less-key f) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm))) {:e :fn :id id :pos (:pos f)}))
           (when (and cid (= k :method)) (cx-udecl-hide! home f n))
           (when bns (enter! home (block-fn-key nm) {:e :fn :id id :pos (:pos f)}))
-          (when (= k :ctor) (abi/update-cls! cid update :ctors (fnil conj []) id))
-          (when (= k :dtor) (abi/update-cls! cid assoc :dtor id))
+          (when (and (= k :ctor) (not less?)) (abi/update-cls! cid update :ctors (fnil conj []) id))
+          (when (and (= k :dtor) (not less?)) (abi/update-cls! cid assoc :dtor id))
           (when (and cid (:virtual f)) (abi/update-cls! cid update :virtuals (fnil conj []) id))
-          (when cid (abi/update-cls! cid update :methods (fnil conj []) id))
+          (when (and cid (or (not less?) (:virtual f))) (abi/update-cls! cid update :methods (fnil conj []) id))
           (swap! *order* conj [:fn id])
           ;; a defaulted <=> declares a defaulted == alongside it ([class.compare.default]/5)
           ;; (cpp-last-d: "except that the return type is replaced with bool": a written comparison category type too, and a
