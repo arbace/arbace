@@ -4062,7 +4062,13 @@
   "The events of the initializer init into the object of type t (the walker's, above), with the caller's parts p (*iw*'s
   keys): [events rest], rest the elements a braced list leaves past an array's bound."
   [t init p]
-  (let [desig (boolean (and (iw-init? init) (some (fn f [x] (or (keyword? x) (iw-at? x) (and (iw-init? x) (some f (rest x))))) (rest init))))]
+  (let [;; GNU's: an array from an array compound literal takes its list (c-silent-4-1223: it was given the literal's address)
+        init (if (and (seq? init) (= 'compound-lit (first init)) (= :array (:k (unq t))) (seq? (second init)) (= 'array (first (second init))))
+               (if (and (= 3 (count init)) (iw-char-array? t) (iw-string? (nth init 2)))
+                 (nth init 2)
+                 (with-meta (apply list 'init (drop 2 init)) (meta init)))
+               init)
+        desig (boolean (and (iw-init? init) (some (fn f [x] (or (keyword? x) (iw-at? x) (and (iw-init? x) (some f (rest x))))) (rest init))))]
     (binding [*iw* (merge {:refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))
                            :desig desig :ulast (when desig (HashMap.)) :top (atom 0)}
                           p)]
@@ -4102,6 +4108,9 @@
       @top)
     (and (seq? init) (= 'lit (first init)) (or (string? (nth init 2)) (seq? (nth init 2))))
     (inc (code-unit-count (unq (parse-type (second init))) (nth init 2)))
+    ;; GNU's: the array a compound literal is, `static char s[] = (char[]){"abc"}` (refused by name before c-silent-4-1223)
+    (and (seq? init) (= 'compound-lit (first init)) (seq? (second init)) (= 'array (first (second init))))
+    (let [tf (second init)] (if (= 3 (count tf)) (const-int (second tf)) (init-count et (cons 'init (drop 2 init)))))
     :else nil))
 
 (declare ptr-conv!)
@@ -4187,6 +4196,9 @@
         (and (seq? e) (= 'at (first e))) (let [idx! (fn [x] (let [r (ex x) k (:k (decay (unq (:t r))))]
                                                               (when-not (or (int-type? (unq (:t r))) (#{:invalid :enum :bool} k))
                                                                 (err! "array index in initializer not of integer type"))
+                                                              ;; a const object's value is none (it ended the check in a null pointer; c-silent-4-1223)
+                                                              (when (and (int-type? (unq (:t r))) (nil? (:v r)))
+                                                                (err! "nonconstant array index in initializer"))
                                                               r))]
                                            (doseq [d (rest e)]
                                              (cond (keyword? d) nil
@@ -4314,7 +4326,7 @@
                            (rest x)))]
     (when (and (any (fn [e] (when-let [r (.get rs e)] (or (not (arith-type? (unq (:t r)))) (not (only-arith? t))))) init)
                (not (wide? init)))
-      (doseq [[op _ dt v] (try (first (init-walk t init {:vtype (fn [x] (:t (.get rs x))) :ival iv :flex (atom 0)}))
+      (doseq [[op _ dt v] (try (first (init-walk t init {:vtype (fn [x] (:t (.get rs x))) :ival (fn [x] (or (iv x) (throw (ex-info "not constant" {:c/iw true})))) :flex (atom 0)}))
                                (catch arbace.lang.ExceptionInfo e (when-not (:c/iw (ex-data e)) (throw e))))
               :when (#{:store :bits} op)
               :let [r (.get rs v)] :when r]
@@ -4498,7 +4510,7 @@
     drem erf erfc exp exp10 exp2 expect expect_with_probability expm1 fabs fdim ffs ffsg ffsimax finite floor fma fmax fmin fmod
     fpclassify huge_val hypot iceil ifloor ilogb imaxabs index inf iround isascii isdigit iseqsig isfinite isinf isinf_sign isnan
     isnormal issignaling j0 j1 jn labs lceil ldexp lfloor llabs llceil llfloor llround log log10 log1p log2 logb lround memchr memcmp
-    mul_overflow_p nextafter nextafterf16b nexttoward parity parityg parityimax popcount popcountg popcountimax pow pow10 powi
+    mul_overflow_p nextafter nextafterf16b nexttoward nan nans parity parityg parityimax popcount popcountg popcountimax pow pow10 powi
     remainder rindex round roundeven scalbln scalbn signbit significand sin sinh sqrt stdc_bit_ceil stdc_bit_floor stdc_bit_width
     stdc_count_ones stdc_count_zeros stdc_first_leading_one stdc_first_leading_zero stdc_first_trailing_one stdc_first_trailing_zero
     stdc_has_single_bit stdc_leading_ones stdc_leading_zeros stdc_rotate_left stdc_rotate_right stdc_trailing_ones stdc_trailing_zeros
@@ -4637,7 +4649,7 @@
                 (= 'conv h) (when-let [x (ev (second as) k)] (let [[v _] (conv-res x (:t r))] (when (integer? v) (res (unq (:t r)) :v v))))
                 :else nil)))]
     (when (int-type? (unq (:t (res-of f))))
-      (let [vs (map :v (keep #(ev f %) (range 36)))]
+      (let [vs (keep #(:v (ev f %)) (range 36))] ; undefined for some values (gi / gi): none of those
         (when (and (<= 8 (count vs)) (integer? (first vs)) (apply = vs)) {:k :num :v (first vs)})))))
 
 (defn- const-class
@@ -4775,7 +4787,7 @@
               (nil? g) nil
               (= :obj (:kind (lookup g))) nil
               (= g "__builtin_choose_expr") (when-some [v (class-truth (const-class (first as)))] (const-class (if v (second as) (nth as 2))))
-              (#{"__builtin_constant_p" "__builtin_classify_type" "__builtin_LINE" "__builtin_types_compatible_p"} g) num
+              (#{"__builtin_constant_p" "__builtin_classify_type" "__builtin_LINE" "__builtin_types_compatible_p" "__builtin_has_attribute"} g) num
               (#{"__builtin_FILE" "__builtin_FUNCTION"} g) {:k :at :at {:base (Object.) :al 1 :str true}}
               (#{"expect" "expect_with_probability" "assoc_barrier"} bare) (const-class (first as))
               (and (folded-builtin? g) (or (str/starts-with? g "__") (not= :i (:linkage (lookup g)))) (binding [*fold-arg* true] (every? const-class as)))
@@ -4799,14 +4811,18 @@
     (letfn [(leaf [e dt top]
               (cond
                 (and (seq? e) (= 'init (first e))) (doseq [x (rest e)] (leaf x nil false))
-                (or (keyword? e) (and (seq? e) (#{'at 'c/embed} (first e))) (string? e) (number? e) (char? e)) nil
+                (or (keyword? e) (and (seq? e) (#{'at 'c/embed} (first e))) (number? e) (char? e)
+                    (and (string? e) (not (and dt (= :bool (:k (unq dt))))))) nil
                 ;; a compound literal's value is its list's (one of static storage was asked itself)
                 (and (seq? e) (= 'compound-lit (first e)) (or (not= :array (:k (unq (:t (res-of e))))) (and top (= :array (:k (unq t))))))
-                (when-not (or (file-scope?) (:static (meta e))) (doseq [x (drop 2 e)] (leaf x nil false)))
+                (when-not (or (file-scope?) (:static (meta e))) (binding [*fold-arg* true] (doseq [x (drop 2 e)] (leaf x nil false)))) ; gcc folds no const object there
                 :else
                 (let [c (const-class e)]
                   (cond
                     (nil? c) (no! e "initializer element is not constant")
+                    ;; whether an address is null (gcc's -fsyntax-only takes an object's, `static _Bool b = &x;`, and its code generator refuses it)
+                    (and (= :at (:k c)) (= :bool (:k (unq (or dt (.get ^IdentityHashMap @walked e) t-long)))))
+                    (no! e "initializer element is not computable at load time")
                     ;; an address as an integer, to a narrower one
                     (and (= :at (:k c)) (int-type? (unq (:t (res-of e)))))
                     (let [dt (unq (or dt (.get ^IdentityHashMap @walked e) t-long))]
