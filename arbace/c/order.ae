@@ -132,10 +132,10 @@
 
 (defn narrowed
   "The conversion of the tree x to t, an operation computed in t where t is narrower. fold?: as by assignment, x folded already; else a
-  cast's, made before anything is folded."
+  cast's, made before anything is folded, each operation's operands in their places as it is made."
   [t x fold?]
   (let [u (type-of x) w (bits t)
-        op2 (if fold? fold2 (fn [o t a b] [:b o t a b]))
+        op2 (if fold? fold2 (fn [o t a b] (if (and (commutes o) (swapped? a b)) [:b o t b a] [:b o t a b])))
         cv (if fold? convert (fn [t y] (cond (= t (type-of y)) y (k? y) (konst (y 2) t) :else [:x t y])))]
     (cond
       (or (= t t-bool) (>= w (bits u))) (cv t x)
@@ -192,6 +192,12 @@
   "[I J] for the operands of the operations a and b, the I-th and the J-th one value, or nil."
   [a b]
   (first (for [i [3 4] j [3 4] :when (same? (a i) (b j))] [i j])))
+
+(defn- fits-type
+  "The one narrower type the operands of the sum n were widened from, where the mask k fits it; or nil."
+  [n k]
+  (let [x (type-of (unwidened (n 3))) y (type-of (unwidened (n 4))) k (biginteger k)]
+    (when (and (= x y) (< 1 (bits x) (bits (n 2))) (not (neg? (.signum k))) (<= (.bitLength k) (- (bits x) (if (unsigned? x) 0 1)))) x)))
 
 (defn- rewritten
   "What gcc makes of the operation by its shape, or nil."
@@ -252,6 +258,9 @@
                 (same? A B) (if (k? A) (c a) (merged (c a) (c b)))
                 (if (= op 'bit-or) (kval? B 0) (all-ones? B)) (c a)
                 (if (= op 'bit-or) (all-ones? B) (kval? B 0)) (if (fx? a) [:comma t a (konst (B 2) t)] (konst (B 2) t))
+                ;; (x + y) & 63 is computed in x's and y's own type where the mask fits it
+                (and k (= op 'bit-and) (b? A '#{+ -}) (fits-type A k))
+                (let [o (other (fits-type A k) true)] (fold2 op t (convert t (fold2 (A 1) o (convert o (unwidened (A 3))) (convert o (unwidened (A 4))))) b))
                 (and k (b? A #{op}) (k? (A 4))) (fold2 op t (c (A 3)) (konst (value-of op ((A 4) 2) k) t))
                 (and (u? A 'bit-not) (u? B 'bit-not)) (fold1 'bit-not t (fold2 q t (c (A 3)) (c (B 3))))
                 i (fold2 q t (merged (c (A i)) (c (B j))) (fold2 op t (rest-of A i) (rest-of B j)))

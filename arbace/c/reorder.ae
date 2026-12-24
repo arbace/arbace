@@ -57,12 +57,12 @@
   "The leaf f of the region ids: its node of the model."
   [^ArrayList ids f value?]
   (let [[fx rd] (build/form-sight *res* *addressed* f) id (count @*info*) r (result f) t (if value? (form-class f) order/t-int)
-        variable? (and value? (or (symbol? f) (and (seq? f) (= 'c/id (first f)))))
+        variable? (and value? (build/variable-form? *res* f))
         ;; a volatile or an _Atomic object is no variable of the model's: today's order for the operation it is in (:out)
         out? (boolean (and value? (seq (filter #{:atomic :volatile} (chk/quals (:t r))))))]
     (vswap! *info* assoc id {:out out? :f f :fx (boolean fx) :rd (boolean rd) :t t :value? value?})
     (.add ids id)
-    [(cond (and variable? (not out?) (not fx)) :v fx :c :else :m) t (if variable? [(:id (:entry r)) (str f)] f) #{id}]))
+    [(cond (and variable? (not out?) (not fx)) :v fx :c :else :m) t (if (and variable? (:entry r)) [(:id (:entry r)) (str f)] f) #{id}]))
 
 (declare region)
 
@@ -110,8 +110,8 @@
 
 (defn- ordered-leaves
   "The leaves of the region in the model's order, those whose value gcc drops first; nil where today's order shows the same."
-  [{:keys [f ids]} node-leaves]
-  (when-not (some #(:out (@*info* %)) ids)
+  [{:keys [f ids skip]} node-leaves]
+  (when-not (or skip (some #(:out (@*info* %)) ids))
   (let [sets (mapv #(if (set? %) % #{(% 2)}) node-leaves)
         seqd (vec (mapcat sort sets)) lost (vec (remove (set seqd) ids))
         [fx rd] (sights sets) [fx0 rd0] (sights (map hash-set (today (.iterator ^Iterable ids) f)))]
@@ -185,7 +185,9 @@
     (let [rg (region x) [t bits] (or (target x) outer)
           ;; a bit-field's store converts to the machine's type that holds it
           to (when t (let [c (class-of t bits)] (if (and c bits) (assoc c 0 (or (first (filter #(<= (long (c 0)) (long %)) [8 16 32 64])) (c 0))) c)))]
-      (rewrite rg (let [n (order/folded (:tree rg))] (if to (order/narrowed to n true) n))))
+      ;; (a conversion the walk did not follow to here reaches the operation: today's rule has its mark)
+      (rewrite (assoc rg :skip (and (nil? t) (some #(second (.get ^IdentityHashMap % x)) (some-> (.get ^IdentityHashMap *res* chk/narrow-key) list))))
+               (let [n (order/folded (:tree rg))] (if to (order/narrowed to n true) n))))
     (or (seq? x) (vector? x))
     (let [out (when (and (seq? x) (= 2 (count x)) ('#{stmt-expr c/expr} (first x))) (or (target x) outer)) ys (mapv #(walk % false out) x)]
       (if (every? true? (map identical? x ys)) x (with-meta (if (vector? x) ys (apply list ys)) (meta x))))
