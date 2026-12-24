@@ -1,19 +1,23 @@
 /* ci-run verdict: exit 0. __builtin_object_size of a known pointer that a constant moves (c-words-1224, adfca's t4): gcc -O0 does not know the
    object of one moved back (`&buf[16] - 4`), and ci gave it 0 bytes, so that a right checked copy through it was refused. Each row holds
    gcc 15.2 -O0's four answers (types 0 to 3); the unknown (-1 -1 0 0) is right too, since ci folds less than gcc does (`buf + 4 - 1`).
-   gcc -O2 folds more, and answers 1 here. Checks itself; its mutant CI_WORDS_MUTANT=osback. */
+   gcc -O2 folds more, and answers 1 here. Checks itself; its mutant CI_WORDS_MUTANT=osback. An argument with a side effect
+   is unknown and not evaluated (gcc's answers, ab9aa's a.c; the mutant oseffect), so those rows take the unknown alone. */
 #include <stdio.h>
 #include <string.h>
 struct rec { char tag[4]; char body[12]; } r, rs[4];
 char buf[16];
 int a[4];
-static int row, bad;
+static int row, bad, n;
+static volatile int vol;
+static int f (void) { n += 10; return 1; }
 static void one (int got, int gcc, int unknown)
 {
   if (got != gcc && got != unknown) { bad = 1; printf ("row %d: %d, not %d\n", row, got, gcc); }
 }
 #define O(p, w, x, y, z) (row++, one ((int) __builtin_object_size (p, 0), w, -1), one ((int) __builtin_object_size (p, 1), x, -1), \
                           one ((int) __builtin_object_size (p, 2), y, 0), one ((int) __builtin_dynamic_object_size (p, 3), z, 0))
+#define UNKNOWN(p) O (p, -1, -1, 0, 0)
 #define END(x) (&(x)[sizeof (x) / sizeof *(x)])
 #define LAST(x) (END (x) - 1)
 static void checked (void *d, const void *s, size_t n, size_t room)
@@ -49,6 +53,17 @@ int main (void)
   O (1 + buf, 15, -1, 15, 0);
   O ((row, buf), 16, 16, 16, 16);
   O ((char *) (unsigned long) &buf[3], 13, 13, 13, 13);
+  UNKNOWN ((n++, buf));
+  UNKNOWN ((char *) (n++, buf));
+  UNKNOWN ((n = 1, buf + 2));
+  UNKNOWN ((f (), buf));
+  UNKNOWN (buf + (n++, 2));
+  UNKNOWN (&buf[n++]);
+  UNKNOWN (({ n++; buf; }));
+  UNKNOWN (n++ ? buf : buf + 4);
+  UNKNOWN ((vol, buf));
+  O (((void) 0, buf), 16, 16, 16, 16);
+  if (n || __builtin_object_size (1 + buf, 0) != 15) bad = 1;
   copy (LAST (rs), "0123456789abcde", 16);
   copy (END (buf) - 4, "end", 4);
   copy ((char *) &r + 16 - 12, "body", 5);
