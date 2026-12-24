@@ -1565,10 +1565,18 @@
   (java.util.concurrent.atomic.AtomicReference.))
 
 (defonce ^:private late-refusals
-  ;; the refusals no run under way owns: [PROGRAM LINE] each, PROGRAM the run whose token the thread carried, or nil (none);
-  ;; printed by the run route after its programs (\"late-refusal ...\"), each the judge's failure by name (N1: a thread a run
-  ;; left running refused in the next run, which the slot blamed)
+  ;; the refusals no run under way owns: [PROGRAM DURING LINE] each, PROGRAM the run whose token the thread carried, or nil
+  ;; (none), DURING the run under way when the thread met it, or nil (between runs, or after the last); printed by the run
+  ;; route after its programs (\"late-refusal ...\"), each the judge's failure by name, DURING's when there is one (N1: a thread
+  ;; a run left running refused in the next run, which the slot blamed; a80665d's P1 on 3decc5c5b5: a worker one run started,
+  ;; given its task by another, refused in the other's work)
   (atom []))
+
+(defonce ^:private run-lock
+  ;; the run's current token and its slot, read and set together (refuse-at-run's test and set, begin-run!'s and end-run!'s;
+  ;; a80665d's race on 3decc5c5b5, read, not observed: a refusal tested the token, end-run! retired it and read the slot,
+  ;; then the refusal set the slot, the next run's)
+  (Object.))
 
 (defn- live-threads
   "The host's live threads (its root group's, enumerated), or nil when it cannot list them."
@@ -1587,9 +1595,10 @@
   "A run of program p begins: its token set (run-token, run-current), the slot cleared; the host's threads before it."
   [p]
   (let [tok (object-array [p])]
-    (.set ^java.util.concurrent.atomic.AtomicReference refusal-slot nil)
     (.set ^InheritableThreadLocal run-token tok)
-    (.set ^java.util.concurrent.atomic.AtomicReference run-current tok)
+    (locking run-lock
+      (.set ^java.util.concurrent.atomic.AtomicReference refusal-slot nil)
+      (.set ^java.util.concurrent.atomic.AtomicReference run-current tok))
     {:tok tok :before (live-threads)}))
 
 (defn- end-run!
@@ -1600,12 +1609,28 @@
   (let [started (when before (remove (fn [^Thread t] (or (contains? before t) (.isDaemon t) (= t (Thread/currentThread))))
                                      (live-threads)))
         deadline (+ (System/currentTimeMillis) thread-wait-ms)
-        alive (doall (filter (fn [^Thread t] (.join t (max 1 (- deadline (System/currentTimeMillis)))) (.isAlive t)) started))]
-    (.set ^java.util.concurrent.atomic.AtomicReference run-current nil)
-    (or (.get ^java.util.concurrent.atomic.AtomicReference refusal-slot)
+        alive (doall (filter (fn [^Thread t] (.join t (max 1 (- deadline (System/currentTimeMillis)))) (.isAlive t)) started))
+        slot (locking run-lock
+               (.set ^java.util.concurrent.atomic.AtomicReference run-current nil)
+               (.get ^java.util.concurrent.atomic.AtomicReference refusal-slot))]
+    (or slot
         (when (seq alive)
           (str "core.jvm-eval: core-refused: thread: " (.getName ^Thread (first alive)) " alive " thread-wait-ms
                " ms past its entry's end")))))
+
+(def ^:private route-wait-ms
+  "The bound of the run route's wait, after its programs, for the threads they started (route-wait), in milliseconds."
+  1000)
+
+(defn- route-wait
+  "The threads alive now and not in before (the host's threads before the route's first program), daemons too, the current
+  one aside, each waited for within route-wait-ms; those still alive past it (a pool's idle worker, a worker kept in a
+  static), or nil when the host cannot list its threads."
+  [before]
+  (when before
+    (let [started (remove (fn [^Thread t] (or (contains? before t) (= t (Thread/currentThread)))) (live-threads))
+          deadline (+ (System/currentTimeMillis) route-wait-ms)]
+      (doall (filter (fn [^Thread t] (.join t (max 1 (- deadline (System/currentTimeMillis)))) (.isAlive t)) started)))))
 
 (defn- refused-run
   "f's value, f the run of program p's entry (a thunk), within begin-run! and end-run!: the run's refusal's line instead when it
@@ -1628,12 +1653,14 @@
   (let [l (str "core.jvm-eval: core-refused: " kind ": " (str/replace-first msg #"^core\.jvm-eval refused [a-z]+: " ""))
         e (UnsupportedOperationException. l)]
     (.put ^java.util.Map refusals e true)
-    ;; the run's own refusal its slot's; another run's, or one no run owns, late (late-refusals)
+    ;; the run's own refusal its slot's; another run's, or one no run owns, late (late-refusals), with the run under way
     (when-not (ctl? "jvm-refusal-caught")
       (let [tok (.get ^InheritableThreadLocal run-token)]
-        (if (and tok (identical? tok (.get ^java.util.concurrent.atomic.AtomicReference run-current)))
-          (.compareAndSet ^java.util.concurrent.atomic.AtomicReference refusal-slot nil l)
-          (swap! late-refusals conj [(when tok (aget ^objects tok 0)) l]))))
+        (locking run-lock
+          (let [cur (.get ^java.util.concurrent.atomic.AtomicReference run-current)]
+            (if (and tok (identical? tok cur))
+              (.compareAndSet ^java.util.concurrent.atomic.AtomicReference refusal-slot nil l)
+              (swap! late-refusals conj [(when tok (aget ^objects tok 0)) (when cur (aget ^objects cur 0)) l]))))))
     e))
 
 (defn jvm-refuse-at-run
@@ -2858,11 +2885,20 @@
    "silent-refuse-ueh" {:fixture "sil-refuse.ae" :entry ["Yqz" "pUeh" [] []] :refused "class"}
    "silent-refuse-cause" {:fixture "sil-refuse.ae" :entry ["Yqz" "pCause" [] []]}
    ;; a80665d's N1 on d9f76c876f (sil-refuse.ae's Yvz): a refusal of a thread a run leaves running is that run's, never the
-   ;; next's; run in this order, in one process
+   ;; next's slot; run in this order, in one process: pAsync's worker refuses 400 ms after its entry, in silent-after-2's run
+   ;; (its 1500 ms), so silent-after-2's (:during, a80665d's P1 on 3decc5c5b5), silent-async's result its own
    "silent-leak" {:fixture "sil-refuse.ae" :entry ["Yvz" "pLeak" [] []] :refused "class"}
    "silent-after" {:fixture "sil-refuse.ae" :entry ["Yvz" "pAfter" [] []]}
-   "silent-async" {:fixture "sil-refuse.ae" :entry ["Yvz" "pAsync" [] []] :late "class"}
-   "silent-after-2" {:fixture "sil-refuse.ae" :entry ["Yvz" "pAfter" [] []]}})
+   "silent-async" {:fixture "sil-refuse.ae" :entry ["Yvz" "pAsync" [] []]}
+   "silent-after-2" {:fixture "sil-refuse.ae" :entry ["Yvz" "pAfter" [] []] :late "class" :during "silent-async"}
+   ;; a80665d's P1 and P2 on 3decc5c5b5 (sil-worker.ae): a worker one run keeps in a static, given its task by another run, in
+   ;; both orders; a daemon's refusal after the route's last program (silent-late, the default list's last), met in the
+   ;; route's wait (route-wait)
+   "silent-worker-mk" {:fixture "sil-worker.ae" :entry ["Yxw" "pMk" [] []]}
+   "silent-worker-use" {:fixture "sil-worker.ae" :entry ["Yxw" "pUse" [] []] :late "class" :during "silent-worker-mk"}
+   "silent-worker-use-2" {:fixture "sil-worker.ae" :entry ["Yxv" "pUse" [] []] :refused "class"}
+   "silent-worker-mk-2" {:fixture "sil-worker.ae" :entry ["Yxv" "pMk" [] []]}
+   "silent-late" {:fixture "sil-worker.ae" :entry ["Yxd" "pLate" [] []] :late "class"}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -3595,20 +3631,28 @@
         seen (fn [w] (host-read rd w))
         rs (into {} (keep (fn [^String l] (when-let [[_ p r v] (re-matches #"result (\S+) (\S+): (.*)" l)] [[p r] (read-string v)])) lines))
         cs (into {} (keep (fn [^String l] (when-let [[_ c v] (re-matches #"control (\S+): (.*)" l)] [c (read-string v)])) lines))
-        ;; the late refusals (late-refusals), by the program whose run started the thread that met them
-        lates (reduce (fn [m ^String l] (if-let [[_ p v] (re-matches #"late-refusal (\S+): (.*)" l)] (update m p (fnil conj []) (read-string v)) m)) {} lines)
-        late? (fn [p] (let [k (:late (programs p))] (and k (some #(str/starts-with? % (str "core.jvm-eval: core-refused: " k ": ")) (get lates p)))))
+        ;; the late refusals (late-refusals): [PROGRAM DURING LINE] each, PROGRAM the run whose token the thread carried (the
+        ;; run that started it), DURING the run under way when it met the refusal, or nil; each the program's it happened
+        ;; in, DURING's, else PROGRAM's (a80665d's P1 on 3decc5c5b5: a worker one run kept in a static, given its task by
+        ;; another run, refused in the other's work, which passed); of that program's kind (:late) and, met during another's
+        ;; run, the run its :during names, else a failure by both names
+        lates (keep (fn [^String l] (when-let [[_ p d v] (re-matches #"late-refusal (\S+)(?: during (\S+))?: (.*)" l)] [p d (read-string v)])) lines)
+        late-ok? (fn [[p d v]] (let [m (programs (or d p)) k (:late m)]
+                                 (boolean (and k (str/starts-with? v (str "core.jvm-eval: core-refused: " k ": "))
+                                               (if d (= (:during m) p) (nil? (:during m)))))))
+        late? (fn [q] (some (fn [[p d :as x]] (and (= q (or d p)) (late-ok? x))) lates))
         out (volatile! []) ok (volatile! true) seeds (volatile! [])
         say (fn [pass? s] (when-not pass? (vreset! ok false)) (vswap! out conj (str (if pass? "   ok   " "   FAIL ") s)))
         verdict (fn [p route v w]
                   (cond
                     ;; a program recording a late refusal (its :late, the kind: a thread its run started, met after its
-                    ;; entry's end, a daemon's, N1 on d9f76c876f): one of that kind a non-pass of the refused class, whatever
+                    ;; entry's end, a daemon's, N1 on d9f76c876f; with :during, a thread that run started, met in this one's, P1 on
+                    ;; 3decc5c5b5): one of that kind a non-pass of the refused class, whatever
                     ;; its result; none a failure, stale
                     (and (= route "core") (:late (programs p)))
                     (if (late? p)
                       (vswap! out conj (str "   refused " p " " route ": " (pr-str v) ", a late refusal recorded (:late), never equal: expected " (pr-str w)))
-                      (say false (str p " " route ": " (pr-str v) ", stale: its :late " (pr-str (:late (programs p))) " records a late refusal it no longer meets")))
+                      (say false (str p " " route ": " (pr-str v) ", stale: its :late " (pr-str (:late (programs p))) (when-let [d (:during (programs p))] (str " with its :during " (pr-str d))) " records a late refusal it no longer meets")))
                     ;; a program recording a refusal at run time (its :refused, the kind) on the core: the refusal's line of
                     ;; that kind a non-pass of its own class, printed and counted, never equal (a80665d's K4 on 71561f07f7);
                     ;; any other result a failure, an equal one stale (M5 on 2b9d422658: a cured refusal kept its :refused)
@@ -3634,11 +3678,13 @@
     (when (some (fn [[_ r]] (= r "b2j")) (keys rs))
       (doseq [p (sort (keys programs)) :when (and (:b2j (programs p)) (contains? rs [p "core"]) (not (contains? rs [p "b2j"])))]
         (say false (str p " b2j: no result, its route judged (:b2j)"))))
-    ;; a late refusal (late-refusals) a failure by name, but of the kind its program records (:late): its run's (the token of
-    ;; the thread that met it, the run that started it), or none
-    (doseq [^String l lines :let [[_ p v] (re-matches #"late-refusal (\S+): (.*)" l)]
-            :when (and p (not (and (:late (programs p)) (str/starts-with? (read-string v) (str "core.jvm-eval: core-refused: " (:late (programs p)) ": ")))))]
-      (say false (str "late refusal of " p ": " v ", met by a thread its run started after the run's end, or of no run's")))
+    ;; a late refusal (late-refusals) a failure by name, the program's it happened in (DURING's, else its run's), but of the
+    ;; kind that program records (:late), met during the run its :during names
+    (doseq [[p d v :as x] lates :when (not (late-ok? x))]
+      (say false (str "late refusal of " p (if d (str " during " d ": " (pr-str v) ", met by a thread " p "'s run started, in " d "'s run")
+                                               (str ": " (pr-str v) ", met by a thread its run started after the run's end, or of no run's")))))
+    ;; a thread the runs started still alive past the route's wait (route-wait): named, its later refusals unread, no verdict
+    (doseq [^String l lines :when (str/starts-with? l "left-over thread: ")] (vswap! out conj (str "        " l ", its refusals after the wait unread")))
     (doseq [[c [p why]] (sort controls) :let [v (get cs c)] :when v]
       (say (and (not= v (seen (get want p))) (str/includes? (str v) why))
            (str "control " c " (" p "): " (pr-str v) " must differ from " (pr-str (seen (get want p))) " and name " why)))
@@ -3685,19 +3731,27 @@
                     (if (and (not sok) (some #(str/includes? % ", stale: ") sout))
                       [true (str "   ok   control refused stale: " p "'s expected result on the core, its :refused kept, fails as stale")]
                       [false (str "   FAIL control refused stale: " p "'s expected result on the core does not fail as stale")]))))
-        ;; the judge's late refusals (N1): a program's expected result with a late refusal of its run, the program recording
-        ;; none, must fail by its name; a program recording one (:late) without it must fail as stale
+        ;; the judge's late refusals (N1, P1): a program's expected result with a late refusal of its run, the program
+        ;; recording none, must fail by its name; one met during its run by another run's thread, by both names; a program
+        ;; recording one (:late, and one with :during) without it must fail as stale
         late (let [want (expected root)
                    q (first (sort (keep (fn [[p m]] (when (and (not (:refused m)) (not (:late m)) (string? (get want p))) p)) programs)))
-                   a (first (sort (keep (fn [[p m]] (when (:late m) p)) programs)))
-                   [qok qout] (when q (judge* root [(str "result " q " core: " (pr-str (get want q)))
-                                                    (str "late-refusal " q ": " (pr-str "core.jvm-eval: core-refused: class: a control's"))] rd))
-                   [aok aout] (when a (judge* root [(str "result " a " core: " (pr-str (get want a)))] rd))
+                   a (first (sort (keep (fn [[p m]] (when (and (:late m) (not (:during m))) p)) programs)))
+                   d (first (sort (keep (fn [[p m]] (when (and (:late m) (:during m)) p)) programs)))
+                   ctl-line (pr-str "core.jvm-eval: core-refused: class: a control's")
+                   [qok qout] (when q (judge* root [(str "result " q " core: " (pr-str (get want q))) (str "late-refusal " q ": " ctl-line)] rd))
+                   [wok wout] (when q (judge* root [(str "result " q " core: " (pr-str (get want q))) (str "late-refusal (none) during " q ": " ctl-line)] rd))
+                   stale? (fn [p] (or (nil? p) (let [[sok sout] (judge* root [(str "result " p " core: " (pr-str (get want p)))] rd)]
+                                                 (and (not sok) (some #(str/includes? % ", stale: its :late ") sout)))))
                    qf (and q (not qok) (some #(str/includes? % (str "late refusal of " q ": ")) qout))
-                   af (or (nil? a) (and (not aok) (some #(str/includes? % ", stale: its :late ") aout)))]
-               (if (and qf af)
-                 [true (str "   ok   control late refusal: " q "'s, by its name, fails" (when a (str "; " a "'s expected result without its late refusal fails as stale")))]
-                 [false (str "   FAIL control late refusal: " (if qf "" (str q "'s late refusal passes")) (if af "" (str a "'s stale :late passes")))]))
+                   wf (and q (not wok) (some #(str/includes? % (str "late refusal of (none) during " q ": ")) wout))
+                   af (stale? a) df (stale? d)]
+               (if (and qf wf af df)
+                 [true (str "   ok   control late refusal: " q "'s, by its name, fails, and one during its run, by both names"
+                            (when a (str "; " a "'s expected result without its late refusal fails as stale"))
+                            (when d (str "; " d "'s without the one its :during names, as stale")))]
+                 [false (str "   FAIL control late refusal: " (if qf "" (str q "'s late refusal passes; ")) (if wf "" (str "one during " q "'s run passes; "))
+                             (if af "" (str a "'s stale :late passes; ")) (if df "" (str d "'s stale :during passes")))]))
         all (and ok (first yes) (first read) (first other) (first stale) (first late))]
     [all (conj out (second yes) (second read) (second other) (second stale) (second late)
                (str "core.jvm-eval: " (if all "pass" "FAIL")
@@ -3710,7 +3764,8 @@
 
 (defn -main [& [cmd root & args]]
   (case cmd
-    "run" (let [[dir route & ps] args]
+    "run" (let [[dir route & ps] args
+                before (live-threads)]
             (doseq [p ps]
               (let [r (try (case route
                              "core" (run-core root dir p)
@@ -3718,8 +3773,15 @@
                              "jvm" (run-jvm root dir p))
                            (catch Throwable e (str "error: " e)))]
                 (println (str "result " p " " route ": " (pr-str r)))))
-            ;; the refusals no run owned (late-refusals: a thread a run left running, a pool's worker), each by its run's name
-            (doseq [[lp l] @late-refusals] (println (str "late-refusal " (or lp "(none)") ": " (pr-str l))))
+            ;; the threads the runs started, daemons too, waited for within route-wait-ms before the late refusals are read
+            ;; (a80665d's P2 on 3decc5c5b5: one met after the last program was dropped), each still alive named
+            (when (= route "core")
+              (doseq [^Thread t (route-wait before)]
+                (println (str "left-over thread: " (pr-str (.getName t)) ", alive " route-wait-ms " ms past the last program"))))
+            ;; the refusals no run owned (late-refusals: a thread a run left running, a pool's worker), each by its run's name,
+            ;; and the run under way's when one was
+            (doseq [[lp ld l] @late-refusals]
+              (println (str "late-refusal " (or lp "(none)") (when ld (str " during " ld)) ": " (pr-str l))))
             (when (= route "core") (println (count-line)))
             (flush)
             (System/exit 0))
