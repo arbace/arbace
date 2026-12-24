@@ -35896,19 +35896,27 @@ specification at block scope is refused in both modes ([dcl.link]; GCC's "expect
 concepts/r29-linkage-block.C), where the checker had taken it.
 
 **A packed field binds a reference only as g++ binds it** (cpp-packed-ref-1224). A packed field in g++'s sense (DECL_PACKED) is a
-member packed by its own attribute, or by its class's when the class packs its type, whose type is aligned to more than a byte. No
-bit-field and no reference is one, and `#pragma pack` makes none (abi's packed-field?). An lvalue is packed when it is such a
-member, or a member, base subobject, array element, `?:` arm, comma's right operand or prefix `++`/`--` of one (sema's
-packed-lv?, GCC's clk_packed). It is not packed past an indirection through a pointer or a reference member, an assignment's
-result, or a cast's. Where every reference binds (init-for), a reference to a packed class binds it directly. A const
-non-volatile lvalue reference or an rvalue reference binds a temporary of its value (g++'s need_temporary_p: `const int &r = s.i;
-s.i = 10;` reads the old value). Any other is GCC's "cannot bind packed field". The same rule covers `static_cast` to a reference,
-the range-based for's `auto &&__range` and a by-reference init-capture. A C-style cast and `reinterpret_cast` take the field, as
-g++ does. clang++ 23 binds every packed field directly and refuses none. Ours is g++'s, the crop's judge: main's r1.C and r2.C,
-52 lines refused and the rest taken, as rows (test/cpp/selftest/packed/, packed-diag.sh). The code generator still refuses a
-packed layout itself ("a member less aligned than its type"), so the temporaries are the checker's until that is lifted
-(silent/packed-ref-temp.refused, g++'s run in its header). diag.ae's earlier walk stays for the class copies sema does not make
-(ext/packed8.C, other/crash-4.C); a line both report counts once.
+member packed by its own attribute, or by its class's when the class packs its type, whose type is aligned to more than a byte,
+the typedef's alignment when one is written (`typedef int al1 __attribute__((aligned(1)));` makes none). No bit-field and no
+reference is one, and `#pragma pack` makes none (abi's packed-field?). An lvalue is packed when it is such a member, or a member,
+base subobject, array element by subscript (no `*s.a`), `?:` arm, comma's right operand or prefix `++`/`--` of one
+(sema's packed-lv?, GCC's clk_packed). It is not packed past an indirection through a pointer computed (`*(s.a + 1)`,
+`(s.ap + 1)->x`) or a reference member, an assignment's result, or a cast's. Where every reference binds (init-for), a reference
+to a packed class binds it directly. A reference to a less qualified type is refused first (`const int &r = s.vi;` of a volatile
+field discards qualifiers). A const non-volatile lvalue reference or an rvalue reference binds a temporary of its value (g++'s
+need_temporary_p: `const int &r = s.i; s.i = 10;` reads the old value), an array's copied element by element; the qualifiers
+are read at every level of an array, so `for (int x : b.v)` of a `const B &b` copies it. Any other is GCC's "cannot bind packed
+field", and so, in the checker, is the temporary of a class copied by a constructor or destructor of its own (TREE_ADDRESSABLE).
+The same rule covers `static_cast` to a reference (its temporary extended as a declaration's, in constant evaluation too), the
+range-based for's `auto &&__range`, a by-reference init-capture, and the parameter of `std::move`, `forward`, `as_const` and
+`addressof`, which the code generator folds. A C-style cast and `reinterpret_cast` take the field, as g++ does. clang++ 23 binds
+every packed field directly and refuses none. Ours is g++'s, the crop's judge: main's r1.C and r2.C and a99929's findings (r3.C,
+r4.C), as rows (test/cpp/selftest/packed/, packed-diag.sh). The code generator lays out a member `packed, aligned(4)`, which keeps
+its type's alignment, and binds its temporaries (silent/packed-ref-run, -const, -class and -xvalue, g++'s values; main's bound
+the field in silence). A member less aligned than its type it still refuses ("a member less aligned than its type",
+silent/packed-ref-temp.refused, g++'s run in its header). `decltype(take(s.i))` is taken still, the operand's binding not judged.
+diag.ae's earlier walk stays for the class copies sema does not make (ext/packed8.C, other/crash-4.C); a line both report counts
+once.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
