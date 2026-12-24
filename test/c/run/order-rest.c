@@ -194,6 +194,12 @@ static void r130(void) {
   { reset(); long long v = -(fu ()) * -gu; printf("140 %lld %s\n", v, tr); }
   { reset(); long long v = gi & -(fi () == 5); printf("141 %lld %s\n", v, tr); }
   { reset(); long long v = gi - (gi & fi ()); printf("142 %lld %s\n", v, tr); }
+  { reset(); long long v = (B.c = ((((unsigned char) B.n) + (fu () << (2 & 3))) + (((short) qb ()) | ((long) 7)))); printf("143 %lld %lld %s\n", v, (long long)B.c, tr); }
+  { reset(); long long v = (idu (gu + 1 + fu ()), 3) + 1; printf("144 %lld %s\n", v, tr); }
+  { reset(); long long v = 5 + (idu (gu + 1 + fu ()), idu (gu + 2 + fu ()), gu); printf("145 %lld %s\n", v, tr); }
+  { reset(); long long v = fi () - (fb () | 1); printf("146 %lld %s\n", v, tr); }
+  { reset(); long long v = fi () - (fb () | 7); printf("147 %lld %s\n", v, tr); }
+  { reset(); long long v = fi () - ((fuc () & 3) & 4); printf("148 %lld %s\n", v, tr); }
 }
 int main(void) {
   r0();

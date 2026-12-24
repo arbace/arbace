@@ -197,24 +197,20 @@
   [a b]
   (first (for [i [3 4] j [3 4] :when (same? (a i) (b j))] [i j])))
 
-(defn- may-be-set
-  "The bits that the value of the tree n can have set, as an unsigned number."
+(defn- known-bits
+  "The bits a comparison, a mask by a constant or a product by one can have set, under conversions, as an unsigned number; nil of another tree."
   ^java.math.BigInteger [n]
-  (let [t (type-of n) mask (fn [t] (.subtract (.shiftLeft java.math.BigInteger/ONE (int (bits t))) java.math.BigInteger/ONE)) all (mask t)]
-    (case (n 0)
-      :k (.and (biginteger (n 2)) all)
-      :x (let [m (n 2) s (type-of m) v (may-be-set m)] (if (and (< (bits s) (bits t)) (not (unsigned? s)) (.testBit v (dec (int (bits s))))) all (.and v all)))
-      :b (cond (b? n compares) java.math.BigInteger/ONE
-               (= 'bit-and (n 1)) (.and (may-be-set (n 3)) (may-be-set (n 4)))
-               ('#{bit-or bit-xor} (n 1)) (.or (may-be-set (n 3)) (may-be-set (n 4)))
-               :else all)
-      all)))
+  (let [one java.math.BigInteger/ONE all (.subtract (.shiftLeft one (int (bits (type-of n)))) one) k (when (and (= :b (n 0)) (k? (n 4))) (biginteger ((n 4) 2)))]
+    (cond (= :x (n 0)) (some-> (known-bits (n 2)) (.and all))
+          (b? n compares) one
+          (and k (b? n '#{bit-and})) (.and k all)
+          (and k (b? n '#{*}) (not (zero? (.signum k)))) (.andNot all (.subtract (.shiftLeft one (.getLowestSetBit k)) one)))))
 
 (defn- minus-bit
   "b where the tree n is -b, signed, or one widened, b a value of one bit; or nil."
   [n]
   (cond (and (= :x (n 0)) (< (bits (type-of (n 2))) (bits (n 1)))) (recur (n 2))
-        (and (u? n '-) (not (unsigned? (type-of n))) (= java.math.BigInteger/ONE (may-be-set (n 3)))) (n 3)))
+        (and (u? n '-) (not (unsigned? (type-of n))) (let [z (unwidened (n 3))] (or (= t-bool (type-of z)) (= java.math.BigInteger/ONE (known-bits z))))) (n 3)))
 
 (defn- fits-type
   "The one narrower type the operands of the sum n were widened from, where the mask k fits it; or nil."
@@ -281,10 +277,11 @@
                 (same? A B) (if (k? A) (c a) (merged (c a) (c b)))
                 (if (= op 'bit-or) (kval? B 0) (all-ones? B)) (c a)
                 (if (= op 'bit-or) (all-ones? B) (kval? B 0)) (if (fx? a) [:comma t a (konst (B 2) t)] (konst (B 2) t))
-                ;; what the bits x can have decide
-                (and k (= op 'bit-or) (zero? (.signum (.andNot (may-be-set a) (wrap k (assoc t 1 true)))))) (if (fx? a) [:comma t a (konst k t)] (konst k t))
-                (and k (= op 'bit-and) (zero? (.signum (.and (may-be-set a) k)))) (if (fx? a) [:comma t a (konst 0 t)] (konst 0 t))
-                (and k (= op 'bit-and) (zero? (.signum (.andNot (may-be-set a) k)))) (c a)
+                ;; what the bits x can have decide: a mask's or a comparison's, or all of a narrower unsigned type's
+                (and k (= op 'bit-or) (or (some-> (known-bits a) (.andNot (wrap k (assoc t 1 true))) .signum zero?)
+                                          (let [x (unwidened a) u (type-of x)] (and (< (bits u) (bits t)) (unsigned? u) (= k (.subtract (.shiftLeft java.math.BigInteger/ONE (int (bits u))) java.math.BigInteger/ONE))))))
+                (if (fx? a) [:comma t a (konst k t)] (konst k t))
+                (and k (= op 'bit-and) (some-> (known-bits a) (.and k) .signum zero?)) (if (fx? a) [:comma t a (konst 0 t)] (konst 0 t))
                 (and k (= op 'bit-and) (b? A '#{bit-or}) (k? (A 4)) (zero? (.signum (.andNot k (biginteger ((A 4) 2)))))) (if (fx? a) [:comma t a (konst k t)] (konst k t))
                 ;; (x + y) & 63 is computed in x's and y's own type where the mask fits it
                 (and k (= op 'bit-and) (b? A '#{+ -}) (fits-type A k))

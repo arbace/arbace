@@ -2,7 +2,7 @@
 expression of variables and calls, every call writing every variable, so that the printed value and trace tell the order.
   order_rest.py SEED N MODE    a program of N rows on the standard output
 MODE: words joined by +: op (always), con (constants), un (- and ~), comma, cast, bitint, mix (?:, calls' arguments, comparisons,
-shifts), or real: the shapes the integer expressions with a call of our C corpora have; with op, every
+shifts), flt, ptr and cx (floating, pointer and complex operations, one kind a program), or real: the shapes the integer expressions with a call of our C corpora have; with op, every
 second row. The judge is gcc 15.2's own output."""
 import random, sys
 
@@ -54,7 +54,7 @@ def main():
         if 'un' in mode and r < .15:
             return f'{R.choice("-~")}({expr(d - 1)})'
         if 'comma' in mode and .15 <= r < .27:
-            return f'({call()}, {expr(d - 1)})'
+            return f'({call() if R.random() < .6 else f"say ({expr(d - 1)})"}, {expr(d - 1)})'
         if 'cast' in mode and .27 <= r < .4:
             return f'(({T[R.choice(KS)]}) {expr(d - 1)})'
         if 'mix' in mode and .4 <= r < .6:
@@ -62,6 +62,59 @@ def main():
                              lambda: f'({expr(d - 1)} {R.choice(["<", "==", "<=", "!="])} {expr(d - 1)})',
                              lambda: f'({expr(d - 1)} << ({leaf()} & 3))'])()
         return f'({expr(d - 1)} {R.choice("++*&|^--")} {expr(d - 1)})'
+
+    small = lambda: R.choice(['1', '2', '3', 'gi', 'gl', 'gu', 'gsh', 'fi ()', 'fl ()', 'fu ()', 'fi ()', 'fsh ()'])
+    comma = lambda x: f'({call() if R.random() < .6 else f"say ({small()} + {small()})"}, {x})'
+
+    def flt(d):
+        r = R.random()
+        if d == 0:
+            return R.choice(['1.0', '2.0', '-1.0', '0.0', '0.5']) if r < .15 else small() if r < .22 else R.choice(['gd', 'gd', 'gd', 'gf', 'gL', 'fd ()', 'fd ()', 'fd ()', 'ff ()', 'fL ()'])
+        if r < .15:
+            return f'-({flt(d - 1)})'
+        if r < .25:
+            return comma(flt(d - 1))
+        if r < .32:
+            return f'(({R.choice(["float", "double", "int", "long double"])}) {flt(d - 1)})'
+        if r < .40:
+            return f'({small()} ? {flt(d - 1)} : {flt(d - 1)})'
+        if r < .48:
+            return f'({flt(d - 1)} {R.choice(["<", "==", ">", "!="])} {flt(d - 1)})'
+        return f'({flt(d - 1)} {R.choice("++--**/")} {flt(d - 1)})'
+
+    def ptr(d):
+        r = R.random()
+        if d == 0:
+            return R.choice(['gP', 'gP', 'hP', 'fP ()', 'fP ()', 'fQ ()', 'mem', '(&gP[gi])'])
+        if r < .15:
+            return comma(ptr(d - 1))
+        if r < .22:
+            return f'({small()} ? {ptr(d - 1)} : {ptr(d - 1)})'
+        if r < .3:
+            return f'(&{ptr(d - 1)}[{small()}])' if r < .27 else f'({small()} + {ptr(d - 1)})'
+        i = lambda: R.choice([small, small, lambda: comma(small()), lambda: f'({small()} {R.choice("+-*")} {small()})', lambda: f'(int) ({ptr(d - 1)} - {ptr(d - 1)})'])()
+        return f'({ptr(d - 1)} {R.choice("+++-")} {i()})'
+
+    def ptrs(d):
+        r = R.random()
+        x = ptr(d)
+        return f'{x} - mem' if r < .5 else f'({x} - {ptr(d - 1)}) + {small()}' if r < .7 else f'{x} {R.choice(["==", "<", "!=", ">="])} {ptr(d - 1)}'
+
+    def cx(d):
+        r = R.random()
+        if d == 0:
+            return R.choice(['gz', 'gz', 'fz ()', 'fz ()', 'gzf', 'fzf ()'] if fcx else ['gzi', 'fzi ()', 'fzi ()'])
+        if r < .15:
+            return f'-({cx(d - 1)})'
+        if r < .28:
+            return comma(cx(d - 1))
+        if r < .34:
+            return f'({small()} ? {cx(d - 1)} : {cx(d - 1)})'
+        if r < .6:
+            q = R.choice(['gd', 'fd ()', 'fd ()', 'gf', 'ff ()', '2.0', '-fd ()', '-gd'] if fcx else ['gi', 'fi ()', '2', '1', '-fi ()'])
+            a, b = R.choice([(cx(d - 1), q), (q, cx(d - 1))])
+            return f'({a} {R.choice("++-*")} {b})'
+        return f'({cx(d - 1)} {R.choice("+++--*")} {cx(d - 1)})'
 
     def shaped(s):
         return ''.join({'V': lambda: f'g{R.choice(KS)}', 'M': lambda: f'a{R.choice(KS)}[1]', 'C': call}[c]() if c in 'VMC' else c for c in s)
@@ -72,12 +125,38 @@ def main():
             'static char tr[99]; static int tn, tick;',
             'static void bump(char c) {', '  tr[tn++] = c; tr[tn] = 0; tick++; int v = 3 * tick + 2;']
     out += [f'  g{k} = a{k}[1] = {"v > 4" if k == "b" else "v"};' for k in T]
-    out += ['  B.f = B.n = B.m = B.w = B.c = B.s = v;', '}',
+    other = [m for m in ('flt', 'ptr', 'cx') if m in mode]
+    G = {'flt': ' gd = v; gf = v + 1; gL = v + 2;', 'ptr': ' gP = mem + v; hP = mem + v + 1;', 'cx': ' gz = v + 2.0i; gzf = v + 1.0fi; gzi = v + 1i; gd = v; gf = v + 1;'}
+    C = {'flt': ['d', 'f', 'L'], 'ptr': ['P'], 'cx': ['z', 'zf', 'zi', 'd', 'f']}
+    X = {'d': 'double', 'f': 'float', 'L': 'long double', 'P': 'int *', 'z': '_Complex double', 'zf': '_Complex float', 'zi': '_Complex int'}
+    if other:
+        out[1:1] = ['static int mem[999], *hP, *fQ(void);'] + [f'static {X[k]} g{k}; static {X[k]} f{k}(void);' for k in C[other[0]]]
+        out += [G[other[0]]]
+    out += ['  B.f = B.n = B.m = B.w = B.c = B.s = v;', '}', 'static int say(long long x) { tr[tn++] = (char)(65 + (x & 15)); tr[tn] = 0; return 1; }',
             "static void reset(void) { tick = -1; tn = 0; bump('.'); tick = 0; tn = 0; tr[0] = 0; }"]
     out += [f"static {t} f{k}(void) {{ bump('{k[0]}'); return tick & 3; }} static {t} (*q{k})(void) = f{k}; "
             f"static {t} id{k}({t} x) {{ return x; }}" for k, t in T.items()]
+    if other:
+        out += [f"static {X[k]} f{k}(void) {{ bump('{k[0]}'); return {'mem + ' if k == 'P' else ''}(tick & 3); }}" for k in C[other[0]]]
+        out += ["static int *fQ(void) { bump('Q'); return mem + 7; }"] if other == ['ptr'] else []
     rows = []
     for j in range(n):
+        fcx = R.random() < .8
+        while other:
+            d = R.choice([1, 2, 2, 3])
+            e = {'flt': flt, 'ptr': ptrs, 'cx': cx}[other[0]](d)
+            if ' ()' in e:
+                break
+        if other:
+            r = R.random()
+            if other == ['cx']:
+                t = '_Complex double' if fcx else '_Complex int'
+                rows.append(f'  {{ reset(); {t} v = {e}; printf("{j} %.9g %.9g %s\\n", (double)__real__ v, (double)__imag__ v, tr); }}' if r < .7 else
+                            f'  {{ reset(); double v = __real__ ({e}) {R.choice("+-*")} {R.choice(["gd", "fd ()", "gi", "fi ()"])}; printf("{j} %.9g %s\\n", v, tr); }}')
+            else:
+                t = 'long' if other == ['ptr'] else R.choice(['double', 'double', 'float', 'long double', 'int'])
+                rows.append(f'  {{ reset(); {t} v = {e}; printf("{j} %.9g %s\\n", (double)v, tr); }}')
+            continue
         while True:
             e = shaped(shapes[j // (1 + ('op' in mode)) % len(shapes)]) if shapes and (j % 2 or 'op' not in mode) else expr(R.choice([1, 2, 2, 3]))
             if ' ()' in e:

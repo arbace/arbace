@@ -132,15 +132,17 @@
 (declare walk)
 
 (defn- rebuilt
-  "The form f as it is written, its leaves in the text's order replaced by their names (a comma's left parts, evaluated already, dropped)."
-  [^java.util.Iterator names f]
+  "The form f as it is written, its leaves in the text's order replaced by names'; held?: they are evaluated already, and a comma's left
+  parts go."
+  [^java.util.Iterator names f held?]
   (let [[k i] (parts f)]
     (case k
       :const f
       (:leaf :arms) (.next names)
-      :at (let [x (rebuilt names (nth f i))] (with-meta (apply list (map-indexed #(if (= %1 i) x %2) f)) (meta f)))
-      :comma (do (doseq [_ (butlast (rest f))] (.next names)) (rebuilt names (last f)))
-      :op (with-meta (apply list (first f) (mapv #(rebuilt names %) (rest f))) (meta f)))))
+      :at (let [x (rebuilt names (nth f i) held?)] (with-meta (apply list (map-indexed #(if (= %1 i) x %2) f)) (meta f)))
+      :comma (let [ls (mapv (fn [_] (.next names)) (butlast (rest f))) x (rebuilt names (last f) held?)]
+               (if held? x (with-meta (apply list 'comma (conj ls x)) (meta f))))
+      :op (with-meta (apply list (first f) (mapv #(rebuilt names % held?) (rest f))) (meta f)))))
 
 (defn- rewrite
   "The region's form with its leaves evaluated in gcc's order: identical where nothing changes. n: the region's node of the model, folded."
@@ -155,7 +157,7 @@
     (if-let [order (ordered-leaves rg ls)]
       (let [names (into {} (for [i ids] [i (symbol (str "ci_o" (vswap! *names* inc)))]))
             field (into {} (for [i ids :let [{:keys [t value?]} (@*info* i)] :when (and value? (nil? (type-tag t)))] [i (list '.-v (names i))]))
-            body (rebuilt (.iterator ^Iterable (mapv #(or (field %) (names %)) ids)) f)]
+            body (rebuilt (.iterator ^Iterable (mapv #(or (field %) (names %)) ids)) f true)]
         (with-meta
           (let [body (reduce (fn [body i]
                           (let [{:keys [t value?]} (@*info* i) x (inner i) nm (names i) more (if (and (seq? body) (= ::seq (first body))) (rest body) [body])]
@@ -169,7 +171,7 @@
           (dissoc (meta f) :c/paren)))
       ;; the leaves alone
       (let [xs (into {} (for [i ids :let [x (inner i)] :when (not (identical? x (:f (@*info* i))))] [i x]))]
-        (if (empty? xs) f (rebuilt (.iterator ^Iterable (mapv #(get xs % (:f (@*info* %))) ids)) f))))))
+        (if (empty? xs) f (rebuilt (.iterator ^Iterable (mapv #(get xs % (:f (@*info* %))) ids)) f false))))))
 
 (defn- target "[TYPE BITS]: what the value of the form x is converted to as by assignment; or nil." [x]
   (some-> ^IdentityHashMap (.get ^IdentityHashMap *res* chk/target-key) (.get x)))
