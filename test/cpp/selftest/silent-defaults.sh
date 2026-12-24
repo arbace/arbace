@@ -17,6 +17,9 @@
 # -vbvb, -vbvb-nodef and -two (a58e's reading: a virtual base's virtual base, a double diamond).
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so.
+# cpp-headers-7-1224: hdr7-fold-* (folds in a dependent decltype of a function template's signature) with NAME.names, the mangled names
+# of the program's definitions but main's, sorted, as g++ 15.2 and clang++ 23 name them (alike, main's runs): a name no other unit
+# could link to is silent here, the program's own calls naming it alike.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
@@ -53,6 +56,12 @@ for n in $names; do
     if [ -f "$w/gen/gen.ll" ] && cmp -s <(calls_of "$w/gen/gen.ll") "$d/$n.calls"
     then ok "$n: clang's calls of the inheriting constructors"
     else bad "$n: the inheriting constructors' calls differ from clang's: $(diff <(calls_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.calls" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+  fi
+  names_of() { grep '^define' "$1" | sed -E 's/^[^@]*@(_Z[A-Za-z0-9_]*)\(.*/\1/; t; d' | sort -u; }
+  if [ -f "$d/$n.names" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(names_of "$w/gen/gen.ll") "$d/$n.names"
+    then ok "$n: the compilers' mangled names"
+    else bad "$n: the mangled names differ from the compilers': $([ -f "$w/gen/gen.ll" ] && diff <(names_of "$w/gen/gen.ll") "$d/$n.names" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
   "$root/bin/ci" run "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
