@@ -17833,7 +17833,10 @@
 
 (def ^:private new-align 16) ; __STDCPP_DEFAULT_NEW_ALIGNMENT__ on x86-64
 
-(defn overaligned? [t] (> (long (abi/align-of t)) (long new-align)))
+(defn overaligned?
+  "`t`'s alignment is above the default new's, so an aligned allocation function is asked for: from C++17 (P0035R4; g++'s
+  aligned_new_threshold is 0 before it. options-silent-1224: every standard had asked for one)."
+  [t] (and (>= (long *cxx-year*) 17) (> (long (abi/align-of t)) (long new-align))))
 
 (defn- align-val-t [] (some-> (try (lookup-qualified *root* ["std" "align_val_t"] true) (catch arbace.lang.ExceptionInfo _ nil)) type-entity :ty))
 
@@ -17878,7 +17881,12 @@
   "FindUsualDeallocationFunction: the global usual deallocation function for {:size :align}."
   [array? target]
   (let [nm (if array? "operator delete[]" "operator delete")
-        ids (second (alloc-lookup nil nm true))]
+        ;; (options-silent-1224: the global sized deallocation functions are usual ones from C++14, N3778, and the aligned ones from
+        ;; C++17, P0035R4: before, a program's own is a placement form, never the one a delete-expression calls)
+        sized? (>= (long *cxx-year*) 14) aligned? (>= (long *cxx-year*) 17)
+        target {:size (and sized? (:size target)) :align (and aligned? (:align target))}
+        ids (remove (fn [id] (let [u (usual-dealloc-info id)] (or (and (not sized?) (:size u)) (and (not aligned?) (:align u)))))
+                    (second (alloc-lookup nil nm true)))]
     (or (resolve-dealloc ids target) (implicit-dealloc array? target))))
 
 (defn dtor-dealloc

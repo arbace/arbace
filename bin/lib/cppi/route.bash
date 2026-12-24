@@ -35,14 +35,19 @@ cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `O
       -fabi-compat-version=*) echo "$o: ABI compatibility aliases other than g++ 15.2's default 13 (c-family/c-opts.cc), which the run route does not make"; return ;;
       -fnew-ttp-matching|-fno-new-ttp-matching) echo "$o: which template template arguments match (P0522R0) chosen by hand, a change of meaning the run route does not model"; return ;;
       -fno-implicit-templates) echo "$o: no implicit instantiation of the templates a program uses, which may then not link"; return ;;
-      -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) echo "$o: the program names __OPTIMIZE__ or __NO_INLINE__, whose value its -O level sets, and the run judges at -O0"; return ;;
+      -Ofast|-ffast-math) echo "$o: gcc's arithmetic rewritten past IEEE's, and its macros (C's table, :fp)"; return ;;
+      -include|-imacros) echo "$o: a file read before the program's first line, which the run route does not read"; return ;;
+      -fconcepts) echo "$o: concepts before C++20, and __cpp_concepts, which the run route does not turn on"; return ;;
+      -fexcess-precision=*) echo "$o: _Float16's excess precision other than the standard's default (c-family/c-opts.cc)"; return ;;
+      -O|-O[0-9]*|-Os|-Og|-Oz) echo "$o: the program names __OPTIMIZE__ or __NO_INLINE__, whose value its -O level sets, and the run judges at -O0"; return ;;
       -funsigned-bitfields|-fno-signed-bitfields) echo "$o: plain bit-fields unsigned, a layout other than x86-64's psABI (C's table refuses it, :layout)"; return ;;
       -frange-for-ext-temps|-fno-range-for-ext-temps) echo "$o: the range-based for's temporaries' lifetime other than the standard's default (on from C++23: c-family/c-opts.cc)"; return ;;
       -fstrong-eval-order|-fno-strong-eval-order|-fstrong-eval-order=*) echo "$o: an evaluation order other than the standard's default (all from C++17, some before: c-family/c-opts.cc)"; return ;;
       -fsanitize*|-fno-sanitize*) echo "$o: instrumentation the program does not call (C's table, :instr): a run with no report is not the test the option asks for"; return ;;
       *) if [[ $o =~ $cppi_instr ]]; then
            echo "$o: instrumentation the program does not call, files it does not write (C's table, :instr): a run with no profile is not the test the option asks for"; return
-         fi ;;&
+         fi
+         if [[ $o =~ $cppi_mean ]]; then echo "$o: a change of meaning the run route does not reproduce (C's table refuses it for C++, arbace.repr.c.host/option-rules)"; return; fi ;;&
       -fno-threadsafe-statics)
         if cppi_code_names "$p" '<thread>|<future>|pthread|std::(j?thread|async)'; then
           echo "$o: local statics initialised without a guard in a program that starts threads"; return
