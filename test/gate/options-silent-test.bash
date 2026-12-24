@@ -5,7 +5,7 @@
 #    -std=, no file; the ones taken print what they mean; the generator's (gen-file) by read-options at :run
 #  - C's allow-list for C++: -fnon-call-exceptions and -fnothrow-opt
 #  - bin/repr-rust read, bin/repr-ocaml read, bin/repr-mlir read|print, bin/rsi run --front mir
-#  - Haskell: header.ae's asserts-checked?, typecheck.ae's unmodelled-flag
+#  - Haskell: header.ae's asserts-checked?, typecheck.ae's unmodelled-flag and checked-assert, libcheck.ae's unit-flags
 #  - the control: with no rows of unread-options the same options are taken in silence again
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -40,7 +40,8 @@ refused "--edition 2018: not modelled" "$here/bin/rsi" run --front mir --edition
 
 # ---- the rules
 cat > "$t/rules.ae" <<'A'
-(require '[arbace.repr.cpp.host :as h] '[arbace.repr.c.host :as ch] '[arbace.repr.haskell.header :as hh] '[arbace.repr.haskell.typecheck :as tc])
+(require '[arbace.repr.cpp.host :as h] '[arbace.repr.c.host :as ch] '[arbace.repr.haskell.header :as hh] '[arbace.repr.haskell.typecheck :as tc]
+         '[arbace.repr.haskell.libcheck :as lc])
 (defn check [what ok] (println (str (if ok "ok   " "FAIL ") what)))
 (defn names [route std & opts] (mapv first (:refused (h/read-options opts std route))))
 (doseq [[route std opts want]
@@ -63,6 +64,14 @@ cat > "$t/rules.ae" <<'A'
   (check (str "asserts-checked? " fs " " want) (= want (boolean (hh/asserts-checked? fs)))))
 (doseq [f ["-F" "-pgmF" "-fplugin=P" "-prof" "-fhpc" "-forig-thunk-info" "-finfo-table-map" "-fcheck-prim-bounds"]] (check (str "Haskell refuses " f) (tc/unmodelled-flag f)))
 (doseq [f ["-fno-warn-tabs" "-O" "-fdefer-type-errors"]] (check (str "Haskell takes " f) (nil? (tc/unmodelled-flag f))))
+;; an occurrence of assert is assertError's under the name assert, but for asserts ignored; assertError's own and another assert stay
+(let [a ["ext" "var" "GHC.Internal.Base" "assert"] e ["ext" "var" "GHC.Internal.IO.Exception" "assertError"] m ["ext" "var" "Main" "assert"] f #'tc/checked-assert]
+  (check "assert is assertError, labelled assert" (= [e "assert"] (f a)))
+  (check "assertError's own call keeps its name" (= [e nil] (f e)))
+  (check "a program's own assert stays" (= [m nil] (f m)))
+  (check "ignored: the library's assert" (= [a nil] (binding [tc/*asserts* false] (f a)))))
+(doseq [[u want] [["ghc-internal" true] ["base" true] ["base-4.22.0.0-1a2b" true] ["text-2.1.3-1a2b" false] ["base-compat" false] ["Cabal" false]]]
+  (check (str "the own library " u (if want " checks" " ignores") " its asserts") (= want (boolean (hh/asserts-checked? (lc/unit-flags u))))))
 (println "END")
 A
 arbace_tool "$t/rules.ae" > "$t/rules.out" 2>&1

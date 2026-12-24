@@ -132,6 +132,8 @@
   (let [i (fresh-id)] (swap! *metas* assoc i {:level *level*}) [:mv i]))
 (defn- error! [& msg] (when *errors* (swap! *errors* conj (apply str msg))))
 
+(def ^:dynamic *asserts* "The module's `assert`s are checked (the renamed tree's :asserts, header/asserts-checked?)" true)
+
 (defn unmodelled-flag
   "options-silent-1224: why this front end refuses a module compiled under the GHC flag `f` (the command line's or an OPTIONS_GHC
   pragma's), nil for the others. Each was dropped in silence. -O, -O1 and -O2 are not here: this front end is -O0's (doc/haskell/
@@ -3823,6 +3825,13 @@
   [env e]
   (with-ectx e #(infer* env e)))
 
+(defn- checked-assert
+  "options-silent-1224: GHC.Tc.Gen.Head's tcInferId of assertIdKey: an occurrence n of Control.Exception's assert is assertError's, its
+  call stack's entry named assert ([NAME LABEL]), unless the asserts are ignored: [n nil]. It was the library's assert, which checks
+  nothing: `assert False x` was x in silence. (In the renamed tree it is assert, in GHC's too.)"
+  [n]
+  (if (and *asserts* (= n ["ext" "var" "GHC.Internal.Base" "assert"])) [(ext-name "var" "GHC.Internal.IO.Exception" "assertError") "assert"] [n nil]))
+
 (defn- infer*
   [env e]
   (let [v (lval e)]
@@ -3831,7 +3840,7 @@
               ;; HF10-P54 (a): [] is an ExplicitList (GHC.Rename.Expr's rnExpr of nilDataConName, Note [Empty lists])
               (if (and (= n (ext-name "data" "GHC.Internal.Types" "[]")) (ovl-lists?))
                 (ovl-list env [(list-ty (fresh-meta)) (list 'v n)] 0)
-                (let [app-head? *app-head* [t c] (binding [*app-head* false] (var-occ env n (lsp (arg v 2))))]
+                (let [app-head? *app-head* [t c] (binding [*app-head* false] (let [[n label] (checked-assert n)] (var-occ env n (lsp (arg v 2)) label)))]
                   [t (if app-head? c (con-eta n t c 0))]))
               (let [r (lval (arg v 2))]
                 (if (and *defer-holes* (seq? r) (= 'unqual (first r)) (str/starts-with? (str (nth r 2)) "_"))
@@ -3934,7 +3943,7 @@
       ;; the body) skipped as GHC's inferred ones are; a local or unknown head ignores them
       HsAppType (let [[h tas] (loop [x v tas []]
                                 (if (= 'HsAppType (con x)) (recur (lval (arg x 2)) (cons (arg (arg x 3) 2) tas)) [x (vec tas)]))
-                      n (when (= 'HsVar (con h)) (nm (arg h 2)))
+                      [n label] (checked-assert (when (= 'HsVar (con h)) (nm (arg h 2))))
                       ;; a binder of this module with a signature has specified quantifiers too (unsafeEqualityProof's
                       ;; own recursive @a @b); an inferred binder's are not (GHC's InferredSpec)
                       le (when n (get env n))
@@ -3963,7 +3972,7 @@
                           ;; dummy argument, as var-occ's: SNat @62 is $bSNat at KnownNat 62's evidence)
                           ps (when (and (nil? le) (= "data" (nth n 1))) (some-> *patsyns* deref (get n)))
                           core (or (:core le) (list 'v (cond ps (builder-name n) (= "data" (nth n 1)) (ext-name "var" (nmod n) (occ n)) :else n)))
-                          c (app* core (mapv #(if le (want! %) (want-at! % n (lsp (arg h 2)))) preds))]
+                          c (app* core (mapv #(if le (want! %) (want-at! % n (lsp (arg h 2)) label)) preds))]
                       [t (if (and ps (builder-dummy? ps)) (app* c [unit#-core]) c)])
                     (infer env (arg v 2))))
       ;; UnboxedSums (GHC.Tc.Gen.Expr's ExplicitSum): alternative alt of arity n, the other components fresh
@@ -7129,6 +7138,7 @@
               *tv-kinds* (atom {}) *tc-kinds* (atom {}) *tv-kind-anns* (atom {}) *kind-links* (atom []) *kind-sigs* (atom [])
               *wanteds* (atom []) *evidence* (atom {}) *unfoldings* (atom {}) *tycons* (atom {})
               *derivs* (atom []) *deriv-aux* (atom []) *fixities* (atom {}) *ddescs* (atom {}) *exts* (set (:exts (second tree)))
+              *asserts* (:asserts (second tree) true)
               *ltypes* (atom {}) *skolem-givens* (atom []) *kind-arity* (atom {}) *families* (atom {}) *deferred-eqs* (atom [])
               *implic-eqs* (atom []) *patsyns* (atom {}) *own-fam-insts* (atom []) *iface-meta* (atom {})
               *static-binds* (atom [])
