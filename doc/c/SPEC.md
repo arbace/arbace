@@ -3716,6 +3716,32 @@ bit for bit. What stays apart:
 - Any other name of the Guide's is not declared: the checker refuses it where its result is used as a vector, and a call for its effect alone (`_mm_setcsr(n);`) stops by name,
   "undefined function _mm_setcsr".
 
+**Words taken and dropped without a word** (c-words-1224; built as main ruled, not ruled by the user). The cures:
+- `__start_SEC` and `__stop_SEC` bound the objects of a section whose name is a C identifier (GNU ld's orphan sections). At the link's end, each such
+  section's objects are one block in the link's order, each at its alignment: file-scope objects, static locals, both links (arbace.c.build's
+  section-blocks!). A section of functions is bounded by the lowest of their addresses and by 16 bytes past the highest. gcc refuses a section
+  of read-only and writable objects, or of objects and functions, as a section type conflict, and so does ci. A thread-local object in a section
+  is refused by name (`by-design`).
+- The symbols of ld's default script (`__executable_start`, `etext`, `_etext`, `__etext`, `edata`, `_edata`, `__bss_start`, `end`, `_end`) are
+  placed when no unit defines them. They go at crt.Text, at crt.Rodata0 (above every function and label) and at crt.Heap (above every static;
+  ci keeps no .bss apart). `bin/ci run` links under its own id (`CI_RUN_LINK_ID`, default `bin-ci-run`), so an object or a function nothing
+  defines is refused by name, as gcc's link refuses it. `bin/ci nodes` and the MLIR runner stay unbound.
+- GNU's mode on an enumeration's definition is its precision: the integer type of the mode's bits, unsigned when no value is negative
+  (enum-mode-type). Values the mode cannot hold get gcc's "specified mode too small for enumerated values".
+- aligned(N) on a function puts it at a multiple of N: the link gives it an id that is a multiple of N/16, the ids before it gaps. Past 4 MiB
+  is refused by name.
+- `__builtin_return_address (0)` is crt.LabelBase - 1, a place in the text that no function or label begins at. It is not 0, but it is not
+  a return address: ci keeps none. A level above 0 is refused by name.
+- `__builtin_object_size` and `__builtin_dynamic_object_size` of an object's address (`&x`, `&x.m`, `&a[2]`, an array that decays) are folded
+  as gcc folds an ADDR_EXPR at -O0. Types 0 and 2 give the bytes to the end of the declared object, types 1 and 3 the bytes to the end of
+  the closest subobject. A pointer's object stays unknown.
+- The checker refuses, in gcc's words, a mode on a pointer (other than its own), on a function or on an array; an asm operand's or goto
+  label's name used twice; an input's matching constraint that is not an output's; an array in a block whose size is a comma's (no
+  constant expression: a VLA, so an extern one has linkage); and aligned on a parameter.
+- The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c (each checking itself), ci-refused/words.c, and
+  c.judge-test's words-link-run and words-refused-run. Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `mode`,
+  `retaddr`, `objsize`, `linksyms`, `linkid`, `refusals`).
+
 ## 15. Coverage
 
 These tables check the spec against cc's productions (what the port parses) and N3220's syntax summary.

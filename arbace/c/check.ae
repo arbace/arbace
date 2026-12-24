@@ -1174,10 +1174,21 @@
   out of eval and AOT by design, doc/c/SPEC.md §14)."
   [t m]
   (let [as (apply attrs-of m all-attr-keys)
-        t (if-let [[_ args] (when-not (#{:ptr :array :fn} (:k (unq t))) (first (filter #(= "mode" (first %)) as)))] ; queue 873: a pointer keeps its type
+        md-of (fn [args] (str/replace (str (first args)) #"^__|__$" ""))
+        mode-at (first (filter #(= "mode" (first %)) as))
+        t (if-let [[_ args] (when-not (#{:ptr :array :fn} (:k (unq t))) mode-at)] ; queue 873: a pointer keeps its type
             (do (feat! :cc-attr-mode)
-                (moded t (str/replace (str (first args)) #"^__|__$" "")))
-            t)]
+                (moded t (md-of args)))
+            (do
+              ;; c-words-1224: where gcc refuses (c-attribs.cc's handle_mode_attribute): a pointer's mode other than its own
+              ;; ("invalid pointer mode"), an array's or a function's ("applied to inappropriate type"); CI_WORDS_MUTANT=refusals
+              ;; takes them as before
+              (when-let [[_ args] (when-not (= "refusals" (System/getenv "CI_WORDS_MUTANT")) mode-at)]
+                (let [md (md-of args) k (:k (unq t))]
+                  (cond (= :ptr k) (when-not (#{"DI" "pointer" "word" "unwind_word" "libgcc_shift_count" "libgcc_cmp_return"} md)
+                                     (err! (str "invalid pointer mode '" md "'")))
+                        (#{:array :fn} k) (err! (str "mode '" md "' applied to inappropriate type")))))
+              t))]
     (if-let [[_ args] (first (filter #(= "vector_size" (first %)) as))]
       (let [n (const-int (first args))]
         (feat! :vector-types)
@@ -1730,6 +1741,11 @@
   "gcc's errors of the alignment specifiers of a declaration's m, `n` of the type t (6.7.6p3 to p5; c-decl.cc's grokdeclarator): `what`
   it declares, nil an object or a member, which alone may have one, no weaker than its type's."
   [m what n t]
+  ;; c-words-1224: GNU's aligned on a parameter, gcc's error (c-attribs.cc's handle_aligned_attribute, a PARM_DECL: "alignment may not be
+  ;; specified for"); CI_WORDS_MUTANT=refusals takes it as before
+  (when (and (= "parameter" what) n (not= "refusals" (System/getenv "CI_WORDS_MUTANT"))
+             (some #(= "aligned" (first %)) (decl-attr-items m)))
+    (err! (str "alignment may not be specified for '" n "'")))
   (when (or (contains? m :c/alignas) (:c/alignas-type m) (:c/alignas-more m))
     (if what
       (err! (str "alignment specified for " what (when n (str " '" n "'"))))
@@ -1936,6 +1952,12 @@
                           (and (integer? n) (> n Long/MAX_VALUE))
                           (do (err! (if *decl-name* (str "size of array '" *decl-name* "' is too large") "size of unnamed array is too large"))
                               (arr el 1))
+                          ;; c-words-1224: a size whose expression is a comma's (`a[(1, 2)]`) is no integer constant expression
+                          ;; (6.6p3): in a block the array is gcc's VLA (c-decl.cc's grokdeclarator: size_maybe_vla, then
+                          ;; "object with variably modified type must have no linkage" for an extern one); at file scope gcc folds
+                          ;; it, as here. CI_WORDS_MUTANT=refusals: folded in a block too, as before
+                          (and (integer? n) (seq? a) (= 'comma (first a)) (not (file-scope?)) (not= "refusals" (System/getenv "CI_WORDS_MUTANT")))
+                          (assoc (arr el nil) :vla true)
                           ;; an array of a variably modified element is itself a VLA (6.7.7.3)
                           (and (integer? n) (not (:vla-expr r)) (not (vla? el)))
                           (do ;; queue 838's fix round (H1): a size folded from an address constant (:nice, no integer constant
@@ -2280,6 +2302,25 @@
       (not neg) t-ulong
       :else t-long)))
 
+(declare enum-packed-type)
+
+(defn- enum-mode-type
+  "c-words-1224: gcc's compatible type of an enumeration whose definition GNU's mode(MD) names (c-attribs.cc's handle_mode_attribute
+  on an ENUMERAL_TYPE sets its precision; c-decl.cc's finish_enum then takes c_common_type_for_size of it, unsigned when no value is
+  negative, as for a packed one): the integer type of the mode's bits; a mode of no integer refused in gcc's words, and values the
+  mode cannot hold (\"specified mode too small for enumerated values\")."
+  [vals md]
+  (let [md (case md "byte" "QI" ("word" "pointer") "DI" md)
+        bits ({"QI" 8 "HI" 16 "SI" 32 "DI" 64 "TI" 128} md)
+        need (enum-packed-type vals)]
+    (cond (nil? bits) (do (err! (str "mode '" md "' applied to inappropriate type")) nil)
+          (> (long (* 8 (long (size-of need)))) (long bits))
+          (do (err! "specified mode too small for enumerated values") nil)
+          :else (let [signed (boolean (some neg? vals))]
+                  (case (long bits)
+                    8 (if signed {:k :schar} {:k :uchar}) 16 (if signed {:k :short} {:k :ushort})
+                    32 (if signed t-int t-uint) 64 (if signed t-long t-ulong) (if signed {:k :int128} {:k :uint128}))))))
+
 (defn- enum-packed-type
   "gcc's compatible type of a packed enumeration (K3-D5; gcc 15.2's c-decl.cc finish_enum, 10175-10235, under TYPE_PACKED, 10201):
   signed when its least value is negative, the precision its least and greatest values need in that signedness (tree.cc's
@@ -2327,6 +2368,12 @@
         ;; its `}` in an empty declaration (:c/type-attrs) or in a declarator's specifiers (*enum-post*); a fixed underlying type
         ;; keeps its own (finish_enum's TYPE_PACKED block is for an enumeration without one, 10184)
         packed (and body (enum-packed? f (when (and *enum-post* (identical? f (:form *enum-post*))) (:attrs *enum-post*))))
+        ;; c-words-1224: GNU's mode on the definition (after `enum` or its `}`), which gcc's finish_enum makes its precision
+        ;; (enum-mode-type); CI_WORDS_MUTANT=mode drops it, as before
+        emode (when (and body (not under) (not= "mode" (System/getenv "CI_WORDS_MUTANT")))
+                (some (fn [[n args]] (when (= "mode" n) (str/replace (str (first args)) #"^__|__$" "")))
+                      (concat (attrs-of (meta f) :c/attrs) (attr-items (gnu-post (:c/type-attrs (meta f))))
+                              (when (and *enum-post* (identical? f (:form *enum-post*))) (attr-items (:attrs *enum-post*))))))
         ;; CS174 (a): the underlying type's own text defined this enumeration (`enum f : typeof (sizeof (enum f : T { B })) { B }`)
         nested-under (boolean (and tag body under
                                    (let [^HashMap now (.get ^HashMap (:tags (top-scope)) tag)]
@@ -2436,7 +2483,8 @@
                 (different-kind! nm :enumconst)
                 (declare! nm {:kind :enumconst :t ct :v v}))
               (recur (next es) (when (some? v) (+' v 1)) ct (if (some? v) (conj vals v) vals) (conj names nm)))
-            (do (when-not under (.put r :under (cond packed (enum-packed-type vals) (seq vals) (enum-type-of vals) :else t-uint)))
+            (do (when-not under (.put r :under (or (when emode (enum-mode-type vals emode))
+                                                   (cond packed (enum-packed-type vals) (seq vals) (enum-type-of vals) :else t-uint))))
                 (when (and packed (not under)) (.put r :packed true))
                 (.put r :complete true)
                 (.remove r :defining)
@@ -7087,6 +7135,23 @@
   (kernel-demo K1: [constraint expr] or [[name] constraint expr] under :outputs and :inputs; before, the statement's text)."
   [f]
   (let [kv (apply hash-map (drop 2 f))]
+    ;; c-words-1224: gcc's own refusals of the operands' names (c-typeck.cc's build_asm_expr, stmt.cc's check_unique_operand_names
+    ;; and resolve_operand_name_1; expand's parse_input_constraint): an operand's or a goto label's name twice, and an input whose
+    ;; matching constraint (a number, or `[name]`) is not an output's; CI_WORDS_MUTANT=refusals takes them as before
+    (when-not (= "refusals" (System/getenv "CI_WORDS_MUTANT"))
+      (let [nm (fn [o] (when (vector? (first o)) (str (first (first o)))))
+            outs (vec (:outputs kv)) ins (vec (:inputs kv))
+            names (concat (keep nm outs) (keep nm ins) (map name (:goto kv)))]
+        (when-let [d (first (keep (fn [[n c]] (when (> (long c) 1) n)) (frequencies names)))]
+          (err! (str "duplicate 'asm' operand name '" d "'")))
+        (let [ix (into {} (keep-indexed (fn [i o] (when-let [n (nm o)] [n i])) (concat outs ins)))]
+          (doseq [o ins
+                  :let [c (if (vector? (first o)) (second o) (first o))]
+                  :when (string? c)
+                  :let [m (or (when-let [[_ n] (re-matches #"\[([A-Za-z_][A-Za-z0-9_]*)\]" c)] (ix n))
+                              (when (re-matches #"[0-9]+" c) (Long/parseLong c)))]
+                  :when (and m (>= (long m) (count outs)))]
+            (err! "matching constraint references invalid operand number")))))
     ;; queue 865's fix round, item 328 (the user's ruling, "Fold into the shim"): an input whose constraint admits an
     ;; immediate (`i`, `n`) evaluated, its result recorded (cstruct's :c.sub of the asm: c2r's outlined statement keeps a
     ;; constant as a literal, as gcc does); its annotations not written, its diagnostics not the unit's (gcc's own: an
