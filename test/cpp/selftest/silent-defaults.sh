@@ -26,6 +26,9 @@
 # of the program's definitions but main's, sorted, as g++ 15.2 and clang++ 23 name them (alike, main's runs): a name no other unit
 # could link to is silent here, the program's own calls naming it alike.
 # cpp-loud-1224: NAME.ci-refused, a program generated whose lowered C, right through gcc, ci's build refuses naming that text (abi-int128-va).
+# cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
+# cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
+# dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
@@ -72,7 +75,13 @@ for n in $names; do
     else bad "$n: the mangled names differ from the compilers': $([ -f "$w/gen/gen.ll" ] && diff <(names_of "$w/gen/gen.ll") "$d/$n.names" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
-  "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
+  two=()
+  if [ -f "$d/unit2/$n.cpp" ]; then
+    arbace_tool -m arbace.cpp.codegen gen "$d/unit2/$n.cpp" "$w/gen2" --std "$std" > "$w/gen2.log" 2>&1
+    [ -f "$w/gen2/gen.c" ] || { bad "$n: no lowered C of its second unit ($(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen2.log" | tail -2 | tr '\n' ' '))"; continue; }
+    two=("$w/gen2/gen.c")
+  fi
+  "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" ${two[@]+"${two[@]}"} "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
   if [ -f "$d/$n.ci-refused" ]; then
     if [ "$st" != 0 ] && [ ! -s "$w/out" ] && grep -qF "$(cat "$d/$n.ci-refused")" "$w/err"; then ok "$n: generated, and refused by name by ci ($(cat "$d/$n.ci-refused"))"
     else bad "$n: ci does not refuse it as $(cat "$d/$n.ci-refused") (status $st)"; fi

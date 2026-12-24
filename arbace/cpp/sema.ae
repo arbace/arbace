@@ -3194,6 +3194,13 @@
 ;; and <true>, both (const C*, size_t), had been one function, its arguments the last's)
 (def ^:dynamic *instantiating* nil)
 
+;; cpp-spec-key-1224: the explicit specialization of a function template being declared ({:tid :args :prev}, template.ae's
+;; explicit-fn-spec!; :prev the function the same specialization declared before): its template arguments are its identity ([temp.over.link],
+;; [temp.expl.spec]/1), so it redeclares neither another specialization nor an ordinary function of its type, and name lookup finds the
+;; template, never it. Declared in its class's scope, or in a namespace by a qualified name, `template <> int S::n<bool>()` had taken the
+;; body of `S::n<int>()`, in silence, and stood as an ordinary member, which a call `n(1)` then preferred to the template.
+(def ^:dynamic *specializing* nil)
+
 (defn- find-redecl [scope f & [n]]
   (let [^java.util.HashMap m (:names scope)
         ;; (cpp-concepts-table-1223: a member function whose trailing requires-clause differs declares another function, not
@@ -3204,8 +3211,9 @@
         same-rc? (fn [g] (or (nil? n) (nil? (:cls f)) (= (rq (:node g)) (rq n))))
         ;; (cpp-shared-ptr-1223: nor is a specialization one of another template's, `<Big T> int h(T)` and `<class T> int h(T)` both with
         ;; h<long>, nor of a function that is no template's, [temp.fct]/2: both defined outside their class, the one had the other's body)
-        other-spec? (fn [g] (when-let [{:keys [tid args]} *instantiating*]
-                              (let [ti (:tinst g)] (or (nil? ti) (not= tid (:tid ti)) (not= args (:args ti))))))]
+        other-spec? (fn [g] (if-let [{:keys [tid args]} *instantiating*]
+                              (let [ti (:tinst g)] (or (nil? ti) (not= tid (:tid ti)) (not= args (:args ti))))
+                              (:cx-espec g)))]
     (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e)))) (same-rc? (fnd (:id e)))
                              ;; (cpp-decl2, the checker: a base's member a using-declaration names is no declaration the class's
                              ;; own member redeclares: it hides it or overloads it, [namespace.udecl]/14, cx-udecl-hide!)
@@ -4112,7 +4120,7 @@
                        ;; conversion function declared with its class's name before its own, of a complete class (no
                        ;; template's) that declares no member of that name at all (for a conversion function no conversion
                        ;; function): GCC's "no declaration matches", at the declaration)
-                       (and (checking?) (abi/class? (:ty e)) (#{"CXXMethodDecl" "CXXConversionDecl"} (:kind n)) (string? (:name n))
+                       (and (checking?) (nil? *specializing*) (abi/class? (:ty e)) (#{"CXXMethodDecl" "CXXConversionDecl"} (:kind n)) (string? (:name n))
                             (let [c (abi/cls-of (:ty e))]
                               (and c (:complete c) (not (:defining c)) (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c))
                                    (if (= "CXXConversionDecl" (:kind n))
@@ -4390,12 +4398,16 @@
         trc? (and cid (not (checking?)) (nil? *instantiating*) (= :class (:kind home)))
         ;; (cpp-checker-share-1224: :trc in the checker too, for template.ae's tiebreak; its members stay one beside the other)
         f (if (and rc (or trc? (and cid (checking?) (nil? *instantiating*) (= :class (:kind home))))) (assoc f :trc (trc-text rc)) f)
-        rival (when (and trc? (empty? q)) (when-let [g (some-> (find-redecl home f) fnd)] (when (not= (:trc g) (:trc f)) g)))
+        rival (when (and trc? (empty? q) (nil? *specializing*)) (when-let [g (some-> (find-redecl home f) fnd)] (when (not= (:trc g) (:trc f)) g)))
         less? (when rival
                 (let [mc? (requiring-resolve 'arbace.cpp.template/member-more-constrained?) gc (:trailingRequiresClause (:node rival))]
                   (when-not (or defer (:trailing-defer rival))
                     (if (mc? home rc gc) (do (demote-member! home cid (:id rival)) false) (boolean (mc? home gc rc))))))
-        old (or (when (and trc? (seq q)) (find-member-decl home f))
+        old (if *specializing*
+              ;; (its earlier declaration there; one of an unqualified name has a scope of its own)
+              (when-let [g (some-> (:prev *specializing*) fnd)]
+                (when (and (:cx-espec g) (some-> (:cx-home g) (identical? (:names home)))) (:id g)))
+              (or (when (and trc? (seq q)) (find-member-decl home f))
                 (when-not rival (find-redecl home f n))
                 ;; (cpp-rt-own: a function defined by a qualified name is the one declared before in the namespace it names or in
                 ;; one of its inline namespaces, [namespace.memdef]/2 with [namespace.def]/7: filesystem/path.cc's `size_t
@@ -4406,7 +4418,7 @@
                     (letfn [(inl [s] (some (fn [u] (when (and (.containsKey ^java.util.HashMap (:names u) " inline") (nil? (.put seen (:names u) true)))
                                                      (or (find-redecl u f) (inl u))))
                                            (:usings s)))]
-                      (inl home)))))
+                      (inl home))))))
         ;; (queue 445: a block-scope declaration made before it, kept under its hidden key)
         hidden (when-not old (find-block-redecl home f))
         old (or old hidden)
@@ -4590,18 +4602,20 @@
           ;; (queue 367-2 (a): a specialization whose type another specialization of its template already has is reached
           ;; through its template alone, not entered by name: two entries of one type would make every call naming it
           ;; ambiguous, basic_string's _M_construct<true>(__s, __n) once _M_construct<false> is its own function)
-          (when-not (and *instantiating*
+          (when-not (or *specializing*
+                       (and *instantiating*
                          (some (fn [e] (when (= :fn (:e e))
                                          (let [g (fnd (:id e))]
                                            (and (same-sig? g f) (= (:tid *instantiating*) (:tid (:tinst g)))))))
-                               (.get ^java.util.HashMap (:names home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm)))))
+                               (.get ^java.util.HashMap (:names home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm))))))
             (enter! (if bns scope home) (if less? (less-key f) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm))) (cond-> {:e :fn :id id :pos (:pos f)} bns (assoc :defaults (block-defaults n scope id nm)))))
-          (when (and cid (= k :method)) (cx-udecl-hide! home f n))
+          (when *specializing* (swap! *fns* assoc-in [id :cx-home] (:names home)))
+          (when (and cid (= k :method) (not *specializing*)) (cx-udecl-hide! home f n))
           (when bns (enter! home (block-fn-key nm) {:e :fn :id id :pos (:pos f)}))
-          (when (and (= k :ctor) (not less?)) (abi/update-cls! cid update :ctors (fnil conj []) id))
+          (when (and (= k :ctor) (not less?) (not *specializing*)) (abi/update-cls! cid update :ctors (fnil conj []) id))
           (when (and (= k :dtor) (not less?)) (abi/update-cls! cid assoc :dtor id))
           (when (and cid (:virtual f)) (abi/update-cls! cid update :virtuals (fnil conj []) id))
-          (when (and cid (or (not less?) (:virtual f))) (abi/update-cls! cid update :methods (fnil conj []) id))
+          (when (and cid (or (not less?) (:virtual f)) (not *specializing*)) (abi/update-cls! cid update :methods (fnil conj []) id))
           (swap! *order* conj [:fn id])
           ;; a defaulted <=> declares a defaulted == alongside it ([class.compare.default]/5)
           ;; (cpp-last-d: "except that the return type is replaced with bool": a written comparison category type too, and a
@@ -5081,8 +5095,8 @@
           ;; there before: locale_facets.cc's `template<> const char* __timepunct_cache<char>::_S_timezones[14] = {...};`)
           (when (and init (not (some #{[:var old]} @*order*))) (swap! *order* conj [:var old]))
           ;; (cpp-loud-1224, the code generator: its initialization is in the place of its definition, [basic.start.dynamic]/2, where it had
-          ;; been in its class's: `int e = S::k; int S::k = one();` had read 1)
-          (when (and (not (checking?)) (= :member-static (:storage (var* old))) (not (header-node? n)) (not= [:var old] (peek @*order*)))
+          ;; been in its class's: `int e = S::k; int S::k = one();` had read 1; cpp-inline-vars-1224: a header's too, after its class's inline ones)
+          (when (and (not (checking?)) (= :member-static (:storage (var* old))) (not (and (:constexpr n) (header-node? n))) (not= [:var old] (peek @*order*)))
             (swap! *order* (fn [o] (conj (filterv #(not= [:var old] %) o) [:var old]))))
           ;; (cpp-s7: a static data member's out-of-line definition in a header is an ordinary definition, not linkonce:
           ;; before CP369 every such member was internal and so never linkonce here; now external, thread_local11.h's
@@ -6381,6 +6395,13 @@
                  (when *header-drops*
                    (swap! *header-drops* assoc (drop-key n)
                           (drop-record scope n e)))
+                 ;; (cpp-inline-vars-1224: a variable's initialization is lost with it, though nothing names it (template/pending): `static auto
+                 ;; [a, b] = f();`, not built, had not run without a word. The library's headers drop none)
+                 (when (and (#{"VarDecl" "DecompositionDecl"} (:kind n)) (not (checking?)) (not (:constexpr n))
+                            (or (seq (kids n)) (not (or (= "extern" (:storageClass n)) (:extern n))))
+                            (or (not (:cls scope)) (and (:inline n) (empty? (:targs (abi/cls (:cls scope)))))))
+                   (drop-choice! (drop-key n) (str "a header's variable " (or (:name n) "of a structured binding") " was dropped, whose initialization may run: "
+                                                   (str/replace-first (str (.getMessage e)) "codegen: " ""))))
                  ;; a declaration that named a class template's specialization before its specialization was defined
                  ;; (<stringfwd.h>'s typedef basic_string<char> string, char_traits<char> defined later): tried again
                  ;; after the headers (clang instantiates only when the type must be complete)
@@ -8205,7 +8226,7 @@
     :field (recur (:obj e))
     :base-lv (recur (:e e))
     ;; (cpp-packed-ref-1224: and a cast without a user-defined conversion to a glvalue of the operand's object, [class.temporary]/6.6
-    ;; (CWG 1376), as the code generator's extend-root: `const int &r = static_cast<const int &>(s.i);` of a packed field, whose
+    ;; (CWG 1376), as the code generator's extend-roots: `const int &r = static_cast<const int &>(s.i);` of a packed field, whose
     ;; operand is a temporary of its value, a99929's c1.C's f18 and f5)
     (:derived-lv :reinterpret-lv) (recur (:e e))
     false))
@@ -17263,7 +17284,11 @@
   (when (and (not (checking?)) (abi/ref? t) (map? a) (or (map? (:ty a)) (= :fnset (:op a))) (#{"CXXStaticCastExpr" "CStyleCastExpr" "CXXFunctionalCastExpr"} kind))
     (let [pt (:to t) a (if (and (= :rref (:k t)) (lv? a) (cx-bitfield-lv? a)) (rv a) a) ; (a bit-field: a temporary of its value)
           fc (some-> (:ty a) class-id) tc (class-id pt) fu (some-> (:ty a) abi/non-ref abi/unq) tu (abi/unq pt)]
-      (when-not (or (and (abi/fn? tu) (not= :fnset (:op a))
+      (if (and fc tc (= :pr (:cat a)) (not= fc tc) (abi/derived-from? fc tc) (or (= :rref (:k t)) (and (:c pt) (not (:v pt)))))
+        ;; (cpp-cond-temporary-1224: a derived prvalue bound to its base's reference, `static_cast<const B &>(D(5))`: the base of its temporary;
+        ;; before, "class prvalue :base-lv")
+        (assoc (to-base-lv (materialize a) tc) :ty pt :cat (if (= :rref (:k t)) :xv :lv))
+        (when-not (or (and (abi/fn? tu) (not= :fnset (:op a))
                          ;; (cpp-ref-cast-2-1224: `operator F &()` of a function type F)
                          (not (and fc (binding [*ref-explicit* true] (ref-conv-for fc t (obj-q (:ty a)) (gen-cat a))))))
                     (and fc tc (or (= fc tc) (abi/derived-from? fc tc) (abi/derived-from? tc fc)))
@@ -17281,7 +17306,8 @@
             :bind (res (:e i))
             :bind-temp (let [tm {:op :temp :init (:init i) :ty (:ty i) :cat :xv}] (res (if (:to i) {:op :base-lv :e tm :to (:to i) :ty pt :cat :xv} tm)))
             nil nil
-            (fail :conversion "a cast to a reference bound by " (:i i))))))))
+            (fail :conversion "a cast to a reference bound by " (:i i)))))))))
+
 (defn- array-list-cast
   "cpp-headers-7-1224, the code generator: T{...} of an array type `t`, a typedef's or an alias's ([expr.type.conv]/2, C++20's
   P1975): a prvalue of the array type list-initialized from the analyzed braced list `il`, its omitted bound the list's count where
