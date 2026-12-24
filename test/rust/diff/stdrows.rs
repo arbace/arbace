@@ -276,6 +276,83 @@ fn h2() { let b: std::rc::Rc<dyn Debug> = std::rc::Rc::new(1.5); let x: Box<dyn 
 fn h3() { let x = 7; let b: Box<dyn Debug> = Box::new(x); let y: u8 = x; let z = 9; let r: &dyn Debug = &z; let w: i64 = z; let m: Option<Box<dyn Debug>> = Some(Box::new(4)); }
 }
 
+// CoerceUnsized and Unsize as their impls have them: Rc<RefCell<dyn Tr>>, Weak, Pin, Ref, a struct's tail, pointers
+mod unsz {
+use std::fmt::Debug; use std::rc::{Rc, Weak}; use std::sync::{self, Arc, Mutex, RwLock}; use std::cell::{Cell, RefCell, Ref, RefMut}; use std::pin::Pin; use std::ptr::NonNull;
+trait Tr { fn n(&self) -> i32; fn set(&mut self, x: i32) {} } struct S(i32); impl Tr for S { fn n(&self) -> i32 { self.0 } fn set(&mut self, x: i32) { self.0 = x; } } impl Tr for i64 { fn n(&self) -> i32 { *self as i32 } }
+struct T3<'a, K, T: ?Sized> { k: K, r: &'a str, t: T } struct Tup<T: ?Sized>(u8, RefCell<T>);
+fn q1(a: Rc<RefCell<S>>) -> Rc<RefCell<dyn Tr>> { a } fn q2(a: &Rc<RefCell<S>>) -> i32 { let b: Rc<RefCell<dyn Tr>> = a.clone(); let c = b.clone(); c.borrow_mut().set(4); let r = b.borrow().n(); r }
+fn q3(x: &RefCell<dyn Tr>, m: &mut Mutex<dyn Tr>) { q3(x, m); let y: &RefCell<dyn Tr> = x; }
+fn q4() -> Vec<Rc<RefCell<dyn Tr>>> { let v: Vec<Rc<RefCell<dyn Tr>>> = vec![Rc::new(RefCell::new(S(1))), Rc::new(RefCell::new(5))]; for x in &v { x.borrow_mut().set(3); } v }
+fn q5() { let a: Arc<Mutex<dyn Tr>> = Arc::new(Mutex::new(S(1))); let b: Arc<RwLock<dyn Tr>> = Arc::new(RwLock::new(S(2))); a.lock().unwrap().set(3); let w: sync::Weak<Mutex<dyn Tr>> = Arc::downgrade(&a); let x: sync::Weak<S> = sync::Weak::new(); let y: sync::Weak<dyn Tr> = x; }
+fn q6(a: &Rc<S>) { let w0 = Rc::downgrade(a); let w: Weak<dyn Tr> = w0; let v = Rc::downgrade(a) as Weak<dyn Tr>; let u: Rc<dyn Tr> = a.clone(); let t = Rc::clone(a) as Rc<dyn Tr>; }
+fn q7() { let p: Pin<Box<dyn Tr>> = Box::pin(S(1)); let q: Pin<Box<dyn Tr>> = Box::pin(5); let r: Pin<Rc<dyn Tr>> = Rc::pin(S(3)); } fn q8(mut p: Pin<&mut S>) { let q: Pin<&mut dyn Tr> = p.as_mut(); let r: Pin<&dyn Tr> = p.as_ref(); }
+fn q9(s: &S) { let c: Cell<&dyn Tr> = Cell::new(s); let d: Cell<&S> = Cell::new(s); let e: Cell<&dyn Tr> = d; let f: RefCell<Box<dyn Tr>> = RefCell::new(Box::new(S(1))); let g = RefCell::new(Box::new(S(1))); let h: RefCell<Box<dyn Tr>> = g; }
+fn r1(x: &RefCell<S>) { let b: Ref<dyn Tr> = x.borrow(); drop(b); let m: RefMut<dyn Tr> = x.borrow_mut(); let n: NonNull<dyn Tr> = NonNull::<S>::dangling(); }
+fn r2(a: &[u8; 3], s: &S, m: &mut [i32; 2], p: *const S, q: *mut [u8; 4], c: *const RefCell<S>) { let x: *const [u8] = a; let y: *const dyn Tr = s; let z: *mut [i32] = m; let w: *const dyn Tr = p; let v: *const [u8] = q; let u = s as *const dyn Tr; let t: *const RefCell<dyn Tr> = c; let k = c as *const RefCell<dyn Tr>; let l = a as *const [u8]; }
+fn r3(t: &T3<u8, [i32; 3]>, u: &T3<u8, S>, v: Box<Tup<S>>) { let a: &T3<u8, [i32]> = t; let b: &T3<u8, dyn Tr> = u; let c: Box<Tup<dyn Tr>> = v; let d: Rc<T3<u8, [i32]>> = Rc::new(T3 { k: 1, r: "x", t: [1, 2] }); let e: &T3<u8, dyn Tr> = &T3 { k: 2, r: "", t: S(3) }; }
+fn r4(b: bool, s: Rc<RefCell<S>>) { let r: Rc<RefCell<dyn Tr>> = if b { s.clone() } else { Rc::new(RefCell::new(7i64)) }; let o: Option<Rc<RefCell<dyn Tr>>> = Some(s.clone()); let m: Rc<RefCell<dyn Tr>> = match b { true => s, _ => r }; }
+struct H { h: Rc<RefCell<dyn Tr>>, w: Option<Weak<RefCell<dyn Tr>>> } fn r5(s: Rc<RefCell<S>>) -> H { let w: Weak<RefCell<S>> = Rc::downgrade(&s); H { h: s, w: Some(w) } } fn r6(h: &mut H, s: Rc<RefCell<S>>) { h.h = s; h.w = None; r7(h.h.clone()); r7(Rc::new(RefCell::new(S(2)))); } fn r7(x: Rc<RefCell<dyn Tr>>) {}
+fn s1(b: bool, x: Box<dyn Tr>, y: Box<dyn Tr>) { let r: Box<dyn Tr> = if b { Box::new(S(1)) } else { x }; let q: Box<dyn Tr> = Box::new(S(2)); let p: Box<dyn Tr> = if b { r } else { q }; let o = if b { p } else { y }; }
+fn s2<'a>(b: bool, x: &'a dyn Tr, s: &'a S) -> &'a dyn Tr { let r: &dyn Tr = if b { s } else { x }; let q = match b { true => r, _ => x }; let p: &dyn Tr = match b { true => x, _ => if b { s } else { q } }; if b { return s; } if b { x } else { p } }
+fn s3(b: bool) -> Box<dyn Tr> { let r: Box<dyn Tr> = Box::new(S(1)); if b { return r; } let q: Box<dyn Tr> = loop { if b { break Box::new(3); } break r; }; if b { Box::new(S(4)) } else { q } }
+}
+
+// a type variable known to be Sized is unsized to a trait object, never one itself
+mod sized {
+use std::fmt::Debug; use std::rc::Rc; use std::cell::RefCell;
+trait Uno { fn u(&self) -> i32 { 1 } } impl Uno for Vec<u8> {}
+fn t1() { let x = Default::default(); let b: Box<dyn Debug> = Box::new(x); let y: u8 = x; let z = None; let c: &dyn Debug = &z; let w: Option<u8> = z; }
+fn t2() { let v = Vec::new(); let b: Rc<dyn Uno> = Rc::new(v); let e = Vec::new(); let r: &dyn Uno = &e; let k: Rc<RefCell<dyn Uno>> = Rc::new(RefCell::new(vec![])); }
+fn t3(p: *mut dyn Debug) { let b = unsafe { Box::from_raw(p) }; let c: Box<dyn Debug> = b; }
+fn t4(s: &str) { let x = s.parse().unwrap(); let b: Box<dyn Debug> = Box::new(x); let y: i32 = x; }
+}
+
+// an integer's or a float's variable where a trait, a trait object or an operator is asked
+mod nums {
+use std::fmt::{Debug, Display}; use std::rc::{Rc, Weak}; use std::sync::{Arc, Mutex, RwLock}; use std::cell::{Cell, RefCell}; use std::pin::Pin;
+fn bb<T>(t: T) -> T { t }
+trait One { fn sz(&self) -> usize { std::mem::size_of_val(self) } fn me(self) -> Self where Self: Sized { self } } impl One for u8 {}
+trait Two { fn tw(&self) -> usize { 1 } } impl Two for u8 {} impl Two for i64 {}
+trait Out { type A; fn out(self) -> Self::A; } impl Out for u16 { type A = String; fn out(self) -> String { String::new() } }
+trait Fl { fn fl(&self) -> usize { 2 } } impl Fl for f32 {}
+trait Bl { fn bl(&self) -> usize { 3 } } impl<T: Debug> Bl for T {}
+struct S(i32); impl Debug for S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }
+fn one<T: One>(t: T) -> usize { t.sz() } fn two<T: Two + Copy>(t: T) -> usize { t.tw() } fn out<T: Out>(t: T) -> T::A { t.out() } fn fl(t: impl Fl) -> usize { t.fl() }
+fn a1() -> usize { one(1) + fl(1.5) + out(3).len() + one(bb(2)) }
+fn a2() -> usize { let x = 1; let y = 2.0; let r = &x; let d: &dyn One = r; let e: &dyn Fl = &y; d.sz() + e.fl() + 1.bl() + 2.5.bl() + x.bl() }
+fn a3() { let a: [Box<dyn Debug>; 2] = [Box::new(1), Box::new(2.5)]; let b: Option<Box<dyn Debug>> = Some(Box::new(1)); let c: (Rc<dyn Debug>, Arc<dyn Debug>) = (Rc::new(1), Arc::new(2.5)); }
+fn a4() { let a: Rc<RefCell<dyn Debug>> = Rc::new(RefCell::new(S(1))); let b: Rc<RefCell<dyn Debug>> = Rc::new(RefCell::new(1)); let c: Arc<Mutex<dyn Debug>> = Arc::new(Mutex::new(vec![1])); let r: &RefCell<dyn Debug> = &RefCell::new(2); }
+fn a5() { let p: Pin<Box<dyn Debug>> = Box::pin(1); let q: Pin<Box<dyn Debug>> = Box::pin(S(1)); let w: Weak<dyn Debug> = Rc::downgrade(&Rc::new(1)) as Weak<dyn Debug>; let x: Rc<[i32]> = Rc::new([1, 2]); let y: Box<[Box<dyn Debug>]> = Box::new([Box::new(1), Box::new('c')]); }
+fn a6() { let c: Cell<&dyn Debug> = Cell::new(&1); let v: Vec<&dyn Debug> = vec![&1, &2.5, &"x"]; let w: &[&dyn Debug] = &[&1, &'c']; let m: &mut dyn Debug = &mut 3; let o: Option<&dyn Debug> = Some(&4); }
+fn a7(b: bool) { let mut n = 1; n = if b { 2 } else { 3 }; n = match n { 0 => 5, _ => n + 1 }; let k: u8 = n; let mut f = 1.0; f = if b { 2.0 } else { -f }; let g: f32 = f; n += 1; f *= 3.0; let z = loop { break 7; }; let q: i64 = z; }
+fn a8(v: &[u8], n: u64) -> bool { let c = |a, b| a < b; let i = 1; let j = v[i]; let s = 1 << n; let t: u64 = s; let h = 3 << 2; let l: i16 = h; c(1, 2u8) && v.contains(&1) && &1 == &j && v.iter().any(|x| *x == 1 && x > &0) && v.len() == 3 }
+fn a9(t: f32, y: u8) -> f32 { let a = 2.0 * t + -1.0 * t / 2.0; let m = Some(1).map(|x| x + y).unwrap_or(0).min(5); let k = 1.0f32.max(2.0); let s: f32 = [1.0, 2.0].iter().sum(); let p: u8 = (1..4).map(|x| x * 2).sum(); a + k + s + (3 as f32) + (m as f32) }
+fn b1() { let x: i64 = 1.into(); let f: f64 = 2.into(); let s = 1.to_string() + &2.5.to_string(); let c = 3.clone(); let d: u8 = c; let e = 1.eq(&2); let o = 1.cmp(&2u16); let h = format!("{}", 1.max(2)); let u: u8 = 255.try_into().unwrap(); }
+fn b2() -> (impl Debug, impl Display) { (1, 2.5) }
+fn b3() -> Box<dyn Debug> { let x = if bb(true) { 1 } else { 2 }; Box::new(x) }
+fn b4() { let f = || -> Box<dyn Debug> { Box::new(-1) }; f(); let r = Box::new(5) as Box<dyn Debug>; let e: Box<dyn std::any::Any> = Box::new(3); let p = &1 as *const i32; let q = &mut 2 as *mut _ as *mut i32; let z = Rc::new(2.5) as Rc<dyn Debug>; }
+fn b5() { let mut v = Vec::new(); v.push(1); v.push(2u8); let mut m = std::collections::HashMap::new(); m.insert("a", 1); *m.entry("b").or_insert(0) += 1; let t: Option<&i64> = m.get("a"); let a = [0; 3]; let b: [u16; 3] = a; let (x, y) = (1, 2.0); let k: (u8, f32) = (x, y); for i in 0..3 { let _ = b[i]; } let w = [[0; 2]; 2]; let z: &[[u8; 2]] = &w; }
+fn b6() { let a = Some(1); let b: Option<u8> = a; let e = if let Some(3) = a { 1 } else { 2 }; let n = -5; let m: i8 = n; let q = !0; let r: u32 = q; let v = (1, 2) == (3, 4u8); let c = 7 % 4 * 2 - 1; let d: i64 = c; let g = (1 + 2) as u8 as char; }
+}
+
+// projections of a literal's type, and literals settled later
+mod outs {
+use std::fmt::Debug; use std::ops::*; use std::collections::*;
+trait Out { type A; fn out(self) -> Self::A; fn nx(&self, o: Self::A) {} } impl Out for u16 { type A = P; fn out(self) -> P { P { a: 1, b: vec![2] } } } struct P { a: i32, b: Vec<u8> } impl Deref for P { type Target = [i32; 2]; fn deref(&self) -> &[i32; 2] { &[1, 2] } }
+trait It { type I: Iterator; fn it(self) -> Self::I; } impl It for i8 { type I = std::ops::Range<i64>; fn it(self) -> Range<i64> { 0..3 } }
+trait Fo { type R; fn fo(self) -> Option<Self::R>; } impl Fo for u32 { type R = u8; fn fo(self) -> Option<u8> { None } } impl Fo for f32 { type R = (u8, String); fn fo(self) -> Option<(u8, String)> { None } }
+trait Fr<T> { fn fr(t: T) -> Self; } impl Fr<u8> for P { fn fr(t: u8) -> P { t.fro() } } trait FrO { fn fro(self) -> P; } impl FrO for u8 { fn fro(self) -> P { P { a: 0, b: vec![] } } }
+fn out<T: Out>(t: T) -> T::A { t.out() } fn it<T: It>(t: T) -> T::I { t.it() } fn fo<T: Fo>(t: T) -> Option<T::R> { t.fo() } fn pr<T: Out>(t: T) -> (T::A, T) where T: Copy { (t.out(), t) } fn sm<T: Add<Output = T>>(a: T, b: T) -> T { a + b } fn md<T, U>(a: T, b: U) -> T::Output where T: Mul<U> { a * b }
+fn a1() -> i32 { let x = out(3).a; let y = out(4).b[0]; let z = out(5)[1]; let v = pr(6).0.b; let (p, q) = pr(7); let P { a, .. } = out(8); x + z + p.a + a }
+fn a2() { for i in it(1) { let k = i + 1; } let s: i64 = it(2).map(|x| x * 2).sum(); let n = it(3).next().unwrap() + 1; let m = match fo(4) { Some(x) => x, None => 9 }; let w = fo(5).unwrap_or(1) + 2; if let Some((a, b)) = fo(1.5) { let l = b.len(); } }
+fn a3() -> Option<u8> { let r = fo(3)?; let e = fo(2)?.wrapping_add(1); Some(r) }
+fn a4() { let a = sm(1, 2); let b: u8 = sm(3, 4); let c = sm(1.5, 2.0) * 2.0; let d = md(2, 3); let e = md(1.0, 2.0); let f: i32 = md(4, 5); let g = P::fr(6).a; let h: P = Fr::fr(7); let i = md(std::time::Duration::new(1, 0), 3); }
+fn a5() { let mut m: BTreeMap<_, Vec<_>> = BTreeMap::new(); m.entry(1).or_default().push(2.5); let k = m[&1][0]; let mut h = HashMap::new(); for (i, w) in ["a", "b"].iter().enumerate() { h.entry(*w).or_insert(0); *h.get_mut(w).unwrap() += i; } let t = (0..5).filter(|x| x % 2 == 0).map(|x| x as f64 * 0.5).fold(0.0, |a, b| a + b); let z = [3, 1, 2].iter().copied().max().unwrap(); let mut s = [3, 1]; s.sort_by(|a, b| b.cmp(a)); let i = [1.5, 2.5].iter().cloned().fold(f32::MIN, f32::max); }
+fn a6() { let c = |x| x; let y = c(1); let f = |a: &mut Vec<_>| a.push(1); let mut v = vec![]; f(&mut v); v.push(3u8); let g = move || { let mut n = 0; n += 1; n }; let k: u16 = g(); let mut acc = 0; (1..=3).for_each(|i| acc += i * i); let r: i8 = acc; let o = Some(3).filter(|&x| x > 1).map_or(0, |x| -x); let p = [1, 2].map(|x| x + 1); let q: [u8; 2] = p; let st = vec![(1, 'a'), (2, 'b')].into_iter().unzip::<i32, char, Vec<_>, String>(); }
+fn a7(n: usize) { let v = vec![0; n]; let s: &[u8] = &v; let i = 2; let w = &v[i..]; let x = v[i - 1] << 1; let y = v.iter().map(|x| *x as u32).sum::<u32>() + 1; let mut j = 0; while j < n { j += 1; } let z = 10 - 3 * j; let b = -(1 << 3) as i64; let c = 1 as f64 / 3.0; let d = 2.0_f32.powi(2) + 1.; let e = (1.0f64).max(2.0); let f = i32::pow(2, 3); let g = u8::from(true) + 1; }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 fn main() {
     let v = vec![1, 2];
