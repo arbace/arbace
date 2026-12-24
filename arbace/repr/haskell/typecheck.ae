@@ -6437,6 +6437,37 @@
                   (bad (if (= 'TypeSig (first x))
                          (str "the type signature of ‘" (str/join ", " (map (comp occ nm) (arg x 2))) "’")
                          "a type signature")))))))
+        ;; (haskell-kinds-2-1224: standalone deriving's heads, and visible type applications: the argument itself, and
+        ;; against the kind the applied variable's type gives its binder)
+        (doseq [d decls :let [v (lval d)] :when (and (= 'DerivD (con v)) (= 'DerivDecl (con (arg v 2))))]
+          (when-let [t (sig (arg (arg (arg v 2) 2) 2))]
+            (when-not (k-closed t :con) (bad "a standalone deriving's head"))))
+        (let [written (fn [x] (when-not (some #(and (seq? %) (= 'HsWildCardTy (first %))) (tree-seq coll? seq x))
+                                (binding [*errors* nil]
+                                  (try (hs-type (zipmap (tv-names-of x) (map (fn [v] [:tv (str (occ v))]) (tv-names-of x))) x)
+                                       (catch Throwable _ nil)))))
+              apps (filter #(and (seq? %) (= 'HsAppType (first %))) (tree-seq coll? seq [decls binds]))
+              own (into {} (for [x (tree-seq coll? seq sigs) :when (and (seq? x) (= 'TypeSig (first x)))
+                                 n (arg x 2)]
+                             [(nm n) (sig (arg (arg x 3) 2))]))]
+          (doseq [node apps]
+            (let [[h tys] (loop [x node tys []]
+                            (if (= 'HsAppType (con x))
+                              (recur (lval (arg x 2)) (cons (written (arg (arg x 3) 2)) tys))
+                              [x (vec tys)]))
+                  sigma (when (= 'HsVar (con h)) (let [n (nm (arg h 2))] (or (own n) (get @*genv* n))))
+                  [vs preds body] (when (and (vector? sigma) (= :forall (first sigma))) (rest sigma))
+                  s (atom {}) env (atom {})
+                  occurring (when vs
+                              (let [used (into #{} (for [y (tree-seq coll? seq [preds body]) :when (and (vector? y) (= :tv (first y)))]
+                                                     (second y)))]
+                                (filterv used vs)))]
+              (when vs (doseq [p preds] (k-pred s env p)) (k-type s env body))
+              (doseq [[i ty] (map-indexed vector tys) :when ty]
+                (let [k (k-type s (atom {}) ty)
+                      v (nth occurring i nil)
+                      want (when v (get @env v))]
+                  (when-not (and k (or (nil? want) (k-unify s want k))) (bad "a type application")))))))
         ;; instance heads
         (doseq [d decls :let [v (lval d)] :when (and (= 'InstD (con v)) (= 'ClsInstD (con (arg v 2))))]
           (when-let [t (sig (arg (arg (arg v 2) 2) 2))]
