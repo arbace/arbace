@@ -8,7 +8,7 @@
 #                              checkout's), every file under
 #                              DIR/PART... listed and as listed, every file listed there, one file at least; else one line why
 #   pack_controls DIR GEN FILE... [-- PART...]: the list's own controls on copies of FILE... (paths DIR's) in $PACK_CONTROL_DIR:
-#                              held as listed; a byte changed, a file's line gone, a list of another generator, a listed file gone:
+#                              held as listed; a byte changed, a file's line gone, a list of another generator, a listed file gone, an unlisted link to one:
 #                              each not held. Prints "   ok   control list C: ..." or "   FAIL ..."; status 1 when one fails
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
 
@@ -17,6 +17,9 @@ pack_held() {
   [ -f "$l" ] || { echo "no list $l"; return 1; }
   h=$(awk -v g="$g" '$2 == g { print $1; exit }' "$l"); t=$(sha256sum < "$gen"); t=${t%% *}
   [ "$h" = "$t" ] || { echo "$l names $g ${h:-nowhere}, the checkout's ${gen#"$root/"} is $t"; return 1; }
+  # (a link is no file of the list's: find -type f passes it by, ls and -f do not, so an unlisted one would run)
+  f=$(cd "$d" && for p in "$@"; do [ ! -e "$p" ] && [ ! -L "$p" ] || find "$p" ! -type f ! -type d; done | head -1)
+  [ -z "$f" ] || { echo "$f: not a regular file"; return 1; }
   while IFS= read -r f; do
     grep -qxF "$(cd "$d" && sha256sum "$f")" "$l" || { echo "$f: not as $l lists it"; return 1; }
     n=$((n + 1))
@@ -30,7 +33,7 @@ pack_controls() {
   while [ $# -gt 0 ] && [ "$1" != -- ]; do fs+=("$1"); shift; done; [ $# = 0 ] || shift; ps=("$@")
   [ ${#ps[@]} -gt 0 ] || ps=($(for f in "${fs[@]}"; do echo "${f%%/*}"; done | LC_ALL=C sort -u))
   rm -rf "${d:?}"
-  for c in listed byte unlisted gen gone; do
+  for c in listed byte unlisted gen gone link; do
     for f in "${fs[@]}"; do mkdir -p "$d/$c/$(dirname "$f")"; cp "$from/$f" "$d/$c/$f"; done
     awk -v g="${gen##*/}" 'FILENAME == ARGV[1] { w[$0] = 1; next } $2 == g || ($2 in w)' <(printf '%s\n' "${fs[@]}") "$from/lawful.sha256" > "$d/$c/lawful.sha256"
     case $c in
@@ -38,6 +41,7 @@ pack_controls() {
       unlisted) awk -v f="${fs[${#fs[@]}-1]}" '$2 != f' "$d/$c/lawful.sha256" > "$d/$c/l" && mv "$d/$c/l" "$d/$c/lawful.sha256" ;;
       gen) awk -v g="${gen##*/}" '$2 == g { $1 = ($1 ~ /^0/ ? "1" : "0") substr($1, 2); print $1 "  " $2; next } { print }' "$d/$c/lawful.sha256" > "$d/$c/l" && mv "$d/$c/l" "$d/$c/lawful.sha256" ;;
       gone) rm "$d/$c/${fs[${#fs[@]}-1]}" ;;
+      link) f=${fs[0]}; ln -s "$d/$c/$f" "$d/$c/${f%/*}/unlisted-link.${f##*.}" ;;
     esac
     why=$(pack_held "$d/$c" "$gen" "${ps[@]}"); st=$?
     if [ $st = "$([ $c = listed ] && echo 0 || echo 1)" ]; then echo "   ok   control list $c: ${why:-held}"
