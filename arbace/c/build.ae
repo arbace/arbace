@@ -7233,7 +7233,8 @@
 
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
 ;; link-text puts in it which of the node program's lines are a fragment's item replayed ({:items {LINE [FRAG :f|:o J]}}: a code
-;; command of the fragment's Jth function candidate, an init of its Jth object) and each fragment's placeholders' numbers
+;; command of the fragment's Jth function candidate, an init of its Jth object; [FRAG :i [:f|:o J E]] the init that is event E of that
+;; item, a static's of a function's block: c-aot-steps-1224) and each fragment's placeholders' numbers
 ;; (:fmaps, :smaps: per fragment a vector, nil for a placeholder the link did not resolve), so that cf2g's prebuilt libraries
 ;; (arbace.c.aotlib) link a unit's code translated once instead of the code commands. The text is the same, bound or not.
 (def ^:dynamic *link-trace* nil)
@@ -7285,6 +7286,7 @@
                                   (let [ix (static-idx [:obj k] size align false)]
                                     (.add undefined (list 'at ix 0))
                                     ix))))
+          tr-inits (ArrayList.)       ; *link-trace*'s: [index-in-inits frag :o j], or [index frag :i [KIND J E]], an item's own event
           lines-from (HashMap.) inits-from (HashMap.) ; *link-from*'s: a line's table, and an initializer's by its index
           init-from! (fn [t] (when (and *link-from* t) (.put inits-from (.size inits) t)))
           ;; prov-origins-1223: the tables of a text's lines less the lists subst took out of it (conv-widths' [LINE INDEX]), so that
@@ -7301,12 +7303,13 @@
           kept! (fn [c] (when (:kept c) [(fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c))]))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
           mine (HashMap.)             ; [UNIT KEY] -> the unit's own candidate
-          replay (fn [i item & [c]]   ; c: a kept candidate, whose definition has its own key
+          replay (fn [i item & [c at]] ; c: a kept candidate, whose definition has its own key; at: the item's [:f|:o J], for the trace
                    (when-let [x (:ex item)] (throw-ex x))
                    (let [fr (frags i) ^objects fm (fmaps i) ^objects sm (smaps i)]
-                     (doseq [ev (:ev item) :when (not= :b (first ev))]
+                     (doseq [[e ev] (map-indexed vector (:ev item)) :when (not= :b (first ev))]
                        (if (= :i (first ev))
                          (let [d (ArrayList.) t (subst i (second ev) d)]
+                           (when (and *link-trace* at) (.add tr-inits [(.size inits) i :i (conj at e)]))
                            (init-from! (first (less [(nth ev 2 nil)] d))) (.add inits t))
                          (let [l (int (second ev))]
                            (case (first ev)
@@ -7335,7 +7338,6 @@
           ^HashMap chosen (:chosen *p*)
           asks (volatile! false)      ; the program asks for the floating exceptions
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
-          tr-inits (ArrayList.)       ; [index-in-inits frag :o j]
           kept (when (seq prune) (reached frags prune roots rk))
           keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))
           cdtors (vec (for [i (range (count frags)) [k n x top] (:cdtors (frags i))] [(rk i k) n x (when top (rk i top))]))]
@@ -7370,7 +7372,7 @@
       (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] (init-order defs)]
         (when (:init c)
-          (let [text (quiet (replay (:u c) (:item c) c) (and @asks (:own c)))]
+          (let [text (quiet (replay (:u c) (:item c) c (when-not (:kept c) [:o (:j c)])) (and @asks (:own c)))]
             (when (and *link-trace* (not (:kept c))) (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
             (init-from! (first (reduce less (less (:from (:item c)) @item-dropped) @quieted)))
             (.add inits text))))
@@ -7388,7 +7390,7 @@
                   (when-not (= a b) (.add aliases (list 'alias a b 0))))))
             (let [[id] (kept! c)
                   item (if id (update (:item c) :text #(when % (str/replace-first % #"^\((code|mcode|native) \?f\d+" (fn [[_ h]] (str "(" h " " id))))) (:item c))
-                  text (quiet (replay i item) (and @asks (:own c)))
+                  text (quiet (replay i item nil (when-not id [:f (:j c)])) (and @asks (:own c)))
                   ;; a function's nested functions' commands (CS321 (a)) on lines of their own after its code: each an entry
                   ;; of out, so that the trace's line numbers stay the program's (cf2g's prebuilt items are by line)
                   [text & extra] (str/split text #"\n")]

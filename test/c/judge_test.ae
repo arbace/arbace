@@ -3787,6 +3787,32 @@
       (is (= [:pass ""] (take 2 ((fu "fragment-judge") fr "o.c"))))
       (is (= fr ((fu "fragment-lower") unit))))))
 
+;; c-aot-steps-1224: the initializer of a static of a function's block, a library unit's own event, is in the link's trace and in the
+;; unit's translation, so that no program translates it again (a_ctz_32's table: eleven copies in the least program)
+(deftest linked-block-statics
+  (let [h (host/load-host "test/c/host") w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test/block-statics") b (fn [s] (resolve (symbol "arbace.c.build" s)))
+        fr (fn [f text] (put-files w {f text}) ((b "unit-fragment") (run/read-unit h ["-std=gnu23"] w f)))
+        lib (fr "l.c" (str "static inline int f (int i) { static const char t[4] = {3, 1, 2, 7}; static const short s[2] = {5, 9}; return t[i] + s[i & 1]; }\n"
+                           "static int o = 4; int g (int i) { static int n[2] = {6, 8}; return f (i) + n[i & 1] + o; }\n"))
+        main (fr "m.c" "int g (int); int main (void) { static int m[2] = {1, 2}; return g (0) - 18 + m[0] - 1; }\n")
+        tr (atom nil)
+        text (with-bindings {(b "*link-trace*") tr} ((b "link-text") [main lib]))
+        lines (vec (str/split-lines text))
+        {:keys [items fmaps smaps]} @tr
+        inits (set (keep-indexed (fn [i l] (when (str/starts-with? l "(init ") i)) lines))
+        evs (into {} (for [[l [i kind at]] items :when (= :i kind)] [l [i at]]))
+        [_ info] ((requiring-resolve 'arbace.c.cf2g/translate-unit) lib "u" "arbace/cilib/u")]
+    (is (= {0 1, 1 3} (frequencies (map first (vals evs)))) "one of the program's, three of the library's")
+    ;; each names its own event: the line is the event's text with the link's numbers
+    (doseq [[l [i [kd j e]]] evs]
+      (is (inits l))
+      (let [x (nth (:ev (:item (nth ((if (= kd :f) :fcands :objs) (nth [main lib] i)) j))) e)]
+        (is (= :i (first x)))
+        (is (= (lines l) (str/replace (second x) #"\?([fs])(\d+)" (fn [[_ k n]] (str (nth (nth (if (= k "f") fmaps smaps) i) (Long/parseLong n)))))))))
+    (is (= (set (for [[_ [i at]] evs :when (= i 1)] at)) (set (keys (:evs info)))) "the library's are translated with the unit")
+    ;; no initializer without a place in the trace
+    (is (= inits (set (filter inits (keys items)))))))
+
 (deftest dead-code-link
   ;; queue 880 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link"): C's link counts a reference where gcc 15.2 -O0 keeps
   ;; it and only there, gcc's 145 answers (test/c/judge/dead-code/README.md); every program a fixture. Since queue 885 an object's
