@@ -89,6 +89,7 @@
 ;; arbace.kernel.cgo.refs/answer), ref-refs-throw (refs/crt-declines failing), ref-slice-offset and ref-slice-long (ref-subslice;
 ;; cgo-refs-slice.c), and ref-on, which plants nothing: each turns *refs* on (cgo-controls' refs-on).
 ;; c2r-silent-1224's: void-cond, tas-wide (c-void-cond.c), assume-offset, overflow-bits (test/c/run/builtin-operands.c).
+;; cgo-unused-1224's, refused by Go before a run: unread, member-stmt (c-unused.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -1554,6 +1555,23 @@
     (coll? x) (into #{} (mapcat reads-of) x)
     :else #{}))
 
+(defn- read-unread
+  "A function's finished body, a variable that nothing in it reads given to _ after its declaration: Go refuses one declared and not
+  used, and what the C reads may leave no trace in the Go (a comma's left side, a statement of its own, dead code dropped). Asked
+  of the Go itself, not of the C's reads (cgo-unused-1224). The names are unique in a function (fresh-name)."
+  [body]
+  (let [read (reads-of body)
+        unread (fn [bv] (for [x (take-nth 2 bv) y (if (symbol? x) [x] (when (and (seq? x) (= 'values (first x))) (rest x)))
+                              :when (and (symbol? y) (not= '_ y) (not (contains? read y)))]
+                          (list 'set! '_ (with-meta y nil))))
+        walk (fn walk [x]
+               (cond (and (seq? x) (= 'let (first x)) (vector? (second x)))
+                     (with-meta (apply list 'let (with-meta (mapv walk (second x)) (meta (second x))) (concat (unread (second x)) (map walk (drop 2 x)))) (meta x))
+                     (seq? x) (with-meta (apply list (map walk x)) (meta x))
+                     (vector? x) (with-meta (mapv walk x) (meta x))
+                     :else x))]
+    (if (fault? "unread") body (walk body))))
+
 (defn- expr-stmt
   "A value computed for its effect: its statements, then its expression when it calls (a call as Go's expression statement,
   another expression assigned to _)."
@@ -1571,6 +1589,7 @@
     (let [e (or (:raw-call v) (loop [e (:e v)] (if (and (seq? e) (#{'conv '.-I '.-F '.-W 'real 'imag '.-re '.-im} (first e))) (recur (last e)) e)))]
       (conj (vec (:s v))
             (if (and (seq? e) (symbol? (first e))
+                     (or (fault? "member-stmt") (not (str/starts-with? (name (first e)) ".-"))) ; (a member of a call's struct, `f().a;`: no statement of Go's)
                      (not (#{'+ '- '* '/ '% '<< '>> 'bit-and 'bit-or 'bit-xor 'bit-not '== '!= '< '> '<= '>= 'and 'or 'not 'b2i
                              'aget 'lit 'complex 'ci/SDiv 'ci/UDiv 'ci/SRem 'ci/URem 'ci/F2IConv 'ci/X87Fix 'ci/WFix} (first e))))
               e
@@ -4219,7 +4238,7 @@
             ;; its nested functions' addresses: each an address of this activation's, given back when it ends
             body (into (vec (mapcat (fn [a] (let [drop (list '.DropClosure 'P a)]
                                              [(list ::decl a '(.NewClosure P)) (cond (fault? "nested-stale") drop (fault? "nested-keep") (list 'set! '_ a) :else (list 'defer drop))])) (:closure-vars @*f*))) body)
-            body (fill-closures (nest body))
+            body (read-unread (fill-closures (nest body)))
             _ (when (some #(= ::no-static %) (tree-seq coll? seq body)) (machine! "a string literal with no static"))
             _ (when (and (System/getenv "CGO_DEBUG") (some #(= ::decl %) (tree-seq coll? seq body)))
                 (binding [*out* *err*] (prn :undeclared name body)))
