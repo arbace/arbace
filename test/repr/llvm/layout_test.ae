@@ -23,6 +23,20 @@
                       (str/replace "write)\n" "write )\n") (str/replace "(ret: address" "(  ret: address")
                       (str/replace "((0, 4)" "( ( 0 , 4 )") (str/replace "(initialexec)" "( initialexec )")))})
 
+(def printed
+  ;; groups as LLVM's printer writes them (llvm-read-layout-1224, main's reading): none around `|`, none after `,` in allocsize
+  ;; and vscale_range (Attribute::getAsString), none inside `<...>`; the source text spaced otherwise reads to the same forms
+  (str "declare void @h(i8 range(i8 0, 4) %a, <4 x i32> range(<4 x i32> 0, 4) %v) allocsize(0,1) vscale_range(1,8) "
+       "denormal_fpenv(dynamic|preservesign, float: preservesign|dynamic) memory(target_mem0: write)\n"))
+
+(def printed-groups ["dynamic|preservesign, float: preservesign|dynamic" "0,1" "1,8" "<4 x i32> 0, 4" "target_mem0: write"])
+
+(def printed-spaced
+  (-> printed (str/replace "|" " | ") (str/replace "(0,1)" "(0, 1)") (str/replace "(1,8)" "( 1 , 8 )")
+      (str/replace "(<4 x i32> 0" "(< 4 x i32 > 0") (str/replace "target_mem0: write" "target_mem0:write")))
+
+(defn- strings-of [x] (set (filter string? (tree-seq coll? seq x))))
+
 (defn- forms [s] (vec (rd/read-module s)))
 (defn- full-back [s]
   (let [r (full/read-full s) ae (rl/full-ae "layout.ll" r)
@@ -34,10 +48,11 @@
         rows (concat
                (for [[n f] (sort shapes) :let [v (f base)]]
                  [n (and (not= v base) (= b (forms v))) (= v (full-back v))])
-               [["control" (not= b (forms (str/replace base "argmem: readwrite" "argmem: read"))) true]])
+               [["printer" (let [p (forms printed)] (and (every? (strings-of p) printed-groups) (= p (forms printed-spaced)))) (= printed (full-back printed))]
+                ["control" (not= b (forms (str/replace base "argmem: readwrite" "argmem: read"))) true]])
         bad (remove (fn [[_ a c]] (and a c)) rows)]
     (doseq [[n a c] rows]
       (println (if (and a c) "ok  " "FAIL") n (if (= n "control") (if a "(other forms)" "(the same forms)")
-                                                 (str (if a "forms equal" "forms differ") ", :full " (if c "byte for byte" "differs")))))
+                                                 (str (if a (if (= n "printer") "LLVM's text" "forms equal") "forms differ") ", :full " (if c "byte for byte" "differs")))))
     (println "layout-test:" (count rows) "cases," (count bad) "failing")
     (System/exit (if (empty? bad) 0 1))))
