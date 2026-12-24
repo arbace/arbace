@@ -2682,3 +2682,73 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **cgo-sample has no verdict at this head:** stopped after 43 of 102 programs, each slower than the one before (35 s to 160 s); its author measures why (the suspect, by reading: goi's check keeps every program's generic instances). Owed.
 - **Limits named:** the arithmetic of two NaN constants (ci's too), `?:` of pointers to variable length arrays (ci), of two functions (c2r).
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:30 UTC: Statics and aliases numbered in one order by both of C's links, the same at every run (c-static-order-1223)
+
+- **The fault:** the link took a program's objects from a HashMap, so the numbers of statics and of aliases, and the kernel's records made from them, could differ from one build of the tools to another; the two links (with the units linked and built directly) could differ from each other.
+- **Now** both number in the link's order, aliases by their candidate's unit and place; the aliases' own statics stay in the order chosen takes them, which is deterministic (doc/c/SPEC.md). Two rows hold it (statics-order, statics-alias), and the sources part compares both links with musl (CI_LINK_CHECK).
+- **Records renewed:** the kernel's that differ only by numbering, order and names. 23 others are still stale for reasons of other branches; bin/core-kernel's comment names them in seven groups, and kernel-records-1223 renews them together.
+- **Read by a non-author, every commit, up to 896ba37d9c:** no open finding. Three mutants, each caught by the row meant for it.
+- **Run at that head, on arm64:** the sources part; 15 records judged, 0 failed; both links on the ten musl programs; the compile check of 37 sources, 0 failed. Not run there: amd64, ci's run corpus.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:41 UTC: Named steps of the gate with recorded passes; every step from an empty environment; every test has a step (gate-steps-1223)
+
+- **`bin/gate --steps NAME,...`** runs the named steps under a tree without any change, and records each pass at its key as a whole gate does; it refuses a switch that no selected step declares, and an input that changed or appeared while a step ran.
+- **Each step starts from an empty environment** (`env -i`) with what it declares, the same locale and zone; a switch that our code reads is dropped at the gate's start and named. Stage 0 and Go's tools are held by the digest of their bytes. One gate at a time in a checkout. A pass needs its log's digest, its kept output's, and a line for its summary.
+- **Every `*-test.bash` has what runs it:** a step's command or a row of test/gate/elsewhere.txt, checked with controls. 29 tests had none; six of them failed when run: five by faults of their own, cured, the sixth (java/runner) on stage 0 only, where some fixtures can't run. The branch adds seven weekly steps (the user, 2026-12-23: weekly, all seven as built).
+- **Read by a non-author** at 2f41c9b8c1: the review's eight findings are cured, each with a mutant; one older hole is left: a pass whose log is gone from the store still counts (a patch is written, not applied).
+- **The held command:** on 2026-12-23 at 15:22 UTC the harness's permission check denied the branch's agent one command in its own worktree (delete its scratch file test/mlir/x-tmp.bash, commit a one-line cure of test/mlir/aot-cache-test.bash, merge main, three light checks). Nothing was retried; the user allowed it as written the same evening, and the main session ran it then.
+- **At the merge:** steps.edn's lists joined as sets (main's plus what the branch added); test/c/gcc-tarball-test.bash, new on main, has its row; elsewhere-test's list, switches-test and aot-cache-test (six cases in one run, 11 minutes) pass there. The merge of main was read by nobody else.
+- **Not run:** steps-test whole at the last head (103 checks passed at fbd0fae189); the light essential steps once through `--steps`; bin/gate-tests whole; core-resume and java-runner (weekly). Owed to the proofs. What a step sees has changed, so passes recorded before are of another environment: the epoch moves with gate-steps-keys-1223.
+
+## 2026-12-23 23:44 UTC: prov build of a C program that calls libc works again: a conversion the link takes out leaves the origins table too (prov-origins-1223)
+
+- **The red** came with ci-call-types (6560e17b40): a call into another unit carries a conversion that the link takes out of the text when both sides agree in width; the fragment's table of origins still counted it, so a line with such a call no longer matched its table and attach-origins refused it (loud; no wrong origin was given).
+- **Cure** (arbace/c/build.ae): conv-widths says which lists it took out, link-text takes the same out of the line's origins. The text of no program changes, so no record moves.
+- **A new step,** core-prov-origins (--full, 27 s on arm64 with its forms cached): counts on every line of two programs with libc and four of the kernel's; its control fails as it must.
+- **Read by a non-author at d5ffe01ac4:** no finding. The reader aligned each line's origins with a build that keeps every conversion, over 30 to 48 of them on one line and in every place C allows one. The merge with c-static-order-1223 (two neighbouring lines of the link) was made by the main session and read by nobody else.
+- **Run at that head, on arm64:** the step (9 judged), the compile check of 41 sources, 0 failed. Not run after the merge: the step itself.
+- **Seen beside it, open:** ci takes `static unsigned v = f (1);`, which gcc refuses: c-silent-4.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:44 UTC: C's silent answers, second round: what gcc and Linux do where ci said something else without a word (c-silent-2-1223)
+
+- **System calls (crt):** CLOCK_REALTIME_ALARM, CLOCK_TAI and kind 10 gave the time since the program's start; uid and gid were 0 whoever ran it; open's O_SYNC, O_DIRECT, O_NOATIME, the set-id bits and F_SETFL's flags never reached the host; the umask was crt's own beside the host's; a file's mapping grown by mremap was a private copy with zeros past the end (refused now); a lowered break kept its pages. Now the host's answers, each with a row.
+- **Layouts (the C front):** `aligned` on a type name, on a nameless bit-field, on a union; an attribute after an enumeration's brace, in both spellings, belongs to the type of the specifiers; bit-fields under #pragma pack and where a type's alignment passes its size. Held against gcc 15.2 on 903 random bit-field structures, 600 random records and three grids of 2,411 and 1,414 declarations.
+- **Also:** feupdateenv answers what fesetenv did; three pragmas that a macro would lose are refused by name; a c2r rule that decided nothing is gone; a signal's action is taken when its frame is set up, as Linux.
+- **Read by a non-author in five rounds** (0803ad3fca, 01433cf327, 5a35458be6, 960e26b1f9, 75fe56ca03): three of them stopped the landing (files more open than the user's umask asked; 17 declarations of 2,411 right before and wrong after; one bit-field exception tested at the wrong place). The merge with mach-signals-1223 (267450b562, by the two authors' written list) was made by the main session and read by the branch's author.
+- **Run at the merge 267450b562:** the signal rows with their controls, amd64 92, arm64 70, riscv64 54 judged, 0 failed; the compile check, 86 sources, 0 failed. At 75fe56ca03, which adds one bit-field rule and its row: a cut of ci's run corpus, 110 programs with every signal, wait, umask, id, vfork and layout row, interpreted, 108 pass and 2 in their recorded classes; the checker's compile check, 36 sources, 0 failed. The same cut compiled was still running at the landing.
+- **Known and open, silent, for the next rounds:** C23's attribute after a pointer's star is dropped (`int * [[gnu::aligned(16)]] p;`) and after a structure's brace; a bit-field wider than int loses its own width in a result (`~s.b`); mkfifo made no file in ci in the reader's program, not looked into. A break lowered and raised in machine code keeps the mark of bytes without a value: a trap by name.
+- **Not run:** ci's whole run corpus at this head (interpreted, it passed at 4f3d4574ad), arm64's processor side.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:44 UTC: C and C++ read the library headers they need at their pins, never the host's (sysroot-libraries-1223)
+
+- **The fault:** the sysroots took gmp.h, pcre2.h, fortify's headers and three kernel headers from the host's /usr/include when it had them, and left them out without a word when it did not: another host, or an `apk upgrade`, could change what a program means.
+- **Now:** 28 headers, each by its SHA-256, taken from the main checkout's store `.tmp/library-headers/`, the pinned packages or the oracle pack library-headers (7bb7b290dc). A header that is not there leaves a file in its place that says `#error` with its name, so a program that reaches it is refused by name. Under the route auto clang's recorded IR no longer stands in for such a source (status 98).
+- **Three kernel headers** of the record were no longer in any package at hand; they were made again from 7.3.10's sources and have the recorded digests.
+- **Costs once:** the C++ runtime builds again and musl's forms are read again (their keys hold the sysroot's name).
+- **Read by a non-author** twice: at 2fb1a3db14 (four silences found: a list cut short, a copy not checked, clang's IR in place of a hole, musl's copies), then the cures 743189e3f3 and cdae4f09f0: can land. 15 of 17 mutants fail the branch's test; one of the two is equal by design, the other (C's list taken out of the runtime key's hole lines) passes unseen: a row is owed.
+- **Not read by a non-author:** ce8c31fb30, which moves one line of the test. **Not run:** the C++ runtime's build, cppi check, the gate's rows.
+- The pack is on the Mac's branch oracle-packs since 22:29 (the user, 2026-12-23). Not on GitHub.
+- Licenses: no header's text is in git, only its digest and size, so LICENSE.md has no new entry; the packages, versions and licenses are in the first lines of test/c/records/library-headers.tsv (gmp-dev 6.3.0-r4, pcre2-dev 10.49-r0, fortify-headers 3.0.2-r0, linux-headers).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:51 UTC: Judges that hold a reason, not any failure, third round: refusals, crashes and missing dumps by name (judges-named-3-1223)
+
+- **The fault class:** a check that counts a planted fault as caught, or a program as equal, whenever something went wrong. Found by reading all judges; each cure has rows in judge-audit-test.bash that fail with the old script.
+- **Cured:** two equal crashes no longer count as equal (cgo's run comparison); a crash of Python's reader or compiler is its own class and not "no IR"; a Scheme program without a dump is held to si's record; print-oracle holds each file's odd lines to a known list, by id; llvm-native's controls are not caught by flatrun's own crash, a kill or a machine signal; flat-diff's plant regs-no-reload is caught by the check's refusal with its reason (`register:`), only where the clean road doesn't refuse the same function, and a clean road's refusal is a fault.
+- **The native check itself:** corecheck took the leaf register added into itself for an address; it is a value read now, so a missing reload there is refused. The same sum into another register still passes: narrowed, not closed (SPEC §54.8).
+- **Read by non-authors:** the branch up to 557268f1c0 (two readers on the Mac, one here for the native part); the last cure eb25a62aec, 14 lines, by the main session.
+- **Run:** judge-audit 130 of 130 at eb25a62aec; on arm64 flat-diff's kept seeds at 557268f1c0, all plants caught; on amd64 the same kept seeds at 557268f1c0, passed, regs-1's plant refused with `register`. Owed: native-sample whole on both processors (the stricter check must refuse no good image), llvm-native's four real controls at the last head.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:00 UTC: The Rust front's bodies beside rustc's, second round: fifteen more differences cured, eight of them silent (rust-front-diff-2-1223)
+
+- **How:** programs over std's families (closures, derives, macros, paths, function items) through `bin/rust-front`'s MIR against rustc 1.99.1's at the pin, body by body. The gate row std-rows holds 104 bodies and 9 planted faults.
+- **Silent before:** a builtin type's Clone through a reference; the order of closures' numbers; the derived Hash of an enumeration with one variant wrote a word too many; derived Debug printed `r#type`; the text of `stringify!`, `dbg!` and `assert!` (rustc's own printer ported: arbace/rust/front/ast_pretty.ae, its origin and licence noted there, in LICENSE.md and in doc/ARBACE.md); a macro's `let` hid its argument's type; of two functions in one place the first was always called; a `$p:path` arm took a call that begins with `<`.
+- **Loud before, taken now:** `$p:path` in calls, types, bounds, patterns and `use`; calls through `&&f`; types with raw names; the clone of `(u8, u8)`; a function made a pointer out of a local. The last three have no row yet.
+- **Read by a non-author** at the landing head 40461d6179: can land. It ran 17 programs of its own against rustc. **Silent faults it found, as wrong before this branch, open for the next round:** one generic function at two arguments typed as the first; an array of functions as an argument of a generic call; calling a `Box<F>` of a function pointer calls the box.
+- **Run at that head:** std-rows; eight programs on the running road, seven with rustc's output and one refused by name; mir-diff's seeds 16 to 43, 416 of 418 bodies equal (two differ in an unwind edge, cause not known); two compile checks. **Not run:** `bin/rust-front essential`; an audited run of the five hand-edited rows of test/gate/loads.edn.
+- Built as recommended, not ruled by the user.
