@@ -14260,7 +14260,10 @@ coherence of reads, an atomic add from both sides, a wait on a value from both s
 test names its allowed outcomes and every other value fails it. It also names those that only bodies running at the same time can
 give, and fails when it saw too few of them: an overlap proved elsewhere proves nothing here. Go follows the delay at which the two
 bodies meet. The adds begin together, and Go goes on until C is done, at a pace that puts C's add between two of its own about every
-second time. The wait counts the times its value changed between the waiter's read and the lock, the moment a lost wake needs.
+second time. The wait counts the times its value changed between the waiter's read and the lock, the moment a lost wake needs. A test
+runs in batches of the rounds asked until its sides have met as often as it needs, a batch gives a fault (a forbidden outcome, updates
+or turns lost: the test fails there, never tries again) or its bound passes (60 seconds; then it fails naming the host's load), since
+that the sides meet is chance and a loaded host gives it seldom (shared-wait-1223).
 
 `bin/core-kernel shared run` runs them as core programs, C on CR3's evaluator and Go on corego in one process; `shared ref` runs
 the same `shared.go` compiled. On amd64, no other outcome seen in either:
@@ -14280,9 +14283,13 @@ the same `shared.go` compiled. On amd64, no other outcome seen in either:
 **The controls.** The static ones are `arbace.kernel.shared/controls` and `escape.c`, whose functions each let an address out and
 are each refused. The runs' weaken one thing and must fail: C's read-modify-write a load and a store (updates lost in all three
 adds, in `run` and in `ref`), C's store of `x` one of 8, a wait's value read before its lock (both sides wait for ever), one
-processor (each test fails by its name). An order lowered to plain is refused by the check on either side. Let through on **Go's**
-side in the compiled run, it shows store buffering's forbidden 0 0 on amd64. On **C's** side a run does not show it (3,000,000
-rounds): the evaluator's steps between two accesses outlast the store buffer, so there the check alone holds it.
+processor (each test fails by its name, held to one batch: there preemption alone met the wait test's moment, 3 times in 16,700
+rounds, 167 batches of 100 in 0.4 s, and the wait passed), and three of the batches': no wait counted as late (the wait test fails
+at its bound), C's store of `x` one of 8 from `sb`'s second batch on, and one in its second batch only, a clean third batch held
+to run (each a forbidden outcome, by name: a fault is never forgotten by a later batch). An order lowered to plain is refused by
+the check on either side. Let through on **Go's** side in the compiled run, it shows store buffering's forbidden 0 0 on amd64. On
+**C's** side a run does not show it (3,000,000 rounds): the evaluator's steps between two accesses outlast the store buffer, so
+there the check alone holds it.
 
 **The native back end** is not run: a lowered access is a call out of the image to the runtime, so a native image would test the
 same `sync/atomic` operations and not its own atomic instructions. An access in the image's own code needs templates for a place
