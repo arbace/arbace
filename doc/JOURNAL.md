@@ -2849,3 +2849,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** on the Mac: holds.
 - **Run on arm64:** the generated forms and the 28 checks; run1 177 s on a loaded host, run2 92 s, run3 81 s; the C reference 84 s. After the last commit one run of the C reference (no gate step) failed lost-update under load, 22 meetings of 102, and said so. Not run: amd64.
 - The needed count of late wake-ups is a fixed 27: built as recommended, not ruled by the user.
+
+## 2026-12-24 01:27 UTC: The optimizing passes: programs with the shapes that fold and sink act on (passes-diff-2-1223)
+
+- **What was missing:** the random programs of the other checks caught none of fold's and sink's planted faults (passes-diff-1223); hand-written texts alone did.
+- **`bin/core-kernel passes-shapes`** draws C programs of seven shapes: constants through a phi and an arm, narrowed; a folded narrow number widened; a division or remainder by a constant zero; a global read, written and used after; used in one arm; a volatile one. Each program's text is held to every route of the passes, then the planted faults run seed after seed until each is caught. Seeds 1 to 8: 57 texts, every route equal.
+- **Kept for the gate's step passes-sample** (about 70 s more): one text for each of three plants (lost-wrap, fold-trap, store-over-load). Each must be caught by the text, by its shape alone, and not by the same program without its shape; each pass without the plant must be equal.
+- **What counts as caught is one rule:** a row that differs and whose planted run ended as a program ends, or by a trap of the program's; a timeout, a refusal or a fault of the runner is no catch. A self-check holds the rule.
+- **Read by two non-authors,** three rounds: ten findings, among them a check that had called a route "caught" that changed no text; all cured. Not read: three merges of main, one of them with a list resolved by hand.
+- **Run on arm64 at the landing head's parent 86cf46b776:** the kept texts (3 of 3) and the controls. By hand on this host, at an earlier head: seed 1's text has the same sum on amd64. **Not run:** the step on amd64 at this head.
+- **Limits, in the SPEC (§34.15):** the shapes' loop constant is 1, so one direction is drawn; volatile-move is no plant here.
