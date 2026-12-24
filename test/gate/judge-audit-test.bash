@@ -376,5 +376,11 @@ must fail "selfcheck-controls: a table of no mutant" "no mutant judged" sc
 printf '# name\tstd\tfiles\n' > "$r/test/c/call-types/rows.tsv"
 must fail "call-types: a table of no row" "no row in" "$r/bin/lib/ci/call-types"
 
+# rust-front's *-check verbs by name (rf_named)
+rfn() { eval "$(body "$src/bin/rust-front" rf_named)"; mkdir -p "$t/rfn" && : > "$t/rfn/a.tc.edn"; rf_named typeck-check "$t/rfn" .tc.edn "$@"; }
+must pass "rust-front: a program its directory holds" "" rfn a
+must fail "rust-front: a name its directory does not hold" "FAIL typeck-check b:" rfn a b
+must fail "rust-front: no program" "nothing to judge" rfn
+
 echo "judge-audit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo FAILED)"
 exit $fail
