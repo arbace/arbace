@@ -2741,18 +2741,30 @@
   getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1). One that is negative, no power of
   2 or past 2^28 is GCC's error (check_user_alignment), and none's (sizes-1224: alignas(4294967304) stood as it was)."
   [scope n]
-  (when-let [as (seq (mapcat (fn [a] (if-let [[_ pat] (re-find #"(?s)^(.*?)\.\.\.\s*$" a)]
+  (when-let [as (seq (mapcat (fn [[a ae]] (if-let [[_ pat] (re-find #"(?s)^(.*?)\.\.\.\s*$" a)]
                                        (if-let [ss (when-let [h (:pack-scopes @hooks)] (h scope (distinct (re-seq #"[A-Za-z_]\w*" pat))))]
-                                         (map #(vector % pat) ss)
+                                         (map #(vector % pat ae) ss)
                                          (when-not (checking?) (fail :align "an alignment of a pack expansion: " a)))
-                                       [[scope a]]))
-                             (concat (keep :_arg (filter #(= "AlignedAttr" (:kind %)) (:inner n)))
+                                       [[scope a ae]]))
+                             (concat (keep #(when (:_arg %) [(:_arg %) (:_ae %)]) (filter #(= "AlignedAttr" (:kind %)) (:inner n)))
                                      (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
-                                       (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16"))))))]
-    (let [v (apply max (for [[scope a] as]
+                                       (let [x (some-> (:_arg a) str/trim)] [(if (seq x) x "16") (:_ae a)])))))]
+    (let [v (apply max (for [[scope a ae] as]
                          (let [v (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
                                            (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
-                                           ((:const-bound @hooks) scope (list 'cpp/text a))))
+                                           ;; (cpp-alignas-1224: what the text's evaluation does not know, `sizeof 0` or `sizeof x.l`, by
+                                           ;; the expression the parser kept)
+                                           (try (when (= "FloatingLiteral" (:kind ae)) ; ([dcl.align]/1: an integral constant expression)
+                                                  (throw (ex-info "not a constant: a floating alignment" {:codegen/not-constant true :cx/sure true})))
+                                                ((:const-bound @hooks) scope (list 'cpp/text a))
+                                                (catch arbace.lang.ExceptionInfo e
+                                                  (when-not ae (throw e))
+                                                  (try (if (= "FloatingLiteral" (:kind ae)) (throw e) (const-int scope ae))
+                                                       ;; (one surely no constant is the program's error, as an enumerator's: the declaration had been dropped in silence)
+                                                       (catch arbace.lang.ExceptionInfo x
+                                                         (if (and (checking?) *on-refusal* (:codegen/not-constant (ex-data x)) (:cx/sure (ex-data x)))
+                                                           (do (when-not (header-node? n) (*on-refusal* (ex-info "codegen: requested alignment is not an integer constant" {:codegen/refused :align}) n)) 0)
+                                                           (throw x))))))))
                                bad (cond (zero? v) nil
                                          (or (neg? v) (not= 1 (Long/bitCount v))) "is not a positive power of 2"
                                          (> v 268435456) "exceeds maximum 268435456")]
@@ -5124,6 +5136,13 @@
                                 ;; (a floating initializer, parse/constant5.C's `a = 24.2`)
                                 (and (abi/floating? xt) (not scoped) (not (get-in n [:fixedUnderlyingType :qualType]))))
                             (str "codegen: enumerator value for '" (:name c) "' must have integral or unscoped enumeration type")
+                            ;; (cpp-enum-bool-2-1224: with one, or a scoped enumeration's int, a converted constant expression of it, [dcl.enum]/5: no
+                            ;; floating-integral conversion ([expr.const]/12), `enum A : bool { h = 1.0 }`, and none from nullptr)
+                            (abi/floating? xt)
+                            (str "codegen: narrowing conversion of a floating value to the underlying type (enumerator '" (:name c) "')")
+                            (= :nullptr (abi/bn xt))
+                            (str "codegen: could not convert '" (:name c) "' from 'std::nullptr_t' to '"
+                                 (str/trim (str (or (get-in n [:fixedUnderlyingType :qualType]) "int"))) "'")
                             (and (abi/enum? xt) (:scoped (abi/enm (:id xt))) (not= (:id xt) id))
                             (str "codegen: could not convert '" (:name c) "' from '" (:name (abi/enm (:id xt))) "' to '"
                                  (str/trim (str (or (get-in n [:fixedUnderlyingType :qualType]) "int"))) "'")
@@ -5158,8 +5177,8 @@
             ;; represent is ill-formed ([expr.const]/12's narrowing): GCC's "enumerator value 500 is outside the range of
             ;; underlying type 'char'", at the enumerator; cpp0x/enum_base.C, enum27.C)
             (when (and (checking?) x (integer? v) (not @wide) (or scoped (get-in n [:fixedUnderlyingType :qualType]))
-                       (abi/integral? (abi/unq under)) (not= :bool (abi/bn (abi/underlying (abi/unq under)))))
-              (let [bits (* 8 (abi/size-of under))
+                       (abi/integral? (abi/unq under)))
+              (let [bits (if (= :bool (abi/bn (abi/underlying (abi/unq under)))) 1 (* 8 (abi/size-of under))) ; (cpp-enum-bool-1224: `enum E : bool { A = 2 }`)
                     sg (abi/signed? under)
                     xv (if (and (neg? (long v)) (re-find #"^unsigned long( long)?( int)?$" (str/trim (str (get-in x [:type :qualType])))))
                          (+ (bigint v) (bigint (.shiftLeft java.math.BigInteger/ONE 64)))
@@ -7462,6 +7481,7 @@
 
 (declare wide?)
 
+(declare fp->long)
 (defn- from-src
   "cpp-s13: an integral value of the type `src` as the value it stands for when converted to a 128-bit type: a 64-bit unsigned
   one held as a negative long is 2^64 more ([conv.integral]/2's zero extension)."
@@ -7635,7 +7655,7 @@
                 :int (if (:ice e) 1 (if (and (:ty e) (wide? (:ty e))) (ce-wrap (:ty e) (:v e)) (:v e)))
                 ;; G5c: the value converted to the cast's type ([conv.integral]/3: modulo 2^N for an unsigned one), so that
                 ;; libstdc++'s __numeric_traits_integer<unsigned>::__is_signed, (_Value)(-1) < 0, is false
-                :cast (let [v (ev (:e e))] (if (abi/integral? (:ty e)) (ce-wrap (:ty e) (from-src (:ty (:e e)) (:ty e) v)) (fail :const "constant cast")))
+                :cast (let [v (ev (:e e))] (if (abi/integral? (:ty e)) (ce-wrap (:ty e) (if (and (= :fp->int (:ck e)) (float? v)) (fp->long v) (from-src (:ty (:e e)) (:ty e) v))) (fail :const "constant cast")))
                 ;; (CP325 (a): 64-bit arithmetic wraps, as the unsigned types' modulo 2^N does; a signed overflow is the
                 ;; program's error, which this evaluation does not judge -- parse/enum4.C's 9223372036854775807ULL * 2 + 1 had
                 ;; thrown Java's ArithmeticException, a crash of the analysis)
@@ -8363,7 +8383,7 @@
                                                       ;; fn11(__builtin_inf ()))
                                                       (when (and (checking?) (= :fp->int (:ck e)) (number? v) (abi/integral? t))
                                                         (let [d (double v)
-                                                              bits (* 8 (long (abi/size-of (abi/underlying (abi/unq t)))))
+                                                              bits (if (= :bool (abi/bn (abi/underlying (abi/unq t)))) 1 (* 8 (long (abi/size-of (abi/underlying (abi/unq t))))))
                                                               u (not (abi/signed? t))
                                                               half (.shiftLeft java.math.BigInteger/ONE (int (dec bits)))
                                                               lo (if u 0N (- (bigint half))) hi (if u (dec (* 2 (bigint half))) (dec (bigint half)))]
@@ -8979,7 +8999,10 @@
                           (vector? (ce-get l)) {::base l ::i 0}
                           :else (not-constant "the decay of a non-array")))
                   :else (not-constant "the decay of " (:op a))))
-       :ptradd (let [p (ev (:p e))
+       ;; (cpp-eval-order-1224: the index evaluated once, and first for sema's :n-first, `(i++)[a + i]`, as the code generator does;
+       ;; [expr.sub]/1. Before, the pointer first; the index's value now one binding for its uses, which had called ev on it again
+       ;; (no effect seen twice: `a[i++]` and `a + i++` were 22 before as well, subscript-order's control))
+       :ptradd (let [[p nv] (if (:n-first e) (let [nv (ev (:n e))] [(ev (:p e)) nv]) (let [p (ev (:p e))] [p (ev (:n e))]))
                      ;; (cpp-vec, 2026-11-25, the checker: a location that is an array's element, `&"test"[q]`, moved within the
                      ;; array, [expr.add]/4.2: its index moved, 0 to one past the last element; outside them undefined)
                      arr-el (when (and (checking?) (ce-loc? p) (integer? (peek (vec (::path p)))))
@@ -8990,28 +9013,28 @@
                    ;; (cpp-read-tail3, the checker: [expr.add]/4.1, a null pointer value plus or minus 0 is a null pointer value (as
                    ;; before, below); any other integer added to or subtracted from it undefined, [expr.const]/5.8: GCC's "arithmetic
                    ;; involving a null pointer"; cpp0x/constexpr-nullptr-2.C)
-                   (and (checking?) (number? p) (zero? (double p)) (number? (ce-num (ev (:n e)))) (not (zero? (long (ce-num (ev (:n e)))))))
+                   (and (checking?) (number? p) (zero? (double p)) (number? (ce-num nv)) (not (zero? (long (ce-num nv)))))
                    (ce-sure! "arithmetic involving a null pointer")
                    arr-el
                    (let [[path a] arr-el
-                         n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n) j (+ (long (peek path)) n)]
+                         n (long (ce-num nv)) n (if (= "-" (:o e)) (- n) n) j (+ (long (peek path)) n)]
                      (when-not (<= 0 j (count a)) (ce-sure! "pointer arithmetic outside the bounds of its array (index " j ")"))
                      (assoc p ::path (conj (pop path) j)))
                  ;; (h-cpp-consteval: a pointer to an object, an array of one element, [expr.add]/4: moved by 0, itself)
                  :else
-                 (if (and (ce-loc? p) (zero? (long (ce-num (ev (:n e)))))) p
-                 (if (and (checking?) (ce-loc? p) (::weak p) (= 1 (long (ce-num (ev (:n e))))) (not= "-" (:o e)))
+                 (if (and (ce-loc? p) (zero? (long (ce-num nv)))) p
+                 (if (and (checking?) (ce-loc? p) (::weak p) (= 1 (long (ce-num nv))) (not= "-" (:o e)))
                    ;; (cpp-sema-rest4: one past a weak variable not defined, its address's null-ness unknown as the variable's:
                    ;; kept marked, cpp0x/constexpr-array-ptr10.C's WeakRefTest2 `&i + 1`)
                    (assoc p ::past-weak true)
                  (do
                  ;; (cpp-rind, the checker: moved below 0 or past one beyond its one element, undefined, [expr.add]/4.3: GCC's
                  ;; error naming the index; cpp0x/constexpr-ptrsub2.C's `*(&c - 1)`)
-                 (when (and (checking?) (ce-loc? p) (number? (ce-num (ev (:n e)))))
-                   (let [n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n)]
+                 (when (and (checking?) (ce-loc? p) (number? (ce-num nv)))
+                   (let [n (long (ce-num nv)) n (if (= "-" (:o e)) (- n) n)]
                      (when-not (<= 0 n 1) (ce-sure! "pointer arithmetic outside the bounds of its object (index " n ")"))))
                  (when-not (ce-ptr? p) (not-constant "pointer arithmetic"))
-                 (let [n (long (ev (:n e)))] (ce-ptr-add p (if (= "-" (:o e)) (- n) n))))))))
+                 (let [n (long nv)] (ce-ptr-add p (if (= "-" (:o e)) (- n) n))))))))
        ;; (h-cpp-consteval: a new-expression's array size evaluated first, its own errors; the allocation not evaluated)
        ;; (cpp-ce2, the checker: from C++20 a new-expression of the global allocation function allocates, ce-new)
        :new (if (and (checking?) (>= (long *cxx-year*) 20) *ce-heap*)
@@ -11216,6 +11239,9 @@
       (abi/void? to) (cast-node e :void to)
       (and (not (checking?)) (abi/void? from)) (fail :conversion "void value not ignored as it ought to be")
       (= :bool (abi/bn to)) (cast-node e :to-bool to)
+      ;; (cpp-enum-bool-1224: `enum E : bool`: the value is first converted to bool, [expr.static.cast]/10 (CWG 2338), so (E)2 and (E)256
+      ;; are true, clang++'s answer; g++ 15.2 keeps the low bit, as this did. A floating one is truncated, out of range from 2 on, as both do)
+      (and (abi/enum? to) (= :bool (abi/bn (abi/underlying to))) (abi/integral? from)) (cast-node e :to-bool to)
       (and (abi/integral? from) (abi/integral? to)) (if (= (abi/llvm-type from true) (abi/llvm-type to true)) (cast-node e :noop to) (cast-node e :int to))
       (and (abi/integral? from) (abi/floating? to)) (cast-node e :int->fp to)
       (and (abi/floating? from) (abi/integral? to)) (cast-node e :fp->int to)
@@ -11269,6 +11295,10 @@
           (and fc tc explicit? (abi/derived-from? tc fc)) (cast-node e :derived to)
           :else (cast-node e :noop to)))
       (and (abi/ptr? to) (abi/integral? from) explicit?) (cast-node e :int->ptr to)
+      ;; (cpp-enum-bool-1224: [expr.static.cast], [expr.reinterpret.cast]/4: a pointer or nullptr converts to an integral type, never to an
+      ;; enumeration: g++'s "invalid cast from type 'int*' to type 'E'")
+      (and (abi/enum? to) explicit? (or (abi/ptr? from) (= :nullptr (abi/bn from))))
+      (fail :named-cast "invalid cast from type " (cx-tyname from) " to type " (cx-tyname to) " (an enumeration)")
       (and (abi/integral? to) (abi/ptr? from) explicit?) (cast-node e :ptr->int to)
       ;; (cpp-diff-1223, the code generator: [expr.reinterpret.cast]/4, std::nullptr_t to an integer as (void *)0 is)
       (and (not (checking?)) explicit? (abi/integral? to) (= :nullptr (abi/bn from)))
@@ -16238,6 +16268,9 @@
     (fail :assign "assignment to an rvalue (a compound assignment's)"))
   (cx-read-only! l nil ctx)
   (gen-operands! o l r true)
+  ;; (cpp-enum-bool-1224: `e |= T` without an operator of the program's: the arithmetic result converts to no enumeration, g++'s "invalid conversion from 'int' to 'E'")
+  (when (abi/enum? (abi/unq (:ty l)))
+    (fail :conversion "cannot convert " (cx-tyname abi/int*) " to " (cx-tyname (abi/unq (:ty l))) " implicitly (the result of '" o "=')"))
   (let [lt (abi/unq (:ty l)) r (rv (bf-operand r))]
     (if (abi/ptr? lt)
       {:op :cassign :o o :l l :r (convert-scalar r abi/long* false) :ct lt :ty (:ty l) :cat :lv :ptr true}
@@ -17424,6 +17457,8 @@
   [conv.prom]/4 -- is GCC's \"C99 designator 'C()' is not an integral constant-expression\", at the list. The parser's kept index
   (arbace.repr.cpp.parse's [:i nil s x]); cpp0x/desig1.C."
   [ctx n]
+  ;; (cpp-enum-bool-2-1224, the code generator: the parser places an element by a literal index alone, so `int d[4] = {[k] = 3}` had put 3 at 0)
+  (when (and (not (checking?)) (:_dlost n)) (fail :desig "an array designator whose index is no integer literal"))
   (when (and (checking?) (or (seq (:_didx n)) (some some? (:_desigs n))) (not (header-node? n)))
     (doseq [x (distinct (concat (:_didx n) (for [d (:_desigs n) :when d [k v _ x] d :when (and (= :i k) (nil? v) (map? x))] x)))]
       (when-let [a (try (rv (analyze ctx x)) (catch arbace.lang.ExceptionInfo _ nil))]
@@ -18258,7 +18293,10 @@
 
 (def ^:private new-align 16) ; __STDCPP_DEFAULT_NEW_ALIGNMENT__ on x86-64
 
-(defn overaligned? [t] (> (long (abi/align-of t)) (long new-align)))
+(defn overaligned?
+  "`t`'s alignment is above the default new's, so an aligned allocation function is asked for: from C++17 (P0035R4; g++'s
+  aligned_new_threshold is 0 before it. options-silent-1224: every standard had asked for one)."
+  [t] (and (>= (long *cxx-year*) 17) (> (long (abi/align-of t)) (long new-align))))
 
 (defn- align-val-t [] (some-> (try (lookup-qualified *root* ["std" "align_val_t"] true) (catch arbace.lang.ExceptionInfo _ nil)) type-entity :ty))
 
@@ -18300,11 +18338,17 @@
   {:sym (str (if array? "_ZdaPv" "_ZdlPv") (when size "m") (when align "St11align_val_t")) :size (boolean size) :align (boolean align)})
 
 (defn global-dealloc
-  "FindUsualDeallocationFunction: the global usual deallocation function for {:size :align}."
+  "FindUsualDeallocationFunction: the global usual deallocation function for {:size :align}: the declared one of that very form, else
+  the implicit declaration of it, which a program's declaring another form does not hide ([basic.stc.dynamic.general]/2; c-names-1224:
+  the nearest declared one was called, `delete` of an int by a program's aligned form where it declared no other)."
   [array? target]
   (let [nm (if array? "operator delete[]" "operator delete")
-        ids (second (alloc-lookup nil nm true))]
-    (or (resolve-dealloc ids target) (implicit-dealloc array? target))))
+        ;; (options-silent-1224: the global sized deallocation functions are usual ones from C++14, N3778, and the aligned ones from
+        ;; C++17, P0035R4: before, a program's own is a placement form, never the one a delete-expression calls)
+        sized? (>= (long *cxx-year*) 14) aligned? (>= (long *cxx-year*) 17)
+        target {:size (boolean (and sized? (:size target))) :align (boolean (and aligned? (:align target)))}
+        fid (first (filter #(= target (usual-dealloc-info %)) (second (alloc-lookup nil nm true))))]
+    (if fid (assoc target :fn fid) (implicit-dealloc array? target))))
 
 (defn dtor-dealloc
   "FindDeallocationFunctionForDestructor: the deallocation function a deleting destructor of class `cid` calls."
@@ -18341,11 +18385,13 @@
         ids (if (and (= :global scope) (empty? place) (seq ids) (nil? (try-res [size]))) [] ids)
         [fid aligned] (cond
                         (empty? ids) [nil over]
-                        (and over avt) (if-let [f (try-res (into [size {:op :int :v (abi/align-of et) :ty avt :cat :pr}] place))]
-                                         [f true]
-                                         [(try-res (into [size] place)) false])
+                        ;; (c-names-1224: the implicit aligned one, which a program's own plain one does not hide; it was called)
+                        over (let [f (when avt (try-res (into [size {:op :int :v (abi/align-of et) :ty avt :cat :pr}] place)))]
+                               (cond f [f true]
+                                     (and (= :global scope) (empty? place)) [nil true]
+                                     :else [(try-res (into [size] place)) false]))
                         :else [(try-res (into [size] place)) false])
-        _ (when (and (seq ids) (nil? fid)) (fail :new "no viable " nm " for " (count place) " placement arguments"))
+        _ (when (and (seq ids) (nil? fid) (not (and (= :global scope) (empty? place)))) (fail :new "no viable " nm " for " (count place) " placement arguments"))
         alloc (if fid
                 (let [f (fnd fid) ps (vec (:ps (:ty f))) k (if aligned 2 1)]
                   {:fn fid :align (when aligned (abi/align-of et))
@@ -18385,8 +18431,10 @@
                                             (when (and (= (count ps) (count want)) (void-ptr? (first ps)) (= (map abi/unq (rest ps)) (rest want)) (= (boolean (:va (:ty g))) (boolean (:va (:ty f)))))
                                               (cond-> {:fn id :place true} (some #{id} tspecs) (assoc :tspec true)))))
                                  (concat dids tspecs))))
-                  (let [target {:size (= :global dscope) :align over}]
-                    (or (when (seq dids) (resolve-dealloc dids target)) (when (= :global dscope) (implicit-dealloc array? target)))))]
+                  (if (= :global dscope)
+                    ;; (the aligned allocation function's: of its own parameters, [expr.new]/28, so without the size; g++'s and clang's)
+                    (global-dealloc array? {:size (not aligned) :align aligned})
+                    (when (seq dids) (resolve-dealloc dids {:size false :align over}))))]
     ;; (cpp-sema-rest (2), the checker: [expr.new]/28 (C++23 /30), a usual deallocation function that, taken as a placement one,
     ;; matches the placement allocation function makes the program ill-formed: a class's `operator delete(void*, std::size_t)`,
     ;; usual when the class declares no one-parameter operator delete ([basic.stc.dynamic.deallocation]/2 of C++11), for
@@ -20856,6 +20904,9 @@
                             ;; completely-defined object type: a pointer to member none, GCC's "wrong type argument to increment")
                             (when (and (checking?) (abi/mptr? (abi/unq (:ty e))))
                               (fail :type "wrong type argument to " (if (= o "++") "increment" "decrement") " (a pointer to member)"))
+                            ;; (cpp-enum-bool-1224, the checker: an enumeration's, no operator++ of the program's found)
+                            (when (and (checking?) (abi/enum? (abi/unq (:ty e))))
+                              (fail :nomatch "no match for 'operator" o "' (an operand of enumeration type)"))
                             (when-not (checking?)
                               (let [t (abi/unq (:ty e))]
                                 (when (or (abi/enum? t) (abi/class? t) (= :nullptr (abi/bn t)) (and (= :bool (abi/bn t)) (or (= o "--") (>= (long *cxx-year*) 17)))
@@ -21473,7 +21524,10 @@
             ;; (cpp-read-indep, the checker: [expr.sub]/2 since C++17 (CWG 1213), the subscript of an array operand that is an
             ;; xvalue -- a prvalue's member array, materialized -- is an xvalue, no lvalue: so `&(a.getB().x[0])` takes the address
             ;; of an rvalue, GCC's "taking address of rvalue", pr60517.C)
-            {:op :deref :e {:op :ptradd :o "+" :p p :n (convert-scalar ix abi/long* false) :ty (:ty p) :cat :pr} :ty (:to (:ty p))
+            ;; (cpp-eval-order-1224: [expr.sub]/1 since C++17, E1 is sequenced before E2, so `ix()[pa()]`, the integer first and the
+            ;; pointer second, swapped into the pointer and its index here, keeps E1 before E2: :n-first, the code generator's order;
+            ;; C++14 left the order unspecified, so one order for every year)
+            {:op :deref :e (cond-> {:op :ptradd :o "+" :p p :n (convert-scalar ix abi/long* false) :ty (:ty p) :cat :pr} (not (abi/ptr? (:ty (rv a)))) (assoc :n-first true)) :ty (:to (:ty p))
              :cat (if (and (checking?) (>= (long *cxx-year*) 17) (abi/arr? (abi/unq (abi/non-ref (:ty a)))) (#{:xv :pr} (:cat a))) :xv :lv) :subscript true})))))
     ("CStyleCastExpr" "CXXStaticCastExpr" "CXXReinterpretCastExpr" "CXXConstCastExpr" "CXXFunctionalCastExpr")
     (if-let [ct (when (= "CXXFunctionalCastExpr" (:kind n)) (ctad-template (:scope ctx) (get-in n [:type :qualType])))]

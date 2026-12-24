@@ -1,0 +1,26 @@
+(ns repr.c.pp-file-cache-test
+  "A file rewritten between two reads of one process is read anew (memo-sweep-1224): `Aa` and `BB` have one Arrays/hashCode and one
+  length, and the second read answered with the first one's groups. The mutant (arbace.repr.c.pp/*fault* \"file-by-hash\") is the old
+  key: both rows must fail under it."
+  (:require [arbace.repr.c :as rc]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.c.pp :as pp])
+  (:import (java.io File)))
+
+(defn- reads "The forms of each of TEXTS, written in turn to the file F and read" [h ^String f texts]
+  (let [fc {:std "c23" :pre "" :inc [] :args []}]
+    (vec (for [t texts] (do (spit f t) (first (:forms (rc/read-c (host/config h fc (.getParent (File. f))) fc f false))))))))
+
+(def ^:private rows
+  [["int Aa = 1;\n" "int BB = 1;\n" '[(c/var Aa 1) (c/var BB 1)]]
+   ["int BB = 1;\n" "int Aa = 1;\n" '[(c/var BB 1) (c/var Aa 1)]]])
+
+(defn -main [& [^String dir]]
+  (.mkdirs (File. dir))
+  (let [h (host/load-host "test/c/host")
+        run (fn [n] (vec (for [[i [a b want]] (map-indexed vector rows)] (= want (reads h (str (.getAbsolutePath (File. dir)) "/" n i ".c") [a b])))))
+        own (run "own") mutant (binding [pp/*fault* "file-by-hash"] (run "mutant"))
+        ok (and (every? true? own) (every? false? mutant))]
+    (println (str "pp-file-cache-test: " (count (filter true? own)) " of " (count rows) " rows; the mutant fails " (count (filter false? mutant))))
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))
