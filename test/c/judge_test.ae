@@ -403,10 +403,12 @@
 ;; link id (nowhere.c; its mutant: the link unbound, the run faults at 0)
 
 (defn- words-run
-  "bin/ci run FILE under CI_WORDS_MUTANT=M (nil: none): [status output] (stdout and stderr, the tools' warnings dropped)."
-  [m f]
+  "bin/ci run FILE under CI_WORDS_MUTANT=M (nil: none) and the environment env's: [status output] (stdout and stderr, the tools'
+  warnings dropped)."
+  [m f & [env]]
   (let [pb (ProcessBuilder. ^java.util.List ["bash" "-c" (str "bin/ci run " f " 2>&1; echo status $?")])
         _ (when m (.put (.environment pb) "CI_WORDS_MUTANT" m))
+        _ (doseq [[k v] env] (.put (.environment pb) ^String k ^String v))
         _ (.directory pb (java.io.File. ^String (System/getProperty "user.dir")))
         o (let [p (.start pb) o (slurp (.getInputStream p))] (.waitFor p) o)
         ls (remove #(re-find #"^(Reflection warning|Auto-boxing|.*recur arg for primitive)" %) (str/split-lines o))]
@@ -433,6 +435,23 @@
     (is (str/includes? out "refused (link-unresolved): the link: 1 object that neither the program nor musl defines (nowhere)") out))
   (let [[st out] (words-run "linkid" "test/c/judge/words/nowhere.c")]
     (is (not (str/includes? out "(nowhere)")) "mutant linkid")))
+
+(deftest words-section-weak-run
+  ;; c-words-1224 (adfca's s9a and s9b): a weak definition in a section another unit overrides keeps its bytes in its file's
+  ;; section, each file's objects in its place, on both links; under CI_WORDS_MUTANT=sectweak the section is ci's 4 objects again
+  (let [fs "test/c/judge/words/section-weak-a.c test/c/judge/words/section-weak-b.c"]
+    (is (= "status 0" (first (words-run nil fs))))
+    (is (= "status 0" (first (words-run nil fs {"CI_PREBUILT" "0"}))) "direct")
+    (is (not= "status 0" (first (words-run "sectweak" fs))) "mutant sectweak")))
+
+(deftest words-fragment-unit
+  ;; c-words-1224: a fragment whose candidates carry :section (an object's, a function's) and :align (a function's) through its
+  ;; fragment unit byte for byte (arbace.kernel.llvm's key lists; at 2314e441bb they refused the unit); its mutant, the lists
+  ;; without them (CI_WORDS_MUTANT=llvmkeys), is the process's environment's
+  (let [ls ["run/sections\t.\tgnu23\t\ttest/c/run/sections.c" "run/fn-aligned\t.\tgnu23\t\ttest/c/run/fn-aligned.c"
+            "words/section-weak-a\t.\tgnu23\t\ttest/c/judge/words/section-weak-a.c"]
+        rs ((requiring-resolve 'arbace.kernel.llvm/fragments) (System/getProperty "user.dir") ls 1)]
+    (doseq [[id v why] rs] (is (= :pass v) (str id ": " why)))))
 
 ;; queue 838 (after-tag 59): C23 6.7.7.3p2's constraint, as gcc 15.2's c-decl.cc diagnoses it: a variably modified object,
 ;; typedef or member at file scope, a block-scope extern one, a block-scope static or thread-local object of variable size,
