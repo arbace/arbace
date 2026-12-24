@@ -1,0 +1,17 @@
+;; repr/asm: an assembly text read in mode :full (the dialect RPD_ASM names: amd64 AT&T by default, riscv64 or arm64 GNU), its
+;; .ae text read back (forms and layer), printed back; the forms the plain read's. The text as ISO-8859-1, as the reader takes it.
+(require '[arbace.repr.asm :as ra] '[arbace.repr.asm.full :as af])
+(def ^:private d (case (System/getenv "RPD_ASM") "riscv64" {:arch :riscv64 :syntax :gnu} "arm64" {:arch :arm64 :syntax :gnu} ra/amd64))
+(defn- l1 [^String s] (String. (.getBytes s "UTF-8") "ISO-8859-1"))
+(defn- u8 [^String s] (String. (.getBytes s "ISO-8859-1") "UTF-8"))
+(def adapter
+  {:full (fn [s] (let [{:keys [forms layer]} (ra/read-full (l1 s) d) ae (ra/ae-text forms layer d)]
+                   (u8 (ra/print-full (ra/read-ae ae) (af/layer-of-ae ae) d))))
+   :forms (fn [s] (ra/read-text (l1 s) d))
+   :probes {"empty" "" "comment-only" "# c\n" "comment-nonl" "# c" "block-only" "/* a */\n" "crlf-only" "\r\n\r\n"
+            "bom" "\uFEFF\tnop\n" "label-unicode" "\u00e9t\u00e9:\n\tnop\n" "semi-sep" "\tnop; nop\n" "block-mid" "\tmov /* a */ $1, %eax\n"
+            "string-esc" "\t.ascii \"a\\n\\x41\\101\"\n" "num" "\t.quad 0x1F, 0b101, 017, -1, 'a\n" "tabs-only" "\t\n"}})
+(require '[arbace.walk :as walk] '[arbace.string :as str])
+(defn- mnorm [^String t] (-> t (str/replace #"/\*.*?\*/" " ") (str/replace #"(?m)(#|//) c.*$" "") (str/replace #"[\s]+" " ") str/trim))
+(def adapter (assoc adapter :eq (fn [a b] (let [n (fn [fs] (walk/postwalk (fn [x] (if (and (seq? x) (#{'asm/macro 'asm/rept 'asm/irp 'asm/irpc} (first x))) (map #(if (string? %) (mnorm %) %) x) x)) fs))]
+                                            (= (n a) (n b))))))

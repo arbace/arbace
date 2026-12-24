@@ -1,0 +1,38 @@
+;; read-print-diff's driver: driver.ae LANG HERE FILE...   HERE: this directory (lex.ae, ad/LANG.ae)
+;; Each FILE and each of its variants (lex.ae) through LANG's reader and printer in this one process:
+;;   full   the text read in mode :full and printed back, byte for byte (ok | DIFF at K | ERR)
+;;   forms  the variant's forms equal to the original's (ok | DIFF | ERR); the control (a digit changed) must DIFF
+;; then the probes (small texts each language's corpus lacks), full alone. A row a text, tab-separated, on stdout.
+(require (quote [arbace.string :as str]))
+(let [[lang here] *command-line-args*] (load-file (str here "/lex.ae")) (load-file (str here "/ad/" lang ".ae")))
+(let [[lang here & files] *command-line-args*]
+  (let [{:keys [full forms eq probes prep pairs]} @(resolve 'adapter)
+        eq (or eq =)
+        clip (fn [^String s k] (pr-str (subs s k (min (count s) (+ k 16)))))
+        p1 (fn [^String s] (try (let [back (full s)]
+                                  (if (= back s) "ok"
+                                      (let [k (count (take-while true? (map = back s)))] (str "DIFF at " k " of " (count s) ": want " (clip s k) " got " (clip back k)))))
+                                (catch Throwable t (str "ERR " (str/replace (str (.getMessage t)) #"\s+" " ")))))
+        fr (fn [^String s] (try {:f (forms s)} (catch Throwable t {:err (str/replace (str (.getMessage t)) #"\s+" " ")})))
+        row (fn [& xs] (println (str/join "\t" (map #(let [x (str %)] (subs x 0 (min 300 (count x)))) xs))))]
+    (doseq [f files]
+      (let [s0 ((or prep identity) (slurp f)) nm (.getName (java.io.File. ^String f)) f0 (fr s0)]
+        (row lang nm "orig" (p1 s0) (if (:err f0) (str "ERR " (:err f0)) "-"))
+        (when-not (:err f0)
+          (doseq [[v s] (sort (assoc ((resolve 'variants) (or (System/getenv "RPD_LEX") lang) s0) "control" ((resolve 'control) (or (System/getenv "RPD_LEX") lang) s0)))
+                  :when (or s (= v "control"))]
+            (if (nil? s)
+              ;; a control with nothing to change (no free decimal digit) is a row of its own, failing: never skipped (S-A)
+              (row lang nm v "-" "ERR no digit to change: the control is vacuous")
+              (let [f1 (fr s)
+                    q (cond (:err f1) (str "ERR " (:err f1))
+                            (eq (:f f0) (:f f1)) (if (= v "control") "SAME (the control not caught)" "ok")
+                            :else (if (= v "control") "ok (differs)" "DIFF"))]
+                (row lang nm v (if (= v "control") "-" (p1 s)) q)))))))
+    ;; the pairs (ad/LANG.ae's :pairs, NAME [TEXT PLAIN]): TEXT printed back, and its forms those of PLAIN, the same program written
+    ;; without what TEXT adds (read-print-diff-1224: a C++ module line whose comment holds a ;)
+    (doseq [[pn [a b]] (sort pairs)]
+      (row lang (str "pair:" pn) "pair" (p1 a)
+           (let [fa (fr a) fb (fr b)] (cond (:err fa) (str "ERR " (:err fa)) (:err fb) (str "ERR the plain text: " (:err fb)) (eq (:f fa) (:f fb)) "ok" :else "DIFF"))))
+    (doseq [[pn s] (sort probes)]
+      (row lang (str "probe:" pn) "probe" (p1 s) (let [f1 (fr s)] (if (:err f1) (str "ERR " (:err f1)) "-"))))))
