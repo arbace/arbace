@@ -2674,10 +2674,27 @@
                             :else (recur (dec i) d)))))]
           (recur (str (subs t 0 b) (subs t (+ e 3)))))))))
 
+(def ^:private ^:dynamic *align-late*
+  "While a class template's implicit specialization is defined: takes attr-align's error of the class's own alignment, [temp.inst]/2: what
+  only names the specialization (a pointer to it) doesn't define it, so g++ says it where the class is needed complete."
+  nil)
+
+(defn- late-refusal!
+  "The checker: a variable's, a member's, a base's or an operand's type `t` needs its class complete: the refusal its specialization
+  kept (*align-late*), said once."
+  [t]
+  (when (and (checking?) *on-refusal* (map? t))
+    (let [u (abi/unq (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))]
+      (when (abi/class? u)
+        (when-let [e (:late-refusal (abi/cls (:id u)))]
+          (abi/update-cls! (:id u) dissoc :late-refusal)
+          (*on-refusal* e (:cx/late-node (ex-data e))))))))
+
 (defn- attr-align
   "The alignment the attribute nodes of declaration `n` give: the strictest of its alignas ([dcl.align]: a type's or a constant's) and
   GNU's aligned (without an argument the target's largest alignment, 16 on x86-64, as GCC documents it and clang's TargetInfo's
-  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1)."
+  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1). One that is negative, no power of
+  2 or past 2^28 is GCC's error (check_user_alignment), and none's (sizes-1224: alignas(4294967304) stood as it was)."
   [scope n]
   (when-let [as (seq (mapcat (fn [a] (if-let [[_ pat] (re-find #"(?s)^(.*?)\.\.\.\s*$" a)]
                                        (if-let [ss (when-let [h (:pack-scopes @hooks)] (h scope (distinct (re-seq #"[A-Za-z_]\w*" pat))))]
@@ -2687,10 +2704,18 @@
                              (concat (keep :_arg (filter #(= "AlignedAttr" (:kind %)) (:inner n)))
                                      (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
                                        (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16"))))))]
-    (apply max (for [[scope a] as]
-                 (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
-                           (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
-                           ((:const-bound @hooks) scope (list 'cpp/text a))))))))
+    (let [v (apply max (for [[scope a] as]
+                         (let [v (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
+                                           (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
+                                           ((:const-bound @hooks) scope (list 'cpp/text a))))
+                               bad (cond (zero? v) nil
+                                         (or (neg? v) (not= 1 (Long/bitCount v))) "is not a positive power of 2"
+                                         (> v 268435456) "exceeds maximum 268435456")]
+                           (if-not bad
+                             v
+                             (let [e (ex-info (str "codegen: requested alignment '" v "' " bad) {:codegen/refused :align :cx/late-node n})]
+                               (if *align-late* (do (*align-late* e) 0) (if (checking?) (do (when-not (header-node? n) (*on-refusal* e n)) 0) (throw e))))))))]
+      (when (pos? (long v)) v))))
 
 (defn- typedef-align
   "The alignment a typedef's own aligned attribute gives the type written `qt` (GNU's: the type has none, the name does), or nil."
@@ -3397,10 +3422,9 @@
   "Whether a function declaration says it does not return ([[noreturn]], __attribute__((noreturn)); [dcl.attr.noreturn]).
   (cpp-dead-case-1224: the native parser's node of a standard attribute begins at its name, `noreturn` without the brackets:
   [[noreturn]] had not been seen, its calls not ended by unreachable as clang's are, nor a switch's case by
-  switch-ends?. The code generator's alone: the checker keeps the old pattern, blind to the standard spelling, and that gives
-  g++'s verdict by accident: g++ refuses a [[noreturn]] function as the argument of a parameter typed as a pointer to a
-  non-returning function, which template.ae's noret-check! would take once it saw the attribute (test/cpp/selftest/noreturn/;
-  main's review of 01b248d004, which an edit undid)"
+  switch-ends?. The code generator's alone: the checker keeps the old pattern, blind to the standard spelling, and that no
+  longer matters there, since template.ae's noret-check! refuses every function as a non-returning pointer's argument, as g++
+  does (test/cpp/selftest/noreturn/; main's reviews of 01b248d004 and fd51800e90)"
   [n]
   (boolean (some #(and (= "NativeAttr" (:kind %))
                        (or (#{"noreturn" "__noreturn__"} (:_gnu %))
@@ -4033,6 +4057,7 @@
         ;; definition; not a function template's specialization, nor a deleted function)
         _ (when (and (checking?) body (not (:explicitlyDeleted n)) (nil? *instantiating*) (not (header-node? n))
                      (not (when cid (let [c (abi/cls cid)] (or (:tmpl c) (:targs c))))))
+            (run! late-refusal! (cons (:ret (:ty f)) (:ps (:ty f))))
             (when-let [c (some cx-incomplete-cls (:ps (:ty f)))]
               (*on-refusal* (ex-info (str "codegen: parameter has incomplete type '" (:name c) "'") {:codegen/refused :incomplete}) n)))
         ;; (queue 518, the checker: [dcl.fct]/2, a parameter of type cv void other than a lone unnamed `(void)` without a default
@@ -4331,6 +4356,7 @@
   \"invalid use of incomplete type\", parse/crash49.C."
   [p]
   (when (checking?)
+    (when (abi/ptr? (:ty p)) (late-refusal! (:to (:ty p))))
     (when-let [c (and (abi/ptr? (:ty p)) (cx-incomplete-cls (:to (:ty p))))]
       (fail :incomplete "invalid use of incomplete type '" (:name c) "'"))))
 
@@ -4389,6 +4415,7 @@
   ;; (cpp-1123: a variable of an abstract class type, or an array of it, [class.abstract]/3)
   (when (and (checking?) (not= "extern" (:storageClass n)) (not (:extern n)))
     (cx-abstract! ty n (str "variable '" (:name n) "'")))
+  (when (and (checking?) (not= "extern" (:storageClass n)) (not (:extern n))) (late-refusal! ty))
   (when (and (checking?) (not= "extern" (:storageClass n)) (not (:extern n)) (abi/class? ty))
     (let [c (abi/cls (:id ty))]
       ;; (queue 497: a variable of a class declared with GNU's unavailable attribute, GCC's "'Foo' is unavailable")
@@ -5280,7 +5307,8 @@
 (defn- declare-class! [scope0 n]
   (or (cx-lazy-member-class! scope0 n)
       (cx-ondemand-member-class! scope0 n)
-  (let [;; (cpp-rt-own: an elaborated-type-specifier's class, `struct P *p;` a member of S, is declared in the smallest namespace or
+  (let [late (volatile! nil) ; (sizes-1224: *align-late*'s refusal, the class's own)
+        ;; (cpp-rt-own: an elaborated-type-specifier's class, `struct P *p;` a member of S, is declared in the smallest namespace or
         ;; block scope holding it, [basic.scope.pdecl]/7.2 (the parser's :_elab-decl, queue 505's mark, 8c2fa2b4d): libcpp's cpp_reader
         ;; `struct cpp_savedstate *savedstate;` and pch.cc's `struct cpp_savedstate { ... }` one class, two before, "no member definedhash")
         ;; (queue 505, the checker: the same rule, cx-elab-decl-scope; the code generator's since cpp-rt-own2)
@@ -5429,6 +5457,7 @@
       ;; (round 54, the checker: [class.mi]/3, a class named twice as a direct base: reported at the class, the later one dropped)
       (when (checking?)
         (let [bs (:bases (abi/cls id))
+              _ (doseq [b bs :when (:cls b)] (late-refusal! {:k :class :id (:cls b)}))
               dup (some (fn [[i b]] (when (and (:cls b) (not (:dependent b)) (some #(= (:cls b) (:cls %)) (take i bs))) b))
                         (map-indexed vector bs))]
           (when dup
@@ -5462,7 +5491,8 @@
                                            (distinct (re-seq #"[A-Za-z_]\w*" x))))]
                 :when (> (count lens) 1)]
           (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding an alignment-specifier" {:codegen/refused :pack :cx/node n}) n)))
-      (when-let [a (attr-align scope n)] (abi/update-cls! id assoc :align-attr a))
+      (when-let [a (binding [*align-late* (let [c (abi/cls id)] (when (and (seq (:targs c)) (not (:espec c))) #(vreset! late %)))] (attr-align scope n))]
+        (abi/update-cls! id assoc :align-attr a))
       ;; (cpp-silent-1224: GNU's ms_struct, the Microsoft bit-field layout, which abi/layout does not model: marked, a class of it
       ;; with bit-fields refused there by name; before, dropped and laid out as GCC's own, `struct {char a; int b : 4; char c;}` 4
       ;; bytes, not 12)
@@ -5670,6 +5700,7 @@
                                                          {:codegen/refused :bitfield-width :cx/node k})
                                                 k))
                               init (when (:hasInClassInitializer k) (if (:isBitfield k) (second (kids k)) (first (kids k))))]
+                          (late-refusal! ft)
                           (abi/update-cls! id update :fields conj (cond-> {:name (:name k) :ty ft :init init :access @access :i i :bits bits
                                                                             :anon (boolean (and (nil? (:name k)) (not bits)))
                                                                             ;; (queue 387: `mutable`, which the parser's FieldDecl carries and
@@ -5820,7 +5851,20 @@
                           (let [o (if nm (long o) (let [i (.indexOf ^String (text-of (:file l)) "{" (int o))] (if (neg? i) (long o) i)))]
                             (assoc-in n [:range :begin] (assoc l :offset o)))
                           n))))
-      (finish-class! id)
+      ;; (sizes-1224, the checker: a class of more than 2^63 - 1 bytes is GCC's error, the layout's refusal having ended the unit without
+      ;; a word; one with bit-fields, which the layout refuses from 2^60 bytes on, is not judged)
+      ;; (none where a member is past it itself, whose own error it is: template/array30.C, array32.C)
+      (try (finish-class! id)
+           (when-let [e @late] (abi/update-cls! id assoc (if (checking?) :late-refusal :layout-refusal) e))
+           (catch arbace.lang.ExceptionInfo e
+             (let [c (abi/cls id)
+                   ;; (nor in a class template's specialization, which a pointer names and g++ then never lays out: the refusal ends the unit)
+                   x (when (and (checking?) *on-refusal* (not (header-node? n)) (or (empty? (:targs c)) (:espec c)) (not-any? :bits (:fields c))
+                                (= (ex-message e) (str "codegen: the class " (:name c) " is too large for its layout"))
+                                (every? #(try (abi/size-of (:ty %)) true (catch ArithmeticException _ false) (catch arbace.lang.ExceptionInfo _ false)) (:fields c)))
+                       (ex-info (str "codegen: size of type '" (:name c) "' is too large") {:codegen/refused :size}))]
+               (when x (*on-refusal* x n)))
+             (throw e)))
       ;; (cpp-sema-rest, the checker: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, its
       ;; operand's names looked up once the class is complete -- the class's own members among them -- and, the class no
       ;; template, its sure error the program's then, used or not: cpp0x/noexcept54.C's `noexcept(noexcept(swap(get(), get())))`
@@ -10852,6 +10896,11 @@
         ;; `void (*p4)(int) = &err<int>;`)
         _ (when (and (checking?) (= :fnaddr (:op e)) (nil? (:fn e)) (:tset e) (empty? (:fns (:tset e))) (:targs-text (:tset e))
                      (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
+            ;; (cpp-dead-case-1224, the checker: and its written arguments surely failing every template, as `bar<g>` without &
+            ;; above: GCC's "no matches converting function 'bar' to type 'void (*)()'" for `&bar<g>`; test/cpp/selftest/noreturn/)
+            (when-let [x (and (:fnaddr-explicit-sure-drop @hooks) ((:fnaddr-explicit-sure-drop @hooks) (:tset e)))]
+              (fail :overload "no matches converting function '" (or (:name (:tset e)) "") "' to " (or (:cx/target (ex-data x)) "the pointer's type")
+                    " (" (str/replace (.getMessage ^Exception x) #"^codegen: " "") ")"))
             (when-let [h (:fnaddr-sure-none? @hooks)]
               (when (h (:tset e) (:to (abi/unq t)))
                 (fail :overload "no matches converting function '" (or (:name (:tset e)) "") "' to the pointer's function type"))))
@@ -16074,6 +16123,7 @@
                 o))
             o)
         obj (if (:isArrow n) (deref-node o) o)
+        _ (late-refusal! (abi/non-ref (:ty obj)))
         cid (class-id (:ty obj))
         nm (:name n)
         ;; (cpp-sema-rest (2), the checker: `o.operator int()` names the conversion functions of o's class and its bases whose
@@ -17836,6 +17886,7 @@
       (fail :type (if (:sizeOmitted n) "creating array of template placeholder type '" "invalid use of placeholder type '") nm "' in a new-expression")))
   (let [t (resolve-type (:scope ctx) (get-in n [:type :qualType]))
         et (:to t)
+        _ (late-refusal! et)
         ks (kids n)
         ;; (cpp-sema-types, the checker: [expr.new]/5, when the allocated object is an array -- the type-id or new-type-id denotes
         ;; an array type, a parenthesized `new (int[2])` or a typedef's `new A` -- the new-expression yields a pointer to the array's
@@ -20844,6 +20895,7 @@
               (when (incomplete-type? (abi/non-ref t)) (fail :incomplete "invalid application of " (:name n) " to an incomplete type"))
               (when (and (map? x) (cx-bitfield-lv? x)) (fail :sizeof-operand "invalid application of " (:name n) " to a bit-field")))
           t (abi/non-ref t)
+          _ (late-refusal! t)
           ;; (cpp-sema-inst: such a specialization named now makes an incomplete instance marked :cx-sure-incomplete, incomplete-
           ;; instance!, judged as its refusal was, in a function template's body too)
           _ (when-let [c (and at (checking?) (not (cx-subst?)) (not (header-node? n))
