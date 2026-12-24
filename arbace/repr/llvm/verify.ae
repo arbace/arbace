@@ -1061,32 +1061,40 @@
                  :else nil))
     :else nil))
 
+(defn- constexpr-type
+  "A constant expression's own type, when the forms tell it (nil otherwise)."
+  [v]
+  (when (and (seq? v) (symbol? (first v)))
+    (let [h (first v)]
+      (cond (cast-ops h) (norm-type (nth (strip-flags (rest v)) 2 nil))
+            (bin-ops h) (norm-type (first (strip-flags (rest v))))
+            ;; a getelementptr's own type: its base's pointer type (the address space kept) when neither the base nor an
+            ;; index is a vector (GetElementPtrInst::getGEPReturnType; a vector GEP's left unchecked here)
+            (= h 'getelementptr)
+            (let [[_ base & idxs] (strip-flags (rest v)) bt (when (vector? base) (norm-type (first base)))]
+              (when (and bt (ptr-type? bt) (every? #(and (vector? %) (not (vec-type? (norm-type (first %))))) idxs)) bt))
+            ;; a blockaddress of a function defined already: a pointer in the function's address space (LLParser's
+            ;; BlockAddress::get; a forward-referenced function takes the expected type's, left unchecked)
+            (= h 'blockaddress)
+            (let [f (second v) d (when (global? f) (.get *gdefs* (global-key f)))]
+              (when (and d (= :function (:kind d)) (:form d))
+                (norm-type (list 'ptr (or (:addrspace (apply hash-map (drop 4 (:form d)))) *prog-as*)))))
+            :else nil))))
+
 (defn- check-constexpr-type
   "ValID::t_Constant: a constant expression's own type against the expected one (after the expression's own checks)."
   [v t]
-  (when (and (seq? v) (symbol? (first v)))
-    (let [h (first v)
-          ct (cond (cast-ops h) (norm-type (nth (strip-flags (rest v)) 2 nil))
-                   (bin-ops h) (norm-type (first (strip-flags (rest v))))
-                   ;; a getelementptr's own type: its base's pointer type (the address space kept) when neither the base nor an
-                   ;; index is a vector (GetElementPtrInst::getGEPReturnType; a vector GEP's left unchecked here)
-                   (= h 'getelementptr)
-                   (let [[_ base & idxs] (strip-flags (rest v)) bt (when (vector? base) (norm-type (first base)))]
-                     (when (and bt (ptr-type? bt) (every? #(and (vector? %) (not (vec-type? (norm-type (first %))))) idxs)) bt))
-                   ;; a blockaddress of a function defined already: a pointer in the function's address space (LLParser's
-                   ;; BlockAddress::get; a forward-referenced function takes the expected type's, left unchecked)
-                   (= h 'blockaddress)
-                   (let [f (second v) d (when (global? f) (.get *gdefs* (global-key f)))]
-                     (when (and d (= :function (:kind d)) (:form d))
-                       (norm-type (list 'ptr (or (:addrspace (apply hash-map (drop 4 (:form d)))) *prog-as*)))))
-                   :else nil)]
-      (when (and ct (not= ct (norm-type t)))
-        (verr :parser/constant-type (str "constant expression type mismatch: got type '" (tstr ct) "' but expected '" (tstr (norm-type t)) "'")
-              {:at [:val {:text (name h)}]})))))
+  (when-let [ct (constexpr-type v)]
+    (when (not= ct (norm-type t))
+      (verr :parser/constant-type (str "constant expression type mismatch: got type '" (tstr ct) "' but expected '" (tstr (norm-type t)) "'")
+            {:at [:val {:text (name (first v))}]}))))
 
 (defn use-value
   "LLParser's resolution of `v` as a value of type `t` in the function `st` (nil at the top level)."
   [st v t]
+  ;; llvm-verify-2-1224: convertValIDToValue's first question, a value of a function type (LLParser.cpp:6829-6830)
+  (when (let [rt (resolve-type t)] (and (seq? rt) (= 'fn (first rt))))
+    (verr :parser/fn-value "functions are not values, refer to them as pointers" {:at [:val {:text (pr/value-str v)}]}))
   (cond
     (local? v) (if st (use-local st v t) (verr :parser/local-outside "invalid use of function-local name" {:at [:use (pr/value-str v)]}))
     (global? v) (use-global st v t)
@@ -1371,12 +1379,38 @@
   (doseq [a (nth ps 2)] (let [as (param-attrs a)] (check-attr-placement :param as) (check-attr-values as)))
   (let [as (remove integer? (:attrs o))] (binding [*fn-attr-at* [:last-attr]] (check-attr-placement :fn as)) (check-attr-values as)))
 
+(defn- valid-return-type?
+  "FunctionType::isValidReturnType (Type.cpp:462-465): no function, label or metadata type."
+  [t]
+  (let [rt (resolve-type (norm-type t))] (not (or (= rt 'label) (= rt 'metadata) (and (seq? rt) (= 'fn (first rt)))))))
+
 (defn- inst-uses! [st b]
-  (let [[h ps o] (split-inst b)]
-    (when ('#{call invoke callbr} h) (parse-call-attrs ps o))
+  (let [[h ps o] (split-inst b)
+        call? ('#{call invoke callbr} h)
+        rt (when call? (norm-type (first ps)))
+        c (when call? (second ps))
+        us (uses b)]
+    (when call? (parse-call-attrs ps o))
+    ;; llvm-verify-2-1224: a function type written out is parsed with its return type first (parseFunctionType's tokError,
+    ;; LLParser.cpp's isValidReturnType at its `(`)
+    (when (and call? (seq? rt) (= 'fn (first rt)) (not (valid-return-type? (second rt))) (symbol? (second rt)))
+      (verr :parser/fn-type-return "invalid function return type" {:at [:paren-after (name (second rt))]}))
     ;; the grammar's own: a phi without an entry, written as forms, prints as text LLParser does not read
     (when (and (= h 'phi) (< (count (strip-flags ps)) 2)) (verr :parser/syntax "expected value token"))
-    (doseq [u (uses b)] (use-value st (first u) (second u)))
+    (doseq [u (if call? (butlast us) us)]
+      ;; llvm-verify-2-1224: inline assembly is a value only as a callee, whose function type it takes (LLParser.cpp:6843-6845)
+      (when (and (seq? (first u)) (= 'asm (first (first u))))
+        (verr :parser/asm-value "invalid type for inline asm constraint string" {:at [:find "asm"]}))
+      (use-value st (first u) (second u)))
+    ;; llvm-verify-2-1224: parseVAArg's type, after its operand (LLParser.cpp:8609-8610)
+    (when (and (= h 'va_arg) (not= 'void (norm-type (second ps))) (not (first-class? (norm-type (second ps)))))
+      (verr :parser/va-arg-type "va_arg requires operand with first class type" {:at [:op 1]}))
+    (when call?
+      ;; llvm-verify-2-1224: the short syntax's result type, after the arguments and before the callee (resolveFunctionType;
+      ;; LLParser.cpp:8116-8117 invoke, 8430-8431 callbr, 8822-8823 call)
+      (when (and (not (and (seq? rt) (= 'fn (first rt)))) (not (valid-return-type? rt)))
+        (verr :parser/call-result-type "Invalid result type for LLVM function" {:at [:before-callee]}))
+      (let [u (last us)] (use-value st (first u) (second u))))
     (note-md! (:md o))
     (note-md! (:bundles o))))
 
@@ -1447,8 +1481,10 @@
         what (if (= h 'llvm/define) :define :declare)
         st (fn-state)
         k (global-key nm)]
-    (check-global-number! k "function")
     (check-linkage o what)
+    ;; llvm-verify-2-1224: parseFunctionHeader's return type, after the linkage's questions (LLParser.cpp:7114-7115)
+    (when-not (valid-return-type? rt) (verr :parser/return-type "invalid function return type" {:at [:ret-type]}))
+    (check-global-number! k "function")
     (when (and (true? (:comdat o)) (numbered? k)) (verr :parser/comdat "comdat cannot be unnamed" {:at [:find "{"]}))
     (check-attr-placement :ret (:ret-attrs o)) (check-attr-values (:ret-attrs o))
     (doseq [p ps :when (vector? p)] (let [as (param-attrs p)] (check-attr-placement :param as) (check-attr-values as)))
@@ -1531,11 +1567,24 @@
       (aset ^"[J" *gnext* 0 (inc n)))))
 
 (defn- parse-alias [f]
-  (let [[h nm t a & opts] f o (apply hash-map opts) k (global-key nm)]
+  (let [[h nm t a & opts] f o (apply hash-map opts) k (global-key nm)
+        ;; the aliasee's type: written, or (bitcast, getelementptr, addrspacecast, inttoptr) the expression's own, no type
+        ;; expected (LLParser.cpp:1268-1282)
+        at (if (vector? a) (norm-type (first a)) (or (constexpr-type a) 'ptr))]
     (check-global-number! k "global")
     (check-linkage o :alias)
     (when (.containsKey *gdefs* k) (verr :parser/redefinition (str "redefinition of global '@" k "'") {:at [:kind :gname]}))
-    (if (vector? a) (use-value nil (second a) (norm-type (first a))) (use-value nil a 'ptr))
+    (use-value nil (if (vector? a) (second a) a) at)
+    ;; llvm-verify-2-1224: the aliasee a pointer (LLParser.cpp:1284-1287); 1280's "invalid aliasee" no text reaches, each
+    ;; keyword's parseValID giving a constant or an error (4602-4625, 4740-4873)
+    (when-not (ptr-type? (resolve-type at))
+      (verr :parser/alias-pointer "An alias or ifunc must have pointer type" {:at [:top-comma 0]}))
+    ;; llvm-verify-2-1224: a forward reference's pointer type against the alias's, in the aliasee's address space
+    ;; (LLParser.cpp:1351-1355, at the alias's type)
+    (when-let [ft (.get *gfwd* k)]
+      (when (and (not= ft true) (not= (addrspace (resolve-type (norm-type ft))) (addrspace (resolve-type at))))
+        (verr :parser/alias-forward-type "forward reference and definition of alias have different types"
+              {:at [:after (if (= h 'llvm/alias) "alias" "ifunc")]})))
     (.put *gdefs* k {:kind (if (= h 'llvm/alias) :alias :ifunc) :type (norm-type t) :form f})
     (.remove *gfwd* k)))
 

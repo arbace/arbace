@@ -4310,3 +4310,174 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Rows** r12 to r30 of managed-diff's host haskell. The renamer went over 1,477 of GHC's own sources: 1,451 read, 26 not reached in that run; one new refusal, time's ISO8601.hs, refused before too for want of Text.Read's interface.
 - **Read by a99929d97b3e0e0e0** at 370c672275: `import Data.Maybe (data Just)`, which GHC takes, was refused: cured at 53ab5a553e, whose other half (puns, wildcards, n+k, rec, mdo, parallel branches) the coordinator read. **Left, silent,** about twenty programs GHC refuses and we take, none new: named in FRONTEND-SURVEY.md, "Left".
 - It stands on options-silent-1224, so it lands behind c-names-1224, which carries that branch's musl read.
+
+## 2026-12-24 16:33 UTC: WebAssembly: an atomic wait passes its time (wasm-wait-timeout-1224)
+
+- `memory.atomic.wait32` and `wait64` of the expected value answered 2, timed out, at once; wasmtime answers after the timeout (silent-left-2's W1). Two implementations: wai's (`waitOut`, `time.Sleep`), whose text w2g, the managed evaluator and its compiled units run, and the flat dialect's (`wf$wait_out`, `nanosleep`, in `wasmflat/wait.c.ae`, linked only with a script that waits, so that every other program and its native floor stay as they were). Unchanged: another value gives 1 at once, a negative timeout traps by name, an unshared memory traps. No road has a second thread, so no notify can come in time.
+- Rows: `test/wasm/own/atomic-wait-time.wast` (`bin/wai own`) and `test/core/kernel/wasm-flat-wait.wast` (`wasm-flat --controls`), 200 ms of waits each, a floor on the run's time and no ceiling, so that a loaded host never fails them. Measured: wai 207 ms; flat 0.35 s evaluated, 0.27 s native, and 0.09 s and 0.12 s with the mutant wait-at-once, which is no standing control, since load would hide it.
+- The row of a timeout of 2^63 - 1 ns, which expected 2 at once, is one of 1000 ns.
+- Native floor: amd64's lines of wasm-flat-atomics.wast (565 to 570 functions, musl's nanosleep; two steps more) and wasm-flat-wait.wast (new); arm64's by the Mac.
+- Checks: `bin/wai own`, `w2g check`, `ops check`, three flat scripts on both sides, the wait script on the managed evaluator (0.21 s) and as w2g's program (0.20 s), all rows passing. Not run: the whole `wasm-flat --controls`.
+- Considered: a raw system call in the layer (one function more in every program) and the sleep in rt.c.ae (five more): both moved every floor line.
+- **Read by a99929:** yes, 20 assertions of its own on wai, the flat dialect evaluated and native. arm64's two floor lines were run on the Mac (the same numbers as amd64's). Nothing interrupts a wait (WAI.md says so).
+
+## 2026-12-24 16:33 UTC: C++: requirements and noexcept answer as g++'s (cpp-requires-1224)
+
+- **A member's `noexcept(e)` was judged while its class was open**, and special members had no specification of their own: the traits said yes to a move that may throw, and a growing `std::vector` moved such objects where g++ copies. Now judged when the class is finished ([class.mem.general]/7), and derived for special members and destructors ([except.spec]/7 to 11). Rows `noexcept-specifications.cpp`, `hdr-nothrow-traits.cpp`, `hdr-vector-grow.cpp`.
+- **The census's ten silent requirements** (limits-census-1224) answer as g++ 15.2: friends told apart by kind, local classes, new's bound and initializers, `new auto(x)`, casts of a prvalue, `?:` beside 0, conversions to pointers, `decltype((f))`, literals for `char *`; `alignof(T)` in a signature, `sizeof` of a function type. Row `requirements-answered.cpp`. Several rules had stood under the checker's flag alone.
+- **Found on the way:** `f<S>(s)` had called the plain `f(S)` that ADL found; `f1 < f2` of an enumeration with a user's `<=>` took the user's (a wrong value) and `size > cap` of an unnamed enumeration a rewritten `<=>`: the built-in goes first. Row `relational-builtin-first.cpp`.
+- **Three readings (a58e)**: elided braces in new's count, a compound requirement's `noexcept` (taken for true before), who asks for a private destructor, written friend template arguments, throw, dynamic_cast, typeid, delete and temporaries' destructors in `noexcept(e)`, a defaulted `<=>` that called a deciding member's operator twice. Friends are cpp-friends-1224's, written arguments compared. Rows `requirements-answered-2`, `-3`, `spaceship-once`.
+- **Evaluated wrongly in every program, old**: a static member's object expression never (`mk().s(1)`, `static-member-object.cpp`), the range of `for (int x : f())` twice when f returns an array by reference (`range-for-once.cpp`: bound once now, [stmt.ranged]/1).
+- **A type resolved with its template's parameters unbound**, for a mangled name or a base, failed the requirement being judged: `std::permutable<int *>` was false when asked first. Rows `constraint-alias-decltype.cpp`, `dependent-base-decltype.cpp`; `ranges::sort(a, {}, &Y::n)` runs.
+- **Stays silent**, in LIMITS.md: some private destructors asked by a requirement; `t ? 1 : 0` of two pointer conversions; `R r{mk()}` moves once more.
+- **Checks** at 930344daf8: compile check 6331 classes, 0 failed; all samples with `hdr-string` and `hdr-any-map`, two digests moved, explained in the digests' commit; the readings' programs (at fa6998da7e) equal g++ 15.2 but for LIMITS.md's rows; 349 g++.dg files, no row changed (at 309ba3d9b6, before the readings).
+
+## 2026-12-24 16:33 UTC: C++: constants cast to an enumeration over bool, floating enumerator values; c-diff's native reports (cpp-enum-bool-2-1224)
+
+- **What:** a cast to `enum E : bool` read from the text converts to bool first: `Q<(E)4>` is `Q<T1>` and `int a[(E)3 + 1]` has two elements; both had been wrong with no message (template arguments, array bounds, alignments, bit-field widths, enumerators; 21 of 32 programs). The checker refuses `enum A : bool { h = 1.0 }` and `= nullptr`, for every fixed underlying type and a scoped enumeration's int, on both compilers' lines. An array designator whose index is no integer literal (`int d[4] = {[k] = 3}` had put its element at 0) is refused by name in the code generator.
+- **Alternative:** g++ 15.2's low bit for such constants, not taken: clang++ and the standard convert to bool.
+- **c-diff** counts its native runs' reports beside its runs, one missing or empty a fault, with a control for each; its control `threw` makes cgo's raiser throw instead of planting the text, and a throw's row no longer counts cgo's milliseconds as programs judged.
+- **Run:** the three rows, enum-bool-diag, c-diff's four new controls, 93 of g++.dg's files with fixed enumerations or designators (the same verdicts as main's). Read by the main session. Not run: c-diff's older controls, the corpora.
+- **Left,** in doc/cpp/SPEC.md: narrowing template arguments (`Z<2>` for bool, `Z<1>` for an enumeration) and `int a[1.0]`, taken by the checker; an enumerator's value of class type, valid and refused.
+
+## 2026-12-24 16:33 UTC: C++: a subscript written integer first evaluates it first (cpp-eval-order-1224)
+
+- **What:** in `ix()[pa()]` E1 is sequenced before E2 ([expr.sub]/1, since C++17); sema swapped the two into a pointer and its index, and the code generator evaluated the pointer first. The swap is marked now (`:n-first`), for the code generator and the constant evaluator alike, which also evaluates an index once instead of again at each use (no effect had been seen twice). One order serves every year: C++14 leaves it unspecified.
+- **Row** subscript-order: each side a class that converts to the integer or the pointer, `i[p] +=`, constants beside run-time copies. g++ 15.2 and clang++ 23 agree with it but for two lines, each named in the row: `(i++)[a+i]` is 2 as the standard and clang++ (g++ 1), `*(i+p)` is unsequenced and follows g++.
+- **The code generator's samples:** 348, one form moved, `2[c]` of pointer-ranking, whose index now comes before the conversion call; its digest renewed. Read by the main session.
+
+## 2026-12-24 16:33 UTC: C's raised units: a mark a result has not is no entry (c-nil-meta-1224)
+
+- **What was wrong:** the essential step core-kernel-cstruct-sample was red on main since this morning (05:33 to 07:24 UTC): the C checker's results had gained `:reg nil`, `:untyped nil`, `:lv nil`, `:rv false` and `:snan-conv nil`, and a raised unit prints every key, so 34 of cstruct-order.core's 177 lines differed; every structured unit's text and key had moved with it. No program's answer was wrong.
+- **Cure:** one helper, `marked`, adds a mark only when it holds. The kept unit is unchanged and the sample green. c-sample.c's raised unit may hold nil under 20 known keys only: that light row would have caught it.
+- **Why unseen:** the step runs in the essential gate, which waits for the goal; the branches that added the marks ran their own rows.
+- **Left:** older nil entries (`:v`, `:ld`, `:at`, ...) stand in the kept text itself, about 17,000 in a 2.6 MB unit: a change of its own.
+- **Run:** cstruct-sample; the C checker's essential list of gcc's tests, 113 of 113. Read by the main session.
+
+## 2026-12-24 16:33 UTC: What a linker or a layout writes past its field is refused by name (emit-reloc-guard-1224)
+
+- **Asked:** after the emitters' guard, the same of relocations, branches and tables: by reading, and by one instruction with a symbol placed far off. Nearly all refuse by name already: amd64's 32, 32S, PC32, 8 and 16 bit relocations, arm64's branches, ADR, ADRP, scaled low-12 offsets of a misaligned symbol, thread offsets, RISC-V's jumps; the assemblers take the long form or refuse.
+- **Cured, both out of reach today because of a cap somewhere else:** a branch past rel32 in the amd64 emitter's own layout ("a branch of N bytes past rel32"), and a word of the binary image's tables, refused by its column's name. Controls ask both functions with values at and past the edges.
+- **Kept, named:** RISC-V's unchecked ADD, SUB and SET relocations, as lld 23 writes them.
+- Read by the main session.
+
+## 2026-12-24 16:33 UTC: C to Go: the sample was red on main, a fixture with dead code of its own (cgo-unused-dead-1224)
+
+- **What was wrong:** cgo-unused-1224 had put test/core/kernel/c-unused.c into cgo-sample's list, and four of its functions have dead code that stays in the Go; the sample allows none in a plain function, so core-kernel-cgo-sample (a full step) failed since that landing, its programs' answers right. It had been merged without the sample's run.
+- **Cure:** the four functions are a program of their own, test/c/run/unused-dead.c, judged by ci, compiled C and the C roads. No tool changed.
+- **A thought kept for later:** cgo already leaves dead code out except where a variable would then be written and never read; since such a variable is given to `_` now, the exception seems to have lost its reason. It wants cgo's whole run.
+- Read by the main session.
+
+## 2026-12-24 16:33 UTC: Random programs through arm64's lowered machine code, by packs a host without compilers can run; the random roads' native floors (arm64-random-1224)
+
+- **Why:** the random families (C, C++, Rust, LLVM's passes, MLIR, crt, the flat dialect, the managed languages) had only ever run their native road on amd64, and judged it by its output, which an image of an emptied template table gives too (the evaluator runs what is not native).
+- **Packs:** `CDIFF_FROM`, `CPPDIFF_FROM`, `CRTDIFF_C_FROM`, `PASSESDIFF_FROM`, `MANAGED_DIFF_FROM` and `llvm-native --from` run the programs another host wrote and judged, held by a list of sums alone (bin/lib/core/pack-held.bash: a file changed, missing, unlisted, a link, another generator, each a control). No Python and no C compiler is called there; a trap first on PATH marks a call.
+- **Floors:** each native road's reports are summed and held to test/core/native-floor.edn by kind (SPEC §58.7): a kind not recorded, a function not native or none entered is a fault, with the control floor-empty, whose output is equal and whose floor fails.
+- **Run on arm64 (the Mac):** C 100 programs, C++ 100, crt 15 (one by a named limit), MLIR's seven families and the flat dialect's eleven, five of Rust's: no difference. **On amd64:** the lines of c-diff, flat-diff and mlir-flat's int, scf and cf are recorded; mlir-flat's memref, vector, linalg and float, cpp-diff, crt-diff and the Rust pack have none yet: SPEC §58.7 names each command (the final proofs').
+- **Found on the way:** `timeout 1200 arbace_tool` runs a shell function under timeout, which cannot; one place, looked for over 752 shell files. A symbolic link in a pack passed its list (cured with a control).
+- **The merge** with main's c-diff (rows "to be read") keeps both, by hand; `c-diff --controls` run on the merged head.
+- **Left:** a pack's list itself is not pinned and its sum not printed; a run that leaves no report does not count against the floor (c-diff's is cured by cpp-enum-bool-2-1224's control).
+- **Built as recommended, not ruled by the user.**
+
+## 2026-12-24 16:40 UTC: The user's rulings of 15:24 UTC on 2026-12-24
+
+- **Asked** in five rounds, twenty questions, after "ask decidables, if any". The goal stays "all the engineering of the core plan, the fixes included"; these answers say what belongs to it.
+- **Inside the goal, against the recommendation (which was: after it):** OCaml's type checker takes no unsound program (17 of 20 known ones taken today), started now; Rust's lifetime checks; Haskell's roles of `coerce` and its kind checking, both; the four places where Clojure differs from the JVM (a default method declared again without a body, two unrelated defaults, `set!` of an immutable field and of a final static one); the five silent differences that the specification counted as outside (x86's memory order between threads in lowered machine code on arm64; C++ and Rust destructors before an uncaught exception ends the program; `-ftrapv`; an unsigned value of 2^31 or more through a pointer of another type; a volatile packed member read in parts), which are sized first and shown to the user before anything is built.
+- **Inside the goal, as recommended:** variables captured in order by c2j; repr/java's marks by SHA-256 in place of a 32-bit hash; `reap` takes C's list of self-checking programs from the programs' own verdict lines; three JDK annotation types linked into executables, their size measured first; the essential gate's four changes (C++'s runtime build and cpp-check-essential to full; samples of diffcheck and java-compiled that rotate, programs to full; C's list rotated; core-inventory, core-asm-sample and the template-meaning sample into essential).
+- **After the final proofs:** the checks run by hand become steps of the full, weekly and oracle tiers; a crop's own machine leaves the hot path crop by crop, from records and speeds. The proofs run Python's and OCaml's essential lists; Python's whole Lib/test and OCaml's opam libraries come with the next weekly run.
+- **After the goal:** Haskell's 128 interfaces recorded in one run of the pinned GHC; Java to Go made idiomatic; C's inline assembly with a template, sockets, position-independent executables, units sharing structure in memory.
+- **Confirmed as built:** every choice listed as "built as recommended", and C to Rust's refusal of programs that read the floating-point flags. On the Mac: the cure of Python's reading and printing, and 100 random Python and 100 random OCaml programs.
+
+## 2026-12-24 16:40 UTC: The user's rulings of 16:05 UTC on 2026-12-24
+
+- **Asked** in two rounds, eight questions, after "Ask decidables."; every answer the recommended one.
+- **Built in this goal:** three of the five silent differences of doc/core/LIMITS.md: an unsigned value of 2^31 or more through a function pointer of another type, gcc's -ftrapv, and C++'s destructors before an uncaught exception (g++ runs none when nothing catches it), the last one last, with its cost measured. For the other two (memory order, volatile packed members) no wrong answer was found.
+- **Scheme (SC223):** an uncaught error leaves `parameterize` first and is then reported, as Chez does.
+- **The class verifier** refuses what java 26 refuses in the two cases that JVS13 (a) had left: a handler over a constructor's own initializer call, and a constructor that sets a superclass's field before super().
+- **`^long`** matches the JVM together with the four other Clojure differences, before the final builds, so that c2j's text changes once (before: after the goal).
+- **C++'s checker** runs before code generation by default; a switch turns it off.
+- **The listing of Java's fences** joins an existing weekly step; the litmus tests run by hand in the final proofs' arm64 stage.
+- **Rust:** the fixes of rust-silent-5-1224 may be committed to their branch and main merged into it, the survey saying that core's own sources aren't judged yet (a permission check had stopped the agent's command, which dropped that note); committed by the main session at 75b328a815. The directory compiler/rustc_borrowck of github.com/rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67 (the pinned rustc's commit) was fetched for reading, into .tmp; nothing of it is in the tree.
+
+## 2026-12-24 16:40 UTC: Rust's definitions numbered as rustc numbers them (rust-numbering-1224)
+
+- **What was wrong:** a derive's items and the items a macro makes inside a function had other disambiguators than rustc's (`{impl#n}`, `Y#n`, `{closure#n}`, `{constant#n}`), which ended in a refusal or a failed link.
+- **rustc's rule,** measured with the pinned rustc's `-Zunpretty=hir-tree` on small programs (its sources are not among our pins): definitions are made fragment by fragment, depth first; the file's text whole, then each macro call and each item under a macro attribute in the text's order; a number counts the definitions of the same parent and name made before. Written down in doc/rust/FRONTEND-SURVEY.md.
+- **Ours now:** the expansion tells each fragment its number and the def collector numbers by it; the reading of source lines for `#[derive(` is gone.
+- **With it:** an inline const in a closure runs; a struct that is Sized only by a supertrait's bound has rustc's field order; a record's type in a method's block is found by its DefId's path.
+- **Judged by** rustc's names: 511 definitions of 15 programs, in name and order (`bin/rust-front dup-check --rustc`), four planted faults; probes b192 and b193 with a planted fault each; std programs against rustc's output, two of them wrong before.
+- **Left:** lengths, counts and discriminants are no definitions of ours; a macro known only after another call's expansion is not put off as rustc puts it off. **Found:** a `const` or `static` function pointer made from a closure does not run. **Not run:** rust-front essential, core-check and core-attrs, owed on the merged head.
+- Read by another agent: six new programs, 603 definitions against rustc's, one program's sample against its v0 symbols; every difference is a length's, an async body's or an extern block's, named above or refused.
+
+## 2026-12-24 17:51 UTC: The native code's checks and MLIR's verifier on every road (native-check-share-1224, native-refused-count-1224, mlir-verify-road-1224)
+
+- **native-check-share-1224:** the loader's check refuses a function that loads one register from two slots in one run of loads (SPEC §30.4's G3): the first slot's value is lost. It refuses every function the emitter's planted fault changes, and over 341 images (159,297 arm64 functions, 4,653 amd64) nothing else. On amd64 at its head: `c-diff --kept` 75 lines and 7 controls, `cpp-diff --kept` 95 and 5, `flat-sample` 80 judged, 0 failed.
+- **native-refused-count-1224:** a function that the emitter or the loader leaves whole to the evaluator gives the evaluator's output, so no comparison of outputs shows it. The rows now hold their reports to none, by name and reason, unless a list states one (`not-native:VERDICT N (NAME: WHY)`); each hold has a control that refuses one function (SPEC §58.8).
+- **mlir-verify-road-1224:** MLIR verifies a module before anything runs it (mlir-opt, mlir-runner and mlir-translate at their parse); our four roads now do the same, the first error refusing the module before its lowering, in the verifier's words. 51 wrong modules through each road: 204 of 204 as mlir-opt's verdict (by its source: no mlir-opt at the pin). Two test programs of ours were wrong MLIR and are corrected; no second verification after our own passes by default (`doc/mlir/VERIFY.md`). A verifier that throws fails its check, never counts as a refusal.
+- Built as recommended, not ruled by the user; each read by another agent or by the main session.
+
+## 2026-12-24 18:04 UTC: Class files: what a link refuses, a call by its site's type, resources and callers' access (jvm-link-loader-1224, jvm-lookup-1224, jvm-resources-1224)
+
+- **Why:** a table of 243 rows beside java 26 (plain calls, handles, metafactory sites, fields) showed that the class-file loader answered 70 of the first 222 where HotSpot throws: an access never checked, a Methodref of an interface linked, two unrelated defaults giving the first one.
+- **The loader** resolves in one place for instructions, handles and metafactories, after jdk26u's linkResolver.cpp, reflection.cpp, defaultMethods.cpp and java.lang.invoke's Lookup and AbstractValidatingLambdaMetafactory (read, not copied). Worse than the rows, found on the way: a class whose interface declares equals, hashCode or toString again threw AbstractMethodError at each such call; an interface's default hid the public method of a superclass of the library (the interpreter alike, cured; the core comes with jvm-handle-link-1224). A world class's method is resolved by its result's type too (Math.abs(int) as a long's is NoSuchMethodError).
+- **Calls by a site's type:** invoke and invokeExact go through jrt's Invokers with the site's MethodType; MethodHandles::lookup as a lambda is its class's; an absent class at a call site is NoClassDefFoundError; ObjectMethods' getter that is an accessor is called. b2j and the core take a site's arguments in java's order.
+- **Resources:** getResource and its kin follow ClassLoader's protocol; ResourceBundle asks the caller's loader first, then the runtime itself; the field updaters check their caller; lookup() by reflection is its caller's.
+- **Against false refusals:** of java 26's 4,138 public classes in 14 modules the 2,179 that the gate's executable has, their 4,801 fields and 20,226 methods, have java's access and staticness (4 exceptions named); ordinary programs of --release 8 and 26 by the reader, none newly refused.
+- **Left, named** in doc/classes/BYTECODE-SURVEY.md §4 and doc/jvm/B2J.md: module exports, a world member that reflection does not list, HotSpot's own pool indexes in texts. The core owes nine rows of link-errors until jvm-handle-link-1224. **Owed at a build:** a compiled program with these (the loader and ResourceBundle are embedded), jrt's and j2g's Go parts.
+- Each read by the other of two agents. Built as the coordinator ordered, not ruled by the user.
+
+## 2026-12-24 18:04 UTC: java-records-1224: a record's equals, hashCode and toString as java.lang.runtime.ObjectMethods makes them, on every road
+
+- **Wrong in silence, found by the reading of jvm-load-checks-1224:** the order of the components' calls (seen when an equals logs or throws), `Objects.equals` for a component unequal to itself, and no test for the same object on the core, the interpreter, the class loader and b2j; b2j threw ClassCastException for a boolean component.
+- **Java's rule** (jdk26u at our pin, `src/java.base/share/classes/java/lang/runtime/ObjectMethods.java`): the same object is equal and nothing is called; another of the class is compared from the last component to the first; a null component equals only null, any other's equals is called, on itself too; hashCode and toString go from the first.
+- Rows: `FxRecordMethods` (49 steps, java 26's answers) and b2j's `records.ae` (21 lines), with controls. `bin/j2g-check order --controls` on the Mac at 2bf3563f53: 542 steps, 7 known, 15 controls, 0 failures. Owed at a build: the interpreter and the loader as compiled.
+- Built as the coordinator ordered, not ruled by the user.
+
+## 2026-12-24 18:04 UTC: jvm-b2j-link-1224 and jvm-super-unsupported-1224: b2j links as java 26 does; a world method that throws UnsupportedOperationException itself
+
+- **jvm-b2j-link-1224** (class files lifted to Java forms): one resolution for members, classes and handles, `arbace.jvm.b2j.link`; what doesn't link fails where it runs, no longer the whole class at its lifting. Of the class-file table's 243 rows 235 are java 26's, 98 of the first 222 before. The method a call runs is the JVM's: a package-private method is overridden in its package alone (JVMS 5.4.5), a default inherited through a superinterface is called through that one. What b2j adds or renames is marked in the forms (`:jvm/gained`, `:jvm/name`), so reflection, stack traces and j2g's member tables show the class file's own names.
+- `bin/b2j units`: 18 of 18 cases, 17 controls, 7 mutants; 47 of 49 fixtures, the two others (nests, sealed) want a runtime newer than the executable they ran on. Read by another agent, whose finding (Box and Sized) is cured and a fixture; two programs of theirs beside java 26 differ only in a host's text and an extra frame of a lambda in traces.
+- **jvm-super-unsupported-1224** (read by another agent, 51 lines beside java 26): `AbstractList.removeRange` and its like throw UnsupportedOperationException themselves; the loader, b2j's interpreter and the core took that for "no such method". The method is looked up before the call now (`Host.superHas`).
+- **Left, named:** a protected abstract method of the world called through a program's abstract class (`compute()` of RecursiveAction) is NoSuchMethodError on the loader and the core (next branch); a proxy whose handler throws an undeclared checked exception isn't wrapped in UndeclaredThrowableException. **Owed at a build:** the native `superHas`, the member tables' marks and the compiled loader on the new fixtures.
+- Built as the coordinator ordered, not ruled by the user.
+
+## 2026-12-24 18:31 UTC: mlir-sparse-control-1224: a control of MLIR's essential step was red on main since 7f6a5a99cb
+
+- eval:break-sparse-convert plants a fault in sparse_tensor.convert and expects a wrong value. Since 7f6a5a99cb (2026-12-22, the sparse kernels) its subject, sparse_out_mult_elt.mlir#21, gives the right output with the fault too: an insertion store of dense inputs alone doesn't store zeros. The subject is now sparse_conversion.mlir#21, which prints every conversion's result: the control fails there as it should, the program's four runs pass. The Mac's; read by the main session.
+
+## 2026-12-24 18:31 UTC: cpp-headers-6-1224 and cpp-implicit-copies-1224: what the headers of real programs ask of C++, and implicit copies judged alike
+
+- **cpp-headers-6-1224** (the Mac's, read by a58e, two rounds): a census of real programs' headers gave seven loud refusals of the code generator, all cured: `T (&&)[N]` deduced from a braced list (std::to_array), the aggregate deduction candidate of `struct ov : T...` from lambdas, a conversion function's object parameter with the object's volatile (<atomic>), <cmath>'s `__builtin_` calls, an explicit specialization declared through decltype, an object called through its conversion to a pointer or reference to function, packs in an init-capture. The reading found silent ones in the same places: an array temporary's elements were never destroyed (std::to_array of strings leaked), and a surrogate call dropped the object's const and volatile.
+- **cpp-implicit-copies-1224** (read by a58e: yes at 6f8f837f87, about 60 class shapes, 15 classes passed between objects of g++, clang++ and ours): an implicit copy or move calls its members' own and the traits say so; a cast to a reference binds as a declaration does; the checker and the generator use one judgement. Three older faults found by the reading go to a branch after it: a class whose copy is deleted through a member goes by address where both compilers use a register, and two trait answers.
+- **Joined at the merge:** cpp-requires had given an array new's bound of class type its own function (new-bound), headers-6 the choice by the bound object (const, volatile, value category): one helper, conv-binding, now serves both.
+
+## 2026-12-24 18:31 UTC: limits-five-1224 and mach-spin-floor-1224: five limits measured, amd64's floors for the threads' images
+
+- **limits-five-1224** (measured before the user ruled on them; read by the main session): x86's memory order: no road runs threaded machine code in parallel today (an executable refuses it by name), so nothing answers wrongly. What it would need was measured on arm64 with C's volatile accesses, 25,000,000 rounds a test: plain loads and stores show outcomes that x86 forbids (20, 2,332 and 2,536 times), `ldapr`/`stlr` none, at 0 to 6.5 % of time on six programs; the rule for the day is in SPEC §44.11.
+- A volatile member of a packed struct: the pinned rustc makes one access where gcc does; a new oracle check, `c2r-objects-judge volatile-packed`, reads both assemblies, with a control that reads by bytes.
+- An uncaught exception in C++: ours runs the destructors, g++ none; a `noexcept` function on the way is no difference (the first table said it was), and of five Rust programs with a panic out of `extern "C"` ours answers as rustc's at opt-level 3. gcc's -ftrapv is ignored in C++ too. These two are built in this goal.
+- **mach-spin-floor-1224:** amd64's floors of native instructions and evaluator steps for spin-leaf, zlib-example's two cases and minigzip's twelve, each held by a second run and its controls (SPEC §58.4).
+
+## 2026-12-24 18:31 UTC: C's REAP cells read the programs that check themselves from their own verdict lines (reap-c-verdicts-1224)
+
+- **The user, 12-24:** no list of ids. `test/reap/cells.edn` named 200 such programs by hand (`:ref-runs-extra`); 145 were missing on 12-23 and 22 again on 12-24. Now one rule, `c.selfref/self-check-status`, the run check's own (a program's first line states its exit), serves the check and `bin/reap`; a program of `test/c/run` with neither that line nor a run in gcc's record is a problem by name.
+- `bin/reap` before and after differs in that one line; every cell's numbers are the same. `test/reap/matrix.edn` is recorded once, after the last C landing.
+
+## 2026-12-24 18:31 UTC: llvm-verify-2-1224: ten more of LLVM's parser refusals, in opt's words at opt's place
+
+- Ten rules of LLParser (llvm-project 23.1.5: an aliasee that is no pointer, forward references in another address space, function-typed values, inline assembly that is no callee, returns of label, metadata or function type, the short result types of call, invoke and callbr, va_arg's type), each confirmed by opt 23.1.5 on its probe; one more place can't be reached and says so (`doc/llvm/VERIFY-CENSUS.md`: 107 rules answered in opt's words, 32 cured, 1 unreachable).
+- 20 probes with opt's recorded answers (`test/llvm/ref-opt23.edn`: 647 stated, 0 differ), a mutant for each rule. Read by another agent over 103 modules: 94 judged as opt judges them, 74 before the branch; what it found beside goes to llvm-verify-3-1224.
+
+## 2026-12-24 18:31 UTC: native-records-1224: the native entry's two recorded files are the emitter's again
+
+- `test/core/native-entry.nodes` and `.core` are recorded again, one line each: `__builtin_longjmp` has no value since fb0bfff581, and the records still gave it one, so native-sample's `records` part was red on main. At this head `native-sample --only records` judges 39, 0 failed.
+
+## 2026-12-24 18:31 UTC: cpp-small-1224 and cpp-virtual-typedef-1224: C++'s smaller silent faults, and a red of main
+
+- **cpp-small-1224** (read by a99929; each rule beside g++ 15.2 and clang++ 23, g++ followed where they differ): a deleted member that is called is refused where it had an empty body, and a deleted virtual function's place in the table is `__cxa_deleted_virtual`; `__is_trivial`, `__is_pod` and `__has_trivial_constructor` answered 0 once a class's constructor had been analyzed; C++20's parenthesized lists: arrays by them, a list longer than its array refused (it was written past the end), no temporary kept beyond its statement; `[[noreturn]]` on a later declaration alone is an error.
+- A function that the program defines by its symbol (its own `operator delete`) is not declared again: with cpp-implicit-copies such a program no longer assembled, found by a7ac at the joined head before it landed.
+- **cpp-virtual-typedef-1224** (read by the main session): `virtual F p = 0;`, F a function type, lost its `= 0` in the forms since 291e6037b7 (cpp-decltype-function-1224), so the reader kept the declaration as text and `forms-loss.sh` was red on main; no program was wrong by it. That check runs in the full tier alone, so the essential checks hadn't shown it.
+
+## 2026-12-24 18:31 UTC: py-nosite-print-1224: Python's runtime compiles from the checkout again
+
+- Red on main since 37e4ecb798 (python-nosite-1224, 13:58 UTC 12-24): a statement added to `go/arbace/py/sys.ae` without a position was printed on the line before it without its `;`, and Go refused `py/sys.go`, so every build of pyi and of core.kernel's Python from the checkout failed. The statement has a line of its own now; the whole package compiles. Found by the first run of corebound's own Go tests. The printer's rule (keep the `;` before a form without a position) comes with the window's branches.

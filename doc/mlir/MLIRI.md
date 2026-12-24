@@ -7,7 +7,9 @@ wrote it, with no lowering pipeline. This page is the as-built record of its fou
 
 - **repr/mlir hands the module over as its generic print.** `arbace.mlir.mliri` (`arbace/mlir/mliri.ae`, on the tools' host)
   reads a test file with `arbace.repr.mlir/read-section` and prints its forms with `arbace.repr.mlir.print/section-text`; that text
-  is all the driver sees. A file repr/mlir does not read is not run (its row is `:unread`, the reader's stop its reason).
+  is all the driver sees. A file repr/mlir does not read is not run (its row is `:unread`, the reader's stop its reason); since
+  mlir-verify-road-1224 neither is one the verifier refuses, as mlir-opt verifies on parse (its row `:unread`, the error with
+  `:verify true`; doc/mlir/VERIFY.md, "The roads"; `REPR_MLIR_VERIFY_OFF=mliri` the control).
 - **The light driver** is Go forms: the package `go/arbace/mliri` (`mliri.ae` and `mliri/`: the parser, the printer, the engine,
   the ops, the runtime utilities) and the command `test/mlir/mliri-driver/go/arbace/mliridriver` (`print FILE`, `run [OPTIONS]
   FILE`). It is built as wai's and x86i's are: the two packages and `go/arbace/libm` printed by `bin/build-go --print-only` into a
@@ -791,7 +793,9 @@ and `:yaml-mutate` ones by the AOT program with the driver's flags; the print an
   (test-wide-int-emulation-addi-i16.mlir), `arm_sve.masked.subi` running `arm_sve.masked.addi`'s (ArmSVE's sve.mlir);
 - `:m2g-mutate`, a program built with an op's generated case changed (m2g `--mutate OP FROM TO`): arith.mulf's product made a sum
   and scf.for's step doubled (transfer-read-3d.mlir), complex.div's operands exchanged (complex.mlir), vector.vscale doubled
-  (pack-scalable-inner-tile.mlir), sparse_tensor.convert's result type made its operand's (sparse_out_mult_elt.mlir), async.await
+  (pack-scalable-inner-tile.mlir), sparse_tensor.convert's result type made its operand's (sparse_conversion.mlir since
+  mlir-sparse-control-1224: its conversions between three level orders, printed; in sparse_out_mult_elt.mlir, its subject
+  before, the kernel gives the same values from dense inputs since 7f6a5a99cb, genInsertionStore's rule), async.await
   made a no-op (mlir-runner/async.mlir), and in kernel bodies, which only `spEval` runs (§9, 3.), arith.mulf's product made a
   sum (sparse_out_mult_elt.mlir's one mulf, in its linalg.generic) and arith.addf's sum a difference (sparse_binary.mlir);
 - `:m2g-flags`, the written control flow broken (m2g `--flip-branches`: each written cond_br jumps to its other successor;

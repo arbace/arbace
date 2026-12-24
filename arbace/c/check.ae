@@ -2463,6 +2463,13 @@
 
 (defn- res [t & {:as m}] (merge {:t t} m))
 
+(defn- marked
+  "The result r with those of the marks KEY VALUE that hold: one that is nil or false is no entry. A result's every key is printed in
+  the raised unit (arbace.kernel.cstruct's :c.res), so an absent mark written as nil moved every unit's text and key (c-nil-meta-1224:
+  :reg, :untyped, :rv and a part's :lv, 34 lines of cstruct-order.core's 177; :snan-conv)."
+  [r & kvs]
+  (loop [r r kvs kvs] (if kvs (recur (if (second kvs) (assoc r (first kvs) (second kvs)) r) (nnext kvs)) r)))
+
 (defn- roundeven-call
   "Item 383 (decision 86, gcc 15.2's answer data/885w v73, 41): a __builtin_roundeven, roundevenf or roundevenl call (b) of one
   argument whose result a has a value (not a signaling NaN), the value fold_const_call's roundeven gives (ties to even), as the
@@ -3610,8 +3617,8 @@
                 (when (:attr-mode (:t e)) (feat! :cc-attr-mode))
                 (when (and (= :fn (:kind e)) (lookup (str "__builtin_" n))) (feat! :cc-builtin-types))
                 ;; a constexpr object is const (6.7.2p10; an assignment to one was taken, c-constraints-1224)
-                (res (if (:constexpr (:m e)) (qual (:t e) :const) (:t e)) :lv (not= :fn (:kind e)) :v (:v e) :ld (:ld e) :entry e
-                     :reg (when (and (= :obj (:kind e)) (:register (:m e))) (str (when (:file-scope e) "global ") "register variable '" n "'")))))))
+                (marked (res (if (:constexpr (:m e)) (qual (:t e) :const) (:t e)) :lv (not= :fn (:kind e)) :v (:v e) :ld (:ld e) :entry e)
+                        :reg (when (and (= :obj (:kind e)) (:register (:m e))) (str (when (:file-scope e) "global ") "register variable '" n "'")))))))
 
 (defn- deref-type [t]
   (let [t (decay (unq t))]
@@ -3650,12 +3657,13 @@
             (let [q (quals (if arrow (:to (decay (unq (:t r)))) (:t r)))
                   mt (if (seq q) (reduce qual (:t mm) q) (:t mm))]
               (do (when (:attr-mode (:t mm)) (feat! :cc-attr-mode))
-                  (res mt :lv true :bits (:bits mm) :malign (:align mm) :member mm :reg (when-not arrow (:reg r))
-                       ;; a member of what is no lvalue is none (6.5.3.4p3): `f ().a = 1` was taken (c-constraints-1224)
-                       :rv (and (not arrow) (boolean (or (:rv r) (not (or (:lv r) (:sx r) (:untyped r) (:builtin-call r))))))
-                       :at (let [b (if arrow (pv-of r) (:at r))]
-                             (when (and (integer? b) (integer? (:off mm)) (not (:voff mm)) (not (:bits mm)))
-                               (+' b (:off mm)))))))
+                  (marked (res mt :lv true :bits (:bits mm) :malign (:align mm) :member mm
+                               :at (let [b (if arrow (pv-of r) (:at r))]
+                                     (when (and (integer? b) (integer? (:off mm)) (not (:voff mm)) (not (:bits mm)))
+                                       (+' b (:off mm)))))
+                          :reg (when-not arrow (:reg r))
+                          ;; a member of what is no lvalue is none (6.5.3.4p3): `f ().a = 1` was taken (c-constraints-1224)
+                          :rv (and (not arrow) (or (:rv r) (not (or (:lv r) (:sx r) (:untyped r) (:builtin-call r))))))))
             (do (err! (str "no member named '" m "' in '" (tstr t) "'")) (res t-invalid)))))
       (do (when-not (= :invalid (:k t)) (err! (str "request for member '" m "' in something not a structure or union"))) (res t-invalid)))))
 
@@ -3879,7 +3887,7 @@
                    (let [ret (get builtin-types fname (get floatn-builtin-types fname ::none)) none? (= ret ::none)
                          known-fn (or (math-builtin-fns fname) (sign-builtin-fns fname) (lib-builtin-fns fname))]
                      ;; :untyped, a builtin whose type is not known here (int's, for the builder): no operand check judges its result
-                     (res (or known-fn {:k :fn :ret (if none? t-int ret) :params [] :proto false}) :builtin fname :untyped (and none? (nil? known-fn)))))
+                     (marked (res (or known-fn {:k :fn :ret (if none? t-int ret) :params [] :proto false}) :builtin fname) :untyped (and none? (nil? known-fn)))))
                :else (do (when (c99?) (err! (str "implicit declaration of function '" fname "'")))
                          (res (:t (implicit-fn! fname)))))
              (if bk (res (:t bk)) (ex f)))
@@ -3937,7 +3945,7 @@
                   ;; double's is the clause above's, its payload kept (data/885z x3), nanf's and nanl's 0 here (no answer)
                   (do (feat! :cc-builtin-fold)
                       (res (case b "__builtin_nan" t-double "__builtin_nanf" t-float {:k :ldouble}) :v Double/NaN)))
-                (when b (call-builtin b ras ft args)) (res (if ft (:ret ft) t-int) :untyped (:untyped rf)))]
+                (when b (call-builtin b ras ft args)) (marked (res (if ft (:ret ft) t-int)) :untyped (:untyped rf)))]
       (if (and b (map? r)) (assoc r :builtin-call true) r))))
 
 (defn- atomic-res
@@ -5835,16 +5843,17 @@
                 (emit! (eff-of (case h
                          ;; a signaling NaN stays one under + and - (the sign alone changes; review 027's finding 8)
                          ;; x87-inf-1224: and a cast one's :snan-conv (snan-conv-to: a NaN stays as it is, at its own type)
-                         + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :snan-const (:snan-const r) :ld (:ld r) :fixov (:fixov r)
-                                         :snan-conv (snan-conv-to r pt))
+                         + (with-cv (marked (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :snan-const (:snan-const r) :ld (:ld r) :fixov (:fixov r))
+                                            :snan-conv (snan-conv-to r pt))
                                     (:cv r))
                          - (with-cv
-                             (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
+                             (marked (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
                                   :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
                                   ;; item 359's round A, family 7 (gcc 15.2's answer data/885z f5n, 15): a negated signaling
                                   ;; NaN is one, its comparisons folded alike
-                                  :snan-const (:snan-const r) :snan-conv (snan-conv-to r pt)
+                                  :snan-const (:snan-const r)
                                   :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)) :fixov (:fixov r))
+                               :snan-conv (snan-conv-to r pt))
                              ;; item 333: a complex constant's parts negated (q02's -1.0i), each one that is a constant (data/885r)
                              (when-let [[re im] (:cv r)] [(some-> re neg-part) (some-> im neg-part)]))
                          (res pt)) r)))
@@ -5892,7 +5901,7 @@
                       [v ld] (when (some? cv) (conv-res (if cv a b) (eval-type t)))
                       ps (when (and (some? cv) (complex-type? (unq t))) (complex-parts (if cv a b) (:of (unq t))))]
                   ;; x87-inf-1224: the chosen operand's signaling NaN, for the classifiers' fold, at the result's type (snan-conv-to)
-                  (emit! (with-cv (res t :v v :ld ld :snan-conv (when (some? cv) (snan-conv-to (if cv a b) t))) ps)))
+                  (emit! (with-cv (marked (res t :v v :ld ld) :snan-conv (when (some? cv) (snan-conv-to (if cv a b) t))) ps)))
                 (let [a (scalar-wanted! (ex (first args))) b (ex (second args)) av (const-truth a)
                       t (cond-type a b)
                       ch (when (some? av) (if av a b))]
@@ -5939,11 +5948,12 @@
                        ra (ex a) ri (ex i)
                        _ (index-check! ra ri)
                        et (deref-type (binary-index-type ra ri))]
-                   (emit! (res et :lv true :reg (when (and (:reg ra) (= :array (:k (unq (:t ra))))) (:reg ra))
-                               ;; queue 838's fix round (H1): an element of an address constant's array, a constant index
-                               :at (let [b (pv-of ra) k (:v ri)]
-                                     (when (and (integer? b) (integer? k) (not (var-size? et)))
-                                       (when-let [sz (size-of (unq et))] (+' b (*' k sz))))))))
+                   (emit! (marked (res et :lv true
+                                       ;; queue 838's fix round (H1): an element of an address constant's array, a constant index
+                                       :at (let [b (pv-of ra) k (:v ri)]
+                                             (when (and (integer? b) (integer? k) (not (var-size? et)))
+                                               (when-let [sz (size-of (unq et))] (+' b (*' k sz))))))
+                                  :reg (when (= :array (:k (unq (:t ra)))) (:reg ra)))))
             -> (let [[p & ms] args] (nested-arrow p ms))
             conv (let [[tf e] args t (parse-type tf) r (ex e)
                        _ (when (and (= :nullptr (:k (unq t))) (not (#{:nullptr :invalid} (:k (decay (unq (:t r))))))
@@ -5972,16 +5982,16 @@
                      ;; folded outside a static initializer, is marked (:fixov): an integer constant expression's context
                      ;; refuses it, as gcc does; marked in a static initializer too (814's second review, M1), whose value is
                      ;; saturated: a constexpr object's initializer is no integer constant expression (c-typeck.cc:8891-8893)
-                     (emit! (eff-of (with-cv (res ut :v v :pv (when (ptr-type? ut) (pv-of r))
+                     (emit! (eff-of (with-cv (marked (res ut :v v :pv (when (ptr-type? ut) (pv-of r))
                                                   ;; 838: a pointer's value as an integer is no integer constant expression (6.6p8)
                                                   :nice (or (:nice r) (and (int-type? ut) (some? (pv-of r))))
                                                   :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))
+                                                  :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? ut)) (:ld r) (:v r)) t)))
                                                   ;; llvm-direct-cures-1223 (a80665d's F3): a constant signaling NaN cast to a
                                                   ;; real binary type, for the classifiers' fold alone: to its own type still
                                                   ;; signaling (:same), to another quieted (:quiet, gcc's real_convert); x87-inf-1224:
                                                   ;; a cast's own result cast again, _Float128 too (snan-conv-to)
-                                                  :snan-conv (snan-conv-to r ut)
-                                                  :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? ut)) (:ld r) (:v r)) t)))
+                                                  :snan-conv (snan-conv-to r ut))
                                              cv) r))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
                      (if (bit-field? r) (err! "'sizeof' applied to a bit-field") (sized! (:t r) "sizeof"))
@@ -6142,7 +6152,7 @@
                                        (eff (res t :v (if (float-type? t) 0.0 0)))
                                        (and (= 'real h) sc (some? (:v r))) (merge (res t) (select-keys r [:v :ld :dec :snan]))
                                        ;; a part of a complex lvalue is one (GNU's `__real__ z = 1`)
-                                       :else (res (if (complex-type? t) (:of t) t) :lv (:lv r)))))
+                                       :else (marked (res (if (complex-type? t) (:of t) t)) :lv (:lv r)))))
             c/call (let [[f2 & as] args] (emit! (call f2 as f)))
             c/expr (ex (first args))
             init (do (check-init f) (res t-invalid))

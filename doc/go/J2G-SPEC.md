@@ -2219,7 +2219,10 @@ extendable classes and their superclasses, which jrt's member tables, public mem
 list): the analysis enters them into the classes' infos (`arbace.classes.go/protected-members`), the
 interpreter calls such a method through `Host.superCall` on the object's nearest superclass of the
 world (`CF$CallV`'s fallback) and reads and writes such a field through `Host.superField`
-(`CF$SuperField`).
+(`CF$SuperField`). Whether that superclass has the method is asked before the call, by the native
+`superHas` (`dynCfSupers_C`'s entry; jvm-super-unsupported-1224): `superCall`'s own
+UnsupportedOperationException for a key it lacks cannot be told from the method's
+(`AbstractList.removeRange` of a list without `remove`), so no caller may take it for an absence.
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
 
@@ -2883,15 +2886,17 @@ each check; j2g may generate them later.
   the analyzer; `toString`, `hashCode` and `equals`, which javac links to
   `ObjectMethods.bootstrap`, are generated as `java.lang.runtime.ObjectMethods` computes them in
   jdk26u (`Name[a=1, b=x]`; `31 * h + hash(c)` over the components in order; component-wise
-  equality, `==` for primitives as `Float.compare`/`Double.compare` and `Objects.equals` for
-  references). They are derived members written in Go (amendment C7, accepted 2026-10-09):
+  equality from the last component to the first, `==` for primitives as `Float.compare`/`Double.compare`
+  and `ObjectMethods.eq` for references). They are derived members written in Go (amendment C7, accepted 2026-10-09):
   `toString` is `Name[c1=v1, c2=v2]` (the simple name, each component through `StrOf*`),
   `hashCode` is `31 * h + hash(c)` from 0, a component's hash its wrapper's `hashCode` for a
   primitive (over `J2g_FloatBits` and `J2g_DoubleBits`, `floatToIntBits` and
   `doubleToLongBits`, for the floating ones) and `J2g_ObjHash` (`Objects.hashCode`) for a
   reference, and `equals` is identity, or the same class (`getClass`) and every component
-  equal: `==`, on those bits for the floating ones, and `J2g_ObjEquals` (`Objects.equals`) for
-  references. The helpers are j2g's, in jrt's `j2g_support.go` (§11).
+  equal, the last component first (`makeEquals`' guards nest from the first outward; the control
+  `FxComponentsFirst` of `bin/j2g-check order`): `==`, on those bits for the floating ones, and
+  `J2g_ObjEquals` (`ObjectMethods.eq`: a null equal to a null alone, another's `equals` called, on
+  itself too; not `Objects.equals`, java-records-1224) for references. The helpers are j2g's, in jrt's `j2g_support.go` (§11).
 - **`java-assert`**: each top-level class has `C_assertionsDisabled` (`true` unless jrt's
   configuration enables assertions for it, as `-ea` does); a failed assertion throws
   `AssertionError` with the analyzer's constructor overload.
@@ -3703,7 +3708,14 @@ rest): a loader's own override of the method first (a translated subclass's: `UR
 else `ClassPathResources`' statics `getResource(ClassLoader, String)`, `getResources`, `getResourceAsStream` (the
 JDK's: getResource's URL opened, null when it cannot be) and `systemResource`, `systemResources`,
 `systemResourceAsStream`, which `main.ae` roots. A world whose `ClassPathResources` lacks them (forms converted
-before A5) keeps the stubs (`m/class-loader-resource-ready?`). GH4 (iii)'s names-only listing: below, A17.
+before A5) keeps the stubs (`m/class-loader-resource-ready?`). Since jvm-resources-1224 `Class.getResource` and
+`Class.getResourceAsStream` ask the class's own loader by the same functions (the bootstrap loader's for a class without one),
+the name resolved as `Class.resolveName` does, and `ClassPathResources` is the one lookup behind the three methods: a loader's
+parent first, then its own; a name with `..` that leaves the directories is in none of them. A subclass's
+`super.getResource`, `super.getResources`, `super.getResourceAsStream` and `super.resources` are ClassLoader's own
+(`J2g_ClassLoaderGetResourceSuper` and the rest). Before, `getResourceAsStream` searched the embedded resources and
+`ARBACE_PATH` alone, and answered null for a class file's class path where `getResource` found the file. Deviations: a JDK
+class's own lookup finds the program's embedded resources and `ARBACE_PATH`'s, where HotSpot's boot loader answers null. GH4 (iii)'s names-only listing: below, A17.
 
 **Package listings** (A17 of the Ghidra case study's G2 plan, GH15 (a); branch `n-g2-next`, 2026-11-17, write-ahead: the
 forms of `ClassPathResources` wait for `bin/jrt-convert predict`). With `--resources`, j2g embeds a third index,
@@ -3776,7 +3788,8 @@ resource data"). Besides the sources, `--program` embeds the data that `bin/jrt-
 (the directory `data` beside the `--jdk` input: `jdk/data` beside the default `jdk/forms`, the
 committed tree since standalone S1, JRT-SOURCES.md; `.tmp/jrt/data` before: `java/lang/uniName.dat`,
 `jdk/internal/icu/impl/data/icudata/nfc.nrm` and `nfkc.nrm`), as binary files under their
-resource paths (`arbace.j2g.embed/data`). `Class.getResourceAsStream` is a method j2g writes on
+resource paths (`arbace.j2g.embed/data`). `Class.getResourceAsStream` is a method j2g writes on (since jvm-resources-1224 by the class's loader, above; what follows is
+its search of the embedded resources)
 jrt's `Class` (in `j2g_support`, when `ByteArrayInputStream` is translated; jrt cannot name the
 translated stream): the name resolved as `Class.resolveName` resolves it (absolute without its
 `/`, else in the package of the class or of an array class's element class), then searched as
