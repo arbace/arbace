@@ -401,14 +401,25 @@
               :else (list 'lit 'long-double v)))
       (re-matches #"0x[KLMHR].*" text) (refuse :float-format "the constant " text)
       :else
-      (let [d (if (str/starts-with? text "0x") (Double/longBitsToDouble (.longValue (BigInteger. (subs text 2) 16))) (Double/parseDouble text))
-            neg (or (< d 0.0) (and (= d 0.0) (neg? (Math/copySign 1.0 d))))
-            ad (Math/abs d)
+      (let [hex? (str/starts-with? text "0x")
             ct ({"float" 'float "double" 'double "x86_fp80" 'long-double} tn)
             _ (when-not ct (refuse :float-type "the type " tn))
-            ;; a float's constant is a double a float holds exactly (LLVM's parser refuses another): a NaN's low 29 bits 0, any
-            ;; other value the same after a float; refused by name, never cut to the float (ad027's note 2)
-            _ (when (and (= ct 'float)
+            ;; a float's decimal is rounded once to the nearest float, as LLVM 23's parser converts it at the type ("permit
+            ;; inexact literals"; clang writes 0.8f as 8.000000e-01), never through a double; one that overflows to an infinity
+            ;; or underflows to 0 is refused by name, as LLVM refuses it (a80665d's F1)
+            d (cond hex? (Double/longBitsToDouble (.longValue (BigInteger. (subs text 2) 16)))
+                    (= ct 'float) (let [f (Float/parseFloat text)]
+                                    (cond (Float/isInfinite f) (refuse :float-format "the float constant " text " (it overflows a float)")
+                                          (and (zero? f) (not (zero? (.signum (java.math.BigDecimal. text)))))
+                                          (refuse :float-format "the float constant " text " (it underflows a float)")
+                                          :else (double f)))
+                    :else (Double/parseDouble text))
+            neg (or (< d 0.0) (and (= d 0.0) (neg? (Math/copySign 1.0 d))))
+            ad (Math/abs d)
+            ;; a float's constant by a double's 16 hex digits is a double a float holds exactly (LLVM's lexer refuses another,
+            ;; inexact): a NaN's low 29 bits 0, any other value the same after a float; refused by name, never cut to the float
+            ;; (ad027's note 2)
+            _ (when (and (= ct 'float) hex?
                          (if (Double/isNaN d)
                            (not (zero? (bit-and (Double/doubleToRawLongBits d) 0x1fffffff)))
                            (not= d (double (.floatValue (Double/valueOf d))))))

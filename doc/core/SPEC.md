@@ -36317,12 +36317,20 @@ are built as recommended, not ruled by the user.
   The bar's image read a float's bits through the host's conversion, which quiets a signaling NaN, and could not read a NaN's
   negation (C's builder does not fold it): it reads both now, so llvm-misc.ll and llvm-fp-spell.ll pass the bar byte for byte.
   A float constant a float cannot hold (ad027's reading) is refused by name on both roads, direct/float and the composed path's
-  lowering float-format, where fp-lit had cut it silently: `float 0x7FF4000000000001` (a NaN's low 29 bits not 0; LLVM 23's
-  parser refuses it, "floating point constant invalid for type", and a finite double no float holds as well), and
-  `float +nan(0x400000)`, a payload of 23 bits, which the direct road refused already and fp-lit handed to `__builtin_nanf`.
+  lowering float-format, where fp-lit had cut it silently: by a double's 16 hex digits, `float 0x7FF4000000000001` (a NaN's
+  low 29 bits not 0; LLVM 23's lexer refuses an inexact hex form, "floating point constant invalid for type", a finite one too),
+  and `float +nan(0x400000)`, a payload of 23 bits, which the direct road refused already and fp-lit handed to `__builtin_nanf`.
   LLVM 23's parser takes that one and cuts the payload to the float's 22 bits (llvm-dis prints `+qnan`; `+snan(0x0)` becomes
   `+snan(0x200000)`), a cut neither road follows: refused, named. `llvm-fp-float-hex.ll` and `llvm-fp-float-spell.ll`, each
-  required refused by both (the composed one by arbace.llvm.run's lower-list).
+  required refused by both (the composed one by arbace.llvm.run's lower-list). A decimal is not refused for being inexact
+  (a80665d's F1 on dc97890544, which refused it, and so 19 constants of six torture modules, tx-O0.930614-2 among the sample's
+  recorded passes): LLVM 23's parser converts it at the float type, rounded once to nearest ("permit inexact literals"; clang
+  writes 0.8f as `8.000000e-01`), and both roads do so now, never by way of a double (the parent's direct road held the
+  decimal's own double for a float, 0.8, its fpext 3fe999999999999a). One that overflows to an infinity or underflows to 0 is
+  refused by name on both, as LLVM refuses it ("floating-point constant overflowed type", "underflowed"):
+  `llvm-fp-float-dec.ll` (0.8, 0.1 by its hex form, and 1.000000059604644785390625, above a tie, 0x3f800001) runs on all three
+  roads to llubi's output, `llvm-fp-float-over.ll` (3.5e+38) and `llvm-fp-float-under.ll` (1.0e-46) required refused by both.
+  Built as recommended, not ruled by the user.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.

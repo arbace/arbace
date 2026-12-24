@@ -2423,8 +2423,11 @@ mantissa bit set; an exponent of 0 never is. The operand is evaluated once and n
 (fold-const-call.cc), so a static initializer takes it. Built as recommended, not ruled by the user.
 The checker folds it too, and the type-generic `__builtin_isnan`, over a constant (ad027's reading of llvm-direct-cures-1223:
 both had no value there, so a file-scope array bounded by either was refused, "variably modified at file scope", where gcc 15.2
-folds them by fold_builtin_classify and fold-const-call.cc): a nans builtin's signaling NaN is a NaN and signaling, a number by
-its value (the checker's NaN values are quiet), an operand hiding a side effect none; test/c/run/builtin-classify-bound.c. Built as
+folds them by fold_builtin_classify and fold-const-call.cc): a nans builtin's signaling NaN of a tag real_nan reads (`:snan-const`;
+another tag's call is no constant to gcc, which refuses such a bound: test/c/refused/nans-junk-bound.c, a80665d's F2) is a NaN and
+signaling; cast to another real binary type a quiet one, real_convert quieting it, isnan 1 and issignaling 0, and to its own type
+still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c); a number by its value (the
+checker's NaN values are quiet); an operand hiding a side effect none; test/c/run/builtin-classify-bound.c. Built as
 recommended, not ruled by the user.
 
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)

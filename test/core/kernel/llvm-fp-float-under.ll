@@ -1,0 +1,16 @@
+; A float's decimal constant that underflows a float (a80665d's F1 on llvm-direct-cures-1223):
+; 1.0e-46, below half the least subnormal (7.0e-46), rounds to 0.
+; LLVM 23's parser refuses it ("floating-point constant underflowed type", llvm-as 23.1.5), while it takes an inexact decimal
+; that rounds to a finite float other than 0. Both roads must refuse it by name: direct/float, and the composed path's
+; float-format, "the float constant 1.000000e-46 (it underflows a float)".
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+@fmt = private constant [4 x i8] c"%x\0A\00"
+@f = global float 1.000000e-46
+declare i32 @printf(ptr, ...)
+define i32 @main() {
+  %v = load float, ptr @f
+  %b = bitcast float %v to i32
+  call i32 (ptr, ...) @printf(ptr @fmt, i32 %b)
+  ret i32 0
+}

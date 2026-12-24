@@ -247,9 +247,10 @@
   ^long [^String text t]
   (when-not (#{'float 'double} t) (no :wide "a constant of type " t))
   (let [b (fp-bits* text t) x (Double/longBitsToDouble b)]
-    ;; a float's constant is a double a float holds exactly, as LLVM's parser requires: a NaN's low 29 bits 0 (crt's F32ToF64's
-    ;; image), any other value the same after a float; another refused by name, never held wider than a float (ad027's note 2)
-    (when (and (= t 'float)
+    ;; a float's constant by a double's 16 hex digits is a double a float holds exactly, as LLVM 23's lexer requires (it refuses
+    ;; an inexact one): a NaN's low 29 bits 0 (crt's F32ToF64's image), any other value the same after a float; another refused
+    ;; by name, never held wider than a float (ad027's note 2). A decimal is fp-bits*'s, rounded to the float (a80665d's F1)
+    (when (and (= t 'float) (re-matches #"f?0x[0-9A-Fa-f]{16}" text)
                (if (Double/isNaN x)
                  (not (zero? (bit-and b 0x1fffffff)))
                  (not= x (double (.floatValue (Double/valueOf x))))))
@@ -276,6 +277,14 @@
     (Double/doubleToRawLongBits (double (Float/intBitsToFloat (unchecked-int (Long/parseLong (subs text 3) 16)))))
     (and (str/starts-with? text "f0x") (= 16 (- (count text) 3))) (.longValue (BigInteger. (subs text 3) 16))
     (re-matches #"0x[0-9A-Fa-f]{16}" text) (.longValue (BigInteger. (subs text 2) 16))
+    ;; a float's decimal rounded once to the nearest float, as LLVM 23's parser converts it at the type ("permit inexact
+    ;; literals": clang writes 0.8f as 8.000000e-01), never through a double; one that overflows to an infinity or underflows
+    ;; to 0 refused by name, as LLVM refuses it (a80665d's F1; the parent held the decimal's double, 0.8, for a float)
+    (and (= t 'float) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
+    (let [f (Float/parseFloat text)]
+      (cond (Float/isInfinite f) (no :float "the float constant " text " (it overflows a float)")
+            (and (zero? f) (not (zero? (.signum (java.math.BigDecimal. text))))) (no :float "the float constant " text " (it underflows a float)")
+            :else (Double/doubleToRawLongBits (double f))))
     (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text) (Double/doubleToRawLongBits (Double/parseDouble text))
     :else (no :float "the constant " text)))
 
