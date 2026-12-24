@@ -32304,15 +32304,15 @@ literal, unreadable), by `arbace.datafile` alone; a file tracked in git is trust
 **The readers it covers:** the code tables (asm/amd64/table.edn and backend.edn, asm/arm64/table.edn, asm/riscv64/table.edn; one an
 environment variable names says so in one line on stderr), ci's prebuilt fragments (the header `ci-fragment VERSION UNIT SHA-256`; one
 whose header does not hold or whose rest does not read is said, counted and built again; a value not a map refused), musl's forms
-cache (each file's header `ci-forms 1 REL SHA-256`; load-forms refuses one that does not hold by name, read-all reads its source again,
-counted), the LLVM runtime's library files (arbace.kernel.llvm.rtlib), the units' store (an entry whose parts or value do not parse is
+cache and cppi's and rsi's libraries of read units (DIR/forms/, arbace.cpp.run and arbace.rust.run; each file's header `ci-forms 1 REL
+SHA-256`; load-forms and load-unit refuse one that does not hold by name, read-all and read-lib read its unit again, counted), the LLVM runtime's library files (arbace.kernel.llvm.rtlib), the units' store (an entry whose parts or value do not parse is
 `:broken`, counted and made again), and the gate's store of passes and a work directory's hosts.edn (test/gate/plan.ae). The oracle
 packs' members are checked by their pinned sha256 at each unpack and stand as git's files. The binary native image is the native
 emitter's (§58): binImage checks each table word against its part, by the column's name, and a function's index twice, once per word
 at load. Left as they are: a resealed image whose exit's resume word is a well-formed lie (17: the run leaves to the evaluator,
 `--native-check` refuses the function), and a native store's entry resealed over another function's value (s6: taken;
 ARBACE_NATIVE_STORE_CHECK=1 refuses it). The rows: `bin/core-kernel reader-guard` (test/core/reader_guard.ae,
-28 rows, its mutant `arbace.datafile/*guard*` false: every row but its control fails) and core-kernel's seal row "control words"
+36 rows, its mutant `arbace.datafile/*guard*` false: every row but its control fails) and core-kernel's seal row "control words"
 (its mutant flatrun's `--native-bin-guard off`).
 
 ## 40. The machine level: the assembly crops' instructions on the core (CRS23)
