@@ -445,7 +445,25 @@ static void locals(void) {
   R(a[1], t.y = 1, a[Q(&t.y)] = t.y + 1);
   R(a[1], t = (struct s){1, 1}, a[Q(&t.x)] = by(t) + 1);
 }
+/* the same of objects no address of which is taken */
+static struct gv { int k; struct s in; int v[2]; struct s q[2]; int w[2][2]; } E, E2;
+static int PE(void) { strcat(tr, "P"); E.v[1] = 7; E.q[1].y = 8; E.w[1][0] = 9; E.in.y = 5; E2.v[1] = 6; E2.q[1].x = 4; return 1; }
+static void e0(void) { E.k = E.in.y = E.v[0] = E.v[1] = E.q[1].y = E.w[1][0] = 1; E2 = E; }
+static void t30(void) {
+  R(a[1], e0(), a[PE()] = (V(), E).v[1]);
+  R(a[1], e0(), a[PE()] = (V(), E).v[V2() - 5]);
+  R(a[1], e0(), a[PE()] = (V(), E).v[1] + 1);
+  R(a[1], e0(), a[PE()] = (V(), E).q[1].y);
+  R(a[1], e0(), a[PE()] = (V(), E).w[1][0]);
+  R(a[1], e0(), a[PE()] = (V(), E).in.y);
+  R(a[1], e0(), a[PE()] = byy((V(), E).q[1]));
+  R(a[1], e0(), a[PE()] = (V(), E2 = E).v[1]);
+  R(a[1], e0(), a[PE()] = (E2 = E).q[1].x);
+  R(a[1], e0(), a[PE()] = (1 ? E : E2).v[1]);
+  R(a[1], e0(), a[PE()] = (V() ? E : E2).v[1]);
+  R(a[1], e0(), a[PE()] = ({ E; }).v[1]);
+}
 int main(void) {
-  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); t26(); t27(); t28(); t29(); locals(); self(0);
+  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); t26(); t27(); t28(); t29(); t30(); locals(); self(0);
   return 0;
 }
