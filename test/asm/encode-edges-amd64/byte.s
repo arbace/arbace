@@ -611,5 +611,5 @@ movb $-128, %spl	# ok ours: [0x40,0xb4,0x80]
 movb $-128, %ah	# ok ours: [0xb4,0x80]
 movb $255, %spl	# ok ours: [0x40,0xb4,0xff]
 movb $255, %ah	# ok ours: [0xb4,0xff]
-movb $256, %sil	# either ours: [0x40,0xb6,0x00]
-movb $-129, %sil	# either ours: [0x40,0xb6,0x7f]
+movb $256, %sil	# either ours: refused
+movb $-129, %sil	# either ours: refused

@@ -3304,13 +3304,25 @@ What the native path does with the languages' runtimes:
   **No machine unwinding** (unwind-arm64-1224): a throw is a flag and ordinary returns, so no native road emits DWARF CFI,
   compact unwind or tables of its own (arbace/kernel/native/arm64.ae, exe.ae and exe_arm64.ae name none), and no frame is
   searched for saved registers. Values cross a call in their slots; the allocator's registers are stored before a native call
-  and loaded after it (§30.3), and LLVM's units have no `scf.loop` for a loop's mapping. d8 to d15, callee-saved under
+  and loaded after it (§30.3, `with-mem!`), the flag tested after the loads. LLVM's and Wasm's loops are jumps, not `scf.loop`, so
+  regs/plan gives such a function one mapping for its whole body (`:body`), its landing pads' labels included. d8 to d15, callee-saved under
   AAPCS64, are never used: the float temporaries are d16 to d23 and the allocator's d24 to d31. A native call's record keeps
   the caller's x20, x21 and C stack pointer, and its return restores them whether the flag is set or not, so a caller's
   dynamic allocation and arrays past 4 and 32 KiB hold after a landing. The fixtures `llvm-eh-frames` (§13.10's ABI of its own)
   and `llvm-rt-cxx-frames` (Arbace's own C++ front end's IR, linked with C++'s lowered runtime; under `--runtime`) cover this:
   integers and doubles live across the throwing calls, a destructor run by the unwinding, three frames deep. On arm64 both
   agree with the evaluator, with `--regs` off and loop, and as static executables.
+  Neither of those had a register mapped (unwind-loops-1224). `llvm-eh-mapped` (llvm-native's sample) and `wasm-flat-mapped`
+  (wasm-flat's controls) do: an inner loop of no call works an integer and a double hard, the outer loop calls a function that
+  throws on odd turns, and the landing reads every held value. Each is emitted with `--regs loop` (its `;regs` line) and proves
+  its premise in the same row (its `;mapped` line, bin/lib/core/regs-premise): the function's native row in the image's table
+  must name the registers its mappings hold (`, mapped x3 x4 x15 d24 ...`), and the control `--regs-narrow`, the mapping's lists
+  cut to one register each, must fail that check. A processor with no `;mapped` line of its own fails the row (amd64's: to be
+  written from its run).
+  **The managed crops never reach this back end** (unwind-loops-1224, by reading): OCaml's, Clojure's, Scheme's and Haskell's
+  units are compiled to Go forms by managedc (arbace/kernel/managedc.ae, bin/lib/core/managed-compile) and built by Go, and Go's
+  crop runs on goi's machine (arbace/kernel/corego.ae), so no register of the allocator is ever held for them; their throws, traps
+  and handlers are Go's. The emitter's units are flat ones: C's, LLVM's (C, C++, Rust), MLIR's, Wasm's and asm's.
 - **C++'s lowered runtime and Rust's lowered std** are linked programs of their own, hours to build and not on this host. A
   module naming them is refused by that name (`unresolved: C++'s lowered runtime (9: _ZdaPv ...)`); its own functions are
   counted by the census all the same. Not established: any run linked with them.
@@ -4857,6 +4869,26 @@ cppi's own lists, llvmi's AOT, arm64.
 > **CR12-P127. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
 > `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
 > both runtimes made again. Not ruled.
+
+### 34.10 An absent function asked by its C name (arm64-random-1224)
+
+`runtime-link` keeps of a runtime's absent functions (§34.5: the emission refused them, each body names itself and aborts)
+those the linked program defines, by the name or by its C name, `emit/c-name`. c-name's two flags came at c2ecc70205
+(llvm-composed-1223) and this call kept one argument: it threw ArityException for every program linked with a runtime that has
+an absent function, which is every Rust program (std's symbolizer is left out on purpose, §34.2), and no check saw it: the
+`--runtime` list runs by hand alone, and the sample's modules link no runtime. On arm64 the Rust pack's 20 programs (main's,
+`llvm-native --runtime --from`) all threw so before the cure, `(c-name nm true false)`: an absent function is the runtime's own.
+
+The sample (`bin/core-kernel llvm-native`, core-kernel-llvm-native's step) now holds that road with a runtime of its own,
+`test/core/kernel/llvm-rt-stub-lib.ll`, one unit linked as C++'s kind (its names Itanium's): `_Z8stub_onev`, which
+`llvm-rt-stub.ll`'s main calls, and `_Z8stub_badDv2_d`, refused by the emission (direct/vector: llvm.fmuladd.v2f64), absent and
+not reached. The program returns 7, natively and on the evaluator; its own emission, beside the list's, about 30 s with the
+library at its key. Its control, the link mutant `link:c-name-1` (`*link-mutant*`'s `{:c-name-1 true}`), makes the call of one
+argument again and must throw ArityException; a stub whose absent function the link did not ask would leave it silent.
+
+`rust-std:eval/unwind` and the rest of `llvm-native-runtime.txt` stay out of every step: no step of any tier emits Rust's
+runtime natively (none runs `llvm-native --runtime`; rsi-check's roads are ci's), so they are left to the run by hand, the Rust
+pack's (`llvm-native --runtime --from DIR`) and the list's. Built as recommended, not ruled by the user.
 
 ## 35. An image that loads in the time of its bytes (native-load-1223), as built
 
