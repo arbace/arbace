@@ -108,6 +108,22 @@ public class FxDiffFound {
   }
 
   enum Never { A, B }
+  static String of(int i) { return "i" + i; }
+  static String of(long i) { return "l" + i; }
+  static long g = 7;
+  /** A switch expression is a long when one of its values is, a literal, one in a branch not taken or one that leaves by a break too. */
+  public static String tLongSwitch() {
+    String s = "";
+    for (int k = 1; k < 3; k++) {
+      s += of(switch (k) { case 1 -> 1; default -> 2L; }) + of(switch (k) { case 1 -> 1; default -> 2; });
+      s += of(switch (k) { case 1 -> { if (YES) yield 1; else yield g; } default -> 3; });
+      s += of(switch (k) { case 1 -> { if (s.length() > 90) { s += "!"; yield g; } yield 1; } default -> -3; });
+      var v = switch (k) { case 1 -> 2147483647; default -> 2L; };
+      s += v + 1;
+    }
+    return s;
+  }
+
   /** A switch of null over an enum no constant of which is ever made: a NullPointerException, as over any other. */
   public static String tNeverMade() {
     Never e = null; int j = 0;
