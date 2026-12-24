@@ -2893,7 +2893,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 - **What random programs found** (crt-diff-1224, doc/core/SPEC.md §50.1; each answered differently from gcc's program on Linux 7.3.9). `RLIMIT_NOFILE` starts as the
   host process's (it was unlimited, and `dup2(fd, 1 << 30)` succeeded; first-limits-run); its soft limit is the hard one, since Go's runtime raised it: a named limit. A
   `read` or `write` of 0 bytes at an address no program has is `EFAULT`. `preadv`, `pwritev`, `preadv2` and `pwritev2` are the host's, flags too (placed-io-run): musl's `pwrite` is
-  `pwritev2` with `RWF_NOAPPEND`, and without that call one to an `O_APPEND` file or a closed descriptor was `EOPNOTSUPP`; a pipe's with a flag still is, by name.
+  `pwritev2` with `RWF_NOAPPEND`, and without that call one to an `O_APPEND` file or a closed descriptor was `EOPNOTSUPP`; a pipe's with `RWF_NOWAIT` still is, by name.
   A page of a file's mapping past the file's end is a `SIGBUS`, `BUS_ADRERR` with the byte's address, by the way a `SIGSEGV` takes, so on ci, the evaluator, the native emitter and in `--aot` alike
   (map-past-end-run; it was Go's own fault and the run's end), after the protection's `SEGV_ACCERR`, `EFAULT` in a system call; the mapping sees the program's own `ftruncate`,
   `truncate` and `O_TRUNC` at once and the file's growth, by whomever, at the next access. A file that another process makes shorter under a mapping still ends the run by Go's

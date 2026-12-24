@@ -46,6 +46,14 @@ int main(void) {
   NO(ESPIPE, preadv(p[1], r, 1, 0));
   NO(EFAULT, pwrite(fd, (void *)8, 4, 0));
   NO(EOPNOTSUPP, preadv2(fd, r, 1, 0, 1 << 20));
+  /* a pipe takes no notice of these flags; no bytes are asked for before a flag is looked at */
+  struct iovec w = {"xyz", 3}, e = {"", 0}, g = {b, 3};
+  CK(pwritev2(p[1], &w, 1, -1, RWF_NOAPPEND) == 3 && preadv2(p[0], &g, 1, -1, RWF_HIPRI) == 3 && !memcmp(b, "xyz", 3));
+  CK(pwritev2(p[1], &w, 1, -1, RWF_APPEND | RWF_DSYNC) == 3 && pwritev2(p[1], &e, 1, -1, 1 << 20) == 0);
+  NO(EINVAL, pwritev2(p[1], &w, 1, -1, RWF_APPEND | RWF_NOAPPEND));
+  NO(EOPNOTSUPP, pwritev2(p[1], &w, 1, -1, 1 << 20));
+  NO(EBADF, pwritev2(p[0], &w, 1, -1, RWF_NOAPPEND));
+  NO(ESPIPE, pwritev2(p[1], &w, 1, 0, RWF_NOAPPEND));
   /* a file without a name */
   fd = open(".", O_TMPFILE | O_RDWR, 0600);
   if (fd == -1 && errno == EOPNOTSUPP) return 0; /* the file system's word */
