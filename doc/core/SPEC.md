@@ -35623,17 +35623,27 @@ outside a requirement what g++ builds is built (the sample new-undeletable). g++
 
 **A friend is an entity** (cpp-friends-1224), the same for the checker and the code generator, which had matched a friend function by its name alone
 (`n::is` counted as the befriended `::is`) and a friend class by its name. A friend function is known by its scope, the namespace or the class whose
-member it names, by being a template or not, by its parameter types, or for a template its signature with the template parameters by position
-([temp.over.link]/7), and by the specialization a template-id names (`friend bool z<>(A)`, whose `<>` the tree does not keep, read from the text).
-A friend defined in the class is that definition's function, of a class template's specialization that specialization's ([temp.friend]/4). A friend
-class is the class or class template it names, `friend struct D<int>` that specialization alone; an unqualified one, not yet declared, the
-class of that name in the innermost enclosing namespace or in an inline namespace of it ([namespace.memdef]/3, [namespace.def]/7), never
-`m::S`. A friend qualified by `::` alone, `friend int ::is(T)`, whose qualifier the tree does not keep, is read from the text: the global
-namespace's `is`. A requirement in a default argument is asked for the function it belongs to ([class.access]/8), not for the caller, and
-may name the function's earlier parameters ([dcl.fct.default]/9, an unevaluated operand: `bool b = requires { t.p; }` after `T t`, false
-before as an unknown name, the row friend-s15-default-param, g++ 15.2's and clang++ 23's answer). Refused: a friend template that names a member of a specialization with the member's
+member it names, by being a template or not, by its parameter types, or for a template its function type with the template parameters by
+position ([temp.over.link]/7), resolved where each is declared, so that `Q` and `A::Q`, `size_t` and `std::size_t`, a typedef, `X` and `n::X`,
+`auto f(T) -> bool` and `bool f(T)`, and in a class template's specialization `V` and `int`, are one (the text where a type does not resolve), and by
+the specialization a template-id names (`friend bool z<>(A)`, whose `<>` the tree does not keep, read from the text). A friend constructor,
+destructor or conversion function is that member alone. A friend defined in the class is that definition's function, of a class template's
+specialization that specialization's ([temp.friend]/4). A friend class is the class its name names at the friend declaration: a class template's
+specialization, `friend struct D<int>`, and in B<int> `friend struct M<T>`, that one alone; `friend F;` of a template parameter, the argument's
+class; `friend GG;` of a typedef, its class. An unqualified elaborated name that names no class yet declares one of the innermost enclosing
+namespace ([namespace.memdef]/3), never `m::S` and never an S declared later in an inline namespace of it, which both compilers deny; one that names
+a class already declared in such an inline namespace is that class (clang++ 23 says yes there, g++ 15.2 no; Arbace as clang++, a32a's b/h2). A
+friend qualified by `::` alone, `friend int ::is(T)`, `friend bool (::is)(T)` or with a comment after the qualifier, which the tree does not keep, is
+read from the text: the global namespace's `is`. A requirement in a default argument is asked for the function it belongs to ([class.access]/8), not
+for the caller, and may name the function's earlier parameters ([dcl.fct.default]/9, an unevaluated operand: `bool b = requires { t.p; }` after
+`T t`, false before as an unknown name, the row friend-s15-default-param, g++ 15.2's and clang++ 23's answer). Taken: `template<class U> friend bool
+M<int>::ok(U)` of an explicit specialization M<int>, and `template<> template<class U> friend bool M<int>::ok(U)` (clang++ takes it, g++ refuses an
+explicit specialization in class scope; its other member's requirement, M<char>::k's, false by the text where clang++ says true: built as
+recommended, not ruled by the user). Refused: a friend template that names a member of a specialization of a class template with the member's
 template-head alone, `template <class T> friend bool M<int>::ok(T)`, which declares nothing; and a default argument added to a function template
-already declared, by a friend declaration among others ([dcl.fct.default]/4). The text decides where a compiler answers otherwise:
+already declared, by a friend declaration among others ([dcl.fct.default]/4). Not judged: an access outside a requirement, which the code
+generator does not check, so that a program both compilers refuse for a class that is no friend (a32a's a/n01, `a.p` in n::v::S) is taken. The text
+decides where a compiler answers otherwise:
 
 - g++ 15.2 says no, and Arbace and clang++ 23 yes, to a requirement outside a template that names the class's private member: in a non-template
   friend's body, or in a default argument of a member of a class that is no template (the requirement is checked as written, [expr.prim.req.general]/5,

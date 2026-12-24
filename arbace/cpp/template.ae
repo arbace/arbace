@@ -3771,6 +3771,36 @@
             (upd-tmpl! (:id t) assoc :sig s)
             s))))
 
+(defn- sig-by-position
+  "cpp-friends-1224: a function type with each template parameter of its own known by its position alone ({:k :tparam :i}, its :tid
+  and :name dropped) and its top-level :cq dropped, so that two declarations of one template compare equal ([temp.over.link]/7)."
+  [ty]
+  (when (map? ty)
+    ((fn w [x] (cond (and (map? x) (= :tparam (:k x))) (select-keys x [:k :i :pack])
+                     ;; (a non-type or template template parameter named in the type, `int (&)[N]`, `W<T>`: by its position too)
+                     (and (map? x) (contains? x :tid) (contains? x :i)) (into {} (map (fn [[k v]] [k (w v)])) (dissoc x :tid :name))
+                     (and (map? x) (map? (:ttp x))) (into {} (map (fn [[k v]] [k (w v)])) (dissoc x :name))
+                     (map? x) (into {} (map (fn [[k v]] [k (w v)])) x)
+                     (vector? x) (mapv w x)
+                     (seq? x) (doall (map w x))
+                     :else x))
+     (dissoc ty :cq))))
+
+(defn friend-tmpl-type
+  "cpp-friends-1224: the function type a friend template declaration `fd` (a FunctionTemplateDecl node) of the class whose scope is
+  `cs` declares, resolved there with its own parameters standing for themselves -- a class template's specialization's arguments
+  in cs --, by position (sig-by-position); nil when it does not resolve."
+  [cs fd]
+  (try (let [ps (tparams fd)
+             ff (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner fd)))
+             s (bind-scope cs ps nil ::friend)]
+         (when (and ff (string? (get-in ff [:type :qualType])))
+           (sig-by-position (sema/resolve-type (sema/fn-type-scope s ff) (get-in ff [:type :qualType])))))
+       (catch arbace.lang.ExceptionInfo _ nil)))
+
+(defn tmpl-sig-by-position "cpp-friends-1224: sym-sig of the template `t` by position (sig-by-position), nil when it does not resolve." [t]
+  (try (sig-by-position (sym-sig t)) (catch arbace.lang.ExceptionInfo _ nil)))
+
 (defn- finish-deduction
   "The bindings as the template's argument list: the deduced bound of an array ({:bound}) typed by its parameter,
   defaults for the rest; nil when a parameter stays undeduced. (cpp-tpl2, the checker: the defaults substituted are the
