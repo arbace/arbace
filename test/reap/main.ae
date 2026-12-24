@@ -35,7 +35,8 @@
                              may be several, separated by commas, each a run of some corpora (none
                              partial, no corpus twice)"
   (:require [arbace.string :as str]
-            [arbace.java.io :as io])
+            [arbace.java.io :as io]
+            [c.selfref :as selfref])
   (:import (java.io File PushbackReader)))
 
 (def ^:dynamic *root* ".")
@@ -1175,6 +1176,34 @@
      :results-problems (when no-pyi [(str (:name src) ": " (:file src) " was recorded with --no-pyi: no run of pyi's to judge")])
      :detail (str (count rows) " programs in " (:file src) (case col :pyi ", pyi's runs" :loop ", the loop's runs" nil))}))
 
+(defn- self-checks
+  "A source's :self-checks {:corpus C :dir D :ref R} (the user, 2026-12-24): the .c programs of D as {:stated IDS :silent IDS}, ids C/NAME:
+  those whose own first line states their verdict (c.selfref/self-check-status, the judge's rule), and those with neither that
+  line nor a run gcc's record R holds, which nothing judges."
+  [src]
+  (when-let [{:keys [corpus dir ref]} (:self-checks src)]
+    (let [ran (set (ref-run-ids ref))
+          ps (for [^File f (.listFiles (File. ^String (path dir))) :when (str/ends-with? (.getName f) ".c")]
+               [(str corpus "/" (.getName f)) (some? (selfref/self-check-status (slurp f)))])]
+      {:stated (set (for [[id v] ps :when v] id)) :silent (set (for [[id v] ps :when (not (or v (ran id)))] id))})))
+
+(defn- without-silent
+  "The result R of source SRC without the rows of :self-checks' silent programs: reported (self-check-problems), never counted."
+  [src r]
+  (if-let [silent (not-empty (:silent (self-checks src)))]
+    (let [out (filter silent (:ids r)) left (set (map :id (:entries r)))]
+      (-> r (update :pass - (count (remove left out)))
+          (update :ids #(vec (remove silent %)))
+          (update :entries #(vec (remove (comp silent :id) %)))))
+    r))
+
+(defn- self-check-problems [src]
+  (when-let [{:keys [silent]} (self-checks src)]
+    (when (seq silent)
+      [(str (:name src) ": " (count silent) " programs of " (:dir (:self-checks src)) " state no verdict (their first line: \"/* ci-run verdict: "
+            "exit N.\") and have no run in " (:ref (:self-checks src)) ", not counted: " (str/join " " (take 5 (sort silent)))
+            (when (> (count silent) 5) " ..."))])))
+
 (defn- case-problems
   "A source's cases (its rows' ids) against those it must have: a :java-check source's against
   :ref's tests of its :level (test/java/ref-jdk26.edn), a :results source's against the programs
@@ -1200,14 +1229,16 @@
                                        all))
                      (:same-cases src) (into (set (map #(if (map? %) (:id %) (first %)) (read-edn (:same-cases src))))
                                              (:same-cases-extra src))
-                     ;; CS299 (c): :ref-runs-extra, cases judged by their own verdict alone (no reference run)
-                     (:ref-runs src) (into (set (ref-run-ids (:ref-runs src))) (:ref-runs-extra src)))
+                     ;; CS299 (c): the programs judged by their own verdict alone (no reference run)
+                     (:ref-runs src) (into (set (ref-run-ids (:ref-runs src))) (:stated (self-checks src))))
           ;; :ref-corpora (C++'s run checks, cppi-check 2026-11-05): the cases wanted are those of these corpora only (a case
           ;; CORPUS/NAME); test/cpp/ref-gxx15.edn holds the whole corpora samples and runtime and every 25th program of
           ;; libstdcxx and gxx-dg-run, judged by two records (the whole corpora's and the sampling's, check-every-25)
           want (if-let [cs (and want (seq (:ref-corpora src)))]
                  (set (filter (fn [id] (some #(str/starts-with? id (str % "/")) cs)) want))
                  want)
+          ;; the programs nothing judges are reported by themselves (self-check-problems)
+          want (if-let [silent (and want (not-empty (:silent (self-checks src))))] (set (remove silent want)) want)
           have (set ids)
           some-of (fn [xs] (str (str/join " " (take 5 xs)) (when (> (count xs) 5) " ...")))]
       (concat
@@ -1431,7 +1462,7 @@
     (if-not present
       (assoc src :present false
                  :problems (when-not not-yet (vec (for [f miss] (str (:name src) ": no " f)))))
-      (let [r (own-for src (read-source src))
+      (let [r (without-silent src (own-for src (read-source src)))
             ;; (the user, 2026-11-22: CPython's recorded outcome beside each Python eval non-pass; the :rejected files' own verdicts)
             r (cond-> r (:py-ref-outcomes src) (py-ref-annotate (py-ref-outcomes (let [x (:py-ref src)] (if (vector? x) x [x])))))
             r (own-verdicts src r)
@@ -1463,6 +1494,7 @@
                                   [(str (:name src) ": its :include " (:include src) " selects nothing")])
                                 (for [sec (:sections-missing r)]
                                   (str (:name src) ": " file " has no section " sec))
+                                (self-check-problems src)
                                 (case-problems src r)
                                 (:results-problems r)
                                 ;; a result the cell's check refuses whatever the classes (report 021's
@@ -1840,9 +1872,32 @@
                                  (mapv (fn [e] (if (= :known (:result e)) [(:id e) :known (:reason e)] [(:id e) (:result e)])) (:entries tx)))
                       [(str "text-known: a row's reason, a bare reason a failure: " (pr-str (:entries tx)))])))
                  (catch Throwable t [(str "roundtrip and text-known readers: " t)])
-                 (finally (doseq [f [res kn tk]] (.delete (java.io.File. ^String f)))))))]
+                 (finally (doseq [f [res kn tk]] (.delete (java.io.File. ^String f))))))
+             ;; reap-c-verdicts-1224 (the user, 2026-12-24): a program checks itself by its own first line; one with neither that line
+             ;; nor a gcc run is reported and not counted, a pass or not; one that says it checks itself must be in the record
+             (let [d (.toFile (java.nio.file.Files/createTempDirectory "reap-self" (make-array java.nio.file.attribute.FileAttribute 0)))
+                   f (fn [n] (str d "/" n))
+                   fs {"a.c" "/* ci-run verdict: exit 3. It checks. */\nint main;\n" "b.c" "int main;\n" "c.c" "int main;\n"
+                       "d.c" "\n/* ci-run verdict: exit 0. */\n" "e.c" "/* ci-run verdict: exit 0 */\n" "x.h" "int y;\n"
+                       "ref.edn" "{:id \"r/b.c\" :status 0}\n{:id \"r/e.c\" :status :no-build}\n"}
+                   src {:name "s" :file "rec" :ref-runs (f "ref.edn") :self-checks {:corpus "r" :dir (str d) :ref (f "ref.edn")}}
+                   aot (assoc (dissoc src :ref-runs) :same-cases (f "eval.edn"))
+                   r {:pass 3 :ids ["r/a.c" "r/b.c" "r/c.c" "r/d.c"] :entries [(entry "r/d.c" :fail "status 1")]}]
+               (try
+                 (doseq [[n t] fs] (spit (f n) t))
+                 (spit (f "eval.edn") (pr-str (mapv (fn [id] [id :pass ""]) (:ids r))))
+                 (let [r1 (without-silent src r)]
+                   (concat
+                    (when-not (= {:pass 2 :ids ["r/a.c" "r/b.c"] :entries []} r1) [(str "self-checks: a program that states no verdict must not be counted: " (pr-str r1))])
+                    (when-not (and (= 1 (count (self-check-problems src))) (str/includes? (first (self-check-problems src)) ": r/c.c r/d.c r/e.c"))
+                      [(str "self-checks: the silent programs must be named: " (pr-str (self-check-problems src)))])
+                    (when-not (= [[] []] [(vec (case-problems src r1)) (vec (case-problems aot (without-silent aot r)))])
+                      ["self-checks: a record of the programs judged is whole, the compiled level's beside it"])
+                    (when-not (= 1 (count (case-problems src (update r1 :ids rest)))) ["self-checks: a program that checks itself and is not in the record must be a problem"])))
+                 (catch Throwable t [(str "self-checks: " t)])
+                 (finally (doseq [n (conj (keys fs) "eval.edn")] (.delete (java.io.File. ^String (f n)))) (.delete ^java.io.File d)))))]
     (doseq [b bad] (println "reap self-test: FAIL" b))
-    (when (empty? bad) (println "reap self-test: ok (25 cases)"))
+    (when (empty? bad) (println "reap self-test: ok (29 cases)"))
     (empty? bad)))
 
 (defn -main [& args]

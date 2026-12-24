@@ -2,7 +2,7 @@
    anything else (musl 1.2.6 has no roundeven: main's run of the pinned gcc 15.2, 2026-12-20, ended in ld's "undefined
    reference to `roundeven'"). ci answers 1 as gcc does since c-front-silent-1224 (it answered 0 and took the fallback in
    silence) and folds the constant's call; a call of a variable's it refuses by name. The file has no gcc record
-   (test/reap/cells.edn's :ref-runs-extra), of when it called roundeven of a volatile. */
+   (test/reap/cells.edn's :self-checks), of when it called roundeven of a volatile. */
 #include <stdio.h>
 
 int

@@ -14,6 +14,9 @@
 #                                               FAULT */`, raised with C2R_FAULT=FAULT the judge must refuse it; `/* c2r-flags:
 #                                               OPTS */`, options of the unit besides (-fPIC); `/* c2r-switch:
 #                                               NAME */`, raised with NAME=1 in the environment, the judge must refuse it without.
+#                                               `/* c2r-one-access: FUNCTION INSN|INSN */`: in gcc's assembly and in rustc's, at each
+#                                               level, FUNCTION reaches memory through its first argument once, by one of INSN;
+#                                               `/* c2r-many-access: FUNCTION */`: more than once (the check's control).
 
 # c2r_objects LIST OUT
 c2r_objects() {
@@ -48,6 +51,23 @@ c2r_weak_bodies() { awk '{ l[NR] = $0; if ($1 == "W") w[$2 ".c2r_weak"] = 1 } EN
 # mutants then prints it and is refused for what it does
 c2r_refused() { sed -n 's|^ */\* c2r-refused: \(.*\) \*/$|\1|p' "$root/test/core/kernel/object-$1.c"; }
 
+# c2r_accesses FUNCTION ASM: the instructions of FUNCTION in ASM (x86-64, AT&T's text) that reach memory through its first argument's
+# register, a word each
+c2r_accesses() { awk -v f="$1:" '$1 == f { on = 1; next } /^[A-Za-z_][A-Za-z0-9_.$]*:/ { on = 0 } on && $1 !~ /^[.#]/ && $1 !~ /^lea/ && /\(%rdi[,)]/ { print $1 }' "$2" | paste -sd' ' -; }
+
+# c2r_access_judge FIXTURE ASM WHO: the fixture's c2r-one-access and c2r-many-access lines held to ASM; the first fault printed, status 1
+c2r_access_judge() {
+  local f i a
+  while read -r f i; do
+    a=$(c2r_accesses "$f" "$2")
+    [ -n "$a" ] && [[ $a != *' '* ]] && [[ "|$i|" == *"|$a|"* ]] || { echo "$3's $f makes no single access ($i): ${a:-none found}"; return 1; }
+  done < <(sed -n 's|^ */\* c2r-one-access: \(.*\) \*/$|\1|p' "$1")
+  while read -r f; do
+    a=$(c2r_accesses "$f" "$2")
+    [[ $a == *' '* ]] || { echo "$3's $f, the control, does not make several accesses: ${a:-none found}"; return 1; }
+  done < <(sed -n 's|^ */\* c2r-many-access: \(.*\) \*/$|\1|p' "$1")
+}
+
 # c2r_object_judge D ID: D/ID.rs judged against the C's object: one line, status 0 when it passes
 c2r_object_judge() {
   local d=$1 id=$2 c=$root/test/core/kernel/object-$2 o=$1/$2.d w ok= links=() st opt
@@ -64,11 +84,14 @@ c2r_object_judge() {
   while IFS= read -r w; do grep -qF -- "$w" "$d/$id.rs" || { echo "the text holds no \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-text: \(.*\) \*/$|\1|p' "$c.c")
   while IFS= read -r w; do ! grep -qF -- "$w" "$d/$id.rs" || { echo "the text holds \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-no-text: \(.*\) \*/$|\1|p' "$c.c")
   "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -c "$c.c" -o "$o/c.o" && "$ARBACE_GCC" -std=gnu11 -w -c "$c.main.c" -o "$o/main.o" || { echo "gcc refuses the fixture"; return 1; }
+  # (limits-five-1224: one access where the fixture says so, read from the assembly; beside the object, as another --emit moves nothing in it)
+  "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -S "$c.c" -o "$o/c.s" && w=$(c2r_access_judge "$c.c" "$o/c.s" gcc) || { echo "${w:-gcc writes no assembly}"; return 1; }
   # (c-volatile-1222: a text with volatile accesses is built and run at opt-level 2 too, where rustc splits an access by bytes)
   for opt in 1 $(grep -q '_volatile(' "$d/$id.rs" && echo 2); do
   # (in $o: rustc writes the whole name of a long type beside its message, NAME.long-type-N.txt, where it stands)
-  (cd "$o" || exit; ulimit -v $((16 << 20)); timeout 300 "$ARBACE_RUSTC" --edition 2024 --crate-name "${id//-/_}" --crate-type lib --emit "obj=$o/rs.o" --target x86_64-alpine-linux-musl -C panic=abort \
+  (cd "$o" || exit; ulimit -v $((16 << 20)); timeout 300 "$ARBACE_RUSTC" --edition 2024 --crate-name "${id//-/_}" --crate-type lib --emit "obj=$o/rs.o,asm=$o/rs.s" --target x86_64-alpine-linux-musl -C panic=abort \
     -C codegen-units=1 -C opt-level=$opt -D unsafe_op_in_unsafe_fn "$d/$id.rs") > "$o/rustc.err" 2>&1 || { echo "rustc refuses it: $(grep -m1 '^error' "$o/rustc.err" | cut -c1-160)"; return 1; }
+  w=$(c2r_access_judge "$c.c" "$o/rs.s" "rustc at opt-level $opt") || { echo "$w"; return 1; }
   links=("$o/rs.o")
   if [ -f "$d/$id.shim.c" ]; then
     c2r_shim_used "$o/rs.o" "$d/$id.shim.c" > "$o/shim.c"

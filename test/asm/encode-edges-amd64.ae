@@ -4,7 +4,8 @@
 ;; each index but rsp at each scale, displacements around disp8 and disp32, immediates around imm8's and imm32's sign extension and
 ;; movabs, the 8-bit registers with and without REX (spl, sil, ah), shifts by 0, 1, 31, 63, SSE's and AVX's memory forms with the
 ;; high registers, cmpxchg, xadd and xchg locked at each width, lea at each scale, the short forms of rax. Each encoded as the
-;; emitter encodes (arbace.kernel.native.amd64's encode: the asm crop's matcher and encoder, a short branch relaxed) and held to
+;; emitter encodes (arbace.kernel.native.amd64's encode: the asm crop's matcher and encoder, a short branch relaxed, and the guard
+;; arbace.asm.amd64.fit: a value past its field refused, emit-imm-guard-1224, its control guard-off) and held to
 ;; the architecture's verdict (the SDM's operand and field rules; `:either` where llvm-mc takes what the ISA has no field for, as
 ;; a byte immediate it truncates, test/asm/limits/amd64.tsv): a word, or a refusal by name. Each word is judged after by x86i
 ;; (bin/repr-asm --arch amd64 encode-edges: its decode alone must be the matcher's MCInst, as the loader requires, and hold the
@@ -18,7 +19,8 @@
 ;;        text that does not read back to its form.
 ;;        encode-edges-amd64.ae --judge OUT [MUTANT]   the decode of OUT/decoded.tsv (x86i decode-hex of OUT/words.tsv) judged
 ;;        against OUT/expect.tsv; with MUTANT, the decode of words-mutant.tsv, each of its words a fault (the judge's control).
-(require '[arbace.repr.asm :as asm] '[arbace.asm.amd64.asm :as a] '[arbace.asm.amd64.obj] '[arbace.string :as str])
+(require '[arbace.repr.asm :as asm] '[arbace.asm.amd64.asm :as a] '[arbace.asm.amd64.obj] '[arbace.asm.amd64.fit :as fit]
+         '[arbace.string :as str])
 
 ;; the emitter's encoding (arbace.kernel.native.amd64's encode and mi-text, as written there; the emitter's namespace is not
 ;; loaded, so that the check's inputs are the asm crop's): the matcher and encoder, a short branch relaxed to its long form
@@ -27,6 +29,7 @@
   (let [r (a/assemble-one form 64 {})
         _ (when (or (:error r) (:unsupported r) (:wait r))
             (throw (ex-info (str "the encoder refused " (pr-str form) ": " (or (:error r) (:what r) "fwait")) {})))
+        _ (when-let [c (fit/cut form (:inst r))] (throw (ex-info (str "the encoder refused " (pr-str form) ": " c) {})))
         r (if (#{"JCC_1" "JMP_1"} (:inst r)) (relax-enc r 64) r)]
     {:inst (:inst r) :bytes (vec (:bytes r)) :fixups (vec (:fixups r)) :mi (vec (:mi r))}))
 (defn mi-text [inst mi]
@@ -207,11 +210,15 @@
                                                      (and (= e :ok) refused) "refused what the architecture gives"
                                                      (not back) "its text does not read back to its form"))
       ours (fn [{:keys [bytes refused]}] (if bytes (hexs bytes) (str "refused: " refused)))
+      ;; what the emitter does with the row (emit-imm-guard-1224): its bytes, or its refusal by the guard (arbace.asm.amd64.fit)
+      ;; or by the matcher and encoder
+      emitter (fn [{:keys [bytes refused]}] (cond bytes "encoded" (re-find #" is past " refused) "refused by the guard" :else "refused by the encoder"))
       enc (filter :bytes (map-indexed (fn [i x] (assoc x :id (inc i))) res))]
   (.mkdirs (java.io.File. (str out "/pack")))
   (spit (str out "/table.tsv")
-        (str "family\texpected\tours\ttext\tform\tnote\n"
-             (str/join (map (fn [x] (str (:fam x) "\t" (name (:e x)) "\t" (ours x) "\t" (str/replace (:text x) "\t" " ") "\t" (pr-str (:form x)) "\t" (or (:note x) "") "\n")) res))))
+        (str "family\texpected\tours\ttext\tform\tnote\temitter\n"
+             (str/join (map (fn [x] (str (:fam x) "\t" (name (:e x)) "\t" (ours x) "\t" (str/replace (:text x) "\t" " ") "\t" (pr-str (:form x)) "\t" (or (:note x) "")
+                                         "\t" (emitter x) "\n")) res))))
   ;; a locked row's prefix decoded apart (x86i's LOCK_PREFIX): the words are the instruction's without it, its place among the
   ;; legacy prefixes the encoder's (66 f0, where llvm-mc writes f0 66: either order is the same instruction)
   (let [unlock (fn [x bs] (if-let [k (and (map? (second (:form x))) (first (keep-indexed #(when (= 0xf0 (long %2)) %1) (take 4 bs))))]
@@ -239,8 +246,23 @@
                        (count (filter #(= :ok (:e %)) xs)) (count (filter #(= :refuse (:e %)) xs)) (count (filter #(= :either (:e %)) xs)))))
     (doseq [[b x] bads] (println (str "BAD " (:fam x) ": " b ": " (:text x) " -> " (ours x))))
     (println (str "encode-edges: " (count res) " rows, " (count enc) " encoded, " (count bads) " against the architecture"))
-    (shutdown-agents)
-    (System/exit (if (seq bads) 1 0)))))
+    (let [es (filter #(= :either (:e %)) res)]
+      (println (str "either: " (count es) " rows, the emitter's: "
+                    (str/join ", " (for [[k n] (sort-by key (frequencies (map emitter es)))] (str n " " k))))))
+    ;; the control guard-off: each row the guard refuses encoded with the guard off, and one of them with its value cut, read
+    ;; from its bytes (addl $4294967296, %eax: 05 and an imm32 of 0)
+    (let [gs (filter #(= "refused by the guard" (emitter %)) res)
+          off (binding [fit/*guard* false] (mapv #(try (:bytes (encode (:form %))) (catch Exception _ nil)) gs))
+          one '(addl (reg eax) (imm 4294967296))
+          ob (binding [fit/*guard* false] (try (:bytes (encode one)) (catch Exception _ nil)))
+          field (when (= 5 (count ob)) (reduce + (map-indexed (fn [i b] (bit-shift-left (long b) (* 8 i))) (drop 1 ob))))
+          on (try (encode one) nil (catch Exception x (.getMessage x)))
+          ok? (and (seq gs) (every? some? off) (= 0 field) on)]
+      (println (str (if ok? "   ok   " "   FAIL ") "control guard-off: " (count (filter some? off)) " of " (count gs)
+                    " rows the guard refuses encoded without it; addl $4294967296, %eax as " (if ob (hexs ob) "none")
+                    ", its imm32 " field ", and with the guard: " on))
+      (shutdown-agents)
+      (System/exit (if (or (seq bads) (not ok?)) 1 0))))))
 
 ;; ---- the judge: x86i's decode of each word alone ------------------------------------------------------------------------------
 (defn- width-of "The operand width an MCInst's name states (ADD32ri8 32, MOV8rr 8), 64 when none." ^long [^String inst]

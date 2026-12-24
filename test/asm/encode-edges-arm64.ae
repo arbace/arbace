@@ -3,7 +3,8 @@
 ;; each, negative and unaligned, its registers 0, 30 and 31 as SP and as XZR, its shifts at width-1, the bitfields to lsb+width =
 ;; 64, every logical immediate (5,334 of 64 bits, 1,302 of 32) and a sample of values that are none, every FP immediate (256) and
 ;; some that are none, the branches and ADR at their range's ends. Each encoded as the emitter encodes (arbace.repr.asm.arm64.enc,
-;; native.ae's encode-word), and held to what the architecture gives (the Arm ARM's field widths; `:either` where LLVM takes an
+;; native.ae's encode-word, with the guard arbace.repr.asm.arm64.fit: a 32-bit instruction's immediate past 32 bits refused,
+;; emit-imm-guard-1224, its control guard-off), and held to what the architecture gives (the Arm ARM's field widths; `:either` where LLVM takes an
 ;; alias, a negative add as a sub, an unscaled offset as LDUR): a word, or a refusal by name.
 ;;
 ;; Usage: encode-edges-arm64.ae OUT   writes OUT/table.tsv (FAMILY, EXPECTED, OURS, TEXT, FORM; OURS the word or `refused: ...`),
@@ -12,7 +13,7 @@
 ;;        when a row the architecture refuses is encoded, or one it gives is refused, or when the control is not caught: the
 ;;        radix rows (an FP immediate's spelling) read again under gnu/*fp-radix-mutant*, each must give another word or none.
 (require '[arbace.repr.asm :as asm] '[arbace.repr.asm.arm64.enc :as enc] '[arbace.repr.asm.arm64.lenc :as lenc] '[arbace.repr.asm.arm64.gnu :as gnu]
-         '[arbace.string :as str])
+         '[arbace.repr.asm.arm64.fit :as fit] '[arbace.string :as str])
 
 (defn r [s] (list 'reg (symbol s)))
 (defn X [n] (r (case n 31 "xzr" (str "x" n))))
@@ -33,8 +34,15 @@
 (def gnu-d {:arch :arm64 :syntax :gnu})
 (defn read1 [^String t] (first (asm/read-text (str t "\n") gnu-d)))
 (defn txt! "A row read from its text; `as`, a text too." [fam expect t & [note by as]] (row! fam expect (read1 t) note by (some-> as read1) t))
-(defn word-of "The form's word by enc (the emitter's) or, :lenc, by lenc (beyond Go's table: FP16, SVE)." [by form]
-  (long (:word (if (= by :lenc) (lenc/encode form) (enc/encode form)))))
+(defn word-of
+  "The form's word by enc and the guard (the emitter's encode-word: a 32-bit instruction's immediate past its 32 bits refused,
+  arbace.repr.asm.arm64.fit) or, :lenc, by lenc (beyond Go's table: FP16, SVE)."
+  [by form]
+  (if (= by :lenc)
+    (long (:word (lenc/encode form)))
+    (let [w (long (:word (enc/encode form)))]
+      (when-let [c (fit/cut form)] (throw (ex-info (str "the encoder refused " (pr-str form) ": " c) {})))
+      w)))
 
 ;; the architecture's sets, from its definitions (not from the encoder)
 (defn ones ^long [^long k] (if (= k 64) -1 (unchecked-dec (bit-shift-left 1 k))))
@@ -115,6 +123,8 @@
   (row! f :refuse (list 'ands SP (X 1) (imm 0xff))) (row! f :ok (list 'ands (X 31) (X 1) (imm 0xff)))
   (row! f :ok (list 'orr (X 0) (X 31) (imm 0xff))) (row! f :refuse (list 'orr (X 0) SP (imm 0xff)))
   (doseq [[R w] [[X 64] [W 32]]] (row! f :ok (list 'tst (R 1) (imm 1))) (row! f :refuse (list 'tst (R 1) (imm 0))))
+  ;; past 32 bits (emit-imm-guard-1224): the bits above all ones, the low 32 another value
+  (row! f :either (list 'tst (W 1) (imm -2147483649)) "LLVM's isLogicalImm: the bits above all ones, the low 32 0x7fffffff")
   (row! f :ok (list 'tst (X 1) (imm 64)) "the emitter's") (row! f :ok (list 'mov (X 0) (imm 0x5555555555555555)) "mov's bitmask alias"))
 
 (let [f "move-wide"]
@@ -123,7 +133,13 @@
       (row! f e (list op (X 0) (imm v))) (row! f e (list op (W 0) (imm v))))
     (doseq [[k e] [[0 :ok] [16 :ok] [32 :ok] [48 :ok] [64 :refuse] [8 :refuse] [-16 :refuse]]] (row! f e (list op (X 0) (imm 65535) (sh "lsl" k))))
     (doseq [[k e] [[16 :ok] [32 :refuse]]] (row! f e (list op (W 0) (imm 65535) (sh "lsl" k))))
-    (row! f :ok (list op (X 30) (imm 7))) (row! f :ok (list op (X 31) (imm 7))) (row! f :refuse (list op SP (imm 7)))))
+    (row! f :ok (list op (X 30) (imm 7))) (row! f :ok (list op (X 31) (imm 7))) (row! f :refuse (list op SP (imm 7))))
+  ;; mov's MOVZ and MOVN aliases of 32 bits (emit-imm-guard-1224): a value in 32 bits, signed or unsigned; past them LLVM's
+  ;; AArch64_AM::isMOVZMovAlias takes the low 32 bits
+  (doseq [v [65536 4294967295 -1 -2147483648 0x7fff0000]] (row! f :ok (list 'mov (W 0) (imm v))))
+  (doseq [v [4294967296 -2147483649 0x1ffff0000 -4294967296]]
+    (row! f :either (list 'mov (W 0) (imm v)) "the MOVZ and MOVN aliases: LLVM takes the low 32 bits (AArch64_AM::isMOVZMovAlias)"))
+  (doseq [v [4294967296 -2147483649 0x7fff00000000]] (row! f :ok (list 'mov (X 0) (imm v)))))
 
 (let [f "shift-imm"]
   (doseq [op ['lsl 'lsr 'asr 'ror], [R w] [[X 64] [W 32]]]
@@ -280,11 +296,14 @@
       bad (fn [{:keys [e word refused as as-word]}] (cond (and (= e :refuse) word) "encoded what the architecture refuses"
                                                          (and as (not= word as-word)) (str "not the word of " (gnu/insn-text as))
                                                (and (= e :ok) refused) "refused what the architecture gives"))
-      ours (fn [{:keys [word refused]}] (if word (format "%08x" word) (str "refused: " refused)))]
+      ours (fn [{:keys [word refused]}] (if word (format "%08x" word) (str "refused: " refused)))
+      ;; what the emitter does with the row (emit-imm-guard-1224): its word, or its refusal by the guard or by the encoder
+      emitter (fn [{:keys [word refused]}] (cond word "encoded" (re-find #" is past " refused) "refused by the guard" :else "refused by the encoder"))]
   (.mkdirs (java.io.File. (str out "/pack")))
   (spit (str out "/table.tsv")
-        (str "family\texpected\tours\ttext\tform\tnote\n"
-             (str/join (map (fn [x] (str (:fam x) "\t" (name (:e x)) "\t" (ours x) "\t" (str/replace (:text x) "\t" " ") "\t" (pr-str (:form x)) "\t" (or (:note x) "") "\n")) res))))
+        (str "family\texpected\tours\ttext\tform\tnote\temitter\n"
+             (str/join (map (fn [x] (str (:fam x) "\t" (name (:e x)) "\t" (ours x) "\t" (str/replace (:text x) "\t" " ") "\t" (pr-str (:form x)) "\t" (or (:note x) "")
+                                         "\t" (emitter x) "\n")) res))))
   ;; a row with `as` by its float's form (the same word, judged above): a64i's lowering takes a float, not (hex N WIDTH)
   (spit (str out "/words.tsv") (str/join (map (fn [x] (str "0\t" (format "%08x" (:word x)) "\t" (pr-str (or (:as x) (:form x))) "\n")) (filter :word res))))
   (doseq [[fam xs] (group-by :fam res)]
@@ -304,13 +323,27 @@
                        (count (filter #(= :ok (:e %)) xs)) (count (filter #(= :refuse (:e %)) xs)) (count (filter #(= :either (:e %)) xs)))))
     (doseq [[b x] bads] (println (str "BAD " (:fam x) ": " b ": " (:text x) " -> " (ours x))))
     (println (str "encode-edges: " (count res) " rows, " (count (filter :word res)) " encoded, " (count bads) " against the architecture"))
+    (let [es (filter #(= :either (:e %)) res)]
+      (println (str "either: " (count es) " rows, the emitter's: "
+                    (str/join ", " (for [[k n] (sort-by key (frequencies (map emitter es)))] (str n " " k))))))
     ;; the control: the control's radix rows read again with no spelling kept (gnu/*fp-radix-mutant*, an integer as the integer),
     ;; each must give another word than its float's, or one where the architecture refuses, or none where it gives one
     (let [cs (filter #(some-> ^String (:note %) (.startsWith "the control's")) res)
           caught (doall (filter (fn [x] (let [m (binding [gnu/*fp-radix-mutant* true] (read1 (:src x))) w (:word (enc1 (:by x) m))]
                                           (if (= :refuse (:e x)) w (or (nil? w) (not= w (:as-word x))))))
                                 cs))
-          ok? (and (seq cs) (= (count cs) (count caught)))]
+          ok? (and (seq cs) (= (count cs) (count caught)))
+          ;; the control guard-off: each row the guard refuses encoded with the guard off, and one of them with its value cut
+          ;; (mov w0, #4294967296 as movz w0, #0: 0x52800000)
+          gs (filter #(= "refused by the guard" (emitter %)) res)
+          off (binding [fit/*guard* false] (mapv #(:word (enc1 (:by %) (:form %))) gs))
+          one (list 'mov (W 0) (imm 4294967296))
+          ow (binding [fit/*guard* false] (:word (enc1 nil one)))
+          on (:refused (enc1 nil one))
+          g-ok? (and (seq gs) (every? some? off) (= 0x52800000 ow) on)]
       (println (str (if ok? "   ok   " "   FAIL ") "control fp-radix-mutant: " (count caught) " of " (count cs) " radix rows caught under gnu/*fp-radix-mutant*"))
+      (println (str (if g-ok? "   ok   " "   FAIL ") "control guard-off: " (count (filter some? off)) " of " (count gs)
+                    " rows the guard refuses encoded without it; mov w0, #4294967296 as " (if ow (format "%08x" ow) "none")
+                    " (movz w0, #0), and with the guard: " on))
       (shutdown-agents)
-      (System/exit (if (or (seq bads) (not ok?)) 1 0)))))
+      (System/exit (if (or (seq bads) (not ok?) (not g-ok?)) 1 0)))))
