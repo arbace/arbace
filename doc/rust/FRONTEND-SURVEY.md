@@ -9644,8 +9644,8 @@ fragment and numbers all of them by fragment, then text (`number-defs!`); mono.a
 of source lines (`derive-item?`) is gone. The crates of std (core-check, `:rf-order`) keep their own numbering of impls, which holds what a program does
 not need: a macro known only once another call is expanded is put off after all others.
 
-With it: an inline const in a closure was no expression (`|x| x + const { 6 }`, `offset_of!` in a closure), refused; it is built now, one of a generic
-function's parameters still refused in a run with no record, as in the function itself. And a struct's last field
+With it: an inline const in a closure was no expression (`|x| x + const { 6 }`, `offset_of!` in a closure), refused; it is built now. One
+that needs a generic function's parameter stops the run by name ("no body for f::{closure#0}::<u8>"), in a run with no record in the function itself too. And a struct's last field
 of a `?Sized` type is Sized where its declaration's bounds make it so by a supertrait (`T: ?Sized + Clone`), so its fields' order is rustc's.
 And a record names a type in a method's block by its DefId's path (`{impl#0}::go::Y#2`), which mono compared with the printed one (`S::go::Y{2}`): "no
 layout" for the second of two such types; `raw-path` writes rustc's.
