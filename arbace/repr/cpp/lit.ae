@@ -261,6 +261,30 @@
             u (.unscaledValue bd)]
         (if (pos? sc) [u (.pow BigInteger/TEN sc)] [(.multiply u (.pow BigInteger/TEN (int (- sc)))) BigInteger/ONE])))))
 
+(defn- clamp-body
+  "A floating literal's text (no suffix, no separators) with a place past every type's range read as one just past it, the same
+  infinity or zero in every type (__float128's largest place 2^16384, near 1.19e4932, its least denormal 2^-16494, near 6.5e-4966),
+  and a zero mantissa as 0 whatever its exponent; the place from the mantissa's first nonzero digit and the exponent, read whole
+  (a BigInteger: `1e3000000000`, past int's range, had thrown in BigDecimal's reading), so that exact-value builds no power of ten
+  or two past the range. (cpp-silent-1224, a9a3's F1 and its follow-up: 1e1000000000L had overflowed a BigInteger, 0x1p100000000L
+  built 2^100000000 exactly.)"
+  ^String [^String body]
+  (let [hex? (re-find #"^0[xX]" body)
+        [_ ip fp e] (if hex?
+                      (re-matches #"0[xX]([0-9a-fA-F]*)\.?([0-9a-fA-F]*)[pP]([+-]?[0-9]+)" body)
+                      (re-matches #"([0-9]*)\.?([0-9]*)(?:[eE]([+-]?[0-9]+))?" body))
+        ds (str ip fp)
+        k (count (take-while #(= \0 %) ds))]
+    (if (= k (count ds))
+      (if hex? "0x0p0" "0.0")
+      (let [ex (BigInteger. (str/replace (or e "0") "+" ""))
+            ;; the place of the first nonzero digit: a hexadecimal digit's 4 bits, a decimal's power of ten
+            pl (.add ex (BigInteger/valueOf (if hex? (* 4 (- (count ip) k)) (- (count ip) k 1))))
+            [hi lo] (if hex? [16500 -16600] [5100 -5100])]
+        (cond (pos? (.compareTo pl (BigInteger/valueOf hi))) (if hex? "0x1p16500" "1e5100")
+              (neg? (.compareTo pl (BigInteger/valueOf lo))) (if hex? "0x1p-16600" "1e-5100")
+              :else body)))))
+
 (defn- round-to
   "The rational n/d (positive) rounded to `prec` significant bits, ties to even: [significand exponent], the value
   significand * 2^exponent."
@@ -361,13 +385,8 @@
                   "f128" "_Float128" "f32x" "_Float32x" "f64x" "_Float64x" "q" "__float128" "w" "long double" nil)
                 (case sf "" "double" "f" "float" "l" "long double" "f16" "_Float16" "bf16" "__bf16" "f128" "__float128" "q" "__float128" "w" "long double" nil))]
         (when t
-          (let [;; (cpp-silent-1224, a9a3's F1: a decimal exponent beyond every type's range, __float128's least denormal near
-                ;; 6.5e-4966 and its largest near 1.19e4932, read as 1e5100 or 1e-5100, the same infinity or zero in every type;
-                ;; before, 10^|exponent| built exactly: 1e1000000000L a BigInteger overflow, 1e100000L a second's work)
-                body (if (re-find #"^0[xX]" body)
-                       body
-                       (let [bd (BigDecimal. body) x (- (.precision bd) (.scale bd) 1)]
-                         (cond (> x 5100) "1e5100" (< x -5100) "1e-5100" :else body)))
+          (let [;; (cpp-silent-1224: a place past every type's range clamped, clamp-body)
+                body (clamp-body body)
                 [n d] (exact-value body)]
             (case t
               ("double" "_Float64" "_Float32x")

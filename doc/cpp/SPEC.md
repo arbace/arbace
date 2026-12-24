@@ -1170,7 +1170,9 @@ as recommended, not ruled by the user. Of an explicit specialization, the attrib
 (`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
 "duplicate case value" or, the later label a GNU range, "duplicate (or overlapping) case value". `__builtin_add_overflow` and its
 siblings over `__int128` operands or results, which g++ and clang take, are refused by name, a stated limit (operands and results
-of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses and clang takes, is refused too, as is an enumeration's.
+of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses and clang takes, is refused too, as is an enumeration's. The rows of
+`test/cpp/selftest/silent-defaults.sh` link `silent/rt-stub.c`, whose `__cxa_throw` aborts: a throw, and a cleanup run as one
+unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 4`, `caught 5`, `end`).
 
 ## 16. Coverage
 

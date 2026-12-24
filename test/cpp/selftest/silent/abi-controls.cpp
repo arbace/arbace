@@ -1,6 +1,8 @@
 // the calling convention's other paths (abi-x87-noclass's controls): __int128 arguments two integer registers each, or the stack when
 // one register is left (then a later eightbyte still in a register); a long double class by value as an argument (MEMORY, byval);
 // a class of two integer eightbytes returned in two registers; a class of padding alone ignored
+// The .sig and .out clang++ 23's and g++ 15.2's (the queue's e.txt: the five definitions, clang naming the byval types %struct.P
+// and %struct.L where the route writes their 16 bytes, [16 x i8]; both run 15 28 2.5 9 9)
 #include <stdio.h>
 struct L { long double x; };
 struct P { long a, b; };
