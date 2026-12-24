@@ -38253,6 +38253,26 @@ What the templates leave here is a measure for whoever writes them, not a cure o
 and flat.store-bits). Failing first: the 20 lines "no record" and both controls (18:19 UTC); after, passed (18:20-18:21), and the
 mutant holding without bin's control to another rise's words (refused-load) fails by that control.
 
+### 58.7 The functions left to the evaluator, by name (native-refused-count-1224)
+
+A function the emitter refuses (`refused`), the loader refuses (`refused-load`) or an entry turns away (`refused-entry`) runs
+whole on the evaluator, and its output is the evaluator's, so the comparison of outputs does not see it. `nf_not_native REPORT`
+says a report's such functions, a word per verdict with each function by name and its reason, `not-native:VERDICT N (NAME: WHY;
+...)` (a reason's `;` written `,`, its parentheses `[]`), and nothing when all are native; `nf_stated REPORT STATED` holds that
+to a statement, the names and reasons compared, not the count alone, so that a count that stays 1 while the function changes
+fails. The holds, each failing on one function refused whole (`emit --refuse`, the evaluator's output all the same) before it:
+
+- llvm-native's rows and --runtime's: none, unless the list's line `ID not-native:...` states them (no row states any today);
+  the control, llvm-bits's image again with the first function its run entered refused (`__libc_start_main`, 2026-12-24);
+- native-sample's eleven judged rows: none; the control, native-sample's image again with `main` refused;
+- mlir-flat's `run LIST native`: none, a random program stating nothing; the control, the first program's image with `main`
+  refused;
+- managed-wasm's run of managed-wasm.txt (and its sample): no unit refused, each named by its module (`mw_left`; its census, 78
+  units compiled of 78); the control, managed-wasm-call.wast's first unit marked refused (`MW_REFUSE=1`), every row the
+  evaluator's. An `--only` list's run (wasm-diff's random scripts) is not held.
+
+Built as recommended, not ruled by the user: the managed-wasm hold, by unit and not by function, the compiler refusing units.
+
 ## 59. Real programs' IR through the direct emission (llvm-direct-real-1223)
 
 §57's IR (clang 23.1.5 at the pin, mach-real-clang's flags; floats.c, the three spins, zlib 1.2.11 and Lua 5.4.4) taken by the

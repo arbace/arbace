@@ -93,6 +93,13 @@ mw_run() {
   mw_scripts "$only" "$w" || exit 1
   MANAGEDC_MUTANT=$emut mw_tool emit "$root" "$w/src" arbace/mcwasm "$w/emit.list" > "$w/emit.log" || mw_die "the units not emitted" "$w/emit.log"
   cat "$w/emit.log"
+  # MW_REFUSE=1, a control (native-refused-count-1224): the first unit compiled marked refused, as the compiler's refusal leaves it,
+  # so that the driver gives it to the evaluator
+  if [ -n "${MW_REFUSE:-}" ]; then
+    local u; u=$(awk -F'\t' '$3 == "ok" { print FILENAME; exit }' "$w"/src/*.unit)
+    [ -n "$u" ] || mw_die "MW_REFUSE: no unit compiled to refuse"
+    awk -F'\t' -v OFS='\t' '{ $3 = "refused by MW_REFUSE (a control)" } 1' "$u" > "$u.new" && mv "$u.new" "$u"
+  fi
   mw_build "$w"
   # the compiled driver: the refused units given to the evaluator; the evaluator's driver: every unit
   c=$w/compiled e=$w/evaluator; mkdir -p "$c" "$e"
@@ -116,6 +123,21 @@ mw_run() {
   echo "$bad" > "$w/bad"
 }
 
+
+# mw_left W: W's units the compiler refused, which the evaluator runs, the rows the same (native-refused-count-1224): a line each,
+# "WASM: WHY", WASM the module's file; mw_left_none W fails naming each, a run of managed-wasm.txt's scripts refusing none
+# (built as recommended, not ruled by the user: its census, 78 units compiled of 78, 2026-12-24)
+mw_left() {
+  local nm core st
+  while IFS=$'\t' read -r nm _ core; do
+    st=$(cut -f3 "$1/src/$nm.unit")
+    [ "$st" = ok ] || printf '%s: %s\n' "$(awk -F'\t' -v c="$core" '$2 == c { n = $1; sub(/.*\//, "", n); print n; exit }' "$1/units.list")" "$st"
+  done < "$1/emit.list"
+}
+mw_left_none() {
+  local l; l=$(mw_left "$1")
+  [ -z "$l" ] || { sed 's/^/   FAIL managed-wasm: a unit left to the evaluator: /' <<< "$l"; return 1; }
+}
 mw_only() { case $1 in /*) echo "$1" ;; *) echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" ;; esac; }
 
 mw_census() {
@@ -134,10 +156,21 @@ case ${1:-} in
        r=${MANAGED_WASM_RUN:-run}; mw_run "$r" "$only" "${MANAGEDC_MUTANT:-}"
        # (no unit compiled: the evaluator beside itself)
        cat "$out/$r"/src/*.unit 2> /dev/null | awk -F'\t' '$3 == "ok" { n++ } END { if (!n) print "   FAIL managed-wasm: no unit compiled, nothing judged"; exit !n }' || exit 1
+       # managed-wasm.txt's own run: no unit left to the evaluator (another list's, wasm-diff's random scripts, may leave some)
+       [ "${2:-}" = --only ] || mw_left_none "$out/$r" || exit 1
        [ "$(cat "$out/$r/bad")" = 0 ] ;;
   sample)
     mw_run run "$root/test/core/kernel/managed-wasm.txt"; rc=0
     [ "$(cat "$out/run/bad")" = 0 ] || { echo "   FAIL the compiled driver's verdicts not the evaluator's"; rc=1; }
+    mw_left_none "$out/run" || rc=1
+    # the hold's control (native-refused-count-1224): managed-wasm-call.wast's first unit refused (MW_REFUSE), run: the rows the
+    # evaluator's, and the hold names the unit
+    echo test/core/kernel/managed-wasm-call.wast > "$out/refuse.txt"
+    MW_REFUSE=1 mw_run refuse "$out/refuse.txt"
+    if [ "$(cat "$out/refuse/bad")" = 0 ] && l=$(mw_left "$out/refuse") && [ "$(grep -c . <<< "$l")" = 1 ] && ! x=$(mw_left_none "$out/refuse"); then
+      echo "   ok   one unit refused: every row the evaluator's, the hold names it: $l"
+    else echo "   FAIL one unit refused: $(cat "$out/refuse/bad") rows not the evaluator's, the hold: ${l:-none}"; rc=1; fi
+    rm -rf "$out/refuse"
     # the controls: each mutant over the script that reaches it must give other verdicts
     while read -r mut script why; do
       echo "test/core/kernel/$script" > "$out/control.txt"

@@ -2334,7 +2334,7 @@ nat_records_rows() {
 }
 
 run_native_sample() {
-  local dir=$root/test/core/kernel nw=$work/native-sample n=0 bad=0 f a ev nat r why isa=$native_isa only= decode=
+  local dir=$root/test/core/kernel nw=$work/native-sample n=0 bad=0 f a ev nat r why isa=$native_isa only= decode= left
   while [ $# -gt 0 ]; do
     case $1 in
       --isa) isa=$2; shift 2 ;;
@@ -2363,6 +2363,7 @@ run_native_sample() {
   rm -rf "$nw"; mkdir -p "$nw"
   local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad nat_spin_n nat_spin_bad nat_yield_n nat_yield_bad nat_slabs_n nat_slabs_bad nat_known_n nat_known_bad
   . "$root/bin/lib/core/regs"
+  . "$root/bin/lib/core/native-floor" || return 1   # nf_stated (native-refused-count-1224)
   if [ "$only" = seal ]; then
     nat_seal_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the binary images alone: $nat_seal_n judged, $nat_seal_bad failed"; [ $nat_seal_bad = 0 ]; return
@@ -2418,10 +2419,10 @@ run_native_sample() {
     [ "$a" = - ] && a=
     ev=$(nat_one 60 "$dir/$f.core" $a | cut -f1-4)
     nat=$(nat_one 60 --native "$nw/$f.img" --native-report "$nw/$f-$a.report" "$dir/$f.core" $a | cut -f1-4)
-    n=$((n + 1))
+    n=$((n + 1)); left=$(nf_stated "$nw/$f-$a.report" "")   # none left to the evaluator (native-refused-count-1224)
     # J and V print their sums (review 805's L1): the judge compares those lines' digest, not a 7-bit status alone
-    if [ "$nat" = "$ev" ] && { [ "$a" != J ] && [ "$a" != V ] || [ "$(cut -f3 <<< "$ev")" -gt 0 ]; }; then echo "   ok   $f ${a:--}: native as the evaluator: status $(cut -f1 <<< "$ev")$( [ "$(cut -f3 <<< "$ev")" -gt 0 ] && echo ", $(cut -f3 <<< "$ev") bytes out, $(cut -c1-12 <<< "$(cut -f2 <<< "$ev")")")$( [ -n "$(cut -f4 <<< "$ev")" ] && echo ", $(cut -f4 <<< "$ev")")"
-    else echo "   FAIL $f ${a:--}: native $(tr '\t' ' ' <<< "$nat"); the evaluator $(tr '\t' ' ' <<< "$ev")"; bad=$((bad + 1)); fi
+    if [ "$nat" = "$ev" ] && [ "$left" = held ] && { [ "$a" != J ] && [ "$a" != V ] || [ "$(cut -f3 <<< "$ev")" -gt 0 ]; }; then echo "   ok   $f ${a:--}: native as the evaluator: status $(cut -f1 <<< "$ev")$( [ "$(cut -f3 <<< "$ev")" -gt 0 ] && echo ", $(cut -f3 <<< "$ev") bytes out, $(cut -c1-12 <<< "$(cut -f2 <<< "$ev")")")$( [ -n "$(cut -f4 <<< "$ev")" ] && echo ", $(cut -f4 <<< "$ev")"), none left to the evaluator"
+    else echo "   FAIL $f ${a:--}: native $(tr '\t' ' ' <<< "$nat"); the evaluator $(tr '\t' ' ' <<< "$ev"); $left"; bad=$((bad + 1)); fi
   done <<'EOF2'
 c-sample -
 native-sample -
@@ -2465,6 +2466,16 @@ EOF2
   if [ "$(grep -c '; [01] entries, [01] steps (\(core.return(ret) 1\)\?);' <<< "$r")" = 4 ] && ! grep -q '^bits63: .*num\.' <<< "$r"; then
     echo "   ok   edges: fill6, copy200, bits63 and wmask127 native, no operation their step: $(cut -d';' -f1 <<< "$r" | tr '\n' ' ')"
   else echo "   FAIL edges: $(tr '\n' ' ' <<< "$r")"; bad=$((bad + 1)); fi
+  # control: one function refused (native-refused-count-1224): native-sample's image emitted again with the first function its run
+  # with no argument entered from Go refused whole (emit --refuse); its run is the evaluator's (the fallback), and the judged row's
+  # own hold (nf_stated) names the function
+  n=$((n + 1)); r=$(awk -F'\t' '$1 != -1 && $3 == "native" && $4 !~ /; 0 entries/ { print $2; exit }' "$nw/native-sample-.report")
+  if [ -n "$r" ] && arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/refuse.img" --isa $isa --refuse "$r" > "$nw/refuse.log" 2>&1; then
+    ev=$(nat_one 60 "$dir/native-sample.core" | cut -f1-4)
+    nat=$(nat_one 60 --native "$nw/refuse.img" --native-report "$nw/refuse.report" "$dir/native-sample.core" | cut -f1-4)
+    if [ "$nat" = "$ev" ] && ! left=$(nf_stated "$nw/refuse.report" ""); then echo "   ok   control one function refused ($r): the evaluator's run, the row's hold says: $left"
+    else echo "   FAIL control one function refused ($r): native $(tr '\t' ' ' <<< "$nat"), the evaluator $(tr '\t' ' ' <<< "$ev"); the hold: $left"; bad=$((bad + 1)); fi
+  else echo "   FAIL control one function refused: not planted (${r:-no function entered}): $(tail -1 "$nw/refuse.log" 2>&1)"; bad=$((bad + 1)); fi
   # control: num.int out of the template set, with the fallback off (CR12-P6 (a)): its units refused whole (fctl's first
   # refusal its long double addition's, a num.int the templates leave to its step, queue 692)
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/without.img" --isa $isa --without bin --no-fallback || return 1
