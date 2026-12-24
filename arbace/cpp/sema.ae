@@ -3118,13 +3118,29 @@
                   ;; makes it not satisfied -- decltype-of with no flag gives a stand-in type, on which `!same<Foo<T>, long>`
                   ;; had been true for a T without foo; and in the code generator a disjunction's first operand whose
                   ;; substitution fails is not satisfied, the second then deciding, `(T::v > 0) || (sizeof(T) == 4)` of an
-                  ;; int satisfied; the checker's such failure still the whole constraint's, its explanation kept)
+                  ;; int satisfied; the checker's rule for a disjunction the clause below)
                   ((fn sat [n]
                      (let [k (:kind n)]
                        (cond (#{"ParenExpr" "ExprWithCleanups"} k) (sat (first (kids n)))
+                             ;; (cpp-diff-3-1223, the checker: each operand of a disjunction a constraint of its own, its failure
+                             ;; explained, doubted or reported as a whole constraint's is; satisfied by the one that surely is,
+                             ;; else the doubts of both the disjunction's, and their explanations as GCC's: at depth 1 a note alone, "no operand
+                             ;; of the disjunction is satisfied", the operands' errors at -fconcepts-diagnostics-depth=2 or more)
+                             (and (checking?) (= "BinaryOperator" k) (= "||" (:opcode n)))
+                             (let [asked *cx-constraint-explain* doubts *constraint-doubt*
+                                   own (fn [x] (let [d (atom false) ex (when asked (atom []))
+                                                     v (binding [*constraint-doubt* d *cx-constraint-explain* ex *constraint-depth* (dec (long *constraint-depth*))]
+                                                         (constraint-satisfied? scope x))]
+                                                 {:v (boolean v) :d @d :ex (some-> ex deref)}))
+                                   sure? (fn [r] (and (:v r) (not (:d r))))
+                                   a (own (first (kids n)))
+                                   b (when-not (sure? a) (own (second (kids n))))]
+                               (cond (or (sure? a) (sure? b)) true
+                                     (or (:d a) (:d b)) (do (when doubts (reset! doubts true)) (or (:v a) (:v b)))
+                                     :else (do (when (and asked (>= (long *concepts-diag-depth*) 2)) (swap! asked into (concat (:ex a) (:ex b)))) false)))
                              (and (= "BinaryOperator" k) (#{"&&" "||"} (:opcode n)))
                              (let [[a b] (kids n)
-                                   va (if (and (= "||" (:opcode n)) (not (checking?)))
+                                   va (if (= "||" (:opcode n))
                                         (try (sat a)
                                              (catch arbace.lang.ExceptionInfo x
                                                (if (or (= :depth (:codegen/refused (ex-data x)))
