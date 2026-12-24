@@ -400,25 +400,49 @@ among the probes and files with Chez's dumps (they agree: the probes' polar numb
 
 ## 13. (chezscheme)'s printer parameters
 
-si's printer (go/arbace/scm's `WriteValue`) reads none of Chez's printer limits. `print-radix`, `print-length`, `print-level` and
-`print-vector-length` take Chez's values (a radix 2 to 36; `#f` or a count; any value, kept as a boolean), and a print they would
+si's printer (go/arbace/scm's `WriteValue`) honours `print-radix` and `print-vector-length` as Chez 10.3.0 does (scheme-params-1224,
+the row `si/chez-printer-params`, its golden Chez's own output): under a radix `write` gives each number, and each element of a
+bytevector, fxvector or flvector, with its prefix (`#b`, `#o`, `#x`, else `#36r`; a flonum with no exponent
+above radix 10, however many digits, as `number->string`; none before an infinity or a NaN, nor before a complex
+number that begins with one) and `display` its digits alone; under `print-vector-length` `write` gives a vector's length and its last
+run once (`#5(1 2 3)`, `#2vu8(1)`, `#0()`), `display` the whole vector. The two are the runtime's own state, set by the parameter's
+filter (`$print-check!` with a name and a value), so every printer of si sees them, R7RS's too.
+
+It reads neither of Chez's two limits. `print-length` and `print-level` take Chez's values (`#f` or a count), and a print they would
 change is refused by name, an `&assertion` whose who is the limit and whose message is "si's printer does not carry this limit":
-a list, vector or bytevector longer than `print-length`; one nested deeper than `print-level` (the outermost at depth 1; an empty
-vector or bytevector there is printed, as Chez prints it); any vector or bytevector under `print-vector-length` (Chez writes
-`#2vu8(1)` for `(bytevector 1 1)`). These three are `write`'s alone: `display` (and `~a`) prints in full under them, as Chez's
-does (main's reading against the pinned Chez, F1, F2). Under `print-radix`, an exact
-number written (displayed: one whose digits differ), a bytevector with such a byte, and any inexact number. A box's content is
+a list, vector or bytevector longer than `print-length` (under `print-vector-length` the elements written count, `#3(17)` one); one nested deeper than `print-level` (the outermost at depth 1; an empty
+vector or bytevector there is printed, as Chez prints it; a box counts). They are `write`'s alone: `display` (and `~a`) prints in
+full under them, as Chez's does (main's reading against the pinned Chez, F1, F2). A box's content is
 checked one level down, and a sublist shared by two places is checked at each (crops-silent-1223 and its review's T3 and T4).
 The check is the runtime's: (rnrs)'s `write`, `display` and `put-datum`, and so `format`, `printf`,
-`fprintf` and `pretty-print`, call (chezscheme)'s `check-print` before they print once one of the four parameters has been given
+`fprintf` and `pretty-print`, call (chezscheme)'s `check-print` before they print once one of the two has been given
 a value other than its default (`$print-check!`, a primitive of `(psyntax system $all)`); a program that never sets one prints at
-no cost (400,000 interpreted calls of `write` and `display`: 66 ms; once a limit has been set, each print looks the four up,
-about 2 µs a call), and (chezscheme) exports (rnrs)'s own printers, so the two libraries' printers import side by side (the
+no cost, and (chezscheme) exports (rnrs)'s own printers, so the two libraries' printers import side by side (the
 review's T1 and T2).
+
+A box of (chezscheme) is written `#&v`, `equal?` and `equal-hash` go by what it holds, and `record?` is `#f` of it (it is a record of
+si's underneath: `record-rtd` of one names it `not a non-opaque record instance`, Chez `not a record`). The reader takes no `#&`, by name.
+
+The parameters of the reader, `eval` and `gensym` (row `si/chez-reader-eval-params`, Chez's output): under `(case-sensitive #f)` `read` and
+`get-datum` fold a port's data as `#!fold-case` does (`#!no-fold-case` in the text wins; printing does not change); `eval` calls
+`current-eval`'s procedure with its own arguments; `(gensym)` is named by `gensym-prefix` (any value, displayed) and `gensym-count`,
+which it advances. Named limit: si names a gensym when it is made, Chez when its name is first asked, so the numbers differ where a
+program makes several and asks for their names in another order, or reads the count in between.
+A second named limit, older than these and of every parameter and generative record type of (chezscheme): in a program compiled ahead of
+time, the code `eval` runs in its default environment sees a second instance of the library, so a parameter the program set has its
+default there (`(gensym-count 50)`, then `(eval '(gensym-count))` 0; interpreted 50, as Chez). `print-radix`, `print-vector-length` and
+`case-sensitive` are the runtime's own state and a box's type is one by name, so these hold in both.
+
+`pretty-print` writes one line, whatever its length (as before). `pretty-line-length`, `pretty-one-line-limit`, `pretty-initial-indent`,
+`pretty-standard-indent` and `pretty-maximum-lines` take Chez's values; under a value other than the default, a text too long for one
+line there is refused by the parameter's name (built as recommended, not ruled by the user).
+
+`call/1cc`'s continuation is one-shot: entered after its call has returned, or a second time, it raises Chez's `attempt to invoke shot
+one-shot continuation`. si does not call its procedure in tail position, so a loop through `call/1cc` keeps a frame a turn.
 
 Named limits, not refused: `print-gensym` and `print-brackets` are parameters si's printer does not read (a gensym is written
 with its unique name, `pretty-print` writes parentheses); R7RS's printers ((scheme write)'s `write`, `display`, `write-shared`,
-`write-simple`) do not call the check; a box is printed as si's record of it, not Chez's `#&`; a record's fields are not
+`write-simple`) do not call the check of the two limits; a record's fields are not
 walked. Rows: `si/print-limits` (each limit, Chez's answer beside each line) and `si/chez-rnrs-printers` (the T1 imports).
 
 ## 14. Immutable objects, fxvectors and flvectors (crops-silent-3, scheme-display-1223)
@@ -571,7 +595,7 @@ scheme-format-1223, built as recommended, not ruled by the user; each golden Che
   #<`. From text that is no port (a program's source), no `&who` and `#f`.
 - Rows `si/format-indirect` (format-indirect.chez) and `si/fmt-edges` (fmt-edges.chez). Named limits, the goldens holding si's
   line: si has no `&continuation` (Chez lists it after `&irritants`); si's reader takes no `|...|` inside a symbol, Chez's
-  extension, so `abc|def` reads as one symbol where Chez's read ends in its escape (`unexpected end-of-file reading symbol`).
+  extension (`a|B|C` is aBC, `|a|b` ab), and refuses it by name since scheme-params-1224: `a|B|C` had been a symbol with its bars, `|a|b` two.
 
 The review's cases (sfmt-review.chez, Chez 10.3.0; row `si/sfmt-review`), built as recommended, not ruled by the user:
 
@@ -589,8 +613,8 @@ The review's cases (sfmt-review.chez, Chez 10.3.0; row `si/sfmt-review`), built 
   past six elements ends in ` ...`, `(0 1 2 3 4 5 ...)`, an improper tail after the sixth kept, `(1 2 3 4 5 6 . 7)`; one nested
   deeper than three levels is its opener, `...` and its closer, `(1 (2 (3 (...))))`, `#(#(#(...)))` (the irritants' list the first
   level of `with irritants`); strings are whole. si's own errors' texts too: `10 is not a valid index for
-  `#(0 0 0 0 0 0 ...)`. Unit rows TestConditionMessageCut, TestConditionMessageCutDisplay. `write` elsewhere is whole. Named
-  limit: a box is a record of si's, written `#[box-type 1]`, where Chez's `#&1`, cut `#&#&#&#&...`; the row holds si's line.
+  `#(0 0 0 0 0 0 ...)`. Unit rows TestConditionMessageCut, TestConditionMessageCutDisplay. `write` elsewhere is whole. A box is
+  cut the same way, `#&#&#&#&...` (scheme-params-1224).
 - A read error in a program's own source (`ReadProgram`, before the program runs) is reported as an uncaught condition, status
   255, never a Go panic (row `si/source-read-error`): no `&who` and `#f`, the position counted from the end of the datum before it
   (Chez's `at line L, char C of FILE`, its load's form, a named limit).
@@ -626,18 +650,24 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   `invalid boolean #tru ` (the delimiter); after a whole boolean, `#t1` and `#true1`, `invalid delimiter 1 for boolean`; `#abc`
   `invalid sharp-sign prefix #a`. Positions after `unget-char`, `peek-char`, `set-port-position!`, `get-line`, `get-string-n`, a
   `#;` comment and non-ASCII text are Chez's.
-- Named limits, the row holding si's line: `#&1` (Chez's box syntax; si's boxes are records), and `read` of a `transcoded-port`
+- Named limits, the row holding si's line: `#&1` (Chez's box syntax, which si's reader does not take), and `read` of a `transcoded-port`
   over a bytevector port, which si refuses as `not permitted on closed port` (Chez reads it and names its file position; si's
   `transcoded-port` closes the port it wraps and its reads find it closed, a fault of its own, left for later). With the earlier
   ones: `&continuation`, Chez's `warning` procedure (si's `(chezscheme)` has none), the fasl texts, and a file's and `load`'s
   positions.
-- The report's formatter under the user's `print-radix` and `print-vector-length` (SFF1, row `si/sfmt-report-limits`): it runs
-  with both unset as well as `print-length` and `print-level`, so `(parameterize ((print-radix 16)) (errorf 'w "~s and ~a" 255
-  255))` reports `Exception in w: 255 and 255`, and any raise out of the formatter falls back to the plain message with the
-  machine's state restored, so a report never ends in a Go panic (built as recommended, not ruled by the user). Named limits, the
-  row holding si's lines: the report does not honour the user's `print-radix` or `print-vector-length` (whether Chez's does is
-  not known); and a warning with no message raised continuably at top level (SFF2) prints `Exception occurred with condition
+- The report's formatter under the user's `print-radix` and `print-vector-length` (SFF1, row `si/sfmt-report-limits`): it honours
+  both, as Chez's does (scheme-params-1224; `print-length` and `print-level` it unsets, its own limits standing), so
+  `(display-condition c)` under `(print-radix 16)` gives `Exception in w: #xFF and FF`; any raise out of the formatter falls back to
+  the plain message with the machine's state restored, so a report never ends in a Go panic (built as recommended, not ruled by the
+  user). Named limit: a warning with no message raised continuably at top level (SFF2) prints `Exception occurred with condition
   components:` and `  0. &warning` on stderr and the program goes on, as si's componentsText makes it, not checked against Chez.
+- An uncaught raise and the dynamic-winds it is in (SC223 (b), the user, 2026-12-24, about 16:05 UTC: match Chez; rows `si/uncaught-*`,
+  `si/exit-winds`): a serious condition (`error`, a violation) no handler takes first runs the after thunks, innermost first, so leaves
+  every `parameterize`, and is then reported under the outer values; any other object (`(raise 'x)`, a plain message condition, the
+  `&non-continuable` after a warning's `raise`) is reported where it was raised and the after thunks run after that. `exit` runs them
+  too. An after thunk's own error replaces the first one, its `exit` the status, and a continuation it invokes takes the program on.
+  A handler that returns from `raise` gives Chez's plain `&non-continuable`. `exit`'s statuses are Chez's: an object that is no
+  integer 1, `#t` too (0 in R7RS). Named: a condition of no parts, and a part's field (`0. &who: w`), are not written as Chez does.
 - A formatter that raises (SFR1, row `si/sfmt-formatter-wind`, a user formatter through `(psyntax system $all)`'s si-own
   `$condition-formatter!`, so the golden is si's): formatCondition winds the machine back to its wind list before the plain message,
   so the formatter's `dynamic-wind` after thunks run and its `parameterize` ends at once, not at a later continuation jump; the
