@@ -65,7 +65,7 @@ else bad "stage0 kept: lock [$(cat "$s/kept.lock")], $(cat "$s/kept.log" "$s/log
 # kept by its pins, its executable other bytes than it was made with (bin/lib/seed-go.bash's seed_go_exes_whole, here one that says
 # so, seed-audit-1223's in the tree): built again under the lock, ARBACE_SEED_FORCE=1 for the build; whole: kept as above
 cp "$s/bin/lib/seed-go.bash" "$s/seed-go.keep"
-repin() { rm -f "$s/target/seed/pins"; "$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"; } # (the pins hold seed-go.bash's digest)
+repin() { rm -f "$s/target/seed/pins"; "$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"; digests "$s"; } # (the pins hold seed-go.bash's digest, and the executables' digests name the pins line)
 printf 'seed_go_exes_whole() { echo "$1/x is not the executable that was made there"; return 1; }\n' >> "$s/bin/lib/seed-go.bash"
 repin; s0run damaged
 if [ "$(cat "$s/damaged.lock")" = "lock HEAVY_MEM_GIB=32" ] && grep -q 'held=1 mem=32 force=1' "$s/logs-damaged/stage0.log" \
