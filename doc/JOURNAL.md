@@ -3037,3 +3037,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not cured, named in SPEC §49.10:** the verifier's rule for a protected member's receiver, an inaccessible superclass or interface, circular superclasses; both judges fail the whole program `silent-defaults` at its load-time rows.
 - **Found by the reader, HotSpot 26 agreeing, cured next** (jvm-silent-2-1224): a missing class reached through an array type is named by its element (`Nope` for `[LNope;`); a handler whose catch type is missing still gives our compile error.
 - Read by a non-author with a fixture of 21 classes; the judges' commit by the main session. **Run on arm64's host:** the two programs with their controls (60 in the list), the 40 default programs, unchanged. **Not run:** the whole class-file corpora, amd64.
+
+## 2026-12-24 04:19 UTC: arm64's native floor renewed after the mappings' new windows; mach-real's line; the planted fault wrap-64 (native-wasm-arm64-1224, with mach-real-floor-1223)
+
+- **The native floor** (for each program, what machine code still leaves to the evaluator) is renewed by name on arm64, from one run with its controls: reenter 99 to 89 steps, exn 223 to 185, diff 61 to 51, more 1,216 to 263, deep 726,300 to 21: loads and stores of memory the units had not seen as theirs, in more and deep calls and returns too. simd rises by one conversion, as on amd64.
+- **mach-real,** real machine code lowered and run native, has its first arm64 line: spin-leaf.arm64's one case, the smallest whose image builds under 8 GiB, 313 steps left (365 before native-windows).
+- **The planted fault wrap-64** (a 64-bit address checked by a wrapping sum) fails five rows now, not two, on both processors: its stray store below the memory lands in the memory's own object since the link numbers statics in its own order (by reading, fe5599b452), where padding lay before. It is caught as before; no right lowering reaches there.
+- **Run on arm64 at the merge with native-poll-1224:** native-sample's groups slabs (6 judged), spin (42) and yield (90), 0 failed. wrap-64 alone on both processors. **Not run:** wasm-flat's other planted faults on amd64.
