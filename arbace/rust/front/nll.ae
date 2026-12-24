@@ -48,8 +48,8 @@
 
 ;; hashbrown's types that std's hold, which std's interface names and does not tell: hashbrown 0.17.1 (library/vendor of the pinned rust-src, map.rs,
 ;; set.rs, raw.rs, rustc_entry.rs), their fields as what they say of the parameters (a RawTable<T, A> is PhantomData<T> and A: its Drop impl's T is
-;; #[may_dangle]); :drop, a Drop impl that may read every parameter (RawDrain's)
-(def ^:private hashbrown
+;; #[may_dangle]); :drop, a Drop impl that may read every parameter (RawDrain's). nll-check holds it to that source (test/rust/front/nll/hashbrown.txt)
+(def hashbrown
   (let [p (fn [i n] (if (= "'a" n) [:re-early i n] [:param i n])) pd (fn [t] [:adt "core::marker::PhantomData" [t]]) kv (fn [a b] (pd [:tuple [a b]]))
         rf (fn [m t] [:ref (p 0 "'a") m t]) K (p 1 "K") V (p 2 "V")]
     {"hashbrown::map::HashMap" {:params ["K" "V" "S" "A"] :fields [(p 2 "S") (kv (p 0 "K") (p 1 "V")) (p 3 "A")]}
@@ -515,35 +515,49 @@
   (let [value (object-array (long n)) of (fn ^BitSet [r] (or (aget value (int r)) (let [b (BitSet.)] (aset value (int r) b) b)))
         points (vec (for [bb reach i (range (inc (count (:stmts (nth blocks bb)))))] [bb i]))
         preds (before-map blocks reach)
-        before (fn [[bb i]] (if (pos? (long i)) [[bb (dec (long i))]] (for [b (get preds bb)] [b (count (:stmts (nth blocks b)))])))
+        ends-at (into {} (for [bb reach] [(pt bb 0) (int-array (for [b (get preds bb)] (pt b (count (:stmts (nth blocks b))))))]))   ; a block's first point -> its predecessors' last ones
         asked (set (for [[l t] (map-indexed vector locals) :when (some #(not (contains? universal %)) (regions-in t))] l))
-        by-local (reduce (fn [m p] (reduce (fn [m [l u]] (if (contains? asked l) (update-in m [l u] (fnil conj #{}) p) m)) m (uses (code-at blocks p)))) {} points)
-        back (fn [starts def? pass?]   ; the points from which a value reaches one of STARTS
-               (loop [todo (vec starts) seen #{}]
-                 (if-let [p (peek todo)]
-                   (if (contains? seen p) (recur (pop todo) seen)
-                       (recur (into (pop todo) (filter #(and (not (contains? def? %)) (pass? %))) (before p)) (conj seen p)))
-                   seen)))
+        by-local (reduce (fn [m p] (reduce (fn [m [l u]] (if (contains? asked l) (update-in m [l u] (fnil conj []) p) m)) m (uses (code-at blocks p)))) {} points)
+        bits (fn ^BitSet [ps] (let [b (BitSet.)] (doseq [[bb i] ps] (.set b (int (pt bb i)))) b))
+        back (fn ^BitSet [^BitSet starts ^BitSet def? leaves?]   ; the points from which a value reaches one of STARTS; LEAVES?: whether it leaves the block ending there
+               (let [seen (BitSet.) todo (java.util.ArrayDeque.)
+                     walk (fn [^long p]     ; back through P's block
+                            (loop [p p]
+                              (when-not (.get seen (int p))
+                                (.set seen (int p))
+                                (if-let [^ints es (get ends-at p)]
+                                  (dotimes [i (alength es)] (let [e (aget es i)] (when (and (not (.get def? e)) (not (.get seen e)) (leaves? (long e))) (.push todo (long e)))))
+                                  (when-not (.get def? (int (dec p))) (recur (dec p)))))))]
+                 (loop [p (.nextSetBit starts 0)] (when (>= p 0) (walk (long p)) (recur (.nextSetBit starts (inc p)))))
+                 (loop [] (when-let [p (.poll todo)] (walk (long p)) (recur)))
+                 seen))
         drops (into {} (for [[l m] by-local :when (:drop m)
                               ;; (a region that normalizing makes anew is no place's)
                               :let [rs (filter #(< (long %) (long n)) (if (f? "rf-nll-drop") (regions-in (nth locals l)) (drop-regions (nth locals l) norm)))] :when (seq rs)] [l rs]))
         md (when (seq drops) (binding [passes/*path-ty?* (constantly true) passes/*path-local?* (set (keys drops)) passes/*inactive-uninit* false] (passes/gather-moves body)))
         entry (when md (binding [passes/*skip-unreachable-unwind* false] (passes/maybe-places body md true #{})))
-        init? (fn [l [bb i] after?]
-               (if (f? "rf-nll-init") true
-                (when-let [st (passes/state-before body md entry true [bb i])]
-                  (let [st (if after? (reduce (fn [st [p ds]] (if (= :present ds) (conj st p) (disj st p))) st (#'passes/location-effects body md [bb i])) st)]
-                    (boolean (some #(contains? st %) (passes/children md (nth (:locals md) l))))))))
-        set-live (fn [rs ps] (doseq [r rs :let [^BitSet b (of r)] [bb i] ps] (.set b (int (pt bb i)))))
+        ;; the paths initialized before (AFTER?: after) a block's terminator, each block's once
+        inits (let [memo (atom {})]
+                (fn [bb after?]
+                  (let [v (get @memo [bb after?] :none)]
+                    (if (not= :none v) v
+                        (let [i (count (:stmts (nth blocks bb))) st (passes/state-before body md entry true [bb i])
+                              st (if (and st after?) (reduce (fn [st [p ds]] (if (= :present ds) (conj st p) (disj st p))) st (#'passes/location-effects body md [bb i])) st)]
+                          (swap! memo assoc [bb after?] st) st)))))
+        init? (fn [ps bb after?] (or (f? "rf-nll-init") (when-let [st (inits bb after?)] (boolean (some #(contains? st %) ps)))))
+        block-of (into {} (for [bb reach] [(pt bb (count (:stmts (nth blocks bb)))) bb]))
+        set-live (fn [rs ^BitSet ps] (doseq [r rs] (.or ^BitSet (of r) ps)))
         sups (reduce (fn [m [a b]] (update m b (fnil conj []) a)) {} edges)
         subs (reduce (fn [m [a b]] (update m a (fnil conj []) b)) {} edges)]
     (doseq [r universal] (.set ^BitSet (of r) 0 (int n-points)))
     (doseq [[r p] live-at] (.set ^BitSet (of r) (int p)))
     (doseq [[l m] by-local]
-      (set-live (regions-in (nth locals l)) (back (:use m) (or (:def m) #{}) (constantly true)))
-      (when-let [rs (get drops l)]
-        (set-live rs (back (filter #(init? l % false) (:drop m)) (or (:def m) #{})
-                           (fn [[bb i :as p]] (or (< (long i) (count (:stmts (nth blocks bb)))) (init? l p true)))))))
+      (let [defs (bits (:def m))]
+        (set-live (regions-in (nth locals l)) (back (bits (:use m)) defs (constantly true)))
+        ;; (a drop is a terminator)
+        (when-let [rs (get drops l)]
+          (let [ps (passes/children md (nth (:locals md) l))]
+            (set-live rs (back (bits (filter #(init? ps (first %) false) (:drop m))) defs #(init? ps (get block-of %) true)))))))
     ;; a region holds what each region it outlives holds
     (loop [todo (into #{} (map second) edges)]
       (when-let [b (first todo)]
@@ -647,13 +661,21 @@
         points (vec (for [bb reach i (range (inc (long (n-stmts bb))))] [bb i]))
         by-loc (group-by #(:loc (nth ls %)) (range (count ls)))
         ;; a two-phase borrow is active from the first use of its temporary
-        two (into {} (for [[i l] (map-indexed vector ls) :when (and (:two l) (:dest l))]
-                       [i (first (filter (fn [p] (and (not= p (:loc l)) (some (fn [[x u]] (and (= x (:dest l)) (not= :def u))) (uses (code-at blocks p))))) points))]))
-        doms (delay (let [all (set reach) preds (before-map blocks reach)]
-                      (loop [d (into {} (for [b reach] [b (if (= 0 b) #{0} all)]))]
-                        (let [nd (into {} (for [b reach] [b (if (= 0 b) #{0} (conj (reduce (fn [a x] (if a (into #{} (filter x) a) x)) nil (map d (get preds b))) b))]))]
-                          (if (= nd d) d (recur nd))))))
-        dom? (fn [[ab aj] [bb j]] (if (= ab bb) (<= (long aj) (long j)) (contains? (get @doms bb) ab)))
+        two (let [temps (into #{} (comp (filter :two) (keep :dest)) ls)
+                  used (reduce (fn [m p] (reduce (fn [m [x u]] (if (and (not= :def u) (contains? temps x)) (update m x (fnil conj []) p) m)) m (uses (code-at blocks p)))) {} (when (seq temps) points))]
+              (into {} (for [[i l] (map-indexed vector ls) :when (and (:two l) (:dest l))] [i (first (remove #(= % (:loc l)) (get used (:dest l))))])))
+        ;; each block's nearest dominator, as places in the order (Cooper, Harvey and Kennedy's walk)
+        idom (delay (let [at (into {} (map-indexed (fn [i b] [b i])) reach) preds (before-map blocks reach) ^ints d (int-array (count reach) -1)
+                          meet (fn [a b] (loop [a (int a) b (int b)] (cond (= a b) a (> a b) (recur (aget d a) b) :else (recur a (aget d b)))))]
+                      (aset d 0 (int 0))
+                      (loop []
+                        (when (reduce (fn [more i]
+                                        (let [nw (int (reduce (fn [a b] (if (nil? a) b (meet a b))) nil (filter #(<= 0 (aget d (int %))) (map at (get preds (nth reach i))))))]
+                                          (if (= nw (aget d (int i))) more (do (aset d (int i) nw) true))))
+                                      false (range 1 (count reach)))
+                          (recur)))
+                      [at d]))
+        dom? (fn [[ab aj] [bb j]] (if (= ab bb) (<= (long aj) (long j)) (let [[at ^ints d] @idom a (int (at ab))] (loop [b (int (at bb))] (cond (= a b) true (< b a) false :else (recur (aget d b)))))))
         ;; (path_utils' is_active: from its activation on, and wherever its reservation does not lead: around a loop)
         active? (fn [i loc] (cond (not (contains? two i)) true
                                   (nil? (get two i)) false
@@ -664,12 +686,13 @@
                          (when (place? p) (fn [i] (let [b (:place (nth ls i))] (if (empty? (proj-of p)) (= (local-of p) (local-of b)) (conflict? ty-at b false p :deep true)))))))
         step (fn [st bb j] (let [kill (killer (code-at blocks [bb j])) st (into st (get by-loc [bb j]))] (if kill (into #{} (remove kill) st) st)))
         scope (fn [st bb j] (if (f? "rf-nll-scope") st (into #{} (filter #(in? % bb j)) st)))
-        entry (loop [en {0 #{}} todo [0]]
-                (if-let [bb (first todo)]
-                  (let [out (reduce (fn [st j] (step (scope st bb j) bb j)) (get en bb) (range (inc (long (n-stmts bb)))))
-                        [en more] (reduce (fn [[en more] t] (let [old (get en t) nw (into (or old #{}) out)] (if (= old nw) [en more] [(assoc en t nw) (conj more t)])))
+        order (into {} (map-indexed (fn [i b] [b i])) reach)
+        entry (loop [en {0 #{}} todo (sorted-set 0)]   ; the blocks still to walk, by their place in the order
+                (if-let [at (first todo)]
+                  (let [bb (nth reach at) out (reduce (fn [st j] (step (scope st bb j) bb j)) (get en bb) (range (inc (long (n-stmts bb)))))
+                        [en more] (reduce (fn [[en more] t] (let [old (get en t) nw (into (or old #{}) out)] (if (= old nw) [en more] [(assoc en t nw) (conj more (get order t))])))
                                           [en []] (passes/successors (:term (nth blocks bb))))]
-                    (recur en (into (subvec todo 1) more)))
+                    (recur en (into (disj todo at) more)))
                   en))
         captured? (fn [l] (when-let [d (when-not (or (f? "rf-nll-captured") (and (:dest l) (name-of body (place (:dest l) [])))) (:dest l))]   ; (the closure's own borrow, not a variable's)
                             (some (fn [p] (let [x (code-at blocks p) r (when (= "assign" (k x)) (nth x 2))]

@@ -6,6 +6,9 @@
   change a loan or an answer of these programs.
 
     STD-DIR RECORD-DIR FILE.rs..   a line a program, a line a fault, the count; exit 1 on a failure
+    --hashbrown SRC-DIR RECORD     nll/hashbrown against hashbrown's own source: each type's parameters, and the declarations it was written from by
+                                   their digests; exit 1 on a difference
+    --hashbrown SRC-DIR            the digests, as RECORD has them
     --record DUMP-DIR              the loans of one dump, as NAME.loans has them"
   (:require [arbace.string :as str] [arbace.set :as set] [arbace.rust.front.build :as build] [arbace.rust.front.build-check :as build-check]
             [arbace.rust.front.collect :as collect] [arbace.rust.front.nll :as nll] [arbace.rust.front.passes :as passes] [arbace.rust.front.typeck :as tc])
@@ -60,9 +63,38 @@
 
 (defn- code [e] (when e (first (str/split e #":"))))
 
+(defn- sources
+  "What nll/hashbrown was read from, of SRC-DIR: {\"FILE NAME\" [the parameters' names, the text without its comments and blanks]}: the types it has, the
+  ones their fields are, and the heads of the Drop impls of raw.rs"
+  [dir]
+  (let [text (memoize (fn [f] (str/replace (slurp (str dir "/" f)) #"(?m)^\s*//.*$" ""))) squeeze #(str/trim (str/replace % #"\s+" " "))
+        decl (fn [f n] (let [t (squeeze (or (re-find (re-pattern (str "(?ms)^(?:pub(?:\\([a-z]+\\))? )?struct " n "\\b.*?^\\}")) (text f)) (re-find (re-pattern (str "(?m)^pub(?:\\([a-z]+\\))? struct " n "\\b.*;$")) (text f)) ""))
+                             ps (second (re-find #"^[^<{(]*<(.*?)>(?: where| \{|;|\()" t))]
+                         [(when ps (mapv #(re-find #"^'?\w+" (str/trim %)) (str/split ps #","))) t]))
+        file {"map" "map.rs" "set" "set.rs" "rustc_entry" "rustc_entry.rs"}]
+    (into (sorted-map)
+      (concat (for [k (keys nll/hashbrown) :let [[_ m n] (str/split k #"::") f (file m)]] [(str f " " n) (decl f n)])
+              (for [[f n] [["map.rs" "Keys"] ["map.rs" "OccupiedEntry"] ["map.rs" "VacantEntry"] ["raw.rs" "RawTable"] ["raw.rs" "RawTableInner"] ["raw.rs" "RawIter"] ["raw.rs" "RawIterRange"]
+                           ["raw.rs" "Bucket"] ["raw.rs" "RawIntoIter"] ["raw.rs" "RawDrain"] ["raw.rs" "RawExtractIf"]]] [(str f " " n) (decl f n)])
+              [["raw.rs Drop" [nil (str/join "; " (map squeeze (re-seq #"(?m)^(?:unsafe )?impl.* Drop for [^{]*" (text "raw.rs"))))]]]))))
+
+(defn- digest [^String t] (subs (format "%064x" (BigInteger. 1 (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes t "UTF-8")))) 0 16))
+
+(defn- hashbrown-check [dir record]
+  (let [now (sources dir) then (into {} (for [l (str/split-lines (slurp record)) :when (not (str/starts-with? l "#"))] (vec (str/split l #" (?=\S+$)"))))
+        bad (concat (for [[n [_ t]] now :when (or (= "" t) (not= (get then n) (digest t)))] (str n ": declared otherwise than when the table was written"))
+                    (for [n (keys then) :when (not (contains? now n))] (str n ": recorded, not asked"))
+                    (for [[k v] nll/hashbrown :let [[_ m n] (str/split k #"::") ps (first (get now (str m ".rs " n)))] :when (not= ps (:params v))] (str k ": parameters " (:params v) ", declared " ps)))]
+    (doseq [b bad] (println (str "   FAIL nll hashbrown: " b)))
+    (when (empty? bad) (println (str "   ok   nll hashbrown: " (count nll/hashbrown) " types, " (count now) " declarations as the pinned rust-src has them")))
+    (System/exit (if (seq bad) 1 0))))
+
 (defn -main [& args]
-  (if (= "--record" (first args))
-    (print (loans-text (dump-loans (File. ^String (second args)))))
+  (cond
+    (= "--record" (first args)) (print (loans-text (dump-loans (File. ^String (second args)))))
+    (and (= "--hashbrown" (first args)) (= 2 (count args))) (doseq [[n [_ t]] (sources (second args))] (println n (digest t)))
+    (= "--hashbrown" (first args)) (hashbrown-check (second args) (nth args 2))
+    :else
     (let [[std-dir record & files] args known (set (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines (slurp (str record "/known.txt")))))
           fs (sort (keys nll/faults)) all (into {} (for [f files :let [f (File. ^String f)]] [(name-of f) (answers std-dir f (cons nil fs))]))
           judged (doall (for [[n by] (sort all)]
