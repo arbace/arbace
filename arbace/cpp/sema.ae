@@ -10498,10 +10498,10 @@
            (every? #(let [pn ((:tmpl-pattern @hooks) %)] (and (map? pn) (= "CXXMethodDecl" (:kind pn)) (not= "static" (:storageClass pn)))) (:tmpls e)))
       (fail :expr "invalid use of non-static member function '" (:name e) "'")
       ;; (cpp-diff-6-1224, the code generator: the set kept beside its function for the target type to choose from: `int (*p)(int) = s` of
-      ;; `int s(char)` and `template <class T> int s(T)` was s(char))
+      ;; `int s(char)` and `template <class T> int s(T)` was s(char); cpp-checker-right-2-1224: the checker's too, which had refused it)
       (= :fnset (:op e)) (if-let [f (fn-matching e nil)]
                            (after-object (:obj e) (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
-                             (and (not (checking?)) (seq (:tmpls e)) (not (:obj e))) (assoc :set e)))
+                             (and (seq (:tmpls e)) (not (:obj e))) (assoc :set e)))
                            e)
       (= :mptr-fnset (:op e)) (if (and (= 1 (count (:fns e))) (not (:open e))) (mptr-fn-node (first (:fns e))) e)
       (abi/arr? t) {:op :decay :e e :ty (abi/ptr (:of t)) :cat :pr}
@@ -11160,7 +11160,12 @@
                                ;; (cpp-read-tail3, the checker: every template of the set surely without a specialization of
                                ;; the target's type, template.ae's fnaddr-sure-none?, the set no non-template function: GCC's
                                ;; "no matches converting function"; cpp23/explicit-obj-lambda11.C's `&decltype(f)::operator()`)
-                               (when (and (checking?) (= :fnset (:op (:set e))) (empty? (:fns (:set e)))
+                               ;; (cpp-checker-right-2-1224: or its non-template functions all of known types, none the target's --
+                               ;; fn-matching found none -- now that the checker keeps a set holding templates beside its first
+                               ;; function: `int (*p)(int) = &s;` of `int s(char)` and `template <class T> int s(T *)`)
+                               (when (and (checking?) (= :fnset (:op (:set e)))
+                                          (every? #(let [g (fnd %)] (and g (not (and (:cls g) (not (:static g)))) (not (dt-dependent? (:ty g)))))
+                                                  (:fns (:set e)))
                                           (when-let [h (:fnaddr-sure-none? @hooks)] (h (:set e) (:to (abi/unq t)))))
                                  (fail :overload "no matches converting function '" (or (:name (:set e)) "") "' to the pointer's function type"))
                                nil)))]
@@ -11210,6 +11215,15 @@
                   sok (when (and (abi/ptr? mt) (abi/fn? (abi/unq (:to mt))))
                         (filter #(= (:ty (fnd %)) (abi/unq (:to mt))) (:cx-statics e)))]
               (cond (and (not (checking?)) (or (abi/mptr? mt) (and (abi/ptr? mt) (abi/fn? (abi/unq (:to mt)))))) (or (mptr-matching e mt) (rv e))
+                    ;; (cpp-checker-right-2-1224, the checker: member-set's set of member functions and templates, :tset, chosen by the
+                    ;; target type as the code generator chooses, [over.over]/1-2 with [temp.deduct.funcaddr]: `int (K::*q)(char *) =
+                    ;; &K::m;` of `int m(int)` and `template <class T> int m(T *)`; none surely, GCC's "no matches converting function")
+                    (and (:tset e) (or (abi/mptr? mt) (and (abi/ptr? mt) (abi/fn? (abi/unq (:to mt))))))
+                    (or (mptr-matching e mt)
+                        (when (and (every? #(not (dt-dependent? (:ty (fnd %)))) (concat (:fns e) (:cx-statics e)))
+                                   (when-let [h (:fnaddr-sure-none? @hooks)] (h (:tset e) (abi/unq (:to mt)))))
+                          (fail :overload "no matches converting function '" (or (:name (:tset e)) "") "' to the pointer to member's type"))
+                        (rv e))
                     (and (abi/mptr? mt) (seq ok)) (mptr-fn-node (first ok))
                     (seq sok) {:op :fnaddr :fn (first sok) :ty (abi/ptr (:ty (fnd (first sok)))) :cat :pr}
                     :else (rv e)))
@@ -12085,9 +12099,11 @@
       (ics (rv e) p)
       ;; an overload set converts to a pointer to function only ([over.over]; G5: std::endl among operator<<'s candidates)
       ;; (cpp-noexcept-type-1224, the code generator: and one function's name to a class by a converting constructor, [over.ics.user]
-      ;; with [over.over]: `hh(h)` of `H(int (*)(int))` had found no viable function, `hh(&h)` one)
+      ;; with [over.over]: `hh(h)` of `H(int (*)(int))` had found no viable function, `hh(&h)` one; cpp-checker-right-2-1224: the
+      ;; checker's too, its constructors' conversions judged as for any argument; and an overload set of several functions or with
+      ;; templates, the constructor's parameter type its target: `call(h)` of `int h(int); int h(long);`, both compilers take it)
       (and (= :fnset (:op e)) (not (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt)))))
-           (not (and (not (checking?)) (abi/class? (abi/unq pt)) (empty? (:tmpls e)) (nil? (:obj e)) (= 1 (count (distinct (:fns e)))))))
+           (not (and (abi/class? (abi/unq pt)) (nil? (:obj e)))))
       nil
       ;; (queue 423: a braced list for a reference to a class, [over.ics.list]/9 with [dcl.init.list]/3.10: one element of a
       ;; reference-related class binds the reference to it, its own conversion; else the reference binds the list's temporary,
@@ -12293,8 +12309,13 @@
       ;; (cpp-noexcept-type-1224: a noexcept function's by the function pointer conversion, [over.ics.rank]/3.2.1: `ov(&o)` of
       ;; `int o(int) noexcept; int o(long);` takes ov(int (*)(int) noexcept) before ov(int (*)(int)))
       (cond-> {:rank 0} (and (:nx (:ty (fnd (fn-matching (:set e) (:to (abi/unq pt)))))) (not (:nx (:to (abi/unq pt))))) (assoc :fnptr true))
-      ;; (cpp-tmpl-b, the checker: &C::f's static member of the parameter's function type, [over.over]/1, an exact match; :cx-statics)
-      (and (= :mptr-fnset (:op e)) (not (checking?)) (or (abi/mptr? (abi/unq pt)) (and (abi/ptr? (abi/unq pt)) (abi/fn? (abi/unq (:to (abi/unq pt))))))
+      ;; (cpp-tmpl-b, the checker: &C::f's static member of the parameter's function type, [over.over]/1, an exact match; :cx-statics;
+      ;; cpp-checker-right-2-1224: the code generator's mptr-matching, the checker's too, for a set of several members or with a
+      ;; template: `g(k, &K::m)` for `int (K::*)(int)`; one member's stays the standard conversion's below, whose rank knows a
+      ;; noexcept member's function pointer conversion, concepts' r30-pointer-overloads.C)
+      (and (= :mptr-fnset (:op e))
+           (or (not (checking?)) (:tset e) (seq (:cx-statics e)) (> (count (distinct (:fns e))) 1))
+           (or (abi/mptr? (abi/unq pt)) (and (abi/ptr? (abi/unq pt)) (abi/fn? (abi/unq (:to (abi/unq pt))))))
            (mptr-matching e (abi/unq pt)))
       {:rank 0}
       (and (= :mptr-fnset (:op e)) (seq (:cx-statics e)) (abi/ptr? (abi/unq pt)) (abi/fn? (abi/unq (:to (abi/unq pt)))))
@@ -21084,7 +21105,9 @@
                          ;; &C::f of a set holding static members is a pointer to function when one of them is selected --
                          ;; template/dependent-expr5.C's bindb(&foo::barf) of `void barf(); static void barf(int);`)
                          ss (filter #(let [f (fnd %)] (and (:cls f) (:static f) (abi/fn? (:ty f)))) fs)]
-                     (if-let [x (when (and (not (checking?)) (some #(and (= :tmpl (:e %)) (= :fn (:tk %))) es))
+                     ;; (cpp-checker-right-2-1224: member-set's set when a member function template is among them, the checker's too,
+                     ;; whose set of the non-template members alone had taken `int m(int)` for an `int (K::*)(char *)`)
+                     (if-let [x (when (some #(and (= :tmpl (:e %)) (= :fn (:tk %))) es)
                                   (let [x (analyze ctx k)] (when (= :fnset (:op x)) (member-set x))))]
                        x
                      (when (and (seq ms) (or (checking?) (not (str/includes? (str (get-in k [:referencedDecl :name])) "<"))))
@@ -21153,8 +21176,9 @@
                                            ;; (cpp-requires-1224, the code generator: the object expression evaluated, `&gr().g<3>`)
                                            (cond->> (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
                                              (and (empty? (:tmpls e)) (< 1 (count (distinct (:fns e))))) (assoc :set e)
-                                             ;; (cpp-diff-6-1224, the code generator: a set with function templates, `&s` for an int (*)(int))
-                                             (and (not (checking?)) (seq (:tmpls e)) (not (:obj e))) (assoc :set e)
+                                             ;; (cpp-diff-6-1224, the code generator: a set with function templates, `&s` for an int (*)(int);
+                                             ;; cpp-checker-right-2-1224: the checker's too)
+                                             (and (seq (:tmpls e)) (not (:obj e))) (assoc :set e)
                                              ;; (cpp-sema-tmpl, the checker: a template-id's set kept, the deduction's, template.ae's deduce-call)
                                              (and (checking?) (nil? f) (seq (:tmpls e)) (:targs-text e)) (assoc :tset e)
                                              ;; (cpp-sema-misc, the checker: the address of templates alone, `&g`, its set kept for the
