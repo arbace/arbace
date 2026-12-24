@@ -32327,6 +32327,34 @@ samples keep short; an edit of one unit of a program makes that one again (39.12
 - **The keys' switches** (unit-stores' cure): `:known` names are qualified (`known-of`: the compiler's namespaces' vars of those names, and
   emit's `*mutant*`). The store's own `*mutant*` is a switch.
 
+### 39.13 Files the checkout did not write (reader-guard-1224)
+
+Built as main ruled, not ruled by the user. **The rule:** a file that is not the checkout's own text (what a store, a cache, a pack or
+a download holds, what another host or another run wrote into a work directory, a path an environment variable names) is read with
+`*read-eval*` false, one value and nothing after it, its name in every refusal (empty, cut short, more than one value, `#=` or a record
+literal, unreadable), by `arbace.datafile` alone; a file tracked in git is trusted as the `.ae` beside it is, and read as it was.
+**The readers it covers:** the code tables (asm/amd64/table.edn and backend.edn, asm/arm64/table.edn, asm/riscv64/table.edn; one an
+environment variable names says so in one line on stderr), ci's prebuilt fragments (the header `ci-fragment VERSION UNIT SHA-256`; one
+whose header does not hold or whose rest does not read is said, counted and built again; a value not a map refused), musl's forms
+cache and cppi's and rsi's libraries of read units (DIR/forms/, arbace.cpp.run and arbace.rust.run; each file's header `ci-forms 1 REL
+SHA-256`; load-forms and load-unit refuse one that does not hold by name, read-all and read-lib read its unit again, counted), the LLVM runtime's library files (arbace.kernel.llvm.rtlib), the units' store (an entry whose parts or value do not parse is
+`:broken`, counted and made again), and the gate's store of passes and a work directory's hosts.edn (test/gate/plan.ae). The oracle
+packs' members are checked by their pinned sha256 at each unpack and stand as git's files. The binary native image is the native
+emitter's (§58): binImage checks each table word against its part, by the column's name, and a function's index twice, once per word
+at load. The code a run enters is held too (aa3f's review): each instruction's length is 4 on arm64, and the instructions' bytes end
+where the function's code ends, on both processors (one fewer left a word no check judged, mapped); the body's offset and the native
+entry's (-1: none) are inside the function's code; a sealed load holds each function's place in the unit's text to the text (place and
+length, the head inside it). Each code table read (riscv64's, arm64's, amd64's table and backend.edn) is a map with its own keys, else
+refused by its name (`{}`, `nil`, `5`, NUL bytes). The forms caches, cppi's and rsi's index.edn and ci aot's manifest.edn are read by
+`arbace.datafile` (`*read-eval*` false), and the caches' files and the indexes written whole: a temporary file renamed over the old.
+Left as they are: a resealed image whose exit's resume word is a well-formed lie (17: the run leaves to the evaluator,
+`--native-check` refuses the function), a native store's entry resealed over another function's value (s6: taken;
+ARBACE_NATIVE_STORE_CHECK=1 refuses it), and a body's or native entry's offset changed to another place inside the function's code (a
+well-formed lie: the run enters there; `--native-check` judges the words, not where a run starts). The rows: `bin/core-kernel
+reader-guard` (test/core/reader_guard.ae, 46 rows, its mutant `arbace.datafile/*guard*` false: every row but its control fails; then
+arm64's table and backend.edn, a process a row, 8 rows each with its mutant) and core-kernel's seal rows "control words" and "control
+code" (its mutant flatrun's `--native-bin-guard off`).
+
 ## 40. The machine level: the assembly crops' instructions on the core (CRS23)
 
 doc/core/CRS23-DESIGN.md is the plan (approved by the user with D1 to D5 as recommended, 2026-12-22) and this section what is built. The
