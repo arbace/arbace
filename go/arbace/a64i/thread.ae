@@ -81,6 +81,7 @@
     (return (- eINVAL)))
 
   ^{:go/breaks [5]} (let [p (.p c)
+      was (aget (.-actions p) sig)
       ^{:line 84 :tag (array 4 uint64)} nw (zero (array 4 uint64))]
     (when (!= act 0)
       (for [i 0] (< i 4) (inc! i)
@@ -90,14 +91,11 @@
 
           (aset nw i v))))
 
-    (when (!= oact 0)
-      (for [i 0] (< i 4) (inc! i)
-        (when (not (.Write (.-AS c) (+ oact (conv uint64 (* 8 i))) 8 (aget (aget (.-actions p) sig) i)))
-          (return (- eFAULT)))))
-
     (when (!= act 0)
       ;; the mask never holds SIGKILL or SIGSTOP
       (aset nw 3 (bit-and-not (aget nw 3) (bit-or (<< 1 (- sigKILL 1)) (<< 1 (- sigSTOP 1)))))
+      ;; the flags Linux knows alone (UAPI_SA_FLAGS), as crt's (emu-signals-1224: a flag kept that the kernel drops)
+      (aset nw 1 (bit-and (aget nw 1) 0xdc000807))
       (aset (.-actions p) sig nw)
       ;; queue 311 (review 306 F7): a disposition that ignores the signal (SIG_IGN, or SIG_DFL of one whose default is to ignore
       ;; it) discards it where it is pending, in every thread, as Linux's do_sigaction flushes it (sig_handler_ignored)
@@ -105,6 +103,11 @@
         (set! (.-Pending c) bit-and-not (sigBit (conv int sig)))
         (range [_ o (.-cpus p)]
           (set! (.-Pending o) bit-and-not (sigBit (conv int sig))))))
+
+    (when (!= oact 0)
+      (for [i 0] (< i 4) (inc! i)
+        (when (not (.Write (.-AS c) (+ oact (conv uint64 (* 8 i))) 8 (aget was i)))
+          (return (- eFAULT)))))
     0))
 
 
@@ -117,20 +120,17 @@
   (when (!= setsize 8)
     (return (- eINVAL)))
 
-  ^{:go/breaks [[5 146]]} (let [^uint64 v 0]
+  ^{:go/breaks [[5 146]]} (let [^uint64 v 0
+                                    was (.-SigMask c)]
     (when (!= set 0)
-      (when (> how 2)
-        (return (- eINVAL)))
-
       (let [(values w ok) (.Read (.-AS c) set 8)]
         (when (not ok)
           (return (- eFAULT)))
 
-        (set! v w)))
+        (set! v w))
 
-    (when (!= oset 0)
-      (when (not (.Write (.-AS c) oset 8 (.-SigMask c)))
-        (return (- eFAULT))))
+      (when (> how 2)
+        (return (- eINVAL))))
 
     (when (!= set 0)
       (switch how
@@ -142,6 +142,10 @@
           (set! (.-SigMask c) v)))
 
       (set! (.-SigMask c) bit-and-not (bit-or (<< 1 (- sigKILL 1)) (<< 1 (- sigSTOP 1)))))
+
+    (when (!= oset 0) ; last, as the kernel copies it: the new mask stands when it cannot be written
+      (when (not (.Write (.-AS c) oset 8 was))
+        (return (- eFAULT))))
 
     0))
 
@@ -245,8 +249,9 @@
 
 
 
+  (when (== (bit-and (.-Pending x) (sigBit sig)) 0) ; one pending already is kept as it was sent (legacy_queue)
+    (aset (.-pendInfo x) sig info))
   (set! (.-Pending x) bit-or (sigBit sig))
-  (aset (.-pendInfo x) sig info)
   (when strace
     (fmt/Fprintf os/Stderr "a64i: [%d] signal %d pending in thread %d\n" (.tid c) sig (.tid x)))
 
