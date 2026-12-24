@@ -68,3 +68,9 @@ void f66(void) { struct S s = {}; struct S *sp = &s; __auto_type y = sp->lb; } /
 struct eb { enum E x : 3; enum E w : 32; } eb;
 int eb1(void) { return __builtin_add_overflow_p(3, 3, eb.x) + __builtin_clzg(eb.x); }
 int eb2(void) { return __builtin_add_overflow_p(3, 3, eb.w); } /* { dg-error "argument 3 in call to function .__builtin_add_overflow_p. has enumerated type" } */
+/* __builtin_choose_expr's operand not chosen may be of type void or incomplete; its condition may not */
+extern struct eu eu;
+int ec1(int x) { return __builtin_choose_expr(1, x, (void)0) + __builtin_choose_expr(1, x, eu); }
+void ec2(int x) { return __builtin_choose_expr(0, x, (void)0); }
+void ec3(int x) { __builtin_choose_expr((void)0, x, x); } /* { dg-error "invalid use of void expression|not a constant" } */
+int ec4(void) { return *__builtin_FILE() + *__builtin_FUNCTION(); }
