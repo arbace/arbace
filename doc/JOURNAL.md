@@ -3065,3 +3065,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Rows:** cgo-bit-values.c, equal through c2r on the merged tree; four controls. Read by a non-author, both points taken (the switch's rule for every width, a volatile operand's second read kept); the last commit by the main session.
 - **Not run:** the compile check at the merged head (it passed before the merge); cgo's and c2r's samples whole; how many functions the new question sends to the machine tier.
 - A line owed from c-silent-4-1223: its sweep for false refusals also read musl's 1,329 sources, none refused.
+
+## 2026-12-24 04:35 UTC: Rust: programs rustc refuses are refused (rust-refuse-2-1223)
+
+- **The class:** the front takes a program rustc refuses, and it runs with some meaning of our own. 355 smallest programs over 204 error codes, each judged by the pinned rustc: 269 are refused now, 252 with rustc's own code; 32 stop by name; 54 are still taken without a word, named by code in the SPEC. Most of those need region checking: a program that breaks only a lifetime rule can still run and read freed memory.
+- **223 of the wrong programs are a fixture** that must match rustc by line and code, beside a file of right programs that must stay taken.
+- **Taken now, refused by name before:** a const fn's call or any constant of a value in a pattern; a discriminant through a type alias as a length; a trait method that returns `impl N`.
+- **Wrong answers older than this branch, found on the way and cured:** an enum with a negative discriminant took the wrong arm of a match; an exhaustive match with -1 stopped the code generator; a returned `impl N + Copy` was moved, not copied. By inference from the new check, not run on the old front: `x.v[0] = 2` through a DerefMut was bound as deref.
+- **False refusals:** of 270 valid programs 262 are taken, 4 stop by name, 4 are refused for two errors older than this branch.
+- **Read by a non-author,** who wrote 20 programs more: every derive on a packed struct had been refused, and a parameter moved in a loop taken (a double drop at run). Both cured in the last commit, which the main session read. Six smaller misses of the reader's are being cured in rust-silent-1224.
+- **Run at the head:** both fixtures against rustc, the 270 valid programs, the compile check of the changed source. **At the commit before it:** the whole duplicate check, 834 of 835 (the one stops in the macro expander, main's own), the hidden rows 318 of 318 with 21 faults, constants 58 of 58, eleven probes on the full road. **Not run:** the whole Rust corpora.
+- Built as recommended, not ruled: E0658 only for a crate without `#![feature]`; region errors named, not built; the checks run only where no record exists.
