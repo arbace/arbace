@@ -8,7 +8,8 @@
     :name the binary name; :kind :class, :interface, :annotation, :enum or :record; :flags the class file's access flags;
     :super, :interfaces binary names; :fields [{:name :desc :flags :const}], static and instance, in order (:const a
     constant variable's value: an integer for I S B C Z J, the decimal text of a double for F D, a String);
-    :outer-instance the descriptor of this$0; :captures [[FIELD-NAME DESC] ...] a local or anonymous class's captured
+    :outer-instance the descriptor of the outer instance field and :outer-field its name (javac's this$N,
+    analyze/this0-name); :captures [[FIELD-NAME DESC] ...] a local or anonymous class's captured
     values; :methods [{:name :desc :flags}], constructors <init> among them; :enum-body true an enum constant's class;
     :fn true a Clojure fn's class whose objects are CF$FnObj; :member [OUTER SIMPLE-NAME] a member class; :permits a
     sealed class's subclasses; :suid the default serialVersionUID; :annotations the reflected attributes' lines
@@ -186,15 +187,17 @@
       :else (Compiler$CF$Rt/box t (long c)))))
 
 (defn instance-fields
-  "Declaration d's instance fields in the order of an object's: the declared, this$0, the captured values' ([NAME DESC] each)."
+  "Declaration d's instance fields in the order of an object's: the declared, the outer instance's (javac's this$N,
+  :outer-field), the captured values' ([NAME DESC] each)."
   [d]
   (vec (concat (for [f (:fields d) :when (not (has? (:flags f) STATIC))] [(:name f) (:desc f)])
-               (when-let [o (:outer-instance d)] [["this$0" o]])
+               (when-let [o (:outer-instance d)] [[(or (:outer-field d) (fail "An outer instance without its field's name")) o]])
                (when-not (ctl? "capture") (:captures d)))))
 
 (defn- layout!
   "k's supertypes, fields and methods, of declaration d. Its :info what a member's lookup by name reads: :field-index
-  (NAME -> index, the superclasses' fields before), :static-index, and :fields, :statics, :base for publish!."
+  (NAME -> index, the superclasses' fields before), :static-index, :this0 (the outer instance field's name), and :fields,
+  :statics, :base for publish!."
   [cx ^Compiler$CF$Klass k d]
   (let [sup (some-> (:super d) iname)
         sk (when sup (klass-in cx sup))
@@ -212,7 +215,7 @@
     (set! (.-defaults k) (object-array (concat (when sk (seq (.-defaults sk)))
                                                (map (fn [[_ ds]] (Compiler$CF$Rt/zero (char (tc ds)))) fs))))
     (set! (.-statics k) (object-array (map static-value statics)))
-    (set! (.-info k) {:own true :base base :fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs) :statics statics
+    (set! (.-info k) {:own true :base base :this0 (when (:outer-instance d) (:outer-field d)) :fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs) :statics statics
                       :field-index (into {} (map-indexed (fn [i [nm _]] [nm (+ base i)]) fs))
                       :static-index (into {} (map-indexed (fn [i f] [(:name f) i]) statics))})
     (doseq [m (:methods d)]
