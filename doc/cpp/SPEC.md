@@ -1231,6 +1231,17 @@ of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses 
 `test/cpp/selftest/silent-defaults.sh` link `silent/rt-stub.c`, whose `__cxa_throw` aborts: a throw, and a cleanup run as one
 unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 4`, `caught 5`, `end`).
 
+**noreturn in cpp-dead-case-1224.** The code generator reads a standard `[[noreturn]]` as it reads GNU's noreturn: a direct call of
+such a function ends its block with `unreachable`, as clang's EmitCall writes it, and ends a constant switch's case. A virtual call
+does not, whichever the spelling, since its overrider may return: g++ 15.2 prints `40` and `43` for
+`struct B { [[noreturn]] virtual void f(); }; struct C : B { void f() override { p(40); } };` called through a `B &` (clang++
+23 does too for `[[noreturn]]`, and dies after 40 for GNU's attribute; `silent/dead-case-virtual-*`). The checker stays blind to the
+standard spelling (sema's noreturn-node? keeps the old pattern under the checker), and that gives g++'s verdict by accident: g++
+refuses a `[[noreturn]]` function as the argument of a parameter typed as a pointer to a non-returning function (a typedef declared
+with GNU's noreturn, template/pr34938-1.C's), and template.ae's noret-check! would take it once it saw the attribute
+(`test/cpp/selftest/noreturn/`). A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
+declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first declaration must say it) is not given.
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of

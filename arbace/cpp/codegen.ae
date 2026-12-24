@@ -1129,8 +1129,9 @@
         (let [r (binding [*as-base* nil]
                   (emit-call! plan callee va (:ty f) inits (when (and (:cls f) (not (:static f))) obj) dest (nothrow-fn? f)
                               (when (takes-vtt? f v) (:vtt ab))))]
-          ;; a function that does not return: the block ends (G5c; clang's EmitCall, the unreachable after the call)
-          (when (and (:noreturn f) (abi/void? (abi/unq (:ret (:ty f))))) (emit! '(unreachable)))
+          ;; a function that does not return: the block ends (G5c; clang's EmitCall, the unreachable after the call). Not a virtual
+          ;; call (cpp-dead-case-1224, main's review b01): its overrider may return, as g++ goes on after it, whichever spelling
+          (when (and (not virtual) (:noreturn f) (abi/void? (abi/unq (:ret (:ty f))))) (emit! '(unreachable)))
           r)))))
 
 ;; queue 392: a virtual call whose object's dynamic type is known is a direct one, as clang's EmitCXXMemberOrOperatorMemberCallExpr
@@ -2942,6 +2943,23 @@
      (sequential? s) (boolean (some #(contains-label? % in-switch) s))
      :else false)))
 
+(defn- switch-ends?
+  "cpp-dead-case-1224: does the statement `s` of a switch's body, holding no label, end every execution that enters it -- the
+  next item reached by no fall-through from it: a break, return, goto or continue; a throw, or a direct call of a function
+  declared [[noreturn]] (a virtual one not: its overrider need not be), as an expression statement; a block one of whose items
+  ends (what follows that item reached by no execution, the block holding no label); an if both of whose branches end.
+  Anything else -- a loop, whose break is its own, a try, a labeled statement -- false, the loud side: the items after it live.
+  Before, the first four alone, so `case 1: { x = 4; break; } default: er(2);` took er(2) as live and refused it."
+  [s]
+  (case (:s s)
+    (:break :return :goto :continue) true
+    :expr (let [e (:e s)]
+            (boolean (or (#{:throw :rethrow} (:op e))
+                         (and (= :call (:op e)) (not (:virtual e)) (:fn e) (:noreturn (sema/fnd (:fn e)))))))
+    :block (boolean (some switch-ends? (:items s)))
+    :if (boolean (and (:else s) (switch-ends? (:then s)) (switch-ends? (:else s))))
+    false))
+
 (defn- switch-dead-items
   "cpp-silent-1224 (a32a3ed's second look): of a switch whose condition is the constant `cv` in the IR, its `body`'s parts no execution
   reaches, as clang's EmitSwitchStmt leaves them unwritten: :all when no case matches, no default stands and the body holds no label
@@ -2968,7 +2986,7 @@
                 (let [[live inner] (loop [y x live live] (if (#{:case :default} (:s y)) (recur (:body y) (or live (taken? y))) [live y]))]
                   (if (contains-label? inner)
                     (recur (rest xs) (inc i) true out)
-                    (recur (rest xs) (inc i) (and live (not (#{:break :return :goto :continue} (:s inner)))) (if live out (conj out i)))))
+                    (recur (rest xs) (inc i) (and live (not (switch-ends? inner))) (if live out (conj out i)))))
                 (not-empty out))))))
 
 (defn- folds-to
