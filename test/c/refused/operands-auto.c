@@ -28,3 +28,5 @@ void p2(void) { const auto p = &gi; p = 0; } /* { dg-error "read-only" } */
 void p3(void) { const auto q = gi; q++; } /* { dg-error "read-only" } */
 void p4(void) { const auto q = gi; auto r = q; r = 2; volatile auto w = 2; w = 3; }
 void p5(void) { const auto q = 1; volatile auto w = 2; const auto p = &gi; static_assert(_Generic(&q, const int *: 1, default: 0)); static_assert(_Generic(&w, volatile int *: 1, default: 0)); static_assert(_Generic(&p, int *const *: 1, default: 0)); }
+void q1(int *p) { p <<= 1; } /* { dg-error "invalid operands to binary" } */
+void q2(int *p) { gi |= p; } /* { dg-error "invalid operands to binary" } */

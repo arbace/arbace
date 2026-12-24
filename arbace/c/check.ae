@@ -3591,6 +3591,10 @@
       (:struct :union) (boolean (.get ^HashMap (:rec t) :var-size))
       false)))
 
+(def ^:private ^:dynamic *chosen*
+  "A volatile given the association generic-select takes (const-class, where no results are kept); nil."
+  nil)
+
 (defn- generic-select [f]
   (let [[_ ctl & assocs] f
         type-op (:c/type (meta f))
@@ -3616,7 +3620,7 @@
                       r)))
         [r a] (or @chosen @default [(res t-invalid) nil])]
     ;; the chosen association, for ci's builder (CS95 (a))
-    (when a (record! a :chosen))
+    (when a (record! a :chosen) (some-> *chosen* (vreset! a)))
     r))
 
 (declare probe-type probe-let)
@@ -4767,9 +4771,10 @@
         c/expr (const-class a)
         addr (when-let [l (const-lval a)] (at (:at l)))
         label-addr {:k :at :at {:base :label :al 1}}
-        generic (if-let [^IdentityHashMap m (cx :results)]
-                  (when-let [x (first (filter #(= :chosen (.get m %)) (drop 2 f)))] (const-class (second x)))
-                  num)
+        generic (when-let [x (if-let [^IdentityHashMap m (cx :results)]
+                               (first (filter #(= :chosen (.get m %)) (drop 2 f)))
+                               (let [c (volatile! nil)] (binding [*chosen* c] (quietly #(ex f))) @c))] ; the read level (bin/ci dg) keeps none
+                  (const-class (second x)))
         (+ - bit-not)
         (if (= 1 (count (rest f)))
           (let [x (const-class a)]
@@ -4802,7 +4807,7 @@
             (sampled f))
         ? (let [x (const-class a) v (class-truth x) [p q] (if (= 3 (count (rest f))) [b c] [a b])]
             (cond (some? v) (const-class (if v p q))
-                  (= :num (:k x)) (let [p (const-class p) q (const-class q)] (if (= :num (:k p) (:k q)) num (or p q))) ; which is read is not known here
+                  (= :num (:k x)) (let [p (const-class p) q (const-class q)] (if (= :num (:k p) (:k q)) num (when-let [c (or p q)] (if (= :num (:k c)) num c)))) ; which is read is not known here
                   :else (or (when (and (= p q) (not= p a) (= :none (operand-effects a (res-of a)))) (const-class p)) (sampled f))))
         (arbace.core/deref aget ->) (read)
         (real imag) (when (= :num (:k (const-class a))) num)
@@ -4972,7 +4977,7 @@
                      (dec-mix! (decay (unq (:t l))) (decay (unq (:t r))))
                      ;; (c-silent-4-1223: `i <<= 2.0` and `i %= 2.0` were taken)
                      (let [tl (unq (:t l)) tr (unq (:t r))]
-                       (when (and (re-find #"^(<<|>>|%|bit-)" (str (second args))) (arith-type? tl) (arith-type? tr) (not (and (int-type? tl) (int-type? tr))))
+                       (when (and (re-find #"^(<<|>>|%|bit-)" (str (second args))) (scalar-type? tl) (scalar-type? tr) (not (and (int-type? tl) (int-type? tr))))
                          (err! (str "invalid operands to binary " (second args)))))
                      (emit! (res (value-type l) :bits (:bits l)))))
             aset (let [[a i v] args

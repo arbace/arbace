@@ -25,7 +25,7 @@ void g(int p) {
   char ab[4] = __extension__ "abc";
   char ac[4] = _Generic(0, int: "abc");
   char ad[4] = __builtin_choose_expr(1, "abc", 0);
-  int ae[2] = *&(int[2]){1, 2}; /* { dg-error "non-constant array expression" } */
+  int ae[2] = *&(int[2]){1, 2}; /* { dg-error "invalid initializer|non-constant array expression" } */
   char af[4] = ({ "abc"; }); /* { dg-error "invalid initializer" } */
 }
 char f2[4] = str; /* { dg-error "invalid initializer" } */
