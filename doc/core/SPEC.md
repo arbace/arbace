@@ -1607,8 +1607,11 @@ A bit-field stored through a volatile pointer (`p->b = 5`) has its place bound f
 **A packed struct's member** may stand under its type's alignment, and read_volatile of a misaligned pointer is undefined (rustc's debug
 build stops, 134). Where a packed struct on the way to the place leaves it less than its type needs (`:cap` in c2r's place), the access goes
 through `c2r_rt::Unaligned<T>`, a `#[repr(C, packed)]` struct of the one field: `read_volatile(&raw const p.v as *const Unaligned<i32>).0`, once
-and in order. **A named limit:** its alignment is 1, so the machine may make the access in parts; Rust has no stable unaligned volatile
-access. A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
+and in order. **A named limit:** its alignment is 1, so Rust does not promise one access of the machine; it has no stable unaligned volatile
+access. The pinned rustc makes one on x86-64, by the mnemonic gcc has (limits-five-1224): the oracle tier's `c2r-objects-judge volatile-packed`
+reads both assemblies, five functions of one access and one, its control, that reads by bytes. For arm64 LLVM 23 gives one `ldr` too; for
+riscv64 gcc's own code reads by bytes, as rustc's.
+A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
 (`int *q = &p.v; *q`, READ_ONCE(p.v)'s cast) is neither refused nor split, volatile or plain: its type says it is aligned. C leaves the
 pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). **A gap, older than this:** a pointer to a type GNU's `aligned`
 lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C, and c2r prints it as an aligned one's access, plain or volatile.
@@ -33433,6 +33436,25 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   read. The judge's clone is marked `(fence "threads")`, which ci takes as a fence and the native executable refuses by name ("a thread of machine code:
   its store-conditional needs a compare-and-swap here, which the native executable has not"; a probe, an arm64 unit with a clone and the hints, by `arbace.kernel.native.exe build UNIT OUT --isa arm64`, 2026-12-23).
   A lowered program reaches no native executable yet besides: its traps (`core.trap`) are outside the templates too.
+- **What x86's order would cost on arm64** (measured on the arm64 host, 2026-12-24, 15:41 to 16:10 UTC; no committed check repeats it, the files are in
+  the mac queue's data/arm64-order-1224/for-main/). The native road refuses threaded machine code, so the same flat accesses were measured through C's volatile, by a scratch
+  edit of arm64.ae's `access-window!`. In 25,000,000 rounds a test, plain `ldr` and `str` gave outcomes x86 forbids: 20 of message passing, 2,332 of it with the data's
+  line read first, 2,536 of independent reads of independent writes; none of load buffering or 2+2W. Store buffering, which x86 allows: 16,849 of 5,000,000. With
+  `ldapr` and `stlr`, with `ldar` and `stlr`, or with `dmb ishld` after a load and `dmb ishst` before a store there was none of the forbidden ones; store buffering stays with the first and
+  the third and goes with the second, which is stronger than x86. Time as a ratio to plain, the best of 5, in that order:
+
+  | | `ldapr`, `stlr` | `ldar`, `stlr` | `dmb` |
+  |---|---|---|---|
+  | nine random programs | 1.018 | 1.020 | 1.136 |
+  | n-body | 1.065 | 1.065 | 1.034 |
+  | fft | 1.014 | 1.014 | 1.009 |
+  | matmul | 1.017 | 1.010 | 1.012 |
+  | sieve | 1.029 | 1.029 | 1.005 |
+  | spectral norm | 1.000 | 1.000 | 1.000 |
+
+  These are a floor: lowered code has every access of its stack as a plain load or store too. The rule for the day such code runs natively on arm64 with
+  threads: every plain flat load and store as `ldapr` and `stlr` where the processor has LRCPC, else with the two `dmb`; floats with `dmb`; no exemption for
+  an address from rsp without an analysis of what escapes; locked instructions and `mfence` as now; `lfence`, `sfence` and `movnt` nothing. Not built.
 - **Rows**: rv64i's `linux-clone` and `thread-atomic` pass (they trapped as calls not passed on). `mach-riscv64-threads`, `mach-arm64-threads` and
   `mach-amd64-threads` each make a thread as `pthread_create` does. The child checks its thread pointer and stack, then waits for the parent by a loop of
   no system call, at most 100,000,000 times. The parent yields by `sched_yield` and then lets it go. Both count to 30,000 through a call of their own and
@@ -33835,7 +33857,9 @@ integers, the floating-point instructions of SSE2 that compilers write with MXCS
   `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers of 32 bits (§46.3) and `cmpxchg16b`; `shld` and `bt` by a register
   of 16 bits; `maskmovdqu`; `mov` with an absolute address of 64 bits; an address from EIP; a call through `notrack`.
 - **Of several threads the table says less than the processor does**: a plain load or store is a plain one (CRS23-A7-B5), without x86's order and
-  without a refusal, so code that relies on that order is given a weaker meaning.
+  without a refusal here. No road shows it today: the evaluator and an image run one thread at a time, each change of thread through a channel of
+  Go's, and the native executable, where threads run side by side, refuses a unit with machine code's clone by name (§44.11). That refusal is
+  what holds the order: who lifts it owes acquire loads and release stores, or a refusal of its own (limits-five-1224, by reading).
 
 ### 46.2 What the form needed
 
@@ -34005,7 +34029,7 @@ of the top; a switch and a jump to a place held in memory with a number on the s
 | CRS23-A7-B1 | a flag the manual calls undefined has no value | the value this processor gives | two processors differ, and a compiler that reads one is wrong; x86i and the judge mask the same |
 | CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register as it was, AMD's manual | undefined, as Intel's Volume 2 has it and this table had it at first | musl's `qsort` reads the register after a `bsf` that may be of 0 (`pntz`), and was refused; the processor and x86i keep it |
 | CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
-| CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
+| CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table, but by §44.11's one thread at a time and the executable's refusal |
 | CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
 | CRS23-A7-X1 | **TOP is a cell**, the registers an array of cells indexed by it | known when the unit is made (b), or both (c) | it refuses nothing, `fnstsw` and `fnsave` read it as it is, and it is what the judge can compare; (b) may come as a pass over the same rows |
 | CRS23-A7-X2 | a register is a `u128` cell, `f80` a float type of 128 bits | two cells of 64 and 16 bits; a cell type of 80 | every word, view and check of 128 bits serves as it is; the narrower rule, that no width is taken for another, holds it apart from 64 |

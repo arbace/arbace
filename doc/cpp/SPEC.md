@@ -1393,6 +1393,10 @@ template argument, a floating value its integral type does not hold (`(E)2.5`). 
 Rows: `silent/enum-bool-consts.cpp`, `enum-bool/e03-fixed.C`. An array designator whose index is no integer literal (`int d[4] = {[k] = 3}`, GNU's) had put its element
 where it is written; the code generator refuses it by name (`silent/array-desig-index.cpp`).
 
+**`-ftrapv`: a named limit** (limits-five-1224; C's is doc/c/SPEC.md §13.2). The option table takes it for C++ too and the code generator reads it nowhere, so signed
+overflow wraps without a word, where g++'s program aborts (134). `bin/cppi check`'s list of options kept (`cppi_opts`) leaves it out for both routes; `bin/cppi run` gives it to
+clang, whose IR has the checks and stops at a trap, not an abort.
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of
