@@ -2946,3 +2946,20 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **c2r-idiom's whole run had failed on main** for five rows of earlier landings; three of them had records and no place in its list. All five are recorded here, the check itself was not run whole again.
 - **Read by a non-author** at 5367c5a83f, nothing to cure; the merges after it by me.
 - **Run:** the compile check at 5367c5a83f and, for c2r, at a3cf1133a8; five fixtures by rustc, debug and -O, equal to gcc but for that one shape; ten idiom programs as recorded; the Rust crop's round trip of ten files for the printer's change. The control fn-bare, whose row was corrected, run once more: its program ends by a fault instead of ci's answer, as it must. **Not run:** c2r-sample whole, c2r-tools, the probes of shared mutability (stopped to free the lock).
+
+## 2026-12-24 02:22 UTC: The gate's own tests, run once at main, and two reds cured (sweep-1224)
+
+- **All 70 tests of test/gate and test/bin that no step had run lately** were run at 21632b1678, four at once: 69 passed.
+- **The red one, gate-reads-test:** the step gate-tests read 11 files that it did not declare (two object judges and two data files, brought in by core-cures-test). Declared now, in steps.edn and in loads.edn; checked by tracing that one test. The hour-long test itself was not run again.
+- **A second red, outside those 70:** test/cpp/selftest library-headers failed six rows in every checkout without a kept C++ tree, so in a fresh clone too: it named a directory it had removed. Cured, passes without one.
+- Read by me: declarations and one line of a test, no code.
+
+## 2026-12-24 02:22 UTC: crt: a vfork child's own fault ends it alone, and a running child is a child for wait (crt-wait-2-1224)
+
+- **A fault in a running vfork child** (a bad address, a division by zero, a trap, a call of an address that is no function) ends the child alone, as on Linux; it had ended the whole program. What ci does not run still ends the program by name.
+- **waitpid of another thread** gets a child made after it began to wait, and sees one that still runs: 0 under WNOHANG, its status at its end; both had been ECHILD or a wait for the older child.
+- **SIGTSTP, SIGTTIN and SIGTTOU** sent to the child are ENOSYS by default as SIGSTOP is; they had ended it. A named limit, as is a short read after a second reader's bad buffer.
+- **Rows,** each failing before: wait-any-new.c, and new cases in vfork-signals.c and wait-closed.c, all as gcc's program does on Linux.
+- **Read by a non-author on the Mac** up to 40e399bfd0, which found the invisible running child; the commit that cures it read by me.
+- **Run:** at 40e399bfd0 on arm64 the 56 rows on signals, threads, waits, faults and spawns, all pass; at 54617691cf on amd64 ten rows interpreted and compiled, and three mutants, each caught. **Not run:** ci-run whole at this head.
+- Built as recommended, not ruled by the user.
