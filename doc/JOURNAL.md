@@ -3776,3 +3776,17 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **GHC 9.14.1's answers,** on this host: `ghc -E` of T3389.hs is byte for byte ours and the program prints abc; a module under -ffreestanding sees no hosted environment, as ours; the two literate rows are accepted, and the helper's comment token [6 3 12 4] and string token [6 19 8 13] are ours.
 - **Records:** 13 rows out of the limits, the bounds of attach-thrown.edn lowered (nofib 15, testsuite 618).
 - Read by a656, a non-author, who holds it, with four small notes for a follow-up, none silent. Run there: the attachment of the 14 both ways, haskell-read-essential (51 of 51 byte-identical), the light checks.
+
+## 2026-12-24 10:42 UTC: Answers kept under too small a key (memo-sweep-1224)
+
+- **The hunt:** every memo and cache of the crops and the core read for three questions: is an answer stored before it is final, does the key hold all it was computed from, does it outlive what it was read from? C++'s sema and templates were read on another branch (cpp-atom-memo-1224), the hashes inside go/arbace/** not at all.
+- **The mode :full layers of LLVM IR, assembly and MLIR:** the mark of a kept text was a 32-bit hash, which `Aa` and `BB` share, so an item renamed from the one to the other was printed as its old text. arbace.repr.kept is one helper for the three: the canonical print itself as the mark, or its SHA-256 when it is longer than 64 characters; a layer kept before is refused by name.
+- **OCaml's typer** kept a unit's interface under its name alone: the same name in two directories, in one process, gave the first one's types.
+- **goi's kept escape tags** were keyed by the package's own forms, not its imports', so an import that starts to leak its parameter went unseen; a fault of the process was kept as "no tags".
+- **pyi's IR cache:** a copy of a patched library module compiled first left the library's own module unpatched for as long as the cache stood. The kept IR is made again once.
+- **MLIR's verifier** kept an op's derived traits by its name without the registry; **repr/java without javac** kept a class path's file for the process; **b2j** kept a class as absent that was defined later (loud).
+- **Held by** tests in test/judges of llvm, asm, mlir, ocaml, python, go, java and jvm, each with the old key as a mutant that fails. test/judges/go.bash had missed 6 cases on main since 5898098b4f (its stub checkout lacked bin/lib/atomic-build.bash): completed.
+- **C's preprocessor** had the same 32-bit key for a file's bytes: cured on c-pp-dg-1224, which moves musl's forms key anyway.
+- **Not cured, the user's decision:** repr/java's :full layer has the 32-bit mark by JF5 (a) of 2026-10-18.
+- **Left, by reading:** pyi's compiled programs look the IR up by the text alone; the keys of five built drivers do not name repr/go's printer; an ambiguous answer of Rust's trait selection is kept.
+- **Not run:** goi's check, the assembly round trip, any corpus. c2j takes the 13 changed namespaces. javac's tool executable is built again (decls.ae). Read by a32a, no fault found.
