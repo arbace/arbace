@@ -149,6 +149,151 @@
             kinds))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; what an operation may say (engine-silent-1224, SPEC.md §12.19): the one check of names, for every engine that takes a flat unit.
+;; Clojure's engines ask flat-problems when they read a unit; the evaluator's loader reads the same tables, staged into
+;; go/arbace/coreflat/table.ae (arbace.kernel.flat/table-text). An engine's own :else need not say what it does not know.
+
+(def name-sets
+  "The names an attribute may have: :names, and with :bits [LO HI] the types sN and uN of that many bits; or :ints, the integers."
+  {:int {:names ["i8" "i16" "i32" "i64" "u8" "u16" "u32" "u64" "b" "p"] :bits [1 64]}
+   :float {:names ["f16" "f32" "f64"]}
+   :wide {:names ["q80" "q128" "d32" "d64" "d128"] :bits [1 8388608]}
+   :param {:names ["i8" "i16" "i32" "i64" "u8" "u16" "u32" "u64" "b" "p" "f16" "f32" "f64" ""] :bits [1 64]} ; "" an aggregate's bytes
+   :arith {:names ["add" "sub" "mul" "div" "rem" "and" "or" "xor" "shl" "shr"]}
+   :wide-arith {:names ["add" "sub" "mul" "div" "rem" "and" "or" "xor"]}
+   :shift {:names ["shl" "shr"]}
+   :float-arith {:names ["add" "sub" "mul" "div"]}
+   :compare {:names ["eq" "ne" "lt" "le" "gt" "ge"]}
+   :atomic {:names ["add" "sub" "and" "or" "xor" "nand" "max" "min" "xchg"]}
+   :order {:names ["relaxed" "consume" "acquire" "release" "acq_rel" "seq_cst" "sync"]}
+   ;; a fence's: signal __atomic_signal_fence's, libatomic before an access of an object no one instruction reads or writes (SPEC.md
+   ;; §47.8), threads a machine program's that starts threads (arbace.kernel.asm.run)
+   :fence {:names ["relaxed" "consume" "acquire" "release" "acq_rel" "seq_cst" "sync" "signal" "libatomic" "threads"]}
+   :flag {:ints [0 1]}
+   :mode {:ints [0 1 2]}
+   :storage {:ints [0 1 2]}})
+
+(def kind-names
+  "By node kind of the table, the name-sets entry of each attribute that names something."
+  '{w {:ty :wide} ld {:ty :int} fld {:ty :float} wld {:ty :wide} st {:ty :int} fst {:ty :float} wst {:ty :wide}
+    bld {:ty :int :signed :flag} wbld {:ty :wide} bst {:ty :int :signed :flag} wbst {:ty :wide}
+    ald {:ty :int :order :order} ast {:ty :int :order :order} armw {:op :atomic :ty :int :order :order}
+    acas {:ty :int :weak :flag :order :order :failure :order} fence {:order :fence}
+    cv {:ty :int} f2i {:ty :int} i2f {:ty :int :f32 :flag} w2i {:ty :int :from :wide} w2f {:from :wide :mode :mode}
+    i2w {:ty :wide :from :int} w2w {:ty :wide :from :wide} f2w {:ty :wide}
+    bin {:op :arith :ty :int} wbin {:op :wide-arith :ty :wide} wsh {:op :shift :ty :wide}
+    neg {:ty :int} bnot {:ty :int} wneg {:ty :wide} wnot {:ty :wide} fbin {:op :float-arith :f32 :flag}
+    cmp {:op :compare :ty :int} wcmp {:op :compare :ty :wide} fcmp {:op :compare} wtest {:ty :wide}})
+
+(def special-shapes
+  "The operations raised by hand: {OP {:keys [[KEY ...] ...] (the attributes it may have, each whole) :regions [N ...] :names {KEY
+  SET}}}, in the order of special-kinds."
+  '{scf.and {:keys [[]] :regions [1]} scf.or {:keys [[]] :regions [1]} scf.elvis {:keys [[]] :regions [1]}
+    scf.if {:keys [[]] :regions [1 2]} scf.seq {:keys [[]] :regions [1]} scf.stmt-expr {:keys [[]] :regions [1]}
+    core.call {:keys [[:fn] [:args :fn] [:fn :sret] [:args :fn :sret]] :regions [0]}
+    core.call-indirect {:keys [[] [:args] [:sret] [:args :sret]] :regions [0]}
+    scf.scope {:keys [[]] :regions [1]} scf.loop {:keys [[:post]] :regions [3] :names {:post :flag}}
+    core.return {:keys [[] [:size :slot]] :regions [0]}
+    scf.switch {:keys [[:cases :default :unsigned]] :regions [1] :names {:unsigned :flag}}
+    dc.capture {:keys [[:label]] :regions [1]} dc.prompt {:keys [[]] :regions [1]} scf.yield {:keys [[]] :regions [0]}
+    core.func {:keys [[:fn :sym_name] [:fn :native :sym_name]] :regions [0]}
+    core.code {:keys [[:fn :frame :nf :ni :params :ret-f32 :variadic]] :regions [1] :names {:ret-f32 :flag :variadic :flag}}
+    mach.fetch {:keys [[:fn :offset :params :ret :sym_name :text]] :regions [0]} mach.framed {:keys [[:functions]] :regions [0]}
+    flat.static {:keys [[:align :ro :size :static] [:align :name :ro :size :static]] :regions [0] :names {:ro :storage}}
+    flat.static-alias {:keys [[:of :offset :static]] :regions [0]} flat.static-at {:keys [[:address :static]] :regions [0]}
+    unit.fn-alias {:keys [[:fn :to]] :regions [0]} flat.data {:keys [[:bytes :offset :static]] :regions [0]}
+    unit.fp-flags {:keys [[]] :regions [0]}
+    unit.init {:keys [[] [:nf :ni]] :regions [1]} unit.entry {:keys [[:fn] [:fn :start]] :regions [0]}})
+
+(def commands "The operations of special-shapes that stand at a unit's top, and there alone."
+  '#{core.func core.code mach.fetch mach.framed flat.static flat.static-alias flat.static-at unit.fn-alias flat.data unit.fp-flags unit.init unit.entry})
+
+(def op-keys "The keys an operation of a flat unit may have." #{:regions :attrs :type :loc :id :from})
+
+(def ^:private name-ok
+  "Whether X is one of the names of the set S."
+  (let [sets (into {} (for [[s {:keys [names ints]}] name-sets] [s (set (concat names ints))]))]
+    (fn [s x]
+      (or (contains? (sets s) x)
+          (boolean (when-let [[lo hi] (:bits (name-sets s))]
+                     (when-let [[_ n] (and (string? x) (re-matches #"[su]([1-9][0-9]{0,6})" x))] (<= (long lo) (Long/parseLong n) (long hi)))))))))
+
+(defn- op-shape
+  "What the tables say of an operation of these name, type and attributes' keys: {:names {KEY SET} :regions [N ...]}, or a string, why
+  they have none."
+  [nm ty as top?]
+  (let [ks (vec (sort (sig-keys nm as)))
+        said #(k/pr-data (vec %))]
+    (if-let [sh (special-shapes nm)]
+      (cond (not= top? (contains? commands nm)) (if top? "it stands at the unit's top" "it stands inside a region")
+            (not (some #(= ks %) (:keys sh))) (str "the attributes " (said ks) ", not " (str/join " or " (map said (:keys sh))))
+            :else sh)
+      (let [[_ in out] ty
+            cs (when-not top? (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed))
+                                      (by-sig [nm (mapv type-class in) (type-class (first out)) (set ks)])))]
+        (cond (= 1 (count cs)) {:names (kind-names (ffirst cs)) :regions [0]}
+              top? "a top-level operation of no command"
+              (not-any? #(= nm (nth % 2)) kinds) "no operation of the flat dialect"
+              :else (str "no node kind has this operation's name, classes and attributes (" (k/pr-data ty) ", " (said ks) ")"))))))
+
+(defn flat-problems
+  "What a flat unit (its forms) says that the dialect's tables do not know, each by its name: an operation, its classes, an attribute, a
+  type or an operator an attribute names, a key of the operation, the regions and their blocks, a jump to a label its code has not. The first MAX of them, or 20."
+  [{:keys [forms]} & [mx]]
+  (let [out (ArrayList.) shapes (HashMap.) named (HashMap.) mx (long (or mx 20))
+        labels (HashMap.) jumps (ArrayList.) ; the labels a command's code has, and its jumps to a label
+        no! (fn [op & why] (.add out (str (k/op-name op) (when-let [i (:id (k/op-opts op))] (str " (id " i ")")) ": " (apply str why))))
+        ;; 2 is a break, 3 a continue: a loop's, and 2 a switch's; no other code but a label's is a jump's
+        jump! (fn [op code in] (when-not (or (and (= 2 code) in) (and (= 3 code) (= :loop in))) (.add jumps [op code])))
+        ;; a call's marks, each of an argument: nil, [:m SIZE] an aggregate's, or :pack, which takes no operand
+        marks! (fn [op nm ms n]
+                 (doseq [m ms :when (not (or (nil? m) (= :pack m) (and (vector? m) (= 2 (count m)) (= :m (first m)) (integer? (second m)))))]
+                   (no! op "an argument's mark of no kind " (k/pr-data m)))
+                 (when (and ms (not= n (count (remove #{:pack} ms)))) (no! op n " operands, " (count (remove #{:pack} ms)) " arguments")))
+        walk (fn walk [op top? in]
+               (when (< (.size out) mx)
+                 (let [o (k/op-opts op) nm (k/op-name op) as (:attrs o) rs (:regions o)
+                       kk [nm (:type o) (keys as) (when (= 'num.conv nm) (:round as)) (when (= 'num.int nm) (when (#{"neg" "bnot"} (:op as)) (:op as)))
+                           (when (= 'num.float nm) (:op as)) (:volatile as) top?]
+                       ;; a loop's condition and step stand outside it: a jump there is what is round the loop's
+                       in-of (fn [i] (case nm scf.loop (if (= 2 i) :loop in) scf.switch (or in :switch) in))
+                       label! (fn [l] (when-not (and (integer? l) (>= (long l) 16)) (no! op "the label " (k/pr-data l) " is below 16, the codes of ends, breaks and continues")))
+                       sh (or (.get shapes kk) (let [s (op-shape nm (:type o) as top?)] (.put shapes kk s) s))]
+                   (doseq [x (keys o) :when (not (op-keys x))] (no! op "the key " x))
+                   (case nm
+                     cf.label (do (label! (:label as)) (.put labels (:label as) true))
+                     dc.capture (label! (:label as))
+                     cf.br (jump! op (:label as) in)
+                     scf.switch (do (doseq [cs (:cases as)] (jump! op (peek cs) (in-of 0))) (when (not= 0 (:default as)) (jump! op (:default as) (in-of 0)))) ; :default 0, none
+                     core.call (marks! op nm (:args as) (count (second (:type o))))
+                     core.call-indirect (marks! op nm (:args as) (dec (count (second (:type o)))))
+                     nil)
+                   (if (string? sh)
+                     (no! op sh)
+                     (do (doseq [[a s] (:names sh)]
+                           (let [v (get as a) nk [s v]]
+                             (when-not (or (.get named nk) (when (name-ok s v) (.put named nk true) true))
+                               (no! op a " " (k/pr-data v) " is no " (name s)))))
+                         (when (= 'core.code nm)
+                           (doseq [b (:params as) :when (= :mem (first b)) :let [s (if (= 4 (count b)) :param :wide)]]
+                             (when-not (name-ok s (nth b 2)) (no! op "a parameter's type " (k/pr-data (nth b 2)) " is no " (name s)))))
+                         (when-not (some #(= (count rs) %) (:regions sh)) (no! op (count rs) " regions"))))
+                   (doseq [[i r] (map-indexed vector rs)]
+                     (when (next (rest r)) (no! op "a region of " (count (rest r)) " blocks"))
+                     (doseq [b (rest r) x (k/block-ops b)] (walk x false (in-of i)))))))]
+    (doseq [op forms :while (< (.size out) mx)]
+      (.clear labels) (.clear jumps)
+      (if (k/op? op)
+        (do (walk op true nil) (doseq [[j code] jumps :when (not (.get labels code))] (no! j "a jump to " code ", no label of its code")))
+        (.add out (str "a form of the unit's top that is no operation: " (k/pr-data op)))))
+    (vec (take mx out))))
+
+(defn read-flat
+  "A flat unit's text read as k/read-unit reads it, its :problems the names' too when its shape has none: how an engine reads a unit."
+  [^String text]
+  (let [u (k/read-unit text)] (if (seq (:problems u)) u (assoc u :problems (flat-problems u)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; raising
 
 (def ^:dynamic ^ArrayList *ops* nil)     ; the current block's operations
