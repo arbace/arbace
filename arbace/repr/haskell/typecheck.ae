@@ -4054,6 +4054,11 @@
                                             (assoc g f c))))
                                       given (partition 2 (nth (lval (second dd)) 2)))
                               given)]
+                  ;; (haskell-wrong-2-1224: a strict field left out was taken and a bottom built: GHC.Tc.Gen.Expr's checkMissingFields)
+                  (when-not ps
+                    (doseq [[i strict?] (map-indexed vector (drop (count cpreds) (:strict (get @*cons* cn))))
+                            :when (and strict? (not (contains? given (nth flds i nil))))]
+                      (error! "constructor ‘" (occ cn) "’ does not have the required strict field" (if-let [f (nth flds i nil)] (str " ‘" (occ f) "’") "s"))))
                   ;; hs-r5: a missing field recConError of GHC's message (dsExpr's RecordCon, mkErrorAppDs: "SPAN|FIELD", the
                   ;; construction's span, the field's label; a constructor without labels each argument with an empty one:
                   ;; unlabelled_bottom, dsrun007's C{})
@@ -4078,7 +4083,10 @@
                                            ;; through each constructor below
                                            (if (naughty? f) [f c t] (do (unify st (fn-ty te t)) [f c]))))
                                 fbs)
-                      cons* (filter (fn [[_ info]] (every? (set (:fields info)) (map first upd))) @*cons*)]
+                      cons* (filter (fn [[_ info]] (every? (set (:fields info)) (map first upd))) @*cons*)
+                      ;; (haskell-wrong-2-1224: was taken, a case of no alternative)
+                      _ (when (and (seq upd) (empty? cons*))
+                          (error! "no constructor has all the fields of the record update: " (str/join ", " (map (comp occ first) upd))))]
                   [te (list 'case ce (fresh-lv "wild")
                             (mapv (fn [[cn info]]
                                     (let [xs (mapv (fn [f] (fresh-lv (occ f))) (:fields info))
@@ -5588,6 +5596,42 @@
         ViaStrategy [:via (arg (arg s 1) 2)]
         nil))))
 
+;;; (haskell-wrong-2-1224: two instances or equations that disagree were taken)
+
+(defn- tunify
+  "The substitution under which two lists of types are one, their variables flexible, or nil"
+  [m as bs]
+  (letfn [(walk [m t] (if (and (= :tv (first t)) (contains? m (second t))) (recur m (m (second t))) t))
+          (occurs-in? [m x t] (let [t (walk m t)]
+                                (case (first t)
+                                  :tv (= x (second t))
+                                  :tc (some #(occurs-in? m x %) (nth t 2))
+                                  :app (or (occurs-in? m x (nth t 1)) (occurs-in? m x (nth t 2)))
+                                  false)))
+          (one [m a b]
+            (when m
+              (let [a (walk m a) b (walk m b)]
+                (cond
+                  (= a b) m
+                  (= :tv (first a)) (when-not (occurs-in? m (second a) b) (assoc m (second a) b))
+                  (= :tv (first b)) (when-not (occurs-in? m (second b) a) (assoc m (second b) a))
+                  (and (= :tc (first a) (first b)) (= (second a) (second b)) (= (count (nth a 2)) (count (nth b 2))))
+                  (reduce (fn [m [x y]] (one m x y)) m (map vector (nth a 2) (nth b 2)))
+                  (= :app (first a) (first b)) (one (one m (nth a 1) (nth b 1)) (nth a 2) (nth b 2))
+                  :else nil))))]
+    (when (= (count as) (count bs))
+      (reduce (fn [m [x y]] (one m x y)) m (map vector as bs)))))
+
+(defn- apart
+  "Types with their variables' names marked, so that two declarations' variables are distinct"
+  [tag ts]
+  (mapv (fn mark [t] (case (first t)
+                       :tv [:tv (str tag (second t))]
+                       :tc [:tc (second t) (mapv mark (nth t 2))]
+                       :app [:app (mark (nth t 1)) (mark (nth t 2))]
+                       t))
+        ts))
+
 (defn- fam-eqn
   "A FamEqn (ext name outer [arg...] fixity rhs) as a family branch {:tvs :lhs :rhs}: its type arguments (@k:
   kinds) left out as every kind"
@@ -5616,7 +5660,8 @@
                  (mapv (comp fam-eqn lval) (second (second info))))]
       (swap! *families* update n
              (fn [old] (merge {:eqns []} old
-                              {:flavour (cond (= 'DataFamily info) :data eqns :closed :else :open)
+                              {:injective? (boolean (and (seq? (arg fd 8)) (= 'Just (first (arg fd 8)))))
+                               :flavour (cond (= 'DataFamily info) :data eqns :closed :else :open)
                                :arity (count (arg (arg fd 5) 2))}
                               (when eqns {:eqns (binding [fam/*family?* (fn [x] (contains? @*families* x))]
                                                   (fam/compute-incomps eqns))})))))))
@@ -5628,6 +5673,19 @@
   [tfi]
   (when *families*
     (let [e (arg tfi 2) eqn (fam-eqn e)]
+      (when *own-fam-insts*
+        (let [f (nm (arg e 2))
+              {:keys [flavour injective?]} (get @*families* f)]
+          (when (not= :data flavour)
+            (doseq [[g prior] @*own-fam-insts* :when (= g f)]
+              (let [l (apart "l" (conj (vec (:lhs prior)) (:rhs prior))) r (apart "r" (conj (vec (:lhs eqn)) (:rhs eqn)))]
+                (when-let [m (tunify {} (pop l) (pop r))]
+                  (when-not (tunify m [(peek l)] [(peek r)])
+                    (error! "conflicting family instance declarations of " (occ f))))
+                (when injective?
+                  (when-let [m (tunify {} [(peek l)] [(peek r)])]
+                    (when-not (tunify m (pop l) (pop r))
+                      (error! "the equations of " (occ f) " violate its injectivity annotation")))))))))
       (when *own-fam-insts* (swap! *own-fam-insts* conj [(nm (arg e 2)) eqn]))
       (swap! *families* update (nm (arg e 2)) (fn [old] (update (merge {:flavour :open} old) :eqns (fnil conj []) eqn))))))
 
@@ -5869,7 +5927,8 @@
         res (if-let [f (:res-of opts)] (f tvs) [:tc tn (mapv (fn [x] [:tv x]) names)])
         defn* (or (:defn opts) (arg d 5)) cs (arg defn* 5)
         conlist (case (con cs) DataTypeCons (arg cs 2) NewTypeCon [(arg cs 1)] [])
-        descs (atom [])]
+        descs (atom [])
+        field-types (atom {})]
     (when *tycons*
       (swap! *tycons* assoc tn (cond-> {:flavour (if (= 'NewTypeCon (con cs)) 'newtype 'data) :tvs names
                                         :cons (vec (mapcat (fn [c] (con-names (lval c))) conlist))}
@@ -5903,6 +5962,12 @@
         (swap! *genv* assoc cn [:forall (into names exnames) (vec ctx) ty])
         ;; a field's selector: forall tvs. T tvs -> field type; a naughty one (its type mentions an existential) has
         ;; type () (GHC.Tc.TyCl.Utils' mkOneRecordSelector: is_naughty, sel_ty = unitTy)
+        ;; (haskell-wrong-2-1224: one name of two types was taken: GHC.Tc.TyCl's checkFieldCompat)
+        (doseq [[f t] fields :when (empty? exn)]
+          (let [t (deep-expand t) before (get @field-types f)]
+            (if before
+              (when (not= before t) (error! "constructors give different types for field ‘" (occ f) "’"))
+              (swap! field-types assoc f t))))
         (doseq [[f t] fields] (swap! *genv* assoc f (selector-type names res t)))
         (swap! descs conj {:name cn :arity (count argtys) :labels (mapv first fields) :infix? (= 'InfixCon (con det)) :tys argtys
                            ;; HF10-P34: each field's source bang [unpackedness strictness] (HsSrcBang's), Generic's MetaSel
@@ -6382,6 +6447,17 @@
                               :forall (recur (nth t 3))
                               ""))) ts))))
 
+(defn- fundep-check!
+  "GHC.Tc.Instance.FunDeps' checkFunDeps between the module's own instances of a class"
+  [cls ts]
+  (let [fds (:fundeps (get @*classes* cls))]
+    (doseq [i @*insts* :when (and (:local i) (= cls (first (:head i))))
+            [ls rs] fds]
+      (let [a (apart "l" (second (:head i))) b (apart "r" ts)
+            m (tunify {} (mapv a ls) (mapv b ls))]
+        (when (and m (not (tunify m (mapv a rs) (mapv b rs))))
+          (error! "instances of " (occ cls) " conflict with its functional dependency"))))))
+
 (defn- inst-decl!
   "An instance: its dictionary function's entry in the instance table; the declaration kept for the methods"
   [m d]
@@ -6399,6 +6475,7 @@
         dfun (ext-name "var" m (if (contains? taken base)
                                  (some (fn [n] (let [o (str base n)] (when-not (contains? taken o) o))) (range))
                                  base))]
+    (fundep-check! cls (mapv deep-expand ts))
     (swap! *insts* conj {:dfun dfun :tvs names :ctx ctx :head [cls (mapv deep-expand ts)] :local true
                          :mode (let [o (arg d 7)]
                                  (when (and (seq? o) (= 'Just (first o)))
@@ -6446,6 +6523,10 @@
         own (if-let [st (when isig (try (sig-type isig) (catch Throwable _ nil)))]
               (let [[svs sbody] (if (= :forall (first st)) [(nth st 1) (nth st 3)] [[] st])
                     mm (match-ty* (set svs) {} sbody body)]
+                ;; (haskell-wrong-2-1224: a signature less general than the method was taken: GHC.Tc.TyCl.Instance's
+                ;; checkInstSig, the signature's variables matched against the method's type)
+                (when-not (match-ty* (set svs) {} (deep-expand sbody) (deep-expand body))
+                  (error! "the instance signature is more specific than the method's type"))
                 (merge own (when mm (into {} (filter (fn [[k _]] (some #{k} svs)) mm)))))
               own)
         c (binding [*level* (inc *level*) *wanteds* ws *scoped-tvs* (merge *scoped-tvs* own) *given-eqs* (scope-givens)]

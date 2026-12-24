@@ -181,6 +181,7 @@
 ;;; ------------------------------------------------------------------------------------------
 ;;; Interfaces
 
+(def ^:dynamic *extensions* nil) ; the module's extensions on, the language's among them (effective-extensions)
 (def ^:dynamic *boot* false)         ; the module is an hs-boot file (rename-file of a NAME.hs-boot.edn dump)
 ;; HF10-P59 (a): GHC's -main-is FN (mainFunIs, an unqualified FN of the main module Main): the implicit header
 ;; `module Main (FN) where` (GHC.Tc.Gen.Export's rnExports, default_main) and the entry FN resolved in Main's scope
@@ -320,7 +321,11 @@
         (lookup-global ns occ q)
         (wired-name ns occ)
         ;; DataKinds: a type-level occurrence of a data constructor
-        (when (and (= ns "tc") (not (lookup-local env "tc" occ))) (lookup-global "data" occ q))
+        (when (and (= ns "tc") (not (lookup-local env "tc" occ)))
+          (when-let [n (lookup-global "data" occ q)]
+            (when (and *extensions* (not (*extensions* "DataKinds")))
+              (error! "a data constructor in a type needs the extension DataKinds"))
+            n))
         (do (if (and hole? (nil? q) (str/starts-with? occ "_"))
               (error! "typed hole: " occ)
               (error! "not in scope: " ns " " (when q (str q ".")) occ))
@@ -1762,6 +1767,308 @@
   (reduce (fn [on f] (case f ("-fdefer-typed-holes" "-fdefer-type-errors") true ("-fno-defer-typed-holes" "-fno-defer-type-errors") false on))
           false ff))
 
+;;; ------------------------------------------------------------------------------------------
+;;; The extensions a construct needs (haskell-wrong-2-1224: each was taken without it)
+
+(defn- effective-extensions
+  "The extensions on in a module: its language's set, GHC's implied ones and the flags' and pragmas' -X (header's
+  dyn-flags); nil under -fglasgow-exts, where nothing is judged"
+  [cfg given named]
+  (when-not (some #{"-fglasgow-exts"} given)
+    (header/extensions (header/dyn-flags (concat (when-let [l (:language cfg)] [(str "-X" l)])
+                                                 (map #(str "-X" %) (:extensions cfg))
+                                                 (filter string? given)
+                                                 (map #(str "-X" %) named))))))
+
+(defn- unparen [t]
+  (let [t (if (L? t) (lval t) t)]
+    (if (= 'HsParTy (con t)) (unparen (arg t 2)) t)))
+
+(defn- type-spine
+  "An applied type as [head args], the parentheses and infix operators opened"
+  [t]
+  (let [t (unparen t)]
+    (case (con t)
+      HsAppTy (let [[h as] (type-spine (arg t 2))] [h (conj as (arg t 3))])
+      HsOpTy [(arg t 4) [(arg t 3) (arg t 5)]]
+      [t []])))
+
+(defn- tyvar-name
+  "The name of a type that is a type variable, else nil"
+  [t]
+  (let [t (unparen t)]
+    (when (= 'HsTyVar (con t))
+      (let [l (arg t 3) r (if (L? l) (lval l) l)]
+        (when (and (rdr? r) (= 'tv (nth r 1))) (rdr-occ r))))))
+
+(defn- simple-instance-arg?
+  "Haskell 98's instance head argument: a type constructor applied to distinct type variables"
+  [t]
+  (let [t (unparen t)
+        vars (fn [ts] (let [vs (map tyvar-name ts)] (and (every? some? vs) (or (empty? vs) (apply distinct? vs)))))]
+    (case (con t)
+      HsListTy (vars [(arg t 2)])
+      HsFunTy (vars [(arg t 3) (arg t 4)])
+      HsTupleTy (vars (arg t 3))
+      (let [[h as] (type-spine t)] (and (nil? (tyvar-name h)) (vars as))))))
+
+(defn- simple-constraint?
+  "Haskell 98's context: a class of type variables, or of a variable applied"
+  [c]
+  (let [[h as] (type-spine c)]
+    (every? (fn [a] (or (tyvar-name a) (tyvar-name (first (type-spine a))))) as)))
+
+(defn- sig-body
+  "A HsSig's context (a vector) and body"
+  [sig]
+  (let [t (unparen (arg (lval sig) 3))
+        t (if (= 'HsForAllTy (con t)) (unparen (arg t 3)) t)]
+    (if (= 'HsQualTy (con t)) [(lval (arg t 2)) (unparen (arg t 3))] [[] t])))
+
+(defn- nodes [x]
+  (filter #(and (seq? %) (symbol? (first %))) (tree-seq coll? seq x)))
+
+(defn- check-extensions!
+  "The constructs of the declarations that need an extension the module has not (GHC's refusals: its parser's and renamer's
+  and, for the shapes of instances and contexts, its validity checker's)"
+  [decls on]
+  (let [need (fn [what & es] (when-not (some on es) (error! what " needs the extension " (first es))))
+        wildcards (fn [sig]
+                    (when (some (fn [x] (or (= 'HsWildCardTy (first x))
+                                            (and (on "NamedWildCards") (= 'HsTyVar (first x))
+                                                 (some-> (tyvar-name x) (str/starts-with? "_")))))
+                                (nodes sig))
+                      (need "a type wildcard in a signature" "PartialTypeSignatures")))]
+    (doseq [x (nodes decls)]
+      (case (first x)
+        ConDeclGADT (need "GADT syntax" "GADTSyntax" "GADTs")
+        ConDeclH98 (when (or (true? (arg x 3)) (just-val (arg x 5)))
+                     (need "an existential constructor or a constructor's context" "ExistentialQuantification" "GADTs"))
+        HsDerivingClause (when (just-val (arg x 2)) (need "a deriving strategy" "DerivingStrategies" "DerivingVia"))
+        ExplicitTuple (when (some #(and (seq? %) (= 'Missing (first %))) (arg x 2)) (need "a tuple section" "TupleSections"))
+        HsAppType (need "a type application" "TypeApplications")
+        SigPat (need "a pattern signature" "ScopedTypeVariables" "PatternSignatures")
+        ViewPat (need "a view pattern" "ViewPatterns")
+        HsRecFields (when (just-val (arg x 3)) (need "a record wildcard" "RecordWildCards"))
+        (HsListTy HsAppTy) (when (= 'HsForAllTy (con (unparen (if (= 'HsListTy (first x)) (arg x 2) (arg x 3)))))
+                             (need "a polymorphic type as a type's argument" "ImpredicativeTypes"))
+        TypeSig (let [sig (arg (arg x 3) 2)]
+                  (wildcards sig)
+                  (when-not (or (on "FlexibleContexts") (every? simple-constraint? (first (sig-body sig))))
+                    (need "a context beyond a class of type variables" "FlexibleContexts")))
+        ClassDecl (let [vs (arg (arg x 4) 2)]
+                    (when (not= 1 (count vs)) (need "a class without exactly one parameter" "MultiParamTypeClasses" "NullaryTypeClasses")))
+        ClsInstDecl (let [[ctx head] (sig-body (arg x 2))]
+                      (when-not (or (on "FlexibleInstances") (every? simple-instance-arg? (second (type-spine head))))
+                        (need "an instance head that is no constructor of distinct variables" "FlexibleInstances"))
+                      (when-not (or (on "FlexibleContexts") (every? simple-constraint? ctx))
+                        (need "a context beyond a class of type variables" "FlexibleContexts"))
+                      (when (some #(= 'ClassOpSig (con (lval %))) (arg x 4))
+                        (need "a signature in an instance" "InstanceSigs")))
+        nil))))
+
+;;; ------------------------------------------------------------------------------------------
+;;; The declarations' own checks (haskell-wrong-2-1224: each program was taken, GHC refuses it)
+
+(defn- tycon-occ
+  "The name of a type that is an unqualified constructor or operator, else nil"
+  [t]
+  (let [t (unparen t)]
+    (when (= 'HsTyVar (con t))
+      (let [l (arg t 3) r (if (L? l) (lval l) l)]
+        (when (and (rdr? r) (= 'tc (nth r 1))) (rdr-occ r))))))
+
+(defn- cycle-in
+  "A key of graph (name -> names) that reaches itself, or nil"
+  [graph]
+  (first (for [k (sort (keys graph))
+               :when (loop [seen #{} todo (vec (graph k))]
+                       (cond (empty? todo) false
+                             (= k (peek todo)) true
+                             (seen (peek todo)) (recur seen (pop todo))
+                             :else (recur (conj seen (peek todo)) (into (pop todo) (graph (peek todo))))))]
+           k)))
+
+(defn- dups [xs]
+  (first (for [[x n] (frequencies xs) :when (> n 1)] x)))
+
+(defn- sig-names
+  "The names a signature in a binding group or a class gives, else nil"
+  [x]
+  (when (L? x)
+    (let [v (lval x)
+          v (if (and (seq? v) (= 'SigD (con v))) (arg v 2) v)]
+      (when (seq? v)
+        (let [ns (case (con v) TypeSig (arg v 2) ClassOpSig (when-not (true? (arg v 2)) (arg v 3)) nil)]
+          (seq (map (comp rdr-occ lval) ns)))))))
+
+(defn- con-fields-of
+  "A data constructor declaration's field types (CDF forms) in order"
+  [cv]
+  (let [det (arg cv 6)]
+    (case (con det)
+      PrefixCon (vec (last (rest det)))
+      InfixCon [(arg det 1) (arg det 2)]
+      RecCon (vec (mapcat (fn [f] (let [fv (lval f)] (repeat (count (arg fv 2)) (arg fv 3)))) (lval (arg det 1))))
+      [])))
+
+;; (haskell-wrong-2-1224: a derivation GHC refuses was taken, its instance made wrong or left empty)
+
+(def ^:private stock-classes
+  #{"Eq" "Ord" "Show" "Read" "Enum" "Bounded" "Ix" "Data" "Typeable" "Generic" "Generic1" "Functor" "Foldable" "Traversable" "Lift"})
+
+(defn- contravariant?
+  "Does the variable occur in t at a contravariant place (flip? so far), or, with any-arrow?, under an arrow at all"
+  [t v flip? any-arrow?]
+  (let [t (unparen t)
+        occurs? (fn [t] (some #(= v (tyvar-name %)) (nodes t)))]
+    (if (= 'HsFunTy (con t))
+      (if any-arrow?
+        (boolean (or (occurs? (arg t 3)) (occurs? (arg t 4))))
+        (or (contravariant? (arg t 3) v (not flip?) any-arrow?) (contravariant? (arg t 4) v flip? any-arrow?)))
+      (let [[h as] (type-spine t)]
+        (cond (seq as) (boolean (some #(contravariant? % v flip? any-arrow?) as))
+              (= 'HsTyVar (con (unparen t))) (and flip? (= v (tyvar-name t)))
+              (= 'HsListTy (con t)) (contravariant? (arg t 2) v flip? any-arrow?)
+              (= 'HsTupleTy (con t)) (boolean (some #(contravariant? % v flip? any-arrow?) (arg t 3)))
+              :else false)))))
+
+(defn- check-deriving!
+  "A data declaration's deriving clauses (GHC.Tc.Deriv's conditions on the stock classes)"
+  [t on]
+  (let [defn* (arg t 5) cs (arg defn* 5)
+        newtype? (= 'NewTypeCon (con cs))
+        cons (map lval (case (con cs) DataTypeCons (arg cs 2) NewTypeCon [(arg cs 1)] []))
+        h98 (filter #(= 'ConDeclH98 (con %)) cons)
+        plain? (= (count h98) (count cons))
+        nullary? (and plain? (seq cons) (every? #(empty? (con-fields-of %)) h98))
+        single? (and plain? (= 1 (count cons)))
+        v (when-let [b (last (arg (arg t 3) 2))]
+            (let [bv (arg (lval b) 3)] (when (= 'HsBndrVar (con bv)) (rdr-occ (lval (arg bv 2))))))]
+    (doseq [cl (arg defn* 6) :let [cv (lval cl)] :when (= 'HsDerivingClause (con cv))
+            :let [strat (when-let [s (just-val (arg cv 2))] (con (lval s)))]
+            :when (contains? #{nil 'StockStrategy} strat)
+            :let [dct (lval (arg cv 3))]
+            sg (case (con dct) DctMulti (arg dct 2) DctSingle [(arg dct 2)] [])]
+      (let [body (loop [b (unparen (arg (lval sg) 3))] (if (= 'HsDocTy (con b)) (recur (unparen (arg b 2))) b))
+            cls (tycon-occ body)]
+        (when cls
+          (cond
+            (and (not (stock-classes cls)) (not (on "DeriveAnyClass"))
+                 (not (and newtype? (nil? strat) (on "GeneralizedNewtypeDeriving"))))
+            (error! "can't make a derived instance of ‘" cls "’: it is no stock derivable class")
+            (and (= cls "Enum") (not nullary?) (not (and newtype? (on "GeneralizedNewtypeDeriving"))))
+            (error! "can't make a derived instance of ‘Enum’: the type is not an enumeration")
+            (and (#{"Bounded" "Ix"} cls) (not nullary?) (not single?))
+            (error! "can't make a derived instance of ‘" cls "’: the type is neither an enumeration nor has one constructor")
+            (and v (#{"Functor" "Foldable" "Traversable"} cls)
+                 (some (fn [c] (some (fn [f] (contravariant? (last (butlast (if (L? f) (lval f) f))) v false (not= cls "Functor")))
+                                     (con-fields-of c)))
+                       h98))
+            (error! "can't make a derived instance of ‘" cls "’: the type's last variable is used in a function argument")))))))
+
+(defn- check-decls!
+  [decls tops on]
+  (let [vs (map lval decls)
+        tycls (for [v vs :when (= 'TyClD (con v))] (arg v 2))
+        bound (set (map (fn [{:keys [name]}] (nth name 3)) tops))
+        fixity-names (fn [sig] (when (= 'FixSig (con sig)) (map (comp rdr-occ lval) (arg (arg sig 2) 2))))
+        classes (filter #(= 'ClassDecl (con %)) tycls)
+        families (into {} (for [x (nodes decls) :when (= 'FamilyDecl (first x)) :when (not= 'DataFamily (arg x 2))]
+                            [(rdr-occ (lval (arg x 4))) (count (arg (arg x 5) 2))]))]
+    ;; signatures and fixities
+    (doseq [c (tree-seq coll? seq decls) :when (vector? c)]
+      (when-let [n (dups (mapcat sig-names c))] (error! "duplicate type signatures for ‘" n "’")))
+    (doseq [v vs :when (= 'SigD (con v)) n (fixity-names (arg v 2))]
+      (when-not (bound n) (error! "the fixity signature for ‘" n "’ lacks an accompanying binding")))
+    (doseq [c classes]
+      (let [methods (set (mapcat sig-names [(vec (arg c 7))]))
+            methods (into methods (mapcat sig-names (arg c 7)))]
+        (doseq [s (arg c 7) n (fixity-names (lval s))]
+          (when-not (methods n) (error! "the fixity signature for ‘" n "’ lacks an accompanying binding")))))
+    ;; clauses
+    (doseq [x (nodes decls) :when (= 'FunBind (first x))]
+      (let [arities (distinct (for [m (lval (arg (arg x 3) 2))] (count (lval (arg (lval m) 3)))))]
+        (when (next arities)
+          (error! "equations for ‘" (rdr-occ (lval (arg x 2))) "’ have different numbers of arguments"))))
+    ;; default declarations: one a class
+    (when (dups (for [v vs :when (= 'DefD (con v))] (str (arg (arg v 2) 2))))
+      (error! "multiple default declarations"))
+    ;; an associated type's instance is at its class instance's arguments
+    (let [blank (fn blank [t] (let [t (unparen t)]
+                                (cond (tyvar-name t) 'v
+                                      (and (seq? t) (= 'HsTyVar (con t))) (tycon-occ t)
+                                      (coll? t) (mapv blank t)
+                                      :else t)))
+          assoc-fams (into {} (for [c classes]
+                                (let [ps (vec (for [b (arg (arg c 4) 2) :let [bv (arg (lval b) 3)]] (rdr-occ (lval (arg bv 2)))))]
+                                  [(rdr-occ (lval (arg c 3)))
+                                   (into {} (for [x (nodes c) :when (= 'FamilyDecl (first x))]
+                                              [(rdr-occ (lval (arg x 4)))
+                                               (vec (for [b (arg (arg x 5) 2) :let [bv (arg (lval b) 3)]]
+                                                      (.indexOf ^java.util.List ps (rdr-occ (lval (arg bv 2))))))]))])))]
+      (doseq [x (nodes decls) :when (= 'ClsInstDecl (first x))]
+        (let [[h args] (type-spine (second (sig-body (arg x 2))))
+              fams (assoc-fams (tycon-occ h))]
+          (doseq [y (nodes x) :when (= 'TyFamInstDecl (first y))]
+            (let [e (arg y 2)
+                  pats (vec (for [a (arg e 4) :when (= 'HsValArg (con a))] (arg a 2)))]
+              (doseq [[pat j] (map vector pats (get fams (rdr-occ (lval (arg e 2)))))
+                      :when (and (<= 0 j) (< j (count args)))]
+                (when (not= (blank pat) (blank (nth args j)))
+                  (error! "type indexes don't match the class instance head of " (tycon-occ h)))))))))
+    ;; type declarations
+    (doseq [t tycls]
+      (let [[nl qtvs] (case (con t)
+                        (DataDecl SynDecl) [(arg t 2) (arg t 3)]
+                        ClassDecl [(arg t 3) (arg t 4)]
+                        [nil nil])]
+        (when qtvs
+          (when-let [a (dups (for [b (arg qtvs 2) :let [bv (arg (lval b) 3)] :when (= 'HsBndrVar (con bv))]
+                               (rdr-occ (lval (arg bv 2)))))]
+            (error! "conflicting definitions for ‘" a "’ in the declaration of ‘" (rdr-occ (lval nl)) "’"))))
+      (when (#{'DataDecl 'SynDecl} (con t))
+        (when (some #(= 'HsWildCardTy (first %)) (nodes t)) (error! "a wildcard is not allowed in a type declaration")))
+      (when (and on (= 'DataDecl (con t)))
+        (check-deriving! t on))
+      (when (= 'DataDecl (con t))
+        (let [cs (arg (arg t 5) 5)]
+          (when (= 'NewTypeCon (con cs))
+            (let [cv (lval (arg cs 1))]
+              (when (= 'ConDeclH98 (con cv))
+                (let [fs (con-fields-of cv)]
+                  (when (not= 1 (count fs)) (error! "a newtype constructor must have exactly one field"))
+                  (when (some #(= 'SrcStrict (nth (if (L? %) (lval %) %) 3 nil)) fs)
+                    (error! "a newtype constructor cannot have a strictness annotation")))))))))
+    ;; synonyms and superclasses may not be cyclic
+    (let [syns (for [t tycls :when (= 'SynDecl (con t))] t)
+          names (set (map #(rdr-occ (lval (arg % 2))) syns))]
+      (when-let [n (cycle-in (into {} (for [t syns]
+                                        [(rdr-occ (lval (arg t 2))) (keep (fn [x] (names (tycon-occ x))) (nodes (arg t 5)))])))]
+        (error! "cycle in type synonym declarations: ‘" n "’")))
+    (when-not (and on (on "UndecidableSuperClasses"))
+      (let [names (set (map #(rdr-occ (lval (arg % 3))) classes))]
+        (when-let [n (cycle-in (into {} (for [t classes]
+                                          [(rdr-occ (lval (arg t 3)))
+                                           (keep (fn [c] (names (tycon-occ (first (type-spine c))))) (lval (or (just-val (arg t 2)) (list 'L nil []))))])))]
+          (error! "superclass cycle for ‘" n "’"))))
+    ;; a type family takes all its arguments
+    (when (seq families)
+      (letfn [(walk [x]
+                (cond
+                  (and (seq? x) (#{'HsAppTy 'HsTyVar} (first x)))
+                  (let [[h as] (type-spine x)
+                        n (tycon-occ h)]
+                    (if-let [ar (families n)]
+                      (when (< (count as) ar) (error! "the type family ‘" n "’ should have " ar " arguments, but has been given " (count as)))
+                      (when (= 'HsAppTy (first x)) (walk (seq (list h)))))
+                    (when (= 'HsAppTy (first x)) (doseq [a as] (walk a))))
+                  (coll? x) (doseq [y x] (walk y))))]
+        (walk decls)))))
+
+(def ^:private unsafe-modules
+  #{"System.IO.Unsafe" "Unsafe.Coerce" "GHC.Base" "GHC.Exts" "GHC.Prim" "GHC.IO" "GHC.IO.Unsafe"})
+
 (defn rename-module
   "Rename a module's parse tree (the dump's forms): the output as a map of strings"
   [forms]
@@ -1787,9 +2094,22 @@
     (binding [*mod* m *exts* exts
               *genv* (atom {}) *fixities* (atom {}) *children* (atom {}) *fields* (atom {})
               *occs* (atom #{}) *ops* (atom #{}) *groups* (atom []) *errors* (atom [])
+              *extensions* nil
               *uses* nil *rnames* (java.util.IdentityHashMap.) *rnodes* (java.util.IdentityHashMap.)]
       (let [{:keys [tops cons-fields]} (phase :collect-tops (collect-tops m decls))
             _ (reset! *fields* cons-fields)
+            _ (when-not *boot*
+                (when-let [on (effective-extensions cfg given (for [p prag :when (= 'language (first p)) n (nth p 2)] (str n)))]
+                  (set! *extensions* on)
+                  (check-extensions! decls on)))
+            _ (when-not *boot*
+                (check-decls! decls tops (or *extensions* (set exts))))
+            ;; (haskell-wrong-2-1224: Safe Haskell's refusals: the modules known unsafe and newtype deriving)
+            _ (when (or (some #{"-XSafe"} given) (contains? exts "Safe"))
+                (doseq [i imports :let [im (modname (lval (arg (lval i) 2)))] :when (unsafe-modules im)]
+                  (error! "‘" im "’ can't be safely imported: the module is unsafe"))
+                (when (contains? exts "GeneralizedNewtypeDeriving")
+                  (error! "GeneralizedNewtypeDeriving is not allowed in Safe Haskell")))
             _ (when-not *boot* (declared-once! tops))
             _ (doseq [{:keys [name parent]} tops] (add-gre! name #{m} true parent))
             _ (doseq [{:keys [name parent]} tops] (when parent (note-children! parent [name])))
