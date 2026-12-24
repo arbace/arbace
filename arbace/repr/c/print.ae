@@ -285,9 +285,11 @@
                 (str/join " " (assoc words i (first (split-type u "" nil)))))))))
 
 (defn- qual-head?
-  "Whether a type form begins with a qualifier: const, volatile, ... or an (atomic T) whose T does (the qualifier _Atomic)."
+  "Whether a type form begins with a qualifier: const, volatile, ... or an (atomic T) that is the qualifier _Atomic, not the specifier
+  `_Atomic(T)` (:c/of): `_Atomic CI x` of a typedef of const int is right C, `_Atomic(CI) x` is not (silent-left-1224)."
   [t]
-  (and (seq? t) (or (contains? quals (first t)) (and (= 'atomic (first t)) (qual-head? (second t))))))
+  (and (seq? t) (or (contains? quals (first t))
+                    (and (= 'atomic (first t)) (not (:c/of (meta t))) (let [u (second t)] (not (and (seq? u) ('#{array fn} (first u)))))))))
 
 (defn split-type
   "A type form around the declarator text `inner`: [specifiers declarator] (no type: implicit int); with `words` (a
@@ -297,8 +299,8 @@
   (loop [t (if (nil? t) 'int t) inner inner]
     (cond
       (paren-attrs t) (recur (vary-meta t dissoc :c/paren-attrs) (paren-wrap (paren-attrs t) inner))
-      ;; qualifiers: on a pointer after its *, else before the base; an (atomic T) of a qualified T is the qualifier _Atomic
-      ;; (`_Atomic const volatile int`: _Atomic(T) of a qualified T is a constraint violation, 6.7.3.5)
+      ;; qualifiers: on a pointer after its *, else before the base; an (atomic T) is the qualifier _Atomic but for the
+      ;; specifier's mark :c/of (6.7.3.5: `_Atomic const volatile int` is right, _Atomic(T) of a qualified T is not)
       (qual-head? t)
       (let [[qs x] (loop [t t qs []] (if (qual-head? t) (recur (second t) (conj qs (first t))) [qs t]))
             qname #(if (= 'atomic %) "_Atomic" (name %))]
@@ -318,7 +320,7 @@
       (let [m (meta t)
             [size u] (if (= 3 (count t)) [(nth t 1) (nth t 2)] [nil (nth t 1)])
             q (str/join " " (concat (when (:c/static m) ["static"]) (when-let [a (:c/index-attrs m)] [(attrs-str a)]) (map name (:c/quals m))))
-            sz (cond (= size '*) "*" (some? size) (expr-str size 15 m 1) :else "")]
+            sz (cond (= size '*) "*" (= 3 (count t)) (expr-str size 15 m 1) :else "")] ; (array nil T): `[nullptr]`
         (recur u (str inner "[" (join-sp q sz) "]" (when-let [a (:c/attrs m)] (str " " (attrs-str a))))))
       (and (seq? t) (= (first t) 'fn))
       (let [[_ ps r] t]

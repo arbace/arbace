@@ -404,8 +404,8 @@ is a symbol the unit has (alias-chain.c): it is refused, if at all, as that alia
 | `__int128`, `unsigned __int128` (GNU) | `__int128`, `unsigned-__int128` |
 | `T *` | `(* T)` |
 | `const T`, `volatile T`, `restrict T` (on pointers) | `(const T)`, `(volatile T)`, `(restrict T)`; nested in written order, outermost first: `T *const volatile` is `(const (volatile (* T)))` |
-| `_Atomic(T)`, `_Atomic T` | `(atomic T)` (6.2.5: the same type) |
-| `T[10]`, `T[]`, `T[n]`, `T[*]` | `(array 10 T)`, `(array T)`, `(array n T)` (a VLA when `n` is not a constant expression, derived), `(array * T)` |
+| `_Atomic(T)`, `_Atomic T` | `(atomic T)` (6.2.5: the same type), the specifier `_Atomic(T)` marked `:c/of`: its T has no qualifiers (6.7.3.5; the checker's), and the print writes each as it stood (silent-left-1224: `_Atomic CI` of a typedef of `const int` was printed `_Atomic(CI)`, which is wrong C) |
+| `T[10]`, `T[]`, `T[n]`, `T[*]` | `(array 10 T)`, `(array T)`, `(array n T)` (a VLA when `n` is not a constant expression, derived), `(array * T)`; `T[nullptr]` is `(array nil T)`, refused by the checker |
 | array parameter `T a[static 3]`, `T a[const 3]`, `T a[restrict static n]` | `^:c/static (array 3 T)`, `^{:c/quals [const]} (array 3 T)`, `^{:c/quals [restrict] :c/static true} (array n T)` |
 | `R(int, char *, ...)`, `R(...)`, `R(void)`, `R()` | `(fn [int (* char) &] R)`, `(fn [&] R)` (C23), `(fn [void] R)`, `(fn [] R)` (§5.3) |
 | `struct s`, `union u`, `enum e` | `(struct s)`, `(union u)`, `(enum e)` |
