@@ -83,6 +83,8 @@ static void *forker(void *a) {
 
 /* a signal ignored is discarded where it is pending, in the threads of the process that ignores it alone: the child's SIG_IGN leaves what
    the parent's threads, its own too, block and hold, the parent's takes what the thread waiting for the child holds */
+static volatile int htid, got3;
+static void on3(int s) { got3 += syscall(SYS_gettid) == htid ? 1 : 100; }
 static int held(int sig) { sigset_t p; sigpending(&p); return sigismember(&p, sig); }
 static int child4(void *a) {
   /* the five its parent holds, three the waiting thread's, one the process's and one the holder's, count for RLIMIT_SIGPENDING */
@@ -91,6 +93,7 @@ static int child4(void *a) {
   setrlimit(RLIMIT_SIGPENDING, &l);
   int full = syscall(SYS_rt_sigqueueinfo, syscall(SYS_getpid), SIGRTMIN, &i) == -1 && errno == EAGAIN;
   signal(SIGRTMIN, SIG_IGN), signal(SIGALRM, SIG_IGN), signal(SIGUSR2, SIG_IGN), signal(SIGUSR2, SIG_DFL);
+  signal(SIGHUP, SIG_IGN), syscall(SYS_tkill, htid, SIGHUP); /* the holder's process handles it */
   in = 6;
   while (step != 6) ms(1);
   _exit(!full || held(SIGUSR1) || held(SIGUSR2) || held(SIGRTMIN));
@@ -100,9 +103,11 @@ static void *holder(void *a) {
   sigemptyset(&u), sigaddset(&u, SIGUSR2);
   pthread_sigmask(SIG_BLOCK, &u, 0);
   pthread_kill(pthread_self(), SIGUSR2);
+  htid = syscall(SYS_gettid);
   in = 5;
   while (in != 6) ms(1);
   CK(held(SIGUSR2));
+  CK(got3 == 1);
   signal(SIGUSR1, SIG_IGN), signal(SIGUSR1, on1);
   step = 6;
   return 0;
@@ -148,6 +153,7 @@ int main(void) {
   pthread_sigmask(SIG_BLOCK, &u, 0);
   pthread_kill(mainth, SIGUSR1), pthread_kill(mainth, SIGALRM), pthread_kill(mainth, SIGRTMIN), kill(getpid(), SIGRTMIN);
   CK(held(SIGUSR1));
+  signal(SIGHUP, on3);
   pthread_create(&t, 0, holder, 0);
   while (in != 5) ms(1);
   p = clone(child4, stk + sizeof stk, CLONE_VM | CLONE_VFORK | SIGCHLD, 0);
