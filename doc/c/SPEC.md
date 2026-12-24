@@ -3862,8 +3862,9 @@ bit for bit. What stays apart:
     (c2r-fn-aligned.c; translate-fn), an alignment a declaration after the definition gives too (the checker's late-aligns!).
   - `__builtin_object_size` of an operand whose object ci may know: c2r printed the unknown where ci folds, so it is not yet,
     unless ci surely answers the unknown (os-unknown?): a pointer loaded or returned, a conversion or a constant offset of one,
-    a varying offset or index, a place through such a pointer (`sp->a`, FORTIFY's shape, `&gp[3]`). c2r does not fold it
-    itself while ci's fold is still settling (c2r-object-size.c, c2r-object-size-unknown.c; builtin-value, os-folded!).
+    a varying offset or index, a place through such a pointer (`sp->a`, FORTIFY's shape, `&gp[3]`), or an operand with a side
+    effect anywhere (os-effect?: `(k++, a)`, `&a[k++]`, gcc's unknown, nothing evaluated). c2r does not fold it itself while
+    ci's fold is still settling (c2r-object-size.c, c2r-object-size-unknown.c; builtin-value, os-folded!).
     c2r-constant-p.c asks pointers' objects, which are the unknown on every road. The dynamic one's unknown is gcc's and ci's,
     0 for types 2 and 3.
   - An object nothing defines: c2r's link of the C was unbound, so `nowhere` sat at 0 on both sides, a hollow both-fault. The C

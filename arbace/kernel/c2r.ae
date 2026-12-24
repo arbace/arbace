@@ -3514,18 +3514,33 @@
                     ("flat.addr" "flat.decay") (os-place-unknown? (first os) n)
                     false)))))
 
+(def ^:private os-effect-ops #{"flat.update" "flat.store" "core.call" "core.call-indirect"})
+
+(defn- os-effect?
+  "c-words-roads-1224: whether the operand V holds a side effect anywhere: an update, a store or a call, an operand's or one in a
+  comma's or a statement expression's regions (`(k++, a)`, `&a[k++]`, `({ k++; a; })`). gcc's fold_builtin_object_size answers
+  the unknown for it, unevaluated, and so does ci's builder since c-words-1224's 90c31e87da; c2r's literal evaluates nothing.
+  C2R_FAULT objsize-effect: no effect seen."
+  [v]
+  (letfn [(op? [o n] (and (< (long n) 64)
+                          (or (contains? os-effect-ops (oname o))
+                              (some #(val? % (inc (long n))) (operands o))
+                              (some (fn [r] (some #(op? % (inc (long n))) (region-ops r))) (regions o)))))
+          (val? [x n] (when-let [o (get *prod* x)] (op? o n)))]
+    (boolean (and (not (fault? "objsize-effect")) (val? v 0)))))
+
 (defn- os-folded!
   "c-words-roads-1224: refuses __builtin_object_size (or the dynamic one, B) of the operand V unless its answer is surely the
-  unknown (os-unknown?): ci's builder folds since c-words-1224 what gcc -O0 knows (arbace.c.build's object-size, os-pointer: an
-  object's address, `&x.m`, `&a[2]`, an array that decays, a string literal, a pointer conversion of one, one plus a constant),
-  where c2r's unknown would contradict it. C2R_FAULT objsize: the unknown printed always; objsize-narrow: only a pointer loaded
-  or returned, conversions and offsets set aside (d819dcce80's rule)."
+  unknown (os-unknown?, or an operand with a side effect: os-effect?): ci's builder folds since c-words-1224 what gcc -O0 knows
+  (arbace.c.build's object-size, os-pointer: an object's address, `&x.m`, `&a[2]`, an array that decays, a string literal, a
+  pointer conversion of one, one plus a constant), where c2r's unknown would contradict it. C2R_FAULT objsize: the unknown
+  printed always; objsize-narrow: only a pointer loaded or returned, conversions and offsets set aside (d819dcce80's rule)."
   [b v]
   (let [narrow (fn [] (let [base (loop [v v n 0]
                                    (let [o (get *prod* v)]
                                      (if (and o (< n 64) (#{"num.conv" "num.arith" "flat.offset"} (oname o))) (recur (first (operands o)) (inc n)) o)))]
                         (boolean (and base (#{"flat.load" "core.call"} (oname base))))))]
-    (when-not (or (if (fault? "objsize-narrow") (narrow) (os-unknown? v 0)) (fault? "objsize"))
+    (when-not (or (if (fault? "objsize-narrow") (narrow) (or (os-unknown? v 0) (os-effect? v))) (fault? "objsize"))
       (machine! :builtin (str b " of an operand whose object ci may know, which ci folds as gcc -O0 does: not yet")))))
 
 (defn- builtin-value [op args]
