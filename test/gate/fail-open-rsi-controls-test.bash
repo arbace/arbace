@@ -6,6 +6,7 @@
 # test/rust/essential.txt) to the run's lists, an empty plan refused, and run-judge fails a run of no row. A planted work directory,
 # the real judge on stage 0, no program run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}

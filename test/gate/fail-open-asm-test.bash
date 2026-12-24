@@ -7,6 +7,7 @@
 #  - relax-check's controls (step asm-riscv64-essential): _control/relax-no-c and _control/relax-empty count as failing only by the
 #    judge's own line (relax_differs: N stated targets, N > 0, fewer equal; "0 stated targets, 0 equal"), never by any non-zero exit
 # Planted lists and outputs, no tool run.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

@@ -4,6 +4,7 @@
 # into WORK/ID/ref/NAME.{pp,lex}[.status], which arbace.repr.cpp.ppcheck's judge reads; a run without --record cleared WORK/ID/port
 # and files.tsv only, and a chunk the reference failed on is only echoed, so the earlier run's outputs were judged. Now each
 # corpus's ref/ is cleared before the reference's lists are made. The clearing block run alone on a planted work directory.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
