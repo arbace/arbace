@@ -3295,3 +3295,19 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **bin/heavy-lock:** `--help` and `--status` were each queued as a command of 24 GiB. A first argument that begins with `-`, but for `--queue`, is refused by name, status 2, before a ticket is written; `-h` and `--help` print the usage. Rows in test/gate/heavy-lock-test.bash (case 18), which show that no ticket, queue or lock file is made.
 - **test/gate/plan.ae:** most :inputs patterns are literal names, and each was a scan of the whole checkout; they are looked up in the paths' set now. A record's ids and a corpora file's subset, asked for half a dozen times in one plan, are kept as long as the file's time and length are the same. A digest's hex digits come from one number instead of 32 formats. A `--full` plan: 130 s to 87 s, byte for byte the same (after gate-tests-time-1224's 254 s to 144 s under more load).
 - **Checked:** heavy-lock-test, plan-logic, the plan's outputs compared. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:51 UTC: C++: members that differ in their requires-clauses alone, who asks for an access, an expansion inside another (cpp-diff-4-1224)
+
+- **Silently wrong on main, right now:** `int m() requires C<T>` beside `int m()` in a class template were one function; now two, the more constrained called, their names clang 23's.
+- A definition outside the class whose requires-clause is not satisfied gave its body to the unconstrained member: `Out<char>().m()` was 13, g++ 11; also when spelled otherwise, `requires n::C<T>`.
+- `il<(N + il<N...>::s)...>`: the inner `N...` was one element; now the whole pack. A pattern's packs are not those of the expansions and folds inside it.
+- Asked by a concept or a variable template, true for a private member of a class with a friend function, an enumerator, static member or member type through a private base, a private operator new or destructor, `delete` of a `void *`.
+- `new T` with T = X[2] called X's operator new, not operator new[], and gave a pointer to the array.
+- **g++ 15.2 and the text differ** in a requirement on five forms, each a line of SPEC §51; Arbace follows the text and clang++ there. Outside a requirement what g++ builds is built (the sample new-undeletable).
+- **Still wrong, silent, main the same:** `R C::*` and `R (C::*)(X...)` as a type parameter's pattern; `R(X...) noexcept`, taken for `int(int)` too; a requirement in a closure's or a local class's body, which says yes to any private member; one in a default argument, which says no to the class's own.
+- **Beside cpp-concepts-table-1223,** which cured the constrained member against the unconstrained one too: this branch's rule is kept, it orders two constrained ones as well.
+- **Left for cpp-diff-5:** those, then the refusals: `k(w<A, T>...)`, `std::variant<int, std::string> v("yy")`, `Q<int>::f<7l>`, folds in template arguments, `il<(N >> 1)...>`.
+- **Read by a non-author:** it found one right answer of main that the branch had lost, silently: a friend's body made for a variable's initializer was refused its class's members. Cured at 41ddee8c5f with a sample; two more of its finds, main's too, cured with it.
+- **Run at 41ddee8c5f:** the compile check of sema and template, 0 failed; the digests of 207 samples (205 unmoved, two refused by name as `refusals.edn` has them); concepts-diag, 27 cases, 0 not behaving. The eight new samples print what g++ prints.
+- **Not run:** ci, the evaluator and native on the new samples; the C++ corpora and dg lists; core-kept; arm64.
+- Built as recommended, not ruled by the user.
