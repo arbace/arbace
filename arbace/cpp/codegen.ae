@@ -3977,6 +3977,10 @@
                 (let [f (sema/fnd (:fn e))]
                   [(if (:virtual f) [off 'i64 (inc (* 8 (long (vtable-index (:cls f) (:fn e) nil))))] [off 'ptr (want-fn! (:fn e))])
                    [(+ off 8) 'i64 0]])
+                ;; (and one converted to a derived class's, its adjustment the base's offset)
+                (and (= :mptr-adj (:op e)) (abi/mfn-ptr? tu))
+                (when-let [[f [o lt adj]] (const-leaves (:ty (:e e)) (assoc init :e (:e e)) off)]
+                  (when (integer? adj) [f [o lt (+ (long adj) (long (:off e)))]]))
                 (not (abi/scalar? tu))
                 ;; (cpp-rt-own2: a class object initialized by a prvalue a constant expression gives, by the evaluator, as clang's
                 ;; ConstantEmitter: <charconv>'s `static constexpr type value = (_DecOnly, _S_make_table());`, text_encoding.cc's
@@ -4104,16 +4108,23 @@
                 (let [l (abi/layout cid)
                       bl (binding [*const-top* false] (mapv (fn [b] (const-leaves {:k :class :id (:base b)} (:init b) (+ off (long (nth (:bases l) (:idx b)))))) (:bases ti)))
                       fl (binding [*const-top* true] (mapv (fn [fi] (let [fd (nth (:fields (abi/cls cid)) (:field fi))]
-                                         (when-not (:bits fd) (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi))))))))
+                                         (if (:bits fd) [] (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi))))))))
                               (:fields ti)))
                       ;; (a field without an initializer, zero-initialized in a static object, [basic.start.static]/2)
                       fl (into fl (for [[i fd] (map-indexed vector (:fields (abi/cls cid)))
                                         :when (not (or (:bits fd) (abi/ref? (:ty fd)) (:union (abi/cls cid)) (some #(= i (:field %)) (:fields ti))))]
                                     (with-null-slots (:ty fd) [] (+ off (long (nth (:fields l) i))))))
                       vl (when (and *const-top* (abi/dynamic? cid))
-                           (for [{c :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [c o])]))]
-                  (when (and (every? some? bl) (every? some? fl))
-                    (vec (concat (apply concat bl) (apply concat fl) vl)))))
+                           (for [{c :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [c o])]))
+                      ;; (cpp-diff-6-1224: its bit-fields' bytes, one without an initializer zero: `struct B { int x = 1; int bf : 3 = 2; }; B gb;`
+                      ;; had been filled at the program's start, after what an earlier initializer read, [basic.start.static]/2)
+                      bfs (filter #(pos? (long (:bits %))) (filter :bits (:fields (abi/cls cid))))
+                      bs (if (or (empty? bfs) (and (:union (abi/cls cid)) (not-any? #(:bits (nth (:fields (abi/cls cid)) (:field %))) (:fields ti)))) []
+                           (let [bv (into {} (for [fi (:fields ti) :let [fd (nth (:fields (abi/cls cid)) (:field fi))] :when (:bits fd)]
+                                               [(:field fi) (when-let [ls (const-leaves (:ty fd) (:init fi) 0)] (if (seq ls) (nth (first ls) 2) 0))]))]
+                             (when-not (:union (abi/cls cid)) (bit-leaves l bfs #(get bv (:i %) (when-not (contains? bv (:i %)) 0)) off))))]
+                  (when (and bs (every? some? bl) (every? some? fl))
+                    (vec (concat (apply concat bl) (apply concat fl) bs vl)))))
               ;; (cpp-rt-own: else a constexpr constructor's object by the evaluator, its body's assignments too, when the object
               ;; is a constant: libcpp's init.cc `constexpr _cpp_trigraph_map_s _cpp_trigraph_map_d;`)
               (when (and (:constexpr f) *const-top* (not (abi/dynamic? cid)))

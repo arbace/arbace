@@ -583,6 +583,70 @@
                     x (if (and (abi/signed? t) (>= x (quot m 2))) (- x m) x)]
                 (if (<= x 9223372036854775807) (long x) x))))
 
+(defn- const-arg-type
+  "cpp-diff-6-1224, the code generator: the type of a constant call's argument by its tokens `ts` ([KIND TEXT] each), or nil when it is
+  not known: a literal's, a named constant's or template parameter's, a cast's, an operator's (`pty`, the type after the promotions that the
+  text's evaluation gave, nil unknown)."
+  [scope ts pty]
+  (let [[[k t] [_ t1]] ts n (count ts)
+        whole (loop [i 0 d 0] (when (< i n) (let [x (second (nth ts i)) d (cond (#{"(" "[" "{"} x) (inc d) (#{")" "]" "}"} x) (dec d) :else d)]
+                                              (if (and (pos? i) (zero? d)) i (recur (inc i) d)))))
+        named (fn [nm] (try (let [ty (abi/unq (sema/resolve-type scope nm))] (when-not (dependent? ty) ty)) (catch arbace.lang.ExceptionInfo _ nil)))
+        plain #(when (and (map? %) (not (dependent? %))) (abi/unq (abi/non-ref %)))
+        txt (fn [v] (str/join " " (map second v)))
+        i-close (fn [i] (loop [j i d 0] (when (< j n) (let [x (second (nth ts j)) d (cond (= x "(") (inc d) (= x ")") (dec d) :else d)] (if (zero? d) j (recur (inc j) d))))))]
+    (cond
+      (sema/checking?) nil
+      (zero? n) nil
+      (= 1 n)
+      (case k
+        :num (when-let [[_ ty] (lit/int-literal t)]
+               (case ty "int" abi/int* "unsigned int" abi/uint* ("long" "__signed_size_t") abi/long* ("unsigned long" "__size_t") abi/ulong*
+                 "long long" (abi/b :llong) "unsigned long long" (abi/b :ullong) nil))
+        :chr (if (str/starts-with? t "'") abi/char* nil)
+        :id (if (#{"true" "false"} t) abi/bool*
+              (let [e (first (sema/lookup scope t))]
+                (case (:e e) (:nttp :enumerator) (when-not (:pack e) (plain (:ty e))) :var (plain (:ty (sema/var* (:id e)))) nil)))
+        nil)
+      (and (= t "(") (= whole (dec n))) (const-arg-type scope (subvec ts 1 (dec n)) pty)
+      ;; (a cast of all that follows: `(long)5`, `static_cast<long>(e)`, `long(e)`)
+      (and (= t "static_cast") (= "<" t1)) (let [c (first (filter #(= ">" (second (nth ts %))) (range 2 n)))]
+                                             (when (and c (= (dec n) (i-close (inc (long c))))) (named (txt (subvec ts 2 c)))))
+      (and (= k :id) (= "(" t1) (= (dec n) (i-close 1))) (if (#{"sizeof" "alignof"} t) abi/ulong* (named t))
+      (and (= t "(") whole (or (= n (+ 2 (long whole))) (and (= "(" (second (nth ts (inc (long whole))))) (= (dec n) (i-close (inc (long whole)))))))
+      (named (txt (subvec ts 1 whole)))
+      ;; (an operator's: bool a comparison's, else what the promotions and the usual conversions give; what is left is a call, a member)
+      (some (fn [[_ x]] (#{"<" ">" "==" "!=" "&&" "||" "!" "?" "::" "."} x)) ts) nil
+      :else pty)))
+
+(defn- const-callee
+  "cpp-diff-6-1224, the code generator: of the entities `es` of the name `nm`, the function a constant call written in a template argument or
+  an array bound names, as a list of one, by overload resolution on the arguments' types `ats` where several take `args`; refused by name
+  where a type is not known. The first of the right number of parameters had been taken: `il<o(5)>` over o(char) and o(int) gave
+  o(char)'s. The checker's as before."
+  [nm es args ats]
+  (let [n (count args)
+        fns (distinct (map :id (filter #(= :fn (:e %)) es)))
+        ps #(:ps (:ty (sema/fnd %)))
+        cands (filter #(and (= :fn (:e %)) (= n (count (ps (:id %))))) es)
+        more (when-not (sema/checking?)
+               (filter #(let [c (count (ps %))] (or (and (> c n) (every? some? (take-last (- c n) (concat (repeat c nil) (:defaults (sema/fnd %))))))
+                                                    (and (< c n) (:va (:ty (sema/fnd %)))))) fns))
+        tmpls (when-not (sema/checking?) (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) es))]
+    (cond
+      (or (sema/checking?) (empty? cands)) cands
+      (and (empty? more) (empty? tmpls) (= 1 (count (distinct (map :id cands))))) (take 1 cands)
+      (zero? n) (if (and (empty? more) (= 1 (count (distinct (map :id cands))))) (take 1 cands) (fail :template "constant call " nm " among several overloads"))
+      (not-every? some? ats) (fail :template "constant call " nm " among several overloads, an argument's type unknown")
+      :else
+      (let [id (sema/resolve-overload (concat (distinct (map :id cands)) more)
+                                      (mapv (fn [v ty] (if (number? v) {:op :int :v v :ty ty :cat :pr} {:op :opaque :id -1 :ty ty :cat :pr})) args ats) nil)]
+        (when-not (and (= n (count (ps id)))
+                       ;; (a template's specialization would be better than a function that needs a conversion)
+                       (or (empty? tmpls) (every? true? (map #(= (abi/unq (abi/non-ref %1)) %2) (ps id) ats))))
+          (fail :template "constant call " nm " among several overloads"))
+        (take 1 (filter #(= id (:id %)) cands))))))
+
 (defn- typed-fold
   "The operator `o` on the constants `l` and `r` of the types `lt` and `rt` (text-type's, nil unknown): [VALUE TYPE], computed in the type
   the usual arithmetic conversions give ([expr.arith.conv]; a shift's is its left operand's, [expr.shift]/1); fold's value, its type
@@ -1481,9 +1545,11 @@
                   (and (= k :id) (= "(" (peek)) (not (template-name? scope t))
                        (some #(= :fn (:e %)) (sema/lookup scope t)))
                   (let [_ (next!)
+                        ats (atom [])
                         args (if (= ")" (peek)) (do (next!) [])
-                               (loop [as []] (let [a (expr 0) [_ x] (next!)] (if (= x ",") (recur (conj as a)) (conj as a)))))
-                        cands (filter #(and (= :fn (:e %)) (= (count args) (count (:ps (:ty (sema/fnd (:id %))))))) (sema/lookup scope t))]
+                               (loop [as []] (let [i @pos a (expr 0) _ (swap! ats conj (const-arg-type scope (subvec ts i @pos) @ty)) [_ x] (next!)]
+                                               (if (= x ",") (recur (conj as a)) (conj as a)))))
+                        cands (const-callee t (sema/lookup scope t) args @ats)]
                     ;; (cpp-diff-6-1224, the code generator: of a dependent argument, in a template's symbolic signature, the
                     ;; expression standing for it: `int (*)[big(I)]`)
                     (if (and (seq cands) (not (sema/checking?)) (some dependent? args))
@@ -1791,7 +1857,9 @@
     (and (seq? f) (= 'fn (first f)) (vector? (second f)) (symbol? (nth f 2 nil))
          (some #(= :fn (:e %)) (fn-entities scope (nth f 2))))
     (let [args (mapv #(const-form scope %) (second f))
-          cands (filter #(and (= :fn (:e %)) (= (count args) (count (:ps (:ty (sema/fnd (:id %))))))) (fn-entities scope (nth f 2)))]
+          cands (const-callee (nth f 2) (fn-entities scope (nth f 2)) args
+                              (map (fn [a v] (if (number? a) abi/int* (const-arg-type scope (vec (ct/tokens (if (and (seq? a) (= 'cpp/text (first a))) (str (second a)) (pr-str a)))) nil)))
+                                   (second f) args))]
       (if (and (seq cands) (not (sema/checking?)) (some dependent? args))
         {:k :texpr :o :call :fn (:id (first cands)) :args args}
         (do (when (or (empty? cands) (not-every? number? args)) (fail :template "constant call " (pr-str f)))
@@ -2819,6 +2887,16 @@
                        (not (#{"true" "false" "nullptr" "this"} (name f)))
                        (#'sema/cx-undeclared? scope (name f)))
               (throw (ex-info (str "codegen: use of undeclared identifier '" (name f) "'") {:codegen/refused :undecl :cx/sure-drop true})))
+          ;; (cpp-diff-6-1224, the checker: the same of an operand, `il<a < undeclared>`, `il<a + undeclared>`: an argument of names, integers and
+          ;; operators alone)
+          _ (when-let [^String t (and (sema/checking?) (seq? f) (= 'cpp/text (first f)) (string? (second f)) (second f))]
+              (when (and (re-matches #"[\w\s+\-*/%<>()&|^!~=?:]+" t) (not (str/includes? t "::")))
+                (doseq [[_ nm] (re-seq #"(?<![\w>])([A-Za-z_]\w*)\b(?!\s*\()" t)
+                        :when (and (not (#{"true" "false" "nullptr" "this" "sizeof" "alignof" "noexcept" "requires" "typeid" "new" "delete" "throw" "co_await"
+                                           "and" "or" "not" "xor" "bitand" "bitor" "compl" "not_eq" "int" "char" "bool" "short" "long" "unsigned" "signed" "float"
+                                           "double" "void" "wchar_t" "char8_t" "char16_t" "char32_t" "const" "volatile" "typename" "template" "decltype" "auto"} nm))
+                                   (#'sema/cx-undeclared? scope nm))]
+                  (throw (ex-info (str "codegen: use of undeclared identifier '" nm "'") {:codegen/refused :undecl :cx/sure-drop true})))))
           pt (param-type (or pscope scope) p)
           pt (if (and (map? pt) (:ctad pt) (sema/checking?)) (cx-ctad-nttp-type scope pt f) pt)
           ;; (cpp-sema-const, the checker: before C++20 a non-type template parameter has no floating-point type, [temp.param]/4
