@@ -8561,10 +8561,10 @@
         n (count ts)
         ;; (an operator's name its tokens joined: `basic_ostream<char>::operator<<(nullptr_t)`, `operator <<`)
         op-end (fn [k] (when (and (= "operator" (ts k)) (str/starts-with? nm "operator"))
-                         ;; (cpp-explicit-inst-1224: the call operator's own parentheses, `operator ( ) ( int )`, end no name)
-                         (let [j (first (filter #(= "(" (ts %)) (range (if (= nm "operator()") (+ k 2) (inc k)) n)))]
-                           ;; (queue 392: a conversion function's name, `operator void *`, compared without its spaces)
-                           (when (and j (> j (inc k)) (= (str/replace (subs nm 8) #"\s+" "") (str/join "" (subvec ts (inc k) j)))) j))))
+                         ;; (queue 392: a conversion function's name, `operator void *`, compared without its spaces; cpp-explicit-inst-1224:
+                         ;; the call operator's own parentheses end no name, and written arguments may follow it, `operator()<char>(char)`)
+                         (let [want (str/replace (subs nm 8) #"\s+" "")]
+                           (first (filter #(and (#{"(" "<"} (ts %)) (= want (str/join "" (subvec ts (inc k) %)))) (range (+ k 2) n))))))
         names-class? (fn [k] (loop [j (inc k) d 0]
                                (when (< j n)
                                  (let [t (ts j) d (cond (= t "<") (inc d) (re-matches #">+" t) (- d (count t)) :else d)]
@@ -8617,6 +8617,32 @@
       (upd-fn! fid #(-> % (assoc :explicit-inst true) (dissoc :lazy :extern-inst)))
       (swap! sema/*order* conj [:fn fid]))))
 
+(defn- explicit-written-args
+  "cpp-explicit-inst-1224, the code generator: the function name `fname` with its written arguments in an explicit instantiation's `text`,
+  `f<(3 > 2), 'c'>`, or nil when none are written: brackets within them balanced, a literal's characters passed over. Before, a `(` ended the
+  search. The name that no `<...>::` follows, its class's own: `C<int>::operator()<char>(char)`."
+  [^String text ^String fname]
+  (let [n (count text)
+        op (second (re-matches #"operator([^\w\s].*)" fname))
+        nm (if op (str "operator\\s*" (str/join "\\s*" (map #(java.util.regex.Pattern/quote (str %)) op))) (java.util.regex.Pattern/quote fname))
+        m (re-matcher (re-pattern (str "(?<![A-Za-z0-9_])" nm "\\s*<(?!\\s*[<=])")) text)]
+    (loop []
+      (when (.find m)
+        (let [e (loop [j (long (.end m)) ds (list \<)]
+                  (cond (empty? ds) j
+                        (>= j n) nil
+                        :else (let [c (.charAt text j)]
+                                (cond (#{\' \"} c) (recur (loop [k (inc j)] (cond (>= k n) n (= (.charAt text k) \\) (recur (+ k 2)) (= (.charAt text k) c) (inc k) :else (recur (inc k)))) ds)
+                                      (#{\( \[ \{} c) (recur (inc j) (conj ds c))
+                                      (#{\) \] \}} c) (recur (inc j) (rest (drop-while #(= \< %) ds)))
+                                      (= \< c) (recur (inc j) (if (= \< (first ds)) (conj ds c) ds))
+                                      (= \> c) (recur (inc j) (if (= \< (first ds)) (rest ds) ds))
+                                      :else (recur (inc j) ds)))))]
+          (cond (nil? e) nil
+                (re-find #"^\s*::" (subs text e)) (recur)
+                ;; (parse-name takes the arguments of a plain name)
+                :else (str (if op "operator_call" fname) "<" (subs text (.end m) e))))))))
+
 (defn- explicit-fn-instantiation!
   "CP305 (a), the checker: an explicit instantiation definition of a function template ([temp.explicit]/10: `template R
   f<args>(params);` instantiates the definition there), its specialization found as an explicit specialization's is
@@ -8644,8 +8670,10 @@
         ctor? (and qc (= fname (:name qc)))
         ;; the written template arguments after the name: `f<int, int, char>`
         ;; (cpp-explicit-inst-1224: a constructor template's has none, `Q<short>::Q(int *)`: its class's had been taken)
-        targs (let [m (re-matcher (re-pattern (str "(?<![A-Za-z0-9_])" (java.util.regex.Pattern/quote fname) "\\s*<")) text)]
-                (when (and (.find m) (or (sema/checking?) (not ctor?)))
+        targs (if-not (sema/checking?)
+                (when-not ctor? (explicit-written-args text fname))
+               (let [m (re-matcher (re-pattern (str "(?<![A-Za-z0-9_])" (java.util.regex.Pattern/quote fname) "\\s*<")) text)]
+                (when (.find m)
                   (let [i (.start m) b (dec (.end m))]
                     (loop [j (inc b) d 1]
                       (when (< j (count text))
@@ -8653,7 +8681,7 @@
                           (cond (= c (char 60)) (recur (inc j) (inc d))
                                 (= c (char 62)) (if (= d 1) (subs text i (inc j)) (recur (inc j) (dec d)))
                                 (= c (char 40)) nil
-                                :else (recur (inc j) d))))))))
+                                :else (recur (inc j) d)))))))))
         ;; (queue 367: a qualified name's parameter types named in its class's scope too, [basic.lookup.qual]: ext-inst.cc's
         ;; rope<char>::_S_fetch(_Rope_RopeRep<char, allocator<char> >*, size_type))
         fts (or (:_ftype n) (:_fctype n))
