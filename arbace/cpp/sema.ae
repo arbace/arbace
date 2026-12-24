@@ -25,7 +25,8 @@
 ;; declaration node, nil when not one), :template-id (a type form (<> name args...)), :const-bound (an array bound
 ;; that is not a literal), :call-candidates (the specializations a call's function templates deduce), :tiebreak
 ;; ([over.match.best]/2.2-2.5: a non-template over a template, the more specialized template), :pending (the lazily
-;; instantiated definitions a round of analysis made used), :wrap (the analysis run inside the templates' state).
+;; instantiated definitions a round of analysis made used), :wrap (the analysis run inside the templates' state), :state (that state,
+;; {var value}, analysis-state's).
 (def hooks (atom {}))
 (declare cx-sure-incomplete-check!)
 
@@ -11990,6 +11991,12 @@
                                 (if (and oid (not= oid mc) (abi/derived-from? oid mc))
                                   (assoc oc :rank 2 :d2b [oid mc])
                                   oc))
+                           ;; (cpp-span-assign-1224, the code generator: the implicit object parameter is a reference's binding, [over.match.funcs]/4, so that
+                           ;; its const is weighed against another reference's alone, [over.ics.rank]/3.2.6, no worse than a parameter by value: `s + t` had
+                           ;; taken a template's operator+(T, T) before S's operator+(const S &) const for objects not const)
+                           oc (if (and oc obj (not (checking?)) (:cls f) (not (:static f)) (not= :ctor (:kind f)))
+                                (cond-> (assoc oc :refb true) (nil? (:refq f)) (assoc :noref true))
+                                oc)
                            oc (if xo xo oc)]
                      :when (and oc (every? some? convs))]
                  ;; (a member operator's object is the first operand, a non-member's first operand its first argument:
@@ -17370,11 +17377,14 @@
         [x y] args
         ;; (queue 510, the checker: a deleted <=> chosen surely, resolve-overload*'s CX12 rule, is the error, not a rewritten
         ;; candidate's absence, [over.match.oper]/8 with [dcl.fct.def.delete]/2: cpp2a/spaceship-synth-neg5.C's `c1 > c2`)
+        ;; (cpp-span-assign-1224, the code generator: no built-in <=> here. Wherever it applies the built-in operator @ applies too, [over.built],
+        ;; by the same conversions, and is no rewritten candidate, [over.match.best]/2.8: an unnamed enumeration's `n > cap` had been
+        ;; (n <=> cap) > 0, its operator>(strong_ordering, __unspec) written where clang's IR has none)
         three (fn [a b] (or (when (or (class-operand? a) (class-operand? b))
                               (try (operator-call ctx "<=>" [a b])
                                    (catch arbace.lang.ExceptionInfo e
                                      (if (and (checking?) (re-find #"^codegen: call to a deleted function" (str (.getMessage e)))) (throw e) nil))))
-                            (try (three-way a b) (catch arbace.lang.ExceptionInfo _ nil))))]
+                            (when (checking?) (try (three-way a b) (catch arbace.lang.ExceptionInfo _ nil)))))]
     (let [c (three x y)
           ;; (cpp-diff-1223: the reversed one when better, reversed-better?)
           rc (when (or (nil? c) (may-reverse? args)) (three y x))]
@@ -24714,14 +24724,25 @@ protected:
                                {:codegen/refused :no-linkage :cx/node n})
                       n)))))
 
+(defn- analysis-state
+  "cpp-span-assign-1224 (the code generator): the analysis's own state, {var value}, for what the generator still asks of it: a constant it
+  folds (ce-try, ir-folds, ce-object) reads a const variable by its initializer analyzed again, which may name a template's
+  specialization (`const bool b = X<T>::n == 4 && x;`). Outside the analysis those were unbound, and such a unit a crash. The functions,
+  variables and classes are the generator's own copies (gen-module)."
+  []
+  (merge {#'*src* *src* #'*ids* *ids* #'*order* *order* #'*proot* *proot* #'*root* *root* #'*header-cache* *header-cache*
+          #'*last-anon* *last-anon* #'*lambda-counts* *lambda-counts* #'*conv-tmpl-cache* *conv-tmpl-cache*}
+         (when-let [h (:state @hooks)] (h))))
+
 (defn analyze-program
   "The program of the native parse's nodes (its global scope `proot`) of the source text `src`: {:fns {id fn} :vars
-  {id var} :order [...] :classes {id class} :enums {...}}."
+  {id var} :order [...] :classes {id class} :enums {...} :state {var value} (analysis-state, not the checker's)}."
   [nodes proot ^String src]
   (let [root (new-scope :ns nil :path [])
         ;; (queue 526: the checker's refusals that follow from a dropped declaration not reported, cx-poisoned?)
         dropped (when (checking?) (atom (set *cx-dropped-seed*)))
-        h0 *on-refusal*]
+        h0 *on-refusal*
+        state (atom nil)]
   (binding [*cx-dropped* dropped
             *on-refusal* (if dropped (fn [e n] (when-not (cx-poisoned? e n) (h0 e n))) h0)
             *src* src *fns* (atom {}) *vars* (atom {}) *ids* (atom 0) *order* (atom [])
@@ -24739,6 +24760,7 @@ protected:
     (do
       ((or (:wrap @hooks) (fn [f] (f)))
        (fn []
+         (when-not (checking?) (reset! state (analysis-state)))
          ;; (the headers parsed in full, G4: <typeinfo>'s own class)
          (when (and (re-find #"\btypeid\b|\btype_info\b" src) (not-any? header-node? nodes))
            (binding [*src* prelude-typeinfo]
@@ -24996,4 +25018,4 @@ protected:
       ;; (cpp-diff-3-1223: a specialization only named by a member typedef stays incomplete, its layout refused: :lazy-inst)
       (when-not (checking?)
         (swap! abi/*classes* (fn [m] (reduce-kv (fn [m k c] (if (:cx-lazy c) (assoc m k (-> c (dissoc :cx-lazy) (assoc :lazy-inst true))) m)) m m))))
-      {:fns @*fns* :vars @*vars* :order @*order* :classes @abi/*classes* :enums @abi/*enums* :ns-tags @abi/*ns-tags* :root root}))))
+      {:fns @*fns* :vars @*vars* :order @*order* :classes @abi/*classes* :enums @abi/*enums* :ns-tags @abi/*ns-tags* :root root :state @state}))))
