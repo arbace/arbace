@@ -12,21 +12,19 @@
     seeds DIR FAMILY SEED,...             each seed a module of its own, ID FAMILY.s.SEED, its line appended to DIR/split.tsv
     plant FAMILY IN OUT [RULE]            IN with the family's planted fault (`plants`, its rule RULE) in OUT; exit 1 when it changes nothing
     plant-rules FAMILY                    the number of the family's rules
-    families                              the families' names"
-  (:require [arbace.string :as str]))
+    draws                                 the seeds' streams apart (arbace.kernel.draw/check)
+    families                              the families' names
+  --first-drawing beside a verb: the drawing of the kept seeds (arbace.kernel.draw)"
+  (:require [arbace.kernel.draw :as draw]
+            [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the randomness: splitmix64, as arbace.kernel.flatdiff's
+;; the randomness: splitmix64 (arbace.kernel.draw), its first state the family's and the seed's (rng-of)
 
 (def ^:dynamic *rng* nil)
-(defn- next! ^long []
-  (let [s (unchecked-add (long @*rng*) -7046029254386353131)]
-    (reset! *rng* s)
-    (let [z (unchecked-multiply (bit-xor s (unsigned-bit-shift-right s 30)) -4658895280553007687)
-          z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)]
-      (bit-xor z (unsigned-bit-shift-right z 31)))))
+(defn- next! ^long [] (draw/next! *rng*))
 (defn- rint "0 <= r < n" ^long [^long n] (Long/remainderUnsigned (next!) n))
 (defn- pick [xs] (let [xs (vec xs)] (nth xs (rint (count xs)))))
 (defn- chance [^long pct] (< (rint 100) pct))
@@ -612,8 +610,12 @@
 
 (defn- family-hash ^long [^String f] (reduce (fn [^long h c] (unchecked-add (unchecked-multiply h 31) (long (int c)))) 7 f))
 
+(defn- rng-of "A new stream of FAMILY's seed S, in either drawing (arbace.kernel.draw): the first drew seed S+1 as seed S one place on."
+  [first? family ^long s]
+  (atom (if first? (bit-xor (unchecked-multiply s -7046029254386353131) (family-hash family)) (draw/state "llvm-diff" family s))))
+
 (defn- program "The seed S of FAMILY: {:text :want :decls}." [family ^long s]
-  (binding [*rng* (atom (bit-xor (unchecked-multiply s -7046029254386353131) (family-hash family)))
+  (binding [*rng* (rng-of @draw/first? family s)
             *p* (atom {:seed s :code [] :n 0 :step 0 :want [] :inputs [] :decls #{} :globals []})]
     (label! "entry")
     ((families family))
@@ -627,7 +629,7 @@
 
 (defn module "The seeds SEEDS of FAMILY as one module: [TEXT WANT]." [family seeds]
   (let [ps (vec (for [s seeds] [s (program family s)]))]
-    [(str "; llvm-diff (doc/core/SPEC.md §56): family " family ", seeds " (str/join "," seeds) "\n"
+    [(str "; llvm-diff (doc/core/SPEC.md §56): family " family ", seeds " (str/join "," seeds) (when-not @draw/first? ", the second drawing") "\n"
           "@fmt = private constant [12 x i8] c\"%d.%d %llx\\0A\\00\"\n"
           "declare i32 @printf(ptr, ...)\n"
           (str/join (for [d (sort (reduce into #{} (map (comp :decls second) ps)))] (str d "\n")))
@@ -669,9 +671,12 @@
     (spit (str dir "/" id ".want") want)
     (str id "\t" family "\t" (str/join "," seeds) "\n")))
 
-(defn -main [& args]
+(defn- run-main [args]
   (case (first args)
     "families" (println (str/join " " family-names))
+    ;; draws: the seeds' streams apart, the first drawing's not (arbace.kernel.draw/check)
+    "draws" (let [of (fn [first?] (fn [f s] (let [r (rng-of first? f s)] (fn [n] (draw/rint r n)))))]
+              (System/exit (if (draw/check "llvm-diff" family-names (of false) (of true) [:shared]) 0 1)))
     ;; round DIR FAMILIES FROM COUNT BUNDLE: the seeds FROM..FROM+COUNT-1 of each family, BUNDLE a module: DIR/ID.ll, ID.want, ids.tsv
     "round" (let [[_ dir fams from n b] args from (Long/parseLong from) n (Long/parseLong n) b (Long/parseLong b)
                   fams (if (= fams "all") family-names (str/split fams #","))]
@@ -689,4 +694,6 @@
     "plant-rules" (do (println (count (plants (second args)))) (System/exit 0))
     "plant" (let [[_ family in out rule] args t (plant family (slurp in) (when rule (Long/parseLong rule)))]
               (if t (do (spit out t) (System/exit 0)) (do (println (str "llvm-diff: no plant of " family " changes " in)) (System/exit 1))))
-    (do (println "llvm-diff: round DIR FAMILIES FROM COUNT BUNDLE | seeds DIR FAMILY SEED,... | plant FAMILY IN OUT | families") (System/exit 2))))
+    (do (println "llvm-diff: round DIR FAMILIES FROM COUNT BUNDLE | seeds DIR FAMILY SEED,... | plant FAMILY IN OUT | draws | families; --first-drawing") (System/exit 2))))
+
+(defn -main "A verb of run-main; --first-drawing beside it: the kept seeds' drawing (arbace.kernel.draw)." [& args] (run-main (draw/options args)))
