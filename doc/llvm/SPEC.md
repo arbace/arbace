@@ -78,7 +78,10 @@ A typed operand `T v` is the vector `[T v]`; a call argument or a parameter with
 **Attributes**: a bare word is a keyword (`:nounwind`, `:noundef`); `align 8` is `(:align 8)`; `word(ARGS)` is
 `(:word TYPE)` for the type-taking ones (`byval`, `sret`, `byref`, `inalloca`, `preallocated`, `elementtype`) and
 `(:word "ARGS")` (the text) for the others (`dereferenceable(8)`, `memory(argmem: readwrite)`, `denormal_fpenv(dynamic,
-float: preservesign)`); `word=N` is `(:word= N)`; a string attribute `"k"="v"` is `["k" "v"]`, `"k"` is `["k"]`, also on
+float: preservesign)`), its tokens joined as LLVM prints them (no space after `(` nor before `)`, `,` or `:`, one space
+else), so a tab, a line comment or extra spaces between the parens give the same form, as in `inrange(-16, 24)`,
+`thread_local(initialexec)` and a calling convention's argument (llvm-read-layout-1224; mode :full keeps the text's own
+layout); `word=N` is `(:word= N)`; a string attribute `"k"="v"` is `["k" "v"]`, `"k"` is `["k"]`, also on
 a parameter, an argument or a return value. A call site's function attributes are its group numbers and its inline
 attributes, `:attrs [5 :nounwind ["k" "v"]]` (clang writes groups only).
 

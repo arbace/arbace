@@ -1,0 +1,43 @@
+(ns repr.llvm.layout-test
+  "The reader's parenthesized groups read as tokens (llvm-read-layout-1224, a51b's L1 on read-print-diff): `memory(...)`,
+  `captures(...)`, `initializes(...)`, `inrange(...)` and `thread_local(...)` had kept the text between their parens, so a
+  text equal to LLVM's (a tab, a line comment or spaces inside) gave other forms. Each variant's forms equal the base's, and
+  mode :full prints each variant back byte for byte; the control, a group whose tokens differ (`argmem: read`), gives other
+  forms. Seconds, on stage 0, no LLVM tool (llvm-as 23.1.5 takes each text: the pinned tree, by hand)."
+  (:require [arbace.repr.llvm :as rl]
+            [arbace.repr.llvm.read :as rd]
+            [arbace.repr.llvm.full :as full]
+            [arbace.string :as str]))
+
+(def base
+  (str "@t = thread_local(initialexec) global i32 0\n"
+       "@a = global [4 x i32] zeroinitializer\n"
+       "@g = global ptr getelementptr inbounds inrange(-16, 24) (i8, ptr @a, i64 8)\n"
+       "declare void @f(ptr captures(ret: address, provenance) initializes((0, 4), (8, 12)) %p) memory(argmem: readwrite, inaccessiblemem: write)\n"))
+
+(def shapes
+  ;; each a rewrite of the base's groups: after each `,` and inside each pair of parens
+  {"tab" (fn [s] (-> s (str/replace ", " ",\t") (str/replace "(initialexec)" "(\tinitialexec)")))
+   "line comment" (fn [s] (-> s (str/replace ", " ", ; c\n  ") (str/replace "(initialexec)" "( ; c\n initialexec)")))
+   "spaces" (fn [s] (-> s (str/replace "(-16, 24)" "( -16 ,  24 )") (str/replace "(argmem: readwrite" "( argmem :  readwrite")
+                      (str/replace "write)\n" "write )\n") (str/replace "(ret: address" "(  ret: address")
+                      (str/replace "((0, 4)" "( ( 0 , 4 )") (str/replace "(initialexec)" "( initialexec )")))})
+
+(defn- forms [s] (vec (rd/read-module s)))
+(defn- full-back [s]
+  (let [r (full/read-full s) ae (rl/full-ae "layout.ll" r)
+        fs (vec (map #(binding [*print-meta* false] (read-string (pr-str %))) (rl/read-module-text ae)))]
+    (full/print-full fs (full/layer-of-ae ae))))
+
+(defn -main [& _]
+  (let [b (forms base)
+        rows (concat
+               (for [[n f] (sort shapes) :let [v (f base)]]
+                 [n (and (not= v base) (= b (forms v))) (= v (full-back v))])
+               [["control" (not= b (forms (str/replace base "argmem: readwrite" "argmem: read"))) true]])
+        bad (remove (fn [[_ a c]] (and a c)) rows)]
+    (doseq [[n a c] rows]
+      (println (if (and a c) "ok  " "FAIL") n (if (= n "control") (if a "(other forms)" "(the same forms)")
+                                                 (str (if a "forms equal" "forms differ") ", :full " (if c "byte for byte" "differs")))))
+    (println "layout-test:" (count rows) "cases," (count bad) "failing")
+    (System/exit (if (empty? bad) 0 1))))
