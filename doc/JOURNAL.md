@@ -3000,3 +3000,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Rows** `e` and `g` of spin-atomic.c, each with a control that puts the fault back. Run on amd64: the spin group 42 judged and the yield group 90, 0 failed. On arm64 the hanging program ended in 0.29 seconds with the patch laid on another branch; the two groups there are still to run.
 - **Cost** of a turn that leaves the image, best and median in ns: 214 and 294 before, 212 and 307 after without a thread; 82 and 136 before, 92 and 140 after with one, on a loaded host where one binary alone varies more. Measured before the last change and the merge, not again.
 - Read by two who did not write it. Built as recommended, not ruled by the user.
+
+## 2026-12-24 03:46 UTC: LLVM's direct road: a difference from the composed road fails the check (judges-a1-1223)
+
+- **What was blind:** the check lowers each LLVM module by two roads and compares the results function by function. A difference was printed and the check passed all the same.
+- **Now a difference passes only when it is recorded** in test/core/kernel/llvm-direct-bar.tsv with its count and its class; a module the composed road refuses is recorded with the whole text of the refusal; a recorded row that no longer happens, or that a whole run didn't reach, fails as stale. The list has one row: llvm-composed-link.ll, whose composed link lacks `__builtin_powi`.
+- **Names LLVM makes up** (`%12`, `%add12`, `@.str.3`) are compared as one name, so an unrelated change does not move a row; intrinsics' and types' names are compared whole. Not told apart, and named in the SPEC: a source's own name ending in digits, `%x1` from `%x2`.
+- **Controls:** 21 on the list and 7 on the comparison of names. The readers, two who did not write it, found the first rule too coarse and the second too wide; both times the wrong acceptance is a row now.
+- **Run on arm64's host:** the check's fixtures and mutants, two modules of the corpus, the compile check of the namespace, 0 failed. **Not run:** the corpora whole, where a difference that was only printed until today will fail by name; its row is written then.
+- For the record, from the same host and the judges' earlier branches: llvm-native's four real controls right (2,429 functions native, none refused); native-sample whole on arm64 at judges-named-3-1223: 477 judged, 1 failed (spin, since cured by prov-origins-1223).
