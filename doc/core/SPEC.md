@@ -27046,7 +27046,8 @@ loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
    (§21.4, CR9-21), also as a map's key or value, in a set, a record or metadata; a constant holding a BigInteger beyond a long was refused.
 6. *A Float constant that is an infinity* (k8; emit): the emitter read `:datum "-Infinity"` by `float`, which refuses it; by Float's own parse now.
 7. *An empty constant collection's metadata* (k9, clj-empty-meta-1224; c2j and emit): `'^{:a 1} []` was the class's `EMPTY`, its metadata lost in a
-   build in silence (c2j's `lift`, which the emitter shares); a constant of the pool now. The evaluators had it right. c2j's text moves only where
+   build in silence (c2j's `lift`, which the emitter shares); a constant of the pool now, and so is a record
+   without fields, `#my.Rec{}`, which was an empty map there (quoted it is one on the JVM too). The evaluators had both right. c2j's text moves only where
    such a constant is quoted by itself. arbace/'s sources have none: of 1,041 read, 8 have an empty collection with metadata within a larger quoted form,
    which the pool wrote rightly before; and none of the 74 sources of a compile with a log at the place took it (arbace.core and c2j's own in them).
    One that a macro makes in another namespace would not have been seen.
