@@ -23,6 +23,13 @@
 
 (def ^:dynamic *cfg* {:ldouble-size 16})
 
+(defn- unit-cfg
+  "*cfg* for the checked unit u: its char's signedness, -fno-builtin, and -ftrapv (:trapv, there alone when the unit asks for it:
+  ftrapv-1224)."
+  [u]
+  (cond-> (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))
+    (:trapv u) (assoc :trapv true)))
+
 (defmacro ^:private with-types [& body]
   `(binding [chk/*cx* (merge {:ldouble-size 16} *cfg*)] ~@body))
 
@@ -765,11 +772,15 @@
     :w (list 'ew (list 'wst (wty ft) a (:n x)))
     (list 'ei (list 'st (ity ft) a (:n x)))))
 
-(defn- part-neg [x]
+(declare trapv? trapv-node neg-trapv)
+
+(defn- part-neg
+  "A complex part's negation (unary - and GNU's ~ of a complex value): an integer one's -ftrapv's (neg-trapv)."
+  [x]
   (case (:k x)
     :f {:k :f :t (:t x) :n (list 'fneg (:n x))}
     :w {:k :w :t (:t x) :n (list 'wneg (wty (:t x)) (:n x))}
-    (ex-neg x)))
+    (neg-trapv x)))
 
 (defn- part-eq
   "Whether two parts of one type are equal: an I node."
@@ -851,7 +862,9 @@
         sets [(list 'ei (list 'is s1 (:n ar))) (list 'ei (list 'is s2 (:n ai))) (list 'ei (list 'is s3 (:n br))) (list 'ei (list 'is s4 (:n bi)))]
         A (list 'il s1) B (list 'il s2) C (list 'il s3) D (list 'il s4)
         w (fn [x] (list 'cv it x)) ; wrapped to the part type (its loads extend to 64 bits)
-        ib (fn [o x y] (w (list 'bin o "i64" x y)))
+        ;; -ftrapv (ftrapv-1224): each step of a signed int, long or long long part checked, as gcc's lowered parts are (main's g++ run)
+        tv (fn [o x y] (let [nx {:k :i :t ft :n x} ny {:k :i :t ft :n y}] (when (trapv? o ft nx ny) (:n (trapv-node o nx ny ft)))))
+        ib (fn [o x y] (or (when (:trapv *cfg*) (tv o x y)) (w (list 'bin o "i64" x y))))
         [re im] (case op
                   + [(ib "add" A C) (ib "add" B D)]
                   - [(ib "sub" A C) (ib "sub" B D)]
@@ -1937,6 +1950,54 @@
            (refuse :checker "the operator " op " on floating operands"))
       :w {:k :w :t ot :n (list 'wbin o (wty ot) (:n a) (:n b))}))))
 
+;; -ftrapv (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main; SPEC §13.2): gcc's code ends the program by abort
+;; (status 134, no message: libgcc's __addvsi3 and its kin) where a signed int, long, long long or __int128 + - * or unary -
+;; overflows, ++, -- and the compound assignments included, after promotion (unsigned short * unsigned short is int's); gcc
+;; 15.2's answers (the branch's rows). Untouched: / and %, pointers, the overflow builtins, an atomic's arithmetic, a constant
+;; one (gcc folds it, wrapped), a static object's initializer; -O0's answers (at -O2 gcc folds a known value and does not trap)
+
+(defn- trapv?
+  "Whether the integer operation o (op-sym's) at the type ot over the nodes a and b is -ftrapv's (its unit's :trapv)."
+  [o ot a b]
+  (and (:trapv *cfg*) (not *static-init*) *f*
+       (#{"add" "sub" "mul"} o)
+       (#{:int :long :llong :int128} (:k (under ot)))
+       (not (and (seq? (:n a)) (seq? (:n b)) (= 'i (first (:n a))) (= 'i (first (:n b)))))))
+
+(defn- trapv-node
+  "-ftrapv's operation o over the nodes a and b (of type ot): the result, abort called first where it does not fit ot (the
+  exact result in a wider type: i64 for an int, s128 for a long, a _BitInt for an __int128). Each operand evaluated once."
+  [o a b ot]
+  (let [[pa ha] (held a) [pb hb] (held b)
+        stop (fn [over] (list 'ei (list 'if over (list 'seq [(list 'ecall (list 'fnref (fn-id "abort" "abort")) [])] '(i 0)) '(i 0))))]
+    (case (kind ot)
+      :i (let [it (ity ot) s (temp-i)
+               over (if (= it "i32")
+                      (list 'cmp "ne" "i64" (list 'il s) (list 'bin o "i64" (:n ha) (:n hb)))
+                      (let [up (fn [x] (list 'i2w "s128" "i64" x))]
+                        (list 'wcmp "ne" "s128" (up (list 'il s)) (list 'wbin o "s128" (up (:n ha)) (up (:n hb))))))]
+           {:k :i :t ot :n (list 'seq (vec (concat pa pb [(list 'ei (list 'is s (list 'bin o it (:n ha) (:n hb)))) (stop over)])) (list 'il s))})
+      :w (let [wt (wty ot) xt (if (= o "mul") "s256" "s129") tmp (frame-temp ot)
+               up (fn [x] (list 'w2w xt wt x))]
+           {:k :w :t ot
+            :n (list 'wseq (vec (concat pa pb [(list 'ew (list 'wst wt tmp (list 'wbin o wt (:n ha) (:n hb))))
+                                               (stop (list 'wcmp "ne" xt (up (list 'wld wt tmp)) (list 'wbin o xt (up (:n ha)) (up (:n hb)))))]))
+                     (list 'wld wt tmp))}))))
+
+(defn- arith-trapv
+  "arith, checked under -ftrapv (trapv?): a C operator's, a compound assignment's, ++'s and --'s."
+  [op a b ot]
+  (if (and (:trapv *cfg*) (not (complex? ot)) (#{:i :w} (kind ot)))
+    (let [a (operand a ot) b (operand b ot) o (op-sym op)]
+      (if (trapv? o ot a b) (trapv-node o a b ot) (arith op a b ot)))
+    (arith op a b ot)))
+
+(defn- neg-trapv
+  "Unary - of the integer node x under -ftrapv: 0 - x checked (it overflows where -x does), else ex-neg."
+  [x]
+  (let [z (when (:trapv *cfg*) (conv {:k :i :t chk/t-int :n '(i 0)} (:t x)))]
+    (if (and z (trapv? "sub" (:t x) z x)) (trapv-node "sub" z x (:t x)) (ex-neg x))))
+
 (defn- shift [op a b]
   (let [ta (:t a) o (op-sym op) cnt (conv b chk/t-long)]
     (case (kind ta)
@@ -2158,7 +2219,7 @@
       (and (= h '-) (ptr? tx)) {:k :i :t tx :rtt (:rtt x)
                                 :n (if-let [d (rt-dscale (:rtt x))] (adds-dyn (:n x) (:n (ex-neg (conv y chk/t-long))) d)
                                      (list 'adds (:n x) (:n (ex-neg (conv y chk/t-long))) (ptr-target-size tx)))}
-      :else (arith h x y (with-types (chk/usual (promoted rx) (promoted ry)))))))
+      :else (arith-trapv h x y (with-types (chk/usual (promoted rx) (promoted ry)))))))
 
 (defn- ex-neg [y]
   (case (:k y)
@@ -2561,7 +2622,7 @@
                          (or (vec-type? pt) (vec-type? (:t ev))) (vec-binary op old ev pt)
                          (and (ptr? pt) (#{'+ '-} op)) {:k :i :t pt :n (by (:n old))}
                          (#{'<< '>>} op) (shift op (conv old (promoted pr)) ev)
-                         :else (arith op old ev (with-types (chk/usual (promoted pr) (promoted re)))))
+                         :else ((if (and (atomic-place? pl) (atomic-bits pt)) arith arith-trapv) op old ev (with-types (chk/usual (promoted pr) (promoted re)))))
                        pt))]
         (if (and (atomic-place? pl) (atomic-bits pt))
           (seq-node pre (atomic-update pl nv
@@ -2591,7 +2652,7 @@
                (vec-type? pt) (vec-binary (if (= delta 1) '+ '-) old {:k :i :t chk/t-int :n '(i 1)} pt)
                (= :bool (:k (under pt))) {:k :i :t pt :n (if (= delta 1) '(i 1) (list 'lnot (:n old)))}
                :else (let [ot (promoted pr)]
-                       (conv (arith '+ old {:k :i :t chk/t-int :n (list 'i delta)} ot) pt))))
+                       (conv ((if (and (atomic-place? pl) (atomic-bits pt)) arith arith-trapv) '+ old {:k :i :t chk/t-int :n (list 'i delta)} ot) pt))))
         pre? (#{'pre-inc! 'pre-dec!} h)]
     (cond
       (and (atomic-place? pl) (atomic-bits pt))
@@ -2778,7 +2839,7 @@
                   - (let [x (conv x pt)]
                       (if (complex? pt)
                         (let [[p re im] (cparts x)] (cmake pt (part-neg re) (part-neg im) p))
-                        (case (:k x) :f {:k :f :t pt :n (list 'fneg (:n x))} (ex-neg x))))
+                        (case (:k x) :f {:k :f :t pt :n (list 'fneg (:n x))} (neg-trapv x))))
                   (refuse :forms "unary " h))))
               :else
               (loop [acc (effect-marked (first args) (variable-marked (first args) (with-rtt (first args) (ex (first args))))) racc (res-of (first args)) xs (next args)]
@@ -6520,7 +6581,7 @@
   [u]
   (binding [*p* (new-frag)]
     (let [fs (unit-forms (:rd u)) u (assoc u :idx :self :forms fs)]
-      (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+      (binding [*u* u *cfg* (unit-cfg u)]
         (let [u (assoc u :syms (asm-names fs))]
           (binding [*u* u]
             (inline-only (for [f fs :when (seq? f) d (if (= 'c/group (first f)) (drop 2 f) [f])
@@ -7014,7 +7075,7 @@
     (let [u (assoc u :idx :self :forms (unit-forms (:rd u)))
           u (assoc u :syms (binding [*u* u] (asm-names (:forms u))))
           _ (when-let [n (foreign-convention (:forms u))] (refuse :by-design "the calling convention " n " (SPEC §14)"))
-          ucfg (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))
+          ucfg (unit-cfg u)
           decls (fn [] (for [f (:forms u)
                              :when (seq? f)
                              d (if (= 'c/group (first f)) (drop 2 f) [f])
@@ -7598,14 +7659,14 @@
                       :inline (and (not alias) (contains? (nth inl (:idx u)) (global-key e)))})))))
       ;; queue 522c: the functions of each unit's file-scope asm, after its C ones (unit-fragment's order)
       (doseq [u units]
-        (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+        (binding [*u* u *cfg* (unit-cfg u)]
           (doseq [af (file-asm-funcs (:forms u))]
             (let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))
                   k (if e (global-key e) (:name af))]
               (take! {:k k :u (:idx u) :own (own-unit? u) :spare (spare (:idx u)) :asm af :weak (:weak af) :e e})))))
       ;; the objects: each symbol's definition
       (doseq [u units]
-        (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+        (binding [*u* u *cfg* (unit-cfg u)]
           (doseq [[j [f e]] (map-indexed vector (file-objects (:forms u)))]
             (when (and e (= :obj (:kind e)) (#{:x :i} (:linkage e)) (not (second (decl-attrs (meta (second f))))))
               (let [has-init (> (count f) 2) def (boolean (tentative-or-def? f e))]
@@ -7619,14 +7680,14 @@
       (link-weak-gone! chosen defs weak)
       (link-aliases! mine chosen defs (fn [c] (let [u (units (:u c))]
                                                 (binding [*u* u] (when-let [te (sym-entry u (:alias c))] [(global-key te) (sym-name te)])))))
-      (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+      (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (unit-cfg u)]
                                          (unit-cdtors u (nth inl (:idx u)) (decls u))))
                                 units))]
       ;; the objects allocated first; common ones as large and as aligned as the largest
       (doseq [[k d] defs]
         (let [places (for [{:keys [e f init u open]} (or (:commons d) [d])]
                        (let [u (units u)]
-                         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+                         (binding [*u* u *cfg* (unit-cfg u)]
                            (let [t (:t e)
                                  ro (let [c (and (contains? (chk/quals t) :const) init)]
                                       (if (and (:thread_local (meta (second f))) (not c)) :tls c))]
@@ -7636,7 +7697,7 @@
       (cdtor-arrays! cdtors libc-start)
       (.addAll dcands ^java.util.Collection (vec (cdtor-refs cdtors)))
       (doseq [[k {:keys [e f init] :as d}] (init-order defs) :let [u (units (:u d))]]
-        (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+        (binding [*u* u *cfg* (unit-cfg u)]
           (let [t (:t e)
                 idx (.get ^HashMap (:statics *p*) [:obj k])]
             (when init
@@ -7651,7 +7712,7 @@
 ;; the functions: static ones always, an external one's strong definition over a weak one
       (do
         (doseq [[k {:keys [f alias e asm] :as c}] chosen :let [u (units (:u c))]]
-          (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+          (binding [*u* u *cfg* (unit-cfg u)]
             (if asm
               (emit! (mcode-cmd asm e))
             (if alias
