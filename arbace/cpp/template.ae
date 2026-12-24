@@ -5582,10 +5582,10 @@
   [n]
   (first (ool-qualifier n)))
 
-(defn- ool-qualifier
-  "[name template-id-text] of the template-id a member's qualifier ends with (`Box<int>::`), or nil."
-  [n]
-  (let [t0 (sema/text-before-name n)
+(defn- ool-qualifier*
+  "[name template-id-text] of the template-id a member's qualifier ends with (`Box<int>::`) in the text `t0` before its name, or nil."
+  [n t0]
+  (let [
         ;; (cpp-rt-own: a conditional's inactive group between the qualifier and the name stays in the source's text after
         ;; its directives' lines are left out -- basic_string.tcc's `basic_string<_CharT, _Traits, _Alloc>::` `#ifdef
         ;; __glibcxx_string_resize_and_overwrite` `resize_and_overwrite(...)` `#else` `__resize_and_overwrite(...)` below C++23,
@@ -5635,6 +5635,16 @@
                                            (subs u start))))
                                 pre-s (if (and (sema/checking?) (str/includes? (str pre2) "<") (> (count (str pre2)) (count (str (second pre))))) pre2 (second pre))]
                             [(second m) (str (str/replace (or pre-s "") #"\s" "") (second m) (subs t i)) nested])))))))))))
+
+(defn- ool-qualifier
+  "ool-qualifier* of the source's text; where that writes a name the parser's tokens of the qualifier (:_qual) have not, a macro's, of these:
+  <vector>'s `hash<_GLIBCXX_STD_C::vector<bool, _Alloc>>::operator()` named no partial specialization, and the primary template's instances
+  were given it (cpp-headers-2-1224)."
+  [n]
+  (let [q (ool-qualifier* n (sema/text-before-name n))
+        ids (fn [t] (set (re-seq #"[A-Za-z_]\w*" (str t))))]
+    (or (when (and q (:_qual n) (seq (remove (ids (:_qual n)) (ids (second q))))) (ool-qualifier* n (:_qual n)))
+        q)))
 
 (defn- class-key-scope
   "The scope a class template's (or its partial or explicit specialization's) declaration names with a
@@ -8875,6 +8885,11 @@
             (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o) %) ps)))
                 (doseq [[_ cid] (:insts (tmpl tid))]
                   (when-let [pb (:from-partial (abi/cls cid))] (when (= (:id pt) (first pb)) (attach-one! tid cid o (rest pb))))))
+            ;; (cpp-headers-2-1224, the code generator: arguments that are not the head's parameters and no partial specialization's: refused,
+            ;; not the primary template's)
+            (and (not (sema/checking?)) (seq forms)
+                 (some (fn [f] (let [f (if (and (seq? f) (= 'pack-expand (first f))) (second f) f)] (not (and (symbol? f) (some #{(str f)} (map str pnames)))))) forms))
+            (fail :template "a member of " qt ", which is no partial specialization of " cn " declared before: " (pr-str forms))
             :else
             (do (upd-tmpl! tid update :ool conj o)
                 (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-one! tid cid o)))))

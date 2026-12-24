@@ -10487,7 +10487,10 @@
     (and (= (count a) (count b))
          (every? true? (map like? a b))
          (every? true? (map (fn [[_ c v] [_ d w]] (and (or d (not c)) (or w (not v)))) a b))
-         (every? (fn [i] (or (= (nth a i) (nth b i)) (every? second (subvec b 0 i)))) (range (count a))))))
+         (every? (fn [i] (or (= (nth a i) (nth b i)) 
+                               ;; (cpp-headers-2-1224: an array's level is its elements', [basic.type.qualifier]/3, none above theirs: `int (*)[3]` to
+                               ;; `volatile int (*)[3]` had taken f(...), silently)
+                               (every? (fn [[p c]] (or c (and (vector? p) (= :arr (first p))))) (subvec b 0 i)))) (range (count a))))))
 
 (defn- std-rank
   "The rank of the standard conversion from the prvalue type `from` (expression e) to the non-reference type `to`, or nil."
@@ -13463,6 +13466,12 @@
           (if-let [f (fn-matching e (abi/unq pt))]
             {:i :bind :e {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}}
             (fail :init "no function of the set matches the reference"))
+          ;; (cpp-headers-2-1224, the code generator: a bit-field binds no reference directly, [dcl.init.ref]/5.1: a const one's or an rvalue
+          ;; reference's temporary of its value, any other none; a crash in the module's printer before)
+          (and (not (checking?)) (lv? e) same (cx-bitfield-lv? e) (or (not= :rref (:k t)) (not= :lv (:cat e))))
+          (if (and (= :ref (:k t)) (or (not (:c pt)) (:v pt)))
+            (fail :init "cannot bind bit-field to a non-const lvalue reference")
+            {:i :bind-temp :init {:i :expr :e (rv e)} :ty (abi/unq at)})
           (and (lv? e) (or same derived) (or (= :lv (:cat e)) (= :rref (:k t)) (:c pt))
                (or (not= :rref (:k t)) (not= :lv (:cat e))))
           (do ;; (queue 602, the checker: [dcl.init.ref]/5.1, a reference binds directly an lvalue that is no bit-field; a
