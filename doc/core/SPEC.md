@@ -32716,7 +32716,7 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   evaluator end with 6, the last thread's status) with the control `:start-first` (`mach$thread` always at the first place: ended with 5), and
   `mach-arm64-threads-notls` (a clone without `CLONE_SETTLS` keeps the parent's `TPIDR_EL0`) with `:tls-always` (ended with 5);
   `mach-amd64-threads-einval` (F2 in x86-64's order: 9 before it; amd64's processor run is the landing's).
-  `mach-riscv64-threads-nofiles` (crt-silent-1224): a thread without `CLONE_FILES` is refused by name, the evaluator's threads sharing the descriptors (it made one: 8 or 9).
+  `mach-riscv64-threads-nofiles` (crt-silent-1224): a thread without `CLONE_FILES` is refused by name (the run ends as by SIGSEGV, 139), the evaluator's threads sharing the descriptors (it made one: 8 or 9).
 - **The floats' mode and flags** (§46.9) are cells of the state, so each thread's own and at its start its parent's, as Linux's `fpu_clone` copies them. `mach-amd64-threads-fp`: the parent rounds up in MXCSR and in
   x87's control word with the inexact flag raised, the child finds both, then rounds down in both; the parent's stay, its flag too; and a word that x87's environment left with no value,
   written by the child, is read by the parent. 0 on this processor (AMD) and on the evaluator. Controls: `:thread-mode-fresh` (the child starts with a program's first MXCSR: ended with 2), `:state-shared` (never ends: 124),
