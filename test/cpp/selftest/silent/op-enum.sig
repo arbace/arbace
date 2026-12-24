@@ -1,0 +1,6 @@
+define i32 @_Z2f1m(i64)
+define i32 @_Z2f2i(i32)
+define i32 @_Z2f32SC(i32)
+define i32 @_Z2f41E(i32)
+define i32 @_Z2f51Em(i32, i64)
+define i32 @_Z2f61S(i64)

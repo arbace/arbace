@@ -5137,7 +5137,16 @@ only what the line calls ok, after a scan of the imports; `managed-diff` ran the
 reader's, given to GHC 9.14.1 (`-fno-code -XGHC2021`) and to the front end: the two agree but for those under "Left".
 
 **Left**: 128 of base's 241 modules have no interface in the pack (`Data.Bool`, `Data.Tuple`, `Data.Void`, ...), which only GHC can record;
-a program that imports one is refused. Taken though GHC refuses them: an import of a name the module does not export
-(`import Data.List (nosuch)`), an export of a module never imported (`module Data.Nope`), a name defined twice, a type
-synonym that is no kind used as one (`type K = Maybe Int; type T :: K -> K`). Refused, by name, though GHC
-takes it: `f :: _a -> _` under NamedWildCards and PartialTypeSignatures.
+a program that imports one is refused. Refused, by name, though GHC takes them: `f :: _a -> _` under NamedWildCards and
+PartialTypeSignatures, and a value of a field's name under NoFieldSelectors (`ambiguous occurrence`). Taken though GHC refuses them: a method defined in an
+instance where it is not visible, or by a qualified name; an import of a class of which the module exports only a method; an export of a constructor alone,
+of a `T(x)` whose x is not in scope or not T's, of two entities of one name; and, declared twice, a field in two instances of one data family, a `type data`
+constructor, a type signature, a fixity, an associated type's default.
+
+**Names GHC refuses** (silent-left-1224): these were taken in silence, the last definition or none winning. Now refused, each a row of
+`managed-diff host haskell` beside its right neighbours: an import of a name the module does not export, or of a constructor without its type (GHC-61689,
+GHC-10237, GHC-35373; in a `hiding` list only a warning, as GHC's); an export of a module that is not imported, or is under another name (GHC-90973); a
+name the module declares twice, fields of two types among them but for DuplicateRecordFields and NoFieldSelectors (GHC-29916, GHC-85524);
+a variable bound twice by one match's or one statement's patterns, puns and wildcards among them, by two statements of a parallel
+comprehension's branches (GHC-81232), by two statements of one `rec` or `mdo`, or by one `let`, `where` or instance (GHC-10498); a definition in an instance that is no
+method of its class (GHC-54721).
