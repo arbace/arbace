@@ -2688,18 +2688,30 @@
   getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1). One that is negative, no power of
   2 or past 2^28 is GCC's error (check_user_alignment), and none's (sizes-1224: alignas(4294967304) stood as it was)."
   [scope n]
-  (when-let [as (seq (mapcat (fn [a] (if-let [[_ pat] (re-find #"(?s)^(.*?)\.\.\.\s*$" a)]
+  (when-let [as (seq (mapcat (fn [[a ae]] (if-let [[_ pat] (re-find #"(?s)^(.*?)\.\.\.\s*$" a)]
                                        (if-let [ss (when-let [h (:pack-scopes @hooks)] (h scope (distinct (re-seq #"[A-Za-z_]\w*" pat))))]
-                                         (map #(vector % pat) ss)
+                                         (map #(vector % pat ae) ss)
                                          (when-not (checking?) (fail :align "an alignment of a pack expansion: " a)))
-                                       [[scope a]]))
-                             (concat (keep :_arg (filter #(= "AlignedAttr" (:kind %)) (:inner n)))
+                                       [[scope a ae]]))
+                             (concat (keep #(when (:_arg %) [(:_arg %) (:_ae %)]) (filter #(= "AlignedAttr" (:kind %)) (:inner n)))
                                      (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
-                                       (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16"))))))]
-    (let [v (apply max (for [[scope a] as]
+                                       (let [x (some-> (:_arg a) str/trim)] [(if (seq x) x "16") (:_ae a)])))))]
+    (let [v (apply max (for [[scope a ae] as]
                          (let [v (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
                                            (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
-                                           ((:const-bound @hooks) scope (list 'cpp/text a))))
+                                           ;; (cpp-alignas-1224: what the text's evaluation does not know, `sizeof 0` or `sizeof x.l`, by
+                                           ;; the expression the parser kept)
+                                           (try (when (= "FloatingLiteral" (:kind ae)) ; ([dcl.align]/1: an integral constant expression)
+                                                  (throw (ex-info "not a constant: a floating alignment" {:codegen/not-constant true :cx/sure true})))
+                                                ((:const-bound @hooks) scope (list 'cpp/text a))
+                                                (catch arbace.lang.ExceptionInfo e
+                                                  (when-not ae (throw e))
+                                                  (try (if (= "FloatingLiteral" (:kind ae)) (throw e) (const-int scope ae))
+                                                       ;; (one surely no constant is the program's error, as an enumerator's: the declaration had been dropped in silence)
+                                                       (catch arbace.lang.ExceptionInfo x
+                                                         (if (and (checking?) *on-refusal* (:codegen/not-constant (ex-data x)) (:cx/sure (ex-data x)))
+                                                           (do (when-not (header-node? n) (*on-refusal* (ex-info "codegen: requested alignment is not an integer constant" {:codegen/refused :align}) n)) 0)
+                                                           (throw x))))))))
                                bad (cond (zero? v) nil
                                          (or (neg? v) (not= 1 (Long/bitCount v))) "is not a positive power of 2"
                                          (> v 268435456) "exceeds maximum 268435456")]
