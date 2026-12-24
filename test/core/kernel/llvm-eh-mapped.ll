@@ -3,12 +3,13 @@
 ; the outer loop's are mapped; the outer loop invokes a callee that throws on odd i, and the landing pad reads every one of them,
 ; changes one and goes round again. The callee works integers and doubles in a loop of its own before it throws, held in the
 ; registers the caller's are (its own ;mapped line: its mapping covers the caller's), so the caller's values come back only by the
-; stores before the call and the loads after it (--regs-no-load, no load after the call: the control the row must fail). Emitted
+; stores before the call and the loads after it (--regs-no-call-store, no store before the call, and --regs-no-load, no load after
+; it: the controls the row must fail, in its own functions). Emitted
 ; with --regs loop (;regs), and held to the registers its image maps (;mapped: the row's premise, bin/lib/core/regs-premise; a run
 ; on another processor fails until that processor's line is written).
 ;regs  loop
 ;mapped  arm64 cx$main x15 x4 x3 d24 d25 d26 d27
-;mapped  arm64 maythrow x15 x4 x3 d24 d25 d26 d27
+;mapped  arm64 maythrow x15 x4 x3 d24 d25 d26 d27 d28 d29 d30 d31
 ;   normal 0 s 499500 f 1.7299 acc 499500 dacc 1.7299
 ;   caught 1 s 500500 f 2.7299 acc 1000001 dacc 4.4597
 ;   normal 2 s 501500 f 3.7299 acc 1501501 dacc 8.1896
@@ -71,8 +72,8 @@ define void @_ZSt9terminatev() nounwind {
 
 ; i odd throws i, else returns 1; before either it works a loop of its own, three integers and four doubles, which the
 ; allocator holds in the registers it gave main's (its own ;mapped line): every one of them is overwritten before the throw, so
-; main's values come back only by its stores before the invoke and its loads after it (--regs-no-load: the control the row must
-; fail; the store before a call has no mutant: --regs-no-store leaves out the stores before a step, a poll's yield and a return alone)
+; main's values come back only by its stores before the invoke and its loads after it (--regs-no-call-store, --regs-no-load: the
+; controls the row must fail; --regs-no-store leaves out the stores before a step, a poll's yield and a return alone)
 @sink.i = internal global i64 0
 @sink.f = internal global double 0.0
 define i64 @maythrow(i32 %i) {
@@ -142,8 +143,9 @@ inner:
   %more = icmp slt i64 %j1, 1000
   br i1 %more, label %inner, label %after
 after:
-  ; the inner loop's own values (j, s, f: the ones its mapping holds) live across the invoke, read after it on both ways: they
-  ; come back by the loads after the call alone (--regs-no-load), the callee having overwritten their registers
+  ; the inner loop's own values (j, s, f: the ones its mapping holds) live across the invoke, read after it on both ways, their slots
+  ; never stored while the inner loop works them: they come back by the store before the call and the load after it alone
+  ; (--regs-no-call-store, --regs-no-load), the callee having overwritten their registers
   %r = invoke i64 @maythrow(i32 %i) to label %ok unwind label %lpad
 ok:
   %sjo = add i64 %s, %j

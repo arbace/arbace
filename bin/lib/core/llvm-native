@@ -248,17 +248,26 @@ done < "$lw/ok.txt"
 # a fixture's premise broken (unwind-loops-1224): its unit emitted again with the mapping's lists cut to one register each
 # (--regs-narrow), whose image the premise must refuse (regs_premise's 1: its 2, no ;mapped line for the processor or one without
 # registers, fails the control), so that the row's check of it is seen to fail when the mapping leaves them out; and emitted with
-# --regs-no-load (no load after a call), its image still mapping what the fixture names, sealed and run natively, which the row's
-# judge must not take. (--regs-no-store is no control here: it leaves out the stores before a step, a poll's yield and a return, and
-# the fixture's values read after the call need none of them; the store before a native call has no mutant of its own.)
+# --regs-no-load (no load after a call) and with --regs-no-call-store (no store before it), each in the functions of the fixture's
+# ;mapped lines alone (--regs-mutant-fns: in the runtime's loops of calls too, the store's mutant makes a run that never ends),
+# each image still mapping what the fixture names, sealed and run natively, which the row's judge must not take: a line not the
+# fixture's, a status not its own but a timeout (no catch: a run that never ends shows nothing), or every one of the ;mapped lines'
+# functions refused by the loader's check. --regs-no-load is caught that way, by the check's static lostReg
+# (go/arbace/corecheck/check_a64.ae, a register read where a call comes back and nothing loaded it): the refused functions run on
+# the evaluator, so the callee's overwrite is exercised there only if lostReg regresses. The loader cannot see a store left out
+# (it follows registers, not slots): --regs-no-call-store is caught by values alone, the slots of the values kept across the
+# invoke never stored while the inner loop works them in registers. (--regs-no-store is no control here: it leaves out the
+# stores before a step, a poll's yield and a return, and the fixture's values read after the call need none of them.)
 if [ -n "$controls" ]; then
   while IFS= read -r id; do
     case $id in fixture:*) ;; *) continue ;; esac
     s=$root/test/core/kernel/${id#fixture:}.ll m=$(regs_mode "$s"); [ -n "$m" ] || continue
     mkdir -p "$lw/controls"
-    for c in narrow no-load; do
-      g=$lw/controls/$id.$c
-      if ! arbace_tool -m arbace.kernel.native emit "$lw/nodes/$id.core" "$g.img" --isa "$isa" --regs "$m" "--regs-$c" > "$g.log" 2>&1 < /dev/null; then
+    fns=$(regs_fns "$s" "$isa")
+    for c in narrow no-load no-call-store; do
+      g=$lw/controls/$id.$c sc=(); [ "$c" = narrow ] || sc=(--regs-mutant-fns "$fns")
+      if [ "$c" != narrow ] && [ -z "$fns" ]; then echo "   FAIL control $id $c: no ;mapped line for $isa names a function"; rc=1; continue; fi
+      if ! arbace_tool -m arbace.kernel.native emit "$lw/nodes/$id.core" "$g.img" --isa "$isa" --regs "$m" "--regs-$c" "${sc[@]}" > "$g.log" 2>&1 < /dev/null; then
         echo "   FAIL control $id $c: not emitted: $(tail -1 "$g.log")"; rc=1; continue
       fi
       r=$(regs_premise "$s" "$g.img.tsv" "$isa"); st=$?
@@ -272,13 +281,16 @@ if [ -n "$controls" ]; then
       if ! "$flat_exe" --native-seal "$g.img" "$g.bin" "$lw/nodes/$id.core" > "$g.seal" 2>&1; then
         echo "   FAIL control $id $c: not sealed: $(tail -1 "$g.seal")"; rc=1; continue
       fi
-      run1 native "$id" "$g" --native-sealed-only --native "$g.bin" --native-report "$g.report" > "$g.tsv"
-      w=$(sed -n 's/^;=  //p' "$s"); w=${w:-0} k=$(awk -F'\t' '$3 == "refused-load"' "$g.report" | wc -l)
-      # judged as the row is: its own lines, its status and no function refused by the loader's check (a register read where a call
-      # comes back and nothing loaded it: --regs-no-load's image is refused there, its functions then the evaluator's)
-      if sed -n 's/^;   //p' "$s" | cmp -s - "$g/out/$id.out" && [ "$(cut -f2 "$g.tsv")" = "$w" ] && [ "$k" = 0 ]; then
-        echo "   FAIL control $id $c: the fixture's own lines and status $w, as the row's, no function refused ($r)"; rc=1
-      else echo "   ok   control $id $c: status $(cut -f2 "$g.tsv"), $(sed -n 's/^;   //p' "$s" | diff - "$g/out/$id.out" | grep -c '^[<>]') lines not the fixture's, $k functions refused by the loader's check$(awk -F'\t' -v fs=" $(sed -n "s/^;;\{0,1\}mapped  $isa \([^ ]*\).*/\1/p" "$s" | tr '\n' ' ')" '$3 == "refused-load" && index(fs, " " $2 " ") { printf "%s", (n++ ? "" : " (") $2 ": " $4 "; " } END { if (n) printf ")" }' "$g.report")"; fi
+      rm -f "$g.report"; run1 native "$id" "$g" --native-sealed-only --native "$g.bin" --native-report "$g.report" > "$g.tsv"
+      w=$(sed -n 's/^;=  //p' "$s"); w=${w:-0} st=$(cut -f2 "$g.tsv")
+      # every one of the fixture's functions refused by the loader (a run cut by its budget writes no report: none refused)
+      ref=$(regs_refused "$s" "$isa" "$g.report") && all=1 || all=
+      # the lines: the fixture's own, or, cut by the budget, a prefix of them (no catch)
+      x=$(sed -n 's/^;   //p' "$s" | head -c "$(wc -c < "$g/out/$id.out")" | cmp -s - "$g/out/$id.out" && echo prefix)
+      d=$(sed -n 's/^;   //p' "$s" | diff - "$g/out/$id.out" | grep -c '^[<>]')
+      if [ -z "$all" ] && { [ "$st" = timeout ] && [ "$x" = prefix ] || { [ "$d" = 0 ] && [ "$st" = "$w" ]; }; }; then
+        echo "   FAIL control $id $c: status $st, the fixture's own lines$([ "$st" = timeout ] && echo ' (a prefix of them)'), not all of $fns refused by the loader ($r)"; rc=1
+      else echo "   ok   control $id $c: status $st, $d lines not the fixture's; $([ -n "$all" ] && echo "all of $fns refused by the loader's check: $(tr '\n' ';' <<< "$ref")" || echo "not all of $fns refused by the loader")"; fi
     done
   done < "$lw/ok.txt"
 fi

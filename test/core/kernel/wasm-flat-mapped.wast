@@ -4,15 +4,18 @@
 ;; after the landing. Every value is exact, so a stale register shows. Emitted with --regs loop (;;regs), and held to the registers its
 ;; image maps (;;mapped: the row's premise, bin/lib/core/regs-premise; a run on another processor fails until its line is written).
 ;;regs  loop
-;;mapped  arm64 w1$f1 x15 x4 x3 d24 d25 d26 d27 d28
-;;mapped  arm64 w1$f0 x15 x4 x3 d24 d25 d26 d27 d28
+;;mapped  arm64 w1$f1 x15 x4 x3 d24 d25 d26 d27 d28 d29 d30 d31
+;;mapped  arm64 w1$f0 x15 x4 x3 d24 d25 d26 d27 d28 d29 d30 d31
 (module $M
   (tag $o (param i32))
   (global $sinki (mut i64) (i64.const 0))
   (global $sinkf (mut f64) (f64.const 0))
+  ;; the outer loop's turns counted in a global, i set from it on each turn: a caller's value lost over the call (--regs-no-call-store,
+  ;; the store before it left out) then shows in the results, where a lost i would make a run that never ends
+  (global $turn (mut i32) (i32.const 0))
   ;; i odd throws i; before it, a loop of its own works three i64 and five f64 locals, held in the registers the caller's are
   ;; (its own ;;mapped line): every one is overwritten before the throw, so the caller's values come back only by its stores
-  ;; before the call and its loads after it (--regs-no-load, no load after the call: the control the row must fail)
+  ;; before the call and its loads after it (--regs-no-call-store, --regs-no-load: the controls the row must fail)
   (func $maythrow (param i32)
     (local $k i64) (local $a i64) (local $b i64) (local $g f64) (local $h f64) (local $u f64) (local $x f64) (local $y f64)
     (local.set $a (i64.const 3)) (local.set $b (i64.const 5))
@@ -34,6 +37,7 @@
   (func (export "run") (result i64 f64 i64 f64)
     (local $i i32) (local $j i64) (local $s i64) (local $f f64) (local $acc i64) (local $dacc f64) (local $v i32)
     (loop $outer
+      (local.set $i (global.get $turn))
       (local.set $j (i64.const 0)) (local.set $s (i64.const 0)) (local.set $f (f64.const 0))
       (loop $inner
         (local.set $s (i64.add (i64.add (local.get $s) (local.get $j)) (i64.extend_i32_s (local.get $i))))
@@ -48,7 +52,7 @@
         (then
           (local.set $acc (i64.add (i64.add (local.get $acc) (local.get $s)) (i64.extend_i32_s (local.get $v))))
           (local.set $dacc (f64.add (local.get $dacc) (local.get $f)))))
-      (local.set $i (i32.add (local.get $i) (i32.const 1)))
-      (br_if $outer (i32.lt_s (local.get $i) (i32.const 4))))
+      (global.set $turn (i32.add (global.get $turn) (i32.const 1)))
+      (br_if $outer (i32.lt_s (global.get $turn) (i32.const 4))))
     (local.get $acc) (local.get $dacc) (local.get $s) (local.get $f)))
 (assert_return (invoke $M "run") (i64.const 3007004) (f64.const 3002006) (i64.const 502500) (f64.const 501000))
