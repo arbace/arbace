@@ -893,6 +893,26 @@
     {:params @params
      :regions (loop [m @pairs] (let [m2 (into m (for [[a b] m [c d] m :when (= b c)] [a d]))] (if (= m m2) m (recur m2))))}))
 
+(defn unpromised
+  "What the value of the impl's associated type D (`type O = &'a X`) asks and nothing gives, [CODE WORDS] each: `X: 'a` is the impl's clauses', its own,
+  or what the types of the impl's header imply (wfcheck's check_associated_item). A header or a value with a projection, or a type not known, is not asked"
+  [d]
+  (let [p (:parent (c/def-of d)) [self tr] (c/impl-header p) header (cons self (second tr)) value (c/type-of d)
+        odd? (fn odd? [t] (and (vector? t) (or (contains? #{:proj :opaque :ext-opaque :err :unknown :infer} (first t)) (some odd? t))))
+        same (fn [r] (cond (or (= [:rv 0] r) (= [:re-static] r)) :static (= :re-early (first r)) [:re (second r)] (= :param (first r)) [:param (second r)] :else r))
+        facts (fn [f] (let [out (atom #{})] (f (fn [a b] (swap! out conj [(same a) (same b)]))) @out))]
+    (when-not (or (nil? tr) (some odd? header) (odd? value))
+      (let [given (facts (fn [add]
+                           (doseq [c (promised (concat (c/explicit-clauses p) (c/explicit-clauses d))) :when (#{:type-outlives :region-outlives} (first c)) x (free-parts (second c))] (add x (nth c 2)))
+                           (doseq [t (when-not (f? "rf-assoc-header") header)] (wf t outlives-of add))))
+            up (fn [x] (loop [todo [x] seen #{}] (if-let [y (peek todo)] (if (contains? seen y) (recur (pop todo) seen) (recur (into (pop todo) (for [[a b] given :when (= a y)] b)) (conj seen y))) seen)))
+            lent (facts (fn [add] (wf value (constantly nil) add)))
+            named (fn [r] (if (= :static r) "'static" (some (fn [q] (when (= (second r) (:index q)) (:name q))) (c/all-params (c/generics-of d)))))]
+        (distinct (for [[a b] (sort-by pr-str (facts (fn [add] (wf value outlives-of add)))) :when (not (or (= :static a) (let [us (up a)] (or (contains? us b) (contains? us :static)))))]
+                    (cond (= :param (first a)) [(if (= :static b) "E0310" "E0309") (str "the parameter type `" (named a) "` may not live long enough")]
+                          (contains? lent [a b]) ["E0491" "a reference has a longer lifetime than the data it references"]
+                          :else ["E0478" "lifetime bound not satisfied"])))))))
+
 (defn- blamed
   "The kind of the constraint to blame that the region A outlives B: of the shortest way between them the most telling, the nearest to B
   (best_blame_constraint)"
