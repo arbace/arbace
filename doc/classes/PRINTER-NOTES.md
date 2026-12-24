@@ -505,9 +505,11 @@ small leftovers B". The printer's rules added, each making the printed Java read
 
 - *A constant widened to float or double*: `(float 1.445825238E9)`, `(float -1.0)`, `(double 1163089569715148800)` are an
   int or long constant the converter widened (`float f = -1`, `v = 1445825238`), and print as the integer's own literal
-  (`1445825238`, `-1`, `1163089569715148800L`); a float literal's digits (`(float 1.2345679E8)` is `Float.toString`'s
+  (`1445825238`, `-1`), but an integer inside prints with its cast, `(double) 1163089569715148800L` (java-layout-1224:
+  the form is also a cast's, and bare it is a long in `"" + x`, `l / x` or `(int) x`); a float literal's digits (`(float 1.2345679E8)` is `Float.toString`'s
   of a float) stay `1.2345679E8f`. `(unchecked-double 77)` is a cast, `(double) 77`. A comparison's `(unchecked-float x)`
-  loses its cast only for an int or long `x` (the converter's promotion), not for a double (`TestFMA`).
+  loses its cast only for an int or long `x` beside a float (the converter's promotion), not for a double (`TestFMA`), nor beside a
+  double (`d == (float) 16777217`), and on one side only (`l < (float) 16777217`).
 - *A negated integer literal*: javac's parser folds `-1` after the sign only for a decimal literal; the converter's
   `(unchecked-negate-int 0x1)` (a hex, octal or binary literal, or `-(1)`) prints `-(1)`, which is not folded.
 - *A `&&` chain with a pattern* (Guards, RPS86 (b)): the converter expands `a && x instanceof P && c` into nested tests
