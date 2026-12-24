@@ -982,11 +982,31 @@
 
 (defn- group-attrs [as] (mapcat #(if (integer? %) (get *attr-groups* %) [%]) as))
 
+(defn- byval-ctype
+  "The C type of an argument passed byval with the attributes `p`: its LLVM type's struct, or (cpp-loud-1224), when that would leave the stack
+  or its place there, a struct of its own: one aligned over 8 bytes, whose struct of bytes had none of its alignment, or one of 3 to 16 bytes,
+  which C passes in registers unless a member stands off its alignment (x86-64's psABI 3.2.3), and va_arg reads on the stack."
+  [p]
+  (let [bt (param-attr p :byval) n (long (first (size-align bt))) a (long (or (param-attr p :align) 1))]
+    (if (or (and (<= a 8) (or (> n 16) (< n 3))) (and (> a 8) (not (zero? (rem n a)))))
+      (ctype bt)
+      (let [tag (symbol (str "bv$" n "$" a)) al (fn [x] (if (> a 8) (vary-meta x assoc :c/alignas a) x))]
+        (when-not (get-in @*structs* [:unions tag])
+          (swap! *structs* assoc-in [:unions tag] true)
+          (swap! *structs* update :defs conj
+                 (if (> n 16)
+                   (list 'c/struct tag [(al (with-meta 'e {:tag (list 'array n 'unsigned-char)}))])
+                   (with-meta (list 'c/struct tag (cond-> [(al (with-meta 'f0 {:tag 'unsigned-char})) (with-meta 'f1 {:tag 'unsigned-short})]
+                                                    (> n 3) (conj (with-meta 'e {:tag (list 'array (- n 3) 'unsigned-char)}))))
+                     {:c/attrs [(list '__attribute__ 'packed)]}))
+                 (list 'c/static-assert (list '== (list 'sizeof-type (list 'struct tag)) n))))
+        (list 'struct tag)))))
+
 (defn- c-params
   "The C parameter types of an LLVM parameter list (byval as the struct)."
   [ps]
   (vec (for [p ps :when (not= p '&)]
-         (if-let [bt (param-attr p :byval)] (ctype bt) (ctype (first p))))))
+         (if (param-attr p :byval) (byval-ctype p) (ctype (first p))))))
 
 (defn- fn-sig
   "[ret-type param-types variadic byvals] of a declare/define."
@@ -1390,7 +1410,7 @@
       (let [info (when gname (get *globals* gname))
             arg-exprs (vec (for [a args]
                              (let [bt (param-attr a :byval) v (typed-value [(first a) (peek a)])]
-                               (cond bt (list 'deref (list 'conv (list '* (ctype bt)) v))
+                               (cond bt (list 'deref (list 'conv (list '* (byval-ctype a)) v))
                                      ;; a va_list's storage passed (vsnprintf's ap): the va_list, which C's array type decays to
                                      ;; the same address, gcc's and ci's alike since after-tag 276 (CX8)
                                      (contains? (:va-lists @*fn*) v) (list 'deref (list 'conv '(* __builtin_va_list) v))
@@ -1803,7 +1823,7 @@
                             sym (if nm (local-sym nm) (symbol (str "l$arg" i)))
                             bt (param-attr p :byval)]
                         (if bt
-                          {:c (with-meta (symbol (str sym "$v")) {:tag (ctype bt)}) :local sym :byval bt :align (param-attr p :align)}
+                          {:c (with-meta (symbol (str sym "$v")) {:tag (byval-ctype p)}) :local sym :byval bt :align (param-attr p :align)}
                           {:c (with-meta sym {:tag (ctype t)})}))))
         dyn (and *ci* (boolean (some (fn [b] (some #(re-find #"llvm\.stackrestore" (pr-str %)) (drop 2 b))) blocks)))
         ;; small-tails (2026-11-21): for ci the places llvm.va_start and llvm.va_copy write, the locals passed to them; an alloca

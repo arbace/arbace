@@ -4036,15 +4036,20 @@
 ;; Namespace-scope variables
 
 
+(defn- static-name "The symbol's name of the variable `v` of static storage duration, a block's too (cpp-loud-1224)."
+  [v]
+  (if (= :static-local (:storage v)) (abi/mangle-local-static (sema/fnd (:fn-of v)) (:name v) (long (:disc v))) (abi/mangle-var v)))
+
 (defn- global-addr-const
   "cpp-rt-own2: the constant address `off` bytes into the variable `id` (an object of static storage duration, sema's
   ce-global-addr): its symbol, or a getelementptr of i8 from it; the variable's definition, written when first used, written
   now (var-addr's rule), one defined elsewhere declared; nil for one defined in this unit and not written yet (emit-globals
   has not reached it: a dynamic initialization then)."
   [id ^long off]
-  (let [v (sema/var* id) nm (abi/mangle-var v)
+  (let [v (sema/var* id) nm (static-name v)
         lazy (get-in @*top* [:lazy nm])]
-    (when (or lazy (contains? (:declared @*top*) nm) (not (:defined v)) (:extern v))
+    ;; (cpp-loud-1224: a thread-local variable's address is no constant, [expr.const]/11)
+    (when (and (not (:tls v)) (or lazy (contains? (:declared @*top*) nm) (not (:defined v)) (:extern v)))
       (when lazy (swap! *top* update :lazy dissoc nm) (add-top! lazy))
       (declare-extern-var! v nm)
       (if (zero? off) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 off])))))
@@ -4067,6 +4072,10 @@
                                                   m (range w)))))))
                       {} bfs)]
     (when bytes (mapv (fn [[i x]] [(+ off (long i)) 'i8 (if (> (long x) 127) (- (long x) 256) (long x))]) (sort bytes)))))
+
+(def ^:dynamic ^:private *base-part* "Whether object-leaves is at a base subobject, its vptrs the complete object's (cpp-loud-1224)." false)
+(declare object-leaves)
+(defn- base-leaves "object-leaves of a base subobject." [t v ^long off] (binding [*base-part* true] (object-leaves t v off)))
 
 (defn- object-leaves
   "cpp-rt-own: the constant leaves [[offset llvm-type value] ...] of an object value of sema's ce-object (a class's fields and bases
@@ -4093,20 +4102,23 @@
                            ls (map-indexed (fn [i x] (object-leaves et x (+ off (* (long i) (long es))))) v)]
                        (when (every? some? ls) (vec (apply concat ls)))))
       (abi/class? u) (let [cid (:id u) c (abi/cls cid) l (abi/layout cid)]
-                       (when (and (map? v) (not (abi/dynamic? cid)) (not (:union c)) (not (vb-class? cid)))
-                         (let [bl (map-indexed (fn [i b] (object-leaves {:k :class :id (:cls b)} (sema/ce-field-value v [:b (:cls b)]) (+ off (long (nth (:bases l) i)))))
+                       (when (and (map? v) (not (:union c)) (not (vb-class? cid)))
+                         (let [;; (cpp-loud-1224: a dynamic class's vptrs, the complete object's: `extern const C c1; int e = c1.c; const C c1(10);` had read 0)
+                               vl (when (and (abi/dynamic? cid) (not *base-part*))
+                                    (for [{x :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [x o])]))
+                               bl (map-indexed (fn [i b] (base-leaves {:k :class :id (:cls b)} (sema/ce-field-value v [:b (:cls b)]) (+ off (long (nth (:bases l) i)))))
                                                (:bases c))
                                fl (map (fn [fd] (let [x (sema/ce-field-value v (:i fd))]
                                                   (if (and (nil? x) (abi/class? (abi/unq (:ty fd))) (abi/empty-class? (:id (abi/unq (:ty fd)))))
                                                     []
-                                                    (object-leaves (:ty fd) x (+ off (long (nth (:fields l) (:i fd))))))))
+                                                    (binding [*base-part* false] (object-leaves (:ty fd) x (+ off (long (nth (:fields l) (:i fd)))))))))
                                        (remove :bits (:fields c)))
                                ;; (cpp-concepts-table-1223: the bit-fields, their storage bytes as i8 leaves: each field's value, its width's
                                ;; low bits, at its bit offset (abi's :bitoffs, little-endian, the unit's lowest bit first); an unnamed
                                ;; one's bits zero -- `constexpr B b = {7, 7, 7, 7, 7, 7}` of bit-fields had been initialized at run time)
                                bfs (filter #(pos? (long (:bits %))) (filter :bits (:fields c)))
                                bfl (bit-leaves l bfs #(sema/ce-field-value v (:i %)) off)]
-                           (when (and bfl (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl) bfl))))))
+                           (when (and bfl (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl) bfl vl))))))
       :else nil)))
 
 (def ^:dynamic ^:private *part*
@@ -4134,7 +4146,7 @@
                 ;; (cpp-rt-own2: a class object initialized by a prvalue a constant expression gives, by the evaluator, as clang's
                 ;; ConstantEmitter: <charconv>'s `static constexpr type value = (_DecOnly, _S_make_table());`, text_encoding.cc's
                 ;; __from_chars_alnum_to_val_table<false>::value, initialized at run time behind a guard before)
-                (when (and *const-top* (abi/class? tu) (not (abi/dynamic? (:id tu))))
+                (when (and *const-top* (abi/class? tu) (not (vb-class? (:id tu))))
                   (when-let [v (sema/ce-object t init)] (object-leaves t v off)))
                 :else
                 (let [lt (abi/llvm-type tu)
@@ -4150,13 +4162,13 @@
                                     :decay (when (= :str (:op (:e e))) (gsym (str-global (:e e))))
                                     :addr (if (= :str (:op (:e e))) (gsym (str-global (:e e))) ; (cpp-loud-1224: `const char (&c)[4] = "abc";`)
                                            (when (= :var (:op (:e e))) (let [v (sema/var* (:id (:e e)))]
-                                                                    (when (#{:global :member-static} (:storage v))
+                                                                    (when (and (or (#{:global :member-static} (:storage v)) (and (= :static-local (:storage v)) (:fn-of v))) (not (:tls v)))
                                                                       ;; (queue 411: a variable defined elsewhere declared, as var-addr
                                                                       ;; declares it: locale_init.cc's locale::_S_twinned_facets, the
                                                                       ;; addresses of numpunct<char>::id and the other facets' ids, which
                                                                       ;; the lowering had refused as unknown globals)
                                                                       (or (global-addr-const (:id (:e e)) 0)
-                                                                          (let [nm (abi/mangle-var v)] (declare-extern-var! v nm) (gsym nm)))))))
+                                                                          (let [nm (static-name v)] (declare-extern-var! v nm) (gsym nm)))))))
                                     :fnaddr (want-fn! (:fn e))
                                     :cast (case (:ck e)
                                             (:int :noop) (when-let [x (cv (:e e))] (if (number? x)
@@ -4185,7 +4197,8 @@
                                     ;; (cpp-rt-own: another constant expression folded by the evaluator, as clang's ConstantEmitter
                                     ;; tries every initializer: libcpp's files.cc `static constexpr signed char base64_dec[] = {
                                     ;; base64_dec_fn (0), ... }`, initialized at run time before and base64_dec_fn written)
-                                    (when-let [r (or (sema/ce-try e)
+                                    (when-let [r (or (when sema/*ce-object-manifest* (sema/ce-try e true)) ; (cpp-loud-1224: a static object's, [basic.start.static]/2)
+                                                     (sema/ce-try e)
                                                      ;; (cpp-diff-3-1223: two addresses compared, `X == nullptr` of a template parameter)
                                                      (when *const-top* (when-let [b (sema/static-truth e)] {:op :int :v b})))]
                                       (case (:op r) :int (:v r) :float (fp-const (:ty r) (:v r) nil) nil))))]
@@ -4198,7 +4211,7 @@
                                    :null nil
                                    :var
                                     (or (global-addr-const id o)
-                                        (let [v (sema/var* id) nm (abi/mangle-var v)]
+                                        (let [v (sema/var* id) nm (static-name v)]
                                           (when-not (or (:internal v) (:tls v))
                                             (if (zero? (long o)) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 o]))))))))))
                       v (if (and (= :bool (abi/bn tu)) (boolean? v)) (if v 1 0) v)]
@@ -4296,7 +4309,7 @@
                     (vec (concat (apply concat bl) (apply concat fl) bs vl)))))
               ;; (cpp-rt-own: else a constexpr constructor's object by the evaluator, its body's assignments too, when the object
               ;; is a constant: libcpp's init.cc `constexpr _cpp_trigraph_map_s _cpp_trigraph_map_d;`)
-              (when (and (:constexpr f) *const-top* (not (abi/dynamic? cid)))
+              (when (and (:constexpr f) *const-top* (not (vb-class? cid)))
                 (when-let [v (sema/ce-object t init)] (object-leaves t v off)))))))
       nil)))
 
@@ -4363,6 +4376,38 @@
                 :else false))]
       (boolean (walk x)))))
 
+(defn- template-static? "Whether the variable `v` is a template's specialization or a member of one that no explicit instantiation defines." [v]
+  (boolean (or (:tinst v) (:of-cls v) (loop [c (abi/cls (:cls (:def-scope v)))] (when c (or (and (:targs c) (not (:explicit-inst-pos c))) (recur (when-let [o (:cls (:outer c))] (abi/cls o)))))))))
+
+(defn- template-statics-first
+  "cpp-loud-1224: the dynamic initializations `dyn` of the program, a linkonce variable's (a template's specialization) moved before that of the
+  first variable whose initializer names it, or of the first after a function that is no specialization and names it, g++'s place for it.
+  Their order is not specified ([basic.start.dynamic]/3), but g++ and clang++ both have it ready there: `template <class T> T S<T>::v = f(5);
+  int u = S<int>::v;` had read 0."
+  [prog dyn]
+  (let [late (set (for [[k id] dyn :when (and (= :init k) (:linkonce (sema/var* id)))] id))
+        own? (fn [id] (let [v (sema/var* id)] (or (not (late id)) (:explicit-inst v) (not (template-static? v)))))] ; (its place its own)
+    (if (empty? late) dyn
+      (let [out (java.util.LinkedHashSet.)
+            names (fn [x] (distinct (for [n (tree-seq coll? seq x) :when (and (map? n) (= :var (:op n)) (late (:id n)))] (:id n))))]
+        (letfn [(place! [id] (when-not (.contains out id)
+                               ;; (put after what its initializer names, once: a cycle has no order)
+                               (let [busy (:busy @*top* #{})]
+                                 (when-not (busy id)
+                                   (swap! *top* assoc :busy (conj busy id))
+                                   (run! place! (names (:ginit (sema/var* id))))
+                                   (.add out id)))))]
+          (let [fs (atom (sort-by first (for [[k id] (:order prog) :when (= k :fn) :let [f (sema/fnd id)]
+                                              :when (and (:tbody f) (:node f) (not (or (:tinst f) (:targs (some-> (:cls f) abi/cls)))))]
+                                          [(long (or (:_b (:node f)) 0)) id])))
+                fns! (fn [^long pos] (while (and (seq @fs) (< (long (ffirst @fs)) pos))
+                                       (let [f (sema/fnd (second (first @fs)))] (swap! fs rest) (run! place! (names [(:tbody f) (:tinits f)])))))]
+            (doseq [[k id] (:order prog) :when (and (= k :var) (own? id))] (fns! (long (or (:pos (sema/var* id)) 0))) (place! id))
+            (fns! Long/MAX_VALUE)
+            (doseq [[k id] (:order prog) :when (= k :var)] (place! id)))
+          (swap! *top* dissoc :busy))
+        (let [at (zipmap (seq out) (range))] (vec (sort-by #(long (at (second %) Long/MAX_VALUE)) dyn)))))))
+
 (defn- emit-globals!
   "Each defined namespace-scope variable: a constant initializer, or zero and a dynamic initialization in
   _GLOBAL__sub_I_FILE (llvm.global_ctors)."
@@ -4426,6 +4471,7 @@
         (add-top! form)))
     ;; the dynamic initializations by priority (init_priority(N): a function _GLOBAL__I_00000N of its own, clang's), then
     ;; the functions __attribute__((constructor(N))) names, all in llvm.global_ctors
+    (swap! dyn #(template-statics-first prog %))
     (let [groups (group-by (fn [[_ id e]] (if e 100 (long (or (:init-priority (sema/var* id)) 65535)))) @dyn)
           entries (atom [])
           ;; (the constructor functions first, then the initializations' functions: clang's order, ties at a
@@ -4648,8 +4694,12 @@
                                          (try (gsym (abi/mangle-var v)) (catch Exception _ nil))))
                            @sema/*vars*))
           def? (fn [f] (and (seq? f) (= 'llvm/global (first f)) (contains? cands (second f))))
-          used (when (seq cands) (into (set (for [f forms :when (not (def? f)) x (tree-seq coll? seq f) :when (contains? cands x)] x))
-                                       (map gsym (:addr-taken @*top*))))]
+          ;; (cpp-loud-1224: and what a written one's constant names: `inline int iv = 3; inline int &ir = iv;`)
+          names (fn [f] (set (filter #(contains? cands %) (tree-seq coll? seq f))))
+          defs (when (seq cands) (into {} (for [f forms :when (def? f)] [(second f) (names (drop 2 f))])))
+          used (when (seq cands) (loop [seen #{} todo (into (reduce into #{} (map names (remove def? forms))) (map gsym (:addr-taken @*top*)))]
+                                   (if (empty? todo) seen
+                                       (let [seen (into seen todo)] (recur seen (set (remove seen (mapcat defs todo))))))))]
       (when (seq cands)
         (swap! *top* assoc :forms (filterv #(not (and (def? %) (not (contains? used (second %))))) forms))))
     (doseq [[nm a] (sort-by key (:aliases @*top*))] (when (contains? (:c1 @*top*) nm) (add-top! a)))
