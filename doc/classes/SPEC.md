@@ -1226,6 +1226,29 @@ whose operands are not primitives (or their wrappers) is its function's `:inline
 called as a function (`IFn.invoke`). A `fn` in a class body is an anonymous class; with
 primitive signatures a local class implementing the `IFn$...` interfaces.
 
+### 5.14 The shape of a form
+
+What a place of a Java form does not take is refused by name, never read past (c2j-silent-1224, 2026-12-24; before it the forms
+below compiled to something else). The tables are `arbace.classes.parse`'s, the one place for all of them:
+
+- `modifiers`: each place's modifiers (a top-level, member or local class, a field, a class's or an interface's method, a
+  constructor, an enum constant, a record component, a parameter, a local), and `exclusive`, of which a declaration has at most
+  one. A word of another place (`(constructor ^:synchronized [this])`) and an unknown one (`^:synchronised`) are refused; other
+  metadata is `notes`' (the reader's, the front end's own), an annotation, or a tool's key with a namespace. A local's metadata is
+  the program's but for Java's words. The classes made of Clojure's `fn`, `reify` and `deftype` carry the program's metadata and
+  are not asked. `:varargs` is no modifier: a rest parameter is written `&` (§4.6).
+- `options`: a class's, method's, constructor's and pattern case's options, each at most once.
+- `operands`: how many operands `return`, `throw`, `break`, `quote`, `set!`, `java-assert`, `if-instance`, `class-literal*`,
+  `aget`, `aset`, `alength` and a field take. In Clojure code (§5.13) a wrong count for the last three array functions is the
+  function's to answer, at run time, as Clojure has it.
+- A `try`'s clauses follow its body, `finally` last and once.
+- `distinct!`: a switch's label, a class's field (by name) and method or constructor (by name and descriptor) are given once.
+
+Two more are the analyzer's, being questions of the classes around the form: a final field is assigned in its class's
+constructors and instance initializers alone, a final static one in the static initializer, neither in a lambda (the JVM's
+IllegalAccessError; a class lifted from a class file, with `:class-data`, keeps its own code), and a method does not override a
+final one (JLS 8.4.3.3). Tests: `test/j2g/unit/shape.edn` (`bin/j2g-unit`'s test-shape), a planted form a fault.
+
 ## 6. What the compiler derives
 
 The forms state the source construct; the compiler derives the class file pattern the way javac
