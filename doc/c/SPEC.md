@@ -2888,7 +2888,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   back as under gcc. The standard output and error are copies of the runner's descriptors, since Go ends a process whose write of 1 or 2 is an `EPIPE`, whatever its `SIGPIPE`;
   the runner's own 0 and 1 are `/dev/null` from the start on, so a program's close of its is seen at the other end. The limits: the signals ignored or blocked at the start (`trap '' PIPE`) are not the program's, each has its default action and none is
   blocked (Go has put its own handlers in and unblocked what it needs before crt runs, and a harness started by `nohup` would change a row's answers), nor does another
-  program that it execs start with those it ignores or blocks (itself run again does: the runner's `--start-signals`, wait-masks-run); a program that closes 2 does not end that pipe (the runner's fault line goes there); a 0, 1 or 2 closed at the start is `/dev/null`;
+  program that it execs start with those it ignores or blocks (itself run again does: by a variable of the environment that the start takes away, wait-masks-run); a program that closes 2 does not end that pipe (the runner's fault line goes there); a 0, 1 or 2 closed at the start is `/dev/null`;
   an inherited `O_PATH` descriptor stays a child's though the program closed it; the REPL's C program has the standard three alone, as streams without places.
 - **What random programs found** (crt-diff-1224, doc/core/SPEC.md §50.1; each answered differently from gcc's program on Linux 7.3.9). `RLIMIT_NOFILE` starts as the
   host process's (it was unlimited, and `dup2(fd, 1 << 30)` succeeded; first-limits-run); its soft limit is the hard one, since Go's runtime raised it: a named limit. A

@@ -30,7 +30,7 @@ func internal(format string, a ...any) {
 func main() {
 	args := os.Args[1:]
 	env, sigs, quiet := false, false, false
-	for len(args) > 0 && (args[0] == "--env" || args[0] == "--signals" || args[0] == "--quiet-faults" || crt.StartSignals(args[0])) {
+	for len(args) > 0 && (args[0] == "--env" || args[0] == "--signals" || args[0] == "--quiet-faults") {
 		switch args[0] {
 		case "--env":
 			env = true
@@ -74,7 +74,7 @@ func main() {
 		}
 		nodes, _ := filepath.Abs(args[0])
 		sys.SelfExe, sys.Argv0 = exe, "a.out"
-		sys.Self, sys.SelfOpt = []string{exe}, 1
+		sys.Self = []string{exe}
 		if env {
 			sys.Self = append(sys.Self, "--env")
 		}

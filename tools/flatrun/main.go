@@ -105,12 +105,8 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	for len(args) > 0 && (args[0] == "--read-check" || args[0] == "--nodes" || args[0] == "--env" || args[0] == "--signals" || args[0] == "--quiet-faults" || crt.StartSignals(args[0]) || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
+	for len(args) > 0 && (args[0] == "--read-check" || args[0] == "--nodes" || args[0] == "--env" || args[0] == "--signals" || args[0] == "--quiet-faults" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
 		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-yield-state" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-arena" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only") {
-		if crt.StartSignals(args[0]) {
-			args = args[1:]
-			continue
-		}
 		switch args[0] {
 		case "--read-check":
 			readCheck(args[1:])
@@ -273,7 +269,7 @@ func main() {
 		}
 		file, _ := filepath.Abs(args[0])
 		sys.SelfExe, sys.Argv0 = exe, "a.out"
-		sys.Self, sys.SelfOpt = []string{exe}, 1
+		sys.Self = []string{exe}
 		if nodes {
 			sys.Self = append(sys.Self, "--nodes")
 		}
