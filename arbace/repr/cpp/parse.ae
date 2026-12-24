@@ -711,7 +711,13 @@
     (when (identical? :id (.-k n))
       (let [^T q (tok-at p (- j 2))]
         (cond
-          (or (t= q ".") (t= q "->") (t= q "template") (t= q "operator")) nil
+          ;; (cpp-loud-1224: a member of a named object of a known class, `il<so.z < 9>`, `il<sp->z < 9>`)
+          (or (t= q ".") (t= q "->"))
+          (let [^T o (tok-at p (- j 3)) o2 (tok-at p (- j 4))]
+            (when (and (identical? :id (.-k o)) (not (t= o2 ".")) (not (t= o2 "->")) (not (t= o2 "::")))
+              (let [e (lookup (scope p) (.-s o)) ty (when (= :var (:k e)) (:ty e)) ty (if (#{:lr :rr} (:t ty)) (:of ty) ty) ty (if (t= q "->") (when (= :p (:t ty)) (:of ty)) ty)]
+                (when-let [c (when (= :n (:t ty)) (:ent ty))] (when (known? (find-member c nm)) true)))))
+          (or (t= q "template") (t= q "operator")) nil
           (t= q "::")
           (let [names (loop [i (- j 3) out ()]
                         (let [^T t (tok-at p i)]
@@ -724,6 +730,20 @@
                 (when-let [e (reduce (fn [e x] (when e (find-member e x))) e0 (rest names))]
                   (when (known? (find-member e nm)) true)))))
           :else (when (known? (lookup (scope p) nm)) true))))))
+
+(defn- subscript-end?
+  "cpp-loud-1224: whether token `j` is the ] of a subscript, `ar[1] < 6`, not of a lambda's introducer, `[]<class T>`."
+  [^P p ^long j]
+  (when (t= (tok-at p j) "]")
+    (loop [i (dec j) d 1]
+      (cond (neg? i) false
+            (zero? d) (let [^T t (tok-at p i)] (or (identical? :id (.-k t)) (t= t ")") (t= t "]")))
+            :else (let [t (tok-at p i)] (recur (dec i) (cond (t= t "]") (inc d) (t= t "[") (dec d) :else d)))))))
+
+(defn- after-value?
+  "cpp-loud-1224: whether token `j` ends an operand that no template argument list follows: a character, true, false, nullptr, a subscript."
+  [^P p ^long j]
+  (let [^T t (tok-at p j)] (or (identical? :chr (.-k t)) (t= t "true") (t= t "false") (t= t "nullptr") (subscript-end? p j))))
 
 (defn- angle-close
   "The index of the > that closes the < at token `i` (the ones in parentheses, brackets and braces not counted), or nil
@@ -747,7 +767,7 @@
         ;; (cpp-s5: a < after a ) not of `operator()` or after a number opens no template argument list, [temp.names]/3
         ;; (only a name does): <type_traits>' `__bool_constant<_Tp(-1) < _Tp(0)>`, whose class was declined)
         (t= t "<") (let [^T pv (tok-at p (dec j))]
-                     (if (or (identical? :num (.-k pv))
+                     (if (or (identical? :num (.-k pv)) (after-value? p (dec j))
                              (less-op? p j)
                              ;; (cpp-diff-6-1224: nor after a template argument list's >, `T::template w<N> < 9`)
                              (and (t= pv ">") (not (t= (tok-at p (- j 2)) "operator")) (not (t= (tok-at p (- j 3)) "operator")))
@@ -1127,12 +1147,13 @@
                   :else {:k :expr :x (parse-cond-expr p)})
               a (assoc a :b b :e (last-ix p))
               _ (when (= :expr (:k a))
-                  (when (loop [j (inc b) pd 0]
+                  ;; (cpp-loud-1224: from its first token, `il<(int)a < 9>`, whose ( had not been counted)
+                  (when (loop [j (long b) pd 0]
                           (when (<= j (long (:e a)))
                             (let [t (tok-at p j)]
                               (cond (or (t= t "(") (t= t "[") (t= t "{")) (recur (inc j) (inc pd))
                                     (or (t= t ")") (t= t "]") (t= t "}")) (recur (inc j) (dec pd))
-                                    (and (zero? pd) (t= t "<") (or (t= (tok-at p (dec j)) ">") (less-op? p j))) true
+                                    (and (zero? pd) (t= t "<") (or (t= (tok-at p (dec j)) ">") (after-value? p (dec j)) (less-op? p j))) true
                                     :else (recur (inc j) pd)))))
                     (.put ^HashMap (stv p LTARGS) b (:e a))))
               ;; (cpp-last-i: a main file's non-type argument with a braced-init-list, `A<F<X>{}()>`, kept by its text for the checker,

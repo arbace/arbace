@@ -36200,7 +36200,8 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   without one and is filled at the program's start, as g++ and clang++ do, where it had been a constant; one whose constructor sets nothing is zeros (`partly-set-objects.cpp`).
   `~0ul` and `!0` in one are constants. A static data member is initialized in the place of its definition, not of its class (`static-member-order.cpp`).
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
-  argument in parentheses in the texts that its readers evaluate.
+  argument in parentheses in the texts that its readers evaluate. After `so.z`, `sp->z`, `ar[1]`, `'x'`, `true` too, and in `il<(int)a < 9>` (cpp-loud-1224,
+  `less-than-operands.cpp`).
 - **A lambda in an expansion** captures the pack's element, the whole pack that an expansion of its own names, or both (`lambda-whole-pack.cpp`; g++ 15.2 has an internal error on `[a...]` there).
   A non-member `operator co_await` is found and named, `aw` (`co-await-operator.cpp`).
 - **What a closure captures** (cpp-loud-1224), [expr.prim.lambda.capture]: an init-capture that a nested lambda names is captured by it, where the inner closure's own field had been
@@ -36213,12 +36214,14 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 - **A goto out of scopes with destructors** runs them, innermost first, and a goto back over a declaration too, [stmt.jump]/2 (`goto-out-of-scopes.cpp`).
 - **A demanded constant may allocate and destroy**, [expr.const]/5: `new`, `delete`, arrays of them, the destructors of locals, parameters, temporaries and members in their order
   (`constant-new.cpp`); what is not freed, or freed by the wrong form, is no constant.
+- **An inherited constructor** (cpp-loud-1224) is deleted where another base or a member has no default constructor, [class.inhctor.init]/1 with [class.default.ctor]/2, and hidden by
+  a constructor of the same parameters of each class on its way, not of the last alone (`inherited-constructor-rules.cpp`).
 - **A member of a member template's partial specialization** is defined outside its class by the arguments it writes (`partial-specialization-members.cpp`); an inline static member without
   an initializer is defined and default-initialized (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`); a class
   with a reference member has a deleted assignment operator, a reference to a function's too (`function-references.cpp`).
 
 Limits, each refused by name: a virtual call in a demanded constant; a member template of such a partial specialization defined outside; a template argument of class type that
-holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; a partial specialization `U<T[N]>` of an array of unknown
+holds a union, a pointer to a function or to a member, or no constant; one that reads through a constexpr reference, `il<sr.z>` of `constexpr const S &sr = so;`; one of a 16-bit or 128-bit floating type; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.

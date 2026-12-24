@@ -11096,7 +11096,10 @@
   subobject's member that access or an ambiguity takes away is not judged."
   [f id]
   (let [c (abi/cls id)
-        kind (cond (= :dtor (:kind f)) :dtor (and (= :ctor (:kind f)) (empty? (:ps (:ty f)))) :default
+        ;; (cpp-loud-1224: an inheriting constructor's other subobjects are default-initialized, [class.inhctor.init]/1)
+        inh? (and (= :ctor (:kind f)) (:inh-from f))
+        given (when inh? (conj (set (keys (:mid (:inh-vb f)))) (:inh-base f) (:base (:inh-vb f))))
+        kind (cond inh? :default (= :dtor (:kind f)) :dtor (and (= :ctor (:kind f)) (empty? (:ps (:ty f)))) :default
                    (copy-ctor? f id) :copy (move-ctor? f id) :move (copy-assign? f id) :assign (move-assign? f id) :massign)
         fields (remove :static (:fields c))
         elem (fn [t] (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))
@@ -11127,7 +11130,8 @@
            (or (and (#{:copy :assign} kind) (:implicit f) (moved? id))
                (and (:lambda c) (= :default kind) (or (< (long *cxx-year*) 20) (seq fields)))
                (and (:lambda c) (#{:assign :massign} kind) (or (< (long *cxx-year*) 20) (seq fields)))
-               (some #(sub-bad? (:cls %)) (:bases c))
+               (and inh? (gone? (fnd (:inh-from f))))
+               (some #(sub-bad? (:cls %)) (remove #(contains? given (:cls %)) (:bases c)))
                (some (fn [fl] (let [t (:ty fl) k (sub t) e (elem t)]
                                 (cond k (and (not (and (= :default kind) (:init fl)))
                                              (or (sub-bad? k) (and (:union c) (not (and (= :default kind) (some :init fields))) (variant-bad? k))))
@@ -13716,6 +13720,7 @@
         ;; [class.inhctor.init]/1: variant's _Move_assign_base, _Copy_assign_base, _Move_ctor_base and _Copy_ctor_base each
         ;; `using _Base::_Base;` down to _Variant_storage's)
         ;; (cpp-inherit-virtual-1224: and through a virtual base, the code generator's too, inheriting-ctor!'s :inh-vb)
+        own-ps-of (memoize (fn [cid] (set (map #(mapv abi/unq (:ps (:ty (fnd %)))) (ctor-candidates cid)))))
         inh-of (fn inh-of [cid seen]
                  (when (and (seq (:inherits-ctors (abi/cls cid))) (not (contains? seen cid)))
                    (let [nms (:inherits-ctors (abi/cls cid))]
@@ -13727,7 +13732,9 @@
                                               (inh-of bc (conj seen cid))))
                                 :let [f (fnd fid)]
                                 :when (and (seq (:ps (:ty f))) (not (copy-ctor? f (:cls f))) (not (move-ctor? f (:cls f)))
-                                           (or (checking?) (not= cid id) (not (contains? own-ps (mapv abi/unq (:ps (:ty f))))))
+                                           ;; (cpp-loud-1224: hidden by each class's own on the way, `E : D { using D::D; }` over `D : B { using
+                                           ;; B::B; D(int); }` had been refused as ambiguous)
+                                           (or (checking?) (not (contains? (if (= cid id) own-ps (own-ps-of cid)) (mapv abi/unq (:ps (:ty f))))))
                                            ;; (cpp-sema-rest (2), the checker: [over.match.funcs]/9 (C++23; /8 of C++17), an inherited
                                            ;; constructor of C whose first parameter is a reference to P is no candidate for one
                                            ;; argument when C is reference-related to P and P to the class constructed:
@@ -13804,7 +13811,11 @@
           ;; (CP330 (a), the code generator: the class's inheriting constructor for the chosen base constructor, called
           ;; with the arguments as that constructor's own would be, [class.inhctor.init]/1)
           ;; (a constructor inherited through a base that inherits it: that base's inheriting constructor first, cpp-s4)
-          (some #{fid} inh) (let [d (inherit-through! id fid)] {:i :ctor :fn d :args (call-args (fnd d) args ctx)})
+          ;; (cpp-loud-1224: deleted where another base or a member has no default constructor, [class.inhctor.init]/1 with
+          ;; [class.default.ctor]/2: `requires { D(1); }` had held)
+          (some #{fid} inh) (let [d (inherit-through! id fid)]
+                              (when (and (asks?) (gone? (fnd d))) (fail :overload "call to a deleted function " (:name (abi/cls id)) " (inherited)"))
+                              {:i :ctor :fn d :args (call-args (fnd d) args ctx)})
           ;; (cpp-s11: a trivial copy or move from a braced list, `T x({...})`, copies the list's temporary, [over.ics.list]:
           ;; the list initializes it, and the initialization is that temporary's)
           ;; (cpp-indep, the checker: that parameter's initialization a copy-list-initialization, [over.match.list]/1 with
