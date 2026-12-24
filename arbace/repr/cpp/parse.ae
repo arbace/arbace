@@ -5333,7 +5333,14 @@
                              e (ix p)]
                          (expect! p "]")
                          (aset lastx 0 (last-ix p))
-                         (recur (conj out (cond-> {:a true :n (when x (tok-text p (nb x) (ne x))) :x x} sn (assoc :sn sn)))))))
+                         (let [n (when x (tok-text p (nb x) (ne x)))]
+                           ;; (cpp-diff-5-1224: a bound that is an expression kept by the form its text is read as, as a template argument is,
+                           ;; "ntt:", for one the text's reader refuses: `int a[sq(3)]` of a function template sq)
+                           (when (and n *full-headers* (map? x) (not (skim? p)) (main-tok? p (long (nb x))) (not= "IntegerLiteral" (:kind x)))
+                             (when-let [f (try (let [t (ct/parse-type (str "int[" n "]"))] (when (and (seq? t) (= 'array (first t)) (= 3 (count t))) (second t)))
+                                               (catch arbace.lang.ExceptionInfo _ nil))]
+                               (.put ^HashMap (stv p DECLTYPES) (str "ntt:" (pr-str f)) x)))
+                           (recur (conj out (cond-> {:a true :n n :x x} sn (assoc :sn sn))))))))
                  (and (is? p "(") (or (not= mode :named) (nil? name) (special-name? name)
                                       ;; a qualified declarator-id naming a member function (Sema::isDeclaratorFunctionLike)
                                       (and qcls (= :fn (:k (sc/find-in (:scope qcls) (:s (peek (:parts name)))))))
@@ -10032,7 +10039,7 @@
                                         (skip-until! p #{";"})
                                         (keep-decltypes! p (inc rb) (ix p))
                                         ;; (cpp-diff-3-1223: and its template arguments that are expressions, "ntt:", `typename A<T{}>`)
-                                        (when (and *full-headers* (main-tok? p rb) (some #(contains? #{"{" "(" "&" "-"} (.-s ^T (tok-at p %))) (range rb (ix p))))
+                                        (when (and *full-headers* (main-tok? p rb) (some #(contains? #{"{" "(" "&" "-" "["} (.-s ^T (tok-at p %))) (range rb (ix p))))
                                           (let [end (ix p)] (seek! p (inc rb)) (tentatively p (fn [p] (parse-type-id p :targ) nil)) (seek! p end)))
                                         (let [e (last-ix p)] (expect! p ";")
                                                                                   (recur (conj out {:kind "TypeRequirement" :type {:qualType (tok-text p (inc rb) e)}}))))
