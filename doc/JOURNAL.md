@@ -2909,3 +2909,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Run on arm64:** at cf8a2c5e7e the direct road's scoped set, 151 ok, 2 failed; six torture modules lowered, one of them checked by eval and AOT; the classify rows, the two refused files, the compile check. At f4964a159a builtin-classify-conv. **Not run:** the whole LLVM corpora, amd64.
 - **The two failures are one module, tx-O0.pr39228,** which no record holds. Its multiplication is right; `__builtin_isinfl`, called through a declaration without parameters as clang writes it, reads a `long double` as 0 and says no, silently, and so do isnanl, finitel and signbitl. Older than this branch; the cure is x87-inf-1224's.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 02:03 UTC: OCaml's typer: two more verdicts as ocamlc's (oi-class-2-1224)
+
+- **A right program was refused:** in `type t = { f : 'a. ('a list as 'r) -> 'r; g : 'b. ('b array as 'r) -> 'r }` each label's type is an annotation of its own, so the two `'r` are two names.
+- **A wrong one was accepted:** in `< m : 'a. ('a list as 'x) -> 'x; k : 'x >` the variable leaves its scope.
+- Both were so before oi-class-1223 too; its reader found them. Five rows.
+- **Read by a non-author:** 197 programs, 192 verdicts as ocamlc 5.5.0; the other five are the existential that leaves its match, open and named in TYPER.md §35. A phrase of OCaml's own error_messages test is refused now, as there.
+- **Run at e15cbcadde:** the typer's rows, 275 of 275; the object programs, 131 of 133 with two recorded differences; the compile check, 0 failed.
