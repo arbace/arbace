@@ -905,6 +905,19 @@
 (def package-subtype
   "(fn [p1 constraints1 p2 constraints2]): Typemod's package_subtype, true when the first package's module type is included in the
   second's (set by the typemod namespace)" (atom nil))
+(def package-type
+  "(fn [p names]): the definition of the type names in the module type p, :absent, :abstract, or :no for one that is no plain
+  abbreviation or cannot be said outside of it (set by the env namespace)" (atom nil))
+(defn- complete-package
+  "Ctype.complete_type_list: the constraints cs of a package of module type p, with those of ds it lacks as p defines them; nil when
+  p defines one not or not so (absent?: left out)"
+  [p cs ds & [absent?]]
+  (let [have (set (map first cs))
+        more (map (fn [[n]] [n (if @package-type (@package-type p n) :no)]) (remove #(have (first %)) ds))]
+    (if (empty? more)
+      cs
+      (when-not (some (fn [[_ t]] (or (= :no t) (and (keyword? t) (not absent?)))) more)
+        (vec (sort-by first (concat cs (remove #(keyword? (second %)) more))))))))
 (def bind-functor-param "(fn [id pack-path constraints f]): f called with id bound to a module of the package's type, then id's entry restored" (atom nil))
 
 (declare unify-error)
@@ -1066,17 +1079,16 @@
                (or (= (d1 1) (d2 1))
                    (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
           (do (let [[a b] (param-pair (d1 2) (d2 2))] (unify a b)) (unify (d1 3) (d2 3)))
-          ;; Ctype.compare_package's eq_package_path: the paths equal, or equal once normalized
-          (and (= :Tpackage (d1 0) (d2 0)) (= (map first (d1 2)) (map first (d2 2)))
-               (or (= (d1 1) (d2 1)) (= (*normalize-modtype-path* (d1 1)) (*normalize-modtype-path* (d2 1)))))
-          (unify-list (mapv second (d1 2)) (mapv second (d2 2)))
-          ;; (queue 547) Ctype.unify_package otherwise: the constraints unified, then each package's module type included in the
-          ;; other's (!package_subtype, Typemod's: two module types alike under different paths, base's Hashtbl_intf.Key.S and
-          ;; Hashable_intf.Key)
-          (and (= :Tpackage (d1 0) (d2 0)) (= (map first (d1 2)) (map first (d2 2))) @package-subtype)
-          (do (unify-list (mapv second (d1 2)) (mapv second (d2 2)))
-              (when-not (and (@package-subtype (d1 1) (d1 2) (d2 1) (d2 2)) (@package-subtype (d2 1) (d2 2) (d1 1) (d1 2)))
-                (unify-error t1 t2)))
+          ;; Ctype.unify_package (compare_package): the constraints unified, those of one package alone against the other's own
+          ;; definitions, then the paths equal once normalized or each package's module type included in the other's
+          ;; (!package_subtype, Typemod's: two module types alike under different paths, base's Hashtbl_intf.Key.S and Hashable_intf.Key)
+          (= :Tpackage (d1 0) (d2 0))
+          (let [c1 (complete-package (d1 1) (d1 2) (d2 2)) c2 (complete-package (d2 1) (d2 2) (d1 2))]
+            (when-not (and c1 c2) (unify-error t1 t2))
+            (unify-list (mapv second c1) (mapv second c2))
+            (when-not (or (= (d1 1) (d2 1)) (= (*normalize-modtype-path* (d1 1)) (*normalize-modtype-path* (d2 1)))
+                          (and @package-subtype (@package-subtype (d1 1) (d1 2) (d2 1) (d2 2)) (@package-subtype (d2 1) (d2 2) (d1 1) (d1 2))))
+              (unify-error t1 t2)))
           ;; Ctype.unify3's Tfunctor pair: the labels and packages equal, the results with the second's parameter
           ;; renamed to the first's
           (and (= :Tfunctor (d1 0) (d2 0)) (= (d1 1) (d2 1)) (= (map first (d1 4)) (map first (d2 4)))
@@ -1450,6 +1462,20 @@
                           (conj cs [t1 t2])
                           (sub-fields (d1 1) (d2 1) cs))
                         (= :Tpoly (d2 0)) (let [[b1 b2] (enter-poly t1 d1 t2 d2)] (sub b1 b2 cs))
+                        ;; Ctype.subtype_package
+                        (= :Tpackage (d1 0) (d2 0))
+                        (let [c1 (complete-package (d1 1) (d1 2) (d2 2)) c2 (complete-package (d2 1) (d2 2) (d1 2) true) m1 (into {} c1)
+                              more (when (and c1 c2 (every? #(m1 (first %)) c2)) (mapv (fn [[n b]] [(m1 n) b]) c2))]
+                          (cond
+                            (nil? more) (conj cs [t1 t2])
+                            (or (= (d1 1) (d2 1)) (= (*normalize-modtype-path* (d1 1)) (*normalize-modtype-path* (d2 1)))) (into cs more)
+                            (let [ok (volatile! false)]
+                              ;; need to check module subtyping, with the constraints, undone
+                              (try-unify (doseq [[a b] more] (unify a b))
+                                         (vreset! ok (@package-subtype (d1 1) (d1 2) (d2 1) (d2 2)))
+                                         (throw (ex-info "Unify" {:unify :undo})))
+                              @ok) (into cs more)
+                            :else (conj cs [t1 t2])))
                         :else (conj cs [t1 t2])))))))
             (sub-fields [ty1 ty2 cs]
               ;; Ctype.subtype_fields
@@ -2202,8 +2228,9 @@
                           (swap! seen conj [t u])
                           (eq* t (desc t) u (desc u)))))))))
             (package [p cs q ds]
-              (need (= (map first cs) (map first ds)))
-              (eqs (map second cs) (map second ds))
+              (let [c1 (complete-package p cs ds) c2 (complete-package q ds cs)]
+                (need (and c1 c2))
+                (eqs (map second c1) (map second c2)))
               (need (or (= p q) (= (*normalize-modtype-path* p) (*normalize-modtype-path* q))
                         (and @package-subtype (@package-subtype p cs q ds) (@package-subtype q ds p cs)))))
             (eq* [t d u e]
@@ -2298,8 +2325,9 @@
                           (swap! seen conj [t u])
                           (gen* t (desc t) u (desc u)))))))))
             (package [p cs q ds]
-              (need (= (map first cs) (map first ds)))
-              (gens (map second cs) (map second ds))
+              (let [c1 (complete-package p cs ds) c2 (complete-package q ds cs)]
+                (need (and c1 c2))
+                (gens (map second c1) (map second c2)))
               (need (or (= p q) (= (*normalize-modtype-path* p) (*normalize-modtype-path* q))
                         (and @package-subtype (@package-subtype p cs q ds) (@package-subtype q ds p cs)))))
             (gen* [t d u e]
