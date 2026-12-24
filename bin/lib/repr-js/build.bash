@@ -81,7 +81,7 @@ jsi_wasm_link() {
 jsi_wasm_build() {
   [ -z "${JSI_WASM:-}" ] || return 0
   local key
-  jsi_build
+  jsi_build || return 1
   key=$(jsi_key)
   if [ -f "$jsi_dir/jsi.wasm" ] && [ "$(cat "$jsi_dir/jsi.wasm.key" 2>/dev/null)" = "$key" ]; then return 0; fi
   # under its own lock (queue 723: two links wrote the same jsi.wasm.new), the key read again once the lock is ours

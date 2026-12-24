@@ -67,7 +67,7 @@ toplevel_build() {
     cp "$TOP/tools/ocamltex.ml" "$TOP/tools/ocamltex.mli" "$w/tex/"
     : > "$w/failed.txt"
     { for m in $TOPLIB_UNITS; do echo "$w/src $m"; done; echo "$w/tex ocamltex --no-alias-deps"; } |
-      xargs -r -L 1 -P "${OI_LIB_JOBS:-3}" bash -c 'toplevel_unit "$1" "$2" "${3:-}" || true' _
+      xargs -r -L 1 -P "${OI_LIB_JOBS:-3}" bash -c 'toplevel_unit "$1" "$2" "${3:-}" || true' _ || tlfail "toplevel: xargs failed"
     [ -s "$w/failed.txt" ] && tlfail "toplevel: typer: $(head -1 "$w/failed.txt" | tr '\t' ' ' | head -c 200)"
     for m in $TOPLIB_UNITS; do echo "$w/src/$(echo "${m:0:1}" | tr a-z A-Z)${m:1}.ae"; done > "$w/units.txt"
     local miss; miss=$(lib_missing $(cat "$w/units.txt") "$w/tex/Ocamltex.ae"); [ -z "$miss" ] || tlfail "toplevel: $miss"
@@ -145,7 +145,7 @@ bytecomp_build() {
     for m in instruct bytegen printinstr emitcode bytelink bytelibrarian bytepackager; do cp "$TOP/bytecomp/$m.ml" "$TOP/bytecomp/$m.mli" "$w/src/"; done
     cp "$TOP/bytecomp/byterntm.mli" "$TOP/tools/opnames.mli" "$TOP/tools/dumpobj.ml" "$TOP/tools/dumpobj.mli" "$w/src/"
     : > "$w/failed.txt"
-    for m in $BCLIB_UNITS main opnames dumpobj; do echo "$m"; done | xargs -r -L 1 -P "${OI_LIB_JOBS:-3}" bash -c 'bytecomp_unit "$1" || true' _
+    for m in $BCLIB_UNITS main opnames dumpobj; do echo "$m"; done | xargs -r -L 1 -P "${OI_LIB_JOBS:-3}" bash -c 'bytecomp_unit "$1" || true' _ || bcfail "bytecomp: xargs failed"
     [ -s "$w/failed.txt" ] && bcfail "bytecomp: typer: $(head -1 "$w/failed.txt" | tr '\t' ' ' | head -c 200)"
     for m in $BCLIB_UNITS; do echo "$w/src/$(echo "${m:0:1}" | tr a-z A-Z)${m:1}.ae"; done > "$w/units.txt"
     local miss; miss=$(lib_missing $(cat "$w/units.txt") "$w/src/Main.ae" "$w/src/Opnames.ae" "$w/src/Dumpobj.ae"); [ -z "$miss" ] || bcfail "bytecomp: $miss"

@@ -143,7 +143,7 @@ bun_build_locked() {
   ovl=$(bun_go_overlay) || return 1
   ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   # the Node layer (JS10.4): js/bun embedded as the package arbace/js/bunts, made here (not forms: go:embed's files)
-  mkdir -p "$out/mod/js/bunts" && cp -r "$root/js/bun" "$out/mod/js/bunts/src"
+  mkdir -p "$out/mod/js/bunts" && cp -r "$root/js/bun" "$out/mod/js/bunts/src" || return 1
   printf '%s\n' "// Package bunts is the Node layer's TypeScript (js/bun), embedded: made by bin/lib/jsi/bun.bash." "package bunts" "" \
     "import (" "  \"embed\"" "  \"io/fs\"" ")" "" "//go:embed src" "var src embed.FS" "" \
     "// Sources is js/bun's tree." "func Sources() fs.FS { s, _ := fs.Sub(src, \"src\"); return s }" > "$out/mod/js/bunts/bunts.go"
