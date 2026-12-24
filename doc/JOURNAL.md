@@ -3120,3 +3120,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not run at the merged head:** the other samples, the whole headers, g++.dg; the corpora whole at no point.
 - **Still wrong, silent, main the same:** `template <class T> int A<T *>::a[] = {4, 5}` has sizeof 0. Refused by name: `d.A::operator int()`. Undefined at the link: members of a partial specialization that differs by its constraint alone, or is named through a default argument. The first is next, on cpp-headers-3-1224.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 05:20 UTC: ci's C runtime: ten answers of crt's that were a default are Linux's (crt-silent-1224)
+
+- Why: nearly every silent fault of the week was a place that met something it did not know and went on. Every system call and native of crt was read, and about 330 answers of four probes were run under gcc 15.2 with musl 1.2.6 and under ci: 24 entries wrong (10 silent and harmful, 12 silent, 2 loud), 39 refused by name, 8 harmless, 3 cannot happen.
+- Cured, the ten: `unlinkat` with an unknown flag removed the file; `write(fd, b, -1)` wrote all that was mapped after `b`; `pthread_sigmask` and `sigaction` with one object for the new and the old did nothing; a poll for POLLRDNORM alone never ended; F_SETLKW stopped every thread and signal; `wait4` forgot a child at an unknown option; `kill(0)` missed the children; `seekdir` went to the start and `rewinddir` showed old entries; `wait4` left its rusage unwritten; `clone`'s flags were dropped. `getpgrp` and `getpgid` built.
+- A non-author's two readings: EBADF, EINVAL and ESPIPE in Linux's order; a child the host has reaped is told nothing (its number may be another's); an empty group is ESRCH.
+- Rows, each failing first: silent-answers.c, setlkw-wait.c, kill-group.c, clone-flags.c, mach-riscv64-answers, mach-riscv64-threads-nofiles; 4 mutants, 4 differ.
+- Run: 33 ci-run rows at both levels at 845bd4de01; the last fixes (12e40752be) in crt-silent-2-1224's ticket at aa9d6cf20b, 87 rows at both levels, all pass, clone-flags.c not among them; the branch's head 7f610ebf80 (main merged in, no crt or ci Go source changed by it) was not itself run.
+- Built as recommended, not ruled: a `clone` whose flags ci cannot honour ends the run by name, never goes on without them.
+- Named limits: a polled F_SETLKW (threads, a timer, a SIGCHLD handler) tells no EDEADLK and a deadlock there never ends; `kill` of a group reaches no grandchild; SEEK_END of a directory is EINVAL; the judge holds mach-riscv64-threads-nofiles by its status 139 alone, not its words; `reap`'s cure for a stop gone meanwhile is by reading, no row shows it.
+- Did not run: the machine rows on arm64 and amd64 (riscv64's alone), the whole of ci-run, gate checks, a build of Arbace's own, the TamaGo configurations of crt (sys_other, spawn_other: read only).
