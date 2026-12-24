@@ -3194,6 +3194,13 @@
 ;; and <true>, both (const C*, size_t), had been one function, its arguments the last's)
 (def ^:dynamic *instantiating* nil)
 
+;; cpp-spec-key-1224: the explicit specialization of a function template being declared ({:tid :args :prev}, template.ae's
+;; explicit-fn-spec!; :prev the function the same specialization declared before): its template arguments are its identity ([temp.over.link],
+;; [temp.expl.spec]/1), so it redeclares neither another specialization nor an ordinary function of its type, and name lookup finds the
+;; template, never it. Declared in its class's scope, or in a namespace by a qualified name, `template <> int S::n<bool>()` had taken the
+;; body of `S::n<int>()`, in silence, and stood as an ordinary member, which a call `n(1)` then preferred to the template.
+(def ^:dynamic *specializing* nil)
+
 (defn- find-redecl [scope f & [n]]
   (let [^java.util.HashMap m (:names scope)
         ;; (cpp-concepts-table-1223: a member function whose trailing requires-clause differs declares another function, not
@@ -3204,8 +3211,9 @@
         same-rc? (fn [g] (or (nil? n) (nil? (:cls f)) (= (rq (:node g)) (rq n))))
         ;; (cpp-shared-ptr-1223: nor is a specialization one of another template's, `<Big T> int h(T)` and `<class T> int h(T)` both with
         ;; h<long>, nor of a function that is no template's, [temp.fct]/2: both defined outside their class, the one had the other's body)
-        other-spec? (fn [g] (when-let [{:keys [tid args]} *instantiating*]
-                              (let [ti (:tinst g)] (or (nil? ti) (not= tid (:tid ti)) (not= args (:args ti))))))]
+        other-spec? (fn [g] (if-let [{:keys [tid args]} *instantiating*]
+                              (let [ti (:tinst g)] (or (nil? ti) (not= tid (:tid ti)) (not= args (:args ti))))
+                              (:cx-espec g)))]
     (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e)))) (same-rc? (fnd (:id e)))
                              ;; (cpp-decl2, the checker: a base's member a using-declaration names is no declaration the class's
                              ;; own member redeclares: it hides it or overloads it, [namespace.udecl]/14, cx-udecl-hide!)
@@ -4112,7 +4120,7 @@
                        ;; conversion function declared with its class's name before its own, of a complete class (no
                        ;; template's) that declares no member of that name at all (for a conversion function no conversion
                        ;; function): GCC's "no declaration matches", at the declaration)
-                       (and (checking?) (abi/class? (:ty e)) (#{"CXXMethodDecl" "CXXConversionDecl"} (:kind n)) (string? (:name n))
+                       (and (checking?) (nil? *specializing*) (abi/class? (:ty e)) (#{"CXXMethodDecl" "CXXConversionDecl"} (:kind n)) (string? (:name n))
                             (let [c (abi/cls-of (:ty e))]
                               (and c (:complete c) (not (:defining c)) (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c))
                                    (if (= "CXXConversionDecl" (:kind n))
@@ -4390,12 +4398,16 @@
         trc? (and cid (not (checking?)) (nil? *instantiating*) (= :class (:kind home)))
         ;; (cpp-checker-share-1224: :trc in the checker too, for template.ae's tiebreak; its members stay one beside the other)
         f (if (and rc (or trc? (and cid (checking?) (nil? *instantiating*) (= :class (:kind home))))) (assoc f :trc (trc-text rc)) f)
-        rival (when (and trc? (empty? q)) (when-let [g (some-> (find-redecl home f) fnd)] (when (not= (:trc g) (:trc f)) g)))
+        rival (when (and trc? (empty? q) (nil? *specializing*)) (when-let [g (some-> (find-redecl home f) fnd)] (when (not= (:trc g) (:trc f)) g)))
         less? (when rival
                 (let [mc? (requiring-resolve 'arbace.cpp.template/member-more-constrained?) gc (:trailingRequiresClause (:node rival))]
                   (when-not (or defer (:trailing-defer rival))
                     (if (mc? home rc gc) (do (demote-member! home cid (:id rival)) false) (boolean (mc? home gc rc))))))
-        old (or (when (and trc? (seq q)) (find-member-decl home f))
+        old (if *specializing*
+              ;; (its earlier declaration there; one of an unqualified name has a scope of its own)
+              (when-let [g (some-> (:prev *specializing*) fnd)]
+                (when (and (:cx-espec g) (some-> (:cx-home g) (identical? (:names home)))) (:id g)))
+              (or (when (and trc? (seq q)) (find-member-decl home f))
                 (when-not rival (find-redecl home f n))
                 ;; (cpp-rt-own: a function defined by a qualified name is the one declared before in the namespace it names or in
                 ;; one of its inline namespaces, [namespace.memdef]/2 with [namespace.def]/7: filesystem/path.cc's `size_t
@@ -4406,7 +4418,7 @@
                     (letfn [(inl [s] (some (fn [u] (when (and (.containsKey ^java.util.HashMap (:names u) " inline") (nil? (.put seen (:names u) true)))
                                                      (or (find-redecl u f) (inl u))))
                                            (:usings s)))]
-                      (inl home)))))
+                      (inl home))))))
         ;; (queue 445: a block-scope declaration made before it, kept under its hidden key)
         hidden (when-not old (find-block-redecl home f))
         old (or old hidden)
@@ -4590,18 +4602,20 @@
           ;; (queue 367-2 (a): a specialization whose type another specialization of its template already has is reached
           ;; through its template alone, not entered by name: two entries of one type would make every call naming it
           ;; ambiguous, basic_string's _M_construct<true>(__s, __n) once _M_construct<false> is its own function)
-          (when-not (and *instantiating*
+          (when-not (or *specializing*
+                       (and *instantiating*
                          (some (fn [e] (when (= :fn (:e e))
                                          (let [g (fnd (:id e))]
                                            (and (same-sig? g f) (= (:tid *instantiating*) (:tid (:tinst g)))))))
-                               (.get ^java.util.HashMap (:names home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm)))))
+                               (.get ^java.util.HashMap (:names home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm))))))
             (enter! (if bns scope home) (if less? (less-key f) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm))) (cond-> {:e :fn :id id :pos (:pos f)} bns (assoc :defaults (block-defaults n scope id nm)))))
-          (when (and cid (= k :method)) (cx-udecl-hide! home f n))
+          (when *specializing* (swap! *fns* assoc-in [id :cx-home] (:names home)))
+          (when (and cid (= k :method) (not *specializing*)) (cx-udecl-hide! home f n))
           (when bns (enter! home (block-fn-key nm) {:e :fn :id id :pos (:pos f)}))
-          (when (and (= k :ctor) (not less?)) (abi/update-cls! cid update :ctors (fnil conj []) id))
+          (when (and (= k :ctor) (not less?) (not *specializing*)) (abi/update-cls! cid update :ctors (fnil conj []) id))
           (when (and (= k :dtor) (not less?)) (abi/update-cls! cid assoc :dtor id))
           (when (and cid (:virtual f)) (abi/update-cls! cid update :virtuals (fnil conj []) id))
-          (when (and cid (or (not less?) (:virtual f))) (abi/update-cls! cid update :methods (fnil conj []) id))
+          (when (and cid (or (not less?) (:virtual f)) (not *specializing*)) (abi/update-cls! cid update :methods (fnil conj []) id))
           (swap! *order* conj [:fn id])
           ;; a defaulted <=> declares a defaulted == alongside it ([class.compare.default]/5)
           ;; (cpp-last-d: "except that the return type is replaced with bool": a written comparison category type too, and a
@@ -5081,8 +5095,8 @@
           ;; there before: locale_facets.cc's `template<> const char* __timepunct_cache<char>::_S_timezones[14] = {...};`)
           (when (and init (not (some #{[:var old]} @*order*))) (swap! *order* conj [:var old]))
           ;; (cpp-loud-1224, the code generator: its initialization is in the place of its definition, [basic.start.dynamic]/2, where it had
-          ;; been in its class's: `int e = S::k; int S::k = one();` had read 1)
-          (when (and (not (checking?)) (= :member-static (:storage (var* old))) (not (header-node? n)) (not= [:var old] (peek @*order*)))
+          ;; been in its class's: `int e = S::k; int S::k = one();` had read 1; cpp-inline-vars-1224: a header's too, after its class's inline ones)
+          (when (and (not (checking?)) (= :member-static (:storage (var* old))) (not (and (:constexpr n) (header-node? n))) (not= [:var old] (peek @*order*)))
             (swap! *order* (fn [o] (conj (filterv #(not= [:var old] %) o) [:var old]))))
           ;; (cpp-s7: a static data member's out-of-line definition in a header is an ordinary definition, not linkonce:
           ;; before CP369 every such member was internal and so never linkonce here; now external, thread_local11.h's
@@ -6381,6 +6395,13 @@
                  (when *header-drops*
                    (swap! *header-drops* assoc (drop-key n)
                           (drop-record scope n e)))
+                 ;; (cpp-inline-vars-1224: a variable's initialization is lost with it, though nothing names it (template/pending): `static auto
+                 ;; [a, b] = f();`, not built, had not run without a word. The library's headers drop none)
+                 (when (and (#{"VarDecl" "DecompositionDecl"} (:kind n)) (not (checking?)) (not (:constexpr n))
+                            (or (seq (kids n)) (not (or (= "extern" (:storageClass n)) (:extern n))))
+                            (or (not (:cls scope)) (and (:inline n) (empty? (:targs (abi/cls (:cls scope)))))))
+                   (drop-choice! (drop-key n) (str "a header's variable " (or (:name n) "of a structured binding") " was dropped, whose initialization may run: "
+                                                   (str/replace-first (str (.getMessage e)) "codegen: " ""))))
                  ;; a declaration that named a class template's specialization before its specialization was defined
                  ;; (<stringfwd.h>'s typedef basic_string<char> string, char_traits<char> defined later): tried again
                  ;; after the headers (clang instantiates only when the type must be complete)
@@ -7072,9 +7093,50 @@
     (and (or (nil? d) (and (:implicit d) (:trivial d)) (and (:defaulted d) (not (:virtual d)) (:trivial d)))
          (or (nil? d) (not (:virtual d))))))
 
+;; cpp-implicit-copies-2-1224: overload resolution chooses the function that copies or moves a base or member ([class.copy.ctor]/14), which
+;; may be a constructor template's specialization: `struct Tm { Tm(const Tm &) = default; template <class T> Tm(T &&); };` has no move
+;; constructor, so an implicit move of its owner calls the template, and the owner's move is not trivial (/11). The bytes had been copied.
+(declare ctor-candidates resolve-overload operator-call)
+
+(defn by-template?
+  "Whether an object of class `k` is initialized (`op` :ctor) or assigned (:assign) from an expression of type `ty` and category `cat` by a
+  template's specialization. The code generator's alone."
+  [op k ty cat]
+  (let [src {:op :int :v 1 :ty ty :cat cat}]
+    (boolean
+      (when-not (or (checking?) (not (:complete (abi/cls k))))
+        (case op
+          :ctor (when-let [h (and (seq (:ctor-tmpls (abi/cls k))) (:ctor-candidates @hooks))]
+                  (try (let [hc (set (h k [src]))]
+                         (and (seq hc) (hc (resolve-overload (concat (ctor-candidates k) hc) [src] nil))))
+                       (catch arbace.lang.ExceptionInfo _ nil)))
+          :assign (when (some (fn [[_ x]] (= :tmpl (:e x))) (class-lookup k "operator="))
+                    (try (let [x (operator-call {:scope (:scope (abi/cls k))} "=" [{:op :int :v 1 :ty {:k :class :id k} :cat :lv} src])]
+                           (some #(and (map? %) (:fn %) (tmpl-spec? (fnd (:fn %)))) [x (:e x) (:l x) (:r x)]))
+                         (catch arbace.lang.ExceptionInfo _ nil))))))))
+
+(defn- moved-by-template?
+  "Whether the implicit or defaulted move (`op` :ctor or :assign) of class `id` calls a template's specialization for a base or a member.
+  A union's is deleted then, and so ignored for its copy ([class.copy.ctor]/10, /11): g++ and clang++ pass it in a register."
+  [op id]
+  (let [c (abi/cls id) cat (if (checking?) :pr :xv)]
+    (when-not (:union c) (or (some #(by-template? op (:cls %) {:k :class :id (:cls %)} cat) (:bases c))
+        (some (fn [f] (let [t (loop [t (:ty f)] (if (abi/arr? t) (recur (:of t)) t))]
+                        (when (and (abi/class? t) (not (:static f))) (by-template? op (:id t) t cat))))
+              (:fields c))))))
+
+(defn- mutable-copied-by-template?
+  "Whether the implicit copy constructor (`op` :ctor) or copy assignment (:assign) of class `id` calls a template's specialization for a
+  mutable member, a non-const lvalue."
+  [op id]
+  (some (fn [f] (let [t (loop [t (:ty f)] (if (abi/arr? t) (recur (:of t)) t))]
+                  (when (and (:mutable f) (abi/class? t)) (by-template? op (:id t) t :lv))))
+        (:fields (abi/cls id))))
+
 (defn trivial-copy? [id]
   (let [c (abi/cls id)]
     (and (not (abi/dynamic? id))
+         (not (mutable-copied-by-template? :ctor id))
          (every? #(let [f (fnd %)] (or (not (copy-ctor? f id)) (and (or (:implicit f) (:defaulted f)) (:trivial f)))) (:ctors c))
          (every? trivial-copy? (class-like-members id)))))
 
@@ -7086,29 +7148,36 @@
 ;; does not make an entity of, so it is judged here; a member's move is its move constructor's, or its copy constructor's when it
 ;; has none.
 
-(declare move-trivial?)
+(declare move-trivial? gone? asks? nontrivial-member?)
+
+(defn- gone-move?
+  "The code generator's: whether `f` is class `id`'s move, by the predicate `move?`, implicit or defaulted and defined as deleted, so no
+  candidate: the copy is taken ([class.copy.ctor]/10, [class.copy.assign]/7; cpp-implicit-move-1224: a member beside a base whose move
+  is deleted had been moved from, and the class passed by address)."
+  [f id move?]
+  (and (not (checking?)) (or (:implicit f) (:defaulted f)) (move? f id) (gone? f)))
 
 (defn- implicit-move?
-  "Whether the class `id` has an implicitly declared move constructor ([class.copy.ctor]/8)."
+  "Whether the class `id` has an implicitly declared move constructor ([class.copy.ctor]/8), one that is not defined as deleted."
   [id]
   (let [c (abi/cls id)]
-    (and (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (or (copy-ctor? g id) (move-ctor? g id)))) (:ctors c))
+    (and (not-any? #(gone-move? (fnd %) id move-ctor?) (:ctors c))
+         (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (or (copy-ctor? g id) (move-ctor? g id)))) (:ctors c))
          (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (or (copy-assign? g id) (move-assign? g id)))) (:methods c))
          (let [d (:dtor c)] (or (nil? d) (:implicit (fnd d)))))))
 
-(defn- members-move-trivial? [id] (and (not (abi/dynamic? id)) (every? move-trivial? (class-like-members id))))
+(defn- members-move-trivial? [id] (and (not (abi/dynamic? id)) (every? move-trivial? (class-like-members id)) (not (moved-by-template? :ctor id))))
 
 (defn move-trivial?
   "Whether the constructor that moves an object of the class `id` is trivial: its declared move constructors defaulted (and the
   bases' and members' moves trivial), else its implicit one's, else (no move constructor) its copy constructor's."
   [id]
   (let [c (abi/cls id)
-        mv (filter #(let [g (fnd %)] (and (move-ctor? g id) (not (:implicit g)))) (:ctors c))]
+        mv (filter #(let [g (fnd %)] (and (move-ctor? g id) (not (:implicit g)) (not (gone-move? g id move-ctor?)))) (:ctors c))]
     (cond (seq mv) (every? #(let [g (fnd %)] (and (:defaulted g) (not (:deleted g)) (members-move-trivial? id))) mv)
           (implicit-move? id) (members-move-trivial? id)
           :else (trivial-copy? id))))
 
-(declare gone? asks?)
 (defn trivial-for-call?
   "Queue 378: the class `id` trivial for the purposes of calls (Itanium C++ ABI §3.1.2.1, clang's canPassInRegisters): passed in
   registers when the psABI classifies it so, else by address."
@@ -7142,7 +7211,13 @@
   (and (not (abi/dynamic? id))
        (not-any? #(let [f (fnd %)] (and (or (copy-assign? f id) (move-assign? f id)) (not (or (:implicit f) (:defaulted f)))))
                  (:methods (abi/cls id)))
+       (not (mutable-copied-by-template? :assign id))
        (every? trivial-assign? (class-like-members id))))
+
+(defn- massign-trivial?
+  "Whether the implicit or defaulted move assignment of class `id` is trivial, each base's and member's by its own move's."
+  [id]
+  (and (trivial-assign? id) (not (moved-by-template? :assign id)) (not-any? #(nontrivial-member? :massign %) (class-like-members id))))
 
 (defn- implicit-fn! [id k nm ty & {:as more}]
   (let [fid (next-id)
@@ -7520,14 +7595,15 @@
         ;; (cpp-implicit-copies-1224: trivial by the bases' and members' moves, [class.copy.ctor]/11, not by their copies: a member whose
         ;; class declares a move constructor and no copy was moved by its bytes, its constructor never called, an owning pointer freed twice)
         (implicit-fn! id :ctor (:name c) {:k :fn :ret abi/void :ps [rref] :va false} :trivial (members-move-trivial? id) :cx-move true)
-        (implicit-fn! id :method "operator=" {:k :fn :ret (abi/lref t) :ps [rref] :va false} :op "=" :trivial (trivial-assign? id) :cx-move true))))
+        (implicit-fn! id :method "operator=" {:k :fn :ret (abi/lref t) :ps [rref] :va false} :op "=" :trivial (massign-trivial? id) :cx-move true))))
     (doseq [x (:methods (abi/cls id))]
       ;; (queue 351: an assignment's triviality is its own, [class.copy.assign]/9: not the copy constructor's, which
       ;; std::allocator's user-provided one made non-trivial; clang writes no call of allocator<char>::operator=)
       ;; (cpp-rt-own2: a move assignment defaulted on its first declaration likewise: <fs_fwd.h>'s file_status&
       ;; operator=(file_status&&) noexcept = default over two enumerations, a copy of the bytes in clang's IR, no
       ;; _ZNSt10filesystem11file_statusaSEOS0_ written)
-      (let [g (fnd x)] (when (and (:defaulted g) (not (:ool-defaulted g)) (or (copy-assign? g id) (move-assign? g id))) (upd-fn! x assoc :trivial (trivial-assign? id)))))
+      (let [g (fnd x)] (when (and (:defaulted g) (not (:ool-defaulted g)) (or (copy-assign? g id) (move-assign? g id)))
+                       (upd-fn! x assoc :trivial (if (move-assign? g id) (massign-trivial? id) (trivial-assign? id))))))
     (abi/update-cls! id assoc :user-ctor (boolean (seq (filter #(not (:implicit (fnd %))) (:ctors (abi/cls id)))))
                      :user-dtor (boolean (let [d (:dtor (abi/cls id))] (and d (not (:implicit (fnd d))))))
                      ;; (what makes the class no POD for abi's layout: a constructor declared, a template's or a defaulted one too, and a
@@ -7879,6 +7955,16 @@
       (and (not (:v (:ty v)))
            (or (:constexpr v) (:cg-constexpr v) (abi/ref? (:ty v)) (abi/integral? (abi/unq (:ty v))) (abi/enum? (abi/unq (:ty v)))))))
 
+(defn- init-point
+  "cpp-late-init-1224, the code generator: the point of evaluation of the initializer of the variable `v`, not a block's, written in the scope
+  `sc`: its own place; a template's, none."
+  [v sc]
+  (let [init (:init v)]
+    (when-not (or (checking?) (not (map? init)) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
+                  ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
+                  (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
+      (:_b init))))
+
 (defn- var-const-int
   "A const integral variable's value, its initializer's constant (const-int in its definition's scope), kept on the variable
   once found: a variable's initializer is the same expression at every use, and a class template's static member whose
@@ -7905,7 +7991,11 @@
                               (some-> (:cx-cls v) abi/cls :targs seq))
             c (binding [*ce-wide* true *ce-strict* false *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)
                        ;; (cpp-diff-4-1224: no function is asking, but in a function's own variable)
-                       *asker-fn* (when-not (or (checking?) (= :block (:kind (:def-scope v)))) {})]
+                       *asker-fn* (when-not (or (checking?) (= :block (:kind (:def-scope v)))) {})
+                       ;; (cpp-loud-1224: at the variable's own place, whoever asks first, as global-init: `constexpr int kc = f((K *)0);`,
+                       ;; read in a function after K's definition before it was initialized, had been f's answer for the complete K)
+                       abi/*point* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) abi/*point*
+                                       (init-point v (or (:def-scope v) (:scope v))))]
                 (if-not inst-member?
                   (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
                   (try (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
@@ -8150,7 +8240,7 @@
     :field (recur (:obj e))
     :base-lv (recur (:e e))
     ;; (cpp-packed-ref-1224: and a cast without a user-defined conversion to a glvalue of the operand's object, [class.temporary]/6.6
-    ;; (CWG 1376), as the code generator's extend-root: `const int &r = static_cast<const int &>(s.i);` of a packed field, whose
+    ;; (CWG 1376), as the code generator's extend-roots: `const int &r = static_cast<const int &>(s.i);` of a packed field, whose
     ;; operand is a temporary of its value, a99929's c1.C's f18 and f5)
     (:derived-lv :reinterpret-lv) (recur (:e e))
     false))
@@ -11885,7 +11975,9 @@
       (nontrivial-member? up id)
       (boolean (some #(cond (and (map? (:node %)) (:explicitlyDeleted (:node %))) false
                             (given? %) true
-                            :else (or (abi/dynamic? id) (some (partial nontrivial-member? op) (class-like-members id))))
+                            :else (or (abi/dynamic? id) (some (partial nontrivial-member? op) (class-like-members id))
+                                      (case op :copy (mutable-copied-by-template? :ctor id) :assign (mutable-copied-by-template? :assign id) :move (moved-by-template? :ctor id)
+                                               :massign (moved-by-template? :assign id) nil)))
                      fs)))))
 
 (defn trivial-or-gone-dtor?
@@ -13008,7 +13100,7 @@
         ;; parameter 1, which is not yet defined"/"default argument mismatch": overload/extern-C-1.C)
         cs (if-not (checking?)
              ;; (fault-classes-1223: a defaulted move assignment defined as deleted is no candidate, [class.copy.assign]/7's note)
-             (if (asks?) (remove (fn [[cid]] (let [f (fnd cid)] (and (:cls f) (or (:implicit f) (:defaulted f)) (move-assign? f (:cls f)) (gone? f)))) cs) cs)
+             (remove (fn [[cid]] (let [f (fnd cid)] (and (:cls f) (gone-move? f (:cls f) move-assign?)))) cs)
              (let [key (fn [[cid]] (let [f (fnd cid)]
                                      (when (and (= :c (:linkage f)) (nil? (:cls f)) (:name f))
                                        [(:name f) (mapv abi/unq (:ps (:ty f))) (boolean (:va (:ty f)))])))
@@ -13342,7 +13434,7 @@
   (if (checking?)
     (remove #(let [f (fnd %)] (and (:deleted f) (or (:cx-move f) (not (:deleted-sure f))))) (:ctors (abi/cls id)))
     ;; (where the program asks, a deleted one is chosen and is the answer; a defaulted move defined as deleted is none, [class.copy.ctor]/11)
-    (remove #(let [f (fnd %)] (if (asks?) (and (or (:implicit f) (:defaulted f)) (move-ctor? f id) (gone? f)) (:deleted f))) (:ctors (abi/cls id)))))
+    (remove #(let [f (fnd %)] (or (gone-move? f id move-ctor?) (and (not (asks?)) (:deleted f)))) (:ctors (abi/cls id)))))
 
 (def ^:dynamic *cx-default-active* #{})
 
@@ -17206,7 +17298,11 @@
   (when (and (not (checking?)) (abi/ref? t) (map? a) (or (map? (:ty a)) (= :fnset (:op a))) (#{"CXXStaticCastExpr" "CStyleCastExpr" "CXXFunctionalCastExpr"} kind))
     (let [pt (:to t) a (if (and (= :rref (:k t)) (lv? a) (cx-bitfield-lv? a)) (rv a) a) ; (a bit-field: a temporary of its value)
           fc (some-> (:ty a) class-id) tc (class-id pt) fu (some-> (:ty a) abi/non-ref abi/unq) tu (abi/unq pt)]
-      (when-not (or (and (abi/fn? tu) (not= :fnset (:op a))
+      (if (and fc tc (= :pr (:cat a)) (not= fc tc) (abi/derived-from? fc tc) (or (= :rref (:k t)) (and (:c pt) (not (:v pt)))))
+        ;; (cpp-cond-temporary-1224: a derived prvalue bound to its base's reference, `static_cast<const B &>(D(5))`: the base of its temporary;
+        ;; before, "class prvalue :base-lv")
+        (assoc (to-base-lv (materialize a) tc) :ty pt :cat (if (= :rref (:k t)) :xv :lv))
+        (when-not (or (and (abi/fn? tu) (not= :fnset (:op a))
                          ;; (cpp-ref-cast-2-1224: `operator F &()` of a function type F)
                          (not (and fc (binding [*ref-explicit* true] (ref-conv-for fc t (obj-q (:ty a)) (gen-cat a))))))
                     (and fc tc (or (= fc tc) (abi/derived-from? fc tc) (abi/derived-from? tc fc)))
@@ -17224,7 +17320,8 @@
             :bind (res (:e i))
             :bind-temp (let [tm {:op :temp :init (:init i) :ty (:ty i) :cat :xv}] (res (if (:to i) {:op :base-lv :e tm :to (:to i) :ty pt :cat :xv} tm)))
             nil nil
-            (fail :conversion "a cast to a reference bound by " (:i i))))))))
+            (fail :conversion "a cast to a reference bound by " (:i i)))))))))
+
 (defn- array-list-cast
   "cpp-headers-7-1224, the code generator: T{...} of an array type `t`, a typedef's or an alias's ([expr.type.conv]/2, C++20's
   P1975): a prvalue of the array type list-initialized from the analyzed braced list `il`, its omitted bound the list's count where
@@ -22859,11 +22956,13 @@
             ;; (cpp-read-indep, the checker: [expr.sub]/2 since C++17 (CWG 1213), the subscript of an array operand that is an
             ;; xvalue -- a prvalue's member array, materialized -- is an xvalue, no lvalue: so `&(a.getB().x[0])` takes the address
             ;; of an rvalue, GCC's "taking address of rvalue", pr60517.C)
+            ;; (in every year: CWG 1213 is a defect report, g++ 15.2 and clang++ 23 follow it in C++98 and C++11 too)
+            ;; (cpp-subscript-xvalue-1224: the code generator too: `f(mk().a[1])` had chosen f(T &) over f(T &&), `T v = mk().a[0];` copied)
             ;; (cpp-eval-order-1224: [expr.sub]/1 since C++17, E1 is sequenced before E2, so `ix()[pa()]`, the integer first and the
             ;; pointer second, swapped into the pointer and its index here, keeps E1 before E2: :n-first, the code generator's order;
             ;; C++14 left the order unspecified, so one order for every year)
             {:op :deref :e (cond-> {:op :ptradd :o "+" :p p :n (convert-scalar ix abi/long* false) :ty (:ty p) :cat :pr} (not (abi/ptr? (:ty (rv a)))) (assoc :n-first true)) :ty (:to (:ty p))
-             :cat (if (and (checking?) (>= (long *cxx-year*) 17) (abi/arr? (abi/unq (abi/non-ref (:ty a)))) (#{:xv :pr} (:cat a))) :xv :lv) :subscript true})))))
+             :cat (if (some #(and (abi/arr? (abi/unq (abi/non-ref (:ty %)))) (#{:xv :pr} (:cat %))) [a i]) :xv :lv) :subscript true})))))
     ("CStyleCastExpr" "CXXStaticCastExpr" "CXXReinterpretCastExpr" "CXXConstCastExpr" "CXXFunctionalCastExpr")
     (if-let [ct (when (= "CXXFunctionalCastExpr" (:kind n)) (ctad-template (:scope ctx) (get-in n [:type :qualType])))]
       (ctad-expr ctx n ct)
@@ -26077,6 +26176,13 @@
                     (if (abi/arr? (abi/unq (:ty d))) (array-assigns ctx d s) [(full (assign-node ctx d s))])))
           (range (:n (abi/unq (:ty dst))))))
 
+(defn- array-by-template?
+  "Whether an element of the array expression `e`, of class `ec`, is initialized or assigned by a template's specialization (by-template?),
+  its own members' too for an assignment."
+  [op ec e]
+  (or (by-template? op ec (loop [t (:ty e)] (if (abi/arr? t) (recur (:of t)) t)) (:cat e))
+      (and (= :assign op) (not (checking?)) (nontrivial-member? (if (= :lv (:cat e)) :assign :massign) ec))))
+
 (defn- memberwise-array?
   "Whether an implicit member copies the member array of type `t` element by element: always for the code generator; for the checker one
   of at most 256 elements, whose constant evaluation wants each constructor's value (cpp-implicit-copies-1224)."
@@ -26264,7 +26370,7 @@
                                      {:field (:i fl) :init (let [t (:ty fl)]
                                                              (if (abi/arr? t)
                                                                  (let [ec (array-elem-class t)]
-                                                                   (if (and ec (memberwise-array? t) (not (and (trivial-copy? ec) (move-trivial? ec))))
+                                                                   (if (and ec (memberwise-array? t) (or (not (and (trivial-copy? ec) (move-trivial? ec))) (array-by-template? :ctor ec (implicit-src-field src cls fl))))
                                                                      (array-copy-init ctx t (implicit-src-field src cls fl) :direct)
                                                                      {:i :copy-bytes :e (implicit-src-field src cls fl)}))
                                                                  (init-for t [(implicit-src-field src cls fl)] ctx :direct)))}))})))))
@@ -26283,7 +26389,7 @@
                    (vec (concat (for [b (:bases c)] (full (assign-node ctx (subobject-lv me (:cls b)) (subobject-lv src (:cls b)))))
                                 (mapcat (fn [fl]
                                           (let [d (field-node me cls (:i fl)) s (implicit-src-field src cls fl) ec (when (abi/arr? (:ty fl)) (array-elem-class (:ty fl)))]
-                                            (cond (and ec (memberwise-array? (:ty fl)) (not (trivial-assign? ec))) (array-assigns ctx d s)
+                                            (cond (and ec (memberwise-array? (:ty fl)) (or (not (trivial-assign? ec)) (array-by-template? :assign ec s))) (array-assigns ctx d s)
                                                   (abi/arr? (:ty fl)) [{:s :copy-bytes :dst d :src s}]
                                                   :else [(full (assign-node ctx d s))])))
                                         (:fields c)))))))))))
@@ -27125,10 +27231,7 @@
       (fail :type "auto deduced from a copy-list-initialization (std::initializer_list<E>)"))
     (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom [])) *asker-fn* (when-not (checking?) {})
               ;; (cpp-late-init-1224: at the declaration's own place, a static member's in the class too; a template's: none)
-              abi/*point* (when-not (or (checking?) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
-                                            ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
-                                            (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
-                             (:_b init))]
+              abi/*point* (init-point v sc)]
       (let [i (cond
                 (nil? init) (init-for (:ty v) nil ctx :value)
                 :else (decl-init ctx vid (assoc (or (:node v) {}) :init (:init-style v) :inner [init] :kind "VarDecl")))

@@ -37001,6 +37001,14 @@ none, so `(const Q &)i` reads i's bytes and `static_cast<const Q &>(i)` is refus
 function binds too, and the object's volatile counts in the choice: `operator int() const` before `const volatile`'s, std::atomic's two.
 A conversion function's object of a class derived from the reference's is bound as its base ([dcl.init.ref]/5.3.2, `ref-cast-derived.cpp`), in declarations and calls too.
 
+**An element of an array that is no lvalue is an xvalue** (cpp-subscript-xvalue-1224, `subscript-xvalue.cpp`; [expr.sub]/2, CWG 1213, from C++17 on, as g++ and clang++): of a prvalue's member
+array, a moved one's, an array prvalue. The checker knew it; the code generator had an lvalue, so `f(mk().a[1])` chose f(T &) over f(T &&) and `T v = mk().a[0];` copied, in silence.
+
+**A temporary bound through `?:`** (cpp-cond-temporary-1224; silent/cond-temporary, -2, -list, -const, `cond-temporary-throw.cpp`): each arm whose value can become the
+result gives its temporary the life of the reference ([class.temporary]/6), through parentheses, casts, a comma's right side, members, `.*` and
+nested `?:`. Only one arm runs, so its destructor stands under a flag that the arm sets; a static reference's is registered in the arm. A braced
+list's array likewise. clang++ does the same; g++ 15.2 ends some of them with the declaration, against the text.
+
 **A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
 enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
 
@@ -37256,6 +37264,12 @@ false where a constructor template is the better match. A class with a deleted d
 both compilers, though [class.prop]/1 asks for one not deleted. Rows silent/abi-deleted-copy, implicit-access, requirement-temporary,
 deleted-destructor-traits, private-destructor. A requirement asks for the destructor of a by-value parameter too (`g(t)`), and a member
 or base whose destructor is private but defaulted leaves a class trivial, though its default constructor is deleted, as for both compilers.
+A move calls what overload resolution chooses for each base, member and array element (cpp-implicit-move-1224): of a class that declares
+`X(const X &)` and `template <class T> X(T &&)` alone, the template's specialization, so the owner's move is not trivial and its class is
+passed by address; the same for operator=, and for the copy of a mutable member. A union with such
+a member has its move deleted and ignored, so its copy stands, trivial, and it is passed in a register. Row silent/template-move.
+An implicit or defaulted move that is defined as deleted, a base's or member's being deleted, inaccessible or a variant's not trivial, is no
+candidate: the class is copied and passed as its copy says. A move assignment is trivial by each member's own, at any depth. Row silent/deleted-move.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
@@ -37277,6 +37291,17 @@ answer at run time is not the constant evaluation's (review CT3, row constexpr-c
 before such a variable is initialized; a call through a pointer or a virtual call is not followed in looking for
 `if consteval`. (A constinit variable whose initializer is not folded was initialized at run time in its place in the order; since
 cpp-loud-1224 it is refused by name, §51.)
+
+**A variable nobody names is made when it does something** (cpp-loud-1224 and cpp-inline-vars-1224, one mechanism; `inline-vars-run.cpp`, `inline-vars-effects.cpp`,
+silent/header-vars, silent/two-units-vars). An inline variable, a static data member declared inline, and a variable a header defines were defined only
+when a function that is generated names them, so a registration, `static inline Reg r{"name"};`, did not run, without a word. Each is analyzed (template.ae
+`pending`), so what its initialization uses is used, and the module leaves out those written as constants that nothing names. A constexpr variable and a
+template's instance or a member of one stay out until used ([temp.inst]/3); an explicit specialization, of a variable template too, is a definition of its
+own. An initializer we refuse refuses the program, and so does a header's variable we cannot declare at all (silent/dropped-variable: `static auto [a, b] =
+f();`, a structured binding of namespace scope, is not built), whose initialization would be lost with it; built, not ruled. A thread-local variable runs with
+the first use of any of its unit whose initialization runs, inline ones too, each once a thread behind a thread-local guard; it is defined when the unit
+defines another. A static data member's place is its definition's, a header's too: `int S::d = f(4);` runs after S's inline members. The order is g++'s, the
+declarations'; clang runs the inline variables ahead of the ordered ones, which [basic.start.dynamic] allows.
 
 **Two more of the review's findings** (cpp-concepts-table-1223, review CT1 and CT2; built as recommended, not ruled by the
 user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code
