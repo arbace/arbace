@@ -7,6 +7,7 @@
 # run stays left. On planted verdicts (stage 0), and the records' reading: every control's corpus is equal at every level in
 # test/repr/go/native-check-results.edn, so a right run judges each control (not run here: it needs the helper's dumps).
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}
