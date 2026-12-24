@@ -21,7 +21,7 @@ printf '#!/bin/bash\nexit 1\n' > "$F/bin/goi"; cp "$F/bin/goi" "$F/bin/j2g"; cp 
 mkdir -p "$T/goroot/bin"; cp "$T/host" "$T/goroot/bin/go"
 run() { # ARG...: the status in st, the output in $T/out; no build before it
   rm -rf "${F:?}/target"
-  (cd "$F" && env ARBACE_HOST_EXE="$T/host" J2G_GO_EXE="$T/host" ARBACE_GOROOT="$T/goroot" ARBACE_GATE_EXES="$T/exes" bash bin/arbace-go "$@") > "$T/out" 2>&1 < /dev/null
+  (cd "$F" && env ARBACE_HOST_EXE="$T/host" ARBACE_GOROOT="$T/goroot" ARBACE_GATE_EXES="$T/exes" bash bin/arbace-go "$@") > "$T/out" 2>&1 < /dev/null
   st=$?
 }
 for a in --help -h '-?' --hlep --build-all "--build --help" "--build --pg0" "--build --pgo --more" "--gate --help" "--smoke --help" "--image x" \

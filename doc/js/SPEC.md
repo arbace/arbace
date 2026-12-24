@@ -1253,6 +1253,24 @@ the judge, `inventory-drop` must fail the inventory; three `_check/` lines (`sel
   fail: each run's realm is fresh);
 - `_check/` lines: the same subjects judged against their own metadata (must pass).
 
+#### 11.7.7 Where jsi and V8 part, by the standard (js-java-words-1224)
+
+The words of the language each run against the pinned Chromium 159 (main's run of `.tmp/for-main-ref/js/`, 2026-12-24): 16
+of 19 programs give V8's lines; the other three differ where jsi follows ECMA-262 and test262 at the pin, so they stay:
+
+- `get RegExp.prototype.flags` reads `unicodeSets` before `sticky` (steps 14 and 16, quoted in test262's
+  `test/built-ins/RegExp/prototype/flags/this-val-regexp.js`, lines 20-22); V8 reads `sticky` first.
+- A `with` statement's object environment asks `has` twice for a name it reads: HasBinding's step 2, then GetBindingValue's
+  step 2, before the `get` (`test/language/statements/with/get-binding-value-idref-with-proxy-env.js`, lines 61-62); V8 asks
+  once.
+- `import()` with an attribute key the host does not support rejects with a SyntaxError (EvaluateImportCall's
+  AllImportAttributesSupported, rt's `modAttrsSupported`; the static form's SyntaxError, which V8 gives too); V8 rejects
+  the dynamic one with a TypeError. test262 has no test of it at the pin (the supported keys are the host's).
+
+And one difference of hosts, not of the language: jsi's host (test262's) loads a module by its path and takes its type from
+the attributes alone, so a JSON file imported without `type: "json"` is read as JavaScript and a JavaScript file imported
+with it as JSON (a SyntaxError either way); a page's host types it by its MIME type first (HTML's fetch: a TypeError).
+
 ### 11.8 The slices (in the task's order; estimates in working days)
 
 Each slice is one agent's run: it lands with its check green against its record (rows of slices not done classed `:js4-later`, so

@@ -1537,3 +1537,54 @@ never routed.\n"
                     o 7 "the class's own")
       (testCheck801 t "InvokeTypedJ0 of C.size" "a C" (fn ^int64 [^any x] (Compiler_Evaluator_InvokeTypedJ0_Method_O__J_native mc x))
                     o 7 "the class's own"))))
+
+;; ---------------------------------------------------------------------------------------
+;; SelectDefault (clj-jvm-match-1224): an interface's method that an object of a class made at run time inherits, JVMS 5.4.6.
+
+(go/func TestSelectDefault
+  "TestSelectDefault: A and A2 declare m with a body, B extends A declares it again without one, A3 extends A with one, M has
+none; what each class's object selects, and HotSpot's texts (test/j2g/fixtures/java/FxSelect.out has the JVM's own). The
+negative control is each row's own: no two of the errors' texts are alike.\n"
+  [^{:tag (* testing/T)} t]
+  (let [iface (fn ^{:tag (* Class)} [^string name & ^{:tag (slice (* Class))} supers]
+                (return (Define (addr (lit ClassInfo :Name (+ "test.sel." name) :Kind KindInterface
+                                           :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Interfaces supers :Go (+ "test.sel." name))))))
+        a (iface "A") a2 (iface "A2") b (iface "B" a) a3 (iface "A3" a) m (iface "M")
+        decls (lit (slice (* Class)) a a2 a3 b m)
+        call (fn ^string [^{:tag (* Class)} super & ^{:tag (slice (* Class))} is]
+               (let [c (DefineDynamic (addr (lit ClassInfo :Name "test.sel.C" :Kind KindClass :Modifiers AccPublic :Super super :Interfaces is :Go "test.sel.C")))
+                     o (addr (lit testDyn765 :cls c :ifaces (make (map (* Class) bool))))
+                     ^string r ""]
+                 (range [_ d decls]
+                   (when (.IsAssignableFrom_Class__Z d c)
+                     (aset (.-ifaces o) d true)))
+                 ((fn []
+                    (defer ((fn []
+                              (let [e (recover)]
+                                (when (!= e nil)
+                                  (set! r (.String (.ToString__String (assert Throwable_I e)))))))))
+                    (let [i (SelectDefault o c "m" "()V" 3 decls)]
+                      (set! r "none")
+                      (when (>= i 0)
+                        (set! r (.-Name (.Info (aget decls i))))))))
+                 (return r)))
+        want (fn [^string what ^string got ^string w]
+               (when (!= got w)
+                 (.Errorf t "%s: %q, not %q" what got w)))
+        again "java.lang.AbstractMethodError: Method test/sel/C.m()V is abstract"
+        two "java.lang.IncompatibleClassChangeError: Conflicting default methods:"]
+    (want "A" (call Object_class a) "test.sel.A")
+    (want "M" (call Object_class m) "none")
+    (want "A M" (call Object_class a m) "test.sel.A")
+    (want "B" (call Object_class b) again)
+    (want "A B" (call Object_class a b) again)
+    (want "B A2" (call Object_class b a2) "test.sel.A2")
+    (want "B A3" (call Object_class b a3) "test.sel.A3")
+    (want "A3 A" (call Object_class a3 a) "test.sel.A3")
+    (want "A A2" (call Object_class a a2) (+ two " test/sel/A.m test/sel/A2.m"))
+    (want "A2 A3" (call Object_class a2 a3) (+ two " test/sel/A2.m test/sel/A3.m test/sel/A.m"))
+    (want "a superclass's A2, then A"
+          (call (DefineDynamic (addr (lit ClassInfo :Name "test.sel.S" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                                          :Interfaces (lit (slice (* Class)) a2) :Go "test.sel.S")))
+                a)
+          (+ two " test/sel/A2.m test/sel/A.m"))))
