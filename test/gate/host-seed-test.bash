@@ -155,4 +155,28 @@ st=0; (cd "$o" && bash -c 'set -euo pipefail; . ./fn; overlay_key() { echo k; };
 [ -s "$o/fn" ] && [ "$st" != 0 ] && grep -q 'runtime does not print' "$o/out" && [ ! -e "$o/w/overlay/overlay.json" ] && [ ! -e "$o/w/overlay/overlay.key" ] \
   && ok "bin/jrt: a package that does not print keeps no overlay" || bad "bin/jrt's failed overlay: status $st, $(tail -3 "$o/out" | tr '\n' ' '), $(ls "$o/w/overlay" 2>&1 | tr '\n' ' ')"
 
+# 16. host-link-1224: a tool's host (repr/go's, j2g's) is a hard link of the executable, one inode, not a copy of 0.85 GB a worktree;
+# another executable in the seed's place (its directory removed and written again, as bin/seed --build does, or renamed over, as go
+# build does) leaves the old link's file whole, and running, until the next call links the new one; a copy of a time before is made a link;
+# where no link can be, a copy, not written again while it is the executable's; and no tool copies its host by itself
+k=$T/link; rm -rf "$k"; mkdir -p "$k/seed" "$k/w"
+printf '#!/bin/sh\necho one; read x; echo "one $x"\n' > "$k/seed/arbace"; chmod +x "$k/seed/arbace"
+held() { root=$T PATH=$1$PATH bash -c 'set -euo pipefail; . "$root/bin/lib/host.bash"; arbace_host_held "$1" "$2"' - "$k/seed/arbace" "$k/w/h" 2>&1; }
+ino() { stat -c %i "$1"; }
+held "" && [ "$(ino "$k/w/h/arbace")" = "$(ino "$k/seed/arbace")" ] && ok "a host is the executable's inode" || bad "a host is not the executable's inode"
+i=$(ino "$k/w/h/arbace"); mkfifo "$k/in"; "$k/w/h/arbace" < "$k/in" > "$k/out" & lp=$!; exec 7> "$k/in"
+rm -rf "$k/seed"; mkdir "$k/seed"; printf '#!/bin/sh\necho two\n' > "$k/seed/arbace"; chmod +x "$k/seed/arbace"
+[ "$(ino "$k/w/h/arbace")" = "$i" ] && grep -q 'echo one' "$k/w/h/arbace" && ok "a new seed leaves the old link alone" || bad "a new seed changed the old link"
+held "" && [ "$("$k/w/h/arbace")" = two ] && [ "$(ino "$k/w/h/arbace")" = "$(ino "$k/seed/arbace")" ] && ok "the next call links the new seed" || bad "the next call did not link the new seed"
+echo on >&7; exec 7>&-; wait $lp; [ "$(tr '\n' ' ' < "$k/out")" = "one one on " ] && ok "a run of the old link ends as it began" || bad "a run of the old link: $(tr '\n' ' ' < "$k/out")"
+printf '#!/bin/sh\necho three\n' > "$k/seed/new"; chmod +x "$k/seed/new"; mv -f "$k/seed/new" "$k/seed/arbace"
+[ "$("$k/w/h/arbace")" = two ] && held "" && [ "$("$k/w/h/arbace")" = three ] && ok "a rename over the executable: the same" || bad "a rename over the executable"
+rm "$k/w/h/arbace"; cp "$k/seed/arbace" "$k/w/h/arbace"; held "" && [ "$(ino "$k/w/h/arbace")" = "$(ino "$k/seed/arbace")" ] && ok "a copy of before made a link" || bad "a copy of before is not made a link"
+mkdir -p "$k/noln"; printf '#!/bin/sh\nexit 1\n' > "$k/noln/ln"; chmod +x "$k/noln/ln"; rm "$k/w/h/arbace"
+held "$k/noln:" && i=$(ino "$k/w/h/arbace") && [ "$i" != "$(ino "$k/seed/arbace")" ] && cmp -s "$k/w/h/arbace" "$k/seed/arbace" && held "$k/noln:" && [ "$(ino "$k/w/h/arbace")" = "$i" ] \
+  && ok "no link possible: a copy, kept at the next call" || bad "no link possible: no copy, or one written again"
+[ "$(ls "$k/w/h" | tr '\n' ' ')" = "arbace lock " ] && ok "nothing else left beside it" || bad "left beside it: $(ls "$k/w/h" | tr '\n' ' ')"
+l=$(cd "$here" && grep -nE '\bcp [^|;]*"\$(exe|host)" ' bin/j2g bin/lib/repr-go-host.bash bin/repr-go bin/goi bin/jrt)
+[ -z "$l" ] && ok "no tool copies its host by itself" || bad "a tool copies its host: $l"
+
 exit $fail
