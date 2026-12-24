@@ -1052,6 +1052,10 @@ so programs that decide alike share it. That is Rust's case: std declares musl's
 program that prints one line reaches, ten of the library's (about 3,400 of 10,900 functions, counted in std's IR) call one so; to leave
 them to the program would translate them again in every build. The value differs, not only its type (4294967295 against -1), so equal
 widths of other signedness are no equal text. C++'s compiled check translates whole programs and takes no prebuilt unit.
+The key is the decisions' content in the order of the unit's own numbers. A unit has a second package only when a program gives a
+function it calls other integer types, or leaves a weak one undefined that others define: over ci-run's 255 programs 373 units of musl
+make 374 packages, the one more the `opendir` above. The store `.tmp/ci-aot-lib` has its row in `test/gate/caches.edn` (RES41): the
+newest 16 of its directories, one a library and key, an older one removed when a day unused.
 
 **Generic instantiations: nothing to do on the library side.** At `-O0` rustc monomorphizes into the program's own codegen unit every
 instance the program needs that the upstream crates did not export; with share-generics (`-O0`'s default) it calls the instances
