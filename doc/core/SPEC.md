@@ -36610,6 +36610,14 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   (`member-template-address.cpp`); `decltype(&T::f)` of an overloaded f fails.
 - **A static object with bit-fields and pointers to members is constant** (cpp-diff-6-1224), and so is one with a pointer to member function: it had been filled at the program's start, after
   what an earlier initializer read (`static-member-pointers.cpp`).
+- **The generator's judgement in the checker** (cpp-checker-shared-1224): a trait's or a requirement's question of a deleted implicit member or
+  of an object of an abstract class is answered "no" and is no error (`*cx-requirement*`); a lambda's static invoker hands its parameter on
+  without a copy, [expr.prim.lambda.closure]/9; a list of one object of a derived class copies it into the aggregate, [dcl.init.list]/3.2; a
+  constexpr object with no conversion function in a bound (`int z[s.g()]`) is a member's object; a defaulted `<=>` over an enumeration takes
+  the built-in one; `if consteval`'s other branch is kept, so that `std::is_constant_evaluated()` answers yes where a constant is
+  demanded. An ambiguous base is refused in that list, a defaulted `<=>` that returns bool over an enumeration is deleted, and a scoped
+  enumeration compares with its own type alone (`A::a < B::b`, `A::a <=> 1` had been taken; [expr.rel], [expr.eq], [conv.prom]/3-4).
+  Rows: test/cpp/selftest/checker-right.sh. Not judged: a negative bound that is no literal (`int z[N - 7]` in a template).
 - **An expansion over parameters before the pack**, `u<tp<pr<A, T>...>>` of `template <class A, class... T> struct tp`, matches; and `template <T... V>` of a class template's
   `T...` has one parameter for each element (`pack-over-parameters.cpp`; of a function template too, which g++ 15.2 refuses to call and clang++ takes).
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
