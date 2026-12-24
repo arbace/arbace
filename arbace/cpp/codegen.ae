@@ -1548,11 +1548,16 @@
         _ (when (= :ignore c) (fail :va "va_arg of an empty class"))
         _ (when (or (= :ind c) (> (long (abi/align-of t)) 8))
             (when-not (byval-class? t) (fail :va "va_arg of a non-trivial class")))
-        _ (when (> (long (abi/align-of t)) 8) (fail :va "va_arg of an over-aligned class"))
         ap (emit-rv (:e e))
         mem! (fn []
                (let [oa (va-field! ap 2)
-                     ov (val! (list 'load 'ptr ['ptr oa] :align 8))
+                     al (long (abi/align-of t))
+                     ;; (cpp-loud-1224: an alignment over 8, the overflow area's pointer rounded up to it, §3.5.7's step 7, as clang writes it)
+                     ov (let [p (val! (list 'load 'ptr ['ptr oa] :align 8))]
+                          (if (<= al 8) p
+                              (let [q (val! (list 'getelementptr :inbounds 'i8 ['ptr p] ['i32 (dec al)]))]
+                                (declare! "llvm.ptrmask.p0.i64" 'ptr ['ptr 'i64])
+                                (val! (list 'call 'ptr (gsym "llvm.ptrmask.p0.i64") [['ptr q] ['i64 (- al)]])))))
                      n (* 8 (quot (+ (long (abi/size-of t)) 7) 8))]
                  (emit! (list 'store ['ptr (val! (list 'getelementptr 'i8 ['ptr ov] ['i32 n]))] ['ptr oa] :align 8))
                  ov))]
@@ -1572,7 +1577,7 @@
         (let [rsa (val! (list 'load 'ptr ['ptr (va-field! ap 3)] :align 8))
               ga (when gp (val! (list 'getelementptr 'i8 ['ptr rsa] ['i32 gp])))
               fa (when fp (val! (list 'getelementptr 'i8 ['ptr rsa] ['i32 fp])))
-              ar (if (and (or (zero? ns) (and (zero? ni) (= 1 ns))) (not-any? #(get % 2) c))
+              ar (if (and (or (and (zero? ns) (<= (long (abi/align-of t)) 8)) (and (zero? ni) (= 1 ns))) (not-any? #(get % 2) c))
                    (or ga fa)
                    ;; mixed classes, or two SSE eightbytes (16 bytes apart in the save area): assembled in a temporary
                    (let [tmpa (alloca! (list 'array (abi/size-of t) 'i8) (max 8 (long (abi/align-of t))))]
@@ -2498,7 +2503,7 @@
     (swap! *f* assoc :cleanups all)))
 (defn- pop-to! [^long depth] (unwind-to! depth) (swap! *f* update :cleanups #(subvec % 0 depth)))
 
-(declare emit-stmt emit-d0! emit-try! emit-if-branches!)
+(declare emit-stmt emit-d0! emit-try! emit-if-branches! gotos-into! goto-scope!)
 
 (declare const-leaves leaves-constant array-constant)
 (def ^:private ^:dynamic *const-top* true) ; the complete object's constant (its vptrs written), not a base's
@@ -2850,17 +2855,49 @@
                        (begin! l)
                        (emit-stmt (:body s)))
     :label (let [l (or (get-in @*f* [:user-labels (:name s)]) (let [l (new-label (str "lbl." (:name s)))] (swap! *f* assoc-in [:user-labels (:name s)] l) l))]
+             (gotos-into! (:name s) l)
              (begin! l)
              (emit-stmt (:body s)))
-    :goto (do (when (seq (:cleanups @*f*)) (fail :goto "goto with destructors to run"))
-              (let [l (or (get-in @*f* [:user-labels (:name s)]) (let [l (new-label (str "lbl." (:name s)))] (swap! *f* assoc-in [:user-labels (:name s)] l) l))]
-                (br! l)))
+    ;; (cpp-loud-1224: out of scopes with destructors, [stmt.jump]/2: backwards to a label whose cleanup depth is known; forwards by a block of
+    ;; its own, written at the label, clang's cleanup fixup)
+    :goto (let [l (or (get-in @*f* [:user-labels (:name s)]) (let [l (new-label (str "lbl." (:name s)))] (swap! *f* assoc-in [:user-labels (:name s)] l) l))
+                st (:cleanups @*f*) lst (get-in @*f* [:label-cleanups (:name s)])]
+            (when (some-> *temps* deref seq) (fail :goto "goto out of a statement expression with temporaries to destroy"))
+            (cond (nil? st) (br! l)
+                  lst (do (goto-scope! st lst) (unwind-to! (count lst)) (br! l))
+                  (empty? st) (br! l)
+                  :else (let [g (new-label "goto.cleanup")]
+                          (swap! *f* update-in [:pending-gotos (:name s)] (fnil conj []) [g st])
+                          (br! g))))
     (fail :codegen "statement " (:s s))))
 
 ;; the try statement: its body in the scope of a {:try handlers} entry; each handler begins the catch, binds its
 ;; variable, runs in the scope of an {:end-catch} entry and joins the code after the statement
 ;; `body!` emits the body in place of its statement: a constructor's or a destructor's function-try-block holds the initializers of
 ;; its bases and members, or their destruction, too ([except.pre]/4)
+(defn- goto-scope!
+  "A goto's cleanup stack `st` against its label's, `lst`, which it must begin with: no jump enters a scope with something to destroy."
+  [st lst]
+  (when-not (and (<= (count lst) (count st)) (every? true? (map = lst st)))
+    (fail :goto "goto into a scope with destructors to run")))
+
+(defn- gotos-into!
+  "At the label `nm`, `l`: its cleanup stack kept for the gotos after it, and the blocks of the gotos before it written, each destroying what
+  its scopes hold beyond the label's."
+  [nm l]
+  (let [lst (vec (:cleanups @*f*)) ps (get-in @*f* [:pending-gotos nm])]
+    (swap! *f* assoc-in [:label-cleanups nm] lst)
+    (when (seq ps)
+      (when-not (:term @*f*) (br! l))
+      (doseq [[g st] ps]
+        (goto-scope! st lst)
+        (close-block!) (start! g)
+        (swap! *f* assoc :cleanups st)
+        (unwind-to! (count lst))
+        (swap! *f* assoc :cleanups lst)
+        (br! l))
+      (swap! *f* update :pending-gotos dissoc nm))))
+
 (defn- emit-try! [s & [body!]]
   (let [d (cleanup-depth)
         cont (new-label "try.cont")
@@ -4160,7 +4197,7 @@
       (let [[o t v] (first ls)
             pad (- (long o) pos)
             [ts vs] (if (pos? pad) [(conj ts (list 'array pad 'i8)) (conj vs [(list 'array pad 'i8) 'zeroinitializer])] [ts vs])
-            sz (case t i8 1 i16 2 i32 4 i64 8 float 4 double 8 ptr 8 x86_fp80 10)]
+            sz (case t i8 1 i16 2 i32 4 i64 8 float 4 double 8 ptr 8 x86_fp80 10 (i128 fp128) 16)]
         (recur (rest ls) (+ (long o) sz) (conj ts t) (conj vs [t v]))))))
 
 (defn- reaches-consteval?

@@ -6268,10 +6268,25 @@
   [otid cid o & [pb]]
   (let [c (abi/cls cid)
         [oparams oargs] (or pb [(:params (tmpl otid)) (:targs c)])
-        mt (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (.get ^java.util.HashMap (:names (:scope c)) (:mt o)))]
-    (when-not (or (sema/checking?) (and mt (= (count (:pnames o)) (count (:params (tmpl mt))))))
+        mt (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (.get ^java.util.HashMap (:names (:scope c)) (:mt o)))
+        ;; (cpp-loud-1224, the code generator: a member of a partial specialization of the member template, `template <class T> template <class U>
+        ;; int A<T>::M<U *>::f()`: the one of this specialization's M whose arguments, the outer head's names bound, are the qualifier's)
+        mpt (when (and mt (not (sema/checking?)) (seq (:partials (tmpl mt))))
+              (let [t (tmpl mt)
+                    t (assoc t :scope (bind-scope (:scope t) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:outer-pnames o) oparams) oargs nil))]
+                (ool-partial t (:pnames o) (:forms o) (:text o))))
+        _ (when-not (or mpt (sema/checking?) (not (:other-forms? o)))
+            (fail :template "a member of " (:mt o) (pr-str (:forms o)) ", which is no partial specialization of the member template " (:mt o) " declared before"))
+        o (dissoc o :forms :text :other-forms?)]
+    (when-not (or mpt (sema/checking?) (and mt (= (count (:pnames o)) (count (:params (tmpl mt))))))
       (fail :template "no member class template " (:mt o) " of " (:name c) " with " (count (:pnames o)) " parameters"))
-    (when (and mt (= (count (:pnames o)) (count (:params (tmpl mt)))))
+    (when mpt
+      (when (:tmpl? o) (fail :template "a member template of a partial specialization of the member template " (:mt o) ", defined outside"))
+      (let [o2 (assoc (dissoc o :mt :outer-pnames) :outer [(:outer-pnames o) oparams oargs])]
+        (upd-tmpl! mt update :partials (fn [ps] (mapv #(if (= (:id %) (:id mpt)) (update % :ool (fnil conj []) o2) %) ps)))
+        (doseq [[_ icid] (:insts (tmpl mt)) :let [pb (:from-partial (abi/cls icid))]]
+          (when (and pb (= (:id mpt) (first pb))) (attach-one! mt icid o2 (rest pb))))))
+    (when (and mt (nil? mpt) (= (count (:pnames o)) (count (:params (tmpl mt)))))
       (let [o2 (assoc (dissoc o :mt :outer-pnames) :outer [(:outer-pnames o) oparams oargs])]
         (if (:tmpl? o)
           ;; (cpp-headers-3-1224: `template <class T> template <class U> template <class V> int A<T>::M<U>::h(V)`)
@@ -6292,6 +6307,15 @@
               (and (zero? d) (= c \:) (str/starts-with? (subs qt i) "::")) (recur (+ i 2) d i)
               :else (recur (inc i) d at))))))
 
+(defn- after-head
+  "The text of a definition after its first template-head."
+  [^String text]
+  (let [i (.indexOf text "<")]
+    (loop [k (inc i) d 1]
+      (cond (or (neg? i) (>= k (count text))) text
+            (zero? d) (subs text k)
+            :else (recur (inc k) (long (case (.charAt text k) (\< \() (inc d) (\> \)) (dec d) d)))))))
+
 (defn- ool-nested-def!
   "cpp-headers-3-1224, the code generator: a member of a member class template of a class template, defined outside both, `template <class T>
   template <class U> int A<T>::M<U>::g()` ([temp.mem]/1; `tmpl?`, itself a template, one head more): kept on A or the partial specialization
@@ -6310,9 +6334,10 @@
         forms (args outer)
         pt (ool-partial ot h1 forms text)
         _ (ool-unmatched! ot pt h1 forms on outer)
-        _ (when-not (= (map #(str (if (and (seq? %) (= 'pack-expand (first %))) (second %) %)) (args (subs qt (+ 2 (count outer))))) (map str h2))
-            (fail :template what ", a specialization of the member template " cn))
-        o {:k (if (= "VarDecl" (:kind n)) :var :fn) :node n :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested :tmpl? tmpl?}]
+        mforms (args (subs qt (+ 2 (count outer))))
+        other? (not= (map #(str (if (and (seq? %) (= 'pack-expand (first %))) (second %) %)) mforms) (map str h2))
+        o {:k (if (= "VarDecl" (:kind n)) :var :fn) :node n :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested :tmpl? tmpl?
+           :forms mforms :other-forms? other? :text (after-head text)}]
     (if pt
       (upd-tmpl! otid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool-nested (fnil conj []) o) %) ps)))
       (upd-tmpl! otid update :ool-nested (fnil conj []) o))

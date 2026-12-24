@@ -7510,10 +7510,12 @@
   parameters) destroyed in that order ([class.temporary]/4, [expr.call]/7), ce-destroy!; one whose lifetime already ended left to
   ce-end-lives!."
   [cells]
-  (when (and (checking?) (>= (long *cxx-year*) 20))
+  (when (or (not (checking?)) (>= (long *cxx-year*) 20))
     (doseq [c cells]
       (let [v @c]
         (when (and (map? v) (::cls v) (not (and *ce-dead* (contains? @*ce-dead* c))) (not (trivial-dtor? (::cls v))))
+          ;; (cpp-loud-1224: the code generator's too, where a constant is demanded: a temporary's destructor had not run)
+          (when-not (or (checking?) (and *ce-manifest* (>= (long *cxx-year*) 20))) (not-constant "a temporary with a destructor"))
           (ce-destroy! nil (::cls v) {::cell c ::path []}))))))
 
 (defn- ce-end-lives!
@@ -7934,7 +7936,7 @@
       (ce-gaddr? v) (if (or (abi/ptr? t) (and (ce-null? v) (= :nullptr (abi/bn t)))) v (not-constant "an address as " (pr-str t)))
       (= :bool (abi/bn t)) (if (if (number? v) (not (zero? (double v))) v) 1 0)
       ;; (h-cpp-consteval, the checker: a null pointer, :null's 0)
-      (and (or (abi/ptr? t) (= :nullptr (abi/bn t))) (number? v) (zero? (double v)) (checking?)) 0
+      (and (or (abi/ptr? t) (= :nullptr (abi/bn t))) (number? v) (zero? (double v)) (or (checking?) *ce-manifest*)) 0
       (abi/floating? t) (fp-held t v)
       ;; (cpp-s5b, pending review 1111 #2: a 128-bit value is held as a long while it fits 64 bits, as the type's value
       ;; (an unsigned one not negative); outside, not a constant, never truncated)
@@ -7984,7 +7986,7 @@
   (when (and (checking?) (not *ce-in-call*) (not *ce-fold*))
     (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/top (some-> *ce-pos* deref)}))))
 
-(declare ce-loop-limit! ce-undefined? ce-lv ce-const-object ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
+(declare ce-discard ce-loop-limit! ce-undefined? ce-lv ce-const-object ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
 
 (def ^:dynamic *ce-analyzing*
   "h-cpp-read: the functions whose bodies a constant evaluation is analyzing (their ids), so that a call of one from within
@@ -7999,7 +8001,7 @@
   ;; (CP378 (a): likewise an object's value or a location)
   ([e] (binding [*ce-steps* (atom 0) *ce-heap* (or *ce-heap* (atom {})) *ce-moved* (or *ce-moved* (atom {})) *ce-const* (or *ce-const* (atom #{})) *ce-pos* (or *ce-pos* (atom nil)) *ce-dead* (or *ce-dead* (atom #{})) *ce-temps* (or *ce-temps* (atom []))
                  *ce-unknown* (or *ce-unknown* (atom {}))]
-        (let [top (and (checking?) (nil? *ce-heap-top*))
+        (let [top (and (or (checking?) *ce-manifest*) (nil? *ce-heap-top*))
               w *ce-wide* v (binding [*ce-wide* true *ce-heap-top* (or *ce-heap-top* true)] (ce-eval e {}))]
           (when top (ce-heap-end! v))
           (if (or (ce-ptr? v) (map? v)) (not-constant (if (ce-ptr? v) "a pointer's value" "an object's value")) (if w v (narrow-out v))))))
@@ -8030,7 +8032,7 @@
                 (fp-inexact (:v e) t) (:v e))
        ;; (h-cpp-consteval, the checker: a null pointer, the value 0 of a pointer type -- not in the code generator's folds)
        ;; (cpp-tzdb: under ce-object, the object's constant initialization, a null pointer value its pointer leaf writes)
-       :null (cond (checking?) 0 *ce-gaddr* {::gaddr ::null ::off 0} *ce-ir-fold* 0 :else (not-constant "a null pointer"))
+       :null (cond (checking?) 0 *ce-gaddr* {::gaddr ::null ::off 0} (or *ce-ir-fold* *ce-manifest*) 0 :else (not-constant "a null pointer"))
        ;; (CP378 (a): class objects: `this`, an address, a prvalue object, a value-initialized scalar)
        :this (ce-res (or (::this env) (not-constant "this outside a member's evaluation")))
        :addr (do (when (and (checking?) (:cx-outer (:e e)) (not (and (= :var (:op (:e e))) (contains? env (:id (:e e))))))
@@ -8097,10 +8099,10 @@
                  ;; (cpp-rt-own2: a derived class's address of static storage duration to its non-virtual base's, offset by its place)
                  ;; (cpp-ce2, the checker: a pointer to an object, its base subobject's location, [conv.ptr]/3; a null pointer null)
                  :base (cond
-                         (and (checking?) (number? v) (zero? (double v))) 0
-                         (and (checking?) (ce-loc? v))
+                         (and (or (checking?) *ce-manifest*) (number? v) (zero? (double v))) 0
+                         (and (or (checking?) *ce-manifest*) (ce-loc? v))
                          (let [fc (some-> (:ty (:e e)) abi/unq :to abi/unq :id) tc (some-> t abi/unq :to abi/unq :id)
-                               bp (when (and fc tc) (ce-base-path fc tc))]
+                               bp (when (and fc tc (or (checking?) (not (abi/has-vbases? fc)))) (ce-base-path fc tc))]
                            (if bp (update v ::path into bp) (not-constant "a pointer to a base")))
                          :else
                          (if (ce-gaddr? v)
@@ -8111,10 +8113,10 @@
                  ;; (cpp-ce2, the checker: static_cast of a pointer to a base to its derived class's, [expr.static.cast]/11: the
                  ;; derived object the base subobject is in; one it is not in, undefined, no constant)
                  :derived (cond
-                            (and (checking?) (number? v) (zero? (double v))) 0
-                            (and (checking?) (ce-loc? v))
+                            (and (or (checking?) *ce-manifest*) (number? v) (zero? (double v))) 0
+                            (and (or (checking?) *ce-manifest*) (ce-loc? v))
                             (let [fc (some-> (:ty (:e e)) abi/unq :to abi/unq :id) tc (some-> t abi/unq :to abi/unq :id)
-                                  bp (when (and fc tc) (ce-base-path tc fc)) p (vec (::path v)) n (count p) k (count bp)]
+                                  bp (when (and fc tc (or (checking?) (not (abi/has-vbases? tc)))) (ce-base-path tc fc)) p (vec (::path v)) n (count p) k (count bp)]
                               (if (and bp (>= n k) (= bp (subvec p (- n k))))
                                 (assoc v ::path (subvec p 0 (- n k)))
                                 (not-constant "a pointer to a base not in its derived object")))
@@ -8259,7 +8261,7 @@
        :cond (if (zero? (ce-num (ev (:c e)))) (ev (:else e)) (ev (:then e)))
        ;; (cpp-tzdb: `o.k` of a static member whose object is a variable's lvalue, rv's comma: the object needs no value, its
        ;; evaluation no read -- <bits/chrono_io.h>'s `if constexpr (__hms.fractional_width == 0)` of a local hh_mm_ss)
-       :comma (do (when-not (and (= :var (:op (:l e))) (#{:lv :xv} (:cat (:l e)))) (ev (comma-left (:l e)))) (ev (:r e)))
+       :comma (do (when-not (and (= :var (:op (:l e))) (#{:lv :xv} (:cat (:l e)))) (ce-discard (comma-left (:l e)) env)) (ev (:r e)))
        ;; (cpp-silent-1224: an overflow builtin, a op b of infinite precision, stored wrapped in the result's type, 1 when it
        ;; does not fit)
        :overflow (let [a (bigint (ce-num (ev (:l e)))) b (bigint (ce-num (ev (:r e))))
@@ -8331,7 +8333,7 @@
                  (ce-get (ce-lv x env))
                  ;; (queue 567, the checker: a comma expression's lvalue read, [expr.comma]/1 -- its right operand's object after the
                  ;; left is evaluated: `return assert(v), v;`, cpp0x/constexpr-ice16.C; the code generator's folds unchanged)
-                 (and (= :comma (:op x)) (checking?))
+                 (and (= :comma (:op x)) (or (checking?) *ce-manifest*)) ; (cpp-loud-1224: where a constant is demanded)
                  (ce-get (ce-lv x env))
                  ;; (cpp-rt-own3: since C++23 a reference variable outside the evaluation refers to an unknown object, P2280R4,
                  ;; *ce-unknown*'s: the code generator's alone)
@@ -8354,7 +8356,7 @@
                              (= :bind-temp (:i (or (:ginit v) (:sinit v)))) (not (:c (:to (abi/unq (:ty v))))) (not (:v (:to (abi/unq (:ty v))))))))
                  (assoc (ce-unknown-loc [:ref (:id x)]) ::utemp (:id x))
                  ;; (h-cpp-consteval: an assignment's lvalue read, `return (u.i = 42);`: the value stored)
-                 (and (#{:assign :cassign} (:op x)) (not (abi/class? (abi/unq (:ty x)))))
+                 (and (or (#{:assign :cassign} (:op x)) (and (= :incdec (:op x)) (not (checking?)) *ce-manifest*)) (not (abi/class? (abi/unq (:ty x)))))
                  (ev x)
                  :else
                  (let [v (when (= :var (:op x)) (some-> (var* (:id x)) var-def))
@@ -8478,7 +8480,7 @@
                ;; read from the array the pointer points into, past its end not a constant: cpp23/attr-assume9.C's length ())
                ;; (cpp-read-tail3, the checker: std::allocator<T>::allocate and deallocate, [expr.const]/5.20 (P0784R7), evaluated as
                ;; the allocation they are, not by their bodies: ce-std-allocator-call)
-               (and (checking?) (>= (long *cxx-year*) 20) *ce-heap* (ce-std-allocator-fn (:fn e)))
+               (and (or (checking?) *ce-manifest*) (>= (long *cxx-year*) 20) *ce-heap* (ce-std-allocator-fn (:fn e)))
                (ce-std-allocator-call e env (ce-std-allocator-fn (:fn e)))
                (and (checking?) (= "__builtin_strlen" (:builtin (fnd (:fn e)))) (= 1 (count (:args e))))
                (let [a (first (:args e))
@@ -8727,7 +8729,7 @@
                  (let [n (long (ev (:n e)))] (ce-ptr-add p (if (= "-" (:o e)) (- n) n))))))))
        ;; (h-cpp-consteval: a new-expression's array size evaluated first, its own errors; the allocation not evaluated)
        ;; (cpp-ce2, the checker: from C++20 a new-expression of the global allocation function allocates, ce-new)
-       :new (if (and (checking?) (>= (long *cxx-year*) 20) *ce-heap*)
+       :new (if (and (or (checking?) *ce-manifest*) (>= (long *cxx-year*) 20) *ce-heap*) ; (cpp-loud-1224: the code generator's constants too)
               (ce-new e env)
               (do (when (:n e) (ev (:n e)))
                   ;; (cpp-sweep, the checker: before C++20 the global allocation function a new-expression calls is no constexpr
@@ -8736,7 +8738,7 @@
                   (when (and (checking?) (< (long *cxx-year*) 20) (not (:placement e)) (not (some-> (:alloc e) fnd :cls)))
                     (ub! e "call to non-'constexpr' function 'void* operator new(std::size_t)'"))
                   (not-constant "a new-expression")))
-       :delete (cond (and (checking?) (>= (long *cxx-year*) 20) *ce-heap*) (ce-delete e env)
+       :delete (cond (and (or (checking?) *ce-manifest*) (>= (long *cxx-year*) 20) *ce-heap*) (ce-delete e env)
                      ;; (cpp-sema-rest4, the checker: before C++20 a delete-expression is no core constant expression, [expr.const]/2
                      ;; of C++17 (P0784R7 allowed one in C++20): cpp0x/constexpr-delete2.C's `f((delete[] ap, 42))`)
                      ;; (GCC's error at the constexpr variable too, :cx/pce, the operation's line its note)
@@ -8799,6 +8801,14 @@
 
 
 
+(defn- ce-discard
+  "An operand whose value is discarded; the code generator's prvalue of a class with a destructor an object, a temporary destroyed at the
+  full-expression's end ([class.temporary]/4): `T(&n);` had run no destructor (cpp-loud-1224)."
+  [e env]
+  (if (and (not (checking?)) *ce-manifest* (= :pr (:cat e)) (class-id (:ty e)) (not (trivial-dtor? (class-id (:ty e)))))
+    (ce-lv e env)
+    (ce-eval e env)))
+
 (defn- ce-exec
   "Executes a constexpr function's typed statement: [:normal], [:ret v], [:break] or [:continue]."
   [s env]
@@ -8850,7 +8860,7 @@
                            ;; (cpp-ce2, the checker: from C++20 a constexpr destructor, [dcl.constexpr]/3, run at the block's end,
                            ;; ce-destroy!)
                            _ (when (and (abi/class? at) (not emp?) (not (trivial-dtor? (:id at)))
-                                        (not (and (checking?) (>= (long *cxx-year*) 20))))
+                                        (not (and (or (checking?) *ce-manifest*) (>= (long *cxx-year*) 20)))) ; (the code generator's: cpp-loud-1224)
                                (not-constant "a local with a destructor (" (:name v) ")"))
                            val (ce-full-expr (cond
                                  ;; (cpp-sweep, the checker: an empty class's user-provided constructor still run, its errors the
@@ -8868,7 +8878,7 @@
                                  (and (checking?) (= :vec (:k at)) (= :vec (:i init))) (ce-init (:ty v) init @env)
                                  ;; (cpp-sweep, the checker: a local array of class objects from a list, ce-init's, destroyed at
                                  ;; the block's end below: cpp2a/constexpr-dtor3.C's f5)
-                                 (and (checking?) (abi/arr? at) (= :list (:i init)) (:n at) (abi/class? (abi/unq (:of at))))
+                                 (and (or (checking?) *ce-manifest*) (abi/arr? at) (= :list (:i init)) (:n at) (abi/class? (abi/unq (:of at))))
                                  (ce-init (if (:vla at) at (:ty v)) init @env)
                                  (#{:expr :zero :none} (:i init)) (if (and (abi/class? at) (not= :expr (:i init)))
                                                                     (ce-init (:ty v) init @env)
@@ -8881,12 +8891,12 @@
                                         ;; temporary's lifetime to the reference's, [class.temporary]/6, `const int& r = S{}.x;`:
                                         ;; its cell kept out of the full-expression's temporaries; not through a call's result)
                                         (when (and *ce-temps* (abi/ref? (:ty v)) (or (and (= :bind (:i init)) (ce-extended-temp? (:e init)))
-                                                                                     (and (checking?) (= :bind-temp (:i init))))
+                                                                                     (and (or (checking?) *ce-manifest*) (= :bind-temp (:i init))))
                                                    (ce-loc? r))
                                           (let [c (::cell r)]
                                             (swap! *ce-temps* (fn [ts] (filterv #(not (identical? % c)) ts)))
                                             ;; (cpp-ce2: an extended temporary ends its life with the block, [class.temporary]/6)
-                                            (when (checking?) (swap! ext conj c))))
+                                            (when (or (checking?) *ce-manifest*) (swap! ext conj c))))
                                         r)
                                       (catch arbace.lang.ExceptionInfo x
                                         (if (:codegen/not-constant (ex-data x))
@@ -8905,7 +8915,7 @@
              ;; (cpp-ce2, the checker: each object of the block destroyed in the reverse order of its declaration,
              ;; [stmt.dcl]/2, [class.dtor]/14: a class's constexpr destructor run, ce-destroy!; one whose lifetime an explicit
              ;; destructor call already ended, GCC's "destroying ... outside its lifetime" at the block's closing brace)
-             (when (checking?)
+             (when (or (checking?) *ce-manifest*)
                (let [at (when (:cx-end s) {:cx-at (:cx-end s)})]
                  (doseq [[vid c] (rseq @order)]
                    (if (and *ce-dead* (contains? @*ce-dead* c))
@@ -8928,7 +8938,7 @@
                   (:init s) [:ret (do (when-let [p (and (checking?) (= :ctor (:i (:init s))) (:cx-ret-at s))] (when *ce-pos* (reset! *ce-pos* p)))
                                       (ce-full-expr (ce-init (::ret env) (:init s) env)))]
                   :else [:ret 0])
-    :expr (do (ce-full-expr (ce-eval (:e s) env)) [:normal])
+    :expr (do (ce-full-expr (ce-discard (:e s) env)) [:normal])
     :if (if (zero? (ce-num (ce-eval (:cond s) env))) (if (:else s) (ce-exec (:else s) env) [:normal]) (ce-exec (:then s) env))
     ;; (cpp-ce3, the checker: a loop's iterations bounded by GCC's -fconstexpr-loop-limit, [implimits]: past it GCC's error at the loop)
     :while (loop [k 0] (if (zero? (ce-num (ce-eval (:cond s) env))) [:normal]
@@ -9400,7 +9410,7 @@
     :temp (let [l (ce-cell-loc (ce-init (:ty e) (:init e) env))] (ce-temp! (::cell l)) l)
     :temp-obj (let [l (ce-cell-loc (ce-eval e env))] (ce-temp! (::cell l)) l)
     :cond (if (zero? (ce-num (ce-eval (:c e) env))) (ce-lv (:else e) env) (ce-lv (:then e) env))
-    :comma (do (ce-eval (comma-left (:l e)) env) (ce-lv (:r e) env))
+    :comma (do (ce-discard (comma-left (:l e)) env) (ce-lv (:r e) env))
     :call (let [v (ce-eval e env)] (if (ce-loc? v) v (let [l (ce-cell-loc v)] (ce-temp! (::cell l)) l)))
     ;; (cpp-ce2, the checker: a dynamic_cast to a reference, ce-dyncast)
     :dyncast (if (and (checking?) (:ref e)) (ce-dyncast e env) (not-constant "the object of :dyncast"))
@@ -9909,7 +9919,7 @@
     (let [f (fnd fid)]
       (binding [*ce-steps* (atom 0) *ce-manifest* true
                 ;; (cpp-sema-rest5, the checker: the temporaries' lifetimes kept, a return statement's ending at its end)
-                *ce-temps* (if (checking?) (or *ce-temps* (atom [])) *ce-temps*)
+                *ce-temps* (or *ce-temps* (atom [])) ; (the code generator's too, their destructors run: cpp-loud-1224)
                 *ce-dead* (if (checking?) (or *ce-dead* (atom #{})) *ce-dead*)]
         (let [env (assoc (into {} (map (fn [pid a] [pid (atom (if (and (map? a) (contains? a ::cls)) a (ce-wrap (:ty (var* pid)) a)))]) (:params f) args)) ::ret (:ret (:ty f)))
               r (ce-exec (:tbody f) env)
@@ -16475,7 +16485,11 @@
                       cs)]
             (cond
               (some (fn [o] (every? (fn [[_ b]] (no-worse? o b)) sur)) own) nil
-              (seq ops) (fail :overload "an object of class '" nm "' called, a surrogate call function beside its operator()")
+              ;; (cpp-loud-1224: an operator() worse for an argument is ambiguous with a surrogate by [over.match.best]; g++ 15.2 takes it when
+              ;; its worst conversion is a standard one, better than the surrogate's, the object's user-defined one, with a pedantic warning, and so do we)
+              (some (fn [o] (every? #(< (long (:rank %)) 3) o)) own) nil
+              (or (seq own) (some (fn [[_ e]] (= :tmpl (:e e))) ops))
+              (fail :overload "an object of class '" nm "' called, a surrogate call function beside its operator()")
               (not= 1 (count best)) (fail :overload "ambiguous call (" (count sur) " viable surrogate call functions of '" nm "')")
               :else (do (when (gone? (ffirst best)) (fail :overload "call to a deleted function " (:name (ffirst best))))
                         (analyze-call ctx (rv (method-call ctx (:id (ffirst best)) (if (= :pr (:cat callee)) (materialize callee) callee) [] true)) args)))))))))
