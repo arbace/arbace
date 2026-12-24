@@ -36243,6 +36243,18 @@ the core called ("G1.m").
   as Q7X, Kn as Q7Kn), each line as the row prints it. On stage 0 it is host-seed, for Kj's BootstrapMethodError. Control
   `jvm-k7-named`: the declaring class from the reference, the caller's own whenever the reference names it, as before (K3,
   K6, K7, Kc, Ke differ, and Kh answers G1.m).
+- **Not cured, named** (main's 27 further k8 programs, aa590's run on b89c684dd5: 17 equal; in the other ten both
+  sides throw, the error or its text differing):
+  - *No single default to choose* (two of equal rank, or one that a subinterface declares abstract again): java 26's "found"
+    names the class that inherits the conflict, `special-target` one of the interfaces. The rule, if wanted: when the
+    candidates left are not exactly one, or an abstract redeclaration overrides the default, the first class of the chain
+    that has the conflict.
+  - *The selected method is abstract*: java 26 gives AbstractMethodError ("'java.lang.String A.am()'"), the core
+    WrongMethodTypeException.
+  - *The handle does not link* (a package-private method of another package, a superclass's private one, a static method, an
+    interface that is not a direct superinterface, a class that is no superclass): java 26 gives IllegalAccessError,
+    IncompatibleClassChangeError or IllegalAccessException at the linkage, the core LambdaConversionException or
+    WrongMethodTypeException. A handle's linkage for every kind is jvm-handle-link-1224's question.
 - Built as aa590 proposed (on jvm-load-checks-1224's reading), not ruled by the user.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
