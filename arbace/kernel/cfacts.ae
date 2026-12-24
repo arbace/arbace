@@ -102,6 +102,16 @@
   "A struct's, union's or enumeration's record: of the records recs, or of the program's (*ctx*)."
   ([t] (rec-of (:recs *ctx*) t))
   ([recs t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) (get recs (second r))))))
+(def ^:private enum-byte-fault? (boolean (some #(= "enum-byte" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+(defn bool-c?
+  "Whether t is _Bool or an enumeration whose underlying type it is (chk/bool-type?, over the datum's records): a value enters it as v != 0.
+  Fault (test/c/run/enum-bool.c, cgo and c2r): enum-byte, _Bool alone, an enumeration's value cut to its byte."
+  ([t] (bool-c? (:recs *ctx*) t))
+  ([recs t]
+   (let [t (chk/unq (un t))]
+     (or (= :bool (:k t))
+         (and (= :enum (:k t)) (not enum-byte-fault?)
+              (let [u (:under (rec-of recs t))] (and (map? u) (= :bool (:k (chk/unq u))))))))))
 (defn has-union? [recs t]
   (let [t (un t)]
     (case (:k t)
@@ -707,6 +717,8 @@
         v (if (contains? a :value) (cs/undatum (:value a)) f)
         n (lit-number v)]
     (cond (some? n) n
+          ;; C23's nullptr, the null constant of its own type (enum-bool-1224: a function that named one was left to cf2g)
+          (and (nil? v) (= :nullptr (:k (chk/unq (un (or (:c.lit-type a) (:c.type a))))))) 0
           (imaginary-value f) v
           :else (machine! "a literal " (pr-str (:c.form a))))))
 
@@ -1294,7 +1306,7 @@
                                                        (= '- (un (:c.head a))))]]
                           "num.conv" (let [t (un (:c.type a)) from (ptr-to (op-type (.get prod v)))]
                                        (cond (= :void (:k t)) nil
-                                             (= :bool (:k t)) (use! :null-test at op)
+                                             (bool-c? t) (use! :null-test at op)
                                              (ptr-to t) (if (and from (= (plain-type from) (plain-type (ptr-to t))))
                                                           [[:ptr r at]] (use! :retyped at op))
                                              :else (use! :to-integer at op)))

@@ -3077,7 +3077,8 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   one in an array's element (process_init_element's in_array_p); a string for one in a union's member is taken (check.ae's
   `flex-init`, the walker's `*iw-levels*`). gcc's runs agree on each of data/880/for-gcc/271-nested (queue 884); an automatic
   object's member in a nested context has both errors, the nested context's first (n6.c).
-- **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
+- **Enumerated types**: with a fixed underlying type, that type (over `bool` a value enters as a `_Bool`'s does, `!= 0`, a pointer's too: `chk/bool-type?`, enum-bool-1224,
+  `test/c/run/enum-bool.c`, `test/c/refused/enum-bool.c`); else gcc's choice from the values (values needing 65 to 128
   bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
   c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =
   0x8000000000000000 }`, `long` in ci before, is `__int128`; an implicit value past a 64-bit predecessor's type is computed
@@ -3702,6 +3703,18 @@ operation at run time on volatile operands. Two choices, built as recommended, *
 > `_Float64x` at x87's 64 bits, `_Float128` at binary128's 113 (`1.0F128 / 3` is 0x3ffd5555...5555); built. (b) `long double`
 > alone, `_Float128` still through double. **Recommendation: (a)**: gcc folds `_Float128` in its format too, and the
 > code is one path.
+
+**The x86 intrinsics** (c-mm-1224). `<immintrin.h>` and the headers it includes (c/include/) had declarations alone, and a call stopped the run. Each function now has a body, C over
+the GNU vector types above, so every road that has those has it, on every host: what postgres (`_mm_crc32_u8`, `_u32`, `_u64`, `_mm_pause`), OCaml's libraries (`_mm_set_sd`, `_mm_min_sd`,
+`_mm_max_sd`, `_mm_cvtsd_f64`, xxhash's) and the corpora name, of SSE to SSE4.2 and AVX. The row ci-run/x86-intrinsics.c holds each to the answers of gcc 15.2's own headers over
+the values where lanes go wrong: the integers' ends, saturation, shifts at and past the width, zeros' signs, infinities, a NaN on either side. ci-run/x86-intrinsics-bits.c holds what its hashes leave out: `_mm_round_pd`'s exception flags and quiet NaN, and which operand min and max give,
+bit for bit. What stays apart:
+- `_mm_rcp_ps`, `_mm_rsqrt_ps` and `_mm256_rsqrt_ps` are declared only, and a call is refused by name (class `intrinsics-declared`): the Guide gives a bound for their error, each processor its own table
+  within it. Not ruled: the exact quotient is within the bound too, but differs from any processor's answer, silently.
+- The functions need no `-msse4.2` or `-mavx`, which gcc asks for; and a count or a selector that gcc wants constant may be a variable.
+- An aligned load or store of a misaligned address is done, where the processor faults (undefined in C).
+- Any other name of the Guide's is not declared: the checker refuses it where its result is used as a vector, and a call for its effect alone (`_mm_setcsr(n);`) stops by name,
+  "undefined function _mm_setcsr".
 
 ## 15. Coverage
 
