@@ -216,6 +216,6 @@ struct u9 { const long; const struct { int y; }; volatile union { int a; float b
 int v2(struct u9 *m) { return m->y = 1; } /* { dg-error "assignment of (member .y. in )?read-only" } */
 /* not refused: a string for an array of anything but integers is its first element's */
 char w1[2][2][3] = {"a", "b", "c"}; const char *w2[][2] = {"a", "b", "c", "d"}; struct { const char *n[2]; int v; } w3[] = {"a", "b", 1, "c", "d", 2}; void *w4[2][2] = {"a", 0, "b"};
-struct { char *p[2]; char c[3]; } w5 = {"a", "b", "cd"}; union { const char *p[2]; int i; } w6 = {"a", "b"}; const char *w7[2][2] = {[0] = {"a"}, [1][1] = "b"};
+struct { char *p[2]; char c[3]; } w5 = {"a", "b", "cd"}; union { const char *p[2]; int i; } w6 = {"a", "b"}; const char *w7b[2][2] = {[0] = {"a"}, [1][1] = "b"};
 int w8(void) { static char *m[1][2] = {"a", "b"}; return m[0][1][0] + ((const char *[2][2]) {"a", "b", "c"})[1][0][0]; }
 int w9[2][2] = {"abc"}; /* { dg-error "from a string literal|inappropriate type" } */
