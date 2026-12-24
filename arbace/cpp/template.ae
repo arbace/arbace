@@ -5156,7 +5156,11 @@
                                                 (and (seq? f) (= 'pack-expand (first f)) (= (str (second f)) (:name p)))
                                                 (and (symbol? f) (= (str f) (:name p)))))
                                     forms ps))
-                 (= (mapv (comp boolean :pack) ps) (mapv (comp boolean :pack) (:params t))))
+                 (= (mapv (comp boolean :pack) ps) (mapv (comp boolean :pack) (:params t)))
+                 ;; (cpp-checker-share-1224: a parameter of a written type against the primary's placeholder is a specialization,
+                 ;; `template <class T, T V> struct A<T, V>` of `template <class T, auto V> struct A`)
+                 (let [ph? (fn [p] (and (= :value (:kind p)) (boolean (re-find #"\bauto\b" (str (:qt p))))))]
+                   (= (mapv ph? ps) (mapv ph? (:params t)))))
         (let [pc (try (identity-constraints pt) (catch arbace.lang.ExceptionInfo _ ::unknown))
               qc (try (identity-constraints {:id (:id t) :scope (:scope t) :params (:params t) :constraint (:class-constraint t)})
                       (catch arbace.lang.ExceptionInfo _ ::unknown))]
@@ -5195,6 +5199,19 @@
                                        (recur (let [r (subs s (.end m))] (if (or (str/starts-with? r "::") (str/starts-with? r "/")) out (conj out (.group m)))))
                                        out)))))
                              (range) (:forms pt)))
+          words (fn [x] (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str x)))
+          ;; (cpp-checker-share-1224: C++17's [temp.deduct.type]/8, a function type's `noexcept(N)`, which the forms keep in the
+          ;; metadata: `struct Z<R (*)(A...) noexcept(N)>`)
+          names (if (>= (long sema/*cxx-year*) 17)
+                  (into names (mapcat (fn [f] (words (:noexcept (meta f)))) (tree-seq coll? seq (:forms pt))))
+                  names)
+          ;; (and [temp.deduct.type]/14 with [temp.param]/8, C++17's: a non-type argument deduces its parameter's own type too, so a
+          ;; parameter that a deduced one's type names is deduced, `template <class T, T *P> struct A<P>`)
+          names (if (>= (long sema/*cxx-year*) 17)
+                  (loop [names names]
+                    (let [more (into names (mapcat #(words (:qt %)) (filter #(and (= :value (:kind %)) (contains? names (str (:name %)))) (:params pt))))]
+                      (if (= more names) names (recur more))))
+                  names)
           bad (filter #(or (str/blank? (str (:name %))) (not (contains? names (str (:name %))))) (:params pt))]
       (when (seq bad)
         (let [at (let [l (:loc n) l (if (:expansionLoc l) (:expansionLoc l) l)] (if (:offset l) {:range {:begin l}} n))]
