@@ -29,8 +29,7 @@ static A7: &[u16] = &[1, 2 + 3, u16::MAX];
 static mut B0: u32 = { let mut i = 0u32; while i < 10 { i += 3; } i };
 static B1: &Pt = &A3;
 static B2: usize = core::mem::size_of::<Pt>() * 4 + A7L;
-const A7L: usize = [0u8; sq(2) as usize].len() * 4;
-fn p(v: *const u8) {}
+const A7L: usize = sq(4) as usize;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut i8) -> i32 {
     let o = argc as usize - 1;
