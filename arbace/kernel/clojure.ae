@@ -149,9 +149,32 @@
 
 (def ^:private typed-boxes #{Integer Short Byte Float})
 
+(def ^:private ^:dynamic *def-meta* "Is the constant a def's metadata, whose :line and :column are the analyzer's?" false)
+
+(defn- alike?
+  "Is b, read back from v's text, what a build keeps for v (c2j's pool), place by place: every element and all metadata of the class
+  v's has, for an Integer, Short, Byte, Float or BigInteger prints as the number the reader gives, a sorted set as a hash set, a
+  java.util list as a vector. A map, a vector and a seq are any of their kind: c2j's pool makes them by RT's constructors too. The values
+  are the caller's to compare. The reader's own :line and :column in metadata are longs in a unit's text (CLJE-16)."
+  [v b]
+  (let [metas (fn [mv mb] (every? (fn [[k x]] (or (and (#{:line :column} k) (instance? Integer x) (instance? Long (get mb k)))
+                                                  (when-let [e (find mb k)] (and (alike? k (key e)) (alike? x (val e))))))
+                                  mv))]
+    (and (cond (map? v) (and (map? b)
+                             (if *def-meta*
+                               (binding [*def-meta* false] (metas v b))
+                               (every? (fn [[k x]] (when-let [e (find b k)] (and (alike? k (key e)) (alike? x (val e))))) v)))
+               (vector? v) (and (vector? b) (= (count v) (count b)) (every? true? (map alike? v b)))
+               (seq? v) (and (seq? b) (= (count v) (count b)) (every? true? (map alike? v b)))
+               (set? v) (and (= (class v) (class b)) (every? (fn [x] (alike? x (get b x))) v))
+               :else (= (class v) (class b)))
+         (let [m (when (instance? arbace.lang.IObj v) (meta v))]
+           (or (empty? m) (binding [*def-meta* false] (metas m (meta b)))))
+         true)))
+
 (defn- datum
-  "Constant v's attributes: {:datum TEXT} read back equal by Clojure's reader (an Integer, a Short, a Byte, a Float with :type
-  its class); a class {:class NAME}; a var {:var NS/NAME}; nil when it does not read back."
+  "Constant v's attributes: {:datum TEXT} read back the same by Clojure's reader, every class in it too (alike?; an Integer, a Short, a
+  Byte, a Float with :type its class); a class {:class NAME}; a var {:var NS/NAME}; nil when it does not read back."
   [v]
   (cond
     (instance? Class v) {:class (.getName ^Class v)}
@@ -166,7 +189,8 @@
                  (and (instance? java.util.regex.Pattern back)
                       (= (.pattern ^java.util.regex.Pattern v) (.pattern ^java.util.regex.Pattern back)))
                  ;; (a NaN is = to nothing, itself neither)
-                 (and (or (= v back) (and (instance? Double v) (Double/isNaN v))) (= (class v) (class back)) (= t (pt back))))]
+                 (and (or (= v back) (and (instance? Double v) (Double/isNaN v))) (= (class v) (class back)) (= t (pt back))
+                      (alike? v back)))]
       (when same {:datum t}))))
 
 (declare static-call c2j-tests)
@@ -181,9 +205,9 @@
   "[OPS VALUE PRIM] of constant v: one core.const, or one that does not read back made as c2j's emit-value makes it (CR9-67,
   the JVM's emitValue): a record or a deftype read from its print-dup text; a map, a vector, a hash set or a seq built from
   its elements' constants by RT's constructors (a def's metadata holding classes; a sorted map a map, a map entry a vector,
-  as compiled code's; a sorted set of the default order by PersistentTreeSet's create), their metadata kept; with *facts* any
-  other whose print-dup text, c2j's code of it, reads back equal: that reading. A symbol whose metadata does not read back
-  is the bare symbol given its metadata. Else refused."
+  as compiled code's; a sorted set of the default order by PersistentTreeSet's create), their metadata kept; any other whose
+  print-dup text, c2j's code of it, reads back equal: that reading (a BigInteger, a java.util list). A symbol whose metadata
+  does not read back is the bare symbol given its metadata. Else refused."
   [v & [prim]]
   (if-let [a (datum v)]
     (let [l (op1 'core.const [] a prim)] (live! (l 1) v) l)
@@ -222,7 +246,7 @@
         (with-meta-of (then (const (vec v))
                             (fn [x] (then (static-call "arbace.lang.RT/seq" "(Ljava/lang/Object;)Larbace/lang/ISeq;" [x])
                                           (fn [s] (static-call "arbace.lang.PersistentTreeSet/create" "(Larbace/lang/ISeq;)Larbace/lang/PersistentTreeSet;" [s]))))))
-        (and *facts* (let [b (try (read-string ((:dup-str @c2j-tests) v)) (catch Throwable _ ::no))] (and (= b v) (= (class b) (class v)))))
+        (let [b (try (read-string ((:dup-str @c2j-tests) v)) (catch Throwable _ ::no))] (and (= b v) (= (class b) (class v))))
         (read-dup ((:dup-str @c2j-tests) v))
         :else (refuse "lower: a constant that does not read back: " (.getName (class v)) " " (pr-str v)))))]
       (live! (l 1) v)
@@ -1292,7 +1316,7 @@
                   *once* (assoc :once true)))
         set-op (fn [s iv mv] (mk-op [s] 'unit.global-set (vec (keep identity [iv mv])) :attrs (attrs iv mv)))
         init (fn [] (if (:initProvided n) (box (lower env (:init n))) [[] nil]))
-        mta (fn [] (if (:meta n) (binding [*line-node* (when *facts* ((:meta-line @c2j-tests) n))] (box (lower env (:meta n)))) [[] nil]))
+        mta (fn [] (if (:meta n) (binding [*line-node* (when *facts* ((:meta-line @c2j-tests) n)) *def-meta* (= "constant" (:op (node (:meta n))))] (box (lower env (:meta n)))) [[] nil]))
         consts? (fn [ops] (every? #(= 'core.const (k/op-name %)) ops))]
     (if top?
       (let [[io iv] (init)
