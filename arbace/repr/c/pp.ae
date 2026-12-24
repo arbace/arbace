@@ -558,8 +558,11 @@
 
 (def ^:private file-cache
   "The parsed groups of the files read so far, by path and content (shared by the translation units of
-  a run: a file's groups and its positions depend on its text alone)."
+  a run: a file's groups and its positions depend on its text alone): [BYTES GROUPS], the bytes compared at a hit, as two texts may
+  have one hash (`Aa` and `BB`; memo-sweep-1224)."
   (java.util.concurrent.ConcurrentHashMap.))
+
+(def ^:dynamic *fault* "A control's mutant: \"file-by-hash\", a file taken for the one read before by its hash and length alone" nil)
 
 (def opened
   "The paths of the files the preprocessor read (the token check records the headers' digests)."
@@ -571,8 +574,9 @@
   (.add ^java.util.Set opened (let [p (.getAbsolutePath file)]
                                 (if (and sysroot (.startsWith p (str sysroot "/"))) (subs p (count sysroot)) p)))
   (let [bs (lex/read-bytes (.getPath file))
-        key [name (java.util.Arrays/hashCode bs) (alength bs) (if (number? trigraphs?) trigraphs? (boolean trigraphs?))]]
-    (or (.get ^java.util.concurrent.ConcurrentHashMap file-cache key)
+        key [name (java.util.Arrays/hashCode bs) (alength bs) (if (number? trigraphs?) trigraphs? (boolean trigraphs?))]
+        [^bytes bs0 r0] (.get ^java.util.concurrent.ConcurrentHashMap file-cache key)]
+    (or (when (and bs0 (or (= *fault* "file-by-hash") (java.util.Arrays/equals bs0 ^bytes bs))) r0)
         (let [errs (ArrayList.)
               f (lex/new-file name bs)
               p (Parser. (lex/scanner f (fn [m] (.add errs m)) trigraphs?) (object-array 2) (fn [m] (.add errs m)))
@@ -583,7 +587,7 @@
           ;; row 6: and for each entry (group: its third element true)
           (if @deferred
             (conj r true)
-            (do (.put ^java.util.concurrent.ConcurrentHashMap file-cache key r) r))))))
+            (do (.put ^java.util.concurrent.ConcurrentHashMap file-cache key [bs r]) r))))))
 
 (def ^:dynamic *reentry*
   "Arbace (CS275 (b)): when true (ci's read, arbace.c.run), the main file entered again (#include __FILE__) is read as a file

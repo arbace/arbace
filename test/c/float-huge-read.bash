@@ -8,10 +8,11 @@
 # constant past _Decimal128's range now 1E+6200M or 1E-6250M, a zero one 0E+6200M or 0E-6250M, its quantum by its exponent's
 # sign). And test/c/macro-lines-read.c (c-pp-dg-1224): a macro's call kept as text over a line's end, whose words the :lines print had
 # joined (`va_arg(ap, unsigned` NEWLINE `int)` was "unsignedint"), and macros' names of other characters. And test/c/c90-read.c with its system
-# header c90-read.h, in strict C90. Run under ulimit -v 4 GiB.
+# header c90-read.h, in strict C90. Last, a file rewritten between two reads of one process (test/repr/c/pp_file_cache_test.ae). Run under ulimit -v 4 GiB.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
 w=$root/.tmp/float-huge-read; rm -rf "$w"; mkdir -p "$w"
 bad=0
 # row NAME [OPTION...]: test/c/NAME.c's forms are test/c/NAME.ae's, its reprint the source in mode :full, its :lines print read again the same forms
@@ -28,4 +29,6 @@ row float-huge-read
 row macro-lines-read
 mkdir -p "$w/out"; cp "$root/test/c/c90-read.h" "$w/out/" # (the reprint is read again there)
 row c90-read --std c90
+if (ulimit -v 4194304; arbace_tool -p "$root/test" -m repr.c.pp-file-cache-test "$w/cache") > "$w/cache.out" 2>&1; then echo "ok:  $(tail -1 "$w/cache.out")"
+else echo "BAD: pp-file-cache-test: $(tail -1 "$w/cache.out")"; bad=1; fi
 [ "$bad" = 0 ] && echo "float-huge-read: ok" || { echo "float-huge-read: bad"; exit 1; }
