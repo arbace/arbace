@@ -525,6 +525,37 @@ def trim(b):
     return b
 
 
+def shown(prog):
+    """prog with each let whose name nothing reads followed by its print, where its type prints. Draws nothing: the program is
+    otherwise the same"""
+    nodes = []
+
+    def all_of(x):
+        if isinstance(x, tuple):
+            nodes.append(x)
+        for y in x.values() if isinstance(x, dict) else x if isinstance(x, (tuple, list)) else ():
+            all_of(y)
+
+    all_of(prog)
+    read = {t[2] for t in nodes if len(t) == 3 and t[0] == "var"}
+
+    def go(x):
+        if isinstance(x, dict):
+            return {k: go(v) for k, v in x.items()}
+        if isinstance(x, tuple):
+            return tuple(go(y) for y in x)
+        if not isinstance(x, list):
+            return x
+        out = []
+        for s in x:
+            out.append(go(s))
+            if isinstance(s, tuple) and len(s) == 4 and s[0] == "let" and s[1] not in read and s[2] in "IFBSLV":
+                out.append(("print", ("var", s[2], s[1])))
+        return out
+
+    return go(prog)
+
+
 def walk(x):
     """every tuple of a tree"""
     if isinstance(x, tuple):
