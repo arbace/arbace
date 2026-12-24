@@ -7286,6 +7286,8 @@
     "RealFloat" "Functor" "Monad" "MonadFail" "Foldable" "Traversable" "Semigroup" "Monoid" "Applicative"})
 (def numeric-classes #{"Num" "Real" "Integral" "Fractional" "Floating" "RealFrac" "RealFloat"})
 
+(def ^:private cls-isstring (ext-name "tc" "GHC.Internal.Data.String" "IsString"))
+
 (def ^:dynamic *defaults* nil) ; the module's default declaration's types (Haskell 2010 §4.3.4), nil: (Integer, Double)
 
 (defn- improve!
@@ -7434,10 +7436,16 @@
   (let [ws (mapv #(assoc % :pred (zonk-pred (:pred %))) wanteds)
         by-meta (group-by (fn [w] (let [ts (second (:pred w))] (when (and (= 1 (count ts)) (= :mv (first (first ts)))) (second (first ts))))) ws)]
     (doseq [[i group] by-meta :when i]
-      (let [classes (map (comp occ first :pred) group)]
-        (when (and (every? standard-classes classes) (some numeric-classes classes))
+      (let [classes (map (comp occ first :pred) group)
+            ;; (haskell-ostr-1224: under OverloadedStrings IsString counts as a standard class and asks for a default
+            ;; as a numeric one does: String, unless the module's default declaration names the types; GHC 9.14.1's runs)
+            strings? (and (contains? *exts* "OverloadedStrings") (some (fn [w] (= cls-isstring (first (:pred w)))) group))]
+        (when (and (every? (fn [w] (let [c (first (:pred w))] (or (standard-classes (occ c)) (and strings? (= cls-isstring c))))) group)
+                   (or strings? (some numeric-classes classes)))
           (when-let [t (first (filter (fn [t] (every? (fn [w] (solve-pred [(first (:pred w)) [t]] [] 0)) group))
-                                      (cond-> (or *defaults* [(con-ty tc-integer) (con-ty tc-double)]) *control* reverse)))]
+                                      (cond-> (or *defaults* (cond-> [(con-ty tc-integer) (con-ty tc-double)]
+                                                               strings? (conj (list-ty (con-ty tc-char)))))
+                                        *control* reverse)))]
             (unify [:mv i] t)))))
     ;; HF10-P54 (a): in rounds, until one solves nothing (a wanted a later one's instance improves: testeq2's Show ?b
     ;; after TypeEq [Char] [Char] ?b gave ?b := HTrue); a wanted made under a let ?x = e's bindings solved with them
