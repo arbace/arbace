@@ -34635,6 +34635,9 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
 | `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§52, class-diff's fault 1) | linkage-edges | `,arbace.lang.ExceptionInfo,` |
 | `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version and of any flags (§52, the silent limits' C1, a51b's F2) | class-attrs | `false,false,false,false,false,true,true,true,true,true,` |
+| `jvm-condy-meaning` | ConstantBootstraps' nullConstant, primitiveClass and getStaticFinal by the bootstrap's own call, which stage 0's world lacks (§52.7, D1) | bootstrap-meanings | `NoClassDefFoundError` |
+| `jvm-concat-count` | makeConcatWithConstants' constants not counted at link (§52.7, D2) | bootstrap-meanings | `x5,x5,` |
+| `jvm-condy-shape` | ConstantBootstraps' bootstrap matched by owner and name alone, its descriptor and arity unchecked (§52.7, ad027) | bootstrap-shapes-ldc | `p1=long,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -35351,6 +35354,22 @@ found four classes in the indy family and none in uninit beyond the verifier:
   getStaticFinal) went to ConstantBootstraps itself, which stage 0's world lacks (NoClassDefFoundError). Cured: jvmeval's
   rt-dynamic gives the three by their meaning (`cb-meaning`), as cb-invoke gives `invoke` (getStaticFinal: the field static, of
   the type, final, else NoSuchFieldError or IncompatibleClassChangeError; the one-argument form's declaring class the type's box).
+  **ad027's review of the cure** (four faults for any class file, none in the round's shapes, its rows unchanged) and its cure:
+  the bootstrap was matched by owner and name alone, its descriptor and arity never checked (the 3-argument getStaticFinal given
+  a static argument gave `long`, the 4-argument one given none 2147483647, nullConstant of a descriptor no method has `null`);
+  access and static-ness came from Class.getField (public only); `(NoSuchFieldError. nm)` threw UnsupportedOperationException on
+  stage 0 (its constructor is not in the Go build); primitiveClass "Q"'s message. Now one resolution, `cb-meaning`, serves the
+  ldc of such a constant (condy!, which lowered them by itself before, with the same faults: `long`, 2147483647, 0 for a
+  non-final field, `null`, a NullPointerException for an instance field) and a bootstrap's static argument alike: the bootstrap
+  matched by its descriptor (none of ConstantBootstraps' NoSuchMethodError, HotSpot's message) and its arity (else
+  WrongMethodTypeException in a BootstrapMethodError); getStaticFinal's field resolved as findStaticGetter resolves it
+  (`cb-field`: by name and type through the superinterfaces and superclasses, NoSuchFieldError when absent, an instance field
+  IllegalAccessError caused by IllegalAccessException, access by the caller: public, its own class, or its package when not
+  private); the errors made by the host's Bytecode/error (`jerr`; stage 0 makes NoSuchFieldError's kind an
+  IncompatibleClassChangeError, the host-seed reading). Its rows are HotSpot's (ad027's two probes as jvm-eval's
+  bootstrap-shapes-ldc and bootstrap-shapes-indy, test/core/kernel/jvm_eval/cbs.ae; java 26 on the main host, -Xverify:all, -Xint
+  and the default, queue 2105c12e7e; row 5's message dropped, the caller's module named there by its identity hash), each failing
+  at 94788c781f's code; the control `jvm-condy-shape` (the descriptor and arity unchecked: `p1=long`).
 - **D2** (8 events): a concat recipe given more constants than its tags. Cured: the count is checked at link as jdk26u's
   StringConcatFactory.parseRecipe checks it (`concat-mismatch`, its messages), a StringConcatException in a BootstrapMethodError at
   the first execution and the kept error, without its cause, at every later one (`jvm-indy-concat-fail`, indy-again).

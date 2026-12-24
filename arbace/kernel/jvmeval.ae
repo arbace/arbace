@@ -306,10 +306,9 @@
 (declare linked-const!)
 
 (defn- condy!
-  "A dynamic constant [:dynamic BSM NAME DESC] by ConstantBootstraps' meaning (jdk26u's java/lang/invoke/ConstantBootstraps.java),
-  each the same value at every load as the JVM's resolved one: nullConstant null, primitiveClass the primitive's class (its
-  box's TYPE), enumConstant the enum's constant (its static field), getStaticFinal the static final field of the owner (the
-  argument, else the type's class, a primitive's box's); ConstantBootstraps.invoke and a bootstrap of the program's own
+  "A dynamic constant [:dynamic BSM NAME DESC]: ConstantBootstraps' nullConstant, primitiveClass and getStaticFinal resolved at
+  the first load by cb-meaning (one resolution with a bootstrap's static argument's, ad027's review of D1); enumConstant the
+  enum's constant (its static field), the same value at every load as the JVM's; ConstantBootstraps.invoke and a bootstrap of the program's own
   resolved at the first load (linked-const!, CRS23-A10b-B1, B2); another bootstrap of the world refused by name."
   [[_ i nm desc]]
   (let [[[_ _ [_ bowner bname]] bargs] (bsm i)
@@ -320,20 +319,13 @@
                (from-box (emit 'obj.get [] :attrs {:member (str owner "/" nm) :desc desc :static true}) desc))
         cls-of (fn [^String d] (if (str/starts-with? d "L") (cname (subs d 1 (dec (count d)))) (refuse :condy "the type " d)))]
     (case b
-      "java/lang/invoke/ConstantBootstraps.nullConstant"
-      (do (when (#{"I" "J" "F" "D" "Z" "C" "B" "S"} desc) (refuse fam "nullConstant of a primitive"))
-          (count! fam :lowered) (null))
-      "java/lang/invoke/ConstantBootstraps.primitiveClass"
-      (do (when-not (and (prim-box nm) (= desc "Ljava/lang/Class;")) (refuse fam "primitiveClass " nm))
-          (count! fam :lowered)
-          (emit 'obj.get [] :attrs {:member (str (prim-box nm) "/TYPE") :desc "Ljava/lang/Class;" :static true}))
+      ;; nullConstant, primitiveClass and getStaticFinal: resolved at the first load by their meaning (cb-meaning), the same
+      ;; resolution as a bootstrap's static argument's (ad027's review of D1: matched by descriptor and arity, access as
+      ;; findStaticGetter's)
+      ("java/lang/invoke/ConstantBootstraps.nullConstant" "java/lang/invoke/ConstantBootstraps.primitiveClass"
+       "java/lang/invoke/ConstantBootstraps.getStaticFinal")
+      (linked-const! [:dynamic i nm desc] desc fam)
       "java/lang/invoke/ConstantBootstraps.enumConstant" (sget (cls-of desc))
-      "java/lang/invoke/ConstantBootstraps.getStaticFinal"
-      (let [[[h o]] bargs]
-        (cond (= h :class) (sget (cname o))
-              (seq bargs) (refuse fam "getStaticFinal of the owner " (pr-str h))
-              (prim-box desc) (sget (prim-box desc))
-              :else (sget (cls-of desc))))
       ;; ConstantBootstraps.invoke and a bootstrap of the program's own: resolved at the first load (CRS23-A10b-B1, B2)
       (if (or (= b "java/lang/invoke/ConstantBootstraps.invoke") ((:crop *m*) (cname bowner)))
         (linked-const! [:dynamic i nm desc] desc fam)
@@ -1005,36 +997,119 @@
       (.invokeWithArguments h ^objects (object-array (rest args))))))
 
 (def ^:private cb-meanings
-  "ConstantBootstraps' bootstraps resolved by their meaning at run time (stage 0's world has no ConstantBootstraps): the
-  argument of a bootstrap a dynamic constant of them (class-diff-2-1224's D1: NoClassDefFoundError where HotSpot resolves it;
-  the ldc of one is lowered by condy!). jdk26u's java/lang/invoke/ConstantBootstraps.java: nullConstant (a primitive type
-  IllegalArgumentException), primitiveClass (the type Class and the name one primitive's descriptor), getStaticFinal (the
-  type's class, a primitive's its box's, or the declaring class argument: a public static final field of the type, else
-  NoSuchFieldError, IncompatibleClassChangeError when not final). The control jvm-condy-meaning: none of them."
-  #{"java/lang/invoke/ConstantBootstraps.nullConstant" "java/lang/invoke/ConstantBootstraps.primitiveClass"
-    "java/lang/invoke/ConstantBootstraps.getStaticFinal"})
+  "ConstantBootstraps' bootstraps resolved by their meaning at run time, for an ldc of a dynamic constant (condy!) and for one a
+  bootstrap's static argument alike (rt-dynamic; stage 0's world has no ConstantBootstraps; class-diff-2-1224's D1 and ad027's
+  review of it): each by its name and its descriptor, the bootstrap's own (jdk26u's java/lang/invoke/ConstantBootstraps.java),
+  the static arguments it takes beyond (Lookup, String, Class). The control jvm-condy-meaning: none of them."
+  (let [l "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;"]
+    {"java/lang/invoke/ConstantBootstraps.nullConstant" {(str l ")Ljava/lang/Object;") 0}
+     "java/lang/invoke/ConstantBootstraps.primitiveClass" {(str l ")Ljava/lang/Class;") 0}
+     "java/lang/invoke/ConstantBootstraps.getStaticFinal" {(str l ")Ljava/lang/Object;") 0 (str l "Ljava/lang/Class;)Ljava/lang/Object;") 1}}))
+
+(defn- cb-meaning?
+  "Whether bootstrap handle h ([:mh KIND [:method OWNER NAME DESC]]) is one of cb-meanings' by its owner and name."
+  [h]
+  (and (contains? cb-meanings (bsm-name h)) (not (ctl? "jvm-condy-meaning"))))
+
+(defn- jerr
+  "Error class cn (dotted, one of indy-again's kinds) of message msg, as the host's Bytecode/error makes it (jrt's stand-ins have
+  no reflected constructors: stage 0 lacks NoSuchFieldError(String), whose kind it makes an IncompatibleClassChangeError, the
+  host's reading NoSuchFieldError as IncompatibleClassChangeError, host-seed)."
+  ^Throwable [^String cn ^String msg]
+  (arbace.lang.Bytecode/error (int ({"java.lang.NoClassDefFoundError" 1 "java.lang.IncompatibleClassChangeError" 3
+                                     "java.lang.NoSuchMethodError" 5 "java.lang.NoSuchFieldError" 6
+                                     "java.lang.IllegalAccessError" 7} cn))
+                              msg))
+
+(defn- java-type-name
+  "Field descriptor d as Java source names it (int, java.lang.String, int[])."
+  ^String [^String d]
+  (case (first d)
+    \[ (str (java-type-name (subs d 1)) "[]")
+    \L (cname (subs d 1 (dec (count d))))
+    ({"I" "int" "J" "long" "F" "float" "D" "double" "Z" "boolean" "B" "byte" "C" "char" "S" "short" "V" "void"} d)))
+
+(defn- desc-types
+  "Method descriptor d's parameter descriptors and its return's: [[PARAM ...] RETURN]."
+  [^String d]
+  (let [close (.indexOf d ")")
+        params (loop [s (subs d 1 close) out []]
+                 (if (empty? s) out
+                   (let [n (loop [i 0] (if (= \[ (.charAt s i)) (recur (inc i)) i))
+                         e (if (= \L (.charAt s n)) (inc (.indexOf s ";" n)) (inc n))]
+                     (recur (subs s e) (conj out (subs s 0 e))))))]
+    [params (subs d (inc close))]))
+
+(defn- cb-field
+  "getStaticFinal's field: name nm of type in class owner, as MethodHandles.Lookup.findStaticGetter resolves it for the caller
+  (jdk26u's MemberName resolution: the field by name and type in owner, its superinterfaces and superclasses; a missing one
+  NoSuchFieldError, an instance field IllegalAccessError \"expected a static field\", one the caller may not access
+  IllegalAccessError, each with its IllegalAccessException or none as ConstantBootstraps' mapLookupExceptionToError gives it)."
+  ^java.lang.reflect.Field [^Class caller ^Class owner ^String nm ^Class type]
+  (let [find (fn find [^Class c]
+               (when c
+                 (or (first (filter #(and (= nm (.getName ^java.lang.reflect.Field %)) (= type (.getType ^java.lang.reflect.Field %)))
+                                    (.getDeclaredFields c)))
+                     (some find (.getInterfaces c))
+                     (find (.getSuperclass c)))))
+        f ^java.lang.reflect.Field (find owner)
+        tn (.getName type)
+        mods (when f (.getModifiers f))
+        pkg (fn [^Class c] (let [n (.getName c) i (.lastIndexOf n ".")] (if (neg? i) "" (subs n 0 i))))
+        member (fn [] (str (.getName owner) "." nm "/" tn "/getField"))]
+    (when-not f
+      (throw (jerr "java.lang.NoSuchFieldError" (str "Class " (.getName owner) " does not have member field '" tn " " nm "'"))))
+    (when-not (java.lang.reflect.Modifier/isStatic mods)
+      (throw (.initCause (jerr "java.lang.IllegalAccessError" (str "expected a static field: " (member) ", from class " (.getName caller)))
+                         (IllegalAccessException. (str "expected a static field: " (member) ", from class " (.getName caller))))))
+    (let [dc (.getDeclaringClass f)
+          ok (or (java.lang.reflect.Modifier/isPublic mods)
+                 (= dc caller)
+                 (and (not (java.lang.reflect.Modifier/isPrivate mods)) (= (pkg dc) (pkg caller))))]
+      (when-not ok
+        (throw (.initCause (jerr "java.lang.IllegalAccessError" (str "member is private: " (member) ", from class " (.getName caller)))
+                           (IllegalAccessException. (str "member is private: " (member) ", from class " (.getName caller)))))))
+    f))
 
 (defn- cb-meaning
-  "The value of ConstantBootstraps' bootstrap b (cb-meanings) for name nm, type (a Class) and the static arguments as."
-  [^String b ^String nm ^Class type as]
-  (case b
-    "java/lang/invoke/ConstantBootstraps.nullConstant"
-    (if (.isPrimitive type) (throw (IllegalArgumentException. (str "not reference: " type))) nil)
-    "java/lang/invoke/ConstantBootstraps.primitiveClass"
-    (do (when-not (= type Class) (throw (IllegalArgumentException.)))
-        (when-not (= 1 (count nm)) (throw (IllegalArgumentException. (str "not primitive: " nm))))
-        (or (get {"I" Integer/TYPE "J" Long/TYPE "F" Float/TYPE "D" Double/TYPE "Z" Boolean/TYPE "B" Byte/TYPE
-                  "C" Character/TYPE "S" Short/TYPE "V" Void/TYPE} nm)
-            (throw (IllegalArgumentException. (str "not primitive: " nm)))))
-    "java/lang/invoke/ConstantBootstraps.getStaticFinal"
-    (let [^Class owner (or (first as)
-                           (if (.isPrimitive type) (Class/forName ^String (get {Integer/TYPE "java.lang.Integer" Long/TYPE "java.lang.Long" Float/TYPE "java.lang.Float" Double/TYPE "java.lang.Double" Boolean/TYPE "java.lang.Boolean" Byte/TYPE "java.lang.Byte" Character/TYPE "java.lang.Character" Short/TYPE "java.lang.Short" Void/TYPE "java.lang.Void"} type)) type))
-          f (try (.getField owner nm) (catch NoSuchFieldException _ nil))]
-      (when-not (and f (java.lang.reflect.Modifier/isStatic (.getModifiers f)) (= type (.getType f)))
-        (throw (NoSuchFieldError. nm)))
-      (when-not (java.lang.reflect.Modifier/isFinal (.getModifiers f))
-        (throw (IncompatibleClassChangeError. (str "not a final field: " nm))))
-      (.get f nil))))
+  "The value of ConstantBootstraps' bootstrap h (cb-meanings) for the caller, name nm, type (a Class) and the static arguments as:
+  a descriptor ConstantBootstraps has no method of NoSuchMethodError (the bootstrap's handle unresolved, an Error as it is);
+  static arguments other than its own count WrongMethodTypeException (invokeWithArguments's, the caller wraps it); then jdk26u's
+  ConstantBootstraps: nullConstant (a primitive type IllegalArgumentException), primitiveClass (the type Class, the name one
+  primitive's descriptor, else IllegalArgumentException), getStaticFinal (the declaring class the argument, else the type's
+  class, a primitive's its box's: cb-field's resolution; a field not final IncompatibleClassChangeError)."
+  [^Class caller h ^String nm ^Class type as]
+  (let [[_ _ [_ owner bname bdesc]] h b (bsm-name h)
+        extra (get (cb-meanings b) bdesc)]
+    ;; the control jvm-condy-shape: the bootstrap by its owner and name alone, its descriptor and arity unchecked (ad027's D1 note 1)
+    (when (and (nil? extra) (not (ctl? "jvm-condy-shape")))
+      (let [[ps r] (desc-types bdesc)]
+        (throw (jerr "java.lang.NoSuchMethodError"
+                     (str "'" (java-type-name r) " " (cname owner) "." bname "(" (str/join ", " (map java-type-name ps)) ")'")))))
+    (when-not (or (ctl? "jvm-condy-shape") (= (long extra) (count as)))
+      (throw (java.lang.invoke.WrongMethodTypeException.
+               (str "cannot convert MethodHandle for " b " to a call of " (+ 3 (count as)) " arguments"))))
+    (case b
+      "java/lang/invoke/ConstantBootstraps.nullConstant"
+      (if (.isPrimitive type) (throw (IllegalArgumentException. (str "not reference: " type))) nil)
+      "java/lang/invoke/ConstantBootstraps.primitiveClass"
+      (do (when-not (= type Class) (throw (IllegalArgumentException.)))
+          (or (and (= 1 (count nm))
+                   (get {"I" Integer/TYPE "J" Long/TYPE "F" Float/TYPE "D" Double/TYPE "Z" Boolean/TYPE "B" Byte/TYPE
+                         "C" Character/TYPE "S" Short/TYPE "V" Void/TYPE} nm))
+              (throw (IllegalArgumentException. (str "Bad method descriptor: " nm)))))
+      "java/lang/invoke/ConstantBootstraps.getStaticFinal"
+      (let [a (first as)
+            _ (when (and (= 1 (long extra)) (not (instance? Class a)))
+                (throw (ClassCastException. (str "Cannot cast " (if (nil? a) "null" (.getName (class a))) " to java.lang.Class"))))
+            ^Class dc (or a (if (.isPrimitive type)
+                              (Class/forName ^String (get {Integer/TYPE "java.lang.Integer" Long/TYPE "java.lang.Long" Float/TYPE "java.lang.Float" Double/TYPE "java.lang.Double" Boolean/TYPE "java.lang.Boolean" Byte/TYPE "java.lang.Byte" Character/TYPE "java.lang.Character" Short/TYPE "java.lang.Short" Void/TYPE "java.lang.Void"} type))
+                              type))
+            f (cb-field caller dc nm type)]
+        (when-not (java.lang.reflect.Modifier/isFinal (.getModifiers f))
+          (throw (IncompatibleClassChangeError. (str "not a final field: " nm))))
+        (.setAccessible f true)
+        (.get f nil)))))
 
 (defn- condy-value
   "A dynamic constant's value v as its type d (jdk26u's BootstrapMethodInvoker: the result converted as invokeWithArguments
@@ -1074,13 +1149,13 @@
         [h args] (or (get bsms n) (throw (bme (str "no bootstrap method " n) nil)))]
     (try
       (let [cb? (= "java/lang/invoke/ConstantBootstraps.invoke" (bsm-name h))
-            meaning? (and (cb-meanings (bsm-name h)) (not (ctl? "jvm-condy-meaning")))
+            meaning? (cb-meaning? h)
             bh (when-not (or cb? meaning?) (rt-handle caller h))
             as (mapv #(rt-arg caller bsms %) args)
             type (rt-class ld desc)
             v (cond
                 cb? (cb-invoke type as)
-                meaning? (cb-meaning (bsm-name h) nm type as)
+                meaning? (cb-meaning caller h nm type as)
                 :else
                 (.invokeWithArguments bh ^objects (object-array (concat [(jdk.internal.jrt.Invokers/lookup caller) (jstring nm) type] as))))]
         (condy-value ld desc v))
@@ -2210,7 +2285,10 @@
    "annotations" {:fixture "an.ae" :entry ["Kr" "run" [] []] :b2j true}
    "forname-own" {:fixture "fo.ae" :entry ["Fo" "run" [] []] :b2j true}
    ;; class-diff-2-1224 (§52): ConstantBootstraps by its meaning as a bootstrap's static arguments, concat's constants counted
-   "bootstrap-meanings" {:fixture "cb.ae" :entry ["Cbr" "run" [] []]}})
+   "bootstrap-meanings" {:fixture "cb.ae" :entry ["Cbr" "run" [] []]}
+   ;; ad027's review of D1: ConstantBootstraps' three in other shapes, as an ldc and as a bootstrap's static argument
+   "bootstrap-shapes-ldc" {:fixture "cbs.ae" :entry ["Dlr" "run" [] []]}
+   "bootstrap-shapes-indy" {:fixture "cbs.ae" :entry ["Dar" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2616,6 +2694,8 @@
    ;; class-diff-2-1224: ConstantBootstraps' constants by the bootstrap's own call (stage 0 lacks the class), concat's count unchecked
    "jvm-condy-meaning" ["bootstrap-meanings" "NoClassDefFoundError"]
    "jvm-concat-count" ["bootstrap-meanings" "x5,x5,"]
+   ;; ad027's review of D1: the 3-argument getStaticFinal given a static argument answers as the 4-argument one
+   "jvm-condy-shape" ["bootstrap-shapes-ldc" "p1=long,"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
