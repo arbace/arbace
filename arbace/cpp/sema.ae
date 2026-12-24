@@ -3634,6 +3634,27 @@
                           (cond-> {:codegen/refused :template :cx/sure-drop true :cx/subst true}
                             (:cx-lambda-node c) (assoc :cx/node (:cx-lambda-node c))))))))))
 
+(defn- road-nx
+  "cpp-decltype-function-1224, the code generator: whether a function declared by a type spelled `qt` that is no function
+  declarator of its own is noexcept, by the road its type takes: decltype of a function's name (one function), that function's;
+  a typedef's or an alias's name of a function type, its own (:fn-nx, kept at its declaration); nil for any other spelling,
+  which noexcept-of reads. Its type's exception specification ([except.spec]/1) had been read off the name: `decltype(nf) u2;`
+  and `using A = decltype(nf); A u4;` had declared potentially-throwing functions (a typedef the parser sees through, `typedef
+  int F(int) noexcept; F g;`, never: its own type's spelling says noexcept)."
+  [scope qt]
+  (let [qt (str/trim (str qt))
+        id "(?:::\\s*)?[A-Za-z_]\\w*(?:\\s*::\\s*[A-Za-z_]\\w*)*"
+        ents (fn [s] (let [ps (mapv str/trim (remove str/blank? (str/split s #"::")))]
+                       (try (if (or (> (count ps) 1) (str/starts-with? s "::"))
+                              (lookup-qualified scope ps (str/starts-with? s "::"))
+                              (lookup scope (first ps)))
+                            (catch arbace.lang.ExceptionInfo _ nil))))]
+    (if-let [[_ nm] (re-matches (re-pattern (str "(?:decltype|__decltype)\\s*\\(\\s*(" id ")\\s*\\)")) qt)]
+      (let [ids (distinct (keep #(when (= :fn (:e %)) (:id %)) (ents nm)))]
+        (when (= 1 (count ids)) (boolean (:noexcept (fnd (first ids))))))
+      (when (re-matches (re-pattern id) qt)
+        (some #(when (and (= :type (:e %)) (contains? % :fn-nx)) (:fn-nx %)) (ents qt))))))
+
 (defn- declare-fn!
   "A function, method, constructor or destructor declaration (or definition) in `scope`; out-of-line definitions join
   their declaration. One whose trailing requires-clause is not satisfied is not declared (nil; P14 (b), G4)."
@@ -3800,7 +3821,9 @@
             (throw (ex-info "codegen: invalid constructor: its only parameter of its own class type" {:codegen/refused :decl :cx/node n})))
         ;; (cpp-def3: the noexcept-specifier's surely failing operand, kept for cx-nx-needed!)
         nx-e (atom nil)
-        nx-v (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of tscope qt))
+        nx-v (if-some [r (when-not (checking?) (road-nx tscope qt))]
+               r
+               (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of tscope qt)))
         ;; (cpp-def3, the checker: before C++17, a dynamic exception specification's type-ids resolved with the declaration
         ;; ([except.spec] of C++14, /2: each an adjusted type, no incomplete one): one naming a member of a type that is no class --
         ;; `throw(typename T::X)` for T = void -- is GCC's "'void' is not a class, struct, or union type", at the function:
@@ -4467,6 +4490,49 @@
            (if (= :str (:op a)) (assoc ty :n (inc (count (str-units a)))) ty))
          :else ty)))
 
+(defn- in-specialization?
+  "cpp-decltype-function-1224, the code generator: whether `scope` lies in a template's specialization, by its :path: a class
+  template's (the class's own scope, a member class's, a local class's), a function template's (its body's, :tinst) or a member
+  function's of a class that does -- where a declaration's function type may come through a template argument (fn-road-node)."
+  [scope]
+  (boolean (some (fn [p] (when (vector? p)
+                           (let [[k x] p]
+                             (case k
+                               :cls (or (some? (seq (:targs (abi/cls-peek x)))) false)
+                               :local (or (some? (:tinst x))
+                                          (when-let [c (abi/cls-peek (:cls x))]
+                                            (or (some? (seq (:targs c))) (when (:scope c) (in-specialization? (:scope c))))))
+                               nil))))
+                 (:path scope))))
+
+(defn- fn-road-node
+  "cpp-decltype-function-1224, the code generator: a declaration `n` of a variable, a static data member or a non-static data
+  member (VarDecl, FieldDecl) in `scope`, without an initializer, whose type is a function type by another road than a function
+  declarator of its own -- decltype of a function's name ([dcl.type.decltype]/1.3), a typedef or an alias of it, an alias
+  template's specialization, a member typedef: what the native parser cannot see through, a typedef of a function type it can --
+  is that function's declaration, [dcl.fct]/16 (C++23): the node as FunctionDecl, or CXXMethodDecl in a class, which clang makes
+  of it; nil otherwise. Before, `decltype(pf) u1;` had been a variable of one byte, called as a function. One that acquires its
+  function type through a type dependent on a template parameter is ill-formed, [temp.spec.general]/8 (`T m;` of A<int(int)>):
+  refused by name in a class template's specialization, `inst` true (declare-var!'s guard has the rest). The main file's
+  declarations alone, unqualified (a qualified one's type is resolved in its qualifier's scope: declare-var!'s), whose type is
+  spelled with no declarator of a pointer, reference or array. Its type resolved as the declaration's own path resolves it
+  (declare-var!, declare-class!'s member loop, the block's), an error of that resolution its error: not swallowed, which had
+  left a class template's specialization half declared, cached, and used without its member's refusal."
+  [scope n inst]
+  (when (and (not (checking?)) (#{"VarDecl" "FieldDecl"} (:kind n)) (string? (:name n)) (seq (:name n)) (not (:isBitfield n))
+             (nil? (init-kid n)) (not (header-node? n))
+             (not (re-find #"[*&\]]\s*$" (str (get-in n [:type :qualType]))))
+             (empty? (or (qualifier-before n) (qualifier-tid-before n) (expanded-qualifier n))))
+    (let [t (resolve-type scope (get-in n [:type :qualType]))]
+      (when (and (map? t) (abi/fn? (abi/unq t)))
+        (when inst
+          (fail :decl (if (= "FieldDecl" (:kind n)) "field '" "variable '") (:name n) "' declared with the function type '"
+                (gcc-type-str t) "' in a template's specialization (ill-formed when the type comes through a template"
+                " argument, [temp.spec.general]/8; one that does not, refused here too)"))
+        (-> n
+            (assoc :kind (if (= :class (:kind scope)) "CXXMethodDecl" "FunctionDecl"))
+            (dissoc :init :_args :_ctad :_vla :constexpr :tls :_constinit :mutable :hasInClassInitializer))))))
+
 (defn- declare-var!
   [scope n storage]
   (let [qt (get-in n [:type :qualType])
@@ -4502,6 +4568,14 @@
                                          qt))
         _ (cx-array-size! ty n)
         ty (complete-by-init ty n scope)
+        ;; (cpp-decltype-function-1224, the code generator: no variable has a function type -- a declaration that has one by a road
+        ;; of its own type is the function's, fn-road-node, before; one that reaches here, a variable template's specialization `T vt;`
+        ;; of vt<int(int)>, acquired it through a template argument, ill-formed by [temp.spec.general]/8: refused by name, where it
+        ;; had been a variable of one byte; or a qualified declarator's or a header's, which fn-road-node leaves, refused so too)
+        _ (when (and (not (checking?)) (map? ty) (abi/fn? (abi/unq ty)))
+            (fail :decl "variable '" (:name n) "' declared with the function type '" (gcc-type-str ty) "'"
+                  " (ill-formed through a template argument, [temp.spec.general]/8; a qualified or a header's declarator of such a"
+                  " type the code generator does not take as the function's)"))
         ^java.util.HashMap m (:names home)
         old (some #(when (= :var (:e %)) (:id %)) (.get m (:name n)))
         ;; (cpp-arrays-picks-1224: a redeclaration without a bound has its earlier declaration's, [dcl.array]/8: `extern int a[4];
@@ -5305,7 +5379,10 @@
         (binding [*last-anon* (atom nil)
                   ;; (cpp-last-i: the member classes this specialization defines later, cx-ondemand-member-class!)
                   *cx-later-member-defs* (if-let [m (cx-later-member-defs id (kids n))] (merge *cx-later-member-defs* m) *cx-later-member-defs*)]
-        (doseq [k (kids n)]
+        (doseq [k0 (kids n)
+                ;; (cpp-decltype-function-1224: a data member's declaration whose type is a function type by a road of its own type,
+                ;; `decltype(nf) h;`, is a member function's, fn-road-node; refused by name in a class template's specialization)
+                :let [k (or (when (= "FieldDecl" (:kind k0)) (fn-road-node cs k0 (in-specialization? cs))) k0)]]
           ;; (queue 526, 518-1 (a), the checker: a member of a main-file class that is no template's specialization, refused by
           ;; the slice or the program, is dropped and its class goes on, as GCC drops an erroneous member declaration; its name
           ;; and its class's recorded (cx-dropped!), so that the cascades it leaves are not reported. Before, the refusal left
@@ -5967,7 +6044,10 @@
                       (doseq [k (kids n)] (declare-node! s k)))
     "LinkageSpecDecl" (let [s (assoc scope :extern-c (= "C" (:language n)))] (doseq [k (kids n)] (declare-node! s k)))
     ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl") (let [r (declare-fn! scope n)] (cx-default-args! scope n) r)
-    "VarDecl" (binding [*cx-decl-qt* (when (checking?) (get-in n [:type :qualType]))] (declare-var! scope n :global))
+    "VarDecl" (if-let [f (fn-road-node scope n (in-specialization? scope))]
+                ;; (cpp-decltype-function-1224: a function's declaration by its type alone, `decltype(pf) u1;`)
+                (declare-node! scope f)
+                (binding [*cx-decl-qt* (when (checking?) (get-in n [:type :qualType]))] (declare-var! scope n :global)))
     "CXXRecordDecl" (declare-class! scope n)
     "EnumDecl" (declare-enum! scope n)
     ("TypedefDecl" "TypeAliasDecl")
@@ -6037,7 +6117,12 @@
                 ;; (fault-classes-1223: the alignment GNU's aligned gives the name, a member's or variable's declared with it;
                 ;; a typedef of the name has it too)
                 (seq (:inner n)) (as-> e (if-let [a (attr-align scope n)] (assoc e :talign a) e))
-                true (as-> e (if-let [a (when-not (:talign e) (typedef-align scope qt))] (assoc e :talign a) e)))))
+                true (as-> e (if-let [a (when-not (:talign e) (typedef-align scope qt))] (assoc e :talign a) e))
+                ;; (cpp-decltype-function-1224, the code generator: a function type's name keeps whether its type is noexcept,
+                ;; [except.spec]/1, for a function declared by that name alone, `using A = decltype(nf); A g;`: road-nx)
+                (not (checking?)) (as-> e (if (and (map? (:ty e)) (abi/fn? (abi/unq (:ty e))))
+                                            (assoc e :fn-nx (boolean (if-some [r (road-nx scope qt)] r (noexcept-of scope qt))))
+                                            e)))))
       (cx-typedef-redecl! scope n))
     "NamespaceAliasDecl" (let [t (node-text n)
                                [_ target] (re-find #"=\s*([^;]+);?\s*$" (or t ""))
@@ -19544,7 +19629,10 @@
                                                      (when (and (empty? (:fns e)) (cx-p2564?)) (fn-matching e nil))
                                                      ;; (cpp-sema-tmpl, the checker: [temp.arg.explicit]/4 (DR 115), the same in every
                                                      ;; standard: `&id<long>` of one template is that specialization)
-                                                     (when-let [h (and (checking?) (empty? (:fns e)) (seq (:tmpls e)) (:targs-text e) (:fnaddr-explicit-specs @hooks))]
+                                                     ;; (cpp-decltype-function-1224: the code generator's too, no object's set, a member's pointer the qualified
+                                                     ;; path's: `&g<false>` and `&h<int>` had been :fnaddr of no function, refused "codegen: lvalue")
+                                                     (when-let [h (and (or (checking?) (not (:obj e)))
+                                                                       (empty? (:fns e)) (seq (:tmpls e)) (:targs-text e) (:fnaddr-explicit-specs @hooks))]
                                                        (let [r (distinct (h e))]
                                                          ;; (a function no non-static member: `&S::f<int>` of a member template is a
                                                          ;; pointer to member, its own path)
@@ -19561,6 +19649,10 @@
                                              ;; (cpp-sema-misc, the checker: the address of templates alone, `&g`, its set kept for the
                                              ;; target type's deduction, [over.over]/2: convert-scalar's)
                                              (and (checking?) (nil? f) (seq (:tmpls e)) (nil? (:targs-text e)) (not (:obj e))) (assoc :set e)
+                                             ;; (cpp-decltype-function-1224, the code generator: a set of templates whose template-id names
+                                             ;; no one specialization, or no template-id, kept for the target type's deduction, [over.over]/2
+                                             ;; with [temp.deduct.funcaddr]: `int (*p)(int) = &h;` had been refused "codegen: lvalue")
+                                             (and (not (checking?)) (nil? f) (seq (:tmpls e)) (not (:obj e))) (assoc :set e)
                                              (and (checking?) (empty? (:tmpls e)) (= 1 (count (distinct (:fns e))))) (assoc :one true)))
                       ;; (queue 602, the checker: [expr.unary.op]/3, the operand an lvalue: an xvalue none, GCC's "taking address
                       ;; of rvalue", cpp0x/rv-lvalue-req.C's &declval<int>())
@@ -21621,7 +21713,17 @@
     (enter! (:scope ctx) (:name d) {:e :var :id gid})
     {:s :null}))
 (defn- decl-stmt [ctx n]
-  (vec (mapcat #(if (vector? %) % [%]) (for [d (kids n)]
+  (vec (mapcat #(if (vector? %) % [%]) (for [d0 (kids n)
+                                             ;; (cpp-decltype-function-1224: a block-scope declaration whose type is a function type by a
+                                             ;; road of its own type, `decltype(nf) e2;`, is a function's, fn-road-node; refused by name in
+                                             ;; a template's specialization: a function template's, a class template's member's, a member
+                                             ;; class's or a local class's, in-specialization?)
+                                             :let [d (or (when (= "VarDecl" (:kind d0))
+                                                           (fn-road-node (:scope ctx) d0
+                                                                         (let [f (some-> (:fn-id ctx) fnd)]
+                                                                           (boolean (or (:tinst f) (some-> (:cls f) abi/cls :targs seq)
+                                                                                        (in-specialization? (:scope ctx)))))))
+                                                         d0)]]
          (case (if (and (not (checking?)) (block-extern? d)) :block-extern (:kind d))
            :block-extern (extern-local! ctx d)
            ;; a structured binding declaration: e's declaration and the tuple-like bindings' variables

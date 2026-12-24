@@ -8370,17 +8370,29 @@
                   ;; `FIC f;` in a class a member function, at namespace scope a function, cv on the function type ignored ([dcl.fct]/9);
                   ;; its node the function's declaration, the qualifiers in its type -- cpp0x/ref-qual7.C's `F f;` of `typedef void F()
                   ;; &;`, other/cv_func.C, cv_func4.C)
-                  fnty (when (and nm (nil? x) (nil? bits) (not (:typedef ds)) (not (:friend ds)) (nil? (:args lp)) (#{:member :top :block} ctx)
+                  ;; (cpp-decltype-function-1224: so does a member's declarator a friend or a virtual specifier makes a function's, its type a
+                  ;; typedef's of a function type or a decltype the parser does not see through ([dcl.fct]/16 with [class.friend]/1 and
+                  ;; [class.virtual]/1, the pure-specifier [class.abstract]/2):
+                  ;; `friend F fr;`, `friend decltype(nf) fr2;`, `virtual F q;` -- and `virtual F p = 0;`, the pure-specifier -- each a
+                  ;; function's declaration, the friend's in a FriendDecl, as clang's tree has them; before, a variable of the class, the
+                  ;; friend and virtual specifiers dropped)
+                  pure0 (and (= ctx :member) (:virtual ds) (= init "c") (= "IntegerLiteral" (:kind x)) (= "0" (str (:value x))))
+                  fnty (when (and nm (or (nil? x) pure0) (nil? bits) (not (:typedef ds)) (nil? (:args lp)) (#{:member :top :block} ctx)
+                                  (or (not (:friend ds)) (= ctx :member))
                                   (empty? (mapcat :ptrs (name-chain d))) (empty? (mapcat :sufs (name-chain d))) (= 1 (count (:parts qn))))
                          (let [tt (if (= :n (:t ty)) (or (:ty (:ent ty)) ty) ty)]
-                           (when (and (map? tt) (= :f (:t tt))) tt)))
+                           (cond (and (map? tt) (= :f (:t tt))) tt
+                                 (and (= ctx :member) (or (:friend ds) (:virtual ds)) (map? tt) (= :dt (:t tt))) tt)))
                   n (cond
                       fnty
-                      (node p (if (= ctx :member) "CXXMethodDecl" "FunctionDecl") (:b ds) e
-                            (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt (dissoc fnty :c :v))} :inner (vec (concat (:attrs ds) (:attrs d) as1))
-                                     :_qtmpl (qtmpl-count p qn)}
-                              (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
-                              (:inline ds) (assoc :inline true)))
+                      (let [f (node p (if (and (= ctx :member) (not (:friend ds))) "CXXMethodDecl" "FunctionDecl") (:b ds) e
+                                    (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt (dissoc fnty :c :v))} :inner (vec (concat (:attrs ds) (:attrs d) as1))
+                                             :_qtmpl (qtmpl-count p qn)}
+                                      (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
+                                      (:inline ds) (assoc :inline true)
+                                      (and (:virtual ds) (not (:friend ds))) (assoc :virtual true)
+                                      pure0 (assoc :pure true)))]
+                        (if (:friend ds) (node p "FriendDecl" (:b ds) e {:loc (loc p ni) :inner [f]}) f))
                       field
                       (node p "FieldDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
@@ -8418,7 +8430,7 @@
                               (and *full-headers* (:q qn) (> (count (:parts qn)) 1) (:i (first (:parts qn))))
                               (assoc :_qual (tok-text p (long (:i (first (:parts qn)))) (dec (long ni))))
                               (seq ga) (assoc :_gattrs ga))))]
-              (when fnty (declare! p (cond-> {:k :fn :name nm :ptys (:ps fnty) :qt (qt fnty)} (= "static" (:storage ds)) (assoc :static true))))
+              (when (and fnty (not (:friend ds))) (declare! p (cond-> {:k :fn :name nm :ptys (:ps fnty) :qt (qt fnty)} (= "static" (:storage ds)) (assoc :static true))))
               (when (and nm (nil? (:args lp)) (not fnty) (not (and (:undeclared-type ds) (= ctx :block)))) (declare! p (cond-> {:k :var :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ty ty :vat ni}
                                                              ;; (cpp-indep3: a variable template's parameters, for parse-template-args' count)
                                                              (and tmpl (pos? (long (:n tmpl))) (seq (:params tmpl))) (assoc :tps (:params tmpl))
