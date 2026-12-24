@@ -6856,6 +6856,15 @@
       (.put ^HashMap (:fn-alias *p*) k (or t [(:alias c) (:alias c)]))
       (.put chosen k (assoc c :to (first t))))))
 
+(defn- link-tls-aliases!
+  "The aliases of `chosen` of a thread-local object of `defs` (link-aliases! done, the objects' statics allocated): each its target's own
+  static, not one of its own, so that every reader of the program has the running thread's object by either name (engine-silent-1224: an
+  `alias` command is an address, the main thread's object for every thread)."
+  [^HashMap chosen ^java.util.Map defs]
+  (let [^HashMap statics (:statics *p*)]
+    (doseq [[k c] chosen :when (and (:alias c) (not (:fn c)) (:tls (.get defs (:to c))))]
+      (.put statics [:obj k] (.get statics [:obj (:to c)])))))
+
 (defn- link-weak-gone!
   "A name the program only refers to weakly (`weak`, its own units' undefined weak names) pulls no unit of the library's: what a unit
   the static link leaves out defines under it leaves the link, and its address is 0."
@@ -7357,6 +7366,7 @@
         (when-let [x (some :ex (or (:commons c) [c]))] (throw-ex x))
         (let [most (fn [f] (reduce max (map f (or (:commons c) [c]))))]
           (static-idx [:obj k] (most :size) (most :align) (:ro c))))
+      (link-tls-aliases! chosen defs)
       (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] (init-order defs)]
         (when (:init c)
@@ -7375,7 +7385,7 @@
                 (let [ob (fn [{:keys [k size align err]}] (undefined-obj (rk i k) size align err))
                       a (ob (:e c))
                       b (or (.get statics [:obj (:to c)]) (ob (:te c)))]
-                  (.add aliases (list 'alias a b 0)))))
+                  (when-not (= a b) (.add aliases (list 'alias a b 0))))))
             (let [[id] (kept! c)
                   item (if id (update (:item c) :text #(when % (str/replace-first % #"^\((code|mcode|native) \?f\d+" (fn [[_ h]] (str "(" h " " id))))) (:item c))
                   text (quiet (replay i item) (and @asks (:own c)))
@@ -7528,6 +7538,7 @@
                                       (if (and (:thread_local (meta (second f))) (not c)) :tls c))]
                              [(if open (max 1 (size-of (:of (under t)))) (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2)))))) (obj-align e t) ro]))))]
           (static-idx [:obj k] (reduce max (map first places)) (reduce max (map second places)) (nth (first places) 2))))
+      (link-tls-aliases! chosen defs)
       (cdtor-arrays! cdtors libc-start)
       (.addAll dcands ^java.util.Collection (vec (cdtor-refs cdtors)))
       (doseq [[k {:keys [e f init] :as d}] (init-order defs) :let [u (units (:u d))]]
@@ -7556,8 +7567,8 @@
                   ;; item 281: no function of its own (no fnalias); its target's id taken here (link-text's the same)
                   (fn-ref e)
                   (when te
-                    (let [a (global-obj-idx e)]
-                      (.add ^ArrayList (:aliases *p*) (list 'alias a (or (.get ^HashMap (:statics *p*) [:obj (:to c)]) (global-obj-idx te)) 0))))))
+                    (let [a (global-obj-idx e) b (or (.get ^HashMap (:statics *p*) [:obj (:to c)]) (global-obj-idx te))]
+                      (when-not (= a b) (.add ^ArrayList (:aliases *p*) (list 'alias a b 0)))))))
               (let [rs (ArrayList.)
                     _ (when (:kept c) (fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c)))
                     cmd (binding [*direct-refs* rs *u* (cond-> u (:kept c) (assoc :kept {(:name e) (:k c)}))] (build-fn f))]

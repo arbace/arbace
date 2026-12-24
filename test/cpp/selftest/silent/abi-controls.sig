@@ -1,0 +1,5 @@
+define i64 @_Z2i3nnn1P(i128, i128, i128, ptr byval([16 x i8]) align 8)
+define i64 @_Z2i5llllln3One(i64, i64, i64, i64, i64, i128, i64)
+define x86_fp80 @_Z3byl1L(ptr byval([16 x i8]) align 16)
+define { i64, i64 } @_Z4twopl(i64)
+define i32 @_Z3pad3Padi(i32)

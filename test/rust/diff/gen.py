@@ -1698,9 +1698,147 @@ def f_statics(g):
     return out
 
 
+# ---- rust-front-diff-4-1224's
+UNS = [("dyn Tr", ["S({k})", "{k}u8", "S({k} + 1)"], "{x}.n()"), ("dyn Debug", ["{k}", '"d{k}"', "S({k})", "({k}, 'c')", "Some({k}u8)", "2.5"], "format!(\"{{:?}}\", &{x})"),
+       ("[i32]", ["[{k}, 2, 3]", "[{k}; 2]", "[{k}]"], "{x}.len()"), ("T3<dyn Tr>", ["T3 {{ k: {k}, t: S({k}) }}", "T3 {{ k: 1, t: {k}u8 }}"], "({x}.k as i32 + {x}.t.n())"),
+       ("T3<[i32]>", ["T3 {{ k: {k}, t: [1, {k}] }}"], "({x}.k as usize + {x}.t.len())")]
+PTR = [("&'static {}", "&{}", "{}"), ("Box<{}>", "Box::new({})", "{}"), ("Rc<{}>", "Rc::new({})", "{}"), ("Arc<{}>", "Arc::new({})", "{}"), ("Pin<Box<{}>>", "Box::pin({})", "{}"),
+       ("Rc<RefCell<{}>>", "Rc::new(RefCell::new({}))", "{}.borrow()"), ("Arc<Mutex<{}>>", "Arc::new(Mutex::new({}))", "{}.lock().unwrap()"), ("Box<RwLock<{}>>", "Box::new(RwLock::new({}))", "{}.read().unwrap()"),
+       ("*const {}", "&{}", "unsafe {{ &*{} }}")]
+
+
+def f_unsz(g):
+    """Every pointer to something unsized, from a value of a sized one, where a coercion is made."""
+    g.items.append("use std::{rc::Rc, sync::{Arc, Mutex, RwLock}, cell::RefCell, pin::Pin}; trait Tr { fn n(&self) -> i32; } #[derive(Debug, Clone, Copy)] struct S(i32); impl Tr for S { fn n(&self) -> i32 { self.0 } } impl Tr for u8 { fn n(&self) -> i32 { *self as i32 + 100 } }\n"
+                   "struct T3<T: ?Sized> { k: u8, t: T } struct Hl<T>(u8, T); fn gn<T>(x: T) -> T { x }")
+    out = []
+    for _ in range(g.n(3, 6)):
+        dst, vals, use = g.pick(*UNS)
+        pt, mk, acc = g.pick(*PTR)
+        ty = pt.format(dst)
+        ev = lambda: mk.format(g.pick(*vals).format(k=g.n(1, 90)))
+        x = g.fresh("x")
+        show = lambda e: use.format(x="(" + acc.format(e) + ")")
+        k = g.pick("let", "local", "arg", "ret", "field", "tuple", "array", "vec", "if", "match", "assign", "closure", "some", "push", "break", "nested", "const")
+        if k == "const" and not pt.startswith("&"):
+            k = "local"
+        if k == "local":
+            out.append(f"let {x}l = {ev()}; let {x}: {ty} = {x}l;")
+        elif k in ("arg", "ret"):
+            h = g.fresh("h")
+            g.items.append(f"fn {h}(a: {ty}) -> {ty} {{ a }}" if k == "arg" else f"fn {h}(c: i32) -> {ty} {{ if c == 1 {{ return {ev()}; }} let a = {ev()}; a }}")
+            out.append(f"let {x} = {h}({ev() if k == 'arg' else 'bb(1)'});")
+        elif k == "field":
+            out.append(f"let {x} = Hl::<{ty}>(1, {ev()}).1;")
+        elif k == "tuple":
+            out.append(f"let ({x}, _): ({ty}, {ty}) = ({ev()}, {ev()});")
+        elif k in ("array", "vec"):
+            out.append(f"let {x}a: {'[' + ty + '; 2]' if k == 'array' else 'Vec<' + ty + '>'} = {'vec!' if k == 'vec' else ''}[{ev()}, {ev()}]; for {x} in {x}a.iter() {{ println!(\"{{}}\", {show('(*' + x + ')')}); }} let {x} = &{x}a[1];")
+            out.append(f"println!(\"{{}}\", {show('(*' + x + ')')});")
+            continue
+        elif k == "if":
+            out.append(f"let {x}: {ty} = if bb({g.pick('true', 'false')}) {{ {ev()} }} else {{ {ev()} }};")
+        elif k == "match":
+            out.append(f"let {x}: {ty} = match bb({g.n(0, 2)}) {{ 0 => {ev()}, 1 => {{ let a = {ev()}; a }} _ => {ev()} }};")
+        elif k == "assign":
+            out.append(f"let mut {x}: {ty} = {ev()}; if bb({g.pick('true', 'false')}) {{ {x} = {ev()}; }}")
+        elif k == "closure":
+            out.append(f"let {x}f = |c: i32| -> {ty} {{ if c == 1 {{ return {ev()}; }} {ev()} }}; let {x} = {x}f({g.n(1, 2)});")
+        elif k == "some":
+            out.append(f"let {x}o: Option<{ty}> = Some({ev()}); let {x} = {x}o.unwrap();")
+        elif k == "push":
+            out.append(f"let mut {x}v: Vec<{ty}> = Vec::new(); {x}v.push({ev()}); {x}v.push({ev()}); let {x} = {x}v.pop().unwrap();")
+        elif k == "break":
+            out.append(f"let {x}: {ty} = loop {{ if bb({g.pick('true', 'false')}) {{ break {ev()}; }} break {ev()}; }};")
+        elif k == "nested":
+            out.append(f"let {x}b: Box<{ty}> = Box::new({ev()}); let {x} = *{x}b;")
+        elif k == "const":
+            c = g.fresh("K")
+            g.items.append(f"const {c}: {ty} = {ev()};")
+            out.append(f"let {x} = {c};")
+        else:
+            out.append(f"let {x}: {ty} = {ev()};")
+        out.append(f"println!(\"{{}}\", {show(x)});" if g.p(0.7) else f"let {x}g = gn::<{ty}>({x}); println!(\"{{}}\", {show(x + 'g')});")
+    return out
+
+
+def f_late(g):
+    """A type known only later: closures' parameters by their calls, a variable by its use, reference patterns against an open type."""
+    out = []
+    for _ in range(g.n(5, 9)):
+        ty = g.pick("i32", "u8", "i64", "u64", "i16", "usize")
+        a, b, c = g.n(1, 9), g.n(1, 9), g.n(1, 5)
+        x = g.fresh("x")
+        t = g.pick(
+            "let {x} = |&a| a; println!(\"{{:?}}\", {x}(&{a}{ty}));",
+            "let {x} = |&(a, b)| a + b; println!(\"{{:?}}\", {x}(&({a}{ty}, {b})));",
+            "let {x} = |(a, &b)| a * b; println!(\"{{:?}}\", {x}(({a}{ty}, &{b})));",
+            "let {x} = |&mut a| a; println!(\"{{:?}}\", {x}(&mut {a}{ty}));",
+            "let {x} = |&&a| a; println!(\"{{:?}}\", {x}(&&{a}{ty}));",
+            "let {x} = |a, b| {{ let z: &{ty} = a; *z + b }}; println!(\"{{:?}}\", {x}(&{a}, {b}));",
+            "let {x} = |&o| match o {{ Some(x) => x, None => 0{ty} }}; println!(\"{{:?}}\", {x}(&Some({a})));",
+            "let {x} = Default::default(); let {x}b: Box<dyn Debug> = Box::new({x}); let {x}c: {ty} = {x}; println!(\"{{:?}} {{:?}}\", {x}b, {x}c);",
+            "let mut {x} = Vec::new(); {x}.push({a}); {x}.push({b}); let {x}c: {ty} = {x}[1]; println!(\"{{:?}} {{:?}}\", {x}, {x}c);",
+            "let mut {x} = None; if bb({c}) > 2 {{ {x} = Some({a}); }} let {x}c: Option<{ty}> = {x}; println!(\"{{:?}}\", {x}c);",
+            "let {x} = \"{a}\".parse().unwrap(); let {x}c: {ty} = {x}; println!(\"{{:?}}\", {x}c);",
+            "let mut {x} = 0; let mut {x}f = |a| {x} += a; {x}f({a}{ty}); {x}f({b}); println!(\"{{:?}}\", {x});",
+            "let mut {x} = {a}; {x} += &{b}; let {x}c: {ty} = {x}; println!(\"{{:?}}\", {x}c);",
+            "let {x} = {a}; let {x}b = {x} << {c}; let {x}c: {ty} = {x}b; println!(\"{{:?}} {{:?}}\", {x}, {x}c.pow(2) % 7);",
+            "let {x}v = vec![{a}{ty}, {b}, {c}]; let {x} = {x}v.iter().filter(|&&a| a > 2).map(|a| a * 2).collect::<Vec<_>>(); println!(\"{{:?}}\", {x});",
+            "let {x}v = [{a}{ty}, {b}, {c}]; let {x} = {x}v.iter().zip(&[{c}{ty}, {a}, 1]).map(|(a, &b)| *a * b).fold(0, |s, a| s + a); println!(\"{{:?}}\", {x});",
+            "let {x}v = [{a}{ty}, {b}, {c}]; if let Some(&{x}) = {x}v.iter().max() {{ println!(\"{{:?}}\", {x} + 1); }}",
+            "let {x}v = [(1, {a}{ty}), (2, {b})]; let {x} = {x}v.iter().max_by_key(|a| a.1).map(|&(i, _)| i); println!(\"{{:?}}\", {x});",
+            "let {x}v = [{a}{ty}, {b}, {c}, 4]; let [{x}, .., {x}z] = &{x}v; println!(\"{{:?}} {{:?}}\", {x} + {x}z, {x} == {x}z);",
+            "let ({x}, ref {x}r) = (bb({a}{ty}), String::from(\"r\")); println!(\"{{:?}} {{:?}}\", &{x} + &{b}, {x}r.len());",
+            "let {x}v: (Vec<_>, Vec<_>) = (1..{a}{ty} + 3).partition(|a| a % 2 == 0); println!(\"{{:?}}\", {x}v);",
+            "let {x} = |v: &Vec<_>| v.len(); println!(\"{{:?}}\", {x}(&vec![{a}{ty}; {c}]));",
+            "let {x}o = &Some({a}{ty}); let {x} = match {x}o {{ Some(a @ 1..=5) => a + 1, Some(a) => *a, None => 0 }}; println!(\"{{:?}}\", {x});",
+            "let {x} = {{ let k = {b}{ty}; move |a| a + k }}; let {x}c: {ty} = {x}({a}); println!(\"{{:?}}\", {x}c);",
+            "let {x} = |a| move |b| a * b; println!(\"{{:?}}\", {x}({a}{ty})({b}));",
+            "let {x} = std::iter::successors(Some({a}{ty}), |&a| if a < 60 {{ Some(a * 2) }} else {{ None }}).last(); println!(\"{{:?}}\", {x});",
+            "let {x} = if bb({c}) > 2 {{ Ok({a}) }} else {{ Err(\"e\") }}; let {x}c: Result<{ty}, _> = {x}; println!(\"{{:?}}\", {x}c.map(|a| a + 1).unwrap_or(0));",
+            "let {x}: Vec<({ty}, _)> = \"ab\".chars().enumerate().map(|(i, c)| (i as _, c)).collect(); println!(\"{{:?}}\", {x});",
+            "let mut {x} = [{a}, {b}, {c}]; {x}.sort_by(|a, b| b.cmp(a)); let {x}c: [{ty}; 3] = {x}; println!(\"{{:?}}\", {x}c);",
+            "let {x} = [{a}{ty}, {b}].iter().copied().reduce(|a, b| if a > b {{ a }} else {{ b }}); println!(\"{{:?}}\", {x}.as_ref().map(|a| a - 1));")
+        out.append(t.format(x=x, a=a, b=b, c=c, ty=ty))
+    return out
+
+
+def f_impls(g):
+    """A program's own impls of std's traits, and closures held by its own types: iterators, conversions, operators on references, bounds on structs."""
+    out = []
+    T = [
+        "{{ struct It(TY, TY); impl Iterator for It {{ type Item = TY; fn next(&mut self) -> Option<TY> {{ if self.0 < self.1 {{ self.0 += 1; Some(self.0 - 1) }} else {{ None }} }} }} println!(\"{{:?}}\", It({a}, {a} + {c}).map(|x| x * 2).collect::<Vec<_>>()); let mut s = 0; for x in It(0, {b}) {{ if x == {c} {{ continue; }} s += x; }} println!(\"{{s}} {{:?}}\", It(1, {b}).zip(It({c}, 9)).max()); }}",
+        "{{ struct Bag(Vec<TY>); impl IntoIterator for Bag {{ type Item = TY; type IntoIter = std::vec::IntoIter<TY>; fn into_iter(self) -> Self::IntoIter {{ self.0.into_iter() }} }} impl<'a> IntoIterator for &'a Bag {{ type Item = &'a TY; type IntoIter = std::slice::Iter<'a, TY>; fn into_iter(self) -> Self::IntoIter {{ self.0.iter() }} }} let v = Bag(vec![{a}, {b}]); for x in &v {{ println!(\"{{x}}\"); }} let mut n = 0; for x in v {{ n += x; }} println!(\"{{n}}\"); }}",
+        "{{ #[derive(Debug, Default)] struct Bg {{ v: Vec<TY>, n: usize }} impl FromIterator<TY> for Bg {{ fn from_iter<I: IntoIterator<Item = TY>>(i: I) -> Self {{ let mut b = Bg::default(); b.extend(i); b }} }} impl Extend<TY> for Bg {{ fn extend<I: IntoIterator<Item = TY>>(&mut self, i: I) {{ for x in i {{ self.v.push(x); self.n += 1; }} }} }} let mut b: Bg = (0..{b}).collect(); b.extend([{a}, {c}]); println!(\"{{b:?}}\"); }}",
+        "{{ #[derive(Debug, Clone, Copy, PartialEq)] struct V(TY, TY); impl std::ops::Add for V {{ type Output = V; fn add(self, o: V) -> V {{ V(self.0 + o.0, self.1 + o.1) }} }} impl<'a> std::ops::Add<&'a V> for &'a V {{ type Output = V; fn add(self, o: &V) -> V {{ V(self.0 + o.1, self.1 + o.0) }} }} impl std::ops::Mul<TY> for V {{ type Output = V; fn mul(self, k: TY) -> V {{ V(self.0 * k, self.1 * k) }} }} impl std::iter::Sum for V {{ fn sum<I: Iterator<Item = V>>(i: I) -> V {{ i.fold(V(0, 0), |a, b| a + b) }} }} let (p, r) = (V({a}, {b}), V({c}, 1)); println!(\"{{:?}} {{:?}} {{:?}} {{:?}}\", p + r * 2, &p + &r, [p, r].into_iter().sum::<V>(), p == r); }}",
+        "{{ #[derive(Debug)] enum Er {{ P(std::num::ParseIntError), N(TY) }} impl From<std::num::ParseIntError> for Er {{ fn from(e: std::num::ParseIntError) -> Er {{ Er::P(e) }} }} impl std::fmt::Display for Er {{ fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{ match self {{ Er::P(e) => write!(f, \"p {{e}}\"), Er::N(n) => write!(f, \"n {{n:>3}}\") }} }} }} impl std::error::Error for Er {{}} fn rd(s: &str) -> Result<TY, Er> {{ let n: TY = s.trim().parse()?; if n > {b} {{ return Err(Er::N(n)); }} Ok(n) }} fn dy(s: &str) -> Result<TY, Box<dyn std::error::Error>> {{ let n = rd(s)?; if n == {c} {{ Err(\"c\")?; }} Ok(n + 1) }} println!(\"{{:?}} {{:?}} {{}}\", rd(\" {a} \"), rd(\"x\").is_err(), dy(\"{c}\").map(|n| n.to_string()).unwrap_or_else(|e| e.to_string())); }}",
+        "{{ struct Hd<F: Fn(TY) -> TY> {{ f: F, n: u8 }} impl<F: Fn(TY) -> TY> Hd<F> {{ fn run(&self, x: TY) -> TY {{ (0..self.n).fold(x, |a, _| (self.f)(a)) }} }} let k = {c}; let h = Hd {{ f: |x| x + k, n: {c} }}; println!(\"{{}} {{}}\", h.run({a}), (h.f)({b})); }}",
+        "{{ struct Cb<'a> {{ fs: Vec<Box<dyn FnMut(TY) -> TY + 'a>> }} impl<'a> Cb<'a> {{ fn on(mut self, f: impl FnMut(TY) -> TY + 'a) -> Self {{ self.fs.push(Box::new(f)); self }} fn go(&mut self, x: TY) -> TY {{ self.fs.iter_mut().fold(x, |a, f| f(a)) }} }} let mut n = 0; let mut c = Cb {{ fs: vec![] }}.on(|x| {{ n += 1; x + 1 }}).on(|x| x * {c}); println!(\"{{}} {{}}\", c.go({a}), c.go({b})); drop(c); println!(\"{{n}}\"); }}",
+        "{{ struct Gd<T> {{ v: Vec<T>, w: usize }} impl<T> std::ops::Index<(usize, usize)> for Gd<T> {{ type Output = T; fn index(&self, (i, j): (usize, usize)) -> &T {{ &self.v[i * self.w + j] }} }} impl<T> std::ops::IndexMut<(usize, usize)> for Gd<T> {{ fn index_mut(&mut self, (i, j): (usize, usize)) -> &mut T {{ &mut self.v[i * self.w + j] }} }} let mut m = Gd {{ v: vec![{a}TY; 4], w: 2 }}; m[(0, 1)] += {b}; m[(1, 0)] = m[(0, 1)] - 1; println!(\"{{:?}} {{}}\", m.v, m[(1, 0)]); }}",
+        "{{ struct Lk<T> {{ v: T }} impl<T> std::ops::Deref for Lk<T> {{ type Target = T; fn deref(&self) -> &T {{ &self.v }} }} impl<T> std::ops::DerefMut for Lk<T> {{ fn deref_mut(&mut self) -> &mut T {{ &mut self.v }} }} let mut l = Lk {{ v: vec![{a}TY, {b}] }}; l.push({c}); l[0] += 1; let n: &[TY] = &l; println!(\"{{}} {{:?}} {{:?}}\", l.len(), n, l.iter().rev().next()); }}",
+        "{{ use std::collections::{{BTreeMap, HashMap, BTreeSet}}; #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Clone)] enum K {{ A(TY), B {{ s: String }} }} let mut m: BTreeMap<K, Vec<TY>> = BTreeMap::new(); m.entry(K::A({a})).or_default().push({b}); m.entry(K::B {{ s: \"{c}\".into() }}).or_insert_with(Vec::new).extend([{c}, {a}]); *m.entry(K::A({a})).or_insert(vec![]) = vec![{c}]; for (k, v) in &m {{ println!(\"{{k:?}} {{}}\", v.len()); }} let h: HashMap<_, _> = m.into_iter().map(|(k, v)| (v.len(), k)).collect(); println!(\"{{:?}}\", h.keys().collect::<BTreeSet<_>>()); }}",
+        "{{ struct Rv<'a, I: DoubleEndedIterator + 'a>(I, std::marker::PhantomData<&'a ()>); impl<'a, I: DoubleEndedIterator> Iterator for Rv<'a, I> {{ type Item = (I::Item, bool); fn next(&mut self) -> Option<Self::Item> {{ let x = self.0.next_back()?; Some((x, true)) }} fn size_hint(&self) -> (usize, Option<usize>) {{ self.0.size_hint() }} }} println!(\"{{:?}}\", Rv([{a}TY, {b}, {c}].iter(), std::marker::PhantomData).skip(1).map(|(x, _)| *x).collect::<Vec<TY>>()); }}",
+        "{{ trait Sh {{ const N: usize; fn ar(&self) -> TY; fn nm(&self) -> String {{ format!(\"{{}}/{{}}\", Self::N, self.ar()) }} }} struct Sq(TY); struct Rc2(TY, TY); impl Sh for Sq {{ const N: usize = 1; fn ar(&self) -> TY {{ self.0 * self.0 }} }} impl Sh for Rc2 {{ const N: usize = {c}; fn ar(&self) -> TY {{ self.0 * self.1 }} fn nm(&self) -> String {{ \"r\".repeat(Self::N) }} }} fn tot<T: Sh + ?Sized>(a: &T, b: &impl Sh) -> TY {{ a.ar() + b.ar() }} println!(\"{{}} {{}} {{}}\", Sq({a}).nm(), Rc2({b}, 2).nm(), tot(&Sq({c}), &Rc2({a}, 1))); }}",
+        "{{ #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)] struct Vr {{ mj: TY, mn: TY }} impl std::str::FromStr for Vr {{ type Err = String; fn from_str(s: &str) -> Result<Self, String> {{ let (a, b) = s.split_once('.').ok_or_else(|| format!(\"no dot in {{s:?}}\"))?; Ok(Vr {{ mj: a.parse().map_err(|e| format!(\"{{e:?}}\"))?, mn: b.parse().map_err(|_| \"mn\".to_string())? }}) }} }} let mut v: Vec<Vr> = [\"{a}.{b}\", \"{c}.1\"].iter().filter_map(|s| s.parse().ok()).collect(); v.sort(); println!(\"{{v:?}} {{:?}} {{:?}}\", \"7\".parse::<Vr>(), \"1.x\".parse::<Vr>()); }}",
+        "{{ struct Tr<T> {{ l: Option<Box<Tr<T>>>, r: Option<Box<Tr<T>>>, v: T }} impl<T: Ord + Copy + Debug> Tr<T> {{ fn new(v: T) -> Self {{ Tr {{ l: None, r: None, v }} }} fn put(&mut self, v: T) {{ let s = if v < self.v {{ &mut self.l }} else {{ &mut self.r }}; match s {{ Some(n) => n.put(v), None => *s = Some(Box::new(Tr::new(v))) }} }} fn walk(&self, o: &mut Vec<T>) {{ if let Some(n) = &self.l {{ n.walk(o); }} o.push(self.v); if let Some(ref n) = self.r {{ n.walk(o) }} }} }} let mut t = Tr::new({b}TY); for x in [{a}, {c}, 5, 2] {{ t.put(x); }} let mut o = vec![]; t.walk(&mut o); println!(\"{{o:?}}\"); }}",
+        "{{ struct Ls {{ h: Option<Box<Nd2>>, n: usize }} struct Nd2 {{ v: TY, nx: Option<Box<Nd2>> }} impl Ls {{ fn push(&mut self, v: TY) {{ let nx = self.h.take(); self.h = Some(Box::new(Nd2 {{ v, nx }})); self.n += 1; }} fn pop(&mut self) -> Option<TY> {{ self.h.take().map(|b| {{ self.h = b.nx; self.n -= 1; b.v }}) }} fn rev(&mut self) {{ let mut p = None; let mut c = self.h.take(); while let Some(mut b) = c {{ c = b.nx.take(); b.nx = p; p = Some(b); }} self.h = p; }} }} let mut l = Ls {{ h: None, n: 0 }}; for x in [{a}, {b}, {c}] {{ l.push(x); }} l.rev(); println!(\"{{:?}} {{:?}} {{}}\", l.pop(), l.pop(), l.n); }}",
+        "{{ fn cmp<A, B, C>(f: impl Fn(A) -> B, g: impl Fn(B) -> C) -> impl Fn(A) -> C {{ move |x| g(f(x)) }} fn tw<F>(f: F) -> impl Fn(TY) -> TY where F: Fn(TY) -> TY + Copy {{ move |x| f(f(x)) }} fn mk(n: TY) -> Box<dyn Fn(TY) -> TY> {{ if n > 4 {{ Box::new(move |x| x + n) }} else {{ Box::new(|x| x) }} }} println!(\"{{:?}} {{}} {{}}\", cmp(|x: TY| x + 1, |y| (y, y > {b}))({a}), tw(|x| x + {c})({a}), mk({b})(1)); }}",
+        "{{ use std::borrow::{{Borrow, Cow}}; fn cw(s: &str) -> Cow<'_, str> {{ if s.len() > {c} {{ Cow::Owned(s.to_uppercase()) }} else {{ s.into() }} }} fn ln<S: AsRef<str>>(s: S) -> usize {{ s.as_ref().len() }} fn bw<Q: ?Sized, T: Borrow<Q>>(t: &T) -> &Q {{ t.borrow() }} let c = cw(\"abc\"); println!(\"{{c}} {{}} {{}} {{}} {{:?}}\", ln(\"a\"), ln(String::from(\"bc\")), bw::<str, String>(&\"x\".repeat({a})), matches!(c, Cow::Borrowed(_))); let mut d = Cow::Borrowed(&[{a}TY, {b}][..]); d.to_mut().push({c}); println!(\"{{:?}}\", d); }}",
+        "{{ use std::cell::{{Cell, RefCell}}; use std::rc::{{Rc, Weak}}; struct Nn {{ v: Cell<TY>, up: RefCell<Weak<Nn>>, ks: RefCell<Vec<Rc<Nn>>> }} fn nn(v: TY) -> Rc<Nn> {{ Rc::new(Nn {{ v: Cell::new(v), up: RefCell::new(Weak::new()), ks: RefCell::default() }}) }} let r = nn({a}); let k = nn({b}); *k.up.borrow_mut() = Rc::downgrade(&r); r.ks.borrow_mut().push(Rc::clone(&k)); r.v.set(r.v.get() + 1); println!(\"{{:?}} {{}} {{}}\", k.up.borrow().upgrade().map(|p| p.v.get()), Rc::strong_count(&k), r.ks.borrow().iter().map(|n| n.v.get()).sum::<TY>()); }}",
+        "{{ struct St<const N: usize, T = TY> {{ a: [Option<T>; N], n: usize }} impl<const N: usize, T: Copy> St<N, T> {{ const FULL: usize = N; fn new() -> Self {{ St {{ a: [None; N], n: 0 }} }} fn push(&mut self, t: T) -> Result<&mut Self, T> {{ if self.n == Self::FULL {{ Err(t) }} else {{ self.a[self.n] = Some(t); self.n += 1; Ok(self) }} }} }} let mut s: St<2> = St::new(); println!(\"{{:?}}\", s.push({a}).and_then(|s| s.push({b})).and_then(|s| s.push({c})).map(|s| s.n)); println!(\"{{:?}}\", s.a); }}",
+        "{{ #[derive(Clone, Debug)] enum Ex {{ N(TY), Ad(Box<Ex>, Box<Ex>), Ml(Box<Ex>, Box<Ex>), Ng(Box<Ex>) }} use Ex::*; fn ev(e: &Ex) -> Option<TY> {{ Some(match e {{ N(n) => *n, Ad(a, b) => ev(a)?.checked_add(ev(b)?)?, Ml(a, b) => ev(a)?.checked_mul(ev(b)?)?, Ng(a) => ev(a)?.checked_sub(1)? }}) }} fn sm(e: Ex) -> Ex {{ match e {{ Ml(a, b) => match (sm(*a), sm(*b)) {{ (N(1), x) | (x, N(1)) => x, (x, y) => Ml(Box::new(x), Box::new(y)) }}, Ad(a, b) => Ad(Box::new(sm(*a)), Box::new(sm(*b))), e => e }} }} let e = Ad(Box::new(N({a})), Box::new(Ml(Box::new(N(1)), Box::new(Ng(Box::new(N({b}))))))); println!(\"{{:?}} {{:?}} {{:?}}\", ev(&e), sm(e.clone()), ev(&sm(e))); }}",
+        "{{ struct Pk<I: Iterator> {{ i: std::iter::Peekable<I> }} impl<I: Iterator<Item = char>> Pk<I> {{ fn num(&mut self) -> Option<TY> {{ let mut n = None; while let Some(d) = self.i.peek().and_then(|c| c.to_digit(10)) {{ n = Some(n.unwrap_or(0) * 2 + d as TY); self.i.next(); }} n }} fn all(mut self) -> Vec<TY> {{ let mut o = vec![]; loop {{ match self.i.peek() {{ None => break o, Some('0'..='9') => o.extend(self.num()), Some(_) => {{ self.i.next(); }} }} }} }} }} println!(\"{{:?}}\", Pk {{ i: \"{a}1 {b}+{c}\".chars().peekable() }}.all()); }}"]
+    for _ in range(g.n(3, 5)):
+        t = T[g.n(0, len(T) - 1)]
+        ty = g.pick("i32", "u8", "i64", "u64", "u16", "usize")
+        out.append(t.format(a=g.n(1, 9), b=g.n(1, 9), c=g.n(1, 5)).replace("TY", ty))
+    return out
+
+
 BARE = [f_written, f_names, f_assoc, f_arrays, f_drops, f_macros, f_pats, f_clos, f_flow2, f_items]
 FAMILIES = [f_int, f_float, f_pattern, f_closure, f_drop, f_generic, f_iter, f_slice, f_const, f_flow, f_fmt, f_ops, f_dyn, f_niche, f_coll, f_rc, f_text, f_opt, f_nums, f_order]
-MORE = [f_calls, f_breaks, f_constpat, f_statics]
+MORE = [f_calls, f_breaks, f_constpat, f_statics, f_unsz, f_late, f_impls]
 NAMES = [f.__name__[2:] for f in FAMILIES + BARE + MORE]
 
 HEAD = """#![allow(arithmetic_overflow, unconditional_panic, warnings)]

@@ -87,11 +87,18 @@
     (is (= :stopped (second (dg/verdict d r))))))
 
 (deftest preprocessor-panic
-  (let [r (read-one "pp-panic.c" :preprocess)
-        d (dg/analyze (slurp (str judge-dir "/pp-panic.c")))]
-    (is (= :crash (:status r)))
-    (is (str/includes? (:message r) "panic"))
-    (is (= :crash (second (dg/verdict d r))))))
+  ;; c-front-silent-1224: pp-panic.c's unterminated argument list, cc's panic before, is gcc's error now; the judge's word of a panic (what is
+  ;; left of them in C is a stack overflow) asked with a preprocessor that gives one
+  (let [d (dg/analyze (slurp (str judge-dir "/pp-panic.c")))
+        r (read-one "pp-panic.c" :preprocess)]
+    (is (= :read-error (:status r)))
+    (is (str/includes? (:message r) "unterminated argument list invoking macro 'F'"))
+    (is (= :extra (second (dg/verdict d r))))
+    (let [r (with-redefs [arbace.repr.c.pp/preprocess (fn [& _] {:panic true :errors [] :warnings ["panic: stack overflow"]})]
+              (read-one "pp-panic.c" :preprocess))]
+      (is (= :crash (:status r)))
+      (is (str/includes? (:message r) "panic"))
+      (is (= :crash (second (dg/verdict d r)))))))
 
 ;; finding 4: the runner's own failure (status 70 and its refusal line) is never the program's status
 
@@ -3368,10 +3375,11 @@
                            ;; c-options-1223: j1's text, emitted under -fgnu89-inline (gnu89: an inline definition not extern is external)
                            ["-fgnu89-inline" "k7.c" "inline int f (int x) { return __builtin_frobnicate (x); }\n"]]]
       (refused-as (build std nm (str text "int main (void) { return 0; }\n")) "__builtin_frobnicate" "f"))
-    ;; 854's review r4: the _chk family is refused too (musl has no __memcpy_chk)
+    ;; 854's review r4: the _chk family is refused too (musl has no __strcpy_chk), but memcpy's, memmove's, mempcpy's and memset's, built
+    ;; where gcc expands them (c-front-silent-1224, test/c/run/memory-checked.c)
     (refused-as (build "h.c" (str "int main (void) { char a[4], b[4] = \"abc\"; volatile int z = 0;"
-                                  " if (z) __builtin___memcpy_chk (a, b, 4, 4); return 0; }\n"))
-                "__builtin___memcpy_chk" "main")
+                                  " if (z) __builtin___strcpy_chk (a, b, 4); return 0; }\n"))
+                "__builtin___strcpy_chk" "main")
     ;; the small round's F9: musl's functions gcc has no builtin of (builtins.def) are no library builtins
     (doseq [[nm call] [["__builtin_dprintf" "__builtin_dprintf (1, \"x\")"] ["__builtin_vdprintf" "__builtin_vdprintf (1, \"x\", 0)"]
                        ["__builtin_reallocarray" "__builtin_reallocarray (0, 1, 1)"] ["__builtin_strcasestr" "__builtin_strcasestr (\"a\", \"a\")"]]]
@@ -3764,7 +3772,7 @@
     (put-files w {"f.c" (str "extern int no (void) __attribute__((weak)); int (*p) (void) = no; __attribute__((constructor)) static void a (void) { }\n"
                              "int main (void) { return no ? no () : 0; }\n")})
     (let [fr ((resolve 'arbace.c.build/unit-fragment) (run/read-unit h ["-std=gnu23"] w "f.c"))]
-      (is (= [:fns :sts :objs :fcands :weak-fns :cdtors] (vec (keys fr))))
+      (is (= [:fns :sts :objs :fcands :convs :weak-fns :cdtors] (vec (keys fr)))) ; (:convs, no's call: ci-call-types-1223)
       (is (= ["no"] (map #(second ((:fns fr) %)) (:weak-fns fr))))
       (is (= [:pass ""] (take 2 ((requiring-resolve 'arbace.kernel.llvm/fragment-judge) fr "f.c")))))
     ;; the objects' marks for the link (:weak :obj :tls :common :open :cx, c-real-1223) through it, one with more than eight keys too

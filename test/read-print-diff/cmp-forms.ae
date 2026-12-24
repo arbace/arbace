@@ -1,0 +1,24 @@
+;; cmp-forms.ae HERE DIR: the forms files under DIR named BASE__VARIANT.* (any extension, any depth), each variant's forms against
+;; BASE__orig's: their printing with metadata, the places (:line :column, a record's :line) left out. A row a file:
+;; BASE VARIANT ok|DIFF|SAME (the control not caught)|ok (differs)|ERR, then where the first difference is.
+(let [[here] *command-line-args*] (load-file (str here "/lex.ae")))
+(let [[here dir] *command-line-args*
+      drop [:line :column :end-line :end-column :file :source-span]
+      n (fn [xs] (meta-text (walk-m (fn [x] (cond (and (map? x) (contains? x :value)) (dissoc x :line :column) (and (map? x) (string? (:file x))) (dissoc x :file) :else x)) drop xs)))
+      rd (fn [^java.io.File f] (let [r (java.io.PushbackReader. (java.io.StringReader. (slurp f))) eof (Object.)]
+                                 (binding [*read-eval* false]
+                                   (loop [acc []] (let [x (read r false eof)] (if (identical? x eof) acc (recur (conj acc x))))))))
+      files (filter #(and (.isFile ^java.io.File %) (re-find #"__[a-z]+\." (.getName ^java.io.File %))) (file-seq (java.io.File. ^String dir)))
+      by (group-by #(second (re-find #"^(.*)__[a-z]+\." (.getName ^java.io.File %))) files)]
+  (doseq [[base fs] (sort-by key by)]
+    (let [vof #(second (re-find #"__([a-z]+)\." (.getName ^java.io.File %)))
+          o (first (filter #(= "orig" (vof %)) fs))
+          ot (when o (try (n (rd o)) (catch Throwable e nil)))]
+      (doseq [f (sort fs) :let [v (vof f)] :when (not= v "orig")]
+        (let [t (try (str/replace (n (rd f)) (str base "__" v) (str base "__orig")) (catch Throwable e (str "ERR " (.getMessage e))))
+              k (when (and ot (string? t)) (count (take-while true? (map = ot t))))]
+          (println (str/join "\t" [base v (cond (nil? ot) "no-orig" (str/starts-with? t "ERR ") t
+                                                (= ot t) (if (= v "control") "SAME (the control not caught)" "ok")
+                                                (= v "control") "ok (differs)" :else "DIFF")
+                                   (if (and k (not= ot t) (not= v "control")) (pr-str (subs ot (max 0 (- k 60)) (min (count ot) (+ k 60)))) "")
+                                   (if (and k (not= ot t) (not= v "control")) (pr-str (subs t (max 0 (- k 60)) (min (count t) (+ k 60)))) "")])))))))
