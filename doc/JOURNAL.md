@@ -3992,3 +3992,29 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Checks** on 0846be5430: compile check 6103 classes, 0 failed; 308 samples, their forms unmoved but concepts-table's (above); eight header samples the same with and without the memo, six as recorded; 257 g++.dg files, no row changed; the new samples equal g++ at -O0 and -O2.
 - **Not ruled**: a class never finished is asked anew each time. **Owed**: a constexpr variable's initializer is analyzed after the whole file, so a class counts as complete there before its definition (LIMITS.md, by cpp-requires-1224).
 - Read by a32a3ed09cf94c3da. On the merged head 2ed8f904fe: the compile check 6129 classes, 0 failed; asked-early, asked-early-2 and concepts-table as recorded; the 308 samples were not run again after the merge of main.
+
+## 2026-12-24 12:52 UTC: C programs: fallocate, copy_file_range and close_range (crt-files-1224)
+
+- **What:** three calls that answered ENOSYS. The first two are the host's calls on the descriptions' files; close_range works on the program's descriptors.
+- **Judged:** test/c/ci-run's file-ranges.c by ci and ahead of time, with its mutant; crt-diff's family `ranges`, 200 seeds equal to gcc's.
+- **Read by a9cec** with four programs of 220 lines beside gcc's static binary on this host (ci alone): results, errno, places and bytes equal: files grown, holes, collapsed and inserted ranges, mappings seen after each, deleted files, tmpfs, devices, overlaps, O_APPEND set later, four threads at once, descriptors 3 to ~0. What is missing is loud: memfd_create, fork, vfork, open file description locks.
+- **Met on the way, older, silent, to cure next:** close() of a dup keeps a POSIX lock that Linux drops at the close of any descriptor of the file; crt's dup shares one host descriptor. It matters only to another process.
+- **Considered:** copy_file_range as reads and writes, refused: overlaps, holes and errors would be ours to imitate. Not ruled: CLOSE_RANGE_UNSHARE beside other threads stays ENOSYS; sockets, epoll, eventfd and memfd_create stay out, the user's to decide.
+- **Record locks (crt-lock-close-1224), silent before:** POSIX drops a program's record locks on a file when it closes any descriptor of it; our dup shares the host's descriptor, so the close of a dup dropped nothing. After the program's first record lock, a close that leaves the host's descriptor open makes one more and closes it. The first form dropped the parent's locks at every posix_spawn (found by its reader): a child's closes, by file actions and at its end, end none of the parent's now. A wait in F_SETLKW whose descriptor another thread closed gives the lock back and answers EBADF. A child's addopen of the locked file is a named limit (doc/c/SPEC.md). Row: test/c/run/lock-close.c, by the interpreter and ahead of time, with its mutant. Read by a9cec03e3daf31580: its programs equal gcc's but for that limit.
+
+## 2026-12-24 12:55 UTC: C++: whom a friend declaration names (cpp-friends-1224)
+
+- **Wrong in silence before:** a friend was found by its name alone. Access was granted to another scope's class or function of the same name, or refused to the right one; inside a requirement or a concept that is a wrong answer without a word.
+- **Now** `friend class F;` with an unqualified name is looked up in the innermost enclosing namespace and its inline namespaces, never past it, and declares one there when there is none ([basic.lookup.elab]); a friend function is matched by its signature, a dependent decltype in it by its expression with the function's parameters by position, not by its text.
+- **Read twice by a32a3ed09cf94c3da:** the first reading found two silent losses of the branch itself (the lookup past the namespace; decltypes compared by their text), both cured in 16415a6c0b with five rows and two mutants. The second: 69 programs beside g++ 15.2 and clang++ 23, 25 of them on main too: no answer worse than main's, and ten of main's wrong grants right.
+- Run on the merged head (3f81cb30ba, main's struct cure in it): the 52 friend rows, ten friend samples, the compile check of sema and template, all passing; the whole sample list and g++.dg's lists run with the final proofs.
+- **Left, on main before too, for a later branch:** the heads of friend templates are not compared; `friend F;` where F is an int befriends a class F; `friend class F;` in a nested class befriends a later sibling; with O::F declared in the class, or F a base's member, the namespace's F is befriended as well. A decltype with a lambda or a fold in a function template's type is refused by name.
+- One value by the standard's text where the compilers differ (y2). Built as recommended, not ruled by the user.
+
+## 2026-12-24 12:57 UTC: The assembler's strings and characters by llvm-mc's rules (repr-asm-escapes-1224)
+
+- **Taken in silence before, refused now in llvm-mc 23.1.5's words:** an escape it does not know (`"\q"`, `"\a"`, a backslash before a new line) was taken as its character, `"\x"` without a digit as an x, and `'a` without its closing quote.
+- **Refused before, taken now:** a new line inside a string (llvm-mc keeps it and warns), and a macro whose unused body holds a bad literal: the lexer gives an error token, and only the statement that is read with it is refused.
+- Go's assembler (Plan 9), which shares the reader, keeps its own rules.
+- Found by silent-left-1224's table (a7ac022d4b38c86b0). Rows: test/asm/limits/data.tsv, 30 of them failing before on the three processors; each cure reverted alone fails its own rows. llvm-mc's own answers to the 20 programs, run on this host: every verdict and every byte as the rows expect. The round trip whole on the three processors (810, 444 and 807 files), all passing. Read by the main session.
+- Not run: amd64's run-check (the final proofs). Built as recommended, not ruled by the user.
