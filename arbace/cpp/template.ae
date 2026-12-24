@@ -5007,7 +5007,7 @@
                          ;; (a decltype in them whose operand does not analyze with every parameter bound is a failure too,
                          ;; though an alias like __void_t drops it: sema/*decltype-failed*, cpp-s2)
                          (let [failed (atom false)]
-                           (when-let [sub (try (binding [sema/*decltype-failed* failed sema/*asker-fn* (when-not (sema/checking?) {})]
+                           (when-let [sub (try (binding [sema/*decltype-failed* failed sema/*asker-fn* (when-not (sema/checking?) {}) sema/*cx-partial-subst* true]
                                                  (partial-args (bind-scope (:scope pt) (:params pt) ded nil) (:tmpl pt) (:forms pt)))
                                                (catch arbace.lang.ExceptionInfo _ nil))]
                              (and (or (not @failed) (dependent? ded)) (= (canonical sub) (canonical args)))))))
@@ -5038,7 +5038,7 @@
                 failed (atom false)
                 sfail (atom false)
                 sub (when-not (dependent? ded)
-                      (try (binding [sema/*decltype-failed* failed]
+                      (try (binding [sema/*decltype-failed* failed sema/*cx-partial-subst* true]
                              (partial-args (bind-scope (:scope pt) (:params pt) ded nil) (:tmpl pt) (:forms pt)))
                            (catch arbace.lang.ExceptionInfo e
                              (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "partial sure-miss? substitution:" (ex-message e))))
@@ -6227,12 +6227,20 @@
                                 pre-s (if (and (str/includes? (str pre2) "<") (> (count (str pre2)) (count (str (second pre))))) pre2 (second pre))]
                             [(second m) (str (if (sema/checking?) (str/replace (or pre-s "") #"\s" "") (str/triml (str/replace (or pre-s "") #"\s*::\s*" "::"))) (second m) (subs t i)) nested])))))))))))
 
+(defn- macro-qualifier?
+  "cpp-checker-right-2-1224, the checker: whether a member's qualifier after preprocessing (:_qual) names a word the source's text before
+  its name lacks, a macro written there: partial-members.cpp's `H<NSM Ve<bool, A>>::operator()` of `#define NSM N1::`, whose
+  definition the primary template's instances had been given, `Ve<bool, Ve<int>>` then instantiated for H<Ve<int>>."
+  [n]
+  (let [ws #(set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str %)))]
+    (boolean (seq (remove (ws (sema/text-before-name n)) (ws (:_qual n)))))))
+
 (defn- ool-qualifier
   "ool-qualifier* of the parser's tokens of the qualifier, after macro expansion (:_qual, the code generator's), or of the source's text:
   <vector>'s `hash<_GLIBCXX_STD_C::vector<bool, _Alloc>>::operator()` named no partial specialization by its text, and the primary template's
   instances were given it (cpp-headers-2-1224); `int NS A<T>::f()`, `int BP::g()` of macros named none at all (cpp-headers-3-1224)."
   [n]
-  (or (when (and (not (sema/checking?)) (:_qual n)) (ool-qualifier* n (:_qual n)))
+  (or (when (and (or (not (sema/checking?)) (macro-qualifier? n)) (:_qual n)) (ool-qualifier* n (:_qual n)))
       (ool-qualifier* n (sema/text-before-name n))))
 
 (defn- class-key-scope
