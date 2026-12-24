@@ -4886,6 +4886,25 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   matched `K::R` as the other arm), and codegen stopped at an exhaustive `match` of two arms one of which is -1.
   The judge: `bin/rust-front dup-check`, test/rust/front/dup/refused-class.rs, each code's smallest program with rustc's code at its line, and
   accepted-class.rs, what is near and valid; probes b126 to b130 (c2r_mutability_controls).
+- **What rustc takes and the front did not** (rust-takes-1224): 294 smallest right programs, from the Rust reference section by section and core's and
+  alloc's common methods, each taken and run by the pinned rustc; the front's MIR of each body beside rustc's (`rust-front mir-diff`).
+  *Wrong answers cured*: a constant as a pattern in a format macro's argument was a binding, always taken (`println!("{}", match n { A => 1, _ => 0
+  })`); a name the format string captures was found by its text, so a macro's own `t` was printed for the program's; the second of two `impl Trait`
+  parameters of one bound was the first; a field after `..` had the type of the field at its place in the text; an `async fn` was a function of its written
+  type (now refused by name); a trait's more special impl was taken though its argument was still open and the other impl's
+  clauses do not hold there (`[v, w].join(&0)`, `<&[T; N]>::try_from`).
+  *Refused, now taken*: what diverges without a statement of type `!` (`{ return 1; 2 };`, `drop(return 1);`, FnCtxt::diverges); a `$b:block` where
+  the grammar wants a block, `$s:stmt`; `module_path!`, `option_env!`; std's prelude functions in a macro's argument in a module; `Reverse(1)` and
+  `Into::<T>::into(x)` there; an associated function without `self` in the way of a method behind a deref (`cell.borrow().map(f)`); an array's length by its
+  pattern; `core::primitive`; core's const integer methods and std's float constants in a constant, a length and a pattern.
+  *Taken, now refused*: a `let .. else` whose `else` goes on (E0308); a number's operator with an operand of type `!` (E0277).
+  **Left, by name**: *stopped*: `async`, `.await` and async blocks; `Box<dyn Error>::downcast` and its kin (alloc's impls of core's
+  `dyn Error`, which the interface lacks); a `#![feature(trait_alias)]` alias in scope opens every trait (E0034 where two have the name).
+  *Not rustc's MIR, the same meaning*: a temporary's number in an if-let guard and a storage mark in a let chain; no cast where a `*mut` is
+  compared with a `*const` of a number whose type is told later; a needless drop
+  of a std type whose private field's type the interface lacks (`Split<'_, F>`, hash_map's `Entry`); a lint's scope; the texts `kore::` of a renamed crate and
+  `<&A as PartialEq<&A>>`.
+  The judge: accepted-class.rs's accepted-takes, refused-class.rs, probes b150 and b151.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
