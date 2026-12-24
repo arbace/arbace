@@ -649,3 +649,52 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   formatter's `display-condition`) saves and restores the outer one's cut, so both are cut. Named limit: a continuation captured
   inside a formatter is one-shot as every nested run's is (re-entering it after the report has given its text loses that
   report's text).
+- scheme-ports-1223, row `si/ports-look` (ports-look.chez, Chez 10.3.0's run of a systematic look at ports): `transcoded-port`
+  gives a new port over the bytes of the one it wraps and closes that one, as Chez's (`port-closed?` of it `#t`), so reads,
+  `read`, positions and every eol style and error mode work through it, and a bytevector output port's extractor gives what was
+  written through it (the read of a transcoded port named above as a limit is cured; A3). `unget-char` and `unget-u8` step the
+  port back over the last item read, the item given unused, as Chez's input index (an end of file pushed back is still read
+  first; the console keeps the item given). `port-closed?` is Chez's. A custom port's `read!` error names the caller (`get-char`),
+  and `get-output-string` of another port and the many-values error carry `&format`: the first's message Chez's control string
+  (`~s is not a string output port`), the second's made before the condition (`returned 2 values to single value return
+  context`, no irritants; Chez's run of `si/complex`). Named limits, the row holding si's line: an encoding error under error
+  mode `raise` comes at `put-string` (Chez buffers and raises at `flush-output-port`), `(eol-style bogus)`'s syntax error carries
+  `&who` and `&trace` besides Chez's `&syntax` and `&message`, and `read`'s error on a transcoded port names a character position
+  (`at char 3`) where Chez names a byte position (`before file-position 5 ...; the character position might differ`, `si/sfmt-cure`).
+- scheme-ports-1223, round 2, row `si/ports-look2` (ports-look2.chez): output through a transcoded port at each eol style,
+  positions, transcoded file ports and decoding errors are Chez's; a utf-8 sequence the end of the bytes cuts short is one bad
+  character (one replacement), and `read-char`'s decoding error after a `get-char` names `get-char` (below). Its two named
+  limits (D3, `port-position` after a decoding error; D5, `get-string-all` after one) are cured by row `si/ports-q4`'s buffer
+  (below), and the golden is Chez's run whole.
+- SFX1 (row `si/ports-formatter-handlers`, a user formatter, the golden si's): the formatter runs with no handlers, and a frame
+  under its run gives the program's back, so a continuation captured in the formatter and entered after the report finds them
+  (before, the rest of `display-condition`'s continuation ran with none).
+- `parameterize` of `current-output-port`, `current-input-port` and `current-error-port` (row `si/ports-param`, ports-param.chez):
+  SRFI 39's `dynamic-bind` (scheme/lib/srfi/%3a39/parameters.sls) swaps a parameter it did not make in and out as Chez's
+  `parameterize` does, the parameters it makes still bound by its cells. Named limit: si has no `set-timer`, and its
+  `timer-interrupt-handler` is a parameter nothing calls; `watchdog`, psyntax's own name in `(psyntax system $all)` for the mats'
+  harness, does not fire in a tight named let whose body sets a variable (it fires in one that does not).
+- `si/complex`'s `(angle 1.0)` stays `0.0` under `(rnrs)` where Chez's run at the pin gives `0`: the user's decision of 2026-11-22
+  (SCS4 (d), doc/scheme/SCHEME-SURVEY.md), R6RS's answers for `(rnrs)`, Chez's exact `0` for `(chezscheme)`'s `angle`.
+- Row `si/ports-q3` (ports-q3.chez, a80665d's questions run on Chez at the pin): `parameterize` takes its bindings in order on
+  entry and on exit, a made parameter's at its turn, and a swap that raises leaves those before it in place, undoing nothing
+  (`((p 3) (current-output-port 5))` leaves `p` 3, the other order 1; `((current-output-port o4) (current-output-port o5))`
+  writes to `o5`). A utf-8 sequence cut short, at the end or by a byte that cannot follow, is one replacement (its maximal
+  subpart: `E2 82 42` is U+FFFD then `B`, `E2 82 E2 82` two). A decoding error names the read that first decoded the port (Chez
+  decodes its buffer at once: a first `read-char`, `peek-char` or `lookahead-char` names itself, `get-char` then `read-char`
+  names `get-char`). `unget-char` of a character after an ungot end of file drops it and steps back (`"ab"` at its end: `#\b`,
+  then the end); after an end reached past ignored bytes, `unget-char` is `cannot unget`.
+- Row `si/ports-q4` (ports-q4.chez, a80665d's PQ1 to PQ6 run on Chez at the pin, the golden Chez's run whole), correcting the
+  bullet above where they differ. `parameterize` swaps as Chez's does, on entry and on exit alike: every binding's value read
+  first, then every binding set in its order, then the values read kept for the next swap (`((current-output-port o4)
+  (current-output-port o5))` leaves the console; an exit whose second swap raises has restored the first). A parameter
+  `make-parameter` made has its converter run at its turn, after the swaps before it (`((current-output-port o2) (g 'bad))`
+  leaves `o2`), its binding put on at its turn on entry and taken off at its turn on exit. Under error mode `raise` a decoding
+  error is Chez's buffer's: the read that fills the buffer raises it, naming itself (`read` names `read-char`), the
+  characters decoded before it are dropped, and its bad bytes are consumed, so the next read goes on after them (`41 E2 82 42`:
+  the first `get-char` raises; `FF 41`: a raising `peek-char`, then `#\A`). si's buffer is 1024 characters committed from the
+  read that began it, scanned as far for an error; Chez's own size is unknown here (the probe shows only that it is under
+  20000; built as recommended, not ruled by the user). An end of file read or peeked on a decoded port leaves nothing to step
+  back over (`unget-char` then: `cannot unget`). A bad utf-8 sequence is Chez's: a lead byte `C2` to `F4` and the continuation
+  bytes that follow it up to its length, one replacement whether cut short or whole and refused (`E0 80`, `ED A0 80`, `F4 90 80
+  80` one; `C0 80` and `F5 80` two).

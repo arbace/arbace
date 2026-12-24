@@ -5,6 +5,7 @@
 # the list), a listed one the source lacks, and a mention of the control the reader's patterns do not read (the reader's own
 # test). Seconds, no executable, no tool run (the tools' host is a stub that says it ran).
 # Usage: test/gate/control-lists-test.bash
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}
@@ -32,7 +33,7 @@ done
 # the scratch tree: bin/ and the sources, fresh for each mutant
 S=$T/tree
 fresh() {
-  rm -rf "$S"; mkdir -p "$S"; cp -r "$here/bin" "$S/"; : > "$S/VERSION"
+  rm -rf "$S"; mkdir -p "$S/bin"; cp -r "$here/bin/lib" "$S/bin/"; : > "$S/VERSION"
   local f; for f in $srcs; do mkdir -p "$S/$(dirname "$f")"; cp "$here/$f" "$S/$f"; done
 }
 # NAME VERB WANT FILE EDIT...: FILE of the tree edited by sed (EDIT) must make VERB's comparison fail with the line WANT

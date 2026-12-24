@@ -8,6 +8,7 @@
 #    run every control's subject must be in it
 # Seconds, no build, no gate run. Steps: llvm-essential (bin/llvmi check --essential), llvmi-check, llvmi-aot.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}

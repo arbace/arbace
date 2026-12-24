@@ -95,29 +95,29 @@
     fxnonpositive? subst substq substv subst! substq! substv! remq! remv! remove! call/1cc exclusive-cond define-values
     interaction-environment transcoder? unget-u8 unget-char port-has-port-length? port-has-set-port-length!?
     port-has-port-nonblocking?? port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking?
-    set-port-nonblocking! machine-type threaded? -1+ logior logtest logbit? logbit1 logbit0 isqrt flonum->fixnum fx+/wraparound
-    fx-/wraparound fx*/wraparound fxsll/wraparound fxlogior fxlogtest fxlogbit? fxlogbit1 fxlogbit0 flnonpositive? flnonnegative?
-    conjugate magnitude-squared sinh cosh tanh asinh acosh atanh hashtable-values hashtable-cells $hashtable-cells weak-cons
-    ephemeron-cons weak-pair? ephemeron-pair? fxpopcount fxpopcount16 fxpopcount32 make-weak-eq-hashtable make-weak-eqv-hashtable
-    make-ephemeron-eq-hashtable make-ephemeron-eqv-hashtable make-weak-hashtable make-ephemeron-hashtable hashtable-weak?
-    hashtable-ephemeron? eq-hashtable-ref eq-hashtable-set! eq-hashtable-contains? eq-hashtable-delete! eq-hashtable-update!
-    eq-hashtable-weak? eq-hashtable-ephemeron? putprop getprop remprop merge! format-condition? make-format-condition
-    assertion-violationf immutable-string? mutable-string? immutable-vector? mutable-vector? immutable-bytevector?
-    mutable-bytevector? string->immutable-string vector->immutable-vector bytevector->immutable-bytevector string-append-immutable
-    immutable-vector immutable-vector-copy vector-copy vector-append immutable-vector-append vector-set/copy
-    immutable-vector-set/copy vector-set-fixnum! string-copy! substring-fill! bytevector->s8-list s8-list->bytevector
-    bytevector-s24-ref bytevector-u24-ref bytevector-s40-ref bytevector-u40-ref bytevector-s48-ref bytevector-u48-ref
-    bytevector-s56-ref bytevector-u56-ref bytevector-s24-set! bytevector-u24-set! bytevector-s40-set! bytevector-u40-set!
-    bytevector-s48-set! bytevector-u48-set! bytevector-s56-set! bytevector-u56-set! fxvector flvector make-fxvector make-flvector
-    fxvector? flvector? list->fxvector list->flvector fxvector-length flvector-length fxvector-ref flvector-ref fxvector-set!
-    flvector-set! fxvector->list flvector->list fxvector-copy flvector-copy fxvector-fill! flvector-fill! top-level-bound?
-    top-level-value set-top-level-value! define-top-level-value scheme-environment load console-output-port console-input-port
-    console-error-port trace-output-port with-input-from-string char-ready? directory-separator directory-separator?
-    timer-interrupt-handler keyboard-interrupt-handler collect collect-request-handler collect-maximum-generation
-    collect-trip-bytes collect-generation-radix collect-notify bytes-allocated disable-interrupts enable-interrupts optimize-level
-    debug-level enable-unsafe-application enable-unsafe-variable-reference enable-type-recovery print-radix print-gensym
-    print-length print-level print-brackets print-vector-length make-record-type define-record type-descriptor
-    csv7:record-field-accessor csv7:record-field-mutator csv7:record-field-mutable? csv7:record-type-field-names
+    set-port-nonblocking! port-closed? machine-type threaded? -1+ logior logtest logbit? logbit1 logbit0 isqrt flonum->fixnum
+    fx+/wraparound fx-/wraparound fx*/wraparound fxsll/wraparound fxlogior fxlogtest fxlogbit? fxlogbit1 fxlogbit0 flnonpositive?
+    flnonnegative? conjugate magnitude-squared sinh cosh tanh asinh acosh atanh hashtable-values hashtable-cells $hashtable-cells
+    weak-cons ephemeron-cons weak-pair? ephemeron-pair? fxpopcount fxpopcount16 fxpopcount32 make-weak-eq-hashtable
+    make-weak-eqv-hashtable make-ephemeron-eq-hashtable make-ephemeron-eqv-hashtable make-weak-hashtable make-ephemeron-hashtable
+    hashtable-weak? hashtable-ephemeron? eq-hashtable-ref eq-hashtable-set! eq-hashtable-contains? eq-hashtable-delete!
+    eq-hashtable-update! eq-hashtable-weak? eq-hashtable-ephemeron? putprop getprop remprop merge! format-condition?
+    make-format-condition assertion-violationf immutable-string? mutable-string? immutable-vector? mutable-vector?
+    immutable-bytevector? mutable-bytevector? string->immutable-string vector->immutable-vector bytevector->immutable-bytevector
+    string-append-immutable immutable-vector immutable-vector-copy vector-copy vector-append immutable-vector-append
+    vector-set/copy immutable-vector-set/copy vector-set-fixnum! string-copy! substring-fill! bytevector->s8-list
+    s8-list->bytevector bytevector-s24-ref bytevector-u24-ref bytevector-s40-ref bytevector-u40-ref bytevector-s48-ref
+    bytevector-u48-ref bytevector-s56-ref bytevector-u56-ref bytevector-s24-set! bytevector-u24-set! bytevector-s40-set!
+    bytevector-u40-set! bytevector-s48-set! bytevector-u48-set! bytevector-s56-set! bytevector-u56-set! fxvector flvector
+    make-fxvector make-flvector fxvector? flvector? list->fxvector list->flvector fxvector-length flvector-length fxvector-ref
+    flvector-ref fxvector-set! flvector-set! fxvector->list flvector->list fxvector-copy flvector-copy fxvector-fill!
+    flvector-fill! top-level-bound? top-level-value set-top-level-value! define-top-level-value scheme-environment load
+    console-output-port console-input-port console-error-port trace-output-port with-input-from-string char-ready?
+    directory-separator directory-separator? timer-interrupt-handler keyboard-interrupt-handler collect collect-request-handler
+    collect-maximum-generation collect-trip-bytes collect-generation-radix collect-notify bytes-allocated disable-interrupts
+    enable-interrupts optimize-level debug-level enable-unsafe-application enable-unsafe-variable-reference enable-type-recovery
+    print-radix print-gensym print-length print-level print-brackets print-vector-length make-record-type define-record
+    type-descriptor csv7:record-field-accessor csv7:record-field-mutator csv7:record-field-mutable? csv7:record-type-field-names
     csv7:record-type-field-decls csv7:record-field-accessible? csv7:record-type-descriptor csv7:record-type-name
     csv7:record-type-symbol $record-type-descriptor $record-type-field-names cflonum? cfl+ cfl- cfl* cfl/ cfl= cfl-real-part
     cfl-imag-part cfl-conjugate cfl-magnitude-squared fl-make-rectangular gensym? enable-cp0 run-cp0 $suppress-primitive-inlining

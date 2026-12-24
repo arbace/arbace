@@ -2,6 +2,7 @@
 # ci's check --aot under CI_AOT_NODES=1 fails when the interpreted runs' judge fails (fail-open-1222, main's review, finding 4: the
 # interpreted judge's status was dropped, the compiled judge's alone the step's). The script's judging tail run alone with a stub
 # arbace_tool: each judge failing in turn, and both passing. No program run.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
