@@ -2050,6 +2050,54 @@
                     (some type-why (concat (sort-by str (keys types)) (sort-by pr-str @aggs)))
                     (some stride-why (sort-by pr-str @strides))))))
 
+(defn space-differs
+  "Why the module's address spaces are not ci's, a phrase with the data layout dl after it, or nil (llvm-direct-real-1223, a300's
+  D2, a reader's D2a-d and AS1; one function for both roads since llvm-composed-layout-1224, where the composed one took them):
+  an address space's pointer size and index width (pN:SIZE:ABI[:PREF[:IDX]], p and p0 address space 0's, IDX the size when
+  absent; the last spec of an address space wins, as LLVM's; one with none takes address space 0's, 64 without), read from the
+  data layout whatever it is, clang's own included (x86-64's p270 and p271, __ptr32's 32-bit pointers). Not ci's: an address
+  space other than 0 that the module names, in a pointer type or an `:addrspace` attribute (a global's, a function's, a
+  call's), whose pointers are not 64 bits wide (ci's every pointer is; address space 0's size is layout-differs'), one named
+  symbolically (addrspace(\"A\"), repr/llvm's string) that the layout's A, G or P does not resolve, and an address space whose
+  index width is not 64 that a getelementptr's base or a ptrtoaddr's operand is in (LLVM computes the gep's offset at that
+  width, truncated and sign-extended, and ptrtoaddr's result that wide; ci at 64)."
+  [forms dl]
+  (let [specs (reduce (fn [m s]
+                        (if-let [[_ as size _ _ _ idx] (re-matches #"p([0-9]*):([0-9]+):([0-9]+)(:([0-9]+))?(?::([0-9]+))?" s)]
+                          (assoc m (if (= "" as) 0 (Long/parseLong as))
+                                 [(Long/parseLong size) (Long/parseLong (or idx size))])
+                          m))
+                      {} (if dl (str/split dl #"-") []))
+        spec (fn [as] (get specs as (get specs 0 [64 64])))
+        unknown (volatile! nil)
+        sp (fn [v] (or (dl-space dl v) (do (vswap! unknown #(or % v)) 0)))
+        spaces (fn spaces [x] (cond (= 'ptr x) #{0}
+                                    (and (seq? x) (= 'ptr (first x)) (or (integer? (second x)) (string? (second x)))) #{(sp (second x))}
+                                    (coll? x) (reduce into (into #{} (keep (fn [[k v]] (when (and (= :addrspace k) (or (integer? v) (string? v))) (sp v))))
+                                                                 (partition 2 1 x))
+                                              (map spaces x))
+                                    :else #{}))
+        ptr-type? (fn [t] (let [e (if (and (seq? t) (= 'vector (first t))) (last t) t)]
+                            (or (= 'ptr e) (and (seq? e) (= 'ptr (first e))))))
+        ;; a gep's base (its first operand [TYPE VALUE] of a pointer type: the source element type is no operand, D2d) and a
+        ;; ptrtoaddr's operand
+        indexed (reduce into (sorted-set)
+                        (for [x (tree-seq coll? seq forms) :when (seq? x)]
+                          (case (first x)
+                            getelementptr (if-let [b (first (filter #(and (vector? %) (= 2 (count %)) (ptr-type? (first %))) (rest x)))]
+                                            (spaces (first b)) #{})
+                            ptrtoaddr (spaces (second x))
+                            #{})))
+        all (spaces forms)
+        wide (first (filter #(and (not= 0 (long %)) (not= 64 (long (first (spec %))))) (sort all)))
+        narrow (first (filter #(not= 64 (long (second (spec %)))) indexed))
+        in (if dl (str " (the data layout " dl ")") " (no data layout)")]
+    (cond
+      @unknown (str "the address space " (pr-str @unknown) in)
+      wide (str "a pointer of " (first (spec wide)) " bits in address space " wide in)
+      narrow (str "a pointer's index width of " (second (spec narrow)) " bits"
+                  (when-not (zero? (long narrow)) (str " in address space " narrow)) in))))
+
 (defn- layout-neutral?
   "Whether the module's forms observe nothing in which data layout dl lays out otherwise than x86-64's (layout-differs)."
   [forms types ^String dl]
@@ -2162,6 +2210,9 @@
               (when-let [why (layout-differs forms types dl)] (refuse :datalayout why " (the data layout " dl ")"))
               (refuse :datalayout "the data layout " dl)))
         _ (when-let [why (missing-layout forms dl)] (refuse :datalayout why))
+        ;; (llvm-composed-layout-1224: an address space's pointer size or index width, whatever the layout, clang's own included,
+        ;; as the direct road asks it; the lowering had taken them, ci computing at 64 bits)
+        _ (when-let [why (space-differs forms dl)] (refuse :datalayout why))
         ;; another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's
         ;; 24 bytes (gp_offset 48, fp_offset 176, the overflow area, the save area; above), which no type shows, so a module of another
         ;; triple that starts, copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads

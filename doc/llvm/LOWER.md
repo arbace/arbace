@@ -292,6 +292,8 @@ Since small-tails (2026-11-21; doc/llvm/LLVM-CROP-SURVEY.md, "As built: small-ta
   triple is not x86_64's: refused by name then (`missing-layout`, llvm-tri-i686.ll). The operand bundles taken are those that
   change nothing a run observes (deopt, funclet, the assume bundles, convergencectrl); every other is refused by name, kcfi
   among them (its check traps on a type mismatch, which neither road makes; llvm-bundle-kcfi.ll), and gc-live.
+  An address space's pointer size and index width are asked by both roads whatever the layout, clang's own included
+  (`space-differs`; llvm-composed-layout-1224: the lowering had asked them only of another layout, and never the index width).
 
 For both: **blockaddress** is a token, `(void *)(unsigned long)N` with N distinct for each (function, block) of the module, and
 **indirectbr** a `switch` over its destinations' tokens (`default` traps): LangRef lets a block's address only be compared, stored
