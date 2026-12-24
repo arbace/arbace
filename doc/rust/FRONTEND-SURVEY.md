@@ -9486,3 +9486,41 @@ printer, `arbace/rust/front/ast_pretty.ae`; an item in a block and inline assemb
 `break` with one function and another with a second is E0308 in rustc and taken here; two `return`s of two functions in a closure with
 no written type merge to the first; a path of core's in MIR's text is `std::rt::panic_fmt` where rustc, in a program that names `core::`
 itself, writes core's.
+
+## As built: where the front went on without knowing (rust-silent-1224)
+
+A reading of `arbace/rust/front/` and the lowering for each place where the front met something it did not know, or knew wrong, and went on
+with a default instead of refusing by name: 59 places, 15 of them wrong answers with no word, each shown by a smallest program against the pinned
+rustc. The cures, each with a row that failed first and a planted fault that must be seen again:
+
+| What went on in silence | What it does now | Row, fault |
+|---|---|---|
+| a drop whose glue has no symbol became a goto: the destructor did not run | refused by name, "the drop glue of a G<three(4)>: why" (the smallest program's type has a const fn's loop for an argument) | b144; rf-no-glue |
+| a negative discriminant compared as signed with MIR's unsigned value: the variant left over was not dropped | `typeck/switch-values`; a switch to no variant's value throws | b140, `quiet::e1`; rf-signed-switch |
+| a constant struct of one field kept its field's size: an array of them was read past the global | padded to its own layout; refused without one | b143; rf-one-field |
+| a private field of an autoderef step hid the field meant (`b.0` of a `Box<(A, B)>`) | passed over (check_field); E0616 where no step has another | b145, `quiet::h1`; rf-private-fields |
+| `align(0x10)`, `packed(0x2)`, `align(1_6)` read as no attribute; of two aligns the first | the integer as Rust writes it; the greatest (`packed`: the least) | b141; rf-repr-decimal, rf-repr-first |
+| a packed struct's field dropped where it lies, its destructor given an unaligned `&mut` | AddMovesForPackedDrops, a port | b142, `quiet::p2`; rf-packed-drops |
+| a closure captured an unaligned field of a packed struct | restrict_repr_packed sees the attribute | `quiet::r1`; rf-packed-capture |
+| a derive on a packed struct took a reference to the field | `&{ self.0 }`, as rustc's derives | `quiet::<impl ..>`; rf-derive-packed |
+| the crate's own `size_of` in a length was core's | asked of the resolution; an own const fn of one expression in a length has its value, another is refused by name | b147, `quiet::c5`; rf-any-size-of |
+| a bound nested deeper than 8, and autoderef past 8 steps, answered "no" | rustc's recursion limit, 128; a question within itself is the cycle; past the limit E0055, a search given up refused | `quiet::d1`; rf-depth-8 |
+| a closure under `F: Cb`, `trait Cb: Fn(..)`, called as a value of unknown type | its signature by the supertraits | b146, `quiet::b1`; rf-fn-supertrait |
+| a C string's `\u{..}` and its characters past U+FFFF | their UTF-8 | `quiet::c1`; rf-c-units |
+| `b'7'` in a length was 7 | a byte's or a character's value | `quiet::c3`; rf-digit-byte |
+| a type nobody could tell went on as a type | refused by name where a run has no record | dup-check's programs |
+| `offset_of!` of a field that is not there gave the offset of the one before | E0609 | as above |
+| a callee without a signature was safe | refused by name | as above |
+| two allocations with one 32-bit hash were one | refused by name | rf-one-hash |
+
+With them, in rust-refuse-2-1223's checks: E0793 by a field's layout, a parameter's too (heads alone were known), E0588 at any depth, E0370 of a
+`usize` and of `u64::MAX`, E0053 of a function's `unsafe`, and E0004 of `0..=usize::MAX` (no literal range ends a `usize`) and of an
+arm left out behind a reference (`match r { Ok(v) => .. }`, r: `&Result<u8, Infallible>`: rustc's place validity).
+Their judge: test/rust/front/dup/silent.rs, each line as the pinned rustc has it.
+
+**Left, each with its reason.** An operand without a value is written as undefined bits (codegen `ret`, `aggregate-into!`): right for a
+`MaybeUninit` never written, and the two are not told apart there. The 8 rounds of `solve-obligations!`: no program shows a ninth. A library's
+inline const that only asserts is not evaluated.
+
+DECISION (not ruled): where rustc has an error's code and the front meets the same program by another road, the front's words may be its
+own gap's (`an expression without a type`), not rustc's code.
