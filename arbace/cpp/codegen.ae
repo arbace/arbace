@@ -1303,16 +1303,25 @@
         bd (.abs bd)]
     (if (zero? (.signum bd))
       (format "f0x%04X%016X" sign 0)
-      (let [;; 2^e <= bd < 2^(e+1): from log10(bd) in [precision - scale - 1, precision - scale), then corrected
-            e (loop [e (long (Math/floor (* (- (.precision bd) (.scale bd) 1) 3.321928094887362)))]
-                (cond (neg? (.compareTo bd (times2 java.math.BigDecimal/ONE e))) (recur (dec e))
-                      (>= (.compareTo bd (times2 java.math.BigDecimal/ONE (inc e))) 0) (recur (inc e))
-                      :else e))
+      (let [;; 2^e <= bd < 2^(e+1): from log10(bd) in [precision - scale - 1, precision - scale), then corrected; (a9a3's F1) an
+            ;; estimate far beyond the range clamped before any power of two is built, the infinity or the signed zero APFloat gives
+            ;; (1e100000L had built 2^332000 and more, gen out of memory)
+            e0 (long (Math/floor (* (- (.precision bd) (.scale bd) 1) 3.321928094887362)))
+            e (cond (> e0 16400) 16400
+                    (< e0 -16470) -16470
+                    :else (loop [e e0]
+                            (cond (neg? (.compareTo bd (times2 java.math.BigDecimal/ONE e))) (recur (dec e))
+                                  (>= (.compareTo bd (times2 java.math.BigDecimal/ONE (inc e))) 0) (recur (inc e))
+                                  :else e)))
             rnd (fn [^long k] (.toBigInteger (.setScale (times2 bd k) 0 java.math.RoundingMode/HALF_EVEN)))]
-        (if (< e -16382)
+        (cond
+          (>= e 16400) (format "f0x%04X%016X" (bit-or sign 0x7FFF) (.shiftLeft java.math.BigInteger/ONE 63))
+          (<= e -16470) (format "f0x%04X%016X" sign 0)
+          (< e -16382)
           ;; a denormal: the significand bd * 2^(16382 + 63), exponent field 0; rounded up to 2^63, the least normal (field 1)
           (let [^java.math.BigInteger m (rnd (+ 16382 63))]
             (format "f0x%04X%016X" (bit-or sign (if (>= (.bitLength m) 64) 1 0)) m))
+          :else
           (let [^java.math.BigInteger m (rnd (- 63 e))
                 [m e] (if (>= (.bitLength m) 65) [(.shiftRight m 1) (inc e)] [m e])]
             (if (> (long e) 16383)

@@ -1166,7 +1166,11 @@ bit-fields is refused by name too (cpp-silent-1224; before, laid out by the Itan
 bit-fields it is taken, laid out by the Itanium rules. A call of a function declared with GNU's `error` attribute is refused by name
 (cpp-silent-1224) except in code no execution reaches: `if (0)`, a constant's `if (b)`, `while (false)` and after a `return`, all four
 taken as g++ 15.2 takes them (clang++ 23 refuses the constant's `if (b)`, so there the route is narrower than clang's refusal); built
-as recommended, not ruled by the user.
+as recommended, not ruled by the user. Of an explicit specialization, the attribute of an earlier declaration holds at its definition
+(`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
+"duplicate case value" or, the later label a GNU range, "duplicate (or overlapping) case value". `__builtin_add_overflow` and its
+siblings over `__int128` operands or results, which g++ and clang take, are refused by name, a stated limit (operands and results
+of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses and clang takes, is refused too, as is an enumeration's.
 
 ## 16. Coverage
 

@@ -21169,6 +21169,32 @@
                 nil)))
           :else nil)))))
 
+;; (a9a3's N1, cpp-silent-1224: [stmt.switch]/2, no two case constants of a switch the same value, GNU's ranges each a span of
+;; them -- the GCC 15.2 manual's "Case Ranges": an overlap g++'s error; before, through gen to ci's check of the lowered C)
+(defn- switch-labels
+  "The [lo hi] spans of the case labels of a switch's body, not those of a switch nested in it."
+  [s]
+  (cond
+    (map? s) (case (:s s)
+               :switch []
+               :case (into (let [lo (:v s) hi (or (:hi s) (:v s))] (if (and (number? lo) (number? hi)) [[lo hi]] []))
+                           (switch-labels (:body s)))
+               (into [] (mapcat switch-labels) (vals s)))
+    (sequential? s) (into [] (mapcat switch-labels) s)
+    :else []))
+
+(defn- overlapping-case
+  "The first two labels of the spans (in source order) that share a case constant, as g++ words it by the later one: a single
+  value's \"duplicate case value\", a range's \"duplicate (or overlapping) case value\"; nil when none (an empty range, LO > HI,
+  holds none)."
+  [spans]
+  (let [ss (sort-by (comp first second) (filter (fn [[_ [lo hi]]] (<= lo hi)) (map-indexed vector spans)))]
+    (some (fn [[[i [_ h1]] [j [l2 _]]]]
+            (when (<= l2 h1)
+              (let [[_ [lo hi]] (nth (vec (map-indexed vector spans)) (max i j))]
+                (if (= lo hi) "duplicate case value" "duplicate (or overlapping) case value"))))
+          (partition 2 1 ss))))
+
 (defn- cond-of [ctx n]
   (to-bool (analyze ctx n)))
 
@@ -21698,9 +21724,12 @@
                                     (every? #(let [g (fnd %)] (and (:explicit g) (:explicit-sure g))) (conv-fns (class-id (:ty e)))))
                            (fail :decomp "switch quantity not an integer"))
                        e (bf-operand e)
-                       pt (promote-type (:ty e))]
+                       pt (promote-type (:ty e))
+                       body (stmt (block-ctx c) (second ks))
+                       _ (when-not (checking?)
+                           (when-let [w (overlapping-case (switch-labels body))] (fail :stmt w)))]
                    {:s :block :items (vec (concat (when init [init])
-                                                  [{:s :switch :e (convert-scalar e pt false) :ty pt :body (stmt (block-ctx c) (second ks))}]))})
+                                                  [{:s :switch :e (convert-scalar e pt false) :ty pt :body body}]))})
     ;; (cpp-silent-1224: GNU's case range `case LO ... HI:`, the parser's [LO HI STMT], :hi its upper bound; before, HI was taken
     ;; for the statement and the statement dropped -- the GCC 15.2 manual's "Case Ranges", every value from LO to HI)
     "CaseStmt" (let [ks (kids n)
