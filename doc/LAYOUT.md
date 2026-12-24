@@ -396,7 +396,7 @@ Direction:
     `--record-results`; the print, `bin/repr-cpp roundtrip-corpus gxx-dg-essential --judge own` and `samples --judge own`: a recorded list made by its
     key, `test/cpp/essential-print.txt` held to `roundtrip-results/own/gxx-dg-essential.edn`; since cpp-90 judged by the round trip's own levels 1 and 5 on the
     native parser, no clang, `--judge clang` the oracle tier's; the run checks by each test's own verdict, `test/cpp/selfref.ae`, `CPPI_JUDGE=gxx` g++'s runs; the lowering, `bin/cppi lower-essential`,
-    `test/cpp/essential-lower.txt`), about 2 minutes warm; `--full` `cpp-selftest`, `cpp-tokens`, `cpp-roundtrip` and `cpp-lower` (`bin/cppi
+    `test/cpp/essential-lower.txt`), about 2 minutes warm, and since 2026-12-24 `cpp-forms-loss` (`test/cpp/selftest/forms-loss.sh`: a program's print says what its source says); `--full` `cpp-selftest`, `cpp-tokens`, `cpp-roundtrip` and `cpp-lower` (`bin/cppi
     lower-corpus KEY`), a part a recorded list; `make cpp-essential`. Since cppi-check (2026-11-05; "As built: cppi-check") CX8's run checks too:
     (by hand `bin/cppi check --only test/cpp/essential-check.txt`, the essential `cpp-check-essential` until 2026-12-24), `--full` `cpp-check` and
     `cpp-aot`, parts the recorded corpora samples and runtime (`test/cpp/check{,-aot}-linux-amd64.edn`) and the sampling `--sample 25` of gxx-dg-run
