@@ -12,6 +12,11 @@
 #        bin/core-kernel managed-diff check [--mutants] [LANG...]
 #          the judge's own test, then the committed programs (test/core/diff/managed/LANG.EXT) over every road against their recorded
 #          output (LANG.out); --mutants: each language's compiler faults (mutants.txt) found, too, a build each
+#        MANAGED_DIFF_FROM=DIR: the programs another host wrote and its pinned host ran, for a host that runs no Python and no
+#          host (arm64's VM): DIR/src/ID.EXT the programs as generated, DIR/want/ID.out the host's output, held by
+#          DIR/lawful.sha256 alone (bin/lib/core/pack-held.bash: its gen.py line the checkout's, every file listed as it is),
+#          else nothing runs; every road held to want/ (the reference "host"); no python3 is called. Its controls first: the
+#          list's, and the judge's on a copy of one answer with a line changed (that program, and it alone, differs).
 # Writes .tmp/core-managed-diff/LANG (MANAGED_DIFF_WORK another place, for a run beside another): src/ID.EXT, out/ROAD/ID.{out,err,st}, rows.tsv (ROAD SEED VERDICT DETAIL). 1 on a difference, a fault (a road that
 # did not run to its end), a program some road never judged, or a road that judged none.
 #        bin/core-kernel managed-diff host [LANG...]
@@ -540,6 +545,25 @@ fi
 e=${ext[$lang]:-}; [ -n "$e" ] || die "--lang scheme, ocaml, python, js or haskell"
 [[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ && $jobs =~ ^[1-9]$ ]] || die "--seeds LO-HI, --bundle N and --jobs N are numbers"
 start "$lang"; t0=$(date +%s) round=0
+from=${MANAGED_DIFF_FROM:-}
+if [ -n "$from" ]; then
+  [ -z "$files" ] || die "MANAGED_DIFF_FROM takes no --files"
+  from=$(cd "$from" && pwd) || die "MANAGED_DIFF_FROM names no directory"
+  . "$root/bin/lib/core/pack-held.bash" || exit 2
+  # the pack copied, then held by its list: what runs is what was held
+  mkdir -p "$w/pack"; cp "$from/lawful.sha256" "$w/pack/" 2> "$w/pack.err" || { echo "   FAIL managed-diff: MANAGED_DIFF_FROM's files are not held: no list: nothing run"; exit 1; }
+  for p in src want; do [ ! -d "$from/$p" ] || cp -r "$from/$p" "$w/pack/"; done
+  awk '$2 != "gen.py" && $2 !~ /\// { print $2 }' "$from/lawful.sha256" | while IFS= read -r p; do [ ! -f "$from/$p" ] || cp "$from/$p" "$w/pack/"; done
+  why=$(pack_held "$w/pack" "$gen" src want) || { echo "   FAIL managed-diff: MANAGED_DIFF_FROM's files are not held: $why: nothing run"; exit 1; }
+  ls "$w/pack/src" | sed -n "s/\.$e\$//p" | LC_ALL=C sort | sed "s|^|$w/pack/src/|; s|\$|.$e|" > "$w/from.list"
+  [ -s "$w/from.list" ] || { echo "   FAIL managed-diff: MANAGED_DIFF_FROM holds no program"; exit 1; }
+  files=$w/from.list; mkdir -p "$w/out/host"
+  while read -r p; do i=$(basename "$p" ".$e"); cp "$w/pack/want/$i.out" "$w/out/host/" 2> "$w/pack.err" || : > "$w/out/host/$i.missing"; done < "$files"
+  # (JS's roads end with the line "completed", which the host's page does not print: added as host_split adds it to the record's)
+  [ "$lang" != js ] || for p in "$w"/out/host/*.out; do echo completed >> "$p"; done
+  one=$(basename "$(head -1 "$files")" ".$e")
+  PACK_CONTROL_DIR=$w/controls/list pack_controls "$from" "$gen" "src/$one.$e" "want/$one.out" -- src want || exit 1
+fi
 [ -n "$files" ] || seq "${seeds%-*}" "${seeds#*-}" > "$w/todo"
 while :; do
   round=$((round + 1)); : > "$w/ids"; : > "$w/again"
@@ -555,12 +579,25 @@ while :; do
   fi
   [ $round -gt 1 ] || cat "$w"/src/*.seeds | tr ' ' '\n' | grep . > "$w/all"
   "run_$lang" "$w/ids"
-  ref=own; want own || ref=${roads%%,*}
+  ref=own; want own || ref=${roads%%,*}; [ -z "$from" ] || ref=host
   judge "$w/ids" "$w/out/$ref"
   [ -s "$w/again" ] && [ -z "$files" ] && [ $round -lt "${MANAGED_DIFF_ROUNDS:-4}" ] || break
   sort -un "$w/again" > "$w/todo"
 done
 cat "$w"/src/*.counts 2> /dev/null | awk -F'\t' '{ c[$1] += $2 } END { for (k in c) print k "\t" c[k] }' | sort > "$w/counts.tsv"
-st=0; audit "$w/all" || st=1
+if [ -n "$from" ]; then
+  # the judge's control: the first answer with its first program's second line changed, judged over the first road's output:
+  # that program differs, every other program of the file as it was
+  r1=${roads%%,*} s1=$(awk '{ print $1; exit }' "$w/src/$one.seeds"); mkdir -p "$w/controls/host"
+  awk -v s="$s1" '$1 == s && ++n == 2 { $0 = $0 " (planted)" } { print }' "$w/out/host/$one.out" > "$w/controls/host/$one.out"
+  cp "$w/rows.tsv" "$w/rows.kept"; : > "$w/rows.tsv"; cp "$w/again" "$w/again.kept"
+  echo "$one" > "$w/controls/ids"; roads=$r1 judge "$w/controls/ids" "$w/controls/host" > "$w/controls/judge.log"
+  x=$(awk -F'\t' -v s="$s1" '$3 == "differs" { d[$2] = 1 } END { for (q in d) n++; print (s in d) " " n + 0 }' "$w/rows.tsv")
+  b=$(awk -F'\t' -v s="$s1" '$1 == "'"$r1"'" && $2 != s && $3 == "differs"' "$w/rows.kept" | wc -l)
+  mv "$w/rows.kept" "$w/rows.tsv"; mv "$w/again.kept" "$w/again"
+  if [ "$x" = "1 $(( 1 + b ))" ]; then echo "   ok   control judge planted: program $s1 of $one differs on $r1, no other program more"
+  else echo "   FAIL control judge planted: program $s1 of $one: $x (its differing, how many differ)"; st_c=1; fi
+fi
+st=${st_c:-0}; audit "$w/all" || st=1
 echo "core.kernel managed-diff $lang: $(( $(date +%s) - t0 )) s, the reference $ref"
 exit $st
