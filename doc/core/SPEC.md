@@ -11132,8 +11132,10 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
       those lines: a block comment opened on a code line and closed lines on (real/lift, veritas, bspt, circsim, ray), a string
       gap over bird tracks (real/hpg, mkhprog). The two entries overlapped, and `space-of` took the white space between them
       as a reversed range. `arbace.repr.haskell.full/uncovered` drops an entry that begins inside an earlier one's span (the
-      token's text holds it already); the dump stays the helper's. Rows: test/haskell/attach14/Comment.lhs and Gap.lhs, read
-      in mode `:full` and printed back byte for byte. The 12 modules print back byte for byte too.
+      token's text holds it already), of a literate module's dump alone since read-print-diff-3-1224 (a656's reading: another's
+      overlap is a lexer's fault, refused loudly; attach14/Plain.hs with an overlap planted); the dump stays the helper's.
+      Rows: test/haskell/attach14/Comment.lhs and Gap.lhs, read in mode `:full` and printed back byte for byte. The 12
+      modules print back byte for byte too.
     - *T3389.hs.* Its `{-# OPTIONS_GHC -optP -C -optP -ffreestanding #-}`. Three causes: `-optP` is a hasArg flag, its option
       attached or the next argument (`driver/opt-p-args`; the empty option was read as a define: "Range [0, 2)"); every
       option -optP gave was read as a define (`driver/cpp-options`: -D and -U the defines, `-C` and `-ffreestanding` options,
@@ -11142,6 +11144,8 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
       `stdc-predef.h` preinclude, as gcc includes it when hosted only). Without `-C` the comment holding `/usr/local/*` and
       the `'b',` line under it were lost. GHC's own preprocessing of T3389.hs is asked of main (built as recommended, not
       ruled by the user: gcc's `-traditional -C` taken to keep a comment byte for byte).
+      Since read-print-diff-3-1224 a `-D` or `-U` with no name takes the next option as its name, as gcc's driver does, one
+      at the end refused in gcc's words, and a bare `-optP` at the end in GHC's ("missing argument for flag: -optP").
     - The 13 rows are gone and the bounds lowered (test/core/attach-thrown.edn: nofib 15, the testsuite 618). The attachment
       on the 14 (`list:` of their items, mode both, `--owed`): 13 the same both ways, parsing001.hs a known limit.
     - *parsing001.hs stays.* Queue 847's nesting bound had already made its stack overflow a refusal by name ("haskell: the
@@ -14554,7 +14558,7 @@ boundary's own, and every adapter has them.
   (a managed world's value) or its flat address and size, and a generation. A **handle** is one 64-bit word, the cell's index in
   the low 32 bits, its generation in the next 31 and its kind in the top bit (1: a borrow) (CR8-B4): a freed cell's next handle
   has another generation, so a handle kept past its release is told from the cell's later handle, and a stale handle's message
-  says whether it was an `own` or a `borrow` one. The table is a root of Go's heap: an object a flat world holds by
+  says whether it was an `own` or a `borrow` one; a cell whose 2^31 - 1 generations are used is not used again (sizes-1224). The table is a root of Go's heap: an object a flat world holds by
   handle stays alive until the handle is released.
 - **`own`** handles are made by `bound.handle :new` (a flat resource's `:new` function called, or a managed object entered) and
   freed by `bound.handle :drop` (its `:drop` function called): exactly once. **A second drop is a defined trap**: `OP: own
@@ -21265,7 +21269,12 @@ The forms are repr/java's without javac: a program its native reader leaves to j
 to four rules: a road that threw (an exception that is no refusal, a process that ended, a build that failed) is a fault, and only what
 the product refuses by a class of its own is a refusal; a program missing from a road is a fault; each road says how many programs
 it judged, and one that judged none fails the run; a body the core's emitter left to j2g by an exception of its own is a fault, though
-j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 11.
+j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 18 (17 before
+jvm-lambda-1224). A run whose last line is a refusal is refused, whatever it printed before (jvm-lambda-1224, aa590's reading of
+jvm-silent-3-1224: a thread refused while main printed on read as differing, a loud false fault; the mutant "a wrong line, then
+refused" so a refusal now, "refused, then a line" a fault). On the class road a refusal a thread meets after its program's run
+(a daemon's, jvm-eval's late-refusals) is said as that program's last line, `refused: late, of OWNER: LINE`, the threads the run
+started waited for within 1 s first (`late-after`); before, it went unsaid.
 
 `--small` runs the roads j2g and emit without the JDK: the programs as classes of `bin/j2g-check order`'s fixtures
 (`gen.py --fixture`), in its small world: 80 programs in 5 minutes a road, under 4 GiB. The full route (`--roads j2g,emit`) takes
@@ -35377,6 +35386,9 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
 | `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
 | `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
+| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `core-refused: method: a lambda of arity 1 for (II)I` |
+| `jvm-lambda-number` | a reference no box returned as a primitive unboxed with no cast to Number (§49.11) | silent-lambda | `retObjToIntBad=java.lang.ClassCastException: class java.lang.String cannot be unboxed to a primitive` |
+| `jvm-lambda-alt-args` | altMetafactory's arguments read as before: a negative count none, past the bridges refused by name (§49.11) | silent-lambda | `core-refused: method: altMetafactory's arguments past its bridges` |
 | `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
 | `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|4\|2\|3,` |
 | `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
@@ -36049,6 +36061,36 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
   of the method's stack (arbace.repr.jvm.infer's, with the program's hierarchy for its join) at each such instruction; not
   small, left for its own slice. Also a lookupswitch's unsorted keys (the verifier's "Bad lookupswitch instruction").
+
+### 49.11 LambdaMetafactory's validation (jvm-lambda-1224)
+
+A call site of LambdaMetafactory's was lowered to a lambda whatever its arguments were: what the factory refuses at the
+linkage ran, and failed late (a ClassCastException, an AbstractMethodError at the call), or never (a wrong adaptation
+printed a value), or was refused by name. 25 of program silent-lambda's 41 rows differed from HotSpot's on main (ded9b33a57).
+The rows (test/core/kernel/jvm_eval/sil-lambda.ae, Zl's methods, a class each): the take* rows are what javac writes, taken; the
+others only an assembler writes, one a check of jdk26u's (baf63fbe42b8) java/lang/invoke/LambdaMetafactory.java and
+AbstractValidatingLambdaMetafactory.java. Their expected line is HotSpot's, java 26 -Xverify:all on the main host, 2026-12-24
+(40 of 41 equal to the reading of the sources; lambdaObjToIntAgain's cause is null, the second execution's error without its
+cause, indy-again's). Three causes, each a control:
+
+- *The factory's validation* (`lambda-refusal`, control `jvm-lambda-validate`), in the factory's order after the handle's kind
+  (a field's, field-lambda!): the constructor's (the interface method's name legal; the factory type's return and each marker
+  an interface), then validateMetafactoryArgs' (the implementation's arity against the captured and SAM arguments, the dynamic
+  type's against the SAM's, each bridge's; an instance method's receiver a subtype of its class; the captured arguments
+  exactly the implementation's; the SAM arguments adaptable strictly, the return not strictly; checkDescriptor of the SAM and
+  each bridge). A refusal is the linkage's BootstrapMethodError caused by LambdaConversionException of the factory's message
+  (its texts: MethodHandleInfo's and MethodType's toString, Class's toString), thrown at the first execution and again,
+  without its cause, at each later one (jvm-indy-fail). The types are known by the program's hierarchy and the host's
+  reflection; a type neither knows refuses nothing. 22 rows.
+- *A reference no box returned as a primitive* (`adapt`, control `jvm-lambda-number`): cast to Character for a char, Boolean
+  for a boolean, else Number, then unboxed (TypeConvertingMethodAdapter.convertType), so a String's ClassCastException names
+  Number: retObjToIntBad.
+- *altMetafactory's arguments* (`alt-args`, control `jvm-lambda-alt-args`): read as extractArg reads them, a missing one, one
+  of the wrong type, a negative count and arguments past the bridges an IllegalArgumentException in the linkage's
+  BootstrapMethodError (jvm-indy-arg-fail): altNegative, altTooMany. A dynamic constant among them is refused by name.
+
+On stage 0 the BootstrapMethodError is a LinkageError, so silent-lambda is host-seed; samForeign prints only its error's class,
+the lambda class's name being HotSpot's hidden class's address.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
