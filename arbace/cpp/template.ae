@@ -200,11 +200,15 @@
                 (arg-entity p (nth args i)))))
     ;; (cpp-sema-tmpl: the parameters a pack expansion of an enclosing template's pack became, cx-expand-pexp, name that pack's
     ;; values, [temp.param]/17)
-    (when (and (nil? sym-tid) (some :pexp-name params))
+    (when (and (or (nil? sym-tid) (not (sema/checking?))) (some :pexp-name params))
       (doseq [[nm ixs] (group-by #(:pexp-name (nth params %)) (filter #(:pexp-name (nth params %)) (range (count params))))
-              :when (every? #(< (long %) (count args)) ixs)]
-        (enter! s nm {:e :pack :kind :value :elems (mapv #(nth args %) ixs) :pos -1})))
+              :when (or sym-tid (every? #(< (long %) (count args)) ixs))]
+        (enter! s nm {:e :pack :kind :value :elems (mapv #(if sym-tid {:k :tparam-v :i % :tid sym-tid} (nth args %)) ixs) :pos -1})))
+    ;; (cpp-diff-6-1224: and one of no element, in the scope an outer template's pack bound none)
+    (doseq [nm (::no-pexp (meta params))] (enter! s nm {:e :pack :kind :value :elems [] :pos -1}))
     s))
+
+(declare packs-named elementwise)
 
 (defn- cx-expand-pexp
   "cpp-sema-tmpl (the checker): a member template's parameters `ps` declared in a class template's specialization's scope
@@ -213,16 +217,30 @@
   type ([temp.param]/17, [temp.variadic]/5: once A is instantiated its list holds that many parameters). Unchanged
   outside the checker or when the pack is not bound to types here."
   [scope ps]
-  (if-not (and (sema/checking?) (some :pexp ps))
+  (if-not (some :pexp ps)
     ps
-    (vec (mapcat (fn [p]
+    (let [none (volatile! [])
+          r (vec (mapcat (fn [p]
                    (let [els (when (:pexp p)
+                               (if-not (sema/checking?)
+                                 ;; (cpp-diff-6-1224, the code generator: any type naming the pack, `T *... V`, and a pack of no element, no parameter)
+                                 (let [ks (packs-named scope (map second (filter #(= :id (first %)) (ct/tokens (str (:qt p))))))]
+                                   (when (and (seq ks) (every? (fn [[_ e]] (and (= :pack (:e e)) (every? #(and (map? %) (:k %) (not (dependent? %))) (:elems e)))) ks))
+                                     (mapv #(abi/unq (sema/resolve-type % (:qt p))) (elementwise scope ks))))
                                (let [e (first (try (sema/lookup scope (str/trim (str (:qt p)))) (catch Exception _ nil)))]
-                                 (when (and (= :pack (:e e)) (seq (:elems e)) (every? #(and (map? %) (:k %)) (:elems e))) (:elems e))))]
+                                 (when (and (= :pack (:e e)) (seq (:elems e)) (every? #(and (map? %) (:k %)) (:elems e))) (:elems e)))))]
+                     (when (and els (empty? els) (:name p)) (vswap! none conj (:name p)))
                      (if els
                        (map-indexed (fn [i t] (with-meta {:name (str " " (:name p) " " i) :kind :value :qt (:qt p) :pexp-ty t :pexp-name (:name p)} (meta p))) els)
                        [p])))
-                 ps))))
+                 ps))]
+      (if (seq @none) (with-meta r {::no-pexp @none}) r))))
+
+(defn- member-tparams
+  "The parameters of the member template `n` declared in `scope`, an expansion of an enclosing template's pack among them expanded
+  (cx-expand-pexp; the checker's as written, its class templates' own rule)."
+  [scope n]
+  (if (sema/checking?) (tparams n) (cx-expand-pexp scope (tparams n))))
 
 (defn- arg-entity
   "The entity a parameter's name stands for when bound to the argument `a`: a type, a value (an enumerator's
@@ -6135,11 +6153,12 @@
                ;; parameters the definition's, the declaration's defaults kept ([temp.param]/12), in a scope binding the outer
                ;; head's names to the specialization's arguments; its instances named before completed, template-defined!)
                (when-not (:pattern (tmpl mt))
-                 (let [olds (:params (tmpl mt)) news (tparams (:tdecl o))]
+                 (let [ms (bind-scope (:scope (tmpl mt)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)
+                       olds (:params (tmpl mt)) news (member-tparams ms (:tdecl o))]
                    (when (= (count olds) (count news))
                      (upd-tmpl! mt assoc :pattern n
-                                :scope (bind-scope (:scope (tmpl mt)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)
-                                :params (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p)) news)))
+                                :scope ms
+                                :params (with-meta (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p)) news)) (meta news)))
                      (template-defined! mt))))
              (let [ncid (or (nested-id icid (:name n)) (fail :template "no member class " (:name n) " of " (:name c) " to define"))
                    first-fn (inc (long @sema/*ids*))]
@@ -8764,10 +8783,11 @@
                  (and (not= (count olds) (count news)) (not-any? :pack olds) (not-any? :pack news))))
           nil
           (:completeDefinition pattern)
-          (let [olds (:params (tmpl tid)) news (tparams n)]
+          (let [olds (:params (tmpl tid)) news (member-tparams scope n)]
             (upd-tmpl! tid assoc :pattern pattern
-                       :params (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p))
-                                                 news)))
+                       :params (with-meta (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p))
+                                                            news))
+                                 (meta news)))
             ;; (CP372 (a): its instances named before, completed in place)
             (template-defined! tid))
           ;; a later declaration's defaults merged (G5: <iosfwd>'s istreambuf_iterator declared again after its
@@ -8795,7 +8815,7 @@
       (do (sema/cx-dropped! (dissoc scope :cls) n) :template)
     (if-let [gd (first (filter #(= "CXXDeductionGuideDecl" (:kind %)) (kids n)))]
       ;; CP311 (a): a deduction guide template, recorded on its class template
-      (or (user-guide! scope n (tparams n) gd) :template)
+      (or (user-guide! scope n (member-tparams scope n) gd) :template)
     (if-let [q (ool-qualifier (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n))))]
       (ool-member-template! scope n q)
     (let [pattern (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))
@@ -8818,7 +8838,7 @@
           qt (get-in pattern [:type :qualType])
           ;; a redeclaration (a declaration, then the definition) is the same template
           ;; (CP300 (a): the constraints too, [temp.over.link]/7: templates that differ only by them are two)
-          cspell (constraint-spelling (tparams n) (:requiresClause n) (:trailingRequiresClause pattern))
+          cspell (constraint-spelling (member-tparams scope n) (:requiresClause n) (:trailingRequiresClause pattern))
           same-cons? (fn [tid] (let [t (tmpl tid)] (= cspell (constraint-spelling (:params t) (:constraint t) (:trailingRequiresClause (:pattern t))))))
           ;; (cpp-rt-own3: a constructor template's redeclaration among its class's :ctor-tmpls, not entered by name: <bits/locale_classes.tcc>'s
           ;; `template<typename _Facet> locale::locale(const locale&, _Facet*)` had been a second template beside its declaration, format.cc's
@@ -8832,26 +8852,26 @@
           ;; signature or template-head holds one declares a template of its own, never another's redeclaration; two such
           ;; functionally equivalent are ill-formed, no diagnostic required (/7), and a call naming both ambiguous, as GCC's;
           ;; cpp2a/lambda-uneval2.C's foo, spam)
-          lam-sig? (cx-lambda-in-signature? qt (tparams n))
+          lam-sig? (cx-lambda-in-signature? qt (member-tparams scope n))
           ;; (cpp-shared-ptr-1223: a definition outside its class that is no template: of several member templates, the choice made for a
           ;; class template's, member-decl-of; `auto g(T t) -> decltype(t.t)` and `-> decltype(t + 0)` were one declaration)
           ool-cands (when (and (:cls scope) (seq (#'sema/qualifier-before pattern)))
-                      (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (tparams n)) (count (:params (tmpl (:id %))))))
+                      (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (member-tparams scope n)) (count (:params (tmpl (:id %))))))
                               ;; (one entry a template: a conversion's of the same parameter name is found by its name and by its class)
                               (vals (into (array-map) (map (juxt :id identity) named)))))
           chosen (if (:cls scope)
                    (when (next ool-cands) (:id (member-decl-of ool-cands n (fn [] scope) (:path scope) [] [])))
                    ;; (a namespace's, its parameters named otherwise, `g(T t) -> decltype(t.v)` defined as `g(Q q) -> decltype(q.v)`, two before)
                    (when (and body? (not (sema/checking?)) (not lam-sig?) (or (:trailingRequiresClause pattern) (re-find #"\b(?:decltype|noexcept)\b" (str qt))))
-                     (:id (member-decl-of (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (tparams n)) (count (:params (tmpl (:id %)))))) named)
+                     (:id (member-decl-of (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (member-tparams scope n)) (count (:params (tmpl (:id %)))))) named)
                                           n (fn [] scope) (:path scope) [] [] true))))
           _ (when (and (next ool-cands) (nil? chosen) (not (sema/checking?)) (not (sema/header-node? n)))
               (fail :template "no one declaration of the member template " (:name n) " to define"))
           ;; (cpp-tmpl-b: a main file's declarations whose decltype's function names find other functions, cx-decltype-lookups)
-          dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt (tparams n)))
+          dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt (member-tparams scope n)))
           old (or chosen
               (some #(when (and (not lam-sig?) (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
-                                (= (map (juxt :kind :qt :pack) (tparams n)) (map (juxt :kind :qt :pack) (:params (tmpl (:id %)))))
+                                (= (map (juxt :kind :qt :pack) (member-tparams scope n)) (map (juxt :kind :qt :pack) (:params (tmpl (:id %)))))
                                 (same-cons? (:id %))
                                 (let [ol (:cx-dlookups (tmpl (:id %)))]
                                   (or (nil? dlk) (nil? ol) (every? (fn [[nm fs]] (or (not (contains? ol nm)) (= fs (get ol nm)))) dlk))))
@@ -8876,7 +8896,7 @@
                                   ps)))
           old (or old
                   (when-not lam-sig?
-                  (let [ps (tparams n)
+                  (let [ps (member-tparams scope n)
                         cands (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))
                                             (= (pspell ps) (pspell (:params (tmpl (:id %)))))
                                             (same-cons? (:id %))
@@ -8924,7 +8944,7 @@
       ;; function template, the earlier reachable: GCC's "redefinition of default argument for 'class T'", at the later;
       ;; template/defarg23.C, defarg23a.C's member template defined outside its class)
       (when (and old (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (not (sema/header-node? (:pattern (tmpl old)))))
-        (let [olds (:params (tmpl old)) news (tparams n)]
+        (let [olds (:params (tmpl old)) news (member-tparams scope n)]
           (when (= (count olds) (count news))
             (when-let [i (first (filter #(and (:default (nth olds %)) (:default (nth news %))) (range (count news))))]
               (sema/*on-refusal* (ex-info (str "codegen: redefinition of default argument for '" (if (= :type (:kind (nth news i))) "class " "")
@@ -8934,7 +8954,7 @@
       ;; (and a declaration that is no definition gives its default arguments to the template too, [temp.param]/12's
       ;; merged defaults: defarg23.C's `template<class T=int> void f();` after `template<class T> void f();`, `f()` then viable)
       (when (and old (sema/checking?) (not body?))
-        (let [news (tparams n)]
+        (let [news (member-tparams scope n)]
           (upd-tmpl! old update :params (fn [ps] (if (= (count ps) (count news))
                                                    (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))
                                                    ps)))))
@@ -8954,13 +8974,13 @@
                                            ;; (cpp-tzdb: the earlier declaration's default arguments kept, [temp.param]/12:
                                            ;; filesystem::path's string<_CharT, _Traits = ..., _Allocator = ...>(), defined
                                            ;; outside its class without them, so `string<char>()` deduced nothing)
-                                           :params (let [olds (:params %) news (tparams n)]
+                                           :params (let [olds (:params %) news (member-tparams scope n)]
                                                      (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p)) news)))
                                            ;; (cpp-shared-ptr-1223: the definition's requires-clause, in its own parameters' names)
                                            :constraint (or (:requiresClause n) (:constraint %))
                                            :sig nil :decls (conj (vec (:decls %)) (own-tparams (:pattern %) (:params %))))))
         (let [tid (next-id)]
-          (swap! *tmpls* assoc tid {:id tid :tk :fn :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
+          (swap! *tmpls* assoc tid {:id tid :tk :fn :name (:name n) :scope scope :path (:path scope) :params (member-tparams scope n) :pattern pattern
                                     :pos (:_b n) :insts {} :constraint (:requiresClause n)
                                     ;; (the rest of CP313 (a): a member template's access, its specializations')
                                     :access (when (:cls scope) sema/*member-access*)
