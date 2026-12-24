@@ -832,6 +832,9 @@
                 (spit f (swap1 (slurp (File. src ^String rel)) a b))
                 [(str d) (second (rebase-file path (str d) file))])))))
 
+(defn- at-def "A change of a program's definitions' entries: of the first whose base has kk, that made (f V)." [kk f]
+  (fn [ds] (let [i (first (keep-indexed (fn [i [_ b]] (when (kk b) i)) ds))] (if i (update-in ds [i 1 kk] f) ds))))
+
 (defn check-sample
   "The samples judged per unit, the controls, the crop dialects' controls, one edit a sample: [[KIND NAME OK DETAIL] ...]."
   [root work]
@@ -882,6 +885,53 @@
             blind (with-redefs [map-lines (fn [_ forms _] forms)] (count (mv)))]
         (add! [:control "scheme-line-inserted" (and (> n 100) (not= u1 u2) (empty? m) (>= (long blind) 2))
                (str n " places a line down: " (count m) " units moved " (pr-str (vec m)) " of " (pr-str with-link) "; with their lines as they are " blind)]))
+      ;; a program's definitions (CR6-P20 (b)): each edit of the samples' sources, typed or expanded again by the crop's own front end
+      ;; (test/core/kernel/munits/defs), moves the units it names and no other; the same with a definition's numbers left as the front
+      ;; counted them, and with the program one unit; a program's link with two definitions swapped, a stamp, a constant or a value of
+      ;; one another's, or a use renamed, is refused
+      (let [kd (str root "/test/core/kernel/")
+            low (fn [crop f] (let [[[_ u]] (lower-input root crop (if (= crop "ocaml") "ocaml_sample" "scheme-sample") (str kd f) nil)]
+                               (if (vector? u) (refuse f " not lowered: " (second u)) u)))
+            base {"scheme" (low "scheme" "scheme-sample.dump") "ocaml" (low "ocaml" "ocaml_sample.ae")}
+            tops {"scheme" ["unit.scheme" :program ""] "ocaml" ["unit.ocaml" "Ocaml_sample_0"]}
+            diff (fn [a b] (let [in (fn [u] (into {} (map (fn [[n x]] [["" n] x])) (unit-keys reg u))) m (moved (in a) (in b)) names #(set (map second %))]
+                             {:moved (names (:moved m)) :new (names (:new m)) :gone (names (:gone m)) :link (:link m)}))
+            named (fn [crop & ds] (set (map #(if (= :program %) (tops crop) (into (tops crop) (cons :def %))) ds)))]
+        (doseq [[crop f what want]
+                [["scheme" "scheme-inner.dump" "show's body" {:moved [["show"]]}]
+                 ["scheme" "scheme-inserted.dump" "extra defined after n" {:moved [:program] :new [["extra"] ["extra" :then] ["extra" :then 2]] :gone [["n" :then] ["n" :then 2]]}]
+                 ["scheme" "scheme-order.dump" "k and n defined in the other order" {:new [["k" :then] ["k" :then 2]] :gone [["n" :then] ["n" :then 2]]}]
+                 ["ocaml" "ocaml-inner.ae" "twice's body" {:moved [["twice"]]}]
+                 ["ocaml" "ocaml-recursive.ae" "odd's body, one unit with even's" {:moved [["even"]]}]
+                 ["ocaml" "ocaml-inserted.ae" "extra defined before twice" {:moved [:program [:body]] :new [["extra"]]}]]]
+          (let [d (diff (base crop) (low crop (str "munits/defs/" f)))
+                w (into {:link true} (for [x [:moved :new :gone]] [x (apply named crop (want x))]))]
+            (add! [:definitions (str crop " " f) (= d w)
+                   (str what ": " (pr-str (:moved d)) " moved" (when (seq (:new d)) (str ", " (count (:new d)) " new")) (when (seq (:gone d)) (str ", " (count (:gone d)) " gone"))
+                        " of " (count (:units (split (canonical (base crop))))) " units" (when (not= d w) (str "; expected " (pr-str w) ", got " (pr-str d))))])))
+        (doseq [[crop f] [["ocaml" "ocaml-inserted.ae"] ["scheme" "scheme-inserted.dump"]]]
+          (let [b (low crop (str "munits/defs/" f)) n (count (:moved (diff (base crop) b)))
+                left (count (:moved (binding [defs/*mutant* :no-ranks] (diff (base crop) b))))]
+            (add! [:control (str crop "-numbers-left") (> left n) (str f " with the front's numbers left in the units: " left " moved, " n " with their ranks")])))
+        (doseq [[crop f] [["ocaml" "ocaml-inner.ae"] ["scheme" "scheme-inner.dump"]]]
+          (let [d (binding [*whole* true] (diff (base crop) (low crop (str "munits/defs/" f))))]
+            (add! [:control (str crop "-whole") (= (named crop :program) (:moved d)) (str f " with a program one unit (CR6-P20 (a)): " (pr-str (:moved d)) " moved")])))
+        (doseq [[nm crop change expect]
+                [["defs-swapped" "scheme" (fn [ds] (let [[a b] ds] (into [b a] (subvec ds 2)))) "other bytes"]
+                 ["defs-swapped" "ocaml" (fn [ds] (let [[a b] ds] (into [b a] (subvec ds 2)))) "other bytes"]
+                 ["defs-renamed" "scheme" (fn [ds] (let [[[a x] [b y]] ds] (into [[a y] [b x]] (subvec ds 2)))) "has no number"]
+                 ["defs-stamp" "ocaml" (at-def :stamps #(update % 0 inc)) "other bytes"]
+                 ["defs-const" "scheme" (at-def :consts (fn [[[i n] & more]] (into [[(if (zero? (long i)) 1 0) n]] more))) "other bytes"]
+                 ["defs-value" "ocaml" (at-def :own (fn [[[v n] & more]] (into [[(+ 100000 (long v)) n]] more))) "other bytes"]
+                 ["defs-dropped" "ocaml" #(subvec % 1) "is not in the link"]]]
+          (let [u (canonical (base crop)) {:keys [units] lu :link} (split u)
+                hit (volatile! false)
+                lu2 (let [lop (peek (:forms lu))
+                          change (fn [e] (if (= :defs (nth e 3 nil)) (let [e2 (update e 2 change)] (when (not= e e2) (vreset! hit true)) e2) e))]
+                      (assoc lu :forms (conj (pop (:forms lu)) (apply list (concat (take 4 lop) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (update v :units #(mapv change %)) v)]) (k/op-pairs lop)))))))
+                why (try (let [b (link units lu2)] (if (= (k/print-unit (select-keys b [:header :forms])) (k/print-unit u)) "the same bytes" "other bytes"))
+                         (catch arbace.lang.ExceptionInfo e (if (:core/munits (ex-data e)) (.getMessage e) (throw e))))]
+            (add! [:control (str nm " " crop) (and @hit (str/includes? why expect)) why]))))
       ;; the process counters (CR6-P17, CR6-P25, CR6-P29; review 757 H1, M3): cr6.msample lowered twice in this process, other
       ;; code loaded between them (c2j's counters, the reader's and gensym's numbered on), every key the same, the link's too and
       ;; its protocol's (the counters' unit alone moves); its constant "tag__1", no counter, kept as it is
