@@ -1,5 +1,5 @@
 // t52 (rust-silent-5-1224): with rf-no-such-item a function that the crate's own struct has nowhere stops with an exception, not with E0599
-// expect: line a type-relative path
+// expect: line no body for main (a path
 #![no_std]
 #![no_main]
 #![allow(warnings)]

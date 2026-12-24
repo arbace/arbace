@@ -9698,6 +9698,11 @@ that names one is asked nothing). A dev run; no check runs it. The 456 modules o
 same in several files): none refused by a rule of this round. Five stop by name for older reasons and are not judged: async (three), `f32::INFINITY`
 as a pattern, a method call without its callee.
 
+**Their time** has to grow with the crate, not with its square. The item checks open several solvers for each definition, and each solver looked
+through all definitions twice, for the uses in blocks and for the traits in scope; core::num showed it. Both are made once a crate now
+(`block-uses`, `*scope-traits*` in items/errors). One macro over six types, 750 definitions, the item checks: 16.9 s before, 5.6 s after, main's 5.55 s;
+no check watches it.
+
 DECISIONS (not ruled):
 - std_hidden.ae holds a library type's bounds by a trait without arguments alone; a clause with arguments or on a projection is not told of.
 - A method of a library whose own bounds the written type fails is E0599 only for an inherent impl's function by its path (`Vec::<str>::new()`).
