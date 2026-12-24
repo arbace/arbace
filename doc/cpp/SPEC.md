@@ -1147,7 +1147,8 @@ lengths in one expansion"). Not yet compared: `<optional>`, run only in one prog
 had not been generated after 500 s on a loaded host.
 
 A member template defined outside its class is the declaration with its template parameters, constraints and signature, and a definition
-that fits none or several is refused by name (`member-template-definitions.cpp`); a constrained pack holds each argument to its concept,
+that fits none or several is refused by name (`member-template-definitions.cpp`, `template-definitions.cpp`); of two conversion function
+templates the more specialized one converts (`conversion-templates.cpp`); a constrained pack holds each argument to its concept,
 in templates and lambdas (`lambda-constraint.cpp`). Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
