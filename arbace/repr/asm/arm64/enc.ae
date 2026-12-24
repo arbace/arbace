@@ -66,12 +66,25 @@
                   (when (or (not (#{"x" "w"} c)) (< n 31))
                     (cond-> {:cls (keyword c) :n n} arr (assoc :arr arr)))))))))
 
+;; MCExpr's arithmetic is of 64 bits, wrapping; a float literal's (`-1.5`) is the double's
+(defn- wrapping
+  ([f _ a] (if (integer? a) (f (long a)) (- (double a))))
+  ([f g a b] (if (and (integer? a) (integer? b)) (f (long a) (long b)) (g a b))))
+
+(defn- literal
+  "A literal past a long as its 64 bits (AsmLexer's Integer, MCExpr's int64_t); one past 64 bits is its BigNum, refused as AsmParser
+  refuses it (sizes-1224: the low 64 bits were taken)."
+  [e]
+  (let [b (biginteger e)]
+    (when (> (.bitLength (.abs b)) 64) (refuse :literal "literal value out of range for directive"))
+    (.longValue b)))
+
 (defn ev
   "An expression's value: a long (a double for a float), or nil for a symbolic one (a fixup)."
   [e]
   (cond
     (instance? Long e) e
-    (integer? e) (.longValue ^Number e)
+    (integer? e) (literal e)
     (symbol? e) nil
     (seq? e)
     (let [[f & xs] e
@@ -81,12 +94,12 @@
         "spec" nil
         (when (every? some? vs)
           (case (str f)
-            "-" (if (= 1 (count vs)) (- (first vs)) (reduce - vs))
-            "+" (reduce + vs)
-            "*" (reduce * vs)
+            "-" (if (= 1 (count vs)) (wrapping unchecked-negate - (first vs)) (reduce #(wrapping unchecked-subtract - %1 %2) vs))
+            "+" (reduce #(wrapping unchecked-add + %1 %2) vs)
+            "*" (reduce #(wrapping unchecked-multiply * %1 %2) vs)
             "/" (reduce quot vs)
             "<<" (bit-shift-left (long (first vs)) (long (second vs)))
-            ">>" (bit-shift-right (long (first vs)) (long (second vs)))
+            ">>" (unsigned-bit-shift-right (long (first vs)) (long (second vs)))
             "|" (reduce bit-or vs)
             "&" (reduce bit-and vs)
             "^" (reduce bit-xor vs)
@@ -189,11 +202,13 @@
                r])))))))
 
 (defn bitmask
-  "The logical immediate's N:immr:imms of `v` in `size` bits (ARM ARM's DecodeBitMasks inverted), or nil."
+  "The logical immediate's N:immr:imms of `v` in `size` bits (ARM ARM's DecodeBitMasks inverted), or nil. Of 32 bits, the bits above
+  are all zeros or all ones (a bitwise NOT's), as AArch64Operand::isLogicalImm asks (sizes-1224: any were cut off)."
   [^long v ^long size]
   (let [mask (if (= size 64) -1 (dec (bit-shift-left 1 size)))
+        above (if (= size 64) 0 (bit-shift-right v size))
         v (bit-and v mask)]
-    (when-not (or (zero? v) (= v mask))
+    (when-not (or (zero? v) (= v mask) (not (<= -1 above 0)))
       (first
        (for [e [2 4 8 16 32 64] :when (<= e size)
              :let [em (if (= e 64) -1 (dec (bit-shift-left 1 e)))
