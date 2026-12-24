@@ -28297,7 +28297,7 @@ reaches `kind`, which refuses it as `wide`, so a scalar, an arithmetic operation
 - a padded position holds the initial value, which cannot change a maximum, so it is skipped;
 - nan_mode IGNORE is refused (`tosa`).
 
-**The classes of the rest** (23 runs; `run-refusal` and the lowering):
+**The classes of the rest** (24 runs, 19 since §35.13; `run-refusal` and the lowering):
 - `async` (5: mlir-runner/async*.mlir): async's runtime (its tokens, values, groups and worker threads) is not on the core.
   It was a slice of its own, mlir-async-1223, and is lowered now (§35.13).
 - `amx` (7: Vector/CPU/X86/AMX): lli runs that use x86's AMX tiles. mliri does not run them either (its records fail them).
@@ -32827,7 +32827,7 @@ Each is refused by name, or traps by name, until it is built:
 ### 44.10 Signals (crs23-signals-1223)
 
 A program that installs a signal's handler runs it on Linux's own frame, at a system call's end, as a C handler reading `ucontext_t` sees it. No
-threads are involved: one thread's state, `clone` still not handed on (§44.9). `arbace.kernel.asm.run`'s `signal-code` and `frame`.
+threads are involved: one thread's state, the threads a program makes are §44.11's. `arbace.kernel.asm.run`'s `signal-code` and `frame`.
 
 - **Which program**: one in which a system call's number is known to be `rt_sigaction`'s (the hook's `:signals`, as mprotect's `:takes`); its program is
   made again with the hook's `:context` and `:pc`, and read as one that jumps through a register. Every other program's unit is what it was, byte for
@@ -37583,5 +37583,5 @@ Loud, but by rustc or a panic: `T a[1];` at a structure's end indexed past its e
 (`trailing-one`); a static `_Bool b = &x;` is 1; an empty case range (`case -1 ... 5` of an unsigned value) is refused by name;
 a compound literal nothing uses is a value, evaluated for its effects (rustc's E0745). The checker refuses a _Bool or an enum as the result of the overflow builtins, as gcc does (test/c/refused/overflow-result.c).
 
-Left: the order of an assignment's place and value (`arr[ix] = fi () + 1`), the builder's (c-assign-order-1224). Built as
+The order of an assignment's place and value (`arr[ix] = fi () + 1`), left here, is c-assign-order-1224's (doc/c/SPEC.md §13.3). Built as
 recommended, not ruled: `__atomic_test_and_set` of a char holding neither 0 nor 1 answers 1, where gcc gives the byte.

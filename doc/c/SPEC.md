@@ -2946,9 +2946,9 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 | `(bit-int N)` | 1 for N ≤ 8, 2 ≤ 16, 4 ≤ 32, 8 ≤ 64, else 8·⌈N/64⌉ | as its size up to 8, else 8 | the psABI's: two's complement, the unused high bits of the last unit unspecified on store (gcc 15.2 measured: `_BitInt(129)` is 24 bytes, align 8; `BITINT_MAXWIDTH` 65535) |
 | `float`, `double` | 4, 8 | 4, 8 | IEEE 754 binary32, binary64 |
 | `long-double` | 16 | 16 | x87's 80-bit extended, as the reference's (§12.5) |
-| `_Float128` | 16 | 16 | IEEE binary128 (out of eval, §14) |
+| `_Float128` | 16 | 16 | IEEE binary128 (in software, §14) |
 | `(complex T)` | 2·T | T's | real then imaginary |
-| `_Decimal32/64/128` | 4, 8, 16 | 4, 8, 16 | BID encoding (out of eval, §14) |
+| `_Decimal32/64/128` | 4, 8, 16 | 4, 8, 16 | BID encoding (in software, §14) |
 | pointers | 8 | 8 | the address |
 | `wchar_t`, `char16_t`, `char32_t` | 4, 2, 4 | 4, 2, 4 | `int`, `unsigned short`, `unsigned` |
 | `size_t`, `ptrdiff_t`, `intptr_t` | 8 | 8 | `unsigned long`, `long`, `long` |
