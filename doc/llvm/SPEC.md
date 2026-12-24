@@ -347,10 +347,11 @@ canonical print does not write:
 What LLVM lets a text write in several ways and the forms already distinguish stays in the forms: numbered and named
 values, an instruction written without `%N =` and a block without a label (LLParser numbers both: the form has no `=`,
 the block's label is nil), hex and decimal floats (`(fp "0x400921FB54442D18")`, `(fp "1.5")`), `u0x`/`s0x` integers,
-attribute groups and inline attributes, `align` written or not. A kept text carries the hash of the item's canonical print:
+attribute groups and inline attributes, `align` written or not. A kept text carries the mark of the item's canonical print
+(`arbace.repr.kept`: the print itself, or a long one's SHA-256):
 when the form has changed since (an edited `.ae`), the item prints canonically; a form whose item count changed prints
 canonically whole, its first gap kept. A layer is `{:items [E ...] :end S}`, an `E` per top-level form, nil when all its
-items are canonical, else an entry per item: nil, the gap alone (a string), or `[GAP TEXT HASH]`; `:end` the text after
+items are canonical, else an entry per item: nil, the gap alone (a string), or `[GAP TEXT MARK]`; `:end` the text after
 the last item. The printer is built from the same items (`form-items`, `module-gap`), so the canonical text is the layer's
 empty case: the plain print of the 278 modules below is byte for byte what it was.
 

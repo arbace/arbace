@@ -2,7 +2,8 @@
 
 What a program meets on the core's roads that it would not meet with its language's own compiler: one table a language. The
 detail and the reasons are in [SPEC.md](SPEC.md) at the section named; where this list and the SPEC differ, the SPEC and the
-code win. Written from the text and the code of 2026-12-24 (main c7237d8fff). Speed and plans are not here.
+code win. Written from the text and the code of 2026-12-24 (main c7237d8fff), read again
+the same day after some thirty branches (main 4f1f8e8847, limits-census-1224: the C and C++ rows it changed by programs, the arm64 row by the text). Speed and plans are not here.
 
 **What happens** is one of four words:
 
@@ -30,7 +31,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | Rust programs that rustc refuses are taken: no lifetime check, no "type annotations needed" | Rust | §4 |
 | OCaml programs that ocamlc refuses are taken: a type in a signature is not compared with the structure's | OCaml | §9 |
 | A destructor runs before an uncaught exception ends the program | C++, Rust | §3, §4 |
-| `noexcept` is not part of a function's type, and some requirements answer yes or no wrongly | C++ | §3 |
+| Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
 | Signed overflow wraps under `-ftrapv` | C | §2 |
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
 | Two threads on one structure are not made safe | C to Rust | §2 |
@@ -48,7 +49,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 |---|---|---|---|---|
 | an object, structure or union of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused in gcc's words | c/SPEC §13.1 | test/c/refused/sizes.c | built |
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
-| `<immintrin.h>`'s `_mm_*` with no body here | refused at the link, by the name | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
+| `<immintrin.h>`'s `_mm_*` with no body here | stops at the call: "undefined function _mm_set1_epi32" | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
 | `scalar_storage_order` big-endian, attribute or pragma | refused by name | c/SPEC §7.9, §14 | class `scalar-storage-order` | user 12-22 |
 | `ms_abi` and other calling conventions; address spaces; `weakref`, `ifunc`; `#pragma weak`, `redefine_extname`; options that change the layout | refused by name | c/SPEC §5.6, §14 | classes `by-design`, `abi`, `refused-option` | batch 12-22 |
 | `__bf16`, `_Float128x` arithmetic; integers of complex type past what gcc's tests use | refused by name | c/SPEC §14 | classes `by-design`, `complex-int` | batch 12-22 |
@@ -69,6 +70,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | ci, evaluator, image | recursion past 262,144 frames (ci alone 1<<20 until its own bound moves) | stops: "stack overflow", status 139 | pilot §33 | test/core/kernel/native-depth.c | user 12-22 |
 | evaluator | deep recursion with nested loops around the call | Go's fatal error, status 2, from about 126,000 to 247,000 frames | pilot §33 | none | built |
 | ci, evaluator, image | the system is crt's: some calls, flags and process relations of Linux it does not model | stops with an errno, or by name; each written down | c/SPEC §12.1 | test/c/run | batch 12-23, some built |
+| ci, evaluator, image | sockets, `epoll`, `eventfd`, `memfd_create`, `fallocate`, `copy_file_range`, `close_range` | the call answers -1 with ENOSYS | c/SPEC §12.1 | the generator's family `absent` (test/core/diff) | built |
 | ci, evaluator, image | signals ignored or blocked by whoever starts the program | other: not taken over | c/SPEC §12.1 | none | built |
 | executable | `pthread_cancel`; an atomic object of a size libatomic serves; a thread-local aligned past a page, with threads | refused by name | pilot §29.2, §31 | test/core/exe/cancel.c | batch 12-22 |
 | executable | decimal floating point | refused: "a decimal type's (crt's)" | pilot §29.3 | none | batch 12-22 |
@@ -107,12 +109,12 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class with bit-fields of 2^60 bytes or more is refused by the code generator alone | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
 | an exception nothing catches | other: the cleanups run, then the program ends with 134; g++ runs none | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
-| `noexcept` in a function's type: `is_same`, overloads, `requires { q = p; }` | **unchecked**: taken as the same type | §51 | none | built; cure in work |
-| requirements: seven kinds answer yes though ill-formed, seven no though valid | **unchecked** inside a requirement or `decltype`; refused outside | §51 | none | built |
-| patterns `R C::*`; a requirement in a closure, a local class or a default argument | **unchecked** in any program | §51 | none | built |
-| `if constexpr` with a new-expression, a static constexpr class object read as a constant, a goto out of a scope with destructors, init-capture packs, some template arguments of class type, `U<T[N]>` | refused by name | §51 | none | built |
+| requirements that answer yes though ill-formed: a private member that a function template of a friend function's name asks for, `new T[2]{1, 2, 3}`, `(D &)1` with an ambiguous base | **unchecked** inside a requirement; refused outside | §51 | none | built |
+| requirements that answer no though valid: `b ? t : 0` of an object that converts to a pointer, `new int[c]` of an object c, `static_cast<const int *>(x)` through an explicit `operator int *`, `new auto(x)`, a string literal for a `char *` (GNU's extension); and `decltype((f))` of a function f is a pointer's type | **unchecked** in the same places | §51 | none | built |
+| a requirement in a member function of a local class does not judge who asks: yes to any private member | **unchecked** in any program | §51 | none | built |
+| `if constexpr` with a new-expression; a goto out of a scope with destructors; init-capture packs (`[...u = t]`); an object called through its conversion to a pointer to function; template arguments of a class that holds a union or a pointer to a function | refused by name | §51 | none | built |
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
-| bit-fields in an `ms_struct` class; `va_arg` of a class aligned over 16; some definitions of member templates outside a partial specialization | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
+| bit-fields in an `ms_struct` class; `va_arg` of a class aligned over 16; a member of a partial specialization of a member template defined outside its class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
@@ -250,7 +252,7 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 |---|---|---|---|---|
 | a native executable of a program with threads or signals | refused by name | §44.11 | none | user 12-23 (outside) |
 | amd64: SSE3 and later, AVX; x87's `fsin`, `fpatan`, `fyl2x`, `f2xm1`, `fbld`; MXCSR's DAZ and FTZ | stops, or refused, by the instruction's name | §46.1, §46.4, §46.5 | test/core/mach/amd64.edn | x87: user 12-23 (outside); the rest built |
-| arm64: the saturating NEON family, `FPCR` beyond rounding | stops, by name | §46.10, §47.4 | test/core/mach/arm64.edn | built |
+| arm64: `FPCR` beyond rounding (FZ, the trap enables), half precision, FEAT_CSSC, FEAT_LSE128 | stops, or refused, by name | §47.4, §47.13 | test/core/mach/arm64.edn | built |
 | threads: a plain load or store | **unchecked**: without x86's order between threads | §46.5 | none | asked (CRS23-A7-B5) |
 | a value the manual leaves undefined that the program reads (`OF` after a shift, a register after a system call) | stops: "is read, and has no defined value" | §46.8 | test/core/kernel/mach-amd64-undef-asks.s and kin | built |
 | `fork`, a clone of the process, `clone3`; a system call outside the list | stops: "a clone of the process: ci runs one", "a system call this judge does not pass on" | §44.7, §44.11 | test/core/kernel/mach-arm64-clonenum.s | built |

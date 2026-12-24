@@ -335,7 +335,10 @@
   (when-not (peer n)
     (try (Class/forName (str/replace n "/" ".")) (catch Throwable _ :none))))
 
-(def ^:private world-has (java.util.concurrent.ConcurrentHashMap.))
+(def ^:private world-has
+  "The class names the world has been found to have: an absent one is asked again, as a class may be defined later (memo-sweep-1224;
+  arbace.kernel.jvmeval's host-found, the same)."
+  (java.util.concurrent.ConcurrentHashMap/newKeySet))
 
 (defn- elem-internal
   "Internal name n's class (an array's element class, nil for a primitive array's)."
@@ -350,13 +353,10 @@
   [^String n]
   (let [e (elem-internal n)]
     (boolean (and e *peers* (not (peer e))
-                  (let [v (.get world-has e)
-                        v (if (some? v) v
-                              (let [x (boolean (try (Class/forName (str/replace e "/" ".") false (ClassLoader/getSystemClassLoader))
-                                                    (catch Throwable _ nil)))]
-                                (.put world-has e x)
-                                x))]
-                    (not v))))))
+                  (not (or (.contains ^java.util.Set world-has e)
+                           (when (try (Class/forName (str/replace e "/" ".") false (ClassLoader/getSystemClassLoader)) (catch Throwable _ nil))
+                             (.add ^java.util.Set world-has e)
+                             true)))))))
 
 (defn- sym-items [c head] (some #(when (and (seq? %) (= head (first %))) (rest %)) (drop 2 c)))
 
@@ -641,7 +641,12 @@
   b2j's refusal where the instruction runs); arbace.jvm.b2j's loader binds it."
   nil)
 
-(defn- ncdfe-name [^String n] (let [e (elem-internal n)] (or (when *missing-name* (*missing-name* e)) e)))
+;; an array whose element no one has named whole, as HotSpot names the constant's class ([[LNope;: jvm-silent-3-1224, a80665d's J1;
+;; the loader's *missing-name* another class when the element's supertype is the one missing); the control b2j-array-name: the
+;; element alone, as before
+(defn- ncdfe-name [^String n]
+  (let [e (elem-internal n) m (when *missing-name* (*missing-name* e))]
+    (if (and (or (nil? m) (= m e)) (not= "b2j-array-name" (System/getenv "ARBACE_CORE_CONTROL"))) n (or m e))))
 
 (defn- missing-class [op args]
   (when *peers*

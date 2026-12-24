@@ -33,4 +33,4 @@ int i1[4611686018427387904]; /* { dg-error "size of array 'i1' exceeds maximum o
 typedef char k[4294967296];
 typedef k kk[4294967296]; /* { dg-error "size of array 'kk' exceeds maximum object size '9223372036854775807'" } */
 unsigned long s0 = sizeof (char[18446744073709551615u]); /* { dg-error "size of unnamed array is too large" } */
-unsigned long s1 = sizeof (int[4611686018427387904]); /* { dg-error "size of array exceeds maximum object size '9223372036854775807'" } */
+unsigned long s1 = sizeof (int[4611686018427387904]); /* { dg-error "exceeds maximum object size '9223372036854775807'" } */

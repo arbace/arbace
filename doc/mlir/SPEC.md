@@ -236,9 +236,10 @@ newline. The reader records each item's span; the layer keeps, item by item:
 
 - the **gap** before it when it is not the canonical one: comments, blank lines, the RUN and CHECK lines, `// -----`'s line's
   rest (a section starts after the marker's 8th char: C1's windows, never renumbered), spacing and indentation;
-- the item's **text** when it is not the canonical print, with the hash of the canonical print it replaces: a custom spacing,
+- the item's **text** when it is not the canonical print, with the mark of the canonical print it replaces (`arbace.repr.kept`: the print
+  itself, or a long one's SHA-256): a custom spacing,
   a hexadecimal spelling, `i007`, a named affine dimension, attributes out of order, a written `%r:1`, a comment inside an
-  item. An item whose form changed since (an edited `.ae`) prints canonically, its text dropped (the hash no longer matches);
+  item. An item whose form changed since (an edited `.ae`) prints canonically, its text dropped (the mark no longer matches);
   a section whose item count changed prints canonically whole, its first gap kept;
 - the **end**: the text after the last item when it is not one newline.
 
