@@ -48,15 +48,20 @@ func spin(i int32) {
 	}
 }
 
-// meet moves delay towards the round's order: later when Go was first, earlier when C was.
+// meet moves delay towards the round's order: later when Go was first, earlier when C was, never past maxDelay.
 func meet(goFirst, cFirst bool) {
 	switch {
-	case goFirst:
+	case goFirst && delay < maxDelay:
 		delay += 1 + delay/64
 	case cFirst && delay > 0:
 		delay -= 1 + delay/64
 	}
 }
+
+// maxDelay holds delay where C's thread is late for being slow, not for being off its processor (shared-wait-1223): on a loaded host
+// C is first less often than Go, and delay grew round by round past 200000 turns (together met 20 times in 10000 rounds, a batch
+// 33 s), where the evaluator's runs meet at 500 to 1000 and the compiled one at 140.
+const maxDelay = 1 << 14
 
 // begin lets fn's C thread and this goroutine go on together, once: C's MEET of the round 4.
 func begin(fn string, n int32) chan int64 {
@@ -139,16 +144,17 @@ func envInt(name string, def int) int {
 // evaluator). A test whose sides met at once runs one batch.
 func bound() time.Duration { return time.Duration(envInt("CORE_SHARED_BOUND_S", 60)) * time.Second }
 
-// batches runs batch until the meetings it counts reach need (after CORE_SHARED_BATCHES_MIN batches at least, default 1: a control's,
-// whose fault comes in a later batch), it gives a fault, or bound has passed; the meetings, the fault (empty: none), the batches run
-// and how long they took.
+// batches runs batch until the meetings it counts reach need, it gives a fault, or bound has passed; the meetings, the fault (empty:
+// none), the batches run and how long they took. Two controls' bounds: CORE_SHARED_BATCHES_MIN batches at least (default 1: a fault
+// held for a later batch) and CORE_SHARED_BATCHES_MAX at most (one processor's: wait's moment comes by preemption too, 3 times in
+// 16700 rounds there, so that control holds each test to one batch, as the tests were before the batches).
 func batches(need int, batch func() (int, string)) (int, string, int, time.Duration) {
-	t0, met, k, least := time.Now(), 0, 0, envInt("CORE_SHARED_BATCHES_MIN", 1)
+	t0, met, k, least, most := time.Now(), 0, 0, envInt("CORE_SHARED_BATCHES_MIN", 1), envInt("CORE_SHARED_BATCHES_MAX", 1<<30)
 	for {
 		k++
 		m, fault := batch()
 		met += m
-		if fault != "" || (met >= need && k >= least) || time.Since(t0) > bound() {
+		if fault != "" || (met >= need && k >= least) || k >= most || time.Since(t0) > bound() {
 			return met, fault, k, time.Since(t0)
 		}
 	}
@@ -289,12 +295,18 @@ func add(n int32) {
 	}
 }
 
+// waitNeed is how many times wait's moment must be seen, whatever the rounds (shared-wait-1223): the proof that the path a lost wake
+// takes was taken does not grow with them. 27 is what 5000 rounds asked before (floor(n)/4+2); n/200 asked 1002 of the compiled
+// run's 200000, seen there about 45 times a batch on a loaded host (410 in 9 batches, 72 s), where the evaluator's sees 30 in 6 to 9
+// batches of 5000 loaded and 909 in one unloaded.
+const waitNeed = 27
+
 // wait hands turn over n times a batch: C's when odd. In one round of two Go watches for its turn and stores pace turns after C's
 // store, held where C is about to wait: its value changes before it has the lock as often as not. In the other round Go waits too.
 // The sides met when late, the waits that found the value changed when they took the lock (the moment a lost wake would need), reaches
-// need; turns lost end the test, and a lost wake is a side waiting for ever (the run's limit).
+// waitNeed; turns lost end the test, and a lost wake is a side waiting for ever (the run's limit).
 func wait(n int32) {
-	need := floor(n)/4 + 2 // the moment is short, seen less often than the others' (none on one processor)
+	need := waitNeed
 	pace := int32(0)
 	late, fault, k, took := batches(need, func() (int, string) {
 		before := c.Late("turn")
