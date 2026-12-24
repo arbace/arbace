@@ -1953,8 +1953,11 @@ name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"
 undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's, and one only called links too since
 c-static-init-1223, the call ending the run by its name (gcc's: SIGSEGV) (before, `if (f)` took it for one, and only a
 corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
-defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
-`__stop_SEC` (the link names them). Refused by name since
+defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Built since c-words-1224: `__start_SEC` and
+`__stop_SEC` of a section the program has (test/c/run/sections.c). Those of a section it has not, and any object no unit defines
+(`extern int nowhere;`), are refused by the link by name (`link-unresolved`), where gcc's ld has its `undefined reference`; `bin/ci
+run` too since c-words-1224: before, it linked with no id, the link did not ask, and such an object lay at address 0 (a read of it a
+fault, the difference of two bounds 0 in silence, as this section wrongly called loud). Refused by name since
 main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
 `hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
 `.init_array`, `.fini_array` or `.preinit_array` (or a numbered one, `.init_array.NNNNN`) by `section` ("the attribute section
@@ -3757,6 +3760,49 @@ bit for bit. What stays apart:
 - An aligned load or store of a misaligned address is done, where the processor faults (undefined in C).
 - Any other name of the Guide's is not declared: the checker refuses it where its result is used as a vector, and a call for its effect alone (`_mm_setcsr(n);`) stops by name,
   "undefined function _mm_setcsr".
+
+**Words taken and dropped without a word** (c-words-1224; built as main ruled, not ruled by the user). The cures:
+- `__start_SEC` and `__stop_SEC` bound the objects of a section whose name is a C identifier (GNU ld's orphan sections). At the link's end, each such
+  section's objects are one block in the link's order, each at its alignment: file-scope objects, static locals, both links (arbace.c.build's
+  section-blocks!). A section of functions is bounded by the lowest of their addresses and by 16 bytes past the highest. gcc refuses a section
+  of read-only and writable objects, or of objects and functions, as a section type conflict, and so does ci. A thread-local object in a section
+  is refused by name (`by-design`). The blocks are laid out as ld lays them: each unit's objects in its place in the link's order, as the unit
+  declares them. The order may differ from gcc -O0's where a static local stands between them (ci puts the unit's static locals after its
+  file-scope objects, as the link meets them: 1 3 5 4 2 where gcc has 1 2 3 4 5) or an `extern` declaration comes first (gcc's place is the
+  declaration's). A definition the link does not take (a weak one another unit's overrides) keeps its bytes there under no name. An object alias
+  of a member is the member's place in the block. A section named on any of the unit's file-scope declarations is the definition's.
+- An object has an alignment from its size (c-align16-1224; built as main ruled, not ruled by the user; arbace.c.build's room-align), on both hosts
+  gcc's on x86-64. A static array, structure or union of 32 bytes or more stands at 32, one of 16 at 16, one of 8 at 8 (ix86_data_alignment;
+  at most 16 in a thread's storage), unless its own declaration gives an alignment, a lower one too. An automatic one of 16 bytes or more
+  stands at 16 (ix86_local_alignment). The x86-64 psABI promises the arrays' 16 (3.1.2), so a program may rely on it. A section of such objects
+  has gcc's padding: a walk from `__start_` needs `aligned (8)`, the linker-set idiom's, on ci as with gcc. A string literal's bytes and a
+  parameter's object have their type's alignment. The row: ci-run/align-room.c.
+- The symbols of ld's default script (`__executable_start`, `etext`, `_etext`, `__etext`, `edata`, `_edata`, `__bss_start`, `end`, `_end`) are
+  placed when no unit defines them. They go at crt.Text, at crt.Rodata0 (above every function and label) and at crt.Heap (above every static;
+  ci keeps no .bss apart). `bin/ci run` links under its own id (`CI_RUN_LINK_ID`, default `bin-ci-run`), so an object or a function nothing
+  defines is refused by name, as gcc's link refuses it. `bin/ci nodes` and the MLIR runner stay unbound.
+- GNU's mode on an enumeration's definition is its precision: the integer type of the mode's bits, unsigned when no value is negative
+  (enum-mode-type). Values the mode cannot hold get gcc's "specified mode too small for enumerated values".
+- aligned(N) on a function puts it at a multiple of N: the link gives it an id that is a multiple of N/16, the ids before it gaps. Past 4 MiB
+  is refused by name. A declaration after the definition that raises it, a function's or an object's, counts too (check.ae's late-aligns!).
+- `__builtin_return_address (0)` is crt.LabelBase - 1, a place in the text that no function or label begins at. It is not 0, but it is not
+  a return address: ci keeps none. A level above 0 is refused by name.
+- `__builtin_object_size` and `__builtin_dynamic_object_size` of an object's address (`&x`, `&x.m`, `&a[2]`, an array that decays) are folded
+  as gcc folds an ADDR_EXPR at -O0. Types 0 and 2 give the bytes to the end of the declared object, types 1 and 3 the bytes to the end of
+  the closest subobject. An object whose flexible array member its initializer gives bytes counts them (a file-scope object of another unit,
+  or a static local, stays unknown). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
+  string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). So are an address through an integer of its
+  size and a comma's last operand. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
+  object stays unknown: ci follows -O0, where gcc -O2 may know it.
+  An argument with a side effect anywhere (`effects?`, a volatile read too: `(row++, buf)`, `&buf[row++]`) has the unknown, and nothing of it is
+  evaluated, as gcc's (ab9aa's a.c).
+- The checker refuses, in gcc's words, a mode on a pointer (other than its own), on a function or on an array; an asm operand's or goto
+  label's name used twice; an input's matching constraint that is not an output's; an array in a block whose size is a comma's (no
+  constant expression: a VLA, so an extern one has linkage); and aligned on a parameter.
+- The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c, object-size-back.c (each checking itself), ci-refused/words.c, and
+  c.judge-test's words-link-run, words-refused-run, words-section-weak-run and words-fragment-unit (the fragment unit's key lists,
+  arbace.kernel.llvm's). Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `sectorder`, `sectdecl`, `sectweak`, `mode`,
+  `retaddr`, `objsize`, `osflex`, `osrow`, `osback`, `oseffect`, `alignlate`, `linksyms`, `linkid`, `refusals`, `llvmkeys`).
 
 ## 15. Coverage
 

@@ -469,6 +469,21 @@
         :else (quot (long (first (get int-info r [8]))) 8)))
 
 (declare rsize)
+(defn- seen-align
+  "c-align16-1224 (SPEC §15.20): the alignment that an object of the entries ES and the Rust type R has from its size, the builder's
+  (arbace.c.build's room-align, gcc's on x86-64; the psABI's 16 for an array of 16 bytes or more), when a function reads its
+  address as an integer (:seen, seen-objects); else 1, since nothing in the unit sees it. A static's own `aligned` puts it out
+  of force. C2R_FAULT seen-align: 1."
+  ^long [es r]
+  (if (or (fault? "seen-align") (nil? (:seen *p*)) (not-any? #(.containsKey ^java.util.IdentityHashMap (:seen *p*) %) es)
+          (not (or (vector? r) (struct-t? r))))
+    1
+    (let [e (first es) n (long (rsize r)) static (or (:file-scope e) (:static (:m e)))]
+      (cond (and static (some #(or (:dalign %) (:c/declared-align (:m %))) es)) 1
+            (and static (not (:thread_local (:m e))) (>= n 32)) 32
+            (>= n 16) 16
+            (and static (>= n 8)) 8
+            :else 1))))
 ;; An object aligned over its type (GNU's `aligned`, _Alignas, a typedef's; SPEC §15.20): Rust gives an object no alignment but
 ;; its type's, so its type is `c2r_rt::AlignN<T>` (`#[repr(C, align(N))] pub struct AlignN<T>(pub T)`), the object its one field,
 ;; `x.0`, wherever it is named: its name in *p* and *f* is that symbol, its declaration (align-type, align-init) the wrapper's.
@@ -476,9 +491,10 @@
 ;; alignment puts it either way.
 (defn- over-align
   "The alignment N of the declaration entries ES (a name's, a local's) of an object of C type T and Rust type R when over R's,
-  else nil. C2R_FAULT over-align: nil, the alignment lost."
+  else nil: GNU's `aligned`, and the one an object has from its size (seen-align) where its address is read as an integer.
+  C2R_FAULT over-align: nil, the alignment lost."
   [es t r]
-  (let [n (reduce max 1 (map long (keep identity (cons (:talign (un t)) (map :dalign es)))))]
+  (let [n (reduce max (seen-align es r) (map long (keep identity (cons (:talign (un t)) (map :dalign es)))))]
     (when (and (not (fault? "over-align")) (not (va-t? r)) (> (long n) (long (ralign r)))) n)))
 (defn- field-0 "The wrapped object's name, `S.0`." [s] (symbol (str s ".0")))
 (declare rsize)
@@ -5630,6 +5646,38 @@
                         (not-any? #(= "core.query" (oname %)) ps))]
          (:name e))))
 
+(defn- seen-objects
+  "c-align16-1224: the declaration entries, by identity, of the objects this unit defines whose address a function of TUS casts to an
+  integer: `(uintptr_t)a`, `(long)&s.m`, `(unsigned long)(a + n)`. An address first kept in a pointer, or given to a function,
+  is not followed; an object whose address a static's initializer casts is left out (static-word's, whose name is bare)."
+  [tus vars]
+  (let [seen (java.util.IdentityHashMap.)
+        cast-objs (fn [ops] ; the file-scope names and the local declarations under each cast of a pointer to an integer
+                    (let [prod (facts/producers ops)
+                          root (fn root [v ptr] ; ptr: v is a pointer's value, not a place's
+                                 (when-let [o (.get ^HashMap prod v)]
+                                   (case (oname o)
+                                     ("flat.decay" "flat.addr") (root (first (operands o)) false)
+                                     ("num.conv" "core.cast" "num.arith")
+                                     (when (and ptr (= :ptr (:k (ct (:c.type (attrs o)))))) (some #(root % true) (operands o)))
+                                     ("place.index" "place.member" "num.part") (when-not ptr (root (first (operands o)) false))
+                                     "place.ref" (when-not ptr
+                                                   (let [e (entry-of o)]
+                                                     (cond (extern-obj? e) (:name e)
+                                                           (seq (operands o)) (.get ^HashMap prod (first (operands o)))
+                                                           (= :obj (:kind e)) (:name e))))
+                                     nil)))]
+                      (for [[o] ops :when (and (#{"num.conv" "core.cast"} (oname o)) (chk/int-type? (ct (:c.type (attrs o)))))
+                            :let [x (root (first (operands o)) true)] :when x] x)))
+        walks (fn [n] (for [t tus [o ps] (facts/walk t) :when (and (= n (oname o)) (empty? (filter #(= "unit.defn" (oname %)) ps)))] (facts/walk o)))
+        kept (set (filter string? (mapcat cast-objs (walks "unit.var"))))]
+    (doseq [x (mapcat cast-objs (walks "unit.defn"))]
+      (if (string? x)
+        (let [es (map #(get-in (attrs %) [:c.sub [1]]) (get vars x))]
+          (when (and (seq es) (not (kept x)) (some #(not (:extern (:m %))) es)) (doseq [e es] (.put seen e true))))
+        (when-let [e (:c.res (attrs x))] (.put seen e true))))
+    seen))
+
 (defn- obj-refs
   "The file-scope objects an operation's tree names (a block-scope extern's too), none under an unevaluated operand."
   [op]
@@ -7196,7 +7244,7 @@
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
                    :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :trapv trapv :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
+                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :seen (seen-objects tus vars) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
