@@ -35074,6 +35074,19 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   row calls `Lob.m`, not HotSpot's run's `Loa.m` on an Lob, whose verification loaded Lob and failed the runner (the JVMS lets a
   verifier load early; the lowering loads at the instruction): its line by reading until asked again. Not checked: a superclass
   or interface the class may not access, a circularity.
+- **the judges' own two** (program `silent-runner`, sil-runner.ae: silent-defaults' rows cvBool to objectMethodsNames alone, on
+  classes Rn and Ro). The JVM crop's runner read a boolean's ConstantValue 2 as true (arbace/lang/Bytecode.ae's `constantAs`)
+  and indexed toString's names by its getters (arbace/lang/BytecodeCode.ae's `resolveIndy`, an ArrayIndexOutOfBoundsException);
+  both now as HotSpot does. They are sources of the Go build, so the stage 0 that runs the jvm judge sees them only after the
+  re-seed: until then the jvm judge's line of `silent-runner` differs (the judge's own failure), and after it the line is equal.
+  b2j refused Rn (arbace/jvm/b2j/klass.ae's `const-value`: `(char -1)` out of range, and a byte's 300 and a short's 70000
+  too), so its route failed to compile the runner ("Unable to resolve symbol: Rn/z"); it read 2 as true; and its toString
+  printed the shorter list's components (arbace/jvm/b2j/code.ae's `object-method`). Now it narrows as HotSpot does and links
+  toString's mismatch to its BootstrapMethodError (`Rt/indy`). b2j's route is judged on `silent-runner` (`:b2j`); controls
+  `b2j-cv-narrow` and `b2j-record-names`. Not cured here (the core's alone were in scope): the runner's access, final-update and
+  constant-kind checks, which its line of silent-defaults showed missing before the load-time rows (pkgMethod=Q.m and the like);
+  since them both judges fail silent-defaults whole (the runner defines every class first, "class Lfb cannot inherit from final
+  class Lfa"; b2j's compile "Cannot extend final class Lfa"), where HotSpot fails each at its instruction.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
