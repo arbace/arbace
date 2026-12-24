@@ -4,7 +4,7 @@
 # a fabricated host's identity following its executable, version, files and environment, none without a :require command,
 # hosts.edn gaining only the table's hosts a step names (bin/gate's gate_host_ids); the gated crops' pins as bin/gate --pins's
 # awk reads them and as test/gate/crops.ae does; GTS216 (a)'s concurrent chains; the GT9 rules (gate.crops check) on a made-up
-# table and on steps.edn itself; a crop's fragment spliced into steps.edn (gate.crops splice); the fragments' steps equal to the table's (gate-copies-1224). Seconds, no build, no gate run.
+# table and on steps.edn itself; a crop's fragment spliced into steps.edn (gate.crops splice); the fragments' steps and groups equal to the table's (gate-copies-1224). Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
@@ -240,11 +240,16 @@ crops splice "$src/test/gate/steps.edn" "$w/frag2.edn" > "$w/sp2.out" 2>&1 && ba
 cat > "$w/copies.ae" <<'F'
 (require '[gate.crops :as c] '[arbace.string :as str])
 (let [[table dir] *command-line-args*
-      by (into {} (for [s (:steps (c/read-table table))] [(str (:name s)) s]))]
+      t (c/read-table table)
+      by (into {} (for [s (:steps t)] [(str (:name s)) s]))]
   (doseq [f (sort-by str (filter #(str/ends-with? (str %) ".edn") (.listFiles (java.io.File. ^String dir))))]
     (let [lines (str/split-lines (slurp f))
           at (fn [l] (second (re-find #"^\s*;;@ ([a-z-]+)\b" l)))
-          steps (first (reduce (fn [[acc in] l] (if-let [n (at l)] [acc (= n "steps")] [(if in (conj acc l) acc) in])) [[] false] lines))]
+          sec (fn [want] (first (reduce (fn [[acc in] l] (if-let [n (at l)] [acc (= n want)] [(if in (conj acc l) acc) in])) [[] false] lines)))
+          steps (sec "steps")]
+      (doseq [[k v] (read-string (str "{" (str/join "\n" (sec "groups")) "\n}"))]
+        (when (not= v (get (:groups t) k))
+          (println "differs" (str "group" k) (.getName f) "rules")))
       (doseq [s (read-string (str "[" (str/join "\n" steps) "\n]"))]
         (if-let [o (by (str (:name s)))]
           (when (not= o s)
@@ -265,13 +270,17 @@ pyi-check as python-roundtrip
 F
 copies "$src/test/gate/steps.edn" > "$w/copies.out" || bad "the copies not read: $(cat "$w/copies.out")"
 other=$(grep -v '^absent ' "$w/copies.out")
-[ -z "$other" ] && ok "every fragment's step the table holds is the table's, by data" || bad "a fragment and the table differ: $other"
+[ -z "$other" ] && ok "every fragment's group, and step the table holds, is the table's, by data" || bad "a fragment and the table differ: $other"
 unlisted=$(comm -3 <(sed -n 's/^absent \([^ ]*\) .*/\1/p' "$w/copies.out" | sort) <(cut -d' ' -f1 "$w/left-out" | sort))
 [ -z "$unlisted" ] && ok "the fragments' steps left out of the table are the listed $(wc -l < "$w/left-out")" || bad "left out and not listed, or listed and not left out: $(echo $unlisted)"
 # control: one command of the table changed
 sed '/{:name cpp-essential /,/:summary/ s|:cmd "export |:cmd "export CHANGED=1 |' "$src/test/gate/steps.edn" > "$w/changed.edn"
 cmp -s "$w/changed.edn" "$src/test/gate/steps.edn" && bad "the control changed nothing"
 grep -q '^differs cpp-essential cpp.edn cmd$' <(copies "$w/changed.edn") && ok "a command changed in the table is said" || bad "control: $(copies "$w/changed.edn" | head -5)"
+# control: one rule of a group of the table changed
+sed 's|"tools/ppref/" ||' "$src/test/gate/steps.edn" > "$w/changed.edn"
+cmp -s "$w/changed.edn" "$src/test/gate/steps.edn" && bad "the group control changed nothing"
+grep -q '^differs group:cpp cpp.edn rules$' <(copies "$w/changed.edn") && ok "a group changed in the table is said" || bad "control: $(copies "$w/changed.edn" | head -5)"
 
 [ $fail = 0 ] && echo "crops-test: ok" || echo "crops-test: FAILED"
 exit $fail
