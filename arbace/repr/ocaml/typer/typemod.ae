@@ -498,7 +498,9 @@
                       [:Mty_functor nil (transl-modtype env (d 2))])
       :Pmty_with (let [mty (env/scrape (transl-modtype env (d 1)))]
                    (when-not (= :Mty_signature (mty 0)) (type-error "with-constraints on a functor type"))
-                   [:Mty_signature (reduce #(with-constraint env %1 %2) (env/rename-items (mty 1)) (d 2))])
+                   (let [mty [:Mty_signature (reduce #(with-constraint env %1 %2) (env/rename-items (mty 1)) (d 2))]]
+                     (@env/check-well-formed "this instantiated signature" mty)
+                     mty))
       :Pmty_typeof (type-module-type-of env (d 1))
       (type-error (str "module type " (d 0) " outside the slice")))))
 
@@ -954,6 +956,32 @@
             (try (include-mty nil (env/strengthen (aliasable? (assoc e :path a)) (:mty e) a) param) nil
                  (catch arbace.lang.ExceptionInfo x (or (:ocaml-type-error (ex-data x)) (throw x)))))))
 
+(defn- check-well-formed!
+  "Typemod.check_well_formed_module: the types of each group of recursive modules in the module type mty, which a functor's application or a
+  constraint gave its components, are no cycles"
+  [what mty]
+  (case (mty 0)
+    :Mty_functor (do (when-let [[id a] (mty 1)]
+                       (check-well-formed! what a)
+                       (when (and id (not (env/module-bound? id))) (env/add-module! id {:path [:Pident id] :mty a :addr nil})))
+                     (check-well-formed! what (mty 2)))
+    :Mty_signature
+    (let [nested? #(and (#{:module :modtype} (% 0)) (% 3) (#{:Mty_signature :Mty_functor} ((% 3) 0)))]
+      (when-let [items (when (some nested? (mty 1)) (env/rename-items (mty 1)))]
+        (bind-modules! items true)
+        (loop [ms (filter #(= :module (% 0)) items)]
+          (when-let [[m & more] (seq ms)]
+            (if (= :rec-first (get m 5))
+              (let [[next rest] (split-with #(= :rec-next (get % 5)) more) group (cons m next)]
+                (try (env/check-recmod-typedecls! (set (map #(% 2) group)) (map (fn [x] [(x 2) (x 3)]) group))
+                     (catch arbace.lang.ExceptionInfo e
+                       (if-let [t (:ocaml-type-error (ex-data e))] (type-error (str "In " what ": " t)) (throw e))))
+                (recur rest))
+              (recur more))))
+        (run! #(check-well-formed! what (% 3)) (filter nested? items))))
+    nil))
+(reset! env/check-well-formed check-well-formed!)
+
 (reset! ty/package-subtype
         (fn [p1 cs1 p2 cs2]
           ;; with no coercion: the package is used as it is
@@ -1002,7 +1030,15 @@
                            ;; (queue 546b) the expansion of a generic node (a declaration's: a GADT constructor's argument `'b C.t`)
                            ;; made generic too: its nodes (made at the current level) would be shared by every instance, and the
                            ;; instance's variables under them not copied (ppxlib's Extension.M.Payload_parser)
-                           (nd-type memo priv (if (= ty/generic-level (ty/level t)) (env/make-generic! e) e))
+                           ;; the expansion of a recursive one ([`Foo of F(X).t]) names it again: the same node (the abbreviations'
+                           ;; memo, Ctype.expand_abbrev)
+                           (let [k [(d 1) (mapv ty/repr (d 2))]]
+                             (or (get @memo k)
+                                 (let [n (ty/newty2 (ty/level t) [:Tvar nil])]
+                                   (swap! memo assoc k n)
+                                   (let [r (ty/repr (nd-type memo priv (if (= ty/generic-level (ty/level t)) (env/make-generic! e) e)))]
+                                     (swap! n assoc :desc [:Tlink r])
+                                     r))))
                            (type-error (str "This functor application's result has a type of its anonymous argument: "
                                             (env/path-name (d 1)))
                                        {::cannot-erase true}))
@@ -1165,6 +1201,7 @@
                         ;; Subst.modtype (Rescope scope): the result's bound identifiers fresh, their declarations (the
                         ;; argument substituted) registered under them, not over the functor's own
                         res (if (and pid (= :Mty_signature (res 0))) [:Mty_signature (env/rename-items (res 1))] res)]
+                    (check-well-formed! "the signature of this functor application" res)
                     {:desc [:Tmod_apply f a cc] :mty res}))
       :Pmod_apply_unit (let [f (type-module env (d 1) false nil)
                              fm (env/scrape (:mty f))]
