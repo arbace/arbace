@@ -456,14 +456,19 @@ static void t30(void) {
   R(a[1], e0(), a[PE()] = (V(), E).q[1].y);
   R(a[1], e0(), a[PE()] = (V(), E).w[1][0]);
   R(a[1], e0(), a[PE()] = (V(), E).in.y);
+}
+static void t31(void) {
   R(a[1], e0(), a[PE()] = byy((V(), E).q[1]));
   R(a[1], e0(), a[PE()] = (V(), E2 = E).v[1]);
   R(a[1], e0(), a[PE()] = (E2 = E).q[1].x);
   R(a[1], e0(), a[PE()] = (1 ? E : E2).v[1]);
+}
+/* a copy made: ci's machine in cgo, no room in the frame for it */
+static void t32(void) {
   R(a[1], e0(), a[PE()] = (V() ? E : E2).v[1]);
   R(a[1], e0(), a[PE()] = ({ E; }).v[1]);
 }
 int main(void) {
-  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); t26(); t27(); t28(); t29(); t30(); locals(); self(0);
+  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); t26(); t27(); t28(); t29(); t30(); t31(); t32(); locals(); self(0);
   return 0;
 }

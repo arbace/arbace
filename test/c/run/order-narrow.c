@@ -74,16 +74,17 @@ static void same (void)
   V (int, sh == fs ()); V (int, uc < fuc ()); V (int, g < (long) f ()); V (int, sh < (signed char) f ()); V (int, gb < fb ()); V (int, uc < fs ()); V (int, gu < (unsigned long) f ());
 }
 
-/* a conversion to the type itself, a pointer as a long, _Bools, what _Generic and __builtin_choose_expr choose; an _Atomic variable is read by a call, first */
-static double d; static _Atomic int ag;
+/* a conversion to the type itself, a pointer as a long, _Bools; a bit-field wider than an int in the right operand (order-narrow-ci.c: what c2r prints not) */
+static double d;
 static double fd (void) { set (100); d = 100; return 3; }
-static long fa (void) { ag = 100; return 3; }
 static int *fp (void) { p = a + 1; return a + 1; }
+static unsigned fu (void) { set (100); return 3; }
 static void forms (void)
 {
   d = 1; V (int, (double) d + fd ()); d = 1; V (int, (float) d + fd ()); p = a; V (int, (long) p == (long) fp ()); p = a; V (int, (char *) p == (char *) fp ());
-  V (int, gb ^ fb ()); V (int, gb & fb ()); V (int, _Generic (1, int: g + fl (), long: 0)); V (int, __builtin_choose_expr (1, g + fl (), 0));
-  ag = 1; V (int, ag + fa ()); ag = 1; V (long, ag + fa ());
+  V (int, gb ^ fb ()); V (int, gb & fb ());
+  B.w = 7; V (int, g + (B.w & fu ())); V (int, g + (B.w << fu ())); V (unsigned short, us + (B.w + fu ())); V (unsigned short, us ^ (B.w ^ fu ()));
+  V (unsigned char, (int) uc + (B.w + fu ())); V (long, g + (B.w & fu ())); V (long, gl + (B.w & fu ()));
 }
 
 int main (void)
