@@ -1,0 +1,1 @@
+template <class T> struct A { int m() requires (sizeof(T) < 4) { return 1; } int m() requires (sizeof(T) < 4 && sizeof(T) < 2) { return 2; } }; int main() { A<char> a; return a.m(); } // error: ambiguous

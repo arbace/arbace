@@ -4658,21 +4658,21 @@
         ;; (cpp-rt-own4, the code generator: a type-constraint with arguments too, C<T, A...> its immediately-declared
         ;; constraint, the arguments as written resolved in the template's own scope: <bits/chrono.h>'s time_point
         ;; operator<=>'s `three_way_comparable_with<_Dur1> _Dur2`, more constrained than the unconstrained operator<)
+        ;; (cpp-checker-share-1224: the checker's too, `template <E<int> T> void h(T)` against `template <G<int> T>`)
         tcs (concat tcs
-                    (when-not (sema/checking?)
-                      (for [p (:params t)
-                            :when (and (:tc p) (:tc-args p) (:tc-forms p) (not (:pack p)))
-                            :let [c (concept-of t p)
-                                  T (when c (:ty (first (sema/lookup ss (:name p)))))
-                                  as (when (and c T) (resolve-args ss (assoc c :params (vec (rest (:params c)))) (:tc-forms p) false))]
-                            :when as
-                            ;; (cpp-headers-2-1224: a concept's own pack parameter given its arguments as one pack, `OneOf<int, char> T` of
-                            ;; `template <class A, class... B> concept OneOf`, a crash before)
-                            :let [args (vec (cons T (if (some :pack (rest (:params c))) as (mapcat #(if (and (map? %) (contains? % :pack) (nil? (:k %))) (:pack %) [%]) as))))
-                                  ;; (the concept's defaulted parameters, three_way_comparable_with's _Cat = partial_ordering)
-                                  args (try (or (complete-args c args) args) (catch arbace.lang.ExceptionInfo _ args))]
-                            :when (= (count args) (count (:params c)))]
-                        (normal-form (bind-scope (:scope c) (:params c) args nil) (:expr c) (canonical args) 1))))
+                    (for [p (:params t)
+                          :when (and (:tc p) (:tc-args p) (:tc-forms p) (not (:pack p)))
+                          :let [c (concept-of t p)
+                                T (when c (:ty (first (sema/lookup ss (:name p)))))
+                                as (when (and c T) (resolve-args ss (assoc c :params (vec (rest (:params c)))) (:tc-forms p) false))]
+                          :when as
+                          ;; (cpp-headers-2-1224: a concept's own pack parameter given its arguments as one pack, `OneOf<int, char> T` of
+                          ;; `template <class A, class... B> concept OneOf`, a crash before)
+                          :let [args (vec (cons T (if (some :pack (rest (:params c))) as (mapcat #(if (and (map? %) (contains? % :pack) (nil? (:k %))) (:pack %) [%]) as))))
+                                ;; (the concept's defaulted parameters, three_way_comparable_with's _Cat = partial_ordering)
+                                args (try (or (complete-args c args) args) (catch arbace.lang.ExceptionInfo _ args))]
+                          :when (= (count args) (count (:params c)))]
+                      (normal-form (bind-scope (:scope c) (:params c) args nil) (:expr c) (canonical args) 1)))
         rc (when-let [x (:constraint t)] (normal-form ss x nil 0))
         trc (when-let [x (:trailingRequiresClause (:pattern t))] (normal-form ss x nil 0))
         parts (remove nil? (concat tcs [rc trc]))]
@@ -4724,11 +4724,6 @@
         :else (when-let [cs (first (constraint-scope scope nil))]
                 (let [p (normal-form cs a nil 0) q (normal-form cs b nil 0)] (and (subsumes? p q) (not (subsumes? q p)))))))
 
-(def ^:dynamic *no-constraint-order*
-  "cpp-decl2 (the checker): true while two member functions of different classes are compared, whose constraints
-  [over.match.best.general]/2.6 (CWG 2789) does not compare."
-  false)
-
 (defn more-specialized-fn?
   "getMoreSpecialized for a call with `n` arguments: tid1 at least as specialized as tid2 and not the reverse."
   [tid1 tid2 n]
@@ -4748,7 +4743,6 @@
                ;; (cpp-decl2, the checker: and equivalent function parameter lists, [temp.func.order]/6.2: as many parameters,
                ;; an ellipsis in both or neither -- f() requires C<T> and f(...) for f<int>() are ambiguous,
                ;; cpp2a/concepts-return-req1.C)
-               (not *no-constraint-order*)
                (or (not (sema/checking?))
                    (let [g1 (sym-sig (tmpl tid1)) g2 (sym-sig (tmpl tid2))]
                      (and (= (count (:ps g1)) (count (:ps g2))) (= (boolean (:va g1)) (boolean (:va g2))))))
@@ -4779,16 +4773,14 @@
       (and (not ta) tb) true
       ;; the parameters compared are those the call has arguments for ([temp.deduct.partial]/3)
       (and ta tb (not= (:tid ta) (:tid tb))) (let [n (or nargs (count (:ps (:ty a))))]
-                                               (or (binding [*no-constraint-order*
-                                                             ;; (cpp-decl2, the checker: non-static members of different classes, a
-                                                             ;; using-declaration's base member among them: cpp2a/concepts-memfun4.C)
-                                                             (boolean (and (sema/checking?) (:cls a) (:cls b) (not= (:cls a) (:cls b))
-                                                                           (not (:static a)) (not (:static b))))]
-                                                     (more-specialized-fn? (:tid ta) (:tid tb) n))
+                                               (or ;; (cpp-checker-share-1224: templates of different classes too, a using-declaration's
+                                                   ;; among them: CWG 2789 leaves apart members that are no templates alone)
+                                                   (more-specialized-fn? (:tid ta) (:tid tb) n)
                                                    (and (:guide a) (:guide b) (not (more-specialized-fn? (:tid tb) (:tid ta) n)) (guide-better))))
       (and ta (not tb)) false
       ;; (cpp-diff-4-1224: two members of one class whose constraints waited for the class to be complete, declare-fn!'s :trailing-defer)
-      (and (not (sema/checking?)) (:cls a) (= (:cls a) (:cls b)) (not= (:trc a) (:trc b)) (= (map abi/unq (:ps (:ty a))) (map abi/unq (:ps (:ty b)))))
+      ;; (cpp-checker-share-1224: the checker's too, `int m() requires S<T>` against `int m() requires V<T>`)
+      (and (:cls a) (= (:cls a) (:cls b)) (not= (:trc a) (:trc b)) (= (map abi/unq (:ps (:ty a))) (map abi/unq (:ps (:ty b)))))
       (boolean (member-more-constrained? (:scope a) (:trailingRequiresClause (:node a)) (:trailingRequiresClause (:node b))))
       ;; (cpp-concepts-table-1223: [over.match.best.general]/2.6, two non-template functions with the same parameter types,
       ;; the one with a trailing requires-clause (satisfied, since declared) more constrained than the one without
@@ -6908,8 +6900,11 @@
                            ;; (a constrained placeholder's type-constraint, `same_as<T> auto N`, [temp.param]/? with
                            ;; [dcl.type.auto.deduct]/2: the argument's type satisfies it, else no specialization, a sure drop:
                            ;; cpp2a/concepts-placeholder3.C's i<int, true>)
-                           (when (and (map? pt) (= :auto (:k pt)) (:tc pt) (map? a) (map? (:ty a)) (:type-constraint @sema/hooks))
-                             (when (false? ((:type-constraint @sema/hooks) ps (str/trim (str (:tc pt))) (abi/unq (:ty a))))
+                           ;; (cpp-checker-share-1224: a pack's, each element's: `template <I auto... Xs> int n()` called as n<1, 2>())
+                           (when (and (map? pt) (= :auto (:k pt)) (:tc pt) (map? a) (:type-constraint @sema/hooks))
+                             (when (some #(and (map? %) (map? (:ty %)) (not= :auto (:k (:ty %)))
+                                               (false? ((:type-constraint @sema/hooks) ps (str/trim (str (:tc pt))) (abi/unq (:ty %)))))
+                                         (if (vector? (:pack a)) (:pack a) [a]))
                                (throw (ex-info (str "codegen: placeholder constraints not satisfied for " (:name t))
                                                {:codegen/refused :template :cx/sure-drop true})))))
                          (catch arbace.lang.ExceptionInfo e
@@ -8986,16 +8981,17 @@
                       (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (member-tparams scope n)) (count (:params (tmpl (:id %))))))
                               ;; (one entry a template: a conversion's of the same parameter name is found by its name and by its class)
                               (vals (into (array-map) (map (juxt :id identity) named)))))
+          ;; (cpp-tmpl-b: a main file's declarations whose decltype's function names find other functions, cx-decltype-lookups)
+          dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt (member-tparams scope n)))
           chosen (if (:cls scope)
                    (when (next ool-cands) (:id (member-decl-of ool-cands n (fn [] scope) (:path scope) [] [])))
                    ;; (a namespace's, its parameters named otherwise, `g(T t) -> decltype(t.v)` defined as `g(Q q) -> decltype(q.v)`, two before)
-                   (when (and body? (not (sema/checking?)) (not lam-sig?) (or (:trailingRequiresClause pattern) (re-find #"\b(?:decltype|noexcept)\b" (str qt))))
+                   ;; (cpp-checker-share-1224: the checker's too, where no name in the decltype finds a function, which it compares below)
+                   (when (and body? (or (not (sema/checking?)) (empty? dlk)) (not lam-sig?) (or (:trailingRequiresClause pattern) (re-find #"\b(?:decltype|noexcept)\b" (str qt))))
                      (:id (member-decl-of (filter #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (member-tparams scope n)) (count (:params (tmpl (:id %)))))) named)
                                           n (fn [] scope) (:path scope) [] [] true))))
           _ (when (and (next ool-cands) (nil? chosen) (not (sema/checking?)) (not (sema/header-node? n)))
               (fail :template "no one declaration of the member template " (:name n) " to define"))
-          ;; (cpp-tmpl-b: a main file's declarations whose decltype's function names find other functions, cx-decltype-lookups)
-          dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt (member-tparams scope n)))
           old (or chosen
               (some #(when (and (not lam-sig?) (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                 (= (map (juxt :kind :qt :pack) (member-tparams scope n)) (map (juxt :kind :qt :pack) (:params (tmpl (:id %)))))
