@@ -26980,10 +26980,10 @@ c2j's run as a refusal, and hid the emitter's throw below.
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 42, by the JVM's 42 recorded rows (`--record`), 10 of them written by hand from what was found, 32 of the generator's small
-ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and ten mutants of the roads
-(`cdiff.mutants`), four of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
+**The kept programs**: 43, by the JVM's 43 recorded rows (`--record`), 11 of them written by hand from what was found, 32 of the generator's small
+ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and eleven mutants of the roads
+(`cdiff.mutants`), five of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
+road, each held there to its whole line; the other 40 are equal. Two processes one after the other, 2 min 26 s on the
 loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
@@ -26997,6 +26997,12 @@ loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 4. *A reify in a loop analyzed twice* (k6; c2j and emit). A recur that gives a primitive local another type has the loop's body analyzed again; the first
    analysis's reify is in the unit's events and in no code, and c2j emitted it as a deftype, its `create` calling a constructor it has not: a compile
    error of the whole build. A reify's event is none of a deftype now.
+
+   *An empty constant collection's metadata* (k9, clj-empty-meta-1224; c2j and emit): `'^{:a 1} []` was the class's `EMPTY`, its metadata lost in a
+   build in silence (c2j's `lift`, which the emitter shares); a constant of the pool now. The evaluators had it right. c2j's text moves only where
+   such a constant is quoted by itself. arbace/'s sources have none: of 1,041 read, 8 have an empty collection with metadata within a larger quoted form,
+   which the pool wrote rightly before; and none of the 74 sources of a compile with a log at the place took it (arbace.core and c2j's own in them).
+   One that a macro makes in another namespace would not have been seen.
 
 The generator asks no `identical?` of numbers: a box is a value here (§33.3), and the core's evaluator gives one where the JVM makes two.
 
