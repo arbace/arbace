@@ -17,18 +17,18 @@ index, statepoints, the debug-info nodes, and the attributes and metadata the lo
 
 | verdict | sites | meaning |
 |---|---|---|
-| ours | 907 | ours already answers in LLVM's words (by text: the site's words are found in our source) |
+| ours | 904 | ours already answers in LLVM's words (by text: the site's words are found in our source) |
 | group: summary index | 194 | the summary entries (^N): read as forms, never lowered; not ported |
 | shadowed | 137 | a parser check (ours) refuses the module before the Verifier could see it |
 | loud, by the lowering | 117 | ours takes the module, but both roads refuse its construct by name: nothing runs |
 | group: debug info | 113 | debug-info nodes and records: no road lowers them |
-| syntax | 111 | the grammar: our reader refuses the text in its own words |
+| syntax | 110 | the grammar: our reader refuses the text in its own words |
 | group: statepoint and gc | 32 | statepoints, gc.relocate and gc.result: both roads refuse them by name |
 | in memory | 31 | only a module built through the API can fail it (no text spells it) |
-| ours (by module) | 29 | the words are built by pieces in ours, or another check answers first in both; a tiny module showed ours refuses |
+| ours (by module) | 28 | the words are built by pieces in ours, or another check answers first in both; a tiny module showed ours refuses |
 | group: metadata not lowered | 29 | !tbaa, !alias.scope, !alloc_token, !llvm.loop's fields: no road reads them |
 | group: attributes not lowered | 21 | preallocated, initializes, nofpclass and string attributes: no road reads them |
-| cured | 18 | missing, reachable and run by a road: cured here, a probe in test/llvm/probes/verify/ |
+| cured | 23 | missing, reachable and run by a road: cured here, a probe in test/llvm/probes/verify/ |
 | group: target-specific | 1 | RISC-V's vector calling convention |
 | not checked by default | 1 | behind an option opt's verify pass does not set |
 
@@ -60,6 +60,15 @@ of an assume-like call does not lift; parseUInt64's alignment past 64 bits (2^64
 parseArrayVectorType's count past 64 bits and parseUInt32's address space past 32 bits in their words; a cast against a named
 type not defined yet (the parser's opaque placeholder, `LLParser.cpp:6942`).
 
+After a656's reading of 6032d04b29 (three silent groups, confirmed by opt 23.1.5 on its modules): a plain `0x` of 17 or more
+digits whose value holds in 64 bits is judged as one of 16 (`6873`); parseUInt32's refusal is one rule for every caller ours
+reads (`1976`: cc, riscv_vls_cc, alignstack, an attribute group's alignstack, allocsize, vscale_range, an aggregate's indexes, a
+target type's integer parameters, a debug info flag's integer, a use-list order's indexes, a metadata node's number), where ours
+had refused only the address space's; and a named struct used before its definition is the parser's opaque placeholder up to
+it, so that each form's parse-time checks see only the types defined at or before it (`4838`/`9343`, `6925`, `8953`, `8996`;
+an opaque struct is no first class type, Type.cpp:251-262). Ours had resolved the later definition. The table's rows stand
+for these lines by their texts (below).
+
 ## Left for llvm-verify-2
 
 - Ours takes, both roads refuse by name (loud, by the lowering), so only the words differ: `LLParser.cpp:1280`, `1287`, `1353`
@@ -70,7 +79,10 @@ type not defined yet (the parser's opaque placeholder, `LLParser.cpp:6942`).
 ## The table
 
 The verdict for each site; "why" names the module or the parser check that settles it. Lines are those of llvm-project
-23.1.5's sources, the tree the probes cite.
+23.1.5's sources, the tree the probes cite. The table has one row per distinct message text of a file, at the text's first
+line, so its 1,741 rows stand for every site that prints one of their texts: a line whose text an earlier line has is no row
+of its own (187 of LLParser.cpp's 472 error lines, a656's count on 6032d04b29). A row's verdict was read at its first line,
+and a later line may differ (4838 against 9343's row, S3).
 
 | file:line | function | text | verdict | why |
 |---|---|---|---|---|
@@ -185,7 +197,7 @@ The verdict for each site; "why" names the module or the parser check that settl
 | LLParser.cpp:1904 | getGlobalVal | global variable reference must have pointer type | ours |  |
 | LLParser.cpp:1963 | parseStringConstant | expected string constant | ours |  |
 | LLParser.cpp:1973 | parseUInt32 | expected integer | ours |  |
-| LLParser.cpp:1976 | parseUInt32 | expected 32-bit integer (too large) | syntax | the reader refuses the number (p1976) |
+| LLParser.cpp:1976 | parseUInt32 | expected 32-bit integer (too large) | cured | ours refused the number only for addrspace and took it elsewhere (a656 on 6032d04b29, S2): one rule for every caller ours reads (arbace.repr.llvm.read/uint32!); probes verify-*-past-32 |
 | LLParser.cpp:1986 | parseUInt64 | expected integer | ours |  |
 | LLParser.cpp:1999 | parseTLSModel | expected localdynamic, initialexec or localexec | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:2028 | parseOptionalThreadLocal | expected ')' after thread local model | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
@@ -284,12 +296,12 @@ The verdict for each site; "why" names the module or the parser check that settl
 | LLParser.cpp:6840 | convertValIDToValue | invalid use of function-local name | ours |  |
 | LLParser.cpp:6845 | convertValIDToValue | invalid type for inline asm constraint string | loud, by the lowering | both roads refuse inline assembly as a value (p6845); ours takes it: llvm-verify-2 |
 | LLParser.cpp:6865 | convertValIDToValue | integer/byte constant must have integer/byte type | ours |  |
-| LLParser.cpp:6873 | convertValIDToValue | floating point constant invalid for type | cured | a plain 0x double a smaller type cannot hold (llvm-fp-float-hex); probes verify-fp-float-hex-*, verify-fp-half-hex-inexact |
+| LLParser.cpp:6873 | convertValIDToValue | floating point constant invalid for type | cured | a plain 0x double a smaller type cannot hold (llvm-fp-float-hex), at any digit count under 2^64 (a656, S1: 17 or more fell through); probes verify-fp-float-hex-*, verify-fp-half-hex-inexact, verify-fp-hex-17-inexact, verify-fp-half-hex-17-inexact |
 | LLParser.cpp:6902 | convertValIDToValue | floating point constant does not have type ' … ' | shadowed | 6873 answers first for a non-fp type (p6902), ours |
 | LLParser.cpp:6908 | convertValIDToValue | null must be a pointer type | ours |  |
 | LLParser.cpp:6914 | convertValIDToValue | invalid type for undef constant | ours (by module) | p6914 |
 | LLParser.cpp:6919 | convertValIDToValue | invalid empty array initializer | ours |  |
-| LLParser.cpp:6925 | convertValIDToValue | invalid type for null constant | ours (by module) | p6925-zero-label |
+| LLParser.cpp:6925 | convertValIDToValue | invalid type for null constant | cured | p6925-zero-label; a struct defined after the use is the parser's opaque placeholder (a656, S3), which ours resolved: probe verify-fwd-struct-zero |
 | LLParser.cpp:6928 | convertValIDToValue | invalid type for null constant | ours (by module) | p6925-zero-label (a target type without zeroinit) |
 | LLParser.cpp:6933 | convertValIDToValue | invalid type for none constant | ours |  |
 | LLParser.cpp:6939 | convertValIDToValue | invalid type for poison constant | ours | the same check as 6914's, for poison |
@@ -414,9 +426,9 @@ The verdict for each site; "why" names the module or the parser check that settl
 | LLParser.cpp:8881 | parseCall | llvm.dbg intrinsic should not appear in a module using non-intrinsic debug info | ours |  |
 | LLParser.cpp:8913 | parseAlloc | invalid type for alloca | ours |  |
 | LLParser.cpp:8949 | parseAlloc | element count must have integer type | ours |  |
-| LLParser.cpp:8953 | parseAlloc | Cannot allocate unsized type | ours |  |
+| LLParser.cpp:8953 | parseAlloc | Cannot allocate unsized type | cured | a struct defined after the function is opaque there (a656, S3), each form's parse-time checks seeing the types defined at or before it: probes verify-fwd-struct-alloca, verify-fwd-struct-nested-alloca |
 | LLParser.cpp:8989 | parseLoad | expected comma after load's type | ours |  |
-| LLParser.cpp:8996 | parseLoad | load operand must be a pointer to a first class type | ours |  |
+| LLParser.cpp:8996 | parseLoad | load operand must be a pointer to a first class type | cured | an opaque struct is no first class type (Type.cpp:251-262), one defined later included (a656, S3): probes verify-fwd-struct-load, verify-opaque-load-first-class |
 | LLParser.cpp:8998 | parseLoad | atomic load must have explicit non-zero alignment | ours |  |
 | LLParser.cpp:9001 | parseLoad | atomic load cannot use Release ordering | cured | ours answered in the Verifier's words (p9001); probe verify-load-release |
 | LLParser.cpp:9005 | parseLoad | loading unsized types is not allowed | ours |  |
@@ -450,7 +462,7 @@ The verdict for each site; "why" names the module or the parser check that settl
 | LLParser.cpp:9310 | parseGetElementPtr | base of getelementptr must be a pointer | ours |  |
 | LLParser.cpp:9328 | parseGetElementPtr | getelementptr index must be an integer | ours |  |
 | LLParser.cpp:9333 | parseGetElementPtr | getelementptr vector index has a wrong number of elements | ours |  |
-| LLParser.cpp:9343 | parseGetElementPtr | base element of getelementptr must be sized | ours |  |
+| LLParser.cpp:9343 | parseGetElementPtr | base element of getelementptr must be sized | cured | the row stands for 4838 too (a constant gep); a struct defined after the use is unsized there (a656, S3): probes verify-fwd-struct-gep-inst, verify-fwd-struct-gep-const |
 | LLParser.cpp:9347 | parseGetElementPtr | getelementptr cannot target structure that contains scalable vector type | ours |  |
 | LLParser.cpp:9351 | parseGetElementPtr | invalid getelementptr indices | ours |  |
 | LLParser.cpp:9369 | parseExtractValue | extractvalue operand must be aggregate type | ours |  |

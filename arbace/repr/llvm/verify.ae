@@ -137,7 +137,14 @@
 (defn- resolve-type [t] (if (and (symbol? t) (str/starts-with? (name t) "%")) (get *types* t t) (if (and (seq? t) (= (first t) '%)) (get *types* t t) t)))
 (defn- aggregate? [t] (let [t (resolve-type t)] (and (seq? t) (#{'struct 'packed 'array} (first t)))))
 (defn- named-type? [t] (or (and (symbol? t) (nil? (namespace t)) (str/starts-with? (name t) "%")) (and (seq? t) (= (first t) '%))))
-(defn- first-class? [t] (not (or (= t 'void) (and (seq? t) (= (first t) 'fn)))))
+(defn- first-class?
+  "Type::isFirstClassType: not void, a function or an opaque struct (Type.cpp:251-262): a name with no definition (yet: S3,
+  llvm-verify-a656-1224) is one, as `type opaque` is."
+  [t] (let [rt (resolve-type t)] (not (or (= t 'void) (and (seq? t) (= (first t) 'fn)) (= rt 'opaque) (named-type? rt)))))
+(defn- past-u32?
+  "llvm-verify-a656-1224 (S2): an index list holding a number parseUInt32 refuses (2^32 or more): the reader notes it in LLVM's
+  words (arbace.repr.llvm.read/uint32!), and the checks of the list LLParser makes after parsing it never run."
+  [xs] (boolean (some #(and (integer? %) (>= % 4294967296)) xs)))
 (defn- addrspace [t] (if (seq? t) (second t) 0))
 
 (defn- bits
@@ -275,7 +282,9 @@
       (= h 'phi) (norm-type (first ps*))
       (= h 'select) (norm-type (first (nth ps* 1)))
       ('#{call invoke callbr} h) (second (call-fty (first ps) (nth ps 2)))
-      (= h 'extractvalue) (index-type (norm-type (first (first ps))) (rest ps))
+      ;; (S2) an index parseUInt32 refused: LLParser stops at it, before any type; the value keeps one, so that no later use
+      ;; of it is undefined before the reader's note
+      (= h 'extractvalue) (if (past-u32? (rest ps)) (norm-type (first (first ps))) (index-type (norm-type (first (first ps))) (rest ps)))
       (= h 'insertvalue) (norm-type (first (first ps)))
       (= h 'extractelement) (elem (norm-type (first (first ps))))
       (= h 'insertelement) (norm-type (first (first ps)))
@@ -929,7 +938,8 @@
       (verr :parser/fp-hex-wide "constant bigger than 64 bits detected" at)
       hb (when (and w (not= (long hb) (long w)))
            (verr :parser/fp-hex-bits "float hex literal has incorrect number of bits" at))
-      (re-matches #"0x[0-9A-Fa-f]{1,16}" s)
+      ;; any digit count (a656 S1: 17 or more digits under 2^64 fell through every clause)
+      (re-matches #"0x[0-9A-Fa-f]+" s)
       (when-not (double-fits? s t) (verr :parser/fp-invalid "floating point constant invalid for type" at))
       (and (#{'float 'double} t)
            (or (re-matches #"[-+]?[0-9]+\.[0-9]*([eE][-+]?[0-9]+)?" s) (re-matches #"[-+]?0x[0-9A-Fa-f]+\.[0-9A-Fa-f]*[pP][-+]?[0-9]+" s)))
@@ -1156,7 +1166,7 @@
                      :monotonic (verr :parser/fence "fence cannot be monotonic" {:at [:inst-end]})
                      nil)
       (= h 'indirectbr) (when-not (ptr-type? (resolve-type (norm-type (first ps)))) (verr :parser/indirectbr "indirectbr address must have pointer type" {:at [:ty]}))
-      (= h 'load) (do (when-not (ptr-type? (norm-type (first (second ps)))) (verr :parser/load "load operand must be a pointer to a first class type" {:at [:op 1]}))
+      (= h 'load) (do (when-not (and (ptr-type? (norm-type (first (second ps)))) (first-class? (norm-type (first ps*)))) (verr :parser/load "load operand must be a pointer to a first class type" {:at [:op 1]}))
                       (when (and (:atomic o) (nil? (:align o))) (verr :parser/atomic-align "atomic load must have explicit non-zero alignment"))
                       ;; llvm-verify-1224's census: LLParser's own ordering check (LLParser.cpp:8999-9001), before the Verifier's
                       (when (and (:atomic o) (#{:release :acq_rel} (:atomic o))) (verr :parser/load-store-ordering "atomic load cannot use Release ordering" {:at [:op 1]}))
@@ -1216,17 +1226,17 @@
                             (when-not (or (integer? v) (and (seq? v) (= (first v) 'int))) (verr :parser/switch "case value is not a constant integer" {:at [:case idx]}))
                             (when (seen v) (verr :parser/switch "duplicate case value in switch" {:at [:case idx]}))
                             (recur (conj seen v) (next cs) (inc idx))))))
-      (= h 'extractvalue) (let [t (norm-type (first (first ps))) at {:at [:ty]}]
+      (= h 'extractvalue) (when-not (past-u32? (rest ps)) (let [t (norm-type (first (first ps))) at {:at [:ty]}]
                             (when-not (aggregate? t) (verr :parser/extractvalue "extractvalue operand must be aggregate type" at))
-                            (when-not (index-type t (rest ps)) (verr :parser/extractvalue "invalid indices for extractvalue" at)))
-      (= h 'insertvalue) (let [t (norm-type (first (first ps))) vt (norm-type (first (second ps)))
+                            (when-not (index-type t (rest ps)) (verr :parser/extractvalue "invalid indices for extractvalue" at))))
+      (= h 'insertvalue) (when-not (past-u32? (nnext ps)) (let [t (norm-type (first (first ps))) vt (norm-type (first (second ps)))
                                at {:at [:ty]}]
                            (when-not (aggregate? t) (verr :parser/insertvalue "insertvalue operand must be aggregate type" at))
                            (let [it (index-type t (nnext ps))]
                              (when-not it (verr :parser/insertvalue "invalid indices for insertvalue" at))
                              (when-not (= (norm-type it) vt)
                                (verr :parser/insertvalue (str "insertvalue operand and field disagree in type: '" (tstr vt) "' instead of '" (tstr (norm-type it)) "'")
-                                     {:at [:op 1]}))))
+                                     {:at [:op 1]})))))
       (= h 'extractelement) (let [[[vt] [it]] ps] (when-not (and (vec-type? (norm-type vt)) (int-type? (norm-type it))) (verr :parser/vector "invalid extractelement operands")))
       (= h 'insertelement) (let [[[vt] [et] [it]] ps vt (norm-type vt)]
                              (when-not (and (vec-type? vt) (= (elem vt) (norm-type et)) (int-type? (norm-type it))) (verr :parser/vector "invalid insertelement operands")))
@@ -1576,6 +1586,7 @@
   "LLParser::parseUseListOrderIndexes and sortUseListOrder: the indexes a permutation of [0, size) that changes the order,
   as many as the value's uses (`n`, nil for a value without a use list)."
   [v idxs n]
+  (when-not (past-u32? idxs) ; (S2) parseUInt32 refused an index first
   (let [at {:at [:find "{"]} k (count idxs)]
     (when (< k 2) (verr :parser/uselistorder "expected >= 2 uselistorder indexes" at))
     (when-not (= (set idxs) (set (range k))) (verr :parser/uselistorder "expected distinct uselistorder indexes in range [0, size)" at))
@@ -1583,7 +1594,7 @@
     (when n
       (cond (zero? (long n)) (verr :parser/uselistorder "value has no uses" {:at :start})
             (= 1 n) (verr :parser/uselistorder "value only has one use" {:at :start})
-            (not= n k) (verr :parser/uselistorder (str "wrong number of indexes, expected " n) {:at :start})))))
+            (not= n k) (verr :parser/uselistorder (str "wrong number of indexes, expected " n) {:at :start}))))))
 
 (defn- implicit-renames
   "The intrinsics a module calls undeclared, by the names LLParser declares them with (the overload types mangled); and the
@@ -1611,8 +1622,14 @@
     (phase-parser* forms)))
 
 (defn- phase-parser* [forms]
+  ;; llvm-verify-a656-1224 (S3): LLParser reads the module once, in order, and a named struct used before its definition is
+  ;; its opaque placeholder until then (getTypeRef's forward reference; setBody at the definition): each form's parse-time
+  ;; questions (sized, first class, a null, undef or poison constant's type) see the types defined at or before it alone. Types
+  ;; are defined at module level only, so the form's place among the module's items is the definition's place against the use
+  (let [all *types* so-far (volatile! {})]
   (doseq [[fi f] (map-indexed vector forms)]
-    (binding [*ctx* {:form fi :item 0}]
+    (when (= (first f) 'llvm/type) (vswap! so-far assoc (second f) (get all (second f))))
+    (binding [*ctx* {:form fi :item 0} *types* (if (rd/off? :parser/type-forward) all @so-far)]
       (case (first f)
         (llvm/define llvm/declare) (parse-function f)
         llvm/global (parse-global f)
@@ -1657,7 +1674,7 @@
                                                       (doseq [g (take fi forms) :when (not (#{'llvm/meta 'llvm/named-meta 'llvm/uselistorder} (first g)))]
                                                         (walk (if (#{'llvm/global 'llvm/define 'llvm/declare 'llvm/alias 'llvm/ifunc} (first g)) (drop 2 g) g))))
                                                     @n))))
-        nil)))
+        nil))))
   ;; validateEndOfModule's order: comdats, metadata, debug locations, implicit intrinsics, then undefined globals
   ;; D1120-3: before them all, a blockaddress whose function was never defined (LLParser.cpp:276-279)
   (when (and (not *partial*) *bafwd* (seq *bafwd*))
