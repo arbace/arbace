@@ -229,6 +229,9 @@
 (def ^:const F-PEDANTIC 1024) ; cpp-read: -pedantic or -pedantic-errors, an identifier's characters C++23's (XID) alone, as libcpp's CPP_PEDANTIC
 (def ^:const F-NAMED 2048)    ; cpp-read-tail5: C++23's named-universal-character \N{...} in identifiers ([lex.universal.char], P2071R2)
 
+(def ^:const F-CSTD 4096)     ; c-front-silent-1224: C, the standard's features by their own bits (without it C reads them all)
+(def ^:const F-NOPEXP 8192)   ; c-front-silent-1224: strict C89 and C94: `p` takes no sign in a pp-number (libcpp's extended_numbers)
+
 (def ^:const EOF -1)
 ;; cppScan's states
 (def ^:const AT-LINE-START 0) (def ^:const HASH 1) (def ^:const OTHER 2) (def ^:const HEADER-NAME 3)
@@ -267,9 +270,9 @@
   [^Scanner s ^long bit] (not (zero? (bit-and (long (st s FEAT)) bit))))
 
 (defn- feat?
-  "Arbace (CX2): whether a feature C reads always (digit separators, u'a', u8'a') is on: true in C, by
-  the standard's bit in C++."
-  [^Scanner s ^long bit] (or (not (cxx? s)) (cfeat? s bit)))
+  "Arbace (CX2): whether a feature of the later standards (digit separators, u'a', u8'a') is on: by the standard's bit in C++ and in C
+  read with F-CSTD, always in C without it."
+  [^Scanner s ^long bit] (or (not (or (cxx? s) (cfeat? s F-CSTD))) (cfeat? s bit)))
 
 (defn- peek-byte
   "scanner.peek: the byte `d` after the offset, or -1 past the end."
@@ -701,7 +704,7 @@
         (= c 46) (do (shift s) (recur false))
         ;; CS326 (a): libcpp takes no sign after an exponent letter that follows a digit separator (`1'e+2` is `1'e`,
         ;; `+`, `2`, in gcc: probed)
-        (contains? #{101 69 112 80} c) (do (shift s) (let [c (rune s)] (when (and (not q) (or (= c 43) (= c 45))) (shift s))) (recur false))
+        (contains? #{101 69 112 80} c) (do (shift s) (let [e c c (rune s)] (when (and (not q) (or (= c 43) (= c 45)) (not (and (contains? #{112 80} e) (cfeat? s F-NOPEXP)))) (shift s))) (recur false))
         ;; Arbace (CS326 (a)): libcpp's lex_number: under digit separators every `'` is taken, and the ones that
         ;; end the number are given back ("A number can't end with a digit separator"): a run of `'` belongs to the
         ;; number when an identifier character follows it (ASCII; a UCN or other byte would be read by forms_identifier_p
@@ -768,6 +771,8 @@
     (loop [i (inc q)]
       (let [b (if (< i len) (bit-and (long (aget buf i)) 0xff) -1)]
         (cond
+          (> (- i q) 17)
+          (do (err s (str (pos-str s start) ": raw string delimiter longer than 16 characters")) (fail s))
           (= b 40)
           (let [dl (- i q 1)
                 end (loop [j (inc i)]
@@ -796,7 +801,7 @@
                   (rune s)
                   (let [^Tok t (new-token s (udl-suffix s kind 34)) text ^String (.-src t)]
                     (if (.contains text "\r\n") (tok (.-ch t) (.replace text "\r\n" "\n") (.-sep t) (.-pf t) (.-po t)) t)))))
-          (or (< b 0) (> (- i q) 17) (contains? #{32 41 92 34 10 9 11 12 13} b))
+          (or (< b 0) (contains? #{32 41 92 34 10 9 11 12 13} b))
           (do (err s (str (pos-str s start) ": invalid character in raw string delimiter")) (fail s))
           :else (recur (inc i)))))))
 
