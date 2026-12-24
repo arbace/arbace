@@ -2591,19 +2591,25 @@
                    (some (fn [v] (some #(refs-sym? % v) more)) f))))
           (let [lp (loop [x s] (if (tr/is? x :LABELLED) (recur (tr/f x :body)) x))
                 {:keys [f]} (pattern-binds (tr/f lp :cond))
-                tests (->> (tree-seq tr/tree? tree-children (tr/f lp :cond))
-                           (filter pattern-instanceof?)
-                           (filter (fn [x] (some (fn [v] (and (contains? f v) (some #(refs-sym? % v) more)))
-                                                 (pattern-vars (tr/f x :pattern))))))
-                es (map #(:f (ex env (tr/f % :expr))) tests)]
-            (if (every? pure? es)
+                ;; the tests whose variables the rest reads, or a later one of these tests (!(a instanceof A x) ||
+                ;; !(x.f instanceof B y)), in their order
+                tests (reduce (fn [ts x]
+                                (if (some (fn [v] (and (contains? f v)
+                                                       (or (some #(refs-sym? % v) more) (some #(refs-sym? (tr/f % :expr) v) ts))))
+                                          (pattern-vars (tr/f x :pattern)))
+                                  (cons x ts)
+                                  ts))
+                              ()
+                              (reverse (filter pattern-instanceof? (tree-seq tr/tree? tree-children (tr/f lp :cond)))))
+                ;; each test and the rest are converted in the scope the tests before them leave
+                penv (atom env)
+                binds (mapv (fn [x] (let [e (:f (ex @penv (tr/f x :expr)))] [(pattern-form @penv penv (tr/f x :pattern)) e])) tests)]
+            (if (every? pure? (map second binds))
               (do (note! :flow/loop-pattern-scope)
                   (into (stmt env ctx s)
-                        [(reduce (fn [form [x e]]
-                                   (list (h env 'if-instance) [(pattern-form env (atom env) (tr/f x :pattern)) e] form
-                                         match-exception-default))
-                                 (do-form (stmts env ctx more))
-                                 (reverse (map vector tests es)))]))
+                        [(reduce (fn [form [p e]] (list (h env 'if-instance) [p e] form match-exception-default))
+                                 (do-form (stmts @penv ctx more))
+                                 (rseq binds))]))
               (into (stmt env ctx s) (stmts env ctx more))))
           (empty? more) (stmt env ctx s)
           ;; if whose pattern variables are in scope in the rest of the block

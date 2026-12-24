@@ -4,6 +4,8 @@
 # name). The rule is test/gate/load-inputs.ae (what it reads, and what it does not see, there); what a shared script names and
 # a step does not load, with the reason, test/gate/load-inputs-exceptions.edn.
 #   1. the checkout: no fault, and every exception names a step
+#   3. (fail-open-4-1224) the shell libraries a step's scripts source lie in its inputs too (test/gate/sourced-libs.ae; the pairs
+#      unheld when the rule came, test/gate/sourced-libs-known.edn), and its control
 #   2. a made-up checkout: a verb's script names a namespace, which requires another; the step declares the first alone and the
 #      second is named; declared, or excepted, nothing is
 # About half a minute, no build.
@@ -42,6 +44,23 @@ table ''; rule "$w/table.edn" "$m" "$w/mtracked" "$w/none.edn"
 table '"arbace/x/"'; rule "$w/table.edn" "$m" "$w/mtracked" "$w/none.edn" && [ ! -s "$w/out" ] && ok "control: declared, nothing named" || bad "control, declared: $(head -3 "$w/out" "$w/err")"
 table ''; echo '{s {"arbace/x/two.ae" "a made-up reason"}}' > "$w/some.edn"; rule "$w/table.edn" "$m" "$w/mtracked" "$w/some.edn" && [ ! -s "$w/out" ] \
   && ok "control: excepted, nothing named" || bad "control, excepted: $(head -3 "$w/out" "$w/err")"
+
+# 3. the libraries sourced (fail-open-4-1224)
+libs() { arbace_tool -p "$root/test" "$root/test/gate/sourced-libs.ae" "$@" > "$w/out" 2> "$w/err"; }
+if libs "$root/test/gate/steps.edn" "$root" "$w/tracked" "$root/test/gate/sourced-libs-known.edn" && [ ! -s "$w/out" ]; then
+  ok "the checkout: a library a step's script sources lies in its inputs, but for the pairs known"
+else bad "a sourced library not in a step's :inputs (SCRIPT LIB STEP; stale: a known pair no step has):"; sed 's/^/     /' "$w/out" "$w/err" | head -60; fi
+mkdir -p "$m/bin/lib"; printf '%s\n' '#!/bin/bash' '. "$root/bin/lib/one.bash" && x' > "$m/bin/s"; : > "$m/bin/lib/two.bash"
+printf '%s\n' '# . "$root/bin/lib/never.bash"' 'source "$root/bin/lib/two.bash"' > "$m/bin/lib/one.bash"; : > "$m/bin/lib/never.bash"
+printf '%s\n' bin/s bin/lib/one.bash bin/lib/two.bash bin/lib/never.bash > "$w/ltracked"
+ltable() { printf '{:steps [{:name s :cmd "bin/s" :inputs ["bin/s" %s]}]}\n' "$1" > "$w/ltable.edn"; }
+ltable ''; libs "$w/ltable.edn" "$m" "$w/ltracked" "$w/none.edn"
+[ "$(cat "$w/out")" = $'bin/s\tbin/lib/one.bash\ts' ] && ok "control: a sourced library not declared is named" || bad "control: not found by name: $(head -3 "$w/out" "$w/err")"
+ltable '"bin/lib/one.bash"'; libs "$w/ltable.edn" "$m" "$w/ltracked" "$w/none.edn"
+[ "$(cat "$w/out")" = $'bin/lib/one.bash\tbin/lib/two.bash\ts' ] && ok "control: what the declared library sources is named, a comment's not" \
+  || bad "control, the second link: $(head -3 "$w/out" "$w/err")"
+ltable '"bin/lib/"'; echo '{"bin/s" ["bin/lib/one.bash"]}' > "$w/k.edn"; libs "$w/ltable.edn" "$m" "$w/ltracked" "$w/k.edn"
+[ "$(cat "$w/out")" = $'stale\tbin/s\tbin/lib/one.bash' ] && ok "control: a known pair no step has is stale" || bad "control, stale: $(head -3 "$w/out" "$w/err")"
 
 [ "$fail" = 0 ] && echo "load-inputs-test: passed" || echo "load-inputs-test: FAILED"
 exit "$fail"
