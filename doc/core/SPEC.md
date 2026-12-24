@@ -34611,7 +34611,11 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   its expression gives, so `A<1>`, `A<1u>` and `A<true>` are three classes; deduced with the value and equal to the parameter's
   ([temp.deduct.type]/13, /20); a constrained placeholder that it does not satisfy takes the candidate out (`nttp-auto-values.cpp`,
   `nttp-auto-addresses.cpp`, `nttp-auto-deduction.cpp`, `nttp-auto-constrained.cpp`). A value is a number, a function, a member, or an address in a static object
-  with its offset; of a class type it is one const object a value, `_ZTAX...E` (`nttp-class-values.cpp`). The names are clang 23's, `TnDa` among them.
+  with its offset; of a class type it is one const object a value, `_ZTAX...E` (`nttp-class-values.cpp`). A parameter's type is also a class deduced from the
+  argument, `template <std::array A>`, and an argument deduces the parts of its parameter's type, `template <class C, class T, T C::*M> struct
+  X<M>` (`nttp-deduced-types.cpp`). The names are clang 23's, `TnDa` among them.
+- **A pack's name inside an expansion around it is one element** (`T` in `f(box<T>...)`), at any place of an argument list, and a
+  fold-expression is evaluated in a template argument (`eif_t<(same<T, U> && ...), int>`; `pack-elements-and-folds.cpp`).
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
 constexpr object of a class read as a constant; a goto out of a scope with destructors; a template argument of class type that
@@ -34651,7 +34655,8 @@ taken by `int *`, then refused. One rule for both is a later branch's, with the 
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
-than the three roads to run; **CPD-4** the wide run is no step of any tier.
+than the three roads to run; **CPD-4** the wide run is no step of any tier; **CPD-5** a template argument's type is the code generator's
+alone (the checker keeps its values, its records unchanged), and where clang's and g++'s names of an argument differ ours are clang's.
 
 ## 52. Random class files against HotSpot (class-diff-1223)
 

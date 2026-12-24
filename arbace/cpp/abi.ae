@@ -770,6 +770,13 @@
       ;; (cpp-s8: a concept-id with dependent arguments, likewise an unresolved name, clang's mangleExpression of a
       ;; ConceptSpecializationExpr as its written name and arguments)
       :concept (str (source-name (:name x)) (template-args (:args x)))
+      ;; (cpp-diff-3-1223: a fold-expression, Itanium 5.1.6's fl fr fL fR <operator-name> <expression> [<expression>], the operands
+      ;; of a binary one in the order written)
+      :fold (let [[p i] (:args x) left? (= :left (:dir x))
+                  c (or (expr-op-codes (:op x)) (fail :mangle "operator " (:op x)))]
+              (if i
+                (str (if left? "fL" "fR") c (mangle-expr (if left? i p)) (mangle-expr (if left? p i)))
+                (str (if left? "fl" "fr") c (mangle-expr p))))
       "sizeof" (str "st" (mangle-type* (:type x)))
       ;; (cpp-s13: sizeof...(P) of a template parameter pack P, Itanium 5.1.6's sZ <template-param>; <bits/stl_iterator_base_funcs.h>'s
       ;; signatures under <format>)
@@ -885,8 +892,8 @@
   ^String [a]
   (cond
     ;; a non-type parameter as an argument is an expression: X T_ E
-    ;; (a pack's expansion, sp T_: cpp-diff-3-1223)
-    (= :tparam-v (:k a)) (str "X" (when (:pack a) "sp") (template-param (:i a)) "E")
+    ;; (a pack's expansion, sp T_, but its element's name in an expansion around it, ::element: cpp-diff-3-1223)
+    (= :tparam-v (:k a)) (str "X" (when (and (:pack a) (not (::element (meta a)))) "sp") (template-param (:i a)) "E")
     (= :texpr (:k a)) (str "X" (mangle-expr a) "E")
     (and (contains? a :pack) (not (:k a))) (str "J" (apply str (map template-arg (:pack a))) "E")
     ;; a function's or a variable's address (X ad L <mangled> E E), a reference's entity (L <mangled> E), a null pointer
@@ -967,7 +974,12 @@
                   :b (builtin-codes (:n bare))
                   ;; a deduced return type in a function template's signature (auto: Da)
                   ;; (cpp-diff-3-1223: a constrained non-type parameter's, `C auto`: Dk or DK <type-constraint>)
-                  :auto (if-let [k (:tk bare)] (str (if (:decltype bare) "DK" "Dk") (type-constraint k)) (if (:decltype bare) "Dc" "Da"))
+                  ;; (and a class template's name for the class deduced, `template <fixed S>`: the template's name)
+                  :auto (if (:ctad bare) (let [{:keys [ctad name path]} bare]
+                                          (cond (empty? path) (template-prefix "" ctad name)
+                                                (= [[:ns "std"]] path) (template-prefix "St" ctad name)
+                                                :else (str "N" (template-prefix (mangle-prefix path) ctad name) "E")))
+                        (if-let [k (:tk bare)] (str (if (:decltype bare) "DK" "Dk") (type-constraint k)) (if (:decltype bare) "Dc" "Da")))
                   ;; GNU's complex T: C <type> (§5.1.5)
                   :complex (sub-or [:t sk] #(str "C" (mangle-type* (:of bare))))
                   ;; GNU's vector type: Dv <lanes> _ <type> (§5.1.5, the vendor extension clang and GCC write)
