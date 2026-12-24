@@ -34930,6 +34930,13 @@ would be unordered or partially ordered, a template's specialization or an inlin
 before such a variable is initialized; and a constinit variable whose initializer is not folded is initialized at run time
 in its place in the order, not first.
 
+**A requires-expression in a template argument is a limit** (cpp-concepts-table-1223; built as recommended, not ruled by
+the user). `typename enable_if<requires { requires NL<T>; }, int>::type = 0` leaves the template viable whatever `NL<T>`:
+in the code generator template.ae's text evaluator of a non-type template argument gives "not a constant: requires", and
+were the argument handed to sema's evaluator, the nested `requires NL<T>` would still be "a dependent concept-id", its
+concept-id not evaluated after substitution. A requires-expression in a constraint, a requires-clause or a variable
+template's initializer is judged as the rows above show; this one is outside the table's rows and is left to a later branch.
+
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
