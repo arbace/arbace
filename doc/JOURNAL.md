@@ -4177,3 +4177,18 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Checked:** dup-check 879 of 879, std-rows 836 of 836 bodies with 56 of 56 planted faults (before the merge); on the merged tree 11 probes and the compile check. **Not run:** the whole types group after its two rewritten probes; core-kernel's c2r controls as a whole (the final proofs').
 - **Left:** `n * f()` of a u8 where f's result proves to be a u32 later is E0308 here, E0277 in rustc. Alternatives and limits: doc/rust/FRONTEND-SURVEY.md, rust-silent-4-1224.
 - **Built as recommended, not ruled by the user.**
+
+## 2026-12-24 14:40 UTC: amd64's encoder at its edges, held to llvm-mc's bytes; asm-amd64-essential's copy in steps.edn (amd64-encode-edges-1224)
+
+- **What:** test/asm/encode-edges-amd64.ae, 3,588 rows: the forms the native emitter writes at the ends of their fields (every base, index and scale, disp8 and disp32, imm8 and imm32, the byte registers with and without REX, shifts, SSE and AVX with memory, the locked widths, lea, the short forms of rax). 3,296 encoded, 292 refused by name, none against the architecture; x86i decodes 3,295 of the 3,296 as the matcher says (the one is an absolute address of 0x80000000, which its disp32 sign-extends). `bin/repr-asm encode-edges` now serves amd64 and arm64.
+- **llvm-mc 23.1.5** (the main host, the pack's judge.sh): 3,588 lines, 3,588 the same.
+- **Found:** a value wider than its field is cut by llvm-mc and by our matcher alike (100 rows named `either`). The emitter writes none, and the loader's check would refuse one in an image, but an executable has no such check: emit-imm-guard-1224 makes it a refusal in the emitter.
+- **The gate's table:** steps.edn's copy of asm-amd64-essential lacked `bin/repr-asm limits` since sizes-1224, so that check ran in no step; the copy is the fragment's again. The same comparison over the 195 fragment steps found cpp-essential's copy behind too (gate-copies-1224 cures it and holds the copies equal).
+- **Read by the coordinator.** `encode-edges` is the last command of asm-amd64-essential (18 s, 1.7 GiB on the arm64 VM). **Not run:** that step's whole chain (the final proofs').
+
+## 2026-12-24 14:40 UTC: The gate's table and the crops' fragments hold the same steps (gate-copies-1224)
+
+- **Found** while reading amd64-encode-edges-1224: test/gate/steps.edn, which the gate runs, keeps copies of the steps of test/gate/crops/*.edn, and two had fallen behind. cpp-essential's lacked `bin/cppi codegen-gen --only-list` of the essential list and the self-test, so C++'s own code generator had no essential check in the gate since the fragment gained it; asm-amd64-essential's lacked `bin/repr-asm limits` (cured by its own branch). asm-arm64-decode's fragment lacked the table's :start-after.
+- **Cured,** and test/gate/crops-test.bash now holds every step of a fragment equal to the table's, by data, with a control (one command changed). Eight steps stand in fragments alone, listed there with their reasons: C++'s and OCaml's compiled checks were never put in, LLVM's round trip waits for a verb, Python's three waited for records now in the tree. Putting them in is the user's to decide.
+- The fragments' input groups (:cpp, :rust, :pyi) had fallen behind the table's too: aligned and held.
+- **Checked:** bin/gate --plan, audited-test 19 of 19, crops-test. **Not run:** cpp-essential itself (about 30 s more on the arm64 VM; amd64 not measured).
