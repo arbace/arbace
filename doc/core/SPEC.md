@@ -10050,9 +10050,10 @@ The link moves in each but the texts'. A blank line inserted moves the link alon
 
 The 11 have one definition or none to part (`Map`, `Set` and the `Labels` modules among them); none was left whole for another reason. The crops' whole corpora (§16.14's 39 and 94) were not judged again.
 
-**Controls** (`units managed`, 65 rows, one of them that neither sample is left whole): a join that gives another program, a value crossing two definitions, a cell without a name
+**Controls** (`units managed`, 66 rows, one of them that neither sample is left whole): a join that gives another program, a value crossing two definitions, a cell without a name
 (each program judged as one unit, named in its link and on stderr with its reason); the fronts' numbers left in the units (16 units move for 2 in OCaml, 5 for 1 in Scheme); a program one unit (the edit
-moves the program); two definitions swapped, or their names swapped, in the link; a stamp, a constant's place or a value's number changed; a definition left out.
+moves the program); two definitions swapped, or their names swapped, in the link; a stamp, a constant's place or a value's number changed; a definition left out;
+a macros' graph (`:late`) with another gensym's number, which moves nothing, and with another string, which moves the shell.
 
 **The compilers still take a program whole (CR6-S27 (a), §39.12).** So for these two crops "a unit's change rebuilds that unit alone" holds for the units, their
 keys and the link, **not for the compiled code**. A definition kept through the store would have to be cut out and keyed at every run, and that alone costs about what
