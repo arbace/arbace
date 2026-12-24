@@ -2328,6 +2328,18 @@ reads the resource.
 - The macros of a header (`EOF`, `errno`, `assert`, `va_arg`) are recovered the same way; `errno` is
   `^{:c/macro "errno"} @(__errno_location)`.
 - `#` and `##` leave no trace beyond the invocation's text: the forms hold their result.
+- Where C23 6.10.5.5 leaves open whether a name is replaced again, gcc's answer is taken (c-pp-context-1224, 2026-12-24; cc's hide sets
+  before): a macro is off while its own expansion is read, an argument's expansion included, and on again with the first token read past
+  it. A name met while its macro is off stays a name for good; one made by `##` is a new one. So `f(2)(9)` of `#define f(a) a*g` and
+  `#define g(a) f(a)` is `2*9*g`, and the idioms that repeat a macro (`__VA_OPT__` with a deferred name, `EVAL (REPEAT ...)`) are
+  replaced. The look for a function-like macro's `(` passes new-lines, but no directive and no end of an included file: the name before
+  one is no invocation. Such a callee is printed parenthesized, as CS82 (b)'s: `(W)(4)`, and `(G)(4)`, `(H (1))(4)` where another
+  macro's invocation gave the name, for the print has the directive elsewhere or not at all. The same reader reads C++'s sources
+  (arbace.repr.cpp), and its converter writes `W` so too, `G` where the text loses a conditional line. The
+  preprocessor says which names these are (its `:kept`), wherever the macro was defined; a name painted in a header's macro too. A
+  callee whose last name is one is parenthesized whole, `(a.op)(4)`, `(p->op)(4)`, C++'s `(n::f)(4)`; so is a function's name where it is
+  declared, `int (W)(int x)` (`^:c/paren-name` on the name). Where the forms have no place for it (an attribute's name, a keyword that is
+  a macro), C's read is refused by name (class `:kept-macro-name`), and C++'s declaration or statement is its text, `(T)` in it.
 
 ### 9.5 Errors
 

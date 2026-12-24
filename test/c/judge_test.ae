@@ -3074,8 +3074,13 @@
     (put-files w {"b1.c" "int a = 1;\nint b = 3;\\\n" "b3.c" "int a = 1;\nint b = 4; // note \\\n" "cr.c" "int b = 5;\\\r\n" "endif.c" "#if 1\nint b = 6;\n#endif\\\n"
                   "note.c" "int b = 7; // note \\" "b2.c" "int b = 8;\n#define X 1\\" "stray.c" "int a = 1;\nint b;\\"
                   "h1.h" "#define X 9\\\n" "h1.c" "#include \"h1.h\"\nint b = X;\n" "h2.h" "#define X 1\\" "h2.c" "#include \"h2.h\"\nint b = X;\n"
+                  ;; white space between the backslash and the new-line (gcc's splice); with no new-line the backslash is stray
+                  "sp.c" "int b = 9;\\ \t\n" "strayb.c" "int a = 1;\nint b;\\ "
                   ;; (c-names-1224: blanks after the backslash: a stray token where no new-line follows them, a splice before one)
-                  "blank.c" "int a = 1;\nint b;\\ \t" "spl.c" "int b = 9;\\ \n"})
+                  "blank.c" "int a = 1;\nint b;\\ \t" "spl.c" "int b = 9;\\ \n"
+                  ;; a line that begins with a splice counts (c-pp-context-1224)
+                  "ln.c" "int a;\n\\\nint b = __LINE__;\n" "ln2.c" "int a;\n\\ \n\\\n\nint b = __LINE__;\n"})
+    (kept "sp.c" "b 9") (kept "ln.c" "b 3") (kept "ln2.c" "b 5") (stray "strayb.c" ":2:7")
     (kept "b1.c" "b 3") (kept "b3.c" "b 4") (kept "cr.c" "b 5") (kept "endif.c" "b 6") (kept "note.c" "b 7") (kept "b2.c" "b 8")
     (kept "h1.c" "9")
     (kept "spl.c" "b 9")
@@ -3195,6 +3200,23 @@
       (is (= :ok (:status r)))
       (is (= {4 1} (:lines r)))
       (is (re-find #":4:9: expected ';' before numeric constant" (first (get (:all-texts r) 4)))))
+    ;; c-pp-context-1224: a preprocessor's error does not end the read: the literals' errors and the checker's after it, as gcc 15.2's
+    ;; (gcc.dg/cpp/c23-ucn-1.c), after an #if's error, an #error and before a missing #endif
+    (doseq [[nm text want] [["ppif.c" "#if U'\\ud800'\n#endif\nvoid *a = U\"\\ud800\";\nint b = '\\x';\nint c = u8'ab';\nint f (void) { return nope; }\n"
+                             {1 #"valid universal character" 3 #"valid universal character" 4 #"no following hex digits" 5 #"multi-character literal" 6 #"nope"}]
+                            ["pperr.c" "#error no\nvoid *a = U\"\\ud800\";\nint b = '';\nint f (void) { return nope; }\n"
+                             {1 #"no" 2 #"valid universal character" 3 #"empty character constant" 4 #"nope"}]
+                            ["ppopen.c" "void *a = U\"\\ud800\";\n#if 1\nint b = u8'ab';\nint f (void) { return nope; }\n"
+                             {1 #"valid universal character" 3 #"multi-character literal" 4 #"nope"}]]]
+      (let [r (rd nm text ["-std=c23"] :compile)]
+        (doseq [[l re] want] (is (some #(re-find re %) (get (:all-texts r) l)) (str nm ":" l " " (pr-str (:all-texts r)))))))
+    ;; a missing file ends gcc (a fatal error, "compilation terminated"): the errors before it and its own, none of the text after
+    ;; (the parser's "unexpected EOF" at the cut stays, which gcc has not)
+    (doseq [[nm text want] [["ppinc.c" "#error no\n#include \"nofile.h\"\nvoid *a = U\"\\ud800\";\nint f (void) { return nope; }\n" [1 2]]
+                            ["ppemb.c" "const char a[] = {\n#embed \"nofile.bin\"\n};\nint f (void) { return nope; }\n" [2]]]
+            :let [ts (:all-texts (rd nm text ["-std=c23"] :compile))]]
+      (is (every? ts want) nm)
+      (is (= [] (remove #(re-find #"unexpected <?EOF" %) (mapcat val (apply dissoc ts want)))) nm))
     ;; a keyword enumerator, then `_Bool` where gcc expects `;`: both errors of the line
     (let [r (rd "kw.c" "typedef enum { false = 0, true = 1 } _Bool;\n" ["-std=c23"] :compile)
           ts (get (:all-texts r) 1)]

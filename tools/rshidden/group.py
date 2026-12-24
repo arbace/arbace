@@ -13,7 +13,7 @@ groups = collections.OrderedDict()
 facts = []
 for l in open(hidden):
     f = re.findall(r'"([^"]*)"', l)
-    if re.match(r'\((required|open|fields) ', l):
+    if re.match(r'\((required|open|fields|unsized|needs|tail) ', l):
         facts.append('   "%s"' % ' '.join([l[1:l.index(' ')]] + f))
     elif f and (f[0] in have or l.startswith('(module ')):
         groups.setdefault((f[1], ' '.join(f[2:])), []).append(f[0])
