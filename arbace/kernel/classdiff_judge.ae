@@ -273,6 +273,17 @@
     (into {} (for [[m r c] (read-string (str "[" (slurp p) "]"))] [[(str m) (long r)] (str c)]))
     {}))
 
+(defn- family-of [p] (or (second (re-find #"^Cd([a-z]+)_" (str p))) "other"))
+
+(def value-floor
+  "Of a family's rows equal outright (neither refused, host-seed, known nor the verifier's), the share that must be equal by a
+  value, not only because both sides threw alike (main's check of 12-24, after a7ac's clojure-diff finding), once the family
+  has floor-rows of them: 50%, below the lowest share of rows with a value in HotSpot's own lines of round 1 and round 2 (exc
+  59.8%; array 79.3%, mix 87.4%, every other family 97% or more), so that a generator whose seeds collapse into throwing alike,
+  or a route that throws where HotSpot does too, fails by its family (built as recommended, not ruled by the user, 2026-12-24)."
+  0.5)
+(def floor-rows "The rows equal outright a family needs before value-floor holds (a round, not a kept program cut short)." 100)
+
 (defn judge
   "GOT's lines (the core's, or a route's) held to WANT's (HotSpot's), for the programs of the lists (MAIN CLASS... a line): [OK
   LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's or of no listed one (a route's
@@ -327,10 +338,11 @@
             ;; refused whole: !!refused FAMILY;... and no row (every row ends with |); a line of rows whose first is refused
             ;; (!!refused FAMILY|...) has its other rows compared (the control "route refuses row 0")
             (and (str/starts-with? g "!!refused ") (not (str/includes? g "|")))
-            (do (cnt :refused) (doseq [f (str/split (subs g 10) #";")] (cnt [:refused f])) (note p :refused (subs g 10)))
+            (do (cnt :refused) (cnt [:fam (family-of p) :refused-program]) (doseq [f (str/split (subs g 10) #";")] (cnt [:refused f])) (note p :refused (subs g 10)))
             :else
             (do
               (cnt :compared) (vswap! bytes + (count w))
+              (when (or (str/blank? w) (str/blank? g)) (cnt [:fam (family-of p) :nothing]))
               (if (and (str/starts-with? g "!!") (not (str/starts-with? g "!!refused ")))
                 (do (fault :crash (str p " crash: " (cut g 400))) (note p :crash true))
                 (let [rw (rows w)
@@ -348,6 +360,14 @@
                           (cnt :known) (cnt [:known (kn i)])
                           (say (str "known " p " row " i " " (kn i) ": hotspot " (pr-str (get rw i)) " route " (pr-str (get rg i)))))
                       bad (remove #(or (mapped? %) (kn %)) differ)
+                      ;; each row's class by the program's family (main's check of 12-24, after a7ac's clojure-diff finding:
+                      ;; rows equal only because both sides threw alike are counted apart from rows equal by their values)
+                      _ (let [fam (family-of p) dset (set differ) bset (set bad) vset (set vrows)]
+                          (doseq [i (range (dec (count rw)))]
+                            (let [ts (remove str/blank? (str/split (str (get rw i)) #" "))]
+                              (cnt [:fam fam (cond (ref? i) :refused (bset i) :faulty (and (dset i) (kn i)) :known
+                                                   (dset i) :host-seed (vset i) :verifier (empty? ts) :empty
+                                                   (every? #(str/starts-with? % "!") ts) :exception :else :value)]))))
                       refs (filter ref? (range (count rg)))]
                   (doseq [i refs] (cnt :refused-rows) (cnt [:refused-row (subs (get rg i) 10)]))
                   (when (seq refs) (note p :refused-rows (into (sorted-map) (for [i refs] [i (subs (get rg i) 10)]))))
@@ -366,10 +386,24 @@
         (when (zero? (long (get @c :compared 0))) (fault :reference "reference: no line compared"))))
     (let [k @c
           fams (fn [kind] (sort (keep (fn [[x n]] (when (and (vector? x) (= kind (first x))) (str (second x) " " n))) k)))
+          by-fam (reduce (fn [m [x n]] (if (and (vector? x) (= :fam (first x))) (assoc-in m [(second x) (nth x 2)] n) m)) (sorted-map) k)
+          fam-line (fn [[fam m]]
+                     (let [rows (reduce + 0 (map #(long (get m % 0)) [:value :exception :refused :host-seed :known :verifier :faulty :empty]))
+                           v (long (get m :value 0)) eq (+ v (long (get m :exception 0)))
+                           share (if (pos? eq) (/ (double v) eq) 0.0)
+                           low? (and (>= eq (long floor-rows)) (< share (double value-floor)))]
+                       [low? (str (if low? "fault " "") "class-diff family " fam ": " rows " rows, " v " equal by a value ("
+                                  (format "%.1f" (* 100 share)) "% of the rows equal outright" (when low? (str ", under the floor " (long (* 100 (double value-floor))) "%")) "), "
+                                  (get m :exception 0) " equal only as both threw alike, " (get m :refused 0) " refused rows, "
+                                  (get m :refused-program 0) " programs refused alike, " (get m :host-seed 0) " host-seed, "
+                                  (get m :verifier 0) " the verifier's (named), " (get m :known 0) " known, " (get m :faulty 0) " faulty, "
+                                  (get m :empty 0) " empty rows, " (get m :nothing 0) " programs printing nothing")]))
+          fam-lines (mapv fam-line by-fam)
+          floor-bad (count (filter first fam-lines))
           refused (fams :refused) refused-rows (fams :refused-row)
-          faults (reduce + 0 (map #(long (get k % 0)) [:reference :missing :crash :faulty :generator :a4]))]
+          faults (+ (long floor-bad) (reduce + 0 (map #(long (get k % 0)) [:reference :missing :crash :faulty :generator :a4])))]
       [(zero? faults)
-       (conj @out (str "class-diff: " (count order) " programs; " (get k :compared 0) " lines of reference compared (" @bytes
+       (conj (into @out (map second fam-lines)) (str "class-diff: " (count order) " programs; " (get k :compared 0) " lines of reference compared (" @bytes
                        " bytes): " (get k :pass 0) " pass, " (get k :faulty 0) " faulty (" (get k :rows 0) " rows), "
                        (get k :crash 0) " crashed, " (get k :missing 0) " missing, " (get k :refused 0) " refused whole by name"
                        (when (seq refused) (str " (" (str/join ", " refused) ")")) ", " (get k :generator 0) " the generator's, "
