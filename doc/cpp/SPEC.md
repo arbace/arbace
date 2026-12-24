@@ -1127,6 +1127,9 @@ The list is short because the checker also refuses right programs. Of 139 sample
 (2026-12-24, main `feb96a3116`); most of the causes are judgements the code generator has and the checker does not get. So a diagnosis enters the
 list only when it was wrong for none of the right programs measured; the others, "cannot convert", "call is ambiguous", an abstract
 class's object, a private base among them, remain `bin/repr-cpp check`'s alone, and a program wrong in that way alone may still be built.
+As built the check is on by default, for every verb that generates: programs, the corpora and the runtime's own units. It costs 18 % of
+the time to generate a program (14 samples: 60.7 s with it, 51.2 s without, the same code byte for byte). On is the recommendation of the
+branch that built it; the default is the user's to decide, and not ruled yet.
 `CPP_GEN_CHECK=0` (`bin/cppi codegen --no-check`) leaves the checker out; the output then says `NOT CHECKED` for each file. Held by
 `test/cpp/selftest/road-check.sh`. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
 
