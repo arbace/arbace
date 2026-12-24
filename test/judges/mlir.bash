@@ -58,4 +58,7 @@ cp "$d/tx-results.edn" "$d/tx-record.edn"
 judge "rule 2: text samples --record, an unanchored --only keeps the other rows of the record" "$([ "$(txj "$d/tx-record.edn" --record)" = 0 ] && grep -q '"text/other/read-samples.mlir#0"' "$d/tx-record.edn" && grep -q '"text/samples/oracle-samples.mlir#0"' "$d/tx-record.edn" && grep -q '"text/samples/read-samples.mlir#0"' "$d/tx-record.edn"; echo $?)"
 printf '[["text/samples/read-samples.mlir#0" :pass ""]\n ["text/samples/zz-read-samples.mlir#0" :pass ""]]\n' > "$d/tx-lost.edn"
 judge "rule 2: text samples, an unanchored --only holds its own corpus's recorded row the run lacks" "$([ "$(txj "$d/tx-lost.edn")" != 0 ]; echo $?)"
+# memo-sweep-1224: a form edited in mode :full prints as edited, also where the old print's 32-bit hash is the new one's (its mutant)
+ARBACE_PATH=$here/test:$apath "$exe" -m mlir.kept-test > "$scratch/kept.out" 2>&1; rc=$?; grep '^FAIL' "$scratch/kept.out"
+judge "mode :full: an edited form is not printed as its kept text (mlir.kept-test)" "$rc"
 judges_end

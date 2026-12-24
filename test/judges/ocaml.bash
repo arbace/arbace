@@ -41,4 +41,6 @@ judge "control: the same file known as :not-printed passes" "$([ "$(cmp_rc --ori
 # memo-sweep-1224: two programs typed in one process, each against its own directories' interfaces, with the old key's mutant
 ARBACE_PATH=$here/test:$apath "$exe" -m ocaml.units-test "$d/units" > "$d/out" 2>&1; rc=$?; grep '^FAIL' "$d/out"
 judge "the typer keeps no interface of another program's directories (ocaml.units-test)" "$rc"
+ARBACE_PATH=$here/test:$apath "$exe" -m ocaml.literals-test > "$d/out" 2>&1; rc=$?; grep '^FAIL' "$d/out"
+judge "the typer's integer literals as ocamlc reads them (ocaml.literals-test, bin/repr-ocaml literals)" "$rc"
 judges_end

@@ -12,7 +12,7 @@
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
 d=$scratch/go; mkdir -p "$d/goroot/bin" "$d/goroot/src/p1" "$d/goroot/src/p2" "$d/goroot/src/p3" "$d/cand" "$d/out" "$d/r/bin/lib/repr-go" "$d/r/tools/gocmp"
-cp "$(base_file bin/lib/repr-go/check)" "$d/r/bin/lib/repr-go/check"; cp "$here/bin/lib/renamed-env.bash" "$d/r/bin/lib/"
+cp "$(base_file bin/lib/repr-go/check)" "$d/r/bin/lib/repr-go/check"; cp "$here/bin/lib/renamed-env.bash" "$here/bin/lib/atomic-build.bash" "$here/bin/lib/root-guard.bash" "$d/r/bin/lib/"; : > "$d/r/VERSION"
 cat > "$d/goroot/bin/go" <<'X'
 #!/bin/bash
 g=$(cd "$(dirname "$0")/.." && pwd)
@@ -88,4 +88,7 @@ judge "control: the text level's src/a.go known as a difference, differs at line
 judge "(b) and (f): the text level's src/a.go known by a bare reason (the form before) excuses nothing" "$([ "$(textj '{"src/a.go" "r"}' '[["src/a.go" 12]]')" = 1 ]; echo $?)"
 s=$( (judges_overlay arbace/repr/go.ae; ae -e "(require 'arbace.repr.go) (prn (mapv first (arbace.repr.go/text-known-bad {\"src/a.go\" {:status :mising :reason \"r\"} \"src/b.go\" \"r\" \"src/c.go\" {:status :missing :reason \"r\"}})))" 2>&1 | tail -1) )
 judge "(f): the text level's misspelled status :mising and a bare reason are rows it cannot hold ($s)" "$([ "$s" = '["src/a.go" "src/b.go"]' ]; echo $?)"
+# memo-sweep-1224: goi's kept escape tags follow the forms of the package's imports, and no fault is kept (its mutant)
+ARBACE_PATH=$here/test:$apath "$exe" -m repr.go.escape-tags-test "$d/escape" > "$d/out.escape" 2>&1; rc=$?; grep '^FAIL' "$d/out.escape"
+judge "goi's kept escape tags are those of the forms they are read for (repr.go.escape-tags-test)" "$rc"
 judges_end
