@@ -2789,3 +2789,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Run, on arm64:** nine port programs interpreted, ports-q4 and ports-look2 compiled, all as their goldens; si's unit tests; the essential subset without a regression; the 13 test files of Chez's that the change can reach (102 mats pass, 29 fail, 252 not run, 4 skipped, unchanged by the last commit), their records renewed.
 - **Limits, in the SPEC (§14):** the size of Chez's decoding buffer is not known (under 20,000 bytes), si's is 1,024 characters: built as recommended, not ruled by the user; an encoding error under error mode `raise` comes at the write and not at the flush.
 - **Not run:** the other files of Chez's tests, amd64. The last commit (f5bab01175) read by the same reader: holds; one small fault it found (a repositioned port in error mode `raise` keeps what it had decoded) is cured in a commit of its own, still to come.
+
+## 2026-12-24 00:43 UTC: Three checks that were red on this amd64 host, cured (hunt-amd64-1223)
+
+- **How they were found:** a run, step by step on this host, of the gate steps' tests that nothing had run since the branches of 12-22 and 12-23 landed (39 steps, cut to what those branches touch); it goes on.
+- **core-cures-test was red on main** since judges-named-3 landed: run_scheme calls a function the test did not cut out with it, and reads a record the test did not make. The test has both now: 242 checks, 0 failed.
+- **asm-arm64-decode** judged the host's own code as arm64's on a host that is not one: it is judged only where the host is an arm64 ELF.
+- **jsi-fma-check:** two products of the page world's file times could be fused into one rounding on arm64; both are converted now. Its control looked for `1000000.0`, which the printer writes `1e6` since its literals changed: it had not been able to find the fault it plants.
+- **Read** by the main session, line by line; the cures' author is the one who ran the hunt. **Not run:** 107 of the 109 tests of test/gate at today's main: they run once when the gate's light tests have landed.
