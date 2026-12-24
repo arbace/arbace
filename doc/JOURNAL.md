@@ -4378,3 +4378,33 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The merge** with main's c-diff (rows "to be read") keeps both, by hand; `c-diff --controls` run on the merged head.
 - **Left:** a pack's list itself is not pinned and its sum not printed; a run that leaves no report does not count against the floor (c-diff's is cured by cpp-enum-bool-2-1224's control).
 - **Built as recommended, not ruled by the user.**
+
+## 2026-12-24 16:40 UTC: The user's rulings of 15:24 UTC on 2026-12-24
+
+- **Asked** in five rounds, twenty questions, after "ask decidables, if any". The goal stays "all the engineering of the core plan, the fixes included"; these answers say what belongs to it.
+- **Inside the goal, against the recommendation (which was: after it):** OCaml's type checker takes no unsound program (17 of 20 known ones taken today), started now; Rust's lifetime checks; Haskell's roles of `coerce` and its kind checking, both; the four places where Clojure differs from the JVM (a default method declared again without a body, two unrelated defaults, `set!` of an immutable field and of a final static one); the five silent differences that the specification counted as outside (x86's memory order between threads in lowered machine code on arm64; C++ and Rust destructors before an uncaught exception ends the program; `-ftrapv`; an unsigned value of 2^31 or more through a pointer of another type; a volatile packed member read in parts), which are sized first and shown to the user before anything is built.
+- **Inside the goal, as recommended:** variables captured in order by c2j; repr/java's marks by SHA-256 in place of a 32-bit hash; `reap` takes C's list of self-checking programs from the programs' own verdict lines; three JDK annotation types linked into executables, their size measured first; the essential gate's four changes (C++'s runtime build and cpp-check-essential to full; samples of diffcheck and java-compiled that rotate, programs to full; C's list rotated; core-inventory, core-asm-sample and the template-meaning sample into essential).
+- **After the final proofs:** the checks run by hand become steps of the full, weekly and oracle tiers; a crop's own machine leaves the hot path crop by crop, from records and speeds. The proofs run Python's and OCaml's essential lists; Python's whole Lib/test and OCaml's opam libraries come with the next weekly run.
+- **After the goal:** Haskell's 128 interfaces recorded in one run of the pinned GHC; Java to Go made idiomatic; C's inline assembly with a template, sockets, position-independent executables, units sharing structure in memory.
+- **Confirmed as built:** every choice listed as "built as recommended", and C to Rust's refusal of programs that read the floating-point flags. On the Mac: the cure of Python's reading and printing, and 100 random Python and 100 random OCaml programs.
+
+## 2026-12-24 16:40 UTC: The user's rulings of 16:05 UTC on 2026-12-24
+
+- **Asked** in two rounds, eight questions, after "Ask decidables."; every answer the recommended one.
+- **Built in this goal:** three of the five silent differences of doc/core/LIMITS.md: an unsigned value of 2^31 or more through a function pointer of another type, gcc's -ftrapv, and C++'s destructors before an uncaught exception (g++ runs none when nothing catches it), the last one last, with its cost measured. For the other two (memory order, volatile packed members) no wrong answer was found.
+- **Scheme (SC223):** an uncaught error leaves `parameterize` first and is then reported, as Chez does.
+- **The class verifier** refuses what java 26 refuses in the two cases that JVS13 (a) had left: a handler over a constructor's own initializer call, and a constructor that sets a superclass's field before super().
+- **`^long`** matches the JVM together with the four other Clojure differences, before the final builds, so that c2j's text changes once (before: after the goal).
+- **C++'s checker** runs before code generation by default; a switch turns it off.
+- **The listing of Java's fences** joins an existing weekly step; the litmus tests run by hand in the final proofs' arm64 stage.
+- **Rust:** the fixes of rust-silent-5-1224 may be committed to their branch and main merged into it, the survey saying that core's own sources aren't judged yet (a permission check had stopped the agent's command, which dropped that note); committed by the main session at 75b328a815. The directory compiler/rustc_borrowck of github.com/rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67 (the pinned rustc's commit) was fetched for reading, into .tmp; nothing of it is in the tree.
+
+## 2026-12-24 16:40 UTC: Rust's definitions numbered as rustc numbers them (rust-numbering-1224)
+
+- **What was wrong:** a derive's items and the items a macro makes inside a function had other disambiguators than rustc's (`{impl#n}`, `Y#n`, `{closure#n}`, `{constant#n}`), which ended in a refusal or a failed link.
+- **rustc's rule,** measured with the pinned rustc's `-Zunpretty=hir-tree` on small programs (its sources are not among our pins): definitions are made fragment by fragment, depth first; the file's text whole, then each macro call and each item under a macro attribute in the text's order; a number counts the definitions of the same parent and name made before. Written down in doc/rust/FRONTEND-SURVEY.md.
+- **Ours now:** the expansion tells each fragment its number and the def collector numbers by it; the reading of source lines for `#[derive(` is gone.
+- **With it:** an inline const in a closure runs; a struct that is Sized only by a supertrait's bound has rustc's field order; a record's type in a method's block is found by its DefId's path.
+- **Judged by** rustc's names: 511 definitions of 15 programs, in name and order (`bin/rust-front dup-check --rustc`), four planted faults; probes b192 and b193 with a planted fault each; std programs against rustc's output, two of them wrong before.
+- **Left:** lengths, counts and discriminants are no definitions of ours; a macro known only after another call's expansion is not put off as rustc puts it off. **Found:** a `const` or `static` function pointer made from a closure does not run. **Not run:** rust-front essential, core-check and core-attrs, owed on the merged head.
+- Read by another agent: six new programs, 603 definitions against rustc's, one program's sample against its v0 symbols; every difference is a length's, an async body's or an extern block's, named above or refused.
