@@ -1,7 +1,9 @@
 // floating literals whose places lie past every type's range, by hexadecimal exponent and by decimal exponents beyond int's range
 // (a9a3's F1 follow-up): infinity and zero; a zero mantissa zero whatever its exponent; a mantissa of 300 zero digits bringing a
-// huge exponent back into range. Before, 0x1p1000000000L built 2^1000000000 exactly, 0x1p4294967297L's exponent was truncated
-// by an int, and 1e3000000000L threw in BigDecimal's reading
+// huge exponent back into range. Before, 0x1p1000000000L built 2^1000000000 exactly, 0x1p4294967297L's exponent overflowed
+// an int (a throw), and 1e3000000000L threw in BigDecimal's reading; g++ 15.2's and clang++ 23's output (the
+// queue's 7c2dd30ed1), with g++'s -Woverflow "floating constant exceeds range" and "truncated to zero" and clang's -Wliteral-range
+// "magnitude of floating-point constant too large" and "too small" warnings
 #include <stdio.h>
 int main() {
   long double a = 0x1p100000L, b = 0x1p1000000000L, c = 0x1p-1000000000L, d = 0x1p4294967297L, e = 0x0p99999999999L;
