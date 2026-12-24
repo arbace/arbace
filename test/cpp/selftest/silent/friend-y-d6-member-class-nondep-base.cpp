@@ -1,6 +1,7 @@
-// cpp-friends-2-1224, the other side of a80665d's d4: a member class of a class template whose bases are not dependent, B<int> and
-// another member class K of O, stays searched: B<int>::F and K::F the friends ([temp.dep.general]/3, as d2).
-// Expected "0 1" and "0 1"; built as recommended, not ruled by the user/main, and not run by a compiler here.
+// cpp-friends-2-1224, the other side of a80665d's d4: a member class of a class template whose base B<int> is not dependent stays
+// searched, B<int>::F the friend; one whose base is another member class K of O (O::K), a member of the current instantiation and
+// so a dependent base ([temp.dep.type], [temp.dep.general]/3), is not: ::F the friend.
+// g++ 15.2 and clang++ 23.1.5 print "0 1" and "1 0" (main's measure, -O0).
 extern "C" int printf(const char *, ...);
 template<class... X> void out(X... x) { ((void)printf("%d ", (int)x), ...); printf("\n"); }
 #define G template<class U> static int g(U t) { return requires { t.p; }; }

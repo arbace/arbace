@@ -5640,30 +5640,46 @@
       (f *cx-members-in-progress*))))
 
 (defn- enclosing-dependent-base?
-  "a80665d's d4 and main's lookup cases (cpp-friends-2-1224): whether the base specifier `qt` of a class defined in `scope` depends
-  on a parameter of an enclosing template, [temp.dep.type]/9 with [temp.dep.general]/3 -- a member class of a class template's
-  specialization (O<int>::C : B<T>), a local class of a function template's (L : B<T>) --, which no class template's own
-  instance marks (template.ae's :dep-bases, its own head only). The base is resolved again in `scope` with every enclosing
-  template's parameter (each :tparams scope's bindings: a type's marked :targ, not the instance's own name the scope also holds;
-  a pack's aside) standing for itself; dependent when its type then is. Not when it does not resolve so, nor for a base naming
-  no parameter (B<int>) or a member of the current instantiation (O::K, K): those stay searched."
-  [scope qt]
+  "a80665d's d4 and main's lookup cases (cpp-friends-2-1224): whether the base specifier `qt` of a class defined in `scope` is a
+  dependent base by an enclosing template, [temp.dep.type]/9-10 with [temp.dep.general]/3 -- a member class of a class template's
+  specialization (O<int>::C), a local class of a function template's (L) --, which no class template's own instance marks
+  (template.ae's :dep-bases, its own head only). Dependent when
+  - the specifier, resolved again in `scope` with every enclosing template's parameter (each :tparams scope's bindings: a type's
+    marked :targ, not the instance's own name the scope also holds; a pack's aside) standing for itself, is dependent: B<T>,
+    O<T>::K; or
+  - it names a class nested in an enclosing class template's specialization, a member of the current instantiation and so a
+    dependent type that is not the current instantiation (g++ 15.2 and clang++ 23 alike, main's measure): K, O::K, an alias
+    `using KK = K;` -- unless the specifier names that specialization by a template-id, O<int>::K, which the first test judges.
+  B<int>, and a base naming no enclosing template's entity, stay searched."
+  [scope qt bid]
   (let [ps (for [s (loop [s scope acc []] (if s (recur (:parent s) (if (= :tparams (:kind s)) (conj acc s) acc)) acc))
                  [nm es] (seq (:names s)) :let [e (peek (vec es))]
                  :when (and (map? e) (not= :pack (:e e)) (or (not= :type (:e e)) (:targ e)))]
              [nm e])
-        ids (when (and (seq ps) qt) (set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str qt))))]
-    (when (some #(contains? ids (first %)) ps)
-      (let [ss (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope) :extern-c (:extern-c scope))]
-        (doseq [[nm e] ps]
-          (enter! ss nm (case (:e e)
-                          :type {:e :type :ty {:k :tparam :i 0 :tid -1 :name nm} :pos -1}
-                          (:tmpl :ttp) {:e :ttp :i 0 :tid -1 :pos -1}
-                          {:e :nttp :i 0 :tid -1 :ty (:ty e) :pos -1})))
-        (boolean
-          (try ((requiring-resolve 'arbace.cpp.template/dependent?)
-                (binding [*decltype-failed* nil *dt-own* nil *on-refusal* nil] (resolve-type ss (str qt))))
-               (catch arbace.lang.ExceptionInfo _ false)))))))
+        ids (when (and (seq ps) qt) (set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str qt))))
+        ;; the class template specializations enclosing the class (their class scopes on the way out)
+        insts (when qt (set (for [s (iterate :parent scope) :while s :when (= :class (:kind s))
+                                  :let [c (abi/cls (:cls s))] :when (and c (:tmpl c))]
+                              (:id c))))]
+    (boolean
+      (or (when (some #(contains? ids (first %)) ps)
+            (let [ss (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope) :extern-c (:extern-c scope))]
+              (doseq [[nm e] ps]
+                (enter! ss nm (case (:e e)
+                                :type {:e :type :ty {:k :tparam :i 0 :tid -1 :name nm} :pos -1}
+                                (:tmpl :ttp) {:e :ttp :i 0 :tid -1 :pos -1}
+                                {:e :nttp :i 0 :tid -1 :ty (:ty e) :pos -1})))
+              (try ((requiring-resolve 'arbace.cpp.template/dependent?)
+                    (binding [*decltype-failed* nil *dt-own* nil *on-refusal* nil] (resolve-type ss (str qt))))
+                   (catch arbace.lang.ExceptionInfo _ false))))
+          (when (seq insts)
+            (let [outers (when bid (loop [c (abi/cls bid) out []]
+                                     (if (and c (= :class (:kind (:outer c))))
+                                       (recur (abi/cls (:cls (:outer c))) (conj out (:cls (:outer c))))
+                                       out)))
+                  in (some insts outers)]
+              (and in (not (contains? insts bid))
+                   (not (re-find (re-pattern (str "(?:^|[^A-Za-z_0-9])" (java.util.regex.Pattern/quote (str (:name (abi/cls in)))) "\\s*<")) (str qt))))))))))
 
 (defn- declare-class! [scope0 n]
   (or (cx-lazy-member-class! scope0 n)
@@ -5805,7 +5821,7 @@
                                          ;; a base dependent in a template's pattern (CODEGEN.md G3: [temp.dep]/4)
                                          (or (contains? (:dep-bases (abi/cls id)) bi)
                                              ;; (cpp-friends-2-1224: or on an enclosing template's parameter, a class no instance marked)
-                                             (and (not (contains? (abi/cls id) :dep-bases)) (nil? ss) (enclosing-dependent-base? scope qt)))
+                                             (and (not (contains? (abi/cls id) :dep-bases)) (nil? ss) (enclosing-dependent-base? scope qt (:id bt))))
                                          (assoc :dependent true)))))
       ;; (queue 463, the checker: the class's definition, where an implicitly deleted special member's reason is reported)
       (when (and (checking?) (:range n)) (abi/update-cls! id assoc :cx-node {:range (:range n)}))
