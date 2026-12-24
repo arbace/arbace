@@ -2849,3 +2849,26 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** on the Mac: holds.
 - **Run on arm64:** the generated forms and the 28 checks; run1 177 s on a loaded host, run2 92 s, run3 81 s; the C reference 84 s. After the last commit one run of the C reference (no gate step) failed lost-update under load, 22 meetings of 102, and said so. Not run: amd64.
 - The needed count of late wake-ups is a fixed 27: built as recommended, not ruled by the user.
+
+## 2026-12-24 01:27 UTC: The optimizing passes: programs with the shapes that fold and sink act on (passes-diff-2-1223)
+
+- **What was missing:** the random programs of the other checks caught none of fold's and sink's planted faults (passes-diff-1223); hand-written texts alone did.
+- **`bin/core-kernel passes-shapes`** draws C programs of seven shapes: constants through a phi and an arm, narrowed; a folded narrow number widened; a division or remainder by a constant zero; a global read, written and used after; used in one arm; a volatile one. Each program's text is held to every route of the passes, then the planted faults run seed after seed until each is caught. Seeds 1 to 8: 57 texts, every route equal.
+- **Kept for the gate's step passes-sample** (about 70 s more): one text for each of three plants (lost-wrap, fold-trap, store-over-load). Each must be caught by the text, by its shape alone, and not by the same program without its shape; each pass without the plant must be equal.
+- **What counts as caught is one rule:** a row that differs and whose planted run ended as a program ends, or by a trap of the program's; a timeout, a refusal or a fault of the runner is no catch. A self-check holds the rule.
+- **Read by two non-authors,** three rounds: ten findings, among them a check that had called a route "caught" that changed no text; all cured. Not read: three merges of main, one of them with a list resolved by hand.
+- **Run on arm64 at the landing head's parent 86cf46b776:** the kept texts (3 of 3) and the controls. By hand on this host, at an earlier head: seed 1's text has the same sum on amd64. **Not run:** the step on amd64 at this head.
+- **Limits, in the SPEC (§34.15):** the shapes' loop constant is 1, so one direction is drawn; volatile-move is no plant here.
+
+## 2026-12-24 01:32 UTC: cgo-sample whole: every run equal, one red of go vet's
+
+- The verdict that goi-instances-1223's entry still owed, at its head 2fb8ad5cdd: 102 programs, 101 of 101 runs equal ci's (cstruct-cases.c has none), 1,024 of 1,078 functions plain, goi errors 0, gofmt 0; 3,071 s, peak 3.4 GB. Before, the run could not end.
+- **It fails on one line:** in c-diff-kept.c, a random program, the C says `x && x`, cgo's Go says it too, and go vet refuses "redundant and". Cured on cgo-layouts-1224.
+
+## 2026-12-24 01:38 UTC: OCaml's typer: classes, object types, polymorphic methods and fields judged as ocamlc does (oi-class-1223)
+
+- **What it cures:** class types and their constraints, `#c` types, self types, coercions, polymorphic methods and record fields with the value restriction and an instance at each use, recursive values; a universal variable that leaves its scope is refused, universal variables pair as they are met. A type too deep for the typer is "Limit of the typer", no crash.
+- **How it was read:** a non-author ran 175 small programs in four rounds against ocamlc 5.5.0 and main. Each of the first rounds found right programs that main took and the branch refused; one cure broke 44 right prefixes of OCaml's own typing-poly tests, which the author's proof caught. At the landing head 168 of the 175 verdicts are ocamlc's, and in the other seven main judges the same.
+- **Run at c7ef8db006:** the typer's rows, 270 of 270; the object programs, 131 of 133 as ocamlc, two recorded differences; the 95 phrases of typing-poly that main takes; the 143 files of the standard library, all typed, four signatures printed otherwise (a polytype's variables by name); the compile check, 64 sources, 0 failed. **Not run:** OCaml's corpora beyond these, the gate.
+- **Unsound and open, main the same, named in doc/ocaml/TYPER.md §35:** the inclusion of a signature's type declarations is never checked (`sig type t = int … end` over `struct type t = string … end` passes), variance annotations are not checked, private rows unify through their manifest, an existential can leave its match. They are the crop's own, outside the core plan: the user is asked whether to go on.
+- Two later findings of the reader are on oi-class-2-1224.
