@@ -22,7 +22,7 @@
 // (CR12-P44 (a), the comparison), unchecked: its callees' native entries asked for without their checks (a control);
 // --native-checks FILE writes the checks made in order (§25). --native-windows off: the four windows' slabs fixed (the stack, the
 // data, the heap, the read-only data), every access to another mapping a step (the comparison), stale: a window kept when its
-// slab was unmapped (a control), fresh: each entry from Go learns its windows again (the comparison). --native-yield-state gen, sp, top, depth or arena: what a poll's yield and a step that is
+// slab was unmapped (a control), fresh: each entry from Go learns its windows again (the comparison). --native-yield-state gen, ver, sp, top, depth, arena or exits: what a poll's yield and a step that is
 // no call leave out, the windows set again or one part of the thread's state (coreflat.NativeYieldDrop, controls). --native-tls off: every thread's native code reads the main thread's thread-local objects
 // (coreflat.NativeTLS, §26, llvm-tls's control). --native-sse3 off: the processor taken to have no fisttp (§24.3, a control).
 // --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
@@ -181,10 +181,10 @@ func main() {
 			switch {
 			case len(args) > 1 && args[1] == "on":
 				coreflat.NativeYieldDrop = ""
-			case len(args) > 1 && (args[1] == "gen" || args[1] == "ver" || args[1] == "sp" || args[1] == "top" || args[1] == "depth" || args[1] == "arena"):
+			case len(args) > 1 && (args[1] == "gen" || args[1] == "ver" || args[1] == "sp" || args[1] == "top" || args[1] == "depth" || args[1] == "arena" || args[1] == "exits"):
 				coreflat.NativeYieldDrop = args[1]
 			default:
-				internal(nil, "--native-yield-state: on, gen, ver, sp, top, depth or arena")
+				internal(nil, "--native-yield-state: on, gen, ver, sp, top, depth, arena or exits")
 			}
 			args = args[1:]
 		case "--native-sse3":
