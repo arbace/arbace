@@ -841,6 +841,10 @@
 
 (defn- escape-error [p] (throw (ex-info "Unify" {:unify :escape :path p})))
 
+(def ^:dynamic *normalize-modtype-path*
+  "Env.normalize_modtype_path: a module type path through module type abbreviations is its definition's (set by the
+  environment)" identity)
+
 (defn update-level
   "Ctype.update_level: the levels of t's nodes lowered to lv; an abbreviation whose path is scoped deeper than lv
   replaced by its expansion (linked to it), as a local module's type leaving its scope is; a type that has none there, a local
@@ -862,6 +866,13 @@
           (throw (ex-info "Unify" {:unify :escape-self}))
           (and (= :Tunivar (d 0)) (< lv (:scope @t lv))) (throw (ex-info "Unify" {:unify :escape-univar}))
           (and sc (< lv sc)) (escape-error (d 1))
+          ;; a package's module type scoped deeper: by its normalized path, or it escapes
+          (and (= :Tpackage (d 0)) (let [h (path-head (d 1)) s (or (:scope h) (ident-scope h))] (and s (< lv s))))
+          (let [q (*normalize-modtype-path* (d 1))]
+            (when (= q (d 1)) (escape-error (d 1)))
+            (log-change! t)
+            (swap! t assoc :desc (assoc d 1 q))
+            (update-level lv t))
           (and con? (seq (d 2)))
           ;; its level first, as set_level (): `'a it as 'a` is among its own arguments
           (let [lt (level t)]
@@ -880,10 +891,6 @@
               (update-level lv t))
           :else (do (set-level! t lv)
                     (run! #(update-level lv %) (children d))))))))
-
-(def ^:dynamic *normalize-modtype-path*
-  "Env.normalize_modtype_path: a module type path through module type abbreviations is its definition's (set by the
-  environment)" identity)
 
 (def ^:dynamic *normalize-type-path*
   "Env.normalize_type_path: a type path through an alias is its target's (set by the environment)" identity)
@@ -952,6 +959,13 @@
     (try (reset! current-level generic-level)
          [(side 1 t1 d1) (side 2 t2 d2)]
          (finally (reset! current-level saved)))))
+
+(defn- param-pair
+  "The two parameters of arrows, or types of methods, to compare: where one is a polytype and the other not, their bodies (OCaml's every parameter and method is a Tpoly
+  node: a variable does not stand for a polytype)"
+  [a b]
+  (let [a (repr a) b (repr b) p? (= :Tpoly ((desc a) 0)) q? (= :Tpoly ((desc b) 0))]
+    (if (= p? q?) [a b] (enter-poly a (desc a) b (desc b)))))
 
 (defn- unify-univar
   "Ctype.unify_univar over enter-poly's copies: two universal variables of one binder, a side each, neither paired yet, are one from now on
@@ -1051,7 +1065,7 @@
           (and (= :Tarrow (d1 0) (d2 0))
                (or (= (d1 1) (d2 1))
                    (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
-          (do (unify (d1 2) (d2 2)) (unify (d1 3) (d2 3)))
+          (do (let [[a b] (param-pair (d1 2) (d2 2))] (unify a b)) (unify (d1 3) (d2 3)))
           ;; Ctype.compare_package's eq_package_path: the paths equal, or equal once normalized
           (and (= :Tpackage (d1 0) (d2 0)) (= (map first (d1 2)) (map first (d2 2)))
                (or (= (d1 1) (d2 1)) (= (*normalize-modtype-path* (d1 1)) (*normalize-modtype-path* (d2 1)))))
@@ -1175,7 +1189,7 @@
     (try
       (unify (build-fields l1 miss1 va) rest2)
       (unify rest1 (build-fields l2 miss2 va))
-      (doseq [[_ k1 t1 k2 t2] pairs] (unify-kind k1 k2) (unify t1 t2))
+      (doseq [[_ k1 t1 k2 t2] pairs] (unify-kind k1 k2) (let [[a b] (param-pair t1 t2)] (unify a b)))
       (catch arbace.lang.ExceptionInfo e (reset! rest1 s1) (reset! rest2 s2) (throw e)))))
 
 (defn- unify-row-field
@@ -1445,7 +1459,7 @@
                              (empty? miss1) (sub rest1 rest2 cs)
                              :else (conj cs [(build-fields (level ty1) miss1 rest1) rest2]))
                     cs (if (empty? miss2) cs (conj cs [rest1 (build-fields (level ty2) miss2 (newvar))]))]
-                (reduce (fn [cs [_ _ a _ b]] (sub a b cs)) cs pairs)))
+                (reduce (fn [cs [_ _ a _ b]] (let [[a b] (if (tvar? b) (param-pair a b) [a b])] (sub a b cs))) cs pairs)))
             (sub-row [row1 row2 cs]
               ;; Ctype.subtype_row: nil for its Exit
               (let [r1row (row-repr row1) r2row (row-repr row2)
@@ -2196,7 +2210,7 @@
               (let [k (d 0) k' (e 0)]
                 (cond
                   (and rename (= :Tvar k k')) (var-pair t u)
-                  (= :Tarrow k k') (do (need (= (d 1) (e 1))) (eq (d 2) (e 2)) (eq (d 3) (e 3)))
+                  (= :Tarrow k k') (do (need (= (d 1) (e 1))) (let [[a b] (param-pair (d 2) (e 2))] (eq a b)) (eq (d 3) (e 3)))
                   (= :Tfunctor k k') (do (need (= (d 1) (e 1))) (package (d 3) (d 4) (e 3) (e 4))
                                          (eq (d 5) (subst-module-ident (e 2) [:Pident (d 2)] (e 5))))
                   (and (= :Tfunctor k) (= :Tarrow k'))
@@ -2224,7 +2238,7 @@
                       (let [[pairs miss1 miss2] (associate-fields f1 f2)]
                         (eq r1 r2)
                         (need (and (empty? miss1) (empty? miss2)))
-                        (doseq [[_ k t k' u] pairs] (need (= (field-kind-repr k) (field-kind-repr k'))) (eq t u))))))))
+                        (doseq [[_ k t k' u] pairs] (need (= (field-kind-repr k) (field-kind-repr k'))) (let [[a b] (param-pair t u)] (eq a b)))))))))
             (row [row1 row2]
               (let [e2 (desc (expand-head (row-more row2)))]
                 (if (= :Tvariant (e2 0))
@@ -2292,7 +2306,7 @@
               (let [k (d 0) k' (e 0)]
                 (cond
                   (flexible? t) (bind t u)
-                  (= :Tarrow k k') (do (need (= (d 1) (e 1))) (gen (d 2) (e 2)) (gen (d 3) (e 3)))
+                  (= :Tarrow k k') (do (need (= (d 1) (e 1))) (let [[a b] (param-pair (d 2) (e 2))] (gen a b)) (gen (d 3) (e 3)))
                   (= :Tfunctor k k') (do (need (= (d 1) (e 1))) (package (d 3) (d 4) (e 3) (e 4))
                                          (gen (d 5) (subst-module-ident (e 2) [:Pident (d 2)] (e 5))))
                   (and (= :Tfunctor k) (= :Tarrow k'))
@@ -2320,7 +2334,7 @@
                     ([:private :private] [:private :public]) (link-kind! k k')
                     [:public :public] nil
                     (no))
-                  (gen t u))))
+                  (let [[a b] (param-pair t u)] (gen a b)))))
             (row [row1 row2]
               (let [rm1 (repr (row-more row1)) rm2 (repr (row-more row2)) c1 (row-closed row1) c2 (row-closed row2)]
                 (when-not (identical? rm1 rm2)
