@@ -351,7 +351,7 @@
         (when (try (arbace.lang.RT/classForNameNonLoading e) (catch Throwable _ nil)) (swap! host-found conj e) true))))
 
 
-(declare rt-call)
+(declare rt-call link-error! ^:dynamic *hier*)
 
 (defn- element-name
   "Class name n (Class.getName's) without its array dimensions: a.b.C of [[La.b.C;, I of [I."
@@ -368,6 +368,15 @@
     (obj.get obj.set) (owner-of (:member a))
     obj.call (when-not (= "<init>" (name-of (:member a))) (owner-of (:member a)))
     nil))
+
+(defn- init-op?
+  "Whether operation nm (attrs a) initializes the class it resolves (JVMS 5.5): new, getstatic, putstatic, invokestatic."
+  [nm a]
+  (case nm
+    obj.new true
+    (obj.get obj.set) (boolean (:static a))
+    obj.call (= :static (:dispatch a))
+    false))
 
 (defn- absent-class
   "The class operation nm (attrs a) resolves (op-class) when neither the program nor the host has it now (class-literal-known?),
@@ -432,9 +441,16 @@
     (contains? a :string) (let [s (jstring (:string a))]
                             (when-not (string? s) (refuse :const "a string no UTF-16 text holds"))
                             (if (ctl? "jvm-intern") (sconst s) (call [(sconst s)] "java.lang.String/intern" "()Ljava/lang/String;" :virtual)))
-    (:class a) (let [n (str (:class a))]
-                 (if (or (ctl? "jvm-class-missing") (class-literal-known? n))
+    (:class a) (let [n (str (:class a))
+                     ;; ldc loads the class alone (JVMS 5.4.3.1; a80665d's J4 on jvm-silent-3-1224: a class whose loading or
+                     ;; linking fails leaked corejrt's "Class not found"): its loading's error thrown, a linking's not; the
+                     ;; control jvm-ldc-load: the error not thrown, as before
+                     le (when-not (ctl? "jvm-ldc-load") (:load-error (get *hier* (element-name n))))]
+                 (cond
+                   le (link-error! (first le) (second le) "Ljava/lang/Class;")
+                   (or (ctl? "jvm-class-missing") (class-literal-known? n))
                    (emit (quote core.const) [] :attrs {:class n})
+                   :else
                    (linked-const! [:class (if (str/starts-with? n "[") (.replace n "." "/") (str "L" (.replace n "." "/") ";"))]
                                   "Ljava/lang/Class;" "ldc-class")))
     (= "i32" (:ty a)) (iconst (:value a))
@@ -472,7 +488,8 @@
 
 (def ^:dynamic *hier*
   "The program's classes, dotted name -> {:super :interfaces :iface :methods #{NAME+DESC} :mflags {NAME+DESC FLAGS}
-  :fields {NAME:DESC FLAGS} :nest HOST}; nil: no resolution (a jar's lowering)."
+  :fields {NAME:DESC FLAGS} :nest HOST :format-error :verify-error :load-error :link-error} (load-classes!'s; a class whose
+  format fails its :format-error alone, with empty members); nil: no resolution (a jar's lowering)."
   nil)
 
 (defn- desc-of-class ^String [^Class c]
@@ -617,9 +634,9 @@
   (when-not (= ret "V") (if (#{"I" "Z" "B" "C" "S"} ret) (iconst 0) (case ret "J" (lconst 0) "F" (emit 'core.const [] :attrs {:type "java.lang.Float" :datum "0.0"}) "D" (emit 'core.const [] :attrs {:datum "0.0"}) (null)))))
 
 (defn- inaccessible!
-  "Operation nm of a program class c the current class cannot resolve, [ec msg]: its loading's error (load-error) or its access's
-  (class-access-error), thrown at the instruction (class-fail!); ec :refuse, the lowering's refusal by name, msg its words
-  (UnsupportedOperationException, as a refused method's)."
+  "Operation nm of a program class c the current class cannot resolve, [ec msg]: its loading's or linking's error (load-error,
+  link-error) or its access's (class-access-error), thrown at the instruction (class-fail!); ec :refuse, the lowering's refusal
+  by name, msg its words (UnsupportedOperationException, as a refused method's)."
   [nm a xs put! ^String c [ec msg]]
   (if (= ec :refuse)
     (do (count! "refused class" :refused)
@@ -706,26 +723,32 @@
 
 (defn- load-error
   "The error loading program class c (dotted) throws (JVMS 5.3.5; HotSpot's classFileParser.cpp, in its order), [ERROR-CLASS
-  MESSAGE], or nil: an interface's loading's own error, or the interface a class (:831); the superclass's loading's error, or the
-  superclass an interface (:5770), or final (check_super_class_access, :4075); a method of c, neither private nor static nor
-  <init>, overriding a final method of a superclass it may access (check_final_method_override, :4212). Bound *hier*. The
-  control jvm-load-link: none, as before jvm-silent-1224. Not checked: a superclass or superinterface c may not access, a sealed
-  one's permits (refused elsewhere), a circularity. Before all of them c's format (:format-error, format-error's: the class file
-  parsed); after them the class's linking's, its verification's: the load of a catch type (catch-error), then the instruction
-  operands' checks (:verify-error, invoke-operand-error's), computed by load-classes!."
+  MESSAGE], or nil: c's format first (:format-error, format-error's: the class file parsed); an interface's loading's own error,
+  the interface absent (NoClassDefFoundError naming it), or the interface a class (:831); the superclass's loading's error, the
+  superclass absent, an interface (:5770) or final (check_super_class_access, :4075); a method of c, neither private nor static
+  nor <init>, overriding a final method of a superclass it may access (check_final_method_override, :4212). Bound *hier*. Thrown
+  at every instruction resolving c (ldc, anewarray, checkcast, instanceof as well as the initializing ones: HotSpot's resolution
+  loads, systemDictionary.cpp's resolve_or_fail). The control jvm-load-link: none but the format, as before jvm-silent-1224; the
+  control jvm-super-absent: an absent superclass or superinterface not checked, as before jvm-silent-3-1224 (a80665d's J6: the
+  whole program failed). Not checked: a superclass or superinterface c may not access, a sealed one's permits (refused
+  elsewhere), a circularity. The class's linking's errors after its loading's: link-error."
   ([c] (load-error c #{}))
   ([c seen]
-   (when-let [{:keys [super interfaces mflags catches format-error verify-error]} (when-not (seen c) (get *hier* c))]
+   (when-let [{:keys [super interfaces mflags format-error]} (when-not (seen c) (get *hier* c))]
      (let [seen (conj seen c)
            icce (fn [& s] ["java.lang.IncompatibleClassChangeError" (apply str s)])
+           absent (fn [s] (when-not (or (ctl? "jvm-super-absent") (get *hier* s) (class-literal-known? s))
+                            ["java.lang.NoClassDefFoundError" (.replace ^String s "." "/")]))
            sh (get *hier* super)]
        (or format-error
            (when-not (ctl? "jvm-load-link")
-             (or (some (fn [i] (or (load-error i seen)
+             (or (some (fn [i] (or (absent i)
+                                   (load-error i seen)
                                    (when (and (get *hier* i) (not (:iface (get *hier* i))))
                                      (icce "class " c " can not implement " i ", because it is not an interface (" i
                                            " is in unnamed module of loader 'app')"))))
                        interfaces)
+                 (when super (absent super))
                  (when sh (load-error super seen))
                  (when (:iface sh) (icce "class " c " has interface " super " as super class"))
                  (when (and sh (pos? (bit-and (long (:access sh)) 0x0010))) (icce "class " c " cannot inherit from final class " super))
@@ -739,9 +762,27 @@
                                    (let [i (.indexOf ^String k "(")]
                                      (icce "class " c " overrides final method " s "." (subs k 0 i) (subs k i)))
                                    (recur ss)))))))
-                       (sort-by key mflags))))
-           (catch-error catches)
-           verify-error)))))
+                       (sort-by key mflags)))))))))
+
+(defn- link-error
+  "The error linking program class c (dotted) throws (JVMS 5.4; HotSpot's InstanceKlass::link_class_impl), [ERROR-CLASS MESSAGE],
+  or nil: its loading's (load-error), then its superclass's and its interfaces' linking's, then its verification's: the load of
+  a catch type (catch-error) and the instruction operands' checks (:verify-error, invoke-operand-error's), the latter first in a
+  class file before version 50 (the old verifier, check_code.c, checks the instructions before the exception table). Thrown only
+  where c is initialized (new, getstatic, putstatic, invokestatic: linkResolver.cpp's initialize, after the resolution) and again
+  at each (a80665d's J4b on jvm-silent-3-1224: an instruction that only loads, anewarray, checkcast, instanceof or ldc, threw
+  it); the control jvm-load-only: at every instruction resolving c, as before. Bound *hier*."
+  ([c] (link-error c #{}))
+  ([c seen]
+   (when-let [{:keys [super interfaces catches verify-error major]} (when-not (seen c) (get *hier* c))]
+     (let [seen (conj seen c)]
+       (or (load-error c)
+           (when-not (ctl? "jvm-load-link")
+             (or (some-> super (link-error seen))
+                 (some #(link-error % seen) interfaces)))
+           (if (and (< (long (or major 0)) 50) (not (ctl? "jvm-old-verifier")))
+             (or verify-error (catch-error catches))
+             (or (catch-error catches) verify-error)))))))
 
 (defn- method-link
   "A linkage error of a call (dispatch dsp; itf, its constant an InterfaceMethodref) of owner's nm desc, [ERROR-CLASS MESSAGE],
@@ -933,8 +974,11 @@
     (count! nm :lowered)
     (if-let [c (absent-class nm a)]
       (absent! nm a xs put! c)
-    ;; the class's loading first (JVMS 5.4.3.1: its creation, then its access)
-    (if-let [e (some->> (op-class nm a) (get *hier*) :load-error)]
+    ;; the class's loading first (JVMS 5.4.3.1: its creation, then its access), its linking only where the instruction
+    ;; initializes it (link-error); an array class's its element's
+    (if-let [e (when-let [c (op-class nm a)]
+                 (let [h (get *hier* (element-name c))]
+                   (if (or (init-op? nm a) (ctl? "jvm-load-only")) (:link-error h) (:load-error h))))]
       (inaccessible! nm a xs put! (op-class nm a) e)
     (if-let [e (some-> (op-class nm a) class-access-error)]
       (inaccessible! nm a xs put! (op-class nm a) e)
@@ -2574,7 +2618,9 @@
    ;; jvm-silent-2-1224: a80665d's review's rows of jvm-silent-1224 (J1, J2)
    "silent-review" {:fixture "sil-review.ae" :entry ["Zw" "run" [] []] :b2j true}
    ;; the class files a loader refuses (repr/jvm/checks at load-classes!, the invokeinterface operands)
-   "silent-formats" {:fixture "sil-formats.ae" :entry ["Zv" "run" [] []]}})
+   "silent-formats" {:fixture "sil-formats.ae" :entry ["Zv" "run" [] []]}
+   ;; jvm-silent-3-1224: a80665d's second review's rows (J3, J4, J4b, J5, J6): what each instruction loads, links, decodes
+   "silent-loads" {:fixture "sil-loads.ae" :entry ["Zy" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2582,12 +2628,23 @@
 
 (defn- this-name [^bytes b] (str (:this (second (jvm/symbolic (full/decode b))))))
 
+(defn- hex-bytes
+  "The bytes hex strings ss spell, concatenated."
+  ^bytes [ss]
+  (let [^String h (apply str ss) n (quot (count h) 2) b (byte-array n)]
+    (dotimes [i n] (aset b i (unchecked-byte (Integer/parseInt (subs h (* 2 i) (+ 2 (* 2 i))) 16))))
+    b))
+
 (defn program-bytes
-  "Program p's class files: [[INTERNAL-NAME BYTES] ...], in definition order; DIR test/bytecode's classes."
+  "Program p's class files: [[INTERNAL-NAME BYTES] ...], in definition order; DIR test/bytecode's classes. A fixture's form is a
+  class (jvm/class, assembled), a class file's full form (jvm/class-file, encoded) or a class file's bytes as hex strings
+  ((jvm/bytes NAME HEX ...): one no form holds, a mutant the checks refuse, named as its file would be)."
   [root dir p]
   (let [{:keys [classes fixture]} (programs p)]
     (if fixture
-      (mapv (fn [x] (let [b (if (= 'jvm/class-file (first x)) (full/encode x) (jvm/assemble x))] [(this-name b) b]))
+      (mapv (fn [x] (if (= 'jvm/bytes (first x))
+                      [(second x) (hex-bytes (drop 2 x))]
+                      (let [b (if (= 'jvm/class-file (first x)) (full/encode x) (jvm/assemble x))] [(this-name b) b])))
             (k/read-forms (slurp (str root "/" fixtures-dir "/" fixture))))
       (mapv (fn [n] (let [b (read-bytes (str dir "/" n ".class"))] [(this-name b) b])) classes))))
 
@@ -2636,33 +2693,46 @@
 (defn- invoke-operand-error
   "The verifier's check of an invokeinterface's count and fourth byte, an invokedynamic's third and fourth (HotSpot's
   verifier.cpp:2633-2655, at the instruction's type checking; JVMS 4.9.1 and 4.10.1.9): of class file b's full form f, named
-  n, the first failing instruction in the methods' order, [ERROR-CLASS MESSAGE] with HotSpot's Exception Details (verifier.cpp's
-  ErrorContext::details: Location, Reason, Bytecode, the Exception Handler Table), or nil. A method with a StackMapTable is
-  refused by name ([:refuse WHY]: HotSpot's details then print its frames, which the lowering does not). The checks of the type
+  n, of major version major, the first failing instruction in the methods' order, [ERROR-CLASS MESSAGE] with HotSpot's
+  Exception Details (verifier.cpp's ErrorContext::details: Location, Reason, Bytecode, the Exception Handler Table), or nil. A
+  method with a StackMapTable is refused by name ([:refuse WHY]: HotSpot's details then print its frames, which the lowering
+  does not). Before version 50 the old verifier's words, with no details (check_code.c:1368 and 1372, any invokedynamic 1383;
+  print_CCerror_info's prefix: a80665d's J5 on jvm-silent-3-1224, HotSpot's Y49; at version 50 the new verifier's, no
+  failover: its Y50); the control jvm-old-verifier: the new verifier's at every version, as before. The checks of the type
   checking before the instruction are not made: a method that fails one of them first gets this error in its place. The
   control jvm-invoke-operands: none."
-  [f ^String n]
+  [f ^String n major]
   (when-not (ctl? "jvm-invoke-operands")
     (let [pool (into {} (map (fn [[i e]] [i e])) (rest (nth f 2)))
           utf (fn [i] (second (get pool i)))
           sect (fn [s] (rest (first (filter #(and (seq? %) (= s (first %))) f))))
-          slots (fn [^String d] (reduce + 0 (map #(if (#{"J" "D"} %) 2 1) (first (parse-desc d)))))]
+          slots (fn [^String d] (reduce + 0 (map #(if (#{"J" "D"} %) 2 1) (first (parse-desc d)))))
+          old? (and (< (long major) 50) (not (ctl? "jvm-old-verifier")))]
       (some (fn [[_ {:keys [name desc]} & items]]
               (when-let [[_ _ _ ins hs as] (some #(when (and (seq? %) (= 'Code (first %))) %) items)]
                 (when (and (seq? ins) (= 'insns (first ins)))
-                  (when-let [[pc why op]
+                  (when-let [[pc why op old]
                              (some (fn [[pc op x c z :as insn]]
                                      (case op
                                        invokeinterface
                                        (let [[_ _ nt] (get pool x) [_ _ d] (get pool nt)]
-                                         (cond (not= (long c) (inc (slots (utf d)))) [pc "Inconsistent args count operand in invokeinterface" op]
-                                               (and z (not (zero? (long z)))) [pc "Fourth operand byte of invokeinterface must be zero" op]))
+                                         (cond (not= (long c) (inc (slots (utf d))))
+                                               [pc "Inconsistent args count operand in invokeinterface" op
+                                                "Inconsistent args_size for invokeinterface"]
+                                               (and z (not (zero? (long z))))
+                                               [pc "Fourth operand byte of invokeinterface must be zero" op
+                                                "Fourth operand byte of invokeinterface must be zero"]))
                                        invokedynamic
-                                       (when (> (count insn) 3) [pc "Third and fourth operand bytes of invokedynamic must be zero" op])
+                                       (when (or old? (> (count insn) 3))
+                                         [pc "Third and fourth operand bytes of invokedynamic must be zero" op
+                                          "invokedynamic bytecode is not supported in this class file version"])
                                        nil))
                                    (rest ins))]
-                    (if (some #(and (seq? %) (= (quote StackMapTable) (first %))) (rest as))
+                    (cond
+                      old? ["java.lang.VerifyError" (str "(class: " n ", method: " (utf name) " signature: " (utf desc) ") " old)]
+                      (some #(and (seq? %) (= (quote StackMapTable) (first %))) (rest as))
                       [:refuse (str "core.jvm-eval refused class: " n "'s VerifyError (" why ") with a StackMapTable's details")]
+                      :else
                       ["java.lang.VerifyError"
                        (str why "\nException Details:\n  Location:\n    " n "." (utf name) (utf desc) " @" pc ": " op
                             "\n  Reason:\n    Error exists in the bytecode\n  Bytecode:\n"
@@ -2672,36 +2742,82 @@
                                      (map (fn [[s e h]] (str "    bci [" s ", " e "] => handler: " h "\n")) hs))))])))))
             (sect 'methods)))))
 
+(defn- link-stub
+  "Class file b (symbolic form x) whose linking fails with [ec msg] (link-error), as the class the lowering defines: its
+  methods' code each throwing the error, never reached (no instruction initializes the class: lower-op!), the class itself
+  loaded, so an instruction that only loads it finds it (ldc's mirror, anewarray's array, checkcast's and instanceof's test:
+  a80665d's J4 and J4b on jvm-silent-3-1224, HotSpot's Yc and Yv)."
+  ^bytes [x [ec msg]]
+  (let [e (.replace ^String ec "." "/")
+        stub (fn [[h at & r :as code]]
+               (if (and (seq? code) (= 'Code h))
+                 (list 'Code (assoc at :max-stack 3)
+                       (list* 'insns [[(symbol "new") e] ['dup] ['ldc [:string msg]]
+                                      ['invokespecial [:method e "<init>" "(Ljava/lang/String;)V"]] ['athrow]])
+                       '(handlers) '(attrs))
+                 code))]
+    (jvm/assemble (map (fn [s] (if (and (seq? s) (= 'methods (first s)))
+                                 (cons 'methods (map (fn [[mh ma & items]] (list* mh ma (map stub items))) (rest s)))
+                                 s))
+                       x))))
+
 (defn load-classes!
-  "Class files bs ([[NAME BYTES] ...]) lowered and loaded as one compilation: {:units [TEXT ...] :refused [...]}."
+  "Class files bs ([[NAME BYTES] ...]) lowered and loaded as one compilation: {:units [TEXT ...] :refused [...]}. Each class's
+  format first (format-error), then its one decode, its symbolic form and its full one shared by the steps after (a80665d's
+  J3 on jvm-silent-3-1224: the enums' and the hier's decodes came first, and a class file the checks refuse could throw in
+  them, failing the whole program where HotSpot throws ClassFormatError at the class); the control jvm-decode-first: the decode
+  before the format, as before."
   [root bs]
   (let [crop (set (map (fn [[n _]] (cname n)) bs))
-        enums (set (for [[n b] bs :when (= "java/lang/Enum" (str (:super (second (jvm/symbolic (full/decode b))))))] (cname n)))
-        hier (into {} (for [[_ b] bs
-                            :let [f (jvm/symbolic (full/decode b)) h (second f)
-                                  sect (fn [s] (rest (first (filter #(and (seq? %) (= s (first %))) f))))
-                                  ms (sect 'methods) fs (sect 'fields)
-                                  nh (some (fn [x] (when (and (seq? x) (= 'NestHost (first x))) (second x))) (sect 'attrs))]]
-                        [(cname (str (:this h)))
-                         {:super (some-> (:super h) str cname) :interfaces (mapv cname (:interfaces h))
-                          :iface (pos? (bit-and (long (:access h)) 0x200)) :access (long (:access h)) :major (long (or (:major h) 0))
-                          :methods (set (map (fn [[_ {:keys [name desc]}]] (str name desc)) ms))
-                          :mflags (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name desc) (long access)]) ms))
-                          :fields (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name ":" desc) (long access)]) fs))
-                          :nest (cname (str (or nh (:this h))))
-                          :retention (retention-of (sect 'attrs))
-                          :catches (catch-types f)}]))
-        ;; each class's format (format-error) and its verification's instruction checks (invoke-operand-error)
-        hier (reduce (fn [hier [n b]]
-                       (let [c (cname n) fe (format-error b n)]
-                         (cond-> (assoc-in hier [c :format-error] fe)
-                           (nil? fe) (assoc-in [c :verify-error] (binding [*hier* hier] (invoke-operand-error (full/decode b) n))))))
-                     hier bs)
-        ;; each class's loading's error (load-error), asked by each instruction naming the class
-        hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c))])) hier))
-        ;; a class whose loading fails is never defined: its unit not lowered (no instruction reaches it: inaccessible!)
+        cs (mapv (fn [[n b]]
+                   (let [fe (when-not (ctl? "jvm-decode-first") (format-error b n))
+                         ;; a VerifyError of the checks (the verifier's before its type checking) a linking's, when the class
+                         ;; decodes: its stub defined (link-stub)
+                         [f s ve] (cond
+                                    (nil? fe) (let [f (full/decode b)] [f (jvm/symbolic f) nil])
+                                    (= "java.lang.VerifyError" (first fe))
+                                    (or (try (let [f (full/decode b)] [f (jvm/symbolic f) fe]) (catch Throwable _ nil)) [nil nil nil]))
+                         fe (cond ve nil fe fe (ctl? "jvm-decode-first") (format-error b n))]
+                     {:n n :b b :format-error fe :check-verify ve :full f :sym s}))
+                 bs)
+        sect (fn [f s] (rest (first (filter #(and (seq? %) (= s (first %))) f))))
+        enums (set (for [{:keys [n sym]} cs :when (and sym (= "java/lang/Enum" (str (:super (second sym)))))] (cname n)))
+        hier (into {} (for [{:keys [n sym format-error]} cs]
+                        (if-not sym
+                          ;; a class whose format fails: its error alone, thrown at each instruction resolving it
+                          [(cname n) {:format-error format-error :methods #{} :mflags {} :fields {} :access 1 :interfaces []}]
+                          (let [f sym h (second f)
+                                ms (sect f 'methods) fs (sect f 'fields)
+                                nh (some (fn [x] (when (and (seq? x) (= 'NestHost (first x))) (second x))) (sect f 'attrs))]
+                            [(cname (str (:this h)))
+                             {:super (some-> (:super h) str cname) :interfaces (mapv cname (:interfaces h))
+                              :iface (pos? (bit-and (long (:access h)) 0x200)) :access (long (:access h)) :major (long (or (:major h) 0))
+                              :methods (set (map (fn [[_ {:keys [name desc]}]] (str name desc)) ms))
+                              :mflags (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name desc) (long access)]) ms))
+                              :fields (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name ":" desc) (long access)]) fs))
+                              :nest (cname (str (or nh (:this h))))
+                              :retention (retention-of (sect f 'attrs))
+                              :catches (catch-types f)
+                              :format-error format-error}]))))
+        ;; each class's verification's instruction checks (invoke-operand-error), of its full form
+        hier (reduce (fn [hier {:keys [n full check-verify]}]
+                       (let [c (cname n)]
+                         (cond-> hier
+                           (and full (nil? (get-in hier [c :format-error])))
+                           (assoc-in [c :verify-error]
+                                     (or check-verify
+                                         (binding [*hier* hier] (invoke-operand-error full n (get-in hier [c :major] 0))))))))
+                     hier cs)
+        ;; each class's loading's error (load-error), asked by each instruction naming the class, and its linking's (link-error),
+        ;; asked by each instruction initializing it
+        hier (binding [*hier* hier] (into {} (map (fn [[c h]] [c (assoc h :load-error (load-error c) :link-error (link-error c))])) hier))
+        ;; a class whose loading fails is never defined: its unit not lowered (no instruction reaches it: inaccessible!); one whose
+        ;; linking alone fails defined as its stub (link-stub)
         us (binding [*enums* enums *hier* hier]
-             (mapv (fn [[_ b]] (class-unit b crop)) (remove (fn [[n _]] (:load-error (get hier (cname n)))) bs)))]
+             (vec (for [{:keys [n b sym]} cs
+                        :let [{:keys [load-error link-error]} (get hier (cname n))]
+                        :when (not (or load-error (and link-error (ctl? "jvm-load-only"))))]
+                    (class-unit (if link-error (link-stub sym link-error) b) crop))))]
     (alter-var-root #'j/*root* (constantly root))
     (jk/republish! (:ks (j/load-units! (mapv :text us) resolver)))
     {:units (mapv :text us) :refused (vec (mapcat :refused us))}))
@@ -3097,7 +3213,13 @@
    ;; no format check at the load (the program fails whole: javaklass's cast of Vcv's String ConstantValue); no check of
    ;; invokeinterface's count and fourth byte
    "jvm-format" ["silent-formats" "ClassCastException: class java.lang.String cannot be cast"]
-   "jvm-invoke-operands" ["silent-formats" "iiCount=abc"]})
+   "jvm-invoke-operands" ["silent-formats" "iiCount=abc"]
+   ;; jvm-silent-3-1224: a80665d's second review (J3, J4, J4b, J5, J6)
+   "jvm-ldc-load" ["silent-loads" "ldcFinalSuper=arbace.lang.ExceptionInfo: Class not found: Uf"]
+   "jvm-load-only" ["silent-loads" "anewCatch=java.lang.NoClassDefFoundError: Nope"]
+   "jvm-old-verifier" ["silent-loads" "old49=java.lang.VerifyError: Inconsistent args count operand"]
+   "jvm-super-absent" ["silent-loads" "Class not found: Nope"]
+   "jvm-decode-first" ["silent-loads" "repr/jvm: an attribute past the end"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected

@@ -35139,8 +35139,8 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
 - **a handler's catch type absent** (a80665d's J2 on jvm-silent-1224; program `silent-review`, sil-review.ae): the verifier
   loads each catch type at the class's linking (JVMS 4.10.1.6, 4.10.1.9; HotSpot's check_code.c:1663), so a class whose
   handler names a class no class path holds fails its linking with NoClassDefFoundError naming it, at each instruction
-  resolving the class, again at each (`catch-types`, `catch-error`, in `load-error` after the loading's checks; the class's
-  unit not lowered). The core leaked corejrt's "Class not found" (arbace.lang.ExceptionInfo) at the throw. Row catchNope
+  initializing the class, again at each (`catch-types`, `catch-error`, in `link-error` after the loading's checks; the class's
+  stub defined: below). The core leaked corejrt's "Class not found" (arbace.lang.ExceptionInfo) at the throw. Row catchNope
   (HotSpot's line, queue fefe28a5d7); control `jvm-catch-absent`. Not ordered against the verifier's other checks.
 - **an absent array class's name** (a80665d's J1 on jvm-silent-1224): multianewarray of `[[LNope;`, anewarray, checkcast and ldc
   of `[LNope;` named the element alone (`absent!`'s element name, `rt-class`'s recursion). HotSpot names the class the
@@ -35162,12 +35162,52 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   the loading's linkage checks). Rows badFlags, cvType, dupMethod (HotSpot's lines, queue 516af5b137, the classes renamed);
   control `jvm-format` (the program's whole failure).
 - **invokeinterface's count and fourth byte, invokedynamic's third and fourth** (verifier.cpp:2633-2655, at the type checking
-  of the instruction): `invoke-operand-error`, at the class's linking after its catch types, VerifyError with HotSpot's
-  Exception Details (ErrorContext::details: the Location, the Reason, the Bytecode in outputStream::print_data's hex dump, the
-  Exception Handler Table); a method with a StackMapTable is refused by name, its details printing the frames, which the
-  lowering does not (`[:refuse WHY]`, an UnsupportedOperationException at each instruction resolving the class). The type
-  checking before the instruction is not made: a method failing one of its checks first gets this error in its place. Rows
-  iiCount, iiZero; control `jvm-invoke-operands`.
+  of the instruction): `invoke-operand-error`, at the class's linking after its catch types (before them below version 50,
+  below), VerifyError with HotSpot's Exception Details (ErrorContext::details: the Location, the Reason, the Bytecode in
+  outputStream::print_data's hex dump, the Exception Handler Table); a method with a StackMapTable is refused by name, its
+  details printing the frames, which the lowering does not (`[:refuse WHY]`, an UnsupportedOperationException at each
+  instruction initializing the class). The type checking before the instruction is not made: a method failing one of its
+  checks first gets this error in its place. Rows iiCount, iiZero; control `jvm-invoke-operands`.
+- **what an instruction loads, links and decodes** (a80665d's second review, on jvm-silent-3-1224; program `silent-loads`,
+  sil-loads.ae, its probe Ry's rows HotSpot's lines, queue 893ffd077c, -Xint equal, the classes renamed Y to U):
+  - *loading against linking* (J4b). HotSpot's resolution of a class constant loads it (systemDictionary.cpp's
+    resolve_or_fail) and links it only where it initializes it (linkResolver.cpp's initialize: new, getstatic, putstatic,
+    invokestatic, reflection). So the format's, the superclass's and the interfaces' errors are loading errors, thrown at every
+    instruction resolving the class (`load-error`), and the catch types' and the instruction operands' checks are linking
+    errors, thrown only where the class is initialized, again at each (`link-error`, `init-op?`). The core threw both at every
+    instruction: anewarray, instanceof and checkcast of Uc (its handler's catch type Nope) gave NoClassDefFoundError where
+    HotSpot gives 2, 0 and the ClassCastException. A class whose linking alone fails is now defined as its stub (`link-stub`:
+    its methods' code throwing the error, never reached), so an instruction that only loads it finds it. Rows anewCatch,
+    instCatch, castCatch, callCatch; control `jvm-load-only`.
+  - *ldc* (J4) loads alone: of a class whose loading fails, its error (Uf extending the final Ufa: the
+    IncompatibleClassChangeError; Udf's flags 0x411: the ClassFormatError); of one whose linking fails, its mirror (Uc, Uv).
+    The core leaked corejrt's "Class not found" for both. Rows ldcCatch, ldcOperand, ldcFinalSuper, ldcFormat, anewFinalSuper,
+    anewFormat; control `jvm-ldc-load`.
+  - *the format before the decode* (J3). `load-classes!` decoded each class symbolically twice, for the enums and for the
+    hierarchy, before its format check, so a class file the checks refuse could throw there (arbace.lang.ExceptionInfo,
+    ArrayIndexOutOfBoundsException, StringIndexOutOfBoundsException) and fail the whole program: of arbace.repr.jvm.mutants'
+    1,342 mutants of test/bytecode's classes, the checks refuse 1,090, and 360 of those threw in that decode (a80665d's count,
+    its 24 kinds). Now the format comes first, a class that fails it has its error alone as its hierarchy entry, and one decode
+    serves the enums, the hierarchy and `invoke-operand-error` (which decoded again before: a80665d's timing on the frozen jar,
+    3.1 of its 3.3 ms a class). A VerifyError of the checks (the verifier's checks before its type checking) is a linking
+    error when the class decodes. Rows new* (one mutant of each of the 24 kinds, the checks' lines; `jvm/bytes`, a fixture's
+    class file as hex); control `jvm-decode-first`.
+  - *the old verifier* (J5): a class file before version 50 is verified by check_code.c, whose words carry no details
+    ("(class: U49, method: go signature: ()Ljava/lang/String;) Inconsistent args_size for invokeinterface", print_CCerror_info's
+    prefix; check_code.c:1368, 1372 and 1383) and which checks the instructions before the exception table, so Uo49's
+    operands fail before its catch type. At version 50 the new verifier's words, its details, and no failover on this error
+    (HotSpot's U50). Rows old49, old50, order49, order52; control `jvm-old-verifier`.
+  - *an absent superclass or superinterface* (J6, older than the range): Us extends Nope, Ui's superinterface is Nope; the
+    core failed the whole program ("Class not found: Nope"), HotSpot throws NoClassDefFoundError: Nope at each instruction
+    resolving them or an array of them (`load-error`; an array class's error its element's). Rows arrMidSuper, arrMidSuper1,
+    castArrIface, castArrIfaceNull; control `jvm-super-absent`.
+  - *the cost* (a80665d's count at 14e048ccd3 over test/jvm/corpora.edn's five corpora on the host: the frozen jar's 5,781
+    classes, java-jls' 230, javac-samples-java's 63, javac-samples-module's 3, bytecode-check's 24): 6,101 classes, none
+    refused by `format-error` or `invoke-operand-error`, the checks about 9 s a thousand classes (5.6 ms a class for the
+    format, 3.3 for the second decode and the operands' check, against the hierarchy step's own 12.9: about 35% more), of which
+    the shared decode saves the second decode's 3.1 ms.
+  - Not checked: `ldc` of a class whose checks' VerifyError comes with a class file that does not decode (a mutant's
+    handler-past-end), loaded and thrown as a loading error at the ldc (its stub cannot be made); `new` throws HotSpot's error.
 - **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
