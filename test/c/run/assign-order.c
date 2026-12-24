@@ -295,6 +295,12 @@ static void t17(void) {
 }
 /* a local's: one whose address the program takes is what the place left in it, any other its own */
 static int Q(int *p) { strcat(tr, "Q"); *p = 7; return 1; }
+static int self(int d) {
+  static int st;
+  if (d) { strcat(tr, "s"); st = 7; return 1; }
+  R(a[1], st = 1, a[self(1)] = st + 1);
+  return 0;
+}
 static void locals(void) {
   int x, y = 3; static int st; int v[2]; struct s t;
   R(a[1], x = 1, a[Q(&x)] = x);
@@ -309,6 +315,6 @@ static void locals(void) {
   R(a[1], t = (struct s){1, 1}, a[Q(&t.x)] = by(t) + 1);
 }
 int main(void) {
-  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); locals();
+  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); locals(); self(0);
   return 0;
 }

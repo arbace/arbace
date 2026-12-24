@@ -345,6 +345,28 @@ its host descriptor's number to another file.
   (return 0 syscall/EBADF))
 
 
+;; no user address space is larger than 2^48 bytes (arm64's and riscv64's sv48's), and crt places nothing above x86-64's 2^47
+(go/func userRange "userRange is whether a count n of bytes at a can be the program's: not one that wraps, nor larger than any address space
+(access_ok, looked at before the count is cut to MAX_RW_COUNT: crt-silent-1224: write(fd, b, -1) wrote all that was mapped after b).
+" ^bool [^uint64 a ^uint64 n]
+  (and (<= n (<< 1 47)) (>= (+ a n) a)))
+
+(go/method unplaced "unplaced is whether the description has no places to read or write at (a pipe, a terminal, a stream in memory; /dev/zero has).\n" ^bool [^{:tag (* sysFile)} of]
+  (when (== (.-f of) nil)
+    (return true))
+  (when (not (.mayBlock of))
+    (return false))
+  (let [(values _ err) (.Seek (.-f of) 0 1)]
+    (!= err nil)))
+
+(go/method opened "opened is whether the description is open for a read, or for its write: looked at before the count, the length or the buffer, a count of 0
+too (Linux's FMODE_READ and FMODE_WRITE; ab60's reading of crt-silent-1224).\n" ^bool [^{:tag (* sysFile)} of ^bool read]
+  (let [no syscall/O_RDONLY]
+    (when read
+      (set! no syscall/O_WRONLY))
+    (!= (bit-and (.-flags of) syscall/O_ACCMODE) no)))
+
+
 ^{:go/end 215} (go/func clampCount ^uint64 [^uint64 n]
   (when (> n 0x7ffff000)
     (return 0x7ffff000))
@@ -449,14 +471,20 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
     (switch n
       (case [0] ; read
         (let [of (.getIO s (fdArg a1))]
-          (when (== of nil)
+          (when (or (== of nil) (not (.opened of true)))
             (return (- eBADF)))
+
+          (when (not (userRange a2 a3))
+            (return (- eFAULT)))
 
           (return (.readInto s of a2 (clampCount a3)))))
       (case [1] ; write
         (let [of (.getIO s (fdArg a1))]
-          (when (== of nil)
+          (when (or (== of nil) (not (.opened of false)))
             (return (- eBADF)))
+
+          (when (not (userRange a2 a3))
+            (return (- eFAULT)))
 
           (let [n (clampCount a3)
                 (values b ok) (.outOf s a2 n)]
@@ -598,14 +626,22 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               (return 0))))
         (return (- eNOTTY)))
       (case [17] ; pread64
+        (when (< (conv int64 a4) 0) ; a place below 0, before the descriptor
+          (return (- eINVAL)))
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
 
-          (when (or (== (.-f of) nil) (.-dir of))
-            (when (== (.-f of) nil)
-              (return (- eSPIPE)))
+          (when (.unplaced of) ; no place in a pipe, whichever its end
+            (return (- eSPIPE)))
 
+          (when (not (.opened of true))
+            (return (- eBADF)))
+
+          (when (not (userRange a2 a3))
+            (return (- eFAULT)))
+
+          (when (.-dir of)
             (return (- eISDIR)))
 
           (let [^int64 off (conv int64 a4)]
@@ -618,12 +654,20 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                           (return (conv int64 k))))
                       true)))))
       (case [18] ; pwrite64
+        (when (< (conv int64 a4) 0) ; a place below 0, before the descriptor
+          (return (- eINVAL)))
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
 
-          (when (== (.-f of) nil)
+          (when (.unplaced of)
             (return (- eSPIPE)))
+
+          (when (not (.opened of false))
+            (return (- eBADF)))
+
+          (when (not (userRange a2 a3))
+            (return (- eFAULT)))
 
           (let [(values b ok) (.outOf s a2 (clampCount a3))]
             (when (not ok)
@@ -719,11 +763,13 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [59] ; execve: a vfork child's (spawn.go)
         (return (.execve s a1 a2 a3)))
       (case [61] ; wait4
-        (return (.wait4 s (conv int64 (conv int32 a1)) a2 (conv int (conv int32 a3)))))
+        (return (.wait4 s (conv int64 (conv int32 a1)) a2 (conv int (conv uint32 a3)) a4)))
       (case [62] ; kill
+        (when (or (== (conv int32 a1) 0) (< (conv int32 a1) -1))
+          (return (.killGroup s (conv int (conv int32 a1)) (conv int (conv int32 a2)))))
         (when [(values r ok) (.killChild s (conv int (conv int32 a1)) (conv int (conv int32 a2)))] ok
           (return r))
-        (when [p (conv int (conv int32 a1))] (and (!= p (.Pid s)) (!= p 0))
+        (when [p (conv int (conv int32 a1))] (!= p (.Pid s))
           (when [q (.above s p)] (!= q nil)
             (return (.upward s q (fn ^int64 [] (.raise s (conv int (conv int32 a2)))))))
           (return (- eSRCH)))
@@ -952,7 +998,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return e))
 
           (return (errOrZero (syscall/Unlink p)))))
-      (case [263] ; unlinkat
+      (case [263] ; unlinkat: a flag but AT_REMOVEDIR EINVAL first (crt-silent-1224: it was not read, and the file was gone)
+        (when (!= (bit-and-not (conv uint32 a3) 0x200) 0)
+          (return (- eINVAL)))
+
         (let [(values p e) (.pathArg s (fdArg a1) a2)]
           (when (!= e 0)
             (return e))
@@ -1004,6 +1053,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.putIds s a1 a2 a3 (os/Getuid) (os/Geteuid))))
       (case [120]
         (return (.putIds s a1 a2 a3 (os/Getgid) (os/Getegid))))
+      (case [111] ; getpgrp: the host's, whose processes the program's children are too (kill's and wait4's groups)
+        (return (.getpgid s 0)))
+      (case [121] ; getpgid: the program's own and its children's, ESRCH for any other process
+        (return (.getpgid s (conv int (conv int32 a1)))))
       (case [110] ; getppid
         (when (and (.-inChild s) (!= (.-pid (.-proc s)) 0))
           (return (conv int64 (pidOf (.-up (.-proc s))))))
@@ -1626,16 +1679,21 @@ row bounds a read's peak memory by its ru_maxrss.
     (when (== who 1)
       (set! hw 0))
 
-    (let [(values vs err) (hostRusage hw)
-          b (make (slice byte) 144)]
+    (let [(values vs err) (hostRusage hw)]
       (when (!= err nil)
         (return (eno err)))
 
-      (range [i v vs]
-        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) (conv uint64 v)))
-
-      (.Put (.-M s) a b)
+      (.putWords s a vs)
       (return 0))))
+
+(go/method putWords "putWords puts the words vs at a, eight bytes each (struct rusage's 18).\n" [^{:tag (* Sys)} s ^uint64 a ^{:tag (slice int64)} vs]
+  (let [b (make (slice byte) (* 8 (len vs)))]
+    (range [i v vs]
+      (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) (conv uint64 v)))
+    (.Put (.-M s) a b)))
+
+(go/method putRusage "putRusage puts a child's struct rusage at a (wait4's).\n" [^{:tag (* Sys)} s ^uint64 a ^{:tag (* syscall/Rusage)} ru]
+  (.putWords s a (rusageWords ru)))
 
 (go/method putStat "putStat fills a struct stat of its own and puts it at buf (sysPutStat; across adjacent mappings too).\n" [^{:tag (* Sys)} s ^uint64 buf ^os/FileInfo fi]
   (let [b (make (slice byte) 144)]
@@ -1643,12 +1701,28 @@ row bounds a read's peak memory by its ru_maxrss.
     (.Put (.-M s) buf b)))
 
 ^{:go/end 703} (go/method vector "vector is readv (read) or writev over the struct iovec array at iov.\n" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt]
-  (let [of (.getIO s fd)]
-    (when (== of nil)
+  (let [of (.getIO s fd)
+        ^uint64 all 0]
+    (when (or (== of nil) (not (.opened of read)))
       (return (- eBADF)))
 
     (when (> cnt 1024)
       (return (- eINVAL)))
+
+    ;; every length and every range looked at before any byte moves (import_iovec): a length below 0 EINVAL, a range no program has EFAULT
+    ;; (one iovec's length cut to MAX_RW_COUNT first: import_ubuf)
+    (for [i (conv uint64 0)] (< i cnt) (inc! i)
+      (when (< (conv int64 (.Load64 (.-M s) (+ iov (* 16 i) 8))) 0)
+        (return (- eINVAL))))
+    (for [i (conv uint64 0)] (< i cnt) (inc! i)
+      (let [n (.Load64 (.-M s) (+ iov (* 16 i) 8))]
+        (when (== cnt 1)
+          (set! n (clampCount n)))
+        (set! all bit-or n)
+        (when (not (userRange (.Load64 (.-M s) (+ iov (* 16 i))) n))
+          (return (- eFAULT)))))
+    (when (== all 0) ; nothing asked: 0, a directory's too
+      (return 0))
 
     (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
       (return (.readOnce s of iov cnt)))
@@ -1984,6 +2058,24 @@ a device EPERM, as for a process without CAP_MKNOD, whoever runs it: crt makes n
   (errOrZero (hostMknod p (bit-and mode 0177777))))
 
 
+(go/method seekDir "seekDir is lseek of a directory: its place among the entries getdents gives, whose d_off is the place after each (telldir's,
+seekdir's); at 0 the directory is read again (rewinddir: a file made or removed since). SEEK_END EINVAL, which is tmpfs's answer (ext4's is 2^63-1, proc's 0). crt-silent-1224: any offset was the start, and the entries those of the first read.
+" ^int64 [^{:tag (* sysFile)} of ^int64 off ^int whence]
+  (switch whence
+    (case [0])
+    (case [1]
+      (set! off + (conv int64 (.-pos of))))
+    (default
+      (return (- eINVAL))))
+  (when (< off 0)
+    (return (- eINVAL)))
+  (when (and (== off 0) (.-loaded of))
+    (when [(values _ err) (.Seek (.-f of) 0 0)] (!= err nil)
+      (return (eno err)))
+    (set! (values (.-loaded of) (.-ents of)) (values false nil)))
+  (set! (.-pos of) (conv int off))
+  off)
+
 ^{:go/end 766} (go/method lseek ^int64 [^{:tag (* Sys)} s ^int fd ^int64 off ^int whence]
   (let [of (.getIO s fd)]
     (when (== of nil)
@@ -1993,7 +2085,7 @@ a device EPERM, as for a process without CAP_MKNOD, whoever runs it: crt makes n
       (return (- eSPIPE)))
 
     (when (.-dir of)
-      (set! (.-pos of) 0))
+      (return (.seekDir of off whence)))
 
     (let [(values pos err) (.Seek (.-f of) off whence)]
       (when (!= err nil)
@@ -2022,6 +2114,30 @@ a device EPERM, as for a process without CAP_MKNOD, whoever runs it: crt makes n
       (.PutUint32 binary/LittleEndian (subslice b 4) (conv uint32 wfd))
       (.Put (.-M s) ptr b)
       0)))
+
+
+(go/method setLk "setLk is F_SETLK, F_SETLKW when wait, on the description's host file. A wait is the host's own, which knows a deadlock between
+processes (EDEADLK), while nothing of the program can run or be told meanwhile; else (opIO: other threads, an interval timer, a child's
+SIGCHLD) the lock is tried again as flock's is, the others running, a signal ending the wait, -ERESTARTSYS (crt-silent-1224: the host's
+wait held the baton, so no thread ran and no alarm came). Named limit: that wait tells no deadlock.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk ^bool wait]
+  (when (or (not wait) (not (.opIO s)))
+    (when [err (hostSetLk f lk wait)] (!= err nil)
+      (return (eno err)))
+    (return 0))
+  (inc! (.-refs of))
+  (defer (.drop of))
+  (while true
+    (let [err (hostSetLk f lk false)]
+      (when (== err nil)
+        (return 0))
+      (when (and (!= (errnoOf err) eAGAIN) (!= (errnoOf err) 13)) ; EACCES
+        (return (eno err)))
+      (when (or (.interrupted s) (.woke s))
+        (return (- ERestartSys)))
+      (when (.rest s (* 2 time/Millisecond))
+        (return (- ERestartSys)))))
+  0)
 
 
 ^{:go/end 811} (go/method fcntl ^int64 [^{:tag (* Sys)} s ^int fd ^int cmd ^uint64 arg]
@@ -2088,8 +2204,7 @@ a device EPERM, as for a process without CAP_MKNOD, whoever runs it: crt makes n
               (aset lk 1 (conv int64 (conv int16 (.Load16 m (+ arg 2)))))
               (aset lk 2 (conv int64 (.Load64 m (+ arg 8))))
               (aset lk 3 (conv int64 (.Load64 m (+ arg 16))))
-              (when [err (hostSetLk f (addr lk) (== cmd 7))] (!= err nil)
-                (return (eno err))))))
+              (return (.setLk s (.-of e) f (addr lk) (== cmd 7))))))
 
         (return 0)))
 
@@ -2121,7 +2236,8 @@ a device EPERM, as for a process without CAP_MKNOD, whoever runs it: crt makes n
 for no description (an O_PATH descriptor's too, queue 309); a description whose host I/O may block (mayBlock: a pipe, a terminal, a
 socket) asks its host file (hostPoll), which adds POLLHUP and POLLERR as Linux's do, a read's pending op (pend) owning the host's next
 bytes: when it is done its bytes, kept by a read (readNoRoom, takeRead), or its end of file are readable at once, else not yet; any
-other description (a file, a stream in memory, a host with no answer) has POLLIN and POLLOUT as asked, always ready.
+other description (a file, a stream in memory, a host with no answer) has POLLIN, POLLOUT, POLLRDNORM and POLLWRNORM as asked, always
+ready (DEFAULT_POLLMASK; crt-silent-1224: the last two never, and a poll for them alone never ended).
 " [^{:tag (* Sys)} s ^int fd ^uint16 ev] :results [^uint16 rev ^bool waitable]
   (let [of (.getIO s fd)]
     (when (== of nil)
@@ -2133,12 +2249,12 @@ other description (a file, a stream in memory, a host with no answer) has POLLIN
           (let [rev (conv uint16 r)]
             (when [op (.-pend of)] (!= op nil)
               (if (ioDone op)
-                (set! rev (bit-or rev (bit-and ev 1)))
+                (set! rev (bit-or rev (bit-and ev 0x41)))
                 (set! rev (bit-and-not rev 0x51)))) ; POLLIN, POLLRDNORM and POLLHUP: the op takes them
 
             (return rev true)))))
 
-    (return (bit-and ev 5) false)))
+    (return (bit-and ev 0x145) false)))
 
 
 (go/method rest "rest is a real wait of d between two looks at what a thread waits for: with several threads the baton is given up for it, as
@@ -3215,17 +3331,20 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
   (when (and (!= act 0) ^:go/paren (or (== sig SIGKILL) (== sig sigSTOP)))
     (return (- eINVAL)))
 
-  (when (!= old 0)
-    (let [b (make (slice byte) 32)]
-      (range [i v (aget (.-actions s) sig)]
-        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) v))
-      (.Put (.-M s) old b)))
-
+  ;; the new action read before the old one is written, which may be the same place (Linux's rt_sigaction copies act in first, oact out
+  ;; last; crt-silent-1224: the handler was never installed)
+  (let [was (aget (.-actions s) sig)]
+    (when (!= act 0)
+      (let [b (.R (.-M s) act 32)]
+        (range [i (aget (.-actions s) sig)]
+          (aset (aget (.-actions s) sig) i (.Uint64 binary/LittleEndian (subslice b (* 8 i)))))))
+    (when (!= old 0)
+      (let [b (make (slice byte) 32)]
+        (range [i v was]
+          (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) v))
+        (.Put (.-M s) old b))))
 
   (when (!= act 0)
-    (let [b (.R (.-M s) act 32)]
-      (range [i (aget (.-actions s) sig)]
-        (aset (aget (.-actions s) sig) i (.Uint64 binary/LittleEndian (subslice b (* 8 i))))))
     ;; an action that ignores it discards the signal pending, the process's and every thread's (Linux's do_sigaction, the reading's O2)
     (let [h (aget (aget (.-actions s) sig) 0)]
       (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
@@ -3317,13 +3436,15 @@ delivered, a handler's panic unwinding as itself (Syscall).
 
 
 ^{:go/end 993} (go/method sigprocmask ^int64 [^{:tag (* Sys)} s ^int how ^uint64 set ^uint64 old]
-  (when (!= old 0)
-    (.Store64 (.-M s) old (.-mask s)))
-
   (when (== set 0)
+    (when (!= old 0)
+      (.Store64 (.-M s) old (.-mask s)))
     (return 0))
 
-  ^{:go/breaks [[5 992]]} (let [v (.Load64 (.-M s) set)]
+  ;; the new set read, and how looked at, before the old mask is written, which may be the same place (Linux's rt_sigprocmask;
+  ;; crt-silent-1224: pthread_sigmask(SIG_BLOCK, &m, &m) blocked nothing)
+  ^{:go/breaks [[5 992]]} (let [v (.Load64 (.-M s) set)
+                                was (.-mask s)]
     (switch how
       (case [0]
         (set! (.-mask s) bit-or v))
@@ -3335,6 +3456,8 @@ delivered, a handler's panic unwinding as itself (Syscall).
         (return (- eINVAL))))
 
     (set! (.-mask s) bit-and-not (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1))))
+    (when (!= old 0)
+      (.Store64 (.-M s) old was))
     ;; signals that were pending and are no longer blocked are delivered now
     (.deliverPending s)
 
@@ -3698,7 +3821,9 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
       (return (- eNOTDIR)))
 
     (when (not (.-loaded of))
-      (let [(values es _) (.ReadDir (.-f of) -1)]
+      (let [(values es err) (.ReadDir (.-f of) -1)]
+        (when (!= err nil)
+          (return (eno err)))
         (set! (.-ents of) (lit (slice sysDirent) (lit _ "." 4 1) (lit _ ".." 4 2)))
         (range [i e es]
           (let [d (lit sysDirent :name (.Name e) :ino (conv uint64 (+ i 3)))]
