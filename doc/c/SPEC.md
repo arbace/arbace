@@ -2740,12 +2740,18 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   of the core's emitter (flatrun --native) counts too: a back edge's poll that runs out yields to Go (CR12-P9), and that yield is
   its `pollBudget` back edges (16384), each counted against the budget as the interpreter counts its own (`ci.BackEdges`), so a
   native spin is preempted after as many back edges as an interpreted one (atomic-spin-1223: a C11 spin on `atomic_load` and an
-  `atomic_flag` lock held across a call ended on every route but the native one). `CI_BACKEDGES=off` counts none, the control:
+  `atomic_flag` lock held across a call ended on every route but the native one). An exit that is no yield (a call of a native
+  function of ci's, a step) takes 3 of them from the next entry's count while a thread or a timer could run, so a spin that leaves the image each turn
+  yields as well. What the count's register had counted since the entry is lost at
+  an exit, so with k back edges between two exits (fewer than 16384) it yields after about (16384 - k) / 3 exits: some 5500 for a loop
+  whose every turn exits, some 22 million back edges, 0.05 to 0.2 s, at the worst, k near 8192. That yield counts as 16384 back edges
+  too, here and for `CI_BACKEDGES_FAULT`, whatever ran (native-poll-1224: each entry began the count again, and `while (!stop)
+  feclearexcept(63);` in a thread never let main run). `CI_BACKEDGES=off` counts none, the control:
   test/core/kernel/spin-atomic.c's spins (`bin/core-kernel native-sample --only spin`, on the evaluator and natively) end under
   the count; without it, `CI_BACKEDGES_FAULT=N` ends a run by a named fault once N times `EdgeTurns` back edges went uncounted
   while a thread or a timer could run (SIGALRM's 142, "a spin past its budget: M back edges uncounted"), so each control says why
   it ended rather than meeting a timeout; every case that waits on another thread or a signal is controlled on both routes (a
-  leaf's spin has its call, an uncontended CAS loop nothing to wait for). The limits:
+  leaf's spin has its call, an uncontended CAS loop nothing to wait for), and the two that leave the image also with their exits uncounted (`--native-yield-state exits`). The limits:
   `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux
   keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
