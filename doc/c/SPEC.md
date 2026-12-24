@@ -2221,6 +2221,9 @@ The reader preprocesses as the reference does for the file's `:std` and `:args`:
   taken with gcc's value: `4 >> -1` in an `#if` is a shift the other way, `#line 99999999999` its low 32 bits. An argument is
   macro-expanded once a call, however many `__VA_OPT__` ask for it, in the order of their places (`__COUNTER__` tells).
   test/c/run/pp-answers.c, variadic-blanks.c; test/c/refused/pp-macros.c, pp-directives.c, pp-numbers.c.
+- **The options** a file is read with: the allow-list (arbace.repr.c.host's `option-rules`, §12.3's "Every option is judged by an
+  allow-list"), each family's last spelling, and one reading of them for every road, ci's, c2r's and cgo's alike (§12.3's "One
+  reading of the options for every road", c-options-1224; the table of what each option does there too).
 
 ### 9.2 Directives as forms
 
@@ -3262,6 +3265,45 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
   the reference, given the option now, ends 0, and the file stays refused by name, built as recommended, not ruled by the user) and
   torture-execute/pr39501.c (`-ffast-math`, dropped on both sides).
+- **One reading of the options for every road** (c-options-1224, main's rulings, built as main ruled, not ruled by the user): ci,
+  the evaluator, the native executable and cf2g's AOT read a file by arbace.c.run's `read-unit`, c2r and cgo by
+  arbace.kernel.cstruct's `read-tu`; both now take the unit's options past the checker from one function, `unit-options`
+  (`:no-builtin`, `:common`: file-config's `:args`, each family's last spelling in place; `:no-builtin` by the last of `-fbuiltin`,
+  `-fno-builtin`, `-ffreestanding` and `-fhosted`, gcc's one `flag_no_builtin`, so `-ffreestanding -fbuiltin` and `-fno-builtin
+  -fhosted` expand the builtins, `-fhosted` kept in `:args` for it: a1385's reading; cgo's tier of a unit without main,
+  arbace.kernel.cgo's `plain-only`, reads `:no-builtin` too), refuse by one, `run-refusal` (`-fexec-charset=`,
+  the execution character set, its last spelling, but UTF-8 in any spelling gcc takes: `read-refused option`), and c2r's
+  `tu-options` reads plain char's signedness and the builtins from the checked unit. Before, c2r and cgo read the raw list:
+  `-fno-signed-char` printed a signed char, `-funsigned-char -fsigned-char` an
+  unsigned one, `-fno-builtin -fbuiltin` and `-ffreestanding -fhosted` turned the builtins off, `-fexec-charset=` was translated in
+  UTF-8 and `-fcommon` failed c2r's link. The raise carries `:c.common` and `:c.gnu89-inline` (`-fgnu89-inline` or `-fno-`), there
+  alone when the unit has one, so a unit without them raises as before. c2r refuses by name (`c2r-symbol`) a pair (X.c with X.main.c)
+  whose two units define one object under `-fcommon`: one object in C, it would be two statics of the crate (arbace.kernel.c2r's
+  `translate-pair`, `common-objects`); cgo translates one unit, where `-fcommon` changes nothing. `bin/ci options`
+  (test/c/options/rows.tsv: char's signedness, the builtins, `-fexec-charset=`, C90 and C94, `-frounding-math`, gcc 15.2's answers,
+  main's runs) and `bin/ci options --roads` (roads.tsv: the spellings of one meaning printed the same by c2r and cgo, or refused on
+  both; `-fcommon`'s pair refused by c2r; then arbace.kernel.cstruct's own judge on each row, which links the lowered unit again:
+  test/c/options/gnu89-inline.c, an inline `rand` of no other declaration, is musl's `rand` since C99 and its own body under
+  `-fgnu89-inline`, so a raise without `:c.gnu89-inline` fails it).
+- **C90 and C94 read** (c-options-1224): the checker's builtin prelude (arbace.repr.c.parse's `builtin`) held a `//` comment, which
+  `-std=c90`, `-ansi` and `-std=iso9899:199409` read as two `/` tokens, so `__builtin_va_list` was unknown and every program with a
+  header failed to check; it is a block comment now. `4 //**/ 2` is 2 there and 4 from gnu90 and C99 on; digraphs from gnu90 and C94;
+  `inline` an identifier in C90 and C94 alone (test/c/options/std-c90.c, digraphs.c, inline-ident.c). In every ISO mode `asm` is
+  an identifier, and `typeof` before C23; both keywords in every gnuNN (arbace.repr.c.parse's `keywords`, gcc 15.2's answers:
+  test/c/options/asm-ident.c, typeof-ident.c, typeof-kw.c); `__asm__` and `__typeof__` stay keywords.
+- **What each option of main's list does now** (c-options-1224's table): honoured: `-fwrapv` (ci wraps always; gcc folds
+  `x + 1 > x` to 1 without it, even at -O0, an undefined overflow), the char signedness spellings, `-fno-builtin`, `-ffreestanding`,
+  `-fgnu89-inline`, `-f(no-)common` (c2r: a pair's object of both units refused by name), `-std=`, `-ftrapv` (§13.2); taken,
+  rightly: `-fno-strict-aliasing` (ci's answer is the option's), `-finput-charset=UTF-8`, `-fexec-charset=UTF-8` (`UTF8`, either
+  case; gcc 15.2: it changes nothing); refused by name on every C road: `-fshort-enums`, `-fms-extensions`, `-finput-charset=` and
+  `-fexec-charset=` other than UTF-8, `-fpack-struct(=N)`, `-mlong-double-64`, `-m32`, `-ffast-math` and every part of it
+  (`-ffinite-math-only`, `-fno-signed-zeros`, `-fassociative-math`, `-freciprocal-math`, `-fno-math-errno`, `-fno-trapping-math`,
+  `-funsafe-math-optimizations`),
+  `-frounding-math`, `-fsignaling-nans`, `-fno-builtin-abs` (one builtin alone). C++'s run route (bin/lib/cppi/lists.bash's
+  `cppi_mean`, route.bash's `cppi_run_refusal`) refuses the same and, since c-options-1224, `-ffreestanding` (g++'s
+  `__STDC_HOSTED__` 0, kept 0 by a later `-fhosted`) and `-fno-builtin`, which its lists dropped in silence; `-fno-builtin-abs` it
+  takes (g++ calls a program's own `abs` with or without it), and an `-fno-builtin` a later `-fbuiltin` undoes it drops (g++ has no
+  `-fhosted`).
 - **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
   the user; `-fno-signed-bitfields` its other spelling, the last of it and
   `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
@@ -3527,8 +3569,7 @@ source the same way (`llvm.sadd.with.overflow` and its kin, a branch to `abort`)
 route's IR is clang's own and ends as clang's code ends; a GNU complex integer the generator refuses with or without the option.
 The C++ rows: test/cpp/ftrapv/rows.tsv (g++ 15.2's answers, the same as C's), run by `bin/cppi ftrapv` (bin/lib/cppi/ftrapv;
 the programs the generator refuses named with their refusal's line in test/cpp/ftrapv/refused.tsv, `--controls` the judge's).
-Until the merge with c-pp-context-1224, arbace/repr/c/host.ae's row of `-ftrapv`
-still calls it a named limit: that row is stale.
+arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had called it a named limit).
 
 ### 13.3 Unspecified behaviour
 

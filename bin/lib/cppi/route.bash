@@ -46,6 +46,8 @@ cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `O
       -funsigned-bitfields|-fno-signed-bitfields) echo "$o: plain bit-fields unsigned, a layout other than x86-64's psABI (C's table refuses it, :layout)"; return ;;
       -frange-for-ext-temps|-fno-range-for-ext-temps) echo "$o: the range-based for's temporaries' lifetime other than the standard's default (on from C++23: c-family/c-opts.cc)"; return ;;
       -fstrong-eval-order|-fno-strong-eval-order|-fstrong-eval-order=*) echo "$o: an evaluation order other than the standard's default (all from C++17, some before: c-family/c-opts.cc)"; return ;;
+      -ffreestanding) echo "$o: a freestanding program (g++ 15.2's __STDC_HOSTED__ 0, kept 0 by a later -fhosted, and no builtin), which the run route does not apply"; return ;;
+      -fno-builtin) echo "$o: gcc's builtins off (a program's own printf or abs called where g++ expands or folds the builtin), which the run route does not model"; return ;;
       -ftrapv) ;; # ftrapv-1224: our code generator checks the program's signed arithmetic as g++'s code (arbace.cpp.codegen/trapv!)
       -fsanitize*|-fno-sanitize*) echo "$o: instrumentation the program does not call (C's table, :instr): a run with no report is not the test the option asks for"; return ;;
       *) if [[ $o =~ $cppi_instr ]]; then
