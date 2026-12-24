@@ -36,7 +36,7 @@ void f16(int x, int y, unsigned char uc) { static_assert(x ? 1 : 0); } /* { dg-e
 void f17(int x, int y, unsigned char uc) { static_assert(x + y); } /* { dg-error "expression in static assertion is not constant" } */
 void f18(int x, int y, unsigned char uc) { static_assert(ga[1] == 0); } /* { dg-error "expression in static assertion is not constant" } */
 void f30(int x, unsigned u, unsigned char uc, _Bool b) {
-  static_assert(x || 1); static_assert(x * 0 == 0); static_assert(!(x && 0)); static_assert(x - x == 0); static_assert(x == x); static_assert((x & 0) == 0);
+  static_assert(x || 1); static_assert(x * 0 == 0); static_assert(!(x && 0)); static_assert(!(x * 0)); static_assert(x - x == 0); static_assert(x == x); static_assert((x & 0) == 0);
   static_assert(x ? 1 : 1); static_assert(u >= 0); static_assert(uc < 256); static_assert(uc <= 255); static_assert(b < 2); static_assert(fs.b < 4); static_assert(x <= 2147483647);
   static_assert(x >= 0u); static_assert(x + 1 > x); static_assert(x == (int)x); static_assert((int)uc < 256); static_assert(0 || 1 || fh(1));
   static_assert(__builtin_classify_type(x) == 1); static_assert(__builtin_has_attribute(x, aligned) == 0); static_assert(__builtin_has_attribute(fv, aligned(8))); static_assert(__builtin_classify_type(fs) == 12);
