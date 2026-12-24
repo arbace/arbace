@@ -29,7 +29,8 @@
   -main why ROOT LOGS STORE NAME
       after a plan: the step's material, its passes, and what changed since the latest one"
   (:require [arbace.string :as str]
-            [arbace.java.io :as io])
+            [arbace.java.io :as io]
+            [gate.sourced])
   (:import (java.io File PushbackReader)
            (java.security MessageDigest)))
 
@@ -334,6 +335,37 @@
   (let [cl (:closure step)]
     (or (nil? cl) (not (str/starts-with? p "arbace/")) (contains? cl p))))
 
+(def ^:private keyed-by-epoch
+  "the gate's logic a script may source: the key holds the epoch for it, never its text (GDS11 (a))"
+  #{"bin/lib/gate-run.bash" "bin/lib/gate-cache.bash"})
+
+(defn source-reading
+  "gate.sourced's reading of the checkout at ROOT, of FILES, for sourced (below) and gate.audit: walked when first asked"
+  [root files]
+  (let [j (File. (str root "/test/gate/source-judged.edn"))
+        rd (gate.sourced/reader root files)
+        judged (gate.sourced/judged-files files (if (.isFile j) (read-file (.getPath j)) {}))
+        reach (delay (gate.sourced/reach rd files judged))]
+    {:reach reach, :starts (delay (set (keys @reach))), :matched (atom {})}))
+
+(defn sourced
+  "what the shell scripts of STEP's files (RULES, expanded) source, transitively (planner-source-1224: gate.sourced, CACHE's
+  reading of the checkout), to be added to them; an argument no one can read and no one judged is noted in CACHE for the
+  plan to fail on (::unread)"
+  [step rules cache]
+  (when-let [{:keys [reach starts matched]} (get @cache ::sources)]
+    ;; (the rules asked of the scripts that source alone, not of the step's thousands of files)
+    (loop [[p & more :as roots] (seq (distinct (mapcat #(matching matched @starts %)
+                                                       [(into (vec rules) (never-rules (:never-loads step)))
+                                                        (:also-changed step) (:crop-rules step)])))
+           paths (transient #{})]
+      (if-not roots
+        (persistent! paths)
+        (let [{ps :paths us :unread} (get @reach p)]
+          (when (seq us)
+            (swap! cache update ::unread (fnil into (sorted-map)) (for [u us] [u (str (:name step))])))
+          (recur more (reduce (fn [t q] (if (keyed-by-epoch q) t (conj! t q))) paths ps)))))))
+
 (defn- material
   "the lines a step's key is the hash of (but its :uses lines, use-lines'); a host whose identity is
   pending gives the line host NAME pending"
@@ -343,13 +375,14 @@
         decl (into (sorted-map) (apply dissoc (merge step (:keyed step)) unkeyed))
         ;; GDS11 (a), GD3: the logic's one line, the epoch (bin/lib/gate-run.bash, bin/lib/gate-cache.bash and this file before)
         logic [epoch-file]
-        sel (sort (distinct (concat (filter #(in-closure? step %) (matching cache (keys files) (into (vec rules) (never-rules (:never-loads step)))))
+        named (concat (filter #(in-closure? step %) (matching cache (keys files) (into (vec rules) (never-rules (:never-loads step)))))
                                     ;; GD3: a weekly step's :also-changed files (expanded rules) are its key's too, so that its
                                     ;; latest pass's material names them (also-why)
                                     (when-let [a (:also-changed step)] (matching cache (keys files) a))
                                     ;; the crops tier: the crop's own paths (its :crop-paths rules) are its key's too, so that its
                                     ;; latest pass's material names them (crop-why)
-                                    (when-let [c (:crop-rules step)] (matching cache (keys files) c)))))]
+                                    (when-let [c (:crop-rules step)] (matching cache (keys files) c)))
+        sel (sort (distinct (concat named (sourced step rules cache))))]
     (concat
      [(str "step " (:name step))
       (str "decl " (pr-str decl))]
@@ -1102,7 +1135,7 @@
         phases (cond-> (case mode ("full" "nightly" "full-oracle") #{:pre :build :essential :full} "oracle" #{:pre :build} #{:pre :build :essential})
                  (#{"oracle" "full-oracle"} mode) (conj :oracle))
         full? (#{"full" "nightly" "full-oracle"} mode)
-        cache (atom {})
+        cache (atom {::sources (source-reading root files)})
         problems (validate groups steps files hosts cache crop-paths)
         _ (when (seq problems)
             (println (str "gate plan: " root "/test/gate/steps.edn has " (count problems) " problem(s):"))
@@ -1323,6 +1356,12 @@
                          d)))]
     ;; the memory budget (the user's ruling of 2026-12-15): a step that may run and declares more than the budget is refused
     ;; here, at plan time, before anything runs (no plan.tsv: bin/gate fails with this plan's output)
+    ;; planner-source-1224: a `source` no one can read is a file no key may hold: named, with a step, never dropped
+    (when-let [us (seq (::unread @cache))]
+      (println (str "gate plan: REFUSED: " (count us) " source command(s) whose path the script's text does not give and"
+                    " test/gate/source-judged.edn does not list (SCRIPT ARGUMENT, a step that holds the script):"))
+      (doseq [[[script a] step] us] (println (str "   REFUSED  " script "  " a "  " step)))
+      (System/exit 1))
     (let [budget (mem-budget)
           over (over-budget decided budget)]
       (when (seq over)

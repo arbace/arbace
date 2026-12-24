@@ -634,6 +634,8 @@ Direction:
   passed at its key in the store of passes (`ARBACE_GATE_STORE`, default the main checkout's
   `.tmp/gate-pass/`, shared by the worktrees: each pass with its commit, worktree, date, seconds,
   peak memory, log); the builds (`go-build`, `javac-tool`) run when a check that runs needs them;
+  a check's key also holds what its shell scripts source (`test/gate/sourced.ae`: a change to `bin/lib/tmpdir.bash` or
+  `host.bash` runs nearly every check again, doc/GATE-SURVEY.md, "As built: the planner follows `source`");
   `bin/gate [--full] --plan` prints each step's decision and why, `bin/gate --why STEP` what changed
   since its latest pass, `--rerun` runs every check; since batch 4 (doc/ORACLE-RECORDS-SURVEY.md, ORS1 (a), ORS8 (a)) `bin/gate --oracle` (alone,
   or `--full --oracle` beside `--full`'s) runs the oracle tier, the `:phase :oracle` steps that run a host toolchain (gcc, clang++ and g++, Chez,

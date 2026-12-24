@@ -5584,3 +5584,22 @@ exceptions with their reasons in `test/gate/test-inputs-exceptions.edn`. On its 
 (`jdk/`), `pipefail-grep-llvm-rust` (`bin/lib/core/named.bash`), `repr-clojure` (`bin/lib/arbace2026.bash`), `c2j-tests` (`go/arbace/jrt/`,
 `test/core/c2j-core.edn`), `java-runner` (`bin/lib/repr-java/host.bash`, `bin/lib/java26.bash`); `gate-tests` lacked `test/core/bound/` and
 `test/diffcheck/known.edn`. `bin/go-whim test`, which no step ran, is `test/gate/go-whim-test.bash`.
+
+## As built: the planner follows `source` (branch `planner-source-1224`, 2026-12-24; as recommended, not the user's ruling)
+
+A step's key held the files its `:inputs` name, not what its scripts source: a shared library no input named changed under
+an old pass (by plans before and after a changed line, `bin/lib/atomic-build.bash` left 590 of 697 such steps unmoved;
+fail-open-4-1224). Now every step's key also takes in the files its shell scripts source, transitively (`test/gate/sourced.ae`,
+read by the planner and by `bin/gate --audit`), as `file` lines, so `--why` names the library that changed.
+
+- Read from the text: a path written out (after `$root` or another variable), one beside the script (`$(dirname ...)`,
+  `${BASH_SOURCE%/*}`), one through a variable or a `for` loop of the same file, a written directory with an unknown name.
+- Anything else must be listed in `test/gate/source-judged.edn`, with its reason and what it does source, else the plan is
+  refused by script, argument and step. 36 were judged when the rule came, 34 of them in tests.
+- `bin/lib/gate-run.bash` and `bin/lib/gate-cache.bash` are left to the epoch, as before.
+- Not seen: a script run (not sourced) as a program of its own is still the inputs' business, and `bin/gate --audit`'s.
+- Cost: about 2 s of a plan's time on a loaded host (`--full`, 567 checks, load 60 of 64 CPUs).
+- **The price.** A change to `bin/lib/root-guard.bash` or `tmpdir.bash` now makes all 567 checks of a `--full` plan run
+  again, `host.bash` 566, `tools.bash` 565. From the cut (2026-12-14) to 2026-12-24 `git log` has 4 commits of
+  `tmpdir.bash`, 2 of `tools.bash`, 1 each of `host.bash` and `root-guard.bash` (the trim's own commit among them);
+  of the other shared libraries `version.bash` 16, `program.bash` 7, `atomic-build.bash` 3.
