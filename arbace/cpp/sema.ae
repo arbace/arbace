@@ -8933,7 +8933,10 @@
                           (vector? (ce-get l)) {::base l ::i 0}
                           :else (not-constant "the decay of a non-array")))
                   :else (not-constant "the decay of " (:op a))))
-       :ptradd (let [p (ev (:p e))
+       ;; (cpp-eval-order-1224: the index evaluated once, and first for sema's :n-first, `(i++)[a + i]`, as the code generator does;
+       ;; [expr.sub]/1. Before, the pointer first; the index's value now one binding for its uses, which had called ev on it again
+       ;; (no effect seen twice: `a[i++]` and `a + i++` were 22 before as well, subscript-order's control))
+       :ptradd (let [[p nv] (if (:n-first e) (let [nv (ev (:n e))] [(ev (:p e)) nv]) (let [p (ev (:p e))] [p (ev (:n e))]))
                      ;; (cpp-vec, 2026-11-25, the checker: a location that is an array's element, `&"test"[q]`, moved within the
                      ;; array, [expr.add]/4.2: its index moved, 0 to one past the last element; outside them undefined)
                      arr-el (when (and (checking?) (ce-loc? p) (integer? (peek (vec (::path p)))))
@@ -8944,28 +8947,28 @@
                    ;; (cpp-read-tail3, the checker: [expr.add]/4.1, a null pointer value plus or minus 0 is a null pointer value (as
                    ;; before, below); any other integer added to or subtracted from it undefined, [expr.const]/5.8: GCC's "arithmetic
                    ;; involving a null pointer"; cpp0x/constexpr-nullptr-2.C)
-                   (and (checking?) (number? p) (zero? (double p)) (number? (ce-num (ev (:n e)))) (not (zero? (long (ce-num (ev (:n e)))))))
+                   (and (checking?) (number? p) (zero? (double p)) (number? (ce-num nv)) (not (zero? (long (ce-num nv)))))
                    (ce-sure! "arithmetic involving a null pointer")
                    arr-el
                    (let [[path a] arr-el
-                         n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n) j (+ (long (peek path)) n)]
+                         n (long (ce-num nv)) n (if (= "-" (:o e)) (- n) n) j (+ (long (peek path)) n)]
                      (when-not (<= 0 j (count a)) (ce-sure! "pointer arithmetic outside the bounds of its array (index " j ")"))
                      (assoc p ::path (conj (pop path) j)))
                  ;; (h-cpp-consteval: a pointer to an object, an array of one element, [expr.add]/4: moved by 0, itself)
                  :else
-                 (if (and (ce-loc? p) (zero? (long (ce-num (ev (:n e)))))) p
-                 (if (and (checking?) (ce-loc? p) (::weak p) (= 1 (long (ce-num (ev (:n e))))) (not= "-" (:o e)))
+                 (if (and (ce-loc? p) (zero? (long (ce-num nv)))) p
+                 (if (and (checking?) (ce-loc? p) (::weak p) (= 1 (long (ce-num nv))) (not= "-" (:o e)))
                    ;; (cpp-sema-rest4: one past a weak variable not defined, its address's null-ness unknown as the variable's:
                    ;; kept marked, cpp0x/constexpr-array-ptr10.C's WeakRefTest2 `&i + 1`)
                    (assoc p ::past-weak true)
                  (do
                  ;; (cpp-rind, the checker: moved below 0 or past one beyond its one element, undefined, [expr.add]/4.3: GCC's
                  ;; error naming the index; cpp0x/constexpr-ptrsub2.C's `*(&c - 1)`)
-                 (when (and (checking?) (ce-loc? p) (number? (ce-num (ev (:n e)))))
-                   (let [n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n)]
+                 (when (and (checking?) (ce-loc? p) (number? (ce-num nv)))
+                   (let [n (long (ce-num nv)) n (if (= "-" (:o e)) (- n) n)]
                      (when-not (<= 0 n 1) (ce-sure! "pointer arithmetic outside the bounds of its object (index " n ")"))))
                  (when-not (ce-ptr? p) (not-constant "pointer arithmetic"))
-                 (let [n (long (ev (:n e)))] (ce-ptr-add p (if (= "-" (:o e)) (- n) n))))))))
+                 (let [n (long nv)] (ce-ptr-add p (if (= "-" (:o e)) (- n) n))))))))
        ;; (h-cpp-consteval: a new-expression's array size evaluated first, its own errors; the allocation not evaluated)
        ;; (cpp-ce2, the checker: from C++20 a new-expression of the global allocation function allocates, ce-new)
        :new (if (and (checking?) (>= (long *cxx-year*) 20) *ce-heap*)
@@ -21366,7 +21369,10 @@
             ;; (cpp-read-indep, the checker: [expr.sub]/2 since C++17 (CWG 1213), the subscript of an array operand that is an
             ;; xvalue -- a prvalue's member array, materialized -- is an xvalue, no lvalue: so `&(a.getB().x[0])` takes the address
             ;; of an rvalue, GCC's "taking address of rvalue", pr60517.C)
-            {:op :deref :e {:op :ptradd :o "+" :p p :n (convert-scalar ix abi/long* false) :ty (:ty p) :cat :pr} :ty (:to (:ty p))
+            ;; (cpp-eval-order-1224: [expr.sub]/1 since C++17, E1 is sequenced before E2, so `ix()[pa()]`, the integer first and the
+            ;; pointer second, swapped into the pointer and its index here, keeps E1 before E2: :n-first, the code generator's order;
+            ;; C++14 left the order unspecified, so one order for every year)
+            {:op :deref :e (cond-> {:op :ptradd :o "+" :p p :n (convert-scalar ix abi/long* false) :ty (:ty p) :cat :pr} (not (abi/ptr? (:ty (rv a)))) (assoc :n-first true)) :ty (:to (:ty p))
              :cat (if (and (checking?) (>= (long *cxx-year*) 17) (abi/arr? (abi/unq (abi/non-ref (:ty a)))) (#{:xv :pr} (:cat a))) :xv :lv) :subscript true})))))
     ("CStyleCastExpr" "CXXStaticCastExpr" "CXXReinterpretCastExpr" "CXXConstCastExpr" "CXXFunctionalCastExpr")
     (if-let [ct (when (= "CXXFunctionalCastExpr" (:kind n)) (ctad-template (:scope ctx) (get-in n [:type :qualType])))]
