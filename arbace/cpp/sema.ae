@@ -12466,10 +12466,10 @@
                (:c (arr-cv pt)) (not (:v (arr-cv pt))))
           {:rank 0 :sub 0 :cvq #{:c}}
           ;; (cpp-s14: a class's conversion function binding the reference directly, [over.ics.ref]/1, [dcl.init.ref]/5.1.2)
-          (and (not *no-user*) (class-id at) (not (or same derived)) (ref-conv-for (class-id at) p (:c at) (:cat e)))
+          (and (not *no-user*) (class-id at) (not (or same derived)) (ref-conv-for (class-id at) p (obj-q at) (:cat e)))
           ;; (cpp-sema-rest3, the checker: with its conversion function, [over.ics.rank]/3.3, better-ics?'s :ufn; an ambiguous
           ;; one's :ambiguous, indistinguishable from any other, [over.best.ics]/10)
-          (let [u (ref-conv-for (class-id at) p (:c at) (:cat e))] (cond (checking?) {:rank 3 :ufn u}
+          (let [u (ref-conv-for (class-id at) p (obj-q at) (:cat e))] (cond (checking?) {:rank 3 :ufn u}
                                                                               (= :ambiguous u) {:rank 3 :amb true}
                                                                               ;; (cpp-diff-1223, the code generator: the function and the direct
                                                                               ;; binding after it, /3.3 with /3.2.6: f(int &) before f(const int &)
@@ -15327,8 +15327,8 @@
           ;; (cpp-s14: bound directly to a conversion function's lvalue (an lvalue reference) or xvalue (an rvalue
           ;; reference), [dcl.init.ref]/5.1.2, /5.3.2 with [over.match.ref]; a conversion function template's
           ;; specialization deduced for the reference, [temp.deduct.conv]/4, CP389 (a))
-          (and (class-id at) (not (or same derived)) (ref-conv-for (class-id at) t (:c at) (gen-cat e)))
-          (let [fid (ref-conv-for (class-id at) t (:c at) (gen-cat e))
+          (and (class-id at) (not (or same derived)) (ref-conv-for (class-id at) t (obj-q at) (gen-cat e)))
+          (let [fid (ref-conv-for (class-id at) t (obj-q at) (gen-cat e))
                 _ (when (= :ambiguous fid) (fail :init "reference initialization is ambiguous (two conversion functions bind it, neither better)"))
                 c (method-call ctx fid (if (= :pr (:cat e)) (materialize e) e) [] true)
                 rt (:ty c)
@@ -16867,11 +16867,16 @@
   (when (and (not (checking?)) (abi/ref? t) (map? a) (or (map? (:ty a)) (= :fnset (:op a))) (#{"CXXStaticCastExpr" "CStyleCastExpr" "CXXFunctionalCastExpr"} kind))
     (let [pt (:to t) a (if (and (= :rref (:k t)) (lv? a) (cx-bitfield-lv? a)) (rv a) a) ; (a bit-field: a temporary of its value)
           fc (some-> (:ty a) class-id) tc (class-id pt) fu (some-> (:ty a) abi/non-ref abi/unq) tu (abi/unq pt)]
-      (when-not (or (and (abi/fn? tu) (not= :fnset (:op a)))
+      (when-not (or (and (abi/fn? tu) (not= :fnset (:op a))
+                         ;; (cpp-ref-cast-2-1224: `operator F &()` of a function type F)
+                         (not (and fc (binding [*ref-explicit* true] (ref-conv-for fc t (obj-q (:ty a)) (gen-cat a))))))
                     (and fc tc (or (= fc tc) (abi/derived-from? fc tc) (abi/derived-from? tc fc)))
                     (and (= (strip-cv fu) (strip-cv tu)) (not= :pr (:cat a)) (not (cx-bitfield-lv? a))))
-        (let [ex? (boolean (and fc (binding [*ref-explicit* true] (ref-conv-for fc t (:c (:ty a)) (gen-cat a)))))
-              i (try (binding [*ref-explicit* ex?] (init-for t [a] ctx :direct))
+        (let [ex? (boolean (and fc (binding [*ref-explicit* true] (ref-conv-for fc t (obj-q (:ty a)) (gen-cat a)))))
+              i (try ;; (cpp-ref-cast-2-1224: a temporary is copy-initialized, [dcl.init.ref]/5.4.1, by no explicit constructor, nor by an
+                     ;; explicit conversion function, g++ 15.2's: init-for takes the program's word for it)
+                     (when-not (or ex? (ics a t)) (fail :conversion "a cast to a reference that nothing binds"))
+                     (binding [*ref-explicit* ex?] (init-for t [a] ctx :direct))
                      (catch arbace.lang.ExceptionInfo e
                        (when (or (= "CXXStaticCastExpr" kind) (re-find #"ambiguous" (str (.getMessage e)))) (throw e))))
               ;; (the result is the reference's: its const, and an lvalue or an xvalue, [expr.static.cast]/1)
