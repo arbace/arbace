@@ -1,8 +1,8 @@
 # needs-host
-# cpp-dead-case-1224 (main's reviews of 765e58b391 and 01b248d004): the checker's reading of noreturn (sema's noreturn-node?, read by
-# template.ae's noret-check!): test/cpp/selftest/noreturn/*.C, judged by concepts-diag.ae as the concept rules' cases are, Arbace's
-# own front end at gnu++20, each case's error lines its dg-error lines, a *-control.C failing. n01 is g++ 15.2's refusal
-# (a99929's run), n02 the checker's rule for GNU's noreturn, n03 template/pr34938-1.C's. Run by the gate's cpp-selftest (--full)
+# cpp-dead-case-1224 (main's reviews of 765e58b391, 01b248d004 and fd51800e90): template.ae's noret-check! (cpp-tmpl-c), which refuses
+# every function as the argument of a parameter typed as a pointer to a non-returning function, as g++ 15.2 does:
+# test/cpp/selftest/noreturn/*.C, judged by concepts-diag.ae as the concept rules' cases are, Arbace's own front end at gnu++20,
+# each case's error lines its dg-error lines, a *-control.C failing. Run by the gate's cpp-selftest (--full)
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
