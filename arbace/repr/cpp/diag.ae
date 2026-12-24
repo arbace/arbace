@@ -1147,6 +1147,12 @@
 
 (declare declined-name)
 
+(def ^:dynamic *only-checks*
+  "cpp-checker-road-1224: the checks to make beside Sema's, or nil for all of `checks`: a build asks for its list's alone (road-error).
+  The unit's tree is not indexed for so few, *walk-cache* (over <functional> the index took a fifth of the checker's time), and what
+  GCC leaves unsaid after a declined declaration or a first undeclared name, no diagnosis of the list's, is not looked for."
+  nil)
+
 (defn sema-errors
   "The code generator's Sema's errors over the unit `u` (parsed with the headers in full) of the text `src`."
   [u starts ^String src ^String main]
@@ -1166,6 +1172,7 @@
         ice (resolve 'arbace.cpp.sema/*invalid-constexpr-error*)
         icw (resolve 'arbace.cpp.sema/*invalid-constexpr-warned*)
         pd (resolve 'arbace.cpp.sema/*pedantic*)
+        lkd (resolve 'arbace.cpp.sema/*cx-lookup-diags*)
         nrt (resolve 'arbace.cpp.sema/*no-rtti*)
         nw (resolve 'arbace.cpp.sema/*narrowing*)
         fre (resolve 'arbace.cpp.sema/*fp-rank-error*)
@@ -1303,7 +1310,7 @@
                       ;; (cpp-extfloat: GCC's pedwarn on a floating conversion to a lesser conversion rank, -Wnarrowing's, an error)
                       fre (boolean (and (some #{"-pedantic-errors" "-Werror=narrowing" "-Werror"} (concat (:args u) *driver-args*))
                                         (not (some #{"-Wno-narrowing" "-Wno-error=narrowing"} (concat (:args u) *driver-args*)))))
-                      dl (long *deadline*) ad (long-array 1) cd cdn cll clln col coln md* tdn cdd cddn
+                      dl (long *deadline*) ad (long-array 1) cd cdn cll clln col coln md* tdn cdd cddn lkd (nil? *only-checks*)
                       ;; (cpp-sema-const: -Wno-pedantic, which turns the pedantic errors off)
                       wnp (boolean (some #{"-Wno-pedantic"} (concat (:args u) *driver-args*)))
                       ;; (queue 518: GCC's -fnew-ttp-matching and -fno-new-ttp-matching, the last given)
@@ -6936,25 +6943,43 @@
 
 (def ^:private fund-words #{"void" "bool" "char" "signed" "unsigned" "short" "int" "long" "float" "double" "wchar_t" "char8_t" "char16_t" "char32_t" "__int128"})
 
+(defn- in-main?
+  "Whether the top-level node `n` begins or ends in the main file."
+  [n ^String main]
+  (some (fn [e] (let [l (get-in n [:range e]) f (or (:file l) (get-in l [:expansionLoc :file]))] (or (nil? f) (= f main)))) [:begin :end]))
+
+(defn- main-derived-class?
+  "cpp-light-throw-1224: whether the main file has a class with a base: covariant-returns judges the overriders of such a class alone, and
+  without one the headers' trees need no walk."
+  [nodes ^String main]
+  (letfn [(w [x] (cond (map? x) (or (and (= "CXXRecordDecl" (:kind x)) (seq (:bases x)))
+                                    (reduce-kv (fn [_ k v] (if (and (not (identical? k :_ent)) (coll? v) (w v)) (reduced true) false)) false x))
+                       (coll? x) (some w x)
+                       :else false))]
+    (boolean (some #(and (in-main? % main) (w %)) nodes))))
+
 (defn covariant-returns
   [u starts ^String src ^String main]
+ (if-not (main-derived-class? (:nodes u) main) []
   (let [out (java.util.ArrayList.)
         recs (java.util.HashMap.)
         dup (java.util.HashSet.)
         ;; (queue 580: the classes taken; a subtree without one skipped)
         reach? (reaches-fn #{"CXXRecordDecl"})
-        _ (letfn [(w [x in-tmpl]
+        _ (letfn [(w [x in-tmpl hdr?]
                     (cond (not (reach? x)) nil
+                          ;; (cpp-light-throw-1224: a class local to a header's function is no base of the main file's)
+                          (and hdr? (map? x) (= "CompoundStmt" (:kind x))) nil
                           (map? x) (let [k (:kind x)
                                          in-tmpl (or in-tmpl (#{"ClassTemplateDecl" "FunctionTemplateDecl" "ClassTemplatePartialSpecializationDecl"} k))]
                                      (when (and (= "CXXRecordDecl" k) (string? (:name x)) (seq (:name x)))
                                        (if (or (.containsKey recs (:name x)) in-tmpl)
                                          (when (or in-tmpl (:completeDefinition x) (:completeDefinition (.get recs (:name x)))) (.add dup (:name x)))
                                          (.put recs (:name x) x)))
-                                     (doseq [[kk v] x :when (and (not= kk :_ent) (or (map? v) (vector? v)))] (w v in-tmpl)))
-                          (vector? x) (doseq [y x] (w y in-tmpl))
+                                     (reduce-kv (fn [_ kk v] (when (and (not (identical? kk :_ent)) (or (map? v) (vector? v))) (w v in-tmpl hdr?)) nil) nil x))
+                          (vector? x) (doseq [y x] (w y in-tmpl hdr?))
                           :else nil))]
-            (w (:nodes u) false))
+            (doseq [n (:nodes u)] (w n false (not (in-main? n main)))))
         rec (fn [nm] (let [r (.get recs nm)] (when (and r (:completeDefinition r) (not (.contains dup nm))) r)))
         known-rec (fn [nm] (and (.containsKey recs nm) (not (.contains dup nm))))
         strip-key (fn [^String s] (str/trim (str/replace (str s) #"^(struct|class|union|enum)\s+" "")))
@@ -7029,7 +7054,7 @@
                        :msg (if cls-ptr?
                               (str "invalid covariant return type for '" (:name m) "'")
                               (str "conflicting return type specified for '" (:name m) "'"))})))))
-    (vec out)))
+    (vec out))))
 
 (swap! checks conj covariant-returns)
 
@@ -10232,12 +10257,6 @@
     (if (empty? spans)
       ds
       (vec (remove (fn [d] (some (fn [[a z]] (< (long a) (long (:line d)) (inc (long z)))) spans)) ds)))))
-
-(def ^:dynamic *only-checks*
-  "cpp-checker-road-1224: the checks to make beside Sema's, or nil for all of `checks`: a build asks for its list's alone (road-error).
-  The unit's tree is not indexed for so few, *walk-cache* (over <functional> the index took a fifth of the checker's time), and what
-  GCC leaves unsaid after a declined declaration or a first undeclared name, no diagnosis of the list's, is not looked for."
-  nil)
 
 (defn diagnose
   "The diagnostics of the C++ file at `path` (named `main`, as the oracle names it), read at the standard `std` with the

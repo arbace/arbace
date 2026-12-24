@@ -11,7 +11,8 @@
   ([class.default.ctor], [class.copy.ctor], [class.dtor]: declared, trivial or defined), virtual functions and their
   overriders. The result is a program of typed functions and variables that arbace.cpp.codegen writes as LLVM forms.
   Anything outside the slice is refused: (ex-info ... {:codegen/refused class})."
-  (:require [arbace.cpp.abi :as abi]
+  (:refer-clojure :exclude [ex-info])
+  (:require [arbace.cpp.abi :as abi :refer [ex-info]]
             [arbace.repr.c.pp :as pp]
             [arbace.repr.cpp.scope]
             [arbace.repr.cpp.types :as ct]
@@ -405,9 +406,16 @@
               (let [ks (map #(case k :var (:id %) :type (cx-type-key (:ty %)) :ns (some-> (:scope %) :names System/identityHashCode)) es)]
                 (and (every? some? ks) (> (count (distinct ks)) 1)))))))
 
+(def ^:dynamic *cx-lookup-diags*
+  "cpp-light-throw-1224: whether the checker asks for the two diagnoses of name lookup, an undeclared name and an ambiguous one. Off for a
+  build (arbace.repr.cpp.diag/road-error), which refuses no program for them: the names of the headers' whole trees and each name's
+  nominated namespaces took a quarter of its time over <algorithm>. Without them a name is looked up as the code generator looks it up."
+  true)
+
 (defn- cx-unqualified-ambiguous!
   [scope ^String nm]
-  (let [chain (vec (take-while some? (iterate :parent scope)))
+  (when *cx-lookup-diags*
+   (let [chain (vec (take-while some? (iterate :parent scope)))
         root (peek chain)
         inner (pop chain)]
     (when (and (= :ns (:kind root)) (every? #(#{:block :fn} (:kind %)) inner) (not-any? #(seq (cx-own % nm)) inner))
@@ -421,7 +429,7 @@
               es (into (own1 root) (mapcat own1 us))
               es (if *cx-type-only* (filterv #(= :type (:e %)) es) es)]
           (when (cx-ambiguous-set? es true)
-            (fail :ambiguous "reference to '" nm "' is ambiguous")))))))
+            (fail :ambiguous "reference to '" nm "' is ambiguous"))))))))
 
 (defn- cx-qualified-set
   "[namespace.qual]/2's S(X, m) for the namespace scope `x`."
@@ -599,7 +607,7 @@
 
 (defn- cx-qualified-ambiguous!
   [x ^String nm]
-  (when (= :ns (:kind x))
+  (when (and *cx-lookup-diags* (= :ns (:kind x)))
     (when (cx-ambiguous-set? (cond->> (cx-qualified-set x nm (java.util.IdentityHashMap.)) *cx-type-only* (filterv #(= :type (:e %)))) false)
       (fail :ambiguous "reference to '" nm "' is ambiguous"))))
 
@@ -27640,8 +27648,8 @@ protected:
             abi/*classes* (atom {}) abi/*enums* (atom {}) abi/*ns-tags* (atom {}) *proot* proot *root* root *header-cache* (atom {}) *last-anon* (atom nil) *home-closures* (atom {}) *local-tags* (when-not (checking?) (atom {})) *lambda-counts* (atom {})
             *conv-tmpl-cache* (memo-table) *cx-udir-pos* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-ns* (when (checking?) (java.util.IdentityHashMap.))
-            *cx-hdr-names* (when (checking?) (cx-hdr-names nodes))
-            *cx-all-names* (when (checking?) (cx-all-names nodes))
+            *cx-hdr-names* (when (and (checking?) *cx-lookup-diags*) (cx-hdr-names nodes))
+            *cx-all-names* (when (and (checking?) *cx-lookup-diags*) (cx-all-names nodes))
             *fatal* (when (checking?) (atom false))
             ;; (cpp-p2564: P2564's escalation judged in a unit that names consteval)
             *cx-consteval-unit* (boolean (and (checking?) (re-find #"\bconsteval\b" src)))
