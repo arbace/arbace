@@ -266,18 +266,23 @@
              (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")"))
              (alignas-more-str m))))
 
+(declare split-type)
+
 (defn- words-spec
   "A declaration's type specifiers as written, from the converter's :c/bad-specs words (CS203 (a), CS221 (a), CS232 (a)):
-  the words joined, `_BitInt` with the width of the base type form `t`; nil when the words are not a vector or `t` is a
-  form the words cannot spell (a struct's, typeof's, _Atomic's: the normalized type then)."
+  the words joined, `_BitInt` with the width of the base type form `t`, a tag's, a typeof's or an _Atomic(T)'s word as `t` prints;
+  nil when the words are not a vector or do not hold `t`'s."
   ^String [words t]
   (when (vector? words)
     (let [u (if (and (seq? t) (= (first t) 'complex)) (second t) t)]
       (cond
         (and (seq? u) ('#{bit-int unsigned-bit-int} (first u)) (= 1 (count (filter #{"_BitInt"} words))))
         (str/join " " (map #(if (= % "_BitInt") (str "_BitInt(" (expr-str (second u) 15 (meta u) 1) ")") %) words))
-        (and (or (symbol? u) (and (seq? u) (= (first u) 'c/id))) (not-any? #{"_BitInt"} words)) (str/join " " words)
-        :else nil))))
+        (some #{"_BitInt"} words) nil
+        (or (symbol? u) (and (seq? u) (= (first u) 'c/id))) (str/join " " words)
+        ;; (the first word of several tokens, or all of them when a macro's name alone, is the base's)
+        :else (when-let [i (first (keep-indexed (fn [i w] (when (re-find #"[\s({]" w) i)) words))]
+                (str/join " " (assoc words i (first (split-type u "" nil)))))))))
 
 (defn- qual-head?
   "Whether a type form begins with a qualifier: const, volatile, ... or an (atomic T) whose T does (the qualifier _Atomic)."
@@ -329,7 +334,7 @@
   ^String [t]
   (let [sm (when (instance? arbace.lang.IMeta t) (:c/spec (meta t)))
         t (if sm (vary-meta t dissoc :c/spec) t)
-        [s d] (split-type t "" nil)]
+        [s d] (split-type t "" nil (:c/bad-specs sm))]
     (join-sp (spec-meta-str sm) s (type-attrs-str sm) d)))
 
 (defn- implicit
@@ -358,7 +363,7 @@
                              [s d] (split-type (:tag m) (str nm (when-let [a (:c/attrs m)] (str " " (attrs-str a)))) nil (:c/bad-specs m))]
                          (join-sp (decl-head m) (implicit s m) (type-attrs-str m) d (attrs-str (:c/after-attrs m))))
                        ;; queue 873: the specifiers' attributes before the declarator (`int __attribute__((x)) [3]`), as a name's
-                       :else (let [sm (:c/spec (meta p)) [s d] (split-type (if sm (vary-meta p dissoc :c/spec) p) "" nil)]
+                       :else (let [sm (:c/spec (meta p)) [s d] (split-type (if sm (vary-meta p dissoc :c/spec) p) "" nil (:c/bad-specs sm))]
                                (join-sp (decl-head sm) s (type-attrs-str sm) d))))
                    ps))))
 

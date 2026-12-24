@@ -292,7 +292,8 @@
 ;; operator's `_Pragma("pack(...)")` leaves its mark at its own place in the line
 (def ^:const MARKS 14)
 ;; the names #pragma GCC poison took, a set (C++'s front; cpp-pack-1223)
-(def ^:const POISON 15)
+;; the files whose first `//` comment strict C89 or C94 reported, a set (c-pp-dg-1224)
+(def ^:const POISON 15) (def ^:const C90-COMMENTS 16)
 
 (def ^:private marked
   "The pragmas that change what a program means and are no preprocessor's: marked in the stream."
@@ -804,7 +805,7 @@
               (cond
                 (nil? m) (when (= (ret) ::more) (recur ts))
                 (not (:fn m))
-                (let [m (if (= s "__COUNTER__")
+                (let [m (if (and (= s "__COUNTER__") (not (:user m))) ; (the program's own definition is a macro as any, c-pp-dg-1224)
                           (let [n (long (or (slot c COUNTER) 0))]
                             (slot! c COUNTER (inc n))
                             (assoc m :rl [(Tok. :PPNUMBER (str n) (.-sep t) (.-pf t) (.-po t) nil nil)]))
@@ -1259,7 +1260,9 @@
                           (>= k 0)
                           (if (arg-empty? m aps k)
                             [(+ i skip 1)
-                             (if (and (= k (long (:var m))) (seq os) (= (ch (peek os)) \,) (args-missing? c m aps)) (pop os) os)]
+                             (if (and (= k (long (:var m))) (seq os) (= (ch (peek os)) \,) (args-missing? c m aps)
+                                      (not= (ch (first (peek-non-blank-v is (+ i skip 1)))) :PPPASTE)) ; (kept before one more ##)
+                               (pop os) os)]
                             [(+ i skip 1)
                              ;; GNU's `, ## args`: no paste, the arguments with the blank written before them
                              ;; (a ## after them: the comma is pasted, copy_paste_flag's PASTE_LEFT: libcpp's error)
@@ -1267,7 +1270,16 @@
                                       (not= (ch (first (peek-non-blank-v is (+ i skip 1)))) :PPPASTE))
                                (into (if (:before (meta (aps k))) (conj os sp-tok) os) (ap-select m t2 aps k))
                                (glue c os (ap-select m t2 aps k)))])
-                          :else [(+ i skip 1) (glue c os [t2])]))
+                          :else
+                          ;; GNU's `, ## args` drops its comma when the arguments are left out, a ## before the comma too (libcpp's
+                          ;; replace_args; `x##,##__VA_ARGS__`, gcc.dg/cpp/pr30805.c: a false error, c-pp-dg-1224)
+                          (let [[^Tok t3 s3] (when (= (.-ch t2) \,) (peek-non-blank-v is (+ i skip 1)))
+                                i3 (+ i skip 1 (long (or s3 0)) 1)
+                                [^Tok t4 s4] (when (and t3 (= (.-ch t3) :PPPASTE)) (peek-non-blank-v is i3))]
+                            (if (and t4 (= (.-ch t4) :IDENTIFIER) (= (m-is m (.-src t4)) (long (:var m))) (args-missing? c m aps)
+                                     (not= :PPPASTE (ch (first (peek-non-blank-v is (+ i3 (long s4) 1))))))
+                              [(+ i3 (long s4) 1) os]
+                              [(+ i skip 1) (glue c os [t2])]))))
                       (= (.-ch t) :IDENTIFIER)
                       (let [[^Tok t2 skip] (peek-non-blank-v is i)
                             skip (long skip)
@@ -1280,8 +1292,9 @@
                                   j (m-is m (.-src t3))]
                               (if (>= j 0)
                                 (let [sel (ap-select m t aps j)]
-                                  ;; Arbace: in a __VA_OPT__'s body, an empty paste is a placemarker
-                                  [(+ i2 (long skip3) 1) (if (and (:pm m) (empty? sel))
+                                  ;; Arbace: an empty paste is a placemarker, which the next ## pastes to (`a##b##c` of two empty arguments
+                                  ;; pasted c to the token before a, c-pp-dg-1224)
+                                  [(+ i2 (long skip3) 1) (if (empty? sel)
                                                            (conj os (Tok. :PLACEMARKER "" "" (.-pf t) (.-po t) nil nil))
                                                            (into os sel))])
                                 [i2 os]))
@@ -1336,6 +1349,19 @@
     (pragma! c line)
     (push-operator! c [:control line :operator :done])))
 
+(defn- poison-rest!
+  "An error for each name a _Pragma (\"GCC poison ...\")'s text `s` takes among the tokens of `ts` already read, the rest of its line's
+  (poison-check! sees a line before its operators run; `M1 p4` passed, gcc.dg/cpp/_Pragma1.c, c-pp-dg-1224)."
+  [^Cpp c ts ^String s]
+  (when-let [[_ names] (re-matches #"(?s)\s*GCC\s+poison\b(.*)" s)]
+    (let [names (set (re-seq #"[A-Za-z_$][A-Za-z0-9_$]*" names))]
+      (letfn [(check [ts] (cond (instance? Toks ts) (doseq [t (rseq (vec (.-a ^Toks ts)))] (one t))
+                                (instance? Tkz ts) (doseq [t (drop (aget ^longs (.-h ^Tkz ts) 0) (vec (.-in ^Tkz ts)))] (one t))
+                                (instance? Dq ts) (doseq [e (rseq (vec (.-q ^Dq ts)))] (check e))))
+              (one [^Tok t] (when (and (= (.-ch t) :IDENTIFIER) (names (.-src t)) (not (contains? (slot c POISON) (.-src t))))
+                              (eh c (str (pos-str t) ": attempt to use poisoned \"" (.-src t) "\""))))]
+        (check ts)))))
+
 (defn- parse-pragma
   "cpp.parsePragma: _Pragma ( string-literal ) destringized (6.10.11) into a #pragma control line, executed next (push-operator!). A
   push_macro or pop_macro is executed at once (macro-pragma!) in the text itself or a replacement list (`outer`); in a macro's argument
@@ -1372,6 +1398,7 @@
                   pack? (and (:pragma-marks (.-cfg c)) (not eval) (re-find marked s))
                   mark (when pack? (Tok. :PRAGMA-MARK s "" (.-pf t) (.-po t) nil nil))]
               (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
+              (when (and outer (not (:cxx (.-cfg c)))) (poison-rest! c ts s))
               (cond
                 (and now? outer) (macro-pragma! c t s)
                 (and now? (not eval)) (Tok. :PRAGMA-NOW s "" (.-pf t) (.-po t) nil nil)
@@ -1488,8 +1515,12 @@
                   long? (let [[r n] (lex/decode-rune bs i (alength bs))] (recur (+ i (max 1 (long n))) (conj out (long r))))
                   :else (recur (inc i) (conj out (bit-and (long (aget bs i)) 0xff)))))
         n (count units)
-        err (fn [m] (eh c (str (pos-str t) ": " m)))]
+        err (fn [m] (eh c (str (pos-str t) ": " m)))
+        bad (when-not (:cxx (.-cfg c))
+              (or (when (re-find #"\\N\{" s) "a named universal character \\N{...} is not implemented")
+                  (lex/bad-escape s)))]
     (cond
+      bad (do (err bad) 0)
       (zero? n) (do (err "empty character constant") 0)
       long? (let [v (long (peek units))] (if (and (> v 0xffff) (.startsWith ^String (.-src t) "u")) (+ 0xdc00 (bit-and (- v 0x10000) 0x3ff)) v))
       u8? (do (when (> n 1)
@@ -1827,6 +1858,8 @@
         (do (when (= n (.size errs)) (eh c (str (pos-str (first s0)) ": expected expression"))) 0)
         (let [v (expression c p true)
               t (token p)]
+          (doseq [i (range n (.size errs)) :let [^String e (.get errs i)] :when (.startsWith e "-: ")]
+            (.set errs i (str (pos-str (first s0)) (subs e 1))))
           (if (= :eof (ch t)) ; (cc ends at a # too: `#if 1 # 2` was 1 with no word)
             v
             (do (eh c (str (pos-str t) ": unexpected " (lex/kind-name (ch t)))) nil)))))))
@@ -2255,6 +2288,8 @@
           \) (if (seq fp) (bad t (named t)) [fp (subvec ln 1) 0 -1])
           :IDENTIFIER
           (let [_ (when (some #(= (src %) (src t)) fp) (eh c (str (pos-str t) ": duplicate macro parameter '" (src t) "'")))
+                _ (when (and (= (src t) "__VA_ARGS__") (not (:cxx (.-cfg c))) (= :errors (:pedantic (.-cfg c)))) ; (a pedwarn)
+                    (eh c (str (pos-str t) ": '__VA_ARGS__' can only appear in the expansion of a C99 variadic macro")))
                 fp (conj fp t) min-args (inc min-args) rest (subvec ln 1)
                 ^Tok u (get rest 0)]
             (case (some-> u ch)
@@ -2262,7 +2297,9 @@
               \, (recur (subvec rest 1) fp min-args)
               :DDD (tail (subvec rest 1) fp min-args (dec (count fp)))
               (bad u (if u (found "expected ',' or ')'" u) "expected ')' before end of line"))))
-          :DDD (tail (subvec ln 1) fp min-args (count fp))
+          :DDD (do (when (and (not (:cxx (.-cfg c))) (some #(= (src %) "__VA_ARGS__") fp)) ; (the parameter `...` is)
+                     (eh c (str (pos-str t) ": duplicate macro parameter '__VA_ARGS__'")))
+                   (tail (subvec ln 1) fp min-args (count fp)))
           (bad t (named t)))))))
 
 (defn- define-macro! [^Cpp c ^Tok nm params rl min-args var-arg fn-like]
@@ -2366,6 +2403,9 @@
                     (let [s (src (x 4))] (subs s 1 (dec (count s))))))]
     (when (and (#{"push_macro" "pop_macro"} verb) (nil? (nm)))
       (eh c (str (pos-str (x 2)) ": invalid '#pragma " verb "' directive")))
+    ;; (gcc's do_pragma_dependency; its warning, a file newer than this one, is the times' matter)
+    (when (and (= verb "GCC") (= "dependency" (some-> (get x 3) src)) (not (contains? #{:STRINGLITERAL \<} (some-> (get x 4) ch))))
+      (eh c (str (pos-str (x 3)) ": '#pragma GCC dependency' expects '\"FILENAME\"' or '<FILENAME>'")))
     (case verb
       "push_macro" (when-let [n (nm)]
                      (.put ^HashMap (.-mstack c) n (conj (or (.get ^HashMap (.-mstack c) n) []) (.get ^HashMap (.-macros c) n))))
@@ -2546,7 +2586,21 @@
   [^Cpp c line]
   (when-let [ps (slot c POISON)]
     (doseq [^Tok t line :when (and (= (.-ch t) :IDENTIFIER) (contains? ps (.-src t)))]
-      (eh c (str (pos-str t) ": attempt to use poisoned \"" (.-src t) "\"")))))
+      (eh c (str (pos-str (if (= "_Pragma_" (some-> ^CFile (.-pf t) .-name)) (first line) t)) ": attempt to use poisoned \"" (.-src t) "\"")))))
+
+(defn- text-check!
+  "libcpp's errors of a text line's tokens in C (c-pp-dg-1224: each passed): a `//` comment in strict C89 and C94, once a file and not in a
+  system header (the lexer has the comment in the new-line's separator), and __has_include or __has_include_next outside a directive."
+  [^Cpp c line]
+  (when-not (:cxx (.-cfg c))
+    (when-let [^Tok t (when (#{:c89 :c94} (:std (.-cfg c))) (peek line))]
+      (when (and (re-find #"^(?:[^/]|/(?!\*)(?!/)|/\*(?s:.*?)\*/)*//" (str (.-sep t)))
+                 (not (some-> ^Included (slot c INCLUDED) .-sys))
+                 (not (contains? (slot c C90-COMMENTS) (some-> ^CFile (.-pf t) .-name))))
+        (slot! c C90-COMMENTS (conj (or (slot c C90-COMMENTS) #{}) (some-> ^CFile (.-pf t) .-name)))
+        (eh c (str (pos-str t) ": C++ style comments are not allowed in ISO C90"))))
+    (doseq [^Tok t line :when (and (= (.-ch t) :IDENTIFIER) (#{"__has_include" "__has_include_next"} (.-src t)) (not (user-macro? c (.-src t))))]
+      (eh c (str (pos-str t) ": '" (.-src t) "' used outside of preprocessing directive")))))
 
 (defn next-line
   "cpp.nextLine: the next text line, the directives before it executed."
@@ -2598,7 +2652,7 @@
               (do (slot! c TOS (subvec x 1)) (push! c (x 0)) (recur)))
             (case (x 0)
               :leave (do (slot! c DEPTH (dec (long (slot c DEPTH)))) (pop-tos! c) (recur))
-              :text (do (pop-tos! c) (ucn-dollar-check! c (x 1)) (poison-check! c (x 1)) (x 1))
+              :text (do (pop-tos! c) (ucn-dollar-check! c (x 1)) (text-check! c (x 1)) (poison-check! c (x 1)) (x 1))
               ;; c-tails: an assembler source (.S, gcc's assembler-with-cpp, libcpp's CLK_ASM, as tools/ppref takes a main file
               ;; named .S): a line whose `#` begins no directive is text, kept and expanded (_cpp_handle_directive: "# may introduce
               ;; assembler pseudo-ops"), and `# 33` no linemarker (tcc-pp's 13.S)
@@ -2617,7 +2671,10 @@
               :control
               (let [line (x 1)]
                 (pop-tos! c)
-                (when-not (= "pragma" (when (> (count line) 1) (src (line 1)))) (poison-check! c line))
+                ;; (a #pragma's names too, c-pp-dg-1224, but #pragma GCC poison's own)
+                (let [w (when (slot c POISON) (mapv src (remove blank? line)))]
+                  (when-not (or (nil? w) (= ["pragma" "GCC" "poison"] (subvec w (min 1 (count w)) (min 4 (count w)))))
+                    (poison-check! c line)))
                 (when (>= (count line) (if (and (> (count line) 1) (#{"line" "undef"} (src (line 1)))) 2 3))
                   (let [verb (src (line 1))
                         ;; item 414: a #line numbers the lines after it as it is executed, its numbering recorded too
@@ -2665,7 +2722,7 @@
 ;; The stream (cpp.rune, cpp.shift, tokenizer.token; cc's Preprocess)
 
 (defn- new-cpp ^Cpp [cfg sources ^String main]
-  (let [o (object-array 16)]
+  (let [o (object-array 17)]
     (aset o SOURCES sources)
     (aset o PRAGMAS (ArrayList.))
     (aset o MARKS (ArrayList.))

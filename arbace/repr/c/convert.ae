@@ -362,10 +362,20 @@
     (let [d (reduce max 0 (map #(- (int %) (int \0)) (remove #{\'} ds)))]
       (when (>= (long d) 8) (str "invalid digit '" d "' in octal constant")))))
 
+(defn- bad-int-suffix
+  "gcc's error for an integer constant's suffix (libcpp's cpp_interpret_int_suffix), or nil: one u, one i or j, and l or ll of one
+  case, in any order, or wb of one case with a u at either side; `1lL`, `1wB`, `1uu` were taken (c-pp-dg-1224)."
+  [^String text]
+  (when-let [[_ sf] (re-matches #"(?:0[xX][0-9a-fA-F']+|0[bB][01']+|0[oO][0-7']+|[0-9][0-9']*)(.*)" text)]
+    (when-not (re-matches (re-pattern (let [u "[uU]?" l "(?:ll?|LL?)?" i "[iIjJ]?" w "(?:wb|WB)"]
+                                        (str/join "|" [(str u l i) (str u i l) (str l u i) (str l i u) (str i u l) (str i l u) (str u w) (str w u)])))
+                          sf)
+      (str "invalid suffix '" sf "' on integer constant"))))
+
 (defn int-literal
   "An integer constant's form (§8.1): the value, or (lit T v) when its type is not the decimal default."
   [^String text]
-  (if-let [msg (or (bad-binary-constant text) (bad-digit-separators text) (bad-octal-constant text))] (bad-lit 'int text msg)
+  (if-let [msg (or (bad-binary-constant text) (bad-digit-separators text) (bad-octal-constant text) (bad-int-suffix text))] (bad-lit 'int text msg)
   (let [[digits suffix hex bin] (int-suffix text)
         _ (when (and (or hex bin) (<= (count digits) 2)) (refuse :literal (str "invalid suffix on integer constant " text)))
         imag (when (re-find #"[ij]" suffix) true)
@@ -443,14 +453,37 @@
    "f16" '_Float16 "f32" '_Float32 "f64" '_Float64 "f128" '_Float128 "f32x" '_Float32x "f64x" '_Float64x
    "bf16" '__bf16 "q" '__float128 "w" '__float80})
 
+(defn- bad-float-constant
+  "gcc's error for a floating constant (libcpp's cpp_classify_number, cpp_interpret_float_suffix), or nil: a second point, an exponent
+  with no digits, a hexadecimal one without its exponent, and a suffix that is none: the letters of a decimal type's of one case,
+  f16, f32x of any but their x small, one i or j at either end but not with a decimal type (c-pp-dg-1224: refused or thrown before)."
+  [^String text]
+  (let [hex (boolean (re-find #"^0[xX]" text))
+        [_ m e sf] (if hex (re-matches #"0[xX]([0-9a-fA-F'.]*)([pP](?:[+-]?[0-9'][0-9']*|[+-]?))?(.*)" text)
+                       (re-matches #"([0-9'.]*)([eE](?:[+-]?[0-9'][0-9']*|[+-]?))?(.*)" text))
+        q (when sf (str "'" sf "'"))
+        dec "(?:df|DF|dd|DD|dl|DL|[dD](?:32|64|128|64x))"]
+    (cond
+      (nil? m) nil
+      (> (count (filter #(= \. %) m)) 1) "too many decimal points in number"
+      (and e (not (re-find #"[0-9]" e))) "exponent has no digits"
+      (and hex (nil? e)) "hexadecimal floating constants require an exponent"
+      (= sf "") nil
+      (and hex (re-matches (re-pattern dec) sf)) (str "invalid suffix " q " with hexadecimal floating constant")
+      (re-matches (re-pattern (let [i "[iIjJ]" t "(?:[fFlLdDqQwW]|[fF](?:16|32x?|64x?|128)|bf16|BF16)"] (str dec "|" i "|" i "?" t "|" t i))) sf) nil
+      (re-matches #"[iIjJ]?[fF]128x|[fF]128x[iIjJ]" sf) "unsupported non-standard suffix on floating constant"
+      (re-matches #"(?i)u?(?:h|ll?)?[kr]" sf) "fixed-point types not supported for this target"
+      :else (str "invalid suffix " q " on floating constant"))))
+
 (defn float-literal
   "A floating constant's form (§8.3)."
   [^String text]
   (if-let [msg (bad-binary-constant text)] (bad-lit 'int text msg)
   (if-let [msg (bad-digit-separators text)] (bad-lit 'double text msg)
-  ;; an integer imaginary constant (GNU's 2i: _Complex int), which cc's parser takes as a floating one: the integer's form
-  (if (re-matches #"(0[xXbB][0-9a-fA-F']+|[0-9']+)[uUlL]*[ijIJ][uUlL]*" text)
+  ;; an integer constant's spelling, no point and no exponent (GNU's 2i: _Complex int), which cc's parser takes as a floating one
+  (if (re-matches #"0[xX][^.pP]*|(?!0[xX])[^.eE]*" text)
     (int-literal text)
+  (if-let [msg (bad-float-constant text)] (bad-lit 'double text msg)
   (let [s (digits-clean text)
         hex (or (.startsWith s "0x") (.startsWith s "0X"))
         [_ body suffix] (if hex
@@ -460,11 +493,9 @@
         suffix (str/lower-case suffix)
         imag (re-find #"[ij]" suffix)
         suffix (str/replace suffix #"[ij]" "")
-        t (when (seq suffix) (or (float-types suffix) (refuse :literal (str "floating suffix " suffix))))
+        t (when (and (seq suffix) (not= suffix "d")) (or (float-types suffix) (refuse :literal (str "floating suffix " suffix))))
         dec? (#{'_Decimal32 '_Decimal64 '_Decimal128 '_Decimal64x} t)
         ;; (c-float-huge-1224: a constant past every range of its kind, clamp-place: a decimal type's past _Decimal128's)
-        ;; (a862's finding 2: C has no hexadecimal decimal floating constant, gcc's error; before, BigDecimal's throw, or a clamped form)
-        _ (when (and dec? hex) (refuse :literal "a decimal floating suffix on a hexadecimal constant"))
         body (clamp-place body dec?)
         hex (or (.startsWith ^String body "0x") (.startsWith ^String body "0X"))
         exact (exact-decimal body)
@@ -481,7 +512,7 @@
                       (and (not hex) (zero? (.compareTo (java.math.BigDecimal. (Double/toString d)) (java.math.BigDecimal. ^String body)))) (shortest-double d)
                       :else exact)))
         form (if t (list 'lit t v) v)]
-    (if imag (list 'imaginary form) form))))))
+    (if imag (list 'imaginary form) form)))))))
 
 ;; Character constants and string literals: their code units
 
@@ -540,7 +571,15 @@
               (do (.add out (long (int c))) (recur (inc i))))))))
     (vec out)))
 
-(defn- utf8-bytes [^long cp] (vec (map #(bit-and (long %) 0xff) (.getBytes (String. (Character/toChars (int cp))) "UTF-8"))))
+(defn- utf8-bytes
+  "A code point's UTF-8, one past U+10FFFF or a surrogate too, in the 4 to 6 bytes libcpp's one_cppchar_to_utf8 gives it (a
+  universal character name \\U00110000 is gcc's warning alone; it threw, c-pp-dg-1224)."
+  [^long cp]
+  (if (< cp 0x80)
+    [cp]
+    (let [n (long (cond (< cp 0x800) 2 (< cp 0x10000) 3 (< cp 0x200000) 4 (< cp 0x4000000) 5 :else 6))]
+      (into [(bit-or (bit-and 0xff (bit-shift-left 0xff (- 8 n))) (bit-shift-right cp (* 6 (dec n))))]
+            (map (fn [i] (bit-or 0x80 (bit-and 0x3f (bit-shift-right cp (* 6 (long i)))))) (range (- n 2) -1 -1))))))
 
 (defn- unraw
   "CS325 (a): a raw string literal's quoted part (R\"d(...)d\", the GNU modes' from gnu99) as the ordinary literal of its
@@ -569,15 +608,36 @@
   [^long v]
   (cond (= v 0x80000000) (list 'lit 'int -2147483648) (> v 0x80000000) (- v 0x100000000) :else v))
 
-(defn- bad-u8-char
-  "CS291 (a): gcc's diagnostic for a u8 character constant (C23 6.4.4.5) that libcpp's lexer and cpp_interpret_charconst
-  (gcc 15.2 libcpp/charset.cc) reject, else nil: empty, an escape beyond a byte (hex or octal \"escape sequence out of range\",
-  convert_hex, convert_oct), more than one character (\"multi-character literal cannot have an encoding prefix\"), a character
-  whose UTF-8 takes more than one code unit (\"character not encodable in a single code unit\"), in that order."
-  [^String body us]
+(def ^:private unit-max {"" 0xff "u8" 0xff "u" 0xffff "U" 0xffffffff "L" 0xffffffff})
+
+(defn- bad-escape
+  "lex/bad-escape's error of a literal's body, C's; a named universal character, which gcc reads, refused by name (it was its letters)."
+  [^String body]
+  (when (<= 0 (.indexOf body "\\"))
+    (when (re-find #"^(?:[^\\]|\\[^N])*\\N\{[A-Z0-9 -]+\}" body) (refuse :literal "a named universal character \\N{...}"))
+    (lex/bad-escape body)))
+
+(defn- bad-units
+  "gcc's diagnostic for the units `us` of a literal's `body` with prefix `pfx` (libcpp's charset.cc, gcc 15.2), or nil: an escape beyond
+  a unit (\"hex escape sequence out of range\", convert_hex, convert_oct: a pedwarn, its value cut to the unit, so an error with
+  -pedantic-errors alone), in char16_t a universal character name past U+10FFFF."
+  [^String pfx ^String body us]
+  (cond
+    (and (= pfx "u") (some #(and (vector? %) (> (long (second %)) 0x10FFFF)) us)) "converting UCN to execution character set: Illegal byte sequence"
+    (and (cx :pedantic-errors) (some #(and (not (vector? %)) (not (<= 0 (long %) (long (unit-max pfx))))) us))
+    (if (str/includes? body "\\x") "hex escape sequence out of range" "octal escape sequence out of range")
+    :else nil))
+
+(defn- bad-char
+  "CS291 (a): gcc's diagnostic for a character constant that libcpp's lexer and cpp_interpret_charconst (gcc 15.2
+  libcpp/charset.cc) reject, else nil: empty (every prefix's; `''` was 0 with no word, c-pp-dg-1224), bad-units', and u8's (C23
+  6.4.4.5): more than one character (\"multi-character literal cannot have an encoding prefix\"), a character whose UTF-8 takes more
+  than one code unit (\"character not encodable in a single code unit\"), in that order."
+  [^String pfx ^String body us]
   (cond
     (empty? us) "empty character constant"
-    (some #(and (not (vector? %)) (> (long %) 0xff)) us) (if (str/includes? body "\\x") "hex escape sequence out of range" "octal escape sequence out of range")
+    (bad-units pfx body us) (bad-units pfx body us)
+    (not= pfx "u8") nil
     (> (count us) 1) "multi-character literal cannot have an encoding prefix"
     (and (vector? (first us)) (>= (long (second (first us))) 0x80)) "character not encodable in a single code unit"
     :else nil))
@@ -587,8 +647,8 @@
   [^String text]
   (let [[pfx q] (prefix-of text)
         body (subs q 1 (dec (count q)))
-        bad (when (= pfx "u8") (bad-u8-char body (escape-units body true)))]
-    (if bad (bad-lit 'unsigned-char text bad)
+        bad (or (bad-escape body) (bad-char pfx body (escape-units body (not= pfx ""))))]
+    (if bad (bad-lit ({"u8" 'unsigned-char "u" 'unsigned-short "U" 'unsigned} pfx 'int) text bad)
     (case pfx
       ""  (let [us (escape-units body false)
                 bytes (mapcat #(if (vector? %) (utf8-bytes (second %)) [(bit-and (long %) 0xff)]) us)
@@ -601,9 +661,10 @@
                 (int-bits v))))
       ("L" "u" "U" "u8")
       (let [us (escape-units body true)
-            _ (when (empty? us) (refuse :literal "empty character constant"))
-            v (let [x (last us)] (if (vector? x) (second x) x))
-            v (long v)]
+            ;; (a character past the BMP in char16_t: its last unit, the low surrogate, c-pp-dg-1224)
+            v (let [x (last us) c (long (if (vector? x) (second x) x))]
+                (if (and (= pfx "u") (vector? x) (> c 0xffff)) (+ 0xdc00 (bit-and c 0x3ff)) c))
+            v (bit-and (long v) (long (unit-max pfx)))]
         (case pfx
           "L" (char-form (int-bits v)) ; wchar_t is the target's int (after-tag 224)
           "u8" (list 'lit 'unsigned-char (if (< v 0x80) (char v) v))
@@ -640,7 +701,14 @@
   (let [parsed (map prefix-of pieces)
         pfx (or (first (remove empty? (map first parsed))) "")
         wide (#{"L" "u" "U"} pfx)
-        units (vec (mapcat (fn [[_ q]] (escape-units (subs q 1 (dec (count q))) wide)) parsed))]
+        bad (if (> (count (distinct (remove empty? (map first parsed)))) 1)
+              "unsupported non-standard concatenation of string literals" ; (L"a" u"b": libcpp's lex_string; it was the first's)
+              (some (fn [[_ q]] (bad-escape (subs q 1 (dec (count q))))) parsed))
+        units (if bad [] (vec (mapcat (fn [[_ q]] (escape-units (subs q 1 (dec (count q))) wide)) parsed)))
+        bad (or bad (bad-units pfx (str/join " " (map second parsed)) units))
+        units (if wide (mapv #(if (vector? %) % (bit-and (long %) (long (unit-max pfx)))) units) units)]
+    (if bad
+      (bad-lit '(* char) (str/join " " (map utf8-decode pieces)) bad)
     (if wide
       (let [cps (map #(if (vector? %) (second %) %) units)
             bad (some #(or (> (long %) 0x10FFFF) (<= 0xD800 (long %) 0xDFFF)) cps)
@@ -653,7 +721,7 @@
                   (if (empty? parts) "" (cons 'byte-string parts)))]
         (if (and (= pfx "u8") (#{:c23 :gnu23 :c2y :gnu2y} (cx :std))) ; Arbace (CS83 (a)): gnu23 too
           (list 'lit 'unsigned-char v)
-          v)))))
+          v))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Macro invocations recovered from the source (cemit's recovery; §9.4)
@@ -776,13 +844,15 @@
   [^String w]
   (and (.startsWith w "__") (#{:c23 :gnu23 :c2y :gnu2y} (cx :std))))
 
+(def ^:private simple-specs
+  #{:TypeSpecifierVoid :TypeSpecifierChar :TypeSpecifierShort :TypeSpecifierInt :TypeSpecifierLong :TypeSpecifierFloat :TypeSpecifierDouble
+    :TypeSpecifierSigned :TypeSpecifierUnsigned :TypeSpecifierBool :TypeSpecifierComplex :TypeSpecifierImaginary :TypeSpecifierInt128
+    :TypeSpecifierUint128})
+
 (defn- base-type
   "The base type of a specifier list's type specifiers (N2: their order and words normalized)."
   [specs at]
-  (let [k (frequencies (keep #(when (#{:TypeSpecifierVoid :TypeSpecifierChar :TypeSpecifierShort :TypeSpecifierInt
-                                        :TypeSpecifierLong :TypeSpecifierFloat :TypeSpecifierDouble :TypeSpecifierSigned
-                                        :TypeSpecifierUnsigned :TypeSpecifierBool :TypeSpecifierComplex :TypeSpecifierImaginary
-                                        :TypeSpecifierInt128 :TypeSpecifierUint128} (cs %)) (cs %)) specs))
+  (let [k (frequencies (keep #(simple-specs (cs %)) specs))
         other (first (remove #(contains? k (cs %)) specs))
         has #(pos? (get k % 0))
         uns (has :TypeSpecifierUnsigned)
@@ -892,6 +962,30 @@
                       (recur (next els) nsc thread? constexpr? auto23? typed?)))))
               (recur (next els) sc thread? constexpr? auto23? typed?))))))))
 
+(defn- specs-agree?
+  "Whether a declaration's type specifiers, `kinds` a TypeSpecifier case -> its count, name one type (6.7.3p2 with GNU's, gcc 15.2's
+  declspecs_add_type, compared with it on 3,770 lists of up to four words). The others were read as the first type the words
+  held, `long char` as char, with no word but beside _Bool or _BitInt (c-pp-dg-1224)."
+  [kinds]
+  (let [n #(long (get kinds % 0))
+        long' (n :TypeSpecifierLong) short' (n :TypeSpecifierShort) sg (n :TypeSpecifierSigned) un (n :TypeSpecifierUnsigned) cx' (n :TypeSpecifierComplex)
+        types (dissoc kinds :TypeSpecifierLong :TypeSpecifierShort :TypeSpecifierSigned :TypeSpecifierUnsigned :TypeSpecifierComplex)
+        size (+ long' short') sign (+ sg un)]
+    (and (<= (long (reduce + 0 (vals types))) 1)
+         (<= long' 2) (<= short' 1) (<= sign 1) (<= cx' 1) (or (zero? long') (zero? short'))
+         (case (first (keys types))
+           (nil :TypeSpecifierInt) true
+           :TypeSpecifierChar (zero? size)
+           :TypeSpecifierDouble (and (<= long' 1) (zero? short') (zero? sign))
+           :TypeSpecifierInt128 (zero? size)
+           :TypeSpecifierBitInt (and (zero? size) (zero? cx'))
+           (:TypeSpecifierVoid :TypeSpecifierBool :TypeSpecifierUint128 :TypeSpecifierTypeName :TypeSpecifierStructOrUnion :TypeSpecifierEnum
+            :TypeSpecifierTypeofExpr :TypeSpecifierTypeofType :TypeSpecifierAtomic :TypeSpecifierAutoType)
+           (and (zero? size) (zero? sign) (zero? cx'))
+           (:TypeSpecifierDecimal32 :TypeSpecifierDecimal64 :TypeSpecifierDecimal128 :TypeSpecifierDecimal32x :TypeSpecifierDecimal64x)
+           (and (zero? size) (zero? sign) (zero? cx'))
+           (and (zero? size) (zero? sign)))))) ; the binary floating types
+
 (defn specifiers
   "A declaration's specifiers (DeclarationSpecifiers or SpecifierQualifierList, or a vector of their
   nodes): {:type T :meta {...} :implicit-int bool :typedef bool}."
@@ -961,16 +1055,12 @@
     (let [b (base-type (vec tspecs) ds)
           typedef (.remove m :typedef)
           ;; gcc's "two or more data types in declaration specifiers" (a data type word beside _Bool or _BitInt)
-          kinds (frequencies (map cs tspecs))
+          kinds (frequencies (map #(if (#{"__float128" "__float80" "__bf16"} (some-> (g % :Token) tsrc)) :TypeSpecifierTypeName (cs %)) tspecs)) ; (typedef names in gcc)
           has? #(pos? (get kinds % 0))
-          _ (when (or (and (has? :TypeSpecifierBool)
-                           (some has? [:TypeSpecifierInt :TypeSpecifierChar :TypeSpecifierShort :TypeSpecifierLong :TypeSpecifierFloat
-                                       :TypeSpecifierDouble :TypeSpecifierVoid :TypeSpecifierSigned :TypeSpecifierUnsigned]))
-                      (and (has? :TypeSpecifierBitInt)
-                           (some has? [:TypeSpecifierInt :TypeSpecifierChar :TypeSpecifierShort :TypeSpecifierLong :TypeSpecifierFloat
-                                       :TypeSpecifierDouble :TypeSpecifierVoid :TypeSpecifierComplex :TypeSpecifierBool])))
-              ;; CS203 (a): the specifier words as written when all are plain words (the print writes them back); else true
-              (.put m :c/bad-specs (let [ws (mapv #(some-> (g % :Token) tsrc) tspecs)] (if (every? some? ws) ws true)))
+          _ (when-not (specs-agree? kinds)
+              ;; CS203 (a): the specifier words as written (the print writes them back); a tag's, a typeof's, an _Atomic(T)'s its text
+              (.put m :c/bad-specs (mapv #(if (or (contains? simple-specs (cs %)) (#{:TypeSpecifierTypeName :TypeSpecifierBitInt} (cs %)))
+                                            (tsrc (g % :Token)) (tokens-text (node-tokens %))) tspecs))
               ;; CS237 (a): a written _Atomic qualifier, which (atomic T) alone cannot tell from the _Atomic(T) specifier
               (when (some #{'atomic} quals) (.put m :c/atomic-qual true)))]
       (when (or (seq at) (and @had-attr (zero? (.size tspecs)) (zero? (.size quals)))) (.put m :c/decl-attrs (vec at)))
@@ -1109,7 +1199,8 @@
     :else
     (let [ps (mapv (fn [pl]
                      (let [pd (g pl :ParameterDeclaration)
-                           {type :type sm :meta implicit-int :implicit-int} (specifiers (g pd :DeclarationSpecifiers))
+                           {type :type sm :meta implicit-int :implicit-int typedef :typedef} (specifiers (g pd :DeclarationSpecifiers))
+                           sm (if typedef (assoc sm :typedef true) sm) ; (a constraint's error, the checker's: 6.7.7.4p2)
                            ;; queue 873: the first parameter's of a function without a name (parse.ae's :FirstAttributes)
                            fas (when (identical? pl (g ptl :ParameterList)) (attrs (g ptl :FirstAttributes)))
                            sm (cond-> sm implicit-int (assoc :c/implicit-int true) (seq fas) (update :c/decl-attrs #(into (vec fas) %)))]
@@ -1582,11 +1673,21 @@
       (and (seq? t) (= 2 (count t)) ('#{const volatile restrict atomic} (first t))) (recur (second t) (conj qs (first t)))
       :else x)))
 
+(defn- decl-error!
+  "A declaration's error the forms cannot hold, at token `t`: the read's error, or with *soft-errors* a recovered one and the
+  conversion goes on (c-pp-dg-1224: each was dropped without a word)."
+  [t ^String msg]
+  (if *soft-errors*
+    (soft! t msg)
+    (throw (ex-info (str (if t (tree/pos-string t) "-") ": " msg) {:c/error true :c/soft true}))))
+
 (defn- decl-form
   "One declarator's form: c/typedef, c/declare, c/var."
   [spec nt t m init asm]
   (let [{:keys [typedef]} spec
         nm (ident-tok nt)]
+    (when (and (not (= init ::none)) (not typedef) (or (fn-type? t) (typedef-fn? t))) ; (a typedef's is the parser's)
+      (decl-error! nt (str "function '" (tsrc nt) "' is initialized like a variable")))
     (cond
       typedef (do (when (symbol? nm) (swap! (cx :typedefs) assoc nm t))
                   ;; F1: a typedef declared explicitly signed, which its uses keep under -funsigned-bitfields (a later one of the same
@@ -2127,11 +2228,33 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Function definitions (§6.4)
 
+(defn- kr-errors!
+  "gcc's errors for an old-style definition's declaration list `dl` beside its identifiers `ps` (store_parm_decls_oldstyle), which the
+  parameters' forms do not hold: a name declared twice, one declared that is none of them, one given an
+  initializer, a storage class but register or an alignment; the declarations were dropped without a word (c-pp-dg-1224)."
+  [nt ps dl]
+  (reduce (fn [seen [sp idl]]
+            (let [id (g idl :InitDeclarator)
+                  nmt (first (declarator 'int (g id :Declarator)))
+                  n (tsrc nmt) m (:meta sp)]
+              (cond (not-any? #(= n (name %)) ps) (decl-error! nmt (str "declaration for parameter '" n "' but no such parameter"))
+                    (contains? seen n) (decl-error! nmt (str "redefinition of parameter '" n "'"))
+                    (= (cs id) :InitDeclaratorInit) (decl-error! nmt (str "parameter '" n "' is initialized"))
+                    (or (:typedef sp) (some m [:auto :static :extern :thread_local :constexpr])) (decl-error! nmt (str "storage class specified for parameter '" n "'"))
+                    (some #(contains? m %) [:c/alignas :c/alignas-type]) (decl-error! nmt (str "alignment specified for parameter '" n "'")))
+              (conj seen n)))
+          #{}
+          (for [l (chain dl :DeclarationList) :let [d (g l :Declaration)] :when (and (= (cs d) :DeclarationDecl) (g d :InitDeclaratorList))
+                :let [sp (specifiers (g d :DeclarationSpecifiers))]
+                idl (chain (g d :InitDeclaratorList) :InitDeclaratorList)]
+            [sp idl])))
+
 (defn function-definition
   "A function definition's c/defn form."
   [ds d dl cst def-attrs node]
   (let [spec (specifiers ds)
-        {type :type sm :meta implicit-int :implicit-int} spec
+        {type :type sm :meta implicit-int :implicit-int typedef :typedef} spec
+        sm (if typedef (assoc sm :typedef true) sm) ; (6.9.2p4, the checker's error)
         [nt t as] (declarator type d)
         ;; 6.9.1p2: a function definition's declarator declares a function in its own form; `auto g { }`, `constexpr int v { }`,
         ;; a function defined through a typedef: gcc's error before the body (an error test's line, its read an error, not a refusal)
@@ -2145,6 +2268,10 @@
                               {:c/error true :c/soft true}))))
         [_ ps r] t
         kr (:c/kr (meta ps))
+        _ (when dl
+            (if (and (not kr) (or (seq ps) (#{:c23 :gnu23 :c2y :gnu2y} (cx :std))))
+              (decl-error! nt "old-style parameter declarations in prototyped function definition")
+              (kr-errors! nt ps dl)))
         ps (if kr
              (let [decls (into {} (for [l (chain dl :DeclarationList)
                                         f (declaration (g l :Declaration))
@@ -2524,8 +2651,9 @@
   "An invocation's text: its tokens as line-text joins them, but a directive line among its arguments
   (#if, #else, #endif inside the parentheses) on a line of its own, as the source has it, so the print
   reads back: the tokens of one directive line, dline's key of a token's offset, kept apart from the
-  others by new-lines."
-  ^String [toks dline]
+  others by new-lines. `nls` holds the offsets of the tokens that begin a line, a blank before each: a new-line is no token of
+  `toks` and no separator of the next one (`va_arg(ap, unsigned` / `int)` became `va_arg(ap, unsignedint)`, c-pp-dg-1224)."
+  ^String [toks dline ^HashSet nls]
   (let [b (StringBuilder.)]
     (loop [ts (seq toks) first? true prev nil]
       (when-let [^Tok t (first ts)]
@@ -2533,7 +2661,7 @@
           (cond
             first? nil
             (and (not= k prev) (or k prev)) (.append b "\n")
-            (pos? (.length ^String (.-sep t))) (.append b " "))
+            (or (pos? (.length ^String (.-sep t))) (.contains nls (.-po t))) (.append b " "))
           (.append b (.-src t))
           (recur (next ts) false k))))
     (utf8-decode (str b))))
@@ -2628,6 +2756,8 @@
                      (and (= (.charAt s i) \newline) (= (aget src (int p)) 13) (< (inc p) n) (= (aget src (int (inc p))) 10)) (recur (inc i) (+ p 2))
                      :else false)))
         sts (vec (remove #(= (.-ch ^Tok %) \newline) (main-tokens)))
+        nls (HashSet.)
+        _ (reduce (fn [nl? ^Tok t] (let [n? (= (.-ch t) \newline)] (when (and nl? (not n?)) (.add nls (.-po t))) n?)) false (main-tokens))
         starts (long-array (map #(.-po ^Tok %) sts))
         ;; an invocation on a directive's line (an #embed's if_empty, prefix or suffix: embed-1.c's XIFEMPTY3, defined inside the
         ;; initializer, whose #define the print does not keep) is printed expanded
@@ -2701,7 +2831,7 @@
                           (.put groups (.-seq t) {:max (.-seq ^PTok (ts (dec j)))
                                                   ;; the next token's (CS82 (b): a run of groups over a concatenated literal)
                                                   :next (when (< j cnt) (.-seq ^PTok (ts j)))
-                                                  :text (str (when line? (str "\n#line " ln " /*arbace*/\n")) (group-text toks dline))})))))))))
+                                                  :text (str (when line? (str "\n#line " ln " /*arbace*/\n")) (group-text toks dline nls))})))))))))
           (recur j))))
     groups))
 

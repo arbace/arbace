@@ -1522,6 +1522,14 @@
   (when-let [as (:c/alignas-more m)]
     (reduce max 0 (map (fn [[k x]] (if (= k :type) (min-align-of (parse-type x)) (or (:v (exi x)) 0))) as))))
 
+(defn- declared-align
+  "The strictest of the alignment specifiers in a declaration's or a type name's metadata `m` (6.7.6; 0 none), nil when it has none."
+  [m]
+  (let [alv (when (contains? m :c/alignas) (:v (exi (:c/alignas m))))
+        alt (when-let [at (:c/alignas-type m)] (min-align-of (parse-type at)))
+        alt (if-let [x (more-alignas m)] (max (long (or alt 0)) (long x)) alt)]
+    (when (or (integer? alv) alt) (max (long (if (integer? alv) alv 0)) (long (or alt 0))))))
+
 (defn- param-vectorize
   "queue 873: a parameter's type `t` with its own attributes that change it (mode, vector_size; vectorize), wherever the parameter
   `p` stands: they were read and not applied, so `int (*)(int (*)(int a __attribute__((mode(DI)))))` took an int."
@@ -5617,8 +5625,11 @@
                                (init-constant! t (apply list 'init els) rs true)))
                            (when (:static (meta f)) (inline-static! "<anonymous>" (if (:constexpr (meta f)) (qual t :const) t)))
                            (when (:constexpr (meta f)) (constexpr-check! t (first els) r1))
-                           (emit! (res t :lv true :av (when (and (scalar-type? (unq t)) (= 1 (count els)))
-                                                        (let [e (first els)] (cond (integer? e) e (instance? Character e) (long (int (char e))) :else nil))))))
+                           ;; the object's alignment by its type name's alignment specifiers (6.5.3.6p5, 6.7.6; c-pp-dg-1224: refused)
+                           (let [al (declared-align (:c/spec (when (instance? arbace.lang.IMeta tf) (meta tf))))
+                                 rr (res t :lv true :av (when (and (scalar-type? (unq t)) (= 1 (count els)))
+                                                          (let [e (first els)] (cond (integer? e) e (instance? Character e) (long (int (char e))) :else nil))))]
+                             (emit! (if al (assoc rr :declared-align al) rr))))
             stmt-expr (let [_ (when (file-scope?) (err! "braced-group within expression allowed only inside a function")) ; c-parser.cc
                             r (binding [*sx-scope* (conj *sx-scope* (Object.))] (with-scope (check-block-items args)))]
                         (emit! (res (if r (decay (value-type r)) t-void))))
@@ -6454,10 +6465,7 @@
             t (static-vla-check! n t m)
             ;; the alignment specifiers' alignment (6.7.6; 0 none), kept in the entry's :m for the builder's layout (queue 173:
             ;; it laid every object out at its type's alignment)
-            alv (when (contains? m :c/alignas) (:v (exi (:c/alignas m))))
-            alt (when-let [at (:c/alignas-type m)] (min-align-of (parse-type at)))
-            alt (if-let [x (more-alignas m)] (max (long (or alt 0)) (long x)) alt)
-            m (if (or (integer? alv) alt) (assoc m :c/declared-align (max (long (if (integer? alv) alv 0)) (long (or alt 0)))) m)
+            m (if-let [al (declared-align m)] (assoc m :c/declared-align al) m)
             empty-init (and (seq? init) (= '(init) init))
             ;; C23: `{}` gives an array of unknown size none (gcc: the zero-size diagnostic), a variable-length array only `{}`
             _ (when (and has-init (not (cx :permissive)) (= :array (:k (unq t))) (nil? (:n (unq t))) (not (:vla (unq t))) empty-init)
