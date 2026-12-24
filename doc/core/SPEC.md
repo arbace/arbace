@@ -32181,8 +32181,8 @@ arbace.repr.asm.arm64.lenc's `assemble` fills), decoder and encoder: `arbace.ker
 record's operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its
 fixed bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, a
 logical immediate that is none, or a decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of
-each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and nine pinned words decoded to their record and
-operands and encoded back to the same word; every class with a word; twelve controls, each failing by name: a register changed, a
+each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and thirteen pinned words decoded to their record and
+operands and encoded back to the same word; every class with a word; thirteen controls, each failing by name: a register changed, a
 wrong width (sf flipped: ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word
 claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical immediate that is none, a logical immediate with
 the bits its element ignores, an immediate beyond its field, a W register in an X record, a class left out. Then a64i judges
@@ -32194,7 +32194,20 @@ record), a64i has not (a64i calls it undefined; never a pass), and the unallocat
 2026-12-22 the classes' 284 words: 61 equal, 1 not lowered (RPRFM: a64i takes it for a hint and has no `rprfm` form), 222 a64i
 has not, none different or unprinted; stage 0's 64,518 words: all decoded and encoded back to their bytes, all 64,518 equal to
 a64i's (FMOV's immediates among them, printed #%.8f as LLVM does). Its control sets each sampled word against the next one's
-form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB).
+form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB; 46 s with the narrowing rows and the sweep, mach-arm64-sat-1224).
+
+The narrowing shifts and the sweep (mach-arm64-sat-1224, 2026-12-24). The meaning table's saturating rows (§46.10) found that every vector
+narrowing shift by immediate (SHRN, RSHRN, SQSHRN, SQRSHRN, UQSHRN, UQRSHRN, SQSHRUN, SQRSHRUN and their "2" forms, 48 records,
+`vecshiftR16Narrow`, R32, R64) was read N/2 too great, and its count refused when encoded: immh's top bit is fixed 1 in the record and
+belongs to the value (LLVM's DecodeVecShiftR<N>ImmNarrow ORs it in), now in `operand-bits` with the other three such bits. Decoding and
+encoding were wrong alike, so no round trip showed it. The outside answer: test/asm/narrow-shifts-arm64.edn, 198 lines (the 48 records
+and the 18 scalar ones, b h s, at their least, middle and greatest count) whose words llvm-mc 23.1.5 and binutils as 2.45.1 give alike,
+each decoded to its record, operands and text and encoded to its word again; the decoder as it was fails its 144 vector lines (the
+control). Four pinned words hold one of each width (11, 19, 35 and 14 before), and a control drops vecshiftR32Narrow's entry. The sweep
+(`decode-check sweep`): every record with an immediate operand whose LLVM class has a DecoderMethod of its own (vecshiftR<N> and its
+Narrow, vecshiftL<N>, the fixed-point scales, the logical immediates) and every signed or scaled one beside them (simm*, uimm0*): 45 types, 837 records,
+at each value of its field (176,832), against the method as AArch64Disassembler.cpp writes it, and encoded back: none differs; its
+control, the narrowing classes by the decoder as it was, differs at all 896 of their values. The two take about 20 s of the step.
 
 ### 42.2 On the core
 
@@ -33934,14 +33947,48 @@ system registers, a refusal or a trap by name, an address or a store outside the
 - **FPCR's controls but its rounding mode**: a write of one is a trap by name where the processor goes on (crs23-fpcr-1223's choice, so
   that no lowered program holds a value the rows do not read).
 
-The words LLVM's decoder calls no instruction and this processor runs (the table above) are listed, not failed. QC (§47.12): of the 14
-saturating forms only UQSUB and UQXTN of 16-bit elements have rows; every other NEON record of them, scalar and vector (121 to 123 drawn
-in a batch), is "no row". A known gap of the table, for its next author: SQADD, UQADD, SQSUB, SQXTN, SQXTUN, SQDMULH, SQRDMULH,
-SQSHL, UQSHL, SQSHLU, SQRSHRN and UQRSHRN have no row at all, and UQSUB and UQXTN none but of 16-bit elements (UQSUB's v8i8,
-v16i8, v2i32, v4i32, v2i64 and scalar v1i8-v1i64; UQXTN's v8i8, v16i8, v2i32, v4i32 and scalar v1i8-v1i32). UQSUB's and
-UQXTN's QC was compared from both values: set where a lane saturates, never cleared (1 before, 1
-after in every case). `bin/core-kernel asm-words check` is the fixed seed, 400 lines, no rounds, and two controls on them, run side by
-side, which must be found: QC cleared where no lane saturates (`saturated`'s `or` dropped) and ADD's immediate made a subtraction; 16 s.
+The words LLVM's decoder calls no instruction and this processor runs (the table above) are listed, not failed.
+
+**QC (§47.12), main's 14 saturating forms** (mach-arm64-sat-1224, built as recommended, not ruled by the user): every one of their 168
+NEON records, scalar and vector, has a row. Before, only UQSUB and UQXTN of a 16-bit destination (UQXTN from 32-bit sources) had rows,
+four records; the harness drew 123 of the others as "no row" and left 45 out: its filter took a name with no underscore for NEON's, which
+dropped SVE's and SME's and with them NEON's own `_shift` and `_indexed` records (the immediate and by-element forms). It now takes the
+records whose predicates name NEON (`HasNEON`): 168, none of the 152 SVE and SME records of the same names. At 43745d0805 the new harness
+counts all 164 as "no row"; here each is compared, 0 differences.
+
+- **The rows** are one a family of arrangements, through :defs' `q-` helpers: each lane moved to the top of 64 bits, its bits below
+  it 0, so that a sum's overflow, carry and borrow, a shift's lost bits and a narrowing's bound are those of 64 bits, and a lane's
+  saturation is a top bit; no comparison but where the instruction's own count decides (the register shifts). QC as UQSUB's:
+  `(saturated x)`, set where a lane saturates, never cleared. UQSUB's and UQXTN's four rows of before stay as they were.
+- **LLVM's names against the Arm ARM's:** the arrangement (`v8i8` the 8B) and `v1iN` the scalar for the same-size forms; the narrowing
+  ones name the destination, and `v16i8`, `v8i16`, `v4i32` are the Arm ARM's `...2` (SQXTN2, UQXTN2, SQRSHRN2, ...: the upper half of
+  Rd, its lower half kept); `_indexed` is "(by element)"; SQSHL's and UQSHL's `vNiM` and `v1iM` are "(register)" (by the signed low
+  byte of Rm's lane, right when negative, not rounded), their `b h s d` the scalar "(immediate)" and `_shift` the vector one.
+- **The harness's fixed lines** (`asm-words check`, now 600 lines): every saturating record twice, from QC clear and from QC set (no
+  record with a row left compared from one state alone: it says so); SQDMULH and SQRDMULH by name, which saturate only where both lanes
+  are the least, Rn and Rm one register of least lanes (Q12, 16-bit lanes of 0x8000; Q15, lane 0 0x80000000), idx 0, which random
+  fields never meet; each register shift with Rm Q30, set by the line (fmov of its halves, X28 loaded again), to the counts past the
+  width either way, −128, −W, W and 127, in four rotations so that a scalar's lane meets each, and the 64-bit ones also to 33 and −40
+  (Rn Q30 too: lane 0 33 or 0x5a5a5a5a5a5a5ad8, its count −40), which no other line holds. Planted, each is found: the doubling's
+  saturation dropped (`q-dm` 0), the rounding bit dropped from SQRSHRN, and a count of 127 taken for a right shift (found by the Q30
+  lines alone), and a count of 32 to 63 taken as past the width, left (`lt c 64` as 32) and right (`lt (256 − c) 64` as 32), by the
+  33 and −40 lines alone.
+- **A fault of the decoder** that the rows found: a narrowing shift by immediate (SHRN, RSHRN, SQSHRN, SQRSHRN, SQSHRUN, SQRSHRUN, UQSHRN,
+  UQRSHRN, 48 records, `vecshiftR16Narrow` and its two) was read N/2 too great: immh's top bit, fixed 1 in the record, is the operand's
+  (LLVM's DecodeVecShiftR<N>ImmNarrow ORs it in), now `operand-bits`'; the outside answer (llvm-mc's and gas's words) and the sweep of
+  the operands LLVM decodes by a method of their own: §42.1.
+- **The meaning judge** (§47.3) judges the 168 too: its draw of a narrowing shift's count (1 to the result's width), and in a directed
+  state a saturating record's vector cells (whatever its operands name, B to Q) take lanes at their edges, one pattern a 64-bit half
+  repeats (0, all ones, the least and the greatest of 8-, 16-, 32- and 64-bit lanes, bytes of 1 and of 64), every read cell the same one
+  in the first 12 states (the doubling's two least lanes), then each shifted one more by 12 states. Random states left 77 corners in 50
+  records unmet; these leave 22, pinned: sqshl's and uqshl's by a register right by 0, which q-shl never asks (its right shift is taken
+  where the count byte is 193 to 255), as USHLv2i64's. On the 168: 0 differ, 0 unjudged. The same lanes meet CMEQv4i32's equal 32-bit
+  lanes, which random halves never gave: its corner was unmet at 43745d0805 too, the step failing there since its row (0fc226614f).
+- **No version raised:** `test/core/dialects.edn`'s `mach` takes its SHA-256 from test/core/mach.edn's operations alone, not from the
+  meaning tables; a record without a row was refused at lifting, so no unit made before holds one of these.
+
+`bin/core-kernel asm-words check` is the fixed seed, 600 lines, no rounds, and two controls on them, run side by
+side, which must be found: QC cleared where no lane saturates (`saturated`'s `or` dropped) and ADD's immediate made a subtraction; 36 s.
 The harness found one fault of ours: a load or store within its width of 2^63 threw Java's overflow (§44.3's runs now hold it).
 
 ## 47. What arm64's instructions do (CRS23 A8)

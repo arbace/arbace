@@ -3518,3 +3518,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Two red rows of main cured:** atomlv.c's recorded nodes; flat-diff's eval+add-sub, whose write of a count below 0 is EFAULT since crt-silent-1224 (eval+if-swap stands in its place).
 - Left: a refusal in each engine (nothing would hold them together). Built as recommended, not ruled by the user (FN1, FN2 in §12.19).
 - Five of llvm-native's 42 modules ran once more on the branch's last head: equal, 1,168 steps. Read twice by aa3f11870a8686f54 (yes); its last commit, 1e6d05c11e, by the main session. Owed to the final proofs: cgo-sample, native-exe's arm64 rows with tls-alias, asm-scope on three processors.
+
+## 2026-12-24 09:04 UTC: arm64: rows for the saturating NEON records, the narrowing shifts' decoder fault, a corner the judge had lost (mach-arm64-sat-1224)
+
+- **What was wrong:** the decoder read the narrowing shifts' amount without immh's top bit (SHRN, RSHRN, SQSHRN, SQRSHRN, UQSHRN, UQRSHRN, SQSHRUN, SQRSHRUN and their "2" forms). The text it printed named another amount, and the encoder took it back alike, so no round trip showed it; nothing was lifted wrongly, since a machine program that met one was refused by name, having no row. Found by comparing with llvm-mc 23.1.5 and gas 2.45.1.
+- **Rows:** the 164 saturating records that had none have their meaning now, with FPSR's QC, which is only ever set. Of the narrowing shifts SQRSHRN and UQRSHRN are among them; the other six are still refused by name.
+- **The meaning judge** draws directed vectors at the lanes' edges for these records. The same vectors cure CMEQv4i32's corner, unmet on main since 0fc226614f: random halves of 64 bits never give equal lanes of 32. On the Mac at 647a4a37df: 915 records, 4,192 instructions, 16,768 states, 0 differ, 105 controls, none failed, 704 s; 36 corners of 32 records unmet, each pinned with its reason.
+- **decode-check:** `narrow`, 198 lines with llvm-mc's and gas's words alike (test/asm/narrow-shifts-arm64.edn), and `sweep`, every value of 45 immediate operand types in 837 records (176,832 values) against LLVM's decoder methods; each with a control, the decoder as it was.
+- Read by adb464f6cbd0510b6: fit to land; all 168 rows against a model of their own from the ARM ARM (13,728 cases), none differs. Two of its small findings closed at the landing: `narrow` judged an empty fixture as right, and the sweep left out the scaled signed immediates.
+- `asm-words check` after the merge of main: 552 compared, no kind failing. Owed to the final proofs: the whole meaning judge on arm64 at the final head.
+- Built as recommended, not ruled by the user.
