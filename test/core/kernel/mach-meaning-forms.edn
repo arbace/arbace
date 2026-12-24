@@ -78,7 +78,7 @@
    [["MOVSDrm" [XMM0 RBX 1 nil 0 nil]] {XMM0 129127208515966861313 RBX 100 :mem {100 3}} {XMM0 3}]]}
  {:table
   {:isa :asm-arm64
-   :cells [[u64 [X0 X1 X2 SP TPIDR_EL0]] [flag [N Z C V]]]
+   :cells [[u64 [X0 X1 X2 SP TPIDR_EL0]] [flag [N Z C V]] [u128 [Q0 Q1]]]
    :views {W0 [X0 0 32 :zero] W1 [X1 0 32 :zero] W2 [X2 0 32 :zero] WZR :zero XZR :zero}
    :calls {}
    :defs
@@ -107,6 +107,11 @@
     (row ["LDRXpost"] [w t n off]
          (when (same t n) (refuse "a base register loaded over (constrained unpredictable)"))
          (set t (ld u64 n)) (set w (add u64 n off)))
+    ;; the stores whose address wraps past 2^63 in the check's runs, with arm64.edn's refusal of the written-back base stored
+    (row ["STRHHpost"] [w v n off] (when (same v n) (refuse "a base register written back and also the transfer's (constrained unpredictable)"))
+         (st u16 n v) (set w (add u64 n off)))
+    (row ["STPQpost"] [w v x n off] (when (same v n) (refuse "a base register written back and also the transfer's (constrained unpredictable)"))
+         (st u128 n v) (st u128 (add u64 n 16) x) (set w (add u64 n (mul u64 off 16))))
     ;; `same` asks for one register by number: XZR and WZR are both 31, SP is not (A8's review)
     (row ["LDPXi"] [t u n k] (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)"))
          (set t (ld u64 (add u64 n k))) (set u (ld u64 (add u64 n (add u64 k 8)))))
@@ -124,7 +129,7 @@
     (row ["ISB"] [_])
     (row ["SVC"] [_] (refuse "a system call"))]}
   :records {"ADDSWrs" 4 "ADDSXrs" 4 "SUBSWrs" 4 "SUBSXrs" 4 "ADDXrx" 4 "ANDWri" 3 "ANDXri" 3 "CSELXr" 4 "LDRXpost" 4 "LDPXi" 4 "STXRW" 3 "LDXPX" 3 "STXPX" 4
-            "CLREX" 1 "MRS" 2 "MSR" 2 "DMB" 1 "ISB" 1 "SVC" 1}
+            "CLREX" 1 "MRS" 2 "MSR" 2 "DMB" 1 "ISB" 1 "SVC" 1 "STRHHpost" 4 "STPQpost" 5}
   :cases
   [[["ADDSWrs" [W0 W1 W2 194]] "case: 3 is none of 0 1 2"]
    [["ANDWri" [W0 W1 63]] "bitmask: 63 is a reserved encoding for u32"]
@@ -154,6 +159,22 @@
    [["CSELXr" [X0 X1 X2 15]] {X0 0 X1 1 X2 2 N 0 Z 0 C 0 V 0} {X0 1}]
    [["LDRXpost" [X1 X0 X1 8]] {X0 0 X1 100 :mem {100 7}} {X0 7 X1 108}]
    [["LDRXpost" [X1 XZR X1 8]] {X1 100 :mem {100 7}} {X1 108}]
+   ;; an address past 2^63 wraps as the processor's does (2^64 bytes, the address unsigned): a load whose bytes are all there, one that
+   ;; meets no byte past the edge, refused by name, and stores across the edge
+   [["LDRXpost" [X1 X0 X1 8]] {X0 0 X1 0x7ffffffffffffffc :bytes {9223372036854775804 1 9223372036854775805 2 9223372036854775806 3 9223372036854775807 4
+                                                                    -9223372036854775808 5 -9223372036854775807 6 -9223372036854775806 7 -9223372036854775805 8}}
+    {X0 0x0807060504030201 X1 -9223372036854775804}]
+   [["LDRXpost" [X1 X0 X1 8]] {X0 0 X1 0x7ffffffffffffffc :bytes {9223372036854775804 1 9223372036854775805 2 9223372036854775806 3 9223372036854775807 4}}
+    "run: no byte at -9223372036854775805"]
+   [["STRHHpost" [X1 W0 X1 2]] {X0 0xBEEF X1 0x7fffffffffffffff :bytes {}} {X1 -9223372036854775807 :bytes {9223372036854775807 0xEF -9223372036854775808 0xBE}}]
+   [["STPQpost" [X1 Q0 Q1 X1 1]] {Q0 0x0102 Q1 0x0304 X1 0x7ffffffffffffff8 :bytes {}}
+    {X1 -9223372036854775800
+     :bytes {9223372036854775800 2 9223372036854775801 1 9223372036854775802 0 9223372036854775803 0 9223372036854775804 0 9223372036854775805 0
+             9223372036854775806 0 9223372036854775807 0 -9223372036854775808 0 -9223372036854775807 0 -9223372036854775806 0 -9223372036854775805 0
+             -9223372036854775804 0 -9223372036854775803 0 -9223372036854775802 0 -9223372036854775801 0
+             -9223372036854775800 4 -9223372036854775799 3 -9223372036854775798 0 -9223372036854775797 0 -9223372036854775796 0 -9223372036854775795 0
+             -9223372036854775794 0 -9223372036854775793 0 -9223372036854775792 0 -9223372036854775791 0 -9223372036854775790 0 -9223372036854775789 0
+             -9223372036854775788 0 -9223372036854775787 0 -9223372036854775786 0 -9223372036854775785 0}}]
    [["MRS" [X0 55824]] {X0 0 N 1 Z 0 C 1 V 0} {X0 0xA0000000}]
    [["MSR" [55824 X0]] {X0 0x60000000 N 1 Z 0 C 0 V 0} {N 0 Z 1 C 1}]
    [["MSR" [56962 X0]] {X0 9 TPIDR_EL0 0} {TPIDR_EL0 9}]]}]
