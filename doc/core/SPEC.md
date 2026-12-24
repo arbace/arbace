@@ -35276,7 +35276,9 @@ the standard gives 0), and a lambda-declarator's operand counts it potentially-t
 `void (*fp)() noexcept` 0 where the standard gives 1, the parent's answer); neither specializations (`t(fp)` then
 `t(gp)`), the library's traits (`is_nothrow_invocable_v`, `noexcept(declval<F>()())`, `add_pointer_t`), a conditional's
 composite pointer type ([expr.cond]/7) nor a noexcept-specifier with a non-literal operand (`noexcept(sizeof(int) ==
-4)`, `noexcept(B)` of an alias template's `FB<true>`) tell the two types apart. A mark in the type's metadata (N2b) was
+4)`, `noexcept(B)` of an alias template's `FB<true>`) tell the two types apart, nor, in a lambda-declarator,
+`std::is_nothrow_invocable_v<NxF>` of `using NxF = void (*)() noexcept(noexcept(gp()))`: true where the standard gives
+false (the parent's false only its lambdas', none noexcept with an operand). A mark in the type's metadata (N2b) was
 tried and withdrawn: the code generator's noexcept and plain function types are equal maps, so the first made lent its
 mark to the other. The cure, noexcept in the function type's value with the function pointer conversion, the composite
 pointer type, the specializations' keys and `Do` in the mangling, is cpp-noexcept-type-1224's. Limits: an operand with
