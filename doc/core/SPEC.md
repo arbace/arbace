@@ -19613,6 +19613,8 @@ output on the core and fails under its control):
 |---|---|---|---|---|
 | serializable lambdas and method references written by serialization | 9: t04763 t04769 t04775 t05964 t06159 t06200 t06256 t06257 t06258 | made as interp makes them (CR9b-24 (b), recommended by phase 2 "when a program of the record serializes one"): the lambda class's fields are the captured values (the receiver first), its SAM's method takes them into its frame and calls the implementation, a region of the unit whose block arguments are the captured values and the SAM's arguments (javac's `lambda$m$N`); the object `obj.new {:class}` of a class the world knows by a name of its own (`C$$SerialLambdaN`), its fields set by `obj.set` (`C/#I`); interp's `serial-lambda!` registers it with SerialLambdas and gives it the SerializedLambda's `writeReplace` | `serial-refuse` (phase 2's making): the nine core-refused at run time; `serializable` (the pilot's): those and t04764 t06199 refused at lowering | Serial |
 | a protected method of the world, called on a program's subclass | 6: t04334 t04341 t04383 t04418 t04436 t04437 (AbstractMethodError) | interp's CallV order when no method of the receiver's class is found: the world superclass's `superCall`, then the receiver's method, then a Proxy's handler, then AbstractMethodError (`world-method-of`). Whether the superclass has the method is asked before the call (`world-super-has?`: the host's `superHas`, a probe on an executable older than it), so that an UnsupportedOperationException of the method's own is the call's (jvm-super-unsupported-1224) | `world-super`: the six fail; `super-unsupported`: Unsup and b2j's fixture protected-world | Protected, Unsup |
+| a protected method a world superclass leaves abstract (`RecursiveAction.compute`), called by a program's abstract subclass | none | resolved (JVMS 5.4.3.3: `world-abstract`, from the world's signatures, `arbace.classes.go/protected-members`; the loader's `superAbstract`), selected from the receiver's class; without a body there, AbstractMethodError, HotSpot's text (interp-super-default-1224) | `world-abstract`: b2j's fixture abstract-world, NoSuchMethodError at each call | the fixture |
+| `super.m()` of an interface's default | none | the method resolved as JVMS 5.4.3.3 has it (`arbace.classes.interp/method-of`, b2j's too): the superclasses' own, a superclass of the world's (`ArrayList.size` before an interface's default `size()`), then the most specific of all superinterfaces' defaults, not the first interface's that has one (interp-super-default-1224) | `super-default`: SuperDefault | SuperDefault |
 | `super.clone()` of Object | 2: t03253 t03255 | `:special` Object.clone as interp's ObjectCall: Rt's `cloneOf` (an interpreted object's fields copied), else the world's superCall | `super-clone`: both fail | Clone |
 | a lambda reading a pattern binding of the method it is made in | 2: t06349 t06357 (core-refused `local`) | the function's pattern bindings are an outer chain a lambda's body looks up (`pat-of`, `:outer-pats`) | `outer-pats`: both core-refused | PatLambda |
 | a captured field no name finds | 1: t05950 (core-refused `local`) | the field read and written by its index, `C/#I` (`field-at`), interp's own address of it | `field-by-name`: core-refused | Multi |
@@ -20920,7 +20922,7 @@ javac refuses. Its `.out` follows JVMS 5.4.6: interp calls one of the defaults, 
 `klass:conflict-via` (§49.15).
 
 - At `core` on stage 0, the output equal to the probe's `.out`: p5k.Kinds, p5k.Sib, p738.Clone, Serial, Multi, PatLambda,
-  Protected, Unsup, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
+  Protected, SuperDefault, Unsup, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
 - p802.Frames and Refl differ from their `.out` (interp's level) on stage 0, whose jrt predates CR9b-45; their output is the
   one interp's classes give, line for line. At first Frames was not: an entry fn made in arbace.kernel.javaklass is a frame
   of a namespace jrt does not drop, so those fns are made in arbace.kernel.java.
@@ -35455,7 +35457,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 
 - **resolution before selection** (JVMS 5.4.3.3, 5.4.3.4): a call whose owner is one of the program's classes is resolved from that
   owner (its superclasses and superinterfaces; an interface's, Object's; a class of the world's by reflection, or, for a method its
-  reflection does not list, the host's `superHas` as the JVM crop's runner asks, arbace.kernel.java's `world-super-has?`); unresolved, NoSuchMethodError at the call with
+  reflection does not list, the host's `superHas` as the JVM crop's runner asks, arbace.kernel.java's `world-super-has?`, or one it leaves abstract, `world-abstract`); unresolved, NoSuchMethodError at the call with
   HotSpot's message (`'void Prot.nope()'`), never a subclass's method selected;
 - **invokespecial of a superclass's method** selects from the current class's direct superclass (ACC_SUPER, taken as set since SE 8);
 - **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);

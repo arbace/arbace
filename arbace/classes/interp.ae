@@ -648,14 +648,36 @@
   [f]
   (has? (:flags f) ACC_VOLATILE))
 
+(declare ^:private world-hides?)
+
+(defn- interface-methods
+  "The Meths of key that the superinterfaces of Klass k and of its superclasses declare, each once, in order."
+  [^arbace.lang.Compiler$CF$Klass k key]
+  (letfn [(above [^arbace.lang.Compiler$CF$Klass c]
+            (concat (mapcat (fn [^arbace.lang.Compiler$CF$Klass i] (if-let [m (.declared i key)] (cons m (above i)) (above i)))
+                            (seq (.-ifaces c)))
+                    (when-let [sk (.-sup c)] (above sk))))]
+    (distinct (above k))))
+
 (defn method-of
-  "The Meth of interpreted class k declaring or inheriting method key (non-virtual lookup:
-  its own, then its superclasses', then its interfaces' defaults and statics)."
+  "The Meth of interpreted class k declaring or inheriting method key (non-virtual lookup, JVMS 5.4.3.3): its own, its
+  superclasses'; then, unless its nearest superclass of the world has a method of its own (world-hides?: nil, the caller asks the
+  world), the most specific one of all their superinterfaces, a default before an abstract one; a static or private one last."
   ^arbace.lang.Compiler$CF$Meth [^arbace.lang.Compiler$CF$Klass k key]
   (when k
-    (or (.declared k key)
-        (method-of (.-sup k) key)
-        (some #(method-of % key) (seq (.-ifaces k))))))
+    (or (loop [^arbace.lang.Compiler$CF$Klass c k] (when c (or (.declared c key) (recur (.-sup c)))))
+        (when-let [ms (seq (interface-methods k key))]
+          (when-not (and (not (.-iface k)) (world-hides? (.worldSuper k) key))
+            (let [own? (fn [^arbace.lang.Compiler$CF$Meth m] (not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))))
+                  cs (filter own? ms)
+                  best (remove (fn [^arbace.lang.Compiler$CF$Meth x]
+                                 (some (fn [^arbace.lang.Compiler$CF$Meth y]
+                                         (and (not (identical? (.-k x) (.-k y))) (.isSubclassOf (.-k y) (.-k x))))
+                                       cs))
+                               cs)]
+              (or (first (remove (fn [^arbace.lang.Compiler$CF$Meth m] (has? (.-flags m) ACC_ABSTRACT)) best))
+                  (first best)
+                  (first ms))))))))
 
 (defn- private-method
   "The Meth of interpreted class k's private instance method key, or nil: a private method is

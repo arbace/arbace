@@ -2223,6 +2223,10 @@ world (`CF$CallV`'s fallback) and reads and writes such a field through `Host.su
 `superHas` (`dynCfSupers_C`'s entry; jvm-super-unsupported-1224): `superCall`'s own
 UnsupportedOperationException for a key it lacks cannot be told from the method's
 (`AbstractList.removeRange` of a list without `remove`), so no caller may take it for an absence.
+A protected method C leaves abstract (`RecursiveAction.compute`, which a program's abstract subclass
+may call) is in `dynCfAbstract_C`, with the class that declares it, and the native `superAbstract`
+gives that class: the loader's resolution finds such a method, and AbstractMethodError is left for the
+receiver's class without a body (interp-super-default-1224; the fixture `abstract-world`).
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
 
