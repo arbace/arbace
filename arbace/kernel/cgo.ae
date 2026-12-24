@@ -312,6 +312,20 @@
         (wide-g? (:g v)) (list 'not (list '.IsZero (wt-of (:g v)) (:e v)))
         :else (list '!= (:e v) (if (float-g? (:g v)) 0.0 0))))
 
+(defn- and-or-chain
+  "The values vs joined by op ('and or 'or) as one Go condition. One the chain has already, of no call and no memory, with neither a
+  call nor a write since, is left out: Go's vet refuses `x != 0 && x != 0`, C's `x && x` (cgo-layouts-1224). CGO_FAULT and-or-twice:
+  kept."
+  [op vs]
+  (let [parts (fn parts [e] (if (and (seq? e) (= op (first e))) (mapcat parts (rest e)) [e]))
+        acts? #(or (:call? %) (:memw? %) (seq (:writes %)))]
+    (loop [e nil seen #{} vs (seq vs)]
+      (if-not vs
+        e
+        (let [v (first vs) c (cnd v) ps (parts c) seen (if (acts? v) #{} seen) told? (not (or (acts? v) (:mem? v)))]
+          (recur (cond (nil? e) c (and told? (every? seen ps) (not (fault? "and-or-twice"))) e :else (list op e c))
+                 (if told? (into seen ps) seen) (next vs)))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; statements: a flat list in which (::decl SYM INIT) declares SYM for the rest of the list, nested into lets at the end
 
@@ -2545,7 +2559,7 @@
         (if (every? #(empty? (:s %)) rvs)
           (let [[s [ex]] (seqv [x])]
             (merge (merge-flags (cons x rvs))
-                   {:e (reduce #(list (if andp 'and 'or) %1 (cnd %2)) (cnd (assoc x :e ex)) rvs) :g :bool :s s}))
+                   {:e (and-or-chain (if andp 'and 'or) (cons (assoc x :e ex) rvs)) :g :bool :s s}))
           (let [b (bind (assoc x :e (cnd x) :g :bool))
                 t (:e b)]
             (merge (merge-flags (cons x rvs))

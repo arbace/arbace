@@ -3136,7 +3136,9 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
   VlaAlloc does (`vlaDown`, 6704a02e4). Machine: a VLA in a nested block beside ci frames, a VLA of wide values, a size over an
   unsigned name.
 - **gcc's N-bit bit-fields** are plain under a usage check (converted, stored, passed, returned, tested, an operand beside a
-  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine.
+  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine. The value of an
+  assignment to such a field is asked the same, and a switch on one is machine (cgo-bit-values.c, cgo-layouts-1224). A switch on a
+  32-bit field of a `long` is on the `int` or `unsigned int` gcc makes of it, from cstruct on, so in c2r too.
 - **Statement expressions** become their statements, then their last value. A jump out of one, or a label in one, is machine.
 - **effect-region** (e9e47827a) is the one helper for a value not wanted: a comma's parts before its last, every part of a void
   comma, and a void cast's expression. Its yield counts as no use.
@@ -3163,6 +3165,8 @@ must be refused by its judge, and the unchanged package and the unfaulted fixtur
 | plain-finding | a self-assignment in `twice` and `args = args` in the first own machine function | a finding in a plain function (Q12 (b)) |
 | admit | cstruct-cases.c's `walk` admitted at P2 by force | the census: P1, address-taken |
 | and-or-last, do-while-twice, call-args, static-crt (CGO_FAULT) | the raiser's fault, alone, into cgo-ops-control.c | the run against ci's |
+| nbit-stored, switch-bits (CGO_FAULT) | an assignment to a field over 32 bits not asked for its uses; a switch on a 32-bit field of a long at 64 bits, into cgo-bit-values.c | the run against ci's |
+| and-or-twice (CGO_FAULT, `:vet`) | C's `x && x` printed twice, into cgo-bit-values.c | a finding in a plain function, its run ci's |
 | ptr-step (CGO_FAULT) | into cgo-ops-update.c | the run against ci's |
 | conv-narrow (CGO_FAULT) | into cgo-ops-arith.c | the run against ci's |
 
