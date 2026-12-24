@@ -9742,6 +9742,27 @@
   (when-not (is? p ";") (skip-until! p #{";"}))
   (accept! p ";"))
 
+(defn- header-name!
+  "An import's <...> header-name at the cursor, consumed: the tokens of the main file that begin at or before the first > of
+  its line in the text, a header-name being no tokens (read-print-diff-4-1224, gap 5: `import <it's>;` and `import <a//b>;`,
+  whose > the lexer took into a character literal or a comment, ran to the next > of the file). True when the line's ; after
+  that > is no token of its own (it went with them, as GCC's header-name leaves it the line's); without a > on the line, a
+  macro's or another file's, the tokens to the next > as before."
+  [^P p]
+  (let [^T lt (cur p) ^String src (.-src p) o (.-o lt)
+        nl (when src (let [k (.indexOf src "\n" (int o))] (if (neg? k) (.length src) k)))
+        gt (when (and src (main-tok? p (ix p)) (not (.-mac lt)) (< o (.length src)) (= \< (.charAt src (int o))))
+             (let [g (.indexOf src ">" (int o))] (when (and (pos? g) (< g (long nl))) g)))]
+    (if (nil? gt)
+      (do (skip-until! p #{">"}) (expect! p ">") false)
+      (do (loop []
+            (let [^T t (cur p)]
+              (when (and (not (identical? :eof (.-k t))) (main-tok? p (ix p)) (not (.-mac t)) (<= (.-o t) (long gt)))
+                (adv! p) (recur))))
+          (let [^T t (cur p)]
+            (and (not (and (t= t ";") (main-tok? p (ix p)) (< (.-o t) (long nl))))
+                 (str/includes? (subs src (inc (long gt)) nl) ";")))))))
+
 (defn- parse-module-line
   "A module declaration or an import ([module.unit], [module.import]): `module;` (the global module fragment), `export?
   module NAME [:PARTITION] attrs;`, `module :private;`, `export? import NAME|:PARTITION|<header>|\"header\" attrs;`.
@@ -9761,13 +9782,16 @@
                       (module-semi! p)
                       [])))
       (do (adv! p) ; import
-          (cond
-            (accept! p ":") (module-name! p)
-            (identical? :str (tk (cur p))) (adv! p)
-            (is? p "<") (do (skip-until! p #{">"}) (expect! p ">"))
-            :else (module-name! p))
-          (attr-nodes p)
-          (let [e (ix p)] (module-semi! p) [(node p "ImportDecl" b e {})])))))
+          (let [sw (cond
+                     (accept! p ":") (do (module-name! p) false)
+                     (identical? :str (tk (cur p))) (do (adv! p) false)
+                     (is? p "<") (header-name! p)
+                     :else (do (module-name! p) false))]
+            (attr-nodes p)
+            ;; (a ; the lexer took into a literal or a comment is the import's: it ends at the token that holds it)
+            (if sw
+              [(node p "ImportDecl" b (dec (ix p)) {})]
+              (let [e (ix p)] (module-semi! p) [(node p "ImportDecl" b e {})])))))))
 
 (defn parse-external-decl
   "A declaration at the cursor in context `ctx` (:top, :member, :block): its nodes, its ; or } consumed."

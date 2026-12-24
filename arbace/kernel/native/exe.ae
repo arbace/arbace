@@ -18,10 +18,12 @@
                           flags, its rounding), de-segv (a division's fault); §29's: no-sse3, vdso, jump-any, arena-once, no-red-zone, sig-keep,
                           stub-skew (the finished file's check), sj-mask, tls-shared, pack-skew, fcv-move, fcmp-quiet, farg-near (arm64: a far float
                           argument's bare immediate, which the encoder refuses; llvm-far-args-1224), soft-env; the finished
-                          file's: file-refused, short-bss, entry-skew; §31's: atom-nolock, atom-nofence, atom-store;
+                          file's: file-refused, short-bss, entry-skew; §31's: atom-nolock, atom-nofence, atom-store, cas-nobarrier (arm64's);
                           tls-64, stack-any, arena-fixed, map-keep, no-reserve; atom-clobber (with --regs loop)
   -main census UNIT ID    the refusals alone, for a table: a row an operation (ID FUNCTION WHY), then a row ID - REACHED REFUSED
-  -main census-list FILE  the same for each row ID UNIT (tabs) of FILE; a unit not read or laid out: ID ! WHY"
+  -main census-list FILE  the same for each row ID UNIT (tabs) of FILE; a unit not read or laid out: ID ! WHY
+  -main natives NAME,... -  each native's items as emitted (native-forms), a line each: NAME ins FORM, NAME label L, NAME br L FORM
+                          (atomics-order-1224: the rows of their instructions)"
   (:require [arbace.asm.elf :as elf]
             [arbace.asm.link :as link]
             [arbace.kernel :as k]
@@ -649,6 +651,19 @@
   (with-emission {} fid
     ((n/*isa* :prologue!) frame)
     ((nth ((:natives *target*) (:native frame)) 2))))
+
+(defn native-forms
+  "The native nm's items as emitted for the target bound (atomics-order-1224, the rows of its instructions, bin/lib/core/native-exe):
+  [:ins FORM], [:label L] and [:br L FORM], FORM a branch's at offset 0; nil for a name with no template."
+  [nm]
+  (when-let [frame (native-frame nm)]
+    (binding [n/*isa* @(:isa *target*) n/*poll* false n/*entry-poll* false n/*fnrefs* #{} n/*exe* {:statics {} :names {} :tls nil :own (fn [& _])}]
+      (let [items (atom nil)]
+        (with-emission {} 0
+          ((n/*isa* :prologue!) frame)
+          ((nth ((:natives *target*) nm) 2))
+          (reset! items @n/*items*))
+        (vec (for [[k a b] @items] (case k :ins [:ins a] :label [:label a] :br [:br a (b 0)] [k a])))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; what the program reaches (§27.5)
@@ -1280,15 +1295,15 @@
         clean #(str/replace (str %) #"[\t\n]" " ")]
     (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv
                                    :no-sse3 :vdso :jump-any :arena-once :no-red-zone :sig-keep :stub-skew :sj-mask :tls-shared :pack-skew :fcv-move :fcmp-quiet :farg-near :soft-env
-                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store :tls-64 :stack-any :arena-fixed :map-keep :no-reserve :atom-clobber}
+                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store :cas-nobarrier :tls-64 :stack-any :arena-fixed :map-keep :no-reserve :atom-clobber}
                                 (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
       (println (str "arbace.kernel.native.exe: no mutant " (name m)))
       (System/exit 2))
     (when-let [o (first (filter #(and (str/starts-with? (str %) "--") (not (#{"--isa" "--without" "--mutant" "--regs" "--pc"} %))) more))]
       (println (str "arbace.kernel.native.exe: no option " o))
       (System/exit 2))
-    (when-not (#{"build" "census" "census-list"} verb)
-      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--isa amd64|arm64] [--regs off|block|loop] [--mutant NAME] | census UNIT ID | census-list FILE")
+    (when-not (#{"build" "census" "census-list" "natives"} verb)
+      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--isa amd64|arm64] [--regs off|block|loop] [--mutant NAME] | census UNIT ID | census-list FILE | natives NAME,... - [--isa ISA] [--mutant NAME]")
       (System/exit 2))
     (binding [*target* (case (or (second (drop-while #(not= "--isa" %) args)) "amd64")
                          "amd64" amd64 "arm64" @(requiring-resolve 'arbace.kernel.native.exe-arm64/arm64)
@@ -1298,6 +1313,13 @@
               *without* (or without #{})
               *mutants* (set (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b)))
               n/*abi-mutants* (set (for [[a b] (partition 2 1 more) :when (and (= "--mutant" a) (#{"pack-skew" "fcv-move" "fcmp-quiet" "farg-near"} b))] (keyword b)))]
+        (if (= "natives" verb)
+          ;; atomics-order-1224: each native's items, a line each (NAME, ins FORM | label L | br L FORM), for the rows of its instructions
+          (doseq [nm (str/split unit #",")]
+            (if-let [items (native-forms nm)]
+              (doseq [[k a b] items] (println (str nm "\t" (name k) "\t" (if (= :ins k) (pr-str a) (str (name a) (when b (str "\t" (pr-str b))))))))
+              (println (str nm "\tnone")))
+            (flush))
         (if (#{"census" "census-list"} verb)
           ;; FILE's rows ID UNIT (tabs), each program apart: one that cannot be read or laid out is a row of its own
           (doseq [[id u] (if (= "census" verb) [[out unit]] (map #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp unit)))))]
@@ -1328,5 +1350,5 @@
                         (println (str "core.kernel exe: no executable: " (count (:refused r)) " refusals in " (count (distinct (map first (:refused r))))
                                       " of " (:reached r) " functions reached; " (ms) " ms"))))
                   (flush)
-                  (System/exit 1))))))
+                  (System/exit 1)))))))
     (flush)))
