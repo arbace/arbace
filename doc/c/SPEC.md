@@ -332,7 +332,8 @@ through a chain of aliases (`fn-target`), wherever an id is taken: a call, an ad
 the constructors' arrays, `main`. The alias has no function of its own and the text no `fnalias` (before, it had its own id,
 so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
 `(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
-(`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
+(`alias IDX TARGET 0`), and a thread-local object's alias has its target's own index, no `alias` line (doc/core/SPEC.md §12.19;
+test/c/run/tls-alias.c). Rows in test/c/judge/884-run/ (`alias-*`).
 
 **One symbol, several files** (c-real-1223; gcc 15.2's and ld's answers at -O0 and -O2, test/c/judge/link-symbols.edn). The link
 takes one definition of a symbol, by one rule for objects, functions and aliases (`link-takes?`): a strong one over a common one,
