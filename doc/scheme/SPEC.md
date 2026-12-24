@@ -402,14 +402,15 @@ among the probes and files with Chez's dumps (they agree: the probes' polar numb
 
 si's printer (go/arbace/scm's `WriteValue`) honours `print-radix` and `print-vector-length` as Chez 10.3.0 does (scheme-params-1224,
 the row `si/chez-printer-params`, its golden Chez's own output): under a radix `write` gives each number, and each element of a
-bytevector, fxvector or flvector, with its prefix (`#b`, `#o`, `#x`, else `#36r`; none before an infinity or a NaN, nor before a complex
+bytevector, fxvector or flvector, with its prefix (`#b`, `#o`, `#x`, else `#36r`; a flonum with no exponent
+above radix 10, however many digits, as `number->string`; none before an infinity or a NaN, nor before a complex
 number that begins with one) and `display` its digits alone; under `print-vector-length` `write` gives a vector's length and its last
 run once (`#5(1 2 3)`, `#2vu8(1)`, `#0()`), `display` the whole vector. The two are the runtime's own state, set by the parameter's
 filter (`$print-check!` with a name and a value), so every printer of si sees them, R7RS's too.
 
 It reads neither of Chez's two limits. `print-length` and `print-level` take Chez's values (`#f` or a count), and a print they would
 change is refused by name, an `&assertion` whose who is the limit and whose message is "si's printer does not carry this limit":
-a list, vector or bytevector longer than `print-length`; one nested deeper than `print-level` (the outermost at depth 1; an empty
+a list, vector or bytevector longer than `print-length` (under `print-vector-length` the elements written count, `#3(17)` one); one nested deeper than `print-level` (the outermost at depth 1; an empty
 vector or bytevector there is printed, as Chez prints it; a box counts). They are `write`'s alone: `display` (and `~a`) prints in
 full under them, as Chez's does (main's reading against the pinned Chez, F1, F2). A box's content is
 checked one level down, and a sublist shared by two places is checked at each (crops-silent-1223 and its review's T3 and T4).
@@ -594,7 +595,7 @@ scheme-format-1223, built as recommended, not ruled by the user; each golden Che
   #<`. From text that is no port (a program's source), no `&who` and `#f`.
 - Rows `si/format-indirect` (format-indirect.chez) and `si/fmt-edges` (fmt-edges.chez). Named limits, the goldens holding si's
   line: si has no `&continuation` (Chez lists it after `&irritants`); si's reader takes no `|...|` inside a symbol, Chez's
-  extension, so `abc|def` reads as one symbol where Chez's read ends in its escape (`unexpected end-of-file reading symbol`).
+  extension (`a|B|C` is aBC, `|a|b` ab), and refuses it by name since scheme-params-1224: `a|B|C` had been a symbol with its bars, `|a|b` two.
 
 The review's cases (sfmt-review.chez, Chez 10.3.0; row `si/sfmt-review`), built as recommended, not ruled by the user:
 
@@ -658,9 +659,15 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   both, as Chez's does (scheme-params-1224; `print-length` and `print-level` it unsets, its own limits standing), so
   `(display-condition c)` under `(print-radix 16)` gives `Exception in w: #xFF and FF`; any raise out of the formatter falls back to
   the plain message with the machine's state restored, so a report never ends in a Go panic (built as recommended, not ruled by the
-  user). Named limits, the row holding si's lines: an uncaught raise inside a `parameterize` is reported under its values, where Chez
-  has left it, its `dynamic-wind`s' after thunks run, before it reports (`255 and 255`; SC223 (a): si does not wind back); and a warning with no message raised continuably at top level (SFF2) prints `Exception occurred with condition
+  user). Named limit: a warning with no message raised continuably at top level (SFF2) prints `Exception occurred with condition
   components:` and `  0. &warning` on stderr and the program goes on, as si's componentsText makes it, not checked against Chez.
+- An uncaught raise and the dynamic-winds it is in (SC223 (b), the user, 2026-12-24, about 16:05 UTC: match Chez; rows `si/uncaught-*`,
+  `si/exit-winds`): a serious condition (`error`, a violation) no handler takes first runs the after thunks, innermost first, so leaves
+  every `parameterize`, and is then reported under the outer values; any other object (`(raise 'x)`, a plain message condition, the
+  `&non-continuable` after a warning's `raise`) is reported where it was raised and the after thunks run after that. `exit` runs them
+  too. An after thunk's own error replaces the first one, its `exit` the status, and a continuation it invokes takes the program on.
+  A handler that returns from `raise` gives Chez's plain `&non-continuable`. `exit`'s statuses are Chez's: an object that is no
+  integer 1, `#t` too (0 in R7RS). Named: a condition of no parts, and a part's field (`0. &who: w`), are not written as Chez does.
 - A formatter that raises (SFR1, row `si/sfmt-formatter-wind`, a user formatter through `(psyntax system $all)`'s si-own
   `$condition-formatter!`, so the golden is si's): formatCondition winds the machine back to its wind list before the plain message,
   so the formatter's `dynamic-wind` after thunks run and its `parameterize` ends at once, not at a later continuation jump; the

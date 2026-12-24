@@ -85,3 +85,8 @@
 (show "ce interp env" (parameterize ([current-eval (lambda (x e) (list x (eq? e (interaction-environment))))]) (eval 'z (interaction-environment))))
 (show "rec" (let () (define-record-type p (fields a)) (record? (make-p 1))))
 (show "pp long default" (let ([s (call-with-string-output-port (lambda (p) (pretty-print '(a b) p)))]) s))
+(show "max lines -1" (pretty-maximum-lines -1))
+(show "max lines a" (pretty-maximum-lines 'a))
+(show "max lines" (begin (pretty-maximum-lines 3) (let ([n (pretty-maximum-lines)]) (pretty-maximum-lines #f) (list n (pretty-maximum-lines)))))
+(show "length -1" (print-length -1))
+(show "level 1.5" (print-level 1.5))
