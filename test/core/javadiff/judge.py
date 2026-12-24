@@ -88,7 +88,7 @@ def judge(names, want, unread, got, show, leaves=frozenset()):
                 shown += 1
                 if shown <= show:
                     out.append("   FAULT %s %s %s %s" % (road, name, v, det))
-        judged = n["equal"] + n["differs"]
+        judged = n["equal"] + n["differs"] + n["left over"]  # a marked left-over run judged (aa590's G3 on 7245ae051c)
         out.append("%-7s %d judged of %d: %d equal, %d differ; %d threw, %d not run, %d refused, %d left over"
                    % (road, judged, len(names), n["equal"], n["differs"], n["threw"], n["missing"], n["refused"], n["left over"]))
         out += ["   refused %s %d: %s" % (road, c, k) for k, c in why.most_common()]
@@ -152,7 +152,13 @@ def controls():
         if f != faults:
             bad += 1
             print("core.kernel java-diff: FAIL the judge's control %r: %d faults, not %d" % (k, f, faults))
-    print("core.kernel java-diff: the judge's controls: %d of %d as they must" % (len(muts) - bad, len(muts)))
+    # a thread left over in a marked program its own class, not "equal", and counted in the summary (aa590's control on
+    # 7245ae051c: a judge that took it as equal passed every mutant above)
+    rows, out, _ = judge(names, want, {}, {"core": {**plain, "p3": lo3}}, 0, frozenset({"p3"}))
+    if [r[2] for r in rows if r[1] == "p3"] != ["left over"] or not any(", 1 left over" in l for l in out):
+        bad += 1
+        print("core.kernel java-diff: FAIL the judge's control 'a thread left over, marked, its own class': %r" % [r[2] for r in rows if r[1] == "p3"])
+    print("core.kernel java-diff: the judge's controls: %d of %d as they must" % (len(muts) + 1 - bad, len(muts) + 1))
     return bad
 
 

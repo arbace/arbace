@@ -21265,7 +21265,7 @@ The forms are repr/java's without javac: a program its native reader leaves to j
 to four rules: a road that threw (an exception that is no refusal, a process that ended, a build that failed) is a fault, and only what
 the product refuses by a class of its own is a refusal; a program missing from a road is a fault; each road says how many programs
 it judged, and one that judged none fails the run; a body the core's emitter left to j2g by an exception of its own is a fault, though
-j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 22 (18 before
+j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 24 (19 before
 jvm-load-checks-1224, 17 before
 jvm-lambda-1224). A run whose last line is a refusal is refused, whatever it printed before (jvm-lambda-1224, aa590's reading of
 jvm-silent-3-1224: a thread refused while main printed on read as differing, a loud false fault; the mutant "a wrong line, then
@@ -21281,7 +21281,9 @@ the lines before it judged as any run's, but only in a program marked as leaving
 `--dir` program's its own, which java-diff lists for the judge. A thread left over in a program not marked, or whose OWNER is
 not marked, is a fault, "left over unmarked", so a real hang cannot hide in the class. Mutants: a thread left over, marked (no
 fault); not marked (a fault, the mark ignored); a wrong line then a thread left over, marked (a fault); a thread of another
-program, the last one marked (a fault). Built as recommended (main's ruling on item 5), not ruled by the user.
+program, the last one marked (a fault); and a marked left-over run must be "left over" in its row and the summary, never "equal"
+(aa590's control on 7245ae051c). A left-over run counts as judged, so a run of marked programs alone judges them (its G3).
+Built as recommended (main's ruling on item 5), not ruled by the user.
 
 `--small` runs the roads j2g and emit without the JDK: the programs as classes of `bin/j2g-check order`'s fixtures
 (`gen.py --fixture`), in its small world: 80 programs in 5 minutes a road, under 4 GiB. The full route (`--roads j2g,emit`) takes
@@ -35420,7 +35422,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-lambda-absent` | a lambda site's absent class left to the lowering, which fails the program whole (§49.12) | silent-lambda | `Class not found: Nope` |
 | `jvm-lambda-serializable` | altMetafactory's Serializable added though an interface already is one (§49.12) | silent-lambda | `serialPresent=2` |
 | `jvm-thread-owner` | a thread owned by the run at whose end it is first seen alive, not its starter's (§49.12, item 6) | silent-starter | `left over: ["silent-starter-next"]` |
-| `jvm-task-giver` | an Executor's task run under its worker's token, not its giver's (§49.12, item 6) | silent-giver-late | `late: [["silent-giver-mk" "silent-giver-late"]]` |
+| `jvm-decl-class-ifaces` | a class's handle's declaring class looked for in its interfaces too, as on 7245ae051c (§49.12, aa590's G2) | silent-lambda | `invokeVirtual java.util.Collection.stream` |
+| `jvm-site-again` | a lambda site's absent class asked again at every execution, its cause each time (§49.12, G5) | silent-lambda | `absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -36075,11 +36078,10 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
     same method's flags, name or descriptor: the checks order those first, at :load, as HotSpot does, but no row checks
     it. A worker that one run started and another run gives a task (a pool's, or one kept in a static) is silent-worker-use's
     case while the giving run is under way. A task that refuses after the giving run's end, during a third run or in the
-    route's wait, was blamed on that third run, or on the run that started the worker; never on the giver, whose token the
-    worker does not carry (HotSpot's common-pool workers inherit no thread locals). Since jvm-load-checks-1224 a task given to
-    an Executor runs under its giver's token (`jvm-task-of`; rows silent-giver*, §49.12); one that reaches its worker another
-    way still does not. No row checks the race `run-lock` closes. (A refusal that host code takes without rethrowing, a
-    bootstrap's for one, is the slot's.)
+    route's wait, is blamed on that third run, or on the run that started the worker; never on the giver, whose token the
+    worker does not carry (HotSpot's common-pool workers inherit no thread locals). No row checks that, nor the race
+    `run-lock` closes; a wrapper carrying the giver's token was tried and taken out (§49.12). (A refusal that host code takes
+    without rethrowing, a bootstrap's for one, is the slot's.)
 - **Not cured, named:** the verifier's protected check (JVMS 4.10.1.8; a80665d's protRecvBad: gb/Sub calling ga/P's protected
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
@@ -36172,37 +36174,53 @@ because stage 0 reads BootstrapMethodError and ClassCircularityError as LinkageE
     unnamed module of loader 'app'; I is in module java.base of loader 'bootstrap')". Row worldIfaceAccess. Control
     `jvm-world-access`.
   - *F4*: `load-error`'s docstring names the checks it makes now.
-- **The lambda edges** (silent-lambda's rows declInherited on, classes Lda to Ldh, pack hotspot-lambda-c and -c2, 12-24;
-  silent-lambda now 48 rows):
+- **The lambda edges** (silent-lambda's rows declInherited on, classes Lda to Ldh, pack hotspot-lambda-c and -c2, 12-24, and
+  declDefault on, classes Lea to Lef, aa590's run of its Lam.java, the classes renamed;
+  silent-lambda now 55 rows):
   - The factory's texts name the handle's declaring class, as HotSpot's MethodHandleInfo does: an inherited method is its
-    declarer's, `Lda$B.nm:()String` (`declaring-of`: the program's hierarchy, then the world's declared methods up the
-    superclasses and the interfaces breadth first). Kind 7's WrongMethodTypeException names the receiver as the site types it,
-    "found (AbstractCollection)String" (kind7World). Control `jvm-lambda-decl`.
+    declarer's, `Lda$B.nm:()String` (`declaring-of`). For a class owner its superclasses alone, the program's then the
+    world's declared methods, so a default method is the owner's (declDefault: `java.util.ArrayList.stream`); for an interface
+    owner its superinterfaces breadth first, the program's too (declSuperIface: `Leb$I.dm` for Leb$J extends Leb$I; aa590's
+    G2 on 7245ae051c, which walked a class's interfaces and named Collection). Kind 7's WrongMethodTypeException names the
+    receiver as the site types it, "found (AbstractCollection)String" (kind7World). Controls `jvm-lambda-decl`,
+    `jvm-decl-class-ifaces`.
   - MethodType's names are getSimpleName's (F1's `simple-type`): nestedOwn "(In)Object", nestedNone "(Ldc$Nx)Object" (no
     InnerClasses entry), nestedWorld "(Entry)Object". Control `jvm-simple-name`.
-  - A site whose types name a class no loader has (its descriptor, the SAM's, the handle's owner, the dynamic type's) throws
-    NoClassDefFoundError at the site (`site-absent`, jvm-class-absent): unknownParam. Before, the lowering failed the program
-    whole. Control `jvm-lambda-absent`.
+  - A site whose types name a class no loader has throws NoClassDefFoundError at the site (`site-absent`,
+    `jvm-site-absent`), in the resolution's order: the call site's type, the SAM's, the handle's owner and its own
+    descriptor, the dynamic type, altMetafactory's markers and bridges; an array named by its text, `[LNope;`, its cause
+    the element's ClassNotFoundException. At the second execution the error comes again without its cause (indy-again).
+    Rows unknownParam, absentHandleDesc, absentHandleDescAgain, absentMarker, absentBridge, absentArray (aa590's G5 on
+    7245ae051c: the handle's descriptor, a marker, a bridge and the array's text were missed, the cause given each time).
+    Before, the lowering failed the program whole. Controls `jvm-lambda-absent`, `jvm-site-again`.
   - altMetafactory's FLAG_SERIALIZABLE adds Serializable only when neither the interface nor a marker is one (serialPresent=1).
     Control `jvm-lambda-serializable`.
-- **The judge's two named edges** (§49.10; item 6 of jvm-load-checks-1224), each a row and a cure:
+- **The judge's two named edges** (§49.10; item 6 of jvm-load-checks-1224): the first a row and a cure, the second named:
   - *A thread a left-over thread starts* during a later run is its starter's run's: the lowered Thread.start of a Thread (a
     subclass's too) records the starting thread's token's run as the thread's owner (`jvm-thread-start`), and `end-run!`'s
     owner is the fallback. Programs silent-starter and silent-starter-next (sil-starter.ae, Yst): pStart's daemon A, alive at
     the run's end, starts the daemon B during pNext's run; B is left over, silent-starter's, which records it (`:leaves`). Before,
     "left-over thread silent-starter-next", which failed by that name. Control `jvm-thread-owner`, its run the two programs.
-  - *A task given to an Executor* (execute, submit; the owner a program class or a world class that is an Executor) runs under
-    its giver's token (`jvm-task-of`), so a refusal it meets after the giver's run is late of the giver's, during the run under
-    way. Programs silent-giver-mk, silent-giver and silent-giver-late (sil-giver.ae, Ygx: an Executor over a queue, its daemon
-    worker kept in a static): the worker silent-giver-mk's, the task silent-giver's, its refusal during silent-giver-late's run,
-    which records it (`:late "class"`, `:during "silent-giver"`). Before, "of silent-giver-mk", the giver unnamed. A task that
-    reaches a worker another way (a queue of the program's own, silent-worker-use's) is still the worker's run's. The
-    executor receives a wrapper, a Runnable or a Callable of jvm-eval's, not the task: an executor that looks at its task's
-    class or identity (instanceof, ThreadPoolExecutor.remove, getQueue) sees the wrapper, a limit named, no row. Control
-    `jvm-task-giver`, its run the three programs.
+  - *A task given to a worker another run started* that refuses after its giver's run, during a third run, stays blamed on
+    that run and the worker's, never the giver (§49.10, a known edge, named). Handing the executor a wrapper that carries the
+    giver's token, tried on 7245ae051c, was taken out (aa590's G1: the wrapper is not the task, so a ThreadPoolExecutor over a
+    PriorityBlockingQueue threw ClassCastException, `remove(task)` was false and the task still ran, `==` and instanceof were
+    false, shutdownNow's list held wrappers): the judge's naming is not worth a wrong answer.
   - A control's third element may be a vector of programs, run in that order by the core, its result naming the left-over
     threads' owners and the late refusals' [PROGRAM DURING].
   - These rows' lines are by reading, no HotSpot run: each entry's value its own, the daemons ending with the JVM.
+- **Not cured, named** (aa590's reading of 7245ae051c, java's lines in its run, no row):
+  - a program class implementing a sealed interface of java.base (ConstantDesc) loads; java 26 gives
+    IncompatibleClassChangeError "Failed same module check: subclass C is in module 'unnamed module' with loader 'app', and
+    sealed class java.lang.constant.ConstantDesc is in module 'java.base' with loader 'bootstrap'" (the world's sealed
+    classes' permits are not read: stage 0's Class.isSealed answers false);
+  - a superinterface in a package java.base does not export (jdk.internal.access.JavaLangAccess) loads; java 26 gives
+    IllegalAccessError "superinterface check failed: class C (in unnamed module @...) cannot access class ... because module
+    java.base does not export ... to unnamed module @..." (only a non-public world superinterface is checked);
+  - altMetafactory's interfaces: java puts Serializable last and drops duplicates in its own order, which the lambda class's
+    getInterfaces shows; the core's order and duplicates are its own;
+  - a handle on a method that does not exist refuses the program by name; java 26 gives NoSuchMethodError at the site
+    ("'java.lang.String C.gone()'", its cause null).
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 

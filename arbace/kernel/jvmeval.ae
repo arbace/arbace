@@ -1157,17 +1157,7 @@
                                     (cond (= c "java.lang.Thread") true
                                           (and *hier* (get *hier* c)) (recur (:super (get *hier* c)))
                                           :else (boolean (when c (try (.isAssignableFrom Thread (Class/forName c)) (catch Throwable _ nil)))))))
-                         (rt-call "jvm-thread-start" [(v! recv)]))
-                     ;; a task given to an Executor (execute, submit): run under its giver's run's token (jvm-task-of: a refusal
-                     ;; met after the giver's run is late of the giver's, not of the run that started the pool's worker; item 6
-                     ;; of jvm-load-checks-1224); the control jvm-task-giver: the task as it is, as before
-                     as (if (and (not static) (#{"execute" "submit"} (name-of member)) (seq ps)
-                                 (#{"Ljava/lang/Runnable;" "Ljava/util/concurrent/Callable;"} (first ps)) (not (ctl? "jvm-task-giver"))
-                                 (loop [c (owner-of member)]
-                                   (cond (and *hier* (get *hier* c)) (let [h (get *hier* c)] (or (some #(= "java.util.concurrent.Executor" %) (map cname (:interfaces h))) (recur (:super h))))
-                                         :else (boolean (when c (try (.isAssignableFrom java.util.concurrent.Executor (Class/forName c)) (catch Throwable _ nil)))))))
-                          (assoc as 0 (as-desc (rt-call "jvm-task-of" [(first as) (sconst (first ps))]) (first ps)))
-                          as)]
+                         (rt-call "jvm-thread-start" [(v! recv)]))]
                  (cond
                    ;; Class.forName of a program class: its loading's and linking's errors (jvm-for-name)
                    (and static (= member "java.lang.Class/forName") (not (ctl? "jvm-reflect-link"))
@@ -1751,21 +1741,6 @@
       (when-not (.containsKey ^java.util.Map thread-owners t) (.put ^java.util.Map thread-owners t (aget tok 0)))))
   t)
 
-(defn jvm-task-of
-  "Task t given to an Executor (execute, submit; d its parameter's descriptor, a Runnable's or a Callable's) by the run whose
-  token the giving thread carries, run under that token: a refusal it meets is the giver's (the slot's while the giver's run
-  is under way, late of the giver's after it), not the run's that started the pool's worker. t itself when the giver carries
-  none, or t is null (the executor's own NullPointerException)."
-  [t d]
-  (let [^InheritableThreadLocal rt run-token
-        tok (.get rt)
-        under (fn [f] (let [old (.get rt)]
-                        (.set rt tok)
-                        (try (f) (finally (if old (.set rt old) (.remove rt))))))]
-    (cond (or (nil? tok) (nil? t)) t
-          (= d "Ljava/lang/Runnable;") (reify Runnable (run [_] (under #(.run ^Runnable t))))
-          :else (reify java.util.concurrent.Callable (call [_] (under #(.call ^java.util.concurrent.Callable t)))))))
-
 (defn left-over
   "The threads alive now and not in before (the host's threads before the first program), waited for within route-wait-ms
   (route-wait), each still alive past it [NAME OWNER], OWNER the run at whose end it was first seen alive (thread-owners) or
@@ -1866,6 +1841,13 @@
   [^Class caller ^String internal-name]
   (rt-class (.getClassLoader caller) (if (str/starts-with? internal-name "[") internal-name (str "L" internal-name ";")))
   (throw (refuse-at-run "class" (str internal-name " absent at the lowering, defined at the run"))))
+(defn jvm-site-absent
+  "The lowered invokedynamic of LambdaMetafactory's call site whose resolution meets a class absent at the lowering (site-absent):
+  jvm-class-absent's NoClassDefFoundError at the first execution, its cause the ClassNotFoundException, and again without its
+  cause at every later one (indy-again: java 26's second execution, aa590's G5 on 7245ae051c)."
+  [^Class caller ^String site ^String internal-name]
+  ;; the control jvm-site-again: the class asked again at every execution, its cause each time (7245ae051c's)
+  (if (ctl? "jvm-site-again") (jvm-class-absent caller internal-name) (once caller site #(jvm-class-absent caller internal-name) indy-again)))
 (defn jvm-const
   "The lowered ldc of a loadable constant: data the edn {:c CONSTANT :bsms {N [HANDLE ARGS]}} (read at the first resolution)."
   [^Class caller ^String data]
@@ -2180,29 +2162,43 @@
   (str "(" (str/join "," (map simple-type ps)) ")" (simple-type r)))
 
 (defn- declaring-of
-  "MethodHandleInfo.getDeclaringClass of a handle on owner's (internal) method mname of descriptor mdesc (dotted): the program's
-  class declaring it, owner's or a superclass's (method-decl's walk), past the program's classes the host's (each superclass's
-  declared methods, then the interfaces'), else owner (jvm-load-checks-1224: the factory's texts named the reference's class,
-  HotSpot the declaring one, H$B.name for a handle made on the subclass; kind 7's of a world class found none). The control
-  jvm-lambda-decl: owner, as before."
+  "MethodHandleInfo.getDeclaringClass of a handle on owner's (internal) method mname of descriptor mdesc (dotted), as HotSpot's
+  resolution finds it: for a class, owner or the first superclass declaring it, the program's (its methods' flags) then the
+  host's (declared methods), no interface (a default method is owner's: java.util.ArrayList.stream); for an interface, owner
+  or a superinterface declaring it, breadth first, the program's too (Main$I.dm of J extends I); else owner
+  (jvm-load-checks-1224: the factory's texts named the reference's class, HotSpot the declaring one, H$B.name for a handle made
+  on the subclass; aa590's G2 on 7245ae051c: the interfaces walked for a class). The control jvm-lambda-decl: owner, as before."
   ^String [^String owner ^String mname ^String mdesc]
-  (let [own (cname owner)]
+  (let [own (cname owner)
+        key (str mname mdesc)
+        prog (fn [c] (when *hier* (get *hier* c)))
+        world (fn [c] (try (Class/forName c false (.getContextClassLoader (Thread/currentThread))) (catch Throwable _ nil)))
+        declares? (fn [c]
+                    (if-let [h (prog c)]
+                      (get (:mflags h) key)
+                      (when-let [^Class w (world c)]
+                        (some (fn [^java.lang.reflect.Method m]
+                                (and (= mname (.getName m))
+                                     (= mdesc (str "(" (apply str (map desc-of-class (.getParameterTypes m))) ")" (desc-of-class (.getReturnType m))))))
+                              (try (.getDeclaredMethods w) (catch Throwable _ nil))))))
+        super-of (fn [c] (if-let [h (prog c)] (some-> (:super h) cname) (some-> ^Class (world c) .getSuperclass .getName)))
+        ifaces-of (fn [c] (if-let [h (prog c)] (map cname (:interfaces h)) (map #(.getName ^Class %) (some-> ^Class (world c) .getInterfaces))))
+        iface? (if-let [h (prog own)] (:iface h) (some-> ^Class (world own) .isInterface))]
     (or (when-not (ctl? "jvm-lambda-decl")
-          (loop [c own]
-            (if-let [{:keys [super mflags]} (when *hier* (get *hier* c))]
-              (if (get mflags (str mname mdesc)) c (when super (recur super)))
-              (when-let [^Class w (try (Class/forName c false (.getContextClassLoader (Thread/currentThread))) (catch Throwable _ nil))]
-                (let [hit (fn [^Class k] (some (fn [^java.lang.reflect.Method m]
-                                                 (when (and (= mname (.getName m))
-                                                            (= mdesc (str "(" (apply str (map desc-of-class (.getParameterTypes m))) ")"
-                                                                          (desc-of-class (.getReturnType m)))))
-                                                   (.getName k)))
-                                               (try (.getDeclaredMethods k) (catch Throwable _ nil))))]
-                  (or (some hit (take-while some? (iterate #(.getSuperclass ^Class %) w)))
-                      (loop [todo (vec (.getInterfaces w)) seen #{}]
-                        (when-let [[^Class k & r] (seq todo)]
-                          (if (seen k) (recur (vec r) seen)
-                              (or (hit k) (recur (into (vec r) (.getInterfaces k)) (conj seen k))))))))))))
+          (let [in-ifaces (fn [start]
+                            (loop [todo (vec start) seen #{}]
+                              (when-let [[c & r] (seq todo)]
+                                (cond (seen c) (recur (vec r) seen)
+                                      (declares? c) c
+                                      :else (recur (into (vec r) (ifaces-of c)) (conj seen c))))))]
+            (if iface?
+              (in-ifaces [own])
+              ;; the control jvm-decl-class-ifaces: a class's interfaces walked after its superclasses (7245ae051c's)
+              (or (loop [c own n 0]
+                    (when (and c (< n 256))
+                      (if (declares? c) c (recur (super-of c) (inc n)))))
+                  (when (ctl? "jvm-decl-class-ifaces")
+                    (in-ifaces (take 256 (take-while some? (iterate super-of own)))))))))
         own)))
 
 (defn- lambda-refusal
@@ -2326,16 +2322,18 @@
 
 (defn- site-absent
   "The first class a LambdaMetafactory site's resolution meets that neither the program nor the host has now (class-literal-known?,
-  its internal name), or nil: the call site's type, then the static arguments in order, the interface method's type, the
-  handle's owner, the dynamic type (JVMS 5.4.3.6: each resolved before the bootstrap is invoked; pack c's unknownParam, java
-  26's NoClassDefFoundError: Nope, its cause the ClassNotFoundException). The control jvm-lambda-absent: none, as before (the
-  validation took a type it could not know)."
-  [^String desc bargs]
+  its internal name, an array's its descriptor, \"[LNope;\"), or nil: the call site's type, then the static arguments in order,
+  the interface method's type, the handle's owner and its descriptor, the dynamic type, altMetafactory's markers (dotted) and
+  bridges (JVMS 5.4.3.6: each resolved before the bootstrap is invoked; pack c's unknownParam and aa590's G5 on 7245ae051c,
+  java 26's NoClassDefFoundError: Nope, its cause the ClassNotFoundException). The control jvm-lambda-absent: none, as before
+  (the validation took a type it could not know)."
+  [^String desc bargs markers bridges]
   (when-not (ctl? "jvm-lambda-absent")
-    (let [[[_ sam-desc] [_ _ [_ owner]] [_ inst-desc]] bargs
-          refs (fn [^String d] (map second (re-seq #"L([^;]+);" d)))]
-      (some (fn [^String n] (when-not (class-literal-known? (.replace n "/" ".")) n))
-            (concat (refs desc) (refs (str sam-desc)) (when owner [(str owner)]) (refs (str inst-desc)))))))
+    (let [[[_ sam-desc] [_ _ [_ owner _ mdesc]] [_ inst-desc]] bargs
+          refs (fn [^String d] (for [[whole arr n] (re-seq #"(\[*)L([^;]+);" (str d))] [n (if (= "" arr) n whole)]))]
+      (some (fn [[^String n text]] (when-not (class-literal-known? (.replace n "/" ".")) text))
+            (concat (refs desc) (refs sam-desc) (when owner [[(str owner) (str owner)]]) (refs mdesc) (refs inst-desc)
+                    (for [m markers :let [i (.replace (str m) "." "/")]] [i i]) (mapcat refs bridges))))))
 
 (defn- lambda!
   "LambdaMetafactory's call site: an obj.closure of a lambda class of the unit's (§24.22), its region calling the
@@ -2345,12 +2343,13 @@
   later one (jvm-indy-fail), its value, never reached, null (jvm-lambda-1224: as before, the lambda lowered whatever it was,
   and failing late or never)."
   [sam-name desc bargs vs & [{:keys [markers bridges serial]}]]
-  (if-let [c (site-absent desc bargs)]
+  (if-let [c (site-absent desc bargs markers bridges)]
     ;; a class its resolution does not find: NoClassDefFoundError at the site, asked at run time (jvm-class-absent's, as an
-    ;; instruction of an absent class has it), at every execution; its value, never reached, null
+    ;; instruction of an absent class has it), at its first execution, again without its cause at every later one (jvm-site-absent;
+    ;; aa590's G5: ZbAgain's cause null); its value, never reached, null
     (do (count! "jvm.call-site metafactory of an absent class" :lowered)
         (if! (emit 'core.const [] :attrs {:datum "true"})
-             #(term 'dc.abort [(rt-call "jvm-class-absent" [(emit 'core.const [] :attrs {:class (:class *m*)}) (sconst c)])] :attrs {:tag "jvm"})
+             #(term (quote dc.abort) [(rt-call "jvm-site-absent" [(emit (quote core.const) [] :attrs {:class (:class *m*)}) (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst c)])] :attrs {:tag "jvm"})
              (fn [] nil))
         (null))
   (if (<= 1 (long (second (second bargs))) 4)
@@ -3345,9 +3344,6 @@
    ;; a80665d's G1 on d578b9eee3: a thread alive past the route's wait, its run's (thread-owners), the default list's last
    "silent-starter" {:fixture "sil-starter.ae" :entry ["Yst" "pStart" [] []] :leaves true}
    "silent-starter-next" {:fixture "sil-starter.ae" :entry ["Yst" "pNext" [] []]}
-   "silent-giver-mk" {:fixture "sil-giver.ae" :entry ["Ygx" "pMk" [] []]}
-   "silent-giver" {:fixture "sil-giver.ae" :entry ["Ygx" "pGive" [] []]}
-   "silent-giver-late" {:fixture "sil-giver.ae" :entry ["Ygx" "pWait" [] []] :late "class" :during "silent-giver"}
    "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
    ;; jvm-lambda-1224: LambdaMetafactory's validation, 41 rows (sil-lambda.ae)
    "silent-lambda" {:fixture "sil-lambda.ae" :entry ["Zl" "run" [] []]}})
@@ -4120,7 +4116,8 @@
    "jvm-lambda-absent" ["silent-lambda" "Class not found: Nope"]
    "jvm-lambda-serializable" ["silent-lambda" "serialPresent=2"]
    "jvm-thread-owner" ["silent-starter" "left over: [\"silent-starter-next\"]" ["silent-starter" "silent-starter-next"]]
-   "jvm-task-giver" ["silent-giver-late" "late: [[\"silent-giver-mk\" \"silent-giver-late\"]]" ["silent-giver-mk" "silent-giver" "silent-giver-late"]]})
+   "jvm-decl-class-ifaces" ["silent-lambda" "invokeVirtual java.util.Collection.stream"]
+   "jvm-site-again" ["silent-lambda" "absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected
