@@ -1215,7 +1215,8 @@
 ;; :layout-any (another data layout taken whatever the module observes); llvm-direct-real-1223's, on llvm-real.ll: :vlane-first (each
 ;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
 ;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll; llvm-direct-cures-1223's :fpclass-quiets (a float stored for
-;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll
+;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll; llvm-silent-1224's
+;; :sext-held (a variadic argument marked signext passed as held, zero-extended), on llvm-sext-va.ll
 (def ^:dynamic *eh-mutant* nil)
 
 (def ^:private nomatch -2147483647)
@@ -1312,6 +1313,14 @@
                 (for [[i v1] lanes :when (not (zero-sym? v1))]
                   (list 'x (lane-enode et (lane-at (list 'fp off) i ls) (opnd v1 et))))))
      off]))
+
+(defn- lane-of
+  "A shuffle mask's lane i (of the mask m): its integer, an undefined one (undef, poison: any lane, LangRef's) 0; else refused by
+  name (llvm-silent-1224, W6: any other was taken as lane 0, a hex integer's `(int \"u0x1\")` among them)."
+  [i m]
+  (cond (integer? i) (long i)
+        (zero-sym? i) 0
+        :else (no :vector "a shuffle mask's lane " (pr-str i) " in " (pr-str m))))
 
 (defn- vec-src
   "A vector operand v of type t: [STATEMENTS ADDRESS] (a constant's place filled once by the statements)."
@@ -1415,8 +1424,8 @@
                           [pa an] (vec-src a t) [pb bn] (vec-src b t)
                           ;; an undefined lane (poison, undef) taken as lane 0, as the lowering's shuffle-indices
                           ix (cond (zero-sym? m) (repeat k 0)
-                                   (and (seq? m) (= 'vector (first m))) (map (fn [[_ i]] (if (integer? i) (long i) 0)) (rest m))
-                                   (and (seq? m) (= 'splat (first m))) (repeat k (let [i (peek (second m))] (if (integer? i) (long i) 0)))
+                                   (and (seq? m) (= 'vector (first m))) (map (fn [[_ i]] (lane-of i m)) (rest m))
+                                   (and (seq? m) (= 'splat (first m))) (repeat k (lane-of (peek (second m)) m))
                                    :else (no :vector "a shuffle mask " (pr-str m)))]
                       (vec (concat pa pb (for [[j i] (map-indexed vector ix)]
                                            (put et j (if (< (long i) n) (get t an i) (get t bn (- (long i) n))))))))
@@ -1503,12 +1512,16 @@
          (or (and (global-ref? callee) (contains? setjmp-names (gname callee)))
              (and (symbol? callee) (contains? (:sj-regs @*fn*) callee))))))
 
+(declare inst-opts)
+
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
         rt (if (and (seq? ty) (= (first ty) 'fn)) (second ty) ty)
         gn (when (global-ref? callee) (gname callee))]
     (when (and (seq? callee) (= 'asm (first callee)))
       (if (and (= "" (second callee)) (= rt 'void)) nil (no :asm "inline assembly")))
+    ;; llvm-silent-1224 (R2): an operand bundle that changes what the call does (clang.arc.attachedcall, ptrauth, preallocated, ...)
+    (when-let [b (lower/unknown-bundle (:bundles (inst-opts x)))] (no :bundle "the operand bundle " (pr-str b)))
     (cond
       (and (seq? callee) (= 'asm (first callee))) []
       (and gn (str/starts-with? gn "llvm."))
@@ -1532,6 +1545,17 @@
                      :else (let [r (fold callee 'ptr)]
                              (if (= :fn (first r)) (list 'fnref (fn-ref (second r))) (no :call "a call of " (pr-str callee)))))
             as (mapv arg-node args)
+            ;; llvm-silent-1224 (W5): a variadic argument of fewer than 32 bits marked signext sign-extended, as the attribute
+            ;; asks the caller (LangRef's "Parameter Attributes"; x86-64's ABI: to 32 bits) and the lowering's does; held
+            ;; zero-extended, a printf's %d of i8 signext -1 had read 255
+            fixed (when (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2))) (count (remove #{'&} (nth ty 2))))
+            as (if (and fixed (not= *eh-mutant* :sext-held))
+                 (vec (map-indexed (fn [i an] (let [a (nth args i) w (int-bits (first a))]
+                                                (if (and (>= (long i) (long fixed)) w (< (long w) 32) (some #{:signext} a) (= 'ai (first an)))
+                                                  (list 'ai (sx w (second an)))
+                                                  an)))
+                                   as))
+                 as)
             ;; a va_list passed to libc's v* functions is its address, ci's va_list being x86-64's struct since after-tag 276, as the
             ;; lowering has it (native-runtime-1222: this gave its overflow_arg_area until then, right for the va_list ci had
             ;; before; the mutant :vlist-area still does)
@@ -2050,7 +2074,10 @@
   "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands} and, when it has any, :cdtors, the builder's shape. Refuses with
   {:direct/class CLASS}."
   [forms]
-  (let [;; a target extension type as its layout type (queue 867, the lowering's small-tails for ci: target-types-out)
+  (let [;; each hex integer literal, which repr/llvm keeps as `(int "u0x..")`, as its value, as the lowering takes it
+        ;; (llvm-silent-1224, W6 and R3: refused as an unknown constant, a switch's case a throw, a shuffle mask's lane 0)
+        forms (mapv @#'lower/hex-ints forms)
+        ;; a target extension type as its layout type (queue 867, the lowering's small-tails for ci: target-types-out)
         forms (if (some #(and (seq? %) (= 'target (first %)) (string? (second %))) (tree-seq coll? seq forms))
                 (try (mapv @#'lower/target-types-out forms)
                      (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :type (.getMessage e)) (throw e))))
@@ -2110,7 +2137,10 @@
                 narrow (no :datalayout "a pointer's index width of " (second (spec narrow)) " bits"
                            (when-not (zero? (long narrow)) (str " in address space " narrow)) " (the data layout " dl ")"))))
         _ (when (some #(= (first %) 'llvm/module-asm) forms) (or-absent :module "" #(no :asm "module asm") (fn [_ _])))
-        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
+        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))
+        ;; llvm-silent-1224 (R1): prefix data (bytes before a function's entry, LangRef's "Prefix Data") and prologue data (code run
+        ;; at its entry), which both roads dropped: refused by name
+        _ (when-let [f (lower/prefix-or-prologue forms)] (no :prefix "the prefix or prologue data of " (gname (second f))))]
     (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
       (let [unw (boolean (or *unwind-all* (unwinds? forms)))
             globals (into {}
