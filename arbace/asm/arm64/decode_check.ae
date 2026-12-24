@@ -77,7 +77,7 @@
   the field's units), a logical immediate with a bit of immr its element ignores (that bit the :enc), and its element of 2, an
   extension of X registers (UXTX), a test of bit 63 (b5) and a fixed point scale of a W register (bit 15): the bits their record
   fixes in the operand (the fixed point found by musl's libc.a, scvtf d0, w0, #2), and dsb oshnxs's CRm{1-0} (0b11, LLVM's
-  DSBnXS: the operand is the barrier's encoding, 3)."
+  DSBnXS: the operand is the barrier's encoding, 3), and a narrowing shift's immh top bit (below)."
   '[["a9bf7bfd" "STPXpre" [SP FP LR SP -2] nil]
     ["f81f0fe0" "STRXpre" [SP X0 SP -16] nil]
     ["b200f020" "ORRXri" [X0 X1 60] nil]
@@ -86,7 +86,14 @@
     ["b7f80064" "TBNZX" [X4 63 3] nil]
     ["1e42f800" "SCVTFSWDri" [D0 W0 2] nil]
     ["1e58fbe0" "FCVTZSSWDri" [W0 D31 2] nil]
-    ["d503323f" "DSBnXS" [3] nil]])
+    ["d503323f" "DSBnXS" [3] nil]
+    ;; a narrowing shift by immediate of each width, SHRN by 3 (8-, 16- and 32-bit results) and SQRSHRN2 by 6 (mach-arm64-sat-1224):
+    ;; immh's top bit, fixed in the record, is the operand's (vecshiftR16Narrow 8, R32 16, R64 32), which read N/2 too great before
+    ;; (11, 19, 35 and 14)
+    ["0f0d8420" "SHRNv8i8_shift" [D0 Q1 3] nil]
+    ["0f1d8420" "SHRNv4i16_shift" [D0 Q1 3] nil]
+    ["0f3d8420" "SHRNv2i32_shift" [D0 Q1 3] nil]
+    ["4f0a9f89" "SQRSHRNv16i8_shift" [Q9 Q9 Q28 6] nil]])
 
 (defn judge
   "A fixture's rows: [[NAME OK DETAIL] ...], the rows' then the classes'."
@@ -117,7 +124,11 @@
        ["no-logical" (judge-row ["32007c20" "ORRWri" '[W0 W1 31] nil]) "decode: 32007c20 is no instruction (operand)"]
        ["ignored-bit" (enc "ORRXri" '[X0 X1 2108]) "ORRXri's imm 2108 sets bits of immr its element ignores"]
        ["beyond" (enc "LDRXui" '[X0 X1 4096]) "LDRXui's offset 4096 is beyond its field of 12 bits"]
-       ["width-register" (enc "ADDXri" '[W0 X1 5]) "ADDXri's W0 is no register of GPR64sp"]])))
+       ["width-register" (enc "ADDXri" '[W0 X1 5]) "ADDXri's W0 is no register of GPR64sp"]
+       ;; mach-arm64-sat-1224: the decoder without vecshiftR32Narrow's fixed bit (operand-bits), as it was: SHRN's 16-bit result by 19
+       ["narrow-bit" (with-redefs-fn {#'arbace.asm.arm64.decode/operand-bits (dissoc @#'arbace.asm.arm64.decode/operand-bits "vecshiftR32Narrow")}
+                       #(judge-row ["0f1d8420" "SHRNv4i16_shift" '[D0 Q1 3] nil]))
+        "decode: 0f1d8420 is SHRNv4i16_shift [D0 Q1 19], not SHRNv4i16_shift [D0 Q1 3]"]])))
 
 (defn controls
   "[[NAME OK DETAIL] ...]: each control fails by its reason; the fixture with its first row left out loses that class."
@@ -196,12 +207,124 @@
     (doseq [w (take 10 (:differ tally))] (println (str "   DIFFERS " w)))
     (when (seq (:differ tally)) (System/exit 1))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the narrowing shifts against the outside answer, and the sweep of the operands LLVM's decoder computes (mach-arm64-sat-1224)
+
+(defn- without-narrow
+  "F run with the decoder as it was at 43745d0805: `operand-bits` without the narrowing shifts' immh top bit."
+  [f]
+  (with-redefs-fn {#'arbace.asm.arm64.decode/operand-bits
+                   (apply dissoc @#'arbace.asm.arm64.decode/operand-bits ["vecshiftR16Narrow" "vecshiftR32Narrow" "vecshiftR64Narrow"])}
+    f))
+
+(defn- narrow-row
+  "A row of test/asm/narrow-shifts-arm64.edn, [TEXT WORD RECORD OPERANDS]: nil, or why it fails: the word decoded to the record, the
+  operands and the text, the record and operands encoded to the word."
+  [[t wh insn ops]]
+  (let [w (Long/parseLong wh 16) x (d/decode-word w)]
+    (cond
+      (nil? x) (str "decode: " wh " is no instruction, not " t)
+      (not= [insn ops] [(:insn x) (:ops x)]) (str "decode: " wh " is " (:insn x) " " (pr-str (:ops x)) ", not " insn " " (pr-str ops))
+      (not= t (p/insn-text (:insn x) (:ops x))) (str "print: " wh " is " (p/insn-text (:insn x) (:ops x)) ", not " t)
+      :else (let [w2 (try (d/encode-word insn ops nil) (catch arbace.lang.ExceptionInfo e (.getMessage e)))]
+              (cond (string? w2) (str "encode: " t ": " w2) (not= w2 w) (str "encode: " t " gives " (hex8 w2) ", not " wh))))))
+
+(defn narrow
+  "The narrowing shifts' rows (FIXTURE: llvm-mc's and gas's words alike) judged both ways, then the control: the decoder as it was must
+  fail every vector one (144)."
+  [fixture]
+  (let [rows (read-string (slurp fixture))
+        bad (keep #(when-let [why (narrow-row %)] [(first %) why]) rows)
+        old (without-narrow #(count (keep narrow-row rows)))
+        vec-rows (count (filter #(str/ends-with? (nth % 2) "_shift") rows))
+        ok (= old vec-rows)]
+    (doseq [[t why] (take 20 bad)] (println (str "   FAIL narrow " t ": " why)))
+    (println (str "   " (if ok "ok  " "FAIL") " control narrow-as-before: the decoder without the narrowing entries fails " old " of the "
+                  vec-rows " vector lines"))
+    (println (str "decode-check narrow: " (count rows) " lines of llvm-mc's and gas's words, " (count bad) " failed"))
+    (when (or (seq bad) (not ok)) (System/exit 1))))
+
+(defn- sext ^long [^long v ^long b] (if (bit-test v (dec b)) (- v (bit-shift-left 1 b)) v))
+
+(defn- logical-valid?
+  "LLVM's isValidDecodeLogicalImmediate (AArch64AddressingModes.h) of the 13 bits V in SIZE."
+  [^long v ^long size]
+  (let [n (bit-and (bit-shift-right v 12) 1) imms (bit-and v 0x3f)
+        len (- 63 (Long/numberOfLeadingZeros (bit-or (bit-shift-left n 6) (bit-and (bit-not imms) 0x3f))))]
+    (and (not (and (= size 32) (= n 1))) (>= len 0)
+         (let [sz (bit-shift-left 1 len)] (not= (bit-and imms (dec sz)) (dec sz))))))
+
+(defn- llvm-operand
+  "The value LLVM 23.1.5's decoder gives an operand of the type TY whose field of W bits holds F (AArch64Disassembler.cpp's methods:
+  DecodeVecShiftR<N>Imm N - F, its Narrow N - (F | N/2), DecodeVecShiftL<N>Imm (F + N) & (N - 1), DecodeFixedPointScaleImm32
+  64 - (F | 32), its 64 64 - F, DecodeSImm<W> and DecodePairLdStInstruction's offset F sign-extended, DecodeLogicalImmInstruction F where
+  it is valid), :fail where the method refuses."
+  [^String ty ^long f ^long w]
+  (or (when-let [[_ n nar] (re-matches #"vecshiftR(\d+)(Narrow)?" ty)]
+        (let [n (Long/parseLong n)] (- n (if nar (bit-or f (quot n 2)) f))))
+      (when-let [[_ n] (re-matches #"vecshiftL(\d+)" ty)] (let [n (Long/parseLong n)] (bit-and (+ f n) (dec n))))
+      (when-let [[_ s] (re-matches #"fixedpoint_.*_i(32|64)" ty)] (- 64 (if (= s "32") (bit-or f 0x20) f)))
+      (when (str/starts-with? ty "simm") (sext f w))
+      (when-let [[_ s] (re-matches #"logical_imm(32|64)" ty)] (if (logical-valid? f (Long/parseLong s)) f :fail))))
+
+(def ^:private swept
+  "The immediate operands of the table whose LLVM class has a DecoderMethod of its own (AArch64InstrFormats.td), by their type."
+  #"vecshift[RL]\d+(Narrow)?|fixedpoint_.*|simm9|simm9s16|simm8_32b|simm8_64b|simm7s\d+|logical_imm(32|64)")
+
+(defn- sweep-of
+  "Every record with an operand of a type TYPES matches, at each value of its field (the other fields k+1, the k-th): {TYPE {KIND
+  [[RECORD F WORD] ...]}}, KIND :ok, :refused-alike, :differ, :we-accept, :we-refuse, :other-record or :not-back."
+  [types]
+  (let [ins (:insns (d/table))]
+    (reduce
+      (fn [out [ty k e]] (update-in out [ty k] (fnil conj []) e))
+      {}
+      (for [[nm r] (sort-by key ins)
+            :let [[_ value fs] (:enc r) args (concat (:outs r) (:ins r))]
+            [i [on ty]] (map-indexed vector args) :when (and (string? ty) (re-matches types ty))
+            :let [pieces (filter #(= on (first %)) fs) w (long (reduce max 0 (map (fn [[_ fr _ wd]] (+ (long fr) (long wd))) pieces)))
+                  base (reduce (fn [^long acc [k [_ _ at wd]]] (bit-or acc (bit-shift-left (bit-and (inc (long k)) (dec (bit-shift-left 1 (long wd)))) (long at))))
+                               (long value) (map-indexed vector (remove #(= on (first %)) fs)))]
+            :when (pos? w)
+            f (range (bit-shift-left 1 w))
+            :let [word (reduce (fn [^long acc [_ fr at wd]] (bit-or acc (bit-shift-left (bit-and (bit-shift-right (long f) (long fr)) (dec (bit-shift-left 1 (long wd)))) (long at))))
+                               base pieces)
+                  want (llvm-operand ty f w) x (d/decode-word word)
+                  k (cond (and (= want :fail) (nil? x)) :refused-alike
+                          (= want :fail) :we-accept
+                          (nil? x) :we-refuse
+                          (not= nm (:insn x)) :other-record
+                          :else (let [got (long (nth (:ops x) i))
+                                      ;; a logical immediate's bits of immr its element ignores are the record's :enc, not the operand's
+                                      got (if (:enc x) (bit-or got (bit-shift-right (long (:enc x)) (long (nth (first pieces) 2)))) got)
+                                      back (try (d/encode-word (:insn x) (:ops x) (:enc x)) (catch Exception _ -1))]
+                                  (cond (not= got want) :differ (not= back word) :not-back :else :ok)))]]
+        [ty k [nm f (hex8 word)]]))))
+
+(defn sweep
+  "The sweep, then its control: the narrowing classes by the decoder as it was, each of their 896 values differing."
+  []
+  (let [s (sweep-of swept)
+        bad (for [[ty m] (sort-by key s) [k es] m :when (not (#{:ok :refused-alike} k))] [ty k es])
+        old (without-narrow #(sweep-of #"vecshiftR\d+Narrow"))
+        old-differ (reduce + (map #(count (get % :differ)) (vals old)))
+        old-all (reduce + (for [m (vals old) es (vals m)] (count es)))
+        ok (and (pos? old-all) (= old-differ old-all))]
+    (doseq [[ty k es] bad] (println (str "   FAIL sweep " ty " " (name k) ": " (count es) ", the first " (pr-str (first es)))))
+    (println (str "   " (if ok "ok  " "FAIL") " control sweep-as-before: the narrowing classes by the decoder without their entries: " old-differ
+                  " of " old-all " values differ"))
+    (println (str "decode-check sweep: " (count s) " operand types, " (count (set (for [m (vals s) es (vals m) e es] (first e)))) " records, "
+                  (reduce + (for [m (vals s) es (vals m)] (count es))) " values against LLVM's decoder methods, " (reduce + (map #(count (nth % 2)) bad)) " failed"))
+    (when (or (seq bad) (not ok)) (System/exit 1))))
+
 (defn -main [verb & args]
   (case verb
     "check" (check (first args))
+    "narrow" (narrow (first args))
+    "sweep" (sweep)
     "record" (record (first args))
     "words" (words (first args) (second args))
     "corpus" (corpus (first args) (second args) (Long/parseLong (or (nth args 2 nil) "1")))
     "decode" (doseq [h args :let [w (Long/parseLong h 16) x (d/decode-word w)]]
                (println h (if x (pr-str x) (str "no instruction (" (name (d/reason w)) ")"))))
-    (do (println "usage: arbace.asm.arm64.decode-check check FIXTURE | record FIXTURE | words FIXTURE OUT | corpus ELF OUT [STEP] | decode HEX...") (System/exit 2))))
+    (do (println "usage: arbace.asm.arm64.decode-check check FIXTURE | narrow FIXTURE | sweep | record FIXTURE | words FIXTURE OUT | corpus ELF OUT [STEP] | decode HEX...") (System/exit 2))))
