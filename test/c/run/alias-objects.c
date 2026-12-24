@@ -16,6 +16,7 @@ volatile int lb = 3; extern volatile int lb1 __asm__ ("lb");
 
 int fn (int v) { return v + x; } extern int fn1 (int) __attribute__ ((alias ("fn"))); 
 static int fs (void) { return ++y; } static int fs1 (void) __attribute__ ((alias ("fs")));
+static void label (void) { lb1 = 8; printf ("%d %d\n", lb, lb1); } /* cgo's: the machine */
 int main (void)
 {
   y++; printf ("%d %d\n", x, y); x += 10; printf ("%d %d %d\n", x, y, &x == &y);
@@ -24,7 +25,7 @@ int main (void)
   l1 = 70; l2++; printf ("%ld %ld %ld\n", l, l1, l2); wd *= 2; printf ("%g %g\n", d, wd);
   ch2 = 6; ch1++; printf ("%d %d %d\n", ch, ch1, ch2); bytes[0] = 7; raw += 256; printf ("%x %d\n", raw, bytes[1]);
   printf ("%d %d\n", ci1, ci); sj = 3; si++; printf ("%d %d\n", si, sj);
-  lb1 = 8; printf ("%d %d\n", lb, lb1);
+  label ();
   printf ("%d %d %d %d\n", fn1 (1), fs1 (), fn1 == fn, x);
   return 0;
 }
