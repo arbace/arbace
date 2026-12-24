@@ -4338,9 +4338,9 @@ whether or not it stores. A failure now ends with `dmb ish` (`cas!`); the row is
   is vh-fence-1224's (§31.7), apart: an edit of jrt moves every build's key.
 
 **Litmus tests on the processor** (2026-12-24, 11:51 to 11:55 UTC; an Apple arm64 host, 8 cores, LSE and RCpc; under the big lock). The
-program is `.tmp/litmus/litmus.c` of the branch's worktree, built by ci's nodes and the native executable (`--isa arm64`): two or four
-threads meet before and after each round (`seq_cst` stores and loads of their own lines), thread 0 counts. 10^6 rounds each, the weak
-outcome's count:
+program is `tools/litmus/litmus.c`, built and run by `tools/litmus/run.sh` (a hand run on the final proofs' arm64 list, no gate step)
+through ci's nodes and the native executable (`--isa arm64`): two or four threads meet before and after each round (`seq_cst` stores
+and loads of their own lines), thread 0 counts. 10^6 rounds each, the weak outcome's count:
 
 | test | allowed by C11 | forbidden by C11 |
 |---|---|---|
@@ -4353,7 +4353,7 @@ outcome's count:
 LB's and 2+2W's controls show nothing on this processor; a relaxed access is `ldar` or `stlr`, so the allowed outcomes are not expected there.
 
 After the `a_cas` cure (12:05 UTC), the same program: every forbidden outcome 0, the controls SB 3063, MP 0 and 14, IRIW 132.
-The program and its logs are not yet rows. Go (`.tmp/litmus/golit`), SB and MP with plain
+Go (`tools/litmus/golit`, by the same script), SB and MP with plain
 accesses (the control), `sync/atomic`, and a fence of each shape between plain accesses, built by gc (10^6 rounds) and run by goi on
 stage 0 (10^5), each with LSE and with `GODEBUG=cpu.atomics=off` (gc's loop):
 
@@ -4366,6 +4366,11 @@ stage 0 (10^5), each with LSE and with `GODEBUG=cpu.atomics=off` (gc's loop):
 
 The window of the `Add` fence without LSE does not show on this processor in 10^6 rounds; the cure stands on the Arm ARM's text. goi's
 controls show nothing: its interpreter's own work between two accesses of the program orders them.
+
+`tools/litmus/run.sh` itself (12:24 to 12:26 UTC, 103 s, 2.6 GB at the native build): C's 27 tests, every forbidden outcome 0, the
+controls SB 4216, MP 0 and 142 with the data read first, IRIW 140; gc's, with LSE and without it, SB plain 692598 and 683193, MP plain
+10565 and 1495, every fence's shape 0, and `mp-ld` 0 and 0: the reader's fence an atomic load alone (Unsafe's `loadFence` before
+vh-fence-1224), allowed by the model, not shown on this processor.
 
 Not run: Java through j2g (a whole build; its accesses are the Go atomic types and `VhFence` above), ci, cirun, cf2g and the loader's images
 (one thread at a time), goi-aot (gc's code again), C++ through LLVM's direct emission (its atomics are the same nodes).
