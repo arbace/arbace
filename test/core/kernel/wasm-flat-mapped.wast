@@ -6,6 +6,8 @@
 ;;regs  loop
 ;;mapped  arm64 w1$f1 x15 x4 x3 d24 d25 d26 d27 d28 d29 d30 d31
 ;;mapped  arm64 w1$f0 x15 x4 x3 d24 d25 d26 d27 d28 d29 d30 d31
+;;mapped  amd64 w1$f1 r15 rdi xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14
+;;mapped  amd64 w1$f0 r15 rdi xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14
 (module $M
   (tag $o (param i32))
   (global $sinki (mut i64) (i64.const 0))
