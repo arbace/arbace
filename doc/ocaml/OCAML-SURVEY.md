@@ -5675,3 +5675,11 @@ crop's other steps are native and never needed OCaml.
   `roundtrip --reader helper --cmi samples`, `corpus check --host` and `ocamllex-check --host` pass with `/usr/lib/ocaml` and `/usr/bin/ocaml*`
   hidden by a private mount namespace (the system's OCaml in effect removed), and strace of an ocdump build shows no read under
   `/usr/lib/ocaml` or `/usr/bin/ocaml*`.
+
+## The empty array is one block (managed-left-1224, 2026-12-24)
+
+`[||] == [||]` is true in OCaml: an array without elements is `Atom(0)` (runtime/array.c), and ocamlc 5.5.0 prints true. oi made a new block for each,
+and so the core, whose lowering calls oi's `MakeArray`; so did the runtime of the Java forms (`jdk/ocaml/ocaml/rt`). Now there is one: `atom0`
+(`ext_array.ae`), returned by `MakeArray`, the array primitives, a constant block without fields and `input_value`; `Rt/EMPTY` in the Java runtime.
+Row: `data_test.ae`, five ways to make one (`bin/oi test`; it fails with a new block in `emptyArray`). The Java runtime was checked by hand at `Rt/makeArray`,
+`caml_array_sub` and `caml_make_vect`; no program was run on it. Not looked at: the externals that build a block of a list they gathered (`Unix.environment` ...).
