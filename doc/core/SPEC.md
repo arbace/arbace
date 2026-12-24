@@ -2537,9 +2537,10 @@ The rules without a control of their own: returnaddress (0 at every call site co
 torture modules, judged by llvmi's judge, are its check), the target type's layout (a mutant that drops it refuses the fixture),
 the va_list's 24 bytes (ee.Interpreter.test-interp-variable-arguments's run).
 
-**Known limits, not fixed here.** A float's signaling NaN is quieted by ci's widened float (a float held as a double: the
-store as f32 converts it), so `is.fpclass` on a float sees a quiet NaN where LLVM sees a signaling one; no corpus module asks
-it (cpp.runtime.library asks 504, the finite classes). An alias has its function's address on both paths since C's link takes an
+**Known limits, not fixed here.** A float's signaling NaN stays signaling in ci's widened float since op-fcv-1223 (crt's
+F32ToF64 and F64ToF32, the store as f32 among them), so `is.fpclass` on a float sees it as LLVM does (llvm-direct-cures-1223
+corrects this sentence, which said it was quieted; llvm-intrin.ll's rows hold it, §59); no corpus module asks it
+(cpp.runtime.library asks 504, the finite classes). An alias has its function's address on both paths since C's link takes an
 alias for its target (item 281, doc/c/SPEC.md; the emission hands it `:alias`), as gcc and LLVM do; before it had an id of its own,
 and llvm-misc.ll, written then, does not compare them.
 
@@ -36405,9 +36406,10 @@ are built as recommended, not ruled by the user.
 
 - **The census** (`bin/core-kernel llvm-direct-census IRDIR`; the verb `arbace.kernel.llvm.emit census`): each module of each
   configuration emitted whole, then each of its functions alone, the module's other definitions made declarations, so a
-  refusal of one function does not hide another's; emission only. Its limits (a reader's C1 and C2): a refusal of the module's
-  own (a global's constant, its data layout) is charged to every function and hides their own, and of one function's several
-  refusals only the first is counted, as the emission stops at it. The table `test/core/kernel/llvm-direct-census.tsv` holds per
+  refusal of one function does not hide another's; emission only. Its limits (a reader's C1 to C3): a global's refusal (its
+  constant) is charged to every function and hides their own, the data layout's to each function whose copy observes it; and
+  of one function's several refusals only the first is counted, as the emission stops at it. The table
+  `test/core/kernel/llvm-direct-census.tsv` holds per
   configuration the modules and functions and how many were emitted, and every refusal by its text with the functions it names
   (seconds written, never compared; `--record` writes it). Before this branch, at x86_64 -O2: six modules refused, by four
   names: `llvm.usub.sat.v8i32` (zlib's fill_window and slide_hash, direct/vector), the result of ptrtoaddr (zlib's gz_avail,
@@ -36438,7 +36440,55 @@ are built as recommended, not ruled by the user.
   where llubi gives `gi 5`, now refused (`llvm-dl-index-last.ll`); `p0:64:64:64:32-p:64:64:64:64` was refused where llubi
   gives `gi 4294967301`, now emitted and run on ci and the evaluator to that line (`llvm-dl-index64.ll`); `p1:64:64:64:32`
   with a getelementptr on `ptr addrspace(1)` was emitted where llubi gives `a1 5`, now refused, "in address space 1"
-  (`llvm-dl-index-as1.ll`). The two refused are required refused, and layout-any emits them.
+  (`llvm-dl-index-as1.ll`). The two refused are required refused, and layout-any emits them. Its second review (each failing
+  first): the check read every pointer type among a getelementptr's operands, the source element type's too, so
+  `getelementptr ptr, ptr addrspace(1) %b, i64 %i` under `p:64:64:64:32-p1:64:64:64:64` was refused where llubi gives
+  34359738408 (D2d); it reads the base's address space alone now, and `llvm-dl-index-base.ll` runs on ci and the evaluator to
+  that line. And the checks ran only on a layout other than the expected one, while clang's own x86-64 layout gives address
+  spaces 270 and 271 32-bit pointers (`p270:32:32-p271:32:32`, __ptr32's), whose index is 32 bits wide too: a getelementptr
+  on `ptr addrspace(270)` gives `a1 5` in llubi, a load of one reads 4 bytes (AS1), and the emission sized every pointer 8
+  bytes and computed at 64. Now an address space other than 0 that the module names, in a pointer type or an `:addrspace` attribute (a global's, a function's, a call's), whose
+  pointers are not 64 bits wide is refused under any layout, the expected one included, direct/datalayout ("a pointer of 32
+  bits in address space 270"): `llvm-as270-gep.ll` and `llvm-as270-load.ll`, required refused, layout-any emitting them
+  (address space 272, `p272:64:64`, stays emitted; address space 0's size is layout-neutral?'s). Built as recommended, not
+  ruled by the user.
+  An address space named by an attribute alone, a global's `addrspace(270)`, a function's `define … addrspace(270)` or a call's
+  `call addrspace(270)` (ad027's reading): every use of such a value is typed `ptr addrspace(270)` and was refused already, so
+  nothing ran wrong; the check reads the forms' `:addrspace N` too now, and `llvm-as270-attr.ll` (all three, valid to llvm-as
+  23.1.5) is required refused, layout-any emitting it.
+- **A float's signaling NaN, E2** (from §13.13's known limits, which said ci's widened float quieted it and is.fpclass answered
+  quiet): false since op-fcv-1223, and the sentence is corrected. llubi 23.1.5 and the emission, on ci and the evaluator, agree on
+  a float sNaN by bitcast from i32 0x7fa00000, by a load, as a constant argument, through a function's argument, fneg, fabs,
+  select, phi, an alloca's store and load and copysign, and on a double's, each asked masks 1, 2 and 3; crt's F32ToF64 and
+  F64ToF32 and the flat road's `fst` f32 (fround) keep a NaN signaling. llvm-intrin.ll holds it now (each class and union of a
+  float sNaN as a constant argument, by a load and by a select: `f 1 a`), its control `fpclass-quiets` (the float stored through
+  crt's FConv32, the old quieting store), and llvm-misc.ll on all three roads (masks 1, 2 and 3 by a load, an argument and a
+  select), the composed one's is.fpclass of masks 1 and 2 calling `__builtin_issignaling`, which ci builds now (doc/c/SPEC.md;
+  C's link had refused it by name, and composed-side dropped the refusal: it is a bar problem by its class and message now,
+  `llvm-composed-link.ll` requiring __builtin_powi, llvm.powi's on the composed path, named). Two side findings, cured: LLVM 23 prints a NaN
+  constant by its payload, `+snan(0x200000)` and `+nan(0x1)` (the fraction less the quiet bit), which fp-bits refused
+  (direct/float); it reads them now, a float's as the double ci holds it, and `llvm-fp-spell.ll` holds them with `+qnan`,
+  `-qnan`, `+inf` and `-inf` by their bits on all three roads. And the composed path wrote a float NaN constant as a double's
+  `__builtin_nans` converted to float, which quiets it (the bar named it, "bytes unread", the direct emission's image right);
+  arbace.cpp.lower's fp-lit writes it as the float's own builtin with its payload: llvm-misc.ll's global `@snan`, read back by
+  its bits (`snan 7fa00000`), was `(float)__builtin_nans("0x4000000000000")` at the base, now `__builtin_nansf("0x200000")`.
+  The bar's image read a float's bits through the host's conversion, which quiets a signaling NaN, and could not read a NaN's
+  negation (C's builder does not fold it): it reads both now, so llvm-misc.ll and llvm-fp-spell.ll pass the bar byte for byte.
+  A float constant a float cannot hold (ad027's reading) is refused by name on both roads, direct/float and the composed path's
+  lowering float-format, where fp-lit had cut it silently: by a double's 16 hex digits, `float 0x7FF4000000000001` (a NaN's
+  low 29 bits not 0; LLVM 23's lexer refuses an inexact hex form, "floating point constant invalid for type", a finite one too),
+  and `float +nan(0x400000)`, a payload of 23 bits, which the direct road refused already and fp-lit handed to `__builtin_nanf`.
+  LLVM 23's parser takes that one and cuts the payload to the float's 22 bits (llvm-dis prints `+qnan`; `+snan(0x0)` becomes
+  `+snan(0x200000)`), a cut neither road follows: refused, named. `llvm-fp-float-hex.ll` and `llvm-fp-float-spell.ll`, each
+  required refused by both (the composed one by arbace.llvm.run's lower-list). A decimal is not refused for being inexact
+  (a80665d's F1 on dc97890544, which refused it, and so 19 constants of six torture modules, tx-O0.930614-2 among the sample's
+  recorded passes): LLVM 23's parser converts it at the float type, rounded once to nearest ("permit inexact literals"; clang
+  writes 0.8f as `8.000000e-01`), and both roads do so now, never by way of a double (the parent's direct road held the
+  decimal's own double for a float, 0.8, its fpext 3fe999999999999a). One that overflows to an infinity or underflows to 0 is
+  refused by name on both, as LLVM refuses it ("floating-point constant overflowed type", "underflowed"):
+  `llvm-fp-float-dec.ll` (0.8, 0.1 by its hex form, and 1.000000059604644785390625, above a tie, 0x3f800001) runs on all three
+  roads to llubi's output, `llvm-fp-float-over.ll` (3.5e+38) and `llvm-fp-float-under.ll` (1.0e-46) required refused by both.
+  Built as recommended, not ruled by the user.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.
