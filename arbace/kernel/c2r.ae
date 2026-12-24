@@ -42,7 +42,7 @@
       types align the struct beyond its fields; a field read `c2r_get_S__f(x.c2r_bf_N)` and written `x.c2r_bf_N = c2r_set_S__f(x.c2r_bf_N, v)`,
       pure accessors on the run's bytes by value (little-endian, masked, a signed field sign-extended; no reference), an
       assignment's or update's value the field read back; a constant initializer packed at translation, another through the
-      setters; gcc's N-bit fields computed at their own width (nbit-op), a union's bit-field not yet;
+      setters; gcc's N-bit fields computed at their own width (own-op), a union's bit-field not yet;
     - GNU vectors (ci's builder's CS320 (a)): a vector type `#[repr(C, align(N))] struct c2r_Vec_T { v: [T; L] }`, N the
       checker's size and alignment, held by its layout line; each operator a helper printed once (vec_STEM_OP: + - * as
       wrapping_*, / and % c2r_rt's on the promoted lanes, shifts on the promoted lanes, & | ^ ~ unary -, the comparisons' lanes
@@ -1567,54 +1567,21 @@
                           {:e (list 'as (list h (:e (conv a w)) (:e (conv b w))) t) :t t :fx (fx a b)}))
       :else {:e (apply list (rust-op h) (pair-e a b)) :t t :fx (fx a b)})))
 
-(def ^:private ^:dynamic *nbits* nil) ; arbace.kernel.cfacts/nbit-types' of the function printed, where a bit-field wider than int is
-
-(defn- nbit-op
-  "The type [N signed?] of gcc's own the operation op is computed at (facts/nbit-types), nil where it is the unit's. C2R_FAULT
-  nbit-wide: never (the declared type's 64 bits)."
-  [op]
-  (when (and *nbits* (not (fault? "nbit-wide")))
-    (let [w ((:op *nbits*) op)]
-      (when (= :unknown w) (machine! :bit-field "a bit-field of gcc's N-bit type beside an operand of no type told"))
-      w)))
+(defn- own-op
+  "The bit-field's own type [N SIGNED] that the operation op gives a value of (cstruct/own-of: the checker's rule), or by kk (:c.op-own) is
+  computed at; nil where the unit's type is it. C2R_FAULT nbit-wide: never (the declared type's 64 bits)."
+  [op & [kk]]
+  (when-not (fault? "nbit-wide") (if kk (kk (attrs op)) (cs/own-of (attrs op)))))
 
 (defn- nbit-wrap
-  "v, of Rust type t (u64 or i64), reduced to gcc's N-bit type w (nil, or 64 bits: v) as t holds it: its high bits cleared, or its sign
-  bit's."
+  "v, of the integer Rust type t, reduced to the bit-field's own type w (nil, or as wide as t: v) as t holds it: its high bits cleared, or
+  its sign bit's."
   [v t [n sg :as w]]
-  (cond (or (nil? w) (= 64 n)) v
-        (some? (:c v)) (lit (wrap-n (facts/wrap-bits (:c v) n sg) t) t)
-        (and sg (= 'u64 t)) (conv (nbit-wrap (conv v 'i64) 'i64 w) t) ; (an arithmetic shift)
-        sg {:e (let [k (- 64 (long n))] (list '>> (list '<< (guess-e v) k) k)) :t t :fx (:fx v)}
-        :else {:e (list '& (guess-e v) (unchecked-dec (bit-shift-left 1 (long n)))) :t t :fx (:fx v)}))
-
-(defn- nbit-holds?
-  "Whether a value of gcc's type a, as its 64 bits, is its conversion to the type w (no bit to clear)."
-  [a [n sg]]
-  (boolean (and (vector? a) (let [[m sm] a] (or (and (= m n) (= sm sg)) (and (< (long m) (long n)) (or (= sm sg) (not sm))))))))
-
-(defn- nbit-t "The Rust type an operation at w is computed in." [w] (if (second w) 'i64 'u64))
-
-(defn- nbit-src
-  "v, the value of the unit's result r, in the signedness of gcc's type of it where the type it goes to, t, shows it (a floating one's,
-  128 bits): `(double) (l - s.b)` of a long l is signed, the unit's unsigned long is not."
-  [v r t]
-  (let [w (when (and *nbits* (#{'u64 'i64} (:t v)) (not (#{'u64 'i64} t)) (not (fault? "nbit-wide"))) ((:of *nbits*) r))]
-    (if (and (vector? w) (nth w 2 nil)) (conv v (nbit-t w)) v)))
-
-(defn- nbit-args
-  "The operands vs (results rs of the unit) of an operation computed at w, of the Rust type nbit-t."
-  [vs rs w]
-  (mapv (fn [v r] (let [x (conv v (nbit-t w))] (if (and (nil? (:c v)) (nbit-holds? ((:of *nbits*) r) w)) x (nbit-wrap x (nbit-t w) w)))) vs rs))
-
-(defn- nbit-binary
-  "binary at gcc's type w of an operation on a wide bit-field (nil: as binary): + - * & | ^ and << wrapped at N bits (the low bits are
-  the operands'), / and % of the operands so wrapped, >> of a value already so; / % >> in w's signedness, t's or not."
-  [h a b t w rs]
-  (cond (nil? w) (binary h a b t)
-        (#{'/ '%} h) (let [[a b] (nbit-args [a b] rs w)] (conv (binary h a b (nbit-t w)) t))
-        (= '>> h) (conv (binary h (conv a (nbit-t w)) b (nbit-t w)) t)
-        :else (nbit-wrap (binary h a b t) t w)))
+  (let [[bits] (when (and w (int-t? t)) (int-info t))]
+    (cond (or (nil? bits) (>= (long n) (long bits))) v
+          (some? (:c v)) (lit (wrap-n (facts/wrap-bits (:c v) n sg) t) t)
+          sg {:e (let [k (- (long bits) (long n))] (list '>> (list '<< (guess-e v) k) k)) :t t :fx (:fx v)}
+          :else {:e (list '& (guess-e v) (let [m (.subtract (.shiftLeft BigInteger/ONE (int n)) BigInteger/ONE)] (if (< (.bitLength m) 64) (.longValue m) (bigint m)))) :t t :fx (:fx v)})))
 
 (defn- negate [v t]
   (cond
@@ -2860,11 +2827,12 @@
               :else
               (let [ot (if (:c.op-type a) (scalar-t (:c.op-type a)) (if (or (float-t? rt) (f80-t? rt)) rt (if (< (long (first (int-info rt))) 32) 'i32 rt)))
                     one (if (f80-t? ot) (f80-of 1 nil) (lit (if (float-t? ot) 1.0 1) ot))
-                    v (if v (if (#{'<< '>>} oh) v (conv (nbit-src v (second (operands op)) ot) ot)) one)]
-                ;; (at gcc's N-bit type / and % alone show it: the store keeps the low bits of any other)
-                (let [w (when (#{'/ '%} oh) (nbit-op op)) ot (if w (nbit-t w) ot)
-                      [c v] (if w [(nbit-wrap (conv cur ot) ot w) (nbit-wrap (conv v ot) ot w)] [(conv cur ot) v])]
-                  (conv (binary oh c v ot) rt bool?))))]
+                    v (if v (if (#{'<< '>>} oh) v (conv v ot)) one)]
+                ;; (at a bit-field's own type / and % alone show it, and a _Bool's test: the store keeps the low bits of any other)
+                (let [w (own-op op :c.op-own)
+                      n (binary oh (nbit-wrap (conv cur ot) ot (when (#{'/ '%} oh) w)) v ot)]
+                  ;; (an object of a bit-field's own type, `typeof (s.b + 0) x`: its low bits)
+                  (nbit-wrap (conv (if bool? (nbit-wrap n ot w) n) rt bool?) rt (when-not (:bit p) (own-op op))))))]
     (if-not used
       {:stmt (set-form p (:e new))}
       (if post?
@@ -3843,6 +3811,7 @@
       "place.compound-lit" (compound-lit op args)
       "flat.string" (string-value op)
       "flat.load" (let [p (first args)]
+                    (if (:cval p) (:cval p)
                     (cond (:fnval p) (dissoc p :fnval)
                           ;; a vector loaded only to be indexed: its place, for its lane's (place.index)
                           (and (:p p) (vec-t? (place-r p)) (not (:bit p))
@@ -3850,7 +3819,7 @@
                           {:vplace p}
                           ;; (an aggregate's place kept for a held argument: hold-args)
                           (:p p) (cond-> (read-place p) (and (struct-t? (place-r p)) (not (:rvalue p))) (assoc :from p))
-                          :else (machine! :pointer "a load of no place")))
+                          :else (machine! :pointer "a load of no place"))))
       "num.conv" (let [v (first args)]
                    (cond
                      (f80-folded a args) (f80-folded a args)
@@ -3870,7 +3839,7 @@
                      ;; (cplx-bin: a real operand stays real, ci's carith)
                      (and (:implicit a) (cplx-t? (scalar-t (:c.type a))) (not (cplx-t? (:t v))) (not (int-t? (:cplx (scalar-t (:c.type a))))))
                      (let [r (conv v (scalar-t (:c.type a)))] (assoc r :real-op v :real-e (:e r)))
-                     :else (let [t (scalar-t (:c.type a))] (conv (nbit-src v (first (operands op)) t) t (bool-c? (:c.type a))))))
+                     :else (let [t (scalar-t (:c.type a))] (nbit-wrap (conv v t (bool-c? (:c.type a))) t (own-op op)))))
       "num.arith" (let [[x y] args
                         h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))
                         t (scalar-t (:c.type a))]
@@ -3886,16 +3855,16 @@
                           ;; C2R_FAULT nan-static: the run time's)
                           (let [v (cs/undatum (:value a))] (and (float-t? t) (float? v) (Double/isNaN (double v)) (not (fault? "nan-static"))))
                           (lit (cs/undatum (:value a)) t)
-                          :else (nbit-binary h x y t (nbit-op op) (operands op))))
+                          :else (nbit-wrap (binary h x y t) t (when-not (#{'% '>>} h) (own-op op)))))
       "num.unary" (let [[x] args h (un (:c.head a)) t (scalar-t (:c.type a))]
                     (if (cplx-t? t)
                       (cplx-unary h (conv x t) t)
                     (case (if (vec-t? t) [:vec h] h)
                       ([:vec -] [:vec bit-not]) (vec-unary h (vec-operand x t))
                       [:vec +] (vec-operand x t)
-                      - (nbit-wrap (negate (to-int x t) t) t (nbit-op op))
+                      - (nbit-wrap (negate (to-int x t) t) t (own-op op))
                       + x
-                      bit-not (if (some? (:c x)) (lit (wrap-n (.not (biginteger (:c x))) t) t) (nbit-wrap {:e (list '! (:e (to-int x t))) :t t :fx (:fx x)} t (nbit-op op)))
+                      bit-not (nbit-wrap (if (some? (:c x)) (lit (wrap-n (.not (biginteger (:c x))) t) t) {:e (list '! (:e (to-int x t))) :t t :fx (:fx x)}) t (own-op op))
                       (machine! :operator (str "unary " h)))))
       "num.not" (let [[x] args]
                   (cond
@@ -3920,7 +3889,7 @@
                           {:e (list h (addr-form x) (addr-form y)) :t 'bool :fx (fx x y)})))
                     (or (ptr-t? (:t x)) (ptr-t? (:t y)))
                     {:e (list h (addr-form x) (addr-form y)) :t 'bool :fx (fx x y)}
-                    :else (let [w (nbit-op op) [x y] (if w (nbit-args [x y] (operands op) w) [x y])] (cmp-value h x y (cond-> a w (assoc :c.op-type {:k (if (second w) :long :ulong)}))))))
+                    :else (cmp-value h x y a)))
       ;; C's a && b && c is one operation, a region for each operand after the first (cstruct; cgo's scf.and)
       ("scf.and" "scf.or") (let [[x] args
                                 h (if (= n "scf.and") '&& '||)]
@@ -3940,15 +3909,11 @@
                  ;; (K3-S7) a constant one in a static's initializer (`= IS_ENABLED(X) ? 1 << 17 : 0`): the checker's value
                  (if (and (nil? (:cname @*f*)) (integer? k) (int-t? t) (not (fault? "static-cond")))
                    (lit k t)
-                 ;; (an arm wider than gcc's N-bit type of the two: `c ? s.b : -1`)
-                 (nbit-wrap {:e (list 'if (cnd c) (:e v1) (list 'else (:e v2))) :t t :fx (fx c v1 v2)} t
-                            (when-let [w (nbit-op op)]
-                              (when-not (every? #(nbit-holds? ((:of *nbits*) (first (operands (peek (region-ops %))))) w) (regions op)) w)))))
+                 {:e (list 'if (cnd c) (:e v1) (list 'else (:e v2))) :t t :fx (fx c v1 v2)}))
       "scf.elvis" (let [[x] args t (scalar-t (:c.type a))
                         [s2 v2] (value-of-region (first (regions op)))
                         tmp (fresh! "t")
-                        x (conv x t)
-                        _ (when (nbit-op op) (machine! :bit-field "a bit-field of gcc's N-bit type under ?:'s short form"))]
+                        x (conv x t)]
                     {:e (list 'do (list 'let tmp (untyped-e x)) (list 'if (cnd {:e tmp :t t}) tmp (list 'else (fn-e (block-expr s2 (conv v2 t))))))
                      :t t :fx true})
       "scf.comma" (let [rs (regions op)
@@ -4165,7 +4130,7 @@
            (:c v)))))
 
 (defn- case-pats
-  "A group's labels as patterns of Rust type t, or :default. w: gcc's N-bit type of the switch's value (nbit-sel), which the constants
+  "A group's labels as patterns of Rust type t, or :default. w: the bit-field's own type of the switch's value (cstruct's :c.op-own), which the constants
   are converted to (c-typeck.cc's c_add_case_label: `case -1` of an unsigned 40-bit field is its greatest value)."
   [labels t w]
   (vec (for [l labels]
@@ -4185,10 +4150,6 @@
   (cond (= 'bool t) 'i32
         (and (contains? '#{i8 u8 i16 u16} t) (let [[bits s] (int-info t)] (facts/switch-promoted? bits s (mapcat case-consts (remove #(= "scf.default" (oname %)) labels))))) 'i32
         :else t))
-
-(defn- nbit-sel "The type [N signed?] of a switch's value that a bit-field wider than int had a part in, else nil." [op]
-  (when (and *nbits* (not (fault? "nbit-wide")))
-    (let [w ((:of *nbits*) (first (operands op)))] (when (and (vector? w) (nth w 2 nil)) w))))
 
 (defn- switch-stmts [op]
   (let [[x] (mapv take-val (operands op))
@@ -4211,7 +4172,7 @@
                   :when (and v (contains? decls v) (not= i (get decls v)))]
             (machine! :switch-scope "a declaration of one case named in another"))
         S (label! "s")
-        pats (mapv #(case-pats (first %) t (nbit-sel op)) groups)
+        pats (mapv #(case-pats (first %) t (own-op op :c.op-own)) groups)
         jump-end? #(contains? #{"scf.break" "scf.continue" "core.return" "cf.br"} (some-> (last %) oname))
         clean (every? (fn [[_ body]] (jump-end? body)) (butlast groups))
         sel (if (some? (:c x)) (lit-form (:c x) t) (guess-e x))
@@ -4539,13 +4500,18 @@
   (let [a (attrs op)
         t (:c.type a)
         r (rtype t)
+        ;; a bit-field's own type's (`(u40){-1}`): its value reduced to it
+        int? (and (int-t? r) (not (bool-c? t))) ; (a _Bool's is v != 0: init-value)
+        args (if (and int? (own-op op)) (mapv #(nbit-wrap (conv % r) r (own-op op)) args) args)
         x (init-list op args 2)
-        init (init-value t r x)]
+        init (init-value t r x)
+        ;; an integer's of one constant is that constant when read (`((unsigned long long){-1}) + 1`: a method asks a typed literal)
+        cval (when (and int? (= 1 (count args))) (let [v (conv (first args) r)] (when (and (integer? (:c v)) (not (:fx v))) v)))]
     (if (every? #(= "flat.load" (first %)) (get *cons* (first (results op))))
       ;; (K3-S7) of constants, in a static's initializer (GNU's, the kernel's `(spinlock_t) { .. }`): its literal is constant
       (if (and (nil? (:cname @*f*)) (const-init? x) (not (fault? "static-literal")))
         {:p (init-value t r (bare-addrs x)) :t t :r r :rvalue true :cconst true}
-        (cond-> {:p init :t t :r r :rvalue true :fx (fx-in? x)}
+        (cond-> {:p init :t t :r r :rvalue true :fx (fx-in? x)} cval (assoc :cval cval)
           ;; (SPEC §15.20) of constants in a function too: a block-scope static's initializer (a rate limit's lock)
           (and (const-init? x) (not (fault? "static-literal"))) (assoc :cconst true)))
       (if-let [s (static-lit op t r x)]
@@ -5299,7 +5265,7 @@
                          ls (mapv (fn [_] (dlabel!)) cases)
                          Lb (dlabel!)
                          _ (swap! *f* update :dcases into (map (fn [c l] [(:id (k/op-opts c)) l]) cases ls))
-                         pats (mapv #(first (case-pats [%] t (nbit-sel op))) cases)
+                         pats (mapv #(first (case-pats [%] t (own-op op :c.op-own))) cases)
                          dflt (some (fn [[p l]] (when (= :default p) l)) (map vector pats ls))
                          sel (cond (nil? (:c x)) (guess-e x) (= t 'i32) (lit-form (:c x) t) :else (typed-lit x)) ; (typed: switch-stmts)
                          m (apply list 'match sel (concat (for [[p l] (map vector pats ls) :when (not= :default p)] (list '=> p (list 'c2r$goto l)))
@@ -5501,8 +5467,7 @@
                               (str "the nested function " name "'s name defined twice, a file-scope object's or its owner's local's "
                                    "(one Rust item a name, rustc's E0428 or E0618): not yet, until c2r renames it"))
               nil)]
-      (binding [*nbits* (when (:nbits? *p*) (facts/nbit-types (facts/walk op) (fold-heads op)))
-                *f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
+      (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
                                    :fname (str (get (:rname *p*) name)) :cname name
                                    :folds (fold-heads op) :ret rt :ret-bool (and (not void?) (bool-c? ret))
@@ -7195,7 +7160,7 @@
                                                                     (and (contains? ga "weak") (not (contains? ga "alias"))
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
-                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :nbits? (boolean (some #(some (fn [m] (and (:bits m) (> (long (:bits m)) 32))) (:members %)) (filter map? (vals recs)))) :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
+                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
