@@ -1290,6 +1290,22 @@ of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses 
 `test/cpp/selftest/silent-defaults.sh` link `silent/rt-stub.c`, whose `__cxa_throw` aborts: a throw, and a cleanup run as one
 unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 4`, `caught 5`, `end`).
 
+**Jumps and constexpr variables (cpp-goto-1224; `test/cpp/selftest/silent/jumps`, `jump-*`, `constexpr-*`, and `checker-right/` goto-*, against
+g++ 15.2).** The code generator does not ask the checker, so it refuses by itself, by sema's `jump-refusals` on the analyzed body: a goto
+or a case label past an initialized variable ([stmt.dcl]/3), into a try block or a handler ([except.pre]/2), a constexpr if's
+substatement or a statement expression, and a goto to a label that is not there. All had been taken, `goto L; S s; L: ;` destroying an s
+never constructed. An initialization is vacuous when there is none and the class has a trivial default constructor; its destructor need not be trivial
+(CWG 2256, g++.dg's init/goto4.C; clang++ 23 refuses the jump, g++ 15.2 that past an array of such a class, as both compilers and
+as is done here, `jump-dtor-array`): the object is destroyed at its scope's end (`jump-vacuous`); when the function returns that object
+in place, the flag its destruction asks is made false on entry too, the jump passing the declaration's store (`jump-returned`, `jump-returned-case`). The
+checker had its rule on the tree (diag.ae's `jumps`), which misses `S s;` and a range-for's variable: sema adds those, a template's specialization's at the label too. A
+goto out of a statement expression in a variable's own initializer may pass that variable, as both compilers have it.
+A constexpr variable whose initializer is not folded is evaluated once more for the reason (`constexpr-refusal`): refused when the
+evaluation met an operation that surely makes it no constant, a throw, a division by zero, an overflow or a wide shift, a subscript out of
+bounds, a call of a function the program wrote without constexpr, a run-time local's value; any other failure is the evaluator's own limit
+and the variable is initialized at run time, as before. Open, silent in the code generator: a `static_assert` that fails, which it never
+evaluates, and a label twice in the discarded branches of a template's constexpr if (g++ refuses, `E` in both branches).
+
 **noreturn in cpp-dead-case-1224.** The code generator reads a standard `[[noreturn]]` as it reads GNU's noreturn: a direct call of
 such a function ends its block with `unreachable`, as clang's EmitCall writes it, and ends a constant switch's case. A virtual call
 does not, whichever the spelling, since its overrider may return: g++ 15.2 prints `40` and `43` for
@@ -1473,6 +1489,20 @@ cast of an omitted bound whose braces are elided, "an array's braced functional 
 `decltype((y))` of an init-capture is the member's non-const lvalue, which clang++ makes const in a lambda not mutable (no row);
 a closure's own names (`$_N`) keep their template arguments' type-constraints and requires-clauses (`Tk5Small`, `Q...`), which
 clang++ leaves out: internal, no link depends on them. Built as recommended, not ruled by the user.
+
+**a58e's second reading of cpp-headers-7-1224.** Its silent fault, cured in the code generator, the checker unchanged: (i) an
+array prvalue keeps its elements' qualifiers ([expr.type]/2 adjusts a prvalue of a non-class, non-array type alone), so (h)'s
+temporary array of const elements, `CI3{1, 2, 3}` of `using CI3 = const int[3]` and `(const int[3]){1, 2, 3}`, is not
+reference-compatible with `int (&&)[3]` ([dcl.init.ref]/4): no conversion to such a parameter, `o(const int (&)[3])` called
+over `o(int (&&)[3])` (`hdr7-array-const-rvalue`, the third line of a58e's q1, both compilers' "3 3"; before, "4 4"), a sole
+`o(int (&&)[3])` no viable function (`hdr7-array-const-rvalue-sole`, refused by name), and `int (&&r)[3] = CI3{1, 2, 3};` no
+binding, "an array from an expression" (`hdr7-array-const-rvalue-bind`), those two the standard's reading, the compilers not
+yet run on them. Limits, by name, older than the branch: a fold over `sizeof(T)` in an alias template's argument, `K<(sizeof(T)
++ ...)>` in a parameter's type, is mangled `1KIXstDpT_EE` where both compilers write `1KIXfrplstT_EE` (two units naming it do
+not link); a member template's `requires (sizeof(A) == 4)` of its class's parameter A names A S2_, the compilers' T_; refused:
+`sizeof...(T) == 2` in an alias template's argument, "no viable function among 0", `H h{I3{1, 2, 3}, 4}` of a member `const I3
+&r`, "conversion from" the pointer "to" the array, and `[x = x * 2](auto t) -> decltype(x + t)`, "a dependent decltype's
+variable x". Built as recommended, not ruled by the user.
 
 **Enumerations over bool** (cpp-enum-bool-1224). A value cast to `enum E : bool` is first converted to bool ([expr.static.cast]/10, CWG 2338): `(E)2` and
 `(E)256` are true, as clang++ 23.1.5 has them. g++ 15.2 keeps the low bit, and the code generator had done so too, while its constant evaluation said 1. A floating

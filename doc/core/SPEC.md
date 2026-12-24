@@ -36945,7 +36945,8 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   a constructor of the same parameters of each class on its way, not of the last alone (`inherited-constructor-rules.cpp`). It is noexcept when the base's is and the initializations of the other
   bases and members are, [except.spec]/8 (`inheriting-noexcept.cpp`).
 - **A member of a member template's partial specialization** is defined outside its class by the arguments it writes (`partial-specialization-members.cpp`); an inline static member without
-  an initializer is defined and default-initialized (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`), and
+  an initializer is defined and default-initialized, and one defined `inline` outside its class is one object over the files,
+  `inline constexpr partial_ordering partial_ordering::less(...)`, where two files that name it had not linked (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`), and
   the C that the IR is lowered to gives an argument on the stack its alignment and keeps one of 16 bytes or less there (`va-arg-overaligned.cpp`, right through gcc; ci lays
   variadic arguments every 8 bytes from a multiple of 16, unpadded, so the core's roads refuse one that this misplaces, class `va-align`: a long double, an `__int128` or a class
   aligned at 16 or more, in LLVM's IR and in that C; `llvm-va-align.ll`, and `llvm-va-align-ok.ll` of ones laid right. C's own `va_arg` reads ci's layout); a class
@@ -37008,6 +37009,7 @@ functional cast is tried as static_cast first; one that binds nothing is reinter
 The temporary is copy-initialized ([dcl.init.ref]/5.4.1; cpp-ref-cast-2-1224, `ref-cast-2.cpp`, silent/ref-cast-unbound): an explicit constructor makes
 none, so `(const Q &)i` reads i's bytes and `static_cast<const Q &>(i)` is refused, as in both compilers. A conversion function to a reference to
 function binds too, and the object's volatile counts in the choice: `operator int() const` before `const volatile`'s, std::atomic's two.
+A conversion function's object of a class derived from the reference's is bound as its base ([dcl.init.ref]/5.3.2, `ref-cast-derived.cpp`), in declarations and calls too.
 
 **A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
 enclosing lambda with it: `sizeof([=] { return x; })` had been 1.

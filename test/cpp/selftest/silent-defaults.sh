@@ -25,6 +25,7 @@
 # cpp-headers-7-1224: hdr7-fold-* (folds in a dependent decltype of a function template's signature) with NAME.names, the mangled names
 # of the program's definitions but main's, sorted, as g++ 15.2 and clang++ 23 name them (alike, main's runs): a name no other unit
 # could link to is silent here, the program's own calls naming it alike.
+# cpp-loud-1224: NAME.ci-refused, a program generated whose lowered C, right through gcc, ci's build refuses naming that text (abi-int128-va).
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
@@ -72,6 +73,11 @@ for n in $names; do
   fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
   "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
+  if [ -f "$d/$n.ci-refused" ]; then
+    if [ "$st" != 0 ] && [ ! -s "$w/out" ] && grep -qF "$(cat "$d/$n.ci-refused")" "$w/err"; then ok "$n: generated, and refused by name by ci ($(cat "$d/$n.ci-refused"))"
+    else bad "$n: ci does not refuse it as $(cat "$d/$n.ci-refused") (status $st)"; fi
+    continue
+  fi
   if [ "$st" = 0 ] && cmp -s "$w/out" "$d/$n.out"; then ok "$n: status 0, the references' output"
   else bad "$n: status $st, $(diff "$w/out" "$d/$n.out" | grep '^[<>]' | head -4 | tr '\n' ' ') $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/err" | tail -1)"; fi
 done
