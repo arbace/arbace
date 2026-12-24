@@ -1288,6 +1288,17 @@ with GNU's noreturn, template/pr34938-1.C's), and template.ae's noret-check! wou
 qualifiers, a member defined out of its class judged by the class's: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
 declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1) is given (cpp-small-1224).
 
+**The checker's own checks and right programs (cpp-checker-own-1224; `test/cpp/selftest/checker-own/`, o01 the right programs, o02 their
+wrong neighbours, against g++ 15.2 and clang++).** A member defined outside a partial specialization ([temp.spec.partial.member]/1) is
+that specialization's: the parser keeps each partial specialization by its arguments, their parameters by position, and its head's
+constraints, and finds it again by the member's qualifier, so the member's body, its parameters and its redefinitions are judged in the
+right class. A member of a partial specialization of a member template, `A<P>::M<Q *>::g`, is generated too
+(`silent/partial-members`); of one whose arguments name the outer template's parameters, or of a template within it, it is refused by name.
+Explicit specializations are told apart by their values' types and by names and addresses (`f<1>`, `f<1u>`, `f<&a>`, `f<&b>`). A
+`decltype(f)` of a function declares a function to the redefinition and friend rules too; an object's class specialized only partially is
+not incomplete; members differing in their requires-clauses do not conflict by their return types; a requires-expression in a template
+assigns nothing; an empty case range holds no value; a word in a comment is no specifier.
+
 **Function types by another road (cpp-decltype-function-1224).** A declarator whose type is a function type by another road than a
 function declarator of its own declares a function ([dcl.fct]/16), as g++ and clang++ make it: `decltype(f) g;` of a function f
 ([dcl.type.decltype]/1.3), a typedef or an alias of a function type or of such a decltype (`F g;`, `using A = decltype(nf); A g;`),
