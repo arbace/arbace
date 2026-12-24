@@ -36649,7 +36649,7 @@ complete-class context's (a member's body, a friend's, a default member initiali
 through functions and closures; a class local to a function or a closure has the point its declaration is analyzed at, for its members' bodies, default member
 initializers and default arguments alike (`point-of-evaluation-5.cpp`); a template's instance has none, but a constexpr or `auto` function's, which is instantiated where it is asked and
 keeps that position. A class only declared at the place has no layout there, refused as incomplete; one whose definition is under way there, at a
-static member's initializer in it, is incomplete too, but has its bases and members (`point-of-evaluation-6.cpp`). **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
+static member's initializer in it, is incomplete too, but has its bases and the members declared before it (`point-of-evaluation-6.cpp`, `members-before.cpp`). **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
 instantiation, not at the definition: `template <class T> int g() { return a((B *)0); }` before B's definition gives 1 for 2.
 
 **Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `requirements-answered-3.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
