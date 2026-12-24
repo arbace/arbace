@@ -328,6 +328,9 @@
 (def ^:const OFF 16)
 ;; true while a function-like macro's `(` is looked for in the lines to come (look-for-paren): no directive is passed
 (def ^:const LOOK 17)
+;; the names of function-like macros that stay names in the stream, a HashSet of [FILE OFFSET NAME] (kept!), for the readers: such a name
+;; before a `(` is printed parenthesized, or the print's preprocessor takes the macro
+(def ^:const KEPT 18)
 
 (def ^:private marked
   "The pragmas that change what a program means and are no preprocessor's: marked in the stream."
@@ -751,7 +754,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Expansion (cc's expand and subst; [1] Spinellis, pp. 1-3)
 
-(declare args-fault macro-pragma! look-for-paren push-operator! pragma-line parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
+(declare args-fault macro-pragma! look-for-paren kept! painted! push-operator! pragma-line parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
 
 (def ^:dynamic *paste-at*
   "Arbace: the invocation's macro name token while its replacement list is substituted: where gcc places a pasting error
@@ -830,8 +833,8 @@
             ;; (in a directive an identifier as any other, gcc.dg/cpp/_Pragma1.c: its control line pushed over the #if's own entry had the
             ;; #if evaluated for ever)
             (and (= s "_Pragma") (not eval) (not (user-macro? c s))) (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
-            (.-hs t) (when (= (ret) ::more) (recur ts))
-            (.contains ^HashSet (slot c OFF) s) (do (.add w (lex/with-hs t true)) (when-not outer (recur ts)))
+            (.-hs t) (do (when outer (painted! c ts t s)) (when (= (ret) ::more) (recur ts)))
+            (.contains ^HashSet (slot c OFF) s) (do (when outer (painted! c ts t s)) (.add w (lex/with-hs t true)) (when-not outer (recur ts)))
             :else
             (let [m (macro c t s)]
               (cond
@@ -866,7 +869,20 @@
                                   sub (binding [*paste-at* t] (subst c eval m (:rl m) (:params m) args []))]
                               (ts-enter ts (mapv #(lex/with-pos % t) sub) s (slot c OFF))
                               (recur ts)))))
-                    (when (= (ret) ::more) (recur ts))))))))))))
+                    (do (when outer (kept! c t s)) (when (= (ret) ::more) (recur ts)))))))))))))
+
+(defn- kept! "The name `s` of the token `t` noted as one the stream keeps (KEPT)." [^Cpp c ^Tok t s]
+  (when-let [^CFile f (.-pf t)] (.add ^HashSet (slot c KEPT) [(.-name f) (.-po t) s])))
+
+(defn- painted!
+  "kept! for a name `t` met while its macro was off, a function-like macro's, unless a `(` of the same expansion follows it: the
+  invocation's text holds both."
+  [^Cpp c ts ^Tok t s]
+  (when-let [m (.get ^HashMap (.-macros c) (mkey s))]
+    (when (:fn m)
+      (let [[^Tok t2] (look-for-paren c ts)]
+        (when-not (and (= (.-ch t2) \() (identical? (.-pf t2) (.-pf t)) (= (.-po t2) (.-po t)))
+          (kept! c t s))))))
 
 (defn- look-for-paren
   "ts-peek-non-blank for the `(` of a function-like macro's name: a directive between them, or an included file's end, ends the look, and
@@ -2714,11 +2730,12 @@
 ;; The stream (cpp.rune, cpp.shift, tokenizer.token; cc's Preprocess)
 
 (defn- new-cpp ^Cpp [cfg sources ^String main]
-  (let [o (object-array 18)]
+  (let [o (object-array 19)]
     (aset o SOURCES sources)
     (aset o PRAGMAS (ArrayList.))
     (aset o MARKS (ArrayList.))
     (aset o OFF (HashSet.))
+    (aset o KEPT (HashSet.))
     (aset o DEPTH (Long/valueOf 0))
     (aset o MAIN main)
     (aset o EOFLINE lex/eof-tok)
@@ -2768,6 +2785,7 @@
         (if (:panic (ex-data e)) (do (.add ^ArrayList (.-warns c) (str "panic: " (ex-message e))) (slot! c CLOSED :panic)) (throw e))))
     {:tokens (vec out) :errors (vec (.-errs c)) :warnings (vec (.-warns c)) :layer (vec (.-layer c))
      :panic (= (slot c CLOSED) :panic)
+     :kept (slot c KEPT) ; the function-like macros' names left names, [FILE OFFSET NAME]
      ;; queue 540: the stream's last token is the one cc's shift returned after a failed #include (or #embed) closed the stream,
      ;; the first after the directive's line, which cc keeps and clang's fatal error does not (arbace.repr.cpp.native drops it)
      :closed-token (aget closed-tok 0)}))
@@ -2813,6 +2831,7 @@
         last (object-array 1)]
     {:errors (.-errs c)
      :layer (.-layer c) ; Arbace (C3b): the directives the converter places
+     :kept (slot c KEPT) ; the function-like macros' names left names, [FILE OFFSET NAME] (c-pp-context-1224)
      ;; queue 157: the entry the stream is in (the index in the layer of the current file's enter record, nil in the main file), which
      ;; the parser asks at each token
      :entry (fn [] (when-let [^Included i (slot c INCLUDED)] (.-entry i)))

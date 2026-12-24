@@ -2325,7 +2325,8 @@ reads the resource.
   replaced. The look for a function-like macro's `(` passes new-lines, but no directive and no end of an included file: the name before
   one is no invocation. Such a callee is printed parenthesized, as CS82 (b)'s: `(W)(4)`, and `(G)(4)`, `(H (1))(4)` where another
   macro's invocation gave the name, for the print has the directive elsewhere or not at all. The same reader reads C++'s sources
-  (arbace.repr.cpp), and its converter writes `W` so too, `G` where the text loses a conditional line.
+  (arbace.repr.cpp), and its converter writes `W` so too, `G` where the text loses a conditional line. The
+  preprocessor says which names these are (its `:kept`), wherever the macro was defined; a name painted in a header's macro too.
 
 ### 9.5 Errors
 
