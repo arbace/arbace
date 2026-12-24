@@ -30540,22 +30540,23 @@ Ruled: core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-
 core-kernel-llvm-sample and core-units-managed are :essential (gate-left-1222). CLAUDE.md's list of the essential gate's core and
 doc/LAYOUT.md's copy name them; claude-md holds both to test/gate/steps.edn.
 
-**DECISION CS6 (built as recommended, not ruled): one chain, core-light.** The seven run one after another in a chain of their
-own, beside core-samples', not as seven chains at once: together about 7 minutes on the VM, one stage 0 process at a time
-beside the other chains (the memory lane admits each by its :mem-gib). core-cstruct-units-sample needs core-kernel-cstruct-sample, and the planner requires an
-essential step's essential need in its own chain, so the two share it in any case. The full steps that need one of them
+**DECISION CS6 (the coordinator's, 2026-12-24, after the measurement below): three chains beside core-samples'.** core-light-kernel
+(core-kernel), core-light-llvm (core-kernel-llvm-sample, core-units-managed) and core-light (core-kernel-cstruct-sample,
+core-flat-sample, core-flat-compile-sample, core-cstruct-units-sample); the memory lane admits each step by its :mem-gib. First built as one
+chain, which was 1110 s here and not the 7 minutes it was approved by. core-cstruct-units-sample needs core-kernel-cstruct-sample, and
+the planner requires an essential step's essential need in its own chain. The full steps that need one of the seven
 (core-kernel-cstruct, -musl, core-kernel-cgo-sample, core-kernel-c2r-sample, core-kernel-llvm and its chain, core-kernel-flat)
 keep their chains; core-kernel-cgo-sample's and core-kernel-c2r-sample's `:start-after core-kernel-cstruct-sample` are dropped, as
 core-js's and core-wasm's were with CS1: the essential phase ends before the full one starts.
 
 | step | command | time on arm64 | peak | :mem-gib |
 |---|---|---|---|---|
-| core-kernel | `bin/repr-mlir corpus src && bin/core-kernel all` | MEASURED: 272 s (98 s recorded before) | 2.96 GiB | 3 (2.5 before) |
+| core-kernel | `bin/repr-mlir corpus src && bin/core-kernel all` | MEASURED: 272 s (98 s recorded before) | 2.96 GiB | 3.5 (2.5 before) |
 | core-kernel-cstruct-sample | `cstruct-sample` | MEASURED: 24 s | 1.15 GiB | 2 |
 | core-cstruct-units-sample | `cstruct-sample --units` | MEASURED: 21 s | 1.24 GiB | 2 |
-| core-flat-sample | `flat-sample` (tools/flatrun's build kept) | MEASURED: 47 s | 1.02 GiB | 3 (main's, rehearsal-1223) |
+| core-flat-sample | `flat-sample` (tools/flatrun's build kept) | MEASURED: 47 s | 1.02 GiB | 3.5 |
 | core-flat-compile-sample | `flat-compile-sample` | MEASURED: 4.3 s | 0.76 GiB | 1.5 |
-| core-kernel-llvm-sample | `llvm-sample` | MEASURED (the VM, 2026-12-16): 26 s | 1.8 GB | 3 (2 before) |
+| core-kernel-llvm-sample | `llvm-sample` | MEASURED (the VM, 2026-12-16): 26 s | 1.8 GB | 3.5 (2 before) |
 | core-units-managed | `units managed` | MEASURED (the VM, 2026-12-18): 14 s | about 3.5 GiB | 4 |
 
 The five measured on the VM (arm64, stage 0) on 2026-12-22, 21:37:27-21:43:35 UTC, one after another under heavy-lock and
@@ -30564,8 +30565,9 @@ musl's forms (ci_musl_hold), whose preparation may fetch. A cold tools/flatrun b
 
 All seven again on amd64 (the host, 2026-12-23, c78e02b6ad), one after another under heavy-lock, GOMAXPROCS 4, at a load of 31 to 39
 on 64 cores, each with status 0: core-kernel 408 s, core-kernel-cstruct-sample 69 s, core-cstruct-units-sample 82 s, core-flat-sample 157 s,
-core-flat-compile-sample 6 s, core-kernel-llvm-sample 318 s (peak 2.7 GiB, so its :mem-gib is 3), core-units-managed 70 s: 1110 s,
-18.5 minutes, not the 7 above, and more than the essential gate's budget of 900 s (:essential-s). Not measured on a quiet host.
+core-flat-compile-sample 6 s, core-kernel-llvm-sample 318 s, core-units-managed 70 s: 1110 s. By chain: 408, 388 and 314 s, which
+assumes that the three do not slow each other: NOT ESTABLISHED (they have not run at once), nor has a quiet host been measured. The three whose
+largest process reached 2.7 GiB (core-kernel, core-kernel-llvm-sample, core-flat-sample) declare 3.5 GiB, 1.1 times that rounded up.
 
 ## 38. Provenance across the stages (core-prov-1222)
 
