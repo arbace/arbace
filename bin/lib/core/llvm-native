@@ -37,6 +37,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/core/named.bash" || exit 1
 . "$root/bin/lib/budget-run.bash"   # budget_run: the runs' timeouts (leftovers-1222 row 33)
+. "$root/bin/lib/core/native-floor" || exit 1   # nf_stated: the functions a run left to the evaluator, by name (native-refused-count-1224)
 . "$root/bin/lib/core/regs-premise"   # a fixture's premise of registers mapped (unwind-loops-1224)
 cd "$root" || exit 1
 lw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/llvm-native} th=${CORE_KERNEL_THREADS:-1} jobs=${CORE_KERNEL_JOBS:-2} rc=0
@@ -134,7 +135,11 @@ fi
 "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
 if [ -z "$only" ] && [ -z "$corpora" ]; then only=$root/test/core/kernel/llvm-native-sample.txt; fi
 # the names read as named_unjudged reads them, a note after `#` no expectation (judges-named-1223's review, F11)
-if [ -n "$only" ]; then named_list "$only" > "$lw/only"; sed 's/#.*//' "$only" | awk 'NF > 1 { i = $1; w = $2; $1 = $2 = ""; sub(/^ +/, ""); print i "\t" w "\t" $0 }' > "$lw/expect"; else : > "$lw/expect"; fi
+# a line ID not-native:VERDICT N (NAME: WHY; ...) ... the functions its run leaves whole to the evaluator, by name (nf_stated;
+# native-refused-count-1224): a row states none unless it says so
+if [ -n "$only" ]; then named_list "$only" > "$lw/only"; sed 's/#.*//' "$only" | awk 'NF > 1 && $2 !~ /^not-native:/ { i = $1; w = $2; $1 = $2 = ""; sub(/^ +/, ""); print i "\t" w "\t" $0 }' > "$lw/expect"
+  sed 's/#.*//' "$only" | awk 'NF > 1 && $2 ~ /^not-native:/ { i = $1; $1 = ""; sub(/^ +/, ""); sub(/ +$/, ""); print i "\t" $0 }' > "$lw/stated"
+else : > "$lw/expect"; : > "$lw/stated"; fi
 # the modules: llvmi's by its packs, a fixture (fixture:NAME, test/core/kernel/NAME.ll), a Rust program (rust:NAME)
 : > "$lw/modules.tsv"
 if [ -n "$corpora" ] || grep -qv '^\(rust\|fixture\|cpp\|rust-std\|rust-pack\):' "$lw/only"; then
@@ -231,6 +236,14 @@ for side in eval native; do
     > "$lw/$side/judge.out" 2>&1 || rc=1
   echo "core.kernel llvm-native: $side, by llvmi's judge:"; sed 's/^/   /' "$lw/$side/judge.out"
 done
+# ln_left ID REPORT: REPORT's functions left whole to the evaluator held to ID's statement in the list (none when it states none):
+# nothing when held, else why and status 1. The row and its control (llvm-native-controls) judge by it; ln_said ID the statement,
+# as the row's ok line says it
+ln_left() {
+  local s; s=$(awk -F'\t' -v i="$1" '$1 == i { print substr($0, index($0, "\t") + 1); exit }' "$lw/stated")
+  s=$(nf_stated "$2" "$s") || { echo "$s"; return 1; }
+}
+ln_said() { local s; s=$(awk -F'\t' -v i="$1" '$1 == i { print substr($0, index($0, "\t") + 1); exit }' "$lw/stated"); echo "${s:-none left to the evaluator}"; }
 # each native run against the evaluator's (status, output, error output), and a Rust program's or a fixture's against its own record
 while IFS= read -r id; do
   prem= e=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/eval/all.tsv") n=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/native/all.tsv")
@@ -270,9 +283,12 @@ while IFS= read -r id; do
       fi ;;
   esac
   # past the case, whose branches may say ok of their own
+  # the functions the run left whole to the evaluator (the emitter's refusals, the loader's, an entry's), each by name, none but
+  # those the list states (native-refused-count-1224: the output is the evaluator's all the same, so nothing else tells them)
+  l=$(ln_left "$id" "$lw/nodes/$id.report") || v=$l
   [ "$(head -1 "$lw/nodes/$id.report" | cut -f3)" = sealed ] || v="its image not loaded by its seal"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(cut -f1 <<< "$n")" "$fns" "$steps" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/eval/all.tsv")" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/native/all.tsv")" >> "$lw/native.tsv"
-  if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps${prem:+; its premise: $prem}"; else echo "   FAIL $id: $v"; rc=1; fi
+  if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps, $(ln_said "$id")${prem:+; its premise: $prem}"; else echo "   FAIL $id: $v"; rc=1; fi
 done < "$lw/ok.txt"
 # a fixture's premise broken (unwind-loops-1224): its unit emitted again with the mapping's lists cut to one register each
 # (--regs-narrow), whose image the premise must refuse (regs_premise's 1: its 2, no ;mapped line for the processor or one without
