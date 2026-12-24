@@ -410,24 +410,27 @@
 
 (declare compatible?)
 
+(defn- promoted "The unqualified type `p` after the default argument promotions, as gcc's check of an old-style parameter makes them." [p]
+  (let [p (unq p)] (case (:k p) (:bool :char :schar :uchar :short :ushort) t-int :float t-double p)))
+
+(defn- atomic-as? [p q] (= (contains? (quals p) :atomic) (contains? (quals q) :atomic)))
+
 (defn- self-promoting?
   "Whether the prototype `t` agrees with a declarator without one (C17 6.7.6.3p15; gcc's self_promoting_args_p): no ellipsis, and no
   parameter the default argument promotions change; and with the parameters of `old`, an old-style definition's, promoted."
   [t old]
-  (let [narrow #{:bool :char :schar :uchar :short :ushort}
-        promoted (fn [p] (let [p (unq p)] (cond (narrow (:k p)) t-int (= :float (:k p)) t-double :else p)))]
-    (and (not (:variadic t))
-         (not-any? #(or (= :float (:k (unq %))) (narrow (:k (unq %)))) (:params t))
-         (or (empty? (:params old))
-             (and (= (count (:params t)) (count (:params old))) (not-any? #(contains? (quals %) :atomic) (concat (:params t) (:params old)))
-                  (every? true? (map #(compatible? (unq %1) (promoted %2)) (:params t) (:params old))))))))
+  (and (not (:variadic t))
+       (not-any? #(#{:float :bool :char :schar :uchar :short :ushort} (:k (unq %))) (:params t))
+       (or (empty? (:params old))
+           (and (= (count (:params t)) (count (:params old))) (not-any? #(contains? (quals %) :atomic) (concat (:params t) (:params old)))
+                (every? true? (map #(compatible? (unq %1) (promoted %2)) (:params t) (:params old)))))))
 
 (defn- old-style-as?
-  "Whether the old-style definition `d` has the parameters of the prototype `t` that stands before it, as they are written (GNU's
-  `int f (float); int f (x) float x; {}`)."
+  "Whether the old-style definition `d` has the parameters of the prototype `t` that stands before it, each as it is written or promoted
+  (GNU's `int f (float, int); int f (x, y) float x; char y; {}`)."
   [t d]
   (and (seq (:params d)) (= (count (:params t)) (count (:params d)))
-       (every? true? (map #(and (= (contains? (quals %1) :atomic) (contains? (quals %2) :atomic)) (compatible? (unq %1) (unq %2))) (:params t) (:params d)))))
+       (every? true? (map #(and (atomic-as? %1 %2) (or (compatible? (unq %1) (unq %2)) (compatible? (unq %1) (promoted %2)))) (:params t) (:params d)))))
 
 (defn compatible?
   "Type compatibility (6.2.7), qualifiers compared."
