@@ -1091,3 +1091,17 @@ trait Tr<'a> { fn t(&self) {} }
 fn g(h: &dyn Fn(&dyn Tr) -> &u8) {} //~ E0106
 fn k(h: fn(Box<dyn Tr>) -> &u8) {}
 fn main() {}
+//# a29f-q-gatbind
+// rf: lines
+#![allow(warnings)]
+pub trait Parse { type Out<'s>; fn parse<'s>(&self, s: &'s str) -> Self::Out<'s>; }
+pub fn count<P>(p: &P) -> usize where P: for<'s> Parse<Out<'s> = Vec<&'s str>> { p.parse("a b").len() }
+trait P2 { type Out; } fn main() {}
+//# a29f-q-gatbind2
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+pub trait Parse { type Out<'s>; fn parse<'s>(&self, s: &'s str) -> Self::Out<'s>; }
+pub fn count<P>(p: &P) -> usize where P: for<'s> Parse<Out<'s> = Vec<&'s str>> { p.parse("a b").len() }
+trait P2 { type Out; } fn main() {}
+fn w<P: for<'s> P2<Out = &'s str>>(p: P) {} //~ E0582
