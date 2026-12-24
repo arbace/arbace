@@ -9,11 +9,12 @@
 
   A definition alone holds nothing of where it stands:
   - what it uses of the others it names: :uses [NAME ...], its block's parameters %0 ... in that order, its own values numbered after them, by rank;
-  - Scheme's constants are its own, :consts [TEXT ...], a :k and a :checked an index in them; a constant two definitions share stays with the
-    program, [:shared TEXT] (a gensym's its name; [:shared TEXT K] the K-th of the text);
+  - Scheme's constants it uses are its own, :consts [TEXT ...] by first appearance, a :k and a :checked an index in them. Whether another
+    definition uses the same one is the link's to say, so that a definition does not move when another starts or stops sharing;
   - its place in the letrec (the write's :init) is the program's;
   - a number a front counted through the program (an OCaml identifier's stamp area_1004, a static exit's label, a Scheme gensym's g26) is its rank
-    among the definition's own.
+    among the definition's own. It is an identity, not a value, as a value's number is: which one, the base says. A string, a symbol and a
+    character are values, their text left as it is; so is a psyntax mark (g$26, in a library's :info and its macros alone), which reads as a symbol.
   The rest, its base, is what join puts back: {:own [[N COUNT] ...] :stamps [N ...] :labels [N ...] :uids [N ...] :consts [[I N] ...]}."
   (:require [arbace.kernel :as k]
             [arbace.string :as str])
@@ -118,7 +119,7 @@
             "core.nop" (recur [] [] 0 (next xs) (conj out {:ops cur :exports exports}))
             (recur cur exports left (next xs) out)))))))
 
-(def ^:private anonymous #{"dummy" "*match*"})
+(def ^:private anonymous "The names a front gives a binding for an expression: psyntax's (a program's own `dummy` is taken for one too), OCaml's (no identifier)." {:scheme "dummy" :ocaml "*match*"})
 
 (defn- uniq "Names made unique: a repeat [NAME ... K]." [names]
   (let [n (HashMap.)] (mapv (fn [nm] (let [c (inc (long (.getOrDefault n nm 0)))] (.put n nm c) (if (= 1 c) nm (conj nm c)))) names)))
@@ -126,11 +127,11 @@
 (defn- named
   "The groups with their names: a definition by its first export's, each export its own; an expression [BEFORE :then], BEFORE the last definition
   that has a name; the last [:body]. A name met again [NAME K]."
-  [gs]
+  [crop gs]
   (let [flat (loop [gs gs before "" out []]
                (if (empty? gs)
                  out
-                 (let [es (:exports (first gs)) nm (ffirst es) anon? (or (nil? nm) (anonymous nm))]
+                 (let [es (:exports (first gs)) nm (ffirst es) anon? (or (nil? nm) (= nm (anonymous crop)))]
                    (recur (rest gs) (if anon? before nm)
                           (conj out (cond (empty? (rest gs)) [[:body]]
                                           anon? (into [[before :then]] (map (fn [[x]] [x]) (rest es)))
@@ -151,11 +152,12 @@
 
 (defn- map-counted
   "Operation op with every number its crop's front counted through the program made (f FAMILY N): OCaml's stamps (the N of NAME_N under name-keys, but for
-  a unit's own operations, whose names are globals) and static exits' labels, Scheme's gensyms (#{NAME gN}, a mark's g$N, a :uid's gN)."
+  a unit's own operations, whose names are globals) and static exits' labels, Scheme's gensyms (a constant's #{NAME gN}, a :uid's gN)."
   [crop op f]
   (letfn [(stamped [v] (walk (fn [s] (if-let [[_ a n] (when (string? s) (re-matches #"(.*)_(0|[1-9][0-9]*)" s))] (str a "_" (f :stamps (Long/parseLong n))) s)) v))
-          (gens [s] (str/replace (str/replace s #"(#\{[^\s{}]+ g)(0|[1-9][0-9]*)(?=\})" (fn [[_ a n]] (str a (f :uids (Long/parseLong n)))))
-                                 #"(g\$)(0|[1-9][0-9]*)" (fn [[_ a n]] (str a (f :uids (Long/parseLong n))))))
+          ;; a gensym of a constant's text, past its strings, its |symbols| and its characters
+          (gens [s] (str/replace s #"(\"(?:[^\"\\]|\\.)*\"|\|(?:[^|\\]|\\.)*\||#\\.)|(#\{[^\s{}\"|]+ g)(0|[1-9][0-9]*)(?=\})"
+                                 (fn [[all lit a n]] (if lit all (str a (f :uids (Long/parseLong n)))))))
           (ocaml [o a] (into {} (map (fn [[kk v]] [kk (cond (and (name-keys kk) (not (str/starts-with? (str (nm-of o)) "unit."))) (stamped v)
                                                              (and (= :label kk) (integer? v)) (f :labels v)
                                                              (= :labels kk) (mapv #(f :labels %) v)
@@ -201,11 +203,9 @@
                                                                  v)])
                                               (k/op-pairs o)))))]
     (o! op)))
-(defn- consts-of [op] (let [s (java.util.TreeSet.)] (map-consts (fn [i] (.add s i) i) op) (vec s)))
-(defn- runs "Ascending numbers as [[START N] ...]." [xs]
+(defn- consts-of "The constants op refers to, by first appearance." [op] (let [s (java.util.LinkedHashSet.)] (map-consts (fn [i] (.add s i) i) op) (vec s)))
+(defn- runs "Numbers as [[START N] ...], a run of each one after the one before." [xs]
   (reduce (fn [out x] (let [[s n] (peek out)] (if (and s (= x (+ (long s) (long n)))) (conj (pop out) [s (inc (long n))]) (conj out [x 1])))) [] xs))
-(defn- shared-names "The names of the program's constants TEXTS, by their order." [texts]
-  (uniq (mapv (fn [t] [:shared (if-let [[_ a] (re-matches #"#\{([^\s{}]+) g(?:0|[1-9][0-9]*)\}" t)] a t)]) texts)))
 (defn- unruns [rs] (vec (mapcat (fn [[s n]] (range s (+ (long s) (long n)))) rs)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -233,7 +233,7 @@
         (case (min 3 (count gs))
           0 {:whole :unnamed}
           (1 2) {:whole :one-definition}
-          (let [gs (named gs)
+          (let [gs (named crop gs)
                 defs (mapv #(results (:ops %)) gs)
                 owner (HashMap.) _ (doseq [g gs [nm v] (:exports g)] (.put owner (first (vparse v)) nm))
                 all (reduce into #{} defs)
@@ -244,29 +244,25 @@
                     shell (in-scope op at (constantly []))
                     sown (vec (sort (results [shell]))) srank (into {} (map-indexed (fn [j v] [v j]) sown))
                     shell (with-values srank shell)
-                    ;; who refers to each constant: one definition, or the program
-                    refs (HashMap.)
-                    _ (when consts
-                        (doseq [[i g] (map-indexed vector gs) c (consts-of (region-op 0 (:ops g) {}))] (.put refs c (if (.containsKey refs c) :shared i)))
-                        (doseq [c (consts-of shell)] (.put refs c :shared)))
-                    kept (when consts (filterv #(not (integer? (.get refs %))) (range (count consts))))
-                    shared (when consts (into {} (map-indexed (fn [j c] [c j]) kept)))
-                    snames (when consts (shared-names (mapv #(nth consts %) kept)))
+                    ;; the program's own constants: those its shell refers to, and those no definition does
+                    mine (when consts (mapv #(consts-of (region-op 0 (:ops %) {})) gs))
+                    kept (when consts (let [own (set (consts-of shell)) theirs (reduce into #{} mine)] (filterv #(or (own %) (not (theirs %))) (range (count consts)))))
                     [shell sb] (ranked crop (if consts
-                                              (let [s (map-consts shared shell)] (with-pairs s :attrs (assoc (attrs s) :consts (mapv #(nth consts %) kept))))
+                                              (let [ix (into {} (map-indexed (fn [j c] [c j]) kept)) s (map-consts ix shell)]
+                                                (with-pairs s :attrs (assoc (attrs s) :consts (mapv #(nth consts %) kept))))
                                               shell))]
-                {:shell shell :shell-base (assoc sb :own (runs sown)) :at at
+                {:shell shell :shell-base (cond-> (assoc sb :own (runs sown)) (seq kept) (assoc :consts (runs kept))) :at at
                  :defs (vec (map-indexed
                               (fn [i {:keys [name ops]}]
                                 (let [us (nth uses i) n (count us) own (vec (sort (nth defs i))) rank (into {} (map-indexed (fn [j v] [v (+ n (long j))]) own))
                                       un (into {} (map-indexed (fn [j v] [v j]) us))
                                       ops (with-values (fn [v] (or (un v) (rank v) (refuse "a definition uses %" v ", which nothing defines"))) ops)
                                       ops (if consts (at-init (constantly 0) ops) ops)
-                                      mine (when consts (filterv #(= i (.get refs %)) (consts-of (region-op 0 ops {}))))
+                                      mine (when consts (nth mine i))
                                       ci (into {} (map-indexed (fn [j c] [c j]) mine))
                                       at (cond-> {} (seq us) (assoc :uses (mapv #(.get owner %) us)) (seq mine) (assoc :consts (mapv #(nth consts %) mine)))
                                       o (region-op n ops at)
-                                      o (if consts (map-consts #(or (ci %) (nth snames (shared %))) o) o)
+                                      o (if consts (map-consts ci o) o)
                                       [o rb] (ranked crop o)]
                                   {:name name :op o :base (cond-> (assoc rb :own (runs own)) (seq mine) (assoc :consts (runs mine)))}))
                               gs))})))))
@@ -293,7 +289,7 @@
                          (let [ds (pop gs)] (vec (concat (map (comp first :ops) ds) (mapcat (comp rest :ops) ds) (:ops (peek gs)))))
                          (vec (mapcat :ops gs))))
         ;; the names the operations give, by which the uses are found
-        gs (named (or (groups crop (:letrec (attrs scope)) (order back)) (refuse "link: the definitions' operations are not a program's")))
+        gs (named crop (or (groups crop (:letrec (attrs scope)) (order back)) (refuse "link: the definitions' operations are not a program's")))
         _ (when-not (= (mapv :name gs) (mapv :given back)) (refuse "link: the definitions' operations give other names than their units'"))
         by (into {} (for [g gs [nm v] (:exports g)] [nm v]))
         whole (walk (fn [y] (if-let [u (when (symbol? y) (:use (meta y)))]
@@ -303,15 +299,17 @@
                 (with-values #(or (get own %) (refuse "link: the program's value %" % " has no number")) (unranked crop shell shell-base)))]
     (if (= crop :ocaml)
       (in-scope shell at (constantly whole))
-      (let [n (reduce + (count (:consts (attrs shell))) (map #(reduce + 0 (map second (:consts (:base %)))) defs))
-            slots (object-array n) taken (map #(unruns (:consts (:base %))) defs)
-            _ (doseq [[is d] (map vector taken back) [i t] (map vector is (:consts (attrs (:op d))))] (aset slots i t))
-            kept (vec (remove (set (apply concat taken)) (range n)))
-            _ (doseq [[i t] (map vector kept (:consts (attrs shell)))] (aset slots i t))
+      (let [taken (mapv #(unruns (:consts (:base %))) defs) kept (unruns (:consts shell-base))
+            slots (object-array (inc (long (reduce max -1 (apply concat kept taken)))))
+            _ (doseq [[is ts] (cons [kept (:consts (attrs shell))] (map (fn [is d] [is (:consts (attrs (:op d)))]) taken back))]
+                (when-not (= (count is) (count ts)) (refuse "link: a unit's constants are " (count ts) ", its base's " (count is)))
+                (doseq [[i t] (map vector is ts) :let [i (int i) had (aget slots i)]]
+                  (when-not (or (nil? had) (= had t)) (refuse "link: two units give constant " i " as " (k/pr-data had) " and " (k/pr-data t)))
+                  (aset slots i t)))
+            _ (when-let [i (first (keep-indexed (fn [i t] (when (nil? t) i)) slots))] (refuse "link: no unit gives constant " i))
             ;; the constants' indices before the operations are put together: each definition's by its own
-            sn (zipmap (shared-names (:consts (attrs shell))) kept)
-            fix (fn [is ops] (vec (k/block-ops (block-of (map-consts (fn [i] (if (vector? i) (or (sn i) (refuse "link: no constant of the program is " (k/pr-data i))) (nth is i))) (region-op 0 ops {}))))))
-            flat (let [heads (dec (count back)) ds (pop back)
+            fix (fn [is ops] (vec (k/block-ops (block-of (map-consts #(nth is %) (region-op 0 ops {}))))))
+            flat (let [ds (pop back)
                        parts (concat (map (fn [is d] [is 1]) taken ds) (map (fn [is d] [is (dec (count (:ops d)))]) taken ds) [[(last taken) (count (:ops (peek back)))]])]
                    (loop [ps parts xs whole out []]
                      (if (empty? ps) out (let [[is c] (first ps)] (recur (rest ps) (subvec xs c) (into out (fix is (subvec xs 0 c))))))))

@@ -9997,10 +9997,18 @@ core text, and so its judge, its compiled package, its result and its speed, are
 |---|---|---|
 | a value of another definition | a parameter of its block, named in `:uses [NAME ...]` | |
 | its own values `%N` | ranks after the parameters | `:own [[N COUNT] ...]` |
-| Scheme's constants `:k I`, `:checked I` | an index in its own `:consts`; one that two definitions share `[:shared TEXT]`, kept by the shell | `:consts [[I N] ...]` |
+| Scheme's constants `:k I`, `:checked I` | an index in its own `:consts [TEXT ...]`, every constant it uses by first appearance | `:consts [[I N] ...]`; two units that share a constant name one place |
 | OCaml's stamps `area_1004`, a static exit's label | ranks | `:stamps`, `:labels` |
-| Scheme's gensyms `#{x g26}` | ranks | `:uids` |
+| Scheme's gensyms `#{x g26}`, outside a constant's strings, `|symbols|` and characters | ranks | `:uids` |
 | a Scheme definition's place in the letrec (`:init I`) | 0 | its place in `:defs` |
+
+A stamp, a label and a gensym's number are identities, as a value's number is: the unit says which of its own are the same, the link which one of the program's each
+is. So a store that keeps something made of one unit alone has to take the base's `:uids` as a part when what it makes holds them. A string, a symbol and a character are
+values: their text stays in the unit whatever it looks like (`"cost g$5"`, `'g$12`, `"#{n g30}"`). psyntax's marks (`g$26`) read as symbols, so their numbers stay too; they stand
+only in a library's `:info` and its macros' graph, its shell. Which definitions share a constant is not in a unit, so starting or ending to share one moves no other
+definition. Both rules are the non-author review's: before them such a string's edit moved no unit, and a second caller of a procedure moved its first.
+
+A Scheme definition named `dummy`, psyntax's own name for an expression's binding, is taken for an expression and named after the definition before it.
 
 Split takes the cut only when joining it again gives the operation it was cut from (`munits/definitions`); otherwise the program stays one unit, a right answer
 that is never silent: the link names it, `:whole [[NAME REASON] ...]`.
@@ -10022,11 +10030,13 @@ driver with `--places`, and `arbace.repr.ocaml.typer lambda --simplify`, whose d
 | Scheme: `show`'s body | 19 | `show` | |
 | Scheme: `extra` defined after `n` | 19 | the shell (its count of cells) | `extra` and the two expressions now after it; the same two after `n` |
 | Scheme: `k` and `n` in the other order | 19 | none | the two expressions, now after `k`; the same two after `n` |
+| Scheme (`scheme-texts`): a number in a string, in a quoted symbol, and in a string that reads as a gensym | 19 | `price`, `mark`, `label` | |
+| Scheme (`scheme-texts`): `q` calls `h`, which `p` alone called; `d`'s constant is now `c`'s too | 19 | `q`, `d` | |
 | OCaml: `twice`'s body | 20 | `twice` | |
 | OCaml: `odd`'s body | 20 | `even` (the `let rec` of both) | |
 | OCaml: `extra` defined before `twice` | 20 | the shell (its size), the exports' block | `extra` |
 
-The link moves in each. A blank line inserted moves the link alone (Scheme; OCaml's dump has no lines without `--debug`).
+The link moves in each but the texts'. A blank line inserted moves the link alone (Scheme; OCaml's dump has no lines without `--debug`).
 
 **The proof.** Split, read back, encoded, decoded and linked, printed byte for byte, 0 failed:
 
@@ -10037,7 +10047,7 @@ The link moves in each. A blank line inserted moves the link alone (Scheme; OCam
 
 The 11 have one definition or none to part (`Map`, `Set` and the `Labels` modules among them); none was left whole for another reason. The crops' whole corpora (§16.14's 39 and 94) were not judged again.
 
-**Controls** (`units managed`, 62 rows, one of them that neither sample is left whole): a join that gives another program, a value crossing two definitions, a cell without a name
+**Controls** (`units managed`, 64 rows, one of them that neither sample is left whole): a join that gives another program, a value crossing two definitions, a cell without a name
 (each program judged as one unit, named in its link and on stderr with its reason); the fronts' numbers left in the units (16 units move for 2 in OCaml, 5 for 1 in Scheme); a program one unit (the edit
 moves the program); two definitions swapped, or their names swapped, in the link; a stamp, a constant's place or a value's number changed; a definition left out.
 
