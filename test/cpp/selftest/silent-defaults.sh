@@ -20,6 +20,10 @@
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
 # cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
+# cpp-ref-cast-1224: ref-cast-ambiguous, a C-style cast to a reference that two conversion functions bind, refused by name.
+# cpp-headers-7-1224: hdr7-fold-* (folds in a dependent decltype of a function template's signature) with NAME.names, the mangled names
+# of the program's definitions but main's, sorted, as g++ 15.2 and clang++ 23 name them (alike, main's runs): a name no other unit
+# could link to is silent here, the program's own calls naming it alike.
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
@@ -60,6 +64,12 @@ for n in $names; do
     if [ -f "$w/gen/gen.ll" ] && cmp -s <(calls_of "$w/gen/gen.ll") "$d/$n.calls"
     then ok "$n: clang's calls of the inheriting constructors"
     else bad "$n: the inheriting constructors' calls differ from clang's: $(diff <(calls_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.calls" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+  fi
+  names_of() { grep '^define' "$1" | sed -E 's/^[^@]*@(_Z[A-Za-z0-9_]*)\(.*/\1/; t; d' | sort -u; }
+  if [ -f "$d/$n.names" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(names_of "$w/gen/gen.ll") "$d/$n.names"
+    then ok "$n: the compilers' mangled names"
+    else bad "$n: the mangled names differ from the compilers': $([ -f "$w/gen/gen.ll" ] && diff <(names_of "$w/gen/gen.ll") "$d/$n.names" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
   two=()

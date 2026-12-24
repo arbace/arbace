@@ -242,7 +242,13 @@
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The definitions (def_collector.rs): {:id :parent :data [:type N]|[:value N]|[:impl]|[:ctor]|[:closure]|[:crate]
-;; :disamb K :kind "DefKind" :node HIR ...}
+;; :disamb K :frag N :kind "DefKind" :node HIR ...}
+
+(def ^:dynamic *fragment*
+  "rust-numbering-1224: the number of the macro call or derive whose output is collected (expand's of-fragment, item-fragments); 0, the
+  file's own text" 0)
+(defmacro ^:private within-fragment "BODY with the node M's fragment, where it is told one" [m & body]
+  `(let [n# (:expansion ~m)] (binding [*fragment* (if (number? n#) n# *fragment*)] ~@body)))
 
 (def ^:dynamic *defs* nil)       ; atom: [def ...] by id
 (def ^:dynamic *disamb* nil)     ; atom: {[parent data] next}
@@ -263,9 +269,11 @@
 (defn- add-def! [m]
   (let [id (count @*defs*)
         dkey [(:parent m) (first (:data m)) (second (:data m))]
-        k (get @*disamb* dkey 0)]
+        ;; (an inline const's among its item's anonymous constants, array lengths and repeat counts too, which are no
+        ;; definitions here: lower's anon-consts-index)
+        k (or (:disamb m) (get @*disamb* dkey 0))]
     (swap! *disamb* assoc dkey (inc k))
-    (swap! *defs* conj (assoc m :id id :disamb k))
+    (swap! *defs* conj (assoc m :id id :disamb k :frag *fragment*))
     (when-let [sp (:ident-span m)] (swap! *by-span* update sp (fnil conj []) id))
     id))
 
@@ -274,7 +282,7 @@
 (defn- span-lo [sp] (when (vector? sp) [(nth sp 0) (nth sp 1)]))
 (defn- ident-span [item-span nm] (when (and *src* (vector? item-span) nm) (resolve/ident-span *src* item-span nm)))
 
-(declare collect-item! walk-body!)
+(declare collect-item! collect-item-1! walk-body!)
 
 (defn- ctor-kind [data] (case (:kind data) :tuple "Fn" :unit "Const" nil))
 
@@ -296,6 +304,7 @@
     (walk (:output f))))
 
 (defn- collect-assoc! [parent it in-trait]
+ (within-fragment it
   (let [nm (:ident it)
         id (add-def! {:parent parent :node it :ident-span (ident-span (:span it) nm)
                       :data (if (= :type (:kind it)) [:type nm] [:value nm])
@@ -304,11 +313,14 @@
       :fn (do (collect-opaques! id it) (walk-body! (:body it) id))
       :const (walk-body! (:expr it) id)
       nil)
-    id))
+    id)))
 
 (defn- collect-item!
   "One item's definitions (and its children's) under PARENT"
   [parent it]
+  (within-fragment it (collect-item-1! parent it)))
+
+(defn- collect-item-1! [parent it]
   (let [nm (:ident it) sp (:span it) isp (ident-span sp nm)]
     (case (:kind it)
       :fn (let [id (add-def! {:parent parent :data [:value nm] :kind "Fn" :node it :ident-span isp})]
@@ -354,7 +366,7 @@
   source order: a node of another file's span, a macro's tokens, or a lowered format_args!), each in lowering order.
   (rust-front-diff-1223: our own expansion tells each call's output its number, :expansion, in the order the calls are expanded, a call
   within an output after it: a span no longer does, a program's macros' are of its own file; `vec![|x| ..]; |y| ..` had the numbers 0 and 1,
-  rustc's 1 and 0)"
+  rustc's 1 and 0; rust-numbering-1224: the third of each, the number of the output it stands in, nil where none is told)"
   [x]
   (let [acc (java.util.ArrayList.)]
     (letfn [(walk [x expn]
@@ -366,24 +378,52 @@
                                  ;; queue 542: an inline const (`const { .. }`): a definition of its own (DefKind::InlineConst,
                                  ;; `{constant#N}`), its closures its children (thread_local!'s `NOISY::{constant#0}::{closure#0}`)
                                  (and (= :expr (:node x)) (= :const-block (:kind x))) (.add acc [:const-block x expn])
-                                 (and (= :stmt (:node x)) (= :item (:kind x))) (.add acc [:item (:item x) expn])
+                                 (and (= :stmt (:node x)) (= :item (:kind x))) (.add acc [:item (:item x) expn (:hir-id x)])   ; (its own is of an owner of its own)
                                  (= :item (:node x)) (.add acc [:item x expn])
                                  :else (doseq [v (vals x)] (walk v expn))))
                 (sequential? x) (doseq [v x] (walk v expn))
                 :else nil))]
       (walk x nil))
-    (map (fn [[k n _]] [k n])
-         (sort-by (fn [[k n expn]] [(if expn 1 0) (if expn (long (second expn)) 0) (let [h (:hir-id n)] (if h (long (second h)) -1))]) (vec acc)))))
+    (map (fn [[k n expn]] [k n (when (and expn (= 0 (first expn))) (second expn))])
+         (sort-by (fn [[k n expn hid]] [(if expn 1 0) (if expn (long (second expn)) 0) (let [h (or hid (:hir-id n))] (if h (long (second h)) -1))]) (vec acc)))))
 
 (defn- walk-body! [x parent]
-  (doseq [[k n] (body-children x)]
+  (doseq [[k n frag] (body-children x)]
+   (binding [*fragment* (or frag *fragment*)]
     (case k
       :closure (let [id (add-def! {:parent parent :data [:closure] :kind "Closure" :node n})]
                  (walk-body! (:params n) id)
                  (walk-body! (:body n) id))
-      :const-block (let [id (add-def! {:parent parent :data [:anon] :kind "InlineConst" :node n})]
+      :const-block (let [id (add-def! (cond-> {:parent parent :data [:anon] :kind "InlineConst" :node n} (:index n) (assoc :disamb (:index n))))]
                      (walk-body! (:expr n) id))
-      :item (collect-item! parent n))))
+      :item (collect-item! parent n)))))
+
+(defn raw-path
+  "The definition D's path as rustc writes a DefId's, without its crate: `{impl#0}::go::Y#2`, `f::{closure#0}::{constant#1}`"
+  [d]
+  (loop [d d acc ()]
+    (if (= 0 (:id d)) (str/join "::" acc)
+        (let [[k n] (:data d) i (long (or (:disamb d) 0))]
+          (recur (def-of (:parent d))
+                 (cons (case k (:type :value) (if (zero? i) (str n) (str n "#" i)) :anon (str "{constant#" i "}") (str "{" (name k) "#" i "}")) acc))))))
+
+(defn by-fragment "The definitions but the crate, in the order rustc makes them (number-defs!)" [] (sort-by (juxt :frag :id) (rest @*defs*)))
+
+(defn- number-defs!
+  "rust-numbering-1224: the definitions' disambiguators in rustc's order. DefPathData (a name in the type or the value namespace,
+  `{impl}`, `{closure}`, `{constant}`..) with the parent is the key, its disambiguator the count of the definitions of that key made
+  before (rustc_hir/src/definitions.rs, Definitions::create_def), and they are made fragment by fragment
+  (rustc_expand/src/expand.rs, fully_expand_fragment, whose collect_invocations has rustc_resolve/src/def_collector.rs visit each):
+  the file's text whole, the calls in it and the items a derive stands on left out; then each of those in the text's order, its
+  output whole and what is left out there before the next. A parent is always made before its children. *defs* is in the text's order,
+  each told its fragment: the order is by the fragment first. (An inline const's is lower's: add-def!)
+  Not kept: a call whose macro is known only once another call is expanded is put off by rustc after every other call"
+  []
+  (let [next-of (atom {})]
+    (doseq [d (by-fragment) :when (not= [:anon] (:data d))
+            :let [dkey [(:parent d) (first (:data d)) (second (:data d))] k (get @next-of dkey 0)]]
+      (swap! next-of assoc dkey (inc k))
+      (when (not= k (:disamb d)) (update-def! (:id d) assoc :disamb k)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Generics (generics_of.rs, resolve_bound_vars.rs's is_late_bound_map)
@@ -926,15 +966,6 @@
 (defn- elided-default [] (elided-region))
 
 (def ^:dynamic *files* nil)   ; atom: another file's path -> its source index
-
-(def ^:private src-lines-memo (atom nil))
-(defn source-lines
-  "rust-diff-1223: the lines the crate's spans count, the root file's and the macro expansions' laid after them; nil where none are bound"
-  []
-  (when-let [{:keys [^ints cps n]} *src*]
-    (let [[k v] @src-lines-memo]
-      (if (identical? k cps) v
-          (let [ls (vec (str/split-lines (String. cps 0 (int n))))] (reset! src-lines-memo [cps ls]) ls)))))
 
 (defn- snippet
   "The text of a span (the source map's span_to_snippet): the root file's [l1 c1 l2 c2], another file's
@@ -3311,7 +3342,9 @@
             *src* (when source (resolve/source-index source))]
     (doseq [it (:items hir)] (collect-item! 0 it))
     ;; RF12: impls' disambiguators in rustc's DefIndex order (the expansion's :order), not the expanded tree's
-    (when (some #(:order (:node %)) @*defs*)
+    ;; (rust-numbering-1224: a program's, whose expansion numbers its fragments alone, by number-defs!)
+    (if-not (some #(:order (:node %)) @*defs*)
+      (number-defs!)
       (doseq [[_ ds] (group-by :parent (filter #(= :impl (first (:data %))) @*defs*))
               :when (some #(:order (:node %)) ds)]
         (doseq [[k d] (map-indexed vector (sort-by #(or (:order (:node %)) Long/MAX_VALUE) ds))]
