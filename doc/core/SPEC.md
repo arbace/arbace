@@ -35191,7 +35191,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-box` | a boolean, char, byte or short handed to a reference as the stack's Integer (no box of its own) | boxes | `java.lang.Integer` |
 | `jvm-int-label` | typeSwitch's int label matched by an Integer equal alone | int-labels | `1,1,1,2,1,1,0,1,1,` |
 | `klass:pkg-private` | javaklass's selection: a package-private method overridden from any package | pkg-private | `B.pk,C.pk,B.pk,Q.pk,P.pk,B.pk,C.pk,B.pk,` |
-| `jvm-link` | the linkage checks of a call's and a field's instruction left out | linkage | `Ms.f,Mi.g,Mp.h` |
+| `jvm-link` | the linkage checks of a call's and a field's instruction left out | linkage | `core-refused: not-found: arbace.lang.ExceptionInfo: corejrt: no field Mf.nostatic` (since ef40019b06 a lookup the core does not find is a refusal; the program's results, `Ms.f,Mi.g,Mp.h`, before) |
 | `klass:conflict` | javaklass: conflicting defaults not noted (one of them called) | linkage | `MI1.m,MI1.m` |
 | `klass:forname` | javaklass: no initialization for Class.forName | forname | `\|C` |
 | `jvm-lambda-cast` | a lambda's SAM argument not cast to the instantiated type | lambda-cast | `body,body,bodyI,bodyI` |
@@ -35223,7 +35223,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|4\|2\|3,` |
 | `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
-| `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§52, class-diff's fault 1) | linkage-edges | `,arbace.lang.ExceptionInfo,` |
+| `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§52, class-diff's fault 1) | linkage-edges | `core-refused: not-found: arbace.lang.ExceptionInfo: Class not found: Le$Nope` (`,arbace.lang.ExceptionInfo,` before ef40019b06) |
 | `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version and of any flags (§52, the silent limits' C1, a51b's F2) | class-attrs | `false,false,false,false,false,true,true,true,true,true,` |
 | `jvm-condy-meaning` | ConstantBootstraps' nullConstant, primitiveClass and getStaticFinal by the bootstrap's own call, which stage 0's world lacks (§52.7, D1) | bootstrap-meanings | `NoClassDefFoundError` |
 | `jvm-concat-count` | makeConcatWithConstants' constants not counted at link (§52.7, D2) | bootstrap-meanings | `x5,x5,` |
@@ -35837,6 +35837,11 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
       - Control `jvm-refusal-caught`: the handlers take the marker and the slot stays empty, as before, so refU prints
         caught-uoe.
       - The stub's call is `refusal-member`, whose method name `<refuse>` no class file may hold (JVMS 4.2.2).
+      - What the core does not find at run time (corejrt's lookups at a step's first run, the world's `:refused` since main's
+        ef40019b06) is a refusal of kind not-found, the run's slot's: jvm-eval gives arbace.kernel.java's `load-units!` its own
+        `:refused`, since java's ends the process, which all of jvm-eval's programs share. jvm-eval's own checks come first, so
+        only the controls that leave one out meet it: `jvm-link`, `jvm-class-missing`, `jvm-class-absent`, `jvm-catch-absent`,
+        `jvm-ldc-load` and `jvm-load-only` now name the refusal.
     - *K1's order*: the class named's loading error first. Then the member's resolution errors: no such member, the
       staticness, the access, and new's InstantiationError (`abstract-class?`). Then the declaring class's linking, none when
       the holder is the world's (`init-error`).
