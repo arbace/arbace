@@ -3761,11 +3761,13 @@ bit for bit. What stays apart:
   built. c2r prints from the checker's forms, not from the node program, and four words were silently wrong there; each is now
   refused by name (arbace.kernel.c2r, each fixture of test/core/kernel pinned by its `c2r-expect:` lines):
   - aligned(N) over 16 on a function: no attribute of stable Rust aligns a function, so it is refused `c2r-symbol`
-    (c2r-fn-aligned.c; translate-fn).
+    (c2r-fn-aligned.c; translate-fn), an alignment a declaration after the definition gives too (the checker's late-aligns!).
   - `__builtin_object_size` of an operand whose object ci may know: c2r printed the unknown where ci folds, so it is not yet,
-    unless the operand, its pointer conversions and arithmetic set aside, is a pointer loaded from a place or a call's. c2r does
-    not fold it itself while ci's fold is still settling (c2r-object-size.c; builtin-value, os-folded!). c2r-constant-p.c now
-    asks pointers' objects, which are the unknown on every road.
+    unless ci surely answers the unknown (os-unknown?): a pointer loaded or returned, a conversion or a constant offset of one,
+    a varying offset or index, a place through such a pointer (`sp->a`, FORTIFY's shape, `&gp[3]`). c2r does not fold it
+    itself while ci's fold is still settling (c2r-object-size.c, c2r-object-size-unknown.c; builtin-value, os-folded!).
+    c2r-constant-p.c asks pointers' objects, which are the unknown on every road. The dynamic one's unknown is gcc's and ci's,
+    0 for types 2 and 3.
   - An object nothing defines: c2r's link of the C was unbound, so `nowhere` sat at 0 on both sides, a hollow both-fault. The C
     is now linked under the program's id, and the link's refusal is a `c2r-symbol` row (c2r-link-nowhere.c; -main's sample).
   - `__start_SEC` and `__stop_SEC`: the judge's route lowers the crate's IR to C without its globals' sections

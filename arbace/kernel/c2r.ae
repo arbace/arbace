@@ -3358,18 +3358,58 @@
         f (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE w) BigInteger/ONE))]
     (nan-const t false (if (str/starts-with? b "__builtin_nans") (.clearBit f (dec w)) (.setBit f (dec w))))))
 
+(declare os-unknown?)
+
+(defn- os-varying?
+  "c-words-roads-1224: whether the integer value V is surely no integer constant expression to ci's builder (int-value): a load, a
+  call, or arithmetic of one."
+  [v n]
+  (let [o (get *prod* v)]
+    (boolean (and o (< (long n) 64)
+                  (or (#{"flat.load" "core.call" "core.call-indirect"} (oname o))
+                      (and (str/starts-with? (oname o) "num.") (some #(os-varying? % (inc (long n))) (operands o))))))))
+
+(defn- os-place-unknown?
+  "c-words-roads-1224: whether the bytes from the place PL to its object's end are surely unknown to ci's builder (os-place): a
+  member's or an element's place through a pointer os-unknown? names (`sp->a`, `&gp[3]`), or an element at a varying index
+  (`&ga[n]`). A declared object's place, a string's, a compound literal's is known."
+  [pl n]
+  (let [o (get *prod* pl) os (when o (operands o)) n (inc (long n))]
+    (boolean (and o (< n 64)
+                  (case (oname o)
+                    "place.member" (os-place-unknown? (first os) n)
+                    "place.index" (let [ao (get *prod* (first os))]
+                                    (or (os-varying? (second os) n)
+                                        (if (and ao (= "flat.decay" (oname ao))) (os-place-unknown? (first (operands ao)) n) (os-unknown? (first os) n))))
+                    ("place.arrow" "flat.deref") (os-unknown? (first os) n)
+                    false)))))
+
+(defn- os-unknown?
+  "c-words-roads-1224: whether ci's builder surely answers the unknown for the pointer value V (arbace.c.build's os-pointer follows
+  no pointer loaded from a place or returned by a call, no varying offset, and no place through such a pointer): a load, a call,
+  a conversion or a constant offset of one, a varying offset of any pointer, or the address of a place os-place-unknown? names."
+  [v n]
+  (let [o (get *prod* v) os (when o (operands o)) n (inc (long n))]
+    (boolean (and o (< n 64)
+                  (case (oname o)
+                    ("flat.load" "core.call" "core.call-indirect") true
+                    ("num.conv" "core.cast") (os-unknown? (first os) n)
+                    ("flat.offset" "num.arith") (or (some #(os-varying? % n) os) (some #(os-unknown? % n) os))
+                    ("flat.addr" "flat.decay") (os-place-unknown? (first os) n)
+                    false)))))
+
 (defn- os-folded!
   "c-words-roads-1224: refuses __builtin_object_size (or the dynamic one, B) of the operand V unless its answer is surely the
-  unknown: ci's builder folds since c-words-1224 what gcc -O0 knows (arbace.c.build's object-size, os-pointer: an object's
-  address, `&x.m`, `&a[2]`, an array that decays, a string literal, a pointer conversion of one, one plus or minus a constant),
-  where c2r's unknown would contradict it. Its pointer conversions and pointer arithmetic set aside, V's value is surely of no
-  object ci knows when it is a pointer loaded from a place (a variable, a member, a parameter) or a call's; anything else is
-  refused. C2R_FAULT objsize: the unknown printed."
+  unknown (os-unknown?): ci's builder folds since c-words-1224 what gcc -O0 knows (arbace.c.build's object-size, os-pointer: an
+  object's address, `&x.m`, `&a[2]`, an array that decays, a string literal, a pointer conversion of one, one plus a constant),
+  where c2r's unknown would contradict it. C2R_FAULT objsize: the unknown printed always; objsize-narrow: only a pointer loaded
+  or returned, conversions and offsets set aside (d819dcce80's rule)."
   [b v]
-  (let [base (loop [v v n 0]
-               (let [o (get *prod* v)]
-                 (if (and o (< n 64) (#{"num.conv" "num.arith" "flat.offset"} (oname o))) (recur (first (operands o)) (inc n)) o)))]
-    (when-not (or (and base (#{"flat.load" "core.call"} (oname base))) (fault? "objsize"))
+  (let [narrow (fn [] (let [base (loop [v v n 0]
+                                   (let [o (get *prod* v)]
+                                     (if (and o (< n 64) (#{"num.conv" "num.arith" "flat.offset"} (oname o))) (recur (first (operands o)) (inc n)) o)))]
+                        (boolean (and base (#{"flat.load" "core.call"} (oname base))))))]
+    (when-not (or (if (fault? "objsize-narrow") (narrow) (os-unknown? v 0)) (fault? "objsize"))
       (machine! :builtin (str b " of an operand whose object ci may know, which ci folds as gcc -O0 does: not yet")))))
 
 (defn- builtin-value [op args]
@@ -3405,12 +3445,13 @@
       "__builtin_constant_p"
       (let [v (:value (attrs op))] (lit (if (and (number? v) (not (fault? "constant-p-zero"))) (long v) 0) 'i32))
       ;; ci's builder's answer (FORTIFY off: gcc's "unknown", KDS §4.7): (size_t)-1 for the maximum's types 0 and 1, 0 for
-      ;; the minimum's 2 and 3; the dynamic one -1; the pointer never evaluated. c-words-roads-1224: of an operand
-      ;; whose object ci's builder may know and fold (since c-words-1224), refused by name (os-folded!)
+      ;; the minimum's 2 and 3, the dynamic one's too (gcc's; ci's since c-words-1224's 79d071fad7, C2R_FAULT dyn-unknown: -1
+      ;; for its every type, as before); the pointer never evaluated. c-words-roads-1224: of an operand whose object ci's
+      ;; builder may know and fold (since c-words-1224), refused by name (os-folded!)
       ("__builtin_object_size" "__builtin_dynamic_object_size")
       (let [ty (:c (second args)) m (biginteger "18446744073709551615")]
         (os-folded! b (first (operands op)))
-        (lit (if (or (= b "__builtin_dynamic_object_size") (contains? #{0 1} (some-> ty long))) m 0) 'u64))
+        (lit (if (or (and (= b "__builtin_dynamic_object_size") (fault? "dyn-unknown")) (contains? #{0 1} (some-> ty long))) m 0) 'u64))
       ;; the bit builtins as the integer methods (§15.3), on the operand's unsigned type
       ("__builtin_clz" "__builtin_clzl" "__builtin_clzll" "__builtin_ctz" "__builtin_ctzl" "__builtin_ctzll"
        "__builtin_popcount" "__builtin_popcountl" "__builtin_popcountll")
