@@ -1597,8 +1597,12 @@
   [nm ct vs]
   (let [[op generic?] (build/atomic-name nm)
         p0 (first vs)
-        pt (if (= :fence op)
-             {:k :int}
+        pt (cond
+             (= :fence op) {:k :int}
+             ;; the byte at the address, whatever it points to (the builder's; an int's four had been read and written:
+             ;; c2r-silent-1224). Fault (test/core/kernel/cgo-builtin-operands.c): tas-wide
+             (and (#{:tas :clear} op) (not (fault? "tas-wide"))) {:k :uchar}
+             :else
              (let [t (ctype (or (:ct p0) (machine! nm " of no type")))]
                (if (= :ptr (:k t)) (ctype (:to t)) (machine! nm " of a non-pointer"))))
         int-like? (fn [t] (#{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :ptr :nullptr} (:k t)))
@@ -1806,9 +1810,10 @@
   "__builtin_OP_overflow (a, b, res) and __builtin_OP_overflow_p (a, b, c), their typed kin too (queue 863): the exact result
   in an integer wide enough for it (Go's int64, else crt's signed 128 bits), narrowed to the result's type and stored, 1 when
   widened back it differs; the predicate stores nothing, its third operand evaluated for its effects (build.ae's
-  overflow-call, whose __int128 is the same value). Fault (test/core/kernel/cgo-overflow.c): overflow-narrow, the result is
+  overflow-call, whose __int128 is the same value). bits: the predicate's third operand is a bit-field of that width, the
+  result held to it (cstruct's :c.result-bits; a _Bool's is its type's). Fault (test/core/kernel/cgo-overflow.c): overflow-narrow, the result is
   never found too large."
-  [nm vs]
+  [nm vs bits-of]
   (let [[a b p] vs pred? (str/ends-with? nm "_p")
         op (cond (str/includes? nm "add") '+ (str/includes? nm "sub") '- :else '*)
         rt (if pred? (:ct p) (:to (ctype (or (:ct p) (machine! nm " of a result of no type")))))
@@ -1822,30 +1827,31 @@
         [x y] (map (comp bits :g) [a b])
         exact (long (if (= op '*) (- (+ (long x) (long y)) (if (some unsigned? [a b]) 1 0)) (inc (max (long x) (long y)))))
         ;; an unsigned 64-bit result of an exact one int64 holds: too large only when negative
-        u64? (and (= rg 'uint64) (<= exact 64))
+        fb (when (and bits-of (not= :bool (some-> rt ctype :k))) {:bits bits-of})
+        u64? (and (= rg 'uint64) (<= exact 64) (not fb))
         need (if u64? exact (max exact (long (bits rg))))
         g (cond (<= need 64) 'int64 (<= need 128) (wide-g "s128") :else (machine! nm " of more than 128 bits"))
         x (bind (binary op (conv a g) (conv b g) g))
         ;; the sign alone tells a predicate's 64-bit unsigned one: nothing narrowed
-        n (if (and u64? pred?) {:s []} (bind (conv (assoc x :s []) rg)))
+        n (if (and u64? pred?) {:s []} (let [v (conv (assoc x :s []) rg)] (bind (if fb (assoc v :e (bits-mask (:e v) fb rg)) v))))
         [ps [pe]] (if pred? [(if (effects? p) (evaluated-stmts p) []) [nil]] (seqv [(conv p 'int64)]))
         back (fn [] (:e (conv (assoc n :s []) g)))
         e (cond u64? (list '< (:e x) 0) (= g 'int64) (list '!= (back) (:e x)) :else (list '!= (list '.Cmp (wt-of g) (back) (:e x)) 0))
         e (if (fault? "overflow-narrow") (list 'and e false) e)]
     (merge (merge-flags vs)
            {:e e :g :bool :memw? true :call? false :reads #{(:e x) (:e n)}
-            :s (-> (vec (:s x)) (into ps) (into (:s n)) (into (when-not pred? [(mem-write rg nil pe (:e n))])))})))
+            ;; (the predicate's third operand first, as gcc evaluates them)
+            :s (-> (if pred? (into (vec ps) (:s x)) (into (vec (:s x)) ps)) (into (:s n)) (into (when-not pred? [(mem-write rg nil pe (:e n))])))})))
 
 (defn- classify-value
-  "__builtin_classify_type's constant (queue 863), by its operand's type as the builder gives it; the operand is not evaluated
+  "__builtin_classify_type's constant (queue 863), by its operand's type (build.ae's type-class); the operand is not evaluated
   (a Go variable read by it alone is not read: plain-fn's unread). Fault (test/core/kernel/cgo-builtins.c): classify-float,
   a floating operand is a pointer's class."
   [v]
-  (let [k (if (:ct v) (:k (ctype (:ct v))) (cond (:void v) :void (= :bool (:g v)) :int (int-g? (:g v)) :int (float-g? (:g v)) :double
-                                                 :else (machine! "__builtin_classify_type of no type")))
-        c (case k :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
-                :bitint 18 (:ptr :array) 5 (:float :double :ldouble :float32 :float64) (if (fault? "classify-float") 5 8) :complex 9 :struct 12 :union 13 :fn 10 -1)]
-    (lit-val c 'int32)))
+  (let [t (if (:ct v) (ctype (:ct v)) {:k (cond (:void v) :void (= :bool (:g v)) :int (int-g? (:g v)) :int (float-g? (:g v)) :double
+                                                 :else (machine! "__builtin_classify_type of no type"))})
+        c (build/type-class t)]
+    (lit-val (if (and (= 8 c) (fault? "classify-float")) 5 c) 'int32)))
 
 (def ^:private quiet-compares
   '{"__builtin_isgreater" > "__builtin_isgreaterequal" >= "__builtin_isless" < "__builtin_islessequal" <= "__builtin_islessgreater" <>})
@@ -1905,7 +1911,7 @@
       (= nm "__builtin_prefetch") (prefetch-value vs)
       (= nm "__builtin_classify_type") (classify-value (first vs))
       (contains? quiet-compares nm) (quiet-compare (quiet-compares nm) vs)
-      (re-matches #"__builtin_[su]?(add|sub|mul)l*_overflow(_p)?" nm) (overflow-value nm vs)
+      (re-matches #"__builtin_[su]?(add|sub|mul)l*_overflow(_p)?" nm) (overflow-value nm vs (when-not (fault? "overflow-bits") (:c.result-bits a)))
       (#{"__builtin_shuffle" "__builtin_shufflevector"} nm) (vec-shuffle nm vs ct)
       ;; the frame's queries as the builder lowers them (queue 822, CR4b-Q18 (a)): a return address is ci's constant 0 (its
       ;; machine has none), a frame's address its base, ci's (fp 0): the function then takes t and enters its frame at ci's
@@ -1931,10 +1937,11 @@
             ps (when (:proto ft) (:params ft))]
         (when (some :init-list vs) (machine! "an aggregate argument"))
         (call-value lib (vec (map-indexed (fn [i v] (if (< i (count ps)) (conv v (gtype (nth ps i))) (promoted v))) vs)) g))
-      ;; its other arguments evaluated too (pr85156), right after the first's value
+      ;; its other arguments evaluated too (pr85156; assume_aligned's offset, c2r-silent-1224), right after the first's value.
+      ;; Fault (test/core/kernel/cgo-builtin-operands.c): assume-offset, the offset dropped
       (#{"__builtin_expect" "__builtin_expect_with_probability" "__builtin_assume_aligned"} nm)
       (let [x (conv (first vs) g)
-            more (if (= nm "__builtin_assume_aligned") [] (filter #(or (seq (:s %)) (:call? %)) (rest vs)))]
+            more (if (and (= nm "__builtin_assume_aligned") (fault? "assume-offset")) [] (filter #(or (seq (:s %)) (:call? %)) (rest vs)))]
         (if (empty? more)
           x
           (let [b (bind x)]
@@ -3121,7 +3128,9 @@
 (defn- body-of
   "A region's statements as a Go body: a lone block of its own unwrapped (the body is a block already)."
   [r]
-  (let [ops (region-ops r) st (block-stmts ops (HashMap.) (uses-of ops))]
+  (let [;; a ?: of void type, its other branch's a value (`c ? f () : (void)0`): the value is no use, its effect a statement
+        ;; (c2r-silent-1224: `x ? y++ : (void)0` had printed nothing). Fault (test/core/kernel/cgo-void-cond.c): void-cond
+        st (if (fault? "void-cond") (let [ops (region-ops r)] (block-stmts ops (HashMap.) (uses-of ops))) (effect-region r))]
     (nest (if (and (= 1 (count st)) (seq? (first st)) (= 'do (ffirst st))) (vec (rest (first st))) st))))
 
 (defn- case-values

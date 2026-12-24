@@ -26,7 +26,7 @@
 (defmacro ^:private with-types [& body]
   `(binding [chk/*cx* (merge {:ldouble-size 16} *cfg*)] ~@body))
 
-(declare place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
+(declare type-class place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
 
 (defn- refuse [cls & msg]
   (throw (ex-info (apply str msg) {:ci/refused cls})))
@@ -3200,10 +3200,9 @@
                               "__builtin_signbit" neg))}))
     (case nm
       "__builtin_issignaling" (issignaling-node args)
-      ("__builtin_expect" "__builtin_expect_with_probability")
-      ;; its other arguments evaluated too (pr85156: __builtin_expect(c, z++))
+      ("__builtin_expect" "__builtin_expect_with_probability" "__builtin_assume_aligned")
+      ;; its other arguments evaluated too (pr85156: __builtin_expect(c, z++); assume_aligned's offset: c2r-silent-1224)
       (seq-node (mapv #(effect (ex %)) (rest args)) (conv (ex (first args)) t))
-      ("__builtin_assume_aligned") (conv (ex (first args)) t)
       ;; item 377's round (decision 86): the operand its constant condition chooses (folded-operands), built (ex* builds the
       ;; checker's constant but where the operand has an effect, part-effects?), as gcc's parser takes that operand itself; a
       ;; condition with no value is left to the call, as before
@@ -3231,12 +3230,7 @@
       "__builtin_va_copy" (let [d (ex-as (first args) :i) s (ex-as (second args) :i)]
                             {:k :v :t chk/t-void :n (list 'ei (list 'copy (:n d) (:n s) 24))})
       "__builtin_classify_type"
-      (let [at (chk/decay (unq (:t (res-of (first args)))))
-            at (under at)]
-        {:k :i :t chk/t-int
-         :n (list 'i (case (:k at)
-                       :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
-                       :bitint 18 :ptr 5 (:float :double :ldouble :float32 :float64) 8 :complex 9 :struct 12 :union 13 :fn 10 -1))})
+      {:k :i :t chk/t-int :n (list 'i (type-class (:t (res-of (first args)))))}
       ;; __builtin_alloca_with_align's alignment a constant, in bits (a VLA's rule: vla-alloc)
       ("__builtin_alloca" "__builtin_alloca_with_align" "alloca")
       (let [al (if (= "__builtin_alloca_with_align" nm) (quot (int-of (second args)) 8) 16) n (:n (conv (ex (first args)) chk/t-ulong))
@@ -3329,6 +3323,17 @@
                               (c "ne")))))}))))
       nil)))))))
 
+(defn type-class
+  "gcc 15.2's __builtin_classify_type of an operand of type t, promoted as an argument of ... is: a _Bool or an enum an
+  integer's 1 (c2r-silent-1224: 4 and -1 had been answered for a _Bool, and for a vector or a floating type C2y adds).
+  nullptr_t's is -1; a type of no class here is refused by name. The rule of the core's printers too."
+  [t]
+  (let [k (:k (chk/unq (chk/decay (chk/unq t))))]
+    (case k
+      :void 0 (:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128 :enum) 1
+      :bitint 18 (:ptr :fn) 5 :complex 9 :struct 12 :union 13 :vector 19 :nullptr -1
+      (if (chk/float-type? {:k k}) 8 (refuse :builder "__builtin_classify_type of an operand of type " (chk/tstr t))))))
+
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
 
 (def ^:private overflow-builtins
@@ -3349,8 +3354,8 @@
 
 (defn- overflow-call
   "__builtin_OP_overflow(a, b, res): the exact result's wrap into *res's type, 1 when it does not fit;
-  __builtin_OP_overflow_p(a, b, c): the same against c's type, nothing stored, c evaluated for its effects
-  alone. The answer is the arithmetic's: *res is written once, a volatile one's store marked, and never read back (a handler or
+  __builtin_OP_overflow_p(a, b, c): the same against c's type (a bit-field's own width, as gcc takes it: c2r-silent-1224),
+  nothing stored, c evaluated for its effects alone. The answer is the arithmetic's: *res is written once, a volatile one's store marked, and never read back (a handler or
   another thread may have written it since, c-volatile-1222). The exact result is computed in a signed type wide enough for it (__int128 when that is, else a
   _BitInt: queue 126, for the wide operands and results)."
   [^String nm args]
@@ -3358,7 +3363,10 @@
         op (cond (str/includes? nm "add") "add" (str/includes? nm "sub") "sub" :else "mul")
         pred (str/ends-with? nm "_overflow_p")
         to (when-not pred (:to (chk/decay (unq (:t (res-of p))))))
-        rt (if pred (under (unq (:t (res-of p)))) (unq to))
+        rt (if pred
+             (let [rp (res-of p) t (under (unq (:t rp)))]
+               (if (and (:bits rp) (not= :bool (:k t))) {:k :bitint :n (long (:bits rp)) :u (not (second (with-types (chk/int-bits t))))} t))
+             (unq to))
         marked (fn [n] (if (contains? (or (:q to) #{}) :volatile) (list 'vol n) n))
         ta (chk/decay (unq (:t (res-of a)))) tb (chk/decay (unq (:t (res-of b))))
         ;; wide enough for the exact result and for every value of rt, so rt's value widened back is exact (queue 154:
@@ -3378,7 +3386,8 @@
     (when-not (with-types (chk/int-type? rt)) (refuse :builder nm " with a result of type " (chk/tstr rt)))
     (if pred
       {:k :i :t chk/t-bool
-       :n (list 'seq [(list 'ew (list 'wst wt tmp (:n v))) (effect (ex p))]
+       ;; c first, as gcc evaluates the three
+       :n (list 'seq [(effect (ex p)) (list 'ew (list 'wst wt tmp (:n v)))]
                 (list 'wcmp "ne" wt (widen (narrow exact)) exact))}
       (let [s (temp-i)
             pa (:n (ex-as p :i))

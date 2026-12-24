@@ -242,7 +242,7 @@
 (defn- cplx-t? "A complex type's Rust type ({:cplx PART :name S}, cplx-type!: 818-D2)." [t] (and (map? t) (contains? t :cplx)))
 (defn- f80-t? "long double's Rust type (818-D1): x87's 80 bits in a u128, c2r_rt's f80_* its arithmetic." [t] (= 'f80 t))
 
-(declare conv-ptr conv-vec str-ptr in-unsafe rust-name bare part-name own-name ext-name lit-form to-int binary negate conv fresh! str-type zero-form has-ptr?)
+(declare conv-ptr conv-vec str-ptr null-form in-unsafe rust-name bare part-name own-name ext-name lit-form to-int binary negate conv fresh! str-type zero-form has-ptr?)
 (defn- ptr-t? [t] (and (map? t) (contains? t :ptr)))
 (defn- fnp-t? [t] (and (map? t) (contains? t :fnp)))
 (defn- struct-t? [t] (and (map? t) (contains? t :struct)))
@@ -1384,6 +1384,8 @@
        (or (cplx-t? s) (cplx-t? t)) (conv-cplx v s t bool-target)
        (and (:nanb v) (nan-frac t) (not bool-target)) (nan-conv v t)
        (or (f80-t? s) (f80-t? t)) (conv-f80 v s t bool-target)
+       ;; a static's `_Bool b = &x;`: an address is never null, and rustc evaluates no pointer as an integer (c2r-silent-1224)
+       (and bool-target (:caddr v) (nil? (:cname @*f*)) (or (ptr-t? s) (fnp-t? s))) (lit (if (= (:e v) (null-form s)) 0 1) 'u8)
        (and bool-target (or (ptr-t? s) (fnp-t? s))) {:e (list 'as (cnd v) 'u8) :t 'u8 :fx (:fx v)}
        (or (ptr-t? t) (ptr-t? s) (fnp-t? t) (fnp-t? s) (struct-t? t) (struct-t? s)) (conv-ptr v s t)
        bool-target (if (some? c) (lit (if (zero? (double c)) 0 1) 'u8) {:e (list 'as (cnd v) 'u8) :t 'u8 :fx (:fx v)})
@@ -2318,8 +2320,13 @@
                       (vec-t? (:t arr)) {:p (list :index (list '. (:e arr) 'v) (vix)) :t (:c.type (attrs op))
                                          :r (when-not (:c.type (attrs op)) (:vec (:t arr))) :fx (fx arr i) :rvalue true}
                       ;; an array of size 0 (a flexible member, gcc's zero-length array): indexed through its address, as C
-                      ;; reaches the storage after it (a Rust index would be out of bounds)
-                      (and (:arr arr) (zero? (long (nth (place-r (:arr arr)) 2))))
+                      ;; reaches the storage after it (a Rust index would be out of bounds); an array of one element reached
+                      ;; through a pointer too, at another index than 0: the old `T a[1];` at a structure's end, which gcc takes
+                      ;; for a flexible one (-fstrict-flex-arrays=0; c2r-silent-1224: a panic). C2R_FAULT trailing-one: no
+                      (and (:arr arr)
+                           (let [n (nth (place-r (:arr arr)) 2)]
+                             (or (zero? (long n))
+                                 (and (= 1 (long n)) (:unsafe (:arr arr)) (not (and (some? (:c i)) (zero? (compare (:c i) 0)))) (not (fault? "trailing-one"))))))
                       (let [ap (:arr arr) et (second (place-r ap))
                             _ (when-let [l (:local ap)] (swap! *f* update :mut conj l))
                             base {:e (list 'as (list '&raw 'mut (or (:sbase ap) (:p ap))) (ty-form {:ptr et})) :t {:ptr et} :fx (:fx ap)}]
@@ -2585,11 +2592,32 @@
     (when used (machine! :va "a va_list stored behind a pointer, used as a value"))
     (fn [e] (in-unsafe (if (fault? "va-ptr-store") (list 'let '_ e) (list '.write (second x) e))))))
 
+(defn- late-read?
+  "Whether the flat.store op stores a bare read beside a place that calls (`a[f ()] = g`): gcc reads g at the store, after f;
+  Rust evaluates an assignment's right side first (c2r-silent-1224). Converted or computed, the value is read before the call
+  in gcc too. A local whose address nobody takes is read by no call. C2R_FAULT store-read: never."
+  [op]
+  (let [[p v] (operands op)
+        reach (fn reach [v] (when-let [o (get *prod* v)]
+                              (cons o (concat (mapcat reach (operands o)) (map first (facts/walk o))))))
+        ;; (a cast to the read's own type is the read)
+        src (loop [o (get *prod* v)]
+              (let [i (when (and o (= "num.conv" (oname o))) (get *prod* (first (operands o))))]
+                (if (and i (= (some-> (:c.type (attrs o)) ct chk/unq) (some-> (:c.type (attrs i)) ct chk/unq))) (recur i) o)))
+        pl (when (and src (= "flat.load" (oname src))) (get *prod* (first (operands src))))
+        own (when (and pl (= "place.ref" (oname pl))) (first (operands pl)))
+        same (delay (set (for [[r o] *prod* :when (and (= "place.ref" (oname o)) (= own (first (operands o))))] r)))]
+    (boolean (and pl (not (fault? "store-read"))
+                  (some #(#{"core.call" "core.call-indirect"} (oname %)) (reach p))
+                  (or (nil? own) (some (fn [r] (some #(not (#{"flat.load" "flat.store" "flat.update"} (first %))) (get *cons* r))) @same))))))
+
 (declare bind-place bind-value fixed-place-form?)
 (defn- store
-  "The statements setting place p to value v (converted to its type), and the value (when used)."
+  "The statements setting place p to value v (converted to its type; :late: read after the place, late-read?), and the value
+  (when used)."
   [p v used]
-  (let [p (if (:refs *p*) (refs/stored (refs-env) p) p)
+  (let [late (:late v) v (dissoc v :late)
+        p (if (:refs *p*) (refs/stored (refs-env) p) p)
         _ (mark-mut! p)
         t (:t p)
         rt (place-r p)
@@ -2608,7 +2636,8 @@
         late? (fault? "store-late")
         ;; a bit-field's place with effects (`p->b = 5`, p a volatile pointer) bound whatever the value: the store reads its run
         ;; and writes it. C2R_FAULT bit-fx: not bound, refused
-        [ppre p] (if (or (and (:fx v) (not vptr) (not late?) (not (fixed-place-form? (:p p))))
+        [ppre p] (if (or (and late (:fx p) (not vptr))
+                         (and (:fx v) (not vptr) (not late?) (not (fixed-place-form? (:p p))))
                          (and (:bit p) (:fx p) (not (fault? "bit-fx"))))
                    (bind-place p true) [nil p])
         [vpre v] (if (and (:fx v) (not vptr) (not late?) (:bit p) (not used)) (bind-value v) [nil v])
@@ -2738,7 +2767,10 @@
   (let [f (cs/undatum (:c.form (attrs op)))
         [units esize] (build/string-units f)]
     (if (= 1 (long esize))
-      {:str (let [bs (build/units->bytes units esize)] (apply str (map #(char (bit-and (long %) 0xff)) bs)))}
+      ;; a u8 string's elements are unsigned char (C23's char8_t; c2r-silent-1224: read as char, u8"\xff"[0] was -1).
+      ;; C2R_FAULT u8-char: char
+      (cond-> {:str (let [bs (build/units->bytes units esize)] (apply str (map #(char (bit-and (long %) 0xff)) bs)))}
+        (and (= :uchar (:k (ct (:of (ct (:c.type (attrs op))))))) (not (fault? "u8-char"))) (assoc :et 'u8))
       (let [et (rtype (:of (ct (:c.type (attrs op)))))]
         (when-not (and (int-t? et) (= (long esize) (quot (long (first (int-info et))) 8))) (machine! :string (str "a wide string of " esize "-byte units as " et)))
         {:str (mapv #(wrap-n % et) units) :et et}))))
@@ -3080,6 +3112,9 @@
     (if plain?
       (atomic-plain nm args)
       (let [r (cond (= :fence aop) nil
+                    ;; the byte at the address, whatever it points to (the builder's; an int's four had been read and written:
+                    ;; c2r-silent-1224). C2R_FAULT tas-wide: the object's own size
+                    (and (#{:tas :clear} aop) (not bool?) (not (fault? "tas-wide"))) (if ('#{i8 u8} r0) r0 'u8)
                     (and generic? (not (or (int-t? r0) (ptr-t? r0))))
                     (or (get {1 'u8 2 'u16 4 'u32 8 'u64} (long (rsize r0))) (machine! :atomic (str nm " on an object of libatomic's size")))
                     :else r0)
@@ -3244,30 +3279,29 @@
       ;; the address itself on x86-64, as ci's builder answers (builtins.cc's expand_builtin_extract_return_addr)
       ("__builtin_extract_return_addr" "__builtin_frob_return_addr") (if (fault? "return-addr") (machine! :builtin b) (conv (first args) (rtype (:c.type (attrs op)))))
       ("__builtin_expect" "__builtin_expect_with_probability")
-      (let [fx (filter :fx (rest args)) v (first args)]
+      (let [fx (filter :fx (rest args)) v (first args)
+            ;; its result is a long (c2r-silent-1224: `__builtin_expect (x, 1) - 5 < 0` of an unsigned x was never true); a
+            ;; truth, 0 or 1 in any type, and an integer or a pointer only tested as one stay as they are (a double is
+            ;; converted first: 0.5 is a long's 0). C2R_FAULT expect-type: always
+            v (if (or (= 'bool (:t v)) (fault? "expect-type")
+                      (let [cs (get *cons* (first (results op)))] (and (or (ptr-t? (:t v)) (some-> (int-info (:t v)) first long (<= 64)))
+                                                                          (seq cs) (every? #{["scf.if" 0] ["num.not" 0]} cs))))
+                v (conv v (rtype (:c.type (attrs op)))))]
         (if (seq fx) {:e (apply list 'do (concat (map #(list :semi (:e %)) fx) [(:e v)])) :t (:t v) :fx true} v))
       ;; K3-S4 (K3-D4 (a)): the checker's fold, 1 only for an operand that is an integer constant expression in C (its
       ;; :value; ci's builder the same), else 0, the operand never evaluated; where gcc's inlining folds an inlined argument
       ;; to 1 (KDS R8) the answer is 0 (§15.12). C2R_FAULT constant-p-zero: always 0 (gcc's -O0 answer, D4 (b))
       ;; 818-D6: gcc's type class of the operand's C type, as ci's builder answers it (build.ae's __builtin_classify_type: the
-      ;; type decayed, an enum its underlying type), the operand never evaluated (one with an effect refused, not dropped).
-      ;; C2R_FAULT classify-bool: _Bool an integer's 1 (818-D6)
+      ;; type decayed and promoted, type-class: c2r-silent-1224), the operand never evaluated (one with an effect refused, not
+      ;; dropped). C2R_FAULT classify-bool: _Bool a class of its own, 4 (818-D6's answer until ci's builder was cured)
       "__builtin_classify_type"
       (let [a (first (operands op))
             o (or (get *prod* a) (machine! :builtin "__builtin_classify_type of an operand of no operation"))
             _ (when (some :fx args) (machine! :builtin "__builtin_classify_type of an operand with an effect"))
             ;; a literal's type its :c.lit-type (core.lit's, the review's H2)
             t (ct (or (:c.type (attrs o)) (:c.lit-type (attrs o))))
-            _ (when-not (:k t) (machine! :builtin (str "__builtin_classify_type of an operand of no C type (" (oname o) ")")))
-            t (if (#{:array :fn} (:k t)) {:k :ptr} t)
-            t (if (= :enum (:k t)) (let [[_ rec] (rec-of t)] (ct (or (:under rec) {:k :uint}))) t)]
-        (lit (case (:k t)
-               :void 0
-               :bool (if (fault? "classify-bool") 1 4)
-               (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
-               :bitint 18 :ptr 5 (:float :double :ldouble :float32 :float64) 8 :complex 9 :struct 12 :union 13
-               -1)
-             'i32))
+            _ (when-not (:k t) (machine! :builtin (str "__builtin_classify_type of an operand of no C type (" (oname o) ")")))]
+        (lit (if (and (= :bool (:k t)) (fault? "classify-bool")) 4 (build/type-class t)) 'i32))
       "__builtin_constant_p"
       (let [v (:value (attrs op))] (lit (if (and (number? v) (not (fault? "constant-p-zero"))) (long v) 0) 'i32))
       ;; ci's builder's answer (FORTIFY off: gcc's "unknown", KDS §4.7): (size_t)-1 for the maximum's types 0 and 1, 0 for
@@ -3835,7 +3869,7 @@
       "core.call" (call-value op args)
       "core.builtin" (builtin-value op args)
       "core.va-arg" (va-arg-place op (first args))
-      "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place")) (store p v true))
+      "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place")) (store p (cond-> v (late-read? op) (assoc :late true)) true))
       "flat.update" (let [[p v] args] (when-not (:p p) (machine! :pointer "an update of no place")) (update-place op p v true))
       ;; a label's address (§15.2's D): its state number as a pointer, constant (a static's initializer may hold it)
       "core.label-addr" (let [l (name (second (un (:c.form a))))
@@ -3954,6 +3988,11 @@
                      (apply list 'do (concat (for [[s p] (sort-by (comp str key) ps)] (list 'let p (list '&raw 'mut s)))
                                              [(list (rt! "Cleanup") (list 'move 'fn [] (apply list 'do ss)))])))]])))
 
+(defn- block-names "The names the statements of a block declare in it, not in a block inside." [stmts]
+  (into #{} (mapcat (fn [s] (cond (and (vector? s) (= :let (first s))) [(:sym (second s))]
+                                  (and (seq? s) (= 'let (first s))) (filter symbol? (tree-seq coll? seq (second s))))))
+        stmts))
+
 (defn- loop-stmts [op]
   (let [[ri rc rs rb] (regions op)
         h (un (:c.head (attrs op)))
@@ -3978,6 +4017,13 @@
         test (cond (and never (not (fault? "loop-false"))) (list 'break (use-label! L))   ; C2R_FAULT: its test dropped
                    (and cond-form (not while?)) (list 'if (list '! cond-form) (list 'break (use-label! L))))
         lbl (when (label-used? L) [(list 'quote (symbol L))])
+        ;; the body's block is C's own: its declarations are out of scope in the step and in a do-while's test, which stand
+        ;; after it in Rust's one block (c2r-silent-1224: `for (int i ..; i++) { int i = 5; i++; }` stepped the inner i). It keeps
+        ;; its braces where one of its names is named there, or where an object of its own has a cleanup, which runs before the
+        ;; step. C2R_FAULT loop-scope: never
+        after (if do-while? (conj (vec cstmts) test) step)
+        body (if (and (seq after) (not (fault? "loop-scope")) (or (some guard-marker? body) (some (block-names body) (filter symbol? (tree-seq coll? seq after)))))
+               [(apply list 'do body)] body)
         loop-form (cond
                     do-while? (apply list 'loop (concat lbl body cstmts (when test [test])))
                     while? (apply list 'while (concat lbl [cond-form] body step))
@@ -4007,7 +4053,10 @@
   (vec (for [l labels]
          (if (= "scf.default" (oname l))
            :default
-           (let [vals (mapv #(lit-form (wrap-n (if w (facts/wrap-bits % (first w) (second w)) %) t) t) (case-consts l))]
+           (let [cs (mapv #(wrap-n (if w (facts/wrap-bits % (first w) (second w)) %) t) (case-consts l))
+                 ;; `case -1 ... 5` of an unsigned value: empty, as gcc warns; Rust has no such pattern (rustc's E0030)
+                 _ (when (and (= 2 (count cs)) (pos? (compare (first cs) (second cs)))) (machine! :shape "a case range of no value"))
+                 vals (mapv #(lit-form % t) cs)]
              (if (= 2 (count vals)) (list '..= (first vals) (second vals)) (first vals)))))))
 
 (defn- or-pat [ps] (if (= 1 (count ps)) (first ps) (apply list (symbol "|") ps)))
@@ -4407,8 +4456,11 @@
       "scf.if" (let [[c] (mapv take-val (operands op))
                      [r1 r2] (regions op)
                      used0 (:used @*f*)
-                     t (block-stmts (region-ops r1))
-                     e (when r2 (block-stmts (region-ops r2)))
+                     ;; a ?: of void type, one branch a value (`c ? f () : (void)0`): the value no use, its effect a statement
+                     ;; (c2r-silent-1224: not yet before)
+                     arm (fn [r] (if (= "scf.yield" (some-> (last (region-ops r)) oname)) (effect-region r) (block-stmts (region-ops r))))
+                     t (arm r1)
+                     e (when r2 (arm r2))
                      eops (when r2 (region-ops r2))
                      else-form (cond
                                  (nil? r2) nil
@@ -4448,7 +4500,7 @@
       "scf.yield" (machine! :shape "a yield as a statement")
       ;; an expression statement
       (let [v (cond
-                (= n "flat.store") (let [[p x] (mapv take-val (operands op))] (when-not (:p p) (machine! :pointer "a store of no place")) (store p x false))
+                (= n "flat.store") (let [[p x] (mapv take-val (operands op))] (when-not (:p p) (machine! :pointer "a store of no place")) (store p (cond-> x (late-read? op) (assoc :late true)) false))
                 (= n "flat.update") (let [[p x] (mapv take-val (operands op))] (when-not (:p p) (machine! :pointer "an update of no place")) (update-place op p x false))
                 :else (op-value op))]
         (cond
@@ -4460,7 +4512,8 @@
           ;; a volatile object an expression statement names is read (`v;`, `(void)*p;`), as ci's builder reads it
           (and (:p v) (nil? (:e v)) (:vol v) (not (vector? (place-r v)))) [(list :semi (:e (read-place v)))]
           ;; a place dropped with effects (`"+r"(*bar())`, ci's lowered asm operand: its place evaluated once, not read):
-          ;; its address computed for its effects
+          ;; its address computed for its effects; a compound literal, no place in Rust, as a value (rustc's E0745)
+          (and (:p v) (nil? (:e v)) (:fx v) (:rvalue v)) [(list :semi (:p v))]
           (and (:p v) (nil? (:e v)) (:fx v)) [(list :semi (cond-> (list '&raw 'const (or (:sbase v) (:p v))) (:unsafe v) in-unsafe))]
           ;; a value dropped: its statement ends in `;` (a block-like one too, and as a block's last)
           (:fx v) [(list :semi (:e v))]
@@ -4475,6 +4528,12 @@
   [region loop?]
   (when (some guard-marker? region) (machine! :cleanup "a goto's region cuts the scope of an object with a cleanup"))
   (let [pre (java.util.ArrayList.)
+        ;; a name of two of the function's objects: hoisted, the one would stand before what names the other (c2r-silent-1224:
+        ;; `int a = 1; { if (x) goto out; r += a; int a = 3; .. out: }` read the inner a's 0). C2R_FAULT hoist-name: hoisted
+        two? (let [ns (frequencies (vals (:names @*f*)))] (fn [sym] (and (> (long (get ns sym 0)) 1) (not (fault? "hoist-name")))))
+        _ (doseq [[i s] (map-indexed vector region) :when (and (let-marker? s) (two? (:sym (second s))))
+                  :when (some #{(:sym (second s))} (tree-seq coll? seq (subvec (vec region) 0 i)))]
+            (machine! :dispatch (str "a goto over the declaration of " (:sym (second s)) ", which hides another object of its name (D)")))
         top (vec (for [s region]
                    (if (let-marker? s)
                      (let [d (second s)]
@@ -4486,7 +4545,7 @@
                      s)))
         lets (filter let-marker? (tree-seq coll? seq top))
         dup (set (for [[sym n] (frequencies (map #(:sym (second %)) lets)) :when (> (long n) 1)] sym))
-        nested (if loop? (filter #(and (:noinit (second %)) (not (dup (:sym (second %))))) lets) [])
+        nested (if loop? (filter #(and (:noinit (second %)) (not (dup (:sym (second %)))) (not (two? (:sym (second %))))) lets) [])
         gone (set (map #(:pv (second %)) nested))
         strip (fn strip [x]
                 (cond (and (let-marker? x) (gone (:pv (second x)))) [:gone]
