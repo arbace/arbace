@@ -7063,7 +7063,9 @@
                (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (copy-assign? g id))) (:methods (abi/cls id)))
                (let [d (:dtor (abi/cls id))] (or (nil? d) (:implicit (fnd d)))))
       (let [rref {:k :rref :to t}]
-        (implicit-fn! id :ctor (:name c) {:k :fn :ret abi/void :ps [rref] :va false} :trivial (trivial-copy? id) :cx-move true)
+        ;; (cpp-implicit-copies-1224: trivial by the bases' and members' moves, [class.copy.ctor]/11, not by their copies: a member whose
+        ;; class declares a move constructor and no copy was moved by its bytes, its constructor never called, an owning pointer freed twice)
+        (implicit-fn! id :ctor (:name c) {:k :fn :ret abi/void :ps [rref] :va false} :trivial (members-move-trivial? id) :cx-move true)
         (implicit-fn! id :method "operator=" {:k :fn :ret (abi/lref t) :ps [rref] :va false} :op "=" :trivial (trivial-assign? id) :cx-move true))))
     (doseq [x (:methods (abi/cls id))]
       ;; (queue 351: an assignment's triviality is its own, [class.copy.assign]/9: not the copy constructor's, which
@@ -7556,7 +7558,7 @@
 ;; for what the slice's code asks: initializers of globals, constexpr and const integral locals, array bounds and case
 ;; labels); anything else is not a constant (ex-info {:codegen/not-constant true})
 
-(declare analyze-fn! stmt ce-exec)
+(declare analyze-fn! stmt ce-exec ce-memberwise nontrivial-member? array-elem-class)
 
 ;; h-cpp-consteval: the cells whose objects' lifetimes ended (an atom of a set: a block's locals after it, a call's parameters
 ;; after it, a full-expression's temporaries after it, [basic.life], [class.temporary]/4) and the temporaries of the
@@ -8709,7 +8711,7 @@
                                   ;; (cpp-def3, the checker: [class.copy.assign]/12 since C++14, an implicit or defaulted
                                   ;; assignment constexpr by its class's and subobjects': evaluated memberwise below,
                                   ;; cpp1y/constexpr-89336-3.C's `w.a = { 5, 0 }` of a union's struct member)
-                                  (and (checking?) (cx-implicit-assign-constexpr? f))))
+                                  (cx-implicit-assign-constexpr? f)))
                          (:virtual e))
                  (not-constant "a call of " (:name f)))
                ;; (h-cpp-read: a call from within the function's own definition, before its body is analyzed -- f3's
@@ -8740,11 +8742,15 @@
                  (if (and this (= "=" (:op f)) (or (:defaulted f) (:implicit f)) (not (:body f)) (= 1 (count (:args e))))
                    ;; (a defaulted or implicit copy or move assignment: the object's value, memberwise, [class.copy.assign]/12;
                    ;; the result the object)
-                   (let [v (ce-init (first (:ps (:ty f))) (first (:args e)) env)]
+                   (let [v (ce-init (first (:ps (:ty f))) (first (:args e)) env) as (ce-memberwise (:id f))]
                      ;; (cpp-def3: the object's store judged as an assignment's: outside its lifetime, a const object,
                      ;; cpp1y/constexpr-lifetime7.C's `x = T()` after `x.~T()`)
                      (when (checking?) (ce-check-const! e this))
-                     (ce-put! this (if (ce-loc? v) (ce-get v) v))
+                     ;; (cpp-implicit-copies-1224: a member's own operator= called, [class.copy.assign]/12; its value had been put)
+                     (if as
+                       (ce-exec {:s :block :items (:tassign as)}
+                                (assoc env ::this this ::fn (:id f) ::ret abi/void (first (:params as)) (atom (if (ce-loc? v) v (ce-cell-loc v)))))
+                       (ce-put! this (if (ce-loc? v) (ce-get v) v)))
                      this)
                    (let [env2 (cond-> (assoc (ce-args-env f (:args e) env) ::ret rt ::fn (:id f)) this (assoc ::this this))
                          p0 (some-> *ce-pos* deref)
@@ -8955,6 +8961,11 @@
     (if (= :refused alt) (not-constant "an if consteval's branch not analyzed") (ce-exec alt env))
   (case (:s s)
     (nil :null) [:normal]
+    ;; (cpp-implicit-copies-1224: an implicit assignment's member array, ce-memberwise)
+    :copy-bytes (let [ec (array-elem-class (:ty (:src s)))]
+                  (when (and ec (some #(nontrivial-member? % ec) [:assign :massign])) (not-constant "a member array's elements assigned"))
+                  (ce-put! (ce-lv (:dst s) env) (ce-glvalue (:src s) env))
+                  [:normal])
     :block (let [env (atom env) env0 @env
                  ;; (cpp-ce2: the block's objects in their declarations' order, destroyed in the reverse at its end)
                  order (atom [])
@@ -9827,6 +9838,17 @@
                 (not (and (:cls f) (some-> (abi/cls (:cls f)) :lambda)))
                 (:node f) (not (header-node? (:node f))) (not (str/starts-with? (str (:name f)) "__")))))
 
+(defn- ce-memberwise
+  "cpp-implicit-copies-1224: the implicit or defaulted copy or move `fid`, analyzed, when a base's or a member's own one is not trivial;
+  nil when the object's value is what it makes."
+  [fid]
+  (let [f (fnd fid) id (:cls f) op (cond (copy-ctor? f id) :copy (move-ctor? f id) :move (copy-assign? f id) :assign :else :massign)]
+    (when (and (not (:union (abi/cls id))) (some (partial nontrivial-member? op) (class-like-members id)))
+      (when-not (or (:tinits f) (:tassign f))
+        (try (analyze-implicit! fid)
+             (catch arbace.lang.ExceptionInfo x (not-constant "a member's copy: " (.getMessage x)))))
+      (fnd fid))))
+
 (defn- ce-construct
   "The value of an object of class `cid` its constexpr constructor `fid` makes from the initializers `args`: its
   mem-initializers (the bases', then the members', [class.base.init]/13), then its body with `this`; `start` the object
@@ -9865,8 +9887,9 @@
     (when (seq (abi/vbases-init cid)) (not-constant "a class with virtual bases"))
     (when-not (:tbody f) (when (:body f) (binding [*ce-manifest* false] (analyze-fn! fid))))
     (if (and (or (:defaulted f) (:implicit f)) (not (:body f)) (= 1 (count args))
-             (or (copy-ctor? f cid) (move-ctor? f cid)))
-    ;; (a defaulted or implicit copy or move constructor: the object's value, memberwise, [class.copy.ctor]/14)
+             (or (copy-ctor? f cid) (move-ctor? f cid)) (not (ce-memberwise fid)))
+    ;; (a defaulted or implicit copy or move constructor: the object's value, memberwise, [class.copy.ctor]/14; where a base's or a
+    ;; member's constructor is no trivial one it is called, below: cpp-implicit-copies-1224, its value had been copied)
     (let [v (ce-init (first (:ps (:ty f))) (first args) env)]
       (if (ce-loc? v) (ce-get v) (not-constant "a copy of a value")))
     (let [f (fnd fid)
@@ -9990,6 +10013,9 @@
                              (ce-scalar-subobject? u))
                     (ce-top-sure! "the value of '" (:name v) "' is not usable in a constant expression"))))
               (ce-glvalue (:e i) env))
+      ;; (cpp-implicit-copies-1224: a member array; the checker writes one of a class with constructors of its own so too)
+      :copy-bytes (let [ec (array-elem-class (:ty (:e i)))]
+                    (if (and ec (some #(nontrivial-member? % ec) [:copy :move])) (not-constant "a member array's elements copied") (ce-glvalue (:e i) env)))
       :zero (if u (ce-zero-of u) 0)
       ;; (cpp-vec: a vector from a braced list, its lanes' values and zeros to its length, as an array's)
       :vec (if (and u (= :vec (:k u)))
@@ -10196,10 +10222,11 @@
 ;; cpp-ce2 (the checker): __builtin_bit_cast(T, e), std::bit_cast's ([bit.cast]/1; clang's BuiltinBitCastExpr, GCC's
 ;; cp_build_bit_cast): T and e's type complete, trivially copyable, of one size, T no array (GCC's diagnostics); the value the
 ;; constant evaluator's ce-bit-cast. The code generator's mode refuses it as before (no lowering yet).
+(declare trivially-copyable?)
 (defn- bc-trivially-copyable? [t]
   (let [u (abi/unq (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))]
     (and (not (abi/ref? u))
-         (or (abi/scalar? u) (and (abi/class? u) (trivial-copy? (:id u)) (trivial-dtor? (:id u)))))))
+         (or (abi/scalar? u) (and (abi/class? u) (trivially-copyable? (:id u)))))))
 
 (defn- bit-cast-expr [ctx t e]
   (when-not (checking?) (fail :expr "a builtin expression __builtin_bit_cast"))
@@ -11100,7 +11127,9 @@
                (some #(sub-bad? (:cls %)) (:bases c))
                (some (fn [fl] (let [t (:ty fl) k (sub t) e (elem t)]
                                 (cond k (and (not (and (= :default kind) (:init fl)))
-                                             (or (sub-bad? k) (and (:union c) (not (and (= :default kind) (some :init fields))) (variant-bad? k))))
+                                             (or (sub-bad? k) (and (:union c) (not (and (= :default kind) (some :init fields))) (variant-bad? k))
+                                                 ;; (cpp-implicit-copies-1224: a const member of a class with no const operator=)
+                                                 (and (:c e) (#{:assign :massign} kind) (not-any? :cq (copies k false)))))
                                       (abi/ref? t) (or (#{:assign :massign} kind) (and (= :default kind) (not (:init fl))) (and (= :copy kind) (= :rref (:k t))))
                                       (:c e) (or (#{:assign :massign} kind) (and (= :default kind) (not (:init fl)) (not (:union c))))
                                       :else false)))
@@ -11117,6 +11146,30 @@
                           (let [v (defined-deleted? f (:cls f))]
                             (when (and g (:complete (abi/cls (:cls f)))) (upd-fn! (:id f) assoc :defined-deleted v))
                             v)))))))
+
+;; cpp-implicit-copies-1224: what the type traits ask of a class ([class.prop]/1, [class.copy.ctor]/11, [class.copy.assign]/9): each asked by
+;; its own member. trivial-copy? alone had answered them, so a class with a move constructor of its own and no copy was trivially
+;; copyable, and std::vector moved it by memmove.
+(defn nontrivial-member?
+  "Whether the member that copies, moves or assigns (`op` :copy, :move, :assign, :massign) an object of the class `id` is not trivial: a
+  move by the copy's when the class has none."
+  [op id]
+  (let [c (abi/cls id)
+        [p k up] (case op :copy [copy-ctor? :ctors] :move [move-ctor? :ctors :copy] :assign [copy-assign? :methods] :massign [move-assign? :methods :assign])
+        given? #(not (or (:implicit %) (and (:defaulted %) (not (:ool-defaulted %)) (not (:out-of-line-default %)))))
+        fs (remove #(and up (not (given? %)) (gone? %)) (filter #(p % id) (map fnd (k c))))]
+    (if (and up (empty? fs))
+      (nontrivial-member? up id)
+      (boolean (some #(cond (and (map? (:node %)) (:explicitlyDeleted (:node %))) false
+                            (given? %) true
+                            :else (or (abi/dynamic? id) (some (partial nontrivial-member? op) (class-like-members id))))
+                     fs)))))
+
+(defn trivially-copyable?
+  "[class.prop]/1 as g++ and clang answer it: the destructor of the class `id` is trivial, and so is every copy or move constructor or
+  assignment the program does not delete."
+  [id]
+  (and (trivial-dtor? id) (not-any? #(nontrivial-member? % id) [:copy :move :assign :massign])))
 
 (defn- asks?
   "Whether the program asks here if an expression is well-formed, and the code generator answers (*in-requirement*)." []
@@ -12454,7 +12507,7 @@
       (fail :varargs "binding a const reference to a volatile object passed through '...' discards qualifiers"))
     (when (abi/class? (abi/unq (:ty a)))
       (let [id (:id (abi/unq (:ty a)))]
-        (when-not (and (trivial-copy? id) (trivial-dtor? id)) (fail :varargs "a non-trivial class through ..."))))
+        (when-not (and (trivial-copy? id) (move-trivial? id) (trivial-dtor? id)) (fail :varargs "a non-trivial class through ..."))))
     (if (abi/class? (abi/unq (:ty a)))
       (assoc (init-for (abi/unq (:ty a)) a ctx :copy) :va-ty (abi/unq (:ty a)))
       (let [t (abi/unq (:ty a))]
@@ -23750,6 +23803,13 @@
                     (if (abi/arr? (abi/unq (:ty d))) (array-assigns ctx d s) [(full (assign-node ctx d s))])))
           (range (:n (abi/unq (:ty dst))))))
 
+(defn- memberwise-array?
+  "Whether an implicit member copies the member array of type `t` element by element: always for the code generator; for the checker one
+  of at most 256 elements, whose constant evaluation wants each constructor's value (cpp-implicit-copies-1224)."
+  [t]
+  (or (not (checking?))
+      (<= (long (loop [t (abi/unq t) n 1] (if (abi/arr? t) (recur (abi/unq (:of t)) (* n (long (or (:n t) 1000)))) n))) 256)))
+
 (defn- analyze-implicit*!
   "An implicit (or defaulted) special member's definition: params and, for a default constructor, the members'
   initializers."
@@ -23920,7 +23980,7 @@
                                      {:field (:i fl) :init (let [t (:ty fl)]
                                                              (if (abi/arr? t)
                                                                  (let [ec (array-elem-class t)]
-                                                                   (if (and ec (not (checking?)) (not (and (trivial-copy? ec) (move-trivial? ec))))
+                                                                   (if (and ec (memberwise-array? t) (not (and (trivial-copy? ec) (move-trivial? ec))))
                                                                      (array-copy-init ctx t (field-node src cls (:i fl)) :direct)
                                                                      {:i :copy-bytes :e (field-node src cls (:i fl))}))
                                                                  (init-for t [(field-node src cls (:i fl))] ctx :direct)))}))})))))
@@ -23935,7 +23995,7 @@
                    (vec (concat (for [b (:bases c)] (full (assign-node ctx (subobject-lv me (:cls b)) (subobject-lv src (:cls b)))))
                                 (mapcat (fn [fl]
                                           (let [d (field-node me cls (:i fl)) s (field-node src cls (:i fl)) ec (when (abi/arr? (:ty fl)) (array-elem-class (:ty fl)))]
-                                            (cond (and ec (not (checking?)) (not (trivial-assign? ec))) (array-assigns ctx d s)
+                                            (cond (and ec (memberwise-array? (:ty fl)) (not (trivial-assign? ec))) (array-assigns ctx d s)
                                                   (abi/arr? (:ty fl)) [{:s :copy-bytes :dst d :src s}]
                                                   :else [(full (assign-node ctx d s))])))
                                         (:fields c)))))))))))

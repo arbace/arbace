@@ -36347,6 +36347,17 @@ outside a requirement what g++ builds is built (the sample new-undeletable). g++
 - `requires(void *p) { delete p; }` ([expr.delete]/1: a pointer to an object type);
 - a concept that names a private member, asked for first inside the member's class or by its friend: a concept's answer is one ([temp.constr.atomic]/3).
 
+**An implicit copy or move calls its members' own** (cpp-implicit-copies-1224). The implicit move constructor is trivial when the bases' and the
+members' moves are ([class.copy.ctor]/11). It had taken the copy constructor's triviality, and a class that declares a move constructor and no copy
+counts as copied by its bytes there, its copy deleted only in the checker: the members of such a class were moved by their bytes, their constructor
+never called, and an owning pointer was freed twice. (`std::unique_ptr` deletes its copy by name and was right.) A constant evaluation's implicit
+copy, move or assignment runs the members' own constructors and assignments (ce-memberwise), where it had taken the object's value; the code
+generator evaluates an implicit assignment too, refused before. `is_trivially_copyable` asks all four copy and move members and the destructor
+(trivially-copyable?), `is_trivially_constructible` and `is_trivially_assignable` the member the argument takes (nontrivial-member?): the copy
+constructor had answered for all of them, so std::vector moved such elements by memmove. Where g++ 15.2 and clang++ 23 differ, a class whose copy
+is defaulted and so deleted by a member, `struct { U u; CP(const CP &) = default; }`, is trivially copyable as clang++ has it. In the checker a member
+array of more than 256 elements whose class is not copied trivially is no constant. Rows: silent/implicit-move and silent/implicit-copy-constant.
+
 **A friend is an entity** (cpp-friends-1224), the same for the checker and the code generator, which had matched a friend function by its name alone
 (`n::is` counted as the befriended `::is`) and a friend class by its name. A friend function is known by its scope, the namespace or the class whose
 member it names, by being a template or not, by its parameter types, or for a template its function type with the template parameters by
