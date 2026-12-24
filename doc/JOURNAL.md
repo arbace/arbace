@@ -4122,3 +4122,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Cure:** the two names at their files' places in Go's order, `:val` true on Linux and false elsewhere. The compiled executables were never wrong: gc orders by itself.
 - **Checks:** `bin/goi init-order` 0 faults over 67 packages, its control reported. Not run: goi-check whole.
 - **Why it came through:** the landings' light checks don't run init-order (16 s); from now on they do when go/arbace changed.
+
+## 2026-12-24 14:00 UTC: C's composite types as gcc 15.2 forms them (c-composite-1224)
+
+- **What:** 103 small files asked of both compilers, 69 for the type formed (by _Generic, sizeof, typeof) and 34 for refusals: ci gave another type than gcc in 45 of the 69, most without a word. The composite of two pointers, of functions' parameters and results and of two structures of one tag was one of the two as it stood; now `merge-types` (arbace/c/check.ae) forms it through pointers, arrays, functions, structures and unions, for a redeclaration, `?:`, and a block's extern.
+- **Silent faults cured on the way:** `struct b;` in a block meant the outer `struct b`, so the block's pointers had the outer one's size; before C23 two structures of one tag in one unit were one type; `typeof_unqual` of an array kept its elements' qualifiers.
+- **Two of gcc's C23 rows, recorded as passes, that failed on main** outside the essential list: c23-enum-6.c (an enumeration whose underlying type is bool takes a pointer) and c23-constexpr-1.c (a constexpr structure copied or used as an element lost its members' values). c23-tag-composite-1.c, the essential list's red row, passes: 112 of 112.
+- **Alternative not taken:** only the two member cases the red row needs; the other forms were wrong in the same way, and silent.
+- **Read by a1dc4b29c3f73cd8e** (about 210 declarations beside gcc, gnu23 and gnu17): programs refused that gcc takes, cured at 98484807c3; yes. **Left, both loud or rare:** a definition in the old style whose parameters match its prototype partly as written and partly promoted is refused; `static int a[]; void f (void) { extern int a[3]; }` is taken where gcc refuses.
+- **Checks:** 650 of the record's dg files in eleven slices, ci-run whole (254 pass, 2 in their classes), test/c/run/composite.c by ci and AOT. Not run: the binary-constants files.
