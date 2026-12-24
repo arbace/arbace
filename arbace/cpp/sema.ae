@@ -23559,11 +23559,13 @@
 ;; taken them: `goto L; S s; L: ;` destroyed an s never constructed.
 (defn- vacuous?
   "Whether the declaration statement `d`'s initialization is vacuous ([basic.life]/1): none, or of a class (or an array of one) by a
-  trivial default constructor. Its destructor need not be trivial since CWG 2256 (g++'s rule; clang++ 23 refuses the jump)."
+  trivial default constructor. Its destructor need not be trivial since CWG 2256 (g++'s rule; clang++ 23 refuses the jump), but that of
+  an array's elements must (both refuse `A b[2];`)."
   [d]
-  (let [v (var* (:var d)) t (:ty v) b (when-not (abi/ref? t) (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))]
+  (let [v (var* (:var d)) t (:ty v) a? (and (not (abi/ref? t)) (abi/arr? (abi/unq t))) b (when-not (abi/ref? t) (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))]
     (or (:extern d) ; (the checker's: a declaration alone)
-        (and (some? b) (not (:vla-n v)) (= :none (:i (:init d))))))) ; (:none a class's by a trivial constructor alone)
+        (and (some? b) (not (:vla-n v)) (= :none (:i (:init d)))
+             (not (and a? (abi/class? b) (not (trivial-dtor? (:id b))))))))) ; (:none a class's by a trivial constructor alone)
 
 (defn- jump-refusals
   "Each jump of the function body `s` into a region it may not enter: [message label-statement seen?], the first region a label is in and
@@ -23681,7 +23683,7 @@
                   (enter! (:scope ic) (:name loopd) {:e :var :id lid})
                   [{:s :decl :var lid :init linit}]))]
     {:s :block :items [{:s :decl :var rid :init rinit} {:s :decl :var bid :init binit} {:s :decl :var eid :init einit}
-                       {:s :for :cond cnd :inc inc :body {:s :block :items (conj (vec decls) (stmt ic body))}}]}))
+                       {:s :for :cond cnd :inc inc :body {:s :block :items (conj (mapv #(dissoc % :cx-seen) decls) (stmt ic body))}}]}))
 
 (defn- constexpr-if-value
   "An if constexpr's condition's value ([stmt.if]/2: a contextually converted constant expression of type bool): an
@@ -24108,7 +24110,7 @@
                            {:s :decl :var eid :init {:i :expr :e {:op :ptradd :o "+" :p (rv range-e) :n {:op :int :v (:n at) :ty abi/long* :cat :pr} :ty pt :cat :pr}}}
                            {:s :for :cond {:op :cmp :o "!=" :l (rv bvar) :r (rv evar) :ct pt :ty abi/bool* :cat :pr}
                             :inc {:op :incdec :o "++" :post false :e bvar :ty pt :cat :lv}
-                            :body {:s :block :items (conj (vec decls) (stmt ic body))}}]})))))
+                            :body {:s :block :items (conj (mapv #(dissoc % :cx-seen) decls) (stmt ic body))}}]})))))
     ;; (queue 393: [stmt.return.coroutine]: co_return; and co_return of a void operand promise.return_void(), co_return e
     ;; promise.return_value(e) -- a local of class type named alone moved, [class.copy.elision]/3 -- then the final suspend)
     "CoreturnStmt" (if (:coro ctx)

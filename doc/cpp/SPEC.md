@@ -1282,9 +1282,10 @@ g++ 15.2).** The code generator does not ask the checker, so it refuses by itsel
 or a case label past an initialized variable ([stmt.dcl]/3), into a try block or a handler ([except.pre]/2), a constexpr if's
 substatement or a statement expression, and a goto to a label that is not there. All had been taken, `goto L; S s; L: ;` destroying an s
 never constructed. An initialization is vacuous when there is none and the class has a trivial default constructor; its destructor need not be trivial
-(CWG 2256, g++.dg's init/goto4.C; clang++ 23 refuses the jump, g++ 15.2 that past an array of such a class): the object is destroyed at its
-scope's end (`jump-vacuous`). The
-checker had its rule on the tree (diag.ae's `jumps`), which misses `S s;`: sema adds those, a template's specialization's at the label too. A
+(CWG 2256, g++.dg's init/goto4.C; clang++ 23 refuses the jump, g++ 15.2 that past an array of such a class, as both compilers and
+as is done here, `jump-dtor-array`): the object is destroyed at its scope's end (`jump-vacuous`); when the function returns that object
+in place, the flag its destruction asks is made false on entry too, the jump passing the declaration's store (`jump-returned`). The
+checker had its rule on the tree (diag.ae's `jumps`), which misses `S s;` and a range-for's variable: sema adds those, a template's specialization's at the label too. A
 goto out of a statement expression in a variable's own initializer may pass that variable, as both compilers have it.
 A constexpr variable whose initializer is not folded is evaluated once more for the reason (`constexpr-refusal`): refused when the
 evaluation met an operation that surely makes it no constant, a throw, a division by zero, an overflow or a wide shift, a subscript out of
