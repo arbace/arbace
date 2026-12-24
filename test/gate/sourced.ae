@@ -132,11 +132,19 @@
           (swap! memo assoc [p sourced?] v)
           v)))))
 
+(defn- each
+  "(map f COLL), a thread a processor, on a pool of its own shut down after: pmap's pool held the plan's process a minute after
+  its end"
+  [f coll]
+  (let [pool (java.util.concurrent.Executors/newFixedThreadPool (.availableProcessors (Runtime/getRuntime)))]
+    (try (mapv (fn [^java.util.concurrent.Future r] (.get r)) (.invokeAll pool (mapv (fn [x] (fn [] (f x))) coll)))
+         (finally (.shutdown pool)))))
+
 (defn- sourcing
   "the files of FILES that are shell scripts with a source command"
   [read files]
   (let [maybe (filterv #(and (re-find top %) (re-find #"(?:\.bash|\.sh|/[^./]+)$" %)) (keys files))]
-    (into #{} (keep identity) (pmap #(let [r (read %)] (when (or (seq (:paths r)) (seq (:unread r)) (seq (:missing r))) %)) maybe))))
+    (into #{} (keep identity) (each #(let [r (read %)] (when (or (seq (:paths r)) (seq (:unread r)) (seq (:missing r))) %)) maybe))))
 
 (defn judged-files
   "JUDGED (test/gate/source-judged.edn) with its files written out, a directory's (ending in /) every file of FILES below:
@@ -169,6 +177,6 @@
 
 (defn reach
   "{script closure} for every shell script of FILES with a source command, by READ and JUDGED (judged-files): a step's
-  sourced files are the union over its own scripts. Walked once a plan, in parallel"
+  sourced files are the union over its own scripts. Walked once a plan; in parallel (each)"
   [read files judged]
-  (into {} (pmap (fn [p] [p (closure read judged [p])]) (sourcing read files))))
+  (into {} (each (fn [p] [p (closure read judged [p])]) (sourcing read files))))
