@@ -2831,3 +2831,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **c2r with two threads on one structure** stays a stated limit, as built.
 - **Confirmed as built:** the choices made between the morning of 2026-12-23 and that hour, those the entries above call "built as recommended, not ruled by the user".
 - **Outside git:** Alpine's musl-dev for aarch64 may be fetched, pinned (it was already); three packs were copied to the Mac's own repository, nothing to GitHub; stray files directly under / were deleted.
+
+## 2026-12-24 01:06 UTC: Scheme: a parameter's converter runs at every swap, and a repositioned port decodes anew, as Chez (scheme-ports-1223, its last two commits)
+
+- **By a sixth run of the pinned Chez** (ports-q5, its output the golden): one `parameterize` calls the converter on entry and on exit, a re-entry by a continuation twice more; si had called it once. SRFI 39's reference text of make-parameter is back.
+- **Chez's decoding buffer is 1024 characters,** as si's was guessed to be: an error at byte 2000 is raised at the read of index 1024. The entry of scheme-ports-1223's landing called the size unknown.
+- **`set-port-position!`** after a decoding error decodes anew, and one that is refused as out of range changes nothing.
+- **Found with it:** a parameterize clause of Chez's primvars.ms passes that had failed; that file alone was recorded again.
+- **Limit, in the SPEC (§14):** each `unget-char` moves the modelled buffer's window by one character.
+- **Read by a non-author** on the Mac: holds. **Run on arm64:** the rows ports-pq7, ports-q5 and ports-param, and primvars.ms. Not run: amd64, the other files of Chez's tests again.
