@@ -689,12 +689,22 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   first, then every binding set in its order, then the values read kept for the next swap (`((current-output-port o4)
   (current-output-port o5))` leaves the console; an exit whose second swap raises has restored the first). A parameter
   `make-parameter` made has its converter run at its turn, after the swaps before it (`((current-output-port o2) (g 'bad))`
-  leaves `o2`), its binding put on at its turn on entry and taken off at its turn on exit. Under error mode `raise` a decoding
+  leaves `o2`), at every swap (row `si/ports-q5`, below). Under error mode `raise` a decoding
   error is Chez's buffer's: the read that fills the buffer raises it, naming itself (`read` names `read-char`), the
   characters decoded before it are dropped, and its bad bytes are consumed, so the next read goes on after them (`41 E2 82 42`:
-  the first `get-char` raises; `FF 41`: a raising `peek-char`, then `#\A`). si's buffer is 1024 characters committed from the
-  read that began it, scanned as far for an error; Chez's own size is unknown here (the probe shows only that it is under
-  20000; built as recommended, not ruled by the user). An end of file read or peeked on a decoded port leaves nothing to step
-  back over (`unget-char` then: `cannot unget`). A bad utf-8 sequence is Chez's: a lead byte `C2` to `F4` and the continuation
-  bytes that follow it up to its length, one replacement whether cut short or whole and refused (`E0 80`, `ED A0 80`, `F4 90 80
-  80` one; `C0 80` and `F5 80` two).
+  the first `get-char` raises; `FF 41`: a raising `peek-char`, then `#\A`). The buffer is 1024 characters, by ports-q5 (si's
+  counted as committed from the read that began it, scanned as far for an error). Named limit: an `unget-char` moves the
+  position back without adding to the count, so si's window drifts one character per unget from Chez's. An end of file read
+  or peeked on a decoded port leaves nothing to step back over (`unget-char` then: `cannot unget`). A bad utf-8 sequence is
+  Chez's: a lead byte `C2` to `F4` and the continuation bytes that follow it up to its length, one replacement whether cut
+  short or whole and refused (`E0 80`, `ED A0 80`, `F4 90 80 80` one; `C0 80` and `F5 80` two).
+- PQ7 (row `si/ports-pq7`, the golden si's own model, built as recommended, not ruled by the user): `set-port-position!`
+  empties the buffer above, so the next read fills it anew, naming itself (2000 `A` then `FF 42`, five `read-char`s, the
+  position set to 1990: the first `get-char` raises, named `get-char`, and the next reads `#\B`). Unknown: how Chez repositions
+  a transcoded utf-8 port and its buffer (no Chez run).
+- Row `si/ports-q5` (ports-q5.chez, R1 to R5 run on Chez at the pin, the golden Chez's run whole): `parameterize` swaps a
+  parameter `make-parameter` made as any other, through its one-argument call, so its converter runs at every swap, on entry and
+  on exit, re-entries by a continuation included (one `parameterize`: 2 calls; a body entered twice: 4; a doubling converter
+  over 1, bound to 3: 6 inside, 4 after; a converter `(* x 10)` over 1, bound to 2, `(e 7)` in a body entered twice: 20 then
+  700 seen, 1000 after). SRFI 39's dynamic environment of cells is no longer used by `dynamic-bind`. `set-port-position!` that
+  raises (`out of range`, a port with no position) changes nothing, its checks made before the port's state is reset.

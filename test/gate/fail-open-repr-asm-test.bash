@@ -4,6 +4,7 @@
 # (amd64, riscv64) controls were left, "not in this run", when a file of theirs was missing though its corpus or level ran whole;
 # test/asm/rv64i/synth.bash took any non-zero exit of the generator for the wrong digest's control, skipped a program with no forms
 # or executable, and took forms-check's crash for the relax-blind control's difference. The blocks as written, on stubs.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

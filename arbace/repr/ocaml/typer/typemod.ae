@@ -82,6 +82,20 @@
                             item))
                         (reverse items))))))
 
+(defn- check-names
+  "Typemod.Signature_names.check: a structure's or signature's type, module, module type, extension constructor, class or class type may
+  not have the name of an earlier one of its kind, but for an include's (`Shadowable). names {[kind name] :exported or :shadowable},
+  returned with the items its; order the kinds a class's declaration contributes, as Typemod checks them"
+  [names its include? order]
+  (let [group {:type ["type"] :exn ["extension constructor"] :module ["module"] :modtype ["module type"] :class order
+               :class-type (vec (remove #{"class"} order))}]
+    (reduce (fn [names [kind n :as k]]
+              (when (= :exported (names k))
+                (type-error (str "Multiple definition of the " kind " name " n ". Names must be unique in a given structure or signature.")))
+              (assoc names k (if include? :shadowable :exported)))
+            names
+            (for [item its n (if (= :type (item 0)) (map first (item 1)) [(get item 1)]) kind (group (item 0))] [kind n]))))
+
 (defn runtime-ids [items]
   (vec (keep (fn [item]
                (when (env/runtime-item? item)
@@ -352,7 +366,14 @@
 (defn transl-signature
   "[items env'] of a Parsetree signature"
   [env sitems]
+  (let [seen (atom [{} 0 false])
+        ;; the names of the items the signature item before this one added (Signature_names)
+        note! (fn [items sitem]
+                (let [[names n include?] @seen]
+                  (reset! seen [(check-names names (subvec items n) include? ["type" "class" "class type"]) (count items)
+                                (and sitem (= :Psig_include ((:psig_desc sitem) 0)))])))]
   (loop [sitems sitems env env items [] substs []]
+    (note! items (first sitems))
     (if (empty? sitems)
       ;; Typemod.transl_signature's Signature_names.simplify: an item a later one of its kind and name shadows is dropped
       ;; (astring.mli's String.Set: Set.S's min_elt included, then its own min_elt : set -> string option); a local
@@ -456,7 +477,7 @@
           ;; (the substitution of P's path for M's)
           :Psig_modsubst (let [ms (d 1) e (env/lookup-module env (:txt (:pms_manifest ms)))]
                            (recur more (assoc-in env [:modules (:txt (:pms_name ms))] e) items substs))
-          (type-error (str "signature item " (d 0) " outside the slice")))))))
+          (type-error (str "signature item " (d 0) " outside the slice"))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Inclusion (includemod.ml): the check that a module type is included in another, and its coercion
@@ -540,21 +561,17 @@
                                 (concat (:params decl) (when args? arrows)
                                         (map #(nth (get (:meths sg) %) 2) meths) (map #(nth (get (:vars sg) %) 2) vars)))])))
 
-(defn- class-mismatch
-  "Ctype.match_class_declarations: nil when the class declaration d1 is included in the specification d2, else why not. The shapes
-  (match_class_sig_shape), then the parameters, methods and instance variables equal (eqtype: each as general as the other), then
-  these with the class's arguments, where d1 may be more general"
-  [d1 d2]
-  (let [s1 (env/class-signature (:type d1)) s2 (env/class-signature (:type d2))
-        private? (fn [m] (not= :public (m 0)))
-        labels (fn [c] (loop [c c l []] (case (c 0) :Cty_arrow (recur (c 3) (conj l (c 1))) :Cty_constr (recur (c 3) l) l)))
-        ms (sort (keys (:meths s2))) vs (sort (keys (:vars s2)))]
+(defn- class-shape-mismatch
+  "Ctype.match_class_sig_shape: nil when the class signature s1 has what s2 asks for, else why not; strict: a private method of s1 may
+  not be public in s2"
+  [s1 s2 strict]
+  (let [private? (fn [m] (not= :public (m 0)))]
     (or (some (fn [l] (let [m2 (get (:meths s2) l) m1 (get (:meths s1) l)]
                         (cond (nil? m1) (str "the first class type has no method " l)
                               (and (private? m2) (not (private? m1))) (str "the public method " l " cannot become private")
-                              (and (private? m1) (not (private? m2))) (str "the private method " l " cannot become public")
+                              (and strict (private? m1) (not (private? m2))) (str "the private method " l " cannot become public")
                               (and (= :Virtual (m1 1)) (= :Concrete (m2 1))) (str "the virtual method " l " cannot become concrete"))))
-              ms)
+              (sort (keys (:meths s2))))
         (some (fn [[l m]] (when-not (get (:meths s2) l)
                             (cond (not (private? m)) (str "the public method " l " cannot be hidden")
                                   (= :Virtual (m 1)) (str "the virtual method " l " cannot be hidden"))))
@@ -563,14 +580,36 @@
                         (cond (nil? v1) (str "the first class type has no instance variable " l)
                               (and (= :Mutable (v2 0)) (not= :Mutable (v1 0))) (str "the non-mutable instance variable " l " cannot become mutable")
                               (and (= :Virtual (v1 1)) (= :Concrete (v2 1))) (str "the virtual instance variable " l " cannot become concrete"))))
-              vs)
+              (sort (keys (:vars s2))))
         (some (fn [[l v]] (when (and (= :Virtual (v 1)) (not (get (:vars s2) l))) (str "the virtual instance variable " l " cannot be hidden")))
-              (:vars s1))
+              (:vars s1)))))
+
+(defn- class-labels
+  "The labels of a class type's arguments"
+  [cty] (loop [c cty l []] (case (c 0) :Cty_arrow (recur (c 3) (conj l (c 1))) :Cty_constr (recur (c 3) l) l)))
+
+(defn class-type-mismatch
+  "Ctype.match_class_types (Includeclass.class_types), a class against the class type that constrains it: nil when cty1 is included in
+  cty2, else why not: the shapes, then the arguments, methods and instance variables, which may be more general in cty1"
+  [cty1 cty2]
+  (let [s1 (env/class-signature cty1) s2 (env/class-signature cty2) ms (sort (keys (:meths s2))) vs (sort (keys (:vars s2)))]
+    (or (class-shape-mismatch s1 s2 false)
+        (when-not (= (class-labels cty1) (class-labels cty2)) "the class's arguments are not the same")
+        (when (more-general? (class-types {:params [] :type cty1} true ms vs) (class-types {:params [] :type cty2} true ms vs))
+          "an argument, a method or an instance variable has another type"))))
+
+(defn- class-mismatch
+  "Ctype.match_class_declarations: nil when the class declaration d1 is included in the specification d2, else why not. The shapes
+  (match_class_sig_shape), then the parameters, methods and instance variables equal (eqtype: each as general as the other), then
+  these with the class's arguments, where d1 may be more general"
+  [d1 d2]
+  (let [s1 (env/class-signature (:type d1)) s2 (env/class-signature (:type d2)) ms (sort (keys (:meths s2))) vs (sort (keys (:vars s2)))]
+    (or (class-shape-mismatch s1 s2 true)
         (when-not (= (count (:params d1)) (count (:params d2))) "the classes do not have the same number of type parameters")
         (when (or (more-general? (class-types d1 false ms vs) (class-types d2 false ms vs))
                   (more-general? (class-types d2 false ms vs) (class-types d1 false ms vs)))
           "a type parameter, a method or an instance variable has another type")
-        (when-not (= (labels (:type d1)) (labels (:type d2))) "the class's arguments are not the same")
+        (when-not (= (class-labels (:type d1)) (class-labels (:type d2))) "the class's arguments are not the same")
         (when (more-general? (class-types d1 true ms vs) (class-types d2 true ms vs)) "an argument has another type"))))
 
 (defn- match-class! [what n d1 d2]
@@ -994,13 +1033,14 @@
 (defn type-structure
   "[items sig env]: the typed items and the signature's items in order (shadowed ones kept: the caller simplifies)"
   [env sitems rootpath]
-  (loop [sitems sitems env env items [] sig []]
+  (loop [sitems sitems env env items [] sig [] names {}]
     (if (empty? sitems)
       [items sig env]
       (let [_ (when (System/getenv "TYPER_TRACE")
                 (binding [*out* *err*] (println "item" (some-> (:pstr_loc (first sitems)) first str))))
             [ti its env'] (type-struct-item env (first sitems) rootpath)]
-        (recur (rest sitems) env' (if ti (conj items ti) items) (into sig its))))))
+        (recur (rest sitems) env' (if ti (conj items ti) items) (into sig its)
+               (check-names names its (= :Pstr_include ((:pstr_desc (first sitems)) 0)) ["class" "class type" "type"]))))))
 
 (defn- unit-root
   "The root path's name of a unit (Out_type.rewrite_double_underscore_paths: Stdlib__List is Stdlib.List; queue 547, any A__b is A.B

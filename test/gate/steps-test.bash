@@ -202,8 +202,14 @@ if go outs; then
   sed -i 's/ :out-sha256 "[0-9a-f]*"//' "$store/out/$k.edn"; G -- --plan --steps out; says 'run +out .*no :out-sha256' && ok "a kept output without a digest: no pass" || { no "an output without a digest"; show; }
 fi
 if go nolog; then
-  fresh; G -- --steps e1; sed -i 's/ :log-sha256 "[0-9a-f]*"//' "$store"/e1/*.edn; rm -f "$store"/e1/*.log
-  G -- --steps e1; is 0 "e1" "e1" '^ +ok +e1' "a record without its log's digest, no log beside it: no pass, the step runs again"
+  fresh; G -- --steps e1; sed -i 's/ :log-sha256 "[0-9a-f]*"//' "$store"/e1/*.edn
+  G -- --steps e1; is 0 "e1" "e1" '^ +ok +e1' "a record without its log's digest: no pass, the step runs again"
+  for l in "$store"/e1/*.log; do echo more >> "$l"; done
+  G -- --steps e1; is 0 "e1" "e1" '^ +ok +e1' "a record whose log changed: no pass, the step runs again"
+fi
+if go log-gone; then
+  fresh; G -- --steps e1; rm -f "$store"/e1/*.log
+  G -- --steps e1; is 0 "e1" "e1" '^ +ok +e1' "a record whose log is gone from the store: no pass, the step runs again"
 fi
 if go summary; then
   fresh; : > "$r/.tmp/silent"; G --
@@ -270,7 +276,8 @@ if [ -z "$only" ] && [ $# = 0 ]; then
     else ok "mutant caught by $1: $4 ($(grep -c '^FAIL' "$t/mutant.out") failed)"; fi; }
   mutant2 added bin/lib/gate-run.bash '/MUTANT:added/d' "an added file not looked for"
   mutant2 outs test/gate/plan.ae 's/^( +)bad-out \(when .*MUTANT:out-plan$/\1bad-out nil/' "a kept output's digest not asked by the plan"
-  mutant2 nolog test/gate/plan.ae '/MUTANT:log-digest/d' "a record without its log's digest taken for a pass"
+  mutant2 nolog test/gate/plan.ae 's/\(= \(str \(:log-sha256 %\)\) \(file-sha256 lg\)\)/true/' "a record without its log's digest, or with another, taken for a pass"
+  mutant2 log-gone test/gate/plan.ae 's/\(and \(\.isFile lg\)   ; MUTANT:log-gone/(or (not (.isFile lg))/' "a record whose log is gone taken for a pass"
   mutant2 summary bin/lib/gate-run.bash '/MUTANT:summary/d' "a missing :summary line not a failure"
   mutant2 bare bin/lib/gate-run.bash 's/^    env -i "/    env "/' "a step's environment not emptied"
   mutant bare 's/^if .*MUTANT:start-again$/if false; then/' "the gate not started again from an empty environment"

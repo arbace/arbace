@@ -1,0 +1,94 @@
+;; What a test names of the checkout lies in the inputs of the step that runs it (gate-light-1223; test/gate/test-inputs-test.bash runs this,
+;; with its controls). Arguments: ROOT the checkout, TRACKED its files a path a line, [STEPS EXCEPTIONS ELSEWHERE].
+;; The tests and their steps: test/gate/*-test.bash, gate-tests-light's when marked "# gate-tests: light", else gate-tests's; a row `here` or
+;; `untraced` of test/gate/elsewhere.txt, gate-tests's; and a *-test.bash a step's :cmd names, that step's.
+;; Read from the test's text, whole comment lines left out: $VAR/PATH, where VAR is a name the test gives the checkout (VAR=$(cd "$(dirname
+;; "$0")/../.." && pwd), VAR=$here of such a one, VAR=${OTHER:-$here}) or a path of it (lib=$here/bin/lib/core; $lib alone names that path).
+;; A line's uses see the names given up to its end. PATH ends where a variable begins: "$here/bin/lib/core/$s" names the directory, whose
+;; every file the step must then declare, so that a test which takes its drivers by name needs no list of them. A brace's alternatives are
+;; each a path; a star is the planner's. A class path's root (-p "$here/test", ARBACE_PATH=...) is no path read, nor is VERSION, the
+;; checkout's mark to the root guard. A step of :kind :always has no key, so is not looked at.
+;; The inputs are the planner's own reading (gate.plan: the groups, the order of the rules, the exclusions).
+;; Not seen: what a file so named reads in its turn, and a path a test computes otherwise (the traces see those: gate-reads-test, the
+;; audit); the step's load closure of arbace/ (gate-reads-test holds what was read to it).
+;; Prints STEP<tab>TEST<tab>PATH<tab>FILE a fault, FILE the first one not declared; an exception that excuses nothing is a fault too.
+(require '[gate.plan :as p] '[arbace.string :as str])
+(let [[^String root tracked steps-file exc-file else-file] *command-line-args*
+      lines (fn [f] (remove str/blank? (str/split-lines (slurp f))))
+      files (into (sorted-set) (lines tracked))
+      table (read-string (slurp (or steps-file (str root "/test/gate/steps.edn"))))
+      steps (p/expand-parts (:steps table))
+      exc (read-string (slurp (or exc-file (str root "/test/gate/test-inputs-exceptions.edn"))))
+      code (memoize (fn [f] (vec (remove #(re-find #"^\s*#" %) (str/split (slurp (str root "/" f)) #"\n")))))
+      up (fn [f] (str "$(cd \"$(dirname \"$0\")/" (str/join "/" (repeat (dec (count (str/split f #"/"))) "..")) "\" && pwd"))
+      ;; a value's path of the checkout ("" the checkout itself), or nil; a path of its .tmp/ or target/ is the test's own
+      scratch? (fn [y] (re-find #"^(\.tmp|target|\.git)(/|$)" (str y)))
+      path-of (fn [f m ^String x]
+                (let [x (if-let [[_ y] (re-find #"^\$\{[A-Za-z_]+:-(.*)\}$" x)] y x) x (str/replace x "\"" "")]
+                  (cond (str/starts-with? x (str/replace (up f) "\"" "")) ""
+                        :else (when-let [[_ w more] (re-find #"^\$\{?([A-Za-z_]+)\}?((?:/[A-Za-z0-9_.-]+)*)$" x)]
+                                (when-let [b (get m w)]
+                                  (let [y (str b (if (= b "") (when-not (= more "") (subs more 1)) more))]
+                                    (when-not (scratch? y) y)))))))
+      assign #"(?:^|(?<=[\s;(]))([A-Za-z_]+)=(\$\(cd [^;]*|\"?\$\{[A-Za-z_]+:-[^\s;}]*\}\"?|\"?\$\{?[A-Za-z_]+\}?[^\s;)]*)"
+      ;; the names after line L, those before it M; a name used above its line (a function's text) has its first value
+      after (fn [f m l] (reduce (fn [m [_ v x]] (if-let [q (path-of f m x)] (assoc m v q) m)) m (re-seq assign l)))
+      vars (fn [f ls] (reduce (fn [m l] (merge (after f m l) m)) {} ls))
+      ;; a function's or a subshell's own value of such a name (`local VAR=`, or an indented VAR=, elsewhere than the checkout) hides it to
+      ;; the first line that begins with } or ): its uses there are renamed
+      unshadow (fn [f ls]
+                 (let [m (vars f ls)]
+                   (loop [hid #{} ls ls out []]
+                     (if-let [l (first ls)]
+                       (let [hid (cond (re-find #"^[})]" l) #{}
+                                       (re-find #"^\s|^local " l)
+                                       (reduce (fn [h [_ v x]] (cond (not (contains? m v)) h (path-of f m x) (disj h v) :else (conj h v)))
+                                               hid (re-seq #"(?:^|(?<=[\s;(]))([A-Za-z_]+)=(\"?[^\s;]*)" l))
+                                       :else hid)]
+                         (recur hid (next ls) (conj out (reduce (fn [l v] (str/replace l (re-pattern (str "\\$\\{?" v "(?![A-Za-z0-9_])")) "\\$1own_")) l hid))))
+                       out))))
+      braces (fn braces [^String s] (if-let [[_ a alts z] (re-find #"^([^{]*)\{([A-Za-z0-9_.,-]+)\}(.*)$" s)]
+                                      (mapcat #(braces (str a % z)) (str/split alts #",")) [s]))
+      dir? (fn [y] (seq (subseq files > (str y "/") < (str y "0"))))
+      named (fn [f]
+              (let [ls (unshadow f (code f))]
+                (set (for [[m l] (map vector (next (reductions (partial after f) (vars f (code f)) ls)) ls)
+                           ;; an assignment tracked above names nothing until its variable is used
+                           :let [l (str/replace l assign (fn [[w v x]] (if (path-of f m x) "" w)))
+                                 l (str/replace l #"-p \"?\$\{?[A-Za-z_]+\}?/test\"?(?=[\s:]|$)|ARBACE_PATH=[^\s;)]*" "")]
+                           [_ v q x] (re-seq #"\$\{?([A-Za-z_]+)(?![A-Za-z0-9_])\}?(\"?/)?([A-Za-z0-9_./*{},-]*\$?)" l)
+                           :let [b (get m v)]
+                           :when (and b (if q true (not= b "")))
+                           y (braces (cond (not q) b (= b "") x :else (str b "/" x)))
+                           :let [y (if (str/ends-with? y "$") (subs y 0 (inc (.lastIndexOf ^String y "/"))) (str/replace y #"[.,}]+$" ""))
+                                 y (if (and (not (str/ends-with? y "/")) (not (contains? files y)) (dir? y)) (str y "/") y)]
+                           :when (not (or (= y "") (= y "VERSION") (scratch? y)))]
+                       y))))
+      held (fn [y] (cond (str/ends-with? y "/") (subseq files > y < (str (subs y 0 (dec (count y))) "0"))   ; (0 follows /)
+                         (str/includes? y "*") (filter (#'p/rule-matcher y) files)
+                         (contains? files y) [y]
+                         :else []))
+      light? (fn [f] (some #(re-find #"^# gate-tests: light" %) (str/split (slurp (str root "/" f)) #"\n")))
+      runs (distinct
+            (concat (for [f files :when (re-find #"^test/gate/[^/]*-test\.bash$" f)] [(if (light? f) "gate-tests-light" "gate-tests") f])
+                    (for [l (lines (or else-file (str root "/test/gate/elsewhere.txt")))
+                          :let [[f how] (str/split l #"\s+")]
+                          :when (not (str/starts-with? l ";")) :when (#{"here" "untraced"} how)] ["gate-tests" f])
+                    (for [s steps :when (not= :always (:kind s)) f (re-seq #"(?<![A-Za-z0-9_./-])test/[A-Za-z0-9_./-]*-test\.bash" (str (:cmd s))) :when (contains? files f)]
+                      [(str (:name s)) f])))
+      names (vec (for [[step f] runs y (cons f (sort (named f)))] [step f y (held y)]))
+      ;; the planner's matching over the files that are named alone (every pattern over the whole tree takes half a minute)
+      wanted (into #{} (mapcat peek) names)
+      cache (atom {})
+      declared (memoize (fn [nm] (let [s (first (filter #(= nm (str (:name %))) steps))]
+                                   (#'p/matching cache wanted (#'p/expand (:groups table) (:inputs s))))))
+      used (atom #{})]
+  (when (< (count runs) 2) (println "none\tno test looked at"))
+  (doseq [[step f y fs] names
+          :let [d (declared step) miss (first (remove #(contains? d %) fs))]
+          :when miss]
+    (if (get-in exc [f y]) (swap! used conj [f y]) (println (str step "\t" f "\t" y "\t" miss))))
+  (doseq [[f m] exc [y why] m]
+    (when-not (contains? @used [f y]) (println (str "exception\t" f "\t" y "\texcuses nothing")))
+    (when (< (count (str why)) 10) (println (str "exception\t" f "\t" y "\thas no reason"))))
+  (println (str "looked at " (count runs) " tests of " (count (distinct (map first runs))) " steps, " (- (count names) (count runs)) " paths")))

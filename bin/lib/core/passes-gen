@@ -1,0 +1,81 @@
+#!/bin/bash
+# Random C programs of the shapes fold and sink act on (doc/core/SPEC.md §34.15): from a seed, by construction, each a set of
+# functions main calls with k = argc (1, known only at run time until inline and fold), each line "ID VALUE". The shapes:
+#   phi    constants through an if-else's two assignments, a narrow conversion of their result (fold through a phi)
+#   when   a constant changed on one arm of an if, then narrowed (fold through a when)
+#   narrow a narrow number folded and widened (an extension of a folded narrow number: lost-wrap)
+#   div    a division or a remainder by a constant zero that folds (fold-trap): a trap, run alone by its argument dN
+#   store  a global read, written, the read's value used after (a store moved past a load it may meet: store-over-load)
+#   arm    a global read, written, the read's value used in one arm only (a load sunk into one arm)
+#   vol    a volatile global read, written, the read used after (volatile-move)
+# Usage: bin/lib/core/passes-gen SEED N OUT.c   writes OUT.c (N shapes) and OUT.args, its texts' arguments: "-" and each dN
+#   PASSES_GEN_ONLY=I: every shape drawn as without it, only shape I written (its function, its global, its call); =none: no
+#   shape written, main and libc alone, main still running libc's code of the full program (each call's printf, each dN's strcmp
+#   and printf) on k times constants of both signs and 1 to 5 digits, values no shape computed, and OUT.args every dN
+#   (passes-shapes' ablation: a plant caught by the shape, not by libc's code; abfc's A and E2)
+# Defined C by construction: every sum and product in unsigned arithmetic or of small operands, every narrowing an unsigned
+# type's or a conversion C leaves to the implementation (ci's: the low bits), the divisions by zero only on their own argument.
+set -uo pipefail
+[ $# = 3 ] || { sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
+seed=$1 n=$2 out=$3 only=${PASSES_GEN_ONLY:-}
+# em LINE: a line of shape i, written unless PASSES_GEN_ONLY names another (or none)
+em() { [ -z "$only" ] || [ "$only" = "$i" ] || return 0; echo "$1"; }
+# the draw: a 64-bit LCG (Knuth's MMIX constants) in this shell, never $RANDOM (bash reseeds it in each subshell); each helper
+# sets V, never echoes, so no subshell draws
+st=$(( (seed * 2862933555777941757 + 3037000493) ))
+r() { st=$(( st * 6364136223846793005 + 1442695040888963407 )); V=$(( ((st >> 33) & 0x7fffffff) % $1 )); }
+pick() { r $#; local a=("$@"); V=${a[V]}; }
+narrow() { pick "unsigned char" "signed char" "unsigned short" "short"; }
+op() { pick + - '*' '^' '|' '&'; }
+cmpop() { pick '<' '>' '==' '!=' '<=' '>='; }
+c8() { r 600; }
+small() { r 40; V=$((V + 1)); }
+{
+  echo "/* passes-gen seed $seed, $n shapes${only:+, only $only} */"
+  echo '#include <stdio.h>'
+  echo '#include <string.h>'
+  calls= divs= ncalls= ndivs=
+  for ((i = 0; i < n; i++)); do
+    pick phi when narrow div store arm vol; s=$V
+    case $s in
+      phi) narrow; t=$V; cmpop; c=$V; r 3; k0=$V; c8; a1=$V; c8; a2=$V; op; o=$V; c8; a3=$V
+           em "static int f$i(int k) { unsigned a; if (k $c $k0) a = ${a1}u; else a = ${a2}u; return ($t)(a $o ${a3}u); }" ;;
+      when) narrow; t=$V; c8; a1=$V; op; o1=$V; c8; a2=$V; op; o2=$V; small; a3=$V
+            em "static int f$i(int k) { unsigned a = ${a1}u; if (k == 1) a = a $o1 ${a2}u; else a = a $o2 ${a3}u; return ($t)a; }" ;;
+      narrow) narrow; t=$V; c8; a1=$V; op; o=$V; c8; a2=$V; small; a3=$V
+              em "static long f$i(int k) { $t x = ($t)$a1; x = ($t)(x $o $a2); long y = x; return y * $a3 + k; }" ;;
+      div) r 90; x=$V; pick "$x - $x" "($x << 4) & 15" "$x * 0" "($x | 1) - ($x | 1)"; z=$V; pick / %; o=$V; pick int long; t=$V; small; c=$V
+           em "static $t f$i(int k) { $t z = $z; $t c = $c; if (k == 0) c = c + z; return c $o z; }"
+           { [ -z "$only" ] || [ "$only" = "$i" ]; } && divs="$divs $i" ;;
+      store) small; g=$V; c8; a1=$V; small; a2=$V
+             em "static int g$i = $g;"
+             em "static int f$i(int k) { int u = g$i; g$i = $a1; int w = u * $a2 + k; return w; }" ;;
+      arm) small; g=$V; c8; a1=$V; pick ">" ">="; c=$V; r 2; k0=$V; small; a2=$V
+           em "static int g$i = $g;"
+           em "static int f$i(int k) { int u = g$i; g$i = $a1; if (k $c $k0) return u + $a2; return -1; }" ;;
+      vol) small; g=$V; c8; a1=$V; small; a2=$V
+           em "static volatile int g$i = $g;"
+           em "static int f$i(int k) { int u = g$i; g$i = $a1; return u * $a2 + k; }" ;;
+    esac
+    case $s in div) ndivs="$ndivs $i" ;; *) ncalls="$ncalls $i" ;; esac
+    [ -z "$only" ] || [ "$only" = "$i" ] || continue
+    case $s in div) ;; *) calls="$calls $i" ;; esac
+  done
+  echo 'int main(int argc, char **argv) {'
+  echo '  int k = argc > 1 ? 1 : argc;'
+  echo '  const char *a = argc > 1 ? argv[1] : "-";'
+  for i in $calls; do echo "  if (a[0] == '-') printf(\"$i %ld\\n\", (long)f$i(k));"; done
+  for i in $divs; do echo "  if (!strcmp(a, \"d$i\")) printf(\"$i %ld\\n\", (long)f$i(k));"; done
+  # no shape: the full program's printf and strcmp, each on k times a constant of a fixed cycle (negative, 1 to 5 digits, as the
+  # full program's values: seed 1's from -64 to 35052), so a plant libc's code shows, its formatting of a sign or of a wide number
+  # among it, is shown here too (abfc's A and E2); no shape computes them
+  if [ "$only" = none ]; then
+    cs=(-64 177 35052 -7 5 -30001 42) j=0
+    for i in $ncalls; do echo "  if (a[0] == '-') printf(\"$i %ld\\n\", (long)k * ${cs[j % 7]});"; j=$((j + 1)); done
+    for i in $ndivs; do echo "  if (!strcmp(a, \"d$i\")) printf(\"$i %ld\\n\", (long)k * ${cs[j % 7]});"; j=$((j + 1)); done
+  fi
+  echo '  return 0;'
+  echo '}'
+} > "$out"
+[ "$only" != none ] || divs=$ndivs
+{ echo -; for i in $divs; do echo "d$i"; done; } > "${out%.c}.args"

@@ -9,6 +9,7 @@
 # traced shell) must be reported, or the trace is blind (no -f, a symlinked path, a syscall not traced).
 # A process that is already traced (bin/gate --audit runs the step under strace) cannot be traced again:
 # "not run", status 77, which bin/gate-tests lists as not run; the audit does this job there.
+# The step gate-tests-light is not traced here (minutes more): its inputs are held by test-inputs-test, and by the audit.
 # Needs strace. By hand: test/gate/gate-reads-test.bash
 # needs: exe (bin/gate-tests runs bin/gate-tests under strace)
 set -uo pipefail
@@ -39,7 +40,7 @@ rm -f "$trace" "$trace.ok" "$trace.paths"
 # --seccomp-bpf (n-gate-parts, 2026-11-19, as bin/gate --audit's): the tracees stop only on the traced calls, the same
 # trace near full speed (without it the nested run took 110 of the step's 128 minutes on the night of 2026-11-17)
 GATE_TESTS_NESTED= strace -f -qq -y -s 4096 --seccomp-bpf -e "trace=%file,execve,execveat,clone,clone3,fork,vfork,chdir,fchdir" -o "$trace" \
-  bash -c 'read -r canary < "$1"; shift; exec "$@"' _ "$src/LICENSE.md" "$src/bin/gate-tests" --nested > "$TMPDIR/gate-reads.$$.out" 2>&1 \
+  bash -c 'read -r canary < "$1"; shift; exec "$@"' _ "$src/LICENSE.md" "$src/bin/gate-tests" --nested --but-light > "$TMPDIR/gate-reads.$$.out" 2>&1 \
   || { echo "FAIL: bin/gate-tests under strace failed (its output kept: $TMPDIR/gate-reads.$$.out; each test's log TMPDIR/gate-tests.nested.NAME.log)"
        grep -a -A40 ' FAILED' "$TMPDIR/gate-reads.$$.out" | head -80; tail -5 "$TMPDIR/gate-reads.$$.out"; exit 1; }
 [ -s "$trace" ] || { echo "FAIL: strace wrote no trace ($trace)"; exit 1; }
@@ -50,10 +51,11 @@ GATE_TESTS_NESTED= strace -f -qq -y -s 4096 --seccomp-bpf -e "trace=%file,execve
 failed_calls_out "$trace" > "$trace.ok" || { echo "FAIL: the failed calls' filter failed"; exit 1; }
 awk -v root="$src" -f "$src/test/gate/audit.awk" "$trace.ok" > "$trace.paths" || { echo "FAIL: the reducer failed"; exit 1; }
 [ -s "$trace.paths" ] || { echo "FAIL: the reduced trace is empty"; exit 1; }
-# positive controls: bin/gate-tests and every other test were executed
+# positive controls: bin/gate-tests and every other test of the step were executed (the light ones are gate-tests-light's)
 grep -qxF "$(printf 'X\t%s' "$src/bin/gate-tests")" "$trace.paths" || { echo "FAIL: no execve of bin/gate-tests in the trace"; exit 1; }
 for t in "$src"/test/gate/*-test.bash; do
   [ "$t" = "$src/test/gate/gate-reads-test.bash" ] && continue
+  grep -q '^# gate-tests: light' "$t" && continue
   grep -qxF "$(printf 'X\t%s' "$t")" "$trace.paths" || { echo "FAIL: no execve of $(basename "$t") in the trace"; exit 1; }
 done
 # the step's inputs (the quoted strings of its :inputs vector, from steps.edn)
