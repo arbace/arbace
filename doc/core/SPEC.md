@@ -1012,7 +1012,10 @@ options stay below as they were put.
   after the outer place. A `flat.update` marked `:c.order :place` (`a[P ()] += g + 1`) reads its value, of no effect, after the place's effects;
   one marked `:value` (`a[P ()] += v`, v volatile) all of it before; unmarked, the two cannot see each other. An operation marked `:c.hold` that is none of these (a builtin computed in
   place) is evaluated whole before the place. cgo binds what `:c.hold` names (`held-operands`) and follows the order in `flat.store`; what it cannot
-  hold (an aggregate argument that is Go's own value) is machine. Controls: `store-mark` (cgo_faults and c2r_faults,
+  hold (an aggregate argument that is Go's own value) is machine. c2r, whose value is one Rust expression, leaves what comes before the
+  place to the store as statements (`pend!`): a `:late` value's commas (`value-chain`) and what `:c.hold` needs; an aggregate argument that is
+  neither a fixed object's nor a value of an effect is refused by name. An unmarked store beside a call in its place binds the place first
+  where the value reads what the call may change (`late-read?`). Controls: `store-mark` (cgo_faults and c2r_faults,
   ci-run/assign-order.c), the store raised unmarked in the source's order.
 - **Visibility.** A declaration's place is used by references outside the region that defines it in two cases: a `for`'s init
   region defines what its condition, step and body use, and a `c/group`'s region what the rest of its block uses. The kernel

@@ -2592,31 +2592,66 @@
     (when used (machine! :va "a va_list stored behind a pointer, used as a value"))
     (fn [e] (in-unsafe (if (fault? "va-ptr-store") (list 'let '_ e) (list '.write (second x) e))))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; an assignment's order (c-assign-order-1224; SPEC §15.2): cstruct's :c.order and :c.hold. A value is one Rust expression, printed where the
+;; store stands; what gcc evaluates before the place goes before the store, its statements collected under the store's id.
+
+(defn- value-chain
+  "The operations that must leave statements to the store whose value (its unit result) is v: the commas on the way to what gives the
+  value (arbace.c.build/plain-value's way: conversions, operations with their identity, a constant conditional, _Generic, a statement
+  expression of one expression, a scalar compound literal), and the one marked :c.hold: their ids."
+  [v]
+  (letfn [(yielded [r] (when-let [y (peek (region-ops r))]
+                         (case (oname y) "scf.yield" (first (operands y)) "scf.scope" (yielded (first (regions y))) nil)))
+          (lit? [v] (let [o (get *prod* v)] (or (nil? o) (= "core.lit" (oname o)) (and (= "num.conv" (oname o)) (seq (operands o)) (lit? (first (operands o)))))))
+          (go [v]
+            (when-let [o (get *prod* v)]
+              (let [id (:id (k/op-opts o)) xs (operands o)]
+                (if (:c.hold (attrs o))
+                  [id]
+                  (case (oname o)
+                    ("num.conv" "num.unary" "flat.load" "flat.addr" "flat.deref" "flat.decay" "num.part") (go (first xs))
+                    ("num.arith" "flat.offset" "place.index" "place.compound-lit") (mapcat go (remove lit? xs))
+                    "scf.comma" (cons id (go (yielded (last (regions o)))))
+                    ("scf.stmt-expr" "core.generic" "scf.if" "scf.elvis") (mapcat #(go (yielded %)) (regions o))
+                    nil)))))]
+    (vec (go v))))
+
+(defn- chains
+  "{ID STORE}: each operation of value-chain's, to the id of the store marked :c.order :late that takes its statements. walk:
+  facts/walk's of the function."
+  [walk]
+  (into {} (for [[o] walk :when (and (= "flat.store" (oname o)) (= :late (:c.order (attrs o)))) id (value-chain (second (operands o)))]
+             [id (:id (k/op-opts o))])))
+
+(defn- chain-of "The store the operation op leaves its statements to, or nil." [op] (get (:chains @*f*) (:id (k/op-opts op))))
+(defn- pend! "Statements left to the store sid, evaluated before its place." [sid stmts] (swap! *f* update-in [:pend sid] (fnil into []) (remove nil? stmts)))
+(defn- take-pend! [sid] (let [x (get-in @*f* [:pend sid])] (swap! *f* update :pend dissoc sid) x))
+
 (defn- late-read?
-  "Whether the flat.store op stores a bare read beside a place that calls (`a[f ()] = g`): gcc reads g at the store, after f;
-  Rust evaluates an assignment's right side first (c2r-silent-1224). Converted or computed, the value is read before the call
-  in gcc too. A local whose address nobody takes is read by no call. C2R_FAULT store-read: never."
+  "Whether the flat.store op, unmarked, stores what the place's call may change (`a[f ()] = g`): gcc reads it at the store,
+  after f; Rust evaluates an assignment's right side first (c2r-silent-1224). A local whose address nobody takes is read by no
+  call. C2R_FAULT store-read: never."
   [op]
   (let [[p v] (operands op)
         reach (fn reach [v] (when-let [o (get *prod* v)]
                               (cons o (concat (mapcat reach (operands o)) (map first (facts/walk o))))))
-        ;; (a cast to the read's own type is the read)
-        src (loop [o (get *prod* v)]
-              (let [i (when (and o (= "num.conv" (oname o))) (get *prod* (first (operands o))))]
-                (if (and i (= (some-> (:c.type (attrs o)) ct chk/unq) (some-> (:c.type (attrs i)) ct chk/unq))) (recur i) o)))
-        pl (when (and src (= "flat.load" (oname src))) (get *prod* (first (operands src))))
-        own (when (and pl (= "place.ref" (oname pl))) (first (operands pl)))
-        same (delay (set (for [[r o] *prod* :when (and (= "place.ref" (oname o)) (= own (first (operands o))))] r)))]
-    (boolean (and pl (not (fault? "store-read"))
+        refs (delay (group-by #(first (operands %)) (distinct (for [[_ o] *prod* :when (= "place.ref" (oname o))] o))))
+        ;; a local no other function reads: named by loads and stores alone, by no nested function
+        hidden? (fn [own] (and (not (contains? (:frames @*f*) own))
+                               (every? (fn [o] (every? #(#{"flat.load" "flat.store" "flat.update"} (first %)) (get *cons* (first (results o))))) (get @refs own))))
+        base (fn base [pl] (let [o (get *prod* pl)] (cond (nil? o) nil (= "place.ref" (oname o)) (first (operands o)) (= "place.member" (oname o)) (base (first (operands o))) :else nil)))]
+    (boolean (and (nil? (:c.order (attrs op))) (not (fault? "store-read"))
                   (some #(#{"core.call" "core.call-indirect"} (oname %)) (reach p))
-                  (or (nil? own) (some (fn [r] (some #(not (#{"flat.load" "flat.store" "flat.update"} (first %))) (get *cons* r))) @same))))))
+                  (some #(and (= "flat.load" (oname %)) (let [own (base (first (operands %)))] (or (nil? own) (not (hidden? own))))) (reach v))))))
 
-(declare bind-place bind-value fixed-place-form?)
+(declare bind-place bind-value fixed-place-form? op-value* update-place store)
 (defn- store
-  "The statements setting place p to value v (converted to its type; :late: read after the place, late-read?), and the value
-  (when used)."
-  [p v used]
-  (let [late (:late v) v (dissoc v :late)
+  "The statements setting place p to value v (converted to its type), and the value (when used). order: nil, the place and then the
+  value where the value has an effect; :late, the place first whatever the value (late-read?, or cstruct's :c.order :late);
+  :value, all of the value first. pend: the statements before both (pend!)."
+  [p v used & [order pend]]
+  (let [late (= :late order)
         p (if (:refs *p*) (refs/stored (refs-env) p) p)
         _ (mark-mut! p)
         t (:t p)
@@ -2628,6 +2663,8 @@
         _ (when (and (va-t? (:t v)) (not (va-t? rt)))
             (machine! :va "a va_list stored into an object that holds no VaList (an array of va_list's element, a member, a static)"))
         v (conv v rt (and t (bool-c? t)))
+        _ (when (and order vptr) (machine! :va "a va_list stored in gcc's order"))
+        [vfirst v] (if (and (= :value order) (nil? (:c v))) (bind-value v true) [nil v])
         ;; C2R_FAULT: a struct copied by reference (the copy's members are the original's)
         _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))
         ;; item 481's last commit (the re-check's finding 1): beside a value with effects, a place whose form reads what the
@@ -2641,7 +2678,7 @@
                          (and (:bit p) (:fx p) (not (fault? "bit-fx"))))
                    (bind-place p true) [nil p])
         [vpre v] (if (and (:fx v) (not vptr) (not late?) (:bit p) (not used)) (bind-value v) [nil v])
-        pres (remove nil? [ppre vpre])
+        pres (concat pend (remove nil? [vfirst ppre vpre]))
         wrap (fn [r] (cond (empty? pres) r
                            (:stmt r) {:stmt (apply list 'do (concat pres [(:stmt r)]))}
                            :else (assoc r :e (apply list 'do (concat pres [(:e r)])))))]
@@ -2676,9 +2713,9 @@
 (defn- bind-value
   "Item 481's last commit (the re-check's finding 1): a value with effects bound first (`let vN = v;`), as gcc 15.2 and ci
   evaluate an assignment's value before its place is read (`g += f()` where f sets g: f's g plus 3): [binding value]; a value
-  with none as it is ([nil v]). A real operand made complex keeps its real value (:real-op), bound, for cplx-bin."
-  [v]
-  (if-not (and v (:fx v))
+  with none as it is ([nil v]), but with force. A real operand made complex keeps its real value (:real-op), bound, for cplx-bin."
+  [v & [force]]
+  (if-not (and v (or force (:fx v)))
     [nil v]
     (let [t (fresh! "v")
           ro (when (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v))]
@@ -2687,6 +2724,62 @@
               cv (conv ro2 (:t v))]
           [(list 'let t (untyped-e ro)) (assoc cv :real-op ro2 :real-e (:e cv))])
         [(list 'let t (untyped-e v)) (-> v (dissoc :real-op :real-e) (assoc :e t :fx false))]))))
+
+(defn- hold-place
+  "The place p with its address computed now and bound, to be read later: [bindings place]. A value's member (`f ().x`) is a value
+  bound. A place whose form reads nothing is itself."
+  [p]
+  (cond (fixed-place-form? (:p p)) [nil p]
+        (:rvalue p) (let [s (fresh! "v")] [[(list 'let s (:p p))] (assoc p :p s :fx false)])
+        (:cell p) (machine! :reference "a reference's place held before another place")
+        :else (let [q (fresh! "q")
+                    pe? (and (:pe p) (= (:p p) (list '* (:pe p))))
+                    f (if pe? (:pe p) (list '&raw 'const (:p p)))]
+                [[(list 'let q (if (and (:unsafe p) (not pe?)) (in-unsafe f) f))]
+                 (-> (select-keys p [:t :r :una :bit :vol :atomic :cap]) (assoc :p (list '* q) :r (place-r p) :unsafe true))])))
+
+(defn- hold-args
+  "A held call's arguments args (operand order; callee? the first is the callee), what each needs evaluated now: [statements args].
+  The callee first, then the arguments, right to left. An aggregate's bytes are read at the call, as gcc reads them: its address is held
+  (:from, flat.load's), one of an effect is bound."
+  [op args callee?]
+  (let [n (count args) out (java.util.ArrayList.) xs (object-array args)
+        hold (fn [i]
+               (let [x (nth args i)]
+                 (cond (or (some? (:c x)) (:str x) (:fnval x)) nil
+                       (nil? (:e x)) (let [[ls p] (if (:p x) (hold-place x) (machine! :shape "a held operand of no value"))]
+                                       (doseq [l ls] (.add out l)) (aset xs i p))
+                       (and (struct-t? (:t x)) (:from x) (not (:vol (:from x))))
+                       (let [[ls p] (hold-place (:from x))] (doseq [l ls] (.add out l)) (aset xs i (read-place p)))
+                       :else (let [[l v] (bind-value x true)] (.add out l) (aset xs i v)))))]
+    (doseq [i (if callee? (cons 0 (reverse (range 1 n))) (reverse (range n)))] (hold i))
+    [(vec out) (vec xs)]))
+
+(defn- held-value
+  "The value of an operation marked :c.hold (cstruct's store!), whose store is sid: what it needs left to the store (pend!), before its
+  place, and the rest its value: a call its callee and arguments held, a place its address, an assignment made and its object read
+  again; any other all of it."
+  [op args sid]
+  (let [n (oname op)]
+    (case n
+      ("core.call" "core.call-indirect" "core.builtin")
+      (let [[ls xs] (hold-args op args (= n "core.call-indirect"))] (pend! sid ls) (op-value* op xs))
+      ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow")
+      ;; (a value's part, `f ().x`, is a value)
+      (let [p (op-value* op args) [ls p] (if (:p p) (hold-place p) (let [[l v] (bind-value p true)] [[l] v]))] (pend! sid ls) p)
+      ("flat.store" "flat.update")
+      (let [[p v] args order (:c.order (attrs op))
+            pend (when (= :late order) (take-pend! (:id (k/op-opts op))))
+            _ (when (or (:cell p) (:refs p)) (machine! :reference "an assignment through a reference assigned"))
+            _ (mark-mut! p)
+            ;; its own value before its place, unless the unit says otherwise
+            [v0 v] (if (and v (nil? (:c v)) (or (= :value order) (and (= n "flat.update") (:fx v)))) (bind-value (if (= n "flat.store") (conv v (place-r p) (and (:t p) (bool-c? (:t p)))) v) true) [nil v])
+            [b p] (if (fixed-place-form? (:p p)) [nil p] (bind-place p true))
+            r (if (= n "flat.store") (store p v false (when (= :late order) :late)) (update-place op p v false))]
+        (when-not (:stmt r) (machine! :shape "an assignment assigned of no statement"))
+        (pend! sid (concat pend [v0 b (:stmt r)]))
+        (read-place p))
+      (let [[l v] (bind-value (op-value* op args) true)] (pend! sid [l]) v))))
 
 (defn- fixed-place-form?
   "Item 481's last commit: whether a place's form reads nothing a call could change on the way to it (a variable, a static,
@@ -2700,6 +2793,10 @@
         (= '* (first f)) (let [x (second f)] (and (seq? x) (= '&raw (first x)) (symbol? (last x))))
         :else false))
 
+(defn- store-op "The store op of the value v into the place p, in its order (cstruct's :c.order; unmarked, late-read?)." [op p v used]
+  (let [o (:c.order (attrs op))]
+    (store p v used (or o (when (late-read? op) :late)) (when (= :late o) (take-pend! (:id (k/op-opts op)))))))
+
 (declare update-place*)
 (defn- update-place
   "C's compound assignment, ++ and --: {:stmt FORM} or, used, the value. A place with effects is evaluated once (bind-place).
@@ -2709,7 +2806,8 @@
   [op p v used]
   (when (:refs *p*) (refs/stored (refs-env) p))
   (mark-mut! p)
-  (let [[vpre v] (if (fault? "update-late") [nil v] (bind-value v))
+  (let [;; (cstruct's :c.order :value: a value with no effect too, a volatile's read; :place, read in the update, as it stands)
+        [vpre v] (if (fault? "update-late") [nil v] (bind-value v (and (= :value (:c.order (attrs op))) (nil? (:c v)))))
         [pre p] (bind-place p)
         r (update-place* op p v used)
         pres (remove nil? [vpre pre])]
@@ -3623,13 +3721,15 @@
   [op]
   (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))
         y (second args)]
+    (if-let [sid (when (:c.hold a) (or (chain-of op) (machine! :shape (str "a held " n " on no assignment's way"))))]
+     (held-value op args sid)
     (if (and (#{"num.arith" "num.cmp"} n) (:c.late a) (= 2 (count args)) (or (:fx y) (:fx (first args))) (nil? (:c y))
              ;; (SPEC §15.7.2: a reference has no value to name; one compared with null is not read late)
              (not-any? :rv args))
       (let [s (fresh! "a")
             r (op-value* op [(first args) (assoc y :e s :fx false)])]
         (assoc r :e (list 'do (list 'let s (untyped-e y)) (:e r)) :fx true))
-      (op-value* op args))))
+      (op-value* op args)))))
 
 (defn- op-value*
   [op args]
@@ -3733,7 +3833,8 @@
                           (and (:p p) (vec-t? (place-r p)) (not (:bit p))
                                (let [cs (get *cons* (first (results op)))] (and (seq cs) (every? #(= ["place.index" 0] %) cs))))
                           {:vplace p}
-                          (:p p) (read-place p)
+                          ;; (an aggregate's place kept for a held argument: hold-args)
+                          (:p p) (cond-> (read-place p) (and (struct-t? (place-r p)) (not (:rvalue p))) (assoc :from p))
                           :else (machine! :pointer "a load of no place")))
       "num.conv" (let [v (first args)]
                    (cond
@@ -3839,7 +3940,9 @@
                         ;; the parts before the last computed for their effects (CR4b's e9e47827a: the yield no use)
                         effs (vec (mapcat effect-region (butlast rs)))]
                     (if (seq (results op))
-                      (let [[s v] (value-of-region (last rs))] (block-expr (into effs s) v))
+                      (let [sid (chain-of op) _ (when sid (pend! sid effs))
+                            [s v] (value-of-region (last rs))]
+                        (if sid (do (pend! sid s) v) (block-expr (into effs s) v)))
                       {:stmts (into effs (effect-region (last rs))) :void true}))
       ;; _Generic: the association the checker chose, the others never evaluated (SPEC §15.20)
       "core.generic" (let [rs (regions op) as (:c.assoc a)
@@ -3869,7 +3972,7 @@
       "core.call" (call-value op args)
       "core.builtin" (builtin-value op args)
       "core.va-arg" (va-arg-place op (first args))
-      "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place")) (store p (cond-> v (late-read? op) (assoc :late true)) true))
+      "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place")) (store-op op p v true))
       "flat.update" (let [[p v] args] (when-not (:p p) (machine! :pointer "an update of no place")) (update-place op p v true))
       ;; a label's address (§15.2's D): its state number as a pointer, constant (a static's initializer may hold it)
       "core.label-addr" (let [l (name (second (un (:c.form a))))
@@ -4500,7 +4603,7 @@
       "scf.yield" (machine! :shape "a yield as a statement")
       ;; an expression statement
       (let [v (cond
-                (= n "flat.store") (let [[p x] (mapv take-val (operands op))] (when-not (:p p) (machine! :pointer "a store of no place")) (store p (cond-> x (late-read? op) (assoc :late true)) false))
+                (= n "flat.store") (let [[p x] (mapv take-val (operands op))] (when-not (:p p) (machine! :pointer "a store of no place")) (store-op op p x false))
                 (= n "flat.update") (let [[p x] (mapv take-val (operands op))] (when-not (:p p) (machine! :pointer "an update of no place")) (update-place op p x false))
                 :else (op-value op))]
         (cond
@@ -5404,7 +5507,8 @@
                 *prod* (into {} (facts/producers (cons [op] (facts/walk op))))
                 *env* (atom {})
                 *frames* []]
-        (let [ops (body-ops op)
+        (let [_ (swap! *f* assoc :chains (chains (facts/walk op)))
+              ops (body-ops op)
               ;; C2R_FAULT unnamed-param: a parameter with no name dropped, its calls' argument one too many
               slots (vec (if (fault? "unnamed-param") (filter first (facts/param-slots op)) (facts/param-slots op)))
               params (filterv some? (map first slots))
