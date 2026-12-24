@@ -2444,7 +2444,10 @@
                      (and (nil? s) (empty? done) (re-matches #"(?s)\s*decltype\s*\(.*\)\s*" p))
                      {:e :type :ty (abi/unq (abi/non-ref (decltype-of scope (second (re-matches #"(?s)\s*decltype\s*\((.*)\)\s*" p)))))}
                      (str/includes? p "<") {:e :type :ty (tid-type)} ; a template-id (Box<int>::count)
-                     :else (first (filter #(#{:ns :type} (:e %)) es)))
+                     :else (let [e (first (filter #(#{:ns :type} (:e %)) es))]
+                             ;; (cpp-diff-4-1224: a member type that qualifies, `T::S::c`, is named through its class too)
+                             (when (and (or *in-requirement* *asker-fn*) (:cls s) (= :type (:e e))) (asked-type-access! scope (:cls s) p e))
+                             e))
                  ;; (cpp-sema-inst, the checker: a class template's specialization surely without a definition here, an incomplete
                  ;; instance (incomplete-instance!), has no members to look up: its refusal as its instantiation's was, the
                  ;; :cx/sure-incomplete its callers report -- other/error33.C's A<0>::B<0>::X)
@@ -4752,7 +4755,9 @@
               (swap! vals conj (cond @wide :wide big (+ (bigint v) (bigint (.shiftLeft java.math.BigInteger/ONE 64))) :else v)))
             (enter! bs (:name c) (assoc e :ty @ety))
             (enter! es (:name c) e)
-            (when-not scoped (enter! scope (:name c) (cond-> e (#{:private :protected} eacc) (assoc :cx-access eacc :cx-cls (:cls scope)))))
+            (when-not scoped (enter! scope (:name c) (cond-> e (#{:private :protected} eacc) (assoc :cx-access eacc :cx-cls (:cls scope))
+                                                           ;; (cpp-diff-4-1224: a public one's class too, for its access through a base)
+                                                           (and (not (checking?)) (:cls scope)) (assoc :cx-cls (:cls scope)))))
             ;; (round 54: the next enumerator's implicit value past the last one; LONG_MAX's successor, underlying_type7.C's
             ;; `enum class E6 : long { c = __LONG_MAX__ }`, is never read: unchecked, not an overflow's crash)
             ;; (queue 368, the checker: [dcl.enum]/5, a next enumerator with no initializer takes the previous value plus one,
@@ -6985,7 +6990,9 @@
             ;; Error<int>::value's `T::value` read by `operator U() requires Error<T>::value`)
             inst-member? (and (checking?) *on-refusal* (= :member-static (:storage v)) (map? (:init v)) (not (header-node? (:init v)))
                               (some-> (:cx-cls v) abi/cls :targs seq))
-            c (binding [*ce-wide* true *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)]
+            c (binding [*ce-wide* true *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)
+                       ;; (cpp-diff-4-1224: no function is asking, but in a function's own variable)
+                       *asker-fn* (when-not (or (checking?) (= :block (:kind (:def-scope v)))) {})]
                 (if-not inst-member?
                   (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
                   (try (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
@@ -12517,7 +12524,7 @@
 ;; doubtful, so that no friend's access makes a false constraint failure: cpp2a/concepts-access2.C)
 (defn- cx-static-access!
   [ctx dc nm a nc]
-  (if *constraint-doubt*
+  (if (and *constraint-doubt* (checking?)) ; (cpp-diff-4-1224: the code generator knows who asks, *asker-fn*)
     (try (cx-access! ctx dc nm a nc nil)
          (catch arbace.lang.ExceptionInfo x
            (if (= :access (:codegen/refused (ex-data x)))
@@ -12659,6 +12666,7 @@
         (when-let [d (some-> (:dtor (abi/cls (:id u))) fnd)]
           ;; (queue 463: a deleted one, written so or implicitly deleted for a subobject's, [class.dtor]/15 with
           ;; [dcl.fct.def.delete]/2, GCC's "use of deleted function 'A::~A()'")
+          (when (and (not (checking?)) (:deleted d)) (fail :overload "call to a deleted function " (:name d)))
           (when (and (checking?) (:deleted d) (:deleted-sure d))
             (cx-deleted-implicit! d)
             (fail :overload "call to a deleted function " (:name d) (if (:implicit d) " (implicitly deleted)" "")))
@@ -14240,8 +14248,8 @@
                       ;; of the class with the enumeration's access, [class.access]/1, [dcl.enum]/11)
                       ;; (cpp-sema-misc: the error at the name, not where the instance's enumerator was last analyzed:
                       ;; template/memfriend17.C's F1<T*>::foo)
-                      (when (and (judging?) (:cx-access e) (not (:ucls e)))
-                        (try (cx-static-access! ctx (:cx-cls e) (get-in n [:referencedDecl :name]) (:cx-access e)
+                      (when (and (judging?) (or (:cx-access e) (and (not (checking?)) (:cx-cls e))) (not (:ucls e)))
+                        (try (cx-static-access! ctx (:cx-cls e) (get-in n [:referencedDecl :name]) (or (:cx-access e) :public)
                                                 (or (naming-class ctx n) (some-> (:fn-id ctx) fnd :cls)))
                              (catch arbace.lang.ExceptionInfo x
                                (throw (if (and (:range n) (not (:cx/node (ex-data x))) (:codegen/refused (ex-data x)))
@@ -15645,7 +15653,9 @@
                                :cx-using (cx-using-map (map second (class-lookup (or qcid cid) nm))))
             (and (seq tm) (:_wn n) (:explicitTemplateArgs n)) (assoc :targs-text (written-targs n nm) :targs-scope (:scope ctx))
             (and (seq tm) (not (:_wn n)) (re-find #"<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*$" t)) (assoc :targs-text (second (re-find #"(?:\.|->)\s*(?:template\s+)?(.*)$" t)) :targs-scope (:scope ctx))))
-        (= :enumerator (:e e)) {:op :int :v (:val e) :ty (:ty e) :cat :pr}
+        (= :enumerator (:e e)) (do (when (and *in-requirement* (not (checking?)) (or (:ucls e) (:cx-cls e))) ; (cpp-diff-4-1224)
+                                     (cx-static-access! ctx (or (:ucls e) (:cx-cls e)) nm (or (:uaccess e) (:cx-access e) :public) (or qcid cid)))
+                                 {:op :int :v (:val e) :ty (:ty e) :cat :pr})
         ;; (cpp-last-g, the checker: [expr.ref]/6.5, "If E2 is a nested type, the expression E1.E2 is ill-formed": GCC's "invalid
         ;; use of 'container5::begin'"; cpp0x/range-for13.C's typedef members begin and end, range.begin())
         (and (checking?) (= :type (:e e))) (fail :member "invalid use of the nested type '" nm "' in a class member access")
@@ -17024,7 +17034,7 @@
   "UsualDeallocFnInfo of a deallocation function: {:size :align} when it is a usual (non-placement) one, else nil."
   [fid]
   (let [f (fnd fid) ps (vec (:ps (:ty f)))]
-    (when (and (not (:va (:ty f))) (seq ps) (void-ptr? (first ps)) (not (:deleted f)))
+    (when (and (not (:va (:ty f))) (seq ps) (void-ptr? (first ps)) (or (not (:deleted f)) (and *in-requirement* (not (checking?))))) ; (asked-alloc!)
       (let [i (if (and (< 1 (count ps)) (size-t? (nth ps 1))) 2 1)
             j (if (and (< i (count ps)) (align-t? (nth ps i))) (inc i) i)]
         (when (= j (count ps)) {:size (= i 2) :align (> j i)})))))
@@ -17242,6 +17252,14 @@
           s (some-> s :ty abi/unq :n)
           :else (count ks))))
 
+(defn- asked-alloc!
+  "cpp-diff-4-1224, the code generator: the allocation or deallocation function `fid` that an asked new- or delete-expression takes, a
+  class's own not accessible or deleted ([class.free], [expr.new]/24, [dcl.fct.def.delete]/2)."
+  [ctx fid]
+  (when-let [f (when fid (fnd fid))]
+    (when (:deleted f) (fail :overload "call to a deleted function " (:name f)))
+    (when (:cls f) (cx-access! ctx (:cls f) (:name f) (:access f) (:cls f) nil))))
+
 (defn- new-expr [ctx n]
   ;; (cpp-sema-inst (5), the checker: [dcl.type.class.deduct]/2, a placeholder for a deduced class type in a new-type-id is its
   ;; type-specifier alone, [expr.new]/2 deducing the allocated type from the new-initializer: a class template's name with a
@@ -17258,7 +17276,8 @@
         ;; (cpp-sema-types, the checker: [expr.new]/5, when the allocated object is an array -- the type-id or new-type-id denotes
         ;; an array type, a parenthesized `new (int[2])` or a typedef's `new A` -- the new-expression yields a pointer to the array's
         ;; initial element, its bound the array's: an array new of its element type; cpp2a/paren-init37.C)
-        aty (when (and (checking?) (not (:isArray n)) (map? et) (abi/arr? (abi/unq et)) (not (:vla (abi/unq et)))
+        ;; (cpp-diff-4-1224: the code generator's too, `new T` of T = X[2]: X's operator new had been called, the pointer one to the array)
+        aty (when (and (not (:isArray n)) (map? et) (abi/arr? (abi/unq et)) (not (:vla (abi/unq et)))
                        (or (some? (:n (abi/unq et))) (and (:initStyle n) (seq ks))) (not (cx-vm? (:of (abi/unq et)))))
               (abi/unq et))
         ;; (a type-id of unknown bound, `new (char[])("foo")`, its bound deduced from the initializer, [expr.new]/7)
@@ -17301,6 +17320,11 @@
                     :let [f (when fid (fnd fid))]
                     :when (and f (:cls f) (#{:private :protected} (:access f)) (not (:implicit f)))]
               (cx-access! ctx (:cls f) (:name f) (:access f) nil nil)))
+        ;; (cpp-diff-4-1224, the code generator, asked: [expr.new]/24, access control for the allocation function, the deallocation
+        ;; function and, for an array, the destructor, none of them deleted)
+        _ (when (and *in-requirement* (not (checking?)))
+            (doseq [fid [(:fn (:alloc fa)) (:fn (:dealloc fa))]] (asked-alloc! ctx fid))
+            (when (or nexpr (abi/arr? (abi/unq et))) (cx-dtor-access! ctx et)))
         ;; the reserved placement form new (p) T: clang's CodeGen uses its argument, calls nothing
         placement (when (:reserved fa) (convert-scalar (rv (first pargs)) (abi/ptr abi/void) false))
         ;; (queue 570, the checker: a new-expression's type of GNU's VLA type, a local typedef's: `new A[5]` and `new (A[0])`
@@ -17317,7 +17341,7 @@
             (fail :new-array "invalid use of array with unspecified bounds"))
         ;; (cpp-read-indep: an array new's elements alike, [expr.new]/22 with [dcl.init.general]/7.2: init/pr20039.C's `new const
         ;; X[2]`)
-        _ (when (and (checking?) (nil? initn) (:c et) (not (abi/ref? et))
+        _ (when (and (judging?) (nil? initn) (:c et) (not (abi/ref? et))
                      (or (abi/scalar? (abi/unq et))
                          (and (abi/class? (abi/unq et)) (not (cx-const-default-constructible? (:id (abi/unq et)))))))
             ;; (cpp-decl2, the checker: [expr.new]/22 with [dcl.init.general]/7, a new-expression without an initializer
@@ -20224,6 +20248,12 @@
                                             (fail :access "'" dn "' is a " (name acc) " member of '" (:name (abi/cls cid)) "'"))
                                           (check-access! ctx cid dn acc))))))))
                           d (delete-dealloc et arr (boolean (:isGlobal n)))
+                          ;; (cpp-diff-4-1224, the code generator, asked: [expr.delete]/1, a pointer to void is none to an object; the
+                          ;; destructor's access and the deallocation function's)
+                          _ (when (and *in-requirement* (not (checking?)))
+                              (when (abi/void? (abi/unq et)) (fail :delete "delete of a pointer to void"))
+                              (cx-dtor-access! ctx et)
+                              (asked-alloc! ctx (:fn d)))
                           bt (loop [t (abi/unq et)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)) c (class-id bt)]
                       {:op :delete :e e :array arr :dealloc d :global (boolean (:isGlobal n))
                        ;; the array's cookie: a non-trivial destructor, or a usual operator delete[] taking the size
@@ -23688,7 +23718,7 @@
       (cx-il-header!)
       (cx-il-deduce-mixed! (try (analyze ctx init) (catch arbace.lang.ExceptionInfo _ nil)))
       (fail :type "auto deduced from a copy-list-initialization (std::initializer_list<E>)"))
-    (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom []))]
+    (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom [])) *asker-fn* (when-not (checking?) {})]
       (let [i (cond
                 (nil? init) (init-for (:ty v) nil ctx :value)
                 :else (decl-init ctx vid (assoc (or (:node v) {}) :init (:init-style v) :inner [init] :kind "VarDecl")))
