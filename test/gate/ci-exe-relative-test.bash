@@ -11,7 +11,10 @@ src=$(cd "${1:-$(dirname "$0")/../..}" && pwd)
 export TMPDIR=${TMPDIR:-$src/.tmp/tmp}; mkdir -p "$TMPDIR"
 t=$(mktemp -d "$TMPDIR/ci-exe-relative-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/bin/lib/ci" "$t/test/c" "$t/target/x" "$t/go/bin"
-cp "$src/bin/lib/ci/check" "$src/bin/lib/ci/budget.bash" "$t/bin/lib/ci/"; cp "$src/bin/lib/tmpdir.bash" "$t/bin/lib/"
+cp "$src"/bin/lib/ci/{check,budget.bash,only-whole.bash} "$t/bin/lib/ci/"; echo 'c_run_ref() { echo "$root/test/c/ref-gcc15.edn"; }' > "$t/bin/lib/ci/selfref.bash"; cp "$src"/bin/lib/{tmpdir,cover,gate-cache}.bash "$t/bin/lib/"
+# (fail-open-4-1224) every library the script sources is here or stubbed: without only-whole.bash it ended 1 after the run, unread
+. "$(dirname "$0")/planted.bash"
+mkdir -p "$t/bin/lib/crops"; echo 'gowhim_dir() { echo "$GOWHIM"; }' > "$t/bin/lib/crops/gowhim.bash"
 cp "$src/bin/lib/root-guard.bash" "$t/bin/lib/"; mkdir -p "$t/.git" # queue 638: the libraries load in a checkout (bin/lib/root-guard.bash)
 cat > "$t/bin/lib/tools.bash" <<'S'
 arbace_tool() {
@@ -27,10 +30,11 @@ printf '#!/bin/bash\necho %s/modcache\n' "$t" > "$t/go/bin/go"; chmod +x "$t/go/
 printf '#!/bin/bash\n[ "$1 $2 $3" = "-m arbace.c.repl run-nodes" ] && [ -f "$4" ] || exit 70\necho ran\n' > "$t/target/x/arbace"; chmod +x "$t/target/x/arbace"
 : > "$t/test/c/ref-gcc15.edn"; : > "$t/test/c/check-linux-amd64.edn"
 fails=0
-out=$(cd "$t" && CI_EXE=target/x/arbace ARBACE_GOROOT=$t/go GOWHIM=$t CI_CHECK_WORK=$t/work bash bin/lib/ci/check --corpus tcc-tests2 2>&1)
+out=$(cd "$t" && CI_EXE=target/x/arbace ARBACE_GOROOT=$t/go GOWHIM=$t CI_CHECK_WORK=$t/work bash bin/lib/ci/check --corpus tcc-tests2 2>&1); rc=$?
+planted_missing "$t" - <<< "$out" || { echo "FAIL: the planted root is not whole"; fails=$((fails + 1)); }
 st=$(awk -F'\t' '$1 == "tcc-tests2/p1.c" {print $2}' "$t/work/tcc-tests2/run.tsv" 2>&1)
-if [ "$st" = 0 ]; then echo "ok:   the program ran by the relative CI_EXE (status 0)"
-else echo "FAIL: status '$st' for tcc-tests2/p1.c (127: the relative path not found after the cd)"; printf '%s\n' "$out" | tail -5; fails=$((fails + 1)); fi
+if [ "$st" = 0 ] && [ "$rc" = 0 ]; then echo "ok:   the program ran by the relative CI_EXE (status 0), the check ended 0"
+else echo "FAIL: status '$st' for tcc-tests2/p1.c (127: the relative path not found after the cd), the check $rc"; printf '%s\n' "$out" | tail -5; fails=$((fails + 1)); fi
 out=$(cd "$t" && CI_EXE=target/x/missing ARBACE_GOROOT=$t/go GOWHIM=$t CI_CHECK_WORK=$t/work2 bash bin/lib/ci/check --corpus tcc-tests2 2>&1); rc=$?
 if [ "$rc" = 2 ] && [ ! -e "$t/work2/tcc-tests2/run.tsv" ]; then echo "ok:   a CI_EXE that is not an executable refused (status 2)"
 else echo "FAIL: a missing CI_EXE gave status $rc"; printf '%s\n' "$out" | tail -3; fails=$((fails + 1)); fi

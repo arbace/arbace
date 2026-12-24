@@ -1,13 +1,20 @@
+#!/bin/bash
 # cr10-compiled-1224's control (doc/core/SPEC.md §17.13): every crop's program directory (attach_prog) made, and its server run by
 # a stand-in for the compiled program, the tools' host given on ARBACE_PATH the program's src/ and what a base embeds, and nothing
 # else of the checkout: a namespace the program lacks, or a table looked for outside ARBACE_ATTACH_TABLES, fails here in minutes and not
-# after a build of 41 GiB. It does not show that j2g and Go take the program. Sourced with $root set.
+# after a build of 41 GiB. It does not show that j2g and Go take the program. A script of its own, which `bin/core-kernel attach standin`
+# runs: no step does (a step that would, names it and what it sources in its inputs).
 #
-#   attach_standin [--no-refusal] [CROP...]  all fifteen crops, or those named: the program made, its samples (test/core/attach_standin.ae)
+#   standin.bash [--no-refusal] [CROP...]  all fifteen crops, or those named: the program made, its samples (test/core/attach_standin.ae)
 #                                read in process and by the stand-in, the values equal; from a directory with no checkout.
 #                                The refusal's control first: Haskell's program without attach_lazy's namespaces is refused, naming them
 
-. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/host.bash"
+. "$root/bin/lib/version.bash"
 . "$root/bin/lib/attach/program.bash"
 
 # attach_base_tree DIR: what a base embeds of arbace/ (arbace.j2g.embed/excluded left out), copied into DIR
@@ -24,7 +31,6 @@ attach_standin() {
   local refusal=1 w c exe key st=0 out n=0 bad=0
   [ "${1:-}" != --no-refusal ] || { refusal=; shift; }
   [ $# -gt 0 ] || set -- c mlir scheme asm wasm llvm jvm cpp python haskell ocaml go rust java js
-  . "$root/bin/lib/version.bash"; . "$root/bin/lib/host.bash"
   exe=$(arbace_host_exe) || return 1
   w=$(mktemp -d "${TMPDIR:-$root/.tmp/tmp}/attach-standin.XXXXXX") && mkdir -p "$w/empty" "$w/work" || return 1
   attach_base_tree "$w/base" || { rm -rf "$w"; echo "attach stand-in: the base's sources were not copied" >&2; return 1; }
@@ -52,3 +58,5 @@ attach_standin() {
   echo "attach stand-in: $n judged, $bad failed"
   [ $bad = 0 ]
 }
+
+attach_standin "$@"

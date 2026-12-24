@@ -3738,3 +3738,107 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Held by** seven new program files with HotSpot's lines, 16 programs of the default run on the seed's host and 75 controls, each run both ways: the full control run passes at 68f7da02dc on arm64.
 - **Known edges, named in SPEC §49.10:** the verifier's check of a protected receiver is not modelled; a thread that a leftover thread starts during a later run counts as that run's. In java-diff, a refusal met by a started thread while main prints more reads as "differs", loudly.
 - Read by a80665d on the Mac over five rounds (its findings cured each time) and by aa590 on amd64: java-diff's class road over 24 seeds, 23 judged and equal, one refused by name, and 11 small programs refusing at run time.
+
+## 2026-12-24 10:26 UTC: Rust's front end takes what rustc takes: 294 smallest right programs (rust-takes-1224)
+
+- **The list:** 294 programs written from the Rust reference section by section and from core's and alloc's common methods, each taken and run by the pinned rustc; the front's MIR of every body beside rustc's (`rust-front mir-diff`): 260 equal, 3 equal but for a constant's body that mir-diff does not evaluate, 26 different in text, numbering or a needless drop, 5 stopped by name, none refused wrongly and no wrong answer known. The programs were not run on the front's own route.
+- **Wrong answers cured,** all older than the branch: - a constant as a pattern in a format macro's argument was a binding, so its arm always ran (`println!("{}", match n { A => 1, _ => 0 })`); - a name that a format string captures could be a macro's own of the same name; - the second of two `impl Trait` parameters of one bound was the first; - a pattern's field after `..` had another field's type; - an `async fn` was a function of its written type (refused by name now); - a trait's more special impl was taken while its argument was still open (`[v, w].join(&0)`).
+- **Taken now:** core's const integer methods in patterns, constants and lengths; code after which nothing runs (FnCtxt::diverges, as rustc has it); `$b:block` and `$s:stmt`; an array's length told by its pattern; an operator's method called by name on two numbers.
+- **Refused now, taken in silence before:** a `let .. else` whose `else` goes on (E0308) and `1 + return 2` (E0277).
+- **Cured besides:** an `asm!` stops as "inline assembly" again, which rust-silent-1224 had made "an expression without a type".
+- **The check grew:** accepted-class.rs's accepted-takes, refused-class.rs, probes b150 and b151; dup-check has a control of the two format cures of rust-front-diff-4-1224, which act alone where no virtual file has a place for the argument.
+- **Read by a non-author** at 42eab77ca6: no wrong value; one regression (a `let` as a `$s:stmt` that ends its macro's body, refused without words) cured at 29a79f3843 with rows; two lows left, both in the MIR's text alone.
+- **Left, by name (doc/core/SPEC.md §15.5):** async; `downcast` on `dyn Error`; a `trait_alias` in scope (nightly).
+- **Alternatives:** a region check over the MIR (E0515, E0597, E0505, E0506; about 260 lines) is designed, not built, and not ruled.
+- **Landed with rust-silent-2-1224** as one merge (rust-merged-2-1224), both sides' rows kept and std-rows' record made again from rustc. An async fn has one rule now: its body and each use are refused by the function's name, and its call has a type that is none of the front's, so a call where a Future is needed is not E0277 first (probe b151). A program of 20 functions where the two branches meet is a row. rust-front-diff-4-1224's commit 5abd477394 is not in it.
+- **Run on the merge, 9fae784f68:** dup-check, 855 of 855 programs; std-rows, 836 of 836 bodies rustc's and 56 of 56 planted faults seen; the K2 probes b30, b144, b150 to b162, u13, u14 (21) and t00 to t41 (42), each as it must be; the compile check, 14 sources; the 48 programs of rust-silent-2-1224's reader, the 46 that are right all taken, the two that rustc refuses refused.
+- **Run on the merge with rust-silent-3-1224's first commit d2f052119b** (a labeled block that ends without a value is `()`) **and main, 40bbcdf32a:** the breaks', blocks' and the two branches' rows of dup-check beside rustc's lines, 25 of 25; the compile check of typeck and types.
+- **Run before it:** at 42eab77ca6 std-rows with its two format faults (773 of 773 bodies) and the compile check; at afa73e7edf the 294 programs' MIR and const-eval, 58 rows; 267 older right programs, 263 taken, 3 stopped by name as before, 1 refused (`trait_alias`). **Not run:** stage 0, the gate, core's five files.
+
+## 2026-12-24 10:26 UTC: Rust's front end refuses what it took in silence, second round (rust-silent-2-1224)
+
+- **The fault behind most of it:** the type check took two types for one where one was another crate's, a closure, a function item, a constant argument or a trait object, so `fn f(s: String) -> Vec<u8> { s }` was accepted. Of 40 small programs that rustc refuses, 22 were accepted; now one (a parameter for its associated type).
+- **A right program's wrong answer, cured:** `async` was dropped, so a call of an async fn ran its body at once (rustc prints 0, ours 1). The body, each use and an async closure are refused by name.
+- **Compared now:** patterns' literals, variants and tuple counts, library structs' fields, two kinds of cast, an `impl Trait` function's value against its bounds (with their defaults and nested types), a break's value against its loop's type.
+- **Closures** are judged by the bounds' supertraits, calls of `&dyn`, `Box<dyn>` and `impl` ones too; three wrong programs had been accepted (E0594, E0596, E0507).
+- **Said yes when it did not know, cured:** exhaustiveness counted an undecided match as covered (unions, float ranges, std's `#[non_exhaustive]` enums).
+- **New:** a crate's own const fns are run for lengths and const arguments, with no value where it is not sure; E0634, E0589 for every packed and align, E0053 for an ABI, a fn pointer's safety and an object's trait.
+- **Read** by a7ac, and by a51b on the Mac: its 48 right programs found 12 refused by the new check of `impl Trait`, all cured; of the 48, two are refused, as rustc does.
+- **Run at b2d92810a6:** dup-check 850 of 851 (the one was main's own, since cured); what ran on the merged tree stands in the entry of rust-takes-1224 above.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 10:34 UTC: The attached Haskell reader's 14 files that differed: 13 cured (hs-attach-14-1224)
+
+- **What:** the attached reader (CR10, doc/core/SPEC.md §17) gave 14 files of the corpora otherwise than the reader in process, each a known limit of class :reader-bug. 13 are cured by their cause; test/haskell/attach14_test.ae has a row for each cause (case 11 of `bin/repr-haskell test`) and eight mutants, each failing its row.
+- **Twelve of nofib's literate modules:** unlit's dropped text was added to the dump as comments even inside a token read across lines (a block comment, a string's gap over bird tracks), which gave overlapping entries. An entry that begins inside an earlier one's span is dropped.
+- **T3389.hs:** every `-optP` option was taken as a define. -D, -U, -C and -ffreestanding are modelled in the native preprocessor now, attached or as a separate word; every other one is refused by name.
+- **The fourteenth, parsing001.hs,** is refused by name at the reader's nesting bound (one application of 84,092 arguments); its row carries the message of today.
+- **GHC 9.14.1's answers,** on this host: `ghc -E` of T3389.hs is byte for byte ours and the program prints abc; a module under -ffreestanding sees no hosted environment, as ours; the two literate rows are accepted, and the helper's comment token [6 3 12 4] and string token [6 19 8 13] are ours.
+- **Records:** 13 rows out of the limits, the bounds of attach-thrown.edn lowered (nofib 15, testsuite 618).
+- Read by a656, a non-author, who holds it, with four small notes for a follow-up, none silent. Run there: the attachment of the 14 both ways, haskell-read-essential (51 of 51 byte-identical), the light checks.
+
+## 2026-12-24 10:42 UTC: Answers kept under too small a key (memo-sweep-1224)
+
+- **The hunt:** every memo and cache of the crops and the core read for three questions: is an answer stored before it is final, does the key hold all it was computed from, does it outlive what it was read from? C++'s sema and templates were read on another branch (cpp-atom-memo-1224), the hashes inside go/arbace/** not at all.
+- **The mode :full layers of LLVM IR, assembly and MLIR:** the mark of a kept text was a 32-bit hash, which `Aa` and `BB` share, so an item renamed from the one to the other was printed as its old text. arbace.repr.kept is one helper for the three: the canonical print itself as the mark, or its SHA-256 when it is longer than 64 characters; a layer kept before is refused by name.
+- **OCaml's typer** kept a unit's interface under its name alone: the same name in two directories, in one process, gave the first one's types.
+- **goi's kept escape tags** were keyed by the package's own forms, not its imports', so an import that starts to leak its parameter went unseen; a fault of the process was kept as "no tags".
+- **pyi's IR cache:** a copy of a patched library module compiled first left the library's own module unpatched for as long as the cache stood. The kept IR is made again once.
+- **MLIR's verifier** kept an op's derived traits by its name without the registry; **repr/java without javac** kept a class path's file for the process; **b2j** kept a class as absent that was defined later (loud).
+- **Held by** tests in test/judges of llvm, asm, mlir, ocaml, python, go, java and jvm, each with the old key as a mutant that fails. test/judges/go.bash had missed 6 cases on main since 5898098b4f (its stub checkout lacked bin/lib/atomic-build.bash): completed.
+- **C's preprocessor** had the same 32-bit key for a file's bytes: cured on c-pp-dg-1224, which moves musl's forms key anyway.
+- **Not cured, the user's decision:** repr/java's :full layer has the 32-bit mark by JF5 (a) of 2026-10-18.
+- **Left, by reading:** pyi's compiled programs look the IR up by the text alone; the keys of five built drivers do not name repr/go's printer; an ambiguous answer of Rust's trait selection is kept.
+- **Not run:** goi's check, the assembly round trip, any corpus. c2j takes the 13 changed namespaces. javac's tool executable is built again (decls.ae). Read by a32a, no fault found.
+
+## 2026-12-24 10:47 UTC: The template meanings' list holds what fp-flags-1224 added (proofs-ready-3-1224)
+
+- **Red on main since fp-flags-1224:** the full step core-native-template-meaning holds every template of the native emitter to be judged or listed with a reason; the code that raises FE_INEXACT of a long double's conversion to an integer is written only in a program that asks for the floating exceptions, and no case of the step asks. Four rows on amd64 and six on arm64 are listed with that reason: test/core/fpflags/ops.c's native run judges that code by gcc's answers. The step's sample passes on both.
+- Found by the reading of the final proofs' steps before they run (aa3f). Two more steps are known red and wait for a new record after the last landing: cgo-census (record of 12-20) and c2r-idiom (moved by c2r-assign-order-1224, the new output read and right).
+- Read by the main session.
+
+## 2026-12-24 10:53 UTC: class-diff's --kept is green again: a refused statement's own refusal at run time (jvm-lambda-1224's first commit)
+
+- **Red on main since K4** (2b9d422658: a refusal met at run time ends the program): the control "undone" of bin/lib/core/class-diff --kept wants each refused row by its own name, and the judge read the run's refusal as the whole program's. It was found when jvm-silent-3-1224's owed --kept run ended, after that branch had been merged: the main session landed it while the run was still going. The fault was loud, in the judge; no program's answer was wrong.
+- **The cure:** a refused method's refusal at run time names its method, and the judge gives it to that statement's row alone; the other rows are the run's, any other refusal still the whole program's. A new verb of the judge, own-refusal, is its control: four cases, run by --kept.
+- On the branch's tree --kept is green. Its --planted and jvm-eval's defaults were still running at the landing.
+- Read by the main session.
+
+## 2026-12-24 10:56 UTC: C++: long double, __float128 and _Complex passed as the SysV x86-64 psABI classifies them (cpp-abi-2-1224)
+
+- **A silent fault, now cured:** a class, union or complex number holding a long double, a __float128 or a _Complex part went to functions in the wrong registers, or in registers where the psABI has memory; two objects of our own agreed with each other and not with those of g++ or clang++. arbace/cpp/abi.ae classifies them as the psABI and clang do (X87, X87UP, SSEUP, COMPLEX_X87, the post merger at each nested class), and codegen.ae and sema.ae follow for calls, results, and arguments through an ellipsis or a pointer. A va_arg of a _Complex, which had read the wrong save area, is refused by name.
+- **Where g++ and clang++ disagree** (unnamed bit-fields, `union { __float128 a; double p[2]; }`) ours follows g++; a class of unnamed bit-fields alone is neither's and is named in doc/cpp/CODEGEN.md.
+- **Read by a7ac in two rounds** (the first found the nested post merger and the ellipsis). At a3454b407a every program was linked both ways with clang++'s objects: 162 links of hand-written pairs, 10 of them different, all where g++ and clang++ disagree or the class of unnamed bit-fields; the first round's 40 programs, 77 links, none wrong, 3 refused by name; 58 random ones, 116 links, 12 different, all as g++ has them; 39 more types right, but for one.
+- **That one is open and older than the branch:** a class with a flexible array member passed by value goes in registers here and in memory in both compilers. A cure of three lines is written and lands on its own, with a row.
+- Fourteen new samples in test/cpp/codegen. The branch's own record: 330 of 330 samples pass (330 written, 7 of them refusals), the compile check of the three namespaces 0 failed; neither ran again after the merge.
+
+## 2026-12-24 11:02 UTC: Failed steps that left a verdict standing, and the gate's keys that missed a sourced library (fail-open-4-1224)
+
+- **Silent, in the tools:** where a function runs behind `||` or `if`, bash's errexit is off, and a step that failed inside it was passed over: a package's failed dump dropped by hsi's verify-libs, a failed mirror in repr-rust comparing the originals with themselves, twelve verbs of rust-front ending with grep's status, an empty list of packages passing tamago-vendor, and others in javad, repr-haskell, repr-ocaml, repr-go, repr-scheme, repr-python, toolchain-vendor, cppi, rsi, ocamlrun's key and the two goroot checks. Each now ends its verb. test/gate/fail-open-errexit-test.bash holds fifteen cases; the five new ones fail on main's bin/ of before. No verdict recorded so far is known to be wrong because of them; none was looked for.
+- **The gate's planner does not follow a shell `source`.** Shown by plans before and after one added line: bin/lib/atomic-build.bash (new this week) moved the keys of 107 of the 697 steps that hold a script which sources it; the other 590 would have kept an old pass. The file is now in all their inputs, 697 of 697 move, and test/gate/sourced-libs.ae (in load-inputs-test, full tier) fails a new pair of script and library that no input holds. **555 older pairs stay unheld,** led by tmpdir.bash, tools.bash and host.bash, listed and not judged in test/gate/sourced-libs-known.edn. The cure, a planner that follows `source` itself, is under way as a branch of its own for the window before the final builds, where every key moves anyway; decided by the main session as recommended, not ruled by the user.
+- **Red on main's full tier and cured:** workdir-lock-test (two work directories of flat-sample and crt-diff without a lock) and ci-exe-relative-test, which passed while its script had ended with 1 for a missing library. Planted checkouts of the tests now say which file they lack (test/gate/planted.bash).
+- The changed verbs of repr-rust, repr-go, repr-haskell, javad, the vendoring scripts and the goroot checks were not run for real: their controls and bash's syntax check at most. The final proofs run them.
+- Read by the main session: the scripts' changes line by line, the inputs' table by its test.
+
+## 2026-12-24 11:14 UTC: C++: what ends a switch's case, and [[noreturn]] seen by the code generator (cpp-dead-case-1224)
+
+- **Taken and refused wrongly:** a constant switch's live part ended only at an item that is itself a break, return, goto or continue, so `case 1: { x = 4; break; } default: er(2);` refused the default's call of a function with GNU's error attribute, which both compilers take. It now ends at a block that ends, an `if` both of whose branches end, a throw, and a direct call of a function that does not return.
+- **`[[noreturn]]` was not seen by the code generator** (the native parser's node of a standard attribute begins at its name); its calls now end their block, as clang's do. A virtual call never does, whichever spelling: the overrider may return, and g++ goes on after it. The first version of the branch had let such a program die; a99929's reading found it, two rows hold it.
+- **The checker stays as it was,** blind to the standard spelling: seeing it would accept a `[[noreturn]]` function as the argument of a template parameter that points to a non-returning function, which g++ refuses. **One of the new rows is wrong by g++:** test/cpp/selftest/noreturn/n02 takes GNU's spelling there, as the checker's rule did before this branch; g++ 15.2 refuses every function in that place, clang++ 23 takes GNU's and refuses the standard one (asked by the main session just before the landing). The rule and the row are to follow g++ in the next C++ branch.
+- Read by a99929 (20 programs of its own beside both compilers, 17 alike at the first reading, the others the virtual call), the last commit by the main session, which also ran the new rows by both compilers: alike, but for GNU's attribute on a virtual function, where clang++'s own program dies.
+- On the branch: the silent rows, the ten g++.dg files that mention noreturn, five samples and the compile check; not run again after the merge.
+
+## 2026-12-24 11:17 UTC: C++: a class with a flexible array member is passed in memory (cpp-abi-flex-1224)
+
+- **Silent:** `struct T { int n; int d[]; }` by value, nested ones too, went in registers, where g++ and clang++ pass it in memory; linked with their objects it gave wrong values one way and a segfault the other. Three lines in arbace/cpp/abi.ae's classifier; `int d[0]` stays in registers, as both have it. Found by a7ac in the reading of cpp-abi-2-1224, older than that branch.
+- The row test/cpp/codegen/sysvabi-flexible-array, crossed with clang++'s object both ways: right with the cure, wrong without. The sixteen sysvabi samples pass on the merged tree, the other fifteen digests unmoved.
+- **C needs nothing:** gcc 15.2's C, unlike g++, passes such a structure in registers. The one road of C that meets gcc's objects is c2r's object shape, and rustc has it as gcc's C does: a fixture of the oracle tier, test/core/kernel/object-flexible, linked with a harness of gcc's and equal.
+- Read by the main session.
+
+## 2026-12-24 11:20 UTC: Java's reader: a loop's pattern variable is in scope after the loop again (java-loop-pattern-1224)
+
+- **Red on main since java-layout-1224:** after `while (!(q instanceof T m)) { }` Java keeps `m` in scope. The reader converted the rest of the block with the scope from before the loop and came out right only because an unknown local was written by its bare name; that branch made the fallback a refusal, so valid Java was refused, the reader's own sample test/repr/java/PrintSyntax.java among it. Found by cr10-compiled-1224's `attach check`, three Java rows of 305. The landing's light checks had not read that sample.
+- **The cure:** the tests' patterns are made first, in their order, and each later test and the rest of the block are converted in the scope they leave. The 23 sample files equal javac's forms again (none did on main), 29 of 29 units match; four such loops print what Java 26 prints, from the forms and from the text printed anew.
+- **Left, refused by name:** such a loop whose test calls a method or reads a field, when its variable is used afterwards; before java-layout-1224 it gave forms with an unbound name. In jdk26u's sources one loop of the kind was found by text (XWindow.java 309, a local), the others are javac's own tests. Its cure is in java-refs-1224.
+- Not run: `bin/repr-java check` and test/repr/java/layout.bash; the final proofs' rows 4.17 and 4.26 hold java-layout-1224's other refusals to the larger corpora.
+- Read by the main session.

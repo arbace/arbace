@@ -80,7 +80,7 @@ pyrec_list() {
     for p in "${paths[@]}"; do
       p=${p%/}
       if [ -f "$p" ]; then printf '%s\n' "${p#./}"
-      else find -H "$p" -name '*.py' \( -type f -o -xtype f \) | sed 's|^\./||'; fi
+      else find -H "$p" -name '*.py' \( -type f -o -xtype f \) | sed 's|^\./||' || exit 1; fi   # a path not found: no list
     done ) | awk -v ex="$(printf '%s\n' "${ex[@]+"${ex[@]}"}")" '
       BEGIN { n = split(ex, E, "\n") }
       { for (i = 1; i <= n; i++) if (E[i] != "" && ($0 == E[i] || index($0, E[i] "/") == 1)) next; print }' | LC_ALL=C sort -u
