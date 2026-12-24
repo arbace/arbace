@@ -20822,6 +20822,7 @@ these. A whole j2g run was not made.
 | core | 201-500 | 299 | 297 | 2 whose recursion ended with the stack: the generator's fault, its programs dropped since |
 | core | 501-580 | 78 | 78 | |
 | interp, stage 0 | 1-200 | 199 | 177 | 13 differ and 9 threw: by their output the null checks and the static initialization that main has cured since stage 0, whose class nodes have no `permits` either; not established until a build of the checkout |
+| core, the programs with the sum (§56.1) | 1-100 | 100 | 99 | 1, and only the sum shows it: a recursion some 450 calls deep ends in the evaluator's StackOverflowError (CR9b-44's limit) before the program's own |
 | class | 1-21 | 20 | 20 | 1 refused by name |
 | class | 22-51 | 28 | 28 | 2 refused by the same name |
 | j2g, `--small` | 1-60 | 59 | 59 | the build failed first: the import cycle |
