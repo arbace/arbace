@@ -1,13 +1,13 @@
 /* ci-run verdict: exit 0. What gcc 15.2 takes of a builtin's operands where a default had answered (c2r-silent-1224):
    __builtin_classify_type of a _Bool (promoted: an integer's 1), a vector (19), the floating types C2y and GNU add and the
-   decimal ones (8) and nullptr (-1); __builtin_assume_aligned's offset evaluated; __builtin_OP_overflow_p held to a
+   decimal ones (8), nullptr (-1) and a wide bit-field's own type (1, a _BitInt's 18); __builtin_assume_aligned's offset evaluated; __builtin_OP_overflow_p held to a
    bit-field third operand's own width, folded in a constant expression too, and that operand evaluated first. Its lines are
    gcc's; a difference returns 1. */
 #include <stdio.h>
 #include <string.h>
 typedef int v4 __attribute__((vector_size(16)));
-struct b { unsigned u5 : 5; int i5 : 5; unsigned long u40 : 40; int i32 : 32; unsigned long u64 : 64; } g;
-static constexpr struct b k = { 1, 1, 1, 1, 1 };
+struct b { unsigned u5 : 5; int i5 : 5; unsigned long u40 : 40; int i32 : 32; unsigned long u64 : 64; _BitInt(50) b40 : 40; } g;
+static constexpr struct b k = { 1, 1, 1, 1, 1, 1 };
 _Bool b; enum e { E0 } e; v4 v; __float128 q; _Float32x fx; _Float16 h; _Decimal64 dd; _BitInt(9) bi; void *p; int arr[3];
 static char tr[8]; static int n;
 static int t(char c, int x) { tr[n++] = c; tr[n] = 0; return x; }
@@ -25,10 +25,11 @@ _Static_assert(__builtin_add_overflow_p(20, 20, k.u5) == 1 && __builtin_add_over
                __builtin_sub_overflow_p(-10, 7, k.i5) == 1, "the folded predicate");
 int main(void) {
   char s[99];
-  sprintf(s, "%d %d %d %d %d %d %d %d %d %d %d", __builtin_classify_type(b), __builtin_classify_type(e), __builtin_classify_type(v),
+  sprintf(s, "%d %d %d %d %d %d %d %d %d %d %d %d %d", __builtin_classify_type(b), __builtin_classify_type(e), __builtin_classify_type(v),
           __builtin_classify_type(q), __builtin_classify_type(fx), __builtin_classify_type(h), __builtin_classify_type(dd),
-          __builtin_classify_type(bi), __builtin_classify_type(nullptr), __builtin_classify_type(p), __builtin_classify_type(arr));
-  is("class", s, "1 1 19 8 8 8 8 18 -1 5 5");
+          __builtin_classify_type(bi), __builtin_classify_type(nullptr), __builtin_classify_type(p), __builtin_classify_type(arr),
+          __builtin_classify_type(g.u40 + 0), __builtin_classify_type(g.b40 + 0));
+  is("class", s, "1 1 19 8 8 8 8 18 -1 5 5 1 18");
   _Alignas(16) int x[2] = { 5, 6 };
   int i = 3, *r = __builtin_assume_aligned(x, 16, i++);
   sprintf(s, "%d %d", *r, i);

@@ -281,6 +281,16 @@
 ;; Arbace (cpp-read, 2026-11-24): #pragma GCC diagnostic's state for the preprocessor's own pedwarns, {:ignored #{"-W..."} :saved
 ;; [earlier states]} (push and pop as libcpp's pragma handler gives them to the diagnostic machinery)
 (def ^:const DIAG 13)
+;; cpp-pack-1223: under the configuration's :pragma-marks (the C++ front's), the `marked` #pragma lines executed since the last token, of every
+;; file: marks, the tokens of kind :PRAGMA-MARK whose text is the pragma's, which the stream has before the token that follows them; an
+;; operator's `_Pragma("pack(...)")` leaves its mark at its own place in the line
+(def ^:const MARKS 14)
+;; the names #pragma GCC poison took, a set (C++'s front; cpp-pack-1223)
+(def ^:const POISON 15)
+
+(def ^:private marked
+  "The pragmas that change what a program means and are no preprocessor's: marked in the stream."
+  #"^\s*(?:pack|weak|redefine_extname)\b")
 
 (deftype Cpp [cfg ^HashMap macros ^HashMap mstack ^HashMap groups ^HashSet undefs ^ArrayList stack
               ^objects o ^ArrayList errs ^ArrayList warns ^ArrayList layer ^HashMap files ^HashSet once])
@@ -687,7 +697,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Expansion (cc's expand and subst; [1] Spinellis, pp. 1-3)
 
-(declare macro-pragma! parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
+(declare macro-pragma! push-operator! pragma-line parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
 
 (def ^:dynamic *paste-at*
   "Arbace: the invocation's macro name token while its replacement list is substituted: where gcc places a pasting error
@@ -763,6 +773,7 @@
               (ts-prepend ts [(num-tok t (str (uv (or v 0))))])
               (recur ts))
             (= (.-ch t) :PRAGMA-NOW) (do (if outer (macro-pragma! c t s) (.add w t)) (recur ts))
+            (= (.-ch t) :PRAGMA-MARK) (do (when outer (push-operator! c [:control (pragma-line c t s) :operator])) (.add w t) (recur ts))
             (= s "_Pragma") (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
             (and hs (contains? hs s)) (when (= (ret) ::more) (recur ts))
             :else
@@ -1240,6 +1251,17 @@
             s (case (.-ch t2)
                 :STRINGLITERAL (.-src t2)
                 :LONGSTRINGLITERAL (subs (.-src t2) 1)
+                ;; cpp-pack-1223: g++ expands the operand (`_Pragma (STR (pack (N)))`: libcpp's get__Pragma_string takes its tokens
+                ;; expanded); the C front refuses it still
+                :IDENTIFIER (when (:pragma-marks (.-cfg c))
+                              (let [w (ArrayList.)
+                                    body (loop [acc [t2] level 0]
+                                           (let [^Tok x (ts-shift ts) k (ch x)]
+                                             (cond (or (= k :eof) (and (= k \)) (zero? level))) (do (ts-prepend ts [x]) acc)
+                                                   :else (recur (conj acc x) (case k \( (inc level) \) (dec level) level)))))
+                                    _ (expand c false false (toks body) w)
+                                    ts (remove #(or (blank? %) (= (ch %) :eof)) w)]
+                                (when (and (= 1 (count ts)) (= :STRINGLITERAL (ch (first ts)))) (src (first ts)))))
                 nil)]
         (if-not s
           (eh c (str (pos-str t2) ": expected string-literal"))
@@ -1247,12 +1269,15 @@
             (ts-skip ts (inc (long skip)))
             (when-not (= (.-ch t3) \)) (eh c (str (pos-str t3) ": expected '('")))
             (let [s (-> (subs s 1 (dec (count s))) (.replace "\\\"" "\"") (.replace "\\\\" "\\"))
-                  now? (re-find #"^\s*(?:push|pop)_macro\b" s)]
+                  now? (re-find #"^\s*(?:push|pop)_macro\b" s)
+                  pack? (and (:pragma-marks (.-cfg c)) (not eval) (re-find marked s))
+                  mark (when pack? (Tok. :PRAGMA-MARK s "" (.-pf t) (.-po t) nil nil))]
               (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
               (cond
                 (and now? outer) (macro-pragma! c t s)
                 (and now? (not eval)) (Tok. :PRAGMA-NOW s "" (.-pf t) (.-po t) nil nil)
-                :else (push-operator! c [:control (pragma-line c t s) :operator])))))))))
+                (and pack? (not outer)) mark
+                :else (do (push-operator! c [:control (pragma-line c t s) :operator]) mark)))))))))
 
 (defn- line-text
   "A directive's tokens as text, single spaces where the source has separators."
@@ -2181,7 +2206,7 @@
                         (let [m (peek s)]
                           (if (nil? m) (.remove ^HashMap (.-macros c) n) (.put ^HashMap (.-macros c) n m))
                           (.put ^HashMap (.-mstack c) n (pop s))))))
-      ;; Arbace: #pragma once (gcc's; cc ignores it)
+      ;; Arbace: #pragma once (gcc's; cc ignores it), by the file's name
       "once" (when-let [^CFile f (.-pf ^Tok (x 0))] (.add ^HashSet (.-once c) (.-name f)))
       ;; Arbace (queue 136, review 130's finding 1): #pragma GCC system_header (and its _Pragma) makes the rest of the current
       ;; file a system header, so a header it includes after the pragma is one (libcpp's cpp_make_system_header sets the buffer's
@@ -2199,7 +2224,14 @@
                   "ignored" (when w (slot! c DIAG (update st :ignored conj w)))
                   ("warning" "error") (when w (slot! c DIAG (update st :ignored disj w)))
                   nil))
-            (when (and (> (count x) 3) (= (src (x 3)) "system_header"))
+            (cond
+            ;; cpp-pack-1223: #pragma GCC error is an error where it is executed, and a name #pragma GCC poison took one wherever it is
+            ;; read after (libcpp's do_pragma_error and do_pragma_poison); both passed without a word. C++'s; C's front as it was
+            (and (:cxx (.-cfg c)) (> (count x) 3) (= (src (x 3)) "error"))
+            (eh c (str (pos-str (x 0)) ": #pragma GCC error " (line-text (pop (subvec x 4)))))
+            (and (:cxx (.-cfg c)) (> (count x) 3) (= (src (x 3)) "poison"))
+            (slot! c POISON (into (or (slot c POISON) #{}) (keep (fn [^Tok t] (when (= (.-ch t) :IDENTIFIER) (.-src t)))) (subvec x 4)))
+            (and (> (count x) 3) (= (src (x 3)) "system_header"))
               (let [^Included cur (slot c INCLUDED)]
                 (when (and cur (.-using cur))
                   (slot! c INCLUDED (Included. (.-using cur) true (.-path cur) (.-entry cur)))
@@ -2277,6 +2309,13 @@
             :when m]
       (eh c (str (pos-str t) ": universal character " m " is not valid in an identifier")))))
 
+(defn- poison-check!
+  "An error for each name of `line` that #pragma GCC poison took."
+  [^Cpp c line]
+  (when-let [ps (slot c POISON)]
+    (doseq [^Tok t line :when (and (= (.-ch t) :IDENTIFIER) (contains? ps (.-src t)))]
+      (eh c (str (pos-str t) ": attempt to use poisoned \"" (.-src t) "\"")))))
+
 (defn next-line
   "cpp.nextLine: the next text line, the directives before it executed."
   [^Cpp c]
@@ -2326,7 +2365,7 @@
               (do (slot! c TOS (subvec x 1)) (push! c (x 0)) (recur)))
             (case (x 0)
               :leave (do (slot! c DEPTH (dec (long (slot c DEPTH)))) (pop-tos! c) (recur))
-              :text (do (pop-tos! c) (ucn-dollar-check! c (x 1)) (x 1))
+              :text (do (pop-tos! c) (ucn-dollar-check! c (x 1)) (poison-check! c (x 1)) (x 1))
               ;; c-tails: an assembler source (.S, gcc's assembler-with-cpp, libcpp's CLK_ASM, as tools/ppref takes a main file
               ;; named .S): a line whose `#` begins no directive is text, kept and expanded (_cpp_handle_directive: "# may introduce
               ;; assembler pseudo-ops"), and `# 33` no linemarker (tcc-pp's 13.S)
@@ -2344,6 +2383,7 @@
               :control
               (let [line (x 1)]
                 (pop-tos! c)
+                (when-not (= "pragma" (when (> (count line) 1) (src (line 1)))) (poison-check! c line))
                 (when (>= (count line) 3)
                   (let [verb (src (line 1))
                         ;; item 414: a #line numbers the lines after it as it is executed, its numbering recorded too
@@ -2365,6 +2405,9 @@
                                                                 (#(and (not= % (slot c MAIN)) (not (.startsWith ^String % "<"))))))
                                      (.add ^ArrayList (slot c PRAGMAS)
                                            [(line-text (drop 2 line)) (when-let [^Included i (slot c INCLUDED)] (.-entry i))]))
+                                   (when (and (:pragma-marks (.-cfg c)) (< (count x) 3) (> (count line) 2) (re-find marked (src (line 2))))
+                                     (let [^Tok t (line 0)]
+                                       (.add ^ArrayList (slot c MARKS) (Tok. :PRAGMA-MARK (line-text (drop 2 line)) "" (.-pf t) (.-po t) nil nil))))
                                    (when-not (= :done (nth x 3 nil)) (pragma! c line)))
                       ;; (cpp-read-tail: C++'s #line, [cpp.line]/3-5: a #line whose first token is neither a digit-sequence's
                       ;; pp-number nor a name a macro may replace matches no form of the directive; GCC's "\"\"_x\" after #line
@@ -2390,9 +2433,10 @@
 ;; The stream (cpp.rune, cpp.shift, tokenizer.token; cc's Preprocess)
 
 (defn- new-cpp ^Cpp [cfg sources ^String main]
-  (let [o (object-array 14)]
+  (let [o (object-array 16)]
     (aset o SOURCES sources)
     (aset o PRAGMAS (ArrayList.))
+    (aset o MARKS (ArrayList.))
     (aset o DEPTH (Long/valueOf 0))
     (aset o MAIN main)
     (aset o EOFLINE lex/eof-tok)
@@ -2414,6 +2458,7 @@
       (when (>= (aget oh 0) (.size out))
         (.clear out) (aset oh 0 0)
         (expand c true false dq out)
+        (let [^ArrayList ms (slot c MARKS)] (when (pos? (.size ms)) (.addAll out 0 ms) (.clear ms)))
         (recur)))
     (let [^Tok t (.get out (int (aget oh 0)))]
       (when-not (= (.-ch t) :eof) (aset oh 0 (inc (aget oh 0))))
